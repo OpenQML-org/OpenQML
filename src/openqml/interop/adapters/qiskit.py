@@ -486,13 +486,16 @@ def from_qiskit(
 def _pauli_operator(observable, width):
     from qiskit.quantum_info import SparsePauliOp
 
-    from ...ir.observables import _pauli_sites, _pauli_terms
+    from ...ir.observables import PauliString, _pauli_sites, _pauli_terms
 
-    terms = []
-    for term in _pauli_terms(observable):
+    terms = _pauli_terms(observable)
+    if isinstance(terms[0], PauliString):
+        return SparsePauliOp.from_list([(term.paulis[::-1], term.coefficient) for term in terms])
+    entries = []
+    for term in terms:
         sites = _pauli_sites(term)
-        terms.append(("".join(p for _, p in sites), [q for q, _ in sites], term.coefficient))
-    return SparsePauliOp.from_sparse_list(terms, num_qubits=width)
+        entries.append(("".join(p for _, p in sites), [q for q, _ in sites], term.coefficient))
+    return SparsePauliOp.from_sparse_list(entries, num_qubits=width)
 
 
 def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
