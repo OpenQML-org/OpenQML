@@ -90,7 +90,7 @@ class AllocationPlan:
     @compute_operation
     def solve(self, mean, risk, *, previous=None, caps=1, fees=0, budget=1, warm_start=None):
         _require_instance(risk, FactorRisk, "risk")
-        ops = Ops(mean, *risk, previous, caps, fees, budget)
+        ops = Ops(mean, *risk, previous, caps, fees, budget, warm_start)
         xp = ops.xp
         mean = ops.real(mean)
         if mean.ndim < 1 or mean.shape[-1] < 1:
@@ -98,6 +98,10 @@ class AllocationPlan:
         risk = prepare_risk(risk, ops, mean.shape)
         previous = ops.real(0 if previous is None else previous)
         caps, fees, budget = (ops.real(v) for v in (caps, fees, budget))
+        if any(v.ndim and v.shape[-1] not in (1, mean.shape[-1]) for v in (previous, caps, fees)):
+            raise ValidationError(
+                "Previous positions, caps and fees must broadcast to the asset axis."
+            )
         shape = ops.broadcast_shape(
             mean.shape, risk.mean.shape, previous.shape, caps.shape, fees.shape
         )

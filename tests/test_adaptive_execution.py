@@ -181,6 +181,7 @@ def test_unavailable_gpu_is_visible_and_never_silently_required(monkeypatch):
     c, obs = oq.Circuit(3).ry(0.31, 0), (oq.PauliString("ZII"),)
     required = oq.plan_execution(c, obs, method="statevector", device="GPU", max_memory_mb=16)
     assert not required.supported
+    assert not oq.plan_execution(c, obs, device="GPU", max_memory_mb=16).supported
     automatic = oq.plan_execution(c, obs, method="statevector", device="auto", max_memory_mb=16)
     assert automatic.selected_method == "statevector"
     assert not automatic.candidates[-1].eligible
@@ -220,6 +221,12 @@ def test_noise_and_feedback_are_budgeted_as_density_not_assumed_clifford():
     np.testing.assert_allclose(plan.evaluate(), oq.expectations(c, obs), atol=1e-12)
     with pytest.raises(oq.ValidationError):
         oq.plan_execution(c, obs, max_memory_mb=0)
+    for method in ("statevector", "tensor-network"):
+        rejected = oq.plan_execution(c, obs, method=method, max_memory_mb=16)
+        assert not rejected.supported
+        assert rejected.candidates[0].reason.endswith("requires a unitary circuit.")
+    rejected = oq.plan_execution(c, obs, device="GPU", max_memory_mb=16)
+    assert not rejected.supported
 
 
 def test_rejected_explicit_width_limit_is_inspectable(monkeypatch):

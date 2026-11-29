@@ -1,12 +1,8 @@
 # Shared compute kernel
 
-OpenQML uses one process-local `ComputeKernel` across its local execution paths.
-Domain modules retain their mathematical algorithms and share native array
-conversion, matrix products, tensor contraction metadata, finite-value guards,
-linear solves, SVD and resource policies. NumPy delegates dense products to its
-BLAS implementation. PyTorch and JAX retain tensors, device placement,
-autodifferentiation and native compilation. Fused framework operators, including
-PyTorch scaled dot-product attention, continue to use their native kernels.
+`ComputeKernel` handles array conversion, matrix multiplication, contractions,
+linear solves, and memory checks. It uses the underlying NumPy, PyTorch, or JAX
+operations so tensors stay on their device and retain gradients.
 
 | Workload | Shared services |
 | --- | --- |

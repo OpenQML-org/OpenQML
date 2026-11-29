@@ -292,11 +292,16 @@ class CUDABackend:
             return []
         import torch
 
+        from ..compute.kernel import get_compute_kernel
         from .batch import _vectorized_states
+        from .dense import _dense_capacity, _resource_check
 
         options = self._options(options)
+        for circuit in circuits:
+            _resource_check(circuit, options.max_qubits, options.max_memory_mb)
         width = max(c.num_qubits for c in circuits)
-        chunk = max(1, int(memory_budget(options.max_memory_mb) * 2**20) // (64 * (1 << width)))
+        budget = get_compute_kernel()._prepare_budget(options.max_memory_mb)
+        chunk = _dense_capacity(width, budget)
         output = []
         like = self._like()
         with torch.no_grad():

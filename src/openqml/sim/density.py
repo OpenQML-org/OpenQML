@@ -660,11 +660,13 @@ def execute_density(
     from ..runtime._validation import validate_classical_bits
     from .dense import ExecutionResult
 
+    _require_circuit(circuit)
+    if bindings is not None:
+        circuit = circuit.bind(bindings)
     classical_bits = validate_classical_bits(circuit, classical_bits)
 
     states, _, _ = _simulate(
         circuit,
-        bindings,
         max_qubits=max_qubits,
         max_memory_mb=max_memory_mb,
         max_branches=max_branches,

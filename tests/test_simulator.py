@@ -32,6 +32,16 @@ def test_wire_order_reversed_controls_and_ccx():
     np.testing.assert_allclose(statevector(Circuit(3).x(2).x(0).ccx(2, 0, 1)), np.eye(8)[7])
 
 
+def test_single_density_execution_rejects_parameter_batches():
+    from openqml.sim.density import execute_density
+
+    circuit = Circuit(1).ry(Parameter("angle"), 0).phase_damping(0.2, 0)
+    with pytest.raises(ValidationError, match="finite real scalar"):
+        execute_density(circuit, {"angle": [0.1, 0.2]})
+    result = execute_density(circuit, {"angle": 0.2})
+    np.testing.assert_allclose(np.trace(result.density_matrix), 1)
+
+
 def test_measurement_mapping_seed_and_overwrite():
     circuit = Circuit(3).x(0).measure(0, 2).measure(1, 0)
     result = execute(circuit, shots=27, seed=3)

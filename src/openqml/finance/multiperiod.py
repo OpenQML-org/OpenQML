@@ -94,13 +94,15 @@ class MultiPeriodPlan:
     @compute_operation
     def solve(self, mean, risk, *, previous=None, caps=1, budget=1, turnover=None, warm_start=None):
         _require_instance(risk, FactorRisk, "risk")
-        ops = Ops(mean, *risk, previous, caps, budget, turnover)
+        ops = Ops(mean, *risk, previous, caps, budget, turnover, warm_start)
         xp = ops.xp
         mean = ops.real(mean)
         if mean.ndim < 2 or min(mean.shape[-2:]) < 1:
             raise ValidationError("Expected returns require nonempty horizon and asset axes.")
         risk = prepare_risk(risk, ops, mean.shape)
         caps, budget = ops.real(caps), ops.real(budget)
+        if caps.ndim and caps.shape[-1] not in (1, mean.shape[-1]):
+            raise ValidationError("Position caps must broadcast to the asset axis.")
         previous = ops.real(0 if previous is None else previous)
         turnover = ops.real(self.turnover if turnover is None else turnover)
         shape = ops.broadcast_shape(mean.shape, risk.mean.shape, caps.shape)

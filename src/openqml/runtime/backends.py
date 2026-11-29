@@ -233,8 +233,7 @@ _BUILTIN_NAMES = frozenset(
         "stabilizer",
     }
 )
-_REGISTRY = {name: _LocalBackend(name) for name in ("numpy", "qiskit", "pennylane", "cirq")}
-_REGISTRY["numpy"] = _LocalBackend(
+_NUMPY_BACKEND = _LocalBackend(
     "numpy",
     BackendCapabilities(
         density_matrix=True,
@@ -247,13 +246,13 @@ _REGISTRY["numpy"] = _LocalBackend(
         deterministic_expectations=True,
     ),
 )
-for _name in ("qiskit", "pennylane", "cirq"):
-    _REGISTRY[_name] = _LocalBackend(
-        _name,
-        BackendCapabilities(
-            density_matrix=True, channels=True, reset=True, deterministic_expectations=True
-        ),
-    )
+_SDK_CAPABILITIES = BackendCapabilities(
+    density_matrix=True, channels=True, reset=True, deterministic_expectations=True
+)
+_REGISTRY = {
+    "numpy": _NUMPY_BACKEND,
+    **{name: _LocalBackend(name, _SDK_CAPABILITIES) for name in ("qiskit", "pennylane", "cirq")},
+}
 _LOCK = RLock()
 
 

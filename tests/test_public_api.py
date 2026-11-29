@@ -144,22 +144,6 @@ def test_framework_facades_preserve_native_apis_and_quantum_layers():
         assert "QuantumLayer" in dir(getattr(oq, name))
 
 
-def test_readme_quickstart_completes_an_optimizer_step():
-    import re
-
-    pytest.importorskip("torch")
-    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
-    namespace = {}
-    for block in re.findall(r"```python\n(.*?)```", readme, re.S):
-        exec(compile(block, "README.md", "exec"), namespace)
-    assert namespace["oq"] is oq and oq.expectation(namespace["bell"], "ZZ") == pytest.approx(1)
-    model = namespace["model"]
-    assert tuple(model.predict_proba(namespace["x"]).shape) == (32, 2)
-    assert model.trainer.updates == sum(row["updates"] for row in model.history) >= 1
-    assert oq.numpy.isfinite(model.history[-1]["loss"])
-    assert any(state["exp_avg"].count_nonzero() for state in model.trainer.optimizer.state.values())
-
-
 def test_single_import_supports_jax_flax_and_optax_training():
     for name in ("jax", "flax", "optax"):
         pytest.importorskip(name)

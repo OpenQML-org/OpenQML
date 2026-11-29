@@ -148,7 +148,10 @@ class LindbladPlan:
 
     def _real(self, value, ops):
         if isinstance(value, (list, tuple)):
-            value = np.asarray(value)
+            try:
+                value = np.asarray(value)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("Lindblad controls require regular numeric arrays.") from exc
         if _array_backend(value) not in {"numpy", ops.backend}:
             raise ValidationError("Lindblad controls must use one native framework.")
         result = ops.array(_checked(value), real_value=True)
@@ -216,6 +219,7 @@ class LindbladPlan:
         if not time or time[0] < 1:
             raise ValidationError("Uncertainty envelopes need at least one interval.")
         active = self._mask(mask, ops)
+        self._validate_time_axis(active, time[0], "Time mask")
         prefix = _broadcast_shape(
             (
                 h.shape[:-2],
@@ -263,6 +267,11 @@ class LindbladPlan:
         total = xp.minimum(start + xp.minimum(numerical, two) + total, two)
         norms = ops.array([abs(p.coefficient) for p in self.observables], real_value=True)
         return LindbladUncertainty(total, total[..., None] * norms)
+
+    @staticmethod
+    def _validate_time_axis(value, count, label):
+        if value.ndim and value.shape[-1] not in (1, count):
+            raise ValidationError(f"{label} must broadcast to {count} time intervals.")
 
     def _state(self, value, prefix, ops):
         n, xp = self.num_qubits, ops.xp
@@ -409,6 +418,8 @@ class LindbladPlan:
         ):
             raise ValidationError("Lindblad controls require matching time and generator axes.")
         count = h.shape[-2]
+        self._validate_time_axis(t, count, "Durations")
+        self._validate_time_axis(active, count, "Time mask")
         prefix = ops.broadcast_shape(
             h.shape[:-2],
             r.shape[:-2],

@@ -1,5 +1,13 @@
 # Changes
 
+## 0.43.0
+
+- Honor explicit simulator and device selections. Reject incompatible Lindblad
+  time axes and portfolio inputs that change the asset universe.
+- Remove `select_predictor`, `PredictorSelection` and `Model.select_predictor`.
+  `Model.fit(validation_data=...)` still supports validation during training.
+- Shorten the README and remove the predictor comparison walkthrough.
+
 ## 0.42.2
 
 - Correct the first input encoding in QCNN and multiscale cells while preserving

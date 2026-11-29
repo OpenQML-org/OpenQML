@@ -200,8 +200,6 @@ EXPORTS = {
     "ConversionCheck": (".interop.verification", "ConversionCheck"),
     "Model": (".qml.models", "Model"),
     "register_model_task": (".qml._model_tasks", "register_model_task"),
-    "select_predictor": (".qml.selection", "select_predictor"),
-    "PredictorSelection": (".qml.selection", "PredictorSelection"),
     "AdaptiveAmplitudeEstimationPlan": (
         ".sim.adaptive_amplitude",
         "AdaptiveAmplitudeEstimationPlan",
@@ -314,8 +312,6 @@ PUBLIC = [
     "AdaptiveAmplitudeEstimate",
     "Model",
     "register_model_task",
-    "PredictorSelection",
-    "select_predictor",
     "AmplitudeOracle",
     "AmplitudeEstimationPlan",
     "AmplitudeEstimate",

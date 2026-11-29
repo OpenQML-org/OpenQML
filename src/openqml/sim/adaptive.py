@@ -329,7 +329,12 @@ def plan_execution(
         "components",
         "tensor-network",
     }
-    if method not in allowed or device not in {"CPU", "GPU", "auto"}:
+    if (
+        not isinstance(method, str)
+        or method not in allowed
+        or not isinstance(device, str)
+        or device not in {"CPU", "GPU", "auto"}
+    ):
         raise ValidationError("Unknown execution method or device (CPU, GPU, auto).")
     _check_circuit_limits(circuit, max_operations=max_operations)
     integer(max_work, "max_work", 1)
@@ -357,7 +362,17 @@ def plan_execution(
         candidates.append(
             ExecutionCandidate(method, False, "Source exceeds the explicit max_qubits limit.")
         )
+    elif device == "GPU" and (method not in {"auto", "statevector"} or circuit.has_effects):
+        candidates.append(
+            ExecutionCandidate(method, False, "GPU planning requires a unitary statevector route.")
+        )
+    elif circuit.has_effects and method in {"statevector", "tensor-network"}:
+        candidates.append(
+            ExecutionCandidate(method, False, f"{method} requires a unitary circuit.")
+        )
     else:
+        if device == "GPU":
+            method = "statevector"
         observables = _dense_readouts(observables, circuit.num_qubits, budget)
         unitary = not circuit.has_effects
         if method in {"auto", "stabilizer"}:

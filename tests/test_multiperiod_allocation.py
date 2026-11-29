@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
-from openqml.finance import FactorRisk, MultiPeriodPlan, ScenarioPlan
+from openqml.finance import AllocationPlan, FactorRisk, MultiPeriodPlan, ScenarioPlan
 
 
 def _risk(horizon=3, assets=3):
@@ -79,6 +79,13 @@ def test_caps_zero_and_full_budgets_batching_and_stationary_risk():
     np.testing.assert_allclose(result.weights[:, 1], [[0.6, 0.3, 0.1]] * 2, atol=1e-10)
     single = MultiPeriodPlan(ridge=0.1, turnover=0).solve(mean[:, :1], risk, caps=0.7)
     np.testing.assert_allclose(single.weights.sum(-1), 1, atol=1e-10)
+
+
+def test_position_caps_cannot_expand_a_single_asset_universe():
+    risk = _risk(2, assets=1)
+    for plan in (AllocationPlan(), MultiPeriodPlan()):
+        with pytest.raises(oq.ValidationError, match="asset axis"):
+            plan.solve(np.ones((2, 1)), risk, caps=[0.6, 0.6])
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])

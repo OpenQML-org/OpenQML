@@ -40,3 +40,11 @@ def test_native_gpu_builtin_is_lazy_and_classified_for_gpu_scheduling(monkeypatc
     backend = oq.get_backend("gpu")
     assert isinstance(backend, oq.CUDABackend)
     assert backend.capabilities.device_type == "GPU"
+
+
+def test_gpu_batch_rejects_width_before_allocating_device_tensors(monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setattr(oq.CUDABackend, "_options", lambda self, options: options)
+    monkeypatch.setattr(oq.CUDABackend, "_like", lambda self: pytest.fail("GPU allocation"))
+    with pytest.raises(oq.ResourceError, match="working budget"):
+        oq.CUDABackend().run_batch((oq.Circuit(1000),), options=oq.ExecutionOptions())

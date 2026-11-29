@@ -560,48 +560,6 @@ class Model:
             raise ValidationError("predict_quantiles requires a forecast model.")
         return self._decode_prediction(self._predict_raw(inputs, batch_size), "quantiles")
 
-    def select_predictor(
-        self,
-        baselines,
-        inputs,
-        targets,
-        *,
-        loss=None,
-        loss_bound=None,
-        costs,
-        max_cost,
-        min_gain=0,
-        confidence=0.95,
-        batch_size=256,
-    ):
-        """Compare fitted predictors on a calibration set reserved after model selection."""
-        from .selection import _prediction_loss, select_predictor
-
-        if self.trainer is None:
-            raise ValidationError("Call fit before selecting a predictor.")
-        if loss is None:
-
-            def loss(y, prediction):
-                return _prediction_loss(y, prediction, self.task)
-
-            if loss_bound is None and self.task == "classification":
-                loss_bound = 1
-        if loss_bound is None:
-            raise ValidationError("Predeclare a valid loss_bound for the calibration task.")
-        return select_predictor(
-            self.predict,
-            baselines,
-            inputs,
-            targets,
-            loss=loss,
-            loss_bound=loss_bound,
-            costs=costs,
-            max_cost=max_cost,
-            min_gain=min_gain,
-            confidence=confidence,
-            batch_size=batch_size,
-        )
-
     def save(self, path):
         """Atomically save configuration, training state, history and shuffle RNG."""
         from ._checkpoint import save_model

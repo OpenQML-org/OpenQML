@@ -281,3 +281,7 @@ def test_lindblad_admission_error_bounds_and_invalid_physical_inputs():
         plan.evolve([[0.3]], [[0.2]], state=np.diag([1.1, -0.1]))
     with pytest.raises(oq.ResourceError, match="substeps"):
         plan.evolve([[0.3]], [[0.2]], tolerance=1e-12)
+    with pytest.raises(oq.ValidationError, match="Durations.*2 time intervals"):
+        plan.evolve([[0.3], [0.1]], [[0.2], [0.1]], [1, 2, 3])
+    with pytest.raises(oq.ValidationError, match="Time mask.*2 time intervals"):
+        plan.uncertainty_bound([[0.3], [0.1]], [[0.2], [0.1]], mask=[True, True, False])

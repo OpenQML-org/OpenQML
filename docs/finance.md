@@ -1,9 +1,8 @@
 # Quantitative finance
 
-`openqml.finance` connects hybrid models and the shared compute service to
-financial objectives. It provides native NumPy, PyTorch and JAX calculations;
-forecast and scenario architectures also build ordinary Flax models. No market
-data, broker connection or extra core dependency is installed.
+Use `openqml.finance` to estimate factor risk, allocate portfolios, and price
+options. Supply your own returns, scenarios, or payoff inputs. The main solvers
+accept NumPy, PyTorch, and JAX arrays.
 
 | Task | Interface | Contract |
 | --- | --- | --- |
