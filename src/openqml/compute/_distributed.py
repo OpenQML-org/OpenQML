@@ -11,11 +11,11 @@ import math
 import time
 from dataclasses import dataclass, field
 
-from ..errors import MissingDependencyError, ResourceError, ValidationError
+from ..errors import BackendError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
 from ._contraction import TensorNetworkPlan
-from .kernel import memory_budget
+from .kernel import compute_context, compute_operation, get_compute_kernel, memory_budget
 
 
 @dataclass(frozen=True)
@@ -180,6 +180,7 @@ class DistributedTensorPlan:
     rematerialize: bool = True
     _plan: object = field(init=False, repr=False)
     _schedules: tuple = field(init=False, repr=False)
+    _layout_digest: bytes = field(init=False, repr=False)
     working_bytes_per_rank: int = field(init=False)
     estimated_communication_bytes: int = field(init=False)
     estimated_seconds: float = field(init=False)
@@ -234,9 +235,17 @@ class DistributedTensorPlan:
             slices = 1 << len(graph[4])
             traffic += comm * slices
             seconds += elapsed * slices
+        # Include contraction and slicing order, since equal circuits can use
+        # different tensor options and consequently enter different collectives.
+        layout_digest = hashlib.sha256(
+            repr(
+                (plan.circuit, plan.observables, tuple(g[:5] for g in plan._graphs), schedules)
+            ).encode()
+        ).digest()
         for name, value in (
             ("_plan", plan),
             ("_schedules", tuple(schedules)),
+            ("_layout_digest", layout_digest),
             ("working_bytes_per_rank", plan._metadata_bytes + max(peak, 16)),
             ("estimated_communication_bytes", traffic),
             ("estimated_seconds", seconds),
@@ -266,41 +275,21 @@ class DistributedTensorPlan:
             "performance_evidence": "planning_estimates_only",
         }
 
-    def evaluate(self, bindings=None, *, mesh, like, batch_shape=None, return_report=False):
-        """Collective call with identical inputs and loss on every tensor rank.
+    def _prepare_call(self, bindings, mesh, device, like, batch_shape, torch):
+        from ..sim.pauli import _prepare_bindings
 
-        Replicated parameters receive the full first-order derivative once.
-        Higher-order distributed derivatives are rejected explicitly; use the
-        local TensorNetworkPlan for Hessians. Use a separate
-        data-parallel process group for DDP; do not average these tensor ranks.
-        All ranks must also participate in backward/checkpoint recomputation.
-        """
-        try:
-            import torch
-            import torch.distributed as dist
-            from torch.distributed.tensor import DTensor, Replicate, Shard
-        except ImportError as exc:
-            raise MissingDependencyError(
-                "Distributed contractions require PyTorch >= 2.5."
-            ) from exc
-        if not dist.is_initialized():
-            raise ValidationError(
-                "Initialize the torch process group before distributed evaluation."
-            )
         bits = self.world_size.bit_length() - 1
-        if mesh.size() != self.world_size or tuple(mesh.mesh.shape) != (2,) * bits:
+        if tuple(mesh.mesh.shape) != (2,) * bits:
             raise ValidationError(
                 "DeviceMesh must have binary shape (2, ..., 2) matching world_size."
             )
-        if not isinstance(like, torch.Tensor) or like.dtype not in (torch.float32, torch.float64):
+        if (
+            not isinstance(like, torch.Tensor)
+            or like.dtype not in (torch.float32, torch.float64)
+            or like.device != device
+        ):
             raise ValidationError("like must be a float32/float64 Torch tensor on the rank device.")
-        if mesh.device_type != like.device.type:
-            raise ValidationError("DeviceMesh and input tensor device types differ.")
-        if like.device.type not in {"cpu", "cuda"}:
-            raise ValidationError("Distributed contractions support CPU/Gloo or CUDA/NCCL.")
-        from ..sim.pauli import _prepare_bindings
-
-        _, _, shape = _prepare_bindings(
+        _, local, shape = _prepare_bindings(
             bindings,
             "torch",
             like,
@@ -315,54 +304,127 @@ class DistributedTensorPlan:
             > memory_budget(self.max_memory_mb) * 2**20
         ):
             raise ResourceError("Distributed batch exceeds the per-rank memory budget.")
-        cuda = like.device.type == "cuda"
-        if cuda and (not torch.cuda.is_available() or dist.get_backend() != "nccl"):
-            raise ResourceError("CUDA distributed contractions require actual CUDA/NCCL.")
-        if cuda and like.device.index != torch.cuda.current_device():
-            raise ValidationError("Set the current CUDA device to this rank's input device.")
-        # Verify collective ordering and replicated inputs before launching any
-        # layout-specific collective. No parameter values enter the report.
-        fingerprint = hashlib.sha256(
+        self._plan._check_batch(rows, len(local))
+
+        fingerprint = hashlib.sha256(self._layout_digest)
+        autocast = torch.is_autocast_enabled(device.type)
+        fingerprint.update(
             repr(
-                (self._plan.circuit, self._plan.observables, self._schedules, batch_shape)
+                (
+                    shape,
+                    like.dtype,
+                    self.rematerialize,
+                    torch.is_grad_enabled(),
+                    torch.is_inference_mode_enabled(),
+                    torch.get_autocast_dtype(device.type) if autocast else None,
+                )
             ).encode()
         )
-        for key, value in sorted((bindings or {}).items()):
-            fingerprint.update(key.encode())
-            if not isinstance(value, torch.Tensor) or value.device != like.device:
+        items = tuple(sorted((bindings or {}).items()))
+        for key, value in items:
+            if not isinstance(value, torch.Tensor) or value.device != device:
                 raise ValidationError("Distributed bindings must be tensors on the rank device.")
-            fingerprint.update(str((tuple(value.shape), value.dtype)).encode())
-            fingerprint.update(value.detach().cpu().contiguous().numpy().tobytes())
-        digest = fingerprint.digest()
-        signature = torch.tensor(list(digest), device=like.device, dtype=torch.uint8)
-        signatures = [torch.empty_like(signature) for _ in range(self.world_size)]
-        mismatch = torch.zeros((), dtype=torch.int32, device=like.device)
-        for axis in range(mesh.ndim):
-            pair = signatures[:2]
-            dist.all_gather(pair, signature, group=mesh.get_group(axis))
-            if any(not torch.equal(signature, other) for other in pair):
-                mismatch.fill_(1)
-        for axis in range(mesh.ndim):
-            dist.all_reduce(mismatch, op=dist.ReduceOp.MAX, group=mesh.get_group(axis))
-        if mismatch.item():
+            fingerprint.update(
+                repr((key, tuple(value.shape), value.dtype, value.requires_grad)).encode()
+            )
+            raw = value.detach().cpu().resolve_neg().reshape(-1).contiguous().view(torch.uint8)
+            fingerprint.update(raw.numpy().data)
+        return shape, items, fingerprint.digest()
+
+    @compute_operation
+    def evaluate(self, bindings=None, *, mesh, like, batch_shape=None, return_report=False):
+        """Collective call with identical inputs and loss on every tensor rank.
+
+        Replicated parameters receive the full first-order derivative once.
+        Higher-order distributed derivatives are rejected explicitly; use the
+        local TensorNetworkPlan for Hessians. Use a separate
+        data-parallel process group for DDP; do not average these tensor ranks.
+        Supply the same initialized mesh on all participating ranks. Input
+        validation is collective. All ranks must also participate in
+        backward/checkpoint recomputation.
+        """
+        try:
+            import torch
+            import torch.distributed as dist
+            from torch.distributed.tensor import DTensor, Replicate, Shard
+        except ImportError as exc:
+            raise MissingDependencyError(
+                "Distributed contractions require PyTorch >= 2.5."
+            ) from exc
+        if not dist.is_initialized():
             raise ValidationError(
-                "Tensor ranks must use identical plans, bindings and batch shapes."
+                "Initialize the torch process group before distributed evaluation."
+            )
+        from torch.distributed.device_mesh import DeviceMesh
+
+        if not isinstance(mesh, DeviceMesh) or mesh.get_coordinate() is None:
+            raise ValidationError("The current rank must belong to the supplied DeviceMesh.")
+        if mesh.device_type not in {"cpu", "cuda"}:
+            raise ValidationError("Distributed contractions support CPU/Gloo or CUDA/NCCL.")
+        groups = tuple(mesh.get_group(axis) for axis in range(mesh.ndim))
+        cuda = mesh.device_type == "cuda"
+        if cuda and (
+            not torch.cuda.is_available()
+            or any(
+                dist.get_backend(group) != "nccl"
+                and "cuda:nccl" not in dist.get_backend_config(group).split(",")
+                for group in groups
+            )
+        ):
+            raise ResourceError("CUDA distributed contractions require actual CUDA/NCCL.")
+        device = torch.device("cuda", torch.cuda.current_device()) if cuda else torch.device("cpu")
+        kernel = get_compute_kernel()
+
+        # Even when local validation fails, every member enters the same
+        # collectives. Reduce both byte maxima and complemented byte maxima
+        # to detect unequal plans and replicated inputs across the entire mesh.
+        failures = (ValidationError, ResourceError, BackendError)
+        error = None
+        try:
+            shape, items, digest = self._prepare_call(
+                bindings, mesh, device, like, batch_shape, torch
+            )
+            status = 0
+        except Exception as exc:
+            error = exc
+            status = 3
+            if isinstance(exc, ValidationError):
+                status = 1
+            elif isinstance(exc, ResourceError):
+                status = 2
+            digest = bytes(32)
+        packet = torch.tensor(
+            [status, *digest, *(255 - b for b in digest)], device=device, dtype=torch.uint8
+        )
+        for group in groups:
+            dist.all_reduce(packet, op=dist.ReduceOp.MAX, group=group)
+        failed, *signature = packet.tolist()
+        if failed:
+            if status == failed:
+                raise error
+            raise failures[failed - 1]("A tensor rank rejected the distributed contraction inputs.")
+        if any(a + b != 255 for a, b in zip(signature[:32], signature[32:], strict=True)):
+            raise ValidationError(
+                "Tensor ranks must use identical plans, bindings, batch shapes and execution modes."
             )
         executor = _DTensorExecutor(self, mesh, DTensor, Replicate, Shard)
-        keys, values = tuple(bindings or {}), tuple((bindings or {}).values())
+        keys = tuple(key for key, _ in items)
+        values = tuple(value for _, value in items)
 
         def forward(*arguments):
-            return self._plan._evaluate(
-                dict(zip(keys, arguments, strict=True)),
-                backend="torch",
-                like=like,
-                batch_shape=batch_shape,
-                _executor=executor,
-            )
+            with compute_context(kernel=kernel):
+                return self._plan._evaluate(
+                    dict(zip(keys, arguments, strict=True)),
+                    backend="torch",
+                    like=like,
+                    batch_shape=shape,
+                    _executor=executor,
+                )
 
-        if cuda:
-            torch.cuda.synchronize(like.device)
-        start = time.perf_counter()
+        if return_report:
+            if cuda:
+                torch.cuda.synchronize(like.device)
+            start = time.perf_counter()
         if self.rematerialize and any(v.requires_grad for v in values):
             from torch.utils.checkpoint import checkpoint
 
@@ -395,7 +457,9 @@ class DistributedTensorPlan:
             torch.cuda.synchronize(like.device)
         report = {
             "execution_kind": "cuda_nccl" if cuda else "cpu_correctness_only",
-            "rank": sum(bit << (bits - 1 - axis) for axis, bit in enumerate(mesh.get_coordinate())),
+            "rank": sum(
+                bit << (mesh.ndim - 1 - axis) for axis, bit in enumerate(mesh.get_coordinate())
+            ),
             "world_size": self.world_size,
             "device": str(like.device),
             "torch_version": torch.__version__,

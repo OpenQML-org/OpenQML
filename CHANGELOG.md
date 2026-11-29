@@ -1,5 +1,13 @@
 # Changes
 
+## 0.41.1
+
+- Specialize raw Torch graphs on the active compute policy so cached graphs
+  respect scoped workspace ceilings. Checked callables keep their pinned kernel.
+- Validate distributed tensor inputs collectively within each device mesh.
+  Check contraction layouts, replicated bindings and execution modes before
+  contraction, and keep the forward budget during backward recomputation.
+
 ## 0.41.0
 
 - Train Born classifiers with the likelihood of the measured class and return

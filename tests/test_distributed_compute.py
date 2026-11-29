@@ -81,7 +81,8 @@ def _worker(rank, directory, size, cuda):
         timeout=timedelta(seconds=90),
     )
     try:
-        mesh = init_device_mesh("cuda" if cuda else "cpu", (2,) * (size.bit_length() - 1))
+        names = ("outer", "tensor") if size == 4 else ("tensor",)
+        mesh = init_device_mesh(device.type, (2,) * len(names), mesh_dim_names=names)
         c, obs = (
             circuit(),
             (
@@ -179,6 +180,35 @@ def _worker(rank, directory, size, cuda):
             wrong["w"] += 1
         with pytest.raises(q.ValidationError, match="identical"):
             plan.evaluate(wrong, mesh=mesh, like=like)
+        with pytest.raises(q.ValidationError, match="identical"):
+            plan.evaluate(bindings, mesh=mesh, like=like.float() if rank == 0 else like)
+        # A local validation error must reach every rank, even when the
+        # rejected input could not serve as the preflight tensor's device.
+        with pytest.raises(q.ValidationError, match="like must|tensor rank rejected"):
+            plan.evaluate(bindings, mesh=mesh, like=None if rank == 0 else like)
+        cap = plan.working_bytes_per_rank / 2**21 if rank == 0 else None
+        with q.compute_context(policy=q.ComputePolicy(max_memory_mb=cap)):
+            with pytest.raises(q.ResourceError, match="memory budget|tensor rank rejected"):
+                plan.evaluate(bindings, mesh=mesh, like=like)
+        result = plan.evaluate(bindings, mesh=mesh, like=like)
+        torch.testing.assert_close(result, expected.detach(), atol=2e-12, rtol=2e-12)
+        # The checkpoint uses its forward kernel even after the caller scopes
+        # backward under a different policy.
+        with q.compute_context(policy=q.ComputePolicy(max_memory_mb=cap)):
+            retry = torch.autograd.grad(result.square().sum(), tuple(bindings.values()))
+        for got, wanted in zip(retry, reference, strict=True):
+            torch.testing.assert_close(got, wanted, atol=2e-11, rtol=2e-11)
+        if size == 4:
+            subgroup = mesh["tensor"]
+            subgroup_plan = DistributedTensorPlan(c, obs, 2, hardware())
+            if rank < 2:
+                with pytest.raises(q.ValidationError, match="like must|tensor rank rejected"):
+                    subgroup_plan.evaluate(
+                        bindings, mesh=subgroup, like=None if rank == 0 else like
+                    )
+            else:
+                output = subgroup_plan.evaluate(bindings, mesh=subgroup, like=like)
+                torch.testing.assert_close(output, expected.detach(), atol=2e-12, rtol=2e-12)
     finally:
         dist.destroy_process_group()
 

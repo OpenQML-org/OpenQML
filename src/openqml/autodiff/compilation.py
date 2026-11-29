@@ -101,10 +101,10 @@ def compile_compute(
     elif backend == "torch":
         import torch
 
+        from ..compute._torch import guarded_kernel_identity
+
         def evaluate(*args, **kwargs):
-            # Guard the captured kernel identity as well as the user's function. Separate
-            # checked callables must not reuse a graph with another policy.
-            if get_compute_kernel()._source_id != kernel._source_id:
+            if guarded_kernel_identity() != kernel._source_id:
                 raise ValidationError("Compiled execution changed its kernel snapshot.")
             return function(*args, **kwargs)
 

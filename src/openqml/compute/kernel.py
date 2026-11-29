@@ -184,6 +184,11 @@ class _ByteBudget(NamedTuple):
     max_bytes: int
 
 
+def _byte_budget(memory_mb):
+    numerator, denominator = memory_mb.as_integer_ratio()
+    return _ByteBudget(memory_mb, (numerator << 20) // denominator)
+
+
 @dataclass(frozen=True)
 class _BinaryGEMM:
     left_axes: tuple
@@ -305,9 +310,7 @@ class ComputeKernel:
     def _prepare_budget(self, requested=256):
         if type(requested) in (int, float) and requested == 256:
             return self._default_budget
-        budget = self.memory_budget(requested)
-        numerator, denominator = budget.as_integer_ratio()
-        return _ByteBudget(budget, (numerator << 20) // denominator)
+        return _byte_budget(self.memory_budget(requested))
 
     def admit(self, elements, max_memory_mb=256, *, itemsize=16, work=0, max_work=None):
         # Common eager/static dimensions need neither ABC dispatch nor repeated
@@ -621,13 +624,17 @@ _CHECKED_JAX_CONTEXT = ContextVar("openqml_checked_jax", default=False)
 _CONFIG_LOCK = RLock()
 
 
+def _current_kernel() -> ComputeKernel:
+    return _COMPUTE_CONTEXT.get() or _KERNEL
+
+
 def get_compute_kernel() -> ComputeKernel:
     """Return the shared process-local kernel without discovering devices."""
     if _torch_compiling():
         from ._torch import captured_kernel
 
         return captured_kernel()
-    return _COMPUTE_CONTEXT.get() or _KERNEL
+    return _current_kernel()
 
 
 @contextmanager
@@ -642,9 +649,9 @@ def _checked_jax_context():
 def configure_compute(*, policy=None) -> ComputeKernel:
     """Atomically install a new policy and empty shared metadata cache.
 
-    Configure before starting worker threads or compiling native graphs. Existing
-    Torch/JAX compiled graphs capture their numerical policy at trace time and
-    must be retraced after reconfiguration. No hardware or jobs are accessed.
+    Existing checked callables retain their captured kernel. Raw Torch graphs
+    specialize on the current policy. Retrace raw JAX graphs after reconfiguration.
+    No hardware or jobs are accessed.
     """
     global _KERNEL
     kernel = ComputeKernel(policy)

@@ -274,9 +274,10 @@ the compiled graph and raises their typed errors at the host call boundary.
 `compiler="eager"` selects Torch's eager graph engine for debugging. Put gradient
 and batching transforms inside `function`. Each compiled callable pins its
 kernel; `.graph` exposes lower-level execution (JAX returns error status and
-values). Raw third-party JIT calls follow their native compiler error semantics.
-Internal JAX checkpoints carry error status as data before rematerialization;
-Torch traces immutable policy snapshots without reading task contexts in graphs.
+values). Raw `torch.compile` calls specialize on the current compute policy and
+use Dynamo's native recompilation and error handling when the policy changes.
+Raw JAX JIT calls must be retraced after changing policy. Internal JAX checkpoints
+carry error status as data before rematerialization.
 
 `max_memory_mb=None`, the default, preserves callers' operation-specific
 budgets. A configured ceiling is combined with each requested budget using the
@@ -302,7 +303,9 @@ own contracts. Select precision and solver tolerances for the conditioning of
 the actual problem. `max_memory_mb` describes modeled primal workspaces;
 process RSS, input ingestion, autodiff tapes, allocator pools, library imports
 and vendor workspaces have additional costs. Distributed plans apply their
-workspace accounting per rank. The metadata cache has its own explicit budget.
+workspace accounting per rank and check inputs collectively on the supplied
+mesh before contraction. All mesh members must call in the same order and
+participate in backward. The metadata cache has its own explicit budget.
 
 Selected provider failures propagate. A quantum job is submitted once; the
 runtime chooses eligible devices before submission using the existing cost

@@ -134,3 +134,58 @@ def test_fullgraph_readout_accepts_fresh_values_without_retracing():
         actual = run(torch.tensor(angles, dtype=torch.float64))
         np.testing.assert_allclose(actual.numpy()[:, 0], np.cos(angles), atol=2e-12)
     assert len(captures) == 1
+
+
+@pytest.mark.parametrize("compiler", ["eager", "aot_eager"])
+def test_fullgraph_admission_follows_the_callers_compute_scope(compiler):
+    torch = pytest.importorskip("torch")
+    get_kernel = oq.get_compute_kernel
+
+    def evaluate(value):
+        kernel = get_kernel()
+        budget = kernel._prepare_budget(0.5)
+        return kernel.matmul(value, value, xp=torch) * budget.memory_mb
+
+    run = torch.compile(evaluate, backend=compiler, fullgraph=True)
+    value = torch.eye(4, requires_grad=True)
+    loose = oq.ComputePolicy(max_memory_mb=1)
+    with oq.compute_context(policy=loose):
+        torch.testing.assert_close(run(value), value * 0.5)
+        with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=0.25)):
+            tighter = run(value)
+            torch.testing.assert_close(tighter, value * 0.25)
+            (gradient,) = torch.autograd.grad(tighter.sum(), value)
+            torch.testing.assert_close(gradient, torch.full_like(value, 0.5))
+        with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=16 / 2**20)):
+            with pytest.raises((RuntimeError, AssertionError), match="workspace exceeds"):
+                run(value)
+        torch.testing.assert_close(run(value), value * 0.5)
+
+
+def test_equal_policies_reuse_graphs_and_checked_calls_keep_their_kernel():
+    torch = pytest.importorskip("torch")
+    get_kernel = oq.get_compute_kernel
+    traces = []
+
+    def capture(graph, inputs):
+        traces.append(graph)
+        return graph.forward
+
+    def evaluate(value):
+        return value * get_kernel().memory_budget(0.5)
+
+    policy = oq.ComputePolicy(max_memory_mb=0.25)
+    run = torch.compile(evaluate, backend=capture, fullgraph=True)
+    value = torch.tensor(2.0)
+    with oq.compute_context(policy=policy):
+        assert run(value) == 0.5
+        checked = oq.compile_compute(evaluate, backend="torch", compiler="eager", fullgraph=True)
+        eager = oq.compile_compute(evaluate, backend="torch", disable=True)
+    with oq.compute_context(policy=policy):
+        assert run(value) == 0.5
+    assert len(traces) == 1
+    with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=0.125)):
+        assert run(value) == 0.25
+        assert checked(value) == 0.5
+        assert eager(value) == 0.5
+    assert len(traces) == 2

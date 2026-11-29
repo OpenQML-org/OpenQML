@@ -1,17 +1,49 @@
-"""Resolve a kernel at trace time without putting ContextVar operations in graphs."""
+"""Specialize Torch graphs on the active host compute policy."""
 
+from functools import lru_cache, partial
 from typing import NamedTuple
 
 import torch
+from torch._dynamo.guards import install_guard
+from torch._dynamo.source import GlobalStateSource
+from torch._guards import TracingContext
 
-from .kernel import ComputeKernel, _ByteBudget
+from .kernel import ComputeKernel, _byte_budget, _ByteBudget, _current_kernel, _positive
 
 
-@torch._dynamo.assume_constant_result
-def _policy_snapshot():
-    from .kernel import _COMPUTE_CONTEXT, _KERNEL
+def _install_scope_check(builder, guard, *, read, expected):
+    # Older Dynamo releases use Python guards. Newer releases use a C++
+    # guard manager with a Python callback for values owned by ContextVar.
+    if getattr(builder, "guard_manager", None) is not None:
+        builder.add_python_lambda_leaf_guard_to_root(
+            ["read() == expected"],
+            ["OpenQML compute scope changed"],
+            {"read": read, "expected": expected},
+            is_epilogue=False,
+        )
+    else:
+        from torch._dynamo.guards import GuardCodeList
 
-    kernel = _COMPUTE_CONTEXT.get() or _KERNEL
+        name = read.__name__
+        check = f"__import__({__name__!r}, fromlist=({name!r},)).{name}() == {expected!r}"
+        builder.code.append(GuardCodeList([check], guard))
+
+
+@lru_cache(maxsize=128)
+def _scope_check(read, expected):
+    # Share the immutable callback, while letting each trace own its Guard.
+    return partial(_install_scope_check, read=read, expected=expected)
+
+
+def _capture(read):
+    expected = read()
+    if TracingContext.try_get() is not None:
+        install_guard(GlobalStateSource().make_guard(_scope_check(read, expected)))
+    return expected
+
+
+def _policy_values():
+    kernel = _current_kernel()
     policy = kernel.policy
     return (
         policy.max_memory_mb,
@@ -20,16 +52,27 @@ def _policy_snapshot():
         policy.validation_atol,
         policy.validation_rtol,
         kernel._memory_bytes,
-        kernel._source_id,
     )
 
 
-@torch._dynamo.assume_constant_result
-def _budget_snapshot(requested):
-    from .kernel import _COMPUTE_CONTEXT, _KERNEL
+def _kernel_identity():
+    return _current_kernel()._source_id
 
-    kernel = _COMPUTE_CONTEXT.get() or _KERNEL
-    return tuple(kernel._prepare_budget(requested))
+
+@torch._dynamo.assume_constant_result
+def guarded_kernel_identity():
+    return _capture(_kernel_identity)
+
+
+@torch._dynamo.assume_constant_result
+def _policy_snapshot():
+    return _capture(_policy_values)
+
+
+@torch._dynamo.assume_constant_result
+def _budget_snapshot(requested, cap):
+    requested = _positive(requested, "max_memory_mb")
+    return tuple(_byte_budget(requested if cap is None else min(requested, cap)))
 
 
 class _GraphPolicy(NamedTuple):
@@ -46,7 +89,6 @@ class _GraphKernel(ComputeKernel):
         # Inherited primitives stay identical to the host kernel's operations.
         self._policy = _GraphPolicy(*snapshot[:5])
         self._memory_bytes = snapshot[5]
-        self._source_id = snapshot[6]
         self._default_budget = _ByteBudget(
             min(256.0, self._policy.max_memory_mb)
             if self._policy.max_memory_mb is not None
@@ -55,7 +97,7 @@ class _GraphKernel(ComputeKernel):
         )
 
     def _prepare_budget(self, requested=256):
-        return _ByteBudget(*_budget_snapshot(requested))
+        return _ByteBudget(*_budget_snapshot(requested, self._policy.max_memory_mb))
 
 
 def captured_kernel():

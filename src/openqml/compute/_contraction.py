@@ -506,6 +506,14 @@ class TensorNetworkPlan:
         report["chunks"] = len(reports)
         return result, report
 
+    def _check_batch(self, rows, num_bindings):
+        if (
+            rows > self.batch_capacity
+            or 8 * rows * (num_bindings + len(self.observables))
+            > memory_budget(self.max_memory_mb) * 2**20 - self._metadata_bytes
+        ):
+            raise ResourceError("Tensor network batch exceeds max_memory_mb; reduce the batch.")
+
     def _evaluate(
         self,
         bindings=None,
@@ -526,13 +534,7 @@ class TensorNetworkPlan:
             frozenset(self.circuit.parameters),
             self.active_parameters,
         )
-        rows = max(1, math.prod(shape))
-        if (
-            rows > self.batch_capacity
-            or 8 * rows * (len(local) + len(self.observables))
-            > memory_budget(self.max_memory_mb) * 2**20 - self._metadata_bytes
-        ):
-            raise ResourceError("Tensor network batch exceeds max_memory_mb; reduce the batch.")
+        self._check_batch(max(1, math.prod(shape)), len(local))
         zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
         for value in local.values():
             zero = zero + (value * 0) ** 2
