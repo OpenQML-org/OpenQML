@@ -16,16 +16,12 @@ from ..errors import (
 )
 from ..ir.compiler import _check_circuit_limits, _operation_location
 from ..ir.core import CHANNEL_GATES, UNITARY_GATES, Circuit, _require_circuit, integer
+from ._qasm import _QASM_KEYWORDS
 from .frontends import BUILTIN_FORMATS, get_adapter, import_native, list_formats
 
 FORMATS = BUILTIN_FORMATS
 _ALIASES = {"qasm2": "openqasm2", "qasm3": "openqasm3"}
-_QASM_RESERVED = set(
-    "q c qubit bit input output float int uint angle bool complex const "
-    "gate def extern if else for while switch case default return let "
-    "measure reset barrier include OPENQASM gphase duration stretch "
-    "array readonly mutable ctrl negctrl inv pow pi tau".split()
-)
+_QASM_RESERVED = set(_QASM_KEYWORDS) | {"q", "c"}
 # stdgates.inc shares the global namespace with input declarations. Include the
 # QASM 3.0 names and documented QASM-2 compatibility aliases used by SDK parsers.
 _QASM_RESERVED.update(
@@ -613,6 +609,8 @@ def plan_conversion(
         raise ValidationError("Unknown optimization option.")
 
     if isinstance(value, QuantumProgram):
+        if source is not None and _format(source) != value.framework:
+            raise conversion_error("SOURCE_FORMAT", "Source differs from the captured framework.")
         program = value if bindings is None else value.bind(bindings)
         value, source, bindings = program.native, program.framework, None
         source_options = dict(program.import_options) | dict(source_options or {})

@@ -6,18 +6,48 @@ import pytest
 from openqml import (
     Circuit,
     CirqDensityBackend,
+    ExecutionOptions,
     Hamiltonian,
     Parameter,
     PauliString,
     QiskitEstimatorBackend,
     QiskitSamplerBackend,
     ResourceError,
+    SparseHamiltonian,
+    SparsePauliString,
     estimate,
     expectation,
     expectations_batch,
     parameter_shift_jacobian,
     sample,
 )
+
+
+def test_estimator_omits_zero_columns_and_preserves_result_order():
+    pytest.importorskip("qiskit")
+    from qiskit.primitives import StatevectorEstimator
+
+    calls = []
+    estimator = StatevectorEstimator()
+
+    def submit(pubs, **options):
+        calls.append(len(pubs[0][1]))
+        return estimator.run(pubs, **options)
+
+    backend = QiskitEstimatorBackend(SimpleNamespace(run=submit))
+    circuits = (Circuit(2), Circuit(2).x(1))
+    zero = Hamiltonian((PauliString("IZ", 0.0),))
+    sparse = SparseHamiltonian(
+        (SparsePauliString(2, {1: "Z"}, 0.5), SparsePauliString(2, {}, 0.25))
+    )
+    options = ExecutionOptions()
+    np.testing.assert_array_equal(
+        backend.expectations_batch(circuits, (zero,), options=options), [[0], [0]]
+    )
+    assert not calls
+    result = backend.expectations_batch(circuits, (zero, sparse, zero), options=options)
+    np.testing.assert_allclose(result, [[0, 0.75, 0], [0, -0.25, 0]])
+    assert calls == [1]
 
 
 @pytest.mark.parametrize("value", [1.02, np.nan, np.inf, 1j])

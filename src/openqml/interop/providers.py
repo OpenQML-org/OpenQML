@@ -7,8 +7,8 @@ import numpy as np
 
 from ..compute.kernel import compute_operation, get_compute_kernel
 from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_instance
-from ..ir.core import Circuit, _require_circuit
-from ..ir.observables import Hamiltonian
+from ..ir.core import Circuit, _require_circuit, integer
+from ..ir.observables import _pauli_terms
 from ..runtime.backends import BackendCapabilities, ExecutionOptions, check_effects
 from ..runtime.recovery import BackendJobError, PendingJob, RecoveryPolicy
 from ._parameter_batches import CircuitCache, binding_matrix, parameter_batches
@@ -42,17 +42,42 @@ def _layout(metadata):
     return rows, columns, layouts
 
 
+def _estimator_columns(metadata, columns):
+    bounds = np.asarray(metadata["bounds"])
+    if (
+        bounds.shape != (columns,)
+        or bounds.dtype.kind not in "fiu"
+        or np.any(~np.isfinite(bounds) | (bounds < 0))
+    ):
+        raise ValidationError("Invalid observable bounds.")
+    active = metadata.get("active_columns")
+    if active is None:
+        return bounds, tuple(range(columns))
+    active = tuple(integer(i, "observable column") for i in active)
+    if (
+        tuple(sorted(set(active))) != active
+        or any(i >= columns for i in active)
+        or not set(np.flatnonzero(bounds)).issubset(active)
+    ):
+        raise ValidationError("Invalid active observable columns.")
+    return bounds, active
+
+
 def _estimator_result(results, metadata):
     rows, columns, layouts = _layout(metadata)
+    bounds, active = _estimator_columns(metadata, columns)
+    output = np.zeros((rows, columns), dtype=float)
+    if not active:
+        if len(results):
+            raise BackendError("Unexpected PUB results for zero observables.")
+        return output
     if len(results) != len(layouts):
         raise BackendError("Estimator returned an unexpected number of PUB results.")
-    output = np.empty((rows, columns), dtype=float)
     for indices, pub in zip(layouts, results, strict=True):
         data = np.asarray(pub.data.evs)
-        if data.shape != (columns, len(indices)) or data.dtype.kind not in "fiu":
+        if data.shape != (len(active), len(indices)) or data.dtype.kind not in "fiu":
             raise BackendError("Estimator returned an unexpected PUB broadcast shape or dtype.")
-        output[list(indices)] = data.T
-    bounds = np.asarray(metadata["bounds"])
+        output[np.ix_(indices, active)] = data.T
     policy = get_compute_kernel().policy
     if not np.isfinite(output).all() or (
         metadata.get("bounded_expectations", True)
@@ -117,9 +142,7 @@ def recover_job(receipt, loader, *, recovery=None):
         if metadata["kind"] == "estimator-v2":
             if type(metadata.get("bounded_expectations", True)) is not bool:
                 raise ValueError("Invalid estimator bounds contract.")
-            bounds = np.asarray(metadata["bounds"])
-            if bounds.shape != (columns,) or np.any(np.isnan(bounds) | (bounds < 0)):
-                raise ValueError("Invalid observable bounds.")
+            _estimator_columns(metadata, columns)
         else:
             from ..ir.core import integer
 
@@ -128,7 +151,7 @@ def recover_job(receipt, loader, *, recovery=None):
                 raise ValueError("Invalid classical widths.")
             for width in metadata["widths"]:
                 integer(width, "receipt classical width")
-    except (KeyError, TypeError, ValueError, OverflowError, BackendError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError, BackendError, ValidationError) as exc:
         raise ValidationError("Invalid provider job receipt metadata.") from exc
     pending = PendingJob(
         loader(receipt["job_id"]),
@@ -227,15 +250,36 @@ class QiskitEstimatorBackend:
     def submit_expectations(self, circuits, observables, *, options=None):
         """Submit bound circuit rows once and return a recoverable provider handle."""
         from ..sim.batch import _observables
-        from .adapters._common import dependency
 
         circuits, options = _submission(circuits, self, options, expectation=True)
-        observables = _observables(observables, circuits)
+        observables = _observables(observables, circuits, allow_sparse=True)
         get_compute_kernel().admit(len(circuits) * len(observables), options.max_memory_mb)
-        dependency("qiskit", "qiskit")
-        from qiskit.quantum_info import SparsePauliOp
+        bounds = [sum(abs(term.coefficient) for term in _pauli_terms(obs)) for obs in observables]
+        if not np.isfinite(bounds).all():
+            raise ValidationError("Observable bounds must be finite.")
+        active = tuple(i for i, bound in enumerate(bounds) if bound)
+        metadata = {
+            "kind": "estimator-v2",
+            "shape": (len(circuits), len(observables)),
+            "max_memory_mb": options.max_memory_mb,
+            "bounded_expectations": self.capabilities.bounded_expectations,
+            "bounds": bounds,
+        }
+        if len(active) != len(observables):
+            metadata["active_columns"] = active
+        if not active:
+            from concurrent.futures import Future
 
-        from .adapters.qiskit import to_qiskit
+            job = Future()
+            job.set_result(())
+            metadata["layouts"] = (tuple(range(len(circuits))),)
+            return PendingJob(
+                job, _estimator_result, backend=self.name, metadata=metadata, policy=self.recovery
+            )
+
+        from .adapters.qiskit import _pauli_operator, to_qiskit
+
+        submitted = tuple(observables[i] for i in active)
 
         pubs, layouts = [], []
         for rows, prototype, bindings in parameter_batches(circuits, options.max_memory_mb):
@@ -250,14 +294,9 @@ class QiskitEstimatorBackend:
             native = self._cache.get(prototype, compile_circuit)
 
             def compile_readouts(native=native, prototype=prototype):
-                operators = []
-                for observable in observables:
-                    terms = (
-                        observable.terms if isinstance(observable, Hamiltonian) else (observable,)
-                    )
-                    operators.append(
-                        SparsePauliOp.from_list([(t.paulis[::-1], t.coefficient) for t in terms])
-                    )
+                operators = [
+                    _pauli_operator(observable, prototype.num_qubits) for observable in submitted
+                ]
                 if self.pass_manager is not None:
                     if native.layout is None:
                         if native.num_qubits != prototype.num_qubits:
@@ -269,24 +308,12 @@ class QiskitEstimatorBackend:
                 # Retain native with its ID key, including across concurrent cache clears.
                 return native, tuple(operators)
 
-            _, mapped = self._readouts.get((id(native), observables), compile_readouts)
+            _, mapped = self._readouts.get((id(native), submitted), compile_readouts)
             values = binding_matrix(bindings, (p.name for p in native.parameters), rows=len(rows))
             # Observable (M,1) and parameter (B,) shapes broadcast to (M,B).
             pubs.append((native, [[operator] for operator in mapped], values))
             layouts.append(rows)
-        metadata = {
-            "kind": "estimator-v2",
-            "shape": (len(circuits), len(observables)),
-            "layouts": layouts,
-            "max_memory_mb": options.max_memory_mb,
-            "bounded_expectations": self.capabilities.bounded_expectations,
-            "bounds": [
-                sum(abs(t.coefficient) for t in o.terms)
-                if isinstance(o, Hamiltonian)
-                else abs(o.coefficient)
-                for o in observables
-            ],
-        }
+        metadata["layouts"] = layouts
         return _submit_job(
             lambda: self.estimator.run(pubs, precision=self.precision),
             _estimator_result,
@@ -444,6 +471,11 @@ class CirqDensityBackend:
         ).final_density_matrix
 
     def expectations_batch(self, circuits, observables, *, options):
+        from ..sim.batch import _observables
+
+        observables = _observables(observables, circuits, allow_sparse=True)
+        if not circuits:
+            return np.empty((0, len(observables)))
         if any(c.has_measurements for c in circuits):
             from ..sim.dense import _TensorOps
             from ..sim.density import _expectations_from_density, density_matrix

@@ -369,6 +369,15 @@ def test_checkpoint_tensor_headers_are_checked_before_model_construction(
         oq.Model.load(path, backend="torch", max_bytes=1 << 20)
 
 
+def test_sympy_import_requires_an_expression_object():
+    sympy = pytest.importorskip("sympy")
+    from openqml.adapters._common import sympy_expression
+
+    with pytest.raises(oq.ConversionError, match="SYMBOLIC_OPERATION"):
+        sympy_expression("pi")
+    assert sympy_expression(sympy.pi).constant == float(sympy.pi)
+
+
 def test_sympy_shared_graph_import_avoids_recursive_free_symbol_scans(monkeypatch):
     sympy = pytest.importorskip("sympy")
     from openqml.adapters._common import sympy_expression, to_sympy

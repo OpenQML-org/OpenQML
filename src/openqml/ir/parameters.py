@@ -294,9 +294,10 @@ def _differentiate(value, name):
                 result = da * b + a * db
             elif current.op == "div":
                 result = (da * b - a * db) / b**2
-            elif _constant(b):
-                exponent = real(b.evaluate({}))
-                result = exponent * a ** (exponent - 1) * da
+            elif _constant(db) and db.constant == 0:
+                result = b * a ** (b - 1) * da
+            elif _constant(da) and da.constant == 0:
+                result = current * db * a.log()
             else:
                 result = current * (db * a.log() + b * da / a)
         derivatives[key] = result

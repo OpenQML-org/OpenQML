@@ -191,8 +191,12 @@ class _Namespace(ModuleType):
 
     def __delattr__(self, name):
         if name in self.__dict__["_namespace_forwarded"]:
-            delattr(import_module(self.__dict__["_namespace_implementation"]), name)
-            self.__dict__["_namespace_forwarded"].discard(name)
+            try:
+                delattr(import_module(self.__dict__["_namespace_implementation"]), name)
+            finally:
+                self.__dict__["_namespace_forwarded"].discard(name)
+                self.__dict__.pop(name, None)
+            return
         if name in self.__dict__:
             return super().__delattr__(name)
         delattr(import_module(self.__dict__["_namespace_implementation"]), name)

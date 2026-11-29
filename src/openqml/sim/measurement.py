@@ -367,6 +367,8 @@ class ShotBackend:
             channels=native.channels,
             reset=native.reset,
             classical_control=native.classical_control,
+            runtime_loops=native.runtime_loops,
+            mid_circuit_measurements=native.mid_circuit_measurements,
             measurement_expectations=True,
         )
 

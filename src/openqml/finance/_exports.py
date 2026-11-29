@@ -117,6 +117,8 @@ PUBLIC = [
 MODULES = {
     "entropic": ".entropic",
     "tail": ".tail",
+    "execution_risk": ".execution_risk",
+    "expectiles": ".expectiles",
     "multiperiod": ".multiperiod",
     "scenario_tree": ".scenario_tree",
     "transport": ".transport",

@@ -30,6 +30,11 @@ def assert_same_unitary(left, right, bindings=None):
         )
 
 
+def test_near_diagonal_matrix_lowering_keeps_both_diagonal_phases():
+    circuit = Circuit(1).unitary([[1, 0], [1e-12, 1j]], 0)
+    assert_same_unitary(circuit, decompose(circuit, basis=("u", "x")))
+
+
 @pytest.mark.parametrize("gate", sorted(UNITARY_GATES - {"unitary"}))
 @pytest.mark.parametrize("entangler", ["cx", "cz"])
 def test_every_gate_lowers_to_restricted_basis_with_full_phase(gate, entangler):

@@ -341,6 +341,15 @@ def _kernel(circuit, component, alg):
                 else:
                     output.pop(key, None)
 
+            if op.name == "classical_set":
+                bit = 1 << classical[op.clbits[0]]
+                written = bit if op.params[0].constant else 0
+                for (input_index, ket, bra, record), value in current.items():
+                    alg.charge(1 + len(value))
+                    put((input_index, ket, bra, (record & ~bit) | written), value)
+                current = output
+                continue
+
             masks = tuple(1 << (n - quantum[q] - 1) for q in op.qubits)
             clear = sum(masks)
 

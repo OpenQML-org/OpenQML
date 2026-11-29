@@ -9,6 +9,12 @@ import openqml as q
 from openqml import finance as f
 
 
+@pytest.mark.parametrize("shape", [(), (2, 0)])
+def test_quantile_loss_requires_a_nonempty_asset_axis(shape):
+    with pytest.raises(q.ValidationError, match="assets"):
+        f.quantile_loss(np.zeros(shape + (2,)), np.zeros(shape), (0.25, 0.75))
+
+
 def test_fixed_cardinality_exact_matches_exhaustive_cost_and_tie_order():
     rng = np.random.default_rng(93)
     n = 8

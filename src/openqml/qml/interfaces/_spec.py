@@ -151,7 +151,7 @@ class LayerSpecMixin:
         from ...ir.templates import hardware_efficient
 
         spec = hardware_efficient(num_qubits, depth, wire_order=wire_order)
-        return cls(spec.circuit, spec.input_parameters, spec.weight_parameters, **kwargs)
+        return cls.from_spec(spec, **kwargs)
 
     @classmethod
     def from_program(
@@ -180,8 +180,9 @@ class LayerSpecMixin:
     def from_spec(cls, spec, **kwargs):
         if not isinstance(spec, LayerSpec):
             raise ValidationError("from_spec requires a LayerSpec.")
+        observables = kwargs.pop("observables", spec.observables)
         return cls(
-            spec.circuit, spec.input_parameters, spec.weight_parameters, spec.observables, **kwargs
+            spec.circuit, spec.input_parameters, spec.weight_parameters, observables, **kwargs
         )
 
     def to_spec(self):

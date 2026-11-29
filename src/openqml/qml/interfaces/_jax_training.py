@@ -159,7 +159,7 @@ def make_train_step(
         finite = jnp.isfinite(loss) & jnp.isfinite(norm)
         if max_grad_norm is not None:
             factor = jnp.minimum(1.0, max_grad_norm / jnp.maximum(norm, 1e-30))
-            gradient = jax.tree_util.tree_map(lambda x: x * factor, gradient)
+            gradient = jax.tree_util.tree_map(lambda x: x * factor.astype(x.real.dtype), gradient)
 
         def update(state):
             params, opt_state = state

@@ -1,5 +1,22 @@
 # Changes
 
+## 0.42.1
+
+- Preserve near-diagonal unitary phases, validate nested IR versions and
+  matrix entries, and keep deterministic stores in simulation and verification.
+- Bound checkpoint member reads and tensor references. Accept symbolic SDK
+  expression objects directly without evaluating text.
+- Validate OpenQASM register declarations, identifiers and numeric literals.
+  Capture, bind and execute OpenQASM text through `QuantumProgram`.
+- Quote actual submission batches and shared gradient phases. Preserve sparse
+  provider readouts and fill zero Estimator columns without submitting them.
+- Enforce active memory budgets on prepared contractions and adjoints. Reuse
+  admitted JAX execution plans and skip contractions for empty batches.
+- Validate quantile and allocation inputs, and compute Torch path-tail JVPs
+  through the implicit solve. Preserve Flax parameter dtypes, mixed-dtype
+  gradient clipping, and independent JAX sampling calls.
+- Skip shifted circuits during inference and ship the namespace type stubs.
+
 ## 0.42.0
 
 - Keep attention statistics in float32 under AMP and check graph indices in

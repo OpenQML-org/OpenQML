@@ -8,17 +8,16 @@ from typing import Any
 
 from ..errors import ConversionError, MissingDependencyError, ValidationError, conversion_error
 from ..ir.core import Circuit
+from ._qasm import DEFAULT_MAX_REGISTER_BITS
 
 
 def detect_framework(value):
     if isinstance(value, Circuit):
         return "ir"
-    if isinstance(value, str):
-        import re
+    if isinstance(value, str) and value.lstrip().startswith(("OPENQASM", "//", "/*")):
+        from ._qasm import clean_source, validate_header
 
-        header = re.match(r"\s*OPENQASM\s+([23])(?:\.\d+)?\s*;", value)
-        if header:
-            return "openqasm" + header[1]
+        return f"openqasm{validate_header(clean_source(value))}"
     modules = tuple(base.__module__ for base in type(value).__mro__)
     if any(module.startswith("qiskit") for module in modules):
         return "qiskit"
@@ -64,7 +63,7 @@ class QuantumProgram:
         include_paths=(),
         max_source_bytes=2_000_000,
         max_operations=100_000,
-        max_register_bits=None,
+        max_register_bits=DEFAULT_MAX_REGISTER_BITS,
         max_depth=64,
         max_matrix_qubits=10,
         max_include_depth=16,

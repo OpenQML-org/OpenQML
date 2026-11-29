@@ -103,7 +103,7 @@ class _Root(torch.autograd.Function):
 
     @staticmethod
     def jvp(ctx, _plan, *tangents):
-        from .tail import _geometry, _stationarity
+        from .tail import _geometry, _stationarity_tangent
 
         *parameters, output = ctx.saved_tensors
         tangents = tuple(
@@ -111,9 +111,7 @@ class _Root(torch.autograd.Function):
             for x, dx in zip(parameters, tangents, strict=True)
         )
         ops, (h, n) = Ops(parameters[0]), parameters[0].shape[-2:]
-        variation = torch.func.jvp(
-            lambda *p: _stationarity(output, p, ctx.plan, ops), tuple(parameters), tangents
-        )[1]
+        variation = _stationarity_tangent(output, parameters, tangents, ctx.plan, ops)
         diagonal, factors, mass = _geometry(output, parameters, ctx.plan, ops)
         return linear_solve(diagonal, factors, mass, parameters[5], -variation, h, n, ctx.plan)
 

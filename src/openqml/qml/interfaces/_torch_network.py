@@ -105,7 +105,7 @@ class _QuantumExecution:
             inputs = inputs.to(dtype=weights.dtype)
             bindings = {name: inputs[..., i] for i, name in enumerate(self.spec.input_parameters)}
             bindings.update(
-                {name: weights[i] for i, name in enumerate(self.spec.weight_parameters)}
+                {name: weights[..., i] for i, name in enumerate(self.spec.weight_parameters)}
             )
             with torch.autocast(inputs.device.type, enabled=False):
                 return self.plan.evaluate(bindings, mesh=self.mesh, like=weights).to(output_dtype)

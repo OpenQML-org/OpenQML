@@ -13,6 +13,7 @@ from threading import RLock
 
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
+from ..ir.observables import _pauli_sites, _pauli_terms
 from ..ir.parameters import real
 
 
@@ -249,15 +250,7 @@ class ExecutionCost:
 
 
 def _norm(observables):
-    from ..ir.observables import Hamiltonian
-
-    return max(
-        (
-            sum(abs(t.coefficient) for t in (o.terms if isinstance(o, Hamiltonian) else (o,)))
-            for o in observables
-        ),
-        default=1,
-    )
+    return max((sum(abs(t.coefficient) for t in _pauli_terms(o)) for o in observables), default=1)
 
 
 def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=False):
@@ -276,7 +269,10 @@ def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=Fal
         slack = policy.max_rmse**2 - bias**2
         if slack <= 0 and (variance or bias > policy.max_rmse):
             raise ResourceError("Noise bias cannot meet max_rmse by adding shots.")
-        needed = max(profile.min_shots, math.ceil(variance / slack) if variance else 1)
+        ratio = variance / slack if variance else 0
+        if not math.isfinite(ratio) or ratio > profile.max_shots:
+            raise ResourceError("Required shots exceed the provider's configured shot range.")
+        needed = max(profile.min_shots, math.ceil(ratio))
         if adjustable_shots:
             shots = needed
         elif shots < needed:
@@ -286,21 +282,50 @@ def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=Fal
     if shots and not profile.min_shots <= shots <= profile.max_shots:
         raise ResourceError("Required shots exceed the provider's configured shot range.")
     rmse = math.sqrt(bias**2 + (variance / shots if shots else 0))
+    totals = [0] * 5
+    for _, repeats, phase in _execution_phases(profile, request, exact, shots):
+        for i, value in enumerate(phase):
+            totals[i] += value * repeats
+    wall, cost, count, physical, jobs = totals
+    work = request.workload
+    wall += work.steps * work.classical_seconds_per_step
+    cost += work.steps * work.classical_cost_per_step
+    margin = 1 + policy.risk_sigma * profile.relative_uncertainty
+    return ExecutionCost(
+        wall,
+        wall * margin,
+        cost,
+        cost * margin,
+        rmse,
+        shots,
+        physical,
+        count,
+        jobs,
+        profile.source,
+        pricing_known=profile.cost_per_second is not None,
+        queue_known=profile.queue_seconds is not None,
+        noise_known=exact or profile.noise_bias is not None,
+    )
+
+
+def _execution_phases(profile, request, exact, shots):
     work = request.workload
     rows = max(len(request.circuits), work.batch_size or 0)
-    from ..ir.observables import Hamiltonian
-
-    words = {
-        term.paulis
-        for observable in request.observables
-        for term in (observable.terms if isinstance(observable, Hamiltonian) else (observable,))
-        if term.coefficient and set(term.paulis) != {"I"}
-    }
-    groups = 1 if exact else (profile.measurement_groups or max(1, len(words)))
+    groups = 1
+    if not exact:
+        groups = profile.measurement_groups or max(
+            1,
+            len(
+                {
+                    sites
+                    for obs in request.observables
+                    for term in _pauli_terms(obs)
+                    if term.coefficient and (sites := _pauli_sites(term))
+                }
+            ),
+        )
 
     def provider_phase(count):
-        if not count:
-            return 0, 0, 0, 0, 0
         physical = math.ceil(count * groups * shots * profile.mitigation_overhead)
         # All optimizer steps are sequential. Only jobs within a phase may
         # overlap, and a partial final wave cannot borrow future step work.
@@ -331,14 +356,6 @@ def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=Fal
         )
         return wall, cost, count * groups, physical, jobs
 
-    def phase(count, chunk=None):
-        if not count:
-            return (0,) * 5
-        client_size = min(count, work.submission_batch_size or count, chunk or count)
-        full, tail = divmod(count, client_size)
-        a, b = provider_phase(client_size), provider_phase(tail)
-        return tuple(x * full + y for x, y in zip(a, b, strict=True))
-
     gradient_count = (
         work.native_gradient_evaluations
         if exact and work.native_gradient_evaluations is not None
@@ -351,37 +368,22 @@ def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=Fal
     else:
         full, tail = divmod(rows, work.microbatch_size)
         segments = ((work.microbatch_size, full), (tail, int(tail != 0)))
-    totals = [0] * 5
+    batches = Counter()
     for size, repeats in segments:
         if not repeats:
             continue
         if work.joint_primal_gradient:
-            forward = phase(size * (1 + gradient_count), work.gradient_chunk_size)
-            gradient = (0,) * 5
+            phases = ((size * (1 + gradient_count), work.gradient_chunk_size),)
         else:
-            forward = phase(size)
-            gradient = phase(size * gradient_count, work.gradient_chunk_size)
-        for i, (a, b) in enumerate(zip(forward, gradient, strict=True)):
-            totals[i] += (a + b) * repeats * work.steps
-    wall, cost, count, physical, jobs = totals
-    wall += work.steps * work.classical_seconds_per_step
-    cost += work.steps * work.classical_cost_per_step
-    margin = 1 + policy.risk_sigma * profile.relative_uncertainty
-    return ExecutionCost(
-        wall,
-        wall * margin,
-        cost,
-        cost * margin,
-        rmse,
-        shots,
-        physical,
-        count,
-        jobs,
-        profile.source,
-        pricing_known=profile.cost_per_second is not None,
-        queue_known=profile.queue_seconds is not None,
-        noise_known=exact or profile.noise_bias is not None,
-    )
+            phases = ((size, None), (size * gradient_count, work.gradient_chunk_size))
+        for count, chunk in phases:
+            if count:
+                client = min(count, work.submission_batch_size or count, chunk or count)
+                full, tail = divmod(count, client)
+                batches[client] += full * repeats * work.steps
+                if tail:
+                    batches[tail] += repeats * work.steps
+    return ((rows, repeats, provider_phase(rows)) for rows, repeats in batches.items())
 
 
 def check_cost(cost, policy):

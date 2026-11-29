@@ -238,6 +238,9 @@ def test_absorption_checks_rare_exits_and_detects_probability_leakage():
     retry = oq.Circuit(1).reset(0).ry(2 * np.arcsin(np.sqrt(1e-10)), 0).measure(0, 0)
     loop = oq.Circuit(1).while_loop(None, retry.if_else(guard, oq.Circuit(1).break_loop()))
     np.testing.assert_allclose(oq.density_matrix(loop), np.diag([0, 1]), atol=3e-12)
+    np.testing.assert_allclose(
+        oq.density_matrix(loop, max_loop_steps=100_001), np.diag([0, 1]), atol=3e-12
+    )
     assert oq.plan_conversion(loop, target="json").verify().matched
 
     initial = oq.Circuit(1).h(0).measure(0, 0)

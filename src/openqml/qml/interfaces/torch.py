@@ -270,10 +270,11 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         if inputs.dtype not in {torch.float16, torch.bfloat16, torch.float32, torch.float64}:
             raise ValidationError("Inputs must use a floating-point dtype.")
         output_dtype = inputs.dtype
-        computation_weights = (
-            weights if weights.dtype in {torch.float32, torch.float64} else weights.float()
-        )
-        inputs = inputs.to(dtype=computation_weights.dtype)
+        compute_dtype = torch.promote_types(weights.dtype, inputs.dtype)
+        if compute_dtype in (torch.float16, torch.bfloat16):
+            compute_dtype = torch.float32
+        computation_weights = weights.to(dtype=compute_dtype)
+        inputs = inputs.to(dtype=compute_dtype)
         shape = broadcast_batch_shape(computation_weights, inputs)
         import math
 
@@ -312,7 +313,17 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
                 .to(output_dtype)
             )
         if self.execution_backend != "torch":
-            if self.gradient_method == "batched-shift":
+            if self.gradient_method == "batched-shift" and (
+                (
+                    torch.is_grad_enabled()
+                    and (inputs.requires_grad or computation_weights.requires_grad)
+                )
+                or torch._C._are_functorch_transforms_active()
+                or any(
+                    torch.autograd.forward_ad.unpack_dual(v).tangent is not None
+                    for v in (inputs, computation_weights)
+                )
+            ):
                 from ._torch_stencil import BatchedShiftFunction
 
                 return BatchedShiftFunction.apply(inputs, computation_weights, self)[0].to(

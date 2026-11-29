@@ -8,7 +8,7 @@ import numpy as np
 from ..compute.kernel import get_compute_kernel
 from ..errors import BackendError, OpenQMLError, ValidationError
 from ..ir.core import integer
-from ..ir.observables import Hamiltonian
+from ..ir.observables import _pauli_terms
 
 
 def validate_classical_bits(circuit, bits):
@@ -91,14 +91,7 @@ def validate_expectations(value, batch_size, observables, *, bounded=True):
         raise BackendError("Backend returned invalid batched expectation data.")
     if not bounded:
         return output.astype(float, copy=False)
-    bounds = np.asarray(
-        [
-            sum(abs(t.coefficient) for t in ob.terms)
-            if isinstance(ob, Hamiltonian)
-            else abs(ob.coefficient)
-            for ob in observables
-        ]
-    )
+    bounds = np.asarray([sum(abs(t.coefficient) for t in _pauli_terms(ob)) for ob in observables])
     policy = get_compute_kernel().policy
     if np.any(np.abs(output) > bounds + policy.validation_atol + policy.validation_rtol * bounds):
         raise BackendError("Backend expectation exceeds the observable's spectral bound.")

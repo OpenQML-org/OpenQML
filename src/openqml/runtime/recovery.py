@@ -142,9 +142,12 @@ class PendingJob:
             identifier = identifier() if callable(identifier) else identifier
             if identifier is not None and str(identifier) != self.job_id:
                 raise ValidationError("Retrieved job ID differs from the retained receipt.")
+            result = getattr(restored, "result", None)
+            if not callable(result):
+                raise ValidationError("Retrieved job must provide a callable result().")
             self.job = restored
             try:
-                self._timeout = "timeout" in signature(restored.result).parameters
+                self._timeout = "timeout" in signature(result).parameters
             except (TypeError, ValueError):
                 self._timeout = False
         started, delay = time.monotonic(), self.policy.initial_delay

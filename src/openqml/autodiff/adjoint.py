@@ -300,10 +300,13 @@ class AdjointPlan:
 
     def _chunk_size(self, count, requested):
         size = 128 if requested is None else integer(requested, "batch_chunk_size", 1)
-        size = min(size, max(1, count))
-        if self._row_mib * size > self.max_memory_mb:
-            size = max(1, math.floor(self.max_memory_mb / self._row_mib))
-        return size
+        if not count:
+            return 1
+        budget = memory_budget(self.max_memory_mb)
+        if self._row_mib > budget:
+            raise ResourceError("Adjoint workspace exceeds the active memory budget.")
+        size = min(size, count)
+        return size if self._row_mib * size <= budget else math.floor(budget / self._row_mib)
 
     def expectations(self, bindings_batch, *, batch_chunk_size=None, batch_size=None):
         """Evaluate ordered real readouts directly, without constructing bound IR copies."""

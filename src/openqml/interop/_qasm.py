@@ -5,25 +5,48 @@ import re
 from ..errors import conversion_error
 from ..ir.core import integer
 
+DEFAULT_MAX_REGISTER_BITS = 1_000_000
+_DECIMAL = r"[0-9](?:_?[0-9])*"
+_STRING = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+_QASM_KEYWORDS = frozenset(
+    "OPENQASM include qreg creg opaque qubit bit input output float int uint angle bool "
+    "complex const gate def extern defcalgrammar defcal cal if else for in while switch "
+    "case default break continue return end let measure reset barrier gphase delay "
+    "duration durationof stretch array readonly mutable ctrl negctrl inv pow "
+    "box pragma im pi tau true false".split()
+)
+
+
+def decimal_integer(text, location=None):
+    if len(text) > 4096:
+        raise conversion_error("EXPRESSION_LIMIT", "Decimal literal is too long.", location)
+    try:
+        return int(text)
+    except ValueError as exc:
+        raise conversion_error("EXPRESSION_LIMIT", "Invalid decimal literal.", location) from exc
+
 
 def clean_source(text, max_source_bytes=2_000_000):
     integer(max_source_bytes, "max_source_bytes", 1)
-    if (
-        not isinstance(text, str)
-        or len(text) > max_source_bytes
-        or len(text.encode("utf-8")) > max_source_bytes
-    ):
+    if not isinstance(text, str) or len(text) > max_source_bytes:
+        raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError as exc:
+        raise conversion_error("SOURCE_ENCODING", "OpenQASM source must be valid UTF-8.") from exc
+    if size > max_source_bytes:
         raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
     # Remove comments without changing strings, line numbers or character offsets.
     output, index = [], 0
     while index < len(text):
-        if text[index] == '"':
+        if text[index] in {'"', "'"}:
             start = index
+            quote = text[index]
             index += 1
             while index < len(text):
                 if text[index] == "\\":
                     index += 2
-                elif text[index] == '"':
+                elif text[index] == quote:
                     index += 1
                     break
                 else:
@@ -70,15 +93,15 @@ def check_literal_registers(text, max_register_bits):
     if max_register_bits is None:
         return
     integer(max_register_bits, "max_register_bits", 1)
-    code = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+    code = re.sub(_STRING, '""', text)
     declarations = re.finditer(
-        r"\b(?:qreg|creg)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]"
-        r"|\b(?:qubit|bit)\s*(?:\[\s*(\d+)\s*\])?\s+[A-Za-z_]\w*",
+        rf"\b(?:qreg|creg)\s+[^\W\d]\w*\s*\[\s*({_DECIMAL})\s*\]"
+        rf"|\b(?:qubit|bit)\s*(?:\[\s*({_DECIMAL})\s*\])?\s+[^\W\d]\w*",
         code,
     )
     total = 0
     for declaration in declarations:
-        total += int(declaration.group(1) or declaration.group(2) or "1")
+        total += decimal_integer(declaration[1] or declaration[2] or "1")
         if total > max_register_bits:
             raise conversion_error("REGISTER_LIMIT", "Register size exceeds the configured limit.")
 
@@ -99,18 +122,19 @@ def expand_includes(text, include_paths, version, max_source_bytes, max_include_
     if any(not p.is_dir() for p in roots):
         raise conversion_error("INCLUDE_PATH", "Include roots must be directories.")
     remaining = max_source_bytes - len(text.encode("utf-8"))
-    directive = re.compile(r'"(?:\\.|[^"\\])*"|\binclude\b(?:\s*"([^"\n]+)"\s*;)?')
+    directive = re.compile(rf"\binclude\b(?:\s*({_STRING})\s*;)?|{_STRING}")
     standard = "qelib1.inc" if version == 2 else "stdgates.inc"
 
     def expand(code, parent, stack):
         nonlocal remaining
         pieces, end = [], 0
         for match in directive.finditer(code):
-            filename = match.group(1)
-            if filename is None:
-                if not match.group().startswith('"'):
+            quoted_path = match[1]
+            if quoted_path is None:
+                if match.group()[0] not in {'"', "'"}:
                     raise conversion_error("SYNTAX", "Malformed include directive.")
                 continue
+            filename = quoted_path[1:-1]
             if filename == standard:
                 continue
             if not roots:

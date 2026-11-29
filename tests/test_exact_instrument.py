@@ -137,6 +137,14 @@ def test_unobserved_internal_histories_merge_but_final_classical_records_do_not(
     assert not oq.prove_equivalence(oq.Circuit(1), oq.Circuit(1).reset(0)).proven
 
 
+def test_exact_instrument_compares_final_classical_stores():
+    body = oq.Circuit(1).h(0).measure(0, 0)
+    circuit = body.classical_set(0, 1)
+    same = body.classical_set(0, 0).classical_set(0, 1)
+    assert oq.prove_equivalence(circuit, same).proven
+    assert not oq.prove_equivalence(circuit, body.classical_set(0, 0)).proven
+
+
 def test_symbolic_feedback_decomposition_and_conditional_global_phase():
     theta = oq.Parameter("theta")
     prefix = oq.Circuit(2).h(0).measure(0, 0)

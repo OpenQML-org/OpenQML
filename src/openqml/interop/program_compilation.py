@@ -363,11 +363,7 @@ def compile_program(
         source = value.framework
         value = value.native
     if source is None:
-        source = (
-            "openqasm3"
-            if isinstance(value, str) and re.match(r"\s*OPENQASM\s+3", value)
-            else detect_framework(value)
-        )
+        source = detect_framework(value)
     source, target = _format(source), _format(target)
     native = (
         source in {"qiskit", "openqasm3"} and target in {"qiskit", "openqasm3"} and strategy != "ir"

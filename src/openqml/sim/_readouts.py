@@ -1,7 +1,7 @@
 """Shared exact Pauli readouts without retained states or full-state constants."""
 
 from ..errors import ValidationError
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import PauliString, SparsePauliString, _pauli_terms
 
 
 def _diagonal_value(diagonal, mask, num_qubits):
@@ -42,15 +42,20 @@ def _evaluate_readouts(observables, num_qubits, ops, anchor, diagonal, pauli):
     """
     routes, words = [], {}
     for observable in observables:
-        terms = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
         route = []
-        for term in terms:
-            if not isinstance(term, PauliString) or len(term.paulis) != num_qubits:
+        for term in _pauli_terms(observable):
+            if isinstance(term, PauliString) and len(term.paulis) == num_qubits:
+                word = term.paulis
+            elif isinstance(term, SparsePauliString) and term.num_qubits == num_qubits:
+                labels = ["I"] * num_qubits
+                for wire, label in term.sites:
+                    labels[wire] = label
+                word = "".join(labels)
+            else:
                 raise ValidationError("Observable width must equal the circuit's qubit count.")
             if term.coefficient:
-                if term.paulis not in words:
-                    words[term.paulis] = None
-                route.append((term.paulis, term.coefficient))
+                words.setdefault(word, None)
+                route.append((word, term.coefficient))
         routes.append(route)
     masks = {
         word: sum(1 << (num_qubits - q - 1) for q, p in enumerate(word) if p == "Z")

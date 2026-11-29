@@ -11,7 +11,7 @@ import numpy as np
 from ..errors import ResourceError, ValidationError
 from ..ir._serialization import load_json
 from ..ir.core import integer
-from ._archive import check_npz_payload
+from ._archive import check_npz_payload, read_zip_member
 from ._model_tasks import model_task
 from .architecture import HybridArchitecture
 
@@ -54,7 +54,7 @@ def _tensor_tree(value, arrays):
     )
 
 
-def _restore_tree(tree, arrays):
+def _restore_tree(tree, arrays, seen):
     import torch
 
     if not isinstance(tree, dict) or len(tree) != 1:
@@ -62,14 +62,17 @@ def _restore_tree(tree, arrays):
     kind, value = next(iter(tree.items()))
     if kind == "tensor":
         index = integer(value, "tensor index")
+        if index in seen:
+            raise ValidationError("Training-state tensor indices must be unique.")
+        seen.add(index)
         return torch.from_numpy(arrays[f"array_{index}"])
     if kind == "scalar" and (value is None or type(value) in {bool, int, float, str}):
         return value
     if kind in {"tuple", "list"} and isinstance(value, list):
-        result = [_restore_tree(v, arrays) for v in value]
+        result = [_restore_tree(v, arrays, seen) for v in value]
         return tuple(result) if kind == "tuple" else result
     if kind == "dict" and isinstance(value, list):
-        return {_restore_tree(k, arrays): _restore_tree(v, arrays) for k, v in value}
+        return {_restore_tree(k, arrays, seen): _restore_tree(v, arrays, seen) for k, v in value}
     raise ValidationError("Unsupported training-state tree node.")
 
 
@@ -126,14 +129,13 @@ def load_model(cls, path, *, device, backend, max_bytes):
                 raise ValidationError("Model checkpoint must contain metadata and training state.")
             if sum(v.file_size for v in info) > maximum:
                 raise ResourceError("Model checkpoint exceeds max_bytes.")
-            metadata = load_json(
-                archive.read("model.json").decode("utf-8"),
-                maximum,
-                label="Model checkpoint",
-            )
+            manifest = read_zip_member(archive, archive.getinfo("model.json"), maximum)
+            metadata = load_json(manifest.decode("utf-8"), maximum, label="Model checkpoint")
             if not isinstance(metadata, dict) or metadata.get("format") != "openqml.model.v1":
                 raise ValidationError("Unsupported model checkpoint format.")
-            training = archive.read("training")
+            training = read_zip_member(
+                archive, archive.getinfo("training"), maximum - len(manifest)
+            )
             check_npz_payload(training, maximum)
             config = metadata["config"]
             if not isinstance(config, dict) or set(config) != set(_CONFIG):
@@ -176,7 +178,7 @@ def load_model(cls, path, *, device, backend, max_bytes):
                 payload.write_bytes(training)
                 if model.framework == "torch":
                     with np.load(payload, allow_pickle=False) as arrays:
-                        state = _restore_tree(metadata["state_tree"], arrays)
+                        state = _restore_tree(metadata["state_tree"], arrays, set())
                     model.trainer.load_state_dict(state)
                 else:
                     model.trainer.load(payload, max_bytes=maximum)

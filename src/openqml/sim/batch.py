@@ -7,7 +7,7 @@ import numpy as np
 from ..compute.kernel import compute_operation, memory_budget
 from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_mapping
 from ..ir.core import Circuit
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import PauliString, SparsePauliString, _pauli_terms
 from ..ir.parameters import Parameter
 from ..runtime.backends import ExecutionOptions, get_backend
 
@@ -86,7 +86,7 @@ def _vectorized_states(circuits, options, *, backend="numpy", like=None):
     )
 
 
-def _observables(observables, circuits, *, max_items=None):
+def _observables(observables, circuits, *, max_items=None, allow_sparse=False):
     if isinstance(observables, str):
         observables = (observables,)
     observables = tuple(
@@ -96,11 +96,15 @@ def _observables(observables, circuits, *, max_items=None):
     if not observables:
         raise ValidationError("At least one observable is required.")
     for observable in observables:
-        terms = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
-        if any(not isinstance(term, PauliString) for term in terms):
-            raise ValidationError("Expected PauliString or Hamiltonian observables.")
-        if any(len(term.paulis) != c.num_qubits for c in circuits for term in terms):
-            raise ValidationError("Observable width differs from the circuit width.")
+        for term in _pauli_terms(observable):
+            if isinstance(term, PauliString):
+                width = len(term.paulis)
+            elif allow_sparse and isinstance(term, SparsePauliString):
+                width = term.num_qubits
+            else:
+                raise ValidationError("Expected PauliString or Hamiltonian observables.")
+            if any(width != c.num_qubits for c in circuits):
+                raise ValidationError("Observable width differs from the circuit width.")
     return observables
 
 
@@ -123,7 +127,7 @@ def _vectorized_densities(circuits, options):
                     op.matrix,
                     op.kraus,
                     op.condition,
-                    len(op.params),
+                    op.params if op.name == "classical_set" else len(op.params),
                 )
                 for path, op in c.walk_operations()
             ),
@@ -142,6 +146,8 @@ def _vectorized_densities(circuits, options):
         ]
     prototype, bindings = first, {}
     for index, (path, op) in enumerate(first.walk_operations()):
+        if op.name == "classical_set":
+            continue
         params = []
         for j in range(len(op.params)):
             name = f"_density_{index}_{j}"
@@ -404,7 +410,7 @@ def execute_batch(
     ):
         if max_loop_steps != 100_000 and any(c.has_runtime_control for c in values):
             raise ValidationError("max_loop_steps applies to local NumPy execution.")
-        counts = invoke(device, "sample_batch", values, shots, options=options)
+        counts = invoke(device, "sample_batch", _lower(values, device), shots, options=options)
         if not isinstance(counts, (list, tuple)) or len(counts) != len(values):
             raise BackendError("Invalid native sampler batch length.")
         for row, circuit in zip(counts, values, strict=True):

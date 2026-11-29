@@ -7,8 +7,12 @@ from ...ir.parameters import Expression, Parameter, _postorder, expression, node
 from ...runtime._dependencies import load_dependency as dependency
 
 
+def is_autodiff_value(value):
+    return getattr(value, "requires_grad", False) or "Tracer" in type(value).__name__
+
+
 def numeric(value, location="parameter"):
-    if getattr(value, "requires_grad", False) or "Tracer" in type(value).__name__:
+    if is_autodiff_value(value):
         raise conversion_error(
             "AUTODIFF_GRAPH",
             "Conversion cannot preserve this gradient graph.",
@@ -30,7 +34,12 @@ def numeric(value, location="parameter"):
 
 def sympy_expression(value, location="parameter"):
     sympy = dependency("sympy", "symbolic")
-    value = sympy.sympify(value)
+    if isinstance(value, Real):
+        return Expression(constant=numeric(value, location))
+    if not isinstance(value, sympy.Expr):
+        raise conversion_error(
+            "SYMBOLIC_OPERATION", "Expected a real scalar or a SymPy expression.", location
+        )
     functions = {
         sympy.sin: "sin",
         sympy.cos: "cos",

@@ -22,6 +22,19 @@ import numpy as np
 from ..errors import NumericalError, ResourceError, ValidationError
 from ._cache import SingleFlightCache
 
+__all__ = (
+    "ComputeKernel",
+    "ComputePolicy",
+    "KernelOps",
+    "RealOps",
+    "compute_context",
+    "compute_operation",
+    "configure_compute",
+    "floating_array",
+    "get_compute_kernel",
+    "memory_budget",
+)
+
 
 def _torch_compiling():
     torch = sys.modules.get("torch")
@@ -560,12 +573,14 @@ class ComputeKernel:
         """Reuse a native pivoted LU within one forward, never in a plan cache."""
         xp = np if xp is None else xp
         if backend == "numpy":
-            # NumPy exposes no reusable LU object. Keep its checked LAPACK solve.
-            return lambda rhs: self.solve(matrix, rhs, xp=xp, backend=backend)
+            matrix = np.asarray(matrix)
         if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
             raise ValidationError("Linear solves require square coefficient matrices.")
         self._workspace((matrix,), tuple(matrix.shape), buffers=2)
         matrix = self.finite(matrix, xp=xp, backend=backend)
+        if backend == "numpy":
+            # NumPy exposes no reusable LU object. Keep its checked LAPACK solve.
+            return lambda rhs: self.solve(matrix, rhs, xp=xp, backend=backend)
         if backend == "torch":
             lu, pivots, info = xp.linalg.lu_factor_ex(matrix, check_errors=False)
             valid = (info == 0) & xp.isfinite(lu).all(dim=(-1, -2))
@@ -785,7 +800,7 @@ def floating_array(value):
     backend = _array_backend(value)
     if backend == "numpy" and not isinstance(value, np.ndarray):
         try:
-            value = np.asarray(value, dtype=float)
+            value = np.asarray(value)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValidationError("Inputs must be real floating tensors.") from exc
     if str(value.dtype).removeprefix("torch.") not in {"float16", "bfloat16", "float32", "float64"}:

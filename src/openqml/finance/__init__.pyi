@@ -1,6 +1,11 @@
 from . import barrier as barrier
 from . import entropic as entropic
+from . import execution_risk as execution_risk
+from . import expectiles as expectiles
+from . import scenario_tree as scenario_tree
 from . import tail as tail
+from . import transport as transport
+from ._results import PayoffEstimate as PayoffEstimate
 from .allocation import AllocationPlan as AllocationPlan
 from .allocation import AllocationResult as AllocationResult
 from .api import allocate as allocate
@@ -21,7 +26,6 @@ from .models import ScenarioDecisionResult as ScenarioDecisionResult
 from .models import ScenarioPlan as ScenarioPlan
 from .multiperiod import MultiPeriodPlan as MultiPeriodPlan
 from .multiperiod import MultiPeriodResult as MultiPeriodResult
-from .pricing import PayoffEstimate as PayoffEstimate
 from .pricing import PayoffOraclePlan as PayoffOraclePlan
 from .projection import cost_aware_projection as cost_aware_projection
 from .quantum import CardinalityProblem as CardinalityProblem

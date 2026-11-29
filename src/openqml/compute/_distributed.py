@@ -9,7 +9,7 @@ when their lower communication cost offsets duplicate local arithmetic.
 import hashlib
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..errors import BackendError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import integer
@@ -202,12 +202,12 @@ class DistributedTensorPlan:
         options = dict(self.tensor_options)
         if {"max_memory_mb", "rematerialize"} & options.keys():
             raise ValidationError("Use the distributed plan's memory/rematerialize arguments.")
-        plan = TensorNetworkPlan(
-            self.circuit,
-            tuple(self.observables),
-            max_memory_mb=self.max_memory_mb * size,
-            **options,
-        )
+        total_mib = budget * size / 2**20
+        policy = replace(get_compute_kernel().policy, max_memory_mb=total_mib)
+        with compute_context(policy=policy):
+            plan = TensorNetworkPlan(
+                self.circuit, tuple(self.observables), max_memory_mb=total_mib, **options
+            )
         available = budget - plan._metadata_bytes
         if available <= 0:
             raise ResourceError("Distributed descriptors exceed the per-rank memory budget.")
@@ -299,12 +299,10 @@ class DistributedTensorPlan:
         )
         rows = max(1, math.prod(shape))
         metadata = self._plan._metadata_bytes
-        if (
-            metadata + rows * (self.working_bytes_per_rank - metadata)
-            > memory_budget(self.max_memory_mb) * 2**20
-        ):
+        io_bytes = 8 * (len(local) + len(self.observables))
+        required = metadata + rows * (self.working_bytes_per_rank - metadata + io_bytes)
+        if required > memory_budget(self.max_memory_mb) * 2**20:
             raise ResourceError("Distributed batch exceeds the per-rank memory budget.")
-        self._plan._check_batch(rows, len(local))
 
         fingerprint = hashlib.sha256(self._layout_digest)
         autocast = torch.is_autocast_enabled(device.type)
@@ -327,7 +325,15 @@ class DistributedTensorPlan:
             fingerprint.update(
                 repr((key, tuple(value.shape), value.dtype, value.requires_grad)).encode()
             )
-            raw = value.detach().cpu().resolve_neg().reshape(-1).contiguous().view(torch.uint8)
+            raw = (
+                value.detach()
+                .cpu()
+                .resolve_conj()
+                .resolve_neg()
+                .reshape(-1)
+                .contiguous()
+                .view(torch.uint8)
+            )
             fingerprint.update(raw.numpy().data)
         return shape, items, fingerprint.digest()
 

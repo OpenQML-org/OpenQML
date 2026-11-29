@@ -1226,10 +1226,12 @@ def _execute(
 
     check_effects(bound, device)
     if shots is not None and device.capabilities.native_sampling:
+        from .batch import _lower
+
         results = invoke(
             device,
             "sample_batch",
-            [bound],
+            _lower((bound,), device),
             shots,
             options=options,
         )
@@ -1277,7 +1279,9 @@ def _execute(
         if shots is not None:
             measured = False
             for op in bound.operations:
-                if op.name == "if_else" or (measured and op.name not in {"measure", "barrier"}):
+                if op.name in {"if_else", "while_loop", "index_error"} or (
+                    measured and op.name not in {"measure", "barrier", "classical_set"}
+                ):
                     raise ValidationError(
                         "Use numpy or a native sampler for feedback/mid-measurement counts."
                     )
@@ -1316,19 +1320,26 @@ def _execute(
 def _sample_probabilities(circuit, probabilities, shots, seed, max_memory_mb, classical_bits=None):
     """Joint computational sampling with terminal classical storage writes."""
 
-    measurements = [op for op in circuit.operations if op.name == "measure"]
+    writes = {}
+    for op in circuit.operations:
+        if op.name == "measure":
+            writes[op.clbits[0]] = op.qubits[0]
+        elif op.name == "classical_set":
+            writes[op.clbits[0]] = "1" if op.params[0].constant else "0"
     width = circuit.num_clbits if classical_bits is None else len(classical_bits)
-    if measurements and width > int(memory_budget(max_memory_mb) * 2**20):
+    if writes and width > int(memory_budget(max_memory_mb) * 2**20):
         raise ResourceError("Classical count strings exceed the working-memory budget.")
     histogram = np.random.default_rng(seed).multinomial(shots, probabilities / probabilities.sum())
     counts = {}
-    writes = {op.clbits[0]: op.qubits[0] for op in measurements}
     for index in np.flatnonzero(histogram):
         bits = format(int(index), f"0{circuit.num_qubits}b")
-        if measurements:
+        if writes:
             bits = "".join(
-                bits[writes[c]] if c in writes else "0"
-                for c in (range(width) if classical_bits is None else classical_bits)
+                bits[value] if isinstance(value, int) else value
+                for value in (
+                    writes.get(c, "0")
+                    for c in (range(width) if classical_bits is None else classical_bits)
+                )
             )
         counts[bits] = counts.get(bits, 0) + int(histogram[index])
     return counts

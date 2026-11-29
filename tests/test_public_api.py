@@ -16,6 +16,13 @@ def test_package_version_matches_the_installed_distribution():
     assert oq.__version__ == version("openqml")
 
 
+def test_package_namespace_star_exports_are_public():
+    for name in ("compute", "ir", "runtime"):
+        module = importlib.import_module(f"openqml.{name}")
+        assert {"sys", "np", "dataclass", "ThreadPoolExecutor"}.isdisjoint(module.__all__)
+        assert all(hasattr(module, export) for export in module.__all__)
+
+
 def test_core_import_and_discovery_do_not_eagerly_load_integrations():
     code = """
 import importlib.abc

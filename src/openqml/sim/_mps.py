@@ -419,4 +419,6 @@ class MPSBackend:
         from .batch import _observables
 
         observables = _observables(observables, circuits)
+        if not circuits:
+            return np.empty((0, len(observables)))
         return np.asarray([self.readout(c, observables, options=options).values for c in circuits])

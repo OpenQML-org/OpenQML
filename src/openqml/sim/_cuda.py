@@ -288,6 +288,8 @@ class CUDABackend:
         return state.cpu().numpy()
 
     def run_batch(self, circuits, *, options):
+        if not circuits:
+            return []
         import torch
 
         from .batch import _vectorized_states

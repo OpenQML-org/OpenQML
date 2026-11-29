@@ -123,7 +123,7 @@ class TensorTrainPlan:
     @property
     def batch_capacity(self):
         return max(
-            1,
+            0,
             int(memory_budget(self.max_memory_mb) * 2**20 - 16 * self.num_parameters)
             // self.working_bytes_per_row,
         )

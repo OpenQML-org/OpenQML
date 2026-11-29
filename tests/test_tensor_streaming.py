@@ -17,6 +17,19 @@ def plans():
     return base, TensorNetworkPlan(c, obs, max_memory_mb=budget)
 
 
+def test_tight_runtime_budget_rejects_one_row_but_empty_stream_does_no_work():
+    plan, _ = plans()
+    with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=1e-6)):
+        assert plan.batch_capacity == 0
+        with pytest.raises(oq.ResourceError):
+            plan.evaluate({"a": 0.1, "b": 0.2})
+        result, report = plan.evaluate(
+            {"a": np.empty((2, 0)), "b": 0.2}, batch_chunk_size=1, return_report=True
+        )
+        assert result.shape == (2, 0, 2)
+        assert report["contractions_executed"] == report["slices_evaluated"] == 0
+
+
 def test_broadcast_grid_chunks_and_tail_match_dense_batch_without_grid_materialization():
     base, limited = plans()
     binding = {"a": np.linspace(-0.4, 0.4, 7)[:, None], "b": np.linspace(-0.3, 0.3, 9)[None]}

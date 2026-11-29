@@ -94,6 +94,18 @@ class SparseHamiltonian:
         return self.terms[0].num_qubits
 
 
+def _pauli_terms(observable):
+    if isinstance(observable, (Hamiltonian, SparseHamiltonian)):
+        return observable.terms
+    return (observable,)
+
+
+def _pauli_sites(term):
+    if isinstance(term, SparsePauliString):
+        return term.sites
+    return tuple((wire, pauli) for wire, pauli in enumerate(term.paulis) if pauli != "I")
+
+
 def z_observables(num_qubits: int) -> tuple[PauliString, ...]:
     return tuple(PauliString("I" * q + "Z" + "I" * (num_qubits - q - 1)) for q in range(num_qubits))
 

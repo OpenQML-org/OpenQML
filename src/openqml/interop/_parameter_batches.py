@@ -7,7 +7,7 @@ import numpy as np
 
 from ..compute._cache import SingleFlightCache
 from ..compute.kernel import memory_budget
-from ..errors import ResourceError
+from ..errors import ResourceError, ValidationError
 from ..ir.core import UNITARY_GATES, integer
 from ..ir.parameters import Expression, Parameter, expression
 
@@ -46,6 +46,8 @@ def parameter_batches(circuits, max_memory_mb=256):
     """
     groups = {}
     for row, circuit in enumerate(circuits):
+        if circuit.parameters:
+            raise ValidationError("Parameter batches require fully bound circuits.")
         signature = (
             circuit.num_qubits,
             circuit.num_clbits,

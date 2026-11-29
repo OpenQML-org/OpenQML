@@ -259,6 +259,32 @@ def test_feedback_is_bounded_and_can_deprioritize_a_slow_device(devices):
     assert scheduler.plan(c, observables=obs).device == "GPU"
 
 
+@pytest.mark.parametrize("joint, seconds, jobs", [(False, 60, 4), (True, 40, 2)])
+def test_explicit_batches_quote_only_their_own_rows_and_phases(devices, joint, seconds, jobs):
+    gpu = devices[1]
+    scheduler = q.CostAwareBackend(
+        profiles={gpu.name: profile(1, queue_seconds=10)},
+        workload=q.TrainingWorkload(
+            execution_batches=(5, 5), gradient_evaluations=1, joint_primal_gradient=joint
+        ),
+    )
+    plan = scheduler.plan([q.Circuit(1)] * 10, observables=(q.PauliString("Z"),))
+    estimate = next(c.estimate for c in plan.candidates if c.backend == gpu.name)
+    assert estimate["seconds"] == seconds
+    assert estimate["provider_jobs"] == jobs
+    assert estimate["circuit_evaluations"] == 20
+
+
+def test_unattainable_shot_precision_returns_a_resource_error():
+    request = q.SchedulingRequest(
+        (q.Circuit(1),), (q.PauliString("Z"),), "expectations", None, q.TrainingWorkload()
+    )
+    with pytest.raises(q.ResourceError, match="shot range"):
+        estimate_cost(
+            profile(1), request, q.SchedulingPolicy(max_rmse=1e-160), adjustable_shots=True
+        )
+
+
 def test_spending_reservations_are_atomic_and_failed_calls_are_not_retried(devices):
     ledger = q.BudgetLedger(1)
 

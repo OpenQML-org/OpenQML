@@ -105,7 +105,6 @@ def absorbing_instrument(
     max_qubits=None,
     max_memory_mb=256,
     max_branches=256,
-    max_loop_steps=100_000,
     retain_classical=False,
     classical_bits=None,
     charge=None,
@@ -115,7 +114,6 @@ def absorbing_instrument(
     from .density import _apply_channel, _conjugate
 
     n = circuit.num_qubits
-    max_loop_steps = integer(max_loop_steps, "max_loop_steps", 1)
     if max_qubits is not None and n > integer(max_qubits, "max_qubits", 1):
         raise ResourceError("Runtime circuit exceeds max_qubits.")
     budget = ops.kernel._prepare_budget(max_memory_mb).max_bytes
@@ -127,7 +125,7 @@ def absorbing_instrument(
     count, edges, terminals = _graph(
         circuit,
         max_nodes,
-        min(max_loop_steps, budget // 256),
+        min(100_000, budget // 256),
         max_branches,
         retain_classical and circuit.has_classical_outputs,
         None if classical_bits is None else frozenset(classical_bits),
@@ -190,7 +188,9 @@ def absorbing_instrument(
 
     # A terminal block is the identity, so squaring also accumulates exits.
     transition = balance(transition)
-    rounds = 60 if max_loop_steps == 100_000 else (max_loop_steps.bit_length() - 1)
+    # This is an analytic instrument limit. The trajectory instruction limit
+    # does not bound the number of iterations represented by matrix powers.
+    rounds = 60
     rows, valid = read(transition)
     traced = _is_traced(valid, ops)
     if traced and ops.backend == "jax":

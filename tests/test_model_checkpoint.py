@@ -131,5 +131,22 @@ def test_torch_model_load_uses_tensor_records_without_torch_pickle_loader(tmp_pa
         pytest.fail("Model.load must not deserialize Torch pickle objects")
 
     monkeypatch.setattr(torch, "load", forbidden)
+    read = zipfile.ZipExtFile.read
+
+    def bounded_read(stream, size=-1):
+        if stream.name in {"model.json", "training"}:
+            assert size > 0
+        return read(stream, size)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", bounded_read)
     restored = oq.Model.load(path, backend="torch")
     np.testing.assert_array_equal(model.predict(inputs), restored.predict(inputs))
+
+
+def test_training_tree_cannot_reuse_tensor_records():
+    pytest.importorskip("torch")
+    from openqml.qml._checkpoint import _restore_tree
+
+    tree = {"list": [{"tensor": 0}, {"tensor": 0}]}
+    with pytest.raises(oq.ValidationError, match="unique"):
+        _restore_tree(tree, {"array_0": np.zeros(1)}, set())

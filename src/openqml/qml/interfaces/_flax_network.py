@@ -54,10 +54,13 @@ class HybridNetwork(nn.Module):
         model = FunctionalNetwork(
             self.architecture, active_depth=self.active_depth, backend=self.backend
         )
+        parameters = None if variables is None else variables["params"]
+        if parameters is None and key is not None:
+            parameters = model.init(key, dtype=self.dtype)
         return model.trainer(
             optimizer,
             loss_function,
-            parameters=None if variables is None else variables["params"],
+            parameters=parameters,
             key=key,
             **options,
         )

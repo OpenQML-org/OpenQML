@@ -10,24 +10,29 @@ from dataclasses import replace
 from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir.core import GATES_V3, Circuit, ClassicalCondition, Operation, integer
 from ...ir.parameters import Expression, Parameter, _postorder, expression, parameter_name
-from .._qasm import clean_source
+from .._qasm import (
+    _DECIMAL,
+    _QASM_KEYWORDS,
+    clean_source,
+    decimal_integer,
+)
 from ._common import bound_for_export
 
 
 def _statements(text):
     """Split semicolons/braces outside strings, retaining original source lines."""
-    tokens, start, line, start_line, quoted, escaped = [], 0, 1, 1, False, False
+    tokens, start, line, start_line, quote, escaped = [], 0, 1, 1, None, False
     brackets = 0
     for i, char in enumerate(text):
-        if quoted:
+        if quote is not None:
             if escaped:
                 escaped = False
             elif char == "\\":
                 escaped = True
-            elif char == '"':
-                quoted = False
-        elif char == '"':
-            quoted = True
+            elif char == quote:
+                quote = None
+        elif char in {'"', "'"}:
+            quote = char
         elif char == "[":
             brackets += 1
         elif char == "]":
@@ -174,12 +179,18 @@ def from_openqasm(
     )
 
     qregs, cregs, symbols, unsigned = {}, {}, set(), set()
-    bit_decl = re.compile(r"bit(?:\[\s*(\d+)\s*\])?\s+[A-Za-z_]\w*", re.ASCII)
+    declaration3 = re.compile(rf"(qubit|bit)(?:\[\s*({_DECIMAL})\s*\])?\s+([A-Za-z_]\w*)", re.ASCII)
+    declaration2 = re.compile(r"(qreg|creg)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]", re.ASCII)
     user_bits = sum(
-        int(m[1] or 1)
-        for k, text, _ in statements
-        if version == 3 and k == "statement" and (m := bit_decl.fullmatch(text))
+        decimal_integer(m[2] or "1", f"line {line}")
+        for k, text, line in statements
+        if version == 3
+        and k == "statement"
+        and (m := declaration3.fullmatch(text))
+        and m[1] == "bit"
     )
+    if max_register_bits is not None and user_bits > max_register_bits:
+        raise conversion_error("REGISTER_LIMIT", "Register size exceeds the configured limit.")
     next_bit = 0
     bounds, saved = {}, []
 
@@ -209,9 +220,9 @@ def from_openqasm(
             return tuple(range(start, start + width))
         selector = match.group(2)
         indices = (
-            tuple(int(i.strip()) for i in selector[1:-1].split(","))
+            tuple(decimal_integer(i.strip(), location) for i in selector[1:-1].split(","))
             if selector.startswith("{")
-            else (int(selector),)
+            else (decimal_integer(selector, location),)
         )
         if len(indices) > max_operations - work:
             raise conversion_error(
@@ -323,7 +334,13 @@ def from_openqasm(
                 raise conversion_error(
                     "UNSUPPORTED_STATEMENT", "Bare guards require a single bit.", location
                 )
-            value = 1 if literal in {None, "true"} else 0 if literal == "false" else int(literal)
+            value = (
+                1
+                if literal in {None, "true"}
+                else 0
+                if literal == "false"
+                else decimal_integer(literal, location)
+            )
             try:
                 ClassicalCondition(bits, value)
             except ValidationError as exc:
@@ -452,7 +469,11 @@ def from_openqasm(
             checkpoint = work
             if case:
                 control = "case"
-                condition = None if not case[1] else tuple(int(v) for v in case[1].split(","))
+                condition = (
+                    None
+                    if not case[1]
+                    else tuple(decimal_integer(v.strip(), location) for v in case[1].split(","))
+                )
                 work += len(condition) if condition else 1
             else:
                 control, test = guard.groups()
@@ -466,7 +487,7 @@ def from_openqasm(
                     try:
                         condition = classical_guard(test, location)
                     except ConversionError:
-                        if not re.search(r"!=|<=|>=|<|>|^uint", test.strip()):
+                        if not re.search(r"!=|<=|>=|<|>|(?<!&)&(?!&)|^uint", test.strip()):
                             raise
                         condition = comparison(
                             test, cregs, max_operations - work, max_depth - len(stack), location
@@ -491,12 +512,12 @@ def from_openqasm(
                 )
             append(Operation(statement + "_loop", ()), location)
             continue
-        include = re.fullmatch(r'include\s+"([^"\n]+)"', statement)
+        include = re.fullmatch(r"""include\s+(?:"([^"\n]+)"|'([^'\n]+)')""", statement)
         if include:
             if stack:
                 raise conversion_error("BLOCK_DECLARATION", "Includes must be top-level.", location)
             expected = "qelib1.inc" if version == 2 else "stdgates.inc"
-            if include.group(1) != expected:
+            if (include[1] or include[2]) != expected or (version == 2 and include[2]):
                 raise conversion_error(
                     "INCLUDE_UNSUPPORTED",
                     "Only the standard gate include is allowed.",
@@ -510,7 +531,7 @@ def from_openqasm(
         if version == 3 and uint:
             from ..conversion import _QASM_RESERVED
 
-            width, name, initial = int(uint[1]), uint[2], uint[3]
+            width, name, initial = decimal_integer(uint[1], location), uint[2], uint[3].strip()
             if (
                 stack
                 or width < 1
@@ -526,7 +547,9 @@ def from_openqasm(
                 raise conversion_error(
                     "REGISTER_LIMIT", "Unsigned storage exceeds the import budget.", location
                 )
-            literal = int(initial) if initial.isdecimal() else None
+            literal = (
+                decimal_integer(initial, location) if re.fullmatch(_DECIMAL, initial) else None
+            )
             digits = (
                 {}
                 if literal is not None
@@ -555,20 +578,19 @@ def from_openqasm(
                         location,
                     )
             continue
-        declaration2 = re.fullmatch(r"(qreg|creg)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]", statement)
-        declaration3 = re.fullmatch(r"(qubit|bit)(?:\[\s*(\d+)\s*\])?\s+([A-Za-z_]\w*)", statement)
-        if (declaration2 and version == 2) or (declaration3 and version == 3):
+        declaration = (declaration2 if version == 2 else declaration3).fullmatch(statement)
+        if declaration:
             if stack:
                 raise conversion_error(
                     "BLOCK_DECLARATION", "Register declarations must be top-level.", location
                 )
-            if declaration2:
-                kind, name, width = declaration2.groups()
+            if version == 2:
+                kind, name, width = declaration.groups()
             else:
-                kind, width, name = declaration3.groups()
+                kind, width, name = declaration.groups()
                 width = width or "1"
-            width = int(width)
-            if name in qregs or name in cregs or name in symbols or width < 1:
+            width = decimal_integer(width, location)
+            if name in (_QASM_KEYWORDS | symbols | qregs.keys() | cregs.keys()) or width < 1:
                 raise conversion_error(
                     "REGISTER_DECLARATION", "Invalid or duplicate register.", location
                 )
@@ -581,11 +603,15 @@ def from_openqasm(
                 qregs[name] = (nq, width)
                 nq += width
             else:
+                if version == 3 and next_bit + width > user_bits:
+                    raise conversion_error(
+                        "REGISTER_DECLARATION", "Inconsistent classical register layout.", location
+                    )
                 cregs[name] = (next_bit, width)
                 next_bit += width
                 nc = max(nc, next_bit)
             continue
-        symbol = re.fullmatch(r"input\s+float(?:\[64\])?\s+([A-Za-z_]\w*)", statement)
+        symbol = re.fullmatch(r"input\s+float(?:\[64\])?\s+([A-Za-z_]\w*)", statement, re.ASCII)
         if symbol and version == 3:
             if stack:
                 raise conversion_error(
@@ -625,16 +651,16 @@ def from_openqasm(
                 location,
             )
             continue
-        update = re.fullmatch(r"([A-Za-z_]\w*)\s*([+-])=\s*(\d+)", statement) or re.fullmatch(
-            r"([A-Za-z_]\w*)\s*=\s*\1\s*([+-])\s*(\d+)", statement
-        )
+        update = re.fullmatch(
+            r"([A-Za-z_]\w*)\s*([+-])=\s*(\d+)", statement, re.ASCII
+        ) or re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*\1\s*([+-])\s*(\d+)", statement, re.ASCII)
         if version == 3 and update and update[1] in unsigned:
             start, width = cregs[update[1]]
             extend(
                 counter(
                     start,
                     width,
-                    int(update[3]),
+                    decimal_integer(update[3], location),
                     update[2] == "-",
                     nq or 1,
                     nc,
@@ -650,7 +676,7 @@ def from_openqasm(
             value = (
                 int(assignment[2] == "true")
                 if assignment[2] in {"true", "false"}
-                else int(assignment[2])
+                else decimal_integer(assignment[2], location)
             )
 
             def assign(groups, value=value, location=location):

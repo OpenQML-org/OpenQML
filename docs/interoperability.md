@@ -296,8 +296,9 @@ finite ranges, and slices of `qc.qubits` and `qc.clbits`. Negative indices count
 from the end of their declared register. The frontend validates broadcast
 lengths and checks every address. `qc.measure_all()` appends a bit per qubit.
 JSON IR and OpenQASM imports accept `source_options={"max_register_bits": n}`
-to bound the declared registers. JSON deserialization also accepts the limit
-directly through `Circuit.from_json` or `PortableProgram.from_json`.
+to bound the declared registers. The Qiskit OpenQASM frontend defaults to one
+million total register bits before allocating SDK storage. JSON deserialization
+also accepts the limit through `Circuit.from_json` or `PortableProgram.from_json`.
 
 Pass a trusted callable with `source="python"` and explicit `args` or `kwargs`
 to capture the circuit it returns. This entry point covers the returned

@@ -8,13 +8,8 @@ import numpy as np
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
-from ._jax_ad import _callback, _lower, _no_higher, _promote
+from ._jax_ad import _external_callback, _io_effects, _lower, _no_higher, _primal, _promote
 from ._spec import broadcast_batch_shape
-
-
-def _impure(layer):
-    backend = layer.shift_plan._execution_backend
-    return not isinstance(backend, str) and not backend.capabilities.deterministic_expectations
 
 
 def _impl(weights, inputs, *, layer):
@@ -30,11 +25,7 @@ def _impl(weights, inputs, *, layer):
     def callback(w, x):
         return tuple(np.asarray(v, dtype=x.dtype) for v in numeric_linearization(layer, w, x))
 
-    if _impure(layer):
-        from jax.experimental import io_callback
-
-        return io_callback(callback, specs, weights, inputs, ordered=False)
-    return _callback(callback, specs, weights, inputs, vmap_method="sequential")
+    return _external_callback(layer, callback, specs, weights, inputs)
 
 
 _linearization = core.Primitive("openqml_batched_shift_linearization")
@@ -48,12 +39,10 @@ def _abstract(w, x, *, layer):
     columns = len(layer.input_parameters) + len(layer.weight_parameters)
     # Propagate the same upstream I/O effect as io_callback through this custom
     # derivative boundary. Pure callbacks could erase or merge charged/noisy jobs.
-    from jax._src.callback import _IOEffect
-
     return [
         jax.core.ShapedArray(shape, x.dtype),
         jax.core.ShapedArray(shape + (columns,), x.dtype),
-    ], ({_IOEffect} if _impure(layer) else set())
+    ], _io_effects(layer)
 
 
 mlir.register_lowering(_linearization, _lower(_impl, multiple=True))
@@ -70,7 +59,7 @@ batching.primitive_batchers[_linearization] = _batch
 
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
 def batched_shift_call(layer, weights, inputs):
-    return _linearization.bind(weights, inputs, layer=layer)[0]
+    return _primal.bind(weights, inputs, layer=layer)
 
 
 @batched_shift_call.defjvp

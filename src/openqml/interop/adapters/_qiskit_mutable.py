@@ -104,7 +104,11 @@ def lower_mutable(lowering, native, qmap, cmap, *, depth=0, loop=None, loop_leve
                 lowering.fail(
                     "Mutable loops require finite integer expansion.", location, "STATIC_LOOP_INDEX"
                 )
-            if len(indexset) > lowering.limit:
+            try:
+                count = len(indexset)
+            except OverflowError:
+                lowering.fail("Mutable loop exceeds max_operations.", location)
+            if count > lowering.limit:
                 lowering.fail("Mutable loop exceeds max_operations.", location)
             if variable is not None and not isinstance(variable, Parameter):
                 lowering.fail(
@@ -112,7 +116,7 @@ def lower_mutable(lowering, native, qmap, cmap, *, depth=0, loop=None, loop_leve
                     location,
                     "CLASSICAL_LOOP_VARIABLE",
                 )
-            lowering.charge(len(indexset))
+            lowering.charge(count)
             alive = lowering.storage.control_start + 2 * loop_level
             running = alive + 1
             part = empty.classical_set(alive, 1)

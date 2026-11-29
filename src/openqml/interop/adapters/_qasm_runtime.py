@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from ...errors import conversion_error
 from ...ir.core import Circuit, ClassicalCondition
+from .._qasm import decimal_integer
 from ._classical_predicate import _BDD, _BitVectors, decision_circuit
 
 
@@ -13,7 +14,7 @@ def unsigned_word(text, registers, limit, location):
     source = text.strip()
     mask = re.fullmatch(r"(.+?)\s*&\s*(\d+)", source, re.S)
     if mask:
-        source, mask = mask[1].strip(), int(mask[2])
+        source, mask = mask[1].strip(), decimal_integer(mask[2], location)
     cast = re.fullmatch(r"uint(?:\[\s*(\d+)\s*\])?\s*\(\s*(.*?)\s*\)", source, re.S)
     if cast:
         source = cast[2]
@@ -24,7 +25,7 @@ def unsigned_word(text, registers, limit, location):
         )
     start, width = registers[ref[1]]
     if ref[2] is not None:
-        index = int(ref[2])
+        index = decimal_integer(ref[2], location)
         if index >= width:
             raise conversion_error(
                 "REGISTER_BOUNDS", "Classical bit is outside the register.", location
@@ -35,7 +36,7 @@ def unsigned_word(text, registers, limit, location):
             raise conversion_error(
                 "UNSUPPORTED_STATEMENT", "Specify the cast width above 32 bits.", location
             )
-        width = min(width, int(cast[1]) if cast[1] else 32)
+        width = min(width, decimal_integer(cast[1], location) if cast[1] else 32)
         if width == 0:
             raise conversion_error(
                 "REGISTER_REFERENCE", "An unsigned cast needs positive width.", location
@@ -170,7 +171,8 @@ def comparison(text, registers, limit, depth, location):
             "UNSUPPORTED_STATEMENT", "Expected an unsigned comparison with a literal.", location
         )
     digits = unsigned_word(m[1], registers, limit, location)
-    op, v = m[2], (int(m[3] == "true") if m[3] in {"true", "false"} else int(m[3]))
+    op = m[2]
+    v = int(m[3] == "true") if m[3] in {"true", "false"} else decimal_integer(m[3], location)
     high = {"<": v, "<=": v + 1, "==": v + 1}.get(op)
     low = {">=": v, ">": v + 1, "!=": v + 1}.get(op)
     threshold = v + int(op in {"<=", ">"})

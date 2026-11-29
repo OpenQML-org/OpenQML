@@ -582,7 +582,7 @@ class HybridArchitecture:
         shape = inputs.shape[:-1]
         flat = inputs.reshape((-1, plan.in_features))
         size = plan.batch_capacity
-        if len(flat) <= size:
+        if size == 0 or len(flat) <= size:
             value = plan.apply(cores, inputs, backend=backend)
         else:
             values = [

@@ -417,13 +417,14 @@ def _simulate(
             max_qubits=max_qubits,
             max_memory_mb=max_memory_mb,
             max_branches=max_branches,
-            max_loop_steps=max_loop_steps,
             retain_classical=retain_classical,
             classical_bits=classical_bits,
         )
         if backend == "numpy":
             try:
-                states = run_control(circuit, bindings, ops, shape, **options)
+                states = run_control(
+                    circuit, bindings, ops, shape, max_loop_steps=max_loop_steps, **options
+                )
                 return states, ops, shape
             except RecurrentControl:
                 pass

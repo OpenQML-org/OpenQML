@@ -2,7 +2,7 @@
 
 from ...errors import ConversionError, conversion_error
 from ...ir.core import CHANNEL_GATES, Circuit, Operation
-from ._common import bound_for_export, dependency, numeric
+from ._common import bound_for_export, dependency, is_autodiff_value, numeric
 
 _NAMES = {
     "id": "Identity",
@@ -150,6 +150,12 @@ def from_pennylane(
         if isinstance(op, qml.ops.op_math.Adjoint):
             name = {qml.S: "sdg", qml.T: "tdg", qml.SX: "sxdg"}.get(type(op.base))
         try:
+            if any(is_autodiff_value(value) for value in op.data):
+                raise conversion_error(
+                    "AUTODIFF_GRAPH",
+                    "Use NativePennyLaneLayer to preserve a QNode training graph.",
+                    location,
+                )
             if type(op) is qml.GlobalPhase:
                 # PennyLane GlobalPhase(phi) = exp(-i phi) I.
                 phase -= numeric(op.data[0], location)
@@ -180,15 +186,6 @@ def from_pennylane(
                 )
             elif isinstance(op, qml.operation.Channel):
                 check_matrix_width(len(op.wires), max_matrix_qubits, location)
-                if any(
-                    getattr(p, "requires_grad", False) or "Tracer" in type(p).__name__
-                    for p in op.data
-                ):
-                    raise conversion_error(
-                        "AUTODIFF_GRAPH",
-                        "Use NativePennyLaneLayer for channel training graphs.",
-                        location,
-                    )
                 operations.append(
                     Operation(
                         "kraus", tuple(mapping[q] for q in op.wires), kraus=op.kraus_matrices()
@@ -196,12 +193,6 @@ def from_pennylane(
                 )
             elif type(op) is qml.QubitUnitary:
                 check_matrix_width(len(op.wires), max_matrix_qubits, location)
-                if any(getattr(value, "requires_grad", False) for value in op.data):
-                    raise conversion_error(
-                        "AUTODIFF_GRAPH",
-                        "Use NativePennyLaneLayer for differentiable matrices.",
-                        location,
-                    )
                 operations.append(
                     Operation("unitary", tuple(mapping[q] for q in op.wires), matrix=qml.matrix(op))
                 )
@@ -209,12 +200,6 @@ def from_pennylane(
                 if max_depth == 0:
                     raise conversion_error(
                         "EXPANSION_LIMIT", "Template expansion exceeds max_depth.", location
-                    )
-                if any(getattr(value, "requires_grad", False) for value in op.data):
-                    raise conversion_error(
-                        "AUTODIFF_GRAPH",
-                        "Use NativePennyLaneLayer to preserve a QNode training graph.",
-                        location,
                     )
                 child = from_pennylane(
                     qml.tape.QuantumScript(op.decomposition(), []),
@@ -228,12 +213,6 @@ def from_pennylane(
                 phase += child.global_phase.constant
             elif expand and getattr(op, "has_matrix", False):
                 check_matrix_width(len(op.wires), max_matrix_qubits, location)
-                if any(getattr(value, "requires_grad", False) for value in op.data):
-                    raise conversion_error(
-                        "AUTODIFF_GRAPH",
-                        "Use NativePennyLaneLayer for differentiable matrix operations.",
-                        location,
-                    )
                 operations.append(
                     Operation("unitary", tuple(mapping[q] for q in op.wires), matrix=qml.matrix(op))
                 )

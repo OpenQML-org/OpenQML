@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
 from threading import RLock
 
@@ -81,6 +82,15 @@ def get_adapter(name):
         module = import_module(f"openqml.interop.adapters.{name}")
         return FrameworkAdapter(
             name, getattr(module, f"from_{name}"), getattr(module, f"to_{name}")
+        )
+    if name in {"openqasm2", "openqasm3"}:
+        from .adapters.openqasm import from_openqasm, to_openqasm
+
+        version = int(name[-1])
+        return FrameworkAdapter(
+            name,
+            partial(from_openqasm, expected_version=version),
+            partial(to_openqasm, version=version),
         )
     raise conversion_error("UNKNOWN_FORMAT", f"No native circuit adapter registered for {name!r}.")
 

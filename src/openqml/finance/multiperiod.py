@@ -105,6 +105,10 @@ class MultiPeriodPlan:
         turnover = ops.real(self.turnover if turnover is None else turnover)
         shape = ops.broadcast_shape(mean.shape, risk.mean.shape, caps.shape)
         h, n = shape[-2:]
+        if previous.ndim and previous.shape[-1] not in (1, n):
+            raise ValidationError("Previous positions must broadcast to the asset axis.")
+        if budget.ndim and budget.shape[-1] not in (1, h):
+            raise ValidationError("Budget must broadcast to the horizon axis.")
         prefix = ops.broadcast_shape(
             shape[:-2],
             previous.shape[:-1] if previous.ndim else (),

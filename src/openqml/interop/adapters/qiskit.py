@@ -483,8 +483,29 @@ def from_qiskit(
     return result
 
 
+def _pauli_operator(observable, width):
+    from qiskit.quantum_info import SparsePauliOp
+
+    from ...ir.observables import _pauli_sites, _pauli_terms
+
+    terms = []
+    for term in _pauli_terms(observable):
+        sites = _pauli_sites(term)
+        terms.append(("".join(p for _, p in sites), [q for q, _ in sites], term.coefficient))
+    return SparsePauliOp.from_sparse_list(terms, num_qubits=width)
+
+
 def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
     circuit = bound_for_export(circuit, bindings)
+    for path, op in circuit.walk_operations():
+        if op.name == "index_error":
+            from ...ir.compiler import _operation_location
+
+            raise conversion_error(
+                "RUNTIME_INDEX_CHECK_UNSUPPORTED",
+                "Qiskit circuits cannot raise an out-of-range address error.",
+                _operation_location(path),
+            )
     qiskit = dependency("qiskit", "qiskit")
     from qiskit.circuit import Parameter
 
@@ -656,15 +677,21 @@ def static_loop_notes(native):
             op = item.operation
             path = prefix + f"operations[{index}]"
             if isinstance(op, ForLoopOp):
+                try:
+                    count = len(op.params[0])
+                except OverflowError as exc:
+                    raise conversion_error(
+                        "EXPANSION_LIMIT", "Loop index set exceeds the budget.", path
+                    ) from exc
                 notes.append(
                     Diagnostic(
                         "STATIC_LOOP_UNROLLED",
-                        f"Finite loop: {len(op.params[0])} iterations lowered to IR operations.",
+                        f"Finite loop: {count} iterations lowered to IR operations.",
                         path,
                         severity="info",
                     )
                 )
-                if len(op.params[0]) == 0:
+                if not count:
                     continue
             if isinstance(op, SwitchCaseOp):
                 notes.append(

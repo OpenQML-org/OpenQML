@@ -33,6 +33,25 @@ def _callback(*args, **kwargs):
     return jax.pure_callback(*args, **kwargs)
 
 
+def _io_effects(layer):
+    plan = layer.shift_plan
+    if plan is not None:
+        backend = plan._execution_backend
+        if not isinstance(backend, str) and not backend.capabilities.deterministic_expectations:
+            from jax._src.callback import _IOEffect
+
+            return {_IOEffect}
+    return set()
+
+
+def _external_callback(layer, callback, specs, *args):
+    if _io_effects(layer):
+        from jax.experimental import io_callback
+
+        return io_callback(callback, specs, *args, ordered=False)
+    return _callback(callback, specs, *args, vmap_method="sequential")
+
+
 def _promote(args, dimensions):
     size = next(v.shape[d] for v, d in zip(args, dimensions, strict=True) if d is not None)
     shapes = [
@@ -73,18 +92,20 @@ def _primal_impl(weights, inputs, *, layer):
     def callback(w, x):
         return np.asarray(numeric_expectations(layer, w, x), dtype=x.dtype).reshape(shape)
 
-    return _callback(
+    return _external_callback(
+        layer,
         callback,
         jax.ShapeDtypeStruct(shape, inputs.dtype),
         weights,
         inputs,
-        vmap_method="sequential",
     )
 
 
 _primal = core.Primitive("openqml_external_primal")
 _primal.def_impl(_primal_impl)
-_primal.def_abstract_eval(_output_aval)
+_primal.def_effectful_abstract_eval(
+    lambda w, x, *, layer: (_output_aval(w, x, layer=layer), _io_effects(layer))
+)
 mlir.register_lowering(_primal, _lower(_primal_impl))
 ad.primitive_jvps[_primal] = _no_higher
 
@@ -101,14 +122,14 @@ def _directional_impl(weights, inputs, dw, dx, *, layer):
     from ._spec import numeric_jvp
 
     shape = broadcast_batch_shape(weights, inputs) + (len(layer.observables),)
-    return _callback(
+    return _external_callback(
+        layer,
         lambda w, x, tw, tx: numeric_jvp(layer, w, x, tw, tx),
         jax.ShapeDtypeStruct(shape, inputs.dtype),
         weights,
         inputs,
         dw,
         dx,
-        vmap_method="sequential",
     )
 
 
@@ -116,11 +137,11 @@ _directional = core.Primitive("openqml_external_directional")
 _directional.def_impl(_directional_impl)
 
 
-@_directional.def_abstract_eval
+@_directional.def_effectful_abstract_eval
 def _directional_abstract(w, x, dw, dx, *, layer):
     if (w.shape, x.shape, w.dtype, x.dtype) != (dw.shape, dx.shape, dw.dtype, dx.dtype):
         raise ValidationError("External JVP tangent shapes and dtypes must match primals.")
-    return _output_aval(w, x, layer=layer)
+    return _output_aval(w, x, layer=layer), _io_effects(layer)
 
 
 mlir.register_lowering(_directional, _lower(_directional_impl))
@@ -129,7 +150,7 @@ mlir.register_lowering(_directional, _lower(_directional_impl))
 def _directional_jvp(primals, tangents, *, layer):
     if any(not isinstance(t, ad.Zero) for t in tangents[:2]):
         raise ValidationError(_HIGHER_ORDER)
-    w, x, dw, dx = primals
+    w, x, _, _ = primals
     return _directional.bind(*primals, layer=layer), _directional.bind(
         w, x, ad.instantiate_zeros(tangents[2]), ad.instantiate_zeros(tangents[3]), layer=layer
     )
@@ -179,7 +200,7 @@ def _pullback_impl(weights, inputs, cotangent, *, layer, need_w, need_x):
         dw, dx = numeric_vjp(layer, w, x, g, weight_grad=need_w, input_grad=need_x)
         return tuple(value for value in (dw, dx) if value is not None)
 
-    return _callback(callback, specs, weights, inputs, cotangent, vmap_method="sequential")
+    return _external_callback(layer, callback, specs, weights, inputs, cotangent)
 
 
 _pullback = core.Primitive("openqml_external_pullback")
@@ -187,11 +208,11 @@ _pullback.multiple_results = True
 _pullback.def_impl(_pullback_impl)
 
 
-@_pullback.def_abstract_eval
+@_pullback.def_effectful_abstract_eval
 def _pullback_abstract(w, x, g, *, layer, need_w, need_x):
     return [
         jax.core.ShapedArray(v.shape, v.dtype) for v, needed in ((w, need_w), (x, need_x)) if needed
-    ]
+    ], _io_effects(layer)
 
 
 mlir.register_lowering(_pullback, _lower(_pullback_impl, multiple=True))

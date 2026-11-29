@@ -5,6 +5,7 @@ import math
 import os
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -35,8 +36,40 @@ def check_npz_payload(payload, maximum):
         _check_npz_payload(payload, maximum)
     except (ValidationError, ResourceError):
         raise
-    except (zipfile.BadZipFile, EOFError, ValueError, RuntimeError, OverflowError) as exc:
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        ValueError,
+        RuntimeError,
+        OverflowError,
+        OSError,
+    ) as exc:
         raise ValidationError("Malformed training tensor archive.") from exc
+
+
+def check_zip_member(item):
+    if item.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
+        raise ValidationError("Unsupported checkpoint compression method.")
+    if item.compress_type == zipfile.ZIP_STORED and item.compress_size != item.file_size:
+        raise ValidationError("Inconsistent stored checkpoint member size.")
+
+
+def read_zip_member(archive, item, remaining):
+    check_zip_member(item)
+    if item.file_size > remaining:
+        raise ResourceError("Model checkpoint exceeds max_bytes.")
+    try:
+        with archive.open(item) as stream:
+            # A sized read limits DEFLATE output before the stream checks its CRC.
+            value = stream.read(item.file_size + 1)
+    except (RuntimeError, zlib.error, OverflowError) as exc:
+        raise ValidationError("Cannot decompress the checkpoint member.") from exc
+    if len(value) > remaining:
+        raise ResourceError("Model checkpoint exceeds max_bytes.")
+    if len(value) != item.file_size:
+        raise ValidationError("Checkpoint member size differs from its declaration.")
+    return value
 
 
 def _check_npz_payload(payload, maximum):
@@ -48,6 +81,7 @@ def _check_npz_payload(payload, maximum):
         if sum(item.file_size for item in members) > maximum:
             raise ResourceError("Expanded training tensors exceed max_bytes.")
         for item in members:
+            check_zip_member(item)
             if not item.filename.endswith(".npy"):
                 raise ValidationError("Training tensor members must use the NPY format.")
             with archive.open(item) as stream:
@@ -72,6 +106,8 @@ def _check_npz_payload(payload, maximum):
                 shape, _, dtype = reader(io.BytesIO(encoded + header), max_header_size=16384)
                 if dtype.hasobject:
                     raise ValidationError("Training tensors must be pickle-free numeric arrays.")
+                if any(v < 0 for v in shape):
+                    raise ValidationError("Training tensor dimensions must be nonnegative.")
                 required = math.prod(shape) * dtype.itemsize
                 if required > maximum or any(v > np.iinfo(np.intp).max for v in shape):
                     raise ResourceError("Declared tensor shape exceeds max_bytes.")

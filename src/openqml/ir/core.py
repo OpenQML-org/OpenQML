@@ -12,8 +12,29 @@ from ..errors import ValidationError, _require_mapping
 from ._buffer import OperationBuffer, OperationView
 from .observables import Hamiltonian as Hamiltonian
 from .observables import PauliString as PauliString
-from .parameters import Expression, expression
+from .parameters import Expression, expression, real
 from .parameters import Parameter as Parameter
+
+__all__ = (
+    "CHANNEL_GATES",
+    "GATES",
+    "GATES_V1",
+    "GATES_V2",
+    "GATES_V3",
+    "GATES_V4",
+    "IR_VERSION",
+    "LOOP_OPERATIONS",
+    "UNITARY_GATES",
+    "Circuit",
+    "CircuitBuilder",
+    "ClassicalCondition",
+    "Expression",
+    "Hamiltonian",
+    "Operation",
+    "Parameter",
+    "PauliString",
+    "integer",
+)
 
 # gate -> (quantum arity, parameter count); barrier has variable positive arity.
 GATES = {
@@ -80,6 +101,12 @@ def _require_circuit(value: object) -> Circuit:
     if not isinstance(value, Circuit):
         raise ValidationError(f"Expected an OpenQML Circuit; got {type(value).__name__}.")
     return value
+
+
+def _decode_complex(value):
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValidationError("Complex matrix entries require two finite real numbers.")
+    return complex(real(value[0]), real(value[1]))
 
 
 @dataclass(frozen=True)
@@ -646,7 +673,7 @@ class Circuit(_CircuitGates):
         return rewrite(self)
 
     def bind(self, bindings: Mapping[str, float], *, partial: bool = False) -> Circuit:
-        from .parameters import _rewrite_expression, parameter_name, real
+        from .parameters import _rewrite_expression, parameter_name
 
         _require_mapping(bindings)
         bindings = {parameter_name(name): real(value) for name, value in bindings.items()}
@@ -794,19 +821,9 @@ class Circuit(_CircuitGates):
                     raise ValidationError(
                         "This IR schema does not support quantum effects and control blocks."
                     )
-                if payload["version"] < 6 and (
-                    op["name"] in LOOP_OPERATIONS
-                    or any(
-                        isinstance(b, dict) and b.get("version") == 6 for b in op.get("blocks", ())
-                    )
-                ):
+                if payload["version"] < 6 and op["name"] in LOOP_OPERATIONS:
                     raise ValidationError("Runtime control requires IR v6.")
-                if payload["version"] < 7 and (
-                    op["name"] == "index_error"
-                    or any(
-                        isinstance(b, dict) and b.get("version") == 7 for b in op.get("blocks", ())
-                    )
-                ):
+                if payload["version"] < 7 and op["name"] == "index_error":
                     raise ValidationError("Runtime index errors require IR v7.")
                 if payload["version"] < 5 and op["name"] not in GATES_V4:
                     raise ValidationError("This IR schema does not support classical assignment.")
@@ -821,8 +838,16 @@ class Circuit(_CircuitGates):
                     or not isinstance(condition["bits"], list)
                 ):
                     raise ValidationError("Invalid condition fields.")
-                if "blocks" in op and not isinstance(op["blocks"], list):
+                blocks = op.get("blocks", [])
+                if not isinstance(blocks, list):
                     raise ValidationError("Blocks must be a JSON array.")
+                if any(
+                    not isinstance(block, dict)
+                    or type(block.get("version")) is not int
+                    or block["version"] > payload["version"]
+                    for block in blocks
+                ):
+                    raise ValidationError("An IR block version cannot exceed its parent version.")
                 ops.append(
                     Operation(
                         op["name"],
@@ -831,17 +856,17 @@ class Circuit(_CircuitGates):
                         tuple(op["clbits"]),
                         None
                         if op.get("matrix") is None
-                        else tuple(tuple(complex(*z) for z in row) for row in op["matrix"]),
+                        else tuple(tuple(_decode_complex(z) for z in row) for row in op["matrix"]),
                         None
                         if op.get("kraus") is None
                         else tuple(
-                            tuple(tuple(complex(*z) for z in row) for row in matrix)
+                            tuple(tuple(_decode_complex(z) for z in row) for row in matrix)
                             for matrix in op["kraus"]
                         ),
                         None
                         if condition is None
                         else ClassicalCondition(tuple(condition["bits"]), condition["value"]),
-                        tuple(cls._from_dict(block) for block in op.get("blocks", [])),
+                        tuple(cls._from_dict(block) for block in blocks),
                     )
                 )
             return cls(

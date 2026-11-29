@@ -210,7 +210,7 @@ class _Storage:
                 read(op.condition)
                 self._check(op.blocks[0], initialized, limit, depth + 1)
             elif isinstance(op, ForLoopOp):
-                if len(op.params[0]):
+                if op.params[0]:
                     self._check(op.blocks[0], initialized, limit, depth + 1)
                 # A loop may exit early. Keep only assignments known on entry.
             elif isinstance(op, (BreakLoopOp, ContinueLoopOp)):

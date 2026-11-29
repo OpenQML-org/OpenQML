@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..compute.kernel import memory_budget
+from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import integer
@@ -236,19 +236,27 @@ class AdaptivePlan:
                 "use a numerical gradient bridge, or choose pauli/statevector for native autodiff."
             )
         from .batch import expectations_batch
+        from .pauli import _prepare_bindings
 
-        value = expectations_batch(
+        parameters = frozenset(self.circuit.parameters)
+        _, local, shape = _prepare_bindings(
+            bindings, "numpy", None, batch_shape, parameters, parameters
+        )
+        rows = math.prod(shape)
+        get_compute_kernel().admit(
+            rows * (1 + len(local) + len(self.observables)), self.max_memory_mb
+        )
+        columns = {name: np.broadcast_to(value, shape).flat for name, value in local.items()}
+        values = expectations_batch(
             self.circuit,
             self.observables,
-            [bindings or {}],
+            [{name: column[i] for name, column in columns.items()} for i in range(rows)],
             backend=self._runner,
             max_qubits=self.max_qubits,
             max_memory_mb=self.max_memory_mb,
             max_branches=self.max_branches,
-        )[0]
-        if batch_shape is not None:
-            value = np.broadcast_to(value, tuple(batch_shape) + value.shape)
-        return value
+        )
+        return values.reshape(shape + (len(self.observables),))
 
 
 def plan_execution(
@@ -591,6 +599,7 @@ class AdaptiveBackend:
                     max_branches=options.max_branches,
                 ),
             )
+            plan.raise_for_errors()
             if plan.selected_method == "stabilizer":
                 output[list(rows)] = plan._stabilizer_values
             elif plan.selected_method in {

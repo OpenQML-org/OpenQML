@@ -104,6 +104,47 @@ def test_parser_limits_and_format_contract():
     assert from_openqasm(result.value) == result.circuit
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "OPENQASM 2.0; qreg q[1]; creg true[1];",
+        "OPENQASM 3.0; qubit q; bit[1] false;",
+        "OPENQASM 3.0; qubit q; uint[2] false = 0;",
+        "OPENQASM 3.0; qubit q; input float true;",
+    ],
+)
+def test_reserved_identifiers_cannot_name_classical_storage_or_inputs(source):
+    with pytest.raises(ConversionError, match="DECLARATION"):
+        from_openqasm(source)
+
+
+def test_unsigned_and_bit_declarations_have_disjoint_storage():
+    from openqml import QuantumProgram
+
+    circuit = from_openqasm(
+        "OPENQASM 3.0; qubit q; uint[2] index = 3; bit[1_0] data; bit output_bit; "
+        "output_bit = measure q;"
+    )
+    assert circuit.num_clbits == 13
+    assert [op.clbits for op in circuit.operations] == [(11,), (12,), (10,)]
+    with pytest.raises(ConversionError, match="REGISTER_LIMIT"):
+        from_openqasm("OPENQASM 3.0; qubit q; bit[1_000_000] data;", max_register_bits=1_000_000)
+    with pytest.raises(ConversionError, match="REGISTER_LIMIT"):
+        QuantumProgram.from_qasm("OPENQASM 3.0; qubit q; bit[1_000_000] data;")
+    with pytest.raises(ConversionError):
+        from_openqasm("OPENQASM 3.0; qubit q; uint[2] index = 3; bit[2] b_α;")
+
+
+def test_capture_bind_and_run_openqasm_with_a_comment_header():
+    from openqml import QuantumProgram, as_circuit
+
+    source = "/* Model pulse */ OPENQASM 3; input float theta; qubit q; rx(theta) q;"
+    program = QuantumProgram.capture(source)
+    assert program.framework == "openqasm3"
+    assert program.to_ir() == as_circuit(source)
+    assert program.bind({"theta": 0}).run(shots=5, seed=0).counts == {"0": 5}
+
+
 def test_unused_input_is_diagnosed_and_phase_whitespace_parses():
     with pytest.raises(ConversionError, match="UNUSED_INPUT_DECLARATION"):
         from_openqasm("OPENQASM 3.0; input float theta; qubit q;")

@@ -225,6 +225,8 @@ def quantile_loss(predictions, targets, quantiles, *, mask=None):
         not levels
         or any(not 0 < level < 1 for level in levels)
         or any(a >= b for a, b in zip(levels[:-1], levels[1:], strict=True))
+        or targets.ndim < 1
+        or not targets.shape[-1]
         or predictions.shape[:-1] != targets.shape
         or predictions.shape[-1] != len(levels)
     ):

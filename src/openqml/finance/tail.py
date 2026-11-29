@@ -132,6 +132,10 @@ class TailAllocationPlan:
         capshape = ops.broadcast_shape(caps.shape, (h, n))
         if capshape[-2:] != (h, n):
             raise ValidationError("Caps must broadcast to the declared horizon and assets.")
+        if previous.ndim and previous.shape[-1] not in (1, n):
+            raise ValidationError("Previous positions must broadcast to the asset axis.")
+        if budget.ndim and budget.shape[-1] not in (1, h):
+            raise ValidationError("Budget must broadcast to the horizon axis.")
         prefix = ops.broadcast_shape(
             returns.shape[:-3],
             probability.shape[:-1],
@@ -160,6 +164,7 @@ class TailAllocationPlan:
             (budget > 0) & (budget < ops.sum(caps)),
             "Path-tail budgets must lie strictly between zero and period capacity.",
         )
+        previous = ops.check(previous, previous >= 0, "Previous positions must be nonnegative.")
         turnover = ops.check(turnover, turnover >= 0, "Turnover must be nonnegative.")
         radius = ops.check(radius, radius >= 0, "Wasserstein radii must be nonnegative.")
         smoothing = ops.check(smoothing, smoothing > 0, "CVaR smoothing must be positive.")
@@ -280,6 +285,48 @@ def _stationarity(value, parameters, plan, ops):
     eta = plan.risk_aversion * (1 - ops.sum(probability * sigma) / tail)
     full = ops.cat((gradient.reshape(value.shape[:-1] + (-1,)), eta[..., None]), axis=-1)
     return project(full, h, n, ops) + value - project(value, h, n, ops)
+
+
+def _stationarity_tangent(value, parameters, tangents, plan, ops):
+    returns, probability, caps, budget, previous, turnover, radius, smoothing = parameters
+    dr, dp, dc, db, dw0, dt, dradius, ds = tangents
+    h, n = returns.shape[-2:]
+    weights, threshold = _positions(value, parameters, ops)
+    capacity = ops.sum(caps)
+    fraction = budget / capacity
+    dfraction = (db - fraction * ops.sum(dc)) / capacity
+    dw = dc * fraction[..., None] + caps * dfraction[..., None]
+
+    losses = -ops.einsum("...shn,...hn->...s", returns, weights)
+    dloss = -ops.einsum("...shn,...hn->...s", dr, weights)
+    dloss = dloss - ops.einsum("...shn,...hn->...s", returns, dw)
+    scaled = (losses - threshold[..., None]) / smoothing[..., None]
+    sigma = _sigmoid(scaled, ops)
+    # Only unsaturated sigmoid terms contribute to the smoothing derivative.
+    scaled = ops.xp.where((sigma > 0) & (sigma < 1), scaled, 0)
+    dsigma = sigma * (1 - sigma) * (dloss - scaled * ds[..., None]) / smoothing[..., None]
+    dmass = dp * sigma + probability * dsigma
+    risk_scale = plan.risk_aversion / (1 - plan.confidence)
+    gradient = -ops.einsum("...s,...shn->...hn", dp + risk_scale * dmass, returns)
+    gradient = gradient - ops.einsum(
+        "...s,...shn->...hn", probability * (1 + risk_scale * sigma), dr
+    )
+
+    norm = ops.norm(weights, axis=(-2, -1))
+    dnorm = ops.sum(weights * dw, axis=(-2, -1)) / norm
+    radial = risk_scale * radius / norm
+    dradial = (risk_scale * dradius - radial * dnorm) / norm
+    gradient = gradient + (plan.ridge + radial)[..., None, None] * dw
+    gradient = gradient + dradial[..., None, None] * weights
+
+    zeros = ops.xp.zeros_like(weights[..., 1:, :])
+    changes = temporal(weights, ops) - ops.cat((previous[..., None, :], zeros), axis=-2)
+    dchanges = temporal(dw, ops) - ops.cat((dw0[..., None, :], zeros), axis=-2)
+    gradient = gradient + dt[..., None, None] * changes + turnover[..., None, None] * dchanges
+    gradient = gradient + plan.barrier * (dw / weights**2 - (dc - dw) / (caps - weights) ** 2)
+    eta = -risk_scale * ops.sum(dmass)
+    full = ops.cat((gradient.reshape(value.shape[:-1] + (-1,)), eta[..., None]), axis=-1)
+    return project(full, h, n, ops)
 
 
 def _geometry(value, parameters, plan, ops):

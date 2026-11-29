@@ -7,7 +7,6 @@ from threading import RLock
 import numpy as np
 
 from ..errors import BackendError, ResourceError, ValidationError, _require_choice
-from ..ir.observables import Hamiltonian
 from ..runtime.backends import BackendCapabilities
 
 
@@ -238,11 +237,10 @@ class AerBackend:
 
     @staticmethod
     def _add_readouts(native, observables):
-        from qiskit.quantum_info import SparsePauliOp
+        from .adapters.qiskit import _pauli_operator
 
         for i, observable in enumerate(observables):
-            terms = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
-            operator = SparsePauliOp.from_list([(t.paulis[::-1], t.coefficient) for t in terms])
+            operator = _pauli_operator(observable, native.num_qubits)
             native.save_expectation_value(operator, list(range(native.num_qubits)), label=f"e{i}")
 
     @staticmethod
@@ -348,6 +346,11 @@ class AerBackend:
         return rho.reshape((2,) * (2 * n)).transpose(axes).reshape(rho.shape)
 
     def expectations_batch(self, circuits, observables, *, options):
+        from ..sim.batch import _observables
+
+        observables = _observables(observables, circuits, allow_sparse=True)
+        if not circuits:
+            return np.empty((0, len(observables)))
         if any(c.has_effects for c in circuits):
             if self.method != "density_matrix":
                 raise ValidationError(

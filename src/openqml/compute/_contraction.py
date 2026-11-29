@@ -307,7 +307,7 @@ class TensorNetworkPlan:
     @property
     def batch_capacity(self):
         return max(
-            1,
+            0,
             int(
                 memory_budget(self.max_memory_mb) * 2**20 - self._metadata_bytes - self._reuse_bytes
             )
@@ -434,15 +434,28 @@ class TensorNetworkPlan:
             self.active_parameters,
             numpy_copy=False,
         )
+        total = math.prod(shape)
+        if batch_chunk_size is not None:
+            batch_chunk_size = integer(batch_chunk_size, "batch_chunk_size", 1)
+        if not total:
+            result = self.evaluate(
+                bindings,
+                backend=backend,
+                like=like,
+                batch_shape=batch_shape,
+                return_report=return_report,
+            )
+            batch = (0, len(self.observables))
+            if return_report:
+                value, report = result
+                yield value.reshape(batch), report
+            else:
+                yield result.reshape(batch)
+            return
         with compute_context(kernel=ops.kernel):
             capacity = chunk_capacity(self, local, shape)
-        size = (
-            capacity
-            if batch_chunk_size is None
-            else min(capacity, integer(batch_chunk_size, "batch_chunk_size", 1))
-        )
-        total = math.prod(shape)
-        for start in range(0, max(1, total), size):
+        size = capacity if batch_chunk_size is None else min(capacity, batch_chunk_size)
+        for start in range(0, total, size):
             stop = min(start + size, total)
             chunk = gather_rows(local, shape, start, stop, ops)
             with compute_context(kernel=ops.kernel):
@@ -478,7 +491,7 @@ class TensorNetworkPlan:
             numpy_copy=False,
         )
         output_bytes = 16 * math.prod(shape) * len(self.observables)
-        capacity = chunk_capacity(self, local, shape, output_bytes)
+        capacity = chunk_capacity(self, local, shape, output_bytes) if math.prod(shape) else size
         values, reports = [], []
         for chunk in self.iter_evaluate(
             bindings,
@@ -534,10 +547,14 @@ class TensorNetworkPlan:
             frozenset(self.circuit.parameters),
             self.active_parameters,
         )
-        self._check_batch(max(1, math.prod(shape)), len(local))
+        rows = math.prod(shape)
+        if rows and _executor is None:
+            self._check_batch(rows, len(local))
         zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
         for value in local.values():
             zero = zero + (value * 0) ** 2
+        if not rows:
+            return ops.xp.broadcast_to(zero[..., None], shape + (len(self.observables),))
         constants = {p: ops.array(m) for p, m in zip("IXYZ", (_I, _X, _Y, _Z), strict=True)}
         constants["zero"] = ops.array((1, 0))
         from ._contraction_reuse import ContractionReuse

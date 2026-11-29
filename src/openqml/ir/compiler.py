@@ -46,19 +46,13 @@ def _rule(op):
         matrix = np.asarray(op.matrix)
         cosine, sine = abs(matrix[0, 0]), abs(matrix[1, 0])
         theta = 2 * np.arctan2(sine, cosine)
-        # The diagonal and anti-diagonal cases have a free Euler angle. Use
-        # a nonzero pivot so its phase is well-defined, including near poles.
-        if sine == 0:
-            phase = np.angle(matrix[0, 0])
-            phi, lam = 0.0, np.angle(matrix[1, 1]) - phase
-        elif cosine == 0:
-            # With zero diagonal entries both off-diagonal phases fit directly
-            # in U's free angles; do not invent an unnecessary global phase.
-            phase = 0.0
-            phi, lam = np.angle(matrix[1, 0]), np.angle(-matrix[0, 1])
+        phase = np.angle(matrix[0, 0]) if cosine else 0.0
+        phi = np.angle(matrix[1, 0]) - phase if sine else 0.0
+        if cosine >= sine:
+            # The diagonal phases stay well determined when off-diagonal
+            # entries approach the matrix validation tolerance.
+            lam = np.angle(matrix[1, 1]) - phase - phi
         else:
-            phase = np.angle(matrix[0, 0])
-            phi = np.angle(matrix[1, 0]) - phase
             lam = np.angle(-matrix[0, 1]) - phase
         return (gate("u", *q, params=(theta, phi, lam)),), expression(float(phase))
     if op.name == "id":

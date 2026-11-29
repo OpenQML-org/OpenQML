@@ -122,6 +122,10 @@ def test_torch_broadcast_gradients_and_transforms_reuse_the_primal_stencil():
     for actual, want in zip(gradients, expected, strict=True):
         torch.testing.assert_close(actual, want)
     backend.calls.clear()
+    with torch.no_grad():
+        layer.functional(w, x)
+    assert backend.calls == [6]
+    backend.calls.clear()
     jac = torch.func.jacrev(lambda a: layer.functional(a, x))(w)
     assert len(backend.calls) == 1 and torch.isfinite(jac).all()
     backend.calls.clear()
@@ -189,10 +193,12 @@ def test_qiskit_v2_estimator_linearization_submits_one_real_job():
     assert estimator.calls == 1
 
 
-def test_jax_stochastic_submissions_are_effects_even_if_results_are_unused_or_equal():
+@pytest.mark.parametrize("method", ["batched-shift", "parameter-shift"])
+def test_jax_stochastic_submissions_are_effects_even_if_results_are_unused_or_equal(method):
     jax = pytest.importorskip("jax")
     backend = CountingBackend()
     layer = _layer(backend, "jax")
+    layer.gradient_method = method
     w, x = jax.numpy.asarray([0.4, 0.7]), jax.numpy.asarray([[0.2]])
 
     def unused(weights):
@@ -201,11 +207,11 @@ def test_jax_stochastic_submissions_are_effects_even_if_results_are_unused_or_eq
 
     jax.jit(unused)(w).block_until_ready()
     jax.effects_barrier()
-    assert len(backend.calls) == 1
+    assert backend.calls == [1]
     backend.calls.clear()
     jax.jit(lambda weights: layer(weights, x) + layer(weights, x))(w).block_until_ready()
     jax.effects_barrier()
-    assert len(backend.calls) == 2
+    assert backend.calls == [1, 1]
 
 
 def test_joint_workload_prices_one_submission_instead_of_separate_phases():
