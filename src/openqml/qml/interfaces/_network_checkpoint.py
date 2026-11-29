@@ -1,6 +1,8 @@
 """Atomic, pickle-free JAX architecture/optimizer checkpoints."""
 
 import json
+from pathlib import Path
+from zipfile import BadZipFile
 
 import jax
 import numpy as np
@@ -25,10 +27,24 @@ def _layout(tree):
     return records, definition, [value for _, value in pairs]
 
 
+def _tree_schema(definition):
+    node = definition.node_data()
+    if node is None:
+        return None
+    kind, metadata = node
+    name = f"{kind.__module__}.{kind.__qualname__}"
+    try:
+        metadata = json.dumps(metadata, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError):
+        # Custom PyTrees may carry non-JSON auxiliary objects.
+        metadata = repr(metadata)
+    return [name, metadata, [_tree_schema(child) for child in definition.children()]]
+
+
 def save_network(trainer, path):
     layout, definition, leaves = _layout((trainer.parameters, trainer.optimizer_state))
     metadata = {
-        "format": "openqml.network.training.v1",
+        "format": "openqml.network.training.v2",
         "architecture": trainer.model.architecture.fingerprint,
         "architecture_spec": trainer.model.architecture.to_dict(),
         "active_depth": trainer.model.active_depth,
@@ -36,7 +52,7 @@ def save_network(trainer, path):
         "updates": trainer.updates,
         "attempts": trainer.attempts,
         "layout": layout,
-        "tree": str(definition),
+        "tree": _tree_schema(definition),
     }
 
     def write(stream):
@@ -51,32 +67,49 @@ def save_network(trainer, path):
 
 def load_network(trainer, path, *, max_bytes=256 * 2**20):
     maximum = integer(max_bytes, "max_bytes", 1)
-    check_npz_payload(path, maximum)
-    expected, definition, templates = _layout((trainer.parameters, trainer.optimizer_state))
-    with np.load(path, allow_pickle=False) as data:
-        metadata = load_json(str(data["metadata"]), maximum, label="Network checkpoint")
-        if (
-            metadata.get("format") != "openqml.network.training.v1"
-            or metadata.get("architecture") != trainer.model.architecture.fingerprint
-            or metadata.get("layout") != expected
-            or metadata.get("tree") != str(definition)
-            or set(data.files) != {"metadata", *(f"leaf_{i}" for i in range(len(templates)))}
-        ):
-            raise ValidationError("Network checkpoint architecture/optimizer layout differs.")
-        schedule = DepthSchedule(metadata["depth_schedule"])
-        trainer.model.architecture.active(schedule.stages[-1][1])
-        depth = trainer.model.architecture.active(metadata["active_depth"])
-        updates = integer(metadata["updates"], "updates", 0)
-        attempts = integer(metadata["attempts"], "attempts", updates)
-        leaves = []
-        for i, (record, template) in enumerate(zip(expected, templates, strict=True)):
-            value = data[f"leaf_{i}"]
-            if list(value.shape) != record["shape"] or str(value.dtype) != record["dtype"]:
-                raise ValidationError("Network checkpoint tensor shape/dtype differs.")
-            leaves.append(jax.device_put(value, getattr(template, "sharding", None)))
+    with Path(path).open("rb") as stream:
+        check_npz_payload(stream, maximum)
+        expected, definition, templates = _layout((trainer.parameters, trainer.optimizer_state))
+        stream.seek(0)
+        try:
+            with np.load(stream, allow_pickle=False) as data:
+                metadata = load_json(str(data["metadata"]), maximum, label="Network checkpoint")
+                if not isinstance(metadata, dict):
+                    raise ValidationError("Network checkpoint metadata must be a JSON object.")
+                version = metadata.get("format")
+                if version == "openqml.network.training.v1":
+                    tree = str(definition)
+                elif version == "openqml.network.training.v2":
+                    tree = _tree_schema(definition)
+                else:
+                    raise ValidationError("Unsupported network checkpoint format.")
+                if (
+                    metadata.get("architecture") != trainer.model.architecture.fingerprint
+                    or metadata.get("layout") != expected
+                    or metadata.get("tree") != tree
+                    or set(data.files)
+                    != {"metadata", *(f"leaf_{i}" for i in range(len(templates)))}
+                ):
+                    raise ValidationError(
+                        "Network checkpoint architecture/optimizer layout differs."
+                    )
+                schedule = DepthSchedule(metadata["depth_schedule"])
+                trainer.model.architecture.active(schedule.stages[-1][1])
+                depth = trainer.model.architecture.active(metadata["active_depth"])
+                updates = integer(metadata["updates"], "updates", 0)
+                attempts = integer(metadata["attempts"], "attempts", updates)
+                leaves = []
+                for i, (record, template) in enumerate(zip(expected, templates, strict=True)):
+                    value = data[f"leaf_{i}"]
+                    if list(value.shape) != record["shape"] or str(value.dtype) != record["dtype"]:
+                        raise ValidationError("Network checkpoint tensor shape/dtype differs.")
+                    leaves.append(jax.device_put(value, getattr(template, "sharding", None)))
+        except (BadZipFile, EOFError, KeyError, TypeError, ValueError) as exc:
+            raise ValidationError("Malformed network checkpoint state.") from exc
     parameters, optimizer_state = jax.tree_util.tree_unflatten(definition, leaves)
+    model = trainer.model.with_depth(depth)
     trainer.parameters, trainer.optimizer_state = parameters, optimizer_state
-    trainer.depth_schedule, trainer.model = schedule, trainer.model.with_depth(depth)
+    trainer.depth_schedule, trainer.model = schedule, model
     trainer.updates, trainer.attempts = updates, attempts
     trainer._compiled, trainer._compiled_model = None, None
     return trainer

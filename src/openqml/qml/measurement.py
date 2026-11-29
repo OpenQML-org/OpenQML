@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from ..compute.kernel import memory_budget
+from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
@@ -67,11 +67,8 @@ class QuantumPOVMPlan:
             object.__setattr__(self, name, real(getattr(self, name)))
         if self.regularization <= 0 or not 0 <= self.depolarization < 1 or self.max_memory_mb <= 0:
             raise ValidationError("Invalid POVM regularization, depolarization or memory budget.")
-        if (
-            self.memory_qubits > int(memory_budget(self.max_memory_mb) * 2**20).bit_length()
-            or 256 * self.outcomes * 4**self.memory_qubits
-            > memory_budget(self.max_memory_mb) * 2**20
-        ):
+        budget = get_compute_kernel()._prepare_budget(self.max_memory_mb).max_bytes
+        if self.outcomes > budget >> (2 * self.memory_qubits + 8):
             raise ResourceError("POVM frame exceeds max_memory_mb.")
 
     @property

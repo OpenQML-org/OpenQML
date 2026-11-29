@@ -172,7 +172,14 @@ def comparison(text, registers, limit, depth, location):
         )
     digits = unsigned_word(m[1], registers, limit, location)
     op = m[2]
-    v = int(m[3] == "true") if m[3] in {"true", "false"} else decimal_integer(m[3], location)
+    if m[3] in {"true", "false"}:
+        if len(digits) != 1:
+            raise conversion_error(
+                "CLASSICAL_CONDITION", "Boolean comparison requires one bit.", location
+            )
+        v = int(m[3] == "true")
+    else:
+        v = decimal_integer(m[3], location)
     high = {"<": v, "<=": v + 1, "==": v + 1}.get(op)
     low = {">=": v, ">": v + 1, "!=": v + 1}.get(op)
     threshold = v + int(op in {"<=", ">"})

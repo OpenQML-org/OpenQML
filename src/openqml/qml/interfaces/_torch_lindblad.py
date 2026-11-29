@@ -1,5 +1,7 @@
 """Trainable real controls for native continuous-time quantum layers."""
 
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 
@@ -30,11 +32,20 @@ class LindbladLayer(nn.Module):
         )
 
     def forward(self, controls, durations=1, *, state=None, mask=None, tolerance=None):
-        if controls.ndim < 2 or controls.shape[-1] != self.encoder.in_features:
+        if (
+            not isinstance(controls, torch.Tensor)
+            or controls.ndim < 2
+            or controls.shape[-1] != self.encoder.in_features
+        ):
             raise ValidationError("Lindblad inputs require time and feature axes.")
         if controls.device != self.encoder.weight.device:
             raise ValidationError("Move controls and Lindblad parameters to the same device.")
-        with torch.autocast(controls.device.type, enabled=False):
+        precision = (
+            torch.autocast(controls.device.type, enabled=False)
+            if controls.device.type in {"cpu", "cuda"}
+            else nullcontext()
+        )
+        with precision:
             projected = self.encoder(controls.to(self.encoder.weight.dtype))
             size = len(self.plan.hamiltonians)
             rates = torch.nn.functional.softplus(projected[..., size:]) + self.rate_floor

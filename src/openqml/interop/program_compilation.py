@@ -46,17 +46,24 @@ class ProgramConversion:
         }
 
 
-def _native_export(circuit, *, max_operations, max_depth, max_matrix_qubits, max_output_bytes):
+def _native_export(
+    circuit, *, max_operations, max_depth, max_matrix_qubits, max_output_bytes, lower_switches=False
+):
     from qiskit import circuit as qiskit_circuit
     from qiskit import qasm3
     from qiskit.circuit import (
+        CASE_DEFAULT,
         Barrier,
         BreakLoopOp,
+        ClassicalRegister,
+        Clbit,
         ContinueLoopOp,
         Delay,
         Gate,
+        IfElseOp,
         Measure,
         Reset,
+        SwitchCaseOp,
     )
     from qiskit.circuit.library import CXGate, GlobalPhaseGate, UGate
 
@@ -112,8 +119,37 @@ def _native_export(circuit, *, max_operations, max_depth, max_matrix_qubits, max
     if hasattr(qiskit_circuit, "Store"):
         primitives.add(qiskit_circuit.Store)
 
-    def lower(body, depth):
+    def charge(count):
         nonlocal work
+        work += count
+        if work > max_operations:
+            raise conversion_error("PROGRAM_WORK_LIMIT", "Native lowering exceeds max_operations.")
+
+    def lower_switch(operation, depth):
+        # Guard the branches with the original bit selector. A selected body
+        # may modify that selector without letting another case run.
+        arms, default = [], None
+        bit_target = isinstance(operation.target, Clbit)
+        for labels, block in operation.cases_specifier():
+            if CASE_DEFAULT in labels:
+                default = block
+                continue
+            depth += len(labels)
+            charge(len(labels))
+            start = work
+            body = lower(block, depth)
+            charge((len(labels) - 1) * (work - start))
+            arms.extend((bool(label) if bit_target else label, body) for label in labels)
+        branch = lower(default, depth) if default is not None else None
+        for label, body in reversed(arms):
+            parent = body.copy_empty_like()
+            parent.append(
+                IfElseOp((operation.target, label), body, branch), parent.qubits, parent.clbits
+            )
+            branch = parent
+        return branch
+
+    def lower(body, depth):
         if depth > max_depth:
             raise conversion_error("PROGRAM_DEPTH", "Gate/control lowering exceeds max_depth.")
         result = body.copy_empty_like()
@@ -128,14 +164,20 @@ def _native_export(circuit, *, max_operations, max_depth, max_matrix_qubits, max
         # invocation. Keep instruction phases at their original positions.
         emit_phase(body.global_phase)
         for instruction in body.data:
-            work += 1
-            if work > max_operations:
-                raise conversion_error(
-                    "PROGRAM_WORK_LIMIT", "Native lowering exceeds max_operations."
-                )
+            charge(1)
             operation = instruction.operation
             blocks = getattr(operation, "blocks", ())
-            if blocks:
+            if (
+                lower_switches
+                and isinstance(operation, SwitchCaseOp)
+                and isinstance(operation.target, (ClassicalRegister, Clbit))
+            ):
+                branch = lower_switch(operation, depth)
+                if branch is not None:
+                    result.compose(
+                        branch, qubits=instruction.qubits, clbits=instruction.clbits, inplace=True
+                    )
+            elif blocks:
                 operation = operation.replace_blocks(
                     tuple(lower(block, depth + 1) for block in blocks)
                 )
@@ -454,6 +496,7 @@ def compile_program(
             max_depth=max_depth,
             max_matrix_qubits=max_matrix_qubits,
             max_output_bytes=max_output_bytes,
+            lower_switches=True,
         )
         features = tuple(sorted(set(features) | ({"symbolic_angle_lifting"} if lifted else set())))
         return ProgramConversion(text, source, target, "native_openqasm3", work, features)

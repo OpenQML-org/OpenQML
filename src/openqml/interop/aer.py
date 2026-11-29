@@ -31,6 +31,7 @@ class AerBackend:
     capabilities: BackendCapabilities = field(
         default_factory=lambda: BackendCapabilities(
             native_expectations=True,
+            sparse_observables=True,
             native_sampling=True,
             mid_circuit_measurements=True,
             channels=True,

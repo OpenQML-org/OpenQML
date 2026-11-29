@@ -87,6 +87,35 @@ def test_switch_symbolic_phases_bit_targets_and_empty_cases():
     assert plan.circuit.has_effects
 
 
+@pytest.mark.parametrize("selector", range(4))
+def test_native_qasm_switch_roundtrip_preserves_single_selection(selector):
+    qiskit = pytest.importorskip("qiskit")
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import CASE_DEFAULT
+
+    native = qiskit.QuantumCircuit(3, 2)
+    for bit in range(2):
+        if selector & (1 << bit):
+            native.x(bit)
+        native.measure(bit, bit)
+    with native.switch(native.cregs[0]) as case:
+        with case(0):
+            native.x(2)
+            native.measure(2, 0)
+        with case(1, 2):
+            native.y(2)
+        with case(CASE_DEFAULT):
+            native.h(2)
+    artifact = oq.compile_program(native, target="openqasm3", strategy="native")
+    assert "switch_case" in artifact.features
+    restored = oq.compile_program(artifact.value, target="qiskit", strategy="native")
+    np.testing.assert_allclose(
+        oq.density_matrix(oq.QuantumProgram.capture(restored.value).to_ir()),
+        oq.density_matrix(oq.QuantumProgram.capture(native).to_ir()),
+        atol=2e-14,
+    )
+
+
 def test_switch_respects_depth_and_accepts_typed_expression_targets():
     qiskit = pytest.importorskip("qiskit")
     from qiskit.circuit.classical import expr

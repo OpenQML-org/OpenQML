@@ -16,7 +16,13 @@ def vector_norm(value, xp, backend, *, axis=None, keepdims=False):
     magnitude = xp.abs(value)
     if str(magnitude.dtype).removeprefix("torch.") in {"float16", "bfloat16"}:
         magnitude = magnitude.float() if backend == "torch" else magnitude.astype("float32")
-    axes = tuple(range(value.ndim)) if axis is None else (axis,) if isinstance(axis, int) else axis
+    axes = (
+        tuple(range(value.ndim))
+        if axis is None
+        else (axis,)
+        if isinstance(axis, int)
+        else tuple(axis)
+    )
     if not axes:
         return xp.where(magnitude == 0, 0, magnitude)
     if any(value.shape[a] == 0 for a in axes):

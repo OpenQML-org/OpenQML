@@ -894,7 +894,7 @@ def expectations(
     integer(max_branches, "max_branches", 1)
     from .batch import _observables
 
-    observables = _observables(observables, (circuit,))
+    observables = _observables(observables, (circuit,), allow_sparse=True)
     if circuit.has_effects and isinstance(backend, str) and backend in {"numpy", "torch", "jax"}:
         from .density import _expectations_from_density, density_matrix
 

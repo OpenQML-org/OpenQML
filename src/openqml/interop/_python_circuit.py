@@ -124,7 +124,7 @@ class _Compiler:
         return None
 
     def checked_index(self, value, width, register, node):
-        if not isinstance(value, int) or not -width <= value < width:
+        if type(value) is not int or not -width <= value < width:
             self.fail(node, f"Index outside the declared {register}.", "PYTHON_CIRCUIT_INDEX")
         return int(value) if value >= 0 else width + value
 
@@ -322,7 +322,7 @@ class _Compiler:
         ]
         sizes = list(map(len, groups))
         count = max(sizes)
-        if not count and (measure or name == "reset"):
+        if not count:
             return circuit
         if not min(sizes) or any(
             size != count and not (arity == 2 and size == 1 and (not measure or i == 0))
@@ -369,7 +369,8 @@ def from_python(source, *, entrypoint=None, arguments=None, max_operations=100_0
     compiler = _Compiler(report.filename, max_operations)
     module = ast.parse(str.__str__(source), filename=report.filename)
     statements, functions = [], {}
-    for item in module.body:
+    body = module.body[1:] if ast.get_docstring(module, clean=False) is not None else module.body
+    for item in body:
         if isinstance(item, ast.Import):
             if statements:
                 compiler.fail(item, "Circuit imports must precede executable statements.")

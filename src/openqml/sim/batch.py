@@ -7,7 +7,7 @@ import numpy as np
 from ..compute.kernel import compute_operation, memory_budget
 from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_mapping
 from ..ir.core import Circuit
-from ..ir.observables import PauliString, SparsePauliString, _pauli_terms
+from ..ir.observables import PauliString, SparseHamiltonian, SparsePauliString, _pauli_terms
 from ..ir.parameters import Parameter
 from ..runtime.backends import ExecutionOptions, get_backend
 
@@ -102,7 +102,8 @@ def _observables(observables, circuits, *, max_items=None, allow_sparse=False):
             elif allow_sparse and isinstance(term, SparsePauliString):
                 width = term.num_qubits
             else:
-                raise ValidationError("Expected PauliString or Hamiltonian observables.")
+                expected = "Pauli or Hamiltonian" if allow_sparse else "PauliString or Hamiltonian"
+                raise ValidationError(f"Expected {expected} observables.")
             if any(width != c.num_qubits for c in circuits):
                 raise ValidationError("Observable width differs from the circuit width.")
     return observables
@@ -277,7 +278,7 @@ def expectations_batch(
             if output is not None:
                 return output
     values = _bound(circuits, bindings)
-    observables = _observables(observables, values)
+    observables = _observables(observables, values, allow_sparse=True)
     tensor = isinstance(backend, str) and backend in {"torch", "jax"}
     device = None if tensor else get_backend(backend)
     if not values:
@@ -312,6 +313,10 @@ def expectations_batch(
             check_effects(c, device, expectation=True)
         values = _lower(values, device)
         if device.capabilities.native_expectations:
+            if not device.capabilities.sparse_observables and any(
+                isinstance(obs, (SparsePauliString, SparseHamiltonian)) for obs in observables
+            ):
+                raise ValidationError(f"Backend {device.name!r} requires dense observables.")
             output = invoke(device, "expectations_batch", values, observables, options=options)
         elif any(c.has_effects for c in values) or (
             device.capabilities.density_matrix and not callable(getattr(device, "run", None))

@@ -3,7 +3,14 @@
 import numpy as np
 import pytest
 
-from openqml import Circuit, ExpectationPlan, Parameter, PauliString, expectations
+from openqml import (
+    Circuit,
+    ExpectationPlan,
+    HybridArchitecture,
+    Parameter,
+    PauliString,
+    expectations,
+)
 
 
 @pytest.mark.parametrize("engine", ["statevector", "density", "planned"])
@@ -56,3 +63,16 @@ def test_ordinary_device_readout_plans_still_reuse_cached_constants():
     second = _torch_pauli_plan("XY", torch.device("cpu"), torch.complex128)
     assert all(a is b for a, b in zip(first, second, strict=True))
     assert _torch_cached_pauli_plan.cache_info().hits == 1
+
+
+def test_network_dtype_move_refreshes_pauli_transfer_constants():
+    torch = pytest.importorskip("torch")
+    architecture = HybridArchitecture(2, 1, depth=1, native_execution="pauli-transfer")
+    network = architecture.build("torch", backend="torch", dtype=torch.float32, device="cpu")
+    plan = network._executions[0].layer.execution_plan
+    assert plan._torch_prepared[:2] == ("cpu", torch.float32)
+    network.double()
+    assert plan._torch_prepared[:2] == ("cpu", torch.float64)
+    inputs = torch.ones((1, 2), dtype=torch.float64)
+    network(inputs).sum().backward()
+    assert network.values["stem_weight"].grad.dtype == torch.float64

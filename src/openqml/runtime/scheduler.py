@@ -220,6 +220,7 @@ class PriorityBackend:
         """Inspect an automatic route without executing a circuit or cloud job."""
         from ..ir.compiler import decompose
         from ..ir.core import Circuit
+        from ..ir.observables import SparseHamiltonian, SparsePauliString
         from .backends import _LOCK, _REGISTRY, check_effects, get_backend
 
         methods = {
@@ -238,6 +239,9 @@ class PriorityBackend:
                 raise ValidationError("allowed_devices must contain QPU, GPU or CPU.")
         circuits = (circuits,) if isinstance(circuits, Circuit) else tuple(circuits)
         observables = tuple(observables)
+        sparse = task == "expectations" and any(
+            isinstance(obs, (SparsePauliString, SparseHamiltonian)) for obs in observables
+        )
         if not circuits:
             raise ValidationError("Dispatch planning requires at least one circuit.")
         if any(not isinstance(c, Circuit) for c in circuits):
@@ -297,6 +301,8 @@ class PriorityBackend:
                     raise ValidationError(f"No {task} interface.")
                 if task == "expectations" and not caps.native_expectations:
                     raise ValidationError("No native expectation interface.")
+                if sparse and not caps.sparse_observables:
+                    raise ValidationError("Backend requires dense observables.")
                 if task == "sampling" and not caps.native_sampling:
                     raise ValidationError("No native sampling interface.")
                 if (

@@ -199,7 +199,9 @@ class QiskitEstimatorBackend:
     _readouts: object = field(init=False, repr=False, compare=False)
     _transpiler_lock: object = field(init=False, repr=False, compare=False)
     capabilities: BackendCapabilities = field(
-        default_factory=lambda: BackendCapabilities(native_expectations=True)
+        default_factory=lambda: BackendCapabilities(
+            native_expectations=True, sparse_observables=True
+        )
     )
     mitigated: bool = False
 
@@ -407,6 +409,7 @@ class CirqDensityBackend:
     capabilities: BackendCapabilities = field(
         default_factory=lambda: BackendCapabilities(
             native_expectations=True,
+            sparse_observables=True,
             native_sampling=True,
             mid_circuit_measurements=True,
             density_matrix=True,

@@ -536,7 +536,7 @@ def prove_equivalence(
         _fingerprint(original_source),
         _fingerprint(original_target),
         tuple(sorted(set(original_source.parameters) | set(original_target.parameters))),
-        sum(len(c.operations) for c in (original_source, original_target)),
+        sum(1 for c in (original_source, original_target) for _ in c.walk_operations()),
         work,
         _digest(normal) if normal is not None else None,
         tuple(notes),
@@ -613,14 +613,14 @@ def _certify_plan(
     source_options=None,
 ):
     from ..ir.compiler import rename_parameters
-    from .conversion import plan_conversion
+    from .conversion import _roundtrip_options, plan_conversion
 
     exported = plan.export()
     restored = plan_conversion(
         exported.value,
         source=plan.target_format,
         target="ir",
-        source_options=source_options,
+        source_options=_roundtrip_options(plan, source_options),
         max_operations=plan.max_operations,
         max_depth=plan.max_depth,
     ).circuit

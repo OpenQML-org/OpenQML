@@ -1,6 +1,7 @@
 """A shared model program, real training, depth growth and network-level budgets."""
 
 import copy
+import json
 
 import numpy as np
 import pytest
@@ -43,6 +44,41 @@ def test_shared_layout_identity_growth_and_architecture_roundtrip():
         architecture(depth=10000, max_parameters=100)
     with pytest.raises(q.ValidationError):
         plan.evaluate({"wrong": np.ones(2)}, x)
+
+
+@pytest.mark.parametrize("kind", ["qcnn", "multiscale"])
+def test_legacy_checkpoint_encoding_and_new_reuploads(kind):
+    plan = architecture(depth=1, quantum=q.QuantumCellSpec(kind=kind, num_qubits=2, depth=2))
+    saved = plan.to_dict()
+    assert q.HybridArchitecture.from_dict(saved).fingerprint == plan.fingerprint
+    assert saved["quantum"][0].pop("encoding_version") == 2
+    legacy = q.HybridArchitecture.from_dict(saved)
+    assert legacy.to_dict() == saved
+    assert legacy.fingerprint != plan.fingerprint
+    current, old = (p.cells[0].to_spec() for p in (plan, legacy))
+    assert current.weight_parameters == old.weight_parameters
+    encoded = old.circuit.operations[:2]
+    tail = list(old.circuit.operations[2:])
+    for gate in encoded:
+        tail.remove(gate)
+    assert current.circuit.operations == encoded + tuple(tail)
+
+
+def test_born_memory_admits_width_and_povm_workspace_before_building():
+    cell = q.QuantumCellSpec(kind="memory", num_qubits=3, memory_qubits=2)
+    with pytest.raises(q.ValidationError, match="cell widths must match"):
+        architecture(
+            depth=1,
+            output_features=2,
+            quantum=cell,
+            operators=q.OperatorSpec.born_readout(memory=True),
+        )
+    head = q.OperatorSpec.born_readout(2, memory=True, measurement="povm", memory_qubits=2)
+    with pytest.raises(q.ResourceError, match="POVM frame"):
+        architecture(depth=1, output_features=4, quantum=cell, operators=head, max_memory_mb=0.01)
+    plan = architecture(depth=1, output_features=4, quantum=cell, operators=head, max_memory_mb=1)
+    params = plan.initial_parameters(2)
+    np.testing.assert_allclose(plan.evaluate(params, np.ones((1, 2, 2))).sum(-1), 1)
 
 
 def test_one_model_program_has_matching_torch_jax_flax_outputs_and_gradients():
@@ -193,6 +229,24 @@ def test_jax_stagewise_adamw_freezes_inactive_state_and_resumes_curriculum(tmp_p
     other = model.trainer(
         optax.adamw(0.02, weight_decay=0.1), loss, key=jax.random.key(4), microbatch_size=2
     )
+    with np.load(tmp_path / "network.npz", allow_pickle=False) as archive:
+        leaves = {name: archive[name] for name in archive.files if name != "metadata"}
+        metadata = json.loads(str(archive["metadata"]))
+    assert metadata["format"] == "openqml.network.training.v2"
+    legacy = dict(
+        metadata,
+        format="openqml.network.training.v1",
+        tree=str(jax.tree_util.tree_structure((other.parameters, other.optimizer_state))),
+    )
+    np.savez(tmp_path / "legacy.npz", metadata=json.dumps(legacy), **leaves)
+    other.load(tmp_path / "legacy.npz")
+    assert other.updates == metadata["updates"]
+    del metadata["updates"]
+    np.savez(tmp_path / "invalid.npz", metadata=json.dumps(metadata), **leaves)
+    before = other.parameters
+    with pytest.raises(q.ValidationError, match="Malformed network checkpoint state"):
+        other.load(tmp_path / "invalid.npz")
+    assert other.parameters is before
     other.load(tmp_path / "network.npz")
     other.step(batch)
     for name in expected:

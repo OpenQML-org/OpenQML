@@ -11,6 +11,13 @@ from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import integer
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _pauli_terms,
+)
 from ..ir.parameters import real
 from ..runtime.backends import BackendCapabilities
 
@@ -54,6 +61,33 @@ def _fits(exponent, budget, coefficient=1):
     numerator, denominator = budget.as_integer_ratio()
     capacity = (numerator << 20) // denominator
     return coefficient <= capacity >> exponent
+
+
+def _dense_readouts(observables, width, budget):
+    sparse = sum(
+        len(_pauli_terms(obs))
+        for obs in observables
+        if isinstance(obs, (SparsePauliString, SparseHamiltonian))
+    )
+    if not sparse:
+        return observables
+    if sparse * (3 * width + 256) > get_compute_kernel()._prepare_budget(budget).max_bytes:
+        raise ResourceError("Adaptive Pauli readouts exceed the working-memory budget.")
+
+    def word(term):
+        labels = width * bytearray(b"I")
+        for site, label in term.sites:
+            labels[site] = ord(label)
+        return PauliString(labels.decode("ascii"), term.coefficient)
+
+    output = []
+    for obs in observables:
+        if isinstance(obs, SparsePauliString):
+            obs = word(obs)
+        elif isinstance(obs, SparseHamiltonian):
+            obs = Hamiltonian(tuple(word(term) for term in obs.terms))
+        output.append(obs)
+    return tuple(output)
 
 
 def _dense_bytes(width, density=False):
@@ -304,13 +338,8 @@ def plan_execution(
     integer(max_branches, "max_branches", 1)
     if max_qubits is not None:
         integer(max_qubits, "max_qubits", 1)
-    observables = _observables(observables, [circuit])
-    from ..ir.observables import Hamiltonian
-
-    terms = sum(
-        len(observable.terms) if isinstance(observable, Hamiltonian) else 1
-        for observable in observables
-    )
+    observables = _observables(observables, [circuit], allow_sparse=True)
+    terms = sum(len(_pauli_terms(observable)) for observable in observables)
     if terms * (1 + circuit.num_qubits) > max_work:
         raise ResourceError("Readout descriptions exceed max_work.")
     explicit_width = max_qubits is not None and circuit.num_qubits > max_qubits
@@ -329,6 +358,7 @@ def plan_execution(
             ExecutionCandidate(method, False, "Source exceeds the explicit max_qubits limit.")
         )
     else:
+        observables = _dense_readouts(observables, circuit.num_qubits, budget)
         unitary = not circuit.has_effects
         if method in {"auto", "stabilizer"}:
             from ._stabilizer import readout_workspace, supported
@@ -559,6 +589,7 @@ class AdaptiveBackend:
     name: str = "auto"
     capabilities: BackendCapabilities = BackendCapabilities(
         native_expectations=True,
+        sparse_observables=True,
         native_sampling=True,
         density_matrix=True,
         channels=True,
@@ -646,7 +677,7 @@ class AdaptiveBackend:
 
                 output[list(rows)] = expectations_batch(
                     [circuits[i] for i in rows],
-                    observables,
+                    plan.observables,
                     backend=plan._runner,
                     **options.__dict__,
                 )

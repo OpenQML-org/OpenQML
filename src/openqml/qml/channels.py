@@ -115,7 +115,14 @@ class QuantumChannelPlan:
             raise ValidationError("Readouts exceed the memory Pauli basis.")
         n = m + e
         base = FeatureCircuitPlan(
-            n, self.depth, 1, self.reupload, self.max_operations, True, n
+            n,
+            self.depth,
+            1,
+            self.reupload,
+            self.max_operations,
+            True,
+            n,
+            _initial_reupload=True,
         ).to_spec()
         circuit = base.circuit.substitute({f"feature_{i}": 0 for i in range(m)})
         for q in range(m, n):

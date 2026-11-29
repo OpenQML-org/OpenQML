@@ -450,6 +450,12 @@ def from_openqasm(
                 "SYNTAX", "A switch must contain case or default arms.", location
             )
         if kind == "open":
+            if version == 3 and re.match(r"else\s+if\b", statement):
+                raise conversion_error(
+                    "UNSUPPORTED_STATEMENT",
+                    "Use a nested if inside an else block with the built-in frontend.",
+                    location,
+                )
             guard = re.fullmatch(r"(if|while|switch)\s*\(\s*(.*?)\s*\)", statement, re.S)
             case = re.fullmatch(r"case\s+(\d+(?:\s*,\s*\d+)*)|default", statement)
             if version != 3 or not (case or guard) or bool(case) != in_switch:
@@ -638,6 +644,10 @@ def from_openqasm(
                     raise conversion_error(
                         "MEASUREMENT_WIDTH", "Measurement register widths differ.", location
                     )
+                if len(cs) != len(set(cs)):
+                    raise conversion_error(
+                        "MEASUREMENT_TARGET", "Measurement targets must be distinct.", location
+                    )
                 return (
                     Operation("measure", (q,), clbits=(c,)) for q, c in zip(qs, cs, strict=True)
                 )
@@ -673,14 +683,23 @@ def from_openqasm(
             continue
         assignment = re.fullmatch(r"(.+?)\s*=\s*(true|false|\d+)", statement)
         if version == 3 and assignment:
+            boolean = assignment[2] in {"true", "false"}
             value = (
                 int(assignment[2] == "true")
-                if assignment[2] in {"true", "false"}
+                if boolean
                 else decimal_integer(assignment[2], location)
             )
 
-            def assign(groups, value=value, location=location):
+            def assign(groups, value=value, boolean=boolean, location=location):
                 bits = groups[0]
+                if len(bits) != len(set(bits)):
+                    raise conversion_error(
+                        "CLASSICAL_STORE_TARGET", "Assignment targets must be distinct.", location
+                    )
+                if boolean and len(bits) != 1:
+                    raise conversion_error(
+                        "CLASSICAL_STORE_WIDTH", "Boolean assignment requires one bit.", location
+                    )
                 if value.bit_length() > len(bits):
                     raise conversion_error(
                         "CLASSICAL_STORE_WIDTH", "Assigned value exceeds its width.", location
@@ -724,6 +743,21 @@ def from_openqasm(
             raise conversion_error("SYNTAX", "Expected a supported gate statement.", location)
         name = prefix.group(1)
         rest = statement[prefix.end() :].strip()
+        if version == 2 and name == "if":
+            raise conversion_error(
+                "UNSUPPORTED_STATEMENT",
+                "OpenQASM 2 conditionals require the SDK frontend.",
+                location,
+            )
+        if version == 3 and name == "barrier" and not rest:
+            if not nq:
+                raise conversion_error("NO_QUBITS", "Declare qubits before a barrier.", location)
+            if nq > max_operations - work:
+                raise conversion_error(
+                    "OPERATION_LIMIT", "Barrier operands exceed max_operations.", location
+                )
+            append(Operation("barrier", tuple(range(nq))), location)
+            continue
         parameters = ()
         if rest.startswith("("):
             depth, end = 0, None
@@ -941,6 +975,20 @@ def _emit_qasm(circuit, version, *, max_output_statements, max_output_bytes, col
     return "\n".join(lines) + "\n" if collect else None
 
 
+def _synthesize_matrices(circuit, *, max_operations, max_depth):
+    if not any(op.name == "unitary" for _, op in circuit.walk_operations()):
+        return circuit
+    from ._common import dependency
+    from .qiskit import from_qiskit, to_qiskit
+
+    qiskit = dependency("qiskit", "qiskit")
+    return from_qiskit(
+        qiskit.transpile(to_qiskit(circuit), basis_gates=["u", "cx"], optimization_level=0),
+        max_operations=max_operations,
+        max_depth=max_depth,
+    )
+
+
 def to_openqasm(
     circuit: Circuit,
     *,
@@ -975,16 +1023,7 @@ def to_openqasm(
     circuit = decompose(
         circuit, basis=_qasm_basis(circuit), max_operations=max_operations, max_depth=max_depth
     )
-    if any(op.name == "unitary" for _, op in circuit.walk_operations()):
-        from ._common import dependency
-        from .qiskit import from_qiskit, to_qiskit
-
-        qiskit = dependency("qiskit", "qiskit")
-        circuit = from_qiskit(
-            qiskit.transpile(to_qiskit(circuit), basis_gates=["u", "cx"], optimization_level=0),
-            max_operations=max_operations,
-            max_depth=max_depth,
-        )
+    circuit = _synthesize_matrices(circuit, max_operations=max_operations, max_depth=max_depth)
     circuit = decompose(
         circuit, basis=QASM_BASIS, max_operations=max_operations, max_depth=max_depth
     )

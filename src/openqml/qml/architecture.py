@@ -8,6 +8,7 @@ Increasing active depth changes execution, never the allocated parameter tree.
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
@@ -45,6 +46,7 @@ class QuantumCellSpec:
     program_json: str | None = None
     memory_qubits: int = 0
     visible_qubits: int = 0
+    encoding_version: int = field(default=2, kw_only=True, repr=False)
     _custom_spec: object = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -75,6 +77,12 @@ class QuantumCellSpec:
             raise ValidationError("Visible register exceeds the memory width.")
         if type(self.reupload) is not bool:
             raise ValidationError("reupload must be a boolean.")
+        version = integer(self.encoding_version, "encoding_version", 1)
+        if version not in (1, 2):
+            raise ValidationError("Unsupported quantum cell encoding version.")
+        if self.kind not in {"qcnn", "multiscale"} or not self.reupload:
+            version = 2
+        object.__setattr__(self, "encoding_version", version)
         if not 0 < real(self.initial_mixing) < 1:
             raise ValidationError("initial_mixing must lie strictly between zero and one.")
         object.__setattr__(self, "initial_mixing", real(self.initial_mixing))
@@ -117,6 +125,8 @@ class QuantumCellSpec:
         }
         if self.program_json is not None:
             value["program_json"] = self.program_json
+        if self.reupload and self.kind in {"qcnn", "multiscale"} and self.encoding_version == 2:
+            value["encoding_version"] = 2
         for name in ("memory_qubits", "visible_qubits"):
             if getattr(self, name):
                 value[name] = getattr(self, name)
@@ -170,6 +180,7 @@ class QuantumCellSpec:
                 self.max_operations,
                 self.kind == "qcnn",
                 self.bond_qubits,
+                _initial_reupload=self.encoding_version == 1,
             )
         return (
             DeepQuantumPlan(
@@ -183,6 +194,7 @@ class QuantumCellSpec:
                 self.num_outputs,
                 reupload=self.reupload,
                 max_operations=self.max_operations,
+                _initial_reupload=self.encoding_version == 1,
             )
         )
 
@@ -382,6 +394,8 @@ class HybridArchitecture:
 
                 if not isinstance(cell, QuantumChannelPlan):
                     raise ValidationError("A stateful quantum operator requires a memory cell.")
+                if operator.kind == "born-memory":
+                    operator.implementation.validate_memory(cell, operator.config)
             kernel_width = integer(
                 operator.implementation.input_width(h, operator.config), "kernel input width", 1
             )
@@ -424,6 +438,9 @@ class HybridArchitecture:
             ):
                 parameter(f"{group}_{name}", shape, role, owner, initialization, scale)
 
+            settings = (
+                {"max_memory_mb": self.max_memory_mb} if operator.kind == "born-memory" else {}
+            )
             operator.implementation.declare(
                 h,
                 len(spec.observables),
@@ -432,6 +449,7 @@ class HybridArchitecture:
                     f"{group}_{name}", a, b, owner
                 ),
                 declare_extra,
+                **settings,
             )
             if terminal:
                 continue
@@ -521,15 +539,19 @@ class HybridArchitecture:
 
     @classmethod
     def from_dict(cls, value):
+        if not isinstance(value, Mapping):
+            raise ValidationError("Hybrid architecture must be a mapping.")
         data = dict(value)
         if data.pop("format", None) != "openqml.hybrid.v1":
             raise ValidationError("Unsupported hybrid architecture format.")
         try:
-            data["quantum"] = tuple(QuantumCellSpec(**c) for c in data["quantum"])
+            data["quantum"] = tuple(
+                QuantumCellSpec(**({"encoding_version": 1} | dict(c))) for c in data["quantum"]
+            )
             if "operators" in data:
                 data["operators"] = tuple(OperatorSpec(**o) for o in data["operators"])
             return cls(**data)
-        except (TypeError, KeyError) as exc:
+        except (TypeError, ValueError, KeyError) as exc:
             raise ValidationError("Malformed hybrid architecture.") from exc
 
     def initialize_one(self, name, normal, full, *, backend="numpy"):
@@ -689,8 +711,6 @@ class HybridArchitecture:
     ):
         self.validate_parameters(parameters)
         depth = self.active(active_depth)
-        from collections.abc import Mapping
-
         state = {} if state is None else state
         allowed = {
             f"block_{i}" for i, op in enumerate(self.operator_specs) if op.implementation.stateful

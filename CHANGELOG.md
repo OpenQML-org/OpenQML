@@ -1,5 +1,19 @@
 # Changes
 
+## 0.42.2
+
+- Correct the first input encoding in QCNN and multiscale cells while preserving
+  the circuit stored by existing model checkpoints. Check Born-memory widths and
+  POVM workspace at architecture construction.
+- Refresh native Torch readout constants after device and dtype changes. Save
+  structured JAX optimizer-state layouts and validate checkpoint metadata before
+  restoring training state.
+- Check OpenQASM 2 phase compatibility after matrix synthesis. Reimport native
+  Qiskit switch exports for bit and register selectors through scoped branches.
+  Preserve remaining parameter aliases and apply output limits to round trips.
+- Preserve sparse observables through public expectation calls and provider
+  dispatch. Validate circuit source indices and numerical kernel inputs.
+
 ## 0.42.1
 
 - Preserve near-diagonal unitary phases, validate nested IR versions and

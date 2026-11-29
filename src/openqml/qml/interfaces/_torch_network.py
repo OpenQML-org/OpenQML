@@ -113,6 +113,10 @@ class _QuantumExecution:
             weights, inputs = weights.to(self.target), inputs.to(self.target)
         return self.layer.functional(weights, inputs).to(device=output_device, dtype=output_dtype)
 
+    def refresh_constants(self, like):
+        if not self.distributed and not self.native_state:
+            self.layer._prepare_constants(like, device=self.target)
+
 
 class HybridNetwork(nn.Module):
     """One stable parameter tree, adaptive projections and executable quantum cells."""
@@ -198,6 +202,12 @@ class HybridNetwork(nn.Module):
         self._route_keys = [None] * architecture.depth
         if isinstance(self.runtime, CostAwareBackend) and tensor_mesh is None:
             self.reschedule()
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        for execution in self._executions:
+            execution.refresh_constants(self.values["stem_weight"])
+        return self
 
     def activate_depth(self, depth):
         self.active_depth = self.architecture.active(depth)

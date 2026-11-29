@@ -54,7 +54,7 @@ def numpy_expectations(circuit, observables, bindings, options, device):
     capacity = budget.max_bytes // row_bytes
     if capacity < 1:
         return None
-    readouts = _observables(observables, (circuit,))
+    readouts = _observables(observables, (circuit,), allow_sparse=True)
     rows = ({},) if bindings is None else _as_tuple(bindings, "batch bindings")
     expected, clean = set(circuit.parameters), []
     for index, row in enumerate(rows):

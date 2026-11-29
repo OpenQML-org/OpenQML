@@ -41,8 +41,12 @@ def test_reserved_names_partial_bindings_and_lowering_reuse(monkeypatch):
     monkeypatch.setattr(compiler, "decompose", repeated)
     bound = plan.bind({"input": 0.4}, partial=True)
     assert bound.circuit.parameters == ("second angle",)
+    assert bound.parameter_map == {"second angle": plan.parameter_map["second angle"]}
     final = bound.bind({"second angle": 0.3})
     assert not final.prepared_circuit.parameters and final.compatible
+    assert not final.parameter_map and "PARAMETER_RENAMED" not in {
+        d.code for d in final.diagnostics
+    }
     monkeypatch.undo()
     np.testing.assert_allclose(
         oq.statevector(final.prepared_circuit),

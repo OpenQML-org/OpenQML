@@ -173,6 +173,7 @@ class HybridQNM(torch.optim.AdamW):
     def close(self):
         self._closed = True
         self._capture.clear()
+        self._captured_bytes = 0
         self._finalize()
 
     def zero_grad(self, set_to_none=True):

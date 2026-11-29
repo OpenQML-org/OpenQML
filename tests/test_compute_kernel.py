@@ -174,6 +174,12 @@ def test_large_finite_budgets_do_not_overflow_contraction_planning():
 def test_numeric_failures_are_typed_and_scaled_norms_do_not_overflow():
     kernel = oq.get_compute_kernel()
     assert np.isfinite(kernel.norm(np.array([1e300, 1e300])))
+    np.testing.assert_allclose(kernel.norm(np.ones((2, 3)), axis=[1]), np.sqrt(3))
+    with pytest.raises(oq.ValidationError, match="at least two axes"):
+        kernel.svd(np.ones(2))
+    bounded = oq.ComputeKernel(oq.ComputePolicy(max_memory_mb=1))
+    with pytest.raises(oq.ValidationError, match="output axes must be unique"):
+        bounded.einsum("ij->ii", np.eye(2))
     for matrix in (np.zeros((2, 2)), np.array([[np.nan, 0], [0, 1]])):
         with pytest.raises(oq.NumericalError):
             kernel.solve(matrix, np.ones(2))

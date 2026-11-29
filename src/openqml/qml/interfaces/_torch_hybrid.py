@@ -77,6 +77,9 @@ class IQPQuantumLayer(nn.Module):
         max_work=2_000_000,
     ):
         super().__init__()
+        dtype = torch.get_default_dtype() if dtype is None else dtype
+        if dtype not in {torch.float32, torch.float64}:
+            raise ValidationError("IQP master weights require float32 or float64.")
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.graph = IQPGraph(num_qubits, edges, max_memory_mb, max_work)
@@ -145,6 +148,9 @@ class HyperQuantumAdapter(nn.Module):
         max_memory_mb=256,
     ):
         super().__init__()
+        dtype = torch.get_default_dtype() if dtype is None else dtype
+        if dtype not in {torch.float32, torch.float64}:
+            raise ValidationError("Adapter master weights require float32 or float64.")
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.features = integer(features, "features", 1)

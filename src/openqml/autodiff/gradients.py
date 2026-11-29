@@ -460,8 +460,7 @@ def parameter_shift_jvp(
 
 
 def parameter_shift(circuit, observable, bindings, **options):
-    names = options.get("parameters")
-    names = circuit.parameters if names is None else tuple(names)
+    names = _names(options.get("parameters"), _require_circuit(circuit).parameters)
     options["parameters"] = names
     jacobian = parameter_shift_jacobian(circuit, (observable,), (bindings,), **options)[0, 0]
     return dict(zip(names, jacobian.tolist(), strict=True))

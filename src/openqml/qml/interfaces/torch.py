@@ -193,10 +193,20 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         self.weights = nn.Parameter(
             torch.randn(len(self.weight_parameters), dtype=dtype, device=device) * init_scale
         )
+        self._prepare_constants(self.weights)
+
+    def _prepare_constants(self, like, *, device=None):
         from ...sim.pauli_transfer import PauliTransferPlan
 
         if isinstance(self.execution_plan, PauliTransferPlan):
-            self.execution_plan.prepare_torch(self.weights)
+            if device is not None:
+                like = like.new_empty((), device=device)
+            self.execution_plan.prepare_torch(like)
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        self._prepare_constants(self.weights)
+        return self
 
     @classmethod
     def from_checkpoint(cls, checkpoint, **kwargs):

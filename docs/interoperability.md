@@ -368,11 +368,11 @@ the original circuit and plan retain their symbolic parameters.
 ## Compatibility and verification
 
 `plan.compatible`, `plan.diagnostics` and `plan.to_dict()` expose representability,
-resource estimates and required integrations before target SDK loading. Explicit
-phase, classical storage, measurement, feedback and channels are checked against
-each target's circuit semantics. An incompatible export raises `ConversionError`
-with structured locations and hints. Provider calibration and execution context
-are configured separately on the runtime.
+resource estimates and required integrations. OpenQASM 2 planning synthesizes
+multi-qubit matrices with the optional Qiskit integration to check phase
+compatibility. Classical storage, measurement, feedback and channels are checked
+against each target's circuit semantics. An incompatible export raises
+`ConversionError` with structured locations and hints.
 
 Use `plan.verify(bindings, mode="roundtrip")` to compare export/reimport maps at
 a binding. `mode="native"` executes supported native artifacts, and

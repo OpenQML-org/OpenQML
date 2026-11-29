@@ -203,6 +203,8 @@ def decompose(
     Barriers and measurements are retained. A cyclic or unavailable decomposition
     fails explicitly. No approximation or phase-modulo simplification is applied.
     """
+    if isinstance(basis, (str, bytes)):
+        raise ValidationError("Provide a collection of unitary gate names for basis.")
     basis = frozenset(basis)
     if not basis or basis - UNITARY_GATES:
         raise ValidationError(

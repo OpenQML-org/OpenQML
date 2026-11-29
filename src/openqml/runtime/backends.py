@@ -21,6 +21,7 @@ class BackendCapabilities:
     deterministic_expectations means identical bound circuits and options have
     identical readouts independent of batch composition or execution order.
     Sampling and stateful estimators leave it disabled.
+    sparse_observables admits SparsePauliString and SparseHamiltonian readouts.
     """
 
     gates: frozenset[str] = UNITARY_GATES
@@ -38,6 +39,7 @@ class BackendCapabilities:
     exact_expectations: bool = False
     bounded_expectations: bool = True
     runtime_loops: bool = False
+    sparse_observables: bool = False
 
     def __post_init__(self):
         if any(
@@ -55,6 +57,7 @@ class BackendCapabilities:
                 self.exact_expectations,
                 self.bounded_expectations,
                 self.runtime_loops,
+                self.sparse_observables,
             )
         ):
             raise ValidationError("Backend capability flags must be booleans.")
@@ -62,6 +65,8 @@ class BackendCapabilities:
             raise ValidationError("Exact expectations must obey observable spectral bounds.")
         if not isinstance(self.device_type, str) or self.device_type not in {"QPU", "GPU", "CPU"}:
             raise ValidationError("Backend device_type must be QPU, GPU or CPU.")
+        if isinstance(self.gates, (str, bytes)):
+            raise ValidationError("Provide a collection of backend gate names.")
         gates = frozenset(self.gates)
         if not gates or gates - UNITARY_GATES:
             raise ValidationError("Backend gates must be known unitary gate names.")

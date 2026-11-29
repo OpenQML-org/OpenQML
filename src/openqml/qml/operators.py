@@ -15,7 +15,7 @@ from types import MappingProxyType
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel
-from ..errors import ValidationError
+from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 
 _OPERATORS = {}
@@ -579,17 +579,28 @@ class _BornMemory(_Memory):
         if c["measurement"] == "basis" and c["visible_qubits"] > c["memory_qubits"]:
             raise ValidationError("Basis readout cannot exceed the memory width.")
 
-    def declare(self, hidden, readouts, c, projection, parameter):
+    def validate_memory(self, cell, c):
+        if cell.memory_qubits != c["memory_qubits"]:
+            raise ValidationError("Born measurement and memory cell widths must match.")
+
+    def _povm(self, c, max_memory_mb):
         from .measurement import QuantumPOVMPlan
 
+        budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
+        if c["visible_qubits"] + 2 * c["memory_qubits"] + 8 >= budget.bit_length():
+            raise ResourceError("POVM frame exceeds max_memory_mb.")
+        return QuantumPOVMPlan(
+            c["memory_qubits"],
+            1 << c["visible_qubits"],
+            c["povm_regularization"],
+            c["depolarization"],
+            max_memory_mb,
+        )
+
+    def declare(self, hidden, readouts, c, projection, parameter, *, max_memory_mb=256):
         super().declare(hidden, readouts, c, projection, parameter)
         if c["measurement"] == "povm":
-            plan = QuantumPOVMPlan(
-                c["memory_qubits"],
-                1 << c["visible_qubits"],
-                c["povm_regularization"],
-                c["depolarization"],
-            )
+            plan = self._povm(c, max_memory_mb)
             parameter(
                 "povm_frame",
                 plan.parameter_shape,
@@ -598,21 +609,10 @@ class _BornMemory(_Memory):
             )
 
     def apply(self, ctx):
-        from .measurement import QuantumPOVMPlan
-
         c = ctx.config
-        cell = ctx.architecture.cells[ctx.index]
-        if cell.memory_qubits != c["memory_qubits"]:
-            raise ValidationError("Born measurement and memory cell widths must match.")
         povm = None
         if c["measurement"] == "povm":
-            plan = QuantumPOVMPlan(
-                c["memory_qubits"],
-                1 << c["visible_qubits"],
-                c["povm_regularization"],
-                c["depolarization"],
-                ctx.architecture.max_memory_mb,
-            )
+            plan = self._povm(c, ctx.architecture.max_memory_mb)
             povm = plan.prepare(ctx.parameters[f"{ctx.group}_povm_frame"], backend=ctx.backend)
         return self._scan(
             ctx,

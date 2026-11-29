@@ -79,6 +79,8 @@ class HybridTrainer:
             raise ValidationError("Use one local device per trainer/DDP process.")
         if amp_dtype == torch.float16 and self.device.type != "cuda":
             raise ValidationError("float16 gradient scaling requires CUDA; use bfloat16 on CPU.")
+        if amp_dtype is not None and self.device.type not in {"cpu", "cuda"}:
+            raise ValidationError("HybridTrainer mixed precision requires a CPU or CUDA device.")
         self.scaler = None
         if amp_dtype == torch.float16:
             scaler = getattr(torch.amp, "GradScaler", None)
@@ -102,7 +104,8 @@ class HybridTrainer:
         global_count = torch.tensor(count, dtype=torch.int64, device=self.device)
         if self.distributed:
             torch.distributed.all_reduce(global_count, group=self.group)
-        total_loss = torch.zeros((), device=self.device, dtype=torch.float64)
+        loss_dtype = torch.float32 if self.device.type == "mps" else torch.float64
+        total_loss = torch.zeros((), device=self.device, dtype=loss_dtype)
         self.optimizer.zero_grad(set_to_none=True)
         self.attempts += 1
         try:
@@ -120,9 +123,12 @@ class HybridTrainer:
                     else contextlib.nullcontext()
                 )
                 with sync:
-                    with torch.autocast(
-                        self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None
-                    ):
+                    precision = (
+                        torch.autocast(self.device.type, dtype=self.amp_dtype)
+                        if self.amp_dtype is not None
+                        else contextlib.nullcontext()
+                    )
+                    with precision:
                         loss = loss_function(self.model, microbatch)
                         if (
                             not isinstance(loss, torch.Tensor)
@@ -135,7 +141,7 @@ class HybridTrainer:
                         loss = (
                             loss if loss.dtype in (torch.float32, torch.float64) else loss.float()
                         ).mean()
-                    total_loss += loss.detach().to(torch.float64) * (stop - start)
+                    total_loss += loss.detach().to(loss_dtype) * (stop - start)
                     weighted = loss * (
                         (stop - start) * self.world_size / global_count.to(loss.dtype)
                     )

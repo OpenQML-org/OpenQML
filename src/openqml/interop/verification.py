@@ -318,7 +318,7 @@ def _verify_conversion(
     source_options,
     mode,
 ):
-    from .conversion import plan_conversion
+    from .conversion import _roundtrip_options, plan_conversion
 
     if not isinstance(mode, str) or mode not in {"roundtrip", "native"}:
         raise ValidationError("Verification mode must be roundtrip or native.")
@@ -376,7 +376,7 @@ def _verify_conversion(
             plan.export().value,
             source=plan.target_format,
             target="ir",
-            source_options=source_options,
+            source_options=_roundtrip_options(plan, source_options),
             max_operations=plan.max_operations,
             max_depth=plan.max_depth,
         ).circuit
@@ -422,7 +422,7 @@ def _verify_conversion(
         exported.value,
         source=plan.target_format,
         target="ir",
-        source_options=source_options,
+        source_options=_roundtrip_options(plan, source_options),
         max_operations=plan.max_operations,
         max_depth=plan.max_depth,
     ).circuit

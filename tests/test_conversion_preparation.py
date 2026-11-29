@@ -141,9 +141,13 @@ def test_sdk_synthesis_result_is_rechecked_for_expansion_and_phase():
     phase_plan = plan_conversion(
         Circuit(2).unitary(np.exp(0.3j) * np.eye(4), 0, 1), target="openqasm2"
     )
-    assert phase_plan.compatible and not phase_plan.preparation_complete
+    assert not phase_plan.compatible
+    assert any(d.code == "GLOBAL_PHASE_UNSUPPORTED" for d in phase_plan.diagnostics)
     with pytest.raises(ConversionError, match="GLOBAL_PHASE_UNSUPPORTED"):
         phase_plan.export()
+    phase_free = plan_conversion(Circuit(2).unitary(np.eye(4), 0, 1), target="openqasm2")
+    assert phase_free.compatible and phase_free.preparation_complete
+    assert phase_free.verify().matched
 
 
 def test_qasm_statement_budget_predicts_compact_atomic_branches_before_emission(monkeypatch):

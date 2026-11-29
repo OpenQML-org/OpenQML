@@ -183,7 +183,10 @@ def _einsum_shape(equation, shapes):
     if not arrow:
         return batch + tuple(sizes[label] for label in sorted(sizes) if source.count(label) == 1)
     before, ellipsis, after = output.partition("...")
-    if any(label not in sizes for label in before + after):
+    labels = before + after
+    if len(set(labels)) != len(labels):
+        raise ValidationError("Contraction output axes must be unique.")
+    if any(label not in sizes for label in labels):
         raise ValidationError("Contraction output references an unknown axis.")
     return (
         tuple(sizes[label] for label in before)
@@ -618,6 +621,8 @@ class ComputeKernel:
         xp = np if xp is None else xp
         if backend == "numpy":
             matrix = np.asarray(matrix)
+        if matrix.ndim < 2:
+            raise ValidationError("A singular-value decomposition requires at least two axes.")
         rows, columns = matrix.shape[-2:]
         rank = min(rows, columns)
         outputs = (

@@ -291,6 +291,7 @@ class ConversionPlan:
 
     Import, binding and optimization errors still raise immediately. Target
     incompatibilities remain in diagnostics until export() is requested.
+    OpenQASM 2 checks matrix synthesis before confirming phase compatibility.
     """
 
     circuit: Circuit
@@ -492,12 +493,19 @@ class ConversionPlan:
             max_output_statements=self.max_output_statements,
             max_output_bytes=self.max_output_bytes,
         )
-        notes = tuple(d for d in self.diagnostics if d.severity == "info")
+        remaining = set(bound.parameters)
+        parameter_map = {
+            name: alias for name, alias in self.parameter_map.items() if name in remaining
+        }
+        notes = tuple(
+            d for d in self.diagnostics if d.severity == "info" and d.code != "PARAMETER_RENAMED"
+        )
         return replace(
             self,
             circuit=bound,
             prepared_circuit=prepared,
-            diagnostics=diagnostics + notes,
+            parameter_map=parameter_map,
+            diagnostics=diagnostics + notes + _parameter_notes(parameter_map),
         )
 
     def iter_exports(self, binding_sets, *, max_bindings=1024):
@@ -562,6 +570,29 @@ class ConversionPlan:
             dict(self.parameter_map),
             self.optimization,
         )
+
+
+def _parameter_notes(parameter_map):
+    return tuple(
+        Diagnostic(
+            "PARAMETER_RENAMED",
+            f"{name!r} is represented by {alias!r}.",
+            "parameters",
+            severity="info",
+        )
+        for name, alias in parameter_map.items()
+    )
+
+
+def _roundtrip_options(plan, source_options):
+    options = (
+        {} if source_options is None else dict(_require_mapping(source_options, "source_options"))
+    )
+    if plan.target_format.startswith("openqasm"):
+        options.setdefault("max_source_bytes", plan.max_output_bytes)
+    elif plan.target_format == "json" and "max_bytes" not in options:
+        options.setdefault("max_source_bytes", plan.max_output_bytes)
+    return options
 
 
 def plan_conversion(
@@ -871,7 +902,7 @@ def plan_conversion(
         max_output_statements=max_output_statements,
         max_output_bytes=max_output_bytes,
     )
-    from ..ir.compiler import PORTABLE_BASIS, _qasm_basis, decompose
+    from ..ir.compiler import PORTABLE_BASIS, QASM_BASIS, _qasm_basis, decompose
 
     basis = (
         PORTABLE_BASIS
@@ -894,15 +925,7 @@ def plan_conversion(
             if op.name not in basis and op.name in UNITARY_GATES
         )
     )
-    notes += tuple(
-        Diagnostic(
-            "PARAMETER_RENAMED",
-            f"{name!r} is represented by {alias!r}.",
-            "parameters",
-            severity="info",
-        )
-        for name, alias in parameter_map.items()
-    )
+    notes += _parameter_notes(parameter_map)
     if target.startswith("openqasm"):
         notes += tuple(
             Diagnostic(
@@ -920,6 +943,33 @@ def plan_conversion(
             lowered = decompose(
                 circuit, basis=basis, max_operations=max_operations, max_depth=max_depth
             )
+            if (
+                target == "openqasm2"
+                and not diagnostics
+                and any(d.code == "MATRIX_SYNTHESIS_REQUIRED" for d in notes)
+            ):
+                from .adapters.openqasm import _synthesize_matrices
+
+                notes = tuple(d for d in notes if d.code != "MATRIX_SYNTHESIS_REQUIRED")
+                try:
+                    synthesized = _synthesize_matrices(
+                        lowered, max_operations=max_operations, max_depth=max_depth
+                    )
+                except MissingDependencyError:
+                    diagnostics += (
+                        Diagnostic(
+                            "MATRIX_SYNTHESIS_REQUIRED",
+                            "OpenQASM 2 phase compatibility requires matrix synthesis.",
+                            hint='Install the optional "openqml[qiskit]" integration.',
+                        ),
+                    )
+                else:
+                    lowered = decompose(
+                        synthesized,
+                        basis=QASM_BASIS,
+                        max_operations=max_operations,
+                        max_depth=max_depth,
+                    )
         except ConversionError as exc:
             diagnostics += exc.diagnostics
             notes = tuple(d for d in notes if d.code != "EXACT_GATE_DECOMPOSITION")

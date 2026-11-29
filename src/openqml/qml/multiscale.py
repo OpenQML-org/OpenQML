@@ -24,6 +24,7 @@ class MultiscalePlan:
     disentangle: bool = True
     reupload: bool = True
     max_operations: int = 100_000
+    _initial_reupload: bool = field(default=False, kw_only=True, repr=False)
     spec: LayerSpec = field(init=False, repr=False)
     retained_wires: tuple = field(init=False)
     scales: int = field(init=False)
@@ -69,10 +70,10 @@ class MultiscalePlan:
                 blocks[i] + (blocks[i + 1] if i + 1 < len(blocks) else ())
                 for i in range(0, len(blocks), 2)
             ]
-            for _ in range(self.depth):
+            for layer in range(self.depth):
                 for block in blocks:
                     for q in block:
-                        if self.reupload:
+                        if self.reupload and (scale or layer or self._initial_reupload):
                             emit("ry", (q,), Parameter(inputs[q]))
                         for axis in ("rz", "ry", "rz"):
                             trainable(axis, q)

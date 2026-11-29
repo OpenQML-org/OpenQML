@@ -35,6 +35,7 @@ class FeatureCircuitPlan:
     max_operations: int = 100_000
     pooling: bool = False
     retained_qubits: int = 1
+    _initial_reupload: bool = field(default=False, kw_only=True, repr=False)
     spec: LayerSpec = field(init=False, repr=False)
     retained_wires: tuple = field(init=False)
 
@@ -84,9 +85,10 @@ class FeatureCircuitPlan:
 
         active = list(range(n))
         encode(active)
+        first_stage = True
         while True:
             for layer in range(depth):
-                if self.reupload and (self.pooling or layer):
+                if self.reupload and (layer or not first_stage or self._initial_reupload):
                     encode(active)
                 if self.pooling:
                     if len(active) == 1:
@@ -114,6 +116,7 @@ class FeatureCircuitPlan:
                 emit("cry", (a, c), shared[1])
                 emit("crz", (a, c), shared[2])
             active = active[1 : 2 * removed : 2] + active[2 * removed :]
+            first_stage = False
         readouts = []
         for i in range(outputs):
             word = ["I"] * n
