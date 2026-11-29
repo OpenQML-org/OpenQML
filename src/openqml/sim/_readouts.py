@@ -54,7 +54,8 @@ def _evaluate_readouts(observables, num_qubits, ops, anchor, diagonal, pauli):
             else:
                 raise ValidationError("Observable width must equal the circuit's qubit count.")
             if term.coefficient:
-                words.setdefault(word, None)
+                if word not in words:
+                    words[word] = None
                 route.append((word, term.coefficient))
         routes.append(route)
     masks = {
