@@ -1,4 +1,6 @@
 from collections.abc import Mapping
+from copy import copy
+from dataclasses import replace
 
 from ...compute.kernel import _broadcast_shape, get_compute_kernel
 from ...errors import ValidationError
@@ -274,6 +276,19 @@ def broadcast_batch_shape(weights, inputs):
         raise ValidationError("Input and weight batch dimensions must be broadcastable.") from exc
 
 
+def _shared_plan(factory, circuit, observables, **options):
+    def build():
+        return factory(circuit, observables, **options)
+
+    if any(type(value) not in {str, bool, int, float, type(None)} for value in options.values()):
+        return build()
+    signature = tuple(
+        (name, type(value).__name__, value) for name, value in sorted(options.items())
+    )
+    key = (factory.__name__, circuit, observables, signature)
+    return get_compute_kernel().plan("layer_execution", key, build)
+
+
 def prepare_readout(circuit, observables, *, enabled, backend):
     """Limit causal pruning to explicit, exact simulator execution."""
     if type(enabled) is not bool:
@@ -284,7 +299,10 @@ def prepare_readout(circuit, observables, *, enabled, backend):
         raise ValidationError("Readout reduction requires backend='torch', 'jax' or 'numpy'.")
     from ...sim.readout import plan_readout
 
-    plan = plan_readout(circuit, observables)
+    plan = _shared_plan(plan_readout, circuit, observables)
+    if plan.source_circuit is not circuit or plan.source_observables is not observables:
+        # Reuse the reduced topology while preserving this layer's provenance.
+        plan = replace(plan, source_circuit=circuit, source_observables=observables)
     return plan.circuit, plan.observables, plan
 
 
@@ -342,7 +360,8 @@ def prepare_execution(
     if method == "components":
         from ...sim.components import ComponentPlan
 
-        return ComponentPlan(
+        return _shared_plan(
+            ComponentPlan,
             circuit,
             observables,
             max_memory_mb=limits["max_memory_mb"],
@@ -363,8 +382,12 @@ def prepare_execution(
             "reuse_intermediates",
         }:
             raise ValidationError("Unknown tensor contraction option.")
-        return TensorNetworkPlan(
-            circuit, observables, max_memory_mb=limits["max_memory_mb"], **settings
+        return _shared_plan(
+            TensorNetworkPlan,
+            circuit,
+            observables,
+            max_memory_mb=limits["max_memory_mb"],
+            **settings,
         )
     settings = {} if options is None else dict(options)
     if set(settings) - {"max_terms", "max_nodes", "max_work", "max_operations"}:
@@ -380,16 +403,31 @@ def prepare_execution(
             "max_dense_batch",
         }:
             raise ValidationError("Unknown expectation planning option.")
-        return ExpectationPlan(
-            circuit, observables, max_memory_mb=limits["max_memory_mb"], **settings, **planning
+        return _shared_plan(
+            ExpectationPlan,
+            circuit,
+            observables,
+            max_memory_mb=limits["max_memory_mb"],
+            **settings,
+            **planning,
         )
     if method == "pauli-transfer":
         from ...sim.pauli_transfer import PauliTransferPlan
 
-        return PauliTransferPlan(
-            circuit, observables, max_memory_mb=limits["max_memory_mb"], **settings
+        # A Torch layer prepares its own device constants on the plan. Keep
+        # those tensors out of the shared structural cache.
+        return copy(
+            _shared_plan(
+                PauliTransferPlan,
+                circuit,
+                observables,
+                max_memory_mb=limits["max_memory_mb"],
+                **settings,
+            )
         )
-    return PauliPlan(circuit, observables, max_memory_mb=limits["max_memory_mb"], **settings)
+    return _shared_plan(
+        PauliPlan, circuit, observables, max_memory_mb=limits["max_memory_mb"], **settings
+    )
 
 
 def resolve_gradient_method(circuit, backend, method, limits):
@@ -418,10 +456,10 @@ def resolve_gradient_method(circuit, backend, method, limits):
 
 
 def admit_native_execution(circuit, observables, plan, *, backend, method, limits, checkpoint):
-    """Admit dense training or exact factors before allocating a native state."""
+    """Admit an exact native readout engine before allocating a dense state."""
     if plan is not None or not isinstance(backend, str) or backend not in {"torch", "jax"}:
         return plan
-    from ...errors import ResourceError
+    from ...errors import ConversionError, ResourceError
 
     try:
         if circuit.has_effects:
@@ -444,15 +482,25 @@ def admit_native_execution(circuit, observables, plan, *, backend, method, limit
         from ...sim.components import ComponentPlan
 
         try:
-            return ComponentPlan(circuit, observables, **limits)
+            return _shared_plan(ComponentPlan, circuit, observables, **limits)
         except ResourceError:
             if circuit.has_effects or (
                 limits["max_qubits"] is not None and circuit.num_qubits > limits["max_qubits"]
             ):
                 raise
             from ...compute._contraction import TensorNetworkPlan
+            from ...sim.pauli import PauliPlan
 
-            return TensorNetworkPlan(circuit, observables, max_memory_mb=limits["max_memory_mb"])
+            try:
+                return _shared_plan(
+                    PauliPlan, circuit, observables, max_memory_mb=limits["max_memory_mb"]
+                )
+            except (ConversionError, ResourceError):
+                pass
+
+            return _shared_plan(
+                TensorNetworkPlan, circuit, observables, max_memory_mb=limits["max_memory_mb"]
+            )
     return None
 
 

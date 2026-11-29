@@ -72,8 +72,16 @@ class ContractionKernel:
         return value.reshape(value.shape[:-2] + (2,) * self.output_rank)
 
 
+@dataclass(frozen=True, eq=False, init=False)
 class ContractionProgram:
     """One immutable topology; only numerical values live in a forward-local cache."""
+
+    keys: tuple
+    masks: tuple
+    selectors: tuple
+    kernels: tuple
+    steps: tuple
+    input_count: int
 
     def __init__(self, graph, namespace, intern):
         desc, original, _, steps, sliced, _, _, _ = graph
@@ -100,9 +108,12 @@ class ContractionProgram:
             kernels.append(kernel)
             keys.append(identity(("contract", keys[a], keys[b], kernel)))
             masks.append(masks[a] | masks[b])
-        self.keys, self.masks = tuple(keys), tuple(masks)
-        self.selectors, self.kernels = tuple(selectors), tuple(kernels)
-        self.steps, self.input_count = steps, len(desc)
+        object.__setattr__(self, "keys", tuple(keys))
+        object.__setattr__(self, "masks", tuple(masks))
+        object.__setattr__(self, "selectors", tuple(selectors))
+        object.__setattr__(self, "kernels", tuple(kernels))
+        object.__setattr__(self, "steps", steps)
+        object.__setattr__(self, "input_count", len(desc))
 
     def select(self, node, value, assignment):
         if not self.masks[node]:

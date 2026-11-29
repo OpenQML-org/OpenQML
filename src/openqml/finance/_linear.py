@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from ..compute.kernel import _torch_compiling
+from ..compute.kernel import _torch_capturing, _torch_compiling
 from ..errors import ConvergenceError
 from ._array import machine_epsilon
 
@@ -66,7 +66,9 @@ def _pcg(diagonal, factors, mass, rhs, iterations, tolerance, ops):
     rhs_scale = xp.where(rhs_scale > 0, rhs_scale, 1)
     rhs = rhs / rhs_scale
     eps = machine_epsilon(rhs, ops)
-    tolerance = max(tolerance, 8 * eps)
+    # Leave room for rounding when the normalized solution is scaled back
+    # and its residual is recomputed in the caller's units.
+    tolerance = max(0.5 * tolerance, 4 * eps)
     weighted = factors * xp.sqrt(xp.abs(mass))[..., :, None]
     preconditioner = diagonal + ops.sum(weighted * weighted * xp.sign(mass)[..., :, None], axis=-2)
     preconditioner = ops.check(
@@ -134,9 +136,10 @@ def _pcg(diagonal, factors, mass, rhs, iterations, tolerance, ops):
         counter = xp.zeros((), dtype=xp.int64, device=rhs.device)
         return xp.while_loop(condition, advance, (counter, *initial))[1] * rhs_scale
     state = initial
+    capturing = ops.name == "torch" and _torch_capturing(rhs)
     for i in range(iterations):
         state = step(state, i)
-        if i % 8 == 7 and not (ops.name == "torch" and _torch_compiling()):
+        if i % 8 == 7 and not capturing:
             if bool(xp.all(ops.norm(state[1], axis=-2) <= tolerance * scale)):
                 break
     return state[0] * rhs_scale

@@ -97,6 +97,7 @@ class OperatorSpec:
     kind: str = "pointwise"
     config: object = field(default_factory=dict)
     version: int = 1
+    _config_items: tuple = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.kind, str):
@@ -113,7 +114,9 @@ class OperatorSpec:
         except (TypeError, ValueError) as exc:
             raise ValidationError("Operator configuration must contain JSON values.") from exc
         operator.validate(config)
-        object.__setattr__(self, "config", _freeze(config))
+        frozen = _freeze(config)
+        object.__setattr__(self, "config", frozen)
+        object.__setattr__(self, "_config_items", tuple(frozen.items()))
 
     @property
     def implementation(self):
@@ -263,7 +266,7 @@ class _Convolution(NetworkOperator):
         return tuple(min(c["chunk_size"], n - i) for i in range(0, n, c["chunk_size"]))
 
     def apply(self, ctx):
-        x, c = ctx.inputs, ctx.spec.config
+        x, c = ctx.inputs, ctx.config
         spatial = x.shape[1:-1]
         if len(spatial) != c["spatial_dims"]:
             raise ValidationError("Convolution expects channels-last batched spatial inputs.")
@@ -430,7 +433,7 @@ class _QuantumKAN(NetworkOperator):
         )
 
     def apply(self, ctx):
-        x, size = ctx.inputs, ctx.spec.config["chunk_size"]
+        x, size = ctx.inputs, ctx.config["chunk_size"]
         flat = x.reshape((x.shape[0], -1, 1))
         ctx.check_workspace(x.shape[0] * x[0].numel() if ctx.backend == "torch" else x.size)
         values = [
@@ -461,7 +464,7 @@ class _Memory(NetworkOperator):
         return (metadata["sites"],) if c["scan"] == "parallel" else (1,) * metadata["sites"]
 
     def _scan(self, ctx, **options):
-        c, x = ctx.spec.config, ctx.inputs
+        c, x = ctx.config, ctx.inputs
         if x.ndim != 3:
             raise ValidationError("Quantum memory expects features[B,T,H].")
         cell = ctx.architecture.cells[ctx.index]
@@ -531,13 +534,13 @@ class _Born(NetworkOperator):
     def apply(self, ctx):
         from .generative import born_probabilities
 
-        x, size = ctx.inputs, ctx.spec.config["chunk_size"]
+        x, size = ctx.inputs, ctx.config["chunk_size"]
         flat = x.reshape((x.shape[0], -1, x.shape[-1]))
         rows = [ctx.kernel(flat[:, i : i + size]) for i in range(0, flat.shape[1], size)]
         moments = ctx.cat(rows, axis=1).reshape(x.shape[:-1] + (-1,))
         return ctx.architecture._masked(
             born_probabilities(
-                moments, backend=ctx.backend, depolarization=ctx.spec.config["depolarization"]
+                moments, backend=ctx.backend, depolarization=ctx.config["depolarization"]
             ),
             ctx.context,
             ctx.backend,
@@ -597,7 +600,7 @@ class _BornMemory(_Memory):
     def apply(self, ctx):
         from .measurement import QuantumPOVMPlan
 
-        c = ctx.spec.config
+        c = ctx.config
         cell = ctx.architecture.cells[ctx.index]
         if cell.memory_qubits != c["memory_qubits"]:
             raise ValidationError("Born measurement and memory cell widths must match.")
@@ -655,6 +658,7 @@ class OperatorContext:
         self.architecture, self.index, self.parameters = architecture, index, parameters
         self.inputs, self.context, self.backend = inputs, context, backend
         self.spec = architecture.operator_specs[index]
+        self.config = dict(self.spec._config_items)
         self.group = f"block_{index}"
         self.ops = _TensorOps(backend, parameters[f"{self.group}_quantum"])
         self.xp, self.evaluator = self.ops.xp, evaluator
@@ -724,12 +728,7 @@ class OperatorContext:
         get_compute_kernel().admit(
             elements,
             self.architecture.max_memory_mb,
-            itemsize=max(
-                4,
-                self.inputs.dtype.itemsize
-                if self.backend != "torch"
-                else self.inputs.element_size(),
-            ),
+            itemsize=max(4, self.inputs.dtype.itemsize),
         )
 
 

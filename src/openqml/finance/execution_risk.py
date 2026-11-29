@@ -63,7 +63,8 @@ def execution_risk_projection(
     sum(fees*abs(trades)+impact*trades**2) in the same units. Returned positions,
     cash and costs sum to one. Returned weights are post-cost targets accepted
     by SelfFinancingPlan; they differ from pre-trade positions when costs>0.
-    Liquidation to cash must itself be feasible. No market order is submitted.
+    Feasibility is checked across the funded segment, including cases where
+    selling the entire position would exceed the risk budget.
     """
     if not isinstance(risk_measure, str) or risk_measure not in {"cvar", "expectile", "evar"}:
         raise ValidationError("risk_measure must be cvar, evar or expectile.")
@@ -158,11 +159,6 @@ def execution_risk_projection(
     a = ops.sum(quadratic * w * w)
     b0 = -ops.sum(fee * w + 2 * quadratic * w * held)
     c0 = ops.sum(fee * held + quadratic * held * held)
-    bound = ops.check(
-        bound,
-        (coefficient * c0 - cash_rate <= bound) & (c0 < 1),
-        "The risk budget must admit fully funded liquidation costs.",
-    )
     ratio = held / xp.where(w > 0, w, 1)
     knots = xp.where(w > 0, ops.clip(ratio, 0, 1), 1)
     flips = (w > 0) & (ratio < 1)
@@ -178,26 +174,55 @@ def execution_risk_projection(
         + c0[..., None]
     )
     ends = ops.cat((knots, xp.ones_like(zero)), axis=-1)
+    starts = ops.cat((zero, knots), axis=-1)
     cost_at_end = a[..., None] * ends * ends + slopes * ends + intercepts
     funding = total[..., None] * ends + cost_at_end
-    risk = robust[..., None] * ends - cash_rate[..., None] + coefficient[..., None] * cost_at_end
-    violation = (funding > 1) | (risk > bound[..., None])
+
+    # The cost assumption bounds the derivative of costs from below by
+    # -total. Funding therefore crosses one at most once on the ray.
+    unfunded = funding > 1
     index = (
-        violation.to(xp.int64).argmax(dim=-1, keepdim=True)
+        unfunded.to(xp.int64).argmax(dim=-1, keepdim=True)
         if ops.name == "torch"
-        else xp.argmax(violation, axis=-1)[..., None]
+        else xp.argmax(unfunded, axis=-1)[..., None]
     )
     endpoint = ops.gather(ends, index)[..., 0]
     b, c = (ops.gather(v, index)[..., 0] for v in (slopes, intercepts))
     finance_root = _upper_root(a, b + total, c - 1, endpoint, ops)
-    risk_root = _upper_root(
-        coefficient * a,
-        coefficient * b + robust,
-        coefficient * c - cash_rate - bound,
-        endpoint,
-        ops,
+    funded_end = xp.where(ops.sum(unfunded) > 0, finance_root, ops.array(1))
+    ends = xp.minimum(ends, funded_end[..., None])
+
+    # Risk can decrease first when holding assets avoids the cost of selling
+    # them. Check the quadratic minimum in every funded interval, including
+    # intervals whose two endpoints both violate the budget.
+    risk_a = (coefficient * a)[..., None]
+    risk_b = coefficient[..., None] * slopes + robust[..., None]
+    risk_c = coefficient[..., None] * intercepts - (cash_rate + bound)[..., None]
+    left_slope = 2 * risk_a * starts + risk_b
+    right_slope = 2 * risk_a * ends + risk_b
+    interior = (left_slope < 0) & (right_slope > 0)
+    minimum_at = xp.where(
+        interior,
+        -risk_b / xp.where(interior, 2 * risk_a, 1),
+        xp.where(left_slope >= 0, starts, ends),
     )
-    scale = xp.where(ops.sum(violation) > 0, xp.minimum(finance_root, risk_root), ops.array(1))
+    minimum = (risk_a * minimum_at + risk_b) * minimum_at + risk_c
+    roundoff = 16 * n * eps * (1 + xp.abs(risk_a) + xp.abs(risk_b) + xp.abs(risk_c))
+    feasible = (starts <= ends) & (minimum <= roundoff)
+    if ops.name == "torch":
+        last = feasible.flip(-1).to(xp.int64).argmax(dim=-1, keepdim=True)
+    else:
+        last = xp.argmax(xp.flip(feasible, axis=-1), axis=-1)[..., None]
+    index = n - last
+    endpoint, b, c, lower = (
+        ops.gather(value, index)[..., 0] for value in (ends, risk_b, risk_c, minimum_at)
+    )
+    scale = xp.maximum(_upper_root(risk_a[..., 0], b, c, endpoint, ops), lower)
+    scale = ops.check(
+        scale,
+        ops.sum(feasible) > 0,
+        "No funded execution scale meets the supplied risk budget.",
+    )
     positions = scale[..., None] * w
     trades = positions - held
     costs = ops.sum(fee * xp.abs(trades) + quadratic * trades * trades)

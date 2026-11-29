@@ -64,6 +64,17 @@ class _ForwardFactorSolve(_ImplicitFactorSolve):
         )
 
 
+class _CompiledFactorSolve(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, diagonal, factors, mass, rhs, iterations, tolerance):
+        output = _solve(diagonal, factors, mass, rhs, iterations, tolerance, Ops(diagonal))
+        ctx.iterations, ctx.tolerance = iterations, tolerance
+        ctx.save_for_backward(diagonal, factors, mass, output)
+        return output
+
+    backward = staticmethod(_ImplicitFactorSolve.backward)
+
+
 def solve(diagonal, factors, mass, rhs, iterations, tolerance):
-    boundary = _ImplicitFactorSolve if _torch_compiling() else _ForwardFactorSolve
+    boundary = _CompiledFactorSolve if _torch_compiling() else _ForwardFactorSolve
     return boundary.apply(diagonal, factors, mass, rhs, iterations, tolerance)

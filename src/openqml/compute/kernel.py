@@ -28,14 +28,23 @@ def _torch_compiling():
     return torch is not None and torch._dynamo.is_compiling()
 
 
+def _torch_capturing(value):
+    torch = sys.modules.get("torch")
+    # Legacy Dynamo may run an autograd function on fake inputs outside its
+    # bytecode tracer, including while it inspects the backward graph.
+    return _torch_compiling() or (
+        torch is not None and isinstance(value, torch._subclasses.FakeTensor)
+    )
+
+
 def _array_backend(value):
     """Recognize real native arrays without importing a framework for user data."""
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(value, getattr(torch, "Tensor", ())):
         return "torch"
-    # NumPy constants become Dynamo-specific array variables. Avoid both
-    # reflection on their dtype/module and JAX's custom instance hooks.
-    if isinstance(value, (np.ndarray, np.generic)):
+    # Dynamo treats host sequences and NumPy constants specially. Their
+    # backend is already known, including on versions that cannot inspect them.
+    if isinstance(value, (np.ndarray, np.generic, tuple, list, int, float, complex, str, bytes)):
         return "numpy"
     if hasattr(value, "dtype") and type(value).__module__.startswith(("jax.", "jaxlib.")):
         jax = sys.modules.get("jax")
@@ -500,7 +509,7 @@ class ComputeKernel:
         xp = np if xp is None else xp
         traced = False
         if backend == "torch":
-            traced = _torch_compiling()
+            traced = _torch_capturing(valid)
         elif backend == "jax":
             import jax
 

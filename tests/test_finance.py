@@ -465,6 +465,52 @@ def test_full_counterdiabatic_generator_matches_independent_dense_commutator():
     np.testing.assert_allclose(derivative @ unitary(zero).conj().T, -1j * expected, atol=2e-9)
 
 
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_forecast_decision_loss_differentiates_funded_realized_returns(backend):
+    native = pytest.importorskip(backend)
+    xp = native if backend == "torch" else native.numpy
+    plan = f.MarketForecastPlan(2, 2, quantiles=(0.25, 0.5, 0.75), return_scale=1)
+    allocation = f.AllocationPlan(ridge=0.1, max_iterations=32, cg_iterations=12)
+    trading = f.SelfFinancingPlan(fees=0.005, impact=0.06)
+    values = xp.asarray([[0.03, 0.12, -0.3, 0.02, -0.25, 0.1]])
+    targets = xp.asarray([[0.09, -0.03]])
+    risk = f.FactorRisk(
+        xp.zeros(2),
+        xp.asarray([[0.01, 0.008], [-0.02, 0.01], [0.009, -0.004]]),
+        xp.asarray([0.3, 0.3, 0.4]),
+        xp.asarray([0.3, 0.25]),
+    )
+
+    def loss(raw):
+        return plan.allocation_loss(
+            raw,
+            targets,
+            risk,
+            allocation=allocation,
+            trading=trading,
+            previous=(0.2, 0.2),
+            budget=0.8,
+            calibration_weight=0.2,
+            decision_weight=1,
+        ).sum()
+
+    direction = xp.asarray([[0.3, 0.02, 0, -0.4, 0, -0.03]])
+    if backend == "torch":
+        values.requires_grad_()
+        run = native.compile(loss, backend="eager", fullgraph=True)
+        result = run(values)
+        (gradient,) = native.autograd.grad(result, values)
+        gradient = gradient.detach().numpy()
+        values = values.detach()
+    else:
+        result, gradient = native.jit(native.value_and_grad(loss))(values)
+    perturbed = (
+        float(loss(values + direction * 0.002)) - float(loss(values - direction * 0.002))
+    ) / 0.004
+    assert abs(perturbed) > 0.02
+    np.testing.assert_allclose(np.sum(gradient * np.asarray(direction)), perturbed, rtol=2e-3)
+
+
 @pytest.mark.parametrize("model", ["recurrent", "state-attention", "tensor"])
 def test_market_forecasts_use_shared_quantum_tensor_program_and_native_gradients(model, native_x64):
     torch, jax, jnp = native_x64

@@ -396,6 +396,37 @@ def test_existing_quantum_layers_automatically_factor_noisy_feedback(framework):
             assert bool(jax.numpy.isfinite(hessian).all()) and output.shape == (2, 1)
 
 
+@pytest.mark.parametrize("framework", ("torch", "jax"))
+def test_connected_local_readout_trains_without_a_dense_state(framework):
+    native = pytest.importorskip(framework)
+    x, w = oq.Parameter("x"), oq.Parameter("w")
+    width = 48
+    circuit = oq.CircuitBuilder(width)
+    for index in range(width):
+        circuit.h(index)
+    circuit.rz(x, 0).ry(w, 0)
+    for index in range(width - 1):
+        circuit.cz(index, index + 1)
+    observable = oq.PauliString("XZ" + "I" * (width - 2))
+    api = oq.torch if framework == "torch" else oq.jax
+    layer = api.QuantumLayer(
+        circuit.build(), ("x",), ("w",), (observable,), backend=framework, max_memory_mb=1
+    )
+    assert isinstance(layer.execution_plan, oq.PauliPlan)
+    if framework == "torch":
+        inputs = native.tensor([[0.2], [-0.4]], requires_grad=True)
+        result = layer.functional(native.tensor([0.3]), inputs)
+        (derivative,) = native.autograd.grad(result.sum(), inputs)
+        result = result.detach()
+    else:
+        inputs = native.numpy.asarray([[0.2], [-0.4]])
+        weights = native.numpy.asarray([0.3])
+        result = native.jit(layer)(weights, inputs)
+        derivative = native.jit(native.grad(lambda value: layer(weights, value).sum()))(inputs)
+    np.testing.assert_allclose(result, np.cos([[0.2], [-0.4]]) * np.cos(0.3), atol=1e-6)
+    np.testing.assert_allclose(derivative, -np.sin([[0.2], [-0.4]]) * np.cos(0.3), atol=1e-6)
+
+
 def test_torch_checkpoint_rejects_changed_graph_even_with_same_parameter_count():
     pytest.importorskip("torch")
     left = oq.torch.IQPQuantumLayer(4, edges=((0, 1), (2, 3)))

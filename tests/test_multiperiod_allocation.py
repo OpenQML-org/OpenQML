@@ -56,6 +56,21 @@ def test_coupled_horizon_matches_independent_dense_kkt_and_uses_future_predictio
     assert profile["primal_workspace_bytes"] < 256 * 2**20
 
 
+def test_jacobi_solves_a_scaled_diagonal_in_the_budget_tangent_space():
+    from openqml.finance._array import Ops
+    from openqml.finance._temporal import product, solve
+
+    diagonal = np.broadcast_to(np.geomspace(1e-3, 1e3, 12), (2, 12))
+    factors, mass = np.empty((2, 0, 12)), np.empty((2, 0))
+    free = np.ones((2, 12), dtype=bool)
+    expected = np.reshape(np.arange(24), (2, 12)).astype(float)
+    expected -= expected.mean(axis=-1, keepdims=True)
+    ops = Ops(diagonal)
+    rhs = product(diagonal, factors, mass, np.asarray(0.0), free, expected, ops)
+    result = solve(diagonal, factors, mass, np.asarray(0.0), free, rhs, 1, 1e-10, ops)
+    np.testing.assert_allclose(result, expected, rtol=2e-9, atol=1e-10)
+
+
 def test_caps_zero_and_full_budgets_batching_and_stationary_risk():
     risk = FactorRisk(np.zeros(3), np.empty((0, 3)), np.empty(0), np.ones(3) * 0.2)
     mean = np.array([[[10, 1, -10], [10, 1, -10]], [[-10, 1, 10], [-10, 1, 10]]], dtype=float)

@@ -8,6 +8,7 @@ _EXPORTS = {
     "LindbladResult": (".lindblad", "LindbladResult"),
     "LindbladUncertainty": (".lindblad", "LindbladUncertainty"),
     "Model": (".models", "Model"),
+    "register_model_task": ("._model_tasks", "register_model_task"),
     "select_predictor": (".selection", "select_predictor"),
     "PredictorSelection": (".selection", "PredictorSelection"),
     "HybridArchitecture": (".architecture", "HybridArchitecture"),

@@ -5,22 +5,10 @@ import numpy as np
 from ..errors import ValidationError
 
 
-def lift_graph_pairs(ctx):
-    """Lift nodes and sparse edges to ordered-pair states, without node IDs.
-
-    Pair axes transform together under relabeling. Edge multiplicities and
-    edge features are summed; diagonal indicators distinguish equality. Dense
-    storage is explicit and admitted before constructing quadratic arrays.
-    """
-    x, c, xp, data = ctx.inputs, ctx.spec.config, ctx.xp, ctx.context
-    edge = data.get("edge_index")
-    if x.ndim != 3 or edge is None:
-        raise ValidationError("Pair graphs require nodes[B,N,F] and edge_index[B,E,2].")
-    batch, nodes, width = x.shape
-    feature_width = 2 * width + 2 + c["edge_features"] + int(c["geometric"])
-    ctx.check_workspace(
-        batch * nodes * nodes * (feature_width + 3 * ctx.architecture.hidden_features)
-    )
+def _graph_edges(ctx, edge, batch, nodes):
+    xp, data = ctx.xp, ctx.context
+    if edge.ndim != 3 or edge.shape[0] != batch or edge.shape[-1] != 2:
+        raise ValidationError("edge_index must have shape [B,E,2].")
     if "int" not in str(edge.dtype) or "uint" in str(edge.dtype):
         raise ValidationError("edge_index must use a signed integer dtype.")
     edge = ctx.array(edge, integer=True)
@@ -31,21 +19,45 @@ def lift_graph_pairs(ctx):
     enabled = ctx.array(
         np.ones((batch, count), dtype=bool) if edge_mask is None else edge_mask, boolean=True
     )
-    valid = (edge >= 0) & (edge < nodes)
-    valid = valid.all(dim=-1) if ctx.backend == "torch" else xp.all(valid, axis=-1)
-    bad = enabled & ~valid
-    traced = False
-    if ctx.backend == "jax":
-        import jax
-
-        traced = isinstance(bad, jax.core.Tracer)
-    if not traced and bool(bad.any()):
-        raise ValidationError("An active graph edge has an out-of-range node index.")
-    safe = edge.clamp(0, nodes - 1) if ctx.backend == "torch" else xp.clip(edge, 0, nodes - 1)
+    bounded = (edge >= 0) & (edge < nodes)
+    if ctx.backend == "torch":
+        valid = bounded.all(dim=-1)
+        valid_graph = (~enabled | valid).all(dim=-1)
+        safe = edge.clamp(0, nodes - 1)
+    else:
+        valid = xp.all(bounded, axis=-1)
+        valid_graph = xp.all(~enabled | valid, axis=-1)
+        safe = xp.clip(edge, 0, nodes - 1)
+    # This check emits a device assertion under Dynamo and a checkify status
+    # under checked JAX. The marker keeps invalid lanes visible in raw graphs.
+    marker = ctx.ops.check(
+        ctx.zeros((batch,)), valid_graph, "An active graph edge has an out-of-range node index."
+    )
     row = ctx.array(np.arange(batch)[:, None], integer=True)
     mask = data.get("node_mask", data.get("mask"))
     mask = ctx.array(np.ones((batch, nodes), dtype=bool) if mask is None else mask, boolean=True)
     enabled = enabled & valid & mask[row, safe[..., 0]] & mask[row, safe[..., 1]]
+    return safe, row, enabled, mask, marker
+
+
+def lift_graph_pairs(ctx):
+    """Lift nodes and sparse edges to ordered-pair states, without node IDs.
+
+    Pair axes transform together under relabeling. Edge multiplicities and
+    edge features are summed; diagonal indicators distinguish equality. Dense
+    storage is explicit and admitted before constructing quadratic arrays.
+    """
+    x, c, xp, data = ctx.inputs, ctx.config, ctx.xp, ctx.context
+    edge = data.get("edge_index")
+    if x.ndim != 3 or edge is None:
+        raise ValidationError("Pair graphs require nodes[B,N,F] and edge_index[B,E,2].")
+    batch, nodes, width = x.shape
+    feature_width = 2 * width + 2 + c["edge_features"] + int(c["geometric"])
+    ctx.check_workspace(
+        batch * nodes * nodes * (feature_width + 3 * ctx.architecture.hidden_features)
+    )
+    safe, row, enabled, mask, marker = _graph_edges(ctx, edge, batch, nodes)
+    count = edge.shape[1]
     values = [enabled[..., None] * ctx.array(1)]
     features = data.get("edge_features")
     if c["edge_features"]:
@@ -82,11 +94,9 @@ def lift_graph_pairs(ctx):
         relative = positions[:, :, None] - positions[:, None, :]
         values.append(ctx.sum(relative * relative, -1, True))
     result = xp.where(pair_mask[..., None], ctx.cat(values), 0)
-    if traced:
-        invalid = xp.any(bad, axis=-1)
-        result = xp.where(invalid[:, None, None, None], xp.nan, result)
-        pair_mask = pair_mask | invalid[:, None, None]
-    return result, {"mask": pair_mask}
+    return result + marker[:, None, None, None], {
+        "mask": pair_mask | xp.isnan(marker[:, None, None])
+    }
 
 
 def quantum_pairs(ctx):
@@ -96,7 +106,7 @@ def quantum_pairs(ctx):
     per triple). The classical contraction still has O(N^3 H) arithmetic.
     This factorized finite-width model does not inherit a full WL theorem.
     """
-    x, c, xp = ctx.inputs, ctx.spec.config, ctx.xp
+    x, c, xp = ctx.inputs, ctx.config, ctx.xp
     if x.ndim != 4 or x.shape[1] != x.shape[2]:
         raise ValidationError("Pair blocks require [B,N,N,H] hidden states.")
     batch, nodes, _, hidden = x.shape
@@ -153,38 +163,13 @@ def invariant_pair_readout(value, context, backend):
 
 
 def quantum_messages(ctx):
-    x, c, xp, data = ctx.inputs, ctx.spec.config, ctx.xp, ctx.context
+    x, c, xp, data = ctx.inputs, ctx.config, ctx.xp, ctx.context
     edge = data.get("edge_index")
     if x.ndim != 3 or edge is None:
         raise ValidationError("Graph operators require nodes[B,N,F] and edge_index[B,E,2].")
-    if "int" not in str(edge.dtype) or "uint" in str(edge.dtype):
-        raise ValidationError("edge_index must use a signed integer dtype.")
     batch, nodes, width = x.shape
-    edge = ctx.array(edge, integer=True)
+    safe, row, enabled, node_mask, marker = _graph_edges(ctx, edge, batch, nodes)
     count = edge.shape[1]
-    edge_mask = data.get("edge_mask")
-    if edge_mask is not None and tuple(edge_mask.shape) != (batch, count):
-        raise ValidationError("edge_mask must have shape [B,E].")
-    enabled = ctx.array(
-        np.ones((batch, count), dtype=bool) if edge_mask is None else edge_mask, boolean=True
-    )
-    valid = (edge >= 0) & (edge < nodes)
-    valid = valid.all(dim=-1) if ctx.backend == "torch" else xp.all(valid, axis=-1)
-    bad = enabled & ~valid
-    traced = False
-    if ctx.backend == "jax":
-        import jax
-
-        traced = isinstance(bad, jax.core.Tracer)
-    if not traced and bool(bad.any()):
-        raise ValidationError("An active graph edge has an out-of-range node index.")
-    safe = edge.clamp(0, nodes - 1) if ctx.backend == "torch" else xp.clip(edge, 0, nodes - 1)
-    row = ctx.array(np.arange(batch)[:, None], integer=True)
-    node_mask = data.get("node_mask", data.get("mask"))
-    node_mask = ctx.array(
-        np.ones((batch, nodes), dtype=bool) if node_mask is None else node_mask, boolean=True
-    )
-    enabled = enabled & valid & node_mask[row, safe[..., 0]] & node_mask[row, safe[..., 1]]
     features, positions = data.get("edge_features"), data.get("positions")
     if c["edge_features"]:
         if features is None or tuple(features.shape) != (batch, count, c["edge_features"]):
@@ -239,10 +224,4 @@ def quantum_messages(ctx):
             normalizer.clamp_min(1) if ctx.backend == "torch" else xp.maximum(normalizer, 1)
         )
         result = result / normalizer
-    if traced:
-        # A compiled graph cannot raise a Python exception. Invalid active edges
-        # poison only their graph; the integrated finite-gradient check rejects
-        # the update. Masked -1 padding is valid and contributes nothing.
-        invalid = xp.any(bad, axis=-1)
-        result = xp.where(invalid[:, None, None], xp.nan, result)
-    return result
+    return result + marker[:, None, None]

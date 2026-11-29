@@ -11,7 +11,7 @@ from ..ir.core import integer
 from ..ir.parameters import real
 from ..qml.architecture import HybridArchitecture, QuantumCellSpec
 from ..qml.operators import OperatorSpec
-from ._array import Ops, admission, rows
+from ._array import Ops, admission, machine_epsilon, rows
 from .risk import factor_risk, quantile_loss
 
 
@@ -42,6 +42,7 @@ class MarketForecastPlan:
     bond_dimension: int = 4
     projection_policy: str = "auto"
     max_memory_mb: float = 256
+    _quantile_steps: tuple = field(init=False, repr=False)
 
     def __post_init__(self):
         for name in (
@@ -66,6 +67,11 @@ class MarketForecastPlan:
         if self.model not in {"recurrent", "state-attention", "tensor"}:
             raise ValidationError("Forecast model must be recurrent, state-attention or tensor.")
         object.__setattr__(self, "quantiles", levels)
+        object.__setattr__(
+            self,
+            "_quantile_steps",
+            tuple(b - a for a, b in zip(levels[:-1], levels[1:], strict=True)),
+        )
         object.__setattr__(self, "return_scale", real(self.return_scale))
         object.__setattr__(self, "max_memory_mb", memory_budget(self.max_memory_mb))
         if self.return_scale <= 0 or self.max_memory_mb <= 0:
@@ -123,7 +129,7 @@ class MarketForecastPlan:
         gaps = ops.xp.maximum(x[..., 1:], ops.array(0)) + ops.xp.log1p(
             ops.xp.exp(-ops.xp.abs(x[..., 1:]))
         )
-        gaps = gaps * ops.array(np.diff(self.quantiles))
+        gaps = gaps * ops.array(self._quantile_steps)
         offsets = ops.cat((ops.xp.zeros_like(x[..., :1]), ops.cumsum(gaps)), axis=-1)
         median = x[..., 0] * self.return_scale
         values = median[..., None] + self.return_scale * (
@@ -133,10 +139,143 @@ class MarketForecastPlan:
 
     def loss(self, outputs, targets, *, mask=None):
         values = quantile_loss(self.decode(outputs).quantiles, targets, self.quantiles, mask=mask)
-        if values.ndim < 2:
-            return values
-        ops = Ops(values)
-        return ops.sum(values, axis=tuple(range(1, values.ndim))) / rows(values.shape[1:])
+        return _average_sites(values, Ops(values))
+
+    def allocation_loss(
+        self,
+        outputs,
+        observations,
+        risk,
+        *,
+        allocation,
+        trading=None,
+        previous=0,
+        caps=1,
+        budget=1,
+        cash_return=0,
+        calibration_weight=1,
+        decision_weight=0.1,
+    ):
+        """Per-example calibration loss minus realized return after execution costs.
+
+        Each forecast row drives a one-period allocation using its median as
+        the return signal and caller-supplied FactorRisk. Pass marked holdings
+        known at decision time. Observations enter the loss after the decision.
+        Estimate risk and select model settings within the training fold.
+        """
+        from ..errors import _require_instance
+        from .allocation import AllocationPlan
+        from .trading import SelfFinancingPlan, _fund_trade
+
+        _require_instance(allocation, AllocationPlan, "allocation")
+        if trading is None:
+            fees, impact, iterations, memory = 0.001, 0, 48, self.max_memory_mb
+        else:
+            _require_instance(trading, SelfFinancingPlan, "trading")
+            fees, impact, iterations = trading.fees, trading.impact, trading.root_iterations
+            memory = min(self.max_memory_mb, trading.max_memory_mb)
+        calibration_weight, decision_weight = real(calibration_weight), real(decision_weight)
+        if (
+            min(calibration_weight, decision_weight) < 0
+            or calibration_weight + decision_weight <= 0
+        ):
+            raise ValidationError("Use nonnegative loss weights with a positive total.")
+        forecast = self.decode(outputs)
+        ops = Ops(forecast.median, observations, previous, cash_return)
+        target, held, cash = (ops.real(value) for value in (observations, previous, cash_return))
+        if target.shape == forecast.median.shape[:-1] and self.num_assets == 1:
+            target = target[..., None]
+        if target.shape != forecast.median.shape:
+            raise ValidationError(
+                "Observed returns must match the forecast batch, time and asset axes."
+            )
+        admission(12 * rows(target.shape), memory)
+        target = ops.check(target, target >= -1, "Observed arithmetic returns must be at least -1.")
+        cash = ops.check(cash, cash >= -1, "Arithmetic cash returns must be at least -1.")
+        cash = ops.broadcast(cash, target.shape[:-1])
+        held = ops.broadcast(held, forecast.median.shape)
+        eps = machine_epsilon(held, ops)
+        held = ops.check(
+            held,
+            (held >= 0) & (ops.sum(held) <= 1 + 8 * self.num_assets * eps)[..., None],
+            "Previous holdings must be funded and long-only.",
+        )
+        held = held / ops.maximum(ops.sum(held, keepdims=True), 1)
+        budget = ops.real(budget)
+        budget = ops.check(budget, budget <= 1, "Allocation budgets must be cash-financed.")
+        weights = allocation.solve(
+            forecast.median, risk, previous=held, caps=caps, fees=fees, budget=budget
+        ).weights
+        if weights.shape != target.shape:
+            raise ValidationError("Allocation inputs must broadcast to the forecast rows.")
+        fee, quadratic = ops.real(fees), ops.real(impact)
+        fraction, trades = _fund_trade(weights, held, fee, quadratic, iterations, ops)
+        cost = ops.sum(fee * ops.xp.abs(trades) + quadratic * trades * trades)
+        net = (
+            fraction * (ops.sum(weights * target) + ops.maximum(1 - ops.sum(weights), 0) * cash)
+            - cost
+        )
+        loss = -decision_weight * net
+        if calibration_weight:
+            loss = loss + calibration_weight * quantile_loss(
+                forecast.quantiles, target, self.quantiles
+            )
+        return _average_sites(loss, ops)
+
+
+def _average_sites(values, ops):
+    if values.ndim < 2:
+        return values
+    return ops.sum(values, axis=tuple(range(1, values.ndim))) / rows(values.shape[1:])
+
+
+class _ForecastModelPlan(MarketForecastPlan):
+    def loss(self, outputs, targets, *, mask=None):
+        if self.num_assets == 1 and targets.shape == outputs.shape[:-1]:
+            targets = targets[..., None]
+        return super().loss(outputs, targets, mask=mask)
+
+    def predict(self, raw, output):
+        forecast = self.decode(raw)
+        return forecast.quantiles if output == "quantiles" else forecast.median
+
+    def validate_architecture(self, architecture):
+        dims = (
+            self.input_features,
+            self.num_assets * len(self.quantiles),
+            self.hidden_features,
+            self.depth,
+        )
+        saved = (
+            architecture.input_features,
+            architecture.output_features,
+            architecture.hidden_features,
+            architecture.depth,
+        )
+        quantum = architecture.quantum
+        cells = (quantum,) if isinstance(quantum, QuantumCellSpec) else quantum
+        if dims != saved or any(
+            cell.kind != "memory"
+            or cell.num_qubits != self.memory_qubits + self.environment_qubits
+            or cell.memory_qubits != self.memory_qubits
+            or cell.depth != self.quantum_depth
+            for cell in cells
+        ):
+            raise ValidationError("Forecast configuration differs from the saved architecture.")
+        if self.architecture().fingerprint != architecture.fingerprint:
+            raise ValidationError("Forecast configuration differs from the saved architecture.")
+
+
+def _forecast_task(config):
+    return _ForecastModelPlan(
+        config["input_features"],
+        config["output_features"],
+        hidden_features=config["hidden_features"],
+        depth=config["depth"],
+        memory_qubits=config["num_qubits"] - 1,
+        environment_qubits=1,
+        quantum_depth=config["quantum_depth"],
+    )
 
 
 @dataclass(frozen=True)

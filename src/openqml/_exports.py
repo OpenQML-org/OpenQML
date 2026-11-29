@@ -199,6 +199,7 @@ EXPORTS = {
     "identity_block_ansatz": (".ir.templates", "identity_block_ansatz"),
     "ConversionCheck": (".interop.verification", "ConversionCheck"),
     "Model": (".qml.models", "Model"),
+    "register_model_task": (".qml._model_tasks", "register_model_task"),
     "select_predictor": (".qml.selection", "select_predictor"),
     "PredictorSelection": (".qml.selection", "PredictorSelection"),
     "AdaptiveAmplitudeEstimationPlan": (
@@ -312,6 +313,7 @@ PUBLIC = [
     "AdaptiveAmplitudeEstimationPlan",
     "AdaptiveAmplitudeEstimate",
     "Model",
+    "register_model_task",
     "PredictorSelection",
     "select_predictor",
     "AmplitudeOracle",

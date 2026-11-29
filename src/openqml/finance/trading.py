@@ -27,6 +27,23 @@ class TradingResult(NamedTuple):
     state: TradingState
 
 
+def _fund_trade(target, held, fees, impact, iterations, ops):
+    xp = ops.xp
+    zero = xp.zeros_like(target[..., 0])
+    low, high = zero, xp.ones_like(zero)
+    for _ in range(iterations):
+        midpoint = (low + high) * 0.5
+        trades = midpoint[..., None] * target - held
+        residual = midpoint + ops.sum(fees * xp.abs(trades) + impact * trades * trades) - 1
+        low, high = xp.where(residual < 0, midpoint, low), xp.where(residual < 0, high, midpoint)
+    signs = ops.stop(xp.sign(((low + high) * 0.5)[..., None] * target - held))
+    a = ops.sum(impact * target * target)
+    b = 1 + ops.sum(fees * signs * target - 2 * impact * target * held)
+    c = ops.sum(impact * held * held - fees * signs * held) - 1
+    ratio = ops.clip(-2 * c / (b + xp.sqrt(b * b - 4 * a * c)), 0, 1)
+    return ratio, ratio[..., None] * target - held
+
+
 @dataclass(frozen=True)
 class SelfFinancingPlan:
     fees: object = 0.001
@@ -160,23 +177,10 @@ class SelfFinancingPlan:
             held = positions / denominator[..., None]
             target = pending[..., 0, :]
             target = xp.where(ready[..., 0, None], target, held)
-            low, high = xp.zeros_like(before), xp.ones_like(before)
-            for _ in range(self.root_iterations):
-                midpoint = (low + high) * 0.5
-                trades = midpoint[..., None] * target - held
-                residual = midpoint + ops.sum(fees * xp.abs(trades) + impact * trades * trades) - 1
-                low, high = (
-                    xp.where(residual < 0, midpoint, low),
-                    xp.where(residual < 0, high, midpoint),
-                )
-            signs = ops.stop(xp.sign(((low + high) * 0.5)[..., None] * target - held))
-            a = ops.sum(impact * target * target)
-            b = 1 + ops.sum(fees * signs * target - 2 * impact * target * held)
-            c = ops.sum(impact * held * held - fees * signs * held) - 1
-            ratio = -2 * c / (b + xp.sqrt(b * b - 4 * a * c))
-            ratio = ops.clip(ratio, 0, 1)
+            ratio, traded_fraction = _fund_trade(
+                target, held, fees, impact, self.root_iterations, ops
+            )
             notional = before * ratio
-            traded_fraction = ratio[..., None] * target - held
             cost = before * ops.sum(
                 fees * xp.abs(traded_fraction) + impact * traded_fraction * traded_fraction
             )

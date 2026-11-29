@@ -168,6 +168,85 @@ def test_all_masked_gaussian_attention_has_zero_jax_gradient(release_compilation
 
 
 @pytest.mark.parametrize("order", [1, 2])
+def test_torch_graph_index_checks_stay_inside_fullgraph(order, release_compilations):
+    torch = pytest.importorskip("torch")
+    architecture = q.HybridArchitecture.graph_network(
+        2,
+        2,
+        hidden_features=4,
+        depth=1,
+        order=order,
+        quantum=q.QuantumCellSpec(kind="hardware-efficient", num_qubits=2),
+        native_execution="pauli-transfer",
+    )
+    model = architecture.build("torch", backend="torch", device="cpu")
+    with torch.no_grad():
+        model.values["block_0_gain_q"].fill_(0.2)
+    inputs = {
+        "x": torch.tensor([[[0.1, 0.2], [0.3, -0.2], [-0.1, 0.5]]]),
+        "edge_index": torch.tensor([[[0, 1], [1, 2], [-1, -1]]]),
+        "edge_mask": torch.tensor([[True, True, False]]),
+    }
+    run = torch.compile(model, backend="eager", fullgraph=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        output = run(inputs)
+        output.square().sum().backward()
+    assert torch.isfinite(output).all()
+    assert torch.isfinite(model.values["block_0_quantum"].grad).all()
+    with pytest.raises(RuntimeError, match="out-of-range node index"):
+        run(dict(inputs, edge_mask=torch.ones_like(inputs["edge_mask"])))
+
+
+def test_torch_linear_attention_accumulates_before_normalizing():
+    torch = pytest.importorskip("torch")
+    from openqml.qml._attention import _moments
+    from openqml.qml.operators import OperatorContext
+
+    architecture = plan(q.OperatorSpec.attention(mode="linear", causal=False))
+    weights = {k: torch.tensor(v) for k, v in opened(architecture).items()}
+    query = torch.ones(1, 1, 128, 2, dtype=torch.float16)
+    value = torch.full((1, 1, 128, 1), 1024.0, dtype=torch.float16, requires_grad=True)
+    mask = torch.ones((1, 128), dtype=torch.bool)
+    ctx = OperatorContext(architecture, 0, weights, query[:, 0], {}, "torch", None)
+    with torch.autocast("cpu", dtype=torch.float16):
+        result = _moments(ctx, query, query, value, mask)
+    torch.testing.assert_close(result, torch.full_like(result, 1024))
+    (gradient,) = torch.autograd.grad(result.sum(), value)
+    torch.testing.assert_close(gradient, torch.ones_like(gradient))
+
+
+def test_flax_applications_reuse_tensor_plan(monkeypatch, release_compilations):
+    jax = pytest.importorskip("jax")
+    pytest.importorskip("flax")
+    from openqml.compute._contraction import TensorNetworkPlan
+
+    compile_plan = TensorNetworkPlan.__post_init__
+    builds = []
+
+    def tracked(plan):
+        builds.append(plan)
+        compile_plan(plan)
+
+    monkeypatch.setattr(TensorNetworkPlan, "__post_init__", tracked)
+    x, w = q.Parameter("x"), q.Parameter("w")
+    layer = q.flax.QuantumLayer(
+        q.Circuit(2).ry(x, 0).rxx(w, 0, 1),
+        ("x",),
+        ("w",),
+        (q.PauliString("ZZ"),),
+        backend="jax",
+        execution_method="tensor-network",
+    )
+    value = jax.numpy.asarray([[0.2], [-0.3]])
+    with q.compute_context(policy=q.ComputePolicy()):
+        variables = layer.init(jax.random.key(7), value)
+        eager = layer.apply(variables, value)
+        actual = jax.jit(layer.apply)(variables, value)
+    np.testing.assert_allclose(actual, eager, atol=1e-6)
+    assert len(builds) == 1
+
+
+@pytest.mark.parametrize("order", [1, 2])
 def test_graph_permutation_and_euclidean_invariance_and_padding(order):
     p = (
         plan(q.OperatorSpec.graph(edge_features=1, geometric=True, chunk_size=2))

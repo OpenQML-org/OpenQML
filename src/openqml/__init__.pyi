@@ -121,6 +121,7 @@ from .qml import iqp as iqp
 from .qml import layers as layers
 from .qml import models as models
 from .qml import multiscale as multiscale
+from .qml._model_tasks import register_model_task as register_model_task
 from .qml._native_training import NativeNaturalGradientResult as NativeNaturalGradientResult
 from .qml.activations import QuantumActivationPlan as QuantumActivationPlan
 from .qml.architecture import HybridArchitecture as HybridArchitecture

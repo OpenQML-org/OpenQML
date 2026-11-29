@@ -4,11 +4,12 @@ import math
 
 import numpy as np
 
+from ..compute.kernel import floating_array
 from ..errors import ValidationError
 
 
 def quantum_attention(ctx):
-    x, c, xp = ctx.inputs, ctx.spec.config, ctx.xp
+    x, c, xp = ctx.inputs, ctx.config, ctx.xp
     if x.ndim < 3:
         raise ValidationError("Attention requires a batch and at least one token dimension.")
     batch, width = x.shape[0], x.shape[-1]
@@ -46,19 +47,26 @@ def quantum_attention(ctx):
 
 def _linear(ctx, q, k, v, mask):
     xp = ctx.xp
-    # Keep reductions in float32 under mixed precision.
-    if ctx.backend == "torch" and q.dtype in (xp.float16, xp.bfloat16):
-        q, k, v = q.float(), k.float(), v.float()
 
     def phi(value):
-        return xp.logaddexp(ctx.array(0), value) + 1e-6
+        return xp.logaddexp(ctx.array(0), floating_array(value)) + 1e-6
 
     return _moments(ctx, phi(q), phi(k), v, mask, epsilon=1e-6)
 
 
 def _moments(ctx, q, k, v, mask, *, epsilon=0):
+    # Promotion alone leaves Torch einsum eligible for ambient autocast. Keep
+    # the statistics and their products in at least float32 until normalized.
+    q, k, v = (floating_array(value) for value in (q, k, v))
+    if ctx.backend == "torch":
+        with ctx.xp.autocast(device_type=q.device.type, enabled=False):
+            return _accumulate_moments(ctx, q, k.to(q.dtype), v.to(q.dtype), mask, epsilon)
+    return _accumulate_moments(ctx, q, k, v, mask, epsilon)
+
+
+def _accumulate_moments(ctx, q, k, v, mask, epsilon):
     """Exact kernel normalization from sufficient statistics; no N x N scores."""
-    xp, c = ctx.xp, ctx.spec.config
+    xp, c = ctx.xp, ctx.config
     k = k * mask[:, None, :, None]
     v = v * mask[:, None, :, None]
 
@@ -123,7 +131,7 @@ def state_attention(ctx):
     Bloch vectors are projected onto the physical ball (explicit shot-noise
     bias). This projected quantum kernel is hybrid, not coherent attention.
     """
-    x, c, xp = ctx.inputs, ctx.spec.config, ctx.xp
+    x, c, xp = ctx.inputs, ctx.config, ctx.xp
     batch, width, heads = x.shape[0], x.shape[-1], c["heads"]
     tokens = math.prod(x.shape[1:-1])
     groups = reduced_state_groups(ctx.architecture.cells[ctx.index].to_spec())
@@ -139,9 +147,7 @@ def state_attention(ctx):
         [ctx.kernel(source[:, i : i + c["chunk_size"]]) for i in range(0, tokens, c["chunk_size"])],
         axis=1,
     )
-    r = features[..., ctx.array(groups, integer=True)]
-    if ctx.backend == "torch" and r.dtype in (xp.float16, xp.bfloat16):
-        r = r.float()
+    r = floating_array(features[..., ctx.array(groups, integer=True)])
     norm2 = ctx.sum(r * r, -1, True)
     norm2 = norm2.clamp_min(1) if ctx.backend == "torch" else xp.maximum(norm2, 1)
     r = r / xp.sqrt(norm2)
@@ -176,7 +182,7 @@ def state_attention(ctx):
 
 
 def _gaussian(ctx, q, k, v, mask):
-    xp, c, outputs = ctx.xp, ctx.spec.config, []
+    xp, c, outputs = ctx.xp, ctx.config, []
     tokens, temperature = q.shape[2], math.sqrt(q.shape[-1])
     key_norm = ctx.sum(k * k, -1, True)
     if ctx.backend == "torch":
@@ -185,9 +191,9 @@ def _gaussian(ctx, q, k, v, mask):
         value_width = v.shape[-1]
         aligned = 8 * math.ceil(max(q.shape[-1] + 1, value_width) / 8)
         ctx.check_workspace(q.shape[0] * q.shape[1] * tokens * (2 * aligned + 1))
-        ka = ctx.cat((k * math.sqrt(2 / temperature), -key_norm / temperature))
+        ka = ctx.cat((k * math.sqrt(2 / temperature), -key_norm / temperature)).to(q.dtype)
         ka = functional.pad(ka, (0, aligned - ka.shape[-1]))
-        va = functional.pad(v, (0, aligned - value_width))
+        va = functional.pad(v.to(q.dtype), (0, aligned - value_width))
         sentinel = ctx.array(np.arange(tokens) == 0, boolean=True)[None, None, None]
     for start in range(0, tokens, c["chunk_size"]):
         stop = min(tokens, start + c["chunk_size"])

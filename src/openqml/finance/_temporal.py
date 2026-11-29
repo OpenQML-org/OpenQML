@@ -35,6 +35,15 @@ def product(diagonal, factors, mass, turnover, free, value, ops):
     )
 
 
+def _precondition(residual, free, inverse, inverse_mass, ops):
+    """Invert the diagonal in the budget tangent space."""
+    tangent = project(residual, free, ops)
+    center = ops.sum(inverse * tangent, keepdims=True) / ops.xp.where(
+        inverse_mass > 0, inverse_mass, 1
+    )
+    return inverse * (tangent - center) + (residual - tangent)
+
+
 def _cg(
     diagonal, factors, mass, turnover, free, rhs, iterations, tolerance, ops, *, capturing=False
 ):
@@ -45,25 +54,57 @@ def _cg(
     scale = xp.where(scale > 0, scale, 1)
     target = rhs / scale
     reference = ops.norm(target, axis=(-2, -1))
-    zero = xp.zeros_like(target)
-    squared = ops.sum(target * target, axis=(-2, -1))
-    direction = target.clone() if ops.name == "torch" else target
-    initial = zero, target, direction, squared, xp.isfinite(squared)
+    time_diagonal = 2 * xp.ones_like(diagonal[..., :-1, :])
+    time_diagonal = ops.cat((time_diagonal, xp.ones_like(diagonal[..., -1:, :])), axis=-2)
+    jacobi = (
+        diagonal
+        + ops.sum(factors * factors * mass[..., None], axis=-2)
+        + turnover[..., None, None] * time_diagonal
+    )
+    inverse = free / xp.where(xp.isfinite(jacobi) & (jacobi > 0), jacobi, 1)
+    inverse_mass = ops.sum(inverse, keepdims=True)
+
+    direction = _precondition(target, free, inverse, inverse_mass, ops)
+    rz = ops.sum(target * direction, axis=(-2, -1))
+    residual = target.clone() if ops.name == "torch" else target
+    initial = xp.zeros_like(target), residual, direction, rz, xp.isfinite(rz) & (rz >= 0)
 
     def advance(state, index):
-        value, residual, direction, squared, healthy = state
+        value, residual, direction, rz, healthy = state
         active = (ops.norm(residual, axis=(-2, -1)) > tolerance * reference) & healthy
         applied = product(diagonal, factors, mass, turnover, free, direction, ops)
         curvature = ops.sum(direction * applied, axis=(-2, -1))
-        valid = xp.isfinite(curvature) & (curvature > 0) & xp.isfinite(squared)
+        valid = xp.isfinite(curvature) & (curvature > 0) & xp.isfinite(rz) & (rz >= 0)
         healthy = healthy & (~active | valid)
         active = active & valid
-        alpha = xp.where(active, squared / xp.where(active, curvature, 1), 0)
+        alpha = xp.where(active, rz / xp.where(active, curvature, 1), 0)
         value = value + alpha[..., None, None] * direction
         residual = residual - alpha[..., None, None] * applied
-        updated = ops.sum(residual * residual, axis=(-2, -1))
-        beta = xp.where(active, updated / xp.where(squared > 0, squared, 1), 0)
-        direction = residual + beta[..., None, None] * direction
+        periodic = (index + 1) % 16 == 0
+        if isinstance(index, int):
+            if periodic:
+                residual = target - product(diagonal, factors, mass, turnover, free, value, ops)
+            keep = active & (not periodic)
+        else:
+            refresh = periodic | (
+                active & (ops.norm(residual, axis=(-2, -1)) <= tolerance * reference)
+            )
+
+            def refreshed():
+                exact = target - product(diagonal, factors, mass, turnover, free, value, ops)
+                return xp.where(refresh[..., None, None], exact, residual)
+
+            if ops.name == "jax":
+                import jax
+
+                residual = jax.lax.cond(xp.any(refresh), refreshed, lambda: residual)
+            else:
+                residual = xp.cond(xp.any(refresh), refreshed, lambda: residual.clone(), ())
+            keep = active & ~refresh
+        z = _precondition(residual, free, inverse, inverse_mass, ops)
+        updated = ops.sum(residual * z, axis=(-2, -1))
+        beta = xp.where(keep, updated / xp.where(rz > 0, rz, 1), 0)
+        direction = z + beta[..., None, None] * direction
         return value, residual, direction, updated, healthy
 
     if ops.name == "jax":
@@ -94,7 +135,7 @@ def _cg(
         state = initial
         for i in range(iterations):
             state = advance(state, i)
-            if i % 8 == 7 and not capturing and not (ops.name == "torch" and _torch_compiling()):
+            if i % 16 == 15 and not capturing and not (ops.name == "torch" and _torch_compiling()):
                 if bool(xp.all(ops.norm(state[1], axis=(-2, -1)) <= tolerance * reference)):
                     break
         value = state[0]

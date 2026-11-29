@@ -9,6 +9,7 @@ from ..errors import ValidationError, _require_choice
 from ..ir.core import integer
 from ..ir.parameters import real
 from ..runtime._dependencies import load_dependency as _require
+from ._model_tasks import model_task
 from .architecture import HybridArchitecture, QuantumCellSpec
 
 
@@ -75,12 +76,12 @@ class Model:
         backend="auto",
         architecture=None,
     ):
-        _require_choice(task, ("regression", "classification", "forecast"), "Model task")
+        task_spec = model_task(task)
         _require_choice(framework, ("torch", "jax", "flax"), "Model framework")
         if architecture is not None and not isinstance(architecture, HybridArchitecture):
             raise ValidationError("architecture must be a HybridArchitecture.")
-        if architecture is not None and task == "forecast":
-            raise ValidationError("Forecast models create their own quantile architecture.")
+        if architecture is not None and task_spec is not None:
+            raise ValidationError("Registered model tasks create their own architecture.")
         self.input_features = (
             (None if architecture is None else architecture.input_features)
             if input_features is None
@@ -95,8 +96,10 @@ class Model:
         self.depth = integer(depth, "depth", 1)
         self.num_qubits = integer(num_qubits, "num_qubits", 1)
         self.quantum_depth = integer(quantum_depth, "quantum_depth", 1)
-        if task == "forecast" and self.num_qubits < 2:
-            raise ValidationError("Forecast models need a memory qubit and an environment qubit.")
+        if task_spec is not None and self.num_qubits < task_spec.min_qubits:
+            raise ValidationError(
+                f"Model task {task!r} requires at least {task_spec.min_qubits} qubits."
+            )
         self.lr, self.seed = real(lr), integer(seed, "seed")
         if self.lr <= 0:
             raise ValidationError("lr must be positive.")
@@ -107,7 +110,8 @@ class Model:
             backend,
         )
         self.architecture = architecture
-        self.module = self.trainer = self._forecast = None
+        self._task = task_spec
+        self.module = self.trainer = self._task_plan = None
         self.history = []
         self.best_epoch = self.stopped_epoch = None
         self._rng = np.random.default_rng(self.seed)
@@ -119,19 +123,18 @@ class Model:
         if self.framework == "flax":
             _require("flax", "flax")
         if self.architecture is None:
-            if self.task == "forecast":
-                from ..finance.models import MarketForecastPlan
-
-                self._forecast = MarketForecastPlan(
-                    features,
-                    outputs,
-                    hidden_features=self.hidden_features,
-                    depth=self.depth,
-                    memory_qubits=self.num_qubits - 1,
-                    environment_qubits=1,
-                    quantum_depth=self.quantum_depth,
+            if self._task is not None:
+                self._task_plan = self._task.build(
+                    dict(
+                        input_features=features,
+                        output_features=outputs,
+                        hidden_features=self.hidden_features,
+                        depth=self.depth,
+                        num_qubits=self.num_qubits,
+                        quantum_depth=self.quantum_depth,
+                    )
                 )
-                self.architecture = self._forecast.architecture()
+                self.architecture = self._task_plan.architecture()
             else:
                 self.architecture = HybridArchitecture(
                     features,
@@ -140,7 +143,10 @@ class Model:
                     depth=self.depth,
                     quantum=QuantumCellSpec(num_qubits=self.num_qubits, depth=self.quantum_depth),
                 )
-        elif (self.architecture.input_features, self.architecture.output_features) != (
+        elif self._task_plan is None and (
+            self.architecture.input_features,
+            self.architecture.output_features,
+        ) != (
             features,
             outputs,
         ):
@@ -218,10 +224,8 @@ class Model:
         return jax.device_put(value, like.sharding)
 
     def _loss(self, prediction, target):
-        if self.task == "forecast":
-            if self.output_features == 1 and target.shape == prediction.shape[:-1]:
-                target = target[..., None]
-            return self._forecast.loss(prediction, target)
+        if self._task is not None:
+            return self._task_plan.loss(prediction, target)
         if self.task == "classification":
             if target.shape != prediction.shape[:-1]:
                 raise ValidationError(
@@ -252,8 +256,9 @@ class Model:
 
     def _check_targets(self, x, y, outputs, *, features=None):
         features = self.input_features if features is None else features
-        if self.task == "forecast" and x.ndim != 3:
-            raise ValidationError("Forecast inputs must have shape [batch, time, features].")
+        ndim = None if self._task is None else self._task.input_ndim
+        if ndim is not None and x.ndim != ndim:
+            raise ValidationError(self._task.input_error(self.task))
         if (
             x.ndim < 2
             or len(x) != len(y)
@@ -463,10 +468,9 @@ class Model:
         if self.trainer is None:
             raise ValidationError("Call fit before predict.")
         x = _data(inputs, "inputs", check_finite=check_finite)
-        if self.task == "forecast" and x.ndim not in {2, 3}:
-            raise ValidationError(
-                "Forecast inputs need [time, features] or [batch, time, features]."
-            )
+        ndim = None if self._task is None else self._task.input_ndim
+        if ndim is not None and x.ndim not in {ndim - 1, ndim}:
+            raise ValidationError(self._task.input_error(self.task, allow_single=True))
         if x.shape[-1] != self.input_features:
             raise ValidationError("Input feature width differs from the fitted model.")
         sample_rank = 1
@@ -476,7 +480,7 @@ class Model:
                 break
             if op.kind in {"attention", "state-attention", "quantum-memory", "born-memory"}:
                 sample_rank = 2
-        single = x.ndim == sample_rank
+        single = x.ndim == (sample_rank if ndim is None else ndim - 1)
         return (x[None, ...] if single else x), single
 
     def _iter_predict_raw(self, x, batch_size, *, output=None):
@@ -512,17 +516,15 @@ class Model:
         return result[0] if single else result
 
     def _decode_prediction(self, raw, output):
+        if self._task is not None:
+            return self._task_plan.predict(raw, output)
         if output == "probabilities":
             if self.architecture.has_terminal:
                 return raw
             p = np.exp(raw - np.max(raw, axis=-1, keepdims=True))
             return p / p.sum(axis=-1, keepdims=True)
-        if output == "quantiles":
-            return self._forecast.decode(raw).quantiles
         if self.task == "classification":
             return np.argmax(raw, axis=-1)
-        if self.task == "forecast":
-            return self._forecast.decode(raw).median
         return raw[..., 0] if self.output_features == 1 else raw
 
     def iter_predict(self, inputs, *, batch_size=256, output="prediction"):
@@ -533,11 +535,14 @@ class Model:
         is lazy: a later invalid batch can fail after earlier batches were used.
         The caller must keep inputs and model weights stable while iterating.
         """
-        if (
-            output not in {"prediction", "probabilities", "quantiles"}
-            or (output == "probabilities" and self.task != "classification")
-            or (output == "quantiles" and self.task != "forecast")
-        ):
+        outputs = (
+            self._task.outputs
+            if self._task is not None
+            else ("prediction", "probabilities")
+            if self.task == "classification"
+            else ("prediction",)
+        )
+        if output not in outputs:
             raise ValidationError("Select an output supported by the model task.")
         x, _ = self._prediction_inputs(inputs, check_finite=False)
         yield from self._iter_predict_raw(x, batch_size, output=output)
@@ -551,7 +556,7 @@ class Model:
         return self._decode_prediction(self._predict_raw(inputs, batch_size), "probabilities")
 
     def predict_quantiles(self, inputs, *, batch_size=256):
-        if self.task != "forecast":
+        if self._task is None or "quantiles" not in self._task.outputs:
             raise ValidationError("predict_quantiles requires a forecast model.")
         return self._decode_prediction(self._predict_raw(inputs, batch_size), "quantiles")
 

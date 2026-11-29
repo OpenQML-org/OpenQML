@@ -280,3 +280,16 @@ def test_invalid_execution_domains_and_infeasible_liquidation_fail(options):
     kwargs.update(options)
     with pytest.raises((oq.ValidationError, oq.ResourceError)):
         oq.finance.execution_risk_projection([0.4, 0.5], RETURNS, **kwargs)
+
+
+def test_execution_accepts_a_funded_interval_with_two_infeasible_endpoints():
+    # With impact, both liquidation and the holding knot exceed the limit.
+    # The funded part of the first segment contains a feasible interior.
+    bound = 0.055
+    result = oq.finance.execution_risk_projection(
+        [0.8], [[-0.1]], previous=[0.6], fees=0, impact=0.3, budget=bound
+    )
+    expected = (0.208 + np.sqrt(0.208**2 - 4 * 0.192 * (0.108 - bound))) / (2 * 0.192)
+    np.testing.assert_allclose(result.scale, expected, atol=1e-12)
+    np.testing.assert_allclose(result.robust_risk, bound, atol=1e-12)
+    np.testing.assert_allclose(result.positions.sum() + result.cash + result.costs, 1)

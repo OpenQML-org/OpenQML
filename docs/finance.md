@@ -216,6 +216,13 @@ return estimate. Set `model="state-attention"` for causal state attention or
 factors classical projections. Quantum registers and tensor bonds remain
 resource-limited; these options do not remove general simulation complexity.
 
+`plan.allocation_loss(raw, observations, risk, allocation=...)` supplies a
+per-example training objective. It combines a quantile calibration loss with
+realized one-period returns after proportional fees and impact. The predicted
+median is the allocation signal. Pass factor risk estimated on the training
+fold and holdings known before execution. Observations affect the loss after
+the allocation has been determined.
+
 ## Risk and allocation
 
 `factor_risk` constructs `Cov = F.T @ diag(mass) @ F + diag(diagonal)` from a
@@ -715,10 +722,10 @@ are checked against native numerical tolerances.
 
 Both proposal and current holdings must be funded and long-only; fees and
 impact must be nonnegative, with `max(fees)+2*max(impact)<1`. Scenarios and cash
-returns are arithmetic returns of at least -1. Full liquidation must itself meet
-funding and the risk budget. If liquidation is infeasible, the operator raises
-`ValidationError`; it does not assume that fees can be borrowed. The feasible
-scale interval is convex under these conditions.
+returns are arithmetic returns of at least -1. The operator finds the largest
+scale in the funded feasible interval. It checks interior minima of the
+piecewise risk function, which can allow partial rebalancing when full
+liquidation is too costly. An empty feasible interval raises `ValidationError`.
 
 For decision-focused hybrid training, call
 `plan.execution_loss(probabilities, proposal, observations, ...)`. Its per-example

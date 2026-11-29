@@ -221,6 +221,7 @@ class HybridArchitecture:
     projections: object = field(init=False, repr=False)
     projection_shapes: object = field(init=False, repr=False)
     _by_name: object = field(init=False, repr=False)
+    _projection_plans: dict = field(init=False, repr=False)
 
     def __post_init__(self):
         for name in (
@@ -450,6 +451,7 @@ class HybridArchitecture:
             ("parameters", tuple(descriptors)),
             ("cells", cells),
             ("projections", MappingProxyType(projections)),
+            ("_projection_plans", projections),
             ("projection_shapes", MappingProxyType(projection_shapes)),
             ("_by_name", MappingProxyType({p.name: p for p in descriptors})),
         ):
@@ -563,15 +565,16 @@ class HybridArchitecture:
         }
 
     def validate_parameters(self, parameters):
-        if set(parameters) != set(self._by_name) or any(
-            tuple(parameters[p.name].shape) != p.shape for p in self.parameters
+        if len(parameters) != len(self.parameters) or any(
+            p.name not in parameters or tuple(parameters[p.name].shape) != p.shape
+            for p in self.parameters
         ):
             raise ValidationError(
                 "Parameters must match the architecture's complete stable layout."
             )
 
     def _linear(self, name, parameters, inputs, backend):
-        plan = self.projections[name]
+        plan = self._projection_plans[name]
         if plan is None:
             ops = _TensorOps(backend, parameters[f"{name}_weight"])
             return ops.matmul(inputs, parameters[f"{name}_weight"]) + parameters[f"{name}_bias"]
@@ -656,7 +659,7 @@ class HybridArchitecture:
         if self.input_lift == "graph-pairs":
             if "edges" not in meta:
                 raise ValidationError("Pair graphs require edge_index and nodes[B,N,F].")
-            meta = dict(meta, pair_nodes=meta["sites"], sites=meta["sites"] ** 2)
+            meta = {**meta, "pair_nodes": meta["sites"], "sites": meta["sites"] ** 2}
         return meta
 
     def execution_batches(self, metadata, microbatch_samples, index):
@@ -711,7 +714,7 @@ class HybridArchitecture:
                 metadata,
                 self.operator_specs[index].config,
             )
-            local_context = dict(context, _state=state.get(f"block_{index}"))
+            local_context = {**context, "_state": state.get(f"block_{index}")}
             value = (
                 self.block(index, parameters, value, backend=backend, context=local_context)
                 if block_runner is None

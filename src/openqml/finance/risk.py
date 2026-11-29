@@ -212,12 +212,19 @@ def wasserstein_cvar(
 def quantile_loss(predictions, targets, quantiles, *, mask=None):
     ops = Ops(predictions, targets)
     predictions, targets = ops.real(predictions), ops.real(targets, finite=False)
-    levels = np.asarray(quantiles, dtype=float)
+    if isinstance(quantiles, (tuple, list)) and all(
+        type(level) in (int, float) for level in quantiles
+    ):
+        levels = tuple(quantiles)
+    else:
+        array = np.asarray(quantiles, dtype=float)
+        if array.ndim != 1:
+            raise ValidationError("Ordered quantiles must be a one-dimensional sequence.")
+        levels = tuple(array.tolist())
     if (
-        levels.ndim != 1
-        or not len(levels)
-        or not np.all((levels > 0) & (levels < 1))
-        or np.any(np.diff(levels) <= 0)
+        not levels
+        or any(not 0 < level < 1 for level in levels)
+        or any(a >= b for a, b in zip(levels[:-1], levels[1:], strict=True))
         or predictions.shape[:-1] != targets.shape
         or predictions.shape[-1] != len(levels)
     ):

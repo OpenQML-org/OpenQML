@@ -101,6 +101,7 @@ class PauliTransferPlan:
     _routes: tuple = field(init=False, repr=False)
     _leaves: int = field(init=False, repr=False)
     _metadata_bytes: int = field(init=False, repr=False)
+    _source_parameters: frozenset = field(init=False, repr=False)
     _torch_prepared: object = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
@@ -219,6 +220,7 @@ class PauliTransferPlan:
             ("_leaves", leaves),
             ("_metadata_bytes", metadata),
             ("active_parameters", tuple(sorted(active))),
+            ("_source_parameters", frozenset(self.circuit.parameters)),
             ("peak_terms", peak),
             ("propagation_work", work),
         ):
@@ -268,7 +270,7 @@ class PauliTransferPlan:
             backend,
             like,
             batch_shape,
-            frozenset(self.circuit.parameters),
+            self._source_parameters,
             self.active_parameters,
         )
         volume = 8 * max(1, math.prod(shape)) * (12 * (self.peak_terms + 1) + len(self.observables))
@@ -342,10 +344,12 @@ class PauliTransferPlan:
                     mixed = xp.cos(value) * base + xp.sin(value) * ss * values[..., bb]
                     result = xp.where(flags == 1, mixed, base)
             values = cat(zero, result)
-        outputs = [
-            sum((coefficient * values[..., i] for coefficient, i in row), zero[..., 0])
-            for row in self._routes
-        ]
+        outputs = []
+        for row in self._routes:
+            output = zero[..., 0]
+            for coefficient, index in row:
+                output = output + coefficient * values[..., index]
+            outputs.append(output)
         result = xp.stack(outputs, dim=-1) if backend == "torch" else xp.stack(outputs, axis=-1)
         if backend == "numpy" and not np.isfinite(result).all():
             raise ValidationError("Pauli transfer expectations exceed finite precision.")

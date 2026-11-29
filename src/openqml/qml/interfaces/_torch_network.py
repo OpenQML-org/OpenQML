@@ -282,8 +282,11 @@ class HybridNetwork(nn.Module):
                 )
             return block(value, *weights)
 
+        # Dynamo on older Torch versions cannot iterate a ParameterDict.
+        # Read the live parameters so sharded wrappers can replace their views.
+        parameters = {spec.name: self.values[spec.name] for spec in self.architecture.parameters}
         return self.architecture.evaluate(
-            self.values,
+            parameters,
             inputs,
             backend="torch",
             active_depth=self.active_depth,

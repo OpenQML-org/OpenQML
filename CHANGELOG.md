@@ -1,5 +1,20 @@
 # Changes
 
+## 0.42.0
+
+- Keep attention statistics in float32 under AMP and check graph indices in
+  compiled Torch and JAX execution. Share immutable layer plans across Flax
+  applications, preserve source references in cached readout plans, and select
+  bounded Pauli readouts for connected wide circuits.
+- Register model task factories and validate their checkpoint architectures
+  before native allocation. Load existing forecast checkpoints through the
+  finance task adapter.
+- Precondition temporal allocation solves in the budget tangent space and
+  refresh their residuals. Search the entire funded risk interval, including
+  cases where liquidation costs exceed the risk budget.
+- Train market forecasts through single-period allocation, using a
+  calibration loss and realized return after fees and impact.
+
 ## 0.41.1
 
 - Specialize raw Torch graphs on the active compute policy so cached graphs
