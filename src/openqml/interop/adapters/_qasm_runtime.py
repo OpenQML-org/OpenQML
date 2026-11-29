@@ -7,6 +7,11 @@ from ...errors import conversion_error
 from ...ir.core import Circuit, ClassicalCondition
 from .._qasm import decimal_integer
 from ._classical_predicate import _BDD, _BitVectors, decision_circuit
+from ._qasm_expressions import expression_bits, unsigned_bits
+
+_REGISTER = r"[A-Za-z_]\w*(?:\s*\[\s*\d+\s*\])?"
+_CAST = rf"uint(?:\[\s*\d+\s*\])?\s*\(\s*{_REGISTER}\s*\)"
+_SIMPLE_WORD = re.compile(rf"(?:{_REGISTER}|{_CAST})", re.ASCII)
 
 
 def unsigned_word(text, registers, limit, location):
@@ -18,7 +23,7 @@ def unsigned_word(text, registers, limit, location):
     cast = re.fullmatch(r"uint(?:\[\s*(\d+)\s*\])?\s*\(\s*(.*?)\s*\)", source, re.S)
     if cast:
         source = cast[2]
-    ref = re.fullmatch(r"([A-Za-z_]\w*)(?:\[\s*(\d+)\s*\])?", source, re.ASCII)
+    ref = re.fullmatch(r"([A-Za-z_]\w*)(?:\s*\[\s*(\d+)\s*\])?", source, re.ASCII)
     if not ref or ref[1] not in registers:
         raise conversion_error(
             "REGISTER_REFERENCE", f"Unsupported unsigned operand {text!r}.", location
@@ -59,6 +64,15 @@ class Address:
     checked: bool = False
 
 
+@dataclass(frozen=True)
+class ComputedAddress:
+    start: int
+    extent: int
+    source: str
+    registers: dict
+    known_zero: frozenset
+
+
 def runtime_address(text, registers, classical, bounds, limit, location):
     ref = re.fullmatch(r"([A-Za-z_]\w*)\s*\[(.+)\]", text.strip(), re.S | re.ASCII)
     if not ref or ref[1] not in registers:
@@ -66,7 +80,17 @@ def runtime_address(text, registers, classical, bounds, limit, location):
             "REGISTER_REFERENCE", f"Unknown register reference {text!r}.", location
         )
     base, width = registers[ref[1]]
-    digits = unsigned_word(ref[2], classical, limit, location)
+    selector = ref[2].strip()
+    operand = re.sub(r"\s*&\s*\d+\s*$", "", selector)
+    if _SIMPLE_WORD.fullmatch(operand) is None:
+        known_zero = frozenset(
+            bit
+            for digits, upper in bounds.items()
+            for bit, position in digits
+            if position >= max(0, upper - 1).bit_length()
+        )
+        return ComputedAddress(base, width, selector, classical, known_zero)
+    digits = unsigned_word(selector, classical, limit, location)
     upper = bounds.get(digits)
     if upper is not None:
         digits = tuple((b, i) for b, i in digits if i < max(0, upper - 1).bit_length())
@@ -93,6 +117,9 @@ def split_operands(text):
 
 
 def addressed(groups, emit, nq, nc, limit, depth, location):
+    if any(isinstance(group, ComputedAddress) for group in groups):
+        yield from _computed_dispatch(groups, emit, nq, nc, limit, depth, location)
+        return
     indices = [g for g in groups if isinstance(g, Address)]
     if not indices:
         yield from emit(groups)
@@ -146,6 +173,72 @@ def addressed(groups, emit, nq, nc, limit, depth, location):
     yield from result.operations
 
 
+def _computed_dispatch(groups, emit, nq, nc, limit, depth, location):
+    """Decode quantum and classical operands together so shared index bits stay correlated."""
+    bdd = _BDD(limit, depth, location)
+    vectors = _BitVectors(bdd)
+    valid, starts, selectors = 1, [], []
+    for group in groups:
+        if isinstance(group, ComputedAddress):
+            roots = expression_bits(group.source, group.registers, bdd, known_zero=group.known_zero)
+        elif isinstance(group, Address):
+            digits = {position: bit for bit, position in group.digits}
+            roots = tuple(
+                bdd.node(digits[i], 0, 1) if i in digits else 0
+                for i in range(max(digits, default=-1) + 1)
+            )
+            high = bdd.truth(tuple(bdd.node(bit, 0, 1) for bit in group.high_bits))
+            valid = bdd.apply("and", valid, bdd.apply("xor", high, 1))
+        else:
+            starts.append(group)
+            continue
+        starts.append(group.start)
+        if len(roots) >= group.extent.bit_length():
+            in_range = vectors.compare("<", roots, unsigned_bits(group.extent))
+            valid = bdd.apply("and", valid, in_range)
+        selectors.append(roots[: (group.extent - 1).bit_length()])
+
+    valid = bdd.apply("and", valid, bdd.apply("xor", bdd.index_error, 1))
+    empty = Circuit(nq, num_clbits=nc)
+    invalid = empty.gate("index_error")
+
+    def visit(valid, selectors, remaining):
+        bdd.charge()
+        if valid == 0:
+            return invalid
+        variables = (root for roots in ((valid,), *selectors) for root in roots if root >= 2)
+        top = min((bdd.nodes[root][0] for root in variables), default=-1)
+        if top == -1:
+            indices = iter(sum(root << i for i, root in enumerate(roots)) for roots in selectors)
+            wires = [
+                (start + next(indices),) if isinstance(start, int) else start for start in starts
+            ]
+            operations = []
+            for op in emit(wires):
+                bdd.charge()
+                operations.append(op)
+            return Circuit(nq, tuple(operations), nc)
+        if not remaining:
+            raise conversion_error(
+                "CONTROL_DEPTH_LIMIT", "Computed index dispatch exceeds max_depth.", location
+            )
+
+        def child(root, branch):
+            return bdd.nodes[root][branch] if root >= 2 and bdd.nodes[root][0] == top else root
+
+        low, high = (
+            visit(
+                child(valid, branch),
+                tuple(tuple(child(root, branch) for root in roots) for roots in selectors),
+                remaining - 1,
+            )
+            for branch in (1, 2)
+        )
+        return empty.if_else(ClassicalCondition((top,), 1), high, low)
+
+    yield from visit(valid, tuple(selectors), depth).operations
+
+
 @dataclass(frozen=True)
 class Predicate:
     digits: tuple
@@ -161,15 +254,22 @@ class Predicate:
             if self.inverted:
                 yes, no = no, yes
             return Circuit(nq, num_clbits=nc).if_else(self.equality, yes, no)
-        return decision_circuit(self.bdd, self.root, (yes, no), nq, nc, limit, depth, location)
+        bdd = self.bdd
+        result = decision_circuit(bdd, self.root, (yes, no), nq, nc, limit, depth, location)
+        if bdd.index_error:
+            invalid = Circuit(nq, num_clbits=nc).gate("index_error")
+            return decision_circuit(
+                bdd, bdd.index_error, (invalid, result), nq, nc, limit, depth, location
+            )
+        return result
 
 
 def comparison(text, registers, limit, depth, location):
     m = re.fullmatch(r"(.+?)\s*(==|!=|<=|>=|<|>)\s*(\d+|true|false)", text.strip(), re.S)
-    if not m:
-        raise conversion_error(
-            "UNSUPPORTED_STATEMENT", "Expected an unsigned comparison with a literal.", location
-        )
+    if m is None or _SIMPLE_WORD.fullmatch(m[1].strip()) is None:
+        bdd = _BDD(limit, depth, location)
+        bits = expression_bits(text, registers, bdd)
+        return Predicate((), None, None, bdd=bdd, root=bdd.truth(bits))
     digits = unsigned_word(m[1], registers, limit, location)
     op = m[2]
     if m[3] in {"true", "false"}:

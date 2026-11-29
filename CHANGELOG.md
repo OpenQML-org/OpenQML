@@ -1,5 +1,16 @@
 # Changes
 
+## 0.44.0
+
+- Apply constant one- and two-wire gates to wide CPU statevectors with a
+  C kernel. Publish native wheels alongside the portable NumPy build.
+- Share partial Walsh reductions across sparse diagonal readouts. Apply
+  X and CX directly to native amplitudes on Torch CPU and JAX, keeping
+  gradients in the framework graph.
+- Compile compound OpenQASM 3 predicates and computed quantum and classical
+  addresses. Preserve correlated operands, short-circuit guards and runtime
+  index errors through IR serialization.
+
 ## 0.43.0
 
 - Honor explicit simulator and device selections. Reject incompatible Lindblad

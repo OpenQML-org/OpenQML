@@ -116,7 +116,7 @@ OpenQML applies it within straight-line regions of each lowered block.
 | `break` / `continue` | Exit or restart the nearest enclosing loop, including inside a switch |
 | Repeated Qiskit definitions | One imported body per source object and option set, with fresh wire remapping |
 | Qiskit symbolic angles | Per-import expression reuse and iterative DAG export |
-| OpenQASM 3 guards | Bit/register/index-set equality and conjunctions, preserving arbitrary bit order |
+| OpenQASM 3 guards | Compact equality and compound unsigned expressions, including indexed reads |
 
 Switch lowering uses a nested equality decision chain. After a case is selected,
 its body runs once; writes to the selector cannot enter another case. Grouped
@@ -130,9 +130,11 @@ such as `if (c[{2, 0}] == 2)`, with one copy of each branch body. These compact
 guards also load through Qiskit's OpenQASM 3 importer. Text size grows with the
 represented branch tree and guard width. The built-in parser also accepts
 equality conjunctions with nested grouping, combines consistent repeated bits
-and diagnoses contradictory terms. Conditions
-are evaluated before either body executes. `max_output_statements` admits the
-complete output before emission, including declarations, phases and braces.
+and diagnoses contradictory terms. Other guards can compare registers and use
+unsigned arithmetic, shifts, bitwise operations, and short-circuit `&&` and
+`||`. Each guard is evaluated before its body executes. `max_output_statements`
+admits the complete output before emission, including declarations, phases
+and braces.
 Sparse guards inspect only their selected bits, including circuits with large
 classical register declarations. Boolean Qiskit switch labels map to the
 corresponding integer guard values.
@@ -260,8 +262,10 @@ print(plan.verify().matched)  # True
 ```
 
 A dynamic quantum wire lowers to conditional operations on concrete wires.
-The core frontend accepts unsigned register and bit selectors, unsigned casts,
-and literal masks. A comparison with a literal can prove a smaller range.
+The core frontend accepts unsigned register and bit selectors, casts, and
+computed unsigned indices such as `q[(i + 1) & 3]`. Operands in one statement
+share the same input bits, including when a measurement also computes its
+destination. A comparison with a literal can prove a smaller range.
 A write to the index invalidates the bound. The same dispatch handles classical
 reads, writes and measurement destinations. When a static proof is unavailable,
 IR v7 retains a runtime range check. An out-of-range execution raises

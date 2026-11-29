@@ -199,7 +199,7 @@ def from_openqasm(
 
     def reference(token, registers, location, *, dynamic=False):
         match = re.fullmatch(
-            r"([A-Za-z_]\w*)(?:\[\s*(\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?",
+            r"([A-Za-z_]\w*)(?:\s*\[\s*(\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?",
             token.strip(),
             re.ASCII,
         )
@@ -492,8 +492,11 @@ def from_openqasm(
                 else:
                     try:
                         condition = classical_guard(test, location)
-                    except ConversionError:
-                        if not re.search(r"!=|<=|>=|<|>|(?<!&)&(?!&)|^uint", test.strip()):
+                    except ConversionError as error:
+                        code = error.diagnostics[0].code
+                        if code != "UNSUPPORTED_STATEMENT" and not (
+                            code == "REGISTER_REFERENCE" and re.search(r"\b(?:uint|bool)\b", test)
+                        ):
                             raise
                         condition = comparison(
                             test, cregs, max_operations - work, max_depth - len(stack), location

@@ -97,6 +97,33 @@ def test_numpy_local_views_never_gather_input(wires, monkeypatch):
     assert not np.shares_memory(actual, state)
 
 
+@pytest.mark.parametrize("wires", [(9,), (0,), (0, 9), (9, 0), (8, 9)])
+def test_native_cpu_local_gates_match_numpy_with_ordered_wires(wires, monkeypatch):
+    import openqml.simulator as sim
+
+    kernel = pytest.importorskip("openqml.sim._cpu_kernels")
+    rng = np.random.default_rng(18)
+    state = rng.normal(size=(2, 1024)) + 1j * rng.normal(size=(2, 1024))
+    dimension = 1 << len(wires)
+    dense = rng.normal(size=(dimension, dimension)) + 1j * rng.normal(size=(dimension, dimension))
+    sparse = np.roll(np.eye(dimension, dtype=complex), 1, axis=1)
+    with monkeypatch.context() as context:
+        context.setattr(sim, "_cpu_kernels", None)
+        expected = [sim._apply_numpy(state, matrix, wires, 10) for matrix in (dense, sparse)]
+    calls = []
+    original = kernel.apply
+
+    def record(*args):
+        calls.append(args[-2:])
+        return original(*args)
+
+    monkeypatch.setattr(kernel, "apply", record)
+    for matrix, reference in zip((dense, sparse), expected, strict=True):
+        result = sim._apply_numpy(state, matrix, wires, 10)
+        np.testing.assert_allclose(result, reference, atol=1e-13)
+    assert len(calls) == 2
+
+
 def test_default_fusion_reduces_state_passes_and_keeps_parameter_batches(monkeypatch):
     import openqml.simulator as sim
 

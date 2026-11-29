@@ -1,4 +1,5 @@
 include README.md CHANGELOG.md LICENSE
+include src/openqml/sim/_cpu_kernels.c
 exclude CONTRIBUTING.md GOVERNANCE.md SECURITY.md CODE_OF_CONDUCT.md
 prune tests
 prune docs

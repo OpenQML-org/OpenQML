@@ -204,10 +204,10 @@ def test_sdk_density_readouts_share_exact_ordered_results(backend, dependency, e
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])
 @pytest.mark.parametrize("density", [False, True])
-def test_walsh_readouts_keep_native_first_and_second_derivatives(framework, density):
+@pytest.mark.parametrize("masks", [tuple(range(16)), (0, 1, 3, 8, 9)])
+def test_walsh_readouts_keep_native_first_and_second_derivatives(framework, density, masks):
     lib = pytest.importorskip(framework)
     width = 4
-    masks = tuple(range(2**width))
     obs = tuple(
         oq.PauliString("".join("Z" if mask & (1 << (width - q - 1)) else "I" for q in range(width)))
         for mask in masks

@@ -30,6 +30,11 @@ from ..ir.core import Circuit, _require_circuit, integer
 from ..ir.observables import PauliString, _masks
 from ..ir.parameters import _checked
 
+try:
+    from . import _cpu_kernels
+except ImportError:
+    _cpu_kernels = None
+
 _I = np.eye(2, dtype=complex)
 _X = np.array([[0, 1], [1, 0]], dtype=complex)
 _Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
@@ -246,6 +251,21 @@ def _apply_numpy(state, matrix, qubits, num_qubits):
     coefficients. Larger local operators retain approximately one MiB tiles.
     No one/two-wire input permutation or index table is materialized.
     """
+    if (
+        _cpu_kernels is not None
+        and len(qubits) in (1, 2)
+        and state.shape[-1] >= 1024
+        and state.size
+        and matrix.ndim == 2
+        and state.dtype == matrix.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and matrix.flags.c_contiguous
+    ):
+        get_compute_kernel()._workspace((state, matrix), state.shape)
+        result = np.empty_like(state)
+        masks = tuple(1 << (num_qubits - 1 - wire) for wire in qubits)
+        _cpu_kernels.apply(state, matrix, result, masks[0], masks[1] if len(masks) == 2 else 0)
+        return result
     if len(qubits) in (1, 2):
         batch_shape = state.shape[:-1]
         wires = sorted(qubits)
@@ -363,6 +383,46 @@ def _apply_matrix_portable(state, matrix, qubits, num_qubits, ops):
     return ops.transpose(evolved, inverse).reshape(batch_shape + (2**num_qubits,))
 
 
+def _native_bit_flip(state, operation, width, ops):
+    """Permute native amplitudes by views and flips, retaining native autodiff."""
+    shape = state.shape
+    rank = state.ndim - 1
+    target = rank + operation.qubits[-1]
+    view = state.reshape(shape[:-1] + (2,) * width)
+    if operation.name == "x":
+        ops.kernel._workspace((state,), shape)
+        return ops.xp.flip(view, (target,)).reshape(shape)
+    ops.kernel._workspace((state,), shape, scratch_shapes=(shape[:-1] + (shape[-1] // 2,),))
+    control = rank + operation.qubits[0]
+    before, after = (slice(None),) * control, (slice(None),) * (view.ndim - control - 1)
+    low = view[before + (0,) + after]
+    high = ops.xp.flip(view[before + (1,) + after], (target - int(control < target),))
+    pair = (low, high)
+    result = (
+        ops.xp.stack(pair, dim=control)
+        if ops.backend == "torch"
+        else ops.xp.stack(pair, axis=control)
+    )
+    return result.reshape(shape)
+
+
+def _is_native_bit_flip(state, operation, ops):
+    return (
+        state.shape[-1] >= 32
+        and operation.name in {"x", "cx"}
+        and (ops.backend == "jax" or (ops.backend == "torch" and state.device.type == "cpu"))
+    )
+
+
+def _apply_operation(state, operation, bindings, width, ops):
+    if _is_native_bit_flip(state, operation, ops):
+        return _native_bit_flip(state, operation, width, ops)
+    matrix = _gate_matrix(
+        operation.name, [p.evaluate(bindings) for p in operation.params], ops, operation.matrix
+    )
+    return _apply_matrix(state, matrix, operation.qubits, width, ops)
+
+
 def _dense_capacity(num_qubits, budget):
     return budget.max_bytes >> (num_qubits + 6)
 
@@ -422,6 +482,9 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
         operations, num_qubits, phase_blocks=ops.backend == "numpy" and num_qubits >= 5
     )
     for group in program.groups:
+        if len(group.operations) == 1 and _is_native_bit_flip(state, group.operations[0], ops):
+            state = _native_bit_flip(state, group.operations[0], num_qubits, ops)
+            continue
         if ops.backend == "numpy":
             shape = np.broadcast_shapes(*(np.shape(bindings[name]) for name in group.parameters))
             matrix_rows = max(1, math.prod(shape))
@@ -451,13 +514,7 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
             or small_native
         ):
             for operation in group.operations:
-                matrix = _gate_matrix(
-                    operation.name,
-                    [p.evaluate(bindings) for p in operation.params],
-                    ops,
-                    operation.matrix,
-                )
-                state = _apply_matrix(state, matrix, operation.qubits, num_qubits, ops)
+                state = _apply_operation(state, operation, bindings, num_qubits, ops)
             continue
         combined = None
         for piece in group.pieces:
@@ -499,13 +556,7 @@ def _evolve_unitary(
             return _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb)
         for operation in operations:
             if operation.name != "barrier":
-                matrix = _gate_matrix(
-                    operation.name,
-                    [p.evaluate(bindings) for p in operation.params],
-                    ops,
-                    operation.matrix,
-                )
-                state = _apply_matrix(state, matrix, operation.qubits, num_qubits, ops)
+                state = _apply_operation(state, operation, bindings, num_qubits, ops)
         return state
 
     # Keep scheduling barriers inside segments so fusion cannot cross them.

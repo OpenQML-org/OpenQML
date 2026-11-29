@@ -43,7 +43,8 @@ def test_native_fusion_batches_reversed_wires_and_reduces_full_state_updates(bac
 @pytest.mark.parametrize("backend", ["torch", "jax"])
 def test_native_fusion_keeps_first_second_and_directional_derivatives(backend):
     xp = pytest.importorskip(backend)
-    circuit, observable = _circuit(), oq.PauliString("XIIIIZ")
+    circuit = _circuit().barrier().x(2).cx(5, 1).cx(1, 4)
+    observable = oq.PauliString("XIXIIZ")
 
     def objective(value, fusion=True, checkpoint=None):
         state = oq.statevector(
@@ -66,6 +67,11 @@ def test_native_fusion_keeps_first_second_and_directional_derivatives(backend):
     def reference(v):
         return objective(v, fusion=False)
 
+    np.testing.assert_allclose(
+        as_numpy(oq.statevector(circuit, {"x": value[0], "y": value[1]}, backend=backend)),
+        oq.statevector(circuit, {"x": 0.2, "y": -0.3}, backend="numpy"),
+        atol=3e-6,
+    )
     for transform in (grad, hessian):
         np.testing.assert_allclose(
             as_numpy(transform(objective)(value)),

@@ -32,11 +32,35 @@ def _walsh(diagonal, num_qubits, ops):
     return value
 
 
+def _sparse_walsh(diagonal, masks, num_qubits, values):
+    """Evaluate just the requested coefficients, sharing their intermediate marginals."""
+    if len(masks) == 1:
+        word, mask = masks[0]
+        values[word] = _diagonal_value(diagonal, mask, num_qubits)
+        return
+    active_width = max(mask for _, mask in masks).bit_length()
+    if active_width < num_qubits:
+        shape = diagonal.shape[:-1] + (1 << (num_qubits - active_width), 1 << active_width)
+        diagonal = diagonal.reshape(shape).sum(axis=-2)
+    half = 1 << (active_width - 1)
+    sums, differences = [], []
+    for word, mask in masks:
+        if mask & half:
+            differences.append((word, mask ^ half))
+        else:
+            sums.append((word, mask))
+    low, high = diagonal[..., :half], diagonal[..., half:]
+    if sums:
+        _sparse_walsh(low + high, sums, active_width - 1, values)
+    if differences:
+        _sparse_walsh(low - high, differences, active_width - 1, values)
+
+
 def _evaluate_readouts(observables, num_qubits, ops, anchor, diagonal, pauli):
     """Share unit-coefficient terms, retaining sparse output routes and order.
 
-    A dense Walsh transform is selected only for many distinct diagonal terms.
-    Sparse queries first marginalize unused wires. Validation includes zero
+    Dense diagonal queries use a full Walsh transform. Sparse queries share
+    partial reductions and marginalize unused wires. Validation includes zero
     terms; zero coefficients skip execution without changing their gradient.
     All runtime tensors belong to this invocation and remain in native autodiff.
     """
@@ -65,10 +89,12 @@ def _evaluate_readouts(observables, num_qubits, ops, anchor, diagonal, pauli):
     }
     if masks:
         probabilities = diagonal()
-        if len(masks) >= max(8, 2 * num_qubits):
+        if len(masks) >= max(8, (1 << num_qubits) // 4):
             spectrum = _walsh(probabilities, num_qubits, ops)
             for word, mask in masks.items():
                 words[word] = spectrum[..., mask]
+        elif len(masks) >= 3:
+            _sparse_walsh(probabilities, tuple(masks.items()), num_qubits, words)
         else:
             for word, mask in masks.items():
                 words[word] = _diagonal_value(probabilities, mask, num_qubits)

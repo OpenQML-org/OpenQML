@@ -11,8 +11,10 @@ from openqml import (
     ClassicalCondition,
     ConversionError,
     Parameter,
+    ValidationError,
     convert,
     density_matrix,
+    sample,
 )
 
 
@@ -126,7 +128,6 @@ def test_compact_guards_preserve_sparse_bit_order_and_atomic_writes_with_native_
     "guard,code",
     [
         ("(c == true) && (c == false)", "CLASSICAL_CONDITION"),
-        ("c || c", "UNSUPPORTED_STATEMENT"),
         ("c &&", "SYNTAX"),
         ("(c && c", "SYNTAX"),
         ("c) && c", "UNSUPPORTED_STATEMENT"),
@@ -243,6 +244,63 @@ def test_measurement_selects_correlated_quantum_and_classical_addresses():
             source.replace("x q[uint(address)]", "cx q[uint(address)], q[uint(address)]"),
             target="ir",
         )
+
+
+def test_computed_addresses_follow_the_same_bits_through_a_loop_and_measurement():
+    source = """OPENQASM 3; include "stdgates.inc";
+    qubit[3] q; bit[3] out; bit ready;
+    uint[2] i=0; uint[2] count=2;
+    ready=true;
+    while ((i < count && ready) || i == 0) {
+        x q[i + 1];
+        out[i ^ 1]=measure q[i + 1];
+        i += 1;
+    }
+    if (!(out[0] && out[1])) { x q[0]; }
+    out[2]=measure q[0];"""
+    ir = convert(source, source="openqasm3", target="ir").value
+    restored = convert(ir.to_json(), source="json", target="ir").value
+    assert sample(restored, shots=12, classical_bits=(0, 1, 2)) == {"110": 12}
+    assert density_matrix(restored).diagonal().real.argmax() == 3
+
+
+def test_guarded_index_checks_follow_short_circuit_and_preserve_invalid_feedback():
+    source = """OPENQASM 3; include "stdgates.inc";
+    qubit q; bit[3] data; uint[2] idx=2;
+    data[2]=1;
+    if (idx < 3 && data[idx]) { x q; }
+    data[0]=measure q;"""
+    for initial, expected in ((2, "1"), (3, "0")):
+        ir = convert(source.replace("idx=2", f"idx={initial}"), target="ir").value
+        assert sample(ir, shots=3, classical_bits=(0,)) == {expected: 3}
+    invalid = source.replace("idx=2", "idx=3").replace("idx < 3 && ", "")
+    with pytest.raises(ValidationError, match="CLASSICAL_INDEX_RANGE"):
+        sample(convert(invalid, target="ir").value, shots=3)
+    invalid = source.replace("x q;", "x q[idx ^ 1];")
+    with pytest.raises(ValidationError, match="CLASSICAL_INDEX_RANGE"):
+        sample(convert(invalid, target="ir").value, shots=3)
+
+
+@pytest.mark.parametrize("divisor,expected", [(0, "0"), (2, "1"), (3, "0")])
+def test_unsigned_division_in_a_guard_is_proven_safe_only_where_evaluated(divisor, expected):
+    source = f"""OPENQASM 3; include "stdgates.inc";
+    qubit q; bit out; uint[3] a=6; uint[3] b={divisor};
+    if (b != 0 && a / b == 3) {{ x q; }}
+    out=measure q;"""
+    assert sample(convert(source, target="ir").value, shots=3, classical_bits=(0,)) == {expected: 3}
+    with pytest.raises(ConversionError, match="CLASSICAL_DIVISOR_DOMAIN"):
+        convert(source.replace("b != 0 && ", ""), target="ir")
+
+
+def test_computed_address_can_use_a_wide_counter_with_a_proven_bound():
+    source = """OPENQASM 3; include "stdgates.inc";
+    qubit[3] q; bit[3] out; uint[64] i=0;
+    while (i < 2) { x q[i + 1]; i += 1; }
+    out=measure q;"""
+    ir = convert(source, target="ir", max_depth=8).value
+    assert all(op.name != "index_error" for _, op in ir.walk_operations())
+    text = convert(ir, target="openqasm3").value
+    assert sample(convert(text, target="ir").value, shots=3, classical_bits=(0, 1, 2)) == {"011": 3}
 
 
 def test_index_guard_expires_after_writes_and_loop_back_edges():

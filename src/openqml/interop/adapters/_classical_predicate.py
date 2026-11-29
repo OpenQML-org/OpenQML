@@ -1,4 +1,4 @@
-"""Bounded bit-vector/ROBDD compilation of typed Qiskit classical expressions."""
+"""Bounded bit-vector and decision-diagram compilation of classical expressions."""
 
 from ...errors import conversion_error
 from ...ir.core import Circuit, ClassicalCondition
@@ -117,16 +117,41 @@ class _BitVectors:
             for a, b in zip(low, high, strict=True)
         )
 
+    def compare(self, op, left, right):
+        bdd, width = self.bdd, max(len(left), len(right))
+        bdd.charge(width)
+        left = left + (0,) * (width - len(left))
+        right = right + (0,) * (width - len(right))
+        if op in {">", ">="}:
+            left, right = right, left
+        equal, less = 1, 0
+        for a, b in zip(reversed(left), reversed(right), strict=True):
+            if op not in {"==", "!="}:
+                lower = bdd.apply("and", bdd.apply("xor", a, 1), b)
+                less = bdd.apply("or", less, bdd.apply("and", equal, lower))
+            equal = bdd.apply("and", equal, bdd.apply("xor", bdd.apply("xor", a, b), 1))
+            if equal == 0:
+                break
+        if op == "==":
+            return equal
+        if op == "!=":
+            return bdd.apply("xor", equal, 1)
+        return bdd.apply("or", less, equal) if op in {"<=", ">="} else less
+
     def divide(self, left, right):
-        if self.bdd.truth(right) != 1:
+        bdd = self.bdd
+        nonzero = bdd.truth(right)
+        if nonzero != 1 and bdd.apply("and", bdd.reachable, bdd.apply("xor", nonzero, 1)):
             raise conversion_error(
                 "CLASSICAL_DIVISOR_DOMAIN",
-                "Integer divisors must be symbolically proven nonzero for every classical input.",
-                self.bdd.location,
+                "Integer divisors must be symbolically proven nonzero when evaluated.",
+                bdd.location,
             )
         size = len(left)
         if all(bit < 2 for bit in right):
             divisor = sum(bit << i for i, bit in enumerate(right))
+            if not divisor:
+                return (0,) * size  # The expression is unreachable.
             if divisor & (divisor - 1) == 0:
                 shift = divisor.bit_length() - 1
                 self.bdd.charge(size)
@@ -169,9 +194,10 @@ class _BitVectors:
             self.bdd.location,
         )
 
-    def shift(self, bits, amount, *, left=False, index=False):
+    def shift(self, bits, amount, *, left=False, index=False, checked=True):
         size = len(bits)
-        self.check_range(size, amount, index=index)
+        if checked:
+            self.check_range(size, amount, index=index)
         self.bdd.charge(size * len(amount))
         for i, control in enumerate(amount):
             if control == 0:
@@ -302,27 +328,15 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
                     bdd.apply(op.removeprefix("LOGIC_").lower(), bdd.truth(left), bdd.truth(right)),
                 )
             elif op in {"EQUAL", "NOT_EQUAL", "LESS", "LESS_EQUAL", "GREATER", "GREATER_EQUAL"}:
-                count = max(len(left), len(right))
-                bdd.charge(count)
-                a, b = expand(left, count), expand(right, count)
-                if op in {"GREATER", "GREATER_EQUAL"}:
-                    a, b = b, a
-                equal, less = 1, 0
-                for x, y in zip(reversed(a), reversed(b), strict=True):
-                    lower = bdd.apply("and", bdd.apply("xor", x, 1), y)
-                    less = bdd.apply("or", less, bdd.apply("and", equal, lower))
-                    equal = bdd.apply("and", equal, bdd.apply("xor", bdd.apply("xor", x, y), 1))
-                result = (
-                    (
-                        equal
-                        if op == "EQUAL"
-                        else bdd.apply("xor", equal, 1)
-                        if op == "NOT_EQUAL"
-                        else bdd.apply("or", less, equal)
-                        if op.endswith("_EQUAL")
-                        else less
-                    ),
-                )
+                operators = {
+                    "EQUAL": "==",
+                    "NOT_EQUAL": "!=",
+                    "LESS": "<",
+                    "LESS_EQUAL": "<=",
+                    "GREATER": ">",
+                    "GREATER_EQUAL": ">=",
+                }
+                result = (vectors.compare(operators[op], left, right),)
             else:
                 fail(f"Classical arithmetic operation {op!r} requires a native program route.")
         memo[identity] = result
