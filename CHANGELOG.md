@@ -1,5 +1,10 @@
 # Changes
 
+## 0.45.1
+
+- Keep statevector parameter discovery and diagonal fusion in full Torch graphs
+  on PyTorch 2.2. Check gradients through parameter expressions.
+
 ## 0.45.0
 
 - Fuse wide runs of diagonal gates into CUDA statevector passes. The Triton

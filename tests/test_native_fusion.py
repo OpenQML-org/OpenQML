@@ -20,11 +20,13 @@ def test_complex64_statevector_admission_uses_the_allocated_precision():
 
 def test_compiled_phase_blocks_keep_parameter_gradients():
     torch = pytest.importorskip("torch")
+    from openqml import statevector
+
     a = oq.Parameter("a")
-    circuit = oq.Circuit(6).h(0).h(3).h(5).rzz(a, 0, 3).cp(a / 2, 5, 2).crz(a, 3, 1).t(5)
+    circuit = oq.Circuit(6).h(0).h(3).h(5).rzz(a.sin(), 0, 3).cp(a / 2, 5, 2).crz(a, 3, 1).t(5)
 
     def evaluate(value, *, fusion=True):
-        return oq.statevector(circuit, {"a": value}, backend="torch", fusion=fusion)
+        return statevector(circuit, {"a": value}, backend="torch", fusion=fusion)
 
     value = torch.tensor([0.3, -0.4], dtype=torch.float64, requires_grad=True)
     compiled = torch.compile(evaluate, backend="eager", fullgraph=True)

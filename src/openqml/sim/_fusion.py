@@ -236,18 +236,17 @@ def _phase_program(operations, width=None, *, fold_constants=True):
         if pending:
             groups.extend(_program(tuple(pending), fold_constants=fold_constants).groups)
             pending.clear()
-        wires, block = set(), []
+        wires, block = [], []
         for op in gates:
             # CUDA predicates need no table indexed by the union of the wires.
+            combined = wires + [q for q in op.qubits if q not in wires]
             full = (
-                len(block) >= 16
-                if width is not None
-                else (len(wires.union(op.qubits)) > 8 or len(block) >= 256)
+                len(block) >= 16 if width is not None else (len(combined) > 8 or len(block) >= 256)
             )
             if full:
                 groups.append(_diagonal_group(wires, block, width, fold_constants=fold_constants))
-                wires, block = set(), []
-            wires.update(op.qubits)
+                combined, block = list(op.qubits), []
+            wires = combined
             block.append(op)
         groups.append(_diagonal_group(wires, block, width, fold_constants=fold_constants))
         gates.clear()

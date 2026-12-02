@@ -98,7 +98,10 @@ class _TensorOps(KernelOps):
 
                 self.xp = torch
                 if like is None:
-                    like = next((v for v in binding_values if isinstance(v, torch.Tensor)), None)
+                    for value in binding_values:
+                        if isinstance(value, torch.Tensor):
+                            like = value
+                            break
                     self.real_dtype = (
                         like.dtype
                         if like is not None and like.dtype.is_floating_point
@@ -735,8 +738,23 @@ def statevector(
             raise ValidationError("This backend provides mixed states. Use density_matrix().")
         return result
     bindings = {} if bindings is None else bindings
-    if set(bindings) != set(circuit.parameters):
-        raise ValidationError(f"Expected exactly these parameter bindings: {circuit.parameters}.")
+    if _torch_compiling():
+        # Unitary circuits contain a single block. Traverse static expressions
+        # without identity-based caches, which older Dynamo versions cannot trace.
+        pending = [p for operation in circuit.operations for p in operation.params]
+        pending.append(circuit.global_phase)
+        names, expanded = set(), []
+        while pending:
+            parameter = pending.pop()
+            for name, _ in parameter.terms:
+                names.add(name)
+            if parameter.args and not any(parameter is node for node in expanded):
+                pending.extend(parameter.args)
+                expanded.append(parameter)
+    else:
+        names = set(circuit.parameters)
+    if set(bindings) != names:
+        raise ValidationError(f"Expected exactly these parameter bindings: {tuple(sorted(names))}.")
     if backend == "numpy":
         clean = {}
         for k, v in bindings.items():

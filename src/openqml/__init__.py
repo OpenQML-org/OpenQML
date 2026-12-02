@@ -8,7 +8,7 @@ from ._lazy import resolve as _resolve
 
 _install_aliases()
 
-__version__ = "0.45.0"
+__version__ = "0.45.1"
 __all__ = _PUBLIC
 
 
