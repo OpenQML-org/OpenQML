@@ -209,6 +209,7 @@ def _worker(rank, directory, size, cuda):
             else:
                 output = subgroup_plan.evaluate(bindings, mesh=subgroup, like=like)
                 torch.testing.assert_close(output, expected.detach(), atol=2e-12, rtol=2e-12)
+            dist.barrier()
     finally:
         dist.destroy_process_group()
 
