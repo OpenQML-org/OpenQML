@@ -2,6 +2,8 @@
 
 import json
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import numpy as np
 import pytest
@@ -17,6 +19,48 @@ def _framework(framework):
         pytest.importorskip("optax")
     if framework == "flax":
         pytest.importorskip("flax")
+
+
+def test_concurrent_predictions_keep_the_model_in_evaluation_mode():
+    pytest.importorskip("torch")
+    model = oq.Model(backend="torch", hidden_features=4, depth=1)
+    inputs = [[0.1, 0.2], [0.2, -0.1]]
+    model.fit(inputs, [0.1, 0.2])
+    model.module.train()
+    first_inside, release, first_done, second_started = (Event() for _ in range(4))
+    modes = []
+
+    def inspect(module, args):
+        if not first_inside.is_set():
+            first_inside.set()
+            assert release.wait(5)
+        else:
+            assert first_done.wait(5)
+        modes.append(module.training)
+
+    def predict(started=None, done=None):
+        if started is not None:
+            started.set()
+        try:
+            return model.predict(inputs)
+        finally:
+            if done is not None:
+                done.set()
+
+    mark = model.module.register_forward_pre_hook(inspect)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(predict, done=first_done)
+            assert first_inside.wait(5)
+            second = pool.submit(predict, started=second_started)
+            assert second_started.wait(5)
+            release.set()
+            np.testing.assert_array_equal(first.result(timeout=5), second.result(timeout=5))
+    finally:
+        release.set()
+        mark.remove()
+    assert modes == [False, False]
+    assert model.module.training
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])

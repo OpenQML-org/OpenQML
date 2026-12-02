@@ -6,6 +6,7 @@ import jax.numpy as jnp
 from ...errors import ValidationError
 from ...ir.parameters import real
 from ..channels import QuantumChannelPlan
+from ._jax_hybrid import _dtype
 
 
 class ChannelLayer:
@@ -16,8 +17,7 @@ class ChannelLayer:
         self.init_scale = init_scale
 
     def init(self, key, *, dtype=jnp.float32):
-        if jnp.dtype(dtype) not in {jnp.dtype("float32"), jnp.dtype("float64")}:
-            raise ValidationError("Channels require float32 or float64.")
+        _dtype(dtype)
         return (
             jax.random.normal(key, (len(self.plan.spec.weight_parameters),), dtype=dtype)
             * self.init_scale

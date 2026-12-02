@@ -1,6 +1,8 @@
 """Array-based supervised training over the existing native network trainers."""
 
+from contextlib import contextmanager
 from copy import deepcopy
+from threading import RLock
 
 import numpy as np
 
@@ -65,7 +67,7 @@ class Model:
         output_features=None,
         *,
         task="regression",
-        framework="torch",
+        framework=None,
         hidden_features=16,
         depth=2,
         num_qubits=2,
@@ -77,7 +79,15 @@ class Model:
         architecture=None,
     ):
         task_spec = model_task(task)
+        if framework is None:
+            framework = "jax" if backend == "jax" else "torch"
         _require_choice(framework, ("torch", "jax", "flax"), "Model framework")
+        if (
+            isinstance(backend, str)
+            and backend in {"torch", "jax"}
+            and backend != ("torch" if framework == "torch" else "jax")
+        ):
+            raise ValidationError("The native simulation backend must match the model framework.")
         if architecture is not None and not isinstance(architecture, HybridArchitecture):
             raise ValidationError("architecture must be a HybridArchitecture.")
         if architecture is not None and task_spec is not None:
@@ -115,6 +125,31 @@ class Model:
         self.history = []
         self.best_epoch = self.stopped_epoch = None
         self._rng = np.random.default_rng(self.seed)
+        self._mode_lock = RLock()
+
+    @contextmanager
+    def _torch_inference(self):
+        torch = _require("torch", "torch")
+        with self._mode_lock:
+            module = self.module
+            modes = [(part, part.training) for part in module.modules()]
+            try:
+                module.eval()
+                with torch.no_grad():
+                    yield
+            finally:
+                for part, training in modes:
+                    part.training = training
+
+    def __getstate__(self):
+        with self._mode_lock:
+            state = self.__dict__.copy()
+        state.pop("_mode_lock")
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._mode_lock = RLock()
 
     def _build(self, features, outputs, microbatch_size):
         _require("torch" if self.framework == "torch" else "jax", self.framework)
@@ -332,7 +367,7 @@ class Model:
             raise ValidationError("Call fit before evaluate.")
         x, y = _data(inputs, "inputs"), _data(targets, "targets")
         self._check_targets(x, y, self.output_features)
-        size, total = integer(batch_size, "batch_size", 1), 0.0
+        size = integer(batch_size, "batch_size", 1)
 
         def accumulate():
             result = 0.0
@@ -350,14 +385,8 @@ class Model:
             return result
 
         if self.framework == "torch":
-            torch = _require("torch", "torch")
-            training = self.module.training
-            self.module.eval()
-            try:
-                with torch.no_grad():
-                    total = accumulate()
-            finally:
-                self.module.train(training)
+            with self._torch_inference():
+                total = accumulate()
         else:
             total = accumulate()
         value = total / len(x)
@@ -426,7 +455,7 @@ class Model:
         self.best_epoch = self.stopped_epoch = None
         for _ in range(epochs):
             order = self._rng.permutation(len(x)) if shuffle else None
-            total, accepted = 0.0, 0
+            total, accepted, samples = 0.0, 0, 0
             for start in range(0, len(x), size):
                 indices = (
                     slice(start, min(start + size, len(x)))
@@ -437,15 +466,20 @@ class Model:
                     self._convert(x[indices]),
                     self._convert(y[indices], labels=self.task == "classification"),
                 )
-                metrics = (
-                    self.trainer.step(batch, lambda network, b: self._loss(network(b[0]), b[1]))
-                    if self.framework == "torch"
-                    else self.trainer.step(batch)
-                )
-                count = len(batch[0])
-                total += float(metrics["loss"]) * count
-                accepted += int(not bool(metrics["skipped"]))
-            row = {"loss": total / len(x), "updates": accepted}
+                if self.framework == "torch":
+                    with self._mode_lock:
+                        metrics = self.trainer.step(
+                            batch, lambda network, b: self._loss(network(b[0]), b[1])
+                        )
+                else:
+                    metrics = self.trainer.step(batch)
+                loss = float(metrics["loss"])
+                if not bool(metrics["skipped"]) and np.isfinite(loss):
+                    count = len(batch[0])
+                    total += loss * count
+                    samples += count
+                    accepted += 1
+            row = {"loss": total / samples if samples else None, "updates": accepted}
             if validation is not None:
                 row["val_loss"] = self.evaluate(*validation, batch_size=size)
             self.history.append(row)
@@ -491,15 +525,9 @@ class Model:
             with compute_context(kernel=kernel):
                 batch = _data(x[start : start + size], "inputs")
                 if self.framework == "torch":
-                    torch = _require("torch", "torch")
-                    training = self.module.training
-                    self.module.eval()
-                    try:
-                        with torch.no_grad():
-                            value = self.module(self._convert(batch))
-                            result = value.detach().cpu().numpy()
-                    finally:
-                        self.module.train(training)
+                    with self._torch_inference():
+                        value = self.module(self._convert(batch))
+                        result = value.detach().cpu().numpy()
                 else:
                     value = self.trainer.model(self.trainer.parameters, self._convert(batch))
                     result = np.asarray(value)

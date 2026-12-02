@@ -6,7 +6,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ..compute.kernel import compute_operation, memory_budget
-from ..errors import ValidationError
+from ..errors import ConvergenceError, ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
 from ._array import Ops, admission, machine_epsilon, rows
@@ -31,16 +31,36 @@ def _fund_trade(target, held, fees, impact, iterations, ops):
     xp = ops.xp
     zero = xp.zeros_like(target[..., 0])
     low, high = zero, xp.ones_like(zero)
-    for _ in range(iterations):
+    stopped = tuple(ops.stop(v) for v in (target, held, fees, impact))
+
+    def bracket(_, interval):
+        low, high = interval
+        target, held, fees, impact = stopped
         midpoint = (low + high) * 0.5
         trades = midpoint[..., None] * target - held
         residual = midpoint + ops.sum(fees * xp.abs(trades) + impact * trades * trades) - 1
-        low, high = xp.where(residual < 0, midpoint, low), xp.where(residual < 0, high, midpoint)
+        return xp.where(residual < 0, midpoint, low), xp.where(residual < 0, high, midpoint)
+
+    if ops.name == "jax":
+        from jax import lax
+
+        low, high = lax.fori_loop(0, iterations, bracket, (low, high))
+    else:
+        for step in range(iterations):
+            low, high = bracket(step, (low, high))
     signs = ops.stop(xp.sign(((low + high) * 0.5)[..., None] * target - held))
     a = ops.sum(impact * target * target)
     b = 1 + ops.sum(fees * signs * target - 2 * impact * target * held)
     c = ops.sum(impact * held * held - fees * signs * held) - 1
     ratio = ops.clip(-2 * c / (b + xp.sqrt(b * b - 4 * a * c)), 0, 1)
+    trades = ratio[..., None] * target - held
+    residual = ratio + ops.sum(fees * xp.abs(trades) + impact * trades * trades) - 1
+    ratio = ops.check(
+        ratio,
+        xp.isfinite(residual) & (xp.abs(residual) <= 16 * machine_epsilon(target, ops)),
+        "Trading funding did not converge. Increase root_iterations.",
+        error=ConvergenceError,
+    )
     return ratio, ratio[..., None] * target - held
 
 

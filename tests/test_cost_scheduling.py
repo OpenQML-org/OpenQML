@@ -153,6 +153,43 @@ def test_sampling_uses_actual_requested_shots_in_forecast_and_submission(devices
     assert devices[0].calls == [(1, 13)]
 
 
+def test_completed_job_preserves_result_across_quote_expiry(devices, monkeypatch):
+    qpu = devices[0]
+    ledger = q.BudgetLedger(2)
+    quote = profile(1, cost_per_second=1, observed_at=1000, valid_for_seconds=1)
+    original = q.ExecutionProfile.check_fresh
+    times = [1000]
+    monkeypatch.setattr(q.ExecutionProfile, "check_fresh", lambda self: original(self, times[0]))
+    sample_batch = qpu.sample_batch
+
+    def sample_and_expire(*args, **kwargs):
+        result = sample_batch(*args, **kwargs)
+        times[0] += 2
+        return result
+
+    monkeypatch.setattr(qpu, "sample_batch", sample_and_expire)
+    scheduler = q.CostAwareBackend(profiles={qpu.name: quote}, ledger=ledger)
+    assert q.sample(q.Circuit(1), 100, backend=scheduler) == {"0": 100}
+    assert ledger.reserved == 1
+    assert qpu.calls == [(1, 100)]
+
+
+def test_hybrid_network_accounts_for_local_forward_cost(devices):
+    torch = pytest.importorskip("torch")
+    ledger = q.BudgetLedger(5)
+    cpu = devices[-1]
+    runtime = q.CostAwareBackend(profiles={cpu.name: profile(1, cost_per_second=1)}, ledger=ledger)
+    architecture = q.HybridArchitecture(2, 1, depth=1, hidden_features=4)
+    model = architecture.build("torch", backend=runtime)
+    assert ledger.reserved == 0
+    for _ in range(2):
+        assert model(torch.zeros(2, 2)).shape == (2, 1)
+    assert ledger.reserved == 4
+    with pytest.raises(q.ResourceError):
+        model(torch.zeros(2, 2))
+    assert ledger.reserved == 4 and not cpu.calls
+
+
 def test_profile_expiry_and_forecast_uncertainty_are_admission_constraints(devices):
     expired = profile(0.01, observed_at=time.time() - 100, valid_for_seconds=1)
     scheduler = q.CostAwareBackend(profiles={"cost-qpu": expired})

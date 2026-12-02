@@ -129,6 +129,10 @@ def _project(
     if w.ndim < 1 or r.ndim < 2 or w.shape[-1] != r.shape[-1] or min(r.shape[-2:]) < 1:
         raise ValidationError("Proposal and scenario asset axes must match and be nonempty.")
     bound, cash_rate, radius = (ops.real(v) for v in (budget, cash_return, radius))
+    r = ops.check(r, r >= -1, "Arithmetic scenario returns must be at least -1.")
+    cash_rate = ops.check(
+        cash_rate, cash_rate >= -1, "Arithmetic cash returns must be at least -1."
+    )
     radius = ops.check(radius, radius >= 0, "Robust radii must be nonnegative.")
     w = ops.check(w, w >= 0, "Risk-budget proposals must be long-only.")
     total = ops.sum(w)

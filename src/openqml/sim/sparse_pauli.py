@@ -102,7 +102,10 @@ class SparsePauliPlan:
         )
         if error < 0 or cutoff < 0 or budget <= 0 or (cutoff and not error):
             raise ValidationError("Use nonnegative error/cutoff and a positive memory budget.")
-        if any(op.condition is not None for _, op in self.circuit.walk_operations()):
+        if self.circuit.has_runtime_control or any(
+            op.condition is not None or op.name == "classical_set"
+            for _, op in self.circuit.walk_operations()
+        ):
             raise ValidationError(
                 "Sparse propagation excludes classical feedback; use ComponentPlan."
             )

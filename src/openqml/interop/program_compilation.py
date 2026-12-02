@@ -125,11 +125,14 @@ def _native_export(
         if work > max_operations:
             raise conversion_error("PROGRAM_WORK_LIMIT", "Native lowering exceeds max_operations.")
 
-    def lower_switch(operation, depth):
+    def lower_switch(instruction, depth):
         # Guard the branches with the original bit selector. A selected body
         # may modify that selector without letting another case run.
         arms, default = [], None
+        operation = instruction.operation
         bit_target = isinstance(operation.target, Clbit)
+        outer_bits = (operation.target,) if bit_target else tuple(operation.target)
+        positions = tuple(instruction.clbits.index(bit) for bit in outer_bits)
         for labels, block in operation.cases_specifier():
             if CASE_DEFAULT in labels:
                 default = block
@@ -143,9 +146,17 @@ def _native_export(
         branch = lower(default, depth) if default is not None else None
         for label, body in reversed(arms):
             parent = body.copy_empty_like()
-            parent.append(
-                IfElseOp((operation.target, label), body, branch), parent.qubits, parent.clbits
-            )
+            wires = tuple(parent.clbits[index] for index in positions)
+            if bit_target:
+                target = wires[0]
+            else:
+                target = next(
+                    (register for register in parent.cregs if tuple(register) == wires), None
+                )
+                if target is None:
+                    target = ClassicalRegister(name=operation.target.name, bits=list(wires))
+                    parent.add_register(target)
+            parent.append(IfElseOp((target, label), body, branch), parent.qubits, parent.clbits)
             branch = parent
         return branch
 
@@ -172,7 +183,7 @@ def _native_export(
                 and isinstance(operation, SwitchCaseOp)
                 and isinstance(operation.target, (ClassicalRegister, Clbit))
             ):
-                branch = lower_switch(operation, depth)
+                branch = lower_switch(instruction, depth)
                 if branch is not None:
                     result.compose(
                         branch, qubits=instruction.qubits, clbits=instruction.clbits, inplace=True

@@ -325,7 +325,11 @@ def _kernel(circuit, component, alg):
                 )
                 current = a
                 for key, value in b.items():
-                    current[key] = alg.add(current.get(key, {}), value)
+                    merged = alg.add(current.get(key, {}), value)
+                    if merged:
+                        current[key] = merged
+                    else:
+                        current.pop(key, None)
                 alg.admit(sum(len(v) for v in current.values()))
                 continue
             output, count = {}, 0

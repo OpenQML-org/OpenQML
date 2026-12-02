@@ -306,10 +306,12 @@ class QuantumChannelPlan:
 
         def boolean(value, default):
             value = np.full((batch, tokens), default, bool) if value is None else value
-            result = (
-                xp.as_tensor(value, device=ops.device, dtype=xp.bool)
-                if backend == "torch"
-                else xp.asarray(value, dtype=bool)
+            result = ops.kernel.asarray(
+                value,
+                xp=xp,
+                backend=backend,
+                device=ops.device,
+                dtype=xp.bool if backend == "torch" else bool,
             )
             if result.shape != (batch, tokens):
                 raise ValidationError("Sequence masks must have shape [B,T].")

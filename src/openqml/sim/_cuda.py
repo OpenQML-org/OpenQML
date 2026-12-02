@@ -169,7 +169,7 @@ class CUDABackend:
             free, _ = torch.cuda.mem_get_info(self.device)
         except (RuntimeError, AssertionError) as exc:
             raise ResourceError("CUDA memory admission is unavailable.") from exc
-        budget = min(options.max_memory_mb, free / (2 * 2**20))
+        budget = min(memory_budget(options.max_memory_mb), free / (2 * 2**20))
         if budget <= 0:
             raise ResourceError("No free CUDA working memory.")
         return replace(options, max_memory_mb=budget)
@@ -178,6 +178,7 @@ class CUDABackend:
         from .components import ComponentPlan
         from .pauli import PauliPlan
 
+        options = replace(options, max_memory_mb=memory_budget(options.max_memory_mb))
         key = (
             prototype,
             tuple(observables),

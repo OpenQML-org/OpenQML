@@ -87,26 +87,45 @@ class StagewiseOptimizer:
 
     def init(self, parameters):
         self.architecture.validate_parameters(parameters)
-        return {
-            group: self.optimizer.init({name: parameters[name] for name in names})
-            for group, names in self.groups.items()
-        }
+        try:
+            return {
+                group: self.optimizer.init({name: parameters[name] for name in names})
+                for group, names in self.groups.items()
+            }
+        except (TypeError, ValueError, KeyError):
+            # Fixed Optax masks/labels are defined against the entire tree.
+            # Keep one independent state per stage while retaining that layout.
+            state = self.optimizer.init(parameters)
+            return {"full_tree": dict.fromkeys(self.groups, state)}
 
     def update(self, gradients, state, parameters=None):
         import jax.numpy as jnp
 
         if parameters is None:
             raise ValidationError("Stagewise updates require the current parameters.")
+        full_tree = "full_tree" in state
+        if full_tree:
+            state = state["full_tree"]
         updates, next_state = {}, {}
         for group, names in self.groups.items():
             if group != "shared" and int(group.split("_")[1]) >= self.active_depth:
                 updates.update({name: jnp.zeros_like(gradients[name]) for name in names})
                 next_state[group] = state[group]
             else:
+                if full_tree:
+                    selected = frozenset(names)
+                    local_gradients = {
+                        name: gradient if name in selected else jnp.zeros_like(gradient)
+                        for name, gradient in gradients.items()
+                    }
+                    local_parameters = parameters
+                else:
+                    local_gradients = {name: gradients[name] for name in names}
+                    local_parameters = {name: parameters[name] for name in names}
                 local, next_state[group] = self.optimizer.update(
-                    {name: gradients[name] for name in names},
+                    local_gradients,
                     state[group],
-                    {name: parameters[name] for name in names},
+                    local_parameters,
                 )
-                updates.update(local)
-        return updates, next_state
+                updates.update((name, local[name]) for name in names)
+        return updates, {"full_tree": next_state} if full_tree else next_state

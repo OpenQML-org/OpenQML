@@ -6,8 +6,10 @@ from ..compute.kernel import _torch_compiling
 from ._array import Ops
 from ._temporal import _cg, hessian, project, temporal
 from ._temporal import solve as native_solve
+from ._torch_transforms import batch_solve, without_autocast
 
 
+@without_autocast
 def _implicit_backward(inputs, gradient, iterations, tolerance, *, compiled):
     diagonal, factors, mass, turnover, free, solution = inputs
     ops = Ops(diagonal)
@@ -39,6 +41,7 @@ def _implicit_backward(inputs, gradient, iterations, tolerance, *, compiled):
 
 class _TemporalSolve(torch.autograd.Function):
     @staticmethod
+    @without_autocast
     def forward(diagonal, factors, mass, turnover, free, rhs, iterations, tolerance):
         return _cg(
             diagonal, factors, mass, turnover, free, rhs, iterations, tolerance, Ops(diagonal)
@@ -59,6 +62,11 @@ class _TemporalSolve(torch.autograd.Function):
 
 class _ForwardTemporal(_TemporalSolve):
     @staticmethod
+    def vmap(info, in_dims, *args):
+        return batch_solve(_ForwardTemporal, info, in_dims, *args)
+
+    @staticmethod
+    @without_autocast
     def jvp(ctx, d_diagonal, d_factors, d_mass, d_turnover, _free, d_rhs, _iterations, _tolerance):
         diagonal, factors, mass, turnover, free, solution = ctx.saved_tensors
         ops = Ops(diagonal)
@@ -94,6 +102,7 @@ class _ForwardTemporal(_TemporalSolve):
 
 class _CompiledTemporal(torch.autograd.Function):
     @staticmethod
+    @without_autocast
     def forward(ctx, diagonal, factors, mass, turnover, free, rhs, iterations, tolerance):
         output = _cg(
             diagonal,

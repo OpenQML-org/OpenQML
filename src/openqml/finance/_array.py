@@ -53,10 +53,16 @@ class Ops(RealOps):
             if like.dtype != dtype:
                 like = like.astype(dtype)
         else:
-            if like.dtype.kind not in "fiu":
+            arrays = [
+                np.asarray(value) for value in values if isinstance(value, (np.ndarray, np.generic))
+            ]
+            dtypes = [value.dtype for value in arrays if value.dtype.kind == "f"]
+            if like.dtype.kind not in "fiu" or any(v.dtype.kind not in "fiu" for v in arrays):
                 raise ValidationError("Financial arrays must contain real numeric values.")
-            if like.dtype.kind in "iu":
-                like = like.astype(float)
+            if dtypes:
+                like = like.astype(np.result_type(*dtypes), copy=False)
+            elif like.dtype.kind in "iu":
+                like = like.astype(float, copy=False)
         super().__init__(floating_array(like))
 
     def sum(self, value, axis=-1, keepdims=False):
@@ -144,7 +150,9 @@ class Ops(RealOps):
                     raise ValidationError(
                         "Financial arrays must contain real numeric values."
                     ) from exc
-            if getattr(dtype, "kind", None) in {"b", "c", "O", "U", "S", "V"}:
+            if getattr(dtype, "kind", None) in {"b", "c", "O", "U", "S", "V"} and not (
+                self.name == "jax" and str(dtype) == "bfloat16"
+            ):
                 raise ValidationError("Financial arrays must contain real numeric values.")
         result = self.array(value)
         return (

@@ -1,6 +1,7 @@
 """Bound serialized IR work before constructing expressions, matrices or operations."""
 
 import json
+import math
 
 from ..errors import ValidationError
 
@@ -30,7 +31,19 @@ def load_json(text, max_bytes, *, label="IR"):
                 raise ValidationError(f"{label} JSON integer literal exceeds its digit budget.")
             return int(value)
 
-        return json.loads(text, object_pairs_hook=unique_object, parse_int=bounded_integer)
+        def finite_float(text):
+            number = float(text)
+            if not math.isfinite(number):
+                raise ValidationError(f"{label} JSON numbers must be finite.")
+            return number
+
+        return json.loads(
+            text,
+            object_pairs_hook=unique_object,
+            parse_int=bounded_integer,
+            parse_float=finite_float,
+            parse_constant=finite_float,
+        )
     except ValidationError:
         raise
     except (ValueError, RecursionError) as exc:

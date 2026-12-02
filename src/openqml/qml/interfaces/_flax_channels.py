@@ -6,6 +6,7 @@ import jax.numpy as jnp
 from ...errors import ValidationError
 from ...ir.parameters import real
 from ..channels import QuantumChannelPlan
+from ._jax_hybrid import _dtype
 
 
 class ChannelLayer(nn.Module):
@@ -15,12 +16,9 @@ class ChannelLayer(nn.Module):
 
     @nn.compact
     def __call__(self, rho, controls):
-        if (
-            not isinstance(self.plan, QuantumChannelPlan)
-            or real(self.init_scale) < 0
-            or jnp.dtype(self.dtype) not in {jnp.dtype("float32"), jnp.dtype("float64")}
-        ):
-            raise ValidationError("Channels require a plan, float32/64 and nonnegative init_scale.")
+        _dtype(self.dtype)
+        if not isinstance(self.plan, QuantumChannelPlan) or real(self.init_scale) < 0:
+            raise ValidationError("Channels require a plan and nonnegative init_scale.")
         weights = self.param(
             "weights",
             nn.initializers.normal(self.init_scale),

@@ -1,6 +1,9 @@
 """Microbatched hybrid optimization, DDP sample weighting and resumable state."""
 
 import contextlib
+import pickle
+from collections.abc import Mapping
+from copy import deepcopy
 
 import torch
 
@@ -84,7 +87,8 @@ class HybridTrainer:
         self.scaler = None
         if amp_dtype == torch.float16:
             scaler = getattr(torch.amp, "GradScaler", None)
-            self.scaler = scaler("cuda") if scaler is not None else torch.cuda.amp.GradScaler()
+            with torch.cuda.device(self.device):
+                self.scaler = scaler("cuda") if scaler is not None else torch.cuda.amp.GradScaler()
         self.distributed = isinstance(model, torch.nn.parallel.DistributedDataParallel)
         self.group = model.process_group if self.distributed else None
         self.world_size = torch.distributed.get_world_size(self.group) if self.distributed else 1
@@ -160,9 +164,9 @@ class HybridTrainer:
                     factor = torch.clamp(self.max_grad_norm / torch.where(norm > 0, norm, 1), max=1)
                     groups = {}
                     for gradient in gradients:
-                        groups.setdefault(gradient.dtype, []).append(gradient)
+                        groups.setdefault((gradient.device, gradient.dtype), []).append(gradient)
                     for group in groups.values():
-                        torch._foreach_mul_(group, factor.to(dtype=group[0].real.dtype))
+                        torch._foreach_mul_(group, factor.to(group[0].device, group[0].real.dtype))
             finite = torch.isfinite(total_loss) & torch.isfinite(norm)
             accepted = finite.to(torch.int32)
             if self.distributed:
@@ -175,11 +179,15 @@ class HybridTrainer:
                 if self.scaler is None:
                     self.optimizer.step()
                 else:
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
-                if self.scheduler is not None:
-                    self.scheduler.step()
-                self.updates += 1
+                    with torch.cuda.device(self.device):
+                        previous_scale = self.scaler.get_scale()
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
+                        skipped = self.scaler.get_scale() < previous_scale
+                if not skipped:
+                    if self.scheduler is not None:
+                        self.scheduler.step()
+                    self.updates += 1
             elif self.scaler is not None:
                 self.scaler.update(new_scale=self.scaler.get_scale() * 0.5)
             return {
@@ -214,22 +222,55 @@ class HybridTrainer:
         }
 
     def load_state_dict(self, state, *, restore_rng=True):
-        if state.get("schema") != "openqml.hybrid_trainer" or state.get("version") != 1:
+        if (
+            not isinstance(state, Mapping)
+            or state.get("schema") != "openqml.hybrid_trainer"
+            or state.get("version") != 1
+            or not {"model", "optimizer", "scaler", "scheduler", "updates", "attempts"}
+            <= state.keys()
+        ):
             raise ValidationError("Unsupported hybrid training checkpoint.")
+        updates = integer(state["updates"], "updates")
+        attempts = integer(state["attempts"], "attempts")
+        if updates > attempts or type(restore_rng) is not bool:
+            raise ValidationError(
+                "Checkpoint updates cannot exceed attempts, and restore_rng must be boolean."
+            )
         if (state["scaler"] is None) != (self.scaler is None) or (
             (state["scheduler"] is None) != (self.scheduler is None)
         ):
             raise ValidationError("Checkpoint scaler/scheduler configuration differs.")
-        validate = getattr(self.optimizer, "validate_state_dict", None)
-        if callable(validate):
-            validate(state["optimizer"])
         rng = state
-        if restore_rng and "rng_by_rank" in state:
-            if self.distributed and len(state["rng_by_rank"]) != self.world_size:
-                raise ValidationError(
-                    "Checkpoint DDP world size differs; set restore_rng=False for a new topology."
-                )
-            rng = state["rng_by_rank"][self.rank]
+        try:
+            validate = getattr(self.optimizer, "validate_state_dict", None)
+            if callable(validate):
+                validate(state["optimizer"])
+            if restore_rng and "rng_by_rank" in state:
+                if self.distributed and len(state["rng_by_rank"]) != self.world_size:
+                    raise ValidationError(
+                        "Checkpoint DDP world size differs. "
+                        "Set restore_rng=False for a new topology."
+                    )
+                rng = state["rng_by_rank"][self.rank]
+            if restore_rng:
+                torch.Generator(device="cpu").set_state(rng["torch_rng"].cpu())
+                if rng["cuda_rng"] is not None and self.device.type == "cuda":
+                    torch.Generator(device=self.device).set_state(rng["cuda_rng"].cpu())
+        except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            raise ValidationError("Invalid checkpoint optimizer or random state.") from exc
+        previous = deepcopy(self.state_dict())
+        previous_rng = previous if restore_rng else None
+        try:
+            self._install_state(state, rng if restore_rng else None)
+        except BaseException as exc:
+            self._install_state(previous, previous_rng)
+            if isinstance(exc, (AttributeError, KeyError, RuntimeError, TypeError, ValueError)):
+                raise ValidationError("Invalid checkpoint model or optimizer state.") from exc
+            raise
+        self.updates, self.attempts = updates, attempts
+        return self
+
+    def _install_state(self, state, rng):
         model = self.model.module if self.distributed else self.model
         model.load_state_dict(state["model"])
         self.optimizer.load_state_dict(state["optimizer"])
@@ -237,12 +278,10 @@ class HybridTrainer:
             self.scheduler.load_state_dict(state["scheduler"])
         if self.scaler is not None:
             self.scaler.load_state_dict(state["scaler"])
-        self.updates, self.attempts = state["updates"], state["attempts"]
-        if restore_rng:
+        if rng is not None:
             torch.random.set_rng_state(rng["torch_rng"].cpu())
             if rng["cuda_rng"] is not None and self.device.type == "cuda":
                 torch.cuda.set_rng_state(rng["cuda_rng"].cpu(), self.device)
-        return self
 
     def _checkpoint_state(self):
         state = self.state_dict()
@@ -261,6 +300,15 @@ class HybridTrainer:
         return _atomic_save(state, path)
 
     def load(self, path, *, restore_rng=True):
-        return self.load_state_dict(
-            torch.load(path, map_location=self.device, weights_only=True), restore_rng=restore_rng
-        )
+        try:
+            state = torch.load(path, map_location=self.device, weights_only=True)
+        except (
+            pickle.UnpicklingError,
+            EOFError,
+            IndexError,
+            RuntimeError,
+            ValueError,
+            OSError,
+        ) as exc:
+            raise ValidationError("Cannot read the hybrid training checkpoint.") from exc
+        return self.load_state_dict(state, restore_rng=restore_rng)

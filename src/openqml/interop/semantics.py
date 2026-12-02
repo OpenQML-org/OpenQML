@@ -10,12 +10,13 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from itertools import zip_longest
 
 from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES as _CLIFFORD
 from ..ir._clifford import PackedPaulis
 from ..ir.compiler import _check_circuit_limits
-from ..ir.core import integer
+from ..ir.core import UNITARY_GATES, Circuit, integer
 from .verification import _expression_work
 
 _PHASE = frozenset("id x y z s sdg t tdg p rz cx cz cp swap rzz barrier".split())
@@ -400,6 +401,54 @@ def _word(circuit, max_terms, max_work):
     return (tuple(result), _frozen_angle(phase)), work
 
 
+def _instrument_word(source, target, max_terms, max_work):
+    """Compare aligned unitary segments around identical effects."""
+
+    def stages(circuit):
+        unitary = []
+        for op in circuit.operations:
+            if (op.name in UNITARY_GATES and op.condition is None) or op.name == "barrier":
+                unitary.append(op)
+            else:
+                yield tuple(unitary), op
+                unitary = []
+        yield tuple(unitary), None
+
+    def matches(left, right):
+        if left == right:
+            return True
+        if left is None or right is None or {left.name, right.name} != {"kraus", "reset"}:
+            return False
+        reset, kraus = (left, right) if left.name == "reset" else (right, left)
+        return reset.qubits == kraus.qubits and kraus.kraus == (
+            ((1, 0), (0, 0)),
+            ((0, 1), (0, 0)),
+        )
+
+    work, normal = 0, []
+    for a, b in zip_longest(stages(source), stages(target)):
+        if a is None or b is None or not matches(a[1], b[1]):
+            return None, work
+        left_ops, effect = a
+        right_ops = b[0]
+        work += 1 + len(left_ops) + len(right_ops)
+        if work > max_work:
+            raise ResourceError("Compositional instrument proof exceeds max_work.")
+        if left_ops != right_ops:
+            left, charge = _word(Circuit(source.num_qubits, left_ops), max_terms, max_work - work)
+            work += charge
+            right, charge = _word(Circuit(target.num_qubits, right_ops), max_terms, max_work - work)
+            work += charge
+            # A segment's scalar phase cancels in the density operation.
+            if left is None or right is None or left[0] != right[0]:
+                return None, work
+            segment = left[0]
+        else:
+            segment = left_ops
+        normal.append((segment, effect))
+    return tuple(normal), work
+
+
 def prove_equivalence(
     source,
     target,
@@ -475,12 +524,17 @@ def prove_equivalence(
     elif source.has_effects or target.has_effects:
         from ..sim._instrument import instrument_form
 
-        normal, cost = instrument_form(
-            source, target, max_terms, max_work - work, max_component_qubits
-        )
+        normal, cost = _instrument_word(source, target, max_terms, max_work - work)
         work += cost
         if normal is not None:
-            method = "factored_density_kernel"
+            method = "compositional_instrument"
+        else:
+            normal, cost = instrument_form(
+                source, target, max_terms, max_work - work, max_component_qubits
+            )
+            work += cost
+            if normal is not None:
+                method = "factored_density_kernel"
     elif not source.has_effects and not target.has_effects:
         methods = [("phase_polynomial", _phase_form), ("algebraic_word", _word)]
         for name, builder in methods:
@@ -595,6 +649,7 @@ def semantic_coverage():
             "phase_polynomial",
             "algebraic_word",
             "projective_clifford_conjugation",
+            "compositional_instrument",
             "factored_density_kernel",
             "factored_operator_kernel",
             "factored_projective_kernel",

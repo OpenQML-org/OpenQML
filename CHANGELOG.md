@@ -1,5 +1,19 @@
 # Changes
 
+## 0.44.1
+
+- Preserve submitted results across expired QPU quotes. Refresh unsent chunks,
+  recover recorded jobs within the retry policy, and account for local hybrid
+  execution in the same spending ledger.
+- Correct gradients through fixed classical loops and funded allocation
+  boundaries. Keep Torch and JAX transforms native and validate tensor precision
+  before dispatch. Restore model and optimizer checkpoints atomically.
+- Batch classical-shadow acquisitions, stabilize measurement covariance and
+  price coherent payoff tables on MPS or noisy density simulation.
+- Preserve typed classical storage and switch selectors during conversion.
+  Share repeated control blocks in the IR and certify aligned quantum
+  instruments by comparing their gate segments.
+
 ## 0.44.0
 
 - Apply constant one- and two-wire gates to wide CPU statevectors with a

@@ -74,6 +74,8 @@ class BornCircuitPlan:
 def born_probabilities(moments, *, backend="numpy", like=None, depolarization=0.001):
     ops = _TensorOps(backend, moments if like is None else like)
     moments = _real_tensor(moments, ops)
+    if not moments.ndim:
+        raise ValidationError("Born moments require a final readout axis.")
     classes = moments.shape[-1] + 1
     if classes < 2 or classes & (classes - 1):
         raise ValidationError("Born moments require a complete nonidentity Z basis.")
@@ -90,7 +92,7 @@ def born_probabilities(moments, *, backend="numpy", like=None, depolarization=0.
     stride = 1
     while stride < classes:
         original = value.shape
-        paired = value.reshape(value.shape[:-1] + (-1, 2, stride))
+        paired = value.reshape(value.shape[:-1] + (classes // (2 * stride), 2, stride))
         a, b = paired[..., 0, :], paired[..., 1, :]
         value = (
             xp.stack((a + b, a - b), dim=-2)
@@ -107,20 +109,30 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
     xp = ops.xp
     if not p.ndim or p.shape[-1] == 0:
         raise ValidationError("Born NLL requires a nonempty class axis.")
-    y = xp.as_tensor(targets, device=p.device) if backend == "torch" else xp.asarray(targets)
+    y = ops.kernel.asarray(targets, xp=xp, backend=backend, device=ops.device)
     if y.shape != p.shape[:-1] or "int" not in str(y.dtype) or "uint" in str(y.dtype):
         raise ValidationError("Targets must be signed integers with the probability batch shape.")
     valid = (
         xp.ones_like(y, dtype=xp.bool if backend == "torch" else bool)
         if mask is None
         else (
-            xp.as_tensor(mask, device=p.device, dtype=xp.bool)
-            if backend == "torch"
-            else xp.asarray(mask, dtype=bool)
+            ops.kernel.asarray(
+                mask,
+                xp=xp,
+                backend=backend,
+                device=ops.device,
+                dtype=xp.bool if backend == "torch" else bool,
+            )
         )
     )
     if valid.shape != y.shape or reduction not in {"none", "sum", "mean"}:
         raise ValidationError("Invalid NLL mask or reduction.")
+    p = _checked(
+        p,
+        ~valid[..., None] | (xp.isfinite(p) & (p >= 0) & (p <= 1 + 8 * xp.finfo(p.dtype).eps)),
+        ops,
+        "Active Born probabilities must be in [0,1].",
+    )
     in_range = ~valid | ((y >= 0) & (y < p.shape[-1]))
     marker = _checked(
         ops.array(0, real_value=True), in_range, ops, "Active target outside vocabulary."
@@ -150,7 +162,7 @@ def shifted_tokens(
     classes = integer(classes, "classes", 2)
     ops = _TensorOps(backend, like)
     xp = ops.xp
-    ids = xp.as_tensor(tokens, device=ops.device) if backend == "torch" else xp.asarray(tokens)
+    ids = ops.kernel.asarray(tokens, xp=xp, backend=backend, device=ops.device)
     if (
         ids.ndim != 2
         or "int" not in str(ids.dtype)
@@ -163,10 +175,12 @@ def shifted_tokens(
 
     def boolean(value, default):
         value = np.full(ids.shape, default) if value is None else value
-        result = (
-            xp.as_tensor(value, device=ops.device, dtype=xp.bool)
-            if backend == "torch"
-            else xp.asarray(value, dtype=bool)
+        result = ops.kernel.asarray(
+            value,
+            xp=xp,
+            backend=backend,
+            device=ops.device,
+            dtype=xp.bool if backend == "torch" else bool,
         )
         if result.shape != ids.shape:
             raise ValidationError("Token masks must match IDs[B,T].")
@@ -193,7 +207,7 @@ def shifted_tokens(
         if backend == "torch"
         else xp.concatenate((bos, features[:, :-1]), axis=1)
     )
-    return xp.where((valid & ~reset)[..., None], shifted, 0)
+    return xp.where((valid & ~reset)[..., None], shifted, 0) + checked[..., None] * 0
 
 
 @dataclass(frozen=True)

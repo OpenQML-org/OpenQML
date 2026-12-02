@@ -36,6 +36,37 @@ from ._torch_network import HybridNetwork as HybridNetwork
 from ._torch_network import NetworkTrainer as NetworkTrainer
 from ._torch_training import HybridTrainer as HybridTrainer
 
+__all__ = (
+    "ChannelLayer",
+    "HybridNetwork",
+    "HybridTrainer",
+    "HyperQuantumAdapter",
+    "IQPQuantumLayer",
+    "LindbladLayer",
+    "NativePennyLaneLayer",
+    "NetworkTrainer",
+    "QuantumAdapter",
+    "QuantumConv2d",
+    "QuantumDeepNetwork",
+    "QuantumLayer",
+)
+
+
+@torch._dynamo.disable
+def _external_forward(layer, inputs, weights):
+    if layer.gradient_method == "batched-shift" and (
+        (torch.is_grad_enabled() and (inputs.requires_grad or weights.requires_grad))
+        or torch._C._are_functorch_transforms_active()
+        or any(
+            torch.autograd.forward_ad.unpack_dual(value).tangent is not None
+            for value in (inputs, weights)
+        )
+    ):
+        from ._torch_stencil import BatchedShiftFunction
+
+        return BatchedShiftFunction.apply(inputs, weights, layer)[0]
+    return _ExternalQuantumFunction.apply(inputs, weights, layer)
+
 
 class QuantumLayer(LayerSpecMixin, nn.Module):
     """Trainable (..., n_inputs) -> (..., n_observables) circuit.
@@ -199,8 +230,9 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         from ...sim.pauli_transfer import PauliTransferPlan
 
         if isinstance(self.execution_plan, PauliTransferPlan):
-            if device is not None:
-                like = like.new_empty((), device=device)
+            dtype = torch.float32 if like.dtype in (torch.float16, torch.bfloat16) else like.dtype
+            if device is not None or dtype != like.dtype:
+                like = like.new_empty((), device=device, dtype=dtype)
             self.execution_plan.prepare_torch(like)
 
     def _apply(self, fn, recurse=True):
@@ -323,25 +355,7 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
                 .to(output_dtype)
             )
         if self.execution_backend != "torch":
-            if self.gradient_method == "batched-shift" and (
-                (
-                    torch.is_grad_enabled()
-                    and (inputs.requires_grad or computation_weights.requires_grad)
-                )
-                or torch._C._are_functorch_transforms_active()
-                or any(
-                    torch.autograd.forward_ad.unpack_dual(v).tangent is not None
-                    for v in (inputs, computation_weights)
-                )
-            ):
-                from ._torch_stencil import BatchedShiftFunction
-
-                return BatchedShiftFunction.apply(inputs, computation_weights, self)[0].to(
-                    output_dtype
-                )
-            return _ExternalQuantumFunction.apply(inputs, computation_weights, self).to(
-                output_dtype
-            )
+            return _external_forward(self, inputs, computation_weights).to(output_dtype)
         bindings = {
             name: inputs[..., i]
             for i, name in enumerate(self.input_parameters)
@@ -413,7 +427,9 @@ class QuantumAdapter(nn.Module):
         nn.init.zeros_(self.projection.bias)
 
     def forward(self, inputs):
-        return inputs + self.projection(self.quantum(torch.tanh(self.encoder(inputs))))
+        encoded = self.encoder(inputs.to(dtype=self.encoder.weight.dtype))
+        quantum = self.quantum(torch.tanh(encoded))
+        return inputs + self.projection(quantum.to(dtype=self.projection.weight.dtype))
 
 
 class QuantumConv2d(nn.Module):
@@ -474,13 +490,13 @@ class QuantumConv2d(nn.Module):
             inputs, self.kernel_size, padding=self.padding, stride=self.stride
         ).transpose(1, 2)
         flat = patches.reshape(-1, self.in_channels * self.kernel_size**2)
-        encoded = torch.tanh(self.encoder(flat))
+        encoded = torch.tanh(self.encoder(flat.to(dtype=self.encoder.weight.dtype)))
         chunks = [
             self.quantum(encoded[start : start + self.patch_chunk_size])
             for start in range(0, encoded.shape[0], self.patch_chunk_size)
         ]
         quantum = torch.cat(chunks, dim=0) if chunks else self.quantum(encoded)
-        projected = self.projection(quantum).reshape(
+        projected = self.projection(quantum.to(dtype=self.projection.weight.dtype)).reshape(
             inputs.shape[0], height * width, self.out_channels
         )
         return projected.transpose(1, 2).reshape(inputs.shape[0], self.out_channels, height, width)

@@ -62,6 +62,24 @@ def test_shared_expression_expansion_is_admitted_before_interchange_serializatio
         oq.Expression.from_dict(payload)
 
 
+def test_shared_control_blocks_keep_their_sharing_through_binding_and_composition():
+    angle = oq.Parameter("angle")
+    expected = oq.ClassicalCondition((0,), 0)
+    circuit = oq.Circuit(1).rx(angle, 0)
+    for _ in range(20):
+        circuit = oq.Circuit(1).if_else(expected, circuit, circuit)
+    assert circuit.parameters == ("angle",)
+    bound = circuit.bind({"angle": 0.5})
+    mapped = oq.Circuit(2).compose(bound, qubits=(1,), clbits=(3,))
+    assert hash(mapped) == hash(oq.Circuit(2).compose(bound, qubits=(1,), clbits=(3,)))
+    for _ in range(20):
+        high, low = mapped.operations[0].blocks
+        assert high is low
+        mapped = high
+    with pytest.raises(oq.ConversionError, match="DECOMPOSITION_LIMIT"):
+        bound.to_dict(max_operations=100)
+
+
 def test_qasm_negative_power_base_keeps_its_parentheses():
     value = (-2) ** oq.Parameter("beta")
     text = oq.convert(oq.Circuit(1).ry(value, 0), target="openqasm3").value

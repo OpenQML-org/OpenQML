@@ -78,9 +78,9 @@ def _dual(rho):
     probability = get_compute_kernel().matmul(frame, coordinates)
     if np.min(probability) <= 0:
         raise ValidationError("Dual-frame reference state must have positive POVM probabilities.")
-    weighted = frame / probability[:, None]
-    gram = get_compute_kernel().matmul(frame.T, weighted)
-    dual = get_compute_kernel().solve(gram, weighted.T).T
+    weight = 1 / np.sqrt(probability[:, None])
+    q, r = np.linalg.qr(weight * frame, mode="reduced")
+    dual = np.linalg.solve(r, (weight * q).T).T
     # Identity has an exact constant estimator, and retains this simpler column.
     dual[:, 0] = 1
     residual = float(np.max(np.abs(get_compute_kernel().matmul(frame.T, dual) - np.eye(4**width))))
@@ -102,29 +102,37 @@ def _collect(circuit, shots, stream, backend, options, max_settings, max_work):
     if len(settings) > max_settings:
         raise ResourceError("Shadow acquisition exceeds max_settings.")
     outcomes = np.zeros_like(bases)
-    streams = sample_stream.spawn(len(settings))
+    sizes = np.bincount(labels)
+    rows_by_setting = np.split(np.argsort(labels, kind="stable"), np.cumsum(sizes)[:-1])
+    groups = {}
+    for setting, rows in zip(settings, rows_by_setting, strict=True):
+        groups.setdefault(len(rows), []).append((setting, rows))
     offset = circuit.num_clbits
-    for index, (setting, local_stream) in enumerate(zip(settings, streams, strict=True)):
-        rows = np.flatnonzero(labels == index)
-        rotated = _rotate(circuit, "".join("XYZ"[axis] for axis in setting))
-        result = execute_batch(
-            [rotated],
-            backend=backend,
-            shots=len(rows),
-            seed=int(local_stream.generate_state(1)[0]),
-            max_qubits=options.max_qubits,
-            max_memory_mb=options.max_memory_mb,
-            max_branches=options.max_branches,
-            classical_bits=tuple(range(offset, offset + width)),
-        )[0]
-        if sum(result.counts.values()) != len(rows):
-            raise BackendError("Shadow counts do not match the requested allocation.")
-        cursor = 0
-        for bits, count in result.counts.items():
-            if len(bits) != width or set(bits) - {"0", "1"} or type(count) is not int or count < 0:
-                raise BackendError("Invalid canonical shadow counts.")
-            outcomes[rows[cursor : cursor + count]] = np.asarray(tuple(bits), dtype=np.int8)
-            cursor += count
+    marginal = tuple(range(offset, offset + width))
+    batch_size = max(1, int(memory_budget(options.max_memory_mb) * 2**20) // (768 * width))
+    for shots_per_setting, items in groups.items():
+        for start in range(0, len(items), batch_size):
+            batch = items[start : start + batch_size]
+            results = execute_batch(
+                [
+                    _rotate(circuit, "".join("XYZ"[axis] for axis in setting))
+                    for setting, _ in batch
+                ],
+                backend=backend,
+                shots=shots_per_setting,
+                seed=int(sample_stream.spawn(1)[0].generate_state(1)[0]),
+                max_qubits=options.max_qubits,
+                max_memory_mb=options.max_memory_mb,
+                max_branches=options.max_branches,
+                classical_bits=marginal,
+            )
+            for (_, rows), result in zip(batch, results, strict=True):
+                if sum(result.counts.values()) != len(rows):
+                    raise BackendError("Shadow counts do not match the requested allocation.")
+                cursor = 0
+                for bits, count in result.counts.items():
+                    outcomes[rows[cursor : cursor + count]] = np.asarray(tuple(bits), dtype=np.int8)
+                    cursor += count
     return bases, outcomes
 
 
@@ -224,7 +232,7 @@ def shadow_estimate(
     regularization=0.05,
     backend="numpy",
     seed=None,
-    max_settings=512,
+    max_settings=1024,
     max_work=5_000_000,
     max_qubits=None,
     max_memory_mb=256,

@@ -491,13 +491,27 @@ class CardinalityQAOAPlan:
             raise ValidationError("QAOA weight width differs from the circuit.")
         if not self.spec.weight_parameters:
             return ops.sum(w) * 0
-        bindings = {name: w[..., i] for i, name in enumerate(self.spec.weight_parameters)}
         options.setdefault("max_memory_mb", self.problem.max_memory_mb)
+        selected = ops.name if backend is None else backend
+        if not (isinstance(selected, str) and selected in {"numpy", "torch", "jax"}):
+            from ..sim.batch import expectations_batch
+
+            if math.prod(w.shape) * 8 > memory_budget(options["max_memory_mb"]) * 2**20:
+                raise ResourceError("QAOA bindings exceed the working-memory budget.")
+            values = _fixed(w)
+            rows = (
+                dict(zip(self.spec.weight_parameters, row, strict=True))
+                for row in values.reshape(-1, values.shape[-1])
+            )
+            return expectations_batch(
+                self.spec.circuit, self.spec.observables, rows, backend=selected, **options
+            ).reshape(values.shape[:-1])
+        bindings = {name: w[..., i] for i, name in enumerate(self.spec.weight_parameters)}
         return expectations(
             self.spec.circuit,
             self.spec.observables,
             bindings,
-            backend=ops.name if backend is None else backend,
+            backend=selected,
             **options,
         )[..., 0]
 

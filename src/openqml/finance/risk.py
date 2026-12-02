@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from ..errors import ValidationError, _require_instance
+from ..errors import NumericalError, ValidationError, _require_instance
 from ..ir.parameters import real
 from ._array import Ops, admission, rows
 
@@ -39,8 +39,23 @@ def factor_risk(
     p = ops.broadcast(p, shape + (x.shape[-2],))
     mean = ops.sum(p[..., :, None] * x, axis=-2)
     centered = x - mean[..., None, :]
-    variance = ops.sum(p[..., :, None] * centered * centered, axis=-2)
-    return FactorRisk(mean, centered, (1 - shrinkage) * p, shrinkage * variance + floor)
+    centered = ops.check(
+        centered, ops.xp.isfinite(centered), "Risk factors exceed finite precision."
+    )
+    diagonal = ops.xp.zeros_like(mean) + floor
+    if shrinkage:
+        scale = ops.stop(ops.max(ops.xp.abs(centered), axis=-2))
+        safe = ops.xp.where(scale > 0, scale, 1)
+        scaled = centered / safe[..., None, :]
+        variance = shrinkage * ops.sum(p[..., :, None] * scaled * scaled, axis=-2)
+        diagonal = (variance * scale) * scale + floor
+    diagonal = ops.check(
+        diagonal,
+        ops.xp.isfinite(diagonal),
+        "Risk variance exceeds finite precision.",
+        error=NumericalError,
+    )
+    return FactorRisk(mean, centered, (1 - shrinkage) * p, diagonal)
 
 
 def prepare_risk(risk, ops, shape):

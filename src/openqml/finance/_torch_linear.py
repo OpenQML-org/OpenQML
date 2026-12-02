@@ -5,10 +5,12 @@ import torch
 from ..compute.kernel import _torch_compiling
 from ._array import Ops
 from ._linear import _solve, linear_solve
+from ._torch_transforms import batch_solve, without_autocast
 
 
 class _ImplicitFactorSolve(torch.autograd.Function):
     @staticmethod
+    @without_autocast
     def forward(diagonal, factors, mass, rhs, iterations, tolerance):
         return _solve(diagonal, factors, mass, rhs, iterations, tolerance, Ops(diagonal))
 
@@ -19,6 +21,7 @@ class _ImplicitFactorSolve(torch.autograd.Function):
         ctx.save_for_forward(diagonal, factors, mass, output)
 
     @staticmethod
+    @without_autocast
     def backward(ctx, gradient):
         diagonal, factors, mass, solution = ctx.saved_tensors
         ops = Ops(diagonal)
@@ -38,6 +41,11 @@ class _ImplicitFactorSolve(torch.autograd.Function):
 
 class _ForwardFactorSolve(_ImplicitFactorSolve):
     @staticmethod
+    def vmap(info, in_dims, *args):
+        return batch_solve(_ForwardFactorSolve, info, in_dims, *args)
+
+    @staticmethod
+    @without_autocast
     def jvp(ctx, d_diagonal, d_factors, d_mass, d_rhs, _iterations, _tolerance):
         diagonal, factors, mass, solution = ctx.saved_tensors
         d_diagonal = torch.zeros_like(diagonal) if d_diagonal is None else d_diagonal
@@ -66,6 +74,7 @@ class _ForwardFactorSolve(_ImplicitFactorSolve):
 
 class _CompiledFactorSolve(torch.autograd.Function):
     @staticmethod
+    @without_autocast
     def forward(ctx, diagonal, factors, mass, rhs, iterations, tolerance):
         output = _solve(diagonal, factors, mass, rhs, iterations, tolerance, Ops(diagonal))
         ctx.iterations, ctx.tolerance = iterations, tolerance

@@ -74,7 +74,9 @@ def _solve_metric(
     search = condition(residual) if condition is not None else dict(residual)
     squared = dot(residual, search)
     residual_norm = ops.xp.sqrt(dot(residual, residual))
-    threshold = ops.xp.maximum(tolerance * residual_norm, tolerance / scale)
+    first = next(iter(gradient.values()))
+    eps = 2.0 ** (-52 if "64" in str(first.dtype) else -23)
+    threshold = max(tolerance, 16 * eps) * residual_norm
     active = residual_norm > threshold
     iterations = ops.array(0, real_value=True)
     breakdown = False

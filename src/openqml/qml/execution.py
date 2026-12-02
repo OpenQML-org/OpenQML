@@ -1,5 +1,8 @@
 """Whole-network resource choices with shared cost and latency constraints."""
 
+import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 
 from ..errors import ResourceError, ValidationError
@@ -7,6 +10,30 @@ from ..ir.core import integer
 from ..runtime.backends import ExecutionOptions, get_backend
 from ..runtime.costs import ExecutionCost, TrainingWorkload, check_cost, select_cost
 from ..runtime.scheduler import CostAwareBackend
+
+_RESERVED_NETWORK = ContextVar("openqml_reserved_network", default=None)
+
+
+@contextmanager
+def _reserved_network(model):
+    token = _RESERVED_NETWORK.set(model)
+    try:
+        yield
+    finally:
+        _RESERVED_NETWORK.reset(token)
+
+
+def _inference_workload(scheduler, metadata):
+    return replace(
+        scheduler.workload,
+        batch_size=math.prod(metadata["shape"][:-1]),
+        steps=1,
+        execution_batches=None,
+        microbatch_size=None,
+        gradient_evaluations=0,
+        native_gradient_evaluations=0,
+        joint_primal_gradient=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -80,7 +107,13 @@ def schedule_network(
     for index in indices:
         cell = architecture.cells[index]
         spec = cell.to_spec()
-        shift = TrainingWorkload.parameter_shift(spec.circuit, spec.observables)
+        gradients = (
+            0
+            if workload.native_gradient_evaluations == 0 and workload.gradient_evaluations == 0
+            else TrainingWorkload.parameter_shift(
+                spec.circuit, spec.observables
+            ).gradient_evaluations
+        )
         batches = None
         if metadata is not None:
             architecture.operator_specs[index].implementation.validate_metadata(
@@ -102,7 +135,7 @@ def schedule_network(
             workload,
             batch_size=workload.batch_size if batches is None else sum(batches) or None,
             execution_batches=batches,
-            gradient_evaluations=shift.gradient_evaluations,
+            gradient_evaluations=gradients,
             native_gradient_evaluations=(1 + int(architecture.rematerialize))
             if workload.native_gradient_evaluations is None
             else workload.native_gradient_evaluations,

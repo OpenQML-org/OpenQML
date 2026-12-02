@@ -148,7 +148,7 @@ class MultiPeriodPlan:
         )
         seed = None if warm_start is None else ops.stop(ops.broadcast(ops.real(warm_start), shape))
         approximate = self._identify(*constants, ops, seed)
-        threshold = xp.minimum(ops.array(max(1e-8, 16 * eps)), caps * 0.25)
+        threshold = xp.minimum(16 * eps * xp.minimum(caps, budget[..., None]), caps * 0.25)
         upper = (approximate > threshold) & (caps - approximate <= threshold)
         free = (approximate > threshold) & (caps - approximate > threshold)
         free = ops.stop(free.to(mean.dtype) if ops.name == "torch" else free.astype(mean.dtype))

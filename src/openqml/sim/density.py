@@ -72,6 +72,13 @@ def _conjugate(rho, matrix, qubits, n, ops):
     return _apply_matrix(left, ops.conj(matrix), tuple(q + n for q in qubits), 2 * n, ops)
 
 
+def _damping_coherence(p, xp):
+    # Use zero for the singular coherence slope at complete damping.
+    remaining = 1 - p
+    positive = remaining > 0
+    return xp.where(positive, xp.sqrt(xp.where(positive, remaining, 1)), 0)
+
+
 def _apply_channel(rho, op, bindings, n, ops):
     from .dense import _apply_matrix, _gate_matrix
 
@@ -85,7 +92,7 @@ def _apply_channel(rho, op, bindings, n, ops):
         return _apply_matrix(rho, matrix, (op.qubits[0], n + op.qubits[0]), 2 * n, ops)
     p = _probability(op.params[0].evaluate(bindings), ops)
     if op.name in {"amplitude_damping", "phase_damping"}:
-        s = ops.xp.sqrt(1 - p)
+        s = _damping_coherence(p, ops.xp)
         if op.name == "amplitude_damping":
             matrix = ops.matrix([[1, 0, 0, p], [0, s, 0, 0], [0, 0, s, 0], [0, 0, 0, 1 - p]])
         else:
@@ -591,12 +598,16 @@ def density_matrix(
 
 
 def _finish_density(states, ops, shape, bindings, num_qubits):
-    rho = sum(states.values())
+    dimension = 2**num_qubits
+    rho = (
+        sum(states.values())
+        if states
+        else ops.xp.broadcast_to(ops.array(0), shape + (dimension * dimension,))
+    )
     # Retain zero derivatives for global phases and inactive branch parameters.
     zero = 0
     for value in (bindings or {}).values():
         zero = zero + ops.array(value, real_value=True).sum() * 0
-    dimension = 2**num_qubits
     return (rho + zero).reshape(shape + (dimension, dimension))
 
 

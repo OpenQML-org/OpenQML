@@ -16,6 +16,7 @@ except ImportError as exc:
 from ._flax_channels import ChannelLayer as ChannelLayer
 from ._flax_lindblad import LindbladLayer as LindbladLayer
 from ._flax_network import HybridNetwork as HybridNetwork
+from ._jax_hybrid import _dtype
 from ._jax_training import accumulate_gradients as accumulate_gradients
 from ._jax_training import make_train_step as make_train_step
 from ._spec import LayerSpecMixin
@@ -108,6 +109,7 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
     @nn.compact
     def __call__(self, inputs, *, weights=None):
         """Use owned weights or differentiable weights supplied by a classical model."""
+        _dtype(self.dtype)
         if weights is None:
 
             def initialize(key, shape, dtype):
@@ -163,6 +165,7 @@ class NativePennyLaneLayer(nn.Module):
     def __call__(self, inputs):
         from .jax import NativePennyLaneLayer as FunctionalQNode
 
+        _dtype(self.dtype)
         weights = self.param(
             "weights", nn.initializers.normal(self.init_scale), self.weight_shape, self.dtype
         )
@@ -181,6 +184,7 @@ class QuantumAdapter(nn.Module):
     def __call__(self, inputs):
         from ...ir.templates import hardware_efficient
 
+        _dtype(self.dtype)
         spec = hardware_efficient(self.num_qubits, self.depth)
         features = jnp.tanh(
             nn.Dense(self.num_qubits, dtype=self.dtype, param_dtype=self.dtype, name="encoder")(

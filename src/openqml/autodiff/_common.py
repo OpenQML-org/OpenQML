@@ -6,7 +6,7 @@ import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import integer
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import PauliString, SparsePauliString, _pauli_terms
 from ..ir.parameters import parameter_name, real
 
 
@@ -34,21 +34,36 @@ def _observables(values, width, *, label="Adjoint"):
     if not obs:
         raise ValidationError(f"{label} gradients require observables.")
     for observable in obs:
-        terms = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
-        if any(not isinstance(t, PauliString) or len(t.paulis) != width for t in terms):
+        if any(
+            not isinstance(t, (PauliString, SparsePauliString))
+            or (len(t.paulis) if isinstance(t, PauliString) else t.num_qubits) != width
+            for t in _pauli_terms(observable)
+        ):
             raise ValidationError("Gradient observable width must match the circuit.")
     return obs
 
 
+def _numpy_value(value):
+    from ..compute.kernel import _array_backend
+
+    if _array_backend(value) == "torch":
+        import torch
+
+        value = value.detach().cpu()
+        if value.dtype == torch.bfloat16:
+            value = value.float()
+    return np.asarray(value)
+
+
 def _real_array(value, shape, label):
     try:
-        array = np.asarray(value)
+        array = _numpy_value(value)
         if array.dtype.kind not in "iuf":
             raise ValueError("Expected real entries.")
         array = array.astype(float)
         if array.shape != shape or not np.isfinite(array).all():
             raise ValueError("Invalid shape or entries.")
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
         raise ValidationError(f"{label} must be a finite real array with shape {shape}.") from exc
     return array
 
@@ -62,7 +77,7 @@ def _binding_columns(bindings, symbols, batch_size, *, label):
         if set(bindings) != expected:
             raise ValidationError(f"{label} bindings must match circuit parameter names exactly.")
         try:
-            arrays = {name: np.asarray(value) for name, value in bindings.items()}
+            arrays = {name: _numpy_value(value) for name, value in bindings.items()}
             if any(value.ndim > 1 or value.dtype.kind not in "iuf" for value in arrays.values()):
                 raise ValueError("Binding columns require real scalars or vectors.")
             shape = np.broadcast_shapes(*(value.shape for value in arrays.values()))
@@ -73,7 +88,7 @@ def _binding_columns(bindings, symbols, batch_size, *, label):
             }
             if any(not np.isfinite(value).all() for value in columns.values()):
                 raise ValueError("Binding columns must be finite.")
-        except (TypeError, ValueError, OverflowError) as exc:
+        except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
             raise ValidationError(
                 f"{label} binding columns require broadcastable finite real vectors."
             ) from exc
@@ -90,5 +105,8 @@ def _binding_columns(bindings, symbols, batch_size, *, label):
         if not isinstance(row, Mapping) or set(row) != expected:
             raise ValidationError(f"{label} bindings must match circuit parameter names exactly.")
         for name in symbols:
-            columns[name][index] = real(row[name])
+            value = row[name]
+            if hasattr(value, "ndim") and value.ndim == 0:
+                value = _numpy_value(value)[()]
+            columns[name][index] = real(value)
     return columns, count

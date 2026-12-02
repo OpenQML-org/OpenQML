@@ -1,11 +1,11 @@
 """Shared Pauli measurement plans, total shot budgets and covariance-aware estimates."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel
-from ..errors import BackendError, ValidationError
+from ..errors import BackendError, NumericalError, ValidationError
 from ..ir.core import integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import real
@@ -142,10 +142,12 @@ def _rotate(circuit, basis):
 
 def _statistics(counts, group, width, shots):
     coefficients = np.asarray(group.coefficients)
-    first = np.zeros(coefficients.shape[0])
-    second = np.zeros((coefficients.shape[0], coefficients.shape[0]))
-    if sum(counts.values()) != shots:
-        raise BackendError("Measurement counts do not match the requested shot allocation.")
+    _, exponent = np.frexp(np.max(np.abs(coefficients), axis=1))
+    coefficients = np.ldexp(coefficients, -exponent[:, None])
+    mean = np.zeros(coefficients.shape[0])
+    m2 = np.zeros((coefficients.shape[0], coefficients.shape[0]))
+    total, origin = 0, None
+    kernel = get_compute_kernel()
     for bits, count in counts.items():
         if (
             not isinstance(bits, str)
@@ -156,17 +158,33 @@ def _statistics(counts, group, width, shots):
             or count < 0
         ):
             raise BackendError("A sampler returned invalid canonical measurement counts.")
+        if count == 0:
+            continue
+        count = int(count)
         signs = np.asarray(
             [
                 (-1) ** sum(int(b) for b, p in zip(bits, word, strict=True) if p != "I")
                 for word in group.paulis
             ]
         )
-        scores = get_compute_kernel().matmul(coefficients, signs)
-        first += count * scores
-        second += count * np.outer(scores, scores)
-    mean = first / shots
-    covariance = (second - shots * np.outer(mean, mean)) / (shots * (shots - 1))
+        if origin is None:
+            origin, total = signs, count
+            continue
+        # Subtract reference signs before scoring, so constant contributions
+        # cannot erase the variation in a different Pauli term.
+        delta = kernel.matmul(coefficients, signs - origin) - mean
+        combined = total + count
+        weight = count / combined
+        m2 += (total / shots * weight) * np.outer(delta, delta)
+        mean += weight * delta
+        total = combined
+    if total != shots:
+        raise BackendError("Measurement counts do not match the requested shot allocation.")
+    with np.errstate(over="ignore"):
+        mean = np.ldexp(mean + kernel.matmul(coefficients, origin), exponent)
+        covariance = np.ldexp(m2 / (shots - 1), exponent[:, None] + exponent[None, :])
+    if not np.isfinite(mean).all() or not np.isfinite(covariance).all():
+        raise NumericalError("Measurement mean or covariance exceeds finite precision.")
     return mean, covariance
 
 
@@ -191,7 +209,7 @@ def estimate(
     Only final readout-bit marginals are requested; old program records remain
     available until feedback has consumed them.
     """
-    from .batch import _bound, execute_batch
+    from .batch import _bound
 
     ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
     get_backend(backend)
@@ -202,6 +220,23 @@ def estimate(
         if len(allocation) != len(plan.groups) or (allocation and sum(allocation) != shots):
             raise ValidationError("Group allocations must match the plan and total shot budget.")
     circuits = _bound(circuits, bindings)
+    return _estimate_plan(
+        circuits,
+        plan,
+        allocation,
+        backend=backend,
+        seed=seed,
+        max_qubits=max_qubits,
+        max_memory_mb=max_memory_mb,
+        max_branches=max_branches,
+    )
+
+
+def _estimate_plan(
+    circuits, plan, allocation, *, backend, seed, max_qubits, max_memory_mb, max_branches
+):
+    from .batch import execute_batch
+
     if any(c.num_qubits != plan.num_qubits for c in circuits):
         raise ValidationError("Estimate requires circuits of the observable width.")
     values = np.broadcast_to(plan.constants, (len(circuits), plan.num_observables)).copy()
@@ -240,11 +275,12 @@ def estimate(
 
 @dataclass(frozen=True)
 class AdaptiveEstimateResult:
-    """Independent production estimate; pilot samples inform allocation only."""
+    """Independent estimate; pilot variances are in units of variance_scale squared."""
 
     production: EstimateResult
     pilot_shots_per_group: tuple[int, ...]
     allocation_variances: tuple[float, ...]
+    variance_scale: float = 1.0
 
     @property
     def values(self):
@@ -317,15 +353,31 @@ def estimate_adaptive(
             "Total shots must cover pilot shots and at least two production shots per group."
         )
     streams = np.random.SeedSequence(seed).spawn(2)
-    pilot = estimate(
+    scale = max(np.abs(g.coefficients).max() for g in plan.groups)
+    # Scale only when direct squaring can lose the entire allocation or overflow.
+    if not np.finfo(float).tiny ** 0.5 <= scale <= np.finfo(float).max ** 0.25:
+        scaled_plan = replace(
+            plan,
+            constants=(0.0,) * plan.num_observables,
+            groups=tuple(
+                replace(
+                    group, coefficients=tuple(map(tuple, np.asarray(group.coefficients) / scale))
+                )
+                for group in plan.groups
+            ),
+        )
+    else:
+        scale, scaled_plan = 1.0, plan
+    pilot = _estimate_plan(
         bound,
-        observables,
-        shots=groups * pilot_shots,
-        shots_per_group=(pilot_shots,) * groups,
+        scaled_plan,
+        (pilot_shots,) * groups,
         seed=int(streams[0].generate_state(1)[0]),
         **options,
     )
-    bounds = np.asarray([np.square(np.abs(g.coefficients).sum(axis=1)).sum() for g in plan.groups])
+    bounds = np.asarray(
+        [np.square(np.abs(g.coefficients).sum(axis=1)).sum() for g in scaled_plan.groups]
+    )
     variance = np.maximum(pilot.group_sample_variances.mean(axis=0), variance_floor * bounds)
     if not np.isfinite(variance).all() or not np.any(variance > 0):
         raise ValidationError("Adaptive measurement variance exceeds finite precision.")
@@ -339,7 +391,7 @@ def estimate_adaptive(
         **options,
     )
     return AdaptiveEstimateResult(
-        production, (pilot_shots,) * groups, tuple(float(v) for v in variance)
+        production, (pilot_shots,) * groups, tuple(float(v) for v in variance), scale
     )
 
 
@@ -364,10 +416,14 @@ class ShotBackend:
             gates=native.gates,
             max_qubits=native.max_qubits,
             native_expectations=True,
+            native_sampling=True,
+            density_matrix=native.density_matrix,
             channels=native.channels,
             reset=native.reset,
             classical_control=native.classical_control,
+            classical_writes=native.classical_writes,
             runtime_loops=native.runtime_loops,
+            runtime_index_checks=native.runtime_index_checks,
             mid_circuit_measurements=native.mid_circuit_measurements,
             measurement_expectations=True,
         )
@@ -388,3 +444,41 @@ class ShotBackend:
         native = get_backend(self.backend)
         prepare = getattr(native, "prepare_gradient_circuit", None)
         return circuit if prepare is None else prepare(circuit)
+
+    def sample_batch(self, circuits, shots, *, options):
+        from ..runtime._validation import validate_shots
+        from .batch import execute_batch
+
+        return [
+            result.counts
+            for result in execute_batch(
+                circuits,
+                backend=self.backend,
+                shots=validate_shots(shots),
+                seed=self.seed if options.seed is None else options.seed,
+                max_qubits=options.max_qubits,
+                max_memory_mb=options.max_memory_mb,
+                max_branches=options.max_branches,
+            )
+        ]
+
+    def run(self, circuit, *, options):
+        from .dense import statevector
+
+        return statevector(
+            circuit,
+            backend=self.backend,
+            max_qubits=options.max_qubits,
+            max_memory_mb=options.max_memory_mb,
+        )
+
+    def run_density(self, circuit, *, options):
+        from .density import density_matrix
+
+        return density_matrix(
+            circuit,
+            backend=self.backend,
+            max_qubits=options.max_qubits,
+            max_memory_mb=options.max_memory_mb,
+            max_branches=options.max_branches,
+        )

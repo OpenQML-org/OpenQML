@@ -243,10 +243,9 @@ class QuantumProgram:
 
             device = options.pop("device", None)
             if device is None:
-                device = qml.device(
-                    "default.qubit", wires=self.native.wires, shots=shots, seed=seed
-                )
-            return qml.execute((self.native,), device, **options)[0]
+                device = qml.device("default.qubit", wires=self.native.wires or None, seed=seed)
+            tape = self.native.copy(shots=shots)
+            return qml.execute((tape,), device, **options)[0]
         from ..sim.dense import execute
 
         if self.framework != "ir":

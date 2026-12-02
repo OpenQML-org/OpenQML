@@ -36,7 +36,9 @@ def _upper_root(a, b, c, endpoint, ops):
     negative = (-b + root) / xp.where(a > 0, 2 * a, 1)
     # The rational root also covers a=0 when b>=0, retaining the correct
     # derivative with respect to zero initial market impact.
-    return ops.clip(xp.where(b >= 0, positive, negative), 0, endpoint)
+    root = xp.where(b >= 0, positive, negative)
+    root = xp.where(root < 0, 0, xp.where(root > endpoint, endpoint, root))
+    return xp.where(active, root, endpoint)
 
 
 def execution_risk_projection(
@@ -106,8 +108,9 @@ def execution_risk_projection(
         (held >= 0) & (ops.sum(held) <= 1 + 16 * n * eps)[..., None],
         "Previous holdings must be funded and long-only.",
     )
-    w = w / ops.maximum(ops.sum(w, keepdims=True), 1)
-    held = held / ops.maximum(ops.sum(held, keepdims=True), 1)
+    total, held_total = ops.sum(w, keepdims=True), ops.sum(held, keepdims=True)
+    w = w / xp.where(total > 1, total, 1)
+    held = held / xp.where(held_total > 1, held_total, 1)
     fee = ops.check(fee, fee >= 0, "Trading fees must be nonnegative.")
     quadratic = ops.check(quadratic, quadratic >= 0, "Market impact must be nonnegative.")
     fee = ops.check(
@@ -160,7 +163,9 @@ def execution_risk_projection(
     b0 = -ops.sum(fee * w + 2 * quadratic * w * held)
     c0 = ops.sum(fee * held + quadratic * held * held)
     ratio = held / xp.where(w > 0, w, 1)
-    knots = xp.where(w > 0, ops.clip(ratio, 0, 1), 1)
+    # Breakpoints choose a polynomial segment. An active root differentiates
+    # through that polynomial, independently of its moving internal limits.
+    knots = ops.stop(xp.where(w > 0, ops.clip(ratio, 0, 1), 1))
     flips = (w > 0) & (ratio < 1)
     order = ops.argsort(knots)
     knots = ops.gather(knots, order)
@@ -190,7 +195,7 @@ def execution_risk_projection(
     b, c = (ops.gather(v, index)[..., 0] for v in (slopes, intercepts))
     finance_root = _upper_root(a, b + total, c - 1, endpoint, ops)
     funded_end = xp.where(ops.sum(unfunded) > 0, finance_root, ops.array(1))
-    ends = xp.minimum(ends, funded_end[..., None])
+    ends = xp.where(ends >= funded_end[..., None], funded_end[..., None], ends)
 
     # Risk can decrease first when holding assets avoids the cost of selling
     # them. Check the quadratic minimum in every funded interval, including
@@ -217,7 +222,8 @@ def execution_risk_projection(
     endpoint, b, c, lower = (
         ops.gather(value, index)[..., 0] for value in (ends, risk_b, risk_c, minimum_at)
     )
-    scale = xp.maximum(_upper_root(risk_a[..., 0], b, c, endpoint, ops), lower)
+    root = _upper_root(risk_a[..., 0], b, c, endpoint, ops)
+    scale = xp.where(root < lower, lower, root)
     scale = ops.check(
         scale,
         ops.sum(feasible) > 0,

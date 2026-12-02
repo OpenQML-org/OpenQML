@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import math
 import re
+from collections import Counter, deque
 from dataclasses import replace
 
 from ...errors import ConversionError, ValidationError, conversion_error
@@ -13,8 +14,10 @@ from ...ir.parameters import Expression, Parameter, _postorder, expression, para
 from .._qasm import (
     _DECIMAL,
     _QASM_KEYWORDS,
+    _UNSIGNED_LITERAL,
     clean_source,
     decimal_integer,
+    unsigned_literal,
 )
 from ._common import bound_for_export
 
@@ -178,7 +181,7 @@ def from_openqasm(
         unsigned_word,
     )
 
-    qregs, cregs, symbols, unsigned = {}, {}, set(), set()
+    qregs, cregs, symbols, unsigned, signed = {}, {}, set(), set(), set()
     declaration3 = re.compile(rf"(qubit|bit)(?:\[\s*({_DECIMAL})\s*\])?\s+([A-Za-z_]\w*)", re.ASCII)
     declaration2 = re.compile(r"(qreg|creg)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]", re.ASCII)
     user_bits = sum(
@@ -204,6 +207,12 @@ def from_openqasm(
             re.ASCII,
         )
         if not match and dynamic and version == 3:
+            if signed.intersection(re.findall(r"\b[A-Za-z_]\w*\b", token)):
+                raise conversion_error(
+                    "UNSUPPORTED_STATEMENT",
+                    "This signed dynamic address requires the SDK frontend.",
+                    location,
+                )
             return runtime_address(token, registers, cregs, bounds, max_operations - work, location)
         if not match or match.group(1) not in registers:
             raise conversion_error(
@@ -258,6 +267,10 @@ def from_openqasm(
             for child in op.blocks:
                 for _, sub in child.walk_operations():
                     work += 1
+                    if work >= max_operations:
+                        raise conversion_error(
+                            "OPERATION_LIMIT", "Control exceeds max_operations.", location
+                        )
                     writes.update(sub.clbits)
             if writes:
                 for scope in (*saved, bounds):
@@ -289,13 +302,71 @@ def from_openqasm(
             blocks=(empty.classical_set(target, 1), empty.classical_set(target, 0)),
         )
 
+    def copy_word(destinations, sources, location):
+        if len(destinations) != len(sources) or len(set(destinations)) != len(destinations):
+            raise conversion_error(
+                "CLASSICAL_STORE_WIDTH",
+                "Register assignments need equal, distinct targets.",
+                location,
+            )
+        pending = {dst: src for dst, src in zip(destinations, sources, strict=True) if dst != src}
+        uses = Counter(pending.values())
+        ready = deque(bit for bit in pending if not uses[bit])
+        while ready:
+            dst = ready.popleft()
+            src = pending.pop(dst)
+            yield copy_bit(src, dst)
+            uses[src] -= 1
+            if src in pending and not uses[src]:
+                ready.append(src)
+        empty = Circuit(nq or 1, num_clbits=nc)
+        for start in destinations:
+            dst = start
+            while dst in pending:
+                src = pending.pop(dst)
+                if src == start:
+                    break
+                swap = empty.if_else(
+                    ClassicalCondition((dst, src), 2),
+                    empty.classical_set(dst, 1).classical_set(src, 0),
+                    empty.if_else(
+                        ClassicalCondition((dst, src), 1),
+                        empty.classical_set(dst, 0).classical_set(src, 1),
+                    ),
+                )
+                yield from swap.operations
+                dst = src
+
+    def literal_value(source, location):
+        if source.startswith("-") and re.fullmatch(_UNSIGNED_LITERAL, source[1:].lstrip()):
+            return -unsigned_literal(source[1:].lstrip(), location)
+        if re.fullmatch(_UNSIGNED_LITERAL, source):
+            return unsigned_literal(source, location)
+        if source in {"true", "false"}:
+            return int(source == "true")
+        cast = re.fullmatch(
+            rf"(uint(?:\[\s*({_DECIMAL})\s*\])?|bool)\s*\(\s*({_UNSIGNED_LITERAL})\s*\)", source
+        )
+        if cast:
+            value = unsigned_literal(cast[3], location)
+            if cast[1] == "bool":
+                return int(bool(value))
+            width = decimal_integer(cast[2] or "32", location)
+            if not width:
+                raise conversion_error(
+                    "CLASSICAL_STORE_WIDTH", "A cast needs positive width.", location
+                )
+            return value if width >= value.bit_length() else value % (1 << width)
+        return None
+
     def classical_guard(source, location):
         """Parse equality conjunctions without expanding their branch bodies."""
         position, depth, expect_term, terms = 0, 0, True, 0
         assignments = {}
+        possible = True
         atom = re.compile(
             r"([A-Za-z_]\w*(?:\[\s*(?:\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?)"
-            r"\s*(?:==\s*(true|false|\d+))?",
+            rf"\s*(?:==\s*(true|false|{_UNSIGNED_LITERAL}))?",
             re.ASCII,
         )
         while position < len(source):
@@ -324,8 +395,13 @@ def from_openqasm(
                     "Use bit/register equality guards joined by &&.",
                     location,
                 )
-            bits = reference(match.group(1), cregs, location)
             literal = match.group(2)
+            if not literal and match[1] in {"true", "false"}:
+                possible &= match[1] == "true"
+                position, expect_term = match.end(), False
+                terms += 1
+                continue
+            bits = reference(match[1], cregs, location)
             if literal in {"true", "false"} and len(bits) != 1:
                 raise conversion_error(
                     "CLASSICAL_CONDITION", "Boolean equality requires one bit.", location
@@ -339,18 +415,15 @@ def from_openqasm(
                 if literal in {None, "true"}
                 else 0
                 if literal == "false"
-                else decimal_integer(literal, location)
+                else unsigned_literal(literal, location)
             )
-            try:
-                ClassicalCondition(bits, value)
-            except ValidationError as exc:
-                raise conversion_error("CLASSICAL_CONDITION", str(exc), location) from exc
+            if len(set(bits)) != len(bits):
+                raise conversion_error("CLASSICAL_CONDITION", "Repeated condition bits.", location)
+            possible &= value.bit_length() <= len(bits)
             for i, bit in enumerate(bits):
                 wanted = (value >> i) & 1
-                if bit in assignments and assignments[bit] != wanted:
-                    raise conversion_error(
-                        "CLASSICAL_CONDITION", "Contradictory equality terms.", location
-                    )
+                if bit in assignments:
+                    possible &= assignments[bit] == wanted
                 assignments[bit] = wanted
             terms += 1
             if terms > min(max_operations, 4096):
@@ -360,6 +433,10 @@ def from_openqasm(
             position, expect_term = match.end(), False
         if expect_term or depth:
             raise conversion_error("SYNTAX", "Incomplete conditional guard.", location)
+        if terms > min(max_operations, 4096):
+            raise conversion_error("EXPRESSION_LIMIT", "Guard exceeds its term budget.", location)
+        if not possible or not assignments:
+            return possible
         return ClassicalCondition(
             tuple(assignments), sum(value << i for i, value in enumerate(assignments.values()))
         )
@@ -483,8 +560,21 @@ def from_openqasm(
                 work += len(condition) if condition else 1
             else:
                 control, test = guard.groups()
+                uses_signed = bool(signed.intersection(re.findall(r"\b[A-Za-z_]\w*\b", test)))
                 if control == "switch":
+                    if uses_signed:
+                        raise conversion_error(
+                            "UNSUPPORTED_STATEMENT",
+                            "Signed switch selectors require the SDK frontend.",
+                            location,
+                        )
                     condition = Switch(unsigned_word(test, cregs, max_operations - work, location))
+                elif uses_signed:
+                    from ._qasm_runtime import signed_comparison
+
+                    condition = signed_comparison(
+                        test, signed, cregs, max_operations - work, max_depth - len(stack), location
+                    )
                 elif test.strip() in {"true", "false"}:
                     condition = test.strip() == "true"
                     if condition and control == "while":
@@ -501,6 +591,8 @@ def from_openqasm(
                         condition = comparison(
                             test, cregs, max_operations - work, max_depth - len(stack), location
                         )
+                if control == "while" and condition is True:
+                    condition = None
             work += 1
             if work > max_operations:
                 raise conversion_error(
@@ -534,13 +626,17 @@ def from_openqasm(
                     "External includes are never read from disk.",
                 )
             continue
-        uint = re.fullmatch(
-            r"uint\[\s*(\d+)\s*\]\s+([A-Za-z_]\w*)\s*=\s*(.+)", statement, re.ASCII | re.S
+        typed = re.fullmatch(
+            rf"((?:uint|int)(?:\[\s*({_DECIMAL})\s*\])?|bool)\s+([A-Za-z_]\w*)(?:\s*=\s*(.+))?",
+            statement,
+            re.ASCII | re.S,
         )
-        if version == 3 and uint:
+        if version == 3 and typed:
             from ..conversion import _QASM_RESERVED
 
-            width, name, initial = decimal_integer(uint[1], location), uint[2], uint[3].strip()
+            width = 1 if typed[1] == "bool" else decimal_integer(typed[2] or "32", location)
+            name, initial = typed[3], (typed[4] or "0").strip()
+            is_signed = typed[1].startswith("int")
             if (
                 stack
                 or width < 1
@@ -556,9 +652,17 @@ def from_openqasm(
                 raise conversion_error(
                     "REGISTER_LIMIT", "Unsigned storage exceeds the import budget.", location
                 )
-            literal = (
-                decimal_integer(initial, location) if re.fullmatch(_DECIMAL, initial) else None
-            )
+            literal = literal_value(initial, location)
+            if (
+                literal is None
+                and (is_signed or initial in signed)
+                and (initial not in signed or not is_signed or cregs[initial][1] != width)
+            ):
+                raise conversion_error(
+                    "CLASSICAL_STORE_WIDTH",
+                    "Signed storage copies require matching signed widths.",
+                    location,
+                )
             digits = (
                 {}
                 if literal is not None
@@ -566,13 +670,18 @@ def from_openqasm(
                     i: b for b, i in unsigned_word(initial, cregs, max_operations - work, location)
                 }
             )
-            if literal is not None and literal.bit_length() > width:
-                raise conversion_error(
-                    "CLASSICAL_STORE_WIDTH", "Initializer exceeds its width.", location
-                )
+            if literal is not None:
+                floor = -(1 << (width - 1)) if is_signed else 0
+                if not floor <= literal < (1 << width) + floor:
+                    raise conversion_error(
+                        "CLASSICAL_STORE_WIDTH", "Initializer exceeds its width.", location
+                    )
             nc = start + width
             cregs[name] = (start, width)
-            unsigned.add(name)
+            if is_signed:
+                signed.add(name)
+            elif typed[1] != "bool":
+                unsigned.add(name)
             for i in range(width):
                 if i in digits:
                     extend((copy_bit(digits[i], start + i),), location)
@@ -667,7 +776,7 @@ def from_openqasm(
         update = re.fullmatch(
             r"([A-Za-z_]\w*)\s*([+-])=\s*(\d+)", statement, re.ASCII
         ) or re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*\1\s*([+-])\s*(\d+)", statement, re.ASCII)
-        if version == 3 and update and update[1] in unsigned:
+        if version == 3 and update and (update[1] in unsigned or update[1] in signed):
             start, width = cregs[update[1]]
             extend(
                 counter(
@@ -684,16 +793,15 @@ def from_openqasm(
                 location,
             )
             continue
-        assignment = re.fullmatch(r"(.+?)\s*=\s*(true|false|\d+)", statement)
-        if version == 3 and assignment:
-            boolean = assignment[2] in {"true", "false"}
-            value = (
-                int(assignment[2] == "true")
-                if boolean
-                else decimal_integer(assignment[2], location)
-            )
+        assignment = re.fullmatch(r"(.+?)\s*=\s*(.+)", statement)
+        value = literal_value(assignment[2], location) if assignment and version == 3 else None
+        if value is not None:
+            boolean = assignment[2] in {"true", "false"} or assignment[2].startswith("bool(")
+            is_signed = assignment[1].strip() in signed
 
-            def assign(groups, value=value, boolean=boolean, location=location):
+            def assign(
+                groups, value=value, boolean=boolean, is_signed=is_signed, location=location
+            ):
                 bits = groups[0]
                 if len(bits) != len(set(bits)):
                     raise conversion_error(
@@ -703,7 +811,8 @@ def from_openqasm(
                     raise conversion_error(
                         "CLASSICAL_STORE_WIDTH", "Boolean assignment requires one bit.", location
                     )
-                if value.bit_length() > len(bits):
+                floor = -(1 << (len(bits) - 1)) if is_signed else 0
+                if not floor <= value < (1 << len(bits)) + floor:
                     raise conversion_error(
                         "CLASSICAL_STORE_WIDTH", "Assigned value exceeds its width.", location
                     )
@@ -717,20 +826,41 @@ def from_openqasm(
         bit_ref = r"([A-Za-z_]\w*(?:\s*\[.+\])?)"
         copy = re.fullmatch(bit_ref + r"\s*=\s*" + bit_ref, statement)
         if version == 3 and copy:
-
-            def copy_one(groups, location=location):
-                dest, src = groups
-                if len(dest) != 1 or len(src) != 1:
-                    raise conversion_error(
-                        "UNSUPPORTED_STATEMENT", "Expected a bit-to-bit assignment.", location
-                    )
-                return (copy_bit(src[0], dest[0]),)
-
+            if (copy[1] in signed) != (copy[2] in signed):
+                raise conversion_error(
+                    "CLASSICAL_STORE_WIDTH",
+                    "Signed storage copies require matching signed widths.",
+                    location,
+                )
             emit(
                 tuple(reference(v, cregs, location, dynamic=True) for v in copy.groups()),
-                copy_one,
+                lambda groups, location=location: copy_word(*groups, location),
                 location,
             )
+            continue
+        if version == 3 and assignment and re.match(r"uint\s*(?:\[|\()", assignment[2]):
+            if signed.intersection(re.findall(r"\b[A-Za-z_]\w*\b", assignment[2])):
+                raise conversion_error(
+                    "UNSUPPORTED_STATEMENT",
+                    "This unsigned cast requires the SDK frontend.",
+                    location,
+                )
+            digits = dict(
+                (i, bit)
+                for bit, i in unsigned_word(assignment[2], cregs, max_operations - work, location)
+            )
+            destinations = reference(assignment[1], cregs, location)
+            if digits and max(digits) >= len(destinations):
+                raise conversion_error(
+                    "CLASSICAL_STORE_WIDTH", "Cast exceeds assignment width.", location
+                )
+            extend(
+                copy_word(tuple(destinations[i] for i in digits), tuple(digits.values()), location),
+                location,
+            )
+            for i, bit in enumerate(destinations):
+                if i not in digits:
+                    extend((Operation("classical_set", (), (expression(0),), (bit,)),), location)
             continue
         global_phase = re.fullmatch(r"gphase\s*\((.*)\)", statement, flags=re.S)
         if version == 3 and global_phase:
@@ -813,15 +943,27 @@ def from_openqasm(
     if nq == 0:
         raise conversion_error("NO_QUBITS", "Declare at least one qubit.")
 
+    resized = {}
+
     def widths(body):
-        return replace(
-            body,
-            num_qubits=nq,
-            num_clbits=nc,
-            operations=tuple(
-                replace(op, blocks=tuple(widths(b) for b in op.blocks)) for op in body.operations
-            ),
-        )
+        key = id(body)
+        if key not in resized:
+            operations = []
+            for op in body.operations:
+                blocks = tuple(widths(block) for block in op.blocks)
+                operations.append(
+                    op
+                    if all(a is b for a, b in zip(op.blocks, blocks, strict=True))
+                    else replace(op, blocks=blocks)
+                )
+            resized[key] = (
+                body
+                if body.num_qubits == nq
+                and body.num_clbits == nc
+                and all(a is b for a, b in zip(body.operations, operations, strict=True))
+                else replace(body, num_qubits=nq, num_clbits=nc, operations=tuple(operations))
+            )
+        return resized[key]
 
     circuit = Circuit(
         nq,

@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from ..autodiff._common import _numpy_value
 from ..compute.kernel import memory_budget
 from ..errors import ValidationError
 from ..ir.core import integer
@@ -124,22 +125,32 @@ class MarketForecastPlan:
             raise ValidationError("Forecast output width differs from the plan.")
         x = x.reshape(x.shape[:-1] + (self.num_assets, count))
         middle = self.quantiles.index(0.5)
+        median = x[..., 0] * self.return_scale
         if count == 1:
-            return MarketForecast(x * self.return_scale, x[..., 0] * self.return_scale)
+            values = median[..., None]
+            return MarketForecast(
+                ops.check(values, ops.xp.isfinite(values), "Forecast exceeds finite precision."),
+                median,
+            )
         gaps = ops.xp.maximum(x[..., 1:], ops.array(0)) + ops.xp.log1p(
             ops.xp.exp(-ops.xp.abs(x[..., 1:]))
         )
-        gaps = gaps * ops.array(self._quantile_steps)
-        offsets = ops.cat((ops.xp.zeros_like(x[..., :1]), ops.cumsum(gaps)), axis=-1)
-        median = x[..., 0] * self.return_scale
-        values = median[..., None] + self.return_scale * (
-            offsets - offsets[..., middle : middle + 1]
-        )
+        gaps = gaps * ops.array(self._quantile_steps) * self.return_scale
+        flip = ops.xp.flip
+        below = -flip(ops.cumsum(flip(gaps[..., :middle], (-1,))), (-1,))
+        above = ops.cumsum(gaps[..., middle:])
+        values = median[..., None] + ops.cat((below, ops.xp.zeros_like(x[..., :1]), above), axis=-1)
+        values = ops.check(values, ops.xp.isfinite(values), "Forecast exceeds finite precision.")
         return MarketForecast(values, median)
 
     def loss(self, outputs, targets, *, mask=None):
         values = quantile_loss(self.decode(outputs).quantiles, targets, self.quantiles, mask=mask)
-        return _average_sites(values, Ops(values))
+        ops = Ops(values)
+        if mask is None or values.ndim < 2:
+            return _average_sites(values, ops)
+        counts = ops.sum(ops.array(mask, boolean=True))
+        axes = tuple(range(1, values.ndim))
+        return ops.sum(values * counts, axis=axes) / ops.maximum(ops.sum(counts, axis=axes), 1)
 
     def allocation_loss(
         self,
@@ -294,7 +305,13 @@ class ScenarioPlan:
     _order: object = field(init=False, repr=False)
 
     def __post_init__(self):
-        x = np.asarray(self.scenarios, dtype=float)
+        try:
+            raw = _numpy_value(self.scenarios)
+            if raw.dtype.kind not in "fiu":
+                raise ValidationError("Return atoms must be real.")
+            x = np.asarray(raw, dtype=float)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise ValidationError("Return atoms require concrete numeric arrays.") from exc
         if (
             x.ndim not in (2, 3)
             or min(x.shape) < 1

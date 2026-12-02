@@ -6,7 +6,7 @@ import numpy as np
 
 from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
-from ..ir.observables import Hamiltonian, _linear_observable
+from ..ir.observables import _linear_observable, _pauli_terms
 from ..ir.parameters import real
 from ..runtime.backends import ExecutionOptions
 from ..sim._mps import MPSBackend
@@ -54,7 +54,7 @@ def certified_vjp(
         raise ResourceError("Certified gradient exceeds max_operations.")
     names = _names(parameters, source.parameters)
     local = plan._binding_values(bindings)
-    terms = sum(len(o.terms) if isinstance(o, Hamiltonian) else 1 for o in plan.observables)
+    terms = sum(len(_pauli_terms(obs)) for obs in plan.observables)
     metadata = terms * (128 + plan.circuit.num_qubits) + 128 * len(names)
     if metadata > get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes:
         raise ResourceError("Gradient observable descriptions exceed max_memory_mb.")

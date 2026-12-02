@@ -2,10 +2,11 @@
 
 import re
 from dataclasses import dataclass, field
+from operator import eq, ge, gt, le, lt, ne
 
 from ...errors import conversion_error
 from ...ir.core import Circuit, ClassicalCondition
-from .._qasm import decimal_integer
+from .._qasm import _UNSIGNED_LITERAL, decimal_integer, unsigned_literal
 from ._classical_predicate import _BDD, _BitVectors, decision_circuit
 from ._qasm_expressions import expression_bits, unsigned_bits
 
@@ -307,6 +308,30 @@ def comparison(text, registers, limit, depth, location):
     if op in {"!=", ">=", ">"}:
         root = bdd.apply("xor", root, 1)
     return Predicate(digits, high, low, bdd=bdd, root=root)
+
+
+def signed_comparison(text, signed, registers, limit, depth, location):
+    match = re.fullmatch(
+        rf"([A-Za-z_]\w*)\s*(==|!=|<=|>=|<|>)\s*(-?)\s*({_UNSIGNED_LITERAL})",
+        text.strip(),
+    )
+    if match is None or match[1] not in signed:
+        raise conversion_error(
+            "UNSUPPORTED_STATEMENT",
+            "Use a signed register compared with an integer literal.",
+            location,
+        )
+    start, width = registers[match[1]]
+    value = unsigned_literal(match[4], location) * (-1 if match[3] else 1)
+    shift = 1 << (width - 1)
+    if not -shift <= value < shift:
+        return {"==": eq, "!=": ne, "<": lt, "<=": le, ">": gt, ">=": ge}[match[2]](0, value)
+    bdd = _BDD(limit, depth, location)
+    bdd.charge(width)
+    bits = tuple(bdd.node(start + i, 0, 1) for i in range(width))
+    ordered = bits[:-1] + (bdd.apply("xor", bits[-1], 1),)
+    root = _BitVectors(bdd).compare(match[2], ordered, unsigned_bits(value + shift, width))
+    return Predicate((), None, None, bdd=bdd, root=root)
 
 
 def counter(start, width, value, subtract, nq, nc, limit, depth, location):

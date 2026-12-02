@@ -1,7 +1,7 @@
 """Qiskit Aer engines: batch jobs and native MPS readouts without dense state output."""
 
 from collections import OrderedDict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from threading import RLock
 
 import numpy as np
@@ -91,6 +91,40 @@ class AerBackend:
                     deterministic_expectations=True,
                 ),
             )
+        if self.method == "extended_stabilizer":
+            object.__setattr__(
+                self,
+                "capabilities",
+                replace(
+                    self.capabilities,
+                    channels=False,
+                    classical_control=False,
+                    runtime_loops=False,
+                    gates=frozenset(
+                        {
+                            "id",
+                            "x",
+                            "y",
+                            "z",
+                            "h",
+                            "s",
+                            "sdg",
+                            "t",
+                            "tdg",
+                            "sx",
+                            "sxdg",
+                            "p",
+                            "rx",
+                            "ry",
+                            "rz",
+                            "cx",
+                            "cz",
+                            "swap",
+                            "ccx",
+                        }
+                    ),
+                ),
+            )
         if self.method == "density_matrix":
             object.__setattr__(
                 self, "capabilities", replace(self.capabilities, density_matrix=True)
@@ -103,6 +137,16 @@ class AerBackend:
         with self._compile_lock:
             self._compiled.clear()
             self._cache_stats.update(hits=0, misses=0)
+
+    def __getstate__(self):
+        return {
+            item.name: getattr(self, item.name)
+            for item in fields(self)
+            if not item.name.startswith("_")
+        }
+
+    def __setstate__(self, state):
+        self.__init__(**state)
 
     def execution_info(self):
         """Describe configured implementation sources without importing/probing Aer."""
@@ -131,6 +175,7 @@ class AerBackend:
             return False
 
     def admit(self, task, circuits, observables, *, options):
+        from ..runtime.backends import check_effects
         from ..sim.dense import _resource_check
         from ..sim.density import _resource_check as density_check
 
@@ -139,13 +184,19 @@ class AerBackend:
                 f"Native Aer {self.device} execution is unavailable; install its matching runtime."
             )
         for circuit in circuits:
-            if options.max_qubits is not None and circuit.num_qubits > options.max_qubits:
-                raise ResourceError("Circuit exceeds the requested qubit limit.")
+            for limit in (options.max_qubits, self.capabilities.max_qubits):
+                if limit is not None and circuit.num_qubits > limit:
+                    raise ResourceError("Circuit exceeds the requested qubit limit.")
+            check_effects(circuit, self, expectation=task == "expectations")
             if task == "expectations" and circuit.has_effects and self.method != "density_matrix":
                 raise ValidationError("Exact effectful Aer readouts require density_matrix.")
             if self.method == "density_matrix":
                 density_check(circuit, options.max_qubits, options.max_memory_mb)
-            elif self.method in {"statevector"} or task == "statevector":
+            elif (
+                self.method == "statevector"
+                or task == "statevector"
+                or (self.method == "extended_stabilizer" and task == "expectations")
+            ):
                 _resource_check(circuit, options.max_qubits, options.max_memory_mb)
 
     def cache_info(self):
@@ -208,12 +259,12 @@ class AerBackend:
                     self._compiled.popitem(last=False)
                 self._cache_stats["misses"] += 1
         if compiled.parameters:
-            parameters = {p.name: p for p in compiled.parameters}
-            bindings = {
-                parameters[f"a_{i}_{j}"]: [c.operations[i].params[j].constant for c in circuits]
-                for i, op in enumerate(circuits[0].operations)
-                for j in range(len(op.params))
-            }
+            bindings = {}
+            for parameter in compiled.parameters:
+                _, i, j = parameter.name.split("_")
+                bindings[parameter] = [
+                    c.operations[int(i)].params[int(j)].constant for c in circuits
+                ]
             if any(op.name in {"cp", "crx", "cry", "crz"} for op in circuits[0].operations):
                 # Aer 0.18/Qiskit 2.6 can omit ControlledGate base parameters in
                 # parameter_binds. Bind the cached native circuit instead; never
@@ -280,12 +331,16 @@ class AerBackend:
 
     def _run(self, circuits, options, shots=1):
         from qiskit import transpile
+        from qiskit.transpiler.exceptions import TranspilerError
 
         engine = self._engine(options)
         width = max(c.num_qubits for c in circuits)
         if width > engine.num_qubits:
             engine.set_max_qubits(width)
-        circuits = transpile(circuits, engine, optimization_level=0, num_processes=1)
+        try:
+            circuits = transpile(circuits, engine, optimization_level=0, num_processes=1)
+        except TranspilerError as exc:
+            raise ValidationError(f"Aer {self.method} could not lower the circuit: {exc}") from exc
         result = engine.run(circuits, shots=shots, seed_simulator=options.seed).result()
         if not result.success:
             raise BackendError(f"Aer failed: {result.status}")
@@ -295,6 +350,10 @@ class AerBackend:
         return self.run_batch([circuit], options=options)[0]
 
     def run_batch(self, circuits, *, options):
+        if not circuits:
+            return []
+        if any(c.parameters for c in circuits):
+            raise ValidationError("Aer statevector execution requires fully bound circuits.")
         if self.method == "stabilizer":
             raise BackendError(
                 "Stabilizer execution provides native readouts and samples, not dense state output."
@@ -307,12 +366,11 @@ class AerBackend:
             raise BackendError(
                 "Mixed-state engines provide expectations/samples, not a pure statevector."
             )
-        self._engine(options)
-        from .adapters.qiskit import to_qiskit
+        self.admit("statevector", circuits, (), options=options)
 
         jobs = []
         for circuit in circuits:
-            native = to_qiskit(circuit)
+            native = self._native(circuit)
             native.save_statevector()
             jobs.append(native)
         result = self._run(jobs, options)
@@ -326,8 +384,32 @@ class AerBackend:
             )
         return states
 
+    def _native(self, circuit):
+        from .adapters.qiskit import to_qiskit
+
+        if self.method != "extended_stabilizer":
+            return to_qiskit(circuit)
+        from ..ir.compiler import decompose
+        from ..ir.core import Operation
+
+        circuit = decompose(circuit, basis=self.capabilities.gates)
+        operations, phase = [], circuit.global_phase
+        for op in circuit.operations:
+            if op.name not in {"rx", "ry", "rz"}:
+                operations.append(op)
+                continue
+            before, after = {
+                "rx": (("h",), ("h",)),
+                "ry": (("sdg", "h"), ("h", "s")),
+                "rz": ((), ()),
+            }[op.name]
+            operations.extend(Operation(gate, op.qubits) for gate in before)
+            operations.append(Operation("p", op.qubits, op.params))
+            operations.extend(Operation(gate, op.qubits) for gate in after)
+            phase -= op.params[0] / 2
+        return to_qiskit(replace(circuit, operations=tuple(operations), global_phase=phase))
+
     def run_density(self, circuit, *, options):
-        from ..sim.density import _resource_check
         from .adapters.qiskit import to_qiskit
 
         if self.method != "density_matrix":
@@ -336,8 +418,7 @@ class AerBackend:
             raise ValidationError(
                 "Aer samples measurement branches; use numpy for exact ensembles."
             )
-        _resource_check(circuit, options.max_qubits, options.max_memory_mb)
-        self._engine(options)
+        self.admit("density", (circuit,), (), options=options)
         native = to_qiskit(circuit)
         native.save_density_matrix(pershot=False)
         result = self._run([native], options, shots=1)
@@ -352,6 +433,19 @@ class AerBackend:
         observables = _observables(observables, circuits, allow_sparse=True)
         if not circuits:
             return np.empty((0, len(observables)))
+        if any(c.parameters for c in circuits):
+            raise ValidationError("Aer expectations require fully bound circuits.")
+        self.admit("expectations", circuits, observables, options=options)
+        if self.method == "extended_stabilizer":
+            from ..sim.dense import _expectations_from_state, _TensorOps
+
+            states = self.run_batch(circuits, options=options)
+            return np.asarray(
+                [
+                    _expectations_from_state(s, observables, c.num_qubits, _TensorOps())
+                    for s, c in zip(states, circuits, strict=True)
+                ]
+            )
         if any(c.has_effects for c in circuits):
             if self.method != "density_matrix":
                 raise ValidationError(
@@ -373,12 +467,6 @@ class AerBackend:
                     _expectations_from_density(rho, observables, c.num_qubits, _TensorOps())
                 )
             return np.asarray(rows)
-        if self.method == "density_matrix":
-            from ..sim.density import _resource_check
-
-            for c in circuits:
-                _resource_check(c, options.max_qubits, options.max_memory_mb)
-        self._engine(options)
         if self.parameter_batching:
             values = self._parameter_batch(circuits, observables, options)
             if values is not None:
@@ -395,7 +483,14 @@ class AerBackend:
         return self._read_values(result, len(circuits), len(observables))
 
     def sample_batch(self, circuits, shots, *, options):
-        from .adapters.qiskit import to_qiskit
+        from ..runtime._validation import validate_shots
+
+        shots = validate_shots(shots)
+        if not circuits:
+            return []
+        if any(c.parameters for c in circuits):
+            raise ValidationError("Aer sampling requires fully bound circuits.")
+        self.admit("sampling", circuits, (), options=options)
 
         jobs = []
         widths = []
@@ -405,7 +500,7 @@ class AerBackend:
             )
             if not circuit.has_classical_outputs:
                 circuit = circuit.measure_all()
-            native = to_qiskit(circuit)
+            native = self._native(circuit)
             if not circuit.has_measurements:
                 from qiskit.circuit import ClassicalRegister
 

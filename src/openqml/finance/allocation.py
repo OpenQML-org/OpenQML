@@ -222,11 +222,15 @@ class AllocationPlan:
     ):
         xp = ops.xp
         center = ops.clip(previous, 0, caps)
-        threshold = xp.minimum(ops.array(max(1e-8, 16 * eps)), caps * 0.25)
+        threshold = xp.minimum(16 * eps * xp.minimum(caps, budget[..., None]), caps * 0.25)
         lower = approximate <= threshold
         upper = (~lower) & ((caps - approximate) <= threshold)
         no_trade = (
-            (~lower & ~upper) & (fees > 0) & (xp.abs(approximate - previous) <= max(1e-8, 16 * eps))
+            ~lower
+            & ~upper
+            & (fees > 0)
+            & (previous <= caps)
+            & (xp.abs(approximate - previous) <= threshold)
         )
         free = ~(lower | upper | no_trade)
         free = ops.stop(free.to(linear.dtype) if ops.name == "torch" else free.astype(linear.dtype))
@@ -293,7 +297,7 @@ class AllocationPlan:
         initial = _prox(previous, center, caps, xp.zeros_like(fees), budget, ops)
         initial_state = (initial, initial, ops.array(1), xp.full_like(budget, float("inf")))
         eps = machine_epsilon(linear, ops)
-        threshold = max(1e-10, 8 * eps)
+        threshold = max(1e-12, 8 * eps) * xp.maximum(budget, ops.array(eps))
 
         def advance(state):
             old, accelerated, momentum, _ = state

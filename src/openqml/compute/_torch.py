@@ -10,6 +10,14 @@ from torch._guards import TracingContext
 
 from .kernel import ComputeKernel, _byte_budget, _ByteBudget, _current_kernel, _positive
 
+if hasattr(torch.compiler, "is_dynamo_compiling"):
+    _dynamo_tracing = torch.compiler.is_dynamo_compiling
+else:
+
+    @torch._dynamo.assume_constant_result
+    def _dynamo_tracing():
+        return TracingContext.try_get() is not None
+
 
 def _install_scope_check(builder, guard, *, read, expected):
     # Older Dynamo releases use Python guards. Newer releases use a C++
@@ -96,8 +104,30 @@ class _GraphKernel(ComputeKernel):
             min(256 << 20, self._memory_bytes) if self._memory_bytes is not None else 256 << 20,
         )
 
+    @property
+    def _source_id(self):
+        return guarded_kernel_identity()
+
     def _prepare_budget(self, requested=256):
         return _ByteBudget(*_budget_snapshot(requested, self._policy.max_memory_mb))
+
+    def plan(self, namespace, key, build):
+        return build()
+
+    def cache_info(self):
+        return {
+            "entries": 0,
+            "bytes": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "max_entries": self.policy.cache_entries,
+            "max_bytes": self.policy.cache_bytes,
+        }
+
+    def clear_cache(self):
+        # A traced graph never shares a mutable cache with its caller.
+        pass
 
 
 def captured_kernel():

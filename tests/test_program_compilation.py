@@ -111,6 +111,34 @@ def test_native_subclass_can_be_captured():
     assert oq.QuantumProgram.from_callable(factory).compile("openqasm3").route == "native_openqasm3"
 
 
+def test_native_register_switch_uses_the_outer_selector_wires():
+    qiskit = pytest.importorskip("qiskit")
+    from qiskit.circuit import CASE_DEFAULT, ClassicalRegister
+
+    selector, result = ClassicalRegister(2, "selector"), ClassicalRegister(1, "readout")
+    program = qiskit.QuantumCircuit(1)
+    program.add_register(result, selector)
+    program.x(0)
+    program.measure(0, selector[1])
+    matched, fallback = qiskit.QuantumCircuit(1, 2), qiskit.QuantumCircuit(1, 2)
+    matched.x(0)
+    program.switch(selector, [(2, matched), (CASE_DEFAULT, fallback)], [0], list(selector))
+    program.measure(0, result[0])
+    compiled = oq.compile_program(program, target="openqasm3")
+    ir = oq.convert(compiled.value, source="openqasm3", target="ir").circuit
+    assert oq.sample(ir, 3, backend="numpy") == {"001": 3}
+
+
+def test_pennylane_tapes_use_requested_shots_and_import_wire_free_identity():
+    qml = pytest.importorskip("pennylane")
+    tape = qml.tape.QuantumScript([qml.PauliX(0)], [qml.sample(wires=[0])])
+    program = oq.QuantumProgram.capture(tape, framework="pennylane")
+    np.testing.assert_array_equal(np.asarray(program.run(shots=7, seed=13)).reshape(-1), [1] * 7)
+    tape = qml.tape.QuantumScript([qml.Identity(), qml.Identity(wires=[0, 2])])
+    ir = oq.QuantumProgram.capture(tape, framework="pennylane").to_ir()
+    assert ir.num_qubits == 2 and all(op.name == "id" for op in ir.operations)
+
+
 def test_core_ir_program_compilation_without_optional_sdk():
     circuit = oq.CircuitBuilder(2).h(0).cx(0, 1).build()
     result = oq.compile_program(circuit, target="json")

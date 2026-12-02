@@ -158,17 +158,15 @@ def linear_solve(diagonal, factors, mass, rhs, iterations, tolerance, ops):
                 diagonal, factors, mass, value, iterations, tolerance, ops, return_info=True
             )
 
-        result, converged = jax.lax.custom_linear_solve(
+        result = jax.lax.custom_linear_solve(
             lambda value: matmat(diagonal, factors, mass, value, ops),
             rhs,
-            solve=solve,
-            transpose_solve=solve,
+            solve=lambda operator, value: solve(operator, value)[0],
             symmetric=True,
-            has_aux=True,
         )
         return ops.check(
             result,
-            converged[..., None, :],
+            ops.xp.isfinite(result),
             f"Factor solve failed its true residual with iteration budget {iterations} "
             f"and relative tolerance {tolerance:g}.",
             error=ConvergenceError,

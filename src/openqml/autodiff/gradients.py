@@ -87,11 +87,17 @@ class ShiftPlan:
 
     def __post_init__(self):
         _require_circuit(self.circuit)
+        from ..ir._control import flatten_static_control
+
         symbols = self.circuit.parameters
         names = _names(self.parameters, symbols)
         obs = _observables(self.observables, self.circuit.num_qubits, label="Shift")
         size = integer(self.max_reuse_rows, "max_reuse_rows", 1)
         ExecutionOptions(self.max_qubits, self.max_memory_mb, self.seed, self.max_branches)
+        source = self.circuit
+        if source.has_runtime_control and names:
+            work = get_compute_kernel()._prepare_budget(self.max_memory_mb).max_bytes // 256
+            source = flatten_static_control(source, max_work=min(100_000, work))
         tensor = isinstance(self.backend, str) and self.backend in {"torch", "jax"}
         backend = self.backend if tensor else get_backend(self.backend)
         if not tensor:
@@ -113,7 +119,7 @@ class ShiftPlan:
                 backend = resolve_backend(
                     backend,
                     "expectations",
-                    [self.circuit],
+                    [source],
                     obs,
                     options=ExecutionOptions(
                         self.max_qubits, self.max_memory_mb, self.seed, self.max_branches
@@ -133,7 +139,7 @@ class ShiftPlan:
         prepare = None if tensor else getattr(backend, "prepare_gradient_circuit", None)
         if prepare is not None and not callable(prepare):
             raise ValidationError("prepare_gradient_circuit must be callable.")
-        lowered = self.circuit if prepare is None else prepare(self.circuit)
+        lowered = source if prepare is None else prepare(source)
         if (
             not isinstance(lowered, Circuit)
             or lowered.num_qubits != self.circuit.num_qubits
@@ -144,10 +150,19 @@ class ShiftPlan:
             )
         positions = {name: index for index, name in enumerate(names)}
         derivatives, occurrences = {}, []
+        loop_blocks = set()
         for path, op in lowered.walk_operations():
+            if op.name == "while_loop":
+                loop_blocks.add(path + (0,))
             for index, angle in enumerate(op.params):
+                selected = angle.parameters & positions.keys()
+                if selected and any(path[:i] in loop_blocks for i in range(2, len(path), 2)):
+                    raise ValidationError(
+                        "Parameter shifts inside runtime loops can shift a gate multiple times. "
+                        "Use native Torch/JAX differentiation for feedback loops."
+                    )
                 partials = []
-                for name in sorted(angle.parameters & positions.keys(), key=positions.__getitem__):
+                for name in sorted(selected, key=positions.__getitem__):
                     key = (id(angle), name)
                     if key not in derivatives:
                         derivative = angle.derivative(name)

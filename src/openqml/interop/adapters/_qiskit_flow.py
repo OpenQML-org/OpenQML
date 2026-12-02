@@ -267,7 +267,7 @@ class _Lowering:
             Parameter,
             SwitchCaseOp,
         )
-        from qiskit.circuit.classical import expr
+        from qiskit.circuit.classical import expr, types
 
         from .qiskit import from_qiskit
 
@@ -372,7 +372,9 @@ class _Lowering:
                             branches.append((int(value), payload))
                 for value, payload in reversed(branches):
                     fallback = self.guard(
-                        expr.equal(target, value)
+                        expr.equal(
+                            target, bool(value) if isinstance(target.type, types.Bool) else value
+                        )
                         if isinstance(target, expr.Var)
                         else (target, value),
                         native,

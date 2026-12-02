@@ -13,7 +13,7 @@ import numpy as np
 from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, _require_circuit, integer
-from ..ir.observables import Hamiltonian, _masks
+from ..ir.observables import _dense_word, _masks, _pauli_terms
 from ..sim._device_ops import matrix_cotangent
 from ..sim.dense import (
     _X,
@@ -130,15 +130,17 @@ def _weighted_pauli_action(state, terms):
 
 
 def _observable_action(state, observable):
-    terms = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
-    return _weighted_pauli_action(state, ((term.paulis, term.coefficient) for term in terms))
+    return _weighted_pauli_action(
+        state, ((_dense_word(term), term.coefficient) for term in _pauli_terms(observable))
+    )
 
 
 def _costate(state, observables, cotangents):
     terms = {}
     for j, observable in enumerate(observables):
-        for term in observable.terms if isinstance(observable, Hamiltonian) else (observable,):
-            terms[term.paulis] = terms.get(term.paulis, 0.0) + cotangents[:, j] * term.coefficient
+        for term in _pauli_terms(observable):
+            word = _dense_word(term)
+            terms[word] = terms.get(word, 0.0) + cotangents[:, j] * term.coefficient
     return _weighted_pauli_action(state, terms.items())
 
 

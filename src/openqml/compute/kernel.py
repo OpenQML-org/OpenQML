@@ -38,7 +38,21 @@ __all__ = (
 
 def _torch_compiling():
     torch = sys.modules.get("torch")
-    return torch is not None and torch._dynamo.is_compiling()
+    if torch is None or not torch._dynamo.is_compiling():
+        return False
+    from ._torch import _dynamo_tracing
+
+    return _dynamo_tracing()
+
+
+def _torch_transforming(torch):
+    return torch._C._are_functorch_transforms_active()
+
+
+def _jax_tracing():
+    from jax._src.core import trace_state_clean
+
+    return not trace_state_clean()
 
 
 def _torch_capturing(value):
@@ -46,7 +60,8 @@ def _torch_capturing(value):
     # Legacy Dynamo may run an autograd function on fake inputs outside its
     # bytecode tracer, including while it inspects the backward graph.
     return _torch_compiling() or (
-        torch is not None and isinstance(value, torch._subclasses.FakeTensor)
+        torch is not None
+        and (isinstance(value, torch._subclasses.FakeTensor) or _torch_transforming(torch))
     )
 
 
@@ -64,6 +79,29 @@ def _array_backend(value):
         if jax is not None and isinstance(value, (jax.Array, jax.core.Tracer)):
             return "jax"
     return "numpy"
+
+
+def _namespace(xp, backend, *values):
+    if backend is None:
+        if xp is np:
+            return np, "numpy"
+        if xp is not None:
+            return xp, "torch" if xp.__name__ == "torch" else "jax"
+        backend = "numpy"
+        for value in values:
+            name = _array_backend(value)
+            if name != "numpy":
+                if backend != "numpy" and backend != name:
+                    raise ValidationError("Use one tensor framework per computation.")
+                backend = name
+    if xp is None:
+        if backend == "torch":
+            import torch as xp
+        elif backend == "jax":
+            import jax.numpy as xp
+        else:
+            xp = np
+    return xp, backend
 
 
 @lru_cache(maxsize=1)
@@ -427,9 +465,9 @@ class ComputeKernel:
             elif required > self._memory_bytes:
                 raise ResourceError("Compute workspace exceeds the budget.")
 
-    def asarray(self, value, *, xp=None, backend="numpy", dtype=None, like=None, device=None):
+    def asarray(self, value, *, xp=None, backend=None, dtype=None, like=None, device=None):
         """Convert once, preserving native device placement and differentiation."""
-        xp = np if xp is None else xp
+        xp, backend = _namespace(xp, backend, value, like)
         if backend == "torch":
             if isinstance(value, np.ndarray):
                 if not _torch_compiling() and (
@@ -449,7 +487,8 @@ class ComputeKernel:
             if (
                 not traced
                 and not isinstance(like, jax.core.Tracer)
-                and isinstance(getattr(like, "sharding", None), jax.sharding.SingleDeviceSharding)
+                and getattr(like, "sharding", None) is not None
+                and len(like.sharding.device_set) == 1
             ):
                 if _jax_asarray_device():
                     return xp.asarray(value, dtype=dtype, device=like.sharding)
@@ -457,7 +496,7 @@ class ComputeKernel:
         return xp.asarray(value, dtype=dtype)
 
     def matmul(self, left, right, *, xp=None, out=None):
-        xp = np if xp is None else xp
+        xp, _ = _namespace(xp, None, left, right, out)
         if xp is np:
             left, right = np.asarray(left), np.asarray(right)
         if self.policy.max_memory_mb is not None and left.ndim and right.ndim:
@@ -470,8 +509,8 @@ class ComputeKernel:
             self._workspace((left, right), shape)
         return xp.matmul(left, right) if out is None else xp.matmul(left, right, out=out)
 
-    def einsum(self, equation, *operands, xp=None, backend="numpy"):
-        xp = np if xp is None else xp
+    def einsum(self, equation, *operands, xp=None, backend=None):
+        xp, backend = _namespace(xp, backend, *operands)
         if backend == "numpy":
             operands = tuple(np.asarray(v) for v in operands)
         if self.policy.max_memory_mb is not None:
@@ -520,9 +559,9 @@ class ComputeKernel:
             return path.apply(*operands)
         return np.einsum(equation, *operands, optimize=list(path))
 
-    def check(self, value, valid, message, *, xp=None, backend="numpy", error=ValidationError):
+    def check(self, value, valid, message, *, xp=None, backend=None, error=ValidationError):
         """Raise eagerly; compiled invalid lanes remain visibly non-finite."""
-        xp = np if xp is None else xp
+        xp, backend = _namespace(xp, backend, value, valid)
         traced = False
         if backend == "torch":
             traced = _torch_capturing(valid)
@@ -536,7 +575,8 @@ class ComputeKernel:
             return value
         label = f"[OpenQML:{error.__name__}] {message}"
         if backend == "torch":
-            xp._assert_async(xp.all(valid), label)
+            if _torch_compiling() or not _torch_transforming(xp):
+                xp._assert_async(xp.all(valid), label)
         else:
             if _CHECKED_JAX_CONTEXT.get():
                 from jax.experimental import checkify
@@ -544,8 +584,8 @@ class ComputeKernel:
                 checkify.debug_check(xp.all(valid), label)
         return xp.where(valid, value, float("nan"))
 
-    def finite(self, value, *, xp=None, backend="numpy", error=NumericalError):
-        xp = np if xp is None else xp
+    def finite(self, value, *, xp=None, backend=None, error=NumericalError):
+        xp, backend = _namespace(xp, backend, value)
         return self.check(
             value,
             xp.isfinite(value),
@@ -555,8 +595,8 @@ class ComputeKernel:
             error=error,
         )
 
-    def solve(self, matrix, rhs, *, xp=None, backend="numpy"):
-        xp = np if xp is None else xp
+    def solve(self, matrix, rhs, *, xp=None, backend=None):
+        xp, backend = _namespace(xp, backend, matrix, rhs)
         if backend == "numpy":
             matrix, rhs = np.asarray(matrix), np.asarray(rhs)
         self._workspace((matrix, rhs), tuple(rhs.shape), buffers=2)
@@ -572,9 +612,9 @@ class ComputeKernel:
             raise NumericalError("Linear system is singular or its factorization failed.") from exc
         return self.finite(result, xp=xp, backend=backend)
 
-    def factorized_solve(self, matrix, *, xp=None, backend="numpy"):
+    def factorized_solve(self, matrix, *, xp=None, backend=None):
         """Reuse a native pivoted LU within one forward, never in a plan cache."""
-        xp = np if xp is None else xp
+        xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
             matrix = np.asarray(matrix)
         if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
@@ -608,7 +648,10 @@ class ComputeKernel:
             self._workspace((matrix, lu, pivots, rhs), tuple(rhs.shape), buffers=2)
             rhs = self.finite(rhs, xp=xp, backend=backend)
             if backend == "torch":
-                result = xp.linalg.lu_solve(lu, pivots, rhs)
+                vector = rhs.ndim == 1 or rhs.shape == matrix.shape[:-1]
+                result = xp.linalg.lu_solve(lu, pivots, rhs[..., None] if vector else rhs)
+                if vector:
+                    result = result.squeeze(-1)
             else:
                 from jax.scipy.linalg import lu_solve
 
@@ -617,8 +660,8 @@ class ComputeKernel:
 
         return apply
 
-    def svd(self, matrix, *, xp=None, backend="numpy", full_matrices=False):
-        xp = np if xp is None else xp
+    def svd(self, matrix, *, xp=None, backend=None, full_matrices=False):
+        xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
             matrix = np.asarray(matrix)
         if matrix.ndim < 2:
@@ -640,10 +683,10 @@ class ComputeKernel:
             raise NumericalError("Singular-value decomposition did not converge.") from exc
         return tuple(self.finite(v, xp=xp, backend=backend) for v in values)
 
-    def norm(self, value, *, xp=None, backend="numpy", axis=None, keepdims=False):
+    def norm(self, value, *, xp=None, backend=None, axis=None, keepdims=False):
         from ._norms import vector_norm
 
-        xp = np if xp is None else xp
+        xp, backend = _namespace(xp, backend, value)
         return vector_norm(value, xp, backend, axis=axis, keepdims=keepdims)
 
 
@@ -756,6 +799,15 @@ class KernelOps:
     def norm(self, value, axis=-1):
         return self.kernel.norm(value, xp=self.xp, backend=self.backend, axis=axis)
 
+    def stop(self, value):
+        if self.backend == "torch":
+            return value.detach()
+        if self.backend == "jax":
+            import jax
+
+            return jax.lax.stop_gradient(value)
+        return value
+
 
 class RealOps(KernelOps):
     def __init__(self, like):
@@ -782,15 +834,6 @@ class RealOps(KernelOps):
             like=self.like,
             dtype=(self.xp.bool if self.name == "torch" else bool) if boolean else self.like.dtype,
         )
-
-    def stop(self, value):
-        if self.name == "torch":
-            return value.detach()
-        if self.name == "jax":
-            import jax
-
-            return jax.lax.stop_gradient(value)
-        return value
 
     def cat(self, values, axis=0):
         if self.name == "torch":

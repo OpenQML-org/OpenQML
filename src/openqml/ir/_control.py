@@ -14,9 +14,13 @@ class RuntimeIndexError(ValidationError):
 
 
 def validate_loop_scope(circuit):
-    pending = [(circuit, False)]
+    pending, seen = [(circuit, False)], set()
     while pending:
         body, inside = pending.pop()
+        identity = id(body), inside
+        if identity in seen:
+            continue
+        seen.add(identity)
         for op in body.operations:
             if op.name in {"break_loop", "continue_loop"} and not inside:
                 raise conversion_error(
@@ -57,13 +61,13 @@ def control_program(circuit, limit):
     return entry, tuple(code)
 
 
-def flatten_static_control(circuit):
+def flatten_static_control(circuit, max_work=100_000):
     """Resolve loops whose execution and exits are independent of measurement."""
     if not circuit.has_runtime_control:
         return circuit
     validate_loop_scope(circuit)
-    unknown, operations = set(), []
-    phase = Expression()
+    unknown, ones, operations = set(), set(), []
+    phase, work = Expression(), 0
 
     class Unresolved(Exception):
         pass
@@ -73,25 +77,40 @@ def flatten_static_control(circuit):
             return True
         if unknown.intersection(condition.bits):
             raise Unresolved
-        return condition.value == 0
+        return condition.matches(ones)
 
     def block(body):
-        nonlocal phase
+        nonlocal phase, work
         phase += body.global_phase
         for op in body.operations:
+            work += 1
+            if work > max_work:
+                raise Unresolved
             match op.name:
                 case "if_else":
                     exit_kind = block(op.blocks[0 if guard(op.condition) else 1])
                     if exit_kind:
                         return exit_kind
                 case "while_loop":
-                    if guard(op.condition):
+                    while guard(op.condition):
+                        before = frozenset(ones), frozenset(unknown)
                         exit_kind = block(op.blocks[0])
-                        if exit_kind != "break_loop" and guard(op.condition):
+                        work += 1
+                        if exit_kind == "break_loop":
+                            break
+                        if work > max_work or before == (ones, unknown):
                             raise Unresolved
                 case "break_loop" | "continue_loop":
                     return op.name
-                case "classical_set" | "index_error":
+                case "classical_set":
+                    target = op.clbits[0]
+                    unknown.discard(target)
+                    if op.params[0].constant:
+                        ones.add(target)
+                    else:
+                        ones.discard(target)
+                    operations.append(op)
+                case "index_error":
                     raise Unresolved
                 case _:
                     if op.name == "measure":

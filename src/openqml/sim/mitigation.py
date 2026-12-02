@@ -209,6 +209,7 @@ class ReadoutMitigation:
         )
         block_size = min(4096, max(1, (int(budget * 2**20) - static) // per_row))
         mean, m2, total = np.zeros(len(terms)), np.zeros(len(terms)), 0.0
+        _, powers = np.frexp([max((abs(c) for c, _ in group), default=0) for group in terms])
         iterator = iter(counts.items())
         while block := list(islice(iterator, block_size)):
             bits = np.frombuffer("".join(key for key, _ in block).encode("ascii"), np.uint8)
@@ -221,19 +222,28 @@ class ReadoutMitigation:
             scores = np.zeros((len(block), len(terms)))
             for j, group in enumerate(terms):
                 for coefficient, support in group:
-                    product = np.full(len(block), coefficient)
+                    product = np.full(len(block), np.ldexp(coefficient, -powers[j]))
                     for wire in support:
                         product *= weights[:, wire]
                     scores[:, j] += product
-            local_mean = kernel.einsum("b,bm->m", frequency / count, scores)
-            centered = scores - local_mean
-            local_m2 = kernel.einsum("b,bm,bm->m", frequency, centered, centered)
+            origin = scores[np.argmax(frequency)]
+            centered = scores - origin
+            local_delta = kernel.einsum("b,bm->m", frequency / count, centered)
+            centered -= local_delta
+            local_mean = local_delta + origin
+            local_m2 = kernel.einsum("b,bm,bm->m", frequency / shots, centered, centered)
             delta = local_mean - mean
             combined = total + count
-            m2 += local_m2 + delta**2 * (total * count / combined)
+            m2 += local_m2
+            if total:
+                m2 += delta**2 * (total / shots * count / combined)
             mean += delta * (count / combined)
             total = combined
-        errors = np.sqrt(np.maximum(m2, 0) / shots / (shots - 1)) if shots > 1 else None
+        with np.errstate(over="ignore"):
+            mean = np.ldexp(mean, powers)
+            errors = (
+                np.ldexp(np.sqrt(np.maximum(m2, 0) / (shots - 1)), powers) if shots > 1 else None
+            )
         return MitigatedEstimate(
             kernel.finite(mean),
             None if errors is None else kernel.finite(errors),

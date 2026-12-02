@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel, memory_budget
-from ..errors import ResourceError, ValidationError
+from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
 from ..sim.dense import _TensorOps
@@ -81,12 +81,21 @@ class QuantumPOVMPlan:
         frame = _real_tensor(frame, ops)
         if frame.shape != self.parameter_shape:
             raise ValidationError("POVM frame must have shape [outcomes,d,d,2].")
-        a = frame[..., 0] + 1j * frame[..., 1]
+        xp = ops.xp
+        largest = xp.amax(xp.abs(frame)) if backend == "torch" else xp.max(xp.abs(frame))
+        scale = ops.stop(xp.maximum(largest, ops.array(1, real_value=True)))
+        scaled = frame / scale
+        a = scaled[..., 0] + 1j * scaled[..., 1]
         gram = ops.einsum("kac,kbc->ab", a, ops.conj(a))
         d = gram.shape[-1]
-        alpha = self.regularization * (1 + ops.real(ops.einsum("ii->", gram)) / d)
+        alpha = self.regularization * ((1 / scale) ** 2 + ops.real(ops.einsum("ii->", gram)) / d)
         identity = ops.array(np.eye(d))
-        inverse = ops.solve(ops.xp.linalg.cholesky(gram + alpha * identity), identity)
+        try:
+            inverse = ops.solve(xp.linalg.cholesky(gram + alpha * identity), identity)
+        except (np.linalg.LinAlgError, RuntimeError) as exc:
+            if type(exc).__name__ not in {"LinAlgError", "_LinAlgError"}:
+                raise
+            raise NumericalError("POVM frame could not be whitened in this precision.") from exc
         weights = ops.matmul(inverse, a)
         assignment = np.zeros((d, self.outcomes))
         assignment[np.arange(d), np.arange(d) % self.outcomes] = 1

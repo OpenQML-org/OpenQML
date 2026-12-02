@@ -1,5 +1,6 @@
 """Conditional GBM barrier payoffs without a time-stepped path register."""
 
+import math
 from dataclasses import dataclass
 
 from ..errors import ValidationError
@@ -45,12 +46,6 @@ class BarrierOption:
             )
             parameters.append(value[..., None] if terminal.ndim else value)
         spot, strike, barrier, volatility, maturity = parameters
-        variance = volatility * volatility * maturity
-        variance = ops.check(
-            variance,
-            ops.xp.isfinite(variance) & (variance > 0),
-            "GBM log-variance must be finite and positive.",
-        )
         if self.direction == "up":
             start = ops.xp.log(barrier) - ops.xp.log(spot)
             end = ops.xp.log(barrier) - ops.xp.log(terminal)
@@ -58,7 +53,21 @@ class BarrierOption:
             start = ops.xp.log(spot) - ops.xp.log(barrier)
             end = ops.xp.log(terminal) - ops.xp.log(barrier)
         active = (start > 0) & (end > 0)
-        exponent = -2 * ops.maximum(start, 0) * ops.maximum(end, 0) / variance
+        xp = ops.xp
+
+        def logarithm(start, end, vol, duration, mask):
+            return (
+                math.log(2)
+                + xp.log(xp.where(mask, start, 1))
+                + xp.log(xp.where(mask, end, 1))
+                - 2 * xp.log(xp.where(mask, vol, 1))
+                - xp.log(xp.where(mask, duration, 1))
+            )
+
+        range_check = logarithm(*(ops.stop(v) for v in (start, end, volatility, maturity)), active)
+        smooth = active & (range_check < math.log(745))
+        exponent = -xp.exp(logarithm(start, end, volatility, maturity, smooth))
+        exponent = xp.where(smooth, exponent, -float("inf"))
         return ops, terminal, strike, active, exponent
 
     def survival_probability(self, terminal):

@@ -30,7 +30,13 @@ from .costs import (
     estimate_cost,
     select_cost,
 )
-from .recovery import CircuitBreaker, PendingBatch, RecoveryPolicy, recovery_context
+from .recovery import (
+    BackendUnavailableError,
+    CircuitBreaker,
+    PendingBatch,
+    RecoveryPolicy,
+    recovery_context,
+)
 
 __all__ = (
     "BackendCapabilities",
@@ -56,6 +62,23 @@ __all__ = (
 )
 
 _RUNTIME_CONTEXT = ContextVar("openqml_runtime_backend", default=None)
+_UNSET = object()
+
+
+def _preflight(device, check):
+    """Classify remote availability/quote failures before any billable call."""
+    try:
+        return check()
+    except Exception as exc:
+        recovery = getattr(device, "recovery", None)
+        if device.capabilities.device_type == "QPU" and (
+            isinstance(exc, (BackendError, OSError))
+            or (recovery or RecoveryPolicy()).transient(exc)
+        ):
+            raise BackendUnavailableError(
+                f"Provider {device.name!r} preflight failed: {exc}"
+            ) from exc
+        raise
 
 
 @dataclass(frozen=True)
@@ -132,17 +155,29 @@ class QPUBackend:
 
     def __getattr__(self, name):
         implementation = getattr(object.__getattribute__(self, "backend"), name)
-        if name in {"run", "run_density", "expectations_batch", "sample_batch"} and callable(
-            implementation
-        ):
+        if name in {
+            "run",
+            "run_density",
+            "run_batch",
+            "expectations_batch",
+            "sample_batch",
+            "submit_expectations",
+            "submit_samples",
+        } and callable(implementation):
 
             def invoke(*args, **kwargs):
                 probe = self._breaker.acquire()
                 try:
                     with recovery_context(self.recovery):
                         result = implementation(*args, **kwargs)
-                except Exception as exc:
-                    if self.recovery.transient(exc) or isinstance(exc, BackendError):
+                except BaseException as exc:
+                    if isinstance(exc, Exception) and (
+                        self.recovery.transient(exc)
+                        or (
+                            isinstance(exc, BackendError)
+                            and not isinstance(exc, BackendUnavailableError)
+                        )
+                    ):
                         self._breaker.failure()
                     elif probe:
                         self._breaker.abandon_probe()
@@ -154,15 +189,36 @@ class QPUBackend:
         return implementation
 
 
-def register_qpu_backend(backend, *, available=True, replace=False, profile=None, recovery=None):
+def register_qpu_backend(
+    backend, *, available=_UNSET, replace=False, profile=_UNSET, recovery=None
+):
     """Register configured hardware; auto requires a fresh cost/quality quote."""
     from .backends import register_backend
 
-    if profile is not None and not isinstance(profile, ExecutionProfile) and not callable(profile):
+    if (
+        profile is not _UNSET
+        and profile is not None
+        and not isinstance(profile, ExecutionProfile)
+        and not callable(profile)
+    ):
         raise ValidationError("profile must be ExecutionProfile or a read-only quote callback.")
-    wrapped = QPUBackend(
-        backend, available, profile, RecoveryPolicy() if recovery is None else recovery
-    )
+    if isinstance(backend, QPUBackend):
+        from dataclasses import replace as amend
+
+        wrapped = amend(
+            backend,
+            available=backend.available if available is _UNSET else available,
+            execution_profile=backend.execution_profile if profile is _UNSET else profile,
+            recovery=backend.recovery if recovery is None else recovery,
+            _breaker=backend._breaker if recovery is None else None,
+        )
+    else:
+        wrapped = QPUBackend(
+            backend,
+            True if available is _UNSET else available,
+            None if profile is _UNSET else profile,
+            RecoveryPolicy() if recovery is None else recovery,
+        )
     register_backend(wrapped, replace=replace)
     return wrapped
 
@@ -195,6 +251,7 @@ class PriorityBackend:
             channels=True,
             reset=True,
             classical_control=True,
+            runtime_index_checks=True,
             mid_circuit_measurements=True,
             measurement_expectations=True,
         )
@@ -292,7 +349,7 @@ class PriorityBackend:
                 caps = device.capabilities
                 if allowed_devices is not None and caps.device_type not in allowed_devices:
                     raise ResourceError("Device is outside the required execution contract.")
-                available = getattr(device, "is_available", lambda: True)()
+                available = _preflight(device, getattr(device, "is_available", lambda: True))
                 if type(available) is not bool:
                     raise ValidationError("Device availability must be a boolean.")
                 if not available:
@@ -329,8 +386,14 @@ class PriorityBackend:
                     decompose(circuit, basis=caps.gates)
                 admit = getattr(device, "admit", None)
                 if admit is not None:
-                    admit(task, circuits, observables, options=options)
-            except (MissingDependencyError, ResourceError, ConversionError, ValidationError) as exc:
+                    _preflight(device, partial(admit, task, circuits, observables, options=options))
+            except (
+                MissingDependencyError,
+                ResourceError,
+                ConversionError,
+                ValidationError,
+                BackendUnavailableError,
+            ) as exc:
                 candidates.append(
                     DispatchCandidate(device.name, device.capabilities.device_type, False, str(exc))
                 )
@@ -442,10 +505,17 @@ class CostAwareBackend(PriorityBackend):
             raise ValidationError("ledger must be BudgetLedger or None.")
         object.__setattr__(self, "profiles", MappingProxyType(profiles))
 
+    def __getstate__(self):
+        return {**self.__dict__, "profiles": dict(self.profiles)}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__post_init__()
+
     def _quote(self, device, request):
         profile = self.profiles.get(device.name, getattr(device, "execution_profile", None))
         if callable(profile):
-            profile = profile(request)
+            profile = _preflight(device, lambda: profile(request))
         if profile is None:
             raise ResourceError("No workload cost/quality profile; QPU capability is not a quote.")
         if not isinstance(profile, ExecutionProfile):
@@ -472,10 +542,13 @@ class CostAwareBackend(PriorityBackend):
         )
         key = (*_feedback_key(device, request, cost.shots), profile.source)
         median, upper, count = self.feedback.correction(key)
+        classical = request.workload.steps * request.workload.classical_seconds_per_step
+        margin = 1 + self.policy.risk_sigma * profile.relative_uncertainty
         corrected = replace(
             cost,
-            seconds=cost.seconds * median,
-            upper_seconds=cost.upper_seconds * upper,
+            seconds=max(0, cost.seconds - classical) * median + classical,
+            upper_seconds=max(0, cost.upper_seconds - classical * margin) * upper
+            + classical * margin,
             observations=count,
         )
         if request.workload.execution_batches is not None:
@@ -486,7 +559,7 @@ class CostAwareBackend(PriorityBackend):
             and self.ledger.reserved + corrected.upper_cost > self.ledger.limit
         ):
             raise ResourceError("Forecast exceeds the remaining session spending budget.")
-        return profile, corrected, key
+        return profile, corrected, key, cost
 
     def _phase_feedback(self, device, profile, request, cost, exact):
         """Correct known sequential call phases using their own observed batch classes."""
@@ -519,7 +592,12 @@ class CostAwareBackend(PriorityBackend):
         count = max(1, math.prod(shape))
         if count * 8 * (1 + len(bindings or {})) > memory_budget(options.max_memory_mb) * 2**20:
             raise ResourceError("Native batch metadata exceeds the memory budget.")
-        work = replace(self.workload, batch_size=max(self.workload.batch_size or 0, count))
+        previous = self.workload
+        batch_size = max(previous.batch_size or sum(previous.execution_batches or ()), count)
+        batches = previous.execution_batches
+        if batches is not None and sum(batches) != batch_size:
+            batches = None
+        work = replace(previous, batch_size=batch_size, execution_batches=batches)
         return self.plan([circuit], task=task, options=options, workload=work), count
 
     def plan(
@@ -572,8 +650,8 @@ class CostAwareBackend(PriorityBackend):
         )
         for device in devices:
             try:
-                profile, cost, key = self._quote(device, request)
-            except ResourceError as exc:
+                profile, cost, key, _ = self._quote(device, request)
+            except (ResourceError, BackendUnavailableError, ValidationError) as exc:
                 missing = (
                     device.name not in self.profiles
                     and getattr(device, "execution_profile", None) is None
@@ -658,51 +736,75 @@ class _ObservedBackend:
         return getattr(self.backend, name)
 
     @compute_operation
-    def _invoke(self, method, circuits, *args, options, callback=None):
+    def _invoke(self, method, circuits, *args, options, callback=None, retry=False):
+        task = {
+            "expectations_batch": "expectations",
+            "sample_batch": "sampling",
+            "run": "statevector",
+            "run_density": "density",
+        }.get(method, self.task)
+        observables = tuple(args[1]) if task == "expectations" and method else self.observables
+        shots = args[1] if method == "sample_batch" else self.shots
         request = SchedulingRequest(
-            tuple(circuits),
-            self.observables,
-            self.task,
+            circuits,
+            observables,
+            task,
             options,
             TrainingWorkload(),
-            self.shots or None,
+            shots or None,
         )
         # Refresh queue/calibration quotes at each actual submission, including
         # a ShiftPlan pinned for training. Never migrate its noise model mid-VJP.
-        profile, cost, key = self.scheduler._quote(self.backend, request)
         ledger = self.scheduler.ledger
-        if ledger is not None:
-            ledger.reserve(cost.upper_cost)
-        start = time.perf_counter()
         try:
-            result = self._dispatch(method, args, request, profile, options, callback)
-        except Exception as exc:
-            if ledger is not None and getattr(exc, "submitted", None) is False:
-                ledger._release_unsubmitted(cost.upper_cost)
+            profile, cost, key, raw = self.scheduler._quote(self.backend, request)
+            if ledger is not None:
+                ledger.reserve(cost.upper_cost)
+        except ResourceError as exc:
+            if retry:
+                raise BackendUnavailableError(str(exc)) from exc
             raise
-        raw = estimate_cost(
-            profile,
-            request,
-            self.scheduler.policy,
-            exact=self.task in {"statevector", "density"}
-            or (self.task == "expectations" and self.backend.capabilities.exact_expectations),
-        )
+        start = time.perf_counter()
+        if (
+            method in {"expectations_batch", "sample_batch"}
+            and len(circuits) > profile.max_batch_size
+        ):
+            result = self._dispatch_batches(method, args, circuits, profile, options, cost)
+        else:
+            try:
+                call = callback or partial(getattr(self.backend, method), *args, options=options)
+            except BaseException:
+                if ledger is not None:
+                    ledger._release_unsubmitted(cost.upper_cost)
+                raise
+            result = self._submit(call, profile, cost.upper_cost)
         self.scheduler.feedback.observe(key, raw.seconds, time.perf_counter() - start)
         return result
 
-    def _dispatch(self, method, args, request, profile, options, callback):
-        if callback is not None:
-            return callback()
-        if (
-            method in {"expectations_batch", "sample_batch"}
-            and len(request.circuits) > profile.max_batch_size
-        ):
-            chunks = [
-                request.circuits[i : i + profile.max_batch_size]
-                for i in range(0, len(request.circuits), profile.max_batch_size)
-            ]
-            import numpy as np
+    def _submit(self, call, profile, charge):
+        ledger = self.scheduler.ledger
+        try:
+            try:
+                profile.check_fresh()
+            except ResourceError as exc:
+                raise BackendUnavailableError(str(exc)) from exc
+            return call()
+        except BaseException as exc:
+            if ledger is not None and getattr(exc, "submitted", None) is False:
+                ledger._release_unsubmitted(charge)
+            raise
 
+    def _dispatch_batches(self, method, args, circuits, profile, options, cost):
+        import numpy as np
+
+        from ..sim._cuda import CUDABackend
+
+        ledger = self.scheduler.ledger
+        try:
+            chunks = [
+                circuits[i : i + profile.max_batch_size]
+                for i in range(0, len(circuits), profile.max_batch_size)
+            ]
             seeds = (
                 [None] * len(chunks)
                 if options.seed is None
@@ -711,63 +813,72 @@ class _ObservedBackend:
                     for seed in np.random.SeedSequence(options.seed).spawn(len(chunks))
                 ]
             )
+            locals_ = [replace(options, seed=seed) for seed in seeds]
             gpu = None
-            from ..sim._cuda import CUDABackend
-
             if isinstance(self.backend, CUDABackend):
                 import torch
 
-                selected = (
-                    None if self.backend.device is None else torch.device(self.backend.device)
-                )
-                gpu = (
-                    torch.cuda.current_device()
-                    if selected is None or selected.index is None
-                    else selected.index
-                )
+                selected = torch.device(self.backend.device or "cuda")
+                gpu = torch.cuda.current_device() if selected.index is None else selected.index
+            implementation = getattr(self.backend, method)
+            # Billing consists of one job fee per chunk plus a per-row charge.
+            job = profile.cost_per_job * (
+                1 + self.scheduler.policy.risk_sigma * profile.relative_uncertainty
+            )
+            variable = max(0, cost.upper_cost - len(chunks) * job)
+            charges = [job + variable * (len(chunk) / len(circuits)) for chunk in chunks[:-1]]
+            charges.append(max(0, cost.upper_cost - sum(charges)))
+        except BaseException:
+            if ledger is not None:
+                ledger._release_unsubmitted(cost.upper_cost)
+            raise
 
-            def submit(index, chunk):
-                profile.check_fresh()
-                local = replace(options, seed=seeds[index])
-                with nullcontext() if gpu is None else torch.cuda.device(gpu):
-                    return getattr(self.backend, method)(chunk, *args[1:], options=local)
+        def execute(index):
+            with nullcontext() if gpu is None else torch.cuda.device(gpu):
+                return implementation(chunks[index], *args[1:], options=locals_[index])
 
-            def combine(results):
-                return (
-                    np.concatenate(results, axis=0)
-                    if method == "expectations_batch"
-                    else [row for chunk in results for row in chunk]
-                )
+        def submit(index):
+            return self._submit(partial(execute, index), profile, charges[index])
 
-            calls = [
-                partial(copy_context().run, submit, i, chunk) for i, chunk in enumerate(chunks)
-            ]
-            pending = PendingBatch(calls, combine)
-            if profile.concurrency == 1:
-                for i, call in enumerate(calls):
-                    pending.take(i, call)
-            else:
-                pool = ThreadPoolExecutor(max_workers=min(profile.concurrency, len(chunks)))
-                try:
-                    futures = [pool.submit(pending.take, i, call) for i, call in enumerate(calls)]
-                    for future in futures:
-                        future.result()
-                finally:
-                    pool.shutdown(wait=True, cancel_futures=True)
-            return pending.assemble()
-        return getattr(self.backend, method)(*args, options=options)
+        def resume(index):
+            chunk = chunks[index]
+            return self._invoke(method, chunk, chunk, *args[1:], options=locals_[index], retry=True)
+
+        def combine(results):
+            return (
+                np.concatenate(results, axis=0)
+                if method == "expectations_batch"
+                else [row for chunk in results for row in chunk]
+            )
+
+        indices = range(len(chunks))
+        calls = [partial(copy_context().run, submit, i) for i in indices]
+        pending = PendingBatch([partial(copy_context().run, resume, i) for i in indices], combine)
+        if profile.concurrency == 1:
+            for i, call in enumerate(calls):
+                pending.take(i, call)
+        else:
+            with ThreadPoolExecutor(max_workers=min(profile.concurrency, len(chunks))) as pool:
+                futures = [pool.submit(pending.take, i, call) for i, call in enumerate(calls)]
+                for future in futures:
+                    future.result()
+        return pending.assemble()
 
     def expectations_batch(self, circuits, observables, *, options):
+        circuits, observables = tuple(circuits), tuple(observables)
         return self._invoke("expectations_batch", circuits, circuits, observables, options=options)
 
     def sample_batch(self, circuits, shots, *, options):
+        from ._validation import validate_shots
+
+        shots, circuits = validate_shots(shots), tuple(circuits)
         return self._invoke("sample_batch", circuits, circuits, shots, options=options)
 
     def run(self, circuit, *, options):
-        return self._invoke("run", [circuit], circuit, options=options)
+        return self._invoke("run", (circuit,), circuit, options=options)
 
     def run_density(self, circuit, *, options):
-        return self._invoke("run_density", [circuit], circuit, options=options)
+        return self._invoke("run_density", (circuit,), circuit, options=options)
 
     def run_native(self, callback, circuit, rows, *, options):
         return self._invoke(None, (circuit,) * rows, options=options, callback=callback)

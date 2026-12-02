@@ -47,6 +47,7 @@ class QuantumCellSpec:
     memory_qubits: int = 0
     visible_qubits: int = 0
     encoding_version: int = field(default=2, kw_only=True, repr=False)
+    pooling_version: int = field(default=2, kw_only=True, repr=False)
     _custom_spec: object = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -83,6 +84,16 @@ class QuantumCellSpec:
         if self.kind not in {"qcnn", "multiscale"} or not self.reupload:
             version = 2
         object.__setattr__(self, "encoding_version", version)
+        pooling = integer(self.pooling_version, "pooling_version", 1)
+        if pooling not in (1, 2):
+            raise ValidationError("Unsupported quantum cell pooling version.")
+        if (
+            self.kind != "multiscale"
+            or self.num_qubits <= self.bond_qubits
+            or not (0 < self.num_qubits % self.bond_qubits < self.bond_qubits - 1)
+        ):
+            pooling = 1
+        object.__setattr__(self, "pooling_version", pooling)
         if not 0 < real(self.initial_mixing) < 1:
             raise ValidationError("initial_mixing must lie strictly between zero and one.")
         object.__setattr__(self, "initial_mixing", real(self.initial_mixing))
@@ -127,6 +138,8 @@ class QuantumCellSpec:
             value["program_json"] = self.program_json
         if self.reupload and self.kind in {"qcnn", "multiscale"} and self.encoding_version == 2:
             value["encoding_version"] = 2
+        if self.pooling_version == 2:
+            value["pooling_version"] = 2
         for name in ("memory_qubits", "visible_qubits"):
             if getattr(self, name):
                 value[name] = getattr(self, name)
@@ -195,6 +208,7 @@ class QuantumCellSpec:
                 reupload=self.reupload,
                 max_operations=self.max_operations,
                 _initial_reupload=self.encoding_version == 1,
+                _preserve_old_pooling=self.pooling_version == 1,
             )
         )
 
@@ -546,13 +560,17 @@ class HybridArchitecture:
             raise ValidationError("Unsupported hybrid architecture format.")
         try:
             data["quantum"] = tuple(
-                QuantumCellSpec(**({"encoding_version": 1} | dict(c))) for c in data["quantum"]
+                QuantumCellSpec(**({"encoding_version": 1, "pooling_version": 1} | dict(c)))
+                for c in data["quantum"]
             )
             if "operators" in data:
                 data["operators"] = tuple(OperatorSpec(**o) for o in data["operators"])
             return cls(**data)
         except (TypeError, ValueError, KeyError) as exc:
             raise ValidationError("Malformed hybrid architecture.") from exc
+
+    def __reduce__(self):
+        return type(self).from_dict, (self.to_dict(),)
 
     def initialize_one(self, name, normal, full, *, backend="numpy"):
         p = self._by_name[name]
@@ -670,7 +688,9 @@ class HybridArchitecture:
             return value
         ops = _TensorOps(backend, value)
         mask = (
-            ops.xp.as_tensor(mask, device=value.device, dtype=ops.xp.bool)
+            ops.kernel.asarray(
+                mask, xp=ops.xp, backend=backend, device=value.device, dtype=ops.xp.bool
+            )
             if backend == "torch"
             else ops.xp.asarray(mask, dtype=bool)
         )

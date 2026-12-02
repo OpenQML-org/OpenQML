@@ -69,7 +69,7 @@ def _checked(value):
         if not finite:
             raise ValidationError("Parameter expression is undefined over finite real values.")
         return value
-    from ..compute.kernel import _array_backend
+    from ..compute.kernel import _array_backend, _jax_tracing, _torch_capturing
 
     backend = _array_backend(value)
     if backend == "torch":
@@ -77,10 +77,21 @@ def _checked(value):
         # Dynamo 2.2 cannot trace Tensor.is_complex() returning a Python bool.
         # Direct dtype comparisons are static guards, including under torch.func.
         if value.dtype not in (xp.bool, xp.complex32, xp.complex64, xp.complex128):
+            if not _torch_capturing(value):
+                if value.is_cuda:
+                    xp._assert_async(
+                        xp.isfinite(value).all(), "Parameter expression is not finite."
+                    )
+                elif not bool(xp.isfinite(value).all()):
+                    raise ValidationError(
+                        "Parameter expression is undefined over finite real values."
+                    )
             return value
     elif backend == "jax":
         xp = _namespace(value)
         if xp.issubdtype(value.dtype, xp.floating) or xp.issubdtype(value.dtype, xp.integer):
+            if not _jax_tracing() and not bool(xp.isfinite(value).all()):
+                raise ValidationError("Parameter expression is undefined over finite real values.")
             return value
     raise ValidationError("Parameter expressions require real numeric scalars or arrays.")
 

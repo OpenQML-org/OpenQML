@@ -1,10 +1,31 @@
 """Small financial entry points; policies and native results stay explicit."""
 
+import math
+
 from ..compute.kernel import compute_operation
 from ..errors import ResourceError, ValidationError
 from ..ir.parameters import real
 from ._array import Ops
 from ._results import PayoffEstimate
+
+
+def _amplitude_tolerance(error, scale, discount):
+    e, ee = math.frexp(error)
+    s, se = math.frexp(scale)
+    d, de = math.frexp(discount)
+    exponent = ee - se - de
+    return 1.0 if exponent >= 1 else min(1.0, math.ldexp(e / s / d, exponent))
+
+
+def _price_value(discount, anchor, slope, probability):
+    value = discount * (anchor + slope * probability)
+    if not math.isfinite(value):
+        raise ResourceError("Discounted payoff exceeds finite precision.")
+    return value
+
+
+def _point_price(value):
+    return PayoffEstimate(value, ((value, value),), 1.0, None)
 
 
 def _exact_coherent(payoff, oracle, offset, scale, discount, backend, memory, bit):
@@ -15,7 +36,9 @@ def _exact_coherent(payoff, oracle, offset, scale, discount, backend, memory, bi
 
     from ..runtime.backends import ExecutionOptions, get_backend
     from ..runtime.scheduler import PriorityBackend, resolve_backend
+    from ..sim._mps import MPSBackend
     from ..sim.dense import expectation, statevector
+    from ..sim.density import density_matrix
 
     source = payoff.preparation if payoff is not None else oracle.preparation
     options = ExecutionOptions(max_memory_mb=memory)
@@ -25,9 +48,35 @@ def _exact_coherent(payoff, oracle, offset, scale, discount, backend, memory, bi
         device = get_backend(backend)
         if isinstance(device, PriorityBackend):
             device = replace(device, require_exact=True)
+        if device.capabilities.density_matrix and (
+            getattr(device, "noise_model", None) is not None
+            or getattr(device, "method", None) == "density_matrix"
+            or not callable(getattr(device, "run", None))
+        ):
+            try:
+                probabilities = np.diagonal(
+                    density_matrix(source, backend=device, max_memory_mb=memory)
+                ).real.clip(min=0)
+            except ResourceError:
+                return None
+            value = (
+                float(payoff.classical_value(probabilities))
+                if payoff is not None
+                else _price_value(
+                    discount,
+                    offset,
+                    scale,
+                    probabilities.reshape((1 << oracle.good_qubit, 2, -1))[:, bit].sum(),
+                )
+            )
+            if not math.isfinite(value):
+                raise ResourceError("Discounted payoff exceeds finite precision.")
+            return _point_price(value)
+        if payoff is not None and isinstance(device, MPSBackend):
+            oracle, payoff = payoff.oracle, None
+            source = oracle.preparation
         if payoff is None and source.num_qubits <= memory * 2**20:
             from ..ir.observables import _basis_projector
-            from ..sim._mps import MPSBackend
             from ..sim._stabilizer import StabilizerBackend, supported
             from ..sim.adaptive import AdaptiveBackend
 
@@ -57,8 +106,7 @@ def _exact_coherent(payoff, oracle, offset, scale, discount, backend, memory, bi
                             )
                         direct = True
                     if direct or not small:
-                        value = discount * (offset + scale * p)
-                        return PayoffEstimate(value, ((value, value),), 1.0, None)
+                        return _point_price(_price_value(discount, offset, scale, p))
             except ResourceError:
                 pass
         try:
@@ -76,12 +124,16 @@ def _exact_coherent(payoff, oracle, offset, scale, discount, backend, memory, bi
         return None
     state = state.detach().cpu().numpy() if hasattr(state, "detach") else np.asarray(state)
     p = abs(state) ** 2
-    value = (
-        payoff.classical_value(p)
-        if payoff is not None
-        else discount * (offset + scale * p.reshape((1 << oracle.good_qubit, 2, -1))[:, bit].sum())
-    )
-    return PayoffEstimate(value, ((value, value),), 1.0, None)
+    if payoff is None:
+        return _point_price(
+            _price_value(
+                discount, offset, scale, p.reshape((1 << oracle.good_qubit, 2, -1))[:, bit].sum()
+            )
+        )
+    value = float(payoff.classical_value(p))
+    if not math.isfinite(value):
+        raise ResourceError("Discounted payoff exceeds finite precision.")
+    return _point_price(value)
 
 
 @compute_operation
@@ -193,8 +245,7 @@ def price(
         if values.ndim < 1 or not values.shape[-1]:
             raise ValidationError("Payoffs need a nonempty scenario axis.")
         p = ops.probabilities(probabilities, values.shape[-1])
-        value = discount * ops.sum(p * values)
-        return PayoffEstimate(value, ((value, value),), 1.0, None)
+        return _point_price(ops.real(discount * ops.sum(p * values)))
     from ..sim.adaptive_amplitude import AdaptiveAmplitudeEstimationPlan
     from ..sim.amplitude import AmplitudeEstimationPlan, AmplitudeOracle
 
@@ -216,6 +267,8 @@ def price(
         if upper < lower:
             raise ValidationError("Payoff bounds must be ordered.")
         scale, offset = upper - lower, lower
+        if not math.isfinite(scale):
+            raise ValidationError("Payoff encoding range must remain finite.")
         payoff = None
     else:
         if preparation is None or payoffs is None:
@@ -234,14 +287,13 @@ def price(
         )
         scale, offset = payoff.scale, payoff.offset
     if scale == 0:
-        value = discount * offset
-        return PayoffEstimate(value, ((value, value),), 1.0, None)
+        return _point_price(_price_value(discount, offset, 0.0, 0.0))
     # Anchor at the smaller absolute payoff so a rare loss at bit zero
     # has the same direct evaluation as a rare gain at bit one.
     bit, anchor, slope = (
         (0, upper, -scale) if payoff is None and abs(lower) > abs(upper) else (1, offset, scale)
     )
-    if method == "auto" and payoff is None:
+    if method == "auto":
         from ..sim._mps import MPSBackend
 
         if isinstance(backend, MPSBackend) and backend.max_discarded_weight is not None:
@@ -250,15 +302,17 @@ def price(
             from ..runtime.backends import ExecutionOptions
             from ..sim.readout import certified_readout
 
-            good, width = oracle.good_qubit, oracle.preparation.num_qubits
+            marked = oracle if payoff is None else payoff.oracle
+            good, width = marked.good_qubit, marked.preparation.num_qubits
             budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
             if width > min(backend.max_work, budget // 8):
                 raise ResourceError("Marked readout exceeds the configured work or memory budget.")
             observable = _basis_projector(width, good, bit)
+            tolerance = _amplitude_tolerance(error, scale, discount)
             result = certified_readout(
-                oracle.preparation,
+                marked.preparation,
                 (observable,),
-                absolute_error=min(1.0, (error / scale) / discount),
+                absolute_error=tolerance,
                 backend=backend,
                 options=ExecutionOptions(max_memory_mb=max_memory_mb),
                 strict=False,
@@ -266,11 +320,11 @@ def price(
             p = min(1.0, max(0.0, result.values[0]))
             distance = result.absolute_error_bounds[0]
             lo, hi = max(0.0, p - distance), min(1.0, p + distance)
-            if strict and discount * scale * max(p - lo, hi - p) > error:
+            if strict and min(distance, max(p, 1.0 - p)) > tolerance:
                 raise ResourceError("MPS pricing error exceeds the requested tolerance.")
             return PayoffEstimate(
-                discount * (anchor + slope * p),
-                (tuple(sorted(discount * (anchor + slope * v) for v in (lo, hi))),),
+                _price_value(discount, anchor, slope, p),
+                (tuple(sorted(_price_value(discount, anchor, slope, v) for v in (lo, hi))),),
                 1.0,
                 None,
             )
@@ -283,8 +337,11 @@ def price(
         if method == "classical":
             raise ResourceError("An exact classical pricing method did not fit the backend/budget.")
     if plan is None:
+        tolerance = _amplitude_tolerance(error, scale, discount)
+        if tolerance == 0:
+            raise ResourceError("Pricing tolerance is smaller than representable amplitude error.")
         plan = AdaptiveAmplitudeEstimationPlan(
-            tolerance=min(1, error / (discount * scale)),
+            tolerance=tolerance,
             confidence=confidence,
             max_power=max_power,
             max_queries=max_queries,
@@ -300,13 +357,20 @@ def price(
     else:
         result = plan.run(oracle, backend=backend, seed=seed)
         intervals = tuple(
-            (discount * (offset + scale * a), discount * (offset + scale * b))
+            (_price_value(discount, offset, scale, a), _price_value(discount, offset, scale, b))
             for a, b in result.intervals
         )
         estimate = PayoffEstimate(
-            discount * (offset + scale * result.probability), intervals, result.confidence, result
+            _price_value(discount, offset, scale, result.probability),
+            intervals,
+            result.confidence,
+            result,
         )
     lo, hi = estimate.interval
+    if not math.isfinite(estimate.value) or any(
+        not math.isfinite(endpoint) for interval in estimate.intervals for endpoint in interval
+    ):
+        raise ResourceError("Discounted payoff exceeds finite precision.")
     achieved = max(abs(estimate.value - lo), abs(hi - estimate.value))
     if strict and (achieved > error or estimate.confidence < confidence):
         raise ResourceError(

@@ -21,6 +21,16 @@ from . import (
 )
 
 
+def _write_output(path, value, force):
+    if force:
+        from .qml._archive import atomic_write
+
+        atomic_write(path, lambda stream: stream.write(value.encode("utf-8")))
+    else:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(value)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="openqml")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -113,8 +123,7 @@ def main(argv=None):
                 )
                 text = json.dumps(report, indent=2) + "\n"
                 if args.output:
-                    with args.output.open("w" if args.force else "x", encoding="utf-8") as stream:
-                        stream.write(text)
+                    _write_output(args.output, text, args.force)
                 else:
                     print(text, end="")
                 return 0 if report["status"] == "ok" else 2
@@ -242,8 +251,7 @@ def main(argv=None):
                     file=sys.stderr,
                 )
             if args.output:
-                with args.output.open("w" if args.force else "x", encoding="utf-8") as stream:
-                    stream.write(result.value)
+                _write_output(args.output, result.value, args.force)
             else:
                 print(result.value, end="" if result.value.endswith("\n") else "\n")
         return 0

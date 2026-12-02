@@ -112,6 +112,47 @@ def test_mitigated_receipt_recovery_preserves_estimate_contract_without_resubmis
     assert len(submissions) == 1
 
 
+def test_statistical_shot_quotes_and_transient_job_lookup_preserve_receipts():
+    pytest.importorskip("qiskit")
+    from openqml import RecoveryPolicy, recover_job
+
+    job = SimpleNamespace(
+        job_id=lambda: "statistical-id",
+        result=lambda: [SimpleNamespace(data=SimpleNamespace(evs=np.array([[1.03]])))],
+    )
+    backend = QiskitEstimatorBackend(SimpleNamespace(run=lambda *a, **k: job)).with_shots(100)
+    pending = backend.submit_expectations(Circuit(1), (PauliString("Z"),))
+    np.testing.assert_array_equal(pending.result(), [[1.03]])
+    calls = []
+
+    def load(identifier):
+        calls.append(identifier)
+        if len(calls) == 1:
+            raise ConnectionError("transient lookup failure")
+        return job
+
+    policy = RecoveryPolicy(max_attempts=2, initial_delay=0)
+    np.testing.assert_array_equal(recover_job(pending.to_dict(), load, recovery=policy), [[1.03]])
+    assert calls == ["statistical-id", "statistical-id"]
+
+
+def test_aer_rejects_unbound_batches_and_handles_extended_sampling():
+    pytest.importorskip("qiskit_aer")
+    from openqml import AerBackend, ValidationError
+
+    options = ExecutionOptions(max_qubits=1, seed=3)
+    with pytest.raises(ValidationError, match="fully bound"):
+        AerBackend().expectations_batch(
+            [Circuit(1).ry(Parameter("a"), 0)], (PauliString("Z"),), options=options
+        )
+    native = AerBackend(method="extended_stabilizer", max_parallel_threads=1)
+    assert native.sample_batch([Circuit(1).x(0).rz(0.23, 0)], 9, options=options) == [{"1": 9}]
+    with pytest.raises(ResourceError, match="qubit limit"):
+        native.sample_batch([Circuit(2)], 9, options=options)
+    with pytest.raises(ValidationError, match="shots"):
+        native.sample_batch([Circuit(1)], -1, options=options)
+
+
 def test_qiskit_v2_estimator_multiple_observables_layout_and_shift():
     pytest.importorskip("qiskit")
     from qiskit.primitives import StatevectorEstimator

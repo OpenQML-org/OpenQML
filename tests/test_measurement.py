@@ -132,3 +132,20 @@ def test_shot_layer_trains_quantum_and_classical_weights_together():
     assert losses[-1] < losses[0] * 0.3
     assert layer.weights.grad is not None and torch.isfinite(layer.weights.grad).all()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_covariance_retains_small_fluctuations_next_to_large_pauli_mean():
+    import openqml as oq
+
+    fluctuation = oq.PauliString("IZ")
+    shifted = oq.Hamiltonian((oq.PauliString("ZI", 1e12), fluctuation))
+    circuit = oq.Circuit(2).h(1)
+    result = oq.estimate(circuit, (shifted, fluctuation), shots=200, seed=73)
+    covariance = result.covariance[0]
+    assert covariance[0, 0] == pytest.approx(covariance[1, 1], rel=1e-12)
+    assert covariance[0, 0] > 0
+    huge = oq.estimate_adaptive(
+        circuit, (oq.PauliString("ZI", 1e160),), shots=100, pilot_shots=10, seed=7
+    )
+    assert huge.values[0, 0] == pytest.approx(1e160)
+    assert huge.covariance[0, 0, 0] == 0

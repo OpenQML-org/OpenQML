@@ -106,6 +106,15 @@ def _pauli_sites(term):
     return tuple((wire, pauli) for wire, pauli in enumerate(term.paulis) if pauli != "I")
 
 
+def _dense_word(term):
+    if isinstance(term, PauliString):
+        return term.paulis
+    word = ["I"] * term.num_qubits
+    for wire, label in term.sites:
+        word[wire] = label
+    return "".join(word)
+
+
 def z_observables(num_qubits: int) -> tuple[PauliString, ...]:
     return tuple(PauliString("I" * q + "Z" + "I" * (num_qubits - q - 1)) for q in range(num_qubits))
 
@@ -114,15 +123,15 @@ def _linear_observable(observables, features, offset=0.0):
     """Combine weighted output terms before allocating simulation or error to them."""
     import math
 
-    first = observables[0]
-    width = len((first.terms[0] if isinstance(first, Hamiltonian) else first).paulis)
+    first = _pauli_terms(observables[0])[0]
+    width = first.num_qubits if isinstance(first, SparsePauliString) else len(first.paulis)
     identity = "I" * width
     summands = {identity: [offset]}
     for index, coefficient in features:
         if coefficient:
             ob = observables[index]
-            for term in ob.terms if isinstance(ob, Hamiltonian) else (ob,):
-                summands.setdefault(term.paulis, []).append(coefficient * term.coefficient)
+            for term in _pauli_terms(ob):
+                summands.setdefault(_dense_word(term), []).append(coefficient * term.coefficient)
     try:
         terms = tuple(
             PauliString(word, s) for word, values in summands.items() if (s := math.fsum(values))

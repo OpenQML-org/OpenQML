@@ -4,10 +4,16 @@ import torch
 
 from ._array import Ops
 from ._tail_linear import cg, changes, product, project
+from ._torch_transforms import batch_solve, without_autocast
 
 
 class _Linear(torch.autograd.Function):
     @staticmethod
+    def vmap(info, in_dims, *args):
+        return batch_solve(_Linear, info, in_dims, *args)
+
+    @staticmethod
+    @without_autocast
     def forward(diagonal, factors, mass, turnover, rhs, horizon, assets, plan):
         ops = Ops(diagonal)
         return cg(
@@ -25,6 +31,7 @@ class _Linear(torch.autograd.Function):
         ctx.save_for_forward(diagonal, factors, mass, turnover, output)
 
     @staticmethod
+    @without_autocast
     def backward(ctx, gradient):
         diagonal, factors, mass, turnover, output = ctx.saved_tensors
         h, n, ops = ctx.horizon, ctx.assets, Ops(diagonal)
@@ -39,6 +46,7 @@ class _Linear(torch.autograd.Function):
         return -left * right, df, -fl * fr, dt, dual, None, None, None
 
     @staticmethod
+    @without_autocast
     def jvp(ctx, dd, df, dm, dt, db, _h, _n, _plan):
         diagonal, factors, mass, turnover, output = ctx.saved_tensors
         ops, h, n = Ops(diagonal), ctx.horizon, ctx.assets
@@ -74,6 +82,11 @@ def linear_solve(diagonal, factors, mass, turnover, rhs, horizon, assets, plan):
 
 class _Root(torch.autograd.Function):
     @staticmethod
+    def vmap(info, in_dims, *args):
+        return batch_solve(_Root, info, in_dims, *args)
+
+    @staticmethod
+    @without_autocast
     def forward(plan, *parameters):
         from .tail import _newton
 
@@ -86,6 +99,7 @@ class _Root(torch.autograd.Function):
         ctx.save_for_forward(*inputs[1:], output)
 
     @staticmethod
+    @without_autocast
     def backward(ctx, gradient):
         from .tail import _geometry, _stationarity
 
@@ -102,6 +116,7 @@ class _Root(torch.autograd.Function):
         return None, *derivatives
 
     @staticmethod
+    @without_autocast
     def jvp(ctx, _plan, *tangents):
         from .tail import _geometry, _stationarity_tangent
 

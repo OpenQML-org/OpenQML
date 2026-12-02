@@ -1,6 +1,7 @@
 """Atomic, pickle-free JAX architecture/optimizer checkpoints."""
 
 import json
+import zlib
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -56,10 +57,14 @@ def save_network(trainer, path):
     }
 
     def write(stream):
+        arrays = {}
+        for i, value in enumerate(leaves):
+            array = np.asarray(value)
+            arrays[f"leaf_{i}"] = array.view(np.uint16) if str(array.dtype) == "bfloat16" else array
         np.savez_compressed(
             stream,
             metadata=np.asarray(json.dumps(metadata)),
-            **{f"leaf_{i}": np.asarray(value) for i, value in enumerate(leaves)},
+            **arrays,
         )
 
     return atomic_write(path, write)
@@ -101,10 +106,15 @@ def load_network(trainer, path, *, max_bytes=256 * 2**20):
                 leaves = []
                 for i, (record, template) in enumerate(zip(expected, templates, strict=True)):
                     value = data[f"leaf_{i}"]
+                    if record["dtype"] == "bfloat16" and value.dtype in (
+                        np.dtype("V2"),
+                        np.dtype("uint16"),
+                    ):
+                        value = value.view(np.dtype(jax.numpy.bfloat16))
                     if list(value.shape) != record["shape"] or str(value.dtype) != record["dtype"]:
                         raise ValidationError("Network checkpoint tensor shape/dtype differs.")
                     leaves.append(jax.device_put(value, getattr(template, "sharding", None)))
-        except (BadZipFile, EOFError, KeyError, TypeError, ValueError) as exc:
+        except (BadZipFile, EOFError, KeyError, TypeError, ValueError, zlib.error) as exc:
             raise ValidationError("Malformed network checkpoint state.") from exc
     parameters, optimizer_state = jax.tree_util.tree_unflatten(definition, leaves)
     model = trainer.model.with_depth(depth)

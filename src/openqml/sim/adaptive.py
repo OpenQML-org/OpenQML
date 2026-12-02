@@ -2,7 +2,7 @@
 
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -95,7 +95,7 @@ def _dense_bytes(width, density=False):
     return (1 << exponent) if exponent < 63 else None
 
 
-def _gpu_status():
+def _gpu_status(device=None):
     """Check the installed native tensor runtime; a CPU wheel needs no GPU extra."""
     from ..interop.adapters._common import dependency
 
@@ -106,7 +106,7 @@ def _gpu_status():
     if not torch.cuda.is_available():
         return False, 0
     try:
-        free, _ = torch.cuda.mem_get_info()
+        free, _ = torch.cuda.mem_get_info(device)
     except (RuntimeError, AssertionError):
         return False, 0
     return True, int(free)
@@ -248,7 +248,7 @@ class AdaptivePlan:
                 like = torch.empty((), dtype=torch.float64, device="cuda")
             if not isinstance(like, torch.Tensor) or like.device.type != "cuda":
                 raise ValidationError("CUDA plans require a CUDA tensor context.")
-            available, free = _gpu_status()
+            available, free = _gpu_status(like.device)
             if not available or _dense_bytes(self.circuit.num_qubits) > free // 2:
                 raise ResourceError(
                     "Free CUDA memory changed after planning; re-plan the execution."
@@ -611,6 +611,7 @@ class AdaptiveBackend:
         reset=True,
         classical_control=True,
         runtime_loops=True,
+        runtime_index_checks=True,
         mid_circuit_measurements=True,
         measurement_expectations=True,
         deterministic_expectations=True,
@@ -626,6 +627,7 @@ class AdaptiveBackend:
     def expectations_batch(self, circuits, observables, *, options):
         from ..interop._parameter_batches import parameter_batches
 
+        options = replace(options, max_memory_mb=memory_budget(options.max_memory_mb))
         output = np.empty((len(circuits), len(observables)))
         for rows, prototype, bindings in parameter_batches(circuits, options.max_memory_mb):
             key = (

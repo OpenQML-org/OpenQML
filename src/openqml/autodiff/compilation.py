@@ -4,7 +4,14 @@ from functools import wraps
 
 import numpy as np
 
-from ..compute.kernel import _checked_jax_context, compute_context, get_compute_kernel
+from ..compute.kernel import (
+    _CHECKED_JAX_CONTEXT,
+    _checked_jax_context,
+    _jax_tracing,
+    _torch_transforming,
+    compute_context,
+    get_compute_kernel,
+)
 from ..errors import ConvergenceError, NumericalError, ResourceError, ValidationError
 
 _ERRORS = {
@@ -90,6 +97,17 @@ def compile_compute(
         def call(*args, **kwargs):
             with compute_context(kernel=kernel):
                 error, result = graph(*args, **kwargs)
+                if _jax_tracing():
+                    # Nested jit/vmap cannot materialize a Python error string.
+                    if _CHECKED_JAX_CONTEXT.get():
+                        checkify.check_error(error)
+                    if check_outputs:
+                        for value in _leaves(result):
+                            checkify.debug_check(
+                                jax.numpy.all(jax.numpy.isfinite(value)),
+                                "OpenQML computation returned non-finite values.",
+                            )
+                    return result
                 message = error.get()
                 if message is not None:
                     _raise(message)
@@ -131,7 +149,7 @@ def compile_compute(
                             flags[value.device] = valid & flags.get(value.device, True)
                         elif not np.isfinite(value).all():
                             raise NumericalError("Compiled computation returned non-finite values.")
-                    if any(not bool(valid) for valid in flags.values()):
+                    if not _torch_transforming(torch) and not all(bool(v) for v in flags.values()):
                         raise NumericalError("Compiled computation returned non-finite values.")
                 return result
     else:

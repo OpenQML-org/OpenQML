@@ -71,6 +71,10 @@ class TrainingWorkload:
                 object.__setattr__(self, name, integer(getattr(self, name), name, 1))
         if self.execution_batches is not None:
             batches = tuple(integer(v, "execution batch rows", 1) for v in self.execution_batches)
+            if not batches:
+                raise ValidationError(
+                    "execution_batches must describe at least one nonempty batch."
+                )
             if self.batch_size is not None and sum(batches) != self.batch_size:
                 raise ValidationError("execution_batches must sum to batch_size.")
             object.__setattr__(self, "execution_batches", batches)
@@ -255,6 +259,13 @@ def _norm(observables):
 
 def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=False):
     profile.check_fresh()
+    try:
+        return _estimate_cost(profile, request, policy, exact, adjustable_shots)
+    except OverflowError as exc:
+        raise ResourceError("Execution forecast exceeds finite precision.") from exc
+
+
+def _estimate_cost(profile, request, policy, exact, adjustable_shots):
     norm = _norm(request.observables)
     if profile.currency != policy.currency:
         raise ResourceError("Profile currency differs from policy currency.")
@@ -291,7 +302,7 @@ def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=Fal
     wall += work.steps * work.classical_seconds_per_step
     cost += work.steps * work.classical_cost_per_step
     margin = 1 + policy.risk_sigma * profile.relative_uncertainty
-    return ExecutionCost(
+    result = ExecutionCost(
         wall,
         wall * margin,
         cost,
@@ -306,6 +317,12 @@ def estimate_cost(profile, request, policy, *, exact=False, adjustable_shots=Fal
         queue_known=profile.queue_seconds is not None,
         noise_known=exact or profile.noise_bias is not None,
     )
+    if not all(
+        math.isfinite(value)
+        for value in (wall, cost, rmse, result.upper_seconds, result.upper_cost)
+    ):
+        raise ResourceError("Execution forecast exceeds finite precision.")
+    return result
 
 
 def _execution_phases(profile, request, exact, shots):
@@ -393,25 +410,38 @@ def check_cost(cost, policy):
         ("max_rmse", cost.estimated_rmse),
     ):
         limit = getattr(policy, name)
+        if not math.isfinite(value) or value < 0:
+            raise ResourceError(f"Forecast for {name} must be finite and nonnegative.")
         if limit is not None and value > limit:
             raise ResourceError(f"Forecast exceeds {name}: {value:g} > {limit:g}.")
 
 
 def select_cost(costs, policy):
     """Exact Pareto enumeration over the (usually small) available device set."""
-    values = [(c.upper_seconds, c.upper_cost, c.estimated_rmse) for c in costs]
+    eligible = []
+    for i, cost in enumerate(costs):
+        try:
+            check_cost(cost, policy)
+        except ResourceError:
+            continue
+        eligible.append(i)
+    if not eligible:
+        raise ResourceError("No finite forecast satisfies the scheduling constraints.")
+    values = {
+        i: (costs[i].upper_seconds, costs[i].upper_cost, costs[i].estimated_rmse) for i in eligible
+    }
     frontier = [
         i
-        for i, x in enumerate(values)
+        for i, x in values.items()
         if not any(
             all(a <= b for a, b in zip(y, x, strict=True))
             and any(a < b for a, b in zip(y, x, strict=True))
-            for y in values
+            for y in values.values()
         )
     ]
     weights = (policy.time_weight, policy.cost_weight, policy.error_weight)
-    lo = tuple(min(x[k] for x in values) for k in range(3))
-    span = tuple(max(x[k] for x in values) - lo[k] for k in range(3))
+    lo = tuple(min(x[k] for x in values.values()) for k in range(3))
+    span = tuple(max(x[k] for x in values.values()) - lo[k] for k in range(3))
 
     def score(i):
         v = [w * (values[i][k] - lo[k]) / span[k] if span[k] else 0 for k, w in enumerate(weights)]
@@ -449,6 +479,13 @@ class BudgetLedger:
         with self._lock:
             self._reserved = max(0.0, self._reserved - cost)
 
+    def __getstate__(self):
+        return self.limit, self.reserved
+
+    def __setstate__(self, state):
+        self.__init__(state[0])
+        self._reserved = state[1]
+
 
 class ExecutionFeedback:
     """Bounded recent residual calibration; never submits calibration jobs.
@@ -469,9 +506,12 @@ class ExecutionFeedback:
         predicted, elapsed = real(predicted_seconds), real(elapsed_seconds)
         if predicted <= 0 or elapsed < 0:
             return
+        ratio = elapsed / predicted
+        if not math.isfinite(ratio):
+            return
         with self._lock:
             rows = self._rows.setdefault(key, deque(maxlen=self.window))
-            rows.append((time.monotonic(), elapsed / predicted))
+            rows.append((time.monotonic(), ratio))
             self._rows.move_to_end(key)
             while len(self._rows) > self.capacity:
                 self._rows.popitem(last=False)
@@ -485,3 +525,16 @@ class ExecutionFeedback:
         median = ratios[len(ratios) // 2]
         upper = ratios[min(len(ratios) - 1, math.ceil(0.95 * (len(ratios) + 1)) - 1)]
         return median, max(median, upper, 1.0), len(ratios)
+
+    def __getstate__(self):
+        with self._lock:
+            return (
+                self.capacity,
+                self.window,
+                self.max_age_seconds,
+                tuple((key, tuple(rows)) for key, rows in self._rows.items()),
+            )
+
+    def __setstate__(self, state):
+        self.__init__(*state[:3])
+        self._rows.update((key, deque(rows, maxlen=self.window)) for key, rows in state[3])

@@ -19,6 +19,8 @@ def _has_triton():
 def supports_device_kernel(state, matrix, torch):
     return (
         state.is_cuda
+        and state.dtype in (torch.complex64, torch.complex128)
+        and (matrix is None or (matrix.device == state.device and matrix.dtype == state.dtype))
         and torch.version.cuda is not None
         and not torch._C._are_functorch_transforms_active()
         and torch.autograd.forward_ad.unpack_dual(state).tangent is None

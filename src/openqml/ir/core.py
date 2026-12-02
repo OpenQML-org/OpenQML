@@ -443,33 +443,85 @@ class Circuit(_CircuitGates):
             state["num_qubits"], state["operations"], state["num_clbits"], state["global_phase"]
         )
 
+    def __hash__(self):
+        cached = getattr(self, "_hash_value", None)
+        if cached is None:
+            cached = hash((self.num_qubits, self.operations, self.num_clbits, self.global_phase))
+            object.__setattr__(self, "_hash_value", cached)
+        return cached
+
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        pending, seen = [(self, other)], set()
+        while pending:
+            left, right = pending.pop()
+            pair = id(left), id(right)
+            if left is right or pair in seen:
+                continue
+            seen.add(pair)
+            if (
+                left.num_qubits != right.num_qubits
+                or left.num_clbits != right.num_clbits
+                or left.global_phase != right.global_phase
+                or len(left.operations) != len(right.operations)
+            ):
+                return False
+            if left._buffer is right._buffer:
+                continue
+            for a, b in zip(left.operations, right.operations, strict=True):
+                if a is b:
+                    continue
+                if (
+                    type(a) is not type(b)
+                    or a.name != b.name
+                    or a.qubits != b.qubits
+                    or a.clbits != b.clbits
+                    or a.params != b.params
+                    or a.condition != b.condition
+                    or a.matrix != b.matrix
+                    or a.kraus != b.kraus
+                    or len(a.blocks) != len(b.blocks)
+                ):
+                    return False
+                pending.extend(zip(a.blocks, b.blocks, strict=True))
+        return True
+
+    def _blocks(self):
+        pending, seen = [self], set()
+        while pending:
+            body = pending.pop()
+            if id(body) not in seen:
+                seen.add(id(body))
+                yield body
+                pending.extend(b for op in body.operations for b in op.blocks)
+
+    def _unique_operations(self):
+        for body in self._blocks():
+            yield from body.operations
+
     @property
     def parameters(self) -> tuple[str, ...]:
         cached = getattr(self, "_parameter_names", None)
         if cached is not None:
             return cached
-        names = tuple(
-            sorted(
-                set(self.global_phase.parameters).union(
-                    *(p.parameters for _, op in self.walk_operations() for p in op.params),
-                    *(
-                        b.global_phase.parameters
-                        for _, op in self.walk_operations()
-                        for b in op.blocks
-                    ),
-                )
-            )
-        )
+        names = set()
+        for body in self._blocks():
+            names.update(body.global_phase.parameters)
+            for op in body.operations:
+                for p in op.params:
+                    names.update(p.parameters)
+        names = tuple(sorted(names))
         object.__setattr__(self, "_parameter_names", names)
         return names
 
     @property
     def has_measurements(self) -> bool:
-        return any(op.name == "measure" for _, op in self.walk_operations())
+        return any(op.name == "measure" for op in self._unique_operations())
 
     @property
     def has_classical_outputs(self) -> bool:
-        return any(op.name in {"measure", "classical_set"} for _, op in self.walk_operations())
+        return any(op.name in {"measure", "classical_set"} for op in self._unique_operations())
 
     @property
     def has_effects(self):
@@ -479,7 +531,7 @@ class Circuit(_CircuitGates):
     def has_runtime_control(self):
         return any(
             op.name in LOOP_OPERATIONS or op.name == "index_error"
-            for _, op in self.walk_operations()
+            for op in self._unique_operations()
         )
 
     def walk_operations(self, prefix=()):
@@ -567,6 +619,19 @@ class Circuit(_CircuitGates):
         def cindex(c):
             return c if classical is None else classical[c]
 
+        cache = {}
+
+        def remap_body(body):
+            key = id(body)
+            if key not in cache:
+                cache[key] = Circuit(
+                    self.num_qubits,
+                    tuple(remap(op) for op in body.operations),
+                    width,
+                    body.global_phase,
+                )
+            return cache[key]
+
         def remap(op):
             condition = (
                 None
@@ -575,15 +640,7 @@ class Circuit(_CircuitGates):
                     tuple(cindex(c) for c in op.condition.bits), op.condition.value
                 )
             )
-            blocks = tuple(
-                Circuit(
-                    self.num_qubits,
-                    tuple(remap(child) for child in b.operations),
-                    width,
-                    b.global_phase,
-                )
-                for b in op.blocks
-            )
+            blocks = tuple(remap_body(b) for b in op.blocks)
             return replace(
                 op,
                 qubits=tuple(qindex(q) for q in op.qubits),
@@ -651,8 +708,12 @@ class Circuit(_CircuitGates):
 
     def _map_parameters(self, transform):
         """Rewrite expressions while sharing every unchanged immutable operation."""
+        cache = {}
 
         def rewrite(body):
+            key = id(body)
+            if key in cache:
+                return cache[key]
             operations = []
             for op in body.operations:
                 params = tuple(transform(p) for p in op.params)
@@ -667,8 +728,10 @@ class Circuit(_CircuitGates):
             if phase is body.global_phase and all(
                 new is old for new, old in zip(operations, body.operations, strict=True)
             ):
-                return body
-            return replace(body, operations=tuple(operations), global_phase=phase)
+                cache[key] = body
+            else:
+                cache[key] = replace(body, operations=tuple(operations), global_phase=phase)
+            return cache[key]
 
         return rewrite(self)
 
@@ -707,12 +770,18 @@ class Circuit(_CircuitGates):
             return self
         return replace(self, operations=tuple(kept), num_clbits=0)
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, max_operations=100_000, max_depth=64) -> dict:
+        from .compiler import _check_circuit_limits
+
+        _check_circuit_limits(self, max_operations=max_operations, max_depth=max_depth)
+        return self._to_dict()
+
+    def _to_dict(self) -> dict:
         def encode(p):
             return p.to_dict()
 
         version = 5
-        for _, operation in self.walk_operations():
+        for operation in self._unique_operations():
             if operation.name == "index_error":
                 version = IR_VERSION
                 break
@@ -742,7 +811,7 @@ class Circuit(_CircuitGates):
                     "condition": None
                     if op.condition is None
                     else {"bits": list(op.condition.bits), "value": op.condition.value},
-                    "blocks": [block.to_dict() for block in op.blocks],
+                    "blocks": [block._to_dict() for block in op.blocks],
                 }
                 for op in self.operations
             ],

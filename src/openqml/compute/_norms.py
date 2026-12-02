@@ -74,5 +74,19 @@ def global_norm(values, xp, backend):
         )
         return xp.linalg.vector_norm(xp.stack(norms))
     norms = tuple(vector_norm(value, xp, backend) for value in values)
+    if backend == "torch":
+        device = norms[0].device
+        norms = tuple(norm.to(device) if norm.device != device else norm for norm in norms)
+    elif backend == "jax":
+        import jax
+
+        sharding = getattr(norms[0], "sharding", None)
+        if sharding is not None and len(sharding.device_set) == 1:
+            norms = tuple(
+                jax.device_put(norm, sharding)
+                if getattr(norm, "sharding", None) != sharding
+                else norm
+                for norm in norms
+            )
     stacked = xp.stack(norms)
     return vector_norm(stacked, xp, backend)

@@ -135,8 +135,10 @@ class CalibrationModel:
             add_error(calibration.error)
             finish[wire] = circuit_end + calibration.seconds
         for wire, duration in finish.items():
-            if wire in self.coherence:
+            if not math.isfinite(duration):
+                raise ValidationError("Calibrated circuit duration exceeds finite precision.")
+            if duration and wire in self.coherence:
                 t1, t2 = self.coherence[wire]
-                log_success -= duration * (1 / (6 * t1) + 1 / (3 * t2))
+                log_success -= (duration / t1) / 6 + (duration / t2) / 3
         success = math.exp(log_success)
         return NoiseEstimate(success, max(finish.values(), default=0), 2 * (1 - success))

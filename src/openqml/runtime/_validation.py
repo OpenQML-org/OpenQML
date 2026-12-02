@@ -89,13 +89,14 @@ def validate_expectations(value, batch_size, observables, *, bounded=True):
         or not np.isfinite(output).all()
     ):
         raise BackendError("Backend returned invalid batched expectation data.")
+    output = output.astype(float, copy=False)
     if not bounded:
-        return output.astype(float, copy=False)
+        return output
     bounds = np.asarray([sum(abs(t.coefficient) for t in _pauli_terms(ob)) for ob in observables])
     policy = get_compute_kernel().policy
     if np.any(np.abs(output) > bounds + policy.validation_atol + policy.validation_rtol * bounds):
         raise BackendError("Backend expectation exceeds the observable's spectral bound.")
-    return output.astype(float, copy=False)
+    return output
 
 
 def validate_shots(shots):

@@ -4,10 +4,10 @@ import operator
 import re
 
 from ...errors import conversion_error
-from .._qasm import _DECIMAL, decimal_integer
+from .._qasm import _DECIMAL, _UNSIGNED_LITERAL, decimal_integer, unsigned_literal
 from ._classical_predicate import _BitVectors
 
-_TOKEN = re.compile(rf"{_DECIMAL}|[A-Za-z_]\w*|<<|>>|<=|>=|==|!=|&&|\|\||\S", re.ASCII)
+_TOKEN = re.compile(rf"{_UNSIGNED_LITERAL}|[A-Za-z_]\w*|<<|>>|<=|>=|==|!=|&&|\|\||\S", re.ASCII)
 _PRECEDENCE = {
     "||": 1,
     "&&": 2,
@@ -80,8 +80,8 @@ class _Parser:
             return tuple(self.bdd.apply("xor", bit, 1) for bit in bits), None
         if token in {"true", "false"}:
             return (int(token == "true"),), None
-        if token and token[0].isdigit():
-            return self.constant(decimal_integer(token, self.bdd.location))
+        if re.fullmatch(_UNSIGNED_LITERAL, token):
+            return self.constant(unsigned_literal(token, self.bdd.location))
         if token in {"uint", "bool"}:
             width = 32
             if token == "uint" and self.token == "[":

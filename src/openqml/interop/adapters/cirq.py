@@ -308,7 +308,16 @@ def from_cirq(
                     ((kind, name) for kind, name in rotations if isinstance(gate, kind)), None
                 )
                 if match:
-                    angle = sympy_expression(gate.exponent * math.pi, location)
+                    if type(gate) in {cirq.Rx, cirq.Ry, cirq.Rz}:
+                        angle = sympy_expression(gate._rads, location)
+                    else:
+                        exponent = gate.exponent
+                        pi = (
+                            dependency("sympy", "cirq").pi
+                            if cirq.is_parameterized(gate)
+                            else math.pi
+                        )
+                        angle = sympy_expression(exponent * pi, location)
                     operations.append(Operation(match[1], qubits, (angle,)))
                     phase += angle * (float(gate.global_shift) + 0.5)
                 elif gate == cirq.ControlledGate(cirq.Y):
@@ -531,12 +540,14 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
                 if op.name in {"rx", "ry", "rz"}:
                     gate = getattr(cirq, op.name)(angle).on(*targets)
                 elif op.name == "p":
-                    gate = cirq.ZPowGate(exponent=angle / math.pi).on(*targets)
+                    pi = dependency("sympy", "cirq").pi if expr.parameters else math.pi
+                    gate = cirq.ZPowGate(exponent=angle / pi).on(*targets)
                 else:
                     kind = {"rxx": cirq.XXPowGate, "ryy": cirq.YYPowGate, "rzz": cirq.ZZPowGate}[
                         op.name
                     ]
-                    gate = kind(exponent=angle / math.pi, global_shift=-0.5).on(*targets)
+                    pi = dependency("sympy", "cirq").pi if expr.parameters else math.pi
+                    gate = kind(exponent=angle / pi, global_shift=-0.5).on(*targets)
             append(destination, gate, controls)
         phase = block.global_phase
         if phase.parameters:

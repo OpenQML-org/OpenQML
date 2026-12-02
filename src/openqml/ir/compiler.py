@@ -124,8 +124,8 @@ def _rule(op):
         if op.name == "rxx":
             outer = (gate("h", a), gate("h", b))
             return outer + center + outer, Expression()
-        before = (gate("rx", a, params=(pi / 2,)), gate("rx", b, params=(pi / 2,)))
-        after = (gate("rx", a, params=(-pi / 2,)), gate("rx", b, params=(-pi / 2,)))
+        before = (gate("sdg", a), gate("sdg", b), gate("h", a), gate("h", b))
+        after = (gate("h", a), gate("h", b), gate("s", a), gate("s", b))
         return before + center + after, Expression()
     if op.name in {"cry", "crz"}:
         a, b = q

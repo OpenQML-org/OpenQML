@@ -178,7 +178,9 @@ def from_qiskit(
                 _context=_context,
             )
             mapped = Circuit(width, num_clbits=native.num_clbits).compose(
-                child, qubits=tuple(native.find_bit(q).index for q in item.qubits)
+                child,
+                qubits=tuple(native.find_bit(q).index for q in item.qubits) or (0,),
+                clbits=tuple(native.find_bit(c).index for c in item.clbits),
             )
             for operation in mapped.operations:
                 append(operation, location)
@@ -607,12 +609,19 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
 
 
 def _condition(value, native, location):
-    from qiskit.circuit import Clbit
+    from qiskit.circuit import CircuitError, Clbit
 
     if isinstance(value, tuple) and len(value) == 2:
         target, expected = value
-        bits = (target,) if isinstance(target, Clbit) else tuple(target)
-        return ClassicalCondition(tuple(native.find_bit(bit).index for bit in bits), int(expected))
+        try:
+            from numbers import Integral
+
+            if not isinstance(expected, Integral):
+                raise ValueError("Expected a bit or integer value.")
+            bits = (target,) if isinstance(target, Clbit) else tuple(target)
+            return ClassicalCondition(tuple(native.find_bit(b).index for b in bits), int(expected))
+        except (CircuitError, TypeError, ValueError, ValidationError) as exc:
+            raise conversion_error("CLASSICAL_CONDITION", str(exc), location) from exc
     from qiskit.circuit.classical import expr
 
     assignments = {}

@@ -40,6 +40,8 @@ class BackendCapabilities:
     bounded_expectations: bool = True
     runtime_loops: bool = False
     sparse_observables: bool = False
+    runtime_index_checks: bool = False
+    classical_writes: bool = False
 
     def __post_init__(self):
         if any(
@@ -57,6 +59,8 @@ class BackendCapabilities:
                 self.exact_expectations,
                 self.bounded_expectations,
                 self.runtime_loops,
+                self.runtime_index_checks,
+                self.classical_writes,
                 self.sparse_observables,
             )
         ):
@@ -166,13 +170,13 @@ def check_effects(circuit, device, *, expectation=False):
         and not (
             device.capabilities.density_matrix
             and device.capabilities.channels
-            and all(op.name not in {"if_else", "while_loop"} for _, op in circuit.walk_operations())
+            and all(op.name not in {"if_else", "while_loop"} for op in circuit._unique_operations())
         )
     ):
         raise ValidationError(
             f"Backend {device.name!r} lacks exact feedback ensembles. Use numpy or ShotBackend."
         )
-    for _, op in circuit.walk_operations():
+    for op in circuit._unique_operations():
         if op.name in CHANNEL_GATES and not device.capabilities.channels:
             raise ValidationError(f"Backend {device.name!r} does not support quantum channels.")
         if op.name == "reset" and not device.capabilities.reset:
@@ -184,6 +188,12 @@ def check_effects(circuit, device, *, expectation=False):
             raise ValidationError(f"Backend {device.name!r} has no runtime-loop contract.")
         if op.name == "if_else" and not device.capabilities.classical_control:
             raise ValidationError(f"Backend {device.name!r} does not support classical control.")
+        if op.name == "classical_set" and not (
+            device.capabilities.classical_writes or device.capabilities.classical_control
+        ):
+            raise ValidationError(f"Backend {device.name!r} does not support classical writes.")
+        if op.name == "index_error" and not device.capabilities.runtime_index_checks:
+            raise ValidationError(f"Backend {device.name!r} cannot raise a runtime index error.")
 
 
 @dataclass(frozen=True)
@@ -196,7 +206,10 @@ class _LocalBackend:
 
         if self.name == "numpy":
             return statevector(
-                circuit, max_qubits=options.max_qubits, max_memory_mb=options.max_memory_mb
+                circuit,
+                backend="numpy",
+                max_qubits=options.max_qubits,
+                max_memory_mb=options.max_memory_mb,
             )
         return _external_state(circuit, self.name)
 
@@ -241,6 +254,7 @@ _NUMPY_BACKEND = _LocalBackend(
         reset=True,
         classical_control=True,
         runtime_loops=True,
+        runtime_index_checks=True,
         mid_circuit_measurements=True,
         measurement_expectations=True,
         deterministic_expectations=True,

@@ -127,13 +127,12 @@ def test_compact_guards_preserve_sparse_bit_order_and_atomic_writes_with_native_
 @pytest.mark.parametrize(
     "guard,code",
     [
-        ("(c == true) && (c == false)", "CLASSICAL_CONDITION"),
         ("c &&", "SYNTAX"),
         ("(c && c", "SYNTAX"),
         ("c) && c", "UNSUPPORTED_STATEMENT"),
     ],
 )
-def test_composite_guard_rejects_conflicts_and_malformed_grouping(guard, code):
+def test_composite_guard_rejects_malformed_grouping(guard, code):
     from openqml.adapters.openqasm import from_openqasm
 
     with pytest.raises(ConversionError, match=code):
@@ -157,7 +156,6 @@ def test_consistent_nested_guard_terms_merge_before_branch_import():
         ("if(c) { x q }", "SYNTAX"),
         ("} else {}", "SYNTAX"),
         ("if(c) { bit local; }", "BLOCK_DECLARATION"),
-        ("if(c == 2) {}", "CLASSICAL_CONDITION"),
         ("if(c) {} else { qubit local; }", "BLOCK_DECLARATION"),
     ],
 )
@@ -169,6 +167,20 @@ def test_conditional_syntax_errors_have_structured_diagnostics(tail, code):
             target="ir",
             source_options={"parser": "builtin"},
         )
+
+
+def test_qasm_boolean_guards_and_typed_storage():
+    from openqml import sample
+    from openqml.adapters.openqasm import from_openqasm
+
+    circuit = from_openqasm(
+        "OPENQASM 3; qubit q; bit[2] c; bit[2] d; uint[8] u; int[8] i = -1; "
+        'c = "10"; d = c; u = uint[8](d); '
+        "if ((false) || (u == 0x2)) { if ((true) && c == 4) { x q; } } "
+        "if ((c == 0) && (c == 1)) { x q; } "
+        "if (i < 0) { x q; } c[0] = measure q;"
+    )
+    assert sample(circuit, 3, classical_bits=(0, 1, 2, 3)) == {"1101": 3}
 
 
 def test_global_budget_counts_empty_decisions_phases_and_nested_gates():

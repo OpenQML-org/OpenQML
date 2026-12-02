@@ -80,6 +80,18 @@ def test_bad_symbolic_adapter_can_pass_one_binding_but_never_get_a_certificate()
         oq.unregister_adapter(adapter.name)
 
 
+def test_deep_readout_and_qaoa_exports_use_bounded_exact_proofs():
+    deep = oq.DeepQuantumPlan(3).spec.circuit
+    result = oq.compile_verified(deep, target="openqasm3", max_work=100_000)
+    assert result.proof.proven and result.proof.method == "compositional_instrument"
+    matrix = np.eye(6) + np.full((6, 6), 0.312)
+    problem = oq.finance.CardinalityProblem(matrix, np.linspace(-0.5, 0.2, 6), 2)
+    circuit = oq.finance.CardinalityQAOAPlan(problem).spec.circuit
+    assert oq.compile_verified(circuit, target="openqasm3", max_work=100_000).proof.proven
+    pytest.importorskip("cirq")
+    assert oq.compile_verified(circuit, target="cirq", max_work=100_000).proof.proven
+
+
 def test_large_phase_polynomial_proves_nonlocal_symbolic_rewrite_without_state(monkeypatch):
     import openqml.simulator as simulator
 

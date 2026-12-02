@@ -125,6 +125,9 @@ class OperatorSpec:
     def to_dict(self):
         return {"kind": self.kind, "version": self.version, "config": _thaw(self.config)}
 
+    def __reduce__(self):
+        return type(self), (self.kind, _thaw(self.config), self.version)
+
     @classmethod
     def convolution(
         cls, kernel_size=3, *, spatial_dims=1, dilation=1, padding="same", chunk_size=64

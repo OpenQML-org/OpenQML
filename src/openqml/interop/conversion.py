@@ -782,6 +782,7 @@ def plan_conversion(
                     "SYNTAX",
                     "ANGLE_EXPRESSION",
                     "QASM2_U_PHASE_CONVENTION",
+                    "REGISTER_REFERENCE",
                 }
                 if parser == "builtin" or any(
                     d.code not in retryable for d in original.diagnostics

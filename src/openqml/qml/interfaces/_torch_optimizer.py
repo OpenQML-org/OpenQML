@@ -133,28 +133,30 @@ class HybridQNM(torch.optim.AdamW):
                 optimizer = owner()
                 if (
                     optimizer is None
-                    or optimizer._closed
                     or not isinstance(output, torch.Tensor)
                     or not output.requires_grad
                 ):
                     return
                 inputs = args[0] if args else kwargs.get("inputs")
-                generation = optimizer._generation
+                with optimizer._lock:
+                    if optimizer._closed:
+                        return
+                    generation = optimizer._generation
                 handle = []
 
                 def capture(_gradient):
-                    handle.pop().remove()
                     optimizer = owner()
-                    if (
-                        optimizer is None
-                        or optimizer._closed
-                        or generation != optimizer._generation
-                    ):
+                    if optimizer is None:
                         return
-                    if not isinstance(inputs, torch.Tensor):
-                        raise ValidationError("Geometry capture requires Tensor inputs.")
-                    count = math.prod(inputs.shape[:-1])
                     with optimizer._lock:
+                        if not handle:
+                            return
+                        handle.pop().remove()
+                        if optimizer._closed or generation != optimizer._generation:
+                            return
+                        if not isinstance(inputs, torch.Tensor):
+                            raise ValidationError("Geometry capture requires Tensor inputs.")
+                        count = math.prod(inputs.shape[:-1])
                         needed = count * inputs.shape[-1] * inputs.element_size()
                         get_compute_kernel().admit(
                             optimizer._captured_bytes + needed,
@@ -171,26 +173,37 @@ class HybridQNM(torch.optim.AdamW):
         self._finalize = weakref.finalize(self, _remove_hooks, handles)
 
     def close(self):
-        self._closed = True
-        self._capture.clear()
-        self._captured_bytes = 0
+        with self._lock:
+            self._closed = True
+            self._clear_capture()
         self._finalize()
 
     def zero_grad(self, set_to_none=True):
-        super().zero_grad(set_to_none=set_to_none)
-        if hasattr(self, "_capture"):
-            self._capture.clear()
-            self._captured_bytes = 0
-            self._generation += 1
+        with self._lock:
+            super().zero_grad(set_to_none=set_to_none)
+            self._clear_capture()
+
+    def _clear_capture(self):
+        self._capture.clear()
+        self._captured_bytes = 0
+        self._generation += 1
 
     @torch.no_grad()
     def step(self, closure=None):
-        if self._closed:
-            raise ValidationError("This HybridQNM optimizer is closed.")
+        with self._lock:
+            if self._closed:
+                raise ValidationError("This HybridQNM optimizer is closed.")
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        with self._lock:
+            if self._closed:
+                raise ValidationError("This HybridQNM optimizer is closed.")
+            self._apply_updates()
+        return loss
+
+    def _apply_updates(self):
         proposals = []
         for name, layer, p, positions, geometry in self._quantum:
             present = torch.tensor(int(p.grad is not None), device=p.device, dtype=torch.int64)
@@ -279,10 +292,7 @@ class HybridQNM(torch.optim.AdamW):
             # AdamW's checkpoint loader expects the shared scalar counter for
             # every nonempty parameter state, including custom quantum groups.
             self.state[p]["step"] = torch.tensor(steps + 1, dtype=torch.float64)
-        self._capture.clear()
-        self._captured_bytes = 0
-        self._generation += 1
-        return loss
+        self._clear_capture()
 
     def state_dict(self):
         state = super().state_dict()

@@ -18,6 +18,7 @@ from ..ir.compiler import _check_circuit_limits, decompose
 from ..ir.core import CHANNEL_GATES, integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import expression
+from .density import _damping_coherence
 from .pauli import (
     _BASIS,
     _CLIFFORD,
@@ -113,7 +114,8 @@ class PauliTransferPlan:
         object.__setattr__(self, "max_memory_mb", budget)
         _check_circuit_limits(self.circuit, max_operations=self.max_operations)
         if any(
-            op.blocks or op.name in {"break_loop", "continue_loop", "classical_set", "kraus"}
+            op.blocks
+            or op.name in {"break_loop", "continue_loop", "classical_set", "index_error", "kraus"}
             for op in self.circuit.operations
         ):
             raise ValidationError(
@@ -332,7 +334,9 @@ class PauliTransferPlan:
                     if name in {"amplitude_damping", "phase_damping"}:
                         result = base
                         if transverse:
-                            result = xp.where(flags == 1, xp.sqrt(1 - value) * base, base)
+                            result = xp.where(
+                                flags == 1, _damping_coherence(value, xp) * base, base
+                            )
                         if name == "amplitude_damping":
                             result = xp.where(
                                 flags == 2, (1 - value) * base + value * values[..., bb], result

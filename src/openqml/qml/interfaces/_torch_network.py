@@ -1,6 +1,7 @@
 """PyTorch ownership and training for the shared hybrid architecture program."""
 
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,9 +14,25 @@ from ...errors import ValidationError
 from ...runtime.backends import get_backend
 from ...runtime.scheduler import CostAwareBackend, PriorityBackend
 from ..architecture import HybridArchitecture
-from ..execution import reserve_native_cost
+from ..execution import (
+    _RESERVED_NETWORK,
+    _inference_workload,
+    _reserved_network,
+    reserve_native_cost,
+)
 from ..training import DepthSchedule, _batch_rows, select_network_input
 from ._torch_training import HybridTrainer, _atomic_save, _leaves
+
+
+def _cuda_target(route, device):
+    configured = getattr(route._backend, "device", None)
+    if configured is not None and str(configured).startswith("cuda"):
+        return torch.device(configured)
+    return (
+        device
+        if device is not None and torch.device(device).type == "cuda"
+        else torch.device("cuda")
+    )
 
 
 class _QuantumExecution:
@@ -47,14 +64,22 @@ class _QuantumExecution:
                     observables=self.spec.observables,
                     allowed_devices=("GPU", "CPU"),
                 )
-                self.target = "cuda" if route.device == "GPU" else "cpu"
+                self.target = _cuda_target(route, device) if route.device == "GPU" else "cpu"
             elif not isinstance(backend, str) or backend not in {"torch", "cpu", "gpu"}:
                 raise ValidationError(
                     "Density carry requires native Torch execution; "
                     "export an unroll for QPU execution."
                 )
             elif backend in {"cpu", "gpu"}:
-                self.target = "cpu" if backend == "cpu" else "cuda"
+                self.target = (
+                    "cpu"
+                    if backend == "cpu"
+                    else (
+                        device
+                        if device is not None and torch.device(device).type == "cuda"
+                        else "cuda"
+                    )
+                )
             self.layer = ChannelExecution(architecture.cells[index], "torch", self.target)
             self.external, self.distributed = False, False
             return
@@ -209,8 +234,17 @@ class HybridNetwork(nn.Module):
             execution.refresh_constants(self.values["stem_weight"])
         return self
 
-    def activate_depth(self, depth):
+    def activate_depth(self, depth, *, workload=None, metadata=None, microbatch_samples=None):
+        previous = self.active_depth
         self.active_depth = self.architecture.active(depth)
+        try:
+            if self.active_depth != previous or workload is not None:
+                self.reschedule(
+                    workload=workload, metadata=metadata, microbatch_samples=microbatch_samples
+                )
+        except BaseException:
+            self.active_depth = previous
+            raise
         return self
 
     def reschedule(self, *, workload=None, metadata=None, microbatch_samples=None):
@@ -230,19 +264,26 @@ class HybridNetwork(nn.Module):
             self.architecture.execution_indices(self.active_depth), plan.stages, strict=True
         ):
             cost = next(c.estimate for c in stage.candidates if c.backend == stage.backend)
+            target = (
+                None
+                if stage.device == "QPU"
+                else _cuda_target(stage, first.device)
+                if stage.device == "GPU"
+                else "cpu"
+            )
             key = (
                 stage.backend,
                 stage.device,
                 id(get_backend(stage.backend)),
                 0 if cost is None else cost["shots"],
                 None if cost is None else cost["source"],
+                target,
             )
             route_keys.append(key)
             if key == self._route_keys[index]:
                 replacements.append(self._executions[index])
                 continue
             backend = stage._backend if stage.device == "QPU" else "torch"
-            target = None if stage.device == "QPU" else "cuda" if stage.device == "GPU" else "cpu"
             replacements.append(
                 _QuantumExecution(
                     self.architecture,
@@ -266,9 +307,26 @@ class HybridNetwork(nn.Module):
         self.execution_plan = plan
         return plan
 
+    @torch._dynamo.disable
+    def _settle_forward(self, inputs):
+        if _RESERVED_NETWORK.get() is not self:
+            metadata = self.architecture.input_metadata(inputs)
+            plan = self.reschedule(
+                workload=_inference_workload(self.runtime, metadata),
+                metadata=metadata,
+            )
+            reserve_native_cost(plan, self.runtime)
+        return tuple(self._executions)
+
     def forward(self, inputs, *, state=None, return_state=False):
+        executions = (
+            self._settle_forward(inputs)
+            if isinstance(self.runtime, CostAwareBackend) and self.runtime.ledger is not None
+            else self._executions
+        )
+
         def run(index, parameters, value, context):
-            execution = self._executions[index]
+            execution = executions[index]
             names = tuple(
                 p.name for p in self.architecture.parameters if p.name.startswith(f"block_{index}_")
             )
@@ -403,7 +461,7 @@ class NetworkTrainer(HybridTrainer):
 
     def step(self, batch, loss_function):
         start = time.perf_counter()
-        self.network.activate_depth(self.depth_schedule.depth_at(self.updates))
+        depth = self.depth_schedule.depth_at(self.updates)
         rows, samples = _batch_rows(_leaves(batch), self.network.architecture.input_features)
         runtime = self.network.runtime
         if isinstance(runtime, CostAwareBackend):
@@ -419,11 +477,14 @@ class NetworkTrainer(HybridTrainer):
                 batch, self.network.architecture.input_features, self.input_selector
             )
             metadata = None if inputs is None else self.network.architecture.input_metadata(inputs)
-            plan = self.network.reschedule(
-                workload=work, metadata=metadata, microbatch_samples=self.microbatch_size
+            self.network.activate_depth(
+                depth, workload=work, metadata=metadata, microbatch_samples=self.microbatch_size
             )
-            reserve_native_cost(plan, runtime)
-        result = super().step(batch, loss_function)
+            reserve_native_cost(self.network.execution_plan, runtime)
+        else:
+            self.network.activate_depth(depth)
+        with _reserved_network(self.network):
+            result = super().step(batch, loss_function)
         result["active_depth"] = self.network.active_depth
         result["step_seconds"] = time.perf_counter() - start
         return result
@@ -442,7 +503,19 @@ class NetworkTrainer(HybridTrainer):
         return state
 
     def load_state_dict(self, state, *, restore_rng=True):
-        network = state.get("network", {})
+        if not isinstance(state, Mapping):
+            raise ValidationError("Invalid network checkpoint.")
+        network, model = state.get("network"), state.get("model")
+        if (
+            not isinstance(network, Mapping)
+            or not isinstance(model, Mapping)
+            or not {
+                "active_depth",
+                "depth_schedule",
+            }
+            <= network.keys()
+        ):
+            raise ValidationError("Incomplete network checkpoint.")
         if network.get("fingerprint") != self.network.architecture.fingerprint:
             raise ValidationError("Training checkpoint architecture differs.")
         optimizer_type = type(self.optimizer).__module__ + "." + type(self.optimizer).__qualname__
@@ -452,22 +525,22 @@ class NetworkTrainer(HybridTrainer):
         self.network.architecture.active(schedule.stages[-1][1])
         self.network.architecture.active(network["active_depth"])
         current = self.network.state_dict()
-        extra = state["model"].get("_extra_state", {})
-        if extra.get("architecture") != self.network.architecture.fingerprint:
+        extra = model.get("_extra_state")
+        if (
+            not isinstance(extra, Mapping)
+            or extra.get("architecture") != self.network.architecture.fingerprint
+        ):
             raise ValidationError("Model checkpoint architecture differs.")
-        self.network.architecture.active(extra["active_depth"])
-        if set(current) != set(state["model"]) or any(
+        if network["active_depth"] != extra.get("active_depth"):
+            raise ValidationError("Network and model checkpoint depths differ.")
+        if set(current) != set(model) or any(
             isinstance(value, torch.Tensor)
-            and (
-                not isinstance(state["model"][name], torch.Tensor)
-                or value.shape != state["model"][name].shape
-            )
+            and (not isinstance(model[name], torch.Tensor) or value.shape != model[name].shape)
             for name, value in current.items()
         ):
             raise ValidationError("Training checkpoint parameter layout differs.")
         super().load_state_dict(state, restore_rng=restore_rng)
         self.depth_schedule = schedule
-        self.network.activate_depth(network["active_depth"])
         return self
 
     def save(self, path):

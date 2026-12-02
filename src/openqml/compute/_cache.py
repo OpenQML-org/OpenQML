@@ -1,17 +1,37 @@
 """Bounded single-flight caches; independent keys compile concurrently."""
 
+import os
 from collections import OrderedDict
 from concurrent.futures import Future
 from threading import RLock, get_ident
+from weakref import WeakSet
 
 from ..errors import ValidationError
+
+_CACHES = WeakSet()
+
+
+def _reset_child_caches():
+    for cache in tuple(_CACHES):
+        cache._reset()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_child_caches)
 
 
 class SingleFlightCache:
     def __init__(self, entries, max_bytes=None, size=None):
         self.capacity, self.max_bytes, self.size = entries, max_bytes, size
+        self._reset()
+        _CACHES.add(self)
+
+    def _reset(self):
         self.values, self.pending, self.lock = OrderedDict(), {}, RLock()
         self.bytes = self.hits = self.misses = self.evictions = self.epoch = 0
+
+    def __reduce__(self):
+        return type(self), (self.capacity, self.max_bytes, self.size)
 
     def get(self, key, build):
         with self.lock:

@@ -154,14 +154,14 @@ def recover_job(receipt, loader, *, recovery=None):
     except (KeyError, TypeError, ValueError, OverflowError, BackendError, ValidationError) as exc:
         raise ValidationError("Invalid provider job receipt metadata.") from exc
     pending = PendingJob(
-        loader(receipt["job_id"]),
+        None,
         decoders[metadata["kind"]],
         backend=receipt["backend"],
         metadata=metadata,
         policy=recovery,
+        job_id=receipt["job_id"],
+        loader=loader,
     )
-    if pending.job_id is not None and pending.job_id != receipt["job_id"]:
-        raise ValidationError("Retrieved job ID differs from the retained receipt.")
     return pending.result()
 
 
@@ -174,6 +174,10 @@ def _submit_job(submit, decoder, metadata, backend, recovery):
             f"Provider {backend!r} submission failed; "
             f"reconcile provider status before resubmitting: {exc}",
             stage="submission",
+            submitted=False if getattr(exc, "submitted", None) is False else None,
+            retryable=(
+                getattr(exc, "submitted", None) is False and bool(getattr(exc, "retryable", False))
+            ),
         ) from exc
     return PendingJob(job, decoder, backend=backend, metadata=metadata, policy=recovery)
 
@@ -208,9 +212,16 @@ class QiskitEstimatorBackend:
     def __post_init__(self):
         if type(self.mitigated) is not bool:
             raise ValidationError("mitigated must be a boolean.")
-        if self.mitigated:
+        from ..ir.parameters import real
+
+        precision = 0 if self.precision is None else real(self.precision)
+        if precision < 0:
+            raise ValidationError("Estimator precision must be nonnegative.")
+        if self.mitigated or precision > 0:
             object.__setattr__(
-                self, "capabilities", replace(self.capabilities, bounded_expectations=False)
+                self,
+                "capabilities",
+                replace(self.capabilities, exact_expectations=False, bounded_expectations=False),
             )
         object.__setattr__(self, "_cache", CircuitCache(self.cache_size))
         object.__setattr__(self, "_readouts", CircuitCache(self.cache_size))
@@ -219,11 +230,6 @@ class QiskitEstimatorBackend:
             raise ValidationError("recovery must be RecoveryPolicy.")
         if not callable(getattr(self.estimator, "run", None)):
             raise ValidationError("Provide an initialized Qiskit V2 estimator.")
-        if self.precision is not None:
-            from ..ir.parameters import real
-
-            if real(self.precision) < 0:
-                raise ValidationError("Estimator precision must be nonnegative.")
 
     def clear_cache(self):
         """Invalidate ISA circuits after changing a caller-owned pass manager/target."""
@@ -338,7 +344,7 @@ class QiskitSamplerBackend:
     _transpiler_lock: object = field(init=False, repr=False, compare=False)
     capabilities: BackendCapabilities = field(
         default_factory=lambda: BackendCapabilities(
-            native_sampling=True, mid_circuit_measurements=True
+            native_sampling=True, mid_circuit_measurements=True, classical_writes=True
         )
     )
 
@@ -517,9 +523,11 @@ class CirqDensityBackend:
 
     def sample_batch(self, circuits, shots, *, options):
         from ..ir.compiler import decompose
+        from ..runtime._validation import validate_shots
         from .adapters._cirq_control import remap_storage_block
         from .adapters.cirq import to_cirq
 
+        shots = validate_shots(shots)
         engine = self._engine(circuits, options)
         # Cirq records measurement events separately, whereas IR clbits are
         # storage. Rename each event before native execution, then replay writes.

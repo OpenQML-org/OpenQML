@@ -6,14 +6,20 @@ from dataclasses import replace
 import jax
 import jax.numpy as jnp
 
-from ...compute.kernel import _CHECKED_JAX_CONTEXT
+from ...compute.kernel import _CHECKED_JAX_CONTEXT, _jax_tracing
 from ...errors import ValidationError
 from ...runtime.backends import get_backend
 from ...runtime.scheduler import CostAwareBackend, PriorityBackend
 from ..architecture import HybridArchitecture
-from ..execution import reserve_native_cost
+from ..execution import (
+    _RESERVED_NETWORK,
+    _inference_workload,
+    _reserved_network,
+    reserve_native_cost,
+)
 from ..training import DepthSchedule, StagewiseOptimizer, _batch_rows, select_network_input
 from ._jax_backend import JAXNativeBackend
+from ._jax_hybrid import _dtype
 from ._jax_training import make_train_step
 
 
@@ -78,9 +84,9 @@ class HybridNetwork:
             else None,
         )
 
-    def init(self, key, *, dtype=jnp.float32):
-        if jnp.dtype(dtype) not in {jnp.dtype("float32"), jnp.dtype("float64")}:
-            raise ValidationError("Hybrid parameters require float32 or float64.")
+    def init(self, key, *, dtype=None):
+        dtype = jnp.asarray(0.0).dtype if dtype is None else dtype
+        _dtype(dtype)
         keys = jax.random.split(key, len(self.architecture.parameters))
         return {
             p.name: self.architecture.initialize_one(
@@ -92,13 +98,17 @@ class HybridNetwork:
             for p, k in zip(self.architecture.parameters, keys, strict=True)
         }
 
-    def with_depth(self, depth):
+    def with_depth(self, depth, *, workload=None, metadata=None, microbatch_samples=None):
         depth = self.architecture.active(depth)
-        if depth == self.active_depth:
-            return self
-        value = copy.copy(self)
-        value.active_depth = depth
-        return value
+        value = self
+        if depth != self.active_depth:
+            value = copy.copy(self)
+            value.active_depth, value._route_keys = depth, None
+        if value is not self or workload is not None:
+            return value.reschedule(
+                workload=workload, metadata=metadata, microbatch_samples=microbatch_samples
+            )
+        return self
 
     def reschedule(self, *, workload=None, metadata=None, microbatch_samples=None):
         if not isinstance(self.runtime, CostAwareBackend):
@@ -144,8 +154,27 @@ class HybridNetwork:
         return value
 
     def __call__(self, parameters, inputs, *, state=None, return_state=False):
+        model = self
+        if (
+            isinstance(self.runtime, CostAwareBackend)
+            and self.runtime.ledger is not None
+            and _RESERVED_NETWORK.get() is not self
+        ):
+            if _jax_tracing():
+                raise ValidationError("Run budgeted networks eagerly or through NetworkTrainer.")
+            metadata = self.architecture.input_metadata(jax.tree_util.tree_map(jnp.asarray, inputs))
+            model = self.reschedule(
+                workload=_inference_workload(self.runtime, metadata),
+                metadata=metadata,
+            )
+            reserve_native_cost(
+                model.execution_plan,
+                self.runtime,
+                native_devices=("GPU" if jax.default_backend() == "gpu" else "CPU",),
+            )
+
         def run(index, values, x, context):
-            layer = self._layers[index]
+            layer = model._layers[index]
             names = tuple(
                 p.name for p in self.architecture.parameters if p.name.startswith(f"block_{index}_")
             )
@@ -167,9 +196,17 @@ class HybridNetwork:
                 else block(local, x)
             )
 
+        def feature(value):
+            array = jnp.asarray(value)
+            return (
+                array.astype(parameters["stem_weight"].dtype)
+                if jnp.issubdtype(array.dtype, jnp.floating)
+                else array
+            )
+
         return self.architecture.evaluate(
             parameters,
-            jax.tree_util.tree_map(jnp.asarray, inputs),
+            jax.tree_util.tree_map(feature, inputs),
             backend="jax",
             active_depth=self.active_depth,
             block_runner=run,
@@ -252,7 +289,8 @@ class NetworkTrainer:
         self._compiled, self._compiled_model = None, None
 
     def step(self, batch):
-        model = self.model.with_depth(self.depth_schedule.depth_at(self.updates))
+        model = self.model
+        depth = self.depth_schedule.depth_at(self.updates)
         rows, samples = _batch_rows(
             jax.tree_util.tree_leaves(batch), model.architecture.input_features
         )
@@ -269,7 +307,8 @@ class NetworkTrainer:
                 batch, model.architecture.input_features, self.input_selector
             )
             metadata = None if inputs is None else model.architecture.input_metadata(inputs)
-            model = model.reschedule(
+            model = model.with_depth(
+                depth,
                 workload=work,
                 metadata=metadata,
                 microbatch_samples=self.options.get("microbatch_size", 32),
@@ -279,15 +318,18 @@ class NetworkTrainer:
                 model.runtime,
                 native_devices=("GPU" if jax.default_backend() == "gpu" else "CPU",),
             )
+        else:
+            model = model.with_depth(depth)
         self.model = model
         if model is not self._compiled_model:
             self._compiled = model.make_train_step(
                 self.optimizer, lambda p, b: self.loss_function(model, p, b), **self.options
             )
             self._compiled_model = model
-        self.parameters, self.optimizer_state, metrics = self._compiled(
-            self.parameters, self.optimizer_state, batch
-        )
+        with _reserved_network(model):
+            self.parameters, self.optimizer_state, metrics = self._compiled(
+                self.parameters, self.optimizer_state, batch
+            )
         self.attempts += 1
         self.updates += int(not bool(metrics["skipped"]))
         return {**metrics, "active_depth": model.active_depth, "updates": self.updates}

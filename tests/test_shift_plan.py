@@ -8,6 +8,30 @@ import pytest
 import openqml as oq
 
 
+def test_fixed_two_iteration_parameter_shift_addresses_each_gate():
+    circuit = oq.convert(
+        "OPENQASM 3; input float[64] theta; qubit q; uint[2] i = 0; "
+        "while (i < 2) { ry(theta) q; i += 1; }",
+        source="openqasm3",
+        target="ir",
+    ).circuit
+    plan = oq.ShiftPlan(circuit, (oq.PauliString("Z"),), backend="numpy")
+    value = 0.4
+    assert plan.occurrence_count == 2
+    assert plan.jacobian({"theta": value})[0, 0, 0] == pytest.approx(-2 * np.sin(2 * value))
+    empty = oq.density_matrix(circuit, {"theta": np.empty(0)}, backend="numpy")
+    assert empty.shape == (0, 2, 2)
+
+
+def test_parameter_shift_rejects_parameterized_recurrent_feedback():
+    angle = oq.Parameter("theta")
+    circuit = oq.Circuit(1).while_loop(
+        oq.ClassicalCondition((0,), 0), oq.Circuit(1).ry(angle, 0).measure(0, 0)
+    )
+    with pytest.raises(oq.ValidationError, match="Parameter shifts inside runtime loops"):
+        oq.ShiftPlan(circuit, (oq.PauliString("Z"),), backend="numpy")
+
+
 def workload():
     x, w, phase = (oq.Parameter(name) for name in ("x", "w", "phase"))
     circuit = oq.Circuit(2).ry(x * w, 0).crx(w.sin(), 0, 1).rz(x - w, 1).with_global_phase(phase)

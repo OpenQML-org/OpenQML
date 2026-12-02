@@ -19,6 +19,7 @@ from ._jax_channels import ChannelLayer as ChannelLayer
 from ._jax_deep import QuantumDeepNetwork as QuantumDeepNetwork
 from ._jax_hybrid import HyperQuantumAdapter as HyperQuantumAdapter
 from ._jax_hybrid import IQPQuantumLayer as IQPQuantumLayer
+from ._jax_hybrid import _dtype
 from ._jax_network import HybridNetwork as HybridNetwork
 from ._jax_network import NetworkTrainer as NetworkTrainer
 from ._jax_training import accumulate_gradients as accumulate_gradients
@@ -180,8 +181,9 @@ class QuantumLayer(LayerSpecMixin):
 
     def init(self, key, *, scale=0.1, dtype=jnp.float32):
         scale = _real(scale)
-        if scale < 0 or jnp.dtype(dtype) not in {jnp.dtype("float32"), jnp.dtype("float64")}:
-            raise ValidationError("Use nonnegative scale and float32/float64 dtype.")
+        _dtype(dtype)
+        if scale < 0:
+            raise ValidationError("Initialization scale must be nonnegative.")
         values = scale * jax.random.normal(key, (len(self.weight_parameters),), dtype=dtype)
         pairs = getattr(self, "_identity_pairs", ())
         if pairs:
@@ -331,6 +333,7 @@ class NativePennyLaneLayer:
         self.weight_shapes = {name: tuple(shape) for name, shape in weight_shapes.items()}
 
     def init(self, key, *, scale=0.1, dtype=jnp.float32):
+        _dtype(dtype)
         keys = jax.random.split(key, len(self.weight_shapes))
         return {
             name: scale * jax.random.normal(k, shape, dtype=dtype)

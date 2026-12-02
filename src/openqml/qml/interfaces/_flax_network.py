@@ -6,6 +6,7 @@ import jax.numpy as jnp
 
 from ..architecture import HybridArchitecture
 from ..training import StagewiseOptimizer
+from ._jax_hybrid import _dtype
 from ._jax_network import HybridNetwork as FunctionalNetwork
 from ._jax_training import make_train_step
 
@@ -18,6 +19,7 @@ class HybridNetwork(nn.Module):
 
     @nn.compact
     def __call__(self, inputs, *, state=None, return_state=False):
+        _dtype(self.dtype)
         parameters = {}
         for spec in self.architecture.parameters:
 

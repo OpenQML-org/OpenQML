@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..autodiff._common import _numpy_value
 from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir.observables import Hamiltonian, _linear_observable
@@ -24,10 +25,10 @@ class ClassDecision:
 
 
 def _concrete(value, name):
-    if hasattr(value, "detach"):
-        value = value.detach().cpu().numpy()
     try:
-        array = np.asarray(value)
+        array = _numpy_value(value)
+        if str(array.dtype) == "bfloat16":
+            array = array.astype("float32")
     except (TypeError, ValueError, RuntimeError) as exc:
         raise ValidationError(f"{name} requires concrete real values.") from exc
     if array.dtype.kind not in "fiu":

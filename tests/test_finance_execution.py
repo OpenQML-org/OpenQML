@@ -11,6 +11,26 @@ import openqml as oq
 f = oq.finance
 
 
+def test_payoff_table_prices_on_mps_and_aer_density():
+    preparation = oq.Circuit(1).h(0)
+    with_mps = f.price([0, 8], preparation=preparation, backend="mps")
+    assert with_mps.value == pytest.approx(4)
+    noise = pytest.importorskip("qiskit_aer.noise")
+    noise_model = noise.NoiseModel()
+    noise_model.add_all_qubit_quantum_error(noise.amplitude_damping_error(0.25), ["x"])
+    aer = oq.AerBackend(method="density_matrix", noise_model=noise_model)
+    with_noise = f.price([0, 8], preparation=oq.Circuit(1).x(0), backend=aer)
+    assert with_noise.value == pytest.approx(6)
+
+
+def test_cardinality_expectation_binds_batches_for_external_simulators():
+    problem = f.CardinalityProblem(np.eye(4), [0.2, 0.3, -0.1, -0.2], 2)
+    plan = f.CardinalityQAOAPlan(problem, depth=1)
+    draws = np.full((3, len(plan.spec.weight_parameters)), 0.2)
+    expected = plan.expectation(draws, backend="numpy")
+    np.testing.assert_allclose(plan.expectation(draws, backend="mps"), expected, atol=1e-12)
+
+
 def _tail_reference(values, confidence):
     remaining, result = 1 - confidence, 0.0
     for loss in sorted(values, reverse=True):

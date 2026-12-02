@@ -103,14 +103,14 @@ def test_adaptive_shot_budget_seed_consistency_and_variance_allocation():
 def test_adaptive_production_does_not_reuse_pilot_samples(monkeypatch):
     import openqml.measurement as measurement
 
-    original, called = measurement.estimate, []
+    original, called = measurement._estimate_plan, []
 
     def capture(*args, **kwargs):
         result = original(*args, **kwargs)
         called.append((kwargs, result))
         return result
 
-    monkeypatch.setattr(measurement, "estimate", capture)
+    monkeypatch.setattr(measurement, "_estimate_plan", capture)
     result = oq.estimate_adaptive(
         [oq.Circuit(1).h(0)], [oq.PauliString("Z")], shots=100, pilot_shots=10, seed=2
     )

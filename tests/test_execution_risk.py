@@ -9,6 +9,22 @@ RETURNS = np.array([[-0.12, -0.03], [0.04, -0.08], [0.1, 0.02], [-0.05, 0.01]])
 PROBABILITIES = np.array([0.2, 0.3, 0.4, 0.1])
 
 
+def test_fully_invested_no_trade_boundary_keeps_weight_derivative(native_x64):
+    torch, jax, jnp = native_x64
+
+    def evaluate(w):
+        return oq.finance.execution_risk_projection(
+            w, np.zeros((2, 2)), previous=[0.5, 0.5], fees=0, budget=1
+        ).weights[0]
+
+    value = torch.tensor([0.5, 0.5], dtype=torch.float64, requires_grad=True)
+    derivative = torch.autograd.grad(evaluate(value), value)[0]
+    np.testing.assert_allclose(derivative, [1, 0], atol=1e-13)
+    point = jnp.array([0.5, 0.5])
+    np.testing.assert_allclose(jax.grad(evaluate)(point), [1, 0], atol=1e-13)
+    np.testing.assert_allclose(jax.hessian(evaluate)(point), np.zeros((2, 2)), atol=1e-13)
+
+
 def _risk(loss, p, level, measure, margin):
     p = p / p.sum()
     if measure == "cvar":

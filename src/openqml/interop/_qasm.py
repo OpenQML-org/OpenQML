@@ -7,6 +7,10 @@ from ..ir.core import integer
 
 DEFAULT_MAX_REGISTER_BITS = 1_000_000
 _DECIMAL = r"[0-9](?:_?[0-9])*"
+_UNSIGNED_LITERAL = (
+    rf"(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|"
+    rf'0[oO][0-7](?:_?[0-7])*|"[01](?:_?[01])*"|{_DECIMAL})'
+)
 _STRING = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
 _QASM_KEYWORDS = frozenset(
     "OPENQASM include qreg creg opaque qubit bit input output float int uint angle bool "
@@ -24,6 +28,16 @@ def decimal_integer(text, location=None):
         return int(text)
     except ValueError as exc:
         raise conversion_error("EXPRESSION_LIMIT", "Invalid decimal literal.", location) from exc
+
+
+def unsigned_literal(text, location=None):
+    if len(text) > 4096:
+        raise conversion_error("EXPRESSION_LIMIT", "Integer literal is too long.", location)
+    if text.startswith('"'):
+        return int(text[1:-1], 2)
+    if text[:2].lower() in {"0x", "0o", "0b"}:
+        return int(text, 0)
+    return decimal_integer(text, location)
 
 
 def clean_source(text, max_source_bytes=2_000_000):

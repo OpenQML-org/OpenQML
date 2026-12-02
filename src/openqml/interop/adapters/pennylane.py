@@ -44,7 +44,7 @@ _NAMES = {
 def _wire_order(tape, requested):
     labels = tuple(tape.wires)
     if requested is None:
-        requested = sorted(labels) if all(isinstance(q, int) for q in labels) else labels
+        requested = (sorted(labels) if all(isinstance(q, int) for q in labels) else labels) or (0,)
     order = tuple(requested)
     if not order or len(set(order)) != len(order) or not set(labels) <= set(order):
         raise conversion_error("WIRE_ORDER", "wire_order must contain all used wires exactly once.")
@@ -159,6 +159,12 @@ def from_pennylane(
             if type(op) is qml.GlobalPhase:
                 # PennyLane GlobalPhase(phi) = exp(-i phi) I.
                 phase -= numeric(op.data[0], location)
+            elif type(op) is qml.Identity:
+                if len(op.wires) > max_operations - len(operations):
+                    raise conversion_error(
+                        "EXPANSION_LIMIT", "Identity exceeds max_operations.", location
+                    )
+                operations.extend(Operation("id", (mapping[q],)) for q in op.wires)
             elif name:
                 operations.append(
                     Operation(

@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -157,7 +158,8 @@ def load_model(cls, path, *, device, backend, max_bytes):
             if not isinstance(history, list) or any(
                 not isinstance(row, dict)
                 or set(row) not in ({"loss", "updates"}, {"loss", "updates", "val_loss"})
-                or not np.isfinite(float(row["loss"]))
+                or (row["loss"] is None and row["updates"] != 0)
+                or (row["loss"] is not None and not np.isfinite(float(row["loss"])))
                 or ("val_loss" in row and not np.isfinite(float(row["val_loss"])))
                 or integer(row["updates"], "updates") < 0
                 for row in history
@@ -191,6 +193,7 @@ def load_model(cls, path, *, device, backend, max_bytes):
             return model
     except (
         zipfile.BadZipFile,
+        zlib.error,
         json.JSONDecodeError,
         KeyError,
         TypeError,

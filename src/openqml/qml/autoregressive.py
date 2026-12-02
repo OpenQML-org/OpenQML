@@ -44,9 +44,7 @@ def sample_tokens(
     ops = _TensorOps(backend, like)
     xp = ops.xp
     if prompt is not None:
-        prompt = (
-            xp.as_tensor(prompt, device=ops.device) if backend == "torch" else xp.asarray(prompt)
-        )
+        prompt = ops.kernel.asarray(prompt, xp=xp, backend=backend, device=ops.device)
         if prompt.ndim != 2 or min(prompt.shape) < 1:
             raise ValidationError("Prompt requires nonempty token IDs[B,T].")
         batch_size = prompt.shape[0]

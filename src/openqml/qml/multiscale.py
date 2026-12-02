@@ -25,6 +25,7 @@ class MultiscalePlan:
     reupload: bool = True
     max_operations: int = 100_000
     _initial_reupload: bool = field(default=False, kw_only=True, repr=False)
+    _preserve_old_pooling: bool = field(default=False, kw_only=True, repr=False)
     spec: LayerSpec = field(init=False, repr=False)
     retained_wires: tuple = field(init=False)
     scales: int = field(init=False)
@@ -61,6 +62,14 @@ class MultiscalePlan:
             for axis in ("rxx", "ryy", "rzz"):
                 trainable(axis, a, b)
 
+        def retain(block):
+            if len(block) <= k:
+                return block
+            kept = block[::2][:k]
+            if self._preserve_old_pooling or len(kept) == k:
+                return kept
+            return tuple(sorted(kept + block[1::2][: k - len(kept)]))
+
         for q, name in enumerate(inputs):
             emit("ry", (q,), Parameter(name))
         blocks = [tuple(range(q, min(q + k, n))) for q in range(0, n, k)]
@@ -90,7 +99,7 @@ class MultiscalePlan:
             if len(blocks) == 1:
                 roots = blocks[0]
                 break
-            blocks = [block if len(block) <= k else block[::2][:k] for block in merged]
+            blocks = [retain(block) for block in merged]
         observables = []
         for value in range(1, outputs + 1):
             word = ["I"] * n
