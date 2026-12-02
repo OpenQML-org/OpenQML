@@ -36,12 +36,12 @@ The diagonal kernel combines consecutive phase gates across arbitrary wires
 into groups of up to 16 gates for eligible states. Each group reads and writes
 the state once. A tiled reduction accumulates angle gradients on the device.
 
-For off-diagonal Pauli words on more than twelve wires, the eager CUDA
-statevector readout pairs each basis index with its bit-flipped partner.
-Each pair contributes once to a real block sum. Its backward kernel writes
-both entries of the state cotangent, including the phase of each Y factor.
-The reduction uses one real scalar per tile of 256 pairs. Higher derivatives
-and framework transforms use differentiable PyTorch operations.
+The eager CUDA readout groups up to eight Pauli words with the same bit flips.
+Each tile shares amplitude loads across those words and accumulates their
+weighted state cotangent before writing it. Small groups of Z observables
+also share a pass over the amplitudes. Dense diagonal spectra use the Walsh
+transform. Higher derivatives and framework transforms use differentiable
+PyTorch operations.
 
 Larger gates, wider contractions, older devices and framework transforms use
 PyTorch tensor kernels. JAX uses XLA. `CUDABackend.execution_info()` describes

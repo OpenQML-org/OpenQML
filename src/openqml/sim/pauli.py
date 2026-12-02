@@ -23,6 +23,7 @@ from ..ir.core import Circuit, integer
 from ..ir.observables import Hamiltonian, PauliString, _masks
 from ..ir.parameters import real
 from .dense import _FIXED, _I, _X, _Y, _Z, _TensorOps
+from .readout import _backward_cone, _gate_index
 
 _ROTATIONS = {"rx": "X", "ry": "Y", "rz": "Z", "p": "Z", "rxx": "X", "ryy": "Y", "rzz": "Z"}
 _BASIS = _CLIFFORD | _ROTATIONS.keys()
@@ -247,9 +248,11 @@ def _compile(circuit, observables, max_terms, max_nodes, max_work, max_operation
     if not observables:
         raise ValidationError("Pauli compilation requires observables.")
     lowered = decompose(circuit, basis=_BASIS, max_operations=max_operations)
+    operations = lowered.operations
+    positions = _gate_index(operations) if len(operations) >= 64 else None
     arena, work, peak = _Arena(max_nodes), 0, 0
     prepared = []
-    for op in lowered.operations:
+    for op in operations:
         if op.name == "barrier":
             prepared.append(None)
         elif op.name in _CLIFFORD:
@@ -267,10 +270,9 @@ def _compile(circuit, observables, max_terms, max_nodes, max_work, max_operation
             continue
         terms = {word: arena.one}
         peak = max(peak, 1)
-        for index in range(len(prepared) - 1, -1, -1):
+        live = {q for q, value in enumerate(label) if value != "I"}
+        for index in _backward_cone(operations, live, positions):
             op = prepared[index]
-            if op is None:
-                continue
             arena.location = f"prepared.operations[{index}]"
             if len(terms) > max_work - work:
                 raise _limit("PAULI_WORK_LIMIT", "Propagation exceeds max_work.", arena.location)

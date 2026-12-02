@@ -9,6 +9,7 @@ import pytest
 
 from openqml import (
     Circuit,
+    CircuitBuilder,
     ClassicalCondition,
     ConversionError,
     Expression,
@@ -125,6 +126,21 @@ def test_broadcast_reuse_dead_path_elimination_and_source_preservation(monkeypat
     with pytest.raises(FrozenInstanceError):
         plan.circuit = Circuit(1)
     assert convert(plan.circuit, target="ir").value is spec.circuit
+
+
+def test_sparse_pauli_cones_skip_disjoint_gates_before_propagation():
+    theta, ignored = Parameter("theta"), Parameter("ignored")
+    circuit = CircuitBuilder(512)
+    circuit.ry(theta, 0).cx(0, 1)
+    for i in range(2048):
+        circuit.rx(ignored, 2 + i % 510)
+    circuit.ry(ignored, 0)
+    plan = PauliPlan(circuit.build(), (PauliString("IZ" + "I" * 510),), max_work=2)
+    assert plan.active_parameters == ("theta",)
+    assert plan.propagation_work == 2
+    assert plan.prepared_operations == 2051
+    angles = np.linspace(-1, 1, 11)
+    np.testing.assert_allclose(plan.evaluate({"theta": angles})[..., 0], np.cos(angles))
 
 
 def ghz_spec(width):

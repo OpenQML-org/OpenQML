@@ -144,6 +144,55 @@ def test_paired_pauli_readout_and_pullback_match_independent_local_matrices(prec
 
 
 @pytest.mark.parametrize("precision", ["complex64", "complex128"])
+def test_grouped_pauli_readouts_reuse_pairs_and_preserve_gradients(precision):
+    torch, device = _runtime()
+    import openqml as oq
+    from openqml.sim._readouts import _grouped_pauli_readouts, _pauli_flip_groups
+    from openqml.sim.dense import _expectations_from_state, _native_pauli_plan, _TensorOps
+
+    width = 13 if device == "cuda" else 9
+    words = tuple(
+        p + "I" * (width - len(p)) for p in ("XXX", "XYX", "XYY", "YYY", "IIIZ", "ZIZ", "I")
+    )
+    groups = _pauli_flip_groups(words)
+    assert groups == (words[:4], words[4:])
+    state = (
+        torch.randn(3, 2, 2 << width, device=device, dtype=getattr(torch, precision))
+        .div(2 ** (width / 2))
+        .transpose(0, 1)[..., 1::2]
+        .conj()
+        .requires_grad_()
+    )
+    ops = _TensorOps("torch", state.real)
+    expected = []
+    for word in words:
+        index, phase = _native_pauli_plan(word, ops)
+        expected.append((state.conj() * state.index_select(-1, index) * phase).sum(-1).real)
+    expected = torch.stack(expected, dim=-1)
+    if device == "cuda":
+        actual = _expectations_from_state(
+            state, tuple(oq.PauliString(word) for word in words), width, ops
+        )
+    else:
+        values = _grouped_pauli_readouts(state, words)
+        actual = torch.stack([values[word] for word in words], dim=-1)
+    torch.testing.assert_close(actual, expected)
+    weight = torch.randn(3, 2, 2 * len(words), device=device, dtype=state.real.dtype)
+    weight = weight.transpose(0, 1)[..., ::2].requires_grad_()
+    grad = torch.autograd.grad(actual, state, weight, retain_graph=True)[0]
+    wanted = torch.autograd.grad(expected, state, weight, create_graph=True)[0]
+    torch.testing.assert_close(grad, wanted)
+    first = torch.autograd.grad(actual, state, weight, create_graph=True)[0]
+    probe = torch.randn_like(state)
+    for left, right in zip(
+        torch.autograd.grad(first, (state, weight), probe),
+        torch.autograd.grad(wanted, (state, weight), probe),
+        strict=True,
+    ):
+        torch.testing.assert_close(left, right)
+
+
+@pytest.mark.parametrize("precision", ["complex64", "complex128"])
 def test_wide_diagonal_run_preserves_native_gradients(precision):
     torch, device = _runtime()
     import openqml as oq
@@ -244,25 +293,27 @@ def test_offline_cuda_codegen(precision):
             dict.fromkeys(("data", "phases", "result", "output", "partial"), f"*{precision}"),
         )
 
-    for backward in (False, True):
-        compile_kernel(
-            _pauli_pair,
-            dict(
-                PAIRS=4096,
-                FLIP=4097,
-                SIGN=4099,
-                PIVOT=4096,
-                PHASE=1,
-                SHAPE=(3, 2),
-                XS=(32768, 16384),
-                WS=(1, 0),
-                LAST=2,
-                CONJ=True,
-                BACKWARD=backward,
-                BLOCK=256,
-            ),
-            {name: "*" + precision for name in ("state", "weight", "output")},
-        )
+    for flip, signs, phases in ((0, (0, 5, 17), (0, 0, 0)), (4097, (4099, 8192), (1, 0))):
+        for backward in (False, True):
+            compile_kernel(
+                _pauli_pair,
+                dict(
+                    PAIRS=4096,
+                    FLIP=flip,
+                    SIGNS=signs,
+                    PIVOT=4096 if flip else 0,
+                    PHASES=phases,
+                    SHAPE=(3, 2),
+                    XS=(32768, 16384),
+                    WS=(1, 0),
+                    LAST=2,
+                    WEIGHT_LAST=2,
+                    CONJ=True,
+                    BACKWARD=backward,
+                    BLOCK=256,
+                ),
+                {name: "*" + precision for name in ("state", "weight", "output")},
+            )
     pointers = {name: "*" + precision for name in ("state", "gate", "output")}
     compile_kernel(
         _gate_cotangent,

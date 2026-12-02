@@ -1,8 +1,10 @@
 """Exact, opt-in causal reduction for declared unitary expectation readouts."""
 
 import json
+from bisect import bisect_left
 from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, replace
+from heapq import heapify, heappop, heappush
 
 from ..errors import Diagnostic, ResourceError, ValidationError, _as_tuple, conversion_error
 from ..ir.compiler import CircuitStats, _check_circuit_limits, circuit_stats
@@ -117,14 +119,60 @@ class ReadoutPlan:
         return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
 
+def _gate_index(operations):
+    positions = {}
+    for index, op in enumerate(operations):
+        if op.name != "barrier":
+            for wire in op.qubits:
+                positions.setdefault(wire, []).append(index)
+    return positions
+
+
+def _backward_cone(operations, live, positions=None):
+    """Visit each retained operation in reverse time, updating the live wires."""
+    if positions is None:
+        for index in range(len(operations) - 1, -1, -1):
+            op = operations[index]
+            if op.name != "barrier" and live.intersection(op.qubits):
+                live.update(op.qubits)
+                yield index
+        return
+
+    def previous(wire, slot):
+        return -positions[wire][slot], wire, slot
+
+    pending = [previous(wire, len(positions[wire]) - 1) for wire in live if wire in positions]
+    active, stop = len(pending), len(operations)
+    heapify(pending)
+    while pending and active < len(positions):
+        neg_index, wire, slot = heappop(pending)
+        if slot:
+            heappush(pending, previous(wire, slot - 1))
+        index = -neg_index
+        if index == stop:
+            continue
+        stop = index
+        op = operations[index]
+        for wire in op.qubits:
+            if wire in live:
+                continue
+            slot = bisect_left(positions[wire], index) - 1
+            if slot >= 0:
+                heappush(pending, previous(wire, slot))
+            active += 1
+            live.add(wire)
+        yield index
+    if active == len(positions):
+        # With every operated wire live, a linear sweep avoids heap work.
+        for index in range(stop - 1, -1, -1):
+            if operations[index].name != "barrier":
+                yield index
+
+
 def _causal_cone(circuit, live):
     """Return source indices and wires without copying immutable matrix payloads."""
-    live, indices = set(live), []
-    for index in range(len(circuit.operations) - 1, -1, -1):
-        op = circuit.operations[index]
-        if op.name != "barrier" and live.intersection(op.qubits):
-            indices.append(index)
-            live.update(op.qubits)
+    live = set(live)
+    indices = tuple(_backward_cone(circuit.operations, live))
     return tuple(reversed(indices)), tuple(sorted(live))
 
 

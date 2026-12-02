@@ -1,5 +1,12 @@
 # Changes
 
+## 0.46.0
+
+- Group CUDA Pauli readouts by shared amplitude pairs. Reduce each group in
+  one state scan and accumulate its reverse product in the same layout.
+- Index gates by wire to skip operations outside the backward causal cone
+  before exact symbolic Pauli propagation.
+
 ## 0.45.1
 
 - Keep statevector parameter discovery and diagonal fusion in full Torch graphs

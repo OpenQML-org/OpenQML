@@ -892,10 +892,10 @@ def _pauli_expectation(state, paulis, num_qubits, ops):
     if ops.backend == "torch":
         capture = _torch_compiling()
         if state.is_cuda and num_qubits > 12 and not capture:
-            from ._device_ops import device_pauli_expectation, supports_device_kernel
+            from ._device_ops import device_pauli_expectations, supports_device_kernel
 
             if supports_device_kernel(state, None, ops.xp):
-                return device_pauli_expectation(state, paulis)
+                return device_pauli_expectations(state, paulis)
     if ops.backend != "numpy" and (capture or num_qubits > 12):
         index, phase = _native_pauli_plan(paulis, ops)
     elif ops.backend == "torch":
@@ -910,8 +910,17 @@ def _pauli_expectation(state, paulis, num_qubits, ops):
 
 
 def _expectations_from_state(state, observables, num_qubits, ops):
-    from ._readouts import _evaluate_readouts
+    from ._device_ops import supports_device_kernel
+    from ._readouts import _evaluate_readouts, _grouped_pauli_readouts
 
+    use_groups = (
+        ops.backend == "torch"
+        and num_qubits >= 8
+        and not _torch_compiling()
+        and state.is_cuda
+        and state.numel() >= 16_384
+        and supports_device_kernel(state, None, ops.xp)
+    )
     return _evaluate_readouts(
         observables,
         num_qubits,
@@ -919,6 +928,7 @@ def _expectations_from_state(state, observables, num_qubits, ops):
         state[..., 0],
         lambda: state.real * state.real + state.imag * state.imag,
         lambda word: _pauli_expectation(state, word, num_qubits, ops),
+        grouped=(lambda words: _grouped_pauli_readouts(state, words)) if use_groups else None,
     )
 
 

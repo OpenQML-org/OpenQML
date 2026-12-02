@@ -322,13 +322,14 @@ def _pauli_pair(
     output,
     PAIRS: tl.constexpr,
     FLIP: tl.constexpr,
-    SIGN: tl.constexpr,
+    SIGNS: tl.constexpr,
     PIVOT: tl.constexpr,
-    PHASE: tl.constexpr,
+    PHASES: tl.constexpr,
     SHAPE: tl.constexpr,
     XS: tl.constexpr,
     WS: tl.constexpr,
     LAST: tl.constexpr,
+    WEIGHT_LAST: tl.constexpr,
     CONJ: tl.constexpr,
     BACKWARD: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -336,9 +337,10 @@ def _pauli_pair(
     pid = tl.program_id(0).to(tl.int64)
     tiles = tl.cdiv(PAIRS, BLOCK)
     row = pid // tiles
-    pair = (pid % tiles) * BLOCK + tl.arange(0, BLOCK)
-    a = ((pair & -PIVOT) << 1) | (pair & (PIVOT - 1))
-    b = a ^ FLIP
+    tile = pid % tiles
+    pair = tile * BLOCK + tl.arange(0, BLOCK)
+    a = ((pair & -PIVOT) << 1) | (pair & (PIVOT - 1)) if FLIP else pair
+    active = pair < PAIRS
     start, scale_offset = row * 0, row * 0
     batch = row
     for axis in tl.static_range(len(SHAPE)):
@@ -347,53 +349,71 @@ def _pauli_pair(
         if BACKWARD:
             scale_offset += digit * WS[axis]
         batch = batch // SHAPE[axis]
-    ar = tl.load(state + 2 * (start + a * LAST), pair < PAIRS, 0.0)
-    ai = tl.load(state + 2 * (start + a * LAST) + 1, pair < PAIRS, 0.0)
-    br = tl.load(state + 2 * (start + b * LAST), pair < PAIRS, 0.0)
-    bi = tl.load(state + 2 * (start + b * LAST) + 1, pair < PAIRS, 0.0)
+    ar = tl.load(state + 2 * (start + a * LAST), active, 0)
+    ai = tl.load(state + 2 * (start + a * LAST) + 1, active, 0)
     if CONJ:
-        ai, bi = -ai, -bi
-    bits = a & SIGN
-    for n in tl.static_range(4):
-        if SIGN >> (32 >> n):
-            bits = bits ^ (bits >> (32 >> n))
-    odd = (0x6996 >> (bits & 15)) & 1
-    factor = tl.where(odd != 0, -2.0, 2.0)
-    if PHASE >= 2:
-        factor = -factor
+        ai = -ai
+    if FLIP:
+        b = a ^ FLIP
+        br = tl.load(state + 2 * (start + b * LAST), active, 0)
+        bi = tl.load(state + 2 * (start + b * LAST) + 1, active, 0)
+        if CONJ:
+            bi = -bi
     if BACKWARD:
-        factor = factor * tl.load(weight + scale_offset)
-        # grad <x|P|x> = 2 P x. The two matrix elements are conjugates.
-        if PHASE & 1:
-            dar, dai, dbr, dbi = bi, -br, -ai, ar
-        else:
-            dar, dai, dbr, dbi = br, bi, ar, ai
-        dst = output + 2 * row * (2 * PAIRS)
-        tl.store(dst + 2 * a, factor * dar, pair < PAIRS)
-        tl.store(dst + 2 * a + 1, factor * dai, pair < PAIRS)
-        tl.store(dst + 2 * b, factor * dbr, pair < PAIRS)
-        tl.store(dst + 2 * b + 1, factor * dbi, pair < PAIRS)
+        real = tl.full((BLOCK,), 0, state.dtype.element_ty)
+        imag = tl.full((BLOCK,), 0, state.dtype.element_ty)
+    elif FLIP:
+        dot = ar * br + ai * bi
+        cross = ar * bi - ai * br
     else:
-        if PHASE & 1:
-            component = ar * bi - ai * br
+        dot = ar * ar + ai * ai
+    for word in tl.static_range(len(SIGNS)):
+        bits = a & SIGNS[word]
+        for n in tl.static_range(4):
+            if SIGNS[word] >> (32 >> n):
+                bits = bits ^ (bits >> (32 >> n))
+        odd = (0x6996 >> (bits & 15)) & 1
+        scale = 2.0 if BACKWARD or FLIP else 1.0
+        factor = tl.where(odd != 0, -scale, scale)
+        if PHASES[word] >= 2:
+            factor = -factor
+        if BACKWARD:
+            scaled = factor * tl.load(weight + scale_offset + word * WEIGHT_LAST)
+            if PHASES[word] & 1:
+                imag += scaled
+            else:
+                real += scaled
         else:
-            component = ar * br + ai * bi
-        tl.store(output + pid, tl.sum(factor * component, axis=0))
+            component = cross if FLIP and PHASES[word] & 1 else dot
+            partial = (row * len(SIGNS) + word) * tiles + tile
+            tl.store(output + partial, tl.sum(factor * component, axis=0))
+    if BACKWARD:
+        dst = output + 2 * row * (2 * PAIRS if FLIP else PAIRS)
+        if FLIP:
+            # The matrix elements on the pair are complex conjugates.
+            tl.store(dst + 2 * a, real * br + imag * bi, active)
+            tl.store(dst + 2 * a + 1, real * bi - imag * br, active)
+            tl.store(dst + 2 * b, real * ar - imag * ai, active)
+            tl.store(dst + 2 * b + 1, real * ai + imag * ar, active)
+        else:
+            tl.store(dst + 2 * a, real * ar, active)
+            tl.store(dst + 2 * a + 1, real * ai, active)
 
 
-def launch_pauli_pair(state, word, weight=None):
-    """Reduce disjoint amplitude pairs or apply their exact real-loss pullback."""
+def launch_pauli_group(state, words, weight=None):
+    """Read the amplitudes once for Pauli words with the same bit flips."""
     from contextlib import nullcontext
 
     from ..compute.kernel import get_compute_kernel
     from ..ir.observables import _masks
 
-    flip, sign = _masks(word[::-1])
-    pairs, block = state.shape[-1] // 2, 256
+    masks = tuple(_masks(word[::-1]) for word in words)
+    flip = masks[0][0]
+    pairs, block = state.shape[-1] // (2 if flip else 1), 256
     tiles = triton.cdiv(pairs, block)
     batch = tuple(state.shape[:-1])
     if weight is None:
-        shape = batch + (tiles,)
+        shape = batch + (len(words), tiles)
         get_compute_kernel()._workspace((state,), shape, buffers=2)
         output = state.real.new_empty(shape)
         raw_output = output
@@ -412,13 +432,14 @@ def launch_pauli_pair(state, word, weight=None):
                 raw_output,
                 pairs,
                 flip,
-                sign,
-                1 << (flip.bit_length() - 1),
-                word.count("Y") % 4,
+                tuple(sign for _, sign in masks),
+                1 << (flip.bit_length() - 1) if flip else 0,
+                tuple(word.count("Y") % 4 for word in words),
                 batch[::-1],
                 state.stride()[:-1][::-1],
-                () if weight is None else weight.stride()[::-1],
+                () if weight is None else weight.stride()[:-1][::-1],
                 state.stride(-1),
+                0 if weight is None else weight.stride(-1),
                 state.is_conj(),
                 weight is not None,
                 block,

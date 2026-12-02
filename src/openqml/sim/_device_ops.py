@@ -214,32 +214,44 @@ def apply_device_contraction(plan, left, right, ops):
 def _differentiable_pauli():
     import torch
 
-    from ._triton_kernels import launch_pauli_pair
+    from ._triton_kernels import launch_pauli_group
     from .dense import _native_pauli_plan, _TensorOps
 
     class PauliExpectation(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, state, word):
+        def forward(ctx, state, words):
+            ctx.single = isinstance(words, str)
+            ctx.words = (words,) if ctx.single else words
             ctx.save_for_backward(state)
-            ctx.word = word
-            return launch_pauli_pair(state, word)
+            result = launch_pauli_group(state, ctx.words)
+            return result[..., 0] if ctx.single else result
 
         @staticmethod
         def backward(ctx, weight):
             (state,) = ctx.saved_tensors
-            if torch.is_grad_enabled():
-                index, phase = _native_pauli_plan(ctx.word, _TensorOps("torch", state.real))
-                return (2 * weight[..., None]) * state.index_select(-1, index) * phase, None
-            return launch_pauli_pair(state, ctx.word, weight), None
+            if ctx.single:
+                weight = weight[..., None]
+            if not torch.is_grad_enabled():
+                return launch_pauli_group(state, ctx.words, weight), None
+            ops = _TensorOps("torch", state.real)
+            gradient = 0
+            for i, word in enumerate(ctx.words):
+                index, phase = _native_pauli_plan(word, ops)
+                gradient = (
+                    gradient + (2 * weight[..., i, None]) * state.index_select(-1, index) * phase
+                )
+            return gradient, None
 
     return PauliExpectation
 
 
-def device_pauli_expectation(state, word):
+def device_pauli_expectations(state, words):
     import torch
 
-    from ._triton_kernels import launch_pauli_pair
+    from ._triton_kernels import launch_pauli_group
 
     if torch.is_grad_enabled() and state.requires_grad:
-        return _differentiable_pauli().apply(state, word)
-    return launch_pauli_pair(state, word)
+        return _differentiable_pauli().apply(state, words)
+    if isinstance(words, str):
+        return launch_pauli_group(state, (words,))[..., 0]
+    return launch_pauli_group(state, words)
