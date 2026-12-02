@@ -8,6 +8,10 @@ backend="gpu")` returns a host result. For a device-resident state and
 gradients, use `statevector(circuit, bindings, backend="torch")` with CUDA
 binding tensors, or supply a CUDA `like` tensor for a fixed circuit.
 
+The default scheduler prefers an eligible GPU when choosing among unprofiled
+local devices. Use `CUDABackend(device="cuda:0", precision="float32")` to pin
+execution and store amplitudes as complex64 within the CUDA memory budget.
+
 OpenQML implements gate application, gate-matrix gradients and short-bond
 contractions in Triton 3.4 or later. The statevector kernel assigns a
 lane to each group of amplitudes that agree outside the gate's support. It
@@ -27,6 +31,10 @@ The tensor-network kernel contracts up to
 three shared binary indices directly from the operand strides and conjugation
 flags. It targets output blocks of 128 or more elements with at most 24 open
 binary indices. These kernels support complex64 and complex128.
+
+The diagonal kernel combines consecutive phase gates across arbitrary wires
+into groups of up to 16 gates for eligible states. Each group reads and writes
+the state once. A tiled reduction accumulates angle gradients on the device.
 
 For off-diagonal Pauli words on more than twelve wires, the eager CUDA
 statevector readout pairs each basis index with its bit-flipped partner.

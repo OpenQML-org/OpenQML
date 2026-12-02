@@ -7,6 +7,35 @@ import openqml as oq
 from tests import as_numpy
 
 
+def test_complex64_statevector_admission_uses_the_allocated_precision():
+    torch = pytest.importorskip("torch")
+    circuit = oq.Circuit(17).h(0)
+    limits = dict(backend="torch", max_memory_mb=4)
+    state = oq.statevector(circuit, like=torch.empty((), dtype=torch.float32), **limits)
+    assert state.dtype == torch.complex64
+    torch.testing.assert_close(state[[0, 1 << 16]].abs(), torch.full((2,), 2**-0.5))
+    with pytest.raises(oq.ResourceError, match="working budget"):
+        oq.statevector(circuit, like=torch.empty((), dtype=torch.float64), **limits)
+
+
+def test_compiled_phase_blocks_keep_parameter_gradients():
+    torch = pytest.importorskip("torch")
+    a = oq.Parameter("a")
+    circuit = oq.Circuit(6).h(0).h(3).h(5).rzz(a, 0, 3).cp(a / 2, 5, 2).crz(a, 3, 1).t(5)
+
+    def evaluate(value, *, fusion=True):
+        return oq.statevector(circuit, {"a": value}, backend="torch", fusion=fusion)
+
+    value = torch.tensor([0.3, -0.4], dtype=torch.float64, requires_grad=True)
+    compiled = torch.compile(evaluate, backend="eager", fullgraph=True)
+    result, expected = compiled(value), evaluate(value, fusion=False)
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(result[..., 0].real.sum(), value)[0],
+        torch.autograd.grad(expected[..., 0].real.sum(), value)[0],
+    )
+
+
 def _circuit(repeats=3):
     x, y = oq.Parameter("x"), oq.Parameter("y")
     circuit = oq.Circuit(6)

@@ -1,5 +1,17 @@
 # Changes
 
+## 0.45.0
+
+- Fuse wide runs of diagonal gates into CUDA statevector passes. The Triton
+  pullback reduces angle gradients by tile and keeps batched states on device.
+  Native Torch and JAX phase blocks also work in compiled graphs.
+- Use the actual complex precision to admit dense states. Respect selected GPU
+  indices and collect eager CUDA readouts before taking a host snapshot.
+- Keep model inputs and outputs on their native device with automatic input
+  placement and `as_numpy=False` prediction.
+- Certify matching recurrent measurement and feedback paths through bounded
+  control-graph comparison. Share instructions that have the same continuation.
+
 ## 0.44.1
 
 - Preserve submitted results across expired QPU quotes. Refresh unsent chunks,

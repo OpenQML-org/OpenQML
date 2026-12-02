@@ -92,6 +92,20 @@ def test_deep_readout_and_qaoa_exports_use_bounded_exact_proofs():
     assert oq.compile_verified(circuit, target="cirq", max_work=100_000).proof.proven
 
 
+def test_runtime_equivalence_matches_recurrent_measurement_paths():
+    phase = oq.Parameter("angle")
+    prefix = oq.Circuit(2, num_clbits=2).classical_set(0, 1)
+    body = oq.Circuit(2, num_clbits=2).h(0).measure(0, 0).rx(phase, 1).reset(0)
+    source = prefix.while_loop(oq.ClassicalCondition((0, 1), 1), body)
+    target = prefix.barrier().while_loop(oq.ClassicalCondition((1, 0), 2), body.barrier().id(1))
+    proof = oq.prove_equivalence(source, target, max_work=1000)
+    assert proof.proven and proof.method == "control_bisimulation"
+    assert proof.check(source, target)
+    assert not oq.prove_equivalence(source, target.z(1)).proven
+    infinite = oq.Circuit(2, num_clbits=2).while_loop(None, oq.Circuit(2).id(0))
+    assert not oq.prove_equivalence(source, infinite).proven
+
+
 def test_large_phase_polynomial_proves_nonlocal_symbolic_rewrite_without_state(monkeypatch):
     import openqml.simulator as simulator
 

@@ -20,6 +20,26 @@ Install `openqml[torch]`, `openqml[jax]`, or `openqml[flax]` for training. Add
 `openqml[qiskit]`, `openqml[cirq]`, or `openqml[pennylane]` to work with objects
 from those SDKs. On Linux x86-64, `openqml[gpu]` adds CUDA execution with Triton.
 
+## Run on CUDA
+
+Install a [CUDA-enabled PyTorch build](https://pytorch.org/get-started/locally/)
+and `openqml[gpu]`. CUDA inputs keep circuit results and gradients on the same
+device. The Triton kernels use NVIDIA GPUs with compute capability 8.0 or newer.
+
+```python
+import openqml as oq
+import torch
+
+theta = oq.Parameter("theta")
+circuit = oq.Circuit(4).ry(theta, 0).cx(0, 3)
+angles = torch.tensor([0.2, 0.5], device="cuda:0", requires_grad=True)
+values = oq.expectation(circuit, oq.PauliString("ZIII"), {"theta": angles}, backend="torch")
+values.sum().backward()
+```
+
+For a fitted model, use `model.predict(inputs, as_numpy=False)` to keep the
+predictions on the model device.
+
 ## What you can do
 
 - Build circuits with `oq.Circuit`, measure them with `oq.sample`, or calculate

@@ -423,17 +423,17 @@ def _apply_operation(state, operation, bindings, width, ops):
     return _apply_matrix(state, matrix, operation.qubits, width, ops)
 
 
-def _dense_capacity(num_qubits, budget):
-    return budget.max_bytes >> (num_qubits + 6)
+def _dense_capacity(num_qubits, budget, itemsize=16):
+    return (budget.max_bytes // (4 * itemsize)) >> num_qubits
 
 
-def _resource_check(circuit, max_qubits, max_memory_mb, batch_size=1):
+def _resource_check(circuit, max_qubits, max_memory_mb, batch_size=1, *, itemsize=16):
     _require_circuit(circuit)
     if max_qubits is not None:
         integer(max_qubits, "max_qubits", 1)
     budget = get_compute_kernel()._prepare_budget(max_memory_mb)
     # Four state buffers; autodiff graphs may retain additional memory.
-    capacity = _dense_capacity(circuit.num_qubits, budget)
+    capacity = _dense_capacity(circuit.num_qubits, budget, itemsize)
     if max(1, batch_size) > capacity or (
         max_qubits is not None and circuit.num_qubits > max_qubits
     ):
@@ -459,28 +459,51 @@ def _checkpoint_interval(circuit, backend, value):
 def _apply_phase_block(state, group, shape, bindings, num_qubits, ops):
     # At most 2**8 diagonal entries per parameter row. Embed each local
     # diagonal by broadcasting; a 2**k by 2**k fused matrix is never formed.
-    phases = np.ones(shape + (2,) * len(group.qubits), dtype=complex)
+    phases = ops.array(1)
     for op in group.operations:
         matrix = _gate_matrix(op.name, [p.evaluate(bindings) for p in op.params], ops)
-        diagonal = matrix.diagonal(axis1=-2, axis2=-1)
+        diagonal = (
+            matrix.diagonal(dim1=-2, dim2=-1)
+            if ops.backend == "torch"
+            else matrix.diagonal(axis1=-2, axis2=-1)
+        )
         local = diagonal.reshape(diagonal.shape[:-1] + (2,) * len(op.qubits))
         if len(op.qubits) == 2 and op.qubits[0] > op.qubits[1]:
             local = local.swapaxes(-1, -2)
         axes = tuple(2 if wire in op.qubits else 1 for wire in group.qubits)
-        phases *= local.reshape(diagonal.shape[:-1] + axes)
+        phases = phases * local.reshape(diagonal.shape[:-1] + axes)
     axes = tuple(2 if q in group.qubits else 1 for q in range(num_qubits))
+    phases = ops.xp.broadcast_to(phases, tuple(shape) + (2,) * len(group.qubits))
     tensor = state.reshape(state.shape[:-1] + (2,) * num_qubits)
     return (tensor * phases.reshape(shape + axes)).reshape(state.shape)
 
 
 def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
+    from ._device_ops import apply_device_diagonal, supports_device_kernel
     from ._fusion import DiagonalGroup, FixedMatrix, embed_native, embed_numpy, fusion_program
 
     kernel = get_compute_kernel()
     budget = kernel._prepare_budget(max_memory_mb)
-    program = fusion_program(
-        operations, num_qubits, phase_blocks=ops.backend == "numpy" and num_qubits >= 5
+    resident_phases = (
+        ops.backend == "torch"
+        and ops.device.type == "cuda"
+        and not _torch_compiling()
+        and state.numel() >= 16_384
+        and supports_device_kernel(state, None, ops.xp)
+        and all(
+            not isinstance(value, ops.xp.Tensor)
+            or ops.xp.autograd.forward_ad.unpack_dual(value).tangent is None
+            for value in bindings.values()
+        )
     )
+    program = fusion_program(
+        operations,
+        num_qubits,
+        phase_blocks=num_qubits >= 5,
+        device_blocks=resident_phases,
+    )
+    elements = math.prod(state.shape)
+    itemsize = 8 if ops.dtype == ops.xp.complex64 else 16
     for group in program.groups:
         if len(group.operations) == 1 and _is_native_bit_flip(state, group.operations[0], ops):
             state = _native_bit_flip(state, group.operations[0], num_qubits, ops)
@@ -488,17 +511,31 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
         if ops.backend == "numpy":
             shape = np.broadcast_shapes(*(np.shape(bindings[name]) for name in group.parameters))
             matrix_rows = max(1, math.prod(shape))
+        elif isinstance(group, DiagonalGroup) and not group.terms:
+            shape = tuple(state.shape[:-1])
+            matrix_rows = max(1, math.prod(shape))
         else:
             # Bound all local matrix batches by the admitted state batch. This
             # also works while tracing, without inspecting live tensor values.
             matrix_rows = max(1, math.prod(state.shape[:-1]))
-        dimension = 1 << len(group.qubits)
         if isinstance(group, DiagonalGroup):
-            required = (2 * state.size + matrix_rows * (dimension + 64)) * 16
-            if required <= budget.max_bytes:
+            if group.terms:
+                phases = len(group.angles)
+                # Account for the tiled backward reduction as well as packed angles.
+                per_row = (state.shape[-1] + 255) // 256 + 8
+                if (2 * elements + matrix_rows * phases * per_row) * itemsize <= budget.max_bytes:
+                    state = apply_device_diagonal(state, group, bindings, ops)
+                    continue
+            elif (
+                2 * elements + matrix_rows * (2 * (1 << len(group.qubits)) + 64)
+            ) * itemsize <= budget.max_bytes:
                 state = _apply_phase_block(state, group, shape, bindings, num_qubits, ops)
                 continue
-        required = (2 * math.prod(state.shape) + 3 * matrix_rows * dimension**2) * 16
+            for operation in group.operations:
+                state = _apply_operation(state, operation, bindings, num_qubits, ops)
+            continue
+        dimension = 1 << len(group.qubits)
+        required = (2 * elements + 3 * matrix_rows * dimension**2) * itemsize
         # Small native states can cost less than the additional matrix products.
         # Preserve the inexpensive original graph in that regime. Pre-folded
         # fixed groups still need only one application, at any register width.
@@ -507,12 +544,7 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
             and state.shape[-1] < 8 * dimension
             and not (len(group.pieces) == 1 and isinstance(group.pieces[0], FixedMatrix))
         )
-        if (
-            isinstance(group, DiagonalGroup)
-            or required > budget.max_bytes
-            or len(group.qubits) > 2
-            or small_native
-        ):
+        if required > budget.max_bytes or len(group.qubits) > 2 or small_native:
             for operation in group.operations:
                 state = _apply_operation(state, operation, bindings, num_qubits, ops)
             continue
@@ -647,7 +679,6 @@ def statevector(
     if type(fusion) is not bool:
         raise ValidationError("fusion must be a boolean.")
     checkpoint_interval = _checkpoint_interval(circuit, backend, checkpoint_interval)
-    _resource_check(circuit, max_qubits, max_memory_mb)
     if circuit.has_effects:
         raise ValidationError(
             "Quantum effects have no single pure output state. Use density_matrix()."
@@ -675,9 +706,9 @@ def statevector(
                 context = None
                 target = "numpy"
                 if route.device == "GPU":
-                    import torch
+                    from ._cuda import _cuda_native_context
 
-                    target, context = "torch", torch.empty((), dtype=torch.float64, device="cuda")
+                    target, context = "torch", _cuda_native_context(route._backend)
 
                 def native_execute():
                     return statevector(
@@ -722,7 +753,13 @@ def statevector(
         )
     except ValueError as exc:
         raise ValidationError("Parameter batch shapes cannot be broadcast together.") from exc
-    _resource_check(circuit, max_qubits, max_memory_mb, math.prod(shape))
+    _resource_check(
+        circuit,
+        max_qubits,
+        max_memory_mb,
+        math.prod(shape),
+        itemsize=8 if ops.dtype == ops.xp.complex64 else 16,
+    )
     if checkpoint_interval == "adjoint":
         from ..autodiff.adjoint import _check_adjoint
 
@@ -741,7 +778,14 @@ def statevector(
         fusion=fusion,
         max_memory_mb=max_memory_mb,
     )
-    phase = ops.array(circuit.global_phase.evaluate(bindings), real_value=True)
+    phase = circuit.global_phase
+    if phase.op is None and not phase.terms and phase.constant == 0:
+        if ops.backend == "numpy" and not state.flags.writeable:
+            return state.copy()
+        if ops.backend == "torch" and all(op.name == "barrier" for op in circuit.operations):
+            return state.clone()
+        return state
+    phase = ops.array(phase.evaluate(bindings), real_value=True)
     unit = ops.array(1j) if ops.backend == "torch" else 1j
     return state * ops.xp.exp(unit * phase)[..., None]
 
@@ -1341,9 +1385,10 @@ def _execute(
                 bound, probabilities, shots, seed, max_memory_mb, classical_bits
             )
         return ExecutionResult(device.name, probabilities, None, counts, rho, classical_bits)
-    _resource_check(circuit, max_qubits, max_memory_mb)
     from ..ir.compiler import decompose
+    from ._cuda import _backend_state_itemsize
 
+    _resource_check(circuit, max_qubits, max_memory_mb, itemsize=_backend_state_itemsize(device))
     if any(op.name == "barrier" for op in pure.operations):
         pure = replace(pure, operations=tuple(op for op in pure.operations if op.name != "barrier"))
     pure = decompose(pure, basis=device.capabilities.gates)

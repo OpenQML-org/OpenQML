@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from ..compute.kernel import compute_operation, memory_budget
+from ..compute.kernel import compute_operation, get_compute_kernel, memory_budget
 from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_mapping
 from ..ir.core import Circuit
 from ..ir.observables import PauliString, SparseHamiltonian, SparsePauliString, _pauli_terms
@@ -226,15 +226,16 @@ def _lower(circuits, device):
 
 def _dense_states(circuits, device, options):
     from ..runtime._validation import invoke, validate_states
-    from .dense import _resource_check
+    from ._cuda import _backend_state_itemsize
+    from .dense import _dense_capacity, _resource_check
 
-    limit = options.max_qubits
+    itemsize = _backend_state_itemsize(device)
     for circuit in circuits:
-        _resource_check(circuit, limit, options.max_memory_mb)
-    options = replace(options, max_qubits=limit)
+        _resource_check(circuit, options.max_qubits, options.max_memory_mb, itemsize=itemsize)
     width = max(c.num_qubits for c in circuits)
     # Bound working buffers independently of the number of retained output states.
-    chunk = max(1, min(128, int(memory_budget(options.max_memory_mb) * 2**20 / (64 * 2**width))))
+    budget = get_compute_kernel()._prepare_budget(options.max_memory_mb)
+    chunk = min(128, _dense_capacity(width, budget, itemsize))
     for start in range(0, len(circuits), chunk):
         group = circuits[start : start + chunk]
         if device is get_backend("numpy"):

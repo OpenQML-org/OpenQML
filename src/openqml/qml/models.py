@@ -151,7 +151,7 @@ class Model:
         self.__dict__.update(state)
         self._mode_lock = RLock()
 
-    def _build(self, features, outputs, microbatch_size):
+    def _build(self, features, outputs, microbatch_size, *, like=None):
         _require("torch" if self.framework == "torch" else "jax", self.framework)
         if self.framework != "torch":
             _require("optax", "jax")
@@ -190,7 +190,10 @@ class Model:
         self.input_features, self.output_features = features, outputs
         if self.framework == "torch":
             torch = _require("torch", "torch")
-            device = torch.device(self.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+            input_device = like.device if isinstance(like, torch.Tensor) and like.is_cuda else None
+            device = torch.device(
+                self.device or input_device or ("cuda" if torch.cuda.is_available() else "cpu")
+            )
             devices = (
                 [torch.cuda.current_device() if device.index is None else device.index]
                 if device.type == "cuda"
@@ -210,7 +213,7 @@ class Model:
             jax, optax = _require("jax", self.framework), _require("optax", "jax")
             options = {"backend": self.backend}
             self.module = self.architecture.build(self.framework, **options)
-            parameters = jax.tree_util.tree_map(lambda value: jax.numpy.asarray(value), parameters)
+            chosen = None
             if self.device is not None:
                 platform = (
                     "gpu"
@@ -224,7 +227,17 @@ class Model:
                     raise ValidationError(
                         f"Requested JAX device is unavailable: {self.device}."
                     ) from exc
-                parameters = jax.device_put(parameters, chosen)
+            elif _array_backend(like) == "jax":
+                sharding = getattr(like, "sharding", None)
+                if sharding is not None and len(sharding.device_set) == 1:
+                    device = next(iter(sharding.device_set))
+                    if device.platform == "gpu":
+                        chosen = device
+            parameters = (
+                jax.device_put(parameters, chosen)
+                if chosen is not None
+                else jax.tree_util.tree_map(jax.numpy.asarray, parameters)
+            )
 
             def loss(network, weights, batch):
                 return self._loss(network(weights, batch[0]), batch[1])
@@ -445,7 +458,7 @@ class Model:
         if validation is not None:
             self._check_targets(*validation, outputs, features=features)
         if self.trainer is None:
-            self._build(features, outputs, micro)
+            self._build(features, outputs, micro, like=x)
         elif self.framework == "torch":
             self.trainer.microbatch_size = micro
         elif self.trainer.options.get("microbatch_size") != micro:
@@ -517,30 +530,45 @@ class Model:
         single = x.ndim == (sample_rank if ndim is None else ndim - 1)
         return (x[None, ...] if single else x), single
 
-    def _iter_predict_raw(self, x, batch_size, *, output=None):
+    def _iter_predict_raw(self, x, batch_size, *, output=None, as_numpy=True, check_input=True):
         size = integer(batch_size, "batch_size", 1)
         kernel = get_compute_kernel()
         for start in range(0, len(x), size):
             # Never retain a context override or eval/no_grad mode across yield.
             with compute_context(kernel=kernel):
-                batch = _data(x[start : start + size], "inputs")
+                batch = x[start : start + size]
+                if check_input:
+                    batch = _data(batch, "inputs")
                 if self.framework == "torch":
                     with self._torch_inference():
                         value = self.module(self._convert(batch))
-                        result = value.detach().cpu().numpy()
+                        result = value.detach()
+                        if as_numpy:
+                            result = result.cpu().numpy()
                 else:
-                    value = self.trainer.model(self.trainer.parameters, self._convert(batch))
-                    result = np.asarray(value)
-                kernel.finite(result)
+                    result = self.trainer.model(self.trainer.parameters, self._convert(batch))
+                    if as_numpy:
+                        result = np.asarray(result)
+                result = kernel.finite(result)
                 if output is not None:
                     result = self._decode_prediction(result, output)
             yield result
 
-    def _predict_raw(self, inputs, batch_size):
+    def _predict_raw(self, inputs, batch_size, *, as_numpy=True):
         # Eager calls validate all inputs before producing a result. The iterator
         # instead validates each batch as it is consumed.
+        if type(as_numpy) is not bool:
+            raise ValidationError("as_numpy must be boolean.")
         x, single = self._prediction_inputs(inputs, check_finite=True)
-        result = np.concatenate(list(self._iter_predict_raw(x, batch_size)))
+        parts = tuple(self._iter_predict_raw(x, batch_size, as_numpy=as_numpy, check_input=False))
+        if len(parts) == 1:
+            result = parts[0]
+        elif as_numpy:
+            result = np.concatenate(parts)
+        elif self.framework == "torch":
+            result = _require("torch", "torch").cat(parts)
+        else:
+            result = _require("jax.numpy", "jax").concatenate(parts)
         return result[0] if single else result
 
     def _decode_prediction(self, raw, output):
@@ -549,14 +577,19 @@ class Model:
         if output == "probabilities":
             if self.architecture.has_terminal:
                 return raw
+            backend = _array_backend(raw)
+            if backend == "torch":
+                return raw.softmax(dim=-1)
+            if backend == "jax":
+                return _require("jax", "jax").nn.softmax(raw, axis=-1)
             p = np.exp(raw - np.max(raw, axis=-1, keepdims=True))
             return p / p.sum(axis=-1, keepdims=True)
         if self.task == "classification":
-            return np.argmax(raw, axis=-1)
+            return raw.argmax(dim=-1) if _array_backend(raw) == "torch" else raw.argmax(axis=-1)
         return raw[..., 0] if self.output_features == 1 else raw
 
-    def iter_predict(self, inputs, *, batch_size=256, output="prediction"):
-        """Yield NumPy prediction batches without retaining the complete output.
+    def iter_predict(self, inputs, *, batch_size=256, output="prediction", as_numpy=True):
+        """Yield prediction batches, with optional framework-native device arrays.
 
         output is 'prediction', 'probabilities' (classification), or 'quantiles'
         (forecast). A single input retains a length-one batch axis. Validation
@@ -572,21 +605,30 @@ class Model:
         )
         if output not in outputs:
             raise ValidationError("Select an output supported by the model task.")
+        if type(as_numpy) is not bool:
+            raise ValidationError("as_numpy must be boolean.")
         x, _ = self._prediction_inputs(inputs, check_finite=False)
-        yield from self._iter_predict_raw(x, batch_size, output=output)
+        yield from self._iter_predict_raw(x, batch_size, output=output, as_numpy=as_numpy)
 
-    def predict(self, inputs, *, batch_size=256):
-        return self._decode_prediction(self._predict_raw(inputs, batch_size), "prediction")
+    def predict(self, inputs, *, batch_size=256, as_numpy=True):
+        """Predict in batches. Use as_numpy=False to keep results on the model device."""
+        return self._decode_prediction(
+            self._predict_raw(inputs, batch_size, as_numpy=as_numpy), "prediction"
+        )
 
-    def predict_proba(self, inputs, *, batch_size=256):
+    def predict_proba(self, inputs, *, batch_size=256, as_numpy=True):
         if self.task != "classification":
             raise ValidationError("predict_proba requires a classification model.")
-        return self._decode_prediction(self._predict_raw(inputs, batch_size), "probabilities")
+        return self._decode_prediction(
+            self._predict_raw(inputs, batch_size, as_numpy=as_numpy), "probabilities"
+        )
 
-    def predict_quantiles(self, inputs, *, batch_size=256):
+    def predict_quantiles(self, inputs, *, batch_size=256, as_numpy=True):
         if self._task is None or "quantiles" not in self._task.outputs:
             raise ValidationError("predict_quantiles requires a forecast model.")
-        return self._decode_prediction(self._predict_raw(inputs, batch_size), "quantiles")
+        return self._decode_prediction(
+            self._predict_raw(inputs, batch_size, as_numpy=as_numpy), "quantiles"
+        )
 
     def save(self, path):
         """Atomically save configuration, training state, history and shuffle RNG."""

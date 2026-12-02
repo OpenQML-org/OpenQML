@@ -511,9 +511,9 @@ def density_matrix(
             if route.device in {"CPU", "GPU"}:
                 context, target = None, "numpy"
                 if route.device == "GPU":
-                    import torch
+                    from ._cuda import _cuda_native_context
 
-                    target, context = "torch", torch.empty((), dtype=torch.float64, device="cuda")
+                    target, context = "torch", _cuda_native_context(route._backend)
 
                 def native_execute():
                     return density_matrix(

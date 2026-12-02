@@ -94,6 +94,76 @@ def apply_device_gate(state, matrix, wires, width, torch):
 
 
 @lru_cache(maxsize=1)
+def _differentiable_diagonal():
+    import torch
+
+    from ._triton_phase import launch_diagonal
+
+    class Diagonal(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, state, angles, terms):
+            result, _ = launch_diagonal(state, angles, terms)
+            ctx.save_for_backward(angles, result if ctx.needs_input_grad[1] else None)
+            ctx.terms = terms
+            return result
+
+        @staticmethod
+        def backward(ctx, gradient):
+            angles, result = ctx.saved_tensors
+            dx, dangle = ctx.needs_input_grad[:2]
+            if not torch.is_grad_enabled():
+                state, values = launch_diagonal(
+                    gradient,
+                    angles,
+                    ctx.terms,
+                    result=result,
+                    state_grad=dx,
+                    angle_grad=dangle,
+                    inverse=True,
+                )
+                return state if dx else None, values, None
+            # Higher derivatives follow the same adjoint on the native graph.
+            basis = torch.arange(gradient.shape[-1], device=gradient.device)
+            phases = torch.polar(torch.ones_like(angles), angles) if dx else None
+            torque = (result.conj() * gradient).imag if dangle else None
+            state, values = gradient if dx else None, []
+            for ones, a, b, index, real, imag in ctx.terms:
+                selected = (basis & ones) == ones
+                negative = ((basis & a) == 0) == ((basis & b) == 0) if a else False
+                if dx:
+                    phase = (
+                        phases[..., index, None]
+                        if index >= 0
+                        else gradient.new_tensor(complex(real, imag))
+                    )
+                    if a:
+                        phase = torch.where(negative, phase, phase.conj())
+                    else:
+                        phase = phase.conj()
+                    state = state * torch.where(selected, phase, 1)
+                if dangle and index >= 0:
+                    weight = torch.where(negative, -torque, torque) if a else torque
+                    values.append(torch.where(selected, weight, 0).sum(dim=-1))
+            return state, torch.stack(values, dim=-1) if dangle else None, None
+
+    return Diagonal
+
+
+def apply_device_diagonal(state, group, bindings, ops):
+    from ._triton_phase import launch_diagonal
+
+    shape = tuple(state.shape[:-1])
+    angles = [
+        ops.xp.broadcast_to(ops.array(expr.evaluate(bindings), real_value=True) * scale, shape)
+        for expr, scale in group.angles
+    ]
+    angles = ops.xp.stack(angles, dim=-1) if angles else state.real.new_empty(shape + (0,))
+    if ops.xp.is_grad_enabled() and (state.requires_grad or angles.requires_grad):
+        return _differentiable_diagonal().apply(state, angles, group.terms)
+    return launch_diagonal(state, angles, group.terms)[0]
+
+
+@lru_cache(maxsize=1)
 def _differentiable_contraction():
     import torch
 

@@ -143,6 +143,59 @@ def test_paired_pauli_readout_and_pullback_match_independent_local_matrices(prec
             torch.testing.assert_close(second, reference)
 
 
+@pytest.mark.parametrize("precision", ["complex64", "complex128"])
+def test_wide_diagonal_run_preserves_native_gradients(precision):
+    torch, device = _runtime()
+    import openqml as oq
+    from openqml.sim._device_ops import apply_device_diagonal
+    from openqml.sim._fusion import fusion_program
+    from openqml.sim.dense import _apply_matrix_portable, _gate_matrix, _TensorOps
+
+    dtype = getattr(torch, precision)
+    width = 14 if device == "cuda" else 10
+    a, b = oq.Parameter("a"), oq.Parameter("b")
+    circuit = (
+        oq.Circuit(width).rzz(a, 9, 1).t(3).cp(b, 0, 5).crz(a * 2, 6, 4).rz(b / 3, 2).s(7).cz(8, 3)
+    )
+    (group,) = fusion_program(circuit.operations, width, device_blocks=True).groups
+    assert len(group.qubits) == 10
+    state = (
+        torch.randn(3, 2, 1 << (width + 1), device=device, dtype=dtype)
+        .transpose(0, 1)[..., 1::2]
+        .conj()
+        .requires_grad_()
+    )
+    ops = _TensorOps("torch", state.real)
+    x = torch.randn((2, 1), device=device, dtype=state.real.dtype, requires_grad=True)
+    y = torch.randn((1, 3), device=device, dtype=state.real.dtype, requires_grad=True)
+    bindings = {"a": x, "b": y}
+    expected = state
+    for op in group.operations:
+        matrix = _gate_matrix(op.name, [p.evaluate(bindings) for p in op.params], ops)
+        expected = _apply_matrix_portable(expected, matrix, op.qubits, width, ops)
+    actual = apply_device_diagonal(state, group, bindings, ops)
+    torch.testing.assert_close(actual, expected)
+    probe = torch.randn_like(actual) / actual.shape[-1] ** 0.5
+    for create_graph in (False, True):
+        got = torch.autograd.grad(
+            actual, (state, x, y), probe, create_graph=create_graph, retain_graph=True
+        )
+        ref = torch.autograd.grad(
+            expected, (state, x, y), probe, create_graph=create_graph, retain_graph=True
+        )
+        for left, right in zip(got, ref, strict=True):
+            torch.testing.assert_close(
+                left, right, atol=3e-5 if dtype == torch.complex64 else 1e-11, rtol=2e-5
+            )
+        if create_graph:
+            torch.testing.assert_close(
+                torch.autograd.grad(got[1].sum(), y)[0],
+                torch.autograd.grad(ref[1].sum(), y)[0],
+                atol=3e-5 if dtype == torch.complex64 else 1e-11,
+                rtol=2e-5,
+            )
+
+
 @pytest.mark.parametrize("precision", ["fp32", "fp64"])
 def test_offline_cuda_codegen(precision):
     pytest.importorskip("torch")
@@ -153,6 +206,7 @@ def test_offline_cuda_codegen(precision):
     from triton.compiler import ASTSource, compile
 
     from openqml.sim._triton_kernels import _apply_gate, _contract, _gate_cotangent, _pauli_pair
+    from openqml.sim._triton_phase import _diagonal_run
 
     def compile_kernel(fn, constants, scalars):
         signature = {name: scalars.get(name, "constexpr") for name in fn.arg_names}
@@ -162,6 +216,33 @@ def test_offline_cuda_codegen(precision):
             options={"num_warps": 2},
         )
         assert ".target sm_80" in compiled.asm["ptx"] and compiled.asm["cubin"]
+
+    for backward in (False, True):
+        compile_kernel(
+            _diagonal_run,
+            dict(
+                SIZE=16384,
+                SHAPE=(3, 2),
+                STRIDES=(32768, 16384),
+                LAST=2,
+                CONJ=True,
+                TERMS=tuple(
+                    value
+                    for term in (
+                        (0, 1024, 2, 0, 1.0, 0.0),
+                        (513, 0, 0, 1, 1.0, 0.0),
+                        (128, 0, 0, -1, 0.7071067811865476, 0.7071067811865475),
+                    )
+                    for value in term
+                ),
+                ANGLES=2,
+                WRITE_STATE=True,
+                WRITE_ANGLES=backward,
+                INVERSE=backward,
+                BLOCK=128,
+            ),
+            dict.fromkeys(("data", "phases", "result", "output", "partial"), f"*{precision}"),
+        )
 
     for backward in (False, True):
         compile_kernel(

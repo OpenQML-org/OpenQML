@@ -449,6 +449,74 @@ def _instrument_word(source, target, max_terms, max_work):
     return tuple(normal), work
 
 
+def _control_bisimulation(source, target, max_operations, max_work):
+    """Match reachable instruction graphs, including cyclic continuations."""
+    from ..ir._control import control_program
+
+    first, left = control_program(source, max_operations)
+    second, right = control_program(target, max_operations)
+    work = len(left) + len(right)
+
+    def charge(amount=1):
+        nonlocal work
+        work += amount
+        if work > max_work:
+            raise ResourceError("Runtime equivalence proof exceeds max_work.")
+
+    def live(code, pc, memo):
+        chain, visited = [], set()
+        while pc >= 0 and pc not in memo:
+            if pc in visited:
+                pc = -2  # An unconditional control cycle cannot return an output.
+                break
+            charge()
+            op, following, other = code[pc]
+            if not (
+                op.name in {"id", "barrier"}
+                or (
+                    op.name in {"if_else", "while_loop"}
+                    and (op.condition is None or following == other)
+                )
+            ):
+                break
+            chain.append(pc)
+            visited.add(pc)
+            pc = following
+        pc = memo.get(pc, pc)
+        memo.update(dict.fromkeys(chain, pc))
+        return pc
+
+    def transition(code, pc):
+        if pc < 0:
+            return pc, ()
+        op, following, other = code[pc]
+        if op.name not in {"while_loop", "if_else"}:
+            return op, (following,)
+        bits, value = op.condition.bits, op.condition.value
+        charge(len(bits))
+        if len(bits) == 1 and value == 0:
+            return ("guard", ((bits[0], 1),)), (other, following)
+        assignments = tuple(sorted((bit, (value >> i) & 1) for i, bit in enumerate(bits)))
+        return ("guard", assignments), (following, other)
+
+    a_cache, b_cache, seen = {}, {}, set()
+    pending, labels = [(first, second)], []
+    while pending:
+        charge()
+        a, b = pending.pop()
+        pair = live(left, a, a_cache), live(right, b, b_cache)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        left_label, left_edges = transition(left, pair[0])
+        right_label, right_edges = transition(right, pair[1])
+        if left_label != right_label:
+            return None, work
+        labels.append((pair, left_label, left_edges, right_edges))
+        pending.extend(zip(left_edges, right_edges, strict=True))
+    return tuple(labels), work
+
+
 def prove_equivalence(
     source,
     target,
@@ -515,12 +583,17 @@ def prove_equivalence(
     elif source == target:
         method, normal = "structural_identity", (source.num_qubits, _fingerprint(source))
     elif runtime:
-        notes.append(
-            Diagnostic(
-                "SEMANTIC_RUNTIME_LOOP",
-                "Nonidentical runtime programs require a termination-aware proof.",
+        normal, cost = _control_bisimulation(source, target, max_operations, max_work - work)
+        work += cost
+        if normal is not None:
+            method = "control_bisimulation"
+        else:
+            notes.append(
+                Diagnostic(
+                    "SEMANTIC_RUNTIME_LOOP",
+                    "The reachable control graphs have different transitions.",
+                )
             )
-        )
     elif source.has_effects or target.has_effects:
         from ..sim._instrument import instrument_form
 
@@ -650,6 +723,7 @@ def semantic_coverage():
             "algebraic_word",
             "projective_clifford_conjugation",
             "compositional_instrument",
+            "control_bisimulation",
             "factored_density_kernel",
             "factored_operator_kernel",
             "factored_projective_kernel",

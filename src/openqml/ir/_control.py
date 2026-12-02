@@ -34,9 +34,12 @@ def control_program(circuit, limit):
         raise ResourceError("Runtime control metadata exceeds max_memory_mb.")
     _check_circuit_limits(circuit, max_operations=limit, max_depth=128)
     validate_loop_scope(circuit)
-    code = []
+    code, compiled = [], {}
 
     def block(body, entry, exits=None):
+        key = id(body), entry, exits
+        if key in compiled:
+            return compiled[key]
         for op in reversed(body.operations):
             if op.name == "break_loop":
                 entry = exits[0]
@@ -55,6 +58,7 @@ def control_program(circuit, limit):
             else:
                 code.append((op, entry, -1))
                 entry = len(code) - 1
+        compiled[key] = entry
         return entry
 
     entry = block(circuit, -1)

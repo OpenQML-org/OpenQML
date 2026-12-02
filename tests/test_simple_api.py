@@ -145,6 +145,34 @@ def test_model_classification_and_forecast_contracts(framework, native):
     np.testing.assert_array_equal(forecast.predict(inputs), q[..., 2])
 
 
+@pytest.mark.parametrize("framework", ["torch", "jax"])
+def test_model_prediction_batches_can_stay_on_the_native_device(framework, native):
+    torch, jax = native
+    model = oq.Model(
+        task="classification", framework=framework, backend=framework, depth=1, hidden_features=4
+    )
+    inputs = np.array([[0.1, 0.2], [0.3, -0.1], [-0.1, 0.1]], dtype="float32")
+    model.fit(inputs, [0, 1, 0], batch_size=3)
+    raw = model.predict_proba(inputs, batch_size=2, as_numpy=False)
+    if framework == "torch":
+        assert (
+            isinstance(raw, torch.Tensor) and raw.device == next(model.module.parameters()).device
+        )
+    else:
+        parameter = next(iter(model.trainer.parameters.values()))
+        assert (
+            isinstance(raw, jax.Array) and raw.sharding.device_set == parameter.sharding.device_set
+        )
+    np.testing.assert_allclose(
+        np.asarray(raw.cpu() if framework == "torch" else raw),
+        model.predict_proba(inputs),
+        atol=2e-6,
+    )
+    batches = list(model.iter_predict(inputs, batch_size=2, as_numpy=False))
+    assert [batch.shape for batch in batches] == [(2,), (1,)]
+    assert type(model.predict(inputs[0], as_numpy=False)) is type(batches[0])
+
+
 def test_model_validates_labels_shapes_and_prefit_predictions():
     with pytest.raises(oq.ValidationError):
         oq.Model(task="unknown")

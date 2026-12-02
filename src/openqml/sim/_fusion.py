@@ -1,7 +1,6 @@
 """Bounded local-matrix and diagonal fusion plans for statevector evolution."""
 
 from dataclasses import dataclass
-from itertools import groupby
 from typing import NamedTuple
 
 import numpy as np
@@ -184,48 +183,104 @@ class DiagonalGroup(NamedTuple):
     qubits: tuple
     operations: tuple
     parameters: tuple
+    terms: tuple = ()
+    angles: tuple = ()
 
 
 _DIAGONAL = frozenset("z s sdg t tdg p rz cz cp crz rzz".split())
 
 
-def _diagonal_group(wires, operations):
-    parameters = {p for op in operations for expr in op.params for p in expr.parameters}
-    return DiagonalGroup(tuple(sorted(wires)), tuple(operations), tuple(sorted(parameters)))
+def _diagonal_group(wires, operations, width=None, *, fold_constants=True):
+    parameters = (
+        tuple(sorted({p for op in operations for expr in op.params for p in expr.parameters}))
+        if fold_constants
+        else ()
+    )
+    terms, angles = [], []
+    if width is not None:
+        from .dense import _FIXED
+
+        for op in operations:
+            bits = tuple(1 << (width - 1 - q) for q in op.qubits)
+            ones, a, b = sum(bits), 0, 0
+            real, imag, index = 1.0, 0.0, -1
+            if op.name in {"rz", "rzz", "crz"}:
+                ones = bits[0] if op.name == "crz" else 0
+                a, b = bits[-1], bits[0] if op.name == "rzz" else 0
+            if op.params:
+                index = len(angles)
+                angles.append((op.params[0], 0.5 if a else 1.0))
+            else:
+                value = _FIXED[op.name][-1, -1]
+                real, imag = float(value.real), float(value.imag)
+            terms.append((ones, a, b, index, real, imag))
+    return DiagonalGroup(
+        tuple(sorted(wires)),
+        tuple(operations),
+        parameters,
+        tuple(terms),
+        tuple(angles),
+    )
 
 
-def _phase_program(operations):
+def _phase_program(operations, width=None, *, fold_constants=True):
     # Keep the ordinary scheduler for short runs. Longer diagonal runs commute
     # and need only one amplitude multiply per block, including distant wires.
-    groups, pending = [], []
-    for diagonal, run in groupby(operations, key=lambda op: op.name in _DIAGONAL):
-        gates = tuple(run)
-        if not diagonal or len(gates) < 4 or len({q for op in gates for q in op.qubits}) <= 2:
+    groups, pending, gates = [], [], []
+
+    def flush():
+        if len(gates) < 4 or len({q for op in gates for q in op.qubits}) <= 2:
             pending.extend(gates)
-            continue
+            gates.clear()
+            return
         if pending:
-            groups.extend(_program(tuple(pending)).groups)
+            groups.extend(_program(tuple(pending), fold_constants=fold_constants).groups)
             pending.clear()
         wires, block = set(), []
         for op in gates:
-            if len(wires.union(op.qubits)) > 8 or len(block) >= 256:
-                groups.append(_diagonal_group(wires, block))
+            # CUDA predicates need no table indexed by the union of the wires.
+            full = (
+                len(block) >= 16
+                if width is not None
+                else (len(wires.union(op.qubits)) > 8 or len(block) >= 256)
+            )
+            if full:
+                groups.append(_diagonal_group(wires, block, width, fold_constants=fold_constants))
                 wires, block = set(), []
             wires.update(op.qubits)
             block.append(op)
-        groups.append(_diagonal_group(wires, block))
+        groups.append(_diagonal_group(wires, block, width, fold_constants=fold_constants))
+        gates.clear()
+
+    for op in operations:
+        if op.name in _DIAGONAL:
+            gates.append(op)
+        else:
+            if gates:
+                flush()
+            pending.append(op)
+    if gates:
+        flush()
     if pending:
-        groups.extend(_program(tuple(pending)).groups)
+        groups.extend(_program(tuple(pending), fold_constants=fold_constants).groups)
     return FusionProgram(operations, tuple(groups))
 
 
-def fusion_program(operations, num_qubits, *, phase_blocks=False):
+def fusion_program(operations, num_qubits, *, phase_blocks=False, device_blocks=False):
     operations = operations if isinstance(operations, tuple) else tuple(operations)
     if _torch_compiling():
-        return _program(operations, fold_constants=False)
+        return (
+            _phase_program(operations, fold_constants=False)
+            if phase_blocks
+            else _program(operations, fold_constants=False)
+        )
 
     return get_compute_kernel().plan(
         "gate-fusion",
-        (id(operations), num_qubits, phase_blocks),
-        lambda: _phase_program(operations) if phase_blocks else _program(operations),
+        (id(operations), num_qubits, phase_blocks, device_blocks),
+        lambda: (
+            _phase_program(operations, num_qubits if device_blocks else None)
+            if phase_blocks or device_blocks
+            else _program(operations)
+        ),
     )

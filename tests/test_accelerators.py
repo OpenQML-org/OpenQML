@@ -217,6 +217,42 @@ def test_async_submission_pins_policy_before_caller_primitive_reconfigures(monke
     assert pending.kernel is original
 
 
+def test_eager_cuda_readouts_stage_multiple_topologies_before_copying(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(oq.CUDABackend, "_options", lambda self, options: options)
+    monkeypatch.setattr(oq.CUDABackend, "_like", lambda self: torch.empty((), dtype=torch.float32))
+    snapshots = []
+    cpu = torch.Tensor.cpu
+
+    def snapshot(value, *args, **kwargs):
+        snapshots.append(tuple(value.shape))
+        return cpu(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", snapshot)
+    circuits = [oq.Circuit(1).ry(0.2, 0), oq.Circuit(1).x(0), oq.Circuit(1).ry(0.7, 0)]
+    result = oq.CUDABackend(precision="float32").expectations_batch(
+        circuits, (oq.PauliString("Z"),), options=oq.ExecutionOptions()
+    )
+    np.testing.assert_allclose(result[:, 0], [np.cos(0.2), -1, np.cos(0.7)], atol=1e-6)
+    assert snapshots == [(3, 1)]
+
+
+def test_cuda_dense_admission_uses_backend_precision(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(oq.CUDABackend, "_options", lambda self, options: options)
+    monkeypatch.setattr(
+        oq.CUDABackend, "_like", lambda self: torch.empty((), dtype=getattr(torch, self.precision))
+    )
+    circuit = oq.Circuit(17).x(0)
+    single = oq.CUDABackend(precision="float32")
+    np.testing.assert_array_equal(
+        oq.statevector(circuit, backend=single, max_memory_mb=4),
+        oq.execute_batch([circuit], backend=single, max_memory_mb=4)[0].statevector,
+    )
+    with pytest.raises(oq.ResourceError):
+        oq.execute(circuit, backend=oq.CUDABackend(), max_memory_mb=4)
+
+
 def _physical_cuda():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

@@ -50,6 +50,26 @@ def _draw_born_indices(probabilities, shots, generator):
     return torch.searchsorted(cdf, draws, right=True)
 
 
+def _cuda_native_context(backend):
+    import torch
+
+    device = getattr(backend, "device", None)
+    precision = getattr(backend, "precision", None)
+    return torch.empty(
+        (),
+        device=device if str(device).startswith("cuda") else "cuda",
+        dtype=torch.float32 if precision == "float32" else torch.float64,
+    )
+
+
+def _backend_state_itemsize(backend):
+    from ..runtime.scheduler import _ObservedBackend
+
+    if isinstance(backend, _ObservedBackend):
+        backend = backend.backend
+    return backend._state_itemsize if isinstance(backend, CUDABackend) else 16
+
+
 @dataclass(frozen=True)
 class CUDABackend:
     name: str = "gpu"
@@ -105,6 +125,7 @@ class CUDABackend:
             "local_gate_codegen": "triton",
             "local_gate_max_wires": 3,
             "local_gate_matrix_vjp": "strided_spectator_and_broadcast_reduction",
+            "diagonal_run_kernel": "masked_phase_product_with_tiled_vjp",
             "statevector_pauli_readout": "hermitian_pair_reduction_and_vjp",
             "tensor_runtime": "pytorch",
             "tensor_contraction_kernel": "openqml",
@@ -142,9 +163,11 @@ class CUDABackend:
         return self._compiled.get(key, prepare)
 
     def _like(self):
-        import torch
+        return _cuda_native_context(self)
 
-        return torch.empty((), device=self.device or "cuda", dtype=getattr(torch, self.precision))
+    @property
+    def _state_itemsize(self):
+        return 8 if self.precision == "float32" else 16
 
     def is_available(self):
         try:
@@ -231,16 +254,29 @@ class CUDABackend:
                 # This sampler handles terminal measurements; exact feedback
                 # sampling is delegated to the CPU branch-ensemble engine.
                 pure = circuit.unitary_part() if task == "sampling" else circuit
-                _resource_check(pure, options.max_qubits, options.max_memory_mb)
+                _resource_check(
+                    pure, options.max_qubits, options.max_memory_mb, itemsize=self._state_itemsize
+                )
 
     def expectations_batch(self, circuits, observables, *, options):
         import torch
 
         options = self._options(options)
-        if 8 * len(circuits) * len(observables) > memory_budget(options.max_memory_mb) * 2**20:
+        shape = len(circuits), len(observables)
+        budget = int(memory_budget(options.max_memory_mb) * 2**20)
+        output_bytes = 8 * shape[0] * shape[1]
+        if output_bytes > budget:
             raise ResourceError("GPU readout output exceeds max_memory_mb.")
+        if shape[0] == 0:
+            return np.empty(shape)
         like = self._like()
-        output = np.empty((len(circuits), len(observables)))
+        staging_bytes = output_bytes + 8 * shape[0]
+        resident = self.compile_mode is None and staging_bytes <= budget // 8
+        if resident:
+            output = torch.empty(shape, dtype=torch.float64, device=like.device)
+            options = replace(options, max_memory_mb=(budget - staging_bytes) / 2**20)
+        else:
+            output = np.empty(shape)
         with torch.no_grad():
             for rows, prototype, bindings in parameter_batches(circuits, options.max_memory_mb):
                 plan = self._readout(prototype, observables, options)
@@ -251,6 +287,8 @@ class CUDABackend:
                 chunk = max(
                     1, int(memory_budget(options.max_memory_mb) * 2**20) // (2 * max(1, per_row))
                 )
+                if resident:
+                    indices = torch.as_tensor(rows, dtype=torch.int64, device=like.device)
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]
                     from .pauli import PauliPlan
@@ -269,8 +307,13 @@ class CUDABackend:
                     values = plan.evaluate(
                         parameters, backend="torch", like=like, batch_shape=(len(selected),)
                     )
-                    output[list(selected)] = values.cpu().numpy()
-        return output
+                    if resident:
+                        output.index_copy_(
+                            0, indices[start : start + len(selected)], values.to(output.dtype)
+                        )
+                    else:
+                        output[list(selected)] = values.cpu().numpy()
+        return output.cpu().numpy() if resident else output
 
     def run(self, circuit, *, options):
         import torch
@@ -299,10 +342,12 @@ class CUDABackend:
 
         options = self._options(options)
         for circuit in circuits:
-            _resource_check(circuit, options.max_qubits, options.max_memory_mb)
+            _resource_check(
+                circuit, options.max_qubits, options.max_memory_mb, itemsize=self._state_itemsize
+            )
         width = max(c.num_qubits for c in circuits)
         budget = get_compute_kernel()._prepare_budget(options.max_memory_mb)
-        chunk = _dense_capacity(width, budget)
+        chunk = _dense_capacity(width, budget, self._state_itemsize)
         output = []
         like = self._like()
         with torch.no_grad():
@@ -361,7 +406,9 @@ class CUDABackend:
                 if width * shots > memory_budget(options.max_memory_mb) * 2**20:
                     raise ResourceError("Sampled bit strings exceed max_memory_mb.")
                 states = 1 << prototype.num_qubits
-                per_row = 64 * states + (8 + width) * shots + 8 * len(bindings)
+                per_row = (
+                    4 * self._state_itemsize * states + (8 + width) * shots + 8 * len(bindings)
+                )
                 chunk = max(1, int(memory_budget(options.max_memory_mb) * 2**20) // per_row)
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]

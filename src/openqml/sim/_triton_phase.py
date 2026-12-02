@@ -1,0 +1,112 @@
+"""CUDA products of controlled phases, with a tiled angle pullback."""
+
+from contextlib import nullcontext
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _diagonal_run(
+    data,
+    phases,
+    result,
+    output,
+    partial,
+    SIZE: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    LAST: tl.constexpr,
+    CONJ: tl.constexpr,
+    TERMS: tl.constexpr,
+    ANGLES: tl.constexpr,
+    WRITE_STATE: tl.constexpr,
+    WRITE_ANGLES: tl.constexpr,
+    INVERSE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tile = tl.program_id(0).to(tl.int64)
+    tiles = tl.cdiv(SIZE, BLOCK)
+    batch, block = tile // tiles, tile % tiles
+    row, remainder = batch * 0, batch
+    for axis in tl.static_range(len(SHAPE)):
+        row += (remainder % SHAPE[axis]) * STRIDES[axis]
+        remainder //= SHAPE[axis]
+    index = block * BLOCK + tl.arange(0, BLOCK)
+    active = index < SIZE
+    source = 2 * (row + LAST * index)
+    x = tl.load(data + source, active, 0)
+    y = tl.load(data + source + 1, active, 0)
+    if CONJ:
+        y = -y
+    destination = 2 * (batch * SIZE + index)
+    if WRITE_ANGLES:
+        zr = tl.load(result + destination, active, 0)
+        zi = tl.load(result + destination + 1, active, 0)
+        torque = zr * y - zi * x
+    if WRITE_STATE:
+        real = tl.full((BLOCK,), 1, data.dtype.element_ty)
+        imag = tl.full((BLOCK,), 0, data.dtype.element_ty)
+    for i in tl.static_range(0, len(TERMS), 6):
+        ones, a, b = TERMS[i], TERMS[i + 1], TERMS[i + 2]
+        angle, fixed_real, fixed_imag = TERMS[i + 3], TERMS[i + 4], TERMS[i + 5]
+        selected = (index & ones) == ones
+        negative = ((index & a) == 0) == ((index & b) == 0) if a else index < 0
+        if WRITE_STATE:
+            if angle >= 0:
+                position = 2 * (batch * ANGLES + angle)
+                cosine = tl.load(phases + position)
+                sine = tl.load(phases + position + 1)
+            else:
+                cosine = tl.full((), fixed_real, data.dtype.element_ty)
+                sine = tl.full((), fixed_imag, data.dtype.element_ty)
+            c = tl.where(selected, cosine, 1).to(data.dtype.element_ty)
+            s = tl.where(selected, tl.where(negative, -sine, sine), 0).to(data.dtype.element_ty)
+            if INVERSE:
+                s = -s
+            real, imag = real * c - imag * s, real * s + imag * c
+        if WRITE_ANGLES and angle >= 0:
+            value = tl.sum(tl.where(selected, tl.where(negative, -torque, torque), 0), axis=0)
+            tl.store(partial + (batch * ANGLES + angle) * tiles + block, value)
+    if WRITE_STATE:
+        tl.store(output + destination, x * real - y * imag, active)
+        tl.store(output + destination + 1, x * imag + y * real, active)
+
+
+def launch_diagonal(
+    data, angles, terms, *, result=None, state_grad=True, angle_grad=False, inverse=False
+):
+    """Apply one phase run or accumulate its adjoint and real-angle derivatives."""
+    shape, size = tuple(data.shape[:-1]), data.shape[-1]
+    block = 256
+    parts = triton.cdiv(size, block)
+    output = torch.empty_like(data, memory_format=torch.contiguous_format) if state_grad else data
+    partial = data.real.new_empty(angles.shape + (parts,)) if angle_grad else data.real
+    if not data.numel():
+        return output, torch.zeros_like(angles) if angle_grad else None
+    data = data.resolve_neg()
+    # Compute trigonometric factors once per angle row, independent of state width.
+    phases = torch.polar(torch.ones_like(angles), angles).contiguous() if state_grad else angles
+    input_ = torch.view_as_real(data.conj() if data.is_conj() else data)
+    with torch.cuda.device(data.device) if data.is_cuda else nullcontext():
+        _diagonal_run[(data.numel() // size * parts,)](
+            input_,
+            torch.view_as_real(phases) if state_grad else angles,
+            input_ if result is None else torch.view_as_real(result),
+            torch.view_as_real(output) if state_grad else input_,
+            partial,
+            size,
+            shape[::-1],
+            data.stride()[:-1][::-1],
+            data.stride(-1),
+            data.is_conj(),
+            tuple(value for term in terms for value in term),
+            angles.shape[-1],
+            state_grad,
+            angle_grad,
+            inverse,
+            block,
+            num_warps=4,
+        )
+    return output, partial.sum(dim=-1) if angle_grad else None
