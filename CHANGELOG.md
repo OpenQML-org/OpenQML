@@ -1,5 +1,11 @@
 # Changes
 
+## 0.46.2
+
+- Report compiled numerical failures at the call boundary and preserve
+  resource checks on older PyTorch versions.
+- Use explicit validation in test comparisons, installation probes and release checks.
+
 ## 0.46.1
 
 - Sample noisy and measured circuits on CUDA. Project terminal records on

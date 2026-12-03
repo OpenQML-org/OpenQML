@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def _workload(case, width):
@@ -82,11 +83,14 @@ def test_restricted_families_match_dense_reference_and_small_cut_rank(science, c
         result = plan.evaluate({"theta": angle})
         reference = oq.expectations(circuit, observables, {"theta": angle})
         analytic = [np.cos(angle) if value == "cos" else value for value in expected]
-        np.testing.assert_allclose(result, reference, atol=1e-12)
-        np.testing.assert_allclose(result, analytic, atol=1e-12)
+        if not arrays_close(result, reference, atol=1e-12):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(result, analytic, atol=1e-12):
+            pytest.fail("Numerical results differ.")
         state = oq.statevector(circuit, {"theta": angle})
         rank = np.linalg.matrix_rank(state.reshape(2 ** (width // 2), -1), tol=1e-10)
-        assert rank == 2**cut_rank
+        if rank != 2**cut_rank:
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("case,width", [("ghz", 1024), ("bell", 1024), ("cluster", 256)])
@@ -104,16 +108,20 @@ def test_large_exact_readouts_and_native_derivatives_never_allocate_dense_states
     angle = 0.37
     values = [np.cos(angle) if value == "cos" else value for value in expected]
     if backend == "numpy":
-        np.testing.assert_allclose(plan.evaluate({"theta": angle}), values, atol=1e-12)
+        if not arrays_close(plan.evaluate({"theta": angle}), values, atol=1e-12):
+            pytest.fail("Numerical results differ.")
     elif backend == "torch":
         torch = pytest.importorskip("torch")
         value = torch.tensor(angle, dtype=torch.float64, requires_grad=True)
         output = plan.evaluate({"theta": value}, backend="torch", like=value)
         first = torch.autograd.grad(output[0], value, create_graph=True)[0]
         second = torch.autograd.grad(first, value)[0]
-        np.testing.assert_allclose(output.detach().numpy(), values, atol=1e-12)
-        assert first.item() == pytest.approx(-np.sin(angle), abs=1e-12)
-        assert second.item() == pytest.approx(-np.cos(angle), abs=1e-12)
+        if not arrays_close(output.detach().numpy(), values, atol=1e-12):
+            pytest.fail("Numerical results differ.")
+        if first.item() != pytest.approx(-np.sin(angle), abs=1e-12):
+            pytest.fail("Unexpected result.")
+        if second.item() != pytest.approx(-np.cos(angle), abs=1e-12):
+            pytest.fail("Unexpected result.")
     else:
         jax = pytest.importorskip("jax")
         with oq.jax.enable_x64():
@@ -122,14 +130,19 @@ def test_large_exact_readouts_and_native_derivatives_never_allocate_dense_states
                 return plan.evaluate({"theta": x}, backend="jax", like=x)[0]
 
             value = oq.jax.numpy.array(angle)
-            assert float(jax.jit(jax.grad(function))(value)) == pytest.approx(
-                -np.sin(angle), abs=1e-12
-            )
-            assert float(jax.jit(jax.hessian(function))(value)) == pytest.approx(
-                -np.cos(angle), abs=1e-12
-            )
+            if not (
+                float(jax.jit(jax.grad(function))(value))
+                == pytest.approx(-np.sin(angle), abs=1e-12)
+            ):
+                pytest.fail("Unexpected result.")
+            if not (
+                float(jax.jit(jax.hessian(function))(value))
+                == pytest.approx(-np.cos(angle), abs=1e-12)
+            ):
+                pytest.fail("Unexpected result.")
     profile = oq.estimate_resources(circuit)
-    assert not profile.within_statevector_policy and plan.peak_terms <= 2
+    if not (not profile.within_statevector_policy and plan.peak_terms <= 2):
+        pytest.fail("Unexpected result.")
 
 
 def test_structured_hybrid_model_updates_classical_and_quantum_weights(science, monkeypatch):
@@ -163,12 +176,16 @@ def test_structured_hybrid_model_updates_classical_and_quantum_weights(science, 
     before = [p.detach().clone() for p in model.parameters()]
     optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
     model(torch.tensor([[0.2], [0.4]], dtype=torch.float64)).square().mean().backward()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    if not (all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())):
+        pytest.fail("Unexpected result.")
     optimizer.step()
-    assert all(
-        not torch.equal(old, parameter)
-        for old, parameter in zip(before, model.parameters(), strict=True)
-    )
+    if not (
+        all(
+            not torch.equal(old, parameter)
+            for old, parameter in zip(before, model.parameters(), strict=True)
+        )
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_pauli_growth_guard_is_a_representation_limit_not_a_universal_capacity_claim():
@@ -180,4 +197,5 @@ def test_pauli_growth_guard_is_a_representation_limit_not_a_universal_capacity_c
             builder.cz(q, q + 1)
     with pytest.raises(oq.ConversionError) as caught:
         oq.PauliPlan(builder.build(), (oq.PauliString("Z" * 12),), max_terms=8, max_work=5000)
-    assert [d.code for d in caught.value.diagnostics] == ["PAULI_TERM_LIMIT"]
+    if [d.code for d in caught.value.diagnostics] != ["PAULI_TERM_LIMIT"]:
+        pytest.fail("Unexpected result.")

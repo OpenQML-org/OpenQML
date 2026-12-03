@@ -12,6 +12,7 @@ from openqml import (
     parameter_shift_jacobian,
     sample,
 )
+from tests._comparison import arrays_close
 
 
 def test_batched_numeric_execution_and_nonlinear_jacobian():
@@ -20,10 +21,12 @@ def test_batched_numeric_execution_and_nonlinear_jacobian():
     obs = (PauliString("XZ"), PauliString("ZZ"))
     batch = expectations_batch(c, obs, rows)
     results = execute_batch(c, rows)
-    assert len(results) == 4
+    if len(results) != 4:
+        pytest.fail("Unexpected result.")
     for i, row in enumerate(rows):
         for j, ob in enumerate(obs):
-            assert batch[i, j] == pytest.approx(expectation(c, ob, row), abs=1e-12)
+            if batch[i, j] != pytest.approx(expectation(c, ob, row), abs=1e-12):
+                pytest.fail("Unexpected result.")
     jac = parameter_shift_jacobian(c, obs, rows)
     for i, row in enumerate(rows):
         for k, name in enumerate(c.parameters):
@@ -32,7 +35,8 @@ def test_batched_numeric_execution_and_nonlinear_jacobian():
             minus[name] -= 1e-6
             for j, ob in enumerate(obs):
                 finite = (expectation(c, ob, plus) - expectation(c, ob, minus)) / 2e-6
-                assert jac[i, j, k] == pytest.approx(finite, abs=1e-8)
+                if jac[i, j, k] != pytest.approx(finite, abs=1e-8):
+                    pytest.fail("Unexpected result.")
 
 
 def test_mps_64_qubit_expectation_and_native_sampling_without_dense_outputs():
@@ -40,18 +44,23 @@ def test_mps_64_qubit_expectation_and_native_sampling_without_dense_outputs():
     c = Circuit(64).h(0)
     for q in range(1, 64):
         c = c.cx(q - 1, q)
-    assert expectation(c, PauliString("Z" + "I" * 62 + "Z"), backend="aer-mps") == pytest.approx(
-        1, abs=1e-10
-    )
+    if not (
+        expectation(c, PauliString("Z" + "I" * 62 + "Z"), backend="aer-mps")
+        == pytest.approx(1, abs=1e-10)
+    ):
+        pytest.fail("Unexpected result.")
     result = execute_batch(c, [{}], backend="aer-mps", shots=128, seed=17)[0]
-    assert result.probabilities is None and result.statevector is None
-    assert set(result.counts) <= {"0" * 64, "1" * 64} and sum(result.counts.values()) == 128
+    if not (result.probabilities is None and result.statevector is None):
+        pytest.fail("Unexpected result.")
+    if not (set(result.counts) <= {"0" * 64, "1" * 64} and sum(result.counts.values()) == 128):
+        pytest.fail("Unexpected result.")
 
 
 def test_native_mid_circuit_measurement_and_structured_program_execution():
     pytest.importorskip("qiskit_aer")
     c = Circuit(2).h(0).measure(0, 0).cx(0, 1).measure(1, 1)
-    assert set(sample(c, shots=128, backend="aer", seed=11)) <= {"00", "11"}
+    if not (set(sample(c, shots=128, backend="aer", seed=11)) <= {"00", "11"}):
+        pytest.fail("Unexpected result.")
     from qiskit import QuantumCircuit
 
     q = QuantumCircuit(2, 2)
@@ -61,10 +70,13 @@ def test_native_mid_circuit_measurement_and_structured_program_execution():
         q.x(1)
     q.measure(1, 1)
     result = QuantumProgram.capture(q).run(shots=128, seed=3)
-    assert set(result.get_counts()) <= {"00", "11"}
+    if not (set(result.get_counts()) <= {"00", "11"}):
+        pytest.fail("Unexpected result.")
     ir = QuantumProgram.capture(q).to_ir()
-    assert any(op.name == "if_else" for op in ir.operations)
-    assert set(sample(ir, 128, seed=3)) <= {"00", "11"}
+    if not (any(op.name == "if_else" for op in ir.operations)):
+        pytest.fail("Unexpected result.")
+    if not (set(sample(ir, 128, seed=3)) <= {"00", "11"}):
+        pytest.fail("Unexpected result.")
 
 
 def test_aer_expectation_batches_match_numpy_and_jacobians():
@@ -72,16 +84,18 @@ def test_aer_expectation_batches_match_numpy_and_jacobians():
     c = Circuit(2).h(0).ry(Parameter("x").sin(), 1).cp(Parameter("x") ** 2, 0, 1)
     rows = [{"x": 0.23}, {"x": -0.41}]
     obs = (PauliString("XZ"), PauliString("YY"))
-    np.testing.assert_allclose(
+    if not arrays_close(
         expectations_batch(c, obs, rows, backend="aer"),
         expectations_batch(c, obs, rows),
         atol=1e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         parameter_shift_jacobian(c, obs, rows, backend="aer"),
         parameter_shift_jacobian(c, obs, rows),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_expectation_and_sampling_only_plugins_without_dense_state_contract():
@@ -105,14 +119,18 @@ def test_expectation_and_sampling_only_plugins_without_dense_state_contract():
     register_backend(Sampler())
     try:
         c = Circuit(1).ry(Parameter("x"), 0)
-        assert expectation(
-            c, PauliString("Z"), {"x": 0.37}, backend="analytic_readout"
-        ) == pytest.approx(np.cos(0.37))
+        if not (
+            expectation(c, PauliString("Z"), {"x": 0.37}, backend="analytic_readout")
+            == pytest.approx(np.cos(0.37))
+        ):
+            pytest.fail("Unexpected result.")
         j = parameter_shift_jacobian(
             c, (PauliString("Z"),), ({"x": 0.37},), backend="analytic_readout"
         )
-        assert j[0, 0, 0] == pytest.approx(-np.sin(0.37), abs=1e-12)
-        assert execute(Circuit(1), shots=5, backend="direct_sampler").counts == {"0": 5}
+        if j[0, 0, 0] != pytest.approx(-np.sin(0.37), abs=1e-12):
+            pytest.fail("Unexpected result.")
+        if execute(Circuit(1), shots=5, backend="direct_sampler").counts != {"0": 5}:
+            pytest.fail("Unexpected result.")
         from openqml import ResourceError
 
         with pytest.raises(ResourceError):

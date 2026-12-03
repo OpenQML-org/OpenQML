@@ -5,6 +5,7 @@ import pytest
 
 import openqml as oq
 from tests import as_numpy
+from tests._comparison import arrays_close, tensors_close
 
 
 def _plan(budget=256):
@@ -43,7 +44,8 @@ def test_streaming_matches_weighted_dense_reference_with_nonlinear_auxiliary_inp
 
     run = product if backend == "torch" else lib.jit(product)
     actual = run(bindings, xp.asarray(vector, dtype=dtype))
-    np.testing.assert_allclose(as_numpy(actual), reference, rtol=2e-5, atol=2e-7)
+    if not arrays_close(as_numpy(actual), reference, rtol=2e-5, atol=2e-7):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -72,18 +74,22 @@ def test_streaming_native_gradient_and_hessian_match_dense_finite_differences(ba
 
     if backend == "torch":
         theta.requires_grad_()
-        assert lib.autograd.gradcheck(objective, (theta,))
-        assert lib.autograd.gradgradcheck(objective, (theta,))
+        if not (lib.autograd.gradcheck(objective, (theta,))):
+            pytest.fail("Unexpected result.")
+        if not (lib.autograd.gradgradcheck(objective, (theta,))):
+            pytest.fail("Unexpected result.")
         gradient = lib.autograd.grad(objective(theta), theta)[0]
     else:
         gradient = lib.jit(lib.grad(objective))(theta)
-        assert np.isfinite(lib.jit(lib.hessian(objective))(theta)).all()
+        if not (np.isfinite(lib.jit(lib.hessian(objective))(theta)).all()):
+            pytest.fail("Unexpected result.")
     center, step = np.array([0.3, -0.2]), 1e-5
     expected = [
         (dense(center + np.eye(2)[i] * step) - dense(center - np.eye(2)[i] * step)) / (2 * step)
         for i in range(2)
     ]
-    np.testing.assert_allclose(as_numpy(gradient), expected, rtol=4e-4, atol=3e-6)
+    if not arrays_close(as_numpy(gradient), expected, rtol=4e-4, atol=3e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -100,11 +106,13 @@ def test_chunking_admits_a_batch_that_exceeds_the_full_state_workspace(backend):
     with pytest.raises(oq.ResourceError):
         plan.native_matvec(bindings, vector, backend=backend)
     value = plan.native_matvec(bindings, vector, backend=backend, sample_chunk_size=8)
-    assert np.isfinite(as_numpy(value)).all()
+    if not (np.isfinite(as_numpy(value)).all()):
+        pytest.fail("Unexpected result.")
     result = plan.native_natural_gradient(
         bindings, vector, backend=backend, sample_chunk_size=8, damping=0.1, max_iterations=8
     )
-    assert bool(result.converged)
+    if not (bool(result.converged)):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -116,7 +124,8 @@ def test_distance_state_can_resume_with_a_different_sample_chunk_size(backend):
     chunked = oq.DistanceAwareQNM(
         plan, ((1, 2),), damping=0.1, max_iterations=8, sample_chunk_size=2
     )
-    assert full._signature == chunked._signature
+    if full._signature != chunked._signature:
+        pytest.fail("Unexpected result.")
     local = {
         "a": xp.asarray(0.3),
         "b": xp.asarray(-0.2),
@@ -126,7 +135,8 @@ def test_distance_state_can_resume_with_a_different_sample_chunk_size(backend):
     carry = full.step(local, gradient, backend=backend).state
     a = full.step(local, gradient, state=carry, backend=backend)
     b = chunked.step(local, gradient, state=carry, backend=backend)
-    np.testing.assert_allclose(as_numpy(a.step), as_numpy(b.step), rtol=5e-5, atol=1e-7)
+    if not arrays_close(as_numpy(a.step), as_numpy(b.step), rtol=5e-5, atol=1e-7):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -159,13 +169,16 @@ def test_streaming_weights_keep_exact_probability_gradients(backend):
     mass = xp.asarray(weights, dtype=dtype)
     if backend == "torch":
         mass.requires_grad_()
-        assert lib.autograd.gradcheck(objective, (mass,))
-        assert lib.autograd.gradgradcheck(objective, (mass,))
+        if not (lib.autograd.gradcheck(objective, (mass,))):
+            pytest.fail("Unexpected result.")
+        if not (lib.autograd.gradgradcheck(objective, (mass,))):
+            pytest.fail("Unexpected result.")
         gradient = lib.autograd.grad(objective(mass), mass)[0]
     else:
         gradient = lib.jit(lib.grad(objective))(mass)
     expected = (coefficients - weights @ coefficients / weights.sum()) / weights.sum()
-    np.testing.assert_allclose(as_numpy(gradient), expected, rtol=1e-3, atol=1e-7)
+    if not arrays_close(as_numpy(gradient), expected, rtol=1e-3, atol=1e-7):
+        pytest.fail("Numerical results differ.")
 
 
 def test_streaming_preserves_torch_fullgraph_capture():
@@ -181,7 +194,8 @@ def test_streaming_preserves_torch_fullgraph_capture():
         compiler="eager",
         fullgraph=True,
     )
-    torch.testing.assert_close(run(inputs, vector), plan.native_matvec(inputs, vector))
+    if not tensors_close(run(inputs, vector), plan.native_matvec(inputs, vector)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_streamed_geometry_on_physical_cuda():
@@ -199,5 +213,7 @@ def test_streamed_geometry_on_physical_cuda():
     b = plan.native_natural_gradient(
         bindings, gradient, damping=0.1, max_iterations=8, sample_chunk_size=4
     )
-    assert b.direction.is_cuda and bool(b.converged)
-    torch.testing.assert_close(a.direction, b.direction, atol=2e-6, rtol=2e-5)
+    if not (b.direction.is_cuda and bool(b.converged)):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(a.direction, b.direction, atol=2e-6, rtol=2e-5):
+        pytest.fail("Numerical results differ.")

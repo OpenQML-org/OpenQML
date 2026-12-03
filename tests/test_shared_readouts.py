@@ -8,6 +8,7 @@ import pytest
 import openqml as oq
 from openqml.density import _expectations_from_density
 from openqml.simulator import _expectations_from_state, _TensorOps
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def dense(word):
@@ -62,12 +63,14 @@ def test_mixed_readouts_match_independent_full_matrices(width, shape, density):
         state = state[..., :, None] * state.conj()[..., None, :]
     before, obs = state.copy(), readouts(width)
     evaluate = _expectations_from_density if density else _expectations_from_state
-    np.testing.assert_allclose(
+    if not arrays_close(
         evaluate(state, obs, width, _TensorOps()),
         reference(state, obs, density=density),
         atol=1e-12,
-    )
-    np.testing.assert_array_equal(state, before)
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(state, before):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("density", [False, True])
@@ -92,10 +95,12 @@ def test_duplicate_terms_execute_once_and_zero_terms_are_still_validated(monkeyp
         oq.PauliString("XY"),
     )
     evaluate = _expectations_from_density if density else _expectations_from_state
-    np.testing.assert_allclose(
+    if not arrays_close(
         evaluate(state, obs, 2, _TensorOps()), reference(state, obs, density=density)
-    )
-    assert calls == ["XY"]
+    ):
+        pytest.fail("Numerical results differ.")
+    if calls != ["XY"]:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         evaluate(state, (oq.PauliString("X", 0),), 2, _TensorOps())
 
@@ -125,12 +130,16 @@ def test_wide_numpy_paulis_use_tiles_without_retaining_full_state_plans(monkeypa
 
     sim._cached_pauli_plan.cache_clear()
     monkeypatch.setattr(sim.np, "conj", checked)
-    np.testing.assert_allclose(sim._numpy_pauli_expectation(state, word), expected, atol=2e-12)
-    assert len(sizes) > 1 and max(sizes) * (64 * 6 + 48) <= 1 << 20
+    if not arrays_close(sim._numpy_pauli_expectation(state, word), expected, atol=2e-12):
+        pytest.fail("Numerical results differ.")
+    if not (len(sizes) > 1 and max(sizes) * (64 * 6 + 48) <= 1 << 20):
+        pytest.fail("Unexpected result.")
     sim._pauli_plan(word)
-    assert sim._cached_pauli_plan.cache_info().currsize == 0
+    if sim._cached_pauli_plan.cache_info().currsize != 0:
+        pytest.fail("Unexpected result.")
     sim._pauli_plan("XY")
-    assert sim._cached_pauli_plan.cache_info().currsize == 1
+    if sim._cached_pauli_plan.cache_info().currsize != 1:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("many", [False, True])
@@ -143,10 +152,12 @@ def test_torch_full_graph_readout_capture(many):
         return _expectations_from_state(value, obs, 4, _TensorOps("torch", value.real))
 
     captured = torch.compile(evaluate, backend="eager", fullgraph=True)
-    torch.testing.assert_close(captured(state), evaluate(state))
+    if not tensors_close(captured(state), evaluate(state)):
+        pytest.fail("Numerical results differ.")
     expected = torch.autograd.grad(evaluate(state).square().sum(), state)[0]
     actual = torch.autograd.grad(captured(state).square().sum(), state)[0]
-    torch.testing.assert_close(actual, expected)
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])
@@ -178,9 +189,12 @@ def test_wide_native_readouts_do_not_fill_global_constant_caches(framework, prec
                     )
                 )(value)
             )[..., 0]
-    np.testing.assert_allclose(actual, expected, atol=2e-4 if precision == 32 else 2e-12)
-    assert sim._cached_pauli_plan.cache_info().currsize == 0
-    assert sim._torch_cached_pauli_plan.cache_info().currsize == 0
+    if not arrays_close(actual, expected, atol=2e-4 if precision == 32 else 2e-12):
+        pytest.fail("Numerical results differ.")
+    if sim._cached_pauli_plan.cache_info().currsize != 0:
+        pytest.fail("Unexpected result.")
+    if sim._torch_cached_pauli_plan.cache_info().currsize != 0:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -194,12 +208,14 @@ def test_sdk_density_readouts_share_exact_ordered_results(backend, dependency, e
         circuit = circuit.bit_flip(0.13, 2).measure(0, 0)
     obs = readouts(4)
     expected = reference(oq.density_matrix(circuit), obs, density=True)
-    np.testing.assert_allclose(oq.expectations(circuit, obs, backend=backend), expected, atol=1e-12)
-    np.testing.assert_allclose(
+    if not arrays_close(oq.expectations(circuit, obs, backend=backend), expected, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         oq.expectations_batch(circuit, obs, [{}, {}], backend=backend),
         np.stack([expected, expected]),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])
@@ -250,13 +266,17 @@ def test_walsh_readouts_keep_native_first_and_second_derivatives(framework, dens
 
         first = lib.autograd.grad(function(value), value, create_graph=True)[0]
         second = lib.autograd.grad(first, value)[0]
-        np.testing.assert_allclose(first.detach(), expected_first, atol=2e-6)
-        np.testing.assert_allclose(second.detach(), expected_second, atol=2e-6)
-        lib.testing.assert_close(lib.func.hessian(function)(value), second)
-        lib.testing.assert_close(
+        if not arrays_close(first.detach(), expected_first, atol=2e-6):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(second.detach(), expected_second, atol=2e-6):
+            pytest.fail("Numerical results differ.")
+        if not tensors_close(lib.func.hessian(function)(value), second):
+            pytest.fail("Numerical results differ.")
+        if not tensors_close(
             lib.func.vmap(function)(lib.tensor([angle, angle + 0.1], dtype=lib.float64)),
             lib.tensor([independent(angle), independent(angle + 0.1)], dtype=lib.float64),
-        )
+        ):
+            pytest.fail("Numerical results differ.")
     else:
         import jax.numpy as jnp
 
@@ -268,17 +288,20 @@ def test_walsh_readouts_keep_native_first_and_second_derivatives(framework, dens
                     * jnp.asarray(weights)
                 ).sum()
 
-            np.testing.assert_allclose(
+            if not arrays_close(
                 lib.jit(lib.grad(function))(jnp.array(angle)), expected_first, atol=2e-6
-            )
-            np.testing.assert_allclose(
+            ):
+                pytest.fail("Numerical results differ.")
+            if not arrays_close(
                 lib.jit(lib.hessian(function))(jnp.array(angle)), expected_second, atol=2e-6
-            )
-            np.testing.assert_allclose(
+            ):
+                pytest.fail("Numerical results differ.")
+            if not arrays_close(
                 lib.jit(lib.vmap(function))(jnp.array([angle, angle + 0.1])),
                 [independent(angle), independent(angle + 0.1)],
                 atol=1e-12,
-            )
+            ):
+                pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("target", ["qiskit", "cirq", "pennylane", "openqasm2", "openqasm3"])
@@ -290,7 +313,9 @@ def test_imported_circuits_share_native_readout_semantics(target):
     restored = oq.convert(program, source=target, target="ir").value
     obs = readouts(4)
     expected = reference(oq.statevector(circuit), obs)
-    np.testing.assert_allclose(oq.expectations(restored, obs), expected, atol=1e-12)
-    np.testing.assert_allclose(
+    if not arrays_close(oq.expectations(restored, obs), expected, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         oq.expectations_batch([restored, restored], obs), np.stack([expected, expected]), atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")

@@ -14,6 +14,7 @@ from openqml import (
     parameter_shift_jacobian,
     parameter_shift_jvp,
 )
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def program():
@@ -39,7 +40,8 @@ def test_streamed_directional_gradients_match_finite_difference_and_jacobian():
     actual = parameter_shift_jvp(
         c, obs, iter(rows), directions, parameters=iter(names), chunk_size=3
     )
-    np.testing.assert_allclose(actual, np.einsum("bmp,bp->bm", jac, directions), atol=1e-12)
+    if not arrays_close(actual, np.einsum("bmp,bp->bm", jac, directions), atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
     def shifted(sign):
         return [
@@ -50,7 +52,8 @@ def test_streamed_directional_gradients_match_finite_difference_and_jacobian():
     finite = (
         expectations_batch(c, obs, shifted(1)) - expectations_batch(c, obs, shifted(-1))
     ) / 2e-5
-    np.testing.assert_allclose(actual, finite, atol=2e-9)
+    if not arrays_close(actual, finite, atol=2e-9):
+        pytest.fail("Numerical results differ.")
 
 
 class Counting:
@@ -71,15 +74,20 @@ def test_zero_and_cancelling_directions_submit_no_jobs_and_other_jobs_are_chunke
     backend = Counting()
     obs = [PauliString("Z")]
     rows = [{"x": 0.2, "w": 0.3}] * 5
-    np.testing.assert_array_equal(
+    if not arrays_equal(
         parameter_shift_jvp(c, obs, rows, np.ones((5, 2)), backend=backend), np.zeros((5, 1))
-    )
-    assert backend.sizes == []
+    ):
+        pytest.fail("Numerical results differ.")
+    if backend.sizes != []:
+        pytest.fail("Unexpected result.")
     directions = np.array([[1, 0], [0, 0], [0, 0], [0, 1], [0, 0]])
     result = parameter_shift_jvp(c, obs, rows, directions, backend=backend, chunk_size=3)
-    assert max(backend.sizes) <= 3
-    assert sum(backend.sizes) == 8
-    np.testing.assert_array_equal(result[[1, 2, 4]], np.zeros((3, 1)))
+    if not (max(backend.sizes) <= 3):
+        pytest.fail("Unexpected result.")
+    if sum(backend.sizes) != 8:
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(result[[1, 2, 4]], np.zeros((3, 1))):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -90,20 +98,22 @@ def test_invalid_directions_never_submit_work(tangents):
     backend = Counting()
     with pytest.raises(ValidationError, match="Tangents"):
         parameter_shift_jvp(c, [PauliString("Z")], [{"x": 0.3}], tangents, backend=backend)
-    assert backend.sizes == []
+    if backend.sizes != []:
+        pytest.fail("Unexpected result.")
 
 
 def test_empty_batches_empty_parameters_and_nonsmooth_zero_direction():
     c = Circuit(1).ry(Parameter("x"), 0)
-    assert parameter_shift_jvp(c, [PauliString("Z")], [], np.empty((0, 1))).shape == (0, 1)
-    np.testing.assert_array_equal(
+    if parameter_shift_jvp(c, [PauliString("Z")], [], np.empty((0, 1))).shape != (0, 1):
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(
         parameter_shift_jvp(c, [PauliString("Z")], [{"x": 0.2}], np.empty((1, 0)), parameters=[]),
         [[0]],
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     c = Circuit(1).x(0).amplitude_damping(Parameter("p"), 0)
-    np.testing.assert_array_equal(
-        parameter_shift_jvp(c, [PauliString("Z")], [{"p": 1}], [[0.0]]), [[0.0]]
-    )
+    if not arrays_equal(parameter_shift_jvp(c, [PauliString("Z")], [{"p": 1}], [[0.0]]), [[0.0]]):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(ValidationError, match="interior"):
         parameter_shift_jvp(c, [PauliString("Z")], [{"p": 1}], [[1.0]])
 
@@ -129,10 +139,13 @@ def test_torch_external_forward_ad_for_inputs_shared_weights_and_backprop():
         return torch.func.functional_call(native, {"weights": b}, (a,))
 
     expected = torch.autograd.functional.jvp(fn, (x, layer.weights), (dx, dw))
-    torch.testing.assert_close(primal, expected[0])
-    torch.testing.assert_close(tangent, expected[1], atol=1e-11, rtol=1e-11)
+    if not tensors_close(primal, expected[0]):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(tangent, expected[1], atol=1e-11, rtol=1e-11):
+        pytest.fail("Numerical results differ.")
     layer(x).sum().backward()
-    assert torch.isfinite(x.grad).all() and torch.isfinite(layer.weights.grad).all()
+    if not (torch.isfinite(x.grad).all() and torch.isfinite(layer.weights.grad).all()):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["jax", "numpy"])
@@ -150,12 +163,15 @@ def test_jax_directional_api_jit_vmap_and_existing_reverse_mode(backend):
     expected = jax.jvp(native, (w, x), (dw, dx))
     actual = jax.jit(layer.jvp)(w, x, dw, dx)
     for a, b in zip(actual, expected, strict=True):
-        np.testing.assert_allclose(a, b, atol=8e-7)
+        if not arrays_close(a, b, atol=8e-7):
+            pytest.fail("Numerical results differ.")
     mapped = jax.jit(jax.vmap(lambda a, d: layer.jvp(w, a, dw, d)))(x, dx)
     for a, b in zip(mapped, expected, strict=True):
-        np.testing.assert_allclose(a, b, atol=8e-7)
+        if not arrays_close(a, b, atol=8e-7):
+            pytest.fail("Numerical results differ.")
     grad = jax.jit(jax.grad(lambda t: layer(t, x).sum()))(w)
-    np.testing.assert_allclose(grad, jax.grad(lambda t: native(t, x).sum())(w), atol=2e-6)
+    if not arrays_close(grad, jax.grad(lambda t: native(t, x).sum())(w), atol=2e-6):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(ValidationError, match="tangent shapes"):
         layer.jvp(w, x, dw[:1], dx)
 
@@ -177,4 +193,5 @@ def test_external_density_provider_physical_gradient_preparation_is_shared():
         expectations_batch(c, obs, plus, backend=backend)
         - expectations_batch(c, obs, minus, backend=backend)
     ) / (2 * step)
-    np.testing.assert_allclose(actual, expected, atol=2e-10)
+    if not arrays_close(actual, expected, atol=2e-10):
+        pytest.fail("Numerical results differ.")

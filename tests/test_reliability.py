@@ -15,6 +15,7 @@ from openqml.finance._array import Ops
 from openqml.finance._linear import linear_solve
 from openqml.recovery import CircuitBreaker, PendingBatch, PendingJob
 from openqml.simulator import _TensorOps
+from tests._comparison import arrays_close, arrays_equal
 
 pytestmark = pytest.mark.usefixtures("fresh_kernel")
 
@@ -31,7 +32,8 @@ def test_independent_keys_compile_concurrently_and_same_keys_share_failures():
         return kernel.plan("parallel", index, build)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(compile_one, (1, 2))) == [(1,), (2,)]
+        if list(pool.map(compile_one, (1, 2))) != [(1,), (2,)]:
+            pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="Recursive compilation"):
         kernel.plan("recursive", (), lambda: kernel.plan("recursive", (), lambda: ()))
 
@@ -41,16 +43,20 @@ def test_clear_cache_does_not_publish_an_inflight_old_plan():
 
     def build():
         entered.set()
-        assert finish.wait(3)
+        if not (finish.wait(3)):
+            pytest.fail("Unexpected result.")
         return (1,)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         result = pool.submit(kernel.plan, "cleared", (), build)
-        assert entered.wait(3)
+        if not (entered.wait(3)):
+            pytest.fail("Unexpected result.")
         kernel.clear_cache()
         finish.set()
-        assert result.result(timeout=3) == (1,)
-    assert kernel.cache_info()["entries"] == 0
+        if result.result(timeout=3) != (1,):
+            pytest.fail("Unexpected result.")
+    if kernel.cache_info()["entries"] != 0:
+        pytest.fail("Unexpected result.")
 
 
 def test_contexts_are_isolated_across_threads_and_async_tasks():
@@ -58,11 +64,13 @@ def test_contexts_are_isolated_across_threads_and_async_tasks():
 
     def worker(budget):
         with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=budget)) as kernel:
-            assert oq.get_compute_kernel() is kernel
+            if oq.get_compute_kernel() is not kernel:
+                pytest.fail("Unexpected result.")
             return oq.ExecutionOptions(max_memory_mb=100).max_memory_mb
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(worker, (2, 7))) == [2, 7]
+        if list(pool.map(worker, (2, 7))) != [2, 7]:
+            pytest.fail("Unexpected result.")
 
     async def task(budget):
         with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=budget)):
@@ -72,19 +80,24 @@ def test_contexts_are_isolated_across_threads_and_async_tasks():
     async def tasks():
         return await asyncio.gather(task(3), task(9))
 
-    assert asyncio.run(tasks()) == [3, 9]
-    assert oq.get_compute_kernel() is baseline
+    if asyncio.run(tasks()) != [3, 9]:
+        pytest.fail("Unexpected result.")
+    if oq.get_compute_kernel() is not baseline:
+        pytest.fail("Unexpected result.")
     captured = _TensorOps()
     changed = oq.configure_compute(policy=oq.ComputePolicy(max_memory_mb=1))
-    assert captured.kernel is baseline and oq.get_compute_kernel() is changed
+    if not (captured.kernel is baseline and oq.get_compute_kernel() is changed):
+        pytest.fail("Unexpected result.")
 
 
 def test_runtime_scopes_do_not_replace_the_default_scheduler():
     default = oq.get_backend("auto")
     scheduler = oq.CostAwareBackend()
     with oq.runtime_context(backend=scheduler):
-        assert oq.get_backend("auto") is scheduler
-    assert oq.get_backend("auto") is default
+        if oq.get_backend("auto") is not scheduler:
+            pytest.fail("Unexpected result.")
+    if oq.get_backend("auto") is not default:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -98,7 +111,8 @@ def test_compiled_errors_preserve_validation_and_numerical_types(backend):
     options = {"compiler": "eager", "fullgraph": True} if backend == "torch" else {}
     fn = oq.compile_compute(function, backend=backend, **options)
     value = xp.asarray([1.0, 4.0]) if backend == "jax" else xp.tensor([1.0, 4.0])
-    np.testing.assert_allclose(np.asarray(fn(value)), [1, 2])
+    if not arrays_close(np.asarray(fn(value)), [1, 2]):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError, match="nonnegative"):
         fn(-value)
     numeric = oq.compile_compute(lambda x: x / 0, backend=backend, **options)
@@ -129,7 +143,8 @@ def test_factor_solver_certifies_real_residual_and_rejects_iteration_exhaustion(
     actual = linear_solve(*values, 128, tolerance, Ops(diagonal))
     d, f, p, b = _system()
     expected = np.linalg.solve(np.diag(d) + f.T @ (p[:, None] * f), b)
-    np.testing.assert_allclose(np.asarray(actual), expected, atol=2e-5, rtol=2e-5)
+    if not arrays_close(np.asarray(actual), expected, atol=2e-5, rtol=2e-5):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ConvergenceError, match="true residual"):
         linear_solve(*values, 1, tolerance, Ops(diagonal))
 
@@ -151,7 +166,8 @@ def test_native_metric_stops_at_convergence_and_rejects_uncertified_directions()
         return value
 
     result = solve_metric(identity, {"x": np.ones(4)}, ops, max_iterations=32)
-    assert bool(result.converged) and len(calls) == result.metric_products == 2
+    if not (bool(result.converged) and len(calls) == result.metric_products == 2):
+        pytest.fail("Unexpected result.")
 
     def bad(value):
         return {"x": np.arange(1, 5) * value["x"]}
@@ -183,9 +199,12 @@ def test_pending_jobs_retry_result_only_and_resume_without_submission():
     )
     with pytest.raises(oq.BackendJobError) as caught:
         pending.result()
-    assert caught.value.job_id == "existing-job" and job.attempts == 2
-    assert caught.value.resume() == 8 and job.attempts == 3
-    assert pending.result() == 8 and job.attempts == 3
+    if not (caught.value.job_id == "existing-job" and job.attempts == 2):
+        pytest.fail("Unexpected result.")
+    if not (caught.value.resume() == 8 and job.attempts == 3):
+        pytest.fail("Unexpected result.")
+    if not (pending.result() == 8 and job.attempts == 3):
+        pytest.fail("Unexpected result.")
 
 
 def test_qpu_breaker_rejects_new_work_before_submission_and_recovers():
@@ -204,23 +223,28 @@ def test_qpu_breaker_rejects_new_work_before_submission_and_recovers():
     )
     with pytest.raises(ConnectionError):
         wrapped.run(oq.Circuit(1), options=oq.ExecutionOptions())
-    assert not wrapped.is_available()
+    if wrapped.is_available():
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.BackendUnavailableError):
         wrapped.run(oq.Circuit(1), options=oq.ExecutionOptions())
-    assert device.attempts == 1
+    if device.attempts != 1:
+        pytest.fail("Unexpected result.")
     breaker = CircuitBreaker(oq.RecoveryPolicy(failure_threshold=1, cooldown_seconds=0))
     breaker.acquire()
     breaker.failure()
     breaker.acquire()
-    assert not breaker.available()
+    if breaker.available():
+        pytest.fail("Unexpected result.")
     breaker.success()
-    assert breaker.available()
+    if not (breaker.available()):
+        pytest.fail("Unexpected result.")
 
 
 def test_qpu_breaker_observes_async_result_failures():
     class Job:
         def result(self, timeout, /):
-            assert timeout > 0
+            if not (timeout > 0):
+                pytest.fail("Unexpected result.")
             raise TimeoutError("provider result unavailable")
 
     class Device:
@@ -237,10 +261,12 @@ def test_qpu_breaker_observes_async_result_failures():
         Device(), recovery=oq.RecoveryPolicy(max_attempts=1, failure_threshold=1)
     )
     job = backend.submit_samples([oq.Circuit(1)], 2, options=oq.ExecutionOptions())
-    assert backend.is_available()
+    if not (backend.is_available()):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.BackendJobError, match="unavailable"):
         job.result()
-    assert not backend.is_available()
+    if backend.is_available():
+        pytest.fail("Unexpected result.")
 
 
 def test_qpu_validation_failure_preserves_the_breaker_and_releases_a_probe():
@@ -258,7 +284,8 @@ def test_qpu_validation_failure_preserves_the_breaker_and_releases_a_probe():
     for width, error in ((1, ConnectionError), (2, oq.ValidationError), (1, ConnectionError)):
         with pytest.raises(error):
             device.run(oq.Circuit(width), options=options)
-    assert not device.is_available()
+    if device.is_available():
+        pytest.fail("Unexpected result.")
     probe = oq.QPUBackend(
         Device(), recovery=oq.RecoveryPolicy(failure_threshold=1, cooldown_seconds=0)
     )
@@ -266,7 +293,8 @@ def test_qpu_validation_failure_preserves_the_breaker_and_releases_a_probe():
         probe.run(oq.Circuit(1), options=options)
     with pytest.raises(oq.ValidationError):
         probe.run(oq.Circuit(2), options=options)
-    assert probe.is_available()
+    if not (probe.is_available()):
+        pytest.fail("Unexpected result.")
 
 
 def test_chunk_recovery_retains_completed_work_and_unknown_submissions_are_not_replayed():
@@ -305,8 +333,10 @@ def test_chunk_recovery_retains_completed_work_and_unknown_submissions_are_not_r
     batch.take(1, second)
     with pytest.raises(oq.BackendJobError) as caught:
         batch.assemble()
-    assert caught.value.resume() == [1, 2]
-    assert submissions == [1, 1] and job.attempts == 2
+    if caught.value.resume() != [1, 2]:
+        pytest.fail("Unexpected result.")
+    if not (submissions == [1, 1] and job.attempts == 2):
+        pytest.fail("Unexpected result.")
 
     def unknown():
         raise oq.BackendJobError("Unknown submission", stage="submission")
@@ -321,8 +351,10 @@ def test_recorded_qiskit_jobs_resume_by_identity_and_precision_views_share_compi
     pytest.importorskip("qiskit")
     from qiskit.providers.exceptions import JobError, JobTimeoutError
 
-    assert oq.RecoveryPolicy().transient(JobTimeoutError("still waiting"))
-    assert not oq.RecoveryPolicy().transient(JobError("terminal job failure"))
+    if not (oq.RecoveryPolicy().transient(JobTimeoutError("still waiting"))):
+        pytest.fail("Unexpected result.")
+    if oq.RecoveryPolicy().transient(JobError("terminal job failure")):
+        pytest.fail("Unexpected result.")
 
     class Job:
         attempts = 0
@@ -355,14 +387,18 @@ def test_recorded_qiskit_jobs_resume_by_identity_and_precision_views_share_compi
         )
     receipt = caught.value.pending.to_dict()
     restored = oq.recover_job(receipt, lambda identifier: job)
-    np.testing.assert_array_equal(restored, [[0.25]])
-    assert estimator.submissions == 1 and job.attempts == 3
-    assert backend.with_shots(256)._cache is backend._cache
+    if not arrays_equal(restored, [[0.25]]):
+        pytest.fail("Numerical results differ.")
+    if not (estimator.submissions == 1 and job.attempts == 3):
+        pytest.fail("Unexpected result.")
+    if backend.with_shots(256)._cache is not backend._cache:
+        pytest.fail("Unexpected result.")
     wrong = Job()
     wrong.job_id = lambda: "different-job"
     with pytest.raises(oq.ValidationError, match="job ID"):
         oq.recover_job(receipt, lambda identifier: wrong)
-    assert wrong.attempts == 0
+    if wrong.attempts != 0:
+        pytest.fail("Unexpected result.")
 
 
 def test_runtime_workers_inherit_scopes_and_kernel_policy_is_read_only():
@@ -377,8 +413,10 @@ def test_runtime_workers_inherit_scopes_and_kernel_policy_is_read_only():
         capabilities = oq.BackendCapabilities(native_expectations=True, exact_expectations=True)
 
         def expectations_batch(self, circuits, observables, *, options):
-            assert oq.get_compute_kernel() is kernel
-            assert oq.get_backend("auto") is scheduler
+            if oq.get_compute_kernel() is not kernel:
+                pytest.fail("Unexpected result.")
+            if oq.get_backend("auto") is not scheduler:
+                pytest.fail("Unexpected result.")
             return np.zeros((len(circuits), len(observables)))
 
     profile = oq.ExecutionProfile(0.01, max_batch_size=1, concurrency=2, relative_uncertainty=0)
@@ -390,7 +428,8 @@ def test_runtime_workers_inherit_scopes_and_kernel_policy_is_read_only():
         result = observed.expectations_batch(
             [oq.Circuit(1)] * 3, (oq.PauliString("Z"),), options=oq.ExecutionOptions()
         )
-    np.testing.assert_array_equal(result, np.zeros((3, 1)))
+    if not arrays_equal(result, np.zeros((3, 1))):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -410,7 +449,8 @@ def test_prepared_binary_gemms_match_einstein_contractions(equation, shapes):
     kernel = oq.ComputeKernel()
     actual = kernel.einsum(equation, *values)
     expected = np.einsum(equation, *values)
-    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=2e-12)
+    if not arrays_close(actual, expected, rtol=1e-12, atol=2e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_broadcast_contraction_avoids_unadmitted_reshape_copies(monkeypatch):
@@ -424,7 +464,8 @@ def test_broadcast_contraction_avoids_unadmitted_reshape_copies(monkeypatch):
 
     monkeypatch.setattr(_BinaryGEMM, "apply", forbidden)
     actual = kernel.einsum("ij,ij->", left, right)
-    np.testing.assert_allclose(actual, left.sum() * right.sum(), rtol=1e-12)
+    if not arrays_close(actual, left.sum() * right.sum(), rtol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_streaming_keeps_its_snapshot_without_leaking_it_to_the_consumer():
@@ -434,8 +475,10 @@ def test_streaming_keeps_its_snapshot_without_leaking_it_to_the_consumer():
     first = next(stream)
     changed = oq.configure_compute(policy=oq.ComputePolicy(max_memory_mb=1e-6))
     tail = list(stream)
-    np.testing.assert_allclose(np.concatenate([first, *tail])[:, 0], np.cos([0.1, 0.2, 0.3]))
-    assert oq.get_compute_kernel() is changed
+    if not arrays_close(np.concatenate([first, *tail])[:, 0], np.cos([0.1, 0.2, 0.3])):
+        pytest.fail("Numerical results differ.")
+    if oq.get_compute_kernel() is not changed:
+        pytest.fail("Unexpected result.")
 
 
 def test_dynamic_compiled_shapes_respect_resource_admission():
@@ -448,8 +491,10 @@ def test_dynamic_compiled_shapes_respect_resource_admission():
         fullgraph=True,
         dynamic=True,
     )
-    assert fn(torch.ones((3, 4))).shape == (3, 3)
-    assert fn(torch.ones((4, 4))).shape == (4, 4)
+    if fn(torch.ones((3, 4))).shape != (3, 3):
+        pytest.fail("Unexpected result.")
+    if fn(torch.ones((4, 4))).shape != (4, 4):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError):
         fn(torch.ones((80, 4)))
 
@@ -458,7 +503,8 @@ def test_dynamic_compiled_shapes_respect_resource_admission():
         return x * 2
 
     fn = kernel.compile(budgeted, backend="torch", compiler="eager", dynamic=True, fullgraph=True)
-    assert fn(torch.ones(4)).shape == (4,)
+    if fn(torch.ones(4)).shape != (4,):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError):
         fn(torch.ones(1000))
 
@@ -476,10 +522,12 @@ def test_checked_torch_callables_do_not_reuse_another_kernel_policy():
 
     small, large = compile_one(0.01), compile_one(1)
     x = torch.ones((80, 4))
-    assert large(x).shape == (80, 80)
+    if large(x).shape != (80, 80):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError):
         small(x)
-    assert large(x).shape == (80, 80)
+    if large(x).shape != (80, 80):
+        pytest.fail("Unexpected result.")
 
 
 def test_checked_jax_checkpoint_preserves_gradient_and_error_status():
@@ -493,7 +541,9 @@ def test_checked_jax_checkpoint_preserves_gradient_and_error_status():
     gradient = jax.value_and_grad(lambda x: _checkpoint(function, x))
     checked = oq.compile_compute(gradient, backend="jax")
     value, derivative = checked(jax.numpy.array([2.0, 3.0]))
-    np.testing.assert_allclose(value, 13)
-    np.testing.assert_allclose(derivative, [4, 6])
+    if not arrays_close(value, 13):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(derivative, [4, 6]):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError, match="Checkpoint"):
         checked(jax.numpy.array([-2.0, 3.0]))

@@ -12,9 +12,10 @@ from openqml import (
     statevector,
 )
 from openqml.ir import GATES, UNITARY_GATES
+from tests._comparison import arrays_close
 
 
-def assert_same_unitary(left, right, bindings=None):
+def compare_unitaries(left, right, bindings=None):
     bindings = {} if bindings is None else bindings
     for index in range(2**left.num_qubits):
         preparation = Circuit(left.num_qubits)
@@ -23,16 +24,17 @@ def assert_same_unitary(left, right, bindings=None):
                 preparation = preparation.x(q)
         for_a = {k: v for k, v in bindings.items() if k in left.parameters}
         for_b = {k: v for k, v in bindings.items() if k in right.parameters}
-        np.testing.assert_allclose(
+        if not arrays_close(
             statevector(preparation.compose(left), for_a),
             statevector(preparation.compose(right), for_b),
             atol=2e-12,
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 def test_near_diagonal_matrix_lowering_keeps_both_diagonal_phases():
     circuit = Circuit(1).unitary([[1, 0], [1e-12, 1j]], 0)
-    assert_same_unitary(circuit, decompose(circuit, basis=("u", "x")))
+    compare_unitaries(circuit, decompose(circuit, basis=("u", "x")))
 
 
 @pytest.mark.parametrize("gate", sorted(UNITARY_GATES - {"unitary"}))
@@ -44,8 +46,9 @@ def test_every_gate_lowers_to_restricted_basis_with_full_phase(gate, entangler):
     circuit = Circuit(3).gate(gate, *qubits, params=angles).with_global_phase(0.29)
     basis = {"p", "ry", entangler}
     result = decompose(circuit, basis=basis)
-    assert all(op.name in basis for op in result.operations)
-    assert_same_unitary(circuit, result, {"theta": 0.51})
+    if not (all(op.name in basis for op in result.operations)):
+        pytest.fail("Unexpected result.")
+    compare_unitaries(circuit, result, {"theta": 0.51})
 
 
 def test_symbolic_global_phase_lowering_and_inverse():
@@ -61,11 +64,12 @@ def test_symbolic_global_phase_lowering_and_inverse():
         .with_global_phase(phi + t / 3)
     )
     lowered = decompose(circuit, basis={"p", "ry", "cx"})
-    assert lowered.global_phase.parameters
+    if not (lowered.global_phase.parameters):
+        pytest.fail("Unexpected result.")
     for bindings in ({"theta": 0.17, "phi": -0.61}, {"theta": -0.43, "phi": 0.72}):
-        assert_same_unitary(circuit, lowered, bindings)
+        compare_unitaries(circuit, lowered, bindings)
         combined = circuit.compose(circuit.inverse())
-        assert_same_unitary(combined, Circuit(3), bindings)
+        compare_unitaries(combined, Circuit(3), bindings)
 
 
 def test_transformations_diagnose_invalid_basis_limits_and_measurement_inverse():
@@ -82,24 +86,32 @@ def test_transformations_diagnose_invalid_basis_limits_and_measurement_inverse()
 def test_simplification_is_phase_exact_and_respects_barriers():
     t = Parameter("theta")
     circuit = Circuit(2).x(1).x(1).ry(t, 0).ry(-t, 0).s(1).sdg(1)
-    assert simplify(circuit).operations == ()
-    assert_same_unitary(circuit, simplify(circuit), {"theta": 0.7})
+    if simplify(circuit).operations != ():
+        pytest.fail("Unexpected result.")
+    compare_unitaries(circuit, simplify(circuit), {"theta": 0.7})
     full_rotation = Circuit(1).rx(np.pi, 0).rx(np.pi, 0)
     simplified = simplify(full_rotation)
-    assert len(simplified.operations) == 1
-    np.testing.assert_allclose(statevector(simplified), [-1, 0], atol=1e-14)
+    if len(simplified.operations) != 1:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(statevector(simplified), [-1, 0], atol=1e-14):
+        pytest.fail("Numerical results differ.")
     blocked = Circuit(1).x(0).barrier().x(0)
-    assert simplify(blocked).operations == blocked.operations
+    if simplify(blocked).operations != blocked.operations:
+        pytest.fail("Unexpected result.")
 
 
 def test_compose_wire_and_classical_maps_preserve_shared_symbols():
     theta = Parameter("theta")
     subcircuit = Circuit(2).ry(theta, 0).cx(0, 1).measure(1, 0).with_global_phase(theta)
     result = Circuit(4).ry(theta, 0).compose(subcircuit, qubits=(3, 1), clbits=(2,))
-    assert result.operations[1].qubits == (3,)
-    assert result.operations[2].qubits == (3, 1)
-    assert result.operations[3].clbits == (2,)
-    assert result.num_clbits == 3 and result.parameters == ("theta",)
+    if result.operations[1].qubits != (3,):
+        pytest.fail("Unexpected result.")
+    if result.operations[2].qubits != (3, 1):
+        pytest.fail("Unexpected result.")
+    if result.operations[3].clbits != (2,):
+        pytest.fail("Unexpected result.")
+    if not (result.num_clbits == 3 and result.parameters == ("theta",)):
+        pytest.fail("Unexpected result.")
     for mapping in ((0,), (0, 0), (0, 5), (-1, 1)):
         with pytest.raises(ValidationError):
             Circuit(4).compose(subcircuit, qubits=mapping)
@@ -108,8 +120,10 @@ def test_compose_wire_and_classical_maps_preserve_shared_symbols():
 def test_statistics_depth_and_idle_register_scaling():
     circuit = Circuit(4).h(0).x(2).cx(0, 1).barrier(0, 1, 2).x(2).measure(1, 0)
     stats = circuit_stats(circuit)
-    assert (stats.gates, stats.multi_qubit_gates, stats.measurements, stats.depth) == (4, 1, 1, 3)
-    assert circuit_stats(Circuit(1_000_000_000).x(999_999_999)).depth == 1
+    if (stats.gates, stats.multi_qubit_gates, stats.measurements, stats.depth) != (4, 1, 1, 3):
+        pytest.fail("Unexpected result.")
+    if circuit_stats(Circuit(1_000_000_000).x(999_999_999)).depth != 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_ir_v1_backwards_read_and_v2_gate_guard():
@@ -119,9 +133,11 @@ def test_ir_v1_backwards_read_and_v2_gate_guard():
     for op in payload["operations"]:
         for field in ("matrix", "kraus", "condition", "blocks"):
             op.pop(field, None)
-    assert Circuit.from_dict(payload) == old
+    if Circuit.from_dict(payload) != old:
+        pytest.fail("Unexpected result.")
     payload = Circuit(1).u(0.1, 0.2, 0.3, 0).to_dict()
-    assert payload["version"] == 5
+    if payload["version"] != 5:
+        pytest.fail("Unexpected result.")
     payload["version"] = 1
     for op in payload["operations"]:
         for field in ("matrix", "kraus", "condition", "blocks"):

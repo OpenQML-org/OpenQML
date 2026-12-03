@@ -7,6 +7,7 @@ import pytest
 
 import openqml as q
 from openqml import finance as f
+from tests._comparison import arrays_close, arrays_equal
 
 
 @pytest.mark.parametrize("shape", [(), (2, 0)])
@@ -28,11 +29,14 @@ def test_fixed_cardinality_exact_matches_exhaustive_cost_and_tie_order():
             )
             expected = min(vectors, key=lambda x: float(x @ matrix @ x))
             result = problem.exact()
-            np.testing.assert_array_equal(result.selection, expected)
-            assert result.cost == pytest.approx(float(expected @ matrix @ expected) + 0.17)
+            if not arrays_equal(result.selection, expected):
+                pytest.fail("Numerical results differ.")
+            if result.cost != pytest.approx(float(expected @ matrix @ expected) + 0.17):
+                pytest.fail("Unexpected result.")
     # A mandatory omission can dominate the complement scores in float64.
     wide_scale = f.CardinalityProblem(np.zeros((5, 5)), [0, 4, 2, 1, 1e17], 3)
-    np.testing.assert_array_equal(wide_scale.exact().selection, [1, 0, 1, 1, 0])
+    if not arrays_equal(wide_scale.exact().selection, [1, 0, 1, 1, 0]):
+        pytest.fail("Numerical results differ.")
 
 
 def test_portfolio_decision_checks_exact_local_and_external_incumbents(monkeypatch):
@@ -47,7 +51,8 @@ def test_portfolio_decision_checks_exact_local_and_external_incumbents(monkeypat
 
     monkeypatch.setattr(dense, "sample", forbidden)
     optimum = plan.solve(weights)
-    assert (optimum.source, optimum.cost, optimum.feasible_shots) == ("classical_exact", -4, 0)
+    if (optimum.source, optimum.cost, optimum.feasible_shots) != ("classical_exact", -4, 0):
+        pytest.fail("Unexpected result.")
     for counts, incumbent, margin, source, cost in (
         ({"0011": 3, "0000": 2}, None, 0, "sampled", -4),
         ({"0011": 3, "0000": 2}, None, 3, "classical_local", -1),
@@ -60,9 +65,12 @@ def test_portfolio_decision_checks_exact_local_and_external_incumbents(monkeypat
         decision = plan.solve(
             weights, shots=5, max_exact_states=0, classical_selection=incumbent, min_gain=margin
         )
-        assert decision.source == source and decision.cost == cost <= decision.classical_cost
-        assert decision.invalid_shots == counts.get("0000", 0)
-        assert decision.feasible_shots + decision.invalid_shots == 5
+        if not (decision.source == source and decision.cost == cost <= decision.classical_cost):
+            pytest.fail("Unexpected result.")
+        if decision.invalid_shots != counts.get("0000", 0):
+            pytest.fail("Unexpected result.")
+        if decision.feasible_shots + decision.invalid_shots != 5:
+            pytest.fail("Unexpected result.")
 
 
 def test_weighted_covariance_fractional_cvar_and_zero_mass_reference():
@@ -74,18 +82,26 @@ def test_weighted_covariance_fractional_cvar_and_zero_mass_reference():
     covariance = (
         0.8 * delta.T @ np.diag(p) @ delta + 0.2 * np.diag(p @ (delta**2)) + np.eye(2) * 1e-6
     )
-    np.testing.assert_allclose(risk.mean, mean, atol=1e-15)
-    np.testing.assert_allclose(f.dense_covariance(risk), covariance, atol=1e-15)
+    if not arrays_close(risk.mean, mean, atol=1e-15):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(f.dense_covariance(risk), covariance, atol=1e-15):
+        pytest.fail("Numerical results differ.")
     w = np.array([0.3, 0.7])
-    np.testing.assert_allclose(f.covariance_matvec(risk, w), covariance @ w, atol=1e-15)
-    np.testing.assert_allclose(f.portfolio_variance(w, risk), w @ covariance @ w, atol=1e-15)
+    if not arrays_close(f.covariance_matvec(risk, w), covariance @ w, atol=1e-15):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(f.portfolio_variance(w, risk), w @ covariance @ w, atol=1e-15):
+        pytest.fail("Numerical results differ.")
     losses = np.array([10.0, 4.0, 2.0, -1.0])
-    assert f.expected_shortfall(losses, probabilities=p, confidence=0.75) == pytest.approx(2.8)
-    assert f.expected_shortfall(losses, probabilities=p, confidence=0) == pytest.approx(p @ losses)
+    if f.expected_shortfall(losses, probabilities=p, confidence=0.75) != pytest.approx(2.8):
+        pytest.fail("Unexpected result.")
+    if f.expected_shortfall(losses, probabilities=p, confidence=0) != pytest.approx(p @ losses):
+        pytest.fail("Unexpected result.")
     empirical = f.expected_shortfall(-samples @ w, probabilities=p, confidence=0.8)
-    assert f.wasserstein_cvar(
-        w, samples, probabilities=p, confidence=0.8, radius=0.01
-    ) == pytest.approx(empirical + 0.05 * np.linalg.norm(w))
+    if not (
+        f.wasserstein_cvar(w, samples, probabilities=p, confidence=0.8, radius=0.01)
+        == pytest.approx(empirical + 0.05 * np.linalg.norm(w))
+    ):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("n", [1, 2, 7, 20])
@@ -109,14 +125,19 @@ def test_sorted_cost_prox_matches_independent_convex_solver(n):
             method="SLSQP",
             options=dict(ftol=1e-12, maxiter=1000),
         )
-        assert abs(w.sum() - 1) < 2e-11
-        assert np.all(w >= 0) and np.all(w <= caps)
-        assert objective(w) <= reference.fun + 2e-8
+        if not (abs(w.sum() - 1) < 2e-11):
+            pytest.fail("Unexpected result.")
+        if not (np.all(w >= 0) and np.all(w <= caps)):
+            pytest.fail("Unexpected result.")
+        if not (objective(w) <= reference.fun + 2e-8):
+            pytest.fail("Unexpected result.")
     # A fully saturated face creates a flat multiplier interval.
-    np.testing.assert_allclose(
+    if not arrays_close(
         f.cost_aware_projection(np.arange(n, dtype=float), caps=1 / n), np.ones(n) / n
-    )
-    np.testing.assert_array_equal(f.cost_aware_projection(np.ones(n), budget=0), np.zeros(n))
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(f.cost_aware_projection(np.ones(n), budget=0), np.zeros(n)):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("fees", [0, 0.0003, 0.1])
@@ -146,11 +167,15 @@ def test_factor_allocation_matches_independent_objective_and_kkt(fees):
         method="SLSQP",
         options=dict(ftol=1e-13, maxiter=2000),
     )
-    assert result.converged and result.residual < plan.tolerance
-    assert float(result.objective) <= reference.fun + 5e-8
-    assert float(result.objective) == pytest.approx(objective(result.weights), abs=1e-13)
+    if not (result.converged and result.residual < plan.tolerance):
+        pytest.fail("Unexpected result.")
+    if not (float(result.objective) <= reference.fun + 5e-8):
+        pytest.fail("Unexpected result.")
+    if float(result.objective) != pytest.approx(objective(result.weights), abs=1e-13):
+        pytest.fail("Unexpected result.")
     if fees == 0.1:
-        np.testing.assert_allclose(result.weights, previous, atol=1e-10)
+        if not arrays_close(result.weights, previous, atol=1e-10):
+            pytest.fail("Numerical results differ.")
 
 
 def test_matrix_free_factor_path_scales_without_asset_kkt(monkeypatch):
@@ -160,20 +185,24 @@ def test_matrix_free_factor_path_scales_without_asset_kkt(monkeypatch):
     real_solve = np.linalg.solve
 
     def eigen(matrix, *args, **kwargs):
-        assert matrix.shape[-1] <= 6
+        if not (matrix.shape[-1] <= 6):
+            pytest.fail("Unexpected result.")
         return real_eigen(matrix, *args, **kwargs)
 
     monkeypatch.setattr(np.linalg, "eigvalsh", eigen)
 
     def factor_solve(matrix, *args, **kwargs):
-        assert matrix.shape[-1] <= 6, "Dense asset solve used"
+        if not (matrix.shape[-1] <= 6):
+            pytest.fail("Dense asset solve used")
         return real_solve(matrix, *args, **kwargs)
 
     monkeypatch.setattr(np.linalg, "solve", factor_solve)
     plan = f.AllocationPlan(turnover=0.2)
     output = plan.solve(rng.normal(size=512) * 0.0001, risk, previous=np.ones(512) / 512, caps=0.01)
-    assert output.converged and abs(sum(output.weights) - 1) < 1e-9
-    assert plan.resource_profile(512, 6)["solver"] == "factor_Woodbury_refinement"
+    if not (output.converged and abs(sum(output.weights) - 1) < 1e-9):
+        pytest.fail("Unexpected result.")
+    if plan.resource_profile(512, 6)["solver"] != "factor_Woodbury_refinement":
+        pytest.fail("Unexpected result.")
 
 
 def test_implicit_allocation_derivatives_and_higher_derivatives(native_x64):
@@ -193,8 +222,10 @@ def test_implicit_allocation_derivatives_and_higher_derivatives(native_x64):
 
     jgrad = jax.jit(jax.grad(function))(jnp.asarray(mean))
     jh = jax.jit(jax.grad(lambda mu: jnp.sum(jax.grad(function)(mu))))(jnp.asarray(mean))
-    np.testing.assert_allclose(grad.detach(), jgrad, atol=2e-8)
-    np.testing.assert_allclose(hessian_direction, jh, atol=2e-7)
+    if not arrays_close(grad.detach(), jgrad, atol=2e-8):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(hessian_direction, jh, atol=2e-7):
+        pytest.fail("Numerical results differ.")
     step = 1e-7
     finite = np.array(
         [
@@ -206,7 +237,8 @@ def test_implicit_allocation_derivatives_and_higher_derivatives(native_x64):
             for i in range(5)
         ]
     )
-    np.testing.assert_allclose(finite, jgrad, atol=1e-5)
+    if not arrays_close(finite, jgrad, atol=1e-5):
+        pytest.fail("Numerical results differ.")
     direction = rng.normal(size=5)
     with torch.autograd.forward_ad.dual_level():
         dual = torch.autograd.forward_ad.make_dual(torch.tensor(mean), torch.tensor(direction))
@@ -217,12 +249,14 @@ def test_implicit_allocation_derivatives_and_higher_derivatives(native_x64):
         (jnp.asarray(mean),),
         (jnp.asarray(direction),),
     )
-    np.testing.assert_allclose(tangent, expected_tangent, atol=2e-8)
+    if not arrays_close(tangent, expected_tangent, atol=2e-8):
+        pytest.fail("Numerical results differ.")
     rr = f.factor_risk(np.broadcast_to(samples, (2, 15, 5)).copy())
     batched = jax.jit(lambda mu: plan.solve(mu, rr, previous=previous, caps=0.5, fees=0.0001))(
         jnp.asarray(np.broadcast_to(mean, (2, 5)))
     )
-    np.testing.assert_allclose(batched.weights, np.broadcast_to(tw.detach(), (2, 5)), atol=2e-10)
+    if not arrays_close(batched.weights, np.broadcast_to(tw.detach(), (2, 5)), atol=2e-10):
+        pytest.fail("Numerical results differ.")
 
 
 def test_zero_probability_factor_gradients_are_finite_and_correct(native_x64):
@@ -243,8 +277,10 @@ def test_zero_probability_factor_gradients_are_finite_and_correct(native_x64):
         return jnp.sum(plan.solve(risk.mean, risk, previous=np.ones(3) / 3).weights ** 2)
 
     jg = jax.grad(jf)(jnp.asarray(probabilities))
-    assert np.isfinite(jg).all()
-    np.testing.assert_allclose(tg, jg, atol=1e-10)
+    if not (np.isfinite(jg).all()):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(tg, jg, atol=1e-10):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("lag", [1, 3])
@@ -274,23 +310,28 @@ def test_self_financing_accounting_independent_reference_and_streaming(lag):
             value = brentq(equation, 0, capital, xtol=1e-14)
             trade = value * target - positions
             cost = np.sum(np.asarray(book.fees) * abs(trade) + 0.02 * trade**2 / capital)
-            np.testing.assert_allclose(capital, value + cost, atol=2e-13)
+            if not arrays_close(capital, value + cost, atol=2e-13):
+                pytest.fail("Numerical results differ.")
             positions, cash = value * target, value * (1 - sum(target))
         else:
             cost = 0
         positions *= 1 + returns[t]
         wealth.append(sum(positions) + cash)
         costs.append(cost)
-    np.testing.assert_allclose(actual.wealth, wealth, atol=3e-13)
-    np.testing.assert_allclose(actual.costs, costs, atol=3e-13)
+    if not arrays_close(actual.wealth, wealth, atol=3e-13):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(actual.costs, costs, atol=3e-13):
+        pytest.fail("Numerical results differ.")
     left = book.rollout(returns[:4], decisions[:4], initial_weights=initial)
     right = book.rollout(returns[4:], decisions[4:], state=left.state)
-    np.testing.assert_array_equal(actual.wealth, np.r_[left.wealth, right.wealth])
+    if not arrays_equal(actual.wealth, np.r_[left.wealth, right.wealth]):
+        pytest.fail("Numerical results differ.")
     changed = decisions.copy()
     changed[-1] = [0.1, 0.1, 0.1]
-    np.testing.assert_array_equal(
+    if not arrays_equal(
         book.rollout(returns, changed, initial_weights=initial).wealth, actual.wealth
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_self_financing_native_gradients_and_masked_chunk_boundaries(native_x64):
@@ -308,39 +349,51 @@ def test_self_financing_native_gradients_and_masked_chunk_boundaries(native_x64)
     def function(weights):
         return jnp.sum(book.rollout(jnp.asarray(r), weights, mask=mask).wealth)
 
-    np.testing.assert_allclose(gradient, jax.jit(jax.grad(function))(jnp.asarray(w)), atol=2e-11)
+    if not arrays_close(gradient, jax.jit(jax.grad(function))(jnp.asarray(w)), atol=2e-11):
+        pytest.fail("Numerical results differ.")
     left = book.rollout(torch.tensor(r[:, :3]), tw[:, :3], mask=mask[:, :3])
     right = book.rollout(torch.tensor(r[:, 3:]), tw[:, 3:], state=left.state, mask=mask[:, 3:])
     full = torch.cat((left.wealth, right.wealth), dim=-1)
-    np.testing.assert_allclose(full.detach(), result.wealth.detach(), atol=1e-14)
+    if not arrays_close(full.detach(), result.wealth.detach(), atol=1e-14):
+        pytest.fail("Numerical results differ.")
     chunk_gradient = torch.autograd.grad(full.sum(), tw)[0]
-    np.testing.assert_allclose(chunk_gradient, gradient, atol=2e-13)
+    if not arrays_close(chunk_gradient, gradient, atol=2e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_bankruptcy_is_absorbing_and_trading_masks_do_not_advance_lag():
     book = f.SelfFinancingPlan(fees=0)
     r = np.array([[0.0], [-1.0], [2.0], [3.0]])
     result = book.rollout(r, np.ones_like(r))
-    np.testing.assert_array_equal(result.wealth, [1, 0, 0, 0])
-    np.testing.assert_array_equal(result.returns, [0, -1, 0, 0])
-    np.testing.assert_array_equal(result.turnover, [0, 1, 0, 0])
+    if not arrays_equal(result.wealth, [1, 0, 0, 0]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(result.returns, [0, -1, 0, 0]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(result.turnover, [0, 1, 0, 0]):
+        pytest.fail("Numerical results differ.")
     r = np.array([[np.nan], [0.1], [0.2]])
     w = np.array([[np.nan], [1.0], [1.0]])
     result = book.rollout(r, w, mask=np.array([False, True, True]))
-    np.testing.assert_allclose(result.wealth, [1, 1, 1.2], atol=1e-14)
+    if not arrays_close(result.wealth, [1, 1, 1.2], atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_purging_uses_label_endpoints_and_never_future_training():
     times = np.arange(24)
     ends = times + 3
     folds = list(f.PurgedWalkForward(8, 4, gap=1, expanding=False).split(times, ends))
-    assert len(folds) == 3
+    if len(folds) != 3:
+        pytest.fail("Unexpected result.")
     for fold in folds:
-        assert len(fold.train) == 6 and len(fold.purged) == 2
-        assert np.all(ends[fold.train] < times[fold.test[0]])
-        assert fold.train[-1] < fold.test[0] and not set(fold.train) & set(fold.test)
+        if not (len(fold.train) == 6 and len(fold.purged) == 2):
+            pytest.fail("Unexpected result.")
+        if not (np.all(ends[fold.train] < times[fold.test[0]])):
+            pytest.fail("Unexpected result.")
+        if not (fold.train[-1] < fold.test[0] and not set(fold.train) & set(fold.test)):
+            pytest.fail("Unexpected result.")
     date = np.datetime64("2020-01-01") + times.astype("timedelta64[D]")
-    assert len(list(f.PurgedWalkForward(8, 4).split(date, date + np.timedelta64(3, "D")))) == 4
+    if len(list(f.PurgedWalkForward(8, 4).split(date, date + np.timedelta64(3, "D")))) != 4:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("cd", ["none", "local", "full"])
@@ -356,25 +409,30 @@ def test_quantum_cardinality_and_financial_hamiltonian_against_full_basis(cd):
     plan = problem.qaoa(depth=2, counterdiabatic=cd)
     theta = rng.normal(size=len(plan.to_spec().weight_parameters))
     state = q.statevector(plan.bound(theta))
-    assert (
+    if not (
         sum(abs(amplitude) ** 2 for i, amplitude in enumerate(state) if i.bit_count() != 2) < 1e-24
-    )
+    ):
+        pytest.fail("Unexpected result.")
     expected = 0
     for integer in range(16):
         bits = np.array([int(q) for q in format(integer, "04b")])
         w = bits / 2
         economic = 0.5 * w @ covariance @ w - mean @ w + 0.5 * 0.001 * (w @ w)
         economic += 0.5 * 0.01 * np.sum((w - previous) ** 2) + 0.002 * sum(abs(w - previous))
-        assert problem.cost(bits, require_feasible=False) == pytest.approx(economic, abs=1e-14)
+        if problem.cost(bits, require_feasible=False) != pytest.approx(economic, abs=1e-14):
+            pytest.fail("Unexpected result.")
         diagonal_energy = sum(
             ob.coefficient * (-1) ** sum(bits[j] for j, axis in enumerate(ob.paulis) if axis == "Z")
             for ob in plan.to_spec().observables[0].terms
         )
-        assert diagonal_energy == pytest.approx(economic, abs=1e-14)
+        if diagonal_energy != pytest.approx(economic, abs=1e-14):
+            pytest.fail("Unexpected result.")
         expected += abs(state[integer]) ** 2 * economic
-    assert plan.expectation(theta) == pytest.approx(expected, abs=2e-14)
+    if plan.expectation(theta) != pytest.approx(expected, abs=2e-14):
+        pytest.fail("Unexpected result.")
     sampled = plan.sample(theta, shots=256, backend="numpy", seed=3)
-    assert sampled.invalid_shots == 0 and sampled.feasible_shots == 256
+    if not (sampled.invalid_shots == 0 and sampled.feasible_shots == 256):
+        pytest.fail("Unexpected result.")
 
 
 def test_conditional_quantum_blocks_keep_global_cross_cost_and_cardinality():
@@ -389,14 +447,18 @@ def test_conditional_quantum_blocks_keep_global_cross_cost_and_cardinality():
         bits = np.zeros(4, int)
         bits[list(chosen)] = 1
         global_bits = problem.merge(indices, bits, fixed)
-        assert child.cost(bits) == pytest.approx(problem.cost(global_bits), abs=3e-14)
+        if child.cost(bits) != pytest.approx(problem.cost(global_bits), abs=3e-14):
+            pytest.fail("Unexpected result.")
     optimum = problem.exact()
     greedy = problem.refine(fixed)
-    assert optimum.cost <= greedy.cost + 1e-14 <= problem.cost(fixed) + 1e-14
+    if not (optimum.cost <= greedy.cost + 1e-14 <= problem.cost(fixed) + 1e-14):
+        pytest.fail("Unexpected result.")
     all_free = problem.condition(range(7), fixed)
-    assert all_free.offset == problem.offset
+    if all_free.offset != problem.offset:
+        pytest.fail("Unexpected result.")
     sampled = problem.qaoa().decode_counts({"1110000": 4, "1111000": 3})
-    assert sampled.feasible_shots == 4 and sampled.invalid_shots == 3
+    if not (sampled.feasible_shots == 4 and sampled.invalid_shots == 3):
+        pytest.fail("Unexpected result.")
 
 
 def test_quantum_portfolio_native_autodiff_and_existing_layer_transform(native_x64):
@@ -411,13 +473,15 @@ def test_quantum_portfolio_native_autodiff_and_existing_layer_transform(native_x
     value = plan.expectation(tw)
     grad = torch.autograd.grad(value, tw)[0]
     jgrad = jax.jit(jax.grad(lambda w: plan.expectation(w)))(jnp.asarray(theta))
-    np.testing.assert_allclose(grad, jgrad, atol=2e-11)
+    if not arrays_close(grad, jgrad, atol=2e-11):
+        pytest.fail("Numerical results differ.")
     layer = q.torch.QuantumLayer.from_spec(plan.to_spec(), backend="torch", dtype=torch.float64)
-    np.testing.assert_allclose(
+    if not arrays_close(
         layer.functional(tw, torch.empty(0, dtype=torch.float64)).detach(),
         [float(value.detach())],
         atol=2e-13,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     initial = float(value.detach())
     optimizer = torch.optim.Adam([tw], lr=0.08)
     achieved = initial
@@ -427,7 +491,8 @@ def test_quantum_portfolio_native_autodiff_and_existing_layer_transform(native_x
         achieved = min(achieved, float(loss.detach()))
         loss.backward()
         optimizer.step()
-    assert achieved < initial - 1e-7
+    if not (achieved < initial - 1e-7):
+        pytest.fail("Unexpected result.")
 
 
 def test_full_counterdiabatic_generator_matches_independent_dense_commutator():
@@ -438,7 +503,8 @@ def test_full_counterdiabatic_generator_matches_independent_dense_commutator():
     matrix = (matrix + matrix.T) * 0.01
     problem = f.CardinalityProblem(matrix, rng.normal(size=4) * 0.01, 2)
     plan = problem.qaoa(depth=1, counterdiabatic="full", initial_mixing=0)
-    assert any(k is not None for _, _, k, _ in plan._cd_pairs)
+    if not (any(k is not None for _, _, k, _ in plan._cd_pairs)):
+        pytest.fail("Unexpected result.")
     identity = np.eye(2)
     paulis = {"X": np.array([[0, 1], [1, 0]]), "Y": np.array([[0, -1j], [1j, 0]])}
 
@@ -468,7 +534,8 @@ def test_full_counterdiabatic_generator_matches_independent_dense_commutator():
     epsilon = 1e-6
     direction = np.eye(len(zero))[index] * epsilon
     derivative = (unitary(zero + direction) - unitary(zero - direction)) / (2 * epsilon)
-    np.testing.assert_allclose(derivative @ unitary(zero).conj().T, -1j * expected, atol=2e-9)
+    if not arrays_close(derivative @ unitary(zero).conj().T, -1j * expected, atol=2e-9):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -513,8 +580,10 @@ def test_forecast_decision_loss_differentiates_funded_realized_returns(backend):
     perturbed = (
         float(loss(values + direction * 0.002)) - float(loss(values - direction * 0.002))
     ) / 0.004
-    assert abs(perturbed) > 0.02
-    np.testing.assert_allclose(np.sum(gradient * np.asarray(direction)), perturbed, rtol=2e-3)
+    if not (abs(perturbed) > 0.02):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(np.sum(gradient * np.asarray(direction)), perturbed, rtol=2e-3):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("model", ["recurrent", "state-attention", "tensor"])
@@ -535,7 +604,8 @@ def test_market_forecasts_use_shared_quantum_tensor_program_and_native_gradients
         for n, v in tm.values.items():
             v.copy_(torch.tensor(p[n]))
     output = plan.decode(tm(torch.tensor(x)))
-    assert torch.all(output.quantiles[..., 1:] >= output.quantiles[..., :-1])
+    if not (torch.all(output.quantiles[..., 1:] >= output.quantiles[..., :-1])):
+        pytest.fail("Unexpected result.")
     loss = plan.loss(tm(torch.tensor(x)), torch.tensor(target)).sum()
     loss.backward()
     jp = jax.tree_util.tree_map(jnp.asarray, p)
@@ -546,11 +616,15 @@ def test_market_forecasts_use_shared_quantum_tensor_program_and_native_gradients
             lambda weights: jnp.sum(plan.loss(jm(weights, jnp.asarray(x)), jnp.asarray(target)))
         )
     )(jp)
-    np.testing.assert_allclose(output.quantiles.detach(), jy.quantiles, atol=1e-11)
+    if not arrays_close(output.quantiles.detach(), jy.quantiles, atol=1e-11):
+        pytest.fail("Numerical results differ.")
     for n, v in tm.values.items():
-        assert v.grad is not None
-        np.testing.assert_allclose(v.grad, jg[n], atol=1e-10)
-    assert any(projection is not None for projection in architecture.projections.values())
+        if v.grad is None:
+            pytest.fail("Unexpected result.")
+        if not arrays_close(v.grad, jg[n], atol=1e-10):
+            pytest.fail("Numerical results differ.")
+    if not (any(projection is not None for projection in architecture.projections.values())):
+        pytest.fail("Unexpected result.")
 
 
 def test_born_joint_scenarios_factor_decisions_and_training_connect_end_to_end(
@@ -584,8 +658,10 @@ def test_born_joint_scenarios_factor_decisions_and_training_connect_end_to_end(
     trainer = model.trainer(lr=0.003, microbatch_size=2)
     for _ in range(6):
         metrics = trainer.step((x, target), loss)
-        assert not metrics["skipped"]
-    assert float(loss(model, (x, target)).detach()) < first
+        if metrics["skipped"]:
+            pytest.fail("Unexpected result.")
+    if not (float(loss(model, (x, target)).detach()) < first):
+        pytest.fail("Unexpected result.")
     path = tmp_path / "financial.pt"
     trainer.save(path)
     restored = architecture.build("torch", backend="torch", dtype=torch.float64, device="cpu")
@@ -594,7 +670,8 @@ def test_born_joint_scenarios_factor_decisions_and_training_connect_end_to_end(
     trainer.step((x, target), loss)
     other.step((x, target), loss)
     for name in model.values:
-        assert torch.equal(model.values[name], restored.values[name])
+        if not (torch.equal(model.values[name], restored.values[name])):
+            pytest.fail("Unexpected result.")
 
     def jf(p):
         risk = scenarios.risk(p)
@@ -611,9 +688,10 @@ def test_born_joint_scenarios_factor_decisions_and_training_connect_end_to_end(
         scenarios.energy_score(tp, torch.tensor(atoms[1]))
         - 0.02 * (weights * torch.tensor(atoms[1])).sum()
     )
-    np.testing.assert_allclose(
+    if not arrays_close(
         torch.autograd.grad(value, tp)[0], jax.jit(jax.grad(jf))(jnp.asarray(prob)), atol=1e-10
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_path_scenarios_and_proper_score_reference():
@@ -628,12 +706,17 @@ def test_path_scenarios_and_proper_score_reference():
     reference = (
         p @ np.linalg.norm((paths - target).reshape((4, -1)), axis=-1) - 0.5 * p @ distance @ p
     )
-    assert plan.energy_score(p, target) == pytest.approx(reference, abs=1e-14)
-    np.testing.assert_allclose(plan.returns(), np.prod(1 + paths, axis=1) - 1)
-    np.testing.assert_array_equal(plan.returns(step=1), paths[:, 1])
-    assert plan.expected_payoff(p, np.array([1, 2, 3, 4]), discount=0.98) == pytest.approx(
-        0.98 * p @ np.array([1, 2, 3, 4])
-    )
+    if plan.energy_score(p, target) != pytest.approx(reference, abs=1e-14):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(plan.returns(), np.prod(1 + paths, axis=1) - 1):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(plan.returns(step=1), paths[:, 1]):
+        pytest.fail("Numerical results differ.")
+    if not (
+        plan.expected_payoff(p, np.array([1, 2, 3, 4]), discount=0.98)
+        == pytest.approx(0.98 * p @ np.array([1, 2, 3, 4]))
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_close_atoms_rare_masses_and_single_asset_score_budget():
@@ -642,16 +725,18 @@ def test_close_atoms_rare_masses_and_single_asset_score_budget():
         p = np.array([0.1, 0.2, 0.4, 0.3])
         distance = np.linalg.norm(points[:, None] - points, axis=-1)
         expected = p @ distance[:, 1] - 0.5 * p @ distance @ p
-        np.testing.assert_allclose(
-            f.ScenarioPlan(points).energy_score(p, points[1]), expected, atol=0
-        )
+        if not arrays_close(f.ScenarioPlan(points).energy_score(p, points[1]), expected, atol=0):
+            pytest.fail("Numerical results differ.")
     plan = f.ScenarioPlan([[1], [0]])
-    np.testing.assert_allclose(plan.energy_score([1e-20, 1.0], [0]), 1e-40, atol=0)
+    if not arrays_close(plan.energy_score([1e-20, 1.0], [0]), 1e-40, atol=0):
+        pytest.fail("Numerical results differ.")
     n = 4096
     plan = f.ScenarioPlan((np.arange(n) / n)[:, None], max_memory_mb=2)
-    assert plan.energy_score(np.ones(n), [0.5]) == pytest.approx((1 + 2 / n**2) / 12, abs=1e-14)
+    if plan.energy_score(np.ones(n), [0.5]) != pytest.approx((1 + 2 / n**2) / 12, abs=1e-14):
+        pytest.fail("Unexpected result.")
     paths = np.array([[[1e-18], [2e-18]], [[-1.0], [1e300]]])
-    np.testing.assert_allclose(f.ScenarioPlan(paths).returns()[:, 0], [3e-18, -1.0], atol=0)
+    if not arrays_close(f.ScenarioPlan(paths).returns()[:, 0], [3e-18, -1.0], atol=0):
+        pytest.fail("Numerical results differ.")
 
 
 def test_scalar_energy_score_batched_gradients_at_duplicate_atoms(native_x64):
@@ -670,8 +755,10 @@ def test_scalar_energy_score_batched_gradients_at_duplicate_atoms(native_x64):
         jnp.asarray(p), jnp.asarray(y)
     )
     for grad, target in (tg, jg):
-        np.testing.assert_allclose(grad, expected, atol=2e-14)
-        np.testing.assert_allclose(target, target_gradient, atol=2e-14)
+        if not arrays_close(grad, expected, atol=2e-14):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(target, target_gradient, atol=2e-14):
+            pytest.fail("Numerical results differ.")
 
 
 def test_financial_domain_failures_and_budget_admission():
@@ -705,10 +792,12 @@ def test_masked_financial_targets_and_traced_domain_failures(native_x64):
     target = torch.tensor([[0.01, float("nan")]], dtype=torch.float64)
     loss = plan.loss(raw, target, mask=torch.tensor([[True, False]])).sum()
     loss.backward()
-    assert torch.isfinite(raw.grad).all()
+    if not (torch.isfinite(raw.grad).all()):
+        pytest.fail("Unexpected result.")
     risk = f.factor_risk(np.eye(3) * 0.01)
     invalid = jax.jit(lambda mu: f.AllocationPlan().solve(mu, risk, caps=0.2).weights)(jnp.zeros(3))
-    assert np.isnan(invalid).all()
+    if not (np.isnan(invalid).all()):
+        pytest.fail("Unexpected result.")
 
 
 def test_cuda_financial_solver_value_and_gradient_match_cpu():
@@ -723,7 +812,10 @@ def test_cuda_financial_solver_value_and_gradient_match_cpu():
         mu = torch.tensor(mean, dtype=torch.float64, device=device, requires_grad=True)
         w = plan.solve(mu, risk, previous=np.ones(5) / 5, caps=0.5).weights
         gradient = torch.autograd.grad(w.square().sum(), mu)[0]
-        assert w.device.type == device
+        if w.device.type != device:
+            pytest.fail("Unexpected result.")
         outputs.append((w.detach().cpu().numpy(), gradient.cpu().numpy()))
-    np.testing.assert_allclose(outputs[0][0], outputs[1][0], atol=1e-11)
-    np.testing.assert_allclose(outputs[0][1], outputs[1][1], atol=1e-10)
+    if not arrays_close(outputs[0][0], outputs[1][0], atol=1e-11):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(outputs[0][1], outputs[1][1], atol=1e-10):
+        pytest.fail("Numerical results differ.")

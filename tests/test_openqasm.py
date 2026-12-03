@@ -3,6 +3,7 @@ import pytest
 
 from openqml import Circuit, ConversionError, Parameter, convert, diagnose, statevector
 from openqml.adapters.openqasm import from_openqasm, to_openqasm
+from tests._comparison import arrays_close
 
 
 def test_unmatched_bracket_reports_its_line_before_parsing_later_statements():
@@ -39,25 +40,31 @@ def test_qasm_roundtrip_all_gates(version):
         .barrier()
     )
     restored = from_openqasm(to_openqasm(circuit, version=version))
-    np.testing.assert_allclose(statevector(restored), statevector(circuit), atol=1e-12)
+    if not arrays_close(statevector(restored), statevector(circuit), atol=1e-12):
+        pytest.fail("Numerical results differ.")
     measured = from_openqasm(to_openqasm(circuit.measure(2, 1), version=version))
-    assert measured.operations[-1] == circuit.measure(2, 1).operations[-1]
+    if measured.operations[-1] != circuit.measure(2, 1).operations[-1]:
+        pytest.fail("Unexpected result.")
 
 
 def test_symbolic_qasm3_and_diagnostics():
     t = Parameter("theta")
     circuit = Circuit(2).ry(t * 2 + 0.4, 1).with_global_phase(t / 3)
     restored = from_openqasm(to_openqasm(circuit))
-    assert restored == circuit
+    if restored != circuit:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError) as exc:
         to_openqasm(circuit, version=2)
-    assert {d.code for d in exc.value.diagnostics} == {
-        "UNBOUND_PARAMETER",
-        "GLOBAL_PHASE_UNSUPPORTED",
-    }
-    assert (
-        diagnose(Circuit(1).ry(Parameter("input"), 0), "openqasm3")[0].code == "RESERVED_IDENTIFIER"
-    )
+    if not (
+        {d.code for d in exc.value.diagnostics}
+        == {
+            "UNBOUND_PARAMETER",
+            "GLOBAL_PHASE_UNSUPPORTED",
+        }
+    ):
+        pytest.fail("Unexpected result.")
+    if diagnose(Circuit(1).ry(Parameter("input"), 0), "openqasm3")[0].code != "RESERVED_IDENTIFIER":
+        pytest.fail("Unexpected result.")
 
 
 def test_multiple_registers_and_broadcast():
@@ -66,9 +73,12 @@ def test_multiple_registers_and_broadcast():
         "creg c[2]; h a; cx a,b; measure b -> c;"
     )
     circuit = from_openqasm(text)
-    assert circuit.num_qubits == 4
-    assert [op.qubits for op in circuit.operations[2:4]] == [(0, 2), (1, 3)]
-    assert circuit.num_clbits == 2
+    if circuit.num_qubits != 4:
+        pytest.fail("Unexpected result.")
+    if [op.qubits for op in circuit.operations[2:4]] != [(0, 2), (1, 3)]:
+        pytest.fail("Unexpected result.")
+    if circuit.num_clbits != 2:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -93,7 +103,8 @@ def test_unsupported_or_malicious_qasm_is_rejected(body):
 
 
 def test_parser_limits_and_format_contract():
-    assert from_openqasm("OPENQASM 3.0; qubit[999999] q;").num_qubits == 999999
+    if from_openqasm("OPENQASM 3.0; qubit[999999] q;").num_qubits != 999999:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError):
         from_openqasm("OPENQASM 3.0; qubit[999999] q;", max_register_bits=100_000)
     with pytest.raises(ConversionError):
@@ -101,7 +112,8 @@ def test_parser_limits_and_format_contract():
     with pytest.raises(ConversionError):
         convert("OPENQASM 3.0; qubit q;", source="openqasm2", target="ir")
     result = convert(Circuit(2).h(0), source="ir", target="openqasm3")
-    assert from_openqasm(result.value) == result.circuit
+    if from_openqasm(result.value) != result.circuit:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -125,8 +137,10 @@ def test_unsigned_and_bit_declarations_have_disjoint_storage():
         "OPENQASM 3.0; qubit q; uint[2] index = 3; bit[1_0] data; bit output_bit; "
         "output_bit = measure q;"
     )
-    assert circuit.num_clbits == 13
-    assert [op.clbits for op in circuit.operations] == [(11,), (12,), (10,)]
+    if circuit.num_clbits != 13:
+        pytest.fail("Unexpected result.")
+    if [op.clbits for op in circuit.operations] != [(11,), (12,), (10,)]:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="REGISTER_LIMIT"):
         from_openqasm("OPENQASM 3.0; qubit q; bit[1_000_000] data;", max_register_bits=1_000_000)
     with pytest.raises(ConversionError, match="REGISTER_LIMIT"):
@@ -140,16 +154,20 @@ def test_capture_bind_and_run_openqasm_with_a_comment_header():
 
     source = "/* Model pulse */ OPENQASM 3; input float theta; qubit q; rx(theta) q;"
     program = QuantumProgram.capture(source)
-    assert program.framework == "openqasm3"
-    assert program.to_ir() == as_circuit(source)
-    assert program.bind({"theta": 0}).run(shots=5, seed=0).counts == {"0": 5}
+    if program.framework != "openqasm3":
+        pytest.fail("Unexpected result.")
+    if program.to_ir() != as_circuit(source):
+        pytest.fail("Unexpected result.")
+    if program.bind({"theta": 0}).run(shots=5, seed=0).counts != {"0": 5}:
+        pytest.fail("Unexpected result.")
 
 
 def test_unused_input_is_diagnosed_and_phase_whitespace_parses():
     with pytest.raises(ConversionError, match="UNUSED_INPUT_DECLARATION"):
         from_openqasm("OPENQASM 3.0; input float theta; qubit q;")
     circuit = from_openqasm("OPENQASM 3.0; qubit q; gphase (pi/3);")
-    np.testing.assert_allclose(statevector(circuit), [np.exp(1j * np.pi / 3), 0])
+    if not arrays_close(statevector(circuit), [np.exp(1j * np.pi / 3), 0]):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("name", ["x", "y", "p", "h", "phase", "id", "rx", "U", "u3", "CX"])
@@ -157,16 +175,17 @@ def test_qasm3_standard_library_input_collisions_have_explicit_aliases(name):
     from openqml import Parameter, convert, diagnose, statevector
 
     original = Circuit(1).ry(Parameter(name), 0)
-    assert "RESERVED_IDENTIFIER" in {d.code for d in diagnose(original, "openqasm3")}
+    if "RESERVED_IDENTIFIER" not in {d.code for d in diagnose(original, "openqasm3")}:
+        pytest.fail("Unexpected result.")
     result = convert(original, target="openqasm3")
     alias = result.parameter_map[name]
-    assert alias != name and f"input float[64] {name};" not in result.value
+    if not (alias != name and f"input float[64] {name};" not in result.value):
+        pytest.fail("Unexpected result.")
     restored = convert(
         result.value, source="openqasm3", target="ir", source_options={"parser": "builtin"}
     ).value
-    np.testing.assert_allclose(
-        statevector(restored, {alias: 0.7}), statevector(original, {name: 0.7})
-    )
+    if not arrays_close(statevector(restored, {alias: 0.7}), statevector(original, {name: 0.7})):
+        pytest.fail("Numerical results differ.")
 
 
 def test_qasm3_gate_name_aliases_parse_with_official_sdk_and_avoid_existing_names():
@@ -175,8 +194,10 @@ def test_qasm3_gate_name_aliases_parse_with_official_sdk_and_avoid_existing_name
 
     c = Circuit(1).ry(Parameter("x") + Parameter("parameter_1"), 0).rz(Parameter("p"), 0)
     result = convert(c, target="openqasm3")
-    assert not (set(result.parameter_map.values()) & set(c.parameters))
+    if set(result.parameter_map.values()) & set(c.parameters):
+        pytest.fail("Unexpected result.")
     restored = QuantumProgram.from_qasm(result.value).to_ir()
     values = {"x": 0.3, "parameter_1": 0.2, "p": 0.1}
     renamed = {result.parameter_map.get(name, name): v for name, v in values.items()}
-    np.testing.assert_allclose(statevector(restored, renamed), statevector(c, values), atol=1e-13)
+    if not arrays_close(statevector(restored, renamed), statevector(c, values), atol=1e-13):
+        pytest.fail("Numerical results differ.")

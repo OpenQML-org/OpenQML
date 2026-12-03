@@ -7,6 +7,7 @@ import openqml as q
 from openqml._contraction_program import ContractionKernel
 from openqml._tensor_contraction import TensorNetworkPlan
 from openqml.simulator import _TensorOps
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
@@ -30,11 +31,15 @@ def test_portfolio_reduces_arithmetic_and_preserves_independent_dense_values(see
     optimized = TensorNetworkPlan(c, obs, optimizer="portfolio")
     before = sum(g[6] for g in greedy._graphs)
     after = sum(g[6] for g in optimized._graphs)
-    assert after < before
+    if not (after < before):
+        pytest.fail("Unexpected result.")
     expected = q.expectations(c, obs, backend="numpy")
-    np.testing.assert_allclose(optimized.evaluate(), expected, atol=3e-14)
-    assert optimized.to_dict() == TensorNetworkPlan(c, obs, optimizer="portfolio").to_dict()
-    assert optimized.working_bytes <= optimized.max_memory_mb * 2**20
+    if not arrays_close(optimized.evaluate(), expected, atol=3e-14):
+        pytest.fail("Numerical results differ.")
+    if optimized.to_dict() != TensorNetworkPlan(c, obs, optimizer="portfolio").to_dict():
+        pytest.fail("Unexpected result.")
+    if not (optimized.working_bytes <= optimized.max_memory_mb * 2**20):
+        pytest.fail("Unexpected result.")
 
 
 def test_compiled_gemm_handles_noncontiguous_modes_and_broadcast_batches():
@@ -44,9 +49,11 @@ def test_compiled_gemm_handles_noncontiguous_modes_and_broadcast_batches():
     kernel = ContractionKernel.compile((3, 1, 4), (2, 4, 1), (1, 4))
     actual = kernel.apply(left, right, _TensorOps("numpy"))
     expected = np.einsum("...abc,...dcb->...ad", left, right)
-    np.testing.assert_allclose(actual, expected, atol=3e-14)
+    if not arrays_close(actual, expected, atol=3e-14):
+        pytest.fail("Numerical results differ.")
     scalar = ContractionKernel.compile((), (), ())
-    assert scalar.apply(np.asarray(2j), np.asarray(3j), _TensorOps("numpy")) == -6
+    if scalar.apply(np.asarray(2j), np.asarray(3j), _TensorOps("numpy")) != -6:
+        pytest.fail("Unexpected result.")
 
 
 def shared_circuit():
@@ -64,10 +71,14 @@ def test_demand_reuse_skips_subtrees_and_never_keeps_previous_bindings():
         bindings = {"a": np.array([angle, angle + 0.1]), "b": 0.3}
         expected, first = baseline.evaluate(bindings, return_report=True)
         actual, report = reused.evaluate(bindings, return_report=True)
-        np.testing.assert_allclose(actual, expected, atol=2e-14)
-        assert report["subtree_cache_hits"] > 0
-        assert report["contractions_executed"] < first["contractions_executed"]
-        assert 0 < report["cache_peak_bytes"] <= report["cache_budget_bytes"]
+        if not arrays_close(actual, expected, atol=2e-14):
+            pytest.fail("Numerical results differ.")
+        if not (report["subtree_cache_hits"] > 0):
+            pytest.fail("Unexpected result.")
+        if not (report["contractions_executed"] < first["contractions_executed"]):
+            pytest.fail("Unexpected result.")
+        if not (0 < report["cache_peak_bytes"] <= report["cache_budget_bytes"]):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("reuse", [False, True])
@@ -85,11 +96,15 @@ def test_portfolio_slicing_preserves_every_assignment_under_memory_pressure(reus
         max_slices=256,
         max_flops=10**11,
     )
-    assert any(len(g[4]) for g in sliced._graphs)
+    if not (any(len(g[4]) for g in sliced._graphs)):
+        pytest.fail("Unexpected result.")
     actual, report = sliced.evaluate(return_report=True)
-    np.testing.assert_allclose(actual, q.expectations(c, obs, backend="numpy"), atol=2e-13)
-    assert report["slices_evaluated"] == sum(1 << len(g[4]) for g in sliced._graphs)
-    assert sliced.working_bytes <= budget * 2**20
+    if not arrays_close(actual, q.expectations(c, obs, backend="numpy"), atol=2e-13):
+        pytest.fail("Numerical results differ.")
+    if report["slices_evaluated"] != sum(1 << len(g[4]) for g in sliced._graphs):
+        pytest.fail("Unexpected result.")
+    if not (sliced.working_bytes <= budget * 2**20):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("rematerialize", [False, True])
@@ -108,8 +123,10 @@ def test_torch_reused_subtree_gradients_hessians_and_report_snapshot(remateriali
     def evaluate(v):
         return plan.evaluate({"a": v[0], "b": v[1]}, backend="torch", like=v)
 
-    assert torch.autograd.gradcheck(evaluate, (values,))
-    assert torch.autograd.gradgradcheck(evaluate, (values,))
+    if not (torch.autograd.gradcheck(evaluate, (values,))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(evaluate, (values,))):
+        pytest.fail("Unexpected result.")
     actual, report = plan.evaluate(
         {"a": values[0], "b": values[1]},
         backend="torch",
@@ -123,13 +140,12 @@ def test_torch_reused_subtree_gradients_hessians_and_report_snapshot(remateriali
         backend="torch",
         like=values,
     )
-    torch.testing.assert_close(
-        gradient,
-        torch.autograd.grad(reference.square().sum(), values)[0],
-        atol=1e-13,
-        rtol=1e-12,
-    )
-    assert snapshot == report
+    if not tensors_close(
+        gradient, torch.autograd.grad(reference.square().sum(), values)[0], atol=1e-13, rtol=1e-12
+    ):
+        pytest.fail("Numerical results differ.")
+    if snapshot != report:
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_reuse_jit_vmap_hessian_and_rematerialization():
@@ -152,12 +168,13 @@ def test_jax_reuse_jit_vmap_hessian_and_rematerialization():
     def reference(v):
         return evaluate(v, dense)
 
-    np.testing.assert_allclose(jax.jit(scalar)(value), reference(value), atol=2e-6)
-    np.testing.assert_allclose(jax.hessian(scalar)(value), jax.hessian(reference)(value), atol=5e-6)
+    if not arrays_close(jax.jit(scalar)(value), reference(value), atol=2e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(jax.hessian(scalar)(value), jax.hessian(reference)(value), atol=5e-6):
+        pytest.fail("Numerical results differ.")
     batch = jnp.stack((value, value + 0.1))
-    np.testing.assert_allclose(
-        jax.jit(jax.vmap(scalar))(batch), jax.vmap(reference)(batch), atol=2e-6
-    )
+    if not arrays_close(jax.jit(jax.vmap(scalar))(batch), jax.vmap(reference)(batch), atol=2e-6):
+        pytest.fail("Numerical results differ.")
 
 
 def test_cache_eviction_changes_work_only(monkeypatch):
@@ -169,8 +186,10 @@ def test_cache_eviction_changes_work_only(monkeypatch):
     plan = TensorNetworkPlan(c, obs, optimizer="portfolio", reuse_intermediates=True)
     binding = {"a": 0.5, "b": -0.4}
     actual, report = plan.evaluate(binding, return_report=True)
-    np.testing.assert_allclose(actual, q.expectations(c, obs, binding, backend="numpy"), atol=2e-14)
-    assert report["cache_peak_bytes"] <= 400
+    if not arrays_close(actual, q.expectations(c, obs, binding, backend="numpy"), atol=2e-14):
+        pytest.fail("Numerical results differ.")
+    if not (report["cache_peak_bytes"] <= 400):
+        pytest.fail("Unexpected result.")
 
 
 def test_portfolio_and_reporting_controls_are_admitted():
@@ -179,8 +198,10 @@ def test_portfolio_and_reporting_controls_are_admitted():
         TensorNetworkPlan(c, obs, optimizer="portfolio", max_work=20)
     plan = TensorNetworkPlan(q.Circuit(1), (q.PauliString("I"),), optimizer="portfolio")
     result, report = plan.evaluate(return_report=True)
-    np.testing.assert_array_equal(result, [1])
-    assert report["contractions_executed"] == 0
+    if not arrays_equal(result, [1]):
+        pytest.fail("Numerical results differ.")
+    if report["contractions_executed"] != 0:
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ValidationError, match="return_report"):
         plan.evaluate(return_report=1)
 
@@ -211,8 +232,10 @@ def test_depth_first_peak_matches_all_child_orders_and_slicing_uses_live_schedul
         return _profile(labels, _emit(labels, tree, root, _step))[0]
 
     expected = min(peak(mask) for mask in range(1 << len(children)))
-    assert _profile(labels, best)[0] == expected < _profile(labels, original)[0]
-    assert _profile(labels, best)[1] == _profile(labels, original)[1]
+    if not (_profile(labels, best)[0] == expected < _profile(labels, original)[0]):
+        pytest.fail("Unexpected result.")
+    if _profile(labels, best)[1] != _profile(labels, original)[1]:
+        pytest.fail("Unexpected result.")
 
     labels = (
         (1, 3, 4, 10),
@@ -234,4 +257,5 @@ def test_depth_first_peak_matches_all_child_orders_and_slicing_uses_live_schedul
         return _profile([strip(row) for row in labels], projected)[:2]
 
     chosen = slice_index(labels, steps, rows, 0, 16, lambda n: None)
-    assert cost(chosen) == min(cost(k) for row in labels for k in row)
+    if cost(chosen) != min(cost(k) for row in labels for k in row):
+        pytest.fail("Unexpected result.")

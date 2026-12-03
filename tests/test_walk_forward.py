@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_equal
 
 
 class TrackingModel(oq.Model):
@@ -41,17 +42,26 @@ def run(log, **options):
 def test_nested_purge_respects_label_boundaries_and_alignment():
     log = []
     result = run(log, validation_size=2, fit_options={"patience": 2})
-    assert len(result.folds) == len(log) == 3
+    if not (len(result.folds) == len(log) == 3):
+        pytest.fail("Unexpected result.")
     for i, ((train, _, options), fold) in enumerate(zip(log, result.folds, strict=True)):
         validation = options["validation_data"][0]
-        assert np.all(train[:, 0] + 2 < validation[0, 0])
-        assert np.all(validation[:, 0] + 2 < fold.test_start)
-        assert fold.train_size == len(train) and fold.validation_size == 2
-        assert fold.purged_size == 4 and options["patience"] == 2
-        assert np.all(result.fold_id[fold.test_start : fold.test_stop] == i)
-        assert np.all(result.predictions[fold.test_start : fold.test_stop] == log[i][1].mean())
-    assert not result.mask[:8].any() and result.mask[8:].all()
-    assert np.isnan(result.predictions[:8]).all() and (result.fold_id[:8] == -1).all()
+        if not (np.all(train[:, 0] + 2 < validation[0, 0])):
+            pytest.fail("Unexpected result.")
+        if not (np.all(validation[:, 0] + 2 < fold.test_start)):
+            pytest.fail("Unexpected result.")
+        if not (fold.train_size == len(train) and fold.validation_size == 2):
+            pytest.fail("Unexpected result.")
+        if not (fold.purged_size == 4 and options["patience"] == 2):
+            pytest.fail("Unexpected result.")
+        if not (np.all(result.fold_id[fold.test_start : fold.test_stop] == i)):
+            pytest.fail("Unexpected result.")
+        if not (np.all(result.predictions[fold.test_start : fold.test_stop] == log[i][1].mean())):
+            pytest.fail("Unexpected result.")
+    if not (not result.mask[:8].any() and result.mask[8:].all()):
+        pytest.fail("Unexpected result.")
+    if not (np.isnan(result.predictions[:8]).all() and (result.fold_id[:8] == -1).all()):
+        pytest.fail("Unexpected result.")
 
 
 def test_future_target_changes_leave_earlier_predictions_unchanged():
@@ -59,7 +69,8 @@ def test_future_target_changes_leave_earlier_predictions_unchanged():
     y = np.arange(20) * 0.01
     y[16:] += 100
     changed = run([], targets=y)
-    np.testing.assert_array_equal(reference.predictions[:16], changed.predictions[:16])
+    if not arrays_equal(reference.predictions[:16], changed.predictions[:16]):
+        pytest.fail("Numerical results differ.")
 
 
 def test_nested_validation_applies_observation_gap_even_for_instant_labels():
@@ -72,8 +83,10 @@ def test_nested_validation_applies_observation_gap_even_for_instant_labels():
     )
     for (train, _, options), fold in zip(log, result.folds, strict=True):
         validation = options["validation_data"][0][:, 0]
-        assert train[-1, 0] + 2 < validation[0] and validation[-1] + 2 < fold.test_start
-        assert fold.purged_size == 2
+        if not (train[-1, 0] + 2 < validation[0] and validation[-1] + 2 < fold.test_start):
+            pytest.fail("Unexpected result.")
+        if fold.purged_size != 2:
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -122,9 +135,12 @@ def test_walk_forward_uses_native_hybrid_fit_validation_and_prediction(framework
         ),
         fit_options={"epochs": 2, "patience": 1, "min_delta": 1e6},
     )
-    assert result.predictions.shape == (20,)
-    assert np.isfinite(result.predictions[result.mask]).all()
-    assert all(f.best_epoch == 1 and np.isfinite(f.test_loss) for f in result.folds)
+    if result.predictions.shape != (20,):
+        pytest.fail("Unexpected result.")
+    if not (np.isfinite(result.predictions[result.mask]).all()):
+        pytest.fail("Unexpected result.")
+    if not (all(f.best_epoch == 1 and np.isfinite(f.test_loss) for f in result.folds)):
+        pytest.fail("Unexpected result.")
     if framework != "torch":
         import jax
 

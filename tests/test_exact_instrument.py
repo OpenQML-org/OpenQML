@@ -11,6 +11,7 @@ import pytest
 import openqml as oq
 from openqml._exact_instrument import _Algebra, _components, _kernel, _matrix
 from openqml.simulator import _gate_matrix, _TensorOps
+from tests._comparison import arrays_close
 
 
 def scalar_value(poly, bindings):
@@ -53,7 +54,8 @@ def test_every_exact_gate_rule_against_all_independent_numeric_columns(name):
         for r, value in column:
             actual[r, c] = scalar_value(value, bindings)
     expected = _gate_matrix(name, [p.evaluate(bindings) for p in op.params], _TensorOps())
-    np.testing.assert_allclose(actual, expected, atol=2e-15, rtol=0)
+    if not arrays_close(actual, expected, atol=2e-15, rtol=0):
+        pytest.fail("Numerical results differ.")
 
 
 def numeric_kernel(circuit, bindings):
@@ -115,7 +117,8 @@ def test_random_hybrid_kernels_against_all_matrix_units_including_coherences(see
     }
     expected = numeric_kernel(circuit, bindings)
     for key in actual.keys() | expected.keys():
-        assert actual.get(key, 0) == pytest.approx(expected.get(key, 0), abs=1e-12)
+        if actual.get(key, 0) != pytest.approx(expected.get(key, 0), abs=1e-12):
+            pytest.fail("Unexpected result.")
 
 
 def test_reset_equals_measurement_feedback_even_when_histories_are_overwritten():
@@ -123,26 +126,34 @@ def test_reset_equals_measurement_feedback_even_when_histories_are_overwritten()
     left = oq.Circuit(1).reset(0).measure(0, 0)
     right = oq.Circuit(1).measure(0, 0).if_else(condition, oq.Circuit(1).x(0)).measure(0, 0)
     proof = oq.prove_equivalence(left, right)
-    assert proof.proven and proof.method == "factored_density_kernel"
-    assert proof.check(left, right)
-    assert not proof.check(left, right.x(0))
+    if not (proof.proven and proof.method == "factored_density_kernel"):
+        pytest.fail("Unexpected result.")
+    if not (proof.check(left, right)):
+        pytest.fail("Unexpected result.")
+    if proof.check(left, right.x(0)):
+        pytest.fail("Unexpected result.")
 
 
 def test_unobserved_internal_histories_merge_but_final_classical_records_do_not():
     left = oq.Circuit(1).reset(0).measure(0, 0)
     right = oq.Circuit(1).measure(0, 0).reset(0)
-    assert not oq.prove_equivalence(left, right).proven
+    if oq.prove_equivalence(left, right).proven:
+        pytest.fail("Unexpected result.")
     # |0> input alone would also fail to distinguish identity from dephasing.
-    assert not oq.prove_equivalence(oq.Circuit(1), oq.Circuit(1).phase_flip(0.5, 0)).proven
-    assert not oq.prove_equivalence(oq.Circuit(1), oq.Circuit(1).reset(0)).proven
+    if oq.prove_equivalence(oq.Circuit(1), oq.Circuit(1).phase_flip(0.5, 0)).proven:
+        pytest.fail("Unexpected result.")
+    if oq.prove_equivalence(oq.Circuit(1), oq.Circuit(1).reset(0)).proven:
+        pytest.fail("Unexpected result.")
 
 
 def test_exact_instrument_compares_final_classical_stores():
     body = oq.Circuit(1).h(0).measure(0, 0)
     circuit = body.classical_set(0, 1)
     same = body.classical_set(0, 0).classical_set(0, 1)
-    assert oq.prove_equivalence(circuit, same).proven
-    assert not oq.prove_equivalence(circuit, body.classical_set(0, 0)).proven
+    if not (oq.prove_equivalence(circuit, same).proven):
+        pytest.fail("Unexpected result.")
+    if oq.prove_equivalence(circuit, body.classical_set(0, 0)).proven:
+        pytest.fail("Unexpected result.")
 
 
 def test_symbolic_feedback_decomposition_and_conditional_global_phase():
@@ -152,30 +163,41 @@ def test_symbolic_feedback_decomposition_and_conditional_global_phase():
     left = prefix.if_else(condition, oq.Circuit(2).rx(theta, 1))
     right = prefix.if_else(condition, oq.Circuit(2).h(1).rz(theta, 1).h(1).with_global_phase(theta))
     proof = oq.prove_equivalence(left, right)
-    assert proof.proven and proof.parameters == ("theta",)
-    assert proof.to_dict()["global_phase"] == "unobservable_for_quantum_instruments"
+    if not (proof.proven and proof.parameters == ("theta",)):
+        pytest.fail("Unexpected result.")
+    if proof.to_dict()["global_phase"] != "unobservable_for_quantum_instruments":
+        pytest.fail("Unexpected result.")
     wrong = prefix.if_else(condition, oq.Circuit(2).rx(-theta, 1))
-    assert not oq.prove_equivalence(left, wrong).proven
+    if oq.prove_equivalence(left, wrong).proven:
+        pytest.fail("Unexpected result.")
 
 
 def test_symbolic_stochastic_channel_composition_and_channel_extremes():
     p, q = oq.Parameter("p"), oq.Parameter("q")
     left = oq.Circuit(1).bit_flip(p, 0).bit_flip(q, 0)
     right = oq.Circuit(1).bit_flip(p + q - 2 * p * q, 0)
-    assert oq.prove_equivalence(left, right).proven
-    assert oq.prove_equivalence(
-        oq.Circuit(1).amplitude_damping(1, 0), oq.Circuit(1).reset(0)
-    ).proven
-    assert oq.prove_equivalence(
-        oq.Circuit(1).phase_damping(1, 0), oq.Circuit(1).phase_flip(0.5, 0)
-    ).proven
-    assert oq.prove_equivalence(oq.Circuit(1).amplitude_damping(0, 0), oq.Circuit(1)).proven
+    if not (oq.prove_equivalence(left, right).proven):
+        pytest.fail("Unexpected result.")
+    if not (
+        oq.prove_equivalence(oq.Circuit(1).amplitude_damping(1, 0), oq.Circuit(1).reset(0)).proven
+    ):
+        pytest.fail("Unexpected result.")
+    if not (
+        oq.prove_equivalence(
+            oq.Circuit(1).phase_damping(1, 0), oq.Circuit(1).phase_flip(0.5, 0)
+        ).proven
+    ):
+        pytest.fail("Unexpected result.")
+    if not (oq.prove_equivalence(oq.Circuit(1).amplitude_damping(0, 0), oq.Circuit(1)).proven):
+        pytest.fail("Unexpected result.")
 
 
 def test_exact_kraus_representation_and_wire_order():
     kraus = (((1, 0), (0, 0)), ((0, 1), (0, 0)))
-    assert oq.prove_equivalence(oq.Circuit(2).channel(kraus, 1), oq.Circuit(2).reset(1)).proven
-    assert not oq.prove_equivalence(oq.Circuit(2).channel(kraus, 1), oq.Circuit(2).reset(0)).proven
+    if not (oq.prove_equivalence(oq.Circuit(2).channel(kraus, 1), oq.Circuit(2).reset(1)).proven):
+        pytest.fail("Unexpected result.")
+    if oq.prove_equivalence(oq.Circuit(2).channel(kraus, 1), oq.Circuit(2).reset(0)).proven:
+        pytest.fail("Unexpected result.")
 
 
 def test_branch_is_selected_once_when_selected_body_writes_its_guard():
@@ -187,9 +209,11 @@ def test_branch_is_selected_once_when_selected_body_writes_its_guard():
     wrong = prefix.if_else(condition, oq.Circuit(2).reset(0).measure(0, 0)).if_else(
         condition, oq.Circuit(2).x(1)
     )
-    assert not oq.prove_equivalence(left, wrong).proven
+    if oq.prove_equivalence(left, wrong).proven:
+        pytest.fail("Unexpected result.")
     nested = body.if_else(oq.ClassicalCondition((0,), 0), oq.Circuit(2).h(1).h(1))
-    assert oq.prove_equivalence(left, prefix.if_else(condition, nested)).proven
+    if not (oq.prove_equivalence(left, prefix.if_else(condition, nested)).proven):
+        pytest.fail("Unexpected result.")
 
 
 def test_cross_program_classical_dependency_union_prevents_unsound_factorization():
@@ -197,7 +221,8 @@ def test_cross_program_classical_dependency_union_prevents_unsound_factorization
         oq.Circuit(2).h(0).measure(0, 0).if_else(oq.ClassicalCondition((0,), 1), oq.Circuit(2).x(1))
     )
     right = oq.Circuit(2).h(0).measure(0, 0).bit_flip(0.5, 1)
-    assert not oq.prove_equivalence(left, right).proven
+    if oq.prove_equivalence(left, right).proven:
+        pytest.fail("Unexpected result.")
 
 
 def test_thousand_idle_wires_and_independent_active_components_need_no_dense_state(monkeypatch):
@@ -211,7 +236,8 @@ def test_thousand_idle_wires_and_independent_active_components_need_no_dense_sta
         left.reset(q).x(q)
         right.x(q).reset(q).x(q)
     proof = oq.prove_equivalence(left.build(), right.build(), max_component_qubits=1)
-    assert proof.proven and proof.work < 100_000
+    if not (proof.proven and proof.work < 100_000):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -240,8 +266,10 @@ def test_compilation_certifies_equivalent_but_structurally_different_hybrid_expo
     oq.register_adapter(adapter)
     try:
         result = oq.compile_verified(source, target=adapter.name, max_component_qubits=1)
-        assert result.proof.proven and result.proof.method == "factored_density_kernel"
-        assert oq.plan_conversion(source, target=adapter.name).certify().proof.proven
+        if not (result.proof.proven and result.proof.method == "factored_density_kernel"):
+            pytest.fail("Unexpected result.")
+        if not (oq.plan_conversion(source, target=adapter.name).certify().proof.proven):
+            pytest.fail("Unexpected result.")
     finally:
         oq.unregister_adapter(adapter.name)
 
@@ -250,41 +278,52 @@ def test_binary_pi_approximation_is_not_promoted_to_exact_named_gate():
     left = oq.Circuit(1).h(0).t(0).reset(0).h(0)
     right = oq.Circuit(1).h(0).p(np.pi / 4, 0).reset(0).h(0)
     # Reset really erases this difference, which the kernel may prove.
-    assert oq.prove_equivalence(left, right).proven
+    if not (oq.prove_equivalence(left, right).proven):
+        pytest.fail("Unexpected result.")
     left = oq.Circuit(1).h(0).t(0).phase_flip(0.25, 0)
     right = oq.Circuit(1).h(0).p(np.pi / 4, 0).phase_flip(0.25, 0)
-    assert not oq.prove_equivalence(left, right).proven
+    if oq.prove_equivalence(left, right).proven:
+        pytest.fail("Unexpected result.")
 
 
 def test_coefficient_ring_is_exact_and_opaque_real_atoms_remain_conservative():
     alg = _Algebra(1000, 10000)
     value = alg.scale(alg.constant(), Fraction(1, 3))
-    assert scalar_value(alg.add(value, value, value), {}) == 1
+    if scalar_value(alg.add(value, value, value), {}) != 1:
+        pytest.fail("Unexpected result.")
     expression = oq.Parameter("p").sin()
     left = oq.Circuit(1).bit_flip(expression, 0).bit_flip(expression, 0)
     right = oq.Circuit(1).bit_flip(2 * expression - 2 * expression * expression, 0)
-    assert oq.prove_equivalence(left, right).proven
+    if not (oq.prove_equivalence(left, right).proven):
+        pytest.fail("Unexpected result.")
 
 
 def test_universal_gate_kernel_proves_nonword_identity_without_losing_global_phase():
     left = oq.Circuit(1).h(0).z(0).h(0)
     right = oq.Circuit(1).x(0)
     proof = oq.prove_equivalence(left, right)
-    assert proof.proven and proof.method == "factored_operator_kernel"
-    assert proof.to_dict()["global_phase"] == "compared"
-    assert not oq.prove_equivalence(left, right.with_global_phase(0.125)).proven
+    if not (proof.proven and proof.method == "factored_operator_kernel"):
+        pytest.fail("Unexpected result.")
+    if proof.to_dict()["global_phase"] != "compared":
+        pytest.fail("Unexpected result.")
+    if oq.prove_equivalence(left, right.with_global_phase(0.125)).proven:
+        pytest.fail("Unexpected result.")
     # XZ = -ZX: projective equality must never become strict equality.
     a, b = oq.Circuit(1).x(0).z(0), oq.Circuit(1).z(0).x(0)
-    assert not oq.prove_equivalence(a, b).proven
-    assert oq.prove_equivalence(a, b, phase_sensitive=False).proven
+    if oq.prove_equivalence(a, b).proven:
+        pytest.fail("Unexpected result.")
+    if not (oq.prove_equivalence(a, b, phase_sensitive=False).proven):
+        pytest.fail("Unexpected result.")
 
 
 def test_symbolic_operator_kernel_handles_interleaved_hadamard_and_rotation_identities():
     theta = oq.Parameter("theta")
     left = oq.Circuit(1).h(0).rz(theta, 0).h(0)
     right = oq.Circuit(1).rx(theta, 0)
-    assert oq.prove_equivalence(left, right).proven
-    assert not oq.prove_equivalence(left, oq.Circuit(1).rx(-theta, 0)).proven
+    if not (oq.prove_equivalence(left, right).proven):
+        pytest.fail("Unexpected result.")
+    if oq.prove_equivalence(left, oq.Circuit(1).rx(-theta, 0)).proven:
+        pytest.fail("Unexpected result.")
 
 
 def test_gate_kernel_never_rounds_generated_parameter_sums():
@@ -293,7 +332,8 @@ def test_gate_kernel_never_rounds_generated_parameter_sums():
     # erase theta. The exact U rule must multiply the two exponentials.
     left = oq.Circuit(1).u(0.5, 1e30 * theta, theta, 0).phase_flip(0.25, 0)
     right = oq.Circuit(1).u(0.5, 1e30 * theta, 0, 0).phase_flip(0.25, 0)
-    assert not oq.prove_equivalence(left, right).proven
+    if oq.prove_equivalence(left, right).proven:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["qiskit", "cirq", "openqasm3"])
@@ -309,5 +349,7 @@ def test_symbolic_hybrid_certification_across_real_framework_adapters(target):
         .reset(0)
     )
     compiled = oq.compile_verified(source, target=target)
-    assert compiled.proof.proven and compiled.proof.semantics == "quantum_instrument"
-    assert compiled.proof.parameters == ("theta",)
+    if not (compiled.proof.proven and compiled.proof.semantics == "quantum_instrument"):
+        pytest.fail("Unexpected result.")
+    if compiled.proof.parameters != ("theta",):
+        pytest.fail("Unexpected result.")

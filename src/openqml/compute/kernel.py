@@ -41,8 +41,12 @@ __all__ = (
 
 def _torch_compiling():
     torch = sys.modules.get("torch")
-    checking = getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
-    if checking is None or not checking():
+    if torch is None:
+        return False
+    try:
+        if not torch._dynamo.is_compiling():
+            return False
+    except AttributeError:
         return False
     from ._torch import _dynamo_tracing
 
@@ -409,12 +413,9 @@ class ComputeKernel:
         ):
             raise ValidationError("max_work must be a nonnegative integer.")
         budget = self.memory_budget(max_memory_mb)
-        torch = sys.modules.get("torch")
         if _torch_compiling():
-            valid = elements * itemsize <= budget * 2**20
-            if max_work is not None:
-                valid = valid & (work <= max_work)
-            torch._assert(valid, "[OpenQML:ResourceError] Compute budget exceeded.")
+            if elements * itemsize > budget * 2**20 or (max_work is not None and work > max_work):
+                raise ResourceError("[OpenQML:ResourceError] Compute budget exceeded.")
             return budget
         numerator, denominator = budget.as_integer_ratio()
         if elements * itemsize > (numerator << 20) // denominator or (
@@ -460,14 +461,8 @@ class ComputeKernel:
                 + buffers * math.prod(output_shape)
             )
             required = elements * itemsize
-            torch = sys.modules.get("torch")
-            if _torch_compiling():
-                torch._assert(
-                    required <= self._memory_bytes,
-                    "[OpenQML:ResourceError] Compute workspace exceeds the budget.",
-                )
-            elif required > self._memory_bytes:
-                raise ResourceError("Compute workspace exceeds the budget.")
+            if required > self._memory_bytes:
+                raise ResourceError("[OpenQML:ResourceError] Compute workspace exceeds the budget.")
 
     def asarray(self, value, *, xp=None, backend=None, dtype=None, like=None, device=None):
         """Convert once, preserving native device placement and differentiation."""
@@ -582,14 +577,12 @@ class ComputeKernel:
                 raise error(message)
             return value
         label = f"[OpenQML:{error.__name__}] {message}"
-        if backend == "torch":
-            if not valid.is_cuda and (_torch_compiling() or not _torch_transforming(xp)):
-                xp._assert_async(xp.all(valid), label)
-        else:
-            if _CHECKED_JAX_CONTEXT.get():
-                from jax.experimental import checkify
+        if backend == "torch" and _torch_compiling():
+            valid = xp.ops.openqml._validation_mask(valid, label)
+        elif backend == "jax" and _CHECKED_JAX_CONTEXT.get():
+            from jax.experimental import checkify
 
-                checkify.debug_check(xp.all(valid), label)
+            checkify.debug_check(xp.all(valid), label)
         return xp.where(valid, value, float("nan"))
 
     def finite(self, value, *, xp=None, backend=None, error=NumericalError):

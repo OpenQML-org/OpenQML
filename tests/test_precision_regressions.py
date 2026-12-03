@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
@@ -28,9 +29,12 @@ def test_torch_complex_global_norm_and_zero_gradient():
     zero = torch.zeros(2, dtype=torch.complex64, requires_grad=True)
     norm = global_norm((value.conj(), zero), torch, "torch")
     gradients = torch.autograd.grad(norm, (value, zero))
-    assert norm.dtype == torch.float64 and norm.item() == pytest.approx(5e25)
-    torch.testing.assert_close(gradients[0], value.new_tensor([0.6 + 0.8j]))
-    torch.testing.assert_close(gradients[1], zero)
+    if not (norm.dtype == torch.float64 and norm.item() == pytest.approx(5e25)):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(gradients[0], value.new_tensor([0.6 + 0.8j])):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(gradients[1], zero):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -38,7 +42,8 @@ def test_projection_keeps_funded_assets_across_far_apart_knots(backend):
     result = oq.finance.cost_aware_projection(
         native([0, 0], backend), previous=[0.25, 0], caps=[0.5, 0.8], penalty=[1e6, 0], budget=0.3
     )
-    np.testing.assert_allclose(result, [0.25, 0.05], atol=2e-7, rtol=0)
+    if not arrays_close(result, [0.25, 0.05], atol=2e-7, rtol=0):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -51,9 +56,11 @@ def test_scaled_norm_matches_independent_float64_reference(backend, scale, axis)
     reference = np.sqrt(np.sum(np.asarray(value).astype(float) ** 2, axis=axis))
     result = Ops(value).norm(value, axis=axis)
     if scale:
-        np.testing.assert_allclose(result / scale, reference / scale, rtol=2e-6)
+        if not arrays_close(result / scale, reference / scale, rtol=2e-6):
+            pytest.fail("Numerical results differ.")
     else:
-        np.testing.assert_array_equal(result, reference)
+        if not arrays_equal(result, reference):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -70,8 +77,10 @@ def test_scaled_norm_retains_native_first_and_second_derivatives(backend, scale)
         jax = pytest.importorskip("jax")
         gradient = jax.jit(jax.grad(lambda v: Ops(v).norm(v)))(x)
         hessian = jax.jit(jax.hessian(lambda v: Ops(v).norm(v)))(x)
-    np.testing.assert_allclose(gradient, [1 / np.sqrt(2), -1 / np.sqrt(2)], rtol=3e-6)
-    np.testing.assert_allclose(hessian * scale, np.full((2, 2), 1 / (2 * np.sqrt(2))), rtol=5e-6)
+    if not arrays_close(gradient, [1 / np.sqrt(2), -1 / np.sqrt(2)], rtol=3e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(hessian * scale, np.full((2, 2), 1 / (2 * np.sqrt(2))), rtol=5e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -92,11 +101,14 @@ def test_factor_pcg_scales_each_rhs_column_without_losing_small_solutions(backen
     reference = np.linalg.solve(matrix, unit.astype(float))
     d, f, p, b = (native(v, backend) for v in (diagonal, factors, mass, unit * scales))
     result = np.asarray(linear_solve(d, f, p, b, 128, 1e-7, Ops(d)))
-    np.testing.assert_allclose(result[:, 1], reference[:, 1], rtol=2e-5, atol=2e-6)
+    if not arrays_close(result[:, 1], reference[:, 1], rtol=2e-5, atol=2e-6):
+        pytest.fail("Numerical results differ.")
     if scale:
-        np.testing.assert_allclose(result[:, 0] / scale, reference[:, 0], rtol=2e-5, atol=2e-6)
+        if not arrays_close(result[:, 0] / scale, reference[:, 0], rtol=2e-5, atol=2e-6):
+            pytest.fail("Numerical results differ.")
     else:
-        np.testing.assert_array_equal(result[:, 0], np.zeros(10))
+        if not arrays_equal(result[:, 0], np.zeros(10)):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -113,8 +125,10 @@ def test_native_metric_solve_preserves_damping_and_residual_units(backend, scale
         damping=1,
         tolerance=1e-30 if scale < 1 else 1e-6,
     )
-    np.testing.assert_allclose(result.direction["x"] / scale, [0.5, -0.5, 0.5], rtol=2e-6)
-    assert bool(result.converged) and float(result.residual_norm) / scale < 2e-6
+    if not arrays_close(result.direction["x"] / scale, [0.5, -0.5, 0.5], rtol=2e-6):
+        pytest.fail("Numerical results differ.")
+    if not (bool(result.converged) and float(result.residual_norm) / scale < 2e-6):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -147,8 +161,10 @@ def test_trainers_clip_finite_gradients_instead_of_rejecting_squared_overflow(ba
         )
         params, _, metrics = step(params, optimizer.init(params), jnp.ones((2, 2)))
         actual = np.asarray(params["x"])
-    assert not bool(metrics["skipped"]) and np.isfinite(float(metrics["grad_norm"]))
-    np.testing.assert_allclose(actual / abs(expected), -np.ones_like(actual), rtol=3e-6)
+    if not (not bool(metrics["skipped"]) and np.isfinite(float(metrics["grad_norm"]))):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(actual / abs(expected), -np.ones_like(actual), rtol=3e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -164,8 +180,10 @@ def test_trainers_clip_finite_gradients_instead_of_rejecting_squared_overflow(ba
 )
 def test_projection_retains_funding_under_extreme_scores(backend, values, budget, caps, expected):
     result = oq.finance.cost_aware_projection(native(values, backend), caps=caps, budget=budget)
-    np.testing.assert_allclose(result, expected, atol=3e-6)
-    np.testing.assert_allclose(np.asarray(result).sum(), budget, atol=3e-6)
+    if not arrays_close(result, expected, atol=3e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(np.asarray(result).sum(), budget, atol=3e-6):
+        pytest.fail("Numerical results differ.")
 
 
 def test_cost_aware_projection_matches_independent_multiplier_bisection():
@@ -190,14 +208,16 @@ def test_cost_aware_projection_matches_independent_multiplier_bisection():
         actual = oq.finance.cost_aware_projection(
             values, previous=center, penalty=penalty, caps=caps, budget=budget
         )
-        np.testing.assert_allclose(actual, weights, atol=1e-12, rtol=0)
+        if not arrays_close(actual, weights, atol=1e-12, rtol=0):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_projection_removes_budget_constant_linear_fees(backend):
     values = native([0.1, -0.2, 0.3], backend)
     actual = oq.finance.cost_aware_projection(values, penalty=1e20)
-    np.testing.assert_allclose(actual, [11 / 30, 1 / 15, 17 / 30], atol=2e-6)
+    if not arrays_close(actual, [11 / 30, 1 / 15, 17 / 30], atol=2e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -215,13 +235,15 @@ def test_compiled_projection_marks_unresolved_financing_with_nan():
             values, previous=[0.1, 0.2, 0.3], penalty=1e20
         )
     )
-    assert np.isnan(project(jnp.array([0.1, -0.2, 0.3]))).all()
+    if not (np.isnan(project(jnp.array([0.1, -0.2, 0.3]))).all()):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_projection_preserves_a_small_representable_budget(backend):
     result = oq.finance.cost_aware_projection(native([0, 0, 0], backend), budget=1e-9)
-    np.testing.assert_allclose(result / 1e-9, np.full(3, 1 / 3), rtol=2e-6)
+    if not arrays_close(result / 1e-9, np.full(3, 1 / 3), rtol=2e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -229,7 +251,8 @@ def test_projection_refines_roundoff_on_the_selected_trading_face(backend):
     result = oq.finance.cost_aware_projection(
         native([0.1, -0.2, 0.3], backend), previous=[0.2, 0.3, 0.5], penalty=100
     )
-    np.testing.assert_allclose(result, [0.2, 0.3, 0.5], atol=2e-7, rtol=0)
+    if not arrays_close(result, [0.2, 0.3, 0.5], atol=2e-7, rtol=0):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("target", ["cirq", "qiskit", "pennylane", "openqasm3"])
@@ -244,8 +267,10 @@ def test_raw_constant_expression_nodes_preserve_sdk_semantics(target, location):
         else oq.Circuit(1).h(0).with_global_phase(raw)
     )
     plan = oq.plan_conversion(circuit, target=target)
-    assert plan.verify().matched
-    assert raw.op == "sin"
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
+    if raw.op != "sin":
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["cirq", "qiskit", "openqasm3"])
@@ -255,10 +280,12 @@ def test_symbolic_parent_reuses_folded_constant_children(target):
     raw = oq.Expression(op="sin", args=(oq.Expression(constant=0.7),))
     value = oq.Parameter("alpha") + raw
     plan = oq.plan_conversion(oq.Circuit(1).ry(value, 0), target=target)
-    assert plan.verify({"alpha": 0.2}).matched
-    np.testing.assert_allclose(
+    if not (plan.verify({"alpha": 0.2}).matched):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         plan.circuit.operations[0].params[0].evaluate({"alpha": 0.2}), 0.2 + np.sin(0.7)
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_qasm2_phase_diagnostics_evaluate_raw_constants():
@@ -267,7 +294,8 @@ def test_qasm2_phase_diagnostics_evaluate_raw_constants():
         codes = {
             item.code for item in oq.diagnose(oq.Circuit(1).with_global_phase(phase), "openqasm2")
         }
-        assert ("GLOBAL_PHASE_UNSUPPORTED" in codes) == bool(value)
+        if "GLOBAL_PHASE_UNSUPPORTED" in codes != bool(value):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -276,7 +304,8 @@ def test_channel_apply_accepts_array_like_density_with_resource_admission(backen
     weights = native(np.zeros(len(plan.spec.weight_parameters)), backend)
     result = plan.apply(weights, native([0.1], backend), [[1, 0], [0, 0]], backend=backend)
     reference = plan.apply(weights, native([0.1], backend), np.diag([1, 0]), backend=backend)
-    np.testing.assert_allclose(result, reference, atol=2e-6)
+    if not arrays_close(result, reference, atol=2e-6):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError, match="Density shape"):
         plan.apply(weights, native([0.1], backend), [[1]], backend=backend)
 
@@ -328,22 +357,25 @@ def test_compiled_factor_solves_retain_implicit_backward_and_eager_jvp(rank):
     compiled = torch.compile(solve, backend="aot_eager", fullgraph=True)
     inputs = (diagonal, factors, mass, rhs)
     result, reference = compiled(*inputs), solve(*inputs)
-    torch.testing.assert_close(result, reference, atol=2e-5, rtol=2e-5)
+    if not tensors_close(result, reference, atol=2e-5, rtol=2e-5):
+        pytest.fail("Numerical results differ.")
     received = torch.autograd.grad(result.sum(), inputs)
     expected = torch.autograd.grad(reference.sum(), inputs)
     for actual, wanted in zip(received, expected, strict=True):
-        torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=2e-5)
+        if not tensors_close(actual, wanted, atol=2e-5, rtol=2e-5):
+            pytest.fail("Numerical results differ.")
     _, tangent = torch.func.jvp(
         lambda b: solve(diagonal.detach(), factors.detach(), mass.detach(), b),
         (rhs.detach(),),
         (torch.ones_like(rhs),),
     )
-    torch.testing.assert_close(
+    if not tensors_close(
         tangent,
         solve(diagonal.detach(), factors.detach(), mass.detach(), torch.ones_like(rhs)),
         atol=2e-5,
         rtol=2e-5,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("operation", ["allocation", "projection"])
@@ -366,10 +398,12 @@ def test_compiled_portfolio_layers_accept_scalar_configuration_and_retain_gradie
     mean = torch.tensor([0.01, 0.02, 0.03, 0.04], requires_grad=True)
     result = torch.compile(evaluate, backend="aot_eager", fullgraph=True)(mean)
     reference = evaluate(mean)
-    torch.testing.assert_close(result, reference)
-    torch.testing.assert_close(
+    if not tensors_close(result, reference):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(
         torch.autograd.grad(result.square().sum(), mean)[0],
         torch.autograd.grad(reference.square().sum(), mean)[0],
         atol=3e-6,
         rtol=3e-6,
-    )
+    ):
+        pytest.fail("Numerical results differ.")

@@ -21,6 +21,7 @@ from openqml import (
     parameter_shift_jacobian,
     sample,
 )
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def test_estimator_omits_zero_columns_and_preserves_result_order():
@@ -41,17 +42,21 @@ def test_estimator_omits_zero_columns_and_preserves_result_order():
         (SparsePauliString(2, {1: "Z"}, 0.5), SparsePauliString(2, {}, 0.25))
     )
     options = ExecutionOptions()
-    np.testing.assert_array_equal(
-        backend.expectations_batch(circuits, (zero,), options=options), [[0], [0]]
-    )
-    assert not calls
+    if not arrays_equal(backend.expectations_batch(circuits, (zero,), options=options), [[0], [0]]):
+        pytest.fail("Numerical results differ.")
+    if calls:
+        pytest.fail("Unexpected result.")
     result = backend.expectations_batch(circuits, (zero, sparse, zero), options=options)
-    np.testing.assert_allclose(result, [[0, 0.75, 0], [0, -0.25, 0]])
-    np.testing.assert_allclose(
+    if not arrays_close(result, [[0, 0.75, 0], [0, -0.25, 0]]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         expectations_batch(circuits, (zero, sparse, zero), backend=backend), result
-    )
-    assert expectation(circuits[1], sparse, backend=backend) == pytest.approx(-0.25)
-    assert calls == [1, 1, 1]
+    ):
+        pytest.fail("Numerical results differ.")
+    if expectation(circuits[1], sparse, backend=backend) != pytest.approx(-0.25):
+        pytest.fail("Unexpected result.")
+    if calls != [1, 1, 1]:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("value", [1.02, np.nan, np.inf, 1j])
@@ -69,11 +74,12 @@ def test_mitigated_estimator_contract_only_relaxes_spectral_bounds(value):
         expectations_batch(circuit, observables, backend=QiskitEstimatorBackend(Estimator()))
     backend = QiskitEstimatorBackend(Estimator(), mitigated=True)
     if value == 1.02:
-        np.testing.assert_allclose(
-            expectations_batch(circuit, observables, backend=backend), [[value]]
-        )
-        np.testing.assert_allclose(expectations(circuit, observables, backend=backend), [value])
-        assert not backend.with_shots(100).capabilities.bounded_expectations
+        if not arrays_close(expectations_batch(circuit, observables, backend=backend), [[value]]):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(expectations(circuit, observables, backend=backend), [value]):
+            pytest.fail("Numerical results differ.")
+        if backend.with_shots(100).capabilities.bounded_expectations:
+            pytest.fail("Unexpected result.")
     else:
         with pytest.raises(BackendError):
             expectations_batch(circuit, observables, backend=backend)
@@ -108,8 +114,10 @@ def test_mitigated_receipt_recovery_preserves_estimate_contract_without_resubmis
         expectations_batch(Circuit(1), (PauliString("Z"),), backend=backend)
     receipt = failure.value.pending.to_dict()
     job.ready = True
-    np.testing.assert_allclose(recover_job(receipt, lambda identifier: job), [[1.03]])
-    assert len(submissions) == 1
+    if not arrays_close(recover_job(receipt, lambda identifier: job), [[1.03]]):
+        pytest.fail("Numerical results differ.")
+    if len(submissions) != 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_statistical_shot_quotes_and_transient_job_lookup_preserve_receipts():
@@ -122,7 +130,8 @@ def test_statistical_shot_quotes_and_transient_job_lookup_preserve_receipts():
     )
     backend = QiskitEstimatorBackend(SimpleNamespace(run=lambda *a, **k: job)).with_shots(100)
     pending = backend.submit_expectations(Circuit(1), (PauliString("Z"),))
-    np.testing.assert_array_equal(pending.result(), [[1.03]])
+    if not arrays_equal(pending.result(), [[1.03]]):
+        pytest.fail("Numerical results differ.")
     calls = []
 
     def load(identifier):
@@ -132,8 +141,10 @@ def test_statistical_shot_quotes_and_transient_job_lookup_preserve_receipts():
         return job
 
     policy = RecoveryPolicy(max_attempts=2, initial_delay=0)
-    np.testing.assert_array_equal(recover_job(pending.to_dict(), load, recovery=policy), [[1.03]])
-    assert calls == ["statistical-id", "statistical-id"]
+    if not arrays_equal(recover_job(pending.to_dict(), load, recovery=policy), [[1.03]]):
+        pytest.fail("Numerical results differ.")
+    if calls != ["statistical-id", "statistical-id"]:
+        pytest.fail("Unexpected result.")
 
 
 def test_aer_rejects_unbound_batches_and_handles_extended_sampling():
@@ -146,7 +157,8 @@ def test_aer_rejects_unbound_batches_and_handles_extended_sampling():
             [Circuit(1).ry(Parameter("a"), 0)], (PauliString("Z"),), options=options
         )
     native = AerBackend(method="extended_stabilizer", max_parallel_threads=1)
-    assert native.sample_batch([Circuit(1).x(0).rz(0.23, 0)], 9, options=options) == [{"1": 9}]
+    if native.sample_batch([Circuit(1).x(0).rz(0.23, 0)], 9, options=options) != [{"1": 9}]:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ResourceError, match="qubit limit"):
         native.sample_batch([Circuit(2)], 9, options=options)
     with pytest.raises(ValidationError, match="shots"):
@@ -171,16 +183,18 @@ def test_qiskit_v2_estimator_multiple_observables_layout_and_shift():
     backend = QiskitEstimatorBackend(
         StatevectorEstimator(seed=13), precision=0, pass_manager=manager
     )
-    np.testing.assert_allclose(
+    if not arrays_close(
         expectations_batch(circuit, obs, rows, backend=backend),
         expectations_batch(circuit, obs, rows),
         atol=1e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         parameter_shift_jacobian(circuit, obs, rows, backend=backend),
         parameter_shift_jacobian(circuit, obs, rows),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_qiskit_v2_sampler_bit_order_idle_bits_and_measurement_estimator():
@@ -189,7 +203,8 @@ def test_qiskit_v2_sampler_bit_order_idle_bits_and_measurement_estimator():
 
     backend = QiskitSamplerBackend(StatevectorSampler(seed=19))
     circuit = Circuit(2).x(0).measure(0, 2).measure(1, 0)
-    assert sample(circuit, 17, backend=backend) == {"001": 17}
+    if sample(circuit, 17, backend=backend) != {"001": 17}:
+        pytest.fail("Unexpected result.")
     bell = Circuit(2).h(0).cx(0, 1)
     result = estimate(
         bell,
@@ -198,8 +213,10 @@ def test_qiskit_v2_sampler_bit_order_idle_bits_and_measurement_estimator():
         shots=301,
         seed=17,
     )
-    np.testing.assert_allclose(result.values, [[1, -1, 1]], atol=1e-12)
-    np.testing.assert_allclose(result.standard_errors, 0, atol=1e-12)
+    if not arrays_close(result.values, [[1, -1, 1]], atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.standard_errors, 0, atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("name", ["qiskit.primitives", "qiskit_aer.primitives"])
@@ -208,9 +225,11 @@ def test_qiskit_sampler_keeps_classical_writes(name):
     sampler = getattr(module, "StatevectorSampler" if name == "qiskit.primitives" else "SamplerV2")
     backend = QiskitSamplerBackend(sampler())
     stored = Circuit(1, num_clbits=3).classical_set(2, 1)
-    assert sample(stored, 5, backend=backend) == {"001": 5}
+    if sample(stored, 5, backend=backend) != {"001": 5}:
+        pytest.fail("Unexpected result.")
     measured = stored.x(0).measure(0, 1).classical_set(1, 0).measure(0, 2)
-    assert sample(measured, 5, backend=backend) == {"001": 5}
+    if sample(measured, 5, backend=backend) != {"001": 5}:
+        pytest.fail("Unexpected result.")
 
 
 def test_cirq_density_noise_and_exact_gradients_match_channel_formula():
@@ -224,19 +243,23 @@ def test_cirq_density_noise_and_exact_gradients_match_channel_formula():
     shifted_phase = expectations_batch(
         circuit.with_global_phase(1.3), obs, [{"theta": angle}], backend=backend
     )[0]
-    np.testing.assert_allclose(value, shifted_phase, atol=1e-12)
-    np.testing.assert_allclose(
+    if not arrays_close(value, shifted_phase, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         value,
         [np.sqrt(1 - gamma) * np.sin(angle), 0, (1 - gamma) * np.cos(angle) + gamma],
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     jac = parameter_shift_jacobian(circuit, obs, [{"theta": angle}], backend=backend)[0, :, 0]
-    np.testing.assert_allclose(
+    if not arrays_close(
         jac, [np.sqrt(1 - gamma) * np.cos(angle), 0, -(1 - gamma) * np.sin(angle)], atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     # Imaginary Pauli Y tests rho/P index and conjugation conventions.
     ry = expectation(Circuit(1).rx(angle, 0), PauliString("Y"), backend=backend)
-    assert ry == pytest.approx(-np.sqrt(1 - gamma) * np.sin(angle), abs=1e-12)
+    if ry != pytest.approx(-np.sqrt(1 - gamma) * np.sin(angle), abs=1e-12):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ResourceError, match="budget"):
         expectation(Circuit(20), PauliString("Z" * 20), backend=backend, max_memory_mb=1)
 
@@ -244,9 +267,11 @@ def test_cirq_density_noise_and_exact_gradients_match_channel_formula():
 def test_cirq_native_sampling_replays_mid_circuit_classical_writes():
     pytest.importorskip("cirq")
     circuit = Circuit(2).x(0).measure(0, 1).x(0).measure(0, 1).x(1).measure(1, 0)
-    assert sample(circuit, 17, backend="cirq-density", seed=3) == {"10": 17}
+    if sample(circuit, 17, backend="cirq-density", seed=3) != {"10": 17}:
+        pytest.fail("Unexpected result.")
     bell = Circuit(2).h(0).measure(0, 0).cx(0, 1).measure(1, 1)
-    assert set(sample(bell, 128, backend="cirq-density", seed=13)) <= {"00", "11"}
+    if not (set(sample(bell, 128, backend="cirq-density", seed=13)) <= {"00", "11"}):
+        pytest.fail("Unexpected result.")
 
 
 def test_cirq_noisy_sampling_does_not_insert_idle_gates_per_operation():
@@ -265,7 +290,8 @@ def test_cirq_noisy_sampling_does_not_insert_idle_gates_per_operation():
     for a, b in zip(result.measurements["c0"][:, 0], result.measurements["c1"][:, 0], strict=True):
         key = f"{a}{b}"
         counts[key] = counts.get(key, 0) + 1
-    assert sample(circuit, 301, backend=backend, seed=19) == counts
+    if sample(circuit, 301, backend=backend, seed=19) != counts:
+        pytest.fail("Unexpected result.")
 
 
 def test_noisy_aer_density_quantum_layer_gradcheck():
@@ -287,8 +313,10 @@ def test_noisy_aer_density_quantum_layer_gradcheck():
     def f(x, w):
         return torch.func.functional_call(layer, {"weights": w}, (x,))
 
-    assert torch.autograd.gradcheck(f, (x, w), atol=1e-6)
-    torch.testing.assert_close(f(x, w), 0.83 * torch.cos(x * w) + 0.17, atol=1e-12, rtol=1e-12)
+    if not (torch.autograd.gradcheck(f, (x, w), atol=1e-6)):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(f(x, w), 0.83 * torch.cos(x * w) + 0.17, atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_aer_compilation_cache_reuses_topology_bounds_and_evicts():
@@ -299,30 +327,36 @@ def test_aer_compilation_cache_reuses_topology_bounds_and_evicts():
     circuit = Circuit(2).ry(Parameter("x"), 1).cx(1, 0)
     obs = (PauliString("ZZ"),)
     rows = [{"x": x} for x in [0.17, 0.41, -0.63]]
-    np.testing.assert_allclose(
+    if not arrays_close(
         expectations_batch(circuit, obs, rows, backend=engine),
         expectations_batch(circuit, obs, rows),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     info = engine.cache_info()
-    assert info == {"hits": 0, "misses": 1, "size": 1, "maxsize": 2}
+    if info != {"hits": 0, "misses": 1, "size": 1, "maxsize": 2}:
+        pytest.fail("Unexpected result.")
     other_rows = [{"x": x} for x in [0.13, -0.77]]
-    np.testing.assert_allclose(
+    if not arrays_close(
         expectations_batch(circuit, obs, other_rows, backend=engine),
         expectations_batch(circuit, obs, other_rows),
         atol=1e-12,
-    )
-    assert engine.cache_info()["hits"] == 1
+    ):
+        pytest.fail("Numerical results differ.")
+    if engine.cache_info()["hits"] != 1:
+        pytest.fail("Unexpected result.")
     for word in ["XX", "YY", "IZ"]:
         expectations_batch(circuit, (PauliString(word),), rows, backend=engine)
-    assert engine.cache_info()["size"] == 2
+    if engine.cache_info()["size"] != 2:
+        pytest.fail("Unexpected result.")
     engine.clear_cache()
-    assert (
+    if not (
         engine.cache_info()["size"]
         == engine.cache_info()["hits"]
         == engine.cache_info()["misses"]
         == 0
-    )
+    ):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("gate", ["cp", "crx", "cry", "crz", "u"])
@@ -339,16 +373,18 @@ def test_aer_cached_parameter_families_match_bound_reference(gate):
     obs = (PauliString("XI"), PauliString("YZ"), PauliString("ZZ"))
     cached = AerBackend()
     bound = AerBackend(parameter_batching=False)
-    np.testing.assert_allclose(
+    if not arrays_close(
         expectations_batch(circuit, obs, rows, backend=cached),
         expectations_batch(circuit, obs, rows, backend=bound),
         atol=1e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         parameter_shift_jacobian(circuit, obs, rows, backend=cached),
         parameter_shift_jacobian(circuit, obs, rows),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_noisy_native_controlled_gate_and_cirq_lowered_noise_gradients():
@@ -371,4 +407,5 @@ def test_noisy_native_controlled_gate_and_cirq_lowered_noise_gradients():
         gradient = parameter_shift_jacobian(circuit, obs, [{"theta": angle}], backend=engine)
         plus = expectations_batch(circuit, obs, [{"theta": angle + 1e-6}], backend=engine)
         minus = expectations_batch(circuit, obs, [{"theta": angle - 1e-6}], backend=engine)
-        np.testing.assert_allclose(gradient[:, :, 0], (plus - minus) / 2e-6, atol=1e-8)
+        if not arrays_close(gradient[:, :, 0], (plus - minus) / 2e-6, atol=1e-8):
+            pytest.fail("Numerical results differ.")

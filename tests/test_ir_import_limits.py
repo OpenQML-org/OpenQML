@@ -14,12 +14,14 @@ from openqml import (
     ValidationError,
     plan_conversion,
 )
+from tests._comparison import arrays_close
 
 
 def test_json_register_limit_is_an_optional_import_budget():
     body = oq.Circuit(2, num_clbits=4).x(1).break_loop()
     circuit = oq.Circuit(2).while_loop(None, body)
-    assert oq.Circuit.from_json(circuit.to_json(), max_register_bits=6) == circuit
+    if oq.Circuit.from_json(circuit.to_json(), max_register_bits=6) != circuit:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError, match="max_register_bits"):
         oq.convert(
             circuit.to_json(), source="json", target="ir", source_options={"max_register_bits": 5}
@@ -30,7 +32,7 @@ def no_construction(monkeypatch):
     import openqml.ir as ir
 
     def fail(*args, **kwargs):
-        raise AssertionError("IR construction started before preflight finished")
+        pytest.fail("IR construction started before preflight finished")
 
     monkeypatch.setattr(ir, "Operation", fail)
 
@@ -47,7 +49,8 @@ def test_nested_operation_and_depth_limits_precede_construction(monkeypatch, enc
     ):
         with pytest.raises(ValidationError) as exc:
             load(value, **options)
-        assert location in str(exc.value)
+        if location not in str(exc.value):
+            pytest.fail("Unexpected result.")
 
 
 def test_shared_matrix_entry_and_width_budgets_precede_decoding(monkeypatch):
@@ -72,11 +75,15 @@ def test_matrix_and_kraus_boundaries_preserve_density_semantics():
     identity = np.eye(2)
     original = Circuit(1).ry(0.4, 0).unitary(identity, 0).channel([identity / np.sqrt(2)] * 2, 0)
     restored = Circuit.from_json(original.to_json(), max_matrix_qubits=1, max_matrix_entries=12)
-    assert restored == original
-    np.testing.assert_allclose(density_matrix(restored), density_matrix(original))
-    assert Circuit.from_dict(
-        Circuit(1).to_dict(), max_operations=0, max_matrix_entries=0
-    ) == Circuit(1)
+    if restored != original:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(density_matrix(restored), density_matrix(original)):
+        pytest.fail("Numerical results differ.")
+    if not (
+        Circuit.from_dict(Circuit(1).to_dict(), max_operations=0, max_matrix_entries=0)
+        == Circuit(1)
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_expression_depth_node_and_cycle_budgets_precede_construction(monkeypatch):
@@ -110,7 +117,8 @@ def test_json_byte_budget_counts_utf8_and_rejects_invalid_text():
     raw = json.dumps(payload, ensure_ascii=False)
     with pytest.raises(ValidationError, match="max_bytes"):
         Circuit.from_json(raw, max_bytes=len(raw))
-    assert Circuit.from_json(raw, max_bytes=len(raw.encode())).parameters == ("\u03b8",)
+    if Circuit.from_json(raw, max_bytes=len(raw.encode())).parameters != ("\u03b8",):
+        pytest.fail("Unexpected result.")
     for value in (
         b"{}",
         None,
@@ -156,7 +164,8 @@ def test_ir_import_options_flow_through_layer_capture():
     spec = LayerSpec.from_program(
         raw, ["feature"], framework="json", max_source_bytes=len(raw.encode())
     )
-    assert spec.input_parameters == ("feature",)
+    if spec.input_parameters != ("feature",):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError, match="max_bytes"):
         LayerSpec.from_program(raw, ["feature"], framework="json", max_source_bytes=1)
 
@@ -167,7 +176,8 @@ def test_portable_layer_and_checkpoint_readers_share_matrix_budgets():
     spec = LayerSpec(Circuit(1).unitary(np.eye(2), 0), (), ())
     checkpoint = LayerCheckpoint(spec, ())
     for model in (spec, checkpoint):
-        assert type(model).from_json(model.to_json(), max_matrix_entries=4) == model
+        if type(model).from_json(model.to_json(), max_matrix_entries=4) != model:
+            pytest.fail("Unexpected result.")
         with pytest.raises(ValidationError, match="max_matrix_entries"):
             type(model).from_json(model.to_json(), max_matrix_entries=3)
         with pytest.raises(ValidationError, match="max_matrix_qubits"):
@@ -176,7 +186,7 @@ def test_portable_layer_and_checkpoint_readers_share_matrix_budgets():
 
 def test_ir_budgets_accept_numpy_integer_configuration():
     circuit = Circuit(1).unitary(np.eye(2), 0)
-    assert (
+    if not (
         Circuit.from_json(
             circuit.to_json(),
             max_operations=np.int64(1),
@@ -186,7 +196,8 @@ def test_ir_budgets_accept_numpy_integer_configuration():
             max_bytes=np.int64(1000),
         )
         == circuit
-    )
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_json_integer_digit_budget_precedes_decimal_conversion():

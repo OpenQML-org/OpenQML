@@ -109,7 +109,7 @@ def _gpu_status(device=None):
         return False, 0
     try:
         free, _ = torch.cuda.mem_get_info(device)
-    except (RuntimeError, AssertionError):
+    except Exception:
         return False, 0
     return True, int(free)
 

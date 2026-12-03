@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 
 def _training_circuit():
@@ -29,7 +30,8 @@ def test_native_torch_inverse_sweep_matches_complex_gradients_and_hessian():
         return grads
 
     for higher in (False, True):
-        torch.testing.assert_close(evaluate("adjoint", higher), evaluate(None, higher))
+        if not tensors_close(evaluate("adjoint", higher), evaluate(None, higher)):
+            pytest.fail("Numerical results differ.")
 
 
 def test_torch_quantum_layer_retains_constant_full_registers_across_depth():
@@ -61,10 +63,12 @@ def test_torch_quantum_layer_retains_constant_full_registers_across_depth():
         with torch.autograd.graph.saved_tensors_hooks(pack, lambda v: v):
             output = layer(inputs)
         output.sum().backward()
-        assert inputs.grad is not None and layer.weights.grad is not None
+        if not (inputs.grad is not None and layer.weights.grad is not None):
+            pytest.fail("Unexpected result.")
         return len(seen)
 
-    assert 0 < saved_registers(2) == saved_registers(24)
+    if not (0 < saved_registers(2) == saved_registers(24)):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_reversible_jit_vjp_and_shared_nonlinear_inputs():
@@ -81,7 +85,8 @@ def test_jax_reversible_jit_vjp_and_shared_nonlinear_inputs():
         jax.grad(lambda a, b: score(a, b, None), (0, 1))(x, y),
         strict=True,
     ):
-        np.testing.assert_allclose(a, b, atol=2e-6)
+        if not arrays_close(a, b, atol=2e-6):
+            pytest.fail("Numerical results differ.")
 
 
 def test_dag_fusion_preserves_barriers_wire_order_and_reduces_state_traversals():
@@ -92,13 +97,16 @@ def test_dag_fusion_preserves_barriers_wire_order_and_reduces_state_traversals()
         circuit = circuit.cx(5, 0).cx(4, 1).ry(0.13, 5).rx(0.41, 4)
     circuit = circuit.barrier().cx(0, 3)
     groups = fusion_program(circuit.operations, 6).groups
-    assert len(groups) == 3
-    assert groups[-1].qubits == (0, 3)
-    np.testing.assert_allclose(
+    if len(groups) != 3:
+        pytest.fail("Unexpected result.")
+    if groups[-1].qubits != (0, 3):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         oq.statevector(circuit, backend="numpy"),
         oq.statevector(circuit, backend="numpy", fusion=False),
         atol=2e-14,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_routed_mps_preserves_asymmetric_readouts_and_both_operand_orders():
@@ -108,9 +116,12 @@ def test_routed_mps_preserves_asymmetric_readouts_and_both_operand_orders():
     words = [oq.PauliString(s) for s in ("XIZIYI", "IIIIZI", "IZIIII", "IIZIII", "ZZZZZZ")]
     exact = oq.expectations(c, words, backend="numpy")
     report = oq.sim.MPSBackend().readout(c, words)
-    assert report.routing_swaps > 0 and report.trace_distance_bound == 0
-    np.testing.assert_allclose(report.values, exact, atol=1e-13)
-    np.testing.assert_allclose(oq.expectations(c, words, backend="mps"), exact, atol=1e-13)
+    if not (report.routing_swaps > 0 and report.trace_distance_bound == 0):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(report.values, exact, atol=1e-13):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(oq.expectations(c, words, backend="mps"), exact, atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_schmidt_certificate_for_known_truncation_and_readout_norm():
@@ -124,12 +135,18 @@ def test_schmidt_certificate_for_known_truncation_and_readout_norm():
         ),
     )
     engine = oq.sim.MPSBackend(max_bond_dimension=1, max_discarded_weight=0.0)
-    assert not engine.capabilities.exact_expectations
+    if engine.capabilities.exact_expectations:
+        pytest.fail("Unexpected result.")
     report = engine.readout(circuit, obs)
-    assert report.trace_distance_bound == pytest.approx(math.sin(angle))
-    np.testing.assert_allclose(report.absolute_error_bounds, np.sin(angle) * np.array([2, 0, 1.5]))
+    if report.trace_distance_bound != pytest.approx(math.sin(angle)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(report.absolute_error_bounds, np.sin(angle) * np.array([2, 0, 1.5])):
+        pytest.fail("Numerical results differ.")
     exact = oq.expectations(circuit, obs, backend="numpy")
-    assert np.all(np.abs(report.values - exact) <= np.asarray(report.absolute_error_bounds) + 1e-13)
+    if not (
+        np.all(np.abs(report.values - exact) <= np.asarray(report.absolute_error_bounds) + 1e-13)
+    ):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError):
         oq.sim.MPSBackend(max_bond_dimension=1).readout(circuit, obs)
 
@@ -141,8 +158,10 @@ def test_routed_mps_handles_wide_register_under_budget_and_admits_before_svd(mon
     c = oq.Circuit(width).ry(0.73, 0).cx(0, width - 1).swap(1, width - 1)
     obs = [oq.PauliString("I" + "Z" + "I" * (width - 2))]
     report = oq.sim.MPSBackend().readout(c, obs, options=oq.ExecutionOptions(max_memory_mb=1))
-    assert report.values[0] == pytest.approx(np.cos(0.73))
-    assert report.routing_swaps == width - 2
+    if report.values[0] != pytest.approx(np.cos(0.73)):
+        pytest.fail("Unexpected result.")
+    if report.routing_swaps != width - 2:
+        pytest.fail("Unexpected result.")
     monkeypatch.setattr(_mps, "_two_site", lambda *args: pytest.fail("unadmitted SVD"))
     with pytest.raises(oq.ResourceError):
         oq.sim.MPSBackend(max_work=96).readout(c, obs)
@@ -156,12 +175,16 @@ def test_routed_payoff_pricing_propagates_truncation_to_discounted_units():
     kwargs = dict(oracle=oracle, bounds=(-2, 3), discount=0.95, max_memory_mb=1)
     actual = 0.95 * (-2 + 5 * np.sin(0.32) ** 2)
     exact = oq.finance.price(backend="mps", **kwargs)
-    assert exact.value == pytest.approx(actual)
+    if exact.value != pytest.approx(actual):
+        pytest.fail("Unexpected result.")
     engine = oq.sim.MPSBackend(max_bond_dimension=1, max_discarded_weight=0)
     result = oq.finance.price(backend=engine, strict=False, **kwargs)
-    assert result.interval[0] <= actual <= result.interval[1]
-    assert result.interval[1] - result.value == pytest.approx(0.95 * 5 * np.sin(0.32) ** 2)
-    assert result.oracle_queries == 0
+    if not (result.interval[0] <= actual <= result.interval[1]):
+        pytest.fail("Unexpected result.")
+    if result.interval[1] - result.value != pytest.approx(0.95 * 5 * np.sin(0.32) ** 2):
+        pytest.fail("Unexpected result.")
+    if result.oracle_queries != 0:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError, match="tolerance"):
         oq.finance.price(backend=engine, error=0.1, **kwargs)
 
@@ -187,10 +210,10 @@ def test_imported_circuit_runs_through_dense_and_routed_readouts(framework):
     ir = oq.as_circuit(circuit, framework=framework)
     obs = tuple(oq.PauliString("I" * i + "Z" + "I" * (3 - i)) for i in range(4))
     reference = oq.expectations(ir, obs, backend="numpy", fusion=False)
-    np.testing.assert_allclose(oq.sim.MPSBackend().readout(ir, obs).values, reference, atol=1e-13)
-    np.testing.assert_allclose(
-        sorted(reference), sorted([1, 1, np.cos(0.41), np.cos(0.41)]), atol=1e-13
-    )
+    if not arrays_close(oq.sim.MPSBackend().readout(ir, obs).values, reference, atol=1e-13):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(sorted(reference), sorted([1, 1, np.cos(0.41), np.cos(0.41)]), atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_phase_only_parameter_retains_native_second_derivative():
@@ -201,7 +224,8 @@ def test_phase_only_parameter_retains_native_second_derivative():
     state = oq.statevector(circuit, {"p": x}, backend="torch", checkpoint_interval="adjoint")
     (first,) = torch.autograd.grad(state[0].imag, x, create_graph=True)
     (second,) = torch.autograd.grad(first, x)
-    torch.testing.assert_close(second, -x.sin() / math.sqrt(2))
+    if not tensors_close(second, -x.sin() / math.sqrt(2)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_reversible_torch_propagates_a_tangent_on_the_input_state():
@@ -218,10 +242,12 @@ def test_reversible_torch_propagates_a_tangent_on_the_input_state():
         initial = torch.autograd.forward_ad.make_dual(state, tangent)
         result = evolve_reversible(initial, circuit.operations, {"p": angle}, 1, ops, True, 64)
         derivative = torch.autograd.forward_ad.unpack_dual(result).tangent
-    assert derivative is not None
-    torch.testing.assert_close(
+    if derivative is None:
+        pytest.fail("Unexpected result.")
+    if not tensors_close(
         derivative, torch.stack((-angle.div(2).sin(), angle.div(2).cos())).to(state)
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_mps_interaction_order_and_bidirectional_readout_sweeps():
@@ -234,11 +260,14 @@ def test_mps_interaction_order_and_bidirectional_readout_sweeps():
     auto = oq.sim.MPSBackend(layout="auto", max_bond_dimension=4, max_discarded_weight=0).readout(
         c, words
     )
-    assert auto.routing_swaps == 0 < source.routing_swaps
-    assert auto.readout_transfers == 3 * n - 2 and auto.readout_transfers < n * n
-    np.testing.assert_allclose(
+    if not (auto.routing_swaps == 0 < source.routing_swaps):
+        pytest.fail("Unexpected result.")
+    if not (auto.readout_transfers == 3 * n - 2 and auto.readout_transfers < n * n):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         auto.values, [np.cos(0.1 + min(i, n - 1 - i) / 80) for i in range(n)], atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     # A noninvolutive physical order must agree for complex two-site coherences,
     # virtual SWAPs, and the actual loss of each routed Schmidt split.
     c = oq.Circuit(5).h(0).ry(0.25, 3).cx(0, 3).s(3).rxx(0.4, 1, 4).swap(3, 2).cx(0, 2)
@@ -248,7 +277,8 @@ def test_mps_interaction_order_and_bidirectional_readout_sweeps():
         r = oq.sim.MPSBackend(layout="auto", max_bond_dimension=cap).readout(
             c, words, absolute_error=0.001, strict=False
         )
-        assert np.all(abs(np.array(r.values) - ref) <= np.array(r.absolute_error_bounds) + 1e-12)
+        if not (np.all(abs(np.array(r.values) - ref) <= np.array(r.absolute_error_bounds) + 1e-12)):
+            pytest.fail("Unexpected result.")
 
 
 def test_numpy_phase_blocks_preserve_order_and_broadcast_parameters():
@@ -263,9 +293,10 @@ def test_numpy_phase_blocks_preserve_order_and_broadcast_parameters():
     circuit = builder.barrier(0, 9).rx(b, 2).build()
     params = {"a": np.array([[0.16], [-0.73]]), "b": np.array([0.0, 0.4, 0.81])}
     groups = fusion_program(circuit.operations, 10, phase_blocks=True).groups
-    assert sum(isinstance(group, DiagonalGroup) for group in groups) >= 2
-    assert all(len(group.qubits) <= 8 for group in groups)
+    if not (sum(isinstance(group, DiagonalGroup) for group in groups) >= 2):
+        pytest.fail("Unexpected result.")
+    if not (all(len(group.qubits) <= 8 for group in groups)):
+        pytest.fail("Unexpected result.")
     expected = oq.statevector(circuit, params, backend="numpy", fusion=False)
-    np.testing.assert_allclose(
-        oq.statevector(circuit, params, backend="numpy"), expected, atol=2e-15
-    )
+    if not arrays_close(oq.statevector(circuit, params, backend="numpy"), expected, atol=2e-15):
+        pytest.fail("Numerical results differ.")

@@ -10,6 +10,7 @@ import pytest
 import openqml as q
 from openqml import backends
 from openqml.costs import check_cost, estimate_cost
+from tests._comparison import arrays_close
 
 
 class Device:
@@ -64,7 +65,8 @@ def test_unsubmitted_work_releases_its_quote_but_unknown_submission_keeps_it(mon
     monkeypatch.setattr(qpu, "sample_batch", fail)
     with pytest.raises(q.BackendUnavailableError):
         q.sample(circuit, 100, backend=backend)
-    assert ledger.reserved == 0
+    if ledger.reserved != 0:
+        pytest.fail("Unexpected result.")
 
     def unknown(*args, **kwargs):
         raise q.BackendJobError("Unknown submission state", stage="submission")
@@ -72,7 +74,8 @@ def test_unsubmitted_work_releases_its_quote_but_unknown_submission_keeps_it(mon
     monkeypatch.setattr(qpu, "sample_batch", unknown)
     with pytest.raises(q.BackendJobError):
         q.sample(circuit, 100, backend=backend)
-    assert ledger.reserved == 1
+    if ledger.reserved != 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_whole_training_queue_cost_noise_and_gradient_counts_change_the_route(devices):
@@ -85,24 +88,32 @@ def test_whole_training_queue_cost_noise_and_gradient_counts_change_the_route(de
     }
     scheduler = q.CostAwareBackend(profiles=profiles, workload=work)
     route = scheduler.plan(circuit, observables=obs)
-    assert route.backend == "gpu" and not any(d.calls for d in devices)
+    if not (route.backend == "gpu" and not any(d.calls for d in devices)):
+        pytest.fail("Unexpected result.")
     gpu = next(c for c in route.candidates if c.backend == "gpu")
-    assert gpu.estimate["circuit_evaluations"] == 560
-    assert gpu.estimate["seconds"] == pytest.approx(56)
-    assert q.expectations(circuit, obs, backend=scheduler)[0] == pytest.approx(np.cos(0.4))
-    assert devices[1].calls == [(1, 100)]
+    if gpu.estimate["circuit_evaluations"] != 560:
+        pytest.fail("Unexpected result.")
+    if gpu.estimate["seconds"] != pytest.approx(56):
+        pytest.fail("Unexpected result.")
+    if q.expectations(circuit, obs, backend=scheduler)[0] != pytest.approx(np.cos(0.4)):
+        pytest.fail("Unexpected result.")
+    if devices[1].calls != [(1, 100)]:
+        pytest.fail("Unexpected result.")
     profiles["cost-qpu"] = profile(0.01, cost_per_shot=0.01)
-    assert (
+    if not (
         q.CostAwareBackend(profiles=profiles, workload=work).plan(circuit, observables=obs).device
         == "QPU"
-    )
+    ):
+        pytest.fail("Unexpected result.")
     limited = q.CostAwareBackend(
         profiles=profiles, workload=work, policy=q.SchedulingPolicy(max_cost=1)
     )
-    assert limited.plan(circuit, observables=obs).device == "GPU"
+    if limited.plan(circuit, observables=obs).device != "GPU":
+        pytest.fail("Unexpected result.")
     profiles["cost-qpu"] = profile(0.001, noise_bias=0.2)
     quality = q.CostAwareBackend(profiles=profiles, policy=q.SchedulingPolicy(max_rmse=0.1))
-    assert quality.plan(circuit, observables=obs).device == "GPU"
+    if quality.plan(circuit, observables=obs).device != "GPU":
+        pytest.fail("Unexpected result.")
 
 
 def test_unquoted_qpu_is_not_treated_as_free_or_fast(devices, monkeypatch):
@@ -110,13 +121,17 @@ def test_unquoted_qpu_is_not_treated_as_free_or_fast(devices, monkeypatch):
     monkeypatch.setitem(backends._REGISTRY, "auto", scheduler)
     c, obs = q.Circuit(1), (q.PauliString("Z"),)
     plan = scheduler.plan(c, observables=obs)
-    assert plan.device == "GPU" and plan.decision == "unprofiled_local_fallback"
-    assert plan.candidates[0].eligible is False
-    assert q.PriorityBackend().plan(c, observables=obs).device == "QPU"
+    if not (plan.device == "GPU" and plan.decision == "unprofiled_local_fallback"):
+        pytest.fail("Unexpected result.")
+    if plan.candidates[0].eligible is not False:
+        pytest.fail("Unexpected result.")
+    if q.PriorityBackend().plan(c, observables=obs).device != "QPU":
+        pytest.fail("Unexpected result.")
     strict = q.CostAwareBackend(policy=q.SchedulingPolicy(require_profiles=True))
     with pytest.raises(q.ResourceError, match="No cost/quality-feasible"):
         strict.plan(c, observables=obs)
-    assert not any(d.calls for d in devices)
+    if any(d.calls for d in devices):
+        pytest.fail("Unexpected result.")
 
 
 def test_shot_allocation_is_applied_and_noise_bias_is_not_fixed_by_shots(devices):
@@ -135,22 +150,28 @@ def test_shot_allocation_is_applied_and_noise_bias_is_not_fixed_by_shots(devices
     obs = (q.PauliString("Z"),)
     plan = scheduler.plan(c, observables=obs)
     expected = 625  # 1 / (.05**2 - .03**2)
-    assert next(v for v in plan.candidates if v.backend == "cost-qpu").estimate["shots"] in (
+    if next(v for v in plan.candidates if v.backend == "cost-qpu").estimate["shots"] not in (
         expected,
         expected + 1,
-    )
+    ):
+        pytest.fail("Unexpected result.")
     q.expectations(c, obs, backend=scheduler)
-    assert devices[0].calls[-1][1] in (expected, expected + 1)
-    assert calls[-1].shots in (expected, expected + 1)
+    if devices[0].calls[-1][1] not in (expected, expected + 1):
+        pytest.fail("Unexpected result.")
+    if calls[-1].shots not in (expected, expected + 1):
+        pytest.fail("Unexpected result.")
 
 
 def test_sampling_uses_actual_requested_shots_in_forecast_and_submission(devices):
     scheduler = q.CostAwareBackend(profiles={"cost-qpu": profile(0.01, cost_per_shot=0.1)})
     plan = scheduler.plan(q.Circuit(1), task="sampling", shots=13)
     estimate = next(c for c in plan.candidates if c.backend == "cost-qpu").estimate
-    assert estimate["physical_shots"] == 13 and estimate["cost"] == pytest.approx(1.3)
-    assert q.sample(q.Circuit(1), 13, backend=scheduler) == {"0": 13}
-    assert devices[0].calls == [(1, 13)]
+    if not (estimate["physical_shots"] == 13 and estimate["cost"] == pytest.approx(1.3)):
+        pytest.fail("Unexpected result.")
+    if q.sample(q.Circuit(1), 13, backend=scheduler) != {"0": 13}:
+        pytest.fail("Unexpected result.")
+    if devices[0].calls != [(1, 13)]:
+        pytest.fail("Unexpected result.")
 
 
 def test_completed_job_preserves_result_across_quote_expiry(devices, monkeypatch):
@@ -169,9 +190,12 @@ def test_completed_job_preserves_result_across_quote_expiry(devices, monkeypatch
 
     monkeypatch.setattr(qpu, "sample_batch", sample_and_expire)
     scheduler = q.CostAwareBackend(profiles={qpu.name: quote}, ledger=ledger)
-    assert q.sample(q.Circuit(1), 100, backend=scheduler) == {"0": 100}
-    assert ledger.reserved == 1
-    assert qpu.calls == [(1, 100)]
+    if q.sample(q.Circuit(1), 100, backend=scheduler) != {"0": 100}:
+        pytest.fail("Unexpected result.")
+    if ledger.reserved != 1:
+        pytest.fail("Unexpected result.")
+    if qpu.calls != [(1, 100)]:
+        pytest.fail("Unexpected result.")
 
 
 def test_hybrid_network_accounts_for_local_forward_cost(devices):
@@ -181,13 +205,17 @@ def test_hybrid_network_accounts_for_local_forward_cost(devices):
     runtime = q.CostAwareBackend(profiles={cpu.name: profile(1, cost_per_second=1)}, ledger=ledger)
     architecture = q.HybridArchitecture(2, 1, depth=1, hidden_features=4)
     model = architecture.build("torch", backend=runtime)
-    assert ledger.reserved == 0
+    if ledger.reserved != 0:
+        pytest.fail("Unexpected result.")
     for _ in range(2):
-        assert model(torch.zeros(2, 2)).shape == (2, 1)
-    assert ledger.reserved == 4
+        if model(torch.zeros(2, 2)).shape != (2, 1):
+            pytest.fail("Unexpected result.")
+    if ledger.reserved != 4:
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError):
         model(torch.zeros(2, 2))
-    assert ledger.reserved == 4 and not cpu.calls
+    if not (ledger.reserved == 4 and not cpu.calls):
+        pytest.fail("Unexpected result.")
 
 
 def test_profile_expiry_and_forecast_uncertainty_are_admission_constraints(devices):
@@ -197,7 +225,8 @@ def test_profile_expiry_and_forecast_uncertainty_are_admission_constraints(devic
         q.CostAwareBackend(
             profiles={"cost-qpu": expired}, policy=q.SchedulingPolicy(require_profiles=True)
         ).plan(q.Circuit(1))
-    assert scheduler.plan(q.Circuit(1)).device != "QPU"
+    if scheduler.plan(q.Circuit(1)).device == "QPU":
+        pytest.fail("Unexpected result.")
     request = q.SchedulingRequest(
         (q.Circuit(1),),
         (),
@@ -209,9 +238,12 @@ def test_profile_expiry_and_forecast_uncertainty_are_admission_constraints(devic
         1, max_batch_size=2, concurrency=2, queue_seconds=10, relative_uncertainty=0.5
     )
     cost = estimate_cost(quote, request, q.SchedulingPolicy(), exact=True)
-    assert cost.provider_jobs == 24  # 3 + 5 jobs per sequential optimizer step
-    assert cost.seconds == 3 * (23 + 36)  # (2 waves + 3 rows) + (3 waves + 6 rows)
-    assert cost.upper_seconds == 2 * cost.seconds
+    if cost.provider_jobs != 24:
+        pytest.fail("Unexpected result.")  # 3 + 5 jobs per sequential optimizer step
+    if cost.seconds != 3 * (23 + 36):
+        pytest.fail("Unexpected result.")  # (2 waves + 3 rows) + (3 waves + 6 rows)
+    if cost.upper_seconds != 2 * cost.seconds:
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError, match="max_seconds"):
         check_cost(cost, q.SchedulingPolicy(max_seconds=cost.seconds))
 
@@ -221,8 +253,10 @@ def test_shift_workload_counts_occurrences_and_controlled_gate_recipes():
     circuit = q.Circuit(2).ry(x, 0).crx(x, 0, 1).rz(x * 2, 1)
     plan = q.ShiftPlan(circuit, (q.PauliString("ZZ"),), backend="numpy")
     work = q.TrainingWorkload.parameter_shift(circuit, plan.observables, steps=12)
-    assert plan.occurrence_count == 3 and plan.shift_evaluations == 8
-    assert work.gradient_evaluations == 8 and work.steps == 12
+    if not (plan.occurrence_count == 3 and plan.shift_evaluations == 8):
+        pytest.fail("Unexpected result.")
+    if not (work.gradient_evaluations == 8 and work.steps == 12):
+        pytest.fail("Unexpected result.")
 
 
 def test_microbatch_phases_keep_primal_and_gradient_chunk_limits_separate():
@@ -243,9 +277,12 @@ def test_microbatch_phases_keep_primal_and_gradient_chunk_limits_separate():
         profile(0.01, cost_per_job=1, queue_seconds=3), request, q.SchedulingPolicy()
     )
     # Three microbatches each submit one primal and one gradient job per step.
-    assert cost.provider_jobs == 12 and cost.cost == 12
-    assert cost.circuit_evaluations == 110
-    assert cost.seconds == pytest.approx(36 + 1.1)
+    if not (cost.provider_jobs == 12 and cost.cost == 12):
+        pytest.fail("Unexpected result.")
+    if cost.circuit_evaluations != 110:
+        pytest.fail("Unexpected result.")
+    if cost.seconds != pytest.approx(36 + 1.1):
+        pytest.fail("Unexpected result.")
 
 
 def test_profile_batch_limit_and_readout_groups_match_actual_submissions(devices):
@@ -260,12 +297,16 @@ def test_profile_batch_limit_and_readout_groups_match_actual_submissions(devices
     )
     values = np.arange(5) * 0.2
     actual = q.expectations_batch(circuit, obs, [{"x": v} for v in values], backend=scheduler)
-    np.testing.assert_allclose(actual[:, 0], np.sin(values), atol=1e-14)
-    np.testing.assert_allclose(actual[:, 2], np.cos(values), atol=1e-14)
-    assert sorted(n for n, _ in device.calls) == [1, 2, 2]
+    if not arrays_close(actual[:, 0], np.sin(values), atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(actual[:, 2], np.cos(values), atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if sorted(n for n, _ in device.calls) != [1, 2, 2]:
+        pytest.fail("Unexpected result.")
     quote = scheduler.plan([circuit] * 5, observables=obs)
     estimate = next(c.estimate for c in quote.candidates if c.backend == device.name)
-    assert estimate["provider_jobs"] == 3 and estimate["physical_shots"] == 1500
+    if not (estimate["provider_jobs"] == 3 and estimate["physical_shots"] == 1500):
+        pytest.fail("Unexpected result.")
 
 
 def test_numpy_scalar_profiles_are_json_serializable(devices):
@@ -283,7 +324,8 @@ def test_feedback_is_bounded_and_can_deprioritize_a_slow_device(devices):
     feedback = q.ExecutionFeedback(capacity=2, window=3)
     scheduler = q.CostAwareBackend(profiles=profiles, feedback=feedback)
     c, obs = q.Circuit(1), (q.PauliString("Z"),)
-    assert scheduler.plan(c, observables=obs).device == "QPU"
+    if scheduler.plan(c, observables=obs).device != "QPU":
+        pytest.fail("Unexpected result.")
     from openqml.runtime import _feedback_key
 
     request = q.SchedulingRequest(
@@ -292,8 +334,10 @@ def test_feedback_is_bounded_and_can_deprioritize_a_slow_device(devices):
     key = (*_feedback_key(devices[0], request, 100), "declared")
     for _ in range(5):
         feedback.observe(key, 0.1, 2)
-    assert feedback.correction(key) == (20, 20, 3)
-    assert scheduler.plan(c, observables=obs).device == "GPU"
+    if feedback.correction(key) != (20, 20, 3):
+        pytest.fail("Unexpected result.")
+    if scheduler.plan(c, observables=obs).device != "GPU":
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("joint, seconds, jobs", [(False, 60, 4), (True, 40, 2)])
@@ -307,9 +351,12 @@ def test_explicit_batches_quote_only_their_own_rows_and_phases(devices, joint, s
     )
     plan = scheduler.plan([q.Circuit(1)] * 10, observables=(q.PauliString("Z"),))
     estimate = next(c.estimate for c in plan.candidates if c.backend == gpu.name)
-    assert estimate["seconds"] == seconds
-    assert estimate["provider_jobs"] == jobs
-    assert estimate["circuit_evaluations"] == 20
+    if estimate["seconds"] != seconds:
+        pytest.fail("Unexpected result.")
+    if estimate["provider_jobs"] != jobs:
+        pytest.fail("Unexpected result.")
+    if estimate["circuit_evaluations"] != 20:
+        pytest.fail("Unexpected result.")
 
 
 def test_unattainable_shot_precision_returns_a_resource_error():
@@ -333,8 +380,10 @@ def test_spending_reservations_are_atomic_and_failed_calls_are_not_retried(devic
             return False
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        assert sum(pool.map(reserve, range(16))) == 4
-    assert ledger.reserved == 1
+        if sum(pool.map(reserve, range(16))) != 4:
+            pytest.fail("Unexpected result.")
+    if ledger.reserved != 1:
+        pytest.fail("Unexpected result.")
     ledger = q.BudgetLedger(2)
     scheduler = q.CostAwareBackend(
         profiles={"cost-qpu": profile(0.01, cost_per_job=1)}, ledger=ledger
@@ -346,7 +395,8 @@ def test_spending_reservations_are_atomic_and_failed_calls_are_not_retried(devic
     devices[0].expectations_batch = fail
     with pytest.raises(q.BackendError, match="accepted and failed"):
         q.expectations(q.Circuit(1), (q.PauliString("Z"),), backend=scheduler)
-    assert ledger.reserved == 1 and devices[1].calls == []
+    if not (ledger.reserved == 1 and devices[1].calls == []):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(

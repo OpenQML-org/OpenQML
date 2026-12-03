@@ -17,6 +17,7 @@ from openqml import (
     ResourceError,
     expectations,
 )
+from tests._comparison import arrays_close, tensors_close
 
 
 def routed_spec(blocks=3, readouts=1, tied=False):
@@ -64,17 +65,25 @@ def test_sparse_readouts_evaluate_only_requested_lane_pairs(cap, readouts, monke
 
     monkeypatch.setattr(simulator, "_expectation_from_state", record)
     monkeypatch.setattr(simulator, "_apply_matrix", gate)
-    np.testing.assert_allclose(plan.evaluate(bindings), reference, atol=3e-14)
-    assert sum(rows) == 3 * readouts * 6
-    assert len(calls) == 2 * math.ceil(3 / cap)  # A fused local pair plus the three-wire gate.
+    if not arrays_close(plan.evaluate(bindings), reference, atol=3e-14):
+        pytest.fail("Numerical results differ.")
+    if sum(rows) != 3 * readouts * 6:
+        pytest.fail("Unexpected result.")
+    if len(calls) != 2 * math.ceil(3 / cap):
+        pytest.fail("Unexpected result.")  # A fused local pair plus the three-wire gate.
     batch = plan.dense_batches[0]
     report = batch.to_dict()
-    assert report["requested_readout_pairs"] == 3 * readouts
-    assert report["unrouted_readout_pairs"] == 9 * readouts
-    assert batch.estimated_work < len(batch.parameter_slots) * batch.estimated_work_per_lane
+    if report["requested_readout_pairs"] != 3 * readouts:
+        pytest.fail("Unexpected result.")
+    if report["unrouted_readout_pairs"] != 9 * readouts:
+        pytest.fail("Unexpected result.")
+    if not (batch.estimated_work < len(batch.parameter_slots) * batch.estimated_work_per_lane):
+        pytest.fail("Unexpected result.")
     for route in batch.readout_routes:
-        assert len(route.lanes) == len(route.factor_indices) == 1
-        assert len(route.factor_indices[0]) == 1
+        if not (len(route.lanes) == len(route.factor_indices) == 1):
+            pytest.fail("Unexpected result.")
+        if len(route.factor_indices[0]) != 1:
+            pytest.fail("Unexpected result.")
     with pytest.raises(FrozenInstanceError):
         batch.readout_routes[0].lanes = ()
 
@@ -83,12 +92,15 @@ def test_tied_lane_keeps_all_distinct_requested_readouts():
     spec = routed_spec(3, 2, True)
     plan = ExpectationPlan(spec.circuit, spec.observables)
     batch = plan.dense_batches[0]
-    assert len(batch.parameter_slots) == 1 and len(batch.readout_routes) == 6
-    assert all(route.lanes == (0,) for route in batch.readout_routes)
+    if not (len(batch.parameter_slots) == 1 and len(batch.readout_routes) == 6):
+        pytest.fail("Unexpected result.")
+    if not (all(route.lanes == (0,) for route in batch.readout_routes)):
+        pytest.fail("Unexpected result.")
     values = dict(x=np.array([-0.3, 0.2]), w=0.6)
-    np.testing.assert_allclose(
+    if not arrays_close(
         plan.evaluate(values), expectations(spec.circuit, spec.observables, values), atol=3e-14
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_routes_can_share_lanes_and_skip_packs_without_losing_output_order():
@@ -97,13 +109,14 @@ def test_routes_can_share_lanes_and_skip_packs_without_losing_output_order():
     first = spec.observables[0].paulis[:3]
     obs = (PauliString(first * 3), *spec.observables)
     plan = ExpectationPlan(spec.circuit, obs, max_dense_batch=2)
-    assert any(len(route.lanes) == 3 for route in plan.dense_batches[0].readout_routes)
+    if not (any(len(route.lanes) == 3 for route in plan.dense_batches[0].readout_routes)):
+        pytest.fail("Unexpected result.")
     values = {n: 0.2 + i / 20 for i, n in enumerate(spec.input_parameters + spec.weight_parameters)}
-    np.testing.assert_allclose(
-        plan.evaluate(values), expectations(spec.circuit, obs, values), atol=3e-14
-    )
+    if not arrays_close(plan.evaluate(values), expectations(spec.circuit, obs, values), atol=3e-14):
+        pytest.fail("Numerical results differ.")
     empty = plan.evaluate({n: np.empty((2, 0)) for n in values})
-    assert empty.shape == (2, 0, len(obs))
+    if empty.shape != (2, 0, len(obs)):
+        pytest.fail("Unexpected result.")
 
 
 def test_binary_matrix_keys_are_compact_exact_endian_stable_and_do_not_mutate_inputs():
@@ -113,12 +126,17 @@ def test_binary_matrix_keys_are_compact_exact_endian_stable_and_do_not_mutate_in
     matrix[0, 1] = complex(-0.0, -0.0)
     before = matrix.tobytes()
     key = _matrix_key(matrix)
-    assert isinstance(key, bytes) and len(key) == 16 * matrix.size
-    assert matrix.tobytes() == before
-    assert key == _matrix_key(np.array(matrix, dtype=">c16", order="F"))
-    assert key == _matrix_key(np.eye(128, dtype=complex))
+    if not (isinstance(key, bytes) and len(key) == 16 * matrix.size):
+        pytest.fail("Unexpected result.")
+    if matrix.tobytes() != before:
+        pytest.fail("Unexpected result.")
+    if key != _matrix_key(np.array(matrix, dtype=">c16", order="F")):
+        pytest.fail("Unexpected result.")
+    if key != _matrix_key(np.eye(128, dtype=complex)):
+        pytest.fail("Unexpected result.")
     matrix[0, 0] = np.nextafter(1.0, 2.0)
-    assert key != _matrix_key(matrix)
+    if key == _matrix_key(matrix):
+        pytest.fail("Unexpected result.")
 
 
 def test_digest_collisions_never_decide_template_identity(monkeypatch):
@@ -134,10 +152,10 @@ def test_digest_collisions_never_decide_template_identity(monkeypatch):
     )
     obs = (PauliString("XIXI"),)
     plan = ExpectationPlan(c, obs)
-    assert len(plan.dense_batches) == 2
-    np.testing.assert_allclose(
-        plan.evaluate({"x": 0.3}), expectations(c, obs, {"x": 0.3}), atol=3e-14
-    )
+    if len(plan.dense_batches) != 2:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(plan.evaluate({"x": 0.3}), expectations(c, obs, {"x": 0.3}), atol=3e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_prepared_state_initialization_follows_plan_preflight_without_revalidating(monkeypatch):
@@ -150,7 +168,8 @@ def test_prepared_state_initialization_follows_plan_preflight_without_revalidati
     monkeypatch.setattr(
         simulator, "_resource_check", lambda *a, **kw: pytest.fail("Repeated public validation")
     )
-    np.testing.assert_allclose(plan.evaluate(bindings), reference, atol=3e-14)
+    if not arrays_close(plan.evaluate(bindings), reference, atol=3e-14):
+        pytest.fail("Numerical results differ.")
     monkeypatch.setattr(
         simulator, "_initial_state", lambda *a: pytest.fail("Allocated before preflight")
     )
@@ -172,21 +191,26 @@ def test_torch_routed_generated_weights_compile_hessian_jvp_and_checkpoints():
     actual = torch.autograd.grad(layer.functional(w, x).square().sum(), (w, x), create_graph=True)
     expected = torch.autograd.grad(dense.functional(w, x).square().sum(), (w, x), create_graph=True)
     for a, b in zip(actual, expected, strict=True):
-        torch.testing.assert_close(a, b, atol=3e-12, rtol=3e-12)
+        if not tensors_close(a, b, atol=3e-12, rtol=3e-12):
+            pytest.fail("Numerical results differ.")
     a = torch.autograd.grad(sum(v.square().sum() for v in actual), (w, x))
     b = torch.autograd.grad(sum(v.square().sum() for v in expected), (w, x))
     for first, second in zip(a, b, strict=True):
-        torch.testing.assert_close(first, second, atol=3e-12, rtol=3e-12)
+        if not tensors_close(first, second, atol=3e-12, rtol=3e-12):
+            pytest.fail("Numerical results differ.")
     tangents = (torch.ones_like(w), torch.ones_like(x))
     for a, b in zip(
         torch.func.jvp(layer.functional, (w, x), tangents),
         torch.func.jvp(dense.functional, (w, x), tangents),
         strict=True,
     ):
-        torch.testing.assert_close(a, b, atol=3e-12, rtol=3e-12)
+        if not tensors_close(a, b, atol=3e-12, rtol=3e-12):
+            pytest.fail("Numerical results differ.")
     compiled = torch.compile(layer.functional, backend="aot_eager", fullgraph=True)
-    torch.testing.assert_close(compiled(w, x), dense.functional(w, x))
-    assert layer.checkpoint().spec == spec
+    if not tensors_close(compiled(w, x), dense.functional(w, x)):
+        pytest.fail("Numerical results differ.")
+    if layer.checkpoint().spec != spec:
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_routed_jit_vmap_hessian_and_flax_optax_training():
@@ -202,17 +226,20 @@ def test_jax_routed_jit_vmap_hessian_and_flax_optax_training():
         jnp.array([0.2, -0.3, 0.4], dtype=jnp.float32),
         jnp.linspace(-0.2, 0.3, 9, dtype=jnp.float32).reshape(3, 3),
     )
-    np.testing.assert_allclose(jax.jit(layer)(w, x), dense(w, x), atol=2e-6)
-    np.testing.assert_allclose(
+    if not arrays_close(jax.jit(layer)(w, x), dense(w, x), atol=2e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         jax.jit(jax.hessian(lambda a: layer(a, x).sum()))(w),
         jax.hessian(lambda a: dense(a, x).sum())(w),
         atol=3e-6,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         jax.jit(jax.vmap(layer, in_axes=(0, None)))(jnp.stack((w, w * 2)), x),
         dense(jnp.stack((w, w * 2))[:, None, :], x),
         atol=3e-6,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     pytest.importorskip("flax")
     optax = pytest.importorskip("optax")
     from openqml.interfaces.flax import QuantumLayer as FlaxLayer
@@ -224,4 +251,5 @@ def test_jax_routed_jit_vmap_hessian_and_flax_optax_training():
     gradient = jax.jit(jax.grad(lambda p: jnp.square(module.apply(p, x)).sum()))(params)
     updates, _ = optimizer.update(gradient, state, params)
     updated = optax.apply_updates(params, updates)
-    assert np.isfinite(module.apply(updated, x)).all()
+    if not (np.isfinite(module.apply(updated, x)).all()):
+        pytest.fail("Unexpected result.")

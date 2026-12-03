@@ -16,6 +16,7 @@ from openqml import (
     density_matrix,
     sample,
 )
+from tests._comparison import arrays_close
 
 
 @pytest.mark.parametrize("value", range(4))
@@ -38,9 +39,8 @@ def test_core_qasm3_register_equality_atomic_overwrite_and_phase(value):
         text, source="openqasm3", target="ir", source_options={"parser": "builtin"}
     ).value
     values = {"theta": 0.6}
-    np.testing.assert_allclose(
-        density_matrix(restored, values), density_matrix(c, values), atol=2e-13
-    )
+    if not arrays_close(density_matrix(restored, values), density_matrix(c, values), atol=2e-13):
+        pytest.fail("Numerical results differ.")
     from openqml.density import _simulate
 
     states, _, _ = _simulate(restored, values, retain_classical=True)
@@ -58,7 +58,8 @@ def test_core_qasm3_register_equality_atomic_overwrite_and_phase(value):
                 key = f"{final_x}{y}{z}"
                 expected[key] = expected.get(key, 0) + prob / 4
     for key in expected:
-        assert distribution.get(key, 0) == pytest.approx(expected[key], abs=2e-13)
+        if distribution.get(key, 0) != pytest.approx(expected[key], abs=2e-13):
+            pytest.fail("Unexpected result.")
     # A direct register guard has LSB-first equality semantics as in Qiskit.
     direct = (
         "OPENQASM 3; qubit[3] q; bit[2] c; h q[0]; h q[1]; "
@@ -75,7 +76,8 @@ def test_core_qasm3_register_equality_atomic_overwrite_and_phase(value):
         .measure(1, 1)
         .if_else(ClassicalCondition((0, 1), value), Circuit(3).x(2))
     )
-    np.testing.assert_allclose(density_matrix(ir), density_matrix(expected), atol=1e-13)
+    if not arrays_close(density_matrix(ir), density_matrix(expected), atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_nested_bare_bit_empty_else_phase_only_and_later_global_wires():
@@ -91,10 +93,13 @@ def test_nested_bare_bit_empty_else_phase_only_and_later_global_wires():
     ir = convert(
         source, source="openqasm3", target="ir", source_options={"parser": "builtin"}
     ).value
-    assert (ir.num_qubits, ir.num_clbits) == (2, 2)
-    np.testing.assert_allclose(density_matrix(ir), np.diag([1, 0, 0, 0]), atol=1e-13)
+    if (ir.num_qubits, ir.num_clbits) != (2, 2):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(density_matrix(ir), np.diag([1, 0, 0, 0]), atol=1e-13):
+        pytest.fail("Numerical results differ.")
     for _, op in ir.walk_operations():
-        assert all(b.num_qubits == 2 and b.num_clbits == 2 for b in op.blocks)
+        if not (all(b.num_qubits == 2 and b.num_clbits == 2 for b in op.blocks)):
+            pytest.fail("Unexpected result.")
 
 
 def test_compact_guards_preserve_sparse_bit_order_and_atomic_writes_with_native_parser():
@@ -113,15 +118,19 @@ def test_compact_guards_preserve_sparse_bit_order_and_atomic_writes_with_native_
         )
     )
     text = to_openqasm(circuit)
-    assert "c[{2, 0}] == 2" in text
-    assert text.count("h q[2]") == 1
-    np.testing.assert_allclose(density_matrix(from_openqasm(text)), density_matrix(circuit))
+    if "c[{2, 0}] == 2" not in text:
+        pytest.fail("Unexpected result.")
+    if text.count("h q[2]") != 1:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(density_matrix(from_openqasm(text)), density_matrix(circuit)):
+        pytest.fail("Numerical results differ.")
     qasm3 = pytest.importorskip("qiskit.qasm3")
     from openqml.adapters.qiskit import from_qiskit
 
-    np.testing.assert_allclose(
+    if not arrays_close(
         density_matrix(from_qiskit(qasm3.loads(text))), density_matrix(circuit), atol=2e-14
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -146,7 +155,8 @@ def test_consistent_nested_guard_terms_merge_before_branch_import():
         "OPENQASM 3; qubit q; bit[3] c; "
         "if (((c[2] == false) && (c[0] == true)) && c[0] == true) { x q; }"
     )
-    assert ir.operations[0].condition == ClassicalCondition((2, 0), 2)
+    if ir.operations[0].condition != ClassicalCondition((2, 0), 2):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -180,7 +190,8 @@ def test_qasm_boolean_guards_and_typed_storage():
         "if ((c == 0) && (c == 1)) { x q; } "
         "if (i < 0) { x q; } c[0] = measure q;"
     )
-    assert sample(circuit, 3, classical_bits=(0, 1, 2, 3)) == {"1101": 3}
+    if sample(circuit, 3, classical_bits=(0, 1, 2, 3)) != {"1101": 3}:
+        pytest.fail("Unexpected result.")
 
 
 def test_global_budget_counts_empty_decisions_phases_and_nested_gates():
@@ -207,13 +218,16 @@ def test_original_lines_survive_multiline_comments_and_blocks_without_sdk_import
     source = "OPENQASM 3;\nqubit q; bit c;\n/* a\nb */\nif(c) {\nunknown q;\n}\n"
     with pytest.raises(ConversionError) as error:
         convert(source, source="openqasm3", target="ir", source_options={"parser": "builtin"})
-    assert error.value.diagnostics[0].location == "line 6"
+    if error.value.diagnostics[0].location != "line 6":
+        pytest.fail("Unexpected result.")
     script = """import sys
 from openqml import convert
 source='OPENQASM 3; qubit q; bit c; h q; c=measure q; if(c) { gphase(.3); x q; }'
 result=convert(source,source='openqasm3',target='ir',source_options={'parser':'builtin'})
-assert result.value.has_measurements
-assert not any(name in sys.modules for name in ['qiskit','cirq','pennylane','torch','jax'])
+if not (result.value.has_measurements):
+    raise RuntimeError("Unexpected result.")
+if any(name in sys.modules for name in ['qiskit','cirq','pennylane','torch','jax']):
+    raise RuntimeError("Unexpected result.")
 """
     subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
 
@@ -237,8 +251,10 @@ def test_nested_switch_evaluates_one_arm_and_exits_nearest_loop(selector, expect
     out=measure q;"""
     plan = oq.plan_conversion(src, target="openqasm3")
     restored = oq.convert(plan.export().value, target="ir").value
-    assert oq.sample(restored, shots=23, classical_bits=(2, 3)) == {expected: 23}
-    assert plan.verify().matched
+    if oq.sample(restored, shots=23, classical_bits=(2, 3)) != {expected: 23}:
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 def test_measurement_selects_correlated_quantum_and_classical_addresses():
@@ -249,8 +265,10 @@ def test_measurement_selects_correlated_quantum_and_classical_addresses():
     h a; address=measure a; x q[uint(address)]; record[uint(address)]=measure q[uint(address)];"""
     plan = oq.plan_conversion(source, target="openqasm3")
     counts = oq.sample(plan.circuit, shots=512, seed=42)
-    assert set(counts) == {"010", "101"} and sum(counts.values()) == 512
-    assert plan.verify().matched
+    if not (set(counts) == {"010", "101"} and sum(counts.values()) == 512):
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="INVALID_OPERATION"):
         convert(
             source.replace("x q[uint(address)]", "cx q[uint(address)], q[uint(address)]"),
@@ -272,8 +290,10 @@ def test_computed_addresses_follow_the_same_bits_through_a_loop_and_measurement(
     out[2]=measure q[0];"""
     ir = convert(source, source="openqasm3", target="ir").value
     restored = convert(ir.to_json(), source="json", target="ir").value
-    assert sample(restored, shots=12, classical_bits=(0, 1, 2)) == {"110": 12}
-    assert density_matrix(restored).diagonal().real.argmax() == 3
+    if sample(restored, shots=12, classical_bits=(0, 1, 2)) != {"110": 12}:
+        pytest.fail("Unexpected result.")
+    if density_matrix(restored).diagonal().real.argmax() != 3:
+        pytest.fail("Unexpected result.")
 
 
 def test_guarded_index_checks_follow_short_circuit_and_preserve_invalid_feedback():
@@ -284,7 +304,8 @@ def test_guarded_index_checks_follow_short_circuit_and_preserve_invalid_feedback
     data[0]=measure q;"""
     for initial, expected in ((2, "1"), (3, "0")):
         ir = convert(source.replace("idx=2", f"idx={initial}"), target="ir").value
-        assert sample(ir, shots=3, classical_bits=(0,)) == {expected: 3}
+        if sample(ir, shots=3, classical_bits=(0,)) != {expected: 3}:
+            pytest.fail("Unexpected result.")
     invalid = source.replace("idx=2", "idx=3").replace("idx < 3 && ", "")
     with pytest.raises(ValidationError, match="CLASSICAL_INDEX_RANGE"):
         sample(convert(invalid, target="ir").value, shots=3)
@@ -299,7 +320,8 @@ def test_unsigned_division_in_a_guard_is_proven_safe_only_where_evaluated(diviso
     qubit q; bit out; uint[3] a=6; uint[3] b={divisor};
     if (b != 0 && a / b == 3) {{ x q; }}
     out=measure q;"""
-    assert sample(convert(source, target="ir").value, shots=3, classical_bits=(0,)) == {expected: 3}
+    if sample(convert(source, target="ir").value, shots=3, classical_bits=(0,)) != {expected: 3}:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="CLASSICAL_DIVISOR_DOMAIN"):
         convert(source.replace("b != 0 && ", ""), target="ir")
 
@@ -310,9 +332,11 @@ def test_computed_address_can_use_a_wide_counter_with_a_proven_bound():
     while (i < 2) { x q[i + 1]; i += 1; }
     out=measure q;"""
     ir = convert(source, target="ir", max_depth=8).value
-    assert all(op.name != "index_error" for _, op in ir.walk_operations())
+    if not (all(op.name != "index_error" for _, op in ir.walk_operations())):
+        pytest.fail("Unexpected result.")
     text = convert(ir, target="openqasm3").value
-    assert sample(convert(text, target="ir").value, shots=3, classical_bits=(0, 1, 2)) == {"011": 3}
+    if sample(convert(text, target="ir").value, shots=3, classical_bits=(0, 1, 2)) != {"011": 3}:
+        pytest.fail("Unexpected result.")
 
 
 def test_index_guard_expires_after_writes_and_loop_back_edges():
@@ -322,11 +346,14 @@ def test_index_guard_expires_after_writes_and_loop_back_edges():
     good = header + "while(i<2){x q[i]; i=i+1;} out=measure q;"
     plan = oq.plan_conversion(good, target="json", optimize=True)
     restored = convert(plan.export().value, source="json", target="ir").value
-    assert oq.sample(restored, shots=19, classical_bits=(0, 1)) == {"11": 19}
-    assert plan.verify().matched
+    if oq.sample(restored, shots=19, classical_bits=(0, 1)) != {"11": 19}:
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
     for body in ("while(i<2){i+=1; x q[i];}", "if(i<2){while(true){x q[i]; i+=1;}}"):
         checked = convert(header + body, target="ir", source_options={"parser": "builtin"}).value
-        assert checked.to_dict()["version"] == 7
+        if checked.to_dict()["version"] != 7:
+            pytest.fail("Unexpected result.")
         with pytest.raises(oq.ValidationError, match="CLASSICAL_INDEX_RANGE"):
             oq.sample(checked, shots=8)
     for options in ({"max_depth": 1}, {"max_operations": 4}):
@@ -341,8 +368,10 @@ def test_64_bit_unsigned_counter_wraps_and_drives_qubit_index():
     uint[64] i=18446744073709551615; i+=1;
     while(i<2){x q[i]; i+=1;} i-=2; if(i==0){x q[0];} out=measure q;"""
     circuit = convert(src, target="ir", max_depth=8).value
-    assert sum(1 for _ in circuit.walk_operations()) < 1000
-    assert oq.sample(circuit, shots=12, classical_bits=(0, 1)) == {"01": 12}
+    if not (sum(1 for _ in circuit.walk_operations()) < 1000):
+        pytest.fail("Unexpected result.")
+    if oq.sample(circuit, shots=12, classical_bits=(0, 1)) != {"01": 12}:
+        pytest.fail("Unexpected result.")
 
 
 def test_wide_dynamic_address_checks_high_bits_without_enumerating_them():
@@ -351,14 +380,17 @@ def test_wide_dynamic_address_checks_high_bits_without_enumerating_them():
     source = "OPENQASM 3; qubit[3] q; bit[3] out; uint[64] i=2; x q[i]; out=measure q;"
     plan = oq.plan_conversion(source, target="json", max_depth=6)
     restored = Circuit.from_json(plan.export().value)
-    assert oq.sample(restored, shots=12, classical_bits=(0, 1, 2)) == {"001": 12}
+    if oq.sample(restored, shots=12, classical_bits=(0, 1, 2)) != {"001": 12}:
+        pytest.fail("Unexpected result.")
     unsafe = oq.convert(source.replace("i=2", "i=1099511627778"), target="ir").value
     with pytest.raises(oq.ValidationError, match="CLASSICAL_INDEX_RANGE"):
         oq.density_matrix(unsafe)
-    assert "RUNTIME_INDEX_CHECK_UNSUPPORTED" in {
+    if "RUNTIME_INDEX_CHECK_UNSUPPORTED" not in {
         d.code for d in oq.plan_conversion(unsafe, target="openqasm3").diagnostics
-    }
-    assert oq.plan_conversion(unsafe, target="json").verify().matched
+    }:
+        pytest.fail("Unexpected result.")
+    if not (oq.plan_conversion(unsafe, target="json").verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("arms", ["case 0 {} case 0 {}", "default {} default {}", "x q;"])

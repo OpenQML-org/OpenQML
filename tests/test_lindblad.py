@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 
 def _matrix(word):
@@ -75,18 +76,25 @@ def test_generator_uncertainty_envelopes_bound_final_observable_error(backend):
         backend=backend,
     )
     actual = np.abs(np.asarray(nominal.outputs[-1]) - np.asarray(changed.outputs[-1]))
-    assert np.all(
-        actual <= np.asarray(certificate.observable_error_bounds) + np.asarray(changed.error_bound)
-    )
-    np.testing.assert_allclose(
+    if not (
+        np.all(
+            actual
+            <= np.asarray(certificate.observable_error_bounds) + np.asarray(changed.error_bound)
+        )
+    ):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         certificate.state_error_bound, np.asarray(nominal.error_bound) + 0.0096, atol=2e-7
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     masked = plan.uncertainty_bound(
         array(dh), array(dr), array(dt), backend=backend, mask=[1, 0], initial_error=0.01
     )
-    assert float(masked.state_error_bound) == pytest.approx(0.0136, abs=2e-7)
+    if float(masked.state_error_bound) != pytest.approx(0.0136, abs=2e-7):
+        pytest.fail("Unexpected result.")
     capped = plan.uncertainty_bound(array(dh * 1000), array(dr * 1000), backend=backend)
-    assert float(capped.state_error_bound) == 2
+    if float(capped.state_error_bound) != 2:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         plan.uncertainty_bound(array(-dh), array(dr), backend=backend)
 
@@ -107,10 +115,13 @@ def test_energy_decay_is_exact_and_finite_at_saturation(backend):
     result = plan.evolve(h, rates, [0.2, 0.3, 2], state=np.diag([0, 1]), backend=backend)
     actual = result.outputs.detach().numpy() if backend == "torch" else np.asarray(result.outputs)
     expected = 1 - 2 * np.exp(-np.cumsum([0.08, 0.6, 2000]))
-    np.testing.assert_allclose(actual[:, 0], expected, atol=4e-6)
-    assert float(result.error_bound) == 0
+    if not arrays_close(actual[:, 0], expected, atol=4e-6):
+        pytest.fail("Numerical results differ.")
+    if float(result.error_bound) != 0:
+        pytest.fail("Unexpected result.")
     state = result.state.detach().numpy() if backend == "torch" else np.asarray(result.state)
-    np.testing.assert_allclose(state, np.diag([1, 0]), atol=3e-6)
+    if not arrays_close(state, np.diag([1, 0]), atol=3e-6):
+        pytest.fail("Numerical results differ.")
 
 
 def test_symmetric_cptp_evolution_matches_generator_and_its_trace_norm_bound():
@@ -122,12 +133,17 @@ def test_symmetric_cptp_evolution_matches_generator_and_its_trace_norm_bound():
         result = plan.evolve(h[None], rates[None], 0.4, state=rho)
         expected = _exact(plan, h, rates, 0.4, rho)
         error = np.abs(np.linalg.eigvalsh(result.state - expected)).sum()
-        assert error <= float(result.error_bound) + 1e-12
-        assert np.linalg.eigvalsh(result.state).min() >= -1e-12
-        np.testing.assert_allclose(np.trace(result.state), 1, atol=2e-13)
+        if not (error <= float(result.error_bound) + 1e-12):
+            pytest.fail("Unexpected result.")
+        if not (np.linalg.eigvalsh(result.state).min() >= -1e-12):
+            pytest.fail("Unexpected result.")
+        if not arrays_close(np.trace(result.state), 1, atol=2e-13):
+            pytest.fail("Numerical results differ.")
         differences.append(error)
-    assert differences[1] < 0.3 * differences[0]
-    assert differences[2] < 0.3 * differences[1]
+    if not (differences[1] < 0.3 * differences[0]):
+        pytest.fail("Unexpected result.")
+    if not (differences[2] < 0.3 * differences[1]):
+        pytest.fail("Unexpected result.")
 
 
 def test_commuting_pauli_hamiltonian_and_jumps_have_zero_splitting_error():
@@ -135,25 +151,29 @@ def test_commuting_pauli_hamiltonian_and_jumps_have_zero_splitting_error():
     psi = np.array([1, 1j, -1, 1]) / 2
     rho = np.outer(psi, psi.conj())
     result = plan.evolve(np.array([[0.3, -0.7]]), np.array([[0.2]]), 0.8, state=rho)
-    np.testing.assert_allclose(result.state, _exact(plan, [0.3, -0.7], [0.2], 0.8, rho), atol=2e-13)
-    assert result.error_bound == 0
+    if not arrays_close(result.state, _exact(plan, [0.3, -0.7], [0.2], 0.8, rho), atol=2e-13):
+        pytest.fail("Numerical results differ.")
+    if result.error_bound != 0:
+        pytest.fail("Unexpected result.")
 
 
 def test_commuting_dissipators_use_exact_composition_with_matching_admission():
     plan = oq.LindbladPlan(1, pauli_jumps=("X", "Y", "Z"), substeps=128, max_work=5000)
     result = plan.evolve(np.empty((1, 0)), np.array([[0.3, 0.3, 0.3]]), 0.7)
     decay = np.exp(-4 * 0.3 * 0.7)
-    np.testing.assert_allclose(
-        result.state, np.diag([(1 + decay) / 2, (1 - decay) / 2]), atol=2e-15
-    )
-    assert result.error_bound == 0 and plan.resource_profile(1)["commuting_fast_path"]
+    if not arrays_close(result.state, np.diag([(1 + decay) / 2, (1 - decay) / 2]), atol=2e-15):
+        pytest.fail("Numerical results differ.")
+    if not (result.error_bound == 0 and plan.resource_profile(1)["commuting_fast_path"]):
+        pytest.fail("Unexpected result.")
     damping = oq.LindbladPlan(2, damping_qubits=(0, 1), substeps=128)
     rho = np.diag([0, 0, 0, 1])
     result = damping.evolve(np.empty((1, 0)), np.array([[0.2, 0.3]]), 0.7, state=rho)
     s1, s2 = np.exp(-0.2 * 0.7), np.exp(-0.3 * 0.7)
     expected = np.diag([(1 - s1) * (1 - s2), (1 - s1) * s2, s1 * (1 - s2), s1 * s2])
-    np.testing.assert_allclose(result.state, expected, atol=2e-15)
-    assert result.error_bound == 0 and damping.resource_profile(1)["commuting_fast_path"]
+    if not arrays_close(result.state, expected, atol=2e-15):
+        pytest.fail("Numerical results differ.")
+    if not (result.error_bound == 0 and damping.resource_profile(1)["commuting_fast_path"]):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -171,13 +191,17 @@ def test_open_system_controls_keep_first_and_second_derivatives(backend):
 
     if backend == "torch":
         value.requires_grad_()
-        assert lib.autograd.gradcheck(function, (value,))
-        assert lib.autograd.gradgradcheck(function, (value,))
+        if not (lib.autograd.gradcheck(function, (value,))):
+            pytest.fail("Unexpected result.")
+        if not (lib.autograd.gradgradcheck(function, (value,))):
+            pytest.fail("Unexpected result.")
     else:
         first = lib.jit(lib.grad(function))(value)
         second = lib.jit(lib.jacfwd(lib.grad(function)))(value)
-        assert np.isfinite(first).all() and np.isfinite(second).all()
-        np.testing.assert_allclose(lib.jit(function)(value), function(value), atol=2e-6)
+        if not (np.isfinite(first).all() and np.isfinite(second).all()):
+            pytest.fail("Unexpected result.")
+        if not arrays_close(lib.jit(function)(value), function(value), atol=2e-6):
+            pytest.fail("Numerical results differ.")
         expected = []
 
         def numeric(v):
@@ -189,7 +213,8 @@ def test_open_system_controls_keep_first_and_second_derivatives(backend):
         for i in range(5):
             direction = np.eye(5)[i] * 1e-5
             expected.append((numeric(point + direction) - numeric(point - direction)) / 2e-5)
-        np.testing.assert_allclose(first, expected, rtol=0.003, atol=3e-5)
+        if not arrays_close(first, expected, rtol=0.003, atol=3e-5):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -213,10 +238,12 @@ def test_masked_batched_paths_match_streamed_density_carry(backend):
     def array(value):
         return value.detach().numpy() if backend == "torch" else np.asarray(value)
 
-    np.testing.assert_allclose(array(second.state), array(full.state), atol=3e-6)
-    np.testing.assert_allclose(
+    if not arrays_close(array(second.state), array(full.state), atol=3e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         array(full.outputs)[1, 1:], array(full.outputs)[1, :1].repeat(2, axis=0), atol=3e-6
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_layer_trains_classical_controls_and_validates_checkpoint_identity():
@@ -229,10 +256,12 @@ def test_torch_layer_trains_classical_controls_and_validates_checkpoint_identity
     loss = model(values, 0.1).outputs.square().mean()
     loss.backward()
     optimizer.step()
-    assert not torch.equal(old, model.encoder.weight)
+    if torch.equal(old, model.encoder.weight):
+        pytest.fail("Unexpected result.")
     restored = plan.torch_layer(3, dtype=torch.float64, device="cpu")
     restored.load_state_dict(model.state_dict())
-    torch.testing.assert_close(restored(values, 0.1).outputs, model(values, 0.1).outputs)
+    if not tensors_close(restored(values, 0.1).outputs, model(values, 0.1).outputs):
+        pytest.fail("Numerical results differ.")
     different = oq.LindbladPlan(1, ("Y", "Z"), (), (0,), substeps=2).torch_layer(
         3, dtype=torch.float64, device="cpu"
     )
@@ -250,7 +279,10 @@ def test_flax_lindblad_layer_composes_with_native_parameter_trees():
     value, grad = jax.jit(
         jax.value_and_grad(lambda p: model.apply({"params": p}, inputs, 0.1).outputs.sum())
     )(state["params"])
-    assert np.isfinite(value) and all(np.isfinite(x).all() for x in jax.tree_util.tree_leaves(grad))
+    if not (
+        np.isfinite(value) and all(np.isfinite(x).all() for x in jax.tree_util.tree_leaves(grad))
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_native_torch_lindblad_fullgraph_backward_without_cpp_toolchain():
@@ -265,10 +297,12 @@ def test_native_torch_lindblad_fullgraph_backward_without_cpp_toolchain():
     value = torch.tensor([[0.3], [0.4]], dtype=torch.float64, requires_grad=True)
     expected = function(value)
     actual = torch.compile(function, backend="aot_eager", fullgraph=True)(value)
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(
         torch.autograd.grad(actual.sum(), value)[0], torch.autograd.grad(expected.sum(), value)[0]
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_lindblad_admission_error_bounds_and_invalid_physical_inputs():

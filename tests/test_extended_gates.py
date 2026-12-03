@@ -14,6 +14,7 @@ from openqml import (
 )
 from openqml.adapters.openqasm import from_openqasm, to_openqasm
 from openqml.ir import GATES
+from tests._comparison import arrays_close
 
 NEW_GATES = ("u", "sxdg", "cp", "crx", "cry", "crz", "ch", "cswap", "iswap")
 
@@ -32,13 +33,15 @@ def test_new_gate_native_execution_and_roundtrip(framework, gate):
         .gate(gate, *(2, 0, 1)[:arity], params=(0.51, -0.24, 0.83)[:count])
         .with_global_phase(0.27)
     )
-    np.testing.assert_allclose(
+    if not arrays_close(
         execute(circuit, backend=framework).statevector, statevector(circuit), atol=2e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     restored = convert(
         convert(circuit, source="ir", target=framework).value, source=framework, target="ir"
     ).value
-    np.testing.assert_allclose(statevector(restored), statevector(circuit), atol=2e-12)
+    if not arrays_close(statevector(restored), statevector(circuit), atol=2e-12):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("gate", ["crx", "cry", "crz"])
@@ -46,9 +49,11 @@ def test_controlled_rotation_shift_uses_half_frequency(gate):
     circuit = Circuit(2).h(0).gate(gate, 0, 1, params=(Parameter("theta"),))
     theta = 0.73
     observable = PauliString("XI")
-    assert expectation(circuit, observable, {"theta": theta}) == pytest.approx(np.cos(theta / 2))
+    if expectation(circuit, observable, {"theta": theta}) != pytest.approx(np.cos(theta / 2)):
+        pytest.fail("Unexpected result.")
     actual = parameter_shift(circuit, observable, {"theta": theta})["theta"]
-    assert actual == pytest.approx(-np.sin(theta / 2) / 2, abs=1e-12)
+    if actual != pytest.approx(-np.sin(theta / 2) / 2, abs=1e-12):
+        pytest.fail("Unexpected result.")
 
 
 def test_u_and_shared_controlled_parameter_gradients_match_finite_differences():
@@ -72,7 +77,8 @@ def test_u_and_shared_controlled_parameter_gradients_match_finite_differences():
         finite = (
             expectation(circuit, observable, plus) - expectation(circuit, observable, minus)
         ) / (2 * eps)
-        assert gradients[name] == pytest.approx(finite, abs=2e-8)
+        if gradients[name] != pytest.approx(finite, abs=2e-8):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("version", [2, 3])
@@ -92,19 +98,22 @@ def test_all_new_gates_export_to_explicit_standard_qasm(version):
     )
     output = to_openqasm(circuit, version=version)
     restored = from_openqasm(output)
-    np.testing.assert_allclose(statevector(restored), statevector(circuit), atol=2e-12)
+    if not arrays_close(statevector(restored), statevector(circuit), atol=2e-12):
+        pytest.fail("Numerical results differ.")
     if version == 2:
         pytest.importorskip("qiskit")
         from qiskit import qasm2
 
         native = qasm2.loads(output)
         restored = convert(native, source="qiskit", target="ir").value
-        np.testing.assert_allclose(statevector(restored), statevector(circuit), atol=2e-12)
+        if not arrays_close(statevector(restored), statevector(circuit), atol=2e-12):
+            pytest.fail("Numerical results differ.")
 
 
 def test_qasm3_uppercase_u_and_qasm2_ambiguity_diagnostic():
     restored = from_openqasm("OPENQASM 3.0; qubit q; U(0.5,0.2,-0.3) q;")
-    np.testing.assert_allclose(statevector(restored), statevector(Circuit(1).u(0.5, 0.2, -0.3, 0)))
+    if not arrays_close(statevector(restored), statevector(Circuit(1).u(0.5, 0.2, -0.3, 0))):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(ConversionError, match="QASM2_U_PHASE_CONVENTION"):
         from_openqasm('OPENQASM 2.0; include "qelib1.inc"; qreg q[1]; U(0.5,0.2,-0.3) q[0];')
 
@@ -114,9 +123,12 @@ def test_successful_conversion_reports_exact_lowering(target):
     if target == "cirq":
         pytest.importorskip("cirq")
     result = convert(Circuit(1).u(0.2, 0.3, 0.4, 0), source="ir", target=target)
-    assert result.diagnostics[0].code == "EXACT_GATE_DECOMPOSITION"
-    assert result.diagnostics[0].severity == "info"
-    assert result.diagnostics[0].location == "operations[0]"
+    if result.diagnostics[0].code != "EXACT_GATE_DECOMPOSITION":
+        pytest.fail("Unexpected result.")
+    if result.diagnostics[0].severity != "info":
+        pytest.fail("Unexpected result.")
+    if result.diagnostics[0].location != "operations[0]":
+        pytest.fail("Unexpected result.")
 
 
 def test_cirq_native_controlled_gates_preserve_conditional_phase():
@@ -136,7 +148,8 @@ def test_cirq_native_controlled_gates_preserve_conditional_phase():
         expected = (
             cirq.Simulator(dtype=np.complex128).simulate(native, qubit_order=q).final_state_vector
         )
-        np.testing.assert_allclose(statevector(restored), expected, atol=2e-12)
+        if not arrays_close(statevector(restored), expected, atol=2e-12):
+            pytest.fail("Numerical results differ.")
 
 
 def test_pennylane_rot_and_u2_import():
@@ -147,7 +160,8 @@ def test_pennylane_rot_and_u2_import():
         tape = qml.tape.QuantumScript([qml.Hadamard(0), op], [])
         actual = statevector(from_pennylane(tape))
         expected = qml.matrix(op) @ (np.array([1, 1]) / np.sqrt(2))
-        np.testing.assert_allclose(actual, expected, atol=2e-12)
+        if not arrays_close(actual, expected, atol=2e-12):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("target", ["qiskit", "cirq"])
@@ -170,9 +184,10 @@ def test_extended_symbolic_conversion_preserves_all_u_angles(target):
         {"theta": 0.43, "phi": -0.27, "lam": 0.61},
         {"theta": -0.81, "phi": 0.14, "lam": -0.38},
     ):
-        np.testing.assert_allclose(
+        if not arrays_close(
             statevector(restored, bindings), statevector(circuit, bindings), atol=2e-12
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("alias", ["U2Gate", "U3Gate", "CU1Gate"])
@@ -192,7 +207,8 @@ def test_qiskit_legacy_aliases_preserve_matrix(alias):
     native.append(gate, list(range(gate.num_qubits)))
     restored = convert(native, source="qiskit", target="ir").value
     expected = np.asarray(Statevector.from_instruction(native).data).reshape(2, 2).T.reshape(-1)
-    np.testing.assert_allclose(statevector(restored), expected, atol=2e-12)
+    if not arrays_close(statevector(restored), expected, atol=2e-12):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["qiskit", "pennylane", "cirq"])
@@ -202,4 +218,5 @@ def test_parameter_shift_uses_independent_framework_backend(backend):
     observable, bindings = PauliString("XZ"), {"theta": 0.43}
     expected = parameter_shift(circuit, observable, bindings)
     actual = parameter_shift(circuit, observable, bindings, backend=backend)
-    assert actual["theta"] == pytest.approx(expected["theta"], abs=2e-12)
+    if actual["theta"] != pytest.approx(expected["theta"], abs=2e-12):
+        pytest.fail("Unexpected result.")

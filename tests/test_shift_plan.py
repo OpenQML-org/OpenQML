@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal
 
 
 def test_shared_scaled_parameter_shift_matches_analytic():
@@ -13,8 +14,10 @@ def test_shared_scaled_parameter_shift_matches_analytic():
     circuit = oq.Circuit(1).ry(t, 0).ry(2 * t + 0.1, 0).with_global_phase(oq.Parameter("phase"))
     bindings = {"t": 0.27, "phase": 0.32}
     gradients = oq.parameter_shift(circuit, oq.PauliString("Z"), bindings, coalesce=False)
-    assert gradients["t"] == pytest.approx(-3 * np.sin(3 * bindings["t"] + 0.1), abs=1e-12)
-    assert gradients["phase"] == 0
+    if gradients["t"] != pytest.approx(-3 * np.sin(3 * bindings["t"] + 0.1), abs=1e-12):
+        pytest.fail("Unexpected result.")
+    if gradients["phase"] != 0:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("gate", ["rx", "ry", "rz", "p", "rxx", "ryy", "rzz"])
@@ -27,9 +30,11 @@ def test_shift_matches_finite_difference(gate):
         oq.expectation(circuit, ob, {"theta": theta + eps})
         - oq.expectation(circuit, ob, {"theta": theta - eps})
     ) / (2 * eps)
-    assert oq.parameter_shift(circuit, ob, {"theta": theta})["theta"] == pytest.approx(
-        finite, abs=1e-8
-    )
+    if not (
+        oq.parameter_shift(circuit, ob, {"theta": theta})["theta"]
+        == pytest.approx(finite, abs=1e-8)
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_seeded_shots_are_independent_of_shift_batch_size():
@@ -40,12 +45,17 @@ def test_seeded_shots_are_independent_of_shift_batch_size():
     plan = oq.ShiftPlan(circuit, observable, backend=backend)
     small = plan.jacobian(rows, chunk_size=2)
     large = plan.jacobian(rows, chunk_size=7)
-    np.testing.assert_array_equal(small, large)
-    assert len(np.unique(small)) > 1
+    if not arrays_equal(small, large):
+        pytest.fail("Numerical results differ.")
+    if not (len(np.unique(small)) > 1):
+        pytest.fail("Unexpected result.")
     a, b = (plan.linearize(rows, chunk_size=size) for size in (2, 7))
-    np.testing.assert_array_equal(a.values, b.values)
-    np.testing.assert_array_equal(a.jacobian, b.jacobian)
-    assert a.submission_batches == b.submission_batches == a.circuit_evaluations
+    if not arrays_equal(a.values, b.values):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(a.jacobian, b.jacobian):
+        pytest.fail("Numerical results differ.")
+    if not (a.submission_batches == b.submission_batches == a.circuit_evaluations):
+        pytest.fail("Unexpected result.")
 
 
 def test_fixed_two_iteration_parameter_shift_addresses_each_gate():
@@ -57,10 +67,13 @@ def test_fixed_two_iteration_parameter_shift_addresses_each_gate():
     ).circuit
     plan = oq.ShiftPlan(circuit, (oq.PauliString("Z"),), backend="numpy")
     value = 0.4
-    assert plan.occurrence_count == 2
-    assert plan.jacobian({"theta": value})[0, 0, 0] == pytest.approx(-2 * np.sin(2 * value))
+    if plan.occurrence_count != 2:
+        pytest.fail("Unexpected result.")
+    if plan.jacobian({"theta": value})[0, 0, 0] != pytest.approx(-2 * np.sin(2 * value)):
+        pytest.fail("Unexpected result.")
     empty = oq.density_matrix(circuit, {"theta": np.empty(0)}, backend="numpy")
-    assert empty.shape == (0, 2, 2)
+    if empty.shape != (0, 2, 2):
+        pytest.fail("Unexpected result.")
 
 
 def test_parameter_shift_rejects_parameterized_recurrent_feedback():
@@ -138,10 +151,14 @@ def test_coalesced_products_match_independent_finite_differences(kind, columns):
         cotangents = np.linspace(-0.4, 0.5, 24).reshape(12, 2)
         actual = plan.vjp(bindings, cotangents, chunk_size=3)
         expected = np.einsum("bmp,bm->bp", reference, cotangents)
-    np.testing.assert_allclose(actual, expected, atol=3e-9, rtol=3e-9)
-    assert backend.preparations == 1
-    assert sum(backend.sizes) == 16  # Eight shifts per distinct point.
-    assert max(backend.sizes) <= 3
+    if not arrays_close(actual, expected, atol=3e-9, rtol=3e-9):
+        pytest.fail("Numerical results differ.")
+    if backend.preparations != 1:
+        pytest.fail("Unexpected result.")
+    if sum(backend.sizes) != 16:
+        pytest.fail("Unexpected result.")  # Eight shifts per distinct point.
+    if not (max(backend.sizes) <= 3):
+        pytest.fail("Unexpected result.")
 
 
 def test_lowering_derivatives_and_parameter_selection_are_reused(monkeypatch):
@@ -155,20 +172,26 @@ def test_lowering_derivatives_and_parameter_selection_are_reused(monkeypatch):
         for scale in (0.2, -0.4):
             cotangents = np.full((4, 2), scale)
             directions = np.full((4, 2), -scale)
-            np.testing.assert_allclose(
+            if not arrays_close(
                 plan.vjp(rows, cotangents, parameters=("x", "w")),
                 np.einsum("bmp,bm->bp", reference, cotangents),
                 atol=2e-12,
-            )
-            np.testing.assert_allclose(
+            ):
+                pytest.fail("Numerical results differ.")
+            if not arrays_close(
                 plan.jvp(rows, directions, parameters=("x", "w")),
                 np.einsum("bmp,bp->bm", reference, directions),
                 atol=2e-12,
-            )
-    assert backend.preparations == 1
-    assert plan.circuit is circuit and "phase" not in plan.lowered_circuit.parameters
-    assert plan.parameters == ("phase", "w", "x")
-    assert not any(isinstance(value, np.ndarray) for value in vars(plan).values())
+            ):
+                pytest.fail("Numerical results differ.")
+    if backend.preparations != 1:
+        pytest.fail("Unexpected result.")
+    if not (plan.circuit is circuit and "phase" not in plan.lowered_circuit.parameters):
+        pytest.fail("Unexpected result.")
+    if plan.parameters != ("phase", "w", "x"):
+        pytest.fail("Unexpected result.")
+    if any(isinstance(value, np.ndarray) for value in vars(plan).values()):
+        pytest.fail("Unexpected result.")
     with pytest.raises(FrozenInstanceError):
         plan.coalesce = False
     with pytest.raises(oq.ValidationError):
@@ -182,11 +205,14 @@ def test_reuse_windows_and_execution_chunks_have_independent_bounds():
     rows = [dict(x=0.3, w=0.4, phase=0.2)] * 9
     directions = np.tile([0.0, 1.0, 0.2], (9, 1))
     plan.jvp(rows, directions, chunk_size=5)
-    assert sum(backend.sizes) == 24 and max(backend.sizes) == 5
-    assert backend.sizes[-1] == 4
+    if not (sum(backend.sizes) == 24 and max(backend.sizes) == 5):
+        pytest.fail("Unexpected result.")
+    if backend.sizes[-1] != 4:
+        pytest.fail("Unexpected result.")
     before = sum(backend.sizes)
     plan.jvp(rows, directions, chunk_size=5)
-    assert sum(backend.sizes) - before == 24  # No execution results survive the call.
+    if sum(backend.sizes) - before != 24:
+        pytest.fail("Unexpected result.")  # No execution results survive the call.
 
 
 @pytest.mark.parametrize("delta", [-0.0, np.nextafter(0.0, 1.0)])
@@ -195,8 +221,10 @@ def test_binding_keys_do_not_quantize_or_merge_signed_zero(delta):
     backend = Counting()
     plan = oq.ShiftPlan(circuit, [oq.PauliString("Z")], backend=backend)
     result = plan.jvp([{"x": 0.0}, {"x": delta}], np.ones((2, 1)))
-    assert sum(backend.sizes) == 4
-    np.testing.assert_allclose(result[:, 0], -np.sin([0.0, delta]), atol=1e-14)
+    if sum(backend.sizes) != 4:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result[:, 0], -np.sin([0.0, delta]), atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_sampling_and_stateful_estimators_keep_independent_shift_requests():
@@ -205,12 +233,15 @@ def test_sampling_and_stateful_estimators_keep_independent_shift_requests():
     backend = Counting(deterministic=False)
     plan = oq.ShiftPlan(circuit, obs, backend=backend)
     result = plan.jvp(rows, np.tile([0.0, 1.0, 0.2], (6, 1)), chunk_size=3)
-    assert not plan.coalesce and sum(backend.sizes) == 48
-    assert not np.allclose(result, result[0])
+    if not (not plan.coalesce and sum(backend.sizes) == 48):
+        pytest.fail("Unexpected result.")
+    if np.allclose(result, result[0]):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="deterministic_expectations"):
         oq.ShiftPlan(circuit, obs, backend=backend, coalesce=True)
     sampled = oq.ShiftPlan(circuit, obs, backend=oq.ShotBackend(shots=16))
-    assert not sampled.coalesce
+    if sampled.coalesce:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("kind", ["jacobian", "jvp", "vjp"])
@@ -226,7 +257,8 @@ def test_all_rows_are_checked_before_any_external_work(kind):
             plan.jvp(rows, np.ones((2, 2)), chunk_size=2)
         else:
             plan.vjp(rows, np.ones((2, 1)), chunk_size=2)
-    assert backend.sizes == []
+    if backend.sizes != []:
+        pytest.fail("Unexpected result.")
 
 
 def test_layer_cannot_mix_forward_and_backward_after_backend_replacement():
@@ -250,7 +282,8 @@ def test_layer_cannot_mix_forward_and_backward_after_backend_replacement():
             output.sum().backward()
         with pytest.raises(oq.ValidationError, match="Registered backend changed"):
             layer(inputs)
-        assert sum(first.sizes) == before and second.sizes == []
+        if not (sum(first.sizes) == before and second.sizes == []):
+            pytest.fail("Unexpected result.")
     finally:
         oq.unregister_backend(first.name)
 
@@ -266,7 +299,8 @@ def test_lowered_expression_domains_are_preflighted_too():
     )
     with np.errstate(invalid="ignore"), pytest.raises(oq.ValidationError, match="expression"):
         plan.jvp([{"x": 0.3}, {"x": -0.3}], np.ones((2, 1)), chunk_size=2)
-    assert backend.sizes == []
+    if backend.sizes != []:
+        pytest.fail("Unexpected result.")
 
 
 def test_empty_batches_zero_products_and_inactive_singular_columns():
@@ -276,16 +310,20 @@ def test_empty_batches_zero_products_and_inactive_singular_columns():
     rows = [dict(x=0.0, w=0.3)] * 4
     # The path moves only w; no derivative in the singular x direction is needed.
     result = plan.jvp(rows, np.tile([0.2, 0.0], (4, 1)))
-    np.testing.assert_allclose(result[:, 0], -0.2 * np.sin(0.3), atol=2e-12)
+    if not arrays_close(result[:, 0], -0.2 * np.sin(0.3), atol=2e-12):
+        pytest.fail("Numerical results differ.")
     backend.sizes.clear()
-    np.testing.assert_array_equal(plan.vjp(rows, np.zeros((4, 1))), np.zeros((4, 2)))
-    assert backend.sizes == []
-    assert plan.jvp([], np.empty((0, 2))).shape == (0, 1)
-    assert plan.jacobian([], parameters=()).shape == (0, 1, 0)
+    if not arrays_equal(plan.vjp(rows, np.zeros((4, 1))), np.zeros((4, 2))):
+        pytest.fail("Numerical results differ.")
+    if backend.sizes != []:
+        pytest.fail("Unexpected result.")
+    if plan.jvp([], np.empty((0, 2))).shape != (0, 1):
+        pytest.fail("Unexpected result.")
+    if plan.jacobian([], parameters=()).shape != (0, 1, 0):
+        pytest.fail("Unexpected result.")
     constant = oq.ShiftPlan(oq.Circuit(1).h(0), [oq.PauliString("Z")])
-    np.testing.assert_array_equal(
-        constant.jvp({}, np.empty((5, 0)), batch_size=5), np.zeros((5, 1))
-    )
+    if not arrays_equal(constant.jvp({}, np.empty((5, 0)), batch_size=5), np.zeros((5, 1))):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -299,8 +337,10 @@ def test_invalid_plan_options_are_rejected(argument, value):
 
 
 def test_deterministic_capability_is_explicit_and_boolean():
-    assert not oq.BackendCapabilities().deterministic_expectations
-    assert oq.get_backend("numpy").capabilities.deterministic_expectations
+    if oq.BackendCapabilities().deterministic_expectations:
+        pytest.fail("Unexpected result.")
+    if not (oq.get_backend("numpy").capabilities.deterministic_expectations):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="booleans"):
         oq.BackendCapabilities(deterministic_expectations=1)
 
@@ -344,10 +384,12 @@ def test_mapped_directions_share_quantum_jobs_through_standard_transforms(framew
         return tuple(p.constant for _, op in c.walk_operations() for p in op.params)
 
     shifts = sum(angles(job) != angles(primal) for job in backend.jobs)
-    assert shifts == 8 and backend.preparations == 1
+    if not (shifts == 8 and backend.preparations == 1):
+        pytest.fail("Unexpected result.")
     jacobian = oq.ShiftPlan(circuit, obs, ("w", "phase")).jacobian([row])
     expected = np.einsum("bmp,dp->dbm", jacobian, np.asarray(directions))
-    np.testing.assert_allclose(actual, expected, atol=3e-6, rtol=3e-6)
+    if not arrays_close(actual, expected, atol=3e-6, rtol=3e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("kind", ["jacobian", "jvp", "vjp"])
@@ -382,7 +424,8 @@ def test_noisy_measurement_feedback_occurrences_match_finite_differences(kind):
         cotangents = np.linspace(-0.3, 0.4, 12).reshape(6, 2)
         actual = plan.vjp(rows, cotangents, chunk_size=3)
         expected = np.einsum("bmp,bm->bp", finite, cotangents)
-    np.testing.assert_allclose(actual, expected, atol=4e-9, rtol=4e-9)
+    if not arrays_close(actual, expected, atol=4e-9, rtol=4e-9):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["qiskit", "pennylane", "cirq"])
@@ -394,20 +437,23 @@ def test_sdk_shift_plan_reuse_and_imported_source_ownership(backend):
         exported = oq.convert(circuit, target=backend).value
         circuit = oq.convert(exported, source=backend, target="ir").value
     plan = oq.ShiftPlan(circuit, obs, ("w", "phase", "x"), backend=backend)
-    assert plan.coalesce
+    if not (plan.coalesce):
+        pytest.fail("Unexpected result.")
     reference = oq.ShiftPlan(circuit, obs, plan.parameters, coalesce=False).jacobian(rows)
     directions = np.linspace(0.1, 0.7, 9).reshape(3, 3)
     cotangents = np.linspace(-0.4, 0.2, 6).reshape(3, 2)
-    np.testing.assert_allclose(
+    if not arrays_close(
         plan.jvp(rows, directions, chunk_size=3),
         np.einsum("bmp,bp->bm", reference, directions),
         atol=2e-11,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         plan.vjp(rows, cotangents, chunk_size=3),
         np.einsum("bmp,bm->bp", reference, cotangents),
         atol=2e-11,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("change", ["wire", "symbol"])
@@ -423,7 +469,8 @@ def test_invalid_backend_lowering_fails_during_plan_preparation(change):
     backend = Invalid()
     with pytest.raises(oq.ValidationError, match="preserve wires and parameter names"):
         oq.ShiftPlan(oq.Circuit(1).ry(oq.Parameter("x"), 0), [oq.PauliString("Z")], backend=backend)
-    assert not backend.sizes
+    if backend.sizes:
+        pytest.fail("Unexpected result.")
 
 
 def test_registered_backend_replacement_requires_plan_recreation():
@@ -438,8 +485,10 @@ def test_registered_backend_replacement_requires_plan_recreation():
         oq.register_backend(second, replace=True)
         with pytest.raises(oq.ValidationError, match="Registered backend changed"):
             named.jvp([{"x": 0.3}], [[0.1]])
-        assert first.sizes == second.sizes == []
-        np.testing.assert_allclose(pinned.jvp([{"x": 0.3}], [[0.1]]), [[-0.1 * np.sin(0.3)]])
+        if not (first.sizes == second.sizes == []):
+            pytest.fail("Unexpected result.")
+        if not arrays_close(pinned.jvp([{"x": 0.3}], [[0.1]]), [[-0.1 * np.sin(0.3)]]):
+            pytest.fail("Numerical results differ.")
     finally:
         oq.unregister_backend(first.name)
 
@@ -452,4 +501,5 @@ def test_backend_cannot_enable_reuse_then_drop_its_determinism_contract():
     backend.capabilities = oq.BackendCapabilities(native_expectations=True)
     with pytest.raises(oq.ValidationError, match="determinism changed"):
         plan.jvp([{"x": 0.3}], [[0.1]])
-    assert backend.sizes == []
+    if backend.sizes != []:
+        pytest.fail("Unexpected result.")

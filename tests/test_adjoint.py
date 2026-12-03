@@ -23,6 +23,7 @@ from openqml import (
     parameter_shift_jacobian,
     parameter_shift_vjp,
 )
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 PARAMETRIC = ("rx", "ry", "rz", "p", "crx", "cry", "crz", "cp", "rxx", "ryy", "rzz", "u")
 OBSERVABLES = (
@@ -86,7 +87,8 @@ def test_all_parametric_gates_against_five_point_derivatives(gate):
                 @ expectations(circuit, OBSERVABLES, row | {name: row[name] + shift * h})
             )
         expected.append((values[0] - 8 * values[1] + 8 * values[2] - values[3]) / (12 * h))
-    np.testing.assert_allclose(result, expected, atol=3e-11, rtol=1e-10)
+    if not arrays_close(result, expected, atol=3e-11, rtol=1e-10):
+        pytest.fail("Numerical results differ.")
 
 
 def test_shared_nonlinear_symbols_multi_parameter_gates_and_selected_order():
@@ -101,34 +103,43 @@ def test_shared_nonlinear_symbols_multi_parameter_gates_and_selected_order():
     tangents = np.array([[0.2, 0.7, -0.3], [0.4, -0.3, 0.2]])
     actual = adjoint_vjp(circuit, OBSERVABLES, rows, cotangents, parameters=names)
     jacobian = parameter_shift_jacobian(circuit, OBSERVABLES, rows, parameters=names)
-    np.testing.assert_allclose(actual, np.einsum("bmp,bm->bp", jacobian, cotangents), atol=2e-12)
-    np.testing.assert_array_equal(actual[:, 1], 0)
+    if not arrays_close(actual, np.einsum("bmp,bm->bp", jacobian, cotangents), atol=2e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(actual[:, 1], 0):
+        pytest.fail("Numerical results differ.")
     direction = adjoint_jvp(circuit, OBSERVABLES, rows, tangents, parameters=names)
-    np.testing.assert_allclose(direction, np.einsum("bmp,bp->bm", jacobian, tangents), atol=2e-12)
-    np.testing.assert_allclose(
+    if not arrays_close(direction, np.einsum("bmp,bp->bm", jacobian, tangents), atol=2e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         np.sum(direction * cotangents, axis=1), np.sum(actual * tangents, axis=1), atol=2e-12
-    )
-    assert circuit.to_json() == snapshot
+    ):
+        pytest.fail("Numerical results differ.")
+    if circuit.to_json() != snapshot:
+        pytest.fail("Unexpected result.")
 
 
 def test_constant_phase_empty_rows_and_zero_products_do_not_evolve_states(monkeypatch):
     import openqml.adjoint as engine
 
     def fail(*args, **kwargs):
-        raise AssertionError("A zero gradient evolved a state.")
+        pytest.fail("A zero gradient evolved a state.")
 
     monkeypatch.setattr(engine, "_forward", fail)
     phase = Circuit(1).h(0).with_global_phase(Parameter("phase"))
-    np.testing.assert_array_equal(
-        adjoint_vjp(phase, [PauliString("Y")], [{"phase": 0.4}], [[1]]), [[0]]
-    )
+    if not arrays_equal(adjoint_vjp(phase, [PauliString("Y")], [{"phase": 0.4}], [[1]]), [[0]]):
+        pytest.fail("Numerical results differ.")
     circuit = Circuit(1).ry(Parameter("weight"), 0)
     obs, rows = [PauliString("Z")], [{"weight": 0.3}]
-    assert adjoint_vjp(circuit, obs, [], np.empty((0, 1))).shape == (0, 1)
-    assert adjoint_jvp(circuit, obs, [], np.empty((0, 1))).shape == (0, 1)
-    np.testing.assert_array_equal(adjoint_vjp(circuit, obs, rows, [[0]]), [[0]])
-    np.testing.assert_array_equal(adjoint_jvp(circuit, obs, rows, [[0]]), [[0]])
-    assert adjoint_vjp(circuit, obs, rows, [[1]], parameters=[]).shape == (1, 0)
+    if adjoint_vjp(circuit, obs, [], np.empty((0, 1))).shape != (0, 1):
+        pytest.fail("Unexpected result.")
+    if adjoint_jvp(circuit, obs, [], np.empty((0, 1))).shape != (0, 1):
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(adjoint_vjp(circuit, obs, rows, [[0]]), [[0]]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(adjoint_jvp(circuit, obs, rows, [[0]]), [[0]]):
+        pytest.fail("Numerical results differ.")
+    if adjoint_vjp(circuit, obs, rows, [[1]], parameters=[]).shape != (1, 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_state_work_is_linear_and_live_vectors_do_not_grow_with_depth(monkeypatch):
@@ -154,10 +165,13 @@ def test_state_work_is_linear_and_live_vectors_do_not_grow_with_depth(monkeypatc
         for i in range(depth):
             circuit = circuit.ry(Parameter("weight") / depth, i % 2)
         result = adjoint_vjp(circuit, [PauliString("ZZ")], [{"weight": 0.4}], [[1]])
-        np.testing.assert_allclose(result, [[-np.cos(0.2) * np.sin(0.2)]], atol=2e-12)
-        assert calls <= 3 * depth
+        if not arrays_close(result, [[-np.cos(0.2) * np.sin(0.2)]], atol=2e-12):
+            pytest.fail("Numerical results differ.")
+        if not (calls <= 3 * depth):
+            pytest.fail("Unexpected result.")
         peaks.append(live)
-    assert max(peaks) <= 7 and peaks[1] <= peaks[0] + 1
+    if not (max(peaks) <= 7 and peaks[1] <= peaks[0] + 1):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("method", [adjoint_vjp, adjoint_jvp])
@@ -272,11 +286,12 @@ def test_imported_programs_share_the_adjoint_ir_path(framework):
     rows = [dict.fromkeys(restored.parameters, 0.3)]
     observables = [PauliString("ZZ"), PauliString("YX")]
     cotangents = [[0.2, 0.8]]
-    np.testing.assert_allclose(
+    if not arrays_close(
         adjoint_vjp(restored, observables, rows, cotangents),
         parameter_shift_vjp(source, observables, rows, cotangents),
         atol=2e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_adjoint_broadcasts_joint_gradients_and_forward_ad_without_shifts(monkeypatch):
@@ -304,9 +319,11 @@ def test_torch_adjoint_broadcasts_joint_gradients_and_forward_ad_without_shifts(
     reference = torch.cos(torch.sin(inputs) + inputs * w + w**2)
     got = torch.autograd.grad(actual.sum(), (weights, inputs))
     expected = torch.autograd.grad(reference.sum(), (weights, inputs))
-    torch.testing.assert_close(actual, reference, atol=2e-12, rtol=2e-12)
+    if not tensors_close(actual, reference, atol=2e-12, rtol=2e-12):
+        pytest.fail("Numerical results differ.")
     for a, b in zip(got, expected, strict=True):
-        torch.testing.assert_close(a, b, atol=2e-12, rtol=2e-12)
+        if not tensors_close(a, b, atol=2e-12, rtol=2e-12):
+            pytest.fail("Numerical results differ.")
     with torch.autograd.forward_ad.dual_level():
         dual_x = torch.autograd.forward_ad.make_dual(inputs, torch.full_like(inputs, 0.2))
         dual_w = torch.autograd.forward_ad.make_dual(weights, torch.full_like(weights, 0.1))
@@ -314,9 +331,12 @@ def test_torch_adjoint_broadcasts_joint_gradients_and_forward_ad_without_shifts(
         _, expected_tangent = torch.autograd.forward_ad.unpack_dual(
             torch.cos(torch.sin(dual_x) + dual_x * dual_w[..., 1:] + dual_w[..., 1:] ** 2)
         )
-    torch.testing.assert_close(primal, reference, atol=2e-12, rtol=2e-12)
-    torch.testing.assert_close(tangent, expected_tangent, atol=2e-12, rtol=2e-12)
-    assert layer.checkpoint().spec == adapted_checkpoint().spec
+    if not tensors_close(primal, reference, atol=2e-12, rtol=2e-12):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(tangent, expected_tangent, atol=2e-12, rtol=2e-12):
+        pytest.fail("Numerical results differ.")
+    if layer.checkpoint().spec != adapted_checkpoint().spec:
+        pytest.fail("Unexpected result.")
 
 
 def test_torch_adjoint_checkpoint_freezing_and_one_optimizer():
@@ -336,8 +356,10 @@ def test_torch_adjoint_checkpoint_freezing_and_one_optimizer():
         optimizer.zero_grad()
         model(torch.ones(3, 2, dtype=torch.float64)).square().mean().backward()
         optimizer.step()
-    assert all(not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True))
-    assert quantum.to_spec() == checkpoint.spec
+    if not (all(not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True))):
+        pytest.fail("Unexpected result.")
+    if quantum.to_spec() != checkpoint.spec:
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_adjoint_jit_broadcasts_directional_products_and_vmap():
@@ -360,20 +382,25 @@ def test_jax_adjoint_jit_broadcasts_directional_products_and_vmap():
         def reference(w, x):
             return jnp.cos(jnp.sin(x) + x * w[..., 1:] + w[..., 1:] ** 2)
 
-        np.testing.assert_allclose(
+        if not arrays_close(
             jax.jit(layer)(weights, inputs), reference(weights, inputs), atol=2e-12
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         actual = jax.jit(jax.grad(lambda w, x: layer(w, x).sum(), argnums=(0, 1)))(weights, inputs)
         expected = jax.grad(lambda w, x: reference(w, x).sum(), argnums=(0, 1))(weights, inputs)
         for a, b in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(a, b, atol=2e-12)
+            if not arrays_close(a, b, atol=2e-12):
+                pytest.fail("Numerical results differ.")
         tangents = jnp.full_like(weights, 0.1), jnp.full_like(inputs, 0.2)
         primal, direction = jax.jit(layer.jvp)(weights, inputs, *tangents)
         expected_primal, expected_direction = jax.jvp(reference, (weights, inputs), tangents)
-        np.testing.assert_allclose(primal, expected_primal, atol=2e-12)
-        np.testing.assert_allclose(direction, expected_direction, atol=2e-12)
+        if not arrays_close(primal, expected_primal, atol=2e-12):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(direction, expected_direction, atol=2e-12):
+            pytest.fail("Numerical results differ.")
         mapped = jax.jit(jax.vmap(jax.grad(lambda w: layer(w, inputs[0]).sum())))(weights[:, 0])
-        np.testing.assert_allclose(mapped, expected[0][:, 0], atol=2e-12)
+        if not arrays_close(mapped, expected[0][:, 0], atol=2e-12):
+            pytest.fail("Numerical results differ.")
 
 
 def test_flax_adjoint_classical_weight_generator_uses_one_optax_tree():
@@ -401,11 +428,13 @@ def test_flax_adjoint_classical_weight_generator_uses_one_optax_tree():
             ).mean()
 
         gradients = jax.jit(jax.grad(loss))(params)
-        assert all(np.any(np.asarray(g) != 0) for g in gradients.values())
+        if not (all(np.any(np.asarray(g) != 0) for g in gradients.values())):
+            pytest.fail("Unexpected result.")
         optimizer = optax.adam(0.01)
         updates, _ = optimizer.update(gradients, optimizer.init(params), params)
         updated = optax.apply_updates(params, updates)
-        assert float(loss(updated)) < float(loss(params))
+        if not (float(loss(updated)) < float(loss(params))):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("interface", ["torch", "jax"])

@@ -5,6 +5,7 @@ import pytest
 
 from openqml import Circuit, ClassicalCondition, Parameter, PauliString, ValidationError, convert
 from openqml.interfaces._spec import numeric_rows, prepare_layer
+from tests._comparison import arrays_close, tensors_close
 
 INPUTS = ("unused_input", "feature")
 WEIGHTS = ("unused_weight", "weight")
@@ -74,10 +75,14 @@ def test_preparation_preserves_source_and_reports_actual_executable_program():
         optimize=True,
         optimization_options={"max_passes": 2},
     )
-    assert inputs == INPUTS and weights == WEIGHTS and obs == (PauliString("Z"),)
-    assert len(source.operations) == 5 and len(compiled.operations) == 1
-    assert set(report.removed_parameters) == {"unused_input", "unused_weight"}
-    assert report.circuit is compiled
+    if not (inputs == INPUTS and weights == WEIGHTS and obs == (PauliString("Z"),)):
+        pytest.fail("Unexpected result.")
+    if not (len(source.operations) == 5 and len(compiled.operations) == 1):
+        pytest.fail("Unexpected result.")
+    if set(report.removed_parameters) != {"unused_input", "unused_weight"}:
+        pytest.fail("Unexpected result.")
+    if report.circuit is not compiled:
+        pytest.fail("Unexpected result.")
     _, _, _, unchanged, report = prepare_layer(
         source,
         INPUTS,
@@ -86,7 +91,8 @@ def test_preparation_preserves_source_and_reports_actual_executable_program():
         optimize=False,
         optimization_options=None,
     )
-    assert unchanged is source and report is None
+    if not (unchanged is source and report is None):
+        pytest.fail("Unexpected result.")
 
 
 class CountingBackend:
@@ -117,20 +123,27 @@ def test_torch_keeps_shapes_outputs_and_gradient_columns(backend, effects):
     w = torch.tensor([-0.3, 0.7], dtype=torch.float64, requires_grad=True)
     output = torch.func.functional_call(layer, {"weights": w}, (x,))
     expected = torch.ones_like(x[..., 1:]) if effects else torch.cos(x[..., 1:] * w[1])
-    torch.testing.assert_close(output, expected)
+    if not tensors_close(output, expected):
+        pytest.fail("Numerical results differ.")
     actual = torch.autograd.grad(output.sum(), (x, w))
     if effects:
-        torch.testing.assert_close(actual[0], torch.zeros_like(x))
-        torch.testing.assert_close(actual[1], torch.zeros_like(w))
+        if not tensors_close(actual[0], torch.zeros_like(x)):
+            pytest.fail("Numerical results differ.")
+        if not tensors_close(actual[1], torch.zeros_like(w)):
+            pytest.fail("Numerical results differ.")
     else:
         reference = torch.autograd.grad(expected.sum(), (x, w))
         for a, b in zip(actual, reference, strict=True):
-            torch.testing.assert_close(a, b, atol=1e-11, rtol=1e-11)
-    assert layer.source_circuit is c and layer.weights.shape == (2,)
-    assert layer.optimization.removed_parameters == ("unused_input", "unused_weight")
-    torch.testing.assert_close(
+            if not tensors_close(a, b, atol=1e-11, rtol=1e-11):
+                pytest.fail("Numerical results differ.")
+    if not (layer.source_circuit is c and layer.weights.shape == (2,)):
+        pytest.fail("Unexpected result.")
+    if layer.optimization.removed_parameters != ("unused_input", "unused_weight"):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(
         layer(torch.empty(0, 2, dtype=torch.float64)), torch.empty(0, 1, dtype=torch.float64)
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "numpy"])
@@ -150,13 +163,17 @@ def test_torch_all_removed_and_large_unused_values_return_differentiable_zeros(b
     with torch.no_grad():
         layer.weights.fill_(1e300)
     out = layer(x)
-    torch.testing.assert_close(out, torch.ones_like(out))
+    if not tensors_close(out, torch.ones_like(out)):
+        pytest.fail("Numerical results differ.")
     dx, dw = torch.autograd.grad(out.sum(), (x, layer.weights), create_graph=backend == "torch")
-    torch.testing.assert_close(dx, torch.zeros_like(x))
-    torch.testing.assert_close(dw, torch.zeros_like(layer.weights))
+    if not tensors_close(dx, torch.zeros_like(x)):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(dw, torch.zeros_like(layer.weights)):
+        pytest.fail("Numerical results differ.")
     if backend == "torch":
         second = torch.autograd.grad(dx.sum() + dw.sum(), (x, layer.weights))
-        assert all(torch.count_nonzero(t) == 0 for t in second)
+        if not (all(torch.count_nonzero(t) == 0 for t in second)):
+            pytest.fail("Unexpected result.")
 
 
 def test_torch_optimized_native_gradgradcheck_compile_and_checkpoint():
@@ -173,18 +190,24 @@ def test_torch_optimized_native_gradgradcheck_compile_and_checkpoint():
     def function(x, w):
         return torch.func.functional_call(layer, {"weights": w}, (x,))
 
-    assert torch.autograd.gradcheck(function, (x, w))
-    assert torch.autograd.gradgradcheck(function, (x, w))
+    if not (torch.autograd.gradcheck(function, (x, w))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(function, (x, w))):
+        pytest.fail("Unexpected result.")
     compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
-    torch.testing.assert_close(compiled(x), plain(x))
-    assert compiled(x).shape == (1, 1)
+    if not tensors_close(compiled(x), plain(x)):
+        pytest.fail("Numerical results differ.")
+    if compiled(x).shape != (1, 1):
+        pytest.fail("Unexpected result.")
     optimizer = torch.optim.Adam(layer.parameters(), lr=0.01)
     for _ in range(2):
         optimizer.zero_grad()
         layer(x).sum().backward()
         optimizer.step()
-    assert optimizer.state[layer.weights]["exp_avg"].shape == (2,)
-    assert optimizer.state[layer.weights]["exp_avg"][0] == 0
+    if optimizer.state[layer.weights]["exp_avg"].shape != (2,):
+        pytest.fail("Unexpected result.")
+    if optimizer.state[layer.weights]["exp_avg"][0] != 0:
+        pytest.fail("Unexpected result.")
 
 
 def test_external_removed_symbols_submit_no_shifted_jobs():
@@ -197,11 +220,15 @@ def test_external_removed_symbols_submit_no_shifted_jobs():
     )
     x = torch.tensor([[0.2, 0.4]], dtype=torch.float64, requires_grad=True)
     layer(x).sum().backward()
-    assert len(backend.jobs) == 3  # one primal + two shared shifts of the active angle
-    assert all(len(c.operations) == 1 for c in backend.jobs)
-    assert numeric_rows(layer, np.array([0.3, 0.7]), np.array([[0.2, 0.4]])) == [
-        {"feature": 0.4, "weight": 0.7}
-    ]
+    if len(backend.jobs) != 3:
+        pytest.fail("Unexpected result.")  # one primal + two shared shifts of the active angle
+    if not (all(len(c.operations) == 1 for c in backend.jobs)):
+        pytest.fail("Unexpected result.")
+    if not (
+        numeric_rows(layer, np.array([0.3, 0.7]), np.array([[0.2, 0.4]]))
+        == [{"feature": 0.4, "weight": 0.7}]
+    ):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "numpy"])
@@ -220,9 +247,11 @@ def test_torch_forward_ad_retains_source_tangent_order(backend):
         dual_w = torch.autograd.forward_ad.make_dual(w, dw)
         result = torch.func.functional_call(layer, {"weights": dual_w}, (dual_x,))
         primal, tangent = torch.autograd.forward_ad.unpack_dual(result)
-    torch.testing.assert_close(primal, torch.cos(x[:, 1:] * w[1]))
+    if not tensors_close(primal, torch.cos(x[:, 1:] * w[1])):
+        pytest.fail("Numerical results differ.")
     expected = -torch.sin(x[:, 1:] * w[1]) * (dx[:, 1:] * w[1] + x[:, 1:] * dw[1])
-    torch.testing.assert_close(tangent, expected, atol=1e-11, rtol=1e-11)
+    if not tensors_close(tangent, expected, atol=1e-11, rtol=1e-11):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["jax", "numpy"])
@@ -241,23 +270,28 @@ def test_jax_optimized_jit_vmap_vjp_jvp_and_native_hessian(backend, constant):
     def reference(w, x):
         return jnp.ones(x.shape[:-1] + (1,)) if constant else jnp.cos(x[..., 1:] * w[1])
 
-    np.testing.assert_allclose(jax.jit(layer)(w, x), reference(w, x), atol=2e-7)
-    np.testing.assert_allclose(
+    if not arrays_close(jax.jit(layer)(w, x), reference(w, x), atol=2e-7):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         jax.jit(jax.vmap(layer, in_axes=(None, 0)))(w, x), reference(w, x), atol=2e-7
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     actual = jax.jit(jax.grad(lambda w, x: layer(w, x).sum(), argnums=(0, 1)))(w, x)
     expected = jax.grad(lambda w, x: reference(w, x).sum(), argnums=(0, 1))(w, x)
     for a, b in zip(actual, expected, strict=True):
-        np.testing.assert_allclose(a, b, atol=3e-7)
+        if not arrays_close(a, b, atol=3e-7):
+            pytest.fail("Numerical results differ.")
     dw, dx = jnp.full_like(w, 0.2), jnp.full_like(x, 0.3)
     actual = jax.jit(layer.jvp)(w, x, dw, dx)
     expected = jax.jvp(reference, (w, x), (dw, dx))
     for a, b in zip(actual, expected, strict=True):
-        np.testing.assert_allclose(a, b, atol=3e-7)
+        if not arrays_close(a, b, atol=3e-7):
+            pytest.fail("Numerical results differ.")
     if backend == "jax":
         actual = jax.jit(jax.hessian(lambda w: layer(w, x).sum()))(w)
         expected = jax.hessian(lambda w: reference(w, x).sum())(w)
-        np.testing.assert_allclose(actual, expected, atol=3e-7)
+        if not arrays_close(actual, expected, atol=3e-7):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["jax", "numpy"])
@@ -280,15 +314,19 @@ def test_flax_parameter_tree_and_optimizer_survive_elimination(backend):
         optimization_options={"max_passes": 2},
     )
     params = plain.init(jax.random.key(3), x)
-    np.testing.assert_allclose(module.apply(params, x), plain.apply(params, x), atol=2e-7)
+    if not arrays_close(module.apply(params, x), plain.apply(params, x), atol=2e-7):
+        pytest.fail("Numerical results differ.")
     optimizer = optax.adam(0.01)
     state = optimizer.init(params)
     gradient = jax.jit(jax.grad(lambda p: module.apply(p, x).sum()))(params)
-    assert gradient["params"]["weights"].shape == (2,)
-    assert gradient["params"]["weights"][0] == 0
+    if gradient["params"]["weights"].shape != (2,):
+        pytest.fail("Unexpected result.")
+    if gradient["params"]["weights"][0] != 0:
+        pytest.fail("Unexpected result.")
     updates, _ = optimizer.update(gradient, state, params)
     updated = optax.apply_updates(params, updates)
-    assert updated["params"]["weights"].shape == (2,)
+    if updated["params"]["weights"].shape != (2,):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "cirq", "openqasm3"])
@@ -306,13 +344,17 @@ def test_imported_program_optimizes_for_training_and_exports_back(framework):
         else QuantumProgram.capture(native)
     )
     layer = QuantumLayer.from_program(program, INPUTS, optimize=True, dtype=torch.float64)
-    assert set(layer.weight_parameters) == set(WEIGHTS)
-    assert layer.optimization.after.gates == 1
+    if set(layer.weight_parameters) != set(WEIGHTS):
+        pytest.fail("Unexpected result.")
+    if layer.optimization.after.gates != 1:
+        pytest.fail("Unexpected result.")
     result = convert(layer.circuit, target=framework)
-    assert result.value is not None
+    if result.value is None:
+        pytest.fail("Unexpected result.")
     x = torch.tensor([[0.2, 0.4]], dtype=torch.float64, requires_grad=True)
     layer(x).sum().backward()
-    assert x.grad[0, 0] == 0 and layer.weights.grad.shape == (2,)
+    if not (x.grad[0, 0] == 0 and layer.weights.grad.shape == (2,)):
+        pytest.fail("Unexpected result.")
 
 
 def test_layer_optimization_limit_is_checked_before_training():
@@ -329,4 +371,5 @@ def test_layer_optimization_limit_is_checked_before_training():
             optimize=True,
             optimization_options={"max_operations": 1},
         )
-    assert exc.value.diagnostics[0].code == "OPTIMIZATION_LIMIT"
+    if exc.value.diagnostics[0].code != "OPTIMIZATION_LIMIT":
+        pytest.fail("Unexpected result.")

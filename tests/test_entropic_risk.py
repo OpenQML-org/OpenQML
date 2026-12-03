@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 
 def test_binary_kl_reference_and_funded_execution():
@@ -24,9 +25,12 @@ def test_binary_kl_reference_and_funded_execution():
     result = oq.finance.entropic_value_at_risk(
         -returns[:, 0], probabilities=[p, 1 - p], confidence=confidence
     )
-    np.testing.assert_allclose(result.worst_probabilities, worst, atol=2e-14)
-    np.testing.assert_allclose(result.value, worst @ -returns[:, 0], atol=2e-14)
-    np.testing.assert_allclose(result.relative_entropy, rho, atol=1e-13)
+    if not arrays_close(result.worst_probabilities, worst, atol=2e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.value, worst @ -returns[:, 0], atol=2e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.relative_entropy, rho, atol=1e-13):
+        pytest.fail("Numerical results differ.")
     paths = oq.finance.ScenarioPlan(returns)
     decision = paths.execution_decision(
         [p, 1 - p],
@@ -37,9 +41,12 @@ def test_binary_kl_reference_and_funded_execution():
         risk_measure="evar",
         confidence=confidence,
     )
-    assert 0 < decision.scale < 1
-    np.testing.assert_allclose(decision.cash + decision.positions.sum() + decision.costs, 1)
-    np.testing.assert_allclose(worst @ (decision.costs - returns @ decision.positions), 0.03)
+    if not (0 < decision.scale < 1):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(decision.cash + decision.positions.sum() + decision.costs, 1):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(worst @ (decision.costs - returns @ decision.positions), 0.03):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError, match="radius zero"):
         paths.execution_decision([p, 1 - p], [1.0], risk_measure="evar", radius=0.1)
 
@@ -48,12 +55,17 @@ def test_saturation_support_normalization_and_rectangular_tree():
     x = np.array([2.0, 2.0, -7.0, 1e300])
     p = np.array([[1.0, 3.0, 6.0, 0.0], [0.0, 0.0, 8.0, 0.0]])
     peak = oq.finance.entropic_value_at_risk(x, probabilities=p, confidence=0.9)
-    np.testing.assert_allclose(peak.value, [2.0, -7.0])
-    np.testing.assert_allclose(peak.worst_probabilities, [[0.25, 0.75, 0, 0], [0, 0, 1, 0]])
-    np.testing.assert_allclose(peak.relative_entropy, [-np.log(0.4), 0.0])
+    if not arrays_close(peak.value, [2.0, -7.0]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(peak.worst_probabilities, [[0.25, 0.75, 0, 0], [0, 0, 1, 0]]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(peak.relative_entropy, [-np.log(0.4), 0.0]):
+        pytest.fail("Numerical results differ.")
     mean = oq.finance.entropic_value_at_risk(x, probabilities=p, confidence=0)
-    np.testing.assert_allclose(mean.value, [-3.4, -7])
-    np.testing.assert_allclose(mean.relative_entropy, 0)
+    if not arrays_close(mean.value, [-3.4, -7]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(mean.relative_entropy, 0):
+        pytest.fail("Numerical results differ.")
     tree = oq.finance.ScenarioTreePlan(
         [[[-0.1], [-0.2]], [[-0.1], [0.2]], [[0.1], [0.3]], [[0.1], [-0.2]]],
         [[0, 1, 0], [0, 1, 1], [0, 2, 2], [0, 2, 3]],
@@ -64,9 +76,10 @@ def test_saturation_support_normalization_and_rectangular_tree():
     def risk(x, p):
         return oq.finance.entropic_value_at_risk(x, probabilities=p, confidence=0.18).value
 
-    np.testing.assert_allclose(
+    if not arrays_close(
         nested.value, risk([risk(losses[:2], mass[:2]), risk(losses[2:], mass[2:])], [0.5, 0.5])
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError):
         oq.finance.entropic_value_at_risk([1.0, 2.0], probabilities=[0.0, 0.0])
     with pytest.raises(oq.ResourceError):
@@ -82,9 +95,12 @@ def test_torch_risk_envelope_and_implicit_curvature():
         return oq.finance.entropic_value_at_risk(x, probabilities=p, confidence=0.25)
 
     result = risk(x, p)
-    torch.testing.assert_close(torch.autograd.grad(result.value, x)[0], result.worst_probabilities)
-    assert torch.autograd.gradgradcheck(lambda x, p: risk(x, p).value, (x, p))
-    assert torch.autograd.gradcheck(lambda x, p: risk(x, p).worst_probabilities, (x, p))
+    if not tensors_close(torch.autograd.grad(result.value, x)[0], result.worst_probabilities):
+        pytest.fail("Numerical results differ.")
+    if not (torch.autograd.gradgradcheck(lambda x, p: risk(x, p).value, (x, p))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradcheck(lambda x, p: risk(x, p).worst_probabilities, (x, p))):
+        pytest.fail("Unexpected result.")
 
 
 def test_jitted_born_distribution_gradient_matches_finite_differences():
@@ -103,7 +119,8 @@ def test_jitted_born_distribution_gradient_matches_finite_differences():
 
     gradient = jax.jit(jax.grad(lambda a: risk(a, "jax")))(jnp.asarray(0.9))
     reference = (risk(0.90001, "numpy") - risk(0.89999, "numpy")) / 0.00002
-    np.testing.assert_allclose(gradient, reference, atol=2e-6)
+    if not arrays_close(gradient, reference, atol=2e-6):
+        pytest.fail("Numerical results differ.")
     jax.clear_caches()
 
 
@@ -126,16 +143,19 @@ def test_asset_attribution_sums_to_risk_and_deviation_for_batched_paths():
             return plan.entropic_attribution(p, w, step=step, confidence=0.27)
 
         result = attribute(weights)
-        np.testing.assert_allclose(result.contributions.sum(axis=-1), result.risk.value)
+        if not arrays_close(result.contributions.sum(axis=-1), result.risk.value):
+            pytest.fail("Numerical results differ.")
         nominal = -p @ returns @ weights
-        np.testing.assert_allclose(
+        if not arrays_close(
             result.deviation_contributions.sum(axis=-1), result.risk.value - nominal
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         for asset, bump in enumerate(np.eye(2) * 1e-6):
             derivative = (
                 attribute(weights + bump).risk.value - attribute(weights - bump).risk.value
             ) / 2e-6
-            np.testing.assert_allclose(result.marginal[:, asset], derivative, atol=1e-9)
+            if not arrays_close(result.marginal[:, asset], derivative, atol=1e-9):
+                pytest.fail("Numerical results differ.")
 
 
 def test_rare_extreme_low_loss_preserves_distinct_supported_maxima():
@@ -147,7 +167,7 @@ def test_rare_extreme_low_loss_preserves_distinct_supported_maxima():
     binary = oq.finance.entropic_value_at_risk(
         [0, 1], probabilities=p[1:], confidence=1 - (1 - confidence) / p[1:].sum()
     )
-    np.testing.assert_allclose(
-        risk.worst_probabilities, [0, *binary.worst_probabilities], rtol=2e-13
-    )
-    np.testing.assert_allclose(risk.value / 1e-100, binary.value, rtol=2e-13)
+    if not arrays_close(risk.worst_probabilities, [0, *binary.worst_probabilities], rtol=2e-13):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(risk.value / 1e-100, binary.value, rtol=2e-13):
+        pytest.fail("Numerical results differ.")

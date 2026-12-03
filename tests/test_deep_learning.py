@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import openqml as q
+from tests._comparison import arrays_close
 
 
 def ry(angle):
@@ -18,7 +19,8 @@ def rz(angle):
 
 
 def channel_reference(plan, weights, inputs):
-    assert plan.num_qubits == 2
+    if plan.num_qubits != 2:
+        pytest.fail("Unexpected result.")
     psi = np.kron(ry(inputs[0])[:, 0], ry(inputs[1])[:, 0])
     rho = np.outer(psi, psi.conj())
     values = dict(zip(plan.spec.weight_parameters, weights, strict=True))
@@ -56,11 +58,16 @@ def test_persistent_deep_quantum_state_matches_independent_cptp_channel(reupload
     bindings.update(zip(plan.spec.input_parameters, inputs, strict=True))
     density = q.density_matrix(plan.spec.circuit, bindings, backend="numpy").reshape(2, 4, 2, 4)
     data = density[0, :, 0, :] + density[1, :, 1, :]
-    np.testing.assert_allclose(data, channel_reference(plan, weights, inputs), atol=3e-14)
-    assert np.trace(data) == pytest.approx(1)
-    assert np.linalg.eigvalsh(data).min() >= -1e-14
-    np.testing.assert_allclose(density[1, :, 1, :], 0, atol=1e-15)
-    assert plan.to_dict()["postselection"] is False
+    if not arrays_close(data, channel_reference(plan, weights, inputs), atol=3e-14):
+        pytest.fail("Numerical results differ.")
+    if np.trace(data) != pytest.approx(1):
+        pytest.fail("Unexpected result.")
+    if not (np.linalg.eigvalsh(data).min() >= -1e-14):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(density[1, :, 1, :], 0, atol=1e-15):
+        pytest.fail("Numerical results differ.")
+    if plan.to_dict()["postselection"] is not False:
+        pytest.fail("Unexpected result.")
 
 
 def test_identity_growth_preserves_trained_quantum_state_and_named_parameters():
@@ -68,21 +75,25 @@ def test_identity_growth_preserves_trained_quantum_state_and_named_parameters():
     weights = np.random.default_rng(7).normal(0, 0.4, plan.num_parameters)
     checkpoint = q.LayerCheckpoint(plan.spec, tuple(weights))
     grown, saved = plan.grow(checkpoint, add_blocks=3, seed=13)
-    assert saved.weights[: plan.num_parameters] == checkpoint.weights
+    if saved.weights[: plan.num_parameters] != checkpoint.weights:
+        pytest.fail("Unexpected result.")
     for inputs in ([0.1, -0.8], [0.5, 0.7]):
-        np.testing.assert_allclose(
+        if not arrays_close(
             channel_reference(grown, saved.weights, inputs),
             channel_reference(plan, weights, inputs),
             atol=2e-14,
-        )
-    assert grown.depth == 5 and grown.to_dict()["physical_qubits"] == 3
+        ):
+            pytest.fail("Numerical results differ.")
+    if not (grown.depth == 5 and grown.to_dict()["physical_qubits"] == 3):
+        pytest.fail("Unexpected result.")
     initial = plan.initial_weights(seed=4)
     expected = np.kron(ry(0.4)[:, 0], ry(0.7)[:, 0])
-    np.testing.assert_allclose(
+    if not arrays_close(
         channel_reference(plan, initial, [0.4, 0.7]),
         np.outer(expected, expected.conj()),
         atol=2e-14,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(q.ValidationError, match="exact deep"):
         grown.grow(checkpoint)
 
@@ -93,7 +104,8 @@ def test_deep_construction_and_simulation_admit_resources_separately():
     with pytest.raises(q.ValidationError):
         q.DeepQuantumPlan(2, initial_mixing=0)
     plan = q.DeepQuantumPlan(20, 1)
-    assert plan.to_dict()["physical_qubits"] == 21
+    if plan.to_dict()["physical_qubits"] != 21:
+        pytest.fail("Unexpected result.")
     bindings = dict.fromkeys(plan.spec.input_parameters + plan.spec.weight_parameters, 0.1)
     with pytest.raises(q.ResourceError):
         q.expectations(
@@ -118,15 +130,19 @@ def test_torch_deep_channels_train_and_support_native_higher_derivatives():
         loss = (model(x) - target).square().mean()
         loss.backward()
         optimizer.step()
-    assert float(loss.detach()) < 0.6 * initial
-    assert any(not torch.equal(before[name], model.values[name]) for name in quantum_names)
+    if not (float(loss.detach()) < 0.6 * initial):
+        pytest.fail("Unexpected result.")
+    if not (any(not torch.equal(before[name], model.values[name]) for name in quantum_names)):
+        pytest.fail("Unexpected result.")
     result = model(x.reshape(2, 2, 2))
-    assert result.shape == (2, 2, 1)
+    if result.shape != (2, 2, 1):
+        pytest.fail("Unexpected result.")
     layer = q.torch.QuantumLayer.deep(1, 2, backend="torch", dtype=torch.float64)
     inputs = torch.tensor([[0.3]], dtype=torch.float64, requires_grad=True)
     gradient = torch.autograd.grad(layer(inputs).sum(), layer.weights, create_graph=True)[0]
     second = torch.autograd.grad(gradient.square().sum(), layer.weights)[0]
-    assert torch.isfinite(second).all() and gradient.norm() > 0
+    if not (torch.isfinite(second).all() and gradient.norm() > 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_deep_model_jit_learning_and_flax_parameter_trees():
@@ -148,11 +164,16 @@ def test_jax_deep_model_jit_learning_and_flax_parameter_trees():
     before = {name: np.asarray(parameters[name]).copy() for name in quantum_names}
     for _ in range(18):
         parameters, state, _ = step(parameters, state, (x, y))
-    assert float(objective(parameters, (x, y)).mean()) < 0.6 * initial
-    assert any(
-        not np.array_equal(before[name], np.asarray(parameters[name])) for name in quantum_names
-    )
-    assert jax.jit(model)(parameters, x.reshape(2, 2, 2)).shape == (2, 2, 1)
+    if not (float(objective(parameters, (x, y)).mean()) < 0.6 * initial):
+        pytest.fail("Unexpected result.")
+    if not (
+        any(
+            not np.array_equal(before[name], np.asarray(parameters[name])) for name in quantum_names
+        )
+    ):
+        pytest.fail("Unexpected result.")
+    if jax.jit(model)(parameters, x.reshape(2, 2, 2)).shape != (2, 2, 1):
+        pytest.fail("Unexpected result.")
     pytest.importorskip("flax")
     module = q.flax.QuantumDeepNetwork(2, 1, num_qubits=2, depth=2, backend="jax")
     variables = module.init(jax.random.key(7), x)
@@ -160,5 +181,7 @@ def test_jax_deep_model_jit_learning_and_flax_parameter_trees():
     gradient = jax.jit(jax.grad(lambda p: jnp.sum(module.apply({"params": p}, x) ** 2)))(
         variables["params"]
     )
-    assert np.linalg.norm(gradient["block_0_quantum"]) > 0
-    assert module.apply(variables, x).shape == (4, 1)
+    if not (np.linalg.norm(gradient["block_0_quantum"]) > 0):
+        pytest.fail("Unexpected result.")
+    if module.apply(variables, x).shape != (4, 1):
+        pytest.fail("Unexpected result.")

@@ -4,6 +4,8 @@ import os
 
 import pytest
 
+from tests._comparison import tensors_close
+
 
 def _runtime():
     torch = pytest.importorskip("torch")
@@ -33,18 +35,20 @@ def test_gate_kernel_matches_portable_complex_vjp(wires, precision):
         expected = _apply_matrix_portable(state, gate, wires, 7, ops)
         actual = _differentiable_gate().apply(state, gate, wires, 7)
         cotangent = torch.randn_like(actual)
-        torch.testing.assert_close(actual, expected)
+        if not tensors_close(actual, expected):
+            pytest.fail("Numerical results differ.")
         for a, b in zip(
             torch.autograd.grad(actual, (state, gate), cotangent),
             torch.autograd.grad(expected, (state, gate), cotangent),
             strict=True,
         ):
-            torch.testing.assert_close(
+            if not tensors_close(
                 a,
                 b,
                 atol=2e-5 if dtype == torch.complex64 else 1e-12,
                 rtol=2e-5 if dtype == torch.complex64 else 1e-12,
-            )
+            ):
+                pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("shared", ["", "j", "jk", "jkl"])
@@ -69,7 +73,8 @@ def test_strided_contraction_kernel_and_gradient(shared, precision):
     ops = _TensorOps("torch", left.real)
     actual = _differentiable_contraction().apply(left, right, plan, ops)
     expected = torch.einsum(f"...{left_axes},...{right_axes}->...acbfdze", left, right)
-    torch.testing.assert_close(actual, expected)
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
     gradient = torch.randn_like(actual)
     for a, b in zip(
         torch.autograd.grad(actual, (left, right), gradient),
@@ -77,7 +82,8 @@ def test_strided_contraction_kernel_and_gradient(shared, precision):
         strict=True,
     ):
         tol = 5e-5 if dtype == torch.complex64 else 1e-12
-        torch.testing.assert_close(a, b, atol=tol, rtol=tol)
+        if not tensors_close(a, b, atol=tol, rtol=tol):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("precision", ["complex64", "complex128"])
@@ -95,9 +101,10 @@ def test_gate_cotangent_reduces_strided_amplitudes_and_shared_batches(precision,
     result = _apply_matrix_portable(state, gate, wires, 9, _TensorOps("torch", state.real))
     (expected,) = torch.autograd.grad(result, gate, grad)
     got = launch_gate_cotangent(state, grad, wires, 9, gate.shape)
-    torch.testing.assert_close(
+    if not tensors_close(
         got, expected, atol=5e-5 if precision == "complex64" else 1e-11, rtol=1e-5
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("precision", ["complex64", "complex128"])
@@ -131,16 +138,21 @@ def test_paired_pauli_readout_and_pullback_match_independent_local_matrices(prec
             if device == "cuda"
             else _differentiable_pauli().apply(state, word)
         )
-        assert type(actual.grad_fn).__name__ == "PauliExpectationBackward"
-        torch.testing.assert_close(actual, expected)
+        if type(actual.grad_fn).__name__ != "PauliExpectationBackward":
+            pytest.fail("Unexpected result.")
+        if not tensors_close(actual, expected):
+            pytest.fail("Numerical results differ.")
         (grad,) = torch.autograd.grad(actual, state, weight, retain_graph=True)
         (reference,) = torch.autograd.grad(expected, state, weight)
-        torch.testing.assert_close(grad, reference)
+        if not tensors_close(grad, reference):
+            pytest.fail("Numerical results differ.")
         if word == words[1]:
             (first,) = torch.autograd.grad(actual, state, weight, create_graph=True)
-            torch.testing.assert_close(first, reference)
+            if not tensors_close(first, reference):
+                pytest.fail("Numerical results differ.")
             (second,) = torch.autograd.grad(first, state, state.detach())
-            torch.testing.assert_close(second, reference)
+            if not tensors_close(second, reference):
+                pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("precision", ["complex64", "complex128"])
@@ -155,7 +167,8 @@ def test_grouped_pauli_readouts_reuse_pairs_and_preserve_gradients(precision):
         p + "I" * (width - len(p)) for p in ("XXX", "XYX", "XYY", "YYY", "IIIZ", "ZIZ", "I")
     )
     groups = _pauli_flip_groups(words)
-    assert groups == (words[:4], words[4:])
+    if groups != (words[:4], words[4:]):
+        pytest.fail("Unexpected result.")
     state = (
         torch.randn(3, 2, 2 << width, device=device, dtype=getattr(torch, precision))
         .div(2 ** (width / 2))
@@ -176,12 +189,14 @@ def test_grouped_pauli_readouts_reuse_pairs_and_preserve_gradients(precision):
     else:
         values = _grouped_pauli_readouts(state, words)
         actual = torch.stack([values[word] for word in words], dim=-1)
-    torch.testing.assert_close(actual, expected)
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
     weight = torch.randn(3, 2, 2 * len(words), device=device, dtype=state.real.dtype)
     weight = weight.transpose(0, 1)[..., ::2].requires_grad_()
     grad = torch.autograd.grad(actual, state, weight, retain_graph=True)[0]
     wanted = torch.autograd.grad(expected, state, weight, create_graph=True)[0]
-    torch.testing.assert_close(grad, wanted)
+    if not tensors_close(grad, wanted):
+        pytest.fail("Numerical results differ.")
     first = torch.autograd.grad(actual, state, weight, create_graph=True)[0]
     probe = torch.randn_like(state)
     for left, right in zip(
@@ -189,7 +204,8 @@ def test_grouped_pauli_readouts_reuse_pairs_and_preserve_gradients(precision):
         torch.autograd.grad(wanted, (state, weight), probe),
         strict=True,
     ):
-        torch.testing.assert_close(left, right)
+        if not tensors_close(left, right):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("precision", ["complex64", "complex128"])
@@ -207,7 +223,8 @@ def test_wide_diagonal_run_preserves_native_gradients(precision):
         oq.Circuit(width).rzz(a, 9, 1).t(3).cp(b, 0, 5).crz(a * 2, 6, 4).rz(b / 3, 2).s(7).cz(8, 3)
     )
     (group,) = fusion_program(circuit.operations, width, device_blocks=True).groups
-    assert len(group.qubits) == 10
+    if len(group.qubits) != 10:
+        pytest.fail("Unexpected result.")
     state = (
         torch.randn(3, 2, 1 << (width + 1), device=device, dtype=dtype)
         .transpose(0, 1)[..., 1::2]
@@ -223,7 +240,8 @@ def test_wide_diagonal_run_preserves_native_gradients(precision):
         matrix = _gate_matrix(op.name, [p.evaluate(bindings) for p in op.params], ops)
         expected = _apply_matrix_portable(expected, matrix, op.qubits, width, ops)
     actual = apply_device_diagonal(state, group, bindings, ops)
-    torch.testing.assert_close(actual, expected)
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
     probe = torch.randn_like(actual) / actual.shape[-1] ** 0.5
     for create_graph in (False, True):
         got = torch.autograd.grad(
@@ -233,16 +251,18 @@ def test_wide_diagonal_run_preserves_native_gradients(precision):
             expected, (state, x, y), probe, create_graph=create_graph, retain_graph=True
         )
         for left, right in zip(got, ref, strict=True):
-            torch.testing.assert_close(
+            if not tensors_close(
                 left, right, atol=3e-5 if dtype == torch.complex64 else 1e-11, rtol=2e-5
-            )
+            ):
+                pytest.fail("Numerical results differ.")
         if create_graph:
-            torch.testing.assert_close(
+            if not tensors_close(
                 torch.autograd.grad(got[1].sum(), y)[0],
                 torch.autograd.grad(ref[1].sum(), y)[0],
                 atol=3e-5 if dtype == torch.complex64 else 1e-11,
                 rtol=2e-5,
-            )
+            ):
+                pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("precision", ["fp32", "fp64"])
@@ -264,7 +284,8 @@ def test_offline_cuda_codegen(precision):
             target=GPUTarget("cuda", 80, 32),
             options={"num_warps": 2},
         )
-        assert ".target sm_80" in compiled.asm["ptx"] and compiled.asm["cubin"]
+        if not (".target sm_80" in compiled.asm["ptx"] and compiled.asm["cubin"]):
+            pytest.fail("Unexpected result.")
 
     for backward in (False, True):
         compile_kernel(

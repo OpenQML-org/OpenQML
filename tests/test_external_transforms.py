@@ -15,6 +15,7 @@ from openqml import (
     expectations_batch,
     plan_conversion,
 )
+from tests._comparison import arrays_close
 
 
 def spec():
@@ -60,9 +61,11 @@ def torch_leaves(tree):
 
 def tree_close(a, b, leaves, atol):
     first, second = leaves(a), leaves(b)
-    assert len(first) == len(second)
+    if len(first) != len(second):
+        pytest.fail("Unexpected result.")
     for x, y in zip(first, second, strict=True):
-        np.testing.assert_allclose(np.asarray(x), np.asarray(y), atol=atol, rtol=atol)
+        if not arrays_close(np.asarray(x), np.asarray(y), atol=atol, rtol=atol):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("method", ["adjoint", "parameter-shift"])
@@ -96,8 +99,10 @@ def test_torch_standard_products_jacobians_and_broadcast_reductions(method):
     for operation in operations:
         tree_close(operation(external.functional), operation(native.functional), leaves, 4e-12)
     gradient = torch.func.grad(lambda a, b: external.functional(a, b).sum(), argnums=(0, 1))(w, x)
-    assert gradient[0][0] == 0 and torch.count_nonzero(gradient[1][..., 0]) == 0
-    assert external.to_spec() == configuration
+    if not (gradient[0][0] == 0 and torch.count_nonzero(gradient[1][..., 0]) == 0):
+        pytest.fail("Unexpected result.")
+    if external.to_spec() != configuration:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("method", ["adjoint", "parameter-shift"])
@@ -129,8 +134,10 @@ def test_jax_standard_products_jacobians_and_broadcast_reductions(method):
     for operation in operations:
         tree_close(operation(external), operation(native), jax.tree_util.tree_leaves, 3e-6)
     gradient = jax.grad(lambda a, b: external(a, b).sum(), argnums=(0, 1))(w, x)
-    assert gradient[0][0] == 0 and np.count_nonzero(gradient[1][..., 0]) == 0
-    assert external.checkpoint(w).spec == configuration
+    if not (gradient[0][0] == 0 and np.count_nonzero(gradient[1][..., 0]) == 0):
+        pytest.fail("Unexpected result.")
+    if external.checkpoint(w).spec != configuration:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])
@@ -342,12 +349,14 @@ def test_vmap_preserves_primal_and_derivative_execution_chunk_limits(framework):
     result = api.vmap(fn, **{axis: (0, None)})(w, x)
     if framework == "jax":
         result.block_until_ready()
-    assert max(backend.sizes) <= 3 and sum(backend.sizes) == 20
+    if not (max(backend.sizes) <= 3 and sum(backend.sizes) == 20):
+        pytest.fail("Unexpected result.")
     backend.sizes.clear()
     grad = api.grad(lambda a: api.vmap(fn, **{axis: (0, None)})(a, x).sum())(w)
     if framework == "jax":
         grad.block_until_ready()
-    assert backend.sizes and max(backend.sizes) <= 3
+    if not (backend.sizes and max(backend.sizes) <= 3):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_linearize_transpose_normal_products_and_callback_batching(monkeypatch):
@@ -393,8 +402,10 @@ def test_jax_linearize_transpose_normal_products_and_callback_batching(monkeypat
         jax.value_and_grad(lambda a: jnp.square(jax.vmap(layer, in_axes=(0, None))(a, x)).sum())
     )(values)
     jax.block_until_ready((value, gradient))
-    assert counts.count("forward") == 1
-    assert counts.count(("reverse", True, False)) == 1
+    if counts.count("forward") != 1:
+        pytest.fail("Unexpected result.")
+    if counts.count(("reverse", True, False)) != 1:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])
@@ -559,7 +570,8 @@ def test_cancelling_directions_submit_only_primal_work(framework, monkeypatch):
         layer = QuantumLayer.from_spec(configuration, backend=backend, dtype=lib.float64)
         w, x = lib.tensor([0.3], dtype=lib.float64), lib.tensor([[0.2], [0.4]], dtype=lib.float64)
         _, tangent = lib.func.jvp(layer.functional, (w, x), (lib.ones_like(w), lib.ones_like(x)))
-        assert lib.count_nonzero(tangent) == 0
+        if lib.count_nonzero(tangent) != 0:
+            pytest.fail("Unexpected result.")
     else:
         import jax.numpy as jnp
 
@@ -571,8 +583,10 @@ def test_cancelling_directions_submit_only_primal_work(framework, monkeypatch):
             lambda w, x: lib.jvp(layer, (w, x), (jnp.ones_like(w), jnp.ones_like(x)))
         )(w, x)
         lib.block_until_ready((y, tangent))
-        assert np.count_nonzero(tangent) == 0
-    assert sum(backend.sizes) == 2
+        if np.count_nonzero(tangent) != 0:
+            pytest.fail("Unexpected result.")
+    if sum(backend.sizes) != 2:
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_full_hybrid_model_linearization_matches_native_normal_operator():

@@ -20,6 +20,7 @@ from openqml import (
 )
 from openqml.adapters.openqasm import from_openqasm, to_openqasm
 from openqml.cli import main
+from tests._comparison import arrays_close
 
 
 def reject_sdks(monkeypatch):
@@ -27,7 +28,7 @@ def reject_sdks(monkeypatch):
 
     def guarded(name, *args, **kwargs):
         if name.split(".")[0] in {"qiskit", "pennylane", "cirq"}:
-            raise AssertionError(f"Unexpected SDK import: {name}")
+            pytest.fail(f"Unexpected SDK import: {name}")
         return original(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", guarded)
@@ -40,14 +41,20 @@ def test_prepared_resources_and_nested_expansion_failure_are_sdk_free(monkeypatc
     )
     plan = plan_conversion(circuit, target="openqasm3")
     data = plan.to_dict()
-    assert data["resources"]["gates"] == 2
-    assert data["prepared_resources"]["gates"] == 12
-    assert data["preparation_complete"] and data["required_extras"] == []
-    assert plan.circuit is circuit
+    if data["resources"]["gates"] != 2:
+        pytest.fail("Unexpected result.")
+    if data["prepared_resources"]["gates"] != 12:
+        pytest.fail("Unexpected result.")
+    if not (data["preparation_complete"] and data["required_extras"] == []):
+        pytest.fail("Unexpected result.")
+    if plan.circuit is not circuit:
+        pytest.fail("Unexpected result.")
     limited = plan_conversion(circuit, target="openqasm3", max_operations=10)
-    assert not limited.compatible and limited.to_dict()["prepared_resources"] is None
+    if not (not limited.compatible and limited.to_dict()["prepared_resources"] is None):
+        pytest.fail("Unexpected result.")
     error = next(d for d in limited.diagnostics if d.code == "DECOMPOSITION_LIMIT")
-    assert error.location == "operations[0].blocks[1].operations[0]"
+    if error.location != "operations[0].blocks[1].operations[0]":
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="DECOMPOSITION_LIMIT"):
         limited.export()
     with pytest.raises(ConversionError, match="DECOMPOSITION_LIMIT"):
@@ -80,51 +87,65 @@ def test_single_qubit_matrix_synthesis_preserves_every_column_and_phase_without_
     for matrix in matrices:
         circuit = Circuit(2).h(0).cx(0, 1).unitary(matrix, 1).with_global_phase(0.23)
         plan = plan_conversion(circuit, target="openqasm3")
-        assert plan.preparation_complete and not plan.required_extras
-        assert all(op.name != "unitary" for _, op in plan.prepared_circuit.walk_operations())
+        if not (plan.preparation_complete and not plan.required_extras):
+            pytest.fail("Unexpected result.")
+        if not (all(op.name != "unitary" for _, op in plan.prepared_circuit.walk_operations())):
+            pytest.fail("Unexpected result.")
         restored = from_openqasm(plan.export().value)
         for basis in (Circuit(2), Circuit(2).x(0), Circuit(2).x(1), Circuit(2).x(0).x(1)):
-            np.testing.assert_allclose(
+            if not arrays_close(
                 statevector(basis.compose(restored)),
                 statevector(basis.compose(circuit)),
                 atol=2e-12,
-            )
+            ):
+                pytest.fail("Numerical results differ.")
         lowered = decompose(Circuit(1).unitary(matrix, 0), basis={"p", "ry"})
         for basis in (Circuit(1), Circuit(1).x(0)):
-            np.testing.assert_allclose(
+            if not arrays_close(
                 statevector(basis.compose(lowered)), matrix[:, len(basis.operations)], atol=2e-12
-            )
+            ):
+                pytest.fail("Numerical results differ.")
 
 
 def test_qasm2_preflight_rejects_phase_revealed_by_matrix_synthesis(monkeypatch):
     reject_sdks(monkeypatch)
     circuit = Circuit(1).unitary(1j * np.eye(2), 0)
     plan = plan_conversion(circuit, target="openqasm2")
-    assert not plan.compatible
-    assert any(d.code == "GLOBAL_PHASE_UNSUPPORTED" for d in plan.diagnostics)
+    if plan.compatible:
+        pytest.fail("Unexpected result.")
+    if not (any(d.code == "GLOBAL_PHASE_UNSUPPORTED" for d in plan.diagnostics)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="GLOBAL_PHASE_UNSUPPORTED"):
         to_openqasm(circuit, version=2)
     # Anti-diagonal matrices have free Euler angles. Their phase can be
     # preserved directly without introducing an unrepresentable phase field.
     for matrix in (np.array([[0, 1], [1, 0]]), np.array([[0, -1j], [1j, 0]])):
         circuit = Circuit(1).unitary(matrix, 0)
-        assert plan_conversion(circuit, target="openqasm2").compatible
+        if not (plan_conversion(circuit, target="openqasm2").compatible):
+            pytest.fail("Unexpected result.")
         restored = from_openqasm(to_openqasm(circuit, version=2))
         for basis in (Circuit(1), Circuit(1).x(0)):
-            np.testing.assert_allclose(
+            if not arrays_close(
                 statevector(basis.compose(restored)), matrix[:, len(basis.operations)], atol=1e-12
-            )
+            ):
+                pytest.fail("Numerical results differ.")
 
 
 def test_multi_qubit_synthesis_is_declared_instead_of_claiming_final_resources(monkeypatch):
     reject_sdks(monkeypatch)
     plan = plan_conversion(Circuit(2).unitary(np.eye(4), 0, 1), target="openqasm3")
-    assert plan.compatible and not plan.preparation_complete
-    assert plan.required_integrations == ("qiskit",) and plan.required_extras == ("qiskit",)
-    assert plan.to_dict()["prepared_resources"] is None
-    assert [d.code for d in plan.diagnostics] == ["MATRIX_SYNTHESIS_REQUIRED"]
-    assert plan.diagnostics[0].location == "operations[0]"
-    assert plan_conversion(Circuit(1).h(0), target="cirq").required_integrations == ("cirq",)
+    if not (plan.compatible and not plan.preparation_complete):
+        pytest.fail("Unexpected result.")
+    if not (plan.required_integrations == ("qiskit",) and plan.required_extras == ("qiskit",)):
+        pytest.fail("Unexpected result.")
+    if plan.to_dict()["prepared_resources"] is not None:
+        pytest.fail("Unexpected result.")
+    if [d.code for d in plan.diagnostics] != ["MATRIX_SYNTHESIS_REQUIRED"]:
+        pytest.fail("Unexpected result.")
+    if plan.diagnostics[0].location != "operations[0]":
+        pytest.fail("Unexpected result.")
+    if plan_conversion(Circuit(1).h(0), target="cirq").required_integrations != ("cirq",):
+        pytest.fail("Unexpected result.")
 
 
 def test_sdk_synthesis_result_is_rechecked_for_expansion_and_phase():
@@ -133,21 +154,27 @@ def test_sdk_synthesis_result_is_rechecked_for_expansion_and_phase():
     circuit = Circuit(2).h(0).h(1).unitary(matrix, 1, 0)
     plan = plan_conversion(circuit, target="openqasm3")
     restored = from_openqasm(plan.export().value)
-    np.testing.assert_allclose(statevector(restored), statevector(circuit), atol=2e-12)
+    if not arrays_close(statevector(restored), statevector(circuit), atol=2e-12):
+        pytest.fail("Numerical results differ.")
     limited = plan_conversion(circuit, target="openqasm3", max_operations=4)
-    assert limited.compatible and not limited.preparation_complete
+    if not (limited.compatible and not limited.preparation_complete):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="LIMIT"):
         limited.export()
     phase_plan = plan_conversion(
         Circuit(2).unitary(np.exp(0.3j) * np.eye(4), 0, 1), target="openqasm2"
     )
-    assert not phase_plan.compatible
-    assert any(d.code == "GLOBAL_PHASE_UNSUPPORTED" for d in phase_plan.diagnostics)
+    if phase_plan.compatible:
+        pytest.fail("Unexpected result.")
+    if not (any(d.code == "GLOBAL_PHASE_UNSUPPORTED" for d in phase_plan.diagnostics)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="GLOBAL_PHASE_UNSUPPORTED"):
         phase_plan.export()
     phase_free = plan_conversion(Circuit(2).unitary(np.eye(4), 0, 1), target="openqasm2")
-    assert phase_free.compatible and phase_free.preparation_complete
-    assert phase_free.verify().matched
+    if not (phase_free.compatible and phase_free.preparation_complete):
+        pytest.fail("Unexpected result.")
+    if not (phase_free.verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 def test_qasm_statement_budget_predicts_compact_atomic_branches_before_emission(monkeypatch):
@@ -157,28 +184,36 @@ def test_qasm_statement_budget_predicts_compact_atomic_branches_before_emission(
     circuit = Circuit(1).if_else(ClassicalCondition((0, 1), 1), nested, nested)
     text = to_openqasm(circuit)
     lines = len(text.splitlines())
-    assert text.count("gphase(0.2)") == 2
-    assert "c[{0, 1}] == 1" in text
-    assert lines > sum(1 for _ in circuit.walk_operations())
-    assert plan_conversion(circuit, target="openqasm3", max_output_statements=lines).compatible
+    if text.count("gphase(0.2)") != 2:
+        pytest.fail("Unexpected result.")
+    if "c[{0, 1}] == 1" not in text:
+        pytest.fail("Unexpected result.")
+    if not (lines > sum(1 for _ in circuit.walk_operations())):
+        pytest.fail("Unexpected result.")
+    if not (plan_conversion(circuit, target="openqasm3", max_output_statements=lines).compatible):
+        pytest.fail("Unexpected result.")
     limited = plan_conversion(circuit, target="openqasm3", max_output_statements=lines - 1)
-    assert not limited.compatible
-    assert any(d.code == "QASM_EXPORT_LIMIT" for d in limited.diagnostics)
+    if limited.compatible:
+        pytest.fail("Unexpected result.")
+    if not (any(d.code == "QASM_EXPORT_LIMIT" for d in limited.diagnostics)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="QASM_EXPORT_LIMIT"):
         to_openqasm(circuit, max_output_statements=lines - 1)
-    np.testing.assert_allclose(
-        density_matrix(from_openqasm(text), {"theta": 0.4}),
-        density_matrix(circuit, {"theta": 0.4}),
-    )
+    if not arrays_close(
+        density_matrix(from_openqasm(text), {"theta": 0.4}), density_matrix(circuit, {"theta": 0.4})
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_guard_width_and_depth_are_diagnosed_at_the_original_operation():
     circuit = Circuit(1).if_else(ClassicalCondition(tuple(range(65)), 0), Circuit(1).x(0))
     plan = plan_conversion(circuit, target="openqasm3")
     diagnostic = next(d for d in plan.diagnostics if d.code == "QASM_EXPORT_LIMIT")
-    assert diagnostic.location == "operations[0]"
+    if diagnostic.location != "operations[0]":
+        pytest.fail("Unexpected result.")
     deep = Circuit(1).if_else(ClassicalCondition((0,), 0), Circuit(1).x(0))
-    assert diagnose(deep, "cirq", max_depth=0)[0].code == "CONTROL_DEPTH_LIMIT"
+    if diagnose(deep, "cirq", max_depth=0)[0].code != "CONTROL_DEPTH_LIMIT":
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="CONTROL_DEPTH_LIMIT"):
         plan_conversion(deep, target="openqasm3", max_depth=0)
     with pytest.raises(ConversionError, match="CONTROL_DEPTH_LIMIT"):
@@ -198,11 +233,15 @@ def test_cli_preflight_reports_target_expansion_with_configured_limits(tmp_path,
     source = tmp_path / "circuit.json"
     source.write_text(Circuit(2).crx(0.2, 0, 1).to_json())
     args = ["convert", str(source), "--from", "json", "--to", "openqasm3", "--max-operations", "3"]
-    assert main(args + ["--check"]) == 2
+    if main(args + ["--check"]) != 2:
+        pytest.fail("Unexpected result.")
     plan = json.loads(capsys.readouterr().out)
-    assert not plan["compatible"] and plan["limits"]["max_operations"] == 3
-    assert main(args) == 2
-    assert "DECOMPOSITION_LIMIT" in capsys.readouterr().err
+    if not (not plan["compatible"] and plan["limits"]["max_operations"] == 3):
+        pytest.fail("Unexpected result.")
+    if main(args) != 2:
+        pytest.fail("Unexpected result.")
+    if "DECOMPOSITION_LIMIT" not in capsys.readouterr().err:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["cirq", "pennylane"])
@@ -213,6 +252,7 @@ def test_native_exports_respect_explicit_operation_limits(framework):
     circuit = Circuit(2).h(0).cx(0, 1)
     native = plan_conversion(circuit, target=framework, max_operations=2).export().value
     restored = get_adapter(framework).importer(native)
-    np.testing.assert_allclose(statevector(restored), statevector(circuit), atol=2e-12)
+    if not arrays_close(statevector(restored), statevector(circuit), atol=2e-12):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(ConversionError, match="DECOMPOSITION_LIMIT"):
         get_adapter(framework).exporter(circuit, max_operations=1)

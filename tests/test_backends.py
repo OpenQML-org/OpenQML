@@ -20,6 +20,7 @@ from openqml import (
     statevector,
     unregister_backend,
 )
+from tests._comparison import arrays_close
 
 
 @dataclass
@@ -40,32 +41,44 @@ def test_custom_backend_gets_bound_lowered_unitary_circuit():
     circuit = Circuit(3).h(2).crx(Parameter("theta"), 2, 0).barrier().measure(0, 1)
     result = execute(circuit, {"theta": 0.51}, backend=backend, shots=300, seed=19)
     lowered, options = backend.calls[0]
-    assert not lowered.parameters and not lowered.has_measurements
-    assert {op.name for op in lowered.operations} <= {"p", "ry", "cx"}
-    assert options.seed == 19
-    assert result.backend == "recording" and result.statevector is None
+    if not (not lowered.parameters and not lowered.has_measurements):
+        pytest.fail("Unexpected result.")
+    if not ({op.name for op in lowered.operations} <= {"p", "ry", "cx"}):
+        pytest.fail("Unexpected result.")
+    if options.seed != 19:
+        pytest.fail("Unexpected result.")
+    if not (result.backend == "recording" and result.statevector is None):
+        pytest.fail("Unexpected result.")
     reference = execute(circuit, {"theta": 0.51}, shots=300, seed=19)
-    assert sum(result.counts.values()) == 300
-    assert set(result.counts) <= {"00", "01"}
+    if sum(result.counts.values()) != 300:
+        pytest.fail("Unexpected result.")
+    if not (set(result.counts) <= {"00", "01"}):
+        pytest.fail("Unexpected result.")
     repeated = execute(circuit, {"theta": 0.51}, backend=backend, shots=300, seed=19)
-    assert repeated.counts == result.counts
-    np.testing.assert_allclose(result.probabilities, reference.probabilities, atol=1e-12)
+    if repeated.counts != result.counts:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result.probabilities, reference.probabilities, atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_registration_is_explicit_reversible_and_protects_builtins():
     backend = RecordingBackend()
     register_backend(backend)
     try:
-        assert "recording" in list_backends() and not backend.calls
+        if not ("recording" in list_backends() and not backend.calls):
+            pytest.fail("Unexpected result.")
         execute(Circuit(1).h(0), backend="recording")
-        assert len(backend.calls) == 1
+        if len(backend.calls) != 1:
+            pytest.fail("Unexpected result.")
         with pytest.raises(ValidationError, match="already registered"):
             register_backend(backend)
         with pytest.raises(ValidationError, match="cannot be replaced"):
             register_backend(RecordingBackend(name="numpy"), replace=True)
     finally:
-        assert unregister_backend("recording") is backend
-    assert "recording" not in list_backends()
+        if unregister_backend("recording") is not backend:
+            pytest.fail("Unexpected result.")
+    if "recording" in list_backends():
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError, match="Unknown backend"):
         execute(Circuit(1), backend="recording")
 
@@ -118,14 +131,17 @@ def test_external_expectation_and_shift_gradient_share_backend_contract():
     observable, theta = PauliString("XI"), 0.73
     value = expectation(circuit, observable, {"theta": theta}, backend=backend)
     gradient = parameter_shift(circuit, observable, {"theta": theta}, backend=backend)
-    assert value == pytest.approx(np.cos(theta / 2), abs=1e-12)
-    assert gradient["theta"] == pytest.approx(-np.sin(theta / 2) / 2, abs=1e-12)
+    if value != pytest.approx(np.cos(theta / 2), abs=1e-12):
+        pytest.fail("Unexpected result.")
+    if gradient["theta"] != pytest.approx(-np.sin(theta / 2) / 2, abs=1e-12):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "pennylane", "cirq"])
 def test_builtin_execution_ignores_scheduling_barriers(framework):
     pytest.importorskip(framework)
     circuit = Circuit(2).h(0).barrier().cx(0, 1)
-    np.testing.assert_allclose(
+    if not arrays_close(
         execute(circuit, backend=framework).statevector, statevector(circuit), atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")

@@ -119,7 +119,7 @@ def compile_compute(
     elif backend == "torch":
         import torch
 
-        from ..compute._torch import guarded_kernel_identity
+        from ..compute._torch import guarded_kernel_identity, validation_backend
 
         def evaluate(*args, **kwargs):
             if guarded_kernel_identity() != kernel._source_id:
@@ -129,7 +129,9 @@ def compile_compute(
         # Dynamo's specialization limit is per code object. Independent checked
         # programs must not consume the same wrapper's recompilation budget.
         evaluate.__code__ = evaluate.__code__.replace(co_name=f"openqml_checked_{id(evaluate):x}")
-        graph = torch.compile(evaluate, backend=compiler or "inductor", **options)
+        graph = torch.compile(
+            evaluate, backend=validation_backend(compiler, options, _raise), **options
+        )
 
         @wraps(function)
         def call(*args, **kwargs):
@@ -138,7 +140,7 @@ def compile_compute(
                     result = graph(*args, **kwargs)
                 except Exception as exc:
                     _check_compiler_error(exc)
-                    if isinstance(exc, (RuntimeError, AssertionError)) and "[OpenQML:" in str(exc):
+                    if isinstance(exc, RuntimeError) and "[OpenQML:" in str(exc):
                         _raise(str(exc))
                     raise
                 if check_outputs:

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 
 def test_torch_vectorized_nonlinear_batch_input_weight_gradients_and_autocast():
@@ -17,16 +18,20 @@ def test_torch_vectorized_nonlinear_batch_input_weight_gradients_and_autocast():
     def f(x, w):
         return torch.func.functional_call(layer, {"weights": w}, (x,))
 
-    assert torch.autograd.gradcheck(f, (inputs, weights), atol=1e-5)
-    assert torch.autograd.gradgradcheck(f, (inputs, weights), atol=1e-5)
-    torch.testing.assert_close(layer(inputs), torch.stack([layer(row) for row in inputs]))
+    if not (torch.autograd.gradcheck(f, (inputs, weights), atol=1e-5)):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(f, (inputs, weights), atol=1e-5)):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(layer(inputs), torch.stack([layer(row) for row in inputs])):
+        pytest.fail("Numerical results differ.")
     model = torch.nn.Sequential(
         torch.nn.Linear(3, 2), QuantumLayer.hardware_efficient(2, 1), torch.nn.Linear(2, 1)
     )
     with torch.autocast("cpu", dtype=torch.bfloat16):
         loss = model(torch.ones(4, 3)).float().square().mean()
     loss.backward()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    if not (all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())):
+        pytest.fail("Unexpected result.")
 
 
 def test_native_pennylane_torch_templates_train_with_classical_parameters():
@@ -58,8 +63,10 @@ def test_native_pennylane_torch_templates_train_with_classical_parameters():
         loss.backward()
         optimizer.step()
         losses.append(loss.item())
-    assert losses[-1] < losses[0] * 0.3
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    if not (losses[-1] < losses[0] * 0.3):
+        pytest.fail("Unexpected result.")
+    if not (all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())):
+        pytest.fail("Unexpected result.")
 
 
 def test_torch_imports_native_qiskit_and_external_aer_gradcheck():
@@ -83,10 +90,12 @@ def test_torch_imports_native_qiskit_and_external_aer_gradcheck():
     def f(x, w):
         return torch.func.functional_call(layer, {"weights": w}, (x,))
 
-    assert torch.autograd.gradcheck(f, (inputs, weights), atol=1e-5)
+    if not (torch.autograd.gradcheck(f, (inputs, weights), atol=1e-5)):
+        pytest.fail("Unexpected result.")
     pure = QuantumLayer.from_program(qc, x, w, dtype=torch.float64)
     pure.load_state_dict(layer.state_dict())
-    torch.testing.assert_close(pure(inputs), layer(inputs), atol=1e-12, rtol=1e-12)
+    if not tensors_close(pure(inputs), layer(inputs), atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_jax_vectorized_nonlinear_and_aer_jit_vjp():
@@ -107,9 +116,11 @@ def test_jax_vectorized_nonlinear_and_aer_jit_vjp():
 
     vn, gn = jax.jit(jax.value_and_grad(lambda w, x: loss(native, w, x), argnums=(0, 1)))(w, x)
     ve, ge = jax.jit(jax.value_and_grad(lambda w, x: loss(external, w, x), argnums=(0, 1)))(w, x)
-    np.testing.assert_allclose(vn, ve, atol=2e-6)
+    if not arrays_close(vn, ve, atol=2e-6):
+        pytest.fail("Numerical results differ.")
     for a, b in zip(gn, ge, strict=True):
-        np.testing.assert_allclose(a, b, atol=2e-6)
+        if not arrays_close(a, b, atol=2e-6):
+            pytest.fail("Numerical results differ.")
 
 
 def test_flax_optax_hybrid_model_one_optimizer():
@@ -148,9 +159,12 @@ def test_flax_optax_hybrid_model_one_optimizer():
     for _ in range(45):
         params, state, loss, grads = step(params, state)
         losses.append(float(loss))
-    assert losses[-1] < losses[0] * 0.3
-    assert all(np.isfinite(leaf).all() for leaf in jax.tree_util.tree_leaves(grads))
-    assert np.linalg.norm(np.asarray(grads["params"]["QuantumLayer_0"]["weights"])) > 0
+    if not (losses[-1] < losses[0] * 0.3):
+        pytest.fail("Unexpected result.")
+    if not (all(np.isfinite(leaf).all() for leaf in jax.tree_util.tree_leaves(grads))):
+        pytest.fail("Unexpected result.")
+    if not (np.linalg.norm(np.asarray(grads["params"]["QuantumLayer_0"]["weights"])) > 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_native_pennylane_jax_qnode_graph_and_flax_module():
@@ -174,11 +188,13 @@ def test_native_pennylane_jax_qnode_graph_and_flax_module():
         layer = NativePennyLaneLayer(node, {"weights": (2, 2, 3)})
         weights = layer.init(jax.random.key(3), dtype=jnp.float64)
         value, gradient = jax.jit(jax.value_and_grad(lambda w: jnp.mean(layer(w, x) ** 2)))(weights)
-        assert np.isfinite(value) and np.linalg.norm(np.asarray(gradient["weights"])) > 0
+        if not (np.isfinite(value) and np.linalg.norm(np.asarray(gradient["weights"])) > 0):
+            pytest.fail("Unexpected result.")
         module = LinenQNode(node, (2, 2, 3), dtype=jnp.float64)
         params = module.init(jax.random.key(4), x)
         out = module.apply(params, x)
-        assert out.shape == (2, 2) and np.isfinite(out).all()
+        if not (out.shape == (2, 2) and np.isfinite(out).all()):
+            pytest.fail("Unexpected result.")
 
 
 def test_native_pennylane_noisy_device_and_mixed_readouts_keep_gradients():
@@ -198,10 +214,13 @@ def test_native_pennylane_noisy_device_and_mixed_readouts_keep_gradients():
     layer = NativePennyLaneLayer(node, {"weights": (1, 2, 3)})
     x = torch.tensor([[0.17, -0.43], [0.61, 0.23]], requires_grad=True)
     result = layer(x)
-    assert result.shape == (2, 5)
+    if result.shape != (2, 5):
+        pytest.fail("Unexpected result.")
     result.square().mean().backward()
-    assert x.grad is not None and torch.isfinite(x.grad).all()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in layer.parameters())
+    if not (x.grad is not None and torch.isfinite(x.grad).all()):
+        pytest.fail("Unexpected result.")
+    if not (all(p.grad is not None and torch.isfinite(p.grad).all() for p in layer.parameters())):
+        pytest.fail("Unexpected result.")
 
 
 def test_transformer_quantum_residual_adapter_supports_token_dimensions():
@@ -212,11 +231,15 @@ def test_transformer_quantum_residual_adapter_supports_token_dimensions():
     adapter = QuantumAdapter(8, num_qubits=2, depth=1)
     x = torch.randn(2, 3, 8, requires_grad=True)
     result = adapter(encoder(x))
-    assert result.shape == x.shape
+    if result.shape != x.shape:
+        pytest.fail("Unexpected result.")
     result.square().mean().backward()
-    assert adapter.quantum.weights.grad is not None
-    assert torch.linalg.vector_norm(adapter.quantum.weights.grad) > 0
-    assert x.grad is not None and torch.isfinite(x.grad).all()
+    if adapter.quantum.weights.grad is None:
+        pytest.fail("Unexpected result.")
+    if not (torch.linalg.vector_norm(adapter.quantum.weights.grad) > 0):
+        pytest.fail("Unexpected result.")
+    if not (x.grad is not None and torch.isfinite(x.grad).all()):
+        pytest.fail("Unexpected result.")
 
 
 def test_flax_quantum_adapter_supports_token_dimensions_and_gradients():
@@ -229,9 +252,11 @@ def test_flax_quantum_adapter_supports_token_dimensions_and_gradients():
     x = jax.random.normal(jax.random.key(7), (2, 3, 8))
     params = module.init(jax.random.key(9), x)
     result = module.apply(params, x)
-    assert result.shape == x.shape
+    if result.shape != x.shape:
+        pytest.fail("Unexpected result.")
     gradient = jax.jit(jax.grad(lambda p: jnp.mean(module.apply(p, x) ** 2)))(params)
-    assert np.linalg.norm(np.asarray(gradient["params"]["quantum"]["weights"])) > 0
+    if not (np.linalg.norm(np.asarray(gradient["params"]["quantum"]["weights"])) > 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_torch_fullgraph_aot_compilation_preserves_forward_and_gradients():
@@ -246,9 +271,11 @@ def test_torch_fullgraph_aot_compilation_preserves_forward_and_gradients():
     compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
     actual = compiled(x)
     actual_grads = torch.autograd.grad(actual.square().mean(), (x, layer.weights))
-    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+    if not tensors_close(actual, expected, atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")
     for a, b in zip(actual_grads, expected_grads, strict=True):
-        torch.testing.assert_close(a, b, atol=1e-12, rtol=1e-12)
+        if not tensors_close(a, b, atol=1e-12, rtol=1e-12):
+            pytest.fail("Numerical results differ.")
 
 
 def test_quantum_image_convolution_chunking_and_classical_optimizer():
@@ -259,13 +286,18 @@ def test_quantum_image_convolution_chunking_and_classical_optimizer():
     layer = QuantumConv2d(1, 3, num_qubits=2, depth=1, patch_chunk_size=3, dtype=torch.float64)
     x = torch.randn(2, 1, 6, 6, dtype=torch.float64, requires_grad=True)
     actual = layer(x)
-    assert actual.shape == (2, 3, 3, 3)
+    if actual.shape != (2, 3, 3, 3):
+        pytest.fail("Unexpected result.")
     actual.square().mean().backward()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in layer.parameters())
-    assert torch.linalg.vector_norm(layer.quantum.weights.grad) > 0
-    assert x.grad is not None and torch.isfinite(x.grad).all()
+    if not (all(p.grad is not None and torch.isfinite(p.grad).all() for p in layer.parameters())):
+        pytest.fail("Unexpected result.")
+    if not (torch.linalg.vector_norm(layer.quantum.weights.grad) > 0):
+        pytest.fail("Unexpected result.")
+    if not (x.grad is not None and torch.isfinite(x.grad).all()):
+        pytest.fail("Unexpected result.")
     layer.patch_chunk_size = 100
-    torch.testing.assert_close(layer(x), actual, atol=1e-12, rtol=1e-12)
+    if not tensors_close(layer(x), actual, atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_external_vjp_skips_frozen_parameters():
@@ -289,10 +321,13 @@ def test_external_vjp_skips_frozen_parameters():
     layer = QuantumLayer(c, ("x",), ("w",), backend=engine, dtype=torch.float64)
     x = torch.tensor([[0.41], [-0.63]], dtype=torch.float64)
     layer(x).sum().backward()
-    assert engine.jobs == 6  # two forwards + two shifts per row for w only
+    if engine.jobs != 6:
+        pytest.fail("Unexpected result.")  # two forwards + two shifts per row for w only
     layer.weights.requires_grad_(False)
     x.requires_grad_(True)
     engine.jobs = 0
     layer(x).sum().backward()
-    assert engine.jobs == 6
-    torch.testing.assert_close(x.grad[:, 0], -torch.sin(x[:, 0]), atol=1e-12, rtol=1e-12)
+    if engine.jobs != 6:
+        pytest.fail("Unexpected result.")
+    if not tensors_close(x.grad[:, 0], -torch.sin(x[:, 0]), atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")

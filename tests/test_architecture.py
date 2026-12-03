@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import openqml as q
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def architecture(**options):
@@ -31,15 +32,18 @@ def test_shared_layout_identity_growth_and_architecture_roundtrip():
     ]
     baseline += parameters["readout_bias"]
     for depth in range(4):
-        np.testing.assert_allclose(
-            plan.evaluate(parameters, x, active_depth=depth), baseline, atol=1e-14
-        )
+        if not arrays_close(plan.evaluate(parameters, x, active_depth=depth), baseline, atol=1e-14):
+            pytest.fail("Numerical results differ.")
     restored = q.HybridArchitecture.from_dict(plan.to_dict())
-    assert restored.fingerprint == plan.fingerprint
-    assert restored.parameters == plan.parameters
+    if restored.fingerprint != plan.fingerprint:
+        pytest.fail("Unexpected result.")
+    if restored.parameters != plan.parameters:
+        pytest.fail("Unexpected result.")
     profile = plan.resource_profile(active_depth=1)
-    assert profile["active_depth"] == 1 and profile["depth"] == 3
-    assert profile["projection_parameters"] <= profile["dense_projection_parameters"]
+    if not (profile["active_depth"] == 1 and profile["depth"] == 3):
+        pytest.fail("Unexpected result.")
+    if not (profile["projection_parameters"] <= profile["dense_projection_parameters"]):
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError):
         architecture(depth=10000, max_parameters=100)
     with pytest.raises(q.ValidationError):
@@ -50,18 +54,24 @@ def test_shared_layout_identity_growth_and_architecture_roundtrip():
 def test_legacy_checkpoint_encoding_and_new_reuploads(kind):
     plan = architecture(depth=1, quantum=q.QuantumCellSpec(kind=kind, num_qubits=2, depth=2))
     saved = plan.to_dict()
-    assert q.HybridArchitecture.from_dict(saved).fingerprint == plan.fingerprint
-    assert saved["quantum"][0].pop("encoding_version") == 2
+    if q.HybridArchitecture.from_dict(saved).fingerprint != plan.fingerprint:
+        pytest.fail("Unexpected result.")
+    if saved["quantum"][0].pop("encoding_version") != 2:
+        pytest.fail("Unexpected result.")
     legacy = q.HybridArchitecture.from_dict(saved)
-    assert legacy.to_dict() == saved
-    assert legacy.fingerprint != plan.fingerprint
+    if legacy.to_dict() != saved:
+        pytest.fail("Unexpected result.")
+    if legacy.fingerprint == plan.fingerprint:
+        pytest.fail("Unexpected result.")
     current, old = (p.cells[0].to_spec() for p in (plan, legacy))
-    assert current.weight_parameters == old.weight_parameters
+    if current.weight_parameters != old.weight_parameters:
+        pytest.fail("Unexpected result.")
     encoded = old.circuit.operations[:2]
     tail = list(old.circuit.operations[2:])
     for gate in encoded:
         tail.remove(gate)
-    assert current.circuit.operations == encoded + tuple(tail)
+    if current.circuit.operations != encoded + tuple(tail):
+        pytest.fail("Unexpected result.")
 
 
 def test_born_memory_admits_width_and_povm_workspace_before_building():
@@ -78,7 +88,8 @@ def test_born_memory_admits_width_and_povm_workspace_before_building():
         architecture(depth=1, output_features=4, quantum=cell, operators=head, max_memory_mb=0.01)
     plan = architecture(depth=1, output_features=4, quantum=cell, operators=head, max_memory_mb=1)
     params = plan.initial_parameters(2)
-    np.testing.assert_allclose(plan.evaluate(params, np.ones((1, 2, 2))).sum(-1), 1)
+    if not arrays_close(plan.evaluate(params, np.ones((1, 2, 2))).sum(-1), 1):
+        pytest.fail("Numerical results differ.")
 
 
 def test_one_model_program_has_matching_torch_jax_flax_outputs_and_gradients():
@@ -103,23 +114,30 @@ def test_one_model_program_has_matching_torch_jax_flax_outputs_and_gradients():
             model.values[name].copy_(torch.from_numpy(value))
     y = model(torch.from_numpy(x))
     y.square().sum().backward()
-    np.testing.assert_allclose(y.detach(), expected, atol=2e-6, rtol=2e-5)
+    if not arrays_close(y.detach(), expected, atol=2e-6, rtol=2e-5):
+        pytest.fail("Numerical results differ.")
     functional = plan.build("jax", backend="jax")
     values = {name: jnp.asarray(value) for name, value in parameters.items()}
     got = jax.jit(functional)(values, jnp.asarray(x))
     gradient = jax.jit(jax.grad(lambda p: jnp.sum(functional(p, jnp.asarray(x)) ** 2)))(values)
-    np.testing.assert_allclose(got, expected, atol=2e-6, rtol=2e-5)
+    if not arrays_close(got, expected, atol=2e-6, rtol=2e-5):
+        pytest.fail("Numerical results differ.")
     for name in ("stem_weight", "block_0_quantum", "block_1_quantum", "readout_weight"):
-        np.testing.assert_allclose(model.values[name].grad, gradient[name], atol=3e-5, rtol=3e-4)
-    assert np.linalg.norm(gradient["block_0_quantum"]) > 0
-    assert np.linalg.norm(gradient["block_1_quantum"]) > 0
+        if not arrays_close(model.values[name].grad, gradient[name], atol=3e-5, rtol=3e-4):
+            pytest.fail("Numerical results differ.")
+    if not (np.linalg.norm(gradient["block_0_quantum"]) > 0):
+        pytest.fail("Unexpected result.")
+    if not (np.linalg.norm(gradient["block_1_quantum"]) > 0):
+        pytest.fail("Unexpected result.")
     pytest.importorskip("flax")
     linen = plan.build("flax", backend="jax")
     variables = linen.init(jax.random.key(2), jnp.asarray(x))
-    assert set(variables["params"]) == set(values)
-    np.testing.assert_allclose(
+    if set(variables["params"]) != set(values):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         jax.jit(linen.apply)({"params": values}, jnp.asarray(x)), got, atol=2e-6, rtol=2e-5
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_progressive_training_preserves_parameter_identity_optimizer_age_and_resume(tmp_path):
@@ -146,24 +164,35 @@ def test_torch_progressive_training_preserves_parameter_identity_optimizer_age_a
     for _ in range(3):
         trainer.step(batch, loss)
     for name, value in inactive.items():
-        torch.testing.assert_close(model.values[name], value, atol=0, rtol=0)
-        assert model.values[name] not in trainer.optimizer.state
+        if not tensors_close(model.values[name], value, atol=0, rtol=0):
+            pytest.fail("Numerical results differ.")
+        if model.values[name] in trainer.optimizer.state:
+            pytest.fail("Unexpected result.")
     before = model(x).detach()
     model.activate_depth(2)
-    torch.testing.assert_close(model(x), before, atol=0, rtol=0)
-    assert ids == {name: id(p) for name, p in model.values.items()}
+    if not tensors_close(model(x), before, atol=0, rtol=0):
+        pytest.fail("Numerical results differ.")
+    if ids != {name: id(p) for name, p in model.values.items()}:
+        pytest.fail("Unexpected result.")
     trainer.step(batch, loss)
-    assert int(trainer.optimizer.state[model.values["stem_weight"]]["step"]) == 4
-    assert int(trainer.optimizer.state[model.values["block_1_gain_q"]]["step"]) == 1
-    assert model.values["block_2_gain_q"] not in trainer.optimizer.state
+    if int(trainer.optimizer.state[model.values["stem_weight"]]["step"]) != 4:
+        pytest.fail("Unexpected result.")
+    if int(trainer.optimizer.state[model.values["block_1_gain_q"]]["step"]) != 1:
+        pytest.fail("Unexpected result.")
+    if model.values["block_2_gain_q"] in trainer.optimizer.state:
+        pytest.fail("Unexpected result.")
     for _ in range(5):
         trainer.step(batch, loss)
-    assert float(loss(model, batch).detach()) < initial
-    assert any(
-        not torch.equal(model.values[name], inactive[name])
-        for name in inactive
-        if name.startswith("block_1_")
-    )
+    if not (float(loss(model, batch).detach()) < initial):
+        pytest.fail("Unexpected result.")
+    if not (
+        any(
+            not torch.equal(model.values[name], inactive[name])
+            for name in inactive
+            if name.startswith("block_1_")
+        )
+    ):
+        pytest.fail("Unexpected result.")
     trainer.save(tmp_path / "network.pt")
     saved = copy.deepcopy(model.state_dict())
     trainer.step(batch, loss)
@@ -172,15 +201,18 @@ def test_torch_progressive_training_preserves_parameter_identity_optimizer_age_a
         lr=0.02, microbatch_size=2
     )
     other.load(tmp_path / "network.pt")
-    assert other.network.active_depth == saved["_extra_state"]["active_depth"]
+    if other.network.active_depth != saved["_extra_state"]["active_depth"]:
+        pytest.fail("Unexpected result.")
     other.step(batch, loss)
     for name, value in expected.items():
-        torch.testing.assert_close(other.network.values[name], value, atol=0, rtol=0)
+        if not tensors_close(other.network.values[name], value, atol=0, rtol=0):
+            pytest.fail("Numerical results differ.")
     bad = architecture(hidden_features=5).build("torch", backend="torch").trainer()
     before = bad.network.values["stem_weight"].detach().clone()
     with pytest.raises(q.ValidationError, match="architecture"):
         bad.load(tmp_path / "network.pt")
-    torch.testing.assert_close(bad.network.values["stem_weight"], before, atol=0, rtol=0)
+    if not tensors_close(bad.network.values["stem_weight"], before, atol=0, rtol=0):
+        pytest.fail("Numerical results differ.")
 
 
 def test_jax_stagewise_adamw_freezes_inactive_state_and_resumes_curriculum(tmp_path):
@@ -209,20 +241,26 @@ def test_jax_stagewise_adamw_freezes_inactive_state_and_resumes_curriculum(tmp_p
         trainer.step(batch)
     for name, value in before.items():
         if name.startswith("block_1_") or name.startswith("block_2_"):
-            np.testing.assert_array_equal(trainer.parameters[name], value)
+            if not arrays_equal(trainer.parameters[name], value):
+                pytest.fail("Numerical results differ.")
     for old, current in zip(
         jax.tree_util.tree_leaves(state),
         jax.tree_util.tree_leaves(trainer.optimizer_state["block_1"]),
         strict=True,
     ):
-        np.testing.assert_array_equal(old, current)
-    np.testing.assert_array_equal(
+        if not arrays_equal(old, current):
+            pytest.fail("Numerical results differ.")
+    if not arrays_equal(
         trainer.model(trainer.parameters, x), trainer.model.with_depth(2)(trainer.parameters, x)
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     metrics = trainer.step(batch)
-    assert metrics["active_depth"] == 2
-    assert int(trainer.optimizer_state["shared"][0].count) == 4
-    assert int(trainer.optimizer_state["block_1"][0].count) == 1
+    if metrics["active_depth"] != 2:
+        pytest.fail("Unexpected result.")
+    if int(trainer.optimizer_state["shared"][0].count) != 4:
+        pytest.fail("Unexpected result.")
+    if int(trainer.optimizer_state["block_1"][0].count) != 1:
+        pytest.fail("Unexpected result.")
     trainer.save(tmp_path / "network.npz")
     trainer.step(batch)
     expected = trainer.parameters
@@ -232,7 +270,8 @@ def test_jax_stagewise_adamw_freezes_inactive_state_and_resumes_curriculum(tmp_p
     with np.load(tmp_path / "network.npz", allow_pickle=False) as archive:
         leaves = {name: archive[name] for name in archive.files if name != "metadata"}
         metadata = json.loads(str(archive["metadata"]))
-    assert metadata["format"] == "openqml.network.training.v2"
+    if metadata["format"] != "openqml.network.training.v2":
+        pytest.fail("Unexpected result.")
     legacy = dict(
         metadata,
         format="openqml.network.training.v1",
@@ -240,18 +279,22 @@ def test_jax_stagewise_adamw_freezes_inactive_state_and_resumes_curriculum(tmp_p
     )
     np.savez(tmp_path / "legacy.npz", metadata=json.dumps(legacy), **leaves)
     other.load(tmp_path / "legacy.npz")
-    assert other.updates == metadata["updates"]
+    if other.updates != metadata["updates"]:
+        pytest.fail("Unexpected result.")
     del metadata["updates"]
     np.savez(tmp_path / "invalid.npz", metadata=json.dumps(metadata), **leaves)
     before = other.parameters
     with pytest.raises(q.ValidationError, match="Malformed network checkpoint state"):
         other.load(tmp_path / "invalid.npz")
-    assert other.parameters is before
+    if other.parameters is not before:
+        pytest.fail("Unexpected result.")
     other.load(tmp_path / "network.npz")
     other.step(batch)
     for name in expected:
-        np.testing.assert_array_equal(other.parameters[name], expected[name])
-    assert other.depth_schedule == trainer.depth_schedule
+        if not arrays_equal(other.parameters[name], expected[name]):
+            pytest.fail("Numerical results differ.")
+    if other.depth_schedule != trainer.depth_schedule:
+        pytest.fail("Unexpected result.")
 
 
 def test_network_scheduler_finds_mixed_devices_under_a_shared_budget(monkeypatch):
@@ -293,9 +336,12 @@ def test_network_scheduler_finds_mixed_devices_under_a_shared_budget(monkeypatch
     )
     plan = architecture(depth=2, quantum=q.QuantumCellSpec(num_qubits=1))
     scheduled = plan.schedule(scheduler=runtime, workload=q.TrainingWorkload(batch_size=3))
-    assert {stage.backend for stage in scheduled.stages} == {qpu.name, cpu.name}
-    assert scheduled.forecast.upper_cost == 8 and scheduled.forecast.upper_seconds < 12
-    assert not qpu.calls and not cpu.calls
+    if {stage.backend for stage in scheduled.stages} != {qpu.name, cpu.name}:
+        pytest.fail("Unexpected result.")
+    if not (scheduled.forecast.upper_cost == 8 and scheduled.forecast.upper_seconds < 12):
+        pytest.fail("Unexpected result.")
+    if not (not qpu.calls and not cpu.calls):
+        pytest.fail("Unexpected result.")
     torch = pytest.importorskip("torch")
     model = plan.build("torch", backend=runtime, dtype=torch.float64)
     with torch.no_grad():
@@ -312,15 +358,21 @@ def test_network_scheduler_finds_mixed_devices_under_a_shared_budget(monkeypatch
         return (network(b[0]) - b[1]).square().mean()
 
     trainer.step(batch, loss)
-    assert qpu.calls
-    assert ledger.reserved == 8
+    if not (qpu.calls):
+        pytest.fail("Unexpected result.")
+    if ledger.reserved != 8:
+        pytest.fail("Unexpected result.")
     submitted = list(qpu.calls)
     qpu.available = False
     trainer.step(batch, loss)
-    assert qpu.calls == submitted
-    assert ledger.reserved == 8
-    assert ids == {name: id(value) for name, value in model.values.items()}
-    assert int(trainer.optimizer.state[model.values["stem_weight"]]["step"]) == 2
+    if qpu.calls != submitted:
+        pytest.fail("Unexpected result.")
+    if ledger.reserved != 8:
+        pytest.fail("Unexpected result.")
+    if ids != {name: id(value) for name, value in model.values.items()}:
+        pytest.fail("Unexpected result.")
+    if int(trainer.optimizer.state[model.values["stem_weight"]]["step"]) != 2:
+        pytest.fail("Unexpected result.")
     qpu.available = True
     impossible = q.CostAwareBackend(
         profiles=profiles, policy=q.SchedulingPolicy(max_cost=8, max_seconds=0.01)
@@ -373,10 +425,14 @@ def test_integrated_native_training_reserves_shared_budget_before_updates(framew
         def update():
             return trainer.step({"target": x[:, 0], "x": x})
 
-    assert ledger.reserved == 0
+    if ledger.reserved != 0:
+        pytest.fail("Unexpected result.")
     update()
-    assert ledger.reserved == pytest.approx(1.9)
-    assert trainer.updates == 1
+    if ledger.reserved != pytest.approx(1.9):
+        pytest.fail("Unexpected result.")
+    if trainer.updates != 1:
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError, match="budget|schedule"):
         update()
-    assert trainer.updates == 1 and ledger.reserved == pytest.approx(1.9)
+    if not (trainer.updates == 1 and ledger.reserved == pytest.approx(1.9)):
+        pytest.fail("Unexpected result.")

@@ -144,11 +144,6 @@ def _cg(
     )
     valid = xp.isfinite(residual) & (residual <= tolerance * reference)
     result = value * scale
-    if capturing:
-        xp._assert_async(
-            xp.all(valid), "[OpenQML:ConvergenceError] Temporal solve failed its true residual."
-        )
-        return xp.where(valid[..., None, None], result, float("nan"))
     return ops.check(
         result,
         valid[..., None, None],

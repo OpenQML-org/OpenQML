@@ -5,6 +5,7 @@ import pytest
 
 import openqml as oq
 from openqml._tensor_contraction import TensorNetworkPlan
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
@@ -20,14 +21,17 @@ def plans():
 def test_tight_runtime_budget_rejects_one_row_but_empty_stream_does_no_work():
     plan, _ = plans()
     with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=1e-6)):
-        assert plan.batch_capacity == 0
+        if plan.batch_capacity != 0:
+            pytest.fail("Unexpected result.")
         with pytest.raises(oq.ResourceError):
             plan.evaluate({"a": 0.1, "b": 0.2})
         result, report = plan.evaluate(
             {"a": np.empty((2, 0)), "b": 0.2}, batch_chunk_size=1, return_report=True
         )
-        assert result.shape == (2, 0, 2)
-        assert report["contractions_executed"] == report["slices_evaluated"] == 0
+        if result.shape != (2, 0, 2):
+            pytest.fail("Unexpected result.")
+        if not (report["contractions_executed"] == report["slices_evaluated"] == 0):
+            pytest.fail("Unexpected result.")
 
 
 def test_broadcast_grid_chunks_and_tail_match_dense_batch_without_grid_materialization():
@@ -37,19 +41,26 @@ def test_broadcast_grid_chunks_and_tail_match_dense_batch_without_grid_materiali
         limited.evaluate(binding)
     expected = base.evaluate(binding)
     actual, report = limited.evaluate(binding, batch_chunk_size=5, return_report=True)
-    assert actual.shape == (7, 9, 2) and report["chunks"] >= 13
-    np.testing.assert_allclose(actual, expected, atol=2e-14)
+    if not (actual.shape == (7, 9, 2) and report["chunks"] >= 13):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(actual, expected, atol=2e-14):
+        pytest.fail("Numerical results differ.")
     chunks = list(limited.iter_evaluate(binding, batch_chunk_size=4))
-    assert all(len(c) <= 4 for c in chunks) and len(chunks[-1]) == 3
-    np.testing.assert_allclose(np.concatenate(chunks), expected.reshape(63, 2), atol=2e-14)
+    if not (all(len(c) <= 4 for c in chunks) and len(chunks[-1]) == 3):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(np.concatenate(chunks), expected.reshape(63, 2), atol=2e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_constant_scalar_and_empty_batch_streams():
     p = TensorNetworkPlan(oq.Circuit(1), (oq.PauliString("I"),))
     value = p.evaluate(batch_shape=(3, 4), batch_chunk_size=5)
-    np.testing.assert_array_equal(value, np.ones((3, 4, 1)))
-    np.testing.assert_array_equal(p.evaluate(batch_chunk_size=2), [1])
-    assert p.evaluate(batch_shape=(0, 3), batch_chunk_size=2).shape == (0, 3, 1)
+    if not arrays_equal(value, np.ones((3, 4, 1))):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(p.evaluate(batch_chunk_size=2), [1]):
+        pytest.fail("Numerical results differ.")
+    if p.evaluate(batch_shape=(0, 3), batch_chunk_size=2).shape != (0, 3, 1):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         p.evaluate(batch_chunk_size=0)
 
@@ -63,11 +74,12 @@ def test_torch_streaming_gradients_hessians_and_shared_scalar_weights():
     def evaluate(x, w):
         return limited.evaluate({"a": x, "b": w}, backend="torch", like=x, batch_chunk_size=2)
 
-    torch.testing.assert_close(
-        evaluate(a, b), base.evaluate({"a": a, "b": b}, backend="torch", like=a)
-    )
-    assert torch.autograd.gradcheck(evaluate, (a, b))
-    assert torch.autograd.gradgradcheck(evaluate, (a, b))
+    if not tensors_close(evaluate(a, b), base.evaluate({"a": a, "b": b}, backend="torch", like=a)):
+        pytest.fail("Numerical results differ.")
+    if not (torch.autograd.gradcheck(evaluate, (a, b))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(evaluate, (a, b))):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_streaming_jit_vmap_and_hessian():
@@ -92,5 +104,7 @@ def test_jax_streaming_jit_vmap_and_hessian():
     def reference(x):
         return objective(x, base, None)
 
-    np.testing.assert_allclose(jax.jit(scalar)(v), reference(v), atol=2e-6)
-    np.testing.assert_allclose(jax.hessian(scalar)(v), jax.hessian(reference)(v), atol=5e-6)
+    if not arrays_close(jax.jit(scalar)(v), reference(v), atol=2e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(jax.hessian(scalar)(v), jax.hessian(reference)(v), atol=5e-6):
+        pytest.fail("Numerical results differ.")

@@ -28,7 +28,7 @@ def _graph_edges(ctx, edge, batch, nodes):
         valid = xp.all(bounded, axis=-1)
         valid_graph = xp.all(~enabled | valid, axis=-1)
         safe = xp.clip(edge, 0, nodes - 1)
-    # This check emits a device assertion under Dynamo and a checkify status
+    # Carry invalid lanes through Dynamo and return a checkify status
     # under checked JAX. The marker keeps invalid lanes visible in raw graphs.
     marker = ctx.ops.check(
         ctx.zeros((batch,)), valid_graph, "An active graph edge has an out-of-range node index."

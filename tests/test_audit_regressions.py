@@ -10,6 +10,7 @@ import pytest
 
 import openqml as oq
 from openqml._tensor_contraction import TensorNetworkPlan
+from tests._comparison import arrays_close
 
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
@@ -37,9 +38,10 @@ def test_qasm_affine_leaves_preserve_grouping_in_nonlinear_expressions(operation
     evaluator = oq.density_matrix if scope == "feedback" else oq.statevector
     for a, b in [(0.2, 0.3), (-0.4, 0.1)]:
         bindings = {"alpha": a, "beta": b}
-        np.testing.assert_allclose(
+        if not arrays_close(
             evaluator(restored, bindings), evaluator(circuit, bindings), atol=2e-13, rtol=0
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 def test_shared_expression_expansion_is_admitted_before_interchange_serialization():
@@ -49,8 +51,10 @@ def test_shared_expression_expansion_is_admitted_before_interchange_serializatio
     circuit = oq.Circuit(1).ry(value, 0)
     for target in ("openqasm3", "json"):
         plan = oq.plan_conversion(circuit, target=target)
-        assert not plan.compatible
-        assert any(d.code == "EXPRESSION_LIMIT" for d in plan.diagnostics)
+        if plan.compatible:
+            pytest.fail("Unexpected result.")
+        if not (any(d.code == "EXPRESSION_LIMIT" for d in plan.diagnostics)):
+            pytest.fail("Unexpected result.")
         with pytest.raises(oq.ConversionError, match="EXPRESSION_LIMIT"):
             plan.export()
     with pytest.raises(oq.ValidationError, match="expression"):
@@ -68,13 +72,16 @@ def test_shared_control_blocks_keep_their_sharing_through_binding_and_compositio
     circuit = oq.Circuit(1).rx(angle, 0)
     for _ in range(20):
         circuit = oq.Circuit(1).if_else(expected, circuit, circuit)
-    assert circuit.parameters == ("angle",)
+    if circuit.parameters != ("angle",):
+        pytest.fail("Unexpected result.")
     bound = circuit.bind({"angle": 0.5})
     mapped = oq.Circuit(2).compose(bound, qubits=(1,), clbits=(3,))
-    assert hash(mapped) == hash(oq.Circuit(2).compose(bound, qubits=(1,), clbits=(3,)))
+    if hash(mapped) != hash(oq.Circuit(2).compose(bound, qubits=(1,), clbits=(3,))):
+        pytest.fail("Unexpected result.")
     for _ in range(20):
         high, low = mapped.operations[0].blocks
-        assert high is low
+        if high is not low:
+            pytest.fail("Unexpected result.")
         mapped = high
     with pytest.raises(oq.ConversionError, match="DECOMPOSITION_LIMIT"):
         bound.to_dict(max_operations=100)
@@ -87,7 +94,8 @@ def test_qasm_negative_power_base_keeps_its_parentheses():
         text, source="openqasm3", target="ir", source_options={"parser": "builtin"}
     ).circuit
     for exponent in (2, 3, 4):
-        assert restored.operations[0].params[0].evaluate({"beta": exponent}) == (-2) ** exponent
+        if restored.operations[0].params[0].evaluate({"beta": exponent}) != (-2) ** exponent:
+            pytest.fail("Unexpected result.")
 
 
 def test_sparse_guard_export_never_materializes_the_classical_register(monkeypatch):
@@ -95,7 +103,8 @@ def test_sparse_guard_export_never_materializes_the_classical_register(monkeypat
 
     def bounded_range(*args):
         result = range(*args)
-        assert len(result) < 1000, "Sparse selectors must not allocate the whole register"
+        if not (len(result) < 1000):
+            pytest.fail("Sparse selectors must not allocate the whole register")
         return result
 
     monkeypatch.setattr(openqasm, "range", bounded_range, raising=False)
@@ -103,7 +112,8 @@ def test_sparse_guard_export_never_materializes_the_classical_register(monkeypat
         oq.ClassicalCondition((2, 0), 1), oq.Circuit(1).x(0)
     )
     text = openqasm.to_openqasm(circuit)
-    assert len(text) < 300 and "c[{2, 0}] == 1" in text
+    if not (len(text) < 300 and "c[{2, 0}] == 1" in text):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("label", [False, True])
@@ -114,8 +124,10 @@ def test_native_boolean_switch_labels_lower_to_integer_guards(label):
         with case(label):
             circuit.x(0)
     plan = oq.plan_conversion(circuit, source="qiskit", target="qiskit")
-    assert plan.circuit.operations[0].condition.value == int(label)
-    assert plan.verify().matched
+    if plan.circuit.operations[0].condition.value != int(label):
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 def test_qasm_output_byte_budget_survives_binding_sweeps_and_cli(tmp_path, capsys):
@@ -126,17 +138,21 @@ def test_qasm_output_byte_budget_survives_binding_sweeps_and_cli(tmp_path, capsy
     text = to_openqasm(circuit)
     size = len(text.encode("utf-8"))
     plan = oq.plan_conversion(circuit, target="openqasm3", max_output_bytes=size)
-    assert plan.compatible and plan.export().value == text
+    if not (plan.compatible and plan.export().value == text):
+        pytest.fail("Unexpected result.")
     bound = plan.bind({"alpha": 0.2})
-    assert bound.max_output_bytes == size
-    assert len(plan.export_many([{"alpha": 0.2}])) == 1
+    if bound.max_output_bytes != size:
+        pytest.fail("Unexpected result.")
+    if len(plan.export_many([{"alpha": 0.2}])) != 1:
+        pytest.fail("Unexpected result.")
     limited = oq.plan_conversion(circuit, target="openqasm3", max_output_bytes=size - 1)
-    assert not limited.compatible
+    if limited.compatible:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ConversionError, match="QASM_EXPORT_LIMIT"):
         limited.export()
     path = tmp_path / "circuit.json"
     path.write_text(circuit.to_json())
-    assert (
+    if not (
         main(
             [
                 "convert",
@@ -151,19 +167,24 @@ def test_qasm_output_byte_budget_survives_binding_sweeps_and_cli(tmp_path, capsy
             ]
         )
         == 2
-    )
+    ):
+        pytest.fail("Unexpected result.")
     report = json.loads(capsys.readouterr().out)
-    assert report["limits"]["max_output_bytes"] == 10 and not report["compatible"]
+    if not (report["limits"]["max_output_bytes"] == 10 and not report["compatible"]):
+        pytest.fail("Unexpected result.")
 
 
 def test_json_byte_preflight_precedes_expanded_tree_materialization(monkeypatch):
     circuit = oq.Circuit(1).h(0).ry(oq.Parameter("alpha") + 0.2, 0)
     text = circuit.to_json()
     size = len(text.encode("utf-8"))
-    assert oq.convert(circuit, target="json", max_output_bytes=size).value == text
+    if oq.convert(circuit, target="json", max_output_bytes=size).value != text:
+        pytest.fail("Unexpected result.")
     plan = oq.plan_conversion(circuit, target="json", max_output_bytes=size - 1)
-    assert not plan.compatible
-    assert any(d.code == "JSON_EXPORT_LIMIT" for d in plan.diagnostics)
+    if plan.compatible:
+        pytest.fail("Unexpected result.")
+    if not (any(d.code == "JSON_EXPORT_LIMIT" for d in plan.diagnostics)):
+        pytest.fail("Unexpected result.")
     value = oq.Parameter("alpha").sin()
     for _ in range(8):
         value = value * value
@@ -226,7 +247,8 @@ def test_cvar_matches_exact_mass_arithmetic_at_cancellation_boundaries(backend, 
         confidence=confidence,
         probabilities=None if probabilities is None else _native(probabilities, backend),
     )
-    np.testing.assert_allclose(actual, reference, rtol=3e-6, atol=5e-6)
+    if not arrays_close(actual, reference, rtol=3e-6, atol=5e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -238,7 +260,8 @@ def test_probability_normalization_handles_large_finite_float32_weights(backend)
         confidence=0,
         probabilities=_native([1e38, 1e38, 1e38], backend),
     )
-    np.testing.assert_allclose(actual, 2, atol=5e-6)
+    if not arrays_close(actual, 2, atol=5e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("issue", ["radius", "budget", "probabilities", "scenarios"])
@@ -267,7 +290,8 @@ def test_jitted_invalid_risk_budget_inputs_propagate_to_portfolio_weights(issue)
     else:
         scenarios = scenarios.at[0, 0].set(jnp.nan)
     result = jax.jit(project)(scenarios, probabilities, radius, budget)
-    assert np.isnan(result).all()
+    if not (np.isnan(result).all()):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -286,7 +310,8 @@ def test_zero_mass_large_factors_keep_low_rank_solves_finite(backend, rank):
     reference = np.linalg.solve(np.eye(16) + active.T @ active, rhs)
     diagonal, factors, mass, rhs = (_native(v, backend) for v in (np.ones(16), factors, mass, rhs))
     actual = linear_solve(diagonal, factors, mass, rhs, 100, 1e-6, Ops(diagonal))
-    np.testing.assert_allclose(actual, reference, rtol=2e-5, atol=2e-5)
+    if not arrays_close(actual, reference, rtol=2e-5, atol=2e-5):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("chunk_size", [None, 2])
@@ -300,10 +325,13 @@ def test_mixed_numpy_and_native_bindings_keep_torch_dtype_and_gradients(chunk_si
     result = plan.evaluate(
         {"alpha": source, "weight": weight}, backend="torch", batch_chunk_size=chunk_size
     )
-    assert result.dtype == torch.float64
-    np.testing.assert_allclose(result.detach()[:, 0], np.cos(source + 0.4), atol=2e-14, rtol=0)
+    if result.dtype != torch.float64:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result.detach()[:, 0], np.cos(source + 0.4), atol=2e-14, rtol=0):
+        pytest.fail("Numerical results differ.")
     result.sum().backward()
-    np.testing.assert_allclose(weight.grad, -np.sin(source + 0.4).sum(), atol=2e-13, rtol=0)
+    if not arrays_close(weight.grad, -np.sin(source + 0.4).sum(), atol=2e-13, rtol=0):
+        pytest.fail("Numerical results differ.")
 
 
 def test_native_streaming_converts_only_the_current_host_chunk(monkeypatch):
@@ -317,7 +345,8 @@ def test_native_streaming_converts_only_the_current_host_chunk(monkeypatch):
 
     def checked(self, value, **options):
         if isinstance(value, np.ndarray):
-            assert value.size <= 7, "Only the current host chunk may be transferred"
+            if not (value.size <= 7):
+                pytest.fail("Only the current host chunk may be transferred")
         return original(self, value, **options)
 
     monkeypatch.setattr(_TensorOps, "array", checked)
@@ -327,7 +356,8 @@ def test_native_streaming_converts_only_the_current_host_chunk(monkeypatch):
         batch_chunk_size=7,
     )
     actual = torch.cat((next(stream), next(stream))).detach()[:, 0]
-    np.testing.assert_allclose(actual, np.cos(source[:14] + 0.2), atol=2e-14, rtol=0)
+    if not arrays_close(actual, np.cos(source[:14] + 0.2), atol=2e-14, rtol=0):
+        pytest.fail("Numerical results differ.")
 
 
 def test_numpy_streaming_checks_finiteness_per_chunk_without_a_full_grid_mask(monkeypatch):
@@ -338,13 +368,15 @@ def test_numpy_streaming_checks_finiteness_per_chunk_without_a_full_grid_mask(mo
 
     def checked(value, *args, **kwargs):
         if isinstance(value, np.ndarray):
-            assert value.size <= 7, "Streaming validation must stay within the current chunk"
+            if not (value.size <= 7):
+                pytest.fail("Streaming validation must stay within the current chunk")
         return original(value, *args, **kwargs)
 
     monkeypatch.setattr(np, "isfinite", checked)
     stream = plan.iter_evaluate({"alpha": source}, batch_chunk_size=7)
     for _ in range(3):
-        assert next(stream).shape == (7, 1)
+        if next(stream).shape != (7, 1):
+            pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="finite"):
         next(stream)
 
@@ -393,7 +425,8 @@ def test_sympy_import_requires_an_expression_object():
 
     with pytest.raises(oq.ConversionError, match="SYMBOLIC_OPERATION"):
         sympy_expression("pi")
-    assert sympy_expression(sympy.pi).constant == float(sympy.pi)
+    if sympy_expression(sympy.pi).constant != float(sympy.pi):
+        pytest.fail("Unexpected result.")
 
 
 def test_sympy_shared_graph_import_avoids_recursive_free_symbol_scans(monkeypatch):
@@ -413,9 +446,11 @@ def test_sympy_shared_graph_import_avoids_recursive_free_symbol_scans(monkeypatc
     expected = 0.3
     for _ in range(20):
         expected = np.sin(2 * expected)
-    np.testing.assert_allclose(result.evaluate({"alpha": 0.3}), expected, atol=2e-13, rtol=0)
+    if not arrays_close(result.evaluate({"alpha": 0.3}), expected, atol=2e-13, rtol=0):
+        pytest.fail("Numerical results differ.")
     restored = sympy_expression(to_sympy(result))
-    np.testing.assert_allclose(restored.evaluate({"alpha": 0.3}), expected, atol=2e-13, rtol=0)
+    if not arrays_close(restored.evaluate({"alpha": 0.3}), expected, atol=2e-13, rtol=0):
+        pytest.fail("Numerical results differ.")
 
 
 def test_sympy_bulk_affine_import_keeps_small_coefficients_after_cancellation():
@@ -425,8 +460,10 @@ def test_sympy_bulk_affine_import_keeps_small_coefficients_after_cancellation():
     alpha = sympy.Symbol("alpha", real=True)
     value = sympy.Add(10**20 * alpha, alpha, -(10**20) * alpha, alpha, evaluate=False)
     result = sympy_expression(value)
-    assert result.terms == (("alpha", 2.0),)
-    assert result.evaluate({"alpha": 0.3}) == 0.6
+    if result.terms != (("alpha", 2.0),):
+        pytest.fail("Unexpected result.")
+    if result.evaluate({"alpha": 0.3}) != 0.6:
+        pytest.fail("Unexpected result.")
 
 
 def test_architecture_depth_is_admitted_before_expanding_operator_sequences():

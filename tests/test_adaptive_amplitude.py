@@ -22,8 +22,10 @@ def test_beta_mixture_boundaries_match_independent_exact_marginal(successes, sho
     for q in (lo, hi):
         if 0 < q < 1:
             log_e = math.log(float(marginal)) - s * math.log(q) - f * math.log1p(-q)
-            assert log_e == pytest.approx(threshold, abs=2e-10)
-    assert lo <= s / shots <= hi
+            if log_e != pytest.approx(threshold, abs=2e-10):
+                pytest.fail("Unexpected result.")
+    if not (lo <= s / shots <= hi):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("probability", [0.05, 0.25, 0.5, 0.9])
@@ -37,7 +39,8 @@ def test_time_uniform_coverage_by_complete_path_enumeration(probability):
             valid &= lo - 1e-14 <= probability <= hi + 1e-14
         if valid:
             covered += probability**successes * (1 - probability) ** (9 - successes)
-    assert covered >= 0.95 - 1e-12
+    if not (covered >= 0.95 - 1e-12):
+        pytest.fail("Unexpected result.")
 
 
 def test_adaptive_depth_and_stopping_keep_joint_coverage():
@@ -62,8 +65,10 @@ def test_adaptive_depth_and_stopping_keep_joint_coverage():
         total += mass
         if valid:
             covered += mass
-    assert total == pytest.approx(1)
-    assert covered >= plan.confidence - 1e-12
+    if total != pytest.approx(1):
+        pytest.fail("Unexpected result.")
+    if not (covered >= plan.confidence - 1e-12):
+        pytest.fail("Unexpected result.")
 
 
 def _oracle(p=0.23, **options):
@@ -73,14 +78,21 @@ def _oracle(p=0.23, **options):
 def test_adaptive_execution_reaches_precision_with_actual_amplification():
     plan = oq.AdaptiveAmplitudeEstimationPlan(tolerance=0.025, confidence=0.99, max_queries=30_000)
     result = plan.run(_oracle(), backend="numpy", seed=41)
-    assert result.converged and result.error_bound <= plan.tolerance
-    assert any(a <= 0.23 <= b for a, b in result.intervals)
-    assert any(m > 0 for m in result.powers)
-    assert result.oracle_queries <= plan.max_queries
-    assert result.oracle_queries == sum(
-        n * (2 * m + 1) for n, m in zip(result.shots, result.powers, strict=True)
-    )
-    assert result.total_cost == result.oracle_queries
+    if not (result.converged and result.error_bound <= plan.tolerance):
+        pytest.fail("Unexpected result.")
+    if not (any(a <= 0.23 <= b for a, b in result.intervals)):
+        pytest.fail("Unexpected result.")
+    if not (any(m > 0 for m in result.powers)):
+        pytest.fail("Unexpected result.")
+    if not (result.oracle_queries <= plan.max_queries):
+        pytest.fail("Unexpected result.")
+    if not (
+        result.oracle_queries
+        == sum(n * (2 * m + 1) for n, m in zip(result.shots, result.powers, strict=True))
+    ):
+        pytest.fail("Unexpected result.")
+    if result.total_cost != result.oracle_queries:
+        pytest.fail("Unexpected result.")
 
 
 def test_cost_and_contrast_profiles_avoid_unproductive_deep_circuits():
@@ -92,7 +104,8 @@ def test_cost_and_contrast_profiles_avoid_unproductive_deep_circuits():
     )
     for plan in (expensive, noisy):
         result = plan.run(_oracle(), backend="numpy", seed=4)
-        assert result.converged and result.powers == (0,)
+        if not (result.converged and result.powers == (0,)):
+            pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError):
         oq.AdaptiveAmplitudeEstimationPlan(visibility=0).run(_oracle(), backend="numpy")
 
@@ -101,7 +114,8 @@ def test_budget_exhaustion_and_financial_absolute_error_are_explicit():
     oracle = _oracle()
     plan = oq.AdaptiveAmplitudeEstimationPlan(tolerance=0.001, max_queries=1)
     result = plan.run(oracle, backend="numpy", seed=2)
-    assert not result.converged and result.oracle_queries == 1
+    if not (not result.converged and result.oracle_queries == 1):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError, match="achieved bound"):
         oq.finance.price(
             oracle=oracle,
@@ -122,12 +136,15 @@ def test_budget_exhaustion_and_financial_absolute_error_are_explicit():
         seed=2,
         strict=False,
     )
-    assert not partial.amplitude.converged
+    if partial.amplitude.converged:
+        pytest.fail("Unexpected result.")
     quote = oq.finance.price(
         oracle=oracle, bounds=(-2, 3), error=0.1, method="quantum", backend="numpy", seed=41
     )
-    assert max(abs(quote.value - q) for q in quote.interval) <= 0.1
-    assert quote.interval[0] <= -2 + 5 * 0.23 <= quote.interval[1]
+    if not (max(abs(quote.value - q) for q in quote.interval) <= 0.1):
+        pytest.fail("Unexpected result.")
+    if not (quote.interval[0] <= -2 + 5 * 0.23 <= quote.interval[1]):
+        pytest.fail("Unexpected result.")
 
 
 def test_large_error_and_constant_payoffs_do_not_launch_jobs(monkeypatch):
@@ -135,11 +152,14 @@ def test_large_error_and_constant_payoffs_do_not_launch_jobs(monkeypatch):
 
     monkeypatch.setattr(batch, "execute_batch", lambda *a, **kw: pytest.fail("Unnecessary job"))
     estimate = oq.AdaptiveAmplitudeEstimationPlan(tolerance=0.5).run(_oracle(), backend="numpy")
-    assert estimate.converged and estimate.oracle_queries == 0
+    if not (estimate.converged and estimate.oracle_queries == 0):
+        pytest.fail("Unexpected result.")
     constant = oq.finance.price([3, 3], preparation=oq.Circuit(1).h(0), discount=0.9)
-    assert constant.value == pytest.approx(2.7) and constant.oracle_queries == 0
+    if not (constant.value == pytest.approx(2.7) and constant.oracle_queries == 0):
+        pytest.fail("Unexpected result.")
     exact = oq.finance.price([0, 10, 25], probabilities=[0.2, 0.5, 0.3], backend="missing-backend")
-    assert exact.value == pytest.approx(12.5) and exact.oracle_queries == 0
+    if not (exact.value == pytest.approx(12.5) and exact.oracle_queries == 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_coherent_payoff_table_uses_same_adaptive_estimator():
@@ -154,8 +174,10 @@ def test_coherent_payoff_table_uses_same_adaptive_estimator():
         seed=3,
     )
     target = 0.97 * (-1 + 3 * math.sin(0.35) ** 2)
-    assert quote.interval[0] <= target <= quote.interval[1]
-    assert isinstance(quote.amplitude, oq.AdaptiveAmplitudeEstimate)
+    if not (quote.interval[0] <= target <= quote.interval[1]):
+        pytest.fail("Unexpected result.")
+    if not (isinstance(quote.amplitude, oq.AdaptiveAmplitudeEstimate)):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "auto"])
@@ -170,11 +192,15 @@ def test_auto_pricing_reuses_exact_preparation_without_amplification(backend, mo
     preparation = oq.Circuit(1).ry(0.7, 0)
     table = oq.finance.price([-1, 2], preparation=preparation, discount=0.97, backend=backend)
     direct = oq.finance.price(oracle=_oracle(), bounds=(-2, 3), backend=backend)
-    assert table.value == pytest.approx(0.97 * (-1 + 3 * math.sin(0.35) ** 2))
-    assert direct.value == pytest.approx(-2 + 5 * 0.23)
+    if table.value != pytest.approx(0.97 * (-1 + 3 * math.sin(0.35) ** 2)):
+        pytest.fail("Unexpected result.")
+    if direct.value != pytest.approx(-2 + 5 * 0.23):
+        pytest.fail("Unexpected result.")
     for quote in (table, direct):
-        assert quote.confidence == 1 and quote.oracle_queries == 0
-        assert quote.interval == (quote.value, quote.value)
+        if not (quote.confidence == 1 and quote.oracle_queries == 0):
+            pytest.fail("Unexpected result.")
+        if quote.interval != (quote.value, quote.value):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(

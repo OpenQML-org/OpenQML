@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def reference(losses, probabilities, level, margin=0):
@@ -34,12 +35,16 @@ def test_sorted_nominal_and_robust_roots_match_independent_bisection(level, radi
     robust = f.wasserstein_expectile(
         [1.0], -losses[:, None], level=level, probabilities=p, radius=radius
     )
-    assert nominal == pytest.approx(reference(losses, p, level), abs=1e-13)
-    assert robust == pytest.approx(reference(losses, p, level, radius), abs=1e-13)
-    assert robust >= nominal - 1e-13
-    assert f.expectile(3 * losses + 2, level=level, probabilities=p) == pytest.approx(
-        3 * nominal + 2
-    )
+    if nominal != pytest.approx(reference(losses, p, level), abs=1e-13):
+        pytest.fail("Unexpected result.")
+    if robust != pytest.approx(reference(losses, p, level, radius), abs=1e-13):
+        pytest.fail("Unexpected result.")
+    if not (robust >= nominal - 1e-13):
+        pytest.fail("Unexpected result.")
+    if not (
+        f.expectile(3 * losses + 2, level=level, probabilities=p) == pytest.approx(3 * nominal + 2)
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_wasserstein_expectile_is_approached_by_an_explicit_adversarial_distribution():
@@ -48,9 +53,12 @@ def test_wasserstein_expectile_is_approached_by_an_explicit_adversarial_distribu
     f, level, radius = oq.finance, 0.8, 0.02
     robust = f.wasserstein_expectile([1.0], [[0.0]], level=level, radius=radius)
     witness = f.expectile([0.0, radius / 1e-7], level=level, probabilities=[1 - 1e-7, 1e-7])
-    assert witness <= robust
-    assert robust == pytest.approx(level * radius / (1 - level), abs=1e-15)
-    assert witness == pytest.approx(robust, rel=1e-6)
+    if not (witness <= robust):
+        pytest.fail("Unexpected result.")
+    if robust != pytest.approx(level * radius / (1 - level), abs=1e-15):
+        pytest.fail("Unexpected result.")
+    if witness != pytest.approx(robust, rel=1e-6):
+        pytest.fail("Unexpected result.")
 
 
 def test_contextual_anisotropic_risk_and_funded_scaling_are_maximal():
@@ -71,14 +79,17 @@ def test_contextual_anisotropic_risk_and_funded_scaling_are_maximal():
         cash_return=0.003,
         transport_metric=metric,
     )
-    assert decision.weights.shape == (2, 2)
+    if decision.weights.shape != (2, 2):
+        pytest.fail("Unexpected result.")
     for i in range(2):
         matrix = np.diag(diagonal[i]) + factors[i].T @ factors[i]
         dual = np.sqrt(decision.weights[i] @ np.linalg.solve(matrix, decision.weights[i]))
         losses = -scenarios @ decision.weights[i] - decision.cash[i] * 0.003
         exact = reference(losses, p, 0.8, 0.002 * dual)
-        assert exact == pytest.approx(decision.robust_expectile[i], abs=1e-14)
-        assert exact <= 0.01 + 1e-14
+        if exact != pytest.approx(decision.robust_expectile[i], abs=1e-14):
+            pytest.fail("Unexpected result.")
+        if not (exact <= 0.01 + 1e-14):
+            pytest.fail("Unexpected result.")
         larger = w * (decision.scale[i] + 1e-6)
         above = reference(
             -scenarios @ larger - (1 - larger.sum()) * 0.003,
@@ -86,7 +97,8 @@ def test_contextual_anisotropic_risk_and_funded_scaling_are_maximal():
             0.8,
             0.002 * np.sqrt(larger @ np.linalg.solve(matrix, larger)),
         )
-        assert above > 0.01
+        if not (above > 0.01):
+            pytest.fail("Unexpected result.")
 
 
 def _objective(values, backend):
@@ -115,8 +127,10 @@ def test_quantum_probabilities_radius_and_metric_have_native_decision_gradients(
     values = xp.asarray([1.4, 0.7, 1.2, 0.2, -0.3, 0.01], dtype=dtype)
     if backend == "torch":
         values.requires_grad_()
-        assert lib.autograd.gradcheck(lambda v: _objective(v, backend), (values,))
-        assert lib.autograd.gradgradcheck(lambda v: _objective(v, backend), (values,))
+        if not (lib.autograd.gradcheck(lambda v: _objective(v, backend), (values,))):
+            pytest.fail("Unexpected result.")
+        if not (lib.autograd.gradgradcheck(lambda v: _objective(v, backend), (values,))):
+            pytest.fail("Unexpected result.")
         result = lib.autograd.grad(_objective(values, backend), values)[0].detach().numpy()
     else:
         result = np.asarray(lib.jit(lib.grad(lambda v: _objective(v, backend)))(values))
@@ -139,8 +153,10 @@ def test_quantum_probabilities_radius_and_metric_have_native_decision_gradients(
         expected.append(
             (independent_objective(base + delta) - independent_objective(base - delta)) / 2e-5
         )
-    assert np.isfinite(result).all() and (np.abs(result) > 1e-8).all()
-    np.testing.assert_allclose(result, expected, rtol=2e-3, atol=2e-8)
+    if not (np.isfinite(result).all() and (np.abs(result) > 1e-8).all()):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result, expected, rtol=2e-3, atol=2e-8):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -159,7 +175,8 @@ def test_compiled_risk_retains_probability_and_radius_checks(backend):
         backend=backend,
         **({"compiler": "eager", "fullgraph": True} if backend == "torch" else {}),
     )
-    assert np.isfinite(np.asarray(compiled(xp.asarray([0.4, 0.6]), xp.asarray(0.01))))
+    if not (np.isfinite(np.asarray(compiled(xp.asarray([0.4, 0.6]), xp.asarray(0.01))))):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         compiled(xp.asarray([0.4, -0.6]), xp.asarray(0.01))
     with pytest.raises(oq.ValidationError):
@@ -180,9 +197,13 @@ def test_invalid_risk_domains_and_small_memory_fail_explicitly():
         f.expectile([])
     with pytest.raises(oq.ValidationError):
         f.wasserstein_expectile([1.0], [[0.1], [0.2]], radius=-1)
-    assert f.expectile([1e250, 1e250], level=0.99) == pytest.approx(1e250)
-    assert f.expectile([0.0, 0.0], level=0.99) == 0
+    if f.expectile([1e250, 1e250], level=0.99) != pytest.approx(1e250):
+        pytest.fail("Unexpected result.")
+    if f.expectile([0.0, 0.0], level=0.99) != 0:
+        pytest.fail("Unexpected result.")
     root = f.expectile([1e-200, 1e200], level=0.99, probabilities=[1.0, 0.0])
-    assert root / 1e-200 == pytest.approx(1.0)
+    if root / 1e-200 != pytest.approx(1.0):
+        pytest.fail("Unexpected result.")
     root = f.expectile([1e-310], level=1 - 1e-15)
-    assert root / 1e-310 == pytest.approx(1.0)
+    if root / 1e-310 != pytest.approx(1.0):
+        pytest.fail("Unexpected result.")

@@ -9,6 +9,7 @@ import openqml as q
 from openqml._mps import MPSBackend
 from openqml._tensor_contraction import TensorNetworkPlan
 from openqml._tensor_train import TensorTrainPlan
+from tests._comparison import arrays_close
 
 
 def parity_weights(plan):
@@ -52,9 +53,11 @@ def test_mpo_contractions_match_independent_virtual_index_sums(ins, outs, featur
     cores = tuple(rng.normal(size=s) for s in plan.core_shapes)
     x = rng.normal(size=(2, 3, plan.in_features))
     dense = dense_from_core_indices(plan, cores)
-    np.testing.assert_allclose(plan.apply(cores, x), x @ dense.T, atol=3e-14)
+    if not arrays_close(plan.apply(cores, x), x @ dense.T, atol=3e-14):
+        pytest.fail("Numerical results differ.")
     if outs == (4, 1, 1):
-        assert plan.direction == "right"
+        if plan.direction != "right":
+            pytest.fail("Unexpected result.")
 
 
 def random_circuit(n, depth=2):
@@ -83,11 +86,12 @@ def test_general_circuit_tensor_network_matches_independent_dense_states(n):
     plan = TensorNetworkPlan(circuit, obs)
     values = {"theta": np.array([[-0.3], [0.7]]), "phase": np.array([[0.2, 0.4, 0.8]])}
     expected = q.expectations(circuit, obs, values, backend="numpy")
-    np.testing.assert_allclose(plan.evaluate(values), expected, atol=5e-14)
-    np.testing.assert_allclose(
-        plan.evaluate({"theta": values["theta"]}), expected[:, :1], atol=5e-14
-    )
-    assert "phase" not in plan.active_parameters
+    if not arrays_close(plan.evaluate(values), expected, atol=5e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(plan.evaluate({"theta": values["theta"]}), expected[:, :1], atol=5e-14):
+        pytest.fail("Numerical results differ.")
+    if "phase" in plan.active_parameters:
+        pytest.fail("Unexpected result.")
 
 
 def slicing_circuit():
@@ -112,11 +116,14 @@ def test_exact_slicing_reduces_live_memory_and_never_prunes_amplitudes(reuse):
     sliced = TensorNetworkPlan(
         circuit, obs, max_memory_mb=budget, max_slices=64, reuse_intermediates=reuse
     )
-    assert sliced.working_bytes <= budget * 2**20 < whole.working_bytes
-    assert sliced.to_dict()["contractions"][0]["slices"] > 1
-    np.testing.assert_allclose(
+    if not (sliced.working_bytes <= budget * 2**20 < whole.working_bytes):
+        pytest.fail("Unexpected result.")
+    if not (sliced.to_dict()["contractions"][0]["slices"] > 1):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         sliced.evaluate(), q.expectations(circuit, obs, backend="numpy"), atol=1e-13
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(q.ResourceError):
         TensorNetworkPlan(circuit, obs, max_memory_mb=budget, max_slices=1)
     with pytest.raises(q.ResourceError, match="max_flops"):
@@ -128,11 +135,12 @@ def test_optional_cotengra_search_and_unsupported_quantum_effects():
     circuit = random_circuit(4)
     obs = (q.PauliString("XYZZ"),)
     plan = TensorNetworkPlan(circuit, obs, optimizer="cotengra", search_trials=2)
-    np.testing.assert_allclose(
+    if not arrays_close(
         plan.evaluate({"theta": 0.4}),
         q.expectations(circuit, obs, {"theta": 0.4, "phase": 0.8}, backend="numpy"),
         atol=2e-14,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(q.ValidationError, match="unitary"):
         TensorNetworkPlan(q.Circuit(1).amplitude_damping(0.2, 0), (q.PauliString("Z"),))
 
@@ -153,7 +161,8 @@ def test_sliced_execution_reuses_pure_gate_tensors_without_caching_readouts(monk
     monkeypatch.setattr(simulator, "_gate_matrix", counted)
     for _ in range(2):
         sliced.evaluate()
-    assert len(calls) == 2 * len(circuit.operations)
+    if len(calls) != 2 * len(circuit.operations):
+        pytest.fail("Unexpected result.")
 
 
 def test_wide_entangled_circuit_contracts_and_differentiates_without_a_full_state(monkeypatch):
@@ -183,7 +192,7 @@ def test_wide_entangled_circuit_contracts_and_differentiates_without_a_full_stat
     )
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("A global wavefunction was allocated.")
+        pytest.fail("A global wavefunction was allocated.")
 
     monkeypatch.setattr(simulator, "_initial_state", forbidden)
     plan = TensorNetworkPlan(circuit, obs, max_memory_mb=16)
@@ -193,5 +202,7 @@ def test_wide_entangled_circuit_contracts_and_differentiates_without_a_full_stat
     )
     result = plan.evaluate({"x": a, "w": b}, backend="torch", like=a)[0]
     grads = torch.autograd.grad(result, (a, b))
-    assert float(result.detach()) == pytest.approx(expected, abs=1e-13)
-    np.testing.assert_allclose([float(g) for g in grads], derivatives, atol=2e-7, rtol=2e-5)
+    if float(result.detach()) != pytest.approx(expected, abs=1e-13):
+        pytest.fail("Unexpected result.")
+    if not arrays_close([float(g) for g in grads], derivatives, atol=2e-7, rtol=2e-5):
+        pytest.fail("Numerical results differ.")

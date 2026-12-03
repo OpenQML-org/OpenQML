@@ -266,7 +266,8 @@ worker submissions propagate these scopes. Kernel policies are read-only.
 
 `compile_compute(function, backend="jax")` uses checkify to carry checks through
 the compiled graph and raises their typed errors at the host call boundary.
-`backend="torch"` uses native graph assertions and checks returned values;
+`backend="torch"` reads validation status at the call boundary along with the
+returned values. Raw Torch graphs mark invalid numeric values as NaN.
 `compiler="eager"` selects Torch's eager graph engine for debugging. Put gradient
 and batching transforms inside `function`. Each compiled callable pins its
 kernel; `.graph` exposes lower-level execution (JAX returns error status and

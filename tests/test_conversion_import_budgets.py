@@ -12,6 +12,7 @@ from openqml import (
     density_matrix,
     plan_conversion,
 )
+from tests._comparison import arrays_close
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "cirq", "pennylane"])
@@ -47,10 +48,14 @@ def test_sdk_importers_receive_the_stricter_global_and_source_limits(
         max_operations=3,
         max_depth=2,
     )
-    assert plan.compatible and len(seen) == 1
-    assert seen[0][:2] == (native, framework)
-    assert seen[0][2] == dict(zip(("max_operations", "max_depth"), expected, strict=True))
-    assert source_limits == snapshot
+    if not (plan.compatible and len(seen) == 1):
+        pytest.fail("Unexpected result.")
+    if seen[0][:2] != (native, framework):
+        pytest.fail("Unexpected result.")
+    if seen[0][2] != dict(zip(("max_operations", "max_depth"), expected, strict=True)):
+        pytest.fail("Unexpected result.")
+    if source_limits != snapshot:
+        pytest.fail("Unexpected result.")
 
 
 def test_captured_program_limits_and_public_convert_wrapper_are_forwarded(monkeypatch):
@@ -71,8 +76,12 @@ def test_captured_program_limits_and_public_convert_wrapper_are_forwarded(monkey
         max_depth=2,
         max_output_statements=20,
     )
-    assert result.target_format == "openqasm3" and seen == [{"max_operations": 2, "max_depth": 1}]
-    assert program.import_options == (("max_operations", 5), ("max_depth", 3))
+    if not (
+        result.target_format == "openqasm3" and seen == [{"max_operations": 2, "max_depth": 1}]
+    ):
+        pytest.fail("Unexpected result.")
+    if program.import_options != (("max_operations", 5), ("max_depth", 3)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="QASM_EXPORT_LIMIT"):
         program.convert("openqasm3", max_output_statements=1)
 
@@ -96,8 +105,10 @@ def test_numpy_integer_limits_remain_json_serializable_and_reach_builtin_importe
         max_output_statements=np.int64(9),
         source_options={"max_operations": np.int64(7), "max_depth": np.int64(1)},
     )
-    assert plan.to_json() and seen == [{"max_operations": 3, "max_depth": 1}]
-    assert all(type(value) is int for value in seen[0].values())
+    if not (plan.to_json() and seen == [{"max_operations": 3, "max_depth": 1}]):
+        pytest.fail("Unexpected result.")
+    if not (all(type(value) is int for value in seen[0].values())):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["cirq", "qiskit", "pennylane", "openqasm3", "json"])
@@ -135,7 +146,8 @@ def test_custom_adapter_option_contract_is_not_silently_extended():
             max_operations=1,
             max_depth=0,
         )
-        assert result.value == Circuit(1).h(0) and seen == ["value"]
+        if not (result.value == Circuit(1).h(0) and seen == ["value"]):
+            pytest.fail("Unexpected result.")
     finally:
         unregister_adapter("bounded-test")
 
@@ -175,7 +187,8 @@ def test_qasm_global_operation_limits_apply_to_every_parser(parser):
     result = convert(
         source, source="openqasm3", target="ir", source_options={"parser": parser}, max_operations=2
     )
-    assert len(result.value.operations) == 2
+    if len(result.value.operations) != 2:
+        pytest.fail("Unexpected result.")
 
 
 def test_cirq_predicate_depth_is_checked_before_constructing_decision_nodes(monkeypatch):
@@ -207,7 +220,8 @@ def test_cirq_predicate_depth_is_checked_before_constructing_decision_nodes(monk
         from_cirq(native, max_depth=1, **options)
     monkeypatch.setattr(controls, "Operation", original)
     actual = convert(native, target="ir", max_depth=2, source_options=options).value
-    np.testing.assert_allclose(density_matrix(actual), expected, atol=1e-12)
+    if not arrays_close(density_matrix(actual), expected, atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_cirq_depth_counts_constructed_nodes_instead_of_irrelevant_predicate_bits():
@@ -229,7 +243,8 @@ def test_cirq_depth_counts_constructed_nodes_instead_of_irrelevant_predicate_bit
         cirq.X(q[3]).with_classical_controls(predicate),
     )
     result = convert(native, target="ir", max_depth=1, source_options=options).value
-    assert sum(op.name == "if_else" for _, op in result.walk_operations()) == 1
+    if sum(op.name == "if_else" for _, op in result.walk_operations()) != 1:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="CONTROL_DEPTH_LIMIT"):
         convert(native, target="ir", max_depth=0, source_options=options)
 
@@ -241,4 +256,5 @@ def test_pennylane_decomposition_obeys_global_source_expansion_limits():
         convert(native, target="ir", max_operations=2)
     with pytest.raises(ConversionError, match="EXPANSION_LIMIT"):
         convert(native, target="ir", max_depth=0)
-    assert len(convert(native, target="ir", max_operations=3).value.operations) == 3
+    if len(convert(native, target="ir", max_operations=3).value.operations) != 3:
+        pytest.fail("Unexpected result.")

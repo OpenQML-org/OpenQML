@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import tensors_close
 
 
 def _model():
@@ -64,12 +65,19 @@ def test_quantum_and_classical_parameters_train_with_microbatch_invariant_geomet
     original = [p.detach().clone() for p in first.parameters()]
     for _ in range(3):
         result_a, result_b = a.step((x, y), _loss), b.step((x, y), _loss)
-        assert not result_a["skipped"] and not result_b["skipped"]
+        if not (not result_a["skipped"] and not result_b["skipped"]):
+            pytest.fail("Unexpected result.")
     for p, q in zip(first.parameters(), second.parameters(), strict=True):
-        torch.testing.assert_close(p, q, rtol=1e-9, atol=1e-11)
-    assert all(not torch.equal(p, old) for p, old in zip(first.parameters(), original, strict=True))
-    assert a.optimizer.state[first.q.weights]["openqml_qnm"]["steps"] == 3
-    assert not a.optimizer._capture and a.optimizer._captured_bytes == 0
+        if not tensors_close(p, q, rtol=1e-9, atol=1e-11):
+            pytest.fail("Numerical results differ.")
+    if not (
+        all(not torch.equal(p, old) for p, old in zip(first.parameters(), original, strict=True))
+    ):
+        pytest.fail("Unexpected result.")
+    if a.optimizer.state[first.q.weights]["openqml_qnm"]["steps"] != 3:
+        pytest.fail("Unexpected result.")
+    if not (not a.optimizer._capture and a.optimizer._captured_bytes == 0):
+        pytest.fail("Unexpected result.")
     a.optimizer.close()
     b.optimizer.close()
 
@@ -84,7 +92,8 @@ def test_chunked_quantum_geometry_matches_full_joint_training_and_checkpoint_ide
         a.step(batch, _loss)
         b.step(batch, _loss)
     for p, q in zip(first.parameters(), second.parameters(), strict=True):
-        torch.testing.assert_close(p, q, rtol=1e-10, atol=1e-12)
+        if not tensors_close(p, q, rtol=1e-10, atol=1e-12):
+            pytest.fail("Numerical results differ.")
     a.load_state_dict(b.state_dict())
     a.optimizer.close()
     b.optimizer.close()
@@ -108,13 +117,15 @@ def test_full_training_checkpoint_replays_quantum_momentum_and_rejects_wrong_ide
     other.load_state_dict(state)
     other.step(batch, _loss)
     for p, q in zip(restored.parameters(), expected, strict=True):
-        torch.testing.assert_close(p, q, rtol=1e-12, atol=1e-13)
+        if not tensors_close(p, q, rtol=1e-12, atol=1e-13):
+            pytest.fail("Numerical results differ.")
     bad = copy.deepcopy(state)
     bad["optimizer"]["openqml_geometry"]["schema"] = "wrong"
     before = [p.detach().clone() for p in restored.parameters()]
     with pytest.raises(oq.ValidationError):
         other.load_state_dict(bad)
-    assert all(torch.equal(p, q) for p, q in zip(restored.parameters(), before, strict=True))
+    if not (all(torch.equal(p, q) for p, q in zip(restored.parameters(), before, strict=True))):
+        pytest.fail("Unexpected result.")
     trainer.optimizer.close()
     other.optimizer.close()
 
@@ -124,14 +135,17 @@ def test_unused_forward_and_zero_learning_rate_do_not_corrupt_context_or_weights
     model = _model()
     trainer = _trainer(model, 5)
     model(torch.ones((7, 2), dtype=torch.float64))
-    assert not trainer.optimizer._capture
+    if trainer.optimizer._capture:
+        pytest.fail("Unexpected result.")
     for group in trainer.optimizer.param_groups:
         group["lr"] = 0
     x = torch.ones((5, 2), dtype=torch.float64)
     before = [p.detach().clone() for p in model.parameters()]
     trainer.step((x, x[:, :1] * 0.2), _loss)
-    assert all(torch.equal(p, q) for p, q in zip(model.parameters(), before, strict=True))
-    assert trainer.optimizer.state[model.q.weights]["openqml_qnm"]["steps"] == 1
+    if not (all(torch.equal(p, q) for p, q in zip(model.parameters(), before, strict=True))):
+        pytest.fail("Unexpected result.")
+    if trainer.optimizer.state[model.q.weights]["openqml_qnm"]["steps"] != 1:
+        pytest.fail("Unexpected result.")
     trainer.optimizer.close()
     with pytest.raises(oq.ValidationError, match="closed"):
         trainer.optimizer.step()
@@ -177,7 +191,8 @@ def test_distributed_hybrid_qnm_global_metric_matches_unequal_rank_reference(tmp
     expected = torch.load(output, weights_only=False)
     for name, value in model.state_dict().items():
         if isinstance(value, torch.Tensor):
-            torch.testing.assert_close(value, expected[name], rtol=1e-8, atol=2e-10)
+            if not tensors_close(value, expected[name], rtol=1e-8, atol=2e-10):
+                pytest.fail("Numerical results differ.")
     trainer.optimizer.close()
 
 
@@ -206,8 +221,10 @@ def test_scenario_execution_objective_trains_probabilities_and_proposals(backend
 
     if backend == "torch":
         value.requires_grad_()
-        assert lib.autograd.gradcheck(objective, (value,))
+        if not (lib.autograd.gradcheck(objective, (value,))):
+            pytest.fail("Unexpected result.")
         gradient = lib.autograd.grad(objective(value), value)[0].detach().numpy()
     else:
         gradient = np.asarray(lib.jit(lib.grad(objective))(value))
-    assert np.isfinite(gradient).all() and (np.abs(gradient) > 1e-8).all()
+    if not (np.isfinite(gradient).all() and (np.abs(gradient) > 1e-8).all()):
+        pytest.fail("Unexpected result.")

@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._comparison import tensors_close
+
 
 def _ddp_worker(rank, directory):
     import torch
@@ -38,13 +40,15 @@ def _ddp_worker(rank, directory):
         result = trainer.step(
             (x, target), lambda network, batch: (network(batch[0]) - batch[1]).square().mean()
         )
-        torch.testing.assert_close(
+        if not tensors_close(
             model.module.weight,
             torch.tensor([[1.1425]], dtype=torch.float64),
             atol=1e-12,
             rtol=1e-12,
-        )
-        assert result["samples"] == 8 and not result["skipped"]
+        ):
+            pytest.fail("Numerical results differ.")
+        if not (result["samples"] == 8 and not result["skipped"]):
+            pytest.fail("Unexpected result.")
         before = model.module.weight.detach().clone()
         bad = trainer.step(
             (x, target),
@@ -52,14 +56,18 @@ def _ddp_worker(rank, directory):
                 network(batch[0]).square().mean() * (float("inf") if rank == 0 else 1)
             ),
         )
-        assert bad["skipped"]
-        torch.testing.assert_close(model.module.weight, before, atol=0, rtol=0)
+        if not (bad["skipped"]):
+            pytest.fail("Unexpected result.")
+        if not tensors_close(model.module.weight, before, atol=0, rtol=0):
+            pytest.fail("Numerical results differ.")
         trainer.save(Path(directory) / "ddp.pt")
         expected_random = torch.rand(5)
         dist.barrier()
         trainer.load(Path(directory) / "ddp.pt")
-        assert trainer.updates == 1
-        torch.testing.assert_close(torch.rand(5), expected_random, atol=0, rtol=0)
+        if trainer.updates != 1:
+            pytest.fail("Unexpected result.")
+        if not tensors_close(torch.rand(5), expected_random, atol=0, rtol=0):
+            pytest.fail("Numerical results differ.")
         architecture = oq.HybridArchitecture(
             1,
             1,
@@ -89,9 +97,10 @@ def _ddp_worker(rank, directory):
             optimizer.step()
             trainer.step((x, target), lambda model, b: (model(b[0]) - b[1]).square().mean())
             for name in network.values:
-                torch.testing.assert_close(
+                if not tensors_close(
                     network.values[name], reference.values[name], atol=2e-11, rtol=2e-11
-                )
+                ):
+                    pytest.fail("Numerical results differ.")
     finally:
         dist.destroy_process_group()
 
@@ -115,12 +124,15 @@ import jax.numpy as jnp
 import optax
 from jax.sharding import Mesh,NamedSharding,PartitionSpec as P
 import openqml as oq
-assert len(jax.devices())==2
+if len(jax.devices()) != 2:
+    raise RuntimeError("Unexpected result.")
 device = jax.devices()[1]
 context = jax.device_put(jnp.float32(0), device)
 rho = oq.density_matrix(oq.Circuit(1), backend="jax", like=context)
-assert rho.devices() == {device}
-np.testing.assert_array_equal(rho, [[1, 0], [0, 0]])
+if rho.devices() != {device}:
+    raise RuntimeError("Unexpected result.")
+if np.shape(rho) != np.shape([[1, 0], [0, 0]]) or not np.array_equal(rho, [[1, 0], [0, 0]]):
+    raise RuntimeError("Sharded update differs from the expected array.")
 mesh=Mesh(np.asarray(jax.devices()),('batch',))
 x=jnp.arange(16,dtype=jnp.float32).reshape(8,2)/10
 y=jnp.arange(8,dtype=jnp.float32)/8
@@ -133,8 +145,10 @@ step=oq.jax.make_train_step(optimizer,loss,microbatch_size=3,max_grad_norm=None)
 p=jax.device_put(parameters,NamedSharding(mesh,P()))
 b=jax.device_put({'x':x,'y':y},NamedSharding(mesh,P('batch')))
 actual,_,metrics=step(p,optimizer.init(p),b)
-np.testing.assert_allclose(actual['w'],expected,rtol=2e-6)
-assert int(metrics['samples'])==8
+if np.shape(actual['w']) != np.shape(expected) or not np.allclose(actual['w'], expected, rtol=2e-6):
+    raise RuntimeError("Sharded update differs from the expected array.")
+if int(metrics['samples']) != 8:
+    raise RuntimeError("Unexpected result.")
 local=oq.jax.make_train_step(optimizer,loss,microbatch_size=3,max_grad_norm=None,axis_name='batch',jit=False)
 try:
     mapper=jax.shard_map
@@ -142,16 +156,20 @@ except AttributeError:
     from jax.experimental.shard_map import shard_map as mapper
 parallel=jax.jit(mapper(local,mesh=mesh,in_specs=(P(),P(),P('batch')),out_specs=(P(),P(),P())))
 actual,_,metrics=parallel(p,optimizer.init(p),b)
-np.testing.assert_allclose(actual['w'],expected,rtol=2e-6)
-assert int(metrics['samples'])==8
+if np.shape(actual['w']) != np.shape(expected) or not np.allclose(actual['w'], expected, rtol=2e-6):
+    raise RuntimeError("Sharded update differs from the expected array.")
+if int(metrics['samples']) != 8:
+    raise RuntimeError("Unexpected result.")
 initial=optimizer.init(p)
 bad={**b, 'y': b['y'].at[0].set(jnp.nan)}
 unchanged, state, metrics=parallel(p,initial,bad)
-assert bool(metrics['skipped'])
+if not (bool(metrics['skipped'])):
+    raise RuntimeError("Unexpected result.")
 old_leaves = jax.tree_util.tree_leaves((p, initial))
 new_leaves = jax.tree_util.tree_leaves((unchanged, state))
 for before, after in zip(old_leaves, new_leaves, strict=True):
-    np.testing.assert_array_equal(before,after)
+    if np.shape(before) != np.shape(after) or not np.array_equal(before, after):
+        raise RuntimeError("Sharded update differs from the expected array.")
 print('Two-device NamedSharding and sample-weighted psum passed.')
 """
     environment = os.environ.copy()
@@ -160,4 +178,5 @@ print('Two-device NamedSharding and sample-weighted psum passed.')
     result = subprocess.run(
         [sys.executable, "-c", script], env=environment, capture_output=True, text=True, timeout=120
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    if result.returncode != 0:
+        pytest.fail(result.stdout + result.stderr)

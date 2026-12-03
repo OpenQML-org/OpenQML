@@ -13,6 +13,7 @@ from openqml._validation import validate_expectations, validate_state
 from openqml.compute import RealOps as _Ops
 from openqml.finance._array import Ops, admission
 from openqml.simulator import _TensorOps
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 pytestmark = pytest.mark.usefixtures("fresh_kernel")
 
@@ -39,7 +40,8 @@ def test_invalid_policies_fail_before_execution(options):
 
 def test_quantum_models_and_finance_share_one_kernel_and_primitive_dispatch(monkeypatch):
     kernel = oq.get_compute_kernel()
-    assert _TensorOps().kernel is _Ops(np.ones(2)).kernel is Ops(np.ones(2)).kernel is kernel
+    if not (_TensorOps().kernel is _Ops(np.ones(2)).kernel is Ops(np.ones(2)).kernel is kernel):
+        pytest.fail("Unexpected result.")
     calls = []
     original = kernel.matmul
 
@@ -48,21 +50,26 @@ def test_quantum_models_and_finance_share_one_kernel_and_primitive_dispatch(monk
         return original(left, right, **kwargs)
 
     monkeypatch.setattr(kernel, "matmul", observed)
-    np.testing.assert_allclose(
-        oq.statevector(oq.Circuit(2).h(0).cx(0, 1)), [2**-0.5, 0, 0, 2**-0.5]
-    )
-    assert calls
+    if not arrays_close(oq.statevector(oq.Circuit(2).h(0).cx(0, 1)), [2**-0.5, 0, 0, 2**-0.5]):
+        pytest.fail("Numerical results differ.")
+    if not (calls):
+        pytest.fail("Unexpected result.")
     first = len(calls)
     plan = TensorNetworkPlan(oq.Circuit(2).h(0).cx(0, 1), (oq.PauliString("ZZ"),))
-    np.testing.assert_allclose(plan.evaluate(), [1], atol=1e-12)
-    assert len(calls) > first
-    np.testing.assert_allclose(Ops(np.eye(2)).matmul(np.eye(2), np.ones((2, 1))), 1)
+    if not arrays_close(plan.evaluate(), [1], atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not (len(calls) > first):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(Ops(np.eye(2)).matmul(np.eye(2), np.ones((2, 1))), 1):
+        pytest.fail("Numerical results differ.")
 
 
 def test_shared_ceiling_applies_to_direct_execution_plans_and_financial_work():
     oq.configure_compute(policy=oq.ComputePolicy(max_memory_mb=0.01))
-    assert oq.ExecutionOptions(max_memory_mb=100).max_memory_mb == 0.01
-    assert _TensorOps().kernel is oq.get_compute_kernel()
+    if oq.ExecutionOptions(max_memory_mb=100).max_memory_mb != 0.01:
+        pytest.fail("Unexpected result.")
+    if _TensorOps().kernel is not oq.get_compute_kernel():
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError):
         oq.statevector(oq.Circuit(12).h(0), max_memory_mb=100)
     with pytest.raises(oq.ResourceError):
@@ -138,18 +145,23 @@ def test_solve_admits_broadcast_factorization_batches_before_lapack(monkeypatch)
 def test_budgeted_einsum_matches_numpy_for_broadcast_diagonal_and_empty_axes(equation, shapes):
     kernel = oq.ComputeKernel(oq.ComputePolicy(max_memory_mb=1))
     values = tuple(np.ones(s) for s in shapes)
-    np.testing.assert_allclose(kernel.einsum(equation, *values), np.einsum(equation, *values))
+    if not arrays_close(kernel.einsum(equation, *values), np.einsum(equation, *values)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_plans_are_reused_across_calls_without_caching_bound_values():
     kernel = oq.get_compute_kernel()
     a, b = np.arange(4096.0).reshape(64, 64), np.ones((64, 32))
-    np.testing.assert_allclose(kernel.einsum("ij,jk->ik", a, b), a @ b)
+    if not arrays_close(kernel.einsum("ij,jk->ik", a, b), a @ b):
+        pytest.fail("Numerical results differ.")
     a[:] = 7
-    np.testing.assert_allclose(kernel.einsum("ij,jk->ik", a, b), a @ b)
-    assert kernel.cache_info()["hits"] == 1
+    if not arrays_close(kernel.einsum("ij,jk->ik", a, b), a @ b):
+        pytest.fail("Numerical results differ.")
+    if kernel.cache_info()["hits"] != 1:
+        pytest.fail("Unexpected result.")
     p = ContractionKernel.compile((0, 1), (1, 2), (1,))
-    assert p is ContractionKernel.compile((0, 1), (1, 2), (1,))
+    if p is not ContractionKernel.compile((0, 1), (1, 2), (1,)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="immutable metadata"):
         kernel.plan("bad", (), lambda: a)
 
@@ -164,34 +176,43 @@ def test_cache_is_bounded_under_eviction_and_concurrent_compilation():
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         values = list(pool.map(lambda _: kernel.plan("test", (), build), range(32)))
-    assert len(builds) == 1
-    assert all(v is values[0] for v in values)
+    if len(builds) != 1:
+        pytest.fail("Unexpected result.")
+    if not (all(v is values[0] for v in values)):
+        pytest.fail("Unexpected result.")
     for k in range(10):
         kernel.plan("test", (k,), lambda k=k: (k,))
     info = kernel.cache_info()
-    assert info["entries"] <= 2 and info["bytes"] <= 4096 and info["evictions"] > 0
+    if not (info["entries"] <= 2 and info["bytes"] <= 4096 and info["evictions"] > 0):
+        pytest.fail("Unexpected result.")
     kernel.plan("oversized", (), lambda: ("x" * 5000,))
-    assert kernel.cache_info()["bytes"] <= 4096
+    if not (kernel.cache_info()["bytes"] <= 4096):
+        pytest.fail("Unexpected result.")
     kernel.clear_cache()
-    assert kernel.cache_info()["entries"] == kernel.cache_info()["bytes"] == 0
+    if not (kernel.cache_info()["entries"] == kernel.cache_info()["bytes"] == 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_cache_can_be_disabled():
     kernel = oq.ComputeKernel(oq.ComputePolicy(cache_entries=0))
     for _ in range(3):
         kernel.einsum("ij,jk->ik", np.eye(2), np.eye(2))
-    assert kernel.cache_info()["entries"] == 0
+    if kernel.cache_info()["entries"] != 0:
+        pytest.fail("Unexpected result.")
 
 
 def test_large_finite_budgets_do_not_overflow_contraction_planning():
     kernel = oq.ComputeKernel(oq.ComputePolicy(max_memory_mb=1e308))
-    np.testing.assert_array_equal(kernel.einsum("ij,jk->ik", np.eye(64), np.eye(64)), np.eye(64))
+    if not arrays_equal(kernel.einsum("ij,jk->ik", np.eye(64), np.eye(64)), np.eye(64)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_numeric_failures_are_typed_and_scaled_norms_do_not_overflow():
     kernel = oq.get_compute_kernel()
-    assert np.isfinite(kernel.norm(np.array([1e300, 1e300])))
-    np.testing.assert_allclose(kernel.norm(np.ones((2, 3)), axis=[1]), np.sqrt(3))
+    if not (np.isfinite(kernel.norm(np.array([1e300, 1e300])))):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(kernel.norm(np.ones((2, 3)), axis=[1]), np.sqrt(3)):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError, match="at least two axes"):
         kernel.svd(np.ones(2))
     bounded = oq.ComputeKernel(oq.ComputePolicy(max_memory_mb=1))
@@ -228,12 +249,16 @@ def test_torch_compile_and_gradients_stay_native():
 
     compiled = torch.compile(objective, backend="eager", fullgraph=True)
     expected, actual = objective(a), compiled(a)
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(
-        torch.autograd.grad(actual, a)[0], torch.autograd.grad(expected, a)[0]
-    )
-    with pytest.raises(RuntimeError, match="OpenQML:NumericalError"):
-        compiled(torch.tensor([[float("nan"), 0.0], [0.0, 1.0]], dtype=torch.float64))
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(torch.autograd.grad(actual, a)[0], torch.autograd.grad(expected, a)[0]):
+        pytest.fail("Numerical results differ.")
+    invalid = torch.tensor([[float("nan"), 0.0], [0.0, 1.0]], dtype=torch.float64)
+    if torch.isfinite(compiled(invalid)):
+        pytest.fail("Raw Torch graph returned a finite value for an invalid system.")
+    checked = oq.compile_compute(objective, backend="torch", compiler="eager", fullgraph=True)
+    with pytest.raises(oq.NumericalError):
+        checked(invalid)
 
 
 def test_jax_jit_and_gradients_stay_native():
@@ -247,10 +272,13 @@ def test_jax_jit_and_gradients_stay_native():
         return ops.einsum("ij,ij->", solved, solved)
 
     a = jnp.diag(jnp.array([2.0, 3.0]))
-    np.testing.assert_allclose(jax.jit(objective)(a), 1 / 4 + 1 / 9, rtol=1e-6)
-    assert bool(jnp.isfinite(jax.jit(jax.grad(objective))(a)).all())
+    if not arrays_close(jax.jit(objective)(a), 1 / 4 + 1 / 9, rtol=1e-6):
+        pytest.fail("Numerical results differ.")
+    if not (bool(jnp.isfinite(jax.jit(jax.grad(objective))(a)).all())):
+        pytest.fail("Unexpected result.")
     bad = jax.jit(objective)(jnp.diag(jnp.array([float("nan"), 1.0])))
-    assert not bool(jnp.isfinite(bad))
+    if bool(jnp.isfinite(bad)):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_vmap_with_closed_over_device_values_preserves_transforms():
@@ -263,8 +291,10 @@ def test_jax_vmap_with_closed_over_device_values_preserves_transforms():
         return (ops.array(row, real_value=True) * weights).sum()
 
     value = jnp.ones((2, 3))
-    np.testing.assert_allclose(jax.vmap(function)(value), [3, 3])
-    np.testing.assert_allclose(jax.grad(lambda x: jax.vmap(function)(x).sum())(value), 1)
+    if not arrays_close(jax.vmap(function)(value), [3, 3]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(jax.grad(lambda x: jax.vmap(function)(x).sum())(value), 1):
+        pytest.fail("Numerical results differ.")
 
 
 def test_hybrid_classical_projections_preserve_torch_autocast():
@@ -283,9 +313,13 @@ def test_hybrid_classical_projections_preserve_torch_autocast():
     reference = model(value).detach()
     with torch.autocast("cpu", dtype=torch.bfloat16):
         result = model(value)
-    torch.testing.assert_close(result.float(), reference, atol=0.03, rtol=0.03)
+    if not tensors_close(result.float(), reference, atol=0.03, rtol=0.03):
+        pytest.fail("Numerical results differ.")
     result.square().sum().backward()
-    assert all(bool(torch.isfinite(p.grad).all()) for p in model.parameters() if p.grad is not None)
+    if not (
+        all(bool(torch.isfinite(p.grad).all()) for p in model.parameters() if p.grad is not None)
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_hybrid_projections_accept_jax_mixed_precision_inputs():
@@ -296,4 +330,5 @@ def test_hybrid_projections_accept_jax_mixed_precision_inputs():
     result = plan.evaluate(
         values, jnp.ones((3, 2), dtype=jnp.bfloat16), backend="jax", active_depth=0
     )
-    assert bool(jnp.isfinite(result).all())
+    if not (bool(jnp.isfinite(result).all())):
+        pytest.fail("Unexpected result.")

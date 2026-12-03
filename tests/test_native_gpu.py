@@ -1,9 +1,9 @@
 """Native-engine configuration, routing and execution contracts."""
 
-import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def test_engine_provenance_is_configuration_without_runtime_or_hardware_probes(monkeypatch):
@@ -12,11 +12,15 @@ def test_engine_provenance_is_configuration_without_runtime_or_hardware_probes(m
 
     monkeypatch.setattr(oq.AerBackend, "is_available", forbidden)
     monkeypatch.setattr(oq.CUDABackend, "is_available", forbidden)
-    assert oq.AerBackend().execution_info()["device"] == "CPU"
+    if oq.AerBackend().execution_info()["device"] != "CPU":
+        pytest.fail("Unexpected result.")
     native = oq.CUDABackend(compile_mode="default").execution_info()
-    assert native["algorithm_owner"] == "OpenQML" and native["local_gate_kernel"] == "openqml"
-    assert native["compiler"] == "torchinductor" and not native["execution_verified"]
-    assert oq.CUDABackend().execution_info()["compiler"] is None
+    if not (native["algorithm_owner"] == "OpenQML" and native["local_gate_kernel"] == "openqml"):
+        pytest.fail("Unexpected result.")
+    if not (native["compiler"] == "torchinductor" and not native["execution_verified"]):
+        pytest.fail("Unexpected result.")
+    if oq.CUDABackend().execution_info()["compiler"] is not None:
+        pytest.fail("Unexpected result.")
 
 
 def test_native_cpu_readouts_and_parameter_binding_remain_numerically_correct():
@@ -26,11 +30,12 @@ def test_native_cpu_readouts_and_parameter_binding_remain_numerically_correct():
     rows = [{"x": 0.2}, {"x": -0.7}]
     obs = [oq.PauliString("ZI"), oq.PauliString("XX")]
     engine = oq.AerBackend(runtime_parameter_binding=True)
-    np.testing.assert_allclose(
+    if not arrays_close(
         oq.expectations_batch(circuit, obs, rows, backend=engine),
         oq.expectations_batch(circuit, obs, rows, backend="numpy"),
         atol=2e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_native_gpu_builtin_is_lazy_and_classified_for_gpu_scheduling(monkeypatch):
@@ -38,8 +43,10 @@ def test_native_gpu_builtin_is_lazy_and_classified_for_gpu_scheduling(monkeypatc
 
     monkeypatch.setattr(backends, "_REGISTRY", dict(backends._REGISTRY))
     backend = oq.get_backend("gpu")
-    assert isinstance(backend, oq.CUDABackend)
-    assert backend.capabilities.device_type == "GPU"
+    if not (isinstance(backend, oq.CUDABackend)):
+        pytest.fail("Unexpected result.")
+    if backend.capabilities.device_type != "GPU":
+        pytest.fail("Unexpected result.")
 
 
 def test_gpu_batch_rejects_width_before_allocating_device_tensors(monkeypatch):
@@ -80,4 +87,5 @@ def test_gpu_sampler_projects_terminal_records_and_runs_effects(device, monkeypa
     results = oq.execute_batch(
         [terminal, feedback, terminal], backend=oq.CUDABackend(), shots=37, seed=13
     )
-    assert [r.counts for r in results] == [{"1001": 37}, {"0010": 37}, {"1001": 37}]
+    if [r.counts for r in results] != [{"1001": 37}, {"0010": 37}, {"1001": 37}]:
+        pytest.fail("Unexpected result.")

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def test_readout_direct_observables_match_dense_inverse_and_joint_shot_error():
@@ -28,13 +29,19 @@ def test_readout_direct_observables_match_dense_inverse_and_joint_shot_error():
     frequency = np.array(list(counts.values()))
     mean = scores @ frequency / frequency.sum()
     error = np.sqrt(((scores - mean[:, None]) ** 2 @ frequency) / 10000 / 9999)
-    np.testing.assert_allclose(result.values, diagonal @ distribution, atol=1e-14)
-    np.testing.assert_allclose(result.values, mean, atol=1e-14)
-    np.testing.assert_allclose(result.standard_errors, error, atol=1e-14)
-    assert result.shots == 10000
-    assert np.all(result.sampling_overhead >= 1)
+    if not arrays_close(result.values, diagonal @ distribution, atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.values, mean, atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.standard_errors, error, atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if result.shots != 10000:
+        pytest.fail("Unexpected result.")
+    if not (np.all(result.sampling_overhead >= 1)):
+        pytest.fail("Unexpected result.")
     assignment[:] = 0  # Caller-owned calibration cannot mutate the retained estimator.
-    np.testing.assert_allclose(calibration.estimate(counts, observables).values, mean, atol=1e-14)
+    if not arrays_close(calibration.estimate(counts, observables).values, mean, atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_two_global_calibrations_recover_independent_marginals_and_preserve_overshoot():
@@ -42,12 +49,17 @@ def test_two_global_calibrations_recover_independent_marginals_and_preserve_over
         {"00": 720, "01": 180, "10": 80, "11": 20},
         {"00": 20, "01": 80, "10": 180, "11": 720},
     )
-    np.testing.assert_allclose(calibration.assignment[:, 1, 0], [0.1, 0.2])
-    np.testing.assert_allclose(calibration.assignment[:, 0, 1], [0.1, 0.2])
+    if not arrays_close(calibration.assignment[:, 1, 0], [0.1, 0.2]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(calibration.assignment[:, 0, 1], [0.1, 0.2]):
+        pytest.fail("Numerical results differ.")
     result = calibration.estimate({"00": 100}, oq.PauliString("ZI"))
-    assert result.values[0] > 1  # Statistical estimates must not be clipped.
-    assert result.standard_errors[0] == 0
-    assert calibration.estimate({"00": 1}, oq.PauliString("ZI")).standard_errors is None
+    if not (result.values[0] > 1):
+        pytest.fail("Unexpected result.")  # Statistical estimates must not be clipped.
+    if result.standard_errors[0] != 0:
+        pytest.fail("Unexpected result.")
+    if calibration.estimate({"00": 1}, oq.PauliString("ZI")).standard_errors is not None:
+        pytest.fail("Unexpected result.")
 
 
 def test_readout_sparse_counts_do_not_expand_hilbert_space_and_obey_budgets():
@@ -57,7 +69,8 @@ def test_readout_sparse_counts_do_not_expand_hilbert_space_and_obey_budgets():
     result = calibration.estimate(
         {"0" * width: 80, "1" * width: 20}, oq.PauliString("Z" + "I" * (width - 1))
     )
-    np.testing.assert_allclose(result.values, [0.6 / 0.98])
+    if not arrays_close(result.values, [0.6 / 0.98]):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ResourceError, match="max_overhead"):
         oq.ReadoutMitigation(assignment, max_overhead=2).estimate(
             {"0" * width: 1}, oq.PauliString("Z" * width)
@@ -92,12 +105,18 @@ def test_richardson_cancels_known_noise_orders_and_propagates_uncertainty():
     values = 0.83 - 0.1 * scales + 0.02 * scales**2
     errors = np.array([0.01, 0.02, 0.03])
     result = oq.zero_noise_extrapolate(scales, values, order=2, standard_errors=errors)
-    assert result.values == pytest.approx(0.83)
-    np.testing.assert_allclose(result.weights, [3, -3, 1], atol=1e-14)
-    np.testing.assert_allclose(result.residuals, 0, atol=1e-14)
-    assert result.standard_errors == pytest.approx(np.linalg.norm([0.03, -0.06, 0.03]))
-    assert result.sampling_overhead == pytest.approx(49)
-    assert oq.zero_noise_extrapolate(scales, values).standard_errors is None
+    if result.values != pytest.approx(0.83):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result.weights, [3, -3, 1], atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.residuals, 0, atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if result.standard_errors != pytest.approx(np.linalg.norm([0.03, -0.06, 0.03])):
+        pytest.fail("Unexpected result.")
+    if result.sampling_overhead != pytest.approx(49):
+        pytest.fail("Unexpected result.")
+    if oq.zero_noise_extrapolate(scales, values).standard_errors is not None:
+        pytest.fail("Unexpected result.")
 
 
 def test_extrapolation_of_physical_amplitude_damping_reduces_bias_at_low_noise():
@@ -106,9 +125,11 @@ def test_extrapolation_of_physical_amplitude_damping_reduces_bias_at_low_noise()
         oq.Circuit(1).x(0).amplitude_damping(-np.expm1(-0.05 * scale), 0) for scale in scales
     ]
     measured = oq.expectations_batch(circuits, [oq.PauliString("Z")], backend="numpy")
-    np.testing.assert_allclose(measured[:, 0], 1 - 2 * np.exp(-0.05 * scales), atol=1e-14)
+    if not arrays_close(measured[:, 0], 1 - 2 * np.exp(-0.05 * scales), atol=1e-14):
+        pytest.fail("Numerical results differ.")
     result = oq.zero_noise_extrapolate(scales, measured, order=2)
-    assert abs(result.values[0] + 1) < abs(measured[0, 0] + 1) / 100
+    if not (abs(result.values[0] + 1) < abs(measured[0, 0] + 1) / 100):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("scales", [[1, 1, 2], [0, 1, 2], [-1, 1, 2], [1, np.inf, 2]])
@@ -126,15 +147,20 @@ def test_batched_weighted_extrapolation_agrees_with_generalized_least_squares():
     for j in range(2):
         inverse = np.diag(errors[:, j] ** -2)
         reference = np.linalg.solve(design.T @ inverse @ design, design.T @ inverse)[0]
-        np.testing.assert_allclose(result.weights[:, j], reference, atol=1e-13)
-        assert result.values[j] == pytest.approx(reference @ values[:, j])
+        if not arrays_close(result.weights[:, j], reference, atol=1e-13):
+            pytest.fail("Numerical results differ.")
+        if result.values[j] != pytest.approx(reference @ values[:, j]):
+            pytest.fail("Unexpected result.")
     covariance = np.diag(errors[:, 0] ** 2) + 0.00005
     result = oq.zero_noise_extrapolate(scales, values, covariance=covariance)
     inverse = np.linalg.inv(covariance)
     weights = np.linalg.solve(design.T @ inverse @ design, design.T @ inverse)[0]
-    np.testing.assert_allclose(result.values, weights @ values)
-    np.testing.assert_allclose(result.standard_errors, np.sqrt(weights @ covariance @ weights))
-    np.testing.assert_allclose(result.weights[:, 0], weights)
+    if not arrays_close(result.values, weights @ values):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.standard_errors, np.sqrt(weights @ covariance @ weights)):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.weights[:, 0], weights):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -156,7 +182,9 @@ def test_extrapolation_guards(options, error):
 
 
 def test_width_policy_is_memory_derived_and_structured_readout_exceeds_24_qubits():
-    assert oq.ExecutionOptions.for_statevector(2048).max_qubits == 25
+    if oq.ExecutionOptions.for_statevector(2048).max_qubits != 25:
+        pytest.fail("Unexpected result.")
     circuit = oq.Circuit(64).h(0).cx(0, 63)
     value = oq.expectations_batch(circuit, [oq.PauliString("Z" + "I" * 62 + "Z")], backend="cpu")
-    np.testing.assert_allclose(value, [[1]], atol=1e-12)
+    if not arrays_close(value, [[1]], atol=1e-12):
+        pytest.fail("Numerical results differ.")

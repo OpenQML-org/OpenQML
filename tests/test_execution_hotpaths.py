@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 
 def compiled_derivative(xp, backend, circuit, observable, run, name, options):
@@ -27,7 +28,8 @@ def test_persistent_append_validates_only_new_operations_and_preserves_forks(mon
     def bounded(operation, width, classical):
         nonlocal calls
         calls += 1
-        assert calls <= count + 3, "Appending revalidated an immutable prefix"
+        if not (calls <= count + 3):
+            pytest.fail("Appending revalidated an immutable prefix")
         return validate(operation, width, classical)
 
     monkeypatch.setattr(ir, "_validate_operation", bounded)
@@ -37,28 +39,40 @@ def test_persistent_append_validates_only_new_operations_and_preserves_forks(mon
         circuit = circuit.append(shared)
     fork = circuit.h(1)
     other = circuit.z(0)
-    assert calls == count + 2
-    assert isinstance(circuit.operations, tuple)
-    assert len(circuit.operations) == count
-    assert fork.operations[:-1] == other.operations[:-1] == circuit.operations
+    if calls != count + 2:
+        pytest.fail("Unexpected result.")
+    if not (isinstance(circuit.operations, tuple)):
+        pytest.fail("Unexpected result.")
+    if len(circuit.operations) != count:
+        pytest.fail("Unexpected result.")
+    if not (fork.operations[:-1] == other.operations[:-1] == circuit.operations):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="undeclared"):
         fork.x(2)
-    assert len(fork.operations) == count + 1
+    if len(fork.operations) != count + 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_persistent_circuit_keeps_dataclass_and_deep_prefix_serialization_contracts():
     circuit = oq.Circuit(2).h(0).cx(0, 1)
-    assert fields(oq.Circuit)[1].default == ()
-    assert replace(circuit, num_clbits=3).operations == circuit.operations
-    assert replace(circuit, operations=()).operations == ()
-    assert asdict(circuit)["operations"][0]["name"] == "h"
-    assert hash(circuit) == hash(oq.Circuit.from_json(circuit.to_json()))
+    if fields(oq.Circuit)[1].default != ():
+        pytest.fail("Unexpected result.")
+    if replace(circuit, num_clbits=3).operations != circuit.operations:
+        pytest.fail("Unexpected result.")
+    if replace(circuit, operations=()).operations != ():
+        pytest.fail("Unexpected result.")
+    if asdict(circuit)["operations"][0]["name"] != "h":
+        pytest.fail("Unexpected result.")
+    if hash(circuit) != hash(oq.Circuit.from_json(circuit.to_json())):
+        pytest.fail("Unexpected result.")
     operation = oq.Operation("x", (0,))
     for _ in range(40_000):
         circuit = circuit.append(operation)
     restored = pickle.loads(pickle.dumps(circuit))
-    assert restored == circuit
-    assert restored.operations[-1] == operation
+    if restored != circuit:
+        pytest.fail("Unexpected result.")
+    if restored.operations[-1] != operation:
+        pytest.fail("Unexpected result.")
 
 
 def test_pre_prefix_pickle_state_keeps_public_fields():
@@ -70,8 +84,10 @@ def test_pre_prefix_pickle_state_keeps_public_fields():
             for name in ("num_qubits", "operations", "num_clbits", "global_phase")
         }
     )
-    assert restored == circuit
-    assert restored.x(1).operations[:-1] == circuit.operations
+    if restored != circuit:
+        pytest.fail("Unexpected result.")
+    if restored.x(1).operations[:-1] != circuit.operations:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("wires", [(0,), (3,), (0, 3), (3, 0), (1, 2)])
@@ -93,8 +109,10 @@ def test_numpy_local_views_never_gather_input(wires, monkeypatch):
 
     monkeypatch.setattr(np, "take", reject)
     actual = sim._apply_numpy(state, matrix, wires, 4)
-    np.testing.assert_allclose(actual, expected, atol=2e-14)
-    assert not np.shares_memory(actual, state)
+    if not arrays_close(actual, expected, atol=2e-14):
+        pytest.fail("Numerical results differ.")
+    if np.shares_memory(actual, state):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("wires", [(9,), (0,), (0, 9), (9, 0), (8, 9)])
@@ -120,8 +138,10 @@ def test_native_cpu_local_gates_match_numpy_with_ordered_wires(wires, monkeypatc
     monkeypatch.setattr(kernel, "apply", record)
     for matrix, reference in zip((dense, sparse), expected, strict=True):
         result = sim._apply_numpy(state, matrix, wires, 10)
-        np.testing.assert_allclose(result, reference, atol=1e-13)
-    assert len(calls) == 2
+        if not arrays_close(result, reference, atol=1e-13):
+            pytest.fail("Numerical results differ.")
+    if len(calls) != 2:
+        pytest.fail("Unexpected result.")
 
 
 def test_default_fusion_reduces_state_passes_and_keeps_parameter_batches(monkeypatch):
@@ -142,8 +162,10 @@ def test_default_fusion_reduces_state_passes_and_keeps_parameter_batches(monkeyp
 
     monkeypatch.setattr(sim, "_apply_matrix", applied)
     actual = oq.statevector(circuit, bindings, backend="numpy")
-    assert len(calls) == 1
-    np.testing.assert_allclose(actual, expected, atol=2e-14)
+    if len(calls) != 1:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(actual, expected, atol=2e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_fusion_cache_counts_shared_expression_nodes_once(monkeypatch):
@@ -159,14 +181,17 @@ def test_fusion_cache_counts_shared_expression_nodes_once(monkeypatch):
     def bounded(current):
         if isinstance(current, Expression):
             counted.append(id(current))
-            assert len(counted) <= levels + 2, "Cache accounting expanded a shared expression tree"
+            if not (len(counted) <= levels + 2):
+                pytest.fail("Cache accounting expanded a shared expression tree")
         return original(current)
 
     with monkeypatch.context() as patch, oq.compute_context(kernel=oq.ComputeKernel()):
         patch.setattr(kernel.sys, "getsizeof", bounded)
         actual = oq.statevector(circuit, {"theta": 0.1}, backend="numpy")
-    assert len(counted) == len(set(counted))
-    np.testing.assert_allclose(actual, [1, 0], atol=1e-14)
+    if len(counted) != len(set(counted)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(actual, [1, 0], atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_fusion_small_budget_falls_back_without_rejecting_original_execution():
@@ -174,7 +199,8 @@ def test_fusion_small_budget_falls_back_without_rejecting_original_execution():
     budget = 128 / 2**20
     with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=budget)):
         actual = oq.statevector(circuit, backend="numpy", max_memory_mb=budget)
-    np.testing.assert_allclose(actual, [1, 0], atol=1e-14)
+    if not arrays_close(actual, [1, 0], atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -185,12 +211,14 @@ def test_whole_graph_circuit_compilation_checks_results_and_derivatives(backend)
     run = oq.compile_circuit(circuit, [oq.PauliString("ZI")], backend=backend, **options)
     value = run({"theta": 0.2})
     result = value.detach().numpy() if backend == "torch" else np.asarray(value)
-    np.testing.assert_allclose(result, [np.cos(0.2)], atol=2e-7)
+    if not arrays_close(result, [np.cos(0.2)], atol=2e-7):
+        pytest.fail("Numerical results differ.")
     gradient = compiled_derivative(
         xp, backend, circuit, [oq.PauliString("ZI")], run, "theta", options
     )
     gradient = gradient.detach().numpy() if backend == "torch" else np.asarray(gradient)
-    np.testing.assert_allclose(gradient, [-np.sin(0.2)], atol=2e-7)
+    if not arrays_close(gradient, [-np.sin(0.2)], atol=2e-7):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.NumericalError):
         run({"theta": float("nan")})
     with pytest.raises(oq.ValidationError):
@@ -217,12 +245,14 @@ def test_compiled_physical_channel_retains_domain_checks_and_native_gradients(
     run = oq.compile_circuit(circuit, [oq.PauliString("X")], backend=backend, **options)
     value = run({"gamma": 0.2})
     value = value.detach().numpy() if backend == "torch" else np.asarray(value)
-    np.testing.assert_allclose(value, [expected], atol=2e-7)
+    if not arrays_close(value, [expected], atol=2e-7):
+        pytest.fail("Numerical results differ.")
     gradient = compiled_derivative(
         xp, backend, circuit, [oq.PauliString("X")], run, "gamma", options
     )
     gradient = gradient.detach().numpy() if backend == "torch" else np.asarray(gradient)
-    np.testing.assert_allclose(gradient, [derivative], atol=2e-7)
+    if not arrays_close(gradient, [derivative], atol=2e-7):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError):
         run({"gamma": 1.2})
 
@@ -259,7 +289,8 @@ def test_independent_checked_programs_do_not_share_recompilation_budget():
         for index in range(12)
     ]
     for index, program in enumerate(programs):
-        torch.testing.assert_close(program(torch.tensor(2.0)), torch.tensor(4.0 + index))
+        if not tensors_close(program(torch.tensor(2.0)), torch.tensor(4.0 + index)):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -281,6 +312,7 @@ def test_compiled_classical_feedback_and_noise_match_density_execution(backend):
     values = {"theta": np.array([0.2, 0.7])}
     actual = run(values)
     actual = actual.detach().numpy() if backend == "torch" else np.asarray(actual)
-    np.testing.assert_allclose(
+    if not arrays_close(
         actual, oq.expectations(circuit, observable, values, backend="numpy"), atol=2e-7
-    )
+    ):
+        pytest.fail("Numerical results differ.")

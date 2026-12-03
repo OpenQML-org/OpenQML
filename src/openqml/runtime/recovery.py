@@ -227,7 +227,7 @@ class PendingJob:
                     pending=self,
                     stage="decode",
                 ) from exc
-        raise AssertionError("Unreachable result recovery state.")
+        raise BackendJobError("Provider result retry budget was exhausted.", pending=self)
 
 
 class PendingBatch:

@@ -50,7 +50,7 @@ class _ForwardSLD(_SLDSolve):
 class _CompiledSLD(torch.autograd.Function):
     @staticmethod
     def forward(ctx, rho, rhs, damping):
-        result = _spectral(rho, rhs, damping, _TensorOps("torch", rho.real), capturing=True)
+        result = _spectral(rho, rhs, damping, _TensorOps("torch", rho.real))
         ctx.damping = damping
         ctx.save_for_backward(rho, result)
         return result

@@ -13,14 +13,17 @@ import openqml as oq
 
 
 def test_package_version_matches_the_installed_distribution():
-    assert oq.__version__ == version("openqml")
+    if oq.__version__ != version("openqml"):
+        pytest.fail("Unexpected result.")
 
 
 def test_package_namespace_star_exports_are_public():
     for name in ("compute", "ir", "runtime"):
         module = importlib.import_module(f"openqml.{name}")
-        assert {"sys", "np", "dataclass", "ThreadPoolExecutor"}.isdisjoint(module.__all__)
-        assert all(hasattr(module, export) for export in module.__all__)
+        if not ({"sys", "np", "dataclass", "ThreadPoolExecutor"}.isdisjoint(module.__all__)):
+            pytest.fail("Unexpected result.")
+        if not (all(hasattr(module, export) for export in module.__all__)):
+            pytest.fail("Unexpected result.")
 
 
 def test_core_import_and_discovery_do_not_eagerly_load_integrations():
@@ -41,29 +44,38 @@ class BlockFrameworks(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockFrameworks())
 import openqml as oq
 
-assert not names.intersection(sys.modules)
-assert names.issubset(dir(oq))
-assert not names.intersection(oq.__dict__)
+if names.intersection(sys.modules):
+    raise RuntimeError("Unexpected result.")
+if not (names.issubset(dir(oq))):
+    raise RuntimeError("Unexpected result.")
+if names.intersection(oq.__dict__):
+    raise RuntimeError("Unexpected result.")
 core = {}
 exec("from openqml import *", core)
-assert core["Circuit"] is oq.Circuit
-assert not names.intersection(core)
+if core["Circuit"] is not oq.Circuit:
+    raise RuntimeError("Unexpected result.")
+if names.intersection(core):
+    raise RuntimeError("Unexpected result.")
 circuit = oq.Circuit(1).h(0)
-assert abs(oq.expectation(circuit, oq.PauliString("Z"))) < 1e-12
+if not (abs(oq.expectation(circuit, oq.PauliString("Z"))) < 1e-12):
+    raise RuntimeError("Unexpected result.")
 for name in names:
     try:
         getattr(oq, name)
     except oq.MissingDependencyError as error:
-        assert 'python -m pip install "openqml[' in str(error)
+        if 'python -m pip install "openqml[' not in str(error):
+            raise RuntimeError("Unexpected result.")
     else:
-        raise AssertionError(f"Missing dependency did not fail: {name}")
-    assert name not in oq.__dict__
+        raise RuntimeError(f"Missing dependency did not fail: {name}")
+    if name in oq.__dict__:
+        raise RuntimeError("Unexpected result.")
 try:
     oq.not_a_public_api
 except AttributeError as error:
-    assert "not_a_public_api" in str(error)
+    if "not_a_public_api" not in str(error):
+        raise RuntimeError("Unexpected result.")
 else:
-    raise AssertionError("Unknown attribute did not fail")
+    raise RuntimeError("Unknown attribute did not fail")
 """
     source = str(Path(oq.__file__).resolve().parents[1])
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((source, os.environ.get("PYTHONPATH", "")))}
@@ -77,8 +89,10 @@ def test_root_namespace_reuses_the_canonical_framework_module(framework):
     pytest.importorskip(framework)
     namespace = getattr(oq, framework)
     original = importlib.import_module(f"openqml.interfaces.{framework}")
-    assert namespace is original
-    assert callable(namespace.QuantumLayer) and callable(namespace.HybridNetwork)
+    if namespace is not original:
+        pytest.fail("Unexpected result.")
+    if not (callable(namespace.QuantumLayer) and callable(namespace.HybridNetwork)):
+        pytest.fail("Unexpected result.")
     retired = {
         "PPOTrainer",
         "QuantumActorCritic",
@@ -87,8 +101,10 @@ def test_root_namespace_reuses_the_canonical_framework_module(framework):
         "TensorNetworkAdapter",
         "TensorTrainLinear",
     }
-    assert retired.isdisjoint(vars(namespace))
-    assert getattr(oq, framework) is namespace
+    if not (retired.isdisjoint(vars(namespace))):
+        pytest.fail("Unexpected result.")
+    if getattr(oq, framework) is not namespace:
+        pytest.fail("Unexpected result.")
 
 
 def test_default_distribution_is_small_and_extras_cover_all_integrations():
@@ -111,14 +127,19 @@ def test_default_distribution_is_small_and_extras_cover_all_integrations():
         "openqasm3": "openqasm3",
         "sympy": "sympy",
     }
-    assert set(base) == {"numpy", "packaging", "psutil"}
+    if set(base) != {"numpy", "packaging", "psutil"}:
+        pytest.fail("Unexpected result.")
     full = {
         r.name: r for r in requirements if r.marker is None or r.marker.evaluate({"extra": "all"})
     }
-    assert expected.keys() <= full.keys()
-    assert "qasm3-import" in full["qiskit"].extras
-    assert "parser" in full["openqasm3"].extras
-    assert all(r.name != "openqml" for r in requirements)
+    if not (expected.keys() <= full.keys()):
+        pytest.fail("Unexpected result.")
+    if "qasm3-import" not in full["qiskit"].extras:
+        pytest.fail("Unexpected result.")
+    if "parser" not in full["openqasm3"].extras:
+        pytest.fail("Unexpected result.")
+    if not (all(r.name != "openqml" for r in requirements)):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -126,22 +147,32 @@ def test_default_distribution_is_small_and_extras_cover_all_integrations():
 )
 def test_sdk_namespaces_preserve_canonical_module_identity(name):
     native = pytest.importorskip(name)
-    assert getattr(oq, name) is native
+    if getattr(oq, name) is not native:
+        pytest.fail("Unexpected result.")
 
 
 def test_framework_facades_preserve_native_apis_and_quantum_layers():
     for name in ("torch", "jax", "flax"):
         pytest.importorskip(name)
-    assert oq.torch.nn is importlib.import_module("torch.nn")
-    assert oq.torch.optim is importlib.import_module("torch.optim")
-    assert oq.torch.randn is importlib.import_module("torch").randn
-    assert oq.torch.real is importlib.import_module("torch").real
-    assert oq.jax.grad is importlib.import_module("jax").grad
-    assert oq.jax.numpy is importlib.import_module("jax.numpy")
-    assert oq.flax.linen is importlib.import_module("flax.linen")
-    assert "randn" in dir(oq.torch) and "grad" in dir(oq.jax) and "linen" in dir(oq.flax)
+    if oq.torch.nn is not importlib.import_module("torch.nn"):
+        pytest.fail("Unexpected result.")
+    if oq.torch.optim is not importlib.import_module("torch.optim"):
+        pytest.fail("Unexpected result.")
+    if oq.torch.randn is not importlib.import_module("torch").randn:
+        pytest.fail("Unexpected result.")
+    if oq.torch.real is not importlib.import_module("torch").real:
+        pytest.fail("Unexpected result.")
+    if oq.jax.grad is not importlib.import_module("jax").grad:
+        pytest.fail("Unexpected result.")
+    if oq.jax.numpy is not importlib.import_module("jax.numpy"):
+        pytest.fail("Unexpected result.")
+    if oq.flax.linen is not importlib.import_module("flax.linen"):
+        pytest.fail("Unexpected result.")
+    if not ("randn" in dir(oq.torch) and "grad" in dir(oq.jax) and "linen" in dir(oq.flax)):
+        pytest.fail("Unexpected result.")
     for name in ("torch", "jax", "flax"):
-        assert "QuantumLayer" in dir(getattr(oq, name))
+        if "QuantumLayer" not in dir(getattr(oq, name)):
+            pytest.fail("Unexpected result.")
 
 
 def test_single_import_supports_jax_flax_and_optax_training():
@@ -159,7 +190,9 @@ def test_single_import_supports_jax_flax_and_optax_training():
     )
     updates, _ = optimizer.update(gradients, state, weights)
     updated = oq.optax.apply_updates(weights, updates)
-    assert oq.numpy.isfinite(gradients).all() and not oq.numpy.array_equal(updated, weights)
+    if not (oq.numpy.isfinite(gradients).all() and not oq.numpy.array_equal(updated, weights)):
+        pytest.fail("Unexpected result.")
     module = oq.flax.QuantumLayer.from_spec(spec)
     variables = module.init(key, inputs)
-    assert module.apply(variables, inputs).shape == (2, 2)
+    if module.apply(variables, inputs).shape != (2, 2):
+        pytest.fail("Unexpected result.")

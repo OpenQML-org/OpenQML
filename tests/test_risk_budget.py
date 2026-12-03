@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal
 
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
@@ -28,30 +29,39 @@ def test_projection_meets_recomputed_robust_budget_and_is_maximal(confidence, ca
     losses = -scenarios @ result.weights - result.cash * cash_return
     risk = oq.finance.expected_shortfall(losses, confidence=confidence, probabilities=p)
     robust = risk + 0.0005 * np.linalg.norm(result.weights) / (1 - confidence)
-    assert risk == pytest.approx(float(result.cvar), abs=2e-14)
-    assert robust == pytest.approx(float(result.robust_cvar), abs=2e-14)
-    assert robust <= 0.015 + 1e-12
-    assert result.cash >= 0 and sum(result.weights) + result.cash == pytest.approx(1)
-    assert 0 <= result.scale <= 1
+    if risk != pytest.approx(float(result.cvar), abs=2e-14):
+        pytest.fail("Unexpected result.")
+    if robust != pytest.approx(float(result.robust_cvar), abs=2e-14):
+        pytest.fail("Unexpected result.")
+    if not (robust <= 0.015 + 1e-12):
+        pytest.fail("Unexpected result.")
+    if not (result.cash >= 0 and sum(result.weights) + result.cash == pytest.approx(1)):
+        pytest.fail("Unexpected result.")
+    if not (0 <= result.scale <= 1):
+        pytest.fail("Unexpected result.")
     if result.scale < 1:
         larger = weights * (result.scale + 1e-5)
         losses = -scenarios @ larger - (1 - larger.sum()) * cash_return
         bound = oq.finance.expected_shortfall(losses, confidence=confidence, probabilities=p)
         bound += 0.0005 * np.linalg.norm(larger) / (1 - confidence)
-        assert bound > 0.015
+        if not (bound > 0.015):
+            pytest.fail("Unexpected result.")
 
 
 def test_safe_zero_risk_negative_losses_broadcast_radii_and_cash_only():
     f = oq.finance.risk_budget_projection
-    np.testing.assert_array_equal(f([0.3, 0.2], np.zeros((3, 2))).weights, [0.3, 0.2])
-    np.testing.assert_array_equal(
-        f([0.3, 0.2], np.ones((3, 2)) * 0.01, budget=0).weights, [0.3, 0.2]
-    )
-    assert f([0.0, 0.0], data(), budget=0).cash == 1
+    if not arrays_equal(f([0.3, 0.2], np.zeros((3, 2))).weights, [0.3, 0.2]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(f([0.3, 0.2], np.ones((3, 2)) * 0.01, budget=0).weights, [0.3, 0.2]):
+        pytest.fail("Numerical results differ.")
+    if f([0.0, 0.0], data(), budget=0).cash != 1:
+        pytest.fail("Unexpected result.")
     weights = np.array([[0.4, 0.5], [0.2, 0.3]])
     result = f(weights, data(), radius=np.array([0.001, 0.002]), budget=np.array([0.02, 0.03]))
-    assert result.weights.shape == (2, 2)
-    assert np.all(result.robust_cvar <= result.budget + 1e-12)
+    if result.weights.shape != (2, 2):
+        pytest.fail("Unexpected result.")
+    if not (np.all(result.robust_cvar <= result.budget + 1e-12)):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -87,12 +97,16 @@ def test_torch_probability_scenario_budget_and_contextual_radius_higher_derivati
             w, r, probabilities=p, radius=rho, budget=b, confidence=0.6
         ).weights
 
-    assert torch.autograd.gradcheck(
-        fn, (weights, scenarios, probability, radius, budget), atol=1e-5
-    )
-    assert torch.autograd.gradgradcheck(
-        fn, (weights, scenarios, probability, radius, budget), atol=3e-5
-    )
+    if not (
+        torch.autograd.gradcheck(fn, (weights, scenarios, probability, radius, budget), atol=1e-5)
+    ):
+        pytest.fail("Unexpected result.")
+    if not (
+        torch.autograd.gradgradcheck(
+            fn, (weights, scenarios, probability, radius, budget), atol=3e-5
+        )
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_jit_and_gradients_match_torch_including_contextual_radius():
@@ -119,7 +133,8 @@ def test_jax_jit_and_gradients_match_torch_including_contextual_radius():
         *(jnp.asarray(v) for v in values)
     )
     for a, b in zip(expected, received, strict=True):
-        np.testing.assert_allclose(a.detach(), b, atol=5e-6)
+        if not arrays_close(a.detach(), b, atol=5e-6):
+            pytest.fail("Numerical results differ.")
 
 
 def test_factor_space_woodbury_matches_dense_with_zero_mass_and_native_hessians():
@@ -133,7 +148,8 @@ def test_factor_space_woodbury_matches_dense_with_zero_mass_and_native_hessians(
     rhs = rng.normal(size=(16, 2))
     matrix = np.diag(d) + f.T @ np.diag(p) @ f
     actual = linear_solve(d, f, p, rhs, 1, 1e-10, Ops(d))
-    np.testing.assert_allclose(actual, np.linalg.solve(matrix, rhs), atol=2e-14)
+    if not arrays_close(actual, np.linalg.solve(matrix, rhs), atol=2e-14):
+        pytest.fail("Numerical results differ.")
     torch = pytest.importorskip("torch")
     variables = tuple(
         torch.tensor(v, dtype=torch.float64, requires_grad=True) for v in (d, f, p, rhs)
@@ -142,5 +158,7 @@ def test_factor_space_woodbury_matches_dense_with_zero_mass_and_native_hessians(
     def solve(diagonal, factors, mass, target):
         return linear_solve(diagonal, factors, mass, target, 1, 1e-10, Ops(diagonal))
 
-    assert torch.autograd.gradcheck(solve, variables, atol=1e-5)
-    assert torch.autograd.gradgradcheck(solve, variables, atol=3e-5)
+    if not (torch.autograd.gradcheck(solve, variables, atol=1e-5)):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(solve, variables, atol=3e-5)):
+        pytest.fail("Unexpected result.")

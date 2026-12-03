@@ -33,15 +33,18 @@ def test_custom_ecosystem_import_export_auto_detection_and_native_program():
     register_adapter(adapter)
     try:
         circuit = Circuit(2).ry(Parameter("x").sin(), 1).cx(1, 0).with_global_phase(0.37)
-        assert "external" in list_formats()
+        if "external" not in list_formats():
+            pytest.fail("Unexpected result.")
         native = convert(circuit, target="external").value
-        assert convert(native, target="ir").circuit == circuit
-        assert QuantumProgram.capture(native).to_ir() == circuit
-        assert diagnose(circuit, "external") == ()
+        if convert(native, target="ir").circuit != circuit:
+            pytest.fail("Unexpected result.")
+        if QuantumProgram.capture(native).to_ir() != circuit:
+            pytest.fail("Unexpected result.")
+        if diagnose(circuit, "external") != ():
+            pytest.fail("Unexpected result.")
         bound_native = convert(circuit.bind({"x": 0.41}), target="external").value
-        assert (
-            QuantumProgram.capture(bound_native).run(shots=17, seed=1, backend="numpy") is not None
-        )
+        if QuantumProgram.capture(bound_native).run(shots=17, seed=1, backend="numpy") is None:
+            pytest.fail("Unexpected result.")
     finally:
         unregister_adapter("external")
 

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 @pytest.mark.parametrize("assets,rank", [(5, 2), (16, 2), (3, 0)])
@@ -17,10 +18,13 @@ def test_factor_transport_dual_norm_matches_dense_solve_and_support_function(ass
     matrix = np.diag(diagonal) + factors.T @ factors
     solution = np.linalg.solve(matrix, w)
     expected = np.sqrt(w @ solution)
-    assert actual == pytest.approx(expected, rel=2e-10)
+    if actual != pytest.approx(expected, rel=2e-10):
+        pytest.fail("Unexpected result.")
     maximizing_delta = solution / actual
-    assert maximizing_delta @ matrix @ maximizing_delta == pytest.approx(1, abs=2e-10)
-    assert w @ maximizing_delta == pytest.approx(actual, abs=2e-10)
+    if maximizing_delta @ matrix @ maximizing_delta != pytest.approx(1, abs=2e-10):
+        pytest.fail("Unexpected result.")
+    if w @ maximizing_delta != pytest.approx(actual, abs=2e-10):
+        pytest.fail("Unexpected result.")
 
 
 def test_contextual_metrics_and_native_radii_broadcast_into_maximal_cash_scaling():
@@ -33,22 +37,27 @@ def test_contextual_metrics_and_native_radii_broadcast_into_maximal_cash_scaling
     result = f.risk_budget_projection(
         proposal, scenarios, confidence=0.5, budget=0.015, radius=0.01, transport_metric=metric
     )
-    assert result.weights.shape == (2, 2)
+    if result.weights.shape != (2, 2):
+        pytest.fail("Unexpected result.")
     for i in range(2):
         local = f.WassersteinMetric(diagonal[i], factors)
         risk = f.wasserstein_cvar(
             result.weights[i], scenarios, confidence=0.5, radius=0.01, transport_metric=local
         )
-        assert risk == pytest.approx(float(result.robust_cvar[i]), abs=2e-8)
-        assert risk <= 0.015 + 2e-8
-        assert float(result.scale[i]) < 1
+        if risk != pytest.approx(float(result.robust_cvar[i]), abs=2e-8):
+            pytest.fail("Unexpected result.")
+        if not (risk <= 0.015 + 2e-8):
+            pytest.fail("Unexpected result.")
+        if not (float(result.scale[i]) < 1):
+            pytest.fail("Unexpected result.")
         larger = proposal * (result.scale[i] + 1e-4)
-        assert (
+        if not (
             f.wasserstein_cvar(
                 larger, scenarios, confidence=0.5, radius=0.01, transport_metric=local
             )
             > 0.015
-        )
+        ):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -92,8 +101,10 @@ def test_born_probabilities_metric_and_radius_remain_jointly_differentiable(back
         left = float(left.detach()) if backend == "torch" else float(left)
         right = float(right.detach()) if backend == "torch" else float(right)
         expected.append((left - right) / (2 * h))
-    assert np.all(np.isfinite(derivative)) and np.all(np.abs(derivative) > 1e-7)
-    np.testing.assert_allclose(derivative, expected, rtol=5e-3, atol=3e-6)
+    if not (np.all(np.isfinite(derivative)) and np.all(np.abs(derivative) > 1e-7)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(derivative, expected, rtol=5e-3, atol=3e-6):
+        pytest.fail("Numerical results differ.")
 
 
 def test_transport_implicit_derivatives_and_zero_subgradient_are_finite():
@@ -105,12 +116,16 @@ def test_transport_implicit_derivatives_and_zero_subgradient_are_finite():
     def run(a, d, f):
         return oq.finance.transport_dual_norm(a, oq.finance.WassersteinMetric(d, f))
 
-    assert torch.autograd.gradcheck(run, (w, diagonal, factors))
-    assert torch.autograd.gradgradcheck(run, (w, diagonal, factors))
+    if not (torch.autograd.gradcheck(run, (w, diagonal, factors))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(run, (w, diagonal, factors))):
+        pytest.fail("Unexpected result.")
     zero = torch.zeros(3, dtype=torch.float64, requires_grad=True)
-    assert float(run(zero, diagonal, factors).detach()) == 0
+    if float(run(zero, diagonal, factors).detach()) != 0:
+        pytest.fail("Unexpected result.")
     gradient = torch.autograd.grad(run(zero, diagonal, factors), (zero, diagonal, factors))
-    assert all(torch.isfinite(g).all() and not bool(g.any()) for g in gradient)
+    if not (all(torch.isfinite(g).all() and not bool(g.any()) for g in gradient)):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -124,9 +139,8 @@ def test_compiled_transport_retains_metric_domain_checks(backend):
         backend=backend,
         **({"compiler": "eager", "fullgraph": True} if backend == "torch" else {}),
     )
-    np.testing.assert_allclose(
-        np.asarray(run(xp.asarray([1.0, 4.0]))), np.hypot(0.3, 0.25), rtol=2e-6
-    )
+    if not arrays_close(np.asarray(run(xp.asarray([1.0, 4.0]))), np.hypot(0.3, 0.25), rtol=2e-6):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError):
         run(xp.asarray([1.0, -1.0]))
 

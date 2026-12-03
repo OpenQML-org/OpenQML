@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
@@ -33,25 +34,38 @@ def test_selection_restores_optimizer_counters_rng_and_resumes_exactly(framework
     fit = dict(batch_size=4, microbatch_size=2, shuffle=True, validation_data=(x, y))
     first.fit(x, y, **fit)
     selected.fit(x, y, epochs=10, patience=2, min_delta=1e6, **fit)
-    assert len(selected.history) == 3
-    assert selected.best_epoch == 1 and selected.stopped_epoch == 3
-    assert selected.trainer.updates == first.trainer.updates == 2
-    assert selected.trainer.attempts == first.trainer.attempts
-    assert selected._rng.bit_generator.state == first._rng.bit_generator.state
-    np.testing.assert_allclose(selected.predict(x), first.predict(x), atol=1e-7)
-    assert selected.evaluate(x, y, batch_size=2) == pytest.approx(
-        selected.history[0]["val_loss"], abs=1e-7
-    )
-    assert selected.evaluate(x, y) == pytest.approx(
-        np.mean((selected.predict(x) - y) ** 2), abs=1e-7
-    )
+    if len(selected.history) != 3:
+        pytest.fail("Unexpected result.")
+    if not (selected.best_epoch == 1 and selected.stopped_epoch == 3):
+        pytest.fail("Unexpected result.")
+    if not (selected.trainer.updates == first.trainer.updates == 2):
+        pytest.fail("Unexpected result.")
+    if selected.trainer.attempts != first.trainer.attempts:
+        pytest.fail("Unexpected result.")
+    if selected._rng.bit_generator.state != first._rng.bit_generator.state:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(selected.predict(x), first.predict(x), atol=1e-7):
+        pytest.fail("Numerical results differ.")
+    if not (
+        selected.evaluate(x, y, batch_size=2)
+        == pytest.approx(selected.history[0]["val_loss"], abs=1e-7)
+    ):
+        pytest.fail("Unexpected result.")
+    if not (
+        selected.evaluate(x, y) == pytest.approx(np.mean((selected.predict(x) - y) ** 2), abs=1e-7)
+    ):
+        pytest.fail("Unexpected result.")
     restored = oq.Model.load(selected.save(tmp_path / "selected.oqm"), backend=selected.backend)
-    assert restored.history == selected.history
-    assert restored.best_epoch == 1 and restored.stopped_epoch == 3
+    if restored.history != selected.history:
+        pytest.fail("Unexpected result.")
+    if not (restored.best_epoch == 1 and restored.stopped_epoch == 3):
+        pytest.fail("Unexpected result.")
     for model in (first, selected, restored):
         model.fit(x, y, batch_size=4, microbatch_size=2, shuffle=True)
-    np.testing.assert_allclose(selected.predict(x), first.predict(x), atol=1e-7)
-    np.testing.assert_allclose(restored.predict(x), first.predict(x), atol=1e-7)
+    if not arrays_close(selected.predict(x), first.predict(x), atol=1e-7):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(restored.predict(x), first.predict(x), atol=1e-7):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
@@ -59,9 +73,12 @@ def test_sequence_regression_infers_one_output_without_a_trailing_axis(framework
     x = np.full((2, 3, 1), 0.1, dtype="float32")
     y = np.full(x.shape[:-1], 0.2, dtype="float32")
     model = make_model(framework).fit(x, y)
-    assert model.output_features == 1
-    assert model.predict(x).shape == y.shape
-    assert model.evaluate(x, y) == pytest.approx(model.evaluate(x, y[..., None]))
+    if model.output_features != 1:
+        pytest.fail("Unexpected result.")
+    if model.predict(x).shape != y.shape:
+        pytest.fail("Unexpected result.")
+    if model.evaluate(x, y) != pytest.approx(model.evaluate(x, y[..., None])):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
@@ -75,18 +92,22 @@ def test_task_loss_uses_native_evaluation_without_updating_state(framework, task
     model.fit(x, y, validation_data=(x, y))
     updates = model.trainer.updates
     expected = model.history[0]["val_loss"]
-    assert model.evaluate(x, y, batch_size=3) == pytest.approx(expected, abs=1e-7)
-    assert model.trainer.updates == updates
+    if model.evaluate(x, y, batch_size=3) != pytest.approx(expected, abs=1e-7):
+        pytest.fail("Unexpected result.")
+    if model.trainer.updates != updates:
+        pytest.fail("Unexpected result.")
     if task == "classification":
         p = model.predict_proba(x)
         # Native log-softmax and log(softmax) have different rounding paths.
         eps = np.finfo(p.dtype).eps
         reference = -np.log(p[np.arange(4), y].astype(np.float64)).mean()
-        np.testing.assert_allclose(expected, reference, rtol=4 * eps, atol=4 * eps)
+        if not arrays_close(expected, reference, rtol=4 * eps, atol=4 * eps):
+            pytest.fail("Numerical results differ.")
     if framework == "torch":
         model.module.eval()
         model.evaluate(x, y)
-        assert not model.module.training
+        if model.module.training:
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -107,7 +128,8 @@ def test_selection_preflight_rejects_invalid_options_before_build(options):
     model = oq.Model()
     with pytest.raises(oq.ValidationError):
         model.fit([[0, 1], [1, 0]], [0.1, 0.2], **options)
-    assert model.trainer is None
+    if model.trainer is not None:
+        pytest.fail("Unexpected result.")
 
 
 def test_validation_only_and_restore_best_false_keep_all_updates():
@@ -115,10 +137,13 @@ def test_validation_only_and_restore_best_false_keep_all_updates():
     for options in ({}, {"patience": 1, "min_delta": 1e6, "restore_best": False}):
         model = make_model("torch")
         model.fit(x, y, epochs=3, validation_data=(x, y), **options)
-        assert model.trainer.updates == len(model.history)
-        assert all("val_loss" in row for row in model.history)
+        if model.trainer.updates != len(model.history):
+            pytest.fail("Unexpected result.")
+        if not (all("val_loss" in row for row in model.history)):
+            pytest.fail("Unexpected result.")
         if options:
-            assert model.stopped_epoch == 2
+            if model.stopped_epoch != 2:
+                pytest.fail("Unexpected result.")
 
 
 def test_evaluate_requires_fit_and_valid_class_labels():
@@ -145,9 +170,12 @@ def test_validation_respects_spatial_readout_pooling(task):
     x = np.full((3, 4, 1), 0.1, dtype="float32")
     y = [0, 1, 0] if task == "classification" else [0.1, 0.2, 0.1]
     model.fit(x, y, validation_data=(x, y))
-    assert np.isfinite(model.evaluate(x, y))
-    np.testing.assert_allclose(model.predict(x[0]), model.predict(x[:1])[0])
-    np.testing.assert_allclose(next(model.iter_predict(x[0])), model.predict(x[:1]))
+    if not (np.isfinite(model.evaluate(x, y))):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(model.predict(x[0]), model.predict(x[:1])[0]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(next(model.iter_predict(x[0])), model.predict(x[:1])):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
@@ -162,7 +190,8 @@ def test_born_classifier_fits_and_reports_native_probabilities(framework):
 
     initial = arch.evaluate(arch.initial_parameters(model.seed, dtype="float32"), x)
     model.fit(x, labels, batch_size=2, microbatch_size=1)
-    assert model.history[0]["loss"] == pytest.approx(nll(initial), rel=2e-5)
+    if model.history[0]["loss"] != pytest.approx(nll(initial), rel=2e-5):
+        pytest.fail("Unexpected result.")
     if framework == "torch":
         import torch
 
@@ -171,10 +200,13 @@ def test_born_classifier_fits_and_reports_native_probabilities(framework):
         import jax.numpy as jnp
 
         native = np.asarray(model.trainer.model(model.trainer.parameters, jnp.asarray(x)))
-    np.testing.assert_allclose(model.predict_proba(x), native, atol=2e-6)
+    if not arrays_close(model.predict_proba(x), native, atol=2e-6):
+        pytest.fail("Numerical results differ.")
     streamed = np.concatenate(list(model.iter_predict(x, output="probabilities", batch_size=1)))
-    np.testing.assert_allclose(streamed, native, atol=2e-6)
-    assert model.evaluate(x, labels) == pytest.approx(nll(native), rel=2e-5)
+    if not arrays_close(streamed, native, atol=2e-6):
+        pytest.fail("Numerical results differ.")
+    if model.evaluate(x, labels) != pytest.approx(nll(native), rel=2e-5):
+        pytest.fail("Unexpected result.")
 
 
 def test_empty_target_axes_raise_validation_error_before_label_reduction():
@@ -189,10 +221,12 @@ def test_univariate_forecast_fit_and_single_sequence_inference(framework):
     y = x[..., 0] * 0.02
     with pytest.raises(oq.ValidationError, match="batch, time, features"):
         model.fit(x[:, 0], y[:, :1])
-    assert model.trainer is None
+    if model.trainer is not None:
+        pytest.fail("Unexpected result.")
     model.fit(x, y, validation_data=(x, y[..., None]))
-    assert model.evaluate(x, y) == pytest.approx(model.evaluate(x, y[..., None]))
-    np.testing.assert_allclose(
-        model.predict_quantiles(x[0]), model.predict_quantiles(x)[0], atol=1e-7
-    )
-    assert next(model.iter_predict(x[0])).shape == (1, 3, 1)
+    if model.evaluate(x, y) != pytest.approx(model.evaluate(x, y[..., None])):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(model.predict_quantiles(x[0]), model.predict_quantiles(x)[0], atol=1e-7):
+        pytest.fail("Numerical results differ.")
+    if next(model.iter_predict(x[0])).shape != (1, 3, 1):
+        pytest.fail("Unexpected result.")

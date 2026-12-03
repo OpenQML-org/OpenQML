@@ -19,6 +19,7 @@ from openqml import (
     simplify,
     statevector,
 )
+from tests._comparison import arrays_close, tensors_close
 
 
 def exact_records(circuit, values=None):
@@ -29,11 +30,13 @@ def exact_records(circuit, values=None):
     return {bits: np.asarray(rho) for bits, rho in states.items()}
 
 
-def assert_equivalent(left, right, values=None):
+def compare_unitaries(left, right, values=None):
     a, b = exact_records(left, values), exact_records(right, values)
-    assert a.keys() == b.keys()
+    if a.keys() != b.keys():
+        pytest.fail("Unexpected result.")
     for bits in a:
-        np.testing.assert_allclose(a[bits], b[bits], atol=2e-12)
+        if not arrays_close(a[bits], b[bits], atol=2e-12):
+            pytest.fail("Numerical results differ.")
 
 
 def repeated_feedback(repeats=12):
@@ -56,17 +59,23 @@ def test_sparse_initial_zero_folds_unreachable_symbols_and_preserves_phase():
         Circuit(1).rx(dead, 0),
     )
     report = optimize(c)
-    assert report.folded_conditionals == 1
-    assert report.removed_parameters == ("dead",)
-    assert report.circuit.num_clbits == c.num_clbits
-    assert report.circuit.global_phase == c.operations[0].blocks[0].global_phase
+    if report.folded_conditionals != 1:
+        pytest.fail("Unexpected result.")
+    if report.removed_parameters != ("dead",):
+        pytest.fail("Unexpected result.")
+    if report.circuit.num_clbits != c.num_clbits:
+        pytest.fail("Unexpected result.")
+    if report.circuit.global_phase != c.operations[0].blocks[0].global_phase:
+        pytest.fail("Unexpected result.")
     expected = Circuit(1).ry(w, 0).with_global_phase(w.sin())
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(report.circuit, {"weight": 0.3}),
         statevector(expected, {"weight": 0.3}),
         atol=1e-13,
-    )
-    assert report.converged and optimize(report.circuit).circuit == report.circuit
+    ):
+        pytest.fail("Numerical results differ.")
+    if not (report.converged and optimize(report.circuit).circuit == report.circuit):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("value", range(4))
@@ -85,8 +94,9 @@ def test_false_multibit_guards_do_not_imply_all_bits_are_complemented(value):
         .measure(2, 2)
     )
     result = optimize(c)
-    assert result.folded_conditionals >= 1
-    assert_equivalent(c, result.circuit)
+    if not (result.folded_conditionals >= 1):
+        pytest.fail("Unexpected result.")
+    compare_unitaries(c, result.circuit)
 
 
 def test_single_unknown_false_branch_refinement_and_join_kill_measurement_facts():
@@ -103,9 +113,11 @@ def test_single_unknown_false_branch_refinement_and_join_kill_measurement_facts(
         .measure(2, 2)
     )
     result = optimize(c)
-    assert result.folded_conditionals == 1
-    assert result.after.conditionals == 2
-    assert_equivalent(c, result.circuit)
+    if result.folded_conditionals != 1:
+        pytest.fail("Unexpected result.")
+    if result.after.conditionals != 2:
+        pytest.fail("Unexpected result.")
+    compare_unitaries(c, result.circuit)
 
 
 def test_atomic_selection_and_later_overwrite_prevent_invalid_conditional_merging():
@@ -118,9 +130,11 @@ def test_atomic_selection_and_later_overwrite_prevent_invalid_conditional_mergin
         .measure(1, 1)
     )
     result = optimize(c)
-    assert result.merged_conditionals == 0
-    assert result.after.conditionals == 2
-    assert_equivalent(c, result.circuit)
+    if result.merged_conditionals != 0:
+        pytest.fail("Unexpected result.")
+    if result.after.conditionals != 2:
+        pytest.fail("Unexpected result.")
+    compare_unitaries(c, result.circuit)
 
 
 def test_matching_guards_with_different_bit_order_merge_without_losing_records():
@@ -134,9 +148,11 @@ def test_matching_guards_with_different_bit_order_merge_without_losing_records()
         .if_else(ClassicalCondition((0, 2), 2), Circuit(3).ry(0.3, 2), Circuit(3).rx(0.4, 2))
     )
     result = optimize(c)
-    assert result.merged_conditionals == 1 and result.after.conditionals == 1
-    assert result.before.gates - result.after.gates == 2
-    assert_equivalent(c, result.circuit)
+    if not (result.merged_conditionals == 1 and result.after.conditionals == 1):
+        pytest.fail("Unexpected result.")
+    if result.before.gates - result.after.gates != 2:
+        pytest.fail("Unexpected result.")
+    compare_unitaries(c, result.circuit)
 
 
 @pytest.mark.parametrize("separator", ["barrier", "channel", "reset", "measure"])
@@ -155,9 +171,11 @@ def test_quantum_rewrites_respect_explicit_effect_and_scheduling_boundaries(sepa
     c = c.if_else(ClassicalCondition((0,), 1), Circuit(2).ry(-w, 1))
     result = optimize(c)
     # Decisions can merge, but their quantum rotations cannot cross the effect.
-    assert result.merged_conditionals == 1
-    assert sum(op.name == "ry" for _, op in result.circuit.walk_operations()) == 2
-    assert_equivalent(c, result.circuit, {"weight": 0.7})
+    if result.merged_conditionals != 1:
+        pytest.fail("Unexpected result.")
+    if sum(op.name == "ry" for _, op in result.circuit.walk_operations()) != 2:
+        pytest.fail("Unexpected result.")
+    compare_unitaries(c, result.circuit, {"weight": 0.7})
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -188,8 +206,9 @@ def test_random_nested_programs_preserve_every_unnormalized_record_density(seed)
 
     c = Circuit(3).h(0).h(1).h(2).compose(body(2))
     result = optimize(c)
-    assert_equivalent(c, result.circuit)
-    assert optimize(result.circuit).circuit == result.circuit
+    compare_unitaries(c, result.circuit)
+    if optimize(result.circuit).circuit != result.circuit:
+        pytest.fail("Unexpected result.")
 
 
 def test_rewrite_limit_validation_precedes_recursive_statistics(monkeypatch):
@@ -198,7 +217,7 @@ def test_rewrite_limit_validation_precedes_recursive_statistics(monkeypatch):
     c = Circuit(1).if_else(ClassicalCondition((0,), 1), Circuit(1).x(0))
 
     def forbidden(_):
-        raise AssertionError("statistics must follow validation")
+        pytest.fail("statistics must follow validation")
 
     monkeypatch.setattr(module, "circuit_stats", forbidden)
     for options in ({"max_operations": 1}, {"max_depth": 0}):
@@ -223,11 +242,14 @@ def test_pass_limit_is_reported_and_later_pass_exposes_conditional_fusion():
     )
     partial = optimize(c, max_passes=1)
     final = optimize(c)
-    assert not partial.converged
-    assert "OPTIMIZATION_PASS_LIMIT" in {d.code for d in partial.diagnostics}
-    assert final.converged and final.after.conditionals == 1
-    assert_equivalent(c, partial.circuit)
-    assert_equivalent(c, final.circuit)
+    if partial.converged:
+        pytest.fail("Unexpected result.")
+    if "OPTIMIZATION_PASS_LIMIT" not in {d.code for d in partial.diagnostics}:
+        pytest.fail("Unexpected result.")
+    if not (final.converged and final.after.conditionals == 1):
+        pytest.fail("Unexpected result.")
+    compare_unitaries(c, partial.circuit)
+    compare_unitaries(c, final.circuit)
 
 
 def test_large_nonlinear_rotation_runs_are_balanced_and_phase_exact():
@@ -237,18 +259,23 @@ def test_large_nonlinear_rotation_runs_are_balanced_and_phase_exact():
         c = c.ry(w * w, 0)
     result = simplify(c)
     angle = result.operations[0].params[0]
-    assert len(result.operations) == 1
-    assert angle.evaluate({"weight": 0.2}) == pytest.approx(1024 * 0.04)
-    assert angle.derivative("weight").evaluate({"weight": 0.2}) == pytest.approx(1024 * 0.4)
+    if len(result.operations) != 1:
+        pytest.fail("Unexpected result.")
+    if angle.evaluate({"weight": 0.2}) != pytest.approx(1024 * 0.04):
+        pytest.fail("Unexpected result.")
+    if angle.derivative("weight").evaluate({"weight": 0.2}) != pytest.approx(1024 * 0.4):
+        pytest.fail("Unexpected result.")
     restored = Circuit.from_json(result.to_json())
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(restored, {"weight": 0.2}),
         statevector(Circuit(1).ry(1024 * 0.04, 0)),
         atol=1e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         statevector(simplify(Circuit(1).rx(np.pi, 0).rx(np.pi, 0))), [-1, 0], atol=1e-13
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_conversion_and_captured_program_return_optimization_and_eliminated_symbols():
@@ -257,10 +284,12 @@ def test_conversion_and_captured_program_return_optimization_and_eliminated_symb
         ClassicalCondition((0,), 1), Circuit(1).rx(dead, 0), Circuit(1).ry(0.3, 0)
     )
     result = QuantumProgram.capture(c).convert("openqasm3", optimize=True)
-    assert result.source_format == "ir" and result.optimization.removed_parameters == ("dead",)
-    assert "PARAMETER_ELIMINATED" in {d.code for d in result.diagnostics}
+    if not (result.source_format == "ir" and result.optimization.removed_parameters == ("dead",)):
+        pytest.fail("Unexpected result.")
+    if "PARAMETER_ELIMINATED" not in {d.code for d in result.diagnostics}:
+        pytest.fail("Unexpected result.")
     restored = convert(result.value, source="openqasm3", target="ir").value
-    assert_equivalent(c, restored, {"dead": 0.9})
+    compare_unitaries(c, restored, {"dead": 0.9})
     for kwargs in (
         {"optimize": "yes"},
         {"optimization_options": {"max_passes": 1}},
@@ -278,16 +307,17 @@ def test_optimized_feedback_roundtrip_and_native_import(target):
         pytest.importorskip("cirq")
     c = repeated_feedback(6)
     exported = convert(c, target=target, optimize=True)
-    assert exported.optimization.merged_conditionals == 5
+    if exported.optimization.merged_conditionals != 5:
+        pytest.fail("Unexpected result.")
     restored = convert(exported.value, source=target, target="ir").value
     values = {"feature": 0.7, "weight": 0.3}
-    np.testing.assert_allclose(
-        density_matrix(restored, values), density_matrix(c, values), atol=2e-12
-    )
+    if not arrays_close(density_matrix(restored, values), density_matrix(c, values), atol=2e-12):
+        pytest.fail("Numerical results differ.")
     if target in {"qiskit", "cirq"}:
         imported = convert(convert(c, target=target).value, target="ir", optimize=True)
-        assert imported.source_format == target and imported.optimization.after.conditionals == 1
-        assert_equivalent(c, imported.circuit, values)
+        if not (imported.source_format == target and imported.optimization.after.conditionals == 1):
+            pytest.fail("Unexpected result.")
+        compare_unitaries(c, imported.circuit, values)
 
 
 def test_compiled_feedback_torch_first_second_derivatives_and_zero_branch_endpoint():
@@ -296,7 +326,8 @@ def test_compiled_feedback_torch_first_second_derivatives_and_zero_branch_endpoi
 
     original = repeated_feedback(8)
     compiled = optimize(original).circuit
-    assert compiled.parameters == original.parameters
+    if compiled.parameters != original.parameters:
+        pytest.fail("Unexpected result.")
     a = QuantumLayer(original, ["feature"], ["weight"], dtype=torch.float64)
     b = QuantumLayer(compiled, ["feature"], ["weight"], dtype=torch.float64)
     x = torch.tensor([[0.0], [0.7]], dtype=torch.float64, requires_grad=True)
@@ -305,13 +336,18 @@ def test_compiled_feedback_torch_first_second_derivatives_and_zero_branch_endpoi
     def call(layer, x, w):
         return torch.func.functional_call(layer, {"weights": w}, (x,))
 
-    torch.testing.assert_close(call(a, x, w), call(b, x, w))
-    assert torch.autograd.gradcheck(lambda x, w: call(b, x, w), (x, w))
-    assert torch.autograd.gradgradcheck(lambda x, w: call(b, x, w), (x, w))
+    if not tensors_close(call(a, x, w), call(b, x, w)):
+        pytest.fail("Numerical results differ.")
+    if not (torch.autograd.gradcheck(lambda x, w: call(b, x, w), (x, w))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(lambda x, w: call(b, x, w), (x, w))):
+        pytest.fail("Unexpected result.")
     ha = torch.autograd.functional.hessian(lambda x: call(a, x, w).sum(), x)
     hb = torch.autograd.functional.hessian(lambda x: call(b, x, w).sum(), x)
-    torch.testing.assert_close(ha, hb, atol=2e-11, rtol=2e-11)
-    assert abs(hb[0, 0, 0, 0]) > 0.01
+    if not tensors_close(ha, hb, atol=2e-11, rtol=2e-11):
+        pytest.fail("Numerical results differ.")
+    if not (abs(hb[0, 0, 0, 0]) > 0.01):
+        pytest.fail("Unexpected result.")
 
 
 def test_compiled_feedback_jax_jit_hessian_matches_independent_analytic_formula():
@@ -334,9 +370,10 @@ def test_compiled_feedback_jax_jit_hessian_matches_independent_analytic_formula(
         prob = jnp.sin(x[0, 0] / 2) ** 2
         return prob * jnp.cos(reps * t[0] ** 2) + (1 - prob) * jnp.cos(reps * t[0] / 8)
 
-    np.testing.assert_allclose(
+    if not arrays_close(
         jax.jit(jax.hessian(lambda t: layer(t, x).sum()))(w), jax.hessian(reference)(w), atol=3e-6
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_cli_uses_feedback_optimizer_and_reports_its_actual_work(tmp_path, capsys):
@@ -344,12 +381,15 @@ def test_cli_uses_feedback_optimizer_and_reports_its_actual_work(tmp_path, capsy
 
     path = tmp_path / "feedback.json"
     path.write_text(repeated_feedback(4).to_json())
-    assert main(["optimize", str(path), "--from", "json", "--diagnostics"]) == 0
+    if main(["optimize", str(path), "--from", "json", "--diagnostics"]) != 0:
+        pytest.fail("Unexpected result.")
     captured = capsys.readouterr()
     result = Circuit.from_json(captured.out)
-    assert optimize(result).before.conditionals == 1
+    if optimize(result).before.conditionals != 1:
+        pytest.fail("Unexpected result.")
     diagnostics = json.loads(captured.err)
-    assert "merged 3" in diagnostics[0]["message"]
+    if "merged 3" not in diagnostics[0]["message"]:
+        pytest.fail("Unexpected result.")
 
 
 def test_large_conditional_phase_run_balances_without_repeated_scope_copies():
@@ -358,12 +398,15 @@ def test_large_conditional_phase_run_balances_without_repeated_scope_copies():
     for _ in range(1024):
         c = c.if_else(ClassicalCondition((0,), 1), Circuit(1).with_global_phase(w * w))
     result = optimize(c)
-    assert result.merged_conditionals == 1023 and result.after.conditionals == 1
+    if not (result.merged_conditionals == 1023 and result.after.conditionals == 1):
+        pytest.fail("Unexpected result.")
     phase = result.circuit.operations[-1].blocks[0].global_phase
-    assert phase.evaluate({"phase": 0.3}) == pytest.approx(1024 * 0.09)
-    assert phase.derivative("phase").evaluate({"phase": 0.3}) == pytest.approx(1024 * 0.6)
+    if phase.evaluate({"phase": 0.3}) != pytest.approx(1024 * 0.09):
+        pytest.fail("Unexpected result.")
+    if phase.derivative("phase").evaluate({"phase": 0.3}) != pytest.approx(1024 * 0.6):
+        pytest.fail("Unexpected result.")
     restored = Circuit.from_json(result.circuit.to_json())
-    assert_equivalent(result.circuit, restored, {"phase": 0.3})
+    compare_unitaries(result.circuit, restored, {"phase": 0.3})
 
 
 def test_distinct_nonlinear_angles_roundtrip_without_optional_qasm_sdk():
@@ -375,9 +418,10 @@ def test_distinct_nonlinear_angles_roundtrip_without_optional_qasm_sdk():
     restored = convert(
         exported.value, source="openqasm3", target="ir", source_options={"parser": "builtin"}
     ).value
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(circuit, {"weight": 0.2}), statevector(restored, {"weight": 0.2}), atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("limit", ["characters", "nodes", "depth"])
@@ -395,7 +439,7 @@ def test_angle_budgets_do_not_fall_back_to_sdk(limit, monkeypatch):
         angle = pieces[0]
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("expression resources must not trigger a permissive SDK retry")
+        pytest.fail("expression resources must not trigger a permissive SDK retry")
 
     monkeypatch.setattr(module.QuantumProgram, "from_qasm", forbidden)
     symbol = "w" if limit == "nodes" else "weight"
@@ -425,8 +469,10 @@ def test_affine_phase_folding_on_complemented_parities_preserves_full_matrix():
         .with_global_phase(a / 7)
     )
     report = optimize(circuit, phase_folding=True)
-    assert report.folded_phases == 3
-    assert report.after.gates < report.before.gates
+    if report.folded_phases != 3:
+        pytest.fail("Unexpected result.")
+    if not (report.after.gates < report.before.gates):
+        pytest.fail("Unexpected result.")
     for a_value, b_value in ((0.31, -0.55), (2 * np.pi, 1.1)):
         bound = {"a": a_value, "b": b_value}
         matrices = []
@@ -438,9 +484,11 @@ def test_affine_phase_folding_on_complemented_parities_preserves_full_matrix():
                 )
                 * np.exp(1j * program.global_phase.constant)
             )
-        np.testing.assert_allclose(*matrices, atol=2e-14)
+        if not arrays_close(*matrices, atol=2e-14):
+            pytest.fail("Numerical results differ.")
     protected = Circuit(1).p(a, 0).barrier().p(-a, 0).h(0).rz(b, 0)
-    assert optimize(protected, phase_folding=True).folded_phases == 0
+    if optimize(protected, phase_folding=True).folded_phases != 0:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ResourceError, match="max_phase_work"):
         optimize(circuit, phase_folding=True, max_phase_work=2)
 
@@ -449,8 +497,9 @@ def test_phase_folding_and_store_facts_follow_each_atomic_branch():
     cond = ClassicalCondition((0,), 1)
     known = Circuit(1).classical_set(0, 1).if_else(cond, Circuit(1).x(0))
     result = convert(known, target="ir", optimize=True)
-    assert_equivalent(known, result.value)
-    assert result.optimization.folded_conditionals == 1
+    compare_unitaries(known, result.value)
+    if result.optimization.folded_conditionals != 1:
+        pytest.fail("Unexpected result.")
     a = Parameter("a")
     dynamic = (
         Circuit(2)
@@ -467,8 +516,9 @@ def test_phase_folding_and_store_facts_follow_each_atomic_branch():
         dynamic, target="openqasm3", optimize=True, optimization_options={"phase_folding": True}
     )
     imported = convert(result.value, source="openqasm3", target="ir").value
-    assert result.optimization.folded_phases == 1
-    assert_equivalent(dynamic, imported, {"a": 0.4})
+    if result.optimization.folded_phases != 1:
+        pytest.fail("Unexpected result.")
+    compare_unitaries(dynamic, imported, {"a": 0.4})
 
 
 @pytest.mark.parametrize("native", ["qiskit", "cirq"])
@@ -484,8 +534,10 @@ def test_native_phase_folding_conversion_with_scoped_phase(native):
         optimize=True,
         optimization_options={"phase_folding": True},
     )
-    assert result.optimization.folded_phases == 1
+    if result.optimization.folded_phases != 1:
+        pytest.fail("Unexpected result.")
     restored = convert(result.value, source="openqasm3", target="ir").value
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(restored, {"a": 0.28}), statevector(c, {"a": 0.28}), atol=2e-13
-    )
+    ):
+        pytest.fail("Numerical results differ.")

@@ -8,6 +8,7 @@ import pytest
 import openqml as q
 from openqml._tensor_contraction import TensorNetworkPlan
 from openqml.ir import GATES, UNITARY_GATES
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 @pytest.mark.parametrize("gate", sorted(UNITARY_GATES - {"unitary"}))
@@ -23,9 +24,8 @@ def test_sparse_transfer_all_gates_all_paulis_against_dense(gate):
     obs += (q.Hamiltonian((obs[1], q.PauliString("ZZZ", -0.3))), q.PauliString("III", 0))
     plan = q.PauliTransferPlan(c, obs)
     bindings = {"w": np.asarray([-0.4, 0, 0.7])} if angles else {}
-    np.testing.assert_allclose(
-        plan.evaluate(bindings), q.expectations(c, obs, bindings), atol=2e-12
-    )
+    if not arrays_close(plan.evaluate(bindings), q.expectations(c, obs, bindings), atol=2e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_sparse_transfer_nonlinear_broadcast_hessian_and_layer_integration():
@@ -48,36 +48,41 @@ def test_sparse_transfer_nonlinear_broadcast_hessian_and_layer_integration():
         return (result**2).sum()
 
     w = torch.tensor(data, requires_grad=True)
-    np.testing.assert_allclose(
+    if not arrays_close(
         torch.autograd.functional.hessian(lambda w: function(w, True), w),
         torch.autograd.functional.hessian(lambda w: function(w, False), w),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
     def jfunction(w):
         return jnp.sum(plan.evaluate(dict(a=w[0], b=w[1]), backend="jax") ** 2)
 
-    np.testing.assert_allclose(
+    if not arrays_close(
         jax.jit(jax.hessian(jfunction))(jnp.asarray(data, dtype="float32")),
         torch.autograd.functional.hessian(lambda w: function(w, True), w),
         atol=2e-6,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     spec = q.LayerSpec(c, ("a",), ("b",), obs)
     for framework in ("torch", "jax"):
         layer_type = __import__(
             f"openqml.interfaces.{framework}", fromlist=["QuantumLayer"]
         ).QuantumLayer
         layer = layer_type.from_spec(spec, backend=framework, execution_method="pauli-transfer")
-        assert isinstance(layer.execution_plan, q.PauliTransferPlan)
+        if not (isinstance(layer.execution_plan, q.PauliTransferPlan)):
+            pytest.fail("Unexpected result.")
     broadcast = plan.evaluate(dict(a=np.asarray([[0.1], [0.2]]), b=np.asarray([0.3, 0.4, 0.5])))
-    assert broadcast.shape == (2, 3, 2)
+    if broadcast.shape != (2, 3, 2):
+        pytest.fail("Unexpected result.")
     jax.clear_caches()
 
 
 def test_transfer_limits_zero_paths_and_wide_sparse_circuit():
     c = q.Circuit(1024).ry(q.Parameter("a"), 1023)
     p = q.PauliTransferPlan(c, (q.PauliString("I" * 1023 + "Z"),))
-    np.testing.assert_allclose(p.evaluate(dict(a=0.3)), [np.cos(0.3)], atol=1e-14)
+    if not arrays_close(p.evaluate(dict(a=0.3)), [np.cos(0.3)], atol=1e-14):
+        pytest.fail("Numerical results differ.")
     for setting in (dict(max_work=1), dict(max_terms=1), dict(max_memory_mb=0.0001)):
         with pytest.raises(q.ResourceError):
             q.PauliTransferPlan(
@@ -87,8 +92,10 @@ def test_transfer_limits_zero_paths_and_wide_sparse_circuit():
         q.Circuit(1).rx(q.Parameter("a"), 0).with_global_phase(q.Parameter("phase")),
         (q.PauliString("I"), q.PauliString("Z", 0)),
     )
-    assert dead.active_parameters == ()
-    np.testing.assert_array_equal(dead.evaluate(batch_shape=(3,)), [[1, 0]] * 3)
+    if dead.active_parameters != ():
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(dead.evaluate(batch_shape=(3,)), [[1, 0]] * 3):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(q.ResourceError):
         q.PauliTransferPlan(c, p.observables, max_memory_mb=1).evaluate(
             dict(a=np.zeros(100_000)), batch_shape=(100_000,)
@@ -120,11 +127,15 @@ def test_clifford_frame_fusion_preserves_full_unitaries_and_global_phase():
                     )
                     * np.exp(1j * program.global_phase.constant)
                 )
-            np.testing.assert_allclose(*matrices, atol=2e-14)
+            if not arrays_close(*matrices, atol=2e-14):
+                pytest.fail("Numerical results differ.")
     report = q.fuse_pauli_rotations(circuits[0])
-    assert report.before.gates == 4 and report.after.gates == 1
-    assert report.after.multi_qubit_gates == 1
-    assert q.fuse_pauli_rotations(circuits[-1]).fused_rotations == 0
+    if not (report.before.gates == 4 and report.after.gates == 1):
+        pytest.fail("Unexpected result.")
+    if report.after.multi_qubit_gates != 1:
+        pytest.fail("Unexpected result.")
+    if q.fuse_pauli_rotations(circuits[-1]).fused_rotations != 0:
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError):
         q.fuse_pauli_rotations(circuits[0], max_work=1)
 
@@ -138,11 +149,15 @@ def test_readout_contraction_reuse_reduces_work_and_does_not_cache_new_bindings(
     )
     expected, baseline = plain.evaluate(dict(a=0.3), return_report=True)
     actual, report = shared.evaluate(dict(a=0.3), return_report=True)
-    np.testing.assert_allclose(actual, expected, atol=2e-14)
-    assert 0 < report["contractions_executed"] < baseline["contractions_executed"]
+    if not arrays_close(actual, expected, atol=2e-14):
+        pytest.fail("Numerical results differ.")
+    if not (0 < report["contractions_executed"] < baseline["contractions_executed"]):
+        pytest.fail("Unexpected result.")
     changed = shared.evaluate(dict(a=-0.6))
-    np.testing.assert_allclose(changed, q.expectations(c, obs, dict(a=-0.6)), atol=2e-14)
-    assert np.linalg.norm(changed - expected) > 0.01
+    if not arrays_close(changed, q.expectations(c, obs, dict(a=-0.6)), atol=2e-14):
+        pytest.fail("Numerical results differ.")
+    if not (np.linalg.norm(changed - expected) > 0.01):
+        pytest.fail("Unexpected result.")
 
 
 def test_fusion_and_sparse_transfer_keep_source_parameter_ownership_in_training():
@@ -161,16 +176,21 @@ def test_fusion_and_sparse_transfer_keep_source_parameter_ownership_in_training(
         optimization_options={"pauli_fusion": True},
         execution_method="pauli-transfer",
     )
-    assert layer.to_spec().circuit == c and len(layer.circuit.operations) == 2
-    assert layer.execution_plan._torch_prepared is not None
+    if not (layer.to_spec().circuit == c and len(layer.circuit.operations) == 2):
+        pytest.fail("Unexpected result.")
+    if layer.execution_plan._torch_prepared is None:
+        pytest.fail("Unexpected result.")
     with torch.no_grad():
         layer.weights.fill_(-0.2)
     x = torch.tensor([[0.3], [0.4]], dtype=torch.float64, requires_grad=True)
     y = layer(x)
     y.sum().backward()
-    np.testing.assert_allclose(y.detach().flatten(), np.cos([0.1, 0.2]), atol=1e-14)
-    np.testing.assert_allclose(x.grad.flatten(), -np.sin([0.1, 0.2]), atol=1e-14)
-    np.testing.assert_allclose(layer.weights.grad, [-np.sin(0.1) - np.sin(0.2)], atol=1e-14)
+    if not arrays_close(y.detach().flatten(), np.cos([0.1, 0.2]), atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(x.grad.flatten(), -np.sin([0.1, 0.2]), atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(layer.weights.grad, [-np.sin(0.1) - np.sin(0.2)], atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_shared_contraction_gradients_and_hessian_match_unshared():
@@ -186,14 +206,16 @@ def test_shared_contraction_gradients_and_hessian_match_unshared():
         )
         for p in plans
     ]
-    np.testing.assert_allclose(*results, atol=1e-12)
+    if not arrays_close(*results, atol=1e-12):
+        pytest.fail("Numerical results differ.")
     results = [
         jax.jit(jax.hessian(lambda a, p=p: jnp.sum(p.evaluate(dict(a=a), backend="jax") ** 2)))(
             jnp.asarray(0.31)
         )
         for p in plans
     ]
-    np.testing.assert_allclose(*results, atol=1e-6)
+    if not arrays_close(*results, atol=1e-6):
+        pytest.fail("Numerical results differ.")
     jax.clear_caches()
 
 
@@ -221,17 +243,22 @@ def test_pair_model_distinguishes_a_concrete_one_wl_counterexample_and_is_invari
                 w[name] = np.asarray(0.5)
         y = p.evaluate(w, data)
         if order == 1:
-            np.testing.assert_allclose(y[0], y[1], atol=2e-14)
+            if not arrays_close(y[0], y[1], atol=2e-14):
+                pytest.fail("Numerical results differ.")
         else:
-            assert np.linalg.norm(y[0] - y[1]) > 1e-3
+            if not (np.linalg.norm(y[0] - y[1]) > 1e-3):
+                pytest.fail("Unexpected result.")
             permutation = np.asarray([3, 1, 5, 0, 4, 2])
             relabeled = dict(
                 nodes=data["nodes"][:, permutation],
                 edge_index=np.argsort(permutation)[data["edge_index"]],
             )
-            np.testing.assert_allclose(p.evaluate(w, relabeled), y, atol=2e-14)
-            assert q.HybridArchitecture.from_dict(p.to_dict()).fingerprint == p.fingerprint
-            assert sum(p.execution_batches(p.input_metadata(data), 1, 0)) == 2 * 36
+            if not arrays_close(p.evaluate(w, relabeled), y, atol=2e-14):
+                pytest.fail("Numerical results differ.")
+            if q.HybridArchitecture.from_dict(p.to_dict()).fingerprint != p.fingerprint:
+                pytest.fail("Unexpected result.")
+            if sum(p.execution_batches(p.input_metadata(data), 1, 0)) != 2 * 36:
+                pytest.fail("Unexpected result.")
 
 
 def test_pair_admission_precedes_quadratic_allocation_and_state_cell_validation():
@@ -270,9 +297,11 @@ def test_jitted_pair_graph_rejects_bad_active_edges_even_when_every_node_is_mask
         edge_index=jnp.asarray([[[0, 1]], [[99, -1]]]),
     )
     y = np.asarray(jax.jit(m)(w, data))
-    assert np.isfinite(y[0]).all() and not np.isfinite(y[1]).any()
+    if not (np.isfinite(y[0]).all() and not np.isfinite(y[1]).any()):
+        pytest.fail("Unexpected result.")
     data["edge_mask"] = jnp.asarray([[1], [0]], dtype=bool)
-    assert np.isfinite(np.asarray(jax.jit(m)(w, data))).all()
+    if not (np.isfinite(np.asarray(jax.jit(m)(w, data))).all()):
+        pytest.fail("Unexpected result.")
     jax.clear_caches()
 
 
@@ -304,7 +333,8 @@ def test_state_attention_matches_density_matrix_channel_kernel_and_uses_one_feat
 
     ctx = OperatorContext(p, 0, w, x, dict(mask=mask), "numpy", evaluator)
     actual = p.operator_specs[0].implementation.apply(ctx)
-    assert calls == [(1, 2), (1, 2), (1, 1)]
+    if calls != [(1, 2), (1, 2), (1, 1)]:
+        pytest.fail("Unexpected result.")
     features = ctx.kernel(x)
     # Independent 2 x 2 density matrices and explicit Kraus conjugations.
     paulis = np.asarray(
@@ -325,7 +355,8 @@ def test_state_attention_matches_density_matrix_channel_kernel_and_uses_one_feat
     channels = 0.99 * channels + 0.01 * paulis[0] / 2
     channels = channels.reshape((2, 2, 5, 2, 2))
     kernels = np.einsum("hgnij,hgmji->hnm", channels, channels).real / 2
-    assert np.linalg.eigvalsh(kernels).min() > -1e-12 and kernels.min() > 0
+    if not (np.linalg.eigvalsh(kernels).min() > -1e-12 and kernels.min() > 0):
+        pytest.fail("Unexpected result.")
     v = ctx.project("decode", features).reshape((1, 5, 2, 2))[0].transpose((1, 0, 2))
     reference = np.zeros((2, 5, 2))
     for h in range(2):
@@ -335,11 +366,14 @@ def test_state_attention_matches_density_matrix_channel_kernel_and_uses_one_feat
                 weights = kernels[h, i] * enabled
                 reference[h, i] = weights @ v[h] / weights.sum()
     reference = reference.transpose((1, 0, 2)).reshape((1, 5, 4))
-    np.testing.assert_allclose(actual, reference, atol=3e-14)
+    if not arrays_close(actual, reference, atol=3e-14):
+        pytest.fail("Numerical results differ.")
     meta = p.input_metadata(np.ones((1, 5, 2)))
-    assert p.execution_batches(meta, 1, 0) == (2, 2, 1)
+    if p.execution_batches(meta, 1, 0) != (2, 2, 1):
+        pytest.fail("Unexpected result.")
     legacy = q.HybridArchitecture.transformer(2, 2, hidden_features=4, depth=1)
-    assert sum(legacy.execution_batches(meta, 1, 0)) == 3 * sum(p.execution_batches(meta, 1, 0))
+    if sum(legacy.execution_batches(meta, 1, 0)) != 3 * sum(p.execution_batches(meta, 1, 0)):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("deterministic", [True, False])
@@ -370,16 +404,21 @@ def test_numeric_forward_reuses_only_deterministic_rows_with_distinct_input_cota
         layer.weights.fill_(0.27)
     x = torch.full((5, 1), 0.4, dtype=torch.float64, requires_grad=True)
     y = layer(x)
-    assert sum(backend.sizes) == (1 if deterministic else 5)
+    if sum(backend.sizes) != 1 if deterministic else 5:
+        pytest.fail("Unexpected result.")
     cotangents = torch.arange(1, 6, dtype=torch.float64)[:, None]
     (y * cotangents).sum().backward()
-    np.testing.assert_allclose(x.grad, -np.sin(0.4) * np.cos(0.27) * cotangents, atol=1e-14)
-    np.testing.assert_allclose(layer.weights.grad, [-np.cos(0.4) * np.sin(0.27) * 15], atol=1e-14)
-    assert sum(backend.sizes) == (5 if deterministic else 25)
+    if not arrays_close(x.grad, -np.sin(0.4) * np.cos(0.27) * cotangents, atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(layer.weights.grad, [-np.cos(0.4) * np.sin(0.27) * 15], atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if sum(backend.sizes) != 5 if deterministic else 25:
+        pytest.fail("Unexpected result.")
     # No numerical result survives the call or a weight update.
     with torch.no_grad():
         layer.weights.fill_(0.61)
-    np.testing.assert_allclose(layer(x).detach(), np.cos(0.4) * np.cos(0.61), atol=1e-14)
+    if not arrays_close(layer(x).detach(), np.cos(0.4) * np.cos(0.61), atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -404,9 +443,10 @@ def test_unconditional_transfer_matches_density_for_all_two_wire_readouts(name):
     c = c.ry(0.32, 1).cx(1, 0)
     obs = tuple(q.PauliString("".join(word)) for word in product("IXYZ", repeat=2))
     values = {"p": np.array([0.0, 0.3, 1.0])} if noise else {}
-    np.testing.assert_allclose(
+    if not arrays_close(
         q.PauliTransferPlan(c, obs).evaluate(values), q.expectations(c, obs, values), atol=2e-13
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_transfer_checks_idle_channel_domains_and_keeps_feedback_explicit():
@@ -417,10 +457,10 @@ def test_transfer_checks_idle_channel_domains_and_keeps_feedback_explicit():
         .bit_flip(q.Parameter("u"), 0)
     )
     plan = q.PauliTransferPlan(wide, (q.PauliString("I" * 1023 + "Z"),))
-    np.testing.assert_allclose(
-        plan.evaluate({"p": np.array([0.1, 0.9]), "u": 0.2}), [[-0.8], [0.8]]
-    )
-    assert plan.peak_terms == 2
+    if not arrays_close(plan.evaluate({"p": np.array([0.1, 0.9]), "u": 0.2}), [[-0.8], [0.8]]):
+        pytest.fail("Numerical results differ.")
+    if plan.peak_terms != 2:
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ValidationError, match="probabilities"):
         plan.evaluate({"p": 0.3, "u": 1.01})
     dynamic = q.Circuit(1).measure(0, 0).if_else(q.ClassicalCondition((0,), 1), q.Circuit(1).x(0))
@@ -450,13 +490,15 @@ def test_trainable_noisy_transfer_layer_and_native_hessians():
         ),
         dim=-1,
     )
-    torch.testing.assert_close(output, expected)
+    if not tensors_close(output, expected):
+        pytest.fail("Numerical results differ.")
     for v, w in zip(
         torch.autograd.grad(output.sum(), (x, layer.weights)),
         torch.autograd.grad(expected.sum(), (x, layer.weights)),
         strict=True,
     ):
-        torch.testing.assert_close(v, w)
+        if not tensors_close(v, w):
+            pytest.fail("Numerical results differ.")
     plan = layer.execution_plan
 
     def f(v):
@@ -466,5 +508,6 @@ def test_trainable_noisy_transfer_layer_and_native_hessians():
         return jnp.sin(v[0]) * jnp.sqrt(1 - v[1]) + (1 - v[1]) * jnp.cos(v[0]) + v[1]
 
     v = jnp.array([0.45, 0.33])
-    np.testing.assert_allclose(jax.jit(jax.hessian(f))(v), jax.hessian(exact)(v), atol=2e-6)
+    if not arrays_close(jax.jit(jax.hessian(f))(v), jax.hessian(exact)(v), atol=2e-6):
+        pytest.fail("Numerical results differ.")
     jax.clear_caches()

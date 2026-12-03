@@ -8,6 +8,7 @@ import pytest
 
 import openqml as oq
 from openqml.parameters import expression
+from tests._comparison import arrays_close
 
 
 def shared(value, depth):
@@ -47,26 +48,33 @@ def test_shared_evaluation_calls_each_transcendental_once(monkeypatch):
         return original(value)
 
     monkeypatch.setattr(np, "sin", counted)
-    np.testing.assert_allclose(program.evaluate({"x": x}), expected, atol=0, rtol=0)
-    assert len(calls) == depth
+    if not arrays_close(program.evaluate({"x": x}), expected, atol=0, rtol=0):
+        pytest.fail("Numerical results differ.")
+    if len(calls) != depth:
+        pytest.fail("Unexpected result.")
 
 
 def test_symbolic_derivative_keeps_shared_structure_and_matches_independent_chain_rule():
     depth = 30
     program = shared(expression(oq.Parameter("x")), depth)
     derivative = program.derivative("x")
-    assert graph_size(derivative) <= 8 * depth
-    assert derivative.parameters == frozenset({"x"})
+    if not (graph_size(derivative) <= 8 * depth):
+        pytest.fail("Unexpected result.")
+    if derivative.parameters != frozenset({"x"}):
+        pytest.fail("Unexpected result.")
     x = np.array([0.12, 0.3, -0.2])
-    np.testing.assert_allclose(derivative.evaluate({"x": x}), reference(x, depth)[1], rtol=2e-13)
-    assert program.derivative("unused").evaluate({}) == 0
+    if not arrays_close(derivative.evaluate({"x": x}), reference(x, depth)[1], rtol=2e-13):
+        pytest.fail("Numerical results differ.")
+    if program.derivative("unused").evaluate({}) != 0:
+        pytest.fail("Unexpected result.")
 
 
 def test_second_symbolic_derivative_matches_independent_recurrence():
     program = shared(expression(oq.Parameter("x")), 12)
     x = np.array([0.04, 0.13, -0.2])
     actual = program.derivative("x").derivative("x").evaluate({"x": x})
-    np.testing.assert_allclose(actual, reference(x, 12)[2], rtol=2e-12, atol=1e-9)
+    if not arrays_close(actual, reference(x, 12)[2], rtol=2e-12, atol=1e-9):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("operation", ["evaluate", "bind", "substitute", "derivative", "equality"])
@@ -90,11 +98,15 @@ def test_deep_graphs_do_not_depend_on_python_recursion_limit(operation):
         other = expression(oq.Parameter("x"))
         for _ in range(1600):
             other = other.sin()
-        assert value == other and hash(value) == hash(other)
-        assert value != value.substitute({"x": oq.Parameter("y")})
-        assert len({value, other}) == 1
+        if not (value == other and hash(value) == hash(other)):
+            pytest.fail("Unexpected result.")
+        if value == value.substitute({"x": oq.Parameter("y")}):
+            pytest.fail("Unexpected result.")
+        if len({value, other}) != 1:
+            pytest.fail("Unexpected result.")
         return
-    np.testing.assert_allclose(actual, expected, rtol=2e-13)
+    if not arrays_close(actual, expected, rtol=2e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_numeric_evaluation_releases_dead_array_temporaries(monkeypatch):
@@ -113,9 +125,12 @@ def test_numeric_evaluation_releases_dead_array_temporaries(monkeypatch):
 
     monkeypatch.setattr(parameters, "_apply", tracked)
     result = program.evaluate({"x": np.linspace(0.1, 0.2, 128)})
-    assert np.isfinite(result).all()
-    assert max(peaks) <= 4
-    assert sum(reference() is not None for reference in references) == 1
+    if not (np.isfinite(result).all()):
+        pytest.fail("Unexpected result.")
+    if not (max(peaks) <= 4):
+        pytest.fail("Unexpected result.")
+    if sum(reference() is not None for reference in references) != 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_rewrites_preserve_shared_children_and_simultaneous_replacement():
@@ -123,24 +138,30 @@ def test_rewrites_preserve_shared_children_and_simultaneous_replacement():
     inner = (x.sin() + y).cos()
     program = inner * inner
     for rewritten in (program.bind({"x": 0.3}), program.substitute({"x": z.sin()})):
-        assert rewritten.args[0] is rewritten.args[1]
-    assert program.bind({}) is program
-    assert program.substitute({}) is program
-    assert program.substitute({"x": x, "y": y}) is program
+        if rewritten.args[0] is not rewritten.args[1]:
+            pytest.fail("Unexpected result.")
+    if program.bind({}) is not program:
+        pytest.fail("Unexpected result.")
+    if program.substitute({}) is not program:
+        pytest.fail("Unexpected result.")
+    if program.substitute({"x": x, "y": y}) is not program:
+        pytest.fail("Unexpected result.")
     circuit = oq.Circuit(1).ry(program, 0).with_global_phase(program)
-    assert circuit.substitute({"x": x, "y": y}) is circuit
+    if circuit.substitute({"x": x, "y": y}) is not circuit:
+        pytest.fail("Unexpected result.")
     swapped = (x.sin() + y).substitute({"x": y, "y": x})
-    np.testing.assert_allclose(swapped.evaluate({"x": 0.2, "y": 0.4}), np.sin(0.4) + 0.2)
+    if not arrays_close(swapped.evaluate({"x": 0.2, "y": 0.4}), np.sin(0.4) + 0.2):
+        pytest.fail("Numerical results differ.")
     replaced = program.substitute({"x": x + 1})
-    np.testing.assert_allclose(
-        replaced.evaluate({"x": 0.2, "y": 0.4}), np.cos(np.sin(1.2) + 0.4) ** 2
-    )
+    if not arrays_close(replaced.evaluate({"x": 0.2, "y": 0.4}), np.cos(np.sin(1.2) + 0.4) ** 2):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("method", ["bind", "substitute"])
 def test_parameter_free_raw_nodes_are_folded_and_validated_when_rewritten(method):
     valid = oq.Expression(op="sin", args=(expression(0.4),))
-    assert getattr(valid, method)({}).constant == pytest.approx(np.sin(0.4))
+    if getattr(valid, method)({}).constant != pytest.approx(np.sin(0.4)):
+        pytest.fail("Unexpected result.")
     for invalid in (
         oq.Expression(op="log", args=(expression(-1),)),
         oq.Expression(op="div", args=(expression(1), expression(0))),
@@ -167,9 +188,11 @@ def test_circuit_forest_shares_rewrites_across_operations_phases_and_feedback():
     )
     for rewritten in (circuit.bind({"x": 0.3}), circuit.substitute({"x": oq.Parameter("w")})):
         root = rewritten.operations[0].params[0]
-        assert rewritten.global_phase is root
+        if rewritten.global_phase is not root:
+            pytest.fail("Unexpected result.")
         for block in rewritten.operations[2].blocks:
-            assert block.operations[0].params[0] is root and block.global_phase is root
+            if not (block.operations[0].params[0] is root and block.global_phase is root):
+                pytest.fail("Unexpected result.")
     value = reference(0.3, 24)[0]
     expected = (
         oq.Circuit(2)
@@ -179,9 +202,10 @@ def test_circuit_forest_shares_rewrites_across_operations_phases_and_feedback():
             oq.ClassicalCondition((0,), 1), oq.Circuit(2).rx(value, 1), oq.Circuit(2).ry(value, 1)
         )
     )
-    np.testing.assert_allclose(
+    if not arrays_close(
         oq.density_matrix(circuit, {"x": 0.3}), oq.density_matrix(expected), atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("operation", ["div", "sqrt", "log", "pow", "exp"])
@@ -221,27 +245,30 @@ def test_all_chain_rules_match_independent_finite_differences(operation):
             program.evaluate(row | {name: row[name] + delta})
             - program.evaluate(row | {name: row[name] - delta})
         ) / (2 * delta)
-        np.testing.assert_allclose(
-            program.derivative(name).evaluate(row), finite, rtol=2e-8, atol=2e-8
-        )
+        if not arrays_close(program.derivative(name).evaluate(row), finite, rtol=2e-8, atol=2e-8):
+            pytest.fail("Numerical results differ.")
 
 
 def test_numeric_values_are_never_reused_between_calls_and_pickle_remains_compatible():
     program = shared(expression(oq.Parameter("x")), 8)
     restored = pickle.loads(pickle.dumps(program))
-    assert program == restored and hash(program) == hash(restored)
+    if not (program == restored and hash(program) == hash(restored)):
+        pytest.fail("Unexpected result.")
     # Simulate an older pickle that predates derived constant metadata.
     for node in [restored, restored.args[0]]:
         node.__dict__.pop("_parameter_free", None)
     row = {"x": np.array([0.1, 0.2])}
     for x in (0.1, 0.3):
         row["x"][:] = x
-        np.testing.assert_allclose(restored.evaluate(row), reference(x, 8)[0])
-    np.testing.assert_allclose(restored.bind({"x": 0.3}).constant, reference(0.3, 8)[0])
+        if not arrays_close(restored.evaluate(row), reference(x, 8)[0]):
+            pytest.fail("Numerical results differ.")
+    if not arrays_close(restored.bind({"x": 0.3}).constant, reference(0.3, 8)[0]):
+        pytest.fail("Numerical results differ.")
     constant_exponent = expression(2.0)
     constant_exponent.__dict__.pop("_parameter_free", None)
     squared = oq.Expression(op="pow", args=(expression(oq.Parameter("x")), constant_exponent))
-    assert squared.derivative("x").evaluate({"x": -0.4}) == pytest.approx(-0.8)
+    if squared.derivative("x").evaluate({"x": -0.4}) != pytest.approx(-0.8):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax"])
@@ -264,9 +291,10 @@ def test_native_hybrid_training_keeps_first_second_and_mapped_derivatives(framew
             lambda d: lib.func.jvp(lambda v: layer.functional(v, inputs), (weight,), (d,))[1]
         )(directions)
         actual = [float(output.detach()), float(derivative.detach()[0]), float(curvature[0])]
-        np.testing.assert_allclose(
+        if not arrays_close(
             mapped.detach().numpy()[:, 0, 0], expected_first * directions.numpy()[:, 0], atol=1e-10
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         tolerance = 1e-9
     else:
         import jax.numpy as jnp
@@ -282,13 +310,15 @@ def test_native_hybrid_training_keeps_first_second_and_mapped_derivatives(framew
         directions = jnp.linspace(0.1, 0.5, 8)[:, None]
         mapped = lib.jit(lib.vmap(lambda d: lib.jvp(loss, (weight,), (d,))[1]))(directions)
         actual = [float(output), float(derivative[0]), float(curvature[0, 0])]
-        np.testing.assert_allclose(
+        if not arrays_close(
             np.asarray(mapped), expected_first * np.asarray(directions)[:, 0], rtol=2e-4, atol=2e-5
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         tolerance = 2e-3
-    np.testing.assert_allclose(
+    if not arrays_close(
         actual, [np.cos(value), expected_first, expected_second], rtol=tolerance, atol=tolerance
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("target", ["qiskit", "cirq", "openqasm3"])
@@ -303,8 +333,9 @@ def test_bound_conversion_preserves_nonlinear_angles_phase_and_source_ownership(
     row = {"input": 0.3, "weight": 0.4}
     exported = oq.convert(source.circuit, target=target, bindings=row).value
     restored = oq.convert(exported, source=target, target="ir").value
-    np.testing.assert_allclose(
-        oq.statevector(restored), oq.statevector(source.circuit, row), atol=1e-11
-    )
-    assert source.circuit.parameters == ("input", "weight")
-    assert source.input_parameters == ("input",) and source.weight_parameters == ("weight",)
+    if not arrays_close(oq.statevector(restored), oq.statevector(source.circuit, row), atol=1e-11):
+        pytest.fail("Numerical results differ.")
+    if source.circuit.parameters != ("input", "weight"):
+        pytest.fail("Unexpected result.")
+    if not (source.input_parameters == ("input",) and source.weight_parameters == ("weight",)):
+        pytest.fail("Unexpected result.")

@@ -10,6 +10,68 @@ from torch._guards import TracingContext
 
 from .kernel import ComputeKernel, _byte_budget, _ByteBudget, _current_kernel, _positive
 
+_validation_library = torch.library.Library("openqml", "FRAGMENT")
+_validation_library.define("_validation_mask(Tensor(a) mask, str label) -> Tensor(a)")
+_validation_library.impl("_validation_mask", lambda mask, label: mask, "CompositeImplicitAutograd")
+
+
+def validation_backend(compiler, options, report_invalid):
+    from torch._dynamo.backends.registry import lookup_backend
+
+    inductor = compiler is None or compiler == "inductor"
+    if inductor:
+        engine = torch._TorchCompileInductorWrapper(
+            options.get("mode"), options.get("options"), options.get("dynamic")
+        )
+    else:
+        engine = lookup_backend(compiler)
+    marker = torch.ops.openqml._validation_mask
+
+    def build(module, inputs, **options):
+        graph = module.graph
+        masks = [
+            node for node in graph.nodes if node.target is marker or node.target is marker.default
+        ]
+        if inductor:
+            options.clear()
+        if not masks:
+            return engine(module, inputs, **options)
+        output = next(node for node in graph.nodes if node.op == "output")
+        values = tuple(output.args[0])
+        groups = {}
+        with graph.inserting_before(output):
+            for node in masks:
+                mask, label = node.args
+                example = mask.meta.get("example_value", mask.meta.get("val"))
+                device = example.device if isinstance(example, torch.Tensor) else mask
+                flag = graph.call_function(torch.all, (mask,))
+                groups.setdefault(device, []).append((flag, label))
+                node.replace_all_uses_with(mask)
+                graph.erase_node(node)
+            status = tuple(
+                graph.call_function(torch.stack, (tuple(flag for flag, _ in group),))
+                for group in groups.values()
+            )
+        output.args = ((*values, *status),)
+        module.recompile()
+        run = engine(module, inputs, **options)
+        labels = tuple(tuple(label for _, label in group) for group in groups.values())
+        count = len(values)
+
+        def evaluate(*args):
+            result = run(*args)
+            if not torch._C._are_functorch_transforms_active():
+                for flags, messages in zip(result[count:], labels, strict=True):
+                    for valid, message in zip(flags.tolist(), messages, strict=True):
+                        if not valid:
+                            report_invalid(message)
+            return result[:count]
+
+        return evaluate
+
+    return build
+
+
 if hasattr(torch.compiler, "is_dynamo_compiling"):
     _dynamo_tracing = torch.compiler.is_dynamo_compiling
 else:

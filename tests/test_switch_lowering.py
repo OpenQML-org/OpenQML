@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def native_density(native):
@@ -64,10 +65,13 @@ def test_grouped_switch_default_and_selector_write_match_native_density(selector
         with case(CASE_DEFAULT):
             native.h(2)
     plan = oq.plan_conversion(native, source="qiskit", target="openqasm3")
-    assert "SWITCH_CASE_LOWERED" in {d.code for d in plan.diagnostics}
-    assert plan.verify().matched
+    if "SWITCH_CASE_LOWERED" not in {d.code for d in plan.diagnostics}:
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
     expected = reverse_local_basis(native_density(native))
-    np.testing.assert_allclose(oq.density_matrix(plan.circuit), expected, atol=2e-14)
+    if not arrays_close(oq.density_matrix(plan.circuit), expected, atol=2e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_switch_symbolic_phases_bit_targets_and_empty_cases():
@@ -82,9 +86,12 @@ def test_switch_symbolic_phases_bit_targets_and_empty_cases():
         with case(CASE_DEFAULT):
             native.rz(theta, 0)
     plan = oq.plan_conversion(native, source="qiskit", target="qiskit")
-    assert plan.circuit.parameters == ("theta",)
-    assert plan.verify({"theta": 0.3}).matched
-    assert plan.circuit.has_effects
+    if plan.circuit.parameters != ("theta",):
+        pytest.fail("Unexpected result.")
+    if not (plan.verify({"theta": 0.3}).matched):
+        pytest.fail("Unexpected result.")
+    if not (plan.circuit.has_effects):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("selector", range(4))
@@ -107,13 +114,15 @@ def test_native_qasm_switch_roundtrip_preserves_single_selection(selector):
         with case(CASE_DEFAULT):
             native.h(2)
     artifact = oq.compile_program(native, target="openqasm3", strategy="native")
-    assert "switch_case" in artifact.features
+    if "switch_case" not in artifact.features:
+        pytest.fail("Unexpected result.")
     restored = oq.compile_program(artifact.value, target="qiskit", strategy="native")
-    np.testing.assert_allclose(
+    if not arrays_close(
         oq.density_matrix(oq.QuantumProgram.capture(restored.value).to_ir()),
         oq.density_matrix(oq.QuantumProgram.capture(native).to_ir()),
         atol=2e-14,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_switch_respects_depth_and_accepts_typed_expression_targets():
@@ -127,13 +136,15 @@ def test_switch_respects_depth_and_accepts_typed_expression_targets():
     for settings in ({"max_depth": 2}, {"max_operations": 3}):
         with pytest.raises(oq.ConversionError) as exc:
             oq.plan_conversion(native, source="qiskit", target="ir", **settings)
-        assert any(d.code.endswith("_LIMIT") for d in exc.value.diagnostics)
+        if not (any(d.code.endswith("_LIMIT") for d in exc.value.diagnostics)):
+            pytest.fail("Unexpected result.")
     other = qiskit.QuantumCircuit(1, 2)
     with other.switch(expr.bit_and(other.cregs[0], 1)) as case:
         with case(0):
             other.x(0)
     circuit = oq.convert(other, target="ir").value
-    np.testing.assert_allclose(oq.density_matrix(circuit), np.diag([0, 1]))
+    if not arrays_close(oq.density_matrix(circuit), np.diag([0, 1])):
+        pytest.fail("Numerical results differ.")
 
 
 def test_repeated_definition_is_imported_once_with_wire_mapping_and_fresh_calls(monkeypatch):
@@ -159,18 +170,22 @@ def test_repeated_definition_is_imported_once_with_wire_mapping_and_fresh_calls(
 
     monkeypatch.setattr(adapter, "sympy_expression", tracked)
     imported = adapter.from_qiskit(native)
-    assert len(calls) <= 3
+    if not (len(calls) <= 3):
+        pytest.fail("Unexpected result.")
     converted = adapter.to_qiskit(imported)
-    np.testing.assert_allclose(
+    if not arrays_close(
         Operator(converted.assign_parameters({converted.parameters[0]: 0.2})).data,
         Operator(native.assign_parameters({theta: 0.2})).data,
         atol=2e-14,
-    )
-    assert len(imported.operations) == 12
+    ):
+        pytest.fail("Numerical results differ.")
+    if len(imported.operations) != 12:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ConversionError, match="max_operations|budget"):
         adapter.from_qiskit(native, max_operations=11)
     native.x(0)
-    assert len(adapter.from_qiskit(native).operations) == 13
+    if len(adapter.from_qiskit(native).operations) != 13:
+        pytest.fail("Unexpected result.")
 
 
 def test_export_shared_expression_graph_keeps_symbolic_semantics():
@@ -181,4 +196,5 @@ def test_export_shared_expression_graph_keeps_symbolic_semantics():
         value = value * value + theta
     circuit = oq.Circuit(1).ry(value, 0).rz(value, 0)
     plan = oq.plan_conversion(circuit, target="qiskit")
-    assert plan.verify({"theta": 0.01}, mode="native").matched
+    if not (plan.verify({"theta": 0.01}, mode="native").matched):
+        pytest.fail("Unexpected result.")

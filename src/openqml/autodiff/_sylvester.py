@@ -12,22 +12,16 @@ def hermitian(value):
     return (value + adjoint(value)) * 0.5
 
 
-def _spectral(rho, rhs, damping, ops, *, capturing=False):
+def _spectral(rho, rhs, damping, ops):
     values, basis = ops.xp.linalg.eigh(hermitian(rho))
     denominator = (values[..., :, None] + values[..., None, :]) * 0.5 + damping
     valid = ops.xp.isfinite(denominator) & (denominator > 0)
-    if capturing:
-        ops.xp._assert_async(
-            ops.xp.all(valid), "[OpenQML:ConvergenceError] SLD operator is not positive definite."
-        )
-        denominator = ops.xp.where(valid, denominator, float("nan"))
-    else:
-        denominator = ops.check(
-            denominator,
-            valid,
-            "SLD damping must keep the density Sylvester operator positive definite.",
-            error=ConvergenceError,
-        )
+    denominator = ops.check(
+        denominator,
+        valid,
+        "SLD damping must keep the density Sylvester operator positive definite.",
+        error=ConvergenceError,
+    )
     local = ops.matmul(adjoint(basis), ops.matmul(rhs, basis)) / denominator
     return ops.matmul(basis, ops.matmul(local, adjoint(basis)))
 

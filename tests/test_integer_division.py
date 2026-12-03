@@ -31,10 +31,12 @@ def test_variable_integer_division_is_exact_for_every_three_bit_input():
             ir = oq.convert(source, target="ir").value
             expected = -1 if a // (b + 1) == 2 else 1
             observable = oq.PauliString("IIIIIZ")
-            assert oq.expectation(ir, observable) == pytest.approx(expected, abs=2e-12)
+            if oq.expectation(ir, observable) != pytest.approx(expected, abs=2e-12):
+                pytest.fail("Unexpected result.")
             qasm = oq.convert(ir, target="openqasm3").value
             back = oq.convert(qasm, source="openqasm3", target="ir").value
-            assert oq.expectation(back, observable) == pytest.approx(expected, abs=2e-12)
+            if oq.expectation(back, observable) != pytest.approx(expected, abs=2e-12):
+                pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("divisor", [1, 2, 3, 4, 5, 7])
@@ -49,9 +51,11 @@ def test_constant_divisors_preserve_unsigned_quotients(divisor):
         with source.if_test(expr.equal(expr.div(source.cregs[0], divisor), 1)):
             source.x(3)
         ir = oq.convert(source, target="ir").value
-        assert oq.expectation(ir, oq.PauliString("IIIZ")) == pytest.approx(
-            -1 if a // divisor == 1 else 1
-        )
+        if not (
+            oq.expectation(ir, oq.PauliString("IIIZ"))
+            == pytest.approx(-1 if a // divisor == 1 else 1)
+        ):
+            pytest.fail("Unexpected result.")
 
 
 def test_correlated_selector_bits_prove_a_range_that_independent_bit_bounds_miss():
@@ -71,9 +75,11 @@ def test_correlated_selector_bits_prove_a_range_that_independent_bit_bounds_miss
                 source.x(4)
             ir = oq.convert(source, target="ir").value
             bit = 1 if selector else 2
-            assert oq.expectation(ir, oq.PauliString("IIIIZ")) == pytest.approx(
-                -1 if (data >> bit) & 1 else 1
-            )
+            if not (
+                oq.expectation(ir, oq.PauliString("IIIIZ"))
+                == pytest.approx(-1 if (data >> bit) & 1 else 1)
+            ):
+                pytest.fail("Unexpected result.")
 
 
 def test_undefined_divisors_and_quadratic_work_retain_explicit_diagnostics():
@@ -105,4 +111,5 @@ def test_short_circuit_or_guards_an_undefined_divisor(stored):
     with source.if_test(expr.logic_or(expr.equal(value, 0), division)):
         source.x(2)
     circuit = oq.convert(source, target="ir").circuit
-    assert oq.expectation(circuit, oq.PauliString("IIZ")) == (-1 if stored in (0, 3) else 1)
+    if oq.expectation(circuit, oq.PauliString("IIZ")) != -1 if stored in (0, 3) else 1:
+        pytest.fail("Unexpected result.")

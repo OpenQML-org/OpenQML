@@ -17,17 +17,21 @@ from openqml import (
     parameter_shift_jacobian,
     parameter_shift_vjp,
 )
+from tests._comparison import arrays_close, arrays_equal
 
 
 def test_empty_estimate_batches_and_large_shot_quotas():
     observables = (PauliString("X"), PauliString("Z", 3))
     shots = (1 << 63) - 1
     allocation = measurement_plan(observables).allocate(shots)
-    assert sum(allocation) == shots and min(allocation) >= 2
+    if not (sum(allocation) == shots and min(allocation) >= 2):
+        pytest.fail("Unexpected result.")
     result = estimate([], observables)
-    assert result.values.shape == (0, 2) and result.covariance.shape == (0, 2, 2)
+    if not (result.values.shape == (0, 2) and result.covariance.shape == (0, 2, 2)):
+        pytest.fail("Unexpected result.")
     adaptive = estimate_adaptive([], observables, shots=100)
-    assert adaptive.values.shape == (0, 2) and adaptive.pilot_shots_per_group == ()
+    if not (adaptive.values.shape == (0, 2) and adaptive.pilot_shots_per_group == ()):
+        pytest.fail("Unexpected result.")
 
 
 def test_rejects_overflow_combining_pauli_terms_or_group_estimates():
@@ -55,18 +59,28 @@ def test_shared_shots_capture_cross_output_covariance_and_identity():
         Hamiltonian((PauliString("ZI", 2), PauliString("IZ", -0.5), PauliString("II", 0.7))),
     )
     result = estimate(circuit, obs, shots=501, seed=19)
-    assert len(result.plan.groups) == 1 and result.shots_per_group == (501,)
-    assert result.execution_count == 1 and result.shots_per_circuit == 501
-    np.testing.assert_allclose(result.values[0, 0], result.values[0, 1], atol=1e-15)
-    assert result.values[0, 2] == pytest.approx(0.7 + 1.5 * result.values[0, 0])
-    assert result.covariance[0, 0, 1] == pytest.approx(result.covariance[0, 0, 0])
-    assert result.covariance[0, 0, 2] == pytest.approx(1.5 * result.covariance[0, 0, 0])
+    if not (len(result.plan.groups) == 1 and result.shots_per_group == (501,)):
+        pytest.fail("Unexpected result.")
+    if not (result.execution_count == 1 and result.shots_per_circuit == 501):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result.values[0, 0], result.values[0, 1], atol=1e-15):
+        pytest.fail("Numerical results differ.")
+    if result.values[0, 2] != pytest.approx(0.7 + 1.5 * result.values[0, 0]):
+        pytest.fail("Unexpected result.")
+    if result.covariance[0, 0, 1] != pytest.approx(result.covariance[0, 0, 0]):
+        pytest.fail("Unexpected result.")
+    if result.covariance[0, 0, 2] != pytest.approx(1.5 * result.covariance[0, 0, 0]):
+        pytest.fail("Unexpected result.")
     expected = (1 - result.values[0, 0] ** 2) / 500
-    assert result.standard_errors[0, 0] ** 2 == pytest.approx(expected)
+    if result.standard_errors[0, 0] ** 2 != pytest.approx(expected):
+        pytest.fail("Unexpected result.")
     identity = estimate(circuit, (PauliString("II", 3),), shots=1)
-    assert identity.execution_count == 0 and identity.shots_per_circuit == 0
-    np.testing.assert_array_equal(identity.values, [[3]])
-    np.testing.assert_array_equal(identity.standard_errors, [[0]])
+    if not (identity.execution_count == 0 and identity.shots_per_circuit == 0):
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(identity.values, [[3]]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(identity.standard_errors, [[0]]):
+        pytest.fail("Numerical results differ.")
 
 
 def test_pauli_bases_budget_and_uncertainty_against_exact():
@@ -74,17 +88,23 @@ def test_pauli_bases_budget_and_uncertainty_against_exact():
     obs = (PauliString("X"), PauliString("Y"), PauliString("Z"))
     rows = [{"x": 0.37}, {"x": -0.71}]
     sampled = estimate(circuit, obs, rows, shots=30001, seed=31)
-    assert sum(sampled.shots_per_group) == 30001
-    assert len(sampled.plan.groups) == 3
+    if sum(sampled.shots_per_group) != 30001:
+        pytest.fail("Unexpected result.")
+    if len(sampled.plan.groups) != 3:
+        pytest.fail("Unexpected result.")
     exact = expectations_batch(circuit, obs, rows)
-    assert np.all(np.abs(sampled.values - exact) < 5 * sampled.standard_errors + 1e-4)
+    if not (np.all(np.abs(sampled.values - exact) < 5 * sampled.standard_errors + 1e-4)):
+        pytest.fail("Unexpected result.")
     repeat = estimate(circuit, obs, rows, shots=30001, seed=31)
-    np.testing.assert_array_equal(repeat.values, sampled.values)
-    np.testing.assert_array_equal(repeat.covariance, sampled.covariance)
+    if not arrays_equal(repeat.values, sampled.values):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(repeat.covariance, sampled.covariance):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(ValidationError, match="At least 6 shots"):
         estimate(circuit, obs, rows, shots=5)
     plan = measurement_plan((Hamiltonian((PauliString("X"), PauliString("X", -1))),))
-    assert plan.groups == ()
+    if plan.groups != ():
+        pytest.fail("Unexpected result.")
 
 
 def test_shot_backend_shift_gradients_with_nonlinear_chain_rule():
@@ -94,7 +114,8 @@ def test_shot_backend_shift_gradients_with_nonlinear_chain_rule():
     backend = ShotBackend(shots=20001, seed=17)
     exact = parameter_shift_jacobian(circuit, obs, rows)
     measured = parameter_shift_jacobian(circuit, obs, rows, backend=backend, chunk_size=4)
-    np.testing.assert_allclose(exact, measured, atol=0.02)
+    if not arrays_close(exact, measured, atol=0.02):
+        pytest.fail("Numerical results differ.")
 
 
 def test_vjp_matches_jacobian_and_bounds_queued_jobs():
@@ -117,13 +138,17 @@ def test_vjp_matches_jacobian_and_bounds_queued_jobs():
     jac = parameter_shift_jacobian(circuit, obs, rows)
     backend = Counting()
     vjp = parameter_shift_vjp(circuit, obs, rows, cotangent, backend=backend, chunk_size=5)
-    np.testing.assert_allclose(vjp, np.einsum("bo,bop->bp", cotangent, jac), atol=1e-12)
-    assert max(backend.batch_sizes) <= 5 and len(backend.batch_sizes) > 1
+    if not arrays_close(vjp, np.einsum("bo,bop->bp", cotangent, jac), atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not (max(backend.batch_sizes) <= 5 and len(backend.batch_sizes) > 1):
+        pytest.fail("Unexpected result.")
     selected = ("w", "x")
     restricted = parameter_shift_vjp(circuit, obs, rows, cotangent, parameters=selected)
-    np.testing.assert_allclose(restricted, vjp[:, [circuit.parameters.index(p) for p in selected]])
+    if not arrays_close(restricted, vjp[:, [circuit.parameters.index(p) for p in selected]]):
+        pytest.fail("Numerical results differ.")
     zero = parameter_shift_vjp(circuit, obs, rows, cotangent, parameters=())
-    assert zero.shape == (3, 0)
+    if zero.shape != (3, 0):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError, match="Cotangents"):
         parameter_shift_vjp(circuit, obs, rows, np.zeros((1, 3)))
     with pytest.raises(ValidationError, match="unique"):
@@ -147,9 +172,12 @@ def test_shot_layer_trains_quantum_and_classical_weights_together():
         loss.backward()
         optimizer.step()
         losses.append(float(loss.detach()))
-    assert losses[-1] < losses[0] * 0.3
-    assert layer.weights.grad is not None and torch.isfinite(layer.weights.grad).all()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    if not (losses[-1] < losses[0] * 0.3):
+        pytest.fail("Unexpected result.")
+    if not (layer.weights.grad is not None and torch.isfinite(layer.weights.grad).all()):
+        pytest.fail("Unexpected result.")
+    if not (all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())):
+        pytest.fail("Unexpected result.")
 
 
 def test_covariance_retains_small_fluctuations_next_to_large_pauli_mean():
@@ -160,10 +188,14 @@ def test_covariance_retains_small_fluctuations_next_to_large_pauli_mean():
     circuit = oq.Circuit(2).h(1)
     result = oq.estimate(circuit, (shifted, fluctuation), shots=200, seed=73)
     covariance = result.covariance[0]
-    assert covariance[0, 0] == pytest.approx(covariance[1, 1], rel=1e-12)
-    assert covariance[0, 0] > 0
+    if covariance[0, 0] != pytest.approx(covariance[1, 1], rel=1e-12):
+        pytest.fail("Unexpected result.")
+    if not (covariance[0, 0] > 0):
+        pytest.fail("Unexpected result.")
     huge = oq.estimate_adaptive(
         circuit, (oq.PauliString("ZI", 1e160),), shots=100, pilot_shots=10, seed=7
     )
-    assert huge.values[0, 0] == pytest.approx(1e160)
-    assert huge.covariance[0, 0, 0] == 0
+    if huge.values[0, 0] != pytest.approx(1e160):
+        pytest.fail("Unexpected result.")
+    if huge.covariance[0, 0, 0] != 0:
+        pytest.fail("Unexpected result.")

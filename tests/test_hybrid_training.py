@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def dense_readout(graph, coordinates):
@@ -38,8 +39,10 @@ def test_closed_form_matches_independent_state_simulation(n, topology):
     rng = np.random.default_rng(10 + n)
     for _ in range(3):
         value = rng.uniform(-math.pi, math.pi, graph.num_coordinates)
-        np.testing.assert_allclose(graph.evaluate(value), dense_readout(graph, value), atol=3e-14)
-    assert sum(len(nodes) * degree for nodes, _, degree in graph._groups) == 2 * len(graph.edges)
+        if not arrays_close(graph.evaluate(value), dense_readout(graph, value), atol=3e-14):
+            pytest.fail("Numerical results differ.")
+    if sum(len(nodes) * degree for nodes, _, degree in graph._groups) != 2 * len(graph.edges):
+        pytest.fail("Unexpected result.")
 
 
 def test_iqp_prepared_state_metric_is_quarter_identity():
@@ -47,7 +50,8 @@ def test_iqp_prepared_state_metric_is_quarter_identity():
     circuit = graph.circuit()
     values = {name: 0.13 * (i + 1) for i, name in enumerate(circuit.parameters)}
     metric = oq.quantum_metric(circuit).matrix(values)
-    np.testing.assert_allclose(metric, np.eye(len(values)) / 4, atol=1e-14)
+    if not arrays_close(metric, np.eye(len(values)) / 4, atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_iqp_pair_readouts_match_dense_columns_and_scale_by_neighborhood():
@@ -59,11 +63,14 @@ def test_iqp_pair_readouts_match_dense_columns_and_scale_by_neighborhood():
     bindings = {name: values[:, i] for i, name in enumerate(names)}
     words = [oq.PauliString("".join("Z" if i in pair else "I" for i in range(6))) for pair in pairs]
     dense = oq.expectations(graph.circuit(), words, bindings, backend="numpy")
-    np.testing.assert_allclose(plan.evaluate(values), dense, atol=2e-14)
-    assert graph.prepare_z_pairs([]).evaluate(values).shape == (3, 0)
+    if not arrays_close(plan.evaluate(values), dense, atol=2e-14):
+        pytest.fail("Numerical results differ.")
+    if graph.prepare_z_pairs([]).evaluate(values).shape != (3, 0):
+        pytest.fail("Unexpected result.")
     wide = oq.IQPGraph(512)
     result = wide.prepare_z_pairs().evaluate(np.zeros(wide.num_coordinates))
-    np.testing.assert_array_equal(result, np.ones(len(wide.edges)))
+    if not arrays_equal(result, np.ones(len(wide.edges))):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ValidationError):
         graph.prepare_z_pairs([(1, 1)])
     with pytest.raises(oq.ResourceError):
@@ -79,10 +86,12 @@ def test_iqp_pair_native_gradients_include_shared_neighbors(native_x64):
     t = torch.tensor(x, requires_grad=True)
     (grad,) = torch.autograd.grad(plan.evaluate(t, backend="torch").sum(), t)
     jgrad = jax.jit(jax.grad(lambda v: plan.evaluate(v, backend="jax").sum()))(jnp.asarray(x))
-    np.testing.assert_allclose(grad.detach(), jgrad, atol=2e-13)
+    if not arrays_close(grad.detach(), jgrad, atol=2e-13):
+        pytest.fail("Numerical results differ.")
     step = direction * 1e-6
     expected = (plan.evaluate(x + step) - plan.evaluate(x - step)).sum() / 2e-6
-    assert float(grad @ torch.tensor(direction)) == pytest.approx(expected, abs=2e-9)
+    if float(grad @ torch.tensor(direction)) != pytest.approx(expected, abs=2e-9):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("edges", (((0, 0),), ((0, 1), (1, 0)), ((0, 3),), ((True, 1),)))
@@ -96,29 +105,38 @@ def test_graph_resource_and_reference_variance_contracts():
         oq.IQPGraph(10**12)
     graph = oq.IQPGraph(16)
     profile = graph.to_dict()
-    assert profile["max_degree"] == 4
-    np.testing.assert_allclose(profile["reference_gradient_variance"], 1 / 48)
-    assert oq.IQPGraph(1, ()).evaluate(np.array([0.2, 0.0, 0.0]))[0] == pytest.approx(math.cos(0.2))
+    if profile["max_degree"] != 4:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(profile["reference_gradient_variance"], 1 / 48):
+        pytest.fail("Numerical results differ.")
+    if oq.IQPGraph(1, ()).evaluate(np.array([0.2, 0.0, 0.0]))[0] != pytest.approx(math.cos(0.2)):
+        pytest.fail("Unexpected result.")
 
 
 def test_torch_native_products_compile_and_mixed_precision():
     torch = pytest.importorskip("torch")
     layer = oq.torch.IQPQuantumLayer(3, dtype=torch.float64)
     x = torch.randn(2, 3, dtype=torch.float64, requires_grad=True)
-    assert torch.autograd.gradcheck(layer.functional, (layer.weights, x))
-    assert torch.autograd.gradgradcheck(layer.functional, (layer.weights, x))
+    if not (torch.autograd.gradcheck(layer.functional, (layer.weights, x))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(layer.functional, (layer.weights, x))):
+        pytest.fail("Unexpected result.")
     compiled = torch.compile(layer, backend="eager", fullgraph=True)
-    torch.testing.assert_close(compiled(x), layer(x))
+    if not tensors_close(compiled(x), layer(x)):
+        pytest.fail("Numerical results differ.")
     primal, tangent = torch.func.jvp(layer, (x,), (torch.ones_like(x),))
     jac = torch.func.jacrev(layer)(x)
-    torch.testing.assert_close(tangent, torch.einsum("abij,ij->ab", jac, torch.ones_like(x)))
-    torch.testing.assert_close(torch.vmap(layer)(x), primal)
+    if not tensors_close(tangent, torch.einsum("abij,ij->ab", jac, torch.ones_like(x))):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(torch.vmap(layer)(x), primal):
+        pytest.fail("Numerical results differ.")
     single = oq.torch.IQPQuantumLayer(3)
     half = x.detach().float()
     with torch.autocast("cpu", dtype=torch.bfloat16):
         output = single(half)
         output.square().mean().backward()
-    assert torch.isfinite(single.weights.grad).all()
+    if not (torch.isfinite(single.weights.grad).all()):
+        pytest.fail("Unexpected result.")
 
 
 def test_zero_cosine_incidence_products_retain_second_derivatives():
@@ -134,8 +152,10 @@ def test_zero_cosine_incidence_products_retain_second_derivatives():
         return graph.evaluate(v, backend="torch")[0]
 
     hessian = torch.func.hessian(fn)(coordinates)
-    assert torch.isfinite(hessian).all() and abs(hessian[3, 4].item()) > 0.01
-    assert torch.autograd.gradgradcheck(fn, (coordinates,))
+    if not (torch.isfinite(hessian).all() and abs(hessian[3, 4].item()) > 0.01):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(fn, (coordinates,))):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_iqp_jit_vmap_higher_derivatives_match_torch():
@@ -153,19 +173,21 @@ def test_jax_iqp_jit_vmap_higher_derivatives_match_torch():
         def jf(x):
             return (graph.evaluate(x, backend="jax") ** 2).sum()
 
-        np.testing.assert_allclose(
-            jax.jit(jax.grad(jf))(jx), torch.func.grad(tf)(tx).numpy(), atol=1e-13
-        )
-        np.testing.assert_allclose(
+        if not arrays_close(jax.jit(jax.grad(jf))(jx), torch.func.grad(tf)(tx).numpy(), atol=1e-13):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(
             jax.jit(jax.hessian(jf))(jx), torch.func.hessian(tf)(tx).numpy(), atol=1e-13
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         values = oq.jax.numpy.stack((jx, jx * 0.4))
-        np.testing.assert_allclose(
+        if not arrays_close(
             jax.jit(jax.vmap(jf))(values), np.array([jf(v) for v in values]), atol=1e-13
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         layer = oq.jax.IQPQuantumLayer(3)
         weights = layer.init(jax.random.key(3), dtype=oq.jax.numpy.float64)
-        assert jax.jit(layer)(weights, oq.jax.numpy.ones((2, 3))).shape == (2, 3)
+        if jax.jit(layer)(weights, oq.jax.numpy.ones((2, 3))).shape != (2, 3):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("qubits", (64, 1024))
@@ -180,8 +202,10 @@ def test_wide_iqp_training_never_allocates_a_statevector(qubits, monkeypatch):
     inputs = torch.randn(2, qubits, requires_grad=True)
     output = layer(inputs)
     output.square().mean().backward()
-    assert output.shape == inputs.shape and torch.isfinite(inputs.grad).all()
-    assert torch.isfinite(layer.weights.grad).all() and layer.weights.grad.norm() > 0
+    if not (output.shape == inputs.shape and torch.isfinite(inputs.grad).all()):
+        pytest.fail("Unexpected result.")
+    if not (torch.isfinite(layer.weights.grad).all() and layer.weights.grad.norm() > 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_hypernetwork_joint_training_chunks_state_dict_and_frozen_backbone():
@@ -204,27 +228,36 @@ def test_hypernetwork_joint_training_chunks_state_dict_and_frozen_backbone():
         optimizer.zero_grad()
         loss = (model(inputs) - target).square().mean()
         loss.backward()
-        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+        if not (
+            all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+        ):
+            pytest.fail("Unexpected result.")
         optimizer.step()
-    assert float(loss.detach()) < first * 0.5
-    assert all(not torch.equal(before[k], p) for k, p in model.named_parameters())
+    if not (float(loss.detach()) < first * 0.5):
+        pytest.fail("Unexpected result.")
+    if not (all(not torch.equal(before[k], p) for k, p in model.named_parameters())):
+        pytest.fail("Unexpected result.")
     clone = oq.torch.HyperQuantumAdapter(
         8, num_qubits=16, rank=3, batch_chunk_size=None, dtype=torch.float64
     )
     clone.load_state_dict(adapter.state_dict())
     x = torch.randn(2, 5, 8, dtype=torch.float64, requires_grad=True)
-    torch.testing.assert_close(clone(x), adapter(x), atol=1e-14, rtol=1e-14)
-    torch.testing.assert_close(
+    if not tensors_close(clone(x), adapter(x), atol=1e-14, rtol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(
         torch.func.grad(lambda z: clone(z).square().sum())(x),
         torch.func.grad(lambda z: adapter(z).square().sum())(x),
-    )
-    assert torch.compile(clone, backend="eager", fullgraph=True)(x).shape == x.shape
+    ):
+        pytest.fail("Numerical results differ.")
+    if torch.compile(clone, backend="eager", fullgraph=True)(x).shape != x.shape:
+        pytest.fail("Unexpected result.")
     model[0].requires_grad_(False)
     frozen = model[0].weight.detach().clone()
     optimizer.zero_grad()
     model(inputs).square().mean().backward()
     optimizer.step()
-    torch.testing.assert_close(model[0].weight, frozen)
+    if not tensors_close(model[0].weight, frozen):
+        pytest.fail("Numerical results differ.")
 
 
 def test_float32_hypernetwork_metric_converges_inside_autocast():
@@ -243,8 +276,10 @@ def test_float32_hypernetwork_metric_converges_inside_autocast():
         ]
     )
     reference = torch.cat([g.flatten() for g in gradient.values()])
-    assert result.converged
-    assert error.norm() / reference.norm() < 1e-4
+    if not (result.converged):
+        pytest.fail("Unexpected result.")
+    if not (error.norm() / reference.norm() < 1e-4):
+        pytest.fail("Unexpected result.")
 
 
 def test_native_pullback_and_cg_match_dense_encoder_jacobian():
@@ -267,23 +302,33 @@ def test_native_pullback_and_cg_match_dense_encoder_jacobian():
     with torch.no_grad():
         without_tape = model.metric_product(inputs, vector)
     for key in keys:
-        torch.testing.assert_close(actual[key], without_tape[key])
-    torch.testing.assert_close(torch.cat([actual[k].flatten() for k in keys]), metric @ flat)
+        if not tensors_close(actual[key], without_tape[key]):
+            pytest.fail("Numerical results differ.")
+    if not tensors_close(torch.cat([actual[k].flatten() for k in keys]), metric @ flat):
+        pytest.fail("Numerical results differ.")
     result = model.natural_gradient(inputs, vector, damping=0.1, tolerance=1e-11, max_iterations=16)
     expected = torch.linalg.solve(metric + 0.1 * torch.eye(len(flat), dtype=metric.dtype), flat)
-    torch.testing.assert_close(
+    if not tensors_close(
         torch.cat([result.direction[k].flatten() for k in keys]), expected, atol=1e-10, rtol=1e-10
-    )
-    assert bool(result.converged) and result.metric_products == int(result.iterations) + 1
-    assert result.metric_products < 17
+    ):
+        pytest.fail("Numerical results differ.")
+    if not (bool(result.converged) and result.metric_products == int(result.iterations) + 1):
+        pytest.fail("Unexpected result.")
+    if not (result.metric_products < 17):
+        pytest.fail("Unexpected result.")
     zero = {k: torch.zeros_like(p) for k, p in parameters.items()}
     empty = model.natural_gradient(inputs, zero, max_iterations=2)
-    assert bool(empty.converged) and float(empty.iterations) == 0
+    if not (bool(empty.converged) and float(empty.iterations) == 0):
+        pytest.fail("Unexpected result.")
     # Metric derivatives retain a native graph for meta-learning/Hessian products.
     objective = sum(value.square().sum() for value in actual.values())
-    assert all(
-        torch.isfinite(v).all() for v in torch.autograd.grad(objective, tuple(parameters.values()))
-    )
+    if not (
+        all(
+            torch.isfinite(v).all()
+            for v in torch.autograd.grad(objective, tuple(parameters.values()))
+        )
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_hypernetwork_optax_metric_solve_and_flax_modules():
@@ -312,7 +357,8 @@ def test_jax_hypernetwork_optax_metric_solve_and_flax_modules():
 
         for _ in range(12):
             params, state = step(params, state)
-        assert float(loss(params)) < initial
+        if not (float(loss(params)) < initial):
+            pytest.fail("Unexpected result.")
         gradient = jax.grad(loss)(params)["encoder"]
         result = jax.jit(
             lambda p, g: layer.natural_gradient(
@@ -326,17 +372,21 @@ def test_jax_hypernetwork_optax_metric_solve_and_flax_modules():
                 for k in gradient
             )
         )
-        assert residual == pytest.approx(float(result.residual_norm), abs=1e-12)
-        assert bool(result.converged)
+        if residual != pytest.approx(float(result.residual_norm), abs=1e-12):
+            pytest.fail("Unexpected result.")
+        if not (bool(result.converged)):
+            pytest.fail("Unexpected result.")
         module = oq.flax.HyperQuantumAdapter(3, num_qubits=8, rank=2, dtype=jnp.float64)
         variables = module.init(jax.random.key(2), inputs)
         gradients = jax.jit(jax.grad(lambda v: jnp.square(module.apply(v, inputs)).mean()))(
             variables
         )
-        assert all(bool(jnp.isfinite(v).all()) for v in jax.tree_util.tree_leaves(gradients))
+        if not (all(bool(jnp.isfinite(v).all()) for v in jax.tree_util.tree_leaves(gradients))):
+            pytest.fail("Unexpected result.")
         quantum = oq.flax.IQPQuantumLayer(3, dtype=jnp.float64)
         weights = quantum.init(jax.random.key(1), inputs)
-        assert quantum.apply(weights, inputs).shape == inputs.shape
+        if quantum.apply(weights, inputs).shape != inputs.shape:
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ("torch", "jax", "flax"))
@@ -351,9 +401,11 @@ def test_identity_blocks_start_at_encoding_but_entanglers_can_learn(framework):
         inputs = torch.tensor([[0.3, -0.4]], dtype=torch.float64)
         output = layer(inputs)
         weights = layer.weights.detach().numpy()
-        np.testing.assert_allclose(output.detach(), np.cos(inputs.numpy()), atol=1e-13)
+        if not arrays_close(output.detach(), np.cos(inputs.numpy()), atol=1e-13):
+            pytest.fail("Numerical results differ.")
         output.square().sum().backward()
-        assert layer.weights.grad.norm() > 1e-4
+        if not (layer.weights.grad.norm() > 1e-4):
+            pytest.fail("Unexpected result.")
     else:
         jax = oq.jax
         with jax.enable_x64():
@@ -367,19 +419,23 @@ def test_identity_blocks_start_at_encoding_but_entanglers_can_learn(framework):
                 variables = layer.init(jax.random.key(2), inputs)
                 output = jax.jit(layer.apply)(variables, inputs)
                 weights = variables["params"]["weights"]
-            np.testing.assert_allclose(output, np.cos(inputs), atol=1e-13)
+            if not arrays_close(output, np.cos(inputs), atol=1e-13):
+                pytest.fail("Numerical results differ.")
             weights = np.asarray(weights)
     for a, b in recipe.pairs:
-        assert weights[b] == -weights[a]
+        if weights[b] != -weights[a]:
+            pytest.fail("Unexpected result.")
     values = dict(zip(recipe.spec.weight_parameters, weights.tolist(), strict=True))
     values.update({"x_0": 0.3, "x_1": -0.4})
     encoding = oq.Circuit(2).ry(0.3, 0).ry(-0.4, 1)
-    assert oq.prove_equivalence(recipe.spec.circuit.bind(values), encoding).proven
+    if not (oq.prove_equivalence(recipe.spec.circuit.bind(values), encoding).proven):
+        pytest.fail("Unexpected result.")
     entangler = next(op for op in recipe.spec.circuit.operations if op.name == "rzz")
     name = next(iter(entangler.params[0].parameters))
     values[name] += 0.4
     state = oq.statevector(recipe.spec.circuit, values).reshape(2, 2)
-    assert np.linalg.svd(state, compute_uv=False)[1] > 1e-4
+    if not (np.linalg.svd(state, compute_uv=False)[1] > 1e-4):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ("torch", "jax"))
@@ -398,22 +454,26 @@ def test_existing_quantum_layers_automatically_factor_noisy_feedback(framework):
     if framework == "torch":
         torch = oq.torch
         layer = torch.QuantumLayer(circuit, ("x",), ("w",), (observable,), dtype=torch.float64)
-        assert isinstance(layer.execution_plan, oq.ComponentPlan)
+        if not (isinstance(layer.execution_plan, oq.ComponentPlan)):
+            pytest.fail("Unexpected result.")
         inputs = torch.tensor([[0.2], [0.4]], dtype=torch.float64, requires_grad=True)
         output = layer(inputs)
         first = torch.autograd.grad(output.sum(), inputs, create_graph=True)[0]
         second = torch.autograd.grad(first.sum(), inputs)[0]
-        assert torch.isfinite(second).all()
+        if not (torch.isfinite(second).all()):
+            pytest.fail("Unexpected result.")
     else:
         jax = oq.jax
         with jax.enable_x64():
             layer = jax.QuantumLayer(circuit, ("x",), ("w",), (observable,))
-            assert isinstance(layer.execution_plan, oq.ComponentPlan)
+            if not (isinstance(layer.execution_plan, oq.ComponentPlan)):
+                pytest.fail("Unexpected result.")
             weights = layer.init(jax.random.key(3), dtype=jax.numpy.float64)
             inputs = jax.numpy.array([[0.2], [0.4]])
             output = jax.jit(layer)(weights, inputs)
             hessian = jax.jit(jax.hessian(lambda z: layer(weights, z).sum()))(inputs)
-            assert bool(jax.numpy.isfinite(hessian).all()) and output.shape == (2, 1)
+            if not (bool(jax.numpy.isfinite(hessian).all()) and output.shape == (2, 1)):
+                pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ("torch", "jax"))
@@ -432,7 +492,8 @@ def test_connected_local_readout_trains_without_a_dense_state(framework):
     layer = api.QuantumLayer(
         circuit.build(), ("x",), ("w",), (observable,), backend=framework, max_memory_mb=1
     )
-    assert isinstance(layer.execution_plan, oq.PauliPlan)
+    if not (isinstance(layer.execution_plan, oq.PauliPlan)):
+        pytest.fail("Unexpected result.")
     if framework == "torch":
         inputs = native.tensor([[0.2], [-0.4]], requires_grad=True)
         result = layer.functional(native.tensor([0.3]), inputs)
@@ -443,8 +504,10 @@ def test_connected_local_readout_trains_without_a_dense_state(framework):
         weights = native.numpy.asarray([0.3])
         result = native.jit(layer)(weights, inputs)
         derivative = native.jit(native.grad(lambda value: layer(weights, value).sum()))(inputs)
-    np.testing.assert_allclose(result, np.cos([[0.2], [-0.4]]) * np.cos(0.3), atol=1e-6)
-    np.testing.assert_allclose(derivative, -np.sin([[0.2], [-0.4]]) * np.cos(0.3), atol=1e-6)
+    if not arrays_close(result, np.cos([[0.2], [-0.4]]) * np.cos(0.3), atol=1e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(derivative, -np.sin([[0.2], [-0.4]]) * np.cos(0.3), atol=1e-6):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_checkpoint_rejects_changed_graph_even_with_same_parameter_count():
@@ -469,11 +532,15 @@ def test_quantum_adapter_inside_a_real_transformer_block():
     before = adapter.encoder.angles.weight.detach().clone()
     optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
     model(inputs).square().mean().backward()
-    assert torch.isfinite(inputs.grad).all()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in adapter.parameters())
+    if not (torch.isfinite(inputs.grad).all()):
+        pytest.fail("Unexpected result.")
+    if not (all(p.grad is not None and torch.isfinite(p.grad).all() for p in adapter.parameters())):
+        pytest.fail("Unexpected result.")
     optimizer.step()
-    assert not torch.equal(before, adapter.encoder.angles.weight)
-    torch.testing.assert_close(saved, backbone.linear1.weight)
+    if torch.equal(before, adapter.encoder.angles.weight):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(saved, backbone.linear1.weight):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.skipif(
@@ -486,4 +553,5 @@ def test_native_hypernetwork_cuda_when_available():
     layer = torch.HyperQuantumAdapter(32, num_qubits=128, rank=8, device="cuda")
     x = torch.randn(2, 4, 32, device="cuda", requires_grad=True)
     layer(x).square().mean().backward()
-    assert x.grad.device.type == "cuda" and torch.isfinite(x.grad).all()
+    if not (x.grad.device.type == "cuda" and torch.isfinite(x.grad).all()):
+        pytest.fail("Unexpected result.")

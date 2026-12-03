@@ -23,6 +23,7 @@ from openqml import (
     statevector,
 )
 from openqml.parameters import expression
+from tests._comparison import arrays_close, tensors_close
 
 
 @pytest.mark.parametrize("bad", ["norm", "shape", "nan", "overflow", "short", "long", "none"])
@@ -86,17 +87,21 @@ def test_multiple_observables_reuse_each_state_once():
         (PauliString("X"), PauliString("Y"), PauliString("Z")),
         backend=engine,
     )
-    np.testing.assert_allclose(values, [[0, 0, 1], [1, 0, 0]], atol=1e-12)
-    assert engine.calls == 2
+    if not arrays_close(values, [[0, 0, 1], [1, 0, 0]], atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if engine.calls != 2:
+        pytest.fail("Unexpected result.")
 
 
 def test_dense_state_batch_is_chunked_within_working_budget():
     circuits = [Circuit(8).h(0)] * 64
     results = execute_batch(circuits, max_memory_mb=0.5)
-    assert len(results) == 64
+    if len(results) != 64:
+        pytest.fail("Unexpected result.")
     reference = statevector(circuits[0])
     for result in results:
-        np.testing.assert_allclose(result.statevector, reference, atol=1e-12)
+        if not arrays_close(result.statevector, reference, atol=1e-12):
+            pytest.fail("Numerical results differ.")
 
 
 def test_resource_rejection_happens_before_untrusted_provider_allocation():
@@ -105,10 +110,10 @@ def test_resource_rejection_happens_before_untrusted_provider_allocation():
         capabilities = BackendCapabilities()
 
         def run_batch(self, circuits, *, options):
-            raise AssertionError("Resource limits must be checked first")
+            pytest.fail("Resource limits must be checked first")
 
         def run(self, circuit, *, options):
-            raise AssertionError("Resource limits must be checked first")
+            pytest.fail("Resource limits must be checked first")
 
     with pytest.raises(ResourceError):
         expectations_batch(
@@ -157,20 +162,25 @@ def test_explicit_provider_instance_is_not_replaced_by_its_builtin_name():
         def run(self, circuit, *, options):
             return np.array([0.0, 1.0])
 
-    assert expectations_batch(Circuit(1), (PauliString("Z"),), backend=NamedNumpy())[0, 0] == -1
+    if expectations_batch(Circuit(1), (PauliString("Z"),), backend=NamedNumpy())[0, 0] != -1:
+        pytest.fail("Unexpected result.")
 
 
 def test_constant_graph_power_derivative_matches_finite_difference_and_shift():
     exponent = Expression(op="add", args=(expression(1), expression(1)))
     power = Expression(op="pow", args=(expression(Parameter("x")), exponent))
-    assert power.evaluate({"x": 3}) == pytest.approx(9)
-    assert power.derivative("x").evaluate({"x": 3}) == pytest.approx(6)
+    if power.evaluate({"x": 3}) != pytest.approx(9):
+        pytest.fail("Unexpected result.")
+    if power.derivative("x").evaluate({"x": 3}) != pytest.approx(6):
+        pytest.fail("Unexpected result.")
     c = Circuit(1).ry(power, 0)
     derivative = parameter_shift(c, PauliString("Z"), {"x": 3})["x"]
-    assert derivative == pytest.approx(-6 * np.sin(9), abs=1e-12)
+    if derivative != pytest.approx(-6 * np.sin(9), abs=1e-12):
+        pytest.fail("Unexpected result.")
     h = 1e-6
     finite = (power.evaluate({"x": 3 + h}) - power.evaluate({"x": 3 - h})) / (2 * h)
-    assert derivative / (-np.sin(9)) == pytest.approx(finite, abs=1e-8)
+    if derivative / (-np.sin(9)) != pytest.approx(finite, abs=1e-8):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("selected", [None, ("x",), "generator"])
@@ -180,7 +190,8 @@ def test_shift_dictionary_accepts_none_and_one_shot_parameter_iterables(selected
     value = parameter_shift(
         Circuit(1).ry(Parameter("x"), 0), PauliString("Z"), {"x": 0.37}, parameters=selected
     )
-    assert value == pytest.approx({"x": -np.sin(0.37)}, abs=1e-12)
+    if value != pytest.approx({"x": -np.sin(0.37)}, abs=1e-12):
+        pytest.fail("Unexpected result.")
 
 
 def test_affine_overflow_is_rejected_before_trigonometric_execution():
@@ -199,10 +210,13 @@ def test_empty_quantum_layer_keeps_dtype_shape_and_zero_gradients(dtype_name):
     layer = QuantumLayer.hardware_efficient(2, 1, dtype=torch.float64)
     x = torch.empty(2, 0, 2, dtype=dtype, requires_grad=True)
     out = layer(x)
-    assert out.shape == (2, 0, 2) and out.dtype == dtype
+    if not (out.shape == (2, 0, 2) and out.dtype == dtype):
+        pytest.fail("Unexpected result.")
     out.sum().backward()
-    assert x.grad is not None and x.grad.dtype == dtype
-    torch.testing.assert_close(layer.weights.grad, torch.zeros_like(layer.weights))
+    if not (x.grad is not None and x.grad.dtype == dtype):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(layer.weights.grad, torch.zeros_like(layer.weights)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_empty_quantum_image_batch_keeps_all_parameter_gradients():
@@ -212,11 +226,14 @@ def test_empty_quantum_image_batch_keeps_all_parameter_gradients():
     layer = QuantumConv2d(1, 2, num_qubits=2, dtype=torch.float64)
     x = torch.empty(0, 1, 4, 4, dtype=torch.float64, requires_grad=True)
     out = layer(x)
-    assert out.shape == (0, 2, 2, 2)
+    if out.shape != (0, 2, 2, 2):
+        pytest.fail("Unexpected result.")
     out.sum().backward()
     for p in layer.parameters():
-        assert p.grad is not None
-        torch.testing.assert_close(p.grad, torch.zeros_like(p))
+        if p.grad is None:
+            pytest.fail("Unexpected result.")
+        if not tensors_close(p.grad, torch.zeros_like(p)):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("parser", ["builtin", "auto", "qiskit"])
@@ -235,7 +252,7 @@ def test_qasm_operation_limit_cannot_be_bypassed_by_frontend_switch(parser):
 
 def test_sdk_limits_apply_before_import_and_header_ignores_comments(monkeypatch):
     def forbidden(*args):
-        raise AssertionError("Oversized source must be rejected before importing a parser")
+        pytest.fail("Oversized source must be rejected before importing a parser")
 
     monkeypatch.setattr("openqml.adapters._common.dependency", forbidden)
     with pytest.raises(ConversionError, match="REGISTER_LIMIT"):
@@ -245,7 +262,7 @@ def test_sdk_limits_apply_before_import_and_header_ignores_comments(monkeypatch)
 
     class TooLarge(str):
         def encode(self, *args, **kwargs):
-            raise AssertionError("Oversized text must be rejected before creating an encoded copy")
+            pytest.fail("Oversized text must be rejected before creating an encoded copy")
 
     with pytest.raises(ConversionError, match="SOURCE_LIMIT"):
         QuantumProgram.from_qasm(TooLarge("OPENQASM 3.0; qubit q;"), max_source_bytes=5)
@@ -269,8 +286,10 @@ def test_auto_frontend_preserves_runtime_while_loop():
         "x q; c = measure q; while(c) { x q; c = measure q; }"
     )
     result = convert(source, source="openqasm3", target="ir")
-    assert result.circuit.operations[-1].name == "while_loop"
-    assert sample(result.circuit, shots=17) == {"0": 17}
+    if result.circuit.operations[-1].name != "while_loop":
+        pytest.fail("Unexpected result.")
+    if sample(result.circuit, shots=17) != {"0": 17}:
+        pytest.fail("Unexpected result.")
 
 
 def test_explicit_include_path_and_comments_work_through_auto_frontend(tmp_path):
@@ -283,8 +302,10 @@ def test_explicit_include_path_and_comments_work_through_auto_frontend(tmp_path)
     result = convert(
         source, source="openqasm2", target="ir", source_options={"include_paths": (str(tmp_path),)}
     )
-    np.testing.assert_allclose(statevector(result.circuit), [0, 1], atol=1e-12)
-    assert any(d.code == "SDK_FRONTEND" for d in result.diagnostics)
+    if not arrays_close(statevector(result.circuit), [0, 1], atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not (any(d.code == "SDK_FRONTEND" for d in result.diagnostics)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="INCLUDE_PATH"):
         QuantumProgram.from_qasm(source)
 
@@ -314,7 +335,7 @@ def test_qiskit_matrix_fallback_checks_budget_before_operator_allocation(monkeyp
     native.append(Gate("unknown_big_unitary", 11, []), range(11))
 
     def forbidden(*args):
-        raise AssertionError("Matrix allocator must not be called above budget")
+        pytest.fail("Matrix allocator must not be called above budget")
 
     monkeypatch.setattr("qiskit.quantum_info.Operator", forbidden)
     with pytest.raises(ConversionError, match="MATRIX_RESOURCE_LIMIT"):
@@ -330,7 +351,7 @@ def test_cirq_matrix_budget_precedes_unitary_protocol():
             return 11
 
         def _unitary_(self):
-            raise AssertionError("Matrix protocol must not be called above budget")
+            pytest.fail("Matrix protocol must not be called above budget")
 
     native = cirq.Circuit(Bomb().on(*cirq.LineQubit.range(11)))
     with pytest.raises(ConversionError, match="MATRIX_RESOURCE_LIMIT"):
@@ -351,7 +372,8 @@ def test_pennylane_template_budget_and_depth_are_enforced():
     matrix = qml.tape.QuantumScript([qml.QubitUnitary(np.eye(4), wires=[0, 1])], [])
     with pytest.raises(ConversionError, match="MATRIX_RESOURCE_LIMIT"):
         from_pennylane(matrix, max_matrix_qubits=1)
-    assert len(from_pennylane(matrix, max_matrix_qubits=2).operations) == 1
+    if len(from_pennylane(matrix, max_matrix_qubits=2).operations) != 1:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("version", [2, 3])
@@ -370,7 +392,8 @@ def test_bounded_nested_custom_includes_compile_in_both_qasm_versions(tmp_path, 
         target="ir",
         source_options={"include_paths": (tmp_path,)},
     )
-    np.testing.assert_allclose(statevector(result.circuit), [0, 1], atol=1e-12)
+    if not arrays_close(statevector(result.circuit), [0, 1], atol=1e-12):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(ConversionError, match="INCLUDE_DEPTH_LIMIT"):
         QuantumProgram.from_qasm(source, include_paths=(tmp_path,), max_include_depth=1)
 

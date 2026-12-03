@@ -21,6 +21,7 @@ from openqml import (
     statevector,
     unregister_adapter,
 )
+from tests._comparison import arrays_close
 
 
 @pytest.fixture
@@ -50,15 +51,23 @@ def test_full_unitary_input_basis_round_trip(target):
     plan = plan_conversion(c, target=target)
     before = plan.to_json()
     check = plan.verify(basis_chunk_size=3)
-    assert check.matched and check.checked_inputs == 8
-    assert check.checked_entries == 64 and check.mismatched_entries == 0
-    assert check.semantics == "unitary_including_global_phase"
-    assert check.max_absolute_error < 2e-12
-    assert plan.to_json() == before
+    if not (check.matched and check.checked_inputs == 8):
+        pytest.fail("Unexpected result.")
+    if not (check.checked_entries == 64 and check.mismatched_entries == 0):
+        pytest.fail("Unexpected result.")
+    if check.semantics != "unitary_including_global_phase":
+        pytest.fail("Unexpected result.")
+    if not (check.max_absolute_error < 2e-12):
+        pytest.fail("Unexpected result.")
+    if plan.to_json() != before:
+        pytest.fail("Unexpected result.")
     data = json.loads(check.to_json())
-    assert data["scope"] == "adapter_roundtrip_at_bindings"
-    assert data["classical_input"] == "all_zero"
-    assert data["quantum_inputs"] == "complete_basis"
+    if data["scope"] != "adapter_roundtrip_at_bindings":
+        pytest.fail("Unexpected result.")
+    if data["classical_input"] != "all_zero":
+        pytest.fail("Unexpected result.")
+    if data["quantum_inputs"] != "complete_basis":
+        pytest.fail("Unexpected result.")
     with pytest.raises(FrozenInstanceError):
         check.matched = False
 
@@ -72,9 +81,12 @@ def test_binding_verification_does_not_mutate_or_retain_the_symbolic_plan(target
     original = plan.to_json()
     for value in (-0.3, 0.7):
         check = plan.verify({"theta": value, "phase": -0.2})
-        assert check.matched and check.checked_inputs == 4
-        assert "theta" not in check.to_json() and "phase" not in check.to_dict()
-    assert original == plan.to_json()
+        if not (check.matched and check.checked_inputs == 4):
+            pytest.fail("Unexpected result.")
+        if not ("theta" not in check.to_json() and "phase" not in check.to_dict()):
+            pytest.fail("Unexpected result.")
+    if original != plan.to_json():
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError, match="Bind all parameters"):
         plan.verify()
 
@@ -96,10 +108,14 @@ def test_channel_maps_cover_off_diagonal_matrix_units_and_reversed_operands(targ
         .reset(1)
     )
     check = plan_conversion(c, target=target).verify(basis_chunk_size=7)
-    assert check.matched and check.checked_inputs == 64
-    assert check.checked_entries == 4096
-    assert check.semantics == "quantum_instrument" and check.num_clbits == 0
-    assert check.max_absolute_error < 3e-12
+    if not (check.matched and check.checked_inputs == 64):
+        pytest.fail("Unexpected result.")
+    if check.checked_entries != 4096:
+        pytest.fail("Unexpected result.")
+    if not (check.semantics == "quantum_instrument" and check.num_clbits == 0):
+        pytest.fail("Unexpected result.")
+    if not (check.max_absolute_error < 3e-12):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["ir", "json", "openqasm3", "qiskit", "cirq"])
@@ -115,9 +131,12 @@ def test_measurements_and_feedback_preserve_maps_for_each_final_record(target):
         .reset(0)
     )
     check = plan_conversion(c, target=target).verify(basis_chunk_size=3)
-    assert check.matched and check.checked_inputs == 16
-    assert check.checked_entries == 2 * 256
-    assert check.num_clbits == 1 and check.max_absolute_error < 3e-12
+    if not (check.matched and check.checked_inputs == 16):
+        pytest.fail("Unexpected result.")
+    if check.checked_entries != 2 * 256:
+        pytest.fail("Unexpected result.")
+    if not (check.num_clbits == 1 and check.max_absolute_error < 3e-12):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["json", "openqasm3", "qiskit"])
@@ -131,17 +150,23 @@ def test_nested_feedback_overwrites_and_initially_zero_storage_are_checked(targe
     )
     c = Circuit(2).if_else(ClassicalCondition((1,), 0), body, Circuit(2).y(0)).measure(0, 1)
     check = plan_conversion(c, target=target).verify()
-    assert check.matched and check.checked_entries == 4 * 256
+    if not (check.matched and check.checked_entries == 4 * 256):
+        pytest.fail("Unexpected result.")
 
 
 def test_unitary_comparison_detects_errors_invisible_from_zero_input(fault_adapter):
     c, wrong = Circuit(1).z(0), Circuit(1)
-    np.testing.assert_allclose(statevector(c), statevector(wrong))
+    if not arrays_close(statevector(c), statevector(wrong)):
+        pytest.fail("Numerical results differ.")
     check = plan_conversion(c, target=fault_adapter(lambda c: wrong)).verify()
-    assert not check.matched and check.mismatched_entries == 1
-    assert check.max_absolute_error == 2
-    assert (check.worst_input, check.worst_output, check.worst_record) == (1, 1, ())
-    assert check.diagnostics[0].code == "CONVERSION_ROUNDTRIP_MISMATCH"
+    if not (not check.matched and check.mismatched_entries == 1):
+        pytest.fail("Unexpected result.")
+    if check.max_absolute_error != 2:
+        pytest.fail("Unexpected result.")
+    if (check.worst_input, check.worst_output, check.worst_record) != (1, 1, ()):
+        pytest.fail("Unexpected result.")
+    if check.diagnostics[0].code != "CONVERSION_ROUNDTRIP_MISMATCH":
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="CONVERSION_ROUNDTRIP_MISMATCH"):
         check.raise_for_errors()
 
@@ -149,32 +174,42 @@ def test_unitary_comparison_detects_errors_invisible_from_zero_input(fault_adapt
 def test_global_phase_loss_is_reported_without_phase_alignment(fault_adapter):
     c = Circuit(1).h(0).with_global_phase(0.3)
     check = plan_conversion(c, target=fault_adapter(lambda c: Circuit(1).h(0))).verify()
-    assert not check.matched and check.mismatched_entries == 4
-    assert check.semantics == "unitary_including_global_phase"
+    if not (not check.matched and check.mismatched_entries == 4):
+        pytest.fail("Unexpected result.")
+    if check.semantics != "unitary_including_global_phase":
+        pytest.fail("Unexpected result.")
 
 
 def test_channel_comparison_detects_coherences_invisible_from_diagonal_inputs(fault_adapter):
     c, wrong = Circuit(1).phase_damping(0.2, 0), Circuit(1)
-    np.testing.assert_allclose(density_matrix(c), density_matrix(wrong))
+    if not arrays_close(density_matrix(c), density_matrix(wrong)):
+        pytest.fail("Numerical results differ.")
     check = plan_conversion(c, target=fault_adapter(lambda c: wrong)).verify()
-    assert not check.matched and check.mismatched_entries == 2
-    assert check.worst_input in (1, 2) and check.worst_record == ()
-    assert check.max_absolute_error == pytest.approx(1 - np.sqrt(0.8))
+    if not (not check.matched and check.mismatched_entries == 2):
+        pytest.fail("Unexpected result.")
+    if not (check.worst_input in (1, 2) and check.worst_record == ()):
+        pytest.fail("Unexpected result.")
+    if check.max_absolute_error != pytest.approx(1 - np.sqrt(0.8)):
+        pytest.fail("Unexpected result.")
 
 
 def test_instrument_comparison_detects_record_loss_hidden_by_reset(fault_adapter):
     c = Circuit(1).measure(0, 0).reset(0)
     wrong = Circuit(1).x(0).measure(0, 0).reset(0)
-    np.testing.assert_allclose(density_matrix(c), density_matrix(wrong))
+    if not arrays_close(density_matrix(c), density_matrix(wrong)):
+        pytest.fail("Numerical results differ.")
     check = plan_conversion(c, target=fault_adapter(lambda c: wrong)).verify()
-    assert not check.matched and check.mismatched_entries == 4
-    assert check.worst_record in ((), (0,)) and check.max_absolute_error == 1
+    if not (not check.matched and check.mismatched_entries == 4):
+        pytest.fail("Unexpected result.")
+    if not (check.worst_record in ((), (0,)) and check.max_absolute_error == 1):
+        pytest.fail("Unexpected result.")
 
 
 def test_instrument_semantics_ignore_unobservable_global_phase(fault_adapter):
     c = Circuit(1).phase_damping(0.3, 0).with_global_phase(0.4)
     wrong = Circuit(1).phase_damping(0.3, 0)
-    assert plan_conversion(c, target=fault_adapter(lambda c: wrong)).verify().matched
+    if not (plan_conversion(c, target=fault_adapter(lambda c: wrong)).verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 def test_linear_basis_engine_matches_analytic_measure_and_correct_instrument():
@@ -189,7 +224,8 @@ def test_linear_basis_engine_matches_analytic_measure_and_correct_instrument():
         expected = np.stack(
             [(matrix @ e.reshape(2, 2) @ matrix.conj().T).reshape(4) for e in basis]
         )
-        np.testing.assert_allclose(result[key], expected, atol=2e-15)
+        if not arrays_close(result[key], expected, atol=2e-15):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -262,8 +298,10 @@ def test_memory_budget_adapts_basis_chunk_size_without_skipping_entries(monkeypa
     monkeypatch.setattr(verifier, "_evolve_basis", track)
     c = Circuit(1).measure(0, 0).reset(0)
     check = plan_conversion(c, target="json").verify(max_memory_mb=0.003)
-    assert check.matched and check.checked_inputs == 4 and check.checked_entries == 32
-    assert sizes == [1] * 8
+    if not (check.matched and check.checked_inputs == 4 and check.checked_entries == 32):
+        pytest.fail("Unexpected result.")
+    if sizes != [1] * 8:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("wrong", [Circuit(2), Circuit(1).measure(0, 0)])
@@ -286,8 +324,12 @@ def test_reimport_options_are_forwarded_to_custom_adapters(fault_adapter):
         return value
 
     target = fault_adapter(lambda c: c, importer)
-    assert plan_conversion(Circuit(1), target=target).verify(source_options={"custom": 7}).matched
-    assert received == [{"custom": 7}]
+    if not (
+        plan_conversion(Circuit(1), target=target).verify(source_options={"custom": 7}).matched
+    ):
+        pytest.fail("Unexpected result.")
+    if received != [{"custom": 7}]:
+        pytest.fail("Unexpected result.")
 
 
 def test_record_search_is_bounded_by_work_before_expanding_assignments(monkeypatch):
@@ -302,7 +344,8 @@ def test_record_search_is_bounded_by_work_before_expanding_assignments(monkeypat
 
 def test_large_finite_memory_budget_is_accepted_without_float_overflow():
     check = plan_conversion(Circuit(1).h(0), target="json").verify(max_memory_mb=1e308)
-    assert check.matched and check.checked_entries == 4
+    if not (check.matched and check.checked_entries == 4):
+        pytest.fail("Unexpected result.")
     check.raise_for_errors()
 
 

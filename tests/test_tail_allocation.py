@@ -3,6 +3,7 @@ import pytest
 
 from openqml import ResourceError, ValidationError
 from openqml.finance import TailAllocationPlan
+from tests._comparison import arrays_close, tensors_close
 
 PATHS = np.array(
     [
@@ -59,24 +60,34 @@ def test_path_tail_matches_independent_constrained_optimizer():
         constraints={"type": "eq", "fun": lambda x: x[:-1].reshape(2, 2).sum(-1) - budgets},
         options={"ftol": 1e-13, "maxiter": 1000},
     )
-    assert optimum.success
-    np.testing.assert_allclose(result.weights, optimum.x[:-1].reshape(2, 2), atol=2e-6)
-    np.testing.assert_allclose(result.objective, optimum.fun, atol=1e-11)
-    np.testing.assert_allclose(result.weights.sum(-1), budgets, atol=2e-15)
-    assert result.residual < 2e-9 and result.converged
-    assert result.cvar <= result.robust_cvar <= result.smooth_risk
-    assert result.smooth_risk - result.robust_cvar <= (
-        plan.smoothing * np.log(2) / (1 - plan.confidence) + 1e-10
-    )
+    if not (optimum.success):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result.weights, optimum.x[:-1].reshape(2, 2), atol=2e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.objective, optimum.fun, atol=1e-11):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.weights.sum(-1), budgets, atol=2e-15):
+        pytest.fail("Numerical results differ.")
+    if not (result.residual < 2e-9 and result.converged):
+        pytest.fail("Unexpected result.")
+    if not (result.cvar <= result.robust_cvar <= result.smooth_risk):
+        pytest.fail("Unexpected result.")
+    if not (
+        result.smooth_risk - result.robust_cvar
+        <= (plan.smoothing * np.log(2) / (1 - plan.confidence) + 1e-10)
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_joint_temporal_dependence_changes_allocation():
     plan = _plan()
     shuffled = PATHS.copy()
     shuffled[:, 1] = shuffled[[2, 0, 3, 1], 1]
-    np.testing.assert_allclose(PATHS.mean(0), shuffled.mean(0))
+    if not arrays_close(PATHS.mean(0), shuffled.mean(0)):
+        pytest.fail("Numerical results differ.")
     original, changed = plan.solve(PATHS), plan.solve(shuffled)
-    assert np.linalg.norm(original.weights - changed.weights) > 0.01
+    if not (np.linalg.norm(original.weights - changed.weights) > 0.01):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -102,8 +113,10 @@ def test_path_tail_batched_and_zero_probability_atoms(backend):
         separate = plan.solve(
             returns[i], probabilities=p[i], budget=budgets[i], radius=(0, 0.002)[i]
         )
-        np.testing.assert_allclose(batched.weights[i], separate.weights, atol=3e-5)
-    np.testing.assert_allclose(np.asarray(batched.weights).sum(-1), budgets, atol=2e-7)
+        if not arrays_close(batched.weights[i], separate.weights, atol=3e-5):
+            pytest.fail("Numerical results differ.")
+    if not arrays_close(np.asarray(batched.weights).sum(-1), budgets, atol=2e-7):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_path_tail_implicit_derivatives_and_jvp():
@@ -133,8 +146,10 @@ def test_torch_path_tail_implicit_derivatives_and_jvp():
             smoothing=smoothing,
         ).weights
 
-    assert torch.autograd.gradcheck(decision, values, fast_mode=True, atol=2e-5, rtol=2e-4)
-    assert torch.autograd.gradgradcheck(decision, values, fast_mode=True, atol=2e-4, rtol=3e-3)
+    if not (torch.autograd.gradcheck(decision, values, fast_mode=True, atol=2e-5, rtol=2e-4)):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(decision, values, fast_mode=True, atol=2e-4, rtol=3e-3)):
+        pytest.fail("Unexpected result.")
     direction = tuple(torch.ones_like(x) * 0.001 for x in values)
     _, tangent = torch.func.jvp(decision, values, direction)
     delta = 1e-3
@@ -142,7 +157,8 @@ def test_torch_path_tail_implicit_derivatives_and_jvp():
         decision(*(x + delta * d for x, d in zip(values, direction, strict=True)))
         - decision(*(x - delta * d for x, d in zip(values, direction, strict=True)))
     ) / (2 * delta)
-    torch.testing.assert_close(tangent, finite, atol=2e-7, rtol=2e-4)
+    if not tensors_close(tangent, finite, atol=2e-7, rtol=2e-4):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_tail_forward_and_backward_share_a_full_graph():
@@ -157,10 +173,12 @@ def test_torch_tail_forward_and_backward_share_a_full_graph():
 
     eager = decide(paths)
     compiled = torch.compile(decide, backend="aot_eager", fullgraph=True)(paths)
-    torch.testing.assert_close(compiled, eager)
+    if not tensors_close(compiled, eager):
+        pytest.fail("Numerical results differ.")
     expected = torch.autograd.grad(eager.square().sum(), paths)[0]
     actual = torch.autograd.grad(compiled.square().sum(), paths)[0]
-    torch.testing.assert_close(actual, expected)
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
 
 
 def test_jax_path_tail_jit_gradient_and_hessian():
@@ -175,7 +193,8 @@ def test_jax_path_tail_jit_gradient_and_hessian():
 
     gradient = jax.jit(jax.grad(loss))(probability)
     hessian = jax.jit(jax.hessian(loss))(probability)
-    assert np.all(np.isfinite(gradient)) and np.all(np.isfinite(hessian))
+    if not (np.all(np.isfinite(gradient)) and np.all(np.isfinite(hessian))):
+        pytest.fail("Unexpected result.")
     delta = 1e-3
     expected = np.array(
         [
@@ -183,8 +202,10 @@ def test_jax_path_tail_jit_gradient_and_hessian():
             for i in range(4)
         ]
     )
-    np.testing.assert_allclose(gradient, expected, atol=2e-4, rtol=3e-3)
-    np.testing.assert_allclose(hessian, np.asarray(hessian).T, atol=1e-4)
+    if not arrays_close(gradient, expected, atol=2e-4, rtol=3e-3):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(hessian, np.asarray(hessian).T, atol=1e-4):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_tail_derivatives_at_zero_logistic_argument():
@@ -195,8 +216,10 @@ def test_torch_tail_derivatives_at_zero_logistic_argument():
     def decision(value):
         return plan.solve(value).weights
 
-    assert torch.autograd.gradcheck(decision, (returns,), fast_mode=True, atol=1e-6)
-    assert torch.autograd.gradgradcheck(decision, (returns,), fast_mode=True, atol=2e-5)
+    if not (torch.autograd.gradcheck(decision, (returns,), fast_mode=True, atol=1e-6)):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(decision, (returns,), fast_mode=True, atol=2e-5)):
+        pytest.fail("Unexpected result.")
 
 
 def test_born_path_tail_decision_gradient():
@@ -207,7 +230,8 @@ def test_born_path_tail_decision_gradient():
     logits = torch.tensor([0.1, -0.3, 0.2, 0.6], dtype=torch.float64, requires_grad=True)
     decision = scenarios.tail_decision(torch.softmax(logits, -1), allocation=_plan())
     gradient = torch.autograd.grad(decision.weights.square().sum(), logits)[0]
-    assert torch.isfinite(gradient).all() and gradient.norm() > 0
+    if not (torch.isfinite(gradient).all() and gradient.norm() > 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_path_tail_domains_and_admission():
@@ -226,4 +250,5 @@ def test_path_tail_domains_and_admission():
         TailAllocationPlan(max_memory_mb=0.001).solve(PATHS)
     with pytest.raises(ResourceError):
         TailAllocationPlan(max_work=10).solve(PATHS)
-    assert plan.resource_profile(4, 2, 2)["solver"].endswith("no_dense_KKT")
+    if not (plan.resource_profile(4, 2, 2)["solver"].endswith("no_dense_KKT")):
+        pytest.fail("Unexpected result.")

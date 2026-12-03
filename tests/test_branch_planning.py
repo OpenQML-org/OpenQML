@@ -21,6 +21,7 @@ from openqml import (
 )
 from openqml.density import _simulate, channel_kraus
 from openqml.ir import CHANNEL_GATES, UNITARY_GATES
+from tests._comparison import arrays_close
 
 
 def history_circuit(length, *, reuse=False):
@@ -97,13 +98,18 @@ def reference_instruments(circuit):
 def test_hundreds_of_feedback_records_keep_two_live_branches():
     c = history_circuit(128)
     plan = plan_density(c, max_branches=2)
-    assert (plan.peak_branches, plan.output_branches, plan.max_live_bits) == (2, 1, 1)
-    assert plan.recorded_measurements == 128 and plan.unrecorded_measurements == 0
-    assert plan.estimated_memory_mb() == pytest.approx(2**-9)
-    np.testing.assert_allclose(
+    if (plan.peak_branches, plan.output_branches, plan.max_live_bits) != (2, 1, 1):
+        pytest.fail("Unexpected result.")
+    if not (plan.recorded_measurements == 128 and plan.unrecorded_measurements == 0):
+        pytest.fail("Unexpected result.")
+    if plan.estimated_memory_mb() != pytest.approx(2**-9):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         density_matrix(c, max_branches=2, max_memory_mb=0.01), np.diag([0.5, 0.5, 0, 0]), atol=1e-13
-    )
-    assert asdict(plan)["retains_classical"] is False
+    ):
+        pytest.fail("Numerical results differ.")
+    if asdict(plan)["retains_classical"] is not False:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ResourceError, match="branch"):
         plan_density(c, retain_classical=True)
 
@@ -113,19 +119,25 @@ def test_unread_measurements_become_dephasing_without_any_record_branches():
     for i in range(96):
         c = c.h(0).measure(0, i)
     plan = plan_density(c, max_branches=1)
-    assert plan.peak_branches == plan.output_branches == 1
-    assert plan.unrecorded_measurements == 96 and plan.recorded_measurements == 0
-    np.testing.assert_allclose(density_matrix(c, max_branches=1), np.eye(2) / 2, atol=1e-13)
+    if not (plan.peak_branches == plan.output_branches == 1):
+        pytest.fail("Unexpected result.")
+    if not (plan.unrecorded_measurements == 96 and plan.recorded_measurements == 0):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(density_matrix(c, max_branches=1), np.eye(2) / 2, atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_full_counts_preserve_last_write_while_dropping_overwritten_history():
     c = history_circuit(80, reuse=True).measure(1, 1)
     plan = plan_density(c, retain_classical=True, max_branches=4)
-    assert plan.peak_branches <= 4 and plan.output_branches == 4
+    if not (plan.peak_branches <= 4 and plan.output_branches == 4):
+        pytest.fail("Unexpected result.")
     counts = sample(c, 10_000, seed=9)
-    assert set(counts) == {"00", "01", "10", "11"}
+    if set(counts) != {"00", "01", "10", "11"}:
+        pytest.fail("Unexpected result.")
     for count in counts.values():
-        assert count / 10_000 == pytest.approx(0.25, abs=0.025)
+        if count / 10_000 != pytest.approx(0.25, abs=0.025):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -153,10 +165,12 @@ def test_random_nested_feedback_matches_full_instrument_reference(seed):
     # Zero-probability branches may be structurally present in either reference.
     zero = np.zeros((8, 8), complex)
     for key in set(expected) | set(actual):
-        np.testing.assert_allclose(
+        if not arrays_close(
             actual.get(key, zero).reshape(8, 8), expected.get(key, zero), atol=2e-13
-        )
-    np.testing.assert_allclose(density_matrix(c), sum(expected.values()), atol=2e-13)
+        ):
+            pytest.fail("Numerical results differ.")
+    if not arrays_close(density_matrix(c), sum(expected.values()), atol=2e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_condition_bits_are_captured_once_even_when_child_discards_them():
@@ -177,11 +191,11 @@ def test_condition_bits_are_captured_once_even_when_child_discards_them():
             Circuit(2).x(0),
         )
     )
-    np.testing.assert_allclose(
-        density_matrix(c), sum(reference_instruments(c).values()), atol=1e-14
-    )
+    if not arrays_close(density_matrix(c), sum(reference_instruments(c).values()), atol=1e-14):
+        pytest.fail("Numerical results differ.")
     plan = plan_density(c)
-    assert plan.output_branches == 1
+    if plan.output_branches != 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_batch_planning_does_not_reintroduce_historical_branch_cap():
@@ -189,17 +203,22 @@ def test_batch_planning_does_not_reintroduce_historical_branch_cap():
     c = history_circuit(16).ry(x, 1)
     rows = [{"x": 0.1 * i} for i in range(8)]
     output = expectations_batch(c, [PauliString("ZI"), PauliString("IZ")], rows, max_memory_mb=0.02)
-    np.testing.assert_allclose(output, [[1, 0]] * 8, atol=1e-13)
+    if not arrays_close(output, [[1, 0]] * 8, atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_sparse_register_plans_and_huge_quantum_estimates_do_not_allocate():
     c = Circuit(1).h(0).measure(0, 999_999_999)
     plan = plan_density(c)
-    assert plan.peak_branches == 1 and plan.max_live_bits == 0
+    if not (plan.peak_branches == 1 and plan.max_live_bits == 0):
+        pytest.fail("Unexpected result.")
     plan = plan_density(c, retain_classical=True)
-    assert plan.peak_branches == 2 and plan.max_live_bits == 1
-    assert np.isinf(plan_density(Circuit(1_000_000_000)).estimated_memory_mb())
-    assert plan_density(Circuit(1)).estimated_memory_mb(batch_size=0) > 0
+    if not (plan.peak_branches == 2 and plan.max_live_bits == 1):
+        pytest.fail("Unexpected result.")
+    if not (np.isinf(plan_density(Circuit(1_000_000_000)).estimated_memory_mb())):
+        pytest.fail("Unexpected result.")
+    if not (plan_density(Circuit(1)).estimated_memory_mb(batch_size=0) > 0):
+        pytest.fail("Unexpected result.")
     for kwargs in ({"retain_classical": 1}, {"max_branches": 0}):
         with pytest.raises(ValidationError):
             plan_density(Circuit(1), **kwargs)
@@ -211,7 +230,7 @@ def test_count_branch_limits_remain_checked_before_state_allocation(monkeypatch)
     c = history_circuit(12)
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("state allocated before planning")
+        pytest.fail("state allocated before planning")
 
     monkeypatch.setattr(np, "zeros", forbidden)
     with pytest.raises(ResourceError, match="branch"):
@@ -234,8 +253,10 @@ def test_zero_weight_branches_keep_noise_probability_derivatives_torch():
     p = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
     value = expectation(c, PauliString("IZ"), {"p": p}, backend="torch")
     (derivative,) = torch.autograd.grad(value, (p,))
-    assert derivative.item() == pytest.approx(-2.0)
-    assert parameter_shift(c, PauliString("IZ"), {"p": 0})["p"] == pytest.approx(-2.0)
+    if derivative.item() != pytest.approx(-2.0):
+        pytest.fail("Unexpected result.")
+    if parameter_shift(c, PauliString("IZ"), {"p": 0})["p"] != pytest.approx(-2.0):
+        pytest.fail("Unexpected result.")
 
 
 def test_zero_weight_measurement_branches_keep_second_derivative_jax():
@@ -256,7 +277,8 @@ def test_zero_weight_measurement_branches_keep_second_derivative_jax():
     def function(x):
         return expectation(c, PauliString("IZ"), {"x": x}, backend="jax")
 
-    assert jax.jit(jax.grad(jax.grad(function)))(jnp.array(0.0)).item() == pytest.approx(-1.0)
+    if jax.jit(jax.grad(jax.grad(function)))(jnp.array(0.0)).item() != pytest.approx(-1.0):
+        pytest.fail("Unexpected result.")
 
 
 def deferred_condition():
@@ -297,7 +319,8 @@ def test_branch_axis_vectorization_broadcasts_independently_of_input_axes(backen
     actual = expectations(
         c, [PauliString("ZI"), PauliString("IZ")], {"x": x, "p": p}, backend=backend
     )
-    assert calls.count("rxx") == 1 and calls.count("h") == 5
+    if not (calls.count("rxx") == 1 and calls.count("h") == 5):
+        pytest.fail("Unexpected result.")
     xnp = np.array([[0.3], [0.7]])
     pnp = np.array([[0.1, 0.3, 0.5]])
     expected = np.stack(
@@ -305,16 +328,19 @@ def test_branch_axis_vectorization_broadcasts_independently_of_input_axes(backen
     )
     if backend == "torch":
         gx, gp = torch.autograd.grad(actual.sum(), (x, p))
-        np.testing.assert_allclose(
+        if not arrays_close(
             gx, (-np.sin(xnp) * (1 + 30 / 32 * (1 - pnp))).sum(axis=1, keepdims=True), atol=1e-13
-        )
-        np.testing.assert_allclose(
+        ):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(
             gp,
             np.broadcast_to((30 / 32 * (1 - np.cos(xnp))).sum(axis=0, keepdims=True), (1, 3)),
             atol=1e-13,
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         actual = actual.detach().numpy()
-    np.testing.assert_allclose(actual, expected, atol=3e-6 if backend == "jax" else 1e-13)
+    if not arrays_close(actual, expected, atol=3e-6 if backend == "jax" else 1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
@@ -326,13 +352,16 @@ def test_public_readout_branch_limits_are_honored(backend):
     c = deferred_condition()
     with pytest.raises(ResourceError, match="branch"):
         expectation(c, PauliString("ZI"), {"x": 0.3, "p": 0.2}, backend=backend, max_branches=16)
-    assert np.isfinite(
-        float(
-            expectation(
-                c, PauliString("ZI"), {"x": 0.3, "p": 0.2}, backend=backend, max_branches=32
+    if not (
+        np.isfinite(
+            float(
+                expectation(
+                    c, PauliString("ZI"), {"x": 0.3, "p": 0.2}, backend=backend, max_branches=32
+                )
             )
         )
-    )
+    ):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ResourceError):
         expectations_batch(
             c, [PauliString("ZI")], [{"x": 0.3, "p": 0.2}], backend=backend, max_branches=16
@@ -362,7 +391,7 @@ def test_full_history_limit_precedes_liveness_snapshot_construction(monkeypatch)
     c = history_circuit(512)
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("liveness snapshots allocated before full-record budget guard")
+        pytest.fail("liveness snapshots allocated before full-record budget guard")
 
     monkeypatch.setattr(planning, "_build_records", forbidden)
     with pytest.raises(ResourceError, match="record"):
@@ -383,7 +412,8 @@ def test_memory_budget_caps_branch_metadata_when_user_sets_a_huge_branch_limit(m
     monkeypatch.setattr(density, "_record_plan", counted)
     with pytest.raises(ResourceError, match="working-memory"):
         sample(c, 10, max_branches=10**9, max_memory_mb=0.01)
-    assert limits == [10]
+    if limits != [10]:
+        pytest.fail("Unexpected result.")
 
 
 def test_never_written_condition_bits_require_no_classical_storage_tracking():
@@ -391,8 +421,10 @@ def test_never_written_condition_bits_require_no_classical_storage_tracking():
     for bit in range(96):
         c = c.if_else(ClassicalCondition((bit,), 0), Circuit(1).x(0))
     plan = plan_density(c)
-    assert plan.max_live_bits == 0 and plan.peak_branches == 1
-    np.testing.assert_allclose(density_matrix(c), [[1, 0], [0, 0]], atol=1e-14)
+    if not (plan.max_live_bits == 0 and plan.peak_branches == 1):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(density_matrix(c), [[1, 0], [0, 0]], atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_failed_plans_are_not_retained_in_liveness_cache():
@@ -404,7 +436,8 @@ def test_failed_plans_are_not_retained_in_liveness_cache():
         with pytest.raises(ResourceError):
             plan_density(c, classical_bits=(0, 1, 2, 3), max_branches=8)
     after = planning._cached_records.cache_info()
-    assert after.hits == before.hits and after.misses == before.misses + 2
+    if not (after.hits == before.hits and after.misses == before.misses + 2):
+        pytest.fail("Unexpected result.")
 
 
 def test_deep_conditionals_do_not_pin_one_old_density_per_parent_frame():
@@ -420,7 +453,9 @@ def test_deep_conditionals_do_not_pin_one_old_density_per_parent_frame():
     finally:
         tracemalloc.stop()
     vector = statevector(Circuit(8).ry(0.41, 0))
-    np.testing.assert_allclose(rho, np.outer(vector, vector.conj()), atol=1e-13)
+    if not arrays_close(rho, np.outer(vector, vector.conj()), atol=1e-13):
+        pytest.fail("Numerical results differ.")
     # The old retained-parent behavior exceeded 40 rho buffers. Allow room for
     # contraction workspaces and Python metadata; this is not a hard RSS limit.
-    assert peak < 12 * rho.nbytes
+    if not (peak < 12 * rho.nbytes):
+        pytest.fail("Unexpected result.")

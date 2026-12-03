@@ -80,15 +80,14 @@ jobs:
       - run: python -m pip install . mypy
       - name: Check typed root and namespace imports
         run: |
-          python -m mypy --ignore-missing-imports --follow-imports=silent -c '
-          from typing import assert_type
+          python -m mypy --ignore-missing-imports --follow-imports=silent --disallow-any-expr -c '
           import openqml as oq
           from openqml.ir import Circuit
           from openqml.compute import ComputeKernel
           from openqml.runtime import PriorityBackend
-          assert_type(oq.Circuit(2), Circuit)
-          assert_type(oq.get_compute_kernel(), ComputeKernel)
-          assert_type(oq.PriorityBackend(), PriorityBackend)
+          circuit: Circuit = oq.Circuit(2)
+          kernel: ComputeKernel = oq.get_compute_kernel()
+          backend: PriorityBackend = oq.PriorityBackend()
           '
   core:
     strategy:

@@ -46,15 +46,18 @@ def _compiler_report():
 
 def _probe_import(module, timeout):
     """A broken binary import cannot terminate or alter the caller's SDK state."""
-    code = "import importlib; importlib.import_module(" + repr(module) + ")"
+    code = f"import importlib\nimportlib.import_module({module!r})\n"
     checks = ["import"]
     if module == "torch":
-        code += (
-            "; import numpy as np; import torch; "
-            "x=torch.tensor([1.0], requires_grad=True); x.square().sum().backward(); "
-            "assert x.detach().cpu().numpy()[0] == 1; "
-            "assert torch.from_numpy(np.ones(1)).shape == (1,)"
-        )
+        code += """\
+import numpy as np
+import torch
+
+x = torch.tensor([1.0], requires_grad=True)
+x.square().sum().backward()
+if x.detach().cpu().numpy()[0] != 1 or torch.from_numpy(np.ones(1)).shape != (1,):
+    raise SystemExit("Torch and NumPy arrays did not interoperate.")
+"""
         checks.append("numpy_array_bridge")
     try:
         result = subprocess.run(

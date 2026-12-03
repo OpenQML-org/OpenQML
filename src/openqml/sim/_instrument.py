@@ -15,7 +15,7 @@ import json
 from fractions import Fraction
 from math import isqrt
 
-from ..errors import ResourceError
+from ..errors import ResourceError, ValidationError
 from ..interop.semantics import _PI, _angle, _bounded_coefficient
 from ..ir.core import CHANNEL_GATES, Operation
 
@@ -251,7 +251,7 @@ def _matrix(op, alg):
             for c, r in enumerate(permutation)
         )
     else:
-        raise AssertionError(f"Missing exact unitary rule: {name}")
+        raise ValidationError(f"Missing exact unitary rule: {name}")
     return tuple(
         tuple((r, row[c]) for r, row in enumerate(rows) if row[c]) for c in range(len(rows))
     )

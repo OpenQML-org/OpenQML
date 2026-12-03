@@ -19,6 +19,7 @@ from openqml import (
     expectations,
     sample,
 )
+from tests._comparison import arrays_close
 
 
 def feedback_program():
@@ -46,7 +47,8 @@ def test_key_condition_indices_preserve_single_record(index):
     )
     ir = convert(native, target="ir").value
     expected = np.diag([np.cos(0.35) ** 2, 0, 0, np.sin(0.35) ** 2])
-    np.testing.assert_allclose(density_matrix(ir), expected, atol=1e-13)
+    if not arrays_close(density_matrix(ir), expected, atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -90,7 +92,8 @@ def test_boolean_predicates_match_independent_truth_tables(kind):
     for x in (0, 1):
         for y in (0, 1):
             probabilities[4 * x + 2 * y + references[kind](x, y)] = 0.25
-    np.testing.assert_allclose(density_matrix(ir), np.diag(probabilities), atol=1e-13)
+    if not arrays_close(density_matrix(ir), np.diag(probabilities), atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("predicate", ["nonzero", "eq", "and"])
@@ -112,7 +115,8 @@ def test_multiqubit_key_mapping_order_and_real_native_joint_counts(predicate):
     result = convert(
         native, target="ir", source_options={"measurement_map": {"syndrome": (2, 0), "out": (1,)}}
     )
-    assert len([d for d in result.diagnostics if d.code == "MEASUREMENT_KEY_MAPPED"]) == 2
+    if len([d for d in result.diagnostics if d.code == "MEASUREMENT_KEY_MAPPED"]) != 2:
+        pytest.fail("Unexpected result.")
     records = cirq.Simulator(seed=73).run(native, repetitions=4000).measurements
     native_counts = {}
     for syndrome, out in zip(records["syndrome"], records["out"], strict=True):
@@ -120,9 +124,10 @@ def test_multiqubit_key_mapping_order_and_real_native_joint_counts(predicate):
         native_counts[key] = native_counts.get(key, 0) + 1
     actual = sample(result.value, 4000, seed=72)
     for key in set(actual) | set(native_counts):
-        assert actual.get(key, 0) / 4000 == pytest.approx(
-            native_counts.get(key, 0) / 4000, abs=0.035
-        )
+        if not (
+            actual.get(key, 0) / 4000 == pytest.approx(native_counts.get(key, 0) / 4000, abs=0.035)
+        ):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["cirq", "qiskit", "openqasm3", "json"])
@@ -133,8 +138,10 @@ def test_symbolic_feedback_native_roundtrip_and_full_branch_phases(target):
     original = feedback_program()
     cirq_native = convert(original, target="cirq").value
     ir = QuantumProgram.capture(cirq_native).to_ir()
-    assert ir.parameters == ("w", "x")
-    assert any(b.global_phase.parameters for _, op in ir.walk_operations() for b in op.blocks)
+    if ir.parameters != ("w", "x"):
+        pytest.fail("Unexpected result.")
+    if not (any(b.global_phase.parameters for _, op in ir.walk_operations() for b in op.blocks)):
+        pytest.fail("Unexpected result.")
     exported = convert(cirq_native, target=target)
     restored = convert(exported.value, source=target, target="ir").value
     from openqml.compiler import rename_parameters
@@ -143,9 +150,10 @@ def test_symbolic_feedback_native_roundtrip_and_full_branch_phases(target):
         restored, {alias: name for name, alias in exported.parameter_map.items()}
     )
     values = {"x": 0.8, "w": 0.6}
-    np.testing.assert_allclose(
+    if not arrays_close(
         density_matrix(restored, values), density_matrix(original, values), atol=2e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_nested_atomic_blocks_channels_reset_and_unwritten_zero_bits():
@@ -169,19 +177,23 @@ def test_nested_atomic_blocks_channels_reset_and_unwritten_zero_bits():
         .measure(1, 1)
         .measure(2, 2)
     )
-    assert not diagnose(c, "cirq")
+    if diagnose(c, "cirq"):
+        pytest.fail("Unexpected result.")
     native = convert(c, target="cirq").value
     restored = convert(native, target="ir").value
-    np.testing.assert_allclose(density_matrix(restored), density_matrix(c), atol=1e-13)
+    if not arrays_close(density_matrix(restored), density_matrix(c), atol=1e-13):
+        pytest.fail("Numerical results differ.")
     from openqml import execute
 
     # Native sampling runs the exported feedback/channel/reset operations.
     result = execute(c, shots=4000, backend=CirqDensityBackend(), seed=31)
     expected = sample(c, 4000, seed=32)
     for bits in set(result.counts) | set(expected):
-        assert result.counts.get(bits, 0) / 4000 == pytest.approx(
-            expected.get(bits, 0) / 4000, abs=0.04
-        )
+        if not (
+            result.counts.get(bits, 0) / 4000
+            == pytest.approx(expected.get(bits, 0) / 4000, abs=0.04)
+        ):
+            pytest.fail("Unexpected result.")
 
 
 def test_native_sampler_repeated_storage_writes_use_event_at_each_read():
@@ -198,13 +210,17 @@ def test_native_sampler_repeated_storage_writes_use_event_at_each_read():
     )
     # Public conversion preserves record schemas and still diagnoses overwrite;
     # the sampler explicitly replays private event records into final storage.
-    assert "REPEATED_MEASUREMENT_KEY" in {d.code for d in diagnose(c, "cirq")}
+    if "REPEATED_MEASUREMENT_KEY" not in {d.code for d in diagnose(c, "cirq")}:
+        pytest.fail("Unexpected result.")
     counts = sample(c, 5000, backend=CirqDensityBackend(), seed=12)
-    assert set(counts) <= {"000000", "010000"}
-    assert counts.get("010000", 0) / 5000 == pytest.approx(0.5, abs=0.035)
-    assert sample(c, 100, backend=CirqDensityBackend(), seed=12, classical_bits=(5, 4)) == {
-        "00": 100
-    }
+    if not (set(counts) <= {"000000", "010000"}):
+        pytest.fail("Unexpected result.")
+    if counts.get("010000", 0) / 5000 != pytest.approx(0.5, abs=0.035):
+        pytest.fail("Unexpected result.")
+    if not (
+        sample(c, 100, backend=CirqDensityBackend(), seed=12, classical_bits=(5, 4)) == {"00": 100}
+    ):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError, match="exact feedback"):
         expectations(c, [PauliString("IZ")], backend=CirqDensityBackend())
 
@@ -225,7 +241,7 @@ def test_unsupported_condition_contracts_are_diagnosed(issue):
                 return self
 
             def resolve(self, classical_data):
-                raise AssertionError("must not execute custom code")
+                pytest.fail("must not execute custom code")
 
             @property
             def qasm(self):
@@ -277,7 +293,7 @@ def test_condition_limits_precede_dense_fallback_and_expansion_is_bounded():
             return 1
 
         def _unitary_(self):
-            raise AssertionError("limit must precede dense fallback")
+            pytest.fail("limit must precede dense fallback")
 
     q = cirq.LineQubit.range(9)
     native = cirq.Circuit(
@@ -306,9 +322,13 @@ def test_atomic_measurement_body_cannot_be_flattened_into_rechecked_conditions()
         .if_else(ClassicalCondition((0,), 1), Circuit(1).x(0).measure(0, 0).x(0))
     )
     diagnostics = diagnose(c, "cirq")
-    assert any(
-        d.code == "CONTROL_FLOW_UNSUPPORTED" and "operations[2]" in d.location for d in diagnostics
-    )
+    if not (
+        any(
+            d.code == "CONTROL_FLOW_UNSUPPORTED" and "operations[2]" in d.location
+            for d in diagnostics
+        )
+    ):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="CONTROL_FLOW_UNSUPPORTED"):
         convert(c, target="cirq")
     with pytest.raises(ConversionError, match="CONTROL_FLOW_UNSUPPORTED"):
@@ -328,8 +348,10 @@ def test_cirq_import_trains_in_torch_with_second_order_and_shared_optimizer():
     def function(x, w):
         return torch.func.functional_call(layer, {"weights": w}, (x,))
 
-    assert torch.autograd.gradcheck(function, (inputs, weights))
-    assert torch.autograd.gradgradcheck(function, (inputs, weights))
+    if not (torch.autograd.gradcheck(function, (inputs, weights))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(function, (inputs, weights))):
+        pytest.fail("Unexpected result.")
     model = torch.nn.Sequential(layer, torch.nn.Linear(2, 1, dtype=torch.float64))
     with torch.no_grad():
         layer.weights.fill_(0.7)
@@ -343,7 +365,8 @@ def test_cirq_import_trains_in_torch_with_second_order_and_shared_optimizer():
         loss = ((model(inputs) - target) ** 2).mean()
         loss.backward()
         optimizer.step()
-    assert float(loss.detach()) < initial * 0.25
+    if not (float(loss.detach()) < initial * 0.25):
+        pytest.fail("Unexpected result.")
 
 
 def test_cirq_import_jax_jit_hessian_and_native_shot_training():
@@ -358,11 +381,12 @@ def test_cirq_import_jax_jit_hessian_and_native_shot_training():
     a = QuantumLayer.from_program(native, ["x"])
     b = QuantumLayer(original, ["x"], ["w"])
     x, w = jnp.array([[0.6]], dtype=jnp.float32), jnp.array([0.8], dtype=jnp.float32)
-    np.testing.assert_allclose(
+    if not arrays_close(
         jax.jit(jax.hessian(lambda t: a(t, x).sum()))(w),
         jax.hessian(lambda t: b(t, x).sum())(w),
         atol=2e-6,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     # The native Cirq sampler supports feedback; its exact trajectory API does
     # not become an ensemble estimator. ShotBackend supplies that distinction.
     torch = pytest.importorskip("torch")
@@ -377,4 +401,5 @@ def test_cirq_import_jax_jit_hessian_and_native_shot_training():
     value.backward()
     prob = np.sin(0.6 / 2) ** 2
     analytic = -prob * 1.6 * np.sin(0.8**2) - (1 - prob) * 0.5 * np.sin(0.4)
-    assert layer.weights.grad.item() == pytest.approx(analytic, abs=0.055)
+    if layer.weights.grad.item() != pytest.approx(analytic, abs=0.055):
+        pytest.fail("Unexpected result.")

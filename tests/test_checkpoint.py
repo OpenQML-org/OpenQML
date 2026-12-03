@@ -15,6 +15,7 @@ from openqml import (
     ValidationError,
     convert,
 )
+from tests._comparison import arrays_close, tensors_close
 
 
 def spec():
@@ -27,17 +28,23 @@ def spec():
 def test_named_checkpoint_roundtrip_canonicalizes_mapping_order_and_float_precision():
     s = spec()
     checkpoint = LayerCheckpoint(s, {"alpha": 0.2, "unused": 0.1, "beta": -0.4}, "float32")
-    assert checkpoint.weights == tuple(
-        float(v) for v in np.array([-0.4, 0.1, 0.2], dtype=np.float32)
-    )
-    assert tuple(checkpoint.bindings) == s.weight_parameters
+    if not (
+        checkpoint.weights == tuple(float(v) for v in np.array([-0.4, 0.1, 0.2], dtype=np.float32))
+    ):
+        pytest.fail("Unexpected result.")
+    if tuple(checkpoint.bindings) != s.weight_parameters:
+        pytest.fail("Unexpected result.")
     payload = checkpoint.to_dict()
     payload["weights"] = dict(reversed(list(payload["weights"].items())))
-    assert LayerCheckpoint.from_dict(payload) == checkpoint
-    assert LayerCheckpoint.from_json(checkpoint.to_json()) == checkpoint
+    if LayerCheckpoint.from_dict(payload) != checkpoint:
+        pytest.fail("Unexpected result.")
+    if LayerCheckpoint.from_json(checkpoint.to_json()) != checkpoint:
+        pytest.fail("Unexpected result.")
     payload["weights"]["alpha"] = 9
-    assert checkpoint.bindings["alpha"] != 9
-    assert checkpoint.weights_for(s) == checkpoint.weights
+    if checkpoint.bindings["alpha"] == 9:
+        pytest.fail("Unexpected result.")
+    if checkpoint.weights_for(s) != checkpoint.weights:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -74,7 +81,8 @@ def test_checkpoint_range_empty_vectors_and_spec_validation():
     with pytest.raises(ValidationError, match="LayerSpec"):
         LayerCheckpoint({}, ())
     empty = LayerCheckpoint(LayerSpec(Circuit(1).h(0), (), ()), (), "float32")
-    assert empty.bindings == {} and LayerCheckpoint.from_json(empty.to_json()) == empty
+    if not (empty.bindings == {} and LayerCheckpoint.from_json(empty.to_json()) == empty):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -119,7 +127,8 @@ def test_checkpoint_json_limits_duplicate_names_and_nested_limits():
         LayerCheckpoint.from_json(text, max_bytes=len(text.encode()) - 1)
     with pytest.raises(ValidationError, match="max_operations"):
         LayerCheckpoint.from_json(text, max_operations=1)
-    assert LayerCheckpoint.from_json(text, max_bytes=len(text.encode())) == checkpoint
+    if LayerCheckpoint.from_json(text, max_bytes=len(text.encode())) != checkpoint:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("change", ["weights", "ownership", "circuit", "observables"])
@@ -144,7 +153,8 @@ def test_equal_shape_configurations_cannot_load_each_others_weights(change):
     before = layer.weights.detach().clone()
     with pytest.raises(ValidationError, match="configuration"):
         layer.load_checkpoint(checkpoint)
-    torch.testing.assert_close(before, layer.weights)
+    if not tensors_close(before, layer.weights):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_checkpoint_preserves_parameter_identity_dtype_and_optimization():
@@ -159,18 +169,28 @@ def test_torch_checkpoint_preserves_parameter_identity_dtype_and_optimization():
         layer(x).square().mean().backward()
         optimizer.step()
     checkpoint = LayerCheckpoint.from_json(layer.checkpoint().to_json())
-    assert checkpoint.spec == spec() and checkpoint.dtype == "float64"
-    assert "unused" in checkpoint.bindings and layer.optimization.removed_parameters == ("unused",)
+    if not (checkpoint.spec == spec() and checkpoint.dtype == "float64"):
+        pytest.fail("Unexpected result.")
+    if not (
+        "unused" in checkpoint.bindings and layer.optimization.removed_parameters == ("unused",)
+    ):
+        pytest.fail("Unexpected result.")
     restored = QuantumLayer.from_checkpoint(checkpoint, optimize=True)
-    torch.testing.assert_close(restored(x), layer(x))
-    assert restored.weights.dtype == torch.float64
-    assert QuantumLayer.from_checkpoint(checkpoint, dtype=None).weights.dtype == torch.float64
+    if not tensors_close(restored(x), layer(x)):
+        pytest.fail("Numerical results differ.")
+    if restored.weights.dtype != torch.float64:
+        pytest.fail("Unexpected result.")
+    if QuantumLayer.from_checkpoint(checkpoint, dtype=None).weights.dtype != torch.float64:
+        pytest.fail("Unexpected result.")
     original = layer.weights
     state = copy.deepcopy(optimizer.state_dict())
     layer.load_checkpoint(checkpoint)
-    assert layer.weights is original and optimizer.param_groups[0]["params"][0] is original
-    assert optimizer.state_dict()["param_groups"] == state["param_groups"]
-    assert not restored.weights.data_ptr() == layer.weights.data_ptr()
+    if not (layer.weights is original and optimizer.param_groups[0]["params"][0] is original):
+        pytest.fail("Unexpected result.")
+    if optimizer.state_dict()["param_groups"] != state["param_groups"]:
+        pytest.fail("Unexpected result.")
+    if restored.weights.data_ptr() == layer.weights.data_ptr():
+        pytest.fail("Unexpected result.")
 
 
 def test_precision_mismatch_overflow_and_invalid_export_do_not_mutate_torch_weights():
@@ -185,9 +205,11 @@ def test_precision_mismatch_overflow_and_invalid_export_do_not_mutate_torch_weig
     before = layer.weights.detach().clone()
     with pytest.raises(ValidationError, match="dtype range"):
         layer.load_checkpoint(LayerCheckpoint(spec(), [1e100, 0, 0]), allow_cast=True)
-    torch.testing.assert_close(layer.weights, before)
+    if not tensors_close(layer.weights, before):
+        pytest.fail("Numerical results differ.")
     cast = QuantumLayer.from_checkpoint(checkpoint, dtype=torch.float32)
-    assert cast.weights.dtype == torch.float32
+    if cast.weights.dtype != torch.float32:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError):
         layer.load_checkpoint(checkpoint, allow_cast=1)
     for value in [
@@ -226,18 +248,24 @@ def test_trained_torch_weights_restore_in_jax_flax_and_back_with_gradients():
     with oq.jax.enable_x64():
         jl, jw = JaxLayer.from_checkpoint(checkpoint, optimize=True)
         jx = jnp.asarray(x.detach().numpy())
-        np.testing.assert_allclose(jax.jit(jl)(jw, jx), y.detach().numpy(), atol=1e-12)
+        if not arrays_close(jax.jit(jl)(jw, jx), y.detach().numpy(), atol=1e-12):
+            pytest.fail("Numerical results differ.")
         grads = jax.jit(jax.grad(lambda w, x: jl(w, x).sum(), argnums=(0, 1)))(jw, jx)
-        np.testing.assert_allclose(grads[0], dw.numpy(), atol=1e-12)
-        np.testing.assert_allclose(grads[1], dx.numpy(), atol=1e-12)
+        if not arrays_close(grads[0], dw.numpy(), atol=1e-12):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(grads[1], dx.numpy(), atol=1e-12):
+            pytest.fail("Numerical results differ.")
         fm, params = FlaxLayer.from_checkpoint(
             LayerCheckpoint.from_json(jl.checkpoint(jw).to_json()), optimize=True
         )
-        np.testing.assert_allclose(jax.jit(fm.apply)(params, jx), y.detach().numpy(), atol=1e-12)
+        if not arrays_close(jax.jit(fm.apply)(params, jx), y.detach().numpy(), atol=1e-12):
+            pytest.fail("Numerical results differ.")
         fg = jax.grad(lambda p: fm.apply(p, jx).sum())(params)
-        np.testing.assert_allclose(fg["params"]["weights"], dw.numpy(), atol=1e-12)
+        if not arrays_close(fg["params"]["weights"], dw.numpy(), atol=1e-12):
+            pytest.fail("Numerical results differ.")
         back = TorchLayer.from_checkpoint(fm.checkpoint(params["params"]["weights"]))
-        torch.testing.assert_close(back(x), y)
+        if not tensors_close(back(x), y):
+            pytest.fail("Numerical results differ.")
         with pytest.raises(ValidationError):
             jl.checkpoint()
         with pytest.raises(ValidationError):
@@ -260,13 +288,15 @@ def test_jax_precision_requires_explicit_cast_and_flax_checks_destination():
             FlaxLayer.from_checkpoint(checkpoint)
         jl, jw = JaxLayer.from_checkpoint(checkpoint, dtype=jnp.float32)
         fm, params = FlaxLayer.from_checkpoint(checkpoint, dtype=jnp.float32)
-        assert jw.dtype == params["params"]["weights"].dtype == jnp.float32
+        if not (jw.dtype == params["params"]["weights"].dtype == jnp.float32):
+            pytest.fail("Unexpected result.")
         with pytest.raises(ValidationError, match="precision"):
             fm.load_checkpoint(checkpoint)
-        assert (
+        if not (
             fm.load_checkpoint(checkpoint, allow_cast=True)["params"]["weights"].dtype
             == jnp.float32
-        )
+        ):
+            pytest.fail("Unexpected result.")
         with pytest.raises(ValidationError):
             jl.load_checkpoint(checkpoint, dtype="not-a-dtype")
         with pytest.raises(ValidationError):
@@ -295,5 +325,7 @@ def test_imported_program_checkpoint_remains_exportable_after_restore(framework)
     saved = LayerCheckpoint.from_json(layer.checkpoint().to_json())
     restored = QuantumLayer.from_checkpoint(saved, optimize=True)
     x = torch.tensor([[0.3]], dtype=torch.float64)
-    torch.testing.assert_close(restored(x), layer(x))
-    assert convert(restored.circuit, target=framework).value is not None
+    if not tensors_close(restored(x), layer(x)):
+        pytest.fail("Numerical results differ.")
+    if convert(restored.circuit, target=framework).value is None:
+        pytest.fail("Unexpected result.")

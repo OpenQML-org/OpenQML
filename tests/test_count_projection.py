@@ -18,6 +18,7 @@ from openqml import (
     plan_density,
     sample,
 )
+from tests._comparison import arrays_close, arrays_equal
 
 
 def history(length):
@@ -29,10 +30,13 @@ def history(length):
 
 def test_selected_bits_preserve_requested_order_zero_storage_and_last_write():
     c = Circuit(3).x(0).x(2).measure(0, 4).measure(1, 0).measure(2, 4)
-    assert sample(c, 21) == {"00001": 21}
+    if sample(c, 21) != {"00001": 21}:
+        pytest.fail("Unexpected result.")
     result = execute(c, shots=21, classical_bits=(4, 0, 3))
-    assert result.counts == {"100": 21} and result.classical_bits == (4, 0, 3)
-    assert sample(c, 21, classical_bits=()) == {"": 21}
+    if not (result.counts == {"100": 21} and result.classical_bits == (4, 0, 3)):
+        pytest.fail("Unexpected result.")
+    if sample(c, 21, classical_bits=()) != {"": 21}:
+        pytest.fail("Unexpected result.")
 
 
 def test_marginal_retains_past_record_instead_of_sampling_final_quantum_basis():
@@ -50,20 +54,27 @@ def test_marginal_retains_past_record_instead_of_sampling_final_quantum_basis():
         .measure(0, 2)
     )
     counts = sample(c, 20_000, seed=7, classical_bits=(2, 0))
-    assert set(counts) == {"10", "01"}
-    assert counts["01"] / 20_000 == pytest.approx(p, abs=0.015)
+    if set(counts) != {"10", "01"}:
+        pytest.fail("Unexpected result.")
+    if counts["01"] / 20_000 != pytest.approx(p, abs=0.015):
+        pytest.fail("Unexpected result.")
     full = sample(c, 20_000, seed=9)
-    assert full["100"] / 20_000 == pytest.approx(p, abs=0.015)
+    if full["100"] / 20_000 != pytest.approx(p, abs=0.015):
+        pytest.fail("Unexpected result.")
 
 
 def test_long_history_projects_to_one_bit_with_two_live_branches():
     c = history(96)
     plan = plan_density(c, classical_bits=(95,), max_branches=2)
-    assert plan.retains_classical and plan.classical_bits == (95,)
-    assert plan.peak_branches == plan.output_branches == 2
+    if not (plan.retains_classical and plan.classical_bits == (95,)):
+        pytest.fail("Unexpected result.")
+    if not (plan.peak_branches == plan.output_branches == 2):
+        pytest.fail("Unexpected result.")
     counts = sample(c, 2000, seed=3, classical_bits=(95,), max_branches=2)
-    assert set(counts) == {"0", "1"} and sum(counts.values()) == 2000
-    assert counts["1"] / 2000 == pytest.approx(0.5, abs=0.04)
+    if not (set(counts) == {"0", "1"} and sum(counts.values()) == 2000):
+        pytest.fail("Unexpected result.")
+    if counts["1"] / 2000 != pytest.approx(0.5, abs=0.04):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ResourceError):
         sample(c, 10)
 
@@ -71,8 +82,10 @@ def test_long_history_projects_to_one_bit_with_two_live_branches():
 def test_projecting_an_empty_record_marginal_needs_no_final_classical_branches():
     c = history(32)
     plan = plan_density(c, classical_bits=())
-    assert plan.output_branches == 1
-    assert sample(c, 17, classical_bits=()) == {"": 17}
+    if plan.output_branches != 1:
+        pytest.fail("Unexpected result.")
+    if sample(c, 17, classical_bits=()) != {"": 17}:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -81,32 +94,40 @@ def test_sparse_billion_bit_storage_does_not_materialize_unused_output(mixed):
     if mixed:
         c = c.x(0)
     result = execute(c, shots=10, classical_bits=(999_999_999, 0), max_memory_mb=0.01)
-    assert result.counts == {"10": 10}
+    if result.counts != {"10": 10}:
+        pytest.fail("Unexpected result.")
     if mixed:
-        np.testing.assert_allclose(result.probabilities, [1, 0])
+        if not arrays_close(result.probabilities, [1, 0]):
+            pytest.fail("Numerical results differ.")
     else:
-        np.testing.assert_allclose(result.probabilities, [0, 1])
+        if not arrays_close(result.probabilities, [0, 1]):
+            pytest.fail("Numerical results differ.")
 
 
 def test_shot_estimator_and_shot_backend_discard_used_feedback_history():
     c = history(40)
     obs = [PauliString("ZI"), PauliString("IZ"), PauliString("ZZ")]
     report = estimate(c, obs, shots=4096, seed=7, max_branches=4)
-    np.testing.assert_allclose(report.values, [[1, 0, 0]], atol=0.04)
-    assert report.shots_per_circuit == 4096
-    np.testing.assert_allclose(
+    if not arrays_close(report.values, [[1, 0, 0]], atol=0.04):
+        pytest.fail("Numerical results differ.")
+    if report.shots_per_circuit != 4096:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         expectations(c, obs, backend=ShotBackend(shots=4096, seed=7), max_branches=4),
         [1, 0, 0],
         atol=0.04,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_estimator_groups_different_register_widths_and_restores_input_order():
     a = Circuit(1).x(0).measure(0, 0).x(0)
     b = Circuit(1).x(0).measure(0, 4)
     report = estimate([b, a, b], [PauliString("Z")], shots=64, seed=7, max_branches=2)
-    np.testing.assert_array_equal(report.values, [[-1], [1], [-1]])
-    np.testing.assert_array_equal(report.covariance, np.zeros((3, 1, 1)))
+    if not arrays_equal(report.values, [[-1], [1], [-1]]):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(report.covariance, np.zeros((3, 1, 1))):
+        pytest.fail("Numerical results differ.")
 
 
 def test_native_sampler_projection_happens_after_contract_validation_and_generator_once():
@@ -123,13 +144,16 @@ def test_native_sampler_projection_happens_after_contract_validation_and_generat
 
     device = Sampler()
     c = Circuit(1).x(0).measure(0, 0).measure(0, 3)
-    assert sample(c, 9, backend=device, classical_bits=(3, 0, 2)) == {"110": 9}
+    if sample(c, 9, backend=device, classical_bits=(3, 0, 2)) != {"110": 9}:
+        pytest.fail("Unexpected result.")
     results = execute_batch([c, c], backend=device, shots=9, classical_bits=(b for b in (3, 0)))
-    assert all(r.counts == {"11": 9} and r.classical_bits == (3, 0) for r in results)
+    if not (all(r.counts == {"11": 9} and r.classical_bits == (3, 0) for r in results)):
+        pytest.fail("Unexpected result.")
     before = device.calls
     with pytest.raises(ValidationError):
         execute_batch([c, Circuit(1).measure(0, 0)], shots=9, backend=device, classical_bits=(3,))
-    assert device.calls == before
+    if device.calls != before:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("selection", [(0, 0), (-1,), (True,), (2,), 1, {0}, "0"])
@@ -181,7 +205,10 @@ def test_long_feedback_shot_layer_retains_trainable_weight_gradient():
         layer.weights.fill_(0.6)
     inputs = torch.empty((2, 0), dtype=torch.float64, requires_grad=True)
     output = layer(inputs)
-    np.testing.assert_allclose(output.detach(), [[0.5 + 0.5 * np.cos(0.6)]] * 2, atol=0.025)
+    if not arrays_close(output.detach(), [[0.5 + 0.5 * np.cos(0.6)]] * 2, atol=0.025):
+        pytest.fail("Numerical results differ.")
     output.sum().backward()
-    assert layer.weights.grad.item() == pytest.approx(-np.sin(0.6), abs=0.05)
-    assert inputs.grad is not None
+    if layer.weights.grad.item() != pytest.approx(-np.sin(0.6), abs=0.05):
+        pytest.fail("Unexpected result.")
+    if inputs.grad is None:
+        pytest.fail("Unexpected result.")

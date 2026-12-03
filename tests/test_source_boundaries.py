@@ -28,34 +28,47 @@ for index in range(3):
 service.run(backend="device", noise_model=model)
 """
     report = oq.inspect_python(source, filename="program.py")
-    assert not marker.exists()
-    assert report.ast_parseable and report.static_scan_complete and not report.compatible
-    assert codes(report) >= {
-        "PYTHON_PROGRAM_UNSUPPORTED",
-        "PYTHON_EXTERNAL_DEPENDENCY",
-        "PYTHON_NOISE_CONTEXT",
-        "PYTHON_CUSTOM_INSTRUCTION",
-        "PYTHON_DYNAMIC_CONTROL",
-        "PYTHON_DYNAMIC_EXECUTION",
-        "PYTHON_HARDWARE_CONTEXT",
-        "PYTHON_OPAQUE_DEFINITION",
-    }
-    assert all(d.location.startswith("program.py:") for d in report.diagnostics[1:])
+    if marker.exists():
+        pytest.fail("Unexpected result.")
+    if not (report.ast_parseable and report.static_scan_complete and not report.compatible):
+        pytest.fail("Unexpected result.")
+    if not (
+        codes(report)
+        >= {
+            "PYTHON_PROGRAM_UNSUPPORTED",
+            "PYTHON_EXTERNAL_DEPENDENCY",
+            "PYTHON_NOISE_CONTEXT",
+            "PYTHON_CUSTOM_INSTRUCTION",
+            "PYTHON_DYNAMIC_CONTROL",
+            "PYTHON_DYNAMIC_EXECUTION",
+            "PYTHON_HARDWARE_CONTEXT",
+            "PYTHON_OPAQUE_DEFINITION",
+        }
+    ):
+        pytest.fail("Unexpected result.")
+    if not (all(d.location.startswith("program.py:") for d in report.diagnostics[1:])):
+        pytest.fail("Unexpected result.")
     data = json.loads(report.to_json())
-    assert data["code_executed"] is False and data["whole_program_conversion_supported"] is False
-    assert data["runtime_validity"] == "requires_execution"
+    if not (data["code_executed"] is False and data["whole_program_conversion_supported"] is False):
+        pytest.fail("Unexpected result.")
+    if data["runtime_validity"] != "requires_execution":
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ConversionError):
         oq.convert(source, source="python", target="ir")
-    assert not marker.exists()
+    if marker.exists():
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("source", ["", "x=1", "return 1", "values=[x for x in range(3)]"])
 def test_ast_parseability_never_certifies_runtime_validity_or_conversion(source):
     report = oq.inspect_python(source)
-    assert report.ast_parseable and report.static_scan_complete and not report.compatible
-    assert "PYTHON_PROGRAM_UNSUPPORTED" in codes(report)
+    if not (report.ast_parseable and report.static_scan_complete and not report.compatible):
+        pytest.fail("Unexpected result.")
+    if "PYTHON_PROGRAM_UNSUPPORTED" not in codes(report):
+        pytest.fail("Unexpected result.")
     if "for" in source:
-        assert "PYTHON_DYNAMIC_CONTROL" in codes(report)
+        if "PYTHON_DYNAMIC_CONTROL" not in codes(report):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -73,18 +86,27 @@ def test_lexical_preflight_rejects_before_ast_allocation(monkeypatch, setting, s
         ast, "parse", lambda *a, **k: pytest.fail("Allocated AST after preflight rejection")
     )
     report = oq.inspect_python(source, **setting)
-    assert not report.static_scan_complete and report.ast_parseable is None
-    assert codes(report) & {"PYTHON_SOURCE_LIMIT", "PYTHON_PARSE_LIMIT"}
+    if not (not report.static_scan_complete and report.ast_parseable is None):
+        pytest.fail("Unexpected result.")
+    if not (codes(report) & {"PYTHON_SOURCE_LIMIT", "PYTHON_PARSE_LIMIT"}):
+        pytest.fail("Unexpected result.")
 
 
 def test_node_and_diagnostic_limits_are_explicit():
     report = oq.inspect_python("a=1\nb=2", max_nodes=2)
-    assert report.ast_parseable and not report.static_scan_complete
-    assert "PYTHON_AST_LIMIT" in codes(report)
+    if not (report.ast_parseable and not report.static_scan_complete):
+        pytest.fail("Unexpected result.")
+    if "PYTHON_AST_LIMIT" not in codes(report):
+        pytest.fail("Unexpected result.")
     report = oq.inspect_python("import opaque\n" * 6, max_diagnostics=3)
-    assert report.static_scan_complete and report.diagnostics_truncated
-    assert len(report.diagnostics) == 3 and report.diagnostics[-1].code == "PYTHON_DIAGNOSTIC_LIMIT"
-    assert "PYTHON_SYNTAX" in codes(oq.inspect_python("def broken(:"))
+    if not (report.static_scan_complete and report.diagnostics_truncated):
+        pytest.fail("Unexpected result.")
+    if not (
+        len(report.diagnostics) == 3 and report.diagnostics[-1].code == "PYTHON_DIAGNOSTIC_LIMIT"
+    ):
+        pytest.fail("Unexpected result.")
+    if "PYTHON_SYNTAX" not in codes(oq.inspect_python("def broken(:")):
+        pytest.fail("Unexpected result.")
 
 
 def test_text_subclasses_cannot_run_overridden_text_methods():
@@ -92,12 +114,14 @@ def test_text_subclasses_cannot_run_overridden_text_methods():
         def encode(self, *args, **kwargs):
             pytest.fail("Ran an input object's overridden encoder")
 
-    assert oq.inspect_python(Text("x=1")).ast_parseable
+    if not (oq.inspect_python(Text("x=1")).ast_parseable):
+        pytest.fail("Unexpected result.")
 
 
 def test_classical_target_keyword_is_not_misidentified_as_hardware():
     report = oq.inspect_python("loss(predictions, target=labels)")
-    assert "PYTHON_HARDWARE_CONTEXT" not in codes(report)
+    if "PYTHON_HARDWARE_CONTEXT" in codes(report):
+        pytest.fail("Unexpected result.")
 
 
 def test_python_circuit_frontend_compiles_bounded_builders_and_runtime_conditions():
@@ -115,9 +139,12 @@ def build(n=2):
     plan = oq.plan_conversion(
         source, source="python", target="openqasm3", source_options={"arguments": {"n": 3}}
     )
-    assert plan.source_format == "python" and plan.circuit.num_qubits == 3
-    assert oq.sample(plan.circuit, 5) == {"0": 5}
-    assert plan.verify().matched
+    if not (plan.source_format == "python" and plan.circuit.num_qubits == 3):
+        pytest.fail("Unexpected result.")
+    if oq.sample(plan.circuit, 5) != {"0": 5}:
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ConversionError, match="OPERATION_LIMIT"):
         oq.convert(source, source="python", target="ir", max_operations=3)
 
@@ -132,9 +159,12 @@ def test_python_callable_capture_only_runs_the_explicit_factory():
     plan = oq.plan_conversion(
         build, source="python", target="json", source_options={"args": (0.3,)}
     )
-    assert calls == [0.3] and plan.source_format == "python"
-    assert plan.verify().matched
-    assert calls == [0.3]
+    if not (calls == [0.3] and plan.source_format == "python"):
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
+    if calls != [0.3]:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("kwargs", [{"max_tokens": 0}, {"max_nodes": True}, {"max_diagnostics": 1}])
@@ -167,8 +197,10 @@ def build():
     native.measure_all()
     ir = oq.convert(source, source="python", target="ir").value
     reference = oq.convert(native, target="ir").value
-    assert oq.prove_equivalence(ir, reference).proven
-    assert ir.num_clbits == 6 and ir.global_phase == reference.global_phase
+    if not (oq.prove_equivalence(ir, reference).proven):
+        pytest.fail("Unexpected result.")
+    if not (ir.num_clbits == 6 and ir.global_phase == reference.global_phase):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -202,10 +234,13 @@ def test_python_qiskit_rejects_invalid_addresses_and_broadcasts(statement, code)
 def test_builtin_conversion_refuses_external_context_instead_of_dropping_it(option):
     with pytest.raises(oq.ConversionError) as caught:
         oq.plan_conversion(oq.Circuit(1).h(0), target="json", source_options={option: object()})
-    assert caught.value.diagnostics[0].code == "EXTERNAL_EXECUTION_CONTEXT_UNSUPPORTED"
-    assert caught.value.diagnostics[0].location == f"source_options.{option}"
+    if caught.value.diagnostics[0].code != "EXTERNAL_EXECUTION_CONTEXT_UNSUPPORTED":
+        pytest.fail("Unexpected result.")
+    if caught.value.diagnostics[0].location != f"source_options.{option}":
+        pytest.fail("Unexpected result.")
     circuit = oq.Circuit(1).bit_flip(0.2, 0)
-    assert oq.Circuit.from_json(oq.convert(circuit, target="json").value) == circuit
+    if oq.Circuit.from_json(oq.convert(circuit, target="json").value) != circuit:
+        pytest.fail("Unexpected result.")
 
 
 def test_native_calibrations_are_rejected_and_plan_scope_is_explicit():
@@ -218,11 +253,15 @@ def test_native_calibrations_are_rejected_and_plan_scope_is_explicit():
 
     with pytest.raises(oq.ConversionError) as caught:
         oq.plan_conversion(Calibrated(1), source="qiskit", target="ir")
-    assert caught.value.diagnostics[0].code == "HARDWARE_CALIBRATION_UNSUPPORTED"
+    if caught.value.diagnostics[0].code != "HARDWARE_CALIBRATION_UNSUPPORTED":
+        pytest.fail("Unexpected result.")
     data = oq.plan_conversion(oq.Circuit(1).h(0), target="qiskit").to_dict()
-    assert data["semantic_scope"]["unit"] == "circuit"
-    assert data["semantic_scope"]["external_backend_configuration"] == "not_preserved"
-    assert data["semantic_scope"]["numerical_verification"] == "not_run_by_planning"
+    if data["semantic_scope"]["unit"] != "circuit":
+        pytest.fail("Unexpected result.")
+    if data["semantic_scope"]["external_backend_configuration"] != "not_preserved":
+        pytest.fail("Unexpected result.")
+    if data["semantic_scope"]["numerical_verification"] != "not_run_by_planning":
+        pytest.fail("Unexpected result.")
 
 
 def test_custom_adapter_keeps_its_explicit_context_contract():
@@ -233,7 +272,8 @@ def test_custom_adapter_keeps_its_explicit_context_contract():
     oq.register_adapter(adapter)
     try:
         result = oq.convert(object(), source=name, target="ir", source_options={"noise_model": 0.2})
-        assert result.value.has_effects and result.value.operations[0].name == "bit_flip"
+        if not (result.value.has_effects and result.value.operations[0].name == "bit_flip"):
+            pytest.fail("Unexpected result.")
     finally:
         oq.unregister_adapter(name)
 
@@ -241,6 +281,8 @@ def test_custom_adapter_keeps_its_explicit_context_contract():
 def test_inspection_cli_reports_source_without_running_it(tmp_path, capsys):
     source, marker = tmp_path / "program.py", tmp_path / "side-effect"
     source.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
-    assert main(["inspect-python", str(source)]) == 0
+    if main(["inspect-python", str(source)]) != 0:
+        pytest.fail("Unexpected result.")
     data = json.loads(capsys.readouterr().out)
-    assert not data["whole_program_conversion_supported"] and not marker.exists()
+    if not (not data["whole_program_conversion_supported"] and not marker.exists()):
+        pytest.fail("Unexpected result.")

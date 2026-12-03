@@ -7,6 +7,7 @@ import pytest
 
 import openqml as oq
 from openqml import backends
+from tests._comparison import arrays_close
 
 
 class Device:
@@ -64,14 +65,21 @@ def test_default_runtime_prefers_qpu_and_keeps_explicit_cpu_pin(hardware, monkey
     gpu = Device("gpu", kind="GPU")
     monkeypatch.setitem(backends._REGISTRY, "gpu", gpu)
     circuit, observable = oq.Circuit(1).ry(0.4, 0), oq.PauliString("Z")
-    assert oq.expectation(circuit, observable) == pytest.approx(np.cos(0.4))
-    assert hardware.calls == [(1, "expectations")] and gpu.calls == []
-    assert oq.sample(oq.Circuit(1).x(0), 11) == {"1": 11}
-    assert hardware.calls[-1] == (1, "sampling")
-    assert oq.expectation(circuit, observable, backend="numpy") == pytest.approx(np.cos(0.4))
-    assert len(hardware.calls) == 2
+    if oq.expectation(circuit, observable) != pytest.approx(np.cos(0.4)):
+        pytest.fail("Unexpected result.")
+    if not (hardware.calls == [(1, "expectations")] and gpu.calls == []):
+        pytest.fail("Unexpected result.")
+    if oq.sample(oq.Circuit(1).x(0), 11) != {"1": 11}:
+        pytest.fail("Unexpected result.")
+    if hardware.calls[-1] != (1, "sampling"):
+        pytest.fail("Unexpected result.")
+    if oq.expectation(circuit, observable, backend="numpy") != pytest.approx(np.cos(0.4)):
+        pytest.fail("Unexpected result.")
+    if len(hardware.calls) != 2:
+        pytest.fail("Unexpected result.")
     route = oq.get_backend("auto").plan([circuit], observables=(observable,))
-    assert route.device == "QPU" and route.to_dict()["backend"] == hardware.name
+    if not (route.device == "QPU" and route.to_dict()["backend"] == hardware.name):
+        pytest.fail("Unexpected result.")
 
 
 def test_unavailable_and_incompatible_qpu_falls_to_gpu_then_cpu(hardware, monkeypatch):
@@ -83,20 +91,27 @@ def test_unavailable_and_incompatible_qpu_falls_to_gpu_then_cpu(hardware, monkey
     oq.register_qpu_backend(hardware, available=hardware.is_available)
     circuit, obs = oq.Circuit(2).ry(0.6, 0), (oq.PauliString("ZI"),)
     route = oq.get_backend("auto").plan([circuit], observables=obs)
-    assert route.device == "GPU" and route.candidates[0].eligible is False
-    np.testing.assert_allclose(oq.expectations(circuit, obs), [np.cos(0.6)])
-    assert gpu.calls == [(1, "expectations")] and hardware.calls == []
+    if not (route.device == "GPU" and route.candidates[0].eligible is False):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(oq.expectations(circuit, obs), [np.cos(0.6)]):
+        pytest.fail("Numerical results differ.")
+    if not (gpu.calls == [(1, "expectations")] and hardware.calls == []):
+        pytest.fail("Unexpected result.")
     gpu.available = False
     route = oq.get_backend("auto").plan([circuit], observables=obs)
-    assert route.device == "CPU"
-    np.testing.assert_allclose(oq.expectations(circuit, obs), [np.cos(0.6)])
+    if route.device != "CPU":
+        pytest.fail("Unexpected result.")
+    if not arrays_close(oq.expectations(circuit, obs), [np.cos(0.6)]):
+        pytest.fail("Numerical results differ.")
     hardware.available = True
     hardware.capabilities = replace(hardware.capabilities, max_qubits=1)
-    assert oq.get_backend("auto").plan([circuit], observables=obs).device == "CPU"
+    if oq.get_backend("auto").plan([circuit], observables=obs).device != "CPU":
+        pytest.fail("Unexpected result.")
     # Explicit software caps are rejected before any provider submission.
     with pytest.raises(oq.ResourceError):
         oq.expectations(circuit, obs, max_qubits=1)
-    assert hardware.calls == []
+    if hardware.calls != []:
+        pytest.fail("Unexpected result.")
 
 
 def test_provider_failure_never_retries_on_gpu_or_cpu(hardware, monkeypatch):
@@ -105,7 +120,8 @@ def test_provider_failure_never_retries_on_gpu_or_cpu(hardware, monkeypatch):
     hardware.fail = True
     with pytest.raises(oq.BackendError, match="do not resubmit"):
         oq.expectation(oq.Circuit(1), oq.PauliString("Z"))
-    assert hardware.calls == [(1, "expectations")] and gpu.calls == []
+    if not (hardware.calls == [(1, "expectations")] and gpu.calls == []):
+        pytest.fail("Unexpected result.")
 
 
 def test_qpu_is_never_selected_for_unsupported_state_or_exactness(hardware, monkeypatch):
@@ -115,9 +131,12 @@ def test_qpu_is_never_selected_for_unsupported_state_or_exactness(hardware, monk
     plan = oq.PriorityBackend(require_exact=True).plan(
         [circuit], observables=(oq.PauliString("X"),)
     )
-    assert plan.device == "CPU" and "Exact" in plan.candidates[0].reason
-    np.testing.assert_allclose(oq.statevector(circuit), [2**-0.5, 2**-0.5])
-    assert hardware.calls == []
+    if not (plan.device == "CPU" and "Exact" in plan.candidates[0].reason):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(oq.statevector(circuit), [2**-0.5, 2**-0.5]):
+        pytest.fail("Numerical results differ.")
+    if hardware.calls != []:
+        pytest.fail("Unexpected result.")
 
 
 def test_auto_preserves_numpy_broadcasted_bindings_and_density(hardware, monkeypatch):
@@ -126,62 +145,78 @@ def test_auto_preserves_numpy_broadcasted_bindings_and_density(hardware, monkeyp
     y = np.array([[0.3, 0.4, 0.5]])
     circuit = oq.Circuit(1).ry(oq.Parameter("x") + oq.Parameter("y"), 0)
     values = oq.expectations(circuit, (oq.PauliString("Z"),), {"x": x, "y": y})
-    np.testing.assert_allclose(values[..., 0], np.cos(x + y))
-    assert hardware.calls == [(6, "expectations")]
+    if not arrays_close(values[..., 0], np.cos(x + y)):
+        pytest.fail("Numerical results differ.")
+    if hardware.calls != [(6, "expectations")]:
+        pytest.fail("Unexpected result.")
     reference = oq.statevector(circuit, {"x": x, "y": y}, backend="numpy")
-    np.testing.assert_allclose(oq.statevector(circuit, {"x": x, "y": y}), reference)
-    np.testing.assert_allclose(
+    if not arrays_close(oq.statevector(circuit, {"x": x, "y": y}), reference):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         oq.density_matrix(circuit, {"x": x, "y": y}),
         np.einsum("...i,...j->...ij", reference, reference.conj()),
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_shift_engine_pins_qpu_for_primal_and_all_shift_points(hardware, monkeypatch):
     monkeypatch.setitem(backends._REGISTRY, "gpu", Device("gpu", kind="GPU", available=False))
     circuit = oq.Circuit(1).ry(oq.Parameter("x"), 0)
     plan = oq.ShiftPlan(circuit, (oq.PauliString("Z"),))
-    assert plan.backend.name == hardware.name and plan.coalesce is False
+    if not (plan.backend.name == hardware.name and plan.coalesce is False):
+        pytest.fail("Unexpected result.")
     values = plan.jacobian([{"x": 0.2}, {"x": 0.2}], chunk_size=16)
-    np.testing.assert_allclose(values[:, 0, 0], -np.sin(0.2), atol=1e-14)
-    assert sum(n for n, task in hardware.calls) == 4
+    if not arrays_close(values[:, 0, 0], -np.sin(0.2), atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if sum(n for n, task in hardware.calls) != 4:
+        pytest.fail("Unexpected result.")
 
 
 def test_general_torch_layer_defaults_to_configured_qpu_and_preserves_explicit_native_pin(hardware):
     torch = pytest.importorskip("torch")
     layer = oq.torch.QuantumLayer.hardware_efficient(2, 1, device="cpu")
-    assert layer.execution_backend.name == hardware.name
+    if layer.execution_backend.name != hardware.name:
+        pytest.fail("Unexpected result.")
     x = torch.randn(3, 2, requires_grad=True)
     layer(x).sum().backward()
-    assert x.grad is not None and layer.weights.grad is not None and len(hardware.calls) >= 2
+    if not (x.grad is not None and layer.weights.grad is not None and len(hardware.calls) >= 2):
+        pytest.fail("Unexpected result.")
     count = len(hardware.calls)
     native = oq.torch.QuantumLayer.hardware_efficient(2, 1, device="cpu", backend="torch")
-    assert native.execution_backend == "torch"
+    if native.execution_backend != "torch":
+        pytest.fail("Unexpected result.")
     native(x).sum().backward()
     compiled = oq.torch.QuantumLayer.hardware_efficient(
         2, 1, device="cpu", execution_method="pauli"
     )
     compiled(x).sum().backward()
-    assert len(hardware.calls) == count
+    if len(hardware.calls) != count:
+        pytest.fail("Unexpected result.")
 
 
 def test_general_jax_and_flax_layers_default_to_configured_qpu(hardware):
     jax, jnp = pytest.importorskip("jax"), pytest.importorskip("jax.numpy")
     layer = oq.jax.QuantumLayer.hardware_efficient(2, 1)
-    assert layer.execution_backend.name == hardware.name
+    if layer.execution_backend.name != hardware.name:
+        pytest.fail("Unexpected result.")
     weights = layer.init(jax.random.key(6))
     x = jnp.ones((3, 2)) * 0.2
     value, gradient = jax.jit(jax.value_and_grad(lambda w: layer(w, x).sum()))(weights)
-    assert np.isfinite(value) and np.isfinite(gradient).all() and len(hardware.calls) >= 2
+    if not (np.isfinite(value) and np.isfinite(gradient).all() and len(hardware.calls) >= 2):
+        pytest.fail("Unexpected result.")
     count = len(hardware.calls)
     native = oq.jax.QuantumLayer.hardware_efficient(2, 1, backend="jax")
     jax.jit(lambda w: native(w, x))(weights)
-    assert len(hardware.calls) == count
+    if len(hardware.calls) != count:
+        pytest.fail("Unexpected result.")
     pytest.importorskip("flax")
     module = oq.flax.QuantumLayer.hardware_efficient(2, 1)
     variables = module.init(jax.random.key(8), x)
     result = jax.jit(module.apply)(variables, x)
-    np.testing.assert_allclose(result, module.apply(variables, x), atol=1e-6)
-    assert len(hardware.calls) > count
+    if not arrays_close(result, module.apply(variables, x), atol=1e-6):
+        pytest.fail("Numerical results differ.")
+    if not (len(hardware.calls) > count):
+        pytest.fail("Unexpected result.")
 
 
 def test_cpu_topology_cache_is_shared_across_parameter_shift_rows(monkeypatch):
@@ -201,10 +236,12 @@ def test_cpu_topology_cache_is_shared_across_parameter_shift_rows(monkeypatch):
     rows = [{"x": x, "y": x * 0.3} for x in np.linspace(-1, 1, 31)]
     for _ in range(2):
         result = oq.expectations_batch(circuit, obs, rows, backend=cpu)
-        np.testing.assert_allclose(
+        if not arrays_close(
             result, oq.expectations_batch(circuit, obs, rows, backend="numpy"), atol=2e-14
-        )
-    assert len(calls) == 1
+        ):
+            pytest.fail("Numerical results differ.")
+    if len(calls) != 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_estimator_parameter_pubs_transpiles_once_and_caches_no_results():
@@ -233,20 +270,25 @@ def test_estimator_parameter_pubs_transpiles_once_and_caches_no_results():
     rows = [{"x": 0.2}, {"x": -0.4}, {"x": 0.2}]
     obs = (oq.PauliString("XI"), oq.PauliString("ZI"))
     for _ in range(2):
-        np.testing.assert_allclose(
+        if not arrays_close(
             oq.expectations_batch(circuit, obs, rows, backend=provider),
             oq.expectations_batch(circuit, obs, rows, backend="numpy"),
             atol=1e-14,
-        )
-    assert manager.calls == 1 and len(engine.calls) == 2
-    assert all(len(pubs) == 1 and pubs[0][2].shape == (3, 2) for pubs in engine.calls)
+        ):
+            pytest.fail("Numerical results differ.")
+    if not (manager.calls == 1 and len(engine.calls) == 2):
+        pytest.fail("Unexpected result.")
+    if not (all(len(pubs) == 1 and pubs[0][2].shape == (3, 2) for pubs in engine.calls)):
+        pytest.fail("Unexpected result.")
     provider.clear_cache()
     oq.expectations_batch(circuit, obs, rows, backend=provider)
-    assert manager.calls == 2
+    if manager.calls != 2:
+        pytest.fail("Unexpected result.")
     constant = oq.expectations_batch(
         [oq.Circuit(1).x(0)] * 3, (oq.PauliString("Z"),), backend=provider
     )
-    np.testing.assert_allclose(constant, -1)
+    if not arrays_close(constant, -1):
+        pytest.fail("Numerical results differ.")
 
 
 def test_sampler_vectorized_rows_keep_bit_order_and_separate_counts():
@@ -266,10 +308,13 @@ def test_sampler_vectorized_rows_keep_bit_order_and_separate_counts():
     circuit = oq.Circuit(2).ry(oq.Parameter("x"), 0).measure(0, 2).measure(1, 0)
     rows = [{"x": 0.0}, {"x": np.pi}, {"x": 0.0}]
     results = oq.execute_batch(circuit, rows, backend=provider, shots=19)
-    assert [r.counts for r in results] == [{"000": 19}, {"001": 19}, {"000": 19}]
-    assert len(engine.pubs) == 1 and engine.pubs[0][1].shape == (3, 1)
+    if [r.counts for r in results] != [{"000": 19}, {"001": 19}, {"000": 19}]:
+        pytest.fail("Unexpected result.")
+    if not (len(engine.pubs) == 1 and engine.pubs[0][1].shape == (3, 1)):
+        pytest.fail("Unexpected result.")
     results = oq.execute_batch([oq.Circuit(1).x(0)] * 3, backend=provider, shots=7)
-    assert [r.counts for r in results] == [{"1": 7}] * 3
+    if [r.counts for r in results] != [{"1": 7}] * 3:
+        pytest.fail("Unexpected result.")
 
 
 def test_actual_cuda_native_readouts_and_sampling_when_hardware_is_available():
@@ -279,23 +324,27 @@ def test_actual_cuda_native_readouts_and_sampling_when_hardware_is_available():
     circuit = oq.Circuit(3).ry(oq.Parameter("x"), 0).rzz(0.2, 0, 1).cx(1, 2)
     rows = [{"x": float(x)} for x in np.linspace(-1, 1, 17)]
     obs = (oq.PauliString("XII"), oq.PauliString("ZII"))
-    np.testing.assert_allclose(
+    if not arrays_close(
         oq.expectations_batch(circuit, obs, rows, backend="gpu"),
         oq.expectations_batch(circuit, obs, rows, backend="numpy"),
         atol=1e-13,
-    )
-    assert oq.sample(oq.Circuit(2).x(0), 23, backend="gpu") == {"10": 23}
+    ):
+        pytest.fail("Numerical results differ.")
+    if oq.sample(oq.Circuit(2).x(0), 23, backend="gpu") != {"10": 23}:
+        pytest.fail("Unexpected result.")
     measured = oq.Circuit(1).ry(oq.Parameter("x"), 0)
     counts = oq.execute_batch(
         measured, [{"x": 0.0}, {"x": np.pi}, {"x": 0.0}], backend="gpu", shots=23
     )
-    assert [r.counts for r in counts] == [{"0": 23}, {"1": 23}, {"0": 23}]
+    if [r.counts for r in counts] != [{"0": 23}, {"1": 23}, {"0": 23}]:
+        pytest.fail("Unexpected result.")
     states = [oq.Circuit(1).ry(x, 0).with_global_phase(x * 0.4) for x in (0.2, 0.3, 0.4)]
     actual = oq.execute_batch(states, backend="gpu")
     for result, circuit in zip(actual, states, strict=True):
-        np.testing.assert_allclose(
+        if not arrays_close(
             result.statevector, oq.statevector(circuit, backend="numpy"), atol=1e-14
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 def test_accelerator_batch_template_preserves_full_complex_phase_on_native_tensors():
@@ -310,5 +359,7 @@ def test_accelerator_batch_template_preserves_full_complex_phase_on_native_tenso
         circuits, oq.ExecutionOptions(), backend="torch", like=torch.empty((), dtype=torch.float64)
     )
     reference = np.stack([oq.statevector(c, backend="numpy") for c in circuits])
-    assert values.device.type == "cpu" and values.shape == (3, 4)
-    np.testing.assert_allclose(values.numpy(), reference, atol=1e-14)
+    if not (values.device.type == "cpu" and values.shape == (3, 4)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(values.numpy(), reference, atol=1e-14):
+        pytest.fail("Numerical results differ.")

@@ -1,18 +1,26 @@
 import json
 
+import pytest
+
 from openqml.cli import main
 
 
 def test_doctor_and_cli_conversion(tmp_path, capsys):
-    assert main(["doctor"]) == 0
-    assert json.loads(capsys.readouterr().out)["openqml"] == "installed"
+    if main(["doctor"]) != 0:
+        pytest.fail("Unexpected result.")
+    if json.loads(capsys.readouterr().out)["openqml"] != "installed":
+        pytest.fail("Unexpected result.")
     source, output = tmp_path / "bell.qasm", tmp_path / "bell.json"
     source.write_text("OPENQASM 3.0; qubit[2] q; h q[0]; cx q[0],q[1];")
     argv = ["convert", str(source), "--from", "openqasm3", "--to", "json", "-o", str(output)]
-    assert main(argv) == 0
-    assert json.loads(output.read_text())["num_qubits"] == 2
-    assert main(argv) == 2
-    assert main(argv + ["--force"]) == 0
+    if main(argv) != 0:
+        pytest.fail("Unexpected result.")
+    if json.loads(output.read_text())["num_qubits"] != 2:
+        pytest.fail("Unexpected result.")
+    if main(argv) != 2:
+        pytest.fail("Unexpected result.")
+    if main(argv + ["--force"]) != 0:
+        pytest.fail("Unexpected result.")
 
 
 def test_cli_inspection_optimization_and_diagnostics(tmp_path, capsys):
@@ -20,10 +28,12 @@ def test_cli_inspection_optimization_and_diagnostics(tmp_path, capsys):
 
     source, destination = tmp_path / "circuit.json", tmp_path / "optimized.json"
     source.write_text(Circuit(2).h(0).x(1).x(1).crx(0.43, 0, 1).to_json())
-    assert main(["inspect", str(source), "--from", "json"]) == 0
+    if main(["inspect", str(source), "--from", "json"]) != 0:
+        pytest.fail("Unexpected result.")
     inspected = json.loads(capsys.readouterr().out)
-    assert inspected["gates"] == 4 and inspected["num_qubits"] == 2
-    assert (
+    if not (inspected["gates"] == 4 and inspected["num_qubits"] == 2):
+        pytest.fail("Unexpected result.")
+    if not (
         main(
             [
                 "optimize",
@@ -37,15 +47,18 @@ def test_cli_inspection_optimization_and_diagnostics(tmp_path, capsys):
             ]
         )
         == 0
-    )
+    ):
+        pytest.fail("Unexpected result.")
     optimized = Circuit.from_json(destination.read_text())
-    assert {op.name for op in optimized.operations} <= {"p", "ry", "cz"}
-    assert (
-        main(["convert", str(source), "--from", "json", "--to", "openqasm3", "--diagnostics"]) == 0
-    )
+    if not ({op.name for op in optimized.operations} <= {"p", "ry", "cz"}):
+        pytest.fail("Unexpected result.")
+    if main(["convert", str(source), "--from", "json", "--to", "openqasm3", "--diagnostics"]) != 0:
+        pytest.fail("Unexpected result.")
     captured = capsys.readouterr()
-    assert captured.out.startswith("OPENQASM 3.0;")
-    assert json.loads(captured.err)[0]["code"] == "EXACT_GATE_DECOMPOSITION"
+    if not (captured.out.startswith("OPENQASM 3.0;")):
+        pytest.fail("Unexpected result.")
+    if json.loads(captured.err)[0]["code"] != "EXACT_GATE_DECOMPOSITION":
+        pytest.fail("Unexpected result.")
 
 
 def test_doctor_reports_availability_without_release_labels(monkeypatch, capsys):
@@ -59,8 +72,11 @@ def test_doctor_reports_availability_without_release_labels(monkeypatch, capsys)
         return "release-marker"
 
     monkeypatch.setattr(cli, "version", metadata)
-    assert main(["doctor"]) == 0
+    if main(["doctor"]) != 0:
+        pytest.fail("Unexpected result.")
     output = capsys.readouterr().out
     data = json.loads(output)
-    assert data["openqml"] == data["torch"] == "installed"
-    assert data["flax"] == "missing" and "release-marker" not in output
+    if not (data["openqml"] == data["torch"] == "installed"):
+        pytest.fail("Unexpected result.")
+    if not (data["flax"] == "missing" and "release-marker" not in output):
+        pytest.fail("Unexpected result.")

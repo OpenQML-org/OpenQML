@@ -21,6 +21,7 @@ from openqml import (
     plan_conversion,
     statevector,
 )
+from tests._comparison import arrays_close, tensors_close
 
 
 def source_spec():
@@ -53,27 +54,35 @@ def test_substitution_is_simultaneous_for_swaps_chains_and_self_references():
     ):
         result = source.substitute(mapping)
         expected = np.exp(1j * phase) * np.array([np.cos(angle / 2), np.sin(angle / 2)])
-        np.testing.assert_allclose(statevector(result, values), expected, atol=1e-12)
-        assert Circuit.from_json(result.to_json()) == result
-    assert source.to_json() == snapshot
-    assert source.substitute({}) is source
+        if not arrays_close(statevector(result, values), expected, atol=1e-12):
+            pytest.fail("Numerical results differ.")
+        if Circuit.from_json(result.to_json()) != result:
+            pytest.fail("Unexpected result.")
+    if source.to_json() != snapshot:
+        pytest.fail("Unexpected result.")
+    if source.substitute({}) is not source:
+        pytest.fail("Unexpected result.")
 
 
 def test_nonlinear_tying_preserves_readouts_phase_and_symbolic_chain_rule():
     source = source_spec()
     snapshot = source.to_json()
     result = adapted_spec(source)
-    assert result.input_parameters == ("feature",)
-    assert result.weight_parameters == ("gain",)
-    assert result.observables == source.observables
+    if result.input_parameters != ("feature",):
+        pytest.fail("Unexpected result.")
+    if result.weight_parameters != ("gain",):
+        pytest.fail("Unexpected result.")
+    if result.observables != source.observables:
+        pytest.fail("Unexpected result.")
     x, g = 0.3, -0.4
     angle = np.sin(x) + x * g + g**2
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(result.circuit, {"feature": x, "gain": g}),
         np.exp(1j * g**2 / 7) * np.array([np.cos(angle / 2), np.sin(angle / 2)]),
         atol=1e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         parameter_shift_jacobian(
             result.circuit,
             result.observables,
@@ -82,9 +91,12 @@ def test_nonlinear_tying_preserves_readouts_phase_and_symbolic_chain_rule():
         )[0],
         [[-0.7 * np.sin(angle) * (np.cos(x) + g), -0.7 * np.sin(angle) * (x + 2 * g)]],
         atol=1e-12,
-    )
-    assert LayerSpec.from_json(result.to_json()) == result
-    assert source.to_json() == snapshot
+    ):
+        pytest.fail("Numerical results differ.")
+    if LayerSpec.from_json(result.to_json()) != result:
+        pytest.fail("Unexpected result.")
+    if source.to_json() != snapshot:
+        pytest.fail("Unexpected result.")
 
 
 def test_substitution_preserves_nested_feedback_channels_and_all_branch_phases():
@@ -115,16 +127,23 @@ def test_substitution_preserves_nested_feedback_channels_and_all_branch_phases()
         .with_global_phase(x * g / 3)
     )
     bound = result.bind({"feature": x, "gain": g})
-    assert bound.num_clbits == 4 and bound.operations[2].condition == source.operations[2].condition
-    np.testing.assert_allclose(bound.global_phase.constant, x * g / 3)
+    if not (
+        bound.num_clbits == 4 and bound.operations[2].condition == source.operations[2].condition
+    ):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(bound.global_phase.constant, x * g / 3):
+        pytest.fail("Numerical results differ.")
     for actual, wanted in zip(
         bound.operations[2].blocks, expected.operations[2].blocks, strict=True
     ):
-        np.testing.assert_allclose(actual.global_phase.constant, wanted.global_phase.constant)
-    np.testing.assert_allclose(density_matrix(bound), density_matrix(expected), atol=1e-12)
+        if not arrays_close(actual.global_phase.constant, wanted.global_phase.constant):
+            pytest.fail("Numerical results differ.")
+    if not arrays_close(density_matrix(bound), density_matrix(expected), atol=1e-12):
+        pytest.fail("Numerical results differ.")
     plan = plan_conversion(result, target="openqasm3")
     diagnostic = next(d for d in plan.diagnostics if d.code == "CHANNEL_UNSUPPORTED")
-    assert diagnostic.location == "operations[2].blocks[0].operations[1]"
+    if diagnostic.location != "operations[2].blocks[0].operations[1]":
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="CHANNEL_UNSUPPORTED"):
         plan.export()
 
@@ -137,12 +156,14 @@ def test_symbol_rewrites_reuse_unmodified_matrix_and_kraus_operations():
         .ry(Parameter("angle"), 0)
     )
     result = source.substitute({"angle": Parameter("weight").sin()})
-    assert all(result.operations[i] is source.operations[i] for i in (0, 1))
-    np.testing.assert_allclose(
+    if not (all(result.operations[i] is source.operations[i] for i in (0, 1))):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         density_matrix(result, {"weight": 0.3}),
         density_matrix(source, {"angle": np.sin(0.3)}),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -167,7 +188,8 @@ def test_invalid_substitution_contracts_fail_without_changing_source(mapping):
     snapshot = source.to_json()
     with pytest.raises(ValidationError):
         source.substitute(mapping)
-    assert source.to_json() == snapshot
+    if source.to_json() != snapshot:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -198,16 +220,22 @@ def test_partial_binding_prunes_folded_symbols_and_preserves_remaining_order():
         ("b", "a"),
     )
     result = spec.bind({"x": np.float64(0)})
-    assert result.input_parameters == ("y",) and result.weight_parameters == ("b",)
-    np.testing.assert_allclose(
+    if not (result.input_parameters == ("y",) and result.weight_parameters == ("b",)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         expectations(result.circuit, result.observables, {"y": 0.2, "b": 0.3}),
         [np.cos(0.5)],
         atol=1e-12,
-    )
-    assert result.bind({"y": 0.2, "b": 0.3}).circuit.parameters == ()
-    assert LayerSpec.from_json(result.to_json()) == result
-    assert spec.bind({}) == spec
-    assert spec.input_parameters == ("y", "x") and spec.weight_parameters == ("b", "a")
+    ):
+        pytest.fail("Numerical results differ.")
+    if result.bind({"y": 0.2, "b": 0.3}).circuit.parameters != ():
+        pytest.fail("Unexpected result.")
+    if LayerSpec.from_json(result.to_json()) != result:
+        pytest.fail("Unexpected result.")
+    if spec.bind({}) != spec:
+        pytest.fail("Unexpected result.")
+    if not (spec.input_parameters == ("y", "x") and spec.weight_parameters == ("b", "a")):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -233,19 +261,26 @@ def test_freezing_uses_saved_precision_and_retains_named_weights_and_source(dtyp
     source = LayerCheckpoint(source_spec(), {"alpha": 0.123456789, "beta": -0.35}, dtype)
     snapshot = source.to_json()
     result = source.freeze(name for name in ("alpha",))
-    assert result.dtype == dtype and result.spec.weight_parameters == ("beta",)
-    assert result.bindings == {"beta": source.bindings["beta"]}
+    if not (result.dtype == dtype and result.spec.weight_parameters == ("beta",)):
+        pytest.fail("Unexpected result.")
+    if result.bindings != {"beta": source.bindings["beta"]}:
+        pytest.fail("Unexpected result.")
     original = source.bindings | {"feature": 0.4}
     frozen = result.bindings | {"feature": 0.4}
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(result.spec.circuit, frozen),
         statevector(source.spec.circuit, original),
         atol=1e-12,
-    )
-    assert LayerCheckpoint.from_json(result.to_json()) == result
-    assert source.freeze([]) == source and source.freeze(["beta", "alpha"]) == source.freeze()
-    assert source.freeze().weights == source.freeze().spec.weight_parameters == ()
-    assert source.to_json() == snapshot
+    ):
+        pytest.fail("Numerical results differ.")
+    if LayerCheckpoint.from_json(result.to_json()) != result:
+        pytest.fail("Unexpected result.")
+    if not (source.freeze([]) == source and source.freeze(["beta", "alpha"]) == source.freeze()):
+        pytest.fail("Unexpected result.")
+    if not (source.freeze().weights == source.freeze().spec.weight_parameters == ()):
+        pytest.fail("Unexpected result.")
+    if source.to_json() != snapshot:
+        pytest.fail("Unexpected result.")
 
 
 def test_freezing_can_eliminate_inputs_and_canceled_weight_symbols():
@@ -254,8 +289,10 @@ def test_freezing_can_eliminate_inputs_and_canceled_weight_symbols():
         LayerSpec(Circuit(1).ry(a * (x + b), 0), ("feature",), ("beta", "alpha")), [0.3, 0.0]
     )
     result = source.freeze(["alpha"])
-    assert result.spec.input_parameters == result.spec.weight_parameters == result.weights == ()
-    np.testing.assert_allclose(expectations(result.spec.circuit, result.spec.observables), [1.0])
+    if not (result.spec.input_parameters == result.spec.weight_parameters == result.weights == ()):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(expectations(result.spec.circuit, result.spec.observables), [1.0]):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -289,22 +326,25 @@ def test_imported_symbols_can_be_retied_and_exported_without_phase_loss(framewor
         source_options={"parser": "builtin"} if framework == "openqasm3" else {},
     ).value
     bindings = {"feature": 0.3, "gain": -0.4}
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(restored, bindings), statevector(adapted_spec().circuit, bindings), atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_fully_bound_adapted_circuit_roundtrips_pennylane_and_unbound_is_diagnosed():
     pytest.importorskip("pennylane")
     result = adapted_spec()
     plan = plan_conversion(result.circuit, target="pennylane")
-    assert any(d.code == "UNBOUND_PARAMETER" for d in plan.diagnostics)
+    if not (any(d.code == "UNBOUND_PARAMETER" for d in plan.diagnostics)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="UNBOUND_PARAMETER"):
         plan.export()
     bound = result.bind({"feature": 0.3, "gain": -0.4})
     native = convert(bound.circuit, target="pennylane").value
     restored = convert(native, target="ir").value
-    np.testing.assert_allclose(statevector(restored), statevector(bound.circuit), atol=1e-12)
+    if not arrays_close(statevector(restored), statevector(bound.circuit), atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "numpy"])
@@ -324,18 +364,21 @@ def test_torch_reparameterized_broadcasts_accumulate_native_and_bridge_gradients
     actual = layer.functional(weights, inputs)
     angle = torch.sin(inputs) + inputs * weights + weights**2
     expected = 0.7 * torch.cos(angle) - 0.2
-    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+    if not tensors_close(actual, expected, atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")
     got = torch.autograd.grad(actual.sum(), (weights, inputs), create_graph=backend == "torch")
     want = torch.autograd.grad(expected.sum(), (weights, inputs), create_graph=backend == "torch")
     for a, b in zip(got, want, strict=True):
-        torch.testing.assert_close(a, b, atol=1e-12, rtol=1e-12)
+        if not tensors_close(a, b, atol=1e-12, rtol=1e-12):
+            pytest.fail("Numerical results differ.")
     if backend == "torch":
-        torch.testing.assert_close(
+        if not tensors_close(
             torch.autograd.grad(got[0].sum(), weights)[0],
             torch.autograd.grad(want[0].sum(), weights)[0],
             atol=1e-12,
             rtol=1e-12,
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["jax", "numpy"])
@@ -358,19 +401,22 @@ def test_jax_reparameterized_broadcasts_jit_grad_and_native_curvature(backend):
         def reference(w, x):
             return 0.7 * jnp.cos(jnp.sin(x) + x * w + w**2) - 0.2
 
-        np.testing.assert_allclose(
+        if not arrays_close(
             jax.jit(layer)(weights, inputs), reference(weights, inputs), atol=1e-12
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         actual = jax.jit(jax.grad(lambda w, x: layer(w, x).sum(), argnums=(0, 1)))(weights, inputs)
         expected = jax.grad(lambda w, x: reference(w, x).sum(), argnums=(0, 1))(weights, inputs)
         for a, b in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(a, b, atol=1e-12)
+            if not arrays_close(a, b, atol=1e-12):
+                pytest.fail("Numerical results differ.")
         if backend == "jax":
-            np.testing.assert_allclose(
+            if not arrays_close(
                 jax.jit(jax.hessian(lambda w: layer(w, inputs).sum()))(weights),
                 jax.hessian(lambda w: reference(w, inputs).sum())(weights),
                 atol=1e-12,
-            )
+            ):
+                pytest.fail("Numerical results differ.")
 
 
 def test_frozen_checkpoint_resumes_joint_torch_training_and_exports_constants():
@@ -391,20 +437,24 @@ def test_frozen_checkpoint_resumes_joint_torch_training_and_exports_constants():
         optimizer.zero_grad()
         model(torch.ones(3, 2, dtype=torch.float64)).square().mean().backward()
         optimizer.step()
-    assert all(not torch.equal(a, b) for a, b in zip(initial, model.parameters(), strict=True))
+    if not (all(not torch.equal(a, b) for a, b in zip(initial, model.parameters(), strict=True))):
+        pytest.fail("Unexpected result.")
     trained = quantum.checkpoint()
-    assert trained.spec == checkpoint.spec and set(trained.bindings) == {"beta"}
+    if not (trained.spec == checkpoint.spec and set(trained.bindings) == {"beta"}):
+        pytest.fail("Unexpected result.")
     exported = convert(trained.spec.circuit, target="openqasm3")
-    assert "alpha" not in exported.value
+    if "alpha" in exported.value:
+        pytest.fail("Unexpected result.")
     restored = convert(
         exported.value, source="openqasm3", target="ir", source_options={"parser": "builtin"}
     ).value
     values = trained.bindings | {"feature": 0.4}
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(restored, values),
         statevector(source.spec.circuit, values | {"alpha": source.bindings["alpha"]}),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "numpy"])
@@ -417,11 +467,14 @@ def test_fully_frozen_torch_layers_keep_input_gradients_and_empty_weight_gradien
     inputs = torch.tensor([[0.2], [0.4], [-0.3]], dtype=torch.float64, requires_grad=True)
     output = layer(inputs)
     reference = 0.7 * torch.cos(inputs + sum(source.weights)) - 0.2
-    torch.testing.assert_close(output, reference, atol=1e-12, rtol=1e-12)
+    if not tensors_close(output, reference, atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")
     actual = torch.autograd.grad(output.sum(), (inputs, layer.weights))
     expected = torch.autograd.grad(reference.sum(), inputs)[0]
-    torch.testing.assert_close(actual[0], expected, atol=1e-12, rtol=1e-12)
-    assert actual[1].shape == (0,)
+    if not tensors_close(actual[0], expected, atol=1e-12, rtol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if actual[1].shape != (0,):
+        pytest.fail("Unexpected result.")
 
 
 def test_partially_and_fully_frozen_checkpoints_transfer_into_jax_and_flax():
@@ -450,10 +503,10 @@ def test_partially_and_fully_frozen_checkpoints_transfer_into_jax_and_flax():
                     for x in (0.2, 0.4)
                 ]
             )
-            np.testing.assert_allclose(jax.jit(layer)(weights, inputs), expected, atol=1e-12)
-            np.testing.assert_allclose(
-                jax.jit(module.apply)(variables, inputs), expected, atol=1e-12
-            )
+            if not arrays_close(jax.jit(layer)(weights, inputs), expected, atol=1e-12):
+                pytest.fail("Numerical results differ.")
+            if not arrays_close(jax.jit(module.apply)(variables, inputs), expected, atol=1e-12):
+                pytest.fail("Numerical results differ.")
             params = {
                 "quantum": variables["params"],
                 "encoder": jnp.array([[0.5]], dtype=jnp.float64),
@@ -468,6 +521,9 @@ def test_partially_and_fully_frozen_checkpoints_transfer_into_jax_and_flax():
             gradients = jax.jit(jax.grad(loss))(params)
             updates, _ = optimizer.update(gradients, optimizer.init(params), params)
             updated = optax.apply_updates(params, updates)
-            assert float(loss(updated)) < float(loss(params))
-            assert gradients["quantum"]["weights"].shape == weights.shape
-            assert module.to_spec() == checkpoint.spec
+            if not (float(loss(updated)) < float(loss(params))):
+                pytest.fail("Unexpected result.")
+            if gradients["quantum"]["weights"].shape != weights.shape:
+                pytest.fail("Unexpected result.")
+            if module.to_spec() != checkpoint.spec:
+                pytest.fail("Unexpected result.")

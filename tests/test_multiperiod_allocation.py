@@ -5,6 +5,7 @@ import pytest
 
 import openqml as oq
 from openqml.finance import AllocationPlan, FactorRisk, MultiPeriodPlan, ScenarioPlan
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def _risk(horizon=3, assets=3):
@@ -41,19 +42,24 @@ def test_coupled_horizon_matches_independent_dense_kkt_and_uses_future_predictio
     plan = MultiPeriodPlan(ridge=0.1, turnover=0.4, tolerance=1e-10)
     result = plan.solve(mean, risk, previous=previous)
     expected = _dense(mean, risk, previous, 0.4, 0.1)
-    np.testing.assert_allclose(result.weights, expected, atol=1e-10)
-    assert result.converged and result.residual < 1e-10
-    np.testing.assert_array_equal(result.first_weights, result.weights[0])
+    if not arrays_close(result.weights, expected, atol=1e-10):
+        pytest.fail("Numerical results differ.")
+    if not (result.converged and result.residual < 1e-10):
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(result.first_weights, result.weights[0]):
+        pytest.fail("Numerical results differ.")
     changed = mean.copy()
     changed[-1, 0] += 0.1
-    assert (
+    if not (
         np.linalg.norm(
             plan.solve(changed, risk, previous=previous).first_weights - result.first_weights
         )
         > 0.001
-    )
+    ):
+        pytest.fail("Unexpected result.")
     profile = MultiPeriodPlan(max_work=100_000_000_000).resource_profile(64, 1024, 4)
-    assert profile["primal_workspace_bytes"] < 256 * 2**20
+    if not (profile["primal_workspace_bytes"] < 256 * 2**20):
+        pytest.fail("Unexpected result.")
 
 
 def test_jacobi_solves_a_scaled_diagonal_in_the_budget_tangent_space():
@@ -68,17 +74,21 @@ def test_jacobi_solves_a_scaled_diagonal_in_the_budget_tangent_space():
     ops = Ops(diagonal)
     rhs = product(diagonal, factors, mass, np.asarray(0.0), free, expected, ops)
     result = solve(diagonal, factors, mass, np.asarray(0.0), free, rhs, 1, 1e-10, ops)
-    np.testing.assert_allclose(result, expected, rtol=2e-9, atol=1e-10)
+    if not arrays_close(result, expected, rtol=2e-9, atol=1e-10):
+        pytest.fail("Numerical results differ.")
 
 
 def test_caps_zero_and_full_budgets_batching_and_stationary_risk():
     risk = FactorRisk(np.zeros(3), np.empty((0, 3)), np.empty(0), np.ones(3) * 0.2)
     mean = np.array([[[10, 1, -10], [10, 1, -10]], [[-10, 1, 10], [-10, 1, 10]]], dtype=float)
     result = MultiPeriodPlan(ridge=0.1).solve(mean, risk, caps=[0.6, 0.3, 0.1], budget=[0, 1])
-    np.testing.assert_allclose(result.weights[:, 0], 0, atol=1e-10)
-    np.testing.assert_allclose(result.weights[:, 1], [[0.6, 0.3, 0.1]] * 2, atol=1e-10)
+    if not arrays_close(result.weights[:, 0], 0, atol=1e-10):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.weights[:, 1], [[0.6, 0.3, 0.1]] * 2, atol=1e-10):
+        pytest.fail("Numerical results differ.")
     single = MultiPeriodPlan(ridge=0.1, turnover=0).solve(mean[:, :1], risk, caps=0.7)
-    np.testing.assert_allclose(single.weights.sum(-1), 1, atol=1e-10)
+    if not arrays_close(single.weights.sum(-1), 1, atol=1e-10):
+        pytest.fail("Numerical results differ.")
 
 
 def test_position_caps_cannot_expand_a_single_asset_universe():
@@ -114,17 +124,22 @@ def test_native_horizon_gradients_match_finite_changes_in_risk_and_turnover(back
     if backend == "torch":
         value.requires_grad_()
         gradient = lib.autograd.grad(function(value), value)[0].detach().numpy()
-        assert lib.autograd.gradcheck(function, (value,), eps=1e-5, atol=1e-5)
-        assert lib.autograd.gradgradcheck(function, (value,), eps=1e-5, atol=1e-5)
+        if not (lib.autograd.gradcheck(function, (value,), eps=1e-5, atol=1e-5)):
+            pytest.fail("Unexpected result.")
+        if not (lib.autograd.gradgradcheck(function, (value,), eps=1e-5, atol=1e-5)):
+            pytest.fail("Unexpected result.")
     else:
         gradient = np.asarray(lib.jit(lib.grad(function))(value))
-        np.testing.assert_allclose(lib.jit(function)(value), function(value), rtol=1e-5)
-        assert np.isfinite(np.asarray(lib.jit(lib.jacfwd(lib.grad(function)))(value))).all()
+        if not arrays_close(lib.jit(function)(value), function(value), rtol=1e-5):
+            pytest.fail("Numerical results differ.")
+        if not (np.isfinite(np.asarray(lib.jit(lib.jacfwd(lib.grad(function)))(value))).all()):
+            pytest.fail("Unexpected result.")
     expected = []
     for i in range(4):
         direction = xp.asarray(np.eye(4)[i] * 0.001, dtype=dtype)
         expected.append(float((function(value + direction) - function(value - direction)) / 0.002))
-    np.testing.assert_allclose(gradient, expected, rtol=0.02, atol=3e-5)
+    if not arrays_close(gradient, expected, rtol=0.02, atol=3e-5):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_horizon_fullgraph_and_forward_derivative():
@@ -140,18 +155,21 @@ def test_torch_horizon_fullgraph_and_forward_derivative():
 
     actual = torch.compile(function, backend="aot_eager", fullgraph=True)(mean)
     expected = function(mean)
-    torch.testing.assert_close(actual, expected)
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
     tangent = torch.tensor([[0.3, 0.1, -0.4], [0.7, -0.2, 0.4]], dtype=mean.dtype)
-    torch.testing.assert_close(
+    if not tensors_close(
         torch.func.jvp(function, (mean,), (tangent,))[1],
         (function(mean + 1e-5 * tangent) - function(mean - 1e-5 * tangent)) / 2e-5,
         rtol=1e-4,
         atol=1e-7,
-    )
-    torch.testing.assert_close(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(
         torch.autograd.grad(actual.square().sum(), mean)[0],
         torch.autograd.grad(expected.square().sum(), mean)[0],
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -181,12 +199,14 @@ def test_born_path_probabilities_train_through_horizon_decision(backend):
         gradient = lib.autograd.grad(loss(logits), logits)[0].detach().numpy()
     else:
         gradient = np.asarray(lib.jit(lib.grad(loss))(logits))
-    assert np.isfinite(gradient).all() and np.linalg.norm(gradient) > 1e-5
+    if not (np.isfinite(gradient).all() and np.linalg.norm(gradient) > 1e-5):
+        pytest.fail("Unexpected result.")
     expected = []
     for i in range(4):
         direction = xp.asarray(np.eye(4)[i] * 0.001, dtype=dtype)
         expected.append(float((loss(logits + direction) - loss(logits - direction)) / 0.002))
-    np.testing.assert_allclose(gradient, expected, rtol=0.02, atol=2e-6)
+    if not arrays_close(gradient, expected, rtol=0.02, atol=2e-6):
+        pytest.fail("Numerical results differ.")
 
 
 def test_horizon_rejects_infeasible_domains_and_exhausted_solver_budgets():

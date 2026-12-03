@@ -18,6 +18,7 @@ from openqml import (
     parameter_shift_jacobian,
     statevector,
 )
+from tests._comparison import arrays_close, tensors_close
 
 
 def blocks():
@@ -38,37 +39,48 @@ def test_independent_namespaces_preserve_order_phase_readouts_and_sources():
     right = LayerSpec(right.circuit.with_global_phase(-Parameter("v") / 9), ("x",), ("v",))
     original = left.to_json(), right.to_json()
     result = left.compose(right, prefix="tail")
-    assert result.input_parameters == ("x", "tail_x")
-    assert result.weight_parameters == ("w", "tail_v")
-    assert result.observables == left.observables
+    if result.input_parameters != ("x", "tail_x"):
+        pytest.fail("Unexpected result.")
+    if result.weight_parameters != ("w", "tail_v"):
+        pytest.fail("Unexpected result.")
+    if result.observables != left.observables:
+        pytest.fail("Unexpected result.")
     values = {"x": 0.3, "tail_x": 0.4, "w": 0.2, "tail_v": -0.1}
     angle = sum(values.values())
     phase = values["x"] / 3 - values["tail_v"] / 9
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(result.circuit, values),
         np.exp(1j * phase) * np.array([np.cos(angle / 2), np.sin(angle / 2)]),
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         expectations(result.circuit, result.observables, values), [0.7 * np.cos(angle) - 0.2]
-    )
-    assert (left.to_json(), right.to_json()) == original
-    assert LayerSpec.from_json(result.to_json()) == result
-    assert left.compose(right, prefix="tail", observables=(PauliString("X"),)).observables == (
-        PauliString("X"),
-    )
+    ):
+        pytest.fail("Numerical results differ.")
+    if (left.to_json(), right.to_json()) != original:
+        pytest.fail("Unexpected result.")
+    if LayerSpec.from_json(result.to_json()) != result:
+        pytest.fail("Unexpected result.")
+    if not (
+        left.compose(right, prefix="tail", observables=(PauliString("X"),)).observables
+        == (PauliString("X"),)
+    ):
+        pytest.fail("Unexpected result.")
 
 
 def test_explicit_shared_parameters_accumulate_each_occurrence():
     left, right = blocks()
     result = left.compose(right, shared_inputs={"x": "x"}, shared_weights={"v": "w"})
-    assert result.input_parameters == ("x",) and result.weight_parameters == ("w",)
+    if not (result.input_parameters == ("x",) and result.weight_parameters == ("w",)):
+        pytest.fail("Unexpected result.")
     rows = [{"x": 0.3, "w": 0.2}, {"x": -0.4, "w": 0.6}]
     jacobian = parameter_shift_jacobian(
         result.circuit, result.observables, rows, parameters=("x", "w")
     )
     for row, derivatives in zip(rows, jacobian, strict=True):
         expected = -2 * np.sin(2 * (row["x"] + row["w"]))
-        np.testing.assert_allclose(derivatives, [[expected, expected]], atol=1e-12)
+        if not arrays_close(derivatives, [[expected, expected]], atol=1e-12):
+            pytest.fail("Numerical results differ.")
 
 
 def test_reusing_a_namespace_requires_explicit_sharing():
@@ -78,12 +90,15 @@ def test_reusing_a_namespace_requires_explicit_sharing():
         first.compose(right)
     reused = first.compose(right, shared_inputs={"x": "block_x"}, shared_weights={"v": "block_v"})
     values = {"x": 0.2, "w": 0.3, "block_x": 0.4, "block_v": -0.1}
-    np.testing.assert_allclose(
+    if not arrays_close(
         expectations(reused.circuit, reused.observables, values),
         [np.cos(values["x"] + values["w"] + 2 * (values["block_x"] + values["block_v"]))],
-    )
-    assert reused.input_parameters == first.input_parameters
-    assert reused.weight_parameters == first.weight_parameters
+    ):
+        pytest.fail("Numerical results differ.")
+    if reused.input_parameters != first.input_parameters:
+        pytest.fail("Unexpected result.")
+    if reused.weight_parameters != first.weight_parameters:
+        pytest.fail("Unexpected result.")
 
 
 def test_nested_feedback_wire_mapping_matches_physical_density_evolution():
@@ -104,12 +119,14 @@ def test_nested_feedback_wire_mapping_matches_physical_density_evolution():
         .measure(0, 2)
         .if_else(ClassicalCondition((2,), 1), Circuit(3).rx(0.4, 0).with_global_phase(0.2))
     )
-    assert result.circuit.num_clbits == 3 and result.observables == left.observables
-    np.testing.assert_allclose(
+    if not (result.circuit.num_clbits == 3 and result.observables == left.observables):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         density_matrix(result.circuit, {"x": 0.7, "feedback_w": 0.4}),
         density_matrix(expected),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     exported = convert(result.circuit, target="openqasm3")
     restored = convert(
         exported.value,
@@ -117,11 +134,12 @@ def test_nested_feedback_wire_mapping_matches_physical_density_evolution():
         target="ir",
         source_options={"parser": "builtin"},
     ).value
-    np.testing.assert_allclose(
+    if not arrays_close(
         density_matrix(restored, {exported.parameter_map.get("x", "x"): 0.7, "feedback_w": 0.4}),
         density_matrix(expected),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -135,8 +153,10 @@ def test_checkpoint_composition_preserves_trained_values_by_source_order(dtype):
     )
     source = left.to_json(), right.to_json()
     result = left.compose(right, prefix="tail")
-    assert result.spec.weight_parameters == ("zeta", "alpha", "tail_b", "tail_a")
-    assert result.weights == left.weights + right.weights
+    if result.spec.weight_parameters != ("zeta", "alpha", "tail_b", "tail_a"):
+        pytest.fail("Unexpected result.")
+    if result.weights != left.weights + right.weights:
+        pytest.fail("Unexpected result.")
     z, a = left.weights
     b, v = right.weights
 
@@ -148,18 +168,20 @@ def test_checkpoint_composition_preserves_trained_values_by_source_order(dtype):
     rx = np.array([[np.cos(a / 2), -1j * np.sin(a / 2)], [-1j * np.sin(a / 2), np.cos(a / 2)]])
     rz = np.diag([np.exp(-0.5j * b), np.exp(0.5j * b)])
     expected = ry(v) @ rz @ rx @ ry(z) @ np.array([1, 0])
-    np.testing.assert_allclose(
-        statevector(result.spec.circuit, result.bindings), expected, atol=1e-12
-    )
-    assert LayerCheckpoint.from_json(result.to_json()) == result
-    assert (left.to_json(), right.to_json()) == source
+    if not arrays_close(statevector(result.spec.circuit, result.bindings), expected, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if LayerCheckpoint.from_json(result.to_json()) != result:
+        pytest.fail("Unexpected result.")
+    if (left.to_json(), right.to_json()) != source:
+        pytest.fail("Unexpected result.")
 
 
 def test_checkpoint_sharing_requires_equal_values_and_precision():
     left, right = blocks()
     first, second = LayerCheckpoint(left, [0.2]), LayerCheckpoint(right, [0.2])
     sharing = {"shared_inputs": {"x": "x"}, "shared_weights": {"v": "w"}}
-    assert first.compose(second, **sharing).bindings == {"w": 0.2}
+    if first.compose(second, **sharing).bindings != {"w": 0.2}:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError, match="conflicting values"):
         first.compose(LayerCheckpoint(right, [0.3]), **sharing)
     with pytest.raises(ValidationError, match="precision must match"):
@@ -174,9 +196,12 @@ def test_phase_cancellation_drops_inactive_symbols_from_portable_interface():
     result = LayerCheckpoint(left, [0.3]).compose(
         LayerCheckpoint(right, [0.3]), shared_weights={"q": "p"}
     )
-    assert result.spec.weight_parameters == result.weights == ()
-    assert result.spec.circuit.parameters == ()
-    np.testing.assert_allclose(statevector(result.spec.circuit), [1, 0])
+    if not (result.spec.weight_parameters == result.weights == ()):
+        pytest.fail("Unexpected result.")
+    if result.spec.circuit.parameters != ():
+        pytest.fail("Unexpected result.")
+    if not arrays_close(statevector(result.spec.circuit), [1, 0]):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -229,17 +254,19 @@ def test_native_blocks_compose_through_the_shared_ir(framework):
     bindings = {"feature": 0.3, "weight": 0.2} | (
         {} if framework == "pennylane" else {"tail_v": 0.4}
     )
-    np.testing.assert_allclose(
+    if not arrays_close(
         expectations(result.circuit, result.observables, bindings),
         [np.cos(0.4) * np.cos(0.5)],
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     c, s, a, b = np.cos(0.5 / 2), np.sin(0.5 / 2), np.cos(0.4 / 2), np.sin(0.4 / 2)
-    np.testing.assert_allclose(
+    if not arrays_close(
         statevector(result.circuit, bindings),
         np.exp(0.2j) * np.array([a * c - 1j * b * s, -1j * b * c + a * s]),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_qiskit_and_cirq_blocks_share_inputs_without_aliasing_weights():
@@ -249,11 +276,11 @@ def test_qiskit_and_cirq_blocks_share_inputs_without_aliasing_weights():
     left = LayerSpec.from_program(convert(left.circuit, target="qiskit").value, ["x"])
     right = LayerSpec.from_program(convert(right.circuit, target="cirq").value, ["x"])
     result = left.compose(right, prefix="ansatz", shared_inputs={"x": "x"})
-    assert result.weight_parameters == ("w", "ansatz_v")
+    if result.weight_parameters != ("w", "ansatz_v"):
+        pytest.fail("Unexpected result.")
     values = {"x": 0.3, "w": 0.2, "ansatz_v": -0.4}
-    np.testing.assert_allclose(
-        expectations(result.circuit, result.observables, values), [np.cos(0.4)]
-    )
+    if not arrays_close(expectations(result.circuit, result.observables, values), [np.cos(0.4)]):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("interface", ["torch", "jax"])
@@ -277,19 +304,20 @@ def test_composed_checkpoint_joint_gradients_hessians_and_chunking(interface, ba
         layer = QuantumLayer.from_checkpoint(checkpoint, **options)
         x = torch.linspace(0.1, 0.7, 6, dtype=layer.weights.dtype).reshape(2, 3, 1).requires_grad_()
         actual, expected = layer(x), torch.cos(2 * (x + layer.weights))
-        torch.testing.assert_close(actual, expected)
+        if not tensors_close(actual, expected):
+            pytest.fail("Numerical results differ.")
         for a, b in zip(
             torch.autograd.grad(actual.square().sum(), (x, layer.weights)),
             torch.autograd.grad(expected.square().sum(), (x, layer.weights)),
             strict=True,
         ):
-            torch.testing.assert_close(a, b)
+            if not tensors_close(a, b):
+                pytest.fail("Numerical results differ.")
         if backend == "native":
             first = torch.autograd.grad(layer(x).sum(), layer.weights, create_graph=True)[0]
             second = torch.autograd.grad(first.sum(), layer.weights)[0]
-            torch.testing.assert_close(
-                second, -4 * torch.cos(2 * (x + layer.weights)).sum(0).sum(0)
-            )
+            if not tensors_close(second, -4 * torch.cos(2 * (x + layer.weights)).sum(0).sum(0)):
+                pytest.fail("Numerical results differ.")
     else:
         import jax
         import jax.numpy as jnp
@@ -299,7 +327,8 @@ def test_composed_checkpoint_joint_gradients_hessians_and_chunking(interface, ba
         layer, weights = QuantumLayer.from_checkpoint(checkpoint, **options)
         x = jnp.linspace(0.1, 0.7, 6, dtype=weights.dtype).reshape(2, 3, 1)
         expected = jnp.cos(2 * (x + weights))
-        np.testing.assert_allclose(jax.jit(layer)(weights, x), expected, atol=3e-7)
+        if not arrays_close(jax.jit(layer)(weights, x), expected, atol=3e-7):
+            pytest.fail("Numerical results differ.")
         actual_grad = jax.jit(jax.grad(lambda w, a: jnp.square(layer(w, a)).sum(), argnums=(0, 1)))(
             weights, x
         )
@@ -307,16 +336,17 @@ def test_composed_checkpoint_joint_gradients_hessians_and_chunking(interface, ba
             lambda w, a: jnp.square(jnp.cos(2 * (a + w))).sum(), argnums=(0, 1)
         )(weights, x)
         for a, b in zip(actual_grad, expected_grad, strict=True):
-            np.testing.assert_allclose(a, b, atol=4e-6)
+            if not arrays_close(a, b, atol=4e-6):
+                pytest.fail("Numerical results differ.")
         _, tangent = jax.jit(layer.jvp)(
             weights, x, jnp.full_like(weights, 0.3), jnp.full_like(x, -0.1)
         )
-        np.testing.assert_allclose(tangent, -0.4 * jnp.sin(2 * (x + weights)), atol=3e-7)
+        if not arrays_close(tangent, -0.4 * jnp.sin(2 * (x + weights)), atol=3e-7):
+            pytest.fail("Numerical results differ.")
         if backend == "native":
             hessian = jax.jit(jax.hessian(lambda w: layer(w, x).sum()))(weights)
-            np.testing.assert_allclose(
-                hessian, [[-4 * jnp.cos(2 * (x + weights)).sum()]], atol=4e-6
-            )
+            if not arrays_close(hessian, [[-4 * jnp.cos(2 * (x + weights)).sum()]], atol=4e-6):
+                pytest.fail("Numerical results differ.")
 
 
 def test_composed_torch_layer_shares_a_classical_optimizer():
@@ -333,8 +363,10 @@ def test_composed_torch_layer_shares_a_classical_optimizer():
     loss = model(data).square().mean()
     loss.backward()
     optimizer.step()
-    assert float(model(data).square().mean().detach()) < float(loss.detach())
-    assert all(not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True))
+    if not (float(model(data).square().mean().detach()) < float(loss.detach())):
+        pytest.fail("Unexpected result.")
+    if not (all(not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True))):
+        pytest.fail("Unexpected result.")
 
 
 def test_composed_flax_checkpoint_and_classical_parameters_share_one_tree():
@@ -354,9 +386,10 @@ def test_composed_flax_checkpoint_and_classical_parameters_share_one_tree():
     )
     module, restored = QuantumLayer.from_checkpoint(checkpoint, checkpoint_interval=2)
     x = jnp.array([[0.3], [0.7]], dtype=module.dtype)
-    np.testing.assert_allclose(
+    if not arrays_close(
         module.apply(restored, x), jnp.cos(2 * (x + restored["params"]["weights"])), atol=3e-7
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
     class Model(nn.Module):
         @nn.compact
@@ -376,10 +409,14 @@ def test_composed_flax_checkpoint_and_classical_parameters_share_one_tree():
     optimizer = optax.sgd(0.01)
     updates, _ = optimizer.update(gradients, optimizer.init(params), params)
     updated = optax.apply_updates(params, updates)
-    assert float(loss(updated)) < float(loss(params))
-    assert all(
-        not np.array_equal(a, b)
-        for a, b in zip(
-            jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(updated), strict=True
+    if not (float(loss(updated)) < float(loss(params))):
+        pytest.fail("Unexpected result.")
+    if not (
+        all(
+            not np.array_equal(a, b)
+            for a, b in zip(
+                jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(updated), strict=True
+            )
         )
-    )
+    ):
+        pytest.fail("Unexpected result.")

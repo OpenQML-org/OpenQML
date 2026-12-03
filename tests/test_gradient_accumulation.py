@@ -1,7 +1,7 @@
-import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def test_torch_nonfinite_rejection_and_optimizer_rng_resume(tmp_path):
@@ -22,14 +22,18 @@ def test_torch_nonfinite_rejection_and_optimizer_rng_resume(tmp_path):
     weights = [p.detach().clone() for p in model.parameters()]
     trainer.load(tmp_path / "training.pt")
     resumed = trainer.step(batch, objective)
-    assert resumed["loss"] == expected["loss"]
+    if resumed["loss"] != expected["loss"]:
+        pytest.fail("Unexpected result.")
     for p, value in zip(model.parameters(), weights, strict=True):
-        torch.testing.assert_close(p, value, atol=0, rtol=0)
+        if not tensors_close(p, value, atol=0, rtol=0):
+            pytest.fail("Numerical results differ.")
     before = [p.detach().clone() for p in model.parameters()]
     result = trainer.step(batch, lambda m, b: m(b).mean() * float("nan"))
-    assert result["skipped"] and result["updates"] == 2
+    if not (result["skipped"] and result["updates"] == 2):
+        pytest.fail("Unexpected result.")
     for p, value in zip(model.parameters(), before, strict=True):
-        torch.testing.assert_close(p, value, atol=0, rtol=0)
+        if not tensors_close(p, value, atol=0, rtol=0):
+            pytest.fail("Numerical results differ.")
 
 
 def test_jax_scan_weighted_gradients_and_auxiliary_metrics():
@@ -47,9 +51,12 @@ def test_jax_scan_weighted_gradients_and_auxiliary_metrics():
         actual, grad, count = jax.jit(
             lambda p, b, size=size: oq.jax.accumulate_gradients(loss, p, b, microbatch_size=size)
         )(params, batch)
-        assert int(count) == 7
-        np.testing.assert_allclose(actual, value, rtol=2e-6)
-        np.testing.assert_allclose(grad["w"], gradient["w"], rtol=2e-6)
+        if int(count) != 7:
+            pytest.fail("Unexpected result.")
+        if not arrays_close(actual, value, rtol=2e-6):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(grad["w"], gradient["w"], rtol=2e-6):
+            pytest.fail("Numerical results differ.")
     optimizer = optax.sgd(0.1)
 
     def auxiliary(p, b):
@@ -59,10 +66,15 @@ def test_jax_scan_weighted_gradients_and_auxiliary_metrics():
         optimizer, auxiliary, microbatch_size=3, max_grad_norm=None, has_aux=True
     )
     updated, _, metrics = step(params, optimizer.init(params), batch)
-    np.testing.assert_allclose(updated["w"], params["w"] - 0.1 * gradient["w"], rtol=1e-6)
-    np.testing.assert_allclose(metrics["target"], batch["y"].mean(), rtol=1e-6)
-    assert float(metrics["constant"]) == 0.25
+    if not arrays_close(updated["w"], params["w"] - 0.1 * gradient["w"], rtol=1e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(metrics["target"], batch["y"].mean(), rtol=1e-6):
+        pytest.fail("Numerical results differ.")
+    if float(metrics["constant"]) != 0.25:
+        pytest.fail("Unexpected result.")
     bad = oq.jax.make_train_step(optimizer, lambda p, b: loss(p, b) * jnp.nan)
     updated, _, metrics = bad(params, optimizer.init(params), batch)
-    assert bool(metrics["skipped"])
-    np.testing.assert_array_equal(updated["w"], params["w"])
+    if not (bool(metrics["skipped"])):
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(updated["w"], params["w"]):
+        pytest.fail("Numerical results differ.")

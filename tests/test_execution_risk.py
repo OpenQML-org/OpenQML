@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 RETURNS = np.array([[-0.12, -0.03], [0.04, -0.08], [0.1, 0.02], [-0.05, 0.01]])
 PROBABILITIES = np.array([0.2, 0.3, 0.4, 0.1])
@@ -19,10 +20,13 @@ def test_fully_invested_no_trade_boundary_keeps_weight_derivative(native_x64):
 
     value = torch.tensor([0.5, 0.5], dtype=torch.float64, requires_grad=True)
     derivative = torch.autograd.grad(evaluate(value), value)[0]
-    np.testing.assert_allclose(derivative, [1, 0], atol=1e-13)
+    if not arrays_close(derivative, [1, 0], atol=1e-13):
+        pytest.fail("Numerical results differ.")
     point = jnp.array([0.5, 0.5])
-    np.testing.assert_allclose(jax.grad(evaluate)(point), [1, 0], atol=1e-13)
-    np.testing.assert_allclose(jax.hessian(evaluate)(point), np.zeros((2, 2)), atol=1e-13)
+    if not arrays_close(jax.grad(evaluate)(point), [1, 0], atol=1e-13):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(jax.hessian(evaluate)(point), np.zeros((2, 2)), atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def _risk(loss, p, level, measure, margin):
@@ -111,14 +115,21 @@ def test_sorted_quadratic_projection_matches_independent_feasible_prefix(
             else:
                 high = midpoint
         expected = (low + high) / 2
-    assert result.scale == pytest.approx(expected, abs=4e-13)
+    if result.scale != pytest.approx(expected, abs=4e-13):
+        pytest.fail("Unexpected result.")
     risk, cash, cost = evaluate(float(result.scale))
-    assert result.robust_risk == pytest.approx(risk, abs=2e-14)
-    assert result.cash == pytest.approx(cash, abs=2e-14)
-    assert result.costs == pytest.approx(cost, abs=2e-14)
-    assert risk <= 0.015 + 2e-14 and cash >= -2e-14
-    assert result.positions.sum() + result.cash + result.costs == pytest.approx(1, abs=2e-14)
-    np.testing.assert_allclose(result.weights * (1 - result.costs), result.positions, atol=2e-14)
+    if result.robust_risk != pytest.approx(risk, abs=2e-14):
+        pytest.fail("Unexpected result.")
+    if result.cash != pytest.approx(cash, abs=2e-14):
+        pytest.fail("Unexpected result.")
+    if result.costs != pytest.approx(cost, abs=2e-14):
+        pytest.fail("Unexpected result.")
+    if not (risk <= 0.015 + 2e-14 and cash >= -2e-14):
+        pytest.fail("Unexpected result.")
+    if result.positions.sum() + result.cash + result.costs != pytest.approx(1, abs=2e-14):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result.weights * (1 - result.costs), result.positions, atol=2e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_funding_bound_context_batches_and_zero_proposals():
@@ -126,14 +137,17 @@ def test_funding_bound_context_batches_and_zero_proposals():
     w = np.array([[0.4, 0.6], [0.0, 0.9]])
     result = f.execution_risk_projection(w, np.zeros((3, 2)), previous=0, fees=0.01, budget=0.5)
     expected = np.minimum(1, 1 / ((1 + 0.01) * w.sum(-1)))
-    np.testing.assert_allclose(result.scale, expected, atol=2e-15)
-    np.testing.assert_allclose(result.cash, 1 - expected * w.sum(-1) * (1 + 0.01), atol=2e-15)
-    assert (
+    if not arrays_close(result.scale, expected, atol=2e-15):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.cash, 1 - expected * w.sum(-1) * (1 + 0.01), atol=2e-15):
+        pytest.fail("Numerical results differ.")
+    if not (
         f.execution_risk_projection(
             [0.0, 0.0], RETURNS, previous=[0.2, 0.3], budget=0.02
         ).positions.sum()
         == 0
-    )
+    ):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("measure,level", [("cvar", 0.8), ("expectile", 0.9)])
@@ -163,10 +177,12 @@ def test_returned_post_cost_targets_match_self_financing_ledger(measure, level):
     ledger = f.SelfFinancingPlan(fees=fee, impact=impact).rollout(
         RETURNS[:, None, :], target, state=state, cash_returns=0.003
     )
-    np.testing.assert_allclose(ledger.costs[:, 0], result.costs, atol=3e-14)
+    if not arrays_close(ledger.costs[:, 0], result.costs, atol=3e-14):
+        pytest.fail("Numerical results differ.")
     loss = 1 - ledger.wealth[:, 0]
     nominal = _risk(loss, np.ones(count) / count, level, measure, 0)
-    assert nominal == pytest.approx(float(result.nominal_risk), abs=4e-14)
+    if nominal != pytest.approx(float(result.nominal_risk), abs=4e-14):
+        pytest.fail("Unexpected result.")
 
 
 def _objective(values, backend):
@@ -199,8 +215,10 @@ def test_quantum_probabilities_fees_impact_and_radius_keep_native_derivatives(ba
     values = xp.asarray(base, dtype=dtype)
     if backend == "torch":
         values.requires_grad_()
-        assert lib.autograd.gradcheck(lambda v: _objective(v, backend), (values,))
-        assert lib.autograd.gradgradcheck(lambda v: _objective(v, backend), (values,))
+        if not (lib.autograd.gradcheck(lambda v: _objective(v, backend), (values,))):
+            pytest.fail("Unexpected result.")
+        if not (lib.autograd.gradgradcheck(lambda v: _objective(v, backend), (values,))):
+            pytest.fail("Unexpected result.")
         gradient = lib.autograd.grad(_objective(values, backend), values)[0].detach().numpy()
     else:
         gradient = np.asarray(lib.jit(lib.grad(lambda v: _objective(v, backend)))(values))
@@ -235,8 +253,10 @@ def test_quantum_probabilities_fees_impact_and_radius_keep_native_derivatives(ba
     for i in range(6):
         delta = np.eye(6)[i] * 1e-6
         expected.append((reference(base + delta) - reference(base - delta)) / 2e-6)
-    assert np.isfinite(gradient).all() and (np.abs(gradient) > 1e-8).all()
-    np.testing.assert_allclose(gradient, expected, rtol=3e-3, atol=3e-7)
+    if not (np.isfinite(gradient).all() and (np.abs(gradient) > 1e-8).all()):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(gradient, expected, rtol=3e-3, atol=3e-7):
+        pytest.fail("Numerical results differ.")
 
 
 def test_zero_initial_impact_has_a_nonzero_correct_one_sided_derivative():
@@ -257,8 +277,10 @@ def test_zero_initial_impact_has_a_nonzero_correct_one_sided_derivative():
 
     gradient = torch.autograd.grad(objective(impact), impact)[0]
     difference = (objective(torch.tensor(1e-6, dtype=impact.dtype)) - objective(impact)) / 1e-6
-    assert abs(float(gradient)) > 1e-5
-    torch.testing.assert_close(gradient, difference, rtol=2e-4, atol=1e-7)
+    if not (abs(float(gradient)) > 1e-5):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(gradient, difference, rtol=2e-4, atol=1e-7):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -272,7 +294,8 @@ def test_compiled_funding_checks_survive_native_execution(backend):
         **({"compiler": "eager", "fullgraph": True} if backend == "torch" else {}),
     )
     result = run(xp.asarray([0.4, 0.5]))
-    assert float(result.robust_risk) <= 0.015 + 1e-6
+    if not (float(result.robust_risk) <= 0.015 + 1e-6):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         run(xp.asarray([-0.4, 0.5]))
 
@@ -306,6 +329,9 @@ def test_execution_accepts_a_funded_interval_with_two_infeasible_endpoints():
         [0.8], [[-0.1]], previous=[0.6], fees=0, impact=0.3, budget=bound
     )
     expected = (0.208 + np.sqrt(0.208**2 - 4 * 0.192 * (0.108 - bound))) / (2 * 0.192)
-    np.testing.assert_allclose(result.scale, expected, atol=1e-12)
-    np.testing.assert_allclose(result.robust_risk, bound, atol=1e-12)
-    np.testing.assert_allclose(result.positions.sum() + result.cash + result.costs, 1)
+    if not arrays_close(result.scale, expected, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.robust_risk, bound, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.positions.sum() + result.cash + result.costs, 1):
+        pytest.fail("Numerical results differ.")

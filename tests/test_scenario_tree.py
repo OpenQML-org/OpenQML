@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal
 
 PATHS = np.array(
     [
@@ -111,7 +112,8 @@ def test_tree_wealth_risk_and_costs_match_independent_conditional_bisection_and_
         cash.append(balance * before[node])
         costs.append(cost * before[node])
         scales.append(scale)
-        assert risk <= options["budget"] + 1e-10
+        if not (risk <= options["budget"] + 1e-10):
+            pytest.fail("Unexpected result.")
     terminal = np.array(
         [
             np.sum(positions[1 + i // 2] * (1 + PATHS[i, 1]))
@@ -124,13 +126,18 @@ def test_tree_wealth_risk_and_costs_match_independent_conditional_bisection_and_
         [_risk(losses[:2], P[:2], level, measure), _risk(losses[2:], P[2:], level, measure)]
     )
     expected_risk = _risk(conditional, np.array([P[:2].sum(), P[2:].sum()]), level, measure)
-    np.testing.assert_allclose(result.terminal_wealth, terminal, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(result.costs[:3], costs, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(result.scale, scales, rtol=1e-12, atol=1e-12)
-    assert float(result.risk.value) == pytest.approx(expected_risk, abs=1e-12)
-    np.testing.assert_allclose(
+    if not arrays_close(result.terminal_wealth, terminal, rtol=1e-12, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.costs[:3], costs, rtol=1e-12, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.scale, scales, rtol=1e-12, atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if float(result.risk.value) != pytest.approx(expected_risk, abs=1e-12):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         result.positions.sum(-1) + result.cash + result.costs, result.wealth, atol=2e-15
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     ledger = oq.finance.SelfFinancingPlan(fees=options["fees"], impact=options["impact"])
     for i in range(4):
         branch = 1 + i // 2
@@ -141,20 +148,25 @@ def test_tree_wealth_risk_and_costs_match_independent_conditional_bisection_and_
             initial_weights=options["previous"],
             cash_returns=[0, options["cash_returns"], options["cash_returns"]],
         )
-        assert account.wealth[-1] == pytest.approx(terminal[i], abs=2e-12)
+        if account.wealth[-1] != pytest.approx(terminal[i], abs=2e-12):
+            pytest.fail("Unexpected result.")
 
 
 def test_nested_tail_risk_is_time_consistent_and_distinct_from_terminal_cvar():
     plan = oq.finance.ScenarioTreePlan(PATHS, NODES)
     losses = np.array([0.0, 10.0, 4.0, 4.0])
     nested = plan.nested_risk(losses, [0.25] * 4, confidence=0.5)
-    assert nested.value == pytest.approx(10.0)
-    assert oq.finance.expected_shortfall(losses, confidence=0.5) == pytest.approx(7.0)
+    if nested.value != pytest.approx(10.0):
+        pytest.fail("Unexpected result.")
+    if oq.finance.expected_shortfall(losses, confidence=0.5) != pytest.approx(7.0):
+        pytest.fail("Unexpected result.")
     for measure, level in (("cvar", 0), ("expectile", 0.5)):
         actual = plan.nested_risk(losses, P, risk_measure=measure, confidence=level)
-        assert actual.value == pytest.approx(np.dot(losses, P))
+        if actual.value != pytest.approx(np.dot(losses, P)):
+            pytest.fail("Unexpected result.")
     empty = plan.nested_risk(losses, [0, 0, 0.3, 0.7], confidence=0.5)
-    assert np.isfinite(empty.node_values).all() and empty.value == pytest.approx(4.0)
+    if not (np.isfinite(empty.node_values).all() and empty.value == pytest.approx(4.0)):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -191,17 +203,21 @@ def test_batched_causal_policies_keep_native_quantum_probabilities_and_higher_de
 
     if backend == "torch":
         value.requires_grad_()
-        assert lib.autograd.gradcheck(objective, (value,))
-        assert lib.autograd.gradgradcheck(objective, (value,))
+        if not (lib.autograd.gradcheck(objective, (value,))):
+            pytest.fail("Unexpected result.")
+        if not (lib.autograd.gradgradcheck(objective, (value,))):
+            pytest.fail("Unexpected result.")
         gradient = lib.autograd.grad(objective(value), value)[0].detach().numpy()
     else:
         gradient = np.asarray(lib.jit(lib.grad(objective))(value))
-    assert np.isfinite(gradient).all() and (np.abs(gradient) > 1e-8).all()
+    if not (np.isfinite(gradient).all() and (np.abs(gradient) > 1e-8).all()):
+        pytest.fail("Unexpected result.")
     p = xp.asarray(np.stack((P, P[::-1])), dtype=dtype)
     result = plan.rollout(
         xp.asarray(W, dtype=dtype), p, budget=xp.asarray([[0.1], [0.2]], dtype=dtype)
     )
-    assert result.terminal_wealth.shape == (2, 4) and result.positions.shape == (2, 7, 2)
+    if not (result.terminal_wealth.shape == (2, 4) and result.positions.shape == (2, 7, 2)):
+        pytest.fail("Unexpected result.")
 
 
 def test_learned_transport_metric_selects_native_execution_for_host_policies():
@@ -211,10 +227,13 @@ def test_learned_transport_metric_selects_native_execution_for_host_policies():
     result = tree.rollout(
         W, P, radius=0.001, budget=0.1, transport_metric=oq.finance.WassersteinMetric(diagonal)
     )
-    assert isinstance(result.terminal_wealth, torch.Tensor)
-    assert result.terminal_wealth.shape == (2, 4)
+    if not (isinstance(result.terminal_wealth, torch.Tensor)):
+        pytest.fail("Unexpected result.")
+    if result.terminal_wealth.shape != (2, 4):
+        pytest.fail("Unexpected result.")
     gradient = torch.autograd.grad(result.robust_risk.sum(), diagonal)[0]
-    assert torch.isfinite(gradient).all() and (gradient.abs() > 1e-8).all()
+    if not (torch.isfinite(gradient).all() and (gradient.abs() > 1e-8).all()):
+        pytest.fail("Unexpected result.")
 
 
 def test_tree_rejects_incompatible_information_and_preserves_bankruptcy():
@@ -234,9 +253,12 @@ def test_tree_rejects_incompatible_information_and_preserves_bankruptcy():
     paths[:2, 0] = -1
     tree = oq.finance.ScenarioTreePlan(paths, NODES)
     result = tree.rollout([[1.0, 0.0]] * 3, P, previous=[1, 0], fees=0, budget=2)
-    np.testing.assert_array_equal(result.terminal_wealth[:2], 0)
-    assert result.scale[1] == 0 and result.robust_risk[1] == 0
-    assert np.isfinite(result.risk.node_values).all()
+    if not arrays_equal(result.terminal_wealth[:2], 0):
+        pytest.fail("Numerical results differ.")
+    if not (result.scale[1] == 0 and result.robust_risk[1] == 0):
+        pytest.fail("Unexpected result.")
+    if not (np.isfinite(result.risk.node_values).all()):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -250,6 +272,7 @@ def test_tree_checks_survive_native_compilation(backend):
         **({"compiler": "eager", "fullgraph": True} if backend == "torch" else {}),
     )
     value = call(xp.asarray(W))
-    assert np.isfinite(np.asarray(value.risk.value)).all()
+    if not (np.isfinite(np.asarray(value.risk.value)).all()):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         call(xp.asarray(-W))

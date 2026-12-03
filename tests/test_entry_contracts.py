@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 @pytest.mark.parametrize(
@@ -48,7 +49,8 @@ def test_expression_preserves_real_scalars_and_checks_affine_broadcasts():
     from openqml.ir.parameters import expression
 
     x, y = oq.Parameter("x"), oq.Parameter("y")
-    assert expression(x).evaluate({"x": Fraction(1, 4)}) == 0.25
+    if expression(x).evaluate({"x": Fraction(1, 4)}) != 0.25:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="broadcast"):
         (x + y).evaluate({"x": np.ones(2), "y": np.ones(3)})
     with pytest.raises(oq.ValidationError, match="finite real precision"):
@@ -82,9 +84,8 @@ def test_expression_checks_native_dtypes_without_detaching_gradients(framework):
         invalid = [jnp.asarray(True), jnp.asarray(1j)]
         first, second = jnp.ones(2), jnp.ones(3)
     angle = np.sin(0.3) + 0.06
-    np.testing.assert_allclose(
-        actual, [np.cos(angle), -np.sin(angle) * (np.cos(0.3) + 0.2)], atol=2e-7
-    )
+    if not arrays_close(actual, [np.cos(angle), -np.sin(angle) * (np.cos(0.3) + 0.2)], atol=2e-7):
+        pytest.fail("Numerical results differ.")
     for value in invalid:
         with pytest.raises(oq.ValidationError, match="real numeric"):
             program.evaluate({"x": value, "y": 0.2})
@@ -181,11 +182,16 @@ def test_expression_guards_preserve_mapping_and_iterable_inputs():
 
     value = oq.Expression(terms=iter([("x", 1)]), args=[])
     bindings = MappingProxyType({"x": 0.3})
-    np.testing.assert_allclose(value.sin().evaluate(bindings), np.sin(0.3))
-    assert value.bind(bindings).constant == 0.3
-    assert value.substitute(MappingProxyType({"x": oq.Parameter("y")})).parameters == {"y"}
-    assert oq.Expression(op="sin", args=[oq.Parameter("x")], terms=[]) == value.sin()
-    assert hash(oq.Expression(op="sin", args=[oq.Parameter("x")], terms=[])) == hash(value.sin())
+    if not arrays_close(value.sin().evaluate(bindings), np.sin(0.3)):
+        pytest.fail("Numerical results differ.")
+    if value.bind(bindings).constant != 0.3:
+        pytest.fail("Unexpected result.")
+    if value.substitute(MappingProxyType({"x": oq.Parameter("y")})).parameters != {"y"}:
+        pytest.fail("Unexpected result.")
+    if oq.Expression(op="sin", args=[oq.Parameter("x")], terms=[]) != value.sin():
+        pytest.fail("Unexpected result.")
+    if hash(oq.Expression(op="sin", args=[oq.Parameter("x")], terms=[])) != hash(value.sin()):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("automatic", [True, False])
@@ -202,7 +208,8 @@ def test_automatic_readout_wraps_incompatible_broadcast_before_execution(automat
         oq.expectations(
             circuit, [oq.PauliString("Z")], {"x": np.ones(2), "y": np.ones(3)}, backend=backend
         )
-    assert isinstance(error.value.__cause__, ValueError)
+    if not (isinstance(error.value.__cause__, ValueError)):
+        pytest.fail("Unexpected result.")
 
 
 def test_automatic_readout_retains_multiaxis_broadcast_semantics():
@@ -215,8 +222,10 @@ def test_automatic_readout_retains_multiaxis_broadcast_semantics():
         {"x": a, "y": b},
         backend=oq.PriorityBackend(),
     )
-    assert values.shape == (2, 3, 1)
-    np.testing.assert_allclose(values[..., 0], np.cos(a) * np.cos(b), atol=2e-12)
+    if values.shape != (2, 3, 1):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(values[..., 0], np.cos(a) * np.cos(b), atol=2e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_automatic_readouts_broadcast_explicit_batch_shape():
@@ -224,11 +233,14 @@ def test_automatic_readouts_broadcast_explicit_batch_shape():
     circuit, z = oq.Circuit(1).ry(angle, 0), oq.PauliString("Z")
     bindings = {"angle": np.array([[0.2], [-0.4]])}
     expected = np.broadcast_to(np.cos(bindings["angle"]), (2, 3))
-    np.testing.assert_allclose(oq.expectation(circuit, z, bindings, batch_shape=(1, 3)), expected)
-    np.testing.assert_allclose(
+    if not arrays_close(oq.expectation(circuit, z, bindings, batch_shape=(1, 3)), expected):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         oq.expectations(circuit, (z,), bindings, batch_shape=(1, 3)), expected[..., None]
-    )
-    assert oq.expectation(circuit, z, {"angle": 0.2}, batch_shape=(0, 3)).shape == (0, 3)
+    ):
+        pytest.fail("Numerical results differ.")
+    if oq.expectation(circuit, z, {"angle": 0.2}, batch_shape=(0, 3)).shape != (0, 3):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="bindings"):
         oq.expectation(circuit, z, batch_shape=(0, 3))
     with pytest.raises(oq.ValidationError, match="width"):
@@ -262,7 +274,8 @@ def test_conversion_names_and_sdk_export_types_are_checked_before_import(monkeyp
             oq.convert(oq.Circuit(1), target=name)
     with pytest.raises(oq.ConversionError, match="Supported formats"):
         oq.convert(oq.Circuit(1), target="unknown")
-    assert callable(_common.dependency)
+    if not (callable(_common.dependency)):
+        pytest.fail("Unexpected result.")
 
 
 def test_optional_import_errors_identify_a_missing_transitive_dependency(monkeypatch):
@@ -276,8 +289,10 @@ def test_optional_import_errors_identify_a_missing_transitive_dependency(monkeyp
     monkeypatch.setattr(_dependencies, "import_module", broken)
     with pytest.raises(oq.MissingDependencyError, match="native_extension") as error:
         _dependencies.load_dependency("torch", "torch")
-    assert error.value.__cause__ is cause
-    assert "openqml[torch]" in str(error.value)
+    if error.value.__cause__ is not cause:
+        pytest.fail("Unexpected result.")
+    if "openqml[torch]" not in str(error.value):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.MissingDependencyError, match=r"openqml\[torch\]"):
         oq.compile_circuit(oq.Circuit(1), backend="torch", transform=lambda fn: fn)
 
@@ -297,7 +312,8 @@ def test_financial_risk_types_and_ragged_inputs_have_domain_errors():
     with pytest.raises(oq.ValidationError, match="nonempty finite real"):
         oq.Model().fit([[1, 2], [3]], [0, 1])
     risk = f.FactorRisk([0, 0], [[1, 2]], [0.5], [0.1, 0.2])
-    np.testing.assert_allclose(f.dense_covariance(risk), [[0.6, 1], [1, 2.2]])
+    if not arrays_close(f.dense_covariance(risk), [[0.6, 1], [1, 2.2]]):
+        pytest.fail("Numerical results differ.")
     for vector in (1, []):
         with pytest.raises(oq.ValidationError, match="asset axis"):
             f.covariance_matvec(risk, vector)
@@ -319,6 +335,7 @@ def test_tensor_subclasses_keep_their_framework_and_non_tensor_modules_are_rejec
 
     returns = torch.tensor([[0.01, -0.02], [0.03, 0.01]]).as_subclass(Tensor)
     risk = oq.finance.factor_risk(returns)
-    assert isinstance(risk.mean, torch.Tensor)
+    if not (isinstance(risk.mean, torch.Tensor)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="real numeric"):
         oq.finance.factor_risk(torch.nn.Linear(2, 2))

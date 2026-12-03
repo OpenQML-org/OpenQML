@@ -15,6 +15,7 @@ from openqml import (
     parameter_shift,
     statevector,
 )
+from tests._comparison import arrays_close, tensors_close
 
 
 @pytest.mark.parametrize("topology", ["linear", "ring", "full", "none"])
@@ -28,18 +29,23 @@ def test_reuploading_parameter_ownership_and_topology(topology, path):
         "full": list(combinations(order, 2)),
         "none": [],
     }
-    assert spec.input_parameters == tuple(f"x_{q}" for q in range(6))
-    assert len(spec.weight_parameters) == 36
-    assert [op.qubits for op in spec.circuit.operations if op.name == "cx"] == 2 * edges[topology]
-    assert (
+    if spec.input_parameters != tuple(f"x_{q}" for q in range(6)):
+        pytest.fail("Unexpected result.")
+    if len(spec.weight_parameters) != 36:
+        pytest.fail("Unexpected result.")
+    if [op.qubits for op in spec.circuit.operations if op.name == "cx"] != 2 * edges[topology]:
+        pytest.fail("Unexpected result.")
+    if not (
         sum(
             op.name == "ry" and set(op.params[0].parameters) == {"x_0"}
             for op in spec.circuit.operations
             if op.params
         )
         == 2
-    )
-    assert len(data_reuploading(1, 2, entanglement="ring").circuit.operations) == 8
+    ):
+        pytest.fail("Unexpected result.")
+    if len(data_reuploading(1, 2, entanglement="ring").circuit.operations) != 8:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("order", [(0, 1, 1), (0, 1, 3), (1, 0), (True, 1, 2), {0, 1, 2}])
@@ -62,9 +68,11 @@ def test_native_constructors_forward_the_six_wire_order(interface):
     cls = getattr(oq, interface).QuantumLayer
     for constructor in (cls.data_reuploading, cls.hardware_efficient):
         layer = constructor(6, 1, wire_order=iter(path))
-        assert [op.qubits for op in layer.circuit.operations if op.name == "cx"] == list(
-            pairwise(path)
-        )
+        if not (
+            [op.qubits for op in layer.circuit.operations if op.name == "cx"]
+            == list(pairwise(path))
+        ):
+            pytest.fail("Unexpected result.")
 
 
 def test_reused_input_gradient_and_qasm_roundtrip():
@@ -78,10 +86,12 @@ def test_reused_input_gradient_and_qasm_roundtrip():
     expected = (
         expectation(spec.circuit, observable, plus) - expectation(spec.circuit, observable, minus)
     ) / 2e-6
-    assert gradient["x_0"] == pytest.approx(expected, abs=2e-9)
+    if gradient["x_0"] != pytest.approx(expected, abs=2e-9):
+        pytest.fail("Unexpected result.")
     exported = convert(spec.circuit, target="openqasm3")
     restored = convert(exported.value, source="openqasm3", target="ir").value
-    np.testing.assert_allclose(statevector(restored, values), statevector(spec.circuit, values))
+    if not arrays_close(statevector(restored, values), statevector(spec.circuit, values)):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "numpy"])
@@ -94,12 +104,15 @@ def test_torch_chunking_preserves_outputs_and_shared_gradients(backend):
     chunked = QuantumLayer.from_checkpoint(base.checkpoint(), backend=backend, batch_chunk_size=3)
     inputs = torch.randn(2, 4, 2, dtype=torch.float64, requires_grad=True)
     expected, actual = base(inputs), chunked(inputs)
-    torch.testing.assert_close(actual, expected)
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
     expected_grad = torch.autograd.grad(expected.square().sum(), (inputs, base.weights))
     actual_grad = torch.autograd.grad(actual.square().sum(), (inputs, chunked.weights))
     for left, right in zip(expected_grad, actual_grad, strict=True):
-        torch.testing.assert_close(left, right)
-    assert chunked.to_spec() == base.to_spec()
+        if not tensors_close(left, right):
+            pytest.fail("Numerical results differ.")
+    if chunked.to_spec() != base.to_spec():
+        pytest.fail("Unexpected result.")
 
 
 def test_torch_chunked_hessian_optimizer_and_memory_budget():
@@ -112,13 +125,15 @@ def test_torch_chunked_hessian_optimizer_and_memory_budget():
     inputs.requires_grad_()
     gradient = torch.autograd.grad(layer(inputs).sum(), inputs, create_graph=True)[0]
     hessian = torch.autograd.grad(gradient.sum(), inputs)[0]
-    torch.testing.assert_close(hessian, -torch.cos(inputs + layer.weights))
+    if not tensors_close(hessian, -torch.cos(inputs + layer.weights)):
+        pytest.fail("Numerical results differ.")
     model = torch.nn.Sequential(torch.nn.Linear(2, 1, dtype=torch.float64), layer)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.03)
     before = [p.detach().clone() for p in model.parameters()]
     model(torch.ones(5, 2, dtype=torch.float64)).sum().backward()
     optimizer.step()
-    assert all(not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True))
+    if not (all(not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True))):
+        pytest.fail("Unexpected result.")
     unchunked = QuantumLayer.hardware_efficient(4, 1, max_memory_mb=0.01)
     small = QuantumLayer.from_checkpoint(
         unchunked.checkpoint(), batch_chunk_size=2, max_memory_mb=0.01
@@ -126,7 +141,8 @@ def test_torch_chunked_hessian_optimizer_and_memory_budget():
     batch = torch.zeros(64, 4)
     with pytest.raises(ResourceError):
         unchunked(batch)
-    assert small(batch).shape == (64, 4)
+    if small(batch).shape != (64, 4):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -152,7 +168,8 @@ def test_jax_chunking_jit_vmap_and_gradients(backend):
     chunked = QuantumLayer.from_spec(base.to_spec(), backend=backend, batch_chunk_size=3)
     weights = base.init(jax.random.key(2))
     inputs = jnp.linspace(0.1, 0.7, 16).reshape(2, 4, 2)
-    np.testing.assert_allclose(jax.jit(chunked)(weights, inputs), base(weights, inputs), atol=2e-6)
+    if not arrays_close(jax.jit(chunked)(weights, inputs), base(weights, inputs), atol=2e-6):
+        pytest.fail("Numerical results differ.")
     expected = jax.jit(jax.grad(lambda w, x: jnp.square(base(w, x)).sum(), argnums=(0, 1)))(
         weights, inputs
     )
@@ -160,10 +177,12 @@ def test_jax_chunking_jit_vmap_and_gradients(backend):
         weights, inputs
     )
     for a, b in zip(expected, actual, strict=True):
-        np.testing.assert_allclose(a, b, atol=4e-6)
-    np.testing.assert_allclose(
+        if not arrays_close(a, b, atol=4e-6):
+            pytest.fail("Numerical results differ.")
+    if not arrays_close(
         jax.vmap(lambda x: chunked(weights, x))(inputs), base(weights, inputs), atol=2e-6
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_jax_chunked_higher_derivatives_and_flax_unified_training():
@@ -184,9 +203,11 @@ def test_jax_chunked_higher_derivatives_and_flax_unified_training():
         return layer(w, inputs).sum()
 
     actual = jax.jit(jax.hessian(loss))(weights)
-    np.testing.assert_allclose(actual[0, 0], -jnp.cos(inputs + weights).sum(), atol=2e-6)
+    if not arrays_close(actual[0, 0], -jnp.cos(inputs + weights).sum(), atol=2e-6):
+        pytest.fail("Numerical results differ.")
     _, tangent = jax.jit(lambda w: jax.jvp(loss, (w,), (jnp.ones_like(w),)))(weights)
-    np.testing.assert_allclose(tangent, -jnp.sin(inputs + weights).sum(), atol=2e-6)
+    if not arrays_close(tangent, -jnp.sin(inputs + weights).sum(), atol=2e-6):
+        pytest.fail("Numerical results differ.")
 
     class Model(nn.Module):
         @nn.compact
@@ -206,5 +227,7 @@ def test_jax_chunked_higher_derivatives_and_flax_unified_training():
     optimizer = optax.adam(0.01)
     updates, _ = optimizer.update(gradients, optimizer.init(params), params)
     updated = optax.apply_updates(params, updates)
-    assert float(loss_fn(updated)) < float(loss_fn(params))
-    assert all(np.isfinite(g).all() for g in jax.tree_util.tree_leaves(gradients))
+    if not (float(loss_fn(updated)) < float(loss_fn(params))):
+        pytest.fail("Unexpected result.")
+    if not (all(np.isfinite(g).all() for g in jax.tree_util.tree_leaves(gradients))):
+        pytest.fail("Unexpected result.")

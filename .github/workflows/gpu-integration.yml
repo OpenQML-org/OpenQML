@@ -20,8 +20,10 @@ jobs:
         run: |
           python - <<'PY'
           import torch
-          assert torch.cuda.is_available(), 'A physical CUDA GPU is required'
-          assert torch.cuda.get_device_capability()[0] >= 8, 'The native kernels require SM80 or newer'
+          if not torch.cuda.is_available():
+              raise SystemExit('A physical CUDA GPU is required.')
+          if torch.cuda.get_device_capability()[0] < 8:
+              raise SystemExit('The native kernels require SM80 or newer.')
           PY
       - name: Verify CUDA execution and resident financial gradients
         env:

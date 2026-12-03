@@ -1,9 +1,9 @@
 """Recomputation must reduce retained tensors while preserving native autodiff."""
 
-import numpy as np
 import pytest
 
 from openqml import Circuit, Parameter, PauliString, ValidationError, statevector
+from tests._comparison import arrays_close, tensors_close
 
 
 def circuit():
@@ -34,11 +34,15 @@ def test_torch_recomputation_gradients_hessian_and_saved_tensor_memory():
 
     left, left_grad, ordinary_bytes = evaluate(ordinary)
     right, right_grad, recompute_bytes = evaluate(recompute)
-    torch.testing.assert_close(left, right)
+    if not tensors_close(left, right):
+        pytest.fail("Numerical results differ.")
     for a, b in zip(left_grad, right_grad, strict=True):
-        torch.testing.assert_close(a, b)
-    assert recompute_bytes < ordinary_bytes * 0.6
-    assert recompute.to_spec() == ordinary.to_spec()
+        if not tensors_close(a, b):
+            pytest.fail("Numerical results differ.")
+    if not (recompute_bytes < ordinary_bytes * 0.6):
+        pytest.fail("Unexpected result.")
+    if recompute.to_spec() != ordinary.to_spec():
+        pytest.fail("Unexpected result.")
 
     layer = QuantumLayer(
         circuit(), ["x"], ["w"], dtype=torch.float64, checkpoint_interval=2, batch_chunk_size=2
@@ -53,9 +57,11 @@ def test_torch_recomputation_gradients_hessian_and_saved_tensor_memory():
         if candidate is layer:
             actual = second
         else:
-            torch.testing.assert_close(actual, second)
+            if not tensors_close(actual, second):
+                pytest.fail("Numerical results differ.")
     compiled = torch.compile(layer.functional, backend="eager", fullgraph=True)
-    torch.testing.assert_close(compiled(w, inputs), base.functional(w, inputs))
+    if not tensors_close(compiled(w, inputs), base.functional(w, inputs)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_recomputation_preserves_forward_ad_and_no_grad_inference():
@@ -68,10 +74,13 @@ def test_torch_recomputation_preserves_forward_ad_and_no_grad_inference():
     with torch.autograd.forward_ad.dual_level():
         result = layer.functional(torch.autograd.forward_ad.make_dual(w, torch.ones_like(w)), x)
         primal, tangent = torch.autograd.forward_ad.unpack_dual(result)
-    torch.testing.assert_close(primal, torch.cos(w + x))
-    torch.testing.assert_close(tangent, -torch.sin(w + x))
+    if not tensors_close(primal, torch.cos(w + x)):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(tangent, -torch.sin(w + x)):
+        pytest.fail("Numerical results differ.")
     with torch.no_grad():
-        torch.testing.assert_close(layer.functional(w, x), torch.cos(w + x))
+        if not tensors_close(layer.functional(w, x), torch.cos(w + x)):
+            pytest.fail("Numerical results differ.")
 
 
 def test_jax_recomputation_jit_vmap_gradients_hessian_and_flax():
@@ -83,10 +92,10 @@ def test_jax_recomputation_jit_vmap_gradients_hessian_and_flax():
     base = QuantumLayer(circuit(), ["x"], ["w"])
     layer = QuantumLayer.from_spec(base.to_spec(), checkpoint_interval=2, batch_chunk_size=2)
     w, x = jnp.array([[[0.2]], [[0.4]]]), jnp.array([[0.3], [0.7], [0.9]])
-    np.testing.assert_allclose(jax.jit(layer)(w, x), base(w, x), atol=3e-7)
-    np.testing.assert_allclose(
-        jax.jit(jax.vmap(layer, in_axes=(0, None)))(w, x), base(w, x), atol=3e-7
-    )
+    if not arrays_close(jax.jit(layer)(w, x), base(w, x), atol=3e-7):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(jax.jit(jax.vmap(layer, in_axes=(0, None)))(w, x), base(w, x), atol=3e-7):
+        pytest.fail("Numerical results differ.")
 
     def loss(candidate):
         return lambda a, b: jnp.square(candidate(a, b)).sum()
@@ -97,7 +106,8 @@ def test_jax_recomputation_jit_vmap_gradients_hessian_and_flax():
         for a, b in zip(
             jax.tree_util.tree_leaves(actual), jax.tree_util.tree_leaves(expected), strict=True
         ):
-            np.testing.assert_allclose(a, b, atol=3e-6)
+            if not arrays_close(a, b, atol=3e-6):
+                pytest.fail("Numerical results differ.")
     pytest.importorskip("flax")
     from openqml.interfaces.flax import QuantumLayer as FlaxLayer
 
@@ -108,7 +118,8 @@ def test_jax_recomputation_jit_vmap_gradients_hessian_and_flax():
     for a, b in zip(
         jax.tree_util.tree_leaves(actual), jax.tree_util.tree_leaves(expected), strict=True
     ):
-        np.testing.assert_allclose(a, b, atol=1e-6)
+        if not arrays_close(a, b, atol=1e-6):
+            pytest.fail("Numerical results differ.")
 
 
 def test_checkpointed_statevector_keeps_symbolic_global_phase_and_complex_gradients():
@@ -120,10 +131,12 @@ def test_checkpointed_statevector_keeps_symbolic_global_phase_and_complex_gradie
     )
     left = statevector(c, {"x": x, "w": w}, backend="torch", checkpoint_interval=2)
     right = statevector(c, {"x": x, "w": w}, backend="torch")
-    torch.testing.assert_close(left, right)
-    torch.testing.assert_close(
+    if not tensors_close(left, right):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(
         torch.autograd.grad(left.real.sum(), w)[0], torch.autograd.grad(right.real.sum(), w)[0]
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("interface", ["torch", "jax"])

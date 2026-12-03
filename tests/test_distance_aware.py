@@ -5,6 +5,7 @@ import pytest
 
 import openqml as oq
 from tests import as_numpy
+from tests._comparison import arrays_close, tensors_close
 
 
 def _plan():
@@ -60,19 +61,24 @@ def test_stateful_trajectory_matches_independent_dense_fisher_momentum_and_polar
         radius = min(0.8 * np.linalg.norm(momentum), 0.02 + 0.3 * maximum, 0.07)
         step = radius * direction / (np.linalg.norm(direction) + 1e-8)
         result = run(xp.asarray(parameters, dtype=dtype), xp.asarray(gradient, dtype=dtype), state)
-        np.testing.assert_allclose(
-            as_numpy(result.natural.direction), natural, rtol=3e-5, atol=2e-7
-        )
-        np.testing.assert_allclose(as_numpy(result.step), step, rtol=5e-5, atol=3e-7)
-        np.testing.assert_allclose(as_numpy(result.state.momentum), momentum, rtol=4e-5, atol=3e-7)
-        assert float(as_numpy(result.state.max_distance)) == pytest.approx(maximum, abs=1e-6)
-        assert int(result.state.steps) == i + 1 and bool(result.natural.converged)
-        assert np.linalg.norm(as_numpy(result.step)) <= radius + 2e-7
+        if not arrays_close(as_numpy(result.natural.direction), natural, rtol=3e-5, atol=2e-7):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(as_numpy(result.step), step, rtol=5e-5, atol=3e-7):
+            pytest.fail("Numerical results differ.")
+        if not arrays_close(as_numpy(result.state.momentum), momentum, rtol=4e-5, atol=3e-7):
+            pytest.fail("Numerical results differ.")
+        if float(as_numpy(result.state.max_distance)) != pytest.approx(maximum, abs=1e-6):
+            pytest.fail("Unexpected result.")
+        if not (int(result.state.steps) == i + 1 and bool(result.natural.converged)):
+            pytest.fail("Unexpected result.")
+        if not (np.linalg.norm(as_numpy(result.step)) <= radius + 2e-7):
+            pytest.fail("Unexpected result.")
         parameters -= step
         # A copied serialized tensor tree resumes the same trajectory.
         state = oq.DistanceAwareState(*(xp.asarray(as_numpy(v)) for v in result.state))
         if backend == "torch":
-            assert not state.momentum.requires_grad
+            if state.momentum.requires_grad:
+                pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -88,10 +94,13 @@ def test_momentum_restart_zero_gradient_and_state_identity_checks(backend):
     first = optimizer.step(bindings, gradient, backend=backend)
     reversed_state = first.state._replace(momentum=-100 * first.natural.direction)
     result = optimizer.step(bindings, gradient, state=reversed_state, backend=backend)
-    assert bool(result.restarted) and float(as_numpy(result.alignment)) > 0
-    np.testing.assert_allclose(as_numpy(result.state.momentum), as_numpy(result.natural.direction))
+    if not (bool(result.restarted) and float(as_numpy(result.alignment)) > 0):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(as_numpy(result.state.momentum), as_numpy(result.natural.direction)):
+        pytest.fail("Numerical results differ.")
     zero = optimizer.step(bindings, gradient * 0, state=first.state, backend=backend)
-    assert np.isfinite(as_numpy(zero.step)).all() and not np.any(as_numpy(zero.step))
+    if not (np.isfinite(as_numpy(zero.step)).all() and not np.any(as_numpy(zero.step))):
+        pytest.fail("Unexpected result.")
     other = oq.DistanceAwareQNM(plan, ((2, 2),), mixing=0.2, max_iterations=8)
     with pytest.raises(oq.ValidationError):
         other.step(bindings, gradient, state=first.state, backend=backend)
@@ -106,7 +115,8 @@ def test_momentum_restart_zero_gradient_and_state_identity_checks(backend):
     if backend == "jax":
         wrong = first.state._replace(signature=first.state.signature + 1)
         raw = lib.jit(lambda s: optimizer.step(bindings, gradient, state=s, backend=backend))(wrong)
-        assert not np.isfinite(raw.step).all()
+        if np.isfinite(raw.step).all():
+            pytest.fail("Unexpected result.")
         checked = oq.compile_compute(
             lambda s: optimizer.step(bindings, gradient, state=s, backend=backend), backend=backend
         )
@@ -132,9 +142,11 @@ def test_weighted_feature_samples_keep_shared_optimizer_coordinates(backend):
         sample_weights=weights,
     )
     fisher = sum(p * np.sin(v) ** 2 for p, v in zip([0.2, 0.3, 0.5], [0.2, 0.4, 0.7], strict=True))
-    assert float(as_numpy(result.natural.direction)[0]) == pytest.approx(
-        0.3 / (fisher + 0.01), rel=3e-5
-    )
+    if not (
+        float(as_numpy(result.natural.direction)[0])
+        == pytest.approx(0.3 / (fisher + 0.01), rel=3e-5)
+    ):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="scalar"):
         optimizer.step({"x": features, "w": features}, gradient, backend=backend)
 
@@ -157,8 +169,10 @@ def test_torch_compiled_state_transition_and_unchanged_previous_state():
         fullgraph=True,
     )
     result = run(theta - first.step, first.state)
-    assert int(result.state.steps) == 2
-    torch.testing.assert_close(first.state.momentum, previous)
+    if int(result.state.steps) != 2:
+        pytest.fail("Unexpected result.")
+    if not tensors_close(first.state.momentum, previous):
+        pytest.fail("Numerical results differ.")
 
 
 def test_stateful_qnm_runs_on_physical_cuda():
@@ -169,4 +183,5 @@ def test_stateful_qnm_runs_on_physical_cuda():
     optimizer = oq.DistanceAwareQNM(plan, ((2, 2),), max_iterations=8)
     theta = torch.tensor([0.2, 0.3, -0.4, 0.7], dtype=torch.float64, device="cuda")
     result = optimizer.step(dict(zip(plan.parameters, theta, strict=True)), theta * 0.1)
-    assert result.step.is_cuda and all(v.is_cuda for v in result.state)
+    if not (result.step.is_cuda and all(v.is_cuda for v in result.state)):
+        pytest.fail("Unexpected result.")

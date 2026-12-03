@@ -11,6 +11,7 @@ import pytest
 import openqml as q
 from openqml._distributed_tensor import DistributedTensorPlan, Interconnect
 from openqml._tensor_contraction import TensorNetworkPlan
+from tests._comparison import tensors_close
 
 
 def circuit():
@@ -33,10 +34,14 @@ def test_communication_cost_changes_layouts_and_search_is_bounded():
     c, obs = circuit(), (q.PauliString("XYZXZ"),)
     fast = DistributedTensorPlan(c, obs, 4, hardware())
     slow = DistributedTensorPlan(c, obs, 4, hardware(10))
-    assert fast.to_dict()["distributed_contractions"] > 0
-    assert slow.to_dict()["distributed_contractions"] == 0
-    assert fast.working_bytes_per_rank < fast.max_memory_mb * 2**20
-    assert fast.to_dict()["performance_evidence"] == "planning_estimates_only"
+    if not (fast.to_dict()["distributed_contractions"] > 0):
+        pytest.fail("Unexpected result.")
+    if slow.to_dict()["distributed_contractions"] != 0:
+        pytest.fail("Unexpected result.")
+    if not (fast.working_bytes_per_rank < fast.max_memory_mb * 2**20):
+        pytest.fail("Unexpected result.")
+    if fast.to_dict()["performance_evidence"] != "planning_estimates_only":
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError, match="max_layout_work"):
         DistributedTensorPlan(c, obs, 4, hardware(), max_layout_work=1)
     with pytest.raises(q.ResourceError, match="memory"):
@@ -49,19 +54,25 @@ def test_partial_layouts_preserve_mesh_axes_and_charge_only_collective_moves():
     from openqml._distributed_tensor import _layouts, _redistribution
 
     candidates = _layouts((0, 1), (1, 2), (1,), (None, 0), (None, 2), 2, 12)
-    assert (None, 0) in candidates and (None, 2) in candidates
-    assert any(sum(x is not None for x in p) == 1 for p in candidates)
-    assert _redistribution((0, 1), (None, None), (0, 1), hardware(1)) == (0, 0)
-    assert _redistribution((0, 1), (0, None), (None, None), hardware(1))[0] >= 1
+    if not ((None, 0) in candidates and (None, 2) in candidates):
+        pytest.fail("Unexpected result.")
+    if not (any(sum(x is not None for x in p) == 1 for p in candidates)):
+        pytest.fail("Unexpected result.")
+    if _redistribution((0, 1), (None, None), (0, 1), hardware(1)) != (0, 0):
+        pytest.fail("Unexpected result.")
+    if not (_redistribution((0, 1), (0, None), (None, None), hardware(1))[0] >= 1):
+        pytest.fail("Unexpected result.")
 
 
 def test_latency_aware_search_keeps_replication_as_a_completion_candidate():
     c, obs = circuit(), (q.PauliString("XYZXZ"),)
     for beam in (1, 2):
         plan = DistributedTensorPlan(c, obs, 4, hardware(10), beam_width=beam)
-        assert plan.to_dict()["distributed_contractions"] == 0
+        if plan.to_dict()["distributed_contractions"] != 0:
+            pytest.fail("Unexpected result.")
     partial = DistributedTensorPlan(c, obs, 4, hardware(1e-9))
-    assert partial.to_dict()["partially_sharded_contractions"] > 0
+    if not (partial.to_dict()["partially_sharded_contractions"] > 0):
+        pytest.fail("Unexpected result.")
 
 
 def _worker(rank, directory, size, cuda):
@@ -92,7 +103,8 @@ def _worker(rank, directory, size, cuda):
             ),
         )
         plan = DistributedTensorPlan(c, obs, size, hardware(), rematerialize=True)
-        assert plan.to_dict()["distributed_contractions"] > 0
+        if not (plan.to_dict()["distributed_contractions"] > 0):
+            pytest.fail("Unexpected result.")
         like = torch.empty((), device=device, dtype=torch.float64)
         bindings = {
             "w": torch.tensor(0.41, device=device, dtype=torch.float64, requires_grad=True),
@@ -102,24 +114,29 @@ def _worker(rank, directory, size, cuda):
             bindings["x"] = bindings["x"].reshape(2, 1)
         expected = TensorNetworkPlan(c, obs).evaluate(bindings, backend="torch", like=like)
         actual, report = plan.evaluate(bindings, mesh=mesh, like=like, return_report=True)
-        torch.testing.assert_close(actual, expected, atol=2e-12, rtol=2e-12)
+        if not tensors_close(actual, expected, atol=2e-12, rtol=2e-12):
+            pytest.fail("Numerical results differ.")
         # A replicated loss must give one full gradient on each tensor rank,
         # not a world-size multiple, including across checkpoint recomputation.
         gradient = torch.autograd.grad(actual.square().sum(), tuple(bindings.values()))
         reference = torch.autograd.grad(expected.square().sum(), tuple(bindings.values()))
         for got, wanted in zip(gradient, reference, strict=True):
-            torch.testing.assert_close(got, wanted, atol=2e-11, rtol=2e-11)
+            if not tensors_close(got, wanted, atol=2e-11, rtol=2e-11):
+                pytest.fail("Numerical results differ.")
         if size == 4:
             mixed = DistributedTensorPlan(c, obs, size, hardware(1e-9), rematerialize=True)
-            assert mixed.to_dict()["partially_sharded_contractions"] > 0
+            if not (mixed.to_dict()["partially_sharded_contractions"] > 0):
+                pytest.fail("Unexpected result.")
             mixed_bindings = {k: v.detach().clone().requires_grad_() for k, v in bindings.items()}
             mixed_result = mixed.evaluate(mixed_bindings, mesh=mesh, like=like)
-            torch.testing.assert_close(mixed_result, expected.detach(), atol=2e-12, rtol=2e-12)
+            if not tensors_close(mixed_result, expected.detach(), atol=2e-12, rtol=2e-12):
+                pytest.fail("Numerical results differ.")
             mixed_gradients = torch.autograd.grad(
                 mixed_result.square().sum(), tuple(mixed_bindings.values())
             )
             for got, wanted in zip(mixed_gradients, reference, strict=True):
-                torch.testing.assert_close(got, wanted, atol=2e-11, rtol=2e-11)
+                if not tensors_close(got, wanted, atol=2e-11, rtol=2e-11):
+                    pytest.fail("Numerical results differ.")
         if size == 2:
             architecture = q.HybridArchitecture(
                 2,
@@ -152,20 +169,23 @@ def _worker(rank, directory, size, cuda):
             features = torch.stack((features, features * 0.7 + 0.1), dim=1)
             distributed_output = network(features)
             local_output = local_network(features)
-            torch.testing.assert_close(distributed_output, local_output, atol=2e-11, rtol=2e-11)
+            if not tensors_close(distributed_output, local_output, atol=2e-11, rtol=2e-11):
+                pytest.fail("Numerical results differ.")
             distributed_output.square().sum().backward()
             local_output.square().sum().backward()
             for name in network.values:
-                torch.testing.assert_close(
+                if not tensors_close(
                     network.values[name].grad,
                     local_network.values[name].grad,
                     atol=3e-10,
                     rtol=3e-10,
-                )
+                ):
+                    pytest.fail("Numerical results differ.")
         fresh = plan.evaluate(bindings, mesh=mesh, like=like)
         with pytest.raises(q.ValidationError, match="first-order"):
             torch.autograd.grad(fresh.sum(), tuple(bindings.values()), create_graph=True)
-        assert report["execution_kind"] == ("cuda_nccl" if cuda else "cpu_correctness_only")
+        if report["execution_kind"] != "cuda_nccl" if cuda else "cpu_correctness_only":
+            pytest.fail("Unexpected result.")
         if cuda:
             report["physical_device_uuid"] = str(torch.cuda.get_device_properties(device).uuid)
             report["maximum_readout_error"] = float((actual - expected).abs().max().detach())
@@ -191,13 +211,15 @@ def _worker(rank, directory, size, cuda):
             with pytest.raises(q.ResourceError, match="memory budget|tensor rank rejected"):
                 plan.evaluate(bindings, mesh=mesh, like=like)
         result = plan.evaluate(bindings, mesh=mesh, like=like)
-        torch.testing.assert_close(result, expected.detach(), atol=2e-12, rtol=2e-12)
+        if not tensors_close(result, expected.detach(), atol=2e-12, rtol=2e-12):
+            pytest.fail("Numerical results differ.")
         # The checkpoint uses its forward kernel even after the caller scopes
         # backward under a different policy.
         with q.compute_context(policy=q.ComputePolicy(max_memory_mb=cap)):
             retry = torch.autograd.grad(result.square().sum(), tuple(bindings.values()))
         for got, wanted in zip(retry, reference, strict=True):
-            torch.testing.assert_close(got, wanted, atol=2e-11, rtol=2e-11)
+            if not tensors_close(got, wanted, atol=2e-11, rtol=2e-11):
+                pytest.fail("Numerical results differ.")
         if size == 4:
             subgroup = mesh["tensor"]
             subgroup_plan = DistributedTensorPlan(c, obs, 2, hardware())
@@ -208,7 +230,8 @@ def _worker(rank, directory, size, cuda):
                     )
             else:
                 output = subgroup_plan.evaluate(bindings, mesh=subgroup, like=like)
-                torch.testing.assert_close(output, expected.detach(), atol=2e-12, rtol=2e-12)
+                if not tensors_close(output, expected.detach(), atol=2e-12, rtol=2e-12):
+                    pytest.fail("Numerical results differ.")
             dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -236,5 +259,7 @@ def test_physical_multi_gpu_tensor_distribution_and_gradients(tmp_path):
     directory.mkdir(parents=True, exist_ok=True)
     torch.multiprocessing.spawn(_worker, args=(str(directory), 2, True), nprocs=2, join=True)
     reports = [json.loads((directory / f"gpu-rank-{rank}.json").read_text()) for rank in range(2)]
-    assert len({r["physical_device_uuid"] for r in reports}) == 2
-    assert all(r["execution_kind"] == "cuda_nccl" for r in reports)
+    if len({r["physical_device_uuid"] for r in reports}) != 2:
+        pytest.fail("Unexpected result.")
+    if not (all(r["execution_kind"] == "cuda_nccl" for r in reports)):
+        pytest.fail("Unexpected result.")

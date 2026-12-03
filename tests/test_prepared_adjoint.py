@@ -21,6 +21,7 @@ from openqml import (
     expectations,
     parameter_shift_jacobian,
 )
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def workload():
@@ -59,22 +60,26 @@ def test_prepared_batch_forms_and_partial_chunks_match_shift_derivatives(chunk, 
         if columns
         else rows
     )
-    np.testing.assert_allclose(
+    if not arrays_close(
         plan.vjp(bindings, cotangents, batch_chunk_size=chunk),
         np.einsum("bmp,bm->bp", jac, cotangents),
         atol=3e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         plan.jvp(bindings, tangents, batch_chunk_size=chunk),
         np.einsum("bmp,bp->bm", jac, tangents),
         atol=3e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         plan.expectations(bindings, batch_chunk_size=chunk),
         np.stack([expectations(circuit, obs, row) for row in rows]),
         atol=3e-12,
-    )
-    assert plan.observables == obs and plan.parameters == names
+    ):
+        pytest.fail("Numerical results differ.")
+    if not (plan.observables == obs and plan.parameters == names):
+        pytest.fail("Unexpected result.")
 
 
 def test_reuse_and_column_selection_never_repeat_symbolic_differentiation(monkeypatch):
@@ -85,17 +90,19 @@ def test_reuse_and_column_selection_never_repeat_symbolic_differentiation(monkey
         Expression, "derivative", lambda *args: pytest.fail("Repeated symbolic differentiation")
     )
     for scale in (1.0, -0.3):
-        np.testing.assert_allclose(
+        if not arrays_close(
             plan.vjp(rows, cotangents * scale, parameters=("weight", "feature")),
             np.einsum("bmp,bm->bp", expected, cotangents * scale),
             atol=3e-12,
-        )
+        ):
+            pytest.fail("Numerical results differ.")
         directions = np.full((7, 2), scale)
-        np.testing.assert_allclose(
+        if not arrays_close(
             plan.jvp(rows, directions, parameters=("weight", "feature")),
             np.einsum("bmp,bp->bm", expected, directions),
             atol=3e-12,
-        )
+        ):
+            pytest.fail("Numerical results differ.")
     with pytest.raises(ValidationError):
         plan.vjp(rows, cotangents, parameters=("missing",))
     with pytest.raises(FrozenInstanceError):
@@ -129,8 +136,10 @@ def test_working_budget_shrinks_chunks_without_changing_results(monkeypatch, kin
         if kind != "expectations"
         else small.expectations(rows, batch_chunk_size=50)
     )
-    assert sizes and max(sizes) <= 2 and 1 in sizes
-    np.testing.assert_allclose(result, reference, atol=2e-12)
+    if not (sizes and max(sizes) <= 2 and 1 in sizes):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result, reference, atol=2e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_jvp_gate_work_is_independent_of_the_number_of_readouts(monkeypatch):
@@ -156,8 +165,10 @@ def test_jvp_gate_work_is_independent_of_the_number_of_readouts(monkeypatch):
     first = len(calls)
     calls.clear()
     many = AdjointPlan(circuit, obs).jvp(rows, directions)
-    assert len(calls) == first and first <= 3 * len(circuit.operations)
-    np.testing.assert_allclose(many[:, :1], one, atol=1e-12)
+    if not (len(calls) == first and first <= 3 * len(circuit.operations)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(many[:, :1], one, atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_canceled_directions_skip_quantum_states_and_inactive_singular_columns_are_safe(
@@ -171,26 +182,33 @@ def test_canceled_directions_skip_quantum_states_and_inactive_singular_columns_a
         local.setattr(
             engine, "_tangent_forward", lambda *args: pytest.fail("Evolved a canceled direction")
         )
-        np.testing.assert_array_equal(plan.jvp([{"a": 0.2, "b": 0.3}], [[1, 1]]), [[0]])
+        if not arrays_equal(plan.jvp([{"a": 0.2, "b": 0.3}], [[1, 1]]), [[0]]):
+            pytest.fail("Numerical results differ.")
     plan = AdjointPlan(Circuit(1).ry(a.sqrt() + b, 0), [PauliString("Z")])
     with np.errstate(divide="raise", invalid="raise"):
         actual = plan.jvp([{"a": 0.0, "b": 0.2}, {"a": 1.0, "b": 0.3}], [[0, 1], [1, 0.4]])
-    np.testing.assert_allclose(actual, [[-np.sin(0.2)], [-0.9 * np.sin(1.3)]], atol=1e-12)
+    if not arrays_close(actual, [[-np.sin(0.2)], [-0.9 * np.sin(1.3)]], atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_scalar_columns_empty_batches_and_parameter_free_circuits():
     plan = AdjointPlan(Circuit(1).ry(Parameter("w"), 0), [PauliString("Z")])
     result = plan.expectations({"w": 0.3}, batch_size=7, batch_chunk_size=3)
-    np.testing.assert_allclose(result, np.full((7, 1), np.cos(0.3)))
-    assert plan.expectations({"w": []}).shape == (0, 1)
-    assert plan.vjp({"w": []}, np.empty((0, 1))).shape == (0, 1)
-    assert plan.jvp({"w": []}, np.empty((0, 1))).shape == (0, 1)
+    if not arrays_close(result, np.full((7, 1), np.cos(0.3))):
+        pytest.fail("Numerical results differ.")
+    if plan.expectations({"w": []}).shape != (0, 1):
+        pytest.fail("Unexpected result.")
+    if plan.vjp({"w": []}, np.empty((0, 1))).shape != (0, 1):
+        pytest.fail("Unexpected result.")
+    if plan.jvp({"w": []}, np.empty((0, 1))).shape != (0, 1):
+        pytest.fail("Unexpected result.")
     constant = AdjointPlan(Circuit(1).h(0).with_global_phase(0.2), [PauliString("X")])
-    np.testing.assert_allclose(constant.expectations({}, batch_size=5), np.ones((5, 1)))
-    assert constant.vjp({}, np.ones((5, 1)), batch_size=5).shape == (5, 0)
-    np.testing.assert_array_equal(
-        constant.jvp({}, np.empty((5, 0)), batch_size=5), np.zeros((5, 1))
-    )
+    if not arrays_close(constant.expectations({}, batch_size=5), np.ones((5, 1))):
+        pytest.fail("Numerical results differ.")
+    if constant.vjp({}, np.ones((5, 1)), batch_size=5).shape != (5, 0):
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(constant.jvp({}, np.empty((5, 0)), batch_size=5), np.zeros((5, 1))):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize(
@@ -244,19 +262,23 @@ def test_plan_never_caches_inputs_between_calls_and_standalone_chunks_agree():
     original = plan.expectations({"w": values})
     values[:] = [0.6, 0.8]
     updated = plan.expectations({"w": values})
-    np.testing.assert_allclose(original[:, 0], np.cos(np.array([0.2, 0.4]) ** 2))
-    np.testing.assert_allclose(updated[:, 0], np.cos(values**2))
+    if not arrays_close(original[:, 0], np.cos(np.array([0.2, 0.4]) ** 2)):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(updated[:, 0], np.cos(values**2)):
+        pytest.fail("Numerical results differ.")
     rows = [{"w": float(value)} for value in values]
-    np.testing.assert_allclose(
+    if not arrays_close(
         adjoint_vjp(plan.circuit, plan.observables, rows, [[1], [1]], batch_chunk_size=1),
         plan.vjp(rows, [[1], [1]]),
         atol=1e-12,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         adjoint_jvp(plan.circuit, plan.observables, rows, [[1], [1]], batch_chunk_size=1),
         plan.jvp(rows, [[1], [1]]),
         atol=1e-12,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_reuses_plan_and_column_bindings_for_forward_backward_and_selection(monkeypatch):
@@ -286,11 +308,15 @@ def test_torch_reuses_plan_and_column_bindings_for_forward_backward_and_selectio
         selected = (inputs, layer.weights) if input_grad else (layer.weights,)
         got = torch.autograd.grad(actual.sum(), selected)
         wanted = torch.autograd.grad(expected.sum(), selected)
-        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+        if not tensors_close(actual, expected, atol=1e-12, rtol=1e-12):
+            pytest.fail("Numerical results differ.")
         for a, b in zip(got, wanted, strict=True):
-            torch.testing.assert_close(a, b, atol=1e-12, rtol=1e-12)
-        assert layer.adjoint_plan is plan
-    assert layer.checkpoint().spec == spec
+            if not tensors_close(a, b, atol=1e-12, rtol=1e-12):
+                pytest.fail("Numerical results differ.")
+        if layer.adjoint_plan is not plan:
+            pytest.fail("Unexpected result.")
+    if layer.checkpoint().spec != spec:
+        pytest.fail("Unexpected result.")
 
 
 def test_jax_compiled_calls_use_new_bindings_with_one_prepared_plan(monkeypatch):
@@ -319,9 +345,13 @@ def test_jax_compiled_calls_use_new_bindings_with_one_prepared_plan(monkeypatch)
             weights, inputs = jnp.array([weight]), jnp.array([[0.3], [0.6]])
             value, (dw, dx) = function(weights, inputs)
             angle = inputs * weights + weights**2
-            np.testing.assert_allclose(value, np.cos(angle).sum(), atol=1e-12)
-            np.testing.assert_allclose(
+            if not arrays_close(value, np.cos(angle).sum(), atol=1e-12):
+                pytest.fail("Numerical results differ.")
+            if not arrays_close(
                 dw, (-np.sin(angle) * (inputs + 2 * weights)).sum(axis=0), atol=1e-12
-            )
-            np.testing.assert_allclose(dx, -np.sin(angle) * weights, atol=1e-12)
-            assert layer.adjoint_plan is plan
+            ):
+                pytest.fail("Numerical results differ.")
+            if not arrays_close(dx, -np.sin(angle) * weights, atol=1e-12):
+                pytest.fail("Numerical results differ.")
+            if layer.adjoint_plan is not plan:
+                pytest.fail("Unexpected result.")

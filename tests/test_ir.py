@@ -12,13 +12,19 @@ def test_immutable_builder_and_symbolic_roundtrip():
     original = Circuit(3)
     circuit = original.h(0).ry(2 * theta - phi / 3 + 0.2, 2).cx(2, 0).measure(2, 1)
     circuit = circuit.with_global_phase(phi)
-    assert original.operations == ()
-    assert circuit.parameters == ("phi", "theta")
-    assert Circuit.from_json(circuit.to_json()) == circuit
-    assert circuit.bind({"phi": 0.3}, partial=True).parameters == ("theta",)
-    assert circuit.bind({"phi": 0.3, "theta": 0.4}).operations[1].params[
-        0
-    ].constant == pytest.approx(0.9)
+    if original.operations != ():
+        pytest.fail("Unexpected result.")
+    if circuit.parameters != ("phi", "theta"):
+        pytest.fail("Unexpected result.")
+    if Circuit.from_json(circuit.to_json()) != circuit:
+        pytest.fail("Unexpected result.")
+    if circuit.bind({"phi": 0.3}, partial=True).parameters != ("theta",):
+        pytest.fail("Unexpected result.")
+    if not (
+        circuit.bind({"phi": 0.3, "theta": 0.4}).operations[1].params[0].constant
+        == pytest.approx(0.9)
+    ):
+        pytest.fail("Unexpected result.")
     with pytest.raises(FrozenInstanceError):
         circuit.num_qubits = 5
 
@@ -60,8 +66,10 @@ def test_json_schema_is_strict(field, value):
 
 def test_expression_canonicalization_and_binding_errors():
     a = Parameter("a")
-    assert (a - a).parameters == frozenset()
-    assert Expression((("a", 2), ("a", -1))) == a + 0
+    if (a - a).parameters != frozenset():
+        pytest.fail("Unexpected result.")
+    if Expression((("a", 2), ("a", -1))) != a + 0:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ValidationError):
         (a + 1).evaluate({})
     with pytest.raises(ValidationError):

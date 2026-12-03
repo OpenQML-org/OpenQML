@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal
 
 
 def finite_metric(circuit, bindings, names):
@@ -30,11 +31,14 @@ def test_metric_products_match_independent_finite_state_derivatives(global_phase
     names, bindings = ("z", "x", "y"), {"x": 0.21, "y": -0.33, "z": 0.47}
     plan = oq.quantum_metric(circuit, parameters=names)
     expected = finite_metric(circuit, bindings, names)
-    np.testing.assert_allclose(plan.matrix(bindings), expected, atol=1e-9)
-    np.testing.assert_allclose(
+    if not arrays_close(plan.matrix(bindings), expected, atol=1e-9):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         plan.matvec(bindings, [0.3, -0.4, 0.9]), expected @ [0.3, -0.4, 0.9], atol=1e-9
-    )
-    assert np.linalg.eigvalsh(plan.matrix(bindings)).min() > -1e-12
+    ):
+        pytest.fail("Numerical results differ.")
+    if not (np.linalg.eigvalsh(plan.matrix(bindings)).min() > -1e-12):
+        pytest.fail("Unexpected result.")
 
 
 def test_damped_matrix_free_solve_matches_explicit_linear_system(monkeypatch):
@@ -47,8 +51,10 @@ def test_damped_matrix_free_solve_matches_explicit_linear_system(monkeypatch):
         oq.QuantumMetricPlan, "matrix", lambda *a, **k: pytest.fail("Dense metric constructed")
     )
     result = plan.natural_gradient(bindings, gradient, damping=0.03)
-    assert result.converged and result.residual_norm < 1e-10
-    np.testing.assert_allclose(result.direction, expected, atol=1e-10)
+    if not (result.converged and result.residual_norm < 1e-10):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(result.direction, expected, atol=1e-10):
+        pytest.fail("Numerical results differ.")
 
 
 def test_metric_gauge_null_directions_and_layer_weight_ownership():
@@ -58,10 +64,13 @@ def test_metric_gauge_null_directions_and_layer_weight_ownership():
     bindings = {"x": 0.0, "y": 0.2, "phase": 0.8}
     metric = plan.matrix(bindings)
     phase_index = plan.parameters.index("phase")
-    assert np.max(np.abs(metric[phase_index])) < 1e-15
+    if not (np.max(np.abs(metric[phase_index])) < 1e-15):
+        pytest.fail("Unexpected result.")
     spec = oq.LayerSpec(circuit, ("x",), ("y", "phase"))
-    assert spec.metric_plan().parameters == ("y", "phase")
-    assert oq.quantum_metric(oq.Circuit(1)).matrix({}).shape == (0, 0)
+    if spec.metric_plan().parameters != ("y", "phase"):
+        pytest.fail("Unexpected result.")
+    if oq.quantum_metric(oq.Circuit(1)).matrix({}).shape != (0, 0):
+        pytest.fail("Unexpected result.")
 
 
 def test_metric_invalid_domains_and_resource_limits():
@@ -88,16 +97,22 @@ def test_adaptive_shot_budget_seed_consistency_and_variance_allocation():
     observables = [oq.PauliString("Z"), oq.PauliString("X")]
     a = oq.estimate_adaptive([oq.Circuit(1)], observables, shots=2000, pilot_shots=32, seed=17)
     b = oq.estimate_adaptive([oq.Circuit(1)], observables, shots=2000, pilot_shots=32, seed=17)
-    assert a.shots_per_circuit == 2000
-    np.testing.assert_array_equal(a.values, b.values)
-    assert a.production.shots_per_group == b.production.shots_per_group
+    if a.shots_per_circuit != 2000:
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(a.values, b.values):
+        pytest.fail("Numerical results differ.")
+    if a.production.shots_per_group != b.production.shots_per_group:
+        pytest.fail("Unexpected result.")
     groups = {
         g.basis: n
         for g, n in zip(a.production.plan.groups, a.production.shots_per_group, strict=True)
     }
-    assert groups["X"] > 5 * groups["Z"]
-    assert a.values[0, 0] == 1 and abs(a.values[0, 1]) < 5 * a.standard_errors[0, 1]
-    assert a.execution_count == 4
+    if not (groups["X"] > 5 * groups["Z"]):
+        pytest.fail("Unexpected result.")
+    if not (a.values[0, 0] == 1 and abs(a.values[0, 1]) < 5 * a.standard_errors[0, 1]):
+        pytest.fail("Unexpected result.")
+    if a.execution_count != 4:
+        pytest.fail("Unexpected result.")
 
 
 def test_adaptive_production_does_not_reuse_pilot_samples(monkeypatch):
@@ -114,14 +129,18 @@ def test_adaptive_production_does_not_reuse_pilot_samples(monkeypatch):
     result = oq.estimate_adaptive(
         [oq.Circuit(1).h(0)], [oq.PauliString("Z")], shots=100, pilot_shots=10, seed=2
     )
-    assert len(called) == 2 and called[0][0]["seed"] != called[1][0]["seed"]
-    assert called[0][1].shots_per_circuit == 10
-    assert result.production is called[1][1] and result.production.shots_per_circuit == 90
+    if not (len(called) == 2 and called[0][0]["seed"] != called[1][0]["seed"]):
+        pytest.fail("Unexpected result.")
+    if called[0][1].shots_per_circuit != 10:
+        pytest.fail("Unexpected result.")
+    if not (result.production is called[1][1] and result.production.shots_per_circuit == 90):
+        pytest.fail("Unexpected result.")
 
 
 def test_adaptive_identity_and_budget_validation():
     result = oq.estimate_adaptive([oq.Circuit(1)], [oq.PauliString("I", 2)], shots=100)
-    assert result.shots_per_circuit == 0 and result.values[0, 0] == 2
+    if not (result.shots_per_circuit == 0 and result.values[0, 0] == 2):
+        pytest.fail("Unexpected result.")
     for kwargs in ({"shots": 10, "pilot_shots": 10}, {"variance_floor": 0}, {"shots": 2**65}):
         with pytest.raises(oq.ValidationError):
             oq.estimate_adaptive([oq.Circuit(1)], [oq.PauliString("Z")], **kwargs)
@@ -144,14 +163,17 @@ def test_optimal_two_site_shadow_duals_are_unbiased_for_every_pauli_operator():
     reference = np.diag([0.7, 0.1, 0.1, 0.1]).astype(complex)
     dual, residual = _dual(reference)
     frame = _frame(2)
-    np.testing.assert_allclose(frame.T @ dual, np.eye(16), atol=1e-14)
-    assert residual < 1e-12
+    if not arrays_close(frame.T @ dual, np.eye(16), atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if not (residual < 1e-12):
+        pytest.fail("Unexpected result.")
     # The reference is deliberately different from the measured entangled state.
     state = np.array([1, 0, 0, 1], complex) / np.sqrt(2)
     rho = np.outer(state, state.conj())
     expected = np.einsum("pij,ji->p", _pauli_basis(2), rho).real
     probabilities = frame @ expected
-    np.testing.assert_allclose(probabilities @ dual, expected, atol=1e-14)
+    if not arrays_close(probabilities @ dual, expected, atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_correlated_shadow_dual_reduces_exact_single_shot_variance_for_bell_case():
@@ -166,7 +188,8 @@ def test_correlated_shadow_dual_reduces_exact_single_shot_variance_for_bell_case
     index = 5  # XX in the I/X/Y/Z tensor basis
     old = probabilities @ np.square(canonical[:, index]) - 1
     new = probabilities @ np.square(optimized[:, index]) - 1
-    assert 0 <= new < old / 10
+    if not (0 <= new < old / 10):
+        pytest.fail("Unexpected result.")
 
 
 def test_shadow_acquisition_seed_shot_accounting_and_posthoc_reuse(monkeypatch):
@@ -175,14 +198,20 @@ def test_shadow_acquisition_seed_shot_accounting_and_posthoc_reuse(monkeypatch):
     circuit = oq.Circuit(2).h(0).cx(0, 1)
     a = oq.shadow_estimate(circuit, [oq.PauliString("XX")], shots=1200, pilot_shots=200, seed=7)
     b = oq.shadow_estimate(circuit, [oq.PauliString("XX")], shots=1200, pilot_shots=200, seed=7)
-    assert a.shots == 1200 and a.pilot_shots == 200 and a.blocks == ((0, 1),)
-    np.testing.assert_array_equal(a.values, b.values)
-    assert abs(a.values[0] - 1) < 5 * a.standard_errors[0]
+    if not (a.shots == 1200 and a.pilot_shots == 200 and a.blocks == ((0, 1),)):
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(a.values, b.values):
+        pytest.fail("Numerical results differ.")
+    if not (abs(a.values[0] - 1) < 5 * a.standard_errors[0]):
+        pytest.fail("Unexpected result.")
     monkeypatch.setattr(shadows, "_collect", lambda *a, **k: pytest.fail("Measurements repeated"))
     reread = a.reestimate([oq.PauliString("ZZ"), oq.PauliString("II", 2)])
-    assert abs(reread.values[0] - 1) < 5 * reread.standard_errors[0]
-    assert reread.values[1] == 2 and reread.standard_errors[1] == 0
-    assert not a._production[0].flags.writeable
+    if not (abs(reread.values[0] - 1) < 5 * reread.standard_errors[0]):
+        pytest.fail("Unexpected result.")
+    if not (reread.values[1] == 2 and reread.standard_errors[1] == 0):
+        pytest.fail("Unexpected result.")
+    if a._production[0].flags.writeable:
+        pytest.fail("Unexpected result.")
 
 
 def test_shadow_canonical_and_adaptive_mixed_state_readouts():
@@ -191,8 +220,10 @@ def test_shadow_canonical_and_adaptive_mixed_state_readouts():
         source, [oq.PauliString("X"), oq.PauliString("Z")], shots=2000, pilot_shots=0, seed=31
     )
     truth = oq.expectations(source, [oq.PauliString("X"), oq.PauliString("Z")])
-    assert np.all(np.abs(a.values - truth) < 5 * a.standard_errors)
-    assert a.blocks == ((0,),)
+    if not (np.all(np.abs(a.values - truth) < 5 * a.standard_errors)):
+        pytest.fail("Unexpected result.")
+    if a.blocks != ((0,),):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -223,8 +254,10 @@ def test_verified_optimizer_checks_symbolic_and_feedback_optimizations():
         .if_else(oq.ClassicalCondition((0,), 1), oq.Circuit(2).x(0).x(0))
     )
     result = oq.optimize_verified(source)
-    assert result.proof.proven
-    assert result.proof.check(source, result.circuit)
+    if not (result.proof.proven):
+        pytest.fail("Unexpected result.")
+    if not (result.proof.check(source, result.circuit)):
+        pytest.fail("Unexpected result.")
 
 
 def test_low_rank_preconditioner_certifies_full_metric_and_admits_probe_storage():
@@ -242,9 +275,12 @@ def test_low_rank_preconditioner_certifies_full_metric_and_admits_probe_storage(
     basic = plan.natural_gradient(bind, g, **options)
     result = plan.natural_gradient(bind, g, preconditioner_rank=5, **options)
     model = (basis * eigenvalues) @ basis.T + 0.005 * np.eye(len(p))
-    assert np.linalg.norm(model @ result.direction - g) < 5e-8
-    assert result.converged and result.iterations < basic.iterations
-    assert result.metric_products == result.iterations + 6
+    if not (np.linalg.norm(model @ result.direction - g) < 5e-8):
+        pytest.fail("Unexpected result.")
+    if not (result.converged and result.iterations < basic.iterations):
+        pytest.fail("Unexpected result.")
+    if result.metric_products != result.iterations + 6:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         plan.natural_gradient(bind, g, preconditioner_rank=len(p) + 1)
     direct = oq.quantum_metric(oq.Circuit(1).ry(p[0], 0), max_memory_mb=0.02)

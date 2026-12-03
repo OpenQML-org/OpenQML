@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 
 @pytest.mark.parametrize("compiler", ["eager", "aot_eager"])
@@ -21,14 +22,15 @@ def test_expression_broadcasts_capture_a_full_graph_and_keep_native_gradients(co
     for offset in (0, 0.15):
         expected = torch.sin((a + offset) * b) + (a + offset) / 3
         actual = run(a + offset, b)
-        torch.testing.assert_close(actual, expected)
+        if not tensors_close(actual, expected):
+            pytest.fail("Numerical results differ.")
         first = torch.autograd.grad(actual.sum(), a, create_graph=compiler == "eager")[0]
-        torch.testing.assert_close(first, (torch.cos((a + offset) * b) * b + 1 / 3).sum(1)[:, None])
+        if not tensors_close(first, (torch.cos((a + offset) * b) * b + 1 / 3).sum(1)[:, None]):
+            pytest.fail("Numerical results differ.")
         if compiler == "eager":
             second = torch.autograd.grad(first.sum(), a)[0]
-            torch.testing.assert_close(
-                second, (-torch.sin((a + offset) * b) * b**2).sum(1)[:, None]
-            )
+            if not tensors_close(second, (-torch.sin((a + offset) * b) * b**2).sum(1)[:, None]):
+                pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("dtype", ["bool", "complex32", "complex64", "complex128"])
@@ -80,9 +82,12 @@ def test_missing_cxx_compiler_is_actionable_without_changing_global_dynamo_setti
     )
     with pytest.raises(oq.ResourceError, match="compiler='aot_eager'") as caught:
         run(torch.tensor(0.2))
-    assert "Visual Studio" in str(caught.value)
-    assert caught.value.__cause__ is not None
-    assert torch._dynamo.config.suppress_errors is original
+    if "Visual Studio" not in str(caught.value):
+        pytest.fail("Unexpected result.")
+    if caught.value.__cause__ is None:
+        pytest.fail("Unexpected result.")
+    if torch._dynamo.config.suppress_errors is not original:
+        pytest.fail("Unexpected result.")
 
 
 def test_unrelated_compiler_failures_are_not_reclassified_as_environment_errors():
@@ -132,8 +137,10 @@ def test_fullgraph_readout_accepts_fresh_values_without_retracing():
     )
     for angles in ([0.2, -0.4], [0.8, -0.1]):
         actual = run(torch.tensor(angles, dtype=torch.float64))
-        np.testing.assert_allclose(actual.numpy()[:, 0], np.cos(angles), atol=2e-12)
-    assert len(captures) == 1
+        if not arrays_close(actual.numpy()[:, 0], np.cos(angles), atol=2e-12):
+            pytest.fail("Numerical results differ.")
+    if len(captures) != 1:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("compiler", ["eager", "aot_eager"])
@@ -150,16 +157,20 @@ def test_fullgraph_admission_follows_the_callers_compute_scope(compiler):
     value = torch.eye(4, requires_grad=True)
     loose = oq.ComputePolicy(max_memory_mb=1)
     with oq.compute_context(policy=loose):
-        torch.testing.assert_close(run(value), value * 0.5)
+        if not tensors_close(run(value), value * 0.5):
+            pytest.fail("Numerical results differ.")
         with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=0.25)):
             tighter = run(value)
-            torch.testing.assert_close(tighter, value * 0.25)
+            if not tensors_close(tighter, value * 0.25):
+                pytest.fail("Numerical results differ.")
             (gradient,) = torch.autograd.grad(tighter.sum(), value)
-            torch.testing.assert_close(gradient, torch.full_like(value, 0.5))
+            if not tensors_close(gradient, torch.full_like(value, 0.5)):
+                pytest.fail("Numerical results differ.")
         with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=16 / 2**20)):
-            with pytest.raises((RuntimeError, AssertionError), match="workspace exceeds"):
+            with pytest.raises(RuntimeError, match="workspace exceeds"):
                 run(value)
-        torch.testing.assert_close(run(value), value * 0.5)
+        if not tensors_close(run(value), value * 0.5):
+            pytest.fail("Numerical results differ.")
 
 
 def test_equal_policies_reuse_graphs_and_checked_calls_keep_their_kernel():
@@ -178,14 +189,21 @@ def test_equal_policies_reuse_graphs_and_checked_calls_keep_their_kernel():
     run = torch.compile(evaluate, backend=capture, fullgraph=True)
     value = torch.tensor(2.0)
     with oq.compute_context(policy=policy):
-        assert run(value) == 0.5
+        if run(value) != 0.5:
+            pytest.fail("Unexpected result.")
         checked = oq.compile_compute(evaluate, backend="torch", compiler="eager", fullgraph=True)
         eager = oq.compile_compute(evaluate, backend="torch", disable=True)
     with oq.compute_context(policy=policy):
-        assert run(value) == 0.5
-    assert len(traces) == 1
+        if run(value) != 0.5:
+            pytest.fail("Unexpected result.")
+    if len(traces) != 1:
+        pytest.fail("Unexpected result.")
     with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=0.125)):
-        assert run(value) == 0.25
-        assert checked(value) == 0.5
-        assert eager(value) == 0.5
-    assert len(traces) == 2
+        if run(value) != 0.25:
+            pytest.fail("Unexpected result.")
+        if checked(value) != 0.5:
+            pytest.fail("Unexpected result.")
+        if eager(value) != 0.5:
+            pytest.fail("Unexpected result.")
+    if len(traces) != 2:
+        pytest.fail("Unexpected result.")

@@ -255,7 +255,7 @@ class CUDABackend:
 
         try:
             free, _ = torch.cuda.mem_get_info(self.device)
-        except (RuntimeError, AssertionError) as exc:
+        except Exception as exc:
             raise ResourceError("CUDA memory admission is unavailable.") from exc
         budget = min(memory_budget(options.max_memory_mb), free / (2 * 2**20))
         if budget <= 0:

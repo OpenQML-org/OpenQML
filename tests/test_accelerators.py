@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def test_parameter_preparation_shares_one_buffer_and_preserves_nested_feedback(monkeypatch):
@@ -40,17 +41,22 @@ def test_parameter_preparation_shares_one_buffer_and_preserves_nested_feedback(m
         scoped.setattr(oq.Circuit, "replace_operation", no_repeated_rewrite)
         rows, prototype, bindings = next(parameter_batches(circuits))
     matrix = binding_matrix(bindings)
-    assert rows == (0, 1) and matrix.shape == (2, 4) and matrix.flags.c_contiguous
-    assert all(np.shares_memory(matrix, column) for column in bindings.values())
-    assert binding_matrix(bindings, tuple(bindings)) is matrix
+    if not (rows == (0, 1) and matrix.shape == (2, 4) and matrix.flags.c_contiguous):
+        pytest.fail("Unexpected result.")
+    if not (all(np.shares_memory(matrix, column) for column in bindings.values())):
+        pytest.fail("Unexpected result.")
+    if binding_matrix(bindings, tuple(bindings)) is not matrix:
+        pytest.fail("Unexpected result.")
     names = tuple(reversed(tuple(bindings)))
-    np.testing.assert_array_equal(binding_matrix(bindings, names), matrix[:, ::-1])
+    if not arrays_equal(binding_matrix(bindings, names), matrix[:, ::-1]):
+        pytest.fail("Numerical results differ.")
     prepared = [
         prototype.bind({name: column[i] for name, column in bindings.items()}) for i in rows
     ]
-    np.testing.assert_allclose(
+    if not arrays_close(
         oq.expectations_batch(prepared, obs, backend="numpy"), reference, atol=2e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_native_parameter_staging_uses_one_packed_conversion(monkeypatch):
@@ -68,12 +74,17 @@ def test_native_parameter_staging_uses_one_packed_conversion(monkeypatch):
 
     monkeypatch.setattr(torch.Tensor, "to", convert)
     parameters = _native_parameters(bindings, 1, 3, torch.empty((), dtype=torch.float32))
-    assert calls == [(2, 2)]
+    if calls != [(2, 2)]:
+        pytest.fail("Unexpected result.")
     columns = tuple(parameters.values())
-    assert len({column.untyped_storage().data_ptr() for column in columns}) == 1
-    np.testing.assert_allclose(columns[0].numpy(), [0.2, 0.3], atol=1e-7)
-    assert _native_parameters({}, 0, 2, torch.empty(())) == {}
-    assert calls == [(2, 2)]
+    if len({column.untyped_storage().data_ptr() for column in columns}) != 1:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(columns[0].numpy(), [0.2, 0.3], atol=1e-7):
+        pytest.fail("Numerical results differ.")
+    if _native_parameters({}, 0, 2, torch.empty(())) != {}:
+        pytest.fail("Unexpected result.")
+    if calls != [(2, 2)]:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(
@@ -125,22 +136,29 @@ def test_async_estimator_retains_receipts_and_reuses_layout_readouts(monkeypatch
     )
     first = backend.submit_expectations(oq.Circuit(1).ry(0.2, 0), (oq.PauliString("Z"),))
     second = backend.submit_expectations(oq.Circuit(1).ry(0.7, 0), (oq.PauliString("Z"),))
-    assert len(jobs) == 2 and [job.polls for job in jobs] == [0, 0]
-    assert len(readouts) == 1
+    if not (len(jobs) == 2 and [job.polls for job in jobs] == [0, 0]):
+        pytest.fail("Unexpected result.")
+    if len(readouts) != 1:
+        pytest.fail("Unexpected result.")
     receipt = first.to_dict()
-    assert receipt["job_id"] == jobs[0].job_id()
+    if receipt["job_id"] != jobs[0].job_id():
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.BackendJobError) as failure:
         first.result()
-    assert failure.value.job_id == receipt["job_id"]
+    if failure.value.job_id != receipt["job_id"]:
+        pytest.fail("Unexpected result.")
     jobs[0].ready = jobs[1].ready = True
 
     def restore(identifier):
-        assert identifier == jobs[0].job_id()
+        if identifier != jobs[0].job_id():
+            pytest.fail("Unexpected result.")
         return jobs[0]
 
     restored = oq.recover_job(receipt, restore)
-    np.testing.assert_allclose(restored, [[np.cos(0.2)]], atol=2e-12)
-    assert [job.polls for job in jobs] == [2, 0]
+    if not arrays_close(restored, [[np.cos(0.2)]], atol=2e-12):
+        pytest.fail("Numerical results differ.")
+    if [job.polls for job in jobs] != [2, 0]:
+        pytest.fail("Unexpected result.")
     callers = Barrier(3, timeout=10)
 
     def poll():
@@ -150,13 +168,18 @@ def test_async_estimator_retains_receipts_and_reuses_layout_readouts(monkeypatch
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = [pool.submit(poll) for _ in range(3)]
         results = [future.result() for future in futures]
-    assert all(result is results[0] for result in results)
-    np.testing.assert_allclose(results[0], [[np.cos(0.7)]], atol=2e-12)
-    assert jobs[1].polls == 1 and len(jobs) == 2
-    assert backend.with_shots(100)._readouts is backend._readouts
+    if not (all(result is results[0] for result in results)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(results[0], [[np.cos(0.7)]], atol=2e-12):
+        pytest.fail("Numerical results differ.")
+    if not (jobs[1].polls == 1 and len(jobs) == 2):
+        pytest.fail("Unexpected result.")
+    if backend.with_shots(100)._readouts is not backend._readouts:
+        pytest.fail("Unexpected result.")
     backend.clear_cache()
     backend.submit_expectations(oq.Circuit(1).ry(0.4, 0), (oq.PauliString("Z"),))
-    assert len(readouts) == 2
+    if len(readouts) != 2:
+        pytest.fail("Unexpected result.")
 
 
 def test_async_sampler_waits_only_on_result_and_never_replays_unknown_submission():
@@ -178,9 +201,12 @@ def test_async_sampler_waits_only_on_result_and_never_replays_unknown_submission
     pending = oq.QiskitSamplerBackend(SimpleNamespace(run=submit)).submit_samples(
         oq.Circuit(2).x(1), 23
     )
-    assert len(calls) == 1 and not polls
-    assert pending.to_dict()["job_id"] == "sampler-retained"
-    assert pending.result() == [{"01": 23}] and len(polls) == 1
+    if not (len(calls) == 1 and not polls):
+        pytest.fail("Unexpected result.")
+    if pending.to_dict()["job_id"] != "sampler-retained":
+        pytest.fail("Unexpected result.")
+    if not (pending.result() == [{"01": 23}] and len(polls) == 1):
+        pytest.fail("Unexpected result.")
     attempts = []
 
     def unknown(pubs, **options):
@@ -190,8 +216,10 @@ def test_async_sampler_waits_only_on_result_and_never_replays_unknown_submission
     backend = oq.QiskitSamplerBackend(SimpleNamespace(run=unknown))
     with pytest.raises(oq.BackendJobError) as failure:
         backend.submit_samples(oq.Circuit(1), 19)
-    assert attempts == [1] and failure.value.stage == "submission"
-    assert failure.value.pending is None
+    if not (attempts == [1] and failure.value.stage == "submission"):
+        pytest.fail("Unexpected result.")
+    if failure.value.pending is not None:
+        pytest.fail("Unexpected result.")
 
 
 def test_provider_submission_rejects_invalid_inputs_before_sdk_execution():
@@ -211,7 +239,8 @@ def test_provider_submission_rejects_invalid_inputs_before_sdk_execution():
     for metadata in ({"kind": []}, {"kind": "other"}):
         with pytest.raises(oq.ValidationError):
             oq.recover_job(dict(receipt, metadata=metadata), lambda _: None)
-    assert not calls
+    if calls:
+        pytest.fail("Unexpected result.")
 
 
 def test_async_submission_pins_policy_before_caller_primitive_reconfigures(monkeypatch):
@@ -229,8 +258,10 @@ def test_async_submission_pins_policy_before_caller_primitive_reconfigures(monke
     pending = oq.QiskitEstimatorBackend(SimpleNamespace(run=submit)).submit_expectations(
         oq.Circuit(1), (oq.PauliString("Z"),)
     )
-    assert oq.get_compute_kernel() is not original
-    assert pending.kernel is original
+    if oq.get_compute_kernel() is original:
+        pytest.fail("Unexpected result.")
+    if pending.kernel is not original:
+        pytest.fail("Unexpected result.")
 
 
 def test_eager_cuda_readouts_stage_multiple_topologies_before_copying(monkeypatch):
@@ -249,8 +280,10 @@ def test_eager_cuda_readouts_stage_multiple_topologies_before_copying(monkeypatc
     result = oq.CUDABackend(precision="float32").expectations_batch(
         circuits, (oq.PauliString("Z"),), options=oq.ExecutionOptions()
     )
-    np.testing.assert_allclose(result[:, 0], [np.cos(0.2), -1, np.cos(0.7)], atol=1e-6)
-    assert snapshots == [(3, 1)]
+    if not arrays_close(result[:, 0], [np.cos(0.2), -1, np.cos(0.7)], atol=1e-6):
+        pytest.fail("Numerical results differ.")
+    if snapshots != [(3, 1)]:
+        pytest.fail("Unexpected result.")
 
 
 def test_cuda_dense_admission_uses_backend_precision(monkeypatch):
@@ -261,10 +294,11 @@ def test_cuda_dense_admission_uses_backend_precision(monkeypatch):
     )
     circuit = oq.Circuit(17).x(0)
     single = oq.CUDABackend(precision="float32")
-    np.testing.assert_array_equal(
+    if not arrays_equal(
         oq.statevector(circuit, backend=single, max_memory_mb=4),
         oq.execute_batch([circuit], backend=single, max_memory_mb=4)[0].statevector,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ResourceError):
         oq.execute(circuit, backend=oq.CUDABackend(precision="float64"), max_memory_mb=4)
 
@@ -319,17 +353,23 @@ def test_hardware_report_replaces_complete_payload(tmp_path, monkeypatch):
 
     def observe(source, destination):
         source = Path(source)
-        assert destination == target and source.parent == target.parent and source != target
-        assert json.loads(source.read_text(encoding="utf-8")) == expected
-        assert json.loads(target.read_text(encoding="utf-8")) == previous
+        if not (destination == target and source.parent == target.parent and source != target):
+            pytest.fail("Unexpected result.")
+        if json.loads(source.read_text(encoding="utf-8")) != expected:
+            pytest.fail("Unexpected result.")
+        if json.loads(target.read_text(encoding="utf-8")) != previous:
+            pytest.fail("Unexpected result.")
         replace(source, destination)
         replacements.append(destination)
 
     monkeypatch.setattr(os, "replace", observe)
     _report(torch, "example", readouts=True)
-    assert replacements == [target]
-    assert json.loads(target.read_text(encoding="utf-8")) == expected
-    assert list(tmp_path.iterdir()) == [target]
+    if replacements != [target]:
+        pytest.fail("Unexpected result.")
+    if json.loads(target.read_text(encoding="utf-8")) != expected:
+        pytest.fail("Unexpected result.")
+    if list(tmp_path.iterdir()) != [target]:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.fixture
@@ -359,12 +399,14 @@ def test_physical_cuda_readout_modes(precision, compile_mode, cuda_readout_case,
     tolerance = 3e-5 if precision == "float32" else 2e-12
     for offset in (0.0, 0.2, -0.3, 0.5):
         rows = [{"x": float(v)} for v in np.linspace(-1, 1, 35) + offset]
-        np.testing.assert_allclose(
+        if not arrays_close(
             oq.expectations_batch(circuit, observables, rows, backend=engine),
             oq.expectations_batch(circuit, observables, rows, backend="numpy"),
             atol=tolerance,
-        )
-    assert set(modes) == (set() if compile_mode is None else {compile_mode})
+        ):
+            pytest.fail("Numerical results differ.")
+    if set(modes) != set() if compile_mode is None else {compile_mode}:
+        pytest.fail("Unexpected result.")
     _report(
         torch,
         f"cuda-{precision}-{compile_mode or 'eager'}",
@@ -382,19 +424,23 @@ def test_physical_cuda_sampling_states_and_resident_gradients(precision, cuda_re
     circuit, observables = cuda_readout_case
     tolerance = 3e-5 if precision == "float32" else 2e-12
     results = oq.execute_batch([oq.Circuit(2).x(1)] * 3, backend=engine, shots=31)
-    assert [result.counts for result in results] == [{"01": 31}] * 3
+    if [result.counts for result in results] != [{"01": 31}] * 3:
+        pytest.fail("Unexpected result.")
     states = [oq.Circuit(1).ry(0.2, 0), oq.Circuit(2).h(1)]
     for result, state in zip(oq.execute_batch(states, backend=engine), states, strict=True):
-        np.testing.assert_allclose(
+        if not arrays_close(
             result.statevector, oq.statevector(state, backend="numpy"), atol=tolerance
-        )
+        ):
+            pytest.fail("Numerical results differ.")
     angles = torch.tensor(
         [0.2, -0.4], device=device, dtype=getattr(torch, precision), requires_grad=True
     )
     values = oq.expectations(circuit, (observables[0],), {"x": angles}, backend="torch")
     gradient = torch.autograd.grad(values.sum(), angles)[0]
-    assert values.device == gradient.device == angles.device
-    torch.testing.assert_close(gradient, -angles.sin(), atol=tolerance, rtol=tolerance)
+    if not (values.device == gradient.device == angles.device):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(gradient, -angles.sin(), atol=tolerance, rtol=tolerance):
+        pytest.fail("Numerical results differ.")
     _report(
         torch,
         f"cuda-{precision}-resident-gradients",
@@ -421,9 +467,12 @@ def test_physical_cuda_factor_allocation_and_implicit_gradient():
 
     actual, gradient = evaluate("cuda", torch.float32)
     expected, expected_gradient = evaluate("cpu", torch.float64)
-    assert actual.device.type == gradient.device.type == "cuda"
-    np.testing.assert_allclose(actual.cpu(), expected, atol=3e-5)
-    np.testing.assert_allclose(gradient.cpu(), expected_gradient, atol=3e-4)
+    if not (actual.device.type == gradient.device.type == "cuda"):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(actual.cpu(), expected, atol=3e-5):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(gradient.cpu(), expected_gradient, atol=3e-4):
+        pytest.fail("Numerical results differ.")
     _report(torch, "cuda-allocation", factor_allocation=True, implicit_gradient=True)
 
 
@@ -449,7 +498,8 @@ def test_physical_cuda_openqml_kernels_and_reversible_training(monkeypatch):
     circuit = oq.Circuit(7).h(0).rx(x, 6).cx(6, 1).ccx(1, 0, 3).ry(x / 2, 3)
     expected = oq.statevector(circuit, {"x": 0.741}, backend="numpy")
     result = oq.execute(circuit, {"x": 0.741}, backend="gpu")
-    np.testing.assert_allclose(result.statevector, expected, atol=1e-12)
+    if not arrays_close(result.statevector, expected, atol=1e-12):
+        pytest.fail("Numerical results differ.")
     obs = oq.PauliString("IIIZIII")
     generator = torch.Generator(device="cuda").manual_seed(17)
     for dtype in (torch.float32, torch.float64):
@@ -465,7 +515,8 @@ def test_physical_cuda_openqml_kernels_and_reversible_training(monkeypatch):
 
         gpu, cpu = training("cuda"), training("cpu")
         for a, b in zip(gpu, cpu, strict=True):
-            torch.testing.assert_close(a.cpu(), b, **tolerances)
+            if not tensors_close(a.cpu(), b, **tolerances):
+                pytest.fail("Numerical results differ.")
         complex_dtype = torch.complex64 if dtype == torch.float32 else torch.complex128
         a, b = (
             torch.randn(
@@ -482,11 +533,14 @@ def test_physical_cuda_openqml_kernels_and_reversible_training(monkeypatch):
         fused = plan.apply(a, b, _TensorOps("torch", a.real))
         left, right = (tensor.detach().cpu().requires_grad_() for tensor in (a, b))
         ref = torch.einsum("akbcd,efgkh->abcdefgh", left, right)
-        torch.testing.assert_close(fused.detach().cpu(), ref, **tolerances)
-        torch.testing.assert_close(
+        if not tensors_close(fused.detach().cpu(), ref, **tolerances):
+            pytest.fail("Numerical results differ.")
+        if not tensors_close(
             tuple(grad.cpu() for grad in torch.autograd.grad(fused.real.sum(), (a, b))),
             torch.autograd.grad(ref.real.sum(), (left, right)),
             **tolerances,
-        )
-    assert all(launches.values())
+        ):
+            pytest.fail("Numerical results differ.")
+    if not (all(launches.values())):
+        pytest.fail("Unexpected result.")
     _report(torch, "openqml-native-kernels", launches=launches, reversible_gradient=True)

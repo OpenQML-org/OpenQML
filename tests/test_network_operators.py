@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import openqml as q
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def plan(operator, **options):
@@ -100,26 +101,30 @@ def test_structured_model_outputs_and_all_parameter_gradients_match_across_frame
     )
     got = model(td)
     got.square().sum().backward()
-    np.testing.assert_allclose(got.detach(), expected, atol=3e-6, rtol=3e-5)
+    if not arrays_close(got.detach(), expected, atol=3e-6, rtol=3e-5):
+        pytest.fail("Numerical results differ.")
     functional = p.build("jax", backend="jax")
     jd = jax.tree_util.tree_map(jnp.asarray, data)
     jvalues = jax.tree_util.tree_map(jnp.asarray, values)
     jy = jax.jit(functional)(jvalues, jd)
     grads = jax.jit(jax.grad(lambda w: jnp.sum(functional(w, jd) ** 2)))(jvalues)
-    np.testing.assert_allclose(jy, expected, atol=3e-6, rtol=3e-5)
+    if not arrays_close(jy, expected, atol=3e-6, rtol=3e-5):
+        pytest.fail("Numerical results differ.")
     for name in values:
-        np.testing.assert_allclose(
-            model.values[name].grad, grads[name], atol=4e-5, rtol=6e-4, err_msg=name
-        )
+        if not arrays_close(model.values[name].grad, grads[name], atol=4e-5, rtol=6e-4):
+            pytest.fail(name)
     quantum = [name for name in values if "_quantum" in name]
-    assert all(np.linalg.norm(grads[name]) > 0 for name in quantum)
+    if not (all(np.linalg.norm(grads[name]) > 0 for name in quantum)):
+        pytest.fail("Unexpected result.")
     pytest.importorskip("flax")
     linen = p.build("flax", backend="jax")
     initialized = linen.init(jax.random.key(3), jd)
-    assert set(initialized["params"]) == set(values)
-    np.testing.assert_allclose(
+    if set(initialized["params"]) != set(values):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         jax.jit(linen.apply)({"params": jvalues}, jd), expected, atol=3e-6, rtol=3e-5
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     jax.clear_caches()
 
 
@@ -145,11 +150,14 @@ def test_causal_prefix_and_padding_semantics(mode):
     before = p.evaluate(values, data)
     changed = copy.deepcopy(data)
     changed["x"][:, 3:] += 100
-    np.testing.assert_allclose(p.evaluate(values, changed)[:, :3], before[:, :3], atol=1e-12)
-    assert np.isfinite(before).all() and not before[1].any() and not before[0, -1].any()
+    if not arrays_close(p.evaluate(values, changed)[:, :3], before[:, :3], atol=1e-12):
+        pytest.fail("Numerical results differ.")
+    if not (np.isfinite(before).all() and not before[1].any() and not before[0, -1].any()):
+        pytest.fail("Unexpected result.")
     changed = copy.deepcopy(data)
     changed["x"][~changed["mask"]] = np.nan
-    np.testing.assert_allclose(p.evaluate(values, changed), before, atol=1e-12)
+    if not arrays_close(p.evaluate(values, changed), before, atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_all_masked_gaussian_attention_has_zero_jax_gradient(release_compilations):
@@ -163,8 +171,10 @@ def test_all_masked_gaussian_attention_has_zero_jax_gradient(release_compilation
     result, gradients = jax.jit(
         jax.value_and_grad(lambda p: model(p, {"x": x, "mask": mask}).sum())
     )(values)
-    assert float(result) == 0
-    assert all(np.array_equal(g, np.zeros(g.shape)) for g in gradients.values())
+    if float(result) != 0:
+        pytest.fail("Unexpected result.")
+    if not (all(np.array_equal(g, np.zeros(g.shape)) for g in gradients.values())):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("order", [1, 2])
@@ -191,8 +201,10 @@ def test_torch_graph_index_checks_stay_inside_fullgraph(order, release_compilati
     with torch.autocast("cpu", dtype=torch.bfloat16):
         output = run(inputs)
         output.square().sum().backward()
-    assert torch.isfinite(output).all()
-    assert torch.isfinite(model.values["block_0_quantum"].grad).all()
+    if not (torch.isfinite(output).all()):
+        pytest.fail("Unexpected result.")
+    if not (torch.isfinite(model.values["block_0_quantum"].grad).all()):
+        pytest.fail("Unexpected result.")
     with pytest.raises(RuntimeError, match="out-of-range node index"):
         run(dict(inputs, edge_mask=torch.ones_like(inputs["edge_mask"])))
 
@@ -210,9 +222,11 @@ def test_torch_linear_attention_accumulates_before_normalizing():
     ctx = OperatorContext(architecture, 0, weights, query[:, 0], {}, "torch", None)
     with torch.autocast("cpu", dtype=torch.float16):
         result = _moments(ctx, query, query, value, mask)
-    torch.testing.assert_close(result, torch.full_like(result, 1024))
+    if not tensors_close(result, torch.full_like(result, 1024)):
+        pytest.fail("Numerical results differ.")
     (gradient,) = torch.autograd.grad(result.sum(), value)
-    torch.testing.assert_close(gradient, torch.ones_like(gradient))
+    if not tensors_close(gradient, torch.ones_like(gradient)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_flax_applications_reuse_tensor_plan(monkeypatch, release_compilations):
@@ -242,8 +256,10 @@ def test_flax_applications_reuse_tensor_plan(monkeypatch, release_compilations):
         variables = layer.init(jax.random.key(7), value)
         eager = layer.apply(variables, value)
         actual = jax.jit(layer.apply)(variables, value)
-    np.testing.assert_allclose(actual, eager, atol=1e-6)
-    assert len(builds) == 1
+    if not arrays_close(actual, eager, atol=1e-6):
+        pytest.fail("Numerical results differ.")
+    if len(builds) != 1:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("order", [1, 2])
@@ -273,19 +289,22 @@ def test_graph_permutation_and_euclidean_invariance_and_padding(order):
     for key in ("nodes", "positions", "node_mask"):
         transformed[key] = transformed[key][:, perm]
     transformed["edge_index"] = inverse[np.maximum(data["edge_index"], 0)]
-    np.testing.assert_allclose(
+    if not arrays_close(
         p.evaluate(values, transformed),
         expected[:, perm] if order == 1 else expected[:, perm][:, :, perm],
         atol=3e-6,
         rtol=3e-5,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     transformed = copy.deepcopy(data)
     rotation = np.linalg.qr(np.random.default_rng(15).normal(size=(3, 3)))[0].astype("float32")
     transformed["positions"] = transformed["positions"] @ rotation + 3
-    np.testing.assert_allclose(p.evaluate(values, transformed), expected, atol=4e-6, rtol=4e-5)
+    if not arrays_close(p.evaluate(values, transformed), expected, atol=4e-6, rtol=4e-5):
+        pytest.fail("Numerical results differ.")
     transformed["nodes"][~data["node_mask"]] = np.nan
     transformed["positions"][~data["node_mask"]] = np.nan
-    np.testing.assert_allclose(p.evaluate(values, transformed), expected, atol=4e-6, rtol=4e-5)
+    if not arrays_close(p.evaluate(values, transformed), expected, atol=4e-6, rtol=4e-5):
+        pytest.fail("Numerical results differ.")
     bad = copy.deepcopy(data)
     bad["edge_index"][0, 0, 0] = 100
     with pytest.raises(q.ValidationError, match="out-of-range"):
@@ -294,15 +313,18 @@ def test_graph_permutation_and_euclidean_invariance_and_padding(order):
 
 def test_shared_qcnn_pooling_odd_width_and_resource_admission():
     cell = q.FeatureCircuitPlan(5, 1, 100, pooling=True, retained_qubits=4)
-    assert (
+    if not (
         len(cell.retained_wires) == 4 and len(set(o.paulis for o in cell.spec.observables)) == 100
-    )
+    ):
+        pytest.fail("Unexpected result.")
     for n in (1, 3, 5, 8):
         c = q.FeatureCircuitPlan(n, pooling=True)
-        assert len(c.retained_wires) == 1
+        if len(c.retained_wires) != 1:
+            pytest.fail("Unexpected result.")
         values = {name: 0.12 for name in c.spec.circuit.parameters}
         output = q.expectations(c.spec.circuit, c.spec.observables, values, backend="numpy")
-        assert np.isfinite(output).all() and np.max(np.abs(output)) <= 1 + 1e-10
+        if not (np.isfinite(output).all() and np.max(np.abs(output)) <= 1 + 1e-10):
+            pytest.fail("Unexpected result.")
     with pytest.raises(q.ResourceError):
         q.FeatureCircuitPlan(100, max_operations=5)
 
@@ -310,7 +332,8 @@ def test_shared_qcnn_pooling_odd_width_and_resource_admission():
 def test_operator_registry_roundtrip_and_mixed_composition():
     class Scaled(q.NetworkOperator):
         def validate(self, c):
-            assert set(c) == {"scale"}
+            if set(c) != {"scale"}:
+                pytest.fail("Unexpected result.")
 
         def apply(self, ctx):
             return super().apply(ctx) * ctx.spec.config["scale"]
@@ -323,9 +346,12 @@ def test_operator_registry_roundtrip_and_mixed_composition():
     values = opened(p)
     x = np.random.default_rng(18).normal(size=(2, 4, 2)).astype("float32")
     restored = q.HybridArchitecture.from_dict(p.to_dict())
-    assert restored.fingerprint == p.fingerprint
-    np.testing.assert_allclose(restored.evaluate(values, x), p.evaluate(values, x), atol=0, rtol=0)
-    assert "tests.scaled" in q.list_network_operators()
+    if restored.fingerprint != p.fingerprint:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(restored.evaluate(values, x), p.evaluate(values, x), atol=0, rtol=0):
+        pytest.fail("Numerical results differ.")
+    if "tests.scaled" not in q.list_network_operators():
+        pytest.fail("Unexpected result.")
     with pytest.raises(q.ValidationError, match="already"):
         q.register_network_operator("tests.scaled", Scaled())
 
@@ -335,9 +361,12 @@ def test_planner_counts_windows_tokens_edges_and_sequential_call_batches():
     conv = plan(q.OperatorSpec.convolution(chunk_size=3))
     graph = plan(q.OperatorSpec.graph(chunk_size=3))
     attention = plan(q.OperatorSpec.attention())
-    assert conv.execution_batches(metadata, 2, 0) == (6, 4, 3, 2)
-    assert graph.execution_batches(metadata, 2, 0) == (6, 6, 2, 3, 3, 1)
-    assert attention.execution_batches(metadata, 2, 0) == (10, 10, 10, 5, 5, 5)
+    if conv.execution_batches(metadata, 2, 0) != (6, 4, 3, 2):
+        pytest.fail("Unexpected result.")
+    if graph.execution_batches(metadata, 2, 0) != (6, 6, 2, 3, 3, 1):
+        pytest.fail("Unexpected result.")
+    if attention.execution_batches(metadata, 2, 0) != (10, 10, 10, 5, 5, 5):
+        pytest.fail("Unexpected result.")
     for p in (conv, graph, attention):
         forecast = p.schedule(
             scheduler=q.CostAwareBackend(
@@ -352,8 +381,10 @@ def test_planner_counts_windows_tokens_edges_and_sequential_call_batches():
             microbatch_samples=2,
         )
         calls = sum(p.execution_batches(metadata, 2, 0))
-        assert forecast.forecast.circuit_evaluations == calls * 3  # forward, replay, backward
-        assert forecast.forecast.upper_cost == calls * 3
+        if forecast.forecast.circuit_evaluations != calls * 3:
+            pytest.fail("Unexpected result.")  # forward, replay, backward
+        if forecast.forecast.upper_cost != calls * 3:
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("family", ["convolution", "attention", "graph", "state", "pair"])
@@ -423,10 +454,14 @@ def test_complete_models_train_and_resume_without_replacing_parameters(family, t
     initial = float(loss(model, (data, target)).detach())
     for _ in range(8):
         metrics = trainer.step((data, target), loss)
-    assert metrics["updates"] == 8 and metrics["active_depth"] == 2
-    assert float(loss(model, (data, target)).detach()) < initial
-    assert identities == {name: id(value) for name, value in model.values.items()}
-    assert all(not torch.equal(model.values[name], value) for name, value in before.items())
+    if not (metrics["updates"] == 8 and metrics["active_depth"] == 2):
+        pytest.fail("Unexpected result.")
+    if not (float(loss(model, (data, target)).detach()) < initial):
+        pytest.fail("Unexpected result.")
+    if identities != {name: id(value) for name, value in model.values.items()}:
+        pytest.fail("Unexpected result.")
+    if not (all(not torch.equal(model.values[name], value) for name, value in before.items())):
+        pytest.fail("Unexpected result.")
     trainer.save(tmp_path / f"{family}.pt")
     restored = p.build("torch", backend="torch", device="cpu").trainer(
         lr=0.02, quantum_lr=0.01, microbatch_size=1
@@ -435,9 +470,8 @@ def test_complete_models_train_and_resume_without_replacing_parameters(family, t
     trainer.step((data, target), loss)
     restored.step((data, target), loss)
     for name in model.values:
-        torch.testing.assert_close(
-            model.values[name], restored.network.values[name], atol=0, rtol=0
-        )
+        if not tensors_close(model.values[name], restored.network.values[name], atol=0, rtol=0):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("family", ["convolution", "attention"])
@@ -491,19 +525,25 @@ def test_qpu_forecast_matches_actual_provider_chunks_and_reserved_cost(monkeypat
     trainer = model.trainer(lr=0.001, microbatch_size=2)
     x = torch.tensor(np.random.default_rng(17).normal(size=(3, 5, 2)), dtype=torch.float32)
     metrics = trainer.step((x, x * 0.7), lambda m, b: (m(b[0]) - b[1]).square().mean())
-    assert not metrics["skipped"] and provider.calls
+    if not (not metrics["skipped"] and provider.calls):
+        pytest.fail("Unexpected result.")
     forecast = model.execution_plan.forecast
-    assert forecast.provider_jobs == len(provider.calls)
-    assert ledger.reserved == len(provider.calls) == forecast.upper_cost
-    assert max(provider.calls) <= 3
+    if forecast.provider_jobs != len(provider.calls):
+        pytest.fail("Unexpected result.")
+    if not (ledger.reserved == len(provider.calls) == forecast.upper_cost):
+        pytest.fail("Unexpected result.")
+    if not (max(provider.calls) <= 3):
+        pytest.fail("Unexpected result.")
     count = len(provider.calls)
     refreshed = model.reschedule(
         workload=q.TrainingWorkload(batch_size=15, gradient_chunk_size=64),
         metadata=p.input_metadata(x),
         microbatch_samples=2,
     )
-    assert refreshed.forecast.observations > 0
-    assert len(provider.calls) == count
+    if not (refreshed.forecast.observations > 0):
+        pytest.fail("Unexpected result.")
+    if len(provider.calls) != count:
+        pytest.fail("Unexpected result.")
 
 
 def test_default_architecture_serialization_preserves_legacy_fingerprint():
@@ -512,9 +552,11 @@ def test_default_architecture_serialization_preserves_legacy_fingerprint():
 
     p = q.HybridArchitecture(2, 1, hidden_features=4, depth=2)
     value = p.to_dict()
-    assert "operators" not in value and "readout_pooling" not in value
+    if not ("operators" not in value and "readout_pooling" not in value):
+        pytest.fail("Unexpected result.")
     expected = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-    assert q.HybridArchitecture.from_dict(value).fingerprint == expected
+    if q.HybridArchitecture.from_dict(value).fingerprint != expected:
+        pytest.fail("Unexpected result.")
     op = q.OperatorSpec("pointwise")
     with pytest.raises(TypeError):
         op.config["bad"] = True
@@ -527,20 +569,26 @@ def test_portable_custom_cells_include_sdk_composition_and_frozen_quantum_featur
     cell = q.QuantumCellSpec.from_spec(spec)
     p = plan(q.OperatorSpec.attention(key_features=2), quantum=cell)
     restored = q.HybridArchitecture.from_dict(p.to_dict())
-    assert restored.fingerprint == p.fingerprint
-    assert restored.cells[0].to_spec().to_dict() == spec.to_dict()
+    if restored.fingerprint != p.fingerprint:
+        pytest.fail("Unexpected result.")
+    if restored.cells[0].to_spec().to_dict() != spec.to_dict():
+        pytest.fail("Unexpected result.")
     data = np.ones((2, 3, 2), dtype="float32") * 0.2
-    np.testing.assert_allclose(
+    if not arrays_close(
         p.evaluate(opened(p), data), restored.evaluate(opened(p), data), atol=0, rtol=0
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     fixed = q.LayerSpec(q.Circuit(1).ry(x, 0), ("x",), (), (q.PauliString("Z"),))
     p = plan(q.OperatorSpec.convolution(), quantum=q.QuantumCellSpec.from_spec(fixed))
-    assert p.initial_parameters(1)["block_0_quantum"].shape == (0,)
-    assert np.isfinite(p.evaluate(p.initial_parameters(1), data)).all()
+    if p.initial_parameters(1)["block_0_quantum"].shape != (0,):
+        pytest.fail("Unexpected result.")
+    if not (np.isfinite(p.evaluate(p.initial_parameters(1), data)).all()):
+        pytest.fail("Unexpected result.")
     torch = pytest.importorskip("torch")
     m = p.build("torch", backend="torch", device="cpu")
     m(torch.from_numpy(data)).square().sum().backward()
-    assert m.values["stem_weight"].grad is not None
+    if m.values["stem_weight"].grad is None:
+        pytest.fail("Unexpected result.")
 
 
 def test_flax_graph_attention_model_progressive_training_and_checkpoint(tmp_path):
@@ -572,21 +620,24 @@ def test_flax_graph_attention_model_progressive_training_and_checkpoint(tmp_path
     )
     for _ in range(4):
         metrics = trainer.step((data, target))
-    assert trainer.updates == 4 and metrics["active_depth"] == 2
+    if not (trainer.updates == 4 and metrics["active_depth"] == 2):
+        pytest.fail("Unexpected result.")
     full = p.build("flax", backend="jax", active_depth=2)
-    np.testing.assert_allclose(
+    if not arrays_close(
         full.apply(trainer.variables, data),
         trainer.model(trainer.parameters, data),
         atol=2e-6,
         rtol=2e-5,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     trainer.save(tmp_path / "mixed.npz")
     restored = module.trainer(optax.adam(0.02), loss, variables=variables, microbatch_size=1)
     restored.load(tmp_path / "mixed.npz")
     trainer.step((data, target))
     restored.step((data, target))
     for name in trainer.parameters:
-        np.testing.assert_array_equal(trainer.parameters[name], restored.parameters[name])
+        if not arrays_equal(trainer.parameters[name], restored.parameters[name]):
+            pytest.fail("Numerical results differ.")
     jax.clear_caches()
 
 
@@ -600,7 +651,7 @@ def test_jax_native_gpu_admission_control_without_a_torch_gpu(monkeypatch):
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
 
     def forbid_torch_probe(self):
-        raise AssertionError("JAX native GPU admission must not probe Torch CUDA")
+        pytest.fail("JAX native GPU admission must not probe Torch CUDA")
 
     monkeypatch.setattr(CUDABackend, "is_available", forbid_torch_probe)
     monkeypatch.setitem(backends._REGISTRY, "gpu", CUDABackend())
@@ -619,8 +670,10 @@ def test_jax_native_gpu_admission_control_without_a_torch_gpu(monkeypatch):
     )
     p = plan(q.OperatorSpec.attention(mode="linear"))
     model = p.build("jax", backend=runtime)
-    assert all(stage.backend == "jax-gpu" for stage in model.execution_plan.stages)
-    assert all(layer.execution_backend == "jax" for layer in model._layers)
+    if not (all(stage.backend == "jax-gpu" for stage in model.execution_plan.stages)):
+        pytest.fail("Unexpected result.")
+    if not (all(layer.execution_backend == "jax" for layer in model._layers)):
+        pytest.fail("Unexpected result.")
     trainer = model.trainer(
         optax.adam(0.01),
         lambda m, w, b: jnp.mean((m(w, b[0]) - b[1]) ** 2, axis=(1, 2)),
@@ -630,14 +683,17 @@ def test_jax_native_gpu_admission_control_without_a_torch_gpu(monkeypatch):
     x = jnp.asarray(np.random.default_rng(7).normal(size=(2, 3, 2)), dtype=jnp.float32)
     for _ in range(2):
         metrics = trainer.step((x, x * 0.7))
-    assert trainer.updates == 2 and not bool(metrics["skipped"])
-    assert ledger.reserved == pytest.approx(0.108)
+    if not (trainer.updates == 2 and not bool(metrics["skipped"])):
+        pytest.fail("Unexpected result.")
+    if ledger.reserved != pytest.approx(0.108):
+        pytest.fail("Unexpected result.")
     candidate = model._native_candidate
     circuit = q.Circuit(1).ry(0.2, 0)
     numeric = candidate.expectations_batch(
         [circuit], (q.PauliString("Z"),), options=q.ExecutionOptions()
     )
-    np.testing.assert_allclose(numeric, [[np.cos(0.2)]], atol=1e-6)
+    if not arrays_close(numeric, [[np.cos(0.2)]], atol=1e-6):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(q.ValidationError, match="unique"):
         q.CostAwareBackend().plan(
             circuit, observables=(q.PauliString("Z"),), native_candidates=(candidate, candidate)
@@ -659,6 +715,11 @@ def test_physical_jax_gpu_keeps_native_gradients_without_torch_dispatch(monkeypa
     params = model.init(jax.random.key(8))
     x = jnp.ones((2, 3, 2), dtype=jnp.float32)
     grads = jax.jit(jax.grad(lambda w: jnp.sum(model(w, x) ** 2)))(params)
-    assert all(stage.backend == "jax-gpu" for stage in model.execution_plan.stages)
-    assert all(device.platform == "gpu" for value in grads.values() for device in value.devices())
-    assert all(np.isfinite(value).all() for value in grads.values())
+    if not (all(stage.backend == "jax-gpu" for stage in model.execution_plan.stages)):
+        pytest.fail("Unexpected result.")
+    if not (
+        all(device.platform == "gpu" for value in grads.values() for device in value.devices())
+    ):
+        pytest.fail("Unexpected result.")
+    if not (all(np.isfinite(value).all() for value in grads.values())):
+        pytest.fail("Unexpected result.")

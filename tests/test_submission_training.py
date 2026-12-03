@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, tensors_close
 
 
 class CountingBackend:
@@ -46,20 +47,28 @@ def test_linearization_matches_finite_differences_and_does_not_replay_products(d
             expected[i, :, j] = (
                 oq.expectations(circuit, obs, plus) - oq.expectations(circuit, obs, minus)
             ) / 2e-6
-    np.testing.assert_allclose(result.jacobian, expected, atol=3e-10)
-    np.testing.assert_allclose(result.values, oq.expectations_batch(circuit, obs, rows))
+    if not arrays_close(result.jacobian, expected, atol=3e-10):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.values, oq.expectations_batch(circuit, obs, rows)):
+        pytest.fail("Numerical results differ.")
     count = (2 if deterministic else 3) * (1 + plan.shift_evaluations)
-    assert backend.calls == [count] and result.submission_batches == 1
-    assert result.circuit_evaluations == count
+    if not (backend.calls == [count] and result.submission_batches == 1):
+        pytest.fail("Unexpected result.")
+    if result.circuit_evaluations != count:
+        pytest.fail("Unexpected result.")
     tangent, cotangent = np.ones((3, 3)), np.ones((3, 2))
-    np.testing.assert_allclose(
+    if not arrays_close(
         result.vjp(cotangent), np.einsum("bm,bmp->bp", cotangent, expected), atol=3e-10
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         result.jvp(tangent), np.einsum("bmp,bp->bm", expected, tangent), atol=3e-10
-    )
-    assert backend.calls == [count]
-    assert not result.values.flags.writeable and not result.jacobian.flags.writeable
+    ):
+        pytest.fail("Numerical results differ.")
+    if backend.calls != [count]:
+        pytest.fail("Unexpected result.")
+    if not (not result.values.flags.writeable and not result.jacobian.flags.writeable):
+        pytest.fail("Unexpected result.")
 
 
 def test_linearization_preflights_all_rows_and_memory_before_external_submission():
@@ -74,9 +83,11 @@ def test_linearization_preflights_all_rows_and_memory_before_external_submission
         plan.linearize({"p": [0.2, 1.0]}, chunk_size=2)
     with pytest.raises(oq.ResourceError):
         plan.linearize({"p": [0.2, 0.3]}, max_memory_mb=1e-8)
-    assert not backend.calls
+    if backend.calls:
+        pytest.fail("Unexpected result.")
     result = plan.linearize({"p": [0.2, 0.3]}, parameters=(), chunk_size=2)
-    assert result.jacobian.shape == (2, 1, 0) and result.circuit_evaluations == 2
+    if not (result.jacobian.shape == (2, 1, 0) and result.circuit_evaluations == 2):
+        pytest.fail("Unexpected result.")
 
 
 def _layer(backend, interface):
@@ -117,27 +128,35 @@ def test_torch_broadcast_gradients_and_transforms_reuse_the_primal_stencil():
 
     value = objective(w, x)
     gradients = torch.autograd.grad(value, (w, x))
-    assert len(backend.calls) == 1
+    if len(backend.calls) != 1:
+        pytest.fail("Unexpected result.")
     expected = torch.autograd.grad(reference.functional(w, x).sin().square().sum(), (w, x))
     for actual, want in zip(gradients, expected, strict=True):
-        torch.testing.assert_close(actual, want)
+        if not tensors_close(actual, want):
+            pytest.fail("Numerical results differ.")
     backend.calls.clear()
     with torch.no_grad():
         layer.functional(w, x)
-    assert backend.calls == [6]
+    if backend.calls != [6]:
+        pytest.fail("Unexpected result.")
     backend.calls.clear()
     jac = torch.func.jacrev(lambda a: layer.functional(a, x))(w)
-    assert len(backend.calls) == 1 and torch.isfinite(jac).all()
+    if not (len(backend.calls) == 1 and torch.isfinite(jac).all()):
+        pytest.fail("Unexpected result.")
     backend.calls.clear()
     forward_jacobian = torch.func.jacfwd(lambda a: layer.functional(a, x))(w)
-    assert len(backend.calls) == 1
-    torch.testing.assert_close(forward_jacobian, jac)
+    if len(backend.calls) != 1:
+        pytest.fail("Unexpected result.")
+    if not tensors_close(forward_jacobian, jac):
+        pytest.fail("Numerical results differ.")
     backend.calls.clear()
     _, tangent = torch.func.jvp(lambda a: layer.functional(a, x), (w,), (torch.ones_like(w),))
-    assert len(backend.calls) == 1 and torch.isfinite(tangent).all()
+    if not (len(backend.calls) == 1 and torch.isfinite(tangent).all()):
+        pytest.fail("Unexpected result.")
     backend.calls.clear()
     mapped = torch.vmap(lambda a: layer.functional(a, x))(w[:, 0, :])
-    assert len(backend.calls) == 1 and mapped.shape == (2, 3, 1)
+    if not (len(backend.calls) == 1 and mapped.shape == (2, 3, 1)):
+        pytest.fail("Unexpected result.")
     gradient = torch.autograd.grad(objective(w, x), w, create_graph=True)[0]
     with pytest.raises(oq.ValidationError, match="higher derivatives"):
         torch.autograd.grad(gradient.sum(), w)
@@ -155,20 +174,24 @@ def test_jax_jit_value_gradient_jvp_and_vmap_use_one_stencil():
 
     value, gradients = jax.jit(jax.value_and_grad(objective, argnums=(0, 1)))(w, x)
     value.block_until_ready()
-    assert len(backend.calls) == 1
+    if len(backend.calls) != 1:
+        pytest.fail("Unexpected result.")
     reference = _layer("numpy", "jax")
     reference.gradient_method = "parameter-shift"
     expected = jax.grad(lambda a, b: xp.square(xp.sin(reference(a, b))).sum(), argnums=(0, 1))(w, x)
     for actual, want in zip(gradients, expected, strict=True):
-        np.testing.assert_allclose(actual, want, rtol=2e-5, atol=2e-7)
+        if not arrays_close(actual, want, rtol=2e-5, atol=2e-7):
+            pytest.fail("Numerical results differ.")
     backend.calls.clear()
     _, tangent = jax.jit(lambda a: jax.jvp(lambda z: layer(z, x), (a,), (xp.ones_like(a),)))(w)
     tangent.block_until_ready()
-    assert len(backend.calls) == 1
+    if len(backend.calls) != 1:
+        pytest.fail("Unexpected result.")
     backend.calls.clear()
     mapped = jax.jit(jax.vmap(lambda a: layer(a, x)))(w[:, 0, :])
     mapped.block_until_ready()
-    assert len(backend.calls) == 1 and mapped.shape == (2, 3, 1)
+    if not (len(backend.calls) == 1 and mapped.shape == (2, 3, 1)):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError, match="higher derivatives"):
         jax.hessian(lambda a: objective(a, x))(w)
 
@@ -188,9 +211,12 @@ def test_qiskit_v2_estimator_linearization_submits_one_real_job():
     backend = oq.QiskitEstimatorBackend(estimator, precision=0)
     p = oq.ShiftPlan(oq.Circuit(1).ry(oq.Parameter("x"), 0), [oq.PauliString("Z")], backend=backend)
     result = p.linearize({"x": [0.2, 0.4]}, chunk_size=64)
-    np.testing.assert_allclose(result.values[:, 0], np.cos([0.2, 0.4]))
-    np.testing.assert_allclose(result.vjp(np.ones((2, 1)))[:, 0], -np.sin([0.2, 0.4]))
-    assert estimator.calls == 1
+    if not arrays_close(result.values[:, 0], np.cos([0.2, 0.4])):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(result.vjp(np.ones((2, 1)))[:, 0], -np.sin([0.2, 0.4])):
+        pytest.fail("Numerical results differ.")
+    if estimator.calls != 1:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("method", ["batched-shift", "parameter-shift"])
@@ -207,11 +233,13 @@ def test_jax_stochastic_submissions_are_effects_even_if_results_are_unused_or_eq
 
     jax.jit(unused)(w).block_until_ready()
     jax.effects_barrier()
-    assert backend.calls == [1]
+    if backend.calls != [1]:
+        pytest.fail("Unexpected result.")
     backend.calls.clear()
     jax.jit(lambda weights: layer(weights, x) + layer(weights, x))(w).block_until_ready()
     jax.effects_barrier()
-    assert backend.calls == [1, 1]
+    if backend.calls != [1, 1]:
+        pytest.fail("Unexpected result.")
 
 
 def test_joint_workload_prices_one_submission_instead_of_separate_phases():
@@ -232,10 +260,14 @@ def test_joint_workload_prices_one_submission_instead_of_separate_phases():
         replace(request, workload=replace(workload, joint_primal_gradient=True)),
         oq.SchedulingPolicy(),
     )
-    assert separate.provider_jobs == 12 and joint.provider_jobs == 6
-    assert separate.circuit_evaluations == joint.circuit_evaluations == 110
-    assert separate.physical_shots == joint.physical_shots
-    assert joint.cost == 6 and joint.seconds < separate.seconds
+    if not (separate.provider_jobs == 12 and joint.provider_jobs == 6):
+        pytest.fail("Unexpected result.")
+    if not (separate.circuit_evaluations == joint.circuit_evaluations == 110):
+        pytest.fail("Unexpected result.")
+    if separate.physical_shots != joint.physical_shots:
+        pytest.fail("Unexpected result.")
+    if not (joint.cost == 6 and joint.seconds < separate.seconds):
+        pytest.fail("Unexpected result.")
 
 
 def test_flax_parameter_tree_trains_through_the_packed_stencil():
@@ -255,5 +287,7 @@ def test_flax_parameter_tree_trains_through_the_packed_stencil():
         jax.value_and_grad(lambda p: jax.numpy.square(layer.apply(p, inputs)).sum())
     )(parameters)
     value.block_until_ready()
-    assert len(backend.calls) == 1
-    assert all(np.isfinite(v).all() for v in jax.tree_util.tree_leaves(gradient))
+    if len(backend.calls) != 1:
+        pytest.fail("Unexpected result.")
+    if not (all(np.isfinite(v).all() for v in jax.tree_util.tree_leaves(gradient))):
+        pytest.fail("Unexpected result.")

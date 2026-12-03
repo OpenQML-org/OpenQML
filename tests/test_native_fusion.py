@@ -5,6 +5,7 @@ import pytest
 
 import openqml as oq
 from tests import as_numpy
+from tests._comparison import arrays_close, tensors_close
 
 
 def test_complex64_statevector_admission_uses_the_allocated_precision():
@@ -12,8 +13,10 @@ def test_complex64_statevector_admission_uses_the_allocated_precision():
     circuit = oq.Circuit(17).h(0)
     limits = dict(backend="torch", max_memory_mb=4)
     state = oq.statevector(circuit, like=torch.empty((), dtype=torch.float32), **limits)
-    assert state.dtype == torch.complex64
-    torch.testing.assert_close(state[[0, 1 << 16]].abs(), torch.full((2,), 2**-0.5))
+    if state.dtype != torch.complex64:
+        pytest.fail("Unexpected result.")
+    if not tensors_close(state[[0, 1 << 16]].abs(), torch.full((2,), 2**-0.5)):
+        pytest.fail("Numerical results differ.")
     with pytest.raises(oq.ResourceError, match="working budget"):
         oq.statevector(circuit, like=torch.empty((), dtype=torch.float64), **limits)
 
@@ -31,11 +34,13 @@ def test_compiled_phase_blocks_keep_parameter_gradients():
     value = torch.tensor([0.3, -0.4], dtype=torch.float64, requires_grad=True)
     compiled = torch.compile(evaluate, backend="eager", fullgraph=True)
     result, expected = compiled(value), evaluate(value, fusion=False)
-    torch.testing.assert_close(result, expected)
-    torch.testing.assert_close(
+    if not tensors_close(result, expected):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(
         torch.autograd.grad(result[..., 0].real.sum(), value)[0],
         torch.autograd.grad(expected[..., 0].real.sum(), value)[0],
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def _circuit(repeats=3):
@@ -66,9 +71,14 @@ def test_native_fusion_batches_reversed_wires_and_reduces_full_state_updates(bac
 
     monkeypatch.setattr(dense, "_apply_matrix", observe)
     result = oq.statevector(circuit, bindings, backend=backend)
-    assert len(calls) == 4  # Two bounded groups, the three-wire gate and final fixed group.
-    np.testing.assert_allclose(as_numpy(result), as_numpy(expected), atol=3e-6)
-    np.testing.assert_allclose(np.sum(abs(as_numpy(result)) ** 2, axis=-1), 1, atol=6e-6)
+    if len(calls) != 4:
+        pytest.fail(
+            "Unexpected result."
+        )  # Two bounded groups, the three-wire gate and final fixed group.
+    if not arrays_close(as_numpy(result), as_numpy(expected), atol=3e-6):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(np.sum(abs(as_numpy(result)) ** 2, axis=-1), 1, atol=6e-6):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -98,17 +108,17 @@ def test_native_fusion_keeps_first_second_and_directional_derivatives(backend):
     def reference(v):
         return objective(v, fusion=False)
 
-    np.testing.assert_allclose(
+    if not arrays_close(
         as_numpy(oq.statevector(circuit, {"x": value[0], "y": value[1]}, backend=backend)),
         oq.statevector(circuit, {"x": 0.2, "y": -0.3}, backend="numpy"),
         atol=3e-6,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     for transform in (grad, hessian):
-        np.testing.assert_allclose(
-            as_numpy(transform(objective)(value)),
-            as_numpy(transform(reference)(value)),
-            atol=3e-6,
-        )
+        if not arrays_close(
+            as_numpy(transform(objective)(value)), as_numpy(transform(reference)(value)), atol=3e-6
+        ):
+            pytest.fail("Numerical results differ.")
     for checkpoint in (None, 7):
 
         def candidate(v, checkpoint=checkpoint):
@@ -116,16 +126,16 @@ def test_native_fusion_keeps_first_second_and_directional_derivatives(backend):
 
         actual = jvp(candidate, (value,), (value * 0 + 1,))
         expected = jvp(reference, (value,), (value * 0 + 1,))
-        np.testing.assert_allclose(
-            [as_numpy(v) for v in actual],
-            [as_numpy(v) for v in expected],
-            atol=3e-6,
-        )
-    np.testing.assert_allclose(
+        if not arrays_close(
+            [as_numpy(v) for v in actual], [as_numpy(v) for v in expected], atol=3e-6
+        ):
+            pytest.fail("Numerical results differ.")
+    if not arrays_close(
         as_numpy(vectorize(grad(objective))(value[None] * value[:, None])),
         as_numpy(vectorize(grad(reference))(value[None] * value[:, None])),
         atol=3e-6,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     options = {"compiler": "eager"} if backend == "torch" else {}
     transform = xp.func.jacrev if backend == "torch" else xp.jacrev
     if backend == "torch" and tuple(int(v) for v in xp.__version__.split(".")[:2]) < (2, 4):
@@ -145,7 +155,8 @@ def test_native_fusion_keeps_first_second_and_directional_derivatives(backend):
         expected.values() if isinstance(expected, dict) else (expected,),
         strict=True,
     ):
-        np.testing.assert_allclose(as_numpy(a), as_numpy(b), atol=3e-6)
+        if not arrays_close(as_numpy(a), as_numpy(b), atol=3e-6):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -169,5 +180,7 @@ def test_native_fusion_respects_small_workspace_and_repeated_cold_caches(backend
     for _ in range(2):
         with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=budget)):
             result = oq.statevector(circuit, bindings, backend=backend, max_memory_mb=budget)
-            np.testing.assert_allclose(as_numpy(result), as_numpy(expected), atol=2e-7)
-    assert len(calls) == 6
+            if not arrays_close(as_numpy(result), as_numpy(expected), atol=2e-7):
+                pytest.fail("Numerical results differ.")
+    if len(calls) != 6:
+        pytest.fail("Unexpected result.")

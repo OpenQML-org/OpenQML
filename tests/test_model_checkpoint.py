@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close, arrays_equal
 
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
@@ -33,9 +34,11 @@ def test_concurrent_predictions_keep_the_model_in_evaluation_mode():
     def inspect(module, args):
         if not first_inside.is_set():
             first_inside.set()
-            assert release.wait(5)
+            if not (release.wait(5)):
+                pytest.fail("Unexpected result.")
         else:
-            assert first_done.wait(5)
+            if not (first_done.wait(5)):
+                pytest.fail("Unexpected result.")
         modes.append(module.training)
 
     def predict(started=None, done=None):
@@ -51,16 +54,21 @@ def test_concurrent_predictions_keep_the_model_in_evaluation_mode():
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(predict, done=first_done)
-            assert first_inside.wait(5)
+            if not (first_inside.wait(5)):
+                pytest.fail("Unexpected result.")
             second = pool.submit(predict, started=second_started)
-            assert second_started.wait(5)
+            if not (second_started.wait(5)):
+                pytest.fail("Unexpected result.")
             release.set()
-            np.testing.assert_array_equal(first.result(timeout=5), second.result(timeout=5))
+            if not arrays_equal(first.result(timeout=5), second.result(timeout=5)):
+                pytest.fail("Numerical results differ.")
     finally:
         release.set()
         mark.remove()
-    assert modes == [False, False]
-    assert model.module.training
+    if modes != [False, False]:
+        pytest.fail("Unexpected result.")
+    if not (model.module.training):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
@@ -81,24 +89,35 @@ def test_checkpoint_restores_predictions_optimizer_history_and_next_shuffle(
     model.fit(x, y, epochs=2, batch_size=4, microbatch_size=2, shuffle=True)
     expected = model.predict(x)
     path = tmp_path / "saved.oqm"
-    assert model.save(path) == path
-    assert list(tmp_path.iterdir()) == [path]
+    if model.save(path) != path:
+        pytest.fail("Unexpected result.")
+    if list(tmp_path.iterdir()) != [path]:
+        pytest.fail("Unexpected result.")
     restored = oq.Model.load(path, device="cpu", backend=backend)
-    assert restored.trainer.updates == model.trainer.updates == 4
-    assert restored.history == model.history
-    assert restored.architecture.fingerprint == model.architecture.fingerprint
-    assert restored._rng.bit_generator.state == model._rng.bit_generator.state
-    np.testing.assert_allclose(restored.predict(x), expected, atol=1e-6)
+    if not (restored.trainer.updates == model.trainer.updates == 4):
+        pytest.fail("Unexpected result.")
+    if restored.history != model.history:
+        pytest.fail("Unexpected result.")
+    if restored.architecture.fingerprint != model.architecture.fingerprint:
+        pytest.fail("Unexpected result.")
+    if restored._rng.bit_generator.state != model._rng.bit_generator.state:
+        pytest.fail("Unexpected result.")
+    if not arrays_close(restored.predict(x), expected, atol=1e-6):
+        pytest.fail("Numerical results differ.")
     for current in (model, restored):
         current.fit(x, y, batch_size=4, microbatch_size=2, shuffle=True)
-    assert restored.trainer.updates == model.trainer.updates == 6
+    if not (restored.trainer.updates == model.trainer.updates == 6):
+        pytest.fail("Unexpected result.")
     if framework == "torch":
         for name, value in model.module.values.items():
-            np.testing.assert_array_equal(value.detach(), restored.module.values[name].detach())
+            if not arrays_equal(value.detach(), restored.module.values[name].detach()):
+                pytest.fail("Numerical results differ.")
     else:
         for name, value in model.trainer.parameters.items():
-            np.testing.assert_allclose(value, restored.trainer.parameters[name], atol=1e-7)
-    np.testing.assert_allclose(restored.predict(x), model.predict(x), atol=1e-6)
+            if not arrays_close(value, restored.trainer.parameters[name], atol=1e-7):
+                pytest.fail("Numerical results differ.")
+    if not arrays_close(restored.predict(x), model.predict(x), atol=1e-6):
+        pytest.fail("Numerical results differ.")
 
 
 def test_custom_architecture_and_atomic_save_failure(tmp_path, monkeypatch):
@@ -116,10 +135,13 @@ def test_custom_architecture_and_atomic_save_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(model.trainer, "state_dict", broken)
     with pytest.raises(OSError, match="interrupted"):
         model.save(path)
-    assert path.read_bytes() == before
+    if path.read_bytes() != before:
+        pytest.fail("Unexpected result.")
     loaded = oq.Model.load(path, backend="torch")
-    assert loaded.architecture.fingerprint == architecture.fingerprint
-    np.testing.assert_array_equal(model.predict(x), loaded.predict(x))
+    if loaded.architecture.fingerprint != architecture.fingerprint:
+        pytest.fail("Unexpected result.")
+    if not arrays_equal(model.predict(x), loaded.predict(x)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_interrupted_checkpoint_writer_keeps_old_bytes_and_removes_partial_file(tmp_path):
@@ -134,10 +156,13 @@ def test_interrupted_checkpoint_writer_keeps_old_bytes_and_removes_partial_file(
 
     with pytest.raises(OSError, match="during serialization"):
         atomic_write(path, interrupted)
-    assert path.read_bytes() == b"complete old checkpoint"
-    assert list(tmp_path.iterdir()) == [path]
+    if path.read_bytes() != b"complete old checkpoint":
+        pytest.fail("Unexpected result.")
+    if list(tmp_path.iterdir()) != [path]:
+        pytest.fail("Unexpected result.")
     atomic_write(path, lambda stream: stream.write(b"complete replacement"))
-    assert path.read_bytes() == b"complete replacement"
+    if path.read_bytes() != b"complete replacement":
+        pytest.fail("Unexpected result.")
 
 
 def test_checkpoint_rejects_unfitted_malformed_oversized_and_traversal_archives(tmp_path):
@@ -154,7 +179,8 @@ def test_checkpoint_rejects_unfitted_malformed_oversized_and_traversal_archives(
         archive.writestr("model.json", "{}")
     with pytest.raises(oq.ValidationError):
         oq.Model.load(path)
-    assert not (tmp_path.parent / "escaped").exists()
+    if (tmp_path.parent / "escaped").exists():
+        pytest.fail("Unexpected result.")
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("model.json", json.dumps({"format": "unknown"}))
         archive.writestr("training", "x" * 10000)
@@ -179,12 +205,14 @@ def test_torch_model_load_uses_tensor_records_without_torch_pickle_loader(tmp_pa
 
     def bounded_read(stream, size=-1):
         if stream.name in {"model.json", "training"}:
-            assert size > 0
+            if not (size > 0):
+                pytest.fail("Unexpected result.")
         return read(stream, size)
 
     monkeypatch.setattr(zipfile.ZipExtFile, "read", bounded_read)
     restored = oq.Model.load(path, backend="torch")
-    np.testing.assert_array_equal(model.predict(inputs), restored.predict(inputs))
+    if not arrays_equal(model.predict(inputs), restored.predict(inputs)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_training_tree_cannot_reuse_tensor_records():

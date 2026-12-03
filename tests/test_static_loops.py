@@ -13,6 +13,7 @@ from openqml import (
     sample,
     statevector,
 )
+from tests._comparison import arrays_close, tensors_close
 
 
 def test_parameterized_for_loop_preserves_reversed_wire_map_and_full_phase():
@@ -27,8 +28,10 @@ def test_parameterized_for_loop_preserves_reversed_wire_map_and_full_phase():
     native = sdk.QuantumCircuit(3)
     native.for_loop((-2, 0, 3), i, body, (2, 0), ())
     result = convert(native, target="ir")
-    assert result.circuit.parameters == ("w",)
-    assert [d.code for d in result.diagnostics] == ["STATIC_LOOP_UNROLLED"]
+    if result.circuit.parameters != ("w",):
+        pytest.fail("Unexpected result.")
+    if [d.code for d in result.diagnostics] != ["STATIC_LOOP_UNROLLED"]:
+        pytest.fail("Unexpected result.")
     t = Parameter("w")
     expected, phase = Circuit(3), t * 0
     for value in (-2, 0, 3):
@@ -36,9 +39,10 @@ def test_parameterized_for_loop_preserves_reversed_wire_map_and_full_phase():
         phase += t.cos() * (value + 1) / 17
     expected = expected.with_global_phase(phase)
     for value in (-0.31, 0.47):
-        np.testing.assert_allclose(
+        if not arrays_close(
             statevector(result.value, {"w": value}), statevector(expected, {"w": value}), atol=2e-13
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 def test_nested_static_loop_binds_each_lexical_index():
@@ -53,9 +57,12 @@ def test_nested_static_loop_binds_each_lexical_index():
     for i in range(3):
         for j in (-1, 2):
             expected = expected.ry(i * 0.13 + j * 0.21, 1).cx(1, 0)
-    np.testing.assert_allclose(statevector(result.value), statevector(expected), atol=1e-14)
-    assert len(result.value.operations) == 12
-    assert sum(d.code == "STATIC_LOOP_UNROLLED" for d in result.diagnostics) == 2
+    if not arrays_close(statevector(result.value), statevector(expected), atol=1e-14):
+        pytest.fail("Numerical results differ.")
+    if len(result.value.operations) != 12:
+        pytest.fail("Unexpected result.")
+    if sum(d.code == "STATIC_LOOP_UNROLLED" for d in result.diagnostics) != 2:
+        pytest.fail("Unexpected result.")
 
 
 def test_static_loop_feedback_and_repeated_writes_match_native_unrolled_reference():
@@ -74,7 +81,8 @@ def test_static_loop_feedback_and_repeated_writes_match_native_unrolled_referenc
     ir = program.to_ir()
     expected = np.zeros((8, 8), complex)
     expected[4, 4] = 1
-    np.testing.assert_allclose(density_matrix(ir), expected, atol=1e-14)
+    if not arrays_close(density_matrix(ir), expected, atol=1e-14):
+        pytest.fail("Numerical results differ.")
     local = sample(ir, 5000, seed=7)
     reference = sdk.QuantumCircuit(3, 4)
     reference.h(2)
@@ -88,9 +96,11 @@ def test_static_loop_feedback_and_repeated_writes_match_native_unrolled_referenc
         k.replace(" ", "")[::-1]: v
         for k, v in QuantumProgram.capture(reference).run(shots=5000, seed=7).get_counts().items()
     }
-    assert set(local) == set(native_counts) == {"0100", "0101"}
+    if not (set(local) == set(native_counts) == {"0100", "0101"}):
+        pytest.fail("Unexpected result.")
     for key in local:
-        assert local[key] / 5000 == pytest.approx(native_counts[key] / 5000, abs=0.035)
+        if local[key] / 5000 != pytest.approx(native_counts[key] / 5000, abs=0.035):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["qiskit", "pennylane", "cirq", "openqasm2", "openqasm3"])
@@ -103,13 +113,16 @@ def test_static_loop_unrolls_to_other_ecosystems(target):
         native.ry(i * 0.2, 1)
         native.cx(1, 0)
     result = QuantumProgram.capture(native).convert(target)
-    assert result.source_format == "qiskit"
-    assert "STATIC_LOOP_UNROLLED" in {d.code for d in result.diagnostics}
+    if result.source_format != "qiskit":
+        pytest.fail("Unexpected result.")
+    if "STATIC_LOOP_UNROLLED" not in {d.code for d in result.diagnostics}:
+        pytest.fail("Unexpected result.")
     restored = convert(result.value, source=target, target="ir").value
     expected = Circuit(2)
     for i in range(4):
         expected = expected.ry(i * 0.2, 1).cx(1, 0)
-    np.testing.assert_allclose(statevector(restored), statevector(expected), atol=2e-13)
+    if not arrays_close(statevector(restored), statevector(expected), atol=2e-13):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("parser", ["auto", "qiskit"])
@@ -120,13 +133,13 @@ def test_qasm3_static_loop_reports_frontend_and_expansion(parser):
         "for int i in [0:3] { ry(w*0.2*i) q[1]; cx q[1],q[0]; }"
     )
     result = convert(source, source="openqasm3", target="ir", source_options={"parser": parser})
-    assert {d.code for d in result.diagnostics} == {"SDK_FRONTEND", "STATIC_LOOP_UNROLLED"}
+    if {d.code for d in result.diagnostics} != {"SDK_FRONTEND", "STATIC_LOOP_UNROLLED"}:
+        pytest.fail("Unexpected result.")
     expected = Circuit(2)
     for i in range(4):
         expected = expected.ry(0.3 * 0.2 * i, 1).cx(1, 0)
-    np.testing.assert_allclose(
-        statevector(result.value, {"w": 0.3}), statevector(expected), atol=1e-14
-    )
+    if not arrays_close(statevector(result.value, {"w": 0.3}), statevector(expected), atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_empty_and_zero_wire_phase_only_loop_bodies_preserve_parent_interface():
@@ -138,11 +151,14 @@ def test_empty_and_zero_wire_phase_only_loop_bodies_preserve_parent_interface():
     native = sdk.QuantumCircuit(3)
     native.for_loop((-1, 2), index, body, (), ())
     ir = QuantumProgram.capture(native).to_ir()
-    assert ir.num_qubits == 3 and ir.operations == () and ir.parameters == ("w",)
-    np.testing.assert_allclose(statevector(ir, {"w": 0.4}), np.eye(8)[0] * np.exp(0.4j), atol=1e-14)
+    if not (ir.num_qubits == 3 and ir.operations == () and ir.parameters == ("w",)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(statevector(ir, {"w": 0.4}), np.eye(8)[0] * np.exp(0.4j), atol=1e-14):
+        pytest.fail("Numerical results differ.")
     empty = sdk.QuantumCircuit(2)
     empty.for_loop((), index, sdk.QuantumCircuit(1), (1,), ())
-    assert QuantumProgram.capture(empty).to_ir() == Circuit(2)
+    if QuantumProgram.capture(empty).to_ir() != Circuit(2):
+        pytest.fail("Unexpected result.")
 
 
 def test_nested_phase_only_work_and_huge_indexsets_are_budgeted_before_expansion(monkeypatch):
@@ -153,14 +169,15 @@ def test_nested_phase_only_work_and_huge_indexsets_are_budgeted_before_expansion
             pass
     with pytest.raises(ConversionError, match="EXPANSION_LIMIT"):
         convert(native, target="ir", source_options={"max_operations": 1000})
-    assert convert(native, target="ir", source_options={"max_operations": 1700}).value == Circuit(1)
+    if convert(native, target="ir", source_options={"max_operations": 1700}).value != Circuit(1):
+        pytest.fail("Unexpected result.")
     body = sdk.QuantumCircuit(1)
     body.unitary(np.eye(2), [0])
     huge = sdk.QuantumCircuit(1)
     huge.for_loop(range(10**12), None, body, (0,), ())
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("matrix allocated before loop budget validation")
+        pytest.fail("matrix allocated before loop budget validation")
 
     monkeypatch.setattr(sdk.circuit.library.UnitaryGate, "to_matrix", forbidden)
     with pytest.raises(ConversionError, match="EXPANSION_LIMIT"):
@@ -196,7 +213,8 @@ def test_static_loops_do_not_miscompile_break_or_continue(feature):
         native.h(0)
         getattr(native, feature + "_loop")()
     result = QuantumProgram.capture(native).to_ir()
-    assert len(result.operations) == (1 if feature == "break" else 3)
+    if len(result.operations) != 1 if feature == "break" else 3:
+        pytest.fail("Unexpected result.")
 
 
 def test_expansion_disabled_requires_native_loop_execution():
@@ -228,9 +246,12 @@ def test_loop_parameters_remain_trainable_in_torch():
     def function(x, w):
         return torch.func.functional_call(layer, {"weights": w}, (x,))
 
-    assert torch.autograd.gradcheck(function, (inputs, weights))
-    assert torch.autograd.gradgradcheck(function, (inputs, weights))
-    torch.testing.assert_close(function(inputs, weights), torch.cos(inputs + 6 * weights))
+    if not (torch.autograd.gradcheck(function, (inputs, weights))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(function, (inputs, weights))):
+        pytest.fail("Unexpected result.")
+    if not tensors_close(function(inputs, weights), torch.cos(inputs + 6 * weights)):
+        pytest.fail("Numerical results differ.")
 
 
 def test_undefined_expression_at_a_loop_index_has_a_structured_diagnostic():
@@ -256,5 +277,7 @@ def test_phase_only_unrolling_builds_a_balanced_expression_graph():
     native.for_loop(range(128), index, body, (), ())
     ir = QuantumProgram.capture(native).to_ir()
     expected = np.exp(1j * np.sin(0.17 * np.arange(128)).sum())
-    np.testing.assert_allclose(statevector(ir, {"w": 0.17}), [expected, 0], atol=2e-13)
-    assert Circuit.from_json(ir.to_json()) == ir
+    if not arrays_close(statevector(ir, {"w": 0.17}), [expected, 0], atol=2e-13):
+        pytest.fail("Numerical results differ.")
+    if Circuit.from_json(ir.to_json()) != ir:
+        pytest.fail("Unexpected result.")

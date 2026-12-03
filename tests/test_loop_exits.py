@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def test_unconditional_loop_keeps_its_resources_and_batches_density_readouts():
@@ -11,10 +12,12 @@ def test_unconditional_loop_keeps_its_resources_and_batches_density_readouts():
 
     body = oq.Circuit(2).x(1).measure(1, 0).break_loop()
     source = oq.Circuit(2).while_loop(None, body)
-    assert connected_components([source]) == (((0, 1), (1, 0)),)
+    if connected_components([source]) != (((0, 1), (1, 0)),):
+        pytest.fail("Unexpected result.")
     expected = [[-1], [1]]
     circuits = [source, source.x(1)]
-    np.testing.assert_allclose(oq.expectations_batch(circuits, ["IZ"], backend="numpy"), expected)
+    if not arrays_close(oq.expectations_batch(circuits, ["IZ"], backend="numpy"), expected):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("attempts", [1, 3, 6])
@@ -29,9 +32,8 @@ def test_bounded_measurement_loop_break_has_exact_terminal_success_probability(a
             native.break_loop()
     circuit = oq.convert(native, target="ir").value
     failure = np.cos(angle / 2) ** (2 * attempts)
-    np.testing.assert_allclose(
-        oq.density_matrix(circuit), np.diag([failure, 1 - failure]), atol=2e-13
-    )
+    if not arrays_close(oq.density_matrix(circuit), np.diag([failure, 1 - failure]), atol=2e-13):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("attempts", [2, 5])
@@ -49,9 +51,8 @@ def test_continue_discards_iteration_suffix_but_keeps_next_measurement(attempts)
     circuit = oq.convert(native, target="ir").value
     chance = np.cos(angle / 2) ** 2
     odd = (1 - (1 - 2 * chance) ** attempts) / 2
-    np.testing.assert_allclose(
-        oq.density_matrix(circuit), np.diag([1 - odd, odd, 0, 0]), atol=2e-13
-    )
+    if not arrays_close(oq.density_matrix(circuit), np.diag([1 - odd, odd, 0, 0]), atol=2e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_switch_selects_once_even_when_payload_overwrites_selector_and_exits_loop():
@@ -71,9 +72,8 @@ def test_switch_selects_once_even_when_payload_overwrites_selector_and_exits_loo
     native.x(3)
     converted = oq.convert(native, target="ir").value
     expected = oq.Circuit(4).x(0).x(1).x(2).x(3)
-    np.testing.assert_allclose(
-        oq.density_matrix(converted), oq.density_matrix(expected), atol=1e-14
-    )
+    if not arrays_close(oq.density_matrix(converted), oq.density_matrix(expected), atol=1e-14):
+        pytest.fail("Numerical results differ.")
 
 
 def test_nested_exits_bind_closest_loop_preserve_symbolic_phase_and_reversed_resources():
@@ -116,16 +116,18 @@ def test_nested_exits_bind_closest_loop_preserve_symbolic_phase_and_reversed_res
                 result = result.append(operation)
         return result
 
-    np.testing.assert_allclose(
+    if not arrays_close(
         oq.statevector(select_zero_bits(converted), {"w": 0.4}),
         oq.statevector(expected, {"w": 0.4}),
         atol=1e-13,
-    )
-    np.testing.assert_allclose(
+    ):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         oq.density_matrix(converted, {"w": 0.4}),
         oq.density_matrix(expected, {"w": 0.4}),
         atol=1e-13,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("bit", [0, 1])
@@ -149,7 +151,8 @@ def test_cirq_preserves_loop_exits_when_the_continuation_has_no_measurements(bit
     else:
         for _ in range(3):
             expected = expected.ry(0.4, 1).rx(0.2, 1)
-    np.testing.assert_allclose(oq.density_matrix(restored), oq.density_matrix(expected), atol=1e-13)
+    if not arrays_close(oq.density_matrix(restored), oq.density_matrix(expected), atol=1e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_typed_predicate_loop_exit_can_modify_its_read_bits():
@@ -167,9 +170,10 @@ def test_typed_predicate_loop_exit_can_modify_its_read_bits():
         native.x(2)
         native.break_loop()
     converted = oq.convert(native, target="ir").value
-    np.testing.assert_allclose(
+    if not arrays_close(
         oq.density_matrix(converted), oq.density_matrix(oq.Circuit(3).x(2)), atol=1e-13
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("target", ["qasm3", "qiskit"])
@@ -186,9 +190,8 @@ def test_bounded_exit_program_survives_external_round_trip(target):
     converted = oq.convert(native, target=target).value
     restored = oq.convert(converted, source=target, target="ir").value
     failure = np.cos(0.2) ** 6
-    np.testing.assert_allclose(
-        oq.density_matrix(restored), np.diag([failure, 1 - failure]), atol=2e-13
-    )
+    if not arrays_close(oq.density_matrix(restored), np.diag([failure, 1 - failure]), atol=2e-13):
+        pytest.fail("Numerical results differ.")
 
 
 def test_loop_scope_finite_expansion_limits_and_runtime_exit():
@@ -211,8 +214,10 @@ def test_loop_scope_finite_expansion_limits_and_runtime_exit():
     with runtime.while_loop((runtime.clbits[0], 0)):
         runtime.break_loop()
     circuit = oq.convert(runtime, target="ir").value
-    assert circuit.operations[0].name == "while_loop"
-    np.testing.assert_allclose(oq.density_matrix(circuit), np.diag([1, 0]))
+    if circuit.operations[0].name != "while_loop":
+        pytest.fail("Unexpected result.")
+    if not arrays_close(oq.density_matrix(circuit), np.diag([1, 0])):
+        pytest.fail("Numerical results differ.")
 
 
 def test_repeat_until_measurement_preserves_parity_and_termination():
@@ -220,13 +225,18 @@ def test_repeat_until_measurement_preserves_parity_and_termination():
     body = oq.Circuit(2).reset(0).h(0).measure(0, 0).x(1).if_else(guard, oq.Circuit(2).break_loop())
     circuit = oq.Circuit(2).while_loop(None, body).measure(1, 1)
     counts = oq.sample(circuit, shots=12_000, seed=7)
-    assert counts == oq.sample(circuit, shots=12_000, seed=7)
-    assert set(counts) == {"10", "11"} and sum(counts.values()) == 12_000
+    if counts != oq.sample(circuit, shots=12_000, seed=7):
+        pytest.fail("Unexpected result.")
+    if not (set(counts) == {"10", "11"} and sum(counts.values()) == 12_000):
+        pytest.fail("Unexpected result.")
     # The parity qubit is one after an odd number of fair trials.
-    assert abs(counts["11"] / 12_000 - 2 / 3) < 0.02
-    np.testing.assert_allclose(oq.density_matrix(circuit), np.diag([0, 0, 1 / 3, 2 / 3]))
+    if not (abs(counts["11"] / 12_000 - 2 / 3) < 0.02):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(oq.density_matrix(circuit), np.diag([0, 0, 1 / 3, 2 / 3])):
+        pytest.fail("Numerical results differ.")
     plan = oq.plan_conversion(circuit, target="openqasm3")
-    assert plan.verify(max_work=48_000_000).matched
+    if not (plan.verify(max_work=48_000_000).matched):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError, match="recurrent"):
         oq.density_matrix(oq.Circuit(1).while_loop(None, oq.Circuit(1)))
     with pytest.raises(oq.ResourceError, match="max_loop_steps"):
@@ -237,11 +247,14 @@ def test_absorption_checks_rare_exits_and_detects_probability_leakage():
     guard = oq.ClassicalCondition((0,), 1)
     retry = oq.Circuit(1).reset(0).ry(2 * np.arcsin(np.sqrt(1e-10)), 0).measure(0, 0)
     loop = oq.Circuit(1).while_loop(None, retry.if_else(guard, oq.Circuit(1).break_loop()))
-    np.testing.assert_allclose(oq.density_matrix(loop), np.diag([0, 1]), atol=3e-12)
-    np.testing.assert_allclose(
+    if not arrays_close(oq.density_matrix(loop), np.diag([0, 1]), atol=3e-12):
+        pytest.fail("Numerical results differ.")
+    if not arrays_close(
         oq.density_matrix(loop, max_loop_steps=100_001), np.diag([0, 1]), atol=3e-12
-    )
-    assert oq.plan_conversion(loop, target="json").verify().matched
+    ):
+        pytest.fail("Numerical results differ.")
+    if not (oq.plan_conversion(loop, target="json").verify().matched):
+        pytest.fail("Unexpected result.")
 
     initial = oq.Circuit(1).h(0).measure(0, 0)
     dark = initial.while_loop(guard, oq.Circuit(1).measure(0, 0))
@@ -278,14 +291,15 @@ def test_absorbing_loop_preserves_native_gradient_and_sampling(backend):
         x = xp.numpy.asarray(value)
         result, gradient = xp.jit(xp.value_and_grad(odd))(x)
         actual = float(result), float(gradient)
-    np.testing.assert_allclose(
-        actual,
-        [1 / (2 - probability), np.sin(value) / (2 * (2 - probability) ** 2)],
-        atol=4e-6,
-    )
+    if not arrays_close(
+        actual, [1 / (2 - probability), np.sin(value) / (2 * (2 - probability) ** 2)], atol=4e-6
+    ):
+        pytest.fail("Numerical results differ.")
     counts = oq.sample(circuit, 3000, {"angle": x}, backend=backend, seed=44)
-    assert set(counts) == {"10", "11"} and sum(counts.values()) == 3000
-    assert abs(counts["11"] / 3000 - 1 / (2 - probability)) < 0.04
+    if not (set(counts) == {"10", "11"} and sum(counts.values()) == 3000):
+        pytest.fail("Unexpected result.")
+    if not (abs(counts["11"] / 3000 - 1 / (2 - probability)) < 0.04):
+        pytest.fail("Unexpected result.")
 
 
 def test_cirq_native_repeat_preserves_terminal_measurement():
@@ -295,9 +309,12 @@ def test_cirq_native_repeat_preserves_terminal_measurement():
     circuit = oq.Circuit(1).while_loop(None, retry.if_else(guard, oq.Circuit(1).break_loop()))
     plan = oq.plan_conversion(circuit, target="cirq")
     native = plan.export().value
-    assert next(native.all_operations()).repeat_until is not None
-    assert cirq.Simulator(seed=7).simulate(native).measurements["c0"][-1] == 1
-    assert plan.verify().matched
+    if next(native.all_operations()).repeat_until is None:
+        pytest.fail("Unexpected result.")
+    if cirq.Simulator(seed=7).simulate(native).measurements["c0"][-1] != 1:
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["cirq", "pennylane", "openqasm2"])
@@ -306,11 +323,15 @@ def test_portable_runtime_export_retains_control_and_executes_without_sdk(target
     body = oq.Circuit(1).x(0).measure(0, 0)
     circuit = body.while_loop(guard, body)
     plan = oq.plan_conversion(circuit, target=target, portable=True)
-    assert plan.compatible and not plan.required_integrations
+    if not (plan.compatible and not plan.required_integrations):
+        pytest.fail("Unexpected result.")
     transport = oq.PortableProgram.from_json(plan.export().value.to_json())
-    assert transport.target_format == target and transport.circuit == circuit
-    assert transport.execute(shots=5).counts == {"0": 5}
-    assert plan.verify().matched
+    if not (transport.target_format == target and transport.circuit == circuit):
+        pytest.fail("Unexpected result.")
+    if transport.execute(shots=5).counts != {"0": 5}:
+        pytest.fail("Unexpected result.")
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 def test_finite_measurement_loop_can_revisit_the_same_classical_record():
@@ -320,25 +341,32 @@ def test_finite_measurement_loop_can_revisit_the_same_classical_record():
 
     # Outcome 0 exits at once in |11>. Outcome 1 revisits the same guard
     # with the first qubit flipped, then exits in |10>.
-    np.testing.assert_allclose(oq.density_matrix(circuit), np.diag([0, 0, 0.5, 0.5]))
-    assert oq.plan_conversion(circuit, target="openqasm3").verify().matched
+    if not arrays_close(oq.density_matrix(circuit), np.diag([0, 0, 0.5, 0.5])):
+        pytest.fail("Numerical results differ.")
+    if not (oq.plan_conversion(circuit, target="openqasm3").verify().matched):
+        pytest.fail("Unexpected result.")
 
 
 def test_runtime_schema_and_unsupported_targets():
     inner = oq.Circuit(1).x(0).break_loop()
     outer = oq.Circuit(1).while_loop(None, inner).x(0).break_loop()
     circuit = oq.CircuitBuilder(1).while_loop(None, outer).build()
-    assert oq.sample(circuit, shots=7) == {"0": 7}
-    assert oq.Circuit.from_json(circuit.to_json()) == circuit
+    if oq.sample(circuit, shots=7) != {"0": 7}:
+        pytest.fail("Unexpected result.")
+    if oq.Circuit.from_json(circuit.to_json()) != circuit:
+        pytest.fail("Unexpected result.")
     old = circuit.to_dict()
-    assert old["version"] == 6 and oq.Circuit(1).x(0).to_dict()["version"] == 5
+    if not (old["version"] == 6 and oq.Circuit(1).x(0).to_dict()["version"] == 5):
+        pytest.fail("Unexpected result.")
     old["version"] = 5
     with pytest.raises(oq.ValidationError):
         oq.Circuit.from_dict(old)
     for target in ("pennylane", "openqasm2"):
         plan = oq.plan_conversion(circuit, target=target)
-        assert plan.compatible and not plan.prepared_circuit.has_runtime_control
-    assert oq.plan_conversion(circuit, target="openqasm2").verify().matched
+        if not (plan.compatible and not plan.prepared_circuit.has_runtime_control):
+            pytest.fail("Unexpected result.")
+    if not (oq.plan_conversion(circuit, target="openqasm2").verify().matched):
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ConversionError, match="CLASSICAL_CONTROL"):
         oq.convert(oq.Circuit(1).break_loop(), target="ir")
     with pytest.raises(oq.ResourceError, match="max_work"):
@@ -364,8 +392,11 @@ def test_qiskit_mixed_loop_exits_match_aer(readout):
     if readout:
         native.measure(1, 1)
     plan = oq.plan_conversion(native, target="qiskit")
-    assert plan.verify().matched
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")
     for backend in ("numpy", oq.AerBackend()):
-        assert oq.sample(plan.circuit, backend=backend, shots=31, classical_bits=(0, 1)) == {
-            ("11" if readout else "10"): 31
-        }
+        if not (
+            oq.sample(plan.circuit, backend=backend, shots=31, classical_bits=(0, 1))
+            == {("11" if readout else "10"): 31}
+        ):
+            pytest.fail("Unexpected result.")

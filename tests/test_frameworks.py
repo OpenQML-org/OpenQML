@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from openqml import Circuit, ConversionError, Parameter, convert, execute, sample, statevector
+from tests._comparison import arrays_close, arrays_equal
 
 
 def test_cirq_symbolic_hardware_gates_preserve_full_unitaries_and_expansion_limits():
@@ -20,7 +21,8 @@ def test_cirq_symbolic_hardware_gates_preserve_full_unitaries_and_expansion_limi
     for operation, count in gates:
         source = cirq.Circuit(operation)
         ir = convert(source, target="ir", max_operations=count).value
-        assert len(ir.operations) == count and all(op.name != "unitary" for op in ir.operations)
+        if not (len(ir.operations) == count and all(op.name != "unitary" for op in ir.operations)):
+            pytest.fail("Unexpected result.")
         with pytest.raises(ConversionError, match="EXPANSION_LIMIT"):
             convert(source, target="ir", max_operations=count - 1)
         for angle in (-0.73, 0.0, 1.28):
@@ -29,7 +31,8 @@ def test_cirq_symbolic_hardware_gates_preserve_full_unitaries_and_expansion_limi
                 ir, target="cirq", bindings={k: bindings[k] for k in ir.parameters}
             ).value
             reference = cirq.resolve_parameters(source, bindings)
-            np.testing.assert_allclose(cirq.unitary(target), cirq.unitary(reference), atol=2e-14)
+            if not arrays_close(cirq.unitary(target), cirq.unitary(reference), atol=2e-14):
+                pytest.fail("Numerical results differ.")
 
 
 def full_circuit():
@@ -65,12 +68,14 @@ def full_circuit():
 def test_native_execution_and_roundtrip_all_gates(framework):
     pytest.importorskip(framework)
     circuit = full_circuit()
-    np.testing.assert_allclose(
+    if not arrays_close(
         execute(circuit, backend=framework).statevector, statevector(circuit), atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     native = convert(circuit, source="ir", target=framework).value
     restored = convert(native, source=framework, target="ir").value
-    np.testing.assert_allclose(statevector(restored), statevector(circuit), atol=1e-12)
+    if not arrays_close(statevector(restored), statevector(circuit), atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "pennylane", "cirq"])
@@ -79,11 +84,14 @@ def test_idle_wire_identity_and_measurement_sampling(framework):
     for circuit in (Circuit(4).x(2), Circuit(1)):
         native = convert(circuit, source="ir", target=framework).value
         restored = convert(native, source=framework, target="ir").value
-        assert restored.num_qubits == circuit.num_qubits
-        np.testing.assert_allclose(
+        if restored.num_qubits != circuit.num_qubits:
+            pytest.fail("Unexpected result.")
+        if not arrays_close(
             execute(circuit, backend=framework).statevector, statevector(circuit), atol=1e-12
-        )
-    assert sample(Circuit(3).x(0).measure(0, 2), 17, backend=framework) == {"001": 17}
+        ):
+            pytest.fail("Numerical results differ.")
+    if sample(Circuit(3).x(0).measure(0, 2), 17, backend=framework) != {"001": 17}:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "cirq"])
@@ -95,11 +103,13 @@ def test_symbolic_roundtrip_shared_angles_and_phase(framework):
     )
     native = convert(circuit, source="ir", target=framework).value
     restored = convert(native, source=framework, target="ir").value
-    assert restored.parameters == circuit.parameters
+    if restored.parameters != circuit.parameters:
+        pytest.fail("Unexpected result.")
     for bindings in ({"theta": 0.2, "phi": -0.4}, {"theta": -0.9, "phi": 0.7}):
-        np.testing.assert_allclose(
+        if not arrays_close(
             statevector(restored, bindings), statevector(circuit, bindings), atol=1e-12
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "cirq"])
@@ -109,8 +119,10 @@ def test_classical_mapping_roundtrip(framework):
     restored = convert(
         convert(circuit, source="ir", target=framework).value, source=framework, target="ir"
     ).value
-    assert restored.num_clbits == 3
-    assert sample(restored, 10) == sample(circuit, 10) == {"001": 10}
+    if restored.num_clbits != 3:
+        pytest.fail("Unexpected result.")
+    if not (sample(restored, 10) == sample(circuit, 10) == {"001": 10}):
+        pytest.fail("Unexpected result.")
 
 
 def test_qiskit_unsupported_operations_accumulate_diagnostics():
@@ -120,8 +132,10 @@ def test_qiskit_unsupported_operations_accumulate_diagnostics():
     native.delay(10, 1)
     with pytest.raises(ConversionError) as exc:
         convert(native, source="qiskit", target="ir")
-    assert len(exc.value.diagnostics) == 2
-    assert exc.value.diagnostics[1].location == "operations[1]"
+    if len(exc.value.diagnostics) != 2:
+        pytest.fail("Unexpected result.")
+    if exc.value.diagnostics[1].location != "operations[1]":
+        pytest.fail("Unexpected result.")
 
 
 def test_qiskit_nonlinear_parameter_diagnosed():
@@ -131,9 +145,8 @@ def test_qiskit_nonlinear_parameter_diagnosed():
     native, theta = qiskit.QuantumCircuit(1), QParameter("theta")
     native.rx(theta * theta, 0)
     restored = convert(native, source="qiskit", target="ir").value
-    np.testing.assert_allclose(
-        statevector(restored, {"theta": 0.3}), statevector(Circuit(1).rx(0.09, 0))
-    )
+    if not arrays_close(statevector(restored, {"theta": 0.3}), statevector(Circuit(1).rx(0.09, 0))):
+        pytest.fail("Numerical results differ.")
 
 
 def test_qiskit_custom_gate_cannot_impersonate_standard_name():
@@ -147,7 +160,8 @@ def test_qiskit_custom_gate_cannot_impersonate_standard_name():
     native = qiskit.QuantumCircuit(1)
     native.append(impostor, [0])
     restored = convert(native, source="qiskit", target="ir").value
-    np.testing.assert_allclose(statevector(restored), statevector(Circuit(1).h(0)))
+    if not arrays_close(statevector(restored), statevector(Circuit(1).h(0))):
+        pytest.fail("Numerical results differ.")
 
 
 def test_cirq_inverted_measurements_preserve_physical_state_feedback_and_budgets():
@@ -162,12 +176,16 @@ def test_cirq_inverted_measurements_preserve_physical_state_feedback_and_budgets
         cirq.measure(b, key="c1"),
     )
     records = cirq.Simulator(seed=4).run(native, repetitions=8).measurements
-    np.testing.assert_array_equal(records["pair"], np.ones((8, 2)))
-    np.testing.assert_array_equal(records["c0"] + records["c1"], np.zeros((8, 1)))
+    if not arrays_equal(records["pair"], np.ones((8, 2))):
+        pytest.fail("Numerical results differ.")
+    if not arrays_equal(records["c0"] + records["c1"], np.zeros((8, 1))):
+        pytest.fail("Numerical results differ.")
     ir = convert(native, target="ir", source_options={"measurement_map": {"pair": (3, 2)}}).value
-    assert sample(ir, 8, backend="numpy") == {"0011": 8}
+    if sample(ir, 8, backend="numpy") != {"0011": 8}:
+        pytest.fail("Unexpected result.")
     single = cirq.Circuit(cirq.measure(a, key="c0", invert_mask=(True,)))
-    assert len(convert(single, target="ir", max_operations=3).value.operations) == 3
+    if len(convert(single, target="ir", max_operations=3).value.operations) != 3:
+        pytest.fail("Unexpected result.")
     with pytest.raises(ConversionError, match="EXPANSION_LIMIT"):
         convert(single, target="ir", max_operations=2)
 
@@ -207,7 +225,8 @@ def test_qasm2_output_accepted_by_independent_qiskit_parser():
 
     circuit = full_circuit().with_global_phase(0)
     parsed = from_qiskit(qasm2.loads(to_openqasm(circuit, version=2)))
-    np.testing.assert_allclose(statevector(parsed), statevector(circuit), atol=1e-12)
+    if not arrays_close(statevector(parsed), statevector(circuit), atol=1e-12):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "pennylane", "cirq"])
@@ -223,6 +242,7 @@ def test_randomized_nonadjacent_gate_execution(framework, seed):
         params = (rng.uniform(-3, 3),) if name not in {"cx", "cy", "swap"} else ()
         circuit = circuit.gate(str(name), *qubits, params=params)
     circuit = circuit.with_global_phase(rng.uniform(-3, 3))
-    np.testing.assert_allclose(
+    if not arrays_close(
         execute(circuit, backend=framework).statevector, statevector(circuit), atol=1e-12
-    )
+    ):
+        pytest.fail("Numerical results differ.")

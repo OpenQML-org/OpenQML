@@ -17,6 +17,7 @@ from openqml import (
     convert,
     plan_conversion,
 )
+from tests._comparison import arrays_close
 
 
 def require_target(target):
@@ -35,13 +36,19 @@ def test_native_unitary_checks_preserve_phase_wire_order_and_complete_input_basi
     plan = plan_conversion(c, target=target)
     before = plan.to_json()
     check = plan.verify(mode="native", basis_chunk_size=chunk)
-    assert check.matched and check.checked_inputs == 8 and check.checked_entries == 64
-    assert check.mode == "native" and check.max_absolute_error < 3e-12
-    assert check.runtime_backend == ("qiskit" if target.startswith("openqasm") else target)
-    assert check.to_dict()["scope"] == "native_runtime_at_bindings"
-    assert check.to_dict()["basis_indexing"] == "basis_states"
+    if not (check.matched and check.checked_inputs == 8 and check.checked_entries == 64):
+        pytest.fail("Unexpected result.")
+    if not (check.mode == "native" and check.max_absolute_error < 3e-12):
+        pytest.fail("Unexpected result.")
+    if check.runtime_backend != "qiskit" if target.startswith("openqasm") else target:
+        pytest.fail("Unexpected result.")
+    if check.to_dict()["scope"] != "native_runtime_at_bindings":
+        pytest.fail("Unexpected result.")
+    if check.to_dict()["basis_indexing"] != "basis_states":
+        pytest.fail("Unexpected result.")
     check.raise_for_errors()
-    assert before == plan.to_json()
+    if before != plan.to_json():
+        pytest.fail("Unexpected result.")
     with pytest.raises(FrozenInstanceError):
         check.runtime_backend = None
 
@@ -65,11 +72,15 @@ def test_native_channel_checks_cover_kraus_reset_coherences_and_reversed_wires(t
     check = plan_conversion(c, target=target).verify(
         mode="native", basis_chunk_size=7, max_work=50_000_000
     )
-    assert check.matched and check.checked_inputs == 64 and check.checked_entries == 4096
+    if not (check.matched and check.checked_inputs == 64 and check.checked_entries == 4096):
+        pytest.fail("Unexpected result.")
     data = json.loads(check.to_json())
-    assert data["quantum_inputs"] == "spanning_pure_states"
-    assert data["basis_indexing"] == "basis_states_then_pair_real_imaginary"
-    assert check.semantics == "quantum_channel" and check.max_absolute_error < 3e-12
+    if data["quantum_inputs"] != "spanning_pure_states":
+        pytest.fail("Unexpected result.")
+    if data["basis_indexing"] != "basis_states_then_pair_real_imaginary":
+        pytest.fail("Unexpected result.")
+    if not (check.semantics == "quantum_channel" and check.max_absolute_error < 3e-12):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["qiskit", "cirq", "pennylane"])
@@ -85,9 +96,12 @@ def test_symbolic_native_checks_are_pointwise_and_do_not_retain_bindings(target)
     before = plan.to_json()
     for x in (-0.3, 0.2):
         check = plan.verify(dict(x=x, w=0.7, phase=-0.2), mode="native")
-        assert check.matched and check.mode == "native"
-        assert set(check.to_dict()).isdisjoint({"bindings", "x", "w", "phase"})
-    assert plan.to_json() == before
+        if not (check.matched and check.mode == "native"):
+            pytest.fail("Unexpected result.")
+        if not (set(check.to_dict()).isdisjoint({"bindings", "x", "w", "phase"})):
+            pytest.fail("Unexpected result.")
+    if plan.to_json() != before:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("target", ["qiskit", "cirq", "pennylane"])
@@ -107,18 +121,24 @@ def test_native_checks_catch_compensating_export_import_errors(target, fault, mo
     monkeypatch.setattr(adapter, f"to_{target}", lambda *a, **kw: native)
     monkeypatch.setattr(adapter, f"from_{target}", lambda *a, **kw: source)
     plan = plan_conversion(source, target=target)
-    assert plan.verify().matched  # A compensating importer masks the bad export.
+    if not (plan.verify().matched):
+        pytest.fail("Unexpected result.")  # A compensating importer masks the bad export.
     monkeypatch.setattr(
         adapter, f"from_{target}", lambda *a, **kw: pytest.fail("Native mode reimported IR")
     )
     check = plan.verify(mode="native")
-    assert not check.matched and check.mismatched_entries > 0
-    assert check.diagnostics[0].code == "CONVERSION_NATIVE_MISMATCH"
-    assert check.worst_input is not None and check.worst_record == ()
+    if not (not check.matched and check.mismatched_entries > 0):
+        pytest.fail("Unexpected result.")
+    if check.diagnostics[0].code != "CONVERSION_NATIVE_MISMATCH":
+        pytest.fail("Unexpected result.")
+    if not (check.worst_input is not None and check.worst_record == ()):
+        pytest.fail("Unexpected result.")
     if fault == "unitary":
-        assert (check.worst_input, check.worst_output) == (1, 1)
+        if (check.worst_input, check.worst_output) != (1, 1):
+            pytest.fail("Unexpected result.")
     elif fault == "channel":
-        assert check.worst_input >= 2  # Computational-basis density inputs agree.
+        if not (check.worst_input >= 2):
+            pytest.fail("Unexpected result.")  # Computational-basis density inputs agree.
     with pytest.raises(ConversionError, match="CONVERSION_NATIVE_MISMATCH"):
         check.raise_for_errors()
 
@@ -132,7 +152,8 @@ def test_native_qasm_verification_does_not_use_the_ir_qasm_importer(target, monk
         qasm, "from_openqasm", lambda *a, **kw: pytest.fail("Reimported QASM through IR")
     )
     c = Circuit(2).ry(0.3, 1).cx(1, 0)
-    assert plan_conversion(c, target=target).verify(mode="native").matched
+    if not (plan_conversion(c, target=target).verify(mode="native").matched):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("width", [1, 2, 3])
@@ -141,10 +162,13 @@ def test_physical_channel_probes_span_the_complete_operator_space(width):
 
     vectors = np.stack(tuple(_probes(width, True)))
     dimension = 1 << width
-    assert vectors.shape == (dimension * dimension, dimension)
-    np.testing.assert_allclose(np.sum(np.abs(vectors) ** 2, axis=-1), 1, atol=3e-15)
+    if vectors.shape != (dimension * dimension, dimension):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(np.sum(np.abs(vectors) ** 2, axis=-1), 1, atol=3e-15):
+        pytest.fail("Numerical results differ.")
     matrices = (vectors[:, :, None] * vectors[:, None, :].conj()).reshape(dimension * dimension, -1)
-    assert np.linalg.matrix_rank(matrices) == dimension * dimension
+    if np.linalg.matrix_rank(matrices) != dimension * dimension:
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("mode", [True, 0, None, "runtime", "auto"])
@@ -253,8 +277,10 @@ def test_native_memory_budget_reduces_probe_chunks_and_covers_every_input(monkey
     check = plan_conversion(Circuit(1).phase_damping(0.2, 0), target="qiskit").verify(
         mode="native", max_memory_mb=0.0015
     )
-    assert check.matched and check.checked_inputs == 4
-    assert seen == [1] * 4
+    if not (check.matched and check.checked_inputs == 4):
+        pytest.fail("Unexpected result.")
+    if seen != [1] * 4:
+        pytest.fail("Unexpected result.")
 
 
 def test_invalid_native_artifacts_report_preparation_failures(monkeypatch):

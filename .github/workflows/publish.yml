@@ -72,9 +72,10 @@ jobs:
       CIBW_MANYLINUX_AARCH64_IMAGE: manylinux2014
       CIBW_TEST_COMMAND: >-
         python -c "from openqml.sim import _cpu_kernels;
-        import openqml as oq; import numpy as np;
+        import openqml as oq; import numpy as np; import sys;
         circuit = oq.Circuit(10).h(0).cx(0, 9);
-        assert np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5)"
+        valid = np.allclose(oq.statevector(circuit, backend='numpy')[[0, 513]], 2 ** -.5);
+        sys.exit(0 if valid else 'Installed wheel returned incorrect amplitudes.')"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -143,21 +144,26 @@ jobs:
               time.sleep(10)
           import openqml as oq
 
-          assert oq.__version__ == importlib.metadata.version('openqml') == version
+          if oq.__version__ != version or importlib.metadata.version('openqml') != version:
+              raise SystemExit(f'Installed OpenQML version differs from {version}.')
           namespace = {}
           exec('from openqml import *', namespace)
-          assert not {'torch', 'jax', 'qiskit', 'cirq', 'pennylane'}.intersection(sys.modules)
+          loaded = {'torch', 'jax', 'qiskit', 'cirq', 'pennylane'}.intersection(sys.modules)
+          if loaded:
+              raise SystemExit(f'Import loaded optional frameworks: {sorted(loaded)}.')
           installed = pathlib.Path(oq.__file__).parent
           for source in (root / 'src' / 'openqml').rglob('*'):
               if source.suffix in {'.py', '.pyi'} or source.name == 'py.typed':
                   target = installed / source.relative_to(root / 'src' / 'openqml')
-                  assert target.is_file(), target
-                  assert hashlib.sha256(source.read_bytes()).digest() == hashlib.sha256(target.read_bytes()).digest(), source
+                  if not target.is_file():
+                      raise SystemExit(f'Missing installed source: {target}.')
+                  if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(target.read_bytes()).digest():
+                      raise SystemExit(f'Installed source differs from checkout: {source}.')
           paths = [[[-.1], [.2]], [[-.1], [-.2]], [[.1], [.3]], [[.1], [-.1]]]
           nodes = [[0, 1, 0], [0, 1, 1], [0, 2, 2], [0, 2, 3]]
           tree = oq.finance.ScenarioTreePlan(paths, nodes)
           result = tree.rollout([[.5], [.6], [.4]], [.2, .3, .25, .25], budget=.5)
-          assert result.terminal_wealth.shape == (4,)
-          assert result.risk.value < 1
+          if result.terminal_wealth.shape != (4,) or not result.risk.value < 1:
+              raise SystemExit('Installed scenario tree returned an invalid result.')
           print(f'Published openqml {version} verified')
           PY

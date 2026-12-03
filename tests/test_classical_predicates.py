@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def _condition(expr, circuit, kind):
@@ -65,16 +66,19 @@ def test_unsigned_predicate_truth_tables_and_atomic_selector_writes(kind):
             source.measure(3, 0)
         original = source.copy()
         ir = oq.convert(source, target="ir").value
-        assert source == original
+        if source != original:
+            pytest.fail("Unexpected result.")
         expected = -1 if truth(value) else 1
-        assert oq.expectation(ir, oq.PauliString("IIIZ")) == pytest.approx(expected, abs=2e-12)
+        if oq.expectation(ir, oq.PauliString("IIIZ")) != pytest.approx(expected, abs=2e-12):
+            pytest.fail("Unexpected result.")
         # Every emitted guard is in the portable equality subset. QASM remains
         # round-trippable without depending on an SDK's rich-expression importer.
         qasm = oq.convert(ir, target="openqasm3").value
         roundtrip = oq.convert(qasm, source="openqasm3", target="ir").value
-        assert oq.expectation(roundtrip, oq.PauliString("IIIZ")) == pytest.approx(
-            expected, abs=2e-12
-        )
+        if not (
+            oq.expectation(roundtrip, oq.PauliString("IIIZ")) == pytest.approx(expected, abs=2e-12)
+        ):
+            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("index", [0, 1, 2, 3])
@@ -95,7 +99,8 @@ def test_short_circuit_and_guards_a_dynamic_index(index):
     with source.if_test(expr.logic_and(expr.less(selector, 3), expr.index(data, selector))):
         source.x(5)
     circuit = oq.convert(source, target="ir").circuit
-    assert oq.expectation(circuit, oq.PauliString("IIIIIZ")) == (-1 if index in (0, 2) else 1)
+    if oq.expectation(circuit, oq.PauliString("IIIIIZ")) != -1 if index in (0, 2) else 1:
+        pytest.fail("Unexpected result.")
 
 
 def test_predicate_native_aer_sampling_and_cirq_roundtrip_preserve_measured_feedforward():
@@ -117,10 +122,12 @@ def test_predicate_native_aer_sampling_and_cirq_roundtrip_preserve_measured_feed
     reference = oq.expectations(ir, obs)
     expected_counts = oq.sample(ir, shots=256, seed=41)
     native_counts = oq.sample(ir, shots=256, seed=41, backend="aer")
-    assert len(expected_counts) == 4 and set(native_counts) == set(expected_counts)
+    if not (len(expected_counts) == 4 and set(native_counts) == set(expected_counts)):
+        pytest.fail("Unexpected result.")
     artifact = oq.convert(ir, target="cirq")
     imported = oq.convert(artifact.value, source="cirq", target="ir").value
-    np.testing.assert_allclose(oq.expectations(imported, obs), reference, atol=2e-12)
+    if not arrays_close(oq.expectations(imported, obs), reference, atol=2e-12):
+        pytest.fail("Numerical results differ.")
 
 
 def test_standalone_storage_and_expression_work_fail_with_explicit_diagnostics():
@@ -158,15 +165,19 @@ def test_register_comparisons_casts_and_constant_phase_folding_are_exact():
             with source.if_test(condition):
                 source.x(4)
             ir = oq.convert(source, target="ir").value
-            assert oq.expectation(ir, oq.PauliString("IIIIZ")) == pytest.approx(
-                -1 if left < right and left else 1, abs=2e-12
-            )
+            if not (
+                oq.expectation(ir, oq.PauliString("IIIIZ"))
+                == pytest.approx(-1 if left < right and left else 1, abs=2e-12)
+            ):
+                pytest.fail("Unexpected result.")
     source = qiskit.QuantumCircuit(1, 1)
     source.global_phase = 0.2
     with source.if_test(expr.logic_or(source.clbits[0], expr.logic_not(source.clbits[0]))):
         source.ry(0.4, 0)
     source.data[-1].operation.blocks[0].global_phase = 0.37
     ir = oq.convert(source, target="ir").value
-    assert not ir.has_effects
+    if ir.has_effects:
+        pytest.fail("Unexpected result.")
     expected = np.exp(0.57j) * oq.statevector(oq.Circuit(1).ry(0.4, 0))
-    np.testing.assert_allclose(oq.statevector(ir), expected, atol=2e-12)
+    if not arrays_close(oq.statevector(ir), expected, atol=2e-12):
+        pytest.fail("Numerical results differ.")

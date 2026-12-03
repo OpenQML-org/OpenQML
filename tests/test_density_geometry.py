@@ -7,6 +7,7 @@ import pytest
 
 import openqml as oq
 from tests import as_numpy
+from tests._comparison import arrays_close, tensors_close
 
 
 def _native(backend, value):
@@ -28,7 +29,8 @@ def test_depolarized_qubit_matches_analytic_sld_including_repeated_eigenvalues(
     radius = 1 - 4 * p / 3
     expected = np.diag([16 * width / (9 * (width**2 - radius**2)), radius**2 / width, 0])
     result = plan.native_matvec({"noise": p, "theta": 0.47, "phase": 0.2}, vector, backend=backend)
-    np.testing.assert_allclose(as_numpy(result), expected @ [0.4, -0.6, 0.8], rtol=2e-4, atol=2e-5)
+    if not arrays_close(as_numpy(result), expected @ [0.4, -0.6, 0.8], rtol=2e-4, atol=2e-5):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -43,7 +45,8 @@ def test_mixed_geometry_chunking_shared_coordinates_and_natural_residual(backend
     b = plan.native_matvec(
         bindings, gradient, backend=backend, sample_weights=weights, sample_chunk_size=2
     )
-    np.testing.assert_allclose(as_numpy(a), as_numpy(b), rtol=2e-5, atol=2e-7)
+    if not arrays_close(as_numpy(a), as_numpy(b), rtol=2e-5, atol=2e-7):
+        pytest.fail("Numerical results differ.")
     solve = plan.native_natural_gradient(
         bindings,
         gradient,
@@ -59,8 +62,10 @@ def test_mixed_geometry_chunking_shared_coordinates_and_natural_residual(backend
         + 0.1 * solve.direction
         - gradient
     )
-    assert bool(solve.converged)
-    assert np.linalg.norm(as_numpy(residual)) < 2e-5
+    if not (bool(solve.converged)):
+        pytest.fail("Unexpected result.")
+    if not (np.linalg.norm(as_numpy(residual)) < 2e-5):
+        pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -84,9 +89,12 @@ def test_density_fisher_derivatives_are_finite_at_maximally_mixed_state(backend)
         first = lib.jit(lib.grad(function))(point)
         second = lib.jit(lib.grad(lib.grad(function)))(point)
     width = 1.006
-    np.testing.assert_allclose(as_numpy(value), 16 / (9 * width), rtol=3e-5)
-    assert abs(float(first)) < 1e-5
-    np.testing.assert_allclose(as_numpy(second), 512 / (81 * width**3), rtol=2e-4)
+    if not arrays_close(as_numpy(value), 16 / (9 * width), rtol=3e-5):
+        pytest.fail("Numerical results differ.")
+    if not (abs(float(first)) < 1e-5):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(as_numpy(second), 512 / (81 * width**3), rtol=2e-4):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_sld_complex_derivatives_and_forward_transform():
@@ -99,11 +107,14 @@ def test_torch_sld_complex_derivatives_and_forward_transform():
         return plan.native_matvec({"a": value[0], "b": value[1]}, vector)
 
     value = torch.tensor([0.4, 0.7], dtype=torch.float64, requires_grad=True)
-    assert torch.autograd.gradcheck(function, (value,))
-    assert torch.autograd.gradgradcheck(function, (value,))
+    if not (torch.autograd.gradcheck(function, (value,))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(function, (value,))):
+        pytest.fail("Unexpected result.")
     _, tangent = torch.func.jvp(function, (value,), (vector,))
     expected = (function(value + 1e-5 * vector) - function(value - 1e-5 * vector)) / 2e-5
-    torch.testing.assert_close(tangent, expected, rtol=1e-4, atol=1e-7)
+    if not tensors_close(tangent, expected, rtol=1e-4, atol=1e-7):
+        pytest.fail("Numerical results differ.")
 
 
 def test_torch_density_metric_fullgraph_backward():
@@ -119,10 +130,12 @@ def test_torch_density_metric_fullgraph_backward():
     value = torch.tensor(0.4, dtype=torch.float64, requires_grad=True)
     compiled = torch.compile(function, backend="aot_eager", fullgraph=True)
     expected, actual = function(value), compiled(value)
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(
+    if not tensors_close(actual, expected):
+        pytest.fail("Numerical results differ.")
+    if not tensors_close(
         torch.autograd.grad(actual.sum(), value)[0], torch.autograd.grad(expected.sum(), value)[0]
-    )
+    ):
+        pytest.fail("Numerical results differ.")
 
 
 def test_measurement_record_is_marginalized_and_factorization_admits_disconnected_width():
@@ -132,9 +145,11 @@ def test_measurement_record_is_marginalized_and_factorization_admits_disconnecte
     circuit = first.if_else(oq.ClassicalCondition((0,), 1), oq.Circuit(1).x(0))
     plan = oq.quantum_fisher(circuit)
     result = plan.native_matvec({"w": 0.7}, _native("torch", [1]))
-    np.testing.assert_allclose(result, [0], atol=1e-12)
+    if not arrays_close(result, [0], atol=1e-12):
+        pytest.fail("Numerical results differ.")
     wide = oq.quantum_fisher(oq.Circuit(128).ry(w, 127).depolarizing(0.1, 127), max_memory_mb=1)
-    assert wide.to_dict()["max_component_qubits"] == 1
+    if wide.to_dict()["max_component_qubits"] != 1:
+        pytest.fail("Unexpected result.")
     with pytest.raises(oq.ResourceError):
         oq.quantum_fisher(oq.Circuit(10).ry(w, 0).cx(0, 9), max_memory_mb=1e-5)
     with pytest.raises(oq.ValidationError):
@@ -153,10 +168,12 @@ def test_noisy_hybrid_qnm_updates_weights_and_round_trips_geometry_state():
     before = model.weights.detach().clone()
     model(inputs).square().mean().backward()
     optimizer.step()
-    assert not torch.equal(before, model.weights)
+    if torch.equal(before, model.weights):
+        pytest.fail("Unexpected result.")
     state = copy.deepcopy(optimizer.state_dict())
     optimizer.load_state_dict(state)
-    assert optimizer.state[model.weights]["openqml_qnm"]["steps"] == 1
+    if optimizer.state[model.weights]["openqml_qnm"]["steps"] != 1:
+        pytest.fail("Unexpected result.")
     other = oq.hybrid_qnm(model, fisher_options={"state_damping": 0.01})
     with pytest.raises(oq.ValidationError):
         other.load_state_dict(state)

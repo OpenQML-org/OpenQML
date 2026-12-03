@@ -5,6 +5,7 @@ import pytest
 
 import openqml as oq
 from tests import as_numpy
+from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
 def _plan():
@@ -28,15 +29,19 @@ def test_native_metric_factorization_phase_nullspace_and_parameter_derivatives(b
         )
 
     actual = function(theta)
-    np.testing.assert_allclose(as_numpy(actual), reference @ as_numpy(vector), rtol=3e-5, atol=2e-7)
-    assert abs(float(actual[-1])) < 2e-7
+    if not arrays_close(as_numpy(actual), reference @ as_numpy(vector), rtol=3e-5, atol=2e-7):
+        pytest.fail("Numerical results differ.")
+    if not (abs(float(actual[-1])) < 2e-7):
+        pytest.fail("Unexpected result.")
     if backend == "torch":
         theta.requires_grad_()
         derivative = lib.autograd.grad(function(theta).sum(), theta)[0]
-        assert actual.device == theta.device
+        if actual.device != theta.device:
+            pytest.fail("Unexpected result.")
     else:
         derivative = lib.jit(lib.grad(lambda x: function(x).sum()))(theta)
-        np.testing.assert_allclose(lib.jit(function)(theta), actual, rtol=3e-5, atol=2e-7)
+        if not arrays_close(lib.jit(function)(theta), actual, rtol=3e-5, atol=2e-7):
+            pytest.fail("Numerical results differ.")
     h = 1e-5
     expected = []
     for i in range(3):
@@ -47,7 +52,8 @@ def test_native_metric_factorization_phase_nullspace_and_parameter_derivatives(b
         expected.append(
             (((matrices[0] - matrices[1]) / (2 * h)) @ np.array([0.2, -0.4, 0.8])).sum()
         )
-    np.testing.assert_allclose(as_numpy(derivative), expected, atol=2e-6, rtol=3e-4)
+    if not arrays_close(as_numpy(derivative), expected, atol=2e-6, rtol=3e-4):
+        pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -72,21 +78,27 @@ def test_native_cg_certifies_the_actual_system_and_preserves_native_results(back
     result = run(gradient) if backend == "torch" else lib.jit(run)(gradient)
     matrix = plan.matrix(bindings) + 0.05 * np.eye(3)
     expected = np.linalg.solve(matrix, as_numpy(gradient))
-    assert bool(result.converged)
-    np.testing.assert_allclose(as_numpy(result.direction), expected, rtol=3e-5, atol=3e-6)
+    if not (bool(result.converged)):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(as_numpy(result.direction), expected, rtol=3e-5, atol=3e-6):
+        pytest.fail("Numerical results differ.")
     residual = np.linalg.norm(matrix @ as_numpy(result.direction) - as_numpy(gradient))
-    assert residual < 1e-5
-    assert float(result.residual_norm) < 1e-5
-    assert int(result.metric_products) >= int(result.iterations) + 1 + rank
+    if not (residual < 1e-5):
+        pytest.fail("Unexpected result.")
+    if not (float(result.residual_norm) < 1e-5):
+        pytest.fail("Unexpected result.")
+    if not (int(result.metric_products) >= int(result.iterations) + 1 + rank):
+        pytest.fail("Unexpected result.")
     if rank:
         if backend == "torch":
             g = gradient.detach().requires_grad_()
             derivative = lib.autograd.grad(run(g).direction.sum(), g)[0]
         else:
             derivative = lib.jit(lib.grad(lambda g: run(g).direction.sum()))(gradient)
-        np.testing.assert_allclose(
+        if not arrays_close(
             as_numpy(derivative), np.linalg.solve(matrix, np.ones(3)), atol=3e-4, rtol=3e-4
-        )
+        ):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -110,17 +122,23 @@ def test_spectral_step_preserves_inactive_subspaces_and_certifies_only_the_origi
         learning_rate=1,
         damping=0.05,
     )
-    np.testing.assert_allclose(as_numpy(result.step), [0.02, 0, 0, 0], atol=2e-7)
-    assert bool(result.natural.converged) and float(result.alignment) > 0
-    assert not bool(result.used_natural_direction)
-    np.testing.assert_allclose(
+    if not arrays_close(as_numpy(result.step), [0.02, 0, 0, 0], atol=2e-7):
+        pytest.fail("Numerical results differ.")
+    if not (bool(result.natural.converged) and float(result.alignment) > 0):
+        pytest.fail("Unexpected result.")
+    if bool(result.used_natural_direction):
+        pytest.fail("Unexpected result.")
+    if not arrays_close(
         (plan.matrix(bindings) + 0.05 * np.eye(4)) @ as_numpy(result.natural.direction),
         [1, 0, 0, 0],
         atol=3e-6,
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     zero = plan.spectral_step(bindings, gradient * 0, block_shapes=((2, 2),), backend=backend)
-    np.testing.assert_array_equal(as_numpy(zero.step), np.zeros(4))
-    assert bool(zero.natural.converged)
+    if not arrays_equal(as_numpy(zero.step), np.zeros(4)):
+        pytest.fail("Numerical results differ.")
+    if not (bool(zero.natural.converged)):
+        pytest.fail("Unexpected result.")
 
 
 def test_native_geometry_keeps_higher_torch_derivatives_and_fullgraph_capture():
@@ -132,11 +150,14 @@ def test_native_geometry_keeps_higher_torch_derivatives_and_fullgraph_capture():
     def f(value):
         return plan.native_matvec(dict(zip(plan.parameters, value, strict=True)), vector)
 
-    assert torch.autograd.gradcheck(f, (theta,))
-    assert torch.autograd.gradgradcheck(f, (theta,))
+    if not (torch.autograd.gradcheck(f, (theta,))):
+        pytest.fail("Unexpected result.")
+    if not (torch.autograd.gradgradcheck(f, (theta,))):
+        pytest.fail("Unexpected result.")
     if tuple(int(v) for v in torch.__version__.split(".")[:2]) >= (2, 4):
         compiled = oq.compile_compute(f, backend="torch", compiler="eager", fullgraph=True)
-        torch.testing.assert_close(compiled(theta), f(theta))
+        if not tensors_close(compiled(theta), f(theta)):
+            pytest.fail("Numerical results differ.")
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
@@ -158,16 +179,19 @@ def test_native_sample_geometry_is_the_weighted_mean_without_per_sample_metric_m
     matrices = [plan.matrix({"a": value, "b": 0.4, "phase": 0.7}) for value in (0.1, 0.3, -0.2)]
     expected = sum(p * matrix for p, matrix in zip((0.2, 0.3, 0.5), matrices, strict=True))
     result = run(mass) if backend == "torch" else lib.jit(run)(mass)
-    np.testing.assert_allclose(
+    if not arrays_close(
         as_numpy(result), expected @ np.array([0.2, -0.4, 0.8]), rtol=3e-5, atol=2e-7
-    )
+    ):
+        pytest.fail("Numerical results differ.")
     if backend == "torch":
         mass.requires_grad_()
         derivative = lib.autograd.grad(run(mass).sum(), mass)[0]
-        assert lib.isfinite(derivative).all() and bool(derivative.abs().sum() > 0)
+        if not (lib.isfinite(derivative).all() and bool(derivative.abs().sum() > 0)):
+            pytest.fail("Unexpected result.")
     else:
         derivative = lib.jit(lib.grad(lambda weights: run(weights).sum()))(mass)
-        assert np.isfinite(derivative).all() and np.abs(derivative).sum() > 0
+        if not (np.isfinite(derivative).all() and np.abs(derivative).sum() > 0):
+            pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         run(mass * 0)
 
@@ -202,5 +226,7 @@ def test_native_geometry_runs_on_a_physical_cuda_device():
     result = plan.native_natural_gradient(
         {"a": 0.3, "b": 0.4, "phase": 0.7}, vector, damping=0.05, max_iterations=8
     )
-    assert result.direction.is_cuda and result.residual_norm.is_cuda
-    assert bool(result.converged)
+    if not (result.direction.is_cuda and result.residual_norm.is_cuda):
+        pytest.fail("Unexpected result.")
+    if not (bool(result.converged)):
+        pytest.fail("Unexpected result.")

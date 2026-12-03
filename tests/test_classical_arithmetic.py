@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
+from tests._comparison import arrays_close
 
 
 def _sdk():
@@ -65,13 +66,16 @@ def test_register_arithmetic_is_modular_and_branch_selection_precedes_writes(kin
                 source.measure(4, 2)
             original = source.copy()
             ir = oq.convert(source, target="ir").value
-            assert source == original
+            if source != original:
+                pytest.fail("Unexpected result.")
             want = -1 if expected else 1
             obs = oq.PauliString("IIIIZ")
-            assert oq.expectation(ir, obs) == pytest.approx(want, abs=2e-12), (kind, a, b)
+            if oq.expectation(ir, obs) != pytest.approx(want, abs=2e-12):
+                pytest.fail((kind, a, b))
             qasm = oq.convert(ir, target="openqasm3").value
             back = oq.convert(qasm, source="openqasm3", target="ir").value
-            assert oq.expectation(back, obs) == pytest.approx(want, abs=2e-12)
+            if oq.expectation(back, obs) != pytest.approx(want, abs=2e-12):
+                pytest.fail("Unexpected result.")
 
 
 def test_provable_index_and_shift_ranges_and_expanded_work_have_bounded_diagnostics():
@@ -94,7 +98,8 @@ def test_provable_index_and_shift_ranges_and_expanded_work_have_bounded_diagnost
     with dynamic.if_test(expr.index(dynamic.cregs[0], dynamic.cregs[1])):
         dynamic.x(0)
     compiled = oq.convert(dynamic, target="ir").value
-    assert np.argmax(oq.density_matrix(compiled).diagonal().real) == 0
+    if np.argmax(oq.density_matrix(compiled).diagonal().real) != 0:
+        pytest.fail("Unexpected result.")
     large = qiskit.QuantumCircuit(1)
     zero = expr.Value(0, types.Uint(200))
     with large.if_test(expr.equal(expr.mul(zero, zero), zero)):
@@ -110,7 +115,8 @@ def test_constant_unsigned_overflow_folds_phase_and_cirq_preserves_arithmetic_gu
     with source.if_test(expr.equal(expr.add(three, one), expr.Value(0, types.Uint(2)))):
         source.x(0)
     ir = oq.convert(source, target="ir").value
-    np.testing.assert_allclose(oq.statevector(ir), [0, np.exp(0.2j)], atol=2e-14)
+    if not arrays_close(oq.statevector(ir), [0, np.exp(0.2j)], atol=2e-14):
+        pytest.fail("Numerical results differ.")
     pytest.importorskip("cirq")
     source = qiskit.QuantumCircuit(3, 2)
     source.h(0)
@@ -122,7 +128,8 @@ def test_constant_unsigned_overflow_folds_phase_and_cirq_preserves_arithmetic_gu
     ir = oq.convert(source, target="ir").value
     converted = oq.convert(ir, target="cirq").value
     back = oq.convert(converted, source="cirq", target="ir").value
-    assert oq.expectation(back, oq.PauliString("IIZ")) == pytest.approx(0.5)
+    if oq.expectation(back, oq.PauliString("IIZ")) != pytest.approx(0.5):
+        pytest.fail("Unexpected result.")
 
 
 def test_lowered_arithmetic_runs_as_native_aer_equality_feedforward():
@@ -139,8 +146,10 @@ def test_lowered_arithmetic_runs_as_native_aer_equality_feedforward():
     source.measure(2, out[0])
     ir = oq.convert(source, target="ir").value
     expected = {"000", "100", "010", "111"}
-    assert set(oq.sample(ir, shots=128, seed=17)) == expected
-    assert set(oq.sample(ir, shots=128, seed=17, backend="aer")) == expected
+    if set(oq.sample(ir, shots=128, seed=17)) != expected:
+        pytest.fail("Unexpected result.")
+    if set(oq.sample(ir, shots=128, seed=17, backend="aer")) != expected:
+        pytest.fail("Unexpected result.")
 
 
 def test_indexed_store_reads_address_and_rhs_before_mutation():
@@ -153,9 +162,11 @@ def test_indexed_store_reads_address_and_rhs_before_mutation():
         native.store(dest, expr.logic_not(dest))
         expected = initial ^ (1 << (initial & 3))
         circuit = oq.convert(native, target="ir").value
-        assert oq.sample(circuit, shots=3, classical_bits=tuple(range(4))) == {
-            format(expected, "04b")[::-1]: 3
-        }
+        if not (
+            oq.sample(circuit, shots=3, classical_bits=tuple(range(4)))
+            == {format(expected, "04b")[::-1]: 3}
+        ):
+            pytest.fail("Unexpected result.")
 
 
 def test_guarded_dynamic_read_invalidated_by_write():
@@ -168,7 +179,8 @@ def test_guarded_dynamic_read_invalidated_by_write():
     with native.if_test(expr.less(addr, 3)):
         with native.if_test(expr.index(data, addr)):
             native.x(2)
-    assert np.argmax(oq.density_matrix(oq.convert(native, target="ir").value).diagonal().real) == 5
+    if np.argmax(oq.density_matrix(oq.convert(native, target="ir").value).diagonal().real) != 5:
+        pytest.fail("Unexpected result.")
     with native.if_test(expr.less(addr, 3)):
         native.measure(0, addr[0])
         with native.if_test(expr.index(data, addr)):
