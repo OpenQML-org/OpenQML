@@ -1,5 +1,6 @@
 """One atomic model archive over the existing native training checkpoints."""
 
+import io
 import json
 import os
 import tempfile
@@ -74,8 +75,12 @@ def _restore_tree(tree, arrays, seen):
         if kind == "bfloat16":
             if array.dtype != np.dtype("int16"):
                 raise ValidationError("Malformed bfloat16 training tensor.")
-            return torch.from_numpy(array).view(torch.bfloat16)
-        return torch.from_numpy(array)
+            value = torch.from_numpy(array).view(torch.bfloat16)
+        else:
+            value = torch.from_numpy(array)
+        if (value.is_floating_point() or value.is_complex()) and not torch.isfinite(value).all():
+            raise ValidationError("Training tensors must be finite.")
+        return value
     if kind == "scalar" and (value is None or type(value) in {bool, int, float, str}):
         return value
     if kind in {"tuple", "list"} and isinstance(value, list):
@@ -180,18 +185,38 @@ def load_model(cls, path, *, device, backend, max_bytes):
             model = cls(**arguments)
             if task_plan is not None:
                 model._task_plan, model.architecture = task_plan, architecture
-            model._build(config["input_features"], config["output_features"], micro)
+            state, dtypes = None, None
+            if model.framework == "torch":
+                import torch
+
+                with np.load(io.BytesIO(training), allow_pickle=False) as arrays:
+                    seen = set()
+                    state = _restore_tree(metadata["state_tree"], arrays, seen)
+                    if set(arrays.files) != {f"array_{index}" for index in seen}:
+                        raise ValidationError("Model archive contains unused training tensors.")
+                values = state["model"]
+                allowed = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
+                dtypes = {}
+                for parameter in architecture.parameters:
+                    value = values[f"values.{parameter.name}"]
+                    if (
+                        not isinstance(value, torch.Tensor)
+                        or value.dtype not in allowed
+                        or value.shape != parameter.shape
+                    ):
+                        raise ValidationError("Saved model parameter shape or dtype is invalid.")
+                    dtypes[parameter.name] = value.dtype
+            model._build(
+                config["input_features"], config["output_features"], micro, parameter_dtypes=dtypes
+            )
             if model.architecture.fingerprint != architecture.fingerprint:
                 raise ValidationError("Model configuration and saved architecture differ.")
-            # Read members by name; never extract arbitrary paths from an archive.
-            with tempfile.TemporaryDirectory(prefix="openqml-load-") as folder:
-                payload = Path(folder) / "training"
-                payload.write_bytes(training)
-                if model.framework == "torch":
-                    with np.load(payload, allow_pickle=False) as arrays:
-                        state = _restore_tree(metadata["state_tree"], arrays, set())
-                    model.trainer.load_state_dict(state)
-                else:
+            if state is not None:
+                model.trainer.load_state_dict(state)
+            else:
+                with tempfile.TemporaryDirectory(prefix="openqml-load-") as folder:
+                    payload = Path(folder) / "training"
+                    payload.write_bytes(training)
                     model.trainer.load(payload, max_bytes=maximum)
             model._rng, model.history = rng, history
             for name in ("best_epoch", "stopped_epoch"):

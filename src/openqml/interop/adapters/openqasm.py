@@ -480,17 +480,17 @@ def from_openqasm(
                     if condition.equality is not None and not condition.inverted:
                         condition = condition.equality
                     else:
-                        test = condition.select(
-                            empty,
+                        original_work = sum(1 for _ in child.walk_operations())
+                        child = condition.select(
+                            child,
                             empty.break_loop(),
                             nq,
                             nc,
-                            max_operations - work,
+                            max_operations - work + original_work,
                             max_depth - len(stack) - 1,
                             location,
                         )
-                        work += sum(1 for _ in test.walk_operations())
-                        child = test.compose(child)
+                        work += sum(1 for _ in child.walk_operations()) - original_work
                         condition = None
                 if condition is not False:
                     operations.append(

@@ -366,6 +366,8 @@ def plan_execution(
         else _budget(max_memory_mb)
     )
     candidates, selected, pauli, runner, mps_profile = [], None, None, None, None
+    if budget:
+        budget = memory_budget(budget)
     components = None
     tensor = None
     stabilizer_values = None

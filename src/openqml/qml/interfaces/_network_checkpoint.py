@@ -113,6 +113,8 @@ def load_network(trainer, path, *, max_bytes=256 * 2**20):
                         value = value.view(np.dtype(jax.numpy.bfloat16))
                     if list(value.shape) != record["shape"] or str(value.dtype) != record["dtype"]:
                         raise ValidationError("Network checkpoint tensor shape/dtype differs.")
+                    if not np.isfinite(value).all():
+                        raise ValidationError("Network checkpoint tensors must be finite.")
                     leaves.append(jax.device_put(value, getattr(template, "sharding", None)))
         except (BadZipFile, EOFError, KeyError, TypeError, ValueError, zlib.error) as exc:
             raise ValidationError("Malformed network checkpoint state.") from exc

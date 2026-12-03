@@ -29,6 +29,8 @@ _INTEGRATIONS = {
     "openqasm3": "openqasm3",
     "sympy": "sympy",
     "cotengra": "cotengra",
+    "openfermion": "openfermion",
+    "stim": "stim",
     "cuquantum-python-cu12": "cuquantum",
     "cuquantum-python-cu13": "cuquantum",
 }

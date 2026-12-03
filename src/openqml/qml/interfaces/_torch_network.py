@@ -10,6 +10,7 @@ from torch import nn
 
 from ...compute._distributed import DistributedTensorPlan
 from ...compute._norms import global_norm
+from ...compute.kernel import _torch_checkpointing
 from ...errors import ValidationError
 from ...runtime.backends import get_backend
 from ...runtime.scheduler import CostAwareBackend, PriorityBackend
@@ -108,11 +109,12 @@ class _QuantumExecution:
                 devices = [
                     torch.cuda.current_device() if placement.index is None else placement.index
                 ]
+            layer_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             with torch.random.fork_rng(devices=devices):
                 self.layer = QuantumLayer.from_spec(
                     self.spec,
                     backend=backend,
-                    dtype=dtype,
+                    dtype=layer_dtype,
                     device=execution_device,
                     max_memory_mb=architecture.max_memory_mb,
                     execution_method="auto" if self.external else architecture.native_execution,
@@ -168,8 +170,8 @@ class HybridNetwork(nn.Module):
         if not isinstance(architecture, HybridArchitecture):
             raise ValidationError("Provide a HybridArchitecture.")
         dtype = torch.get_default_dtype() if dtype is None else dtype
-        if dtype not in {torch.float32, torch.float64}:
-            raise ValidationError("Hybrid model weights require float32 or float64.")
+        if dtype not in {torch.float16, torch.bfloat16, torch.float32, torch.float64}:
+            raise ValidationError("Hybrid model weights require a supported real floating dtype.")
         device = torch.device(
             ("cuda" if torch.cuda.is_available() else "cpu") if device is None else device
         )
@@ -348,7 +350,7 @@ class HybridNetwork(nn.Module):
             if (
                 self.architecture.rematerialize
                 and not execution.external
-                and torch.is_grad_enabled()
+                and _torch_checkpointing(value)
             ):
                 from torch.utils.checkpoint import checkpoint
 
@@ -462,7 +464,9 @@ class NetworkTrainer(HybridTrainer):
                 key = "quantum_grad_norm" if descriptor.role == "quantum" else "classical_grad_norm"
                 groups[key].append(gradient.detach())
         return {
-            name: 0.0 if not values else float(global_norm(values, torch, "torch").cpu())
+            name: 0.0
+            if not values
+            else float(global_norm(values, torch, "torch", wide_cpu=True).cpu())
             for name, values in groups.items()
         }
 

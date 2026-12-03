@@ -17,15 +17,15 @@ from ..errors import ValidationError
 
 def financial_precision(function):
     @wraps(function)
-    def call(self, values, *args, **kwargs):
-        groups = (values, *args, *kwargs.values())
+    def call(self, *args, **kwargs):
+        groups = (*args, *kwargs.values())
         for group in groups:
             tensors = group if isinstance(group, tuple) else (group,)
             if any(_array_backend(value) == "torch" for value in tensors):
                 from ._torch_transforms import without_autocast
 
-                return without_autocast(function)(self, values, *args, **kwargs)
-        return function(self, values, *args, **kwargs)
+                return without_autocast(function)(self, *args, **kwargs)
+        return function(self, *args, **kwargs)
 
     return call
 

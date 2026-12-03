@@ -248,7 +248,7 @@ class AllocationPlan:
             mass,
             combined,
             self.cg_iterations,
-            min(1e-10, self.tolerance * 0.01),
+            max(8 * eps, self.tolerance * 0.01),
             ops,
         )
         y, z = solution[..., 0], solution[..., 1]
@@ -257,14 +257,18 @@ class AllocationPlan:
             denominator > 0, denominator, 1
         )
         candidate = fixed + y - multiplier[..., None] * z
-        gradient = matmat(diagonal, factors, mass, candidate[..., None], ops)[..., 0] - linear
+        risk_gradient = matmat(diagonal, factors, mass, candidate[..., None], ops)[..., 0]
+        gradient = risk_gradient - linear
         projected = _prox(candidate - gradient, center, caps, fees, budget, ops)
         optimality = ops.max(xp.abs(candidate - projected))
         feasibility = xp.maximum(
             xp.abs(ops.sum(candidate) - budget),
             xp.maximum(ops.max(-candidate), ops.max(candidate - caps)),
         )
-        residual = xp.maximum(optimality, feasibility)
+        scale = xp.maximum(
+            ops.array(1), xp.maximum(ops.max(xp.abs(linear)), ops.max(xp.abs(risk_gradient)))
+        )
+        residual = xp.maximum(optimality / scale, feasibility)
         solved_residual = ops.max(
             xp.abs(matmat(masked_diagonal, masked_factors, mass, solution, ops) - combined),
             axis=(-1, -2),

@@ -616,8 +616,11 @@ class HybridArchitecture:
     def _linear(self, name, parameters, inputs, backend):
         plan = self._projection_plans[name]
         if plan is None:
-            ops = _TensorOps(backend, parameters[f"{name}_weight"])
-            return ops.matmul(inputs, parameters[f"{name}_weight"]) + parameters[f"{name}_bias"]
+            weight = parameters[f"{name}_weight"]
+            ops = _TensorOps(backend, weight)
+            if backend == "torch":
+                inputs = inputs.to(weight.dtype)
+            return ops.matmul(inputs, weight) + parameters[f"{name}_bias"]
         cores = tuple(parameters[f"{name}_core_{i}"] for i in range(len(plan.core_shapes)))
         shape = inputs.shape[:-1]
         flat = inputs.reshape((-1, plan.in_features))
@@ -635,7 +638,12 @@ class HybridArchitecture:
                 if backend == "torch"
                 else ops.xp.concatenate(values, axis=0)
             ).reshape(shape + (plan.out_features,))
-        return value + parameters[f"{name}_bias"]
+        bias = parameters[f"{name}_bias"]
+        if backend == "torch":
+            value = value.to(bias.dtype)
+        elif backend == "jax":
+            value = value.astype(bias.dtype)
+        return value + bias
 
     def block(
         self, index, parameters, inputs, *, backend="numpy", quantum_evaluator=None, context=None
@@ -644,11 +652,12 @@ class HybridArchitecture:
         group = f"block_{index}"
 
         def norm(value, name):
-            mean = (
-                value.square().mean(dim=-1, keepdim=True)
-                if backend == "torch"
-                else ops.xp.mean(value**2, axis=-1, keepdims=True)
-            )
+            if backend == "torch":
+                work = value.to(ops.real_dtype)
+                mean = work.square().mean(dim=-1, keepdim=True)
+                normalized = work / ops.xp.sqrt(mean + self.norm_epsilon)
+                return normalized.to(value.dtype) * parameters[name]
+            mean = ops.xp.mean(value**2, axis=-1, keepdims=True)
             return value / ops.xp.sqrt(mean + self.norm_epsilon) * parameters[name]
 
         normalized = norm(inputs, f"{group}_norm_q")
@@ -747,7 +756,10 @@ class HybridArchitecture:
             metadata = self.input_metadata(context)
             ctx = OperatorContext(self, 0, parameters, inputs, context, backend, None)
             inputs, context = lift_graph_pairs(ctx)
-        value = ops.matmul(inputs, parameters["stem_weight"]) + parameters["stem_bias"]
+        stem = parameters["stem_weight"]
+        if backend == "torch":
+            inputs = inputs.to(stem.dtype)
+        value = ops.matmul(inputs, stem) + parameters["stem_bias"]
         value = self._masked(value, context, backend)
         for index in self.execution_indices(depth):
             self.operator_specs[index].implementation.validate_metadata(
@@ -788,7 +800,10 @@ class HybridArchitecture:
                     summed = summed / denominator
                 value = summed
         if not self.has_terminal:
-            value = ops.matmul(value, parameters["readout_weight"]) + parameters["readout_bias"]
+            readout = parameters["readout_weight"]
+            if backend == "torch":
+                value = value.to(readout.dtype)
+            value = ops.matmul(value, readout) + parameters["readout_bias"]
             if not pooled:
                 value = self._masked(value, context, backend)
         return (value, next_states) if return_state else value

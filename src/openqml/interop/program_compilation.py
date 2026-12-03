@@ -195,7 +195,7 @@ def _native_export(
                 result.append(operation, instruction.qubits, instruction.clbits)
             elif isinstance(operation, GlobalPhaseGate):
                 emit_phase(operation.params[0])
-            elif operation.base_class in primitives:
+            elif getattr(operation, "base_class", type(operation)) in primitives:
                 result.append(operation, instruction.qubits, instruction.clbits)
             else:
                 if operation.name == "unitary" and (
@@ -205,7 +205,7 @@ def _native_export(
                     raise conversion_error(
                         "MATRIX_SYNTHESIS_LIMIT", "Unitary synthesis exceeds its width/work budget."
                     )
-                definition = operation.definition
+                definition = getattr(operation, "definition", None)
                 if definition is None:
                     raise conversion_error(
                         "OPAQUE_INSTRUCTION", f"No lossless definition for {operation.name!r}."
@@ -421,6 +421,8 @@ def compile_program(
     native = (
         source in {"qiskit", "openqasm3"} and target in {"qiskit", "openqasm3"} and strategy != "ir"
     )
+    if source == "qiskit" and getattr(value, "layout", None) is not None:
+        native = native and strategy == "native" and target == "qiskit"
 
     def portable(*, builtin=False):
         options = {}

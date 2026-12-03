@@ -5,6 +5,14 @@ Use `convert` to import, check compatibility and export in one call.
 JSON and IR targets work with the core installation. Install the corresponding
 extra when importing or exporting a native SDK object.
 
+Qiskit circuits with a transpiler layout are imported in logical wire order.
+Extra idle wires can be removed. If the layout uses additional active wires,
+pass `source_options={"layout": "physical"}` to retain the full routed register.
+
+`from_openfermion(operator, num_qubits=n)` imports an OpenFermion
+`QubitOperator` as a sparse Hamiltonian. Pass the width when trailing wires
+carry only identities. `to_openfermion(observable)` exports the Pauli terms.
+
 Cirq imports retain symbolic FSim angles as commuting XX, YY and conditional
 phase rotations. Fractional iSWAP and phased-X powers also retain their
 parameters and global phase. The emitted rotations can be bound, differentiated

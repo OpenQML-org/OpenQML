@@ -85,6 +85,8 @@ def walk_forward(
         raise ValidationError("Provide numeric arrays and option mappings.") from exc
     if "validation_data" in options:
         raise ValidationError("Use validation_size to select validation data within each fold.")
+    if type(prediction_options.pop("as_numpy", True)) is not bool:
+        raise ValidationError("as_numpy must be boolean.")
     if (
         x.ndim < 2
         or y.ndim < 1

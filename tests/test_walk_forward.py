@@ -134,6 +134,7 @@ def test_walk_forward_uses_native_hybrid_fit_validation_and_prediction(framework
             depth=1,
         ),
         fit_options={"epochs": 2, "patience": 1, "min_delta": 1e6},
+        predict_options={"as_numpy": False, "batch_size": 4},
     )
     if result.predictions.shape != (20,):
         pytest.fail("Unexpected result.")

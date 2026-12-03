@@ -1,6 +1,7 @@
 import builtins
 import json
 
+import numpy as np
 import pytest
 
 from openqml import (
@@ -129,3 +130,33 @@ def test_cli_preflight_json_exit_codes_and_no_output_file(tmp_path, capsys):
         pytest.fail("Unexpected result.")
     if output.exists():
         pytest.fail("Unexpected result.")
+
+
+def test_qiskit_routed_state_uses_logical_order_without_idle_ancillas():
+    qiskit = pytest.importorskip("qiskit")
+    from qiskit.transpiler import CouplingMap
+
+    import openqml as oq
+
+    source = qiskit.QuantumCircuit(4)
+    source.ry(0.37, 0)
+    source.h(3)
+    source.cx(0, 3)
+    source.ry(0.61, 1)
+    source.cx(1, 2)
+    source.rx(0.23, 3)
+    routed = qiskit.transpile(
+        source,
+        basis_gates=["cx", "u"],
+        coupling_map=CouplingMap.from_line(5),
+        initial_layout=[3, 0, 2, 1],
+        optimization_level=1,
+        seed_transpiler=19,
+    )
+    ir = oq.convert(routed, target="ir").value
+    physical = oq.convert(routed, target="ir", source_options={"layout": "physical"}).value
+    reference = oq.statevector(oq.convert(source, target="ir").value, backend="numpy")
+    if ir.num_qubits != 4 or physical.num_qubits != 5:
+        pytest.fail("Logical and physical widths must follow the layout.")
+    if not np.allclose(oq.statevector(ir, backend="numpy"), reference, rtol=0, atol=2e-12):
+        pytest.fail("Routing changed the logical output state.")

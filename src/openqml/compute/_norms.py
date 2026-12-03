@@ -51,7 +51,7 @@ def vector_norm(value, xp, backend, *, axis=None, keepdims=False):
     return result.squeeze(dim=axes) if backend == "torch" else xp.squeeze(result, axis=axes)
 
 
-def global_norm(values, xp, backend):
+def global_norm(values, xp, backend, *, wide_cpu=False):
     """Reduce native tensor leaves without concatenating their storage."""
     values = tuple(values)
     if not values:
@@ -72,7 +72,8 @@ def global_norm(values, xp, backend):
             )
             for value in values
         )
-        return xp.linalg.vector_norm(xp.stack(norms)).to(xp.float32)
+        result = xp.linalg.vector_norm(xp.stack(norms))
+        return result if wide_cpu else result.to(xp.float32)
     norms = tuple(vector_norm(value, xp, backend) for value in values)
     if backend == "torch":
         device = norms[0].device

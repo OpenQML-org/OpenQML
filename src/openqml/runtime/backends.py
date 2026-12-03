@@ -171,13 +171,10 @@ def _has_mid_measurement(circuit):
             stack.append((body, True))
             stack.extend((child, False) for op in body.operations for child in op.blocks)
             continue
-        measured, middle = set(), False
+        measured, middle = False, False
         for op in body.operations:
             if op.name == "measure":
-                if measured.intersection(op.qubits):
-                    middle = True
-                    break
-                measured.update(op.qubits)
+                measured = True
             elif op.name not in {"barrier", "classical_set", "break_loop", "continue_loop"}:
                 if measured:
                     middle = True
@@ -279,6 +276,7 @@ _BUILTIN_NAMES = frozenset(
         "cuquantum",
         "mps",
         "stabilizer",
+        "stim",
     }
 )
 _NUMPY_BACKEND = _LocalBackend(
@@ -369,6 +367,10 @@ def _make_builtin(backend):
         from ..sim._stabilizer import StabilizerBackend
 
         return StabilizerBackend()
+    if backend == "stim":
+        from ..sim._stim import StimBackend
+
+        return StimBackend()
     if backend == "auto":
         from .scheduler import CostAwareBackend
 

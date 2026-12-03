@@ -67,9 +67,9 @@ def numpy_expectations(circuit, observables, bindings, options, device):
             )
         clean.append(row)
     output = np.empty((len(rows), len(readouts)))
+    _limits((circuit,), device, options.max_qubits)
     if not rows:
         return output
-    _limits((circuit,), device, options.max_qubits)
     _resource_check(circuit, options.max_qubits, options.max_memory_mb)
     program, ops, chunk = _program(circuit), _TensorOps(), min(128, capacity)
     for start in range(0, len(rows), chunk):

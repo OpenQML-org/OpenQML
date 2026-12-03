@@ -9,6 +9,7 @@ from ..compute.kernel import compute_operation, get_compute_kernel
 from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_instance
 from ..ir.core import Circuit, _require_circuit, integer
 from ..ir.observables import _pauli_terms
+from ..ir.parameters import real
 from ..runtime.backends import BackendCapabilities, ExecutionOptions, check_effects
 from ..runtime.recovery import BackendJobError, PendingJob, RecoveryPolicy
 from ._parameter_batches import CircuitCache, binding_matrix, parameter_batches
@@ -73,21 +74,28 @@ def _estimator_result(results, metadata):
         return output
     if len(results) != len(layouts):
         raise BackendError("Estimator returned an unexpected number of PUB results.")
+    policy = get_compute_kernel().policy
+    bounded = metadata.get("bounded_expectations", True)
+    limits = policy.validation_atol + (1 + policy.validation_rtol) * bounds[list(active)]
     for indices, pub in zip(layouts, results, strict=True):
         data = np.asarray(pub.data.evs)
         if len(indices) == 1 and data.shape == (len(active),):
             data = data[:, None]
         if data.shape != (len(active), len(indices)) or data.dtype.kind not in "fiu":
             raise BackendError("Estimator returned an unexpected PUB broadcast shape or dtype.")
+        if not np.isfinite(data).all():
+            raise BackendError("Estimator returned non-finite expectations.")
+        if bounded:
+            precision = metadata.get("precision")
+            if precision is None:
+                precision = (getattr(pub, "metadata", None) or {}).get("target_precision", 0)
+            precision = real(precision)
+            if precision < 0:
+                raise BackendError("Estimator returned a negative target precision.")
+            slack = 8 * precision
+            if np.any(np.abs(data) > limits[:, None] + slack):
+                raise BackendError("Estimator returned out-of-range expectations.")
         output[np.ix_(indices, active)] = data.T
-    policy = get_compute_kernel().policy
-    if not np.isfinite(output).all() or (
-        metadata.get("bounded_expectations", True)
-        and np.any(
-            np.abs(output) > bounds + policy.validation_atol + policy.validation_rtol * bounds
-        )
-    ):
-        raise BackendError("Estimator returned non-finite or out-of-range expectations.")
     return output
 
 
@@ -98,8 +106,9 @@ def _sampler_result(results, metadata):
     if len(results) != len(layouts):
         raise BackendError("Sampler returned an unexpected number of PUB results.")
     output = [None] * rows
-    for indices, pub in zip(layouts, results, strict=True):
-        counts_data = pub.data.c
+    registers = metadata.get("registers", ["c"] * len(layouts))
+    for indices, pub, register in zip(layouts, results, registers, strict=True):
+        counts_data = getattr(pub.data, register)
         scalar = len(indices) == 1 and counts_data.shape == ()
         if not scalar and counts_data.shape != (len(indices),):
             raise BackendError("Sampler returned an unexpected PUB broadcast shape.")
@@ -150,15 +159,22 @@ def recover_job(receipt, loader, *, recovery=None):
     ):
         raise ValidationError("Unknown provider result decoder.")
     try:
-        rows, columns, _ = _layout(metadata)
+        rows, columns, layouts = _layout(metadata)
         if metadata["kind"] == "estimator-v2":
             if type(metadata.get("bounded_expectations", True)) is not bool:
                 raise ValueError("Invalid estimator bounds contract.")
+            if metadata.get("precision") is not None and real(metadata["precision"]) < 0:
+                raise ValueError("Invalid estimator precision.")
             _estimator_columns(metadata, columns)
         else:
             from ..ir.core import integer
 
             integer(metadata["shots"], "receipt shots", 1)
+            registers = metadata.get("registers", ["c"] * len(layouts))
+            if len(registers) != len(layouts) or any(
+                not isinstance(name, str) or not name.isidentifier() for name in registers
+            ):
+                raise ValueError("Invalid sampler register names.")
             widths = metadata["widths"]
             sample_widths = metadata.get("sample_widths", widths)
             writes = metadata.get("known_writes", [()] * rows)
@@ -189,20 +205,31 @@ def recover_job(receipt, loader, *, recovery=None):
 
 
 def _submit_job(submit, decoder, metadata, backend, recovery):
+    from ..runtime.recovery import _recovery_policy
+
+    recovery = _recovery_policy(recovery)
+    returned = False
     try:
         job = submit()
+        returned = True
+        return PendingJob(job, decoder, backend=backend, metadata=metadata, policy=recovery)
     except Exception as exc:
         # A job with unknown status may already have incurred a charge.
         raise BackendJobError(
             f"Provider {backend!r} submission failed; "
             f"reconcile provider status before resubmitting: {exc}",
             stage="submission",
-            submitted=False if getattr(exc, "submitted", None) is False else None,
+            submitted=True
+            if returned
+            else False
+            if getattr(exc, "submitted", None) is False
+            else None,
             retryable=(
-                getattr(exc, "submitted", None) is False and bool(getattr(exc, "retryable", False))
+                not returned
+                and getattr(exc, "submitted", None) is False
+                and bool(getattr(exc, "retryable", False))
             ),
         ) from exc
-    return PendingJob(job, decoder, backend=backend, metadata=metadata, policy=recovery)
 
 
 @dataclass(frozen=True)
@@ -235,19 +262,17 @@ class QiskitEstimatorBackend:
     def __post_init__(self):
         if type(self.mitigated) is not bool:
             raise ValidationError("mitigated must be a boolean.")
-        from ..ir.parameters import real
-
         precision = 0 if self.precision is None else real(self.precision)
         if precision < 0:
             raise ValidationError("Estimator precision must be nonnegative.")
-        if self.mitigated or precision > 0:
+        if self.mitigated or self.precision is None or precision > 0:
             object.__setattr__(
                 self,
                 "capabilities",
                 replace(
                     self.capabilities,
                     exact_expectations=False,
-                    bounded_expectations=not self.mitigated,
+                    bounded_expectations=False,
                 ),
             )
         object.__setattr__(self, "_cache", CircuitCache(self.cache_size))
@@ -297,7 +322,8 @@ class QiskitEstimatorBackend:
             "kind": "estimator-v2",
             "shape": (len(circuits), len(observables)),
             "max_memory_mb": options.max_memory_mb,
-            "bounded_expectations": self.capabilities.bounded_expectations,
+            "bounded_expectations": not self.mitigated,
+            "precision": self.precision,
             "bounds": bounds,
         }
         if len(active) != len(observables):
@@ -422,7 +448,7 @@ class QiskitSamplerBackend:
                 circuit = replace(circuit, num_clbits=bit + 1).measure(0, bit)
             measured.append(circuit)
             known_writes.append(tuple(writes.items()))
-        jobs, layouts = [], []
+        jobs, layouts, registers = [], [], []
         for rows, prototype, bindings in parameter_batches(measured, options.max_memory_mb):
 
             def compile_circuit(prototype=prototype):
@@ -433,17 +459,23 @@ class QiskitSamplerBackend:
                     return self.pass_manager.run(native)
 
             native = self._cache.get(prototype, compile_circuit)
+            if len(native.cregs) != 1 or list(native.cregs[0]) != list(native.clbits):
+                raise ValidationError("Sampler requires one register in canonical classical order.")
+            register = native.cregs[0].name
             if not native.num_parameters:
                 jobs.extend((native, None) for _ in rows)
                 layouts.extend((row,) for row in rows)
+                registers.extend(register for _ in rows)
                 continue
             values = binding_matrix(bindings, (p.name for p in native.parameters), rows=len(rows))
             jobs.append((native, values))
             layouts.append(rows)
+            registers.append(register)
         metadata = {
             "kind": "sampler-v2",
             "shape": (len(circuits), 1),
             "layouts": layouts,
+            "registers": registers,
             "max_memory_mb": options.max_memory_mb,
             "shots": shots,
             "widths": widths,

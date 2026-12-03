@@ -63,6 +63,13 @@ def _jax_tracing():
     return not trace_state_clean()
 
 
+def _torch_stream_capturing(torch, device):
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
 def _torch_capturing(value):
     if _torch_compiling():
         return True
@@ -79,7 +86,18 @@ def _torch_capturing(value):
     # the internals of a custom autograd function.
     from torch._subclasses.functional_tensor import FunctionalTensor
 
-    return isinstance(value, FunctionalTensor)
+    return isinstance(value, FunctionalTensor) or _torch_stream_capturing(torch, value.device)
+
+
+def _torch_checkpointing(value):
+    torch = sys.modules["torch"]
+    return torch.is_grad_enabled() and (
+        _torch_compiling()
+        or not (
+            _torch_transforming(torch)
+            or (isinstance(value, torch.Tensor) and _torch_capturing(value))
+        )
+    )
 
 
 def _array_backend(value):
@@ -357,6 +375,16 @@ class _BinaryGEMM:
         return result.transpose(self.output_axes) if self.output_shape else result[()]
 
 
+def _linalg_value(value, xp, backend):
+    if backend == "torch" and value.dtype in (xp.float16, xp.bfloat16):
+        return value.float()
+    if backend in {"numpy", "jax"} and (
+        value.dtype == xp.float16 or (backend == "jax" and value.dtype == xp.bfloat16)
+    ):
+        return value.astype(xp.float32)
+    return value
+
+
 class ComputeKernel:
     """One compute service for simulation, tensor networks, AI and finance."""
 
@@ -592,7 +620,12 @@ class ComputeKernel:
             from jax.experimental import checkify
 
             checkify.debug_check(xp.all(valid), label)
-        return xp.where(valid, value, float("nan"))
+        inexact = (
+            value.dtype.is_floating_point or value.dtype.is_complex
+            if backend == "torch"
+            else xp.issubdtype(value.dtype, xp.inexact)
+        )
+        return xp.where(valid, value, float("nan") if inexact else xp.zeros_like(value))
 
     def finite(self, value, *, xp=None, backend=None, error=NumericalError):
         xp, backend = _namespace(xp, backend, value)
@@ -609,6 +642,7 @@ class ComputeKernel:
         xp, backend = _namespace(xp, backend, matrix, rhs)
         if backend == "numpy":
             matrix, rhs = np.asarray(matrix), np.asarray(rhs)
+        matrix, rhs = (_linalg_value(value, xp, backend) for value in (matrix, rhs))
         if self.policy.max_memory_mb is not None and matrix.ndim >= 2 and rhs.ndim:
             if backend == "numpy" and _NUMPY_LEGACY_SOLVE:
                 vector = rhs.ndim == matrix.ndim - 1
@@ -641,6 +675,7 @@ class ComputeKernel:
         xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
             matrix = np.asarray(matrix)
+        matrix = _linalg_value(matrix, xp, backend)
         if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
             raise ValidationError("Linear solves require square coefficient matrices.")
         self._workspace((matrix,), tuple(matrix.shape), buffers=2)
@@ -669,6 +704,7 @@ class ComputeKernel:
         )
 
         def apply(rhs):
+            rhs = _linalg_value(rhs, xp, backend)
             vector = rhs.ndim == 1 or (
                 tuple(rhs.shape) == tuple(matrix.shape[:-1])
                 if backend == "torch"
@@ -704,6 +740,7 @@ class ComputeKernel:
         xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
             matrix = np.asarray(matrix)
+        matrix = _linalg_value(matrix, xp, backend)
         if matrix.ndim < 2:
             raise ValidationError("A singular-value decomposition requires at least two axes.")
         rows, columns = matrix.shape[-2:]

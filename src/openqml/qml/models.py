@@ -151,7 +151,7 @@ class Model:
         self.__dict__.update(state)
         self._mode_lock = RLock()
 
-    def _build(self, features, outputs, microbatch_size, *, like=None):
+    def _build(self, features, outputs, microbatch_size, *, like=None, parameter_dtypes=None):
         _require("torch" if self.framework == "torch" else "jax", self.framework)
         if self.framework != "torch":
             _require("optax", "jax")
@@ -199,12 +199,16 @@ class Model:
                 if device.type == "cuda"
                 else []
             )
+            dtype = torch.float32 if parameter_dtypes is None else parameter_dtypes["stem_weight"]
             with torch.random.fork_rng(devices=devices):
                 self.module = self.architecture.build(
-                    "torch", device=device, backend=self.backend, dtype=torch.float32
+                    "torch", device=device, backend=self.backend, dtype=dtype
                 )
             with torch.no_grad():
                 for name, parameter in self.module.values.items():
+                    if parameter_dtypes is not None and parameter_dtypes[name] != parameter.dtype:
+                        parameter = torch.nn.Parameter(parameter.to(parameter_dtypes[name]))
+                        self.module.values[name] = parameter
                     parameter.copy_(
                         torch.as_tensor(parameters[name], dtype=parameter.dtype, device=device)
                     )
@@ -544,7 +548,11 @@ class Model:
                         value = self.module(self._convert(batch))
                         result = value.detach()
                         if as_numpy:
-                            result = result.cpu().numpy()
+                            torch = _require("torch", "torch")
+                            result = result.cpu()
+                            if result.dtype == torch.bfloat16:
+                                result = result.float()
+                            result = result.numpy()
                 else:
                     result = self.trainer.model(self.trainer.parameters, self._convert(batch))
                     if as_numpy:

@@ -82,8 +82,8 @@ def _check_npz_payload(payload, maximum):
             raise ResourceError("Expanded training tensors exceed max_bytes.")
         for item in members:
             check_zip_member(item)
-            if not item.filename.endswith(".npy"):
-                raise ValidationError("Training tensor members must use the NPY format.")
+            if not item.filename.endswith(".npy") or any(c in item.filename for c in "/\\:"):
+                raise ValidationError("Training tensor members must be top-level NPY files.")
             with archive.open(item) as stream:
                 version = np.lib.format.read_magic(stream)
                 if version not in {(1, 0), (2, 0)}:

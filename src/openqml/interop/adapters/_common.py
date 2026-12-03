@@ -108,14 +108,15 @@ def sympy_expression(value, location="parameter"):
     return values[id(value)]
 
 
-def to_sympy(expr):
+def to_sympy(expr, *, real_symbols=True):
     sympy = dependency("sympy", "symbolic")
+    assumptions = {"real": True} if real_symbols else {}
     values = {}
     for current in _postorder((expr,)):
         if current.op is None:
             result = sympy.Add(
                 current.constant,
-                *(c * sympy.Symbol(name, real=True) for name, c in current.terms),
+                *(c * sympy.Symbol(name, **assumptions) for name, c in current.terms),
             )
         else:
             args = [values[id(arg)] for arg in current.args]

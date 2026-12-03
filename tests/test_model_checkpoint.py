@@ -39,6 +39,26 @@ def test_model_archive_keeps_bfloat16_tensor_bits(tmp_path):
             pytest.fail("Training archive changed a bfloat16 tensor.")
 
 
+@pytest.mark.parametrize("dtype", ["bfloat16", "float64"])
+def test_model_load_keeps_parameter_dtypes_and_numpy_predictions(tmp_path, dtype):
+    torch = pytest.importorskip("torch")
+    inputs = [[0.1, 0.2], [0.2, -0.1]]
+    model = oq.Model(backend="torch", device="cpu", hidden_features=4, depth=1)
+    model.fit(inputs, [0.1, 0.2])
+    model.module.to(getattr(torch, dtype))
+    if dtype == "float64":
+        with torch.no_grad():
+            model.module.values["stem_weight"].add_(1e-12)
+    expected = model.predict(inputs)
+    restored = oq.Model.load(model.save(tmp_path / "model.oqm"), backend="torch", device="cpu")
+    for name, parameter in model.module.values.items():
+        loaded = restored.module.values[name]
+        if loaded.dtype != parameter.dtype or not torch.equal(loaded, parameter):
+            pytest.fail("Loading changed the saved parameter precision.")
+    if not arrays_equal(restored.predict(inputs), expected):
+        pytest.fail("Loading changed the prediction.")
+
+
 def test_concurrent_predictions_keep_the_model_in_evaluation_mode():
     pytest.importorskip("torch")
     model = oq.Model(backend="torch", hidden_features=4, depth=1)

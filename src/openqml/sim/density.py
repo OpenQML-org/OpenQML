@@ -535,12 +535,16 @@ def density_matrix(
                 rows = 1
             if route.device in {"CPU", "GPU"}:
                 context, target = None, "numpy"
+                execution = options
                 if route.device == "GPU":
                     import torch
 
-                    from ._cuda import _cuda_native_context
+                    from ._cuda import CUDABackend, _cuda_native_context
 
                     target, context = "torch", _cuda_native_context(route._backend)
+                    actual = getattr(route._backend, "backend", route._backend)
+                    if isinstance(actual, CUDABackend):
+                        execution = actual._options(options)
 
                 def native_execute():
                     with torch.no_grad() if target == "torch" else nullcontext():
@@ -550,7 +554,7 @@ def density_matrix(
                             backend=target,
                             like=context,
                             max_qubits=max_qubits,
-                            max_memory_mb=max_memory_mb,
+                            max_memory_mb=execution.max_memory_mb,
                             max_branches=max_branches,
                             batch_shape=batch_shape,
                             max_loop_steps=max_loop_steps,
@@ -646,7 +650,7 @@ def _density_pauli_expectation(rho, paulis, num_qubits, ops):
         from ..compute.kernel import _torch_compiling
 
         source, phase = (
-            _native_pauli_plan(paulis, ops)
+            _native_pauli_plan(paulis, ops.xp, ops.dtype, ops.device)
             if _torch_compiling()
             else _torch_pauli_plan(paulis, ops.device, ops.dtype)
         )

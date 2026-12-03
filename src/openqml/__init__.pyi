@@ -61,6 +61,8 @@ from .interop import program_compilation as program_compilation
 from .interop import providers as providers
 from .interop import semantics as semantics
 from .interop import verification as verification
+from .interop.adapters.openfermion import from_openfermion as from_openfermion
+from .interop.adapters.openfermion import to_openfermion as to_openfermion
 from .interop.aer import AerBackend as AerBackend
 from .interop.conversion import ConversionPlan as ConversionPlan
 from .interop.conversion import ConversionResult as ConversionResult
@@ -207,6 +209,7 @@ from .sim import shadows as shadows
 from .sim import sparse_pauli as sparse_pauli
 from .sim._cuda import CUDABackend as CUDABackend
 from .sim._cuquantum import CuQuantumBackend as CuQuantumBackend
+from .sim._stim import StimBackend as StimBackend
 from .sim.adaptive import AdaptivePlan as AdaptivePlan
 from .sim.adaptive import ExecutionCandidate as ExecutionCandidate
 from .sim.adaptive import plan_execution as plan_execution

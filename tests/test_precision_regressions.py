@@ -29,12 +29,31 @@ def test_torch_complex_global_norm_and_zero_gradient():
     zero = torch.zeros(2, dtype=torch.complex64, requires_grad=True)
     norm = global_norm((value.conj(), zero), torch, "torch")
     gradients = torch.autograd.grad(norm, (value, zero))
-    if not (norm.dtype == torch.float64 and norm.item() == pytest.approx(5e25)):
-        pytest.fail("Unexpected result.")
+    if not (norm.dtype == torch.float32 and norm.item() == pytest.approx(5e25)):
+        pytest.fail("Complex64 gradients require a float32 norm.")
     if not tensors_close(gradients[0], value.new_tensor([0.6 + 0.8j])):
         pytest.fail("Numerical results differ.")
     if not tensors_close(gradients[1], zero):
         pytest.fail("Numerical results differ.")
+    large = torch.full((2,), 3e38, dtype=torch.float32)
+    wide = global_norm((large,), torch, "torch", wide_cpu=True)
+    if wide.item() != pytest.approx(np.sqrt(2) * 3e38):
+        pytest.fail("CPU clipping requires a finite norm above the float32 range.")
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_hybrid_low_precision_weights_keep_forward_and_backward_dtype(dtype):
+    torch = pytest.importorskip("torch")
+    dtype = getattr(torch, dtype)
+    architecture = oq.HybridArchitecture(4, 2, hidden_features=8, depth=1)
+    model = architecture.build("torch", device="cpu", dtype=dtype)
+    values = torch.linspace(-0.2, 0.4, 12, dtype=dtype).reshape(3, 4)
+    result = model(values)
+    if result.shape != (3, 2) or result.dtype != dtype:
+        pytest.fail("The hybrid prediction must use the model dtype.")
+    result.float().square().mean().backward()
+    if not all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters()):
+        pytest.fail("Low-precision training produced an invalid gradient.")
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])

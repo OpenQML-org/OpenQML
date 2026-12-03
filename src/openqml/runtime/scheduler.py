@@ -82,6 +82,22 @@ def _preflight(device, check):
         raise
 
 
+def _dispatch_readouts(observables, circuits, task):
+    from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
+    from ..sim.batch import _observables
+
+    if isinstance(
+        observables, (str, Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString)
+    ):
+        observables = (observables,)
+    values = tuple(observables)
+    return (
+        _observables(values, circuits, allow_sparse=True)
+        if values and task == "expectations"
+        else values
+    )
+
+
 @dataclass(frozen=True)
 class DispatchCandidate:
     backend: str
@@ -156,6 +172,8 @@ class QPUBackend:
 
     def __getattr__(self, name):
         implementation = getattr(object.__getattribute__(self, "backend"), name)
+        if name == "with_shots" and callable(implementation):
+            return lambda shots: replace(self, backend=implementation(shots))
         if name in {
             "run",
             "run_density",
@@ -167,6 +185,8 @@ class QPUBackend:
         } and callable(implementation):
 
             def invoke(*args, **kwargs):
+                if not self.is_available():
+                    raise BackendUnavailableError(f"QPU {self.name!r} is unavailable.")
                 ticket = self._breaker.acquire()
                 try:
                     with recovery_context(self.recovery):
@@ -304,18 +324,14 @@ class PriorityBackend:
             if not allowed_devices or allowed_devices - {"QPU", "GPU", "CPU"}:
                 raise ValidationError("allowed_devices must contain QPU, GPU or CPU.")
         circuits = (circuits,) if isinstance(circuits, Circuit) else tuple(circuits)
-        observables = tuple(observables)
-        sparse = task == "expectations" and any(
-            isinstance(obs, (SparsePauliString, SparseHamiltonian)) for obs in observables
-        )
         if not circuits:
             raise ValidationError("Dispatch planning requires at least one circuit.")
         if any(not isinstance(c, Circuit) for c in circuits):
             raise ValidationError("Dispatch inputs must be Circuit objects.")
-        if task == "expectations" and observables:
-            from ..sim.batch import _observables
-
-            observables = _observables(observables, circuits, allow_sparse=True)
+        observables = _dispatch_readouts(observables, circuits, task)
+        sparse = task == "expectations" and any(
+            isinstance(obs, (SparsePauliString, SparseHamiltonian)) for obs in observables
+        )
         options = ExecutionOptions() if options is None else options
         if not isinstance(options, ExecutionOptions):
             raise ValidationError("options must be ExecutionOptions.")
@@ -630,7 +646,7 @@ class CostAwareBackend(PriorityBackend):
         from ..ir.core import Circuit
 
         circuits = (circuits,) if isinstance(circuits, Circuit) else tuple(circuits)
-        observables = tuple(observables)
+        observables = _dispatch_readouts(observables, circuits, task)
         if shots is not None:
             shots = validate_shots(shots)
         work = self.workload if workload is None else workload
@@ -792,6 +808,8 @@ class _ObservedBackend:
 
     @compute_operation
     def _invoke(self, method, circuits, *args, options, callback=None, retry=False):
+        from .recovery import PendingJob
+
         task = {
             "expectations_batch": "expectations",
             "submit_expectations": "expectations",
@@ -814,6 +832,9 @@ class _ObservedBackend:
         # Refresh queue/calibration quotes at each actual submission, including
         # a ShiftPlan pinned for training. Never migrate its noise model mid-VJP.
         ledger = self.scheduler.ledger
+        available = getattr(self.backend, "is_available", None)
+        if callable(available) and not _preflight(self.backend, available):
+            raise BackendUnavailableError(f"Backend {self.backend.name!r} is unavailable.")
         try:
             profile, cost, key, raw = self.scheduler._quote(self.backend, request)
         except ResourceError as exc:
@@ -841,7 +862,8 @@ class _ObservedBackend:
                     ledger._release_unsubmitted(cost.upper_cost)
                 raise
             result = self._submit(call, profile, cost.upper_cost)
-        self.scheduler.feedback.observe(key, raw.seconds, time.perf_counter() - start)
+        if not isinstance(result, PendingJob):
+            self.scheduler.feedback.observe(key, raw.seconds, time.perf_counter() - start)
         return result
 
     def _submit(self, call, profile, charge):

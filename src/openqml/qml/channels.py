@@ -222,7 +222,7 @@ class QuantumChannelPlan:
         shape = np.shape(rho) if not hasattr(rho, "shape") else rho.shape
         if shape[-2:] != (1 << self.memory_qubits,) * 2:
             raise ValidationError("Density shape must match the memory Hilbert space.")
-        self._admit(math.prod(np.broadcast_shapes(controls.shape[:-1], shape[:-2])))
+        self._admit(math.prod(_broadcast_shape((controls.shape[:-1], shape[:-2]))))
         rho = (
             _validate_density(rho, 1 << self.memory_qubits, ops)
             if validate_state

@@ -6,7 +6,13 @@ from typing import NamedTuple
 
 import numpy as np
 
-from ..compute.kernel import _array_backend, compute_operation, get_compute_kernel, memory_budget
+from ..compute.kernel import (
+    _array_backend,
+    _torch_checkpointing,
+    compute_operation,
+    get_compute_kernel,
+    memory_budget,
+)
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.observables import PauliString, z_observables
@@ -485,10 +491,12 @@ class LindbladPlan:
                     t[..., index],
                     active[..., index],
                 )
-                if backend == "torch" and checkpoint:
+                if backend == "torch" and checkpoint and _torch_checkpointing(rho):
                     from torch.utils.checkpoint import checkpoint as rematerialize
 
-                    rho, output = rematerialize(step, *values, use_reentrant=False)
+                    rho, output = rematerialize(
+                        step, *values, use_reentrant=False, preserve_rng_state=False
+                    )
                 else:
                     rho, output = step(*values)
                 outputs.append(output)

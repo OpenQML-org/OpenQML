@@ -20,6 +20,8 @@ _RECOVERY_CONTEXT = ContextVar("openqml_job_recovery", default=None)
 
 @contextmanager
 def recovery_context(policy):
+    if policy is not None and not isinstance(policy, RecoveryPolicy):
+        raise ValidationError("recovery must be RecoveryPolicy.")
     token = _RECOVERY_CONTEXT.set(policy)
     try:
         yield
@@ -56,9 +58,16 @@ class RecoveryPolicy:
             if error is None or id(error) in seen:
                 break
             seen.add(id(error))
-            status = getattr(error, "status_code", None)
-            if status is None:
-                status = getattr(getattr(error, "response", None), "status_code", None)
+            response = getattr(error, "response", None)
+            status = next(
+                (
+                    value
+                    for source in (error, response)
+                    for name in ("status_code", "status", "code")
+                    if isinstance(value := getattr(source, name, None), Integral)
+                ),
+                None,
+            )
             # Qiskit/IBM Runtime wait timeouts inherit JobTimeoutError, not
             # Python's TimeoutError. Read the already loaded optional SDK;
             # terminal JobError/RuntimeJobMaxTimeoutError remain non-transient.
@@ -77,6 +86,13 @@ class RecoveryPolicy:
                 else error.__context__
             )
         return False
+
+
+def _recovery_policy(policy):
+    policy = (_RECOVERY_CONTEXT.get() or RecoveryPolicy()) if policy is None else policy
+    if not isinstance(policy, RecoveryPolicy):
+        raise ValidationError("recovery must be RecoveryPolicy.")
+    return policy
 
 
 class BackendJobError(BackendError):
@@ -117,14 +133,12 @@ class PendingJob:
         self.job, self.decoder, self.backend, self.metadata = job, decoder, backend, metadata
         self._loader = loader
         self.kernel = get_compute_kernel()
-        self.policy = (_RECOVERY_CONTEXT.get() or RecoveryPolicy()) if policy is None else policy
-        if not isinstance(self.policy, RecoveryPolicy):
-            raise ValidationError("recovery must be RecoveryPolicy.")
+        self.policy = _recovery_policy(policy)
         self.job_id = job_id
         if job_id is None and job is not None:
             try:
                 identifier = self._identifier(job)
-                self.job_id = None if identifier is None else str(identifier)
+                self.job_id = (str(identifier) or None) if identifier is not None else None
             except Exception:
                 self.job_id = None
         self._lock, self._complete, self._value = RLock(), False, None

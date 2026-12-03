@@ -201,6 +201,7 @@ class SelfFinancingPlan:
                 (pending >= 0) & (ops.sum(pending) <= 1 + 8 * n * eps)[..., None],
                 "Pending targets exceed financing constraints.",
             )
+            pending = pending / ops.maximum(ops.sum(pending, keepdims=True), 1)
             state = TradingState(positions, cash, pending, ready)
 
         def step(carry, row):

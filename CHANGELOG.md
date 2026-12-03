@@ -1,5 +1,21 @@
 # Changes
 
+## 0.48.0
+
+- Add optional Stim execution for Clifford sampling and Pauli readouts.
+- Convert OpenFermion qubit operators directly to and from sparse observables.
+- Restore logical wire order when importing transpiled Qiskit circuits and
+  keep scoped phases inside OpenQASM loops.
+- Accept precision-dependent statistical fluctuations in estimator results.
+  Validate provider recovery settings before submission and retain charges
+  when a provider returns an unusable job handle.
+- Keep quantum calculations in working precision when hybrid models use
+  bfloat16 or float16. Improve residual checks for low-rank allocations.
+- Preserve cash financing when resuming a trading stream and isolate
+  prediction options from fold evaluation.
+- Restore saved model weight dtypes and reject non-finite checkpoint tensors.
+- Keep validation and Pauli readout constants on device during CUDA capture.
+
 ## 0.47.0
 
 - Add the optional NVIDIA cuStateVec backend for batched CUDA statevectors,

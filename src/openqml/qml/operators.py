@@ -715,17 +715,21 @@ class OperatorContext:
         controls = math.pi * self.xp.tanh(self.project(f"encode{suffix}", value))
         weights = self.parameters[f"{self.group}_quantum{suffix}"]
         if self.evaluator is not None:
-            return self.evaluator(weights, controls)
-        spec = self.architecture.cells[self.index].to_spec()
-        bindings = {name: controls[..., i] for i, name in enumerate(spec.input_parameters)}
-        bindings.update({name: weights[i] for i, name in enumerate(spec.weight_parameters)})
-        return expectations(
-            spec.circuit,
-            spec.observables,
-            bindings,
-            backend=self.backend,
-            max_memory_mb=self.architecture.max_memory_mb,
-        )
+            output = self.evaluator(weights, controls)
+        else:
+            spec = self.architecture.cells[self.index].to_spec()
+            bindings = {name: controls[..., i] for i, name in enumerate(spec.input_parameters)}
+            bindings.update({name: weights[i] for i, name in enumerate(spec.weight_parameters)})
+            output = expectations(
+                spec.circuit,
+                spec.observables,
+                bindings,
+                backend=self.backend,
+                max_memory_mb=self.architecture.max_memory_mb,
+            )
+        if self.backend == "torch":
+            return output.to(controls.dtype)
+        return output.astype(controls.dtype) if self.backend == "jax" else output
 
     def check_workspace(self, elements):
         get_compute_kernel().admit(

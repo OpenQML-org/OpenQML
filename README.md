@@ -17,6 +17,10 @@ Install `openqml[torch]`, `openqml[jax]`, or `openqml[flax]` for training. Add
 `openqml[qiskit]`, `openqml[cirq]`, or `openqml[pennylane]` to work with objects
 from those SDKs. On Linux x86-64, `openqml[gpu]` adds CUDA execution with Triton.
 
+Install `openqml[stim]` for Clifford sampling and Pauli expectations using
+`backend="stim"`. With `openqml[openfermion]`, use `from_openfermion()` and
+`to_openfermion()` to exchange qubit operators.
+
 ## Run on CUDA
 
 Install a [CUDA-enabled PyTorch build](https://pytorch.org/get-started/locally/)

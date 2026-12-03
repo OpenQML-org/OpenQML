@@ -3,6 +3,7 @@
 import math
 import re
 from collections.abc import Mapping, Sequence
+from numbers import Integral
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,6 +12,36 @@ from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir.core import CHANNEL_GATES, Circuit, Operation
 from ...ir.parameters import Expression
 from ._common import bound_for_export, dependency, sympy_expression, to_sympy
+
+
+def _expanded_operations(cirq, native, max_depth, max_operations):
+    stack = [(iter(native.all_operations()), max_depth)]
+    charged = 0
+    while stack:
+        pending, depth = stack[-1]
+        operation = next(pending, None)
+        if operation is None:
+            stack.pop()
+            continue
+        charged += 1
+        if charged > max_operations:
+            raise conversion_error("EXPANSION_LIMIT", "Cirq import exceeds max_operations.")
+        if isinstance(operation, cirq.CircuitOperation) and operation.repeat_until is None:
+            if not depth:
+                raise conversion_error("EXPANSION_LIMIT", "Cirq import exceeds max_depth.")
+            repeats = operation.repetitions
+            size = sum(1 for _ in operation.circuit.all_operations())
+            if not isinstance(repeats, Integral):
+                raise conversion_error(
+                    "CONTROL_FLOW_UNSUPPORTED", "Resolve Cirq repetitions first."
+                )
+            if abs(repeats) * size > max_operations - charged:
+                raise conversion_error("EXPANSION_LIMIT", "Cirq repetitions exceed max_operations.")
+            if size and repeats:
+                mapped = operation.mapped_circuit()
+                stack.append((iter(mapped.all_operations()), depth - 1))
+        else:
+            yield operation
 
 
 def from_cirq(
@@ -140,7 +171,9 @@ def from_cirq(
         num_clbits = max(num_clbits, max(targets) + 1)
         return key, targets
 
-    for index, operation in enumerate(native.all_operations()):
+    for index, operation in enumerate(
+        _expanded_operations(cirq, native, max_depth, max_operations)
+    ):
         location = f"operations[{index}]"
         work += 1
         if work > max_operations:
@@ -174,7 +207,7 @@ def from_cirq(
                 plain = operation.replace(repeat_until=None).mapped_circuit()
                 incoming_keys = dict(keys)
                 measured = {}
-                for item in plain.all_operations():
+                for item in _expanded_operations(cirq, plain, max_depth - 1, max_operations - work):
                     if isinstance(item, cirq.CircuitOperation):
                         raise conversion_error(
                             "CONTROL_FLOW_UNSUPPORTED",
@@ -541,7 +574,7 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
                 gate = fixed[op.name].on(*targets)
             else:
                 expr = op.params[0]
-                angle = to_sympy(expr) if expr.parameters else expr.constant
+                angle = to_sympy(expr, real_symbols=False) if expr.parameters else expr.constant
                 if op.name in {"rx", "ry", "rz"}:
                     gate = getattr(cirq, op.name)(angle).on(*targets)
                 elif op.name == "p":
@@ -557,7 +590,7 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
         phase = block.global_phase
         if phase.parameters:
             sympy = dependency("sympy", "cirq")
-            coefficient = sympy.exp(sympy.I * to_sympy(phase))
+            coefficient = sympy.exp(sympy.I * to_sympy(phase, real_symbols=False))
         else:
             coefficient = np.exp(1j * phase.constant)
         if phase.parameters or phase.constant:

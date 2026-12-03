@@ -49,7 +49,7 @@ class LindbladLayer(nn.Module):
             projected = self.encoder(controls.to(self.encoder.weight.dtype))
             size = len(self.plan.hamiltonians)
             rates = torch.nn.functional.softplus(projected[..., size:]) + self.rate_floor
-            return self.plan.evolve(
+            result = self.plan.evolve(
                 projected[..., :size],
                 rates,
                 durations,
@@ -59,6 +59,7 @@ class LindbladLayer(nn.Module):
                 checkpoint=self.checkpoint,
                 tolerance=tolerance,
             )
+            return result._replace(outputs=result.outputs.to(self.encoder.weight.dtype))
 
     def get_extra_state(self):
         return self.plan.to_dict(), self.rate_floor, self.encoder.in_features

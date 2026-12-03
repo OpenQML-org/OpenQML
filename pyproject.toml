@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqml"
-version = "0.47.0"
+version = "0.48.0"
 description = "Quantum-classical hybrid AI, quantitative research and cross-framework quantum programming"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -42,6 +42,8 @@ torch = [
 jax = ["jax>=0.4.30", "optax>=0.2"]
 qiskit = ["qiskit[qasm3-import]>=1.2", "sympy>=1.12"]
 aer = ["qiskit[qasm3-import]>=1.2", "qiskit-aer>=0.15", "sympy>=1.12"]
+stim = ["stim>=1.15"]
+openfermion = ["openfermion>=1.7"]
 gpu = [
   "torch>=2.4.1; platform_system != 'Darwin' or platform_machine != 'x86_64'",
   "torch>=2.2; platform_system == 'Darwin' and platform_machine == 'x86_64'",

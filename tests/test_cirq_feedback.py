@@ -36,6 +36,24 @@ def feedback_program():
     )
 
 
+def test_nested_circuit_operation_maps_wires_and_symbolic_repetitions():
+    cirq = pytest.importorskip("cirq")
+    sympy = pytest.importorskip("sympy")
+    source, target = cirq.LineQubit.range(2)
+    theta = sympy.Symbol("theta")
+    body = cirq.FrozenCircuit(cirq.ry(theta)(source))
+    operation = cirq.CircuitOperation(body, repetitions=2, qubit_map={source: target})
+    native = cirq.Circuit(cirq.CircuitOperation(cirq.FrozenCircuit(operation)))
+    ir = convert(native, target="ir").value
+    bound = cirq.resolve_parameters(convert(ir, target="cirq").value, {"theta": 0.3})
+    expected = np.array([np.cos(0.3), np.sin(0.3)])
+    actual = cirq.Simulator(dtype=np.complex128).simulate(bound).final_state_vector
+    if not arrays_close(actual, expected, atol=1e-13):
+        pytest.fail("Cirq conversion changed the repeated rotation.")
+    with pytest.raises(ConversionError):
+        convert(native, target="ir", source_options={"max_operations": 2})
+
+
 @pytest.mark.parametrize("index", [-1, 0])
 def test_key_condition_indices_preserve_single_record(index):
     cirq = pytest.importorskip("cirq")

@@ -159,7 +159,7 @@ class HybridTrainer:
                 )
             diagnostics = self.gradient_diagnostics()
             with torch.no_grad():
-                norm = global_norm(gradients, torch, "torch")
+                norm = global_norm(gradients, torch, "torch", wide_cpu=True)
                 if self.max_grad_norm is not None:
                     factor = torch.clamp(self.max_grad_norm / torch.where(norm > 0, norm, 1), max=1)
                     groups = {}

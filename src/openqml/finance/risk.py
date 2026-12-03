@@ -44,11 +44,8 @@ def factor_risk(
     )
     diagonal = ops.xp.zeros_like(mean) + floor
     if shrinkage:
-        scale = ops.stop(ops.max(ops.xp.abs(centered), axis=-2))
-        safe = ops.xp.where(scale > 0, scale, 1)
-        scaled = centered / safe[..., None, :]
-        variance = shrinkage * ops.sum(p[..., :, None] * scaled * scaled, axis=-2)
-        diagonal = (variance * scale) * scale + floor
+        weighted = p[..., :, None] * centered
+        diagonal = ops.sum(weighted * (shrinkage * centered), axis=-2) + floor
     diagonal = ops.check(
         diagonal,
         ops.xp.isfinite(diagonal),

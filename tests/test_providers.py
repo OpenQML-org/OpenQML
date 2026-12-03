@@ -89,10 +89,15 @@ def test_mitigated_estimator_contract_only_relaxes_spectral_bounds(value):
     circuit, observables = Circuit(1), (PauliString("Z"),)
     with pytest.raises(BackendError):
         expectations_batch(circuit, observables, backend=QiskitEstimatorBackend(Estimator()))
-    with pytest.raises(BackendError):
-        expectations_batch(
-            circuit, observables, backend=QiskitEstimatorBackend(Estimator()).with_shots(100)
-        )
+    statistical = QiskitEstimatorBackend(Estimator()).with_shots(100)
+    if value == 1.02:
+        if not arrays_close(
+            expectations_batch(circuit, observables, backend=statistical), [[value]]
+        ):
+            pytest.fail("Statistical estimators can fluctuate past the spectral boundary.")
+    else:
+        with pytest.raises(BackendError):
+            expectations_batch(circuit, observables, backend=statistical)
     backend = QiskitEstimatorBackend(Estimator(), mitigated=True)
     if value == 1.02:
         if not arrays_close(expectations_batch(circuit, observables, backend=backend), [[value]]):
@@ -139,6 +144,39 @@ def test_mitigated_receipt_recovery_preserves_estimate_contract_without_resubmis
         pytest.fail("Numerical results differ.")
     if len(submissions) != 1:
         pytest.fail("Unexpected result.")
+
+
+def test_statevector_estimator_default_precision_preserves_noisy_values():
+    pytest.importorskip("qiskit")
+    from qiskit.primitives import StatevectorEstimator
+
+    estimator = QiskitEstimatorBackend(StatevectorEstimator(default_precision=0.1, seed=0))
+    result = expectations_batch(Circuit(1), PauliString("Z"), backend=estimator)
+    if not 1 < result[0, 0] < 1.8:
+        pytest.fail("The provider's statistical estimate must reach the caller.")
+
+
+def test_unusable_submitted_job_is_not_reported_as_unsubmitted():
+    from openqml import BackendJobError, RecoveryPolicy, ValidationError
+    from openqml.interop.providers import _submit_job
+    from openqml.runtime.recovery import recovery_context
+
+    submissions = []
+
+    def submit():
+        submissions.append(1)
+
+    def run():
+        return _submit_job(submit, None, {}, "test-provider", None)
+
+    with pytest.raises(ValidationError), recovery_context(object()):
+        run()
+    if submissions:
+        pytest.fail("Invalid recovery options must fail before provider submission.")
+    with recovery_context(RecoveryPolicy()), pytest.raises(BackendJobError) as error:
+        run()
+    if error.value.submitted is not True or len(submissions) != 1:
+        pytest.fail("An unusable provider response does not establish that the job was free.")
 
 
 def test_statistical_shot_quotes_and_transient_job_lookup_preserve_receipts():

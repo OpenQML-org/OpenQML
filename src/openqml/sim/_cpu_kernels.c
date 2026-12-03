@@ -159,11 +159,18 @@ static PyObject *apply(PyObject *self, PyObject *args)
     if (!is_complex128(&state) || !is_complex128(&matrix) || !is_complex128(&output) ||
         state.ndim < 1 || state.len <= 0 || matrix.ndim < 2 ||
         matrix.shape[matrix.ndim - 2] != dimension || matrix.shape[matrix.ndim - 1] != dimension ||
-        output.len != state.len || overlap(&state, &output) || overlap(&matrix, &output)) {
+        output.ndim != state.ndim || output.len != state.len ||
+        overlap(&state, &output) || overlap(&matrix, &output)) {
         PyErr_SetString(PyExc_ValueError, "Expected separate contiguous complex128 gate buffers.");
         goto cleanup;
     }
     Py_ssize_t width = state.shape[state.ndim - 1];
+    for (int axis = 0; axis < state.ndim; axis++) {
+        if (state.shape[axis] != output.shape[axis]) {
+            PyErr_SetString(PyExc_ValueError, "Output shape must match the state buffer.");
+            goto cleanup;
+        }
+    }
     if (!power_of_two(width) || width > state.len / (Py_ssize_t)sizeof(Complex) ||
         state.len % (width * (Py_ssize_t)sizeof(Complex)) != 0 ||
         !power_of_two(first) || first >= width ||

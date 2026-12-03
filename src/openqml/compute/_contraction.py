@@ -7,6 +7,7 @@ work. No numerical tensor rank, singular-value cutoff or postselection is used.
 
 import heapq
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from ..autodiff._common import _observables
@@ -15,7 +16,14 @@ from ..ir.compiler import _check_circuit_limits
 from ..ir.core import integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..sim.pauli import _prepare_bindings
-from .kernel import compute_context, compute_operation, memory_budget
+from .kernel import (
+    _torch_checkpointing,
+    _torch_compiling,
+    compute_context,
+    compute_operation,
+    get_compute_kernel,
+    memory_budget,
+)
 
 
 def _step(left, right):
@@ -379,20 +387,26 @@ class TensorNetworkPlan:
         )
         if self.rematerialize and bindings and backend in {"torch", "jax"}:
             keys, values = tuple(bindings), tuple(bindings.values())
+            kernel = get_compute_kernel()
 
             def forward(*arguments):
-                return self._evaluate(
-                    dict(zip(keys, arguments, strict=True)),
-                    backend=backend,
-                    like=like,
-                    batch_shape=batch_shape,
-                    _statistics=statistics,
-                )
+                with nullcontext() if _torch_compiling() else compute_context(kernel=kernel):
+                    return self._evaluate(
+                        dict(zip(keys, arguments, strict=True)),
+                        backend=backend,
+                        like=like,
+                        batch_shape=batch_shape,
+                        _statistics=statistics,
+                    )
 
             if backend == "torch":
                 from torch.utils.checkpoint import checkpoint
 
-                result = checkpoint(forward, *values, use_reentrant=False, preserve_rng_state=False)
+                result = (
+                    checkpoint(forward, *values, use_reentrant=False, preserve_rng_state=False)
+                    if _torch_checkpointing(values[0])
+                    else forward(*values)
+                )
             else:
                 import jax
 

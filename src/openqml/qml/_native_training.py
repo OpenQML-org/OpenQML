@@ -80,7 +80,7 @@ def _solve_metric(
         )
     else:
         condition = None
-    scale = stop(global_norm(gradient.values(), ops.xp, ops.backend), ops.backend)
+    scale = stop(global_norm(gradient.values(), ops.xp, ops.backend, wide_cpu=True), ops.backend)
     scale = ops.xp.where((scale > 0) & ops.xp.isfinite(scale), scale, 1)
     gradient = {key: value / scale for key, value in gradient.items()}
 

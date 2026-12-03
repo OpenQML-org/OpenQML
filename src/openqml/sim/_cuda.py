@@ -321,7 +321,11 @@ class CUDABackend:
                 from .density import _resource_check as density_check
                 from .planning import plan_density
 
-                branches = plan_density(circuit, max_branches=options.max_branches).peak_branches
+                branches = plan_density(
+                    circuit,
+                    max_branches=options.max_branches,
+                    retain_classical=task == "sampling" and circuit.has_classical_outputs,
+                ).peak_branches
                 density_check(circuit, options.max_qubits, options.max_memory_mb, branches=branches)
             else:
                 _resource_check(

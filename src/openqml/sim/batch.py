@@ -7,7 +7,13 @@ import numpy as np
 from ..compute.kernel import compute_operation, get_compute_kernel, memory_budget
 from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_mapping
 from ..ir.core import Circuit
-from ..ir.observables import PauliString, SparseHamiltonian, SparsePauliString, _pauli_terms
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _pauli_terms,
+)
 from ..ir.parameters import Parameter
 from ..runtime.backends import ExecutionOptions, get_backend
 
@@ -87,7 +93,9 @@ def _vectorized_states(circuits, options, *, backend="numpy", like=None):
 
 
 def _observables(observables, circuits, *, max_items=None, allow_sparse=False):
-    if isinstance(observables, str):
+    if isinstance(
+        observables, (str, PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+    ):
         observables = (observables,)
     observables = tuple(
         PauliString(item) if isinstance(item, str) else item
@@ -279,10 +287,19 @@ def expectations_batch(
             if output is not None:
                 return output
     values = _bound(circuits, bindings)
-    observables = _observables(observables, values, allow_sparse=True)
+    sources = (circuits,) if not values and isinstance(circuits, Circuit) else values
+    observables = _observables(observables, sources, allow_sparse=True)
     tensor = isinstance(backend, str) and backend in {"torch", "jax"}
     device = None if tensor else get_backend(backend)
     if not values:
+        if not tensor:
+            _limits(sources, device, options.max_qubits)
+        elif (
+            sources
+            and options.max_qubits is not None
+            and sources[0].num_qubits > options.max_qubits
+        ):
+            raise ResourceError("Circuit exceeds the requested qubit limit.")
         return np.empty((0, len(observables)))
     if not tensor:
         from ..runtime.scheduler import resolve_backend
@@ -407,9 +424,8 @@ def execute_batch(
     _limits(values, device, max_qubits)
     from ..runtime.backends import check_effects
 
-    if shots is None or not isinstance(device, StabilizerBackend):
-        for c in values:
-            check_effects(c, device)
+    for c in values:
+        check_effects(c, device)
     if (
         shots is not None
         and device.capabilities.native_sampling

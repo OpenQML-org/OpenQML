@@ -1,6 +1,7 @@
 """Qiskit QuantumCircuit <-> IR, preserving wire indices, angles and global phase."""
 
 import math
+from dataclasses import replace
 from numbers import Real
 
 from ...errors import ConversionError, ValidationError, conversion_error
@@ -32,6 +33,67 @@ def _angle(value, location):
     return parse_angle(str(value.subs(renamed)), symbols, location).substitute(symbols)
 
 
+def _logical_layout(circuit, layout, max_operations, max_depth):
+    from ...ir.compiler import _check_circuit_limits
+
+    try:
+        initial = tuple(layout.initial_index_layout(filter_ancillas=True))
+        final = tuple(layout.final_index_layout(filter_ancillas=True))
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise conversion_error("QISKIT_LAYOUT", "Cannot read the transpiled qubit layout.") from exc
+    width = len(initial)
+    if (
+        not width
+        or len(final) != width
+        or len(set(initial)) != width
+        or set(initial) != set(final)
+        or any(wire < 0 or wire >= circuit.num_qubits for wire in initial)
+    ):
+        raise conversion_error(
+            "QISKIT_LAYOUT",
+            "Logical input and output must use the same physical wires. "
+            "Use source_options={'layout': 'physical'} to retain the routed register.",
+        )
+    wires = {physical: logical for logical, physical in enumerate(initial)}
+    _check_circuit_limits(circuit, max_operations=max_operations, max_depth=max_depth)
+    if any(wire not in wires for op in circuit._unique_operations() for wire in op.qubits):
+        raise conversion_error(
+            "QISKIT_LAYOUT_ANCILLA",
+            "The transpiled circuit uses auxiliary wires. "
+            "Use source_options={'layout': 'physical'} to retain them.",
+        )
+    mapped = {}
+
+    def remap(body):
+        key = id(body)
+        if key not in mapped:
+            operations = tuple(
+                replace(
+                    op,
+                    qubits=tuple(wires[q] for q in op.qubits),
+                    blocks=tuple(remap(block) for block in op.blocks),
+                )
+                for op in body.operations
+            )
+            mapped[key] = Circuit(width, operations, body.num_clbits, body.global_phase)
+        return mapped[key]
+
+    result = remap(circuit)
+    positions = [wires[q] for q in final]
+    occupants = [0] * width
+    for logical, position in enumerate(positions):
+        occupants[position] = logical
+    for logical in range(width):
+        position = positions[logical]
+        if position != logical:
+            displaced = occupants[logical]
+            result = result.swap(logical, position)
+            occupants[position] = displaced
+            positions[displaced] = position
+    _check_circuit_limits(result, max_operations=max_operations, max_depth=max_depth)
+    return result
+
+
 def from_qiskit(
     native,
     *,
@@ -40,6 +102,7 @@ def from_qiskit(
     max_depth=64,
     max_matrix_qubits=10,
     classical_inputs=None,
+    layout="logical",
     _loop_budget=None,
     _context=None,
 ) -> Circuit:
@@ -128,6 +191,19 @@ def from_qiskit(
     } | {Barrier, Measure, Reset}
     if not isinstance(native, qiskit.QuantumCircuit):
         raise conversion_error("SOURCE_TYPE", "Expected a Qiskit QuantumCircuit.")
+    if layout not in ("logical", "physical"):
+        raise conversion_error("QISKIT_LAYOUT", "layout must be logical or physical.")
+    if not nested and layout == "logical" and native.layout is not None:
+        physical = from_qiskit(
+            native,
+            expand=expand,
+            max_operations=max_operations,
+            max_depth=max_depth,
+            max_matrix_qubits=max_matrix_qubits,
+            classical_inputs=classical_inputs,
+            layout="physical",
+        )
+        return _logical_layout(physical, native.layout, max_operations, max_depth)
     if not native.num_qubits and not nested:
         raise conversion_error("NO_QUBITS", "A top-level IR circuit needs at least one qubit.")
     from ._qiskit_flow import has_jumps, lower_jumps

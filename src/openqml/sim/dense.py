@@ -15,7 +15,9 @@ from ..compute.kernel import (
     KernelOps,
     _array_backend,
     _broadcast_shape,
+    _torch_checkpointing,
     _torch_compiling,
+    _torch_stream_capturing,
     _torch_transforming,
     compute_operation,
     get_compute_kernel,
@@ -652,7 +654,7 @@ def _evolve_unitary(
                 and torch.autograd.forward_ad.unpack_dual(v).tangent is not None
                 for v in (state, *values)
             )
-            if torch.is_grad_enabled() and not dual:
+            if not dual and _torch_checkpointing(state):
                 state = checkpoint(
                     evolve, state, *values, use_reentrant=False, preserve_rng_state=False
                 )
@@ -751,14 +753,17 @@ def statevector(
                 context = None
                 target = "numpy"
                 engine = None
+                execution = options
                 if route.device == "GPU":
                     import torch
 
-                    from ._cuda import _cuda_native_context
+                    from ._cuda import CUDABackend, _cuda_native_context
                     from ._cuquantum import CuQuantumBackend
 
                     target, context = "torch", _cuda_native_context(route._backend)
                     actual = getattr(route._backend, "backend", route._backend)
+                    if isinstance(actual, CUDABackend):
+                        execution = actual._options(options)
                     if isinstance(actual, CuQuantumBackend):
                         engine = actual
 
@@ -770,7 +775,7 @@ def statevector(
                                 bindings,
                                 batch_shape,
                                 context,
-                                engine._options(options),
+                                execution,
                                 fusion=fusion,
                             )
                         return statevector(
@@ -779,7 +784,7 @@ def statevector(
                             backend=target,
                             like=context,
                             max_qubits=max_qubits,
-                            max_memory_mb=max_memory_mb,
+                            max_memory_mb=execution.max_memory_mb,
                             batch_shape=batch_shape,
                             fusion=fusion,
                         )
@@ -903,6 +908,8 @@ def _torch_pauli_plan(paulis, device, dtype):
     import torch
     from torch.utils import _python_dispatch
 
+    if _torch_stream_capturing(torch, device):
+        return _native_pauli_plan(paulis, torch, dtype, device)
     # Function transforms can wrap even constant factories. Never let those
     # wrappers escape into a global device cache (including cold-cache Hessians).
     active = getattr(_python_dispatch, "is_in_torch_dispatch_mode", None)
@@ -935,12 +942,12 @@ def _numpy_pauli_expectation(state, paulis):
     return result
 
 
-def _native_pauli_plan(paulis, ops):
-    kwargs = {"device": ops.device} if ops.backend == "torch" else {}
-    index = ops.xp.arange(1 << len(paulis), **kwargs)
+def _native_pauli_plan(paulis, xp, dtype, device=None):
+    kwargs = {"device": device} if device is not None else {}
+    index = xp.arange(1 << len(paulis), **kwargs)
     flip = sum(1 << (len(paulis) - q - 1) for q, p in enumerate(paulis) if p in "XY")
     index = index ^ flip
-    phase = ops.xp.ones(1 << len(paulis), dtype=ops.dtype, **kwargs) * (1j ** paulis.count("Y"))
+    phase = xp.ones(1 << len(paulis), dtype=dtype, **kwargs) * (1j ** paulis.count("Y"))
     for q, p in enumerate(paulis):
         if p in "YZ":
             phase = phase * (1 - 2 * ((index >> (len(paulis) - q - 1)) & 1))
@@ -959,7 +966,7 @@ def _pauli_expectation(state, paulis, num_qubits, ops):
             if supports_device_kernel(state, None, ops.xp):
                 return device_pauli_expectations(state, paulis)
     if ops.backend != "numpy" and (capture or num_qubits > 12):
-        index, phase = _native_pauli_plan(paulis, ops)
+        index, phase = _native_pauli_plan(paulis, ops.xp, ops.dtype, ops.device)
     elif ops.backend == "torch":
         index, phase = _torch_pauli_plan(paulis, ops.device, ops.dtype)
     else:

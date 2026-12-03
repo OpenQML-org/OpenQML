@@ -48,7 +48,14 @@ def _solve(diagonal, factors, mass, rhs, iterations, tolerance, ops, *, return_i
     eps = machine_epsilon(rhs, ops)
     residual = ops.norm(rhs - matmat(diagonal, factors, mass, result, ops), axis=-2)
     reference = ops.norm(rhs, axis=-2)
-    valid = ops.xp.isfinite(residual) & (residual <= max(tolerance, 8 * eps) * reference)
+    limit = max(tolerance, 8 * eps) * reference
+    if rank:
+        magnitudes = ops.xp.abs(factors)
+        weighted_rows = ops.xp.abs(mass) * ops.sum(magnitudes)
+        row_sums = ops.xp.abs(diagonal) + ops.sum(magnitudes * weighted_rows[..., :, None], axis=-2)
+        operator_bound = ops.max(row_sums)
+        limit = limit + (4 * eps) * operator_bound[..., None] * ops.norm(result, axis=-2)
+    valid = ops.xp.isfinite(residual) & ops.xp.isfinite(limit) & (residual <= limit)
     if return_info:
         return ops.xp.where(valid[..., None, :], result, float("nan")), valid
     return ops.check(

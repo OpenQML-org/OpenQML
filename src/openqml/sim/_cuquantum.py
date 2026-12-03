@@ -90,6 +90,9 @@ class CuQuantumBackend(CUDABackend):
     def expectations_batch(self, circuits, observables, *, options):
         import torch
 
+        from .batch import _observables
+
+        observables = _observables(observables, circuits, allow_sparse=True)
         options = self._options(options)
         output_bytes = len(circuits) * len(observables) * 8
         if output_bytes > memory_budget(options.max_memory_mb) * 2**20:

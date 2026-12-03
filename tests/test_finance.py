@@ -104,6 +104,13 @@ def test_weighted_covariance_fractional_cvar_and_zero_mass_reference():
         pytest.fail("Unexpected result.")
 
 
+def test_zero_mass_outlier_does_not_erase_shrunk_variance():
+    atoms = np.array([[-0.125], [0.125], [1e200]])
+    risk = f.factor_risk(atoms, [0.5, 0.5, 0], shrinkage=0.5, variance_floor=0)
+    if risk.diagonal[0] != 0.5 * 0.125**2:
+        pytest.fail("An inactive scenario changed the estimated variance.")
+
+
 @pytest.mark.parametrize("n", [1, 2, 7, 20])
 def test_sorted_cost_prox_matches_independent_convex_solver(n):
     scipy = pytest.importorskip("scipy.optimize")
