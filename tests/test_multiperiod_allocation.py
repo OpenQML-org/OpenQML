@@ -62,6 +62,30 @@ def test_coupled_horizon_matches_independent_dense_kkt_and_uses_future_predictio
         pytest.fail("Unexpected result.")
 
 
+def test_torch_allocation_preserves_precision_under_autocast_and_vmap():
+    torch = pytest.importorskip("torch")
+    mean = torch.tensor([[0.02, 0.04, 0.03], [0.05, 0.03, 0.01], [0.04, 0.02, 0.06]])
+    risk = FactorRisk(*(torch.tensor(value, dtype=torch.float32) for value in _risk()))
+    period_risk = FactorRisk(*(value[0] for value in risk))
+    seed = torch.full((3,), 1 / 3)
+    single, horizon = AllocationPlan(), MultiPeriodPlan()
+
+    def allocate(value):
+        return single.solve(value, period_risk, warm_start=seed).weights
+
+    def allocate_path(value):
+        return horizon.solve(value, risk, warm_start=seed).weights
+
+    path = torch.stack((mean, mean + 0.01))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        weights = torch.func.vmap(allocate)(mean)
+        paths = torch.func.vmap(allocate_path)(path)
+    if not tensors_close(weights, torch.stack(tuple(map(allocate, mean))), rtol=0, atol=2e-5):
+        pytest.fail("Single-period allocation changed under autocast and vmap.")
+    if not tensors_close(paths, torch.stack(tuple(map(allocate_path, path))), rtol=0, atol=2e-5):
+        pytest.fail("Horizon allocation changed under autocast and vmap.")
+
+
 def test_jacobi_solves_a_scaled_diagonal_in_the_budget_tangent_space():
     from openqml.finance._array import Ops
     from openqml.finance._temporal import product, solve

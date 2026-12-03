@@ -71,6 +71,20 @@ The manual GPU workflow requires real devices, checks float32/float64 readouts,
 sampling, resident gradients and financial factor solves, and optionally exercises
 two-GPU NCCL execution. The hardware run requires real devices.
 
+### NVIDIA cuStateVec
+
+Use `backend="cuquantum"` or pass a `CuQuantumBackend` instance to select the
+[NVIDIA cuStateVec SDK](https://docs.nvidia.com/cuda/cuquantum/latest/custatevec/index.html).
+Install the extra matching the CUDA major version in your CUDA-enabled PyTorch
+build. The extras are `openqml[cuquantum]` for CUDA 12 and
+`openqml[cuquantum-cu13]` for CUDA 13 on Linux x86-64 or ARM64.
+
+Statevector batches with the same gate structure share an in-place SDK call
+per local gate or fused matrix. Matrices and state buffers stay on the active
+PyTorch CUDA stream until the requested result is returned. Density circuits
+use OpenQML's native tensor path. For differentiable execution on CUDA, use
+`backend="torch"` with CUDA tensors.
+
 ## Compiled CUDA readouts
 
 `CUDABackend(compile_mode="reduce-overhead", device="cuda:0")` compiles admitted
@@ -267,7 +281,9 @@ and [BitArray location semantics](https://quantum.cloud.ibm.com/docs/en/api/qisk
 The joint scheduling design draws on [Qonductor](https://arxiv.org/abs/2408.04312)
 and [Qurator](https://arxiv.org/abs/2604.05505). OpenQML enumerates its finite
 candidate Pareto set directly and uses augmented Chebyshev preferences with
-configured cost, latency, noise and queue profiles.
+configured cost, latency, noise and queue profiles. Scores use policy limits
+as scales when provided and otherwise use one second, one currency unit and
+unit RMSE. A losing quote does not change other candidates' scales.
 
 ## Physical noise and error mitigation
 

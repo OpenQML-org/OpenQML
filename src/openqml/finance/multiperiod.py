@@ -3,11 +3,11 @@
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from ..compute.kernel import _torch_compiling, compute_operation
+from ..compute.kernel import _torch_capturing, _torch_compiling, compute_operation
 from ..errors import ConvergenceError, ValidationError, _require_instance
 from ..ir.core import integer
 from ..ir.parameters import real
-from ._array import Ops, admission, machine_epsilon, rows
+from ._array import Ops, admission, financial_precision, machine_epsilon, rows
 from ._temporal import hessian, project, solve
 from .projection import _prox
 from .risk import FactorRisk, prepare_risk
@@ -92,6 +92,7 @@ class MultiPeriodPlan:
         )
 
     @compute_operation
+    @financial_precision
     def solve(self, mean, risk, *, previous=None, caps=1, budget=1, turnover=None, warm_start=None):
         _require_instance(risk, FactorRisk, "risk")
         ops = Ops(mean, *risk, previous, caps, budget, turnover, warm_start)
@@ -146,7 +147,12 @@ class MultiPeriodPlan:
         constants = tuple(
             ops.stop(v) for v in (diagonal, factors, mass, turnover, linear, caps, budget)
         )
-        seed = None if warm_start is None else ops.stop(ops.broadcast(ops.real(warm_start), shape))
+        capturing = ops.name == "torch" and _torch_capturing(linear)
+        seed = (
+            None
+            if warm_start is None or capturing
+            else ops.stop(ops.broadcast(ops.real(warm_start), shape))
+        )
         approximate = self._identify(*constants, ops, seed)
         threshold = xp.minimum(16 * eps * xp.minimum(caps, budget[..., None]), caps * 0.25)
         upper = (approximate > threshold) & (caps - approximate <= threshold)
@@ -240,10 +246,11 @@ class MultiPeriodPlan:
             return ops.stop(
                 xp.while_loop(condition, step, (counter, initial, initial.clone(), delta))[1]
             )
+        capturing = ops.name == "torch" and _torch_capturing(linear)
         state = initial, initial
         for _ in range(self.max_iterations):
             updated = advance(state)
-            if not (ops.name == "torch" and _torch_compiling()):
+            if not capturing:
                 if bool(
                     xp.all(
                         ops.max(xp.abs(updated[0] - state[0]), axis=(-2, -1))

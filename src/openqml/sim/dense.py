@@ -16,6 +16,7 @@ from ..compute.kernel import (
     _array_backend,
     _broadcast_shape,
     _torch_compiling,
+    _torch_transforming,
     compute_operation,
     get_compute_kernel,
     memory_budget,
@@ -100,17 +101,26 @@ class _TensorOps(KernelOps):
 
                 self.xp = torch
                 if like is None:
+                    dtype = None
                     for value in binding_values:
                         if isinstance(value, torch.Tensor):
-                            like = value
-                            break
-                    self.real_dtype = (
-                        like.dtype
-                        if like is not None and like.dtype.is_floating_point
-                        else torch.get_default_dtype()
-                    )
+                            if like is None:
+                                like = value
+                            elif value.device != like.device:
+                                raise ValidationError(
+                                    "PyTorch circuit bindings must share a device."
+                                )
+                            if value.dtype.is_floating_point:
+                                dtype = (
+                                    value.dtype
+                                    if dtype is None
+                                    else torch.promote_types(dtype, value.dtype)
+                                )
+                    self.real_dtype = torch.get_default_dtype() if dtype is None else dtype
                 else:
                     self.real_dtype = like.dtype
+                if self.real_dtype in {torch.float16, torch.bfloat16}:
+                    self.real_dtype = torch.float32
                 if self.real_dtype not in {torch.float32, torch.float64}:
                     raise ValidationError("PyTorch simulation requires float32 or float64 angles.")
                 self.dtype = (
@@ -263,7 +273,7 @@ def _apply_numpy(state, matrix, qubits, num_qubits):
         and len(qubits) in (1, 2)
         and state.shape[-1] >= 1024
         and state.size
-        and matrix.ndim == 2
+        and (matrix.ndim == 2 or matrix.shape[:-2] == state.shape[:-1])
         and state.dtype == matrix.dtype == np.dtype("complex128")
         and state.flags.c_contiguous
         and matrix.flags.c_contiguous
@@ -271,7 +281,9 @@ def _apply_numpy(state, matrix, qubits, num_qubits):
         get_compute_kernel()._workspace((state, matrix), state.shape)
         result = np.empty_like(state)
         masks = tuple(1 << (num_qubits - 1 - wire) for wire in qubits)
-        _cpu_kernels.apply(state, matrix, result, masks[0], masks[1] if len(masks) == 2 else 0)
+        _cpu_kernels.apply(
+            state, matrix, result, masks[0], masks[1] if len(masks) == 2 else 0, True
+        )
         return result
     if len(qubits) in (1, 2):
         batch_shape = state.shape[:-1]
@@ -421,13 +433,14 @@ def _is_native_bit_flip(state, operation, ops):
     )
 
 
-def _apply_operation(state, operation, bindings, width, ops):
+def _apply_operation(state, operation, bindings, width, ops, apply_matrix=None):
     if _is_native_bit_flip(state, operation, ops):
         return _native_bit_flip(state, operation, width, ops)
     matrix = _gate_matrix(
         operation.name, [p.evaluate(bindings) for p in operation.params], ops, operation.matrix
     )
-    return _apply_matrix(state, matrix, operation.qubits, width, ops)
+    apply_matrix = _apply_matrix if apply_matrix is None else apply_matrix
+    return apply_matrix(state, matrix, operation.qubits, width, ops)
 
 
 def _dense_capacity(num_qubits, budget, itemsize=16):
@@ -485,11 +498,12 @@ def _apply_phase_block(state, group, shape, bindings, num_qubits, ops):
     return (tensor * phases.reshape(shape + axes)).reshape(state.shape)
 
 
-def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
+def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, apply_matrix=None):
     from ._device_ops import apply_device_diagonal, supports_device_kernel
     from ._fusion import DiagonalGroup, FixedMatrix, embed_native, embed_numpy, fusion_program
 
     kernel = get_compute_kernel()
+    apply_matrix = _apply_matrix if apply_matrix is None else apply_matrix
     budget = kernel._prepare_budget(max_memory_mb)
     resident_phases = (
         ops.backend == "torch"
@@ -539,7 +553,7 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
                 state = _apply_phase_block(state, group, shape, bindings, num_qubits, ops)
                 continue
             for operation in group.operations:
-                state = _apply_operation(state, operation, bindings, num_qubits, ops)
+                state = _apply_operation(state, operation, bindings, num_qubits, ops, apply_matrix)
             continue
         dimension = 1 << len(group.qubits)
         required = (2 * elements + 3 * matrix_rows * dimension**2) * itemsize
@@ -553,7 +567,7 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
         )
         if required > budget.max_bytes or len(group.qubits) > 2 or small_native:
             for operation in group.operations:
-                state = _apply_operation(state, operation, bindings, num_qubits, ops)
+                state = _apply_operation(state, operation, bindings, num_qubits, ops, apply_matrix)
             continue
         combined = None
         for piece in group.pieces:
@@ -569,7 +583,7 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb):
                     else embed_native(matrix, piece.qubits, group.qubits, ops)
                 )
             combined = matrix if combined is None else ops.matmul(matrix, combined)
-        state = _apply_matrix(state, combined, group.qubits, num_qubits, ops)
+        state = apply_matrix(state, combined, group.qubits, num_qubits, ops)
     return state
 
 
@@ -736,15 +750,29 @@ def statevector(
             if route.device in {"CPU", "GPU"}:
                 context = None
                 target = "numpy"
+                engine = None
                 if route.device == "GPU":
                     import torch
 
                     from ._cuda import _cuda_native_context
+                    from ._cuquantum import CuQuantumBackend
 
                     target, context = "torch", _cuda_native_context(route._backend)
+                    actual = getattr(route._backend, "backend", route._backend)
+                    if isinstance(actual, CuQuantumBackend):
+                        engine = actual
 
                 def native_execute():
                     with torch.no_grad() if target == "torch" else nullcontext():
+                        if engine is not None:
+                            return engine._state(
+                                circuit,
+                                bindings,
+                                batch_shape,
+                                context,
+                                engine._options(options),
+                                fusion=fusion,
+                            )
                         return statevector(
                             circuit,
                             bindings,
@@ -873,12 +901,15 @@ def _torch_cached_pauli_plan(paulis, device, dtype):
 
 def _torch_pauli_plan(paulis, device, dtype):
     import torch
+    from torch.utils import _python_dispatch
 
     # Function transforms can wrap even constant factories. Never let those
     # wrappers escape into a global device cache (including cold-cache Hessians).
-    # Unknown PyTorch internals fall back to uncached tensor construction.
-    active = getattr(torch._C, "_are_functorch_transforms_active", None)
-    if len(paulis) > 12 or active is None or active():
+    active = getattr(_python_dispatch, "is_in_torch_dispatch_mode", None)
+    dispatching = (
+        _python_dispatch._get_current_dispatch_mode() is not None if active is None else active()
+    )
+    if len(paulis) > 12 or _torch_transforming(torch) or dispatching:
         return _torch_cached_pauli_plan.__wrapped__(paulis, device, dtype)
     return _torch_cached_pauli_plan(paulis, device, dtype)
 
@@ -1012,9 +1043,11 @@ def expectation(
                 (observable,),
                 bindings,
                 backend=backend,
+                like=like,
                 max_branches=max_branches,
                 **limits,
             )[..., 0]
+    integer(limits.pop("max_loop_steps", 100_000), "max_loop_steps", 1)
     state = statevector(circuit, bindings, backend=backend, like=like, **limits)
     tensor_backend = (
         backend if isinstance(backend, str) and backend in {"torch", "jax"} else "numpy"
@@ -1037,6 +1070,8 @@ def expectations(
     max_branches=256,
     checkpoint_interval=None,
     batch_shape=None,
+    fusion=True,
+    max_loop_steps=100_000,
     **limits,
 ):
     _require_circuit(circuit)
@@ -1051,10 +1086,28 @@ def expectations(
     if checkpoint_interval is not None:
         limits["checkpoint_interval"] = checkpoint_interval
     integer(max_branches, "max_branches", 1)
+    integer(max_loop_steps, "max_loop_steps", 1)
+    if type(fusion) is not bool:
+        raise ValidationError("fusion must be a boolean.")
+    native = isinstance(backend, str) and backend in {"numpy", "torch", "jax"}
+    local_controls = not fusion or max_loop_steps != 100_000
+    if not native:
+        from ..runtime.backends import get_backend
+        from ..runtime.scheduler import PriorityBackend
+        from .adaptive import AdaptiveBackend
+
+        if like is not None:
+            raise ValidationError(
+                "External backends do not support a native autodiff tensor context."
+            )
+        device = get_backend(backend)
+        routed = isinstance(device, (PriorityBackend, AdaptiveBackend))
+        if local_controls and not routed:
+            raise ValidationError("Custom fusion and loop limits require native simulation.")
     from .batch import _observables
 
     observables = _observables(observables, (circuit,), allow_sparse=True)
-    if circuit.has_effects and isinstance(backend, str) and backend in {"numpy", "torch", "jax"}:
+    if circuit.has_effects and (native or local_controls):
         from .density import _expectations_from_density, density_matrix
 
         rho = density_matrix(
@@ -1064,17 +1117,12 @@ def expectations(
             like=like,
             max_branches=max_branches,
             batch_shape=batch_shape,
+            max_loop_steps=max_loop_steps,
             **limits,
         )
-        ops = _TensorOps(backend, rho.real if like is None else like)
+        ops = _TensorOps(backend if native else "numpy", rho.real if like is None else like)
         return _expectations_from_density(rho, observables, circuit.num_qubits, ops)
-    if not (isinstance(backend, str) and backend in {"numpy", "torch", "jax"}):
-        from ..runtime.backends import get_backend
-        from ..runtime.scheduler import PriorityBackend
-        from .adaptive import AdaptiveBackend
-
-        device = get_backend(backend)
-        routed = isinstance(device, (PriorityBackend, AdaptiveBackend))
+    if not native and not local_controls:
         if batch_shape is not None and not routed:
             raise ValidationError("batch_shape requires a native or automatic backend.")
         if device.capabilities.native_expectations:
@@ -1091,8 +1139,8 @@ def expectations(
                             for n in _as_tuple(batch_shape, "batch_shape")
                         )
                     )
-                    shapes = (np.shape(v) for v in bindings.values())
-                    shape = np.broadcast_shapes(requested, *shapes)
+                    arrays = {name: _checked(np.asarray(value)) for name, value in bindings.items()}
+                    shape = np.broadcast_shapes(requested, *(v.shape for v in arrays.values()))
                 except (TypeError, ValueError) as exc:
                     raise ValidationError(
                         "Circuit parameter batch shapes cannot be broadcast together."
@@ -1107,7 +1155,7 @@ def expectations(
                         raise ValidationError(
                             f"Expected exactly these parameter bindings: {circuit.parameters}."
                         )
-                columns = {k: np.broadcast_to(v, shape).reshape(-1) for k, v in bindings.items()}
+                columns = {k: np.broadcast_to(v, shape).reshape(-1) for k, v in arrays.items()}
                 rows = [{k: v[r] for k, v in columns.items()} for r in range(count)]
                 result = expectations_batch(
                     circuit, observables, rows, backend=device, max_branches=max_branches, **limits
@@ -1132,7 +1180,13 @@ def expectations(
             )
             return _expectations_from_density(rho, observables, circuit.num_qubits, _TensorOps())
     state = statevector(
-        circuit, bindings, backend=backend, like=like, batch_shape=batch_shape, **limits
+        circuit,
+        bindings,
+        backend=backend,
+        like=like,
+        batch_shape=batch_shape,
+        fusion=fusion,
+        **limits,
     )
     tensor_backend = (
         backend if isinstance(backend, str) and backend in {"torch", "jax"} else "numpy"
@@ -1466,10 +1520,6 @@ def _execute(
     state = validate_state(invoke(device, "run", pure, options=options), pure)
     with np.errstate(over="ignore", invalid="ignore"):
         probabilities = np.abs(state) ** 2
-    if not np.all(np.isfinite(probabilities)) or not np.isclose(
-        probabilities.sum(), 1, atol=1e-6, rtol=0
-    ):
-        raise BackendError(f"Backend {device.name!r} returned an unnormalized state.")
     counts = None
     if shots is not None:
         counts = _sample_probabilities(

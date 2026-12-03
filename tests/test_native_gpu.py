@@ -57,6 +57,50 @@ def test_gpu_batch_rejects_width_before_allocating_device_tensors(monkeypatch):
         oq.CUDABackend().run_batch((oq.Circuit(1000),), options=oq.ExecutionOptions())
 
 
+def test_cuda_state_batch_groups_nonconsecutive_rows_and_keeps_phase(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(oq.CUDABackend, "_options", lambda self, options: options)
+    monkeypatch.setattr(oq.CUDABackend, "_like", lambda self: torch.empty((), dtype=torch.float64))
+    circuit = oq.Circuit(3).ry(oq.Parameter("a"), 2).cx(2, 0)
+    rows = [
+        circuit.bind({"a": 0.2}).with_global_phase(0.37),
+        oq.Circuit(2).x(0),
+        circuit.bind({"a": -1.2}).with_global_phase(-0.6),
+    ]
+    states = oq.CUDABackend().run_batch(rows, options=oq.ExecutionOptions())
+    for actual, source in zip(states, rows, strict=True):
+        if not arrays_close(actual, oq.statevector(source, backend="numpy")):
+            pytest.fail("Mixed topologies must keep row order and global phase.")
+
+
+@pytest.mark.parametrize("precision, tolerance", [("float32", 2e-5), ("float64", 1e-12)])
+def test_cuquantum_physical_cuda_batches_on_active_stream(precision, tolerance):
+    import os
+
+    torch = pytest.importorskip("torch")
+    engine = oq.CuQuantumBackend(precision=precision)
+    if not engine.is_available():
+        if os.environ.get("OPENQML_REQUIRE_CUQUANTUM") == "1":
+            pytest.fail("A CUDA device and the NVIDIA cuStateVec SDK are required.")
+        pytest.skip("CUDA or cuStateVec unavailable.")
+    if not isinstance(oq.get_backend("cuquantum"), oq.CuQuantumBackend):
+        pytest.fail("The cuQuantum route must be registered.")
+    a = oq.Parameter("a")
+    circuit = oq.Circuit(4).ry(a, 3).cx(3, 0).h(2).rzz(a, 0, 2).with_global_phase(a / 3)
+    rows = [circuit.bind({"a": theta}) for theta in (0.2, -0.9, 1.1)]
+    observables = (oq.PauliString("ZIII"), oq.PauliString("YXIX"))
+    expected = oq.expectations_batch(rows, observables, backend="numpy")
+    with torch.cuda.stream(torch.cuda.Stream()):
+        states = engine.run_batch(rows, options=oq.ExecutionOptions())
+        values = oq.expectations_batch(rows, observables, backend=engine)
+        counts = oq.sample(oq.Circuit(3).x(2).cx(2, 0), 19, backend=engine)
+    for actual, source in zip(states, rows, strict=True):
+        if not arrays_close(actual, oq.statevector(source, backend="numpy"), atol=tolerance):
+            pytest.fail("cuStateVec changed wire order, phase, or row selection.")
+    if not arrays_close(values, expected, atol=tolerance) or counts != {"101": 19}:
+        pytest.fail("Invalid cuQuantum readout or sample distribution.")
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_gpu_sampler_projects_terminal_records_and_runs_effects(device, monkeypatch):
     torch = pytest.importorskip("torch")

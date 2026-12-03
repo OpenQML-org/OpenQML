@@ -347,6 +347,27 @@ def test_finite_measurement_loop_can_revisit_the_same_classical_record():
         pytest.fail("Unexpected result.")
 
 
+def test_cirq_export_preserves_read_before_loop_measurement():
+    pytest.importorskip("cirq")
+    from openqml.interop.adapters.cirq import to_cirq
+
+    body = (
+        oq.Circuit(2)
+        .if_else(oq.ClassicalCondition((0,), 1), oq.Circuit(2).x(1))
+        .x(0)
+        .measure(0, 0)
+        .if_else(oq.ClassicalCondition((0,), 0), oq.Circuit(2).break_loop())
+    )
+    circuit = oq.Circuit(2).while_loop(None, body)
+    if oq.expectation(circuit, oq.PauliString("IZ"), max_loop_steps=4) != pytest.approx(-1):
+        pytest.fail("The next iteration must see the previous measurement.")
+    with pytest.raises(oq.ConversionError, match="CONTROL_FLOW_UNSUPPORTED"):
+        to_cirq(circuit)
+    portable = oq.plan_conversion(circuit, target="cirq", portable=True).export().value
+    if portable.execute(shots=5).counts != {"0": 5}:
+        pytest.fail("The portable program must preserve the final classical record.")
+
+
 def test_runtime_schema_and_unsupported_targets():
     inner = oq.Circuit(1).x(0).break_loop()
     outer = oq.Circuit(1).while_loop(None, inner).x(0).break_loop()

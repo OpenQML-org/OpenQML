@@ -350,7 +350,7 @@ def estimate_adaptive(
     variance_floor = real(variance_floor)
     if not np.isfinite(variance_floor) or not 0 < variance_floor <= 1:
         raise ValidationError("variance_floor must lie in (0, 1].")
-    observables = tuple(observables)
+    observables = _measurement_observables(observables)
     plan = measurement_plan(observables)
     plan.allocate(shots)  # Validate the total budget before pilot execution.
     groups = len(plan.groups)

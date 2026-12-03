@@ -7,7 +7,7 @@ from ..compute.kernel import compute_operation
 from ..errors import ConvergenceError, ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
-from ._array import Ops, admission, machine_epsilon, rows
+from ._array import Ops, admission, financial_precision, machine_epsilon, rows
 from ._tail_linear import cg, project, solve
 from ._temporal import temporal
 from .risk import expected_shortfall
@@ -105,6 +105,7 @@ class TailAllocationPlan:
         )
 
     @compute_operation
+    @financial_precision
     def solve(
         self,
         scenarios,

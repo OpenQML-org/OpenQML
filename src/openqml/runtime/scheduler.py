@@ -17,6 +17,7 @@ from ..errors import (
     ResourceError,
     ValidationError,
 )
+from ._validation import validate_shots
 from .backends import BackendCapabilities, ExecutionOptions
 from .costs import (
     BudgetLedger,
@@ -166,7 +167,7 @@ class QPUBackend:
         } and callable(implementation):
 
             def invoke(*args, **kwargs):
-                probe = self._breaker.acquire()
+                ticket = self._breaker.acquire()
                 try:
                     with recovery_context(self.recovery):
                         result = implementation(*args, **kwargs)
@@ -178,16 +179,17 @@ class QPUBackend:
                             and not isinstance(exc, BackendUnavailableError)
                         )
                     ):
-                        self._breaker.failure()
-                    elif probe:
-                        self._breaker.abandon_probe()
+                        self._breaker.failure(ticket)
+                    else:
+                        self._breaker.abandon_probe(ticket)
                     raise
                 from .recovery import PendingJob
 
                 if isinstance(result, PendingJob):
                     result._breaker = self._breaker
+                    result._breaker_ticket = ticket
                 else:
-                    self._breaker.success()
+                    self._breaker.success(ticket)
                 return result
 
             return invoke
@@ -293,6 +295,8 @@ class PriorityBackend:
         }
         if task not in methods:
             raise ValidationError("Unknown dispatch task.")
+        if shots is not None:
+            validate_shots(shots)
         if allowed_devices is not None:
             if isinstance(allowed_devices, str):
                 raise ValidationError("allowed_devices must be a collection of device types.")
@@ -623,12 +627,12 @@ class CostAwareBackend(PriorityBackend):
         allowed_devices=None,
         _alternatives=False,
     ):
-        from ..ir.core import Circuit, integer
+        from ..ir.core import Circuit
 
         circuits = (circuits,) if isinstance(circuits, Circuit) else tuple(circuits)
         observables = tuple(observables)
         if shots is not None:
-            integer(shots, "shots", 1)
+            shots = validate_shots(shots)
         work = self.workload if workload is None else workload
         if not isinstance(work, TrainingWorkload):
             raise ValidationError("workload must be TrainingWorkload.")
@@ -742,25 +746,70 @@ class _ObservedBackend:
         self.task, self.observables, self.shots = task, observables, shots
 
     def __getattr__(self, name):
-        return getattr(self.backend, name)
+        if name in {"name", "capabilities", "is_available", "device", "precision"}:
+            return getattr(self.backend, name)
+        if name in {"submit_expectations", "submit_samples", "run_batch"} and callable(
+            getattr(self.backend, name, None)
+        ):
+            return getattr(self, f"_{name}")
+        raise AttributeError(name)
+
+    def _submit_expectations(self, circuits, observables, *, options=None):
+        return self._batch_call("submit_expectations", circuits, observables, options=options)
+
+    def _submit_samples(self, circuits, shots, *, options=None):
+        return self._batch_call("submit_samples", circuits, shots, options=options)
+
+    def _run_batch(self, circuits, *, options=None):
+        return self._batch_call("run_batch", circuits, options=options)
+
+    def _batch_call(self, method, circuits, *args, options=None):
+        from ..errors import _as_tuple
+        from ..ir.core import Circuit
+        from ..sim.batch import _limits, _observables
+        from .backends import check_effects
+
+        circuits = (circuits,) if isinstance(circuits, Circuit) else _as_tuple(circuits, "circuits")
+        options = ExecutionOptions() if options is None else options
+        if not isinstance(options, ExecutionOptions):
+            raise ValidationError("options must be ExecutionOptions.")
+        if not circuits or any(not isinstance(circuit, Circuit) for circuit in circuits):
+            raise ValidationError("Submit at least one Circuit.")
+        _limits(circuits, self.backend, options.max_qubits)
+        for circuit in circuits:
+            if circuit.parameters:
+                raise ValidationError("Submission requires fully bound circuits.")
+            if method == "run_batch" and circuit.has_effects:
+                raise ValidationError("Statevector batches require unitary circuits.")
+            check_effects(circuit, self.backend, expectation=method == "submit_expectations")
+        if method == "submit_expectations":
+            args = (
+                _observables(args[0], circuits, allow_sparse=self.capabilities.sparse_observables),
+            )
+        elif method == "submit_samples":
+            args = (validate_shots(args[0]),)
+        return self._invoke(method, circuits, circuits, *args, options=options)
 
     @compute_operation
     def _invoke(self, method, circuits, *args, options, callback=None, retry=False):
         task = {
             "expectations_batch": "expectations",
+            "submit_expectations": "expectations",
             "sample_batch": "sampling",
+            "submit_samples": "sampling",
             "run": "statevector",
+            "run_batch": "statevector",
             "run_density": "density",
         }.get(method, self.task)
         observables = tuple(args[1]) if task == "expectations" and method else self.observables
-        shots = args[1] if method == "sample_batch" else self.shots
+        shots = args[1] if method in {"sample_batch", "submit_samples"} else self.shots
         request = SchedulingRequest(
             circuits,
             observables,
             task,
             options,
             TrainingWorkload(),
-            shots or None,
+            shots,
         )
         # Refresh queue/calibration quotes at each actual submission, including
         # a ShiftPlan pinned for training. Never migrate its noise model mid-VJP.
@@ -771,11 +820,16 @@ class _ObservedBackend:
             if retry:
                 raise BackendUnavailableError(str(exc)) from exc
             raise
+        if (
+            method in {"submit_expectations", "submit_samples"}
+            and len(circuits) > profile.max_batch_size
+        ):
+            raise ResourceError("Asynchronous submission exceeds the quoted provider batch size.")
         if ledger is not None:
             ledger.reserve(cost.upper_cost)
         start = time.perf_counter()
         if (
-            method in {"expectations_batch", "sample_batch"}
+            method in {"expectations_batch", "sample_batch", "run_batch"}
             and len(circuits) > profile.max_batch_size
         ):
             result = self._dispatch_batches(method, args, circuits, profile, options, cost)
@@ -879,8 +933,6 @@ class _ObservedBackend:
         return self._invoke("expectations_batch", circuits, circuits, observables, options=options)
 
     def sample_batch(self, circuits, shots, *, options):
-        from ._validation import validate_shots
-
         shots, circuits = validate_shots(shots), tuple(circuits)
         return self._invoke("sample_batch", circuits, circuits, shots, options=options)
 

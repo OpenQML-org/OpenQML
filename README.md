@@ -37,6 +37,12 @@ values.sum().backward()
 For a fitted model, use `model.predict(inputs, as_numpy=False)` to keep the
 predictions on the model device.
 
+For numerical CUDA simulation on Linux, install `openqml[cuquantum]` with
+CUDA 12 PyTorch or `openqml[cuquantum-cu13]` with CUDA 13 PyTorch. Select
+`backend="cuquantum"` for batched circuit states, expectations, and sampling.
+Use `CuQuantumBackend(precision="float32", device="cuda:0")` to set precision
+and placement explicitly. [CUDA backend details](docs/runtime.md#nvidia-custatevec)
+
 ## Run a circuit on CPU
 
 ```python

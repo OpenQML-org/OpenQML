@@ -403,3 +403,20 @@ def test_cirq_import_jax_jit_hessian_and_native_shot_training():
     analytic = -prob * 1.6 * np.sin(0.8**2) - (1 - prob) * 0.5 * np.sin(0.4)
     if layer.weights.grad.item() != pytest.approx(analytic, abs=0.055):
         pytest.fail("Unexpected result.")
+
+
+def test_repeat_until_import_can_read_an_outer_measurement():
+    cirq = pytest.importorskip("cirq")
+    from openqml.interop.adapters.cirq import from_cirq
+
+    q0, q1 = cirq.LineQubit.range(2)
+    body = cirq.Circuit(cirq.X(q1).with_classical_controls("outer"), cirq.measure(q1, key="stop"))
+    repeat = cirq.CircuitOperation(
+        body.freeze(),
+        repeat_until=cirq.KeyCondition(cirq.MeasurementKey("stop")),
+        use_repetition_ids=False,
+    )
+    source = cirq.Circuit(cirq.X(q0), cirq.measure(q0, key="outer"), repeat)
+    circuit = from_cirq(source, measurement_map={"outer": (0,), "stop": (1,)})
+    if sample(circuit, shots=5) != {"11": 5}:
+        pytest.fail("The loop must retain the measurement imported from its parent.")

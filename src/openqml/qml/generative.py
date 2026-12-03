@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..compute.kernel import memory_budget
+from ..compute.kernel import _array_backend, memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.observables import PauliString
@@ -100,7 +100,8 @@ def born_probabilities(moments, *, backend="numpy", like=None, depolarization=0.
             else xp.stack((a + b, a - b), axis=-2)
         ).reshape(original)
         stride *= 2
-    return (1 - noise) * value / classes + noise / classes
+    probabilities = value / classes
+    return (1 - noise) * probabilities + noise / classes if noise else probabilities
 
 
 def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="mean"):
@@ -127,9 +128,10 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
     )
     if valid.shape != y.shape or reduction not in {"none", "sum", "mean"}:
         raise ValidationError("Invalid NLL mask or reduction.")
+    tolerance = 8 * xp.finfo(p.dtype).eps
     p = _checked(
         p,
-        ~valid[..., None] | (xp.isfinite(p) & (p >= 0) & (p <= 1 + 8 * xp.finfo(p.dtype).eps)),
+        ~valid[..., None] | (xp.isfinite(p) & (p >= -tolerance) & (p <= 1 + tolerance)),
         ops,
         "Active Born probabilities must be in [0,1].",
     )
@@ -145,6 +147,7 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
         else xp.take_along_axis(p, safe[..., None], axis=-1)[..., 0]
     )
     floor = ops.array(xp.finfo(p.dtype).tiny, real_value=True)
+    gathered = xp.minimum(gathered, ops.array(1, real_value=True))
     loss = -xp.log(xp.maximum(xp.where(valid, gathered, 1), floor))
     loss = loss + marker
     if reduction == "none":
@@ -236,7 +239,7 @@ class QuantumDiffusionPlan:
         return value
 
     def training_pair(self, rho, times, *, backend="numpy", like=None):
-        ops = _TensorOps(backend, like)
+        ops = self._ops(backend, like, rho)
         d = 1 << self.channel.memory_qubits
         rho = _validate_density(rho, d, ops)
         t = (
@@ -269,8 +272,8 @@ class QuantumDiffusionPlan:
         return at(t), at(t - 1)
 
     def loss(self, denoiser, rho, times, *, backend="numpy", like=None):
-        ops = _TensorOps(backend, like)
-        noisy, target = self.training_pair(rho, times, backend=backend, like=like)
+        ops = self._ops(backend, like, rho)
+        noisy, target = self.training_pair(rho, times, backend=backend, like=ops.like)
         predicted = _validate_density(
             denoiser(noisy, ops.array(times, real_value=True) / self.steps),
             1 << self.channel.memory_qubits,
@@ -285,7 +288,7 @@ class QuantumDiffusionPlan:
     def sample(self, denoiser, batch_size, *, backend="numpy", like=None):
         batch = integer(batch_size, "batch_size", 1)
         self.channel._admit(batch)
-        ops = _TensorOps(backend, like)
+        ops = self._ops(backend, like)
         d = 1 << self.channel.memory_qubits
         rho = ops.array(np.broadcast_to(np.eye(d) / d, (batch, d, d)).copy())
         for time in range(self.steps, 0, -1):
@@ -296,3 +299,9 @@ class QuantumDiffusionPlan:
                 raise ValidationError("Denoiser output must match the density batch shape.")
             rho = predicted
         return rho
+
+    @staticmethod
+    def _ops(backend, like, rho=None):
+        if like is None and backend != "numpy" and _array_backend(rho) == backend:
+            like = rho
+        return _TensorOps(backend, getattr(like, "real", like))

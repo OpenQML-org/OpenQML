@@ -10,12 +10,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..compute.kernel import memory_budget
+from ..compute.kernel import _broadcast_shape, memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import real
-from ..sim.dense import _apply_matrix, _gate_matrix, _TensorOps
+from ..sim.dense import _apply_matrix, _gate_matrix, _initial_state, _TensorOps
 from ..sim.density import _conjugate, _resource_check
 from .cells import FeatureCircuitPlan
 from .layers import LayerSpec
@@ -194,11 +194,15 @@ class QuantumChannelPlan:
 
     def _step(self, weights, controls, rho, ops):
         m, e = 1 << self.memory_qubits, 1 << self.environment_qubits
-        fresh = np.zeros((e, e), complex)
-        fresh[0, 0] = 1
-        joint = ops.einsum("...ab,cd->...acbd", rho, ops.array(fresh)).reshape(
-            rho.shape[:-2] + ((m * e) ** 2,)
+        batch = _broadcast_shape((rho.shape[:-2], controls.shape[:-1]))
+        rho = ops.xp.broadcast_to(rho, batch + (m, m))
+        expanded = rho[..., :, None, :, None]
+        joint = (
+            ops.xp.nn.functional.pad(expanded, (0, e - 1, 0, 0, 0, e - 1))
+            if ops.backend == "torch"
+            else ops.xp.pad(expanded, ((0, 0),) * len(batch) + ((0, 0), (0, e - 1)) * 2)
         )
+        joint = joint.reshape(batch + ((m * e) ** 2,))
         bindings = self._bindings(weights, controls)
         for op in self.spec.circuit.operations:
             if op.name not in {"reset", "barrier"}:
@@ -336,11 +340,9 @@ class QuantumChannelPlan:
             "mixing must lie in [0,1].",
         )
         d = 1 << self.memory_qubits
-        zero = np.zeros((d, d), complex)
-        zero[0, 0] = 1
-        initial = ops.array(zero)
+        initial = _initial_state(2 * self.memory_qubits, (), ops).reshape(d, d)
         rho = (
-            ops.array(np.broadcast_to(zero, (batch, d, d)).copy())
+            xp.broadcast_to(initial, (batch, d, d))
             if state is None
             else _validate_density(state, d, ops)
         )

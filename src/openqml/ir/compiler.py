@@ -33,7 +33,7 @@ def _qasm_basis(circuit):
     )
 
 
-def _rule(op):
+def _rule(op, basis):
     """Return chronological operations and an added global angle."""
     q, p = op.qubits, op.params
 
@@ -70,6 +70,15 @@ def _rule(op):
     if op.name in {"z", "s", "sdg", "t", "tdg"}:
         angle = {"z": pi, "s": pi / 2, "sdg": -pi / 2, "t": pi / 4, "tdg": -pi / 4}[op.name]
         return (gate("p", *q, params=(angle,)),), Expression()
+    if "u" in basis and op.name in {"rx", "ry", "rz", "p"}:
+        angle = p[0]
+        if op.name == "rx":
+            return (gate("u", *q, params=(angle, -pi / 2, pi / 2)),), Expression()
+        if op.name == "ry":
+            return (gate("u", *q, params=(angle, 0, 0)),), Expression()
+        return (
+            gate("u", *q, params=(0, 0, angle)),
+        ), -angle / 2 if op.name == "rz" else Expression()
     if op.name in {"sx", "sxdg"}:
         middle = "s" if op.name == "sx" else "sdg"
         return (gate("h", *q), gate(middle, *q), gate("h", *q)), Expression()
@@ -242,7 +251,7 @@ def decompose(
                     location,
                 )
             try:
-                children, delta = _rule(op)
+                children, delta = _rule(op, basis)
             except ConversionError as exc:
                 raise ConversionError(
                     tuple(replace(d, location=location) for d in exc.diagnostics)

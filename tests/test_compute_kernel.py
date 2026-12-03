@@ -132,6 +132,19 @@ def test_solve_admits_broadcast_factorization_batches_before_lapack(monkeypatch)
         kernel.solve(matrix, rhs)
 
 
+def test_factored_torch_solve_accounts_for_broadcast_rows():
+    torch = pytest.importorskip("torch")
+    matrix = torch.eye(2).repeat(32, 1, 1).reshape(32, 1, 2, 2)
+    rhs = torch.ones((1, 64, 2, 1))
+    solver = oq.ComputeKernel(oq.ComputePolicy(max_memory_mb=0.02)).factorized_solve(matrix)
+    with pytest.raises(oq.ResourceError, match="workspace"):
+        solver(rhs)
+    solver = oq.ComputeKernel().factorized_solve(matrix)
+    value = solver(rhs)
+    if value.shape != (32, 64, 2, 1) or not torch.all(value == 1):
+        pytest.fail("The factored solve must return all broadcast rows.")
+
+
 @pytest.mark.parametrize(
     "equation,shapes",
     [

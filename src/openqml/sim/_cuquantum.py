@@ -1,0 +1,253 @@
+"""NVIDIA cuStateVec execution on the active PyTorch CUDA stream."""
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..compute.kernel import memory_budget
+from ..errors import MissingDependencyError, ResourceError, ValidationError
+from ..ir.parameters import _checked, _ParameterColumns
+from ._cuda import CUDABackend
+from .dense import (
+    _apply_operation,
+    _evolve_fused,
+    _expectations_from_state,
+    _resource_check,
+    _state_batch_shape,
+    _TensorOps,
+)
+
+
+def _library(cuda_version):
+    try:
+        from cuquantum import ComputeType, cudaDataType
+        from cuquantum.bindings import custatevec
+    except (ImportError, OSError, RuntimeError) as exc:
+        major = str(cuda_version).split(".")[0]
+        extra = "cuquantum-cu13" if major == "13" else "cuquantum"
+        raise MissingDependencyError(
+            f'cuStateVec is unavailable. Install "openqml[{extra}]" '
+            "with a matching CUDA-enabled PyTorch build."
+        ) from exc
+    return custatevec, cudaDataType, ComputeType
+
+
+@dataclass(frozen=True)
+class CuQuantumBackend(CUDABackend):
+    """Use NVIDIA cuStateVec for pure-state gates and OpenQML for density circuits."""
+
+    name: str = "cuquantum"
+
+    def is_available(self):
+        if not super().is_available():
+            return False
+        import torch
+
+        if torch.version.cuda is None:
+            return False
+        try:
+            sdk, _, _ = _library(torch.version.cuda)
+            sdk.get_version()
+        except (MissingDependencyError, OSError, RuntimeError):
+            return False
+        return True
+
+    def _options(self, options):
+        if not CUDABackend.is_available(self):
+            return super()._options(options)
+        import torch
+
+        _library(torch.version.cuda)
+        return super()._options(options)
+
+    def execution_info(self):
+        return {
+            "engine": "cuquantum",
+            "algorithm_owner": "OpenQML / NVIDIA",
+            "kernel_provider": "NVIDIA cuStateVec / OpenQML",
+            "tensor_runtime": "pytorch",
+            "device": self.device or "cuda",
+            "precision": self.precision,
+            "execution_verified": False,
+        }
+
+    def admit(self, task, circuits, observables, *, options):
+        if task != "expectations":
+            return super().admit(task, circuits, observables, options=options)
+        options = self._options(options)
+        for circuit in circuits:
+            if circuit.has_effects:
+                self._readout(circuit, observables, options)
+            else:
+                _resource_check(
+                    circuit,
+                    options.max_qubits,
+                    options.max_memory_mb,
+                    itemsize=self._state_itemsize,
+                )
+
+    def expectations_batch(self, circuits, observables, *, options):
+        import torch
+
+        options = self._options(options)
+        output_bytes = len(circuits) * len(observables) * 8
+        if output_bytes > memory_budget(options.max_memory_mb) * 2**20:
+            raise ResourceError("cuQuantum readout output exceeds max_memory_mb.")
+        output = np.empty((len(circuits), len(observables)))
+        pure, effects = [], []
+        for row, circuit in enumerate(circuits):
+            (effects if circuit.has_effects else pure).append(row)
+        if effects:
+            output[effects] = super().expectations_batch(
+                [circuits[row] for row in effects], observables, options=options
+            )
+        if pure:
+            like = self._like()
+            ops = _TensorOps("torch", like)
+            with torch.no_grad():
+                for rows, states in self._state_batches(
+                    [circuits[row] for row in pure],
+                    like,
+                    options,
+                    extra_bytes_per_row=64 * len(observables),
+                ):
+                    width = states.shape[-1].bit_length() - 1
+                    values = _expectations_from_state(states, observables, width, ops)
+                    output[[pure[row] for row in rows]] = values.cpu().numpy()
+        return output
+
+    def _state(self, circuit, bindings, batch_shape, like, options, *, fusion=True):
+        import torch
+
+        if circuit.has_effects:
+            raise ValidationError("cuStateVec requires a unitary circuit.")
+        bindings = {} if bindings is None else bindings
+        if set(bindings) != set(circuit.parameters):
+            raise ValidationError(
+                f"Expected exactly these parameter bindings: {circuit.parameters}."
+            )
+        ops = _TensorOps("torch", like)
+        if type(bindings) is not _ParameterColumns:
+            bindings = {
+                name: ops.array(
+                    _checked(np.asarray(value) if isinstance(value, list) else value),
+                    real_value=True,
+                )
+                for name, value in bindings.items()
+            }
+        shape = _state_batch_shape(ops, bindings, batch_shape)
+        rows, width = math.prod(shape), circuit.num_qubits
+        _resource_check(
+            circuit, options.max_qubits, options.max_memory_mb, rows, itemsize=self._state_itemsize
+        )
+        if rows >= 1 << 31:
+            raise ResourceError("cuStateVec batch exceeds the matrix index range.")
+        stride = 1 << width
+        budget = int(memory_budget(options.max_memory_mb) * 2**20)
+        with torch.cuda.device(like.device), torch.no_grad():
+            state = torch.zeros(shape + (stride,), dtype=ops.dtype, device=like.device)
+            if not rows:
+                return state
+            state[..., 0] = 1
+            sdk, dtype, compute = _library(torch.version.cuda)
+            single = self.precision == "float32"
+            datatype = dtype.CUDA_C_32F if single else dtype.CUDA_C_64F
+            computation = compute.COMPUTE_32F if single else compute.COMPUTE_64F
+            handle, workspace, indices = sdk.create(), None, None
+            sizes = {}
+
+            def apply(current, matrix, wires, _width, _ops):
+                nonlocal workspace, indices
+                dimension = 1 << len(wires)
+                shared = all(size == 1 for size in matrix.shape[:-2])
+                count = 1 if shared else rows
+                packed_bytes = count * dimension**2 * self._state_itemsize
+                required = 2 * current.numel() * self._state_itemsize + 2 * packed_bytes + 4 * rows
+                if required > budget:
+                    raise ResourceError("cuStateVec matrix and state exceed max_memory_mb.")
+                matrix = matrix.resolve_conj().resolve_neg()
+                matrix = (
+                    matrix.reshape(dimension, dimension)
+                    if shared
+                    else matrix.expand(shape + (dimension, dimension))
+                ).contiguous()
+                if not shared and indices is None:
+                    indices = torch.arange(rows, dtype=torch.int32, device=like.device)
+                map_type = (
+                    sdk.MatrixMapType.BROADCAST if shared else sdk.MatrixMapType.MATRIX_INDEXED
+                )
+                arguments = (
+                    map_type,
+                    0 if shared else indices.data_ptr(),
+                    matrix.data_ptr(),
+                    datatype,
+                    sdk.MatrixLayout.ROW,
+                    0,
+                    count,
+                )
+                key = count, len(wires)
+                if key not in sizes:
+                    sizes[key] = sdk.apply_matrix_batched_get_workspace_size(
+                        handle,
+                        datatype,
+                        width,
+                        rows,
+                        stride,
+                        *arguments,
+                        len(wires),
+                        0,
+                        computation,
+                    )
+                size = sizes[key]
+                if required + max(size, 0 if workspace is None else workspace.numel()) > budget:
+                    raise ResourceError("cuStateVec gate workspace exceeds max_memory_mb.")
+                if size and (workspace is None or workspace.numel() < size):
+                    workspace = None
+                    workspace = torch.empty(size, dtype=torch.uint8, device=like.device)
+                if not current.is_contiguous():
+                    current = current.contiguous()
+                # OpenQML stores wire zero and the first local target in the high bit.
+                targets = tuple(width - 1 - wire for wire in reversed(wires))
+                sdk.apply_matrix_batched(
+                    handle,
+                    current.data_ptr(),
+                    datatype,
+                    width,
+                    rows,
+                    stride,
+                    *arguments,
+                    targets,
+                    len(targets),
+                    0,
+                    0,
+                    0,
+                    computation,
+                    workspace.data_ptr() if size else 0,
+                    size,
+                )
+                return current
+
+            try:
+                sdk.set_stream(handle, torch.cuda.current_stream(like.device).cuda_stream)
+                if fusion and width >= 3:
+                    state = _evolve_fused(
+                        state,
+                        circuit.operations,
+                        bindings,
+                        width,
+                        ops,
+                        options.max_memory_mb,
+                        apply,
+                    )
+                else:
+                    for operation in circuit.operations:
+                        if operation.name != "barrier":
+                            state = _apply_operation(state, operation, bindings, width, ops, apply)
+            finally:
+                sdk.destroy(handle)
+            phase = circuit.global_phase
+            if phase.op is not None or phase.terms or phase.constant:
+                shift = ops.array(phase.evaluate(bindings), real_value=True)
+                state.mul_(torch.polar(torch.ones_like(shift), shift)[..., None])
+            return state

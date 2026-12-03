@@ -1,5 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -126,13 +127,27 @@ static int overlap(const Py_buffer *a, const Py_buffer *b)
     return x <= y ? y - x < (size_t)a->len : x - y < (size_t)b->len;
 }
 
+static int finite_buffer(const Py_buffer *view)
+{
+    const size_t count = (size_t)view->len / sizeof(Complex);
+    for (size_t i = 0; i < count; i++) {
+        Complex value = load_complex(view->buf, i);
+        if (!isfinite(value.real) || !isfinite(value.imag)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static PyObject *apply(PyObject *self, PyObject *args)
 {
     PyObject *state_object, *matrix_object, *output_object, *result = NULL;
     Py_ssize_t first, second;
+    int trusted = 0, finite;
     Py_buffer state = {0}, matrix = {0}, output = {0};
     const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
-    if (!PyArg_ParseTuple(args, "OOOnn", &state_object, &matrix_object, &output_object, &first, &second)) {
+    if (!PyArg_ParseTuple(args, "OOOnn|p", &state_object, &matrix_object, &output_object,
+                          &first, &second, &trusted)) {
         return NULL;
     }
     if (PyObject_GetBuffer(state_object, &state, flags) ||
@@ -142,9 +157,8 @@ static PyObject *apply(PyObject *self, PyObject *args)
     }
     Py_ssize_t dimension = second ? 4 : 2;
     if (!is_complex128(&state) || !is_complex128(&matrix) || !is_complex128(&output) ||
-        state.ndim < 1 || state.len <= 0 || matrix.ndim != 2 ||
-        matrix.shape[0] != dimension || matrix.shape[1] != dimension ||
-        matrix.len != dimension * dimension * (Py_ssize_t)sizeof(Complex) ||
+        state.ndim < 1 || state.len <= 0 || matrix.ndim < 2 ||
+        matrix.shape[matrix.ndim - 2] != dimension || matrix.shape[matrix.ndim - 1] != dimension ||
         output.len != state.len || overlap(&state, &output) || overlap(&matrix, &output)) {
         PyErr_SetString(PyExc_ValueError, "Expected separate contiguous complex128 gate buffers.");
         goto cleanup;
@@ -157,14 +171,41 @@ static PyObject *apply(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Invalid state width or gate wire mask.");
         goto cleanup;
     }
+    const size_t row_bytes = (size_t)width * sizeof(Complex);
+    const size_t rows = (size_t)state.len / row_bytes;
+    const size_t matrix_bytes = (size_t)dimension * (size_t)dimension * sizeof(Complex);
+    const int batched = matrix.ndim > 2;
+    int shape_matches = !batched || matrix.ndim == state.ndim + 1;
+    for (int axis = 0; batched && shape_matches && axis < state.ndim - 1; axis++) {
+        shape_matches = state.shape[axis] == matrix.shape[axis];
+    }
+    if (!shape_matches || (size_t)matrix.len % matrix_bytes != 0 ||
+        (size_t)matrix.len / matrix_bytes != (batched ? rows : 1)) {
+        PyErr_SetString(PyExc_ValueError, "Gate matrix batches must match the state rows.");
+        goto cleanup;
+    }
     Complex coefficients[16];
-    memcpy(coefficients, matrix.buf, (size_t)matrix.len);
     Py_BEGIN_ALLOW_THREADS
-    apply_gate(
-        state.buf, output.buf, (size_t)width, (size_t)state.len / ((size_t)width * sizeof(Complex)),
-        (size_t)first, (size_t)second, coefficients
-    );
+    finite = trusted || (finite_buffer(&matrix) && finite_buffer(&state));
+    if (finite && !batched) {
+        memcpy(coefficients, matrix.buf, matrix_bytes);
+        apply_gate(
+            state.buf, output.buf, (size_t)width, rows, (size_t)first, (size_t)second, coefficients
+        );
+    } else if (finite) {
+        for (size_t row = 0; row < rows; row++) {
+            memcpy(coefficients, (const char *)matrix.buf + row * matrix_bytes, matrix_bytes);
+            apply_gate(
+                (const char *)state.buf + row * row_bytes, (char *)output.buf + row * row_bytes,
+                (size_t)width, 1, (size_t)first, (size_t)second, coefficients
+            );
+        }
+    }
     Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "Gate buffers must contain finite amplitudes.");
+        goto cleanup;
+    }
     result = Py_None;
     Py_INCREF(result);
 cleanup:
@@ -181,7 +222,7 @@ cleanup:
 }
 
 static PyMethodDef methods[] = {
-    {"apply", apply, METH_VARARGS, NULL},
+    {"apply", apply, METH_VARARGS, "Apply a gate to finite buffers. The simulator supplies trusted inputs."},
     {NULL, NULL, 0, NULL},
 };
 

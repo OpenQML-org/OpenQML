@@ -37,12 +37,12 @@ def binding_matrix(bindings, names=None, *, rows=0):
     return np.stack([bindings[name] for name in names], axis=-1) if names else np.empty((rows, 0))
 
 
-def parameter_batches(circuits, max_memory_mb=256):
+def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
     """Yield (original rows, symbolic prototype, occurrence-value arrays).
 
     Rotation occurrences, rather than source expressions, become independent
     controls. Fixed matrices, Kraus operators and channel probabilities stay in
-    the structure key. Global phases are irrelevant only for these readouts.
+    the structure key. Statevector callers retain the phase in a separate column.
     """
     groups = {}
     for row, circuit in enumerate(circuits):
@@ -76,16 +76,21 @@ def parameter_batches(circuits, max_memory_mb=256):
             if op.name in UNITARY_GATES
             for j in range(len(op.params))
         ]
-        if 8 * len(rows) * len(controls) > memory_budget(max_memory_mb) * 2**20:
+        phase = preserve_phase and any(circuits[row].global_phase.constant for row in rows)
+        columns = len(controls) + int(phase)
+        if 8 * len(rows) * columns > memory_budget(max_memory_mb) * 2**20:
             raise ResourceError("Batched parameter values exceed max_memory_mb.")
-        values = np.empty((len(rows), len(controls)), dtype=float)
+        values = np.empty((len(rows), columns), dtype=float)
         for column, (path, j, _) in enumerate(controls):
             for row, original in enumerate(rows):
                 values[row, column] = circuits[original].operation_at(path).params[j].constant
         names = tuple(name for _, _, name in controls)
         occurrences = iter(names)
+        if phase:
+            names += ("_oq_phase",)
+            values[:, -1] = [circuits[row].global_phase.constant for row in rows]
 
-        def prepare(block, occurrences=occurrences):
+        def prepare(block, global_phase=None, occurrences=occurrences):
             operations = []
             for op in block.operations:
                 if op.name in UNITARY_GATES and op.params:
@@ -98,11 +103,12 @@ def parameter_batches(circuits, max_memory_mb=256):
                 operations.append(op)
             return replace(
                 block,
-                global_phase=Expression(),
+                global_phase=Expression() if global_phase is None else global_phase,
                 operations=tuple(operations),
             )
 
-        yield tuple(rows), prepare(first), _Bindings(names, values)
+        phase_expression = expression(Parameter("_oq_phase")) if phase else Expression()
+        yield tuple(rows), prepare(first, phase_expression), _Bindings(names, values)
 
 
 class CircuitCache:

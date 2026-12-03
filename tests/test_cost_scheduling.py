@@ -53,6 +53,36 @@ def profile(seconds, **kwargs):
     return q.ExecutionProfile(seconds, relative_uncertainty=0, shots=100, **options)
 
 
+def test_async_and_state_batches_reserve_the_current_quote(monkeypatch, devices):
+    device = devices[0]
+
+    def call(*args, **kwargs):
+        pytest.fail("Submission must pass the budget check first.")
+
+    monkeypatch.setattr(device, "submit_samples", call, raising=False)
+    monkeypatch.setattr(device, "submit_expectations", call, raising=False)
+    monkeypatch.setattr(device, "run_batch", call, raising=False)
+    monkeypatch.setattr(device, "run", call, raising=False)
+    ledger = q.BudgetLedger(1)
+    fees = [0.1]
+    rates = {device.name: lambda _: profile(1, cost_per_job=fees[0])}
+    scheduler = q.CostAwareBackend(profiles=rates, ledger=ledger)
+    circuits = (q.Circuit(1),)
+    obs = (q.PauliString("Z"),)
+    route = scheduler.plan(circuits, observables=obs, only_backend=device.name)
+    observed = route._backend
+    fees[0] = 2
+    for submit, args in (
+        (observed.submit_samples, (circuits, 100)),
+        (observed.submit_expectations, (circuits, obs)),
+        (observed.run_batch, (circuits,)),
+    ):
+        with pytest.raises(q.ResourceError, match="[Bb]udget"):
+            submit(*args)
+    if ledger.reserved != 0 or device.calls:
+        pytest.fail("Rejected operations must leave the ledger and provider untouched.")
+
+
 def test_unsubmitted_work_releases_its_quote_but_unknown_submission_keeps_it(monkeypatch, devices):
     qpu = devices[0]
     ledger = q.BudgetLedger(2)

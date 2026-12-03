@@ -12,8 +12,6 @@ from dataclasses import dataclass, field
 from threading import RLock
 from types import MappingProxyType
 
-import numpy as np
-
 from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
@@ -280,23 +278,25 @@ class _Convolution(NetworkOperator):
             * (x.shape[0] * width + 3 * len(spatial))
         )
         flat = x.reshape((x.shape[0], n, width))
-        shifts = np.arange(c["kernel_size"])
-        shifts -= c["kernel_size"] - 1 if c["padding"] == "causal" else (c["kernel_size"] - 1) // 2
-        offsets = np.asarray(list(itertools.product(shifts * c["dilation"], repeat=len(spatial))))
+        center = c["kernel_size"] - 1 if c["padding"] == "causal" else (c["kernel_size"] - 1) // 2
+        shifts = tuple((i - center) * c["dilation"] for i in range(c["kernel_size"]))
+        offsets = ctx.array(tuple(itertools.product(shifts, repeat=len(spatial))), integer=True)
+        placement = {"device": x.device} if ctx.backend == "torch" else {}
         results = []
         for start in range(0, n, c["chunk_size"]):
-            sites = np.stack(
-                np.unravel_index(np.arange(start, min(n, start + c["chunk_size"])), spatial),
-                axis=-1,
-            )
-            neighbors = sites[:, None, :] + offsets[None, :, :]
-            valid = np.all((neighbors >= 0) & (neighbors < np.asarray(spatial)), axis=-1)
-            wrapped = neighbors % np.asarray(spatial)
-            indices = np.ravel_multi_index(tuple(np.moveaxis(wrapped, -1, 0)), spatial)
-            patches = flat[:, ctx.array(indices, integer=True), :]
+            stop = min(n, start + c["chunk_size"])
+            sites = ctx.xp.arange(start, stop, **placement)
+            indices, valid = 0, True
+            for axis, extent in enumerate(spatial):
+                stride = math.prod(spatial[axis + 1 :])
+                neighbor = (sites // stride % extent)[:, None] + offsets[None, :, axis]
+                indices = indices + (neighbor % extent) * stride
+                if c["padding"] != "circular":
+                    valid = valid & ((neighbor >= 0) & (neighbor < extent))
+            patches = flat[:, indices, :]
             if c["padding"] != "circular":
-                patches = patches * ctx.array(valid)[None, ..., None]
-            patches = patches.reshape((x.shape[0], len(sites), -1))
+                patches = patches * valid[None, ..., None]
+            patches = patches.reshape((x.shape[0], stop - start, -1))
             results.append(ctx.project("decode", ctx.kernel(patches)))
         return ctx.cat(results, axis=1).reshape(x.shape)
 

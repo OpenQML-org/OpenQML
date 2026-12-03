@@ -69,7 +69,11 @@ def _torch_capturing(value):
     torch = sys.modules.get("torch")
     if torch is None:
         return False
-    if isinstance(value, torch._subclasses.FakeTensor) or _torch_transforming(torch):
+    if (
+        value.is_meta
+        or isinstance(value, torch._subclasses.FakeTensor)
+        or _torch_transforming(torch)
+    ):
         return True
     # AOT Autograd can wrap fake inputs in functional tensors before tracing
     # the internals of a custom autograd function.
@@ -350,7 +354,7 @@ class _BinaryGEMM:
         left = left.transpose(self.left_axes).reshape(self.left_matrix)
         right = right.transpose(self.right_axes).reshape(self.right_matrix)
         result = np.matmul(left, right).reshape(self.natural_shape)
-        return result.transpose(self.output_axes)
+        return result.transpose(self.output_axes) if self.output_shape else result[()]
 
 
 class ComputeKernel:
@@ -665,17 +669,33 @@ class ComputeKernel:
         )
 
         def apply(rhs):
-            self._workspace((matrix, lu, pivots, rhs), tuple(rhs.shape), buffers=2)
+            vector = rhs.ndim == 1 or (
+                tuple(rhs.shape) == tuple(matrix.shape[:-1])
+                if backend == "torch"
+                else rhs.ndim == lu.ndim - 1 and rhs.shape[-1] == lu.shape[-1]
+            )
+            core = 1 if vector else 2
+            if rhs.ndim < core or rhs.shape[-core] != matrix.shape[-1]:
+                raise ValidationError("Linear solve right-hand side has incompatible dimensions.")
+            batch = _broadcast_shape((tuple(lu.shape[:-2]), tuple(rhs.shape[:-core])))
+            if self.policy.max_memory_mb is not None:
+                matrix_shape = batch + tuple(lu.shape[-2:])
+                self._workspace(
+                    (matrix, lu, pivots, rhs),
+                    batch + tuple(rhs.shape[-core:]),
+                    buffers=2,
+                    scratch_shapes=(matrix_shape, batch + tuple(pivots.shape[-1:])),
+                )
             rhs = self.finite(rhs, xp=xp, backend=backend)
+            rhs = rhs[..., None] if vector else rhs
             if backend == "torch":
-                vector = rhs.ndim == 1 or rhs.shape == matrix.shape[:-1]
-                result = xp.linalg.lu_solve(lu, pivots, rhs[..., None] if vector else rhs)
-                if vector:
-                    result = result.squeeze(-1)
+                result = xp.linalg.lu_solve(lu, pivots, rhs)
             else:
                 from jax.scipy.linalg import lu_solve
 
                 result = lu_solve((lu, pivots), rhs)
+            if vector:
+                result = result[..., 0]
             return self.finite(result, xp=xp, backend=backend)
 
         return apply
@@ -707,6 +727,8 @@ class ComputeKernel:
         from ._norms import vector_norm
 
         xp, backend = _namespace(xp, backend, value)
+        if backend == "numpy":
+            value = np.asarray(value)
         return vector_norm(value, xp, backend, axis=axis, keepdims=keepdims)
 
 

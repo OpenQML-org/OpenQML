@@ -22,6 +22,23 @@ def _framework(framework):
         pytest.importorskip("flax")
 
 
+def test_model_archive_keeps_bfloat16_tensor_bits(tmp_path):
+    torch = pytest.importorskip("torch")
+    from openqml.qml._checkpoint import _restore_tree, _tensor_tree
+
+    values = torch.tensor([0.1, -0.2, 48.0, 0.0], dtype=torch.bfloat16)[::2]
+    arrays = []
+    tree = _tensor_tree({"value": values, "scalar": values[0]}, arrays)
+    path = tmp_path / "weights.npz"
+    np.savez(path, **{f"array_{i}": value for i, value in enumerate(arrays)})
+    with np.load(path, allow_pickle=False) as archive:
+        loaded = _restore_tree(tree, archive, set())
+    for key, expected in (("value", values), ("scalar", values[0])):
+        actual = loaded[key]
+        if actual.dtype != torch.bfloat16 or not torch.equal(actual, expected):
+            pytest.fail("Training archive changed a bfloat16 tensor.")
+
+
 def test_concurrent_predictions_keep_the_model_in_evaluation_mode():
     pytest.importorskip("torch")
     model = oq.Model(backend="torch", hidden_features=4, depth=1)

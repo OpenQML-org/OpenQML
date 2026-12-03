@@ -161,7 +161,15 @@ def _native_scalar(value, like):
     return value
 
 
+class _ParameterColumns(dict):
+    """Finite occurrence columns already checked before device transfer."""
+
+
 def _leaf_value(value, bindings):
+    if type(bindings) is _ParameterColumns and value.constant == 0 and len(value.terms) == 1:
+        name, coefficient = value.terms[0]
+        if coefficient == 1 and name in bindings:
+            return bindings[name]
     result = None if value.constant == 0 and value.terms else value.constant
     for name, coefficient in value.terms:
         if name not in bindings:
@@ -556,6 +564,8 @@ def node(op, *args):
     if len(args) != _ARITY[op]:
         raise ValidationError("Unknown expression node or invalid arity.")
     args = tuple(expression(arg) for arg in args)
+    if op == "div" and _constant(args[1]) and args[1].evaluate({}) == 0:
+        raise ValidationError("Division by zero.")
     if all(_constant(arg) for arg in args):
         return expression(Expression(op=op, args=args).evaluate({}))
     if op == "add":

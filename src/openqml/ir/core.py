@@ -10,6 +10,7 @@ import numpy as np
 
 from ..errors import ValidationError, _require_mapping
 from ._buffer import OperationBuffer, OperationView
+from ._serialization import DEFAULT_CIRCUIT_DEPTH
 from .observables import Hamiltonian as Hamiltonian
 from .observables import PauliString as PauliString
 from .parameters import Expression, expression, real
@@ -770,7 +771,7 @@ class Circuit(_CircuitGates):
             return self
         return replace(self, operations=tuple(kept), num_clbits=0)
 
-    def to_dict(self, *, max_operations=100_000, max_depth=64) -> dict:
+    def to_dict(self, *, max_operations=100_000, max_depth=DEFAULT_CIRCUIT_DEPTH) -> dict:
         from .compiler import _check_circuit_limits
 
         _check_circuit_limits(self, max_operations=max_operations, max_depth=max_depth)
@@ -828,7 +829,7 @@ class Circuit(_CircuitGates):
         payload: dict,
         *,
         max_operations=100_000,
-        max_depth=64,
+        max_depth=DEFAULT_CIRCUIT_DEPTH,
         max_matrix_qubits=10,
         max_matrix_entries=1_048_576,
         max_register_bits=None,
@@ -956,7 +957,7 @@ class Circuit(_CircuitGates):
         *,
         max_bytes=8_000_000,
         max_operations=100_000,
-        max_depth=128,
+        max_depth=DEFAULT_CIRCUIT_DEPTH,
         max_matrix_qubits=10,
         max_matrix_entries=1_048_576,
         max_register_bits=None,

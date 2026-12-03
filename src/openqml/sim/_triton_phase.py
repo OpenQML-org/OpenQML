@@ -30,9 +30,11 @@ def _diagonal_run(
     tiles = tl.cdiv(SIZE, BLOCK)
     batch, block = tile // tiles, tile % tiles
     row, remainder = batch * 0, batch
-    for axis in tl.static_range(len(SHAPE)):
+    for axis in tl.static_range(max(0, len(SHAPE) - 1)):
         row += (remainder % SHAPE[axis]) * STRIDES[axis]
         remainder //= SHAPE[axis]
+    if len(SHAPE):
+        row += remainder * STRIDES[-1]
     index = block * BLOCK + tl.arange(0, BLOCK)
     active = index < SIZE
     source = 2 * (row + LAST * index)
@@ -97,7 +99,7 @@ def launch_diagonal(
             torch.view_as_real(output) if state_grad else input_,
             partial,
             size,
-            shape[::-1],
+            (shape[:0:-1] + (1,)) if shape else (),
             data.stride()[:-1][::-1],
             data.stride(-1),
             data.is_conj(),

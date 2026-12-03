@@ -335,7 +335,9 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
                     else vectors.add(a, b, subtract=op == "SUB")
                 )
             elif op in {"SHIFT_LEFT", "SHIFT_RIGHT"}:
-                result = vectors.shift(expand(left, size), right, left=op == "SHIFT_LEFT")
+                result = vectors.shift(
+                    expand(left, size), right, left=op == "SHIFT_LEFT", checked=False
+                )
             elif op in {"BIT_AND", "BIT_OR", "BIT_XOR"}:
                 operation = op.removeprefix("BIT_").lower()
                 result = tuple(

@@ -118,7 +118,7 @@ class IQPGraph:
         ops = _TensorOps(backend, like)
         if backend == "numpy":
             raw = np.asarray(coordinates)
-            if raw.dtype.kind not in "iuf" or not np.isfinite(raw).all():
+            if raw.dtype.kind not in "iuf":
                 raise ValidationError("IQP coordinates require finite real arrays.")
         value = ops.array(coordinates, real_value=True)
         if value.ndim < 1 or value.shape[-1] != self.num_coordinates:
@@ -129,7 +129,9 @@ class IQPGraph:
             > memory_budget(self.max_memory_mb) * 2**20
         ):
             raise ResourceError("IQP batched coordinate/readout workspace exceeds max_memory_mb.")
-        return ops, value
+        return ops, ops.check(
+            value, ops.xp.isfinite(value), "IQP coordinates require finite real arrays."
+        )
 
     def evaluate(self, coordinates, *, backend="numpy", like=None, _indices=None):
         ops, value = self._coordinates(coordinates, backend, like)

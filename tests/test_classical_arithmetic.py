@@ -81,15 +81,20 @@ def test_register_arithmetic_is_modular_and_branch_selection_precedes_writes(kin
 def test_provable_index_and_shift_ranges_and_expanded_work_have_bounded_diagnostics():
     qiskit, expr, types = _sdk()
     source = qiskit.QuantumCircuit(1, 2)
-    for predicate in (
-        expr.index(source.cregs[0], 2),
-        expr.equal(expr.shift_left(source.cregs[0], 2), 0),
-    ):
-        circuit = source.copy()
-        with circuit.if_test(predicate):
-            circuit.x(0)
-        with pytest.raises(oq.ConversionError, match="RANGE"):
-            oq.convert(circuit, target="ir")
+    indexed = source.copy()
+    with indexed.if_test(expr.index(indexed.cregs[0], 2)):
+        indexed.x(0)
+    with pytest.raises(oq.ConversionError, match="RANGE"):
+        oq.convert(indexed, target="ir")
+    for shift in (expr.shift_left, expr.shift_right):
+        shifted = source.copy()
+        shifted.x(0)
+        shifted.measure(0, 0)
+        with shifted.if_test(expr.equal(shift(shifted.cregs[0], 2), 0)):
+            shifted.x(0)
+        circuit = oq.convert(shifted, target="ir").value
+        if not arrays_close(oq.density_matrix(circuit).diagonal(), [1, 0]):
+            pytest.fail("A shift by the register width must produce zero.")
     dynamic = qiskit.QuantumCircuit(
         qiskit.QuantumRegister(1),
         qiskit.ClassicalRegister(2, "a"),

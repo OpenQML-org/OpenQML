@@ -29,6 +29,8 @@ _INTEGRATIONS = {
     "openqasm3": "openqasm3",
     "sympy": "sympy",
     "cotengra": "cotengra",
+    "cuquantum-python-cu12": "cuquantum",
+    "cuquantum-python-cu13": "cuquantum",
 }
 
 
@@ -118,6 +120,7 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
         raise ValidationError("Unknown installation extra in extras.")
     selected_extras = frozenset(extras)
     distributions, requested, dependencies, diagnostics = {}, {}, {}, []
+    evaluated = set()
     pending = [("openqml", selected_extras)]
     while pending:
         name, extras = pending.pop()
@@ -150,6 +153,16 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
             ):
                 continue
             child = canonicalize_name(requirement.name)
+            identity = (
+                key,
+                child,
+                frozenset(requirement.extras),
+                requirement.specifier,
+                requirement.url,
+            )
+            if identity in evaluated:
+                continue
+            evaluated.add(identity)
             if child not in distributions:
                 try:
                     distributions[child] = metadata.distribution(requirement.name)
@@ -184,6 +197,11 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
             pending.append((requirement.name, frozenset(requirement.extras)))
     integrations = {}
     for package, module in _INTEGRATIONS.items():
+        integration = package if package.startswith("cuquantum-python-") else module
+        extra = {
+            "cuquantum-python-cu12": "cuquantum",
+            "cuquantum-python-cu13": "cuquantum-cu13",
+        }.get(package, module)
         entry = dependencies.get(package)
         required = entry is not None
         if entry is None:
@@ -192,19 +210,19 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
                 entry = {"status": "installed", "version": installed.version}
             except metadata.PackageNotFoundError:
                 entry = {"status": "not_installed"}
-        integrations[module] = {
+        integrations[integration] = {
             **entry,
             "required": required,
-            "install_command": install_hint(module),
+            "install_command": install_hint(extra),
         }
         if check_imports and entry["status"] == "installed":
             probe = _probe_import(module, import_timeout)
-            integrations[module]["import"] = probe
+            integrations[integration]["import"] = probe
             if probe["status"] != "ok":
                 diagnostics.append(
                     {
                         "code": "INTEGRATION_RUNTIME_PROBE_FAILED",
-                        "integration": module,
+                        "integration": integration,
                         "severity": "error" if required else "warning",
                     }
                 )

@@ -75,6 +75,8 @@ def _estimator_result(results, metadata):
         raise BackendError("Estimator returned an unexpected number of PUB results.")
     for indices, pub in zip(layouts, results, strict=True):
         data = np.asarray(pub.data.evs)
+        if len(indices) == 1 and data.shape == (len(active),):
+            data = data[:, None]
         if data.shape != (len(active), len(indices)) or data.dtype.kind not in "fiu":
             raise BackendError("Estimator returned an unexpected PUB broadcast shape or dtype.")
         output[np.ix_(indices, active)] = data.T
@@ -97,10 +99,12 @@ def _sampler_result(results, metadata):
         raise BackendError("Sampler returned an unexpected number of PUB results.")
     output = [None] * rows
     for indices, pub in zip(layouts, results, strict=True):
-        if pub.data.c.shape != (len(indices),):
+        counts_data = pub.data.c
+        scalar = len(indices) == 1 and counts_data.shape == ()
+        if not scalar and counts_data.shape != (len(indices),):
             raise BackendError("Sampler returned an unexpected PUB broadcast shape.")
         for i, row in enumerate(indices):
-            counts = pub.data.c.get_counts((i,))
+            counts = counts_data.get_counts() if scalar else counts_data.get_counts((i,))
             width = metadata["widths"][row]
             sample_width = metadata.get("sample_widths", metadata["widths"])[row]
             writes = metadata["known_writes"][row] if "known_writes" in metadata else ()
@@ -240,7 +244,11 @@ class QiskitEstimatorBackend:
             object.__setattr__(
                 self,
                 "capabilities",
-                replace(self.capabilities, exact_expectations=False, bounded_expectations=False),
+                replace(
+                    self.capabilities,
+                    exact_expectations=False,
+                    bounded_expectations=not self.mitigated,
+                ),
             )
         object.__setattr__(self, "_cache", CircuitCache(self.cache_size))
         object.__setattr__(self, "_readouts", CircuitCache(self.cache_size))
@@ -261,9 +269,9 @@ class QiskitEstimatorBackend:
         V2 estimators accept precision; providers may allocate additional shots
         for randomization/mitigation. Quote callbacks must include that overhead.
         """
-        from ..ir.core import integer
+        from ..runtime._validation import validate_shots
 
-        shots = integer(shots, "shots", 1)
+        shots = validate_shots(shots)
         configured = replace(self, precision=shots**-0.5)
         object.__setattr__(configured, "_cache", self._cache)
         object.__setattr__(configured, "_readouts", self._readouts)
@@ -336,6 +344,10 @@ class QiskitEstimatorBackend:
                 return native, tuple(operators)
 
             _, mapped = self._readouts.get((id(native), submitted), compile_readouts)
+            if not native.num_parameters:
+                pubs.extend((native, list(mapped), None) for _ in rows)
+                layouts.extend((row,) for row in rows)
+                continue
             values = binding_matrix(bindings, (p.name for p in native.parameters), rows=len(rows))
             # Observable (M,1) and parameter (B,) shapes broadcast to (M,B).
             pubs.append((native, [[operator] for operator in mapped], values))
@@ -421,6 +433,10 @@ class QiskitSamplerBackend:
                     return self.pass_manager.run(native)
 
             native = self._cache.get(prototype, compile_circuit)
+            if not native.num_parameters:
+                jobs.extend((native, None) for _ in rows)
+                layouts.extend((row,) for row in rows)
+                continue
             values = binding_matrix(bindings, (p.name for p in native.parameters), rows=len(rows))
             jobs.append((native, values))
             layouts.append(rows)

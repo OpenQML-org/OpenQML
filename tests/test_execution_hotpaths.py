@@ -116,7 +116,8 @@ def test_numpy_local_views_never_gather_input(wires, monkeypatch):
 
 
 @pytest.mark.parametrize("wires", [(9,), (0,), (0, 9), (9, 0), (8, 9)])
-def test_native_cpu_local_gates_match_numpy_with_ordered_wires(wires, monkeypatch):
+@pytest.mark.parametrize("batched", [False, True])
+def test_native_cpu_local_gates_match_numpy_with_ordered_wires(wires, batched, monkeypatch):
     import openqml.simulator as sim
 
     kernel = pytest.importorskip("openqml.sim._cpu_kernels")
@@ -125,6 +126,9 @@ def test_native_cpu_local_gates_match_numpy_with_ordered_wires(wires, monkeypatc
     dimension = 1 << len(wires)
     dense = rng.normal(size=(dimension, dimension)) + 1j * rng.normal(size=(dimension, dimension))
     sparse = np.roll(np.eye(dimension, dtype=complex), 1, axis=1)
+    if batched:
+        dense = np.stack((dense, dense.conj().T))
+        sparse = np.stack((sparse, sparse.T))
     with monkeypatch.context() as context:
         context.setattr(sim, "_cpu_kernels", None)
         expected = [sim._apply_numpy(state, matrix, wires, 10) for matrix in (dense, sparse)]
@@ -132,7 +136,7 @@ def test_native_cpu_local_gates_match_numpy_with_ordered_wires(wires, monkeypatc
     original = kernel.apply
 
     def record(*args):
-        calls.append(args[-2:])
+        calls.append(args[3:5])
         return original(*args)
 
     monkeypatch.setattr(kernel, "apply", record)

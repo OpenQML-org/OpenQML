@@ -9,11 +9,11 @@ matrix-free constrained solve refines it and supplies piecewise implicit AD.
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from ..compute.kernel import _torch_compiling, compute_operation
+from ..compute.kernel import _torch_capturing, _torch_compiling, compute_operation
 from ..errors import ConvergenceError, ValidationError, _require_instance
 from ..ir.core import integer
 from ..ir.parameters import real
-from ._array import Ops, admission, machine_epsilon, rows
+from ._array import Ops, admission, financial_precision, machine_epsilon, rows
 from ._linear import linear_solve, matmat
 from .projection import _prox
 from .risk import FactorRisk, prepare_risk
@@ -88,6 +88,7 @@ class AllocationPlan:
         )
 
     @compute_operation
+    @financial_precision
     def solve(self, mean, risk, *, previous=None, caps=1, fees=0, budget=1, warm_start=None):
         _require_instance(risk, FactorRisk, "risk")
         ops = Ops(mean, *risk, previous, caps, fees, budget, warm_start)
@@ -154,8 +155,8 @@ class AllocationPlan:
                 eps,
             )
 
-        compiling = ops.name == "torch" and _torch_compiling()
-        if warm_start is None or compiling:
+        capturing = ops.name == "torch" and _torch_capturing(linear)
+        if warm_start is None or capturing:
             candidate, residual, converged = cold()
         else:
             seed = ops.stop(ops.broadcast(ops.real(warm_start), shape))
@@ -335,10 +336,11 @@ class AllocationPlan:
             counter = xp.zeros((), dtype=xp.int64, device=linear.device)
             carried = (counter, initial_state[0], initial_state[1].clone(), *initial_state[2:])
             return xp.while_loop(condition, body, carried)[1]
+        capturing = ops.name == "torch" and _torch_capturing(linear)
         state = initial_state
         for iteration in range(self.max_iterations):
             state = advance(state)
-            if iteration % 16 == 15 and not (ops.name == "torch" and _torch_compiling()):
+            if iteration % 16 == 15 and not capturing:
                 if bool(xp.all(state[3] <= threshold)):
                     break
         return state[0]

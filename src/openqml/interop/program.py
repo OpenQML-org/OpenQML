@@ -6,8 +6,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..errors import ConversionError, MissingDependencyError, ValidationError, conversion_error
+from ..errors import (
+    ConversionError,
+    MissingDependencyError,
+    ValidationError,
+    _require_mapping,
+    conversion_error,
+)
 from ..ir.core import Circuit
+from ..ir.parameters import real
 from ._qasm import DEFAULT_MAX_REGISTER_BITS
 
 
@@ -132,6 +139,7 @@ class QuantumProgram:
         )
 
     def bind(self, bindings):
+        _require_mapping(bindings)
         if self.framework == "qiskit":
             lookup = {p.name: p for p in self.native.parameters}
             unknown = set(bindings) - set(lookup)
@@ -139,12 +147,22 @@ class QuantumProgram:
                 raise conversion_error("PARAMETER_BINDING", f"Unknown parameters: {unknown}")
             return replace(
                 self,
-                native=self.native.assign_parameters({lookup[k]: v for k, v in bindings.items()}),
+                native=self.native.assign_parameters(
+                    {lookup[k]: real(v) for k, v in bindings.items()}
+                ),
             )
         if self.framework == "cirq":
             import cirq
 
-            return replace(self, native=cirq.resolve_parameters(self.native, bindings))
+            unknown = set(bindings) - cirq.parameter_names(self.native)
+            if unknown:
+                raise conversion_error("PARAMETER_BINDING", f"Unknown parameters: {unknown}")
+            return replace(
+                self,
+                native=cirq.resolve_parameters(
+                    self.native, {k: real(v) for k, v in bindings.items()}
+                ),
+            )
         if self.framework == "ir":
             return replace(self, native=self.native.bind(bindings))
         if self.framework != "pennylane":

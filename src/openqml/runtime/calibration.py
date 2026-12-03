@@ -90,6 +90,8 @@ class CalibrationModel:
             times = tuple(real(t) for t in _as_tuple(times, "coherence times"))
             if len(times) != 2 or any(t <= 0 for t in times):
                 raise ValidationError("Coherence requires positive (T1,T2) seconds.")
+            if times[1] / 2 > times[0]:
+                raise ValidationError("Transverse coherence T2 cannot exceed twice T1.")
             coherence[wire] = times
         for name, value in (("gates", gates), ("readout", readout), ("coherence", coherence)):
             object.__setattr__(self, name, MappingProxyType(value))
@@ -99,8 +101,9 @@ class CalibrationModel:
             raise ValidationError(
                 "Noise estimation requires a statically scheduled unitary IR circuit."
             )
+        observables = _as_tuple(observables, "observables")
         measured = set()
-        for observable in _as_tuple(observables, "observables"):
+        for observable in observables:
             for term in _pauli_terms(observable):
                 if isinstance(term, PauliString):
                     width = len(term.paulis)
@@ -112,13 +115,20 @@ class CalibrationModel:
                     raise ValidationError("Observable and physical circuit widths differ.")
                 if term.coefficient:
                     measured.update(i for i, _ in _pauli_sites(term))
-        finish, log_success = {}, 0.0
+        from ..sim.readout import _causal_cone
+
+        relevant = (
+            frozenset(_causal_cone(circuit, measured)[0])
+            if observables
+            else range(len(circuit.operations))
+        )
+        finish, exposure, log_success = {}, {}, 0.0
 
         def add_error(error):
             nonlocal log_success
             log_success += math.log1p(-error) if error < 1 else -math.inf
 
-        for op in circuit.operations:
+        for index, op in enumerate(circuit.operations):
             if op.name == "barrier" or (op.name == "id" and (op.name, op.qubits) not in self.gates):
                 if op.name == "barrier" and op.qubits:
                     end = max((finish.get(q, 0) for q in op.qubits), default=0)
@@ -131,18 +141,21 @@ class CalibrationModel:
                     f"Missing physical gate calibration for {(op.name, op.qubits)}."
                 ) from exc
             start = max((finish.get(q, 0) for q in op.qubits), default=0)
-            finish.update(dict.fromkeys(op.qubits, start + calibration.seconds))
-            add_error(calibration.error)
-        circuit_end = max(finish.values(), default=0)
+            stop = start + calibration.seconds
+            finish.update(dict.fromkeys(op.qubits, stop))
+            if index in relevant:
+                exposure.update(dict.fromkeys(op.qubits, stop))
+                add_error(calibration.error)
+        readout_start = max((finish.get(wire, 0) for wire in measured), default=0)
         for wire in measured:
             if wire not in self.readout:
                 raise ValidationError(f"Missing readout calibration for physical wire {wire}.")
             calibration = self.readout[wire]
             add_error(calibration.error)
-            finish[wire] = circuit_end + calibration.seconds
-        for wire, duration in finish.items():
-            if not math.isfinite(duration):
-                raise ValidationError("Calibrated circuit duration exceeds finite precision.")
+            finish[wire] = exposure[wire] = readout_start + calibration.seconds
+        if any(not math.isfinite(duration) for duration in finish.values()):
+            raise ValidationError("Calibrated circuit duration exceeds finite precision.")
+        for wire, duration in exposure.items():
             if duration and wire in self.coherence:
                 t1, t2 = self.coherence[wire]
                 log_success -= (duration / t1) / 6 + (duration / t2) / 3

@@ -5,6 +5,21 @@ from dataclasses import replace
 from ...ir.parameters import Expression
 
 
+def _reads_before_measurement(body, measured, written):
+    written = written.copy()
+    for operation in body.operations:
+        condition = operation.condition
+        if condition is not None and (measured - written).intersection(condition.bits):
+            return True
+        if operation.name == "measure":
+            written.update(operation.clbits)
+        elif operation.name == "if_else" and any(
+            _reads_before_measurement(block, measured, written) for block in operation.blocks
+        ):
+            return True
+    return False
+
+
 def repeat_forms(circuit):
     forms, written = {}, set()
     for index, op in enumerate(circuit.operations):
@@ -29,6 +44,7 @@ def repeat_forms(circuit):
                 and len(condition.bits) <= 10
                 and measured.issuperset(condition.bits)
                 and not body.has_runtime_control
+                and not _reads_before_measurement(body, measured, set())
                 and (not inverted or (condition.value == 0 and written.isdisjoint(condition.bits)))
             ):
                 forms[index] = body, condition, inverted

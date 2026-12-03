@@ -1,5 +1,8 @@
 """Qiskit QuantumCircuit <-> IR, preserving wire indices, angles and global phase."""
 
+import math
+from numbers import Real
+
 from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir.core import CHANNEL_GATES, Circuit, ClassicalCondition, Operation
 from ...ir.parameters import Expression
@@ -10,7 +13,23 @@ def _angle(value, location):
     parameters = getattr(value, "parameters", set())
     if not parameters:
         return Expression(constant=numeric(value, location))
-    return sympy_expression(value.sympify(), location)
+    try:
+        symbolic = value.sympify()
+    except (AttributeError, TypeError, NotImplementedError):
+        symbolic = NotImplemented
+    if symbolic is not NotImplemented:
+        return sympy_expression(symbolic, location)
+    from qiskit.circuit import Parameter as QiskitParameter
+
+    from ...ir.parameters import Parameter
+    from .openqasm import _angle as parse_angle
+
+    renamed = {
+        parameter: QiskitParameter(f"_oq_{index}")
+        for index, parameter in enumerate(sorted(parameters, key=lambda item: item.name))
+    }
+    symbols = {encoded.name: Parameter(original.name) for original, encoded in renamed.items()}
+    return parse_angle(str(value.subs(renamed)), symbols, location).substitute(symbols)
 
 
 def from_qiskit(
@@ -240,7 +259,13 @@ def from_qiskit(
             if len(blocks) == 1:
                 blocks.append(Circuit(width))
             try:
-                condition = _condition(op.condition, native, location)
+                condition = _condition(
+                    op.condition,
+                    native,
+                    location,
+                    max_depth=max_depth,
+                    max_operations=max_operations - used,
+                )
             except ConversionError:
                 if isinstance(op.condition, tuple):
                     raise
@@ -538,7 +563,12 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
                 elif node.op == "div":
                     converted = args[0] / args[1]
                 elif node.op == "pow":
-                    converted = args[0] ** args[1]
+                    base, exponent = args
+                    converted = (
+                        (math.log(base) * exponent).exp()
+                        if isinstance(base, Real) and base > 0 and node.args[1].parameters
+                        else base**exponent
+                    )
                 elif node.op == "sqrt":
                     converted = args[0] ** 0.5
                 else:
@@ -610,7 +640,7 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
     return native
 
 
-def _condition(value, native, location):
+def _condition(value, native, location, *, max_depth=64, max_operations=100_000):
     from qiskit.circuit import CircuitError, Clbit
 
     if isinstance(value, tuple) and len(value) == 2:
@@ -626,15 +656,25 @@ def _condition(value, native, location):
             raise conversion_error("CLASSICAL_CONDITION", str(exc), location) from exc
     from qiskit.circuit.classical import expr
 
-    assignments = {}
-
-    def visit(node):
+    assignments, pending, visited = {}, [(value, 0)], 0
+    while pending:
+        node, depth = pending.pop()
+        visited += 1
+        if visited > max_operations or depth > max_depth:
+            raise conversion_error(
+                "CLASSICAL_EXPRESSION_DEPTH",
+                "Classical condition exceeds its depth or operation budget.",
+                location,
+            )
         if isinstance(node, expr.Binary) and node.op.name == "LOGIC_AND":
-            visit(node.left)
-            visit(node.right)
-            return
+            pending.extend(((node.right, depth + 1), (node.left, depth + 1)))
+            continue
         expected = 1
         if isinstance(node, expr.Binary) and node.op.name == "EQUAL":
+            if depth >= max_depth:
+                raise conversion_error(
+                    "CLASSICAL_EXPRESSION_DEPTH", "Classical condition exceeds max_depth.", location
+                )
             left, right = node.left, node.right
             if isinstance(left, expr.Value):
                 left, right = right, left
@@ -654,7 +694,6 @@ def _condition(value, native, location):
             )
         assignments[index] = expected
 
-    visit(value)
     bits = tuple(sorted(assignments))
     return ClassicalCondition(bits, sum(assignments[bit] << i for i, bit in enumerate(bits)))
 

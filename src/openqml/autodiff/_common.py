@@ -80,14 +80,15 @@ def _binding_columns(bindings, symbols, batch_size, *, label):
             arrays = {name: _numpy_value(value) for name, value in bindings.items()}
             if any(value.ndim > 1 or value.dtype.kind not in "iuf" for value in arrays.values()):
                 raise ValueError("Binding columns require real scalars or vectors.")
+            arrays = {name: value.astype(float, copy=False) for name, value in arrays.items()}
+            if any(not np.isfinite(value).all() for value in arrays.values()):
+                raise ValueError("Binding columns must be finite.")
             shape = np.broadcast_shapes(*(value.shape for value in arrays.values()))
             count = (shape[0] if shape else 1) if batch_size is None else batch_size
             columns = {
                 name: np.array(np.broadcast_to(value, (count,)), dtype=float, copy=True)
                 for name, value in arrays.items()
             }
-            if any(not np.isfinite(value).all() for value in columns.values()):
-                raise ValueError("Binding columns must be finite.")
         except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
             raise ValidationError(
                 f"{label} binding columns require broadcastable finite real vectors."

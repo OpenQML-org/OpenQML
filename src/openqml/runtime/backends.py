@@ -171,10 +171,13 @@ def _has_mid_measurement(circuit):
             stack.append((body, True))
             stack.extend((child, False) for op in body.operations for child in op.blocks)
             continue
-        measured, middle = False, False
+        measured, middle = set(), False
         for op in body.operations:
             if op.name == "measure":
-                measured = True
+                if measured.intersection(op.qubits):
+                    middle = True
+                    break
+                measured.update(op.qubits)
             elif op.name not in {"barrier", "classical_set", "break_loop", "continue_loop"}:
                 if measured:
                     middle = True
@@ -182,7 +185,7 @@ def _has_mid_measurement(circuit):
                 for child in op.blocks:
                     seen, inside = summaries[id(child)]
                     measured |= seen
-                    middle |= inside or (seen and op.name == "while_loop")
+                    middle |= inside or bool(seen and op.name == "while_loop")
         summaries[key] = measured, middle
     return summaries[id(circuit)][1]
 
@@ -273,6 +276,7 @@ _BUILTIN_NAMES = frozenset(
         "auto",
         "cpu",
         "gpu",
+        "cuquantum",
         "mps",
         "stabilizer",
     }
@@ -377,6 +381,10 @@ def _make_builtin(backend):
         from ..sim._cuda import CUDABackend
 
         return CUDABackend()
+    if backend == "cuquantum":
+        from ..sim._cuquantum import CuQuantumBackend
+
+        return CuQuantumBackend()
     if backend in {"aer", "aer-mps", "aer-density", "aer-stabilizer"}:
         from ..interop.aer import AerBackend
 

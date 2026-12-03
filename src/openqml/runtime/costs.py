@@ -450,14 +450,10 @@ def select_cost(costs, policy):
     ]
     weights = (policy.time_weight, policy.cost_weight, policy.error_weight)
     scale = max(weights) or 1
-    lo = tuple(min(values[i][k] for i in frontier) for k in range(3))
-    span = tuple(max(values[i][k] for i in frontier) - lo[k] for k in range(3))
+    references = (policy.max_seconds or 1, policy.max_cost or 1, policy.max_rmse or 1)
 
     def score(i):
-        v = [
-            (w / scale) * ((values[i][k] - lo[k]) / span[k]) if span[k] else 0
-            for k, w in enumerate(weights)
-        ]
+        v = [(w / scale) * (values[i][k] / references[k]) for k, w in enumerate(weights)]
         return max(v) + 1e-6 * sum(v), i
 
     ranked = tuple(sorted(frontier, key=score))

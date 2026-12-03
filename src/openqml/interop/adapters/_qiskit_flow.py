@@ -120,7 +120,9 @@ class _Lowering:
         from .qiskit import _condition
 
         try:
-            condition = _condition(value, native, location)
+            condition = _condition(
+                value, native, location, max_depth=self.max_depth, max_operations=self.limit
+            )
         except ConversionError:
             if isinstance(value, tuple):
                 raise

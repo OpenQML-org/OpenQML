@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass, field
 
 from ..autodiff._common import _observables
-from ..errors import MissingDependencyError, ResourceError, ValidationError
+from ..errors import MissingDependencyError, ResourceError, ValidationError, _require_mapping
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import integer
 from ..ir.observables import Hamiltonian, PauliString
@@ -353,6 +353,8 @@ class TensorNetworkPlan:
         batch_chunk_size=None,
     ):
         """Evaluate readouts; optionally return forward execution/cache counters."""
+        if bindings is not None:
+            _require_mapping(bindings)
         if type(return_report) is not bool:
             raise ValidationError("return_report must be a boolean.")
         if batch_chunk_size is not None:

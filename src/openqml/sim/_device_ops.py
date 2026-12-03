@@ -19,7 +19,7 @@ def _has_triton():
 
 
 def supports_device_kernel(state, matrix, torch):
-    return (
+    eligible = (
         state.is_cuda
         and not _torch_capturing(state)
         and state.dtype in (torch.complex64, torch.complex128)
@@ -28,15 +28,21 @@ def supports_device_kernel(state, matrix, torch):
             or (
                 matrix.device == state.device
                 and matrix.dtype == state.dtype
-                and not isinstance(matrix, torch._subclasses.FakeTensor)
+                and not _torch_capturing(matrix)
             )
         )
         and torch.version.cuda is not None
         and torch.autograd.forward_ad.unpack_dual(state).tangent is None
         and (matrix is None or torch.autograd.forward_ad.unpack_dual(matrix).tangent is None)
         and _has_triton()
-        and torch.cuda.get_device_capability(state.device)[0] >= 8
     )
+    if not eligible:
+        return False
+    with torch.cuda.device(state.device):
+        return (
+            not torch.cuda.is_current_stream_capturing()
+            and torch.cuda.get_device_capability(state.device)[0] >= 8
+        )
 
 
 def matrix_cotangent(state, cotangent, wires, width, ops, matrix_shape=None):

@@ -65,6 +65,22 @@ def test_repeated_cold_cache_hessians_and_eager_gradients_never_escape_transform
         pytest.fail("Unexpected result.")
 
 
+def test_fake_tensor_dispatch_never_populates_the_eager_pauli_cache():
+    torch = pytest.importorskip("torch")
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    from openqml.sim.dense import _torch_cached_pauli_plan, _torch_pauli_plan
+
+    _torch_cached_pauli_plan.cache_clear()
+    with FakeTensorMode():
+        shaped = _torch_pauli_plan("YX", torch.device("cpu"), torch.complex128)
+        if not isinstance(shaped[0], FakeTensor):
+            pytest.fail("Readout constants must belong to the active dispatch mode.")
+    eager = _torch_pauli_plan("YX", torch.device("cpu"), torch.complex128)
+    if any(isinstance(value, FakeTensor) for value in eager):
+        pytest.fail("The eager cache retained a tracing tensor.")
+
+
 def test_ordinary_device_readout_plans_still_reuse_cached_constants():
     torch = pytest.importorskip("torch")
     from openqml.simulator import _torch_cached_pauli_plan, _torch_pauli_plan

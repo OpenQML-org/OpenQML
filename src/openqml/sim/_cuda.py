@@ -8,8 +8,9 @@ from threading import RLock
 import numpy as np
 
 from ..compute.kernel import memory_budget
-from ..errors import ConversionError, ResourceError, ValidationError, _require_choice
+from ..errors import BackendError, ConversionError, ResourceError, ValidationError, _require_choice
 from ..interop._parameter_batches import CircuitCache, binding_matrix, parameter_batches
+from ..ir.parameters import _ParameterColumns
 from ..runtime.backends import BackendCapabilities
 
 
@@ -25,6 +26,10 @@ def _native_parameter_matrix(bindings, start, stop, like, names=None):
         if names == tuple(bindings)
         else np.stack([bindings[name][start:stop] for name in names], axis=-1)
     )
+    if like.dtype == torch.float32:
+        limit = np.finfo(np.float32).max
+        if values.max(initial=0) > limit or values.min(initial=0) < -limit:
+            raise ValidationError("Circuit parameter exceeds the GPU working precision.")
     host = torch.from_numpy(np.ascontiguousarray(values))
     return host.to(device=like.device, dtype=like.dtype, non_blocking=True)
 
@@ -33,7 +38,7 @@ def _native_parameters(bindings, start, stop, like):
     if not bindings:
         return {}
     packed = _native_parameter_matrix(bindings, start, stop, like)
-    return {name: packed[:, i] for i, name in enumerate(bindings)}
+    return _ParameterColumns((name, packed[:, i]) for i, name in enumerate(bindings))
 
 
 def _draw_born_indices(probabilities, shots, generator):
@@ -43,11 +48,13 @@ def _draw_born_indices(probabilities, shots, generator):
         return torch.multinomial(probabilities, shots, replacement=True, generator=generator)
     cdf = probabilities.cumsum(dim=-1, dtype=torch.float64)
     total = cdf[..., -1:]
+    if not bool((torch.isfinite(total) & (total > 0)).all()):
+        raise BackendError("CUDA sampling requires finite, positive probability mass in each row.")
     draws = torch.rand(
         (*cdf.shape[:-1], shots), dtype=cdf.dtype, device=cdf.device, generator=generator
     )
     draws = torch.minimum(draws * total, torch.nextafter(total, torch.zeros_like(total)))
-    return torch.searchsorted(cdf, draws, right=True)
+    return torch.searchsorted(cdf, draws, right=True).clamp_max_(probabilities.shape[-1] - 1)
 
 
 def _cuda_native_context(backend):
@@ -378,20 +385,49 @@ class CUDABackend:
                         output[list(selected)] = values.cpu().numpy()
         return output.cpu().numpy() if resident else output
 
+    def _state(self, circuit, bindings, batch_shape, like, options, *, fusion=True):
+        from .dense import statevector
+
+        return statevector(
+            circuit,
+            bindings,
+            backend="torch",
+            like=like,
+            max_qubits=options.max_qubits,
+            max_memory_mb=options.max_memory_mb,
+            batch_shape=batch_shape,
+            fusion=fusion,
+        )
+
+    def _state_batches(self, circuits, like, options, *, extra_bytes_per_row=0):
+        from .dense import _resource_check
+
+        budget = int(memory_budget(options.max_memory_mb) * 2**20)
+        for rows, prototype, bindings in parameter_batches(
+            circuits, options.max_memory_mb, preserve_phase=True
+        ):
+            _resource_check(
+                prototype, options.max_qubits, options.max_memory_mb, itemsize=self._state_itemsize
+            )
+            per_row = (
+                (4 * self._state_itemsize << prototype.num_qubits)
+                + 16 * len(bindings)
+                + extra_bytes_per_row
+            )
+            chunk = budget // per_row
+            if not chunk:
+                raise ResourceError("One CUDA statevector row exceeds max_memory_mb.")
+            for start in range(0, len(rows), chunk):
+                selected = rows[start : start + chunk]
+                local = _native_parameters(bindings, start, start + len(selected), like)
+                yield selected, self._state(prototype, local, (len(selected),), like, options)
+
     def run(self, circuit, *, options):
         import torch
 
-        from .dense import statevector
-
         options = self._options(options)
         with torch.no_grad():
-            state = statevector(
-                circuit,
-                backend="torch",
-                like=self._like(),
-                max_qubits=options.max_qubits,
-                max_memory_mb=options.max_memory_mb,
-            )
+            state = self._state(circuit, None, None, self._like(), options)
         return state.cpu().numpy()
 
     def run_batch(self, circuits, *, options):
@@ -399,34 +435,19 @@ class CUDABackend:
             return []
         import torch
 
-        from ..compute.kernel import get_compute_kernel
-        from .batch import _vectorized_states
-        from .dense import _dense_capacity, _resource_check
-
         options = self._options(options)
+        from .dense import _resource_check
+
         for circuit in circuits:
             _resource_check(
                 circuit, options.max_qubits, options.max_memory_mb, itemsize=self._state_itemsize
             )
-        width = max(c.num_qubits for c in circuits)
-        budget = get_compute_kernel()._prepare_budget(options.max_memory_mb)
-        chunk = _dense_capacity(width, budget, self._state_itemsize)
-        output = []
+        output = [None] * len(circuits)
         like = self._like()
         with torch.no_grad():
-            for start in range(0, len(circuits), chunk):
-                states = _vectorized_states(
-                    circuits[start : start + chunk], options, backend="torch", like=like
-                )
-                if isinstance(states, torch.Tensor):
-                    output.extend(states.cpu().numpy())
-                else:
-                    sizes = [state.numel() for state in states]
-                    packed = torch.cat([state.reshape(-1) for state in states]).cpu().numpy()
-                    offset = 0
-                    for state, size in zip(states, sizes, strict=True):
-                        output.append(packed[offset : offset + size].reshape(state.shape))
-                        offset += size
+            for rows, states in self._state_batches(circuits, like, options):
+                for row, value in zip(rows, states.cpu().numpy(), strict=True):
+                    output[row] = value
         return output
 
     def run_density(self, circuit, *, options):
@@ -451,7 +472,6 @@ class CUDABackend:
 
         from ..runtime._validation import validate_shots
         from ..runtime.backends import check_effects
-        from .dense import statevector
 
         shots = validate_shots(shots)
         options = self._options(options)
@@ -491,15 +511,7 @@ class CUDABackend:
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]
                     parameters = _native_parameters(bindings, start, start + chunk, like)
-                    state = statevector(
-                        prototype,
-                        parameters,
-                        backend="torch",
-                        like=like,
-                        max_qubits=options.max_qubits,
-                        max_memory_mb=options.max_memory_mb,
-                        batch_shape=(len(selected),),
-                    )
+                    state = self._state(prototype, parameters, (len(selected),), like, options)
                     indices = _draw_born_indices(state.abs().square(), shots, generator)
                     masks = [layouts[row][1] for row in selected]
                     if any(mask != states - 1 for mask in masks):

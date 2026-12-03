@@ -1,6 +1,7 @@
 """Failure boundaries, true residuals, scope isolation and submitted-job recovery."""
 
 import asyncio
+import pickle
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -238,6 +239,47 @@ def test_qpu_breaker_rejects_new_work_before_submission_and_recovers():
     breaker.success()
     if not (breaker.available()):
         pytest.fail("Unexpected result.")
+
+
+def test_provider_wait_reuses_the_inflight_result_and_honors_its_deadline():
+    finished = threading.Event()
+    calls = []
+
+    def result():
+        calls.append(1)
+        if not finished.wait(5):
+            raise TimeoutError("Provider did not finish.")
+        return 42
+
+    pending = PendingJob(
+        SimpleNamespace(result=result),
+        lambda value, _: value,
+        backend="slow-provider",
+        metadata={},
+        policy=oq.RecoveryPolicy(max_attempts=1, max_elapsed=0.05),
+    )
+    try:
+        with pytest.raises(oq.BackendJobError, match="result failed"):
+            pending.result()
+    finally:
+        finished.set()
+    if pending.result() != 42 or len(calls) != 1:
+        pytest.fail("A new wait must join the outstanding provider result.")
+
+
+def test_half_open_breaker_preserves_probe_and_ignores_old_jobs():
+    breaker = CircuitBreaker(oq.RecoveryPolicy(failure_threshold=1, cooldown_seconds=0))
+    old = breaker.acquire()
+    breaker.failure(old)
+    restored = pickle.loads(pickle.dumps(breaker))
+    probe = restored.acquire()
+    restored = pickle.loads(pickle.dumps(restored))
+    restored.failure(old)
+    if restored.available():
+        pytest.fail("An earlier job released an active probe.")
+    restored.success(probe)
+    if not restored.available():
+        pytest.fail("The active probe must be able to close the breaker.")
 
 
 def test_qpu_breaker_observes_async_result_failures():

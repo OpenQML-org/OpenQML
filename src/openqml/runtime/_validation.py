@@ -56,14 +56,17 @@ def invoke(device, method, *args, **kwargs):
 
 def validate_state(value, circuit):
     try:
-        state = np.asarray(value, dtype=np.complex128)
+        raw = np.asarray(value)
+        state = raw.astype(np.complex128, copy=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise BackendError("Backend returned nonnumeric state data.") from exc
     if state.shape != (2**circuit.num_qubits,) or not np.isfinite(state).all():
         raise BackendError("Backend returned an invalid state shape or values.")
-    tolerance = get_compute_kernel().policy.validation_atol
+    tolerance = get_compute_kernel().policy.validation_atol / 2
+    if raw.dtype in (np.dtype("complex64"), np.dtype("float32")):
+        tolerance = max(tolerance, 64 * np.finfo(np.float32).eps)
     norm = get_compute_kernel().norm(state)
-    if not np.isfinite(norm) or not np.isclose(norm, 1, atol=tolerance / 2, rtol=0):
+    if not np.isfinite(norm) or not np.isclose(norm, 1, atol=tolerance, rtol=0):
         raise BackendError("Backend returned an unnormalized state.")
     return state
 

@@ -104,8 +104,11 @@ class IQPQuantumLayer(nn.Module):
         if weights.device != inputs.device:
             raise ValidationError("IQP weights and inputs must share a device.")
         shape = torch.broadcast_shapes(weights.shape[:-1], inputs.shape[:-1])
-        w = weights.expand(shape + (self.graph.num_coordinates,))
-        x = inputs.expand(shape + (self.graph.num_qubits,)).to(w.dtype)
+        dtype = torch.promote_types(weights.dtype, inputs.dtype)
+        if dtype in (torch.float16, torch.bfloat16):
+            dtype = torch.float32
+        w = weights.to(dtype).expand(shape + (self.graph.num_coordinates,))
+        x = inputs.to(dtype).expand(shape + (self.graph.num_qubits,))
         n = self.graph.num_qubits
         coordinates = torch.cat((w[..., :n] + x, w[..., n:]), dim=-1)
         return self.readout(coordinates).to(inputs.dtype)

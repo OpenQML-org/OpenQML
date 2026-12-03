@@ -36,7 +36,11 @@ def _tensor_tree(value, arrays):
 
     if isinstance(value, torch.Tensor):
         index = len(arrays)
-        arrays.append(value.detach().cpu().numpy())
+        host = value.detach().cpu()
+        if host.dtype == torch.bfloat16:
+            arrays.append(host.contiguous().view(torch.int16).numpy())
+            return {"bfloat16": index}
+        arrays.append(host.numpy())
         return {"tensor": index}
     if value is None or type(value) in {bool, int, float, str}:
         return {"scalar": value}
@@ -61,12 +65,17 @@ def _restore_tree(tree, arrays, seen):
     if not isinstance(tree, dict) or len(tree) != 1:
         raise ValidationError("Malformed training-state tree.")
     kind, value = next(iter(tree.items()))
-    if kind == "tensor":
+    if kind in {"tensor", "bfloat16"}:
         index = integer(value, "tensor index")
         if index in seen:
             raise ValidationError("Training-state tensor indices must be unique.")
         seen.add(index)
-        return torch.from_numpy(arrays[f"array_{index}"])
+        array = arrays[f"array_{index}"]
+        if kind == "bfloat16":
+            if array.dtype != np.dtype("int16"):
+                raise ValidationError("Malformed bfloat16 training tensor.")
+            return torch.from_numpy(array).view(torch.bfloat16)
+        return torch.from_numpy(array)
     if kind == "scalar" and (value is None or type(value) in {bool, int, float, str}):
         return value
     if kind in {"tuple", "list"} and isinstance(value, list):

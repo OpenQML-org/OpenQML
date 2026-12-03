@@ -44,12 +44,13 @@ def lower_mutable(lowering, native, qmap, cmap, *, depth=0, loop=None, loop_leve
         )
 
     def guarded(condition, true, false, location, facts=None):
+        yes = lowering.prefix(true, lowering.empty)
         node = lowering.guard(
             condition,
             native,
             cmap,
-            lowering.prefix(true, lowering.empty),
-            lowering.prefix(false, lowering.empty),
+            yes,
+            yes if true is false else lowering.prefix(false, lowering.empty),
             location,
             bounds if facts is None else facts,
         )
@@ -188,6 +189,8 @@ def lower_mutable(lowering, native, qmap, cmap, *, depth=0, loop=None, loop_leve
                     else (target, value)
                 )
                 fallback = guarded(condition, payload, fallback, location)
+            if not cases and isinstance(target, expr.Expr):
+                fallback = guarded(target, fallback, fallback, location)
             part = fallback
         elif isinstance(op, WhileLoopOp):
             body = child(

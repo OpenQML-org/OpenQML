@@ -1,13 +1,14 @@
 """Bounded recovery of submitted provider jobs and QPU circuit breaking."""
 
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from inspect import Parameter, signature
 from numbers import Integral
 from sys import modules
-from threading import RLock
+from threading import RLock, Thread
 
 from ..compute.kernel import compute_context, get_compute_kernel
 from ..errors import BackendError, ValidationError
@@ -128,7 +129,8 @@ class PendingJob:
                 self.job_id = None
         self._lock, self._complete, self._value = RLock(), False, None
         self._timeout = None if job is None else self._timeout_mode(job.result)
-        self._breaker = None
+        self._waiter = None
+        self._breaker, self._breaker_ticket, self._breaker_settled = None, None, False
 
     @staticmethod
     def _identifier(job):
@@ -165,18 +167,51 @@ class PendingJob:
                 try:
                     self._value = self._result(loader=loader)
                 except BaseException as exc:
-                    if self._breaker is not None:
-                        if isinstance(exc, BackendJobError) or (
-                            isinstance(exc, Exception) and self.policy.transient(exc)
-                        ):
-                            self._breaker.failure()
-                        else:
-                            self._breaker.abandon_probe()
+                    self._settle_breaker(exc)
                     raise
                 self._complete = True
-                if self._breaker is not None:
-                    self._breaker.success()
+                self._settle_breaker()
             return self._value
+
+    def _settle_breaker(self, error=None):
+        if self._breaker is None or self._breaker_settled:
+            return
+        self._breaker_settled = True
+        if error is None:
+            self._breaker.success(self._breaker_ticket)
+        elif isinstance(error, BackendJobError) or (
+            isinstance(error, Exception) and self.policy.transient(error)
+        ):
+            self._breaker.failure(self._breaker_ticket)
+        else:
+            self._breaker.abandon_probe(self._breaker_ticket)
+
+    def _wait_result(self, timeout):
+        if timeout <= 0:
+            raise TimeoutError("The result wait budget was exhausted.")
+        if self._timeout == "keyword":
+            return self.job.result(timeout=timeout)
+        if self._timeout == "positional":
+            return self.job.result(timeout)
+        # Provider SDKs can expose result() without a timeout. Keep one owned
+        # wait per handle, even when the caller's deadline expires.
+        waiter = self._waiter
+        if waiter is None:
+            waiter, result = Future(), self.job.result
+
+            def read():
+                try:
+                    waiter.set_result(result())
+                except BaseException as error:
+                    waiter.set_exception(error)
+
+            Thread(target=copy_context().run, args=(read,), daemon=True).start()
+            self._waiter = waiter
+        try:
+            return waiter.result(timeout=timeout)
+        finally:
+            if waiter.done():
+                self._waiter = None
 
     def _result(self, *, loader=None):
         if loader is None and self.job is None:
@@ -194,15 +229,12 @@ class PendingJob:
                     result = getattr(restored, "result", None)
                     if not callable(result):
                         raise ValidationError("Retrieved job must provide a callable result().")
+                    if restored is not self.job:
+                        self._waiter = None
                     self.job, self._timeout = restored, self._timeout_mode(result)
                     loader = None
                 remaining = max(0, self.policy.max_elapsed - (time.monotonic() - started))
-                if self._timeout == "keyword":
-                    result = self.job.result(timeout=remaining)
-                elif self._timeout == "positional":
-                    result = self.job.result(remaining)
-                else:
-                    result = self.job.result()
+                result = self._wait_result(remaining)
             except Exception as exc:
                 if loader is not None and isinstance(exc, ValidationError):
                     raise
@@ -295,26 +327,41 @@ class CircuitBreaker:
     def __init__(self, policy):
         self.policy, self.lock = policy, RLock()
         self.failures, self.open_until, self.probe_until = 0, 0.0, 0.0
+        self._generation = 0
 
     def __getstate__(self):
         with self.lock:
+            now = time.monotonic()
             return (
                 self.policy,
                 self.failures,
-                max(0.0, self.open_until - time.monotonic()),
+                max(0.0, self.open_until - now),
                 time.time(),
+                bool(self.open_until),
+                max(0.0, self.probe_until - now),
+                self._generation,
             )
 
     def __setstate__(self, state):
         self.__init__(state[0])
         self.failures = state[1]
         now = time.monotonic()
-        remaining = (
-            state[2] - max(0.0, time.time() - state[3])
-            if len(state) == 4
-            else min(self.policy.cooldown_seconds, state[2] - now)
+        if len(state) >= 4:
+            elapsed = max(0.0, time.time() - state[3])
+            remaining = state[2] - elapsed
+        else:
+            elapsed = 0.0
+            remaining = min(self.policy.cooldown_seconds, state[2] - now)
+        opened = (
+            state[4]
+            if len(state) >= 7
+            else remaining > 0 or (self.failures >= self.policy.failure_threshold)
         )
-        self.open_until = now + remaining if remaining > 0 else 0.0
+        if opened:
+            self.open_until = now + max(0.0, remaining)
+        if len(state) >= 7:
+            self.probe_until = now + state[5] - elapsed if state[5] > elapsed else 0.0
+            self._generation = state[6]
 
     def available(self):
         with self.lock:
@@ -326,20 +373,30 @@ class CircuitBreaker:
             if now < max(self.open_until, self.probe_until):
                 raise BackendUnavailableError("QPU circuit breaker is open; no job was submitted.")
             if self.open_until:
+                self._generation += 1
                 self.probe_until = now + self.policy.max_elapsed
-            return bool(self.open_until)
+            return self._generation
 
-    def abandon_probe(self):
+    def abandon_probe(self, ticket=None):
         with self.lock:
-            self.probe_until = 0.0
+            if self.probe_until and (ticket is None or ticket == self._generation):
+                self.probe_until = 0.0
+                self._generation += 1
 
-    def success(self):
+    def success(self, ticket=None):
         with self.lock:
+            if ticket is not None and ticket != self._generation:
+                return
+            if self.open_until:
+                self._generation += 1
             self.failures, self.open_until, self.probe_until = 0, 0.0, 0.0
 
-    def failure(self):
+    def failure(self, ticket=None):
         with self.lock:
+            if ticket is not None and ticket != self._generation:
+                return
             self.failures += 1
             if self.probe_until or self.failures >= self.policy.failure_threshold:
                 self.open_until = time.monotonic() + self.policy.cooldown_seconds
+                self._generation += 1
             self.probe_until = 0.0

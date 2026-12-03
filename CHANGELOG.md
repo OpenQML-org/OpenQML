@@ -1,5 +1,19 @@
 # Changes
 
+## 0.47.0
+
+- Add the optional NVIDIA cuStateVec backend for batched CUDA statevectors,
+  unitary circuit readouts, and sampling.
+- Group CUDA state batches by circuit topology, preserve row phases, and reuse
+  packed parameter transfers. Keep native Torch precision and device placement
+  consistent during compilation, batching, and training.
+- Apply distinct one- and two-wire matrices per row in the native CPU kernel.
+- Fix provider batch shapes, asynchronous cost accounting, classical loop
+  conversion, and parameter expression export. Include branch and broadcast
+  storage in CPU memory admission.
+- Preserve precision in hybrid layers, bfloat16 model archives, and allocation
+  and risk calculations under Torch autocast.
+
 ## 0.46.4
 
 - Normalize masked CPU graph edges inside Torch compilation and report

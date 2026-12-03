@@ -41,13 +41,20 @@ def _shift_sampler_seed(backend, options):
     while isinstance(backend, (QPUBackend, _ObservedBackend)):
         backend = backend.backend
     if isinstance(backend, ShotBackend):
-        return backend.seed if options["seed"] is None else options["seed"]
-    return None
+        return (backend.seed if options["seed"] is None else options["seed"]), True
+    if not isinstance(backend, str) and not backend.capabilities.deterministic_expectations:
+        return options["seed"], False
+    return None, False
 
 
-def _shift_readouts(jobs, observables, backend, options, seed, offset):
+def _shift_readouts(jobs, observables, backend, options, seed_spec, offset):
+    seed, per_row = seed_spec
     if seed is None:
         return expectations_batch(jobs, observables, backend=backend, **options), 1
+    if not per_row:
+        stream = np.random.SeedSequence(seed, spawn_key=(offset,))
+        seeded = dict(options, seed=int(stream.generate_state(1)[0]))
+        return expectations_batch(jobs, observables, backend=backend, **seeded), 1
     # Assign streams by logical evaluation order, independent of chunk size.
     values = []
     for index, job in enumerate(jobs, offset):
@@ -297,7 +304,7 @@ class ShiftPlan:
     def _tasks(self, columns, count, occurrences, mode, vectors):
         for members in self._groups(columns, count):
             indices = np.asarray(members, dtype=int)
-            if mode == "vjp" and self.coalesce:
+            if mode == "vjp":
                 indices = indices[np.any(vectors[indices] != 0, axis=-1)]
             if not indices.size:
                 continue

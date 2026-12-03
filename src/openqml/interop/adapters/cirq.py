@@ -22,6 +22,7 @@ def from_cirq(
     max_operations=100_000,
     max_depth=64,
     max_condition_bits=10,
+    _incoming_keys=None,
 ) -> Circuit:
     from ...ir.core import integer
     from ._common import check_matrix_width
@@ -97,9 +98,11 @@ def from_cirq(
         (cirq.YYPowGate, "ryy"),
         (cirq.ZZPowGate, "rzz"),
     ]
-    operations, diagnostics, keys, written_bits = [], [], {}, set()
+    operations, diagnostics = [], []
+    keys = dict(_incoming_keys or ())
+    written_bits = {bit for targets in keys.values() for bit in targets}
     loop_keys = set()
-    phase, num_clbits, work = Expression(), 0, 0
+    phase, num_clbits, work = Expression(), max(written_bits, default=-1) + 1, 0
 
     def record(operation, location):
         nonlocal num_clbits
@@ -169,6 +172,7 @@ def from_cirq(
                         location,
                     )
                 plain = operation.replace(repeat_until=None).mapped_circuit()
+                incoming_keys = dict(keys)
                 measured = {}
                 for item in plain.all_operations():
                     if isinstance(item, cirq.CircuitOperation):
@@ -199,6 +203,7 @@ def from_cirq(
                     max_operations=max_operations - work,
                     max_depth=max_depth - 1,
                     max_condition_bits=max_condition_bits,
+                    _incoming_keys=incoming_keys,
                 )
                 work += sum(1 for _ in body.walk_operations())
                 exit_block, cost = lower_controls(

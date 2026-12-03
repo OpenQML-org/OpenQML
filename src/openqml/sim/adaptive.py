@@ -91,9 +91,9 @@ def _dense_readouts(observables, width, budget):
     return tuple(output)
 
 
-def _dense_bytes(width, density=False):
+def _dense_bytes(width, density=False, itemsize=16):
     exponent = (2 if density else 1) * width + 6
-    return (1 << exponent) if exponent < 63 else None
+    return ((1 << exponent) // 16) * itemsize if exponent < 63 else None
 
 
 def _gpu_status(device=None):
@@ -249,15 +249,13 @@ class AdaptivePlan:
                     "CUDA dense plans support numpy output or native torch autodiff."
                 )
             if like is None:
-                like = next(
-                    (
-                        v
-                        for v in (bindings or {}).values()
-                        if isinstance(v, torch.Tensor) and v.is_cuda
-                    ),
-                    None,
-                )
-                if like is None:
+                from .dense import _TensorOps
+
+                native = tuple(v for v in (bindings or {}).values() if isinstance(v, torch.Tensor))
+                if native:
+                    context = _TensorOps("torch", binding_values=native)
+                    like = torch.empty((), device=context.device, dtype=context.real_dtype)
+                else:
                     like = _cuda_native_context(get_backend("gpu"))
             if not isinstance(like, torch.Tensor) or like.device.type != "cuda":
                 raise ValidationError("CUDA plans require a CUDA tensor context.")
@@ -541,12 +539,14 @@ def plan_execution(
             density = not unitary or method == "density"
             chosen = "density" if density else "statevector"
             fits = _fits((2 if density else 1) * circuit.num_qubits + 6, budget)
+            working_bytes = _dense_bytes(circuit.num_qubits, density)
             reason = "Four-buffer dense working model fits the memory budget."
             if fits and density and not circuit.has_runtime_control:
                 try:
                     records = plan_density(circuit, max_branches=max_branches)
                     from .density import _resource_check
 
+                    working_bytes *= records.peak_branches
                     _resource_check(circuit, max_qubits, budget, branches=records.peak_branches)
                 except (ResourceError, ConversionError) as error:
                     fits, reason = False, str(error)
@@ -557,29 +557,36 @@ def plan_execution(
                     reason
                     if fits
                     else "Dense storage or classical branches exceed the budget. " + reason,
-                    _dense_bytes(circuit.num_qubits, density),
+                    working_bytes,
                 )
             )
             if fits:
                 selected = chosen
-                if not density and device in {"GPU", "auto"}:
-                    available, free = _gpu_status()
-                    needed = _dense_bytes(circuit.num_qubits)
-                    gpu_ok = available and needed is not None and needed <= free // 2
-                    candidates.append(
-                        ExecutionCandidate(
-                            "statevector-gpu",
-                            gpu_ok,
-                            "CUDA is available; buffers fit half of free device memory."
-                            if gpu_ok
-                            else "CUDA unavailable or insufficient free device memory.",
-                            needed,
-                        )
+            if not density and device in {"GPU", "auto"}:
+                from ..runtime.backends import get_backend
+                from ._cuda import _backend_state_itemsize
+
+                cuda = get_backend("gpu")
+                device_name = getattr(cuda, "device", None)
+                available, free = _gpu_status() if device_name is None else _gpu_status(device_name)
+                needed = _dense_bytes(circuit.num_qubits, itemsize=_backend_state_itemsize(cuda))
+                gpu_ok = (
+                    available and needed is not None and needed <= min(free // 2, budget * 2**20)
+                )
+                candidates.append(
+                    ExecutionCandidate(
+                        "statevector-gpu",
+                        gpu_ok,
+                        "CUDA state buffers fit the requested and device budgets."
+                        if gpu_ok
+                        else "CUDA unavailable or insufficient free device memory.",
+                        needed,
                     )
-                    if gpu_ok:
-                        selected = "statevector-gpu"
-                    elif device == "GPU":
-                        selected = None
+                )
+                if gpu_ok:
+                    selected = "statevector-gpu"
+                elif device == "GPU":
+                    selected = None
         if selected == "stabilizer":
             from ._stabilizer import readouts
 
@@ -673,25 +680,27 @@ class AdaptiveBackend:
             }:
                 # Bound each chunk by the representation's per-row admission
                 # model; avoid retaining a full trajectory's quantum states.
-                representation = (
-                    plan._pauli
-                    if plan.selected_method == "pauli"
-                    else plan._tensor
-                    if plan.selected_method == "tensor-network"
-                    else plan._components
-                )
+                representation = {
+                    "pauli": plan._pauli,
+                    "tensor-network": plan._tensor,
+                    "components": plan._components,
+                }.get(plan.selected_method)
                 if representation is not None:
                     per_row = getattr(representation, "working_bytes", None)
                     if per_row is None:
                         per_row = 8 * (len(representation._nodes) + 8)
                 else:
-                    per_row = 64 * (
-                        1 << ((2 if prototype.has_effects else 1) * prototype.num_qubits)
+                    per_row = next(
+                        c.working_bytes
+                        for c in plan.candidates
+                        if c.method == plan.selected_method and c.eligible
                     )
                 per_row += 8 * len(bindings) + 64 * len(observables)
-                chunk = max(
-                    1, int(memory_budget(options.max_memory_mb) * 2**20) // (2 * max(1, per_row))
-                )
+                chunk = 1
+                if not prototype.has_runtime_control:
+                    chunk = max(
+                        1, int(memory_budget(options.max_memory_mb) * 2**20) // (2 * per_row)
+                    )
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]
                     parameters = {k: v[start : start + chunk] for k, v in bindings.items()}

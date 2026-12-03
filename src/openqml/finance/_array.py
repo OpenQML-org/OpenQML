@@ -1,6 +1,7 @@
 """Native real arrays, domain checks and bounded financial workspaces."""
 
 import math
+from functools import wraps
 
 import numpy as np
 
@@ -12,6 +13,21 @@ from ..compute.kernel import (
     get_compute_kernel,
 )
 from ..errors import ValidationError
+
+
+def financial_precision(function):
+    @wraps(function)
+    def call(self, values, *args, **kwargs):
+        groups = (values, *args, *kwargs.values())
+        for group in groups:
+            tensors = group if isinstance(group, tuple) else (group,)
+            if any(_array_backend(value) == "torch" for value in tensors):
+                from ._torch_transforms import without_autocast
+
+                return without_autocast(function)(self, values, *args, **kwargs)
+        return function(self, values, *args, **kwargs)
+
+    return call
 
 
 def machine_epsilon(value, ops):
@@ -70,6 +86,18 @@ class Ops(RealOps):
             elif like.dtype.kind in "iu":
                 like = like.astype(float, copy=False)
         super().__init__(floating_array(like))
+
+    def einsum(self, equation, *operands):
+        if self.name == "torch" and self.like.device.type in {"cpu", "cuda"}:
+            with self.xp.autocast(self.like.device.type, enabled=False):
+                return super().einsum(equation, *operands)
+        return super().einsum(equation, *operands)
+
+    def matmul(self, left, right, *, out=None):
+        if self.name == "torch" and self.like.device.type in {"cpu", "cuda"}:
+            with self.xp.autocast(self.like.device.type, enabled=False):
+                return super().matmul(left, right, out=out)
+        return super().matmul(left, right, out=out)
 
     def sum(self, value, axis=-1, keepdims=False):
         return (

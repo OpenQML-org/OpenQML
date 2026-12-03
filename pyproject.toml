@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqml"
-version = "0.46.4"
+version = "0.47.0"
 description = "Quantum-classical hybrid AI, quantitative research and cross-framework quantum programming"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -47,6 +47,14 @@ gpu = [
   "torch>=2.2; platform_system == 'Darwin' and platform_machine == 'x86_64'",
   "numpy>=1.26,<2; platform_system == 'Darwin' and platform_machine == 'x86_64'",
   "triton>=3.4,<4; platform_system == 'Linux' and platform_machine == 'x86_64'",
+]
+cuquantum = [
+  "torch>=2.4.1; platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "cuquantum-python-cu12>=25.9.1,<27; platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+]
+cuquantum-cu13 = [
+  "torch>=2.4.1; platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "cuquantum-python-cu13>=25.9.1,<27; platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 qasm = ["qiskit[qasm3-import]>=1.2", "openqasm3[parser]>=1.0", "sympy>=1.12"]
 flax = ["jax>=0.4.30", "flax>=0.10", "optax>=0.2"]

@@ -13,6 +13,7 @@ _install_namespace(
         "_contraction_reuse",
         "_distributed",
         "_norms",
+        "_program",
         "_tensor_batches",
         "_tensor_train",
         "_torch",

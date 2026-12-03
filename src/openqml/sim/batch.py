@@ -407,8 +407,9 @@ def execute_batch(
     _limits(values, device, max_qubits)
     from ..runtime.backends import check_effects
 
-    for c in values:
-        check_effects(c, device)
+    if shots is None or not isinstance(device, StabilizerBackend):
+        for c in values:
+            check_effects(c, device)
     if (
         shots is not None
         and device.capabilities.native_sampling

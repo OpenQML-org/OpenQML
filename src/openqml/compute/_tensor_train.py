@@ -141,15 +141,21 @@ class TensorTrainPlan:
     @compute_operation
     def apply(self, cores, inputs, *, backend="numpy"):
         cores = tuple(cores)
+        if backend == "numpy":
+            try:
+                inputs = np.asarray(inputs)
+                cores = tuple(np.asarray(core) for core in cores)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("MPO inputs and cores must be rectangular arrays.") from exc
         if len(cores) != len(self.core_shapes) or any(
-            tuple(c.shape) != s for c, s in zip(cores, self.core_shapes, strict=True)
+            getattr(core, "shape", None) != shape
+            for core, shape in zip(cores, self.core_shapes, strict=True)
         ):
             raise ValidationError("MPO cores must match the plan's rank/mode shapes.")
-        if inputs.ndim < 1 or inputs.shape[-1] != self.in_features:
+        if getattr(inputs, "ndim", 0) < 1 or inputs.shape[-1] != self.in_features:
             raise ValidationError("MPO input feature width differs from the plan.")
         if backend == "numpy" and (
-            np.asarray(inputs).dtype.kind not in "fiu"
-            or any(np.asarray(c).dtype.kind not in "fiu" for c in cores)
+            inputs.dtype.kind not in "fiu" or any(c.dtype.kind not in "fiu" for c in cores)
         ):
             raise ValidationError("Classical MPO inputs and cores must be real numeric arrays.")
         rows = math.prod(inputs.shape[:-1])

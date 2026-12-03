@@ -24,6 +24,23 @@ from openqml import (
 from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
+def test_aer_v2_keeps_each_parameter_free_batch_row():
+    pytest.importorskip("qiskit_aer")
+    from qiskit_aer.primitives import EstimatorV2, SamplerV2
+
+    circuits = [Circuit(1).x(0)] * 3
+    options = ExecutionOptions()
+    sampler = QiskitSamplerBackend(SamplerV2())
+    if sampler.sample_batch(circuits, 20, options=options) != [{"1": 20}] * 3:
+        pytest.fail("Every parameter-free sampler row must execute.")
+    estimator = QiskitEstimatorBackend(EstimatorV2())
+    values = estimator.expectations_batch(
+        circuits, (PauliString("Z"), PauliString("X")), options=options
+    )
+    if not arrays_close(values, [[-1, 0]] * 3):
+        pytest.fail("Every parameter-free estimator row must preserve its observables.")
+
+
 def test_estimator_omits_zero_columns_and_preserves_result_order():
     pytest.importorskip("qiskit")
     from qiskit.primitives import StatevectorEstimator
@@ -72,6 +89,10 @@ def test_mitigated_estimator_contract_only_relaxes_spectral_bounds(value):
     circuit, observables = Circuit(1), (PauliString("Z"),)
     with pytest.raises(BackendError):
         expectations_batch(circuit, observables, backend=QiskitEstimatorBackend(Estimator()))
+    with pytest.raises(BackendError):
+        expectations_batch(
+            circuit, observables, backend=QiskitEstimatorBackend(Estimator()).with_shots(100)
+        )
     backend = QiskitEstimatorBackend(Estimator(), mitigated=True)
     if value == 1.02:
         if not arrays_close(expectations_batch(circuit, observables, backend=backend), [[value]]):
@@ -126,11 +147,11 @@ def test_statistical_shot_quotes_and_transient_job_lookup_preserve_receipts():
 
     job = SimpleNamespace(
         job_id=lambda: "statistical-id",
-        result=lambda: [SimpleNamespace(data=SimpleNamespace(evs=np.array([[1.03]])))],
+        result=lambda: [SimpleNamespace(data=SimpleNamespace(evs=np.array([[0.97]])))],
     )
     backend = QiskitEstimatorBackend(SimpleNamespace(run=lambda *a, **k: job)).with_shots(100)
     pending = backend.submit_expectations(Circuit(1), (PauliString("Z"),))
-    if not arrays_equal(pending.result(), [[1.03]]):
+    if not arrays_equal(pending.result(), [[0.97]]):
         pytest.fail("Numerical results differ.")
     calls = []
 
@@ -141,7 +162,7 @@ def test_statistical_shot_quotes_and_transient_job_lookup_preserve_receipts():
         return job
 
     policy = RecoveryPolicy(max_attempts=2, initial_delay=0)
-    if not arrays_equal(recover_job(pending.to_dict(), load, recovery=policy), [[1.03]]):
+    if not arrays_equal(recover_job(pending.to_dict(), load, recovery=policy), [[0.97]]):
         pytest.fail("Numerical results differ.")
     if calls != ["statistical-id", "statistical-id"]:
         pytest.fail("Unexpected result.")

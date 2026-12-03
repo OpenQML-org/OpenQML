@@ -72,7 +72,7 @@ def global_norm(values, xp, backend):
             )
             for value in values
         )
-        return xp.linalg.vector_norm(xp.stack(norms))
+        return xp.linalg.vector_norm(xp.stack(norms)).to(xp.float32)
     norms = tuple(vector_norm(value, xp, backend) for value in values)
     if backend == "torch":
         device = norms[0].device
