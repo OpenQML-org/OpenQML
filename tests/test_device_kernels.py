@@ -179,7 +179,7 @@ def test_grouped_pauli_readouts_reuse_pairs_and_preserve_gradients(precision):
     ops = _TensorOps("torch", state.real)
     expected = []
     for word in words:
-        index, phase = _native_pauli_plan(word, ops)
+        index, phase = _native_pauli_plan(word, torch, state.dtype, state.device)
         expected.append((state.conj() * state.index_select(-1, index) * phase).sum(-1).real)
     expected = torch.stack(expected, dim=-1)
     if device == "cuda":

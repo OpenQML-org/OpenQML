@@ -226,7 +226,7 @@ def _differentiable_pauli():
     import torch
 
     from ._triton_kernels import launch_pauli_group
-    from .dense import _native_pauli_plan, _TensorOps
+    from .dense import _native_pauli_plan
 
     class PauliExpectation(torch.autograd.Function):
         @staticmethod
@@ -244,10 +244,9 @@ def _differentiable_pauli():
                 weight = weight[..., None]
             if not torch.is_grad_enabled():
                 return launch_pauli_group(state, ctx.words, weight), None
-            ops = _TensorOps("torch", state.real)
             gradient = 0
             for i, word in enumerate(ctx.words):
-                index, phase = _native_pauli_plan(word, ops)
+                index, phase = _native_pauli_plan(word, torch, state.dtype, state.device)
                 gradient = (
                     gradient + (2 * weight[..., i, None]) * state.index_select(-1, index) * phase
                 )
