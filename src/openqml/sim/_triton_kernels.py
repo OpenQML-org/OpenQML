@@ -40,12 +40,12 @@ def _apply_gate(
     start = batch * (GROUPS * dimension)
     input_start, gate_start = batch * 0, batch * 0
     remainder = batch
-    for axis in tl.static_range(max(0, len(BATCH_SHAPE) - 1)):
-        digit = remainder % BATCH_SHAPE[axis]
-        input_start += digit * STATE_STRIDES[axis]
-        gate_start += digit * MATRIX_STRIDES[axis]
-        remainder = remainder // BATCH_SHAPE[axis]
     if len(BATCH_SHAPE):
+        for axis in tl.static_range(len(BATCH_SHAPE) - 1):
+            digit = remainder % BATCH_SHAPE[axis]
+            input_start += digit * STATE_STRIDES[axis]
+            gate_start += digit * MATRIX_STRIDES[axis]
+            remainder = remainder // BATCH_SHAPE[axis]
         input_start += remainder * STATE_STRIDES[-1]
         gate_start += remainder * MATRIX_STRIDES[-1]
     matrix = gate + 2 * gate_start

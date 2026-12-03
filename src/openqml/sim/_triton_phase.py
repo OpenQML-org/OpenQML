@@ -30,10 +30,10 @@ def _diagonal_run(
     tiles = tl.cdiv(SIZE, BLOCK)
     batch, block = tile // tiles, tile % tiles
     row, remainder = batch * 0, batch
-    for axis in tl.static_range(max(0, len(SHAPE) - 1)):
-        row += (remainder % SHAPE[axis]) * STRIDES[axis]
-        remainder //= SHAPE[axis]
     if len(SHAPE):
+        for axis in tl.static_range(len(SHAPE) - 1):
+            row += (remainder % SHAPE[axis]) * STRIDES[axis]
+            remainder //= SHAPE[axis]
         row += remainder * STRIDES[-1]
     index = block * BLOCK + tl.arange(0, BLOCK)
     active = index < SIZE
