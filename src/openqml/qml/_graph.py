@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from ..compute.kernel import _torch_compiling
 from ..errors import ValidationError
 
 
@@ -19,24 +20,21 @@ def _graph_edges(ctx, edge, batch, nodes):
     enabled = ctx.array(
         np.ones((batch, count), dtype=bool) if edge_mask is None else edge_mask, boolean=True
     )
-    bounded = (edge >= 0) & (edge < nodes)
-    if ctx.backend == "torch":
-        valid = bounded.all(dim=-1)
-        valid_graph = (~enabled | valid).all(dim=-1)
-        safe = edge.clamp(0, nodes - 1)
+    marker = ctx.zeros((batch,))
+    if ctx.backend == "torch" and edge.device.type == "cpu" and _torch_compiling():
+        safe = xp.ops.openqml._graph_indices(edge, enabled, nodes)
     else:
-        valid = xp.all(bounded, axis=-1)
+        valid = xp.all((edge >= 0) & (edge < nodes), axis=-1)
         valid_graph = xp.all(~enabled | valid, axis=-1)
         safe = xp.clip(edge, 0, nodes - 1)
-    # Carry invalid lanes through Dynamo and return a checkify status
-    # under checked JAX. The marker keeps invalid lanes visible in raw graphs.
-    marker = ctx.ops.check(
-        ctx.zeros((batch,)), valid_graph, "An active graph edge has an out-of-range node index."
-    )
+        marker = ctx.ops.check(
+            marker, valid_graph, "An active graph edge has an out-of-range node index."
+        )
+        enabled = enabled & valid
     row = ctx.array(np.arange(batch)[:, None], integer=True)
     mask = data.get("node_mask", data.get("mask"))
     mask = ctx.array(np.ones((batch, nodes), dtype=bool) if mask is None else mask, boolean=True)
-    enabled = enabled & valid & mask[row, safe[..., 0]] & mask[row, safe[..., 1]]
+    enabled = enabled & mask[row, safe[..., 0]] & mask[row, safe[..., 1]]
     return safe, row, enabled, mask, marker
 
 

@@ -13,6 +13,24 @@ from .kernel import ComputeKernel, _byte_budget, _ByteBudget, _current_kernel, _
 _validation_library = torch.library.Library("openqml", "FRAGMENT")
 _validation_library.define("_validation_mask(Tensor(a) mask, str label) -> Tensor(a)")
 _validation_library.impl("_validation_mask", lambda mask, label: mask, "CompositeImplicitAutograd")
+_validation_library.define("_graph_indices(Tensor edge, Tensor enabled, int nodes) -> Tensor")
+
+
+def _graph_indices(edge, enabled, nodes):
+    invalid = ((edge < 0) | (edge >= nodes)).any(dim=-1) & enabled
+    if bool(invalid.any()):
+        raise RuntimeError(
+            "[OpenQML:ValidationError] An active graph edge has an out-of-range node index."
+        )
+    return edge.masked_fill(~enabled[..., None], 0).contiguous()
+
+
+_validation_library.impl("_graph_indices", _graph_indices, "CPU")
+_validation_library.impl(
+    "_graph_indices",
+    lambda edge, enabled, nodes: torch.empty(edge.shape, device=edge.device, dtype=edge.dtype),
+    "Meta",
+)
 
 
 def validation_backend(compiler, options, report_invalid):

@@ -1,5 +1,10 @@
 # Changes
 
+## 0.46.4
+
+- Normalize masked CPU graph edges inside Torch compilation and report
+  active indices outside the node range.
+
 ## 0.46.3
 
 - Keep temporal allocation differentiable when PyTorch 2.2 wraps intermediate
