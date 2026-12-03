@@ -60,7 +60,7 @@ state derivatives. Full-register activation storage is independent of circuit
 depth. Gate metadata, bindings, result tensors and framework workspaces also
 occupy memory. [Jones and Gacon](https://arxiv.org/abs/2009.02823)
 
-PyTorch eager backward runs the inverse sweep. Higher derivatives replay the
+PyTorch eager backward runs the inverse sweep. Higher derivatives rebuild the
 framework graph, and forward AD, function transforms and Torch graph capture
 use ordinary native evolution. JAX supports the inverse sweep under `jit`,
 `vjp` and reverse-mode `grad`. Use the default mode or integer checkpoint
@@ -192,8 +192,8 @@ An observed missing compiler raises `ResourceError` with setup instructions;
 unrelated compiler failures retain their original exceptions. OpenQML does not
 silently switch compilation backends. Explicitly pass `compiler="aot_eager"`
 to `compile_compute` or `compile_circuit` for graph execution/autodiff without
-C++ code generation, or `compiler="eager"` to debug Dynamo capture. These modes
-do not provide Inductor kernel fusion or CUDA Graph replay.
+C++ code generation, or `compiler="eager"` to debug Dynamo capture.
+Use Inductor for kernel fusion and CUDA Graph execution.
 `environment_report()["cxx_compiler"]` reports executable discovery only;
 it does not certify a working compiler, SDK, linker or accelerator.
 

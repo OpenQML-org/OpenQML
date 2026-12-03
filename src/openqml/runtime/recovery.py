@@ -279,7 +279,7 @@ class PendingBatch:
                     self.take(index, self.calls[index])
                 else:
                     self.take(index, lambda error=error: error.resume(loader=loader))
-                # Unknown submission state is retained, never replayed.
+                # Hold submissions with unknown status for confirmation.
             return self.assemble()
 
     @staticmethod

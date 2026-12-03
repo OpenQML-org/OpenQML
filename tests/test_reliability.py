@@ -297,7 +297,7 @@ def test_qpu_validation_failure_preserves_the_breaker_and_releases_a_probe():
         pytest.fail("Unexpected result.")
 
 
-def test_chunk_recovery_retains_completed_work_and_unknown_submissions_are_not_replayed():
+def test_chunk_recovery_retains_completed_work_and_preserves_unknown_submissions():
     submissions = [0, 0]
 
     class Job:

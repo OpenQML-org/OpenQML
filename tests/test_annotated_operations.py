@@ -33,7 +33,7 @@ def test_ordered_deferred_modifiers_match_bound_native_operators(order, power):
         pytest.fail("Numerical results differ.")
     if len(source.data[0].operation.modifiers) != 3:
         pytest.fail("Unexpected result.")
-    if set(converted.parameters) != set() if power == 0 else set(bindings):
+    if set(converted.parameters) != (set() if power == 0 else set(bindings)):
         pytest.fail("Unexpected result.")
 
 

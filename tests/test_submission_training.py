@@ -27,7 +27,7 @@ class CountingBackend:
 
 
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_linearization_matches_finite_differences_and_does_not_replay_products(deterministic):
+def test_linearization_matches_finite_differences_and_reuses_cached_products(deterministic):
     x, y, p = (oq.Parameter(n) for n in ("x", "y", "p"))
     circuit = oq.Circuit(2).ry(x * x + y, 0).crx(x, 0, 1).amplitude_damping(p, 1).ry(y, 1)
     obs, backend = (oq.PauliString("ZZ"), oq.PauliString("IX")), CountingBackend(deterministic)

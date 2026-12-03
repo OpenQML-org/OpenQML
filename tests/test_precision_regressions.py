@@ -294,7 +294,7 @@ def test_qasm2_phase_diagnostics_evaluate_raw_constants():
         codes = {
             item.code for item in oq.diagnose(oq.Circuit(1).with_global_phase(phase), "openqasm2")
         }
-        if "GLOBAL_PHASE_UNSUPPORTED" in codes != bool(value):
+        if ("GLOBAL_PHASE_UNSUPPORTED" in codes) != bool(value):
             pytest.fail("Unexpected result.")
 
 

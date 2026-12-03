@@ -237,7 +237,7 @@ For explicit planning, pass `metadata=architecture.input_metadata(inputs)` and
 `microbatch_samples=...` to `architecture.schedule(...)`. Integrated trainers
 do this before each update. Plans count windows, tokens, edges, independent
 Q/K/V calls, tail chunks, provider limits and gradient submissions. Native
-checkpoint replay is included in the default gradient work estimate. A routing
+checkpoint recomputation is included in the default gradient work estimate. A routing
 plan constructed without metadata assumes a bootstrap workload, not a measured
 whole-dataset forecast. Forward workspace checks exclude autodiff tapes and
 framework allocator reservations.

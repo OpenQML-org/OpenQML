@@ -359,7 +359,7 @@ class CUDABackend:
                     if self.compile_mode is not None and isinstance(plan, PauliPlan):
                         function, lock, names = self._compiled_readout(plan, len(selected), like)
                         # CUDA graph outputs may alias graph-owned buffers. Keep staging,
-                        # replay and the blocking host snapshot in the same critical section.
+                        # execution and the blocking host snapshot in the same critical section.
                         with lock:
                             packed = _native_parameter_matrix(
                                 bindings, start, start + len(selected), like, names

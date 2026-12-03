@@ -188,7 +188,7 @@ def _submit_job(submit, decoder, metadata, backend, recovery):
     try:
         job = submit()
     except Exception as exc:
-        # Submission state is unknown: never replay a potentially charged job.
+        # A job with unknown status may already have incurred a charge.
         raise BackendJobError(
             f"Provider {backend!r} submission failed; "
             f"reconcile provider status before resubmitting: {exc}",
@@ -567,7 +567,7 @@ class CirqDensityBackend:
         shots = validate_shots(shots)
         engine = self._engine(circuits, options)
         # Cirq records measurement events separately, whereas IR clbits are
-        # storage. Rename each event before native execution, then replay writes.
+        # storage. Rename each event before native execution, then apply writes in order.
         rows = []
         for circuit in circuits:
             operations, events = [], []

@@ -404,7 +404,7 @@ def test_numeric_forward_reuses_only_deterministic_rows_with_distinct_input_cota
         layer.weights.fill_(0.27)
     x = torch.full((5, 1), 0.4, dtype=torch.float64, requires_grad=True)
     y = layer(x)
-    if sum(backend.sizes) != 1 if deterministic else 5:
+    if sum(backend.sizes) != (1 if deterministic else 5):
         pytest.fail("Unexpected result.")
     cotangents = torch.arange(1, 6, dtype=torch.float64)[:, None]
     (y * cotangents).sum().backward()
@@ -412,7 +412,7 @@ def test_numeric_forward_reuses_only_deterministic_rows_with_distinct_input_cota
         pytest.fail("Numerical results differ.")
     if not arrays_close(layer.weights.grad, [-np.cos(0.4) * np.sin(0.27) * 15], atol=1e-14):
         pytest.fail("Numerical results differ.")
-    if sum(backend.sizes) != 5 if deterministic else 25:
+    if sum(backend.sizes) != (5 if deterministic else 25):
         pytest.fail("Unexpected result.")
     # No numerical result survives the call or a weight update.
     with torch.no_grad():

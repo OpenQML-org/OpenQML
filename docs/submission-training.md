@@ -72,7 +72,7 @@ separate rows. Finite-shot derivatives remain statistical estimates; evaluating
 nonlinear loss cotangents at noisy forward values can introduce finite-shot bias.
 JAX marks nondeterministic provider calls as I/O effects so JIT
 cannot erase unused submissions or merge equal calls. Callback errors retain
-JAX's runtime error boundary; OpenQML does not replay a failed submission.
+JAX's runtime error boundary.
 Upstream I/O effects propagate through the custom derivative primitive, checked
 at the supported JAX floor and current release.
 

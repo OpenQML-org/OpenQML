@@ -1,5 +1,11 @@
 # Changes
 
+## 0.46.3
+
+- Keep temporal allocation differentiable when PyTorch 2.2 wraps intermediate
+  tensors during compilation.
+- Preserve conditional and membership comparisons in the test suite.
+
 ## 0.46.2
 
 - Report compiled numerical failures at the call boundary and preserve

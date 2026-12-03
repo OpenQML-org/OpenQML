@@ -408,7 +408,7 @@ def test_channel_layers_and_quantum_diffusion_training(native_x64):
         pytest.fail("Unexpected result.")
 
 
-def test_streaming_generation_has_no_prefix_replay_and_uses_local_rng(monkeypatch, native_x64):
+def test_streaming_generation_reuses_prefix_state_and_uses_local_rng(monkeypatch, native_x64):
     torch, jax, jnp = native_x64
     a = architecture("language")
     p = opened_parameters(a)

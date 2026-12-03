@@ -264,7 +264,7 @@ def test_cirq_density_noise_and_exact_gradients_match_channel_formula():
         expectation(Circuit(20), PauliString("Z" * 20), backend=backend, max_memory_mb=1)
 
 
-def test_cirq_native_sampling_replays_mid_circuit_classical_writes():
+def test_cirq_native_sampling_applies_mid_circuit_classical_writes():
     pytest.importorskip("cirq")
     circuit = Circuit(2).x(0).measure(0, 1).x(0).measure(0, 1).x(1).measure(1, 0)
     if sample(circuit, 17, backend="cirq-density", seed=3) != {"10": 17}:

@@ -382,7 +382,7 @@ def test_planner_counts_windows_tokens_edges_and_sequential_call_batches():
         )
         calls = sum(p.execution_batches(metadata, 2, 0))
         if forecast.forecast.circuit_evaluations != calls * 3:
-            pytest.fail("Unexpected result.")  # forward, replay, backward
+            pytest.fail("Unexpected result.")  # forward, recompute, backward
         if forecast.forecast.upper_cost != calls * 3:
             pytest.fail("Unexpected result.")
 

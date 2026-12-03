@@ -1,4 +1,4 @@
-"""End-to-end hybrid optimization, microbatch invariance and checkpoint replay."""
+"""End-to-end hybrid optimization, microbatch invariance and checkpoint continuation."""
 
 import copy
 import io
@@ -99,7 +99,7 @@ def test_chunked_quantum_geometry_matches_full_joint_training_and_checkpoint_ide
     b.optimizer.close()
 
 
-def test_full_training_checkpoint_replays_quantum_momentum_and_rejects_wrong_identity():
+def test_full_training_checkpoint_restores_quantum_momentum_and_rejects_wrong_identity():
     torch = pytest.importorskip("torch")
     model = _model()
     trainer = _trainer(model, 2)

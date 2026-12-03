@@ -213,7 +213,7 @@ def test_static_loops_do_not_miscompile_break_or_continue(feature):
         native.h(0)
         getattr(native, feature + "_loop")()
     result = QuantumProgram.capture(native).to_ir()
-    if len(result.operations) != 1 if feature == "break" else 3:
+    if len(result.operations) != (1 if feature == "break" else 3):
         pytest.fail("Unexpected result.")
 
 

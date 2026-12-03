@@ -22,15 +22,15 @@ def _torch_reversible():
         def backward(ctx, gradient):
             initial, final, *angles = ctx.saved_tensors
             if torch.is_grad_enabled():
-                # Differentiable replay supplies higher derivatives.
+                # Recompute the circuit for higher derivatives.
                 proxies = tuple(v.view_as(v) for v in (initial, *angles))
                 active = [v for v in proxies if v.requires_grad]
-                replay = ctx.forward_circuit(*proxies)
-                if not replay.requires_grad:
+                recomputed = ctx.forward_circuit(*proxies)
+                if not recomputed.requires_grad:
                     return (None,) * (2 + len(proxies))
                 grads = iter(
                     torch.autograd.grad(
-                        replay, active, gradient, create_graph=True, allow_unused=True
+                        recomputed, active, gradient, create_graph=True, allow_unused=True
                     )
                 )
                 return (None, None, *(next(grads) if v.requires_grad else None for v in proxies))

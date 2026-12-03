@@ -40,7 +40,7 @@ def test_native_unitary_checks_preserve_phase_wire_order_and_complete_input_basi
         pytest.fail("Unexpected result.")
     if not (check.mode == "native" and check.max_absolute_error < 3e-12):
         pytest.fail("Unexpected result.")
-    if check.runtime_backend != "qiskit" if target.startswith("openqasm") else target:
+    if check.runtime_backend != ("qiskit" if target.startswith("openqasm") else target):
         pytest.fail("Unexpected result.")
     if check.to_dict()["scope"] != "native_runtime_at_bindings":
         pytest.fail("Unexpected result.")

@@ -184,7 +184,7 @@ def _worker(rank, directory, size, cuda):
         fresh = plan.evaluate(bindings, mesh=mesh, like=like)
         with pytest.raises(q.ValidationError, match="first-order"):
             torch.autograd.grad(fresh.sum(), tuple(bindings.values()), create_graph=True)
-        if report["execution_kind"] != "cuda_nccl" if cuda else "cpu_correctness_only":
+        if report["execution_kind"] != ("cuda_nccl" if cuda else "cpu_correctness_only"):
             pytest.fail("Unexpected result.")
         if cuda:
             report["physical_device_uuid"] = str(torch.cuda.get_device_properties(device).uuid)

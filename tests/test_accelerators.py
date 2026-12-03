@@ -182,7 +182,7 @@ def test_async_estimator_retains_receipts_and_reuses_layout_readouts(monkeypatch
         pytest.fail("Unexpected result.")
 
 
-def test_async_sampler_waits_only_on_result_and_never_replays_unknown_submission():
+def test_async_sampler_waits_only_on_result_and_preserves_unknown_submission():
     pytest.importorskip("qiskit")
     from qiskit.primitives import StatevectorSampler
 
@@ -405,7 +405,7 @@ def test_physical_cuda_readout_modes(precision, compile_mode, cuda_readout_case,
             atol=tolerance,
         ):
             pytest.fail("Numerical results differ.")
-    if set(modes) != set() if compile_mode is None else {compile_mode}:
+    if set(modes) != (set() if compile_mode is None else {compile_mode}):
         pytest.fail("Unexpected result.")
     _report(
         torch,

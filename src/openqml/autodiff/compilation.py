@@ -56,7 +56,7 @@ def _check_compiler_error(error):
                 "an x64 Native Tools command prompt (cl must be available). On other systems, "
                 "configure a supported C++ toolchain. For graph execution without C++ code "
                 "generation, explicitly select compiler='aot_eager' or compiler='eager'; "
-                "these backends do not provide Inductor kernel fusion or CUDA Graph replay. "
+                "Inductor provides kernel fusion and CUDA Graph execution. "
                 "For CUDABackend, leave compile_mode=None to use eager GPU execution."
             ) from error
         if isinstance(current, CppCompileError) and (

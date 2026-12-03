@@ -111,5 +111,5 @@ def test_short_circuit_or_guards_an_undefined_divisor(stored):
     with source.if_test(expr.logic_or(expr.equal(value, 0), division)):
         source.x(2)
     circuit = oq.convert(source, target="ir").circuit
-    if oq.expectation(circuit, oq.PauliString("IIZ")) != -1 if stored in (0, 3) else 1:
+    if oq.expectation(circuit, oq.PauliString("IIZ")) != (-1 if stored in (0, 3) else 1):
         pytest.fail("Unexpected result.")

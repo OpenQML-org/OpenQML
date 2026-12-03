@@ -82,7 +82,7 @@ graph capture can cost more than a small one-off readout.
 The compiled callable accepts one device-resident parameter matrix and transfers
 only columns active in the selected readout. Programs are cached by plan, batch
 shape, precision, actual device, mode and compute-policy snapshot, with eight
-instance-local entries. Changing values submits fresh inputs. Graph replay and
+instance-local entries. Changing values submits fresh inputs. Graph execution and
 the host result snapshot share a per-entry lock so concurrent readers cannot
 observe overwritten graph-owned outputs. `clear_cache()` releases prepared plans
 and these compiled callables. Other admitted representations retain eager GPU
@@ -375,7 +375,7 @@ time-limit failures are not retried automatically.
 `error.pending.to_dict()`; `recover_job(receipt, loader)` retrieves it by ID and
 validates results using the recorded layout. Chunked errors retain completed
 chunks and per-chunk failures; resumption combines completed data without
-re-executing those chunks. Unknown submission state is never replayed.
+re-executing those chunks. Submissions with unknown status are held for confirmation.
 
 Registered QPUs use a concurrent circuit breaker. Repeated transient failures
 exclude new submissions until cooldown; one probe is admitted after cooldown.

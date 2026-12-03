@@ -209,7 +209,7 @@ def test_native_sampler_repeated_storage_writes_use_event_at_each_read():
         .measure(1, 1)
     )
     # Public conversion preserves record schemas and still diagnoses overwrite;
-    # the sampler explicitly replays private event records into final storage.
+    # the sampler explicitly applies private event records to final storage.
     if "REPEATED_MEASUREMENT_KEY" not in {d.code for d in diagnose(c, "cirq")}:
         pytest.fail("Unexpected result.")
     counts = sample(c, 5000, backend=CirqDensityBackend(), seed=12)

@@ -99,7 +99,7 @@ def test_short_circuit_and_guards_a_dynamic_index(index):
     with source.if_test(expr.logic_and(expr.less(selector, 3), expr.index(data, selector))):
         source.x(5)
     circuit = oq.convert(source, target="ir").circuit
-    if oq.expectation(circuit, oq.PauliString("IIIIIZ")) != -1 if index in (0, 2) else 1:
+    if oq.expectation(circuit, oq.PauliString("IIIIIZ")) != (-1 if index in (0, 2) else 1):
         pytest.fail("Unexpected result.")
 
 

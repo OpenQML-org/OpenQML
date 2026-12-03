@@ -64,13 +64,18 @@ def _jax_tracing():
 
 
 def _torch_capturing(value):
+    if _torch_compiling():
+        return True
     torch = sys.modules.get("torch")
-    # Legacy Dynamo may run an autograd function on fake inputs outside its
-    # bytecode tracer, including while it inspects the backward graph.
-    return _torch_compiling() or (
-        torch is not None
-        and (isinstance(value, torch._subclasses.FakeTensor) or _torch_transforming(torch))
-    )
+    if torch is None:
+        return False
+    if isinstance(value, torch._subclasses.FakeTensor) or _torch_transforming(torch):
+        return True
+    # AOT Autograd can wrap fake inputs in functional tensors before tracing
+    # the internals of a custom autograd function.
+    from torch._subclasses.functional_tensor import FunctionalTensor
+
+    return isinstance(value, FunctionalTensor)
 
 
 def _array_backend(value):
