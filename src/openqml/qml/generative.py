@@ -276,6 +276,8 @@ class QuantumDiffusionPlan:
             1 << self.channel.memory_qubits,
             ops,
         )
+        if predicted.shape != target.shape:
+            raise ValidationError("Denoiser output must match the density batch shape.")
         return ops.real(
             ops.einsum("...ab,...ab->...", predicted - target, ops.conj(predicted - target))
         )
@@ -287,7 +289,10 @@ class QuantumDiffusionPlan:
         d = 1 << self.channel.memory_qubits
         rho = ops.array(np.broadcast_to(np.eye(d) / d, (batch, d, d)).copy())
         for time in range(self.steps, 0, -1):
-            rho = _validate_density(
+            predicted = _validate_density(
                 denoiser(rho, ops.array(np.full(batch, time / self.steps), real_value=True)), d, ops
             )
+            if predicted.shape != rho.shape:
+                raise ValidationError("Denoiser output must match the density batch shape.")
+            rho = predicted
         return rho

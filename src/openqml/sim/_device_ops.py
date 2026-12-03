@@ -5,6 +5,8 @@ from importlib import metadata, util
 
 from packaging.version import Version
 
+from ..compute.kernel import _torch_capturing
+
 
 @lru_cache(maxsize=1)
 def _has_triton():
@@ -19,10 +21,17 @@ def _has_triton():
 def supports_device_kernel(state, matrix, torch):
     return (
         state.is_cuda
+        and not _torch_capturing(state)
         and state.dtype in (torch.complex64, torch.complex128)
-        and (matrix is None or (matrix.device == state.device and matrix.dtype == state.dtype))
+        and (
+            matrix is None
+            or (
+                matrix.device == state.device
+                and matrix.dtype == state.dtype
+                and not isinstance(matrix, torch._subclasses.FakeTensor)
+            )
+        )
         and torch.version.cuda is not None
-        and not torch._C._are_functorch_transforms_active()
         and torch.autograd.forward_ad.unpack_dual(state).tangent is None
         and (matrix is None or torch.autograd.forward_ad.unpack_dual(matrix).tangent is None)
         and _has_triton()
@@ -134,7 +143,9 @@ def _differentiable_diagonal():
                     phase = (
                         phases[..., index, None]
                         if index >= 0
-                        else gradient.new_tensor(complex(real, imag))
+                        else torch.as_tensor(
+                            complex(real, imag), dtype=gradient.dtype, device=gradient.device
+                        )
                     )
                     if a:
                         phase = torch.where(negative, phase, phase.conj())

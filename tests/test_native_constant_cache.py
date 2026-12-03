@@ -40,6 +40,9 @@ def test_repeated_cold_cache_hessians_and_eager_gradients_never_escape_transform
         hessian = torch.func.hessian(function)(value)
         torch.testing.assert_close(hessian, -amplitude * value.sin())
     assert _torch_cached_pauli_plan.cache_info().currsize == 0
+    with torch.inference_mode():
+        function(torch.tensor(0.2, dtype=torch.float64))
+    assert _torch_cached_pauli_plan.cache_info().currsize == 1
     value = torch.tensor(0.2, dtype=torch.float64, requires_grad=True)
     function(value).backward()
     torch.testing.assert_close(value.grad, amplitude * value.cos())

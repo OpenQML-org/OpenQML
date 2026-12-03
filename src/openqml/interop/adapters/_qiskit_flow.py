@@ -122,6 +122,8 @@ class _Lowering:
         try:
             condition = _condition(value, native, location)
         except ConversionError:
+            if isinstance(value, tuple):
+                raise
             bdd = self.bounds_bdd(bounds, location)
             root = _compile(
                 value, native, bdd, classical_map=cmap, variable_bits=self.storage.variables

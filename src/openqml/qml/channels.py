@@ -29,9 +29,10 @@ def _real_tensor(value, ops, *, finite=True):
     dtype = getattr(value, "dtype", None)
     if dtype is None:
         dtype = np.asarray(value).dtype
-    if getattr(dtype, "kind", None) in {"c", "b", "O", "U", "S", "V"} or str(dtype).replace(
-        "torch.", ""
-    ).startswith(("complex", "bool", "object", "str")):
+    if (
+        getattr(dtype, "kind", None) in {"c", "b", "O", "U", "S", "V"}
+        and not (ops.backend == "jax" and str(dtype) == "bfloat16")
+    ) or str(dtype).replace("torch.", "").startswith(("complex", "bool", "object", "str")):
         raise ValidationError("Controls and trainable parameters must be real numbers.")
     result = ops.array(value, real_value=True)
     if finite and ops.backend == "numpy" and not np.all(np.isfinite(result)):

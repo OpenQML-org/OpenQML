@@ -8,6 +8,46 @@ import pytest
 import openqml as oq
 
 
+def test_shared_scaled_parameter_shift_matches_analytic():
+    t = oq.Parameter("t")
+    circuit = oq.Circuit(1).ry(t, 0).ry(2 * t + 0.1, 0).with_global_phase(oq.Parameter("phase"))
+    bindings = {"t": 0.27, "phase": 0.32}
+    gradients = oq.parameter_shift(circuit, oq.PauliString("Z"), bindings, coalesce=False)
+    assert gradients["t"] == pytest.approx(-3 * np.sin(3 * bindings["t"] + 0.1), abs=1e-12)
+    assert gradients["phase"] == 0
+
+
+@pytest.mark.parametrize("gate", ["rx", "ry", "rz", "p", "rxx", "ryy", "rzz"])
+def test_shift_matches_finite_difference(gate):
+    t = oq.Parameter("theta")
+    circuit = oq.Circuit(2).h(0).ry(0.43, 1).cx(0, 1)
+    circuit = circuit.gate(gate, *((0, 1) if len(gate) == 3 else (1,)), params=(1.7 * t - 0.3,))
+    ob, theta, eps = oq.PauliString("XY"), 0.32, 1e-6
+    finite = (
+        oq.expectation(circuit, ob, {"theta": theta + eps})
+        - oq.expectation(circuit, ob, {"theta": theta - eps})
+    ) / (2 * eps)
+    assert oq.parameter_shift(circuit, ob, {"theta": theta})["theta"] == pytest.approx(
+        finite, abs=1e-8
+    )
+
+
+def test_seeded_shots_are_independent_of_shift_batch_size():
+    circuit = oq.Circuit(1).ry(oq.Parameter("x"), 0)
+    rows = [{"x": 0.3}] * 8
+    observable = (oq.PauliString("Z"),)
+    backend = oq.ShotBackend(shots=16, seed=12)
+    plan = oq.ShiftPlan(circuit, observable, backend=backend)
+    small = plan.jacobian(rows, chunk_size=2)
+    large = plan.jacobian(rows, chunk_size=7)
+    np.testing.assert_array_equal(small, large)
+    assert len(np.unique(small)) > 1
+    a, b = (plan.linearize(rows, chunk_size=size) for size in (2, 7))
+    np.testing.assert_array_equal(a.values, b.values)
+    np.testing.assert_array_equal(a.jacobian, b.jacobian)
+    assert a.submission_batches == b.submission_batches == a.circuit_evaluations
+
+
 def test_fixed_two_iteration_parameter_shift_addresses_each_gate():
     circuit = oq.convert(
         "OPENQASM 3; input float[64] theta; qubit q; uint[2] i = 0; "

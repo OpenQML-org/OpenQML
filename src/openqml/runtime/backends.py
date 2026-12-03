@@ -160,33 +160,64 @@ class DensityMatrixBackend(Protocol):
     def run_density(self, circuit: Circuit, *, options: ExecutionOptions) -> np.ndarray: ...
 
 
+def _has_mid_measurement(circuit):
+    summaries, stack = {}, [(circuit, False)]
+    while stack:
+        body, ready = stack.pop()
+        key = id(body)
+        if key in summaries:
+            continue
+        if not ready:
+            stack.append((body, True))
+            stack.extend((child, False) for op in body.operations for child in op.blocks)
+            continue
+        measured, middle = False, False
+        for op in body.operations:
+            if op.name == "measure":
+                measured = True
+            elif op.name not in {"barrier", "classical_set", "break_loop", "continue_loop"}:
+                if measured:
+                    middle = True
+                    break
+                for child in op.blocks:
+                    seen, inside = summaries[id(child)]
+                    measured |= seen
+                    middle |= inside or (seen and op.name == "while_loop")
+        summaries[key] = measured, middle
+    return summaries[id(circuit)][1]
+
+
 def check_effects(circuit, device, *, expectation=False):
     from ..ir.core import CHANNEL_GATES
 
+    caps = device.capabilities
+    projective = (
+        expectation
+        and circuit.has_measurements
+        and not caps.measurement_expectations
+        and caps.density_matrix
+        and caps.channels
+        and all(op.name not in {"if_else", "while_loop"} for op in circuit._unique_operations())
+    )
+    if not caps.mid_circuit_measurements and not projective and _has_mid_measurement(circuit):
+        raise ValidationError(f"Backend {device.name!r} cannot measure during circuit execution.")
     if (
         expectation
         and circuit.has_measurements
-        and not device.capabilities.measurement_expectations
-        and not (
-            device.capabilities.density_matrix
-            and device.capabilities.channels
-            and all(op.name not in {"if_else", "while_loop"} for op in circuit._unique_operations())
-        )
+        and not caps.measurement_expectations
+        and not projective
     ):
         raise ValidationError(
             f"Backend {device.name!r} lacks exact feedback ensembles. Use numpy or ShotBackend."
         )
     for op in circuit._unique_operations():
-        if op.name in CHANNEL_GATES and not device.capabilities.channels:
+        if op.name in CHANNEL_GATES and not caps.channels:
             raise ValidationError(f"Backend {device.name!r} does not support quantum channels.")
-        if op.name == "reset" and not device.capabilities.reset:
+        if op.name == "reset" and not caps.reset:
             raise ValidationError(f"Backend {device.name!r} does not support reset.")
-        if (
-            op.name in {"while_loop", "break_loop", "continue_loop"}
-            and not device.capabilities.runtime_loops
-        ):
+        if op.name in {"while_loop", "break_loop", "continue_loop"} and not caps.runtime_loops:
             raise ValidationError(f"Backend {device.name!r} has no runtime-loop contract.")
-        if op.name == "if_else" and not device.capabilities.classical_control:
+        if op.name == "if_else" and not caps.classical_control:
             raise ValidationError(f"Backend {device.name!r} does not support classical control.")
         if op.name == "classical_set" and not (
             device.capabilities.classical_writes or device.capabilities.classical_control

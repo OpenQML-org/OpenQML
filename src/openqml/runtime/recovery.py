@@ -4,7 +4,8 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from inspect import signature
+from inspect import Parameter, signature
+from numbers import Integral
 from sys import modules
 from threading import RLock
 
@@ -66,10 +67,14 @@ class RecoveryPolicy:
             if (
                 isinstance(error, self.retry_exceptions)
                 or isinstance(error, qiskit_timeout)
-                or status in {429, 500, 502, 503, 504}
+                or (isinstance(status, Integral) and status in {429, 500, 502, 503, 504})
             ):
                 return True
-            error = error.__cause__ or error.__context__
+            error = (
+                error.__cause__
+                if error.__cause__ is not None or error.__suppress_context__
+                else error.__context__
+            )
         return False
 
 
@@ -100,7 +105,13 @@ class PendingJob:
     """Retain one job, its decoder and metadata; never re-submit quantum work."""
 
     def __init__(self, job, decoder, *, backend, metadata, policy=None, job_id=None, loader=None):
-        if job_id is None and not callable(getattr(job, "result", None)):
+        if job_id is not None and (not isinstance(job_id, str) or not job_id):
+            raise ValidationError("job_id must be a nonempty string.")
+        if loader is not None and not callable(loader):
+            raise ValidationError("A job loader must be callable.")
+        if job is None and (job_id is None or loader is None):
+            raise ValidationError("Job recovery requires a job ID and a loader.")
+        if job is not None and not callable(getattr(job, "result", None)):
             raise BackendJobError("Provider returned no usable job handle.", stage="submission")
         self.job, self.decoder, self.backend, self.metadata = job, decoder, backend, metadata
         self._loader = loader
@@ -109,14 +120,15 @@ class PendingJob:
         if not isinstance(self.policy, RecoveryPolicy):
             raise ValidationError("recovery must be RecoveryPolicy.")
         self.job_id = job_id
-        if job is not None:
+        if job_id is None and job is not None:
             try:
                 identifier = self._identifier(job)
                 self.job_id = None if identifier is None else str(identifier)
             except Exception:
                 self.job_id = None
         self._lock, self._complete, self._value = RLock(), False, None
-        self._timeout = job is not None and self._accepts_timeout(job.result)
+        self._timeout = None if job is None else self._timeout_mode(job.result)
+        self._breaker = None
 
     @staticmethod
     def _identifier(job):
@@ -124,11 +136,20 @@ class PendingJob:
         return identifier() if callable(identifier) else identifier
 
     @staticmethod
-    def _accepts_timeout(result):
+    def _timeout_mode(result):
         try:
-            return "timeout" in signature(result).parameters
+            parameters = signature(result).parameters
         except (TypeError, ValueError):
-            return False
+            return None
+        timeout = parameters.get("timeout")
+        if timeout is not None:
+            if timeout.kind is Parameter.POSITIONAL_ONLY:
+                return "positional" if next(iter(parameters)) == "timeout" else None
+            if timeout.kind in {Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY}:
+                return "keyword"
+        if any(p.kind is Parameter.VAR_KEYWORD for p in parameters.values()):
+            return "keyword"
+        return None
 
     def to_dict(self):
         return {
@@ -141,8 +162,20 @@ class PendingJob:
     def result(self, *, loader=None):
         with self._lock, compute_context(kernel=self.kernel):
             if not self._complete:
-                self._value = self._result(loader=loader)
+                try:
+                    self._value = self._result(loader=loader)
+                except BaseException as exc:
+                    if self._breaker is not None:
+                        if isinstance(exc, BackendJobError) or (
+                            isinstance(exc, Exception) and self.policy.transient(exc)
+                        ):
+                            self._breaker.failure()
+                        else:
+                            self._breaker.abandon_probe()
+                    raise
                 self._complete = True
+                if self._breaker is not None:
+                    self._breaker.success()
             return self._value
 
     def _result(self, *, loader=None):
@@ -161,10 +194,15 @@ class PendingJob:
                     result = getattr(restored, "result", None)
                     if not callable(result):
                         raise ValidationError("Retrieved job must provide a callable result().")
-                    self.job, self._timeout = restored, self._accepts_timeout(result)
+                    self.job, self._timeout = restored, self._timeout_mode(result)
                     loader = None
                 remaining = max(0, self.policy.max_elapsed - (time.monotonic() - started))
-                result = self.job.result(timeout=remaining) if self._timeout else self.job.result()
+                if self._timeout == "keyword":
+                    result = self.job.result(timeout=remaining)
+                elif self._timeout == "positional":
+                    result = self.job.result(remaining)
+                else:
+                    result = self.job.result()
             except Exception as exc:
                 if loader is not None and isinstance(exc, ValidationError):
                     raise
@@ -256,39 +294,52 @@ class PendingBatch:
 class CircuitBreaker:
     def __init__(self, policy):
         self.policy, self.lock = policy, RLock()
-        self.failures, self.open_until, self.probing = 0, 0.0, False
+        self.failures, self.open_until, self.probe_until = 0, 0.0, 0.0
 
     def __getstate__(self):
         with self.lock:
-            return self.policy, self.failures, self.open_until
+            return (
+                self.policy,
+                self.failures,
+                max(0.0, self.open_until - time.monotonic()),
+                time.time(),
+            )
 
     def __setstate__(self, state):
         self.__init__(state[0])
-        self.failures, self.open_until = state[1:]
+        self.failures = state[1]
+        now = time.monotonic()
+        remaining = (
+            state[2] - max(0.0, time.time() - state[3])
+            if len(state) == 4
+            else min(self.policy.cooldown_seconds, state[2] - now)
+        )
+        self.open_until = now + remaining if remaining > 0 else 0.0
 
     def available(self):
         with self.lock:
-            return time.monotonic() >= self.open_until and not self.probing
+            return time.monotonic() >= max(self.open_until, self.probe_until)
 
     def acquire(self):
         with self.lock:
-            if time.monotonic() < self.open_until or self.probing:
+            now = time.monotonic()
+            if now < max(self.open_until, self.probe_until):
                 raise BackendUnavailableError("QPU circuit breaker is open; no job was submitted.")
             if self.open_until:
-                self.probing = True
-            return self.probing
+                self.probe_until = now + self.policy.max_elapsed
+            return bool(self.open_until)
 
     def abandon_probe(self):
         with self.lock:
-            self.probing = False
+            self.probe_until = 0.0
 
     def success(self):
         with self.lock:
-            self.failures, self.open_until, self.probing = 0, 0.0, False
+            self.failures, self.open_until, self.probe_until = 0, 0.0, 0.0
 
     def failure(self):
         with self.lock:
             self.failures += 1
-            if self.probing or self.failures >= self.policy.failure_threshold:
+            if self.probe_until or self.failures >= self.policy.failure_threshold:
                 self.open_until = time.monotonic() + self.policy.cooldown_seconds
-            self.probing = False
+            self.probe_until = 0.0

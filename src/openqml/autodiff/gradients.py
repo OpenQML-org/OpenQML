@@ -34,6 +34,29 @@ def _coefficient(value, bindings):
     return real(value.evaluate(bindings)) if isinstance(value, Expression) else value
 
 
+def _shift_sampler_seed(backend, options):
+    from ..runtime.scheduler import QPUBackend, _ObservedBackend
+    from ..sim.measurement import ShotBackend
+
+    while isinstance(backend, (QPUBackend, _ObservedBackend)):
+        backend = backend.backend
+    if isinstance(backend, ShotBackend):
+        return backend.seed if options["seed"] is None else options["seed"]
+    return None
+
+
+def _shift_readouts(jobs, observables, backend, options, seed, offset):
+    if seed is None:
+        return expectations_batch(jobs, observables, backend=backend, **options), 1
+    # Assign streams by logical evaluation order, independent of chunk size.
+    values = []
+    for index, job in enumerate(jobs, offset):
+        stream = np.random.SeedSequence(seed, spawn_key=(index,))
+        seeded = dict(options, seed=int(stream.generate_state(1)[0]))
+        values.append(expectations_batch((job,), observables, backend=backend, **seeded)[0])
+    return np.stack(values), len(values)
+
+
 def _recipe(gate, base):
     if gate in {"bit_flip", "phase_flip", "depolarizing"}:
         return _PROBABILITY_SHIFTS, True
@@ -330,14 +353,14 @@ class ShiftPlan:
         size = integer(chunk_size, "chunk_size", 2)
         options = self._options(options)
         backend = self._backend()
+        seed = _shift_sampler_seed(backend, options)
+        offset = 0
         tasks = iter(self._tasks(columns, count, occurrences, mode, vectors))
         while group := list(islice(tasks, size)):
-            values = expectations_batch(
-                [job for _, _, _, job in group],
-                self.observables,
-                backend=backend,
-                **options,
+            values, _ = _shift_readouts(
+                [task[3] for task in group], self.observables, backend, options, seed, offset
             )
+            offset += len(group)
             for value, (rows, coefficients, weight, _) in zip(values, group, strict=True):
                 delta = weight * value
                 if len(rows) == 1:
@@ -424,6 +447,22 @@ class ShiftPlan:
         )
 
 
+def _wrapper_plan(circuit, observables, parameters, backend, options):
+    constructor = {
+        key: options.pop(key)
+        for key in (
+            "coalesce",
+            "max_reuse_rows",
+            "max_qubits",
+            "max_memory_mb",
+            "max_branches",
+            "seed",
+        )
+        if key in options
+    }
+    return ShiftPlan(circuit, observables, parameters, backend, **constructor)
+
+
 def parameter_shift_jacobian(
     circuit,
     observables,
@@ -435,7 +474,7 @@ def parameter_shift_jacobian(
     **options,
 ):
     """Return a (batch, readouts, parameters) Jacobian in source parameter order."""
-    return ShiftPlan(circuit, observables, parameters, backend).jacobian(
+    return _wrapper_plan(circuit, observables, parameters, backend, options).jacobian(
         bindings_batch, chunk_size=chunk_size, **options
     )
 
@@ -452,7 +491,7 @@ def parameter_shift_vjp(
     **options,
 ):
     """Return streamed (batch, parameters) cotangent contractions."""
-    return ShiftPlan(circuit, observables, parameters, backend).vjp(
+    return _wrapper_plan(circuit, observables, parameters, backend, options).vjp(
         bindings_batch, cotangents, chunk_size=chunk_size, **options
     )
 
@@ -469,7 +508,7 @@ def parameter_shift_jvp(
     **options,
 ):
     """Return streamed (batch, readouts) directional derivatives."""
-    return ShiftPlan(circuit, observables, parameters, backend).jvp(
+    return _wrapper_plan(circuit, observables, parameters, backend, options).jvp(
         bindings_batch, tangents, chunk_size=chunk_size, **options
     )
 

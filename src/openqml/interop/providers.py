@@ -102,15 +102,23 @@ def _sampler_result(results, metadata):
         for i, row in enumerate(indices):
             counts = pub.data.c.get_counts((i,))
             width = metadata["widths"][row]
+            sample_width = metadata.get("sample_widths", metadata["widths"])[row]
+            writes = metadata["known_writes"][row] if "known_writes" in metadata else ()
             if any(
-                not isinstance(key, str) or len(key) != width or set(key) - {"0", "1"}
+                not isinstance(key, str) or len(key) != sample_width or set(key) - {"0", "1"}
                 for key in counts
             ):
                 raise BackendError("Sampler returned invalid classical bit strings.")
-            counts = {key[::-1]: integer(n, "provider count") for key, n in counts.items()}
-            if sum(counts.values()) != metadata["shots"]:
+            projected = {}
+            for key, n in counts.items():
+                bits = list(key[::-1][:width])
+                for bit, value in writes:
+                    bits[bit] = str(value)
+                label = "".join(bits)
+                projected[label] = projected.get(label, 0) + integer(n, "provider count")
+            if sum(projected.values()) != metadata["shots"]:
                 raise BackendError("Sampler counts do not sum to the submitted shots.")
-            output[row] = counts
+            output[row] = projected
     return output
 
 
@@ -147,10 +155,21 @@ def recover_job(receipt, loader, *, recovery=None):
             from ..ir.core import integer
 
             integer(metadata["shots"], "receipt shots", 1)
-            if len(metadata["widths"]) != rows:
+            widths = metadata["widths"]
+            sample_widths = metadata.get("sample_widths", widths)
+            writes = metadata.get("known_writes", [()] * rows)
+            if len(widths) != rows or len(sample_widths) != rows or len(writes) != rows:
                 raise ValueError("Invalid classical widths.")
-            for width in metadata["widths"]:
+            for width, sample_width, row in zip(widths, sample_widths, writes, strict=True):
                 integer(width, "receipt classical width")
+                if integer(sample_width, "receipt sample width") not in (width, width + 1):
+                    raise ValueError("Invalid sampler width.")
+                bits = set()
+                for bit, value in row:
+                    bit = integer(bit, "receipt classical bit")
+                    if bit >= width or bit in bits or integer(value, "receipt bit value") > 1:
+                        raise ValueError("Invalid sampler classical write.")
+                    bits.add(bit)
     except (KeyError, TypeError, ValueError, OverflowError, BackendError, ValidationError) as exc:
         raise ValidationError("Invalid provider job receipt metadata.") from exc
     pending = PendingJob(
@@ -371,10 +390,26 @@ class QiskitSamplerBackend:
 
         circuits, options = _submission(circuits, self, options)
         shots = validate_shots(shots)
-        measured = [
-            c if c.has_classical_outputs else replace(c, num_clbits=0).measure_all()
-            for c in circuits
-        ]
+        measured, widths, known_writes = [], [], []
+        for circuit in circuits:
+            writes = {}
+            if not circuit.has_classical_outputs:
+                circuit = replace(circuit, num_clbits=0).measure_all()
+            widths.append(circuit.num_clbits)
+            if not any(op.blocks for op in circuit.operations):
+                for op in circuit.operations:
+                    if op.name == "classical_set":
+                        writes[op.clbits[0]] = int(op.params[0].constant)
+                    elif op.name == "measure":
+                        writes.pop(op.clbits[0], None)
+                operations = tuple(op for op in circuit.operations if op.name != "classical_set")
+                if len(operations) != len(circuit.operations):
+                    circuit = replace(circuit, operations=operations)
+            if not any(op.name == "measure" for op in circuit.operations):
+                bit = circuit.num_clbits
+                circuit = replace(circuit, num_clbits=bit + 1).measure(0, bit)
+            measured.append(circuit)
+            known_writes.append(tuple(writes.items()))
         jobs, layouts = [], []
         for rows, prototype, bindings in parameter_batches(measured, options.max_memory_mb):
 
@@ -395,7 +430,9 @@ class QiskitSamplerBackend:
             "layouts": layouts,
             "max_memory_mb": options.max_memory_mb,
             "shots": shots,
-            "widths": [c.num_clbits for c in measured],
+            "widths": widths,
+            "sample_widths": [c.num_clbits for c in measured],
+            "known_writes": known_writes,
         }
         return _submit_job(
             lambda: self.sampler.run(jobs, shots=shots),

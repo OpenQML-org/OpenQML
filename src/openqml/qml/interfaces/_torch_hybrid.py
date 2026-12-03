@@ -1,6 +1,7 @@
 """Native sparse IQP layers and input-conditioned residual hypernetworks."""
 
 import math
+from contextlib import nullcontext
 from functools import wraps
 
 import torch
@@ -10,7 +11,7 @@ from ...errors import ValidationError
 from ...ir.core import integer
 from ...ir.parameters import real
 from ...sim.dense import _TensorOps
-from .._native_training import solve_metric
+from .._native_training import encoder_metric, solve_metric
 from ..iqp import IQPGraph
 
 
@@ -198,41 +199,51 @@ class HyperQuantumAdapter(nn.Module):
         without a dense metric or quantum state. Measurement/projection weights
         are intentionally outside this prepared-state geometry.
         """
-        _input(inputs, self.features)
         parameters = dict(self.encoder.named_parameters())
         _vector(parameters, tangent)
-        rows = math.prod(inputs.shape[:-1])
-        if not rows:
-            raise ValidationError("Metric products need a nonempty input batch.")
+        device = self.encoder.down.weight.device.type
+        with torch.autocast(device, enabled=False) if device in {"cpu", "cuda"} else nullcontext():
+            return self._metric(inputs, parameters)(tangent)
+
+    def _metric(self, inputs, parameters):
+        _input(inputs, self.features)
         dtype = self.encoder.down.weight.dtype
         if dtype not in {torch.float32, torch.float64}:
             raise ValidationError("Quantum geometry requires float32/float64 parameters.")
-        from contextlib import nullcontext
-
-        context = (
-            torch.autocast(inputs.device.type, enabled=False)
-            if inputs.device.type in {"cpu", "cuda"}
-            else nullcontext()
+        operations = _TensorOps("torch", self.encoder.down.weight)
+        lower, bias, upper, offset = (
+            parameters[key] for key in ("down.weight", "down.bias", "angles.weight", "angles.bias")
         )
-        with context:
+        product = encoder_metric(operations, inputs.to(dtype), lower.T, bias, upper.T, offset)
 
-            def coordinates(p):
-                return torch.func.functional_call(self.encoder, p, (inputs.to(dtype),))[1]
+        def matvec(tangent):
+            lower, bias, upper, offset = product(
+                tangent["down.weight"].T,
+                tangent["down.bias"],
+                tangent["angles.weight"].T,
+                tangent["angles.bias"],
+            )
+            return {
+                "down.weight": lower.T,
+                "down.bias": bias,
+                "angles.weight": upper.T,
+                "angles.bias": offset,
+            }
 
-            _, tangent_output = torch.func.jvp(coordinates, (parameters,), (tangent,))
-            _, pullback = torch.func.vjp(coordinates, parameters)
-            return {k: v / (4 * rows) for k, v in pullback(tangent_output)[0].items()}
+        return matvec
 
     def natural_gradient(self, inputs, gradient=None, **options):
         parameters = dict(self.encoder.named_parameters())
         gradient = {k: p.grad for k, p in parameters.items()} if gradient is None else gradient
         _vector(parameters, gradient)
-        return solve_metric(
-            lambda v: self.metric_product(inputs, v),
-            gradient,
-            _TensorOps("torch", self.encoder.down.weight),
-            **options,
-        )
+        device = self.encoder.down.weight.device.type
+        with torch.autocast(device, enabled=False) if device in {"cpu", "cuda"} else nullcontext():
+            return solve_metric(
+                self._metric(inputs, parameters),
+                gradient,
+                _TensorOps("torch", self.encoder.down.weight),
+                **options,
+            )
 
 
 def _input(value, features):

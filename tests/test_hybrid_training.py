@@ -227,6 +227,26 @@ def test_hypernetwork_joint_training_chunks_state_dict_and_frozen_backbone():
     torch.testing.assert_close(model[0].weight, frozen)
 
 
+def test_float32_hypernetwork_metric_converges_inside_autocast():
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(1)
+    adapter = oq.torch.HyperQuantumAdapter(8, num_qubits=16, rank=4, dtype=torch.float32)
+    inputs = torch.randn(16, 8, dtype=torch.float32)
+    gradient = {name: torch.randn_like(p) for name, p in adapter.encoder.named_parameters()}
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        result = adapter.natural_gradient(inputs, gradient)
+    product = adapter.metric_product(inputs, result.direction)
+    error = torch.cat(
+        [
+            (product[k] + result.damping * result.direction[k] - g).flatten()
+            for k, g in gradient.items()
+        ]
+    )
+    reference = torch.cat([g.flatten() for g in gradient.values()])
+    assert result.converged
+    assert error.norm() / reference.norm() < 1e-4
+
+
 def test_native_pullback_and_cg_match_dense_encoder_jacobian():
     torch = pytest.importorskip("torch")
     torch.manual_seed(17)

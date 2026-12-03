@@ -2,9 +2,23 @@
 
 import torch
 
+from ..compute.kernel import _torch_compiling
 from ._array import Ops
 from ._tail_linear import cg, changes, product, project
 from ._torch_transforms import batch_solve, without_autocast
+
+
+@without_autocast
+def _linear_forward(diagonal, factors, mass, turnover, rhs, horizon, assets, plan, *, capturing):
+    ops = Ops(diagonal)
+    return cg(
+        lambda x: product(diagonal, factors, mass, turnover, x, horizon, assets, ops),
+        rhs,
+        plan.cg_iterations,
+        plan.tolerance,
+        ops,
+        capturing=capturing,
+    )
 
 
 class _Linear(torch.autograd.Function):
@@ -13,15 +27,9 @@ class _Linear(torch.autograd.Function):
         return batch_solve(_Linear, info, in_dims, *args)
 
     @staticmethod
-    @without_autocast
     def forward(diagonal, factors, mass, turnover, rhs, horizon, assets, plan):
-        ops = Ops(diagonal)
-        return cg(
-            lambda x: product(diagonal, factors, mass, turnover, x, horizon, assets, ops),
-            rhs,
-            plan.cg_iterations,
-            plan.tolerance,
-            ops,
+        return _linear_forward(
+            diagonal, factors, mass, turnover, rhs, horizon, assets, plan, capturing=False
         )
 
     @staticmethod
@@ -76,8 +84,22 @@ class _Linear(torch.autograd.Function):
         )
 
 
+class _CompiledLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, diagonal, factors, mass, turnover, rhs, horizon, assets, plan):
+        value = _linear_forward(
+            diagonal, factors, mass, turnover, rhs, horizon, assets, plan, capturing=True
+        )
+        ctx.horizon, ctx.assets, ctx.plan = horizon, assets, plan
+        ctx.save_for_backward(diagonal, factors, mass, turnover, value)
+        return value
+
+    backward = staticmethod(_Linear.backward)
+
+
 def linear_solve(diagonal, factors, mass, turnover, rhs, horizon, assets, plan):
-    return _Linear.apply(diagonal, factors, mass, turnover, rhs, horizon, assets, plan)
+    boundary = _CompiledLinear if _torch_compiling() else _Linear
+    return boundary.apply(diagonal, factors, mass, turnover, rhs, horizon, assets, plan)
 
 
 class _Root(torch.autograd.Function):
@@ -131,5 +153,20 @@ class _Root(torch.autograd.Function):
         return linear_solve(diagonal, factors, mass, parameters[5], -variation, h, n, ctx.plan)
 
 
+class _CompiledRoot(torch.autograd.Function):
+    @staticmethod
+    @without_autocast
+    def forward(ctx, plan, *parameters):
+        from .tail import _newton
+
+        output = _newton(parameters, plan, Ops(parameters[0]), capturing=True)
+        ctx.plan = plan
+        ctx.save_for_backward(*parameters, output)
+        return output
+
+    backward = staticmethod(_Root.backward)
+
+
 def root(parameters, plan):
-    return _Root.apply(plan, *parameters)
+    boundary = _CompiledRoot if _torch_compiling() else _Root
+    return boundary.apply(plan, *parameters)

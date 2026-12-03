@@ -7,7 +7,7 @@ import numpy as np
 
 from ..autodiff._common import _numpy_value
 from ..compute.kernel import memory_budget
-from ..errors import ValidationError
+from ..errors import NumericalError, ValidationError, _as_tuple
 from ..ir.core import integer
 from ..ir.parameters import real
 from ..qml.architecture import HybridArchitecture, QuantumCellSpec
@@ -57,7 +57,7 @@ class MarketForecastPlan:
             "bond_dimension",
         ):
             object.__setattr__(self, name, integer(getattr(self, name), name, 1))
-        levels = tuple(real(q) for q in self.quantiles)
+        levels = tuple(real(q) for q in _as_tuple(self.quantiles, "quantiles"))
         if (
             not levels
             or any(not 0 < q < 1 for q in levels)
@@ -437,7 +437,11 @@ class ScenarioPlan:
             return self.scenarios[:, index]
         total_loss = self.scenarios == -1
         log_growth = np.log1p(np.where(total_loss, 0, self.scenarios)).sum(axis=1)
-        return np.expm1(np.where(total_loss.any(axis=1), -np.inf, log_growth))
+        with np.errstate(over="ignore"):
+            returns = np.expm1(np.where(total_loss.any(axis=1), -np.inf, log_growth))
+        if not np.isfinite(returns).all():
+            raise NumericalError("Compounded scenario returns exceed finite precision.")
+        return returns
 
     def risk(self, probabilities, *, step=None, shrinkage=0.1, variance_floor=1e-8):
         return factor_risk(
@@ -567,16 +571,30 @@ class ScenarioPlan:
         target = ops.check(target, target >= -1, "Observed arithmetic returns must be at least -1.")
         calibration = self.energy_score(ops.real(probabilities), target)
         if self.scenarios.ndim == 3:
+            lost = target == -1
+            factors = ops.xp.where(lost, 1, 1 + target)
             target = (
-                (1 + target).prod(dim=-2) - 1
+                ops.xp.where(lost.any(dim=-2), -1, factors.prod(dim=-2) - 1)
                 if ops.name == "torch"
-                else ops.xp.prod(1 + target, axis=-2) - 1
+                else ops.xp.where(lost.any(axis=-2), -1, factors.prod(axis=-2) - 1)
+            )
+            target = ops.check(
+                target,
+                ops.xp.isfinite(target),
+                "Compounded returns exceed finite precision.",
+                error=NumericalError,
             )
         cash_return = ops.real(options.get("cash_return", 0))
         realized = (
             ops.sum(decision.positions * target) + cash_return * decision.cash - decision.costs
         )
         loss = calibration_weight * calibration - decision_weight * realized
+        loss = ops.check(
+            loss,
+            ops.xp.isfinite(loss),
+            "Execution loss exceeds finite precision.",
+            error=NumericalError,
+        )
         return ScenarioDecisionResult(decision, loss, calibration, realized)
 
     def expected_payoff(self, probabilities, payoffs, *, discount=1):

@@ -956,7 +956,7 @@ class Circuit(_CircuitGates):
         *,
         max_bytes=8_000_000,
         max_operations=100_000,
-        max_depth=64,
+        max_depth=128,
         max_matrix_qubits=10,
         max_matrix_entries=1_048_576,
         max_register_bits=None,

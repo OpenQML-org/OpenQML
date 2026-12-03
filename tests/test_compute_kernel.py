@@ -108,6 +108,23 @@ def test_broadcast_output_is_admitted_before_the_primitive(monkeypatch, operatio
             kernel.einsum("ij,jk->ik", left, right)
 
 
+@pytest.mark.parametrize("size", [2, 64])
+def test_explicit_numpy_einsum_cannot_discard_ellipsis(size):
+    kernel = oq.ComputeKernel()
+    x = np.ones((size, 64))
+    with pytest.raises(ValueError):
+        kernel.einsum("...i,...i->i", x, x)
+
+
+def test_solve_admits_broadcast_factorization_batches_before_lapack(monkeypatch):
+    kernel = oq.ComputeKernel(oq.ComputePolicy(max_memory_mb=0.1))
+    matrix = np.broadcast_to(np.eye(4), (32, 1, 4, 4)).copy()
+    rhs = np.ones((1, 32, 4, 2))
+    monkeypatch.setattr(np.linalg, "solve", lambda *a: pytest.fail("Allocated rejected solve"))
+    with pytest.raises(oq.ResourceError):
+        kernel.solve(matrix, rhs)
+
+
 @pytest.mark.parametrize(
     "equation,shapes",
     [

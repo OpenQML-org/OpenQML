@@ -70,6 +70,65 @@ def _backend_state_itemsize(backend):
     return backend._state_itemsize if isinstance(backend, CUDABackend) else 16
 
 
+def _terminal_unitary(circuit):
+    operations = tuple(op for op in circuit.operations if op.name != "classical_set")
+    if len(operations) != len(circuit.operations):
+        circuit = replace(circuit, operations=operations)
+    try:
+        return circuit.unitary_part()
+    except ValidationError:
+        return None
+
+
+def _sample_layout(circuit):
+    width = circuit.num_qubits
+    if not circuit.has_classical_outputs:
+        return None, (1 << width) - 1
+    sources = ["0"] * circuit.num_clbits
+    for op in circuit.operations:
+        if op.name == "measure":
+            sources[op.clbits[0]] = width - 1 - op.qubits[0]
+        elif op.name == "classical_set":
+            sources[op.clbits[0]] = str(int(op.params[0].constant))
+    mask = sum(1 << bit for bit in set(sources) if isinstance(bit, int))
+    return sources, mask
+
+
+def _sample_density(circuit, shots, generator, like, options):
+    import torch
+
+    from .density import _simulate
+
+    record = circuit.has_classical_outputs
+    states, _, _ = _simulate(
+        circuit,
+        backend="torch",
+        like=like,
+        max_qubits=options.max_qubits,
+        max_memory_mb=options.max_memory_mb,
+        max_branches=options.max_branches,
+        retain_classical=record,
+    )
+    dimension = 1 << circuit.num_qubits
+    if record:
+        keys = tuple(states)
+        probabilities = torch.stack(
+            [value.reshape(dimension, dimension).diagonal().real.sum() for value in states.values()]
+        )
+    else:
+        probabilities = sum(states.values()).reshape(dimension, dimension).diagonal().real
+    probabilities = probabilities.clamp_min(0)
+    del states
+    indices = _draw_born_indices(probabilities, shots, generator)
+    totals = torch.stack(torch.unique(indices, return_counts=True), dim=-1).cpu().tolist()
+    if record:
+        return {
+            "".join("1" if bit in keys[i] else "0" for bit in range(circuit.num_clbits)): count
+            for i, count in totals
+        }
+    return {format(i, f"0{circuit.num_qubits}b"): count for i, count in totals}
+
+
 @dataclass(frozen=True)
 class CUDABackend:
     name: str = "gpu"
@@ -84,6 +143,7 @@ class CUDABackend:
             channels=True,
             reset=True,
             classical_control=True,
+            classical_writes=True,
             mid_circuit_measurements=True,
             measurement_expectations=True,
             deterministic_expectations=True,
@@ -174,13 +234,18 @@ class CUDABackend:
             if find_spec("torch") is None:
                 return False
             import torch
-        except (ImportError, OSError):
+        except (ImportError, OSError, ValueError):
             return False
 
-        return bool(torch.cuda.is_available()) and (
-            self.device is None
-            or ":" not in self.device
-            or int(self.device.split(":")[1]) < torch.cuda.device_count()
+        available = getattr(getattr(torch, "cuda", None), "is_available", None)
+        return (
+            callable(available)
+            and bool(available())
+            and (
+                self.device is None
+                or ":" not in self.device
+                or int(self.device.split(":")[1]) < torch.cuda.device_count()
+            )
         )
 
     def _options(self, options):
@@ -244,16 +309,14 @@ class CUDABackend:
         from .dense import _resource_check
 
         for circuit in circuits:
-            if task == "density":
+            pure = _terminal_unitary(circuit) if task == "sampling" else circuit
+            if task == "density" or pure is None:
                 from .density import _resource_check as density_check
                 from .planning import plan_density
 
                 branches = plan_density(circuit, max_branches=options.max_branches).peak_branches
                 density_check(circuit, options.max_qubits, options.max_memory_mb, branches=branches)
             else:
-                # This sampler handles terminal measurements; exact feedback
-                # sampling is delegated to the CPU branch-ensemble engine.
-                pure = circuit.unitary_part() if task == "sampling" else circuit
                 _resource_check(
                     pure, options.max_qubits, options.max_memory_mb, itemsize=self._state_itemsize
                 )
@@ -386,30 +449,45 @@ class CUDABackend:
     def sample_batch(self, circuits, shots, *, options):
         import torch
 
+        from ..runtime._validation import validate_shots
+        from ..runtime.backends import check_effects
         from .dense import statevector
 
+        shots = validate_shots(shots)
         options = self._options(options)
-        self.admit("sampling", circuits, (), options=options)
+        output = [None] * len(circuits)
+        pure, positions, density, layouts = [], [], [], {}
+        budget = int(memory_budget(options.max_memory_mb) * 2**20)
+        for row, circuit in enumerate(circuits):
+            check_effects(circuit, self)
+            width = circuit.num_clbits if circuit.has_classical_outputs else circuit.num_qubits
+            if (64 + width) * shots > budget:
+                raise ResourceError("Sampled bit strings exceed max_memory_mb.")
+            unitary = _terminal_unitary(circuit)
+            if unitary is None:
+                density.append(row)
+            else:
+                pure.append(unitary)
+                positions.append(row)
+                layouts[row] = _sample_layout(circuit)
+        if not circuits:
+            return output
         like = self._like()
         generator = torch.Generator(device=like.device)
         generator.seed() if options.seed is None else generator.manual_seed(options.seed)
-        output = [None] * len(circuits)
-        pure = [c.unitary_part() for c in circuits]
         with torch.no_grad():
+            for row in density:
+                output[row] = _sample_density(circuits[row], shots, generator, like, options)
             for rows, prototype, bindings in parameter_batches(pure, options.max_memory_mb):
-                width = max(
-                    circuits[r].num_clbits
-                    if circuits[r].has_measurements
-                    else circuits[r].num_qubits
-                    for r in rows
-                )
-                if width * shots > memory_budget(options.max_memory_mb) * 2**20:
-                    raise ResourceError("Sampled bit strings exceed max_memory_mb.")
+                rows = tuple(positions[r] for r in rows)
+                width = max(len(layouts[r][0] or ()) or prototype.num_qubits for r in rows)
                 states = 1 << prototype.num_qubits
                 per_row = (
-                    4 * self._state_itemsize * states + (8 + width) * shots + 8 * len(bindings)
+                    4 * self._state_itemsize * states + (64 + width) * shots + 8 * len(bindings)
                 )
-                chunk = max(1, int(memory_budget(options.max_memory_mb) * 2**20) // per_row)
+                chunk = budget // per_row
+                if not chunk:
+                    raise ResourceError("One CUDA sampling row exceeds max_memory_mb.")
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]
                     parameters = _native_parameters(bindings, start, start + chunk, like)
@@ -423,6 +501,10 @@ class CUDABackend:
                         batch_shape=(len(selected),),
                     )
                     indices = _draw_born_indices(state.abs().square(), shots, generator)
+                    masks = [layouts[row][1] for row in selected]
+                    if any(mask != states - 1 for mask in masks):
+                        native_masks = torch.tensor(masks, dtype=torch.int64, device=like.device)
+                        indices.bitwise_and_(native_masks[:, None])
                     encoded = (
                         indices + states * torch.arange(len(selected), device=like.device)[:, None]
                     )
@@ -432,13 +514,14 @@ class CUDABackend:
                     for index, count in torch.stack((unique, counts), dim=-1).cpu().tolist():
                         local, index = divmod(index, states)
                         row = selected[local]
-                        circuit = circuits[row]
-                        bits = format(index, f"0{circuit.num_qubits}b")
-                        if circuit.has_measurements:
-                            measured = ["0"] * circuit.num_clbits
-                            for op in circuit.operations:
-                                if op.name == "measure":
-                                    measured[op.clbits[0]] = bits[op.qubits[0]]
-                            bits = "".join(measured)
-                        output[row][bits] = output[row].get(bits, 0) + count
+                        sources, _ = layouts[row]
+                        bits = (
+                            format(index, f"0{prototype.num_qubits}b")
+                            if sources is None
+                            else "".join(
+                                bit if isinstance(bit, str) else str((index >> bit) & 1)
+                                for bit in sources
+                            )
+                        )
+                        output[row][bits] = count
         return output

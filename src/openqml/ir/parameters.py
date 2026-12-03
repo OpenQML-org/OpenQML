@@ -77,15 +77,8 @@ def _checked(value):
         # Dynamo 2.2 cannot trace Tensor.is_complex() returning a Python bool.
         # Direct dtype comparisons are static guards, including under torch.func.
         if value.dtype not in (xp.bool, xp.complex32, xp.complex64, xp.complex128):
-            if not _torch_capturing(value):
-                if value.is_cuda:
-                    xp._assert_async(
-                        xp.isfinite(value).all(), "Parameter expression is not finite."
-                    )
-                elif not bool(xp.isfinite(value).all()):
-                    raise ValidationError(
-                        "Parameter expression is undefined over finite real values."
-                    )
+            if not _torch_capturing(value) and not bool(xp.isfinite(value).all()):
+                raise ValidationError("Parameter expression is undefined over finite real values.")
             return value
     elif backend == "jax":
         xp = _namespace(value)
@@ -453,14 +446,15 @@ class Expression:
 
     def bind(self, bindings):
         _require_mapping(bindings)
-        return _rewrite_expression(self, bindings)
+        return _rewrite_expression(self, {parameter_name(k): real(v) for k, v in bindings.items()})
 
     def derivative(self, name):
         return _differentiate(self, parameter_name(name))
 
     def substitute(self, mapping):
         _require_mapping(mapping, "substitutions")
-        return _rewrite_expression(self, mapping, substitute=True)
+        values = {parameter_name(k): expression(v) for k, v in mapping.items()}
+        return _rewrite_expression(self, values, substitute=True)
 
     def to_dict(self):
         _tree_profile(self)

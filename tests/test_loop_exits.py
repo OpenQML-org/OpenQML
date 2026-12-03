@@ -345,7 +345,8 @@ def test_runtime_schema_and_unsupported_targets():
         oq.plan_conversion(circuit, target="openqasm3").verify(max_work=8)
 
 
-def test_qiskit_mixed_loop_exits_match_aer():
+@pytest.mark.parametrize("readout", [False, True])
+def test_qiskit_mixed_loop_exits_match_aer(readout):
     sdk = pytest.importorskip("qiskit")
     pytest.importorskip("qiskit_aer")
     native = sdk.QuantumCircuit(2, 2)
@@ -360,10 +361,11 @@ def test_qiskit_mixed_loop_exits_match_aer():
             native.x(1)
         native.continue_loop()
         native.x(1)
-    native.measure(1, 1)
+    if readout:
+        native.measure(1, 1)
     plan = oq.plan_conversion(native, target="qiskit")
     assert plan.verify().matched
     for backend in ("numpy", oq.AerBackend()):
         assert oq.sample(plan.circuit, backend=backend, shots=31, classical_bits=(0, 1)) == {
-            "11": 31
+            ("11" if readout else "10"): 31
         }

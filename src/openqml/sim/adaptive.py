@@ -2,6 +2,7 @@
 
 import json
 import math
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -103,7 +104,8 @@ def _gpu_status(device=None):
         torch = dependency("torch", "torch")
     except MissingDependencyError:
         return False, 0
-    if not torch.cuda.is_available():
+    available = getattr(getattr(torch, "cuda", None), "is_available", None)
+    if not callable(available) or not available():
         return False, 0
     try:
         free, _ = torch.cuda.mem_get_info(device)
@@ -238,6 +240,8 @@ class AdaptivePlan:
         if self.selected_method == "statevector-gpu":
             import torch
 
+            from ..runtime.backends import get_backend
+            from ._cuda import _cuda_native_context
             from .dense import expectations
 
             if backend not in {"numpy", "torch"}:
@@ -245,24 +249,34 @@ class AdaptivePlan:
                     "CUDA dense plans support numpy output or native torch autodiff."
                 )
             if like is None:
-                like = torch.empty((), dtype=torch.float64, device="cuda")
+                like = next(
+                    (
+                        v
+                        for v in (bindings or {}).values()
+                        if isinstance(v, torch.Tensor) and v.is_cuda
+                    ),
+                    None,
+                )
+                if like is None:
+                    like = _cuda_native_context(get_backend("gpu"))
             if not isinstance(like, torch.Tensor) or like.device.type != "cuda":
                 raise ValidationError("CUDA plans require a CUDA tensor context.")
             available, free = _gpu_status(like.device)
-            if not available or _dense_bytes(self.circuit.num_qubits) > free // 2:
+            if not available or free <= 0:
                 raise ResourceError(
                     "Free CUDA memory changed after planning; re-plan the execution."
                 )
-            values = expectations(
-                self.circuit,
-                self.observables,
-                bindings,
-                backend="torch",
-                like=like,
-                max_qubits=self.circuit.num_qubits,
-                max_memory_mb=self.max_memory_mb,
-                batch_shape=batch_shape,
-            )
+            with torch.no_grad() if backend == "numpy" else nullcontext():
+                values = expectations(
+                    self.circuit,
+                    self.observables,
+                    bindings,
+                    backend="torch",
+                    like=like,
+                    max_qubits=self.circuit.num_qubits,
+                    max_memory_mb=min(self.max_memory_mb, free / (2 * 2**20)),
+                    batch_shape=batch_shape,
+                )
             return values if backend == "torch" else values.detach().cpu().numpy()
         if backend != "numpy" or like is not None:
             raise ValidationError(
@@ -685,8 +699,6 @@ class AdaptiveBackend:
                         result = representation.evaluate(parameters, batch_shape=(len(selected),))
                     else:
                         result = plan.evaluate(parameters, batch_shape=(len(selected),))
-                        if not bindings:
-                            result = np.broadcast_to(result, (len(selected), len(observables)))
                     output[list(selected)] = result
             else:
                 # The MPS provider owns its numeric batching contract.

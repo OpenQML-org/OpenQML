@@ -20,7 +20,7 @@ from ..ir.observables import Hamiltonian
 from ..ir.parameters import real
 from ..runtime.backends import ExecutionOptions
 from .dense import _I, _X, _Y, _Z
-from .measurement import _rotate, measurement_plan
+from .measurement import _measurement_observables, _rotate, measurement_plan
 
 _PAULIS = (_I, _X, _Y, _Z)
 
@@ -172,7 +172,7 @@ class ShadowEstimate:
 def _readouts(
     production, observables, blocks, duals, shots, pilot_shots, residual, max_work, max_memory_mb
 ):
-    observables = tuple(observables)
+    observables = _measurement_observables(observables)
     plan = measurement_plan(observables)
     width, count = production[0].shape[1], len(production[0])
     if plan.num_qubits != width:
@@ -256,7 +256,7 @@ def shadow_estimate(
         raise ValidationError("Use block_size 1 or 2 and regularization in (0, 1].")
     if shots - pilot_shots < 2 or pilot_shots == 1:
         raise ValidationError("Require zero or >=2 pilot shots and >=2 production shots.")
-    observables = tuple(observables)
+    observables = _measurement_observables(observables)
     plan = measurement_plan(observables)
     if plan.num_qubits != circuit.num_qubits:
         raise ValidationError("Shadow observable width must match the circuit.")

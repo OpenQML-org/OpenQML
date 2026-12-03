@@ -5,6 +5,7 @@ from openqml import (
     BackendCapabilities,
     Circuit,
     Hamiltonian,
+    NumericalError,
     Parameter,
     PauliString,
     ShotBackend,
@@ -27,6 +28,23 @@ def test_empty_estimate_batches_and_large_shot_quotas():
     assert result.values.shape == (0, 2) and result.covariance.shape == (0, 2, 2)
     adaptive = estimate_adaptive([], observables, shots=100)
     assert adaptive.values.shape == (0, 2) and adaptive.pilot_shots_per_group == ()
+
+
+def test_rejects_overflow_combining_pauli_terms_or_group_estimates():
+    coefficient = 1e308
+    z = PauliString("Z", coefficient)
+    with pytest.raises(NumericalError, match="coefficient"):
+        measurement_plan(Hamiltonian((z, z)))
+
+    class Sampler:
+        name = "constant-sampler"
+        capabilities = BackendCapabilities(native_sampling=True)
+
+        def sample_batch(self, circuits, shots, *, options):
+            return [{"0": shots} for _ in circuits]
+
+    with pytest.raises(NumericalError, match="Combined measurement"):
+        estimate(Circuit(1), Hamiltonian((z, PauliString("X", coefficient))), backend=Sampler())
 
 
 def test_shared_shots_capture_cross_output_covariance_and_identity():

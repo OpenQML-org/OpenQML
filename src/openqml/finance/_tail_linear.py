@@ -25,7 +25,7 @@ def product(diagonal, factors, mass, turnover, value, horizon, assets, ops):
     return project(applied, horizon, assets, ops) + value - tangent
 
 
-def cg(operator, rhs, iterations, tolerance, ops):
+def cg(operator, rhs, iterations, tolerance, ops, *, capturing=False):
     xp = ops.xp
     tolerance = max(tolerance, 128 * machine_epsilon(rhs, ops))
     scale = ops.stop(ops.max(xp.abs(rhs), keepdims=True))
@@ -33,7 +33,11 @@ def cg(operator, rhs, iterations, tolerance, ops):
     target = rhs / scale
     reference = ops.norm(target)
     squared = ops.sum(target * target)
-    initial = xp.zeros_like(rhs), target, target, squared
+    device_loop = capturing and hasattr(xp, "while_loop")
+    if device_loop:
+        initial = xp.zeros_like(rhs), target.clone(), target.clone(), squared
+    else:
+        initial = xp.zeros_like(rhs), target, target, squared
 
     def advance(state, index):
         value, residual, direction, squared = state
@@ -49,6 +53,13 @@ def cg(operator, rhs, iterations, tolerance, ops):
 
             residual = jax.lax.cond(
                 (index + 1) % 8 == 0, lambda: target - operator(value), lambda: residual
+            )
+        elif device_loop:
+            residual = xp.cond(
+                (index + 1) % 8 == 0,
+                lambda: target - operator(value),
+                lambda: residual.clone(),
+                (),
             )
         elif (index + 1) % 8 == 0:
             residual = target - operator(value)
@@ -66,11 +77,25 @@ def cg(operator, rhs, iterations, tolerance, ops):
         result = jax.lax.while_loop(
             condition, lambda c: (c[0] + 1, advance(c[1], c[0])), (0, initial)
         )[1][0]
+    elif device_loop:
+
+        def condition(i, value, residual, direction, squared):
+            return (i < iterations) & xp.any(ops.norm(residual) > tolerance * reference)
+
+        def step(i, *state):
+            return (i + 1, *advance(state, i))
+
+        counter = xp.zeros((), dtype=xp.int64, device=rhs.device)
+        result = xp.while_loop(condition, step, (counter, *initial))[1]
     else:
         state = initial
         for i in range(iterations):
             state = advance(state, i)
-            if i % 8 == 7 and bool(xp.all(ops.norm(state[1]) <= tolerance * reference)):
+            if (
+                not capturing
+                and i % 8 == 7
+                and bool(xp.all(ops.norm(state[1]) <= tolerance * reference))
+            ):
                 break
         result = state[0]
     residual = ops.norm(target - operator(result))
@@ -83,8 +108,8 @@ def cg(operator, rhs, iterations, tolerance, ops):
     )
 
 
-def solve(diagonal, factors, mass, turnover, rhs, horizon, assets, plan, ops):
-    if ops.name == "torch":
+def solve(diagonal, factors, mass, turnover, rhs, horizon, assets, plan, ops, *, capturing=False):
+    if ops.name == "torch" and not capturing:
         from ._torch_tail import linear_solve
 
         return linear_solve(diagonal, factors, mass, turnover, rhs, horizon, assets, plan)
@@ -101,4 +126,4 @@ def solve(diagonal, factors, mass, turnover, rhs, horizon, assets, plan, ops):
             solve=lambda _, x: cg(operator, x, plan.cg_iterations, plan.tolerance, ops),
             symmetric=True,
         )
-    return cg(operator, rhs, plan.cg_iterations, plan.tolerance, ops)
+    return cg(operator, rhs, plan.cg_iterations, plan.tolerance, ops, capturing=capturing)

@@ -78,8 +78,22 @@ class SelfFinancingPlan:
         object.__setattr__(self, "max_memory_mb", memory_budget(self.max_memory_mb))
         values = []
         for name in ("fees", "impact"):
-            x = np.asarray(getattr(self, name), dtype=float)
-            if x.ndim > 1 or not x.size or not np.all(np.isfinite(x)) or np.any(x < 0):
+            value = getattr(self, name)
+            if isinstance(value, (tuple, list)) and any(
+                isinstance(rate, (bool, np.bool_)) for rate in value
+            ):
+                raise ValidationError(f"{name} must be a real scalar or asset vector.")
+            try:
+                x = np.asarray(value)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(f"{name} must be a real scalar or asset vector.") from exc
+            if (
+                x.dtype.kind not in "fiu"
+                or x.ndim > 1
+                or not x.size
+                or not np.all(np.isfinite(x))
+                or np.any(x < 0)
+            ):
                 raise ValidationError(
                     "Trading rates must be finite nonnegative scalars or asset vectors."
                 )

@@ -77,11 +77,14 @@ class AdaptiveAmplitudeEstimationPlan:
             max_memory_mb=self.max_memory_mb,
             max_work=self.max_work,
         )
-        costs = (
-            np.asarray([2 * m + 1 for m in base.powers], dtype=float)
-            if self.costs is None
-            else np.broadcast_to(np.asarray(self.costs, dtype=float), (len(base.powers),))
-        )
+        try:
+            costs = (
+                np.asarray([2 * m + 1 for m in base.powers], dtype=float)
+                if self.costs is None
+                else np.broadcast_to(np.asarray(self.costs, dtype=float), (len(base.powers),))
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Depth costs must match the configured depths.") from exc
         overhead = real(self.batch_cost)
         if not np.all(np.isfinite(costs)) or np.any(costs <= 0) or overhead < 0:
             raise ValidationError("Depth costs must be positive and batch overhead nonnegative.")

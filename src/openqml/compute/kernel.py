@@ -7,6 +7,7 @@ contexts. PyTorch and JAX continue to own their compiled graphs and gradients.
 from __future__ import annotations
 
 import math
+import os
 import sys
 from collections import Counter
 from contextlib import contextmanager
@@ -21,6 +22,8 @@ import numpy as np
 
 from ..errors import NumericalError, ResourceError, ValidationError
 from ._cache import SingleFlightCache
+
+_NUMPY_LEGACY_SOLVE = np.__version__.startswith("1.")
 
 __all__ = (
     "ComputeKernel",
@@ -38,7 +41,8 @@ __all__ = (
 
 def _torch_compiling():
     torch = sys.modules.get("torch")
-    if torch is None or not torch._dynamo.is_compiling():
+    checking = getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+    if checking is None or not checking():
         return False
     from ._torch import _dynamo_tracing
 
@@ -518,12 +522,16 @@ class ComputeKernel:
             self._workspace(operands, shape)
         if backend != "numpy" or len(operands) < 2:
             return xp.einsum(equation, *operands)
+        source, arrow, target = equation.partition("->")
+        if arrow and "..." in source and "..." not in target:
+            return np.einsum(equation, *operands)
         if len(operands) == 2 and all(v.size < 2048 for v in operands):
             # Tiny contractions are faster than Python planning/BLAS dispatch.
             return np.einsum(equation, *operands)
         # Search using scalar-backed shape views: no real operand, device value
         # or differentiation graph is retained by the process-wide cache.
         shapes = tuple(tuple(int(n) for n in v.shape) for v in operands)
+        kinds = tuple(v.dtype.kind for v in operands)
         itemsize = max(np.dtype(v.dtype).itemsize for v in operands)
         cap = self.policy.max_memory_mb
         if cap is None:
@@ -533,7 +541,7 @@ class ComputeKernel:
             limit = (numerator << 20) // (denominator * itemsize)
 
         def build():
-            if len(operands) == 2 and all(v.dtype.kind in "fciub" for v in operands):
+            if len(operands) == 2 and all(kind in "fciub" for kind in kinds):
                 gemm = _BinaryGEMM.compile(equation, shapes)
                 if gemm is not None:
                     return gemm
@@ -541,7 +549,7 @@ class ComputeKernel:
             optimize = "greedy" if limit is None else ("greedy", limit)
             return tuple(np.einsum_path(equation, *views, optimize=optimize)[0])
 
-        path = self.plan("einsum", (equation, shapes, limit), build)
+        path = self.plan("einsum", (equation, shapes, kinds, limit), build)
         if isinstance(path, _BinaryGEMM):
             if self.policy.max_memory_mb is not None:
                 # Broadcasting can expand contracted axes before reshape makes
@@ -575,7 +583,7 @@ class ComputeKernel:
             return value
         label = f"[OpenQML:{error.__name__}] {message}"
         if backend == "torch":
-            if _torch_compiling() or not _torch_transforming(xp):
+            if not valid.is_cuda and (_torch_compiling() or not _torch_transforming(xp)):
                 xp._assert_async(xp.all(valid), label)
         else:
             if _CHECKED_JAX_CONTEXT.get():
@@ -599,7 +607,21 @@ class ComputeKernel:
         xp, backend = _namespace(xp, backend, matrix, rhs)
         if backend == "numpy":
             matrix, rhs = np.asarray(matrix), np.asarray(rhs)
-        self._workspace((matrix, rhs), tuple(rhs.shape), buffers=2)
+        if self.policy.max_memory_mb is not None and matrix.ndim >= 2 and rhs.ndim:
+            if backend == "numpy" and _NUMPY_LEGACY_SOLVE:
+                vector = rhs.ndim == matrix.ndim - 1
+            else:
+                vector = rhs.ndim == 1 or (
+                    backend == "torch" and tuple(rhs.shape) == tuple(matrix.shape[:-1])
+                )
+            core = 1 if vector else 2
+            batch = _broadcast_shape((tuple(matrix.shape[:-2]), tuple(rhs.shape[:-core])))
+            self._workspace(
+                (matrix, rhs),
+                batch + tuple(rhs.shape[-core:]),
+                buffers=2,
+                scratch_shapes=(batch + tuple(matrix.shape[-2:]),),
+            )
         matrix = self.finite(matrix, xp=xp, backend=backend)
         rhs = self.finite(rhs, xp=xp, backend=backend)
         try:
@@ -694,6 +716,15 @@ _KERNEL = ComputeKernel()
 _COMPUTE_CONTEXT = ContextVar("openqml_compute_kernel", default=None)
 _CHECKED_JAX_CONTEXT = ContextVar("openqml_checked_jax", default=False)
 _CONFIG_LOCK = RLock()
+
+
+def _reset_config_lock():
+    global _CONFIG_LOCK
+    _CONFIG_LOCK = RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_config_lock)
 
 
 def _current_kernel() -> ComputeKernel:

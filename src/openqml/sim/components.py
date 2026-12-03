@@ -13,7 +13,7 @@ from ..errors import ResourceError, ValidationError
 from ..ir._structure import split_circuit
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import integer
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import PauliString, _dense_word, _pauli_terms
 
 
 @dataclass(frozen=True, eq=False)
@@ -58,7 +58,7 @@ class ComponentPlan:
             if work > self.max_work:
                 raise ResourceError("Component analysis exceeds max_work.")
 
-        terms = [ob.terms if isinstance(ob, Hamiltonian) else (ob,) for ob in obs]
+        terms = [_pauli_terms(ob) for ob in obs]
         charge(sum(len(ts) for ts in terms) * (1 + self.circuit.num_qubits))
         components = split_circuit(self.circuit, charge)
         active = {q for wires, _, _ in components for q in wires}
@@ -66,13 +66,14 @@ class ComponentPlan:
         for output in terms:
             route = []
             for term in output:
+                label = _dense_word(term)
                 if not term.coefficient or any(
-                    p in "XY" and q not in active for q, p in enumerate(term.paulis)
+                    p in "XY" and q not in active for q, p in enumerate(label)
                 ):
                     continue
                 factors = []
                 for i, (wires, _, _) in enumerate(components):
-                    word = "".join(term.paulis[q] for q in wires)
+                    word = "".join(label[q] for q in wires)
                     if set(word) != {"I"}:
                         index = queries[i].setdefault(word, len(queries[i]))
                         factors.append((i, index))
@@ -87,6 +88,10 @@ class ComponentPlan:
         peak = 0
         for (_, _, child), query in zip(components, queries, strict=True):
             if not query:
+                if child.has_effects:
+                    from .density import _validate_channel_inputs
+
+                    _validate_channel_inputs(child)
                 continue
             if child.has_effects:
                 from .density import _planning_limit, _resource_check
@@ -134,6 +139,7 @@ class ComponentPlan:
         import math
 
         from .dense import expectations
+        from .density import _validate_channel_inputs
         from .pauli import _prepare_bindings
 
         names = frozenset(self.circuit.parameters)
@@ -170,6 +176,8 @@ class ComponentPlan:
                     max_branches=self.max_branches,
                     batch_shape=shape,
                 )
+            elif child.has_effects:
+                zero = zero + _validate_channel_inputs(child, values, ops)
         result = []
         for route in self._routes:
             total = zero

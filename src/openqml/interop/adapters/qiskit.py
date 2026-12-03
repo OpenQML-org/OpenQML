@@ -242,6 +242,8 @@ def from_qiskit(
             try:
                 condition = _condition(op.condition, native, location)
             except ConversionError:
+                if isinstance(op.condition, tuple):
+                    raise
                 from ._classical_predicate import lower_predicate
 
                 lowered = lower_predicate(

@@ -208,14 +208,7 @@ def schedule_network(
             )
         _, frontier = select_cost([c for _, c in expanded], scheduler.policy)
         states = [expanded[i] for i in frontier]
-        # Bound multi-choice Pareto growth; choose diverse representatives in
-        # time/cost order before preference selection at the final stage.
-        if len(states) > max_states:
-            states.sort(key=lambda row: (row[1].upper_seconds, row[1].upper_cost))
-            keep_indices = [
-                round(i * (len(states) - 1) / max(1, max_states - 1)) for i in range(max_states)
-            ]
-            states = [states[i] for i in keep_indices]
+        states = states[:max_states]
     selected, _ = select_cost([c for _, c in states], scheduler.policy)
     path, cost = states[selected]
     check_cost(cost, scheduler.policy)

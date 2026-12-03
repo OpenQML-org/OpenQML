@@ -9,7 +9,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel, memory_budget
-from ..errors import ResourceError, ValidationError
+from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Parameter, real
@@ -96,11 +96,16 @@ class CardinalityProblem:
         x = _bits(selection, self.num_assets)
         if require_feasible and int(x.sum()) != self.cardinality:
             raise ValidationError("Selection violates the hard cardinality constraint.")
-        return float(
-            get_compute_kernel().matmul(get_compute_kernel().matmul(x, self.matrix), x)
-            + get_compute_kernel().matmul(self.linear, x)
-            + self.offset
-        )
+        kernel = get_compute_kernel()
+        with np.errstate(over="ignore", invalid="ignore"):
+            value = float(
+                kernel.matmul(kernel.matmul(x, self.matrix), x)
+                + kernel.matmul(self.linear, x)
+                + self.offset
+            )
+        if not math.isfinite(value):
+            raise NumericalError("Portfolio cost exceeds finite precision.")
+        return value
 
     def condition(self, indices, fixed_selection):
         """Exact conditional QUBO, including cross-block costs and global offset."""

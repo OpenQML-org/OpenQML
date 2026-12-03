@@ -184,7 +184,7 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
     pieces, size = [], 0
     try:
         encoder = json.JSONEncoder(indent=indent, allow_nan=False)
-        for piece in encoder.iterencode(circuit.to_dict()):
+        for piece in encoder.iterencode(circuit.to_dict(max_depth=128)):
             size += len(piece.encode("utf-8"))
             if size > maximum:
                 raise ValidationError("IR JSON exceeds max_bytes.")

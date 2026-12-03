@@ -47,13 +47,13 @@ def _finite_product(equation, *values):
 @compute_operation
 def linearize(plan, bindings, *, parameters=None, chunk_size=64, batch_size=None, **options):
     """Pack primal rows and occurrence-wise shift stencils before reading results."""
-    from ..sim.batch import expectations_batch
-    from .gradients import _coefficient, _recipe
+    from .gradients import _coefficient, _recipe, _shift_readouts, _shift_sampler_seed
 
     size = integer(chunk_size, "chunk_size", 2)
     names, occurrences = plan._selection(parameters)
     options = plan._options(options)
     backend = plan._backend()
+    seed = _shift_sampler_seed(backend, options)
     columns, count = plan._bindings(bindings, batch_size)
     maximum = count * (1 + plan.shift_evaluations)
     # Include the explicit Jacobian, numeric results and bounded cloned IR rows.
@@ -87,10 +87,10 @@ def linearize(plan, bindings, *, parameters=None, chunk_size=64, batch_size=None
     tasks = iter(chain(primals(), plan._tasks(columns, count, occurrences, "jacobian", None)))
     evaluations = submissions = 0
     while group := list(islice(tasks, size)):
-        output = expectations_batch(
-            [job for _, _, _, job in group], plan.observables, backend=backend, **options
+        output, submitted = _shift_readouts(
+            [task[3] for task in group], plan.observables, backend, options, seed, evaluations
         )
-        submissions += 1
+        submissions += submitted
         evaluations += len(group)
         for value, (rows, coefficients, weight, _) in zip(output, group, strict=True):
             if coefficients is None:

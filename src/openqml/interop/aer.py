@@ -501,7 +501,7 @@ class AerBackend:
             if not circuit.has_classical_outputs:
                 circuit = circuit.measure_all()
             native = self._native(circuit)
-            if not circuit.has_measurements:
+            if not any(op.name == "measure" for op in circuit.operations):
                 from qiskit.circuit import ClassicalRegister
 
                 # Aer omits its counts field for stores alone. A terminal

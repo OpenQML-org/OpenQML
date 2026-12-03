@@ -90,3 +90,19 @@ def test_undefined_divisors_and_quadratic_work_retain_explicit_diagnostics():
         wide.x(0)
     with pytest.raises(oq.ConversionError, match="LIMIT"):
         oq.convert(wide, target="ir", max_operations=1000)
+
+
+@pytest.mark.parametrize("stored", [0, 1, 3])
+def test_short_circuit_or_guards_an_undefined_divisor(stored):
+    qiskit, expr, types = _sdk()
+    source = qiskit.QuantumCircuit(3, 2)
+    for bit in range(2):
+        if stored & (1 << bit):
+            source.x(bit)
+        source.measure(bit, bit)
+    value = expr.cast(source.cregs[0], types.Uint(3))
+    division = expr.equal(expr.div(expr.Value(6, types.Uint(3)), value), 2)
+    with source.if_test(expr.logic_or(expr.equal(value, 0), division)):
+        source.x(2)
+    circuit = oq.convert(source, target="ir").circuit
+    assert oq.expectation(circuit, oq.PauliString("IIZ")) == (-1 if stored in (0, 3) else 1)

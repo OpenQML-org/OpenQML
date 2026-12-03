@@ -9,9 +9,9 @@ import math
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ..errors import ValidationError
+from ..errors import ValidationError, _as_tuple
 from ..ir.core import Circuit, integer
-from ..ir.observables import Hamiltonian
+from ..ir.observables import PauliString, SparsePauliString, _pauli_sites, _pauli_terms
 from ..ir.parameters import real
 from .costs import ExecutionProfile
 
@@ -35,13 +35,13 @@ class NoiseEstimate:
 
     def profile(self, *, queue_seconds, cost_per_second, **kwargs):
         """Include explicit queue/pricing and all measurement/mitigation overheads."""
+        kwargs.setdefault("source", self.model)
         return ExecutionProfile(
             circuit_seconds=0,
             shot_seconds=self.shot_seconds,
             noise_bias=self.normalized_bias_estimate,
             queue_seconds=queue_seconds,
             cost_per_second=cost_per_second,
-            source=self.model,
             **kwargs,
         )
 
@@ -65,7 +65,7 @@ class CalibrationModel:
             gates, readout, coherence = (
                 dict(self.gates),
                 dict(self.readout),
-                dict(self.coherence or {}),
+                {} if self.coherence is None else dict(self.coherence),
             )
         except (TypeError, ValueError) as exc:
             raise ValidationError("Calibration data must be mappings.") from exc
@@ -87,9 +87,10 @@ class CalibrationModel:
                 raise ValidationError("readout requires GateCalibration values.")
         for wire, times in coherence.items():
             integer(wire, "coherence wire", 0)
-            if len(times) != 2 or any(real(t) <= 0 for t in times):
+            times = tuple(real(t) for t in _as_tuple(times, "coherence times"))
+            if len(times) != 2 or any(t <= 0 for t in times):
                 raise ValidationError("Coherence requires positive (T1,T2) seconds.")
-            coherence[wire] = tuple(times)
+            coherence[wire] = times
         for name, value in (("gates", gates), ("readout", readout), ("coherence", coherence)):
             object.__setattr__(self, name, MappingProxyType(value))
 
@@ -99,13 +100,18 @@ class CalibrationModel:
                 "Noise estimation requires a statically scheduled unitary IR circuit."
             )
         measured = set()
-        for observable in observables:
-            terms = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
-            for term in terms:
-                if len(term.paulis) != circuit.num_qubits:
+        for observable in _as_tuple(observables, "observables"):
+            for term in _pauli_terms(observable):
+                if isinstance(term, PauliString):
+                    width = len(term.paulis)
+                elif isinstance(term, SparsePauliString):
+                    width = term.num_qubits
+                else:
+                    raise ValidationError("Calibration requires Pauli observables.")
+                if width != circuit.num_qubits:
                     raise ValidationError("Observable and physical circuit widths differ.")
                 if term.coefficient:
-                    measured.update(i for i, p in enumerate(term.paulis) if p != "I")
+                    measured.update(i for i, _ in _pauli_sites(term))
         finish, log_success = {}, 0.0
 
         def add_error(error):
@@ -113,7 +119,7 @@ class CalibrationModel:
             log_success += math.log1p(-error) if error < 1 else -math.inf
 
         for op in circuit.operations:
-            if op.name in {"barrier", "id"}:
+            if op.name == "barrier" or (op.name == "id" and (op.name, op.qubits) not in self.gates):
                 if op.name == "barrier" and op.qubits:
                     end = max((finish.get(q, 0) for q in op.qubits), default=0)
                     finish.update(dict.fromkeys(op.qubits, end))

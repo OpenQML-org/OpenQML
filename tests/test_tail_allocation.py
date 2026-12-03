@@ -145,6 +145,24 @@ def test_torch_path_tail_implicit_derivatives_and_jvp():
     torch.testing.assert_close(tangent, finite, atol=2e-7, rtol=2e-4)
 
 
+def test_torch_tail_forward_and_backward_share_a_full_graph():
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "while_loop"):
+        pytest.skip("Structured Torch loops are unavailable")
+    plan = _plan()
+    paths = torch.tensor(PATHS, requires_grad=True)
+
+    def decide(returns):
+        return plan.solve(returns).weights
+
+    eager = decide(paths)
+    compiled = torch.compile(decide, backend="aot_eager", fullgraph=True)(paths)
+    torch.testing.assert_close(compiled, eager)
+    expected = torch.autograd.grad(eager.square().sum(), paths)[0]
+    actual = torch.autograd.grad(compiled.square().sum(), paths)[0]
+    torch.testing.assert_close(actual, expected)
+
+
 def test_jax_path_tail_jit_gradient_and_hessian():
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp

@@ -1,11 +1,12 @@
 """Shared Pauli measurement plans, total shot budgets and covariance-aware estimates."""
 
+import math
 from dataclasses import dataclass, replace
 
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel
-from ..errors import BackendError, NumericalError, ValidationError
+from ..errors import BackendError, NumericalError, ValidationError, _as_tuple
 from ..ir.core import integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import real
@@ -80,6 +81,12 @@ class EstimateResult:
         return self.values.shape[0] * len(self.plan.groups)
 
 
+def _measurement_observables(observables):
+    if isinstance(observables, (PauliString, Hamiltonian)):
+        return (observables,)
+    return _as_tuple(observables, "observables")
+
+
 def measurement_plan(observables):
     """Greedy qubit-wise commuting groups shared across every output observable.
 
@@ -87,7 +94,7 @@ def measurement_plan(observables):
     Identity contributions are analytic and consume no shots. Grouping preserves
     covariance between outputs reconstructed from the same measurement record.
     """
-    observables = tuple(observables)
+    observables = _measurement_observables(observables)
     if not observables:
         raise ValidationError("A measurement plan needs at least one observable.")
     words, width = {}, None
@@ -99,11 +106,16 @@ def measurement_plan(observables):
             if width is not None and len(term.paulis) != width:
                 raise ValidationError("All measured observables must share a width.")
             width = len(term.paulis)
-            words.setdefault(term.paulis, np.zeros(len(observables)))[index] += term.coefficient
+            coefficients = words.setdefault(term.paulis, np.zeros(len(observables)))
+            combined = float(coefficients[index]) + term.coefficient
+            if not math.isfinite(combined):
+                raise NumericalError("Combined Pauli coefficient exceeds finite precision.")
+            coefficients[index] = combined
     constants = words.pop("I" * width, np.zeros(len(observables)))
     words = {word: coefficients for word, coefficients in words.items() if np.any(coefficients)}
+    scale = max((abs(coefficients).max() for coefficients in words.values()), default=1)
     groups = []
-    for word in sorted(words, key=lambda w: (-np.abs(words[w]).sum(), w)):
+    for word in sorted(words, key=lambda w: (-np.abs(words[w] / scale).sum(), w)):
         for group in groups:
             if all(a == "I" or b == "I" or a == b for a, b in zip(group[0], word, strict=True)):
                 group[0] = "".join(
@@ -267,9 +279,15 @@ def _estimate_plan(
             )
             for (row, _), result in zip(items, results, strict=True):
                 mean, cov = _statistics(result.counts, group, plan.num_qubits, count)
-                values[row] += mean
-                covariance[row] += cov
-                group_variances[row, group_index] = max(0.0, np.trace(cov) * count)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    values[row] += mean
+                    covariance[row] += cov
+                    variance = np.trace(cov) * count
+                if not math.isfinite(variance):
+                    raise NumericalError("Measurement group variance exceeds finite precision.")
+                group_variances[row, group_index] = max(0.0, variance)
+    if not np.isfinite(values).all() or not np.isfinite(covariance).all():
+        raise NumericalError("Combined measurement mean or covariance exceeds finite precision.")
     return EstimateResult(values, covariance, allocation, plan, group_variances)
 
 
@@ -407,7 +425,14 @@ class ShotBackend:
     def __post_init__(self):
         integer(self.shots, "shots", 1)
         ExecutionOptions(seed=self.seed)
-        get_backend(self.backend)
+        sampler = get_backend(self.backend)
+        caps = sampler.capabilities
+        if not (
+            caps.native_sampling
+            or callable(getattr(sampler, "run", None))
+            or (caps.density_matrix and callable(getattr(sampler, "run_density", None)))
+        ):
+            raise ValidationError("ShotBackend requires a sampling or state simulation backend.")
 
     @property
     def capabilities(self):

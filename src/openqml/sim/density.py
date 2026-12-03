@@ -1,6 +1,7 @@
 """Differentiable density evolution with exact classical branch bookkeeping."""
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import numpy as np
@@ -38,6 +39,22 @@ def _probability(value, ops):
     p = ops.array(value, real_value=True)
     valid = ops.xp.isfinite(p) & (p >= 0) & (p <= 1)
     return ops.check(p, valid, "Channel probability must lie in [0, 1].")
+
+
+def _validate_channel_inputs(circuit, bindings=None, ops=None):
+    from .dense import _TensorOps
+
+    ops = _TensorOps() if ops is None else ops
+    marker = 0
+    for op in circuit._unique_operations():
+        if op.name in CHANNEL_GATES and op.params:
+            probability = op.params[0]
+            if bindings is not None or not probability.parameters:
+                value = _probability(
+                    probability.evaluate({} if bindings is None else bindings), ops
+                )
+                marker = marker + value * 0
+    return marker
 
 
 def channel_kraus(op, bindings=None):
@@ -394,7 +411,7 @@ def _simulate(
     retain_classical=False,
     classical_bits=None,
 ):
-    from .dense import _TensorOps
+    from .dense import _state_batch_shape, _TensorOps
 
     integer(max_branches, "max_branches", 1)
     bindings = {} if bindings is None else bindings
@@ -409,13 +426,7 @@ def _simulate(
             clean[name] = value.astype(float, copy=False)
         bindings = clean
     ops = _TensorOps(backend, like, binding_values=bindings.values())
-    try:
-        inferred = _broadcast_shape(tuple(ops.parameter_shape(v) for v in bindings.values()))
-        shape = (
-            inferred if batch_shape is None else _broadcast_shape((inferred, tuple(batch_shape)))
-        )
-    except ValueError as exc:
-        raise ValidationError("Parameter batch shapes cannot be broadcast together.") from exc
+    shape = _state_batch_shape(ops, bindings, batch_shape)
     if circuit.has_runtime_control:
         from ._absorption import absorbing_instrument
         from ._runtime_control import RecurrentControl, run_control
@@ -497,8 +508,22 @@ def density_matrix(
         from ..runtime._validation import invoke, validate_density
         from ..runtime.backends import ExecutionOptions, get_backend
         from ..runtime.scheduler import CostAwareBackend, PriorityBackend, _ObservedBackend
+        from .adaptive import AdaptiveBackend
 
         device = get_backend(backend)
+        if type(device) is AdaptiveBackend:
+            if like is not None:
+                raise ValidationError("External density backends do not accept tensor context.")
+            return density_matrix(
+                circuit,
+                bindings,
+                backend="numpy",
+                max_qubits=max_qubits,
+                max_memory_mb=max_memory_mb,
+                batch_shape=batch_shape,
+                max_branches=max_branches,
+                max_loop_steps=max_loop_steps,
+            )
         if isinstance(device, PriorityBackend):
             options = ExecutionOptions(max_qubits, max_memory_mb, max_branches=max_branches)
             if isinstance(device, CostAwareBackend):
@@ -511,22 +536,25 @@ def density_matrix(
             if route.device in {"CPU", "GPU"}:
                 context, target = None, "numpy"
                 if route.device == "GPU":
+                    import torch
+
                     from ._cuda import _cuda_native_context
 
                     target, context = "torch", _cuda_native_context(route._backend)
 
                 def native_execute():
-                    return density_matrix(
-                        circuit,
-                        bindings,
-                        backend=target,
-                        like=context,
-                        max_qubits=max_qubits,
-                        max_memory_mb=max_memory_mb,
-                        max_branches=max_branches,
-                        batch_shape=batch_shape,
-                        max_loop_steps=max_loop_steps,
-                    )
+                    with torch.no_grad() if target == "torch" else nullcontext():
+                        return density_matrix(
+                            circuit,
+                            bindings,
+                            backend=target,
+                            like=context,
+                            max_qubits=max_qubits,
+                            max_memory_mb=max_memory_mb,
+                            max_branches=max_branches,
+                            batch_shape=batch_shape,
+                            max_loop_steps=max_loop_steps,
+                        )
 
                 result = (
                     route._backend.run_native(native_execute, circuit, rows, options=options)
@@ -651,10 +679,6 @@ def _expectations_from_density(rho, observables, num_qubits, ops):
     )
 
 
-def expectation_from_density(rho, observable, num_qubits, ops):
-    return _expectations_from_density(rho, (observable,), num_qubits, ops)[..., 0]
-
-
 @compute_operation
 def execute_density(
     circuit,
@@ -668,13 +692,17 @@ def execute_density(
     max_loop_steps=100_000,
     classical_bits=None,
 ):
-    from ..runtime._validation import validate_classical_bits
+    from ..runtime._validation import validate_classical_bits, validate_shots
     from .dense import ExecutionResult
 
     _require_circuit(circuit)
     if bindings is not None:
         circuit = circuit.bind(bindings)
     classical_bits = validate_classical_bits(circuit, classical_bits)
+    if shots is not None:
+        shots = validate_shots(shots)
+    elif classical_bits is not None:
+        raise ValidationError("Set shots when selecting classical count bits.")
 
     states, _, _ = _simulate(
         circuit,

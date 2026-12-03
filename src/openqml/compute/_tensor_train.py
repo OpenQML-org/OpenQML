@@ -5,17 +5,17 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..errors import ResourceError, ValidationError
+from ..errors import ResourceError, ValidationError, _as_tuple
 from ..ir.core import integer
 from ..sim.dense import _TensorOps
 from .kernel import compute_operation, memory_budget
 
 
-def _modes(values, name):
+def _modes(values, name, *, allow_empty=False):
     if isinstance(values, (str, bytes, dict, set, frozenset)):
         raise ValidationError(f"{name} must be an ordered sequence of positive integers.")
-    values = tuple(integer(x, name, 1) for x in values)
-    if not values:
+    values = tuple(integer(x, name, 1) for x in _as_tuple(values, name))
+    if not values and not allow_empty:
         raise ValidationError("Tensor-train mode lists cannot be empty.")
     return values
 
@@ -71,11 +71,7 @@ class TensorTrainPlan:
             cap = integer(self.bond_dimension, "bond_dimension", 1)
             caps = (cap,) * (len(ins) - 1)
         else:
-            caps = (
-                _modes(self.bond_dimension, "bond_dimension")
-                if len(ins) > 1
-                else tuple(self.bond_dimension)
-            )
+            caps = _modes(self.bond_dimension, "bond_dimension", allow_empty=len(ins) == 1)
             if len(caps) != len(ins) - 1:
                 raise ValidationError("Provide one bond dimension per internal cut.")
         pairs = tuple(i * o for i, o in zip(ins, outs, strict=True))

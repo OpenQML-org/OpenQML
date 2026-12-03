@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any
@@ -24,6 +25,7 @@ from ..errors import (
     MissingDependencyError,
     ResourceError,
     ValidationError,
+    _as_tuple,
     _require_mapping,
 )
 from ..ir.core import Circuit, _require_circuit, integer
@@ -128,6 +130,8 @@ class _TensorOps(KernelOps):
                         self.real_dtype = jnp.asarray(0.0).dtype
                 else:
                     self.real_dtype = jnp.asarray(like).dtype
+                if self.real_dtype in {jnp.dtype("float16"), jnp.dtype("bfloat16")}:
+                    self.real_dtype = jnp.dtype("float32")
                 if self.real_dtype not in {jnp.dtype("float32"), jnp.dtype("float64")}:
                     raise ValidationError("JAX simulation requires float32 or float64 angles.")
                 self.dtype = jnp.complex128 if self.real_dtype == jnp.float64 else jnp.complex64
@@ -656,6 +660,14 @@ def _initial_state(num_qubits, shape, ops):
     return ops.xp.broadcast_to(state, shape + (2**num_qubits,))
 
 
+def _state_batch_shape(ops, bindings, batch_shape):
+    shapes = tuple(ops.parameter_shape(value) for value in bindings.values())
+    if batch_shape is not None:
+        shape = tuple(integer(n, "batch dimension") for n in _as_tuple(batch_shape, "batch_shape"))
+        shapes += (shape,)
+    return _broadcast_shape(shapes)
+
+
 @compute_operation
 def statevector(
     circuit: Circuit,
@@ -686,16 +698,32 @@ def statevector(
         raise ValidationError(
             "Quantum effects have no single pure output state. Use density_matrix()."
         )
+    if not isinstance(backend, str):
+        from ..runtime.backends import get_backend
+
+        if backend is get_backend("numpy"):
+            backend = "numpy"
     native = isinstance(backend, str) and backend in {"numpy", "torch", "jax"}
     if not native:
         from ..runtime.backends import ExecutionOptions, get_backend
         from ..runtime.scheduler import CostAwareBackend, PriorityBackend, _ObservedBackend
+        from .adaptive import AdaptiveBackend
 
         if like is not None:
             raise ValidationError(
                 "External backends do not support a native autodiff tensor context."
             )
         policy = get_backend(backend)
+        if type(policy) is AdaptiveBackend:
+            return statevector(
+                circuit,
+                bindings,
+                backend="numpy",
+                max_qubits=max_qubits,
+                max_memory_mb=max_memory_mb,
+                batch_shape=batch_shape,
+                fusion=fusion,
+            )
         if isinstance(policy, PriorityBackend):
             options = ExecutionOptions(max_qubits, max_memory_mb)
             if isinstance(policy, CostAwareBackend):
@@ -709,21 +737,24 @@ def statevector(
                 context = None
                 target = "numpy"
                 if route.device == "GPU":
+                    import torch
+
                     from ._cuda import _cuda_native_context
 
                     target, context = "torch", _cuda_native_context(route._backend)
 
                 def native_execute():
-                    return statevector(
-                        circuit,
-                        bindings,
-                        backend=target,
-                        like=context,
-                        max_qubits=max_qubits,
-                        max_memory_mb=max_memory_mb,
-                        batch_shape=batch_shape,
-                        fusion=fusion,
-                    )
+                    with torch.no_grad() if target == "torch" else nullcontext():
+                        return statevector(
+                            circuit,
+                            bindings,
+                            backend=target,
+                            like=context,
+                            max_qubits=max_qubits,
+                            max_memory_mb=max_memory_mb,
+                            batch_shape=batch_shape,
+                            fusion=fusion,
+                        )
 
                 result = (
                     route._backend.run_native(native_execute, circuit, rows, options=options)
@@ -731,6 +762,8 @@ def statevector(
                     else native_execute()
                 )
                 return result if target == "numpy" else result.detach().cpu().numpy()
+        if batch_shape is not None:
+            raise ValidationError("batch_shape requires native or automatically routed simulation.")
         result = execute(
             circuit, bindings, backend=backend, max_qubits=max_qubits, max_memory_mb=max_memory_mb
         ).statevector
@@ -764,13 +797,7 @@ def statevector(
             clean[k] = value.astype(float, copy=False)
         bindings = clean
     ops = _TensorOps(backend, like, binding_values=bindings.values())
-    try:
-        inferred = _broadcast_shape(tuple(ops.parameter_shape(v) for v in bindings.values()))
-        shape = (
-            inferred if batch_shape is None else _broadcast_shape((inferred, tuple(batch_shape)))
-        )
-    except ValueError as exc:
-        raise ValidationError("Parameter batch shapes cannot be broadcast together.") from exc
+    shape = _state_batch_shape(ops, bindings, batch_shape)
     _resource_check(
         circuit,
         max_qubits,
@@ -837,7 +864,11 @@ def _torch_cached_pauli_plan(paulis, device, dtype):
     import torch
 
     index, phase = _pauli_plan(paulis)
-    return torch.as_tensor(index, device=device), torch.as_tensor(phase, dtype=dtype, device=device)
+    with torch.inference_mode(False):
+        return (
+            torch.as_tensor(index, device=device),
+            torch.as_tensor(phase, dtype=dtype, device=device),
+        )
 
 
 def _torch_pauli_plan(paulis, device, dtype):
@@ -1011,6 +1042,11 @@ def expectations(
     _require_circuit(circuit)
     if bindings is not None:
         _require_mapping(bindings)
+    if not isinstance(backend, str):
+        from ..runtime.backends import get_backend
+
+        if backend is get_backend("numpy"):
+            backend = "numpy"
     checkpoint_interval = _checkpoint_interval(circuit, backend, checkpoint_interval)
     if checkpoint_interval is not None:
         limits["checkpoint_interval"] = checkpoint_interval
@@ -1035,19 +1071,26 @@ def expectations(
     if not (isinstance(backend, str) and backend in {"numpy", "torch", "jax"}):
         from ..runtime.backends import get_backend
         from ..runtime.scheduler import PriorityBackend
+        from .adaptive import AdaptiveBackend
 
         device = get_backend(backend)
-        if batch_shape is not None and not isinstance(device, PriorityBackend):
+        routed = isinstance(device, (PriorityBackend, AdaptiveBackend))
+        if batch_shape is not None and not routed:
             raise ValidationError("batch_shape requires a native or automatic backend.")
         if device.capabilities.native_expectations:
             from .batch import expectations_batch
 
             bindings = {} if bindings is None else bindings
-            if isinstance(device, PriorityBackend) and (
-                batch_shape is not None or any(np.ndim(v) for v in bindings.values())
-            ):
+            if routed and (batch_shape is not None or any(np.ndim(v) for v in bindings.values())):
                 try:
-                    requested = () if batch_shape is None else tuple(batch_shape)
+                    requested = (
+                        ()
+                        if batch_shape is None
+                        else tuple(
+                            integer(n, "batch dimension")
+                            for n in _as_tuple(batch_shape, "batch_shape")
+                        )
+                    )
                     shapes = (np.shape(v) for v in bindings.values())
                     shape = np.broadcast_shapes(requested, *shapes)
                 except (TypeError, ValueError) as exc:

@@ -233,14 +233,19 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
             bdd.charge(kind.width)
         return kind.width
 
+    if not isinstance(value, expr.Expr):
+        fail("Expected a supported classical expression.")
+
     def expand(bits, count):
         return (bits + (0,) * count)[:count]
 
-    memo, descendants, pending = {}, {}, [(value, False, 0)]
+    root_reachable = bdd.reachable
+    memo, descendants, pending = {}, {}, [(value, 0, 0, root_reachable, None)]
     while pending:
-        current, ready, depth = pending.pop()
+        current, stage, depth, reachable, right_reachable = pending.pop()
         identity = id(current)
-        if identity in memo:
+        key = identity, reachable
+        if key in memo:
             continue
         if depth > bdd.depth:
             raise conversion_error(
@@ -250,6 +255,10 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
             )
         size = width(current.type)
         bdd.charge(size)
+        bdd.reachable = reachable
+        if not reachable:
+            memo[key] = (0,) * size
+            continue
         if isinstance(current, expr.Var):
             if isinstance(current.var, Clbit):
                 bits = (current.var,)
@@ -258,17 +267,17 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
             else:
                 if variable_bits is None or current.var not in variable_bits:
                     fail("Standalone classical variables require declared storage semantics.")
-                memo[identity] = tuple(bdd.node(bit, 0, 1) for bit in variable_bits[current.var])
+                memo[key] = tuple(bdd.node(bit, 0, 1) for bit in variable_bits[current.var])
                 continue
             indices = tuple(native.find_bit(bit).index for bit in bits)
             if classical_map is not None:
                 indices = tuple(classical_map[bit] for bit in indices)
-            memo[identity] = tuple(bdd.node(bit, 0, 1) for bit in indices)
+            memo[key] = tuple(bdd.node(bit, 0, 1) for bit in indices)
             continue
         if isinstance(current, expr.Value):
             if type(current.value) not in {bool, int} or not 0 <= current.value < (1 << size):
                 fail("Classical literals must fit their declared unsigned width.")
-            memo[identity] = tuple((int(current.value) >> i) & 1 for i in range(size))
+            memo[key] = tuple((int(current.value) >> i) & 1 for i in range(size))
             continue
         # Rust-backed SDK descriptors can return a fresh wrapper on each
         # property access. Retain the exact children used by this traversal.
@@ -285,13 +294,23 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
         children = descendants[identity]
         if not children:
             fail("Unsupported classical expression node.")
-        if not ready:
-            pending.append((current, True, depth))
-            pending.extend((child, False, depth + 1) for child in children if id(child) not in memo)
+        logic = isinstance(current, expr.Binary) and current.op.name in {"LOGIC_AND", "LOGIC_OR"}
+        if stage == 0:
+            pending.append((current, 1 if logic else 2, depth, reachable, reachable))
+            next_children = children[:1] if logic else children[::-1]
+            pending.extend((child, 0, depth + 1, reachable, None) for child in next_children)
             continue
-        left = memo[id(children[0])]
+        left = memo[id(children[0]), reachable]
+        if stage == 1:
+            condition = bdd.truth(left)
+            if current.op.name == "LOGIC_OR":
+                condition = bdd.apply("xor", condition, 1)
+            right_reachable = bdd.apply("and", reachable, condition)
+            pending.append((current, 2, depth, reachable, right_reachable))
+            pending.append((children[1], 0, depth + 1, right_reachable, None))
+            continue
         if isinstance(current, index_type):
-            result = (vectors.shift(left, memo[id(children[1])], index=True)[0],)
+            result = (vectors.shift(left, memo[id(children[1]), reachable], index=True)[0],)
         elif isinstance(current, expr.Cast):
             result = (
                 (bdd.truth(left),) if isinstance(current.type, types.Bool) else expand(left, size)
@@ -304,7 +323,7 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
             else:
                 fail(f"Unsupported classical unary operation {current.op.name!r}.")
         else:
-            right = memo[id(children[1])]
+            right = memo[id(children[1]), right_reachable]
             op = current.op.name
             if op in {"ADD", "SUB", "MUL", "DIV"}:
                 a, b = expand(left, size), expand(right, size)
@@ -339,8 +358,10 @@ def _compile(value, native, bdd, *, classical_map=None, variable_bits=None, retu
                 result = (vectors.compare(operators[op], left, right),)
             else:
                 fail(f"Classical arithmetic operation {op!r} requires a native program route.")
-        memo[identity] = result
-    return memo[id(value)] if return_bits else bdd.truth(memo[id(value)])
+        memo[key] = result
+    bdd.reachable = root_reachable
+    result = memo[id(value), root_reachable]
+    return result if return_bits else bdd.truth(result)
 
 
 def lower_predicate(value, native, blocks, *, max_operations, max_depth, location):

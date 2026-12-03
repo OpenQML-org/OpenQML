@@ -12,9 +12,21 @@ from openqml import (
     ValidationError,
     execute,
     expectation,
+    get_backend,
     sample,
     statevector,
 )
+
+
+@pytest.mark.parametrize("name", ["numpy", "cpu"])
+def test_local_backend_objects_honor_batch_shapes(name):
+    backend = get_backend(name)
+    circuit = Circuit(1).x(0)
+    states = statevector(circuit, batch_shape=(2, 3), backend=backend)
+    assert states.shape == (2, 3, 2)
+    noisy = circuit.bit_flip(1, 0)
+    values = expectation(noisy, PauliString("Z"), batch_shape=(2, 3), backend=backend)
+    np.testing.assert_array_equal(values, np.ones((2, 3)))
 
 
 def test_bell_entanglement_and_observables():

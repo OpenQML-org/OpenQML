@@ -132,7 +132,14 @@ class _QuantumExecution:
             bindings.update(
                 {name: weights[..., i] for i, name in enumerate(self.spec.weight_parameters)}
             )
-            with torch.autocast(inputs.device.type, enabled=False):
+            from contextlib import nullcontext
+
+            device = inputs.device.type
+            with (
+                torch.autocast(device, enabled=False)
+                if device in {"cpu", "cuda"}
+                else nullcontext()
+            ):
                 return self.plan.evaluate(bindings, mesh=self.mesh, like=weights).to(output_dtype)
         if self.target is not None:
             weights, inputs = weights.to(self.target), inputs.to(self.target)

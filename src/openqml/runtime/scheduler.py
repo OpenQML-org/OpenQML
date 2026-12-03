@@ -182,7 +182,12 @@ class QPUBackend:
                     elif probe:
                         self._breaker.abandon_probe()
                     raise
-                self._breaker.success()
+                from .recovery import PendingJob
+
+                if isinstance(result, PendingJob):
+                    result._breaker = self._breaker
+                else:
+                    self._breaker.success()
                 return result
 
             return invoke
@@ -303,6 +308,10 @@ class PriorityBackend:
             raise ValidationError("Dispatch planning requires at least one circuit.")
         if any(not isinstance(c, Circuit) for c in circuits):
             raise ValidationError("Dispatch inputs must be Circuit objects.")
+        if task == "expectations" and observables:
+            from ..sim.batch import _observables
+
+            observables = _observables(observables, circuits, allow_sparse=True)
         options = ExecutionOptions() if options is None else options
         if not isinstance(options, ExecutionOptions):
             raise ValidationError("options must be ExecutionOptions.")
@@ -758,12 +767,12 @@ class _ObservedBackend:
         ledger = self.scheduler.ledger
         try:
             profile, cost, key, raw = self.scheduler._quote(self.backend, request)
-            if ledger is not None:
-                ledger.reserve(cost.upper_cost)
         except ResourceError as exc:
             if retry:
                 raise BackendUnavailableError(str(exc)) from exc
             raise
+        if ledger is not None:
+            ledger.reserve(cost.upper_cost)
         start = time.perf_counter()
         if (
             method in {"expectations_batch", "sample_batch"}
@@ -790,7 +799,8 @@ class _ObservedBackend:
                 raise BackendUnavailableError(str(exc)) from exc
             return call()
         except BaseException as exc:
-            if ledger is not None and getattr(exc, "submitted", None) is False:
+            default = False if isinstance(exc, ValidationError) else None
+            if ledger is not None and getattr(exc, "submitted", default) is False:
                 ledger._release_unsubmitted(charge)
             raise
 

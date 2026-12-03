@@ -10,7 +10,7 @@ from ...errors import ValidationError
 from ...ir.core import integer
 from ...ir.parameters import real
 from ...sim.dense import _TensorOps
-from .._native_training import solve_metric
+from .._native_training import encoder_metric, solve_metric
 from ..iqp import IQPGraph
 
 
@@ -134,26 +134,27 @@ class HyperQuantumAdapter:
         ).astype(inputs.dtype)
 
     def metric_product(self, parameters, inputs, tangent):
-        inputs = jnp.asarray(inputs)
-        _input(inputs, self.features)
         encoder = parameters["encoder"]
         _vector(encoder, tangent)
-        rows = math.prod(inputs.shape[:-1])
-        if not rows:
-            raise ValidationError("Metric products need a nonempty input batch.")
+        return self._metric(encoder, inputs)(tangent)
 
-        def coordinates(p):
-            return self._encode(p, inputs)[1]
+    def _metric(self, encoder, inputs):
+        inputs = jnp.asarray(inputs)
+        _input(inputs, self.features)
+        keys = ("down_kernel", "down_bias", "angle_kernel", "angle_bias")
+        ops = _TensorOps("jax", encoder["down_kernel"])
+        product = encoder_metric(ops, inputs, *(encoder[key] for key in keys))
 
-        _, output = jax.jvp(coordinates, (encoder,), (tangent,))
-        _, pullback = jax.vjp(coordinates, encoder)
-        return {k: v / (4 * rows) for k, v in pullback(output)[0].items()}
+        def matvec(tangent):
+            return dict(zip(keys, product(*(tangent[key] for key in keys)), strict=True))
+
+        return matvec
 
     def natural_gradient(self, parameters, inputs, gradient, **options):
         _vector(parameters["encoder"], gradient)
         like = parameters["encoder"]["down_kernel"]
         return solve_metric(
-            lambda v: self.metric_product(parameters, inputs, v),
+            self._metric(parameters["encoder"], inputs),
             gradient,
             _TensorOps("jax", like),
             **options,

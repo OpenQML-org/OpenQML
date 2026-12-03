@@ -232,9 +232,18 @@ def quantile_loss(predictions, targets, quantiles, *, mask=None):
     ):
         levels = tuple(quantiles)
     else:
-        array = np.asarray(quantiles, dtype=float)
-        if array.ndim != 1:
-            raise ValidationError("Ordered quantiles must be a one-dimensional sequence.")
+        try:
+            array = np.asarray(quantiles)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(
+                "Ordered quantiles must be a one-dimensional real sequence."
+            ) from exc
+        if array.ndim != 1 or array.dtype.kind not in "fiu":
+            raise ValidationError("Ordered quantiles must be a one-dimensional real sequence.")
+        if isinstance(quantiles, (tuple, list)) and any(
+            isinstance(level, (bool, np.bool_)) for level in quantiles
+        ):
+            raise ValidationError("Quantiles must be real numbers.")
         levels = tuple(array.tolist())
     if (
         not levels

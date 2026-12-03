@@ -281,9 +281,15 @@ def _estimate_cost(profile, request, policy, exact, adjustable_shots):
         if slack <= 0 and (variance or bias > policy.max_rmse):
             raise ResourceError("Noise bias cannot meet max_rmse by adding shots.")
         ratio = variance / slack if variance else 0
-        if not math.isfinite(ratio) or ratio > profile.max_shots:
+        if not math.isfinite(ratio) or math.nextafter(ratio, -math.inf) > profile.max_shots:
             raise ResourceError("Required shots exceed the provider's configured shot range.")
-        needed = max(profile.min_shots, math.ceil(ratio))
+        needed = max(profile.min_shots, math.ceil(math.nextafter(ratio, -math.inf)))
+        if (
+            needed < profile.max_shots
+            and variance
+            and math.sqrt(bias**2 + variance / needed) > (math.nextafter(policy.max_rmse, math.inf))
+        ):
+            needed += 1
         if adjustable_shots:
             shots = needed
         elif shots < needed:
@@ -412,7 +418,10 @@ def check_cost(cost, policy):
         limit = getattr(policy, name)
         if not math.isfinite(value) or value < 0:
             raise ResourceError(f"Forecast for {name} must be finite and nonnegative.")
-        if limit is not None and value > limit:
+        allowed = (
+            math.nextafter(limit, math.inf) if name == "max_rmse" and limit is not None else limit
+        )
+        if allowed is not None and value > allowed:
             raise ResourceError(f"Forecast exceeds {name}: {value:g} > {limit:g}.")
 
 
@@ -440,14 +449,19 @@ def select_cost(costs, policy):
         )
     ]
     weights = (policy.time_weight, policy.cost_weight, policy.error_weight)
-    lo = tuple(min(x[k] for x in values.values()) for k in range(3))
-    span = tuple(max(x[k] for x in values.values()) - lo[k] for k in range(3))
+    scale = max(weights) or 1
+    lo = tuple(min(values[i][k] for i in frontier) for k in range(3))
+    span = tuple(max(values[i][k] for i in frontier) - lo[k] for k in range(3))
 
     def score(i):
-        v = [w * (values[i][k] - lo[k]) / span[k] if span[k] else 0 for k, w in enumerate(weights)]
+        v = [
+            (w / scale) * ((values[i][k] - lo[k]) / span[k]) if span[k] else 0
+            for k, w in enumerate(weights)
+        ]
         return max(v) + 1e-6 * sum(v), i
 
-    return min(frontier, key=score), tuple(frontier)
+    ranked = tuple(sorted(frontier, key=score))
+    return ranked[0], ranked
 
 
 class BudgetLedger:
@@ -528,13 +542,26 @@ class ExecutionFeedback:
 
     def __getstate__(self):
         with self._lock:
+            now = time.monotonic()
             return (
                 self.capacity,
                 self.window,
                 self.max_age_seconds,
-                tuple((key, tuple(rows)) for key, rows in self._rows.items()),
+                tuple(
+                    (key, tuple((now - t, ratio) for t, ratio in rows))
+                    for key, rows in self._rows.items()
+                ),
+                time.time(),
             )
 
     def __setstate__(self, state):
         self.__init__(*state[:3])
-        self._rows.update((key, deque(rows, maxlen=self.window)) for key, rows in state[3])
+        if len(state) == 5:
+            now, elapsed = time.monotonic(), max(0.0, time.time() - state[4])
+            rows = (
+                (key, ((now - age - elapsed, ratio) for age, ratio in entries))
+                for key, entries in state[3]
+            )
+        else:
+            rows = state[3]
+        self._rows.update((key, deque(entries, maxlen=self.window)) for key, entries in rows)

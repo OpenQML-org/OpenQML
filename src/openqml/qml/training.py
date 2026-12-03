@@ -62,6 +62,7 @@ class DepthSchedule:
         object.__setattr__(self, "stages", rows)
 
     def depth_at(self, updates):
+        updates = integer(updates, "successful_updates", 0)
         return next(depth for step, depth in reversed(self.stages) if updates >= step)
 
 

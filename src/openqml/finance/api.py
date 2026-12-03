@@ -249,6 +249,14 @@ def price(
     from ..sim.adaptive_amplitude import AdaptiveAmplitudeEstimationPlan
     from ..sim.amplitude import AmplitudeEstimationPlan, AmplitudeOracle
 
+    if plan is not None:
+        if not isinstance(plan, (AmplitudeEstimationPlan, AdaptiveAmplitudeEstimationPlan)):
+            raise ValidationError("Supply a fixed or adaptive amplitude plan.")
+        if strict and plan.confidence < confidence:
+            raise ValidationError(
+                "The estimation plan's confidence is below the requested confidence."
+            )
+
     if oracle is not None:
         if (
             not isinstance(oracle, AmplitudeOracle)
@@ -348,10 +356,6 @@ def price(
             visibility=visibility,
             max_memory_mb=max_memory_mb,
         )
-    elif not isinstance(plan, (AmplitudeEstimationPlan, AdaptiveAmplitudeEstimationPlan)):
-        raise ValidationError("Supply a fixed or adaptive amplitude plan.")
-    if strict and plan.confidence < confidence:
-        raise ValidationError("The estimation plan's confidence is below the requested confidence.")
     if payoff is not None:
         estimate = payoff.estimate(plan, backend=backend, seed=seed)
     else:

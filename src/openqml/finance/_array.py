@@ -15,7 +15,11 @@ from ..errors import ValidationError
 
 
 def machine_epsilon(value, ops):
-    return 2.220446049250313e-16 if value.dtype == ops.xp.float64 else 1.1920928955078125e-7
+    if value.dtype == ops.xp.float64:
+        return 2.220446049250313e-16
+    if value.dtype == ops.xp.float32:
+        return 1.1920928955078125e-7
+    return float(ops.xp.finfo(value.dtype).eps)
 
 
 class Ops(RealOps):
@@ -41,6 +45,8 @@ class Ops(RealOps):
             dtype = like.dtype
             for value in native[1:]:
                 dtype = torch.promote_types(dtype, value.dtype)
+            if dtype in (torch.float16, torch.bfloat16):
+                dtype = torch.float32
             like = like.to(dtype=dtype if dtype.is_floating_point else torch.get_default_dtype())
         elif "jax" in frameworks:
             if any(v.dtype.kind not in "fiu" and str(v.dtype) != "bfloat16" for v in native):
@@ -48,7 +54,7 @@ class Ops(RealOps):
             import jax.numpy as jnp
 
             dtype = jnp.result_type(*(v.dtype for v in native))
-            if dtype.kind in "iu":
+            if dtype.kind in "iu" or dtype in (jnp.float16, jnp.bfloat16):
                 dtype = jnp.dtype("float32")
             if like.dtype != dtype:
                 like = like.astype(dtype)
@@ -60,7 +66,7 @@ class Ops(RealOps):
             if like.dtype.kind not in "fiu" or any(v.dtype.kind not in "fiu" for v in arrays):
                 raise ValidationError("Financial arrays must contain real numeric values.")
             if dtypes:
-                like = like.astype(np.result_type(*dtypes), copy=False)
+                like = like.astype(np.result_type(np.float32, *dtypes), copy=False)
             elif like.dtype.kind in "iu":
                 like = like.astype(float, copy=False)
         super().__init__(floating_array(like))

@@ -233,8 +233,12 @@ class AmplitudeEstimationPlan:
         raw = np.asarray(self.shots)
         if raw.dtype.kind not in "iu" or raw.ndim > 1:
             raise ValidationError("Shots must be a positive integer or integer depth vector.")
-        shots = tuple(integer(int(n), "shots", 1) for n in np.broadcast_to(raw, (len(powers),)))
-        visibility = np.broadcast_to(np.asarray(self.visibility, dtype=float), (len(powers),))
+        try:
+            shot_rows = np.broadcast_to(raw, (len(powers),))
+            visibility = np.broadcast_to(np.asarray(self.visibility, dtype=float), (len(powers),))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Shots and visibility must match the configured depths.") from exc
+        shots = tuple(integer(int(n), "shots", 1) for n in shot_rows)
         confidence, memory = real(self.confidence), memory_budget(self.max_memory_mb)
         if (
             not 0 < confidence < 1

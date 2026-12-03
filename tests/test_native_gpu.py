@@ -48,3 +48,36 @@ def test_gpu_batch_rejects_width_before_allocating_device_tensors(monkeypatch):
     monkeypatch.setattr(oq.CUDABackend, "_like", lambda self: pytest.fail("GPU allocation"))
     with pytest.raises(oq.ResourceError, match="working budget"):
         oq.CUDABackend().run_batch((oq.Circuit(1000),), options=oq.ExecutionOptions())
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_gpu_sampler_projects_terminal_records_and_runs_effects(device, monkeypatch):
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA device unavailable")
+    if device == "cpu":
+        monkeypatch.setattr(oq.CUDABackend, "_options", lambda self, options: options)
+        monkeypatch.setattr(
+            oq.CUDABackend, "_like", lambda self: torch.empty((), dtype=torch.float64)
+        )
+    terminal = (
+        oq.Circuit(3, num_clbits=4)
+        .h(0)
+        .x(1)
+        .measure(1, 3)
+        .measure(0, 0)
+        .classical_set(0, 1)
+        .classical_set(2, 0)
+    )
+    feedback = (
+        oq.Circuit(3, num_clbits=4)
+        .x(0)
+        .bit_flip(1, 0)
+        .measure(0, 1)
+        .if_else(oq.ClassicalCondition((1,), 0), oq.Circuit(3).x(2))
+        .measure(2, 2)
+    )
+    results = oq.execute_batch(
+        [terminal, feedback, terminal], backend=oq.CUDABackend(), shots=37, seed=13
+    )
+    assert [r.counts for r in results] == [{"1001": 37}, {"0010": 37}, {"1001": 37}]

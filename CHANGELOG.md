@@ -1,5 +1,18 @@
 # Changes
 
+## 0.46.1
+
+- Sample noisy and measured circuits on CUDA. Project terminal records on
+  device before counting and keep readout caches safe across inference and training.
+- Keep half-precision financial inputs and JAX channel controls in stable
+  working precision. Reuse encoder derivatives throughout natural-gradient
+  solves. Compile Torch path-tail solves and their gradients.
+- Preserve Qiskit predicate short-circuiting and classical writes. Check
+  mid-circuit measurement support before scheduling and record provider failures
+  when asynchronous jobs finish.
+- Validate batched solve budgets, channel probabilities and measurement
+  arithmetic. Keep seeded shot gradients independent of batch size.
+
 ## 0.46.0
 
 - Group CUDA Pauli readouts by shared amplitude pairs. Reduce each group in

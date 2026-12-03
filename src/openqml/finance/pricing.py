@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..compute.kernel import memory_budget
-from ..errors import ResourceError, ValidationError
+from ..errors import ResourceError, ValidationError, _as_tuple
 from ..ir.core import Circuit, CircuitBuilder, integer
 from ..ir.parameters import real
 from ..sim.amplitude import AmplitudeEstimationPlan, AmplitudeOracle
@@ -72,7 +72,7 @@ class PayoffOraclePlan:
         bounds = (
             (float(residual.min()), float(residual.max()))
             if self.bounds is None
-            else tuple(real(v) for v in self.bounds)
+            else tuple(real(v) for v in _as_tuple(self.bounds, "bounds"))
         )
         if len(bounds) != 2 or bounds[0] > residual.min() or bounds[1] < residual.max():
             raise ValidationError("Payoff bounds must enclose every control-adjusted payoff.")

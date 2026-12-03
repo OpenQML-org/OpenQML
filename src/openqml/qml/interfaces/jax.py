@@ -238,11 +238,14 @@ class QuantumLayer(LayerSpecMixin):
             raise ValidationError(f"Expected weight shape (..., {len(self.weight_parameters)}).")
         if inputs.ndim < 1 or inputs.shape[-1] != len(self.input_parameters):
             raise ValidationError(f"Expected input shape (..., {len(self.input_parameters)}).")
-        if inputs.dtype != weights.dtype or inputs.dtype not in {
-            jnp.dtype("float32"),
-            jnp.dtype("float64"),
-        }:
-            raise ValidationError("Inputs and weights must share float32 or float64 dtype.")
+        narrow = {jnp.dtype("float16"), jnp.dtype("bfloat16")}
+        wide = {jnp.dtype("float32"), jnp.dtype("float64")}
+        dtypes = {inputs.dtype, weights.dtype}
+        if dtypes - (wide | narrow) or (len(dtypes) > 1 and not dtypes & narrow):
+            raise ValidationError("Inputs and weights must use compatible real floating dtypes.")
+        if dtypes & narrow:
+            dtype = jnp.result_type(weights.dtype, inputs.dtype, jnp.float32)
+            weights, inputs = weights.astype(dtype), inputs.astype(dtype)
         import math
 
         shape = broadcast_batch_shape(weights, inputs)

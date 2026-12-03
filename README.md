@@ -1,7 +1,8 @@
 # OpenQML
 
-OpenQML is a Python library for building quantum circuits, using them in PyTorch
-and JAX models, and solving portfolio allocation and risk problems.
+OpenQML runs quantum circuits on CPU and NVIDIA GPUs. It provides differentiable
+circuit layers for PyTorch and JAX, converters for quantum SDKs, and a finance
+module for allocation and risk.
 
 ## Install
 
@@ -9,10 +10,6 @@ OpenQML requires Python 3.10 or later.
 
 ```sh
 python -m pip install openqml
-```
-
-```python
-import openqml as oq
 ```
 
 The core package includes CPU simulation and OpenQASM import and export.
@@ -40,15 +37,21 @@ values.sum().backward()
 For a fitted model, use `model.predict(inputs, as_numpy=False)` to keep the
 predictions on the model device.
 
-## What you can do
+## Run a circuit on CPU
 
-- Build circuits with `oq.Circuit`, measure them with `oq.sample`, or calculate
-  Pauli expectation values with `oq.expectation`. Use `oq.convert` to move
-  circuits between supported formats. [Circuit conversion](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md)
-- Fit a model with `oq.Model` or use an OpenQML layer in your own training loop.
-  [Training](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md) · [Model architectures](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md)
-- Use `oq.finance` for portfolio allocation, scenario risk, and option pricing.
-  [Finance API](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md)
+```python
+import openqml as oq
+
+bell = oq.Circuit(2).h(0).cx(0, 1)
+counts = oq.sample(bell, shots=100, seed=17, backend="numpy")
+print(counts)
+```
+
+## Guides
+
+- [Convert circuits between Qiskit, Cirq, PennyLane and OpenQASM](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md)
+- [Train a hybrid model](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md)
+- [Allocate portfolios and estimate risk](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md)
 
 [API reference](https://github.com/OpenQML-org/OpenQML/blob/main/docs/api.md) · [Backends and platform support](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md) ·
 [Changelog](https://github.com/OpenQML-org/OpenQML/blob/main/CHANGELOG.md) · [Contributing](https://github.com/OpenQML-org/OpenQML/blob/main/CONTRIBUTING.md) · [Apache-2.0](https://github.com/OpenQML-org/OpenQML/blob/main/LICENSE)

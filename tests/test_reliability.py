@@ -217,6 +217,32 @@ def test_qpu_breaker_rejects_new_work_before_submission_and_recovers():
     assert breaker.available()
 
 
+def test_qpu_breaker_observes_async_result_failures():
+    class Job:
+        def result(self, timeout, /):
+            assert timeout > 0
+            raise TimeoutError("provider result unavailable")
+
+    class Device:
+        name = "asynchronous-test-qpu"
+        capabilities = oq.BackendCapabilities(native_sampling=True)
+
+        def sample_batch(self, circuits, shots, *, options):
+            return self.submit_samples(circuits, shots, options=options).result()
+
+        def submit_samples(self, circuits, shots, *, options):
+            return PendingJob(Job(), lambda result, _: result, backend=self.name, metadata={})
+
+    backend = oq.QPUBackend(
+        Device(), recovery=oq.RecoveryPolicy(max_attempts=1, failure_threshold=1)
+    )
+    job = backend.submit_samples([oq.Circuit(1)], 2, options=oq.ExecutionOptions())
+    assert backend.is_available()
+    with pytest.raises(oq.BackendJobError, match="unavailable"):
+        job.result()
+    assert not backend.is_available()
+
+
 def test_qpu_validation_failure_preserves_the_breaker_and_releases_a_probe():
     class Device:
         name = "validation-test-qpu"

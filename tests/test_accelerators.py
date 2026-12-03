@@ -4,6 +4,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Lock
 from types import SimpleNamespace
 
 import numpy as np
@@ -89,19 +90,20 @@ def test_async_estimator_retains_receipts_and_reuses_layout_readouts(monkeypatch
     from qiskit.quantum_info import SparsePauliOp
 
     class Job:
-        ready = False
-        polls = 0
-
         def __init__(self, native, identifier):
             self.native, self.identifier = native, identifier
+            self.ready = False
+            self.polls = 0
+            self._poll_lock = Lock()
 
         def job_id(self):
             return self.identifier
 
         def result(self, timeout=None):
-            self.polls += 1
-            if not self.ready:
-                raise TimeoutError("still queued")
+            with self._poll_lock:
+                self.polls += 1
+                if not self.ready:
+                    raise TimeoutError("still queued")
             return self.native.result()
 
     jobs, native, readouts = [], StatevectorEstimator(seed=17), []
@@ -126,14 +128,28 @@ def test_async_estimator_retains_receipts_and_reuses_layout_readouts(monkeypatch
     assert len(jobs) == 2 and [job.polls for job in jobs] == [0, 0]
     assert len(readouts) == 1
     receipt = first.to_dict()
+    assert receipt["job_id"] == jobs[0].job_id()
     with pytest.raises(oq.BackendJobError) as failure:
         first.result()
     assert failure.value.job_id == receipt["job_id"]
     jobs[0].ready = jobs[1].ready = True
-    restored = oq.recover_job(receipt, lambda identifier: jobs[0])
+
+    def restore(identifier):
+        assert identifier == jobs[0].job_id()
+        return jobs[0]
+
+    restored = oq.recover_job(receipt, restore)
     np.testing.assert_allclose(restored, [[np.cos(0.2)]], atol=2e-12)
+    assert [job.polls for job in jobs] == [2, 0]
+    callers = Barrier(3, timeout=10)
+
+    def poll():
+        callers.wait()
+        return second.result()
+
     with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(lambda _: second.result(), range(3)))
+        futures = [pool.submit(poll) for _ in range(3)]
+        results = [future.result() for future in futures]
     assert all(result is results[0] for result in results)
     np.testing.assert_allclose(results[0], [[np.cos(0.7)]], atol=2e-12)
     assert jobs[1].polls == 1 and len(jobs) == 2
@@ -250,7 +266,7 @@ def test_cuda_dense_admission_uses_backend_precision(monkeypatch):
         oq.execute_batch([circuit], backend=single, max_memory_mb=4)[0].statevector,
     )
     with pytest.raises(oq.ResourceError):
-        oq.execute(circuit, backend=oq.CUDABackend(), max_memory_mb=4)
+        oq.execute(circuit, backend=oq.CUDABackend(precision="float64"), max_memory_mb=4)
 
 
 def _physical_cuda():
@@ -265,8 +281,8 @@ def _physical_cuda():
 def _report(torch, name, **checks):
     directory = os.environ.get("OPENQML_HARDWARE_REPORT_DIR")
     if directory:
-        path = Path(directory)
-        path.mkdir(parents=True, exist_ok=True)
+        from openqml.qml._archive import atomic_write
+
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
         payload = dict(
             device=properties.name,
@@ -275,21 +291,71 @@ def _report(torch, name, **checks):
             cuda=torch.version.cuda,
             **checks,
         )
-        (path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+        contents = json.dumps(payload).encode("utf-8")
+        atomic_write(Path(directory) / f"{name}.json", lambda stream: stream.write(contents))
+
+
+def test_hardware_report_replaces_complete_payload(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENQML_HARDWARE_REPORT_DIR", str(tmp_path))
+    torch = SimpleNamespace(
+        __version__="torch-version",
+        version=SimpleNamespace(cuda="cuda-version"),
+        cuda=SimpleNamespace(
+            current_device=lambda: 0,
+            get_device_properties=lambda _: SimpleNamespace(name="example", uuid="device-id"),
+        ),
+    )
+    previous = {"previous": True}
+    target = tmp_path / "example.json"
+    target.write_text(json.dumps(previous), encoding="utf-8")
+    expected = dict(
+        device="example",
+        device_uuid="device-id",
+        torch="torch-version",
+        cuda="cuda-version",
+        readouts=True,
+    )
+    replacements, replace = [], os.replace
+
+    def observe(source, destination):
+        source = Path(source)
+        assert destination == target and source.parent == target.parent and source != target
+        assert json.loads(source.read_text(encoding="utf-8")) == expected
+        assert json.loads(target.read_text(encoding="utf-8")) == previous
+        replace(source, destination)
+        replacements.append(destination)
+
+    monkeypatch.setattr(os, "replace", observe)
+    _report(torch, "example", readouts=True)
+    assert replacements == [target]
+    assert json.loads(target.read_text(encoding="utf-8")) == expected
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.fixture
+def cuda_readout_case():
+    x = oq.Parameter("x")
+    circuit = oq.Circuit(4).h(0).ry(x, 3).cx(3, 1).rz(x / 2, 1)
+    return circuit, (oq.PauliString("IIIZ"), oq.PauliString("ZIII"))
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 @pytest.mark.parametrize("compile_mode", [None, "default", "reduce-overhead"])
-def test_physical_cuda_readouts_sampling_and_resident_gradients(precision, compile_mode):
+def test_physical_cuda_readout_modes(precision, compile_mode, cuda_readout_case, monkeypatch):
     torch = _physical_cuda()
     engine = oq.CUDABackend(
         precision=precision,
         device=f"cuda:{torch.cuda.current_device()}",
         compile_mode=compile_mode,
     )
-    x = oq.Parameter("x")
-    circuit = oq.Circuit(4).h(0).ry(x, 3).cx(3, 1).rz(x / 2, 1)
-    observables = (oq.PauliString("IIIZ"), oq.PauliString("ZIII"))
+    circuit, observables = cuda_readout_case
+    modes, compile_native = [], torch.compile
+
+    def observe(*args, **kwargs):
+        modes.append(kwargs.get("mode"))
+        return compile_native(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "compile", observe)
     tolerance = 3e-5 if precision == "float32" else 2e-12
     for offset in (0.0, 0.2, -0.3, 0.5):
         rows = [{"x": float(v)} for v in np.linspace(-1, 1, 35) + offset]
@@ -298,23 +364,42 @@ def test_physical_cuda_readouts_sampling_and_resident_gradients(precision, compi
             oq.expectations_batch(circuit, observables, rows, backend="numpy"),
             atol=tolerance,
         )
-    results = oq.execute_batch([oq.Circuit(2).x(1)] * 3, backend=engine, shots=31)
-    assert [result.counts for result in results] == [{"01": 31}] * 3
-    states = [oq.Circuit(1).ry(0.2, 0), oq.Circuit(2).h(1)]
-    for result, state in zip(oq.execute_batch(states, backend=engine), states, strict=True):
-        np.testing.assert_allclose(result.statevector, oq.statevector(state), atol=tolerance)
-    angles = torch.tensor([0.2, -0.4], device=engine.device, dtype=getattr(torch, precision))
-    angles.requires_grad_()
-    values = oq.expectations(circuit, (observables[0],), {"x": angles}, backend="torch")
-    assert values.device == angles.device
-    gradient = torch.autograd.grad(values.sum(), angles)[0]
-    torch.testing.assert_close(gradient, -angles.sin(), atol=tolerance, rtol=tolerance)
+    assert set(modes) == (set() if compile_mode is None else {compile_mode})
     _report(
         torch,
         f"cuda-{precision}-{compile_mode or 'eager'}",
         precision=precision,
         compile_mode=compile_mode,
         readouts=True,
+    )
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_physical_cuda_sampling_states_and_resident_gradients(precision, cuda_readout_case):
+    torch = _physical_cuda()
+    device = f"cuda:{torch.cuda.current_device()}"
+    engine = oq.CUDABackend(precision=precision, device=device)
+    circuit, observables = cuda_readout_case
+    tolerance = 3e-5 if precision == "float32" else 2e-12
+    results = oq.execute_batch([oq.Circuit(2).x(1)] * 3, backend=engine, shots=31)
+    assert [result.counts for result in results] == [{"01": 31}] * 3
+    states = [oq.Circuit(1).ry(0.2, 0), oq.Circuit(2).h(1)]
+    for result, state in zip(oq.execute_batch(states, backend=engine), states, strict=True):
+        np.testing.assert_allclose(
+            result.statevector, oq.statevector(state, backend="numpy"), atol=tolerance
+        )
+    angles = torch.tensor(
+        [0.2, -0.4], device=device, dtype=getattr(torch, precision), requires_grad=True
+    )
+    values = oq.expectations(circuit, (observables[0],), {"x": angles}, backend="torch")
+    gradient = torch.autograd.grad(values.sum(), angles)[0]
+    assert values.device == gradient.device == angles.device
+    torch.testing.assert_close(gradient, -angles.sin(), atol=tolerance, rtol=tolerance)
+    _report(
+        torch,
+        f"cuda-{precision}-resident-gradients",
+        precision=precision,
+        sampling=True,
         gradients=True,
     )
 
@@ -366,7 +451,10 @@ def test_physical_cuda_openqml_kernels_and_reversible_training(monkeypatch):
     result = oq.execute(circuit, {"x": 0.741}, backend="gpu")
     np.testing.assert_allclose(result.statevector, expected, atol=1e-12)
     obs = oq.PauliString("IIIZIII")
+    generator = torch.Generator(device="cuda").manual_seed(17)
     for dtype in (torch.float32, torch.float64):
+        tolerance = 1e-4 if dtype == torch.float32 else 1e-10
+        tolerances = dict(atol=tolerance, rtol=tolerance)
 
         def training(device, dtype=dtype):
             value = torch.tensor([0.32, -0.48], dtype=dtype, device=device, requires_grad=True)
@@ -377,17 +465,28 @@ def test_physical_cuda_openqml_kernels_and_reversible_training(monkeypatch):
 
         gpu, cpu = training("cuda"), training("cpu")
         for a, b in zip(gpu, cpu, strict=True):
-            torch.testing.assert_close(a.cpu(), b)
+            torch.testing.assert_close(a.cpu(), b, **tolerances)
         complex_dtype = torch.complex64 if dtype == torch.float32 else torch.complex128
-        a = torch.randn((2,) * 5, dtype=complex_dtype, device="cuda", requires_grad=True).conj()
-        b = torch.randn((2,) * 5, dtype=complex_dtype, device="cuda", requires_grad=True)
+        a, b = (
+            torch.randn(
+                (2,) * 5,
+                dtype=complex_dtype,
+                device="cuda",
+                generator=generator,
+                requires_grad=True,
+            )
+            for _ in range(2)
+        )
+        a = a.conj()
         plan = ContractionKernel.compile("akbcd", "efgkh", "k")
         fused = plan.apply(a, b, _TensorOps("torch", a.real))
-        ref = torch.einsum("akbcd,efgkh->abcdefgh", a, b)
-        torch.testing.assert_close(fused, ref)
+        left, right = (tensor.detach().cpu().requires_grad_() for tensor in (a, b))
+        ref = torch.einsum("akbcd,efgkh->abcdefgh", left, right)
+        torch.testing.assert_close(fused.detach().cpu(), ref, **tolerances)
         torch.testing.assert_close(
-            torch.autograd.grad(fused.real.sum(), (a, b)),
-            torch.autograd.grad(ref.real.sum(), (a, b)),
+            tuple(grad.cpu() for grad in torch.autograd.grad(fused.real.sum(), (a, b))),
+            torch.autograd.grad(ref.real.sum(), (left, right)),
+            **tolerances,
         )
     assert all(launches.values())
     _report(torch, "openqml-native-kernels", launches=launches, reversible_gradient=True)

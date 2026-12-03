@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 
 from ..errors import BackendError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import integer
+from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import real
 from ._contraction import TensorNetworkPlan
 from .kernel import compute_context, compute_operation, get_compute_kernel, memory_budget
@@ -204,10 +205,11 @@ class DistributedTensorPlan:
             raise ValidationError("Use the distributed plan's memory/rematerialize arguments.")
         total_mib = budget * size / 2**20
         policy = replace(get_compute_kernel().policy, max_memory_mb=total_mib)
+        observables = self.observables
+        if isinstance(observables, (PauliString, Hamiltonian)):
+            observables = (observables,)
         with compute_context(policy=policy):
-            plan = TensorNetworkPlan(
-                self.circuit, tuple(self.observables), max_memory_mb=total_mib, **options
-            )
+            plan = TensorNetworkPlan(self.circuit, observables, max_memory_mb=total_mib, **options)
         available = budget - plan._metadata_bytes
         if available <= 0:
             raise ResourceError("Distributed descriptors exceed the per-rank memory budget.")

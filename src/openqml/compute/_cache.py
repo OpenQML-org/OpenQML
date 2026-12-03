@@ -3,6 +3,7 @@
 import os
 from collections import OrderedDict
 from concurrent.futures import Future
+from numbers import Integral
 from threading import RLock, get_ident
 from weakref import WeakSet
 
@@ -22,6 +23,8 @@ if hasattr(os, "register_at_fork"):
 
 class SingleFlightCache:
     def __init__(self, entries, max_bytes=None, size=None):
+        if isinstance(entries, bool) or not isinstance(entries, Integral) or entries < 0:
+            raise ValidationError("Cache entries must be a nonnegative integer.")
         self.capacity, self.max_bytes, self.size = entries, max_bytes, size
         self._reset()
         _CACHES.add(self)

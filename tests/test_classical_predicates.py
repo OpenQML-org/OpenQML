@@ -77,6 +77,27 @@ def test_unsigned_predicate_truth_tables_and_atomic_selector_writes(kind):
         )
 
 
+@pytest.mark.parametrize("index", [0, 1, 2, 3])
+def test_short_circuit_and_guards_a_dynamic_index(index):
+    qiskit = pytest.importorskip("qiskit")
+    from qiskit.circuit.classical import expr
+
+    if not hasattr(expr, "index"):
+        pytest.skip("This Qiskit predates typed indexing.")
+    data = qiskit.ClassicalRegister(3, "data")
+    selector = qiskit.ClassicalRegister(2, "selector")
+    source = qiskit.QuantumCircuit(qiskit.QuantumRegister(6), data, selector)
+    stored = 5 | (index << 3)
+    for bit in range(5):
+        if stored & (1 << bit):
+            source.x(bit)
+        source.measure(bit, bit)
+    with source.if_test(expr.logic_and(expr.less(selector, 3), expr.index(data, selector))):
+        source.x(5)
+    circuit = oq.convert(source, target="ir").circuit
+    assert oq.expectation(circuit, oq.PauliString("IIIIIZ")) == (-1 if index in (0, 2) else 1)
+
+
 def test_predicate_native_aer_sampling_and_cirq_roundtrip_preserve_measured_feedforward():
     qiskit = pytest.importorskip("qiskit")
     pytest.importorskip("qiskit_aer")

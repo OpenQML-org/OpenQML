@@ -353,7 +353,7 @@ def _geometry(value, parameters, plan, ops):
     return diagonal, factors, mass
 
 
-def _newton(parameters, plan, ops):
+def _newton(parameters, plan, ops, *, capturing=False):
     xp = ops.xp
     returns, probability, caps, budget, *_ = parameters
     h, n = returns.shape[-2:]
@@ -372,12 +372,26 @@ def _newton(parameters, plan, ops):
     zero = xp.zeros_like(anchor).reshape(shape[:-1] + (-1,))
     initial = ops.cat((zero, ((low + high) / 2)[..., None]), axis=-1)
     tolerance = max(plan.tolerance, 128 * machine_epsilon(initial, ops))
+    device_loop = capturing and hasattr(xp, "while_loop")
+    if device_loop:
+        counter = xp.zeros((), dtype=xp.int64, device=initial.device)
 
     def advance(value):
         gradient = _stationarity(value, parameters, plan, ops)
         active = ops.max(xp.abs(gradient)) > tolerance
         diagonal, factors, mass = _geometry(value, parameters, plan, ops)
-        step = solve(diagonal, factors, mass, parameters[5], -gradient, h, n, plan, ops)
+        step = solve(
+            diagonal,
+            factors,
+            mass,
+            parameters[5],
+            -gradient,
+            h,
+            n,
+            plan,
+            ops,
+            capturing=capturing,
+        )
         weights, _ = _positions(value, parameters, ops)
         dw = project(step, h, n, ops)[..., :-1].reshape(weights.shape)
         safe = xp.where(dw != 0, dw, 1)
@@ -407,9 +421,16 @@ def _newton(parameters, plan, ops):
             import jax
 
             state = jax.lax.while_loop(lambda s: (s[0] < 32) & xp.any(~s[2]), line_step, state)
+        elif device_loop:
+            line_index = xp.zeros((), dtype=xp.int64, device=value.device)
+            state = xp.while_loop(
+                lambda i, alpha, accepted, selected: (i < 32) & xp.any(~accepted),
+                lambda *state: line_step(state),
+                (line_index, alpha, ~active, value.clone()),
+            )
         else:
             for _ in range(32):
-                if bool(xp.all(state[2])):
+                if not capturing and bool(xp.all(state[2])):
                     break
                 state = line_step(state)
         return state[-1]
@@ -423,10 +444,19 @@ def _newton(parameters, plan, ops):
             return (i < plan.max_iterations) & xp.any(residual > tolerance)
 
         result = jax.lax.while_loop(condition, lambda c: (c[0] + 1, advance(c[1])), (0, initial))[1]
+    elif device_loop:
+
+        def condition(i, value):
+            residual = ops.max(xp.abs(_stationarity(value, parameters, plan, ops)))
+            return (i < plan.max_iterations) & xp.any(residual > tolerance)
+
+        result = xp.while_loop(
+            condition, lambda i, value: (i + 1, advance(value)), (counter, initial)
+        )[1]
     else:
         result = initial
         for _ in range(plan.max_iterations):
-            if bool(
+            if not capturing and bool(
                 xp.all(ops.max(xp.abs(_stationarity(result, parameters, plan, ops))) <= tolerance)
             ):
                 break
