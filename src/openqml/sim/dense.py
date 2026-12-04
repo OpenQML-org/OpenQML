@@ -196,8 +196,11 @@ class _TensorOps(KernelOps):
         low_precision = (self.xp.float16, self.xp.bfloat16)
         converted = {}
         for name, value in bindings.items():
-            if self.backend == "torch" and isinstance(value, (np.ndarray, np.generic)):
-                converted[name] = self.array(_checked(value), real_value=True)
+            if self.backend == "torch":
+                if isinstance(value, (np.ndarray, np.generic)):
+                    converted[name] = self.array(_checked(value), real_value=True)
+                elif isinstance(value, self.xp.Tensor) and value.dtype in low_precision:
+                    converted[name] = self.array(value, real_value=True)
             elif getattr(value, "dtype", None) in low_precision:
                 converted[name] = self.array(value, real_value=True)
         return {**bindings, **converted} if converted else bindings

@@ -1,5 +1,9 @@
 # Changes
 
+## 0.49.1
+
+- Keep gate-angle promotion inside full graphs on PyTorch 2.2 and 2.4.
+
 ## 0.49.0
 
 - Reject damaged Torch training state and update network depth and execution
