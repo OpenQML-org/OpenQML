@@ -31,12 +31,15 @@ class ComponentPlan:
     _queries: tuple = field(init=False, repr=False)
     _routes: tuple = field(init=False, repr=False)
     _metadata_bytes: int = field(init=False, repr=False)
+    _domain_expressions: tuple = field(init=False, repr=False, default=())
 
     @property
     def active_parameters(self):
         return self.circuit.parameters
 
     def __post_init__(self):
+        from .pauli import _domain_expressions
+
         _check_circuit_limits(self.circuit, max_operations=self.max_operations)
         if self.circuit.has_runtime_control:
             raise ResourceError("Runtime loops require joint density execution or sampling.")
@@ -116,6 +119,7 @@ class ComponentPlan:
             ("working_bytes", metadata + peak),
             ("max_memory_mb", budget),
             ("_metadata_bytes", metadata),
+            ("_domain_expressions", _domain_expressions(self.circuit)),
         ):
             object.__setattr__(self, name, value)
 
@@ -140,7 +144,7 @@ class ComponentPlan:
 
         from .dense import expectations
         from .density import _validate_channel_inputs
-        from .pauli import _prepare_bindings
+        from .pauli import _domain_marker, _prepare_bindings
 
         names = frozenset(self.circuit.parameters)
         ops, values, shape = _prepare_bindings(
@@ -158,7 +162,7 @@ class ComponentPlan:
         if capacity <= 0:
             raise ResourceError("Component batched readouts exceed max_memory_mb.")
         local_budget = capacity / 2**20
-        zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
+        zero = _domain_marker(self._domain_expressions, values, ops, shape)
         for value in values.values():
             zero = zero + (ops.array(value, real_value=True) * 0) ** 2
         outputs = {}

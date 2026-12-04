@@ -260,9 +260,7 @@ class _Compiler:
                     self.fail(node, "Use an SDK if_test or while_loop circuit context.")
                 guard = self.condition(call.args[0], circuit.num_clbits)
                 empty = Circuit(circuit.num_qubits, num_clbits=circuit.num_clbits)
-                values = self.values.copy()
                 yes = self.body(node.body, empty, runtime=True)
-                self.values = values.copy()
                 no = empty
                 if item.optional_vars is not None:
                     following = statements[index + 1] if index + 1 < len(statements) else None
@@ -277,7 +275,6 @@ class _Compiler:
                         self.fail(node, "An SDK else context must immediately follow its if_test.")
                     no = self.body(following.body, empty, runtime=True)
                     skip_else = True
-                self.values = values
                 circuit = (
                     circuit.while_loop(guard, yes)
                     if method == "while_loop"
@@ -445,5 +442,11 @@ def from_python(source, *, entrypoint=None, arguments=None, max_operations=100_0
         return circuit
     except ConversionError:
         raise
+    except RecursionError as exc:
+        raise conversion_error(
+            "PYTHON_PARSE_LIMIT",
+            "Circuit expression nesting exceeds the parser limit.",
+            report.filename,
+        ) from exc
     except (TypeError, ValueError, OverflowError, ArithmeticError, ValidationError) as exc:
         raise conversion_error("PYTHON_CIRCUIT_VALUE", str(exc), report.filename) from exc

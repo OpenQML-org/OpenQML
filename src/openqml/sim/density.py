@@ -533,23 +533,27 @@ def density_matrix(
             else:
                 route = device.plan([circuit], task="density", options=options)
                 rows = 1
-            if route.device in {"CPU", "GPU"}:
+            from ._cuda import CUDABackend, _cuda_native_context, _fp32_circuit
+
+            actual = route._backend
+            if isinstance(actual, _ObservedBackend):
+                actual = actual.backend
+            if route.device == "CPU" or isinstance(actual, CUDABackend):
                 context, target = None, "numpy"
                 execution = options
-                if route.device == "GPU":
+                native_circuit = circuit
+                if isinstance(actual, CUDABackend):
                     import torch
 
-                    from ._cuda import CUDABackend, _cuda_native_context
-
-                    target, context = "torch", _cuda_native_context(route._backend)
-                    actual = getattr(route._backend, "backend", route._backend)
-                    if isinstance(actual, CUDABackend):
-                        execution = actual._options(options)
+                    target, context = "torch", _cuda_native_context(actual)
+                    execution = actual._options(options)
+                    if context.dtype == torch.float32 and not circuit.parameters:
+                        native_circuit = _fp32_circuit(circuit)
 
                 def native_execute():
                     with torch.no_grad() if target == "torch" else nullcontext():
                         return density_matrix(
-                            circuit,
+                            native_circuit,
                             bindings,
                             backend=target,
                             like=context,
@@ -582,6 +586,10 @@ def density_matrix(
         ):
             raise ResourceError("Circuit exceeds backend qubit limit.")
         bound = circuit.bind({} if bindings is None else bindings)
+        if not bound.has_runtime_control:
+            limit = _planning_limit(bound, max_qubits, max_memory_mb, 1, max_branches)
+            records = _record_plan(bound, False, None, limit)
+            _resource_check(bound, max_qubits, max_memory_mb, branches=records.peak_branches)
         from ..runtime.scheduler import resolve_backend
 
         device = resolve_backend(device, "density", [bound], options=options)
@@ -608,6 +616,7 @@ def density_matrix(
                 operations=tuple(
                     Operation("kraus", op.qubits, kraus=projectors) if op.name == "measure" else op
                     for op in bound.operations
+                    if op.name != "classical_set"
                 ),
                 num_clbits=0,
             )

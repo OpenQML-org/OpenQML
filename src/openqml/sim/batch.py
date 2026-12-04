@@ -6,7 +6,7 @@ import numpy as np
 
 from ..compute.kernel import compute_operation, get_compute_kernel, memory_budget
 from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_mapping
-from ..ir.core import Circuit
+from ..ir.core import Circuit, integer
 from ..ir.observables import (
     Hamiltonian,
     PauliString,
@@ -396,6 +396,7 @@ def execute_batch(
     from .dense import ExecutionResult, _validate_counts, execute
 
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
+    max_loop_steps = integer(max_loop_steps, "max_loop_steps", 1)
     if shots is not None:
         shots = validate_shots(shots)
     classical_bits = validate_classical_bits(None, classical_bits)
@@ -404,6 +405,9 @@ def execute_batch(
     values = _bound(circuits, bindings)
     device = get_backend(backend)
     if not values:
+        if isinstance(circuits, Circuit):
+            _limits((circuits,), device, max_qubits)
+            validate_classical_bits(circuits, classical_bits)
         return []
     from ..runtime.scheduler import resolve_backend
 

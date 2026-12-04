@@ -13,6 +13,8 @@ except ImportError as exc:
         'Cannot load Flax. Run: python -m pip install "openqml[flax]".'
     ) from exc
 
+from ...errors import ValidationError
+from ...ir.parameters import real
 from ._flax_channels import ChannelLayer as ChannelLayer
 from ._flax_lindblad import LindbladLayer as LindbladLayer
 from ._flax_network import HybridNetwork as HybridNetwork
@@ -84,7 +86,6 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
     @classmethod
     def from_checkpoint(cls, checkpoint, **kwargs):
         """Return (module, variables); optimizer state remains caller-owned."""
-        from ...errors import ValidationError
         from ..layers import LayerCheckpoint
 
         if not isinstance(checkpoint, LayerCheckpoint):
@@ -96,7 +97,6 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
 
     def load_checkpoint(self, checkpoint, *, allow_cast=False):
         """Return a fresh variables tree after validating the full configuration."""
-        from ...errors import ValidationError
         from ..layers import LayerCheckpoint
         from .jax import _checkpoint_weights
 
@@ -111,11 +111,14 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         """Use owned weights or differentiable weights supplied by a classical model."""
         _dtype(self.dtype)
         if weights is None:
+            scale = real(self.init_scale)
+            if scale < 0:
+                raise ValidationError("init_scale must be nonnegative.")
 
             def initialize(key, shape, dtype):
                 import jax
 
-                value = self.init_scale * jax.random.normal(key, shape, dtype)
+                value = scale * jax.random.normal(key, shape, dtype)
                 if self.initialization_pairs:
                     forward, reverse = zip(*self.initialization_pairs, strict=True)
                     value = value.at[jnp.asarray(reverse)].set(-value[jnp.asarray(forward)])

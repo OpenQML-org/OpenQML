@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 from ..errors import ResourceError, ValidationError, conversion_error
-from .compiler import _check_circuit_limits
+from .compiler import _check_circuit_limits, simplify
 from .parameters import Expression
 
 INDEX_RANGE_ERROR = "CLASSICAL_INDEX_RANGE: A runtime index is outside its register."
@@ -34,6 +34,8 @@ def control_program(circuit, limit):
         raise ResourceError("Runtime control metadata exceeds max_memory_mb.")
     _check_circuit_limits(circuit, max_operations=limit, max_depth=128)
     validate_loop_scope(circuit)
+    if any(op.name == "index_error" for op in circuit._unique_operations()):
+        circuit = simplify(circuit)
     code, compiled = [], {}
 
     def block(body, entry, exits=None):

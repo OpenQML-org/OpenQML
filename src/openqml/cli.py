@@ -127,8 +127,9 @@ def main(argv=None):
                 else:
                     print(text, end="")
                 return 0 if report["status"] == "ok" else 2
-            packages = {"openqml": "installed"}
+            packages = {}
             for package in (
+                "openqml",
                 "numpy",
                 "torch",
                 "jax",
@@ -196,6 +197,8 @@ def main(argv=None):
                     max_output_bytes=args.max_output_bytes,
                 )
                 print(plan.to_json())
+                if args.diagnostics:
+                    print(json.dumps([asdict(d) for d in plan.diagnostics]), file=sys.stderr)
                 return 0 if plan.compatible else 2
             if args.command == "inspect":
                 circuit = convert(text, source=args.source, target="ir").circuit

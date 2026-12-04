@@ -297,11 +297,16 @@ def simplify(circuit: Circuit) -> Circuit:
     A rotation of 2*pi is retained because it may carry a global minus sign.
     There are no tolerance-based removals and no cancellation across barriers.
     """
+    circuit._check_control_depth()
+    return _simplify(circuit)
+
+
+def _simplify(circuit):
     # Defer sums to avoid left-deep nonlinear expression graphs.
     output = []
     for op in circuit.operations:
         if op.blocks:
-            op = replace(op, blocks=tuple(simplify(b) for b in op.blocks))
+            op = replace(op, blocks=tuple(_simplify(b) for b in op.blocks))
         if op.name == "id":
             continue
         if op.name in _ROTATIONS and op.params[0] == expression(0):
@@ -390,6 +395,7 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
     """
     from .core import CHANNEL_GATES
 
+    circuit._check_control_depth()
     counts = dict(gates=0, multi=0, measurements=0, channels=0, resets=0, conditionals=0)
 
     def walk(body, quantum, classical, floor=0):

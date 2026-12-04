@@ -4,6 +4,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from threading import RLock
 
 import torch
 from torch import nn
@@ -189,7 +190,7 @@ class HybridNetwork(nn.Module):
                 for p in architecture.parameters
             }
         )
-        self.active_depth = architecture.active(active_depth)
+        depth = architecture.active(active_depth)
         device = next(iter(self.values.values())).device
         self.runtime = get_backend("auto") if backend is None or backend == "auto" else backend
         self.tensor_mesh, self.interconnect = tensor_mesh, interconnect
@@ -220,7 +221,7 @@ class HybridNetwork(nn.Module):
                 for parameter in self.values.values():
                     dist.broadcast(parameter.data, src=source, group=tensor_mesh.get_group(axis))
         pinned = "torch" if isinstance(self.runtime, CostAwareBackend) else self.runtime
-        self._executions = [
+        executions = tuple(
             _QuantumExecution(
                 architecture,
                 i,
@@ -231,47 +232,73 @@ class HybridNetwork(nn.Module):
                 interconnect=interconnect,
             )
             for i in range(architecture.depth)
-        ]
-        self.execution_plan = None
+        )
+        self._routing = (depth, None, executions)
+        self._routing_lock = RLock()
         self._route_keys = [None] * architecture.depth
         if isinstance(self.runtime, CostAwareBackend) and tensor_mesh is None:
             self.reschedule()
 
     def _apply(self, fn, recurse=True):
         super()._apply(fn, recurse=recurse)
-        for execution in self._executions:
+        for execution in self._routing[2]:
             execution.refresh_constants(self.values["stem_weight"])
         return self
 
+    @property
+    def active_depth(self):
+        return self._routing[0]
+
+    @property
+    def execution_plan(self):
+        return self._routing[1]
+
+    @property
+    def _executions(self):
+        return self._routing[2]
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_routing_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        if "_routing" not in state:
+            state["_routing"] = (
+                state.pop("active_depth"),
+                state.pop("execution_plan"),
+                tuple(state.pop("_executions")),
+            )
+        super().__setstate__(state)
+        self._routing_lock = RLock()
+
     def activate_depth(self, depth, *, workload=None, metadata=None, microbatch_samples=None):
-        previous = self.active_depth
-        self.active_depth = self.architecture.active(depth)
-        try:
-            if self.active_depth != previous or workload is not None:
-                self.reschedule(
-                    workload=workload, metadata=metadata, microbatch_samples=microbatch_samples
-                )
-        except BaseException:
-            self.active_depth = previous
-            raise
+        depth = self.architecture.active(depth)
+        with self._routing_lock:
+            if depth != self.active_depth or workload is not None:
+                self._reschedule(depth, workload, metadata, microbatch_samples)
         return self
 
     def reschedule(self, *, workload=None, metadata=None, microbatch_samples=None):
+        with self._routing_lock:
+            return self._reschedule(self.active_depth, workload, metadata, microbatch_samples)
+
+    def _reschedule(self, depth, workload, metadata, microbatch_samples):
+        _, previous, executions = self._routing
         if not isinstance(self.runtime, CostAwareBackend) or self.tensor_mesh is not None:
-            return self.execution_plan
+            self._routing = (depth, previous, executions)
+            return previous
         plan = self.architecture.schedule(
             scheduler=self.runtime,
             workload=workload,
-            active_depth=self.active_depth,
+            active_depth=depth,
             metadata=metadata,
             microbatch_samples=microbatch_samples,
         )
         first = next(iter(self.values.values()))
-        replacements = []
-        route_keys = []
-        for index, stage in zip(
-            self.architecture.execution_indices(self.active_depth), plan.stages, strict=True
-        ):
+        replacements, route_keys = list(executions), self._route_keys.copy()
+        indices = self.architecture.execution_indices(depth)
+        for index, stage in zip(indices, plan.stages, strict=True):
             cost = next(c.estimate for c in stage.candidates if c.backend == stage.backend)
             target = (
                 None
@@ -288,50 +315,40 @@ class HybridNetwork(nn.Module):
                 None if cost is None else cost["source"],
                 target,
             )
-            route_keys.append(key)
-            if key == self._route_keys[index]:
-                replacements.append(self._executions[index])
+            if key == route_keys[index]:
                 continue
+            route_keys[index] = key
             backend = stage._backend if stage.device == "QPU" else "torch"
-            replacements.append(
-                _QuantumExecution(
-                    self.architecture,
-                    index,
-                    backend=backend,
-                    target=target,
-                    dtype=first.dtype,
-                    device=first.device,
-                )
+            replacements[index] = _QuantumExecution(
+                self.architecture,
+                index,
+                backend=backend,
+                target=target,
+                dtype=first.dtype,
+                device=first.device,
             )
         # Install only after the entire network has a feasible plan and all
         # views pass admission. Canonical Parameter objects never change.
-        for index, execution, key in zip(
-            self.architecture.execution_indices(self.active_depth),
-            replacements,
-            route_keys,
-            strict=True,
-        ):
-            self._executions[index] = execution
-            self._route_keys[index] = key
-        self.execution_plan = plan
+        self._route_keys = route_keys
+        self._routing = (depth, plan, tuple(replacements))
         return plan
 
     @torch._dynamo.disable
     def _settle_forward(self, inputs):
-        if _RESERVED_NETWORK.get() is not self:
-            metadata = self.architecture.input_metadata(inputs)
-            plan = self.reschedule(
-                workload=_inference_workload(self.runtime, metadata),
-                metadata=metadata,
-            )
-            reserve_native_cost(plan, self.runtime)
-        return tuple(self._executions)
+        with self._routing_lock:
+            if _RESERVED_NETWORK.get() is not self:
+                metadata = self.architecture.input_metadata(inputs)
+                plan = self._reschedule(
+                    self.active_depth, _inference_workload(self.runtime, metadata), metadata, None
+                )
+                reserve_native_cost(plan, self.runtime)
+            return self._routing
 
     def forward(self, inputs, *, state=None, return_state=False):
-        executions = (
+        depth, _, executions = (
             self._settle_forward(inputs)
             if isinstance(self.runtime, CostAwareBackend) and self.runtime.ledger is not None
-            else self._executions
+            else self._routing
         )
 
         def run(index, parameters, value, context):
@@ -366,7 +383,7 @@ class HybridNetwork(nn.Module):
             parameters,
             inputs,
             backend="torch",
-            active_depth=self.active_depth,
+            active_depth=depth,
             block_runner=run,
             state=state,
             return_state=return_state,

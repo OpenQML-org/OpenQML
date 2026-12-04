@@ -66,13 +66,16 @@ def entropic_value_at_risk(losses, *, probabilities=None, confidence=0.95, max_m
     shape = prefix + (size,)
     admission(40 * rows(shape), max_memory_mb, work=64 * rows(shape))
     x, p = ops.broadcast(x, shape), ops.broadcast(p, shape)
-    support = p > 0
-    x = xp.where(support, x, 0)
-    eps = machine_epsilon(x, ops)
     rho = -math.log1p(-confidence)
     if size == 1 or rho == 0:
         mean = ops.sum(p * x)
         return EntropicRiskResult(mean, p, xp.zeros_like(mean))
+    support = p > 0
+    losses, boundary_mass = x, xp.where(support, 0, p)
+    x = xp.where(support, x, 0)
+    p = xp.where(support, p, 0)
+    p = p / ops.sum(p, keepdims=True)
+    eps = machine_epsilon(x, ops)
 
     peak = ops.max(xp.where(support, x, -math.inf), keepdims=True)
     top = support & (x == peak)
@@ -91,7 +94,7 @@ def entropic_value_at_risk(losses, *, probabilities=None, confidence=0.95, max_m
     positive = support & ~top
     # Scale each gap separately. One extreme low loss must not coalesce
     # distinct small losses near the maximum or overflow their differences.
-    magnitude = xp.maximum(xp.abs(x), xp.abs(peak))
+    magnitude = xp.maximum(xp.abs(losses), xp.abs(peak))
     _, exponent = xp.frexp(magnitude)
     scale = ops.stop(xp.where(magnitude > 0, xp.ldexp(xp.ones_like(magnitude), exponent - 1), 1))
     gap = (peak / scale) - (x / scale)
@@ -143,9 +146,20 @@ def entropic_value_at_risk(losses, *, probabilities=None, confidence=0.95, max_m
             xp.where(interior & (variance > 0), variance, 1)
         )
         penalty = penalty * xp.exp(-xp.where(interior, correction, 0))
-    q, _, entropy = _tilt(penalty, p, log_p, ops)
+    q, log_z, entropy = _tilt(penalty, p, log_p, ops)
     q = xp.where(interior, q, top_q)
     value = xp.where(interior, ops.sum(q * x, keepdims=True), top_value)
+    if ops.name != "numpy":
+        # Opening a zero-mass scenario has a one-sided sensitivity in the interior.
+        opening = interior & ~support
+        ceiling = 700.0 if eps < 1e-10 else 80.0
+        difference = (losses / scale) - (peak / scale)
+        exponent = xp.where(opening, log_scale - log_temp, 0)
+        shift = xp.where(opening, difference, 0) * xp.exp(xp.minimum(exponent, ops.array(ceiling)))
+        coefficient = xp.exp(xp.minimum(log_temp + shift - log_z, ops.array(ceiling)))
+        nominal = xp.exp(xp.minimum(log_temp, ops.array(ceiling)))
+        boundary = xp.where(opening, coefficient - nominal, 0)
+        value = value + ops.sum(boundary_mass * boundary, keepdims=True)
     entropy = xp.where(interior, entropy, top_entropy)
     value = ops.check(
         value,

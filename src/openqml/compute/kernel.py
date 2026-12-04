@@ -661,7 +661,19 @@ class ComputeKernel:
         matrix = self.finite(matrix, xp=xp, backend=backend)
         rhs = self.finite(rhs, xp=xp, backend=backend)
         try:
-            result = xp.linalg.solve(matrix, rhs)
+            if backend == "torch" and _torch_capturing(matrix):
+                result, info = xp.linalg.solve_ex(matrix, rhs, check_errors=False)
+                valid = (info == 0).reshape(info.shape + (1,) * (result.ndim - info.ndim))
+                result = self.check(
+                    result,
+                    valid,
+                    "Linear system is singular or its factorization failed.",
+                    xp=xp,
+                    backend=backend,
+                    error=NumericalError,
+                )
+            else:
+                result = xp.linalg.solve(matrix, rhs)
         except np.linalg.LinAlgError as exc:
             raise NumericalError("Linear system is singular or its factorization failed.") from exc
         except RuntimeError as exc:

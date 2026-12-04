@@ -327,15 +327,10 @@ class DistributedTensorPlan:
             fingerprint.update(
                 repr((key, tuple(value.shape), value.dtype, value.requires_grad)).encode()
             )
-            raw = (
-                value.detach()
-                .cpu()
-                .resolve_conj()
-                .resolve_neg()
-                .reshape(-1)
-                .contiguous()
-                .view(torch.uint8)
-            )
+            raw = value.detach().cpu().resolve_conj().resolve_neg().reshape(-1).contiguous()
+            if raw.stride(0) != 1:
+                raw = raw.clone(memory_format=torch.contiguous_format)
+            raw = raw.view(torch.uint8)
             fingerprint.update(raw.numpy().data)
         return shape, items, fingerprint.digest()
 
@@ -408,9 +403,11 @@ class DistributedTensorPlan:
             dist.all_reduce(packet, op=dist.ReduceOp.MAX, group=group)
         failed, *signature = packet.tolist()
         if failed:
-            if status == failed:
+            if status == failed and isinstance(error, failures[failed - 1]):
                 raise error
-            raise failures[failed - 1]("A tensor rank rejected the distributed contraction inputs.")
+            raise failures[failed - 1](
+                "A tensor rank rejected the distributed contraction inputs."
+            ) from error
         if any(a + b != 255 for a, b in zip(signature[:32], signature[32:], strict=True)):
             raise ValidationError(
                 "Tensor ranks must use identical plans, bindings, batch shapes and execution modes."

@@ -241,7 +241,7 @@ def from_cirq(
                 work += sum(1 for _ in body.walk_operations())
                 exit_block, cost = lower_controls(
                     SimpleNamespace(classical_controls=(condition,)),
-                    lambda: Circuit(len(order)).break_loop(),
+                    lambda _depth: Circuit(len(order)).break_loop(),
                     measured,
                     max_bits=max_condition_bits,
                     max_operations=max_operations - work,
@@ -265,14 +265,27 @@ def from_cirq(
                         "MEASUREMENT_HISTORY", "A repeated key must use its latest value.", location
                     )
 
-                def body(operation=operation, available=max_operations - work + 1):
+                def body(
+                    depth,
+                    operation=operation,
+                    available=max_operations - work + 1,
+                    location=location,
+                ):
+                    uncontrolled = operation.without_classical_controls()
+                    if isinstance(uncontrolled, cirq.CircuitOperation) and depth == max_depth:
+                        if not depth:
+                            raise conversion_error(
+                                "EXPANSION_LIMIT", "Cirq import exceeds max_depth.", location
+                            )
+                        depth -= 1
                     return from_cirq(
-                        cirq.Circuit(operation.without_classical_controls()),
+                        cirq.Circuit(uncontrolled),
                         qubit_order=order,
                         max_matrix_qubits=max_matrix_qubits,
                         max_operations=available,
-                        max_depth=max_depth,
+                        max_depth=depth,
                         max_condition_bits=max_condition_bits,
+                        _incoming_keys=keys,
                     )
 
                 lowered, used = lower_controls(
@@ -296,11 +309,17 @@ def from_cirq(
                 coefficient = gate.coefficient
                 if cirq.is_parameterized(gate):
                     sympy = dependency("sympy", "cirq")
-                    if getattr(coefficient, "func", None) != sympy.exp:
-                        raise conversion_error(
-                            "GLOBAL_PHASE", "Unsupported symbolic phase.", location
-                        )
-                    phase += sympy_expression(coefficient.args[0] / sympy.I, location)
+                    constant = sympy.Integer(1)
+                    for factor in sympy.Mul.make_args(coefficient):
+                        if not factor.free_symbols:
+                            constant *= factor
+                        elif factor.func == sympy.exp:
+                            phase += sympy_expression(factor.args[0] / sympy.I, location)
+                        else:
+                            raise conversion_error(
+                                "GLOBAL_PHASE", "Unsupported symbolic phase.", location
+                            )
+                    phase += float(np.angle(complex(constant)))
                 else:
                     phase += float(np.angle(complex(coefficient)))
             elif isinstance(gate, cirq.ResetChannel):

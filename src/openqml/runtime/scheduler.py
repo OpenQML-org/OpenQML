@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
 
-from ..compute.kernel import compute_operation, memory_budget
+from ..compute.kernel import compute_operation, get_compute_kernel, memory_budget
 from ..errors import (
     BackendError,
     ConversionError,
@@ -192,11 +192,15 @@ class QPUBackend:
                     with recovery_context(self.recovery):
                         result = implementation(*args, **kwargs)
                 except BaseException as exc:
-                    if isinstance(exc, Exception) and (
-                        self.recovery.transient(exc)
-                        or (
-                            isinstance(exc, BackendError)
-                            and not isinstance(exc, BackendUnavailableError)
+                    if (
+                        getattr(exc, "submitted", None) is not False
+                        and isinstance(exc, Exception)
+                        and (
+                            self.recovery.transient(exc)
+                            or (
+                                isinstance(exc, BackendError)
+                                and not isinstance(exc, BackendUnavailableError)
+                            )
                         )
                     ):
                         self._breaker.failure(ticket)
@@ -206,8 +210,7 @@ class QPUBackend:
                 from .recovery import PendingJob
 
                 if isinstance(result, PendingJob):
-                    result._breaker = self._breaker
-                    result._breaker_ticket = ticket
+                    result._track_breaker(self._breaker, ticket)
                 else:
                     self._breaker.success(ticket)
                 return result
@@ -709,14 +712,10 @@ class CostAwareBackend(PriorityBackend):
                 if (
                     task == "expectations"
                     and costs[index].shots
+                    and not device.capabilities.exact_expectations
                     and callable(getattr(device, "with_shots", None))
                 ):
-                    configured = device.with_shots(costs[index].shots)
-                    device = (
-                        replace(device, backend=configured)
-                        if isinstance(device, QPUBackend)
-                        else configured
-                    )
+                    device = device.with_shots(costs[index].shots)
                 observed = _ObservedBackend(
                     device, self, profile, task, observables, costs[index].shots
                 )
@@ -821,6 +820,23 @@ class _ObservedBackend:
         }.get(method, self.task)
         observables = tuple(args[1]) if task == "expectations" and method else self.observables
         shots = args[1] if method in {"sample_batch", "submit_samples"} else self.shots
+        if method in {"expectations_batch", "submit_expectations"}:
+            from ..ir.observables import _pauli_terms
+
+            terms = (term for observable in observables for term in _pauli_terms(observable))
+            if not any(term.coefficient for term in terms):
+                from concurrent.futures import Future
+
+                import numpy as np
+
+                shape = len(circuits), len(observables)
+                get_compute_kernel().admit(shape[0] * shape[1], options.max_memory_mb, itemsize=8)
+                values = np.zeros(shape)
+                if method == "expectations_batch":
+                    return values
+                job = Future()
+                job.set_result(values)
+                return PendingJob(job, lambda result, _: result, backend=self.name, metadata={})
         request = SchedulingRequest(
             circuits,
             observables,
@@ -875,7 +891,8 @@ class _ObservedBackend:
                 raise BackendUnavailableError(str(exc)) from exc
             return call()
         except BaseException as exc:
-            default = False if isinstance(exc, ValidationError) else None
+            unsubmitted = isinstance(exc, (ValidationError, ResourceError, ConversionError))
+            default = False if unsubmitted else None
             if ledger is not None and getattr(exc, "submitted", default) is False:
                 ledger._release_unsubmitted(charge)
             raise

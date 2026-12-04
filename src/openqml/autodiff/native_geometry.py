@@ -59,6 +59,7 @@ def _inputs(plan, bindings, vector, backend, sample_weights=None, sample_chunk_s
     mass = mass / ops.xp.where(peak > 0, peak, 1)
     total = ops.check(mass.sum(), mass.sum() > 0, "Metric sample mass must be positive.")
     mass = mass / total
+    vector = ops.array(vector, real_value=True)
     vector = ops.check(vector, ops.xp.isfinite(vector), "Metric vectors must be finite.")
     if sample_chunk_size is not None:
         sample_chunk_size = integer(sample_chunk_size, "sample_chunk_size", 1)

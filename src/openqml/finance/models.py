@@ -243,6 +243,8 @@ def _average_sites(values, ops):
 class _ForecastModelPlan(MarketForecastPlan):
     def loss(self, outputs, targets, *, mask=None):
         if self.num_assets == 1 and targets.shape == outputs.shape[:-1]:
+            if getattr(mask, "shape", None) == targets.shape:
+                mask = mask[..., None]
             targets = targets[..., None]
         return super().loss(outputs, targets, mask=mask)
 
@@ -572,12 +574,9 @@ class ScenarioPlan:
         calibration = self.energy_score(ops.real(probabilities), target)
         if self.scenarios.ndim == 3:
             lost = target == -1
-            factors = ops.xp.where(lost, 1, 1 + target)
-            target = (
-                ops.xp.where(lost.any(dim=-2), -1, factors.prod(dim=-2) - 1)
-                if ops.name == "torch"
-                else ops.xp.where(lost.any(axis=-2), -1, factors.prod(axis=-2) - 1)
-            )
+            log_growth = ops.sum(ops.xp.log1p(ops.xp.where(lost, 0, target)), axis=-2)
+            lost = ops.sum(lost, axis=-2) > 0
+            target = ops.xp.expm1(ops.xp.where(lost, -float("inf"), log_growth))
             target = ops.check(
                 target,
                 ops.xp.isfinite(target),

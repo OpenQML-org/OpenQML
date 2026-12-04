@@ -265,10 +265,19 @@ class Predicate:
         return result
 
 
-def comparison(text, registers, limit, depth, location):
+def comparison(text, registers, limit, depth, location, *, bounds=None):
     m = re.fullmatch(r"(.+?)\s*(==|!=|<=|>=|<|>)\s*(\d+|true|false)", text.strip(), re.S)
     if m is None or _SIMPLE_WORD.fullmatch(m[1].strip()) is None:
         bdd = _BDD(limit, depth, location)
+        vectors = _BitVectors(bdd)
+        for digits, upper in (bounds or {}).items():
+            width = max((i for _, i in digits), default=-1) + 1
+            if width and upper.bit_length() <= width:
+                word = [0] * width
+                for wire, i in digits:
+                    word[i] = bdd.node(wire, 0, 1)
+                fact = vectors.compare("<", tuple(word), unsigned_bits(upper, width))
+                bdd.reachable = bdd.apply("and", bdd.reachable, fact)
         bits = expression_bits(text, registers, bdd)
         return Predicate((), None, None, bdd=bdd, root=bdd.truth(bits))
     digits = unsigned_word(m[1], registers, limit, location)

@@ -402,14 +402,14 @@ class AmplitudeEstimationPlan:
 
         circuits, records = self.circuits(oracle), [None] * len(self.powers)
         options.setdefault("max_memory_mb", oracle.max_memory_mb)
-        seed = None if seed is None else integer(seed, "seed")
-        for index, shots in enumerate(dict.fromkeys(self.shots)):
+        stream = None if seed is None else np.random.SeedSequence(integer(seed, "seed"))
+        for shots in dict.fromkeys(self.shots):
             indices = [i for i, n in enumerate(self.shots) if n == shots]
             results = execute_batch(
                 [circuits[i] for i in indices],
                 backend=backend,
                 shots=shots,
-                seed=None if seed is None else seed + index * len(circuits),
+                seed=None if stream is None else int(stream.spawn(1)[0].generate_state(1)[0]),
                 **options,
             )
             for i, result in zip(indices, results, strict=True):

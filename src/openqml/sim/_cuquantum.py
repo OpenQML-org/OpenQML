@@ -5,10 +5,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..compute.kernel import memory_budget
+from ..compute.kernel import _torch_capturing, memory_budget
 from ..errors import MissingDependencyError, ResourceError, ValidationError
 from ..ir.parameters import _checked, _ParameterColumns
-from ._cuda import CUDABackend
+from ._cuda import CUDABackend, _fp32_circuit
 from .dense import (
     _apply_operation,
     _evolve_fused,
@@ -125,6 +125,12 @@ class CuQuantumBackend(CUDABackend):
 
         if circuit.has_effects:
             raise ValidationError("cuStateVec requires a unitary circuit.")
+        if _torch_capturing(like):
+            raise ResourceError(
+                "cuStateVec execution requires a stream outside CUDA Graph capture."
+            )
+        if like.dtype == torch.float32 and not circuit.parameters:
+            circuit = _fp32_circuit(circuit)
         bindings = {} if bindings is None else bindings
         if set(bindings) != set(circuit.parameters):
             raise ValidationError(
@@ -132,13 +138,14 @@ class CuQuantumBackend(CUDABackend):
             )
         ops = _TensorOps("torch", like)
         if type(bindings) is not _ParameterColumns:
-            bindings = {
-                name: ops.array(
-                    _checked(np.asarray(value) if isinstance(value, list) else value),
-                    real_value=True,
+            limits = {}
+            for name, value in bindings.items():
+                value = _checked(np.asarray(value) if isinstance(value, (list, tuple)) else value)
+                value = ops.array(value, real_value=True)
+                limits[name] = ops.check(
+                    value, torch.isfinite(value), "Circuit parameter exceeds GPU precision."
                 )
-                for name, value in bindings.items()
-            }
+            bindings = limits
         shape = _state_batch_shape(ops, bindings, batch_shape)
         rows, width = math.prod(shape), circuit.num_qubits
         _resource_check(

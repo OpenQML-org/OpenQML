@@ -657,8 +657,14 @@ class HybridArchitecture:
                 mean = work.square().mean(dim=-1, keepdim=True)
                 normalized = work / ops.xp.sqrt(mean + self.norm_epsilon)
                 return normalized.to(value.dtype) * parameters[name]
-            mean = ops.xp.mean(value**2, axis=-1, keepdims=True)
-            return value / ops.xp.sqrt(mean + self.norm_epsilon) * parameters[name]
+            work = (
+                value.astype(ops.xp.float32)
+                if str(value.dtype) in {"float16", "bfloat16"}
+                else value
+            )
+            mean = ops.xp.mean(work**2, axis=-1, keepdims=True)
+            normalized = work / ops.xp.sqrt(mean + self.norm_epsilon)
+            return normalized.astype(value.dtype) * parameters[name]
 
         normalized = norm(inputs, f"{group}_norm_q")
         ctx = OperatorContext(
@@ -783,7 +789,21 @@ class HybridArchitecture:
 
                 value = invariant_pair_readout(value, context, backend)
             elif self.readout_pooling == "first":
-                value = value.reshape((value.shape[0], -1, value.shape[-1]))[:, 0]
+                flat = value.reshape((value.shape[0], -1, value.shape[-1]))
+                if self.has_terminal:
+                    active = self._masked(ops.xp.ones_like(value[..., :1]), context, backend)
+                    active = active.reshape(flat.shape[:2])
+                    first = ops.xp.argmax(active, axis=1)
+                    rows = (
+                        ops.xp.arange(flat.shape[0], device=ops.device)
+                        if backend == "torch"
+                        else ops.xp.arange(flat.shape[0])
+                    )
+                    value = ops.xp.where(
+                        active.any(axis=1)[..., None], flat[rows, first], 1 / flat.shape[-1]
+                    )
+                else:
+                    value = flat[:, 0]
             else:
                 summed = value.sum(dim=axes) if backend == "torch" else ops.xp.sum(value, axis=axes)
                 if self.readout_pooling == "mean":
@@ -792,12 +812,10 @@ class HybridArchitecture:
                     denominator = (
                         ones.sum(dim=axes) if backend == "torch" else ops.xp.sum(ones, axis=axes)
                     )
-                    denominator = (
-                        denominator.clamp_min(1)
-                        if backend == "torch"
-                        else ops.xp.maximum(denominator, 1)
-                    )
-                    summed = summed / denominator
+                    active = denominator > 0
+                    summed = summed / ops.xp.where(active, denominator, 1)
+                    if self.has_terminal:
+                        summed = ops.xp.where(active, summed, 1 / value.shape[-1])
                 value = summed
         if not self.has_terminal:
             readout = parameters["readout_weight"]

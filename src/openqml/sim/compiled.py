@@ -130,7 +130,9 @@ def compile_circuit(
                 dtype = getattr(value, "dtype", None)
                 if dtype is None:
                     dtype = np.asarray(value).dtype
-                if np.dtype(dtype).kind not in "fiu":
+                if np.dtype(dtype).kind not in "fiu" and not (
+                    backend == "jax" and str(dtype) == "bfloat16"
+                ):
                     raise ValidationError("Circuit parameters must be real numeric arrays.")
                 if backend == "torch":
                     if isinstance(value, np.ndarray) and (

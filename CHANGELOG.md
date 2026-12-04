@@ -1,5 +1,20 @@
 # Changes
 
+## 0.49.0
+
+- Reject damaged Torch training state and update network depth and execution
+  plans together. Preserve mixed-precision derivatives and Lindblad bounds.
+- Use orthogonal factor solves and preconditioned path-tail solves. Preserve
+  funding on allocation boundaries and skip inactive scenario-tree decisions.
+- Split amplitude sampling streams and keep adaptive estimates inside their
+  confidence sets. Compound long observed paths in log space.
+- Preserve Python assignments, scoped phases, PennyLane barriers and work
+  wires during conversion. Carry classical bounds into nested guards.
+- Reduce large CUDA angles before casting and reuse readout plans across
+  nearby memory budgets. Keep native gradients inside CUDA Graph capture.
+- Preserve estimator precision and QPU recovery state. Correct shot forecasts
+  and account for work that finishes locally.
+
 ## 0.48.0
 
 - Add optional Stim execution for Clifford sampling and Pauli readouts.

@@ -187,8 +187,9 @@ class ReadoutMitigation:
                         if term.coefficient
                         else 0.0
                     )
-                score_bound += bound
-                original_bound += abs(term.coefficient)
+                if support:
+                    score_bound += bound
+                    original_bound += abs(term.coefficient)
                 parsed.append((term.coefficient, support))
                 work += len(support) + 2
             amplification = score_bound / original_bound if original_bound else 1.0
@@ -321,22 +322,30 @@ def zero_noise_extrapolate(
         if np.any(sigma <= 0):
             raise ValidationError("standard_errors must be strictly positive.")
         sigma = sigma.T
-        divisor = sigma / sigma.max(axis=1, keepdims=True)
+        divisor = sigma / sigma.max(axis=1, keepdims=True) if n > dimensions else None
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            matrix, data = design[None] / divisor[..., None], y / divisor
+            if divisor is not None:
+                matrix, data = design[None] / divisor[..., None], y / divisor
+            else:
+                matrix, data = np.broadcast_to(design, (outputs, n, dimensions)), y
     elif covariance is not None:
         cov = _array(covariance, "covariance", max_memory_mb)
-        if cov.shape != (n, n) or not np.allclose(cov, cov.T, atol=0, rtol=1e-12):
+        scale = np.max(np.abs(cov), initial=0)
+        if cov.shape != (n, n) or not np.allclose(
+            cov, cov.T, atol=8 * np.finfo(float).eps * scale, rtol=1e-12
+        ):
             raise ValidationError("covariance must be symmetric with shape (scales, scales).")
-        scale = np.max(np.abs(cov))
         try:
-            chol = np.linalg.cholesky(cov / scale) if scale > 0 else None
+            chol = np.linalg.cholesky((cov / scale + cov.T / scale) * 0.5) if scale > 0 else None
         except np.linalg.LinAlgError as exc:
             raise ValidationError("covariance must be positive definite.") from exc
         if chol is None:
             raise ValidationError("covariance must be positive definite.")
-        matrix = np.broadcast_to(kernel.solve(chol, design), (outputs, n, dimensions))
-        data = kernel.solve(chol, y.T).T
+        if n > dimensions:
+            matrix = np.broadcast_to(kernel.solve(chol, design), (outputs, n, dimensions))
+            data = kernel.solve(chol, y.T).T
+        else:
+            matrix, data = np.broadcast_to(design, (outputs, n, dimensions)), y
     else:
         matrix = np.broadcast_to(design, (outputs, n, dimensions))
         data = y
@@ -348,9 +357,9 @@ def zero_noise_extrapolate(
     condition = singular[:, 0] / singular[:, -1]
     dual = kernel.einsum("rdi,i->rd", vh, target) / singular
     weights = kernel.einsum("rsd,rd->rs", u, dual)
-    if sigma is not None:
+    if sigma is not None and divisor is not None:
         weights /= divisor
-    elif chol is not None:
+    elif chol is not None and n > dimensions:
         weights = kernel.solve(chol.T, weights.T).T
     l1 = np.sum(np.abs(weights), axis=1)
     if not np.isfinite(l1).all() or np.any(l1 > np.sqrt(overhead_limit)):

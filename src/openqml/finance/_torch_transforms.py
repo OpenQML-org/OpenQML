@@ -14,14 +14,18 @@ def without_autocast(function):
     return call
 
 
-def batch_solve(function, info, in_dims, *args):
-    # The solver already owns arbitrary leading batch axes. Move the mapped
-    # axis outside its asset/trajectory dimensions and reuse one native solve.
+def batch_solve(function, info, in_dims, core_dims, *args):
+    prefix_rank = max(
+        value.ndim - (dimension is not None) - core
+        for value, dimension, core in zip(args, in_dims, core_dims, strict=True)
+        if core is not None
+    )
     values = []
-    for value, dimension in zip(args, in_dims, strict=True):
-        if dimension is not None:
-            value = value.movedim(dimension, 0)
-        elif isinstance(value, torch.Tensor):
-            value = value.expand((info.batch_size,) + value.shape)
+    for value, dimension, core in zip(args, in_dims, core_dims, strict=True):
+        if core is not None:
+            value = value.unsqueeze(0) if dimension is None else value.movedim(dimension, 0)
+            for _ in range(prefix_rank - (value.ndim - 1 - core)):
+                value = value.unsqueeze(1)
+            value = value.expand(info.batch_size, *value.shape[1:])
         values.append(value)
     return function.apply(*values), 0

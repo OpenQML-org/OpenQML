@@ -10,18 +10,18 @@ import math
 from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
-from itertools import product
+from itertools import chain, product
 
 import numpy as np
 
 from ..compute._program import lower_program
 from ..compute.kernel import _broadcast_shape, get_compute_kernel, memory_budget
-from ..errors import Diagnostic, ResourceError, ValidationError, conversion_error
+from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError, conversion_error
 from ..ir._clifford import CLIFFORD_GATES as _CLIFFORD
 from ..ir.compiler import _check_circuit_limits, circuit_stats, decompose
 from ..ir.core import Circuit, integer
 from ..ir.observables import Hamiltonian, PauliString, _masks
-from ..ir.parameters import real
+from ..ir.parameters import _postorder, real
 from .dense import _FIXED, _I, _X, _Y, _Z, _TensorOps
 from .readout import _backward_cone, _gate_index
 
@@ -349,6 +349,7 @@ class PauliPlan:
     _nodes: tuple = field(init=False, repr=False)
     _roots: tuple = field(init=False, repr=False)
     _source_parameters: frozenset = field(init=False, repr=False)
+    _domain_expressions: tuple = field(init=False, repr=False, default=())
     _program: object = field(init=False, repr=False)
     working_bytes: int = field(init=False)
 
@@ -360,14 +361,23 @@ class PauliPlan:
         budget = memory_budget(self.max_memory_mb)
         if budget <= 0:
             raise ValidationError("max_memory_mb must be positive.")
-        obs, nodes, roots, work, peak, allocated, operations = _compile(
-            self.circuit,
-            self.observables,
-            self.max_terms,
-            self.max_nodes,
-            self.max_work,
-            self.max_operations,
-        )
+        descriptors = int(budget * 2**20) // 128
+        if descriptors < 2:
+            raise ResourceError("Pauli plan construction exceeds max_memory_mb.")
+        try:
+            obs, nodes, roots, work, peak, allocated, operations = _compile(
+                self.circuit,
+                self.observables,
+                min(self.max_terms, descriptors),
+                min(self.max_nodes, descriptors),
+                self.max_work,
+                self.max_operations,
+            )
+        except ConversionError as exc:
+            limits = {"PAULI_NODE_LIMIT": self.max_nodes, "PAULI_TERM_LIMIT": self.max_terms}
+            if any(descriptors < limits.get(d.code, 0) for d in exc.diagnostics):
+                raise ResourceError("Pauli plan construction exceeds max_memory_mb.") from exc
+            raise
         active = tuple(sorted({n[1] for n in nodes if n[0] == "param"}))
         program = lower_program(nodes, roots)
         for name, value in (
@@ -380,6 +390,7 @@ class PauliPlan:
             ("construction_nodes", allocated),
             ("prepared_operations", operations),
             ("_source_parameters", frozenset(self.circuit.parameters)),
+            ("_domain_expressions", _domain_expressions(self.circuit)),
             ("_program", program),
             ("working_bytes", (program.registers + 8) * 8),
             ("max_memory_mb", budget),
@@ -445,7 +456,55 @@ class PauliPlan:
             raise ResourceError(
                 "Pauli arithmetic exceeds max_memory_mb; reduce the batch or use batch_chunk_size."
             )
-        return _evaluate_program(self._nodes, self._roots, local, ops, shape, program=self._program)
+        result = _evaluate_program(
+            self._nodes, self._roots, local, ops, shape, program=self._program
+        )
+        if self._domain_expressions:
+            result = result + _domain_marker(self._domain_expressions, local, ops, shape)[..., None]
+        return result
+
+
+def _domain_expressions(circuit):
+    roots = tuple(
+        value
+        for block in circuit._blocks()
+        for value in chain((block.global_phase,), (p for op in block.operations for p in op.params))
+        if value.op is not None
+    )
+    dangerous = {}
+    partial = {"div", "exp", "log", "pow", "sqrt", "tan"}
+    for node in _postorder(roots):
+        dangerous[id(node)] = node.op in partial or any(dangerous[id(arg)] for arg in node.args)
+    groups = {}
+    for value in {id(value): value for value in roots}.values():
+        if dangerous[id(value)]:
+            groups.setdefault(value.parameters, []).append(value)
+    programs = []
+    for names, values in groups.items():
+        ordered = tuple(_postorder(values))
+        arena = _Arena(2 + sum(1 + 4 * len(node.terms) for node in ordered))
+        nodes = {}
+        for node in ordered:
+            # The domain check must see invalid intermediates even when an
+            # enclosing operation would otherwise cancel or mask them.
+            nodes[id(node)] = (
+                arena.angle(node)
+                if node.op is None
+                else arena.make((node.op, *(nodes[id(arg)] for arg in node.args)))
+            )
+        programs.append((names, lower_program(tuple(arena.nodes), ())))
+    return tuple(programs)
+
+
+def _domain_marker(expressions, bindings, ops, shape):
+    zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
+    if not expressions:
+        return zero
+    valid = ops.xp.isfinite(zero)
+    for names, program in expressions:
+        if all(name in bindings for name in names):
+            valid = valid & _evaluate_program((), (), bindings, ops, shape, program=program)
+    return ops.check(zero, valid, "Gate or phase expression is not finite.")
 
 
 def _prepare_bindings(
@@ -492,7 +551,7 @@ def _prepare_bindings(
         if (
             isinstance(value, (bool, complex, str, bytes))
             or getattr(dtype, "is_complex", False)
-            or (kind is not None and kind not in "iuf")
+            or (kind is not None and kind not in "iuf" and str(dtype) != "bfloat16")
             or (backend == "torch" and dtype == ops.xp.bool)
         ):
             raise ValidationError("Pauli bindings must be real numeric values.")
@@ -516,6 +575,8 @@ def _evaluate_program(nodes, roots, local, ops, shape, factors=(), *, program=No
             "readout_registers", (nodes, roots), lambda: lower_program(nodes, roots)
         )
     values = [None] * program.registers
+    domain_only = not program.roots
+    valid = True
     for name, target, args, dead in program.instructions:
         if name == "const":
             value = ops.array(args[0], real_value=True)
@@ -533,13 +594,15 @@ def _evaluate_program(nodes, roots, local, ops, shape, factors=(), *, program=No
             value = values[args[0]] ** values[args[1]]
         else:
             value = values[args[0]] + values[args[1]]
+        if domain_only:
+            valid = valid & ops.xp.isfinite(value)
         values[target] = value
         for slot in dead:
             values[slot] = None
+    if domain_only:
+        return valid
     outputs = tuple(ops.xp.broadcast_to(values[i], shape) for i in program.roots)
     result = (
         ops.xp.stack(outputs, dim=-1) if ops.backend == "torch" else ops.xp.stack(outputs, axis=-1)
     )
-    if ops.backend == "numpy" and not np.isfinite(result).all():
-        raise ValidationError("Pauli expectations exceed finite real precision.")
-    return result
+    return ops.check(result, ops.xp.isfinite(result), "Pauli expectations exceed finite precision.")

@@ -5,6 +5,7 @@ from ...ir.core import CHANNEL_GATES, Circuit, Operation
 from ._common import bound_for_export, dependency, is_autodiff_value, numeric
 
 _NAMES = {
+    "barrier": "Barrier",
     "id": "Identity",
     "x": "PauliX",
     "y": "PauliY",
@@ -42,7 +43,18 @@ _NAMES = {
 
 
 def _wire_order(tape, requested):
-    labels = tuple(tape.wires)
+    labels = tuple(
+        dict.fromkeys(
+            (
+                *tape.wires,
+                *(
+                    wire
+                    for operation in tape.operations
+                    for wire in getattr(operation, "work_wires", ())
+                ),
+            )
+        )
+    )
     if requested is None:
         requested = (sorted(labels) if all(isinstance(q, int) for q in labels) else labels) or (0,)
     order = tuple(requested)
@@ -183,6 +195,9 @@ def from_pennylane(
                         (pi / 2,) + tuple(numeric(p, location) for p in op.data),
                     )
                 )
+            elif type(op) is qml.Barrier:
+                wires = tuple(mapping[q] for q in (op.wires or wire_order))
+                operations.append(Operation("barrier", wires))
             elif type(op) is qml.Rot:
                 wire = tuple(mapping[q] for q in op.wires)
                 values = tuple(numeric(p, location) for p in op.data)

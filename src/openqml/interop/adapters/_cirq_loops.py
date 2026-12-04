@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+from ...ir.core import ClassicalCondition
 from ...ir.parameters import Expression
 
 
@@ -20,6 +21,29 @@ def _reads_before_measurement(body, measured, written):
     return False
 
 
+def _exit_condition(operation):
+    tests = {}
+    while operation.name == "if_else":
+        yes, no = operation.blocks
+        if yes.global_phase != Expression() or no.global_phase != Expression():
+            return None
+        condition = operation.condition
+        if len(yes.operations) == 1 and not no.operations:
+            selected, value = yes, condition.value
+        elif not yes.operations and len(no.operations) == 1 and len(condition.bits) == 1:
+            selected, value = no, 1 - condition.value
+        else:
+            return None
+        for i, bit in enumerate(condition.bits):
+            expected = (value >> i) & 1
+            if tests.setdefault(bit, expected) != expected:
+                return None
+        operation = selected.operations[0]
+    if operation.name == "break_loop" and tests:
+        return ClassicalCondition(tuple(tests), sum(v << i for i, v in enumerate(tests.values())))
+    return None
+
+
 def repeat_forms(circuit):
     forms, written = {}, set()
     for index, op in enumerate(circuit.operations):
@@ -27,17 +51,10 @@ def repeat_forms(circuit):
             body = op.blocks[0]
             condition, inverted = op.condition, True
             if condition is None and body.operations:
-                end = body.operations[-1]
-                if end.name == "if_else":
-                    yes, no = end.blocks
-                    if (
-                        len(yes.operations) == 1
-                        and yes.operations[0].name == "break_loop"
-                        and not no.operations
-                        and yes.global_phase == no.global_phase == Expression()
-                    ):
-                        body = replace(body, operations=tuple(body.operations[:-1]))
-                        condition, inverted = end.condition, False
+                condition = _exit_condition(body.operations[-1])
+                if condition is not None:
+                    body = replace(body, operations=tuple(body.operations[:-1]))
+                    inverted = False
             measured = {item.clbits[0] for item in body.operations if item.name == "measure"}
             if (
                 condition is not None

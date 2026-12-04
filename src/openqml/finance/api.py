@@ -3,7 +3,7 @@
 import math
 
 from ..compute.kernel import compute_operation
-from ..errors import ResourceError, ValidationError
+from ..errors import ResourceError, ValidationError, _as_tuple
 from ..ir.parameters import real
 from ._array import Ops
 from ._results import PayoffEstimate
@@ -237,6 +237,25 @@ def price(
         raise ValidationError("Use positive discount/error and confidence in (0,1).")
     if method not in {"auto", "classical", "quantum"}:
         raise ValidationError("Pricing method must be auto, classical or quantum.")
+    if bounds is not None:
+        bounds = tuple(real(v) for v in _as_tuple(bounds, "bounds"))
+        if len(bounds) != 2 or bounds[0] > bounds[1]:
+            raise ValidationError("Provide two ordered payoff bounds.")
+    if (control_values is None) != (control_expectation is None):
+        raise ValidationError("Supply both control values and their known expectation.")
+    if control_values is not None:
+        control_expectation, control_coefficient = (
+            real(control_expectation),
+            real(control_coefficient),
+        )
+    if plan is not None or probabilities is None or method == "quantum":
+        from ..sim.adaptive_amplitude import AdaptiveAmplitudeEstimationPlan
+        from ..sim.amplitude import AmplitudeEstimationPlan, AmplitudeOracle
+
+        if plan is not None and not isinstance(
+            plan, (AmplitudeEstimationPlan, AdaptiveAmplitudeEstimationPlan)
+        ):
+            raise ValidationError("Supply a fixed or adaptive amplitude plan.")
     if probabilities is not None and method != "quantum":
         if payoffs is None:
             raise ValidationError("Classical pricing needs payoffs and scenario probabilities.")
@@ -244,14 +263,11 @@ def price(
         values = ops.real(payoffs)
         if values.ndim < 1 or not values.shape[-1]:
             raise ValidationError("Payoffs need a nonempty scenario axis.")
+        if control_values is not None and ops.real(control_values).shape != values.shape:
+            raise ValidationError("Control values must match the payoff table.")
         p = ops.probabilities(probabilities, values.shape[-1])
         return _point_price(ops.real(discount * ops.sum(p * values)))
-    from ..sim.adaptive_amplitude import AdaptiveAmplitudeEstimationPlan
-    from ..sim.amplitude import AmplitudeEstimationPlan, AmplitudeOracle
-
     if plan is not None:
-        if not isinstance(plan, (AmplitudeEstimationPlan, AdaptiveAmplitudeEstimationPlan)):
-            raise ValidationError("Supply a fixed or adaptive amplitude plan.")
         if strict and plan.confidence < confidence:
             raise ValidationError(
                 "The estimation plan's confidence is below the requested confidence."

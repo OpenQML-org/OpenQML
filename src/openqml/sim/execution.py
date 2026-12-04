@@ -19,7 +19,15 @@ from ..ir.core import Circuit, integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Parameter, real
 from ..runtime._scheduling import _evaluate_dense, _schedule_dense
-from .pauli import _UNARY, PauliPlan, _Arena, _evaluate_program, _prepare_bindings
+from .pauli import (
+    _UNARY,
+    PauliPlan,
+    _Arena,
+    _domain_expressions,
+    _domain_marker,
+    _evaluate_program,
+    _prepare_bindings,
+)
 from .readout import _causal_cone
 
 
@@ -523,6 +531,7 @@ class ExpectationPlan:
     _coefficient_program: object = field(init=False, repr=False)
     _output_program: object = field(init=False, repr=False)
     _source_parameters: frozenset = field(init=False, repr=False)
+    _domain_expressions: tuple = field(init=False, repr=False, default=())
     _retained_bytes_per_row: int = field(init=False, repr=False)
     _memory_bytes: int = field(init=False, repr=False)
 
@@ -621,6 +630,7 @@ class ExpectationPlan:
             ("_coefficient_program", coefficient_program),
             ("_output_program", output_program),
             ("_source_parameters", frozenset(self.circuit.parameters)),
+            ("_domain_expressions", _domain_expressions(self.circuit)),
             ("_retained_bytes_per_row", retained),
         ):
             object.__setattr__(self, name, value)
@@ -727,9 +737,12 @@ class ExpectationPlan:
                 for slot, factor in zip(group.program_indices, group.factor_indices, strict=True):
                     factors[factor] = coefficients[..., slot]
         _evaluate_dense(self, coefficients, factors, ops, shape)
-        return _evaluate_program(
+        result = _evaluate_program(
             self._nodes, self._roots, local, ops, shape, factors, program=self._output_program
         )
+        if self._domain_expressions:
+            result = result + _domain_marker(self._domain_expressions, local, ops, shape)[..., None]
+        return result
 
     def verify(
         self,

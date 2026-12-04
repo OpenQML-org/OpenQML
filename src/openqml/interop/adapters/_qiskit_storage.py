@@ -197,6 +197,9 @@ class _Storage:
                 branches = [self._check(b, initialized, limit, depth + 1) for b in op.blocks]
                 if len(branches) == 1:
                     branches.append(initialized)
+                branches = [branch for branch in branches if branch is not None]
+                if not branches:
+                    return None
                 initialized = set.intersection(*branches)
             elif isinstance(op, SwitchCaseOp):
                 from qiskit.circuit import CASE_DEFAULT
@@ -205,6 +208,9 @@ class _Storage:
                 branches = [self._check(b, initialized, limit, depth + 1) for b in op.blocks]
                 if not any(CASE_DEFAULT in labels for labels, _ in op.cases_specifier()):
                     branches.append(initialized)
+                branches = [branch for branch in branches if branch is not None]
+                if not branches:
+                    return None
                 initialized = set.intersection(*branches)
             elif isinstance(op, WhileLoopOp):
                 read(op.condition)
@@ -214,7 +220,7 @@ class _Storage:
                     self._check(op.blocks[0], initialized, limit, depth + 1)
                 # A loop may exit early. Keep only assignments known on entry.
             elif isinstance(op, (BreakLoopOp, ContinueLoopOp)):
-                return initialized
+                return None
         return initialized
 
     def targets(self, value, native, cmap):

@@ -233,7 +233,7 @@ class _LocalBackend:
     capabilities: BackendCapabilities = BackendCapabilities(deterministic_expectations=True)
 
     def run(self, circuit, *, options):
-        from ..sim.dense import _external_state, statevector
+        from ..sim.dense import _external_state, _resource_check, statevector
 
         if self.name == "numpy":
             return statevector(
@@ -242,6 +242,7 @@ class _LocalBackend:
                 max_qubits=options.max_qubits,
                 max_memory_mb=options.max_memory_mb,
             )
+        _resource_check(circuit, options.max_qubits, options.max_memory_mb)
         return _external_state(circuit, self.name)
 
     def run_density(self, circuit, *, options):
@@ -254,8 +255,13 @@ class _LocalBackend:
                 max_memory_mb=options.max_memory_mb,
                 max_branches=options.max_branches,
             )
-        from ..sim.density import external_density
+        from ..sim.density import _resource_check, external_density
+        from ..sim.planning import plan_density
 
+        plan = plan_density(circuit, max_branches=options.max_branches)
+        _resource_check(
+            circuit, options.max_qubits, options.max_memory_mb, branches=plan.peak_branches
+        )
         return external_density(circuit, self.name)
 
 

@@ -100,6 +100,8 @@ class MultiscalePlan:
                 roots = blocks[0]
                 break
             blocks = [retain(block) for block in merged]
+        if outputs.bit_length() > 2 * len(roots):
+            raise ValidationError("num_outputs exceeds the nonidentity retained Pauli basis.")
         observables = []
         for value in range(1, outputs + 1):
             word = ["I"] * n

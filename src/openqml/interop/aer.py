@@ -10,6 +10,52 @@ from ..errors import BackendError, ResourceError, ValidationError, _require_choi
 from ..runtime.backends import BackendCapabilities
 
 
+def _noisy_readouts(observables, width, noise_model, max_memory_mb):
+    from ..compute.kernel import get_compute_kernel
+    from ..ir.observables import SparseHamiltonian, SparsePauliString, _pauli_sites, _pauli_terms
+
+    default, per_wire = (0.0, 1.0), {}
+    for error in noise_model.to_dict().get("errors", ()):
+        if error.get("type") != "roerror":
+            continue
+        probabilities = np.asarray(error["probabilities"])
+        if probabilities.shape != (2, 2):
+            raise ValidationError("Correlated Aer readout noise requires sampled measurements.")
+        up, down = probabilities[0, 1], probabilities[1, 0]
+        bias, contrast = float(down - up), float(1 - up - down)
+        qubits = error.get("gate_qubits")
+        if qubits:
+            per_wire.update((q[0], (bias, contrast)) for q in qubits)
+        else:
+            default = bias, contrast
+    if not per_wire and default == (0, 1):
+        return observables
+
+    budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
+    result, used = [], 0
+    for observable in observables:
+        terms = []
+        for term in _pauli_terms(observable):
+            words = [((), term.coefficient)] if term.coefficient else []
+            sites = _pauli_sites(term)
+            for site in sites:
+                bias, contrast = per_wire.get(site[0], default)
+                if used + (128 + 32 * len(sites)) * len(words) * 2 > budget:
+                    raise ResourceError("Aer readout-noise expansion exceeds max_memory_mb.")
+                words = [
+                    (support + extra, value * factor)
+                    for support, value in words
+                    for extra, factor in (((), bias), ((site,), contrast))
+                    if factor
+                ]
+            used += sum(128 + 32 * len(support) for support, _ in words)
+            if used > budget:
+                raise ResourceError("Aer readout-noise expansion exceeds max_memory_mb.")
+            terms.extend(SparsePauliString(width, support, value) for support, value in words)
+        result.append(SparseHamiltonian(tuple(terms) or (SparsePauliString(width, (), 0),)))
+    return tuple(result)
+
+
 @dataclass(frozen=True)
 class AerBackend:
     name: str = "aer"
@@ -435,6 +481,10 @@ class AerBackend:
             return np.empty((0, len(observables)))
         if any(c.parameters for c in circuits):
             raise ValidationError("Aer expectations require fully bound circuits.")
+        if self.noise_model is not None:
+            observables = _noisy_readouts(
+                observables, circuits[0].num_qubits, self.noise_model, options.max_memory_mb
+            )
         self.admit("expectations", circuits, observables, options=options)
         if self.method == "extended_stabilizer":
             from ..sim.dense import _expectations_from_state, _TensorOps
@@ -501,7 +551,7 @@ class AerBackend:
             if not circuit.has_classical_outputs:
                 circuit = circuit.measure_all()
             native = self._native(circuit)
-            if not any(op.name == "measure" for op in circuit.operations):
+            if not circuit.has_measurements:
                 from qiskit.circuit import ClassicalRegister
 
                 # Aer omits its counts field for stores alone. A terminal

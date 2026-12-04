@@ -53,6 +53,7 @@ def _native_export(
     from qiskit import qasm3
     from qiskit.circuit import (
         CASE_DEFAULT,
+        AnnotatedOperation,
         Barrier,
         BreakLoopOp,
         ClassicalRegister,
@@ -65,6 +66,7 @@ def _native_export(
         Reset,
         SwitchCaseOp,
     )
+    from qiskit.circuit.classical import expr
     from qiskit.circuit.library import CXGate, GlobalPhaseGate, UGate
 
     from .adapters._common import dependency
@@ -131,7 +133,14 @@ def _native_export(
         arms, default = [], None
         operation = instruction.operation
         bit_target = isinstance(operation.target, Clbit)
-        outer_bits = (operation.target,) if bit_target else tuple(operation.target)
+        expression_target = isinstance(operation.target, expr.Expr)
+        outer_bits = (
+            ()
+            if expression_target
+            else (operation.target,)
+            if bit_target
+            else tuple(operation.target)
+        )
         positions = tuple(instruction.clbits.index(bit) for bit in outer_bits)
         for labels, block in operation.cases_specifier():
             if CASE_DEFAULT in labels:
@@ -147,8 +156,13 @@ def _native_export(
         for label, body in reversed(arms):
             parent = body.copy_empty_like()
             wires = tuple(parent.clbits[index] for index in positions)
-            if bit_target:
-                target = wires[0]
+            if expression_target:
+                for var in expr.iter_vars(operation.target):
+                    if var.standalone and not parent.has_var(var):
+                        parent.add_capture(var)
+                condition = expr.equal(operation.target, label)
+            elif bit_target:
+                condition = (wires[0], label)
             else:
                 target = next(
                     (register for register in parent.cregs if tuple(register) == wires), None
@@ -156,7 +170,8 @@ def _native_export(
                 if target is None:
                     target = ClassicalRegister(name=operation.target.name, bits=list(wires))
                     parent.add_register(target)
-            parent.append(IfElseOp((target, label), body, branch), parent.qubits, parent.clbits)
+                condition = (target, label)
+            parent.append(IfElseOp(condition, body, branch), parent.qubits, parent.clbits)
             branch = parent
         return branch
 
@@ -181,12 +196,16 @@ def _native_export(
             if (
                 lower_switches
                 and isinstance(operation, SwitchCaseOp)
-                and isinstance(operation.target, (ClassicalRegister, Clbit))
+                and isinstance(operation.target, (ClassicalRegister, Clbit, expr.Expr))
             ):
                 branch = lower_switch(instruction, depth)
                 if branch is not None:
                     result.compose(
-                        branch, qubits=instruction.qubits, clbits=instruction.clbits, inplace=True
+                        branch,
+                        qubits=instruction.qubits,
+                        clbits=instruction.clbits,
+                        inplace=True,
+                        inline_captures=True,
                     )
             elif blocks:
                 operation = operation.replace_blocks(
@@ -205,7 +224,18 @@ def _native_export(
                     raise conversion_error(
                         "MATRIX_SYNTHESIS_LIMIT", "Unitary synthesis exceeds its width/work budget."
                     )
-                definition = getattr(operation, "definition", None)
+                if isinstance(operation, AnnotatedOperation):
+                    from .adapters._qiskit_annotations import annotated_definition
+
+                    definition = annotated_definition(
+                        operation,
+                        max_operations=max_operations - work,
+                        max_depth=max_depth - depth,
+                        max_matrix_qubits=max_matrix_qubits,
+                        location=operation.name,
+                    )
+                else:
+                    definition = getattr(operation, "definition", None)
                 if definition is None:
                     raise conversion_error(
                         "OPAQUE_INSTRUCTION", f"No lossless definition for {operation.name!r}."

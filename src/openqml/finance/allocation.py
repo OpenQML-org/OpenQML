@@ -223,7 +223,10 @@ class AllocationPlan:
     ):
         xp = ops.xp
         center = ops.clip(previous, 0, caps)
-        threshold = xp.minimum(16 * eps * xp.minimum(caps, budget[..., None]), caps * 0.25)
+        threshold = xp.minimum(
+            xp.maximum(16 * eps * xp.minimum(caps, budget[..., None]), 1e-12 * budget[..., None]),
+            caps * 0.25,
+        )
         lower = approximate <= threshold
         upper = (~lower) & ((caps - approximate) <= threshold)
         no_trade = (
@@ -234,6 +237,12 @@ class AllocationPlan:
             & (xp.abs(approximate - previous) <= threshold)
         )
         free = ~(lower | upper | no_trade)
+        count = ops.sum(xp.where(free, 1, 0))
+        marginal = linear - matmat(diagonal, factors, mass, approximate[..., None], ops)[..., 0]
+        score = marginal - fees * xp.sign(approximate - center)
+        cutoff = ops.sum(xp.where(free, score, 0)) / xp.where(count > 0, count, 1)
+        opening = marginal - fees * xp.where(previous > 0, -1, 1)
+        upper = upper | ((caps == 0) & (count > 0)[..., None] & (opening > cutoff[..., None]))
         free = ops.stop(free.to(linear.dtype) if ops.name == "torch" else free.astype(linear.dtype))
         fixed = xp.where(upper, caps, xp.where(no_trade, previous, 0))
         sign = ops.stop(xp.sign(approximate - center))
@@ -257,6 +266,14 @@ class AllocationPlan:
             denominator > 0, denominator, 1
         )
         candidate = fixed + y - multiplier[..., None] * z
+        if ops.name != "numpy":
+            # Keep the primal solution and differentiate on the funded hyperplane.
+            count = ops.sum(xp.where(no_trade, 1, 0))
+            adjustment = budget - ops.sum(fixed)
+            tangent = (adjustment - ops.stop(adjustment)) / xp.where(count > 0, count, 1)
+            candidate = candidate + xp.where(
+                (denominator <= 0)[..., None] & no_trade, tangent[..., None], 0
+            )
         risk_gradient = matmat(diagonal, factors, mass, candidate[..., None], ops)[..., 0]
         gradient = risk_gradient - linear
         projected = _prox(candidate - gradient, center, caps, fees, budget, ops)

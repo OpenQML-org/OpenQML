@@ -57,28 +57,28 @@ def lower_mutable(lowering, native, qmap, cmap, *, depth=0, loop=None, loop_leve
         return lowering.materialize(node)
 
     def arm(condition, truth, facts):
+        comparisons = {
+            "LESS": "<",
+            "LESS_EQUAL": "<=",
+            "GREATER": ">",
+            "GREATER_EQUAL": ">=",
+            "EQUAL": "==",
+            "NOT_EQUAL": "!=",
+        }
         if isinstance(condition, tuple):
             bit, value = condition
-            bound = int(value) + 1 if truth else None
-            left = expr.lift(bit)
-        elif (
-            isinstance(condition, expr.Binary)
-            and isinstance(condition.left, expr.Var)
-            and isinstance(condition.right, expr.Value)
-        ):
-            left, value = condition.left, int(condition.right.value)
-            bound = (
-                {"LESS": value, "LESS_EQUAL": value + 1, "EQUAL": value + 1}
-                if truth
-                else {"GREATER_EQUAL": value, "GREATER": value + 1, "NOT_EQUAL": value + 1}
-            ).get(condition.op.name)
+            left, value, operator = expr.lift(bit), int(value), "=="
+        elif isinstance(condition, expr.Binary) and condition.op.name in comparisons:
+            left, right, operator = condition.left, condition.right, comparisons[condition.op.name]
+            if isinstance(left, expr.Value):
+                left, right = right, left
+                operator = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(operator, operator)
+            if not isinstance(left, expr.Var) or not isinstance(right, expr.Value):
+                return facts
+            value = int(right.value)
         else:
             return facts
-        return (
-            facts
-            if bound is None
-            else facts + ((lowering.storage.targets(left, native, cmap), bound),)
-        )
+        return facts + ((lowering.storage.targets(left, native, cmap), operator, value, truth),)
 
     for index, item in enumerate(native.data):
         lowering.charge()

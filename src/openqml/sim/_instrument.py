@@ -460,6 +460,8 @@ def instrument_form(source, target, max_terms, max_work, max_component_qubits):
     storage starts at zero and every final classical bit remains observable.
     Circuit and conditional-block global phases cancel in instrument semantics.
     """
+    if source.has_runtime_control or target.has_runtime_control:
+        return None, 0
     alg, normal = _Algebra(max_terms, max_work), []
     for component in _components(source, target, alg):
         width = sum(kind == 0 for kind, _ in component)
@@ -521,6 +523,8 @@ def operator_form(source, target, max_terms, max_work, max_component_qubits):
     Cross-factor phase compensation is deliberately not normalized here.
     A mismatch can therefore remain inconclusive for equivalent circuits.
     """
+    if source.has_effects or target.has_effects:
+        return None, 0
     alg, normal = _Algebra(max_terms, max_work), []
     source_phase, target_phase = alg.exp(source.global_phase), alg.exp(target.global_phase)
     if source_phase != target_phase:

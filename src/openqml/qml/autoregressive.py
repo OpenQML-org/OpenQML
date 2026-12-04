@@ -13,6 +13,10 @@ from .generative import shifted_tokens
 
 
 def detach_quantum_state(state, *, backend="torch"):
+    if backend not in {"torch", "jax", "numpy"}:
+        raise ValidationError("Unknown state backend.")
+    if state is None:
+        return None
     if isinstance(state, dict):
         return {name: detach_quantum_state(value, backend=backend) for name, value in state.items()}
     if backend == "torch":
@@ -21,8 +25,6 @@ def detach_quantum_state(state, *, backend="torch"):
         import jax
 
         return jax.lax.stop_gradient(state)
-    if backend != "numpy":
-        raise ValidationError("Unknown state backend.")
     return np.array(state, copy=True)
 
 
@@ -71,16 +73,20 @@ def sample_tokens(
     def draw(probability, random_key):
         if probability.shape != (batch_size, 1, classes):
             raise ValidationError("Streaming predictor must return probabilities[B,1,K].")
-        p = probability[:, 0]
+        if "float" not in str(probability.dtype):
+            raise ValidationError("Sampling probabilities require a real floating dtype.")
+        precision = xp.finfo(probability.dtype).eps
+        p = ops.array(probability[:, 0], real_value=True)
         finite = (
             xp.all(xp.isfinite(p) & (p >= 0), dim=-1)
             if backend == "torch"
             else xp.all(xp.isfinite(p) & (p >= 0), axis=-1)
         )
         total = p.sum(dim=-1) if backend == "torch" else p.sum(axis=-1)
+        normalized = finite & (xp.abs(total - 1) <= max(1e-4, precision))
         checked = _checked(
             p,
-            (finite & (xp.abs(total - 1) < 1e-4))[..., None],
+            normalized[..., None],
             ops,
             "Sampling requires finite normalized nonnegative probabilities.",
         )
@@ -91,7 +97,7 @@ def sample_tokens(
         import jax
 
         selected = jax.random.categorical(random_key, xp.log(checked), axis=-1)
-        return xp.where(finite & (xp.abs(total - 1) < 1e-4), selected, -1)
+        return xp.where(normalized, selected, -1)
 
     manager = xp.no_grad() if backend == "torch" else nullcontext()
     with manager:

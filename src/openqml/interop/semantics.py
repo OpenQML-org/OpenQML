@@ -17,6 +17,7 @@ from ..ir._clifford import CLIFFORD_GATES as _CLIFFORD
 from ..ir._clifford import PackedPaulis
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import UNITARY_GATES, Circuit, integer
+from ..ir.parameters import _postorder
 from .verification import _expression_work
 
 _PHASE = frozenset("id x y z s sdg t tdg p rz cx cz cp swap rzz barrier".split())
@@ -71,7 +72,11 @@ def _angle(value):
             return _scale(_angle(b), Fraction(a.constant))
     # Equal atom syntax is sufficient for equality even when two different
     # expressions denote the same function. Never assume atoms independent.
-    return {("expression", json.dumps(value.to_dict(), sort_keys=True)): Fraction(1)}
+    try:
+        atom = json.dumps(value.to_dict(), sort_keys=True)
+    except ValidationError:
+        atom = _expression_digest(value, {}).hex()
+    return {("expression", atom): Fraction(1)}
 
 
 def _frozen_angle(value):
@@ -83,8 +88,43 @@ def _frozen_angle(value):
     return tuple(sorted(result.items()))
 
 
+def _expression_digest(root, memo):
+    for value in _postorder((root,), memo):
+        payload = (value.op, value.terms, value.constant, tuple(memo[id(a)] for a in value.args))
+        memo[id(value)] = hashlib.sha256(repr(payload).encode()).digest()
+    return memo[id(root)]
+
+
 def _fingerprint(circuit):
-    return hashlib.sha256(circuit.to_json(indent=None).encode()).hexdigest()
+    try:
+        return hashlib.sha256(circuit.to_json(indent=None).encode()).hexdigest()
+    except ValidationError:
+        pass
+    memo, expressions, pending = {}, {}, [(circuit, False)]
+    while pending:
+        body, expanded = pending.pop()
+        if id(body) in memo:
+            continue
+        if not expanded:
+            pending.append((body, True))
+            pending.extend((child, False) for op in body.operations for child in op.blocks)
+            continue
+        digest = hashlib.sha256(repr((body.num_qubits, body.num_clbits)).encode())
+        digest.update(_expression_digest(body.global_phase, expressions))
+        for op in body.operations:
+            payload = (
+                op.name,
+                op.qubits,
+                op.clbits,
+                op.condition,
+                op.matrix,
+                op.kraus,
+                tuple(_expression_digest(p, expressions) for p in op.params),
+                tuple(memo[id(child)] for child in op.blocks),
+            )
+            digest.update(hashlib.sha256(repr(payload).encode()).digest())
+        memo[id(body)] = digest.digest()
+    return memo[id(circuit)].hex()
 
 
 @dataclass(frozen=True)

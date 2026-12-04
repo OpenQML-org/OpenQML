@@ -133,6 +133,8 @@ class CalibrationModel:
                 if op.name == "barrier" and op.qubits:
                     end = max((finish.get(q, 0) for q in op.qubits), default=0)
                     finish.update(dict.fromkeys(op.qubits, end))
+                    if not observables:
+                        exposure.update(dict.fromkeys(op.qubits, end))
                 continue
             try:
                 calibration = self.gates[(op.name, op.qubits)]

@@ -42,7 +42,7 @@ class _ImplicitFactorSolve(torch.autograd.Function):
 class _ForwardFactorSolve(_ImplicitFactorSolve):
     @staticmethod
     def vmap(info, in_dims, *args):
-        return batch_solve(_ForwardFactorSolve, info, in_dims, *args)
+        return batch_solve(_ForwardFactorSolve, info, in_dims, (1, 2, 1, 2, None, None), *args)
 
     @staticmethod
     @without_autocast

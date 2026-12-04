@@ -15,21 +15,24 @@ def matmat(diagonal, factors, mass, value, ops):
 
 
 def _woodbury(diagonal, factors, mass, rhs, ops):
-    """Solve in factor space with finite derivatives at zero scenario mass."""
-    inverse = 1 / diagonal
-    # Balance the numerical solve before forming a Gram matrix. Implicit
-    # derivatives still use the original operator with explicit scenario mass.
-    weighted = factors * ops.xp.sqrt(ops.xp.abs(mass))[..., :, None]
-    signs = ops.xp.sign(mass)
-    scaled = weighted * inverse[..., None, :]
-    core = ops.matmul(scaled, weighted.swapaxes(-1, -2)) * signs[..., None, :]
-    core = core + ops.array(np.eye(factors.shape[-2]))
-    solve = ops.kernel.factorized_solve(core, xp=ops.xp, backend=ops.name)
+    """Use the orthogonal factor of [B.T; I] for a whitened low-rank update."""
+    rank, assets = factors.shape[-2:]
+    inverse_root = 1 / ops.xp.sqrt(diagonal)
+    scaled = (factors * ops.xp.sqrt(ops.xp.abs(mass))[..., :, None]) * inverse_root[..., None, :]
+    eye = ops.broadcast(ops.array(np.eye(rank)), scaled.shape[:-2] + (rank, rank))
+    orthogonal, _ = ops.xp.linalg.qr(ops.cat((scaled.swapaxes(-1, -2), eye), axis=-2))
+    basis = orthogonal[..., :assets, :]
+    tail = orthogonal[..., assets:, :]
+    # The lower QR block is R^-1. Its signed downdate preserves the same
+    # matrix equation on either side of zero scenario mass.
+    adjustment = ops.xp.where(mass < 0, -2, 0)[..., :, None] * tail
+    signed_core = eye + ops.matmul(tail.swapaxes(-1, -2), adjustment)
+    solve = ops.kernel.factorized_solve(signed_core, xp=ops.xp, backend=ops.name)
 
     def apply(value):
-        direct = inverse[..., :, None] * value
-        dual = solve(ops.matmul(weighted, direct))
-        return direct - ops.matmul(scaled.swapaxes(-1, -2), signs[..., :, None] * dual)
+        direct = inverse_root[..., :, None] * value
+        projected = ops.matmul(basis, solve(ops.matmul(basis.swapaxes(-1, -2), direct)))
+        return inverse_root[..., :, None] * (direct - projected)
 
     result = apply(rhs)
     # Reuse the small factor system for a residual correction after the
@@ -54,7 +57,8 @@ def _solve(diagonal, factors, mass, rhs, iterations, tolerance, ops, *, return_i
         weighted_rows = ops.xp.abs(mass) * ops.sum(magnitudes)
         row_sums = ops.xp.abs(diagonal) + ops.sum(magnitudes * weighted_rows[..., :, None], axis=-2)
         operator_bound = ops.max(row_sums)
-        limit = limit + (4 * eps) * operator_bound[..., None] * ops.norm(result, axis=-2)
+        roundoff = (4 * eps) * operator_bound[..., None] * ops.norm(result, axis=-2)
+        limit = ops.xp.maximum(limit, ops.xp.minimum(roundoff, eps**0.5 * reference))
     valid = ops.xp.isfinite(residual) & ops.xp.isfinite(limit) & (residual <= limit)
     if return_info:
         return ops.xp.where(valid[..., None, :], result, float("nan")), valid

@@ -589,7 +589,12 @@ def from_openqasm(
                         ):
                             raise
                         condition = comparison(
-                            test, cregs, max_operations - work, max_depth - len(stack), location
+                            test,
+                            cregs,
+                            max_operations - work,
+                            max_depth - len(stack),
+                            location,
+                            bounds=None if control == "while" else bounds,
                         )
                 if control == "while" and condition is True:
                     condition = None

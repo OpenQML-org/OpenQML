@@ -172,6 +172,7 @@ class ScenarioTreePlan:
             result[leaf] = values[..., i]
         for node in reversed(self._decisions):
             children = ops.stack(tuple(result[c] for c in self._children[node]))
+            children = ops.xp.where((mass[node] > 0)[..., None], children, 0)
             conditional = self._conditional(node, mass, ops)
             if risk_measure == "cvar":
                 result[node] = expected_shortfall(
@@ -283,29 +284,35 @@ class ScenarioTreePlan:
                 positions[node], cash[node], costs[node] = current, cash_balance, before * 0
                 continue
             index = self._decision_index[node]
+            active = (mass[node] > 0) & (before > 0)
+            if ops.name == "numpy" and not np.any(active):
+                positions[node], cash[node], costs[node] = current, cash_balance, before * 0
+                scales[index] = risks[index] = before * 0
+                continue
             returns = np.stack([self._edges[child] for child in self._children[node]])
             result = execution_risk_projection(
-                w[..., index, :],
+                ops.xp.where(active[..., None], w[..., index, :], 0),
                 returns,
-                previous=current / ops.xp.where(before > 0, before, 1)[..., None],
+                previous=ops.xp.where(active[..., None], current, 0)
+                / ops.xp.where(active, before, 1)[..., None],
                 probabilities=self._conditional(node, mass, ops),
                 fees=fee,
                 impact=quadratic,
-                budget=bounds[..., index],
-                radius=radii[..., index],
-                cash_return=cash_rate[..., index],
+                budget=ops.xp.where(active, bounds[..., index], 0),
+                radius=ops.xp.where(active, radii[..., index], 0),
+                cash_return=ops.xp.where(active, cash_rate[..., index], 0),
                 risk_measure=risk_measure,
                 confidence=confidence,
                 transport_metric=transport_metric,
                 max_memory_mb=self.max_memory_mb,
             )
             positions[node], cash[node], costs[node] = (
-                before[..., None] * result.positions,
-                before * result.cash,
-                before * result.costs,
+                ops.xp.where(active[..., None], before[..., None] * result.positions, current),
+                ops.xp.where(active, before * result.cash, cash_balance),
+                ops.xp.where(active, before * result.costs, 0),
             )
-            scales[index] = ops.xp.where(before > 0, result.scale, 0)
-            risks[index] = ops.xp.where(before > 0, result.robust_risk, 0)
+            scales[index] = ops.xp.where(active, result.scale, 0)
+            risks[index] = ops.xp.where(active, result.robust_risk, 0)
         terminal = ops.stack(tuple(wealth[leaf] for leaf in self._leaves))
         nested = self.nested_risk(1 - terminal, p, risk_measure=risk_measure, confidence=confidence)
         return ScenarioTreeResult(

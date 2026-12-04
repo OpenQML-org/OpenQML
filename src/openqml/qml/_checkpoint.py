@@ -232,6 +232,7 @@ def load_model(cls, path, *, device, backend, max_bytes):
         KeyError,
         TypeError,
         ValueError,
+        OverflowError,
         EOFError,
         RecursionError,
     ) as exc:

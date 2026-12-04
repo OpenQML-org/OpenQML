@@ -1,5 +1,6 @@
 """Lazy CUDA readouts with shared topologies and bounded native tensor batches."""
 
+import math
 import re
 from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
@@ -10,8 +11,55 @@ import numpy as np
 from ..compute.kernel import memory_budget
 from ..errors import BackendError, ConversionError, ResourceError, ValidationError, _require_choice
 from ..interop._parameter_batches import CircuitCache, binding_matrix, parameter_batches
+from ..ir.core import UNITARY_GATES
 from ..ir.parameters import _ParameterColumns
 from ..runtime.backends import BackendCapabilities
+
+
+def _fp32_angles(values):
+    limit = np.finfo(np.float32).max
+    if not np.isfinite(values).all() or np.any(np.abs(values) > limit):
+        raise ValidationError("Circuit parameter exceeds the GPU working precision.")
+    large = np.abs(values) > 4 * math.pi
+    if not large.any():
+        return values
+    values = values.copy()
+    half = values[large] * 0.5
+    values[large] = 2 * np.arctan2(np.sin(half), np.cos(half))
+    return values
+
+
+def _fp32_circuit(circuit):
+    """Reduce bound rotation angles before copying them into float32 state kernels."""
+    if circuit.parameters:
+        raise ValidationError("GPU precision conversion requires a fully bound circuit.")
+    limit = float(np.finfo(np.float32).max)
+
+    def angle(value):
+        original = value.constant if value.op is None else value.evaluate({})
+        if not math.isfinite(original) or abs(original) > limit:
+            raise ValidationError("Circuit parameter exceeds the GPU working precision.")
+        if abs(original) <= 4 * math.pi:
+            return value
+        half = original * 0.5
+        return 2 * math.atan2(math.sin(half), math.cos(half))
+
+    def block(body):
+        operations = []
+        for op in body.operations:
+            params = tuple(map(angle, op.params)) if op.name in UNITARY_GATES else op.params
+            children = tuple(map(block, op.blocks)) if op.blocks else op.blocks
+            operations.append(
+                op
+                if params == op.params and children == op.blocks
+                else replace(op, params=params, blocks=children)
+            )
+        phase = angle(body.global_phase)
+        if tuple(operations) == body.operations and phase == body.global_phase:
+            return body
+        return replace(body, operations=tuple(operations), global_phase=phase)
+
+    return block(circuit)
 
 
 def _native_parameter_matrix(bindings, start, stop, like, names=None):
@@ -27,9 +75,7 @@ def _native_parameter_matrix(bindings, start, stop, like, names=None):
         else np.stack([bindings[name][start:stop] for name in names], axis=-1)
     )
     if like.dtype == torch.float32:
-        limit = np.finfo(np.float32).max
-        if values.max(initial=0) > limit or values.min(initial=0) < -limit:
-            raise ValidationError("Circuit parameter exceeds the GPU working precision.")
+        values = _fp32_angles(values)
     host = torch.from_numpy(np.ascontiguousarray(values))
     return host.to(device=like.device, dtype=like.dtype, non_blocking=True)
 
@@ -106,6 +152,8 @@ def _sample_density(circuit, shots, generator, like, options):
 
     from .density import _simulate
 
+    if like.dtype == torch.float32:
+        circuit = _fp32_circuit(circuit)
     record = circuit.has_classical_outputs
     states, _, _ = _simulate(
         circuit,
@@ -273,19 +321,14 @@ class CUDABackend:
         from .components import ComponentPlan
         from .pauli import PauliPlan
 
-        options = replace(options, max_memory_mb=memory_budget(options.max_memory_mb))
-        key = (
-            prototype,
-            tuple(observables),
-            options.max_memory_mb,
-            options.max_qubits,
-            options.max_branches,
-        )
+        budget = memory_budget(options.max_memory_mb)
+        fraction, power = math.frexp(budget)
+        bucket = math.ldexp(math.floor(fraction * 32) / 32, power)
 
-        def compile_readout():
+        def compile_readout(limit):
             if not prototype.has_effects:
                 try:
-                    return PauliPlan(prototype, observables, max_memory_mb=options.max_memory_mb)
+                    return PauliPlan(prototype, observables, max_memory_mb=limit)
                 except (ResourceError, ConversionError):
                     pass
             try:
@@ -293,7 +336,7 @@ class CUDABackend:
                     prototype,
                     observables,
                     max_qubits=options.max_qubits,
-                    max_memory_mb=options.max_memory_mb,
+                    max_memory_mb=limit,
                     max_branches=options.max_branches,
                 )
             except ResourceError:
@@ -301,11 +344,15 @@ class CUDABackend:
                     raise
                 from ..compute._contraction import TensorNetworkPlan
 
-                return TensorNetworkPlan(
-                    prototype, observables, max_memory_mb=options.max_memory_mb
-                )
+                return TensorNetworkPlan(prototype, observables, max_memory_mb=limit)
 
-        return self._cache.get(key, compile_readout)
+        key = (prototype, tuple(observables), options.max_qubits, options.max_branches)
+        try:
+            return self._cache.get((*key, bucket), lambda: compile_readout(bucket))
+        except ResourceError:
+            if bucket == budget:
+                raise
+            return self._cache.get((*key, budget), lambda: compile_readout(budget))
 
     def admit(self, task, circuits, observables, *, options):
         options = self._options(options)
@@ -390,8 +437,12 @@ class CUDABackend:
         return output.cpu().numpy() if resident else output
 
     def _state(self, circuit, bindings, batch_shape, like, options, *, fusion=True):
+        import torch
+
         from .dense import statevector
 
+        if like.dtype == torch.float32 and not circuit.parameters:
+            circuit = _fp32_circuit(circuit)
         return statevector(
             circuit,
             bindings,
@@ -461,10 +512,13 @@ class CUDABackend:
 
         options = self._options(options)
         with torch.no_grad():
+            like = self._like()
+            if like.dtype == torch.float32:
+                circuit = _fp32_circuit(circuit)
             rho = density_matrix(
                 circuit,
                 backend="torch",
-                like=self._like(),
+                like=like,
                 max_qubits=options.max_qubits,
                 max_memory_mb=options.max_memory_mb,
                 max_branches=options.max_branches,

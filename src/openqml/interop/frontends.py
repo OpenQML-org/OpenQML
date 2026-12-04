@@ -53,7 +53,7 @@ def register_adapter(adapter, *, replace=False):
     """Register only an explicit instance; package discovery never executes third-party code."""
     _require_instance(adapter, FrameworkAdapter, "adapter")
     with _LOCK:
-        if adapter.name in BUILTIN_FORMATS or adapter.name in {"qasm2", "qasm3"}:
+        if adapter.name in BUILTIN_FORMATS or adapter.name in {"qasm2", "qasm3", "python"}:
             raise ValidationError("Built-in format names are protected.")
         if adapter.name in _REGISTRY and not replace:
             raise ValidationError(f"Adapter {adapter.name!r} is already registered.")

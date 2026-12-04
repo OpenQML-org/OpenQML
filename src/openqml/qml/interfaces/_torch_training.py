@@ -37,6 +37,36 @@ def _atomic_save(state, path):
     return atomic_write(path, lambda stream: torch.save(state, stream))
 
 
+def _validate_checkpoint_values(model, optimizer):
+    pending = [model.state_dict(), optimizer.state_dict()]
+    seen, checks = set(), {}
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, torch.Tensor) and (value.is_floating_point() or value.is_complex()):
+            if value.layout == torch.sparse_coo:
+                value = value.coalesce().values()
+            elif value.layout != torch.strided:
+                value = value.values()
+            checks.setdefault(value.device, []).append(torch.isfinite(value).all())
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (tuple, list)):
+            pending.extend(value)
+    if any(not bool(torch.stack(flags).all()) for flags in checks.values()):
+        raise ValidationError("Checkpoint model and optimizer tensors must be finite.")
+    for group in optimizer.param_groups:
+        for key in ("lr", "weight_decay", "eps"):
+            if key in group:
+                value = group[key]
+                if isinstance(value, torch.Tensor) and value.numel() == 1:
+                    value = value.item()
+                if real(value) < 0:
+                    raise ValidationError(f"Checkpoint optimizer {key} must be nonnegative.")
+
+
 class HybridTrainer:
     """A scalar-mean loss(model, microbatch) or per-example loss vector.
 
@@ -262,8 +292,12 @@ class HybridTrainer:
         previous_rng = previous if restore_rng else None
         try:
             self._install_state(state, rng if restore_rng else None)
+            model = self.model.module if self.distributed else self.model
+            _validate_checkpoint_values(model, self.optimizer)
         except BaseException as exc:
             self._install_state(previous, previous_rng)
+            if isinstance(exc, ValidationError):
+                raise
             if isinstance(exc, (AttributeError, KeyError, RuntimeError, TypeError, ValueError)):
                 raise ValidationError("Invalid checkpoint model or optimizer state.") from exc
             raise

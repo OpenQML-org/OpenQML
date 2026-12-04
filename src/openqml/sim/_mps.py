@@ -421,4 +421,14 @@ class MPSBackend:
         observables = _observables(observables, circuits)
         if not circuits:
             return np.empty((0, len(observables)))
-        return np.asarray([self.readout(c, observables, options=options).values for c in circuits])
+        values = []
+        for circuit in circuits:
+            result = self.readout(circuit, observables, options=options)
+            if self.max_discarded_weight is not None and result.trace_distance_bound > (
+                math.sqrt(self.max_discarded_weight) + 16 * np.finfo(float).eps
+            ):
+                raise ResourceError(
+                    "MPS truncation exceeds max_discarded_weight. Use readout() for error bounds."
+                )
+            values.append(result.values)
+        return np.asarray(values)

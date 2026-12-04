@@ -128,7 +128,8 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
     )
     if valid.shape != y.shape or reduction not in {"none", "sum", "mean"}:
         raise ValidationError("Invalid NLL mask or reduction.")
-    tolerance = 8 * xp.finfo(p.dtype).eps
+    dtype = getattr(probabilities, "dtype", p.dtype)
+    tolerance = 8 * xp.finfo(dtype if "float" in str(dtype) else p.dtype).eps
     p = _checked(
         p,
         ~valid[..., None] | (xp.isfinite(p) & (p >= -tolerance) & (p <= 1 + tolerance)),

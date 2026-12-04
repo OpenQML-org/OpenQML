@@ -103,16 +103,17 @@ class _Lowering:
         )
 
     def bounds_bdd(self, bounds, location):
-        from ._classical_predicate import _BDD
+        from ._classical_predicate import _BDD, _BitVectors
+        from ._qasm_expressions import unsigned_bits
 
         bdd = _BDD(self.limit, self.max_depth, location)
-        for bits, upper in bounds:
-            if upper.bit_length() > len(bits):
-                continue
-            less = 0
-            for i, bit in enumerate(bits):
-                less = bdd.apply("or" if (upper >> i) & 1 else "and", bdd.node(bit, 1, 0), less)
-            bdd.reachable = bdd.apply("and", bdd.reachable, less)
+        vectors = _BitVectors(bdd)
+        for bits, operator, value, truth in bounds:
+            word = tuple(bdd.node(bit, 0, 1) for bit in bits)
+            fact = vectors.compare(operator, word, unsigned_bits(value))
+            bdd.reachable = bdd.apply(
+                "and", bdd.reachable, fact if truth else bdd.apply("xor", fact, 1)
+            )
         return bdd
 
     def guard(self, value, native, cmap, high, low, location, bounds=()):

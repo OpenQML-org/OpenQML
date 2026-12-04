@@ -6,7 +6,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from ..compute.kernel import _torch_compiling
+from ..compute.kernel import _torch_capturing
 from ..errors import ResourceError, ValidationError
 from ..ir._control import INDEX_RANGE_ERROR, RuntimeIndexError, control_program
 from ..ir.core import CHANNEL_GATES, integer
@@ -87,7 +87,7 @@ def _graph(circuit, max_nodes, max_configurations, max_branches, retain, selecte
 
 def _is_traced(value, ops):
     if ops.backend == "torch":
-        return _torch_compiling()
+        return _torch_capturing(value)
     if ops.backend == "jax":
         from jax.core import Tracer
 

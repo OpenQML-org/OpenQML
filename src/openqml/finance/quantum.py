@@ -82,6 +82,8 @@ class CardinalityProblem:
         if k > len(linear):
             raise ValidationError("Cardinality exceeds the asset universe.")
         admission(3 * matrix.size + 4 * linear.size, self.max_memory_mb)
+        matrix = 0.5 * matrix + 0.5 * matrix.T
+        matrix.setflags(write=False)
         object.__setattr__(self, "matrix", matrix)
         object.__setattr__(self, "linear", linear)
         object.__setattr__(self, "cardinality", k)

@@ -15,7 +15,7 @@ from ..errors import MissingDependencyError, ResourceError, ValidationError, _re
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import integer
 from ..ir.observables import Hamiltonian, PauliString
-from ..sim.pauli import _prepare_bindings
+from ..sim.pauli import _domain_expressions, _domain_marker, _prepare_bindings
 from .kernel import (
     _torch_checkpointing,
     _torch_compiling,
@@ -181,6 +181,7 @@ class TensorNetworkPlan:
     _graphs: tuple = field(init=False, repr=False)
     _routes: tuple = field(init=False, repr=False)
     _metadata_bytes: int = field(init=False, repr=False)
+    _domain_expressions: tuple = field(init=False, repr=False, default=())
     active_parameters: tuple = field(init=False)
     working_bytes: int = field(init=False)
     planning_work: int = field(init=False)
@@ -304,6 +305,7 @@ class TensorNetworkPlan:
             ("_routes", routes),
             ("_programs", programs),
             ("_metadata_bytes", metadata),
+            ("_domain_expressions", _domain_expressions(self.circuit)),
             ("working_bytes", metadata + maximum + reuse_bytes),
             ("_reuse_bytes", reuse_bytes),
             ("active_parameters", tuple(sorted(active))),
@@ -566,7 +568,7 @@ class TensorNetworkPlan:
         rows = math.prod(shape)
         if rows and _executor is None:
             self._check_batch(rows, len(local))
-        zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
+        zero = _domain_marker(self._domain_expressions, local, ops, shape)
         for value in local.values():
             zero = zero + (value * 0) ** 2
         if not rows:

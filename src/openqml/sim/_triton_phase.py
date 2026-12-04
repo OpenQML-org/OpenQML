@@ -95,7 +95,9 @@ def launch_diagonal(
         _diagonal_run[(data.numel() // size * parts,)](
             input_,
             torch.view_as_real(phases) if state_grad else angles,
-            input_ if result is None else torch.view_as_real(result),
+            input_
+            if result is None
+            else torch.view_as_real(result.resolve_conj().resolve_neg().contiguous()),
             torch.view_as_real(output) if state_grad else input_,
             partial,
             size,

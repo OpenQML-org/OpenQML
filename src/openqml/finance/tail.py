@@ -362,7 +362,9 @@ def _newton(parameters, plan, ops, *, capturing=False):
     anchor = caps * (budget / ops.sum(caps))[..., None]
     losses = -ops.einsum("...shn,...hn->...s", returns, anchor)
     tau = parameters[-1]
-    low, high = ops.min(losses) - 40 * tau, ops.max(losses) + 40 * tau
+    support = probability > 0
+    low = ops.min(xp.where(support, losses, float("inf"))) - 40 * tau
+    high = ops.max(xp.where(support, losses, -float("inf"))) + 40 * tau
     for _ in range(48):
         eta = (low + high) / 2
         tail = ops.sum(probability * _sigmoid((losses - eta[..., None]) / tau[..., None], ops))

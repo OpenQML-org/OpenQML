@@ -140,7 +140,7 @@ def _project(
     total = ops.check(
         total, total <= 1 + 16 * eps * w.shape[-1], "Risk-budget proposals must be fully funded."
     )
-    w = w / ops.maximum(total, 1)[..., None]
+    w = w / ops.xp.where(total > 1, total, 1)[..., None]
     dual = transport_dual_norm(
         w,
         transport_metric,

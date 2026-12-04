@@ -59,6 +59,8 @@ class SingleFlightCache:
         try:
             value = build()
             size = 0 if self.size is None else self.size(key, value)
+            if isinstance(size, bool) or not isinstance(size, Integral) or size < 0:
+                raise ValidationError("Cache byte accounting must be a nonnegative integer.")
         except BaseException as exc:
             with self.lock:
                 self.pending.pop(flight, None)

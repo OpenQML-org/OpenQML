@@ -1,6 +1,6 @@
 """Shared numeric provider contracts, independent of optional SDKs."""
 
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from itertools import islice
 
 import numpy as np
@@ -14,7 +14,7 @@ from ..ir.observables import _pauli_terms
 def validate_classical_bits(circuit, bits):
     if bits is None:
         return None
-    if isinstance(bits, Set):
+    if isinstance(bits, (Set, Mapping, str, bytes, bytearray)):
         raise ValidationError("classical_bits must have a defined order.")
     try:
         bits = tuple(bits)
@@ -57,6 +57,8 @@ def invoke(device, method, *args, **kwargs):
 def validate_state(value, circuit):
     try:
         raw = np.asarray(value)
+        if raw.dtype.kind == "b":
+            raise TypeError("Boolean state amplitudes are invalid.")
         state = raw.astype(np.complex128, copy=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise BackendError("Backend returned nonnumeric state data.") from exc
@@ -111,11 +113,16 @@ def validate_shots(shots):
 
 def validate_density(value, circuit):
     try:
-        rho = np.asarray(value, dtype=complex)
+        raw = np.asarray(value)
+        if raw.dtype.kind == "b":
+            raise TypeError("Boolean density amplitudes are invalid.")
+        rho = raw.astype(np.complex128, copy=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise BackendError("Backend returned invalid density data.") from exc
     size = 2**circuit.num_qubits
     tolerance = get_compute_kernel().policy.validation_atol
+    if raw.dtype in (np.dtype("complex64"), np.dtype("float32")):
+        tolerance = max(tolerance, 64 * np.finfo(np.float32).eps)
     if (
         rho.shape != (size, size)
         or not np.isfinite(rho).all()

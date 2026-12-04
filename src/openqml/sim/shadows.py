@@ -76,8 +76,10 @@ def _dual(rho):
     basis, frame = _pauli_basis(width), _frame(width)
     coordinates = get_compute_kernel().einsum("pij,ji->p", basis, rho).real
     probability = get_compute_kernel().matmul(frame, coordinates)
-    if np.min(probability) <= 0:
-        raise ValidationError("Dual-frame reference state must have positive POVM probabilities.")
+    floor = 32 * np.finfo(float).eps * np.max(probability)
+    if floor <= 0 or np.min(probability) < -floor:
+        raise ValidationError("Dual-frame reference state has invalid POVM probabilities.")
+    probability = np.maximum(probability, floor)
     weight = 1 / np.sqrt(probability[:, None])
     q, r = np.linalg.qr(weight * frame, mode="reduced")
     dual = np.linalg.solve(r, (weight * q).T).T

@@ -102,8 +102,8 @@ class AdaptiveAmplitudeEstimationPlan:
     def _threshold(self):
         return math.log(len(self.powers) / (1 - self.confidence))
 
-    def _intervals(self, successes, shots, initial=None):
-        feasible = [(0.0, math.pi / 2)] if initial is None else initial
+    def _intervals(self, successes, shots):
+        feasible = [(0.0, math.pi / 2)]
         for s, n, m, v in zip(successes, shots, self.powers, self.visibility, strict=True):
             if n:
                 feasible = _intersect(
@@ -118,15 +118,24 @@ class AdaptiveAmplitudeEstimationPlan:
     def _result(self, successes, shots, feasible, rounds, total_cost):
         intervals = tuple((math.sin(a) ** 2, math.sin(b) ** 2) for a, b in feasible)
         lower, upper = intervals[0][0], intervals[-1][1]
-        probability, error = (lower + upper) / 2, (upper - lower) / 2
-        theta = math.asin(math.sqrt(probability))
         observed = [i for i, n in enumerate(shots) if n]
-        log_likelihood = 0.0
-        for i in observed:
-            v, m, n, s = self.visibility[i], self.powers[i], shots[i], successes[i]
-            p = (1 - v) / 2 + v * math.sin((2 * m + 1) * theta) ** 2
-            p = min(1 - np.finfo(float).eps, max(np.finfo(float).tiny, p))
-            log_likelihood += s * math.log(p) + (n - s) * math.log1p(-p)
+
+        def likelihood(probability):
+            theta = math.asin(math.sqrt(probability))
+            total = 0.0
+            for i in observed:
+                v, m, n, s = self.visibility[i], self.powers[i], shots[i], successes[i]
+                p = (1 - v) / 2 + v * math.sin((2 * m + 1) * theta) ** 2
+                p = min(1 - np.finfo(float).eps, max(np.finfo(float).tiny, p))
+                total += s * math.log(p) + (n - s) * math.log1p(-p)
+            return total
+
+        if len(intervals) == 1:
+            probability = (lower + upper) / 2
+        else:
+            candidates = (p for a, b in intervals for p in (a, (a + b) / 2, b))
+            probability = max(candidates, key=likelihood)
+        error = max(probability - lower, upper - probability)
         return AdaptiveAmplitudeEstimate(
             probability,
             intervals,
@@ -134,7 +143,7 @@ class AdaptiveAmplitudeEstimationPlan:
             tuple(self.powers[i] for i in observed),
             tuple(successes[i] for i in observed),
             tuple(shots[i] for i in observed),
-            log_likelihood,
+            likelihood(probability),
             self.tolerance,
             error,
             error <= self.tolerance,
@@ -199,7 +208,7 @@ class AdaptiveAmplitudeEstimationPlan:
             raise ResourceError(
                 "Adaptive estimation needs informative calibrated depth-zero measurements."
             )
-        seed = None if seed is None else integer(seed, "seed")
+        stream = None if seed is None else np.random.SeedSequence(integer(seed, "seed"))
         options.setdefault("max_memory_mb", min(self.max_memory_mb, oracle.max_memory_mb))
         successes, shots, available = [0] * len(self.powers), [0] * len(self.powers), []
         for m in self.powers:
@@ -234,7 +243,7 @@ class AdaptiveAmplitudeEstimationPlan:
                 [circuits[i]],
                 backend=backend,
                 shots=count,
-                seed=None if seed is None else seed + rounds,
+                seed=None if stream is None else int(stream.spawn(1)[0].generate_state(1)[0]),
                 **options,
             )[0]
             record = result.counts
@@ -251,5 +260,5 @@ class AdaptiveAmplitudeEstimationPlan:
             queries += count * (2 * m + 1)
             total_cost += count * self.costs[i] + self.batch_cost
             rounds += 1
-            feasible = self._intervals(successes, shots, feasible)
+            feasible = self._intervals(successes, shots)
         return self._result(successes, shots, feasible, rounds, total_cost)

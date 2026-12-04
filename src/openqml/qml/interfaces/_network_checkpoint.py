@@ -103,6 +103,11 @@ def load_network(trainer, path, *, max_bytes=256 * 2**20):
                 depth = trainer.model.architecture.active(metadata["active_depth"])
                 updates = integer(metadata["updates"], "updates", 0)
                 attempts = integer(metadata["attempts"], "attempts", updates)
+                if depth not in (
+                    schedule.depth_at(updates),
+                    schedule.depth_at(max(0, updates - 1)),
+                ):
+                    raise ValidationError("Checkpoint depth disagrees with its training schedule.")
                 leaves = []
                 for i, (record, template) in enumerate(zip(expected, templates, strict=True)):
                     value = data[f"leaf_{i}"]

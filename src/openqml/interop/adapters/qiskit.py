@@ -605,6 +605,8 @@ def _pauli_operator(observable, width):
 
 def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
     circuit = bound_for_export(circuit, bindings)
+    if _symbols is None:
+        circuit._check_control_depth()
     for path, op in circuit.walk_operations():
         if op.name == "index_error":
             from ...ir.compiler import _operation_location

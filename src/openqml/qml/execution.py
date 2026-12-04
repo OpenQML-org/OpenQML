@@ -120,7 +120,9 @@ def schedule_network(
                 metadata, architecture.operator_specs[index].config
             )
             batches = architecture.execution_batches(
-                metadata, microbatch_samples or metadata["samples"], index
+                metadata,
+                metadata["samples"] if microbatch_samples is None else microbatch_samples,
+                index,
             )
         elif architecture.operator_specs[index].kind != "pointwise":
             # Constructor bootstrap is only a routing hint. Trainers provide

@@ -82,6 +82,8 @@ def launch_gate(state, matrix, qubits, width):
         sum(mask for j, mask in enumerate(reversed(masks)) if (local >> j) & 1)
         for local in range(dimension)
     )
+    batch = torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
+    state = state.expand(batch + (state.shape[-1],))
     output = torch.empty_like(state, memory_format=torch.contiguous_format)
     if state.numel() == 0:
         return output
@@ -422,6 +424,9 @@ def launch_pauli_group(state, words, weight=None):
         raw_output = output
     else:
         weight = weight.resolve_neg()
+        batch = torch.broadcast_shapes(batch, weight.shape[:-1])
+        state = state.expand(batch + (state.shape[-1],))
+        weight = weight.expand(batch + (len(words),))
         get_compute_kernel()._workspace((state, weight), state.shape)
         output = torch.empty_like(state, memory_format=torch.contiguous_format)
         raw_output = torch.view_as_real(output)

@@ -335,18 +335,24 @@ def _execution_phases(profile, request, exact, shots):
     work = request.workload
     rows = max(len(request.circuits), work.batch_size or 0)
     groups = 1
-    if not exact:
-        groups = profile.measurement_groups or max(
-            1,
-            len(
-                {
-                    sites
-                    for obs in request.observables
-                    for term in _pauli_terms(obs)
-                    if term.coefficient and (sites := _pauli_sites(term))
-                }
-            ),
-        )
+    if not exact and request.task == "expectations":
+        groups = profile.measurement_groups
+        if groups is None:
+            words = {
+                sites
+                for obs in request.observables
+                for term in _pauli_terms(obs)
+                if term.coefficient and (sites := _pauli_sites(term))
+            }
+            bases = []
+            for sites in sorted(words, key=lambda word: (-len(word), word)):
+                for basis in bases:
+                    if all(basis.get(wire, axis) == axis for wire, axis in sites):
+                        basis.update(sites)
+                        break
+                else:
+                    bases.append(dict(sites))
+            groups = max(1, len(bases))
 
     def provider_phase(count):
         physical = math.ceil(count * groups * shots * profile.mitigation_overhead)

@@ -8,7 +8,6 @@ import numpy as np
 from ..compute.kernel import compute_operation, memory_budget
 from ..errors import ConvergenceError, ValidationError
 from ..ir.core import integer
-from ..ir.parameters import real
 from ._array import Ops, admission, machine_epsilon, rows
 
 
@@ -156,7 +155,8 @@ class SelfFinancingPlan:
             (ops.sum(w) <= 1 + 8 * n * eps)[..., None],
             "Target weights exceed available post-cost capital.",
         )
-        w = w / ops.maximum(ops.sum(w, keepdims=True), 1)
+        total = ops.sum(w, keepdims=True)
+        w = w / xp.where(total > 1, total, 1)
         cash_return = ops.broadcast(ops.real(cash_returns, finite=False), prefix + (t,))
         cash_return = xp.where(valid, cash_return, 0)
         cash_return = ops.check(
@@ -164,11 +164,14 @@ class SelfFinancingPlan:
             xp.isfinite(cash_return) & (cash_return >= -1),
             "Cash returns must be finite and at least -1.",
         )
-        fees, impact = (ops.broadcast(ops.real(v), (n,)) for v in (self.fees, self.impact))
+        fees, impact = (ops.real(v) for v in (self.fees, self.impact))
+        if any(value.ndim and value.shape[-1] not in (1, n) for value in (fees, impact)):
+            raise ValidationError("Trading fees and market impact must match the asset width.")
         if state is None:
-            equity = real(initial_equity)
-            if equity <= 0:
-                raise ValidationError("initial_equity must be positive.")
+            equity = ops.real(initial_equity)
+            if equity.ndim:
+                raise ValidationError("initial_equity must be a positive scalar.")
+            equity = ops.check(equity, equity > 0, "initial_equity must be positive.")
             initial = ops.broadcast(
                 ops.real(0 if initial_weights is None else initial_weights), prefix + (n,)
             )
@@ -177,8 +180,10 @@ class SelfFinancingPlan:
                 (initial >= 0) & (ops.sum(initial) <= 1 + 8 * n * eps)[..., None],
                 "Initial weights must be long-only and cash-financed.",
             )
-            initial = initial / ops.maximum(ops.sum(initial, keepdims=True), 1)
-            positions, cash = initial * equity, ops.maximum(1 - ops.sum(initial), 0) * equity
+            total = ops.sum(initial, keepdims=True)
+            initial = initial / xp.where(total > 1, total, 1)
+            residual = 1 - ops.sum(initial)
+            positions, cash = initial * equity, xp.where(residual >= 0, residual, 0) * equity
             pending = ops.broadcast(initial[..., None, :], prefix + (self.execution_lag, n))
             ready = xp.zeros_like(pending[..., 0]) > 0
             state = TradingState(positions, cash, pending, ready)
@@ -201,7 +206,8 @@ class SelfFinancingPlan:
                 (pending >= 0) & (ops.sum(pending) <= 1 + 8 * n * eps)[..., None],
                 "Pending targets exceed financing constraints.",
             )
-            pending = pending / ops.maximum(ops.sum(pending, keepdims=True), 1)
+            total = ops.sum(pending, keepdims=True)
+            pending = pending / xp.where(total > 1, total, 1)
             state = TradingState(positions, cash, pending, ready)
 
         def step(carry, row):
@@ -220,7 +226,8 @@ class SelfFinancingPlan:
                 fees * xp.abs(traded_fraction) + impact * traded_fraction * traded_fraction
             )
             invested = notional[..., None] * target
-            remaining_cash = notional * xp.maximum(1 - ops.sum(target), ops.array(0))
+            fraction = 1 - ops.sum(target)
+            remaining_cash = notional * xp.where(fraction >= 0, fraction, 0)
             invested = xp.where(ready[..., 0, None], invested, positions)
             remaining_cash = xp.where(ready[..., 0], remaining_cash, cash)
             cost = xp.where(ready[..., 0], cost, 0)

@@ -1,5 +1,6 @@
 """Native compiled graphs with checked host-call boundaries."""
 
+from dataclasses import fields, is_dataclass
 from functools import wraps
 
 import numpy as np
@@ -8,6 +9,7 @@ from ..compute.kernel import (
     _CHECKED_JAX_CONTEXT,
     _checked_jax_context,
     _jax_tracing,
+    _torch_stream_capturing,
     _torch_transforming,
     compute_context,
     get_compute_kernel,
@@ -26,17 +28,15 @@ def _raise(message):
     raise NumericalError(message)
 
 
-def _leaves(value):
-    if isinstance(value, dict):
-        for item in value.values():
-            yield from _leaves(item)
-    elif isinstance(value, (tuple, list)):
-        for item in value:
-            yield from _leaves(item)
-    elif hasattr(value, "dtype"):
-        yield value
-    elif isinstance(value, (float, complex)):
-        yield np.asarray(value)
+def _leaves(value, tree_leaves):
+    for leaf in tree_leaves(value):
+        if is_dataclass(leaf) and not isinstance(leaf, type):
+            for field in fields(leaf):
+                yield from _leaves(getattr(leaf, field.name), tree_leaves)
+        elif hasattr(leaf, "dtype"):
+            yield leaf
+        elif isinstance(leaf, (float, complex)):
+            yield np.asarray(leaf)
 
 
 def _check_compiler_error(error):
@@ -87,9 +87,21 @@ def compile_compute(
         import jax
         from jax.experimental import checkify
 
+        def report(error):
+            message = error.get()
+            if message is not None:
+                _raise(message)
+
         def checked(*args, **kwargs):
             with _checked_jax_context():
-                return function(*args, **kwargs)
+                result = function(*args, **kwargs)
+                if check_outputs:
+                    for value in _leaves(result, jax.tree_util.tree_leaves):
+                        checkify.debug_check(
+                            jax.numpy.all(jax.numpy.isfinite(value)),
+                            "OpenQML computation returned non-finite values.",
+                        )
+                return result
 
         graph = jax.jit(checkify.checkify(checked, errors=checkify.user_checks), **options)
 
@@ -98,26 +110,16 @@ def compile_compute(
             with compute_context(kernel=kernel):
                 error, result = graph(*args, **kwargs)
                 if _jax_tracing():
-                    # Nested jit/vmap cannot materialize a Python error string.
                     if _CHECKED_JAX_CONTEXT.get():
                         checkify.check_error(error)
-                    if check_outputs:
-                        for value in _leaves(result):
-                            checkify.debug_check(
-                                jax.numpy.all(jax.numpy.isfinite(value)),
-                                "OpenQML computation returned non-finite values.",
-                            )
-                    return result
-                message = error.get()
-                if message is not None:
-                    _raise(message)
-                if check_outputs:
-                    flags = [jax.numpy.all(jax.numpy.isfinite(v)) for v in _leaves(result)]
-                    if flags and not bool(jax.numpy.all(jax.numpy.stack(flags))):
-                        raise NumericalError("Compiled computation returned non-finite values.")
+                    else:
+                        jax.debug.callback(report, error)
+                else:
+                    report(error)
                 return result
     elif backend == "torch":
         import torch
+        from torch.utils._pytree import tree_leaves
 
         from ..compute._torch import guarded_kernel_identity, validation_backend
 
@@ -135,6 +137,10 @@ def compile_compute(
 
         @wraps(function)
         def call(*args, **kwargs):
+            if _torch_transforming(torch):
+                raise ValidationError(
+                    "Apply torch.func transforms inside the function passed to compile_compute."
+                )
             with compute_context(kernel=kernel):
                 try:
                     result = graph(*args, **kwargs)
@@ -145,13 +151,16 @@ def compile_compute(
                     raise
                 if check_outputs:
                     flags = {}
-                    for value in _leaves(result):
+                    for value in _leaves(result, tree_leaves):
                         if isinstance(value, torch.Tensor):
                             valid = torch.isfinite(value).all()
                             flags[value.device] = valid & flags.get(value.device, True)
                         elif not np.isfinite(value).all():
                             raise NumericalError("Compiled computation returned non-finite values.")
-                    if not _torch_transforming(torch) and not all(bool(v) for v in flags.values()):
+                    if any(
+                        not _torch_stream_capturing(torch, device) and not bool(valid)
+                        for device, valid in flags.items()
+                    ):
                         raise NumericalError("Compiled computation returned non-finite values.")
                 return result
     else:

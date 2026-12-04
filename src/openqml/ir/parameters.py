@@ -200,7 +200,14 @@ def _apply(op, args):
         elif op == "div":
             result = args[0] / args[1]
         elif op == "pow":
-            result = args[0] ** args[1]
+            base, exponent = args
+            if (
+                isinstance(base, (np.ndarray, np.integer))
+                and base.dtype.kind in "iu"
+                and (isinstance(exponent, (np.ndarray, np.integer, int)) and np.any(exponent < 0))
+            ):
+                base = base.astype(float)
+            result = base**exponent
         else:
             result = getattr(_namespace(args[0]), op)(args[0])
     except (TypeError, ZeroDivisionError, OverflowError, ValueError) as exc:
@@ -308,6 +315,8 @@ def _differentiate(value, name):
                 result = (da * b - a * db) / b**2
             elif _constant(db) and db.constant == 0:
                 result = b * a ** (b - 1) * da
+            elif _constant(a) and a.constant == 0:
+                result = current * 0
             elif _constant(da) and da.constant == 0:
                 result = current * db * a.log()
             else:
@@ -504,7 +513,7 @@ class Expression:
 
     def __sub__(self, other):
         other = expression(other)
-        return expression(0) if self == other else self + -other
+        return expression(0) if self.is_affine and self == other else self + -other
 
     def __rsub__(self, other):
         return expression(other) - self
@@ -528,7 +537,9 @@ class Expression:
             value = real(other.evaluate({}))
             if value == 0:
                 raise ValidationError("Division by zero.")
-            return self * (1 / value)
+            reciprocal = 1 / value
+            if isfinite(reciprocal):
+                return self * reciprocal
         return node("div", self, other)
 
     def __rtruediv__(self, other):
@@ -574,14 +585,14 @@ def node(op, *args):
         if args[1] == expression(0):
             return args[0]
     if op == "mul":
-        if expression(0) in args:
+        if expression(0) in args and all(arg.is_affine for arg in args):
             return expression(0)
         if args[0] == expression(1):
             return args[1]
         if args[1] == expression(1):
             return args[0]
     if op == "pow":
-        if args[1] == expression(0):
+        if args[1] == expression(0) and args[0].is_affine:
             return expression(1)
         if args[1] == expression(1):
             return args[0]

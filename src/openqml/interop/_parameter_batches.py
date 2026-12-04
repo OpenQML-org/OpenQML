@@ -60,6 +60,7 @@ def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
                     op.matrix,
                     op.kraus,
                     op.condition,
+                    tuple(child.global_phase for child in op.blocks) if preserve_phase else (),
                     len(op.params) if op.name in UNITARY_GATES else op.params,
                 )
                 for path, op in circuit.walk_operations()
@@ -99,7 +100,13 @@ def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
                         params=tuple(expression(Parameter(next(occurrences))) for _ in op.params),
                     )
                 if op.blocks:
-                    op = replace(op, blocks=tuple(prepare(child) for child in op.blocks))
+                    op = replace(
+                        op,
+                        blocks=tuple(
+                            prepare(child, child.global_phase if preserve_phase else None)
+                            for child in op.blocks
+                        ),
+                    )
                 operations.append(op)
             return replace(
                 block,

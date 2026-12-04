@@ -15,6 +15,111 @@ from tests._comparison import arrays_close
 pytestmark = pytest.mark.usefixtures("release_compilations")
 
 
+def test_trainer_rejects_nonfinite_optimizer_state_without_installing_it():
+    import copy
+
+    torch = pytest.importorskip("torch")
+    from openqml.qml.interfaces.torch import HybridTrainer
+
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    trainer = HybridTrainer(model, optimizer)
+
+    def objective(module, batch):
+        return module(batch).square().mean()
+
+    trainer.step(torch.ones((2, 2)), objective)
+    state = copy.deepcopy(trainer.state_dict())
+    next(iter(state["optimizer"]["state"].values()))["exp_avg"].fill_(float("inf"))
+    with pytest.raises(oq.ValidationError, match="must be finite"):
+        trainer.load_state_dict(state)
+    result = trainer.step(torch.ones((1, 2)), objective)
+    if result["skipped"] or any(not torch.isfinite(p).all() for p in model.parameters()):
+        pytest.fail("Checkpoint rejection did not restore the training state.")
+
+
+@pytest.mark.parametrize("static_batch", [2, 3])
+def test_factor_solve_keeps_mapped_axis_outside_existing_batch(static_batch):
+    torch = pytest.importorskip("torch")
+    from openqml.finance._array import Ops
+    from openqml.finance._linear import linear_solve
+
+    generator = torch.Generator().manual_seed(17)
+    dtype = torch.float64
+    diagonal = torch.rand(static_batch, 5, generator=generator, dtype=dtype) + 1
+    factors = torch.randn(static_batch, 2, 5, generator=generator, dtype=dtype)
+    mass = torch.ones(static_batch, 2, dtype=dtype)
+    rhs = torch.randn(2, 5, 1, generator=generator, dtype=dtype)
+
+    def solve(value):
+        return linear_solve(diagonal, factors, mass, value, 64, 1e-10, Ops(diagonal))
+
+    if not arrays_close(
+        torch.vmap(solve)(rhs), torch.stack([solve(row) for row in rhs]), atol=1e-12
+    ):
+        pytest.fail("The mapped axis was broadcast against an existing batch axis.")
+
+
+def test_python_sdk_control_keeps_compile_time_assignments_visible():
+    program = """\
+from qiskit import QuantumCircuit
+qc = QuantumCircuit(2, 1)
+i = 0
+with qc.if_test((0, 0)):
+    for i in range(2):
+        qc.h(i)
+qc.x(i)
+"""
+    circuit = oq.convert(program, source="python", target="ir").circuit
+    if circuit.operations[-1].qubits != (1,):
+        pytest.fail("The final gate must use the loop variable's final value.")
+
+
+def test_single_precision_cuda_control_packing_reduces_angles_before_casting():
+    torch = pytest.importorskip("torch")
+    from openqml.sim._cuda import CUDABackend
+
+    circuit = oq.Circuit(2).rx(1e8 + np.pi / 2, 0).cx(0, 1).with_global_phase(-1e8)
+    backend = CUDABackend(precision="float32")
+    like, options = torch.empty((), dtype=torch.float32), oq.ExecutionOptions()
+    state = backend._state(circuit, None, None, like, options)
+    if not arrays_close(state.numpy(), oq.statevector(circuit, backend="numpy"), atol=2e-7):
+        pytest.fail("Large angles lost their phase before single-precision simulation.")
+    with pytest.raises(oq.ValidationError, match="working precision"):
+        backend._state(oq.Circuit(1).rx(1e39, 0), None, None, like, options)
+
+
+def test_aer_exact_readouts_include_asymmetric_assignment_errors():
+    noise = pytest.importorskip("qiskit_aer.noise")
+    from openqml.interop.aer import AerBackend
+
+    model = noise.NoiseModel()
+    model.add_all_qubit_readout_error(noise.ReadoutError([[0.75, 0.25], [0.4, 0.6]]))
+    backend = AerBackend(method="density_matrix", noise_model=model)
+    circuits = [oq.Circuit(1), oq.Circuit(1).x(0)]
+    values = oq.expectations_batch(circuits, (oq.PauliString("Z"),), backend=backend)
+    if not arrays_close(values, [[0.5], [-0.2]], atol=1e-12):
+        pytest.fail("The readout did not use the calibrated assignment probabilities.")
+
+
+def test_pruned_angles_keep_their_domain_when_callers_bind_them():
+    from openqml.sim.components import ComponentPlan
+    from openqml.sim.execution import ExpectationPlan
+    from openqml.sim.pauli import PauliPlan
+    from openqml.sim.pauli_transfer import PauliTransferPlan
+
+    value = oq.Parameter("value")
+    circuit = oq.Circuit(2).ry(0.5, 0).rx(1 / value, 1).with_global_phase(1 / value)
+    observables = (oq.PauliString("ZI"),)
+    planners = PauliPlan, PauliTransferPlan, ComponentPlan, ExpectationPlan, TensorNetworkPlan
+    for planner in planners:
+        plan = planner(circuit, observables)
+        if not arrays_close(plan.evaluate({"value": 1.0}), [np.cos(0.5)], atol=1e-12):
+            pytest.fail("The domain check changed the expectation of a valid circuit.")
+        with np.errstate(divide="ignore"), pytest.raises(oq.ValidationError):
+            plan.evaluate({"value": 0.0})
+
+
 @pytest.mark.parametrize("operation", ["mul", "div", "pow"])
 @pytest.mark.parametrize("scope", ["gate", "phase", "feedback"])
 def test_qasm_affine_leaves_preserve_grouping_in_nonlinear_expressions(operation, scope):

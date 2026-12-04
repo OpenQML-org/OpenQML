@@ -101,6 +101,9 @@ def cost_aware_projection(values, *, previous=None, caps=1, penalty=0, budget=1,
     valid = ops.xp.isfinite(ops.sum(result)) & (
         ops.xp.abs(ops.sum(result) - target) <= 64 * eps * ops.xp.abs(target)
     )
+    offset = values - center
+    no_trade = (ops.sum(center) == target) & (ops.max(offset - penalty) < ops.min(offset + penalty))
+    result = ops.xp.where(no_trade[..., None], center, result)
     return ops.check(
         result,
         valid[..., None],

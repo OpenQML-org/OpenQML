@@ -4,7 +4,7 @@ import math
 from typing import NamedTuple
 
 from ..compute._norms import global_norm, stop
-from ..compute.kernel import _torch_compiling
+from ..compute.kernel import _torch_capturing
 from ..errors import ConvergenceError, ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
@@ -146,10 +146,10 @@ def _solve_metric(
         )
         products = (state[5] + 1).astype(ops.xp.int32)
     else:
-        compiling = ops.backend == "torch" and _torch_compiling()
+        transforming = ops.backend == "torch" and _torch_capturing(first)
         products = 1
         for i in range(max_iterations):
-            if not compiling and not bool(state[4]):
+            if not transforming and not bool(state[4]):
                 break
             state = iteration(i, state)
             products += 1

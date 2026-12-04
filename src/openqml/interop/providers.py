@@ -6,7 +6,14 @@ from threading import RLock
 import numpy as np
 
 from ..compute.kernel import compute_operation, get_compute_kernel
-from ..errors import BackendError, ResourceError, ValidationError, _as_tuple, _require_instance
+from ..errors import (
+    BackendError,
+    ConversionError,
+    ResourceError,
+    ValidationError,
+    _as_tuple,
+    _require_instance,
+)
 from ..ir.core import Circuit, _require_circuit, integer
 from ..ir.observables import _pauli_terms
 from ..ir.parameters import real
@@ -89,7 +96,7 @@ def _estimator_result(results, metadata):
             precision = metadata.get("precision")
             if precision is None:
                 precision = (getattr(pub, "metadata", None) or {}).get("target_precision", 0)
-            precision = real(precision)
+            precision = 0 if precision is None else real(precision)
             if precision < 0:
                 raise BackendError("Estimator returned a negative target precision.")
             slack = 8 * precision
@@ -297,7 +304,10 @@ class QiskitEstimatorBackend:
         from ..runtime._validation import validate_shots
 
         shots = validate_shots(shots)
-        configured = replace(self, precision=shots**-0.5)
+        precision = shots**-0.5
+        if self.precision is not None and self.precision <= precision:
+            return self
+        configured = replace(self, precision=precision)
         object.__setattr__(configured, "_cache", self._cache)
         object.__setattr__(configured, "_readouts", self._readouts)
         object.__setattr__(configured, "_transpiler_lock", self._transpiler_lock)
@@ -338,9 +348,26 @@ class QiskitEstimatorBackend:
                 job, _estimator_result, backend=self.name, metadata=metadata, policy=self.recovery
             )
 
-        from .adapters.qiskit import _pauli_operator, to_qiskit
-
         submitted = tuple(observables[i] for i in active)
+        try:
+            pubs, layouts = self._prepare_pubs(circuits, submitted, options)
+        except (ValidationError, ResourceError, ConversionError):
+            raise
+        except Exception as exc:
+            raise BackendJobError(
+                f"Estimator circuit preparation failed: {exc}", stage="preparation", submitted=False
+            ) from exc
+        metadata["layouts"] = layouts
+        return _submit_job(
+            lambda: self.estimator.run(pubs, precision=self.precision),
+            _estimator_result,
+            metadata,
+            self.name,
+            self.recovery,
+        )
+
+    def _prepare_pubs(self, circuits, submitted, options):
+        from .adapters.qiskit import _pauli_operator, to_qiskit
 
         pubs, layouts = [], []
         for rows, prototype, bindings in parameter_batches(circuits, options.max_memory_mb):
@@ -378,14 +405,7 @@ class QiskitEstimatorBackend:
             # Observable (M,1) and parameter (B,) shapes broadcast to (M,B).
             pubs.append((native, [[operator] for operator in mapped], values))
             layouts.append(rows)
-        metadata["layouts"] = layouts
-        return _submit_job(
-            lambda: self.estimator.run(pubs, precision=self.precision),
-            _estimator_result,
-            metadata,
-            self.name,
-            self.recovery,
-        )
+        return pubs, layouts
 
 
 @dataclass(frozen=True)
@@ -443,7 +463,7 @@ class QiskitSamplerBackend:
                 operations = tuple(op for op in circuit.operations if op.name != "classical_set")
                 if len(operations) != len(circuit.operations):
                     circuit = replace(circuit, operations=operations)
-            if not any(op.name == "measure" for op in circuit.operations):
+            if not circuit.has_measurements:
                 bit = circuit.num_clbits
                 circuit = replace(circuit, num_clbits=bit + 1).measure(0, bit)
             measured.append(circuit)

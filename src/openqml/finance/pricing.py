@@ -82,6 +82,9 @@ class PayoffOraclePlan:
             raise ValidationError("Payoff encoding range must remain finite.")
         if np.all(residual == residual[0]):
             lower, scale = float(residual[0]), 0.0
+        extrema = (float(values.min()), float(values.max()), lower + known, lower + known + scale)
+        if not all(np.isfinite(discount * value) for value in extrema):
+            raise ValidationError("Discounted payoffs exceed finite precision.")
         object.__setattr__(self, "bounds", bounds)
         object.__setattr__(self, "payoffs", values)
         object.__setattr__(self, "discount", discount)
@@ -137,7 +140,10 @@ class PayoffOraclePlan:
         """Use exact finite-scenario summation when probabilities are available."""
         ops = Ops(probabilities)
         p = ops.probabilities(probabilities, len(self.payoffs))
-        return self.discount * ops.sum(p * ops.array(self.payoffs))
+        value = self.discount * ops.sum(p * ops.array(self.payoffs))
+        return ops.check(
+            value, ops.xp.isfinite(value), "Discounted payoffs exceed finite precision."
+        )
 
     def estimate(self, plan=None, *, backend="auto", **options):
         from ..sim.adaptive_amplitude import AdaptiveAmplitudeEstimationPlan

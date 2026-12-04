@@ -17,7 +17,6 @@ from ..compute.kernel import (
     _broadcast_shape,
     _torch_checkpointing,
     _torch_compiling,
-    _torch_stream_capturing,
     _torch_transforming,
     compute_operation,
     get_compute_kernel,
@@ -192,17 +191,16 @@ class _TensorOps(KernelOps):
         return tuple(getattr(value, "shape", ()))
 
     def native_bindings(self, bindings):
-        # NumPy/Torch arithmetic may try to detach native differentiable tensors.
-        if self.backend != "torch" or not any(
-            isinstance(value, (np.ndarray, np.generic)) for value in bindings.values()
-        ):
+        if self.backend == "numpy":
             return bindings
-        return {
-            name: self.array(_checked(value), real_value=True)
-            if isinstance(value, (np.ndarray, np.generic))
-            else value
-            for name, value in bindings.items()
-        }
+        low_precision = (self.xp.float16, self.xp.bfloat16)
+        converted = {}
+        for name, value in bindings.items():
+            if self.backend == "torch" and isinstance(value, (np.ndarray, np.generic)):
+                converted[name] = self.array(_checked(value), real_value=True)
+            elif getattr(value, "dtype", None) in low_precision:
+                converted[name] = self.array(value, real_value=True)
+        return {**bindings, **converted} if converted else bindings
 
 
 def _gate_matrix(name, params, ops, matrix=None):
@@ -749,28 +747,25 @@ def statevector(
             else:
                 route = policy.plan([circuit], task="statevector", options=options)
                 rows = 1
-            if route.device in {"CPU", "GPU"}:
+            from ._cuda import CUDABackend, _cuda_native_context
+
+            actual = route._backend
+            if isinstance(actual, _ObservedBackend):
+                actual = actual.backend
+            if route.device == "CPU" or isinstance(actual, CUDABackend):
                 context = None
                 target = "numpy"
-                engine = None
                 execution = options
-                if route.device == "GPU":
+                if isinstance(actual, CUDABackend):
                     import torch
 
-                    from ._cuda import CUDABackend, _cuda_native_context
-                    from ._cuquantum import CuQuantumBackend
-
-                    target, context = "torch", _cuda_native_context(route._backend)
-                    actual = getattr(route._backend, "backend", route._backend)
-                    if isinstance(actual, CUDABackend):
-                        execution = actual._options(options)
-                    if isinstance(actual, CuQuantumBackend):
-                        engine = actual
+                    target, context = "torch", _cuda_native_context(actual)
+                    execution = actual._options(options)
 
                 def native_execute():
                     with torch.no_grad() if target == "torch" else nullcontext():
-                        if engine is not None:
-                            return engine._state(
+                        if isinstance(actual, CUDABackend):
+                            return actual._state(
                                 circuit,
                                 bindings,
                                 batch_shape,
@@ -908,7 +903,7 @@ def _torch_pauli_plan(paulis, device, dtype):
     import torch
     from torch.utils import _python_dispatch
 
-    if _torch_stream_capturing(torch, device):
+    if device.type == "cuda" or _torch_compiling():
         return _native_pauli_plan(paulis, torch, dtype, device)
     # Function transforms can wrap even constant factories. Never let those
     # wrappers escape into a global device cache (including cold-cache Hessians).

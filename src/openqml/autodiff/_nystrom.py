@@ -3,6 +3,7 @@
 import math
 
 from ..compute._norms import stop
+from ..compute.kernel import _torch_capturing
 from ..errors import ValidationError
 
 
@@ -52,6 +53,12 @@ def preconditioner(matvec, gradient, ops, rank, damping, max_memory_mb, reserved
     w = ops.matmul(probes.T, y)
     w = (w + w.T) * 0.5
     eye = ops.array(xp.eye(rank, **device), real_value=True)
+    if ops.backend == "torch" and w.device.type == "cuda" and _torch_capturing(w):
+        diagonal = xp.diagonal(w)
+        floor = (diagonal + xp.abs(diagonal) - xp.abs(w).sum(dim=-1)).min()
+    else:
+        floor = xp.linalg.eigvalsh(w)[0]
+    w = w - stop(xp.minimum(floor, xp.zeros_like(floor)), ops.backend) * eye
     # The shift protects null and dependent sketch directions. The outer
     # linear system and its freshly recomputed residual still use the full metric.
     gram = ops.matmul(y.T, y)

@@ -63,6 +63,8 @@ def run_control(
         raise ResourceError("Runtime circuit exceeds max_qubits.")
     budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
     sampled = shots is not None
+    if sampled and shape:
+        raise ValidationError("Runtime sampling accepts one parameter row per circuit.")
     pure = sampled and not any(op.name in CHANNEL_GATES for _, op in circuit.walk_operations())
     power = n if pure else 2 * n
     if max(1, math.prod(shape)) > budget >> (power + 6):

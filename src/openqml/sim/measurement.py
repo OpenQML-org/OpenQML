@@ -450,7 +450,8 @@ class ShotBackend:
             runtime_loops=native.runtime_loops,
             runtime_index_checks=native.runtime_index_checks,
             mid_circuit_measurements=native.mid_circuit_measurements,
-            measurement_expectations=True,
+            measurement_expectations=native.mid_circuit_measurements,
+            device_type=native.device_type,
         )
 
     def expectations_batch(self, circuits, observables, *, options: ExecutionOptions):

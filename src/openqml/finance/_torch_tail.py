@@ -4,27 +4,22 @@ import torch
 
 from ..compute.kernel import _torch_compiling
 from ._array import Ops
-from ._tail_linear import cg, changes, product, project
+from ._tail_linear import changes, hessian_cg, project
 from ._torch_transforms import batch_solve, without_autocast
 
 
 @without_autocast
 def _linear_forward(diagonal, factors, mass, turnover, rhs, horizon, assets, plan, *, capturing):
     ops = Ops(diagonal)
-    return cg(
-        lambda x: product(diagonal, factors, mass, turnover, x, horizon, assets, ops),
-        rhs,
-        plan.cg_iterations,
-        plan.tolerance,
-        ops,
-        capturing=capturing,
+    return hessian_cg(
+        diagonal, factors, mass, turnover, rhs, horizon, assets, plan, ops, capturing=capturing
     )
 
 
 class _Linear(torch.autograd.Function):
     @staticmethod
     def vmap(info, in_dims, *args):
-        return batch_solve(_Linear, info, in_dims, *args)
+        return batch_solve(_Linear, info, in_dims, (1, 2, 1, 0, 1, None, None, None), *args)
 
     @staticmethod
     def forward(diagonal, factors, mass, turnover, rhs, horizon, assets, plan):
@@ -105,7 +100,7 @@ def linear_solve(diagonal, factors, mass, turnover, rhs, horizon, assets, plan):
 class _Root(torch.autograd.Function):
     @staticmethod
     def vmap(info, in_dims, *args):
-        return batch_solve(_Root, info, in_dims, *args)
+        return batch_solve(_Root, info, in_dims, (None, 3, 1, 2, 1, 1, 0, 0, 0), *args)
 
     @staticmethod
     @without_autocast

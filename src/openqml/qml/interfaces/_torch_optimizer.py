@@ -64,11 +64,30 @@ class HybridQNM(torch.optim.AdamW):
             raise ValidationError("Use fisher_options for state_damping, max_branches or max_work.")
         if set(options) & {"plan", "block_shapes", "learning_rate"}:
             raise ValidationError("Use block_shapes and quantum_lr for group layout and rates.")
+        wrapped = isinstance(model, torch.nn.parallel.DistributedDataParallel)
+        owner = model.module if wrapped else model
         layers = [
             (name, layer)
-            for name, layer in model.named_modules()
+            for name, layer in owner.named_modules()
             if isinstance(layer, QuantumLayer)
         ]
+        if wrapped and isinstance(block_shapes, Mapping):
+            names = {name for name, _ in layers}
+            canonical = {}
+            for name, shape in block_shapes.items():
+                if not isinstance(name, str):
+                    raise ValidationError("Spectral block mappings require module names.")
+                key = (
+                    name
+                    if name in names
+                    else ""
+                    if name == "module"
+                    else name.removeprefix("module.")
+                )
+                if key in canonical:
+                    raise ValidationError("Spectral block mapping names the same module twice.")
+                canonical[key] = shape
+            block_shapes = canonical
         if not layers:
             raise ValidationError("HybridQNM needs at least one owned native QuantumLayer.")
         if block_shapes is not None and not isinstance(block_shapes, Mapping) and len(layers) != 1:
@@ -303,11 +322,14 @@ class HybridQNM(torch.optim.AdamW):
         return state
 
     def validate_state_dict(self, state_dict):
-        expected = {
-            "schema": "openqml.hybrid_qnm.v1",
-            "groups": [(n, g._signature) for n, _, _, _, g in self._quantum],
-        }
-        if not isinstance(state_dict, Mapping) or state_dict.get("openqml_geometry") != expected:
+        groups = [(n, g._signature) for n, _, _, _, g in self._quantum]
+        legacy = [(f"module.{n}" if n else "module", signature) for n, signature in groups]
+        saved = state_dict.get("openqml_geometry") if isinstance(state_dict, Mapping) else None
+        if (
+            not isinstance(saved, Mapping)
+            or saved.get("schema") != "openqml.hybrid_qnm.v1"
+            or saved.get("groups") not in (groups, legacy)
+        ):
             raise ValidationError("HybridQNM checkpoint circuit/configuration identity differs.")
 
     def load_state_dict(self, state_dict):

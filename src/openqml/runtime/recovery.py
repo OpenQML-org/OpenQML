@@ -9,6 +9,7 @@ from inspect import Parameter, signature
 from numbers import Integral
 from sys import modules
 from threading import RLock, Thread
+from weakref import finalize
 
 from ..compute.kernel import compute_context, get_compute_kernel
 from ..errors import BackendError, ValidationError
@@ -145,6 +146,11 @@ class PendingJob:
         self._timeout = None if job is None else self._timeout_mode(job.result)
         self._waiter = None
         self._breaker, self._breaker_ticket, self._breaker_settled = None, None, False
+        self._abandon = None
+
+    def _track_breaker(self, breaker, ticket):
+        self._breaker, self._breaker_ticket = breaker, ticket
+        self._abandon = finalize(self, breaker.abandon_probe, ticket)
 
     @staticmethod
     def _identifier(job):
@@ -191,6 +197,7 @@ class PendingJob:
         if self._breaker is None or self._breaker_settled:
             return
         self._breaker_settled = True
+        self._abandon.detach()
         if error is None:
             self._breaker.success(self._breaker_ticket)
         elif isinstance(error, BackendJobError) or (

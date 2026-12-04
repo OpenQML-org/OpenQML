@@ -63,7 +63,7 @@ class _TemporalSolve(torch.autograd.Function):
 class _ForwardTemporal(_TemporalSolve):
     @staticmethod
     def vmap(info, in_dims, *args):
-        return batch_solve(_ForwardTemporal, info, in_dims, *args)
+        return batch_solve(_ForwardTemporal, info, in_dims, (2, 3, 2, 0, 2, 2, None, None), *args)
 
     @staticmethod
     @without_autocast

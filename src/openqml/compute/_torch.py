@@ -8,7 +8,14 @@ from torch._dynamo.guards import install_guard
 from torch._dynamo.source import GlobalStateSource
 from torch._guards import TracingContext
 
-from .kernel import ComputeKernel, _byte_budget, _ByteBudget, _current_kernel, _positive
+from .kernel import (
+    ComputeKernel,
+    _byte_budget,
+    _ByteBudget,
+    _current_kernel,
+    _positive,
+    _torch_stream_capturing,
+)
 
 _validation_library = torch.library.Library("openqml", "FRAGMENT")
 _validation_library.define("_validation_mask(Tensor(a) mask, str label) -> Tensor(a)")
@@ -80,6 +87,8 @@ def validation_backend(compiler, options, report_invalid):
             result = run(*args)
             if not torch._C._are_functorch_transforms_active():
                 for flags, messages in zip(result[count:], labels, strict=True):
+                    if _torch_stream_capturing(torch, flags.device):
+                        continue
                     for valid, message in zip(flags.tolist(), messages, strict=True):
                         if not valid:
                             report_invalid(message)

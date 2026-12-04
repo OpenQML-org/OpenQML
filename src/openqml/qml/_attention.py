@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from ..compute.kernel import floating_array
+from ..compute.kernel import _torch_compiling, _torch_transforming, floating_array
 from ..errors import ValidationError
 
 
@@ -185,7 +185,8 @@ def _gaussian(ctx, q, k, v, mask):
     xp, c, outputs = ctx.xp, ctx.config, []
     tokens, temperature = q.shape[2], math.sqrt(q.shape[-1])
     key_norm = ctx.sum(k * k, -1, True)
-    if ctx.backend == "torch":
+    fused = ctx.backend == "torch" and (_torch_compiling() or not _torch_transforming(xp))
+    if fused:
         import torch.nn.functional as functional
 
         value_width = v.shape[-1]
@@ -212,7 +213,7 @@ def _gaussian(ctx, q, k, v, mask):
             if ctx.backend == "torch"
             else xp.any(allowed, axis=-1, keepdims=True)
         )
-        if ctx.backend == "torch":
+        if fused:
             # Gaussian softmax equals dot-product softmax after augmenting Q/K.
             # Query norms cancel in row normalization. SDPA selects available
             # fused CUDA kernels; the sentinel makes old all-masked kernels safe.
@@ -231,7 +232,7 @@ def _gaussian(ctx, q, k, v, mask):
                 2 * ctx.einsum("bhid,bhjd->bhij", qc, k) - xp.swapaxes(key_norm, -1, -2)
             ) / temperature
             masked = xp.where(live, xp.where(allowed, scores, -xp.inf), 0)
-            maximum = xp.max(masked, axis=-1, keepdims=True)
+            maximum = xp.amax(masked, axis=-1, keepdims=True)
             weights = xp.exp(xp.where(allowed, masked - maximum, -xp.inf))
             mass = xp.sum(weights, axis=-1, keepdims=True)
             weights = weights / xp.where(live, mass, 1)

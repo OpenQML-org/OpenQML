@@ -271,6 +271,10 @@ class LindbladPlan:
         total = bound.sum(dim=-1) if ops.backend == "torch" else bound.sum(axis=-1)
         two = ops.array(2, real_value=True)
         total = xp.minimum(start + xp.minimum(numerical, two) + total, two)
+        valid = (
+            xp.isfinite(h).all(-1) & xp.isfinite(r).all(-1) & xp.isfinite(dt) & xp.isfinite(active)
+        ).all(-1)
+        total = xp.where(valid, total, math.nan)
         norms = ops.array([abs(p.coefficient) for p in self.observables], real_value=True)
         return LindbladUncertainty(total, total[..., None] * norms)
 
@@ -379,7 +383,7 @@ class LindbladPlan:
         return rho
 
     def _error(self, hamiltonian, rates, duration, mask, ops):
-        total = duration * 0
+        total = ops.xp.zeros_like(duration)
         for kind, index, _, scale in self._components:
             total = total + (
                 2 * ops.xp.abs(hamiltonian[..., index] * scale)
@@ -387,8 +391,8 @@ class LindbladPlan:
                 else 2 * rates[..., index] * scale * scale
             )
         if self._commuting:
-            return total[..., 0] * 0
-        z = duration * total / self.substeps
+            return ops.xp.zeros_like(total[..., 0])
+        z = ops.xp.where(duration > 0, duration * total / self.substeps, 0)
         safe = ops.xp.where(z > 0, z, 1)
         log_error = math.log(self.substeps / 3) + z + 3 * ops.xp.log(safe)
         term = ops.xp.exp(ops.xp.minimum(log_error, ops.array(math.log(2), real_value=True)))
@@ -440,22 +444,30 @@ class LindbladPlan:
         r = ops.check(r, r >= 0, "Lindblad rates must be nonnegative.")
         t = ops.check(t, t >= 0, "Lindblad durations must be nonnegative.")
         active = ops.xp.broadcast_to(active, prefix + (count,))
-        active = (
-            ops.check(active, (active == 0) | (active == 1), "Time masks must contain zero or one.")
-            > 0
+        active = ops.check(
+            active, (active == 0) | (active == 1), "Time masks must contain zero or one."
         )
+        valid = (
+            ops.xp.isfinite(h).all(-1)
+            & ops.xp.isfinite(r).all(-1)
+            & ops.xp.isfinite(t)
+            & ops.xp.isfinite(active)
+        ).all(-1)
+        active = active > 0
         error = self._error(h, r, t, active, ops)
+        error = ops.xp.where(valid, error, math.nan)
+        marker = ops.xp.where(valid, ops.xp.zeros_like(error), math.nan)
         if tolerance is not None:
             tolerance = real(tolerance)
             if tolerance <= 0:
                 raise ValidationError("Lindblad tolerance must be positive.")
-            h = ops.check(
-                h,
-                (error <= tolerance)[..., None, None],
+            marker = ops.check(
+                marker,
+                error <= tolerance,
                 "Lindblad splitting bound exceeds tolerance; increase substeps.",
                 error=ResourceError,
             )
-        rho = self._state(state, prefix, ops) + (h * 0).sum() + (r * 0).sum()
+        rho = self._state(state, prefix, ops) + marker[..., None]
         dimension = 1 << self.num_qubits
 
         def step(current, h, r, dt, active):

@@ -536,11 +536,33 @@ class Circuit(_CircuitGates):
         )
 
     def walk_operations(self, prefix=()):
-        for index, op in enumerate(self.operations):
-            path = prefix + (index,)
+        pending = [(prefix, iter(enumerate(self.operations)))]
+        while pending:
+            parent, operations = pending[-1]
+            entry = next(operations, None)
+            if entry is None:
+                pending.pop()
+                continue
+            index, op = entry
+            path = parent + (index,)
             yield path, op
-            for block_index, block in enumerate(op.blocks):
-                yield from block.walk_operations(path + (block_index,))
+            pending.extend(
+                (path + (i,), iter(enumerate(op.blocks[i].operations)))
+                for i in reversed(range(len(op.blocks)))
+            )
+
+    def _check_control_depth(self):
+        pending, depths = [(self, 0)], {}
+        while pending:
+            circuit, depth = pending.pop()
+            if depth > 128:
+                raise ValidationError("Circuit exceeds the 128-level control-depth limit.")
+            key = id(circuit)
+            if depth > depths.get(key, -1):
+                depths[key] = depth
+                pending.extend(
+                    (block, depth + 1) for op in circuit.operations for block in op.blocks
+                )
 
     def operation_at(self, path):
         op = self.operations[path[0]]
@@ -593,6 +615,7 @@ class Circuit(_CircuitGates):
         """
         if not isinstance(other, Circuit):
             raise ValidationError("compose expects a Circuit.")
+        other._check_control_depth()
         quantum = None if qubits is None else tuple(qubits)
         classical = None if clbits is None else tuple(clbits)
         for label, mapping, width in (
@@ -709,6 +732,7 @@ class Circuit(_CircuitGates):
 
     def _map_parameters(self, transform):
         """Rewrite expressions while sharing every unchanged immutable operation."""
+        self._check_control_depth()
         cache = {}
 
         def rewrite(body):

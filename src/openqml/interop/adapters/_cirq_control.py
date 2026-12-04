@@ -133,32 +133,32 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
             for symbol in symbols
         }
         table.append(all(bool(evaluate(expr, values)) for expr in expressions))
+
     # Count expanded IR work before constructing any decision Circuits. Shared
     # leaf objects do not hide their repeated cost from walkers/serializers.
-    body = body()
-    body_cost = max(1, sum(1 for _ in body.walk_operations()))
-
     def cost(values):
         if all(values):
-            return body_cost, 0
+            return 0, 1, 0
         if not any(values):
-            return 0, 0
+            return 0, 0, 0
         half = len(values) // 2
         left, right = values[:half], values[half:]
         if left == right:
             return cost(left)
-        a, ad = cost(left)
-        b, bd = cost(right)
-        return 1 + a + b, 1 + max(ad, bd)
+        a, al, ad = cost(left)
+        b, bl, bd = cost(right)
+        return 1 + a + b, al + bl, 1 + max(ad, bd)
 
-    work, depth = cost(table)
-    if work > max_operations:
-        raise conversion_error(
-            "EXPANSION_LIMIT", "Classical decision expansion exceeds max_operations.", location
-        )
+    decisions, leaves, depth = cost(table)
     if depth > max_depth:
         raise conversion_error(
             "CONTROL_DEPTH_LIMIT", "Classical decision expansion exceeds max_depth.", location
+        )
+    body = body(max_depth - depth)
+    work = decisions + leaves * max(1, sum(1 for _ in body.walk_operations()))
+    if work > max_operations:
+        raise conversion_error(
+            "EXPANSION_LIMIT", "Classical decision expansion exceeds max_operations.", location
         )
     empty = Circuit(body.num_qubits)
     width = max(bits, default=-1) + 1

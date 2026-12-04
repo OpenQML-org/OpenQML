@@ -542,7 +542,11 @@ def plan_execution(
             chosen = "density" if density else "statevector"
             fits = _fits((2 if density else 1) * circuit.num_qubits + 6, budget)
             working_bytes = _dense_bytes(circuit.num_qubits, density)
-            reason = "Four-buffer dense working model fits the memory budget."
+            reason = (
+                "Four-buffer dense working model fits the memory budget."
+                if fits
+                else "Four-buffer dense working model exceeds the memory budget."
+            )
             if fits and density and not circuit.has_runtime_control:
                 try:
                     records = plan_density(circuit, max_branches=max_branches)
@@ -556,9 +560,7 @@ def plan_execution(
                 ExecutionCandidate(
                     chosen,
                     fits,
-                    reason
-                    if fits
-                    else "Dense storage or classical branches exceed the budget. " + reason,
+                    reason,
                     working_bytes,
                 )
             )

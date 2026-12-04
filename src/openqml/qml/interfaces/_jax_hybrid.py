@@ -143,6 +143,7 @@ class HyperQuantumAdapter:
         _input(inputs, self.features)
         keys = ("down_kernel", "down_bias", "angle_kernel", "angle_bias")
         ops = _TensorOps("jax", encoder["down_kernel"])
+        inputs = inputs.astype(ops.real_dtype)
         product = encoder_metric(ops, inputs, *(encoder[key] for key in keys))
 
         def matvec(tangent):

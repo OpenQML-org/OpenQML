@@ -83,7 +83,7 @@ def _differentiable_gate():
             dx = dm = None
             if ctx.needs_input_grad[0]:
                 adjoint = matrix.mH
-                if torch.is_grad_enabled():
+                if torch.is_grad_enabled() or not supports_device_kernel(gradient, adjoint, torch):
                     dx = _apply_matrix_portable(gradient, adjoint, wires, width, ops)
                 else:
                     dx = launch_gate(gradient, adjoint, wires, width)
@@ -120,7 +120,7 @@ def _differentiable_diagonal():
         def backward(ctx, gradient):
             angles, result = ctx.saved_tensors
             dx, dangle = ctx.needs_input_grad[:2]
-            if not torch.is_grad_enabled():
+            if not torch.is_grad_enabled() and supports_device_kernel(gradient, None, torch):
                 state, values = launch_diagonal(
                     gradient,
                     angles,
@@ -242,7 +242,7 @@ def _differentiable_pauli():
             (state,) = ctx.saved_tensors
             if ctx.single:
                 weight = weight[..., None]
-            if not torch.is_grad_enabled():
+            if not torch.is_grad_enabled() and supports_device_kernel(state, None, torch):
                 return launch_pauli_group(state, ctx.words, weight), None
             gradient = 0
             for i, word in enumerate(ctx.words):

@@ -25,6 +25,8 @@ from .pauli import (
     _ROTATIONS,
     _clifford,
     _clifford_table,
+    _domain_expressions,
+    _domain_marker,
     _masks,
     _prepare_bindings,
     _rotation_sign,
@@ -103,6 +105,7 @@ class PauliTransferPlan:
     _leaves: int = field(init=False, repr=False)
     _metadata_bytes: int = field(init=False, repr=False)
     _source_parameters: frozenset = field(init=False, repr=False)
+    _domain_expressions: tuple = field(init=False, repr=False, default=())
     _torch_prepared: object = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
@@ -223,6 +226,7 @@ class PauliTransferPlan:
             ("_metadata_bytes", metadata),
             ("active_parameters", tuple(sorted(active))),
             ("_source_parameters", frozenset(self.circuit.parameters)),
+            ("_domain_expressions", _domain_expressions(self.circuit)),
             ("peak_terms", peak),
             ("propagation_work", work),
         ):
@@ -300,7 +304,7 @@ class PauliTransferPlan:
         def cat(a, b):
             return xp.cat((a, b), dim=-1) if backend == "torch" else xp.concatenate((a, b), axis=-1)
 
-        zero = xp.broadcast_to(ops.array(0, real_value=True), shape + (1,))
+        zero = _domain_marker(self._domain_expressions, local, ops, shape)[..., None]
         # Preserve zero derivatives for structurally inactive source symbols.
         for value in local.values():
             zero = zero + (xp.broadcast_to(value, shape)[..., None] * 0) ** 2

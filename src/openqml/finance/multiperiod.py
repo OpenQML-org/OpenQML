@@ -157,6 +157,10 @@ class MultiPeriodPlan:
         threshold = xp.minimum(16 * eps * xp.minimum(caps, budget[..., None]), caps * 0.25)
         upper = (approximate > threshold) & (caps - approximate <= threshold)
         free = (approximate > threshold) & (caps - approximate > threshold)
+        count = ops.sum(xp.where(free, 1, 0))
+        score = linear - hessian(diagonal, factors, mass, turnover, approximate, ops)
+        cutoff = ops.sum(xp.where(free, score, 0)) / xp.where(count > 0, count, 1)
+        upper = upper | ((caps == 0) & (count > 0)[..., None] & (score > cutoff[..., None]))
         free = ops.stop(free.to(mean.dtype) if ops.name == "torch" else free.astype(mean.dtype))
         fixed = xp.where(upper, caps, 0)
         count = ops.sum(free)
@@ -201,9 +205,18 @@ class MultiPeriodPlan:
 
     def _identify(self, diagonal, factors, mass, turnover, linear, caps, budget, ops, seed):
         xp = ops.xp
-        bound = ops.max(diagonal, axis=-1) + ops.sum(
-            mass * ops.sum(factors * factors, axis=-1), axis=-1
-        )
+        weighted = factors * xp.sqrt(mass)[..., None]
+        rank, assets = factors.shape[-2:]
+        spectral = ops.sum(weighted * weighted, axis=(-2, -1))
+        if 0 < min(rank, assets) <= 64:
+            left = weighted if rank <= assets else weighted.swapaxes(-1, -2)
+            gram = ops.matmul(left, left.swapaxes(-1, -2))
+            if ops.name == "torch" and gram.device.type == "cuda" and _torch_capturing(gram):
+                bound = ops.max(ops.sum(xp.abs(gram)))
+            else:
+                bound = xp.linalg.eigvalsh(gram)[..., -1]
+            spectral = xp.minimum(spectral, xp.maximum(bound, ops.array(0)))
+        bound = ops.max(diagonal, axis=-1) + spectral
         lipschitz = ops.max(bound, axis=-1) + 4 * turnover
         lower = ops.min(diagonal, axis=(-2, -1))
         beta = (xp.sqrt(lipschitz) - xp.sqrt(lower)) / (xp.sqrt(lipschitz) + xp.sqrt(lower))

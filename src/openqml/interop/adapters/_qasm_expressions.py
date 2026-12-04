@@ -30,6 +30,7 @@ _PRECEDENCE = {
 _COMPARISON = {"==", "!=", "<", ">", "<=", ">="}
 _BITWISE = {"&": "and", "^": "xor", "|": "or"}
 _ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.floordiv}
+_LITERALS = {**_ARITHMETIC, "&": operator.and_, "^": operator.xor, "|": operator.or_}
 
 
 def unsigned_bits(value, width=None):
@@ -146,12 +147,12 @@ class _Parser:
             if literal is not None:
                 self.fail("A shift needs an explicit unsigned width on its left operand.")
             return self.vectors.shift(left, right, left=op == "<<", checked=False), None
-        if op in _ARITHMETIC and literal is not None and other is not None:
+        if op in _LITERALS and literal is not None and other is not None:
             if op == "/" and other == 0:
                 if not self.bdd.reachable:
                     return self.constant(0)
                 self.fail("Integer divisors must be nonzero.", "CLASSICAL_DIVISOR_DOMAIN")
-            value = _ARITHMETIC[op](literal, other)
+            value = _LITERALS[op](literal, other)
             if value < 0:
                 self.fail("Negative results require a signed expression.")
             return self.constant(value)
