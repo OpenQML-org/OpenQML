@@ -56,9 +56,11 @@ def _cg(
     reference = ops.norm(target, axis=(-2, -1))
     time_diagonal = 2 * xp.ones_like(diagonal[..., :-1, :])
     time_diagonal = ops.cat((time_diagonal, xp.ones_like(diagonal[..., -1:, :])), axis=-2)
-    weighted = factors * xp.sqrt(mass)[..., None]
+    weighted = factors * xp.sqrt(xp.abs(mass))[..., None]
     jacobi = (
-        diagonal + ops.sum(weighted * weighted, axis=-2) + turnover[..., None, None] * time_diagonal
+        diagonal
+        + ops.sum(weighted * weighted * xp.sign(mass)[..., None], axis=-2)
+        + turnover[..., None, None] * time_diagonal
     )
     inverse = free / xp.where(xp.isfinite(jacobi) & (jacobi > 0), jacobi, 1)
     inverse_mass = ops.sum(inverse, keepdims=True)
@@ -141,7 +143,18 @@ def _cg(
     residual = ops.norm(
         target - product(diagonal, factors, mass, turnover, free, value, ops), axis=(-2, -1)
     )
-    valid = xp.isfinite(residual) & (residual <= tolerance * reference)
+    limit = tolerance * reference
+    magnitudes = xp.abs(factors)
+    weighted_rows = xp.abs(mass) * ops.sum(magnitudes)
+    row_sums = (
+        xp.abs(diagonal)
+        + ops.sum(magnitudes * weighted_rows[..., None], axis=-2)
+        + 4 * xp.abs(turnover)[..., None, None]
+    )
+    operator_bound = ops.max(row_sums, axis=(-2, -1))
+    roundoff = (16 * eps) * operator_bound * ops.norm(value, axis=(-2, -1))
+    limit = xp.maximum(limit, xp.minimum(roundoff, eps**0.5 * reference))
+    valid = xp.isfinite(residual) & xp.isfinite(limit) & (residual <= limit)
     result = value * scale
     return ops.check(
         result,
