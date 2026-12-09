@@ -17,6 +17,12 @@ def matmat(diagonal, factors, mass, value, ops):
 def _woodbury(diagonal, factors, mass, rhs, ops):
     """Use the orthogonal factor of [B.T; I] for a whitened low-rank update."""
     rank, assets = factors.shape[-2:]
+    diagonal = ops.check(
+        diagonal,
+        ops.xp.isfinite(diagonal) & (diagonal > 0),
+        "Factor solve requires a finite positive diagonal.",
+        error=ConvergenceError,
+    )
     inverse_root = 1 / ops.xp.sqrt(diagonal)
     scaled = (factors * ops.xp.sqrt(ops.xp.abs(mass))[..., :, None]) * inverse_root[..., None, :]
     eye = ops.broadcast(ops.array(np.eye(rank)), scaled.shape[:-2] + (rank, rank))
