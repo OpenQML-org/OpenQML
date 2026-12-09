@@ -100,6 +100,7 @@ class StagewiseOptimizer:
             return {"full_tree": dict.fromkeys(self.groups, state)}
 
     def update(self, gradients, state, parameters=None):
+        import jax
         import jax.numpy as jnp
 
         if parameters is None:
@@ -115,10 +116,12 @@ class StagewiseOptimizer:
             else:
                 if full_tree:
                     selected = frozenset(names)
-                    local_gradients = {
-                        name: gradient if name in selected else jnp.zeros_like(gradient)
-                        for name, gradient in gradients.items()
-                    }
+                    local_gradients = jax.tree_util.tree_map_with_path(
+                        lambda path, g: g
+                        if path and getattr(path[0], "key", None) in selected
+                        else jnp.zeros_like(g),
+                        gradients,
+                    )
                     local_parameters = parameters
                 else:
                     local_gradients = {name: gradients[name] for name in names}
@@ -129,4 +132,8 @@ class StagewiseOptimizer:
                     local_parameters,
                 )
                 updates.update((name, local[name]) for name in names)
-        return updates, {"full_tree": next_state} if full_tree else next_state
+        structured_updates = jax.tree_util.tree_map_with_path(
+            lambda path, _: updates[path[0].key],
+            gradients,
+        )
+        return structured_updates, {"full_tree": next_state} if full_tree else next_state
