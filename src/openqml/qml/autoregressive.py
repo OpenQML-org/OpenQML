@@ -19,6 +19,10 @@ def detach_quantum_state(state, *, backend="torch"):
         return None
     if isinstance(state, dict):
         return {name: detach_quantum_state(value, backend=backend) for name, value in state.items()}
+    if isinstance(state, tuple):
+        return tuple(detach_quantum_state(value, backend=backend) for value in state)
+    if isinstance(state, list):
+        return [detach_quantum_state(value, backend=backend) for value in state]
     if backend == "torch":
         return state.detach()
     if backend == "jax":

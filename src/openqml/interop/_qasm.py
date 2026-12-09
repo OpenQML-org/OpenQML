@@ -17,7 +17,7 @@ _QASM_KEYWORDS = frozenset(
     "complex const gate def extern defcalgrammar defcal cal if else for in while switch "
     "case default break continue return end let measure reset barrier gphase delay "
     "duration durationof stretch array readonly mutable ctrl negctrl inv pow "
-    "box pragma im pi tau true false".split()
+    "box pragma im pi tau euler void true false".split()
 )
 
 
