@@ -1,5 +1,7 @@
 """Convert real Pauli operators between OpenFermion and the sparse IR."""
 
+import math
+
 from ...errors import ValidationError
 from ...ir.observables import (
     Hamiltonian,
@@ -25,7 +27,9 @@ def from_openfermion(operator, *, num_qubits=None):
             weight = complex(weight)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValidationError("OpenFermion Pauli coefficients must be numeric.") from exc
-        if weight.imag:
+        if not (math.isfinite(weight.real) and math.isfinite(weight.imag)):
+            raise ValidationError("OpenFermion Pauli coefficients must be finite.")
+        if abs(weight.imag) > 1e-12:
             raise ValidationError("An OpenQML observable requires real Pauli coefficients.")
         terms.append(SparsePauliString(num_qubits, word, weight.real))
     return SparseHamiltonian(tuple(terms) or (SparsePauliString(num_qubits, (), 0),))

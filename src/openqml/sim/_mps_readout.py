@@ -53,8 +53,13 @@ def read_words(sites, order, words, workspace):
     if len(words) > 1 and 512 * len(words) <= workspace:
         inner = 0
         for word in words:
-            first = next(i for i, q in enumerate(order) if word[q] != "I")
-            stop = next(i + 1 for i in range(width - 1, first - 1, -1) if word[order[i]] != "I")
+            first = next((i for i, q in enumerate(order) if word[q] != "I"), None)
+            if first is None:
+                first, stop = 0, 1
+            else:
+                stop = next(
+                    i + 1 for i in range(width - 1, first - 1, -1) if word[order[i]] != "I"
+                )
             groups.setdefault(first, []).append((word, stop))
             boundaries.add(stop)
             inner += stop - first
