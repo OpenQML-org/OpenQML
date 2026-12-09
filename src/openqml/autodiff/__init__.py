@@ -19,6 +19,15 @@ _EXPORTS = {
     "DistanceAwareResult": (".distance_aware", "DistanceAwareResult"),
     "hybrid_qnm": (".optimizers", "hybrid_qnm"),
     "optimize": (".optimization", "optimize"),
+    "QNTKResult": (".ntk", "QNTKResult"),
+    "EffectiveDimensionResult": (".ntk", "EffectiveDimensionResult"),
+    "LazyRichSnapshot": (".ntk", "LazyRichSnapshot"),
+    "LazyRichTracker": (".ntk", "LazyRichTracker"),
+    "empirical_qntk": (".ntk", "empirical_qntk"),
+    "effective_dimension": (".ntk", "effective_dimension"),
+    "CrossFrameworkQNode": (".qnode", "CrossFrameworkQNode"),
+    "QNGResult": (".qng", "QNGResult"),
+    "QuantumNaturalGradientOptimizer": (".qng", "QuantumNaturalGradientOptimizer"),
 }
 _MODULES = {}
 __all__ = tuple(_EXPORTS)

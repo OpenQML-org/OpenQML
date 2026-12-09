@@ -22,7 +22,7 @@ _HIGHER_ORDER = (
 
 def _numpy(value):
     value = value.detach().cpu()
-    return (value.float() if value.dtype == torch.bfloat16 else value).numpy()
+    return (value.float() if value.dtype in (torch.float16, torch.bfloat16) else value).numpy()
 
 
 def _batch_values(size, dimensions, values):

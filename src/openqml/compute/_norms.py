@@ -13,9 +13,16 @@ def stop(value, backend):
 
 def vector_norm(value, xp, backend, *, axis=None, keepdims=False):
     """L2 norm with scaled sum-of-squares and a zero subgradient at the origin."""
+    dtype_name = str(value.dtype).removeprefix("torch.")
+    if dtype_name in {"float16", "bfloat16"}:
+        value = value.float() if backend == "torch" else value.astype("float32")
+    elif not (dtype_name.startswith("float") or dtype_name.startswith("complex")):
+        value = (
+            value.float()
+            if backend == "torch"
+            else value.astype("float32" if backend == "jax" else "float64")
+        )
     magnitude = xp.abs(value)
-    if str(magnitude.dtype).removeprefix("torch.") in {"float16", "bfloat16"}:
-        magnitude = magnitude.float() if backend == "torch" else magnitude.astype("float32")
     axes = (
         tuple(range(value.ndim))
         if axis is None

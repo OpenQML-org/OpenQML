@@ -14,6 +14,8 @@ _install_namespace(
         "observables",
         "parameters",
         "pauli_fusion",
+        "dla",
         "templates",
+        "zx_opt",
     ],
 )
