@@ -1,0 +1,54 @@
+"""Shared internal numerical and IR-ingestion helpers (zero eager third-party imports)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from .ir.core import Circuit
+
+
+def logsumexp(a: np.ndarray, axis: int = -1, keepdims: bool = False) -> np.ndarray:
+    """Numerically stable log-sum-exp in float64 (handles ±inf slices and empty arrays)."""
+    arr = np.asarray(a, dtype=np.float64)
+    if arr.size == 0:
+        raise ValueError("logsumexp requires a non-empty array.")
+    m = np.max(arr, axis=axis, keepdims=True)
+    # Replace non-finite max values with 0 before subtracting to avoid (±inf) - (±inf) = NaN
+    finite_m = np.isfinite(m)
+    safe_m = np.where(finite_m, m, 0.0)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        exp_shifted = np.exp(arr - safe_m)
+        summed = np.sum(exp_shifted, axis=axis, keepdims=True)
+        res = np.where(finite_m, safe_m + np.log(summed), m)
+    return res if keepdims else np.squeeze(res, axis=axis)
+
+
+def softplus(x: np.ndarray) -> np.ndarray:
+    """Overflow- and underflow-safe softplus log(1 + exp(x)) with exact 0.0 at -inf."""
+    arr = np.asarray(x, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore"):
+        pos = arr > 0.0
+        out = np.where(pos, arr + np.log1p(np.exp(-np.where(pos, arr, 0.0))), np.log1p(np.exp(np.where(pos, 0.0, arr))))
+    return np.where(arr == -np.inf, 0.0, out)
+
+
+def sigmoid(x: np.ndarray) -> np.ndarray:
+    """Overflow- and underflow-safe logistic sigmoid 1 / (1 + exp(-x)) with exact 0.0 at -inf."""
+    arr = np.asarray(x, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore"):
+        pos = arr >= 0.0
+        exp_neg = np.exp(-np.where(pos, arr, 0.0))
+        exp_pos = np.exp(np.where(pos, 0.0, arr))
+        out = np.where(pos, 1.0 / (1.0 + exp_neg), exp_pos / (1.0 + exp_pos))
+    return np.where(arr == -np.inf, 0.0, np.where(arr == np.inf, 1.0, out))
+
+
+def as_ir_circuit(program: Any) -> Circuit:
+    """Convert an OpenQML Circuit or supported external framework circuit into OpenQML IR."""
+    if isinstance(program, Circuit):
+        return program
+    from .interop.conversion import convert
+
+    return convert(program, target="ir").value

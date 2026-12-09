@@ -21,11 +21,26 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_child_caches)
 
 
+def _cache_key(value):
+    value_type = type(value)
+    if isinstance(value, tuple):
+        return (value_type, tuple(_cache_key(item) for item in value))
+    if isinstance(value, frozenset):
+        return (value_type, frozenset(_cache_key(item) for item in value))
+    return (value_type, value)
+
+
 class SingleFlightCache:
     def __init__(self, entries, max_bytes=None, size=None):
         if isinstance(entries, bool) or not isinstance(entries, Integral) or entries < 0:
             raise ValidationError("Cache entries must be a nonnegative integer.")
-        self.capacity, self.max_bytes, self.size = entries, max_bytes, size
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, Integral) or max_bytes < 0
+        ):
+            raise ValidationError("Cache max_bytes must be a nonnegative integer.")
+        self.capacity = int(entries)
+        self.max_bytes = None if max_bytes is None else int(max_bytes)
+        self.size = size
         self._reset()
         _CACHES.add(self)
 
@@ -37,13 +52,14 @@ class SingleFlightCache:
         return type(self), (self.capacity, self.max_bytes, self.size)
 
     def get(self, key, build):
+        lookup = _cache_key(key)
         with self.lock:
-            if key in self.values:
+            if lookup in self.values:
                 self.hits += 1
-                self.values.move_to_end(key)
-                return self.values[key][0]
+                self.values.move_to_end(lookup)
+                return self.values[lookup][0]
             epoch = self.epoch
-            flight = epoch, key
+            flight = epoch, lookup
             waiting = self.pending.get(flight)
             if waiting is None:
                 future = Future()
@@ -79,7 +95,7 @@ class SingleFlightCache:
                     _, (_, removed) = self.values.popitem(last=False)
                     self.bytes -= removed
                     self.evictions += 1
-                self.values[key] = value, size
+                self.values[lookup] = value, size
                 self.bytes += size
             self.pending.pop(flight, None)
             future.set_result(value)
