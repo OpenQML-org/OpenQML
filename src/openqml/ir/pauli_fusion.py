@@ -9,11 +9,24 @@ from .core import integer
 from .parameters import expression
 
 _GADGETS = frozenset({"rx", "ry", "rz", "rxx", "ryy", "rzz"})
+_ZERO_EXPR = expression(0)
+
+
+def _qubit_mask(qubits):
+    n = len(qubits)
+    if n == 1:
+        return 1 << qubits[0]
+    if n == 2:
+        return (1 << qubits[0]) | (1 << qubits[1])
+    mask = 0
+    for q in qubits:
+        mask |= 1 << q
+    return mask
 
 
 def _generator(op):
     axis = _ROTATIONS[op.name]
-    mask = sum(1 << q for q in op.qubits)
+    mask = _qubit_mask(op.qubits)
     return (mask if axis != "Z" else 0), (mask if axis != "X" else 0)
 
 
@@ -40,42 +53,102 @@ def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000)
     _check_circuit_limits(circuit, max_operations=max_operations)
     if circuit.has_effects:
         raise ValidationError("Pauli fusion requires a unitary circuit without effects.")
-    output, work, fused, conjugations = [], 0, 0, 0
+
+    # Parallel arrays cache per-entry metadata (kind, Pauli masks, Clifford tables)
+    # so backward scans never recompute generators, masks, or table lookups.
+    # kind: 0 = blocker, 1 = gadget, 2 = clifford, -1 = deleted
+    output = []
+    kinds = []
+    meta = []
+
+    work = 0
+    fused = 0
+    conjugations = 0
+    last_blocker = -1
+    active_gadgets = 0
+    changed = False
+    has_removed = False
+
     for op in circuit.operations:
-        if op.name not in _GADGETS:
-            output.append(op)
-            continue
-        if op.params[0] == expression(0):
-            continue
-        x, z = _generator(op)
-        sign, matched = 1, False
-        for i in range(len(output) - 1, -1, -1):
-            work += 1
-            if work > max_work:
-                raise ResourceError("Pauli fusion exceeds max_work.")
-            previous = output[i]
-            if previous is None:
-                continue
-            if previous.name in _GADGETS:
-                gx, gz = _generator(previous)
-                if (x, z) == (gx, gz):
-                    angle = _sum_angles((previous.params[0], sign * op.params[0]))
-                    output[i] = (
-                        None if angle == expression(0) else replace(previous, params=(angle,))
-                    )
-                    fused, matched = fused + 1, True
-                    break
-                if ((x & gz).bit_count() + (z & gx).bit_count()) % 2:
-                    break
-            elif previous.name in _CLIFFORD:
-                (x, z), factor = _clifford(x, z, previous.qubits, _clifford_table(previous.name))
-                sign *= factor
-                conjugations += 1
+        name = op.name
+        if name not in _GADGETS:
+            if name in _CLIFFORD:
+                output.append(op)
+                kinds.append(2)
+                meta.append((op.qubits, _clifford_table(name), _qubit_mask(op.qubits)))
             else:
-                break
+                last_blocker = len(output)
+                active_gadgets = 0
+                output.append(op)
+                kinds.append(0)
+                meta.append(None)
+            continue
+
+        param0 = op.params[0]
+        if param0 == _ZERO_EXPR:
+            changed = True
+            continue
+
+        x, z = _generator(op)
+        support = x | z
+        sign = 1
+        matched = False
+
+        if active_gadgets > 0:
+            stop = last_blocker - 1 if last_blocker >= 0 else -1
+            for i in range(len(output) - 1, stop, -1):
+                work += 1
+                if work > max_work:
+                    raise ResourceError("Pauli fusion exceeds max_work.")
+                kind = kinds[i]
+                if kind == -1:
+                    continue
+                if kind == 1:
+                    gx, gz, prev_support = meta[i]
+                    if (support & prev_support) == 0:
+                        continue
+                    if x == gx and z == gz:
+                        previous = output[i]
+                        angle = _sum_angles((previous.params[0], sign * param0))
+                        if angle == _ZERO_EXPR:
+                            output[i] = None
+                            kinds[i] = -1
+                            active_gadgets -= 1
+                            has_removed = True
+                        else:
+                            output[i] = replace(previous, params=(angle,))
+                        fused += 1
+                        matched = True
+                        changed = True
+                        break
+                    if ((x & gz).bit_count() + (z & gx).bit_count()) & 1:
+                        break
+                elif kind == 2:
+                    qubits, table, prev_support = meta[i]
+                    if (support & prev_support) == 0:
+                        continue
+                    (x, z), factor = _clifford(x, z, qubits, table)
+                    support = x | z
+                    sign *= factor
+                    conjugations += 1
+                else:
+                    break
+
         if not matched:
             output.append(op)
-    result = simplify(replace(circuit, operations=tuple(op for op in output if op is not None)))
+            kinds.append(1)
+            meta.append((x, z, support))
+            active_gadgets += 1
+
+    before_stats = circuit_stats(circuit)
+    if not changed:
+        result = simplify(circuit)
+    elif has_removed:
+        result = simplify(replace(circuit, operations=tuple(op for op in output if op is not None)))
+    else:
+        result = simplify(replace(circuit, operations=tuple(output)))
+
+    after_stats = before_stats if result is circuit else circuit_stats(result)
     return PauliFusionResult(
-        result, circuit_stats(circuit), circuit_stats(result), fused, conjugations, work
+        result, before_stats, after_stats, fused, conjugations, work
     )
