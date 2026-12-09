@@ -108,7 +108,7 @@ def slice_index(labels, steps, candidates, target_peak, trials, charge):
     for row in candidates:
         for digit in row:
             sizes[digit] = sizes.get(digit, 0) + (1 << len(row))
-    if not sizes:
+    if not sizes or trials <= 0:
         return None
     shortlist = sorted(sizes, key=lambda digit: (-sizes[digit], digit))[:trials]
     charge(len(shortlist) * (len(labels) + len(steps)))
