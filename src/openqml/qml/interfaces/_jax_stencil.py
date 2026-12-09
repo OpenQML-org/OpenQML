@@ -8,7 +8,15 @@ import numpy as np
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
-from ._jax_ad import _external_callback, _io_effects, _lower, _no_higher, _primal, _promote
+from ._jax_ad import (
+    _external_callback,
+    _io_effects,
+    _lower,
+    _no_higher,
+    _numeric,
+    _primal,
+    _promote,
+)
 from ._spec import broadcast_batch_shape
 
 
@@ -23,7 +31,10 @@ def _impl(weights, inputs, *, layer):
     )
 
     def callback(w, x):
-        return tuple(np.asarray(v, dtype=x.dtype) for v in numeric_linearization(layer, w, x))
+        return tuple(
+            np.asarray(v, dtype=x.dtype)
+            for v in numeric_linearization(layer, _numeric(w), _numeric(x))
+        )
 
     return _external_callback(layer, callback, specs, weights, inputs)
 
@@ -68,11 +79,13 @@ def _jvp(layer, primals, tangents):
     values, jacobian = _linearization.bind(weights, inputs, layer=layer)
     shape = broadcast_batch_shape(weights, inputs)
     dw, dx = tangents
+    compute_dtype = jnp.result_type(jacobian.dtype, dx.dtype, dw.dtype)
     direction = jnp.concatenate(
         (
-            jnp.broadcast_to(dx, shape + (dx.shape[-1],)),
-            jnp.broadcast_to(dw, shape + (dw.shape[-1],)),
+            jnp.broadcast_to(dx.astype(compute_dtype), shape + (dx.shape[-1],)),
+            jnp.broadcast_to(dw.astype(compute_dtype), shape + (dw.shape[-1],)),
         ),
         axis=-1,
     )
-    return values, jnp.einsum("...mp,...p->...m", jacobian, direction)
+    tangent = jnp.einsum("...mp,...p->...m", jacobian.astype(compute_dtype), direction)
+    return values, tangent.astype(values.dtype)

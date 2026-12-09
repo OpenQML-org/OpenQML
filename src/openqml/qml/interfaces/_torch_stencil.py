@@ -12,11 +12,14 @@ class _CachedVJP(_NumericalProduct):
 
     @staticmethod
     def forward(jacobian, cotangents, inputs, weights):
-        product = torch.einsum("...mp,...m->...p", jacobian, cotangents)
+        compute_dtype = torch.promote_types(jacobian.dtype, cotangents.dtype)
+        product = torch.einsum(
+            "...mp,...m->...p", jacobian.to(compute_dtype), cotangents.to(compute_dtype)
+        )
         size = inputs.shape[-1]
         return (
-            product[..., :size].sum_to_size(inputs.shape),
-            product[..., size:].sum_to_size(weights.shape),
+            product[..., :size].sum_to_size(inputs.shape).to(inputs.dtype),
+            product[..., size:].sum_to_size(weights.shape).to(weights.dtype),
         )
 
 
@@ -26,10 +29,19 @@ class _CachedJVP(_NumericalProduct):
     @staticmethod
     def forward(jacobian, inputs, weights, dx, dw):
         shape = broadcast_batch_shape(weights, inputs)
-        direction = torch.cat(
-            (dx.expand(shape + (dx.shape[-1],)), dw.expand(shape + (dw.shape[-1],))), dim=-1
+        compute_dtype = torch.promote_types(
+            jacobian.dtype, torch.promote_types(dx.dtype, dw.dtype)
         )
-        return torch.einsum("...mp,...p->...m", jacobian, direction)
+        direction = torch.cat(
+            (
+                dx.to(compute_dtype).expand(shape + (dx.shape[-1],)),
+                dw.to(compute_dtype).expand(shape + (dw.shape[-1],)),
+            ),
+            dim=-1,
+        )
+        return torch.einsum("...mp,...p->...m", jacobian.to(compute_dtype), direction).to(
+            inputs.dtype
+        )
 
 
 class BatchedShiftFunction(torch.autograd.Function):
