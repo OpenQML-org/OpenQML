@@ -630,6 +630,8 @@ def input_metadata(inputs, input_features):
     x = context.get("nodes", context.get("x")) if context else inputs
     if x is None or x.ndim < 1 or x.shape[-1] != input_features:
         raise ValidationError("Batched input feature width differs from the architecture.")
+    if getattr(x, "dtype", None) is not None and str(x.dtype) in {"bool", "torch.bool"}:
+        raise ValidationError("Input features must be numeric, not boolean.")
     if any(size < 1 for size in x.shape):
         raise ValidationError("Input batch and feature/site dimensions must be nonempty.")
     meta = {

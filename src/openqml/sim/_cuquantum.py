@@ -1,6 +1,7 @@
 """NVIDIA cuStateVec execution on the active PyTorch CUDA stream."""
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -8,6 +9,7 @@ import numpy as np
 from ..compute.kernel import _torch_capturing, memory_budget
 from ..errors import MissingDependencyError, ResourceError, ValidationError
 from ..ir.parameters import _checked, _ParameterColumns
+from ..runtime._dependencies import load_dependency
 from ._cuda import CUDABackend, _fp32_circuit
 from .dense import (
     _apply_operation,
@@ -58,7 +60,15 @@ class CuQuantumBackend(CUDABackend):
             return super()._options(options)
         import torch
 
-        _library(torch.version.cuda)
+        if torch.version.cuda is None:
+            raise MissingDependencyError(
+                'cuStateVec requires a CUDA-enabled PyTorch build (torch.version.cuda is None).'
+            )
+        sdk, _, _ = _library(torch.version.cuda)
+        try:
+            sdk.get_version()
+        except (OSError, RuntimeError) as exc:
+            raise ResourceError(f"cuStateVec runtime is unavailable: {exc}") from exc
         return super()._options(options)
 
     def execution_info(self):
@@ -88,12 +98,11 @@ class CuQuantumBackend(CUDABackend):
                 )
 
     def expectations_batch(self, circuits, observables, *, options):
-        import torch
-
         from .batch import _observables
 
         observables = _observables(observables, circuits, allow_sparse=True)
         options = self._options(options)
+        torch = load_dependency("torch", "torch")
         output_bytes = len(circuits) * len(observables) * 8
         if output_bytes > memory_budget(options.max_memory_mb) * 2**20:
             raise ResourceError("cuQuantum readout output exceeds max_memory_mb.")
@@ -121,7 +130,7 @@ class CuQuantumBackend(CUDABackend):
         return output
 
     def _state(self, circuit, bindings, batch_shape, like, options, *, fusion=True):
-        import torch
+        torch = load_dependency("torch", "torch")
 
         if circuit.has_effects:
             raise ValidationError("cuStateVec requires a unitary circuit.")
@@ -132,7 +141,7 @@ class CuQuantumBackend(CUDABackend):
         if like.dtype == torch.float32 and not circuit.parameters:
             circuit = _fp32_circuit(circuit)
         bindings = {} if bindings is None else bindings
-        if set(bindings) != set(circuit.parameters):
+        if not isinstance(bindings, Mapping) or set(bindings) != set(circuit.parameters):
             raise ValidationError(
                 f"Expected exactly these parameter bindings: {circuit.parameters}."
             )
@@ -210,6 +219,10 @@ class CuQuantumBackend(CUDABackend):
                         computation,
                     )
                 size = sizes[key]
+                if size < 0:
+                    raise ResourceError(
+                        f"cuStateVec returned an invalid negative workspace size ({size})."
+                    )
                 if required + max(size, 0 if workspace is None else workspace.numel()) > budget:
                     raise ResourceError("cuStateVec gate workspace exceeds max_memory_mb.")
                 if size and (workspace is None or workspace.numel() < size):

@@ -10,6 +10,7 @@ def lower_mutable(lowering, native, qmap, cmap, *, depth=0, loop=None, loop_leve
     from qiskit.circuit import (
         CASE_DEFAULT,
         BreakLoopOp,
+        ClassicalRegister,
         Clbit,
         ContinueLoopOp,
         ForLoopOp,
@@ -160,13 +161,32 @@ def lower_mutable(lowering, native, qmap, cmap, *, depth=0, loop=None, loop_leve
                         "Switch selector needs Bool or Uint.", location, "CLASSICAL_SWITCH_TARGET"
                     )
                 target_width = getattr(target.type, "width", 1)
-            else:
+            elif isinstance(target, (Clbit, ClassicalRegister)):
                 target_width = 1 if isinstance(target, Clbit) else len(target)
-            fallback, cases, seen = empty, [], set()
+            else:
+                lowering.fail(
+                    "Switch targets must be a classical bit, register, or expression.",
+                    location,
+                    "CLASSICAL_SWITCH_TARGET",
+                )
+            if target_width < 1:
+                lowering.fail(
+                    "Switch target register must have at least one bit.",
+                    location,
+                    "CLASSICAL_SWITCH_TARGET",
+                )
+            fallback, cases, seen, has_default = empty, [], set(), False
             for labels, body in op.cases_specifier():
                 payload = child(body, quantum, classical)
                 for value in labels:
                     if value is CASE_DEFAULT:
+                        if has_default:
+                            lowering.fail(
+                                "Duplicate default switch arm.",
+                                location,
+                                "CLASSICAL_SWITCH_LABEL",
+                            )
+                        has_default = True
                         fallback = payload
                     else:
                         if (

@@ -21,7 +21,7 @@ from ..ir.compiler import _check_circuit_limits
 from ..ir.core import _require_circuit, integer
 from ..ir.observables import PauliString
 from ._common import _binding_columns, _names, _real_array
-from .adjoint import AdjointPlan, _check_adjoint, _reverse, _tangent_forward
+from .adjoint import AdjointPlan, _check_adjoint, _is_simple_param, _reverse, _tangent_forward
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,7 @@ class QuantumMetricPlan:
     max_work: int = 1_000_000
     _plans: tuple = field(init=False, repr=False)
     _row_mib: float = field(init=False, repr=False)
+    _check_exprs: tuple = field(init=False, repr=False)
     _metric_kind = "fubini-study"
 
     def __post_init__(self):
@@ -96,8 +97,21 @@ class QuantumMetricPlan:
             )
             plans.append((plan, indices))
             peak = max(peak, plan._row_mib)
+        check_exprs = []
+        gp = self.circuit.global_phase
+        if not _is_simple_param(gp) and (gp.op is not None or gp.terms):
+            check_exprs.append(gp)
+        seen_exprs = set()
+        for op in self.circuit.operations:
+            for angle in op.params:
+                if not _is_simple_param(angle) and (angle.op is not None or angle.terms):
+                    key = id(angle)
+                    if key not in seen_exprs:
+                        seen_exprs.add(key)
+                        check_exprs.append(angle)
         object.__setattr__(self, "_plans", tuple(plans))
         object.__setattr__(self, "_row_mib", peak + metadata)
+        object.__setattr__(self, "_check_exprs", tuple(check_exprs))
         object.__setattr__(self, "parameters", names)
         object.__setattr__(self, "max_memory_mb", budget)
 
@@ -119,6 +133,8 @@ class QuantumMetricPlan:
         )
         if count != 1:
             raise ValidationError("Quantum metric products require one binding at a time.")
+        for expr in self._check_exprs:
+            expr.evaluate(columns)
         return columns
 
     def _product(self, bindings, vector):

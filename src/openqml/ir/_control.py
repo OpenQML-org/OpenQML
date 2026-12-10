@@ -1,9 +1,11 @@
 """Lexical scope and control-flow threading for runtime programs."""
 
 from dataclasses import replace
+from numbers import Integral
 
 from ..errors import ResourceError, ValidationError, conversion_error
 from .compiler import _check_circuit_limits, simplify
+from .core import integer
 from .parameters import Expression
 
 INDEX_RANGE_ERROR = "CLASSICAL_INDEX_RANGE: A runtime index is outside its register."
@@ -30,6 +32,8 @@ def validate_loop_scope(circuit):
 
 
 def control_program(circuit, limit):
+    if isinstance(limit, bool) or not isinstance(limit, Integral):
+        raise ValidationError("limit must be an integer.")
     if limit < 1:
         raise ResourceError("Runtime control metadata exceeds max_memory_mb.")
     _check_circuit_limits(circuit, max_operations=limit, max_depth=128)
@@ -69,8 +73,10 @@ def control_program(circuit, limit):
 
 def flatten_static_control(circuit, max_work=100_000):
     """Resolve loops whose execution and exits are independent of measurement."""
+    max_work = integer(max_work, "max_work", 0)
     if not circuit.has_runtime_control:
         return circuit
+    circuit._check_control_depth()
     validate_loop_scope(circuit)
     unknown, ones, operations = set(), set(), []
     phase, work = Expression(), 0
@@ -129,3 +135,66 @@ def flatten_static_control(circuit, max_work=100_000):
     except Unresolved:
         return circuit
     return replace(circuit, operations=tuple(operations), global_phase=phase)
+
+
+def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int):
+    """Merge adjacent complementary if_else(cond, A, empty) + if_else(cond, empty, B) blocks."""
+    from .core import Circuit, Operation
+
+    merged = []
+    for op in operations:
+        if (
+            merged
+            and op.name == "if_else"
+            and merged[-1].name == "if_else"
+            and op.condition == merged[-1].condition
+            and len(op.blocks) == 2
+            and len(merged[-1].blocks) == 2
+        ):
+            prev = merged[-1]
+            # Case 1: prev has only then_block, op has only else_block
+            if prev.blocks[0].operations and not prev.blocks[1].operations and not op.blocks[0].operations and op.blocks[1].operations:
+                merged[-1] = Operation(
+                    "if_else",
+                    (),
+                    condition=prev.condition,
+                    blocks=(prev.blocks[0], op.blocks[1]),
+                )
+                continue
+            # Case 2: prev has only then_block, op also has only then_block -> merge then_blocks
+            if prev.blocks[0].operations and not prev.blocks[1].operations and op.blocks[0].operations and not op.blocks[1].operations:
+                merged[-1] = Operation(
+                    "if_else",
+                    (),
+                    condition=prev.condition,
+                    blocks=(
+                        Circuit(num_qubits, prev.blocks[0].operations + op.blocks[0].operations, num_clbits=num_clbits),
+                        prev.blocks[1],
+                    ),
+                )
+                continue
+        if (
+            merged
+            and op.name == "if_else"
+            and merged[-1].name == "if_else"
+            and len(op.blocks) == 2
+            and len(merged[-1].blocks) == 2
+            and op.condition is not None
+            and merged[-1].condition is not None
+            and op.condition.bits == merged[-1].condition.bits
+            and len(op.condition.bits) == 1
+            and op.condition.value == (1 - merged[-1].condition.value)
+            and merged[-1].blocks[0].operations
+            and not merged[-1].blocks[1].operations
+            and op.blocks[0].operations
+            and not op.blocks[1].operations
+        ):
+            merged[-1] = Operation(
+                "if_else",
+                (),
+                condition=merged[-1].condition,
+                blocks=(merged[-1].blocks[0], op.blocks[0]),
+            )
+            continue
+        merged.append(op)
+    return tuple(merged)

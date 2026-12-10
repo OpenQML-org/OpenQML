@@ -13,6 +13,8 @@ from ...sim.dense import _TensorOps
 from .._native_training import encoder_metric, solve_metric
 from ..iqp import IQPGraph
 
+_LOW_PRECISION = {jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)}
+
 
 class IQPQuantumLayer:
     def __init__(self, num_qubits, *, edges=None, max_memory_mb=256, max_work=2_000_000):
@@ -32,16 +34,14 @@ class IQPQuantumLayer:
         _input(inputs, self.graph.num_qubits)
         _input(weights, self.graph.num_coordinates)
         shape = jnp.broadcast_shapes(weights.shape[:-1], inputs.shape[:-1])
-        w = jnp.broadcast_to(weights, shape + (self.graph.num_coordinates,))
-        x = jnp.broadcast_to(inputs, shape + (self.graph.num_qubits,))
+        compute_dtype = jnp.result_type(weights.dtype, inputs.dtype)
+        if compute_dtype in _LOW_PRECISION:
+            compute_dtype = jnp.float32
+        w = jnp.broadcast_to(weights.astype(compute_dtype), shape + (self.graph.num_coordinates,))
+        x = jnp.broadcast_to(inputs.astype(compute_dtype), shape + (self.graph.num_qubits,))
         n = self.graph.num_qubits
         coordinates = jnp.concatenate((w[..., :n] + x, w[..., n:]), axis=-1)
-        value = (
-            coordinates.astype(jnp.float32)
-            if coordinates.dtype in {jnp.float16, jnp.bfloat16}
-            else coordinates
-        )
-        return self.graph.evaluate(value, backend="jax").astype(inputs.dtype)
+        return self.graph.evaluate(coordinates, backend="jax").astype(inputs.dtype)
 
 
 class HyperQuantumAdapter:
@@ -121,11 +121,7 @@ class HyperQuantumAdapter:
             + parameters["axes"]["bias"]
         )
         coordinates = jnp.concatenate((angles, axes), axis=-1)
-        value = (
-            coordinates.astype(jnp.float32)
-            if coordinates.dtype in {jnp.float16, jnp.bfloat16}
-            else coordinates
-        )
+        value = coordinates.astype(jnp.float32) if coordinates.dtype in _LOW_PRECISION else coordinates
         quantum = self.graph.evaluate(value, backend="jax")
         return (
             inputs

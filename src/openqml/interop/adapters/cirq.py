@@ -380,15 +380,31 @@ def from_cirq(
                 elif gate == cirq.ControlledGate(cirq.Y):
                     operations.append(Operation("cy", qubits))
                 elif isinstance(gate, cirq.CZPowGate):
-                    angle = sympy_expression(gate.exponent * math.pi, location)
+                    pi = dependency("sympy", "cirq").pi if cirq.is_parameterized(gate) else math.pi
+                    angle = sympy_expression(gate.exponent * pi, location)
                     operations.append(Operation("cp", qubits, (angle,)))
+                    phase += angle * float(gate.global_shift)
+                elif isinstance(gate, (cirq.CXPowGate, cirq.CYPowGate)):
+                    pi = dependency("sympy", "cirq").pi if cirq.is_parameterized(gate) else math.pi
+                    angle = sympy_expression(gate.exponent * pi, location)
+                    axis = "crx" if isinstance(gate, cirq.CXPowGate) else "cry"
+                    operations.append(Operation(axis, qubits, (angle,)))
+                    correction = angle * 0.5
+                    if correction != Expression():
+                        operations.append(Operation("p", (qubits[0],), (correction,)))
+                        work += 1
                     phase += angle * float(gate.global_shift)
                 elif isinstance(gate, (cirq.FSimGate, cirq.ISwapPowGate)):
                     if isinstance(gate, cirq.FSimGate):
                         exchange = sympy_expression(gate.theta, location)
                         conditional = -sympy_expression(gate.phi, location)
                     else:
-                        angle = sympy_expression(gate.exponent * math.pi, location)
+                        pi = (
+                            dependency("sympy", "cirq").pi
+                            if cirq.is_parameterized(gate)
+                            else math.pi
+                        )
+                        angle = sympy_expression(gate.exponent * pi, location)
                         exchange = angle * -0.5
                         conditional = Expression()
                         phase += angle * float(gate.global_shift)
@@ -400,8 +416,9 @@ def from_cirq(
                         operations.append(Operation("cp", qubits, (conditional,)))
                         work += 1
                 elif isinstance(gate, cirq.PhasedXPowGate):
-                    axis = sympy_expression(gate.phase_exponent * math.pi, location)
-                    angle = sympy_expression(gate.exponent * math.pi, location)
+                    pi = dependency("sympy", "cirq").pi if cirq.is_parameterized(gate) else math.pi
+                    axis = sympy_expression(gate.phase_exponent * pi, location)
+                    angle = sympy_expression(gate.exponent * pi, location)
                     operations.extend(
                         (
                             Operation("rz", qubits, (-axis,)),
@@ -432,7 +449,8 @@ def from_cirq(
                             "Unsupported controlled Cirq sub-gate.",
                             location,
                         )
-                    angle = sympy_expression(sub.exponent * math.pi, location)
+                    pi = dependency("sympy", "cirq").pi if cirq.is_parameterized(sub) else math.pi
+                    angle = sympy_expression(sub.exponent * pi, location)
                     operations.append(Operation("c" + axis, qubits, (angle,)))
                     # A sub-gate phase becomes a phase on the control, not a global phase.
                     correction = angle * (float(sub.global_shift) + 0.5)
@@ -477,7 +495,8 @@ def from_cirq(
         raise ConversionError(diagnostics)
     if set(key_map) - set(keys):
         raise conversion_error("MEASUREMENT_MAP", "measurement_map contains unused keys.")
-    return Circuit(len(order), tuple(operations), num_clbits, phase)
+    from ...ir._control import coalesce_complementary_if_else
+    return Circuit(len(order), coalesce_complementary_if_else(operations, len(order), num_clbits), num_clbits, phase)
 
 
 def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_depth=64):

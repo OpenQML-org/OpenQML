@@ -1,0 +1,354 @@
+"""Continuous-Time Quantum Walk (CTQW) Graph Neural Operators & Spectral Message Passing."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass
+from typing import Callable, Literal
+
+import numpy as np
+
+from ..errors import ValidationError
+
+
+def _as_finite_real_array(values, name: str) -> np.ndarray:
+    raw = np.asarray(values)
+    if raw.dtype == np.bool_ or raw.dtype.kind not in "iuf":
+        raise ValidationError(f"{name} must be a real numeric array (not bool or complex).")
+    arr = raw.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(arr)):
+        raise ValidationError(f"{name} must contain only finite real values.")
+    return arr
+
+
+def _validate_real(value, name: str, *, strictly_positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        raise ValidationError(f"{name} must be a finite real number.")
+    val = float(value)
+    if not np.isfinite(val) or (strictly_positive and val <= 0.0):
+        raise ValidationError(
+            f"{name} must be finite and strictly positive."
+            if strictly_positive
+            else f"{name} must be a finite real number."
+        )
+    return val
+
+
+@dataclass(frozen=True)
+class LaplacianSpectrum:
+    """Cached real-symmetric eigendecomposition of the normalized graph Laplacian L_sym."""
+
+    eigenvalues: np.ndarray  # (N,) float64 in [0, 2]
+    eigenvectors: np.ndarray  # (N, N) float64 orthonormal columns V
+    degrees: np.ndarray  # (N,) float64
+    isolated_mask: np.ndarray  # (N,) bool
+    fingerprint: str
+
+
+class QuantumGraphOperator:
+    """Continuous-Time Quantum Walk (CTQW) spectral graph operator.
+
+    Given symmetric non-negative adjacency A, forms the normalized Laplacian
+        L_sym = diag(m) - D^{-1/2} A D^{-1/2} = V Lambda V^T
+    (keeping isolated nodes at zero phase drift), caches its eigendecomposition,
+    and computes doubly-stochastic multi-scale quantum walk transition kernels:
+        U(t) = exp(-i t L_sym) = C(t) + i S(t),    P_{ij}(t) = C_{ij}(t)^2 + S_{ij}(t)^2
+    plus spectral graph message-passing and exact NumPy VJP with respect to (x, times, weights).
+    """
+
+    def __init__(
+        self,
+        adjacency: np.ndarray,
+        *,
+        zero_diagonal: bool = True,
+        eps: float = 1e-12,
+    ) -> None:
+        self._zero_diagonal = bool(zero_diagonal)
+        self._eps = _validate_real(eps, "eps", strictly_positive=True)
+        self._spectrum_cache: LaplacianSpectrum | None = None
+        self.update_adjacency(adjacency)
+
+    def update_adjacency(self, adjacency: np.ndarray) -> None:
+        A = _as_finite_real_array(adjacency, "adjacency")
+        if A.ndim != 2 or A.shape[0] != A.shape[1] or A.shape[0] < 1:
+            raise ValidationError("adjacency must be a non-empty square (N, N) matrix.")
+        A = 0.5 * (A + A.T)
+        if float(np.min(A)) < -self._eps:
+            raise ValidationError("adjacency must be non-negative.")
+        A = np.maximum(A, 0.0)
+        if self._zero_diagonal:
+            np.fill_diagonal(A, 0.0)
+        self._adj = A
+        self._spectrum_cache = None
+
+    @classmethod
+    def from_correlation(
+        cls,
+        corr: np.ndarray,
+        *,
+        method: Literal["rbf", "power"] = "rbf",
+        sigma: float = 0.5,
+        beta: float = 1.0,
+        threshold: float = 0.0,
+    ) -> "QuantumGraphOperator":
+        """Construct a financial correlation-network QuantumGraphOperator from correlation matrix R."""
+        R = _as_finite_real_array(corr, "corr")
+        if R.ndim != 2 or R.shape[0] != R.shape[1] or R.shape[0] < 1:
+            raise ValidationError("corr must be a non-empty square (N, N) correlation matrix.")
+        R = np.clip(0.5 * (R + R.T), -1.0, 1.0)
+        if method == "rbf":
+            sigma = _validate_real(sigma, "sigma", strictly_positive=True)
+            dist_sq = 0.5 * np.maximum(1.0 - R, 0.0)
+            A = np.exp(-dist_sq / (2.0 * sigma * sigma))
+        elif method == "power":
+            beta = _validate_real(beta, "beta")
+            threshold = _validate_real(threshold, "threshold")
+            abs_r = np.abs(R)
+            mask = abs_r >= threshold
+            if beta < 0.0 and np.any(mask & (abs_r == 0.0)):
+                raise ValidationError("beta < 0 requires strictly positive correlations above threshold.")
+            safe_r = np.where(mask & (abs_r > 0.0), abs_r, 1.0)
+            A = np.where(mask, np.power(safe_r, beta), 0.0)
+        else:
+            raise ValidationError("method must be 'rbf' or 'power'.")
+        np.fill_diagonal(A, 0.0)
+        return cls(A, zero_diagonal=True)
+
+    @property
+    def num_nodes(self) -> int:
+        return int(self._adj.shape[0])
+
+    @property
+    def spectrum(self) -> LaplacianSpectrum:
+        if self._spectrum_cache is not None:
+            return self._spectrum_cache
+        A = self._adj
+        deg = np.sum(A, axis=1)
+        isolated = deg <= self._eps
+        inv_sqrt_d = np.where(isolated, 0.0, 1.0 / np.sqrt(np.maximum(deg, self._eps)))
+        active = (~isolated).astype(np.float64)
+        L_sym = np.diag(active) - (inv_sqrt_d[:, None] * A) * inv_sqrt_d[None, :]
+        L_sym = 0.5 * (L_sym + L_sym.T)
+        evals, evecs = np.linalg.eigh(L_sym)
+        evals = np.clip(evals, 0.0, 2.0)
+        fp = hashlib.sha256(A.tobytes()).hexdigest()[:16]
+        self._spectrum_cache = LaplacianSpectrum(
+            eigenvalues=evals,
+            eigenvectors=evecs,
+            degrees=deg,
+            isolated_mask=isolated,
+            fingerprint=fp,
+        )
+        return self._spectrum_cache
+
+    def _cs_matrices(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        spec = self.spectrum
+        V = spec.eigenvectors
+        lam = spec.eigenvalues
+        # Phase reduction mod 2*pi for large |t| stability
+        theta = np.remainder(float(t) * lam, 2.0 * math.pi)
+        C = (V * np.cos(theta)[None, :]) @ V.T
+        S = -(V * np.sin(theta)[None, :]) @ V.T
+        return C, S
+
+    def propagator(self, times: float | np.ndarray) -> np.ndarray:
+        """Compute CTQW unitary U(t) = exp(-i t L_sym) for scalar or 1D times."""
+        t_arr = _as_finite_real_array(times, "times")
+        scalar = t_arr.ndim == 0
+        t_list = [float(t_arr)] if scalar else [float(v) for v in t_arr.reshape(-1)]
+        if not t_list:
+            return np.empty((0, self.num_nodes, self.num_nodes), dtype=np.complex128)
+        out = []
+        for t in t_list:
+            C, S = self._cs_matrices(t)
+            out.append(C + 1.0j * S)
+        return out[0] if scalar else np.stack(out, axis=0)
+
+    def transition_kernel(
+        self,
+        times: float | np.ndarray,
+        *,
+        return_jacobian: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        """Compute doubly-stochastic CTQW transition kernel P(t) = |U(t)|^2 and optional dP/dt."""
+        t_arr = _as_finite_real_array(times, "times")
+        scalar = t_arr.ndim == 0
+        t_list = [float(t_arr)] if scalar else [float(v) for v in t_arr.reshape(-1)]
+        spec = self.spectrum
+        V = spec.eigenvectors
+        lam = spec.eigenvalues
+        ps = []
+        dps = []
+        for t in t_list:
+            theta = np.remainder(t * lam, 2.0 * math.pi)
+            c_th = np.cos(theta)
+            s_th = np.sin(theta)
+            C = (V * c_th[None, :]) @ V.T
+            S = -(V * s_th[None, :]) @ V.T
+            P = np.maximum(C * C + S * S, 0.0)
+            ps.append(P)
+            if return_jacobian:
+                dC = -(V * (lam * s_th)[None, :]) @ V.T
+                dS = -(V * (lam * c_th)[None, :]) @ V.T
+                dps.append(2.0 * (C * dC + S * dS))
+        if not t_list:
+            empty = np.empty((0, self.num_nodes, self.num_nodes), dtype=np.float64)
+            return (empty, empty.copy()) if return_jacobian else empty
+        P_out = ps[0] if scalar else np.stack(ps, axis=0)
+        if not return_jacobian:
+            return P_out
+        dP_out = dps[0] if scalar else np.stack(dps, axis=0)
+        return P_out, dP_out
+
+    def message_pass(
+        self,
+        x: np.ndarray,
+        times: np.ndarray,
+        weights: np.ndarray,
+        *,
+        bias: np.ndarray | None = None,
+        residual_weight: np.ndarray | None = None,
+        activation: Callable[[np.ndarray], np.ndarray] | None = None,
+    ) -> np.ndarray:
+        """Multi-scale CTQW spectral graph message passing: H = act(sum_s P(t_s) X W_s + X W_res + b)."""
+        X = _as_finite_real_array(x, "x")
+        unbatched = X.ndim == 2
+        if unbatched:
+            X = X[None, :, :]
+        if X.ndim != 3 or X.shape[1] != self.num_nodes:
+            raise ValidationError(
+                f"x must have shape (N, F_in) or (B, N, F_in) with N={self.num_nodes}, got {X.shape}."
+            )
+        t_vec = _as_finite_real_array(times, "times").reshape(-1)
+        W = _as_finite_real_array(weights, "weights")
+        if W.ndim != 3 or W.shape[0] != t_vec.shape[0] or W.shape[1] != X.shape[2]:
+            raise ValidationError(
+                f"weights must have shape ({t_vec.shape[0]}, {X.shape[2]}, F_out), got {W.shape}."
+            )
+        P = self.transition_kernel(t_vec)  # (S, N, N)
+        # sum_s P_s @ X @ W_s
+        out = np.zeros((X.shape[0], self.num_nodes, W.shape[2]), dtype=np.float64)
+        for s in range(t_vec.shape[0]):
+            out += np.einsum("ij,bjf,fo->bio", P[s], X, W[s])
+        if residual_weight is not None:
+            res_w = _as_finite_real_array(residual_weight, "residual_weight")
+            if res_w.shape != (X.shape[2], W.shape[2]):
+                raise ValidationError(
+                    f"residual_weight must have shape {(X.shape[2], W.shape[2])}, got {res_w.shape}."
+                )
+            out += np.einsum("bjf,fo->bjo", X, res_w)
+        if bias is not None:
+            b_arr = _as_finite_real_array(bias, "bias").reshape(-1)
+            if b_arr.shape != (W.shape[2],):
+                raise ValidationError(f"bias must have length {W.shape[2]}, got {b_arr.shape[0]}.")
+            out += b_arr.reshape(1, 1, -1)
+        if activation is not None:
+            out = activation(out)
+        return out[0] if unbatched else out
+
+    def message_pass_vjp(
+        self,
+        grad_out: np.ndarray,
+        x: np.ndarray,
+        times: np.ndarray,
+        weights: np.ndarray,
+    ) -> dict[str, np.ndarray]:
+        """Exact analytical VJP for linear multi-scale CTQW message_pass wrt (x, times, weights)."""
+        X = _as_finite_real_array(x, "x")
+        G = _as_finite_real_array(grad_out, "grad_out")
+        if X.ndim != G.ndim:
+            raise ValidationError("x and grad_out must have the same number of dimensions.")
+        unbatched = X.ndim == 2
+        if unbatched:
+            X = X[None, :, :]
+            G = G[None, :, :]
+        if X.ndim != 3 or X.shape[1] != self.num_nodes:
+            raise ValidationError(
+                f"x must have shape (N, F_in) or (B, N, F_in) with N={self.num_nodes}, got {X.shape}."
+            )
+        t_vec = _as_finite_real_array(times, "times").reshape(-1)
+        W = _as_finite_real_array(weights, "weights")
+        if W.ndim != 3 or W.shape[0] != t_vec.shape[0] or W.shape[1] != X.shape[2]:
+            raise ValidationError(
+                f"weights must have shape ({t_vec.shape[0]}, {X.shape[2]}, F_out), got {W.shape}."
+            )
+        if G.shape != (X.shape[0], self.num_nodes, W.shape[2]):
+            raise ValidationError(
+                f"grad_out must have shape {(X.shape[0], self.num_nodes, W.shape[2])}, got {G.shape}."
+            )
+        P, dP = self.transition_kernel(t_vec, return_jacobian=True)
+
+        grad_x = np.zeros_like(X)
+        grad_t = np.zeros_like(t_vec)
+        grad_w = np.zeros_like(W)
+        for s in range(t_vec.shape[0]):
+            PX = np.einsum("ij,bjf->bif", P[s], X)
+            grad_w[s] = np.einsum("bif,bio->fo", PX, G)
+            GW = np.einsum("bio,fo->bif", G, W[s])
+            grad_x += np.einsum("ij,bif->bjf", P[s], GW)  # P_s is symmetric
+            dPX = np.einsum("ij,bjf->bif", dP[s], X)
+            grad_t[s] = float(np.sum(dPX * GW))
+        return {
+            "x": grad_x[0] if unbatched else grad_x,
+            "times": grad_t,
+            "weights": grad_w,
+        }
+
+
+def build_torch_quantum_graph_conv(
+    operator: QuantumGraphOperator,
+    in_features: int,
+    out_features: int,
+    *,
+    init_times: tuple[float, ...] = (0.25, 1.0, 2.5),
+    learnable_times: bool = True,
+):
+    """Build a PyTorch nn.Module implementing multi-scale CTQW graph convolution with smooth autograd."""
+    import torch
+    import torch.nn as nn
+
+    spec = operator.spectrum
+
+    class TorchQuantumGraphConv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("evecs", torch.as_tensor(spec.eigenvectors, dtype=torch.float64))
+            self.register_buffer("evals", torch.as_tensor(spec.eigenvalues, dtype=torch.float64))
+            t_tensor = torch.tensor(init_times, dtype=torch.float64)
+            if learnable_times:
+                self.times = nn.Parameter(t_tensor)
+            else:
+                self.register_buffer("times", t_tensor)
+            scale = 1.0 / math.sqrt(max(in_features, 1))
+            self.weights = nn.Parameter(
+                torch.randn(len(init_times), in_features, out_features, dtype=torch.float64) * scale
+            )
+            self.bias = nn.Parameter(torch.zeros(out_features, dtype=torch.float64))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            unbatched = x.ndim == 2
+            x_in = x.unsqueeze(0) if unbatched else x
+            V = self.evecs.to(dtype=x_in.dtype, device=x_in.device)
+            lam = self.evals.to(dtype=x_in.dtype, device=x_in.device)
+            ts = self.times.to(dtype=x_in.dtype, device=x_in.device)
+            ws = self.weights.to(dtype=x_in.dtype, device=x_in.device)
+            out = torch.zeros(x_in.shape[0], V.shape[0], ws.shape[2], dtype=x_in.dtype, device=x_in.device)
+            for s in range(ts.shape[0]):
+                theta = ts[s] * lam
+                C = (V * torch.cos(theta).unsqueeze(0)) @ V.T
+                S = -(V * torch.sin(theta).unsqueeze(0)) @ V.T
+                # Smooth C^2 + S^2 avoids complex-abs NaN gradient at U_ij = 0
+                P = C * C + S * S
+                out = out + torch.einsum("ij,bjf,fo->bio", P, x_in, ws[s])
+            out = out + self.bias.to(dtype=x_in.dtype, device=x_in.device)
+            return out[0] if unbatched else out
+
+    return TorchQuantumGraphConv()
+
+
+__all__ = [
+    "LaplacianSpectrum",
+    "QuantumGraphOperator",
+    "build_torch_quantum_graph_conv",
+]

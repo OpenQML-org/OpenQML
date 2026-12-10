@@ -33,10 +33,15 @@ def decimal_integer(text, location=None):
 def unsigned_literal(text, location=None):
     if len(text) > 4096:
         raise conversion_error("EXPRESSION_LIMIT", "Integer literal is too long.", location)
-    if text.startswith('"'):
-        return int(text[1:-1], 2)
-    if text[:2].lower() in {"0x", "0o", "0b"}:
-        return int(text, 0)
+    try:
+        if text.startswith('"'):
+            if len(text) < 3 or not text.endswith('"'):
+                raise ValueError("invalid bitstring literal")
+            return int(text[1:-1], 2)
+        if text[:2].lower() in {"0x", "0o", "0b"}:
+            return int(text, 0)
+    except ValueError as exc:
+        raise conversion_error("EXPRESSION_LIMIT", "Invalid integer literal.", location) from exc
     return decimal_integer(text, location)
 
 
@@ -136,6 +141,8 @@ def expand_includes(text, include_paths, version, max_source_bytes, max_include_
     if any(not p.is_dir() for p in roots):
         raise conversion_error("INCLUDE_PATH", "Include roots must be directories.")
     remaining = max_source_bytes - len(text.encode("utf-8"))
+    if remaining < 0:
+        raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
     directive = re.compile(rf"\binclude\b(?:\s*({_STRING})\s*;)?|{_STRING}")
     standard = "qelib1.inc" if version == 2 else "stdgates.inc"
 

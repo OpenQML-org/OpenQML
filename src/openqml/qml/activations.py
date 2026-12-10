@@ -1,17 +1,45 @@
-"""Data-reuploading quantum univariate activations and modern SwiGLU/RMSNorm blocks."""
+"""Data-reuploading activation plans and modern SwiGLU/RMSNorm hybrid blocks.
+
+Provides pure-NumPy and lazy PyTorch (`.to_torch()`) implementations of
+`HybridRMSNorm` / `QuantumRMSNorm` and `HybridSwiGLU` / `QuantumSwiGLU`,
+as well as `QuantumActivationPlan`.
+"""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import MissingDependencyError, ValidationError
 from ..ir.core import CircuitBuilder, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import Parameter
 from .layers import LayerSpec
+
+
+def _import_torch() -> Any:
+    try:
+        import torch
+
+        return torch
+    except ImportError as exc:
+        raise MissingDependencyError(
+            'PyTorch is required for .to_torch(). Install with: python -m pip install "openqml[torch]".'
+        ) from exc
+
+
+def _resolve_torch_dtype(torch_mod: Any, dtype: Any) -> Any:
+    if dtype is None:
+        return torch_mod.float32
+    if isinstance(dtype, str):
+        name = dtype.replace("torch.", "")
+        if hasattr(torch_mod, name):
+            return getattr(torch_mod, name)
+        raise ValidationError(f"Unsupported torch dtype string: {dtype!r}.")
+    return dtype
 
 
 def _validate_real_scalar(
@@ -36,6 +64,17 @@ def _validate_real_scalar(
     return val
 
 
+def _validate_seed(seed: Any) -> int | None:
+    if seed is None:
+        return None
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+        raise ValidationError(f"seed must be a non-negative integer or None; got {seed!r}.")
+    sval = int(seed)
+    if sval < 0:
+        raise ValidationError(f"seed must be a non-negative integer or None; got {sval}.")
+    return sval
+
+
 def _as_finite_float_array(x: np.ndarray, name: str) -> np.ndarray:
     raw = np.asarray(x)
     if raw.dtype == np.bool_:
@@ -43,11 +82,11 @@ def _as_finite_float_array(x: np.ndarray, name: str) -> np.ndarray:
     if np.iscomplexobj(raw):
         raise ValidationError(f"{name} must be real-valued, not complex.")
     try:
-        arr = np.array(raw, dtype=np.float64, copy=True)
+        arr = np.ascontiguousarray(raw, dtype=np.float64)
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"{name} must be convertible to a real float array.") from exc
     if not np.all(np.isfinite(arr)):
-        raise ValidationError(f"Input to {name} must be finite.")
+        raise ValidationError(f"Input to {name} contains NaN or Inf values.")
     return arr
 
 
@@ -64,7 +103,7 @@ class QuantumActivationPlan:
         limit = integer(self.max_operations, "max_operations", 1)
         if outputs > 3 or 3 * depth > limit:
             raise ValidationError(
-                "A quantum activation requires 1..3 readouts and 3*depth operations."
+                "num_outputs must be between 1 and 3, and 3 * depth must not exceed max_operations."
             )
         for name, value in (("depth", depth), ("num_outputs", outputs), ("max_operations", limit)):
             object.__setattr__(self, name, value)
@@ -109,26 +148,76 @@ class QuantumActivationPlan:
         }
 
 
-class QuantumRMSNorm:
-    """Root-Mean-Square Layer Normalization with quantum-phase-safe scaling.
+def _reconstruct_torch_rmsnorm(
+    dim: int,
+    eps: float,
+    dtype_name: str,
+    gamma_np: np.ndarray,
+    training: bool,
+) -> Any:
+    """Top-level pickle reconstructor for `_TorchHybridRMSNorm`."""
+    torch = _import_torch()
+    dt = getattr(torch, dtype_name, torch.float32)
+    base = QuantumRMSNorm(dim, eps=eps)
+    base.gamma = np.ascontiguousarray(gamma_np, dtype=np.float64)
+    mod = base.to_torch(dtype=dt)
+    mod.train(training)
+    return mod
 
-    Replaces legacy LayerNorm mean-centering overhead with scale-invariant
-    RMSNorm (modern LLM standard) plus optional learnable affine gain ``gamma``.
+
+def _reconstruct_torch_swiglu(
+    in_features: int,
+    hidden_features: int,
+    out_features: int,
+    modulation: float,
+    dtype_name: str,
+    state_dict_np: dict[str, np.ndarray],
+    training: bool,
+) -> Any:
+    """Top-level pickle reconstructor for `_TorchHybridSwiGLU`."""
+    torch = _import_torch()
+    dt = getattr(torch, dtype_name, torch.float32)
+    base = QuantumSwiGLU(
+        in_features,
+        hidden_features,
+        out_features,
+        quantum_modulation=modulation,
+    )
+    mod = base.to_torch(dtype=dt)
+    mod.load_state_dict({k: torch.tensor(v, dtype=dt) for k, v in state_dict_np.items()})
+    mod.train(training)
+    return mod
+
+
+class QuantumRMSNorm:
+    """Root-Mean-Square Layer Normalization with scale-invariant affine gain `gamma`.
+
+    Aliased as `HybridRMSNorm` for zero-quantum-jargon usage.
     """
 
-    def __init__(self, dim: int, *, eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        dim: int,
+        *,
+        eps: float = 1e-6,
+        device: Any = None,
+        dtype: Any = None,
+    ) -> None:
         self.dim = integer(dim, "dim", 1)
         self.eps = _validate_real_scalar(eps, "eps", min_value=0.0, strict_min=True)
+        self.device = device
+        self.dtype = dtype
         self.gamma = np.ones(self.dim, dtype=np.float64)
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        arr = _as_finite_float_array(x, "QuantumRMSNorm")
-        if arr.ndim < 1 or arr.shape[-1] != self.dim:
-            raise ValidationError(f"Expected last dimension {self.dim}, got shape {arr.shape}.")
+        arr = _as_finite_float_array(x, "HybridRMSNorm")
+        if arr.ndim < 1 or arr.size == 0 or arr.shape[-1] != self.dim:
+            raise ValidationError(
+                f"Expected non-empty input tensor with trailing dimension {self.dim} "
+                f"(e.g. shape (batch, {self.dim})), got shape {arr.shape}."
+            )
         if not np.all(np.isfinite(self.gamma)):
-            raise ValidationError("QuantumRMSNorm gamma must contain only finite values.")
-        if arr.size == 0:
-            return arr.copy()
+            raise ValidationError("RMSNorm gamma parameter contains NaN or Inf values.")
         max_abs = np.max(np.abs(arr), axis=-1, keepdims=True)
         large = max_abs > 1e100
         if np.any(large):
@@ -142,36 +231,100 @@ class QuantumRMSNorm:
 
     __call__ = forward
 
+    def __repr__(self) -> str:
+        return f"HybridRMSNorm(dim={self.dim}, eps={self.eps})"
+
+    def to_torch(self, *, dtype: Any = None, device: Any = None) -> Any:
+        """Return a trainable, picklable `torch.nn.Module` implementing RMSNorm."""
+        torch = _import_torch()
+        nn = torch.nn
+        target_dtype = _resolve_torch_dtype(torch, self.dtype if dtype is None else dtype)
+        target_device = self.device if device is None else device
+        dim = self.dim
+        eps = self.eps
+        gamma_np = self.gamma.copy()
+
+        class _TorchHybridRMSNorm(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dim = dim
+                self.eps = eps
+                self.gamma = nn.Parameter(torch.tensor(gamma_np, dtype=target_dtype))
+
+            def forward(self, x: Any) -> Any:
+                if not isinstance(x, torch.Tensor) or not x.is_floating_point():
+                    raise ValidationError(
+                        f"Expected floating-point torch.Tensor of shape (batch, {self.dim})."
+                    )
+                if x.ndim < 1 or x.numel() == 0 or x.shape[-1] != self.dim:
+                    raise ValidationError(
+                        f"Expected non-empty input tensor with trailing dimension {self.dim} "
+                        f"(e.g. shape (batch, {self.dim})), got shape {tuple(x.shape)}."
+                    )
+                x_c = x.contiguous()
+                rms = torch.sqrt(torch.mean(x_c * x_c, dim=-1, keepdim=True) + self.eps)
+                g = self.gamma.to(dtype=x_c.dtype, device=x_c.device)
+                return (x_c / rms) * g
+
+            def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+                g_np = self.gamma.detach().cpu().to(torch.float64).contiguous().numpy()
+                dt_name = str(self.gamma.dtype).replace("torch.", "")
+                return (
+                    _reconstruct_torch_rmsnorm,
+                    (self.dim, self.eps, dt_name, g_np, bool(self.training)),
+                )
+
+            def extra_repr(self) -> str:
+                return f"dim={self.dim}, eps={self.eps}"
+
+        mod = _TorchHybridRMSNorm()
+        if target_device is not None:
+            mod = mod.to(device=target_device)
+        return mod
+
 
 class QuantumSwiGLU:
-    """Modern SwiGLU gated feed-forward block with quantum phase modulation.
+    """Modern SwiGLU gated feed-forward block with periodic phase modulation.
 
-    Computes ``W_down (SiLU(W_gate x) * (W_up x) * (1 + alpha * cos(W_q x)))``,
-    combining modern LLM SwiGLU gating with periodic quantum interference
-    modulation and exact analytical gradients.
+    Computes ``W_down (SiLU(W_gate x) * (W_up x) * (1 + alpha * cos(W_phase x)))``.
+    Aliased as `HybridSwiGLU` for zero-quantum-jargon usage.
     """
 
     def __init__(
         self,
         in_features: int,
-        hidden_features: int,
+        hidden_features: int | None = None,
         out_features: int | None = None,
         *,
+        hidden_dim: int | None = None,
+        modulation: float | None = None,
         quantum_modulation: float = 0.25,
         seed: int | None = 42,
+        device: Any = None,
+        dtype: Any = None,
     ) -> None:
         self.in_features = integer(in_features, "in_features", 1)
-        self.hidden_features = integer(hidden_features, "hidden_features", 1)
+        if hidden_features is not None and hidden_dim is not None and hidden_features != hidden_dim:
+            raise ValidationError(
+                f"Conflicting hidden sizes: hidden_features={hidden_features} vs hidden_dim={hidden_dim}."
+            )
+        hid = hidden_features if hidden_features is not None else hidden_dim
+        if hid is None:
+            raise ValidationError("Must specify hidden_features (or hidden_dim) as a positive integer.")
+        self.hidden_features = integer(hid, "hidden_features", 1)
+        self.hidden_dim = self.hidden_features
         self.out_features = (
             self.in_features if out_features is None else integer(out_features, "out_features", 1)
         )
-        self.quantum_modulation = _validate_real_scalar(quantum_modulation, "quantum_modulation")
-        if seed is not None and (
-            isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer))
-        ):
-            raise ValidationError(f"seed must be an integer or None; got {type(seed).__name__}.")
+        mod_val = quantum_modulation if modulation is None else modulation
+        self.quantum_modulation = _validate_real_scalar(mod_val, "modulation")
+        self.modulation = self.quantum_modulation
+        validated_seed = _validate_seed(seed)
+        self.seed = validated_seed
+        self.device = device
+        self.dtype = dtype
 
-        rng = np.random.default_rng(seed)
+        rng = np.random.default_rng(validated_seed)
         scale_in = 1.0 / np.sqrt(self.in_features)
         scale_hid = 1.0 / np.sqrt(self.hidden_features)
         self.w_gate = rng.normal(0.0, scale_in, size=(self.in_features, self.hidden_features))
@@ -185,13 +338,12 @@ class QuantumSwiGLU:
         return 1.0 / (1.0 + np.exp(-z_clip))
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        arr = _as_finite_float_array(x, "QuantumSwiGLU")
-        if arr.ndim < 1 or arr.shape[-1] != self.in_features:
+        arr = _as_finite_float_array(x, "HybridSwiGLU")
+        if arr.ndim < 1 or arr.size == 0 or arr.shape[-1] != self.in_features:
             raise ValidationError(
-                f"Expected last dimension {self.in_features}, got shape {arr.shape}."
+                f"Expected non-empty input tensor with trailing dimension {self.in_features} "
+                f"(e.g. shape (batch, {self.in_features})), got shape {arr.shape}."
             )
-        if arr.size == 0:
-            return np.empty(arr.shape[:-1] + (self.out_features,), dtype=np.float64)
         max_abs = float(np.max(np.abs(arr)))
         if max_abs > 1e70:
             scale = max_abs / 1e70
@@ -211,9 +363,101 @@ class QuantumSwiGLU:
 
     __call__ = forward
 
+    def __repr__(self) -> str:
+        return (
+            f"HybridSwiGLU(in_features={self.in_features}, hidden_dim={self.hidden_features}, "
+            f"out_features={self.out_features}, modulation={self.quantum_modulation})"
+        )
+
+    def to_torch(self, *, dtype: Any = None, device: Any = None) -> Any:
+        """Return a trainable, picklable `torch.nn.Module` implementing HybridSwiGLU."""
+        torch = _import_torch()
+        nn = torch.nn
+        target_dtype = _resolve_torch_dtype(torch, self.dtype if dtype is None else dtype)
+        target_device = self.device if device is None else device
+
+        in_f = self.in_features
+        hid_f = self.hidden_features
+        out_f = self.out_features
+        mod_val = self.quantum_modulation
+        w_gate_np = self.w_gate.copy()
+        w_up_np = self.w_up.copy()
+        w_phase_np = self.w_phase.copy()
+        w_down_np = self.w_down.copy()
+
+        class _TorchHybridSwiGLU(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.in_features = in_f
+                self.hidden_features = hid_f
+                self.hidden_dim = hid_f
+                self.out_features = out_f
+                self.modulation = mod_val
+                self.w_gate = nn.Parameter(torch.tensor(w_gate_np, dtype=target_dtype))
+                self.w_up = nn.Parameter(torch.tensor(w_up_np, dtype=target_dtype))
+                self.w_phase = nn.Parameter(torch.tensor(w_phase_np, dtype=target_dtype))
+                self.w_down = nn.Parameter(torch.tensor(w_down_np, dtype=target_dtype))
+
+            def forward(self, x: Any) -> Any:
+                if not isinstance(x, torch.Tensor) or not x.is_floating_point():
+                    raise ValidationError(
+                        f"Expected floating-point torch.Tensor of shape (batch, {self.in_features})."
+                    )
+                if x.ndim < 1 or x.numel() == 0 or x.shape[-1] != self.in_features:
+                    raise ValidationError(
+                        f"Expected non-empty input tensor with trailing dimension {self.in_features} "
+                        f"(e.g. shape (batch, {self.in_features})), got shape {tuple(x.shape)}."
+                    )
+                x_c = x.contiguous()
+                dt = x_c.dtype
+                dev = x_c.device
+                g_pre = x_c @ self.w_gate.to(dtype=dt, device=dev)
+                silu_g = nn.functional.silu(g_pre)
+                up = x_c @ self.w_up.to(dtype=dt, device=dev)
+                mod = 1.0 + self.modulation * torch.cos(x_c @ self.w_phase.to(dtype=dt, device=dev))
+                hidden = silu_g * up * mod
+                return hidden @ self.w_down.to(dtype=dt, device=dev)
+
+            def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+                sd_np = {
+                    k: v.detach().cpu().to(torch.float64).contiguous().numpy()
+                    for k, v in self.state_dict().items()
+                }
+                dt_name = str(self.w_gate.dtype).replace("torch.", "")
+                return (
+                    _reconstruct_torch_swiglu,
+                    (
+                        self.in_features,
+                        self.hidden_features,
+                        self.out_features,
+                        self.modulation,
+                        dt_name,
+                        sd_np,
+                        bool(self.training),
+                    ),
+                )
+
+            def extra_repr(self) -> str:
+                return (
+                    f"in_features={self.in_features}, hidden_dim={self.hidden_features}, "
+                    f"out_features={self.out_features}, modulation={self.modulation}"
+                )
+
+        mod = _TorchHybridSwiGLU()
+        if target_device is not None:
+            mod = mod.to(device=target_device)
+        return mod
+
+
+# Zero-quantum-jargon aliases
+HybridRMSNorm = QuantumRMSNorm
+HybridSwiGLU = QuantumSwiGLU
+
 
 __all__ = [
     "QuantumActivationPlan",
     "QuantumRMSNorm",
     "QuantumSwiGLU",
+    "HybridRMSNorm",
+    "HybridSwiGLU",
 ]

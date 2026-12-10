@@ -1,0 +1,1574 @@
+"""High-level quantitative finance interfaces for OpenQML.
+
+Provides classical-first portfolio optimization, alpha signal modeling, and
+tail-risk estimation without exposing quantum circuit or Hamiltonian terminology.
+Heavy optional frameworks (such as PyTorch) are imported strictly lazily.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+import math
+from typing import Any
+
+import numpy as np
+
+from ..errors import ValidationError
+from ..ir.core import Circuit, Parameter
+from ..ir.observables import PauliString
+from ..qml.unified_hybrid import UnifiedHybridLayer
+from ..sim.dense import statevector
+from .df_dro import solve_deadzone_projection
+from .quantum import CardinalityProblem
+from .quantum_portfolio import (
+    RecursiveQAOAPlan,
+    WarmStartCVaRQAOAPlan,
+    warm_start_relaxation,
+)
+
+_PRIMES_QMC = (
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37,
+    41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+    97, 101, 103, 107, 109, 113,
+)
+
+_VALID_OPTIMIZER_MODES = ("auto", "cardinality", "born", "hybrid", "continuous")
+_CAPACITY_SPECS = {
+    "small": (2, 1),
+    "medium": (4, 2),
+    "large": (5, 2),
+}
+
+_HALF_PI = 0.5 * math.pi
+
+
+def _norm_ppf_vec(p: np.ndarray) -> np.ndarray:
+    """Vectorized Acklam inverse standard normal CDF (accurate to ~1.15e-9)."""
+    arr = np.minimum(np.maximum(np.asarray(p, dtype=np.float64), 1e-12), 1.0 - 1e-12)
+    a0, a1, a2, a3, a4, a5 = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b0, b1, b2, b3, b4 = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c0, c1, c2, c3, c4, c5 = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d0, d1, d2, d3 = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    plow = 0.02425
+    phigh = 1.0 - plow
+    out = np.empty_like(arr)
+    low = arr < plow
+    high = arr > phigh
+    mid = ~(low | high)
+
+    if np.any(low):
+        q = np.sqrt(-2.0 * np.log(arr[low]))
+        out[low] = (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5) / (
+            (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        )
+    if np.any(mid):
+        q = arr[mid] - 0.5
+        r = q * q
+        out[mid] = ((((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5) * q) / (
+            ((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0
+        )
+    if np.any(high):
+        q = np.sqrt(-2.0 * np.log(1.0 - arr[high]))
+        out[high] = -(((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5) / (
+            (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        )
+    return out
+
+
+@lru_cache(maxsize=64)
+def _halton_sequence(n_points: int, dim: int) -> np.ndarray:
+    """Generate a deterministic Halton low-discrepancy sequence in (0, 1)^(n_points, dim)."""
+    if dim > len(_PRIMES_QMC):
+        raise ValidationError(
+            f"Low-discrepancy sampler supports up to {len(_PRIMES_QMC)} dimensions; got {dim}."
+        )
+    out = np.empty((n_points, dim), dtype=np.float64)
+    indices = np.arange(1, n_points + 1, dtype=np.int64)
+    for d in range(dim):
+        base = _PRIMES_QMC[d]
+        f = 1.0
+        r = np.zeros(n_points, dtype=np.float64)
+        idx = indices.copy()
+        while np.any(idx > 0):
+            f /= base
+            r += f * (idx % base)
+            idx //= base
+        out[:, d] = r
+    out.setflags(write=False)
+    return out
+
+
+def _validate_seed(seed: Any) -> int | None:
+    if seed is None:
+        return None
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+        raise ValidationError("seed must be None or a non-negative integer.")
+    sval = int(seed)
+    if sval < 0:
+        raise ValidationError(f"seed must be >= 0; got {sval}.")
+    return sval
+
+
+def _validate_real(value: Any, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValidationError(f"{name} must be a finite real number.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValidationError(f"{name} must be finite; got {fval}.")
+    return fval
+
+
+def _prices_to_returns(prices: Any, name: str = "prices", *, allow_1d: bool = False) -> np.ndarray:
+    raw = np.asarray(prices)
+    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+        raise ValidationError(f"{name} must be a real numeric array.")
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a numeric array.") from exc
+    if arr.ndim == 1:
+        if not allow_1d:
+            raise ValidationError(f"{name} must be a 2D array of shape (T, N) with T >= 3.")
+        if arr.shape[0] < 3:
+            raise ValidationError(f"{name} must contain at least 3 price observations.")
+    elif arr.ndim == 2:
+        if arr.shape[0] < 3 or arr.shape[1] < 1:
+            raise ValidationError(f"{name} must have shape (T, N) with T >= 3 and N >= 1.")
+    else:
+        raise ValidationError(f"{name} must be 1D or 2D; got shape {arr.shape}.")
+    if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+        raise ValidationError(f"{name} must contain only finite strictly positive prices.")
+    return np.diff(arr, axis=0) / arr[:-1]
+
+
+def _validate_cov_matrix(cov: Any, name: str = "cov") -> np.ndarray:
+    raw = np.asarray(cov)
+    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+        raise ValidationError(f"{name} must be a real numeric 2D array.")
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a numeric 2D array.") from exc
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or arr.shape[0] < 1:
+        raise ValidationError(f"{name} must be a non-empty square (N, N) covariance matrix.")
+    if not np.all(np.isfinite(arr)):
+        raise ValidationError(f"{name} contains NaN or Inf values.")
+    if not np.allclose(arr, arr.T, atol=1e-6, rtol=1e-5):
+        raise ValidationError(f"{name} must be symmetric.")
+    sym = 0.5 * (arr + arr.T)
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    if float(np.min(eigvals)) < -1e-6 * max(1.0, float(np.max(np.abs(eigvals)))):
+        raise ValidationError(f"{name} must be positive semi-definite.")
+    floor = max(1e-8, 1e-10 * float(np.mean(np.maximum(np.diag(sym), 0.0))))
+    reg = (eigvecs * np.maximum(eigvals, floor)[None, :]) @ eigvecs.T
+    return 0.5 * (reg + reg.T)
+
+
+def _validate_2d_returns(returns: Any, name: str = "returns", *, min_rows: int = 2) -> np.ndarray:
+    raw = np.asarray(returns)
+    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+        raise ValidationError(f"{name} must be a real numeric 2D array.")
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a numeric 2D array.") from exc
+    if arr.ndim != 2 or arr.shape[0] < min_rows or arr.shape[1] < 1:
+        raise ValidationError(
+            f"{name} must have shape (T, N) with T >= {min_rows} and N >= 1; got {arr.shape}."
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValidationError(f"{name} contains NaN or Inf values.")
+    return arr
+
+
+def _empirical_cvar_sorted(sorted_l: np.ndarray, confidence: float = 0.95) -> float:
+    """Exact Rockafellar-Uryasev empirical CVaR on an already-sorted 1D loss array."""
+    n = sorted_l.shape[0]
+    tail_mass = (1.0 - confidence) * n
+    n_full = int(math.floor(tail_mass))
+    frac = tail_mass - n_full
+    if n_full == 0:
+        return float(sorted_l[-1])
+    if frac <= 1e-15 or n_full >= n:
+        return float(np.mean(sorted_l[-n_full:]))
+    tail_sum = float(np.sum(sorted_l[-n_full:])) + frac * float(sorted_l[-n_full - 1])
+    return float(tail_sum / tail_mass)
+
+
+def _empirical_cvar(losses: np.ndarray, confidence: float = 0.95) -> float:
+    """Exact Rockafellar-Uryasev empirical CVaR at the given confidence level."""
+    sorted_l = np.sort(np.asarray(losses, dtype=np.float64).reshape(-1))
+    return _empirical_cvar_sorted(sorted_l, confidence=confidence)
+
+
+def _quantile_sorted(sorted_arr: np.ndarray, q: float) -> float:
+    """Exact linear-interpolated quantile on a pre-sorted 1D array (matches np.quantile)."""
+    pos = q * (sorted_arr.shape[0] - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(sorted_arr[lo])
+    frac = pos - lo
+    return float(sorted_arr[lo] * (1.0 - frac) + sorted_arr[hi] * frac)
+
+
+def _safe_std(arr: np.ndarray, *, axis: int | None = None, ddof: int = 1) -> np.ndarray | float:
+    """Overflow-safe sample standard deviation for extreme-scale financial series."""
+    a = np.asarray(arr, dtype=np.float64)
+    mean = np.mean(a, axis=axis, keepdims=True)
+    diff = a - mean
+    scale = np.max(np.abs(diff), axis=axis, keepdims=True)
+    safe_scale = np.where(scale > 0.0, scale, 1.0)
+    scaled_std = np.std(diff / safe_scale, axis=axis, ddof=ddof)
+    out = scaled_std * np.squeeze(scale, axis=axis) if axis is not None else float(scaled_std * float(np.asarray(scale).item()))
+    return out
+
+
+def _shrunk_covariance(
+    returns: np.ndarray,
+    shrinkage: float | None = None,
+    *,
+    mean: np.ndarray | None = None,
+) -> np.ndarray:
+    """Well-conditioned shrinkage covariance (analytical OAS when shrinkage is None)."""
+    t_len, n = returns.shape
+    mu = np.mean(returns, axis=0) if mean is None else mean
+    r_c = returns - mu
+    max_abs = float(np.max(np.abs(r_c)))
+    if max_abs > 1e100:
+        r_scaled = r_c / max_abs
+        cov = ((r_scaled.T @ r_scaled) / float(t_len - 1)) * (max_abs * max_abs)
+    else:
+        cov = (r_c.T @ r_c) / float(t_len - 1)
+    cov = 0.5 * (cov + cov.T)
+    diag_vals = np.maximum(np.diag(cov).copy(), 0.0)
+    mean_diag = float(np.mean(diag_vals)) if diag_vals.size else 0.0
+    if shrinkage is None:
+        # Oracle Approximating Shrinkage (Chen et al., IEEE TSP 2010) toward diagonal target
+        if n <= 1 or mean_diag <= 1e-18:
+            alpha = 0.05
+        else:
+            tr_s = float(np.sum(diag_vals))
+            tr_s2 = float(np.sum(cov * cov))
+            num = (1.0 - 2.0 / n) * tr_s2 + tr_s * tr_s
+            den = (t_len + 1.0 - 2.0 / n) * (tr_s2 - (tr_s * tr_s) / n)
+            alpha = 0.95 if den <= 1e-18 else float(np.clip(num / den, 0.02, 0.95))
+    else:
+        alpha = float(np.clip(shrinkage, 0.0, 1.0))
+    cov *= 1.0 - alpha
+    jitter = max(1e-8, 1e-10 * mean_diag)
+    idx = np.arange(n)
+    cov[idx, idx] = diag_vals + jitter
+    return cov
+
+
+@dataclass(frozen=True)
+class PortfolioAllocation:
+    """Optimized portfolio allocation with risk and diversification metrics."""
+
+    weights: np.ndarray
+    expected_return: float
+    volatility: float
+    cvar_95: float
+    sharpe: float
+    effective_n: float
+    mode_used: str
+    is_quantum_path: bool = False
+
+    def summary(self) -> str:
+        """Return a concise classical portfolio summary string."""
+        active = int(np.sum(np.asarray(self.weights) > 1e-6))
+        mode_label = self.mode_used
+        return (
+            f"PortfolioAllocation(mode={mode_label}, active_assets={active}, "
+            f"expected_return={self.expected_return:.6f}, volatility={self.volatility:.6f}, "
+            f"sharpe={self.sharpe:.3f}, cvar_95={self.cvar_95:.6f}, effective_n={self.effective_n:.2f})"
+        )
+
+    def __str__(self) -> str:
+        return self.summary()
+
+    def __repr__(self) -> str:
+        return self.summary()
+
+
+@dataclass(frozen=True)
+class QuantBacktestSummary:
+    """Rolling out-of-sample portfolio backtest summary (net of transaction costs & weight drift)."""
+
+    cumulative_return: float
+    annualized_return: float
+    volatility: float
+    sharpe: float
+    max_drawdown: float
+    calmar: float
+    avg_turnover: float
+    win_rate: float
+    equity_curve: np.ndarray
+    gross_cumulative_return: float = 0.0
+    total_transaction_costs: float = 0.0
+    transaction_cost_bps: float = 10.0
+    slippage_bps: float = 0.0
+    periods_per_year: int = 252
+    risk_free_rate: float = 0.0
+
+    def summary(self) -> str:
+        """Return a concise classical backtest performance summary."""
+        return (
+            f"QuantBacktestSummary(net_cumulative_return={self.cumulative_return:.4%}, "
+            f"gross_cumulative_return={self.gross_cumulative_return:.4%}, "
+            f"annualized_return={self.annualized_return:.4%}, volatility={self.volatility:.4%}, "
+            f"sharpe={self.sharpe:.3f}, max_drawdown={self.max_drawdown:.4%}, "
+            f"avg_turnover={self.avg_turnover:.4f}, total_tc={self.total_transaction_costs:.4%}, "
+            f"cost_bps={self.transaction_cost_bps + self.slippage_bps:.1f}, win_rate={self.win_rate:.2%})"
+        )
+
+    def __str__(self) -> str:
+        return self.summary()
+
+    def __repr__(self) -> str:
+        return self.summary()
+
+
+@dataclass(frozen=True)
+class RiskSnapshot:
+    """Tail-risk and dispersion snapshot estimated via classical randomized QMC (with optional IQAE simulation)."""
+
+    var: float
+    cvar: float
+    volatility: float
+    tail_ratio: float
+    qmc_std_error: float
+    confidence: float
+    execution_path: str = "classical_qmc"
+    iqae_cvar: float | None = None
+    quantum_oracle_queries: int = 0
+
+    @property
+    def confidence_level(self) -> float:
+        """Alias for ``confidence``."""
+        return self.confidence
+
+    @property
+    def std_error(self) -> float:
+        """Standard error of the tail-risk estimate."""
+        return self.qmc_std_error
+
+    def summary(self) -> str:
+        """Return a concise classical tail-risk summary string."""
+        return (
+            f"RiskSnapshot(confidence_level={self.confidence:.2%}, var={self.var:.6f}, "
+            f"cvar={self.cvar:.6f}, volatility={self.volatility:.6f}, "
+            f"tail_ratio={self.tail_ratio:.3f}, std_error={self.qmc_std_error:.6f})"
+        )
+
+    def __str__(self) -> str:
+        return self.summary()
+
+    def __repr__(self) -> str:
+        return self.summary()
+
+
+class QuantPortfolioOptimizer:
+    """Portfolio optimizer with cardinality and turnover constraints."""
+
+    def __init__(
+        self,
+        risk_aversion: float = 1.0,
+        max_weight: float = 0.35,
+        min_weight: float = 0.0,
+        turnover_penalty: float = 0.01,
+        cardinality: int | None = None,
+        mode: str = "auto",
+        seed: int | None = None,
+    ) -> None:
+        if isinstance(risk_aversion, (bool, np.bool_)) or not isinstance(
+            risk_aversion, (int, float, np.floating, np.integer)
+        ):
+            raise ValidationError("risk_aversion must be a finite positive number.")
+        risk_aversion_f = float(risk_aversion)
+        if not math.isfinite(risk_aversion_f) or risk_aversion_f <= 0.0:
+            raise ValidationError("risk_aversion must be strictly positive.")
+
+        min_w = _validate_real(min_weight, "min_weight")
+        max_w = _validate_real(max_weight, "max_weight")
+        if min_w < 0.0 or max_w > 1.0 or min_w > max_w:
+            raise ValidationError("Require 0.0 <= min_weight <= max_weight <= 1.0.")
+
+        tp = _validate_real(turnover_penalty, "turnover_penalty")
+        if tp < 0.0:
+            raise ValidationError("turnover_penalty must be non-negative and finite.")
+
+        if cardinality is not None:
+            if (
+                isinstance(cardinality, (bool, np.bool_))
+                or not isinstance(cardinality, (int, np.integer))
+                or int(cardinality) < 1
+            ):
+                raise ValidationError("cardinality must be None or a positive integer.")
+            cardinality = int(cardinality)
+
+        if not isinstance(mode, str) or mode not in _VALID_OPTIMIZER_MODES:
+            raise ValidationError(
+                f"mode must be one of {_VALID_OPTIMIZER_MODES}; got {mode!r}."
+            )
+        if mode == "cardinality" and cardinality is None:
+            raise ValidationError("cardinality must be provided when mode='cardinality'.")
+
+        self.risk_aversion = risk_aversion_f
+        self.max_weight = max_w
+        self.min_weight = min_w
+        self.turnover_penalty = tp
+        self.cardinality = cardinality
+        self.mode = mode
+        self.seed = _validate_seed(seed)
+
+    def __repr__(self) -> str:
+        return (
+            f"QuantPortfolioOptimizer(risk_aversion={self.risk_aversion}, "
+            f"min_weight={self.min_weight}, max_weight={self.max_weight}, "
+            f"turnover_penalty={self.turnover_penalty}, cardinality={self.cardinality}, "
+            f"mode={self.mode!r})"
+        )
+
+    def _born_prior(
+        self,
+        returns: np.ndarray | None,
+        mu: np.ndarray,
+        cov: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Compute permutation-equivariant correlation-coupled quantum Born + Ising ZZ prior."""
+        n = mu.shape[0]
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
+        if n == 1:
+            return np.ones(1, dtype=np.float64)
+        if cov is not None:
+            cov_mat = cov
+            std = np.sqrt(np.maximum(np.diag(cov_mat), 1e-12))
+        elif returns is not None:
+            std = np.asarray(_safe_std(returns, axis=0, ddof=1), dtype=np.float64)
+            cov_mat = np.cov(returns, rowvar=False, ddof=1) if n > 1 else np.array([[std[0] ** 2]])
+        else:
+            std = np.ones(n, dtype=np.float64)
+            cov_mat = np.eye(n, dtype=np.float64)
+        denom = np.outer(np.maximum(std, 1e-8), np.maximum(std, 1e-8))
+        corr = np.clip(cov_mat / denom, -1.0, 1.0)
+        z_sig = np.minimum(np.maximum(mu / np.maximum(std, 1e-8), -3.0), 3.0)
+
+        def _eval_symmetric_ising(idx_list: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            m = idx_list.shape[0]
+            c = Circuit(m)
+            for q in range(m):
+                zq = float(z_sig[idx_list[q]])
+                c = c.ry(_HALF_PI * math.tanh(zq), q)
+                c = c.rz(0.4 * zq, q)
+            for q1 in range(m):
+                i1 = int(idx_list[q1])
+                for q2 in range(q1 + 1, m):
+                    i2 = int(idx_list[q2])
+                    rho = float(corr[i1, i2])
+                    if abs(rho) > 1e-3:
+                        c = c.rzz(0.6 * rho, q1, q2)
+            for q in range(m):
+                zq = float(z_sig[idx_list[q]])
+                c = c.rx(0.35, q)
+                c = c.ry(0.3 * math.tanh(zq), q)
+
+            sv = np.asarray(statevector(c), dtype=np.complex128)
+            probs = np.real(np.conj(sv) * sv)
+            basis = np.arange(1 << m, dtype=np.int64)
+            z_signs = np.empty((m, 1 << m), dtype=np.float64)
+            marg = np.empty(m, dtype=np.float64)
+            for q in range(m):
+                bit = (basis >> (m - 1 - q)) & 1
+                z_signs[q] = np.where(bit == 1, -1.0, 1.0)
+                marg[q] = float(np.sum(probs[bit == 1]))
+            return marg, (probs, z_signs)
+
+        if n <= 10:
+            marg, (probs, z_signs) = _eval_symmetric_ising(np.arange(n, dtype=np.int64))
+            zz_mat = (z_signs * probs[None, :]) @ z_signs.T
+            zz_penalty = np.zeros(n, dtype=np.float64)
+            for i in range(n):
+                acc = 0.0
+                for j in range(n):
+                    if i == j:
+                        continue
+                    acc += max(float(zz_mat[i, j]) * float(corr[i, j]), 0.0)
+                zz_penalty[i] = acc / max(n - 1, 1)
+        else:
+            # Permutation-equivariant local star neighborhood per asset
+            m = 6
+            marg = np.empty(n, dtype=np.float64)
+            zz_penalty = np.zeros(n, dtype=np.float64)
+            for i in range(n):
+                others = [j for j in range(n) if j != i]
+                others.sort(key=lambda j: (-abs(float(corr[i, j])), -float(z_sig[j])))
+                peers = np.array([i] + others[: m - 1], dtype=np.int64)
+                m_local, (probs_l, z_signs_l) = _eval_symmetric_ising(peers)
+                marg[i] = m_local[0]
+                acc = 0.0
+                for qj in range(1, peers.shape[0]):
+                    zz_exp = float(np.sum(probs_l * z_signs_l[0] * z_signs_l[qj]))
+                    acc += max(zz_exp * float(corr[i, int(peers[qj])]), 0.0)
+                zz_penalty[i] = acc / max(peers.shape[0] - 1, 1)
+
+        prior = np.maximum(marg, 1e-12) * np.exp(-0.5 * zz_penalty)
+        s = float(prior.sum())
+        return prior / s if s > 1e-15 else np.full(n, 1.0 / n, dtype=np.float64)
+
+    def _solve_continuous_subspace(
+        self,
+        mu_sub: np.ndarray,
+        cov_sub: np.ndarray,
+        w_prev_sub: np.ndarray,
+        *,
+        max_iter: int = 100,
+        min_weight: float | None = None,
+    ) -> np.ndarray:
+        """FISTA-accelerated proximal gradient descent with exact L1-turnover deadzone projection."""
+        k = mu_sub.shape[0]
+        if k == 1:
+            return np.array([1.0], dtype=np.float64)
+        eigs = np.linalg.eigvalsh(cov_sub)
+        max_eig = max(float(eigs[-1]), 0.0)
+        ra = self.risk_aversion
+        tp = self.turnover_penalty
+        # Compute step_ra = ra / lip and step = 1 / lip without overflowing ra * max_eig.
+        ra_eig = ra * max_eig
+        if max_eig > 0.0 and (not math.isfinite(ra_eig) or ra_eig > 1e-6):
+            step_ra = 1.0 / max_eig
+            step = step_ra / ra
+        else:
+            step = 1e6
+            step_ra = ra * step
+        step_tp = step * tp
+
+        min_w = self.min_weight if min_weight is None else float(min_weight)
+        max_w = self.max_weight
+
+        # Skip redundant initial projection if w_prev_sub is already box-simplex feasible
+        if (
+            float(w_prev_sub.min()) >= min_w - 1e-12
+            and float(w_prev_sub.max()) <= max_w + 1e-12
+            and abs(float(w_prev_sub.sum()) - 1.0) <= 1e-12
+        ):
+            w = w_prev_sub.copy()
+        else:
+            w = np.minimum(np.maximum(w_prev_sub, min_w), max_w)
+            s = float(w.sum())
+            w = np.full(k, 1.0 / k, dtype=np.float64) if s <= 1e-15 else (w / s)
+            w = solve_deadzone_projection(
+                w,
+                w_prev_sub,
+                budget=1.0,
+                lower=min_w,
+                upper=max_w,
+                tc_costs=1.0,
+                tc_penalty=0.0,
+            ).weights
+
+        y_acc = w.copy()
+        t_fista = 1.0
+
+        for _ in range(max_iter):
+            step_grad = step_ra * (cov_sub @ y_acc) - step * mu_sub
+            w_next = solve_deadzone_projection(
+                y_acc - step_grad,
+                w_prev_sub,
+                budget=1.0,
+                lower=min_w,
+                upper=max_w,
+                tc_costs=1.0,
+                tc_penalty=step_tp,
+            ).weights
+            diff = w_next - w
+            if float(np.linalg.norm(diff)) < 1e-10:
+                w = w_next
+                break
+            # Adaptive gradient restart ensures monotonic convergence
+            if float(np.dot(y_acc - w_next, diff)) > 0.0:
+                t_fista = 1.0
+                y_acc = w_next.copy()
+            else:
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_fista * t_fista))
+                y_acc = w_next + ((t_fista - 1.0) / t_next) * diff
+                t_fista = t_next
+            w = w_next
+        return w
+
+    def _select_cardinality_support(
+        self,
+        mu: np.ndarray,
+        cov: np.ndarray,
+        k: int,
+        w_prev: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, str, np.ndarray | None]:
+        """Select optimal K-asset support via OpenQML QAOA / RQAOA with classical dominance guard.
+
+        Returns ``(support, mode_used, precomputed_w_sub)`` so callers do not re-solve the
+        continuous subspace QP that was already evaluated during dominance comparison.
+        """
+        n = mu.shape[0]
+        if k == n:
+            return np.arange(n, dtype=np.int64), "cardinality_full", None
+        q_mat = (0.5 * self.risk_aversion / (k * k)) * cov
+        q_mat = 0.5 * (q_mat + q_mat.T)
+        b_vec = -mu / float(k)
+        problem = CardinalityProblem(q_mat, b_vec, k)
+        ws = None
+        if n <= 12:
+            plan = WarmStartCVaRQAOAPlan(problem, depth=2, cvar_alpha=0.2, mixer="warm_start")
+            res = plan.solve(max_evals=60)
+            bits = np.asarray(res.best_bitstring, dtype=np.int64)
+            mode_used = "cardinality_qaoa"
+            ws = plan.warm_start
+        else:
+            plan = RecursiveQAOAPlan(problem, cutoff_size=6)
+            res = plan.solve()
+            bits = np.asarray(res.bitstring, dtype=np.int64)
+            mode_used = "cardinality_rqaoa"
+
+        support = np.flatnonzero(bits == 1)
+        if ws is None:
+            ws = warm_start_relaxation(problem)
+        classical_support = np.sort(np.argsort(-ws.relaxed_weights)[:k])
+        if support.shape[0] != k:
+            return classical_support, "cardinality_classical_fallback", None
+
+        if not np.array_equal(support, classical_support):
+            wp = np.full(n, 1.0 / n, dtype=np.float64) if w_prev is None else w_prev
+
+            def _solve_and_obj(supp: np.ndarray) -> tuple[np.ndarray, float]:
+                mu_s = mu[supp]
+                cov_s = cov[np.ix_(supp, supp)]
+                w_s = self._solve_continuous_subspace(mu_s, cov_s, wp[supp])
+                obj = (
+                    0.5 * self.risk_aversion * float(w_s @ cov_s @ w_s)
+                    - float(np.dot(mu_s, w_s))
+                    + self.turnover_penalty * float(np.sum(np.abs(w_s - wp[supp])))
+                )
+                return w_s, obj
+
+            w_cl, obj_cl = _solve_and_obj(classical_support)
+            w_q, obj_q = _solve_and_obj(support)
+            if obj_cl + 1e-12 < obj_q:
+                return classical_support, "cardinality_classical_fallback", w_cl
+            return support, mode_used, w_q
+
+        return support, mode_used, None
+
+    def optimize(
+        self,
+        returns: Any = None,
+        *,
+        expected_returns: Any = None,
+        cov: Any = None,
+        prices: Any = None,
+        prev_weights: Any = None,
+    ) -> PortfolioAllocation:
+        """Compute constrained portfolio weights from returns, prices, or covariance."""
+        n_sources = sum(x is not None for x in (returns, cov, prices))
+        if n_sources != 1:
+            raise ValidationError("Supply exactly one of returns, prices, or cov.")
+
+        r: np.ndarray | None = None
+        if prices is not None:
+            r = _prices_to_returns(prices, "prices", allow_1d=False)
+        elif returns is not None:
+            r = _validate_2d_returns(returns, "returns", min_rows=2)
+
+        if r is not None:
+            _, n = r.shape
+            r_mean = np.mean(r, axis=0)
+            cov_mat = _shrunk_covariance(r, mean=r_mean)
+            if expected_returns is None:
+                mu = r_mean
+            else:
+                raw_mu = np.asarray(expected_returns)
+                if raw_mu.dtype == np.bool_ or np.iscomplexobj(raw_mu):
+                    raise ValidationError("expected_returns must be a finite real numeric vector.")
+                mu = np.asarray(raw_mu, dtype=np.float64).reshape(-1)
+                if mu.shape != (n,) or not np.all(np.isfinite(mu)):
+                    raise ValidationError(f"expected_returns must be a finite vector of length {n}.")
+        else:
+            cov_mat = _validate_cov_matrix(cov, "cov")
+            n = cov_mat.shape[0]
+            if expected_returns is None:
+                mu = np.zeros(n, dtype=np.float64)
+            else:
+                raw_mu = np.asarray(expected_returns)
+                if raw_mu.dtype == np.bool_ or np.iscomplexobj(raw_mu):
+                    raise ValidationError("expected_returns must be a finite real numeric vector.")
+                mu = np.asarray(raw_mu, dtype=np.float64).reshape(-1)
+                if mu.shape != (n,) or not np.all(np.isfinite(mu)):
+                    raise ValidationError(f"expected_returns must be a finite vector of length {n}.")
+
+        if prev_weights is None:
+            w_prev = np.full(n, 1.0 / n, dtype=np.float64)
+        else:
+            raw_pw = np.asarray(prev_weights)
+            if raw_pw.dtype == np.bool_ or np.iscomplexobj(raw_pw):
+                raise ValidationError("prev_weights must be a finite real numeric vector.")
+            w_prev = np.asarray(raw_pw, dtype=np.float64).reshape(-1)
+            if w_prev.shape != (n,) or not np.all(np.isfinite(w_prev)):
+                raise ValidationError(f"prev_weights must be a finite vector of length {n}.")
+
+        if self.cardinality is not None:
+            k = self.cardinality
+            if k > n:
+                raise ValidationError(
+                    f"cardinality ({k}) cannot exceed number of assets ({n})."
+                )
+            if k * self.min_weight > 1.0 + 1e-12 or k * self.max_weight < 1.0 - 1e-12:
+                raise ValidationError(
+                    f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] for cardinality={k}."
+                )
+        else:
+            if n * self.min_weight > 1.0 + 1e-12 or n * self.max_weight < 1.0 - 1e-12:
+                raise ValidationError(
+                    f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] for {n} assets."
+                )
+
+        is_quantum_path = False
+        if self.mode == "continuous" or (self.mode == "auto" and self.cardinality is None):
+            # Pure classical exact FISTA on convex QP (never claimed as quantum-enhanced)
+            if self.cardinality is not None:
+                w_full = self._solve_continuous_subspace(mu, cov_mat, w_prev, min_weight=0.0)
+                support = np.sort(np.lexsort((-mu, -np.round(w_full, 12)))[: self.cardinality])
+                w_sub = self._solve_continuous_subspace(
+                    mu[support],
+                    cov_mat[np.ix_(support, support)],
+                    w_prev[support],
+                )
+                w = np.zeros(n, dtype=np.float64)
+                w[support] = w_sub
+                mode_used = "continuous_cardinality"
+            else:
+                w = self._solve_continuous_subspace(mu, cov_mat, w_prev)
+                mode_used = "continuous"
+        elif self.mode == "cardinality" or (self.mode == "auto" and self.cardinality is not None):
+            assert self.cardinality is not None
+            support, mode_used, w_sub = self._select_cardinality_support(
+                mu, cov_mat, self.cardinality, w_prev
+            )
+            if w_sub is None:
+                w_sub = self._solve_continuous_subspace(
+                    mu[support],
+                    cov_mat[np.ix_(support, support)],
+                    w_prev[support],
+                )
+            w = np.zeros(n, dtype=np.float64)
+            w[support] = w_sub
+            is_quantum_path = mode_used in {"cardinality_qaoa", "cardinality_rqaoa"}
+        elif self.mode == "hybrid":
+            prior = self._born_prior(r, mu, cov_mat)
+            mu_scale = max(float(np.std(mu)), 1e-6)
+            mu_eff = mu + 0.20 * mu_scale * (prior - 1.0 / n)
+            is_quantum_path = True
+            if self.cardinality is not None:
+                support, _, _ = self._select_cardinality_support(
+                    mu, cov_mat, self.cardinality, w_prev
+                )
+                w_sub = self._solve_continuous_subspace(
+                    mu_eff[support],
+                    cov_mat[np.ix_(support, support)],
+                    w_prev[support],
+                )
+                w = np.zeros(n, dtype=np.float64)
+                w[support] = w_sub
+                mode_used = "hybrid_cardinality"
+            else:
+                w = self._solve_continuous_subspace(mu_eff, cov_mat, w_prev)
+                mode_used = "hybrid_continuous"
+        else:  # self.mode == "born"
+            prior = self._born_prior(r, mu, cov_mat)
+            mu_scale = max(float(np.std(mu)), 1e-6)
+            mu_eff = mu + 0.20 * mu_scale * (prior - 1.0 / n)
+            is_quantum_path = True
+            if self.cardinality is not None:
+                w_full = self._solve_continuous_subspace(mu_eff, cov_mat, w_prev, min_weight=0.0)
+                support = np.sort(
+                    np.lexsort((-prior, -mu_eff, -np.round(w_full, 12)))[: self.cardinality]
+                )
+                w_sub = self._solve_continuous_subspace(
+                    mu_eff[support],
+                    cov_mat[np.ix_(support, support)],
+                    w_prev[support],
+                )
+                w = np.zeros(n, dtype=np.float64)
+                w[support] = w_sub
+                mode_used = "born_cardinality"
+            else:
+                w = self._solve_continuous_subspace(mu_eff, cov_mat, w_prev)
+                mode_used = "born_continuous"
+
+        exp_ret = float(np.dot(mu, w))
+        vol = math.sqrt(max(float(w @ cov_mat @ w), 0.0))
+        if r is not None:
+            port_ret = r @ w
+            cvar_95 = _empirical_cvar(-port_ret, confidence=0.95)
+        else:
+            # Exact Gaussian CVaR_95 = -mu + sigma * phi(z_0.95) / 0.05
+            cvar_95 = -exp_ret + vol * 2.0627128075074274
+        sharpe = (exp_ret / vol) * math.sqrt(252.0) if vol > 1e-12 else 0.0
+        eff_n = 1.0 / max(float(np.dot(w, w)), 1e-12)
+
+        return PortfolioAllocation(
+            weights=w,
+            expected_return=exp_ret,
+            volatility=vol,
+            cvar_95=cvar_95,
+            sharpe=sharpe,
+            effective_n=eff_n,
+            mode_used=mode_used,
+            is_quantum_path=is_quantum_path,
+        )
+
+    def backtest(
+        self,
+        returns: Any,
+        *,
+        rebalance_every: int = 20,
+        lookback: int = 60,
+        transaction_cost_bps: float = 10.0,
+        slippage_bps: float = 0.0,
+        risk_free_rate: float = 0.0,
+        periods_per_year: int = 252,
+    ) -> QuantBacktestSummary:
+        """Run a rolling-window out-of-sample portfolio backtest with weight drift and transaction costs.
+
+        Between rebalances, asset weights drift naturally with realized returns rather than
+        assuming costless daily rebalancing. On each rebalance date, one-way proportional
+        transaction costs plus slippage are deducted multiplicatively from realized NAV.
+        """
+        if (
+            isinstance(rebalance_every, (bool, np.bool_))
+            or not isinstance(rebalance_every, (int, np.integer))
+            or int(rebalance_every) < 1
+        ):
+            raise ValidationError("rebalance_every must be a positive integer.")
+        if (
+            isinstance(lookback, (bool, np.bool_))
+            or not isinstance(lookback, (int, np.integer))
+            or int(lookback) < 5
+        ):
+            raise ValidationError("lookback must be an integer >= 5.")
+        tc_bps = _validate_real(transaction_cost_bps, "transaction_cost_bps")
+        if tc_bps < 0.0:
+            raise ValidationError("transaction_cost_bps must be non-negative.")
+        slip_bps = _validate_real(slippage_bps, "slippage_bps")
+        if slip_bps < 0.0:
+            raise ValidationError("slippage_bps must be non-negative.")
+        rf_ann = _validate_real(risk_free_rate, "risk_free_rate")
+        if (
+            isinstance(periods_per_year, (bool, np.bool_))
+            or not isinstance(periods_per_year, (int, np.integer))
+            or int(periods_per_year) < 1
+        ):
+            raise ValidationError("periods_per_year must be a positive integer.")
+
+        r = _validate_2d_returns(returns, "returns", min_rows=2)
+        t_len, n = r.shape
+        reb = int(rebalance_every)
+        lb = int(lookback)
+        ppy = float(int(periods_per_year))
+        if t_len <= lb:
+            raise ValidationError(
+                f"lookback ({lb}) must be strictly less than returns length ({t_len})."
+            )
+
+        cost_rate = (tc_bps + slip_bps) / 10_000.0
+        w_curr = np.full(n, 1.0 / n, dtype=np.float64)
+        n_oos = t_len - lb
+        oos_net_returns = np.empty(n_oos, dtype=np.float64)
+        oos_gross_returns = np.empty(n_oos, dtype=np.float64)
+        turnovers: list[float] = []
+        total_tc = 0.0
+
+        for t in range(lb, t_len, reb):
+            alloc = self.optimize(r[t - lb : t], prev_weights=w_curr)
+            w_new = np.asarray(alloc.weights, dtype=np.float64)
+            # Two-way L1 traded notional against drifted weights; cost_rate is per-side bps
+            l1_turnover = float(np.sum(np.abs(w_new - w_curr)))
+            turnovers.append(l1_turnover)
+            tc_frac = min(l1_turnover * cost_rate, 0.999999)
+            total_tc += tc_frac
+
+            w_hold = w_new.copy()
+            end_t = min(t + reb, t_len)
+            for d in range(t, end_t):
+                r_d = r[d]
+                gross_r = float(np.dot(r_d, w_hold))
+                oos_gross_returns[d - lb] = gross_r
+                if d == t and tc_frac > 0.0:
+                    oos_net_returns[d - lb] = (1.0 - tc_frac) * (1.0 + gross_r) - 1.0
+                else:
+                    oos_net_returns[d - lb] = gross_r
+                # Simulate natural weight drift over the holding period
+                grown = w_hold * np.maximum(1.0 + r_d, 0.0)
+                denom = float(np.sum(grown))
+                if denom > 1e-12:
+                    w_hold = grown / denom
+            w_curr = w_hold
+
+        equity = np.cumprod(np.maximum(1.0 + oos_net_returns, 0.0))
+        gross_equity = np.cumprod(np.maximum(1.0 + oos_gross_returns, 0.0))
+        cum_ret = float(equity[-1] - 1.0)
+        gross_cum_ret = float(gross_equity[-1] - 1.0)
+        if equity[-1] > 0.0:
+            ann_ret = float(equity[-1] ** (ppy / n_oos) - 1.0)
+        else:
+            ann_ret = -1.0
+        std_r = float(np.std(oos_net_returns, ddof=1)) if n_oos > 1 else 0.0
+        vol = std_r * math.sqrt(ppy)
+        mean_r = float(np.mean(oos_net_returns))
+        rf_per_period = (1.0 + rf_ann) ** (1.0 / ppy) - 1.0 if rf_ann > -1.0 else 0.0
+        sharpe = ((mean_r - rf_per_period) / std_r) * math.sqrt(ppy) if std_r > 1e-12 else 0.0
+
+        peaks = np.maximum.accumulate(equity)
+        drawdowns = (peaks - equity) / np.maximum(peaks, 1e-12)
+        max_dd = float(drawdowns.max())
+        calmar = (
+            float(ann_ret / max(max_dd, 1e-12))
+            if max_dd > 1e-12
+            else (0.0 if ann_ret == 0.0 else float("inf"))
+        )
+        avg_to = float(np.mean(turnovers)) if turnovers else 0.0
+        win_rate = float(np.mean(oos_net_returns > 0.0))
+
+        return QuantBacktestSummary(
+            cumulative_return=cum_ret,
+            annualized_return=ann_ret,
+            volatility=vol,
+            sharpe=sharpe,
+            max_drawdown=max_dd,
+            calmar=calmar,
+            avg_turnover=avg_to,
+            win_rate=win_rate,
+            equity_curve=equity,
+            gross_cumulative_return=gross_cum_ret,
+            total_transaction_costs=total_tc,
+            transaction_cost_bps=tc_bps,
+            slippage_bps=slip_bps,
+            periods_per_year=int(periods_per_year),
+            risk_free_rate=rf_ann,
+        )
+
+
+@lru_cache(maxsize=8)
+def _alpha_circuit_template(
+    capacity: str,
+) -> tuple[Circuit, tuple[Parameter, ...], tuple[Parameter, ...], tuple[PauliString, ...]]:
+    """Build and cache immutable alpha signal circuit template per capacity."""
+    n_q, depth = _CAPACITY_SPECS[capacity]
+    in_params = tuple(Parameter(f"in_{q}") for q in range(n_q))
+    w_params_list: list[Parameter] = []
+    c = Circuit(n_q)
+    for l_idx in range(depth):
+        for q in range(n_q):
+            c = c.ry(in_params[q], q)
+        for q in range(n_q):
+            p_ry = Parameter(f"w_{l_idx}_{q}_ry")
+            p_rz = Parameter(f"w_{l_idx}_{q}_rz")
+            w_params_list.extend([p_ry, p_rz])
+            c = c.rz(p_rz, q).ry(p_ry, q)
+        for q in range(n_q - 1):
+            c = c.cx(q, q + 1)
+        if n_q > 2:
+            c = c.cx(n_q - 1, 0)
+    obs = tuple(
+        PauliString("".join("Z" if i == q else "I" for i in range(n_q))) for q in range(n_q)
+    )
+    return c, in_params, tuple(w_params_list), obs
+
+
+def _build_alpha_hybrid_layer(capacity: str, seed: int | None) -> UnifiedHybridLayer:
+    c, in_params, w_params, obs = _alpha_circuit_template(capacity)
+    return UnifiedHybridLayer(c, in_params, w_params, obs, seed=seed)
+
+
+def _reconstruct_torch_quant_alpha(
+    capacity: str,
+    seed: int | None,
+    in_dim: int | None,
+    dtype_name: str,
+    state_dict_np: dict[str, np.ndarray],
+    has_stats: bool,
+    training: bool,
+) -> Any:
+    """Top-level pickle reconstructor for `_TorchQuantAlphaModule`."""
+    import torch
+
+    dt = getattr(torch, dtype_name, torch.float32)
+    sig = QuantAlphaSignal(capacity=capacity, seed=seed)
+    if has_stats and "feat_mean" in state_dict_np and "feat_std" in state_dict_np:
+        sig._feat_mean = state_dict_np["feat_mean"].copy()
+        sig._feat_std = state_dict_np["feat_std"].copy()
+    mod = sig.to_torch(n_features=in_dim, dtype=dt)
+    if state_dict_np:
+        mod.load_state_dict({k: torch.tensor(v, dtype=dt) for k, v in state_dict_np.items()})
+    mod.train(training)
+    return mod
+
+
+class QuantAlphaSignal:
+    """Bounded nonlinear alpha factor signal with native PyTorch integration."""
+
+    def __init__(
+        self,
+        lookback: int = 20,
+        capacity: str = "medium",
+        epochs: int = 25,
+        lr: float = 0.05,
+        seed: int | None = None,
+    ) -> None:
+        if (
+            isinstance(lookback, (bool, np.bool_))
+            or not isinstance(lookback, (int, np.integer))
+            or int(lookback) < 1
+        ):
+            raise ValidationError("lookback must be a positive integer.")
+        if not isinstance(capacity, str) or capacity not in _CAPACITY_SPECS:
+            raise ValidationError(
+                f"capacity must be one of {tuple(_CAPACITY_SPECS.keys())}; got {capacity!r}."
+            )
+        if (
+            isinstance(epochs, (bool, np.bool_))
+            or not isinstance(epochs, (int, np.integer))
+            or int(epochs) < 1
+        ):
+            raise ValidationError("epochs must be a positive integer.")
+        lr_f = _validate_real(lr, "lr")
+        if lr_f <= 0.0:
+            raise ValidationError("lr must be strictly positive and finite.")
+
+        self.lookback = int(lookback)
+        self.capacity = capacity
+        self.epochs = int(epochs)
+        self.lr = lr_f
+        self.seed = _validate_seed(seed)
+
+        self._hybrid_layer = _build_alpha_hybrid_layer(capacity, self.seed)
+        self._n_q = self._hybrid_layer.num_inputs
+        self._q_weights = self._hybrid_layer.init_weights.copy()
+
+        self.n_features_: int | None = None
+        self._feat_mean: np.ndarray | None = None
+        self._feat_std: np.ndarray | None = None
+        self._proj_w: np.ndarray | None = None
+        self._proj_b: np.ndarray | None = None
+        self._head_w: np.ndarray | None = None
+        self._head_b: float = 0.0
+        self._fitted = False
+
+    def __repr__(self) -> str:
+        return (
+            f"QuantAlphaSignal(lookback={self.lookback}, capacity={self.capacity!r}, "
+            f"epochs={self.epochs}, lr={self.lr}, fitted={self._fitted})"
+        )
+
+    def _validate_features(self, features: Any) -> np.ndarray:
+        raw = np.asarray(features)
+        if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+            raise ValidationError("features must be a finite real numeric array.")
+        try:
+            x = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("features must be a finite numeric array.") from exc
+        if x.ndim == 1:
+            x = x[:, None]
+        if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
+            raise ValidationError(
+                f"features must have shape (T, D) with T >= 1, D >= 1; got {x.shape}."
+            )
+        if not np.all(np.isfinite(x)):
+            raise ValidationError("features contains NaN or Inf values.")
+        return x
+
+    def fit(self, features: Any, forward_returns: Any) -> QuantAlphaSignal:
+        """Fit the bounded nonlinear alpha signal to historical factor features and forward returns."""
+        x = self._validate_features(features)
+        raw_y = np.asarray(forward_returns)
+        if raw_y.dtype == np.bool_ or np.iscomplexobj(raw_y):
+            raise ValidationError("forward_returns must be a finite 1D real numeric array.")
+        try:
+            y = np.asarray(raw_y, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("forward_returns must be a finite 1D numeric array.") from exc
+        if y.shape[0] != x.shape[0] or y.shape[0] < 3:
+            raise ValidationError("forward_returns length must match features rows (and >= 3).")
+        if not np.all(np.isfinite(y)):
+            raise ValidationError("forward_returns contains NaN or Inf values.")
+
+        t_len, n_feat = x.shape
+        self.n_features_ = n_feat
+        self._feat_mean = np.mean(x, axis=0)
+        self._feat_std = np.maximum(np.asarray(_safe_std(x, axis=0, ddof=1), dtype=np.float64), 1e-6)
+        x_norm = (x - self._feat_mean) / self._feat_std
+
+        y_std = float(_safe_std(y, ddof=1))
+        y_target = np.tanh((y - float(np.mean(y))) / max(y_std, 1e-8))
+
+        rng = np.random.default_rng(self.seed)
+        scale_in = 1.0 / math.sqrt(max(n_feat, 1))
+        w_in = rng.normal(0.0, scale_in, size=(n_feat, self._n_q)).astype(np.float64)
+        b_in = np.zeros(self._n_q, dtype=np.float64)
+        q_w = rng.uniform(-0.2, 0.2, size=self._hybrid_layer.num_weights).astype(np.float64)
+        w_out = rng.normal(0.0, 0.5 / math.sqrt(self._n_q), size=self._n_q).astype(np.float64)
+        b_out = 0.0
+
+        # Adam optimizer state over [w_in, b_in, q_w, w_out, b_out]
+        params = [w_in, b_in, q_w, w_out, np.array([b_out], dtype=np.float64)]
+        m_state = [np.zeros_like(p) for p in params]
+        v_state = [np.zeros_like(p) for p in params]
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+
+        layer = self._hybrid_layer
+        plan = layer.plan
+        in_names = layer.input_parameters
+        w_names = layer.weight_parameters
+        num_in = layer.num_inputs
+        num_w = layer.num_weights
+        w_cols = [np.empty(t_len, dtype=np.float64) for _ in range(num_w)]
+        bindings: dict[str, np.ndarray] = {w_names[j]: w_cols[j] for j in range(num_w)}
+        inv_t = 1.0 / float(t_len)
+        x_norm_t = np.ascontiguousarray(x_norm.T)
+
+        for epoch in range(1, self.epochs + 1):
+            pre = x_norm @ params[0] + params[1]
+            th = np.tanh(pre)
+            u = _HALF_PI * th
+
+            for i in range(num_in):
+                bindings[in_names[i]] = u[:, i]
+            qw_cur = params[2]
+            for j in range(num_w):
+                w_cols[j].fill(float(qw_cur[j]))
+
+            q_out = np.asarray(plan.expectations(bindings, batch_size=t_len), dtype=np.float64)
+            raw = q_out @ params[3] + float(params[4][0])
+            y_pred = np.tanh(raw)
+
+            err = y_pred - y_target
+            d_raw = (err * (1.0 - y_pred * y_pred)) * inv_t
+            g_w_out = q_out.T @ d_raw + 1e-4 * params[3]
+            g_b_out = np.array([float(d_raw.sum())], dtype=np.float64)
+            d_q_out = d_raw[:, None] * params[3][None, :]
+
+            vjp_all = np.asarray(
+                plan.vjp(bindings, d_q_out, batch_size=t_len),
+                dtype=np.float64,
+            )
+            d_u = vjp_all[:, :num_in]
+            d_qw = np.sum(vjp_all[:, num_in:], axis=0)
+
+            d_pre = d_u * (_HALF_PI * (1.0 - th * th))
+            g_w_in = x_norm_t @ d_pre + 1e-4 * params[0]
+            g_b_in = np.sum(d_pre, axis=0)
+            g_qw = d_qw + 1e-4 * qw_cur
+
+            grads = (g_w_in, g_b_in, g_qw, g_w_out, g_b_out)
+            inv_bc1 = 1.0 / (1.0 - beta1**epoch)
+            inv_bc2 = 1.0 / (1.0 - beta2**epoch)
+            for i in range(5):
+                g = grads[i]
+                m_i = m_state[i]
+                v_i = v_state[i]
+                m_i *= beta1
+                m_i += (1.0 - beta1) * g
+                v_i *= beta2
+                v_i += (1.0 - beta2) * (g * g)
+                params[i] -= self.lr * (m_i * inv_bc1) / (np.sqrt(v_i * inv_bc2) + eps)
+
+        self._proj_w = params[0].copy()
+        self._proj_b = params[1].copy()
+        self._q_weights = params[2].copy()
+        self._head_w = params[3].copy()
+        self._head_b = float(params[4][0])
+        self._fitted = True
+        return self
+
+    def predict(self, features: Any) -> np.ndarray:
+        """Predict bounded factor alpha scores in [-1, 1]."""
+        if not self._fitted or self._proj_w is None or self._proj_b is None or self._head_w is None:
+            raise ValidationError(
+                "QuantAlphaSignal must be fitted via .fit() before calling .predict()."
+            )
+        x = self._validate_features(features)
+        if x.shape[1] != self.n_features_:
+            raise ValidationError(f"Expected {self.n_features_} features; got {x.shape[1]}.")
+        assert self._feat_mean is not None and self._feat_std is not None
+        x_norm = (x - self._feat_mean) / self._feat_std
+        u = _HALF_PI * np.tanh(x_norm @ self._proj_w + self._proj_b)
+        q_out = self._hybrid_layer.forward(u, self._q_weights)
+        raw = q_out @ self._head_w + self._head_b
+        return np.minimum(np.maximum(np.tanh(raw), -1.0), 1.0)
+
+    def information_coefficient(self, features: Any, forward_returns: Any) -> float:
+        """Compute Pearson Information Coefficient (IC) between predicted signals and forward returns."""
+        preds = self.predict(features)
+        raw_y = np.asarray(forward_returns)
+        if raw_y.dtype == np.bool_ or np.iscomplexobj(raw_y):
+            raise ValidationError("forward_returns must be a finite 1D real numeric array.")
+        try:
+            y = np.asarray(raw_y, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("forward_returns must be a finite 1D numeric array.") from exc
+        if y.shape[0] != preds.shape[0]:
+            raise ValidationError("forward_returns length must match features rows.")
+        if not np.all(np.isfinite(y)):
+            raise ValidationError("forward_returns contains NaN or Inf values.")
+        p_c = preds - float(np.mean(preds))
+        y_c = y - float(np.mean(y))
+        denom = float(np.linalg.norm(p_c) * np.linalg.norm(y_c))
+        if denom <= 1e-15:
+            return 0.0
+        return float(np.dot(p_c, y_c) / denom)
+
+    def to_torch(self, *, n_features: int | None = None, dtype: Any = None) -> Any:
+        """Return a trainable PyTorch nn.Module wrapping the nonlinear factor model."""
+        try:
+            import torch
+            import torch.nn as nn
+        except ImportError as exc:
+            from ..errors import MissingDependencyError
+
+            raise MissingDependencyError(
+                'PyTorch is required for QuantAlphaSignal.to_torch(). Install with: pip install "openqml[torch]".'
+            ) from exc
+
+        target_dtype = torch.float32 if dtype is None else dtype
+        if n_features is not None:
+            if (
+                isinstance(n_features, (bool, np.bool_))
+                or not isinstance(n_features, (int, np.integer))
+                or int(n_features) < 1
+            ):
+                raise ValidationError("n_features must be a positive integer.")
+            in_dim: int | None = int(n_features)
+        else:
+            in_dim = self.n_features_
+
+        hybrid_layer = self._hybrid_layer
+        init_qw = self._q_weights.copy()
+        n_q = self._n_q
+        cap = self.capacity
+        seed_val = self.seed
+
+        proj_w = self._proj_w
+        proj_b = self._proj_b
+        head_w = self._head_w
+        head_b = self._head_b
+        feat_mean = self._feat_mean
+        feat_std = self._feat_std
+
+        class _TorchQuantAlphaModule(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self._capacity = cap
+                self._seed = seed_val
+                self._in_dim = in_dim
+                if in_dim is None:
+                    self.input_proj = nn.LazyLinear(n_q, dtype=target_dtype)
+                else:
+                    self.input_proj = nn.Linear(in_dim, n_q, dtype=target_dtype)
+                    if proj_w is not None and proj_b is not None and proj_w.shape == (in_dim, n_q):
+                        with torch.no_grad():
+                            self.input_proj.weight.copy_(
+                                torch.tensor(proj_w.T, dtype=target_dtype)
+                            )
+                            self.input_proj.bias.copy_(torch.tensor(proj_b, dtype=target_dtype))
+                self.quantum_layer = hybrid_layer.to_torch_layer(
+                    init_weights=init_qw, dtype=target_dtype
+                )
+                self.readout = nn.Linear(n_q, 1, dtype=target_dtype)
+                if head_w is not None:
+                    with torch.no_grad():
+                        self.readout.weight.copy_(
+                            torch.tensor(head_w[None, :], dtype=target_dtype)
+                        )
+                        self.readout.bias.copy_(torch.tensor([head_b], dtype=target_dtype))
+                if (
+                    feat_mean is not None
+                    and feat_std is not None
+                    and (in_dim is None or feat_mean.shape[0] == in_dim)
+                ):
+                    self.register_buffer("feat_mean", torch.tensor(feat_mean, dtype=target_dtype))
+                    self.register_buffer("feat_std", torch.tensor(feat_std, dtype=target_dtype))
+                else:
+                    self.feat_mean = None
+                    self.feat_std = None
+
+            def forward(self, x: Any) -> Any:
+                orig_dtype = x.dtype
+                proj_dtype = self.input_proj.weight.dtype
+                x_c = x.to(dtype=proj_dtype)
+                if self.feat_mean is not None and self.feat_std is not None:
+                    x_c = (x_c - self.feat_mean.to(dtype=proj_dtype, device=x_c.device)) / self.feat_std.to(
+                        dtype=proj_dtype, device=x_c.device
+                    )
+                u = _HALF_PI * torch.tanh(self.input_proj(x_c))
+                q_out = self.quantum_layer(u)
+                return torch.tanh(self.readout(q_out.to(dtype=proj_dtype))).to(dtype=orig_dtype)
+
+            def extra_repr(self) -> str:
+                return f"in_features={self._in_dim}, capacity={self._capacity!r}"
+
+            def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+                resolved_in = self._in_dim
+                if resolved_in is None and not isinstance(
+                    self.input_proj.weight, nn.parameter.UninitializedParameter
+                ):
+                    resolved_in = int(self.input_proj.weight.shape[1])
+                sd_np: dict[str, np.ndarray] = {}
+                for k, v in self.state_dict().items():
+                    if isinstance(v, nn.parameter.UninitializedParameter):
+                        continue
+                    sd_np[k] = v.detach().cpu().to(torch.float64).contiguous().numpy()
+                dt_name = str(self.readout.weight.dtype).replace("torch.", "")
+                has_stats = self.feat_mean is not None and self.feat_std is not None
+                return (
+                    _reconstruct_torch_quant_alpha,
+                    (
+                        self._capacity,
+                        self._seed,
+                        resolved_in,
+                        dt_name,
+                        sd_np,
+                        has_stats,
+                        bool(self.training),
+                    ),
+                )
+
+        return _TorchQuantAlphaModule()
+
+
+class QuantRiskEstimator:
+    """Tail-risk estimator using classical randomized low-discrepancy QMC sampling.
+
+    By default (``method="classical"``), computes exact empirical/QMC VaR and CVaR without
+    redundant quantum amplitude re-encoding. Set ``method="iqae_simulation"`` only when
+    explicitly benchmarking simulated Iterative Quantum Amplitude Estimation (IQAE) oracle
+    query complexity.
+    """
+
+    def __init__(
+        self,
+        confidence: float = 0.95,
+        n_paths: int = 2048,
+        seed: int | None = None,
+        *,
+        confidence_level: float | None = None,
+        method: str = "classical",
+    ) -> None:
+        raw_conf = confidence if confidence_level is None else confidence_level
+        conf = _validate_real(raw_conf, "confidence")
+        if not (0.5 < conf < 1.0):
+            raise ValidationError("confidence must lie strictly in (0.5, 1.0).")
+        if (
+            isinstance(n_paths, (bool, np.bool_))
+            or not isinstance(n_paths, (int, np.integer))
+            or int(n_paths) < 64
+        ):
+            raise ValidationError("n_paths must be an integer >= 64.")
+        if not isinstance(method, str) or method not in {"classical", "iqae_simulation"}:
+            raise ValidationError("method must be 'classical' or 'iqae_simulation'.")
+        self.confidence = conf
+        self.n_paths = int(n_paths)
+        self.seed = _validate_seed(seed)
+        self.method = method
+
+    def __repr__(self) -> str:
+        return (
+            f"QuantRiskEstimator(confidence_level={self.confidence}, "
+            f"n_paths={self.n_paths}, method={self.method!r})"
+        )
+
+    def estimate(
+        self,
+        returns: Any = None,
+        *,
+        weights: Any = None,
+        prices: Any = None,
+    ) -> RiskSnapshot:
+        """Estimate VaR, CVaR, volatility, tail ratio, and estimation standard error."""
+        if (returns is None) == (prices is None):
+            raise ValidationError("Supply either returns or prices.")
+        if prices is not None:
+            arr = _prices_to_returns(prices, "prices", allow_1d=True)
+        else:
+            raw = np.asarray(returns)
+            if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+                raise ValidationError("returns must be a finite real numeric array.")
+            try:
+                arr = np.asarray(raw, dtype=np.float64)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("returns must be a finite numeric array.") from exc
+        if arr.ndim == 1:
+            if arr.shape[0] < 5:
+                raise ValidationError("1D returns must contain at least 5 observations.")
+            if not np.all(np.isfinite(arr)):
+                raise ValidationError("returns contains NaN or Inf values.")
+            port_returns = arr
+        elif arr.ndim == 2:
+            if arr.shape[0] < 5 or arr.shape[1] < 1:
+                raise ValidationError("2D returns must have shape (T, N) with T >= 5 and N >= 1.")
+            if not np.all(np.isfinite(arr)):
+                raise ValidationError("returns contains NaN or Inf values.")
+            if weights is None:
+                port_returns = np.mean(arr, axis=1)
+            else:
+                raw_w = np.asarray(weights)
+                if raw_w.dtype == np.bool_ or np.iscomplexobj(raw_w):
+                    raise ValidationError("weights must be a finite real numeric vector.")
+                w_vec = np.asarray(raw_w, dtype=np.float64).reshape(-1)
+                if w_vec.shape != (arr.shape[1],) or not np.all(np.isfinite(w_vec)):
+                    raise ValidationError(
+                        f"weights must be a finite vector of length {arr.shape[1]}."
+                    )
+                port_returns = arr @ w_vec
+        else:
+            raise ValidationError(f"returns must be 1D or 2D; got shape {arr.shape}.")
+
+        sorted_r = np.sort(port_returns)
+        t_len = sorted_r.shape[0]
+        grid_p = (np.arange(t_len, dtype=np.float64) + 0.5) / float(t_len)
+        mean_emp = float(np.mean(port_returns))
+        vol_emp = float(np.std(port_returns, ddof=1))
+
+        # Vectorized Cranley-Patterson shifted Halton QMC across all batches
+        n_batches = 8
+        batch_size = max(16, self.n_paths // n_batches)
+        rng = np.random.default_rng(self.seed)
+        base_u = _halton_sequence(batch_size, 1)[:, 0]
+        shifts = rng.uniform(0.0, 1.0, size=n_batches)
+
+        u_all = np.mod(base_u[None, :] + shifts[:, None], 1.0)
+        u_all = np.minimum(np.maximum(u_all, 1e-6), 1.0 - 1e-6)
+        sim_all = np.interp(u_all, grid_p, sorted_r)
+
+        # Apply vectorized Gaussian tail smoothing ONLY on extreme quantiles (~4% of points)
+        tail_mask = (u_all < 0.02) | (u_all > 0.98)
+        if np.any(tail_mask):
+            z_tail = _norm_ppf_vec(u_all[tail_mask])
+            gauss_r = mean_emp + vol_emp * z_tail
+            sim_all[tail_mask] = 0.7 * sim_all[tail_mask] + 0.3 * gauss_r
+
+        # Single sort per batch computes VaR, CVaR, upper_q, and lower_q simultaneously
+        sim_sorted = np.sort(sim_all, axis=1)
+        batch_vols = np.std(sim_all, axis=1, ddof=1)
+        conf = self.confidence
+        one_minus_conf = 1.0 - conf
+
+        batch_vars = np.empty(n_batches, dtype=np.float64)
+        batch_cvars = np.empty(n_batches, dtype=np.float64)
+        batch_tails = np.empty(n_batches, dtype=np.float64)
+
+        for b in range(n_batches):
+            sr = sim_sorted[b]
+            losses_sorted = -sr[::-1]
+            var_b = _quantile_sorted(losses_sorted, conf)
+            cvar_b = max(_empirical_cvar_sorted(losses_sorted, confidence=conf), var_b)
+            batch_vars[b] = var_b
+            batch_cvars[b] = cvar_b
+            upper_q = _quantile_sorted(sr, conf)
+            lower_q = _quantile_sorted(sr, one_minus_conf)
+            batch_tails[b] = max(upper_q, 0.0) / max(abs(lower_q), 1e-12)
+
+        var_est = float(np.mean(batch_vars))
+        cvar_qmc = max(float(np.mean(batch_cvars)), var_est)
+        vol_est = float(np.mean(batch_vols))
+        tail_est = float(np.mean(batch_tails))
+        qmc_se = float(np.std(batch_cvars, ddof=1) / math.sqrt(n_batches))
+
+        iqae_cvar: float | None = None
+        oracle_queries = 0
+        execution_path = "classical_qmc"
+
+        if self.method == "iqae_simulation":
+            execution_path = "iqae_simulation"
+            losses_flat = np.sort(-sim_all.reshape(-1))
+            tail_excess = np.maximum(losses_flat - var_est, 0.0)
+            max_excess = float(np.max(tail_excess))
+            if max_excess > 1e-12:
+                from .rough_vol_iqae import IterativeQuantumAmplitudeEstimator
+
+                bin_edges = np.array_split(tail_excess / max_excess, 4)
+                bin_amps = [float(np.mean(b)) for b in bin_edges]
+                qc = Circuit(3).h(0).h(1)
+                for idx_b, amp in enumerate(bin_amps):
+                    theta_b = 2.0 * math.asin(math.sqrt(min(max(amp, 0.0), 1.0)))
+                    if theta_b > 1e-9:
+                        if (idx_b & 2) == 0:
+                            qc = qc.x(0)
+                        if (idx_b & 1) == 0:
+                            qc = qc.x(1)
+                        half_t = 0.5 * theta_b
+                        qc = qc.cry(half_t, 1, 2).cx(0, 1).cry(-half_t, 1, 2).cx(0, 1).cry(half_t, 0, 2)
+                        if (idx_b & 1) == 0:
+                            qc = qc.x(1)
+                        if (idx_b & 2) == 0:
+                            qc = qc.x(0)
+                iqae = IterativeQuantumAmplitudeEstimator(
+                    epsilon=0.015, alpha=0.05, shots_per_round=64, max_iterations=40, seed=self.seed
+                )
+                iqae_res = iqae.estimate(qc, objective_qubit=2)
+                oracle_queries = int(iqae_res.oracle_queries)
+                iqae_cvar = max(
+                    var_est + (float(iqae_res.amplitude) * max_excess) / max(1.0 - conf, 1e-6),
+                    var_est,
+                )
+            else:
+                iqae_cvar = cvar_qmc
+
+        return RiskSnapshot(
+            var=var_est,
+            cvar=cvar_qmc,
+            volatility=vol_est,
+            tail_ratio=tail_est,
+            qmc_std_error=qmc_se,
+            confidence=self.confidence,
+            execution_path=execution_path,
+            iqae_cvar=iqae_cvar,
+            quantum_oracle_queries=oracle_queries,
+        )
+
+
+__all__ = [
+    "PortfolioAllocation",
+    "QuantAlphaSignal",
+    "QuantBacktestSummary",
+    "QuantPortfolioOptimizer",
+    "QuantRiskEstimator",
+    "RiskSnapshot",
+]

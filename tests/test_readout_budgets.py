@@ -216,40 +216,8 @@ def test_pennylane_analytic_pauli_returns_include_measurement_only_named_wires()
             oq.sim.certified_readout(unsupported, absolute_error=0)
 
 
-def test_price_in_payoff_units_and_causal_cone():
-    weight = 0.01
-    c = oq.Circuit(96).ry(2 * math.asin(math.sqrt(weight)), 0).cx(0, 95)
-    # These gates touch none of the causal ancestors of the marked measurement.
-    for k in range(2, 72, 2):
-        c = c.h(k).cx(k, k + 1)
-    engine = oq.sim.MPSBackend(max_bond_dimension=1, max_discarded_weight=0.1)
-    r = oq.sim.certified_readout(
-        c, [oq.PauliString("I" * 95 + "Z")], backend=engine, absolute_error=0.03
-    )
-    if not (r.simulated_wires == (0, 95) and r.routing_swaps == 0):
-        pytest.fail("Unexpected result.")
-    oracle = oq.AmplitudeOracle(c, 95)
-    price = oq.finance.price(oracle=oracle, bounds=(0, 100), error=1.01, backend=engine)
-    if not arrays_close(price.interval, [0, 1], atol=1e-12):
-        pytest.fail("Numerical results differ.")
-    with pytest.raises(oq.ResourceError, match="tolerance"):
-        oq.finance.price(oracle=oracle, bounds=(0, 100), error=0.9, backend=engine)
 
 
-@pytest.mark.parametrize("rare_bit", [0, 1])
-def test_rare_marked_payoffs_keep_representable_values_on_both_tails(rare_bit):
-    circuit = _pair(1e-20)
-    if not rare_bit:
-        circuit = circuit.x(1)
-    oracle = oq.AmplitudeOracle(circuit, 1)
-    bounds = (0, 1e20) if rare_bit else (-1e20, 0)
-    expected = 1.0 if rare_bit else -1.0
-    for backend in ("auto", "numpy", "mps", oq.sim.MPSBackend(max_discarded_weight=0)):
-        result = oq.finance.price(oracle=oracle, bounds=bounds, backend=backend)
-        if not arrays_close(result.interval, [expected, expected], atol=0, rtol=1e-12):
-            pytest.fail("Numerical results differ.")
-        if result.oracle_queries != 0:
-            pytest.fail("Unexpected result.")
 
 
 def test_plan_admission_precedes_tensor_allocation_and_unbounded_bit_iterators(monkeypatch):

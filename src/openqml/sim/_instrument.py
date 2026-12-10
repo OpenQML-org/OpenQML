@@ -13,7 +13,7 @@ See docs/interoperability.md for the circuit conversion contract.
 
 import json
 from fractions import Fraction
-from math import isqrt
+from math import isfinite, isqrt
 
 from ..errors import ResourceError, ValidationError
 from ..interop.semantics import _PI, _angle, _bounded_coefficient
@@ -65,6 +65,8 @@ class _Algebra:
 
     def constant(self, value=1):
         value = complex(value)
+        if not (isfinite(value.real) and isfinite(value.imag)):
+            raise ValidationError("Exact density-kernel constants must be finite.")
         coefficient = (Fraction(value.real), Fraction(0), Fraction(value.imag), Fraction(0))
         return {_MONOMIAL: coefficient} if any(coefficient) else {}
 
@@ -160,6 +162,8 @@ class _Algebra:
     def sqrt_one_minus(self, expr):
         if expr.op is None and not expr.terms:
             value = 1 - Fraction(expr.constant)
+            if value < 0:
+                raise ValidationError("Channel probability must lie in [0, 1].")
             a, b = isqrt(value.numerator), isqrt(value.denominator)
             if a * a == value.numerator and b * b == value.denominator:
                 return self.scale(self.constant(), Fraction(a, b))

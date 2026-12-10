@@ -98,14 +98,12 @@ class QuantumCellSpec:
             raise ValidationError("initial_mixing must lie strictly between zero and one.")
         object.__setattr__(self, "initial_mixing", real(self.initial_mixing))
         if self.kind == "custom":
+            from ..ir._serialization import load_json
             from .layers import LayerSpec
 
             if not isinstance(self.program_json, str):
                 raise ValidationError("Custom cells require a portable LayerSpec JSON document.")
-            try:
-                payload = json.loads(self.program_json)
-            except json.JSONDecodeError as exc:
-                raise ValidationError("Malformed custom quantum cell JSON.") from exc
+            payload = load_json(self.program_json, 2_000_000, label="Custom quantum cell")
             spec = LayerSpec.from_dict(payload, max_operations=self.max_operations)
             if not spec.input_parameters:
                 raise ValidationError("A custom hybrid cell needs input parameters.")
@@ -594,6 +592,8 @@ class HybridArchitecture:
     def initial_parameters(self, seed=None, *, dtype="float64"):
         if np.dtype(dtype) not in {np.dtype("float32"), np.dtype("float64")}:
             raise ValidationError("Hybrid parameters require float32 or float64.")
+        if seed is not None:
+            seed = integer(seed, "seed", 0)
         rng = np.random.default_rng(seed)
         return {
             p.name: self.initialize_one(
@@ -993,6 +993,8 @@ class HybridArchitecture:
         max_work=1_000_000_000,
         **options,
     ):
+        memory_qubits = integer(memory_qubits, "memory_qubits", 1)
+        environment_qubits = integer(environment_qubits, "environment_qubits", 1)
         return cls(
             input_features,
             output_features,

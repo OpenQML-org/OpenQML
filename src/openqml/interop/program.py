@@ -152,8 +152,9 @@ class QuantumProgram:
                 ),
             )
         if self.framework == "cirq":
-            import cirq
+            from .adapters._common import dependency
 
+            cirq = dependency("cirq", "cirq")
             unknown = set(bindings) - cirq.parameter_names(self.native)
             if unknown:
                 raise conversion_error("PARAMETER_BINDING", f"Unknown parameters: {unknown}")
@@ -253,12 +254,14 @@ class QuantumProgram:
                 transpile(circuit, backend, optimization_level=0), shots=shots, seed_simulator=seed
             ).result()
         if self.framework == "cirq":
-            import cirq
+            from .adapters._common import dependency
 
+            cirq = dependency("cirq", "cirq")
             return cirq.Simulator(seed=seed, **options).run(self.native, repetitions=shots)
         if self.framework == "pennylane":
-            import pennylane as qml
+            from .adapters._common import dependency
 
+            qml = dependency("pennylane", "pennylane")
             device = options.pop("device", None)
             if device is None:
                 device = qml.device("default.qubit", wires=self.native.wires or None, seed=seed)

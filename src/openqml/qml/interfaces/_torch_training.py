@@ -166,6 +166,7 @@ class HybridTrainer:
                         loss = loss_function(self.model, microbatch)
                         if (
                             not isinstance(loss, torch.Tensor)
+                            or not loss.is_floating_point()
                             or loss.ndim > 1
                             or (loss.ndim == 1 and loss.shape != (stop - start,))
                         ):
@@ -179,14 +180,16 @@ class HybridTrainer:
                     weighted = loss * (
                         (stop - start) * self.world_size / global_count.to(loss.dtype)
                     )
-                    (weighted if self.scaler is None else self.scaler.scale(weighted)).backward()
-            if self.scaler is not None:
-                self.scaler.unscale_(self.optimizer)
+                    if weighted.requires_grad:
+                        (weighted if self.scaler is None else self.scaler.scale(weighted)).backward()
             gradients = [p.grad for p in self.parameters if p.grad is not None]
             if not gradients or any(g.is_sparse for g in gradients):
                 raise ValidationError(
                     "HybridTrainer requires at least one dense parameter gradient."
                 )
+            if self.scaler is not None:
+                self.scaler.unscale_(self.optimizer)
+                gradients = [p.grad for p in self.parameters if p.grad is not None]
             diagnostics = self.gradient_diagnostics()
             with torch.no_grad():
                 norm = global_norm(gradients, torch, "torch", wide_cpu=True)

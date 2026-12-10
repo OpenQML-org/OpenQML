@@ -36,6 +36,8 @@ def _greedy(labels, charge, *, objective="size"):
     live = {i: tuple(x) for i, x in enumerate(labels)}
     owners = {}
     for i, indices in live.items():
+        if len(set(indices)) != len(indices):
+            raise ValidationError("Circuit tensor indices must have exactly two incidences.")
         for x in indices:
             owners.setdefault(x, set()).add(i)
     heap, steps = [], []
@@ -55,11 +57,14 @@ def _greedy(labels, charge, *, objective="size"):
         )
         heapq.heappush(heap, (*score, a, b))
 
+    seen_pairs = set()
     for sites in owners.values():
         if len(sites) != 2:
             raise ValidationError("Circuit tensor indices must have exactly two incidences.")
-        a, b = sorted(sites)
-        add(a, b)
+        pair = tuple(sorted(sites))
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            add(*pair)
     next_id = len(live)
     while len(live) > 1:
         while heap and (heap[0][2] not in live or heap[0][3] not in live):
@@ -406,7 +411,7 @@ class TensorNetworkPlan:
 
                 result = (
                     checkpoint(forward, *values, use_reentrant=False, preserve_rng_state=False)
-                    if _torch_checkpointing(values[0])
+                    if all(_torch_checkpointing(value) for value in values)
                     else forward(*values)
                 )
             else:

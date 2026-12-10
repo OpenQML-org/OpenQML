@@ -1,9 +1,42 @@
 # Python API
 
-Use `import openqml as oq`. The root and financial namespaces resolve symbols on first
-access and cache them. `dir(oq)` lists available names without importing their
-implementations. Type stubs describe the same exports for editors. Frameworks
-and SDKs are never installed at runtime.
+Use `import openqml as oq` or `from openqml import ...`. The root and financial namespaces resolve symbols lazily on first access and cache them. `dir(oq)` lists available names without importing heavy dependencies (`torch`, `jax`, `flax`, or quantum SDKs are never imported until explicitly used).
+
+## High-Level ML and Finance APIs
+
+### Neural Network Layers and Quickstart Helpers
+
+| Symbol | Signature / Purpose |
+| --- | --- |
+| `QuantumLinear` / `HybridLinear` | `HybridLinear(in_features, out_features, *, hidden_dim=None, capacity="medium", residual=True, bias=True, seed=None)`: linear layer (`HybridLinear` aliases `QuantumLinear`) with `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `QuantumResidualBlock` / `HybridResidualBlock` | `HybridResidualBlock(dim, *, hidden_dim=None, capacity="medium", residual_scale=0.2, seed=None)`: pre-LayerNorm residual block (`HybridResidualBlock` aliases `QuantumResidualBlock`) with `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `HybridMLP` | `HybridMLP(in_features, hidden_dim, out_features, *, num_layers=2, capacity="small", residual=True, bias=True, dropout=0.0, seed=None)`: multi-layer hybrid network usable in NumPy or via `.to_torch()` |
+| `QuantumFeatureMap` | `QuantumFeatureMap(in_features, out_features=None, *, capacity="medium", seed=None)`: `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
+| `DropInConfig` | Frozen dataclass describing `(in_features, out_features, capacity, residual, bias)` |
+| `LayerSummary` | Layer summary returned by `.summary()` |
+| `suggest_config` | `suggest_config(in_features, out_features, *, latency_budget_ms=10.0) -> AutoConfig`: selects `"small"`, `"medium"`, or `"expressive"` capacity |
+| `embed_quantum_layer` | `embed_quantum_layer(model, target_layer=None, *, capacity="medium", residual=True, seed=None)`: replaces a `nn.Linear` layer in a PyTorch `nn.Module` in place |
+| `quick_benchmark` | `quick_benchmark(task="classification" \| "regression" \| "portfolio", *, seed=42) -> QuickstartReport`: synthetic classical vs. hybrid sanity check |
+
+### Tabular Estimators
+
+| Symbol | Signature / Purpose |
+| --- | --- |
+| `QuantumClassifier` / `HybridClassifier` | `HybridClassifier(in_features=None, n_classes=None, *, hidden_dim=None, capacity="medium", epochs=30, lr=0.05, seed=None)`: `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, `.score(X, y)` (`in_features` and `n_classes` infer on `fit` if omitted) |
+| `QuantumRegressor` / `HybridRegressor` | `HybridRegressor(in_features=None, out_features=1, *, hidden_dim=None, capacity="medium", epochs=30, lr=0.05, seed=None)`: `.fit(X, y)`, `.predict(X)`, `.score(X, y)` (`in_features` infers on `fit` if omitted) |
+| `create_model` / `list_models` | `create_model(architecture, **kwargs)` instantiates registered high-level models by name; `list_models()` returns the canonical architecture names (`moe`, `moe_transformer`, `mamba`, `sequence`, `graph_layer`, `gnn`, `latent_attention`, `reasoner`, `memory`, `sequence_memory`, `neuro_symbolic`, `topology`) |
+| `Model` | High-level PyTorch/JAX/Flax trainer for `task="regression" \| "classification" \| "forecast"` |
+
+### Quantitative Finance Interfaces
+
+| Symbol | Signature / Purpose |
+| --- | --- |
+| `QuantPortfolioOptimizer` | `QuantPortfolioOptimizer(risk_aversion=1.0, max_weight=0.35, min_weight=0.0, turnover_penalty=0.01, cardinality=None, mode="auto", seed=None)`: `.optimize(returns, expected_returns=None, prev_weights=None) -> PortfolioAllocation` (includes `mode_used`, `is_quantum_path`; default continuous path uses classical FISTA with `is_quantum_path=False`, while cardinality/QAOA/Born modes set `is_quantum_path=True`), `.backtest(returns, rebalance_every=20, lookback=60, transaction_cost_bps=10.0, slippage_bps=0.0, risk_free_rate=0.0, periods_per_year=252) -> QuantBacktestSummary` (simulates daily weight drift and deducts transaction costs multiplicatively from net returns) |
+| `QuantRiskEstimator` | `QuantRiskEstimator(confidence=0.95, n_paths=2048, method="classical", seed=None)`: `.estimate(returns) -> RiskSnapshot` (`var`, `cvar`, `volatility`, `tail_ratio`, `qmc_std_error`, `confidence`, `execution_path`, `iqae_cvar`, `quantum_oracle_queries`). Defaults to classical Sobol QMC (`method="classical"`); set `method="iqae_simulation"` for opt-in matrix-free IQAE statevector simulation |
+| `QuantAlphaSignal` | `QuantAlphaSignal(lookback=20, capacity="medium", epochs=25, lr=0.05, seed=None)`: `.fit(features, forward_returns)`, `.predict(features)`, `.information_coefficient(features, forward_returns)`, `.to_torch(n_features=None, dtype=None)` |
+| `optimize_cardinality_portfolio` | `optimize_cardinality_portfolio(returns=None, *, expected_returns=None, cov=None, prices=None, cardinality=None, risk_aversion=1.0, max_weight=1.0, min_weight=0.0, seed=None) -> CardinalityPortfolioResult`: single-call cardinality-constrained portfolio solver returning `.weights`, `.selected_assets`, `.expected_return`, `.volatility`, `.sharpe`, `.cvar_95`, `.effective_n`, and `.summary()` |
+
+## Core and Low-Level APIs
 
 ## Common options
 
@@ -20,10 +53,10 @@ and optimizer state remain native tensor calculations. Recurrent density carries
 require native execution; see the stateful-model guide for exporting unrolls.
 
 `LindbladPlan`, `LindbladResult` and `LindbladUncertainty` are available from the
-root namespace. Native `LindbladLayer` classes live in `qml.interfaces.torch`
-and `qml.interfaces.flax`. See [controlled open-system layers](models.md#controlled-open-system-layers).
+root namespace. Native `LindbladLayer` classes live in `openqml.interfaces.torch`
+and `openqml.interfaces.flax`. See [controlled open-system layers](models.md#controlled-open-system-layers).
 `finance.TailAllocationPlan` and `TailAllocationResult` expose joint path-tail
-allocation; see [the objective and solver contract](finance.md#joint-path-tail-allocation).
+allocation; see [the objective and solver contract](finance.md#retained-modules).
 `Circuit.classical_set` and `CircuitBuilder.classical_set` assign a constant bit
 and extend classical storage as needed. IR v5 serializes this operation.
 `Circuit.while_loop(condition, body)` and its builder counterpart preserve
@@ -75,7 +108,7 @@ per-example objective, calibration score and realized net return.
 
 `ShiftPlan.linearize` returns `ShiftLinearization` with forward values, an
 explicit Jacobian and submission counts. External Torch/JAX layers opt in with
-`gradient_method="batched-shift"`; see [submission-aware training](submission-training.md).
+`gradient_method="batched-shift"`; see [hybrid training](hybrid-training.md) and [runtime](runtime.md).
 
 ## Circuit conversion
 
@@ -121,10 +154,10 @@ canonical implementations.
 | `compute` | Shared native primitives, contractions, admission and metadata caches |
 | `sim` | Dense/structured simulation, measurement, mitigation and execution plans |
 | `autodiff` | Differentiation, checked compilation, geometry and optimization |
-| `qml` | Hybrid architectures, layers, supervised training and framework interfaces |
+| `qml` | Neural layers, hybrid architectures, supervised training and framework interfaces |
 | `interop` | Conversion, semantics, SDK adapters and provider primitives |
 | `runtime` | Scheduling, backend capabilities, costs, configuration and job recovery |
-| `finance` | Financial objectives, allocations, risk and chronological evaluation |
+| `finance` | Portfolio solvers, risk estimators, financial objectives, allocations, and chronological evaluation |
 
 For example, `openqml.simulator` and `openqml.sim.dense` identify the same
 module. Compatibility does not create a second set of registries or classes.
@@ -132,12 +165,10 @@ module. Compatibility does not create a second set of registries or classes.
 ## Application scope
 
 The public package covers hybrid AI, quantitative research and circuit
-interoperability. RL/PPO and standalone tensor-network layers, compression and
-plan APIs have been removed. Tensor contraction and compressed projections use
+interoperability. Tensor contraction and compressed projections use
 the shared compute service. `openqml.sim.MPSBackend` configures numeric
 simulator readouts and exposes their Schmidt truncation bounds.
-Imports and checkpoints belonging to the removed standalone models are no
-longer supported. The optional contraction-search extra is `openqml[compute]`.
+The optional contraction-search extra is `openqml[compute]`.
 
 ## Compiled circuits
 
@@ -294,7 +325,7 @@ refits a fresh `Model` per purged training fold and aligns test predictions with
 the original observation axis. `validation_size` reserves a training-tail
 validation set and purges its overlapping training labels. `fit_options` and
 `predict_options` configure native fitting and prediction. See
-[quantitative research](finance.md#rolling-hybrid-model-selection).
+[quantitative research](finance.md#retained-modules).
 
 ## Serialization and conversion limits
 
@@ -318,13 +349,13 @@ optimizes coupled horizon weights with a factor covariance and quadratic
 turnover. `MultiPeriodResult` contains `weights`, `objective`, `residual` and
 `converged`; `first_weights` selects the current action.
 `ScenarioPlan.horizon_risk` and `horizon_decision` retain derivatives through
-predicted whole-path probabilities. See [horizon allocation](finance.md#coupled-horizon-allocation).
+predicted whole-path probabilities. See [horizon allocation](finance.md#retained-modules).
 
 `finance.ScenarioTreePlan(paths,node_ids)` exposes `decision_keys`, `rollout` and
 `nested_risk`. `ScenarioPlan.tree(node_ids)` reuses its multi-period return atoms.
 `ScenarioTreeResult` contains the node ledger and terminal wealth;
 `TreeRiskResult` contains the nested root risk, node risks and probability mass.
-See [multi-stage policies](finance.md#multi-stage-contingent-policies).
+See [multi-stage policies](finance.md#retained-modules).
 
 ## Risk-budget projection
 
@@ -333,7 +364,7 @@ See [multi-stage policies](finance.md#multi-stage-contingent-policies).
 `RiskBudgetResult` named tuple. It scales a funded long-only proposal toward
 cash to meet weighted CVaR plus a W1/L2 margin. Native batched radii and budgets
 retain PyTorch/JAX derivatives. The input proposal must sum to at most one and
-the budget must admit cash. See [risk budgets](finance.md#differentiable-decision-risk-budgets).
+the budget must admit cash. See [risk budgets](finance.md#retained-modules).
 
 Native JAX/Flax network trainers accept
 `trainer.load(path,max_bytes=256*2**20)`. Tensor archive headers and expanded sizes

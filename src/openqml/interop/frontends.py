@@ -52,6 +52,8 @@ class FrameworkAdapter:
 def register_adapter(adapter, *, replace=False):
     """Register only an explicit instance; package discovery never executes third-party code."""
     _require_instance(adapter, FrameworkAdapter, "adapter")
+    if type(replace) is not bool:
+        raise ValidationError("replace must be a boolean.")
     with _LOCK:
         if adapter.name in BUILTIN_FORMATS or adapter.name in {"qasm2", "qasm3", "python"}:
             raise ValidationError("Built-in format names are protected.")

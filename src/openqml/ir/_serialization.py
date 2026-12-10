@@ -6,6 +6,7 @@ import math
 from ..errors import ValidationError
 
 DEFAULT_CIRCUIT_DEPTH = 128
+DEFAULT_MAX_REGISTER_BITS = 1_048_576
 
 
 def load_json(text, max_bytes, *, label="IR"):
@@ -84,8 +85,11 @@ def check_ir_payload(
     max_depth = integer(max_depth, "max_depth")
     max_matrix_qubits = integer(max_matrix_qubits, "max_matrix_qubits")
     max_matrix_entries = integer(max_matrix_entries, "max_matrix_entries")
-    if max_register_bits is not None:
-        max_register_bits = integer(max_register_bits, "max_register_bits", 1)
+    effective_register_bits = (
+        DEFAULT_MAX_REGISTER_BITS
+        if max_register_bits is None
+        else integer(max_register_bits, "max_register_bits", 1)
+    )
 
     def fail(limit, location):
         raise ValidationError(f"IR exceeds {limit} at {location}.")
@@ -97,12 +101,11 @@ def check_ir_payload(
             fail("max_depth", prefix or "circuit")
         if not isinstance(body, dict) or not isinstance(body.get("operations"), list):
             raise ValidationError("Operations must be a JSON array.")
-        if max_register_bits is not None:
-            width = integer(body.get("num_qubits"), "num_qubits", 1) + integer(
-                body.get("num_clbits"), "num_clbits"
-            )
-            if width > max_register_bits:
-                fail("max_register_bits", prefix or "circuit")
+        width = integer(body.get("num_qubits"), "num_qubits", 1) + integer(
+            body.get("num_clbits"), "num_clbits"
+        )
+        if width > effective_register_bits:
+            fail("max_register_bits", prefix or "circuit")
         check_expression_payload(body.get("global_phase"), prefix + "global_phase")
         for index, op in enumerate(body["operations"]):
             location = f"{prefix}operations[{index}]"
@@ -156,6 +159,14 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
     from .parameters import _postorder, _tree_profile
 
     maximum = integer(maximum, "max_bytes", 1)
+    if indent is not None:
+        if isinstance(indent, bool) or not isinstance(indent, (int, str)):
+            raise ValidationError("IR JSON indent must be None, a non-negative integer, or a short string.")
+        if isinstance(indent, int):
+            if indent < 0 or indent > 64:
+                raise ValidationError("IR JSON indent must be between 0 and 64.")
+        elif len(indent.encode("utf-8")) > 64:
+            raise ValidationError("IR JSON indent string exceeds 64 bytes.")
     pending, profile, checked_names, lower = [(circuit, 0)], {}, set(), 0
     while pending:
         body, depth = pending.pop()

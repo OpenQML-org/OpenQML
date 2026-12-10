@@ -1,4 +1,4 @@
-"""Runtime dependency, isolated import and optional installed-footprint reports."""
+"""Runtime dependency, hardware readiness, isolated import and footprint reports."""
 
 import importlib.metadata as metadata
 import os
@@ -35,9 +35,12 @@ _INTEGRATIONS = {
     "cuquantum-python-cu13": "cuquantum",
 }
 
+_ML_FRAMEWORKS = ("numpy", "torch", "jax", "flax", "optax")
+
 
 def _compiler_report():
-    command = os.environ.get("CXX") or ("cl" if platform.system() == "Windows" else "c++")
+    raw_cxx = (os.environ.get("CXX") or "").strip()
+    command = raw_cxx or ("cl" if platform.system() == "Windows" else "c++")
     path = shutil.which(command)
     return {
         "command": command,
@@ -45,6 +48,65 @@ def _compiler_report():
         "status": "located" if path else "not_found",
         "execution_checked": False,
         "graph_backends_without_cxx": ["aot_eager", "eager"],
+    }
+
+
+def _c_simd_available() -> bool:
+    try:
+        from ..sim import _cpu_kernels  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _package_installed(name: str) -> bool:
+    try:
+        metadata.distribution(name)
+        return True
+    except (metadata.PackageNotFoundError, KeyError):
+        return False
+
+
+def _detect_gpu_hint() -> bool:
+    """Lightweight GPU presence check without eagerly importing torch or jax."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda = getattr(torch_mod, "cuda", None)
+        is_avail = getattr(cuda, "is_available", None)
+        if callable(is_avail):
+            try:
+                return bool(is_avail())
+            except Exception:
+                return False
+    cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cuda_visible is not None and cuda_visible.strip() in {"", "-1", "none", "None"}:
+        return False
+    return shutil.which("nvidia-smi") is not None
+
+
+def hardware_summary() -> dict:
+    """Return a fast, lazy-import-safe summary of local compute readiness and auto-backend advice."""
+    c_simd = _c_simd_available()
+    ml_ready = {pkg: _package_installed(pkg) for pkg in _ML_FRAMEWORKS}
+    gpu_detected = _detect_gpu_hint() and ml_ready.get("torch", False)
+    if gpu_detected:
+        resolved_engine = "gpu (CUDA)"
+        fallback_chain = ["gpu", "cpu", "numpy"]
+    elif c_simd:
+        resolved_engine = "cpu (C/SIMD accelerated)"
+        fallback_chain = ["cpu", "numpy"]
+    else:
+        resolved_engine = "cpu (NumPy fallback)"
+        fallback_chain = ["cpu", "numpy"]
+    return {
+        "cpu_count": os.cpu_count() or 1,
+        "c_simd_kernel": c_simd,
+        "gpu_detected": gpu_detected,
+        "ml_frameworks": ml_ready,
+        "recommended_backend": "auto",
+        "resolved_default_engine": resolved_engine,
+        "fallback_chain": fallback_chain,
     }
 
 
@@ -122,8 +184,12 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
         "compute",
         "dev",
     }
-    if any(not isinstance(e, str) or e not in allowed for e in extras):
-        raise ValidationError("Unknown installation extra in extras.")
+    invalid = [e for e in extras if not isinstance(e, str) or e not in allowed]
+    if invalid:
+        raise ValidationError(
+            f"Unknown installation extra in extras: {invalid[0]!r}.",
+            hint=f"Valid extras: {', '.join(sorted(allowed))}.",
+        )
     selected_extras = frozenset(extras)
     distributions, requested, dependencies, diagnostics = {}, {}, {}, []
     evaluated = set()
@@ -179,7 +245,7 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
                 compatible = installed is None or requirement.specifier.contains(
                     installed.version, prereleases=True
                 )
-            except InvalidVersion:
+            except (InvalidVersion, TypeError):
                 compatible = False
             if not compatible:
                 dependencies[child] = {"status": "incompatible", "version": installed.version}
@@ -240,6 +306,8 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
                 continue
             for file in distribution.files or ():
                 path = distribution.locate_file(file)
+                if path is None:
+                    continue
                 key = os.path.normcase(str(path.resolve()))
                 if key in seen:
                     continue
@@ -261,6 +329,7 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
     probe_coverage = ["imports"] if probes else []
     if any("numpy_array_bridge" in p.get("checks", p.get("requested_checks", ())) for p in probes):
         probe_coverage.append("Torch_NumPy_bridge")
+    hw = hardware_summary()
     return {
         "schema": "openqml.environment_report",
         "python": platform.python_version(),
@@ -273,6 +342,8 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
         "isolated_import_checks": check_imports,
         "runtime_probe_coverage": probe_coverage,
         "accelerator_execution_checked": False,
+        "hardware": hw,
+        "recommended_backend": hw["recommended_backend"],
         "cxx_compiler": _compiler_report(),
         "dependency_count": len(dependencies),
         "dependencies": dict(sorted(dependencies.items())),

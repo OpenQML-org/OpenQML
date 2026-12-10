@@ -112,6 +112,8 @@ def _evaluate_readouts(observables, num_qubits, ops, anchor, diagonal, pauli, *,
                     words[word] = None
                 route.append((word, term.coefficient))
         routes.append(route)
+    if not routes:
+        raise ValidationError("Expectation readouts require at least one observable.")
     if grouped is not None:
         words.update(grouped(tuple(words)))
     masks = {

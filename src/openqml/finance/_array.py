@@ -1,6 +1,7 @@
 """Native real arrays, domain checks and bounded financial workspaces."""
 
 import math
+import sys
 from functools import wraps
 
 import numpy as np
@@ -15,16 +16,39 @@ from ..compute.kernel import (
 from ..errors import ValidationError
 
 
+def _validate_host_real(value):
+    if isinstance(value, (bool, complex, str, bytes)):
+        raise ValidationError("Financial arrays must contain real numeric values.")
+    if isinstance(value, (int, float)):
+        return
+    dtype = getattr(value, "dtype", None)
+    if dtype is None:
+        try:
+            dtype = np.asarray(value).dtype
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValidationError("Financial arrays must contain real numeric values.") from exc
+    if getattr(dtype, "kind", None) not in {"f", "i", "u"}:
+        raise ValidationError("Financial arrays must contain real numeric values.")
+
+
 def financial_precision(function):
     @wraps(function)
     def call(self, *args, **kwargs):
         groups = (*args, *kwargs.values())
         for group in groups:
             tensors = group if isinstance(group, tuple) else (group,)
-            if any(_array_backend(value) == "torch" for value in tensors):
-                from ._torch_transforms import without_autocast
+            for value in tensors:
+                if _array_backend(value) == "torch":
+                    import torch
 
-                return without_autocast(function)(self, *args, **kwargs)
+                    dev_type = (
+                        value.device.type
+                        if getattr(getattr(value, "device", None), "type", None)
+                        in {"cpu", "cuda", "mps", "xpu"}
+                        else "cpu"
+                    )
+                    with torch.amp.autocast(device_type=dev_type, enabled=False):
+                        return function(self, *args, **kwargs)
         return function(self, *args, **kwargs)
 
     return call
@@ -47,6 +71,10 @@ class Ops(RealOps):
         frameworks = {_array_backend(v) for v in native}
         if len(frameworks) > 1:
             raise ValidationError("Financial tensors must use one framework; convert explicitly.")
+        if not _torch_compiling():
+            for value in values:
+                if _array_backend(value) == "numpy":
+                    _validate_host_real(value)
         try:
             like = native[0] if native else np.asarray(values[0])
         except (TypeError, ValueError, OverflowError) as exc:
@@ -175,6 +203,10 @@ class Ops(RealOps):
                 self.xp.complex128,
             ):
                 raise ValidationError("Financial arrays must contain real numeric values.")
+        elif _array_backend(value) == "torch":
+            torch = sys.modules["torch"]
+            if value.dtype == torch.bool or value.dtype.is_complex:
+                raise ValidationError("Financial arrays must contain real numeric values.")
         else:
             dtype = getattr(value, "dtype", None)
             if dtype is None and not isinstance(value, (int, float)):
@@ -184,7 +216,7 @@ class Ops(RealOps):
                     raise ValidationError(
                         "Financial arrays must contain real numeric values."
                     ) from exc
-            if getattr(dtype, "kind", None) in {"b", "c", "O", "U", "S", "V"} and not (
+            if dtype is not None and getattr(dtype, "kind", None) not in {"f", "i", "u"} and not (
                 self.name == "jax" and str(dtype) == "bfloat16"
             ):
                 raise ValidationError("Financial arrays must contain real numeric values.")
@@ -203,8 +235,9 @@ class Ops(RealOps):
         )
 
     def probabilities(self, value, size):
-        if size < 1:
+        if isinstance(size, (bool, np.bool_)) or not isinstance(size, (int, np.integer)) or size < 1:
             raise ValidationError("Probability distributions need a nonempty scenario axis.")
+        size = int(size)
         p = self.real(np.ones(size) if value is None else value)
         if p.shape[-1:] != (size,):
             raise ValidationError("Probability width differs from the scenario count.")

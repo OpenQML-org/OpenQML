@@ -165,7 +165,8 @@ def run_control(
                     weights = np.maximum(weights, 0)
                     if not np.isfinite(weights).all() or weights.sum() <= 0:
                         raise ValidationError("Invalid quantum measurement probabilities.")
-                    ones = int(rng.binomial(count, weights[1] / weights.sum()))
+                    prob1 = float(np.clip(weights[1] / weights.sum(), 0.0, 1.0))
+                    ones = int(rng.binomial(count, prob1))
                     counts = count - ones, ones
                 branches = []
                 for value, child in enumerate(children):
@@ -226,11 +227,17 @@ def run_control(
             add_count("".join("1" if b in key else "0" for b in bits), count)
         else:
             weights = (
-                abs(state) ** 2
+                np.asarray(abs(state) ** 2, dtype=np.float64)
                 if pure
-                else np.maximum(0, state.reshape(size, size).diagonal().real)
+                else np.maximum(0.0, np.asarray(state.reshape(size, size).diagonal().real, dtype=np.float64))
             )
-            histogram = rng.multinomial(count, weights / weights.sum())
+            w_total = float(weights.sum())
+            if not math.isfinite(w_total) or w_total <= 0.0:
+                raise ValidationError("Invalid quantum measurement probabilities.")
+            probs = weights / w_total
+            probs[int(np.argmax(probs))] += 1.0 - float(probs.sum())
+            probs = np.clip(probs, 0.0, 1.0)
+            histogram = rng.multinomial(count, probs)
             for i in np.flatnonzero(histogram):
                 add_count(format(int(i), f"0{n}b"), int(histogram[i]))
     return outputs

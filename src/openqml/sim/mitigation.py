@@ -5,7 +5,7 @@ promise reduced total error. Calibration drift and model bias remain distinct
 from the reported shot uncertainty.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from itertools import islice
 
@@ -161,6 +161,8 @@ class ReadoutMitigation:
         width, shots = _counts(counts, len(self.assignment))
         if isinstance(observables, (PauliString, Hamiltonian)):
             observables = (observables,)
+        elif isinstance(observables, (str, bytes, bytearray, Mapping, Set)):
+            raise ValidationError("Provide an ordered iterable of diagonal Pauli observables.")
         else:
             try:
                 observables = tuple(observables)

@@ -173,4 +173,5 @@ def density_product(plan, local, vector, mass, ops, backend):
             product = product.sum(dim=0) if backend == "torch" else product.sum(axis=0)
         for j, index in enumerate(indices):
             result[index] = result[index] + product[j]
-    return xp.stack(tuple(result)) if result else vector * 0
+    value = xp.stack(tuple(result)) if result else vector * 0
+    return ops.check(value, xp.isfinite(value), "Native quantum geometry exceeds finite precision.")

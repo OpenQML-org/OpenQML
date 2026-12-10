@@ -149,7 +149,7 @@ the actual transpiled layout, provider grouping and calibration regime.
 
 Forward and gradient phases are sequential by default. With
 `joint_primal_gradient=True`, a packed linearization combines their rows before
-submission; see [submission-aware training](submission-training.md). Optimizer steps cannot borrow
+submission; see [hybrid training](hybrid-training.md). Optimizer steps cannot borrow
 parallel capacity from future steps. Queue/latency apply to each job wave.
 Billing sums total device use, even when jobs overlap. All quotes use the
 policy's currency. QPU quotes require explicit queue, pricing and noise values;

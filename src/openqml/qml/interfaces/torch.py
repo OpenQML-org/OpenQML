@@ -240,6 +240,14 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         self._prepare_constants(self.weights)
         return self
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self.execution_backend not in {"torch", "jax"}:
+            self.adjoint_plan, self.shift_plan = prepare_gradients(self)
+        weights = self._parameters.get("weights") if "_parameters" in self.__dict__ else None
+        if weights is not None:
+            self._prepare_constants(weights)
+
     @classmethod
     def from_checkpoint(cls, checkpoint, **kwargs):
         """Restore a module; dtype/device overrides explicitly select the destination."""
@@ -390,6 +398,77 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
             result = result + (computation_weights * 0).square().sum(-1, keepdim=True)
         return result.to(output_dtype)
 
+    def jvp(self, weights, inputs, weight_tangent, input_tangent):
+        """Return ``(primal, directional_derivative)`` via native forward-mode ``torch.func.jvp``.
+
+        Mirrors ``openqml.qml.interfaces.jax.QuantumLayer.jvp`` for exact cross-framework
+        forward-mode AD parity without materializing the full Jacobian.
+        """
+        if not isinstance(weights, torch.Tensor) or not isinstance(inputs, torch.Tensor):
+            raise ValidationError("weights and inputs must be torch.Tensor instances.")
+        if not isinstance(weight_tangent, torch.Tensor) or not isinstance(input_tangent, torch.Tensor):
+            raise ValidationError("weight_tangent and input_tangent must be torch.Tensor instances.")
+        if weight_tangent.shape != weights.shape or input_tangent.shape != inputs.shape:
+            raise ValidationError("JVP tangent shapes must match weights and inputs.")
+        return torch.func.jvp(
+            self.functional,
+            (weights, inputs),
+            (weight_tangent.to(dtype=weights.dtype, device=weights.device),
+             input_tangent.to(dtype=inputs.dtype, device=inputs.device)),
+        )
+
+    def value_and_grad(self, weights, inputs, *, loss_fn=None):
+        """Return ``(loss_value, (grad_weights, grad_inputs))`` in a single native autograd pass."""
+        w = weights.detach().requires_grad_(True)
+        x = inputs.detach().requires_grad_(True)
+        out = self.functional(w, x)
+        loss = out.sum() if loss_fn is None else loss_fn(out)
+        gw, gx = torch.autograd.grad(loss, (w, x), create_graph=False)
+        return loss.detach(), (gw, gx)
+
+    def hvp(self, weights, inputs, weight_tangent, *, loss_fn=None):
+        """Compute exact Hessian-vector product ``H_w @ weight_tangent`` in O(1) backward passes.
+
+        Uses Pearlmutter's reverse-over-reverse trick with ``create_graph=True``, never
+        materializing the ``(P, P)`` Hessian matrix. Suitable for Newton-CG, trust-region,
+        and second-order quantum-classical meta-learning.
+        """
+        if not isinstance(weights, torch.Tensor) or not isinstance(weight_tangent, torch.Tensor):
+            raise ValidationError("weights and weight_tangent must be torch.Tensor instances.")
+        if weight_tangent.shape != weights.shape:
+            raise ValidationError("weight_tangent shape must match weights.")
+        w = weights.detach().requires_grad_(True)
+        v = weight_tangent.detach().to(dtype=w.dtype, device=w.device)
+        out = self.functional(w, inputs)
+        loss = out.sum() if loss_fn is None else loss_fn(out)
+        (gw,) = torch.autograd.grad(loss, (w,), create_graph=True)
+        (hv,) = torch.autograd.grad((gw * v).sum(), (w,), create_graph=False)
+        return hv
+
+    def jacobian(self, weights, inputs):
+        """Compute exact weight Jacobian ``d(functional(weights, inputs))/d(weights)`` via ``torch.func.jacrev``."""
+        if not isinstance(weights, torch.Tensor) or not isinstance(inputs, torch.Tensor):
+            raise ValidationError("weights and inputs must be torch.Tensor instances.")
+        return torch.func.jacrev(lambda w: self.functional(w, inputs))(weights)
+
+    def gauss_newton_vp(self, weights, inputs, weight_tangent):
+        """Compute exact PSD Gauss-Newton matrix-vector product ``(J_w^T J_w) @ weight_tangent``.
+
+        Uses forward-mode ``jvp`` followed by reverse-mode ``vjp`` (no Jacobian materialization),
+        providing a guaranteed positive semi-definite curvature operator for second-order
+        quantum-classical natural/Gauss-Newton optimization.
+        """
+        if not isinstance(weights, torch.Tensor) or not isinstance(weight_tangent, torch.Tensor):
+            raise ValidationError("weights and weight_tangent must be torch.Tensor instances.")
+        if weight_tangent.shape != weights.shape:
+            raise ValidationError("weight_tangent shape must match weights.")
+        w = weights.detach().requires_grad_(True)
+        v = weight_tangent.detach().to(dtype=w.dtype, device=w.device)
+        _, jv = torch.func.jvp(lambda ww: self.functional(ww, inputs), (w,), (v,))
+        out = self.functional(w, inputs)
+        (gn_v,) = torch.autograd.grad(out, (w,), grad_outputs=jv.detach(), create_graph=False)
+        return gn_v
+
     def extra_repr(self):
         return (
             f"qubits={self.circuit.num_qubits}, inputs={len(self.input_parameters)}, "
@@ -416,6 +495,9 @@ class QuantumAdapter(nn.Module):
 
     def __init__(self, features, *, num_qubits=4, depth=2, dtype=None, device=None, backend=None):
         super().__init__()
+        from ...ir.core import integer
+
+        features = integer(features, "features", 1)
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.encoder = nn.Linear(features, num_qubits, dtype=dtype, device=device)

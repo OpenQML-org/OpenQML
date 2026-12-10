@@ -260,14 +260,14 @@ class PauliTransferPlan:
         xp = ops.xp
         constants = tuple(
             (
-                xp.as_tensor(a, device=like.device, dtype=xp.int64),
-                xp.as_tensor(b, device=like.device, dtype=xp.int64),
-                xp.as_tensor(signs, device=like.device, dtype=ops.real_dtype),
-                xp.as_tensor(modes, device=like.device, dtype=xp.int8),
+                xp.as_tensor(a, device=ops.device, dtype=xp.int64),
+                xp.as_tensor(b, device=ops.device, dtype=xp.int64),
+                xp.as_tensor(signs, device=ops.device, dtype=ops.real_dtype),
+                xp.as_tensor(modes, device=ops.device, dtype=xp.int8),
             )
             for a, b, signs, modes, *_ in self._steps
         )
-        object.__setattr__(self, "_torch_prepared", (str(like.device), ops.real_dtype, constants))
+        object.__setattr__(self, "_torch_prepared", (str(ops.device), ops.real_dtype, constants))
         return self
 
     def evaluate(self, bindings=None, *, backend="numpy", like=None, batch_shape=None):

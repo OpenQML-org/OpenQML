@@ -1,5 +1,6 @@
 """Bounded recovery of submitted provider jobs and QPU circuit breaking."""
 
+import copy
 import time
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ from threading import RLock, Thread
 from weakref import finalize
 
 from ..compute.kernel import compute_context, get_compute_kernel
-from ..errors import BackendError, ValidationError
+from ..errors import BackendError, ValidationError, _as_tuple
 from ..ir.core import integer
 from ..ir.parameters import real
 
@@ -119,6 +120,13 @@ class BackendUnavailableError(BackendError):
     submitted = False
 
 
+def _clone_metadata(value):
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return copy.copy(value)
+
+
 class PendingJob:
     """Retain one job, its decoder and metadata; never re-submit quantum work."""
 
@@ -131,7 +139,8 @@ class PendingJob:
             raise ValidationError("Job recovery requires a job ID and a loader.")
         if job is not None and not callable(getattr(job, "result", None)):
             raise BackendJobError("Provider returned no usable job handle.", stage="submission")
-        self.job, self.decoder, self.backend, self.metadata = job, decoder, backend, metadata
+        self.job, self.decoder, self.backend = job, decoder, backend
+        self.metadata = _clone_metadata(metadata)
         self._loader = loader
         self.kernel = get_compute_kernel()
         self.policy = _recovery_policy(policy)
@@ -149,8 +158,13 @@ class PendingJob:
         self._abandon = None
 
     def _track_breaker(self, breaker, ticket):
-        self._breaker, self._breaker_ticket = breaker, ticket
-        self._abandon = finalize(self, breaker.abandon_probe, ticket)
+        with self._lock:
+            if self._complete:
+                self._breaker, self._breaker_ticket, self._breaker_settled = breaker, ticket, True
+                breaker.success(ticket)
+                return
+            self._breaker, self._breaker_ticket = breaker, ticket
+            self._abandon = finalize(self, breaker.abandon_probe, ticket)
 
     @staticmethod
     def _identifier(job):
@@ -174,14 +188,18 @@ class PendingJob:
         return None
 
     def to_dict(self):
+        with self._lock:
+            meta = _clone_metadata(self.metadata)
         return {
             "schema": "openqml.provider_job.v1",
             "job_id": self.job_id,
             "backend": self.backend,
-            "metadata": self.metadata,
+            "metadata": meta,
         }
 
     def result(self, *, loader=None):
+        if loader is not None and not callable(loader):
+            raise ValidationError("A job loader must be callable.")
         with self._lock, compute_context(kernel=self.kernel):
             if not self._complete:
                 try:
@@ -197,7 +215,8 @@ class PendingJob:
         if self._breaker is None or self._breaker_settled:
             return
         self._breaker_settled = True
-        self._abandon.detach()
+        if self._abandon is not None:
+            self._abandon.detach()
         if error is None:
             self._breaker.success(self._breaker_ticket)
         elif isinstance(error, BackendJobError) or (
@@ -289,7 +308,10 @@ class PendingBatch:
     job_id = None
 
     def __init__(self, calls, combine):
-        self.calls, self.combine = tuple(calls), combine
+        calls = _as_tuple(calls, "calls")
+        if not callable(combine):
+            raise ValidationError("Batch combiner must be callable.")
+        self.calls, self.combine = calls, combine
         self.values, self.failures = [None] * len(calls), {}
         self.completed = set()
         self.lock = RLock()
@@ -307,23 +329,31 @@ class PendingBatch:
                 self.failures.pop(index, None)
 
     def assemble(self):
-        if self.failures:
-            ids = [getattr(exc, "job_id", None) for exc in self.failures.values()]
-            recoverable = all(self._retryable(exc) for exc in self.failures.values())
-            statuses = [getattr(exc, "submitted", None) for exc in self.failures.values()]
-            submitted = (
-                True if self.completed or True in statuses else None if None in statuses else False
-            )
-            raise BackendJobError(
-                f"Provider batch has {len(self.failures)} unresolved chunks; job IDs: {ids}.",
-                pending=self,
-                retryable=recoverable,
-                stage="batch",
-                submitted=submitted,
-            )
-        return self.combine(self.values)
+        with self.lock:
+            if self.failures:
+                ids = [getattr(exc, "job_id", None) for exc in self.failures.values()]
+                recoverable = all(self._retryable(exc) for exc in self.failures.values())
+                statuses = [getattr(exc, "submitted", None) for exc in self.failures.values()]
+                submitted = (
+                    True
+                    if self.completed or True in statuses
+                    else None
+                    if None in statuses
+                    else False
+                )
+                raise BackendJobError(
+                    f"Provider batch has {len(self.failures)} unresolved chunks; job IDs: {ids}.",
+                    pending=self,
+                    retryable=recoverable,
+                    stage="batch",
+                    submitted=submitted,
+                )
+            values = list(self.values)
+        return self.combine(values)
 
     def result(self, *, loader=None):
+        if loader is not None and not callable(loader):
+            raise ValidationError("A job loader must be callable.")
         with self.lock:
             for index, error in tuple(self.failures.items()):
                 if not self._retryable(error):
@@ -333,7 +363,7 @@ class PendingBatch:
                 else:
                     self.take(index, lambda error=error: error.resume(loader=loader))
                 # Hold submissions with unknown status for confirmation.
-            return self.assemble()
+        return self.assemble()
 
     @staticmethod
     def _retryable(error):

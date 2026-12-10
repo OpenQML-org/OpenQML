@@ -9,7 +9,7 @@ from ..compute._norms import stop
 from ..compute.kernel import _array_backend, compute_operation, get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
-from ..ir.parameters import real
+from ..ir.parameters import _checked, real
 from .fisher import QuantumFisherPlan
 from .geometry import QuantumMetricPlan
 from .native_geometry import _inputs, _natural_solve, _polar_mix, _spectral_shapes
@@ -169,6 +169,10 @@ class DistanceAwareQNM:
                 "Stateful QNM selected coordinates must be shared scalar bindings."
             )
         xp = ops.xp
+        if learning_rate is not None:
+            if _array_backend(learning_rate) not in {"numpy", backend}:
+                raise ValidationError("Native metric inputs must use one framework.")
+            learning_rate = _checked(learning_rate)
         rate = ops.array(
             self.learning_rate if learning_rate is None else learning_rate, real_value=True
         )

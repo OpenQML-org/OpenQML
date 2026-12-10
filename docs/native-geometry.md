@@ -156,6 +156,14 @@ physical GPU validation is a separate hardware-runner test.
 ## Stateful distance-aware Quantum Natural Muon
 
 ```python
+import torch
+import openqml as oq
+
+a, b = oq.Parameter("a"), oq.Parameter("b")
+circuit = oq.Circuit(2).ry(a, 0).cx(0, 1).rz(b, 1)
+metric = oq.quantum_metric(circuit, parameters=("a", "b"))
+theta = torch.tensor([0.3, 0.4], dtype=torch.float64, requires_grad=True)
+
 optimizer = oq.DistanceAwareQNM(
     metric,
     ((1, 2),),
@@ -167,6 +175,9 @@ optimizer = oq.DistanceAwareQNM(
 )
 state = None
 # Recompute bindings and loss gradients at the current parameters each step.
+bindings = dict(zip(metric.parameters, theta.unbind(), strict=True))
+loss = oq.expectations(circuit, [oq.PauliString("ZI")], bindings, backend="torch").sum()
+gradient = torch.autograd.grad(loss, theta)[0]
 result = optimizer.step(bindings, gradient, state=state, backend="torch")
 with torch.no_grad():
     theta.sub_(result.step)

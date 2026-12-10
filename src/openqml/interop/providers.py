@@ -1,5 +1,6 @@
 """Adapters for caller-provided execution engines."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from threading import RLock
 
@@ -9,6 +10,7 @@ from ..compute.kernel import compute_operation, get_compute_kernel
 from ..errors import (
     BackendError,
     ConversionError,
+    MissingDependencyError,
     ResourceError,
     ValidationError,
     _as_tuple,
@@ -75,17 +77,26 @@ def _estimator_result(results, metadata):
     rows, columns, layouts = _layout(metadata)
     bounds, active = _estimator_columns(metadata, columns)
     output = np.zeros((rows, columns), dtype=float)
+    if isinstance(results, (str, bytes)) or not hasattr(results, "__len__"):
+        raise BackendError("Estimator returned an invalid PUB result sequence.")
+    try:
+        pub_list = list(results)
+    except TypeError as exc:
+        raise BackendError("Estimator returned an invalid PUB result sequence.") from exc
     if not active:
-        if len(results):
+        if len(pub_list):
             raise BackendError("Unexpected PUB results for zero observables.")
         return output
-    if len(results) != len(layouts):
+    if len(pub_list) != len(layouts):
         raise BackendError("Estimator returned an unexpected number of PUB results.")
     policy = get_compute_kernel().policy
     bounded = metadata.get("bounded_expectations", True)
     limits = policy.validation_atol + (1 + policy.validation_rtol) * bounds[list(active)]
-    for indices, pub in zip(layouts, results, strict=True):
-        data = np.asarray(pub.data.evs)
+    for indices, pub in zip(layouts, pub_list, strict=True):
+        pub_data = getattr(pub, "data", None)
+        if pub_data is None or not hasattr(pub_data, "evs"):
+            raise BackendError("Estimator PUB result is missing data.evs.")
+        data = np.asarray(pub_data.evs)
         if len(indices) == 1 and data.shape == (len(active),):
             data = data[:, None]
         if data.shape != (len(active), len(indices)) or data.dtype.kind not in "fiu":
@@ -110,17 +121,32 @@ def _sampler_result(results, metadata):
     from ..ir.core import integer
 
     rows, _, layouts = _layout(metadata)
-    if len(results) != len(layouts):
+    if isinstance(results, (str, bytes)) or not hasattr(results, "__len__"):
+        raise BackendError("Sampler returned an invalid PUB result sequence.")
+    try:
+        pub_list = list(results)
+    except TypeError as exc:
+        raise BackendError("Sampler returned an invalid PUB result sequence.") from exc
+    if len(pub_list) != len(layouts):
         raise BackendError("Sampler returned an unexpected number of PUB results.")
     output = [None] * rows
     registers = metadata.get("registers", ["c"] * len(layouts))
-    for indices, pub, register in zip(layouts, results, registers, strict=True):
-        counts_data = getattr(pub.data, register)
-        scalar = len(indices) == 1 and counts_data.shape == ()
-        if not scalar and counts_data.shape != (len(indices),):
+    for indices, pub, register in zip(layouts, pub_list, registers, strict=True):
+        pub_data = getattr(pub, "data", None)
+        if pub_data is None or not hasattr(pub_data, register):
+            raise BackendError(f"Sampler PUB result is missing classical register {register!r}.")
+        counts_data = getattr(pub_data, register)
+        shape = getattr(counts_data, "shape", None)
+        get_counts = getattr(counts_data, "get_counts", None)
+        if shape is None or not callable(get_counts):
+            raise BackendError(f"Sampler register {register!r} does not expose shape/get_counts().")
+        scalar = len(indices) == 1 and shape == ()
+        if not scalar and shape != (len(indices),):
             raise BackendError("Sampler returned an unexpected PUB broadcast shape.")
         for i, row in enumerate(indices):
-            counts = counts_data.get_counts() if scalar else counts_data.get_counts((i,))
+            counts = get_counts() if scalar else get_counts((i,))
+            if not isinstance(counts, Mapping):
+                raise BackendError("Sampler get_counts() must return a mapping of bitstrings to counts.")
             width = metadata["widths"][row]
             sample_width = metadata.get("sample_widths", metadata["widths"])[row]
             writes = metadata["known_writes"][row] if "known_writes" in metadata else ()
@@ -351,7 +377,7 @@ class QiskitEstimatorBackend:
         submitted = tuple(observables[i] for i in active)
         try:
             pubs, layouts = self._prepare_pubs(circuits, submitted, options)
-        except (ValidationError, ResourceError, ConversionError):
+        except (ValidationError, ResourceError, ConversionError, MissingDependencyError):
             raise
         except Exception as exc:
             raise BackendJobError(
@@ -469,28 +495,37 @@ class QiskitSamplerBackend:
             measured.append(circuit)
             known_writes.append(tuple(writes.items()))
         jobs, layouts, registers = [], [], []
-        for rows, prototype, bindings in parameter_batches(measured, options.max_memory_mb):
+        try:
+            for rows, prototype, bindings in parameter_batches(measured, options.max_memory_mb):
 
-            def compile_circuit(prototype=prototype):
-                native = to_qiskit(prototype)
-                if self.pass_manager is None:
-                    return native
-                with self._transpiler_lock:
-                    return self.pass_manager.run(native)
+                def compile_circuit(prototype=prototype):
+                    native = to_qiskit(prototype)
+                    if self.pass_manager is None:
+                        return native
+                    with self._transpiler_lock:
+                        return self.pass_manager.run(native)
 
-            native = self._cache.get(prototype, compile_circuit)
-            if len(native.cregs) != 1 or list(native.cregs[0]) != list(native.clbits):
-                raise ValidationError("Sampler requires one register in canonical classical order.")
-            register = native.cregs[0].name
-            if not native.num_parameters:
-                jobs.extend((native, None) for _ in rows)
-                layouts.extend((row,) for row in rows)
-                registers.extend(register for _ in rows)
-                continue
-            values = binding_matrix(bindings, (p.name for p in native.parameters), rows=len(rows))
-            jobs.append((native, values))
-            layouts.append(rows)
-            registers.append(register)
+                native = self._cache.get(prototype, compile_circuit)
+                cregs = getattr(native, "cregs", None)
+                clbits = getattr(native, "clbits", None)
+                if cregs is None or clbits is None or len(cregs) != 1 or list(cregs[0]) != list(clbits):
+                    raise ValidationError("Sampler requires one register in canonical classical order.")
+                register = cregs[0].name
+                if not native.num_parameters:
+                    jobs.extend((native, None) for _ in rows)
+                    layouts.extend((row,) for row in rows)
+                    registers.extend(register for _ in rows)
+                    continue
+                values = binding_matrix(bindings, (p.name for p in native.parameters), rows=len(rows))
+                jobs.append((native, values))
+                layouts.append(rows)
+                registers.append(register)
+        except (ValidationError, ResourceError, ConversionError, MissingDependencyError):
+            raise
+        except Exception as exc:
+            raise BackendJobError(
+                f"Sampler circuit preparation failed: {exc}", stage="preparation", submitted=False
+            ) from exc
         metadata = {
             "kind": "sampler-v2",
             "shape": (len(circuits), 1),
@@ -569,16 +604,17 @@ class CirqDensityBackend:
         )
 
     def run_density(self, circuit, *, options):
+        if circuit.parameters:
+            raise ValidationError("Cirq density execution requires fully bound circuits.")
         if circuit.has_measurements:
             raise ValidationError(
                 "Cirq simulate() selects a measurement trajectory; use numpy for exact branches."
             )
-        import cirq
-
         from ..ir.compiler import decompose
         from .adapters.cirq import to_cirq
 
         engine = self._engine([circuit], options)
+        import cirq
         return engine.simulate(
             to_cirq(decompose(circuit).with_global_phase(0)),
             qubit_order=cirq.LineQubit.range(circuit.num_qubits),
@@ -590,6 +626,8 @@ class CirqDensityBackend:
         observables = _observables(observables, circuits, allow_sparse=True)
         if not circuits:
             return np.empty((0, len(observables)))
+        if any(c.parameters for c in circuits):
+            raise ValidationError("Cirq expectations require fully bound circuits.")
         if any(c.has_measurements for c in circuits):
             from ..sim.dense import _TensorOps
             from ..sim.density import _expectations_from_density, density_matrix
@@ -633,6 +671,10 @@ class CirqDensityBackend:
         from .adapters.cirq import to_cirq
 
         shots = validate_shots(shots)
+        if not circuits:
+            return []
+        if any(c.parameters for c in circuits):
+            raise ValidationError("Cirq sampling requires fully bound circuits.")
         engine = self._engine(circuits, options)
         # Cirq records measurement events separately, whereas IR clbits are
         # storage. Rename each event before native execution, then apply writes in order.

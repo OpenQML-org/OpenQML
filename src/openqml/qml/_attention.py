@@ -14,6 +14,8 @@ def quantum_attention(ctx):
         raise ValidationError("Attention requires a batch and at least one token dimension.")
     batch, width = x.shape[0], x.shape[-1]
     tokens, heads, key_size = math.prod(x.shape[1:-1]), c["heads"], c["key_features"]
+    if tokens < 1:
+        raise ValidationError("Attention requires at least one token.")
     flat = x.reshape((batch, tokens, width))
     source = flat
     if c["positional"]:
@@ -132,8 +134,12 @@ def state_attention(ctx):
     bias). This projected quantum kernel is hybrid, not coherent attention.
     """
     x, c, xp = ctx.inputs, ctx.config, ctx.xp
+    if x.ndim < 3:
+        raise ValidationError("Attention requires a batch and at least one token dimension.")
     batch, width, heads = x.shape[0], x.shape[-1], c["heads"]
     tokens = math.prod(x.shape[1:-1])
+    if tokens < 1:
+        raise ValidationError("Attention requires at least one token.")
     groups = reduced_state_groups(ctx.architecture.cells[ctx.index].to_spec())
     ctx.check_workspace(batch * tokens * (3 * len(groups) + 4 * heads * len(groups) + width))
     source = x.reshape((batch, tokens, width))

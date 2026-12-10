@@ -197,8 +197,41 @@ for its marginal-state convention and resource costs. After constructing a model
 with a quantum submodule named `quantum` containing four active weights:
 
 ```python
+import torch
+import torch.nn as nn
 import openqml as oq
-from openqml.qml.interfaces.torch import HybridTrainer
+from openqml.qml.interfaces.torch import HybridTrainer, QuantumLayer
+
+circuit = (
+    oq.Circuit(2)
+    .ry(oq.Parameter("x0"), 0)
+    .ry(oq.Parameter("x1"), 1)
+    .ry(oq.Parameter("w0"), 0)
+    .ry(oq.Parameter("w1"), 1)
+    .cx(0, 1)
+    .rz(oq.Parameter("w2"), 0)
+    .rz(oq.Parameter("w3"), 1)
+)
+
+
+class HybridNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.quantum = QuantumLayer(
+            circuit,
+            observables=[oq.PauliString("ZI"), oq.PauliString("IZ")],
+            input_parameters=("x0", "x1"),
+            weight_parameters=("w0", "w1", "w2", "w3"),
+        )
+        self.head = nn.Linear(2, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.quantum(x))
+
+
+model = HybridNet()
+features = torch.randn(16, 2)
+targets = torch.randn(16, 1)
 
 optimizer = oq.hybrid_qnm(
     model,
@@ -211,8 +244,8 @@ trainer = HybridTrainer(model, optimizer, microbatch_size=16)
 
 
 def objective(network, batch):
-    features, targets = batch
-    return (network(features) - targets).square().mean()
+    batch_features, batch_targets = batch
+    return (network(batch_features) - batch_targets).square().mean()
 
 
 trainer.step((features, targets), objective)
@@ -278,8 +311,7 @@ complete selected training state when `patience` is set: parameters, optimizer,
 counters and random state. All attempted epochs remain in `history`; each
 validation entry includes `val_loss`. Checkpoints retain history and selection
 positions. Repeated `fit` calls resume the selected optimizer state and start a
-new monitoring window. Financial data can use the nested chronological
-validation in [`finance.walk_forward`](finance.md#rolling-hybrid-model-selection).
+new monitoring window. For quantum-classical financial workflows, see [`openqml.finance`](finance.md).
 
 ## Wide-range optimization
 

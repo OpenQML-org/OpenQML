@@ -105,7 +105,10 @@ def _gpu_status(device=None):
     except MissingDependencyError:
         return False, 0
     available = getattr(getattr(torch, "cuda", None), "is_available", None)
-    if not callable(available) or not available():
+    try:
+        if not callable(available) or not available():
+            return False, 0
+    except (RuntimeError, OSError, ValueError):
         return False, 0
     try:
         free, _ = torch.cuda.mem_get_info(device)
@@ -552,7 +555,8 @@ def plan_execution(
                     records = plan_density(circuit, max_branches=max_branches)
                     from .density import _resource_check
 
-                    working_bytes *= records.peak_branches
+                    if working_bytes is not None:
+                        working_bytes *= records.peak_branches
                     _resource_check(circuit, max_qubits, budget, branches=records.peak_branches)
                 except (ResourceError, ConversionError) as error:
                     fits, reason = False, str(error)
@@ -699,12 +703,13 @@ class AdaptiveBackend:
                         for c in plan.candidates
                         if c.method == plan.selected_method and c.eligible
                     )
-                per_row += 8 * len(bindings) + 64 * len(observables)
                 chunk = 1
-                if not prototype.has_runtime_control:
-                    chunk = max(
-                        1, int(memory_budget(options.max_memory_mb) * 2**20) // (2 * per_row)
-                    )
+                if per_row is not None:
+                    per_row += 8 * len(bindings) + 64 * len(observables)
+                    if not prototype.has_runtime_control:
+                        chunk = max(
+                            1, int(memory_budget(options.max_memory_mb) * 2**20) // (2 * per_row)
+                        )
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]
                     parameters = {k: v[start : start + chunk] for k, v in bindings.items()}

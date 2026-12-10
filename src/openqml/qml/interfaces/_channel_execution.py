@@ -20,8 +20,12 @@ class ChannelExecution:
             if target is not None:
                 weights, controls = weights.to(target), controls.to(target)
                 options = {k: v.to(target) if hasattr(v, "to") else v for k, v in options.items()}
+            compute_dtype = (weights.new_empty(0) + controls.new_empty(0)).dtype
             outputs, state = self.plan.scan(
-                weights, controls.to(weights.dtype), backend="torch", **options
+                weights.to(compute_dtype),
+                controls.to(compute_dtype),
+                backend="torch",
+                **options,
             )
             return outputs.to(device=device, dtype=dtype), state.to(device=device)
         return self.plan.scan(weights, controls, backend="jax", **options)

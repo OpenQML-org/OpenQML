@@ -34,7 +34,26 @@ def binding_matrix(bindings, names=None, *, rows=0):
     names = tuple(bindings) if names is None else tuple(names)
     if isinstance(bindings, _Bindings) and names == tuple(bindings):
         return bindings.matrix
-    return np.stack([bindings[name] for name in names], axis=-1) if names else np.empty((rows, 0))
+    if not names:
+        return np.empty((integer(rows, "rows"), 0), dtype=float)
+    missing = [name for name in names if name not in bindings]
+    if missing:
+        raise ValidationError(f"Missing parameter bindings: {missing}.")
+    columns = []
+    for name in names:
+        raw_col = np.asarray(bindings[name])
+        if raw_col.dtype.kind not in "iuf":
+            raise ValidationError("Parameter binding values must be real numeric arrays.")
+        try:
+            columns.append(np.asarray(raw_col, dtype=float))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Parameter binding values must be real numeric arrays.") from exc
+    if any(col.ndim != 1 for col in columns) or len({col.shape[0] for col in columns}) != 1:
+        raise ValidationError("Parameter binding columns must be 1D arrays of equal length.")
+    matrix = np.stack(columns, axis=-1)
+    if not np.isfinite(matrix).all():
+        raise ValidationError("Parameter binding values must be finite.")
+    return matrix
 
 
 def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
@@ -44,6 +63,7 @@ def parameter_batches(circuits, max_memory_mb=256, *, preserve_phase=False):
     controls. Fixed matrices, Kraus operators and channel probabilities stay in
     the structure key. Statevector callers retain the phase in a separate column.
     """
+    circuits = tuple(circuits)
     groups = {}
     for row, circuit in enumerate(circuits):
         if circuit.parameters:

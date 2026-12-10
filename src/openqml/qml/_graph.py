@@ -8,6 +8,8 @@ from ..errors import ValidationError
 
 def _graph_edges(ctx, edge, batch, nodes):
     xp, data = ctx.xp, ctx.context
+    if nodes < 1:
+        raise ValidationError("Graph operators require at least one node.")
     if edge.ndim != 3 or edge.shape[0] != batch or edge.shape[-1] != 2:
         raise ValidationError("edge_index must have shape [B,E,2].")
     if "int" not in str(edge.dtype) or "uint" in str(edge.dtype):

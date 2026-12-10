@@ -1,0 +1,475 @@
+"""ADAPT-QNN: Gradient-screened operator pool growth with live DLA trainability telemetry."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Sequence
+
+import numpy as np
+
+from ..errors import ResourceError, ValidationError
+from ..ir.dla import compute_dla
+from ..ir.observables import PauliString
+
+_PAULI_MATS = {
+    "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
+    "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
+    "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
+    "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
+}
+
+
+def _pauli_to_matrix(label: str) -> np.ndarray:
+    out = _PAULI_MATS[label[0]]
+    for ch in label[1:]:
+        out = np.kron(out, _PAULI_MATS[ch])
+    return out
+
+
+
+def _pauli_masks(label: str) -> tuple[int, int, int]:
+    n = len(label)
+    x_mask = z_mask = y_cnt = 0
+    for q, ch in enumerate(label):
+        bit = 1 << (n - 1 - q)
+        if ch in ("X", "Y"):
+            x_mask |= bit
+        if ch in ("Z", "Y"):
+            z_mask |= bit
+        if ch == "Y":
+            y_cnt += 1
+    return x_mask, z_mask, y_cnt & 3
+
+
+def _apply_pool_exp(op: "PoolOperator", angle: float, state: np.ndarray) -> np.ndarray:
+    """Apply exp(-i * angle * op) matrix-free via C99 apply_pauli_rotation when available."""
+    if op.pauli_string is not None:
+        try:
+            from ..sim import _cpu_kernels
+            fn = getattr(_cpu_kernels, "apply_pauli_rotation", None)
+        except Exception:
+            fn = None
+        if fn is not None:
+            xm, zm, ym = _pauli_masks(op.pauli_string.paulis)
+            out = np.ascontiguousarray(state, dtype=np.complex128).copy()
+            fn(out, xm, zm, ym, 2.0 * float(angle), True)
+            return out
+    return _expm_hermitian(op.matrix, float(angle)) @ state
+
+
+def _expm_hermitian(mat: np.ndarray, angle: float) -> np.ndarray:
+    """Compute exp(-i * angle * H) stably via Hermitian eigendecomposition."""
+    evals, evecs = np.linalg.eigh(0.5 * (mat + mat.conj().T))
+    return (evecs * np.exp(-1.0j * angle * evals)) @ evecs.conj().T
+
+
+@dataclass(frozen=True)
+class PoolOperator:
+    """Normalized Hermitian operator candidate for ADAPT-QNN circuit growth."""
+
+    name: str
+    matrix: np.ndarray
+    weight: int
+    pauli_string: PauliString | None = None
+
+
+@dataclass(frozen=True)
+class AdaptStepTelemetry:
+    """Per-growth-step diagnostics including gradient screening and DLA trainability."""
+
+    step: int
+    selected_operator: str
+    max_grad: float
+    pool_grad_norm: float
+    loss_before: float
+    loss_after: float
+    dla_dim: int
+    dla_dim_delta: int
+    trainability_index: float
+
+
+@dataclass(frozen=True)
+class AdaptQNNConfig:
+    """Configuration for ADAPT-QNN operator pool growth."""
+
+    max_depth: int = 12
+    grad_tol: float = 1e-4
+    grad_norm_tol: float = 1e-3
+    forbid_consecutive_repeat: bool = True
+    track_dla_telemetry: bool = True
+    dla_dim_cap: int = 256
+    reopt_steps: int = 25
+    reopt_lr: float = 0.2
+    use_natural_gradient: bool = False
+    qng_damping: float = 1e-2
+
+    def __post_init__(self) -> None:
+        for name, val, low in (
+            ("max_depth", self.max_depth, 0),
+            ("dla_dim_cap", self.dla_dim_cap, 1),
+            ("reopt_steps", self.reopt_steps, 0),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < low:
+                raise ValidationError(f"{name} must be an integer >= {low}; got {val!r}.")
+        if not np.isfinite(self.grad_tol) or self.grad_tol < 0.0:
+            raise ValidationError(f"grad_tol must be finite and >= 0; got {self.grad_tol!r}.")
+        if not np.isfinite(self.grad_norm_tol) or self.grad_norm_tol < 0.0:
+            raise ValidationError(f"grad_norm_tol must be finite and >= 0; got {self.grad_norm_tol!r}.")
+        if not np.isfinite(self.reopt_lr) or self.reopt_lr <= 0.0:
+            raise ValidationError(f"reopt_lr must be finite and > 0; got {self.reopt_lr!r}.")
+        if not np.isfinite(self.qng_damping) or self.qng_damping <= 0.0:
+            raise ValidationError(f"qng_damping must be finite and > 0; got {self.qng_damping!r}.")
+
+
+class OperatorPool:
+    """Collection of normalized Hermitian pool operators (Pauli-local or commutator-generated)."""
+
+    def __init__(self, operators: Sequence[PoolOperator]) -> None:
+        cleaned: list[PoolOperator] = []
+        expected_dim: int | None = None
+        for op in operators:
+            mat = np.asarray(op.matrix, dtype=np.complex128)
+            if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] < 1:
+                raise ValidationError(f"PoolOperator {op.name!r} matrix must be non-empty square 2D; got {mat.shape}.")
+            if not np.all(np.isfinite(mat)):
+                raise ValidationError(f"PoolOperator {op.name!r} matrix contains NaN or Inf.")
+            if expected_dim is None:
+                expected_dim = mat.shape[0]
+            elif mat.shape[0] != expected_dim:
+                raise ValidationError(
+                    f"PoolOperator {op.name!r} dimension {mat.shape[0]} != {expected_dim}."
+                )
+            h = 0.5 * (mat + mat.conj().T)
+            norm = float(np.linalg.norm(h, ord=2))
+            if norm < 1e-12:
+                continue
+            cleaned.append(PoolOperator(op.name, h / norm, op.weight, op.pauli_string))
+        if not cleaned:
+            raise ValidationError("OperatorPool must contain at least one non-zero Hermitian operator.")
+        self.operators = tuple(cleaned)
+
+    def __len__(self) -> int:
+        return len(self.operators)
+
+    @classmethod
+    def pauli_local(cls, n_qubits: int, *, max_weight: int = 2) -> "OperatorPool":
+        """Build 1- and 2-local Pauli operator pool (excluding identity)."""
+        if n_qubits < 1 or max_weight < 1:
+            raise ValidationError("n_qubits and max_weight must be >= 1.")
+        ops: list[PoolOperator] = []
+        # 1-body Paulis
+        for q in range(n_qubits):
+            for ax in ("X", "Y", "Z"):
+                chars = ["I"] * n_qubits
+                chars[q] = ax
+                lbl = "".join(chars)
+                ops.append(PoolOperator(lbl, _pauli_to_matrix(lbl), 1, PauliString(lbl)))
+        if max_weight >= 2:
+            for i in range(n_qubits):
+                for j in range(i + 1, n_qubits):
+                    for a1 in ("X", "Y", "Z"):
+                        for a2 in ("X", "Y", "Z"):
+                            chars = ["I"] * n_qubits
+                            chars[i] = a1
+                            chars[j] = a2
+                            lbl = "".join(chars)
+                            ops.append(PoolOperator(lbl, _pauli_to_matrix(lbl), 2, PauliString(lbl)))
+        return cls(ops)
+
+
+class AdaptQNNBuilder:
+    """ADAPT-QNN dynamic circuit growth via exact zero-point gradient screening.
+
+    Scores every candidate A_k in O(1) matvec via:
+        g_k = dL/dtheta_k |_{theta_k=0} = 2 * Im <H_eff psi | A_k | psi>
+    appends the highest-|g_k| operator at theta_{m+1} = 0 (identity initialization),
+    re-optimizes all angles jointly, and tracks live DLA dimension & trainability.
+    """
+
+    def __init__(self, pool: OperatorPool, config: AdaptQNNConfig | None = None) -> None:
+        self.pool = pool
+        self.config = config or AdaptQNNConfig()
+        self._ansatz: list[PoolOperator] = []
+        self._params: np.ndarray = np.zeros(0, dtype=np.float64)
+        self._last_dla_dim: int = 0
+
+    @property
+    def ansatz_operators(self) -> tuple[PoolOperator, ...]:
+        return tuple(self._ansatz)
+
+    @property
+    def parameters(self) -> np.ndarray:
+        return self._params.copy()
+
+    def _validate_state(self, psi: np.ndarray, name: str = "psi_0") -> np.ndarray:
+        arr = np.asarray(psi, dtype=np.complex128)
+        dim = self.pool.operators[0].matrix.shape[0]
+        if arr.ndim != 1 or arr.shape[0] != dim:
+            raise ValidationError(f"{name} must be 1D of length {dim}; got shape {arr.shape}.")
+        if not np.all(np.isfinite(arr)):
+            raise ValidationError(f"{name} contains NaN or Inf.")
+        return arr
+
+    def statevector(self, psi_0: np.ndarray, params: np.ndarray | None = None) -> np.ndarray:
+        psi = self._validate_state(psi_0, "psi_0").copy()
+        if params is None:
+            thetas = self._params
+        else:
+            thetas = np.asarray(params, dtype=np.float64).reshape(-1)
+            if thetas.shape[0] != len(self._ansatz):
+                raise ValidationError(
+                    f"Expected {len(self._ansatz)} parameters; got {thetas.shape[0]}."
+                )
+            if not np.all(np.isfinite(thetas)):
+                raise ValidationError("params contains NaN or Inf.")
+        for op, th in zip(self._ansatz, thetas):
+            psi = _apply_pool_exp(op, float(th), psi)
+        return psi
+
+    def screen_pool(
+        self,
+        psi: np.ndarray,
+        h_eff: np.ndarray,
+        *,
+        exclude_names: Sequence[str] = (),
+    ) -> tuple[PoolOperator, np.ndarray]:
+        """Score all pool operators in a single |chi> = H_eff |psi> matvec."""
+        psi_v = self._validate_state(psi, "psi")
+        h_mat = np.asarray(h_eff, dtype=np.complex128)
+        dim = psi_v.shape[0]
+        if h_mat.shape != (dim, dim) or not np.all(np.isfinite(h_mat)):
+            raise ValidationError(f"h_eff must be a finite ({dim}, {dim}) matrix; got {h_mat.shape}.")
+        psi = psi_v
+        chi = h_mat @ psi
+        grads = np.empty(len(self.pool), dtype=np.float64)
+        excl = set(exclude_names)
+        c_comm = None
+        if all(op.pauli_string is not None for op in self.pool.operators):
+            try:
+                from ..sim import _cpu_kernels
+                c_comm = getattr(_cpu_kernels, "pauli_commutator_gradient_batch", None)
+            except Exception:
+                c_comm = None
+        if c_comm is not None:
+            masks_cache = getattr(self.pool, "_pauli_masks_cache", None)
+            if masks_cache is None:
+                parsed = [_pauli_masks(op.pauli_string.paulis) for op in self.pool.operators]
+                masks_cache = (
+                    np.asarray([m[0] for m in parsed], dtype=np.uint64),
+                    np.asarray([m[1] for m in parsed], dtype=np.uint64),
+                    np.asarray([m[2] for m in parsed], dtype=np.uint32),
+                )
+                self.pool._pauli_masks_cache = masks_cache
+            c_comm(
+                np.ascontiguousarray(chi, dtype=np.complex128),
+                np.ascontiguousarray(psi, dtype=np.complex128),
+                masks_cache[0],
+                masks_cache[1],
+                masks_cache[2],
+                grads,
+                True,
+            )
+            grads[np.abs(grads) < 1e-14] = 0.0
+        else:
+            for idx, op in enumerate(self.pool.operators):
+                g = float(2.0 * np.imag(np.vdot(chi, op.matrix @ psi)))
+                grads[idx] = 0.0 if abs(g) < 1e-14 else g
+
+        masked = np.abs(grads).copy()
+        for idx, op in enumerate(self.pool.operators):
+            if op.name in excl:
+                masked[idx] = -1.0
+        best_idx = int(np.argmax(masked))
+        if masked[best_idx] < 0.0:
+            # All operators were excluded
+            best_idx = int(np.argmax(np.abs(grads)))
+        return self.pool.operators[best_idx], grads
+
+    def _reoptimize(
+        self,
+        psi_0: np.ndarray,
+        loss_and_h_eff_fn: Callable[[np.ndarray], tuple[float, np.ndarray]],
+    ) -> tuple[np.ndarray, float]:
+        """Exact reverse-mode gradient descent over all current ansatz parameters."""
+        thetas = self._params.copy()
+        best_thetas = thetas.copy()
+        psi = self.statevector(psi_0, thetas)
+        best_loss, _ = loss_and_h_eff_fn(psi)
+        lr = self.config.reopt_lr
+
+        for _ in range(self.config.reopt_steps):
+            # Forward cache states after each gate
+            states = [np.asarray(psi_0, dtype=np.complex128)]
+            for op, th in zip(self._ansatz, thetas):
+                states.append(_apply_pool_exp(op, float(th), states[-1]))
+            loss_val, h_eff = loss_and_h_eff_fn(states[-1])
+            if not np.isfinite(loss_val) or not np.all(np.isfinite(h_eff)):
+                raise ValidationError("loss_and_h_eff_fn returned NaN or Inf.")
+            if loss_val < best_loss:
+                best_loss = loss_val
+                best_thetas = thetas.copy()
+            # Adjoint backward pass
+            lam = h_eff @ states[-1]
+            grad = np.zeros_like(thetas)
+            for k in range(len(self._ansatz) - 1, -1, -1):
+                op = self._ansatz[k]
+                grad[k] = float(2.0 * np.imag(np.vdot(lam, op.matrix @ states[k + 1])))
+                lam = _apply_pool_exp(op, -float(thetas[k]), lam)
+            if float(np.linalg.norm(grad)) < 1e-9:
+                break
+            step_dir = grad
+            if self.config.use_natural_gradient and len(self._ansatz) > 0:
+                m_ops = len(self._ansatz)
+                psi_f = states[-1]
+                dpsi = np.empty((m_ops, psi_f.shape[0]), dtype=np.complex128)
+                # Compute exact tangent |d_k psi> = U_m ... U_{k+1} (-i A_k) |psi_{k+1}>
+                for k in range(m_ops):
+                    v = -1.0j * (self._ansatz[k].matrix @ states[k + 1])
+                    for j in range(k + 1, m_ops):
+                        v = _apply_pool_exp(self._ansatz[j], float(thetas[j]), v)
+                    dpsi[k] = v
+                try:
+                    from ..sim import _cpu_kernels
+                    fs_fn = getattr(_cpu_kernels, "fubini_study_gram", None)
+                except ImportError:
+                    fs_fn = None
+                if fs_fn is not None:
+                    metric = np.empty((m_ops, m_ops), dtype=np.float64)
+                    fs_fn(np.ascontiguousarray(psi_f), np.ascontiguousarray(dpsi), metric, True)
+                else:
+                    ov = dpsi @ psi_f.conj()
+                    metric = np.real((dpsi.conj() @ dpsi.T) - np.outer(ov.conj(), ov))
+                    metric = 0.5 * (metric + metric.T)
+                reg = metric + float(self.config.qng_damping) * np.eye(m_ops, dtype=np.float64)
+                step_dir = np.linalg.solve(reg, grad)
+            cand = thetas - lr * step_dir
+            cand_loss, _ = loss_and_h_eff_fn(self.statevector(psi_0, cand))
+            if cand_loss <= loss_val + 1e-12:
+                thetas = cand
+                if cand_loss < best_loss:
+                    best_loss = cand_loss
+                    best_thetas = cand.copy()
+            else:
+                lr *= 0.5
+        return best_thetas, float(best_loss)
+
+    def fit(
+        self,
+        psi_0: np.ndarray,
+        loss_and_h_eff_fn: Callable[[np.ndarray], tuple[float, np.ndarray]],
+    ) -> list[AdaptStepTelemetry]:
+        """Iteratively grow and optimize the ADAPT-QNN ansatz until convergence or max_depth."""
+        history: list[AdaptStepTelemetry] = []
+        for step in range(self.config.max_depth):
+            psi = self.statevector(psi_0)
+            loss_before, h_eff = loss_and_h_eff_fn(psi)
+            excl = (self._ansatz[-1].name,) if (self.config.forbid_consecutive_repeat and self._ansatz) else ()
+            chosen, grads = self.screen_pool(psi, h_eff, exclude_names=excl)
+            elig_grads = np.array(
+                [g for op, g in zip(self.pool.operators, grads) if op.name not in excl],
+                dtype=np.float64,
+            )
+            if elig_grads.size == 0:
+                break
+            max_g = float(np.max(np.abs(elig_grads)))
+            norm_g = float(np.linalg.norm(elig_grads))
+            if max_g < self.config.grad_tol or norm_g < self.config.grad_norm_tol:
+                break
+
+            # Identity-preserving growth: append chosen operator with theta = 0.0
+            self._ansatz.append(chosen)
+            self._params = np.append(self._params, 0.0)
+            new_params, loss_after = self._reoptimize(psi_0, loss_and_h_eff_fn)
+            self._params = new_params
+
+            dla_dim = self._last_dla_dim
+            dla_delta = 0
+            trainability = 1.0
+            if self.config.track_dla_telemetry and all(op.pauli_string is not None for op in self._ansatz):
+                try:
+                    rep = compute_dla(
+                        [op.pauli_string for op in self._ansatz if op.pauli_string is not None],
+                        max_dim=self.config.dla_dim_cap,
+                    )
+                    dla_dim = rep.dim
+                    dla_delta = dla_dim - self._last_dla_dim
+                    self._last_dla_dim = dla_dim
+                    trainability = 1.0 / max(1, dla_dim)
+                except (ResourceError, ValidationError):
+                    dla_dim = self.config.dla_dim_cap
+                    trainability = 1.0 / max(1, dla_dim)
+
+            history.append(
+                AdaptStepTelemetry(
+                    step=step,
+                    selected_operator=chosen.name,
+                    max_grad=max_g,
+                    pool_grad_norm=norm_g,
+                    loss_before=float(loss_before),
+                    loss_after=float(loss_after),
+                    dla_dim=dla_dim,
+                    dla_dim_delta=dla_delta,
+                    trainability_index=float(trainability),
+                )
+            )
+        return history
+
+
+    def export_circuit(
+        self,
+        *,
+        parameter_prefix: str = "theta",
+        bind_parameters: bool = True,
+    ):
+        """Compile the grown Pauli-operator ADAPT-QNN ansatz into an executable OpenQML Circuit.
+
+        Decomposes each Pauli exponential exp(-i * theta_k * P_k) into native
+        {H, S, Sdg, CX, RZ(2 * theta_k)} Pauli gadgets so the grown ansatz can run
+        directly on MPS, GPU, PyTorch, JAX, or export to OpenQASM 3.0.
+        """
+        from ..ir.core import Circuit
+        from ..ir.parameters import Parameter
+
+        if not self._ansatz:
+            dim = self.pool.operators[0].matrix.shape[0]
+            n_q = int(round(np.log2(dim)))
+            return Circuit(n_q)
+        if any(op.pauli_string is None for op in self._ansatz):
+            raise ValidationError("export_circuit requires all grown operators to carry a PauliString.")
+        n_q = len(self._ansatz[0].pauli_string.paulis)
+        circ = Circuit(n_q)
+        for idx, (op, th) in enumerate(zip(self._ansatz, self._params)):
+            paulis = op.pauli_string.paulis
+            active = [q for q, ch in enumerate(paulis) if ch != "I"]
+            if not active:
+                continue
+            # Basis rotation into Z-basis
+            for q in active:
+                if paulis[q] == "X":
+                    circ = circ.h(q)
+                elif paulis[q] == "Y":
+                    circ = circ.sdg(q).h(q)
+            # CNOT ladder
+            for a, b in zip(active[:-1], active[1:]):
+                circ = circ.cx(a, b)
+            angle = float(2.0 * th) if bind_parameters else (2.0 * Parameter(f"{parameter_prefix}_{idx}"))
+            circ = circ.rz(angle, active[-1])
+            # Uncompute CNOT ladder
+            for a, b in reversed(list(zip(active[:-1], active[1:]))):
+                circ = circ.cx(a, b)
+            # Uncompute basis rotation
+            for q in active:
+                if paulis[q] == "X":
+                    circ = circ.h(q)
+                elif paulis[q] == "Y":
+                    circ = circ.h(q).s(q)
+        return circ
+
+
+__all__ = [
+    "AdaptQNNBuilder",
+    "AdaptQNNConfig",
+    "AdaptStepTelemetry",
+    "OperatorPool",
+    "PoolOperator",
+]

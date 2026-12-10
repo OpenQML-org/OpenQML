@@ -81,6 +81,8 @@ class CalibrationModel:
                 raise ValidationError("gates requires (name, wire_tuple): GateCalibration entries.")
             for wire in key[1]:
                 integer(wire, "physical wire", 0)
+            if len(set(key[1])) != len(key[1]):
+                raise ValidationError("Gate calibration wires must be distinct.")
         for wire, value in readout.items():
             integer(wire, "readout wire", 0)
             if not isinstance(value, GateCalibration):

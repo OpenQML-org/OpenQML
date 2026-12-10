@@ -74,7 +74,7 @@ def _native_parameter_matrix(bindings, start, stop, like, names=None):
         if names == tuple(bindings)
         else np.stack([bindings[name][start:stop] for name in names], axis=-1)
     )
-    if like.dtype == torch.float32:
+    if like.dtype in (torch.float16, torch.bfloat16, torch.float32):
         values = _fp32_angles(values)
     host = torch.from_numpy(np.ascontiguousarray(values))
     return host.to(device=like.device, dtype=like.dtype, non_blocking=True)
@@ -90,7 +90,12 @@ def _native_parameters(bindings, start, stop, like):
 def _draw_born_indices(probabilities, shots, generator):
     import torch
 
+    if probabilities.dtype in (torch.float16, torch.bfloat16):
+        probabilities = probabilities.float()
     if probabilities.shape[-1] <= 1 << 24:
+        total = probabilities.sum(dim=-1)
+        if not bool((torch.isfinite(probabilities).all(dim=-1) & torch.isfinite(total) & (total > 0)).all()):
+            raise BackendError("CUDA sampling requires finite, positive probability mass in each row.")
         return torch.multinomial(probabilities, shots, replacement=True, generator=generator)
     cdf = probabilities.cumsum(dim=-1, dtype=torch.float64)
     total = cdf[..., -1:]
@@ -107,18 +112,26 @@ def _cuda_native_context(backend):
     import torch
 
     device = getattr(backend, "device", None)
+    target = device if str(device).startswith("cuda") else "cuda"
+    available = getattr(getattr(torch, "cuda", None), "is_available", None)
+    try:
+        ok = callable(available) and bool(available())
+        if ok and ":" in target:
+            ok = int(target.split(":")[1]) < torch.cuda.device_count()
+    except (RuntimeError, OSError, ValueError):
+        ok = False
+    if not ok:
+        raise ResourceError("CUDA is unavailable; install a CUDA-enabled Torch runtime.")
     precision = getattr(backend, "precision", None)
     return torch.empty(
         (),
-        device=device if str(device).startswith("cuda") else "cuda",
+        device=target,
         dtype=torch.float32 if precision == "float32" else torch.float64,
     )
 
 
 def _backend_state_itemsize(backend):
-    from ..runtime.scheduler import _ObservedBackend
-
-    if isinstance(backend, _ObservedBackend):
+    while hasattr(backend, "backend") and not isinstance(backend, CUDABackend):
         backend = backend.backend
     return backend._state_itemsize if isinstance(backend, CUDABackend) else 16
 
@@ -293,15 +306,18 @@ class CUDABackend:
             return False
 
         available = getattr(getattr(torch, "cuda", None), "is_available", None)
-        return (
-            callable(available)
-            and bool(available())
-            and (
-                self.device is None
-                or ":" not in self.device
-                or int(self.device.split(":")[1]) < torch.cuda.device_count()
+        try:
+            return (
+                callable(available)
+                and bool(available())
+                and (
+                    self.device is None
+                    or ":" not in self.device
+                    or int(self.device.split(":")[1]) < torch.cuda.device_count()
+                )
             )
-        )
+        except (RuntimeError, OSError, ValueError):
+            return False
 
     def _options(self, options):
         if not self.is_available():
@@ -424,7 +440,7 @@ class CUDABackend:
                             )
                             output[list(selected)] = function(packed).cpu().numpy()
                         continue
-                    parameters = _native_parameters(bindings, start, start + chunk, like)
+                    parameters = _native_parameters(bindings, start, start + len(selected), like)
                     values = plan.evaluate(
                         parameters, backend="torch", like=like, batch_shape=(len(selected),)
                     )
@@ -568,7 +584,7 @@ class CUDABackend:
                     raise ResourceError("One CUDA sampling row exceeds max_memory_mb.")
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]
-                    parameters = _native_parameters(bindings, start, start + chunk, like)
+                    parameters = _native_parameters(bindings, start, start + len(selected), like)
                     state = self._state(prototype, parameters, (len(selected),), like, options)
                     indices = _draw_born_indices(state.abs().square(), shots, generator)
                     masks = [layouts[row][1] for row in selected]

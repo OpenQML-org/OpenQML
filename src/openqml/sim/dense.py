@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -67,7 +68,27 @@ _FIXED["ch"] = np.eye(4, dtype=complex)
 _FIXED["ch"][2:, 2:] = _FIXED["h"]
 _FIXED["cswap"] = np.eye(8, dtype=complex)
 _FIXED["cswap"][4:, 4:] = _FIXED["swap"]
-_FIXED["iswap"] = np.array([[1, 0, 0, 0], [0, 0, 1j, 0], [0, 1j, 0, 0], [0, 0, 0, 1]])
+_FIXED["iswap"] = np.array([[1, 0, 0, 0], [0, 0, 1j, 0], [0, 1j, 0, 0], [0, 0, 0, 1]], dtype=complex)
+for _k, _v in list(_FIXED.items()):
+    _arr = np.ascontiguousarray(_v, dtype=np.complex128)
+    _arr.flags.writeable = False
+    _FIXED[_k] = _arr
+_FIXED_INV = {}
+for _k, _v in _FIXED.items():
+    _inv = np.ascontiguousarray(_v.conj().T, dtype=np.complex128)
+    _inv.flags.writeable = False
+    _FIXED_INV[_k] = _inv
+_FIXED_DIAG = {
+    _k: np.ascontiguousarray(np.diag(_FIXED[_k]), dtype=np.complex128)
+    for _k in ("z", "s", "sdg", "t", "tdg", "cz")
+}
+for _v in _FIXED_DIAG.values():
+    _v.flags.writeable = False
+_SEPARATED_2Q_SELECTORS = tuple(
+    (..., slice(None), first, slice(None), second, slice(None))
+    for first in range(2)
+    for second in range(2)
+)
 _FIXED_VALUES = {
     name: (
         tuple(tuple(float(value.real) for value in row) for row in matrix),
@@ -206,7 +227,198 @@ class _TensorOps(KernelOps):
         return {**bindings, **converted} if converted else bindings
 
 
+@lru_cache(maxsize=512)
+def _cached_numpy_rotation(name: str, angle: float) -> np.ndarray:
+    half = 0.5 * angle
+    if name == "rx":
+        c, s = math.cos(half), math.sin(half)
+        out = np.array([[c, -1j * s], [-1j * s, c]], dtype=np.complex128)
+    elif name == "ry":
+        c, s = math.cos(half), math.sin(half)
+        out = np.array([[c, -s], [s, c]], dtype=np.complex128)
+    elif name == "rz":
+        c, s = math.cos(half), math.sin(half)
+        out = np.array([[complex(c, -s), 0.0], [0.0, complex(c, s)]], dtype=np.complex128)
+    elif name == "p":
+        out = np.array([[1.0, 0.0], [0.0, complex(math.cos(angle), math.sin(angle))]], dtype=np.complex128)
+    elif name == "cp":
+        out = np.eye(4, dtype=np.complex128)
+        out[3, 3] = complex(math.cos(angle), math.sin(angle))
+    elif name == "crx":
+        c, s = math.cos(half), math.sin(half)
+        out = np.eye(4, dtype=np.complex128)
+        out[2, 2] = c
+        out[2, 3] = -1j * s
+        out[3, 2] = -1j * s
+        out[3, 3] = c
+    elif name == "cry":
+        c, s = math.cos(half), math.sin(half)
+        out = np.eye(4, dtype=np.complex128)
+        out[2, 2] = c
+        out[2, 3] = -s
+        out[3, 2] = s
+        out[3, 3] = c
+    elif name == "crz":
+        c, s = math.cos(half), math.sin(half)
+        out = np.eye(4, dtype=np.complex128)
+        out[2, 2] = complex(c, -s)
+        out[3, 3] = complex(c, s)
+    elif name == "rxx":
+        c, s = math.cos(half), math.sin(half)
+        ms = -1j * s
+        out = np.zeros((4, 4), dtype=np.complex128)
+        out[0, 0] = out[1, 1] = out[2, 2] = out[3, 3] = c
+        out[0, 3] = out[1, 2] = out[2, 1] = out[3, 0] = ms
+    elif name == "ryy":
+        c, s = math.cos(half), math.sin(half)
+        ps, ms = 1j * s, -1j * s
+        out = np.zeros((4, 4), dtype=np.complex128)
+        out[0, 0] = out[1, 1] = out[2, 2] = out[3, 3] = c
+        out[0, 3] = out[3, 0] = ps
+        out[1, 2] = out[2, 1] = ms
+    elif name == "rzz":
+        c, s = math.cos(half), math.sin(half)
+        em, ep = complex(c, -s), complex(c, s)
+        out = np.zeros((4, 4), dtype=np.complex128)
+        out[0, 0] = out[3, 3] = em
+        out[1, 1] = out[2, 2] = ep
+    else:
+        raise ValidationError(f"No matrix for gate {name!r}.")
+    out.flags.writeable = False
+    return out
+
+
+def _numpy_gate_matrix(name, params, matrix=None):
+    if name == "unitary":
+        if isinstance(matrix, np.ndarray) and matrix.dtype == np.complex128:
+            return matrix
+        return np.asarray(matrix, dtype=np.complex128)
+    fixed = _FIXED.get(name)
+    if fixed is not None:
+        return fixed
+    if name == "u":
+        theta = np.asarray(params[0], dtype=np.float64)
+        phi = np.asarray(params[1], dtype=np.float64)
+        lam = np.asarray(params[2], dtype=np.float64)
+        if theta.ndim == 0 and phi.ndim == 0 and lam.ndim == 0:
+            th, ph, la = float(theta), float(phi), float(lam)
+            c, s = math.cos(0.5 * th), math.sin(0.5 * th)
+            ep = complex(math.cos(ph), math.sin(ph))
+            el = complex(math.cos(la), math.sin(la))
+            return np.array([[c, -el * s], [ep * s, (ep * el) * c]], dtype=np.complex128)
+        theta, phi, lam = np.broadcast_arrays(theta, phi, lam)
+        half = 0.5 * theta
+        c, s = np.cos(half), np.sin(half)
+        ep = np.exp(1j * phi)
+        el = np.exp(1j * lam)
+        out = np.empty(theta.shape + (2, 2), dtype=np.complex128)
+        out[..., 0, 0] = c
+        out[..., 0, 1] = -el * s
+        out[..., 1, 0] = ep * s
+        out[..., 1, 1] = (ep * el) * c
+        return out
+    angle = params[0]
+    if isinstance(angle, (int, float, np.floating, np.integer)):
+        return _cached_numpy_rotation(name, float(angle))
+    arr = np.asarray(angle, dtype=np.float64)
+    if arr.ndim == 0:
+        return _cached_numpy_rotation(name, float(arr))
+    batch = arr.shape
+    if name == "rx":
+        half = 0.5 * arr
+        c, ms = np.cos(half), -1j * np.sin(half)
+        out = np.empty(batch + (2, 2), dtype=np.complex128)
+        out[..., 0, 0] = c
+        out[..., 0, 1] = ms
+        out[..., 1, 0] = ms
+        out[..., 1, 1] = c
+        return out
+    if name == "ry":
+        half = 0.5 * arr
+        c, s = np.cos(half), np.sin(half)
+        out = np.empty(batch + (2, 2), dtype=np.complex128)
+        out[..., 0, 0] = c
+        out[..., 0, 1] = -s
+        out[..., 1, 0] = s
+        out[..., 1, 1] = c
+        return out
+    if name == "rz":
+        ep = np.exp(0.5j * arr)
+        out = np.zeros(batch + (2, 2), dtype=np.complex128)
+        out[..., 0, 0] = ep.conj()
+        out[..., 1, 1] = ep
+        return out
+    if name == "p":
+        out = np.zeros(batch + (2, 2), dtype=np.complex128)
+        out[..., 0, 0] = 1.0
+        out[..., 1, 1] = np.exp(1j * arr)
+        return out
+    if name == "cp":
+        out = np.zeros(batch + (4, 4), dtype=np.complex128)
+        out[..., 0, 0] = 1.0
+        out[..., 1, 1] = 1.0
+        out[..., 2, 2] = 1.0
+        out[..., 3, 3] = np.exp(1j * arr)
+        return out
+    if name == "crx":
+        half = 0.5 * arr
+        c, ms = np.cos(half), -1j * np.sin(half)
+        out = np.zeros(batch + (4, 4), dtype=np.complex128)
+        out[..., 0, 0] = 1.0
+        out[..., 1, 1] = 1.0
+        out[..., 2, 2] = c
+        out[..., 2, 3] = ms
+        out[..., 3, 2] = ms
+        out[..., 3, 3] = c
+        return out
+    if name == "cry":
+        half = 0.5 * arr
+        c, s = np.cos(half), np.sin(half)
+        out = np.zeros(batch + (4, 4), dtype=np.complex128)
+        out[..., 0, 0] = 1.0
+        out[..., 1, 1] = 1.0
+        out[..., 2, 2] = c
+        out[..., 2, 3] = -s
+        out[..., 3, 2] = s
+        out[..., 3, 3] = c
+        return out
+    if name == "crz":
+        ep = np.exp(0.5j * arr)
+        out = np.zeros(batch + (4, 4), dtype=np.complex128)
+        out[..., 0, 0] = 1.0
+        out[..., 1, 1] = 1.0
+        out[..., 2, 2] = ep.conj()
+        out[..., 3, 3] = ep
+        return out
+    if name == "rxx":
+        half = 0.5 * arr
+        c, ms = np.cos(half), -1j * np.sin(half)
+        out = np.zeros(batch + (4, 4), dtype=np.complex128)
+        out[..., 0, 0] = out[..., 1, 1] = out[..., 2, 2] = out[..., 3, 3] = c
+        out[..., 0, 3] = out[..., 1, 2] = out[..., 2, 1] = out[..., 3, 0] = ms
+        return out
+    if name == "ryy":
+        half = 0.5 * arr
+        c, s = np.cos(half), np.sin(half)
+        ps, ms = 1j * s, -1j * s
+        out = np.zeros(batch + (4, 4), dtype=np.complex128)
+        out[..., 0, 0] = out[..., 1, 1] = out[..., 2, 2] = out[..., 3, 3] = c
+        out[..., 0, 3] = out[..., 3, 0] = ps
+        out[..., 1, 2] = out[..., 2, 1] = ms
+        return out
+    if name == "rzz":
+        ep = np.exp(0.5j * arr)
+        em = ep.conj()
+        out = np.zeros(batch + (4, 4), dtype=np.complex128)
+        out[..., 0, 0] = out[..., 3, 3] = em
+        out[..., 1, 1] = out[..., 2, 2] = ep
+        return out
+    raise ValidationError(f"No matrix for gate {name!r}.")
+
+
 def _gate_matrix(name, params, ops, matrix=None):
+    if ops.backend == "numpy":
+        return _numpy_gate_matrix(name, params, matrix)
     if name == "unitary":
         return ops.array(matrix)
     if name in _FIXED_VALUES:
@@ -263,7 +475,7 @@ def _gate_matrix(name, params, ops, matrix=None):
     raise ValidationError(f"No matrix for gate {name!r}.")
 
 
-def _apply_numpy(state, matrix, qubits, num_qubits):
+def _apply_numpy(state, matrix, qubits, num_qubits, *, out=None):
     """Use strided tensor views for one/two wires; tile larger local operators.
 
     Adjacent wires use batched GEMM views. Separated pairs use basic strided
@@ -271,9 +483,69 @@ def _apply_numpy(state, matrix, qubits, num_qubits):
     coefficients. Larger local operators retain approximately one MiB tiles.
     No one/two-wire input permutation or index table is materialized.
     """
+    kernel = get_compute_kernel()
+    n_q = len(qubits)
     if (
         _cpu_kernels is not None
-        and len(qubits) in (1, 2)
+        and n_q in (1, 2)
+        and state.shape[-1] >= 256
+        and state.size
+        and (matrix.ndim == 2 or matrix.shape[:-2] == state.shape[:-1])
+        and state.dtype == matrix.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and matrix.flags.c_contiguous
+    ):
+        kernel._workspace((state, matrix), state.shape)
+        if (
+            out is not None
+            and out.shape == state.shape
+            and out.dtype == state.dtype
+            and out.flags.c_contiguous
+            and out.flags.writeable
+            and not np.shares_memory(out, state)
+            and not np.shares_memory(out, matrix)
+        ):
+            result = out
+        else:
+            result = np.empty_like(state)
+        masks = tuple(1 << (num_qubits - 1 - wire) for wire in qubits)
+        _cpu_kernels.apply(
+            state, matrix, result, masks[0], masks[1] if n_q == 2 else 0, True
+        )
+        return result
+    if (
+        _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "apply_three_qubit_batch")
+        and n_q == 3
+        and state.shape[-1] >= 512
+        and state.size
+        and (matrix.ndim == 2 or matrix.shape[:-2] == state.shape[:-1])
+        and state.dtype == matrix.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and matrix.flags.c_contiguous
+    ):
+        kernel._workspace((state, matrix), state.shape)
+        if (
+            out is not None
+            and out.shape == state.shape
+            and out.dtype == state.dtype
+            and out.flags.c_contiguous
+            and out.flags.writeable
+            and not np.shares_memory(out, state)
+            and not np.shares_memory(out, matrix)
+        ):
+            result = out
+        else:
+            result = np.empty_like(state)
+        masks = tuple(1 << (num_qubits - 1 - wire) for wire in qubits)
+        _cpu_kernels.apply_three_qubit_batch(
+            state, matrix, result, masks[0], masks[1], masks[2], True
+        )
+        return result
+    if (
+        _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "apply_four_qubit_batch")
+        and n_q == 4
         and state.shape[-1] >= 1024
         and state.size
         and (matrix.ndim == 2 or matrix.shape[:-2] == state.shape[:-1])
@@ -281,51 +553,81 @@ def _apply_numpy(state, matrix, qubits, num_qubits):
         and state.flags.c_contiguous
         and matrix.flags.c_contiguous
     ):
-        get_compute_kernel()._workspace((state, matrix), state.shape)
-        result = np.empty_like(state)
-        masks = tuple(1 << (num_qubits - 1 - wire) for wire in qubits)
-        _cpu_kernels.apply(
-            state, matrix, result, masks[0], masks[1] if len(masks) == 2 else 0, True
+        kernel._workspace((state, matrix), state.shape)
+        if (
+            out is not None
+            and out.shape == state.shape
+            and out.dtype == state.dtype
+            and out.flags.c_contiguous
+            and out.flags.writeable
+            and not np.shares_memory(out, state)
+            and not np.shares_memory(out, matrix)
+        ):
+            np.copyto(out, state)
+            result = out
+        else:
+            result = state.copy()
+        _cpu_kernels.apply_four_qubit_batch(
+            result, matrix, qubits[0], qubits[1], qubits[2], qubits[3], True
         )
         return result
-    if len(qubits) in (1, 2):
+    if n_q in (1, 2):
         batch_shape = state.shape[:-1]
-        wires = sorted(qubits)
-        shape, previous = [], -1
-        for wire in wires:
-            shape.extend((1 << (wire - previous - 1), 2))
-            previous = wire
-        shape.append(1 << (num_qubits - previous - 1))
-        tensor = state.reshape(batch_shape + tuple(shape))
-        result = np.empty(state.shape, dtype=np.result_type(state, matrix))
-        target = result.reshape(batch_shape + tuple(shape))
-        if len(wires) == 2 and tuple(qubits) != tuple(wires):
+        dtype = state.dtype if state.dtype == matrix.dtype else np.result_type(state, matrix)
+        if (
+            out is not None
+            and out.shape == state.shape
+            and out.dtype == dtype
+            and out.flags.c_contiguous
+            and out.flags.writeable
+            and not np.shares_memory(out, state)
+            and not np.shares_memory(out, matrix)
+        ):
+            result = out
+        else:
+            result = np.empty(state.shape, dtype=dtype)
+        if n_q == 1:
+            q0 = qubits[0]
+            grouped = batch_shape + (1 << q0, 2, 1 << (num_qubits - 1 - q0))
+            kernel.matmul(
+                matrix[..., None, :, :], state.reshape(grouped), out=result.reshape(grouped)
+            )
+            return result
+        q0, q1 = qubits
+        if q0 > q1:
+            q0, q1 = q1, q0
             rank = matrix.ndim - 2
             local = matrix.reshape(matrix.shape[:-2] + (2, 2, 2, 2))
             matrix = local.transpose(
                 tuple(range(rank)) + (rank + 1, rank, rank + 3, rank + 2)
             ).reshape(matrix.shape)
-        if len(wires) == 1 or wires[1] == wires[0] + 1:
-            grouped = batch_shape + (shape[0], 1 << len(wires), shape[-1])
-            get_compute_kernel().matmul(
-                matrix[..., None, :, :], tensor.reshape(grouped), out=target.reshape(grouped)
+        if q1 == q0 + 1:
+            grouped = batch_shape + (1 << q0, 4, 1 << (num_qubits - 1 - q1))
+            kernel.matmul(
+                matrix[..., None, :, :], state.reshape(grouped), out=result.reshape(grouped)
             )
             return result
-        selectors = [
-            (..., slice(None), first, slice(None), second, slice(None))
-            for first in range(2)
-            for second in range(2)
-        ]
-        source = tuple(tensor[index] for index in selectors)
-        scratch = np.empty(source[0].shape, dtype=result.dtype)
+        shape = (1 << q0, 2, 1 << (q1 - q0 - 1), 2, 1 << (num_qubits - 1 - q1))
+        tensor = state.reshape(batch_shape + shape)
+        target = result.reshape(batch_shape + shape)
+        source = tuple(tensor[index] for index in _SEPARATED_2Q_SELECTORS)
+        scratch = None
         scalar = matrix.ndim == 2
-        for row, index in enumerate(selectors):
+        for row, index in enumerate(_SEPARATED_2Q_SELECTORS):
             destination, first = target[index], True
             for column, value in enumerate(source):
                 coefficient = matrix[..., row, column]
-                if scalar and coefficient == 0:
+                if scalar:
+                    if coefficient == 0:
+                        continue
+                elif not np.any(coefficient):
                     continue
-                output = destination if first else scratch
+                if first:
+                    output = destination
+                else:
+                    if scratch is None:
+                        scratch = np.empty(source[0].shape, dtype=result.dtype)
+                    output = scratch
                 if scalar and coefficient == 1:
                     np.copyto(output, value)
                 elif scalar and coefficient == -1:
@@ -389,6 +691,9 @@ def _local_blocks(state, qubits, num_qubits, ops):
     axes = tuple(range(rank)) + tuple(rank + q for q in local)
     block = ops.transpose(state.reshape(batch + (2,) * num_qubits), axes)
     return block.reshape(batch + (1 << len(qubits), 1 << (num_qubits - len(qubits)))), local
+
+
+_DEFAULT_APPLY_MATRIX = _apply_matrix
 
 
 def _apply_matrix_portable(state, matrix, qubits, num_qubits, ops):
@@ -479,31 +784,110 @@ def _checkpoint_interval(circuit, backend, value):
     return value
 
 
+def _numpy_gate_diagonal(name, params):
+    fixed = _FIXED_DIAG.get(name)
+    if fixed is not None:
+        return fixed
+    arr = np.asarray(params[0], dtype=np.float64)
+    batch = arr.shape
+    if name == "rz":
+        ep = np.exp(0.5j * arr)
+        out = np.empty(batch + (2,), dtype=np.complex128)
+        out[..., 0] = ep.conj()
+        out[..., 1] = ep
+        return out
+    if name == "p":
+        out = np.ones(batch + (2,), dtype=np.complex128)
+        out[..., 1] = np.exp(1j * arr)
+        return out
+    if name == "cp":
+        out = np.ones(batch + (4,), dtype=np.complex128)
+        out[..., 3] = np.exp(1j * arr)
+        return out
+    if name == "crz":
+        ep = np.exp(0.5j * arr)
+        out = np.ones(batch + (4,), dtype=np.complex128)
+        out[..., 2] = ep.conj()
+        out[..., 3] = ep
+        return out
+    if name == "rzz":
+        ep = np.exp(0.5j * arr)
+        em = ep.conj()
+        out = np.empty(batch + (4,), dtype=np.complex128)
+        out[..., 0] = em
+        out[..., 1] = ep
+        out[..., 2] = ep
+        out[..., 3] = em
+        return out
+    return _numpy_gate_matrix(name, params).diagonal(axis1=-2, axis2=-1)
+
+
 def _apply_phase_block(state, group, shape, bindings, num_qubits, ops):
     # At most 2**8 diagonal entries per parameter row. Embed each local
     # diagonal by broadcasting; a 2**k by 2**k fused matrix is never formed.
-    phases = ops.array(1)
+    is_numpy = ops.backend == "numpy"
+    phases = 1.0 if is_numpy else ops.array(1)
     for op in group.operations:
-        matrix = _gate_matrix(op.name, [p.evaluate(bindings) for p in op.params], ops)
-        diagonal = (
-            matrix.diagonal(dim1=-2, dim2=-1)
-            if ops.backend == "torch"
-            else matrix.diagonal(axis1=-2, axis2=-1)
-        )
+        if is_numpy:
+            diagonal = _numpy_gate_diagonal(op.name, [p.evaluate(bindings) for p in op.params])
+        else:
+            matrix = _gate_matrix(op.name, [p.evaluate(bindings) for p in op.params], ops)
+            diagonal = (
+                matrix.diagonal(dim1=-2, dim2=-1)
+                if ops.backend == "torch"
+                else matrix.diagonal(axis1=-2, axis2=-1)
+            )
         local = diagonal.reshape(diagonal.shape[:-1] + (2,) * len(op.qubits))
         if len(op.qubits) == 2 and op.qubits[0] > op.qubits[1]:
             local = local.swapaxes(-1, -2)
         axes = tuple(2 if wire in op.qubits else 1 for wire in group.qubits)
         phases = phases * local.reshape(diagonal.shape[:-1] + axes)
+    if (
+        is_numpy
+        and not shape
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "apply_phase_table")
+        and state.dtype == np.dtype("complex128")
+        and 1 <= len(group.qubits) <= 12
+    ):
+        phase_flat = np.ascontiguousarray(np.broadcast_to(phases, (2,) * len(group.qubits)).reshape(-1), dtype=np.complex128)
+        qb_arr = np.asarray(group.qubits, dtype=np.int32)
+        out_state = state if (state.flags.writeable and state.flags.c_contiguous) else np.array(state, dtype=np.complex128, copy=True, order="C")
+        _cpu_kernels.apply_phase_table(out_state, qb_arr, phase_flat, True)
+        return out_state
     axes = tuple(2 if q in group.qubits else 1 for q in range(num_qubits))
     phases = ops.xp.broadcast_to(phases, tuple(shape) + (2,) * len(group.qubits))
     tensor = state.reshape(state.shape[:-1] + (2,) * num_qubits)
     return (tensor * phases.reshape(shape + axes)).reshape(state.shape)
 
 
+_FUSED_MULTIQ_CACHE: dict[tuple, tuple] = {}
+_FUSED_MULTIQ_CACHE_LOCK = threading.Lock()
+
+
+def _cached_multiq_groups(operations, num_qubits: int, max_qubits: int):
+    from ._fusion import fuse_circuit_gates
+
+    try:
+        key = (tuple(operations), num_qubits, max_qubits)
+        with _FUSED_MULTIQ_CACHE_LOCK:
+            cached = _FUSED_MULTIQ_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except TypeError:
+        key = None
+    groups = tuple(fuse_circuit_gates(operations, num_qubits, max_qubits=max_qubits, fold_constants=True))
+    if key is not None:
+        with _FUSED_MULTIQ_CACHE_LOCK:
+            if len(_FUSED_MULTIQ_CACHE) >= 256:
+                _FUSED_MULTIQ_CACHE.pop(next(iter(_FUSED_MULTIQ_CACHE)))
+            _FUSED_MULTIQ_CACHE[key] = groups
+    return groups
+
+
 def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, apply_matrix=None):
     from ._device_ops import apply_device_diagonal, supports_device_kernel
-    from ._fusion import DiagonalGroup, FixedMatrix, embed_native, embed_numpy, fusion_program
+    from ._fusion import DiagonalGroup, FixedMatrix, embed_native, embed_numpy_nd, fusion_program
 
     kernel = get_compute_kernel()
     apply_matrix = _apply_matrix if apply_matrix is None else apply_matrix
@@ -520,20 +904,99 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
             for value in bindings.values()
         )
     )
-    program = fusion_program(
-        operations,
-        num_qubits,
-        phase_blocks=num_qubits >= 5,
-        device_blocks=resident_phases,
+    has_c_tape = (
+        ops.backend == "numpy"
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "execute_gate_tape")
     )
+    use_4q_fusion = (
+        not has_c_tape
+        and ops.backend == "numpy"
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "apply_four_qubit_batch")
+        and num_qubits >= 12
+    )
+    use_3q_fusion = (
+        not has_c_tape
+        and not use_4q_fusion
+        and ops.backend == "numpy"
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "apply_three_qubit_batch")
+        and num_qubits >= 10
+    )
+    max_group_qubits = 4 if use_4q_fusion else (3 if use_3q_fusion else 2)
+    if use_4q_fusion or use_3q_fusion:
+        groups = _cached_multiq_groups(operations, num_qubits, max_group_qubits)
+    else:
+        groups = fusion_program(
+            operations,
+            num_qubits,
+            phase_blocks=num_qubits >= 5,
+            device_blocks=resident_phases,
+        ).groups
     elements = math.prod(state.shape)
     itemsize = 8 if ops.dtype == ops.xp.complex64 else 16
-    for group in program.groups:
+    is_numpy = ops.backend == "numpy"
+    can_reuse = is_numpy and apply_matrix is _DEFAULT_APPLY_MATRIX
+    orig_state = state
+    spare_buf = None
+    use_c_tape = (
+        can_reuse
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "execute_gate_tape")
+        and state.dtype == np.dtype("complex128")
+        and state.shape[-1] >= 8
+    )
+    pending_tape: list[tuple[int, tuple[int, ...], np.ndarray]] = []
+
+    def _flush_tape():
+        nonlocal state
+        if not pending_tape:
+            return
+        n_g = len(pending_tape)
+        if n_g == 1:
+            ar0, qs0, mat0 = pending_tape[0]
+            pending_tape.clear()
+            if ar0 == 2 and state.shape[-1] == 4 and qs0 == (0, 1):
+                state = mat0 @ state if state.ndim == 1 else state @ mat0.T
+                return
+            if state is orig_state or not state.flags.writeable or not state.flags.c_contiguous:
+                state = np.array(state, dtype=np.complex128, copy=True, order="C")
+            if ar0 == 2 and hasattr(_cpu_kernels, "apply_two_qubit_batch"):
+                _cpu_kernels.apply_two_qubit_batch(state, mat0, qs0[0], qs0[1], True)
+                return
+            pending_tape.append((ar0, qs0, mat0))
+        if state is orig_state or not state.flags.writeable or not state.flags.c_contiguous:
+            state = np.array(state, dtype=np.complex128, copy=True, order="C")
+        n_g = len(pending_tape)
+        arities = np.empty(n_g, dtype=np.int32)
+        qubits_arr = np.zeros((n_g, 4), dtype=np.int32)
+        offsets = np.empty(n_g, dtype=np.int64)
+        total_elems = 0
+        for gi, (ar, qs, mat) in enumerate(pending_tape):
+            arities[gi] = ar
+            for ki in range(ar):
+                qubits_arr[gi, ki] = qs[ki]
+            offsets[gi] = total_elems
+            total_elems += mat.size
+        flat_mats = np.empty(total_elems, dtype=np.complex128)
+        for gi, (_, _, mat) in enumerate(pending_tape):
+            off = int(offsets[gi])
+            flat_mats[off : off + mat.size] = mat.reshape(-1)
+        _cpu_kernels.execute_gate_tape(state, arities, qubits_arr, flat_mats, offsets, True)
+        pending_tape.clear()
+
+    for group in groups:
         if len(group.operations) == 1 and _is_native_bit_flip(state, group.operations[0], ops):
+            _flush_tape()
             state = _native_bit_flip(state, group.operations[0], num_qubits, ops)
             continue
-        if ops.backend == "numpy":
-            shape = np.broadcast_shapes(*(np.shape(bindings[name]) for name in group.parameters))
+        if is_numpy:
+            shape = (
+                np.broadcast_shapes(*(np.shape(bindings[name]) for name in group.parameters))
+                if group.parameters
+                else ()
+            )
             matrix_rows = max(1, math.prod(shape))
         elif isinstance(group, DiagonalGroup) and not group.terms:
             shape = tuple(state.shape[:-1])
@@ -543,6 +1006,7 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
             # also works while tracing, without inspecting live tensor values.
             matrix_rows = max(1, math.prod(state.shape[:-1]))
         if isinstance(group, DiagonalGroup):
+            _flush_tape()
             if group.terms:
                 phases = len(group.angles)
                 # Account for the tiled backward reduction as well as packed angles.
@@ -553,6 +1017,8 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
             elif (
                 2 * elements + matrix_rows * (2 * (1 << len(group.qubits)) + 64)
             ) * itemsize <= budget.max_bytes:
+                if is_numpy and state is orig_state and _cpu_kernels is not None and not shape:
+                    state = np.array(state, dtype=np.complex128, copy=True, order="C")
                 state = _apply_phase_block(state, group, shape, bindings, num_qubits, ops)
                 continue
             for operation in group.operations:
@@ -564,29 +1030,71 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
         # Preserve the inexpensive original graph in that regime. Pre-folded
         # fixed groups still need only one application, at any register width.
         small_native = (
-            ops.backend != "numpy"
+            not is_numpy
             and state.shape[-1] < 8 * dimension
             and not (len(group.pieces) == 1 and isinstance(group.pieces[0], FixedMatrix))
         )
-        if required > budget.max_bytes or len(group.qubits) > 2 or small_native:
+        if required > budget.max_bytes or len(group.qubits) > max_group_qubits or small_native:
+            _flush_tape()
             for operation in group.operations:
                 state = _apply_operation(state, operation, bindings, num_qubits, ops, apply_matrix)
             continue
         combined = None
         for piece in group.pieces:
             if isinstance(piece, FixedMatrix):
-                matrix = ops.array(piece.values)
+                matrix = piece.as_numpy() if is_numpy else ops.array(piece.values)
             else:
                 matrix = _gate_matrix(
                     piece.name, [p.evaluate(bindings) for p in piece.params], ops, piece.matrix
                 )
                 matrix = (
-                    embed_numpy(matrix, piece.qubits, group.qubits)
-                    if ops.backend == "numpy"
+                    embed_numpy_nd(matrix, piece.qubits, group.qubits)
+                    if is_numpy
                     else embed_native(matrix, piece.qubits, group.qubits, ops)
                 )
-            combined = matrix if combined is None else ops.matmul(matrix, combined)
-        state = apply_matrix(state, combined, group.qubits, num_qubits, ops)
+            combined = matrix if combined is None else (
+                kernel.matmul(matrix, combined) if is_numpy else ops.matmul(matrix, combined)
+            )
+        n_gq = len(group.qubits)
+        if (
+            use_c_tape
+            and 1 <= n_gq <= 2
+            and combined.ndim == 2
+            and combined.dtype == np.dtype("complex128")
+        ):
+            mat_c = combined if combined.flags.c_contiguous else np.ascontiguousarray(combined)
+            pending_tape.append((n_gq, tuple(group.qubits), mat_c))
+            continue
+        _flush_tape()
+        if (
+            can_reuse
+            and _cpu_kernels is not None
+            and state is not orig_state
+            and state.flags.writeable
+            and state.flags.c_contiguous
+            and state.dtype == combined.dtype == np.dtype("complex128")
+            and combined.flags.c_contiguous
+            and (combined.ndim == 2 or combined.shape[:-2] == state.shape[:-1])
+        ):
+            if n_gq == 2 and state.shape[-1] >= 256 and hasattr(_cpu_kernels, "apply_two_qubit_batch"):
+                _cpu_kernels.apply_two_qubit_batch(
+                    state, combined, group.qubits[0], group.qubits[1], True
+                )
+                continue
+            if n_gq == 4 and state.shape[-1] >= 1024 and hasattr(_cpu_kernels, "apply_four_qubit_batch"):
+                _cpu_kernels.apply_four_qubit_batch(
+                    state, combined,
+                    group.qubits[0], group.qubits[1], group.qubits[2], group.qubits[3], True
+                )
+                continue
+        if can_reuse and n_gq <= 4:
+            next_state = _apply_numpy(state, combined, group.qubits, num_qubits, out=spare_buf)
+            if state is not orig_state and state is not next_state and state.flags.writeable and state.flags.c_contiguous:
+                spare_buf = state
+            state = next_state
+        else:
+            state = apply_matrix(state, combined, group.qubits, num_qubits, ops)
+    _flush_tape()
     return state
 
 
@@ -919,9 +1427,79 @@ def _torch_pauli_plan(paulis, device, dtype):
     return _torch_cached_pauli_plan(paulis, device, dtype)
 
 
+def _numpy_pauli_z_expectation_batch(state, z_masks):
+    """Compute <psi|Z_m|psi> for a batch of Z-basis masks using C99 AVX2/OpenMP or NumPy."""
+    masks_arr = np.ascontiguousarray(z_masks, dtype=np.uint64).reshape(-1)
+    if masks_arr.size == 0 or state.size == 0:
+        return np.zeros(state.shape[:-1] + (masks_arr.size,), dtype=state.real.dtype)
+    if (
+        _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "expectation_pauli_z_batch")
+        and state.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and state.shape[-1] <= (1 << 63)
+    ):
+        out = np.empty(state.shape[:-1] + (masks_arr.size,), dtype=np.float64)
+        _cpu_kernels.expectation_pauli_z_batch(state, masks_arr, out, True)
+        return out
+    probs = state.real * state.real + state.imag * state.imag
+    idx = np.arange(state.shape[-1], dtype=np.uint64)
+    return np.stack(
+        [
+            np.sum(np.where(_numpy_parity(idx, int(m)), -probs, probs), axis=-1)
+            for m in masks_arr
+        ],
+        axis=-1,
+    )
+
+
+def _numpy_grouped_z_readouts(state, words):
+    """Batch all Z-only Pauli words into a single C99 expectation_pauli_z_batch call."""
+    z_words = [w for w in words if "X" not in w and "Y" not in w]
+    if not z_words:
+        return {}
+    n = len(z_words[0])
+    masks = np.array(
+        [sum(1 << (n - q - 1) for q, p in enumerate(w) if p == "Z") for w in z_words],
+        dtype=np.uint64,
+    )
+    out = np.empty(state.shape[:-1] + (len(z_words),), dtype=np.float64)
+    _cpu_kernels.expectation_pauli_z_batch(state, masks, out, True)
+    return {w: out[..., i] for i, w in enumerate(z_words)}
+
+
 def _numpy_pauli_expectation(state, paulis):
-    """Visit each Hermitian amplitude pair once, in bounded tiles."""
+    """Visit each Hermitian amplitude pair once, in bounded tiles (or native C kernel)."""
+    if state.size == 0:
+        return np.empty(state.shape[:-1], dtype=state.real.dtype)
     flip, sign = _masks(paulis[::-1])
+    if (
+        flip == 0
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "expectation_pauli_z_batch")
+        and state.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and state.shape[-1] >= 1024
+        and len(paulis) <= 63
+    ):
+        masks = np.array([sign], dtype=np.uint64)
+        out = np.empty(state.shape[:-1] + (1,), dtype=np.float64)
+        _cpu_kernels.expectation_pauli_z_batch(state, masks, out, True)
+        return out[..., 0]
+    if (
+        _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "pauli_expectation_batch")
+        and state.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and state.shape[-1] >= 1024
+        and len(paulis) <= 63
+    ):
+        flips = np.array([flip], dtype=np.uint64)
+        signs = np.array([sign], dtype=np.uint64)
+        y_cnt = np.array([paulis.count("Y")], dtype=np.uint32)
+        out = np.empty(state.shape[:-1] + (1,), dtype=np.float64)
+        _cpu_kernels.pauli_expectation_batch(state, flips, signs, y_cnt, out, True)
+        return out[..., 0]
     pivot = 1 << (flip.bit_length() - 1) if flip else 0
     count = state.shape[-1] // (2 if flip else 1)
     rows = max(1, math.prod(state.shape[:-1]))
@@ -988,6 +1566,20 @@ def _expectations_from_state(state, observables, num_qubits, ops):
         and state.numel() >= 16_384
         and supports_device_kernel(state, None, ops.xp)
     )
+    use_cpu_z = (
+        ops.backend == "numpy"
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "expectation_pauli_z_batch")
+        and state.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and num_qubits <= 63
+        and state.shape[-1] >= 1024
+    )
+    grouped_fn = (
+        (lambda words: _grouped_pauli_readouts(state, words))
+        if use_groups
+        else ((lambda words: _numpy_grouped_z_readouts(state, words)) if use_cpu_z else None)
+    )
     return _evaluate_readouts(
         observables,
         num_qubits,
@@ -995,7 +1587,7 @@ def _expectations_from_state(state, observables, num_qubits, ops):
         state[..., 0],
         lambda: state.real * state.real + state.imag * state.imag,
         lambda word: _pauli_expectation(state, word, num_qubits, ops),
-        grouped=(lambda words: _grouped_pauli_readouts(state, words)) if use_groups else None,
+        grouped=grouped_fn,
     )
 
 

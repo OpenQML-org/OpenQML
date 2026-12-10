@@ -31,12 +31,22 @@ class JAXNativeBackend:
         self._admitted = OrderedDict()
         self._lock = RLock()
 
+    def __getstate__(self):
+        return {}
+
+    def __setstate__(self, state):
+        self._admitted = OrderedDict()
+        self._lock = RLock()
+
     def is_available(self):
         return jax.default_backend() == "gpu"
 
     def admit(self, task, circuits, observables, *, options):
         if task != "expectations":
             raise ValidationError("The JAX native candidate admits expectation workloads.")
+        from ...sim.batch import _observables
+
+        observables = _observables(observables, circuits)
         for circuit in circuits:
             self._layer(circuit, observables, options)
 

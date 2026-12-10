@@ -223,7 +223,7 @@ def _phase_form(circuit, max_terms, max_work):
             accumulate(mask, angle)
 
     for op in circuit.operations:
-        if op.name not in _PHASE or op.condition or op.blocks:
+        if op.name not in _PHASE or op.condition or op.blocks or op.kraus is not None:
             return None, work
         name, q = op.name, op.qubits
         work += 1 + max(q, default=0) // 64
@@ -365,7 +365,7 @@ def _word(circuit, max_terms, max_work):
         if rules is not None:
             pending.extend(reversed(rules))
             continue
-        if op.condition or op.blocks:
+        if op.name not in UNITARY_GATES or op.condition or op.blocks or op.kraus is not None:
             return None, work
         if name == "p":
             _accumulate(phase, _angle(p[0]), Fraction(1, 2))

@@ -198,7 +198,14 @@ def _apply(op, args):
         elif op == "mul":
             result = args[0] * args[1]
         elif op == "div":
-            result = args[0] / args[1]
+            num, denom = args
+            if (
+                isinstance(num, (np.ndarray, np.generic))
+                or isinstance(denom, (np.ndarray, np.generic))
+            ) and isinstance(denom, (np.ndarray, np.generic, Real)):
+                if np.any(denom == 0):
+                    raise ZeroDivisionError("Division by zero in parameter expression.")
+            result = num / denom
         elif op == "pow":
             base, exponent = args
             if (
@@ -313,14 +320,24 @@ def _differentiate(value, name):
                 result = da * b + a * db
             elif current.op == "div":
                 result = (da * b - a * db) / b**2
-            elif _constant(db) and db.constant == 0:
-                result = b * a ** (b - 1) * da
-            elif _constant(a) and a.constant == 0:
-                result = current * 0
-            elif _constant(da) and da.constant == 0:
-                result = current * db * a.log()
             else:
-                result = current * (db * a.log() + b * da / a)
+                db_val = (db.constant if db.is_affine else db.evaluate({})) if _constant(db) else None
+                b_val = (b.constant if b.is_affine else b.evaluate({})) if _constant(b) else None
+                a_val = (a.constant if a.is_affine else a.evaluate({})) if _constant(a) else None
+                da_val = (da.constant if da.is_affine else da.evaluate({})) if _constant(da) else None
+                if db_val == 0:
+                    if b_val == 0:
+                        result = expression(0)
+                    elif b_val == 1:
+                        result = da
+                    else:
+                        result = b * a ** (b - 1) * da
+                elif a_val == 0:
+                    result = current * 0
+                elif da_val == 0:
+                    result = current * db * a.log()
+                else:
+                    result = current * (db * a.log() + b * da / a)
         derivatives[key] = result
     return derivatives[id(value)]
 
@@ -338,6 +355,29 @@ class Expression:
     constant: float = 0.0
     op: str | None = None
     args: tuple[Expression, ...] = ()
+
+    def __repr__(self) -> str:
+        if self.op is None:
+            return (
+                f"Expression(terms={self.terms!r}, constant={self.constant!r}, "
+                f"op=None, args=())"
+            )
+        rendered: dict[int, str] = {}
+        for current in _postorder((self,)):
+            if current.op is None:
+                rendered[id(current)] = (
+                    f"Expression(terms={current.terms!r}, constant={current.constant!r}, "
+                    f"op=None, args=())"
+                )
+            else:
+                arg_str = ", ".join(rendered[id(a)] for a in current.args)
+                if len(current.args) == 1:
+                    arg_str += ","
+                rendered[id(current)] = (
+                    f"Expression(terms={current.terms!r}, constant={current.constant!r}, "
+                    f"op={current.op!r}, args=({arg_str}))"
+                )
+        return rendered[id(self)]
 
     def __post_init__(self):
         if self.op is not None:

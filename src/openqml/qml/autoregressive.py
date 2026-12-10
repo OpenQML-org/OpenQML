@@ -61,7 +61,7 @@ def sample_tokens(
     if backend == "torch":
         generator = xp.Generator(device=ops.device).manual_seed(integer(seed, "seed", 0))
     elif backend == "numpy":
-        generator = np.random.default_rng(seed)
+        generator = np.random.default_rng(integer(seed, "seed", 0))
 
     def features(ids):
         vocabulary = (

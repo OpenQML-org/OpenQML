@@ -10,10 +10,15 @@ from weakref import WeakSet
 from ..errors import ValidationError
 
 _CACHES = WeakSet()
+_CACHES_LOCK = RLock()
 
 
 def _reset_child_caches():
-    for cache in tuple(_CACHES):
+    global _CACHES_LOCK
+    _CACHES_LOCK = RLock()
+    with _CACHES_LOCK:
+        caches = tuple(_CACHES)
+    for cache in caches:
         cache._reset()
 
 
@@ -42,7 +47,8 @@ class SingleFlightCache:
         self.max_bytes = None if max_bytes is None else int(max_bytes)
         self.size = size
         self._reset()
-        _CACHES.add(self)
+        with _CACHES_LOCK:
+            _CACHES.add(self)
 
     def _reset(self):
         self.values, self.pending, self.lock = OrderedDict(), {}, RLock()
@@ -80,7 +86,7 @@ class SingleFlightCache:
         except BaseException as exc:
             with self.lock:
                 self.pending.pop(flight, None)
-                future.set_exception(exc)
+            future.set_exception(exc)
             raise
         with self.lock:
             if (
@@ -88,6 +94,9 @@ class SingleFlightCache:
                 and self.capacity
                 and (self.max_bytes is None or size <= self.max_bytes)
             ):
+                if lookup in self.values:
+                    _, old_size = self.values.pop(lookup)
+                    self.bytes -= old_size
                 while self.values and (
                     len(self.values) >= self.capacity
                     or (self.max_bytes is not None and self.bytes + size > self.max_bytes)
@@ -98,7 +107,7 @@ class SingleFlightCache:
                 self.values[lookup] = value, size
                 self.bytes += size
             self.pending.pop(flight, None)
-            future.set_result(value)
+        future.set_result(value)
         return value
 
     def info(self):

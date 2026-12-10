@@ -3,14 +3,24 @@
 from dataclasses import dataclass, replace
 from math import pi
 
-from ..errors import ConversionError, ValidationError, conversion_error
-from .core import GATES_V1, UNITARY_GATES, Circuit, Operation, _require_circuit, integer
-from .parameters import Expression, expression
+from ..errors import ConversionError, ValidationError, _require_mapping, conversion_error
+from .core import (
+    CHANNEL_GATES,
+    GATES_V1,
+    UNITARY_GATES,
+    Circuit,
+    Operation,
+    _require_circuit,
+    integer,
+)
+from .parameters import expression
 
 
 def rename_parameters(circuit, names):
     from .parameters import Parameter
 
+    _require_circuit(circuit)
+    _require_mapping(names, "names")
     mapping = {name: Parameter(value) for name, value in names.items()}
     active = set(circuit.parameters)
     return circuit.substitute({name: value for name, value in mapping.items() if name in active})
@@ -19,8 +29,16 @@ def rename_parameters(circuit, names):
 PORTABLE_BASIS = (GATES_V1 | {"unitary"}) - {"measure", "barrier"}
 QASM_BASIS = PORTABLE_BASIS - {"sx", "swap", "rxx", "ryy", "rzz", "unitary"}
 _SELF_INVERSE = frozenset("id x y z h cx cy cz swap ccx ch cswap".split())
+_SYMMETRIC_2Q = frozenset("cz swap rxx ryy rzz cp".split())
 _ADJOINT = {"s": "sdg", "sdg": "s", "t": "tdg", "tdg": "t", "sx": "sxdg", "sxdg": "sx"}
 _ROTATIONS = frozenset("rx ry rz p rxx ryy rzz crx cry crz cp".split())
+_ZERO_EXPR = expression(0)
+_U_ANGLES = {"x": (pi, 0, pi), "y": (pi, pi / 2, pi / 2), "h": (pi / 2, 0, pi)}
+_Z_ANGLES = {"z": pi, "s": pi / 2, "sdg": -pi / 2, "t": pi / 4, "tdg": -pi / 4}
+
+
+def _gate(name, *qubits, params=()):
+    return Operation(name, qubits, params)
 
 
 def _qasm_basis(circuit):
@@ -35,12 +53,9 @@ def _qasm_basis(circuit):
 
 def _rule(op, basis):
     """Return chronological operations and an added global angle."""
-    q, p = op.qubits, op.params
+    name, q, p = op.name, op.qubits, op.params
 
-    def gate(name, *qubits, params=()):
-        return Operation(name, tuple(qubits), tuple(params))
-
-    if op.name == "unitary" and len(q) == 1:
+    if name == "unitary" and len(q) == 1:
         import numpy as np
 
         matrix = np.asarray(op.matrix)
@@ -54,123 +69,124 @@ def _rule(op, basis):
             lam = np.angle(matrix[1, 1]) - phase - phi
         else:
             lam = np.angle(-matrix[0, 1]) - phase
-        return (gate("u", *q, params=(theta, phi, lam)),), expression(float(phase))
-    if op.name == "id":
-        return (), Expression()
-    if op.name == "u":
+        return (_gate("u", *q, params=(theta, phi, lam)),), expression(float(phase))
+    if name == "id":
+        return (), _ZERO_EXPR
+    if name == "u":
         theta, phi, lam = p
         return (
-            gate("p", *q, params=(lam,)),
-            gate("ry", *q, params=(theta,)),
-            gate("p", *q, params=(phi,)),
-        ), Expression()
-    if op.name in {"x", "y", "h"}:
-        angles = {"x": (pi, 0, pi), "y": (pi, pi / 2, pi / 2), "h": (pi / 2, 0, pi)}
-        return (gate("u", *q, params=angles[op.name]),), Expression()
-    if op.name in {"z", "s", "sdg", "t", "tdg"}:
-        angle = {"z": pi, "s": pi / 2, "sdg": -pi / 2, "t": pi / 4, "tdg": -pi / 4}[op.name]
-        return (gate("p", *q, params=(angle,)),), Expression()
-    if "u" in basis and op.name in {"rx", "ry", "rz", "p"}:
+            _gate("p", *q, params=(lam,)),
+            _gate("ry", *q, params=(theta,)),
+            _gate("p", *q, params=(phi,)),
+        ), _ZERO_EXPR
+    if name in _U_ANGLES:
+        return (_gate("u", *q, params=_U_ANGLES[name]),), _ZERO_EXPR
+    if name in _Z_ANGLES:
+        return (_gate("p", *q, params=(_Z_ANGLES[name],)),), _ZERO_EXPR
+    if "u" in basis and name in {"rx", "ry", "rz", "p"}:
         angle = p[0]
-        if op.name == "rx":
-            return (gate("u", *q, params=(angle, -pi / 2, pi / 2)),), Expression()
-        if op.name == "ry":
-            return (gate("u", *q, params=(angle, 0, 0)),), Expression()
+        if name == "rx":
+            return (_gate("u", *q, params=(angle, -pi / 2, pi / 2)),), _ZERO_EXPR
+        if name == "ry":
+            return (_gate("u", *q, params=(angle, 0, 0)),), _ZERO_EXPR
         return (
-            gate("u", *q, params=(0, 0, angle)),
-        ), -angle / 2 if op.name == "rz" else Expression()
-    if op.name in {"sx", "sxdg"}:
-        middle = "s" if op.name == "sx" else "sdg"
-        return (gate("h", *q), gate(middle, *q), gate("h", *q)), Expression()
-    if op.name == "rz":
-        return (gate("p", *q, params=p),), -p[0] / 2
-    if op.name == "p":
-        return (gate("rz", *q, params=p),), p[0] / 2
-    if op.name in {"rx", "ry"}:
-        sign = 1 if op.name == "rx" else -1
-        other = "ry" if op.name == "rx" else "rx"
+            _gate("u", *q, params=(0, 0, angle)),
+        ), -angle / 2 if name == "rz" else _ZERO_EXPR
+    if name in {"sx", "sxdg"}:
+        middle = "s" if name == "sx" else "sdg"
+        return (_gate("h", *q), _gate(middle, *q), _gate("h", *q)), _ZERO_EXPR
+    if name == "rz":
+        return (_gate("p", *q, params=p),), -p[0] / 2
+    if name == "p":
+        return (_gate("rz", *q, params=p),), p[0] / 2
+    if name in {"rx", "ry"}:
+        sign = 1 if name == "rx" else -1
+        other = "ry" if name == "rx" else "rx"
         return (
-            gate("p", *q, params=(sign * pi / 2,)),
-            gate(other, *q, params=p),
-            gate("p", *q, params=(-sign * pi / 2,)),
-        ), Expression()
-    if op.name == "swap":
+            _gate("p", *q, params=(sign * pi / 2,)),
+            _gate(other, *q, params=p),
+            _gate("p", *q, params=(-sign * pi / 2,)),
+        ), _ZERO_EXPR
+    if name == "swap":
         a, b = q
-        return (gate("cx", a, b), gate("cx", b, a), gate("cx", a, b)), Expression()
-    if op.name == "cx":
+        return (_gate("cx", a, b), _gate("cx", b, a), _gate("cx", a, b)), _ZERO_EXPR
+    if name == "cx":
         a, b = q
-        return (gate("h", b), gate("cz", a, b), gate("h", b)), Expression()
-    if op.name == "cy":
+        return (_gate("h", b), _gate("cz", a, b), _gate("h", b)), _ZERO_EXPR
+    if name == "cy":
         a, b = q
-        return (gate("sdg", b), gate("cx", a, b), gate("s", b)), Expression()
-    if op.name == "cz":
+        return (_gate("sdg", b), _gate("cx", a, b), _gate("s", b)), _ZERO_EXPR
+    if name == "cz":
         a, b = q
-        return (gate("h", b), gate("cx", a, b), gate("h", b)), Expression()
-    if op.name == "ccx":
+        return (_gate("h", b), _gate("cx", a, b), _gate("h", b)), _ZERO_EXPR
+    if name == "ccx":
         a, b, t = q
         return (
-            gate("h", t),
-            gate("cx", b, t),
-            gate("tdg", t),
-            gate("cx", a, t),
-            gate("t", t),
-            gate("cx", b, t),
-            gate("tdg", t),
-            gate("cx", a, t),
-            gate("t", b),
-            gate("t", t),
-            gate("h", t),
-            gate("cx", a, b),
-            gate("t", a),
-            gate("tdg", b),
-            gate("cx", a, b),
-        ), Expression()
-    if op.name in {"rxx", "ryy", "rzz"}:
+            _gate("h", t),
+            _gate("cx", b, t),
+            _gate("tdg", t),
+            _gate("cx", a, t),
+            _gate("t", t),
+            _gate("cx", b, t),
+            _gate("tdg", t),
+            _gate("cx", a, t),
+            _gate("t", b),
+            _gate("t", t),
+            _gate("h", t),
+            _gate("cx", a, b),
+            _gate("t", a),
+            _gate("tdg", b),
+            _gate("cx", a, b),
+        ), _ZERO_EXPR
+    if name in {"rxx", "ryy", "rzz"}:
         a, b = q
-        center = (gate("cx", a, b), gate("rz", b, params=p), gate("cx", a, b))
-        if op.name == "rzz":
-            return center, Expression()
-        if op.name == "rxx":
-            outer = (gate("h", a), gate("h", b))
-            return outer + center + outer, Expression()
-        before = (gate("sdg", a), gate("sdg", b), gate("h", a), gate("h", b))
-        after = (gate("h", a), gate("h", b), gate("s", a), gate("s", b))
-        return before + center + after, Expression()
-    if op.name in {"cry", "crz"}:
+        center = (_gate("cx", a, b), _gate("rz", b, params=p), _gate("cx", a, b))
+        if name == "rzz":
+            return center, _ZERO_EXPR
+        if name == "rxx":
+            outer = (_gate("h", a), _gate("h", b))
+            return outer + center + outer, _ZERO_EXPR
+        before = (_gate("sdg", a), _gate("sdg", b), _gate("h", a), _gate("h", b))
+        after = (_gate("h", a), _gate("h", b), _gate("s", a), _gate("s", b))
+        return before + center + after, _ZERO_EXPR
+    if name in {"cry", "crz"}:
         a, b = q
-        axis = op.name[1:]
+        axis = name[1:]
+        half = p[0] / 2
         return (
-            gate(axis, b, params=(p[0] / 2,)),
-            gate("cx", a, b),
-            gate(axis, b, params=(-p[0] / 2,)),
-            gate("cx", a, b),
-        ), Expression()
-    if op.name == "crx":
+            _gate(axis, b, params=(half,)),
+            _gate("cx", a, b),
+            _gate(axis, b, params=(-half,)),
+            _gate("cx", a, b),
+        ), _ZERO_EXPR
+    if name == "crx":
         a, b = q
-        return (gate("h", b), gate("crz", a, b, params=p), gate("h", b)), Expression()
-    if op.name == "cp":
+        return (_gate("h", b), _gate("crz", a, b, params=p), _gate("h", b)), _ZERO_EXPR
+    if name == "cp":
         a, b = q
         half = p[0] / 2
         return (
-            gate("p", a, params=(half,)),
-            gate("p", b, params=(half,)),
-            gate("cx", a, b),
-            gate("p", b, params=(-half,)),
-            gate("cx", a, b),
-        ), Expression()
-    if op.name == "ch":
+            _gate("p", a, params=(half,)),
+            _gate("p", b, params=(half,)),
+            _gate("cx", a, b),
+            _gate("p", b, params=(-half,)),
+            _gate("cx", a, b),
+        ), _ZERO_EXPR
+    if name == "ch":
         a, b = q
-        return (gate("cz", a, b), gate("cry", a, b, params=(pi / 2,))), Expression()
-    if op.name == "cswap":
+        return (_gate("cz", a, b), _gate("cry", a, b, params=(pi / 2,))), _ZERO_EXPR
+    if name == "cswap":
         c, a, b = q
-        return (gate("cx", b, a), gate("ccx", c, a, b), gate("cx", b, a)), Expression()
-    if op.name == "iswap":
+        return (_gate("cx", b, a), _gate("ccx", c, a, b), _gate("cx", b, a)), _ZERO_EXPR
+    if name == "iswap":
         a, b = q
-        return (gate("swap", a, b), gate("s", a), gate("s", b), gate("cz", a, b)), Expression()
-    raise conversion_error("DECOMPOSITION_UNAVAILABLE", f"Cannot lower gate {op.name!r}.")
+        return (_gate("swap", a, b), _gate("s", a), _gate("s", b), _gate("cz", a, b)), _ZERO_EXPR
+    raise conversion_error("DECOMPOSITION_UNAVAILABLE", f"Cannot lower gate {name!r}.")
 
 
 def _operation_location(path):
+    if len(path) == 1:
+        return f"operations[{path[0]}]"
     return f"operations[{path[0]}]" + "".join(
         f".blocks[{block}].operations[{index}]"
         for block, index in zip(path[1::2], path[2::2], strict=True)
@@ -182,26 +198,31 @@ def _check_circuit_limits(circuit, *, max_operations=100_000, max_depth=64):
     _require_circuit(circuit)
     integer(max_operations, "max_operations", 1)
     integer(max_depth, "max_depth")
+    depth_ceiling = min(max_depth, 128)
     pending, count = [(circuit, (), 0)], 0
     while pending:
         body, prefix, depth = pending.pop()
-        if depth > min(max_depth, 128):
+        if depth > depth_ceiling:
             raise conversion_error(
                 "CONTROL_DEPTH_LIMIT",
                 "Circuit exceeds max_depth or the 128-level ceiling.",
                 _operation_location(prefix[:-1]),
             )
-        if count + len(body.operations) > max_operations:
+        ops = body.operations
+        n_ops = len(ops)
+        if count + n_ops > max_operations:
             raise conversion_error(
                 "DECOMPOSITION_LIMIT",
                 "Circuit exceeds max_operations.",
                 _operation_location(prefix + (max_operations - count,)),
             )
-        count += len(body.operations)
-        for index, op in enumerate(body.operations):
+        count += n_ops
+        for index, op in enumerate(ops):
             if op.blocks:
                 path = prefix + (index,)
-                pending.extend((block, path + (i,), depth + 1) for i, block in enumerate(op.blocks))
+                next_depth = depth + 1
+                for i, block in enumerate(op.blocks):
+                    pending.append((block, path + (i,), next_depth))
 
 
 def decompose(
@@ -223,71 +244,87 @@ def decompose(
     if basis == UNITARY_GATES:
         return circuit
     count = 0
+    empty_ancestors = frozenset()
 
     def lower(body, prefix):
-        output, phase = [], body.global_phase
+        output = []
+        phase = body.global_phase
+        changed = False
 
-        def emit(op, ancestors, location):
-            nonlocal phase, count
-            if op.name in basis or op.name not in UNITARY_GATES:
+        def emit(op, ancestors, path):
+            nonlocal phase, count, changed
+            name = op.name
+            if name in basis or name not in UNITARY_GATES:
                 count += 1
                 if count > max_operations:
                     raise conversion_error(
-                        "DECOMPOSITION_LIMIT", "Expanded circuit exceeds max_operations.", location
+                        "DECOMPOSITION_LIMIT",
+                        "Expanded circuit exceeds max_operations.",
+                        _operation_location(path),
                     )
                 if op.blocks:
-                    op = replace(
-                        op,
-                        blocks=tuple(
-                            lower(block, path + (i,)) for i, block in enumerate(op.blocks)
-                        ),
+                    new_blocks = tuple(
+                        lower(block, path + (i,)) for i, block in enumerate(op.blocks)
                     )
+                    if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks)):
+                        op = replace(op, blocks=new_blocks)
+                        changed = True
                 output.append(op)
                 return
-            if op.name in ancestors:
+            if name in ancestors:
                 raise conversion_error(
                     "DECOMPOSITION_UNAVAILABLE",
-                    f"Gate {op.name!r} cannot be expressed in this basis.",
-                    location,
+                    f"Gate {name!r} cannot be expressed in this basis.",
+                    _operation_location(path),
                 )
             try:
                 children, delta = _rule(op, basis)
             except ConversionError as exc:
+                loc = _operation_location(path)
                 raise ConversionError(
-                    tuple(replace(d, location=location) for d in exc.diagnostics)
+                    tuple(replace(d, location=loc) for d in exc.diagnostics)
                 ) from exc
-            phase += delta
+            changed = True
+            if delta != _ZERO_EXPR:
+                phase += delta
+            next_ancestors = ancestors | {name}
             for child in children:
-                emit(child, ancestors | {op.name}, location)
+                emit(child, next_ancestors, path)
 
         for index, operation in enumerate(body.operations):
-            path = prefix + (index,)
-            emit(operation, frozenset(), _operation_location(path))
+            path = (index,) if not prefix else prefix + (index,)
+            emit(operation, empty_ancestors, path)
+        if not changed:
+            return body
         return replace(body, operations=tuple(output), global_phase=phase)
 
     return lower(circuit, ())
 
 
 def inverse(circuit: Circuit) -> Circuit:
+    _require_circuit(circuit)
     if circuit.has_effects:
         raise ValidationError(
             "Quantum channels, reset, measurement and classical control have no unitary inverse."
         )
     lowered = decompose(circuit)
     operations = []
+    np_mod = None
     for op in reversed(lowered.operations):
-        if op.name == "unitary":
-            import numpy as np
+        name = op.name
+        if name == "unitary":
+            if np_mod is None:
+                import numpy as np_mod
 
-            operations.append(replace(op, matrix=np.asarray(op.matrix).conj().T))
-        elif op.name in _SELF_INVERSE or op.name == "barrier":
+            operations.append(replace(op, matrix=np_mod.asarray(op.matrix).conj().T))
+        elif name in _SELF_INVERSE or name == "barrier":
             operations.append(op)
-        elif op.name in _ADJOINT:
-            operations.append(replace(op, name=_ADJOINT[op.name]))
-        elif op.name in _ROTATIONS:
+        elif name in _ADJOINT:
+            operations.append(replace(op, name=_ADJOINT[name]))
+        elif name in _ROTATIONS:
             operations.append(replace(op, params=tuple(-p for p in op.params)))
         else:
-            raise ValidationError(f"No inverse rule for {op.name!r}.")
+            raise ValidationError(f"No inverse rule for {name!r}.")
     return replace(lowered, operations=tuple(operations), global_phase=-lowered.global_phase)
 
 
@@ -297,6 +334,7 @@ def simplify(circuit: Circuit) -> Circuit:
     A rotation of 2*pi is retained because it may carry a global minus sign.
     There are no tolerance-based removals and no cancellation across barriers.
     """
+    _require_circuit(circuit)
     circuit._check_control_depth()
     return _simplify(circuit)
 
@@ -304,53 +342,75 @@ def simplify(circuit: Circuit) -> Circuit:
 def _simplify(circuit):
     # Defer sums to avoid left-deep nonlinear expression graphs.
     output = []
+    changed = False
+    has_runs = False
     for op in circuit.operations:
         if op.blocks:
-            op = replace(op, blocks=tuple(_simplify(b) for b in op.blocks))
-        if op.name == "id":
+            new_blocks = tuple(_simplify(b) for b in op.blocks)
+            if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks)):
+                op = replace(op, blocks=new_blocks)
+                changed = True
+        name = op.name
+        if name == "id":
+            changed = True
             continue
-        if op.name in _ROTATIONS and op.params[0] == expression(0):
+        if name in _ROTATIONS:
+            angle0 = op.params[0]
+            if angle0 == _ZERO_EXPR:
+                changed = True
+                continue
+            if output:
+                last = output[-1]
+                if type(last) is _RotationRun:
+                    if last.operation.name == name and (
+                        last.operation.qubits == op.qubits
+                        or (name in _SYMMETRIC_2Q and frozenset(last.operation.qubits) == frozenset(op.qubits))
+                    ):
+                        changed = True
+                        angles = last.angles
+                        angles.append(angle0)
+                        if len(angles) == 2 and angles[0].is_affine and angles[1].is_affine:
+                            angle = angles[0] + angles[1]
+                            if angle == _ZERO_EXPR:
+                                output.pop()
+                            else:
+                                angles[0] = angle
+                                angles.pop()
+                        continue
+            output.append(_RotationRun(op, [angle0]))
+            has_runs = True
             continue
-        if op.name in _ROTATIONS:
-            if output and isinstance(output[-1], _RotationRun):
-                run = output[-1]
-                if run.operation.name == op.name and run.operation.qubits == op.qubits:
-                    run.angles.append(op.params[0])
-                    if len(run.angles) == 2 and all(a.is_affine for a in run.angles):
-                        angle = run.angles[0] + run.angles[1]
-                        if angle == expression(0):
-                            output.pop()
-                        else:
-                            run.angles[:] = [angle]
-                    continue
-            output.append(_RotationRun(op, [op.params[0]]))
-            continue
-        if (
-            output
-            and not isinstance(output[-1], _RotationRun)
-            and op.name not in {"barrier", "measure"}
-        ):
+        if output and name not in {"barrier", "measure"}:
             previous = output[-1]
-            if previous.qubits == op.qubits:
-                cancel = (op.name == previous.name and op.name in _SELF_INVERSE) or (
-                    _ADJOINT.get(previous.name) == op.name
-                )
-                if cancel:
+            if type(previous) is not _RotationRun and (
+                previous.qubits == op.qubits
+                or (name in _SYMMETRIC_2Q and previous.name == name and frozenset(previous.qubits) == frozenset(op.qubits))
+            ):
+                if (name == previous.name and name in _SELF_INVERSE) or (
+                    _ADJOINT.get(previous.name) == name
+                ):
                     output.pop()
+                    changed = True
                     continue
         output.append(op)
-    return replace(
-        circuit,
-        operations=tuple(
-            replace(item.operation, params=(_sum_angles(item.angles),))
-            if isinstance(item, _RotationRun)
-            else item
-            for item in output
-        ),
-    )
+    if not changed:
+        return circuit
+    if not has_runs:
+        return replace(circuit, operations=tuple(output))
+    final_ops = []
+    for item in output:
+        if type(item) is _RotationRun:
+            angles = item.angles
+            if len(angles) == 1 and angles[0] is item.operation.params[0]:
+                final_ops.append(item.operation)
+            else:
+                final_ops.append(replace(item.operation, params=(_sum_angles(angles),)))
+        else:
+            final_ops.append(item)
+    return replace(circuit, operations=tuple(final_ops))
 
 
-@dataclass
+@dataclass(slots=True)
 class _RotationRun:
     operation: Operation
     angles: list
@@ -358,6 +418,14 @@ class _RotationRun:
 
 def _sum_angles(angles):
     """Sum in a balanced graph; keep phase constants, without modulo reduction."""
+    n = len(angles)
+    if n == 0:
+        return _ZERO_EXPR
+    if n == 1:
+        return angles[0]
+    if n == 2:
+        a, b = angles[0], angles[1]
+        return 2 * a if a == b else a + b
     runs = []
     for angle in angles:
         if runs and angle == runs[-1][0]:
@@ -367,10 +435,11 @@ def _sum_angles(angles):
     # Compress adjacent duplicates without changing term order.
     values = [angle if count == 1 else count * angle for angle, count in runs]
     while len(values) > 1:
-        values = [values[i] + values[i + 1] for i in range(0, len(values) - 1, 2)] + (
-            values[-1:] if len(values) % 2 else []
-        )
-    return values[0] if values else Expression()
+        nxt = [values[i] + values[i + 1] for i in range(0, len(values) - 1, 2)]
+        if len(values) & 1:
+            nxt.append(values[-1])
+        values = nxt
+    return values[0]
 
 
 @dataclass(frozen=True)
@@ -393,43 +462,74 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
     A classical decision adds one layer. Barriers synchronize without a gate
     layer. Sparse index maps avoid allocating storage for unused wire/register bits.
     """
-    from .core import CHANNEL_GATES
-
+    _require_circuit(circuit)
     circuit._check_control_depth()
-    counts = dict(gates=0, multi=0, measurements=0, channels=0, resets=0, conditionals=0)
+    gates = 0
+    multi = 0
+    measurements = 0
+    channels = 0
+    resets = 0
+    conditionals = 0
 
     def walk(body, quantum, classical, floor=0):
+        nonlocal gates, multi, measurements, channels, resets, conditionals
         end = floor
+        q_get = quantum.get
+        c_get = classical.get
         for op in body.operations:
             if op.blocks:
                 guard_bits = op.condition.bits if op.condition is not None else ()
-                entry = max([floor] + [classical.get(c, 0) for c in guard_bits]) + 1
-                counts["conditionals"] += 1
+                entry = floor
+                for c in guard_bits:
+                    lv = c_get(c, 0)
+                    if lv > entry:
+                        entry = lv
+                entry += 1
+                conditionals += 1
                 branches = [walk(b, dict(quantum), dict(classical), entry) for b in op.blocks]
                 for mapping, position in ((quantum, 0), (classical, 1)):
-                    keys = set().union(*(b[position] for b in branches))
-                    mapping.update({k: max(b[position].get(k, 0) for b in branches) for k in keys})
+                    for branch in branches:
+                        for k, v in branch[position].items():
+                            prev = mapping.get(k, 0)
+                            if v > prev:
+                                mapping[k] = v
                 for c in guard_bits:
-                    classical[c] = max(classical.get(c, 0), entry)
-                end = max(end, *(b[2] for b in branches))
+                    if entry > c_get(c, 0):
+                        classical[c] = entry
+                for branch in branches:
+                    if branch[2] > end:
+                        end = branch[2]
                 continue
-            level = max(
-                [floor]
-                + [quantum.get(q, 0) for q in op.qubits]
-                + [classical.get(c, 0) for c in op.clbits]
-            )
-            if op.name != "barrier":
+            level = floor
+            for q in op.qubits:
+                lv = q_get(q, 0)
+                if lv > level:
+                    level = lv
+            if op.clbits:
+                for c in op.clbits:
+                    lv = c_get(c, 0)
+                    if lv > level:
+                        level = lv
+            name = op.name
+            if name != "barrier":
                 level += 1
-                counts["measurements"] += op.name == "measure"
-                counts["gates"] += op.name != "measure"
-                counts["multi"] += op.name != "measure" and len(op.qubits) > 1
-                counts["channels"] += op.name in CHANNEL_GATES
-                counts["resets"] += op.name == "reset"
+                if name == "measure":
+                    measurements += 1
+                else:
+                    gates += 1
+                    if len(op.qubits) > 1:
+                        multi += 1
+                if name in CHANNEL_GATES:
+                    channels += 1
+                elif name == "reset":
+                    resets += 1
             for q in op.qubits:
                 quantum[q] = level
-            for c in op.clbits:
-                classical[c] = level
-            end = max(end, level)
+            if op.clbits:
+                for c in op.clbits:
+                    classical[c] = level
+            if level > end:
+                end = level
         return quantum, classical, end
 
     _, _, depth = walk(circuit, {}, {})
@@ -437,11 +537,11 @@ def circuit_stats(circuit: Circuit) -> CircuitStats:
         circuit.num_qubits,
         circuit.num_clbits,
         len(circuit.parameters),
-        counts["gates"],
-        counts["multi"],
-        counts["measurements"],
+        gates,
+        multi,
+        measurements,
         depth,
-        counts["channels"],
-        counts["resets"],
-        counts["conditionals"],
+        channels,
+        resets,
+        conditionals,
     )

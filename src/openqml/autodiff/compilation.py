@@ -33,6 +33,9 @@ def _leaves(value, tree_leaves):
         if is_dataclass(leaf) and not isinstance(leaf, type):
             for field in fields(leaf):
                 yield from _leaves(getattr(leaf, field.name), tree_leaves)
+        elif isinstance(leaf, (np.ndarray, np.generic)):
+            if leaf.dtype.kind in "biufc":
+                yield leaf
         elif hasattr(leaf, "dtype"):
             yield leaf
         elif isinstance(leaf, (float, complex)):
@@ -82,6 +85,10 @@ def compile_compute(
     Put differentiation/transforms inside function. The returned host callable
     checks one result boundary; its .graph attribute exposes native execution.
     """
+    if not callable(function):
+        raise ValidationError("compile_compute requires a callable function.")
+    if type(check_outputs) is not bool:
+        raise ValidationError("check_outputs must be a boolean.")
     kernel = get_compute_kernel() if kernel is None else kernel
     if backend == "jax":
         import jax

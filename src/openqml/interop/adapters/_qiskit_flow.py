@@ -347,7 +347,7 @@ class _Lowering:
                         location,
                         "CLASSICAL_SWITCH_TARGET",
                     )
-                fallback, branches, seen = current, [], set()
+                fallback, branches, seen, has_default = current, [], set(), False
                 width = (
                     len(self.storage.targets(target, native, cmap))
                     if isinstance(target, expr.Var)
@@ -355,12 +355,25 @@ class _Lowering:
                     if isinstance(target, Clbit)
                     else len(target)
                 )
+                if width < 1:
+                    self.fail(
+                        "Switch target register must have at least one bit.",
+                        location,
+                        "CLASSICAL_SWITCH_TARGET",
+                    )
                 for labels, body in op.cases_specifier():
                     payload = self.block(
                         body, quantum, classical, current, break_to, continue_to, depth + 1
                     )
                     for value in labels:
                         if value is CASE_DEFAULT:
+                            if has_default:
+                                self.fail(
+                                    "Duplicate default switch arm.",
+                                    location,
+                                    "CLASSICAL_SWITCH_LABEL",
+                                )
+                            has_default = True
                             fallback = payload
                         else:
                             if (

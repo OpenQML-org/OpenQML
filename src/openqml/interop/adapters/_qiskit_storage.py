@@ -225,17 +225,22 @@ class _Storage:
 
     def targets(self, value, native, cmap):
         from qiskit.circuit import ClassicalRegister, Clbit
-        from qiskit.circuit.classical import expr
+        from qiskit.circuit.classical import expr, types
 
         if isinstance(value, expr.Var):
             if isinstance(value.var, Clbit):
                 return (cmap[native.find_bit(value.var).index],)
             if isinstance(value.var, ClassicalRegister):
                 return tuple(cmap[native.find_bit(bit).index] for bit in value.var)
+            if value.var not in self.variables:
+                self.fail("Undeclared classical variable in assignment target.")
             return self.variables[value.var]
         if isinstance(value, getattr(expr, "Index", ())):
-            if not isinstance(value.index, expr.Value) or not isinstance(
-                value.index.value, Integral
+            if (
+                not isinstance(value.index, expr.Value)
+                or isinstance(value.index.type, types.Bool)
+                or isinstance(value.index.value, bool)
+                or not isinstance(value.index.value, Integral)
             ):
                 self.fail(
                     "A nested writable view must resolve to a bit register.",

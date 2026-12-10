@@ -5,21 +5,38 @@ from dataclasses import replace
 from .core import Circuit, ClassicalCondition
 
 
-def operation_resources(op):
+def _block_resources(block, memo):
+    key = id(block)
+    cached = memo.get(key)
+    if cached is not None:
+        return cached
+    resources = set()
+    for child in block.operations:
+        resources.update(_operation_resources(child, memo))
+    result = frozenset(resources)
+    memo[key] = result
+    return result
+
+
+def _operation_resources(op, memo):
     if op.name == "barrier":
         return set()
     resources = {(0, q) for q in op.qubits} | {(1, c) for c in op.clbits}
     if op.condition is not None:
         resources.update((1, c) for c in op.condition.bits)
     for block in op.blocks:
-        for child in block.operations:
-            resources.update(operation_resources(child))
+        resources.update(_block_resources(block, memo))
     return resources
+
+
+def operation_resources(op):
+    return _operation_resources(op, {})
 
 
 def connected_components(circuits, charge=lambda work: None):
     """Include classical writers/readers and both atomic conditional bodies."""
     parent = {}
+    memo = {}
 
     def find(resource):
         parent.setdefault(resource, resource)
@@ -34,7 +51,7 @@ def connected_components(circuits, charge=lambda work: None):
 
     for circuit in circuits:
         for op in circuit.operations:
-            resources = sorted(operation_resources(op))
+            resources = sorted(_operation_resources(op, memo))
             charge(1 + len(resources))
             if resources:
                 root = find(resources[0])
@@ -46,8 +63,13 @@ def connected_components(circuits, charge=lambda work: None):
     return tuple(sorted(tuple(sorted(group)) for group in groups.values()))
 
 
-def remap_circuit(circuit, quantum, classical, *, operations=None, keep_phase=True):
-    """No array or list is indexed by the declared source register width."""
+def _remap_body(circuit, quantum, classical, *, operations=None, keep_phase=True, memo=None):
+    use_memo = memo is not None and operations is None
+    if use_memo:
+        key = id(circuit)
+        cached = memo.get(key)
+        if cached is not None:
+            return cached
     width = max(1, len(quantum))
     mapped = []
     for op in circuit.operations if operations is None else operations:
@@ -67,11 +89,24 @@ def remap_circuit(circuit, quantum, classical, *, operations=None, keep_phase=Tr
                 clbits=tuple(classical[c] for c in op.clbits),
                 condition=condition,
                 blocks=tuple(
-                    remap_circuit(b, quantum, classical, keep_phase=keep_phase) for b in op.blocks
+                    _remap_body(b, quantum, classical, keep_phase=keep_phase, memo=memo)
+                    for b in op.blocks
                 ),
             )
         )
-    return Circuit(width, tuple(mapped), len(classical), circuit.global_phase if keep_phase else 0)
+    result = Circuit(
+        width, tuple(mapped), len(classical), circuit.global_phase if keep_phase else 0
+    )
+    if use_memo:
+        memo[key] = result
+    return result
+
+
+def remap_circuit(circuit, quantum, classical, *, operations=None, keep_phase=True):
+    """No array or list is indexed by the declared source register width."""
+    return _remap_body(
+        circuit, quantum, classical, operations=operations, keep_phase=keep_phase, memo={}
+    )
 
 
 def compact_pair(source, target, charge):
@@ -86,8 +121,9 @@ def split_circuit(circuit, charge=lambda work: None):
     groups = connected_components((circuit,), charge)
     owners = {resource: i for i, group in enumerate(groups) for resource in group}
     operations = [[] for _ in groups]
+    memo = {}
     for op in circuit.operations:
-        resources = operation_resources(op)
+        resources = _operation_resources(op, memo)
         charge(1 + len(resources))
         if resources:
             operations[owners[next(iter(resources))]].append(op)

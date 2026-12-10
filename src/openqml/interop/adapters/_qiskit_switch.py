@@ -35,6 +35,12 @@ def lower_switch(
             location,
         )
     bits = (target,) if isinstance(target, Clbit) else tuple(target)
+    if not bits:
+        raise conversion_error(
+            "CLASSICAL_SWITCH_TARGET",
+            "Switch target register must have at least one bit.",
+            location,
+        )
     indices = tuple(native.find_bit(bit).index for bit in bits)
     spec = tuple(op.cases_specifier())
     count = sum(sum(v is not CASE_DEFAULT for v in labels) for labels, _ in spec)
@@ -43,8 +49,17 @@ def lower_switch(
             "EXPANSION_LIMIT", "Switch guards exceed the depth/operation budget.", location
         )
     empty = Circuit(width, num_clbits=native.num_clbits)
-    fallback, branches, used, seen = empty, [], count, set()
+    fallback, branches, used, seen, has_default = empty, [], count, set(), False
     for labels, body in spec:
+        default_count = sum(v is CASE_DEFAULT for v in labels)
+        if default_count > 1 or (default_count and has_default):
+            raise conversion_error(
+                "CLASSICAL_SWITCH_LABEL",
+                "Duplicate default switch arm.",
+                location,
+            )
+        if default_count:
+            has_default = True
         numeric = tuple(v for v in labels if v is not CASE_DEFAULT)
         for value in numeric:
             if (

@@ -21,6 +21,8 @@ class OperationBuffer:
 
     @classmethod
     def from_tuple(cls, operations):
+        if type(operations) is not tuple:
+            operations = tuple(operations)
         return cls(None, operations, len(operations), operations)
 
     def append(self, operation):
@@ -29,6 +31,8 @@ class OperationBuffer:
         return type(self)(_Prefix(self.prefix, self.tail), (operation,), self.size + 1)
 
     def extend(self, operations):
+        if type(operations) is not tuple:
+            operations = tuple(operations)
         if not operations:
             return self
         if len(self.tail) + len(operations) <= _CHUNK:

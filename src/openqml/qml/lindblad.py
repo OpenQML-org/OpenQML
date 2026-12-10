@@ -152,6 +152,15 @@ class LindbladPlan:
             commuting_generators=self._commuting,
         )
 
+    @staticmethod
+    def _like(backend, *values):
+        if backend == "numpy":
+            return None
+        for value in values:
+            if value is not None and _array_backend(value) == backend:
+                return value
+        return values[0]
+
     def _real(self, value, ops):
         if isinstance(value, (list, tuple)):
             try:
@@ -202,7 +211,12 @@ class LindbladPlan:
         Supply evolve.error_bound as numerical_error to include splitting.
         Initial and state errors use trace norm, without the half factor.
         """
-        ops = _TensorOps(backend, coefficient_errors if backend != "numpy" else None)
+        ops = _TensorOps(
+            backend,
+            self._like(
+                backend, coefficient_errors, rate_errors, durations, initial_error, numerical_error
+            ),
+        )
         h, r, dt, start, numerical = (
             self._real(value, ops)
             for value in (
@@ -392,13 +406,17 @@ class LindbladPlan:
             )
         if self._commuting:
             return ops.xp.zeros_like(total[..., 0])
-        z = ops.xp.where(duration > 0, duration * total / self.substeps, 0)
+        finite_total = ops.xp.isfinite(total)
+        safe_total = ops.xp.where(finite_total, total, 0)
+        z = ops.xp.where((duration > 0) & finite_total, duration * safe_total / self.substeps, 0)
         safe = ops.xp.where(z > 0, z, 1)
         log_error = math.log(self.substeps / 3) + z + 3 * ops.xp.log(safe)
+        two = ops.array(2, real_value=True)
         term = ops.xp.exp(ops.xp.minimum(log_error, ops.array(math.log(2), real_value=True)))
         term = ops.xp.where((z > 0) & mask, term, 0)
+        term = ops.xp.where((duration > 0) & (~finite_total) & mask, two, term)
         error = term.sum(dim=-1) if ops.backend == "torch" else term.sum(axis=-1)
-        return ops.xp.minimum(error, ops.array(2, real_value=True))
+        return ops.xp.minimum(error, two)
 
     @compute_operation
     def evolve(
@@ -413,10 +431,12 @@ class LindbladPlan:
         checkpoint=True,
         tolerance=None,
     ):
-        ops = _TensorOps(backend, coefficients if backend != "numpy" else None)
+        ops = _TensorOps(backend, self._like(backend, coefficients, rates, durations, state))
         h, r, t = (self._real(v, ops) for v in (coefficients, rates, durations))
         if type(checkpoint) is not bool:
             raise ValidationError("checkpoint must be a boolean.")
+        if state is not None and _array_backend(state) not in {"numpy", ops.backend}:
+            raise ValidationError("Lindblad initial state must use one native framework.")
         state = None if state is None else ops.array(state)
         active = self._mask(mask, ops)
         if (

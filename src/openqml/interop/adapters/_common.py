@@ -26,7 +26,7 @@ def numeric(value, location="parameter"):
             elif not isinstance(value, (str, bytes, complex, bool)):
                 value = float(value)
         return real(value)
-    except (ValueError, TypeError, RuntimeError, ValidationError) as exc:
+    except (ValueError, TypeError, RuntimeError, OverflowError, ZeroDivisionError, ValidationError) as exc:
         raise conversion_error(
             "NONREAL_PARAMETER", "Expected a finite real scalar.", location
         ) from exc

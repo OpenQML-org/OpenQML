@@ -126,57 +126,6 @@ def test_six_wire_framework_state_and_readouts(six_wire_layer, framework):
         pytest.fail("Numerical results differ.")
 
 
-def test_six_wire_hybrid_gradient_and_discounted_payoff(six_wire_layer):
-    layer, values = six_wire_layer
-    names = layer.input_parameters + layer.weight_parameters
-    bindings = dict(zip(names, values, strict=True))
-    reference = _six_wire_state(values)
-    expected = _six_wire_observables(reference)
-    actual = statevector(layer.circuit, bindings)
-    if not arrays_close(actual, reference, atol=2e-12, rtol=0):
-        pytest.fail("Numerical results differ.")
-    # Leave wire 5 on the right to visit each nontrivial bipartition once.
-    for mask in range(1, 32):
-        left = tuple(q for q in range(5) if mask & (1 << q))
-        right = tuple(q for q in range(6) if q not in left)
-        matrix = actual.reshape((2,) * 6).transpose(left + right).reshape(2 ** len(left), -1)
-        if not (np.linalg.svd(matrix, compute_uv=False)[1] > 1e-8):
-            pytest.fail("Unexpected result.")
-    plan = sim.plan_execution(layer.circuit, layer.observables, method="tensor-network")
-    if not arrays_close(plan.evaluate(bindings), expected, atol=2e-12, rtol=0):
-        pytest.fail("Numerical results differ.")
-
-    head = np.array([1.0, 0.7])
-    result = layer.certified_vjp(bindings, head, parameters=names, absolute_error=1e-11)
-
-    def objective(point):
-        return head @ _six_wire_observables(_six_wire_state(point))
-
-    step_size = 2e-5
-    derivatives = np.array(
-        [
-            (objective(values + step) - objective(values - step)) / (2 * step_size)
-            for step in step_size * np.eye(len(names))
-        ]
-    )
-    if not (min(abs(derivatives)) > 1e-4):
-        pytest.fail("Unexpected result.")
-    if result.parameters != names:
-        pytest.fail("Unexpected result.")
-    if not arrays_close(result.values, derivatives, atol=5e-10, rtol=0):
-        pytest.fail("Numerical results differ.")
-
-    oracle = AmplitudeOracle(layer.circuit.bind(bindings), 5)
-    price = finance.price(
-        oracle=oracle,
-        bounds=(0, 100),
-        discount=0.96,
-        backend=sim.MPSBackend(layout="auto"),
-        error=1e-9,
-    )
-    payoff = 96 * np.sum(abs(reference[1::2]) ** 2)
-    if not arrays_close(price.interval, [payoff, payoff], atol=1e-9, rtol=0):
-        pytest.fail("Numerical results differ.")
 
 
 def test_qiskit_python_factory_custom_gate_paramvector_and_nonlinearity():

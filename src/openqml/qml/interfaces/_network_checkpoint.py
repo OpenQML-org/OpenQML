@@ -5,10 +5,9 @@ import zlib
 from pathlib import Path
 from zipfile import BadZipFile
 
-import jax
 import numpy as np
 
-from ...errors import ValidationError
+from ...errors import ResourceError, ValidationError
 from ...ir._serialization import load_json
 from ...ir.core import integer
 from .._archive import atomic_write, check_npz_payload
@@ -16,6 +15,8 @@ from ..training import DepthSchedule
 
 
 def _layout(tree):
+    import jax
+
     pairs, definition = jax.tree_util.tree_flatten_with_path(tree)
     records = [
         {
@@ -55,6 +56,10 @@ def save_network(trainer, path):
         "layout": layout,
         "tree": _tree_schema(definition),
     }
+    try:
+        encoded_metadata = json.dumps(metadata, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Network checkpoint metadata must be finite JSON.") from exc
 
     def write(stream):
         arrays = {}
@@ -63,7 +68,7 @@ def save_network(trainer, path):
             arrays[f"leaf_{i}"] = array.view(np.uint16) if str(array.dtype) == "bfloat16" else array
         np.savez_compressed(
             stream,
-            metadata=np.asarray(json.dumps(metadata)),
+            metadata=np.asarray(encoded_metadata),
             **arrays,
         )
 
@@ -74,11 +79,21 @@ def load_network(trainer, path, *, max_bytes=256 * 2**20):
     maximum = integer(max_bytes, "max_bytes", 1)
     with Path(path).open("rb") as stream:
         check_npz_payload(stream, maximum)
+        import jax
+
         expected, definition, templates = _layout((trainer.parameters, trainer.optimizer_state))
         stream.seek(0)
         try:
             with np.load(stream, allow_pickle=False) as data:
-                metadata = load_json(str(data["metadata"]), maximum, label="Network checkpoint")
+                if "metadata" not in data.files:
+                    raise ValidationError("Network checkpoint is missing metadata.")
+                raw_meta = data["metadata"]
+                if raw_meta.ndim != 0 or raw_meta.dtype.kind not in {"U", "S"}:
+                    raise ValidationError("Network checkpoint metadata must be a JSON string.")
+                meta_text = raw_meta.item()
+                if isinstance(meta_text, bytes):
+                    meta_text = meta_text.decode("utf-8")
+                metadata = load_json(meta_text, maximum, label="Network checkpoint")
                 if not isinstance(metadata, dict):
                     raise ValidationError("Network checkpoint metadata must be a JSON object.")
                 version = metadata.get("format")
@@ -121,7 +136,21 @@ def load_network(trainer, path, *, max_bytes=256 * 2**20):
                     if not np.isfinite(value).all():
                         raise ValidationError("Network checkpoint tensors must be finite.")
                     leaves.append(jax.device_put(value, getattr(template, "sharding", None)))
-        except (BadZipFile, EOFError, KeyError, TypeError, ValueError, zlib.error) as exc:
+        except (
+            BadZipFile,
+            EOFError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            RuntimeError,
+            OverflowError,
+            RecursionError,
+            TypeError,
+            ValueError,
+            zlib.error,
+        ) as exc:
+            if isinstance(exc, (ValidationError, ResourceError)):
+                raise
             raise ValidationError("Malformed network checkpoint state.") from exc
     parameters, optimizer_state = jax.tree_util.tree_unflatten(definition, leaves)
     model = trainer.model.with_depth(depth)

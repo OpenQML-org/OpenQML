@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+
+_LOGGER = logging.getLogger(__name__)
+
 import re
 from dataclasses import dataclass
+from difflib import get_close_matches
 from threading import RLock
 from typing import Protocol, runtime_checkable
 
@@ -71,7 +76,10 @@ class BackendCapabilities:
             raise ValidationError("Backend device_type must be QPU, GPU or CPU.")
         if isinstance(self.gates, (str, bytes)):
             raise ValidationError("Provide a collection of backend gate names.")
-        gates = frozenset(self.gates)
+        try:
+            gates = frozenset(self.gates)
+        except TypeError as exc:
+            raise ValidationError("Provide a collection of backend gate names.") from exc
         if not gates or gates - UNITARY_GATES:
             raise ValidationError("Backend gates must be known unitary gate names.")
         if self.max_qubits is not None:
@@ -98,14 +106,20 @@ class ExecutionOptions:
         budget = memory_budget(max_memory_mb)
         count = integer(batch_size, "batch_size", 1)
         if budget <= 0:
-            raise ValidationError("max_memory_mb must be positive.")
+            raise ValidationError(
+                "max_memory_mb must be positive.",
+                hint="Pass a positive memory limit in megabytes, e.g. max_memory_mb=256.",
+            )
         numerator, denominator = budget.as_integer_ratio()
         capacity = (numerator << 20) // (denominator * 4 * 16 * count)
         width = capacity.bit_length() - 1
         if max_qubits is not None:
             width = min(width, integer(max_qubits, "max_qubits", 1))
         if width < 1:
-            raise ResourceError("The statevector budget cannot hold one quantum wire.")
+            raise ResourceError(
+                f"Memory budget ({budget:g} MB for batch_size={count}) is too small to allocate a state buffer.",
+                hint="Increase max_memory_mb or reduce batch_size.",
+            )
         return cls(width, budget, seed)
 
     def __post_init__(self):
@@ -200,7 +214,10 @@ def check_effects(circuit, device, *, expectation=False):
         and all(op.name not in {"if_else", "while_loop"} for op in circuit._unique_operations())
     )
     if not caps.mid_circuit_measurements and not projective and _has_mid_measurement(circuit):
-        raise ValidationError(f"Backend {device.name!r} cannot measure during circuit execution.")
+        raise ValidationError(
+            f"Backend {device.name!r} does not support mid-execution measurements.",
+            hint="Use backend='auto' or backend='numpy' for mid-execution measurements.",
+        )
     if (
         expectation
         and circuit.has_measurements
@@ -208,23 +225,42 @@ def check_effects(circuit, device, *, expectation=False):
         and not projective
     ):
         raise ValidationError(
-            f"Backend {device.name!r} lacks exact feedback ensembles. Use numpy or ShotBackend."
+            f"Backend {device.name!r} does not support exact feedback expectation readouts.",
+            hint="Use backend='numpy' or ShotBackend for circuits with measurement feedback.",
         )
     for op in circuit._unique_operations():
         if op.name in CHANNEL_GATES and not caps.channels:
-            raise ValidationError(f"Backend {device.name!r} does not support quantum channels.")
+            raise ValidationError(
+                f"Backend {device.name!r} does not support noisy channels.",
+                hint="Use backend='auto' or backend='numpy' for noisy execution.",
+            )
         if op.name == "reset" and not caps.reset:
-            raise ValidationError(f"Backend {device.name!r} does not support reset.")
+            raise ValidationError(
+                f"Backend {device.name!r} does not support reset operations.",
+                hint="Use backend='auto' or backend='numpy'.",
+            )
         if op.name in {"while_loop", "break_loop", "continue_loop"} and not caps.runtime_loops:
-            raise ValidationError(f"Backend {device.name!r} has no runtime-loop contract.")
+            raise ValidationError(
+                f"Backend {device.name!r} does not support dynamic runtime loops.",
+                hint="Use backend='numpy' for dynamic control-flow loops.",
+            )
         if op.name == "if_else" and not caps.classical_control:
-            raise ValidationError(f"Backend {device.name!r} does not support classical control.")
+            raise ValidationError(
+                f"Backend {device.name!r} does not support conditional control flow.",
+                hint="Use backend='numpy' for conditional branching.",
+            )
         if op.name == "classical_set" and not (
             device.capabilities.classical_writes or device.capabilities.classical_control
         ):
-            raise ValidationError(f"Backend {device.name!r} does not support classical writes.")
+            raise ValidationError(
+                f"Backend {device.name!r} does not support classical register writes.",
+                hint="Use backend='numpy'.",
+            )
         if op.name == "index_error" and not device.capabilities.runtime_index_checks:
-            raise ValidationError(f"Backend {device.name!r} cannot raise a runtime index error.")
+            raise ValidationError(
+                f"Backend {device.name!r} cannot raise a runtime index error.",
+                hint="Use backend='numpy'.",
+            )
 
 
 @dataclass(frozen=True)
@@ -315,7 +351,10 @@ def _validate_backend(backend):
         or not re.fullmatch(r"[a-z][a-z0-9_-]*", backend.name)
         or not isinstance(getattr(backend, "capabilities", None), BackendCapabilities)
     ):
-        raise ValidationError("A backend needs a lowercase name and BackendCapabilities.")
+        raise ValidationError(
+            "A backend needs a lowercase name and BackendCapabilities.",
+            hint="Use a lowercase alphanumeric name (e.g. 'my_backend') and a BackendCapabilities instance.",
+        )
     capabilities = backend.capabilities
     states = callable(getattr(backend, "run", None))
     expectations = callable(getattr(backend, "expectations_batch", None))
@@ -345,11 +384,18 @@ def register_backend(backend: StatevectorBackend, *, replace=False) -> None:
         if backend.name in _BUILTIN_NAMES:
             raise ValidationError("Built-in backend names cannot be replaced.")
         if backend.name in _REGISTRY and not replace:
-            raise ValidationError(f"Backend {backend.name!r} is already registered.")
+            raise ValidationError(
+                f"Backend {backend.name!r} is already registered.",
+                hint="Pass replace=True to overwrite an existing custom backend.",
+            )
         _REGISTRY[backend.name] = backend
 
 
 def unregister_backend(name: str) -> StatevectorBackend:
+    if not isinstance(name, str):
+        raise ValidationError(
+            f"Backend name must be a string; got {type(name).__name__}.",
+        )
     with _LOCK:
         if name in _BUILTIN_NAMES or name not in _REGISTRY:
             raise ValidationError("Only an existing custom backend can be unregistered.")
@@ -360,6 +406,33 @@ def list_backends() -> tuple[str, ...]:
     """Return registered names; built-in implementations load on first selection."""
     with _LOCK:
         return tuple(sorted(set(_REGISTRY) | _BUILTIN_NAMES))
+
+
+def auto_select_backend(*, prefer_gpu: bool = True, fallback: str = "cpu") -> StatevectorBackend:
+    """Automatically choose the best available local backend without requiring manual simulator selection.
+
+    Degrades cleanly from GPU (when CUDA is detected and requested) to adaptive CPU/SIMD
+    and finally to the pure-NumPy backend if optional packages are unavailable.
+    """
+    if not isinstance(prefer_gpu, bool):
+        raise ValidationError("prefer_gpu must be a boolean.")
+    if not isinstance(fallback, str) or fallback not in {"cpu", "numpy", "auto"}:
+        raise ValidationError(
+            f"fallback must be one of ('cpu', 'numpy', 'auto'); got {fallback!r}."
+        )
+    if prefer_gpu:
+        from .environment import hardware_summary
+
+        if hardware_summary().get("gpu_detected"):
+            try:
+                return get_backend("gpu")
+            except Exception as exc:
+                _LOGGER.debug("GPU backend initialization failed; falling back to %s: %s", fallback, exc)
+    try:
+        return get_backend(fallback)
+    except Exception as exc:
+        _LOGGER.debug("Fallback backend %r unavailable; degrading to 'numpy': %s", fallback, exc)
+        return get_backend("numpy")
 
 
 def _make_builtin(backend):
@@ -407,7 +480,13 @@ def _make_builtin(backend):
         from ..interop.providers import CirqDensityBackend
 
         return CirqDensityBackend()
-    raise ValidationError(f"Unknown backend {backend!r}. Registered: {list_backends()}.")
+    registered = list_backends()
+    matches = get_close_matches(backend, registered, n=1, cutoff=0.5)
+    suggestion = f" Did you mean {matches[0]!r}?" if matches else ""
+    raise ValidationError(
+        f"Unknown backend {backend!r}.{suggestion} Registered: {registered}.",
+        hint="Use backend='auto' for automatic hardware selection.",
+    )
 
 
 def get_backend(backend: str | StatevectorBackend) -> StatevectorBackend:

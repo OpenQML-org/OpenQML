@@ -50,9 +50,10 @@ class BatchedShiftFunction(torch.autograd.Function):
         from ._spec import numeric_linearization
 
         values, jacobian = numeric_linearization(layer, _numpy(weights), _numpy(inputs))
-        return tuple(
-            torch.tensor(np.asarray(v), dtype=inputs.dtype, device=inputs.device)
-            for v in (values, jacobian)
+        jac_dtype = torch.promote_types(inputs.dtype, weights.dtype)
+        return (
+            torch.tensor(np.asarray(values), dtype=inputs.dtype, device=inputs.device),
+            torch.tensor(np.asarray(jacobian), dtype=jac_dtype, device=inputs.device),
         )
 
     @staticmethod
@@ -65,9 +66,12 @@ class BatchedShiftFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, cotangents, _jacobian_cotangents):
+        need_x, need_w = ctx.needs_input_grad[:2]
+        if cotangents is None or not (need_x or need_w):
+            return None, None, None
         inputs, weights, jacobian = ctx.saved_tensors
         dx, dw = _CachedVJP.apply(jacobian, cotangents, inputs, weights)
-        return dx, dw, None
+        return dx if need_x else None, dw if need_w else None, None
 
     @staticmethod
     def jvp(ctx, dx, dw, _layer_tangent):

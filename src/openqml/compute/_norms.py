@@ -1,5 +1,9 @@
 """Scaled native reductions for finite norms across wide floating-point ranges."""
 
+from numbers import Integral
+
+from ..errors import ValidationError
+
 
 def stop(value, backend):
     if backend == "torch":
@@ -16,6 +20,8 @@ def vector_norm(value, xp, backend, *, axis=None, keepdims=False):
     dtype_name = str(value.dtype).removeprefix("torch.")
     if dtype_name in {"float16", "bfloat16"}:
         value = value.float() if backend == "torch" else value.astype("float32")
+    elif dtype_name == "complex32":
+        value = value.to(xp.complex64) if backend == "torch" else value.astype("complex64")
     elif not (dtype_name.startswith("float") or dtype_name.startswith("complex")):
         value = (
             value.float()
@@ -23,13 +29,23 @@ def vector_norm(value, xp, backend, *, axis=None, keepdims=False):
             else value.astype("float32" if backend == "jax" else "float64")
         )
     magnitude = xp.abs(value)
-    axes = (
-        tuple(range(value.ndim))
-        if axis is None
-        else (axis,)
-        if isinstance(axis, int)
-        else tuple(axis)
-    )
+    if axis is None:
+        axes = tuple(range(value.ndim))
+    elif isinstance(axis, bool):
+        raise ValidationError("axis must be an integer or sequence of integers, not a boolean.")
+    elif isinstance(axis, Integral):
+        axes = (int(axis),)
+    else:
+        try:
+            iterator = iter(axis)
+        except TypeError as exc:
+            raise ValidationError("axis must be an integer or sequence of integers.") from exc
+        axes_list = []
+        for entry in iterator:
+            if isinstance(entry, bool) or not isinstance(entry, Integral):
+                raise ValidationError("axis entries must be integers, not booleans.")
+            axes_list.append(int(entry))
+        axes = tuple(axes_list)
     if not axes:
         return xp.where(magnitude == 0, 0, magnitude)
     if any(value.shape[a] == 0 for a in axes):

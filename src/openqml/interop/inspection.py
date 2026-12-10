@@ -153,7 +153,7 @@ def inspect_python(
                 )
                 return report(None, False)
         tree = ast.parse(source, filename=filename)
-    except (SyntaxError, tokenize.TokenError, IndentationError, RecursionError) as exc:
+    except (SyntaxError, ValueError, tokenize.TokenError, IndentationError, RecursionError) as exc:
         note("PYTHON_SYNTAX", str(exc), severity="error")
         return report(False, False)
 

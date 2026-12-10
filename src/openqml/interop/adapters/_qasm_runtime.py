@@ -18,9 +18,9 @@ _SIMPLE_WORD = re.compile(rf"(?:{_REGISTER}|{_CAST})", re.ASCII)
 def unsigned_word(text, registers, limit, location):
     """Return physical bits and their unsigned weights, omitting known zeroes."""
     source = text.strip()
-    mask = re.fullmatch(r"(.+?)\s*&\s*(\d+)", source, re.S)
+    mask = re.fullmatch(rf"(.+?)\s*&\s*({_UNSIGNED_LITERAL})", source, re.S | re.ASCII)
     if mask:
-        source, mask = mask[1].strip(), decimal_integer(mask[2], location)
+        source, mask = mask[1].strip(), unsigned_literal(mask[2], location)
     cast = re.fullmatch(r"uint(?:\[\s*(\d+)\s*\])?\s*\(\s*(.*?)\s*\)", source, re.S)
     if cast:
         source = cast[2]
@@ -404,6 +404,12 @@ class Switch:
             self.default = body
         else:
             for label in labels:
+                if isinstance(label, bool) or not isinstance(label, int) or label < 0:
+                    raise conversion_error(
+                        "CLASSICAL_SWITCH_LABEL",
+                        "Switch labels must be non-negative integers.",
+                        location,
+                    )
                 if label in self.cases:
                     raise conversion_error(
                         "CLASSICAL_SWITCH_LABEL", "Duplicate switch label.", location

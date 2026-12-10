@@ -80,6 +80,11 @@ def _no_higher(*args, **kwargs):
     raise ValidationError(_HIGHER_ORDER)
 
 
+def _numeric(value):
+    array = np.asarray(value)
+    return array.astype(np.float32) if str(array.dtype) in ("bfloat16", "float16") else array
+
+
 def _output_aval(w, x, *, layer):
     return jax.core.ShapedArray(broadcast_batch_shape(w, x) + (len(layer.observables),), x.dtype)
 
@@ -90,7 +95,9 @@ def _primal_impl(weights, inputs, *, layer):
     shape = broadcast_batch_shape(weights, inputs) + (len(layer.observables),)
 
     def callback(w, x):
-        return np.asarray(numeric_expectations(layer, w, x), dtype=x.dtype).reshape(shape)
+        return np.asarray(
+            numeric_expectations(layer, _numeric(w), _numeric(x)), dtype=x.dtype
+        ).reshape(shape)
 
     return _external_callback(
         layer,
@@ -122,9 +129,16 @@ def _directional_impl(weights, inputs, dw, dx, *, layer):
     from ._spec import numeric_jvp
 
     shape = broadcast_batch_shape(weights, inputs) + (len(layer.observables),)
+
+    def callback(w, x, tw, tx):
+        return np.asarray(
+            numeric_jvp(layer, _numeric(w), _numeric(x), _numeric(tw), _numeric(tx)),
+            dtype=x.dtype,
+        ).reshape(shape)
+
     return _external_callback(
         layer,
-        lambda w, x, tw, tx: numeric_jvp(layer, w, x, tw, tx),
+        callback,
         jax.ShapeDtypeStruct(shape, inputs.dtype),
         weights,
         inputs,
@@ -197,8 +211,15 @@ def _pullback_impl(weights, inputs, cotangent, *, layer, need_w, need_x):
     )
 
     def callback(w, x, g):
-        dw, dx = numeric_vjp(layer, w, x, g, weight_grad=need_w, input_grad=need_x)
-        return tuple(value for value in (dw, dx) if value is not None)
+        dw, dx = numeric_vjp(
+            layer, _numeric(w), _numeric(x), _numeric(g), weight_grad=need_w, input_grad=need_x
+        )
+        results = []
+        if need_w:
+            results.append(np.asarray(dw, dtype=w.dtype))
+        if need_x:
+            results.append(np.asarray(dx, dtype=x.dtype))
+        return tuple(results)
 
     return _external_callback(layer, callback, specs, weights, inputs, cotangent)
 

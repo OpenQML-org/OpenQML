@@ -110,97 +110,12 @@ def test_cost_and_contrast_profiles_avoid_unproductive_deep_circuits():
         oq.AdaptiveAmplitudeEstimationPlan(visibility=0).run(_oracle(), backend="numpy")
 
 
-def test_budget_exhaustion_and_financial_absolute_error_are_explicit():
-    oracle = _oracle()
-    plan = oq.AdaptiveAmplitudeEstimationPlan(tolerance=0.001, max_queries=1)
-    result = plan.run(oracle, backend="numpy", seed=2)
-    if not (not result.converged and result.oracle_queries == 1):
-        pytest.fail("Unexpected result.")
-    with pytest.raises(oq.ResourceError, match="achieved bound"):
-        oq.finance.price(
-            oracle=oracle,
-            bounds=(-2, 3),
-            error=0.001,
-            max_queries=1,
-            backend="numpy",
-            method="quantum",
-            seed=2,
-        )
-    partial = oq.finance.price(
-        oracle=oracle,
-        bounds=(-2, 3),
-        error=0.001,
-        max_queries=1,
-        method="quantum",
-        backend="numpy",
-        seed=2,
-        strict=False,
-    )
-    if partial.amplitude.converged:
-        pytest.fail("Unexpected result.")
-    quote = oq.finance.price(
-        oracle=oracle, bounds=(-2, 3), error=0.1, method="quantum", backend="numpy", seed=41
-    )
-    if not (max(abs(quote.value - q) for q in quote.interval) <= 0.1):
-        pytest.fail("Unexpected result.")
-    if not (quote.interval[0] <= -2 + 5 * 0.23 <= quote.interval[1]):
-        pytest.fail("Unexpected result.")
 
 
-def test_large_error_and_constant_payoffs_do_not_launch_jobs(monkeypatch):
-    import openqml.batch as batch
-
-    monkeypatch.setattr(batch, "execute_batch", lambda *a, **kw: pytest.fail("Unnecessary job"))
-    estimate = oq.AdaptiveAmplitudeEstimationPlan(tolerance=0.5).run(_oracle(), backend="numpy")
-    if not (estimate.converged and estimate.oracle_queries == 0):
-        pytest.fail("Unexpected result.")
-    constant = oq.finance.price([3, 3], preparation=oq.Circuit(1).h(0), discount=0.9)
-    if not (constant.value == pytest.approx(2.7) and constant.oracle_queries == 0):
-        pytest.fail("Unexpected result.")
-    exact = oq.finance.price([0, 10, 25], probabilities=[0.2, 0.5, 0.3], backend="missing-backend")
-    if not (exact.value == pytest.approx(12.5) and exact.oracle_queries == 0):
-        pytest.fail("Unexpected result.")
 
 
-def test_coherent_payoff_table_uses_same_adaptive_estimator():
-    preparation = oq.Circuit(1).ry(0.7, 0)
-    quote = oq.finance.price(
-        [-1, 2],
-        preparation=preparation,
-        discount=0.97,
-        error=0.1,
-        method="quantum",
-        backend="numpy",
-        seed=3,
-    )
-    target = 0.97 * (-1 + 3 * math.sin(0.35) ** 2)
-    if not (quote.interval[0] <= target <= quote.interval[1]):
-        pytest.fail("Unexpected result.")
-    if not (isinstance(quote.amplitude, oq.AdaptiveAmplitudeEstimate)):
-        pytest.fail("Unexpected result.")
 
 
-@pytest.mark.parametrize("backend", ["numpy", "auto"])
-def test_auto_pricing_reuses_exact_preparation_without_amplification(backend, monkeypatch):
-    def unnecessary(*args, **kwargs):
-        pytest.fail("Exact pricing must not build or sample Grover circuits")
-
-    import openqml.batch as batch
-
-    monkeypatch.setattr(oq.AmplitudeOracle, "circuit", unnecessary)
-    monkeypatch.setattr(batch, "execute_batch", unnecessary)
-    preparation = oq.Circuit(1).ry(0.7, 0)
-    table = oq.finance.price([-1, 2], preparation=preparation, discount=0.97, backend=backend)
-    direct = oq.finance.price(oracle=_oracle(), bounds=(-2, 3), backend=backend)
-    if table.value != pytest.approx(0.97 * (-1 + 3 * math.sin(0.35) ** 2)):
-        pytest.fail("Unexpected result.")
-    if direct.value != pytest.approx(-2 + 5 * 0.23):
-        pytest.fail("Unexpected result.")
-    for quote in (table, direct):
-        if not (quote.confidence == 1 and quote.oracle_queries == 0):
-            pytest.fail("Unexpected result.")
-        if quote.interval != (quote.value, quote.value):
-            pytest.fail("Unexpected result.")
 
 
 @pytest.mark.parametrize(

@@ -376,10 +376,11 @@ class AerBackend:
         )
 
     def _run(self, circuits, options, shots=1):
-        from qiskit import transpile
-        from qiskit.transpiler.exceptions import TranspilerError
+        from .adapters._common import dependency
 
         engine = self._engine(options)
+        transpile = dependency("qiskit", "qiskit").transpile
+        from qiskit.transpiler.exceptions import TranspilerError
         width = max(c.num_qubits for c in circuits)
         if width > engine.num_qubits:
             engine.set_max_qubits(width)
@@ -460,6 +461,8 @@ class AerBackend:
 
         if self.method != "density_matrix":
             raise ValidationError("Use the aer-density method for exact density output.")
+        if circuit.parameters:
+            raise ValidationError("Aer density execution requires a fully bound circuit.")
         if circuit.has_measurements:
             raise ValidationError(
                 "Aer samples measurement branches; use numpy for exact ensembles."

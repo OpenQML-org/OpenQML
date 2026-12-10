@@ -220,7 +220,7 @@ def _verify_native(
         raise MissingDependencyError(
             f'Cannot load {extra} for verification. Run: python -m pip install "openqml[{extra}]".'
         ) from exc
-    except (ConversionError, ResourceError, ValidationError):
+    except (ConversionError, ResourceError, ValidationError, MissingDependencyError):
         raise
     except Exception as exc:
         raise conversion_error(
