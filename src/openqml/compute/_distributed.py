@@ -8,6 +8,7 @@ when their lower communication cost offsets duplicate local arithmetic.
 
 import hashlib
 import math
+from functools import lru_cache
 import time
 from dataclasses import dataclass, field, replace
 
@@ -19,7 +20,31 @@ from ._contraction import TensorNetworkPlan
 from .kernel import compute_context, compute_operation, get_compute_kernel, memory_budget
 
 
+@lru_cache(maxsize=1)
+def _get_first_order_guard():
+    import torch
+
+    class _FirstOrderGuard(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            return value
+
+        @staticmethod
+        def backward(ctx, gradient):
+            if torch.is_grad_enabled():
+                raise ValidationError(
+                    "Distributed contractions support first-order gradients; "
+                    "use local TensorNetworkPlan for higher derivatives."
+                )
+            return gradient
+
+    return _FirstOrderGuard
+
+
 @dataclass(frozen=True)
+
+
+
 class Interconnect:
     """Sustained, caller-calibrated rates in bytes/s and complex multiply-adds/s.
 
@@ -384,6 +409,8 @@ class DistributedTensorPlan:
         failures = (ValidationError, ResourceError, BackendError)
         error = None
         try:
+            if type(return_report) is not bool:
+                raise ValidationError("return_report must be a boolean.")
             shape, items, digest = self._prepare_call(
                 bindings, mesh, device, like, batch_shape, torch
             )
@@ -441,21 +468,7 @@ class DistributedTensorPlan:
         # pullbacks, but rewrapping local matrix layouts does not preserve a
         # correct higher-order placement graph. Fail instead of returning a
         # plausible, incorrectly scaled Hessian.
-        class FirstOrder(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, value):
-                return value
-
-            @staticmethod
-            def backward(ctx, gradient):
-                if torch.is_grad_enabled():
-                    raise ValidationError(
-                        "Distributed contractions support first-order gradients; "
-                        "use local TensorNetworkPlan for higher derivatives."
-                    )
-                return gradient
-
-        result = FirstOrder.apply(result)
+        result = _get_first_order_guard().apply(result)
         if not return_report:
             return result
         if cuda:

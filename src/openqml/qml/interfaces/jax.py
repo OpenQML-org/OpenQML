@@ -232,6 +232,57 @@ class QuantumLayer(LayerSpecMixin):
             raise ValidationError("JVP tangent shapes and dtypes must match weights/inputs.")
         return jax.jvp(self, (weights, inputs), (dw, dx))
 
+    def value_and_grad(self, weights, inputs, *, loss_fn=None):
+        """Return ``(loss_value, (grad_weights, grad_inputs))`` via native ``jax.value_and_grad``."""
+        w, x = jnp.asarray(weights), jnp.asarray(inputs)
+
+        def _scalar(ww, xx):
+            out = self(ww, xx)
+            return jnp.sum(out) if loss_fn is None else loss_fn(out)
+
+        return jax.value_and_grad(_scalar, argnums=(0, 1))(w, x)
+
+    def hvp(self, weights, inputs, weight_tangent, *, loss_fn=None):
+        """Compute exact Hessian-vector product ``H_w @ weight_tangent`` via Pearlmutter forward-over-reverse AD.
+
+        Uses ``jax.jvp(jax.grad(loss), (weights,), (weight_tangent,))``, which is fully
+        ``jax.jit``- and ``jax.vmap``-compatible and avoids materializing the ``(P, P)`` Hessian.
+        """
+        w, x = jnp.asarray(weights), jnp.asarray(inputs)
+        v = jnp.asarray(weight_tangent, dtype=w.dtype)
+        if v.shape != w.shape:
+            raise ValidationError("weight_tangent shape must match weights.")
+
+        def _grad_w(ww):
+            def _scalar(w_inner):
+                out = self(w_inner, x)
+                return jnp.sum(out) if loss_fn is None else loss_fn(out)
+
+            return jax.grad(_scalar)(ww)
+
+        _, hv = jax.jvp(_grad_w, (w,), (v,))
+        return hv
+
+    def jacobian(self, weights, inputs):
+        """Compute exact weight Jacobian ``d(self(weights, inputs))/d(weights)`` via ``jax.jacrev``."""
+        w, x = jnp.asarray(weights), jnp.asarray(inputs)
+        return jax.jacrev(lambda ww: self(ww, x))(w)
+
+    def gauss_newton_vp(self, weights, inputs, weight_tangent):
+        """Compute exact PSD Gauss-Newton matrix-vector product ``(J_w^T J_w) @ weight_tangent``.
+
+        Uses ``jax.jvp`` followed by ``jax.vjp`` without materializing the Jacobian;
+        fully compatible with ``jax.jit`` and ``jax.vmap``.
+        """
+        w, x = jnp.asarray(weights), jnp.asarray(inputs)
+        v = jnp.asarray(weight_tangent, dtype=w.dtype)
+        if v.shape != w.shape:
+            raise ValidationError("weight_tangent shape must match weights.")
+        f = lambda ww: self(ww, x)
+        _, jv = jax.jvp(f, (w,), (v,))
+        _, vjp_fn = jax.vjp(f, w)
+        return vjp_fn(jv)[0]
+
     def __call__(self, weights, inputs):
         weights, inputs = jnp.asarray(weights), jnp.asarray(inputs)
         if weights.ndim < 1 or weights.shape[-1] != len(self.weight_parameters):
@@ -241,9 +292,9 @@ class QuantumLayer(LayerSpecMixin):
         narrow = {jnp.dtype("float16"), jnp.dtype("bfloat16")}
         wide = {jnp.dtype("float32"), jnp.dtype("float64")}
         dtypes = {inputs.dtype, weights.dtype}
-        if dtypes - (wide | narrow) or (len(dtypes) > 1 and not dtypes & narrow):
+        if dtypes - (wide | narrow):
             raise ValidationError("Inputs and weights must use compatible real floating dtypes.")
-        if dtypes & narrow:
+        if dtypes & narrow or len(dtypes) > 1:
             dtype = jnp.result_type(weights.dtype, inputs.dtype, jnp.float32)
             weights, inputs = weights.astype(dtype), inputs.astype(dtype)
         import math

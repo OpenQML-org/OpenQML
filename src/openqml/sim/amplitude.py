@@ -170,7 +170,7 @@ def _binomial_interval(successes, shots, threshold):
     lo, hi = 0.0, p
     for _ in range(56):
         mid = (lo + hi) / 2
-        if kl(mid) > threshold / shots:
+        if mid == 0 or kl(mid) > threshold / shots:
             lo = mid
         else:
             hi = mid
@@ -233,9 +233,12 @@ class AmplitudeEstimationPlan:
         raw = np.asarray(self.shots)
         if raw.dtype.kind not in "iu" or raw.ndim > 1:
             raise ValidationError("Shots must be a positive integer or integer depth vector.")
+        raw_vis = np.asarray(self.visibility)
+        if raw_vis.dtype.kind not in "iuf" or raw_vis.ndim > 1:
+            raise ValidationError("Visibility must be a real scalar or real depth vector.")
         try:
             shot_rows = np.broadcast_to(raw, (len(powers),))
-            visibility = np.broadcast_to(np.asarray(self.visibility, dtype=float), (len(powers),))
+            visibility = np.broadcast_to(raw_vis.astype(float), (len(powers),))
         except (TypeError, ValueError) as exc:
             raise ValidationError("Shots and visibility must match the configured depths.") from exc
         shots = tuple(integer(int(n), "shots", 1) for n in shot_rows)
@@ -384,7 +387,12 @@ class AmplitudeEstimationPlan:
         return tuple(oracle.circuit(m) for m in self.powers)
 
     def fit_counts(self, records):
-        records = tuple(records)
+        if isinstance(records, (str, bytes, Mapping)):
+            raise ValidationError("Provide an ordered sequence of count records.")
+        try:
+            records = tuple(records)
+        except TypeError as exc:
+            raise ValidationError("Provide an ordered sequence of count records.") from exc
         if len(records) != len(self.powers):
             raise ValidationError("Provide one count record per scheduled depth.")
         successes = []

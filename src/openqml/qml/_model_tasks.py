@@ -1,7 +1,6 @@
 """Registered model plans, resolved from trusted names in model checkpoints."""
 
 from dataclasses import dataclass
-from importlib import import_module
 from threading import RLock
 
 from ..errors import ValidationError
@@ -47,14 +46,8 @@ class _Task:
         return plan
 
 
-def _forecast(config):
-    return import_module("openqml.finance.models")._forecast_task(config)
-
-
 _STANDARD = frozenset(("regression", "classification"))
-_TASKS = {
-    "forecast": _Task(_forecast, 3, 2, ("prediction", "quantiles"), ("batch", "time", "features"))
-}
+_TASKS = {}
 _LOCK = RLock()
 
 

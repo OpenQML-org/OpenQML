@@ -1,7 +1,8 @@
-"""Offline package diagnostics and static circuit conversion."""
+"""Command-line diagnostics, hardware readiness, quickstart, benchmarking, and IR tools."""
 
 import argparse
 import json
+import platform
 import sys
 from dataclasses import asdict, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from . import (
     OpenQMLError,
+    __version__,
     circuit_stats,
     convert,
     decompose,
@@ -19,6 +21,7 @@ from . import (
     optimize,
     plan_conversion,
 )
+from .runtime.environment import hardware_summary
 
 
 def _write_output(path, value, force):
@@ -31,33 +34,171 @@ def _write_output(path, value, force):
             stream.write(value)
 
 
+def _read_input_text(path: Path, *, max_bytes: int, label: str = "Input file") -> str:
+    if not path.exists():
+        raise ValueError(f"{label} not found: {path}")
+    if path.is_dir():
+        raise ValueError(f"{label} is a directory, expected a file: {path}")
+    if max_bytes < 1 or path.stat().st_size > max_bytes:
+        raise ValueError(f"{label} exceeds size limit ({max_bytes} bytes).")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} is not valid UTF-8 text: {path}") from exc
+
+
+def _format_doctor_table(packages: dict, hw: dict) -> str:
+    ml_keys = ("numpy", "torch", "jax", "flax", "optax")
+    opt_keys = (
+        "qiskit",
+        "qiskit-aer",
+        "pennylane",
+        "cirq-core",
+        "openqasm3",
+        "sympy",
+        "cotengra",
+        "stim",
+        "openfermion",
+    )
+    lines = [
+        "OpenQML Doctor",
+        f"  Python:               {platform.python_version()} ({platform.system()} {platform.machine()})",
+        f"  CPU Cores:            {hw['cpu_count']}",
+        f"  C/SIMD Acceleration:  {'enabled' if hw['c_simd_kernel'] else 'numpy-fallback'}",
+        f"  GPU Detected:         {'yes' if hw['gpu_detected'] else 'no'}",
+        f"  Recommended Backend:  {hw['recommended_backend']} -> {hw['resolved_default_engine']}",
+        "",
+        "ML Frameworks:",
+    ]
+    for pkg in ml_keys:
+        status = packages.get(pkg, "missing")
+        marker = "ready" if status == "installed" else "missing"
+        lines.append(f"  {pkg:<16} {marker}")
+    lines.append("")
+    lines.append("Optional Integrations:")
+    for pkg in opt_keys:
+        status = packages.get(pkg, "missing")
+        lines.append(f"  {pkg:<16} {status}")
+    lines.append("")
+    lines.append(f"Registered Backends ({len(packages['registered_backends'])}):")
+    lines.append(f"  {', '.join(packages['registered_backends'])}")
+    return "\n".join(lines) + "\n"
+
+
+def _format_info_table(payload: dict) -> str:
+    hw = payload["hardware"]
+    ml_ready = [k for k, v in hw["ml_frameworks"].items() if v]
+    lines = [
+        f"OpenQML {payload['version']}",
+        f"  Python:               {payload['python']} ({payload['platform']})",
+        f"  CPU Cores:            {hw['cpu_count']}",
+        f"  C/SIMD Acceleration:  {'enabled' if hw['c_simd_kernel'] else 'numpy-fallback'}",
+        f"  GPU Detected:         {'yes' if hw['gpu_detected'] else 'no'}",
+        f"  ML Frameworks Ready:  {', '.join(ml_ready) if ml_ready else 'none'}",
+        f"  Recommended Backend:  {hw['recommended_backend']} ({hw['resolved_default_engine']})",
+        f"  Fallback Chain:       {' -> '.join(hw['fallback_chain'])}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _parse_csv_ints(raw: str, name: str) -> tuple[int, ...]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"{name} must contain at least one positive integer (e.g. 6,8).")
+    values: list[int] = []
+    for part in parts:
+        try:
+            n = int(part)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer {part!r} in {name}.") from exc
+        if n < 1:
+            raise ValueError(f"All values in {name} must be positive integers; got {n}.")
+        values.append(n)
+    return tuple(values)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="openqml")
+    parser = argparse.ArgumentParser(
+        prog="openqml",
+        description="OpenQML: hybrid ML, quantitative finance, and circuit runtime toolkit.",
+    )
+    parser.add_argument(
+        "-V", "--version", action="version", version=f"openqml {__version__}"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
-    doctor = commands.add_parser("doctor", help="Report integration availability and compatibility")
+
+    doctor = commands.add_parser(
+        "doctor",
+        help="Check hardware readiness, ML/optional dependencies, and auto-backend status",
+    )
     doctor.add_argument(
-        "--report", action="store_true", help="Include dependency and platform details"
+        "--report", action="store_true", help="Include full dependency and platform details"
+    )
+    doctor.add_argument(
+        "--json", dest="as_json", action="store_true", help="Emit JSON output (default unless --table is set)"
+    )
+    doctor.add_argument(
+        "--table", action="store_true", help="Display a human-readable hardware and dependency table"
     )
     doctor.add_argument(
         "--check-imports", action="store_true", help="Probe imports in isolated subprocesses"
     )
     doctor.add_argument(
-        "--sizes", action="store_true", help="Measure logical installed dependency files"
+        "--sizes", action="store_true", help="Measure installed dependency file footprint"
     )
-    doctor.add_argument("--output", type=Path)
-    doctor.add_argument("--force", action="store_true")
+    doctor.add_argument("--output", type=Path, help="Write report output to a file")
+    doctor.add_argument("--force", action="store_true", help="Overwrite an existing output file")
     doctor.add_argument(
         "--extra", action="append", default=[], help="Check a selected installation extra"
     )
+
+    info_cmd = commands.add_parser(
+        "info",
+        help="Show OpenQML version, hardware acceleration, and recommended backend",
+    )
+    info_cmd.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
+    quickstart_cmd = commands.add_parser(
+        "quickstart",
+        help="Run a fast end-to-end auto-backend check and show starter usage",
+    )
+    quickstart_cmd.add_argument(
+        "--json", dest="as_json", action="store_true", help="Emit JSON output"
+    )
+
+    bench_cmd = commands.add_parser(
+        "benchmark",
+        help="Benchmark execution engines, SIMD speedup, and numerical agreement",
+    )
+    bench_cmd.add_argument(
+        "--qubits", default="6,8", help="Comma-separated problem widths (default: 6,8)"
+    )
+    bench_cmd.add_argument("--depth", type=int, default=3, help="Layer depth (default: 3)")
+    bench_cmd.add_argument("--repeats", type=int, default=2, help="Timed repeats (default: 2)")
+    bench_cmd.add_argument("--warmup", type=int, default=1, help="Warmup runs (default: 1)")
+    bench_cmd.add_argument(
+        "--engines",
+        help="Optional comma-separated engine list (e.g. statevector_c,statevector_numpy)",
+    )
+    bench_cmd.add_argument(
+        "--no-noisy", action="store_true", help="Skip noisy trajectory benchmarks"
+    )
+    bench_cmd.add_argument(
+        "--json", dest="as_json", action="store_true", help="Emit JSON instead of a Markdown table"
+    )
+    bench_cmd.add_argument("-o", "--output", type=Path, help="Write benchmark output to a file")
+    bench_cmd.add_argument("--force", action="store_true", help="Overwrite an existing output file")
+
     python = commands.add_parser(
-        "inspect-python", help="Inspect source without executing or translating it"
+        "inspect-python", help="Statically inspect Python source without executing it"
     )
     python.add_argument("input", type=Path)
     python.add_argument("--max-source-bytes", type=int, default=8_000_000)
     python.add_argument("--max-tokens", type=int, default=200_000)
     python.add_argument("--max-nodes", type=int, default=100_000)
+
     resources = commands.add_parser(
-        "resources", help="Estimate storage separately from circuit size"
+        "resources", help="Estimate memory and compute footprint for a serialized model/circuit"
     )
     resources.add_argument("input", type=Path)
     resources.add_argument(
@@ -68,8 +209,9 @@ def main(argv=None):
     resources.add_argument("--batch-size", type=int, default=1)
     resources.add_argument("--max-operations", type=int, default=100_000)
     resources.add_argument("--max-depth", type=int, default=64)
+
     command = commands.add_parser(
-        "convert", help="Convert JSON IR and the supported OpenQASM subset"
+        "convert", help="Convert between OpenQML JSON and OpenQASM 2/3 formats"
     )
     command.add_argument("input", type=Path)
     command.add_argument(
@@ -90,15 +232,17 @@ def main(argv=None):
     command.add_argument("--max-depth", type=int, default=64)
     command.add_argument("--max-output-statements", type=int, default=100_000)
     command.add_argument("--max-output-bytes", type=int, default=2_000_000)
+
     inspection = commands.add_parser(
-        "inspect", help="Report circuit width, dependencies and gate counts"
+        "inspect", help="Report width, parameters, and operation counts"
     )
     inspection.add_argument("input", type=Path)
     inspection.add_argument(
         "--from", dest="source", choices=("json", "openqasm2", "openqasm3"), required=True
     )
+
     optimization = commands.add_parser(
-        "optimize", help="Exact logical feedback optimization and basis lowering"
+        "optimize", help="Optimize operations and lower to a target gate basis"
     )
     optimization.add_argument("input", type=Path)
     optimization.add_argument(
@@ -107,13 +251,14 @@ def main(argv=None):
     optimization.add_argument(
         "--to", dest="target", choices=("json", "openqasm2", "openqasm3"), default="json"
     )
-    optimization.add_argument("--basis", help="Comma-separated unitary gates, e.g. p,ry,cx")
+    optimization.add_argument("--basis", help="Comma-separated target gates, e.g. p,ry,cx")
     optimization.add_argument("-o", "--output", type=Path)
     optimization.add_argument("--force", action="store_true")
     optimization.add_argument("--diagnostics", action="store_true")
     optimization.add_argument("--max-operations", type=int, default=100_000)
     optimization.add_argument("--max-depth", type=int, default=64)
     optimization.add_argument("--max-passes", type=int, default=4)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "doctor":
@@ -142,19 +287,102 @@ def main(argv=None):
                 "openqasm3",
                 "sympy",
                 "packaging",
+                "psutil",
+                "cotengra",
+                "stim",
+                "openfermion",
             ):
                 try:
                     version(package)
                     packages[package] = "installed"
                 except PackageNotFoundError:
                     packages[package] = "missing"
-            packages["registered_backends"] = list_backends()
-            print(json.dumps(packages, indent=2))
-        elif args.command == "inspect-python":
-            if args.max_source_bytes < 1 or args.input.stat().st_size > args.max_source_bytes:
-                raise ValueError("Python source exceeds --max-source-bytes.")
+            hw = hardware_summary()
+            packages["recommended_backend"] = hw["recommended_backend"]
+            packages["hardware"] = {
+                "cpu_count": hw["cpu_count"],
+                "c_simd_kernel": hw["c_simd_kernel"],
+                "gpu_detected": hw["gpu_detected"],
+                "resolved_default_engine": hw["resolved_default_engine"],
+            }
+            packages["registered_backends"] = list(list_backends())
+            if args.table:
+                print(_format_doctor_table(packages, hw), end="")
+            else:
+                print(json.dumps(packages, indent=2))
+            return 0
+        if args.command == "info":
+            hw = hardware_summary()
+            payload = {
+                "version": __version__,
+                "python": platform.python_version(),
+                "platform": f"{platform.system()} {platform.machine()}",
+                "hardware": hw,
+                "registered_backends": list(list_backends()),
+            }
+            if args.as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(_format_info_table(payload), end="")
+            return 0
+        if args.command == "quickstart":
+            from . import Circuit, execute
+
+            hw = hardware_summary()
+            demo = Circuit(2).h(0).cx(0, 1)
+            result = execute(demo, backend="auto")
+            payload = {
+                "status": "ok",
+                "version": __version__,
+                "backend_used": result.backend,
+                "recommended_backend": hw["recommended_backend"],
+                "resolved_default_engine": hw["resolved_default_engine"],
+                "c_simd_kernel": hw["c_simd_kernel"],
+                "smoke_probabilities": [float(p) for p in result.probabilities],
+            }
+            if args.as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"OpenQML {__version__} is ready "
+                    f"(auto-backend -> {hw['resolved_default_engine']}, executed on '{result.backend}').\n"
+                    "\nStarter snippet:\n"
+                    "  import openqml as oq\n"
+                    "  model = oq.Circuit(2).ry(0.5, 0).cx(0, 1)\n"
+                    "  out = oq.execute(model, backend='auto')\n"
+                    "  print(out.probabilities)\n"
+                )
+            return 0
+        if args.command == "benchmark":
+            from .benchmarks import run_simulator_benchmark
+
+            qubits = _parse_csv_ints(args.qubits, "--qubits")
+            engines = None
+            if args.engines is not None:
+                parsed = tuple(e.strip() for e in args.engines.split(",") if e.strip())
+                if not parsed:
+                    raise ValueError("--engines must contain at least one engine name.")
+                engines = parsed
+            suite = run_simulator_benchmark(
+                qubit_counts=qubits,
+                depth=args.depth,
+                engines=engines,
+                n_warmup=args.warmup,
+                n_repeats=args.repeats,
+                include_noisy=not args.no_noisy,
+            )
+            text = (suite.to_json() if args.as_json else suite.to_markdown()) + "\n"
+            if args.output:
+                _write_output(args.output, text, args.force)
+            else:
+                print(text, end="")
+            return 0 if suite.summary()["error"] == 0 else 2
+        if args.command == "inspect-python":
+            source_text = _read_input_text(
+                args.input, max_bytes=args.max_source_bytes, label="Python source"
+            )
             report = inspect_python(
-                args.input.read_text(encoding="utf-8"),
+                source_text,
                 filename=str(args.input),
                 max_source_bytes=args.max_source_bytes,
                 max_tokens=args.max_tokens,
@@ -162,102 +390,109 @@ def main(argv=None):
             )
             print(report.to_json())
             return 0 if report.static_scan_complete else 2
-        else:
-            if args.input.stat().st_size > 8_000_000:
-                raise ValueError("Input file exceeds 8 MB.")
-            text = args.input.read_text(encoding="utf-8")
-            if args.command == "resources":
-                circuit = plan_conversion(
-                    text,
-                    source=args.source,
-                    target="ir",
-                    max_operations=args.max_operations,
-                    max_depth=args.max_depth,
-                ).circuit
-                report = estimate_resources(
-                    circuit,
-                    batch_size=args.batch_size,
-                    max_qubits=args.max_qubits,
-                    max_memory_mb=args.max_memory_mb,
-                    max_operations=args.max_operations,
-                    max_depth=args.max_depth,
-                )
-                print(report.to_json())
-                return 0
-            if args.command == "convert" and args.check:
-                if args.output or args.force:
-                    raise ValueError("--check cannot be combined with --output or --force.")
-                plan = plan_conversion(
-                    text,
-                    source=args.source,
-                    target=args.target,
-                    max_operations=args.max_operations,
-                    max_depth=args.max_depth,
-                    max_output_statements=args.max_output_statements,
-                    max_output_bytes=args.max_output_bytes,
-                )
-                print(plan.to_json())
-                if args.diagnostics:
-                    print(json.dumps([asdict(d) for d in plan.diagnostics]), file=sys.stderr)
-                return 0 if plan.compatible else 2
-            if args.command == "inspect":
-                circuit = convert(text, source=args.source, target="ir").circuit
-                print(json.dumps(asdict(circuit_stats(circuit)), indent=2))
-                return 0
-            if args.command == "optimize":
-                circuit = convert(
-                    text,
-                    source=args.source,
-                    target="ir",
-                    max_operations=args.max_operations,
-                    max_depth=args.max_depth,
-                ).circuit
-                profile = optimize(
-                    circuit,
-                    max_operations=args.max_operations,
-                    max_depth=args.max_depth,
-                    max_passes=args.max_passes,
-                )
-                circuit = profile.circuit
-                if args.basis is not None:
-                    circuit = decompose(
-                        circuit,
-                        basis=tuple(name.strip() for name in args.basis.split(",")),
-                        max_operations=args.max_operations,
-                        max_depth=args.max_depth,
-                    )
-                result = convert(
-                    circuit,
-                    source="ir",
-                    target=args.target,
-                    max_operations=args.max_operations,
-                    max_depth=args.max_depth,
-                )
-                result = replace(
-                    result,
-                    optimization=profile,
-                    diagnostics=profile.diagnostics + result.diagnostics,
-                )
-            else:
-                result = convert(
-                    text,
-                    source=args.source,
-                    target=args.target,
-                    max_operations=args.max_operations,
-                    max_depth=args.max_depth,
-                    max_output_statements=args.max_output_statements,
-                    max_output_bytes=args.max_output_bytes,
-                )
+        text = _read_input_text(args.input, max_bytes=8_000_000, label="Input file")
+        if args.command == "resources":
+            circuit = plan_conversion(
+                text,
+                source=args.source,
+                target="ir",
+                max_operations=args.max_operations,
+                max_depth=args.max_depth,
+            ).circuit
+            report = estimate_resources(
+                circuit,
+                batch_size=args.batch_size,
+                max_qubits=args.max_qubits,
+                max_memory_mb=args.max_memory_mb,
+                max_operations=args.max_operations,
+                max_depth=args.max_depth,
+            )
+            print(report.to_json())
+            return 0
+        if args.command == "convert" and args.check:
+            if args.output or args.force:
+                raise ValueError("--check cannot be combined with --output or --force.")
+            plan = plan_conversion(
+                text,
+                source=args.source,
+                target=args.target,
+                max_operations=args.max_operations,
+                max_depth=args.max_depth,
+                max_output_statements=args.max_output_statements,
+                max_output_bytes=args.max_output_bytes,
+            )
+            print(plan.to_json())
             if args.diagnostics:
-                print(
-                    json.dumps([asdict(diagnostic) for diagnostic in result.diagnostics]),
-                    file=sys.stderr,
+                print(json.dumps([asdict(d) for d in plan.diagnostics]), file=sys.stderr)
+            return 0 if plan.compatible else 2
+        if args.command == "inspect":
+            circuit = convert(text, source=args.source, target="ir").circuit
+            print(json.dumps(asdict(circuit_stats(circuit)), indent=2))
+            return 0
+        if args.command == "optimize":
+            circuit = convert(
+                text,
+                source=args.source,
+                target="ir",
+                max_operations=args.max_operations,
+                max_depth=args.max_depth,
+            ).circuit
+            profile = optimize(
+                circuit,
+                max_operations=args.max_operations,
+                max_depth=args.max_depth,
+                max_passes=args.max_passes,
+            )
+            circuit = profile.circuit
+            if args.basis is not None:
+                basis = tuple(name.strip() for name in args.basis.split(",") if name.strip())
+                if not basis:
+                    raise ValueError("--basis must specify at least one gate name (e.g. p,ry,cx).")
+                circuit = decompose(
+                    circuit,
+                    basis=basis,
+                    max_operations=args.max_operations,
+                    max_depth=args.max_depth,
                 )
-            if args.output:
-                _write_output(args.output, result.value, args.force)
-            else:
-                print(result.value, end="" if result.value.endswith("\n") else "\n")
+            result = convert(
+                circuit,
+                source="ir",
+                target=args.target,
+                max_operations=args.max_operations,
+                max_depth=args.max_depth,
+            )
+            result = replace(
+                result,
+                optimization=profile,
+                diagnostics=profile.diagnostics + result.diagnostics,
+            )
+        else:
+            result = convert(
+                text,
+                source=args.source,
+                target=args.target,
+                max_operations=args.max_operations,
+                max_depth=args.max_depth,
+                max_output_statements=args.max_output_statements,
+                max_output_bytes=args.max_output_bytes,
+            )
+        if args.diagnostics:
+            print(
+                json.dumps([asdict(diagnostic) for diagnostic in result.diagnostics]),
+                file=sys.stderr,
+            )
+        if args.output:
+            _write_output(args.output, result.value, args.force)
+        else:
+            print(result.value, end="" if result.value.endswith("\n") else "\n")
         return 0
+    except KeyboardInterrupt:
+        print("openqml: interrupted.", file=sys.stderr)
+        return 130
     except (OpenQMLError, OSError, ValueError) as exc:
         print(f"openqml: {exc}", file=sys.stderr)
         return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

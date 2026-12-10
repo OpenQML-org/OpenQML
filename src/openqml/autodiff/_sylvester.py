@@ -59,7 +59,7 @@ def sld_solve(rho, rhs, damping, ops):
     else:
         result = _spectral(rho, rhs, damping, ops)
     residual = (ops.matmul(rho, result) + ops.matmul(result, rho)) * 0.5 + damping * result - rhs
-    tolerance = 2e-10 if rho.dtype == ops.xp.complex128 else 3e-4
+    tolerance = 2e-10 if rho.dtype in (ops.xp.complex128, ops.xp.float64) else 3e-4
     error = ops.norm(residual.reshape(residual.shape[:-2] + (-1,)), axis=-1)
     reference = ops.norm(rhs.reshape(rhs.shape[:-2] + (-1,)), axis=-1)
     return ops.check(

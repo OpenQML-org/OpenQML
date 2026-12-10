@@ -1,0 +1,1719 @@
+"""High-level neural layers and tabular estimators for PyTorch, JAX, Flax, and NumPy.
+
+Provides familiar PyTorch / JAX / Flax / scikit-learn interfaces
+(`HybridLinear`, `HybridResidualBlock`, `HybridMLP`, `HybridFeatureMap`,
+`HybridClassifier`, `HybridRegressor`, `auto_layer`, along with backward-compatible
+`QuantumLinear`, `QuantumResidualBlock`, `QuantumFeatureMap`, `QuantumClassifier`,
+`QuantumRegressor`) backed by OpenQML's `UnifiedHybridLayer` and exact adjoint VJP.
+
+All deep-learning framework imports (`torch`, `jax`, `flax`) are strictly lazy.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Literal
+
+import numpy as np
+
+from ..errors import MissingDependencyError, ValidationError
+from .unified_hybrid import UnifiedHybridLayer
+
+CapacityLevel = Literal["small", "medium", "large", "expressive"]
+FrameworkName = Literal["numpy", "torch", "jax", "flax"]
+
+_CAPACITY_MAP: dict[str, tuple[int, int]] = {
+    "small": (4, 1),
+    "medium": (6, 2),
+    "large": (8, 3),
+    "expressive": (8, 3),
+}
+
+_MAX_HIDDEN_DIM = 16
+
+
+def _import_torch() -> Any:
+    try:
+        import torch
+
+        return torch
+    except ImportError as exc:
+        raise MissingDependencyError(
+            'PyTorch is required for .to_torch(). Install with: python -m pip install "openqml[torch]".'
+        ) from exc
+
+
+def _import_jax() -> tuple[Any, Any]:
+    try:
+        import jax
+        import jax.numpy as jnp
+
+        return jax, jnp
+    except ImportError as exc:
+        raise MissingDependencyError(
+            'JAX is required for .as_jax(). Install with: python -m pip install "openqml[jax]".'
+        ) from exc
+
+
+def _import_flax() -> tuple[Any, Any, Any]:
+    try:
+        import flax.linen as nn
+        import jax
+        import jax.numpy as jnp
+
+        return nn, jax, jnp
+    except ImportError as exc:
+        raise MissingDependencyError(
+            'Flax (and JAX) is required for .as_flax(). Install with: python -m pip install "openqml[flax]".'
+        ) from exc
+
+
+def _validate_capacity(capacity: str) -> tuple[int, int]:
+    if capacity not in _CAPACITY_MAP:
+        raise ValidationError(
+            f"capacity must be one of ('small', 'medium', 'large', 'expressive'); got {capacity!r}."
+        )
+    return _CAPACITY_MAP[capacity]
+
+
+def _validate_positive_int(value: int, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or int(value) < 1:
+        raise ValidationError(f"{name} must be a positive integer; got {value!r}.")
+    return int(value)
+
+
+def _validate_seed(seed: Any) -> int | None:
+    if seed is None:
+        return None
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+        raise ValidationError(f"seed must be a non-negative integer or None; got {seed!r}.")
+    sval = int(seed)
+    if sval < 0:
+        raise ValidationError(f"seed must be a non-negative integer or None; got {sval}.")
+    return sval
+
+
+def _resolve_latent_and_depth(
+    capacity: str,
+    *,
+    hidden_dim: int | None = None,
+    n_qubits: int | None = None,
+    n_layers: int | None = None,
+) -> tuple[int, int]:
+    """Resolve internal bottleneck width and depth from pure-ML or legacy kwargs."""
+    base_dim, base_depth = _validate_capacity(capacity)
+
+    if hidden_dim is not None and n_qubits is not None and hidden_dim != n_qubits:
+        raise ValidationError(
+            f"Conflicting width arguments: hidden_dim={hidden_dim} vs n_qubits={n_qubits}. "
+            "Pass only hidden_dim."
+        )
+
+    width_val = hidden_dim if hidden_dim is not None else n_qubits
+    width_name = "hidden_dim" if hidden_dim is not None else "n_qubits"
+    if width_val is not None:
+        width = _validate_positive_int(width_val, width_name)
+        if width > _MAX_HIDDEN_DIM:
+            raise ValidationError(
+                f"{width_name} must be an integer between 1 and {_MAX_HIDDEN_DIM}; got {width}."
+            )
+    else:
+        width = base_dim
+
+    if n_layers is not None:
+        depth = _validate_positive_int(n_layers, "n_layers")
+    else:
+        depth = base_depth
+
+    return width, depth
+
+
+def _safe_mean_std(
+    arr: np.ndarray, *, axis: int, floor: float = 1e-8
+) -> tuple[np.ndarray, np.ndarray]:
+    mean = np.mean(arr, axis=axis, keepdims=True)
+    diff = arr - mean
+    max_abs = np.max(np.abs(diff), axis=axis, keepdims=True)
+    if np.any(max_abs > 1e100):
+        scale = np.where(max_abs > 1e100, max_abs, 1.0)
+        scaled = diff / scale
+        std = np.sqrt(np.mean(scaled * scaled, axis=axis, keepdims=True)) * scale
+    else:
+        std = np.sqrt(np.mean(diff * diff, axis=axis, keepdims=True))
+    return mean, np.where(std < floor, 1.0, std)
+
+
+def _validate_array_2d(
+    arr: Any,
+    name: str,
+    *,
+    expected_cols: int | None = None,
+    allow_1d: bool = False,
+) -> tuple[np.ndarray, bool]:
+    raw = np.asarray(arr)
+    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+        raise ValidationError(f"{name} must be a real numeric array; got dtype {raw.dtype}.")
+    try:
+        x = np.ascontiguousarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a numeric array; got {type(arr).__name__}.") from exc
+    unbatched = False
+    if allow_1d and x.ndim == 1:
+        x = x[None, :]
+        unbatched = True
+    if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
+        expected = f"(batch, {expected_cols})" if expected_cols is not None else "(batch, in_features)"
+        raise ValidationError(
+            f"{name} expected 2D input tensor of shape {expected}; got {x.shape}."
+        )
+    if expected_cols is not None and x.shape[1] != expected_cols:
+        raise ValidationError(
+            f"{name} expected {expected_cols} features (shape (batch, {expected_cols})), "
+            f"but got {x.shape[1]} (shape {x.shape})."
+        )
+    if not np.all(np.isfinite(x)):
+        raise ValidationError(f"{name} contains NaN or Inf values.")
+    return x, unbatched
+
+
+def _validate_array_nd(
+    arr: Any,
+    name: str,
+    *,
+    expected_cols: int,
+) -> tuple[np.ndarray, tuple[int, ...], bool]:
+    """Validate 1D, 2D, or ND `(..., in_features)` numeric array."""
+    raw = np.asarray(arr)
+    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+        raise ValidationError(f"{name} must be a real numeric array; got dtype {raw.dtype}.")
+    try:
+        x = np.ascontiguousarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a numeric array; got {type(arr).__name__}.") from exc
+    if x.ndim < 1 or x.size == 0:
+        raise ValidationError(
+            f"{name} expected 2D input tensor of shape (batch, {expected_cols}); got {x.shape}."
+        )
+    if x.shape[-1] != expected_cols:
+        raise ValidationError(
+            f"{name} expected {expected_cols} features (shape (batch, {expected_cols})), "
+            f"but got {x.shape[-1]} (shape {x.shape})."
+        )
+    if not np.all(np.isfinite(x)):
+        raise ValidationError(f"{name} contains NaN or Inf values.")
+    if x.ndim == 1:
+        return x[None, :], (), True
+    orig_batch = x.shape[:-1]
+    return np.ascontiguousarray(x.reshape(-1, expected_cols)), orig_batch, False
+
+
+def _build_dropin_hybrid_layer(
+    n_qubits: int,
+    n_layers: int,
+    *,
+    seed: int | None = None,
+) -> UnifiedHybridLayer:
+    return UnifiedHybridLayer.from_dims(n_qubits, n_layers, seed=seed)
+
+
+def _resolve_torch_dtype(torch_mod: Any, dtype: Any) -> Any:
+    if dtype is None:
+        return torch_mod.float32
+    if isinstance(dtype, str):
+        name = dtype.replace("torch.", "")
+        if hasattr(torch_mod, name):
+            return getattr(torch_mod, name)
+        raise ValidationError(f"Unsupported torch dtype string: {dtype!r}.")
+    return dtype
+
+
+@dataclass(frozen=True)
+class DropInConfig:
+    """Configuration for high-level hybrid layers."""
+
+    in_features: int
+    out_features: int
+    capacity: CapacityLevel = "medium"
+    residual: bool = True
+    bias: bool = True
+    hidden_dim: int | None = None
+
+    def __post_init__(self) -> None:
+        _validate_positive_int(self.in_features, "in_features")
+        _validate_positive_int(self.out_features, "out_features")
+        _resolve_latent_and_depth(self.capacity, hidden_dim=self.hidden_dim)
+
+
+@dataclass(frozen=True)
+class LayerSummary:
+    """Summary metadata for a high-level hybrid layer."""
+
+    layer_type: str
+    in_features: int
+    out_features: int
+    capacity: CapacityLevel
+    latent_dim: int
+    total_parameters: int
+    residual: bool
+
+    def summary(self) -> str:
+        return (
+            f"{self.layer_type}(in_features={self.in_features}, out_features={self.out_features}, "
+            f"capacity={self.capacity!r}, latent_dim={self.latent_dim}, "
+            f"params={self.total_parameters}, residual={self.residual})"
+        )
+
+    def __str__(self) -> str:
+        return self.summary()
+
+
+def _reconstruct_torch_quantum_linear(
+    in_features: int,
+    out_features: int,
+    capacity: CapacityLevel,
+    residual: bool,
+    use_bias: bool,
+    has_skip: bool,
+    hidden_dim: int,
+    n_layers: int,
+    dtype_name: str,
+    state_dict_np: dict[str, np.ndarray],
+    training: bool,
+) -> Any:
+    """Top-level pickle reconstructor for `_TorchQuantumLinear`."""
+    torch = _import_torch()
+    dt = getattr(torch, dtype_name, torch.float32)
+    base = QuantumLinear(
+        in_features,
+        out_features,
+        hidden_dim=hidden_dim,
+        capacity=capacity,
+        residual=residual,
+        bias=use_bias,
+        n_layers=n_layers,
+    )
+    shortcut_w = None
+    if has_skip and in_features == out_features and "skip.weight" in state_dict_np:
+        shortcut_w = torch.tensor(state_dict_np["skip.weight"], dtype=dt)
+    mod = base.to_torch(dtype=dt, shortcut_weight=shortcut_w)
+    state_tensors = {k: torch.tensor(v, dtype=dt) for k, v in state_dict_np.items()}
+    mod.load_state_dict(state_tensors)
+    mod.train(training)
+    return mod
+
+
+def _reconstruct_torch_quantum_residual_block(
+    in_features: int,
+    out_features: int,
+    capacity: CapacityLevel,
+    residual_scale: float,
+    use_bias: bool,
+    hidden_dim: int,
+    n_layers: int,
+    dtype_name: str,
+    state_dict_np: dict[str, np.ndarray],
+    training: bool,
+) -> Any:
+    """Top-level pickle reconstructor for `_TorchQuantumResidualBlock`."""
+    torch = _import_torch()
+    dt = getattr(torch, dtype_name, torch.float32)
+    base = QuantumResidualBlock(
+        in_features,
+        out_features,
+        hidden_dim=hidden_dim,
+        capacity=capacity,
+        residual_scale=residual_scale,
+        bias=use_bias,
+        n_layers=n_layers,
+    )
+    mod = base.to_torch(dtype=dt)
+    state_tensors = {k: torch.tensor(v, dtype=dt) for k, v in state_dict_np.items()}
+    mod.load_state_dict(state_tensors)
+    mod.train(training)
+    return mod
+
+
+def _reconstruct_torch_hybrid_mlp(
+    in_features: int,
+    hidden_dim: int,
+    out_features: int,
+    num_layers: int,
+    capacity: CapacityLevel,
+    residual: bool,
+    use_bias: bool,
+    dropout: float,
+    dtype_name: str,
+    state_dict_np: dict[str, np.ndarray],
+    training: bool,
+) -> Any:
+    """Top-level pickle reconstructor for `_TorchHybridMLP`."""
+    torch = _import_torch()
+    dt = getattr(torch, dtype_name, torch.float32)
+    base = HybridMLP(
+        in_features,
+        hidden_dim,
+        out_features,
+        num_layers=num_layers,
+        capacity=capacity,
+        residual=residual,
+        bias=use_bias,
+        dropout=dropout,
+    )
+    mod = base.to_torch(dtype=dt)
+    state_tensors = {k: torch.tensor(v, dtype=dt) for k, v in state_dict_np.items()}
+    mod.load_state_dict(state_tensors)
+    mod.train(training)
+    return mod
+
+
+class QuantumLinear:
+    """Linear layer with standard ML arguments (`in_features`, `out_features`, `capacity`).
+
+    Aliased as `HybridLinear` for zero-quantum-jargon usage.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        hidden_dim: int | None = None,
+        capacity: CapacityLevel = "medium",
+        residual: bool = True,
+        bias: bool = True,
+        seed: int | None = None,
+        device: Any = None,
+        dtype: Any = None,
+        n_qubits: int | None = None,
+        n_layers: int | None = None,
+    ) -> None:
+        self.in_features = _validate_positive_int(in_features, "in_features")
+        self.out_features = _validate_positive_int(out_features, "out_features")
+        width, depth = _resolve_latent_and_depth(
+            capacity,
+            hidden_dim=hidden_dim,
+            n_qubits=n_qubits,
+            n_layers=n_layers,
+        )
+        validated_seed = _validate_seed(seed)
+        self.capacity: CapacityLevel = capacity
+        self.residual = bool(residual)
+        self.use_bias = bool(bias)
+        self.seed = validated_seed
+        self.device = device
+        self.dtype = dtype
+
+        self.latent_dim = width
+        self.hidden_dim = width
+        self.depth = depth
+        self.hybrid_layer = _build_dropin_hybrid_layer(width, depth, seed=validated_seed)
+
+        rng = np.random.default_rng(validated_seed)
+        self.in_proj = (
+            rng.normal(0.0, 1.0 / np.sqrt(self.in_features), size=(self.in_features, self.latent_dim))
+        ).astype(np.float64)
+        self.q_weights = self.hybrid_layer.init_weights.copy()
+        self.out_proj = (
+            rng.normal(0.0, 1.0 / np.sqrt(self.latent_dim), size=(self.latent_dim, self.out_features))
+        ).astype(np.float64)
+        self.bias = np.zeros(self.out_features, dtype=np.float64) if self.use_bias else None
+
+        if self.residual and self.in_features != self.out_features:
+            self.skip_proj: np.ndarray | None = rng.normal(
+                0.0, 1.0 / np.sqrt(self.in_features), size=(self.in_features, self.out_features)
+            ).astype(np.float64)
+        else:
+            self.skip_proj = None
+
+    def summary(self) -> LayerSummary:
+        total = self.in_proj.size + self.q_weights.size + self.out_proj.size
+        if self.bias is not None:
+            total += self.bias.size
+        if self.skip_proj is not None:
+            total += self.skip_proj.size
+        return LayerSummary(
+            layer_type="QuantumLinear",
+            in_features=self.in_features,
+            out_features=self.out_features,
+            capacity=self.capacity,
+            latent_dim=self.latent_dim,
+            total_parameters=int(total),
+            residual=self.residual,
+        )
+
+    def __repr__(self) -> str:
+        return self.summary().summary()
+
+    def forward(self, x: np.ndarray) -> np.ndarray:
+        x_2d, orig_batch, unbatched = _validate_array_nd(x, "x", expected_cols=self.in_features)
+        encoded = np.tanh(x_2d @ self.in_proj) * np.pi
+        q_out = self.hybrid_layer.forward(encoded, self.q_weights)
+        out = q_out @ self.out_proj
+        if self.bias is not None:
+            out = out + self.bias[None, :]
+        if self.residual:
+            skip = x_2d if self.skip_proj is None else (x_2d @ self.skip_proj)
+            out = out + skip
+        if unbatched:
+            return out[0]
+        return out.reshape(*orig_batch, self.out_features)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        return self.forward(x)
+
+    def to_torch(
+        self,
+        *,
+        dtype: Any = None,
+        device: Any = None,
+        shortcut_weight: Any = None,
+        shortcut_bias: Any = None,
+    ) -> Any:
+        """Return a trainable, picklable `torch.nn.Module` compatible with `nn.Sequential`."""
+        torch = _import_torch()
+        nn = torch.nn
+        hybrid = self.hybrid_layer
+        in_proj_np = self.in_proj
+        q_w_np = self.q_weights
+        out_proj_np = self.out_proj
+        bias_np = self.bias
+        skip_np = self.skip_proj
+        use_residual = self.residual
+        in_f = self.in_features
+        out_f = self.out_features
+        latent = self.latent_dim
+        depth = self.depth
+        cap = self.capacity
+        target_dtype = _resolve_torch_dtype(torch, self.dtype if dtype is None else dtype)
+        target_device = self.device if device is None else device
+
+        class _TorchQuantumLinear(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.in_features = in_f
+                self.out_features = out_f
+                self.hidden_dim = latent
+                self.capacity = cap
+                self.residual = use_residual
+                self._depth = depth
+                self.in_proj = nn.Linear(in_f, latent, bias=False, dtype=target_dtype)
+                self.q_layer = hybrid.to_torch_layer(init_weights=q_w_np, dtype=target_dtype)
+                self.out_proj = nn.Linear(
+                    latent, out_f, bias=bias_np is not None, dtype=target_dtype
+                )
+                with torch.no_grad():
+                    self.in_proj.weight.copy_(
+                        torch.tensor(in_proj_np.T, dtype=self.in_proj.weight.dtype)
+                    )
+                    self.out_proj.weight.copy_(
+                        torch.tensor(out_proj_np.T, dtype=self.out_proj.weight.dtype)
+                    )
+                    if bias_np is not None and self.out_proj.bias is not None:
+                        self.out_proj.bias.copy_(
+                            torch.tensor(bias_np, dtype=self.out_proj.bias.dtype)
+                        )
+                if use_residual and (in_f != out_f or shortcut_weight is not None):
+                    self.skip = nn.Linear(in_f, out_f, bias=False, dtype=target_dtype)
+                    with torch.no_grad():
+                        if shortcut_weight is not None:
+                            self.skip.weight.copy_(
+                                shortcut_weight.detach().to(dtype=self.skip.weight.dtype)
+                            )
+                        elif skip_np is not None:
+                            self.skip.weight.copy_(
+                                torch.tensor(skip_np.T, dtype=self.skip.weight.dtype)
+                            )
+                else:
+                    self.skip = None
+
+                if (
+                    shortcut_bias is not None
+                    and self.out_proj.bias is not None
+                ):
+                    with torch.no_grad():
+                        self.out_proj.bias.copy_(
+                            shortcut_bias.detach().to(dtype=self.out_proj.bias.dtype)
+                        )
+
+            def forward(self, x: Any) -> Any:
+                if not isinstance(x, torch.Tensor) or not x.is_floating_point():
+                    raise ValidationError(
+                        f"Expected floating-point torch.Tensor of shape (batch, {self.in_features})."
+                    )
+                if x.ndim < 1 or x.numel() == 0:
+                    raise ValidationError(
+                        f"Expected non-empty 2D input tensor of shape (batch, {self.in_features}); "
+                        f"got shape {tuple(x.shape)}."
+                    )
+                if x.shape[-1] != self.in_features:
+                    raise ValidationError(
+                        f"Expected {self.in_features} input features (shape (batch, {self.in_features})), "
+                        f"got {x.shape[-1]} (shape {tuple(x.shape)})."
+                    )
+                orig_shape = tuple(x.shape[:-1])
+                x_in = (
+                    x.unsqueeze(0)
+                    if x.ndim == 1
+                    else x.contiguous().reshape(-1, self.in_features)
+                )
+                target_dt = x_in.dtype
+                w_in = self.in_proj.weight.to(dtype=target_dt, device=x_in.device)
+                encoded = torch.tanh(torch.nn.functional.linear(x_in, w_in)) * math.pi
+                q_out = self.q_layer(encoded)
+                w_out = self.out_proj.weight.to(dtype=target_dt, device=x_in.device)
+                b_out = (
+                    self.out_proj.bias.to(dtype=target_dt, device=x_in.device)
+                    if self.out_proj.bias is not None
+                    else None
+                )
+                y = torch.nn.functional.linear(q_out.to(dtype=target_dt, device=x_in.device), w_out, b_out)
+                if self.residual:
+                    if self.skip is not None:
+                        w_skip = self.skip.weight.to(dtype=target_dt, device=x_in.device)
+                        y = y + torch.nn.functional.linear(x_in, w_skip).to(y.dtype)
+                    else:
+                        y = y + x_in.to(y.dtype)
+                if x.ndim == 1:
+                    return y.squeeze(0)
+                return y.reshape(*orig_shape, self.out_features)
+
+            def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+                sd_np = {
+                    k: v.detach().cpu().to(torch.float64).contiguous().numpy()
+                    for k, v in self.state_dict().items()
+                }
+                dt_name = str(self.in_proj.weight.dtype).replace("torch.", "")
+                return (
+                    _reconstruct_torch_quantum_linear,
+                    (
+                        self.in_features,
+                        self.out_features,
+                        self.capacity,
+                        self.residual,
+                        self.out_proj.bias is not None,
+                        self.skip is not None,
+                        self.hidden_dim,
+                        self._depth,
+                        dt_name,
+                        sd_np,
+                        bool(self.training),
+                    ),
+                )
+
+            def extra_repr(self) -> str:
+                return (
+                    f"in_features={self.in_features}, out_features={self.out_features}, "
+                    f"hidden_dim={self.hidden_dim}, capacity={self.capacity!r}, "
+                    f"residual={self.residual}"
+                )
+
+        mod = _TorchQuantumLinear()
+        if target_device is not None:
+            mod = mod.to(device=target_device)
+        return mod
+
+    def as_jax(self) -> tuple[dict[str, Any], Any]:
+        """Return `(init_params, apply_fn)` compatible with `jax.grad` and `optax`."""
+        _, jnp = _import_jax()
+        q_apply = self.hybrid_layer.as_jax_apply()
+        params = {
+            "in_proj": jnp.asarray(self.in_proj),
+            "q_weights": jnp.asarray(self.q_weights),
+            "out_proj": jnp.asarray(self.out_proj),
+        }
+        if self.bias is not None:
+            params["bias"] = jnp.asarray(self.bias)
+        if self.skip_proj is not None:
+            params["skip_proj"] = jnp.asarray(self.skip_proj)
+
+        use_residual = self.residual
+        has_bias = self.bias is not None
+        has_skip = self.skip_proj is not None
+
+        def apply_fn(p: dict[str, Any], x: Any) -> Any:
+            encoded = jnp.tanh(x @ p["in_proj"]) * jnp.pi
+            q_out = q_apply(p["q_weights"], encoded)
+            y = q_out @ p["out_proj"]
+            if has_bias:
+                y = y + p["bias"]
+            if use_residual:
+                skip = (x @ p["skip_proj"]) if has_skip else x
+                y = y + skip
+            return y
+
+        return params, apply_fn
+
+    def as_flax(self) -> Any:
+        """Return a `flax.linen.Module` wrapping this layer."""
+        nn, _, jnp = _import_flax()
+        q_apply = self.hybrid_layer.as_jax_apply()
+        in_f = self.in_features
+        out_f = self.out_features
+        latent = self.latent_dim
+        n_q_weights = self.hybrid_layer.num_weights
+        use_residual = self.residual
+        use_bias = self.use_bias
+
+        class _FlaxQuantumLinear(nn.Module):
+            @nn.compact
+            def __call__(self, x: Any) -> Any:
+                in_p = self.param(
+                    "in_proj",
+                    nn.initializers.lecun_normal(),
+                    (in_f, latent),
+                )
+                q_w = self.param(
+                    "q_weights",
+                    nn.initializers.uniform(scale=0.1),
+                    (n_q_weights,),
+                )
+                out_p = self.param(
+                    "out_proj",
+                    nn.initializers.lecun_normal(),
+                    (latent, out_f),
+                )
+                encoded = jnp.tanh(x @ in_p) * jnp.pi
+                q_out = q_apply(q_w, encoded)
+                y = q_out @ out_p
+                if use_bias:
+                    b = self.param("bias", nn.initializers.zeros, (out_f,))
+                    y = y + b
+                if use_residual:
+                    if in_f != out_f:
+                        sk = self.param("skip_proj", nn.initializers.lecun_normal(), (in_f, out_f))
+                        y = y + (x @ sk)
+                    else:
+                        y = y + x
+                return y
+
+        return _FlaxQuantumLinear()
+
+
+class QuantumResidualBlock:
+    """Pre-LayerNorm residual block: `skip(x) + residual_scale * HybridLinear(LayerNorm(x))`.
+
+    Supports both `QuantumResidualBlock(dim, ...)` and
+    `QuantumResidualBlock(in_features, out_features, ...)`.
+    Aliased as `HybridResidualBlock` for zero-quantum-jargon usage.
+    """
+
+    def __init__(
+        self,
+        dim: int | None = None,
+        out_features: int | None = None,
+        *,
+        in_features: int | None = None,
+        hidden_dim: int | None = None,
+        capacity: CapacityLevel = "medium",
+        residual_scale: float = 0.2,
+        bias: bool = True,
+        seed: int | None = None,
+        device: Any = None,
+        dtype: Any = None,
+        n_qubits: int | None = None,
+        n_layers: int | None = None,
+    ) -> None:
+        if dim is None and in_features is None:
+            raise ValidationError("Must specify dim (or in_features) as a positive integer.")
+        if dim is not None and in_features is not None and dim != in_features:
+            raise ValidationError(
+                f"Conflicting input dimensions: dim={dim} vs in_features={in_features}."
+            )
+        in_dim = _validate_positive_int(dim if dim is not None else in_features, "in_features")  # type: ignore[arg-type]
+        out_dim = in_dim if out_features is None else _validate_positive_int(out_features, "out_features")
+
+        width, depth = _resolve_latent_and_depth(
+            capacity,
+            hidden_dim=hidden_dim,
+            n_qubits=n_qubits,
+            n_layers=n_layers,
+        )
+        if (
+            isinstance(residual_scale, (bool, np.bool_))
+            or not isinstance(residual_scale, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(residual_scale))
+        ):
+            raise ValidationError(f"residual_scale must be finite; got {residual_scale!r}.")
+        validated_seed = _validate_seed(seed)
+
+        self.dim = in_dim
+        self.in_features = in_dim
+        self.out_features = out_dim
+        self.hidden_dim = width
+        self.depth = depth
+        self.capacity: CapacityLevel = capacity
+        self.residual_scale = float(residual_scale)
+        self.use_bias = bool(bias)
+        self.seed = validated_seed
+        self.device = device
+        self.dtype = dtype
+
+        self.q_linear = QuantumLinear(
+            self.in_features,
+            self.out_features,
+            hidden_dim=width,
+            capacity=capacity,
+            residual=False,
+            bias=self.use_bias,
+            seed=validated_seed,
+            device=device,
+            dtype=dtype,
+            n_layers=depth,
+        )
+        if self.in_features != self.out_features:
+            rng = np.random.default_rng(None if validated_seed is None else validated_seed + 1009)
+            self.skip_proj: np.ndarray | None = rng.normal(
+                0.0,
+                1.0 / np.sqrt(self.in_features),
+                size=(self.in_features, self.out_features),
+            ).astype(np.float64)
+        else:
+            self.skip_proj = None
+
+    def summary(self) -> LayerSummary:
+        inner = self.q_linear.summary()
+        total = inner.total_parameters + (self.skip_proj.size if self.skip_proj is not None else 0)
+        return LayerSummary(
+            layer_type="QuantumResidualBlock",
+            in_features=self.in_features,
+            out_features=self.out_features,
+            capacity=self.capacity,
+            latent_dim=inner.latent_dim,
+            total_parameters=int(total),
+            residual=True,
+        )
+
+    def __repr__(self) -> str:
+        return self.summary().summary()
+
+    def forward(self, x: np.ndarray) -> np.ndarray:
+        x_2d, orig_batch, unbatched = _validate_array_nd(x, "x", expected_cols=self.in_features)
+        mean = np.mean(x_2d, axis=1, keepdims=True)
+        diff = x_2d - mean
+        max_abs = np.max(np.abs(diff), axis=1, keepdims=True)
+        if np.any(max_abs > 1e100):
+            scale = np.where(max_abs > 1e100, max_abs, 1.0)
+            scaled = diff / scale
+            eps_s = np.where(max_abs > 1e100, (np.sqrt(1e-5) / scale) ** 2, 1e-5)
+            normed = scaled / np.sqrt(np.mean(scaled * scaled, axis=1, keepdims=True) + eps_s)
+        else:
+            var = np.mean(diff * diff, axis=1, keepdims=True)
+            normed = diff / np.sqrt(var + 1e-5)
+        skip = x_2d if self.skip_proj is None else (x_2d @ self.skip_proj)
+        out = skip + self.residual_scale * self.q_linear.forward(normed)
+        if unbatched:
+            return out[0]
+        return out.reshape(*orig_batch, self.out_features)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        return self.forward(x)
+
+    def to_torch(self, *, dtype: Any = None, device: Any = None) -> Any:
+        torch = _import_torch()
+        nn = torch.nn
+        target_dtype = _resolve_torch_dtype(torch, self.dtype if dtype is None else dtype)
+        target_device = self.device if device is None else device
+        inner_torch = self.q_linear.to_torch(dtype=target_dtype, device=target_device)
+        in_f = self.in_features
+        out_f = self.out_features
+        hidden_d = self.hidden_dim
+        depth = self.depth
+        cap = self.capacity
+        scale = self.residual_scale
+        use_bias = self.use_bias
+        skip_np = self.skip_proj
+
+        class _TorchQuantumResidualBlock(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dim = in_f
+                self.in_features = in_f
+                self.out_features = out_f
+                self.hidden_dim = hidden_d
+                self.capacity = cap
+                self.residual_scale = scale
+                self._depth = depth
+                self._use_bias = use_bias
+                self.norm = nn.LayerNorm(in_f, dtype=target_dtype)
+                self.q_linear = inner_torch
+                if in_f != out_f:
+                    self.skip = nn.Linear(in_f, out_f, bias=False, dtype=target_dtype)
+                    if skip_np is not None:
+                        with torch.no_grad():
+                            self.skip.weight.copy_(
+                                torch.tensor(skip_np.T, dtype=self.skip.weight.dtype)
+                            )
+                else:
+                    self.skip = None
+
+            def forward(self, x: Any) -> Any:
+                if not isinstance(x, torch.Tensor) or not x.is_floating_point():
+                    raise ValidationError(
+                        f"Expected floating-point torch.Tensor of shape (batch, {self.in_features})."
+                    )
+                if x.ndim < 1 or x.numel() == 0 or x.shape[-1] != self.in_features:
+                    raise ValidationError(
+                        f"Expected non-empty input tensor with trailing dim {self.in_features} "
+                        f"(e.g. shape (batch, {self.in_features})), got shape {tuple(x.shape)}."
+                    )
+                compute_dtype = (
+                    torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+                )
+                normed = nn.functional.layer_norm(
+                    x.contiguous().to(compute_dtype),
+                    (self.in_features,),
+                    self.norm.weight.to(dtype=compute_dtype, device=x.device),
+                    self.norm.bias.to(dtype=compute_dtype, device=x.device),
+                    1e-5,
+                ).to(x.dtype)
+                q_out = self.q_linear(normed)
+                if self.skip is not None:
+                    w_skip = self.skip.weight.to(dtype=x.dtype, device=x.device)
+                    base = nn.functional.linear(x.contiguous(), w_skip)
+                else:
+                    base = x
+                return base + self.residual_scale * q_out.to(x.dtype)
+
+            def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+                sd_np = {
+                    k: v.detach().cpu().to(torch.float64).contiguous().numpy()
+                    for k, v in self.state_dict().items()
+                }
+                dt_name = str(self.norm.weight.dtype).replace("torch.", "")
+                return (
+                    _reconstruct_torch_quantum_residual_block,
+                    (
+                        self.in_features,
+                        self.out_features,
+                        self.capacity,
+                        self.residual_scale,
+                        self._use_bias,
+                        self.hidden_dim,
+                        self._depth,
+                        dt_name,
+                        sd_np,
+                        bool(self.training),
+                    ),
+                )
+
+            def extra_repr(self) -> str:
+                return (
+                    f"in_features={self.in_features}, out_features={self.out_features}, "
+                    f"hidden_dim={self.hidden_dim}, residual_scale={self.residual_scale}"
+                )
+
+        mod = _TorchQuantumResidualBlock()
+        if target_device is not None:
+            mod = mod.to(device=target_device)
+        return mod
+
+    def as_jax(self) -> tuple[dict[str, Any], Any]:
+        _, jnp = _import_jax()
+        params, inner_apply = self.q_linear.as_jax()
+        if self.skip_proj is not None:
+            params = dict(params)
+            params["block_skip_proj"] = jnp.asarray(self.skip_proj)
+        scale = self.residual_scale
+        has_skip = self.skip_proj is not None
+
+        def apply_fn(p: dict[str, Any], x: Any) -> Any:
+            x_arr = jnp.asarray(x)
+            norm_dtype = jnp.result_type(x_arr.dtype, jnp.float32)
+            x_norm = x_arr.astype(norm_dtype)
+            mean = jnp.mean(x_norm, axis=-1, keepdims=True)
+            var = jnp.var(x_norm, axis=-1, keepdims=True)
+            normed = ((x_norm - mean) / jnp.sqrt(var + jnp.asarray(1e-5, dtype=norm_dtype))).astype(
+                x_arr.dtype
+            )
+            base = (x_arr @ p["block_skip_proj"]) if has_skip else x_arr
+            return base + scale * inner_apply(p, normed)
+
+        return params, apply_fn
+
+    def as_flax(self) -> Any:
+        nn, _, _ = _import_flax()
+        inner_cls = type(self.q_linear.as_flax())
+        scale = self.residual_scale
+        in_f = self.in_features
+        out_f = self.out_features
+
+        class _FlaxQuantumResidualBlock(nn.Module):
+            @nn.compact
+            def __call__(self, x: Any) -> Any:
+                normed = nn.LayerNorm(name="norm")(x)
+                base = (
+                    x @ self.param("skip_proj", nn.initializers.lecun_normal(), (in_f, out_f))
+                    if in_f != out_f
+                    else x
+                )
+                return base + scale * inner_cls(name="q_linear")(normed)
+
+        return _FlaxQuantumResidualBlock()
+
+
+class HybridMLP:
+    """Zero-quantum-jargon multi-layer neural network with hybrid hidden blocks.
+
+    Works out-of-the-box in NumPy (`forward` / `__call__`) or PyTorch (`.to_torch()`).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        hidden_dim: int,
+        out_features: int,
+        *,
+        num_layers: int = 2,
+        capacity: CapacityLevel = "small",
+        residual: bool = True,
+        bias: bool = True,
+        dropout: float = 0.0,
+        seed: int | None = None,
+        device: Any = None,
+        dtype: Any = None,
+    ) -> None:
+        self.in_features = _validate_positive_int(in_features, "in_features")
+        self.hidden_dim = _validate_positive_int(hidden_dim, "hidden_dim")
+        self.out_features = _validate_positive_int(out_features, "out_features")
+        self.num_layers = _validate_positive_int(num_layers, "num_layers")
+        _validate_capacity(capacity)
+        if (
+            isinstance(dropout, (bool, np.bool_))
+            or not isinstance(dropout, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(dropout))
+            or not (0.0 <= float(dropout) < 1.0)
+        ):
+            raise ValidationError(f"dropout must be in [0.0, 1.0); got {dropout!r}.")
+        validated_seed = _validate_seed(seed)
+        self.capacity: CapacityLevel = capacity
+        self.residual = bool(residual)
+        self.use_bias = bool(bias)
+        self.dropout = float(dropout)
+        self.seed = validated_seed
+        self.device = device
+        self.dtype = dtype
+
+        self.blocks: list[QuantumLinear | QuantumResidualBlock] = []
+        base_seed = 0 if validated_seed is None else validated_seed
+        if self.num_layers == 1:
+            self.blocks.append(
+                QuantumLinear(
+                    self.in_features,
+                    self.out_features,
+                    capacity=capacity,
+                    residual=residual,
+                    bias=bias,
+                    seed=None if seed is None else base_seed,
+                    device=device,
+                    dtype=dtype,
+                )
+            )
+        else:
+            self.blocks.append(
+                QuantumLinear(
+                    self.in_features,
+                    self.hidden_dim,
+                    capacity=capacity,
+                    residual=residual,
+                    bias=bias,
+                    seed=None if seed is None else base_seed,
+                    device=device,
+                    dtype=dtype,
+                )
+            )
+            for idx in range(self.num_layers - 2):
+                s = None if seed is None else base_seed + idx + 1
+                if residual:
+                    self.blocks.append(
+                        QuantumResidualBlock(
+                            self.hidden_dim,
+                            capacity=capacity,
+                            bias=bias,
+                            seed=s,
+                            device=device,
+                            dtype=dtype,
+                        )
+                    )
+                else:
+                    self.blocks.append(
+                        QuantumLinear(
+                            self.hidden_dim,
+                            self.hidden_dim,
+                            capacity=capacity,
+                            residual=False,
+                            bias=bias,
+                            seed=s,
+                            device=device,
+                            dtype=dtype,
+                        )
+                    )
+            self.blocks.append(
+                QuantumLinear(
+                    self.hidden_dim,
+                    self.out_features,
+                    capacity=capacity,
+                    residual=False,
+                    bias=bias,
+                    seed=None if seed is None else base_seed + self.num_layers,
+                    device=device,
+                    dtype=dtype,
+                )
+            )
+
+    def summary(self) -> LayerSummary:
+        total = sum(b.summary().total_parameters for b in self.blocks)
+        return LayerSummary(
+            layer_type="HybridMLP",
+            in_features=self.in_features,
+            out_features=self.out_features,
+            capacity=self.capacity,
+            latent_dim=self.hidden_dim,
+            total_parameters=int(total),
+            residual=self.residual,
+        )
+
+    def __repr__(self) -> str:
+        return self.summary().summary()
+
+    def forward(self, x: np.ndarray) -> np.ndarray:
+        h = x
+        for i, blk in enumerate(self.blocks):
+            h = blk.forward(h)
+            if i < len(self.blocks) - 1:
+                h = np.tanh(h)
+        return h
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        return self.forward(x)
+
+    def to_torch(self, *, dtype: Any = None, device: Any = None) -> Any:
+        torch = _import_torch()
+        nn = torch.nn
+        target_dtype = _resolve_torch_dtype(torch, self.dtype if dtype is None else dtype)
+        target_device = self.device if device is None else device
+        torch_blocks = [b.to_torch(dtype=target_dtype, device=target_device) for b in self.blocks]
+
+        in_f = self.in_features
+        hid = self.hidden_dim
+        out_f = self.out_features
+        n_layers = self.num_layers
+        cap = self.capacity
+        use_res = self.residual
+        use_bias = self.use_bias
+        drop_p = self.dropout
+
+        class _TorchHybridMLP(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.in_features = in_f
+                self.hidden_dim = hid
+                self.out_features = out_f
+                self.num_layers = n_layers
+                self.capacity = cap
+                self.residual = use_res
+                self._use_bias = use_bias
+                self.dropout_p = drop_p
+                self.layers = nn.ModuleList(torch_blocks)
+                self.act = nn.Tanh()
+                self.drop = nn.Dropout(p=drop_p) if drop_p > 0.0 else nn.Identity()
+
+            def forward(self, x: Any) -> Any:
+                h = x
+                for idx, layer in enumerate(self.layers):
+                    h = layer(h)
+                    if idx < len(self.layers) - 1:
+                        h = self.drop(self.act(h))
+                return h
+
+            def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+                sd_np = {
+                    k: v.detach().cpu().to(torch.float64).contiguous().numpy()
+                    for k, v in self.state_dict().items()
+                }
+                first_param = next(self.parameters())
+                dt_name = str(first_param.dtype).replace("torch.", "")
+                return (
+                    _reconstruct_torch_hybrid_mlp,
+                    (
+                        self.in_features,
+                        self.hidden_dim,
+                        self.out_features,
+                        self.num_layers,
+                        self.capacity,
+                        self.residual,
+                        self._use_bias,
+                        self.dropout_p,
+                        dt_name,
+                        sd_np,
+                        bool(self.training),
+                    ),
+                )
+
+            def extra_repr(self) -> str:
+                return (
+                    f"in_features={self.in_features}, hidden_dim={self.hidden_dim}, "
+                    f"out_features={self.out_features}, num_layers={self.num_layers}, "
+                    f"capacity={self.capacity!r}"
+                )
+
+        mod = _TorchHybridMLP()
+        if target_device is not None:
+            mod = mod.to(device=target_device)
+        return mod
+
+
+class QuantumFeatureMap:
+    """Scikit-learn style nonlinear feature transformer.
+
+    Aliased as `HybridFeatureMap`.
+    """
+
+    def __init__(
+        self,
+        in_features: int | None = None,
+        out_features: int | None = None,
+        *,
+        hidden_dim: int | None = None,
+        capacity: CapacityLevel = "medium",
+        seed: int | None = None,
+        n_qubits: int | None = None,
+        n_layers: int | None = None,
+    ) -> None:
+        self.in_features: int | None = (
+            None if in_features is None else _validate_positive_int(in_features, "in_features")
+        )
+        width, depth = _resolve_latent_and_depth(
+            capacity,
+            hidden_dim=hidden_dim,
+            n_qubits=n_qubits,
+            n_layers=n_layers,
+        )
+        self.out_features = (
+            width if out_features is None else _validate_positive_int(out_features, "out_features")
+        )
+        self.hidden_dim = width
+        self.depth = depth
+        self.capacity: CapacityLevel = capacity
+        self.seed = _validate_seed(seed)
+        self._layer: QuantumLinear | None = None
+        if self.in_features is not None:
+            self._init_layer(self.in_features)
+        self._mean: np.ndarray | None = None
+        self._std: np.ndarray | None = None
+
+    def _init_layer(self, in_features: int) -> None:
+        self.in_features = in_features
+        self._layer = QuantumLinear(
+            in_features,
+            self.out_features,
+            hidden_dim=self.hidden_dim,
+            capacity=self.capacity,
+            residual=False,
+            bias=False,
+            seed=self.seed,
+            n_layers=self.depth,
+        )
+
+    def fit(self, X: np.ndarray, y: np.ndarray | None = None) -> QuantumFeatureMap:
+        del y
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        if self._layer is None:
+            self._init_layer(x_arr.shape[1])
+        self._mean, self._std = _safe_mean_std(x_arr, axis=0, floor=1e-8)
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        if self._layer is None:
+            raise ValidationError(
+                "HybridFeatureMap must be fitted via .fit(X) before transform() when in_features=None."
+            )
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        if self._mean is not None and self._std is not None:
+            x_arr = (x_arr - self._mean) / self._std
+        return self._layer.forward(x_arr)
+
+    def fit_transform(self, X: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
+        return self.fit(X, y).transform(X)
+
+    def __repr__(self) -> str:
+        return (
+            f"HybridFeatureMap(in_features={self.in_features}, out_features={self.out_features}, "
+            f"capacity={self.capacity!r})"
+        )
+
+    def kernel_matrix(self, X1: np.ndarray, X2: np.ndarray | None = None) -> np.ndarray:
+        z1 = self.transform(X1)
+        z2 = z1 if X2 is None else self.transform(X2)
+        z1_n = z1 / np.maximum(np.linalg.norm(z1, axis=1, keepdims=True), 1e-12)
+        z2_n = z2 / np.maximum(np.linalg.norm(z2, axis=1, keepdims=True), 1e-12)
+        return z1_n @ z2_n.T
+
+
+class _BaseQuantumEstimator:
+    def __init__(
+        self,
+        in_features: int | None,
+        out_features: int | None,
+        *,
+        hidden_dim: int | None = None,
+        capacity: CapacityLevel = "medium",
+        epochs: int = 30,
+        lr: float = 0.05,
+        seed: int | None = None,
+        n_qubits: int | None = None,
+        n_layers: int | None = None,
+    ) -> None:
+        self.in_features: int | None = (
+            None if in_features is None else _validate_positive_int(in_features, "in_features")
+        )
+        self.out_features: int | None = (
+            None if out_features is None else _validate_positive_int(out_features, "out_features")
+        )
+        width, depth = _resolve_latent_and_depth(
+            capacity,
+            hidden_dim=hidden_dim,
+            n_qubits=n_qubits,
+            n_layers=n_layers,
+        )
+        if isinstance(epochs, (bool, np.bool_)) or not isinstance(epochs, (int, np.integer)) or int(epochs) < 1:
+            raise ValidationError(f"epochs must be a positive integer; got {epochs!r}.")
+        if (
+            isinstance(lr, (bool, np.bool_))
+            or not isinstance(lr, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(lr))
+            or float(lr) <= 0.0
+        ):
+            raise ValidationError(f"lr must be positive and finite; got {lr!r}.")
+        validated_seed = _validate_seed(seed)
+        self.capacity: CapacityLevel = capacity
+        self.epochs = int(epochs)
+        self.lr = float(lr)
+        self.seed = validated_seed
+
+        self.latent_dim = width
+        self.hidden_dim = width
+        self.depth = depth
+        self.hybrid_layer = _build_dropin_hybrid_layer(width, depth, seed=validated_seed)
+
+        self._in_proj: np.ndarray | None = None
+        self._q_weights: np.ndarray = self.hybrid_layer.init_weights.copy()
+        self._out_proj: np.ndarray | None = None
+        self._out_bias: np.ndarray | None = None
+        self._mean: np.ndarray | None = None
+        self._std: np.ndarray | None = None
+        self._is_fitted = False
+        self.loss_history_: list[float] = []
+
+        if self.in_features is not None and self.out_features is not None:
+            self._init_parameters(self.in_features, self.out_features)
+
+    def _init_parameters(self, in_features: int, out_features: int) -> None:
+        self.in_features = in_features
+        self.out_features = out_features
+        rng = np.random.default_rng(self.seed)
+        self._in_proj = (
+            rng.normal(0.0, 1.0 / np.sqrt(in_features), size=(in_features, self.latent_dim))
+        ).astype(np.float64)
+        self._q_weights = self.hybrid_layer.init_weights.copy()
+        self._out_proj = (
+            rng.normal(0.0, 0.25, size=(self.latent_dim, out_features))
+        ).astype(np.float64)
+        self._out_bias = np.zeros(out_features, dtype=np.float64)
+
+    def _standardize(self, x_arr: np.ndarray) -> np.ndarray:
+        if self._mean is None or self._std is None:
+            return x_arr
+        return (x_arr - self._mean) / self._std
+
+    def _forward_logits(self, x_std: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        assert self._in_proj is not None and self._out_proj is not None and self._out_bias is not None
+        pre_act = x_std @ self._in_proj
+        encoded = np.tanh(pre_act) * np.pi
+        q_out = self.hybrid_layer.forward(encoded, self._q_weights)
+        logits = q_out @ self._out_proj + self._out_bias[None, :]
+        return logits, q_out, encoded
+
+    def _train_loop(
+        self,
+        X: np.ndarray,
+        loss_and_grad_fn: Any,
+    ) -> None:
+        assert self._in_proj is not None and self._out_proj is not None and self._out_bias is not None
+        self._mean, self._std = _safe_mean_std(X, axis=0, floor=1e-8)
+        x_std = self._standardize(X)
+
+        params = [self._in_proj, self._q_weights, self._out_proj, self._out_bias]
+        m = [np.zeros_like(p) for p in params]
+        v = [np.zeros_like(p) for p in params]
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+
+        self.loss_history_ = []
+        for step in range(1, self.epochs + 1):
+            pre_act = x_std @ self._in_proj
+            tanh_pre = np.tanh(pre_act)
+            encoded = tanh_pre * np.pi
+            q_out = self.hybrid_layer.forward(encoded, self._q_weights)
+            logits = q_out @ self._out_proj + self._out_bias[None, :]
+
+            loss, d_logits = loss_and_grad_fn(logits)
+            self.loss_history_.append(float(loss))
+
+            d_out_proj = q_out.T @ d_logits
+            d_out_bias = np.sum(d_logits, axis=0)
+            d_q_out = d_logits @ self._out_proj.T
+
+            d_encoded, d_q_weights = self.hybrid_layer.vjp(
+                encoded, self._q_weights, d_q_out
+            )
+            assert d_encoded is not None and d_q_weights is not None
+            d_pre_act = d_encoded * np.pi * (1.0 - tanh_pre ** 2)
+            d_in_proj = x_std.T @ d_pre_act
+
+            grads = [d_in_proj, d_q_weights, d_out_proj, d_out_bias]
+            for idx, (p, g) in enumerate(zip(params, grads)):
+                m[idx] = beta1 * m[idx] + (1.0 - beta1) * g
+                v[idx] = beta2 * v[idx] + (1.0 - beta2) * (g * g)
+                m_hat = m[idx] / (1.0 - beta1 ** step)
+                v_hat = v[idx] / (1.0 - beta2 ** step)
+                p -= self.lr * m_hat / (np.sqrt(v_hat) + eps)
+
+        self._is_fitted = True
+
+
+class QuantumClassifier(_BaseQuantumEstimator):
+    """3-line scikit-learn style classifier powered by OpenQML exact adjoint VJP.
+
+    Aliased as `HybridClassifier`. Both `in_features` and `n_classes` can be
+    omitted to auto-infer from `fit(X, y)`.
+    """
+
+    def __init__(
+        self,
+        in_features: int | None = None,
+        n_classes: int | None = None,
+        *,
+        hidden_dim: int | None = None,
+        capacity: CapacityLevel = "medium",
+        epochs: int = 30,
+        lr: float = 0.05,
+        seed: int | None = None,
+        n_qubits: int | None = None,
+        n_layers: int | None = None,
+    ) -> None:
+        if n_classes is not None:
+            if (
+                isinstance(n_classes, (bool, np.bool_))
+                or not isinstance(n_classes, (int, np.integer))
+                or int(n_classes) < 2
+            ):
+                raise ValidationError(f"n_classes must be an integer >= 2; got {n_classes!r}.")
+            n_classes = int(n_classes)
+        elif in_features is not None:
+            n_classes = 2
+        self.n_classes: int | None = n_classes
+        super().__init__(
+            in_features,
+            n_classes,
+            hidden_dim=hidden_dim,
+            capacity=capacity,
+            epochs=epochs,
+            lr=lr,
+            seed=seed,
+            n_qubits=n_qubits,
+            n_layers=n_layers,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"HybridClassifier(in_features={self.in_features}, n_classes={self.n_classes}, "
+            f"capacity={self.capacity!r}, epochs={self.epochs})"
+        )
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumClassifier:
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        y_arr = np.asarray(y)
+        if y_arr.ndim != 1 or y_arr.shape[0] != x_arr.shape[0]:
+            raise ValidationError(
+                f"y must be 1D with length {x_arr.shape[0]}; got shape {y_arr.shape}."
+            )
+        if y_arr.dtype == np.bool_ or not np.issubdtype(y_arr.dtype, np.number):
+            raise ValidationError("Class labels must be non-negative integer values.")
+        if np.issubdtype(y_arr.dtype, np.floating):
+            if not np.all(np.isfinite(y_arr)) or not np.all(y_arr == np.floor(y_arr)):
+                raise ValidationError("Class labels must be finite integer values.")
+        y_int = y_arr.astype(np.int64)
+        if len(np.unique(y_int)) < 2:
+            raise ValidationError(
+                "Classifier requires at least 2 distinct classes in y to fit."
+            )
+        if self.n_classes is None:
+            if np.any(y_int < 0):
+                raise ValidationError("Class labels must be non-negative integers.")
+            self.n_classes = int(np.max(y_int)) + 1
+        if np.any((y_int < 0) | (y_int >= self.n_classes)):
+            raise ValidationError(f"Class labels must be integers in [0, {self.n_classes - 1}].")
+
+        if self._in_proj is None or self._out_proj is None:
+            self._init_parameters(x_arr.shape[1], self.n_classes)
+
+        n = x_arr.shape[0]
+        one_hot = np.zeros((n, self.n_classes), dtype=np.float64)
+        one_hot[np.arange(n), y_int] = 1.0
+
+        def _loss_and_grad(logits: np.ndarray) -> tuple[float, np.ndarray]:
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exp_l = np.exp(shifted)
+            probs = exp_l / np.sum(exp_l, axis=1, keepdims=True)
+            loss = -float(np.mean(np.sum(one_hot * np.log(np.clip(probs, 1e-12, 1.0)), axis=1)))
+            d_logits = (probs - one_hot) / float(n)
+            return loss, d_logits
+
+        self._train_loop(x_arr, _loss_and_grad)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if not self._is_fitted:
+            raise ValidationError("Classifier must be fitted via .fit(X, y) before predict().")
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        logits, _, _ = self._forward_logits(self._standardize(x_arr))
+        shifted = logits - np.max(logits, axis=1, keepdims=True)
+        exp_l = np.exp(shifted)
+        return exp_l / np.sum(exp_l, axis=1, keepdims=True)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return np.argmax(self.predict_proba(X), axis=1)
+
+    def score(self, X: np.ndarray, y: np.ndarray) -> float:
+        y_arr = np.asarray(y, dtype=np.int64).reshape(-1)
+        preds = self.predict(X)
+        if y_arr.shape != preds.shape:
+            raise ValidationError(f"y shape {y_arr.shape} does not match predictions {preds.shape}.")
+        return float(np.mean(preds == y_arr))
+
+
+class QuantumRegressor(_BaseQuantumEstimator):
+    """3-line scikit-learn style regressor powered by OpenQML exact adjoint VJP.
+
+    Aliased as `HybridRegressor`. `in_features` can be omitted to auto-infer on `fit(X, y)`.
+    """
+
+    def __init__(
+        self,
+        in_features: int | None = None,
+        out_features: int = 1,
+        *,
+        hidden_dim: int | None = None,
+        capacity: CapacityLevel = "medium",
+        epochs: int = 30,
+        lr: float = 0.05,
+        seed: int | None = None,
+        n_qubits: int | None = None,
+        n_layers: int | None = None,
+    ) -> None:
+        super().__init__(
+            in_features,
+            out_features,
+            hidden_dim=hidden_dim,
+            capacity=capacity,
+            epochs=epochs,
+            lr=lr,
+            seed=seed,
+            n_qubits=n_qubits,
+            n_layers=n_layers,
+        )
+        self._y_mean: Any = 0.0
+        self._y_std: Any = 1.0
+        self._squeeze_output = out_features == 1
+
+    def __repr__(self) -> str:
+        return (
+            f"HybridRegressor(in_features={self.in_features}, out_features={self.out_features}, "
+            f"capacity={self.capacity!r}, epochs={self.epochs})"
+        )
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumRegressor:
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        y_raw = np.asarray(y, dtype=np.float64)
+        assert self.out_features is not None
+        if y_raw.ndim == 1 and self.out_features == 1:
+            y_arr = y_raw[:, None]
+            self._squeeze_output = True
+        elif y_raw.ndim == 2 and y_raw.shape == (x_arr.shape[0], self.out_features):
+            y_arr = y_raw
+            self._squeeze_output = False
+        else:
+            raise ValidationError(
+                f"y must have shape ({x_arr.shape[0]}, {self.out_features}); got {y_raw.shape}."
+            )
+        if not np.all(np.isfinite(y_arr)):
+            raise ValidationError("y contains NaN or Inf values.")
+
+        if self._in_proj is None or self._out_proj is None:
+            self._init_parameters(x_arr.shape[1], self.out_features)
+
+        self._y_mean, self._y_std = _safe_mean_std(y_arr, axis=0, floor=1e-8)
+        y_norm = (y_arr - self._y_mean) / self._y_std
+        n = float(x_arr.shape[0] * self.out_features)
+
+        def _loss_and_grad(preds: np.ndarray) -> tuple[float, np.ndarray]:
+            diff = preds - y_norm
+            loss = float(np.mean(diff * diff))
+            d_preds = (2.0 / n) * diff
+            return loss, d_preds
+
+        self._train_loop(x_arr, _loss_and_grad)
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        if not self._is_fitted:
+            raise ValidationError("Regressor must be fitted via .fit(X, y) before predict().")
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        preds_norm, _, _ = self._forward_logits(self._standardize(x_arr))
+        preds = preds_norm * self._y_std + self._y_mean
+        return preds[:, 0] if self._squeeze_output else preds
+
+    def score(self, X: np.ndarray, y: np.ndarray) -> float:
+        preds = self.predict(X)
+        y_arr = np.asarray(y, dtype=np.float64)
+        if preds.ndim == 1 and y_arr.ndim == 2 and y_arr.shape[1] == 1:
+            y_arr = y_arr[:, 0]
+        if preds.shape != y_arr.shape:
+            raise ValidationError(f"y shape {y_arr.shape} does not match predictions {preds.shape}.")
+        ss_res = float(np.sum((y_arr - preds) ** 2))
+        ss_tot = float(np.sum((y_arr - np.mean(y_arr, axis=0)) ** 2))
+        return 1.0 - ss_res / max(ss_tot, 1e-12)
+
+
+# Zero-quantum-jargon aliases
+HybridLinear = QuantumLinear
+HybridResidualBlock = QuantumResidualBlock
+HybridFeatureMap = QuantumFeatureMap
+HybridClassifier = QuantumClassifier
+HybridRegressor = QuantumRegressor
+
+
+def auto_layer(
+    in_features: int,
+    out_features: int | None = None,
+    *,
+    hidden_dim: int | None = None,
+    capacity: CapacityLevel | None = None,
+    residual: bool = True,
+    bias: bool = True,
+    framework: FrameworkName = "numpy",
+    latency_budget_ms: float | None = None,
+    seed: int | None = None,
+    device: Any = None,
+    dtype: Any = None,
+) -> Any:
+    """Factory that builds a hybrid layer from standard ML arguments.
+
+    Parameters
+    ----------
+    in_features:
+        Input feature dimension.
+    out_features:
+        Output feature dimension (defaults to `in_features`).
+    hidden_dim:
+        Optional internal bottleneck width (overrides capacity default).
+    capacity:
+        One of `"small"`, `"medium"`, `"large"`, or `"expressive"`. If `None` and
+        `latency_budget_ms` is given, automatically selected from latency budget.
+    residual:
+        Whether to include a residual skip connection (recommended for deep nets).
+    bias:
+        Whether to include a learnable output bias.
+    framework:
+        Target backend: `"numpy"` (default), `"torch"`, `"jax"`, or `"flax"`.
+    latency_budget_ms:
+        Optional per-forward latency target in milliseconds to auto-select capacity.
+    seed, device, dtype:
+        Standard ML initialization and placement arguments.
+    """
+    in_f = _validate_positive_int(in_features, "in_features")
+    out_f = in_f if out_features is None else _validate_positive_int(out_features, "out_features")
+    seed = _validate_seed(seed)
+
+    if framework not in ("numpy", "torch", "jax", "flax"):
+        raise ValidationError(
+            f"framework must be one of ('numpy', 'torch', 'jax', 'flax'); got {framework!r}."
+        )
+
+    chosen_capacity: CapacityLevel
+    if capacity is not None:
+        _validate_capacity(capacity)
+        chosen_capacity = capacity
+    elif latency_budget_ms is not None:
+        if (
+            isinstance(latency_budget_ms, (bool, np.bool_))
+            or not isinstance(latency_budget_ms, (int, float, np.integer, np.floating))
+        ):
+            raise ValidationError(
+                f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."
+            )
+        budget = float(latency_budget_ms)
+        if not math.isfinite(budget) or budget <= 0.0:
+            raise ValidationError(
+                f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."
+            )
+        overhead = 0.004 * (in_f + out_f)
+        if 14.0 + overhead <= budget:
+            chosen_capacity = "large"
+        elif 4.5 + overhead <= budget:
+            chosen_capacity = "medium"
+        else:
+            chosen_capacity = "small"
+    else:
+        chosen_capacity = "medium"
+
+    if residual and in_f == out_f:
+        layer: Any = HybridResidualBlock(
+            in_f,
+            out_f,
+            hidden_dim=hidden_dim,
+            capacity=chosen_capacity,
+            bias=bias,
+            seed=seed,
+            device=device,
+            dtype=dtype,
+        )
+    else:
+        layer = HybridLinear(
+            in_f,
+            out_f,
+            hidden_dim=hidden_dim,
+            capacity=chosen_capacity,
+            residual=residual,
+            bias=bias,
+            seed=seed,
+            device=device,
+            dtype=dtype,
+        )
+
+    if framework == "torch":
+        return layer.to_torch(dtype=dtype, device=device)
+    if framework == "jax":
+        return layer.as_jax()
+    if framework == "flax":
+        return layer.as_flax()
+    return layer
+
+
+__all__ = [
+    "CapacityLevel",
+    "DropInConfig",
+    "LayerSummary",
+    "QuantumLinear",
+    "QuantumResidualBlock",
+    "QuantumFeatureMap",
+    "QuantumClassifier",
+    "QuantumRegressor",
+    "HybridLinear",
+    "HybridResidualBlock",
+    "HybridMLP",
+    "HybridFeatureMap",
+    "HybridClassifier",
+    "HybridRegressor",
+    "auto_layer",
+]

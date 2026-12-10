@@ -1,6 +1,10 @@
 """Capability admission and cost-aware dispatch before submitting work."""
 
 import hashlib
+import logging
+
+_LOGGER = logging.getLogger(__name__)
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -16,6 +20,7 @@ from ..errors import (
     MissingDependencyError,
     ResourceError,
     ValidationError,
+    _as_tuple,
 )
 from ._validation import validate_shots
 from .backends import BackendCapabilities, ExecutionOptions
@@ -66,8 +71,67 @@ _RUNTIME_CONTEXT = ContextVar("openqml_runtime_backend", default=None)
 _UNSET = object()
 
 
+_GPU_DEGRADATION_MARKERS = (
+    "out of memory",
+    "cuda",
+    "cudnn",
+    "cublas",
+    "custatevec",
+    "hip",
+    "gpu",
+    "triton",
+    "invalid device",
+    "device-side assert",
+    "allocator",
+)
+
+
+def _is_gpu_degradation_error(exc, *, _seen=None):
+    """Return True if exc, its cause chain, or a failed PendingBatch indicates GPU degradation."""
+    seen = set() if _seen is None else _seen
+    cur = exc
+    for _ in range(8):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, (MemoryError, ResourceError, BackendUnavailableError)):
+            return True
+        if type(cur).__name__ in {"OutOfMemoryError", "AcceleratorError"}:
+            return True
+        if isinstance(cur, (RuntimeError, OSError)):
+            msg = str(cur).lower()
+            if any(marker in msg for marker in _GPU_DEGRADATION_MARKERS):
+                return True
+        pending = getattr(cur, "pending", None)
+        failures = getattr(pending, "failures", None)
+        if isinstance(failures, dict) and failures:
+            if all(_is_gpu_degradation_error(sub_exc, _seen=seen) for sub_exc in failures.values()):
+                return True
+        cur = (
+            cur.__cause__
+            if cur.__cause__ is not None or cur.__suppress_context__
+            else cur.__context__
+        )
+    return False
+
+
+def _release_gpu_memory():
+    """Best-effort release of cached GPU memory before CPU degradation."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    try:
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None and callable(getattr(cuda, "is_available", None)) and cuda.is_available():
+            empty_cache = getattr(cuda, "empty_cache", None)
+            if callable(empty_cache):
+                empty_cache()
+    except Exception as exc:
+        _LOGGER.debug("Failed to release cached CUDA memory before CPU degradation: %s", exc)
+
+
 def _preflight(device, check):
-    """Classify remote availability/quote failures before any billable call."""
+    """Classify remote availability/quote or local GPU preflight failures before any billable call."""
     try:
         return check()
     except Exception as exc:
@@ -78,6 +142,12 @@ def _preflight(device, check):
         ):
             raise BackendUnavailableError(
                 f"Provider {device.name!r} preflight failed: {exc}"
+            ) from exc
+        if device.capabilities.device_type == "GPU" and isinstance(
+            exc, (MemoryError, OSError, RuntimeError, BackendError)
+        ):
+            raise BackendUnavailableError(
+                f"GPU {device.name!r} preflight failed: {exc}"
             ) from exc
         raise
 
@@ -90,7 +160,7 @@ def _dispatch_readouts(observables, circuits, task):
         observables, (str, Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString)
     ):
         observables = (observables,)
-    values = tuple(observables)
+    values = _as_tuple(observables, "observables")
     return (
         _observables(values, circuits, allow_sparse=True)
         if values and task == "expectations"
@@ -253,20 +323,68 @@ def register_qpu_backend(
     return wrapped
 
 
+class _GPUFallbackBackend:
+    """Wrap an auto-resolved GPU backend so runtime GPU OOM degrades cleanly to CPU."""
+
+    def __init__(self, backend, scheduler, task, circuits, observables, options, shots):
+        self.backend = backend
+        self._scheduler = scheduler
+        self._task = task
+        self._circuits = circuits
+        self._observables = observables
+        self._options = options
+        self._shots = shots
+
+    def __getattr__(self, name):
+        target = getattr(self.backend, name)
+        if name in {
+            "expectations_batch",
+            "sample_batch",
+            "run",
+            "run_density",
+            "run_batch",
+        } and callable(target):
+
+            def invoke_with_fallback(*args, **kwargs):
+                try:
+                    return target(*args, **kwargs)
+                except Exception as exc:
+                    call_options = kwargs.get("options", self._options)
+                    fallback = self._scheduler._gpu_cpu_fallback(
+                        self.backend,
+                        exc,
+                        self._task,
+                        self._circuits,
+                        self._observables,
+                        options=call_options,
+                        shots=self._shots,
+                    )
+                    if fallback is None:
+                        raise
+                    impl = getattr(fallback, name, None)
+                    if not callable(impl):
+                        raise
+                    return impl(*args, **kwargs)
+
+            return invoke_with_fallback
+        return target
+
+
 def resolve_backend(backend, task, circuits, observables=(), *, options, shots=None, workload=None):
     """Resolve only automatic routing; explicit backend instances remain pinned."""
-    return (
-        backend.plan(
-            circuits,
-            task=task,
-            observables=observables,
-            options=options,
-            shots=shots,
-            workload=workload,
-        )._backend
-        if isinstance(backend, PriorityBackend)
-        else backend
-    )
+    if not isinstance(backend, PriorityBackend):
+        return backend
+    selected = backend.plan(
+        circuits,
+        task=task,
+        observables=observables,
+        options=options,
+        shots=shots,
+        workload=workload,
+    )._backend
+    if selected.capabilities.device_type == "GPU":
+        return _GPUFallbackBackend(selected, backend, task, circuits, observables, options, shots)
+    return selected
 
 
 @dataclass(frozen=True)
@@ -321,12 +439,10 @@ class PriorityBackend:
         if shots is not None:
             validate_shots(shots)
         if allowed_devices is not None:
-            if isinstance(allowed_devices, str):
-                raise ValidationError("allowed_devices must be a collection of device types.")
-            allowed_devices = frozenset(allowed_devices)
+            allowed_devices = frozenset(_as_tuple(allowed_devices, "allowed_devices"))
             if not allowed_devices or allowed_devices - {"QPU", "GPU", "CPU"}:
                 raise ValidationError("allowed_devices must contain QPU, GPU or CPU.")
-        circuits = (circuits,) if isinstance(circuits, Circuit) else tuple(circuits)
+        circuits = (circuits,) if isinstance(circuits, Circuit) else _as_tuple(circuits, "circuits")
         if not circuits:
             raise ValidationError("Dispatch planning requires at least one circuit.")
         if any(not isinstance(c, Circuit) for c in circuits):
@@ -351,7 +467,7 @@ class PriorityBackend:
                 )
             )
             names = set(_REGISTRY) | {"gpu", "cpu"}
-        native_candidates = tuple(native_candidates)
+        native_candidates = _as_tuple(native_candidates, "native_candidates")
         for device in native_candidates:
             if (
                 not isinstance(getattr(device, "name", None), str)
@@ -450,32 +566,85 @@ class PriorityBackend:
             "No eligible device. " + "; ".join(f"{c.backend}: {c.reason}" for c in candidates)
         )
 
+    def _gpu_cpu_fallback(
+        self, device, exc, task, circuits, observables=(), *, options, shots=None
+    ):
+        if device.capabilities.device_type != "GPU" or not _is_gpu_degradation_error(exc):
+            return None
+        _release_gpu_memory()
+        try:
+            return self.plan(
+                circuits,
+                task=task,
+                observables=observables,
+                options=options,
+                shots=shots,
+                allowed_devices={"CPU"},
+            )._backend
+        except Exception:
+            return None
+
     def expectations_batch(self, circuits, observables, *, options):
         from ..sim.batch import expectations_batch
 
         device = resolve_backend(self, "expectations", circuits, observables, options=options)
-        return expectations_batch(circuits, observables, backend=device, **options.__dict__)
+        try:
+            return expectations_batch(circuits, observables, backend=device, **options.__dict__)
+        except Exception as exc:
+            fallback = self._gpu_cpu_fallback(
+                device, exc, "expectations", circuits, observables, options=options
+            )
+            if fallback is None:
+                raise
+            return expectations_batch(circuits, observables, backend=fallback, **options.__dict__)
 
     def sample_batch(self, circuits, shots, *, options):
         from ..sim.batch import execute_batch
 
         device = resolve_backend(self, "sampling", circuits, options=options, shots=shots)
-        return [
-            r.counts
-            for r in execute_batch(circuits, shots=shots, backend=device, **options.__dict__)
-        ]
+        try:
+            return [
+                r.counts
+                for r in execute_batch(circuits, shots=shots, backend=device, **options.__dict__)
+            ]
+        except Exception as exc:
+            fallback = self._gpu_cpu_fallback(
+                device, exc, "sampling", circuits, options=options, shots=shots
+            )
+            if fallback is None:
+                raise
+            return [
+                r.counts
+                for r in execute_batch(circuits, shots=shots, backend=fallback, **options.__dict__)
+            ]
 
     def run(self, circuit, *, options):
         from ._validation import invoke
 
         device = resolve_backend(self, "statevector", [circuit], options=options)
-        return invoke(device, "run", circuit, options=options)
+        try:
+            return invoke(device, "run", circuit, options=options)
+        except Exception as exc:
+            fallback = self._gpu_cpu_fallback(
+                device, exc, "statevector", [circuit], options=options
+            )
+            if fallback is None:
+                raise
+            return invoke(fallback, "run", circuit, options=options)
 
     def run_density(self, circuit, *, options):
         from ._validation import invoke
 
         device = resolve_backend(self, "density", [circuit], options=options)
-        return invoke(device, "run_density", circuit, options=options)
+        try:
+            return invoke(device, "run_density", circuit, options=options)
+        except Exception as exc:
+            fallback = self._gpu_cpu_fallback(
+                device, exc, "density", [circuit], options=options
+            )
+            if fallback is None:
+                raise
+            return invoke(fallback, "run_density", circuit, options=options)
 
 
 def _feedback_key(device, request, shots, *, rows=None):
@@ -619,7 +788,7 @@ class CostAwareBackend(PriorityBackend):
                 *(np.shape(v) for v in (bindings or {}).values()),
                 () if batch_shape is None else tuple(batch_shape),
             )
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise ValidationError("Native binding shapes cannot be broadcast together.") from exc
         count = max(1, math.prod(shape))
         if count * 8 * (1 + len(bindings or {})) > memory_budget(options.max_memory_mb) * 2**20:
@@ -648,7 +817,11 @@ class CostAwareBackend(PriorityBackend):
     ):
         from ..ir.core import Circuit
 
-        circuits = (circuits,) if isinstance(circuits, Circuit) else tuple(circuits)
+        circuits = (circuits,) if isinstance(circuits, Circuit) else _as_tuple(circuits, "circuits")
+        if not circuits:
+            raise ValidationError("Dispatch planning requires at least one circuit.")
+        if any(not isinstance(c, Circuit) for c in circuits):
+            raise ValidationError("Dispatch inputs must be Circuit objects.")
         observables = _dispatch_readouts(observables, circuits, task)
         if shots is not None:
             shots = validate_shots(shots)
@@ -863,7 +1036,12 @@ class _ObservedBackend:
         ):
             raise ResourceError("Asynchronous submission exceeds the quoted provider batch size.")
         if ledger is not None:
-            ledger.reserve(cost.upper_cost)
+            try:
+                ledger.reserve(cost.upper_cost)
+            except ResourceError as exc:
+                if retry:
+                    raise BackendUnavailableError(str(exc)) from exc
+                raise
         start = time.perf_counter()
         if (
             method in {"expectations_batch", "sample_batch", "run_batch"}
@@ -891,7 +1069,11 @@ class _ObservedBackend:
                 raise BackendUnavailableError(str(exc)) from exc
             return call()
         except BaseException as exc:
-            unsubmitted = isinstance(exc, (ValidationError, ResourceError, ConversionError))
+            unsubmitted = isinstance(exc, (ValidationError, ResourceError, ConversionError)) or (
+                self.backend.capabilities.device_type == "GPU"
+                and isinstance(exc, Exception)
+                and _is_gpu_degradation_error(exc)
+            )
             default = False if unsubmitted else None
             if ledger is not None and getattr(exc, "submitted", default) is False:
                 ledger._release_unsubmitted(charge)
@@ -940,7 +1122,10 @@ class _ObservedBackend:
             with nullcontext() if gpu is None else torch.cuda.device(gpu):
                 return implementation(chunks[index], *args[1:], options=locals_[index])
 
+        entered = set()
+
         def submit(index):
+            entered.add(index)
             return self._submit(partial(execute, index), profile, charges[index])
 
         def resume(index):
@@ -957,22 +1142,34 @@ class _ObservedBackend:
         indices = range(len(chunks))
         calls = [partial(copy_context().run, submit, i) for i in indices]
         pending = PendingBatch([partial(copy_context().run, resume, i) for i in indices], combine)
-        if profile.concurrency == 1:
-            for i, call in enumerate(calls):
-                pending.take(i, call)
-        else:
-            with ThreadPoolExecutor(max_workers=min(profile.concurrency, len(chunks))) as pool:
-                futures = [pool.submit(pending.take, i, call) for i, call in enumerate(calls)]
-                for future in futures:
-                    future.result()
+        try:
+            if profile.concurrency == 1:
+                for i, call in enumerate(calls):
+                    pending.take(i, call)
+            else:
+                with ThreadPoolExecutor(max_workers=min(profile.concurrency, len(chunks))) as pool:
+                    futures = [pool.submit(pending.take, i, call) for i, call in enumerate(calls)]
+                    for future in futures:
+                        future.result()
+        except BaseException:
+            if ledger is not None:
+                unentered = sum(charges[i] for i in indices if i not in entered)
+                if unentered > 0:
+                    ledger._release_unsubmitted(unentered)
+            raise
         return pending.assemble()
 
     def expectations_batch(self, circuits, observables, *, options):
-        circuits, observables = tuple(circuits), tuple(observables)
+        from ..sim.batch import _observables
+
+        circuits = _as_tuple(circuits, "circuits")
+        observables = _observables(
+            observables, circuits, allow_sparse=self.capabilities.sparse_observables
+        )
         return self._invoke("expectations_batch", circuits, circuits, observables, options=options)
 
     def sample_batch(self, circuits, shots, *, options):
-        shots, circuits = validate_shots(shots), tuple(circuits)
+        shots, circuits = validate_shots(shots), _as_tuple(circuits, "circuits")
         return self._invoke("sample_batch", circuits, circuits, shots, options=options)
 
     def run(self, circuit, *, options):

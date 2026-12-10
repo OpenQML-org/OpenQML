@@ -46,7 +46,12 @@ class PortableProgram:
             or payload["version"] != 1
         ):
             raise ValidationError("Invalid portable program schema or version.")
-        return cls(Circuit.from_dict(payload["circuit"], **limits), payload["target"])
+        target = payload["target"]
+        if not isinstance(target, str) or target not in _TARGETS:
+            raise ValidationError("A portable program needs a native target format.")
+        if not isinstance(payload["circuit"], dict):
+            raise ValidationError("Portable program circuit must be a JSON object.")
+        return cls(Circuit.from_dict(payload["circuit"], **limits), target)
 
     def execute(self, bindings=None, **options):
         from ..sim.dense import execute

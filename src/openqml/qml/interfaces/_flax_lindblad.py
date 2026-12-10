@@ -19,6 +19,7 @@ class LindbladLayer(nn.Module):
     @nn.compact
     def __call__(self, controls, durations=1, *, state=None, mask=None, tolerance=None):
         floor = real(self.rate_floor)
+        controls = jnp.asarray(controls)
         if not isinstance(self.plan, LindbladPlan) or floor < 0 or controls.ndim < 2:
             raise ValidationError(
                 "Lindblad layers require a plan, time/feature axes and nonnegative rate floor."

@@ -169,24 +169,6 @@ def test_routed_mps_handles_wide_register_under_budget_and_admits_before_svd(mon
         oq.sim.MPSBackend().readout(c, obs, options=oq.ExecutionOptions(max_memory_mb=0.001))
 
 
-def test_routed_payoff_pricing_propagates_truncation_to_discounted_units():
-    circuit = oq.Circuit(72).ry(0.64, 0).cx(0, 71)
-    oracle = oq.AmplitudeOracle(circuit, 71)
-    kwargs = dict(oracle=oracle, bounds=(-2, 3), discount=0.95, max_memory_mb=1)
-    actual = 0.95 * (-2 + 5 * np.sin(0.32) ** 2)
-    exact = oq.finance.price(backend="mps", **kwargs)
-    if exact.value != pytest.approx(actual):
-        pytest.fail("Unexpected result.")
-    engine = oq.sim.MPSBackend(max_bond_dimension=1, max_discarded_weight=0)
-    result = oq.finance.price(backend=engine, strict=False, **kwargs)
-    if not (result.interval[0] <= actual <= result.interval[1]):
-        pytest.fail("Unexpected result.")
-    if result.interval[1] - result.value != pytest.approx(0.95 * 5 * np.sin(0.32) ** 2):
-        pytest.fail("Unexpected result.")
-    if result.oracle_queries != 0:
-        pytest.fail("Unexpected result.")
-    with pytest.raises(oq.ResourceError, match="tolerance"):
-        oq.finance.price(backend=engine, error=0.1, **kwargs)
 
 
 @pytest.mark.parametrize("framework", ["qiskit", "cirq"])

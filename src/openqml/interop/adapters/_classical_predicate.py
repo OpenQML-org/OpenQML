@@ -97,6 +97,12 @@ class _BitVectors:
         self.bdd = bdd
 
     def add(self, left, right, *, subtract=False, with_carry=False):
+        if len(left) != len(right):
+            raise conversion_error(
+                "CLASSICAL_OPERAND_WIDTH",
+                "Bit-vector operands must have matching widths.",
+                self.bdd.location,
+            )
         self.bdd.charge(len(left))
         carry, result = int(subtract), []
         for a, b in zip(left, right, strict=True):
@@ -111,6 +117,12 @@ class _BitVectors:
         return (value, carry) if with_carry else value
 
     def select(self, condition, high, low):
+        if len(high) != len(low):
+            raise conversion_error(
+                "CLASSICAL_OPERAND_WIDTH",
+                "Bit-vector operands must have matching widths.",
+                self.bdd.location,
+            )
         self.bdd.charge(len(high))
         return tuple(
             self.bdd.apply("xor", a, self.bdd.apply("and", condition, self.bdd.apply("xor", a, b)))
@@ -139,6 +151,12 @@ class _BitVectors:
         return bdd.apply("or", less, equal) if op in {"<=", ">="} else less
 
     def divide(self, left, right):
+        if len(left) != len(right):
+            raise conversion_error(
+                "CLASSICAL_OPERAND_WIDTH",
+                "Bit-vector operands must have matching widths.",
+                self.bdd.location,
+            )
         bdd = self.bdd
         nonzero = bdd.truth(right)
         if nonzero != 1 and bdd.apply("and", bdd.reachable, bdd.apply("xor", nonzero, 1)):
@@ -167,6 +185,12 @@ class _BitVectors:
         return tuple(quotient)
 
     def multiply(self, left, right):
+        if len(left) != len(right):
+            raise conversion_error(
+                "CLASSICAL_OPERAND_WIDTH",
+                "Bit-vector operands must have matching widths.",
+                self.bdd.location,
+            )
         size = len(left)
         self.bdd.charge(size * size)
         result = (0,) * size
@@ -198,6 +222,8 @@ class _BitVectors:
         size = len(bits)
         if checked:
             self.check_range(size, amount, index=index)
+        if not size:
+            return ()
         self.bdd.charge(size * len(amount))
         for i, control in enumerate(amount):
             if control == 0:

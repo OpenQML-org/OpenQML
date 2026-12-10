@@ -169,8 +169,11 @@ class NativePennyLaneLayer(nn.Module):
         from .jax import NativePennyLaneLayer as FunctionalQNode
 
         _dtype(self.dtype)
+        scale = real(self.init_scale)
+        if scale < 0:
+            raise ValidationError("init_scale must be nonnegative.")
         weights = self.param(
-            "weights", nn.initializers.normal(self.init_scale), self.weight_shape, self.dtype
+            "weights", nn.initializers.normal(scale), self.weight_shape, self.dtype
         )
         layer = FunctionalQNode(self.qnode, {"weights": self.weight_shape})
         return layer({"weights": weights}, jnp.asarray(inputs, dtype=self.dtype))
@@ -188,6 +191,9 @@ class QuantumAdapter(nn.Module):
         from ...ir.templates import hardware_efficient
 
         _dtype(self.dtype)
+        inputs = jnp.asarray(inputs)
+        if inputs.ndim < 1:
+            raise ValidationError("QuantumAdapter requires inputs with at least one feature dimension.")
         spec = hardware_efficient(self.num_qubits, self.depth)
         features = jnp.tanh(
             nn.Dense(self.num_qubits, dtype=self.dtype, param_dtype=self.dtype, name="encoder")(
@@ -254,6 +260,81 @@ class HyperQuantumAdapter(nn.Module):
         )
         parameters = self.param("hybrid", lambda key: layer.init(key, dtype=self.dtype))
         return layer(parameters, jnp.asarray(inputs, dtype=self.dtype))
+
+
+
+
+class MPSQuantumLayer(nn.Module):
+    """Flax Linen layer backed by OpenQML's bounded-bond-dimension MPS engine."""
+
+    circuit: object
+    observables: tuple
+    input_parameters: tuple
+    weight_parameters: tuple
+    max_bond_dimension: int = 32
+    max_discarded_weight: float | None = None
+    init_strategy: str = "gaussian"
+    seed: int = 0
+    dtype: object = jnp.float32
+
+    @nn.compact
+    def __call__(self, inputs):
+        from ..init_strategies import gaussian_small_angle_init, identity_block_init
+        from ..mps_layer import jax_mps_layer
+
+        _dtype(self.dtype)
+        apply_fn = jax_mps_layer(
+            self.circuit,
+            self.observables,
+            input_parameters=self.input_parameters,
+            weight_parameters=self.weight_parameters,
+            max_bond_dimension=self.max_bond_dimension,
+            max_discarded_weight=self.max_discarded_weight,
+        )
+
+        def _init_weights(_key):
+            if self.init_strategy == "identity_block":
+                raw = identity_block_init(self.circuit, seed=self.seed)
+            else:
+                raw = gaussian_small_angle_init(self.circuit, seed=self.seed)
+            name_to_val = dict(zip(self.circuit.parameters, raw))
+            vec = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
+            return jnp.asarray(vec, dtype=self.dtype)
+
+        weights = self.param("weights", _init_weights)
+        return apply_fn(jnp.asarray(inputs, dtype=self.dtype), weights)
+
+
+class DataReuploadingLayer(nn.Module):
+    """Flax Linen Data Re-Uploading Quantum Layer with trainable frequency scaling."""
+
+    num_qubits: int
+    input_dim: int
+    num_layers: int = 3
+    observables: tuple | None = None
+    entangler: str = "rzz"
+    trainable_frequencies: bool = True
+    init_strategy: str = "gaussian"
+    seed: int = 0
+    dtype: object = jnp.float32
+
+    @nn.compact
+    def __call__(self, inputs):
+        from ..fourier import jax_reuploading_layer
+
+        _dtype(self.dtype)
+        init_w, apply_fn, _ = jax_reuploading_layer(
+            self.num_qubits,
+            self.input_dim,
+            num_layers=self.num_layers,
+            observables=self.observables,
+            entangler=self.entangler,
+            trainable_frequencies=self.trainable_frequencies,
+            init_strategy=self.init_strategy,
+            seed=self.seed,
+        )
+        weights = self.param("weights", lambda _key: jnp.asarray(init_w, dtype=self.dtype))
+        return apply_fn(jnp.asarray(inputs, dtype=self.dtype), weights)
 
 
 def __getattr__(name):

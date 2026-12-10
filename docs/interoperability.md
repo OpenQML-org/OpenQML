@@ -398,3 +398,12 @@ metadata identifies these subgraphs without rescanning every expression DAG.
 The prepared circuit retains source parameter names and global phase, while the
 original input circuit remains unchanged. Direct SDK exporters use the same
 constant-folding boundary as conversion plans and compatibility diagnostics.
+
+
+## Expressiveness Boundaries and Honest Scope
+
+OpenQML's cross-framework interoperability (`convert`, `diagnose`, `interop_capabilities`, and `DynamicControlFlowLowerer`) is a **verified circuit and structured dynamic-control converter**, not a lossless universal compiler for arbitrary dynamic quantum-classical programs.
+
+- Call `openqml.interop_capabilities(target)` to inspect explicit per-framework support (`is_lossless_universal_compiler=False` across all targets) for mid-circuit measurement, `if/else`, `while`/`break`/`continue`, and classical bit assignments.
+- `DynamicProgramIR` supports constant and boolean classical bit assignments (`0`, `1`, `~`, `^`, `&`, `|`) in OpenQASM 3 export and statevector simulation, and explicitly refuses lossy static deferred-measurement lowering when runtime classical bit mutations are present.
+- Arbitrary host-language classical arithmetic, external callbacks, and unsupported target dynamic constructs raise explicit `ConversionError` / `ValidationError` diagnostics rather than being silently dropped or approximated.

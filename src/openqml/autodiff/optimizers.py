@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import NumericalError, ValidationError
 
 
 def _validate_real_scalar(
@@ -157,8 +157,10 @@ class CosineWarmupSchedule:
         step_val = _validate_int_scalar(step, "step", min_value=0)
         if self.warmup_steps > 0 and step_val < self.warmup_steps:
             return self.base_lr * float(step_val + 1) / float(self.warmup_steps)
-        decay_steps = max(1, self.total_steps - self.warmup_steps)
-        progress = min(1.0, float(step_val - self.warmup_steps) / float(decay_steps))
+        if step_val >= self.total_steps:
+            return self.min_lr
+        decay_steps = self.total_steps - self.warmup_steps
+        progress = float(step_val - self.warmup_steps) / float(decay_steps)
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return self.min_lr + (self.base_lr - self.min_lr) * cosine
 
@@ -231,10 +233,41 @@ class MuonOptimizer:
                 rms_scaled = math.sqrt(float(np.mean(scaled * scaled)))
                 delta = scaled / (rms_scaled + self.eps / max_abs)
 
-        self.step_count += 1
         if self.weight_decay > 0.0:
-            p = p * (1.0 - self.lr * self.weight_decay)
-        return p - self.lr * delta
+            with np.errstate(over="ignore"):
+                p = p * (1.0 - self.lr * self.weight_decay)
+        with np.errstate(over="ignore"):
+            out = p - self.lr * delta
+        if not np.all(np.isfinite(out)):
+            raise NumericalError("MuonOptimizer update exceeded finite precision.")
+        self.step_count += 1
+        return out
+
+    def reset(self) -> None:
+        """Clear momentum buffers and reset step counter."""
+        self._buf.clear()
+        self.step_count = 0
+
+    def state_dict(self) -> dict[str, object]:
+        """Return a detached checkpoint of optimizer state."""
+        return {
+            "step_count": int(self.step_count),
+            "buf": {k: v.copy() for k, v in self._buf.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, object]) -> None:
+        """Restore optimizer state from a checkpoint produced by ``state_dict``."""
+        if not isinstance(state, dict) or "step_count" not in state or "buf" not in state:
+            raise ValidationError("MuonOptimizer state_dict must contain 'step_count' and 'buf'.")
+        step_count = _validate_int_scalar(state["step_count"], "step_count", min_value=0)
+        raw_buf = state["buf"]
+        if not isinstance(raw_buf, dict):
+            raise ValidationError("MuonOptimizer state_dict 'buf' must be a dict.")
+        restored: dict[int, np.ndarray] = {}
+        for k, v in raw_buf.items():
+            restored[k] = _as_finite_float_array(v, f"buf[{k!r}]")
+        self._buf = restored
+        self.step_count = step_count
 
 
 class SophiaOptimizer:
@@ -295,7 +328,7 @@ class SophiaOptimizer:
 
         m = self._m.get(key)
         h = self._h.get(key)
-        if m is None or m.shape != g.shape:
+        if m is None or h is None or m.shape != g.shape or h.shape != g.shape:
             m = np.zeros_like(g)
             h = np.ones_like(g)
 
@@ -307,17 +340,68 @@ class SophiaOptimizer:
             g_safe = np.clip(g, -1e150, 1e150)
             h = self.beta2 * h + (1.0 - self.beta2) * (g_safe * g_safe)
 
+        with np.errstate(over="ignore"):
+            rho_h = self.rho * h
+        rho_h = np.where(np.isfinite(rho_h), rho_h, np.finfo(np.float64).max)
+        denom = np.maximum(rho_h, self.eps)
+        with np.errstate(over="ignore"):
+            update = np.clip(m / denom, -1.0, 1.0)
+        if self.weight_decay > 0.0:
+            with np.errstate(over="ignore"):
+                p = p * (1.0 - self.lr * self.weight_decay)
+        with np.errstate(over="ignore"):
+            out = p - self.lr * update
+        if not np.all(np.isfinite(out)):
+            raise NumericalError("SophiaOptimizer update exceeded finite precision.")
+
         self._m[key] = m
         self._h[key] = h
         self.step_count += 1
+        return out
 
-        rho_h = self.rho * h
-        rho_h = np.where(np.isfinite(rho_h), rho_h, np.finfo(np.float64).max)
-        denom = np.maximum(rho_h, self.eps)
-        update = np.clip(m / denom, -1.0, 1.0)
-        if self.weight_decay > 0.0:
-            p = p * (1.0 - self.lr * self.weight_decay)
-        return p - self.lr * update
+    def reset(self) -> None:
+        """Clear momentum and Hessian diagonal buffers and reset step counter."""
+        self._m.clear()
+        self._h.clear()
+        self.step_count = 0
+
+    def state_dict(self) -> dict[str, object]:
+        """Return a detached checkpoint of optimizer state."""
+        return {
+            "step_count": int(self.step_count),
+            "m": {k: v.copy() for k, v in self._m.items()},
+            "h": {k: v.copy() for k, v in self._h.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, object]) -> None:
+        """Restore optimizer state from a checkpoint produced by ``state_dict``."""
+        if (
+            not isinstance(state, dict)
+            or "step_count" not in state
+            or "m" not in state
+            or "h" not in state
+        ):
+            raise ValidationError("SophiaOptimizer state_dict must contain 'step_count', 'm', and 'h'.")
+        step_count = _validate_int_scalar(state["step_count"], "step_count", min_value=0)
+        raw_m, raw_h = state["m"], state["h"]
+        if not isinstance(raw_m, dict) or not isinstance(raw_h, dict):
+            raise ValidationError("SophiaOptimizer state_dict 'm' and 'h' must be dicts.")
+        if set(raw_m.keys()) != set(raw_h.keys()):
+            raise ValidationError("SophiaOptimizer state_dict 'm' and 'h' must have matching keys.")
+        restored_m: dict[int, np.ndarray] = {}
+        restored_h: dict[int, np.ndarray] = {}
+        for k in raw_m:
+            m_arr = _as_finite_float_array(raw_m[k], f"m[{k!r}]")
+            h_arr = _as_finite_float_array(raw_h[k], f"h[{k!r}]")
+            if m_arr.shape != h_arr.shape:
+                raise ValidationError(f"SophiaOptimizer state_dict shape mismatch for key {k!r}.")
+            if np.any(h_arr < 0.0):
+                raise ValidationError(f"SophiaOptimizer state_dict 'h[{k!r}]' must be nonnegative.")
+            restored_m[k] = m_arr
+            restored_h[k] = h_arr
+        self._m = restored_m
+        self._h = restored_h
+        self.step_count = step_count
 
 
 __all__ = [

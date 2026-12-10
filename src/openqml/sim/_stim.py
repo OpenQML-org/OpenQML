@@ -90,7 +90,10 @@ class StimBackend:
         return native, writes
 
     def expectations_batch(self, circuits, observables, *, options):
+        from .batch import _observables
+
         sdk = dependency("stim", "stim")
+        observables = _observables(observables, circuits, allow_sparse=True)
         result = np.empty((len(circuits), len(observables)))
         for row, circuit in enumerate(circuits):
             width = circuit.num_qubits

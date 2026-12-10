@@ -113,6 +113,8 @@ class Model:
         self.lr, self.seed = real(lr), integer(seed, "seed")
         if self.lr <= 0:
             raise ValidationError("lr must be positive.")
+        if isinstance(device, bool):
+            raise ValidationError("device must be a device specification or None.")
         self.task, self.framework, self.device, self.backend = (
             task,
             framework,
@@ -224,10 +226,12 @@ class Model:
                     if str(self.device).split(":")[0] in {"gpu", "cuda"}
                     else str(self.device).split(":")[0]
                 )
-                index = int(str(self.device).split(":")[1]) if ":" in str(self.device) else 0
                 try:
+                    index = int(str(self.device).split(":")[1]) if ":" in str(self.device) else 0
+                    if index < 0:
+                        raise ValueError("negative device index")
                     chosen = jax.devices(platform)[index]
-                except (IndexError, RuntimeError) as exc:
+                except (IndexError, RuntimeError, ValueError) as exc:
                     raise ValidationError(
                         f"Requested JAX device is unavailable: {self.device}."
                     ) from exc
@@ -271,8 +275,8 @@ class Model:
         jax = _require("jax", self.framework)
         if type(value).__module__.split(".")[0] == "torch":
             raise ValidationError("Pass Python/NumPy or JAX data to a JAX/Flax model.")
-        value = jax.numpy.asarray(value, dtype=jax.numpy.int32 if labels else jax.numpy.float32)
-        like = next(iter(self.trainer.parameters.values()))
+        like = jax.tree_util.tree_leaves(self.trainer.parameters)[0]
+        value = jax.numpy.asarray(value, dtype=jax.numpy.int32 if labels else like.dtype)
         return jax.device_put(value, like.sharding)
 
     def _loss(self, prediction, target):
@@ -650,3 +654,9 @@ class Model:
         from ._checkpoint import load_model
 
         return load_model(cls, path, device=device, backend=backend, max_bytes=max_bytes)
+
+from .model_zoo import (
+    TopologicalFeatures,
+    create_model,
+    list_models,
+)

@@ -19,21 +19,30 @@ from ._jax_ad import (
 )
 from ._spec import broadcast_batch_shape
 
+_LOW_PRECISION = {jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)}
+
+
+def _jacobian_dtype(weights_dtype, inputs_dtype):
+    dtype = jnp.result_type(weights_dtype, inputs_dtype)
+    return jnp.dtype(jnp.float32) if dtype in _LOW_PRECISION else dtype
+
 
 def _impl(weights, inputs, *, layer):
     from ._spec import numeric_linearization
 
     shape = broadcast_batch_shape(weights, inputs) + (len(layer.observables),)
     columns = len(layer.input_parameters) + len(layer.weight_parameters)
+    jac_dtype = _jacobian_dtype(weights.dtype, inputs.dtype)
     specs = (
         jax.ShapeDtypeStruct(shape, inputs.dtype),
-        jax.ShapeDtypeStruct(shape + (columns,), inputs.dtype),
+        jax.ShapeDtypeStruct(shape + (columns,), jac_dtype),
     )
 
     def callback(w, x):
-        return tuple(
-            np.asarray(v, dtype=x.dtype)
-            for v in numeric_linearization(layer, _numeric(w), _numeric(x))
+        values, jacobian = numeric_linearization(layer, _numeric(w), _numeric(x))
+        return (
+            np.asarray(values, dtype=x.dtype),
+            np.asarray(jacobian, dtype=np.dtype(jac_dtype)),
         )
 
     return _external_callback(layer, callback, specs, weights, inputs)
@@ -48,11 +57,12 @@ _linearization.def_impl(_impl)
 def _abstract(w, x, *, layer):
     shape = broadcast_batch_shape(w, x) + (len(layer.observables),)
     columns = len(layer.input_parameters) + len(layer.weight_parameters)
+    jac_dtype = _jacobian_dtype(w.dtype, x.dtype)
     # Propagate the same upstream I/O effect as io_callback through this custom
     # derivative boundary. Pure callbacks could erase or merge charged/noisy jobs.
     return [
         jax.core.ShapedArray(shape, x.dtype),
-        jax.core.ShapedArray(shape + (columns,), x.dtype),
+        jax.core.ShapedArray(shape + (columns,), jac_dtype),
     ], _io_effects(layer)
 
 

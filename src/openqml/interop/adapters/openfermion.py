@@ -23,6 +23,8 @@ def from_openfermion(operator, *, num_qubits=None):
         num_qubits = max((wire + 1 for word in operator.terms for wire, _ in word), default=1)
     terms = []
     for word, weight in operator.terms.items():
+        if isinstance(weight, (bool, str, bytes)):
+            raise ValidationError("OpenFermion Pauli coefficients must be numeric.")
         try:
             weight = complex(weight)
         except (TypeError, ValueError, OverflowError) as exc:

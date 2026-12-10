@@ -6,6 +6,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
+try:
+    from . import _cpu_kernels
+except ImportError:
+    _cpu_kernels = None
+
 from ..compute.kernel import _broadcast_shape, compute_operation, get_compute_kernel, memory_budget
 from ..errors import ResourceError, ValidationError, _require_mapping
 from ..ir.core import CHANNEL_GATES, UNITARY_GATES, _require_circuit, integer
@@ -108,6 +113,31 @@ def _apply_channel(rho, op, bindings, n, ops):
         matrix = ops.array([[1, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]])
         return _apply_matrix(rho, matrix, (op.qubits[0], n + op.qubits[0]), 2 * n, ops)
     p = _probability(op.params[0].evaluate(bindings), ops)
+    if (
+        len(op.qubits) == 1
+        and op.name in {"depolarizing", "amplitude_damping", "phase_damping"}
+        and rho.ndim == 1
+        and getattr(p, "ndim", 0) == 0
+    ):
+        bit_shift = n - 1 - op.qubits[0]
+        if (
+            ops.backend == "numpy"
+            and _cpu_kernels is not None
+            and rho.dtype == np.dtype("complex128")
+        ):
+            fn_name = f"apply_{op.name}_density_1q"
+            c_fn = getattr(_cpu_kernels, fn_name, None)
+            if c_fn is not None:
+                dim = 1 << n
+                out = np.array(rho, dtype=np.complex128, copy=True, order="C")
+                c_fn(out.reshape(dim, dim), bit_shift, float(p), True)
+                return out
+        elif ops.backend == "torch" and not ops.xp.is_grad_enabled():
+            from ._device_ops import apply_device_density_channel
+
+            dev_out = apply_device_density_channel(rho, op.name, bit_shift, float(p), n)
+            if dev_out is not None:
+                return dev_out
     if op.name in {"amplitude_damping", "phase_damping"}:
         s = _damping_coherence(p, ops.xp)
         if op.name == "amplitude_damping":
@@ -655,6 +685,39 @@ def _finish_density(states, ops, shape, bindings, num_qubits):
 def _density_pauli_expectation(rho, paulis, num_qubits, ops):
     from .dense import _native_pauli_plan, _pauli_plan, _torch_pauli_plan
 
+    if (
+        ops.backend == "numpy"
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "density_pauli_expectation_batch")
+        and rho.ndim == 2
+        and rho.dtype == np.dtype("complex128")
+    ):
+        flip = 0
+        sign = 0
+        y_cnt = 0
+        for q, ch in enumerate(paulis):
+            bit = 1 << (num_qubits - 1 - q)
+            if ch == "X":
+                flip |= bit
+            elif ch == "Y":
+                flip |= bit
+                sign |= bit
+                y_cnt += 1
+            elif ch == "Z":
+                sign |= bit
+        flips = np.array([flip], dtype=np.uint64)
+        signs = np.array([sign], dtype=np.uint64)
+        yc = np.array([y_cnt], dtype=np.uint32)
+        out = np.empty(1, dtype=np.float64)
+        rho_c = rho if rho.flags.c_contiguous else np.ascontiguousarray(rho)
+        _cpu_kernels.density_pauli_expectation_batch(rho_c, flips, signs, yc, out, True)
+        return np.float64(out[0])
+    if ops.backend == "torch" and not ops.xp.is_grad_enabled() and rho.ndim == 2:
+        from ._device_ops import device_density_pauli_expectation
+
+        dev_val = device_density_pauli_expectation(rho, paulis, num_qubits)
+        if dev_val is not None:
+            return dev_val
     if ops.backend == "torch":
         from ..compute.kernel import _torch_compiling
 
@@ -738,10 +801,19 @@ def execute_density(
                 raise ResourceError("Classical count strings exceed the working-memory budget.")
             keys = list(states)
             weights = np.maximum(
-                0,
-                np.asarray([np.trace(states[k].reshape(dimension, dimension)).real for k in keys]),
+                0.0,
+                np.asarray(
+                    [np.trace(states[k].reshape(dimension, dimension)).real for k in keys],
+                    dtype=np.float64,
+                ),
             )
-            histogram = rng.multinomial(shots, weights / weights.sum())
+            w_total = float(weights.sum())
+            if not math.isfinite(w_total) or w_total <= 0.0:
+                raise ValidationError("Invalid quantum measurement probabilities.")
+            probs = weights / w_total
+            probs[int(np.argmax(probs))] += 1.0 - float(probs.sum())
+            probs = np.clip(probs, 0.0, 1.0)
+            histogram = rng.multinomial(shots, probs)
             counts = {
                 "".join(
                     "1" if bit in key else "0"
@@ -751,7 +823,13 @@ def execute_density(
                 if count
             }
         else:
-            histogram = rng.multinomial(shots, probabilities / probabilities.sum())
+            p_total = float(probabilities.sum())
+            if not math.isfinite(p_total) or p_total <= 0.0:
+                raise ValidationError("Invalid quantum measurement probabilities.")
+            probs = np.asarray(probabilities, dtype=np.float64) / p_total
+            probs[int(np.argmax(probs))] += 1.0 - float(probs.sum())
+            probs = np.clip(probs, 0.0, 1.0)
+            histogram = rng.multinomial(shots, probs)
             counts = {
                 format(int(i), f"0{circuit.num_qubits}b"): int(histogram[i])
                 for i in np.flatnonzero(histogram)

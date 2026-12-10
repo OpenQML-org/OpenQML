@@ -333,7 +333,7 @@ def from_qiskit(
                     )
                 )
             if len(blocks) == 1:
-                blocks.append(Circuit(width))
+                blocks.append(Circuit(width, num_clbits=native.num_clbits))
             try:
                 condition = _condition(
                     op.condition,
@@ -589,7 +589,7 @@ def from_qiskit(
 
 
 def _pauli_operator(observable, width):
-    from qiskit.quantum_info import SparsePauliOp
+    SparsePauliOp = dependency("qiskit.quantum_info", "qiskit").SparsePauliOp
 
     from ...ir.observables import PauliString, _pauli_sites, _pauli_terms
 

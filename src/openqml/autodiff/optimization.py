@@ -5,6 +5,7 @@ measurement is unknown regardless of its numerical probability. No quantum
 state, binding, tensor or approximate threshold is consulted.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from ..errors import Diagnostic, ResourceError, ValidationError, conversion_error
@@ -155,6 +156,8 @@ def optimize_verified(circuit, *, proof_options=None, **optimization_options):
     """
     from ..interop.semantics import prove_equivalence
 
+    if proof_options is not None and not isinstance(proof_options, Mapping):
+        raise ValidationError("proof_options must be a mapping or None.")
     optimized = optimize(circuit, **optimization_options)
     proof = prove_equivalence(circuit, optimized.circuit, **dict(proof_options or {}))
     proof.raise_for_errors()

@@ -426,10 +426,12 @@ def compile_program(
     ):
         integer(value_, name, 1)
     integer(max_depth, "max_depth")
-    if strategy not in {"auto", "native", "ir"}:
+    if not isinstance(strategy, str) or strategy not in {"auto", "native", "ir"}:
         raise conversion_error("PROGRAM_STRATEGY", "strategy must be auto, native or ir.")
     captured, import_options = None, {}
     if isinstance(value, QuantumProgram):
+        if source is not None and _format(source) != value.framework:
+            raise conversion_error("SOURCE_FORMAT", "Source differs from the captured framework.")
         captured = value
         import_options = dict(value.import_options)
         max_operations = min(

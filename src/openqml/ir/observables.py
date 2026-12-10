@@ -24,6 +24,43 @@ class PauliString:
             raise ValidationError("A Pauli string is a nonempty string over I, X, Y, Z.")
         object.__setattr__(self, "coefficient", real(self.coefficient))
 
+    def __neg__(self) -> "PauliString":
+        return PauliString(self.paulis, -self.coefficient)
+
+    def __mul__(self, other) -> "PauliString":
+        return PauliString(self.paulis, self.coefficient * real(other))
+
+    def __rmul__(self, other) -> "PauliString":
+        return self.__mul__(other)
+
+    def __add__(self, other) -> "Hamiltonian":
+        if isinstance(other, PauliString):
+            if len(self.paulis) != len(other.paulis):
+                raise ValidationError(
+                    f"Cannot add PauliString of width {len(self.paulis)} and {len(other.paulis)}."
+                )
+            return Hamiltonian((self, other))
+        if isinstance(other, Hamiltonian):
+            if len(self.paulis) != other.num_qubits:
+                raise ValidationError(
+                    f"Cannot add PauliString of width {len(self.paulis)} and Hamiltonian of width {other.num_qubits}."
+                )
+            return Hamiltonian((self,) + other.terms)
+        return NotImplemented
+
+    def __radd__(self, other) -> "Hamiltonian":
+        return self.__add__(other)
+
+    def __sub__(self, other) -> "Hamiltonian":
+        if isinstance(other, (PauliString, Hamiltonian)):
+            return self + (-other)
+        return NotImplemented
+
+    def __rsub__(self, other) -> "Hamiltonian":
+        if isinstance(other, (PauliString, Hamiltonian)):
+            return other + (-self)
+        return NotImplemented
+
 
 @dataclass(frozen=True)
 class Hamiltonian:
@@ -37,6 +74,48 @@ class Hamiltonian:
             or len({len(p.paulis) for p in self.terms}) != 1
         ):
             raise ValidationError("A Hamiltonian needs Pauli terms of the same width.")
+
+    @property
+    def num_qubits(self) -> int:
+        return len(self.terms[0].paulis)
+
+    def __neg__(self) -> "Hamiltonian":
+        return Hamiltonian(tuple(-t for t in self.terms))
+
+    def __mul__(self, other) -> "Hamiltonian":
+        scale = real(other)
+        return Hamiltonian(tuple(t * scale for t in self.terms))
+
+    def __rmul__(self, other) -> "Hamiltonian":
+        return self.__mul__(other)
+
+    def __add__(self, other) -> "Hamiltonian":
+        if isinstance(other, PauliString):
+            if self.num_qubits != len(other.paulis):
+                raise ValidationError(
+                    f"Cannot add Hamiltonian of width {self.num_qubits} and PauliString of width {len(other.paulis)}."
+                )
+            return Hamiltonian(self.terms + (other,))
+        if isinstance(other, Hamiltonian):
+            if self.num_qubits != other.num_qubits:
+                raise ValidationError(
+                    f"Cannot add Hamiltonians of width {self.num_qubits} and {other.num_qubits}."
+                )
+            return Hamiltonian(self.terms + other.terms)
+        return NotImplemented
+
+    def __radd__(self, other) -> "Hamiltonian":
+        return self.__add__(other)
+
+    def __sub__(self, other) -> "Hamiltonian":
+        if isinstance(other, (PauliString, Hamiltonian)):
+            return self + (-other)
+        return NotImplemented
+
+    def __rsub__(self, other) -> "Hamiltonian":
+        if isinstance(other, (PauliString, Hamiltonian)):
+            return (-self) + other
+        return NotImplemented
 
 
 def _basis_projector(width, wire, bit):
@@ -116,22 +195,34 @@ def _dense_word(term):
 
 
 def z_observables(num_qubits: int) -> tuple[PauliString, ...]:
-    return tuple(PauliString("I" * q + "Z" + "I" * (num_qubits - q - 1)) for q in range(num_qubits))
+    from .core import integer
+
+    n = integer(num_qubits, "num_qubits", 1)
+    return tuple(PauliString("I" * q + "Z" + "I" * (n - q - 1)) for q in range(n))
 
 
 def _linear_observable(observables, features, offset=0.0):
     """Combine weighted output terms before allocating simulation or error to them."""
     import math
 
+    if not observables:
+        raise ValidationError("At least one observable is required.")
+    offset_val = real(offset)
     first = _pauli_terms(observables[0])[0]
     width = first.num_qubits if isinstance(first, SparsePauliString) else len(first.paulis)
     identity = "I" * width
-    summands = {identity: [offset]}
+    summands = {identity: [offset_val]}
     for index, coefficient in features:
-        if coefficient:
-            ob = observables[index]
-            for term in _pauli_terms(ob):
-                summands.setdefault(_dense_word(term), []).append(coefficient * term.coefficient)
+        coeff_val = real(coefficient)
+        ob = observables[index]
+        for term in _pauli_terms(ob):
+            term_width = term.num_qubits if isinstance(term, SparsePauliString) else len(term.paulis)
+            if term_width != width:
+                raise ValidationError(
+                    f"Cannot combine observables of width {width} and {term_width}."
+                )
+            if coeff_val:
+                summands.setdefault(_dense_word(term), []).append(coeff_val * term.coefficient)
     try:
         terms = tuple(
             PauliString(word, s) for word, values in summands.items() if (s := math.fsum(values))

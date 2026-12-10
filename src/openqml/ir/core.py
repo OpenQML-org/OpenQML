@@ -169,7 +169,10 @@ class Operation:
         ):
             raise ValidationError("classical_set requires a constant bit value zero or one.")
         if self.name == "unitary":
-            value = np.asarray(self.matrix, dtype=complex)
+            try:
+                value = np.asarray(self.matrix, dtype=complex)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("Unitary matrix dimensions or entries are invalid.") from exc
             dimension = 2 ** len(qubits)
             if value.shape != (dimension, dimension) or not np.all(np.isfinite(value)):
                 raise ValidationError("Unitary matrix dimensions or entries are invalid.")
@@ -188,7 +191,12 @@ class Operation:
         elif self.matrix is not None:
             raise ValidationError("Only unitary operations contain a matrix payload.")
         if self.name == "kraus":
-            value = np.asarray(self.kraus, dtype=complex)
+            try:
+                value = np.asarray(self.kraus, dtype=complex)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(
+                    "Kraus operators need finite, matching square matrices."
+                ) from exc
             dimension = 2 ** len(qubits)
             if (
                 value.ndim != 3
@@ -616,20 +624,26 @@ class Circuit(_CircuitGates):
         if not isinstance(other, Circuit):
             raise ValidationError("compose expects a Circuit.")
         other._check_control_depth()
-        quantum = None if qubits is None else tuple(qubits)
-        classical = None if clbits is None else tuple(clbits)
-        for label, mapping, width in (
-            ("qubits", quantum, other.num_qubits),
-            ("clbits", classical, other.num_clbits),
-        ):
-            if mapping is None:
-                continue
-            if len(mapping) != width:
+        def _normalize_map(raw, label, width):
+            if raw is None:
+                return None
+            if isinstance(raw, (str, bytes)):
+                raise ValidationError(f"{label} map must be an iterable of integer indices.")
+            try:
+                items = tuple(raw)
+            except TypeError as exc:
+                raise ValidationError(
+                    f"{label} map must be an iterable of integer indices."
+                ) from exc
+            if len(items) != width:
                 raise ValidationError(f"{label} map must cover every source bit.")
-            for bit in mapping:
-                integer(bit, f"{label} index")
+            mapping = tuple(integer(bit, f"{label} index") for bit in items)
             if len(set(mapping)) != len(mapping):
                 raise ValidationError(f"{label} map must be injective.")
+            return mapping
+
+        quantum = _normalize_map(qubits, "qubits", other.num_qubits)
+        classical = _normalize_map(clbits, "clbits", other.num_clbits)
         if (other.num_qubits - 1 if quantum is None else max(quantum)) >= self.num_qubits:
             raise ValidationError("Quantum map exceeds the destination width.")
         width = max(
@@ -723,7 +737,7 @@ class Circuit(_CircuitGates):
         unknown = names - set(self.parameters)
         if unknown:
             raise ValidationError(f"Unknown substitution parameters: {sorted(unknown)}.")
-        mapping = {name: expression(value) for name, value in mapping.items()}
+        mapping = {parameter_name(name): expression(value) for name, value in mapping.items()}
 
         memo = {}
         return self._map_parameters(

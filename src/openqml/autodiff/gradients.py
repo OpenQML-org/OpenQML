@@ -13,7 +13,7 @@ import numpy as np
 from ..compute.kernel import get_compute_kernel
 from ..errors import ValidationError
 from ..ir.core import Circuit, _require_circuit, integer
-from ..ir.parameters import Expression, expression, real
+from ..ir.parameters import Expression, Parameter, expression, real
 from ..runtime.backends import ExecutionOptions, get_backend
 from ..sim.batch import expectations_batch
 from ._common import _binding_columns, _names, _observables, _real_array
@@ -28,10 +28,24 @@ _CONTROL_SHIFTS = (
     (-3 * np.pi / 2, -_CONTROL_B),
 )
 _PROBABILITY_SHIFTS = ((1.0, 1.0), (0.0, -1.0))
+_CONST_EXPR = {0.0: expression(0.0), 1.0: expression(1.0), 0.75: expression(0.75)}
+
+
+def _is_simple_param(expr):
+    return (
+        expr.op is None
+        and not expr.constant
+        and len(expr.terms) == 1
+        and expr.terms[0][1] == 1.0
+    )
 
 
 def _coefficient(value, bindings):
-    return real(value.evaluate(bindings)) if isinstance(value, Expression) else value
+    if isinstance(value, Expression):
+        if _is_simple_param(value):
+            return real(bindings[value.terms[0][0]])
+        return real(value.evaluate(bindings))
+    return value
 
 
 def _shift_sampler_seed(backend, options):
@@ -79,6 +93,53 @@ def _recipe(gate, base):
     return (_CONTROL_SHIFTS if gate in {"crx", "cry", "crz"} else _TWO_SHIFTS), False
 
 
+def _is_local_numpy_backend(backend, *, width=None, chunk_size=None, options=None):
+    if isinstance(backend, str):
+        return backend == "numpy"
+    from ..runtime.backends import _LocalBackend
+    from ..sim.adaptive import AdaptiveBackend
+
+    if type(backend) is _LocalBackend and backend.name == "numpy":
+        return True
+    if type(backend) is AdaptiveBackend:
+        if width is None or chunk_size is None or options is None:
+            return True
+        max_qubits = options.get("max_qubits")
+        if width > 20 or (max_qubits is not None and width > max_qubits):
+            return False
+        budget_bytes = options["max_memory_mb"] * (1 << 20)
+        return 64 * chunk_size * (1 << width) <= budget_bytes
+    return False
+
+
+def _build_unitary_template(circuit):
+    """Build a symbolic-only slot template for fast batched local-NumPy shifts."""
+    new_ops = []
+    slot_exprs = []
+    slot_names = []
+    slot_map = {}
+    for op_idx, op in enumerate(circuit.operations):
+        if not op.params:
+            new_ops.append(op)
+            continue
+        changed = False
+        new_params = []
+        for p_idx, expr in enumerate(op.params):
+            if expr.parameters:
+                s_idx = len(slot_exprs)
+                s_name = f"__s{s_idx}"
+                slot_exprs.append(expr)
+                slot_names.append(s_name)
+                slot_map[(op_idx, p_idx)] = s_idx
+                new_params.append(expression(Parameter(s_name)))
+                changed = True
+            else:
+                new_params.append(expr)
+        new_ops.append(replace(op, params=tuple(new_params)) if changed else op)
+    template = replace(circuit, operations=tuple(new_ops), global_phase=expression(0.0))
+    return template, tuple(slot_names), tuple(slot_exprs), slot_map
+
+
 @dataclass(frozen=True)
 class _Occurrence:
     path: tuple
@@ -111,9 +172,13 @@ class ShiftPlan:
     max_reuse_rows: int = 256
     lowered_circuit: Circuit = field(init=False)
     _occurrences: tuple = field(init=False, repr=False)
+    _default_occurrences: tuple = field(init=False, repr=False)
     _symbols: tuple = field(init=False, repr=False)
     _lowered_symbols: tuple = field(init=False, repr=False)
     _execution_backend: object = field(init=False, repr=False)
+    _pure_unitary: bool = field(init=False, repr=False)
+    _check_exprs: tuple = field(init=False, repr=False)
+    _unitary_template: object = field(init=False, repr=False)
 
     def __post_init__(self):
         _require_circuit(self.circuit)
@@ -202,16 +267,43 @@ class ShiftPlan:
                     partials.append((positions[name], derivatives[key]))
                 if partials:
                     occurrences.append(_Occurrence(path, index, op.name, tuple(partials)))
+        occ_tuple = tuple(occurrences)
+        default_occ = tuple((o, o.derivatives) for o in occ_tuple)
+        pure_unitary = (
+            not self.circuit.has_effects
+            and not self.circuit.has_runtime_control
+            and not lowered.has_effects
+            and not lowered.has_runtime_control
+        )
+        check_exprs = []
+        if pure_unitary:
+            seen_exprs = set()
+            for circ in (self.circuit, lowered) if lowered is not self.circuit else (self.circuit,):
+                gp = circ.global_phase
+                if not _is_simple_param(gp) and (gp.op is not None or gp.terms):
+                    if id(gp) not in seen_exprs:
+                        seen_exprs.add(id(gp))
+                        check_exprs.append(gp)
+                for op in circ.operations:
+                    for angle in op.params:
+                        if not _is_simple_param(angle) and (angle.op is not None or angle.terms):
+                            if id(angle) not in seen_exprs:
+                                seen_exprs.add(id(angle))
+                                check_exprs.append(angle)
         for name, value in (
             ("parameters", names),
             ("observables", obs),
             ("max_reuse_rows", size),
             ("coalesce", exact if self.coalesce is None else self.coalesce),
             ("lowered_circuit", lowered),
-            ("_occurrences", tuple(occurrences)),
+            ("_occurrences", occ_tuple),
+            ("_default_occurrences", default_occ),
             ("_symbols", symbols),
             ("_lowered_symbols", lowered.parameters),
             ("_execution_backend", backend),
+            ("_pure_unitary", pure_unitary),
+            ("_check_exprs", tuple(check_exprs)),
+            ("_unitary_template", None),
         ):
             object.__setattr__(self, name, value)
 
@@ -227,6 +319,14 @@ class ShiftPlan:
             for o in self._occurrences
         )
 
+    def _pack_rows(self, columns, count):
+        if not self._symbols:
+            return None
+        packed = np.empty((count, len(self._symbols)), dtype="<f8")
+        for col_idx, name in enumerate(self._symbols):
+            packed[:, col_idx] = columns[name]
+        return packed
+
     def _key(self, columns, index):
         # Full float bytes, rather than a digest, distinguish every bound point,
         # including signed zero. These keys exist only within this invocation.
@@ -234,9 +334,14 @@ class ShiftPlan:
 
     def _bindings(self, bindings, batch_size):
         columns, count = _binding_columns(bindings, self._symbols, batch_size, label="Shift")
+        if self._pure_unitary:
+            for expr in self._check_exprs:
+                expr.evaluate(columns)
+            return columns, count
+        packed = self._pack_rows(columns, count)
         checked = set()
         for index in range(count):
-            key = self._key(columns, index)
+            key = b"" if packed is None else packed[index].tobytes()
             if key in checked:
                 continue
             values = {name: columns[name][index] for name in self._symbols}
@@ -252,6 +357,8 @@ class ShiftPlan:
 
     def _selection(self, parameters):
         names = _names(parameters, self.parameters)
+        if names == self.parameters:
+            return names, self._default_occurrences
         source_positions = {name: index for index, name in enumerate(self.parameters)}
         positions = {source_positions[name]: index for index, name in enumerate(names)}
         occurrences = tuple(
@@ -295,10 +402,15 @@ class ShiftPlan:
         if not self.coalesce:
             yield from ((index,) for index in range(count))
             return
+        packed = self._pack_rows(columns, count)
         for start in range(0, count, self.max_reuse_rows):
             groups = {}
-            for index in range(start, min(count, start + self.max_reuse_rows)):
-                groups.setdefault(self._key(columns, index), []).append(index)
+            end = min(count, start + self.max_reuse_rows)
+            if packed is None:
+                yield tuple(range(start, end))
+                continue
+            for index in range(start, end):
+                groups.setdefault(packed[index].tobytes(), []).append(index)
             yield from (tuple(indices) for indices in groups.values())
 
     def _tasks(self, columns, count, occurrences, mode, vectors):
@@ -308,12 +420,14 @@ class ShiftPlan:
                 indices = indices[np.any(vectors[indices] != 0, axis=-1)]
             if not indices.size:
                 continue
-            values = {name: columns[name][indices[0]] for name in self._lowered_symbols}
+            row0 = indices[0]
+            values = {name: columns[name][row0] for name in self._lowered_symbols}
             bound = None
+            bound_ops = None
             for occurrence, partials in occurrences:
                 if mode == "jvp":
                     if len(indices) == 1:
-                        row = vectors[indices[0]]
+                        row = vectors[row0]
                         direction = sum(
                             _coefficient(expr, values) * row[p]
                             for p, expr in partials
@@ -343,24 +457,182 @@ class ShiftPlan:
                     recipients = indices
                 if bound is None:
                     bound = self.lowered_circuit.bind(values)
-                operation = bound.operation_at(occurrence.path)
-                base = operation.params[occurrence.parameter_index].constant
+                    bound_ops = bound.operations
+                path = occurrence.path
+                flat = len(path) == 1
+                operation = bound_ops[path[0]] if flat else bound.operation_at(path)
+                p_idx = occurrence.parameter_index
+                base = operation.params[p_idx].constant
+                shifts, absolute = _recipe(occurrence.gate, base)
+                single_param = len(operation.params) == 1
+                for shift, weight in shifts:
+                    val = shift if absolute else base + shift
+                    expr = _CONST_EXPR.get(val) if absolute else None
+                    if expr is None:
+                        expr = expression(val)
+                    if single_param:
+                        new_op = replace(operation, params=(expr,))
+                    else:
+                        params = list(operation.params)
+                        params[p_idx] = expr
+                        new_op = replace(operation, params=tuple(params))
+                    if flat:
+                        op_pos = path[0]
+                        job = replace(
+                            bound,
+                            operations=bound_ops[:op_pos] + (new_op,) + bound_ops[op_pos + 1 :],
+                        )
+                    else:
+                        job = bound.replace_operation(path, new_op)
+                    yield recipients, coefficients, weight, job
+
+    def _get_unitary_template(self):
+        tpl = self._unitary_template
+        if tpl is None:
+            tpl = _build_unitary_template(self.lowered_circuit)
+            object.__setattr__(self, "_unitary_template", tpl)
+        return tpl
+
+    def _unitary_shift_tasks(self, columns, count, occurrences, mode, vectors, slot_exprs, slot_map):
+        for members in self._groups(columns, count):
+            indices = np.asarray(members, dtype=int)
+            if mode == "vjp":
+                indices = indices[np.any(vectors[indices] != 0, axis=-1)]
+            if not indices.size:
+                continue
+            row0 = indices[0]
+            values = {name: columns[name][row0] for name in self._lowered_symbols}
+            base_angles = None
+            for occurrence, partials in occurrences:
+                if mode == "jvp":
+                    if len(indices) == 1:
+                        row = vectors[row0]
+                        direction = sum(
+                            _coefficient(expr, values) * row[p]
+                            for p, expr in partials
+                            if row[p] != 0
+                        )
+                        if direction == 0:
+                            continue
+                        recipients, coefficients = indices, (direction,)
+                    else:
+                        direction = np.zeros(len(indices))
+                        for position, expr in partials:
+                            selected = vectors[indices, position]
+                            if np.any(selected != 0):
+                                direction += _coefficient(expr, values) * selected
+                        keep = direction != 0
+                        recipients, coefficients = indices[keep], direction[keep]
+                        if not recipients.size:
+                            continue
+                else:
+                    coefficients = tuple(
+                        (position, value)
+                        for position, expr in partials
+                        if (value := _coefficient(expr, values)) != 0
+                    )
+                    if not coefficients:
+                        continue
+                    recipients = indices
+                if base_angles is None:
+                    base_angles = np.array(
+                        [
+                            float(
+                                values[expr.terms[0][0]]
+                                if _is_simple_param(expr)
+                                else expr.evaluate(values)
+                            )
+                            for expr in slot_exprs
+                        ],
+                        dtype=np.float64,
+                    )
+                slot_idx = slot_map[(occurrence.path[0], occurrence.parameter_index)]
+                base = base_angles[slot_idx]
                 shifts, absolute = _recipe(occurrence.gate, base)
                 for shift, weight in shifts:
-                    params = list(operation.params)
-                    params[occurrence.parameter_index] = expression(
-                        shift if absolute else base + shift
+                    shifted_val = shift if absolute else base + shift
+                    yield recipients, coefficients, weight, base_angles, slot_idx, shifted_val
+
+    def _accumulate_chunk(self, values, group, mode, vectors, result, kernel):
+        for value, entry in zip(values, group, strict=True):
+            rows, coefficients, weight = entry[0], entry[1], entry[2]
+            delta = weight * value
+            if len(rows) == 1:
+                row = rows[0]
+                if mode == "jvp":
+                    result[row] += coefficients[0] * delta
+                else:
+                    product = (
+                        float(kernel.matmul(vectors[row], delta))
+                        if mode == "vjp"
+                        else delta
                     )
-                    job = bound.replace_operation(
-                        occurrence.path, replace(operation, params=tuple(params))
-                    )
-                    yield recipients, coefficients, weight, job
+                    for position, coefficient in coefficients:
+                        if mode == "vjp":
+                            result[row, position] += coefficient * product
+                        else:
+                            result[row, :, position] += coefficient * product
+            elif mode == "jvp":
+                result[rows] += coefficients[:, None] * delta
+            else:
+                product = (
+                    kernel.matmul(vectors[rows], delta)
+                    if mode == "vjp"
+                    else delta
+                )
+                for position, coefficient in coefficients:
+                    if mode == "vjp":
+                        result[rows, position] += coefficient * product
+                    else:
+                        result[rows, :, position] += coefficient * product
 
     def _evaluate(self, columns, count, occurrences, mode, vectors, result, chunk_size, options):
         size = integer(chunk_size, "chunk_size", 2)
         options = self._options(options)
         backend = self._backend()
         seed = _shift_sampler_seed(backend, options)
+        kernel = get_compute_kernel()
+        if (
+            seed[0] is None
+            and self._pure_unitary
+            and _is_local_numpy_backend(
+                backend,
+                width=self.lowered_circuit.num_qubits,
+                chunk_size=size,
+                options=options,
+            )
+            and all(len(o.path) == 1 for o, _ in occurrences)
+        ):
+            from ..sim.dense import _expectations_from_state, _TensorOps, statevector
+
+            template, slot_names, slot_exprs, slot_map = self._get_unitary_template()
+            n_slots = len(slot_names)
+            ops = _TensorOps("numpy")
+            tasks = iter(
+                self._unitary_shift_tasks(
+                    columns, count, occurrences, mode, vectors, slot_exprs, slot_map
+                )
+            )
+            while group := list(islice(tasks, size)):
+                m = len(group)
+                angle_matrix = np.empty((m, n_slots), dtype=np.float64)
+                for j, (_, _, _, base_angles, slot_idx, shifted_val) in enumerate(group):
+                    angle_matrix[j] = base_angles
+                    angle_matrix[j, slot_idx] = shifted_val
+                chunk_bindings = {slot_names[k]: angle_matrix[:, k] for k in range(n_slots)}
+                states = statevector(
+                    template,
+                    chunk_bindings,
+                    backend="numpy",
+                    max_qubits=options["max_qubits"],
+                    max_memory_mb=options["max_memory_mb"],
+                )
+                values = _expectations_from_state(states, self.observables, template.num_qubits, ops)
+                self._accumulate_chunk(values, group, mode, vectors, result, kernel)
+            if not np.isfinite(result).all():
+                raise ValidationError("Shift derivatives exceed finite real precision.")
+            return result
+
         offset = 0
         tasks = iter(self._tasks(columns, count, occurrences, mode, vectors))
         while group := list(islice(tasks, size)):
@@ -368,36 +640,7 @@ class ShiftPlan:
                 [task[3] for task in group], self.observables, backend, options, seed, offset
             )
             offset += len(group)
-            for value, (rows, coefficients, weight, _) in zip(values, group, strict=True):
-                delta = weight * value
-                if len(rows) == 1:
-                    row = rows[0]
-                    if mode == "jvp":
-                        result[row] += coefficients[0] * delta
-                    else:
-                        product = (
-                            float(get_compute_kernel().matmul(vectors[row], delta))
-                            if mode == "vjp"
-                            else delta
-                        )
-                        for position, coefficient in coefficients:
-                            if mode == "vjp":
-                                result[row, position] += coefficient * product
-                            else:
-                                result[row, :, position] += coefficient * product
-                elif mode == "jvp":
-                    result[rows] += coefficients[:, None] * delta
-                else:
-                    product = (
-                        get_compute_kernel().matmul(vectors[rows], delta)
-                        if mode == "vjp"
-                        else delta
-                    )
-                    for position, coefficient in coefficients:
-                        if mode == "vjp":
-                            result[rows, position] += coefficient * product
-                        else:
-                            result[rows, :, position] += coefficient * product
+            self._accumulate_chunk(values, group, mode, vectors, result, kernel)
         if not np.isfinite(result).all():
             raise ValidationError("Shift derivatives exceed finite real precision.")
         return result

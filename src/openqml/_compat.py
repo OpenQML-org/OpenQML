@@ -203,7 +203,11 @@ class _Namespace(ModuleType):
 
     def __dir__(self):
         implementation = import_module(self.__dict__["_namespace_implementation"])
-        return sorted(set(self.__dict__) | set(dir(implementation)))
+        return sorted(
+            set(self.__dict__)
+            | set(dir(implementation))
+            | set(self.__dict__["_namespace_children"])
+        )
 
 
 def install_namespace(name, implementation, children):

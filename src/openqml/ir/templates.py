@@ -1,13 +1,18 @@
 """Feature maps and ansatz builders."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Set
 from dataclasses import dataclass
 from itertools import combinations, pairwise
+from typing import TYPE_CHECKING
 
 from ..errors import ValidationError, _as_tuple
-from ..qml.layers import LayerSpec
 from .core import CircuitBuilder, integer
 from .parameters import Parameter
+
+if TYPE_CHECKING:
+    from ..qml.layers import LayerSpec
 
 
 def _entangler_order(width, wire_order):
@@ -46,12 +51,14 @@ def data_reuploading(
     The optional wire permutation sets CX order and direction. Inputs, weights
     and readouts retain logical wire order.
     """
-    integer(depth, "depth", 1)
+    from ..qml.layers import LayerSpec
+
+    depth = integer(depth, "depth", 1)
     circuit = CircuitBuilder(num_qubits)
     if not isinstance(entanglement, str) or entanglement not in {"linear", "ring", "full", "none"}:
         raise ValidationError("entanglement must be linear, ring, full or none.")
     order = _entangler_order(circuit.num_qubits, wire_order)
-    inputs = tuple(f"x_{q}" for q in range(num_qubits))
+    inputs = tuple(f"x_{q}" for q in range(circuit.num_qubits))
     weights = []
     for layer in range(depth):
         for q, name in enumerate(inputs):
@@ -68,15 +75,17 @@ def hardware_efficient(
     num_qubits: int, depth: int = 2, *, wire_order: Iterable[int] | None = None
 ) -> LayerSpec:
     """RY input encoding, trainable RY/RZ blocks and a CX chain in the given wire order."""
-    integer(depth, "depth", 1)
+    from ..qml.layers import LayerSpec
+
+    depth = integer(depth, "depth", 1)
     circuit = CircuitBuilder(num_qubits)
     order = _entangler_order(circuit.num_qubits, wire_order)
-    inputs = tuple(f"x_{q}" for q in range(num_qubits))
+    inputs = tuple(f"x_{q}" for q in range(circuit.num_qubits))
     weights = []
     for q, name in enumerate(inputs):
         circuit = circuit.ry(Parameter(name), q)
     for layer in range(depth):
-        for q in range(num_qubits):
+        for q in range(circuit.num_qubits):
             for axis in ("ry", "rz"):
                 name = f"w_{layer}_{q}_{axis}"
                 weights.append(name)
@@ -98,10 +107,12 @@ def identity_block_ansatz(num_qubits, depth=2, *, max_operations=100_000):
     each variational block to identity without permanently canceling its
     entangling family. This is an initialization, not a no-barren-plateau theorem.
     """
-    n = integer(num_qubits, "num_qubits", 1)
-    integer(depth, "depth", 1)
-    integer(max_operations, "max_operations", 1)
     from ..errors import ResourceError
+    from ..qml.layers import LayerSpec
+
+    n = integer(num_qubits, "num_qubits", 1)
+    depth = integer(depth, "depth", 1)
+    max_operations = integer(max_operations, "max_operations", 1)
 
     if n + 2 * depth * (3 * n - 1) > max_operations:
         raise ResourceError("Identity-block construction exceeds max_operations.")
@@ -128,3 +139,11 @@ def identity_block_ansatz(num_qubits, depth=2, *, max_operations=100_000):
     return IdentityBlockInitialization(
         LayerSpec(builder.build(), inputs, tuple(weights)), tuple(pairs)
     )
+
+
+def __getattr__(name: str):
+    if name == "LayerSpec":
+        from ..qml.layers import LayerSpec
+
+        return LayerSpec
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

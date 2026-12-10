@@ -12,8 +12,19 @@ def preconditioner(matvec, gradient, ops, rank, damping, max_memory_mb, reserved
     shapes = tuple(v.shape for v in gradient.values())
     counts = tuple(math.prod(shape) for shape in shapes)
     size = sum(counts)
+    if size < 1:
+        raise ValidationError("Nyström preconditioner requires at least one coordinate.")
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank < 1:
+        raise ValidationError("preconditioner_rank must be a positive integer.")
     if rank > size:
         raise ValidationError("preconditioner_rank exceeds the number of coordinates.")
+    if (
+        isinstance(damping, bool)
+        or not isinstance(damping, (int, float))
+        or not math.isfinite(float(damping))
+        or float(damping) <= 0.0
+    ):
+        raise ValidationError("Nyström preconditioner damping must be finite and positive.")
     ops.kernel.admit(
         reserved_bytes + 8 * (7 * size * rank + 10 * rank * rank + 6 * size),
         max_memory_mb,

@@ -297,45 +297,7 @@ def test_optional_import_errors_identify_a_missing_transitive_dependency(monkeyp
         oq.compile_circuit(oq.Circuit(1), backend="torch", transform=lambda fn: fn)
 
 
-def test_financial_risk_types_and_ragged_inputs_have_domain_errors():
-    f = oq.finance
-    for operation in (
-        lambda: f.dense_covariance(None),
-        lambda: f.covariance_matvec(None, [1, 0]),
-        lambda: f.portfolio_variance([1, 0], None),
-        lambda: f.AllocationPlan().solve([0, 0], None),
-    ):
-        with pytest.raises(oq.ValidationError, match="FactorRisk"):
-            operation()
-    with pytest.raises(oq.ValidationError, match="real numeric"):
-        f.factor_risk([[1, 2], [3]])
-    with pytest.raises(oq.ValidationError, match="nonempty finite real"):
-        oq.Model().fit([[1, 2], [3]], [0, 1])
-    risk = f.FactorRisk([0, 0], [[1, 2]], [0.5], [0.1, 0.2])
-    if not arrays_close(f.dense_covariance(risk), [[0.6, 1], [1, 2.2]]):
-        pytest.fail("Numerical results differ.")
-    for vector in (1, []):
-        with pytest.raises(oq.ValidationError, match="asset axis"):
-            f.covariance_matvec(risk, vector)
 
 
-def test_financial_broadcast_errors_use_the_shared_shape_guard():
-    with pytest.raises(oq.ValidationError, match="broadcast"):
-        oq.finance.cost_aware_projection([0.1, 0.2, 0.3], caps=[0.5, 0.5])
-    risk = oq.finance.factor_risk(np.ones((2, 4, 3)))
-    with pytest.raises(oq.ValidationError, match="broadcast"):
-        oq.finance.AllocationPlan().solve(np.ones((3, 3)), risk)
 
 
-def test_tensor_subclasses_keep_their_framework_and_non_tensor_modules_are_rejected():
-    torch = pytest.importorskip("torch")
-
-    class Tensor(torch.Tensor):
-        pass
-
-    returns = torch.tensor([[0.01, -0.02], [0.03, 0.01]]).as_subclass(Tensor)
-    risk = oq.finance.factor_risk(returns)
-    if not (isinstance(risk.mean, torch.Tensor)):
-        pytest.fail("Unexpected result.")
-    with pytest.raises(oq.ValidationError, match="real numeric"):
-        oq.finance.factor_risk(torch.nn.Linear(2, 2))

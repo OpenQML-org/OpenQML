@@ -8,6 +8,7 @@ from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES, PackedPaulis, packed_rows
 from ..ir.observables import Hamiltonian
+from ..runtime._validation import validate_shots
 from ..runtime.backends import BackendCapabilities
 
 
@@ -242,6 +243,7 @@ class StabilizerBackend:
         )
 
     def sample_batch(self, circuits, shots, *, options):
+        shots = validate_shots(shots)
         counts = []
         for i, circuit in enumerate(circuits):
             if not supported(circuit, sampling=True):

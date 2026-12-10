@@ -52,7 +52,10 @@ def _numpy_value(value):
         value = value.detach().cpu()
         if value.dtype == torch.bfloat16:
             value = value.float()
-    return np.asarray(value)
+    array = np.asarray(value)
+    if str(array.dtype) == "bfloat16":
+        return array.astype(np.float32)
+    return array
 
 
 def _real_array(value, shape, label):

@@ -66,8 +66,13 @@ def _jax_tracing():
 def _torch_stream_capturing(torch, device):
     if device.type != "cuda":
         return False
-    with torch.cuda.device(device):
-        return torch.cuda.is_current_stream_capturing()
+    try:
+        if not torch.cuda.is_available():
+            return False
+        with torch.cuda.device(device):
+            return torch.cuda.is_current_stream_capturing()
+    except (RuntimeError, OSError, ValueError):
+        return False
 
 
 def _torch_capturing(value):
@@ -376,13 +381,26 @@ class _BinaryGEMM:
 
 
 def _linalg_value(value, xp, backend):
-    if backend == "torch" and value.dtype in (xp.float16, xp.bfloat16):
-        return value.float()
+    if backend == "torch":
+        if value.dtype in (xp.float16, xp.bfloat16):
+            return value.float()
+        if hasattr(xp, "complex32") and value.dtype == xp.complex32:
+            return value.to(xp.complex64)
+        return value
     if backend in {"numpy", "jax"} and (
         value.dtype == xp.float16 or (backend == "jax" and value.dtype == xp.bfloat16)
     ):
         return value.astype(xp.float32)
     return value
+
+
+def _promote_torch_pair(left, right, xp):
+    if left.dtype == right.dtype:
+        return left, right
+    common = xp.result_type(left, right)
+    if hasattr(xp, "complex32") and common == xp.complex32:
+        common = xp.complex64
+    return left.to(dtype=common), right.to(dtype=common)
 
 
 class ComputeKernel:
@@ -485,7 +503,7 @@ class ComputeKernel:
 
     def _workspace(self, values, output_shape, *, buffers=1, scratch_shapes=()):
         cap = self.policy.max_memory_mb
-        if cap is not None:
+        if cap is not None and values:
             sizes = tuple(v.dtype.itemsize for v in values)
             itemsize = max(sizes)
             # Mixed real/complex promotion can double the largest input item.
@@ -532,9 +550,11 @@ class ComputeKernel:
         return xp.asarray(value, dtype=dtype)
 
     def matmul(self, left, right, *, xp=None, out=None):
-        xp, _ = _namespace(xp, None, left, right, out)
+        xp, backend = _namespace(xp, None, left, right, out)
         if xp is np:
             left, right = np.asarray(left), np.asarray(right)
+        elif backend == "torch" and left.dtype != right.dtype:
+            left, right = _promote_torch_pair(left, right, xp)
         if self.policy.max_memory_mb is not None and left.ndim and right.ndim:
             batch = _broadcast_shape((tuple(left.shape[:-2]), tuple(right.shape[:-2])))
             shape = (
@@ -546,6 +566,8 @@ class ComputeKernel:
         return xp.matmul(left, right) if out is None else xp.matmul(left, right, out=out)
 
     def einsum(self, equation, *operands, xp=None, backend=None):
+        if not operands:
+            raise ValidationError("Contraction requires at least one operand.")
         xp, backend = _namespace(xp, backend, *operands)
         if backend == "numpy":
             operands = tuple(np.asarray(v) for v in operands)
@@ -553,6 +575,15 @@ class ComputeKernel:
             shape = _einsum_shape(equation, tuple(tuple(v.shape) for v in operands))
             self._workspace(operands, shape)
         if backend != "numpy" or len(operands) < 2:
+            if backend == "torch" and len(operands) >= 2:
+                dtypes = {v.dtype for v in operands}
+                if len(dtypes) > 1:
+                    common = operands[0].dtype
+                    for v in operands[1:]:
+                        common = xp.promote_types(common, v.dtype)
+                    if hasattr(xp, "complex32") and common == xp.complex32:
+                        common = xp.complex64
+                    operands = tuple(v.to(dtype=common) for v in operands)
             return xp.einsum(equation, *operands)
         source, arrow, target = equation.partition("->")
         if arrow and "..." in source and "..." not in target:
@@ -643,6 +674,12 @@ class ComputeKernel:
         if backend == "numpy":
             matrix, rhs = np.asarray(matrix), np.asarray(rhs)
         matrix, rhs = (_linalg_value(value, xp, backend) for value in (matrix, rhs))
+        if backend == "torch" and matrix.dtype != rhs.dtype:
+            matrix, rhs = _promote_torch_pair(matrix, rhs, xp)
+        if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
+            raise ValidationError("Linear solves require square coefficient matrices.")
+        if rhs.ndim < 1:
+            raise ValidationError("Linear solve right-hand side must have at least one axis.")
         if self.policy.max_memory_mb is not None and matrix.ndim >= 2 and rhs.ndim:
             if backend == "numpy" and _NUMPY_LEGACY_SOLVE:
                 vector = rhs.ndim == matrix.ndim - 1
@@ -737,7 +774,8 @@ class ComputeKernel:
             rhs = self.finite(rhs, xp=xp, backend=backend)
             rhs = rhs[..., None] if vector else rhs
             if backend == "torch":
-                result = xp.linalg.lu_solve(lu, pivots, rhs)
+                lu_eff, rhs_eff = _promote_torch_pair(lu, rhs, xp)
+                result = xp.linalg.lu_solve(lu_eff, pivots, rhs_eff)
             else:
                 from jax.scipy.linalg import lu_solve
 
@@ -765,7 +803,17 @@ class ComputeKernel:
         try:
             values = xp.linalg.svd(matrix, full_matrices=full_matrices)
         except np.linalg.LinAlgError as exc:
-            raise NumericalError("Singular-value decomposition did not converge.") from exc
+            if backend == "numpy":
+                try:
+                    from scipy.linalg import svd as _scipy_svd
+
+                    values = _scipy_svd(
+                        matrix, full_matrices=full_matrices, lapack_driver="gesvd"
+                    )
+                except Exception:
+                    raise NumericalError("Singular-value decomposition did not converge.") from exc
+            else:
+                raise NumericalError("Singular-value decomposition did not converge.") from exc
         except RuntimeError as exc:
             if backend != "torch" or type(exc).__name__ not in {"_LinAlgError", "LinAlgError"}:
                 raise

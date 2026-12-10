@@ -1,8 +1,50 @@
-# Structured quantum–classical models
+# Models and Estimators
+
+
+> **Scope Note**: Simulated small-qubit wrappers (`QuantumLinear`, `QuantumResidualBlock`, `HybridClassifier`, `HybridRegressor`) are retained as optional compatibility interfaces rather than drop-in replacements that outperform classical MLPs on CPU. For primary hybrid training with `torch.compile(fullgraph=True)`, AMP, and native JAX/XLA differentiation, use `UnifiedHybridLayer`, `TorchQuantumLayer`, `FlaxQuantumLayer`, `jax_quantum_apply`, and `CrossFrameworkQNode`.
+
+OpenQML provides two levels of modeling interfaces:
+
+1. High-level layers and tabular estimators (`QuantumLinear` / `HybridLinear`, `QuantumResidualBlock` / `HybridResidualBlock`, `HybridMLP`, `QuantumFeatureMap`, `QuantumClassifier` / `HybridClassifier`, `QuantumRegressor` / `HybridRegressor`, and the `create_model` / `list_models` factory) for tabular ML, PyTorch, JAX, and Flax workflows.
+2. Structured hybrid architectures (`HybridArchitecture`, `Model`, `LindbladPlan`) for explicit control over convolution, attention, graph message passing, and open-system dynamics.
+
+## High-Level ML Models and Estimators
+
+| Interface | Style | Key Methods |
+| --- | --- | --- |
+| `QuantumLinear` / `HybridLinear(in_features, out_features, capacity="medium", residual=True)` | Linear layer | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `QuantumResidualBlock` / `HybridResidualBlock(dim, capacity="medium", residual_scale=0.2)` | Pre-LayerNorm residual block | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
+| `HybridMLP(in_features, hidden_dim, out_features, num_layers=2, capacity="small")` | Multi-layer hybrid MLP | `.forward(x)`, `__call__(x)`, `.to_torch()` |
+| `QuantumFeatureMap(in_features, out_features=None, capacity="medium")` | Scikit-learn transformer | `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
+| `QuantumClassifier` / `HybridClassifier(in_features=None, n_classes=None, capacity="medium", epochs=30, lr=0.05)` | Tabular classifier | `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, `.score(X, y)` |
+| `QuantumRegressor` / `HybridRegressor(in_features=None, out_features=1, capacity="medium", epochs=30, lr=0.05)` | Tabular regressor | `.fit(X, y)`, `.predict(X)`, `.score(X, y)` |
+| `create_model(architecture, **kwargs)` / `list_models()` | Model-zoo factory | Instantiates `moe`, `moe_transformer`, `mamba`, `sequence`, `graph_layer`, `gnn`, `latent_attention`, `reasoner`, `memory`, `sequence_memory`, `neuro_symbolic`, `topology` |
+| `Model(task="regression" \| "classification" \| "forecast", ...)` | High-level PyTorch/JAX/Flax trainer | `.fit(x, y)`, `.predict(x)`, `.evaluate(x, y)`, `.save(path)` / `Model.load(path)` |
+
+### Quick Tabular Example
+
+```python
+import numpy as np
+from openqml import QuantumClassifier, QuantumRegressor, QuantumFeatureMap
+
+rng = np.random.default_rng(42)
+X = rng.normal(size=(80, 4))
+y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
+y_reg = np.sin(X[:, 0]) + 0.5 * X[:, 1]
+
+clf = QuantumClassifier(in_features=4, n_classes=2, capacity="small", epochs=20, seed=42).fit(X[:60], y_cls[:60])
+reg = QuantumRegressor(in_features=4, capacity="small", epochs=20, seed=42).fit(X[:60], y_reg[:60])
+fmap = QuantumFeatureMap(in_features=4, out_features=6, capacity="small", seed=42)
+K = fmap.fit(X[:20]).kernel_matrix(X[:20])
+
+print(f"Accuracy: {clf.score(X[60:], y_cls[60:]):.3f}, R^2: {reg.score(X[60:], y_reg[60:]):.3f}, K shape: {K.shape}")
+```
+
+## Structured Hybrid Architectures
 
 External `QuantumLayer` instances support `gradient_method="batched-shift"`
 to pack forward readouts and their derivative stencil before the first result.
-See [submission-aware training](submission-training.md) for the Jacobian-memory
+See [hybrid training](hybrid-training.md) and [runtime](runtime.md) for the Jacobian-memory
 tradeoff, Torch/JAX transforms and QPU submission accounting.
 
 For KAN, recurrent memory, Born generators, autoregressive sequence models and
@@ -224,7 +266,8 @@ circuits imported with `LayerSpec.from_program(...)` from supported quantum SDKs
 Fixed quantum filters may have an empty variational parameter list. Custom
 cells serialize circuit IR and observable ownership as JSON. Operator code is
 never stored in architecture metadata; register the same name/version before
-loading a custom operator. Default 0.9 architecture fingerprints are preserved.
+loading a custom operator. Default architecture fingerprints are preserved across
+compatible releases.
 
 ## Training and planning
 

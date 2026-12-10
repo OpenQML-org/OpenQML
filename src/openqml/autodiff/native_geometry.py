@@ -42,6 +42,8 @@ def _inputs(plan, bindings, vector, backend, sample_weights=None, sample_chunk_s
         if value.ndim > 1:
             raise ValidationError("Native geometry bindings require scalars or one sample axis.")
         local[name] = ops.check(value, ops.xp.isfinite(value), "Metric bindings must be finite.")
+    if sample_weights is not None and _array_backend(sample_weights) not in {"numpy", backend}:
+        raise ValidationError("Native metric inputs must use one framework.")
     mass = ops.array(1 if sample_weights is None else _checked(sample_weights), real_value=True)
     if mass.ndim > 1:
         raise ValidationError("Metric sample weights require one sample axis.")
@@ -253,6 +255,8 @@ def _natural_solve(
 
     if not plan.parameters:
         raise ValidationError("A natural-gradient solve needs selected parameters.")
+    if metric_reducer is not None and not callable(metric_reducer):
+        raise ValidationError("metric_reducer must be callable or None.")
 
     def product(value):
         result = metric_scale * _apply_metric(

@@ -2,7 +2,93 @@
 #include <Python.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define OPENQML_CAN_AVX2_RUNTIME 1
+#define OPENQML_AVX2_TARGET
+#define OPENQML_PORTABLE_DISPATCH 0
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#include <cpuid.h>
+#define OPENQML_CAN_AVX2_RUNTIME 1
+#define OPENQML_AVX2_TARGET __attribute__((target("avx2,fma")))
+#define OPENQML_PORTABLE_DISPATCH 1
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#define OPENQML_CAN_AVX2_RUNTIME 0
+#define OPENQML_PORTABLE_DISPATCH 0
+#else
+#define OPENQML_CAN_AVX2_RUNTIME 0
+#define OPENQML_PORTABLE_DISPATCH 0
+#endif
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static int _openqml_has_avx2_fma(void)
+{
+    static int cached = -1;
+    if (cached >= 0) {
+        return cached;
+    }
+    const char *no_simd = getenv("OPENQML_NO_SIMD");
+    if (no_simd && (no_simd[0] == '1' || no_simd[0] == 't' || no_simd[0] == 'T' ||
+                    no_simd[0] == 'y' || no_simd[0] == 'Y')) {
+        cached = 0;
+        return 0;
+    }
+#if defined(__AVX2__)
+    cached = 1;
+    return 1;
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, NULL) < 7) {
+        cached = 0;
+        return 0;
+    }
+    __cpuid_count(1, 0, eax, ebx, ecx, edx);
+    if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 12)) == 0) {
+        cached = 0;
+        return 0;
+    }
+    uint32_t xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 0x6u) != 0x6u) {
+        cached = 0;
+        return 0;
+    }
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    cached = ((ebx & (1u << 5)) != 0) ? 1 : 0;
+    return cached;
+#endif
+}
+#endif
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#define OMP_WIDTH_THRESHOLD 32768u
+#define OMP_TOTAL_THRESHOLD 65536u
+#define OMP_TAPE_THRESHOLD 1048576u
+#define OMP_2Q_TOTAL_THRESHOLD 32768u
+#define OMP_3Q_TOTAL_THRESHOLD 16384u
+#define OMP_4Q_TOTAL_THRESHOLD 8192u
+#define OMP_DIAG_TOTAL_THRESHOLD 65536u
+#define OMP_Z_TOTAL_THRESHOLD 65536u
+#define SIMD_OMP_CHUNK 2048u
+
+static inline int should_par_rows(size_t rows, size_t width, size_t total_threshold)
+{
+    if (rows < 2 || width == 0) {
+        return 0;
+    }
+    if (width < total_threshold && rows < (total_threshold + width - 1u) / width) {
+        return 0;
+    }
+    return (rows >= 4) || (width >= (total_threshold >> 1));
+}
 
 typedef struct {
     double real;
@@ -21,6 +107,32 @@ static inline void store_complex(char *data, size_t index, Complex value)
     memcpy(data + index * sizeof(value), &value, sizeof(value));
 }
 
+static inline double load_double(const char *data, size_t index)
+{
+    double value;
+    memcpy(&value, data + index * sizeof(value), sizeof(value));
+    return value;
+}
+
+static inline void store_double(char *data, size_t index, double value)
+{
+    memcpy(data + index * sizeof(value), &value, sizeof(value));
+}
+
+static inline uint64_t load_u64(const char *data, size_t index)
+{
+    uint64_t value;
+    memcpy(&value, data + index * sizeof(value), sizeof(value));
+    return value;
+}
+
+static inline uint32_t load_u32(const char *data, size_t index)
+{
+    uint32_t value;
+    memcpy(&value, data + index * sizeof(value), sizeof(value));
+    return value;
+}
+
 static inline Complex multiply(Complex a, Complex b)
 {
     Complex result = {a.real * b.real - a.imag * b.imag, a.real * b.imag + a.imag * b.real};
@@ -33,9 +145,477 @@ static inline Complex add(Complex a, Complex b)
     return result;
 }
 
-static void apply_gate(
-    const char *state, char *output, size_t width, size_t rows, size_t first, size_t second,
-    const Complex *matrix
+#if OPENQML_CAN_AVX2_RUNTIME
+static inline OPENQML_AVX2_TARGET __m256d avx2_cmul(__m256d z, __m256d z_swap, __m256d mr, __m256d mi)
+{
+    return _mm256_addsub_pd(_mm256_mul_pd(z, mr), _mm256_mul_pd(z_swap, mi));
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+static inline float64x2_t neon_cmul(
+    float64x2_t z, float64x2_t z_swap, float64x2_t mr, float64x2_t mi_signed
+)
+{
+    return vaddq_f64(vmulq_f64(z, mr), vmulq_f64(z_swap, mi_signed));
+}
+#endif
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET size_t avx2_negate_complex_range(char *dst, size_t count)
+{
+    size_t i = 0;
+    const __m256d vsign = _mm256_set1_pd(-0.0);
+    double *p = (double *)(void *)dst;
+    for (; i + 4 <= count; i += 4, p += 8) {
+        _mm256_storeu_pd(p, _mm256_xor_pd(_mm256_loadu_pd(p), vsign));
+        _mm256_storeu_pd(p + 4, _mm256_xor_pd(_mm256_loadu_pd(p + 4), vsign));
+    }
+    for (; i + 2 <= count; i += 2, p += 4) {
+        _mm256_storeu_pd(p, _mm256_xor_pd(_mm256_loadu_pd(p), vsign));
+    }
+    return i;
+}
+#endif
+
+static inline void simd_negate_complex_range(char *dst, size_t count)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && count >= 2 && (((uintptr_t)dst & 7u) == 0u)) {
+        i = avx2_negate_complex_range(dst, count);
+    }
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (count >= 1 && (((uintptr_t)dst & 7u) == 0u)) {
+        double *p = (double *)(void *)dst;
+        for (; i < count; i++, p += 2) {
+            vst1q_f64(p, vnegq_f64(vld1q_f64(p)));
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        Complex v = load_complex(dst, i);
+        v.real = -v.real;
+        v.imag = -v.imag;
+        store_complex(dst, i, v);
+    }
+}
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET size_t avx2_scale_complex_range(
+    const char *src, char *dst, size_t count, Complex factor
+)
+{
+    size_t i = 0;
+    const __m256d fr = _mm256_set1_pd(factor.real);
+    const __m256d fi = _mm256_set1_pd(factor.imag);
+    const double *sp = (const double *)(const void *)src;
+    double *dp = (double *)(void *)dst;
+    for (; i + 4 <= count; i += 4, sp += 8, dp += 8) {
+        __m256d v0 = _mm256_loadu_pd(sp);
+        __m256d v1 = _mm256_loadu_pd(sp + 4);
+        __m256d v0_swap = _mm256_permute_pd(v0, 0x5);
+        __m256d v1_swap = _mm256_permute_pd(v1, 0x5);
+        _mm256_storeu_pd(dp, avx2_cmul(v0, v0_swap, fr, fi));
+        _mm256_storeu_pd(dp + 4, avx2_cmul(v1, v1_swap, fr, fi));
+    }
+    for (; i + 2 <= count; i += 2, sp += 4, dp += 4) {
+        __m256d v = _mm256_loadu_pd(sp);
+        __m256d v_swap = _mm256_permute_pd(v, 0x5);
+        _mm256_storeu_pd(dp, avx2_cmul(v, v_swap, fr, fi));
+    }
+    return i;
+}
+#endif
+
+static inline void simd_scale_complex_range(
+    const char *src, char *dst, size_t count, Complex factor
+)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && count >= 2 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        i = avx2_scale_complex_range(src, dst, count, factor);
+    }
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (count >= 1 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        const float64x2_t fr = vdupq_n_f64(factor.real);
+        const double fi_arr[2] = {-factor.imag, factor.imag};
+        const float64x2_t fi_s = vld1q_f64(fi_arr);
+        const double *sp = (const double *)(const void *)src;
+        double *dp = (double *)(void *)dst;
+        for (; i < count; i++, sp += 2, dp += 2) {
+            float64x2_t v = vld1q_f64(sp);
+            float64x2_t v_swap = vextq_f64(v, v, 1);
+            vst1q_f64(dp, neon_cmul(v, v_swap, fr, fi_s));
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        store_complex(dst, i, multiply(factor, load_complex(src, i)));
+    }
+}
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET size_t avx2_apply_1q_range(
+    const char *src0, const char *src1, char *dst0, char *dst1,
+    size_t count, const Complex m[4]
+)
+{
+    size_t i = 0;
+    const __m256d m0r = _mm256_set1_pd(m[0].real), m0i = _mm256_set1_pd(m[0].imag);
+    const __m256d m1r = _mm256_set1_pd(m[1].real), m1i = _mm256_set1_pd(m[1].imag);
+    const __m256d m2r = _mm256_set1_pd(m[2].real), m2i = _mm256_set1_pd(m[2].imag);
+    const __m256d m3r = _mm256_set1_pd(m[3].real), m3i = _mm256_set1_pd(m[3].imag);
+    const double *s0 = (const double *)(const void *)src0;
+    const double *s1 = (const double *)(const void *)src1;
+    double *d0 = (double *)(void *)dst0;
+    double *d1 = (double *)(void *)dst1;
+    for (; i + 2 <= count; i += 2, s0 += 4, s1 += 4, d0 += 4, d1 += 4) {
+        __m256d a = _mm256_loadu_pd(s0);
+        __m256d b = _mm256_loadu_pd(s1);
+        __m256d a_swap = _mm256_permute_pd(a, 0x5);
+        __m256d b_swap = _mm256_permute_pd(b, 0x5);
+        __m256d o0 = _mm256_add_pd(avx2_cmul(a, a_swap, m0r, m0i), avx2_cmul(b, b_swap, m1r, m1i));
+        __m256d o1 = _mm256_add_pd(avx2_cmul(a, a_swap, m2r, m2i), avx2_cmul(b, b_swap, m3r, m3i));
+        _mm256_storeu_pd(d0, o0);
+        _mm256_storeu_pd(d1, o1);
+    }
+    return i;
+}
+#endif
+
+static inline void simd_apply_1q_range(
+    const char *src0, const char *src1, char *dst0, char *dst1,
+    size_t count, const Complex m[4]
+)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && count >= 2 &&
+        ((((uintptr_t)src0 | (uintptr_t)src1 | (uintptr_t)dst0 | (uintptr_t)dst1) & 7u) == 0u)) {
+        i = avx2_apply_1q_range(src0, src1, dst0, dst1, count, m);
+    }
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (count >= 1 &&
+        ((((uintptr_t)src0 | (uintptr_t)src1 | (uintptr_t)dst0 | (uintptr_t)dst1) & 7u) == 0u)) {
+        const float64x2_t m0r = vdupq_n_f64(m[0].real), m1r = vdupq_n_f64(m[1].real);
+        const float64x2_t m2r = vdupq_n_f64(m[2].real), m3r = vdupq_n_f64(m[3].real);
+        const double m0ia[2] = {-m[0].imag, m[0].imag}, m1ia[2] = {-m[1].imag, m[1].imag};
+        const double m2ia[2] = {-m[2].imag, m[2].imag}, m3ia[2] = {-m[3].imag, m[3].imag};
+        const float64x2_t m0i = vld1q_f64(m0ia), m1i = vld1q_f64(m1ia);
+        const float64x2_t m2i = vld1q_f64(m2ia), m3i = vld1q_f64(m3ia);
+        const double *s0 = (const double *)(const void *)src0;
+        const double *s1 = (const double *)(const void *)src1;
+        double *d0 = (double *)(void *)dst0;
+        double *d1 = (double *)(void *)dst1;
+        for (; i < count; i++, s0 += 2, s1 += 2, d0 += 2, d1 += 2) {
+            float64x2_t a = vld1q_f64(s0);
+            float64x2_t b = vld1q_f64(s1);
+            float64x2_t a_swap = vextq_f64(a, a, 1);
+            float64x2_t b_swap = vextq_f64(b, b, 1);
+            vst1q_f64(d0, vaddq_f64(neon_cmul(a, a_swap, m0r, m0i), neon_cmul(b, b_swap, m1r, m1i)));
+            vst1q_f64(d1, vaddq_f64(neon_cmul(a, a_swap, m2r, m2i), neon_cmul(b, b_swap, m3r, m3i)));
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        Complex a = load_complex(src0, i);
+        Complex b = load_complex(src1, i);
+        store_complex(dst0, i, add(multiply(m[0], a), multiply(m[1], b)));
+        store_complex(dst1, i, add(multiply(m[2], a), multiply(m[3], b)));
+    }
+}
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET size_t avx2_apply_1q_lsb_range(
+    const char *src, char *dst, size_t n_pairs, const Complex m[4]
+)
+{
+    size_t i = 0;
+    const __m256d m0r = _mm256_set1_pd(m[0].real), m0i = _mm256_set1_pd(m[0].imag);
+    const __m256d m1r = _mm256_set1_pd(m[1].real), m1i = _mm256_set1_pd(m[1].imag);
+    const __m256d m2r = _mm256_set1_pd(m[2].real), m2i = _mm256_set1_pd(m[2].imag);
+    const __m256d m3r = _mm256_set1_pd(m[3].real), m3i = _mm256_set1_pd(m[3].imag);
+    const double *sp = (const double *)(const void *)src;
+    double *dp = (double *)(void *)dst;
+    for (; i + 2 <= n_pairs; i += 2, sp += 8, dp += 8) {
+        __m256d z0 = _mm256_loadu_pd(sp);
+        __m256d z1 = _mm256_loadu_pd(sp + 4);
+        __m256d a = _mm256_permute2f128_pd(z0, z1, 0x20);
+        __m256d b = _mm256_permute2f128_pd(z0, z1, 0x31);
+        __m256d a_swap = _mm256_permute_pd(a, 0x5);
+        __m256d b_swap = _mm256_permute_pd(b, 0x5);
+        __m256d o0 = _mm256_add_pd(avx2_cmul(a, a_swap, m0r, m0i), avx2_cmul(b, b_swap, m1r, m1i));
+        __m256d o1 = _mm256_add_pd(avx2_cmul(a, a_swap, m2r, m2i), avx2_cmul(b, b_swap, m3r, m3i));
+        _mm256_storeu_pd(dp, _mm256_permute2f128_pd(o0, o1, 0x20));
+        _mm256_storeu_pd(dp + 4, _mm256_permute2f128_pd(o0, o1, 0x31));
+    }
+    return i;
+}
+#endif
+
+static inline void simd_apply_1q_lsb_range(
+    const char *src, char *dst, size_t n_pairs, const Complex m[4]
+)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && n_pairs >= 2 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        i = avx2_apply_1q_lsb_range(src, dst, n_pairs, m);
+    }
+#endif
+    for (; i < n_pairs; i++) {
+        Complex a = load_complex(src, 2 * i);
+        Complex b = load_complex(src, 2 * i + 1);
+        store_complex(dst, 2 * i, add(multiply(m[0], a), multiply(m[1], b)));
+        store_complex(dst, 2 * i + 1, add(multiply(m[2], a), multiply(m[3], b)));
+    }
+}
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET size_t avx2_apply_2q_range_hoisted(
+    const char *s0, const char *s1, const char *s2, const char *s3,
+    char *p0, char *p1, char *p2, char *p3,
+    size_t count, const Complex m[16]
+)
+{
+    size_t i = 0;
+    const double *r0 = (const double *)(const void *)s0;
+    const double *r1 = (const double *)(const void *)s1;
+    const double *r2 = (const double *)(const void *)s2;
+    const double *r3 = (const double *)(const void *)s3;
+    double *d0 = (double *)(void *)p0;
+    double *d1 = (double *)(void *)p1;
+    double *d2 = (double *)(void *)p2;
+    double *d3 = (double *)(void *)p3;
+    for (; i + 2 <= count; i += 2, r0 += 4, r1 += 4, r2 += 4, r3 += 4,
+         d0 += 4, d1 += 4, d2 += 4, d3 += 4) {
+        __m256d a = _mm256_loadu_pd(r0);
+        __m256d b = _mm256_loadu_pd(r1);
+        __m256d c = _mm256_loadu_pd(r2);
+        __m256d d = _mm256_loadu_pd(r3);
+
+        __m256d a_swap = _mm256_permute_pd(a, 0x5);
+        __m256d b_swap = _mm256_permute_pd(b, 0x5);
+        __m256d c_swap = _mm256_permute_pd(c, 0x5);
+        __m256d d_swap = _mm256_permute_pd(d, 0x5);
+
+        __m256d out[4];
+        for (size_t row = 0; row < 4; row++) {
+            const Complex *mr = m + 4 * row;
+            __m256d t0 = avx2_cmul(a, a_swap, _mm256_set1_pd(mr[0].real), _mm256_set1_pd(mr[0].imag));
+            __m256d t1 = avx2_cmul(b, b_swap, _mm256_set1_pd(mr[1].real), _mm256_set1_pd(mr[1].imag));
+            __m256d t2 = avx2_cmul(c, c_swap, _mm256_set1_pd(mr[2].real), _mm256_set1_pd(mr[2].imag));
+            __m256d t3 = avx2_cmul(d, d_swap, _mm256_set1_pd(mr[3].real), _mm256_set1_pd(mr[3].imag));
+            out[row] = _mm256_add_pd(_mm256_add_pd(t0, t1), _mm256_add_pd(t2, t3));
+        }
+        _mm256_storeu_pd(d0, out[0]);
+        _mm256_storeu_pd(d1, out[1]);
+        _mm256_storeu_pd(d2, out[2]);
+        _mm256_storeu_pd(d3, out[3]);
+    }
+    return i;
+}
+#endif
+
+static inline void simd_apply_2q_range_hoisted(
+    const char *s0, const char *s1, const char *s2, const char *s3,
+    char *p0, char *p1, char *p2, char *p3,
+    size_t count, const Complex m[16]
+)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && count >= 2 &&
+        ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)s2 | (uintptr_t)s3 |
+           (uintptr_t)p0 | (uintptr_t)p1 | (uintptr_t)p2 | (uintptr_t)p3) & 7u) == 0u)) {
+        i = avx2_apply_2q_range_hoisted(s0, s1, s2, s3, p0, p1, p2, p3, count, m);
+    }
+#endif
+    for (; i < count; i++) {
+        Complex a = load_complex(s0, i);
+        Complex b = load_complex(s1, i);
+        Complex c = load_complex(s2, i);
+        Complex d = load_complex(s3, i);
+        Complex out0 = add(add(multiply(m[0], a), multiply(m[1], b)),
+                           add(multiply(m[2], c), multiply(m[3], d)));
+        Complex out1 = add(add(multiply(m[4], a), multiply(m[5], b)),
+                           add(multiply(m[6], c), multiply(m[7], d)));
+        Complex out2 = add(add(multiply(m[8], a), multiply(m[9], b)),
+                           add(multiply(m[10], c), multiply(m[11], d)));
+        Complex out3 = add(add(multiply(m[12], a), multiply(m[13], b)),
+                           add(multiply(m[14], c), multiply(m[15], d)));
+        store_complex(p0, i, out0);
+        store_complex(p1, i, out1);
+        store_complex(p2, i, out2);
+        store_complex(p3, i, out3);
+    }
+}
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET size_t avx2_probabilities_range(const char *src, char *dst, size_t count)
+{
+    size_t i = 0;
+    const double *sp = (const double *)(const void *)src;
+    double *dp = (double *)(void *)dst;
+    for (; i + 4 <= count; i += 4, sp += 8, dp += 4) {
+        __m256d v0 = _mm256_loadu_pd(sp);
+        __m256d v1 = _mm256_loadu_pd(sp + 4);
+        __m256d sq0 = _mm256_mul_pd(v0, v0);
+        __m256d sq1 = _mm256_mul_pd(v1, v1);
+        __m256d h = _mm256_hadd_pd(sq0, sq1);
+        __m256d p = _mm256_permute4x64_pd(h, 0xD8);
+        _mm256_storeu_pd(dp, p);
+    }
+    return i;
+}
+#endif
+
+static inline void simd_probabilities_range(const char *src, char *dst, size_t count)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && count >= 4 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        i = avx2_probabilities_range(src, dst, count);
+    }
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (count >= 2 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        const double *sp = (const double *)(const void *)src;
+        double *dp = (double *)(void *)dst;
+        for (; i + 2 <= count; i += 2, sp += 4, dp += 2) {
+            float64x2_t v0 = vld1q_f64(sp);
+            float64x2_t v1 = vld1q_f64(sp + 2);
+            float64x2_t sq0 = vmulq_f64(v0, v0);
+            float64x2_t sq1 = vmulq_f64(v1, v1);
+            vst1q_f64(dp, vpaddq_f64(sq0, sq1));
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        Complex v = load_complex(src, i);
+        store_double(dst, i, v.real * v.real + v.imag * v.imag);
+    }
+}
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET size_t avx2_diagonal_phase_range(
+    char *state_ptr, const char *re_ptr, const char *im_ptr, size_t count
+)
+{
+    size_t i = 0;
+    double *sp = (double *)(void *)state_ptr;
+    const double *rp = (const double *)(const void *)re_ptr;
+    const double *ip = (const double *)(const void *)im_ptr;
+    for (; i + 4 <= count; i += 4, sp += 8, rp += 4, ip += 4) {
+        __m256d r4 = _mm256_loadu_pd(rp);
+        __m256d i4 = _mm256_loadu_pd(ip);
+        __m256d pr01 = _mm256_permute4x64_pd(r4, 0x50);
+        __m256d pi01 = _mm256_permute4x64_pd(i4, 0x50);
+        __m256d pr23 = _mm256_permute4x64_pd(r4, 0xFA);
+        __m256d pi23 = _mm256_permute4x64_pd(i4, 0xFA);
+        __m256d z01 = _mm256_loadu_pd(sp);
+        __m256d z23 = _mm256_loadu_pd(sp + 4);
+        __m256d z01_swap = _mm256_permute_pd(z01, 0x5);
+        __m256d z23_swap = _mm256_permute_pd(z23, 0x5);
+        _mm256_storeu_pd(sp, avx2_cmul(z01, z01_swap, pr01, pi01));
+        _mm256_storeu_pd(sp + 4, avx2_cmul(z23, z23_swap, pr23, pi23));
+    }
+    for (; i + 2 <= count; i += 2, sp += 4, rp += 2, ip += 2) {
+        __m128d pr2 = _mm_loadu_pd(rp);
+        __m128d pi2 = _mm_loadu_pd(ip);
+        __m256d pr_bcast = _mm256_permute4x64_pd(_mm256_castpd128_pd256(pr2), 0x50);
+        __m256d pi_bcast = _mm256_permute4x64_pd(_mm256_castpd128_pd256(pi2), 0x50);
+        __m256d z = _mm256_loadu_pd(sp);
+        __m256d z_swap = _mm256_permute_pd(z, 0x5);
+        _mm256_storeu_pd(sp, avx2_cmul(z, z_swap, pr_bcast, pi_bcast));
+    }
+    return i;
+}
+#endif
+
+static inline void simd_diagonal_phase_range(
+    char *state_ptr, const char *re_ptr, const char *im_ptr, size_t count
+)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && count >= 2 && ((((uintptr_t)state_ptr | (uintptr_t)re_ptr | (uintptr_t)im_ptr) & 7u) == 0u)) {
+        i = avx2_diagonal_phase_range(state_ptr, re_ptr, im_ptr, count);
+    }
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (count >= 1 && ((((uintptr_t)state_ptr | (uintptr_t)re_ptr | (uintptr_t)im_ptr) & 7u) == 0u)) {
+        double *sp = (double *)(void *)state_ptr;
+        const double *rp = (const double *)(const void *)re_ptr;
+        const double *ip = (const double *)(const void *)im_ptr;
+        for (; i < count; i++, sp += 2, rp += 1, ip += 1) {
+            double pr = *rp;
+            double pi = *ip;
+            float64x2_t fr = vdupq_n_f64(pr);
+            const double fi_arr[2] = {-pi, pi};
+            float64x2_t fi_s = vld1q_f64(fi_arr);
+            float64x2_t v = vld1q_f64(sp);
+            float64x2_t v_swap = vextq_f64(v, v, 1);
+            vst1q_f64(sp, neon_cmul(v, v_swap, fr, fi_s));
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        Complex v = load_complex(state_ptr, i);
+        Complex p = {load_double(re_ptr, i), load_double(im_ptr, i)};
+        store_complex(state_ptr, i, multiply(v, p));
+    }
+}
+
+static inline uint32_t parity64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)(__builtin_parityll(x));
+#else
+    x ^= x >> 32;
+    x ^= x >> 16;
+    x ^= x >> 8;
+    x ^= x >> 4;
+    return (0x6996u >> (x & 15u)) & 1u;
+#endif
+}
+
+static inline uint64_t highest_bit64(uint64_t x)
+{
+    uint64_t p = 1;
+    while (x >>= 1) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static inline unsigned ctz_size(size_t x)
+{
+    unsigned c = 0;
+    while ((x & 1u) == 0u) {
+        x >>= 1;
+        c++;
+    }
+    return c;
+}
+
+static inline void neumaier_add(double *sum, double *comp, double val)
+{
+    double t = *sum + val;
+    if (fabs(*sum) >= fabs(val)) {
+        *comp += (*sum - t) + val;
+    } else {
+        *comp += (val - t) + *sum;
+    }
+    *sum = t;
+}
+
+static void apply_gate_row(
+    const char *state, char *output, size_t width, size_t first, size_t second,
+    const Complex *matrix, int allow_inner_omp
 )
 {
     const size_t dimension = second ? 4 : 2;
@@ -60,59 +640,1200 @@ static void apply_gate(
             sparse = 0;
         }
     }
-    for (size_t batch = 0; batch < rows; batch++) {
-        for (size_t major = 0; major < width; major += 2 * high) {
-            for (size_t middle = 0; middle < 2 * interior; middle += 2 * low) {
-                size_t base = major + middle;
-                if (sparse) {
-                    for (size_t row = 0; row < dimension; row++) {
-                        size_t column = (size_t)columns[row];
-                        const char *source = state + (base + offsets[column]) * sizeof(Complex);
-                        char *target = output + (base + offsets[row]) * sizeof(Complex);
-                        Complex factor = matrix[row * dimension + column];
-                        if (factor.real == 1 && factor.imag == 0) {
-                            memcpy(target, source, low * sizeof(Complex));
-                        } else {
-                            for (size_t i = 0; i < low; i++) {
-                                store_complex(target, i, multiply(factor, load_complex(source, i)));
+
+    if (!sparse && dimension == 2 && low == 1) {
+        const size_t n_pairs = width >> 1;
+#ifdef _OPENMP
+        if (allow_inner_omp && width >= OMP_WIDTH_THRESHOLD) {
+            const size_t n_chunks = (n_pairs + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+            #pragma omp parallel for schedule(static)
+            for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                size_t len = (n_pairs - off < SIMD_OMP_CHUNK) ? (n_pairs - off) : SIMD_OMP_CHUNK;
+                simd_apply_1q_lsb_range(
+                    state + (off * 2u) * sizeof(Complex),
+                    output + (off * 2u) * sizeof(Complex),
+                    len, matrix
+                );
+            }
+            return;
+        }
+#endif
+        simd_apply_1q_lsb_range(state, output, n_pairs, matrix);
+        return;
+    }
+
+    const size_t n_mid = second ? (interior / low) : 1;
+    const unsigned mid_shift = ctz_size(n_mid);
+    const size_t n_major = width / (2 * high);
+    const size_t n_blocks = n_major * n_mid;
+    const int par_blocks = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (n_blocks >= 4);
+    const int par_inner = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
+    (void)par_blocks;
+    (void)par_inner;
+
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+    for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+        size_t major = ((size_t)blk >> mid_shift) * (2 * high);
+        size_t middle = ((size_t)blk & (n_mid - 1)) * (2 * low);
+        size_t base = major + middle;
+        if (sparse) {
+            for (size_t row = 0; row < dimension; row++) {
+                size_t column = (size_t)columns[row];
+                const char *source = state + (base + offsets[column]) * sizeof(Complex);
+                char *target = output + (base + offsets[row]) * sizeof(Complex);
+                Complex factor = matrix[row * dimension + column];
+                if (factor.real == 1 && factor.imag == 0) {
+                    memcpy(target, source, low * sizeof(Complex));
+                } else {
+#ifdef _OPENMP
+                    if (par_inner) {
+                        const size_t n_chunks = (low + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                        #pragma omp parallel for schedule(static)
+                        for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                            size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                            size_t len = (low - off < SIMD_OMP_CHUNK) ? (low - off) : SIMD_OMP_CHUNK;
+                            simd_scale_complex_range(
+                                source + off * sizeof(Complex),
+                                target + off * sizeof(Complex),
+                                len, factor
+                            );
+                        }
+                    } else
+#endif
+                    {
+                        simd_scale_complex_range(source, target, low, factor);
+                    }
+                }
+            }
+        } else if (dimension == 2) {
+#ifdef _OPENMP
+            if (par_inner) {
+                const size_t n_chunks = (low + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                #pragma omp parallel for schedule(static)
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t len = (low - off < SIMD_OMP_CHUNK) ? (low - off) : SIMD_OMP_CHUNK;
+                    simd_apply_1q_range(
+                        state + (base + off) * sizeof(Complex),
+                        state + (base + first + off) * sizeof(Complex),
+                        output + (base + off) * sizeof(Complex),
+                        output + (base + first + off) * sizeof(Complex),
+                        len, matrix
+                    );
+                }
+            } else
+#endif
+            {
+                simd_apply_1q_range(
+                    state + base * sizeof(Complex),
+                    state + (base + first) * sizeof(Complex),
+                    output + base * sizeof(Complex),
+                    output + (base + first) * sizeof(Complex),
+                    low, matrix
+                );
+            }
+        } else {
+#ifdef _OPENMP
+            if (par_inner) {
+                const size_t n_chunks = (low + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                #pragma omp parallel for schedule(static)
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t len = (low - off < SIMD_OMP_CHUNK) ? (low - off) : SIMD_OMP_CHUNK;
+                    simd_apply_2q_range_hoisted(
+                        state + (base + offsets[0] + off) * sizeof(Complex),
+                        state + (base + offsets[1] + off) * sizeof(Complex),
+                        state + (base + offsets[2] + off) * sizeof(Complex),
+                        state + (base + offsets[3] + off) * sizeof(Complex),
+                        output + (base + offsets[0] + off) * sizeof(Complex),
+                        output + (base + offsets[1] + off) * sizeof(Complex),
+                        output + (base + offsets[2] + off) * sizeof(Complex),
+                        output + (base + offsets[3] + off) * sizeof(Complex),
+                        len, matrix
+                    );
+                }
+            } else
+#endif
+            {
+                simd_apply_2q_range_hoisted(
+                    state + (base + offsets[0]) * sizeof(Complex),
+                    state + (base + offsets[1]) * sizeof(Complex),
+                    state + (base + offsets[2]) * sizeof(Complex),
+                    state + (base + offsets[3]) * sizeof(Complex),
+                    output + (base + offsets[0]) * sizeof(Complex),
+                    output + (base + offsets[1]) * sizeof(Complex),
+                    output + (base + offsets[2]) * sizeof(Complex),
+                    output + (base + offsets[3]) * sizeof(Complex),
+                    low, matrix
+                );
+            }
+        }
+    }
+}
+
+static void apply_2q_row(
+    char *state, size_t width, size_t mask0, size_t mask1,
+    const Complex *matrix, int allow_inner_omp
+)
+{
+    const size_t offsets[4] = {0, mask1, mask0, mask0 | mask1};
+    const size_t low = mask0 < mask1 ? mask0 : mask1;
+    const size_t high = mask0 < mask1 ? mask1 : mask0;
+    const size_t n_mid = high / (2 * low);
+    const unsigned mid_shift = ctz_size(n_mid);
+    const size_t n_major = width / (2 * high);
+    const size_t n_blocks = n_major * n_mid;
+    const int par_blocks = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (n_blocks >= 4);
+    const int par_inner = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
+    (void)par_blocks;
+    (void)par_inner;
+
+    if (low == 1) {
+        const size_t o1 = offsets[1], o2 = offsets[2], o3 = offsets[3];
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+            size_t major = ((size_t)blk >> mid_shift) * (2 * high);
+            size_t middle = ((size_t)blk & (n_mid - 1)) * 2u;
+            size_t base = major + middle;
+            Complex a = load_complex(state, base);
+            Complex b = load_complex(state, base + o1);
+            Complex c = load_complex(state, base + o2);
+            Complex d = load_complex(state, base + o3);
+            Complex out0 = add(add(multiply(matrix[0], a), multiply(matrix[1], b)),
+                               add(multiply(matrix[2], c), multiply(matrix[3], d)));
+            Complex out1 = add(add(multiply(matrix[4], a), multiply(matrix[5], b)),
+                               add(multiply(matrix[6], c), multiply(matrix[7], d)));
+            Complex out2 = add(add(multiply(matrix[8], a), multiply(matrix[9], b)),
+                               add(multiply(matrix[10], c), multiply(matrix[11], d)));
+            Complex out3 = add(add(multiply(matrix[12], a), multiply(matrix[13], b)),
+                               add(multiply(matrix[14], c), multiply(matrix[15], d)));
+            store_complex(state, base, out0);
+            store_complex(state, base + o1, out1);
+            store_complex(state, base + o2, out2);
+            store_complex(state, base + o3, out3);
+        }
+        return;
+    }
+
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+    for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+        size_t major = ((size_t)blk >> mid_shift) * (2 * high);
+        size_t middle = ((size_t)blk & (n_mid - 1)) * (2 * low);
+        size_t base = major + middle;
+        char *p0 = state + (base + offsets[0]) * sizeof(Complex);
+        char *p1 = state + (base + offsets[1]) * sizeof(Complex);
+        char *p2 = state + (base + offsets[2]) * sizeof(Complex);
+        char *p3 = state + (base + offsets[3]) * sizeof(Complex);
+#ifdef _OPENMP
+        if (par_inner) {
+            const size_t n_chunks = (low + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+            #pragma omp parallel for schedule(static)
+            for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                size_t len = (low - off < SIMD_OMP_CHUNK) ? (low - off) : SIMD_OMP_CHUNK;
+                size_t byte_off = off * sizeof(Complex);
+                simd_apply_2q_range_hoisted(
+                    p0 + byte_off, p1 + byte_off, p2 + byte_off, p3 + byte_off,
+                    p0 + byte_off, p1 + byte_off, p2 + byte_off, p3 + byte_off,
+                    len, matrix
+                );
+            }
+        } else
+#endif
+        {
+            simd_apply_2q_range_hoisted(
+                p0, p1, p2, p3, p0, p1, p2, p3, low, matrix
+            );
+        }
+    }
+}
+
+static void apply_3q_row(
+    const char *state, char *output, size_t width,
+    size_t mask0, size_t mask1, size_t mask2, const Complex *matrix, int allow_inner_omp
+)
+{
+    size_t s0 = mask0, s1 = mask1, s2 = mask2, tmp;
+    if (s0 > s1) { tmp = s0; s0 = s1; s1 = tmp; }
+    if (s1 > s2) { tmp = s1; s1 = s2; s2 = tmp; }
+    if (s0 > s1) { tmp = s0; s0 = s1; s1 = tmp; }
+
+    const size_t offsets[8] = {
+        0, mask2, mask1, mask1 | mask2,
+        mask0, mask0 | mask2, mask0 | mask1, mask0 | mask1 | mask2
+    };
+    const size_t n_lower = s1 / (2 * s0);
+    const size_t n_upper = s2 / (2 * s1);
+    const size_t n_major = width / (2 * s2);
+    const unsigned lower_shift = ctz_size(n_lower);
+    const unsigned upper_shift = ctz_size(n_upper);
+    const size_t n_blocks = n_major * n_upper * n_lower;
+    const int par_blocks = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (n_blocks >= 4);
+    const int par_inner = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
+    (void)par_blocks;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+    for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+        size_t b_u = (size_t)blk;
+        size_t lower = (b_u & (n_lower - 1)) * (2 * s0);
+        b_u >>= lower_shift;
+        size_t upper = (b_u & (n_upper - 1)) * (2 * s1);
+        b_u >>= upper_shift;
+        size_t major = b_u * (2 * s2);
+        size_t base = major + upper + lower;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+        for (int64_t i = 0; i < (int64_t)s0; i++) {
+            Complex v[8];
+            for (size_t k = 0; k < 8; k++) {
+                v[k] = load_complex(state, base + (size_t)i + offsets[k]);
+            }
+            for (size_t r = 0; r < 8; r++) {
+                const Complex *m = matrix + 8 * r;
+                Complex acc = {0.0, 0.0};
+                for (size_t c = 0; c < 8; c++) {
+                    acc.real += m[c].real * v[c].real - m[c].imag * v[c].imag;
+                    acc.imag += m[c].real * v[c].imag + m[c].imag * v[c].real;
+                }
+                store_complex(output, base + (size_t)i + offsets[r], acc);
+            }
+        }
+    }
+}
+
+static void apply_4q_row(
+    char *state, size_t width,
+    size_t mask0, size_t mask1, size_t mask2, size_t mask3,
+    const Complex *matrix, int allow_inner_omp
+)
+{
+    size_t s0 = mask0, s1 = mask1, s2 = mask2, s3 = mask3, tmp;
+    if (s0 > s1) { tmp = s0; s0 = s1; s1 = tmp; }
+    if (s2 > s3) { tmp = s2; s2 = s3; s3 = tmp; }
+    if (s0 > s2) { tmp = s0; s0 = s2; s2 = tmp; }
+    if (s1 > s3) { tmp = s1; s1 = s3; s3 = tmp; }
+    if (s1 > s2) { tmp = s1; s1 = s2; s2 = tmp; }
+
+    const size_t offsets[16] = {
+        0,
+        mask3,
+        mask2,
+        mask2 | mask3,
+        mask1,
+        mask1 | mask3,
+        mask1 | mask2,
+        mask1 | mask2 | mask3,
+        mask0,
+        mask0 | mask3,
+        mask0 | mask2,
+        mask0 | mask2 | mask3,
+        mask0 | mask1,
+        mask0 | mask1 | mask3,
+        mask0 | mask1 | mask2,
+        mask0 | mask1 | mask2 | mask3
+    };
+    const size_t n_b0 = s1 / (2 * s0);
+    const size_t n_b1 = s2 / (2 * s1);
+    const size_t n_b2 = s3 / (2 * s2);
+    const size_t n_b3 = width / (2 * s3);
+    const unsigned shift0 = ctz_size(n_b0);
+    const unsigned shift1 = ctz_size(n_b1);
+    const unsigned shift2 = ctz_size(n_b2);
+    const size_t n_blocks = n_b3 * n_b2 * n_b1 * n_b0;
+    const int par_blocks = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (n_blocks >= 4);
+    const int par_inner = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
+    (void)par_blocks;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+    for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+        size_t b_u = (size_t)blk;
+        size_t off0 = (b_u & (n_b0 - 1)) * (2 * s0);
+        b_u >>= shift0;
+        size_t off1 = (b_u & (n_b1 - 1)) * (2 * s1);
+        b_u >>= shift1;
+        size_t off2 = (b_u & (n_b2 - 1)) * (2 * s2);
+        b_u >>= shift2;
+        size_t off3 = b_u * (2 * s3);
+        size_t base = off3 + off2 + off1 + off0;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+        for (int64_t i = 0; i < (int64_t)s0; i++) {
+            double vr[16], vi[16];
+            size_t idx = base + (size_t)i;
+            for (size_t k = 0; k < 16; k++) {
+                Complex val = load_complex(state, idx + offsets[k]);
+                vr[k] = val.real;
+                vi[k] = val.imag;
+            }
+            for (size_t r = 0; r < 16; r++) {
+                const Complex *m = matrix + 16 * r;
+                double ar = 0.0, ai = 0.0;
+                for (size_t c = 0; c < 16; c++) {
+                    ar += m[c].real * vr[c] - m[c].imag * vi[c];
+                    ai += m[c].real * vi[c] + m[c].imag * vr[c];
+                }
+                Complex out_val = {ar, ai};
+                store_complex(state, idx + offsets[r], out_val);
+            }
+        }
+    }
+}
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET void avx2_apply_rz_lsb_range(char *row_state, size_t n_pairs, double c, double s)
+{
+    size_t i = 0;
+    const __m256d pr = _mm256_set1_pd(c);
+    const __m256d pi = _mm256_set_pd(s, s, -s, -s);
+    double *sp = (double *)(void *)row_state;
+    for (; i + 2 <= n_pairs; i += 2, sp += 8) {
+        __m256d v0 = _mm256_loadu_pd(sp);
+        __m256d v1 = _mm256_loadu_pd(sp + 4);
+        __m256d v0_swap = _mm256_permute_pd(v0, 0x5);
+        __m256d v1_swap = _mm256_permute_pd(v1, 0x5);
+        _mm256_storeu_pd(sp, avx2_cmul(v0, v0_swap, pr, pi));
+        _mm256_storeu_pd(sp + 4, avx2_cmul(v1, v1_swap, pr, pi));
+    }
+    for (; i < n_pairs; i++, sp += 4) {
+        __m256d v = _mm256_loadu_pd(sp);
+        __m256d v_swap = _mm256_permute_pd(v, 0x5);
+        _mm256_storeu_pd(sp, avx2_cmul(v, v_swap, pr, pi));
+    }
+}
+#endif
+
+static inline void simd_apply_rz_lsb_range(char *row_state, size_t n_pairs, double c, double s)
+{
+    size_t i = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma() && n_pairs >= 1 && (((uintptr_t)row_state & 7u) == 0u)) {
+        avx2_apply_rz_lsb_range(row_state, n_pairs, c, s);
+        return;
+    }
+#endif
+    const Complex p0 = {c, -s};
+    const Complex p1 = {c, s};
+    for (; i < n_pairs; i++) {
+        store_complex(row_state, 2 * i, multiply(p0, load_complex(row_state, 2 * i)));
+        store_complex(row_state, 2 * i + 1, multiply(p1, load_complex(row_state, 2 * i + 1)));
+    }
+}
+
+static void apply_rz_kernel(
+    char *state, size_t width, size_t rows, size_t mask,
+    const char *angles_buf, int batched_angles, double scalar_angle
+)
+{
+    const size_t row_bytes = width * sizeof(Complex);
+    const int par_rows = should_par_rows(rows, width, OMP_DIAG_TOTAL_THRESHOLD);
+    const int allow_inner = !par_rows;
+    const size_t n_blocks = width / (2 * mask);
+    const int par_blocks = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (n_blocks >= 4);
+    const int par_inner = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
+    double sc_c = 1.0, sc_s = 0.0;
+    if (!batched_angles) {
+        double half = 0.5 * scalar_angle;
+        sc_c = cos(half);
+        sc_s = sin(half);
+    }
+    (void)par_rows;
+    (void)par_blocks;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+    for (int64_t b = 0; b < (int64_t)rows; b++) {
+        char *row_state = state + (size_t)b * row_bytes;
+        double c = sc_c, s = sc_s;
+        if (batched_angles) {
+            double half = 0.5 * load_double(angles_buf, (size_t)b);
+            c = cos(half);
+            s = sin(half);
+        }
+        if (mask == 1) {
+#ifdef _OPENMP
+            if (par_blocks) {
+                const size_t n_chunks = (n_blocks + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                #pragma omp parallel for schedule(static)
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t len = (n_blocks - off < SIMD_OMP_CHUNK) ? (n_blocks - off) : SIMD_OMP_CHUNK;
+                    simd_apply_rz_lsb_range(row_state + (off * 2u) * sizeof(Complex), len, c, s);
+                }
+            } else
+#endif
+            {
+                simd_apply_rz_lsb_range(row_state, n_blocks, c, s);
+            }
+            continue;
+        }
+        Complex p0 = {c, -s};
+        Complex p1 = {c, s};
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+            size_t major = (size_t)blk * (2 * mask);
+#ifdef _OPENMP
+            if (par_inner) {
+                const size_t n_chunks = (mask + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                #pragma omp parallel for schedule(static)
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t len = (mask - off < SIMD_OMP_CHUNK) ? (mask - off) : SIMD_OMP_CHUNK;
+                    char *p0_ptr = row_state + (major + off) * sizeof(Complex);
+                    char *p1_ptr = row_state + (major + mask + off) * sizeof(Complex);
+                    simd_scale_complex_range(p0_ptr, p0_ptr, len, p0);
+                    simd_scale_complex_range(p1_ptr, p1_ptr, len, p1);
+                }
+            } else
+#endif
+            {
+                char *p0_ptr = row_state + major * sizeof(Complex);
+                char *p1_ptr = row_state + (major + mask) * sizeof(Complex);
+                simd_scale_complex_range(p0_ptr, p0_ptr, mask, p0);
+                simd_scale_complex_range(p1_ptr, p1_ptr, mask, p1);
+            }
+        }
+    }
+}
+
+static void apply_rzz_kernel(
+    char *state, size_t width, size_t rows, size_t mask_a, size_t mask_b,
+    const char *angles_buf, int batched_angles, double scalar_angle
+)
+{
+    const size_t low = mask_a < mask_b ? mask_a : mask_b;
+    const size_t high = mask_a < mask_b ? mask_b : mask_a;
+    const size_t quad = low | high;
+    const size_t row_bytes = width * sizeof(Complex);
+    const size_t n_mid = high / (2 * low);
+    const unsigned mid_shift = ctz_size(n_mid);
+    const size_t n_blocks = (width / (2 * high)) * n_mid;
+    const int par_rows = should_par_rows(rows, width, OMP_DIAG_TOTAL_THRESHOLD);
+    const int allow_inner = !par_rows;
+    const int par_blocks = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (n_blocks >= 4);
+    const int par_inner = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
+    Complex sc_p0 = {1.0, 0.0}, sc_p1 = {1.0, 0.0};
+    if (!batched_angles) {
+        double half = 0.5 * scalar_angle;
+        double c = cos(half);
+        double s = sin(half);
+        sc_p0.real = c; sc_p0.imag = -s;
+        sc_p1.real = c; sc_p1.imag = s;
+    }
+    (void)par_rows;
+    (void)par_blocks;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+    for (int64_t b = 0; b < (int64_t)rows; b++) {
+        char *row_state = state + (size_t)b * row_bytes;
+        Complex p0 = sc_p0;
+        Complex p1 = sc_p1;
+        if (batched_angles) {
+            double half = 0.5 * load_double(angles_buf, (size_t)b);
+            double c = cos(half);
+            double s = sin(half);
+            p0.real = c; p0.imag = -s;
+            p1.real = c; p1.imag = s;
+        }
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+            size_t major = ((size_t)blk >> mid_shift) * (2 * high);
+            size_t mid = ((size_t)blk & (n_mid - 1)) * (2 * low);
+            size_t base = major + mid;
+#ifdef _OPENMP
+            if (par_inner) {
+                const size_t n_chunks = (low + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                #pragma omp parallel for schedule(static)
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t len = (low - off < SIMD_OMP_CHUNK) ? (low - off) : SIMD_OMP_CHUNK;
+                    char *q00 = row_state + (base + off) * sizeof(Complex);
+                    char *q01 = row_state + (base + low + off) * sizeof(Complex);
+                    char *q10 = row_state + (base + high + off) * sizeof(Complex);
+                    char *q11 = row_state + (base + quad + off) * sizeof(Complex);
+                    simd_scale_complex_range(q00, q00, len, p0);
+                    simd_scale_complex_range(q01, q01, len, p1);
+                    simd_scale_complex_range(q10, q10, len, p1);
+                    simd_scale_complex_range(q11, q11, len, p0);
+                }
+            } else
+#endif
+            {
+                char *q00 = row_state + base * sizeof(Complex);
+                char *q01 = row_state + (base + low) * sizeof(Complex);
+                char *q10 = row_state + (base + high) * sizeof(Complex);
+                char *q11 = row_state + (base + quad) * sizeof(Complex);
+                simd_scale_complex_range(q00, q00, low, p0);
+                simd_scale_complex_range(q01, q01, low, p1);
+                simd_scale_complex_range(q10, q10, low, p1);
+                simd_scale_complex_range(q11, q11, low, p0);
+            }
+        }
+    }
+}
+
+static void apply_cz_kernel(char *state, size_t width, size_t rows, size_t mask_a, size_t mask_b)
+{
+    const size_t low = mask_a < mask_b ? mask_a : mask_b;
+    const size_t high = mask_a < mask_b ? mask_b : mask_a;
+    const size_t quad = low | high;
+    const size_t row_bytes = width * sizeof(Complex);
+    const size_t n_mid = high / (2 * low);
+    const unsigned mid_shift = ctz_size(n_mid);
+    const size_t n_blocks = (width / (2 * high)) * n_mid;
+    const int par_rows = should_par_rows(rows, width, OMP_DIAG_TOTAL_THRESHOLD);
+    const int allow_inner = !par_rows;
+    const int par_blocks = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (n_blocks >= 4);
+    const int par_inner = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
+    (void)par_rows;
+    (void)par_blocks;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+    for (int64_t b = 0; b < (int64_t)rows; b++) {
+        char *row_state = state + (size_t)b * row_bytes;
+        if (low == 1) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+            for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+                size_t major = ((size_t)blk >> mid_shift) * (2 * high);
+                size_t mid = ((size_t)blk & (n_mid - 1)) * 2u;
+                size_t idx = major + mid + quad;
+                Complex v = load_complex(row_state, idx);
+                v.real = -v.real;
+                v.imag = -v.imag;
+                store_complex(row_state, idx, v);
+            }
+            continue;
+        }
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t blk = 0; blk < (int64_t)n_blocks; blk++) {
+            size_t major = ((size_t)blk >> mid_shift) * (2 * high);
+            size_t mid = ((size_t)blk & (n_mid - 1)) * (2 * low);
+            size_t base = major + mid + quad;
+#ifdef _OPENMP
+            if (par_inner) {
+                const size_t n_chunks = (low + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                #pragma omp parallel for schedule(static)
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t len = (low - off < SIMD_OMP_CHUNK) ? (low - off) : SIMD_OMP_CHUNK;
+                    simd_negate_complex_range(row_state + (base + off) * sizeof(Complex), len);
+                }
+            } else
+#endif
+            {
+                simd_negate_complex_range(row_state + base * sizeof(Complex), low);
+            }
+        }
+    }
+}
+
+static void apply_diagonal_block_kernel(
+    char *state, size_t width, size_t rows,
+    const char *ones_buf, const char *a_buf, const char *b_buf,
+    const char *cos_buf, const char *sin_buf,
+    size_t num_gates, int batched_phases
+)
+{
+    const size_t row_bytes = width * sizeof(Complex);
+    const int par_rows = (rows >= 4) && (rows * width >= OMP_TOTAL_THRESHOLD);
+    const int par_inner = (!par_rows) && (width >= OMP_WIDTH_THRESHOLD);
+    (void)par_rows;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+    for (int64_t b = 0; b < (int64_t)rows; b++) {
+        char *row_state = state + (size_t)b * row_bytes;
+        const size_t phase_off = batched_phases ? (size_t)b * num_gates : 0;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+        for (int64_t i = 0; i < (int64_t)width; i++) {
+            uint64_t idx = (uint64_t)i;
+            double pr = 1.0, pi = 0.0;
+            for (size_t k = 0; k < num_gates; k++) {
+                uint64_t om = load_u64(ones_buf, k);
+                if ((idx & om) == om) {
+                    double c = load_double(cos_buf, phase_off + k);
+                    double s = load_double(sin_buf, phase_off + k);
+                    uint64_t am = load_u64(a_buf, k);
+                    if (am) {
+                        uint64_t bm = load_u64(b_buf, k);
+                        int neg = (((idx & am) == 0) == ((idx & bm) == 0));
+                        if (neg) {
+                            s = -s;
+                        }
+                    }
+                    double nr = pr * c - pi * s;
+                    double ni = pr * s + pi * c;
+                    pr = nr;
+                    pi = ni;
+                }
+            }
+            Complex v = load_complex(row_state, (size_t)i);
+            Complex out = {v.real * pr - v.imag * pi, v.real * pi + v.imag * pr};
+            store_complex(row_state, (size_t)i, out);
+        }
+    }
+}
+
+static void pauli_expectation_kernel(
+    const char *state, size_t width, size_t rows,
+    const char *flip_buf, const char *sign_buf, const char *y_buf,
+    size_t num_terms, char *out_buf
+)
+{
+    const size_t row_bytes = width * sizeof(Complex);
+    const int par_rows = (rows >= 4) && (rows * width >= OMP_TOTAL_THRESHOLD);
+    const int par_inner = (!par_rows) && (width >= OMP_WIDTH_THRESHOLD);
+    (void)par_rows;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+    for (int64_t b = 0; b < (int64_t)rows; b++) {
+        const char *row_state = state + (size_t)b * row_bytes;
+        size_t m = 0;
+        while (m < num_terms) {
+            uint64_t flip = load_u64(flip_buf, m);
+            size_t grp_end = m + 1;
+            while (grp_end < num_terms && (grp_end - m) < 8 && load_u64(flip_buf, grp_end) == flip) {
+                grp_end++;
+            }
+            size_t grp_len = grp_end - m;
+            uint64_t signs[8];
+            uint32_t y_cnts[8];
+            double sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            double comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (size_t g = 0; g < grp_len; g++) {
+                signs[g] = load_u64(sign_buf, m + g);
+                y_cnts[g] = load_u32(y_buf, m + g);
+            }
+            if (flip == 0) {
+#ifdef _OPENMP
+                if (par_inner) {
+                    #pragma omp parallel
+                    {
+                        double t_sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        double t_comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t idx = 0; idx < (int64_t)width; idx++) {
+                            Complex v = load_complex(row_state, (size_t)idx);
+                            double prob = v.real * v.real + v.imag * v.imag;
+                            for (size_t g = 0; g < grp_len; g++) {
+                                double val = parity64((uint64_t)idx & signs[g]) ? -prob : prob;
+                                neumaier_add(&t_sums[g], &t_comps[g], val);
+                            }
+                        }
+                        #pragma omp critical
+                        {
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&sums[g], &comps[g], t_sums[g]);
+                                neumaier_add(&sums[g], &comps[g], t_comps[g]);
                             }
                         }
                     }
-                } else if (dimension == 2) {
-                    for (size_t i = base; i < base + low; i++) {
-                        Complex a = load_complex(state, i);
-                        Complex b = load_complex(state, i + first);
-                        store_complex(output, i, add(multiply(matrix[0], a), multiply(matrix[1], b)));
-                        store_complex(
-                            output, i + first, add(multiply(matrix[2], a), multiply(matrix[3], b))
-                        );
+                } else
+#endif
+                {
+                    for (size_t idx = 0; idx < width; idx++) {
+                        Complex v = load_complex(row_state, idx);
+                        double prob = v.real * v.real + v.imag * v.imag;
+                        for (size_t g = 0; g < grp_len; g++) {
+                            double val = parity64((uint64_t)idx & signs[g]) ? -prob : prob;
+                            neumaier_add(&sums[g], &comps[g], val);
+                        }
                     }
-                } else {
-                    for (size_t i = base; i < base + low; i++) {
-                        Complex a = load_complex(state, i);
-                        Complex b = load_complex(state, i + offsets[1]);
-                        Complex c = load_complex(state, i + offsets[2]);
-                        Complex d = load_complex(state, i + offsets[3]);
-                        for (size_t row = 0; row < 4; row++) {
-                            const Complex *m = matrix + 4 * row;
-                            Complex value = add(
-                                add(multiply(m[0], a), multiply(m[1], b)),
-                                add(multiply(m[2], c), multiply(m[3], d))
-                            );
-                            store_complex(output, i + offsets[row], value);
+                }
+            } else {
+                uint64_t pivot = highest_bit64(flip);
+                uint64_t low_mask = pivot - 1;
+                size_t half = width >> 1;
+                double scales[8];
+                int odd_y[8];
+                for (size_t g = 0; g < grp_len; g++) {
+                    odd_y[g] = (int)(y_cnts[g] & 1u);
+                    scales[g] = (y_cnts[g] & 2u) ? -2.0 : 2.0;
+                }
+#ifdef _OPENMP
+                if (par_inner) {
+                    #pragma omp parallel
+                    {
+                        double t_sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        double t_comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t k = 0; k < (int64_t)half; k++) {
+                            uint64_t ku = (uint64_t)k;
+                            uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+                            uint64_t partner = idx ^ flip;
+                            Complex a = load_complex(row_state, (size_t)idx);
+                            Complex bp = load_complex(row_state, (size_t)partner);
+                            double re = bp.real * a.real + bp.imag * a.imag;
+                            double im = bp.real * a.imag - bp.imag * a.real;
+                            for (size_t g = 0; g < grp_len; g++) {
+                                double term = odd_y[g] ? -im : re;
+                                double val = scales[g] * term;
+                                if (parity64(idx & signs[g])) {
+                                    val = -val;
+                                }
+                                neumaier_add(&t_sums[g], &t_comps[g], val);
+                            }
+                        }
+                        #pragma omp critical
+                        {
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&sums[g], &comps[g], t_sums[g]);
+                                neumaier_add(&sums[g], &comps[g], t_comps[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (size_t k = 0; k < half; k++) {
+                        uint64_t ku = (uint64_t)k;
+                        uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+                        uint64_t partner = idx ^ flip;
+                        Complex a = load_complex(row_state, (size_t)idx);
+                        Complex bp = load_complex(row_state, (size_t)partner);
+                        double re = bp.real * a.real + bp.imag * a.imag;
+                        double im = bp.real * a.imag - bp.imag * a.real;
+                        for (size_t g = 0; g < grp_len; g++) {
+                            double term = odd_y[g] ? -im : re;
+                            double val = scales[g] * term;
+                            if (parity64(idx & signs[g])) {
+                                val = -val;
+                            }
+                            neumaier_add(&sums[g], &comps[g], val);
                         }
                     }
                 }
             }
+            for (size_t g = 0; g < grp_len; g++) {
+                store_double(out_buf, (size_t)b * num_terms + m + g, sums[g] + comps[g]);
+            }
+            m = grp_end;
         }
-        state += width * sizeof(Complex);
-        output += width * sizeof(Complex);
     }
+}
+
+static void pauli_inner_product_kernel(
+    const char *bra_state, const char *ket_state, size_t width, size_t rows,
+    const char *flip_buf, const char *sign_buf, const char *y_buf,
+    size_t num_terms, char *out_re_buf, char *out_im_buf
+)
+{
+    const size_t row_bytes = width * sizeof(Complex);
+    const int par_rows = (rows >= 4) && (rows * width >= OMP_TOTAL_THRESHOLD);
+    const int par_inner = (!par_rows) && (width >= OMP_WIDTH_THRESHOLD);
+    (void)par_rows;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+    for (int64_t b = 0; b < (int64_t)rows; b++) {
+        const char *row_bra = bra_state + (size_t)b * row_bytes;
+        const char *row_ket = ket_state + (size_t)b * row_bytes;
+        size_t m = 0;
+        while (m < num_terms) {
+            uint64_t flip = load_u64(flip_buf, m);
+            size_t grp_end = m + 1;
+            while (grp_end < num_terms && (grp_end - m) < 8 && load_u64(flip_buf, grp_end) == flip) {
+                grp_end++;
+            }
+            size_t grp_len = grp_end - m;
+            uint64_t signs[8];
+            uint32_t y_cnts[8];
+            double re_s[8] = {0}, re_c[8] = {0}, im_s[8] = {0}, im_c[8] = {0};
+            for (size_t g = 0; g < grp_len; g++) {
+                signs[g] = load_u64(sign_buf, m + g);
+                y_cnts[g] = load_u32(y_buf, m + g);
+            }
+            if (flip == 0) {
+#ifdef _OPENMP
+                if (par_inner) {
+                    #pragma omp parallel
+                    {
+                        double tr_s[8] = {0}, tr_c[8] = {0}, ti_s[8] = {0}, ti_c[8] = {0};
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t idx = 0; idx < (int64_t)width; idx++) {
+                            Complex la = load_complex(row_bra, (size_t)idx);
+                            Complex ps = load_complex(row_ket, (size_t)idx);
+                            double zr = la.real * ps.real + la.imag * ps.imag;
+                            double zi = la.real * ps.imag - la.imag * ps.real;
+                            for (size_t g = 0; g < grp_len; g++) {
+                                uint32_t neg = parity64((uint64_t)idx & signs[g]);
+                                neumaier_add(&tr_s[g], &tr_c[g], neg ? -zr : zr);
+                                neumaier_add(&ti_s[g], &ti_c[g], neg ? -zi : zi);
+                            }
+                        }
+                        #pragma omp critical
+                        {
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&re_s[g], &re_c[g], tr_s[g]);
+                                neumaier_add(&re_s[g], &re_c[g], tr_c[g]);
+                                neumaier_add(&im_s[g], &im_c[g], ti_s[g]);
+                                neumaier_add(&im_s[g], &im_c[g], ti_c[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (size_t idx = 0; idx < width; idx++) {
+                        Complex la = load_complex(row_bra, idx);
+                        Complex ps = load_complex(row_ket, idx);
+                        double zr = la.real * ps.real + la.imag * ps.imag;
+                        double zi = la.real * ps.imag - la.imag * ps.real;
+                        for (size_t g = 0; g < grp_len; g++) {
+                            uint32_t neg = parity64((uint64_t)idx & signs[g]);
+                            neumaier_add(&re_s[g], &re_c[g], neg ? -zr : zr);
+                            neumaier_add(&im_s[g], &im_c[g], neg ? -zi : zi);
+                        }
+                    }
+                }
+            } else {
+                uint64_t pivot = highest_bit64(flip);
+                uint64_t low_mask = pivot - 1;
+                size_t half = width >> 1;
+                int odd_y[8];
+                for (size_t g = 0; g < grp_len; g++) {
+                    odd_y[g] = (int)(y_cnts[g] & 1u);
+                }
+#ifdef _OPENMP
+                if (par_inner) {
+                    #pragma omp parallel
+                    {
+                        double tr_s[8] = {0}, tr_c[8] = {0}, ti_s[8] = {0}, ti_c[8] = {0};
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t k = 0; k < (int64_t)half; k++) {
+                            uint64_t ku = (uint64_t)k;
+                            uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+                            uint64_t partner = idx ^ flip;
+                            Complex la = load_complex(row_bra, (size_t)idx);
+                            Complex lb = load_complex(row_bra, (size_t)partner);
+                            Complex pa = load_complex(row_ket, (size_t)idx);
+                            Complex pb = load_complex(row_ket, (size_t)partner);
+                            double z0r = lb.real * pa.real + lb.imag * pa.imag;
+                            double z0i = lb.real * pa.imag - lb.imag * pa.real;
+                            double z1r = la.real * pb.real + la.imag * pb.imag;
+                            double z1i = la.real * pb.imag - la.imag * pb.real;
+                            double sum_r = z0r + z1r, sum_i = z0i + z1i;
+                            double dif_r = z0r - z1r, dif_i = z0i - z1i;
+                            for (size_t g = 0; g < grp_len; g++) {
+                                double vr = odd_y[g] ? dif_r : sum_r;
+                                double vi = odd_y[g] ? dif_i : sum_i;
+                                if (parity64(idx & signs[g])) {
+                                    vr = -vr;
+                                    vi = -vi;
+                                }
+                                neumaier_add(&tr_s[g], &tr_c[g], vr);
+                                neumaier_add(&ti_s[g], &ti_c[g], vi);
+                            }
+                        }
+                        #pragma omp critical
+                        {
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&re_s[g], &re_c[g], tr_s[g]);
+                                neumaier_add(&re_s[g], &re_c[g], tr_c[g]);
+                                neumaier_add(&im_s[g], &im_c[g], ti_s[g]);
+                                neumaier_add(&im_s[g], &im_c[g], ti_c[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (size_t k = 0; k < half; k++) {
+                        uint64_t ku = (uint64_t)k;
+                        uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+                        uint64_t partner = idx ^ flip;
+                        Complex la = load_complex(row_bra, (size_t)idx);
+                        Complex lb = load_complex(row_bra, (size_t)partner);
+                        Complex pa = load_complex(row_ket, (size_t)idx);
+                        Complex pb = load_complex(row_ket, (size_t)partner);
+                        double z0r = lb.real * pa.real + lb.imag * pa.imag;
+                        double z0i = lb.real * pa.imag - lb.imag * pa.real;
+                        double z1r = la.real * pb.real + la.imag * pb.imag;
+                        double z1i = la.real * pb.imag - la.imag * pb.real;
+                        double sum_r = z0r + z1r, sum_i = z0i + z1i;
+                        double dif_r = z0r - z1r, dif_i = z0i - z1i;
+                        for (size_t g = 0; g < grp_len; g++) {
+                            double vr = odd_y[g] ? dif_r : sum_r;
+                            double vi = odd_y[g] ? dif_i : sum_i;
+                            if (parity64(idx & signs[g])) {
+                                vr = -vr;
+                                vi = -vi;
+                            }
+                            neumaier_add(&re_s[g], &re_c[g], vr);
+                            neumaier_add(&im_s[g], &im_c[g], vi);
+                        }
+                    }
+                }
+            }
+            for (size_t g = 0; g < grp_len; g++) {
+                double sr = re_s[g] + re_c[g];
+                double si = im_s[g] + im_c[g];
+                double out_r, out_i;
+                switch (y_cnts[g] & 3u) {
+                    case 0: out_r = sr; out_i = si; break;
+                    case 1: out_r = -si; out_i = sr; break;
+                    case 2: out_r = -sr; out_i = -si; break;
+                    default: out_r = si; out_i = -sr; break;
+                }
+                store_double(out_re_buf, (size_t)b * num_terms + m + g, out_r);
+                store_double(out_im_buf, (size_t)b * num_terms + m + g, out_i);
+            }
+            m = grp_end;
+        }
+    }
+}
+
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static inline OPENQML_AVX2_TARGET double hsum_m256d(__m256d v)
+{
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    __m128d s = _mm_add_pd(lo, hi);
+    __m128d shuf = _mm_unpackhi_pd(s, s);
+    return _mm_cvtsd_f64(_mm_add_sd(s, shuf));
+}
+#endif
+
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET void avx2_expectation_pauli_z_chunk(
+    const char *row_state, size_t start, size_t end,
+    const uint64_t masks[8], size_t grp_len, double out_vals[8]
+)
+{
+    static const double s_table[4][4] = {
+        { 1.0,  1.0,  1.0,  1.0},
+        { 1.0,  1.0, -1.0, -1.0},
+        { 1.0, -1.0,  1.0, -1.0},
+        { 1.0, -1.0, -1.0,  1.0}
+    };
+    const __m256d vsign = _mm256_set1_pd(-0.0);
+    __m256d sign_even[8];
+    __m256d sign_odd[8];
+    __m256d acc[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        sign_even[g] = _mm256_loadu_pd(s_table[masks[g] & 3u]);
+        sign_odd[g] = _mm256_xor_pd(sign_even[g], vsign);
+        acc[g] = _mm256_setzero_pd();
+        hi_masks[g] = masks[g] & ~(uint64_t)3u;
+    }
+    const double *sp = (const double *)(const void *)(row_state + start * sizeof(Complex));
+    for (size_t idx = start; idx < end; idx += 4, sp += 8) {
+        __m256d v0 = _mm256_loadu_pd(sp);
+        __m256d v1 = _mm256_loadu_pd(sp + 4);
+        __m256d sq0 = _mm256_mul_pd(v0, v0);
+        __m256d sq1 = _mm256_mul_pd(v1, v1);
+        __m256d probs = _mm256_hadd_pd(sq0, sq1);
+        for (size_t g = 0; g < grp_len; g++) {
+            __m256d sv = parity64((uint64_t)idx & hi_masks[g]) ? sign_odd[g] : sign_even[g];
+            acc[g] = _mm256_add_pd(acc[g], _mm256_mul_pd(probs, sv));
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_vals[g] = hsum_m256d(acc[g]);
+    }
+}
+#endif
+
+static void expectation_pauli_z_kernel(
+    const char *state, size_t width, size_t rows,
+    const char *mask_buf, size_t num_masks, char *out_buf
+)
+{
+    const size_t row_bytes = width * sizeof(Complex);
+    const int par_rows = should_par_rows(rows, width, OMP_Z_TOTAL_THRESHOLD);
+    const int par_inner = (!par_rows) && (width >= OMP_Z_TOTAL_THRESHOLD);
+    (void)par_rows;
+    (void)par_inner;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+    for (int64_t b = 0; b < (int64_t)rows; b++) {
+        const char *row_state = state + (size_t)b * row_bytes;
+        for (size_t m = 0; m < num_masks; m += 8) {
+            size_t grp_len = (num_masks - m < 8) ? (num_masks - m) : 8;
+            uint64_t masks[8];
+            double sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            double comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (size_t g = 0; g < grp_len; g++) {
+                masks[g] = load_u64(mask_buf, m + g);
+            }
+
+#if OPENQML_CAN_AVX2_RUNTIME
+            if (_openqml_has_avx2_fma() && width >= 4 && (((uintptr_t)row_state & 7u) == 0u)) {
+#ifdef _OPENMP
+                if (par_inner) {
+                    const size_t chunk = 256u;
+                    const size_t n_chunks = width / chunk;
+                    #pragma omp parallel
+                    {
+                        double t_sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        double t_comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                            size_t start = (size_t)ch * chunk;
+                            double vals[8] = {0.0};
+                            avx2_expectation_pauli_z_chunk(row_state, start, start + chunk, masks, grp_len, vals);
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&t_sums[g], &t_comps[g], vals[g]);
+                            }
+                        }
+                        #pragma omp critical
+                        {
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&sums[g], &comps[g], t_sums[g]);
+                                neumaier_add(&sums[g], &comps[g], t_comps[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    const size_t chunk = 256u;
+                    for (size_t start = 0; start < width; start += chunk) {
+                        size_t end = (width - start < chunk) ? width : (start + chunk);
+                        double vals[8] = {0.0};
+                        avx2_expectation_pauli_z_chunk(row_state, start, end, masks, grp_len, vals);
+                        for (size_t g = 0; g < grp_len; g++) {
+                            neumaier_add(&sums[g], &comps[g], vals[g]);
+                        }
+                    }
+                }
+            } else
+#endif
+            {
+#ifdef _OPENMP
+                if (par_inner) {
+                    #pragma omp parallel
+                    {
+                        double t_sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        double t_comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t idx = 0; idx < (int64_t)width; idx++) {
+                            Complex v = load_complex(row_state, (size_t)idx);
+                            double prob = v.real * v.real + v.imag * v.imag;
+                            for (size_t g = 0; g < grp_len; g++) {
+                                double val = parity64((uint64_t)idx & masks[g]) ? -prob : prob;
+                                neumaier_add(&t_sums[g], &t_comps[g], val);
+                            }
+                        }
+                        #pragma omp critical
+                        {
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&sums[g], &comps[g], t_sums[g]);
+                                neumaier_add(&sums[g], &comps[g], t_comps[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (size_t idx = 0; idx < width; idx++) {
+                        Complex v = load_complex(row_state, idx);
+                        double prob = v.real * v.real + v.imag * v.imag;
+                        for (size_t g = 0; g < grp_len; g++) {
+                            double val = parity64((uint64_t)idx & masks[g]) ? -prob : prob;
+                            neumaier_add(&sums[g], &comps[g], val);
+                        }
+                    }
+                }
+            }
+
+            for (size_t g = 0; g < grp_len; g++) {
+                store_double(out_buf, (size_t)b * num_masks + m + g, sums[g] + comps[g]);
+            }
+        }
+    }
+}
+
+static const char *strip_native_format_prefix(const char *fmt)
+{
+    if (!fmt) {
+        return NULL;
+    }
+    if (fmt[0] == '@' || fmt[0] == '=') {
+        return fmt + 1;
+    }
+    if (fmt[0] == '<' || fmt[0] == '>') {
+        const uint16_t probe = 1u;
+        const int is_le = (*((const uint8_t *)&probe) == 1u);
+        if ((fmt[0] == '<' && is_le) || (fmt[0] == '>' && !is_le)) {
+            return fmt + 1;
+        }
+        return NULL;
+    }
+    return fmt;
 }
 
 static int is_complex128(const Py_buffer *view)
 {
-    return view->format && strcmp(view->format, "Zd") == 0 && view->itemsize == sizeof(Complex);
+    const char *fmt = strip_native_format_prefix(view->format);
+    return fmt && strcmp(fmt, "Zd") == 0 && view->itemsize == sizeof(Complex);
+}
+
+static int is_float64(const Py_buffer *view)
+{
+    const char *fmt = strip_native_format_prefix(view->format);
+    return fmt && strcmp(fmt, "d") == 0 && view->itemsize == sizeof(double);
+}
+
+static int is_u64(const Py_buffer *view)
+{
+    const char *fmt = strip_native_format_prefix(view->format);
+    return fmt &&
+           (strcmp(fmt, "Q") == 0 || strcmp(fmt, "L") == 0) &&
+           view->itemsize == sizeof(uint64_t);
+}
+
+static int is_u32(const Py_buffer *view)
+{
+    const char *fmt = strip_native_format_prefix(view->format);
+    return fmt &&
+           (strcmp(fmt, "I") == 0 || strcmp(fmt, "L") == 0) &&
+           view->itemsize == sizeof(uint32_t);
 }
 
 static int power_of_two(Py_ssize_t value)
@@ -120,8 +1841,56 @@ static int power_of_two(Py_ssize_t value)
     return value > 0 && (value & (value - 1)) == 0;
 }
 
+static int compute_state_rows(const Py_buffer *state, Py_ssize_t width, size_t *out_rows)
+{
+    if (width <= 0 || (size_t)width > SIZE_MAX / sizeof(Complex)) {
+        return 0;
+    }
+    size_t rows = 1;
+    int zero_axis = 0;
+    for (int axis = 0; axis < state->ndim - 1; axis++) {
+        Py_ssize_t d = state->shape[axis];
+        if (d < 0) {
+            return 0;
+        }
+        if (d == 0) {
+            zero_axis = 1;
+            rows = 0;
+        } else if (!zero_axis) {
+            if (rows > SIZE_MAX / (size_t)d) {
+                return 0;
+            }
+            rows *= (size_t)d;
+        }
+    }
+    const size_t row_bytes = (size_t)width * sizeof(Complex);
+    if (rows > 0 && row_bytes > SIZE_MAX / rows) {
+        return 0;
+    }
+    if (state->len < 0 || (size_t)state->len != rows * row_bytes) {
+        return 0;
+    }
+    *out_rows = rows;
+    return 1;
+}
+
+static inline int double_buffer_matches_grid(Py_ssize_t len, size_t rows, size_t cols)
+{
+    if (len < 0 || ((size_t)len % sizeof(double)) != 0) {
+        return 0;
+    }
+    const size_t n_elems = (size_t)len / sizeof(double);
+    if (cols == 0) {
+        return n_elems == 0;
+    }
+    return (n_elems % cols == 0) && (n_elems / cols == rows);
+}
+
 static int overlap(const Py_buffer *a, const Py_buffer *b)
 {
+    if (a->len <= 0 || b->len <= 0) {
+        return 0;
+    }
     const uintptr_t x = (uintptr_t)a->buf;
     const uintptr_t y = (uintptr_t)b->buf;
     return x <= y ? y - x < (size_t)a->len : x - y < (size_t)b->len;
@@ -130,17 +1899,37 @@ static int overlap(const Py_buffer *a, const Py_buffer *b)
 static int finite_buffer(const Py_buffer *view)
 {
     const size_t count = (size_t)view->len / sizeof(Complex);
-    for (size_t i = 0; i < count; i++) {
-        Complex value = load_complex(view->buf, i);
+    int ok = 1;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(&:ok) if(count >= OMP_TOTAL_THRESHOLD)
+#endif
+    for (int64_t i = 0; i < (int64_t)count; i++) {
+        Complex value = load_complex(view->buf, (size_t)i);
         if (!isfinite(value.real) || !isfinite(value.imag)) {
-            return 0;
+            ok = 0;
         }
     }
-    return 1;
+    return ok;
+}
+
+static int finite_double_buffer(const Py_buffer *view)
+{
+    const size_t count = (size_t)view->len / sizeof(double);
+    int ok = 1;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(&:ok) if(count >= OMP_TOTAL_THRESHOLD)
+#endif
+    for (int64_t i = 0; i < (int64_t)count; i++) {
+        if (!isfinite(load_double(view->buf, (size_t)i))) {
+            ok = 0;
+        }
+    }
+    return ok;
 }
 
 static PyObject *apply(PyObject *self, PyObject *args)
 {
+    (void)self;
     PyObject *state_object, *matrix_object, *output_object, *result = NULL;
     Py_ssize_t first, second;
     int trusted = 0, finite;
@@ -157,7 +1946,7 @@ static PyObject *apply(PyObject *self, PyObject *args)
     }
     Py_ssize_t dimension = second ? 4 : 2;
     if (!is_complex128(&state) || !is_complex128(&matrix) || !is_complex128(&output) ||
-        state.ndim < 1 || state.len <= 0 || matrix.ndim < 2 ||
+        state.ndim < 1 || state.len < 0 || matrix.ndim < 2 ||
         matrix.shape[matrix.ndim - 2] != dimension || matrix.shape[matrix.ndim - 1] != dimension ||
         output.ndim != state.ndim || output.len != state.len ||
         overlap(&state, &output) || overlap(&matrix, &output)) {
@@ -171,15 +1960,14 @@ static PyObject *apply(PyObject *self, PyObject *args)
             goto cleanup;
         }
     }
-    if (!power_of_two(width) || width > state.len / (Py_ssize_t)sizeof(Complex) ||
-        state.len % (width * (Py_ssize_t)sizeof(Complex)) != 0 ||
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows) ||
         !power_of_two(first) || first >= width ||
         (second && (!power_of_two(second) || second >= width || first == second))) {
         PyErr_SetString(PyExc_ValueError, "Invalid state width or gate wire mask.");
         goto cleanup;
     }
     const size_t row_bytes = (size_t)width * sizeof(Complex);
-    const size_t rows = (size_t)state.len / row_bytes;
     const size_t matrix_bytes = (size_t)dimension * (size_t)dimension * sizeof(Complex);
     const int batched = matrix.ndim > 2;
     int shape_matches = !batched || matrix.ndim == state.ndim + 1;
@@ -191,20 +1979,31 @@ static PyObject *apply(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Gate matrix batches must match the state rows.");
         goto cleanup;
     }
-    Complex coefficients[16];
     Py_BEGIN_ALLOW_THREADS
     finite = trusted || (finite_buffer(&matrix) && finite_buffer(&state));
-    if (finite && !batched) {
-        memcpy(coefficients, matrix.buf, matrix_bytes);
-        apply_gate(
-            state.buf, output.buf, (size_t)width, rows, (size_t)first, (size_t)second, coefficients
-        );
-    } else if (finite) {
-        for (size_t row = 0; row < rows; row++) {
-            memcpy(coefficients, (const char *)matrix.buf + row * matrix_bytes, matrix_bytes);
-            apply_gate(
-                (const char *)state.buf + row * row_bytes, (char *)output.buf + row * row_bytes,
-                (size_t)width, 1, (size_t)first, (size_t)second, coefficients
+    if (finite) {
+        const size_t omp_thresh = second ? OMP_2Q_TOTAL_THRESHOLD : OMP_TOTAL_THRESHOLD;
+        const int par_rows = should_par_rows(rows, (size_t)width, omp_thresh);
+        const int allow_inner = !par_rows;
+        Complex shared_coeffs[16];
+        if (!batched) {
+            memcpy(shared_coeffs, matrix.buf, matrix_bytes);
+        }
+        (void)par_rows;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+        for (int64_t row = 0; row < (int64_t)rows; row++) {
+            Complex row_coeffs[16];
+            const Complex *coeffs_ptr = shared_coeffs;
+            if (batched) {
+                memcpy(row_coeffs, (const char *)matrix.buf + (size_t)row * matrix_bytes, matrix_bytes);
+                coeffs_ptr = row_coeffs;
+            }
+            apply_gate_row(
+                (const char *)state.buf + (size_t)row * row_bytes,
+                (char *)output.buf + (size_t)row * row_bytes,
+                (size_t)width, (size_t)first, (size_t)second, coeffs_ptr, allow_inner
             );
         }
     }
@@ -216,20 +2015,4483 @@ static PyObject *apply(PyObject *self, PyObject *args)
     result = Py_None;
     Py_INCREF(result);
 cleanup:
-    if (output.obj) {
-        PyBuffer_Release(&output);
+    if (output.obj) PyBuffer_Release(&output);
+    if (matrix.obj) PyBuffer_Release(&matrix);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_three_qubit_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_object, *matrix_object, *output_object, *result = NULL;
+    Py_ssize_t mask0, mask1, mask2;
+    int trusted = 0, finite;
+    Py_buffer state = {0}, matrix = {0}, output = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OOOnnn|p", &state_object, &matrix_object, &output_object,
+                          &mask0, &mask1, &mask2, &trusted)) {
+        return NULL;
     }
-    if (matrix.obj) {
-        PyBuffer_Release(&matrix);
+    if (PyObject_GetBuffer(state_object, &state, flags) ||
+        PyObject_GetBuffer(matrix_object, &matrix, flags) ||
+        PyObject_GetBuffer(output_object, &output, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
     }
-    if (state.obj) {
-        PyBuffer_Release(&state);
+    if (!is_complex128(&state) || !is_complex128(&matrix) || !is_complex128(&output) ||
+        state.ndim < 1 || state.len < 0 || matrix.ndim < 2 ||
+        matrix.shape[matrix.ndim - 2] != 8 || matrix.shape[matrix.ndim - 1] != 8 ||
+        output.ndim != state.ndim || output.len != state.len ||
+        (overlap(&state, &output) && state.buf != output.buf) ||
+        overlap(&matrix, &output)) {
+        PyErr_SetString(PyExc_ValueError, "Expected contiguous complex128 buffers for 3-qubit gate.");
+        goto cleanup;
     }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    for (int axis = 0; axis < state.ndim; axis++) {
+        if (state.shape[axis] != output.shape[axis]) {
+            PyErr_SetString(PyExc_ValueError, "Output shape must match the state buffer.");
+            goto cleanup;
+        }
+    }
+    size_t rows = 0;
+    if (!power_of_two(width) || width < 8 ||
+        !compute_state_rows(&state, width, &rows) ||
+        !power_of_two(mask0) || !power_of_two(mask1) || !power_of_two(mask2) ||
+        mask0 >= width || mask1 >= width || mask2 >= width ||
+        mask0 == mask1 || mask0 == mask2 || mask1 == mask2) {
+        PyErr_SetString(PyExc_ValueError, "Invalid state width or 3-qubit wire masks.");
+        goto cleanup;
+    }
+    const size_t row_bytes = (size_t)width * sizeof(Complex);
+    const size_t matrix_bytes = 64 * sizeof(Complex);
+    const int batched = matrix.ndim > 2;
+    int shape_matches = !batched || matrix.ndim == state.ndim + 1;
+    for (int axis = 0; batched && shape_matches && axis < state.ndim - 1; axis++) {
+        shape_matches = state.shape[axis] == matrix.shape[axis];
+    }
+    if (!shape_matches || (size_t)matrix.len % matrix_bytes != 0 ||
+        (size_t)matrix.len / matrix_bytes != (batched ? rows : 1)) {
+        PyErr_SetString(PyExc_ValueError, "3-qubit gate matrix batches must match the state rows.");
+        goto cleanup;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    finite = trusted || (finite_buffer(&matrix) && finite_buffer(&state));
+    if (finite) {
+        const int par_rows = should_par_rows(rows, (size_t)width, OMP_3Q_TOTAL_THRESHOLD);
+        const int allow_inner = !par_rows;
+        Complex shared_coeffs[64];
+        if (!batched) {
+            memcpy(shared_coeffs, matrix.buf, matrix_bytes);
+        }
+        (void)par_rows;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+        for (int64_t row = 0; row < (int64_t)rows; row++) {
+            Complex row_coeffs[64];
+            const Complex *coeffs_ptr = shared_coeffs;
+            if (batched) {
+                memcpy(row_coeffs, (const char *)matrix.buf + (size_t)row * matrix_bytes, matrix_bytes);
+                coeffs_ptr = row_coeffs;
+            }
+            apply_3q_row(
+                (const char *)state.buf + (size_t)row * row_bytes,
+                (char *)output.buf + (size_t)row * row_bytes,
+                (size_t)width, (size_t)mask0, (size_t)mask1, (size_t)mask2, coeffs_ptr, allow_inner
+            );
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "3-qubit gate buffers must contain finite amplitudes.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (output.obj) PyBuffer_Release(&output);
+    if (matrix.obj) PyBuffer_Release(&matrix);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_rz(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_object, *angles_object, *result = NULL;
+    Py_ssize_t mask;
+    int trusted = 0, finite = 1, batched_angles = 0;
+    double scalar_angle = 0.0;
+    Py_buffer state = {0}, angles = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OnO|p", &state_object, &mask, &angles_object, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_object, &state, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || state.ndim < 1 || state.len < 0) {
+        PyErr_SetString(PyExc_ValueError, "Expected writable contiguous complex128 state buffer.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows) ||
+        !power_of_two(mask) || mask >= width) {
+        PyErr_SetString(PyExc_ValueError, "Invalid state width or RZ wire mask.");
+        goto cleanup;
+    }
+
+    if (PyFloat_Check(angles_object) || PyLong_Check(angles_object)) {
+        scalar_angle = PyFloat_AsDouble(angles_object);
+        if (PyErr_Occurred()) goto cleanup;
+    } else {
+        if (PyObject_GetBuffer(angles_object, &angles, flags)) goto cleanup;
+        if (!is_float64(&angles) || angles.len < 0 || overlap(&state, &angles)) {
+            PyErr_SetString(PyExc_ValueError, "angles must be separate contiguous float64 buffer.");
+            goto cleanup;
+        }
+        size_t n_ang = (size_t)angles.len / sizeof(double);
+        if (n_ang == 1) {
+            scalar_angle = load_double(angles.buf, 0);
+        } else if (n_ang == rows) {
+            batched_angles = 1;
+        } else {
+            PyErr_SetString(PyExc_ValueError, "angles length must be 1 or match state batch rows.");
+            goto cleanup;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state) &&
+                 (batched_angles ? finite_double_buffer(&angles) : isfinite(scalar_angle));
+    }
+    if (finite && rows > 0) {
+        apply_rz_kernel(state.buf, (size_t)width, rows, (size_t)mask,
+                        batched_angles ? (const char *)angles.buf : NULL, batched_angles, scalar_angle);
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "RZ buffers and angles must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (angles.obj) PyBuffer_Release(&angles);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_rzz(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_object, *angles_object, *result = NULL;
+    Py_ssize_t mask_a, mask_b;
+    int trusted = 0, finite = 1, batched_angles = 0;
+    double scalar_angle = 0.0;
+    Py_buffer state = {0}, angles = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OnnO|p", &state_object, &mask_a, &mask_b, &angles_object, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_object, &state, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || state.ndim < 1 || state.len < 0) {
+        PyErr_SetString(PyExc_ValueError, "Expected writable contiguous complex128 state buffer.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows) ||
+        !power_of_two(mask_a) || !power_of_two(mask_b) ||
+        mask_a >= width || mask_b >= width || mask_a == mask_b) {
+        PyErr_SetString(PyExc_ValueError, "Invalid state width or RZZ wire masks.");
+        goto cleanup;
+    }
+    if (PyFloat_Check(angles_object) || PyLong_Check(angles_object)) {
+        scalar_angle = PyFloat_AsDouble(angles_object);
+        if (PyErr_Occurred()) goto cleanup;
+    } else {
+        if (PyObject_GetBuffer(angles_object, &angles, flags)) goto cleanup;
+        if (!is_float64(&angles) || angles.len < 0 || overlap(&state, &angles)) {
+            PyErr_SetString(PyExc_ValueError, "angles must be separate contiguous float64 buffer.");
+            goto cleanup;
+        }
+        size_t n_ang = (size_t)angles.len / sizeof(double);
+        if (n_ang == 1) {
+            scalar_angle = load_double(angles.buf, 0);
+        } else if (n_ang == rows) {
+            batched_angles = 1;
+        } else {
+            PyErr_SetString(PyExc_ValueError, "angles length must be 1 or match state batch rows.");
+            goto cleanup;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state) &&
+                 (batched_angles ? finite_double_buffer(&angles) : isfinite(scalar_angle));
+    }
+    if (finite && rows > 0) {
+        apply_rzz_kernel(state.buf, (size_t)width, rows, (size_t)mask_a, (size_t)mask_b,
+                         batched_angles ? (const char *)angles.buf : NULL, batched_angles, scalar_angle);
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "RZZ buffers and angles must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (angles.obj) PyBuffer_Release(&angles);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_cz(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_object, *result = NULL;
+    Py_ssize_t mask_a, mask_b;
+    int trusted = 0, finite = 1;
+    Py_buffer state = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+    if (!PyArg_ParseTuple(args, "Onn|p", &state_object, &mask_a, &mask_b, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_object, &state, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || state.ndim < 1 || state.len < 0) {
+        PyErr_SetString(PyExc_ValueError, "Expected writable contiguous complex128 state buffer.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows) ||
+        !power_of_two(mask_a) || !power_of_two(mask_b) ||
+        mask_a >= width || mask_b >= width || mask_a == mask_b) {
+        PyErr_SetString(PyExc_ValueError, "Invalid state width or CZ wire masks.");
+        goto cleanup;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state);
+    }
+    if (finite && rows > 0) {
+        apply_cz_kernel(state.buf, (size_t)width, rows, (size_t)mask_a, (size_t)mask_b);
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "CZ state buffer must contain finite amplitudes.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_diagonal_block(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj, *ones_obj, *a_obj, *b_obj, *cos_obj, *sin_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer state = {0}, ones = {0}, am = {0}, bm = {0}, cosh = {0}, sinh = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OOOOOO|p", &state_obj, &ones_obj, &a_obj, &b_obj,
+                          &cos_obj, &sin_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(ones_obj, &ones, flags) ||
+        PyObject_GetBuffer(a_obj, &am, flags) ||
+        PyObject_GetBuffer(b_obj, &bm, flags) ||
+        PyObject_GetBuffer(cos_obj, &cosh, flags) ||
+        PyObject_GetBuffer(sin_obj, &sinh, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_u64(&ones) || !is_u64(&am) || !is_u64(&bm) ||
+        !is_float64(&cosh) || !is_float64(&sinh) ||
+        state.ndim < 1 || state.len < 0 || cosh.len < 0 || sinh.len < 0 ||
+        ones.ndim != 1 || am.ndim != 1 || bm.ndim != 1 ||
+        overlap(&state, &ones) || overlap(&state, &am) || overlap(&state, &bm) ||
+        overlap(&state, &cosh) || overlap(&state, &sinh)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for apply_diagonal_block.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows)) {
+        PyErr_SetString(PyExc_ValueError, "State width must be a power of two.");
+        goto cleanup;
+    }
+    size_t num_gates = (size_t)ones.shape[0];
+    if ((size_t)am.shape[0] != num_gates || (size_t)bm.shape[0] != num_gates) {
+        PyErr_SetString(PyExc_ValueError, "Mask buffers must have equal length.");
+        goto cleanup;
+    }
+    size_t n_cos = (size_t)cosh.len / sizeof(double);
+    size_t n_sin = (size_t)sinh.len / sizeof(double);
+    int batched_phases = 0;
+    if (n_cos != n_sin) {
+        PyErr_SetString(PyExc_ValueError, "cos_half and sin_half must have matching sizes.");
+        goto cleanup;
+    }
+    if (num_gates > 0) {
+        if (n_cos == num_gates) {
+            batched_phases = 0;
+        } else if ((n_cos % num_gates) == 0 && (n_cos / num_gates) == rows) {
+            batched_phases = 1;
+        } else {
+            PyErr_SetString(PyExc_ValueError, "cos_half/sin_half size must be K or rows*K.");
+            goto cleanup;
+        }
+    }
+    for (size_t k = 0; k < num_gates; k++) {
+        if (load_u64(ones.buf, k) >= (uint64_t)width ||
+            load_u64(am.buf, k) >= (uint64_t)width ||
+            load_u64(bm.buf, k) >= (uint64_t)width) {
+            PyErr_SetString(PyExc_ValueError, "Diagonal block mask exceeds statevector width.");
+            goto cleanup;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state) && finite_double_buffer(&cosh) && finite_double_buffer(&sinh);
+    }
+    if (finite && rows > 0 && num_gates > 0) {
+        apply_diagonal_block_kernel(
+            state.buf, (size_t)width, rows,
+            ones.buf, am.buf, bm.buf, cosh.buf, sinh.buf, num_gates, batched_phases
+        );
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_diagonal_block buffers must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (sinh.obj) PyBuffer_Release(&sinh);
+    if (cosh.obj) PyBuffer_Release(&cosh);
+    if (bm.obj) PyBuffer_Release(&bm);
+    if (am.obj) PyBuffer_Release(&am);
+    if (ones.obj) PyBuffer_Release(&ones);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *pauli_expectation_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj, *flip_obj, *sign_obj, *y_obj, *out_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer state = {0}, flips = {0}, signs = {0}, y_cnts = {0}, out = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OOOOO|p", &state_obj, &flip_obj, &sign_obj, &y_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, flags) ||
+        PyObject_GetBuffer(flip_obj, &flips, flags) ||
+        PyObject_GetBuffer(sign_obj, &signs, flags) ||
+        PyObject_GetBuffer(y_obj, &y_cnts, flags) ||
+        PyObject_GetBuffer(out_obj, &out, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_u64(&flips) || !is_u64(&signs) ||
+        !is_u32(&y_cnts) || !is_float64(&out) ||
+        state.ndim < 1 || state.len < 0 || flips.ndim != 1 || signs.ndim != 1 || y_cnts.ndim != 1 ||
+        overlap(&out, &state) || overlap(&out, &flips) || overlap(&out, &signs) || overlap(&out, &y_cnts)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for pauli_expectation_batch.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows)) {
+        PyErr_SetString(PyExc_ValueError, "State width must be a power of two.");
+        goto cleanup;
+    }
+    size_t num_terms = (size_t)flips.shape[0];
+    if ((size_t)signs.shape[0] != num_terms || (size_t)y_cnts.shape[0] != num_terms) {
+        PyErr_SetString(PyExc_ValueError, "flip_masks, sign_masks, and y_counts must have equal length.");
+        goto cleanup;
+    }
+    if (!double_buffer_matches_grid(out.len, rows, num_terms)) {
+        PyErr_SetString(PyExc_ValueError, "Output buffer size must match rows * num_terms.");
+        goto cleanup;
+    }
+    for (size_t m = 0; m < num_terms; m++) {
+        if (load_u64(flips.buf, m) >= (uint64_t)width || load_u64(signs.buf, m) >= (uint64_t)width) {
+            PyErr_SetString(PyExc_ValueError, "Pauli bitmask exceeds statevector width.");
+            goto cleanup;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state);
+    }
+    if (finite && rows > 0 && num_terms > 0) {
+        pauli_expectation_kernel(
+            state.buf, (size_t)width, rows,
+            flips.buf, signs.buf, y_cnts.buf, num_terms, out.buf
+        );
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "State buffer must contain finite amplitudes.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (y_cnts.obj) PyBuffer_Release(&y_cnts);
+    if (signs.obj) PyBuffer_Release(&signs);
+    if (flips.obj) PyBuffer_Release(&flips);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *pauli_inner_product_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *bra_obj, *ket_obj, *flip_obj, *sign_obj, *y_obj, *out_re_obj, *out_im_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer bra = {0}, ket = {0}, flips = {0}, signs = {0}, y_cnts = {0}, out_re = {0}, out_im = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OOOOOOO|p", &bra_obj, &ket_obj, &flip_obj, &sign_obj,
+                          &y_obj, &out_re_obj, &out_im_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(bra_obj, &bra, flags) ||
+        PyObject_GetBuffer(ket_obj, &ket, flags) ||
+        PyObject_GetBuffer(flip_obj, &flips, flags) ||
+        PyObject_GetBuffer(sign_obj, &signs, flags) ||
+        PyObject_GetBuffer(y_obj, &y_cnts, flags) ||
+        PyObject_GetBuffer(out_re_obj, &out_re, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(out_im_obj, &out_im, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&bra) || !is_complex128(&ket) || !is_u64(&flips) || !is_u64(&signs) ||
+        !is_u32(&y_cnts) || !is_float64(&out_re) || !is_float64(&out_im) ||
+        bra.ndim < 1 || bra.len < 0 || ket.ndim != bra.ndim || ket.len != bra.len ||
+        flips.ndim != 1 || signs.ndim != 1 || y_cnts.ndim != 1 ||
+        overlap(&out_re, &out_im) ||
+        overlap(&out_re, &bra) || overlap(&out_re, &ket) ||
+        overlap(&out_im, &bra) || overlap(&out_im, &ket) ||
+        overlap(&out_re, &flips) || overlap(&out_re, &signs) || overlap(&out_re, &y_cnts) ||
+        overlap(&out_im, &flips) || overlap(&out_im, &signs) || overlap(&out_im, &y_cnts)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for pauli_inner_product_batch.");
+        goto cleanup;
+    }
+    for (int axis = 0; axis < bra.ndim; axis++) {
+        if (bra.shape[axis] != ket.shape[axis]) {
+            PyErr_SetString(PyExc_ValueError, "bra and ket shapes must match.");
+            goto cleanup;
+        }
+    }
+    Py_ssize_t width = bra.shape[bra.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&bra, width, &rows)) {
+        PyErr_SetString(PyExc_ValueError, "State width must be a power of two.");
+        goto cleanup;
+    }
+    size_t num_terms = (size_t)flips.shape[0];
+    if ((size_t)signs.shape[0] != num_terms || (size_t)y_cnts.shape[0] != num_terms) {
+        PyErr_SetString(PyExc_ValueError, "flip_masks, sign_masks, and y_counts must have equal length.");
+        goto cleanup;
+    }
+    if (!double_buffer_matches_grid(out_re.len, rows, num_terms) ||
+        !double_buffer_matches_grid(out_im.len, rows, num_terms)) {
+        PyErr_SetString(PyExc_ValueError, "Output buffers must match rows * num_terms.");
+        goto cleanup;
+    }
+    for (size_t m = 0; m < num_terms; m++) {
+        if (load_u64(flips.buf, m) >= (uint64_t)width || load_u64(signs.buf, m) >= (uint64_t)width) {
+            PyErr_SetString(PyExc_ValueError, "Pauli bitmask exceeds statevector width.");
+            goto cleanup;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&bra) && finite_buffer(&ket);
+    }
+    if (finite && rows > 0 && num_terms > 0) {
+        pauli_inner_product_kernel(
+            bra.buf, ket.buf, (size_t)width, rows,
+            flips.buf, signs.buf, y_cnts.buf, num_terms, out_re.buf, out_im.buf
+        );
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "bra and ket buffers must contain finite amplitudes.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out_im.obj) PyBuffer_Release(&out_im);
+    if (out_re.obj) PyBuffer_Release(&out_re);
+    if (y_cnts.obj) PyBuffer_Release(&y_cnts);
+    if (signs.obj) PyBuffer_Release(&signs);
+    if (flips.obj) PyBuffer_Release(&flips);
+    if (ket.obj) PyBuffer_Release(&ket);
+    if (bra.obj) PyBuffer_Release(&bra);
+    return result;
+}
+
+
+static PyObject *expectation_pauli_z_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj, *masks_obj, *out_obj = Py_None, *alloc_obj = NULL, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer state = {0}, masks = {0}, out = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OO|Op", &state_obj, &masks_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, flags) ||
+        PyObject_GetBuffer(masks_obj, &masks, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_u64(&masks) ||
+        state.ndim < 1 || state.len < 0 || masks.ndim != 1) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffers for expectation_pauli_z_batch.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows)) {
+        PyErr_SetString(PyExc_ValueError, "State width must be a power of two.");
+        goto cleanup;
+    }
+    const size_t num_masks = (size_t)masks.shape[0];
+    for (size_t m = 0; m < num_masks; m++) {
+        if (load_u64(masks.buf, m) >= (uint64_t)width) {
+            PyErr_SetString(PyExc_ValueError, "Pauli Z bitmask exceeds statevector width.");
+            goto cleanup;
+        }
+    }
+    const int return_allocated = (out_obj == Py_None);
+    if (return_allocated) {
+        PyObject *shape_tuple = PyTuple_New(state.ndim);
+        if (!shape_tuple) {
+            goto cleanup;
+        }
+        for (int axis = 0; axis < state.ndim - 1; axis++) {
+            PyObject *dim = PyLong_FromSsize_t(state.shape[axis]);
+            if (!dim) {
+                Py_DECREF(shape_tuple);
+                goto cleanup;
+            }
+            PyTuple_SetItem(shape_tuple, axis, dim);
+        }
+        PyObject *m_dim = PyLong_FromSsize_t((Py_ssize_t)num_masks);
+        if (!m_dim) {
+            Py_DECREF(shape_tuple);
+            goto cleanup;
+        }
+        PyTuple_SetItem(shape_tuple, state.ndim - 1, m_dim);
+        PyObject *np_mod = PyImport_ImportModule("numpy");
+        if (!np_mod) {
+            Py_DECREF(shape_tuple);
+            goto cleanup;
+        }
+        PyObject *empty_fn = PyObject_GetAttrString(np_mod, "empty");
+        Py_DECREF(np_mod);
+        if (!empty_fn) {
+            Py_DECREF(shape_tuple);
+            goto cleanup;
+        }
+        PyObject *call_args = PyTuple_New(1);
+        PyObject *kwargs = PyDict_New();
+        PyObject *dtype_str = PyUnicode_FromString("float64");
+        if (!call_args || !kwargs || !dtype_str) {
+            Py_XDECREF(call_args);
+            Py_XDECREF(kwargs);
+            Py_XDECREF(dtype_str);
+            Py_DECREF(empty_fn);
+            Py_DECREF(shape_tuple);
+            goto cleanup;
+        }
+        PyTuple_SetItem(call_args, 0, shape_tuple);
+        PyDict_SetItemString(kwargs, "dtype", dtype_str);
+        Py_DECREF(dtype_str);
+        alloc_obj = PyObject_Call(empty_fn, call_args, kwargs);
+        Py_DECREF(empty_fn);
+        Py_DECREF(call_args);
+        Py_DECREF(kwargs);
+        if (!alloc_obj) {
+            goto cleanup;
+        }
+        if (PyObject_GetBuffer(alloc_obj, &out, flags | PyBUF_WRITABLE)) {
+            goto cleanup;
+        }
+    } else {
+        if (PyObject_GetBuffer(out_obj, &out, flags | PyBUF_WRITABLE)) {
+            goto cleanup;
+        }
+        int out_shape_ok = is_float64(&out) && out.ndim == state.ndim &&
+                           double_buffer_matches_grid(out.len, rows, num_masks) &&
+                           !overlap(&out, &state) && !overlap(&out, &masks);
+        for (int axis = 0; out_shape_ok && axis < state.ndim - 1; axis++) {
+            out_shape_ok = (out.shape[axis] == state.shape[axis]);
+        }
+        if (out_shape_ok) {
+            out_shape_ok = (out.shape[state.ndim - 1] == (Py_ssize_t)num_masks);
+        }
+        if (!out_shape_ok) {
+            PyErr_SetString(PyExc_ValueError, "Output buffer must be non-overlapping float64 matching state batch shape and num_masks.");
+            goto cleanup;
+        }
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state);
+    }
+    if (finite && rows > 0 && num_masks > 0) {
+        expectation_pauli_z_kernel(
+            state.buf, (size_t)width, rows, masks.buf, num_masks, out.buf
+        );
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "State buffer must contain finite amplitudes.");
+        goto cleanup;
+    }
+    if (return_allocated) {
+        result = alloc_obj;
+        alloc_obj = NULL;
+    } else {
+        result = Py_None;
+        Py_INCREF(result);
+    }
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    Py_XDECREF(alloc_obj);
+    if (masks.obj) PyBuffer_Release(&masks);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_two_qubit_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_object, *matrix_object, *result = NULL;
+    Py_ssize_t q0, q1;
+    int trusted = 0, finite;
+    Py_buffer state = {0}, matrix = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OOnn|p", &state_object, &matrix_object,
+                          &q0, &q1, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_object, &state, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(matrix_object, &matrix, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_complex128(&matrix) ||
+        state.ndim < 1 || state.len < 0 || matrix.ndim < 2 ||
+        matrix.shape[matrix.ndim - 2] != 4 || matrix.shape[matrix.ndim - 1] != 4 ||
+        overlap(&state, &matrix)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Expected separate contiguous complex128 buffers for 2-qubit gate.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || width < 4 || !compute_state_rows(&state, width, &rows)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid state width for 2-qubit gate.");
+        goto cleanup;
+    }
+    Py_ssize_t n_qubits = (Py_ssize_t)ctz_size((size_t)width);
+    if (q0 < 0 || q0 >= n_qubits || q1 < 0 || q1 >= n_qubits || q0 == q1) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Qubit indices must be 2 distinct integers in [0, n_qubits).");
+        goto cleanup;
+    }
+    const size_t mask0 = (size_t)1 << (size_t)(n_qubits - 1 - q0);
+    const size_t mask1 = (size_t)1 << (size_t)(n_qubits - 1 - q1);
+    const size_t row_bytes = (size_t)width * sizeof(Complex);
+    const size_t matrix_bytes = 16 * sizeof(Complex);
+    const int batched = matrix.ndim > 2;
+    int shape_matches = !batched || matrix.ndim == state.ndim + 1;
+    for (int axis = 0; batched && shape_matches && axis < state.ndim - 1; axis++) {
+        shape_matches = state.shape[axis] == matrix.shape[axis];
+    }
+    if (!shape_matches || (size_t)matrix.len % matrix_bytes != 0 ||
+        (size_t)matrix.len / matrix_bytes != (batched ? rows : 1)) {
+        PyErr_SetString(PyExc_ValueError, "2-qubit gate matrix batches must match the state rows.");
+        goto cleanup;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    finite = trusted || (finite_buffer(&matrix) && finite_buffer(&state));
+    if (finite) {
+        const int par_rows = should_par_rows(rows, (size_t)width, OMP_2Q_TOTAL_THRESHOLD);
+        const int allow_inner = !par_rows;
+        Complex shared_coeffs[16];
+        if (!batched) {
+            memcpy(shared_coeffs, matrix.buf, matrix_bytes);
+        }
+        (void)par_rows;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+        for (int64_t row = 0; row < (int64_t)rows; row++) {
+            Complex row_coeffs[16];
+            const Complex *coeffs_ptr = shared_coeffs;
+            if (batched) {
+                memcpy(row_coeffs, (const char *)matrix.buf + (size_t)row * matrix_bytes, matrix_bytes);
+                coeffs_ptr = row_coeffs;
+            }
+            apply_2q_row(
+                (char *)state.buf + (size_t)row * row_bytes,
+                (size_t)width, mask0, mask1, coeffs_ptr, allow_inner
+            );
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "2-qubit gate buffers must contain finite amplitudes.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (matrix.obj) PyBuffer_Release(&matrix);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_four_qubit_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_object, *matrix_object, *result = NULL;
+    Py_ssize_t q0, q1, q2, q3;
+    int trusted = 0, finite;
+    Py_buffer state = {0}, matrix = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OOnnnn|p", &state_object, &matrix_object,
+                          &q0, &q1, &q2, &q3, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_object, &state, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(matrix_object, &matrix, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_complex128(&matrix) ||
+        state.ndim < 1 || state.len < 0 || matrix.ndim < 2 ||
+        matrix.shape[matrix.ndim - 2] != 16 || matrix.shape[matrix.ndim - 1] != 16 ||
+        overlap(&state, &matrix)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Expected separate contiguous complex128 buffers for 4-qubit gate.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || width < 16 || !compute_state_rows(&state, width, &rows)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid state width for 4-qubit gate.");
+        goto cleanup;
+    }
+    Py_ssize_t n_qubits = (Py_ssize_t)ctz_size((size_t)width);
+    if (q0 < 0 || q0 >= n_qubits || q1 < 0 || q1 >= n_qubits ||
+        q2 < 0 || q2 >= n_qubits || q3 < 0 || q3 >= n_qubits ||
+        q0 == q1 || q0 == q2 || q0 == q3 || q1 == q2 || q1 == q3 || q2 == q3) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Qubit indices must be 4 distinct integers in [0, n_qubits).");
+        goto cleanup;
+    }
+    const size_t mask0 = (size_t)1 << (size_t)(n_qubits - 1 - q0);
+    const size_t mask1 = (size_t)1 << (size_t)(n_qubits - 1 - q1);
+    const size_t mask2 = (size_t)1 << (size_t)(n_qubits - 1 - q2);
+    const size_t mask3 = (size_t)1 << (size_t)(n_qubits - 1 - q3);
+    const size_t row_bytes = (size_t)width * sizeof(Complex);
+    const size_t matrix_bytes = 256 * sizeof(Complex);
+    const int batched = matrix.ndim > 2;
+    int shape_matches = !batched || matrix.ndim == state.ndim + 1;
+    for (int axis = 0; batched && shape_matches && axis < state.ndim - 1; axis++) {
+        shape_matches = state.shape[axis] == matrix.shape[axis];
+    }
+    if (!shape_matches || (size_t)matrix.len % matrix_bytes != 0 ||
+        (size_t)matrix.len / matrix_bytes != (batched ? rows : 1)) {
+        PyErr_SetString(PyExc_ValueError, "4-qubit gate matrix batches must match the state rows.");
+        goto cleanup;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    finite = trusted || (finite_buffer(&matrix) && finite_buffer(&state));
+    if (finite) {
+        const int par_rows = should_par_rows(rows, (size_t)width, OMP_4Q_TOTAL_THRESHOLD);
+        const int allow_inner = !par_rows;
+        Complex shared_coeffs[256];
+        if (!batched) {
+            memcpy(shared_coeffs, matrix.buf, matrix_bytes);
+        }
+        (void)par_rows;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+        for (int64_t row = 0; row < (int64_t)rows; row++) {
+            Complex row_coeffs[256];
+            const Complex *coeffs_ptr = shared_coeffs;
+            if (batched) {
+                memcpy(row_coeffs, (const char *)matrix.buf + (size_t)row * matrix_bytes, matrix_bytes);
+                coeffs_ptr = row_coeffs;
+            }
+            apply_4q_row(
+                (char *)state.buf + (size_t)row * row_bytes,
+                (size_t)width, mask0, mask1, mask2, mask3, coeffs_ptr, allow_inner
+            );
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "4-qubit gate buffers must contain finite amplitudes.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (matrix.obj) PyBuffer_Release(&matrix);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *probabilities_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_object, *out_object = NULL, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer state = {0}, out = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "O|p", &state_object, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_object, &state, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || state.ndim < 1 || state.len < 0) {
+        PyErr_SetString(PyExc_ValueError, "Expected contiguous complex128 state buffer.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t prob_rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &prob_rows)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid state width for probabilities_batch.");
+        goto cleanup;
+    }
+    (void)prob_rows;
+    PyObject *shape_tuple = PyTuple_New(state.ndim);
+    if (!shape_tuple) {
+        goto cleanup;
+    }
+    for (int axis = 0; axis < state.ndim; axis++) {
+        PyObject *dim = PyLong_FromSsize_t(state.shape[axis]);
+        if (!dim) {
+            Py_DECREF(shape_tuple);
+            goto cleanup;
+        }
+        PyTuple_SetItem(shape_tuple, axis, dim);
+    }
+    PyObject *np_mod = PyImport_ImportModule("numpy");
+    if (!np_mod) {
+        Py_DECREF(shape_tuple);
+        goto cleanup;
+    }
+    PyObject *empty_fn = PyObject_GetAttrString(np_mod, "empty");
+    Py_DECREF(np_mod);
+    if (!empty_fn) {
+        Py_DECREF(shape_tuple);
+        goto cleanup;
+    }
+    PyObject *call_args = PyTuple_New(1);
+    PyObject *kwargs = PyDict_New();
+    PyObject *dtype_str = PyUnicode_FromString("float64");
+    if (!call_args || !kwargs || !dtype_str) {
+        Py_XDECREF(call_args);
+        Py_XDECREF(kwargs);
+        Py_XDECREF(dtype_str);
+        Py_DECREF(empty_fn);
+        Py_DECREF(shape_tuple);
+        goto cleanup;
+    }
+    PyTuple_SetItem(call_args, 0, shape_tuple);
+    PyDict_SetItemString(kwargs, "dtype", dtype_str);
+    Py_DECREF(dtype_str);
+    out_object = PyObject_Call(empty_fn, call_args, kwargs);
+    Py_DECREF(empty_fn);
+    Py_DECREF(call_args);
+    Py_DECREF(kwargs);
+    if (!out_object) {
+        goto cleanup;
+    }
+    if (PyObject_GetBuffer(out_object, &out, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    const size_t count = (size_t)state.len / sizeof(Complex);
+    if (!is_float64(&out) || (size_t)out.len != count * sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError, "Failed to allocate contiguous float64 output buffer.");
+        goto cleanup;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state);
+    }
+    if (finite && count > 0) {
+#ifdef _OPENMP
+        if (count >= OMP_TOTAL_THRESHOLD) {
+            const size_t chunk = 4096u;
+            const size_t n_chunks = (count + chunk - 1u) / chunk;
+            #pragma omp parallel for schedule(static)
+            for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                size_t off = (size_t)ch * chunk;
+                size_t len = (count - off < chunk) ? (count - off) : chunk;
+                simd_probabilities_range(
+                    (const char *)state.buf + off * sizeof(Complex),
+                    (char *)out.buf + off * sizeof(double),
+                    len
+                );
+            }
+        } else
+#endif
+        {
+            simd_probabilities_range((const char *)state.buf, (char *)out.buf, count);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "State buffer must contain finite amplitudes.");
+        goto cleanup;
+    }
+    result = out_object;
+    out_object = NULL;
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    Py_XDECREF(out_object);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+static PyObject *apply_diagonal_phase_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj, *re_obj, *im_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer state = {0}, phases_re = {0}, phases_im = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    if (!PyArg_ParseTuple(args, "OOO|p", &state_obj, &re_obj, &im_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(re_obj, &phases_re, flags) ||
+        PyObject_GetBuffer(im_obj, &phases_im, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_float64(&phases_re) || !is_float64(&phases_im) ||
+        state.ndim < 1 || state.len < 0 ||
+        overlap(&state, &phases_re) || overlap(&state, &phases_im)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Invalid or overlapping buffers for apply_diagonal_phase_batch.");
+        goto cleanup;
+    }
+    Py_ssize_t width = state.shape[state.ndim - 1];
+    size_t rows = 0;
+    if (!power_of_two(width) || !compute_state_rows(&state, width, &rows)) {
+        PyErr_SetString(PyExc_ValueError, "State width must be a power of two.");
+        goto cleanup;
+    }
+    if (phases_re.ndim != phases_im.ndim || phases_re.len != phases_im.len) {
+        PyErr_SetString(PyExc_ValueError, "phases_re and phases_im must have identical shapes.");
+        goto cleanup;
+    }
+    for (int axis = 0; axis < phases_re.ndim; axis++) {
+        if (phases_re.shape[axis] != phases_im.shape[axis]) {
+            PyErr_SetString(PyExc_ValueError, "phases_re and phases_im must have identical shapes.");
+            goto cleanup;
+        }
+    }
+    int batched_phases = 0;
+    if (phases_re.ndim == 1 && phases_re.shape[0] == width) {
+        batched_phases = 0;
+    } else if (phases_re.ndim == state.ndim) {
+        for (int axis = 0; axis < state.ndim; axis++) {
+            if (phases_re.shape[axis] != state.shape[axis]) {
+                PyErr_SetString(PyExc_ValueError,
+                                "Phase buffers must have shape (dim,) or match state.shape.");
+                goto cleanup;
+            }
+        }
+        batched_phases = 1;
+    } else {
+        PyErr_SetString(PyExc_ValueError,
+                        "Phase buffers must have shape (dim,) or match state.shape.");
+        goto cleanup;
+    }
+    const size_t total_count = rows * (size_t)width;
+    const size_t row_cbytes = (size_t)width * sizeof(Complex);
+    const size_t row_dbytes = (size_t)width * sizeof(double);
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state) &&
+                 finite_double_buffer(&phases_re) &&
+                 finite_double_buffer(&phases_im);
+    }
+    (void)row_dbytes;
+    if (finite && total_count > 0) {
+        if (batched_phases) {
+#ifdef _OPENMP
+            if (total_count >= OMP_DIAG_TOTAL_THRESHOLD) {
+                const size_t chunk = 4096u;
+                const size_t n_chunks = (total_count + chunk - 1u) / chunk;
+                #pragma omp parallel for schedule(static)
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t off = (size_t)ch * chunk;
+                    size_t len = (total_count - off < chunk) ? (total_count - off) : chunk;
+                    simd_diagonal_phase_range(
+                        (char *)state.buf + off * sizeof(Complex),
+                        (const char *)phases_re.buf + off * sizeof(double),
+                        (const char *)phases_im.buf + off * sizeof(double),
+                        len
+                    );
+                }
+            } else
+#endif
+            {
+                simd_diagonal_phase_range(
+                    (char *)state.buf, (const char *)phases_re.buf, (const char *)phases_im.buf,
+                    total_count
+                );
+            }
+        } else {
+            const int par_rows = should_par_rows(rows, (size_t)width, OMP_DIAG_TOTAL_THRESHOLD);
+            const int par_inner = (!par_rows) && ((size_t)width >= OMP_DIAG_TOTAL_THRESHOLD);
+            (void)par_rows;
+            (void)par_inner;
+#ifdef _OPENMP
+            if (par_rows) {
+                #pragma omp parallel for schedule(static)
+                for (int64_t b = 0; b < (int64_t)rows; b++) {
+                    char *row_state = (char *)state.buf + (size_t)b * row_cbytes;
+                    simd_diagonal_phase_range(
+                        row_state, (const char *)phases_re.buf, (const char *)phases_im.buf,
+                        (size_t)width
+                    );
+                }
+            } else if (par_inner) {
+                const size_t chunk = 4096u;
+                const size_t n_chunks = ((size_t)width + chunk - 1u) / chunk;
+                #pragma omp parallel
+                {
+                    for (size_t b = 0; b < rows; b++) {
+                        char *row_state = (char *)state.buf + b * row_cbytes;
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                            size_t off = (size_t)ch * chunk;
+                            size_t len = ((size_t)width - off < chunk) ? ((size_t)width - off) : chunk;
+                            simd_diagonal_phase_range(
+                                row_state + off * sizeof(Complex),
+                                (const char *)phases_re.buf + off * sizeof(double),
+                                (const char *)phases_im.buf + off * sizeof(double),
+                                len
+                            );
+                        }
+                    }
+                }
+            } else
+#endif
+            {
+                for (size_t b = 0; b < rows; b++) {
+                    char *row_state = (char *)state.buf + b * row_cbytes;
+                    simd_diagonal_phase_range(
+                        row_state, (const char *)phases_re.buf, (const char *)phases_im.buf,
+                        (size_t)width
+                    );
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_diagonal_phase_batch buffers must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (phases_im.obj) PyBuffer_Release(&phases_im);
+    if (phases_re.obj) PyBuffer_Release(&phases_re);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+
+
+static PyObject *apply_grover_power(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *psi_obj, *state_obj, *result = NULL;
+    int bit_shift = 0;
+    Py_ssize_t power = 1;
+    int trusted = 0, finite = 1;
+    Py_buffer psi_a = {0}, state = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOin|p", &psi_obj, &state_obj, &bit_shift, &power, &trusted)) {
+        return NULL;
+    }
+    if (power < 0) {
+        PyErr_SetString(PyExc_ValueError, "power must be >= 0.");
+        return NULL;
+    }
+    if (bit_shift < 0 || bit_shift >= 62) {
+        PyErr_SetString(PyExc_ValueError, "bit_shift must be in [0, 61].");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(psi_obj, &psi_a, flags) ||
+        PyObject_GetBuffer(state_obj, &state, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&psi_a) || !is_complex128(&state) ||
+        psi_a.ndim != 1 || state.ndim != 1 ||
+        psi_a.shape[0] != state.shape[0] ||
+        !power_of_two(state.shape[0]) ||
+        overlap(&psi_a, &state)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "apply_grover_power requires distinct 1D complex128 power-of-two buffers of equal length.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)state.shape[0];
+    if (dim <= ((size_t)1u << (unsigned)bit_shift)) {
+        PyErr_SetString(PyExc_ValueError, "bit_shift exceeds state qubit width.");
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&psi_a) && finite_buffer(&state);
+    }
+    if (finite && power > 0) {
+        const Complex *pa = (const Complex *)psi_a.buf;
+        Complex *phi = (Complex *)state.buf;
+        const size_t mask = ((size_t)1u << (unsigned)bit_shift);
+
+        for (Py_ssize_t step = 0; step < power; step++) {
+            double sum_re = 0.0;
+            double sum_im = 0.0;
+#ifdef _OPENMP
+            if (dim >= 4096u) {
+                #pragma omp parallel for reduction(+:sum_re, sum_im) schedule(static)
+                for (int64_t idx = 0; idx < (int64_t)dim; idx++) {
+                    size_t i = (size_t)idx;
+                    double pr = phi[i].real;
+                    double pi = phi[i].imag;
+                    if (i & mask) {
+                        pr = -pr;
+                        pi = -pi;
+                        phi[i].real = pr;
+                        phi[i].imag = pi;
+                    }
+                    double ar = pa[i].real;
+                    double ai = pa[i].imag;
+                    /* conj(pa[i]) * phi[i] */
+                    sum_re += ar * pr + ai * pi;
+                    sum_im += ar * pi - ai * pr;
+                }
+                const double two_re = 2.0 * sum_re;
+                const double two_im = 2.0 * sum_im;
+                #pragma omp parallel for schedule(static)
+                for (int64_t idx = 0; idx < (int64_t)dim; idx++) {
+                    size_t i = (size_t)idx;
+                    double ar = pa[i].real;
+                    double ai = pa[i].imag;
+                    phi[i].real = (two_re * ar - two_im * ai) - phi[i].real;
+                    phi[i].imag = (two_re * ai + two_im * ar) - phi[i].imag;
+                }
+            } else
+#endif
+            {
+                double comp_re = 0.0;
+                double comp_im = 0.0;
+                for (size_t i = 0; i < dim; i++) {
+                    double pr = phi[i].real;
+                    double pi = phi[i].imag;
+                    if (i & mask) {
+                        pr = -pr;
+                        pi = -pi;
+                        phi[i].real = pr;
+                        phi[i].imag = pi;
+                    }
+                    double ar = pa[i].real;
+                    double ai = pa[i].imag;
+                    double dr = ar * pr + ai * pi;
+                    double di = ar * pi - ai * pr;
+                    double tr = sum_re + dr;
+                    comp_re += (fabs(sum_re) >= fabs(dr)) ? ((sum_re - tr) + dr) : ((dr - tr) + sum_re);
+                    sum_re = tr;
+                    double ti = sum_im + di;
+                    comp_im += (fabs(sum_im) >= fabs(di)) ? ((sum_im - ti) + di) : ((di - ti) + sum_im);
+                    sum_im = ti;
+                }
+                const double two_re = 2.0 * (sum_re + comp_re);
+                const double two_im = 2.0 * (sum_im + comp_im);
+                for (size_t i = 0; i < dim; i++) {
+                    double ar = pa[i].real;
+                    double ai = pa[i].imag;
+                    phi[i].real = (two_re * ar - two_im * ai) - phi[i].real;
+                    phi[i].imag = (two_re * ai + two_im * ar) - phi[i].imag;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_grover_power buffers must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (state.obj) PyBuffer_Release(&state);
+    if (psi_a.obj) PyBuffer_Release(&psi_a);
+    return result;
+}
+
+
+static PyObject *state_overlap_gram(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *states_obj, *out_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer states = {0}, out = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OO|p", &states_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(states_obj, &states, flags) ||
+        PyObject_GetBuffer(out_obj, &out, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&states) || !is_complex128(&out) ||
+        states.ndim != 2 || out.ndim != 2 ||
+        states.shape[0] < 0 || states.shape[1] < 0 ||
+        out.shape[0] != states.shape[0] || out.shape[1] != states.shape[0] ||
+        overlap(&states, &out)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "state_overlap_gram requires distinct C-contiguous complex128 (B, dim) and (B, B) buffers.");
+        goto cleanup;
+    }
+
+    const size_t batch = (size_t)states.shape[0];
+    const size_t dim = (size_t)states.shape[1];
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&states);
+    }
+    if (finite && batch > 0u) {
+        const Complex *s = (const Complex *)states.buf;
+        Complex *g = (Complex *)out.buf;
+#ifdef _OPENMP
+        const size_t total_pairs = (batch * (batch + 1u)) / 2u;
+        if (total_pairs * dim >= 8192u) {
+            #pragma omp parallel for schedule(dynamic)
+            for (int64_t ii = 0; ii < (int64_t)batch; ii++) {
+                size_t i = (size_t)ii;
+                const Complex *si = s + i * dim;
+                for (size_t j = i; j < batch; j++) {
+                    const Complex *sj = s + j * dim;
+                    double sum_re = 0.0, comp_re = 0.0;
+                    double sum_im = 0.0, comp_im = 0.0;
+                    for (size_t k = 0; k < dim; k++) {
+                        double ar = si[k].real;
+                        double ai = si[k].imag;
+                        double br = sj[k].real;
+                        double bi = sj[k].imag;
+                        double dr = ar * br + ai * bi;
+                        double di = ar * bi - ai * br;
+                        double tr = sum_re + dr;
+                        comp_re += (fabs(sum_re) >= fabs(dr)) ? ((sum_re - tr) + dr) : ((dr - tr) + sum_re);
+                        sum_re = tr;
+                        double ti = sum_im + di;
+                        comp_im += (fabs(sum_im) >= fabs(di)) ? ((sum_im - ti) + di) : ((di - ti) + sum_im);
+                        sum_im = ti;
+                    }
+                    double re = sum_re + comp_re;
+                    double im = (i == j) ? 0.0 : (sum_im + comp_im);
+                    g[i * batch + j].real = re;
+                    g[i * batch + j].imag = im;
+                    if (i != j) {
+                        g[j * batch + i].real = re;
+                        g[j * batch + i].imag = -im;
+                    }
+                }
+            }
+        } else
+#endif
+        {
+            for (size_t i = 0; i < batch; i++) {
+                const Complex *si = s + i * dim;
+                for (size_t j = i; j < batch; j++) {
+                    const Complex *sj = s + j * dim;
+                    double sum_re = 0.0, comp_re = 0.0;
+                    double sum_im = 0.0, comp_im = 0.0;
+                    for (size_t k = 0; k < dim; k++) {
+                        double ar = si[k].real;
+                        double ai = si[k].imag;
+                        double br = sj[k].real;
+                        double bi = sj[k].imag;
+                        double dr = ar * br + ai * bi;
+                        double di = ar * bi - ai * br;
+                        double tr = sum_re + dr;
+                        comp_re += (fabs(sum_re) >= fabs(dr)) ? ((sum_re - tr) + dr) : ((dr - tr) + sum_re);
+                        sum_re = tr;
+                        double ti = sum_im + di;
+                        comp_im += (fabs(sum_im) >= fabs(di)) ? ((sum_im - ti) + di) : ((di - ti) + sum_im);
+                        sum_im = ti;
+                    }
+                    double re = sum_re + comp_re;
+                    double im = (i == j) ? 0.0 : (sum_im + comp_im);
+                    g[i * batch + j].real = re;
+                    g[i * batch + j].imag = im;
+                    if (i != j) {
+                        g[j * batch + i].real = re;
+                        g[j * batch + i].imag = -im;
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "state_overlap_gram states buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (states.obj) PyBuffer_Release(&states);
+    return result;
+}
+
+
+static PyObject *fubini_study_gram(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *psi_obj, *dpsi_obj, *out_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer psi = {0}, dpsi = {0}, out = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOO|p", &psi_obj, &dpsi_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(psi_obj, &psi, flags) ||
+        PyObject_GetBuffer(dpsi_obj, &dpsi, flags) ||
+        PyObject_GetBuffer(out_obj, &out, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&psi) || !is_complex128(&dpsi) || !is_float64(&out) ||
+        psi.ndim != 1 || dpsi.ndim != 2 || out.ndim != 2 ||
+        dpsi.shape[1] != psi.shape[0] ||
+        dpsi.shape[0] < 0 || psi.shape[0] < 0 ||
+        out.shape[0] != dpsi.shape[0] || out.shape[1] != dpsi.shape[0] ||
+        overlap(&psi, &out) || overlap(&dpsi, &out)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "fubini_study_gram requires C-contiguous complex128 psi (dim,), dpsi (P, dim), and distinct float64 out (P, P).");
+        goto cleanup;
+    }
+
+    const size_t n_params = (size_t)dpsi.shape[0];
+    const size_t dim = (size_t)psi.shape[0];
+
+    /* Stack-allocate small overlaps; heap-allocate only if n_params > 256 */
+    double ov_re_stack[256];
+    double ov_im_stack[256];
+    double *ov_re = (n_params <= 256u) ? ov_re_stack : (double *)malloc(n_params * sizeof(double));
+    double *ov_im = (n_params <= 256u) ? ov_im_stack : (double *)malloc(n_params * sizeof(double));
+    if (!ov_re || !ov_im) {
+        if (ov_re && ov_re != ov_re_stack) free(ov_re);
+        if (ov_im && ov_im != ov_im_stack) free(ov_im);
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&psi) && finite_buffer(&dpsi);
+    }
+    if (finite && n_params > 0u) {
+        const Complex *p = (const Complex *)psi.buf;
+        const Complex *dp = (const Complex *)dpsi.buf;
+        double *g = (double *)out.buf;
+
+        /* Step 1: ov[i] = <psi | dpsi_i> */
+        for (size_t i = 0; i < n_params; i++) {
+            const Complex *di = dp + i * dim;
+            double sr = 0.0, cr = 0.0, si = 0.0, ci = 0.0;
+            for (size_t k = 0; k < dim; k++) {
+                double ar = p[k].real, ai = p[k].imag;
+                double br = di[k].real, bi = di[k].imag;
+                double dr = ar * br + ai * bi;
+                double dj = ar * bi - ai * br;
+                double tr = sr + dr;
+                cr += (fabs(sr) >= fabs(dr)) ? ((sr - tr) + dr) : ((dr - tr) + sr);
+                sr = tr;
+                double ti = si + dj;
+                ci += (fabs(si) >= fabs(dj)) ? ((si - ti) + dj) : ((dj - ti) + si);
+                si = ti;
+            }
+            ov_re[i] = sr + cr;
+            ov_im[i] = si + ci;
+        }
+
+        /* Step 2: g[i, j] = Re(<dpsi_i|dpsi_j> - conj(ov[i]) * ov[j]) */
+#ifdef _OPENMP
+        const size_t work = ((n_params * (n_params + 1u)) / 2u) * dim;
+        if (work >= 8192u) {
+            #pragma omp parallel for schedule(dynamic)
+            for (int64_t ii = 0; ii < (int64_t)n_params; ii++) {
+                size_t i = (size_t)ii;
+                const Complex *di = dp + i * dim;
+                const double oi_r = ov_re[i], oi_i = ov_im[i];
+                for (size_t j = i; j < n_params; j++) {
+                    const Complex *dj = dp + j * dim;
+                    double sr = 0.0, cr = 0.0;
+                    for (size_t k = 0; k < dim; k++) {
+                        double dr = di[k].real * dj[k].real + di[k].imag * dj[k].imag;
+                        double tr = sr + dr;
+                        cr += (fabs(sr) >= fabs(dr)) ? ((sr - tr) + dr) : ((dr - tr) + sr);
+                        sr = tr;
+                    }
+                    double val = (sr + cr) - (oi_r * ov_re[j] + oi_i * ov_im[j]);
+                    g[i * n_params + j] = val;
+                    g[j * n_params + i] = val;
+                }
+            }
+        } else
+#endif
+        {
+            for (size_t i = 0; i < n_params; i++) {
+                const Complex *di = dp + i * dim;
+                const double oi_r = ov_re[i], oi_i = ov_im[i];
+                for (size_t j = i; j < n_params; j++) {
+                    const Complex *dj = dp + j * dim;
+                    double sr = 0.0, cr = 0.0;
+                    for (size_t k = 0; k < dim; k++) {
+                        double dr = di[k].real * dj[k].real + di[k].imag * dj[k].imag;
+                        double tr = sr + dr;
+                        cr += (fabs(sr) >= fabs(dr)) ? ((sr - tr) + dr) : ((dr - tr) + sr);
+                        sr = tr;
+                    }
+                    double val = (sr + cr) - (oi_r * ov_re[j] + oi_i * ov_im[j]);
+                    g[i * n_params + j] = val;
+                    g[j * n_params + i] = val;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (ov_re != ov_re_stack) free(ov_re);
+    if (ov_im != ov_im_stack) free(ov_im);
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "fubini_study_gram buffers must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (dpsi.obj) PyBuffer_Release(&dpsi);
+    if (psi.obj) PyBuffer_Release(&psi);
+    return result;
+}
+
+
+static inline int _parity64(uint64_t x)
+{
+    x ^= x >> 32;
+    x ^= x >> 16;
+    x ^= x >> 8;
+    x ^= x >> 4;
+    return (int)((0x6996u >> (unsigned)(x & 15u)) & 1u);
+}
+
+static PyObject *apply_pauli_rotation(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj, *result = NULL;
+    unsigned long long x_mask_u = 0, z_mask_u = 0;
+    int y_mod4 = 0;
+    double angle = 0.0;
+    int trusted = 0, finite = 1;
+    Py_buffer state = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OKKid|p", &state_obj, &x_mask_u, &z_mask_u, &y_mod4, &angle, &trusted)) {
+        return NULL;
+    }
+    if (!isfinite(angle)) {
+        PyErr_SetString(PyExc_ValueError, "angle must be finite.");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, flags)) {
+        return NULL;
+    }
+    if (!is_complex128(&state) || state.ndim != 1 || !power_of_two(state.shape[0])) {
+        PyErr_SetString(PyExc_ValueError,
+                        "apply_pauli_rotation requires a writable C-contiguous 1D power-of-two complex128 buffer.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)state.shape[0];
+    const uint64_t x_mask = (uint64_t)x_mask_u;
+    const uint64_t z_mask = (uint64_t)z_mask_u;
+    if (x_mask >= (uint64_t)dim || z_mask >= (uint64_t)dim) {
+        PyErr_SetString(PyExc_ValueError, "x_mask and z_mask must be < state dimension.");
+        goto cleanup;
+    }
+
+    const double c = cos(0.5 * angle);
+    const double s = sin(0.5 * angle);
+    /* P|k> = (-i)^{y_mod4} * (-1)^{popcount(j & z_mask)} |j> where j = k ^ x_mask.
+     * Actually: <j|P|k> = (-i)^{y_mod4} * (-1)^{popcount(j & z_mask)} for k = j ^ x_mask.
+     * So (-i * s) * <j|P|k> has phase (-i)^{(y_mod4 + 1) & 3} * s * (-1)^{popcount(j & z_mask)}.
+     * Let p_re, p_im be (-i)^{(y_mod4 + 1) & 3} * s:
+     *   m = 0 -> (s, 0)
+     *   m = 1 -> (0, -s)
+     *   m = 2 -> (-s, 0)
+     *   m = 3 -> (0, s)
+     */
+    const int m = (y_mod4 + 1) & 3;
+    const double base_re = (m == 0) ? s : ((m == 2) ? -s : 0.0);
+    const double base_im = (m == 1) ? -s : ((m == 3) ? s : 0.0);
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state);
+    }
+    if (finite) {
+        Complex *phi = (Complex *)state.buf;
+        if (x_mask == 0u) {
+            /* Diagonal Pauli Z-string: y_mod4 is 0, so base_re=0, base_im=-s */
+#ifdef _OPENMP
+            if (dim >= 4096u) {
+                #pragma omp parallel for schedule(static)
+                for (int64_t idx = 0; idx < (int64_t)dim; idx++) {
+                    size_t j = (size_t)idx;
+                    double sgn = _parity64((uint64_t)j & z_mask) ? -1.0 : 1.0;
+                    double pr = phi[j].real, pi = phi[j].imag;
+                    double dr = c + sgn * base_re;
+                    double di = sgn * base_im;
+                    phi[j].real = dr * pr - di * pi;
+                    phi[j].imag = dr * pi + di * pr;
+                }
+            } else
+#endif
+            {
+                for (size_t j = 0; j < dim; j++) {
+                    double sgn = _parity64((uint64_t)j & z_mask) ? -1.0 : 1.0;
+                    double pr = phi[j].real, pi = phi[j].imag;
+                    double dr = c + sgn * base_re;
+                    double di = sgn * base_im;
+                    phi[j].real = dr * pr - di * pi;
+                    phi[j].imag = dr * pi + di * pr;
+                }
+            }
+        } else {
+            /* Non-diagonal Pauli string: pair (j, k = j ^ x_mask) with j < k */
+#ifdef _OPENMP
+            if (dim >= 4096u) {
+                #pragma omp parallel for schedule(static)
+                for (int64_t idx = 0; idx < (int64_t)dim; idx++) {
+                    uint64_t j = (uint64_t)idx;
+                    uint64_t k = j ^ x_mask;
+                    if (j < k) {
+                        double sgn_j = _parity64(j & z_mask) ? -1.0 : 1.0;
+                        double sgn_k = _parity64(k & z_mask) ? -1.0 : 1.0;
+                        double aj_r = phi[j].real, aj_i = phi[j].imag;
+                        double ak_r = phi[k].real, ak_i = phi[k].imag;
+                        double mr_j = sgn_j * base_re, mi_j = sgn_j * base_im;
+                        double mr_k = sgn_k * base_re, mi_k = sgn_k * base_im;
+                        phi[j].real = c * aj_r + (mr_j * ak_r - mi_j * ak_i);
+                        phi[j].imag = c * aj_i + (mr_j * ak_i + mi_j * ak_r);
+                        phi[k].real = c * ak_r + (mr_k * aj_r - mi_k * aj_i);
+                        phi[k].imag = c * ak_i + (mr_k * aj_i + mi_k * aj_r);
+                    }
+                }
+            } else
+#endif
+            {
+                for (uint64_t j = 0; j < (uint64_t)dim; j++) {
+                    uint64_t k = j ^ x_mask;
+                    if (j < k) {
+                        double sgn_j = _parity64(j & z_mask) ? -1.0 : 1.0;
+                        double sgn_k = _parity64(k & z_mask) ? -1.0 : 1.0;
+                        double aj_r = phi[j].real, aj_i = phi[j].imag;
+                        double ak_r = phi[k].real, ak_i = phi[k].imag;
+                        double mr_j = sgn_j * base_re, mi_j = sgn_j * base_im;
+                        double mr_k = sgn_k * base_re, mi_k = sgn_k * base_im;
+                        phi[j].real = c * aj_r + (mr_j * ak_r - mi_j * ak_i);
+                        phi[j].imag = c * aj_i + (mr_j * ak_i + mi_j * ak_r);
+                        phi[k].real = c * ak_r + (mr_k * aj_r - mi_k * aj_i);
+                        phi[k].imag = c * ak_i + (mr_k * aj_i + mi_k * aj_r);
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_pauli_rotation state buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+
+static double meyer_wallach_single_state(const Complex *psi, size_t dim, unsigned n_qubits)
+{
+    if (n_qubits <= 1u) {
+        return 0.0;
+    }
+    double norm_s = 0.0, norm_c = 0.0;
+    for (size_t i = 0; i < dim; i++) {
+        double p = psi[i].real * psi[i].real + psi[i].imag * psi[i].imag;
+        neumaier_add(&norm_s, &norm_c, p);
+    }
+    double norm_sq = norm_s + norm_c;
+    if (!isfinite(norm_sq) || norm_sq <= 1e-30) {
+        return 0.0;
+    }
+    double inv_norm_sq2 = 1.0 / (norm_sq * norm_sq);
+    double purity_sum = 0.0;
+
+    for (unsigned k = 0; k < n_qubits; k++) {
+        const size_t stride = (size_t)1u << k;
+        const size_t step = stride << 1;
+        double r00_s = 0.0, r00_c = 0.0;
+        double r11_s = 0.0, r11_c = 0.0;
+        double r01r_s = 0.0, r01r_c = 0.0;
+        double r01i_s = 0.0, r01i_c = 0.0;
+
+        for (size_t base = 0; base < dim; base += step) {
+            for (size_t off = 0; off < stride; off++) {
+                Complex a = psi[base + off];
+                Complex b = psi[base + off + stride];
+                neumaier_add(&r00_s, &r00_c, a.real * a.real + a.imag * a.imag);
+                neumaier_add(&r11_s, &r11_c, b.real * b.real + b.imag * b.imag);
+                neumaier_add(&r01r_s, &r01r_c, a.real * b.real + a.imag * b.imag);
+                neumaier_add(&r01i_s, &r01i_c, a.imag * b.real - a.real * b.imag);
+            }
+        }
+        double r00 = r00_s + r00_c;
+        double r11 = r11_s + r11_c;
+        double r01r = r01r_s + r01r_c;
+        double r01i = r01i_s + r01i_c;
+        double purity_k = (r00 * r00 + r11 * r11 + 2.0 * (r01r * r01r + r01i * r01i)) * inv_norm_sq2;
+        purity_sum += purity_k;
+    }
+
+    double q_val = 2.0 * (1.0 - purity_sum / (double)n_qubits);
+    if (q_val < 0.0) q_val = 0.0;
+    if (q_val > 1.0) q_val = 1.0;
+    return q_val;
+}
+
+static PyObject *meyer_wallach_purity_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *states_obj, *out_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer states = {0}, out = {0};
+    const int ro_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int rw_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OO|p", &states_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(states_obj, &states, ro_flags)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(out_obj, &out, rw_flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&states) || (states.ndim != 1 && states.ndim != 2)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "meyer_wallach_purity_batch requires 1D or 2D C-contiguous complex128 states.");
+        goto cleanup;
+    }
+    const Py_ssize_t batch_ss = (states.ndim == 2) ? states.shape[0] : 1;
+    const Py_ssize_t dim_ss = (states.ndim == 2) ? states.shape[1] : states.shape[0];
+    if (batch_ss < 0 || !power_of_two(dim_ss) || dim_ss < 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "meyer_wallach_purity_batch requires state dimension 2^n with n >= 1.");
+        goto cleanup;
+    }
+    if (!is_float64(&out) || out.ndim != 1 || out.shape[0] != batch_ss) {
+        PyErr_SetString(PyExc_ValueError,
+                        "meyer_wallach_purity_batch requires writable 1D float64 out buffer of length batch.");
+        goto cleanup;
+    }
+    const size_t batch = (size_t)batch_ss;
+    const size_t dim = (size_t)dim_ss;
+    unsigned n_qubits = 0u;
+    for (size_t t = dim; t > 1u; t >>= 1) {
+        n_qubits++;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&states);
+    }
+    if (finite && batch > 0u) {
+        const Complex *s_ptr = (const Complex *)states.buf;
+        double *q_out = (double *)out.buf;
+#ifdef _OPENMP
+        if (batch >= 4u && batch * dim >= 4096u) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t bi = 0; bi < (int64_t)batch; bi++) {
+                size_t b = (size_t)bi;
+                q_out[b] = meyer_wallach_single_state(s_ptr + b * dim, dim, n_qubits);
+            }
+        } else
+#endif
+        {
+            for (size_t b = 0; b < batch; b++) {
+                q_out[b] = meyer_wallach_single_state(s_ptr + b * dim, dim, n_qubits);
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "meyer_wallach_purity_batch states buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (states.obj) PyBuffer_Release(&states);
+    return result;
+}
+
+
+static double pauli_commutator_grad_single(
+    const Complex *chi,
+    const Complex *psi,
+    size_t dim,
+    uint64_t x_mask,
+    uint64_t z_mask,
+    int y_mod4
+)
+{
+    /* g = 2 * Im(<chi | P | psi>) where <j|P|k> = (-i)^{y_mod4} * (-1)^{popcount(j & z_mask)} * delta_{k, j^x_mask} */
+    const int ym = y_mod4 & 3;
+    const int use_re = (ym & 1);
+    const double scale = (ym == 1 || ym == 2) ? -2.0 : 2.0;
+    double sum = 0.0, comp = 0.0;
+    for (uint64_t j = 0; j < (uint64_t)dim; j++) {
+        uint64_t k = j ^ x_mask;
+        Complex c = chi[j];
+        Complex p = psi[k];
+        double val = use_re
+            ? (c.real * p.real + c.imag * p.imag)
+            : (c.real * p.imag - c.imag * p.real);
+        if (_parity64(j & z_mask)) {
+            val = -val;
+        }
+        neumaier_add(&sum, &comp, val);
+    }
+    return scale * (sum + comp);
+}
+
+static PyObject *pauli_commutator_gradient_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *chi_obj, *psi_obj, *xm_obj, *zm_obj, *ym_obj, *out_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer chi = {0}, psi = {0}, xm = {0}, zm = {0}, ym = {0}, out = {0};
+    const int ro_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int rw_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OOOOOO|p", &chi_obj, &psi_obj, &xm_obj, &zm_obj, &ym_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(chi_obj, &chi, ro_flags)) return NULL;
+    if (PyObject_GetBuffer(psi_obj, &psi, ro_flags)) goto cleanup;
+    if (PyObject_GetBuffer(xm_obj, &xm, ro_flags)) goto cleanup;
+    if (PyObject_GetBuffer(zm_obj, &zm, ro_flags)) goto cleanup;
+    if (PyObject_GetBuffer(ym_obj, &ym, ro_flags)) goto cleanup;
+    if (PyObject_GetBuffer(out_obj, &out, rw_flags)) goto cleanup;
+
+    if (!is_complex128(&chi) || !is_complex128(&psi) || chi.ndim != 1 || psi.ndim != 1
+        || chi.shape[0] != psi.shape[0] || !power_of_two(chi.shape[0]) || chi.shape[0] < 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "pauli_commutator_gradient_batch requires 1D power-of-two complex128 chi and psi of equal length.");
+        goto cleanup;
+    }
+    if (!is_u64(&xm) || !is_u64(&zm) || !is_u32(&ym) || !is_float64(&out)
+        || xm.ndim != 1 || zm.ndim != 1 || ym.ndim != 1 || out.ndim != 1
+        || xm.shape[0] != zm.shape[0] || xm.shape[0] != ym.shape[0] || xm.shape[0] != out.shape[0]) {
+        PyErr_SetString(PyExc_ValueError,
+                        "pauli_commutator_gradient_batch requires matching 1D uint64 x_masks/z_masks, uint32 y_mod4s, and writable float64 out_grad.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)chi.shape[0];
+    const size_t n_ops = (size_t)xm.shape[0];
+    const uint64_t *x_ptr = (const uint64_t *)xm.buf;
+    const uint64_t *z_ptr = (const uint64_t *)zm.buf;
+    const uint32_t *y_ptr = (const uint32_t *)ym.buf;
+    for (size_t m = 0; m < n_ops; m++) {
+        if (x_ptr[m] >= (uint64_t)dim || z_ptr[m] >= (uint64_t)dim) {
+            PyErr_SetString(PyExc_ValueError, "x_masks and z_masks entries must be < state dimension.");
+            goto cleanup;
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&chi) && finite_buffer(&psi);
+    }
+    if (finite && n_ops > 0u) {
+        const Complex *c_ptr = (const Complex *)chi.buf;
+        const Complex *p_ptr = (const Complex *)psi.buf;
+        double *g_out = (double *)out.buf;
+#ifdef _OPENMP
+        if (n_ops >= 4u && n_ops * dim >= 4096u) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t mi = 0; mi < (int64_t)n_ops; mi++) {
+                size_t m = (size_t)mi;
+                g_out[m] = pauli_commutator_grad_single(c_ptr, p_ptr, dim, x_ptr[m], z_ptr[m], (int)y_ptr[m]);
+            }
+        } else
+#endif
+        {
+            for (size_t m = 0; m < n_ops; m++) {
+                g_out[m] = pauli_commutator_grad_single(c_ptr, p_ptr, dim, x_ptr[m], z_ptr[m], (int)y_ptr[m]);
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "pauli_commutator_gradient_batch chi and psi buffers must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (ym.obj) PyBuffer_Release(&ym);
+    if (zm.obj) PyBuffer_Release(&zm);
+    if (xm.obj) PyBuffer_Release(&xm);
+    if (psi.obj) PyBuffer_Release(&psi);
+    if (chi.obj) PyBuffer_Release(&chi);
+    return result;
+}
+
+
+static double density_pauli_exp_single(
+    const Complex *rho,
+    size_t dim,
+    uint64_t x_mask,
+    uint64_t z_mask,
+    unsigned y_mod4
+)
+{
+    /* Tr(rho P) = sum_j rho[j^x_mask, j] * (-i)^{y_mod4} * (-1)^{parity(j & z_mask)} */
+    const unsigned ym = y_mod4 & 3u;
+    const int use_im = (int)(ym & 1u);
+    const double scale = (ym >= 2u) ? -1.0 : 1.0;
+    double sum = 0.0, comp = 0.0;
+    for (uint64_t j = 0; j < (uint64_t)dim; j++) {
+        uint64_t k = j ^ x_mask;
+        Complex v = rho[(size_t)k * dim + (size_t)j];
+        double val = use_im ? v.imag : v.real;
+        if (_parity64(j & z_mask)) {
+            val = -val;
+        }
+        neumaier_add(&sum, &comp, val);
+    }
+    return scale * (sum + comp);
+}
+
+static PyObject *density_pauli_expectation_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *rho_obj, *xm_obj, *zm_obj, *ym_obj, *out_obj, *result = NULL;
+    int trusted = 0, finite = 1;
+    Py_buffer rho = {0}, xm = {0}, zm = {0}, ym = {0}, out = {0};
+    const int ro_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int rw_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OOOOO|p", &rho_obj, &xm_obj, &zm_obj, &ym_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(rho_obj, &rho, ro_flags)) return NULL;
+    if (PyObject_GetBuffer(xm_obj, &xm, ro_flags)) goto cleanup;
+    if (PyObject_GetBuffer(zm_obj, &zm, ro_flags)) goto cleanup;
+    if (PyObject_GetBuffer(ym_obj, &ym, ro_flags)) goto cleanup;
+    if (PyObject_GetBuffer(out_obj, &out, rw_flags)) goto cleanup;
+
+    if (!is_complex128(&rho) || rho.ndim != 2 || rho.shape[0] != rho.shape[1]
+        || !power_of_two(rho.shape[0]) || rho.shape[0] < 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "density_pauli_expectation_batch requires 2D square power-of-two complex128 density matrix.");
+        goto cleanup;
+    }
+    if (!is_u64(&xm) || !is_u64(&zm) || !is_u32(&ym) || !is_float64(&out)
+        || xm.ndim != 1 || zm.ndim != 1 || ym.ndim != 1 || out.ndim != 1
+        || xm.shape[0] != zm.shape[0] || xm.shape[0] != ym.shape[0] || xm.shape[0] != out.shape[0]) {
+        PyErr_SetString(PyExc_ValueError,
+                        "density_pauli_expectation_batch requires matching 1D uint64 x_masks/z_masks, uint32 y_mod4s, and writable float64 out_exp.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)rho.shape[0];
+    const size_t n_ops = (size_t)xm.shape[0];
+    const uint64_t *x_ptr = (const uint64_t *)xm.buf;
+    const uint64_t *z_ptr = (const uint64_t *)zm.buf;
+    const uint32_t *y_ptr = (const uint32_t *)ym.buf;
+    for (size_t m = 0; m < n_ops; m++) {
+        if (x_ptr[m] >= (uint64_t)dim || z_ptr[m] >= (uint64_t)dim) {
+            PyErr_SetString(PyExc_ValueError, "x_masks and z_masks entries must be < density dimension.");
+            goto cleanup;
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&rho);
+    }
+    if (finite && n_ops > 0u) {
+        const Complex *r_ptr = (const Complex *)rho.buf;
+        double *e_out = (double *)out.buf;
+#ifdef _OPENMP
+        if (n_ops >= 4u && n_ops * dim >= 4096u) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t mi = 0; mi < (int64_t)n_ops; mi++) {
+                size_t m = (size_t)mi;
+                e_out[m] = density_pauli_exp_single(r_ptr, dim, x_ptr[m], z_ptr[m], (unsigned)y_ptr[m]);
+            }
+        } else
+#endif
+        {
+            for (size_t m = 0; m < n_ops; m++) {
+                e_out[m] = density_pauli_exp_single(r_ptr, dim, x_ptr[m], z_ptr[m], (unsigned)y_ptr[m]);
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "density_pauli_expectation_batch rho buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (ym.obj) PyBuffer_Release(&ym);
+    if (zm.obj) PyBuffer_Release(&zm);
+    if (xm.obj) PyBuffer_Release(&xm);
+    if (rho.obj) PyBuffer_Release(&rho);
+    return result;
+}
+
+
+static PyObject *apply_depolarizing_density_1q(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *rho_obj, *result = NULL;
+    int bit_shift = 0;
+    double p = 0.0;
+    int trusted = 0, finite = 1;
+    Py_buffer rho = {0};
+    const int rw_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "Oid|p", &rho_obj, &bit_shift, &p, &trusted)) {
+        return NULL;
+    }
+    if (!isfinite(p) || p < 0.0 || p > 1.0) {
+        PyErr_SetString(PyExc_ValueError, "depolarizing probability p must be finite in [0.0, 1.0].");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(rho_obj, &rho, rw_flags)) {
+        return NULL;
+    }
+    if (!is_complex128(&rho) || rho.ndim != 2 || rho.shape[0] != rho.shape[1]
+        || !power_of_two(rho.shape[0]) || rho.shape[0] < 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "apply_depolarizing_density_1q requires writable square power-of-two complex128 density matrix.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)rho.shape[0];
+    if (bit_shift < 0 || bit_shift >= 63 || ((uint64_t)1u << (unsigned)bit_shift) >= (uint64_t)dim) {
+        PyErr_SetString(PyExc_ValueError, "bit_shift out of range for density matrix dimension.");
+        goto cleanup;
+    }
+    const size_t mask = (size_t)1u << (unsigned)bit_shift;
+    const size_t step = mask << 1;
+    const double keep_diag = 1.0 - (2.0 * p) / 3.0;
+    const double swap_diag = (2.0 * p) / 3.0;
+    const double keep_off = 1.0 - (4.0 * p) / 3.0;
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&rho);
+    }
+    if (finite && p > 0.0) {
+        Complex *mat = (Complex *)rho.buf;
+        const size_t n_blocks = dim / step;
+#ifdef _OPENMP
+        if (dim * dim >= 4096u) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t rbi = 0; rbi < (int64_t)n_blocks; rbi++) {
+                size_t rbase = (size_t)rbi * step;
+                for (size_t roff = 0; roff < mask; roff++) {
+                    size_t r0 = rbase + roff;
+                    size_t r1 = r0 + mask;
+                    Complex *row0 = mat + r0 * dim;
+                    Complex *row1 = mat + r1 * dim;
+                    for (size_t cbase = 0; cbase < dim; cbase += step) {
+                        for (size_t coff = 0; coff < mask; coff++) {
+                            size_t c0 = cbase + coff;
+                            size_t c1 = c0 + mask;
+                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
+                            row0[c0].real = keep_diag * a.real + swap_diag * d.real;
+                            row0[c0].imag = keep_diag * a.imag + swap_diag * d.imag;
+                            row1[c1].real = swap_diag * a.real + keep_diag * d.real;
+                            row1[c1].imag = swap_diag * a.imag + keep_diag * d.imag;
+                            row0[c1].real = keep_off * b.real;
+                            row0[c1].imag = keep_off * b.imag;
+                            row1[c0].real = keep_off * c.real;
+                            row1[c0].imag = keep_off * c.imag;
+                        }
+                    }
+                }
+            }
+        } else
+#endif
+        {
+            for (size_t rbi = 0; rbi < n_blocks; rbi++) {
+                size_t rbase = rbi * step;
+                for (size_t roff = 0; roff < mask; roff++) {
+                    size_t r0 = rbase + roff;
+                    size_t r1 = r0 + mask;
+                    Complex *row0 = mat + r0 * dim;
+                    Complex *row1 = mat + r1 * dim;
+                    for (size_t cbase = 0; cbase < dim; cbase += step) {
+                        for (size_t coff = 0; coff < mask; coff++) {
+                            size_t c0 = cbase + coff;
+                            size_t c1 = c0 + mask;
+                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
+                            row0[c0].real = keep_diag * a.real + swap_diag * d.real;
+                            row0[c0].imag = keep_diag * a.imag + swap_diag * d.imag;
+                            row1[c1].real = swap_diag * a.real + keep_diag * d.real;
+                            row1[c1].imag = swap_diag * a.imag + keep_diag * d.imag;
+                            row0[c1].real = keep_off * b.real;
+                            row0[c1].imag = keep_off * b.imag;
+                            row1[c0].real = keep_off * c.real;
+                            row1[c0].imag = keep_off * c.imag;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_depolarizing_density_1q rho buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (rho.obj) PyBuffer_Release(&rho);
+    return result;
+}
+
+
+static PyObject *apply_amplitude_damping_density_1q(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *rho_obj, *result = NULL;
+    int bit_shift = 0;
+    double gamma = 0.0;
+    int trusted = 0, finite = 1;
+    Py_buffer rho = {0};
+    const int rw_flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "Oid|p", &rho_obj, &bit_shift, &gamma, &trusted)) {
+        return NULL;
+    }
+    if (!isfinite(gamma) || gamma < 0.0 || gamma > 1.0) {
+        PyErr_SetString(PyExc_ValueError, "amplitude damping gamma must be finite in [0.0, 1.0].");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(rho_obj, &rho, rw_flags)) {
+        return NULL;
+    }
+    if (!is_complex128(&rho) || rho.ndim != 2 || rho.shape[0] != rho.shape[1]
+        || !power_of_two(rho.shape[0]) || rho.shape[0] < 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "apply_amplitude_damping_density_1q requires writable square power-of-two complex128 density matrix.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)rho.shape[0];
+    if (bit_shift < 0 || bit_shift >= 63 || ((uint64_t)1u << (unsigned)bit_shift) >= (uint64_t)dim) {
+        PyErr_SetString(PyExc_ValueError, "bit_shift out of range for density matrix dimension.");
+        goto cleanup;
+    }
+    const size_t mask = (size_t)1u << (unsigned)bit_shift;
+    const size_t step = mask << 1;
+    const double one_m_g = 1.0 - gamma;
+    const double sqrt_1mg = sqrt(one_m_g);
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&rho);
+    }
+    if (finite && gamma > 0.0) {
+        Complex *mat = (Complex *)rho.buf;
+        const size_t n_blocks = dim / step;
+#ifdef _OPENMP
+        if (dim * dim >= 4096u) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t rbi = 0; rbi < (int64_t)n_blocks; rbi++) {
+                size_t rbase = (size_t)rbi * step;
+                for (size_t roff = 0; roff < mask; roff++) {
+                    size_t r0 = rbase + roff;
+                    size_t r1 = r0 + mask;
+                    Complex *row0 = mat + r0 * dim;
+                    Complex *row1 = mat + r1 * dim;
+                    for (size_t cbase = 0; cbase < dim; cbase += step) {
+                        for (size_t coff = 0; coff < mask; coff++) {
+                            size_t c0 = cbase + coff;
+                            size_t c1 = c0 + mask;
+                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
+                            row0[c0].real = a.real + gamma * d.real;
+                            row0[c0].imag = a.imag + gamma * d.imag;
+                            row1[c1].real = one_m_g * d.real;
+                            row1[c1].imag = one_m_g * d.imag;
+                            row0[c1].real = sqrt_1mg * b.real;
+                            row0[c1].imag = sqrt_1mg * b.imag;
+                            row1[c0].real = sqrt_1mg * c.real;
+                            row1[c0].imag = sqrt_1mg * c.imag;
+                        }
+                    }
+                }
+            }
+        } else
+#endif
+        {
+            for (size_t rbi = 0; rbi < n_blocks; rbi++) {
+                size_t rbase = rbi * step;
+                for (size_t roff = 0; roff < mask; roff++) {
+                    size_t r0 = rbase + roff;
+                    size_t r1 = r0 + mask;
+                    Complex *row0 = mat + r0 * dim;
+                    Complex *row1 = mat + r1 * dim;
+                    for (size_t cbase = 0; cbase < dim; cbase += step) {
+                        for (size_t coff = 0; coff < mask; coff++) {
+                            size_t c0 = cbase + coff;
+                            size_t c1 = c0 + mask;
+                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
+                            row0[c0].real = a.real + gamma * d.real;
+                            row0[c0].imag = a.imag + gamma * d.imag;
+                            row1[c1].real = one_m_g * d.real;
+                            row1[c1].imag = one_m_g * d.imag;
+                            row0[c1].real = sqrt_1mg * b.real;
+                            row0[c1].imag = sqrt_1mg * b.imag;
+                            row1[c0].real = sqrt_1mg * c.real;
+                            row1[c0].imag = sqrt_1mg * c.imag;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_amplitude_damping_density_1q rho buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (rho.obj) PyBuffer_Release(&rho);
+    return result;
+}
+
+static PyObject *apply_phase_damping_density_1q(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *rho_obj = NULL;
+    PyObject *result = NULL;
+    Py_ssize_t bit_shift_s = 0;
+    double gamma = 0.0;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer rho = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "Ond|p", &rho_obj, &bit_shift_s, &gamma, &trusted)) {
+        return NULL;
+    }
+    if (!isfinite(gamma) || gamma < 0.0 || gamma > 1.0) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_damping_density_1q gamma must be finite in [0.0, 1.0].");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(rho_obj, &rho, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&rho) || rho.ndim != 2 || rho.shape[0] != rho.shape[1] ||
+        !power_of_two(rho.shape[0]) || rho.shape[0] < 2) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_damping_density_1q requires a writable square 2D power-of-two complex128 array.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)rho.shape[0];
+    if (bit_shift_s < 0 || bit_shift_s >= 62 || (((size_t)1u) << (size_t)bit_shift_s) >= dim) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_damping_density_1q bit_shift out of range.");
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&rho);
+    }
+    if (finite && gamma > 0.0) {
+        const size_t step = ((size_t)1u) << (size_t)bit_shift_s;
+        const size_t stride = step << 1;
+        const size_t n_blocks = dim / stride;
+        const double sqrt_1mg = sqrt(1.0 - gamma);
+        Complex *data = (Complex *)rho.buf;
+
+#ifdef _OPENMP
+        const int par = (dim * dim >= OMP_TOTAL_THRESHOLD);
+        #pragma omp parallel for schedule(static) if(par)
+#endif
+        for (int64_t rb = 0; rb < (int64_t)n_blocks; rb++) {
+            const size_t r_base = (size_t)rb * stride;
+            for (size_t r_off = 0; r_off < step; r_off++) {
+                const size_t r0 = r_base + r_off;
+                const size_t r1 = r0 + step;
+                Complex *row0 = data + r0 * dim;
+                Complex *row1 = data + r1 * dim;
+                for (size_t cb = 0; cb < n_blocks; cb++) {
+                    const size_t c_base = cb * stride;
+                    for (size_t c_off = 0; c_off < step; c_off++) {
+                        const size_t c0 = c_base + c_off;
+                        const size_t c1 = c0 + step;
+                        row0[c1].real *= sqrt_1mg;
+                        row0[c1].imag *= sqrt_1mg;
+                        row1[c0].real *= sqrt_1mg;
+                        row1[c0].imag *= sqrt_1mg;
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_damping_density_1q rho buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (rho.obj) PyBuffer_Release(&rho);
+    return result;
+}
+
+static PyObject *apply_depolarizing_density_2q(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *rho_obj = NULL;
+    PyObject *result = NULL;
+    Py_ssize_t bit_a_s = 0;
+    Py_ssize_t bit_b_s = 0;
+    double p = 0.0;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer rho = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "Onnd|p", &rho_obj, &bit_a_s, &bit_b_s, &p, &trusted)) {
+        return NULL;
+    }
+    if (!isfinite(p) || p < 0.0 || p > 1.0) {
+        PyErr_SetString(PyExc_ValueError, "apply_depolarizing_density_2q probability p must be finite in [0.0, 1.0].");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(rho_obj, &rho, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&rho) || rho.ndim != 2 || rho.shape[0] != rho.shape[1] ||
+        !power_of_two(rho.shape[0]) || rho.shape[0] < 4) {
+        PyErr_SetString(PyExc_ValueError, "apply_depolarizing_density_2q requires a writable square 2D power-of-two (>=4) complex128 array.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)rho.shape[0];
+    if (bit_a_s < 0 || bit_b_s < 0 || bit_a_s >= 62 || bit_b_s >= 62 || bit_a_s == bit_b_s ||
+        (((size_t)1u) << (size_t)bit_a_s) >= dim || (((size_t)1u) << (size_t)bit_b_s) >= dim) {
+        PyErr_SetString(PyExc_ValueError, "apply_depolarizing_density_2q bit shifts must be distinct and in range.");
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&rho);
+    }
+    if (finite && p > 0.0) {
+        const size_t lo = (size_t)(bit_a_s < bit_b_s ? bit_a_s : bit_b_s);
+        const size_t hi = (size_t)(bit_a_s < bit_b_s ? bit_b_s : bit_a_s);
+        const size_t mask_lo = ((size_t)1u) << lo;
+        const size_t mask_hi = ((size_t)1u) << hi;
+        const size_t low_mask = mask_lo - 1u;
+        const size_t mid_mask = (mask_hi >> 1) - mask_lo;
+        const size_t hi_mask = ~(low_mask | mid_mask);
+        const size_t n_other = dim >> 2;
+        const double keep = 1.0 - (16.0 / 15.0) * p;
+        const double mix = (4.0 / 15.0) * p;
+        Complex *data = (Complex *)rho.buf;
+
+#ifdef _OPENMP
+        const int par = (dim * dim >= OMP_TOTAL_THRESHOLD);
+        #pragma omp parallel for schedule(static) if(par)
+#endif
+        for (int64_t gr_i = 0; gr_i < (int64_t)n_other; gr_i++) {
+            const size_t gr = (size_t)gr_i;
+            const size_t r_base = ((gr & hi_mask) << 2) | ((gr & mid_mask) << 1) | (gr & low_mask);
+            const size_t r0 = r_base;
+            const size_t r1 = r_base | mask_lo;
+            const size_t r2 = r_base | mask_hi;
+            const size_t r3 = r2 | mask_lo;
+            Complex *rows[4] = {data + r0 * dim, data + r1 * dim, data + r2 * dim, data + r3 * dim};
+
+            for (size_t gc = 0; gc < n_other; gc++) {
+                const size_t c_base = ((gc & hi_mask) << 2) | ((gc & mid_mask) << 1) | (gc & low_mask);
+                const size_t cols[4] = {c_base, c_base | mask_lo, c_base | mask_hi, c_base | mask_hi | mask_lo};
+                const double tr_re =
+                    rows[0][cols[0]].real + rows[1][cols[1]].real +
+                    rows[2][cols[2]].real + rows[3][cols[3]].real;
+                const double tr_im =
+                    rows[0][cols[0]].imag + rows[1][cols[1]].imag +
+                    rows[2][cols[2]].imag + rows[3][cols[3]].imag;
+                const double add_re = mix * tr_re;
+                const double add_im = mix * tr_im;
+
+                for (int a = 0; a < 4; a++) {
+                    Complex *ra = rows[a];
+                    for (int b = 0; b < 4; b++) {
+                        Complex v = ra[cols[b]];
+                        double nr = keep * v.real;
+                        double ni = keep * v.imag;
+                        if (a == b) {
+                            nr += add_re;
+                            ni += add_im;
+                        }
+                        ra[cols[b]].real = nr;
+                        ra[cols[b]].imag = ni;
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_depolarizing_density_2q rho buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (rho.obj) PyBuffer_Release(&rho);
+    return result;
+}
+
+static PyObject *state_density_fidelity_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *states_obj = NULL;
+    PyObject *rho_obj = NULL;
+    PyObject *out_obj = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer states = {0}, rho = {0}, out = {0};
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OOO|p", &states_obj, &rho_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(states_obj, &states, rflags) ||
+        PyObject_GetBuffer(rho_obj, &rho, rflags) ||
+        PyObject_GetBuffer(out_obj, &out, wflags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&states) || states.ndim != 2 || states.shape[0] < 0 || states.shape[1] < 2 ||
+        !is_complex128(&rho) || rho.ndim != 2 ||
+        rho.shape[0] != states.shape[1] || rho.shape[1] != states.shape[1] ||
+        !is_float64(&out) || out.ndim != 1 || out.shape[0] != states.shape[0] ||
+        overlap(&states, &out) || overlap(&rho, &out)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "state_density_fidelity_batch requires states(B,D) complex128, rho(D,D) complex128, out(B,) float64.");
+        goto cleanup;
+    }
+
+    const size_t batch = (size_t)states.shape[0];
+    const size_t dim = (size_t)states.shape[1];
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&states) && finite_buffer(&rho);
+    }
+    if (finite && batch > 0) {
+        const Complex *s_ptr = (const Complex *)states.buf;
+        const Complex *r_ptr = (const Complex *)rho.buf;
+        double *o_ptr = (double *)out.buf;
+
+#ifdef _OPENMP
+        const int par = (batch * dim * dim >= OMP_TOTAL_THRESHOLD);
+        #pragma omp parallel for schedule(static) if(par)
+#endif
+        for (int64_t b_i = 0; b_i < (int64_t)batch; b_i++) {
+            const size_t b = (size_t)b_i;
+            const Complex *psi = s_ptr + b * dim;
+            double sum = 0.0;
+            double comp = 0.0;
+
+            for (size_t i = 0; i < dim; i++) {
+                const Complex pi = psi[i];
+                const Complex *row = r_ptr + i * dim;
+                /* Diagonal term: Re(rho_ii) * |psi_i|^2 */
+                const double diag_term = row[i].real * (pi.real * pi.real + pi.imag * pi.imag);
+                neumaier_add(&sum, &comp, diag_term);
+
+                /* Strictly upper triangle: 2 * Re(conj(psi_i) * rho_ij * psi_j) */
+                double row_re = 0.0;
+                double row_im = 0.0;
+                for (size_t j = i + 1; j < dim; j++) {
+                    const Complex rij = row[j];
+                    const Complex pj = psi[j];
+                    row_re += rij.real * pj.real - rij.imag * pj.imag;
+                    row_im += rij.real * pj.imag + rij.imag * pj.real;
+                }
+                const double off_term = 2.0 * (pi.real * row_re + pi.imag * row_im);
+                neumaier_add(&sum, &comp, off_term);
+            }
+            o_ptr[b] = sum + comp;
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "state_density_fidelity_batch inputs must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (rho.obj) PyBuffer_Release(&rho);
+    if (states.obj) PyBuffer_Release(&states);
+    return result;
+}
+
+static PyObject *apply_generalized_amplitude_damping_density_1q(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *rho_obj = NULL;
+    PyObject *result = NULL;
+    Py_ssize_t bit_shift_s = 0;
+    double gamma = 0.0;
+    double p_excited = 0.0;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer rho = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "Ondd|p", &rho_obj, &bit_shift_s, &gamma, &p_excited, &trusted)) {
+        return NULL;
+    }
+    if (!isfinite(gamma) || gamma < 0.0 || gamma > 1.0 ||
+        !isfinite(p_excited) || p_excited < 0.0 || p_excited > 1.0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "apply_generalized_amplitude_damping_density_1q requires finite gamma and p_excited in [0.0, 1.0].");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(rho_obj, &rho, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&rho) || rho.ndim != 2 || rho.shape[0] != rho.shape[1] ||
+        !power_of_two(rho.shape[0]) || rho.shape[0] < 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "apply_generalized_amplitude_damping_density_1q requires a writable square 2D power-of-two complex128 array.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)rho.shape[0];
+    if (bit_shift_s < 0 || bit_shift_s >= 62 || (((size_t)1u) << (size_t)bit_shift_s) >= dim) {
+        PyErr_SetString(PyExc_ValueError, "apply_generalized_amplitude_damping_density_1q bit_shift out of range.");
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&rho);
+    }
+    if (finite && gamma > 0.0) {
+        const size_t step = ((size_t)1u) << (size_t)bit_shift_s;
+        const size_t stride = step << 1;
+        const size_t n_blocks = dim / stride;
+        const double c00 = 1.0 - gamma * p_excited;
+        const double c01 = gamma * (1.0 - p_excited);
+        const double c10 = gamma * p_excited;
+        const double c11 = 1.0 - gamma * (1.0 - p_excited);
+        const double sqrt_1mg = sqrt(1.0 - gamma);
+        Complex *data = (Complex *)rho.buf;
+
+#ifdef _OPENMP
+        const int par = (dim * dim >= OMP_TOTAL_THRESHOLD);
+        #pragma omp parallel for schedule(static) if(par)
+#endif
+        for (int64_t rb = 0; rb < (int64_t)n_blocks; rb++) {
+            const size_t r_base = (size_t)rb * stride;
+            for (size_t r_off = 0; r_off < step; r_off++) {
+                const size_t r0 = r_base + r_off;
+                const size_t r1 = r0 + step;
+                Complex *row0 = data + r0 * dim;
+                Complex *row1 = data + r1 * dim;
+                for (size_t cb = 0; cb < n_blocks; cb++) {
+                    const size_t c_base = cb * stride;
+                    for (size_t c_off = 0; c_off < step; c_off++) {
+                        const size_t c0 = c_base + c_off;
+                        const size_t c1 = c0 + step;
+                        const Complex a = row0[c0];
+                        const Complex b = row0[c1];
+                        const Complex c = row1[c0];
+                        const Complex d = row1[c1];
+                        row0[c0].real = c00 * a.real + c01 * d.real;
+                        row0[c0].imag = c00 * a.imag + c01 * d.imag;
+                        row1[c1].real = c10 * a.real + c11 * d.real;
+                        row1[c1].imag = c10 * a.imag + c11 * d.imag;
+                        row0[c1].real = sqrt_1mg * b.real;
+                        row0[c1].imag = sqrt_1mg * b.imag;
+                        row1[c0].real = sqrt_1mg * c.real;
+                        row1[c0].imag = sqrt_1mg * c.imag;
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_generalized_amplitude_damping_density_1q rho buffer must be finite.");
+        goto cleanup;
+    }
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (rho.obj) PyBuffer_Release(&rho);
+    return result;
+}
+
+static PyObject *mps_apply_1q_site(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *site_obj = NULL, *mat_obj = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer site = {0}, mat = {0};
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OO|p", &site_obj, &mat_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(site_obj, &site, wflags) ||
+        PyObject_GetBuffer(mat_obj, &mat, rflags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&site) || site.ndim != 3 || site.shape[1] != 2 ||
+        site.shape[0] < 0 || site.shape[2] < 0 ||
+        !is_complex128(&mat) || mat.ndim != 2 || mat.shape[0] != 2 || mat.shape[1] != 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "mps_apply_1q_site requires writable complex128 site (chi_L, 2, chi_R) and (2, 2) matrix.");
+        goto cleanup;
+    }
+
+    const size_t chi_l = (size_t)site.shape[0];
+    const size_t chi_r = (size_t)site.shape[2];
+    const Complex *m_ptr = (const Complex *)mat.buf;
+    Complex u[4] = {m_ptr[0], m_ptr[1], m_ptr[2], m_ptr[3]};
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&site) && finite_buffer(&mat);
+    }
+    if (finite && chi_l > 0 && chi_r > 0) {
+        char *base = (char *)site.buf;
+        const size_t row_bytes = chi_r * sizeof(Complex);
+        const size_t stride_a = 2u * row_bytes;
+#ifdef _OPENMP
+        const int use_omp = (chi_l >= 4u && chi_l * chi_r >= 32768u);
+        #pragma omp parallel for schedule(static) if(use_omp)
+#endif
+        for (int64_t a = 0; a < (int64_t)chi_l; ++a) {
+            char *p0 = base + (size_t)a * stride_a;
+            char *p1 = p0 + row_bytes;
+            simd_apply_1q_range(p0, p1, p0, p1, chi_r, u);
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_apply_1q_site encountered non-finite values.");
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (mat.buf != NULL) PyBuffer_Release(&mat);
+    if (site.buf != NULL) PyBuffer_Release(&site);
+    return result;
+}
+
+static PyObject *mps_contract_2q_gate(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *left_obj = NULL, *right_obj = NULL, *mat_obj = NULL, *out_obj = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    int alloc_ok = 1;
+    Py_buffer left = {0}, right = {0}, mat = {0}, out = {0};
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOOO|p", &left_obj, &right_obj, &mat_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(left_obj, &left, rflags) ||
+        PyObject_GetBuffer(right_obj, &right, rflags) ||
+        PyObject_GetBuffer(mat_obj, &mat, rflags) ||
+        PyObject_GetBuffer(out_obj, &out, wflags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&left) || left.ndim != 3 || left.shape[1] != 2 ||
+        !is_complex128(&right) || right.ndim != 3 || right.shape[1] != 2 ||
+        left.shape[2] != right.shape[0] ||
+        !is_complex128(&mat) || mat.ndim != 2 || mat.shape[0] != 4 || mat.shape[1] != 4 ||
+        !is_complex128(&out) || out.ndim != 2 ||
+        out.shape[0] != 2 * left.shape[0] || out.shape[1] != 2 * right.shape[2] ||
+        left.shape[0] < 0 || left.shape[2] < 0 || right.shape[2] < 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "mps_contract_2q_gate requires complex128 left(chi_L,2,chi_M), right(chi_M,2,chi_R), mat(4,4), out(2*chi_L,2*chi_R).");
+        goto cleanup;
+    }
+
+    const size_t chi_l = (size_t)left.shape[0];
+    const size_t chi_m = (size_t)left.shape[2];
+    const size_t chi_r = (size_t)right.shape[2];
+    const Complex *l_ptr = (const Complex *)left.buf;
+    const Complex *r_ptr = (const Complex *)right.buf;
+    const Complex *m_ptr = (const Complex *)mat.buf;
+    Complex *o_ptr = (Complex *)out.buf;
+    Complex gate[16];
+    for (size_t i = 0; i < 16u; ++i) {
+        gate[i] = m_ptr[i];
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&left) && finite_buffer(&right) && finite_buffer(&mat);
+    }
+    if (finite && chi_l > 0 && chi_r > 0) {
+        const size_t out_cols = 2u * chi_r;
+        const size_t b_stride = 2u * chi_r;
+#ifdef _OPENMP
+        const int use_omp = (chi_l >= 4u && chi_l * chi_m * chi_r >= 16384u);
+        #pragma omp parallel if(use_omp)
+#endif
+        {
+            Complex stack_buf[4 * 256];
+            Complex *buf = (chi_r <= 256u) ? stack_buf : (Complex *)malloc(4u * chi_r * sizeof(Complex));
+            if (buf == NULL) {
+#ifdef _OPENMP
+                #pragma omp atomic write
+#endif
+                alloc_ok = 0;
+            } else {
+                Complex *b00 = buf;
+                Complex *b01 = buf + chi_r;
+                Complex *b10 = buf + 2u * chi_r;
+                Complex *b11 = buf + 3u * chi_r;
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int64_t a_i = 0; a_i < (int64_t)chi_l; ++a_i) {
+                    const size_t a = (size_t)a_i;
+                    memset(buf, 0, 4u * chi_r * sizeof(Complex));
+                    const Complex *l0 = l_ptr + (2u * a) * chi_m;
+                    const Complex *l1 = l0 + chi_m;
+                    for (size_t b = 0; b < chi_m; ++b) {
+                        const double l0r = l0[b].real, l0i = l0[b].imag;
+                        const double l1r = l1[b].real, l1i = l1[b].imag;
+                        const int nz0 = (l0r != 0.0 || l0i != 0.0);
+                        const int nz1 = (l1r != 0.0 || l1i != 0.0);
+                        if (!nz0 && !nz1) continue;
+                        const Complex *r0 = r_ptr + b * b_stride;
+                        const Complex *r1 = r0 + chi_r;
+                        if (nz0) {
+                            for (size_t c = 0; c < chi_r; ++c) {
+                                const double r0r = r0[c].real, r0i = r0[c].imag;
+                                const double r1r = r1[c].real, r1i = r1[c].imag;
+                                b00[c].real += l0r * r0r - l0i * r0i;
+                                b00[c].imag += l0r * r0i + l0i * r0r;
+                                b01[c].real += l0r * r1r - l0i * r1i;
+                                b01[c].imag += l0r * r1i + l0i * r1r;
+                            }
+                        }
+                        if (nz1) {
+                            for (size_t c = 0; c < chi_r; ++c) {
+                                const double r0r = r0[c].real, r0i = r0[c].imag;
+                                const double r1r = r1[c].real, r1i = r1[c].imag;
+                                b10[c].real += l1r * r0r - l1i * r0i;
+                                b10[c].imag += l1r * r0i + l1i * r0r;
+                                b11[c].real += l1r * r1r - l1i * r1i;
+                                b11[c].imag += l1r * r1i + l1i * r1r;
+                            }
+                        }
+                    }
+                    Complex *o00 = o_ptr + (2u * a) * out_cols;
+                    Complex *o01 = o00 + chi_r;
+                    Complex *o10 = o_ptr + (2u * a + 1u) * out_cols;
+                    Complex *o11 = o10 + chi_r;
+                    simd_apply_2q_range_hoisted(
+                        (const char *)b00, (const char *)b01,
+                        (const char *)b10, (const char *)b11,
+                        (char *)o00, (char *)o01,
+                        (char *)o10, (char *)o11,
+                        chi_r, gate
+                    );
+                }
+                if (buf != stack_buf) {
+                    free(buf);
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_contract_2q_gate encountered non-finite values.");
+        goto cleanup;
+    }
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (out.buf != NULL) PyBuffer_Release(&out);
+    if (mat.buf != NULL) PyBuffer_Release(&mat);
+    if (right.buf != NULL) PyBuffer_Release(&right);
+    if (left.buf != NULL) PyBuffer_Release(&left);
+    return result;
+}
+
+/* Complex Householder Thin-QR: A (m x n, m >= n) -> Q (m x n), R (n x n) in C99.
+ * Computes exact unitary Q (Q^H Q = I_n) and upper-triangular R such that A = Q R.
+ */
+static int complex_householder_thin_qr(
+    const Complex *a_in, size_t m, size_t n,
+    Complex *q_out, Complex *r_out
+)
+{
+    /* Work copy W (m x n) stores R in upper triangle and Householder vectors below diagonal */
+    Complex *w = (Complex *)malloc(m * n * sizeof(Complex));
+    Complex *tau = (Complex *)malloc(n * sizeof(Complex));
+    if (w == NULL || tau == NULL) {
+        free(w);
+        free(tau);
+        return 0;
+    }
+    memcpy(w, a_in, m * n * sizeof(Complex));
+
+    for (size_t k = 0; k < n; ++k) {
+        /* Compute 2-norm squared of column k from row k..m-1 */
+        double norm2 = 0.0;
+        for (size_t i = k; i < m; ++i) {
+            const Complex x = w[i * n + k];
+            norm2 += x.real * x.real + x.imag * x.imag;
+        }
+        const double norm = sqrt(norm2);
+        if (norm == 0.0) {
+            tau[k].real = 0.0;
+            tau[k].imag = 0.0;
+            continue;
+        }
+        const Complex alpha = w[k * n + k];
+        const double abs_alpha = hypot(alpha.real, alpha.imag);
+        /* Choose sign to avoid cancellation: beta = -exp(i*arg(alpha)) * norm */
+        double beta_r, beta_i;
+        if (abs_alpha == 0.0) {
+            beta_r = -norm;
+            beta_i = 0.0;
+        } else {
+            const double scale = -norm / abs_alpha;
+            beta_r = alpha.real * scale;
+            beta_i = alpha.imag * scale;
+        }
+        /* v_0 = alpha - beta */
+        const double v0r = alpha.real - beta_r;
+        const double v0i = alpha.imag - beta_i;
+        const double v0_norm2 = v0r * v0r + v0i * v0i;
+        /* Normalize v so v[0] = 1: v[i] = w[i,k] / v0 for i > k */
+        const double inv_v0_r = v0r / v0_norm2;
+        const double inv_v0_i = -v0i / v0_norm2;
+        double v_tail_norm2 = 0.0;
+        for (size_t i = k + 1u; i < m; ++i) {
+            const double xr = w[i * n + k].real;
+            const double xi = w[i * n + k].imag;
+            const double vr = xr * inv_v0_r - xi * inv_v0_i;
+            const double vi = xr * inv_v0_i + xi * inv_v0_r;
+            w[i * n + k].real = vr;
+            w[i * n + k].imag = vi;
+            v_tail_norm2 += vr * vr + vi * vi;
+        }
+        const double tau_real = 2.0 / (1.0 + v_tail_norm2);
+        tau[k].real = tau_real;
+        tau[k].imag = 0.0;
+        w[k * n + k].real = beta_r;
+        w[k * n + k].imag = beta_i;
+
+        /* Apply reflector H_k = I - tau * v * v^H to trailing columns j = k+1..n-1 */
+        for (size_t j = k + 1u; j < n; ++j) {
+            /* dot = v^H * w[k..m-1, j] = w[k, j] + sum_{i>k} conj(v[i]) * w[i, j] */
+            double dr = w[k * n + j].real;
+            double di = w[k * n + j].imag;
+            for (size_t i = k + 1u; i < m; ++i) {
+                const double vr = w[i * n + k].real;
+                const double vi = w[i * n + k].imag;
+                const double xr = w[i * n + j].real;
+                const double xi = w[i * n + j].imag;
+                dr += vr * xr + vi * xi;
+                di += vr * xi - vi * xr;
+            }
+            dr *= tau_real;
+            di *= tau_real;
+            w[k * n + j].real -= dr;
+            w[k * n + j].imag -= di;
+            for (size_t i = k + 1u; i < m; ++i) {
+                const double vr = w[i * n + k].real;
+                const double vi = w[i * n + k].imag;
+                w[i * n + j].real -= vr * dr - vi * di;
+                w[i * n + j].imag -= vr * di + vi * dr;
+            }
+        }
+    }
+
+    /* Extract upper-triangular R (n x n) */
+    memset(r_out, 0, n * n * sizeof(Complex));
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i; j < n; ++j) {
+            r_out[i * n + j] = w[i * n + j];
+        }
+    }
+
+    /* Accumulate Q (m x n) by applying H_k backwards to I_{m x n} */
+    memset(q_out, 0, m * n * sizeof(Complex));
+    for (size_t i = 0; i < n; ++i) {
+        q_out[i * n + i].real = 1.0;
+    }
+    for (size_t kk = n; kk > 0; --kk) {
+        const size_t k = kk - 1u;
+        const double tau_real = tau[k].real;
+        if (tau_real == 0.0) continue;
+        for (size_t j = k; j < n; ++j) {
+            double dr = q_out[k * n + j].real;
+            double di = q_out[k * n + j].imag;
+            for (size_t i = k + 1u; i < m; ++i) {
+                const double vr = w[i * n + k].real;
+                const double vi = w[i * n + k].imag;
+                const double qr = q_out[i * n + j].real;
+                const double qi = q_out[i * n + j].imag;
+                dr += vr * qr + vi * qi;
+                di += vr * qi - vi * qr;
+            }
+            dr *= tau_real;
+            di *= tau_real;
+            q_out[k * n + j].real -= dr;
+            q_out[k * n + j].imag -= di;
+            for (size_t i = k + 1u; i < m; ++i) {
+                const double vr = w[i * n + k].real;
+                const double vi = w[i * n + k].imag;
+                q_out[i * n + j].real -= vr * dr - vi * di;
+                q_out[i * n + j].imag -= vr * di + vi * dr;
+            }
+        }
+    }
+
+    free(w);
+    free(tau);
+    return 1;
+}
+
+static PyObject *mps_move_center_step(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *cur_obj = NULL, *nbr_obj = NULL, *out_cur_obj = NULL, *out_nbr_obj = NULL;
+    PyObject *result = NULL;
+    int direction = 1; /* +1: move right (cur -> cur+1), -1: move left (cur -> cur-1) */
+    int trusted = 0;
+    int finite = 1;
+    int alloc_ok = 1;
+    Py_buffer cur = {0}, nbr = {0}, out_cur = {0}, out_nbr = {0};
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OOOOi|p", &cur_obj, &nbr_obj, &out_cur_obj, &out_nbr_obj, &direction, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(cur_obj, &cur, rflags) ||
+        PyObject_GetBuffer(nbr_obj, &nbr, rflags) ||
+        PyObject_GetBuffer(out_cur_obj, &out_cur, wflags) ||
+        PyObject_GetBuffer(out_nbr_obj, &out_nbr, wflags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&cur) || cur.ndim != 3 || cur.shape[1] != 2 ||
+        !is_complex128(&nbr) || nbr.ndim != 3 || nbr.shape[1] != 2 ||
+        !is_complex128(&out_cur) || out_cur.ndim != 3 || out_cur.shape[1] != 2 ||
+        !is_complex128(&out_nbr) || out_nbr.ndim != 3 || out_nbr.shape[1] != 2 ||
+        (direction != 1 && direction != -1)) {
+        PyErr_SetString(PyExc_ValueError, "mps_move_center_step requires complex128 3D MPS tensors and direction +/-1.");
+        goto cleanup;
+    }
+
+    const size_t c_l = (size_t)cur.shape[0];
+    const size_t c_r = (size_t)cur.shape[2];
+    const size_t n_l = (size_t)nbr.shape[0];
+    const size_t n_r = (size_t)nbr.shape[2];
+
+    if (direction == 1) {
+        const size_t m = 2u * c_l;
+        const size_t n = c_r;
+        const size_t k = (m < n) ? m : n;
+        if (n_l != c_r ||
+            (size_t)out_cur.shape[0] != c_l || (size_t)out_cur.shape[2] != k ||
+            (size_t)out_nbr.shape[0] != k || (size_t)out_nbr.shape[2] != n_r) {
+            PyErr_SetString(PyExc_ValueError, "mps_move_center_step shape mismatch for direction=+1.");
+            goto cleanup;
+        }
+        const Complex *a_ptr = (const Complex *)cur.buf;
+        const Complex *b_ptr = (const Complex *)nbr.buf;
+        Complex *oc_ptr = (Complex *)out_cur.buf;
+        Complex *on_ptr = (Complex *)out_nbr.buf;
+        const size_t b_cols = 2u * n_r;
+
+        Py_BEGIN_ALLOW_THREADS
+        if (!trusted) {
+            finite = finite_buffer(&cur) && finite_buffer(&nbr);
+        }
+        if (finite && k > 0 && b_cols > 0) {
+            if (m <= n) {
+                /* Exact isometric shortcut: Q = I_m, R = A (m x n) */
+                memset(oc_ptr, 0, m * m * sizeof(Complex));
+                for (size_t i = 0; i < m; ++i) oc_ptr[i * m + i].real = 1.0;
+                memset(on_ptr, 0, m * b_cols * sizeof(Complex));
+                for (size_t i = 0; i < m; ++i) {
+                    const Complex *a_row = a_ptr + i * n;
+                    Complex *o_row = on_ptr + i * b_cols;
+                    for (size_t p = 0; p < n; ++p) {
+                        const double ar = a_row[p].real, ai = a_row[p].imag;
+                        if (ar == 0.0 && ai == 0.0) continue;
+                        const Complex *b_row = b_ptr + p * b_cols;
+                        for (size_t j = 0; j < b_cols; ++j) {
+                            o_row[j].real += ar * b_row[j].real - ai * b_row[j].imag;
+                            o_row[j].imag += ar * b_row[j].imag + ai * b_row[j].real;
+                        }
+                    }
+                }
+            } else {
+                Complex *r_mat = (Complex *)malloc(k * n * sizeof(Complex));
+                if (r_mat == NULL) {
+                    alloc_ok = 0;
+                } else {
+                    alloc_ok = complex_householder_thin_qr(a_ptr, m, n, oc_ptr, r_mat);
+                    if (alloc_ok) {
+                        /* Upper-triangular R (k x n) @ B (n x b_cols) */
+                        memset(on_ptr, 0, k * b_cols * sizeof(Complex));
+                        for (size_t i = 0; i < k; ++i) {
+                            const Complex *r_row = r_mat + i * n;
+                            Complex *o_row = on_ptr + i * b_cols;
+                            for (size_t p = i; p < n; ++p) {
+                                const double rr = r_row[p].real, ri = r_row[p].imag;
+                                if (rr == 0.0 && ri == 0.0) continue;
+                                const Complex *b_row = b_ptr + p * b_cols;
+                                for (size_t j = 0; j < b_cols; ++j) {
+                                    o_row[j].real += rr * b_row[j].real - ri * b_row[j].imag;
+                                    o_row[j].imag += rr * b_row[j].imag + ri * b_row[j].real;
+                                }
+                            }
+                        }
+                    }
+                    free(r_mat);
+                }
+            }
+        }
+        Py_END_ALLOW_THREADS
+    } else {
+        /* direction == -1: cur (c_l, 2, c_r) -> A^T is (2*c_r, c_l), nbr is (n_l, 2, c_l) */
+        const size_t m = 2u * c_r;
+        const size_t n = c_l;
+        const size_t k = (m < n) ? m : n;
+        if (n_r != c_l ||
+            (size_t)out_cur.shape[0] != k || (size_t)out_cur.shape[2] != c_r ||
+            (size_t)out_nbr.shape[0] != n_l || (size_t)out_nbr.shape[2] != k) {
+            PyErr_SetString(PyExc_ValueError, "mps_move_center_step shape mismatch for direction=-1.");
+            goto cleanup;
+        }
+        const Complex *a_ptr = (const Complex *)cur.buf; /* (n x m) */
+        const Complex *b_ptr = (const Complex *)nbr.buf; /* (2*n_l x n) */
+        Complex *oc_ptr = (Complex *)out_cur.buf;        /* (k x m) = Q^T */
+        Complex *on_ptr = (Complex *)out_nbr.buf;        /* (2*n_l x k) = B @ R^T */
+        const size_t b_rows = 2u * n_l;
+
+        Py_BEGIN_ALLOW_THREADS
+        if (!trusted) {
+            finite = finite_buffer(&cur) && finite_buffer(&nbr);
+        }
+        if (finite && k > 0 && b_rows > 0) {
+            if (m <= n) {
+                /* Exact right-isometric shortcut: Q^T = I_m, R^T = A (n x m), on = B @ A */
+                memset(oc_ptr, 0, m * m * sizeof(Complex));
+                for (size_t i = 0; i < m; ++i) oc_ptr[i * m + i].real = 1.0;
+                memset(on_ptr, 0, b_rows * m * sizeof(Complex));
+                for (size_t i = 0; i < b_rows; ++i) {
+                    const Complex *b_row = b_ptr + i * n;
+                    Complex *o_row = on_ptr + i * m;
+                    for (size_t p = 0; p < n; ++p) {
+                        const double br = b_row[p].real, bi = b_row[p].imag;
+                        if (br == 0.0 && bi == 0.0) continue;
+                        const Complex *a_row = a_ptr + p * m;
+                        for (size_t j = 0; j < m; ++j) {
+                            o_row[j].real += br * a_row[j].real - bi * a_row[j].imag;
+                            o_row[j].imag += br * a_row[j].imag + bi * a_row[j].real;
+                        }
+                    }
+                }
+            } else {
+                Complex *at_mat = (Complex *)malloc(m * n * sizeof(Complex));
+                Complex *q_mat = (Complex *)malloc(m * k * sizeof(Complex));
+                Complex *r_mat = (Complex *)malloc(k * n * sizeof(Complex));
+                if (at_mat == NULL || q_mat == NULL || r_mat == NULL) {
+                    alloc_ok = 0;
+                } else {
+                    /* Transpose A (n x m) -> A^T (m x n) */
+                    for (size_t i = 0; i < n; ++i) {
+                        for (size_t j = 0; j < m; ++j) {
+                            at_mat[j * n + i] = a_ptr[i * m + j];
+                        }
+                    }
+                    alloc_ok = complex_householder_thin_qr(at_mat, m, n, q_mat, r_mat);
+                    if (alloc_ok) {
+                        /* oc_ptr = Q^T (k x m) */
+                        for (size_t i = 0; i < m; ++i) {
+                            for (size_t j = 0; j < k; ++j) {
+                                oc_ptr[j * m + i] = q_mat[i * k + j];
+                            }
+                        }
+                        /* on_ptr = B (b_rows x n) @ R^T (n x k), where R is upper-triangular */
+                        memset(on_ptr, 0, b_rows * k * sizeof(Complex));
+                        for (size_t i = 0; i < b_rows; ++i) {
+                            const Complex *b_row = b_ptr + i * n;
+                            Complex *o_row = on_ptr + i * k;
+                            for (size_t j = 0; j < k; ++j) {
+                                const Complex *r_row = r_mat + j * n;
+                                double sr = 0.0, si = 0.0;
+                                for (size_t p = j; p < n; ++p) {
+                                    const double br = b_row[p].real, bi = b_row[p].imag;
+                                    const double rr = r_row[p].real, ri = r_row[p].imag;
+                                    sr += br * rr - bi * ri;
+                                    si += br * ri + bi * rr;
+                                }
+                                o_row[j].real = sr;
+                                o_row[j].imag = si;
+                            }
+                        }
+                    }
+                }
+                free(at_mat);
+                free(q_mat);
+                free(r_mat);
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_move_center_step encountered non-finite values.");
+        goto cleanup;
+    }
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (out_nbr.buf != NULL) PyBuffer_Release(&out_nbr);
+    if (out_cur.buf != NULL) PyBuffer_Release(&out_cur);
+    if (nbr.buf != NULL) PyBuffer_Release(&nbr);
+    if (cur.buf != NULL) PyBuffer_Release(&cur);
+    return result;
+}
+
+/* Single-call C99 MPS left-environment Pauli transfer step:
+ *   out[c, c'] = sum_{(s,t,coeff) in pauli} coeff * sum_{a,a'} conj(site[a,s,c]) * env[a,a'] * site[a',t,c']
+ * pauli_code: 0=I, 1=X, 2=Y, 3=Z, 4='0' (|0><0|), 5='1' (|1><1|).
+ */
+static PyObject *mps_transfer_left(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *env_obj = NULL, *site_obj = NULL, *out_obj = NULL;
+    PyObject *result = NULL;
+    int pauli_code = 0;
+    int trusted = 0;
+    int finite = 1;
+    int alloc_ok = 1;
+    Py_buffer env = {0}, site = {0}, out = {0};
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OOiO|p", &env_obj, &site_obj, &pauli_code, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(env_obj, &env, rflags) ||
+        PyObject_GetBuffer(site_obj, &site, rflags) ||
+        PyObject_GetBuffer(out_obj, &out, wflags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&env) || env.ndim != 2 || env.shape[0] != env.shape[1] ||
+        !is_complex128(&site) || site.ndim != 3 || site.shape[1] != 2 ||
+        site.shape[0] != env.shape[0] ||
+        !is_complex128(&out) || out.ndim != 2 ||
+        out.shape[0] != site.shape[2] || out.shape[1] != site.shape[2] ||
+        pauli_code < 0 || pauli_code > 5) {
+        PyErr_SetString(PyExc_ValueError,
+                        "mps_transfer_left requires complex128 env(chi_L,chi_L), site(chi_L,2,chi_R), pauli_code in 0..5, out(chi_R,chi_R).");
+        goto cleanup;
+    }
+
+    const size_t chi_l = (size_t)site.shape[0];
+    const size_t chi_r = (size_t)site.shape[2];
+    const Complex *e_ptr = (const Complex *)env.buf;
+    const Complex *s_ptr = (const Complex *)site.buf;
+    Complex *o_ptr = (Complex *)out.buf;
+
+    /* Decode up to 2 (s, t, coeff_re, coeff_im) Pauli matrix elements */
+    int n_terms = 0;
+    int s_idx[2] = {0, 0}, t_idx[2] = {0, 0};
+    double c_re[2] = {0.0, 0.0}, c_im[2] = {0.0, 0.0};
+    switch (pauli_code) {
+        case 0: /* I */
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = 1.0; break;
+        case 1: /* X */
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 0; c_re[1] = 1.0; break;
+        case 2: /* Y */
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_im[0] = -1.0; s_idx[1] = 1; t_idx[1] = 0; c_im[1] = 1.0; break;
+        case 3: /* Z */
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = -1.0; break;
+        case 4: /* |0><0| */
+            n_terms = 1; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; break;
+        case 5: /* |1><1| */
+            n_terms = 1; s_idx[0] = 1; t_idx[0] = 1; c_re[0] = 1.0; break;
+        default:
+            break;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&env) && finite_buffer(&site);
+    }
+    if (finite && chi_l > 0 && chi_r > 0) {
+        memset(o_ptr, 0, chi_r * chi_r * sizeof(Complex));
+        Complex stack_tmp[2048];
+        const size_t tmp_elems = chi_l * chi_r;
+        Complex *tmp = (tmp_elems <= 2048u) ? stack_tmp : (Complex *)malloc(tmp_elems * sizeof(Complex));
+        if (tmp == NULL) {
+            alloc_ok = 0;
+        } else {
+            const size_t site_stride_a = 2u * chi_r;
+            for (int term = 0; term < n_terms; ++term) {
+                const size_t s_off = (size_t)s_idx[term] * chi_r;
+                const size_t t_off = (size_t)t_idx[term] * chi_r;
+                const double cr = c_re[term], ci = c_im[term];
+
+                /* Step 1: tmp[a, c'] = sum_{a'} env[a, a'] * site[a', t, c'] */
+                memset(tmp, 0, tmp_elems * sizeof(Complex));
+                for (size_t a = 0; a < chi_l; ++a) {
+                    const Complex *e_row = e_ptr + a * chi_l;
+                    Complex *t_row = tmp + a * chi_r;
+                    for (size_t ap = 0; ap < chi_l; ++ap) {
+                        const double er = e_row[ap].real, ei = e_row[ap].imag;
+                        if (er == 0.0 && ei == 0.0) continue;
+                        const Complex *st_row = s_ptr + ap * site_stride_a + t_off;
+                        for (size_t cp = 0; cp < chi_r; ++cp) {
+                            const double sr = st_row[cp].real, si = st_row[cp].imag;
+                            t_row[cp].real += er * sr - ei * si;
+                            t_row[cp].imag += er * si + ei * sr;
+                        }
+                    }
+                }
+
+                /* Step 2: out[c, c'] += coeff * sum_a conj(site[a, s, c]) * tmp[a, c'] */
+                for (size_t a = 0; a < chi_l; ++a) {
+                    const Complex *ss_row = s_ptr + a * site_stride_a + s_off;
+                    const Complex *t_row = tmp + a * chi_r;
+                    for (size_t c = 0; c < chi_r; ++c) {
+                        /* w = coeff * conj(site[a, s, c]) */
+                        const double br = ss_row[c].real, bi = -ss_row[c].imag;
+                        const double wr = cr * br - ci * bi;
+                        const double wi = cr * bi + ci * br;
+                        if (wr == 0.0 && wi == 0.0) continue;
+                        Complex *o_row = o_ptr + c * chi_r;
+                        for (size_t cp = 0; cp < chi_r; ++cp) {
+                            const double tr = t_row[cp].real, ti = t_row[cp].imag;
+                            o_row[cp].real += wr * tr - wi * ti;
+                            o_row[cp].imag += wr * ti + wi * tr;
+                        }
+                    }
+                }
+            }
+            if (tmp != stack_tmp) {
+                free(tmp);
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_transfer_left encountered non-finite values.");
+        goto cleanup;
+    }
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (out.buf != NULL) PyBuffer_Release(&out);
+    if (site.buf != NULL) PyBuffer_Release(&site);
+    if (env.buf != NULL) PyBuffer_Release(&env);
+    return result;
+}
+
+/* Single-call C99 MPS right-environment Pauli transfer step:
+ *   out[a, a'] = sum_{(s,t,coeff) in pauli} coeff * sum_{c,c'} site[a,s,c] * env[c,c'] * conj(site[a',t,c'])
+ * pauli_code: 0=I, 1=X, 2=Y, 3=Z, 4='0' (|0><0|), 5='1' (|1><1|).
+ */
+static PyObject *mps_transfer_right(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *env_obj = NULL, *site_obj = NULL, *out_obj = NULL;
+    PyObject *result = NULL;
+    int pauli_code = 0;
+    int trusted = 0;
+    int finite = 1;
+    int alloc_ok = 1;
+    Py_buffer env = {0}, site = {0}, out = {0};
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OOiO|p", &env_obj, &site_obj, &pauli_code, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(env_obj, &env, rflags) ||
+        PyObject_GetBuffer(site_obj, &site, rflags) ||
+        PyObject_GetBuffer(out_obj, &out, wflags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&env) || env.ndim != 2 || env.shape[0] != env.shape[1] ||
+        !is_complex128(&site) || site.ndim != 3 || site.shape[1] != 2 ||
+        site.shape[2] != env.shape[0] ||
+        !is_complex128(&out) || out.ndim != 2 ||
+        out.shape[0] != site.shape[0] || out.shape[1] != site.shape[0] ||
+        pauli_code < 0 || pauli_code > 5) {
+        PyErr_SetString(PyExc_ValueError,
+                        "mps_transfer_right requires complex128 env(chi_R,chi_R), site(chi_L,2,chi_R), pauli_code in 0..5, out(chi_L,chi_L).");
+        goto cleanup;
+    }
+
+    const size_t chi_l = (size_t)site.shape[0];
+    const size_t chi_r = (size_t)site.shape[2];
+    const Complex *e_ptr = (const Complex *)env.buf;
+    const Complex *s_ptr = (const Complex *)site.buf;
+    Complex *o_ptr = (Complex *)out.buf;
+
+    int n_terms = 0;
+    int s_idx[2] = {0, 0}, t_idx[2] = {0, 0};
+    double c_re[2] = {0.0, 0.0}, c_im[2] = {0.0, 0.0};
+    switch (pauli_code) {
+        case 0:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = 1.0; break;
+        case 1:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 0; c_re[1] = 1.0; break;
+        case 2:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_im[0] = -1.0; s_idx[1] = 1; t_idx[1] = 0; c_im[1] = 1.0; break;
+        case 3:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = -1.0; break;
+        case 4:
+            n_terms = 1; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; break;
+        case 5:
+            n_terms = 1; s_idx[0] = 1; t_idx[0] = 1; c_re[0] = 1.0; break;
+        default:
+            break;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&env) && finite_buffer(&site);
+    }
+    if (finite && chi_l > 0 && chi_r > 0) {
+        memset(o_ptr, 0, chi_l * chi_l * sizeof(Complex));
+        Complex stack_tmp[2048];
+        const size_t tmp_elems = chi_l * chi_r;
+        Complex *tmp = (tmp_elems <= 2048u) ? stack_tmp : (Complex *)malloc(tmp_elems * sizeof(Complex));
+        if (tmp == NULL) {
+            alloc_ok = 0;
+        } else {
+            const size_t site_stride_a = 2u * chi_r;
+            for (int term = 0; term < n_terms; ++term) {
+                const size_t s_off = (size_t)s_idx[term] * chi_r;
+                const size_t t_off = (size_t)t_idx[term] * chi_r;
+                const double cr = c_re[term], ci = c_im[term];
+
+                /* Step 1: tmp[a, c'] = sum_c site[a, s, c] * env[c, c'] */
+                memset(tmp, 0, tmp_elems * sizeof(Complex));
+                for (size_t a = 0; a < chi_l; ++a) {
+                    const Complex *ss_row = s_ptr + a * site_stride_a + s_off;
+                    Complex *t_row = tmp + a * chi_r;
+                    for (size_t c = 0; c < chi_r; ++c) {
+                        const double sr = ss_row[c].real, si = ss_row[c].imag;
+                        if (sr == 0.0 && si == 0.0) continue;
+                        const Complex *e_row = e_ptr + c * chi_r;
+                        for (size_t cp = 0; cp < chi_r; ++cp) {
+                            const double er = e_row[cp].real, ei = e_row[cp].imag;
+                            t_row[cp].real += sr * er - si * ei;
+                            t_row[cp].imag += sr * ei + si * er;
+                        }
+                    }
+                }
+
+                /* Step 2: out[a, a'] += coeff * sum_{c'} tmp[a, c'] * conj(site[a', t, c']) */
+                for (size_t a = 0; a < chi_l; ++a) {
+                    const Complex *t_row = tmp + a * chi_r;
+                    Complex *o_row = o_ptr + a * chi_l;
+                    for (size_t ap = 0; ap < chi_l; ++ap) {
+                        const Complex *st_row = s_ptr + ap * site_stride_a + t_off;
+                        double acc_r = 0.0, acc_i = 0.0;
+                        for (size_t cp = 0; cp < chi_r; ++cp) {
+                            const double tr = t_row[cp].real, ti = t_row[cp].imag;
+                            const double br = st_row[cp].real, bi = -st_row[cp].imag;
+                            acc_r += tr * br - ti * bi;
+                            acc_i += tr * bi + ti * br;
+                        }
+                        o_row[ap].real += cr * acc_r - ci * acc_i;
+                        o_row[ap].imag += cr * acc_i + ci * acc_r;
+                    }
+                }
+            }
+            if (tmp != stack_tmp) {
+                free(tmp);
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_transfer_right encountered non-finite values.");
+        goto cleanup;
+    }
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (out.buf != NULL) PyBuffer_Release(&out);
+    if (site.buf != NULL) PyBuffer_Release(&site);
+    if (env.buf != NULL) PyBuffer_Release(&env);
+    return result;
+}
+
+static PyObject *kernel_capabilities(PyObject *self, PyObject *args)
+{
+    (void)self;
+    (void)args;
+    PyObject *info = PyDict_New();
+    if (!info) {
+        return NULL;
+    }
+    const char *simd = "scalar";
+    int has_avx2 = 0;
+    int has_fma = 0;
+    int has_neon = 0;
+    int has_openmp = 0;
+    int portable_dispatch = OPENQML_PORTABLE_DISPATCH;
+    long max_threads = 1;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma()) {
+        simd = "avx2";
+        has_avx2 = 1;
+        has_fma = 1;
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    simd = "neon";
+    has_neon = 1;
+#endif
+#if defined(__FMA__)
+    if (has_avx2) {
+        has_fma = 1;
+    }
+#endif
+#ifdef _OPENMP
+    has_openmp = 1;
+    max_threads = (long)omp_get_max_threads();
+#endif
+    PyObject *v_simd = PyUnicode_FromString(simd);
+    PyObject *v_avx2 = PyBool_FromLong(has_avx2);
+    PyObject *v_fma = PyBool_FromLong(has_fma);
+    PyObject *v_neon = PyBool_FromLong(has_neon);
+    PyObject *v_omp = PyBool_FromLong(has_openmp);
+    PyObject *v_thr = PyLong_FromLong(max_threads);
+    PyObject *v_port = PyBool_FromLong(portable_dispatch);
+    if (!v_simd || !v_avx2 || !v_fma || !v_neon || !v_omp || !v_thr || !v_port) {
+        Py_XDECREF(v_simd);
+        Py_XDECREF(v_avx2);
+        Py_XDECREF(v_fma);
+        Py_XDECREF(v_neon);
+        Py_XDECREF(v_omp);
+        Py_XDECREF(v_thr);
+        Py_XDECREF(v_port);
+        Py_DECREF(info);
+        return NULL;
+    }
+    PyDict_SetItemString(info, "simd", v_simd);
+    PyDict_SetItemString(info, "avx2", v_avx2);
+    PyDict_SetItemString(info, "fma", v_fma);
+    PyDict_SetItemString(info, "neon", v_neon);
+    PyDict_SetItemString(info, "openmp", v_omp);
+    PyDict_SetItemString(info, "max_threads", v_thr);
+    PyDict_SetItemString(info, "portable_dispatch", v_port);
+    Py_DECREF(v_simd);
+    Py_DECREF(v_avx2);
+    Py_DECREF(v_fma);
+    Py_DECREF(v_neon);
+    Py_DECREF(v_omp);
+    Py_DECREF(v_thr);
+    Py_DECREF(v_port);
+    return info;
+}
+
+
+static inline size_t insert_zero_bit(size_t val, size_t pos)
+{
+    const size_t lo_mask = (((size_t)1u) << pos) - 1u;
+    return ((val & ~lo_mask) << 1u) | (val & lo_mask);
+}
+
+static inline void sort_shifts_small(size_t *arr, int k)
+{
+    for (int i = 1; i < k; ++i) {
+        size_t key = arr[i];
+        int j = i - 1;
+        while (j >= 0 && arr[j] > key) {
+            arr[j + 1] = arr[j];
+            --j;
+        }
+        arr[j + 1] = key;
+    }
+}
+
+/*
+ * execute_gate_tape(state, arities, qubits, matrices, offsets[, trusted])
+ *
+ * Execute an entire sequence of G fused 1Q / 2Q / 3Q / 4Q unitary gates IN-PLACE
+ * in a SINGLE C99 call with zero Python loop overhead, zero per-gate buffer
+ * allocations, branchless bit-insertion indexing, and OpenMP parallelization.
+ *
+ * Arguments:
+ *   state    : writable C-contiguous complex128 array of shape (..., dim), dim = 2^n
+ *   arities  : C-contiguous int32 array of shape (G,), each in {1, 2, 3, 4}
+ *   qubits   : C-contiguous int32 array of shape (G, 4), big-endian wire indices 0 <= q < n
+ *   matrices : C-contiguous complex128 1D array of concatenated gate matrices
+ *   offsets  : C-contiguous int64 array of shape (G,), element offsets into matrices
+ *   trusted  : optional bool (default False); skips finite check when True
+ */
+static PyObject *execute_gate_tape(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj = NULL;
+    PyObject *arities_obj = NULL;
+    PyObject *qubits_obj = NULL;
+    PyObject *mats_obj = NULL;
+    PyObject *offsets_obj = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer state = {0}, arities = {0}, qubits = {0}, mats = {0}, offsets = {0};
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOOOO|p",
+                          &state_obj, &arities_obj, &qubits_obj,
+                          &mats_obj, &offsets_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, wflags) ||
+        PyObject_GetBuffer(arities_obj, &arities, rflags) ||
+        PyObject_GetBuffer(qubits_obj, &qubits, rflags) ||
+        PyObject_GetBuffer(mats_obj, &mats, rflags) ||
+        PyObject_GetBuffer(offsets_obj, &offsets, rflags)) {
+        goto cleanup;
+    }
+
+    if (!is_complex128(&state) || state.ndim < 1) {
+        PyErr_SetString(PyExc_ValueError, "execute_gate_tape requires a writable complex128 state array.");
+        goto cleanup;
+    }
+    const Py_ssize_t dim_s = state.shape[state.ndim - 1];
+    if (dim_s < 2 || !power_of_two(dim_s)) {
+        PyErr_SetString(PyExc_ValueError, "execute_gate_tape state last dimension must be a power of two >= 2.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)dim_s;
+    size_t n_qubits = 0;
+    while ((((size_t)1u) << n_qubits) < dim) {
+        ++n_qubits;
+    }
+    size_t rows = 1;
+    for (int d = 0; d < state.ndim - 1; ++d) {
+        if (state.shape[d] < 0) {
+            PyErr_SetString(PyExc_ValueError, "execute_gate_tape invalid state shape.");
+            goto cleanup;
+        }
+        rows *= (size_t)state.shape[d];
+    }
+
+    if (arities.ndim != 1 || arities.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        qubits.ndim != 2 || qubits.shape[0] != arities.shape[0] || qubits.shape[1] != 4 ||
+        qubits.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        !is_complex128(&mats) || mats.ndim != 1 ||
+        offsets.ndim != 1 || offsets.shape[0] != arities.shape[0] ||
+        offsets.itemsize != (Py_ssize_t)sizeof(int64_t)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "execute_gate_tape invalid tape buffer shapes/dtypes (int32 arities/qubits, int64 offsets, complex128 matrices).");
+        goto cleanup;
+    }
+
+    const size_t n_gates = (size_t)arities.shape[0];
+    const size_t total_mat_elems = (size_t)mats.shape[0];
+    const int32_t *ar_ptr = (const int32_t *)arities.buf;
+    const int32_t *qb_ptr = (const int32_t *)qubits.buf;
+    const int64_t *off_ptr = (const int64_t *)offsets.buf;
+    const Complex *mat_ptr = (const Complex *)mats.buf;
+
+    /* Validate all gate descriptors up front before releasing GIL */
+    for (size_t g = 0; g < n_gates; ++g) {
+        const int32_t ar = ar_ptr[g];
+        if (ar < 1 || ar > 4 || (size_t)ar > n_qubits) {
+            PyErr_SetString(PyExc_ValueError, "execute_gate_tape gate arity must be in [1, min(4, n_qubits)].");
+            goto cleanup;
+        }
+        const size_t mat_len = ((size_t)1u) << (size_t)(2 * ar);
+        const int64_t off = off_ptr[g];
+        if (off < 0 || (size_t)off + mat_len > total_mat_elems) {
+            PyErr_SetString(PyExc_ValueError, "execute_gate_tape matrix offset out of bounds.");
+            goto cleanup;
+        }
+        for (int a = 0; a < ar; ++a) {
+            const int32_t qa = qb_ptr[4 * g + (size_t)a];
+            if (qa < 0 || (size_t)qa >= n_qubits) {
+                PyErr_SetString(PyExc_ValueError, "execute_gate_tape qubit index out of range.");
+                goto cleanup;
+            }
+            for (int b = a + 1; b < ar; ++b) {
+                if (qa == qb_ptr[4 * g + (size_t)b]) {
+                    PyErr_SetString(PyExc_ValueError, "execute_gate_tape duplicate qubit in gate.");
+                    goto cleanup;
+                }
+            }
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state) && finite_buffer(&mats);
+    }
+    if (finite && rows > 0 && n_gates > 0) {
+        Complex *base_state = (Complex *)state.buf;
+        for (size_t g = 0; g < n_gates; ++g) {
+            const int32_t ar = ar_ptr[g];
+            const Complex *u = mat_ptr + (size_t)off_ptr[g];
+            if (ar == 1) {
+                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                const size_t m0 = ((size_t)1u) << sh0;
+                const size_t step = m0 << 1u;
+                const size_t n_pairs = dim >> 1u;
+#ifdef _OPENMP
+                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
+                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
+                #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+                for (size_t r = 0; r < rows; ++r) {
+                    Complex *s = base_state + r * dim;
+                    if (m0 == 1u) {
+#ifdef _OPENMP
+                        if (par_inner) {
+                            const size_t n_chunks = 64u;
+                            const size_t chunk = (n_pairs + n_chunks - 1u) / n_chunks;
+                            #pragma omp parallel for schedule(static)
+                            for (size_t c = 0; c < n_chunks; ++c) {
+                                const size_t start = c * chunk;
+                                if (start < n_pairs) {
+                                    const size_t cnt = (start + chunk <= n_pairs) ? chunk : (n_pairs - start);
+                                    char *ptr = (char *)(s + 2u * start);
+                                    simd_apply_1q_lsb_range(ptr, ptr, cnt, u);
+                                }
+                            }
+                        } else
+#endif
+                        {
+                            simd_apply_1q_lsb_range((const char *)s, (char *)s, n_pairs, u);
+                        }
+                    } else {
+#ifdef _OPENMP
+                        #pragma omp parallel for schedule(static) if(par_inner && (dim / step) >= 4u)
+#endif
+                        for (size_t b = 0; b < dim; b += step) {
+                            char *p0 = (char *)(s + b);
+                            char *p1 = (char *)(s + b + m0);
+                            simd_apply_1q_range(p0, p1, p0, p1, m0, u);
+                        }
+                    }
+                }
+            } else if (ar == 2) {
+                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
+                const size_t m0 = ((size_t)1u) << sh0;
+                const size_t m1 = ((size_t)1u) << sh1;
+                size_t ss[2] = {sh0, sh1};
+                sort_shifts_small(ss, 2);
+                const size_t s_lo = ss[0], s_hi = ss[1];
+                const size_t n_quads = dim >> 2u;
+                const size_t m_lo = ((size_t)1u) << s_lo;
+                const size_t n_blocks = n_quads >> s_lo;
+#ifdef _OPENMP
+                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
+                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
+                #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+                for (size_t r = 0; r < rows; ++r) {
+                    Complex *s = base_state + r * dim;
+                    if (m_lo >= 2u) {
+#ifdef _OPENMP
+                        #pragma omp parallel for schedule(static) if(par_inner && n_blocks >= 4u)
+#endif
+                        for (size_t bk = 0; bk < n_blocks; ++bk) {
+                            const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                            char *p0 = (char *)(s + i0);
+                            char *p1 = (char *)(s + (i0 | m1));
+                            char *p2 = (char *)(s + (i0 | m0));
+                            char *p3 = (char *)(s + (i0 | m0 | m1));
+                            simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, m_lo, u);
+                        }
+                    } else {
+#ifdef _OPENMP
+                        #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+                        for (size_t k = 0; k < n_quads; ++k) {
+                            const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                            const size_t idx[4] = {i0, i0 | m1, i0 | m0, i0 | m0 | m1};
+                            const double ar0 = s[idx[0]].real, ai0 = s[idx[0]].imag;
+                            const double ar1 = s[idx[1]].real, ai1 = s[idx[1]].imag;
+                            const double ar2 = s[idx[2]].real, ai2 = s[idx[2]].imag;
+                            const double ar3 = s[idx[3]].real, ai3 = s[idx[3]].imag;
+                            for (int row = 0; row < 4; ++row) {
+                                const Complex *ur = u + 4 * row;
+                                const double re =
+                                    (ur[0].real * ar0 - ur[0].imag * ai0) +
+                                    (ur[1].real * ar1 - ur[1].imag * ai1) +
+                                    (ur[2].real * ar2 - ur[2].imag * ai2) +
+                                    (ur[3].real * ar3 - ur[3].imag * ai3);
+                                const double im =
+                                    (ur[0].real * ai0 + ur[0].imag * ar0) +
+                                    (ur[1].real * ai1 + ur[1].imag * ar1) +
+                                    (ur[2].real * ai2 + ur[2].imag * ar2) +
+                                    (ur[3].real * ai3 + ur[3].imag * ar3);
+                                s[idx[row]].real = re;
+                                s[idx[row]].imag = im;
+                            }
+                        }
+                    }
+                }
+            } else if (ar == 3) {
+                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
+                const size_t sh2 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u];
+                const size_t m0 = ((size_t)1u) << sh0;
+                const size_t m1 = ((size_t)1u) << sh1;
+                const size_t m2 = ((size_t)1u) << sh2;
+                size_t ss[3] = {sh0, sh1, sh2};
+                sort_shifts_small(ss, 3);
+                const size_t n_oct = dim >> 3u;
+#ifdef _OPENMP
+                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
+                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
+                #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+                for (size_t r = 0; r < rows; ++r) {
+                    Complex *s = base_state + r * dim;
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+                    for (size_t k = 0; k < n_oct; ++k) {
+                        size_t i0 = insert_zero_bit(k, ss[0]);
+                        i0 = insert_zero_bit(i0, ss[1]);
+                        i0 = insert_zero_bit(i0, ss[2]);
+                        const size_t idx[8] = {
+                            i0, i0 | m2, i0 | m1, i0 | m1 | m2,
+                            i0 | m0, i0 | m0 | m2, i0 | m0 | m1, i0 | m0 | m1 | m2
+                        };
+                        double vr[8], vi[8];
+                        for (int c = 0; c < 8; ++c) {
+                            vr[c] = s[idx[c]].real;
+                            vi[c] = s[idx[c]].imag;
+                        }
+                        for (int row = 0; row < 8; ++row) {
+                            const Complex *ur = u + 8 * row;
+                            double re = 0.0, im = 0.0;
+                            for (int c = 0; c < 8; ++c) {
+                                re += ur[c].real * vr[c] - ur[c].imag * vi[c];
+                                im += ur[c].real * vi[c] + ur[c].imag * vr[c];
+                            }
+                            s[idx[row]].real = re;
+                            s[idx[row]].imag = im;
+                        }
+                    }
+                }
+            } else {
+                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
+                const size_t sh2 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u];
+                const size_t sh3 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 3u];
+                const size_t m0 = ((size_t)1u) << sh0;
+                const size_t m1 = ((size_t)1u) << sh1;
+                const size_t m2 = ((size_t)1u) << sh2;
+                const size_t m3 = ((size_t)1u) << sh3;
+                size_t ss[4] = {sh0, sh1, sh2, sh3};
+                sort_shifts_small(ss, 4);
+                const size_t n_hex = dim >> 4u;
+#ifdef _OPENMP
+                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
+                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
+                #pragma omp parallel for schedule(static) if(par_rows)
+#endif
+                for (size_t r = 0; r < rows; ++r) {
+                    Complex *s = base_state + r * dim;
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+                    for (size_t k = 0; k < n_hex; ++k) {
+                        size_t i0 = insert_zero_bit(k, ss[0]);
+                        i0 = insert_zero_bit(i0, ss[1]);
+                        i0 = insert_zero_bit(i0, ss[2]);
+                        i0 = insert_zero_bit(i0, ss[3]);
+                        size_t idx[16];
+                        for (int c = 0; c < 16; ++c) {
+                            idx[c] = i0
+                                | ((c & 8) ? m0 : 0u)
+                                | ((c & 4) ? m1 : 0u)
+                                | ((c & 2) ? m2 : 0u)
+                                | ((c & 1) ? m3 : 0u);
+                        }
+                        double vr[16], vi[16];
+                        for (int c = 0; c < 16; ++c) {
+                            vr[c] = s[idx[c]].real;
+                            vi[c] = s[idx[c]].imag;
+                        }
+                        for (int row = 0; row < 16; ++row) {
+                            const Complex *ur = u + 16 * row;
+                            double re = 0.0, im = 0.0;
+                            for (int c = 0; c < 16; ++c) {
+                                re += ur[c].real * vr[c] - ur[c].imag * vi[c];
+                                im += ur[c].real * vi[c] + ur[c].imag * vr[c];
+                            }
+                            s[idx[row]].real = re;
+                            s[idx[row]].imag = im;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "execute_gate_tape requires finite state and gate matrix entries.");
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (offsets.buf) PyBuffer_Release(&offsets);
+    if (mats.buf) PyBuffer_Release(&mats);
+    if (qubits.buf) PyBuffer_Release(&qubits);
+    if (arities.buf) PyBuffer_Release(&arities);
+    if (state.buf) PyBuffer_Release(&state);
+    return result;
+}
+
+
+/*
+ * adjoint_vjp_tape(state, costate, op_types, arities, qubits, inv_matrices, offsets, out_grads[, trusted])
+ *
+ * Single-call C99 fused reverse-mode adjoint VJP engine.
+ * Walks backward through G gates in a single GIL-released C99 pass:
+ *   op_type == 0 : apply U^dag in-place to state and costate
+ *   op_type == 1 : rz  -> compute local_grad = Im(<c0|s0>) - Im(<c1|s1>) AND apply U^dag in ONE fused pass
+ *   op_type == 2 : rx  -> compute local_grad = Im(<c0|s1>) + Im(<c1|s0>) AND apply U^dag in ONE fused pass
+ *   op_type == 3 : ry  -> compute local_grad = Re(<c1|s0>) - Re(<c0|s1>) AND apply U^dag in ONE fused pass
+ *   op_type == 4 : p   -> compute local_grad = -2 * Im(<c1|s1>)          AND apply U^dag in ONE fused pass
+ *
+ * Arguments:
+ *   state        : writable C-contiguous complex128 (rows, dim)
+ *   costate      : writable C-contiguous complex128 (rows, dim)
+ *   op_types     : C-contiguous int32 (G,) in {0, 1, 2, 3, 4}
+ *   arities      : C-contiguous int32 (G,) in {1, 2}
+ *   qubits       : C-contiguous int32 (G, 2) big-endian wire indices
+ *   inv_matrices : C-contiguous complex128 1D flat buffer of U_g^dag matrices
+ *   offsets      : C-contiguous int64 (G,) element offsets into inv_matrices
+ *   out_grads    : writable C-contiguous float64 (rows, G)
+ *   trusted      : optional bool (default False)
+ */
+#if OPENQML_CAN_AVX2_RUNTIME
+static OPENQML_AVX2_TARGET double avx2_adjoint_1q_block(
+    Complex *s0_c, Complex *s1_c, Complex *c0_c, Complex *c1_c,
+    size_t count, int32_t ty, int is_last, const Complex u[4]
+)
+{
+    double *s0 = (double *)(void *)s0_c;
+    double *s1 = (double *)(void *)s1_c;
+    double *c0 = (double *)(void *)c0_c;
+    double *c1 = (double *)(void *)c1_c;
+    const __m256d m0r = _mm256_set1_pd(u[0].real), m0i = _mm256_set1_pd(u[0].imag);
+    const __m256d m1r = _mm256_set1_pd(u[1].real), m1i = _mm256_set1_pd(u[1].imag);
+    const __m256d m2r = _mm256_set1_pd(u[2].real), m2i = _mm256_set1_pd(u[2].imag);
+    const __m256d m3r = _mm256_set1_pd(u[3].real), m3i = _mm256_set1_pd(u[3].imag);
+    __m256d v_acc = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 2u <= count; i += 2u, s0 += 4, s1 += 4, c0 += 4, c1 += 4) {
+        __m256d s0v = _mm256_loadu_pd(s0);
+        __m256d s1v = _mm256_loadu_pd(s1);
+        __m256d c0v = _mm256_loadu_pd(c0);
+        __m256d c1v = _mm256_loadu_pd(c1);
+        __m256d c0_sw = _mm256_permute_pd(c0v, 0x5);
+        __m256d c1_sw = _mm256_permute_pd(c1v, 0x5);
+        if (ty == 1) {
+            v_acc = _mm256_fmadd_pd(c0_sw, s0v, v_acc);
+            v_acc = _mm256_fnmadd_pd(c1_sw, s1v, v_acc);
+        } else if (ty == 2) {
+            v_acc = _mm256_fmadd_pd(c0_sw, s1v, v_acc);
+            v_acc = _mm256_fmadd_pd(c1_sw, s0v, v_acc);
+        } else if (ty == 3) {
+            v_acc = _mm256_fmadd_pd(c1v, s0v, v_acc);
+            v_acc = _mm256_fnmadd_pd(c0v, s1v, v_acc);
+        } else if (ty == 4) {
+            v_acc = _mm256_fmadd_pd(c1_sw, s1v, v_acc);
+        }
+        if (!is_last) {
+            __m256d s0_sw = _mm256_permute_pd(s0v, 0x5);
+            __m256d s1_sw = _mm256_permute_pd(s1v, 0x5);
+            __m256d ns0 = _mm256_add_pd(avx2_cmul(s0v, s0_sw, m0r, m0i), avx2_cmul(s1v, s1_sw, m1r, m1i));
+            __m256d ns1 = _mm256_add_pd(avx2_cmul(s0v, s0_sw, m2r, m2i), avx2_cmul(s1v, s1_sw, m3r, m3i));
+            __m256d nc0 = _mm256_add_pd(avx2_cmul(c0v, c0_sw, m0r, m0i), avx2_cmul(c1v, c1_sw, m1r, m1i));
+            __m256d nc1 = _mm256_add_pd(avx2_cmul(c0v, c0_sw, m2r, m2i), avx2_cmul(c1v, c1_sw, m3r, m3i));
+            _mm256_storeu_pd(s0, ns0);
+            _mm256_storeu_pd(s1, ns1);
+            _mm256_storeu_pd(c0, nc0);
+            _mm256_storeu_pd(c1, nc1);
+        }
+    }
+    if (ty == 1 || ty == 2) {
+        const __m256d sign_im = _mm256_set_pd(1.0, -1.0, 1.0, -1.0);
+        return hsum_m256d(_mm256_mul_pd(v_acc, sign_im));
+    } else if (ty == 3) {
+        return hsum_m256d(v_acc);
+    } else if (ty == 4) {
+        const __m256d sign_im = _mm256_set_pd(1.0, -1.0, 1.0, -1.0);
+        return -2.0 * hsum_m256d(_mm256_mul_pd(v_acc, sign_im));
+    }
+    return 0.0;
+}
+#endif
+
+static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj = NULL, *costate_obj = NULL;
+    PyObject *types_obj = NULL, *arities_obj = NULL, *qubits_obj = NULL;
+    PyObject *mats_obj = NULL, *offsets_obj = NULL, *grads_obj = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer state = {0}, costate = {0}, types = {0}, arities = {0};
+    Py_buffer qubits = {0}, mats = {0}, offsets = {0}, grads = {0};
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOOOOOOO|p",
+                          &state_obj, &costate_obj, &types_obj, &arities_obj,
+                          &qubits_obj, &mats_obj, &offsets_obj, &grads_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, wflags) ||
+        PyObject_GetBuffer(costate_obj, &costate, wflags) ||
+        PyObject_GetBuffer(types_obj, &types, rflags) ||
+        PyObject_GetBuffer(arities_obj, &arities, rflags) ||
+        PyObject_GetBuffer(qubits_obj, &qubits, rflags) ||
+        PyObject_GetBuffer(mats_obj, &mats, rflags) ||
+        PyObject_GetBuffer(offsets_obj, &offsets, rflags) ||
+        PyObject_GetBuffer(grads_obj, &grads, wflags)) {
+        goto cleanup;
+    }
+
+    if (!is_complex128(&state) || !is_complex128(&costate) ||
+        state.ndim != 2 || costate.ndim != 2 ||
+        state.shape[0] != costate.shape[0] || state.shape[1] != costate.shape[1] ||
+        state.shape[1] < 2 || !power_of_two(state.shape[1])) {
+        PyErr_SetString(PyExc_ValueError,
+                        "adjoint_vjp_tape requires matching writable 2D complex128 (rows, 2^n) state and costate.");
+        goto cleanup;
+    }
+    const size_t rows = (size_t)state.shape[0];
+    const size_t dim = (size_t)state.shape[1];
+    size_t n_qubits = 0;
+    while ((((size_t)1u) << n_qubits) < dim) {
+        ++n_qubits;
+    }
+
+    if (types.ndim != 1 || types.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        arities.ndim != 1 || arities.shape[0] != types.shape[0] || arities.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        qubits.ndim != 2 || qubits.shape[0] != types.shape[0] || qubits.shape[1] != 2 || qubits.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        !is_complex128(&mats) || mats.ndim != 1 ||
+        offsets.ndim != 1 || offsets.shape[0] != types.shape[0] || offsets.itemsize != (Py_ssize_t)sizeof(int64_t) ||
+        !is_float64(&grads) || grads.ndim != 2 || grads.shape[0] != (Py_ssize_t)rows || grads.shape[1] != types.shape[0]) {
+        PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape invalid descriptor or output buffer shapes/dtypes.");
+        goto cleanup;
+    }
+
+    const size_t n_gates = (size_t)types.shape[0];
+    const size_t total_mats = (size_t)mats.shape[0];
+    const int32_t *ty_ptr = (const int32_t *)types.buf;
+    const int32_t *ar_ptr = (const int32_t *)arities.buf;
+    const int32_t *qb_ptr = (const int32_t *)qubits.buf;
+    const int64_t *off_ptr = (const int64_t *)offsets.buf;
+    const Complex *mat_ptr = (const Complex *)mats.buf;
+    double *grad_ptr = (double *)grads.buf;
+
+    for (size_t g = 0; g < n_gates; ++g) {
+        const int32_t ty = ty_ptr[g];
+        const int32_t ar = ar_ptr[g];
+        if (ty < 0 || ty > 6 || (ar != 1 && ar != 2) || (size_t)ar > n_qubits) {
+            PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape invalid op_type or arity.");
+            goto cleanup;
+        }
+        if (ty >= 1 && ty <= 4 && ar != 1) {
+            PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape differentiable op_types 1..4 require arity 1.");
+            goto cleanup;
+        }
+        if ((ty == 5 || ty == 6) && ar != 2) {
+            PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape CX/CZ op_types 5..6 require arity 2.");
+            goto cleanup;
+        }
+        const size_t mlen = (ar == 1) ? 4u : 16u;
+        const int64_t off = off_ptr[g];
+        if (off < 0 || (size_t)off + mlen > total_mats) {
+            PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape matrix offset out of bounds.");
+            goto cleanup;
+        }
+        const int32_t q0 = qb_ptr[2 * g];
+        if (q0 < 0 || (size_t)q0 >= n_qubits) {
+            PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape qubit index out of range.");
+            goto cleanup;
+        }
+        if (ar == 2) {
+            const int32_t q1 = qb_ptr[2 * g + 1u];
+            if (q1 < 0 || (size_t)q1 >= n_qubits || q1 == q0) {
+                PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape invalid 2Q qubit indices.");
+                goto cleanup;
+            }
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state) && finite_buffer(&costate) && finite_buffer(&mats);
+    }
+    if (finite && rows > 0 && n_gates > 0) {
+        Complex *base_s = (Complex *)state.buf;
+        Complex *base_c = (Complex *)costate.buf;
+        for (size_t step_rev = n_gates; step_rev > 0; --step_rev) {
+            const size_t g = step_rev - 1u;
+            const int32_t ty = ty_ptr[g];
+            const int32_t ar = ar_ptr[g];
+            const Complex *u = mat_ptr + (size_t)off_ptr[g];
+            const int is_last = (g == 0u);
+
+            if (ar == 1) {
+                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[2 * g];
+                const size_t m0 = ((size_t)1u) << sh0;
+                const size_t step = m0 << 1u;
+                const double u00r = u[0].real, u00i = u[0].imag;
+                const double u01r = u[1].real, u01i = u[1].imag;
+                const double u10r = u[2].real, u10i = u[2].imag;
+                const double u11r = u[3].real, u11i = u[3].imag;
+
+                for (size_t r = 0; r < rows; ++r) {
+                    Complex *s = base_s + r * dim;
+                    Complex *c = base_c + r * dim;
+                    double acc = 0.0;
+#ifdef _OPENMP
+                    const int par = (dim >= OMP_TAPE_THRESHOLD && (dim / step) >= 4u);
+                    #pragma omp parallel for schedule(static) reduction(+:acc) if(par)
+#endif
+                    for (size_t b = 0; b < dim; b += step) {
+                        Complex *s0 = s + b;
+                        Complex *s1 = s + b + m0;
+                        Complex *c0 = c + b;
+                        Complex *c1 = c + b + m0;
+                        size_t j = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+                        if (_openqml_has_avx2_fma() && m0 >= 2u &&
+                            ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)c0 | (uintptr_t)c1) & 7u) == 0u)) {
+                            acc += avx2_adjoint_1q_block(s0, s1, c0, c1, m0, ty, is_last, u);
+                            j = m0 & ~(size_t)1u;
+                        }
+#endif
+                        for (; j < m0; ++j) {
+                            const double s0r = s0[j].real, s0i = s0[j].imag;
+                            const double s1r = s1[j].real, s1i = s1[j].imag;
+                            const double c0r = c0[j].real, c0i = c0[j].imag;
+                            const double c1r = c1[j].real, c1i = c1[j].imag;
+                            if (ty == 1) {
+                                /* rz: Im(<c0|s0>) - Im(<c1|s1>) */
+                                acc += (c0r * s0i - c0i * s0r) - (c1r * s1i - c1i * s1r);
+                            } else if (ty == 2) {
+                                /* rx: Im(<c0|s1>) + Im(<c1|s0>) */
+                                acc += (c0r * s1i - c0i * s1r) + (c1r * s0i - c1i * s0r);
+                            } else if (ty == 3) {
+                                /* ry: Re(<c1|s0>) - Re(<c0|s1>) */
+                                acc += (c1r * s0r + c1i * s0i) - (c0r * s1r + c0i * s1i);
+                            } else if (ty == 4) {
+                                /* p: -2 * Im(<c1|s1>) */
+                                acc += -2.0 * (c1r * s1i - c1i * s1r);
+                            }
+                            if (!is_last) {
+                                s0[j].real = u00r * s0r - u00i * s0i + u01r * s1r - u01i * s1i;
+                                s0[j].imag = u00r * s0i + u00i * s0r + u01r * s1i + u01i * s1r;
+                                s1[j].real = u10r * s0r - u10i * s0i + u11r * s1r - u11i * s1i;
+                                s1[j].imag = u10r * s0i + u10i * s0r + u11r * s1i + u11i * s1r;
+                                c0[j].real = u00r * c0r - u00i * c0i + u01r * c1r - u01i * c1i;
+                                c0[j].imag = u00r * c0i + u00i * c0r + u01r * c1i + u01i * c1r;
+                                c1[j].real = u10r * c0r - u10i * c0i + u11r * c1r - u11i * c1i;
+                                c1[j].imag = u10r * c0i + u10i * c0r + u11r * c1i + u11i * c1r;
+                            }
+                        }
+                    }
+                    if (ty > 0) {
+                        grad_ptr[r * n_gates + g] = acc;
+                    }
+                }
+            } else {
+                /* ar == 2, non-differentiable 2Q inverse gate applied to both state and costate */
+                if (!is_last) {
+                    const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[2 * g];
+                    const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[2 * g + 1u];
+                    const size_t m0 = ((size_t)1u) << sh0;
+                    const size_t m1 = ((size_t)1u) << sh1;
+                    size_t ss[2] = {sh0, sh1};
+                    sort_shifts_small(ss, 2);
+                    const size_t s_lo = ss[0], s_hi = ss[1];
+                    const size_t n_quads = dim >> 2u;
+
+                    if (ty == 5) {
+                        /* Zero-FLOP CX(q0, q1) swap of (1,0) <-> (1,1) in state & costate */
+                        for (size_t r = 0; r < rows; ++r) {
+                            Complex *s = base_s + r * dim;
+                            Complex *c = base_c + r * dim;
+#ifdef _OPENMP
+                            const int par = (dim >= OMP_TAPE_THRESHOLD);
+                            #pragma omp parallel for schedule(static) if(par)
+#endif
+                            for (size_t k = 0; k < n_quads; ++k) {
+                                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                                const size_t i2 = i0 | m0;
+                                const size_t i3 = i2 | m1;
+                                Complex ts = s[i2]; s[i2] = s[i3]; s[i3] = ts;
+                                Complex tc = c[i2]; c[i2] = c[i3]; c[i3] = tc;
+                            }
+                        }
+                        continue;
+                    }
+                    if (ty == 6) {
+                        /* Zero-FLOP CZ(q0, q1) negation of (1,1) in state & costate (25% traffic) */
+                        for (size_t r = 0; r < rows; ++r) {
+                            Complex *s = base_s + r * dim;
+                            Complex *c = base_c + r * dim;
+#ifdef _OPENMP
+                            const int par = (dim >= OMP_TAPE_THRESHOLD);
+                            #pragma omp parallel for schedule(static) if(par)
+#endif
+                            for (size_t k = 0; k < n_quads; ++k) {
+                                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                                const size_t i3 = i0 | m0 | m1;
+                                s[i3].real = -s[i3].real; s[i3].imag = -s[i3].imag;
+                                c[i3].real = -c[i3].real; c[i3].imag = -c[i3].imag;
+                            }
+                        }
+                        continue;
+                    }
+                    const size_t m_lo = ((size_t)1u) << s_lo;
+                    const size_t n_blocks = n_quads >> s_lo;
+                    for (size_t r = 0; r < rows; ++r) {
+                        Complex *s = base_s + r * dim;
+                        Complex *c = base_c + r * dim;
+                        if (m_lo >= 2u) {
+#ifdef _OPENMP
+                            const int par = (dim >= OMP_TAPE_THRESHOLD && n_blocks >= 4u);
+                            #pragma omp parallel for schedule(static) if(par)
+#endif
+                            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                                char *sp0 = (char *)(s + i0);
+                                char *sp1 = (char *)(s + (i0 | m1));
+                                char *sp2 = (char *)(s + (i0 | m0));
+                                char *sp3 = (char *)(s + (i0 | m0 | m1));
+                                simd_apply_2q_range_hoisted(sp0, sp1, sp2, sp3, sp0, sp1, sp2, sp3, m_lo, u);
+                                char *cp0 = (char *)(c + i0);
+                                char *cp1 = (char *)(c + (i0 | m1));
+                                char *cp2 = (char *)(c + (i0 | m0));
+                                char *cp3 = (char *)(c + (i0 | m0 | m1));
+                                simd_apply_2q_range_hoisted(cp0, cp1, cp2, cp3, cp0, cp1, cp2, cp3, m_lo, u);
+                            }
+                        } else {
+#ifdef _OPENMP
+                            const int par = (dim >= OMP_TAPE_THRESHOLD);
+                            #pragma omp parallel for schedule(static) if(par)
+#endif
+                            for (size_t k = 0; k < n_quads; ++k) {
+                                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                                const size_t idx[4] = {i0, i0 | m1, i0 | m0, i0 | m0 | m1};
+                                const double sr0 = s[idx[0]].real, si0 = s[idx[0]].imag;
+                                const double sr1 = s[idx[1]].real, si1 = s[idx[1]].imag;
+                                const double sr2 = s[idx[2]].real, si2 = s[idx[2]].imag;
+                                const double sr3 = s[idx[3]].real, si3 = s[idx[3]].imag;
+                                const double cr0 = c[idx[0]].real, ci0 = c[idx[0]].imag;
+                                const double cr1 = c[idx[1]].real, ci1 = c[idx[1]].imag;
+                                const double cr2 = c[idx[2]].real, ci2 = c[idx[2]].imag;
+                                const double cr3 = c[idx[3]].real, ci3 = c[idx[3]].imag;
+                                for (int row = 0; row < 4; ++row) {
+                                    const Complex *ur = u + 4 * row;
+                                    s[idx[row]].real =
+                                        (ur[0].real * sr0 - ur[0].imag * si0) +
+                                        (ur[1].real * sr1 - ur[1].imag * si1) +
+                                        (ur[2].real * sr2 - ur[2].imag * si2) +
+                                        (ur[3].real * sr3 - ur[3].imag * si3);
+                                    s[idx[row]].imag =
+                                        (ur[0].real * si0 + ur[0].imag * sr0) +
+                                        (ur[1].real * si1 + ur[1].imag * sr1) +
+                                        (ur[2].real * si2 + ur[2].imag * sr2) +
+                                        (ur[3].real * si3 + ur[3].imag * sr3);
+                                    c[idx[row]].real =
+                                        (ur[0].real * cr0 - ur[0].imag * ci0) +
+                                        (ur[1].real * cr1 - ur[1].imag * ci1) +
+                                        (ur[2].real * cr2 - ur[2].imag * ci2) +
+                                        (ur[3].real * cr3 - ur[3].imag * ci3);
+                                    c[idx[row]].imag =
+                                        (ur[0].real * ci0 + ur[0].imag * cr0) +
+                                        (ur[1].real * ci1 + ur[1].imag * cr1) +
+                                        (ur[2].real * ci2 + ur[2].imag * cr2) +
+                                        (ur[3].real * ci3 + ur[3].imag * cr3);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape requires finite state, costate, and matrix entries.");
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (grads.buf) PyBuffer_Release(&grads);
+    if (offsets.buf) PyBuffer_Release(&offsets);
+    if (mats.buf) PyBuffer_Release(&mats);
+    if (qubits.buf) PyBuffer_Release(&qubits);
+    if (arities.buf) PyBuffer_Release(&arities);
+    if (types.buf) PyBuffer_Release(&types);
+    if (costate.buf) PyBuffer_Release(&costate);
+    if (state.buf) PyBuffer_Release(&state);
+    return result;
+}
+
+
+/*
+ * apply_phase_table(state, qubits, phases[, trusted])
+ *
+ * Multiply a C-contiguous complex128 state (..., 2^n) IN-PLACE by a compact
+ * diagonal phase table of length 2^k indexed by k big-endian qubit wires
+ * (1 <= k <= 12). Eliminates 2^n temporary allocations and N-D NumPy broadcasts
+ * in diagonal phase blocks (QAOA RZZ/RZ/CZ layers).
+ */
+static PyObject *apply_phase_table(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj = NULL, *qubits_obj = NULL, *phases_obj = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    Py_buffer state = {0}, qubits = {0}, phases = {0};
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOO|p", &state_obj, &qubits_obj, &phases_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, wflags) ||
+        PyObject_GetBuffer(qubits_obj, &qubits, rflags) ||
+        PyObject_GetBuffer(phases_obj, &phases, rflags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || state.ndim < 1 ||
+        qubits.ndim != 1 || qubits.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        !is_complex128(&phases) || phases.ndim != 1) {
+        PyErr_SetString(PyExc_ValueError,
+                        "apply_phase_table requires writable complex128 state, int32 1D qubits, and complex128 1D phases.");
+        goto cleanup;
+    }
+    const Py_ssize_t dim_s = state.shape[state.ndim - 1];
+    if (dim_s < 2 || !power_of_two(dim_s)) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_table state last dim must be a power of two >= 2.");
+        goto cleanup;
+    }
+    const size_t dim = (size_t)dim_s;
+    size_t n_qubits = 0;
+    while ((((size_t)1u) << n_qubits) < dim) {
+        ++n_qubits;
+    }
+    size_t rows = 1;
+    for (int d = 0; d < state.ndim - 1; ++d) {
+        if (state.shape[d] < 0) {
+            PyErr_SetString(PyExc_ValueError, "apply_phase_table invalid state shape.");
+            goto cleanup;
+        }
+        rows *= (size_t)state.shape[d];
+    }
+    const size_t k = (size_t)qubits.shape[0];
+    if (k < 1u || k > 12u || k > n_qubits ||
+        (size_t)phases.shape[0] != (((size_t)1u) << k)) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_table invalid qubit count or phase table length.");
+        goto cleanup;
+    }
+    const int32_t *qb_ptr = (const int32_t *)qubits.buf;
+    size_t shifts[12];
+    for (size_t j = 0; j < k; ++j) {
+        const int32_t q = qb_ptr[j];
+        if (q < 0 || (size_t)q >= n_qubits) {
+            PyErr_SetString(PyExc_ValueError, "apply_phase_table qubit index out of range.");
+            goto cleanup;
+        }
+        shifts[j] = n_qubits - 1u - (size_t)q;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&state) && finite_buffer(&phases);
+    }
+    if (finite && rows > 0) {
+        Complex *base = (Complex *)state.buf;
+        const Complex *pt = (const Complex *)phases.buf;
+        /* Check if qubits form a contiguous bit range for ultra-fast shift-mask indexing */
+        int contiguous = 1;
+        for (size_t j = 1; j < k; ++j) {
+            if (shifts[j] + 1u != shifts[j - 1]) {
+                contiguous = 0;
+                break;
+            }
+        }
+        const size_t low_shift = shifts[k - 1];
+        const size_t table_mask = (((size_t)1u) << k) - 1u;
+        for (size_t r = 0; r < rows; ++r) {
+            Complex *s = base + r * dim;
+            if (contiguous) {
+#ifdef _OPENMP
+                const int par = (dim >= OMP_TAPE_THRESHOLD);
+                #pragma omp parallel for schedule(static) if(par)
+#endif
+                for (size_t i = 0; i < dim; ++i) {
+                    const size_t pidx = (i >> low_shift) & table_mask;
+                    const double pr = pt[pidx].real, pi = pt[pidx].imag;
+                    const double ar = s[i].real, ai = s[i].imag;
+                    s[i].real = ar * pr - ai * pi;
+                    s[i].imag = ar * pi + ai * pr;
+                }
+            } else {
+#ifdef _OPENMP
+                const int par = (dim >= OMP_TAPE_THRESHOLD);
+                #pragma omp parallel for schedule(static) if(par)
+#endif
+                for (size_t i = 0; i < dim; ++i) {
+                    size_t pidx = 0;
+                    for (size_t j = 0; j < k; ++j) {
+                        pidx = (pidx << 1u) | ((i >> shifts[j]) & 1u);
+                    }
+                    const double pr = pt[pidx].real, pi = pt[pidx].imag;
+                    const double ar = s[i].real, ai = s[i].imag;
+                    s[i].real = ar * pr - ai * pi;
+                    s[i].imag = ar * pi + ai * pr;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_table requires finite state and phase entries.");
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (phases.buf) PyBuffer_Release(&phases);
+    if (qubits.buf) PyBuffer_Release(&qubits);
+    if (state.buf) PyBuffer_Release(&state);
     return result;
 }
 
 static PyMethodDef methods[] = {
-    {"apply", apply, METH_VARARGS, "Apply a gate to finite buffers. The simulator supplies trusted inputs."},
+    {"apply_two_qubit_batch", apply_two_qubit_batch, METH_VARARGS,
+     "Apply an arbitrary 2-qubit 4x4 gate in-place to finite complex128 buffers."},
+    {"apply_four_qubit_batch", apply_four_qubit_batch, METH_VARARGS,
+     "Apply a 4-qubit 16x16 gate in-place to finite complex128 buffers."},
+    {"probabilities_batch", probabilities_batch, METH_VARARGS,
+     "Compute float64 modulus-squared probabilities from complex128 state in a single pass."},
+    {"apply", apply, METH_VARARGS, "Apply a 1Q/2Q gate to separate finite complex128 buffers."},
+    {"apply_three_qubit_batch", apply_three_qubit_batch, METH_VARARGS,
+     "Apply a 3-qubit 8x8 gate (in-place or out-of-place) to finite complex128 buffers."},
+    {"apply_rz", apply_rz, METH_VARARGS, "Apply in-place RZ(theta) phase gate to complex128 state."},
+    {"apply_rzz", apply_rzz, METH_VARARGS, "Apply in-place RZZ(theta) phase gate to complex128 state."},
+    {"apply_cz", apply_cz, METH_VARARGS, "Apply in-place CZ phase gate touching only 25% of amplitudes."},
+    {"apply_diagonal_block", apply_diagonal_block, METH_VARARGS,
+     "Apply a fused block of commuting diagonal gates in-place in one O(2^n) pass."},
+    {"pauli_expectation_batch", pauli_expectation_batch, METH_VARARGS,
+     "Compute <psi|P_m|psi> for M Pauli strings in O(2^n) with Neumaier summation."},
+    {"pauli_inner_product_batch", pauli_inner_product_batch, METH_VARARGS,
+     "Compute Re/Im(<bra|P_m|ket>) for M Pauli strings in O(2^n) with Neumaier summation."},
+    {"expectation_pauli_z_batch", expectation_pauli_z_batch, METH_VARARGS,
+     "Compute <psi|Z_m|psi> for M Z-basis masks in a single AVX2/OpenMP pass."},
+    {"apply_diagonal_phase_batch", apply_diagonal_phase_batch, METH_VARARGS,
+     "Apply arbitrary complex128 diagonal phase multiplication in-place across (rows, dim) states."},
+    {"apply_grover_power", apply_grover_power, METH_VARARGS,
+     "Apply fused in-place Grover iterate Q^power = ((2|psi_a><psi_a| - I) S_chi)^power."},
+    {"state_overlap_gram", state_overlap_gram, METH_VARARGS,
+     "Compute Hermitian overlap Gram matrix G_ij = <psi_i|psi_j> in half-FLOP OpenMP/Neumaier C99."},
+    {"fubini_study_gram", fubini_study_gram, METH_VARARGS,
+     "Compute exact symmetric real Fubini-Study metric tensor g_ij = Re(<d_i psi|d_j psi> - <d_i psi|psi><psi|d_j psi>) in C99."},
+    {"apply_pauli_rotation", apply_pauli_rotation, METH_VARARGS,
+     "Apply matrix-free in-place k-body Pauli exponential exp(-i*(angle/2)*P) in O(2^n) C99."},
+    {"meyer_wallach_purity_batch", meyer_wallach_purity_batch, METH_VARARGS,
+     "Compute exact Meyer-Wallach global entanglement Q(|psi_b>) in O(B*n*2^n) C99 with Neumaier summation."},
+    {"pauli_commutator_gradient_batch", pauli_commutator_gradient_batch, METH_VARARGS,
+     "Compute matrix-free ADAPT-QNN commutator gradients g_m = 2*Im(<chi|P_m|psi>) in O(M*2^n) C99."},
+    {"density_pauli_expectation_batch", density_pauli_expectation_batch, METH_VARARGS,
+     "Compute matrix-free density-matrix Pauli expectations Tr(rho P_m) in O(M*2^n) C99."},
+    {"apply_depolarizing_density_1q", apply_depolarizing_density_1q, METH_VARARGS,
+     "Apply exact in-place 1-qubit depolarizing channel E_p(rho) in one closed-form O(4^n) C99 pass."},
+    {"apply_amplitude_damping_density_1q", apply_amplitude_damping_density_1q, METH_VARARGS,
+     "Apply exact in-place 1-qubit T1 amplitude damping channel E_gamma(rho) in O(4^n) C99."},
+    {"apply_phase_damping_density_1q", apply_phase_damping_density_1q, METH_VARARGS,
+     "Apply exact in-place 1-qubit T2 pure phase damping channel E_gamma(rho) in O(4^n) C99."},
+    {"apply_depolarizing_density_2q", apply_depolarizing_density_2q, METH_VARARGS,
+     "Apply exact in-place 2-qubit 15-Pauli depolarizing channel E_p^(2)(rho) in one O(4^n) C99 pass."},
+    {"state_density_fidelity_batch", state_density_fidelity_batch, METH_VARARGS,
+     "Compute batched state-density fidelities F_b = Re(<psi_b|rho|psi_b>) via Hermitian upper-triangle Neumaier C99."},
+    {"apply_generalized_amplitude_damping_density_1q", apply_generalized_amplitude_damping_density_1q, METH_VARARGS,
+     "Apply exact finite-temperature 1-qubit Generalized Amplitude Damping (GAD) channel in O(4^n) C99."},
+    {"execute_gate_tape", execute_gate_tape, METH_VARARGS,
+     "Execute an entire fused 1Q/2Q/3Q/4Q gate tape in-place in one C99/OpenMP call."},
+    {"apply_phase_table", apply_phase_table, METH_VARARGS,
+     "Multiply complex128 state in-place by a 2^k diagonal phase table in one O(2^n) pass."},
+    {"adjoint_vjp_tape", adjoint_vjp_tape, METH_VARARGS,
+     "Single-call C99 fused reverse-mode adjoint VJP engine across 1Q/2Q gate tapes."},
+    {"mps_apply_1q_site", mps_apply_1q_site, METH_VARARGS,
+     "Apply a 2x2 unitary in-place to an MPS site tensor (chi_L, 2, chi_R) via SIMD/OpenMP C99."},
+    {"mps_contract_2q_gate", mps_contract_2q_gate, METH_VARARGS,
+     "Fused zero-intermediate C99 contraction of adjacent MPS sites with a 4x4 gate directly into (2*chi_L, 2*chi_R) SVD layout."},
+    {"mps_move_center_step", mps_move_center_step, METH_VARARGS,
+     "Single-call C99 Complex Householder Thin-QR + fused bond contraction for MPS orthogonality center sweeping."},
+    {"mps_transfer_left", mps_transfer_left, METH_VARARGS,
+     "Single-call C99 MPS Pauli transfer-matrix contraction E' = sum P_st A_s^H E A_t."},
+    {"mps_transfer_right", mps_transfer_right, METH_VARARGS,
+     "Single-call C99 MPS right-environment Pauli transfer contraction E' = sum P_st A_s E A_t^H."},
+    {"kernel_capabilities", kernel_capabilities, METH_NOARGS,
+     "Return active SIMD and OpenMP capabilities of the compiled CPU kernel."},
     {NULL, NULL, 0, NULL},
 };
 

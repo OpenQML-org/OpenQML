@@ -6,7 +6,7 @@ import operator
 from collections.abc import Mapping
 
 from ..errors import ConversionError, ValidationError, conversion_error
-from ..ir.core import GATES, UNITARY_GATES, Circuit, ClassicalCondition
+from ..ir.core import GATES, UNITARY_GATES, Circuit, ClassicalCondition, integer
 from ..ir.parameters import Parameter
 from .inspection import _name, inspect_python
 
@@ -360,6 +360,7 @@ class _Compiler:
 
 def from_python(source, *, entrypoint=None, arguments=None, max_operations=100_000, **scan_options):
     """Accept a restricted gate-building entry point with explicit classical values."""
+    max_operations = integer(max_operations, "max_operations", 1)
     report = inspect_python(source, **scan_options)
     if not report.ast_parseable or not report.static_scan_complete:
         report.raise_for_errors()

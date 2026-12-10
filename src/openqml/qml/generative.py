@@ -113,6 +113,14 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
     y = ops.kernel.asarray(targets, xp=xp, backend=backend, device=ops.device)
     if y.shape != p.shape[:-1] or "int" not in str(y.dtype) or "uint" in str(y.dtype):
         raise ValidationError("Targets must be signed integers with the probability batch shape.")
+    if mask is not None and backend == "numpy":
+        raw_m = np.asarray(mask)
+        if raw_m.dtype != bool and not np.issubdtype(raw_m.dtype, np.bool_):
+            if not (
+                np.issubdtype(raw_m.dtype, np.integer)
+                and np.all((raw_m == 0) | (raw_m == 1))
+            ):
+                raise ValidationError("NLL mask must be boolean or 0/1 integer array.")
     valid = (
         xp.ones_like(y, dtype=xp.bool if backend == "torch" else bool)
         if mask is None
@@ -178,7 +186,16 @@ def shifted_tokens(
         raise ResourceError("Teacher-forcing features exceed max_memory_mb.")
 
     def boolean(value, default):
-        value = np.full(ids.shape, default) if value is None else value
+        if value is None:
+            value = np.full(ids.shape, default, bool)
+        elif backend == "numpy":
+            raw_m = np.asarray(value)
+            if raw_m.dtype != bool and not np.issubdtype(raw_m.dtype, np.bool_):
+                if not (
+                    np.issubdtype(raw_m.dtype, np.integer)
+                    and np.all((raw_m == 0) | (raw_m == 1))
+                ):
+                    raise ValidationError("Token masks must be boolean or 0/1 integer arrays.")
         result = ops.kernel.asarray(
             value,
             xp=xp,

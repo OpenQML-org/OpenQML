@@ -32,7 +32,52 @@ def projector_word(terms):
     return None
 
 
+_PAULI_CODES = {"I": 0, "X": 1, "Y": 2, "Z": 3, "0": 4, "1": 5}
+
+
+def _load_mps_transfer_c():
+    try:
+        from . import _cpu_kernels as _ck
+    except ImportError:
+        return None, None
+    return getattr(_ck, "mps_transfer_left", None), getattr(_ck, "mps_transfer_right", None)
+
+
+_MPS_TRANSFER_C, _MPS_TRANSFER_RIGHT_C = _load_mps_transfer_c()
+
+
+def _right_id(env, site, kernel):
+    if (
+        _MPS_TRANSFER_RIGHT_C is not None
+        and isinstance(env, np.ndarray)
+        and isinstance(site, np.ndarray)
+        and env.dtype == np.complex128
+        and site.dtype == np.complex128
+    ):
+        env_c = np.ascontiguousarray(env, dtype=np.complex128)
+        site_c = np.ascontiguousarray(site, dtype=np.complex128)
+        out = np.empty((site_c.shape[0], site_c.shape[0]), dtype=np.complex128)
+        _MPS_TRANSFER_RIGHT_C(env_c, site_c, 0, out, True)
+        return out
+    a, b = site[:, 0, :], site[:, 1, :]
+    return kernel.matmul(kernel.matmul(a, env), a.conj().T) + kernel.matmul(
+        kernel.matmul(b, env), b.conj().T
+    )
+
+
 def _left(env, site, pauli, kernel):
+    if (
+        _MPS_TRANSFER_C is not None
+        and isinstance(env, np.ndarray)
+        and isinstance(site, np.ndarray)
+        and env.dtype == np.complex128
+        and site.dtype == np.complex128
+    ):
+        env_c = np.ascontiguousarray(env, dtype=np.complex128)
+        site_c = np.ascontiguousarray(site, dtype=np.complex128)
+        out = np.empty((site_c.shape[2], site_c.shape[2]), dtype=np.complex128)
+        _MPS_TRANSFER_C(env_c, site_c, _PAULI_CODES[pauli], out, True)
+        return out
     result = np.zeros((site.shape[2], site.shape[2]), dtype=complex)
     for s, t, coefficient in _ELEMENTS[pauli]:
         product = kernel.matmul(env, site[:, t, :])
@@ -77,10 +122,7 @@ def read_words(sites, order, words, workspace):
 
     right, env = {width: unit}, unit
     for i in range(width - 1, min(boundaries) - 1, -1):
-        a, b = sites[i][:, 0, :], sites[i][:, 1, :]
-        env = kernel.matmul(kernel.matmul(a, env), a.conj().T) + kernel.matmul(
-            kernel.matmul(b, env), b.conj().T
-        )
+        env = _right_id(env, sites[i], kernel)
         if i in boundaries:
             right[i] = env
     left = unit
@@ -90,7 +132,7 @@ def read_words(sites, order, words, workspace):
             env = left
             for j in range(i, stop):
                 env = _left(env, sites[j], word[order[j]], kernel)
-            values[word] = float(kernel.einsum("ab,ba->", env, right[stop]).real)
+            values[word] = float(np.sum(env * right[stop].T).real)
         if i < last_start:
             left = _left(left, sites[i], "I", kernel)
     return values, shared_steps

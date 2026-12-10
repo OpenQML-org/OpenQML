@@ -106,6 +106,8 @@ class ReadoutErrorBudget:
 
     def cutoff(self):
         remaining = len(self.one_side) - self.index
+        if remaining <= 0:
+            return 0.0
         limit = 1.0
         for a, b, target, used in zip(
             self.one_side[self.index],

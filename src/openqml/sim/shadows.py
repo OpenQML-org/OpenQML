@@ -60,7 +60,11 @@ def _density(data, qubits, regularization):
     rho = (rho + rho.conj().T) / 2
     eigenvalues, vectors = np.linalg.eigh(rho)
     eigenvalues = np.maximum(eigenvalues, 0)
-    eigenvalues /= eigenvalues.sum()
+    eig_sum = float(eigenvalues.sum())
+    if eig_sum > 0.0 and np.isfinite(eig_sum):
+        eigenvalues /= eig_sum
+    else:
+        eigenvalues = np.full_like(eigenvalues, 1.0 / len(eigenvalues))
     rho = get_compute_kernel().matmul(vectors * eigenvalues, vectors.conj().T)
     return (1 - regularization) * rho + regularization * np.eye(len(rho)) / len(rho)
 

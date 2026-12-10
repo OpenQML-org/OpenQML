@@ -160,8 +160,8 @@ def lower_controls(operation, body, keys, *, max_bits, max_operations, max_depth
         raise conversion_error(
             "EXPANSION_LIMIT", "Classical decision expansion exceeds max_operations.", location
         )
-    empty = Circuit(body.num_qubits)
-    width = max(bits, default=-1) + 1
+    width = max(body.num_clbits, max(bits, default=-1) + 1)
+    empty = Circuit(body.num_qubits, num_clbits=width)
 
     def build(values, depth=0):
         if all(values):

@@ -20,7 +20,7 @@ from ._qasm import _QASM_KEYWORDS
 from .frontends import BUILTIN_FORMATS, get_adapter, import_native, list_formats
 
 FORMATS = BUILTIN_FORMATS
-_ALIASES = {"qasm2": "openqasm2", "qasm3": "openqasm3"}
+_ALIASES = {"qasm2": "openqasm2", "qasm3": "openqasm3", "openqml": "ir"}
 _QASM_RESERVED = set(_QASM_KEYWORDS) | {"q", "c"}
 # stdgates.inc shares the global namespace with input declarations. Include the
 # QASM 3.0 names and documented QASM-2 compatibility aliases used by SDK parsers.
@@ -639,14 +639,20 @@ def plan_conversion(
     }:
         raise ValidationError("Unknown optimization option.")
 
+    if source_options is not None:
+        _require_mapping(source_options, "source_options")
     if isinstance(value, QuantumProgram):
         if source is not None and _format(source) != value.framework:
             raise conversion_error("SOURCE_FORMAT", "Source differs from the captured framework.")
         program = value if bindings is None else value.bind(bindings)
         value, source, bindings = program.native, program.framework, None
         source_options = dict(program.import_options) | dict(source_options or {})
+    if isinstance(value, ConversionResult):
+        if source is not None and _format(source) != _format(value.target_format):
+            raise conversion_error("SOURCE_FORMAT", "ConversionResult target metadata differs.")
+        value, source = value.value, value.target_format
     if isinstance(value, PortableProgram):
-        if source not in {None, "ir", value.target_format}:
+        if source is not None and _format(source) not in {"ir", value.target_format}:
             raise conversion_error("SOURCE_FORMAT", "Portable program target metadata differs.")
         value, source = value.circuit, "ir"
     python_source = source == "python" and "python" not in list_formats()
@@ -704,8 +710,13 @@ def plan_conversion(
     # Bound expansion inside built-in frontends, before their returned IR exists.
     # Custom adapters retain their declared option contracts and the final check.
     if source in BUILTIN_FORMATS and source != "ir":
-        for name, bound in (("max_operations", max_operations), ("max_depth", max_depth)):
-            source_options[name] = min(integer(source_options.get(name, bound), name), bound)
+        for name, bound, minimum in (
+            ("max_operations", max_operations, 1),
+            ("max_depth", max_depth, 0),
+        ):
+            source_options[name] = min(
+                integer(source_options.get(name, bound), name, minimum), bound
+            )
     frontend_notes = ()
     program = None
     if source == "ir":
@@ -731,7 +742,7 @@ def plan_conversion(
         from .adapters.openqasm import from_openqasm
 
         parser = source_options.pop("parser", "auto")
-        if parser not in {"auto", "builtin", "qiskit"}:
+        if not isinstance(parser, str) or parser not in {"auto", "builtin", "qiskit"}:
             raise conversion_error("QASM_FRONTEND", "parser must be auto, builtin or qiskit.")
         allowed = {
             "max_source_bytes",
@@ -1040,3 +1051,134 @@ def convert(
         max_output_bytes=max_output_bytes,
         portable=portable,
     ).export()
+
+
+@dataclass(frozen=True)
+class InteropCapability:
+    """Explicit expressiveness and losslessness contract for a target quantum framework."""
+
+    target: str
+    static_unitary: str
+    parametric_expressions: str
+    mid_circuit_measurement: str
+    single_bit_if: str
+    nested_if_else: str
+    while_loop_break_continue: str
+    classical_bit_assignment: str
+    arbitrary_classical_arithmetic: str
+    is_lossless_universal_compiler: bool = False
+    limitations: tuple[str, ...] = ()
+
+
+_INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
+    "openqasm3": InteropCapability(
+        target="openqasm3",
+        static_unitary="lossless",
+        parametric_expressions="lossless",
+        mid_circuit_measurement="lossless",
+        single_bit_if="lossless",
+        nested_if_else="lossless",
+        while_loop_break_continue="lossless",
+        classical_bit_assignment="supported_boolean_subset",
+        arbitrary_classical_arithmetic="unsupported",
+        is_lossless_universal_compiler=False,
+        limitations=(
+            "Arbitrary host-language classical arithmetic, external function calls, and pulse-level timing are outside lossless IR scope.",
+            "Classical bit assignments are restricted to constant/boolean bit operations (0/1, ~, ^, &, |).",
+        ),
+    ),
+    "openqasm2": InteropCapability(
+        target="openqasm2",
+        static_unitary="lossless",
+        parametric_expressions="unsupported",
+        mid_circuit_measurement="lossless",
+        single_bit_if="limited_register_eq",
+        nested_if_else="unsupported",
+        while_loop_break_continue="unsupported",
+        classical_bit_assignment="unsupported",
+        arbitrary_classical_arithmetic="unsupported",
+        is_lossless_universal_compiler=False,
+        limitations=(
+            "OpenQASM 2 requires bound numeric parameters and does not support else branches, while loops, break/continue, or classical bit assignment.",
+        ),
+    ),
+    "qiskit": InteropCapability(
+        target="qiskit",
+        static_unitary="lossless",
+        parametric_expressions="supported_linear_and_standard",
+        mid_circuit_measurement="lossless",
+        single_bit_if="lossless",
+        nested_if_else="lossless",
+        while_loop_break_continue="supported_structured_subset",
+        classical_bit_assignment="limited_constant_set",
+        arbitrary_classical_arithmetic="unsupported",
+        is_lossless_universal_compiler=False,
+        limitations=(
+            "General Python host control flow and arbitrary classical register expressions cannot be round-tripped losslessly.",
+            "Static deferred-measurement lowering cannot preserve arbitrary classical bit mutations.",
+        ),
+    ),
+    "cirq": InteropCapability(
+        target="cirq",
+        static_unitary="lossless",
+        parametric_expressions="supported_sympy_subset",
+        mid_circuit_measurement="lossless",
+        single_bit_if="lossless",
+        nested_if_else="unsupported",
+        while_loop_break_continue="unsupported",
+        classical_bit_assignment="unsupported",
+        arbitrary_classical_arithmetic="unsupported",
+        is_lossless_universal_compiler=False,
+        limitations=(
+            "Cirq classical controls support single-key/condition gating but not native runtime while loops, break/continue, or arbitrary classical bit mutation.",
+        ),
+    ),
+    "pennylane": InteropCapability(
+        target="pennylane",
+        static_unitary="lossless",
+        parametric_expressions="lossless",
+        mid_circuit_measurement="supported_mcm_subset",
+        single_bit_if="supported_qml_cond",
+        nested_if_else="limited_static_unroll",
+        while_loop_break_continue="unsupported",
+        classical_bit_assignment="unsupported",
+        arbitrary_classical_arithmetic="unsupported",
+        is_lossless_universal_compiler=False,
+        limitations=(
+            "PennyLane tapes do not natively support OpenQASM 3 runtime while loops with break/continue or in-place classical register mutation.",
+            "Unbounded dynamic programs raise ConversionError instead of being silently approximated.",
+        ),
+    ),
+    "json": InteropCapability(
+        target="json",
+        static_unitary="lossless",
+        parametric_expressions="lossless",
+        mid_circuit_measurement="lossless",
+        single_bit_if="lossless",
+        nested_if_else="lossless",
+        while_loop_break_continue="lossless",
+        classical_bit_assignment="supported_boolean_subset",
+        arbitrary_classical_arithmetic="unsupported",
+        is_lossless_universal_compiler=False,
+        limitations=(
+            "JSON IR preserves OpenQML's structured IR v6 constructs losslessly, but is not a universal compiler for arbitrary host-language programs.",
+        ),
+    ),
+}
+
+
+def interop_capabilities(target: str | None = None) -> InteropCapability | dict[str, InteropCapability]:
+    """Return explicit per-framework interoperability capabilities and expressiveness limits.
+
+    OpenQML's cross-framework interop is a verified circuit and structured-control
+    converter, not a lossless universal compiler for arbitrary dynamic quantum programs.
+    """
+    if target is None:
+        return dict(_INTEROP_CAPABILITIES)
+    norm = _format(target)
+    if norm not in _INTEROP_CAPABILITIES:
+        raise conversion_error(
+            "UNKNOWN_CAPABILITY_TARGET",
+            f"No built-in capability specification registered for target {norm!r}.",
+        )
+    return _INTEROP_CAPABILITIES[norm]

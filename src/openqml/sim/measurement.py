@@ -1,6 +1,7 @@
 """Shared Pauli measurement plans, total shot budgets and covariance-aware estimates."""
 
 import math
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -15,8 +16,8 @@ from ..runtime.backends import BackendCapabilities, ExecutionOptions, get_backen
 
 def _allocate_shots(shots, importance):
     """Largest remainder allocation with exact conservation of integer shots."""
-    if not np.isfinite(importance).all() or not np.any(importance > 0):
-        raise ValidationError("Measurement importance must be finite and positive in total.")
+    if not np.isfinite(importance).all() or np.any(importance < 0) or not np.any(importance > 0):
+        raise ValidationError("Measurement importance must be finite, nonnegative, and positive in total.")
     ratios = [float(value).as_integer_ratio() for value in importance]
     denominator = max(d for _, d in ratios)
     weights = [n * (denominator // d) for n, d in ratios]
@@ -228,7 +229,12 @@ def estimate(
     plan = measurement_plan(observables)
     allocation = plan.allocate(shots)
     if shots_per_group is not None:
-        allocation = tuple(integer(n, "group shots", 2) for n in shots_per_group)
+        if isinstance(shots_per_group, (str, bytes, bytearray, Mapping, Set)):
+            raise ValidationError("shots_per_group must be an ordered iterable of integers.")
+        allocation = tuple(
+            integer(n, "group shots", 2)
+            for n in _as_tuple(shots_per_group, "shots_per_group")
+        )
         if len(allocation) != len(plan.groups) or (allocation and sum(allocation) != shots):
             raise ValidationError("Group allocations must match the plan and total shot budget.")
     circuits = _bound(circuits, bindings)
@@ -424,6 +430,8 @@ class ShotBackend:
 
     def __post_init__(self):
         integer(self.shots, "shots", 1)
+        if self.shots > np.iinfo(np.int64).max:
+            raise ValidationError("shots must fit in a signed 64-bit integer.")
         ExecutionOptions(seed=self.seed)
         sampler = get_backend(self.backend)
         caps = sampler.capabilities

@@ -150,10 +150,14 @@ def from_pennylane(
                 "Pass shots as an execution option.",
             ).diagnostics
         )
+    from ...ir._control import coalesce_complementary_if_else
+    from ...ir.core import ClassicalCondition
+
     wire_order = _wire_order(tape, wire_order)
     mapping = {q: i for i, q in enumerate(wire_order)}
     reverse = {v: k for k, v in _NAMES.items()}
     phase = 0.0
+    meas_map = {}
     for index, op in enumerate(tape.operations):
         location = f"operations[{index}]"
         name = reverse.get(op.name)
@@ -177,6 +181,9 @@ def from_pennylane(
                         "EXPANSION_LIMIT", "Identity exceeds max_operations.", location
                     )
                 operations.extend(Operation("id", (mapping[q],)) for q in op.wires)
+            elif type(op) is qml.Barrier:
+                wires = tuple(mapping[q] for q in (op.wires or wire_order))
+                operations.append(Operation("barrier", wires))
             elif name:
                 operations.append(
                     Operation(
@@ -195,9 +202,6 @@ def from_pennylane(
                         (pi / 2,) + tuple(numeric(p, location) for p in op.data),
                     )
                 )
-            elif type(op) is qml.Barrier:
-                wires = tuple(mapping[q] for q in (op.wires or wire_order))
-                operations.append(Operation("barrier", wires))
             elif type(op) is qml.Rot:
                 wire = tuple(mapping[q] for q in op.wires)
                 values = tuple(numeric(p, location) for p in op.data)
@@ -212,6 +216,54 @@ def from_pennylane(
                         "kraus", tuple(mapping[q] for q in op.wires), kraus=op.kraus_matrices()
                     )
                 )
+            elif hasattr(qml.ops, "MidMeasureMP") and isinstance(op, qml.ops.MidMeasureMP) or type(op).__name__ in {"MidMeasure", "MidMeasureMP"}:
+                if getattr(op, "postselect", None) is not None:
+                    raise conversion_error(
+                        "UNSUPPORTED_OPERATION",
+                        "Postselected mid-circuit measurements are not supported in IR.",
+                        location,
+                    )
+                cl_idx = len(meas_map)
+                meas_map[op] = cl_idx
+                q_idx = mapping[op.wires[0]]
+                operations.append(Operation("measure", (q_idx,), clbits=(cl_idx,)))
+                if getattr(op, "reset", False):
+                    operations.append(Operation("reset", (q_idx,)))
+            elif type(op).__name__ == "Conditional" and hasattr(op, "meas_val") and (hasattr(op, "then_op") or hasattr(op, "base")):
+                mv = op.meas_val
+                meas_list = getattr(mv, "measurements", ())
+                branches = getattr(mv, "branches", {})
+                if not meas_list or any(m not in meas_map for m in meas_list):
+                    raise conversion_error(
+                        "UNSUPPORTED_OPERATION",
+                        "Conditional references an unmapped mid-circuit measurement.",
+                        location,
+                    )
+                true_keys = [k for k, v in branches.items() if bool(v)]
+                false_keys = [k for k, v in branches.items() if not bool(v)]
+                if len(true_keys) != 1 and len(false_keys) != 1:
+                    raise conversion_error(
+                        "UNSUPPORTED_OPERATION",
+                        "Conditional must match a single classical bitstring or its complement.",
+                        location,
+                    )
+                is_negated = len(true_keys) != 1
+                key = false_keys[0] if is_negated else true_keys[0]
+                bits = tuple(meas_map[m] for m in meas_list)
+                val = sum((int(b) & 1) << idx for idx, b in enumerate(reversed(key)))
+                cond = ClassicalCondition(bits=bits, value=val)
+                body_circ = from_pennylane(
+                    qml.tape.QuantumScript([getattr(op, "then_op", getattr(op, "base", None))], []),
+                    wire_order=wire_order,
+                    expand=expand,
+                    max_depth=max_depth,
+                    max_operations=max_operations - len(operations),
+                    max_matrix_qubits=max_matrix_qubits,
+                )
+                empty_circ = Circuit(len(wire_order), ())
+                blocks = (empty_circ, body_circ) if is_negated else (body_circ, empty_circ)
+                operations.append(Operation("if_else", (), condition=cond, blocks=blocks))
+                phase += body_circ.global_phase.constant
             elif type(op) is qml.QubitUnitary:
                 check_matrix_width(len(op.wires), max_matrix_qubits, location)
                 operations.append(
@@ -251,7 +303,25 @@ def from_pennylane(
             diagnostics.extend(exc.diagnostics)
     if diagnostics:
         raise ConversionError(diagnostics)
-    return Circuit(len(wire_order), tuple(operations), global_phase=phase)
+    n_clbits = len(meas_map)
+    coalesced = coalesce_complementary_if_else(operations, len(wire_order), n_clbits)
+    if n_clbits:
+        coalesced = tuple(
+            Operation(
+                op.name,
+                op.qubits,
+                op.params,
+                op.clbits,
+                op.matrix,
+                op.kraus,
+                op.condition,
+                tuple(Circuit(len(wire_order), b.operations, num_clbits=n_clbits) for b in op.blocks),
+            )
+            if op.name == "if_else"
+            else op
+            for op in coalesced
+        )
+    return Circuit(len(wire_order), coalesced, num_clbits=n_clbits, global_phase=phase)
 
 
 def to_pennylane(circuit: Circuit, bindings=None, *, max_operations=100_000, max_depth=64):

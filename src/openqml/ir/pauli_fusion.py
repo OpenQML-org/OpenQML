@@ -89,8 +89,9 @@ def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000)
             changed = True
             continue
 
-        x, z = _generator(op)
-        support = x | z
+        orig_x, orig_z = _generator(op)
+        orig_support = orig_x | orig_z
+        x, z, support = orig_x, orig_z, orig_support
         sign = 1
         matched = False
 
@@ -137,7 +138,7 @@ def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000)
         if not matched:
             output.append(op)
             kinds.append(1)
-            meta.append((x, z, support))
+            meta.append((orig_x, orig_z, orig_support))
             active_gadgets += 1
 
     before_stats = circuit_stats(circuit)

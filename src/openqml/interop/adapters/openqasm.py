@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import threading
 import math
 import re
 from collections import Counter, deque
@@ -76,11 +77,15 @@ def _phase_sum(values):
     return values[0] if values else Expression()
 
 
+_AST_PARSE_LOCK = threading.Lock()
+
+
 def _angle(text, symbols, location):
     if len(text) > 16_384:
         raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.", location)
     try:
-        tree = ast.parse(text.strip(), mode="eval")
+        with _AST_PARSE_LOCK:
+            tree = ast.parse(text.strip(), mode="eval")
         pending, nodes = [(tree, 0)], 0
         while pending:
             part, depth = pending.pop()
@@ -95,8 +100,8 @@ def _angle(text, symbols, location):
             if isinstance(node, ast.Constant) and type(node.value) in {int, float}:
                 return expression(node.value)
             if isinstance(node, ast.Name):
-                if node.id in {"pi", "tau"}:
-                    return expression({"pi": math.pi, "tau": math.tau}[node.id])
+                if node.id in {"pi", "tau", "euler"}:
+                    return expression({"pi": math.pi, "tau": math.tau, "euler": math.e}[node.id])
                 if node.id in symbols:
                     return expression(Parameter(node.id))
             if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
@@ -132,7 +137,14 @@ def _angle(text, symbols, location):
         raise conversion_error(
             "EXPRESSION_LIMIT", "Angle exceeds parser recursion limits.", location
         ) from exc
-    except (SyntaxError, ValueError, TypeError, OverflowError, ValidationError) as exc:
+    except (
+        SyntaxError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        ZeroDivisionError,
+        ValidationError,
+    ) as exc:
         raise conversion_error(
             "ANGLE_EXPRESSION",
             f"Unsupported angle expression: {text!r}.",
@@ -166,7 +178,9 @@ def from_openqasm(
     if not header:
         raise conversion_error("QASM_VERSION", "Expected an OpenQASM 2.0, 3.0 or 3.1 header.")
     version = int(header.group(1)[0])
-    if expected_version is not None and version != expected_version:
+    if expected_version is not None and (
+        type(expected_version) is not int or version != expected_version
+    ):
         raise conversion_error(
             "QASM_VERSION", "Source header differs from requested source format."
         )
@@ -752,7 +766,7 @@ def from_openqasm(
             continue
         measurement2 = re.fullmatch(r"measure\s+(.+?)\s*->\s*(.+)", statement)
         measurement3 = re.fullmatch(r"(.+?)\s*=\s*measure\s+(.+)", statement)
-        if (measurement2 and version == 2) or (measurement3 and version == 3):
+        if measurement2 or (measurement3 and version == 3):
             qref, cref = measurement2.groups() if measurement2 else reversed(measurement3.groups())
 
             def measure(groups, location=location):
@@ -1018,7 +1032,9 @@ def _format_angle(angle, cache=None):
         cache[id(value)] = (text, count, depth)
     result = cache[id(angle)][0]
     try:
-        pending, nodes = [(ast.parse(result, mode="eval"), 0)], 0
+        with _AST_PARSE_LOCK:
+            parsed = ast.parse(result, mode="eval")
+        pending, nodes = [(parsed, 0)], 0
         while pending:
             part, depth = pending.pop()
             nodes += 1

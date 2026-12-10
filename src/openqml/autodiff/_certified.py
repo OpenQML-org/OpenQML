@@ -65,7 +65,7 @@ def certified_vjp(
     values = np.zeros(len(names))
     errors = np.zeros_like(values)
     if not active:
-        return CertifiedGradient(names, tuple(values), tuple(errors), 0)
+        return CertifiedGradient(names, tuple(map(float, values)), tuple(map(float, errors)), 0)
     positions = [i for i, name in enumerate(names) if name in active]
     restricted = {name: local[name] for name in cone.circuit.parameters}
     shift = ShiftPlan(cone.circuit, cone.observables, parameters=active, backend="numpy")
@@ -85,7 +85,12 @@ def certified_vjp(
     jobs = shift._tasks(columns, 1, occurrences, "jacobian", None)
     evaluations = 0
     for _, coefficients, weight, circuit in jobs:
-        limit = min(tolerance / float(masses[i]) for i, _ in coefficients)
+        positive_masses = [float(masses[i]) for i, _ in coefficients if float(masses[i]) > 0.0]
+        limit = (
+            min(tolerance / m for m in positive_masses)
+            if positive_masses
+            else float(np.finfo(float).max)
+        )
         r = engine.readout(
             circuit,
             cone.observables,

@@ -80,6 +80,8 @@ def launch_diagonal(
     data, angles, terms, *, result=None, state_grad=True, angle_grad=False, inverse=False
 ):
     """Apply one phase run or accumulate its adjoint and real-angle derivatives."""
+    if not data.is_complex() or data.ndim < 1:
+        raise ValueError("launch_diagonal requires an at-least-1D complex tensor.")
     shape, size = tuple(data.shape[:-1]), data.shape[-1]
     block = 256
     parts = triton.cdiv(size, block)

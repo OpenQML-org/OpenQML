@@ -1,0 +1,437 @@
+"""Unified Cross-Framework Differentiable QNode (Qiskit/PennyLane/Cirq/OpenQASM3/IR -> NumPy/PyTorch/JAX)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Any, Callable, Literal, Sequence
+
+import numpy as np
+
+from ..errors import ValidationError
+from ..ir.core import Circuit
+from ..ir.observables import Hamiltonian, PauliString
+from ..sim.dense import expectations
+from ..sim.error_mitigation import MitigationExecutor, mitigate_cdr, mitigate_zne
+from ..sim.pauli_prop import PauliPropagationPlan
+from .adjoint import adjoint_vjp
+
+
+from .._math import as_ir_circuit as _ingest_circuit
+
+
+
+@lru_cache(maxsize=1)
+def _get_torch_qnode_function():
+    import torch
+
+    class _CrossFrameworkQNodeFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, th_t: torch.Tensor, qnode: "CrossFrameworkQNode") -> torch.Tensor:
+            th_np = th_t.detach().to(device="cpu", dtype=torch.float64).numpy()
+            out_np = qnode._eval_numpy(th_np)
+            ctx.qnode = qnode
+            ctx.th_np = th_np
+            ctx.th_shape = th_t.shape
+            ctx.th_dtype = th_t.dtype
+            ctx.th_device = th_t.device
+            return torch.as_tensor(out_np, dtype=th_t.dtype, device=th_t.device)
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            cot_np = grad_out.detach().to(device="cpu", dtype=torch.float64).numpy()
+            g_np = ctx.qnode.vjp(ctx.th_np, cot_np).reshape(ctx.th_shape)
+            return torch.as_tensor(g_np, dtype=ctx.th_dtype, device=ctx.th_device), None
+
+    return _CrossFrameworkQNodeFn
+
+
+class CrossFrameworkQNode:
+    """Wrap any parameterized circuit (IR, Qiskit, PennyLane, Cirq, OpenQASM 3) as a differentiable layer.
+
+    Exposes unified forward & VJP differentiation across:
+    - NumPy: ``qnode(theta)``, ``qnode.vjp(theta, cotangent)``, ``qnode.jacobian(theta)``
+    - PyTorch: ``qnode.torch_apply(theta)`` and ``qnode.as_torch_module()``
+    - JAX: ``qnode.as_jax_fn()`` (compatible with ``jax.grad`` and ``jax.value_and_grad``)
+
+    Supports exact adjoint differentiation (statevector), parameter-shift differentiation
+    (including Pauli-propagation or ZNE/CDR-mitigated executors), and float64 internal
+    precision with automatic dtype/device round-tripping.
+    """
+
+    def __init__(
+        self,
+        circuit: Any,
+        observables: PauliString | Hamiltonian | str | Sequence[PauliString | Hamiltonian | str],
+        *,
+        param_names: Sequence[str] | None = None,
+        backend: Literal["statevector", "pauli_prop"] = "statevector",
+        diff_method: Literal["auto", "adjoint", "parameter_shift"] = "auto",
+        mitigation: Literal["none", "zne", "cdr"] = "none",
+        executor: MitigationExecutor | None = None,
+        mitigation_kwargs: dict[str, Any] | None = None,
+        backend_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self.circuit = _ingest_circuit(circuit)
+        if isinstance(observables, (PauliString, Hamiltonian, str)):
+            raw_obs = (observables,)
+        else:
+            raw_obs = tuple(observables)
+        if not raw_obs:
+            raise ValidationError("observables must be non-empty.")
+        self.observables = tuple(PauliString(o) if isinstance(o, str) else o for o in raw_obs)
+
+        circ_params = tuple(self.circuit.parameters)
+        self.param_names = tuple(str(p) for p in (circ_params if param_names is None else param_names))
+        if backend not in {"statevector", "pauli_prop"}:
+            raise ValidationError(f"Unsupported backend {backend!r}. Expected 'statevector' or 'pauli_prop'.")
+        if mitigation not in {"none", "zne", "cdr"}:
+            raise ValidationError(f"Unsupported mitigation {mitigation!r}. Expected 'none', 'zne', or 'cdr'.")
+        if diff_method not in {"auto", "adjoint", "parameter_shift"}:
+            raise ValidationError(f"Unsupported diff_method {diff_method!r}.")
+        self.backend = backend
+        self.mitigation = mitigation
+        self.executor = executor
+        self.mitigation_kwargs = {} if mitigation_kwargs is None else dict(mitigation_kwargs)
+        self.backend_kwargs = {} if backend_kwargs is None else dict(backend_kwargs)
+
+        if mitigation != "none" and executor is None:
+            raise ValidationError("executor is required when mitigation is enabled.")
+        if diff_method == "auto":
+            self.diff_method: Literal["adjoint", "parameter_shift"] = (
+                "adjoint" if (backend == "statevector" and mitigation == "none") else "parameter_shift"
+            )
+        else:
+            if diff_method == "adjoint" and (backend != "statevector" or mitigation != "none"):
+                raise ValidationError("diff_method='adjoint' requires backend='statevector' and mitigation='none'.")
+            self.diff_method = diff_method
+
+    @property
+    def n_params(self) -> int:
+        return len(self.param_names)
+
+    @property
+    def n_outputs(self) -> int:
+        return len(self.observables)
+
+    def _binding(self, theta: np.ndarray) -> dict[str, float]:
+        arr = np.asarray(theta, dtype=np.float64).reshape(-1)
+        if arr.shape[0] != self.n_params:
+            raise ValidationError(f"Expected {self.n_params} parameters, got {arr.shape[0]}.")
+        return {name: float(val) for name, val in zip(self.param_names, arr)}
+
+    def _eval_single(self, theta_1d: np.ndarray) -> np.ndarray:
+        mapping = self._binding(theta_1d)
+        bound = self.circuit.bind(mapping) if self.n_params > 0 else self.circuit
+
+        if self.mitigation != "none":
+            assert self.executor is not None
+            vals = np.empty(self.n_outputs, dtype=np.float64)
+            for idx, obs in enumerate(self.observables):
+                if self.mitigation == "zne":
+                    vals[idx] = mitigate_zne(bound, obs, self.executor, **self.mitigation_kwargs).value
+                else:
+                    vals[idx] = mitigate_cdr(bound, obs, self.executor, **self.mitigation_kwargs).value
+            return vals
+
+        if self.backend == "pauli_prop":
+            vals = np.empty(self.n_outputs, dtype=np.float64)
+            for idx, obs in enumerate(self.observables):
+                plan = PauliPropagationPlan(bound, obs, **self.backend_kwargs)
+                vals[idx] = plan.run().expectation
+            return vals
+
+        return np.asarray(expectations(bound, self.observables), dtype=np.float64)
+
+    def _eval_numpy(self, theta: Any) -> np.ndarray:
+        arr = np.asarray(theta, dtype=np.float64)
+        if arr.ndim <= 1:
+            return self._eval_single(arr)
+        if arr.shape[-1] != self.n_params:
+            raise ValidationError(
+                f"Expected trailing dimension {self.n_params} parameters, got shape {arr.shape}."
+            )
+        batch_shape = arr.shape[:-1]
+        flat = arr.reshape(-1, self.n_params)
+        out = np.empty((flat.shape[0], self.n_outputs), dtype=np.float64)
+        for i in range(flat.shape[0]):
+            out[i] = self._eval_single(flat[i])
+        return out.reshape(batch_shape + (self.n_outputs,))
+
+    def __call__(self, theta: Any) -> Any:
+        """Evaluate expectation vector f(theta), auto-dispatching PyTorch tensors and JAX arrays natively."""
+        mod = type(theta).__module__
+        if mod == "torch" or mod.startswith("torch."):
+            return self.torch_apply(theta)
+        if mod == "jax" or mod.startswith("jax.") or mod.startswith("jaxlib"):
+            cached = getattr(self, "_cached_jax_fn", None)
+            if cached is None:
+                cached = self.as_jax_fn()
+                self._cached_jax_fn = cached
+            return cached(theta)
+        return self._eval_numpy(theta)
+
+    def vjp(self, theta: Sequence[float] | np.ndarray, cotangent: Sequence[float] | np.ndarray) -> np.ndarray:
+        """Compute exact vector-Jacobian product d(cotangent . f(theta))/dtheta matching theta.shape."""
+        th_raw = np.asarray(theta, dtype=np.float64)
+        cot_raw = np.asarray(cotangent, dtype=np.float64)
+        if th_raw.ndim >= 2:
+            if th_raw.shape[-1] != self.n_params:
+                raise ValidationError(
+                    f"Expected trailing dimension {self.n_params} parameters, got shape {th_raw.shape}."
+                )
+            batch_shape = th_raw.shape[:-1]
+            expected_cot_shape = batch_shape + (self.n_outputs,)
+            if cot_raw.shape != expected_cot_shape:
+                raise ValidationError(
+                    f"Expected cotangent shape {expected_cot_shape}, got {cot_raw.shape}."
+                )
+            if self.n_params == 0:
+                return np.zeros(th_raw.shape, dtype=np.float64)
+            flat_th = th_raw.reshape(-1, self.n_params)
+            flat_cot = cot_raw.reshape(-1, self.n_outputs)
+            grads = np.empty_like(flat_th)
+            for i in range(flat_th.shape[0]):
+                grads[i] = self.vjp(flat_th[i], flat_cot[i])
+            return grads.reshape(th_raw.shape)
+
+        th = th_raw.reshape(-1)
+        cot = cot_raw.reshape(-1)
+        if cot.shape[0] != self.n_outputs:
+            raise ValidationError(f"Expected cotangent length {self.n_outputs}, got {cot.shape[0]}.")
+        if self.n_params == 0:
+            return np.zeros(0, dtype=np.float64)
+
+        if self.diff_method == "adjoint":
+            mapping = self._binding(th)
+            return np.asarray(
+                adjoint_vjp(
+                    self.circuit,
+                    self.observables,
+                    mapping,
+                    cot[None, :],
+                    parameters=self.param_names,
+                ),
+                dtype=np.float64,
+            ).reshape(-1)
+
+        # Exact per-gate occurrence parameter-shift VJP (handles shared & scaled expressions!)
+        if self.backend == "statevector" and self.mitigation == "none":
+            from .gradients import parameter_shift_vjp
+
+            mapping = self._binding(th)
+            return np.asarray(
+                parameter_shift_vjp(
+                    self.circuit,
+                    self.observables,
+                    mapping,
+                    cot[None, :],
+                    parameters=self.param_names,
+                ),
+                dtype=np.float64,
+            ).reshape(-1)
+
+        from ..ir.core import Operation
+        from ..ir.parameters import Expression
+
+        from .gradients import _CONTROL_SHIFTS, _TWO_SHIFTS
+
+        mapping = self._binding(th)
+        name_to_idx = {name: i for i, name in enumerate(self.param_names)}
+        grad = np.zeros(self.n_params, dtype=np.float64)
+        ops = self.circuit.operations
+        base_bound = self.circuit.bind(mapping)
+
+        def _eval_bound(c_bound: Circuit) -> np.ndarray:
+            if self.mitigation != "none":
+                assert self.executor is not None
+                out = np.empty(self.n_outputs, dtype=np.float64)
+                for m_idx, obs in enumerate(self.observables):
+                    if self.mitigation == "zne":
+                        out[m_idx] = mitigate_zne(c_bound, obs, self.executor, **self.mitigation_kwargs).value
+                    else:
+                        out[m_idx] = mitigate_cdr(c_bound, obs, self.executor, **self.mitigation_kwargs).value
+                return out
+            out = np.empty(self.n_outputs, dtype=np.float64)
+            for m_idx, obs in enumerate(self.observables):
+                out[m_idx] = PauliPropagationPlan(c_bound, obs, **self.backend_kwargs).run().expectation
+            return out
+
+        for op_idx, op in enumerate(ops):
+            if not op.params:
+                continue
+            recipe = _CONTROL_SHIFTS if op.name in {"crx", "cry", "crz"} else _TWO_SHIFTS
+            base_vals = tuple(
+                float(pr.evaluate(mapping)) if isinstance(pr, Expression) else float(pr)
+                for pr in op.params
+            )
+            for p_pos, param in enumerate(op.params):
+                if not isinstance(param, Expression) or not param.parameters:
+                    continue
+                val0 = base_vals[p_pos]
+                d_gate = 0.0
+                for delta, weight in recipe:
+                    shifted = tuple(val0 + delta if k == p_pos else base_vals[k] for k in range(len(base_vals)))
+                    c_s = base_bound.replace_operation(
+                        (op_idx,),
+                        Operation(op.name, op.qubits, shifted, op.clbits, op.matrix, op.kraus, op.condition, op.blocks),
+                    )
+                    d_gate += float(weight) * float(np.dot(cot, _eval_bound(c_s)))
+                # Chain rule: exact symbolic derivative of Expression when available
+                for pname in param.parameters:
+                    if pname not in name_to_idx:
+                        continue
+                    j = name_to_idx[pname]
+                    if hasattr(param, "derivative"):
+                        d_expr = float(param.derivative(pname).evaluate(mapping))
+                    else:
+                        eps = 1e-7
+                        mp = dict(mapping)
+                        mm = dict(mapping)
+                        mp[pname] = mapping[pname] + eps
+                        mm[pname] = mapping[pname] - eps
+                        d_expr = (float(param.evaluate(mp)) - float(param.evaluate(mm))) / (2.0 * eps)
+                    grad[j] += d_gate * d_expr
+        return grad
+
+    def jacobian(self, theta: Sequence[float] | np.ndarray) -> np.ndarray:
+        """Compute full (n_outputs, n_params) Jacobian matrix."""
+        J = np.empty((self.n_outputs, self.n_params), dtype=np.float64)
+        for m in range(self.n_outputs):
+            e_m = np.zeros(self.n_outputs, dtype=np.float64)
+            e_m[m] = 1.0
+            J[m, :] = self.vjp(theta, e_m)
+        return J
+
+    def torch_apply(self, theta):
+        """Differentiable PyTorch application preserving dtype, device, and fullgraph compilation."""
+        import torch
+
+        qnode = self
+
+        if self.n_params == 0:
+            const = torch.as_tensor(self(np.zeros(0)), dtype=theta.dtype, device=theta.device)
+            return const + 0.0 * theta.sum()
+
+        if self.backend == "statevector" and self.mitigation == "none" and self.backend_kwargs.get("shots") is None and not self.circuit.has_effects:
+            from ..sim.dense import expectations as _torch_expectations
+
+            out_dtype = theta.dtype
+            compute_dtype = torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+            th_c = theta.to(dtype=compute_dtype)
+            batch_shape = th_c.shape[:-1]
+            bindings = {name: th_c[..., i] for i, name in enumerate(self.param_names)}
+            dev_type = th_c.device.type if th_c.device.type in {"cpu", "cuda", "mps", "xpu"} else "cpu"
+            with torch.amp.autocast(device_type=dev_type, enabled=False):
+                res = _torch_expectations(
+                    self.circuit,
+                    self.observables,
+                    bindings,
+                    backend="torch",
+                    like=th_c,
+                    batch_shape=batch_shape,
+                )
+            return res.to(dtype=out_dtype)
+
+        return _get_torch_qnode_function().apply(theta, qnode)
+
+    def as_torch_module(self, init_params: Sequence[float] | None = None):
+        """Return a trainable torch.nn.Module wrapping this CrossFrameworkQNode."""
+        import torch
+        import torch.nn as nn
+
+        qnode = self
+
+        class _CrossFrameworkTorchModule(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                init = (
+                    np.zeros(qnode.n_params, dtype=np.float64)
+                    if init_params is None
+                    else np.asarray(init_params, dtype=np.float64)
+                )
+                self.theta = nn.Parameter(torch.tensor(init, dtype=torch.float64))
+
+            def forward(self, x: torch.Tensor | None = None) -> torch.Tensor:
+                params = self.theta if x is None else (self.theta + x)
+                return qnode.torch_apply(params)
+
+        return _CrossFrameworkTorchModule()
+
+    def as_jax_fn(self) -> Callable:
+        """Return a native JAX/XLA differentiable function compatible with jax.jit, grad, vmap, and hessian."""
+        import inspect
+        import jax
+        import jax.numpy as jnp
+
+        qnode = self
+
+        if (
+            self.backend == "statevector"
+            and self.mitigation == "none"
+            and self.backend_kwargs.get("shots") is None
+            and not self.circuit.has_effects
+        ):
+            def _native_jax_fn(theta):
+                th = jnp.asarray(theta)
+                if self.n_params == 0:
+                    const = jnp.asarray(qnode(np.zeros(0)), dtype=th.dtype)
+                    out_shape = th.shape[:-1] + (qnode.n_outputs,)
+                    return jnp.broadcast_to(const, out_shape) + 0.0 * jnp.sum(th)
+                out_dtype = th.dtype
+                compute_dtype = jnp.float32 if out_dtype in (jnp.float16, jnp.bfloat16) else out_dtype
+                th_c = th.astype(compute_dtype)
+                batch_shape = th_c.shape[:-1]
+                bindings = {name: th_c[..., i] for i, name in enumerate(self.param_names)}
+                res = expectations(
+                    self.circuit,
+                    self.observables,
+                    bindings,
+                    backend="jax",
+                    like=th_c,
+                    batch_shape=batch_shape,
+                )
+                return res.astype(out_dtype)
+
+            return _native_jax_fn
+
+        cb_kwargs = (
+            {"vmap_method": "sequential"}
+            if "vmap_method" in inspect.signature(jax.pure_callback).parameters
+            else {}
+        )
+
+        @jax.custom_vjp
+        def _fn(theta):
+            out_shape = jax.ShapeDtypeStruct(theta.shape[:-1] + (qnode.n_outputs,), theta.dtype)
+            return jax.pure_callback(
+                lambda t: qnode._eval_numpy(np.asarray(t, dtype=np.float64)).astype(theta.dtype),
+                out_shape,
+                theta,
+                **cb_kwargs,
+            )
+
+        def _fwd(theta):
+            return _fn(theta), theta
+
+        def _bwd(theta, cot):
+            grad_shape = jax.ShapeDtypeStruct(theta.shape, theta.dtype)
+            g = jax.pure_callback(
+                lambda t, c: qnode.vjp(
+                    np.asarray(t, dtype=np.float64), np.asarray(c, dtype=np.float64)
+                ).reshape(theta.shape).astype(theta.dtype),
+                grad_shape,
+                theta,
+                cot,
+                **cb_kwargs,
+            )
+            return (g,)
+
+        _fn.defvjp(_fwd, _bwd)
+
+        def _wrapped(theta):
+            return _fn(jnp.asarray(theta))
+
+        return _wrapped
+
+
+__all__ = ["CrossFrameworkQNode"]

@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
+import warnings
+
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel, memory_budget
@@ -245,6 +247,12 @@ class CardinalityProblem:
         return SelectionResult(x, self.cost(x))
 
     def qaoa(self, **options):
+        warnings.warn(
+            "CardinalityProblem.qaoa() / CardinalityQAOAPlan is deprecated: un-warm-started penalty QAOA "
+            "is dominated by classical relaxations. Use WarmStartCVaRQAOAPlan or RecursiveQAOAPlan instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return CardinalityQAOAPlan(self, **options)
 
 

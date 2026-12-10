@@ -77,14 +77,16 @@ class AdaptiveAmplitudeEstimationPlan:
             max_memory_mb=self.max_memory_mb,
             max_work=self.max_work,
         )
-        try:
-            costs = (
-                np.asarray([2 * m + 1 for m in base.powers], dtype=float)
-                if self.costs is None
-                else np.broadcast_to(np.asarray(self.costs, dtype=float), (len(base.powers),))
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValidationError("Depth costs must match the configured depths.") from exc
+        if self.costs is None:
+            costs = np.asarray([2 * m + 1 for m in base.powers], dtype=float)
+        else:
+            raw_costs = np.asarray(self.costs)
+            if raw_costs.dtype.kind not in "iuf" or raw_costs.ndim > 1:
+                raise ValidationError("Depth costs must be a real scalar or real depth vector.")
+            try:
+                costs = np.broadcast_to(raw_costs.astype(float), (len(base.powers),))
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("Depth costs must match the configured depths.") from exc
         overhead = real(self.batch_cost)
         if not np.all(np.isfinite(costs)) or np.any(costs <= 0) or overhead < 0:
             raise ValidationError("Depth costs must be positive and batch overhead nonnegative.")
@@ -153,7 +155,11 @@ class AdaptiveAmplitudeEstimationPlan:
 
     def fit_counts(self, records):
         """Read aggregated, possibly adaptively stopped marked-qubit records."""
-        if not isinstance(records, Mapping) or set(records) - set(self.powers):
+        if (
+            not isinstance(records, Mapping)
+            or any(isinstance(k, bool) for k in records)
+            or set(records) - set(self.powers)
+        ):
             raise ValidationError(
                 "Records must map registered Grover powers to marked-qubit counts."
             )

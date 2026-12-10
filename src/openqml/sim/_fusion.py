@@ -1,6 +1,8 @@
 """Bounded local-matrix and diagonal fusion plans for statevector evolution."""
 
 from dataclasses import dataclass
+from functools import lru_cache
+import threading
 from typing import NamedTuple
 
 import numpy as np
@@ -8,10 +10,38 @@ import numpy as np
 from ..compute.kernel import _torch_compiling, get_compute_kernel
 from ..errors import ResourceError
 
+_NUMPY_OPS_CACHE = None
+_NUMPY_OPS_LOCK = threading.Lock()
+
+
+def _numpy_ops():
+    global _NUMPY_OPS_CACHE
+    if _NUMPY_OPS_CACHE is None:
+        with _NUMPY_OPS_LOCK:
+            if _NUMPY_OPS_CACHE is None:
+                from .dense import _TensorOps
+
+                _NUMPY_OPS_CACHE = _TensorOps("numpy")
+    return _NUMPY_OPS_CACHE
+
+
+@lru_cache(maxsize=512)
+def _fixed_values_to_numpy(values: tuple) -> np.ndarray:
+    arr = np.ascontiguousarray(values, dtype=np.complex128)
+    arr.flags.writeable = False
+    return arr
+
 
 @dataclass(frozen=True)
 class FixedMatrix:
     values: tuple
+
+    def as_numpy(self) -> np.ndarray:
+        return _fixed_values_to_numpy(self.values)
+
+
+def _fixed_matrix_from_array(matrix: np.ndarray) -> FixedMatrix:
+    return FixedMatrix(tuple(tuple(complex(v) for v in row) for row in matrix))
 
 
 class GateGroup(NamedTuple):
@@ -31,14 +61,27 @@ def embed_numpy(matrix, qubits, target):
     if tuple(qubits) == tuple(target):
         return matrix
     if len(qubits) == 1:
-        identity = np.eye(2, dtype=matrix.dtype)
+        batch = matrix.shape[:-2]
+        out = np.zeros(batch + (4, 4), dtype=matrix.dtype)
         if qubits[0] == target[0]:
-            value = np.einsum("...ab,cd->...acbd", matrix, identity)
+            m00 = matrix[..., 0, 0]
+            m01 = matrix[..., 0, 1]
+            m10 = matrix[..., 1, 0]
+            m11 = matrix[..., 1, 1]
+            out[..., 0, 0] = m00
+            out[..., 1, 1] = m00
+            out[..., 0, 2] = m01
+            out[..., 1, 3] = m01
+            out[..., 2, 0] = m10
+            out[..., 3, 1] = m10
+            out[..., 2, 2] = m11
+            out[..., 3, 3] = m11
         else:
-            value = np.einsum("ab,...cd->...acbd", identity, matrix)
-        return value.reshape(matrix.shape[:-2] + (4, 4))
+            out[..., :2, :2] = matrix
+            out[..., 2:, 2:] = matrix
+        return out
     rank = matrix.ndim - 2
-    return (
+    return np.ascontiguousarray(
         matrix.reshape(matrix.shape[:-2] + (2, 2, 2, 2))
         .transpose(tuple(range(rank)) + (rank + 1, rank, rank + 3, rank + 2))
         .reshape(matrix.shape)
@@ -65,7 +108,7 @@ def embed_native(matrix, qubits, target, ops):
 
 
 def _group(operations, qubits, *, fold_constants=True):
-    from .dense import _gate_matrix, _TensorOps
+    from .dense import _gate_matrix
 
     operations = tuple(operations)
     qubits = tuple(qubits)
@@ -79,12 +122,12 @@ def _group(operations, qubits, *, fold_constants=True):
     if len(qubits) > 2:
         return GateGroup(operations[0].qubits, operations, operations, parameters)
     pieces, combined, kernel = [], None, get_compute_kernel()
-    ops = _TensorOps()
+    ops = _numpy_ops()
 
     def flush():
         nonlocal combined
         if combined is not None:
-            pieces.append(FixedMatrix(tuple(tuple(complex(v) for v in row) for row in combined)))
+            pieces.append(_fixed_matrix_from_array(combined))
             combined = None
 
     try:
@@ -108,31 +151,65 @@ def _group(operations, qubits, *, fold_constants=True):
 
 def _order_window(gates):
     """Choose ready gates sharing the current local operator, preserving wire order."""
-    if len(gates) < 3 or len({q for op in gates for q in op.qubits}) <= 2:
+    n_g = len(gates)
+    if n_g < 3:
         return gates
-    previous, successors, indegree, ready = {}, [[] for _ in gates], [], set()
-    supports = [frozenset(op.qubits) for op in gates]
-    for i, support in enumerate(supports):
-        parents = {previous[q] for q in support if q in previous}
-        indegree.append(len(parents))
-        if not parents:
-            ready.add(i)
-        for parent in parents:
-            successors[parent].append(i)
-        for q in support:
+    support_masks = []
+    all_mask = 0
+    for op in gates:
+        m = 0
+        for q in op.qubits:
+            m |= 1 << q
+        support_masks.append(m)
+        all_mask |= m
+    if all_mask.bit_count() <= 2:
+        return gates
+
+    previous = {}
+    successors = [[] for _ in range(n_g)]
+    indegree = [0] * n_g
+    ready = set()
+    for i, op in enumerate(gates):
+        parents = set()
+        for q in op.qubits:
+            prev = previous.get(q)
+            if prev is not None:
+                parents.add(prev)
             previous[q] = i
-    ordered, active = [], frozenset()
+        if parents:
+            indegree[i] = len(parents)
+            for parent in parents:
+                successors[parent].append(i)
+        else:
+            ready.add(i)
+
+    ordered = []
+    active = 0
     while ready:
         # Prefer no expansion, then one additional wire. Source order resolves ties.
-        index = min(ready, key=lambda i: (len(active | supports[i]), i)) if active else min(ready)
-        if len(active | supports[index]) > 2:
-            index, active = min(ready), frozenset()
-        active = active | supports[index]
+        if active:
+            best_idx = -1
+            best_count = 1 << 30
+            for i in ready:
+                cnt = (active | support_masks[i]).bit_count()
+                if cnt < best_count or (cnt == best_count and i < best_idx):
+                    best_count = cnt
+                    best_idx = i
+            if best_count > 2:
+                best_idx = min(ready)
+                active = support_masks[best_idx]
+            else:
+                active |= support_masks[best_idx]
+            index = best_idx
+        else:
+            index = min(ready)
+            active = support_masks[index]
         ordered.append(gates[index])
         ready.remove(index)
         for child in successors[index]:
-            indegree[child] -= 1
-            if not indegree[child]:
+            deg = indegree[child] - 1
+            indegree[child] = deg
+            if deg == 0:
                 ready.add(child)
     return ordered
 
@@ -282,4 +359,286 @@ def fusion_program(operations, num_qubits, *, phase_blocks=False, device_blocks=
             if phase_blocks or device_blocks
             else _program(operations)
         ),
+    )
+
+
+_EYE_CACHE = {k: np.eye(1 << k, dtype=np.complex128) for k in (1, 2, 3)}
+for _eye in _EYE_CACHE.values():
+    _eye.flags.writeable = False
+
+
+@lru_cache(maxsize=256)
+def _embed_nd_plan(qubits: tuple[int, ...], target: tuple[int, ...]):
+    m = len(target)
+    spectators = tuple(q for q in target if q not in qubits)
+    order = qubits + spectators
+    pos = {q: i for i, q in enumerate(order)}
+    perm_out = tuple(pos[q] for q in target)
+    perm_in = tuple(m + pos[q] for q in target)
+    return len(spectators), perm_out + perm_in
+
+
+def embed_numpy_nd(matrix, qubits, target):
+    """Embed a (..., 2**k, 2**k) matrix on `qubits` into `target` (len <= 4)."""
+    qubits_t = tuple(qubits)
+    target_t = tuple(target)
+    if qubits_t == target_t:
+        return matrix
+    m = len(target_t)
+    if m == 2:
+        return embed_numpy(matrix, qubits_t, target_t)
+    batch = matrix.shape[:-2]
+    rank = len(batch)
+    n_spec, base_perm = _embed_nd_plan(qubits_t, target_t)
+    if n_spec:
+        eye = _EYE_CACHE.get(n_spec)
+        if eye is None or eye.dtype != matrix.dtype:
+            eye = np.eye(1 << n_spec, dtype=matrix.dtype)
+        expanded = (
+            matrix[..., :, None, :, None] * eye[None, :, None, :]
+        ).reshape(batch + (2,) * (2 * m))
+    else:
+        expanded = matrix.reshape(batch + (2,) * (2 * m))
+    perm = tuple(range(rank)) + tuple(rank + p for p in base_perm) if rank else base_perm
+    return np.ascontiguousarray(expanded.transpose(perm).reshape(batch + (1 << m, 1 << m)))
+
+
+@dataclass(frozen=True)
+class FusedGateBlock:
+    """Greedy 2Q/3Q/4Q fused unitary block with pre-folded constant sub-blocks."""
+
+    qubits: tuple[int, ...]
+    operations: tuple
+    pieces: tuple
+    parameters: tuple[str, ...]
+    is_diagonal: bool = False
+
+
+def _fuse_block_group(operations, qubits, *, max_qubits=3, fold_constants=True):
+    from .dense import _gate_matrix
+
+    operations = tuple(operations)
+    raw_qubits = tuple(qubits)
+    if len(raw_qubits) > max_qubits:
+        params = (
+            tuple(sorted({name for op in operations for p in op.params for name in p.parameters}))
+            if fold_constants
+            else ()
+        )
+        return GateGroup(operations[0].qubits, operations, operations, params)
+    qubits = tuple(sorted(raw_qubits))
+    if not fold_constants:
+        return GateGroup(qubits, operations, operations, ())
+    parameters = tuple(
+        sorted({name for op in operations for p in op.params for name in p.parameters})
+    )
+    pieces, combined, kernel = [], None, get_compute_kernel()
+    ops = _numpy_ops()
+
+    def flush():
+        nonlocal combined
+        if combined is not None:
+            pieces.append(_fixed_matrix_from_array(combined))
+            combined = None
+
+    try:
+        for operation in operations:
+            if any(p.parameters for p in operation.params):
+                flush()
+                pieces.append(operation)
+                continue
+            matrix = _gate_matrix(
+                operation.name, [p.evaluate({}) for p in operation.params], ops, operation.matrix
+            )
+            matrix = embed_numpy_nd(matrix, operation.qubits, qubits)
+            combined = matrix if combined is None else kernel.matmul(matrix, combined)
+        flush()
+    except ResourceError:
+        pieces = list(operations)
+    return GateGroup(qubits, operations, tuple(pieces), parameters)
+
+
+def _mask_to_qubits(mask: int) -> list[int]:
+    wires = []
+    while mask:
+        low = mask & -mask
+        wires.append(low.bit_length() - 1)
+        mask ^= low
+    return wires
+
+
+def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fold_constants=True):
+    """Dependency-DAG greedy 2Q/3Q gate fusion preserving exact topological semantics."""
+    if not gates:
+        return []
+    n_g = len(gates)
+    previous = {}
+    successors = [[] for _ in range(n_g)]
+    indegree = [0] * n_g
+    ready = set()
+    support_masks = [0] * n_g
+    support_sizes = [0] * n_g
+    for i, op in enumerate(gates):
+        mask = 0
+        parents = set()
+        for q in op.qubits:
+            mask |= 1 << q
+            prev = previous.get(q)
+            if prev is not None:
+                parents.add(prev)
+            previous[q] = i
+        support_masks[i] = mask
+        support_sizes[i] = len(op.qubits)
+        if parents:
+            indegree[i] = len(parents)
+            for parent in parents:
+                successors[parent].append(i)
+        else:
+            ready.add(i)
+
+    def _pop_gate(idx):
+        ready.remove(idx)
+        for child in successors[idx]:
+            deg = indegree[child] - 1
+            indegree[child] = deg
+            if deg == 0:
+                ready.add(child)
+
+    blocks = []
+    while ready:
+        seed = min(ready)
+        wire_mask = support_masks[seed]
+        wire_count = support_sizes[seed]
+        block = [gates[seed]]
+        _pop_gate(seed)
+        while len(block) < max_block_ops and ready:
+            # Step A: zero-expansion absorption
+            zero_exp = [i for i in ready if (support_masks[i] & ~wire_mask) == 0]
+            if zero_exp:
+                if len(zero_exp) > 1:
+                    zero_exp.sort()
+                for idx in zero_exp:
+                    if len(block) >= max_block_ops:
+                        break
+                    block.append(gates[idx])
+                    _pop_gate(idx)
+                continue
+            # Step B: controlled wire expansion up to max_qubits
+            if wire_count >= max_qubits:
+                break
+            best = -1
+            best_score = None
+            best_nw = 0
+            best_ready_la = 0
+            for idx in ready:
+                nw = wire_mask | support_masks[idx]
+                nw_count = nw.bit_count()
+                if nw_count > max_qubits:
+                    continue
+                ready_la = 0
+                for j in ready:
+                    if j != idx and (support_masks[j] & ~nw) == 0:
+                        ready_la += 1
+                lookahead = ready_la
+                for ch in successors[idx]:
+                    if indegree[ch] == 1 and (support_masks[ch] & ~nw) == 0:
+                        lookahead += 1
+                score = (nw_count, -lookahead, idx)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best = idx
+                    best_nw = nw
+                    best_ready_la = ready_la
+            if best < 0:
+                break
+            if (
+                max_qubits <= 3
+                and best_score[0] == 3
+                and support_sizes[best] < 3
+                and num_qubits < 10
+                and len(block) < 2
+                and best_ready_la == 0
+            ):
+                break
+            wire_mask = best_nw
+            wire_count = best_score[0]
+            block.append(gates[best])
+            _pop_gate(best)
+        blocks.append(
+            _fuse_block_group(
+                block, _mask_to_qubits(wire_mask), max_qubits=max_qubits, fold_constants=fold_constants
+            )
+        )
+    return blocks
+
+
+def fuse_circuit_gates(
+    operations,
+    num_qubits,
+    *,
+    max_fused_qubits: int = 3,
+    max_qubits: int | None = None,
+    max_block_ops: int = 64,
+    fold_constants: bool = True,
+):
+    """Greedy 2Q/3Q/4Q circuit gate-fusion pass returning a tuple of FusedGateBlock."""
+    effective_max = max_fused_qubits if max_qubits is None else max_qubits
+    if isinstance(effective_max, bool) or effective_max not in (1, 2, 3, 4):
+        raise ValueError("max_fused_qubits must be 1, 2, 3, or 4.")
+    if isinstance(max_block_ops, bool) or not isinstance(max_block_ops, int) or max_block_ops < 1:
+        raise ValueError("max_block_ops must be an integer >= 1.")
+    ops_tuple = operations if isinstance(operations, tuple) else tuple(operations)
+    groups = []
+    window = []
+    for op in ops_tuple:
+        if op.name == "barrier" or len(op.qubits) > effective_max:
+            if window:
+                groups.extend(
+                    _greedy_fuse_window(
+                        window,
+                        num_qubits,
+                        max_qubits=effective_max,
+                        max_block_ops=max_block_ops,
+                        fold_constants=fold_constants,
+                    )
+                )
+                window.clear()
+            if op.name != "barrier":
+                groups.append(
+                    _fuse_block_group(
+                        (op,), op.qubits, max_qubits=effective_max, fold_constants=fold_constants
+                    )
+                )
+        else:
+            window.append(op)
+            if len(window) >= 128:
+                groups.extend(
+                    _greedy_fuse_window(
+                        window,
+                        num_qubits,
+                        max_qubits=effective_max,
+                        max_block_ops=max_block_ops,
+                        fold_constants=fold_constants,
+                    )
+                )
+                window.clear()
+    if window:
+        groups.extend(
+            _greedy_fuse_window(
+                window,
+                num_qubits,
+                max_qubits=effective_max,
+                max_block_ops=max_block_ops,
+                fold_constants=fold_constants,
+            )
+        )
+    return tuple(
+        FusedGateBlock(
+            qubits=g.qubits,
+            operations=g.operations,
+            pieces=g.pieces,
+            parameters=g.parameters,
+            is_diagonal=all(op.name in _DIAGONAL for op in g.operations),
+        )
+        for g in groups
     )

@@ -55,7 +55,12 @@ head remains active during prefix curricula, including active depth zero.
 ## Explicit recurrent state
 
 ```python
+import torch
+import openqml as oq
+
 network = oq.HybridArchitecture.recurrent(8, 2, depth=3).build("torch")
+features = torch.randn(4, 6, 8)
+next_features = torch.randn(4, 6, 8)
 output, state = network(features, return_state=True)
 next_output, state = network(next_features, state=state, return_state=True)
 state = oq.detach_quantum_state(state)  # optional caller-selected BPTT boundary

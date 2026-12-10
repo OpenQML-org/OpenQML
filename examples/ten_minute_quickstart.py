@@ -33,7 +33,7 @@ def scenario_1_torch_sequential() -> None:
     import torch.nn as nn
 
     cfg = suggest_config(in_features=8, out_features=8, latency_budget_ms=6.0)
-    print(f"[Scenario 1] {cfg}")
+    print(f"[Scenario 1] {cfg.summary()}")
 
     model = nn.Sequential(
         nn.Linear(8, 8),

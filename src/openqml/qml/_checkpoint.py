@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import os
 import tempfile
 import zipfile
@@ -29,6 +30,13 @@ _CONFIG = (
     "lr",
     "seed",
 )
+
+_MAX_TREE_DEPTH = 64
+_MAX_TREE_NODES = 65_536
+
+
+def _is_finite_real(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
 def _tensor_tree(value, arrays):
@@ -60,9 +68,14 @@ def _tensor_tree(value, arrays):
     )
 
 
-def _restore_tree(tree, arrays, seen):
+def _restore_tree(tree, arrays, seen, *, _depth=0, _budget=None):
     import torch
 
+    if _budget is None:
+        _budget = [0]
+    _budget[0] += 1
+    if _depth > _MAX_TREE_DEPTH or _budget[0] > _MAX_TREE_NODES:
+        raise ValidationError("Training-state tree exceeds its depth or node budget.")
     if not isinstance(tree, dict) or len(tree) != 1:
         raise ValidationError("Malformed training-state tree.")
     kind, value = next(iter(tree.items()))
@@ -71,7 +84,10 @@ def _restore_tree(tree, arrays, seen):
         if index in seen:
             raise ValidationError("Training-state tensor indices must be unique.")
         seen.add(index)
-        array = arrays[f"array_{index}"]
+        key = f"array_{index}"
+        if key not in arrays:
+            raise ValidationError("Missing training-state tensor.")
+        array = arrays[key]
         if kind == "bfloat16":
             if array.dtype != np.dtype("int16"):
                 raise ValidationError("Malformed bfloat16 training tensor.")
@@ -84,10 +100,24 @@ def _restore_tree(tree, arrays, seen):
     if kind == "scalar" and (value is None or type(value) in {bool, int, float, str}):
         return value
     if kind in {"tuple", "list"} and isinstance(value, list):
-        result = [_restore_tree(v, arrays, seen) for v in value]
+        result = [
+            _restore_tree(v, arrays, seen, _depth=_depth + 1, _budget=_budget) for v in value
+        ]
         return tuple(result) if kind == "tuple" else result
     if kind == "dict" and isinstance(value, list):
-        return {_restore_tree(k, arrays, seen): _restore_tree(v, arrays, seen) for k, v in value}
+        restored = {}
+        for entry in value:
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise ValidationError("Malformed training-state dictionary entry.")
+            k = _restore_tree(entry[0], arrays, seen, _depth=_depth + 1, _budget=_budget)
+            v = _restore_tree(entry[1], arrays, seen, _depth=_depth + 1, _budget=_budget)
+            try:
+                if k in restored:
+                    raise ValidationError("Duplicate training-state dictionary key.")
+                restored[k] = v
+            except TypeError as exc:
+                raise ValidationError("Training-state dictionary keys must be hashable.") from exc
+        return restored
     raise ValidationError("Unsupported training-state tree node.")
 
 
@@ -128,10 +158,14 @@ def save_model(model, path):
             manifest = json.dumps(metadata, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValidationError("Model checkpoint metadata must be finite JSON.") from exc
-        with zipfile.ZipFile(folder / "archive", "w", compression=zipfile.ZIP_STORED) as archive:
-            archive.writestr("model.json", manifest)
-            archive.write(folder / "training", "training")
-        os.replace(folder / "archive", path)
+        archive_path = folder / "archive"
+        with archive_path.open("wb") as stream:
+            with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr("model.json", manifest)
+                archive.write(folder / "training", "training")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(archive_path, path)
     return path
 
 
@@ -156,6 +190,8 @@ def load_model(cls, path, *, device, backend, max_bytes):
             if not isinstance(config, dict) or set(config) != set(_CONFIG):
                 raise ValidationError("Malformed model checkpoint configuration.")
             specification = metadata["architecture"]
+            if not isinstance(specification, dict):
+                raise ValidationError("Malformed model checkpoint architecture.")
             if integer(specification["depth"], "depth", 1) > maximum // 64:
                 raise ResourceError("Model architecture exceeds the checkpoint size budget.")
             architecture = HybridArchitecture.from_dict(specification)
@@ -173,8 +209,8 @@ def load_model(cls, path, *, device, backend, max_bytes):
                 not isinstance(row, dict)
                 or set(row) not in ({"loss", "updates"}, {"loss", "updates", "val_loss"})
                 or (row["loss"] is None and row["updates"] != 0)
-                or (row["loss"] is not None and not np.isfinite(float(row["loss"])))
-                or ("val_loss" in row and not np.isfinite(float(row["val_loss"])))
+                or (row["loss"] is not None and not _is_finite_real(row["loss"]))
+                or ("val_loss" in row and not _is_finite_real(row["val_loss"]))
                 or integer(row["updates"], "updates") < 0
                 for row in history
             ):
@@ -230,6 +266,9 @@ def load_model(cls, path, *, device, backend, max_bytes):
         zlib.error,
         json.JSONDecodeError,
         KeyError,
+        IndexError,
+        AttributeError,
+        RuntimeError,
         TypeError,
         ValueError,
         OverflowError,

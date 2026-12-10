@@ -310,7 +310,16 @@ class QuantumChannelPlan:
             raise ValidationError("depolarization must lie in [0,1).")
 
         def boolean(value, default):
-            value = np.full((batch, tokens), default, bool) if value is None else value
+            if value is None:
+                value = np.full((batch, tokens), default, bool)
+            elif backend == "numpy":
+                raw = np.asarray(value)
+                if raw.dtype != bool and not np.issubdtype(raw.dtype, np.bool_):
+                    if not (
+                        np.issubdtype(raw.dtype, np.integer)
+                        and np.all((raw == 0) | (raw == 1))
+                    ):
+                        raise ValidationError("Sequence masks must be boolean or 0/1 integer arrays.")
             result = ops.kernel.asarray(
                 value,
                 xp=xp,

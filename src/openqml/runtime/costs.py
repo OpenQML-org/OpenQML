@@ -216,8 +216,9 @@ class ExecutionProfile:
             raise ValidationError("A currency label is required.")
 
     def check_fresh(self, now=None):
+        current = time.time() if now is None else real(now)
         if self.observed_at is not None:
-            age = (time.time() if now is None else now) - self.observed_at
+            age = current - self.observed_at
             if age < -1 or age > self.valid_for_seconds:
                 raise ResourceError("Execution profile is stale or has a future timestamp.")
 
@@ -492,15 +493,21 @@ class BudgetLedger:
             self._reserved += value
 
     def _release_unsubmitted(self, cost):
+        value = real(cost)
+        if value < 0:
+            raise ValidationError("Released cost must be nonnegative.")
         with self._lock:
-            self._reserved = max(0.0, self._reserved - cost)
+            self._reserved = max(0.0, self._reserved - value)
 
     def __getstate__(self):
         return self.limit, self.reserved
 
     def __setstate__(self, state):
         self.__init__(state[0])
-        self._reserved = state[1]
+        reserved = real(state[1])
+        if reserved < 0:
+            raise ValidationError("Reserved budget must be nonnegative.")
+        self._reserved = reserved
 
 
 class ExecutionFeedback:
@@ -535,7 +542,8 @@ class ExecutionFeedback:
     def correction(self, key):
         with self._lock:
             rows = self._rows.get(key, ())
-            ratios = sorted(r for t, r in rows if time.monotonic() - t <= self.max_age_seconds)
+            now = time.monotonic()
+            ratios = sorted(r for t, r in rows if now - t <= self.max_age_seconds)
         if not ratios:
             return 1.0, 1.0, 0
         median = ratios[len(ratios) // 2]
@@ -567,3 +575,5 @@ class ExecutionFeedback:
         else:
             rows = state[3]
         self._rows.update((key, deque(entries, maxlen=self.window)) for key, entries in rows)
+        while len(self._rows) > self.capacity:
+            self._rows.popitem(last=False)

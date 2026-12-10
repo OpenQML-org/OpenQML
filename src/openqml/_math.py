@@ -9,9 +9,27 @@ import numpy as np
 from .ir.core import Circuit
 
 
-def logsumexp(a: np.ndarray, axis: int = -1, keepdims: bool = False) -> np.ndarray:
+def _as_real_float64(x: Any, fn_name: str) -> np.ndarray:
+    """Convert real numeric input to float64, rejecting boolean and complex values."""
+    raw = np.asarray(x)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+        raise ValueError(f"{fn_name} requires real numeric input; got dtype {raw.dtype}.")
+    if np.iscomplexobj(raw):
+        raise ValueError(f"{fn_name} requires real-valued input; got complex dtype {raw.dtype}.")
+    return np.asarray(raw, dtype=np.float64)
+
+
+def logsumexp(
+    a: np.ndarray,
+    axis: int | tuple[int, ...] | None = -1,
+    keepdims: bool = False,
+) -> np.ndarray:
     """Numerically stable log-sum-exp in float64 (handles ±inf slices and empty arrays)."""
-    arr = np.asarray(a, dtype=np.float64)
+    if isinstance(axis, bool) or (
+        isinstance(axis, tuple) and any(isinstance(ax, bool) for ax in axis)
+    ):
+        raise ValueError(f"logsumexp axis must be an integer, tuple of integers, or None; got {axis!r}.")
+    arr = _as_real_float64(a, "logsumexp")
     if arr.size == 0:
         raise ValueError("logsumexp requires a non-empty array.")
     m = np.max(arr, axis=axis, keepdims=True)
@@ -27,7 +45,7 @@ def logsumexp(a: np.ndarray, axis: int = -1, keepdims: bool = False) -> np.ndarr
 
 def softplus(x: np.ndarray) -> np.ndarray:
     """Overflow- and underflow-safe softplus log(1 + exp(x)) with exact 0.0 at -inf."""
-    arr = np.asarray(x, dtype=np.float64)
+    arr = _as_real_float64(x, "softplus")
     with np.errstate(over="ignore", under="ignore"):
         pos = arr > 0.0
         out = np.where(pos, arr + np.log1p(np.exp(-np.where(pos, arr, 0.0))), np.log1p(np.exp(np.where(pos, 0.0, arr))))
@@ -36,7 +54,7 @@ def softplus(x: np.ndarray) -> np.ndarray:
 
 def sigmoid(x: np.ndarray) -> np.ndarray:
     """Overflow- and underflow-safe logistic sigmoid 1 / (1 + exp(-x)) with exact 0.0 at -inf."""
-    arr = np.asarray(x, dtype=np.float64)
+    arr = _as_real_float64(x, "sigmoid")
     with np.errstate(over="ignore", under="ignore"):
         pos = arr >= 0.0
         exp_neg = np.exp(-np.where(pos, arr, 0.0))

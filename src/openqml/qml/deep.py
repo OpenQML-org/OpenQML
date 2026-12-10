@@ -100,6 +100,8 @@ class DeepQuantumPlan:
     def initial_weights(self, *, seed=None, scale=0.1):
         if real(scale) < 0:
             raise ValidationError("scale must be nonnegative.")
+        if seed is not None:
+            seed = integer(seed, "seed", 0)
         values = np.random.default_rng(seed).normal(0, scale, self.num_parameters)
         for forward, reverse in self.initialization_pairs:
             values[reverse] = -values[forward]

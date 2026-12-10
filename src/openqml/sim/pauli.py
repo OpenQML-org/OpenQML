@@ -459,6 +459,16 @@ class PauliPlan:
         result = _evaluate_program(
             self._nodes, self._roots, local, ops, shape, program=self._program
         )
+        inactive = set(local) - set(self.active_parameters)
+        if inactive:
+            zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
+            for name in sorted(inactive):
+                zero = zero + (ops.xp.broadcast_to(local[name], shape) * 0) ** 2
+            result = ops.check(
+                result + zero[..., None],
+                ops.xp.isfinite(zero)[..., None],
+                "Pauli bindings must be finite real scalars or arrays.",
+            )
         if self._domain_expressions:
             result = result + _domain_marker(self._domain_expressions, local, ops, shape)[..., None]
         return result
