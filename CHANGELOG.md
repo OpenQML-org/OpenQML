@@ -9,6 +9,7 @@
 - Route gates inside control-flow blocks and restore the block's incoming qubit layout.
 - Reuse the loss-distribution preparation in IQAE risk estimates and bound CVaR by the loss support.
 - Clean up the release checks, redundant test audits, examples, and package introduction.
+- Probe the OpenMP features the kernels use so Windows can build the serial C extension.
 
 ## 0.75.0 (2026-12-09)
 

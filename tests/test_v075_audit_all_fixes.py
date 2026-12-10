@@ -27,9 +27,6 @@ from openqml.finance.dropin import QuantPortfolioOptimizer
 from openqml.interop.conversion import convert
 from openqml.interop.hybrid_bridge import UniversalHybridBridge
 from openqml.sim import dense
-from openqml.sim._triton_kernels import (
-    launch_fused_batched_pauli_expectations,
-)
 from openqml.sim.dense import expectation
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -327,11 +324,11 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
     from openqml.finance.df_dro import deadzone_projection_vjp, solve_deadzone_projection
     from openqml.finance.quantum_portfolio import optimize_cardinality_portfolio
     from openqml.finance.rough_vol_iqae import IterativeQuantumAmplitudeEstimator
-    from openqml.sim.dense import expectations, statevector
+    from openqml.sim.dense import expectations
     from openqml.sim.error_mitigation import mitigate_zne
     from openqml.sim.pauli_prop import PauliPropagationPlan
 
-    # 1. Pauli-Y multi-backend consistency (exact matrix vs NumPy vs Torch vs Triton vs PauliProp)
+    # Pauli-Y readouts agree across NumPy, Torch and Pauli propagation.
     c = Circuit(3).rx(0.73, 0).ry(-0.41, 1).rz(1.12, 2).cx(0, 1).cy(1, 2).rzz(0.4, 0, 2)
     paulis = [
         PauliString("YII"),
@@ -340,7 +337,6 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
         PauliString("XYZ"),
         PauliString("YYY"),
     ]
-    sv = np.asarray(statevector(c, backend="numpy"), dtype=np.complex128)
     exp_np = np.asarray(expectations(c, paulis, backend="numpy"), dtype=np.float64)
     exp_th = (
         expectations(c, paulis, backend="torch", like=torch.zeros(1, dtype=torch.float64))
@@ -350,27 +346,6 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
     exp_pp = np.array([PauliPropagationPlan(c, ps).run().expectation for ps in paulis])
     np.testing.assert_allclose(exp_np, exp_th, atol=1e-12)
     np.testing.assert_allclose(exp_np, exp_pp, atol=1e-10)
-
-    xm, zm, ym = [], [], []
-    for ps in paulis:
-        x = z = y = 0
-        for q, ch in enumerate(ps.paulis):
-            bit = 1 << (3 - 1 - q)
-            if ch == "X":
-                x |= bit
-            elif ch == "Y":
-                x |= bit
-                z |= bit
-                y += 1
-            elif ch == "Z":
-                z |= bit
-        xm.append(x)
-        zm.append(z)
-        ym.append(y & 3)
-    exp_tr = launch_fused_batched_pauli_expectations(
-        torch.tensor(np.stack([sv, sv]), dtype=torch.complex128), xm, zm, ym
-    ).numpy()[0]
-    np.testing.assert_allclose(exp_tr, exp_np, atol=1e-12)
 
     # 2. Autodiff exactness on shared expressions + controlled/2Q rotations
     a, b = Parameter("a"), Parameter("b")

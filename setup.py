@@ -72,13 +72,18 @@ def _detect_simd_flags(compiler, compiler_type: str) -> list[str]:
 def _detect_openmp_flags(compiler, compiler_type: str) -> tuple[list[str], list[str]]:
     if _env_disabled("OPENQML_NO_OPENMP"):
         return [], []
+    # Match the unsigned loop indices and atomic writes in the native kernels.
+    # A compiler that rejects these forms can still build the serial extension.
     omp_probe = (
         "#include <omp.h>\n"
-        "int omp_probe_fn(void) {\n"
+        "#include <stddef.h>\n"
+        "int omp_probe_fn(int *result) {\n"
         "  int n = 0;\n"
-        "  #pragma omp parallel reduction(+:n)\n"
-        "  { n += 1; }\n"
-        "  return n + omp_get_max_threads();\n"
+        "  #pragma omp parallel for reduction(+:n)\n"
+        "  for (size_t i = 0; i < 8; ++i) { n += (int)i; }\n"
+        "  #pragma omp atomic write\n"
+        "  *result = n;\n"
+        "  return omp_get_max_threads();\n"
         "}\n"
     )
     if compiler_type == "msvc":
