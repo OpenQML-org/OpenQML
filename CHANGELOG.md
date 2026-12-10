@@ -1,5 +1,9 @@
 # Changes
 
+## 0.76.1
+
+- Keep density-channel gradients inside full-graph capture on older PyTorch versions.
+
 ## 0.76.0
 
 - Reuse packed native gate tapes for repeated fixed circuits and cap the cacheable tape size.

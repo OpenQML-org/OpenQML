@@ -11,7 +11,13 @@ try:
 except ImportError:
     _cpu_kernels = None
 
-from ..compute.kernel import _broadcast_shape, compute_operation, get_compute_kernel, memory_budget
+from ..compute.kernel import (
+    _broadcast_shape,
+    _torch_compiling,
+    compute_operation,
+    get_compute_kernel,
+    memory_budget,
+)
 from ..errors import ResourceError, ValidationError, _require_mapping
 from ..ir.core import CHANNEL_GATES, UNITARY_GATES, _require_circuit, integer
 from .planning import _record_plan
@@ -112,12 +118,14 @@ def _apply_channel(rho, op, bindings, n, ops):
     if op.name == "reset":
         matrix = ops.array([[1, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]])
         return _apply_matrix(rho, matrix, (op.qubits[0], n + op.qubits[0]), 2 * n, ops)
-    p = _probability(op.params[0].evaluate(bindings), ops)
+    probability = op.params[0].evaluate(bindings)
+    p = _probability(probability, ops)
     if (
-        len(op.qubits) == 1
+        (ops.backend != "torch" or not _torch_compiling())
+        and len(op.qubits) == 1
         and op.name in {"depolarizing", "amplitude_damping", "phase_damping"}
         and rho.ndim == 1
-        and getattr(p, "ndim", 0) == 0
+        and p.ndim == 0
     ):
         bit_shift = n - 1 - op.qubits[0]
         if (
@@ -132,10 +140,15 @@ def _apply_channel(rho, op, bindings, n, ops):
                 out = np.array(rho, dtype=np.complex128, copy=True, order="C")
                 c_fn(out.reshape(dim, dim), bit_shift, float(p), True)
                 return out
-        elif ops.backend == "torch" and not ops.xp.is_grad_enabled():
+        elif (
+            ops.backend == "torch"
+            and rho.is_cuda
+            and not ops.xp.is_grad_enabled()
+            and isinstance(probability, (float, int))
+        ):
             from ._device_ops import apply_device_density_channel
 
-            dev_out = apply_device_density_channel(rho, op.name, bit_shift, float(p), n)
+            dev_out = apply_device_density_channel(rho, op.name, bit_shift, probability, n)
             if dev_out is not None:
                 return dev_out
     if op.name in {"amplitude_damping", "phase_damping"}:
