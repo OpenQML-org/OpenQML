@@ -7,6 +7,7 @@
 - Add volatility, credit, portfolio, and execution models alongside circuit-based risk and optimization methods.
 - Check state, gradient, dynamic-control, hardware-routing, and channel semantics across supported representations.
 - Run accelerator checks with Triton separately from the CPU release suite and keep native sampling compatible with the probability kernel.
+- Build the native extension with Python 3.10 and handle OpenMP scratch allocation failures without blocking worker threads.
 
 ## 0.76.1
 

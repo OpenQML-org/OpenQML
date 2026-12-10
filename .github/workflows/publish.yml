@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: publish-${{ github.ref }}
+  group: release-build-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   build:
@@ -91,11 +91,23 @@ jobs:
   publish:
     needs: [build, native-wheels]
     runs-on: ubuntu-latest
+    concurrency:
+      group: distribution-upload-${{ inputs.index || 'pypi' }}
+      cancel-in-progress: false
     environment:
       name: ${{ inputs.index || 'pypi' }}
     permissions:
       id-token: write
     steps:
+      - name: Verify the public release revision
+        if: github.event_name == 'push' || inputs.index == 'pypi'
+        run: |
+          remote="https://github.com/${GITHUB_REPOSITORY}.git"
+          head="$(git ls-remote --exit-code "$remote" "$GITHUB_REF" "$GITHUB_REF^{}" | tail -n 1 | cut -f 1)"
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "The release ref has changed since this build started."
+            exit 1
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: distributions-*

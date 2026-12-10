@@ -1,6 +1,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4749,7 +4750,13 @@ static PyObject *mps_contract_2q_gate(PyObject *self, PyObject *args)
                 #pragma omp atomic write
 #endif
                 alloc_ok = 0;
-            } else {
+            }
+#ifdef _OPENMP
+            if (chi_r > 256u) {
+                #pragma omp barrier
+            }
+#endif
+            if (alloc_ok) {
                 Complex *b00 = buf;
                 Complex *b01 = buf + chi_r;
                 Complex *b10 = buf + 2u * chi_r;
@@ -4803,9 +4810,9 @@ static PyObject *mps_contract_2q_gate(PyObject *self, PyObject *args)
                         chi_r, gate
                     );
                 }
-                if (buf != stack_buf) {
-                    free(buf);
-                }
+            }
+            if (buf != stack_buf) {
+                free(buf);
             }
         }
     }
@@ -5796,7 +5803,11 @@ static PyObject *mps_pauli_expectation_batch(PyObject *self, PyObject *args)
                     #pragma omp atomic write
                     #endif
                     alloc_ok = 0;
-                } else {
+                }
+                #ifdef _OPENMP
+                #pragma omp barrier
+                #endif
+                if (alloc_ok) {
                     #ifdef _OPENMP
                     #pragma omp for schedule(dynamic, 4)
                     #endif
