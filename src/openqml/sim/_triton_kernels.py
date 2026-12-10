@@ -3443,7 +3443,8 @@ def _mps_contract_2q_gate_kernel(
     l0_base = (2 * a) * chi_m
     l1_base = (2 * a + 1) * chi_m
 
-    for b in range(0, chi_m):
+    b = 0
+    while b < chi_m:
         l0r = tl.load(lr_ptr + l0_base + b)
         l0i = tl.load(li_ptr + l0_base + b)
         l1r = tl.load(lr_ptr + l1_base + b)
@@ -3464,6 +3465,7 @@ def _mps_contract_2q_gate_kernel(
         b10i += l1r * r0i + l1i * r0r
         b11r += l1r * r1r - l1i * r1i
         b11i += l1r * r1i + l1i * r1r
+        b += 1
 
     out_cols = 2 * chi_r
     for uv in range(0, 4):
@@ -3572,7 +3574,8 @@ def _mps_transfer_step_kernel(
     acc_i = tl.zeros((BLOCK_C,), dtype=tl.float64)
     stride_a = 2 * chi_r
 
-    for a in range(0, chi_l):
+    a = 0
+    while a < chi_l:
         # w = coeff * conj(site[a, s_idx, c])
         s_off = a * stride_a + s_idx * chi_r + c
         br = tl.load(sr_ptr + s_off)
@@ -3584,7 +3587,8 @@ def _mps_transfer_step_kernel(
         tr = tl.zeros((BLOCK_C,), dtype=tl.float64)
         ti = tl.zeros((BLOCK_C,), dtype=tl.float64)
         e_base = a * chi_l
-        for ap in range(0, chi_l):
+        ap = 0
+        while ap < chi_l:
             er = tl.load(er_ptr + e_base + ap)
             ei = tl.load(ei_ptr + e_base + ap)
             t_off = ap * stride_a + t_idx * chi_r + cp
@@ -3592,9 +3596,11 @@ def _mps_transfer_step_kernel(
             sti_v = tl.load(si_ptr + t_off, mask=mask, other=0.0)
             tr += er * str_v - ei * sti_v
             ti += er * sti_v + ei * str_v
+            ap += 1
 
         acc_r += wr * tr - wi * ti
         acc_i += wr * ti + wi * tr
+        a += 1
 
     o_off = c * chi_r + cp
     if accumulate != 0:
@@ -3680,18 +3686,21 @@ def _mps_transfer_right_step_kernel(
     acc_i = tl.zeros((BLOCK_A,), dtype=tl.float64)
     stride_a = 2 * chi_r
 
-    for cp in range(0, chi_r):
+    cp = 0
+    while cp < chi_r:
         # tmp_a[cp] = sum_c site[a, s_idx, c] * env[c, cp]
-        tr = 0.0
-        ti = 0.0
+        tr = tl.full((), 0.0, tl.float64)
+        ti = tl.full((), 0.0, tl.float64)
         s_base = a * stride_a + s_idx * chi_r
-        for c in range(0, chi_r):
+        c = 0
+        while c < chi_r:
             sr = tl.load(sr_ptr + s_base + c)
             si = tl.load(si_ptr + s_base + c)
             er = tl.load(er_ptr + c * chi_r + cp)
             ei = tl.load(ei_ptr + c * chi_r + cp)
             tr += sr * er - si * ei
             ti += sr * ei + si * er
+            c += 1
         # Multiply by coeff: w = coeff * tmp_a[cp]
         wr = coeff_re * tr - coeff_im * ti
         wi = coeff_re * ti + coeff_im * tr
@@ -3701,6 +3710,7 @@ def _mps_transfer_right_step_kernel(
         bi = -tl.load(si_ptr + t_off, mask=mask, other=0.0)
         acc_r += wr * br - wi * bi
         acc_i += wr * bi + wi * br
+        cp += 1
 
     o_off = a * chi_l + ap
     if accumulate != 0:
@@ -3844,11 +3854,13 @@ def _mps_overlap_step_kernel(
     b_stride = 2 * br
 
     for s in range(0, 2):
-        for a_l in range(0, al):
+        a_l = 0
+        while a_l < al:
             a_off = a_l * a_stride + s * ar + a_r
             wr = tl.load(ar_ptr + a_off)
             wi = -tl.load(ai_ptr + a_off)
-            for b_l in range(0, bl):
+            b_l = 0
+            while b_l < bl:
                 e_off = a_l * bl + b_l
                 er = tl.load(er_ptr + e_off)
                 ei = tl.load(ei_ptr + e_off)
@@ -3860,6 +3872,8 @@ def _mps_overlap_step_kernel(
                 b_im = tl.load(bi_ptr + b_off, mask=mask, other=0.0)
                 acc_r += mr * b_re - mi * b_im
                 acc_i += mr * b_im + mi * b_re
+                b_l += 1
+            a_l += 1
 
     o_off = a_r * br + b_r
     tl.store(or_ptr + o_off, acc_r, mask=mask)
@@ -4072,8 +4086,9 @@ def _nqs_rbm_log_ratio_kernel(
     base = b_idx * H
     acc_r = tl.zeros((BLOCK_H,), dtype=tl.float64)
     acc_i = tl.zeros((BLOCK_H,), dtype=tl.float64)
-    for tile in range(tl.cdiv(H, BLOCK_H)):
-        h = tile * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+    start = tl.full((), 0, tl.int64)
+    while start < H:
+        h = start + tl.arange(0, BLOCK_H).to(tl.int64)
         mask = h < H
         zr = tl.load(theta_r_ptr + base + h, mask, 0.0) + tl.load(
             dtheta_r_ptr + base + h, mask, 0.0
@@ -4126,6 +4141,7 @@ def _nqs_rbm_log_ratio_kernel(
         old_i = tl.load(l2c_i_ptr + base + h, mask, 0.0)
         acc_r += tl.where(mask, nr - old_r, 0.0)
         acc_i += tl.where(mask, ni - old_i, 0.0)
+        start += BLOCK_H
     tl.store(out_r_ptr + b_idx, tl.sum(acc_r, axis=0))
     tl.store(out_i_ptr + b_idx, tl.sum(acc_i, axis=0))
 
@@ -4216,24 +4232,30 @@ def _shadow_pauli_exp_kernel(
     if w == 0:
         tl.store(out_val_ptr + m, 1.0)
         return
-    scale = 1.0
-    for _ in range(w):
+    scale = tl.full((), 1.0, tl.float64)
+    k = tl.full((), 0, tl.int64)
+    while k < w:
         scale = scale * 3.0
+        k += 1
     acc = tl.zeros((BLOCK_S,), dtype=tl.float64)
-    for tile in range(tl.cdiv(S, BLOCK_S)):
-        s = tile * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+    start = tl.full((), 0, tl.int64)
+    while start < S:
+        s = start + tl.arange(0, BLOCK_S).to(tl.int64)
         active = s < S
         matched = active
         parity = tl.zeros((BLOCK_S,), dtype=tl.int32)
-        for k in range(w):
+        k = tl.full((), 0, tl.int64)
+        while k < w:
             q = tl.load(p_q_ptr + st + k).to(tl.int64)
             ax = tl.load(p_ax_ptr + st + k).to(tl.int32)
             b_val = tl.load(bases_ptr + s * N + q, active, 0).to(tl.int32)
             o_val = tl.load(outcomes_ptr + s * N + q, active, 0).to(tl.int32)
             matched = matched & (b_val == ax)
             parity = parity ^ (o_val & 1)
+            k += 1
         signed = tl.where(parity == 0, scale, -scale)
         acc += tl.where(matched, signed, 0.0)
+        start += BLOCK_S
     tl.store(out_val_ptr + m, tl.sum(acc, axis=0) / S.to(tl.float64))
 
 
@@ -4518,11 +4540,12 @@ def _mps_heff_stage4_kernel(
     j = pid - afh * chi_r
     if afh >= afh_total:
         return
-    acc_r = 0.0
-    acc_i = 0.0
+    acc_r = tl.full((), 0.0, tl.float64)
+    acc_i = tl.full((), 0.0, tl.float64)
     base_t3 = afh * wr_chir
     base_r = j * wr_chir
-    for start in range(0, wr_chir, BLOCK_IE):
+    start = tl.full((), 0, tl.int64)
+    while start < wr_chir:
         offs = start + tl.arange(0, BLOCK_IE).to(tl.int64)
         mask = offs < wr_chir
         tr = tl.load(t3_r_ptr + base_t3 + offs, mask, 0.0)
@@ -4531,6 +4554,7 @@ def _mps_heff_stage4_kernel(
         ri = tl.load(r_i_ptr + base_r + offs, mask, 0.0)
         acc_r += tl.sum(tr * rr - ti * ri, axis=0)
         acc_i += tl.sum(tr * ri + ti * rr, axis=0)
+        start += BLOCK_IE
     tl.store(out_r_ptr + pid, acc_r)
     tl.store(out_i_ptr + pid, acc_i)
 
@@ -4684,21 +4708,26 @@ def _csr_complex_spmv_kernel(
     yr_ptr,
     yi_ptr,
     n_rows,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
         return
-    start = tl.load(indptr_ptr + row)
-    end = tl.load(indptr_ptr + row + 1)
-    acc_r = 0.0
-    acc_i = 0.0
-    for p in range(start, end):
-        col = tl.load(indices_ptr + p).to(tl.int64)
-        val = tl.load(data_ptr + p)
-        acc_r += val * tl.load(xr_ptr + col)
-        acc_i += val * tl.load(xi_ptr + col)
-    tl.store(yr_ptr + row, acc_r)
-    tl.store(yi_ptr + row, acc_i)
+    start = tl.load(indptr_ptr + row).to(tl.int64)
+    end = tl.load(indptr_ptr + row + 1).to(tl.int64)
+    lanes = tl.arange(0, BLOCK).to(tl.int64)
+    acc_r = tl.zeros((BLOCK,), tl.float64)
+    acc_i = tl.zeros((BLOCK,), tl.float64)
+    while start < end:
+        pos = start + lanes
+        valid = pos < end
+        col = tl.load(indices_ptr + pos, valid, other=0).to(tl.int64)
+        val = tl.load(data_ptr + pos, valid, other=0.0)
+        acc_r += val * tl.load(xr_ptr + col, valid, other=0.0)
+        acc_i += val * tl.load(xi_ptr + col, valid, other=0.0)
+        start += BLOCK
+    tl.store(yr_ptr + row, tl.sum(acc_r, axis=0))
+    tl.store(yi_ptr + row, tl.sum(acc_i, axis=0))
 
 
 def launch_csr_complex_spmv(indptr, indices, data, x_vec):
@@ -4711,9 +4740,19 @@ def launch_csr_complex_spmv(indptr, indices, data, x_vec):
     n_rows = int(ip.shape[0] - 1)
     yr = torch.empty((n_rows,), device=dev, dtype=torch.float64)
     yi = torch.empty((n_rows,), device=dev, dtype=torch.float64)
-    _csr_complex_spmv_kernel[(n_rows,)](
-        ip, ix, dt, xv.real.contiguous(), xv.imag.contiguous(), yr, yi, n_rows, num_warps=4
-    )
+    if n_rows:
+        _csr_complex_spmv_kernel[(n_rows,)](
+            ip,
+            ix,
+            dt,
+            xv.real.contiguous(),
+            xv.imag.contiguous(),
+            yr,
+            yi,
+            n_rows,
+            BLOCK=32,
+            num_warps=1,
+        )
     return torch.complex(yr, yi)
 
 

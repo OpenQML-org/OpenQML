@@ -8,6 +8,7 @@
 - Check state, gradient, dynamic-control, hardware-routing, and channel semantics across supported representations.
 - Run accelerator checks with Triton separately from the CPU release suite and keep native sampling compatible with the probability kernel.
 - Build the native extension with Python 3.10 and handle OpenMP scratch allocation failures without blocking worker threads.
+- Use device-side loop counters in the Triton MPS and sparse kernels and reduce CSR rows in parallel tiles.
 
 ## 0.76.1
 

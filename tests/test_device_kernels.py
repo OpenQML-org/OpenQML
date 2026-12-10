@@ -94,11 +94,17 @@ def test_device_csr_multiply_includes_empty_rows():
     torch, device = _runtime()
     from openqml.sim._triton_kernels import launch_csr_complex_spmv
 
-    values = [0.25, -1.5, 3.0]
-    matrix = torch.tensor([[0.25, 0, -1.5], [0, 0, 0], [0, 3.0, 0]], dtype=torch.complex128)
-    vector = torch.tensor([1 + 1j, 2 - 1j, 4j], dtype=matrix.dtype, device=device)
-    actual = launch_csr_complex_spmv([0, 2, 2, 3], [0, 2, 1], values, vector)
-    torch.testing.assert_close(actual, matrix.to(device) @ vector, rtol=0.0, atol=1e-13)
+    columns = torch.arange(39, device=device)
+    values = columns.to(torch.float64) / 8
+    vector = (columns + 1j * columns.flip(0)).to(torch.complex128)
+    actual = launch_csr_complex_spmv(
+        [0, 39, 39, 40],
+        torch.cat((columns, columns[2:3])),
+        torch.cat((values, values.new_tensor([-1.5]))),
+        vector,
+    )
+    expected = torch.stack(((values * vector).sum(), vector.new_zeros(()), -1.5 * vector[2]))
+    torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-13)
 
 
 def test_device_ising_diagonal_matches_cpu():
@@ -375,18 +381,47 @@ def test_offline_cuda_codegen(precision):
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile
 
-    from openqml.sim._triton_kernels import _apply_gate, _contract, _gate_cotangent, _pauli_pair
+    from openqml.sim._triton_kernels import (
+        _apply_gate,
+        _contract,
+        _csr_complex_spmv_kernel,
+        _gate_cotangent,
+        _mps_heff_stage4_kernel,
+        _pauli_pair,
+    )
     from openqml.sim._triton_phase import _diagonal_run
 
-    def compile_kernel(fn, constants, scalars):
+    def compile_kernel(fn, constants, scalars, num_warps=2):
         signature = {name: scalars.get(name, "constexpr") for name in fn.arg_names}
         compiled = compile(
             ASTSource(fn, signature, constants),
             target=GPUTarget("cuda", 80, 32),
-            options={"num_warps": 2},
+            options={"num_warps": num_warps},
         )
         if not (".target sm_80" in compiled.asm["ptx"] and compiled.asm["cubin"]):
             pytest.fail("Unexpected result.")
+
+    if precision == "fp64":
+        compile_kernel(
+            _csr_complex_spmv_kernel,
+            {"BLOCK": 32},
+            {
+                **dict.fromkeys(("indptr_ptr", "indices_ptr"), "*i32"),
+                **dict.fromkeys(("data_ptr", "xr_ptr", "xi_ptr", "yr_ptr", "yi_ptr"), "*fp64"),
+                "n_rows": "i32",
+            },
+            num_warps=1,
+        )
+        compile_kernel(
+            _mps_heff_stage4_kernel,
+            {"BLOCK_IE": 32},
+            {
+                **dict.fromkeys(("t3_r_ptr", "t3_i_ptr", "r_r_ptr", "r_i_ptr"), "*fp64"),
+                **dict.fromkeys(("out_r_ptr", "out_i_ptr"), "*fp64"),
+                **dict.fromkeys(("afh_total", "chi_r", "wr_chir"), "i32"),
+            },
+            num_warps=4,
+        )
 
     for backward in (False, True):
         compile_kernel(
