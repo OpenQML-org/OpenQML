@@ -3,6 +3,7 @@
 ## 0.76.1
 
 - Keep density-channel gradients inside full-graph capture on older PyTorch versions.
+- Require the optional Triton dependency only for tests that use it.
 
 ## 0.76.0
 

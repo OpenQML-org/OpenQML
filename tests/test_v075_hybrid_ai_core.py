@@ -2518,11 +2518,11 @@ def test_quantum_variance_swap_pricer_gbm_and_merton_jump_skew() -> None:
 
 
 def test_triton_gpu_gad_density_1q_exact_parity() -> None:
-
     import os
     import subprocess
     import sys
 
+    pytest.importorskip("triton", minversion="3.4")
     script = """
 import numpy as np
 import torch
@@ -2664,11 +2664,11 @@ def test_quantum_vasicek_bond_pricer_vs_jamshidian_and_parity() -> None:
 
 
 def test_triton_gpu_gate_tape_and_device_density_dispatch() -> None:
-
     import os
     import subprocess
     import sys
 
+    pytest.importorskip("triton", minversion="3.4")
     script = """
 import numpy as np
 import torch
@@ -3708,6 +3708,7 @@ def test_triton_gpu_tape_and_phase_table_no_aliasing() -> None:
 
     import torch
 
+    pytest.importorskip("triton", minversion="3.4")
     from openqml.sim import _triton_kernels as tk
 
     if not (torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1"):
