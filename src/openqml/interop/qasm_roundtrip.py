@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
 import math
 import threading
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -133,12 +133,11 @@ def _validate_static_unitary_circuit(circuit: Any, *, context: str) -> Circuit:
             )
         if op.kraus is not None or name in _NON_UNITARY_OPS:
             raise ValidationError(
-                f"{context} only supports unitary circuits (non-unitary operation {name!r} is not supported)."
+                f"{context} only supports unitary circuits (non-unitary operation "
+                f"{name!r} is not supported)."
             )
         if name not in UNITARY_GATES and name != "barrier":
-            raise ValidationError(
-                f"{context} encountered unsupported operation {name!r}."
-            )
+            raise ValidationError(f"{context} encountered unsupported operation {name!r}.")
     return circuit
 
 
@@ -422,7 +421,9 @@ def _map_clifford_t_name(gate_name: str, q: tuple[int, ...]) -> list[Operation]:
     raise ValidationError(f"Unsupported Clifford+T gate {gate_name!r}.")
 
 
-def _exact_rz_multiple_of_pi_4(theta: float, q: tuple[int, ...], *, atol: float = 1e-12) -> list[Operation] | None:
+def _exact_rz_multiple_of_pi_4(
+    theta: float, q: tuple[int, ...], *, atol: float = 1e-12
+) -> list[Operation] | None:
     """If theta is an integer multiple of pi/4, return exact ('s', 't') ops."""
     k_float = math.remainder(theta, _TWO_PI) / _QUARTER_PI
     k_round = round(k_float)
@@ -449,7 +450,8 @@ def _lower_1q_to_hst(op: Operation, synthesizer: Any) -> list[Operation]:
     for param in op.params:
         if param.parameters:
             raise ValidationError(
-                "Discrete Clifford+T basis ('h', 's', 't', 'cx') does not support unbound symbolic parameters."
+                "Discrete Clifford+T basis ('h', 's', 't', 'cx') does not support "
+                "unbound symbolic parameters."
             )
     params = tuple(float(p.evaluate({})) for p in op.params)
     if name == "rz" or name == "p":

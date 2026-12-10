@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-import re
 from typing import Any
 
 import numpy as np
@@ -15,10 +15,10 @@ from ..ir.core import CHANNEL_GATES, UNITARY_GATES, Circuit
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Expression
 from ..sim.dense import (
-    _TensorOps,
     _apply_matrix,
     _expectation_from_state,
     _gate_matrix,
+    _TensorOps,
 )
 
 _CLASSICAL_OPS = frozenset({"const", "matmul", "tanh", "add", "scale"})
@@ -174,9 +174,7 @@ class HybridSSAGraph:
     def add_node(self, node: SSANode) -> SSANode:
         """Append an SSANode while enforcing SSA single-assignment and def-before-use."""
         if not isinstance(node, SSANode):
-            raise ValidationError(
-                f"node must be an SSANode instance; got {type(node).__name__}."
-            )
+            raise ValidationError(f"node must be an SSANode instance; got {type(node).__name__}.")
         defined = self._defined
         for inp in node.inputs:
             if inp not in defined:
@@ -186,7 +184,8 @@ class HybridSSAGraph:
         for out in node.outputs:
             if out in defined:
                 raise ValidationError(
-                    f"SSA single-assignment violation in op {node.op!r}: output {out!r} already defined."
+                    f"SSA single-assignment violation in op {node.op!r}: output "
+                    f"{out!r} already defined."
                 )
         idx = len(self.nodes)
         self.nodes.append(node)
@@ -284,9 +283,7 @@ class HybridSSAGraph:
                 if n_in == 2:
                     env[out0] = np.multiply(env[node.inputs[0]], env[node.inputs[1]])
                 elif n_in == 1 and "factor" in node.attrs:
-                    env[out0] = np.multiply(
-                        env[node.inputs[0]], float(node.attrs["factor"])
-                    )
+                    env[out0] = np.multiply(env[node.inputs[0]], float(node.attrs["factor"]))
                 else:
                     raise ValidationError("scale requires 2 inputs or 1 input with 'factor' attr.")
             elif op == "q_init":
@@ -384,14 +381,11 @@ class HybridSSAGraph:
             out_str = ", ".join(f"%{x}" for x in node.outputs)
             in_types = ", ".join(get_type(x, "float64") for x in node.inputs)
             out_types = ", ".join(node.dtype for _ in node.outputs)
-            attr_parts = [
-                f"{k} = {v!r}"
-                for k, v in node.attrs.items()
-                if k not in skip_attrs
-            ]
+            attr_parts = [f"{k} = {v!r}" for k, v in node.attrs.items() if k not in skip_attrs]
             attr_str = f" {{{', '.join(attr_parts)}}}" if attr_parts else ""
             lines.append(
-                f'    {out_str} = "openqml.{node.op}"({in_str}){attr_str} : ({in_types}) -> ({out_types})'
+                f'    {out_str} = "openqml.{node.op}"({in_str}){attr_str} : ('
+                f"{in_types}) -> ({out_types})"
             )
         ret_vals = ", ".join(f"%{out}" for out in self.outputs)
         lines.append(f"    func.return {ret_vals} : {ret_types}")
@@ -418,7 +412,8 @@ def _validate_circuit_for_ssa(circuit: Circuit) -> None:
             )
         if name in _NON_UNITARY_QASM3_OPS:
             raise ValidationError(
-                "lower_to_ssa only supports unitary circuits (measurements, resets, and channels are not supported)."
+                "lower_to_ssa only supports unitary circuits (measurements, resets, "
+                "and channels are not supported)."
             )
         if name not in UNITARY_GATES and name != "barrier":
             raise conversion_error(
@@ -430,7 +425,11 @@ def _validate_circuit_for_ssa(circuit: Circuit) -> None:
 def lower_to_ssa(
     circuit: Circuit,
     *,
-    observables: PauliString | Hamiltonian | str | Sequence[PauliString | Hamiltonian | str] | None = None,
+    observables: PauliString
+    | Hamiltonian
+    | str
+    | Sequence[PauliString | Hamiltonian | str]
+    | None = None,
     name: str = "hybrid_kernel",
 ) -> HybridSSAGraph:
     """Lower an openqml.ir.Circuit into a typed HybridSSAGraph with explicit SSA nodes."""
@@ -537,13 +536,17 @@ def lower_to_ssa(
     else:
         from ..ir.observables import SparseHamiltonian, SparsePauliString
 
-        if isinstance(observables, (str, PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
+        if isinstance(
+            observables, (str, PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+        ):
             obs_list = [observables]
         elif isinstance(observables, Sequence):
             obs_list = list(observables)
         else:
             raise ValidationError(
-                f"observables must be a PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian, str, or sequence; got {type(observables).__name__}."
+                f"observables must be a PauliString, Hamiltonian, SparsePauliString, "
+                f"SparseHamiltonian, str, or sequence; got "
+                f"{type(observables).__name__}."
             )
         if not obs_list:
             raise ValidationError("observables sequence cannot be empty.")
@@ -577,7 +580,8 @@ def lower_to_ssa(
             )
             if obs_width != n_qubits:
                 raise ValidationError(
-                    f"Observable qubit width {obs_width} does not match circuit.num_qubits={n_qubits}."
+                    f"Observable qubit width {obs_width} does not match "
+                    f"circuit.num_qubits={n_qubits}."
                 )
             out_name = _fresh_name(f"exp_{idx}")
             graph.add_node(
@@ -598,9 +602,7 @@ def lower_to_ssa(
 def ssa_dead_code_eliminate(graph: HybridSSAGraph) -> HybridSSAGraph:
     """Eliminate dead SSA nodes not reachable from graph.outputs in O(N + E)."""
     if not isinstance(graph, HybridSSAGraph):
-        raise ValidationError(
-            f"graph must be a HybridSSAGraph; got {type(graph).__name__}."
-        )
+        raise ValidationError(f"graph must be a HybridSSAGraph; got {type(graph).__name__}.")
     graph.validate()
 
     nodes = graph.nodes
@@ -680,9 +682,7 @@ def _format_qasm3_expr(expr: Expression) -> str:
 def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
     """Export quantum circuit nodes in a HybridSSAGraph losslessly to OpenQASM 3.0."""
     if not isinstance(graph, HybridSSAGraph):
-        raise ValidationError(
-            f"graph must be a HybridSSAGraph; got {type(graph).__name__}."
-        )
+        raise ValidationError(f"graph must be a HybridSSAGraph; got {type(graph).__name__}.")
     graph.validate()
 
     # Single pass over graph.nodes: verify qstate chain, count gates, resolve num_qubits,
@@ -786,7 +786,10 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 if q < 0 or q >= num_qubits:
                     raise conversion_error(
                         "QUBIT_OUT_OF_RANGE",
-                        f"Gate {gname!r} targets out-of-range qubits {qubits} for {num_qubits} qubits.",
+                        (
+                            f"Gate {gname!r} targets out-of-range qubits {qubits} for "
+                            f"{num_qubits} qubits."
+                        ),
                     )
             param_exprs = attrs.get("param_exprs", ())
             if gname in _QASM3_DIRECT_GATES:
@@ -804,10 +807,16 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 elif param_exprs:
                     if len(param_exprs) == 1:
                         p0 = param_exprs[0]
-                        p_str = _format_qasm3_expr(p0) if isinstance(p0, Expression) else f"{float(p0):.17g}"
+                        p_str = (
+                            _format_qasm3_expr(p0)
+                            if isinstance(p0, Expression)
+                            else f"{float(p0):.17g}"
+                        )
                     else:
                         p_str = ", ".join(
-                            _format_qasm3_expr(p) if isinstance(p, Expression) else f"{float(p):.17g}"
+                            _format_qasm3_expr(p)
+                            if isinstance(p, Expression)
+                            else f"{float(p):.17g}"
                             for p in param_exprs
                         )
                     lines.append(f"{gname}({p_str}) {q_args};")
@@ -816,60 +825,76 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 emitted_gates += 1
             elif gname == "rzz":
                 p0 = param_exprs[0]
-                p_str = _format_qasm3_expr(p0) if isinstance(p0, Expression) else f"{float(p0):.17g}"
+                p_str = (
+                    _format_qasm3_expr(p0) if isinstance(p0, Expression) else f"{float(p0):.17g}"
+                )
                 q0, q1 = qubits[0], qubits[1]
-                lines.extend((
-                    f"cx q[{q0}], q[{q1}];",
-                    f"rz({p_str}) q[{q1}];",
-                    f"cx q[{q0}], q[{q1}];",
-                ))
+                lines.extend(
+                    (
+                        f"cx q[{q0}], q[{q1}];",
+                        f"rz({p_str}) q[{q1}];",
+                        f"cx q[{q0}], q[{q1}];",
+                    )
+                )
                 emitted_gates += 1
             elif gname == "iswap":
                 q0, q1 = qubits[0], qubits[1]
-                lines.extend((
-                    f"s q[{q0}];",
-                    f"s q[{q1}];",
-                    f"h q[{q0}];",
-                    f"cx q[{q0}], q[{q1}];",
-                    f"cx q[{q1}], q[{q0}];",
-                    f"h q[{q1}];",
-                ))
+                lines.extend(
+                    (
+                        f"s q[{q0}];",
+                        f"s q[{q1}];",
+                        f"h q[{q0}];",
+                        f"cx q[{q0}], q[{q1}];",
+                        f"cx q[{q1}], q[{q0}];",
+                        f"h q[{q1}];",
+                    )
+                )
                 emitted_gates += 1
             elif gname == "rxx":
                 p0 = param_exprs[0]
-                p_str = _format_qasm3_expr(p0) if isinstance(p0, Expression) else f"{float(p0):.17g}"
+                p_str = (
+                    _format_qasm3_expr(p0) if isinstance(p0, Expression) else f"{float(p0):.17g}"
+                )
                 q0, q1 = qubits[0], qubits[1]
-                lines.extend((
-                    f"h q[{q0}];",
-                    f"h q[{q1}];",
-                    f"cx q[{q0}], q[{q1}];",
-                    f"rz({p_str}) q[{q1}];",
-                    f"cx q[{q0}], q[{q1}];",
-                    f"h q[{q0}];",
-                    f"h q[{q1}];",
-                ))
+                lines.extend(
+                    (
+                        f"h q[{q0}];",
+                        f"h q[{q1}];",
+                        f"cx q[{q0}], q[{q1}];",
+                        f"rz({p_str}) q[{q1}];",
+                        f"cx q[{q0}], q[{q1}];",
+                        f"h q[{q0}];",
+                        f"h q[{q1}];",
+                    )
+                )
                 emitted_gates += 1
             elif gname == "ryy":
                 p0 = param_exprs[0]
-                p_str = _format_qasm3_expr(p0) if isinstance(p0, Expression) else f"{float(p0):.17g}"
+                p_str = (
+                    _format_qasm3_expr(p0) if isinstance(p0, Expression) else f"{float(p0):.17g}"
+                )
                 q0, q1 = qubits[0], qubits[1]
-                lines.extend((
-                    f"rx(1.5707963267948966) q[{q0}];",
-                    f"rx(1.5707963267948966) q[{q1}];",
-                    f"cx q[{q0}], q[{q1}];",
-                    f"rz({p_str}) q[{q1}];",
-                    f"cx q[{q0}], q[{q1}];",
-                    f"rx(-1.5707963267948966) q[{q0}];",
-                    f"rx(-1.5707963267948966) q[{q1}];",
-                ))
+                lines.extend(
+                    (
+                        f"rx(1.5707963267948966) q[{q0}];",
+                        f"rx(1.5707963267948966) q[{q1}];",
+                        f"cx q[{q0}], q[{q1}];",
+                        f"rz({p_str}) q[{q1}];",
+                        f"cx q[{q0}], q[{q1}];",
+                        f"rx(-1.5707963267948966) q[{q0}];",
+                        f"rx(-1.5707963267948966) q[{q1}];",
+                    )
+                )
                 emitted_gates += 1
             elif gname == "sxdg":
                 q0 = qubits[0]
-                lines.extend((
-                    f"h q[{q0}];",
-                    f"sdg q[{q0}];",
-                    f"h q[{q0}];",
-                ))
+                lines.extend(
+                    (
+                        f"h q[{q0}];",
+                        f"sdg q[{q0}];",
+                        f"h q[{q0}];",
+                    )
+                )
                 emitted_gates += 1
             elif gname == "unitary" and len(qubits) == 1 and attrs.get("matrix") is not None:
                 from .qasm31 import zyz_decompose
@@ -901,7 +926,11 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 )
         elif n.op == "q_global_phase":
             gp_expr = n.attrs["phase_expr"]
-            p_str = _format_qasm3_expr(gp_expr) if isinstance(gp_expr, Expression) else f"{float(gp_expr):.17g}"
+            p_str = (
+                _format_qasm3_expr(gp_expr)
+                if isinstance(gp_expr, Expression)
+                else f"{float(gp_expr):.17g}"
+            )
             lines.append(f"gphase({p_str});")
 
     if emitted_gates != gate_count:

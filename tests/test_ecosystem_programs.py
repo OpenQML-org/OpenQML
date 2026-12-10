@@ -2,7 +2,6 @@ import numpy as np
 import pytest
 
 from openqml import (
-    AmplitudeOracle,
     Circuit,
     LayerSpec,
     Parameter,
@@ -11,10 +10,8 @@ from openqml import (
     as_circuit,
     convert,
     expectation,
-    finance,
     hardware_efficient,
     parameter_shift,
-    sim,
     statevector,
 )
 from tests._comparison import arrays_close
@@ -124,8 +121,6 @@ def test_six_wire_framework_state_and_readouts(six_wire_layer, framework):
         pytest.fail("Unexpected result.")
     if not arrays_close(report.values, _six_wire_observables(reference), atol=2e-12, rtol=0):
         pytest.fail("Numerical results differ.")
-
-
 
 
 def test_qiskit_python_factory_custom_gate_paramvector_and_nonlinearity():

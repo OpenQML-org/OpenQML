@@ -23,7 +23,7 @@ from ..ir.observables import (
     _pauli_terms,
 )
 from ._device_ops import matrix_cotangent
-from .dense import _TensorOps, _apply_matrix, _gate_matrix
+from .dense import _apply_matrix, _gate_matrix, _TensorOps
 
 _DIAG_1Q_GATES = frozenset({"id", "i", "z", "s", "sdg", "t", "tdg", "rz", "p"})
 _DIAG_2Q_GATES = frozenset({"cz", "cp", "rzz"})
@@ -107,7 +107,11 @@ class SubspaceSimConfig:
         if integer(self.max_qubits, "max_qubits", 1) > 64:
             raise ValidationError("max_qubits must be <= 64 for uint64 basis encoding.")
         integer(self.max_subspace_dim, "max_subspace_dim", 1)
-        if not isinstance(self.tolerance, (int, float)) or isinstance(self.tolerance, bool) or self.tolerance <= 0:
+        if (
+            not isinstance(self.tolerance, (int, float))
+            or isinstance(self.tolerance, bool)
+            or self.tolerance <= 0
+        ):
             raise ValidationError("tolerance must be a positive finite number.")
         if not math.isfinite(self.tolerance):
             raise ValidationError("tolerance must be finite.")
@@ -167,7 +171,9 @@ def _normalize_observables(observables, num_qubits: int) -> tuple:
     return obs_tuple
 
 
-def _normalize_scalar_bindings(circuit: Circuit, bindings: Mapping[str, object] | None) -> dict[str, float]:
+def _normalize_scalar_bindings(
+    circuit: Circuit, bindings: Mapping[str, object] | None
+) -> dict[str, float]:
     required = set(circuit.parameters)
     if bindings is None:
         if required:
@@ -200,7 +206,9 @@ class SymmetrySubspaceSimulator:
         tol = self.config.tolerance
         if num_gate_qubits == 1:
             if abs(matrix[0, 1]) > tol or abs(matrix[1, 0]) > tol:
-                raise ValidationError("1-qubit unitary gate does not conserve U(1) particle number.")
+                raise ValidationError(
+                    "1-qubit unitary gate does not conserve U(1) particle number."
+                )
         elif num_gate_qubits == 2:
             # Indices: 0=|00>, 1=|01>, 2=|10>, 3=|11>
             for r in range(4):
@@ -213,7 +221,8 @@ class SymmetrySubspaceSimulator:
                         )
         else:
             raise ValidationError(
-                f"Subspace simulator supports 1- or 2-qubit unitary gates; got {num_gate_qubits} qubits."
+                f"Subspace simulator supports 1- or 2-qubit unitary gates; got "
+                f"{num_gate_qubits} qubits."
             )
 
     def _apply_1q_diag(
@@ -288,7 +297,8 @@ class SymmetrySubspaceSimulator:
             if coeff == 0.0:
                 continue
             word = _dense_word(term)
-            # _masks expects q0 at bit 0; word[::-1] puts q_{n-1} at bit 0, matching big-endian basis.
+            # _masks expects q0 at bit 0; word[::-1] puts q_{n-1} at bit 0, matching big-endian
+            # basis.
             flip_mask, z_mask = _masks(word[::-1])
             y_count = word.count("Y")
 
@@ -303,7 +313,8 @@ class SymmetrySubspaceSimulator:
                 continue
 
             # Off-diagonal (hopping) Pauli term: flip_mask != 0
-            # Only conserves Hamming weight if popcount(flip_mask) is even and flipped state has weight k.
+            # Only conserves Hamming weight if popcount(flip_mask) is even and flipped state has
+            # weight k.
             if int(flip_mask).bit_count() % 2 != 0:
                 continue
             target_states = basis ^ np.uint64(flip_mask)
@@ -340,7 +351,9 @@ class SymmetrySubspaceSimulator:
         t0 = time.perf_counter()
         _require_circuit(circuit)
         if circuit.has_effects:
-            raise ValidationError("SymmetrySubspaceSimulator requires a unitary circuit without effects.")
+            raise ValidationError(
+                "SymmetrySubspaceSimulator requires a unitary circuit without effects."
+            )
         n = circuit.num_qubits
         if n > self.config.max_qubits:
             raise ValidationError(
@@ -352,7 +365,8 @@ class SymmetrySubspaceSimulator:
         subspace_dim = math.comb(n, k)
         if subspace_dim > self.config.max_subspace_dim:
             raise ValidationError(
-                f"Subspace dimension C({n}, {k})={subspace_dim} exceeds max_subspace_dim={self.config.max_subspace_dim}."
+                f"Subspace dimension C({n}, {k})={subspace_dim} exceeds "
+                f"max_subspace_dim={self.config.max_subspace_dim}."
             )
         full_dim = 1 << n
 
@@ -363,7 +377,8 @@ class SymmetrySubspaceSimulator:
         for op in circuit.operations:
             if op.name not in _SUPPORTED_SUBSPACE_GATES:
                 raise ValidationError(
-                    f"Gate {op.name!r} does not conserve U(1) particle number or is unsupported in subspace mode."
+                    f"Gate {op.name!r} does not conserve U(1) particle number or is "
+                    f"unsupported in subspace mode."
                 )
 
         basis = _generate_subspace_basis(n, k)
@@ -420,7 +435,9 @@ class SymmetrySubspaceSimulator:
                 state[~same] *= em
             elif name == "swap":
                 q0, q1 = op.qubits
-                self._apply_2q_block(state, basis, pascal, n, k, q0, q1, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0)
+                self._apply_2q_block(
+                    state, basis, pascal, n, k, q0, q1, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0
+                )
             elif name == "iswap":
                 q0, q1 = op.qubits
                 self._apply_2q_block(state, basis, pascal, n, k, q0, q1, 1.0, 1.0, 0.0, 1j, 1j, 0.0)
@@ -435,7 +452,9 @@ class SymmetrySubspaceSimulator:
                 c, s = math.cos(0.5 * theta), math.sin(0.5 * theta)
                 off01 = -1j * s * np.exp(-1j * beta)
                 off10 = -1j * s * np.exp(1j * beta)
-                self._apply_2q_block(state, basis, pascal, n, k, q0, q1, 1.0, 1.0, c, off01, off10, c)
+                self._apply_2q_block(
+                    state, basis, pascal, n, k, q0, q1, 1.0, 1.0, c, off01, off10, c
+                )
             elif name == "unitary":
                 mat = np.asarray(op.matrix, dtype=cdtype)
                 nq = len(op.qubits)
@@ -498,10 +517,13 @@ class CheckpointStatevectorSimulator:
         """Compute full statevector for a unitary circuit."""
         _require_circuit(circuit)
         if circuit.has_effects:
-            raise ValidationError("CheckpointStatevectorSimulator requires a unitary circuit without effects.")
+            raise ValidationError(
+                "CheckpointStatevectorSimulator requires a unitary circuit without effects."
+            )
         if circuit.num_qubits > self.config.max_qubits:
             raise ValidationError(
-                f"Circuit has {circuit.num_qubits} qubits, exceeding max_qubits={self.config.max_qubits}."
+                f"Circuit has {circuit.num_qubits} qubits, exceeding max_qubits="
+                f"{self.config.max_qubits}."
             )
         resolved = _normalize_scalar_bindings(circuit, bindings)
         ops = _TensorOps()
@@ -537,10 +559,13 @@ class CheckpointStatevectorSimulator:
         """
         _require_circuit(circuit)
         if circuit.has_effects:
-            raise ValidationError("Adjoint differentiation requires a unitary circuit without effects.")
+            raise ValidationError(
+                "Adjoint differentiation requires a unitary circuit without effects."
+            )
         if circuit.num_qubits > self.config.max_qubits:
             raise ValidationError(
-                f"Circuit has {circuit.num_qubits} qubits, exceeding max_qubits={self.config.max_qubits}."
+                f"Circuit has {circuit.num_qubits} qubits, exceeding max_qubits="
+                f"{self.config.max_qubits}."
             )
 
         if isinstance(observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)):
@@ -559,9 +584,7 @@ class CheckpointStatevectorSimulator:
         if cotangents is None:
             cotangent_arr = np.ones((count, len(obs_tuple)), dtype=float)
         else:
-            cotangent_arr = _real_array(
-                cotangents, (count, len(obs_tuple)), "Cotangents"
-            )
+            cotangent_arr = _real_array(cotangents, (count, len(obs_tuple)), "Cotangents")
 
         # Validate all angle expressions upfront.
         circuit.global_phase.evaluate(resolved_bindings)

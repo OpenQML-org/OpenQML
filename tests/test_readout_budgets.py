@@ -216,10 +216,6 @@ def test_pennylane_analytic_pauli_returns_include_measurement_only_named_wires()
             oq.sim.certified_readout(unsupported, absolute_error=0)
 
 
-
-
-
-
 def test_plan_admission_precedes_tensor_allocation_and_unbounded_bit_iterators(monkeypatch):
     from openqml.sim import _mps
 

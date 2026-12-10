@@ -116,7 +116,9 @@ def lightcone_reduce(
     circuit: Circuit | str | Any,
     target_qubits: Iterable[int],
 ) -> LightConeReport:
-    """Extract the minimal causal subcircuit affecting ``target_qubits`` via backward DAG traversal."""
+    """Extract the minimal causal subcircuit affecting ``target_qubits`` via backward DAG
+    traversal.
+    """
     circ = _normalize_circuit(circuit)
     n = circ.num_qubits
 
@@ -296,7 +298,11 @@ class CircuitEquivalenceChecker:
         n_random_params: int = 5,
         seed: int | None = None,
     ) -> None:
-        if isinstance(n_random_params, bool) or not isinstance(n_random_params, int) or n_random_params < 1:
+        if (
+            isinstance(n_random_params, bool)
+            or not isinstance(n_random_params, int)
+            or n_random_params < 1
+        ):
             raise ValidationError("n_random_params must be an integer >= 1.")
         self.atol = self._validate_atol(atol)
         self.n_random_params = int(n_random_params)
@@ -311,13 +317,14 @@ class CircuitEquivalenceChecker:
         bindings: Mapping[str, float] | Sequence[Mapping[str, float]] | None = None,
     ) -> EquivalenceReport:
         eff_atol = self.atol if atol is None else self._validate_atol(atol)
-        """Verify global-phase-invariant unitary equivalence via tensor contraction and SVD witness."""
+        (
+            "Verify global-phase-invariant unitary equivalence via tensor contraction and "
+            "SVD witness."
+        )
         c_a = _normalize_circuit(circuit_a)
         c_b = _normalize_circuit(circuit_b)
         if c_a.num_qubits != c_b.num_qubits:
-            raise ValidationError(
-                f"Qubit count mismatch: {c_a.num_qubits} != {c_b.num_qubits}."
-            )
+            raise ValidationError(f"Qubit count mismatch: {c_a.num_qubits} != {c_b.num_qubits}.")
         _validate_unitary_circuit(c_a)
         _validate_unitary_circuit(c_b)
 
@@ -332,7 +339,12 @@ class CircuitEquivalenceChecker:
             else:
                 rng = np.random.default_rng(self.seed)
                 binding_list = [
-                    {name: float(val) for name, val in zip(all_params, rng.uniform(0.0, 2.0 * np.pi, len(all_params)))}
+                    {
+                        name: float(val)
+                        for name, val in zip(
+                            all_params, rng.uniform(0.0, 2.0 * np.pi, len(all_params)), strict=False
+                        )
+                    }
                     for _ in range(self.n_random_params)
                 ]
         elif isinstance(bindings, Mapping):
@@ -349,13 +361,19 @@ class CircuitEquivalenceChecker:
                         **base,
                         **{
                             name: float(val)
-                            for name, val in zip(rem_params, rng.uniform(0.0, 2.0 * np.pi, len(rem_params)))
+                            for name, val in zip(
+                                rem_params,
+                                rng.uniform(0.0, 2.0 * np.pi, len(rem_params)),
+                                strict=False,
+                            )
                         },
                     }
                     for _ in range(self.n_random_params)
                 ]
         else:
-            binding_list = [{str(k): self._validate_binding_value(v) for k, v in b.items()} for b in bindings]
+            binding_list = [
+                {str(k): self._validate_binding_value(v) for k, v in b.items()} for b in bindings
+            ]
             if not binding_list:
                 raise ValidationError("bindings sequence must not be empty.")
 
@@ -419,14 +437,10 @@ class CircuitEquivalenceChecker:
         c_a = _normalize_circuit(circuit_a)
         c_b = _normalize_circuit(circuit_b)
         if c_a.num_qubits != c_b.num_qubits:
-            raise ValidationError(
-                f"Qubit count mismatch: {c_a.num_qubits} != {c_b.num_qubits}."
-            )
+            raise ValidationError(f"Qubit count mismatch: {c_a.num_qubits} != {c_b.num_qubits}.")
 
         obs = _parse_observable(observable, c_a.num_qubits)
-        target_qubits = sorted(
-            {q for term in _pauli_terms(obs) for q, _ in _pauli_sites(term)}
-        )
+        target_qubits = sorted({q for term in _pauli_terms(obs) for q, _ in _pauli_sites(term)})
 
         if not target_qubits:
             return EquivalenceReport(
@@ -459,7 +473,9 @@ class CircuitEquivalenceChecker:
             binding_list = [
                 {
                     name: float(val)
-                    for name, val in zip(all_params, rng.uniform(0.0, 2.0 * np.pi, len(all_params)))
+                    for name, val in zip(
+                        all_params, rng.uniform(0.0, 2.0 * np.pi, len(all_params)), strict=False
+                    )
                 }
                 for _ in range(eff_n_params)
             ]

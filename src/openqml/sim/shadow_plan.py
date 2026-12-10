@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Literal, Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -48,7 +49,11 @@ class ShadowEstimatorPlan:
     ) -> None:
         if not observables:
             raise ValidationError("observables must be non-empty.")
-        if isinstance(n_measurements, bool) or not isinstance(n_measurements, (int, np.integer)) or int(n_measurements) < 1:
+        if (
+            isinstance(n_measurements, bool)
+            or not isinstance(n_measurements, (int, np.integer))
+            or int(n_measurements) < 1
+        ):
             raise ValidationError("n_measurements must be an integer >= 1.")
         if (
             isinstance(delta, bool)
@@ -72,7 +77,9 @@ class ShadowEstimatorPlan:
             raise ValidationError("All Pauli observables must have identical length.")
         for o in self.observables:
             if set(o) - _PAULI_CODE.keys():
-                raise ValidationError(f"Invalid Pauli observable {o!r}; expected characters in I, X, Y, Z.")
+                raise ValidationError(
+                    f"Invalid Pauli observable {o!r}; expected characters in I, X, Y, Z."
+                )
         self.num_qubits = n
         self.n_measurements = int(n_measurements)
         self.mode = mode
@@ -86,7 +93,8 @@ class ShadowEstimatorPlan:
                 or int(n_mom_blocks) > int(n_measurements)
             ):
                 raise ValidationError(
-                    f"n_mom_blocks must be an integer in [1, {int(n_measurements)}], got {n_mom_blocks!r}."
+                    f"n_mom_blocks must be an integer in [1, {int(n_measurements)}], "
+                    f"got {n_mom_blocks!r}."
                 )
             self.n_mom_blocks: int | None = int(n_mom_blocks)
         else:
@@ -114,7 +122,9 @@ class ShadowEstimatorPlan:
     def _compute_hit_matrix(self, sched: np.ndarray) -> np.ndarray:
         # hits[m, i] = True iff sched[m, q] == obs[i, q] for all q where obs[i, q] != 0
         # shape (M, L)
-        match = (self._obs_codes[None, :, :] == 0) | (sched[:, None, :] == self._obs_codes[None, :, :])
+        match = (self._obs_codes[None, :, :] == 0) | (
+            sched[:, None, :] == self._obs_codes[None, :, :]
+        )
         return np.all(match, axis=2)
 
     def build_schedule(self) -> np.ndarray:
@@ -148,8 +158,12 @@ class ShadowEstimatorPlan:
                     comp_w = compatible & ((obs_q == 0) | (obs_q == w))
                     unass_w = unassigned_supp - (obs_q != 0).astype(np.int64)
                     # Probability current row hits obs i given assignment w at qubit q
-                    p_cur = np.where(comp_w, 3.0 ** (-np.maximum(unass_w, 0).astype(np.float64)), 0.0)
-                    log_terms = -nu * hits_done + np.log1p(-eta * p_cur) + rem_rows * log_unassigned_step
+                    p_cur = np.where(
+                        comp_w, 3.0 ** (-np.maximum(unass_w, 0).astype(np.float64)), 0.0
+                    )
+                    log_terms = (
+                        -nu * hits_done + np.log1p(-eta * p_cur) + rem_rows * log_unassigned_step
+                    )
                     # Shifted log-sum-exp for numerical stability
                     shift = float(np.max(log_terms))
                     pot = shift + math.log(float(np.sum(np.exp(log_terms - shift))))
@@ -172,7 +186,9 @@ class ShadowEstimatorPlan:
     ) -> DerandomizedShadowEstimate:
         """Estimate expectations and certified confidence radii from measured bitstrings (M, n)."""
         if bound not in {"auto", "hoeffding", "empirical_bernstein", "mom"}:
-            raise ValidationError("bound must be 'auto', 'hoeffding', 'empirical_bernstein', or 'mom'.")
+            raise ValidationError(
+                "bound must be 'auto', 'hoeffding', 'empirical_bernstein', or 'mom'."
+            )
         try:
             raw_bits = np.asarray(bitstrings)
         except (TypeError, ValueError) as exc:
@@ -182,10 +198,13 @@ class ShadowEstimatorPlan:
             or np.issubdtype(raw_bits.dtype, np.complexfloating)
             or not np.issubdtype(raw_bits.dtype, np.number)
         ):
-            raise ValidationError("bitstrings must contain only integer 0 and 1 (not bool/complex/str).")
+            raise ValidationError(
+                "bitstrings must contain only integer 0 and 1 (not bool/complex/str)."
+            )
         if raw_bits.shape != (self.n_measurements, self.num_qubits):
             raise ValidationError(
-                f"Expected bitstrings shape {(self.n_measurements, self.num_qubits)}, got {raw_bits.shape}."
+                f"Expected bitstrings shape {(self.n_measurements, self.num_qubits)}, "
+                f"got {raw_bits.shape}."
             )
         if not np.all(np.isfinite(raw_bits)) or np.any((raw_bits != 0) & (raw_bits != 1)):
             raise ValidationError("bitstrings must contain only 0 and 1.")
@@ -209,9 +228,14 @@ class ShadowEstimatorPlan:
             if self.n_mom_blocks is not None:
                 K = int(self.n_mom_blocks)
                 if K < 1 or K > self.n_measurements:
-                    raise ValidationError(f"n_mom_blocks must lie in [1, {self.n_measurements}], got {K}.")
+                    raise ValidationError(
+                        f"n_mom_blocks must lie in [1, {self.n_measurements}], got {K}."
+                    )
             else:
-                K = min(self.n_measurements, max(1, int(math.ceil(2.0 * math.log(2.0 * L / self.delta)))))
+                K = min(
+                    self.n_measurements,
+                    max(1, int(math.ceil(2.0 * math.log(2.0 * L / self.delta)))),
+                )
             if self.mode == "derandomized":
                 # Unbiased MoM over direct hitting shots (no 3^{w_i} inflation!)
                 for i in range(L):
@@ -235,7 +259,9 @@ class ShadowEstimatorPlan:
                 blocks = snaps.reshape(K, B, L)
                 block_means = np.mean(blocks, axis=1)
                 values = np.clip(np.median(block_means, axis=0), -1.0, 1.0)
-                radii = np.sqrt(34.0 * (3.0 ** self._obs_weights.astype(np.float64)) * K / max(used, 1))
+                radii = np.sqrt(
+                    34.0 * (3.0 ** self._obs_weights.astype(np.float64)) * K / max(used, 1)
+                )
             used_bound: Literal["hoeffding", "empirical_bernstein", "mom", "auto"] = "mom"
         else:
             log_h = math.log(2.0 * L / self.delta)
@@ -310,7 +336,11 @@ class ShadowEstimatorPlan:
         bound: Literal["auto", "hoeffding", "empirical_bernstein", "mom"] = "auto",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Shadow-assisted parameter-shift gradient with certified per-parameter radii."""
-        if isinstance(shift, bool) or not isinstance(shift, (int, float, np.number)) or not math.isfinite(float(shift)):
+        if (
+            isinstance(shift, bool)
+            or not isinstance(shift, (int, float, np.number))
+            or not math.isfinite(float(shift))
+        ):
             raise ValidationError("shift must be a finite real number.")
         shift = float(shift)
         sin_s = math.sin(shift)
@@ -338,8 +368,12 @@ class ShadowEstimatorPlan:
             tm = th.copy()
             tp[j] += shift
             tm[j] -= shift
-            est_p = self.estimate_from_outcomes(sample_fn(tp, self._schedule), coeffs=c, bound=bound)
-            est_m = self.estimate_from_outcomes(sample_fn(tm, self._schedule), coeffs=c, bound=bound)
+            est_p = self.estimate_from_outcomes(
+                sample_fn(tp, self._schedule), coeffs=c, bound=bound
+            )
+            est_m = self.estimate_from_outcomes(
+                sample_fn(tm, self._schedule), coeffs=c, bound=bound
+            )
             assert est_p.hamiltonian_value is not None and est_m.hamiltonian_value is not None
             assert est_p.hamiltonian_radius is not None and est_m.hamiltonian_radius is not None
             grads[j] = inv_2sin * (est_p.hamiltonian_value - est_m.hamiltonian_value)

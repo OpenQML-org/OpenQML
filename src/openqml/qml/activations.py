@@ -27,7 +27,8 @@ def _import_torch() -> Any:
         return torch
     except ImportError as exc:
         raise MissingDependencyError(
-            'PyTorch is required for .to_torch(). Install with: python -m pip install "openqml[torch]".'
+            "PyTorch is required for .to_torch(). Install with: python -m pip install "
+            '"openqml[torch]".'
         ) from exc
 
 
@@ -306,11 +307,14 @@ class QuantumSwiGLU:
         self.in_features = integer(in_features, "in_features", 1)
         if hidden_features is not None and hidden_dim is not None and hidden_features != hidden_dim:
             raise ValidationError(
-                f"Conflicting hidden sizes: hidden_features={hidden_features} vs hidden_dim={hidden_dim}."
+                f"Conflicting hidden sizes: hidden_features={hidden_features} vs "
+                f"hidden_dim={hidden_dim}."
             )
         hid = hidden_features if hidden_features is not None else hidden_dim
         if hid is None:
-            raise ValidationError("Must specify hidden_features (or hidden_dim) as a positive integer.")
+            raise ValidationError(
+                "Must specify hidden_features (or hidden_dim) as a positive integer."
+            )
         self.hidden_features = integer(hid, "hidden_features", 1)
         self.hidden_dim = self.hidden_features
         self.out_features = (
@@ -341,7 +345,8 @@ class QuantumSwiGLU:
         arr = _as_finite_float_array(x, "HybridSwiGLU")
         if arr.ndim < 1 or arr.size == 0 or arr.shape[-1] != self.in_features:
             raise ValidationError(
-                f"Expected non-empty input tensor with trailing dimension {self.in_features} "
+                "Expected non-empty input tensor with trailing dimension "
+                f"{self.in_features} "
                 f"(e.g. shape (batch, {self.in_features})), got shape {arr.shape}."
             )
         max_abs = float(np.max(np.abs(arr)))
@@ -401,11 +406,13 @@ class QuantumSwiGLU:
             def forward(self, x: Any) -> Any:
                 if not isinstance(x, torch.Tensor) or not x.is_floating_point():
                     raise ValidationError(
-                        f"Expected floating-point torch.Tensor of shape (batch, {self.in_features})."
+                        f"Expected floating-point torch.Tensor of shape (batch, "
+                        f"{self.in_features})."
                     )
                 if x.ndim < 1 or x.numel() == 0 or x.shape[-1] != self.in_features:
                     raise ValidationError(
-                        f"Expected non-empty input tensor with trailing dimension {self.in_features} "
+                        "Expected non-empty input tensor with trailing dimension "
+                        f"{self.in_features} "
                         f"(e.g. shape (batch, {self.in_features})), got shape {tuple(x.shape)}."
                     )
                 x_c = x.contiguous()

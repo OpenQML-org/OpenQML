@@ -23,15 +23,19 @@ Grinko et al. (2021) Iterative Quantum Amplitude Estimation (IQAE):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
-from typing import Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, CircuitBuilder
-from .rough_vol_iqae import IQAEResult, IterativeQuantumAmplitudeEstimator
+from .rough_vol_iqae import (
+    IQAEResult,
+    IterativeQuantumAmplitudeEstimator,
+    _validate_real_scalar,
+)
 
 __all__ = [
     "QuantumTailRiskResult",
@@ -45,9 +49,9 @@ __all__ = [
 
 def _validate_probabilities(probabilities: np.ndarray | Sequence[float]) -> tuple[np.ndarray, int]:
     raw = np.asarray(probabilities)
-    if raw.dtype == np.bool_ or raw.dtype.kind not in "iuf":
+    if raw.ndim != 1 or raw.dtype.kind not in "iuf":
         raise ValidationError("probabilities must be a real numeric 1D array.")
-    probs = np.asarray(raw, dtype=np.float64).reshape(-1)
+    probs = np.asarray(raw, dtype=np.float64)
     if probs.size < 2:
         raise ValidationError("probabilities must contain at least 2 discrete bins.")
     if not np.all(np.isfinite(probs)) or np.any(probs < -1e-12):
@@ -60,7 +64,8 @@ def _validate_probabilities(probabilities: np.ndarray | Sequence[float]) -> tupl
     n_qubits = int(math.ceil(math.log2(probs.size)))
     if n_qubits > 12:
         raise ValidationError(
-            f"Gate-level Grover-Rudolph state preparation supports up to 12 distribution qubits (4096 bins); got {n_qubits}."
+            f"Gate-level Grover-Rudolph state preparation supports up to 12 "
+            f"distribution qubits (4096 bins); got {n_qubits}."
         )
     padded_size = 1 << n_qubits
     if probs.size < padded_size:
@@ -76,7 +81,6 @@ def _gray_ucry_angles(angles: np.ndarray) -> np.ndarray:
     m = alpha.size
     if m == 1:
         return alpha.copy()
-    k = int(round(math.log2(m)))
     # Fast Walsh-Hadamard transform (unnormalized) in O(k * 2^k)
     fwht = alpha.copy()
     step = 1
@@ -178,10 +182,10 @@ def build_payoff_circuit(
     """
     probs, n_dist = _validate_probabilities(probabilities)
     raw_f = np.asarray(payoffs)
-    if raw_f.dtype == np.bool_ or raw_f.dtype.kind not in "iuf":
+    if raw_f.ndim != 1 or raw_f.dtype.kind not in "iuf":
         raise ValidationError("payoffs must be a real numeric 1D array.")
-    vals = np.asarray(raw_f, dtype=np.float64).reshape(-1)
-    orig_len = np.asarray(probabilities).reshape(-1).size
+    vals = np.asarray(raw_f, dtype=np.float64)
+    orig_len = np.asarray(probabilities).size
     if vals.size != orig_len:
         raise ValidationError(
             f"payoffs length ({vals.size}) must match probabilities length ({orig_len})."
@@ -189,14 +193,16 @@ def build_payoff_circuit(
     if not np.all(np.isfinite(vals)) or np.any(vals < -1e-12) or np.any(vals > 1.0 + 1e-12):
         raise ValidationError("normalized payoffs must be finite and lie in [0, 1].")
     vals = np.clip(vals, 0.0, 1.0)
-    padded_size = 1 << n_dist
-    if vals.size < padded_size:
-        padded_vals = np.zeros(padded_size, dtype=np.float64)
-        padded_vals[: vals.size] = vals
-        vals = padded_vals
+    preparation = CircuitBuilder(n_dist + 1)
+    _append_grover_rudolph(preparation, probs, n_dist)
+    return _with_payoff(preparation.build(), vals)
 
-    builder = CircuitBuilder(n_dist + 1)
-    _append_grover_rudolph(builder, probs, n_dist)
+
+def _with_payoff(preparation: Circuit, vals: np.ndarray) -> Circuit:
+    n_dist = preparation.num_qubits - 1
+    if vals.size < 1 << n_dist:
+        vals = np.pad(vals, (0, (1 << n_dist) - vals.size))
+    builder = CircuitBuilder.from_circuit(preparation)
     payoff_angles = 2.0 * np.arcsin(np.sqrt(vals))
     _append_ucry(builder, list(range(n_dist)), n_dist, payoff_angles)
     return builder.build()
@@ -229,8 +235,9 @@ class QuantumTailRiskEstimator:
 
     1. Sorts losses in ascending order ``L_0 <= L_1 <= ... <= L_{M-1}``.
     2. Finds ``VaR_alpha = inf { L_k : P(L <= L_k) >= alpha }`` via binary search
-       where each CDF evaluation ``P(L <= L_k)`` is estimated by IQAE on a native
-       ``{RY, CX}`` Grover-Rudolph + threshold-comparator circuit.
+       using IQAE on a native ``{RY, CX}`` payoff circuit. When the confidence
+       interval straddles the threshold, the supplied discrete CDF resolves
+       the decision.
     3. Estimates ``CVaR_alpha`` via the exact Rockafellar-Uryasev identity
        ``CVaR_alpha = VaR_alpha + E[max(L - VaR_alpha, 0)] / (1 - alpha)``
        using IQAE on a native ``{RY, CX}`` linear-payoff controlled-rotation circuit.
@@ -245,19 +252,18 @@ class QuantumTailRiskEstimator:
         shots_per_round: int = 32,
         seed: int | None = None,
     ) -> None:
-        self.epsilon = float(epsilon)
-        self.confidence_alpha = float(confidence_alpha)
-        self.confint_method = confint_method
-        self.shots_per_round = int(shots_per_round)
-        self.seed = seed
-        # Validate hyperparameters immediately via IterativeQuantumAmplitudeEstimator
-        self._base_iqae = IterativeQuantumAmplitudeEstimator(
-            epsilon=self.epsilon,
-            alpha=self.confidence_alpha,
-            confint_method=self.confint_method,
-            shots_per_round=self.shots_per_round,
-            seed=self.seed,
+        validated = IterativeQuantumAmplitudeEstimator(
+            epsilon=epsilon,
+            alpha=confidence_alpha,
+            confint_method=confint_method,
+            shots_per_round=shots_per_round,
+            seed=seed,
         )
+        self.epsilon = validated.epsilon
+        self.confidence_alpha = validated.alpha
+        self.confint_method = validated.confint_method
+        self.shots_per_round = validated.shots_per_round
+        self.seed = validated.seed
 
     def estimate(
         self,
@@ -267,45 +273,45 @@ class QuantumTailRiskEstimator:
         alpha: float = 0.95,
     ) -> QuantumTailRiskResult:
         """Estimate VaR_alpha and CVaR_alpha for a discrete loss distribution."""
-        if isinstance(alpha, (bool, np.bool_)) or not isinstance(alpha, (int, float, np.number)):
-            raise ValidationError("alpha must be a finite float in (0, 1).")
-        alpha_val = float(alpha)
-        if not math.isfinite(alpha_val) or not (0.0 < alpha_val < 1.0):
-            raise ValidationError(f"alpha must lie strictly in (0, 1); got {alpha!r}.")
+        alpha_val = _validate_real_scalar(
+            alpha, "alpha", min_value=0.0, max_value=1.0, strict_min=True, strict_max=True
+        )
 
         raw_l = np.asarray(losses)
-        if raw_l.dtype == np.bool_ or raw_l.dtype.kind not in "iuf":
+        if raw_l.ndim != 1 or raw_l.dtype.kind not in "iuf":
             raise ValidationError("losses must be a real numeric 1D array.")
-        loss_arr = np.asarray(raw_l, dtype=np.float64).reshape(-1)
+        loss_arr = np.asarray(raw_l, dtype=np.float64)
         raw_p = np.asarray(probabilities)
-        if raw_p.dtype == np.bool_ or raw_p.dtype.kind not in "iuf":
-            raise ValidationError("probabilities must be a real numeric 1D array.")
-        prob_arr = np.asarray(raw_p, dtype=np.float64).reshape(-1)
-
-        if loss_arr.size < 2 or loss_arr.size != prob_arr.size:
-            raise ValidationError("losses and probabilities must be 1D arrays of equal length >= 2.")
+        prob_arr, n_dist = _validate_probabilities(raw_p)
+        if loss_arr.size != raw_p.size:
+            raise ValidationError(
+                "losses and probabilities must be 1D arrays of equal length >= 2."
+            )
         if not np.all(np.isfinite(loss_arr)):
             raise ValidationError("losses must contain only finite real values.")
 
-        # Validate probabilities and sort by ascending loss
-        _validate_probabilities(prob_arr)
-        prob_arr = np.clip(prob_arr, 0.0, None)
-        prob_arr = prob_arr / float(np.sum(prob_arr))
         order = np.argsort(loss_arr, kind="mergesort")
         sorted_losses = loss_arr[order]
-        sorted_probs = prob_arr[order]
+        sorted_probs = prob_arr[: raw_p.size][order]
+        exact_cdf = np.cumsum(sorted_probs)
 
         num_bins = int(sorted_losses.size)
-        n_dist = int(math.ceil(math.log2(num_bins)))
         n_qubits = n_dist + 1
+        prepared = CircuitBuilder(n_qubits)
+        _append_grover_rudolph(
+            prepared, np.pad(sorted_probs, (0, (1 << n_dist) - num_bins)), n_dist
+        )
+        preparation = prepared.build()
+        # Binary search, final CDF, and excess payoff share the confidence budget.
+        query_alpha = self.confidence_alpha / (n_dist + 2)
 
         # Step 1: IQAE binary search for VaR_alpha = inf { L_k : F(L_k) >= alpha }
         lo = 0
-        hi = num_bins - 1
+        last_supported = int(np.flatnonzero(sorted_probs)[-1])
+        hi = last_supported
         bisection_steps = 0
         total_oracle_queries = 0
         total_classical_bound = 0
-        last_cdf_res: IQAEResult | None = None
         cdf_cache: dict[int, IQAEResult] = {}
         call_idx = 0
 
@@ -315,12 +321,12 @@ class QuantumTailRiskEstimator:
                 return cdf_cache[k]
             indicator = np.zeros(num_bins, dtype=np.float64)
             indicator[: k + 1] = 1.0
-            circ = build_payoff_circuit(sorted_probs, indicator)
+            circ = _with_payoff(preparation, indicator)
             est_seed = None if self.seed is None else self.seed + call_idx * 1009
             call_idx += 1
             iqae = IterativeQuantumAmplitudeEstimator(
                 epsilon=self.epsilon,
-                alpha=self.confidence_alpha,
+                alpha=query_alpha,
                 confint_method=self.confint_method,
                 shots_per_round=self.shots_per_round,
                 seed=est_seed,
@@ -335,8 +341,12 @@ class QuantumTailRiskEstimator:
             mid = (lo + hi) // 2
             res = _eval_cdf(mid)
             bisection_steps += 1
-            last_cdf_res = res
-            if res.amplitude >= alpha_val:
+            lower, upper = res.confidence_interval
+            if lower <= alpha_val <= upper:
+                below_threshold = exact_cdf[mid] < alpha_val
+            else:
+                below_threshold = upper < alpha_val
+            if not below_threshold:
                 hi = mid
             else:
                 lo = mid + 1
@@ -350,19 +360,25 @@ class QuantumTailRiskEstimator:
         var_val = float(sorted_losses[var_idx])
 
         # Step 2: Quantum CVaR via exact Rockafellar-Uryasev excess-loss IQAE
-        max_loss = float(sorted_losses[-1])
+        max_loss = float(sorted_losses[last_supported])
         span = max_loss - var_val
-        if span <= 1e-15:
+        if span == 0.0:
             cvar_val = var_val
             cvar_ci = (var_val, var_val)
             excess_res: IQAEResult | None = None
         else:
-            excess_norm = np.clip((sorted_losses - var_val) / span, 0.0, 1.0)
-            cvar_circ = build_payoff_circuit(sorted_probs, excess_norm)
+            support = np.clip(sorted_losses, var_val, max_loss)
+            if math.isfinite(span):
+                excess_norm = (support - var_val) / span
+            else:
+                scale = max(abs(var_val), abs(max_loss))
+                lower = var_val / scale
+                excess_norm = (support / scale - lower) / (max_loss / scale - lower)
+            cvar_circ = _with_payoff(preparation, np.clip(excess_norm, 0.0, 1.0))
             est_seed = None if self.seed is None else self.seed + call_idx * 1009
             iqae = IterativeQuantumAmplitudeEstimator(
                 epsilon=self.epsilon,
-                alpha=self.confidence_alpha,
+                alpha=query_alpha,
                 confint_method=self.confint_method,
                 shots_per_round=self.shots_per_round,
                 seed=est_seed,
@@ -370,12 +386,13 @@ class QuantumTailRiskEstimator:
             excess_res = iqae.estimate(cvar_circ, objective_qubit=n_dist)
             total_oracle_queries += excess_res.oracle_queries
             total_classical_bound += excess_res.classical_queries_bound
-            scale = span / (1.0 - alpha_val)
-            cvar_val = float(var_val + scale * excess_res.amplitude)
-            cvar_ci = (
-                float(var_val + scale * excess_res.confidence_interval[0]),
-                float(var_val + scale * excess_res.confidence_interval[1]),
-            )
+
+            def cvar_at(payoff_amplitude: float) -> float:
+                tail_fraction = min(1.0, payoff_amplitude / (1.0 - alpha_val))
+                return (1.0 - tail_fraction) * var_val + tail_fraction * max_loss
+
+            cvar_val = cvar_at(excess_res.amplitude)
+            cvar_ci = tuple(cvar_at(bound) for bound in excess_res.confidence_interval)
 
         speedup = float(total_classical_bound) / float(max(1, total_oracle_queries))
         return QuantumTailRiskResult(
@@ -491,7 +508,9 @@ class QuantumPortfolioCVaRDecomposer:
         n_bins = 1 << self.num_qubits
         edges = np.linspace(-4.5, 4.5, n_bins + 1, dtype=np.float64)
         z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf_vals = np.array([0.5 * (1.0 + math.erf(float(e) / math.sqrt(2.0))) for e in edges], dtype=np.float64)
+        cdf_vals = np.array(
+            [0.5 * (1.0 + math.erf(float(e) / math.sqrt(2.0))) for e in edges], dtype=np.float64
+        )
         probs = np.maximum(np.diff(cdf_vals), 0.0)
         probs /= float(np.sum(probs))
         loss_grid = mean_loss + std_loss * z_mid

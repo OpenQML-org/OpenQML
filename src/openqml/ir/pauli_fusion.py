@@ -150,6 +150,4 @@ def fuse_pauli_rotations(circuit, *, max_work=1_000_000, max_operations=100_000)
         result = simplify(replace(circuit, operations=tuple(output)))
 
     after_stats = before_stats if result is circuit else circuit_stats(result)
-    return PauliFusionResult(
-        result, before_stats, after_stats, fused, conjugations, work
-    )
+    return PauliFusionResult(result, before_stats, after_stats, fused, conjugations, work)

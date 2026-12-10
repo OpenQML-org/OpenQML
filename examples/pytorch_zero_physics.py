@@ -3,7 +3,8 @@
 Covers:
   1. Selecting layer capacity from dimensions and a latency budget (`suggest_config`)
   2. Using `QuantumResidualBlock` and `QuantumLinear` inside `nn.Sequential`
-  3. Replacing a linear layer in an existing `nn.Module` (`embed_quantum_layer`) and training with Adam
+  3. Replacing a linear layer in an existing `nn.Module` (`embed_quantum_layer`) and training with
+  Adam
   4. Training a standalone tabular `QuantumRegressor` in NumPy
 
 Run:
@@ -12,16 +13,7 @@ Run:
 
 from __future__ import annotations
 
-from pathlib import Path
-import sys
-
 import numpy as np
-
-# Allow running directly from a source checkout without installation.
-_ROOT = Path(__file__).resolve().parents[1]
-_SRC = _ROOT / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
 
 from openqml import (
     QuantumLinear,

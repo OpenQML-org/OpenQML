@@ -1,10 +1,13 @@
-"""Decision-Focused Wasserstein DRO with differentiable L1 deadzones and bounded-spectrum quantum policies."""
+"""Decision-Focused Wasserstein DRO with differentiable L1 deadzones and bounded-spectrum quantum
+policies.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -26,7 +29,9 @@ class DeadzoneProjectionResult:
 
 
 def _check_real_scalar(val: object, name: str) -> float:
-    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+    if isinstance(val, (bool, np.bool_)) or not isinstance(
+        val, (int, float, np.integer, np.floating)
+    ):
         raise ValidationError(f"{name} must be a finite real number.")
     fval = float(val)
     if not np.isfinite(fval):
@@ -77,7 +82,8 @@ def solve_deadzone_projection(
 ) -> DeadzoneProjectionResult:
     """Exact O(N log N) breakpoint solver for the L1-turnover deadzone box-simplex projection:
 
-        w*(z; w_prev) = argmin_{w in C} 0.5 ||w - z||_2^2 + tc_penalty * ||tc_costs * (w - w_prev)||_1
+        w*(z; w_prev) = argmin_{w in C} 0.5 ||w - z||_2^2 + tc_penalty * ||tc_costs * (w -
+        w_prev)||_1
         C = {w in R^N : sum(w) = budget, lower <= w <= upper}.
 
     Returns machine-precision feasible weights (|sum(w) - budget| <= 1e-13) and
@@ -159,9 +165,15 @@ def solve_deadzone_projection(
         # S(nu) is strictly affine on [nu_lo, nu_hi] since no kinks lie strictly inside!
         if abs(s_lo - s_hi) <= 1e-15:
             nu_s = 0.5 * (nu_lo + nu_hi)
-        elif abs(s_hi - budget) <= 1e-14 and right + 1 < len(kinks) and abs(
-            float(np.sum(_eval_primal(z_s, w_prev, kappa, lo, hi, float(kinks[right + 1])))) - budget
-        ) <= 1e-14:
+        elif (
+            abs(s_hi - budget) <= 1e-14
+            and right + 1 < len(kinks)
+            and abs(
+                float(np.sum(_eval_primal(z_s, w_prev, kappa, lo, hi, float(kinks[right + 1]))))
+                - budget
+            )
+            <= 1e-14
+        ):
             # S(nu) has a flat deadzone plateau [kinks[right], kinks[p_end]] at budget;
             # pick the plateau interior midpoint so all frozen assets stay strictly inside deadzone.
             p_lo, p_hi = right, len(kinks) - 1
@@ -172,7 +184,13 @@ def solve_deadzone_projection(
                     p_lo = p_mid
                 else:
                     p_hi = p_mid
-            if abs(float(np.sum(_eval_primal(z_s, w_prev, kappa, lo, hi, float(kinks[p_hi])))) - budget) <= 1e-14:
+            if (
+                abs(
+                    float(np.sum(_eval_primal(z_s, w_prev, kappa, lo, hi, float(kinks[p_hi]))))
+                    - budget
+                )
+                <= 1e-14
+            ):
                 p_end = p_hi
             else:
                 p_end = p_lo
@@ -257,14 +275,15 @@ def deadzone_projection_vjp(
     return grad_z, grad_prev
 
 
-
 @lru_cache(maxsize=1)
 def _get_deadzone_fn():
     import torch
 
     class _DeadzoneFn(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, z_t: torch.Tensor, w_prev_t: torch.Tensor, plan: "DeadzoneProjectionPlan") -> torch.Tensor:
+        def forward(
+            ctx, z_t: torch.Tensor, w_prev_t: torch.Tensor, plan: DeadzoneProjectionPlan
+        ) -> torch.Tensor:
             z_np = z_t.detach().to(device="cpu", dtype=torch.float64).numpy()
             wp_np = w_prev_t.detach().to(device="cpu", dtype=torch.float64).numpy()
             unbatched = z_np.ndim == 1
@@ -287,7 +306,9 @@ def _get_deadzone_fn():
             ctx.z_device = z_t.device
             ctx.wp_dtype = w_prev_t.dtype
             ctx.wp_device = w_prev_t.device
-            return torch.as_tensor(w_out[0] if unbatched else w_out, dtype=z_t.dtype, device=z_t.device)
+            return torch.as_tensor(
+                w_out[0] if unbatched else w_out, dtype=z_t.dtype, device=z_t.device
+            )
 
         @staticmethod
         def backward(ctx, grad_output: torch.Tensor):
@@ -306,8 +327,12 @@ def _get_deadzone_fn():
                     residual=0.0,
                 )
                 gz[b], gp[b] = deadzone_projection_vjp(g_np[b], dummy)
-            gz_t = torch.as_tensor(gz[0] if ctx.unbatched else gz, dtype=ctx.z_dtype, device=ctx.z_device)
-            gp_t = torch.as_tensor(gp[0] if ctx.unbatched else gp, dtype=ctx.wp_dtype, device=ctx.wp_device)
+            gz_t = torch.as_tensor(
+                gz[0] if ctx.unbatched else gz, dtype=ctx.z_dtype, device=ctx.z_device
+            )
+            gp_t = torch.as_tensor(
+                gp[0] if ctx.unbatched else gp, dtype=ctx.wp_dtype, device=ctx.wp_device
+            )
             return gz_t, gp_t, None
 
     return _DeadzoneFn
@@ -524,7 +549,9 @@ class DecisionFocusedWDROPlan:
         if metric_diag is not None:
             md = _check_real_array(metric_diag, "metric_diag")
             if md.ndim != 1 or md.size == 0 or not np.all(np.isfinite(md)) or np.any(md <= 0.0):
-                raise ValidationError("metric_diag must be a non-empty finite 1D array with positive entries.")
+                raise ValidationError(
+                    "metric_diag must be a non-empty finite 1D array with positive entries."
+                )
             self.metric_diag = md
         else:
             self.metric_diag = None
@@ -539,12 +566,19 @@ class DecisionFocusedWDROPlan:
     def _dual_norm(self, weights: np.ndarray) -> float:
         """Compute ||w||_{M^{-1}} = sqrt(w^T M^{-1} w) via Woodbury identity for M = D + F^T F."""
         w = np.asarray(weights, dtype=np.float64).reshape(-1)
-        if self.metric_diag is None and (self.metric_factors is None or self.metric_factors.size == 0):
+        if self.metric_diag is None and (
+            self.metric_factors is None or self.metric_factors.size == 0
+        ):
             return float(np.linalg.norm(w))
         if self.metric_diag is not None and self.metric_diag.shape != w.shape:
-            raise ValidationError(f"metric_diag shape {self.metric_diag.shape} must match weights shape {w.shape}.")
+            raise ValidationError(
+                f"metric_diag shape {self.metric_diag.shape} must match weights shape {w.shape}."
+            )
         if self.metric_factors is not None and self.metric_factors.shape[1] != w.shape[0]:
-            raise ValidationError(f"metric_factors columns ({self.metric_factors.shape[1]}) must match weights length ({w.shape[0]}).")
+            raise ValidationError(
+                f"metric_factors columns ({self.metric_factors.shape[1]}) must match "
+                f"weights length ({w.shape[0]})."
+            )
         d_inv = (
             np.ones_like(w)
             if self.metric_diag is None
@@ -589,7 +623,9 @@ class DecisionFocusedWDROPlan:
         elif frac <= 1e-15 or n_full >= t_len:
             emp_cvar = float(np.mean(sorted_losses[-n_full:]))
         else:
-            tail_sum = float(np.sum(sorted_losses[-n_full:])) + frac * float(sorted_losses[-n_full - 1])
+            tail_sum = float(np.sum(sorted_losses[-n_full:])) + frac * float(
+                sorted_losses[-n_full - 1]
+            )
             emp_cvar = float(tail_sum / tail_mass)
         dual_n = self._dual_norm(w)
         transport_pen = (self.radius / (1.0 - self.alpha)) * dual_n

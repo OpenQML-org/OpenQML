@@ -89,9 +89,7 @@ def _rule(op, basis):
             return (_gate("u", *q, params=(angle, -pi / 2, pi / 2)),), _ZERO_EXPR
         if name == "ry":
             return (_gate("u", *q, params=(angle, 0, 0)),), _ZERO_EXPR
-        return (
-            _gate("u", *q, params=(0, 0, angle)),
-        ), -angle / 2 if name == "rz" else _ZERO_EXPR
+        return (_gate("u", *q, params=(0, 0, angle)),), -angle / 2 if name == "rz" else _ZERO_EXPR
     if name in {"sx", "sxdg"}:
         middle = "s" if name == "sx" else "sdg"
         return (_gate("h", *q), _gate(middle, *q), _gate("h", *q)), _ZERO_EXPR
@@ -266,7 +264,7 @@ def decompose(
                     new_blocks = tuple(
                         lower(block, path + (i,)) for i, block in enumerate(op.blocks)
                     )
-                    if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks)):
+                    if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks, strict=False)):
                         op = replace(op, blocks=new_blocks)
                         changed = True
                 output.append(op)
@@ -347,7 +345,7 @@ def _simplify(circuit):
     for op in circuit.operations:
         if op.blocks:
             new_blocks = tuple(_simplify(b) for b in op.blocks)
-            if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks)):
+            if any(nb is not ob for nb, ob in zip(new_blocks, op.blocks, strict=False)):
                 op = replace(op, blocks=new_blocks)
                 changed = True
         name = op.name
@@ -364,7 +362,10 @@ def _simplify(circuit):
                 if type(last) is _RotationRun:
                     if last.operation.name == name and (
                         last.operation.qubits == op.qubits
-                        or (name in _SYMMETRIC_2Q and frozenset(last.operation.qubits) == frozenset(op.qubits))
+                        or (
+                            name in _SYMMETRIC_2Q
+                            and frozenset(last.operation.qubits) == frozenset(op.qubits)
+                        )
                     ):
                         changed = True
                         angles = last.angles
@@ -384,7 +385,11 @@ def _simplify(circuit):
             previous = output[-1]
             if type(previous) is not _RotationRun and (
                 previous.qubits == op.qubits
-                or (name in _SYMMETRIC_2Q and previous.name == name and frozenset(previous.qubits) == frozenset(op.qubits))
+                or (
+                    name in _SYMMETRIC_2Q
+                    and previous.name == name
+                    and frozenset(previous.qubits) == frozenset(op.qubits)
+                )
             ):
                 if (name == previous.name and name in _SELF_INVERSE) or (
                     _ADJOINT.get(previous.name) == name

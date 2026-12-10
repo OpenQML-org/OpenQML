@@ -1,8 +1,8 @@
 """Lazy dispatch and differentiation for OpenQML device kernels."""
 
+import os
 from functools import lru_cache
 from importlib import metadata, util
-import os
 
 from packaging.version import Version
 
@@ -78,11 +78,29 @@ def matrix_cotangent(state, cotangent, wires, width, ops, matrix_shape=None):
     return result
 
 
+def _launch_device_gate(state, matrix, wires, width):
+    from ._triton_kernels import launch_fused_batched_2q, launch_gate
+
+    # The strided kernel reads broadcast and conjugate views in place. Use
+    # the shared-matrix kernel only when neither input needs repacking.
+    if (
+        state.is_cuda
+        and state.ndim > 1
+        and matrix.ndim == 2
+        and len(wires) == 2
+        and wires[0] < wires[1]
+        and state.is_contiguous()
+        and matrix.is_contiguous()
+        and not (state.is_conj() or state.is_neg() or matrix.is_conj() or matrix.is_neg())
+    ):
+        return launch_fused_batched_2q(state, matrix, wires, width)
+    return launch_gate(state, matrix, wires, width)
+
+
 @lru_cache(maxsize=1)
 def _differentiable_gate():
     import torch
 
-    from ._triton_kernels import launch_gate
     from .dense import _apply_matrix_portable, _TensorOps
 
     class Gate(torch.autograd.Function):
@@ -90,7 +108,7 @@ def _differentiable_gate():
         def forward(ctx, state, matrix, wires, width):
             ctx.save_for_backward(state, matrix)
             ctx.wires, ctx.width = wires, width
-            return launch_gate(state, matrix, wires, width)
+            return _launch_device_gate(state, matrix, wires, width)
 
         @staticmethod
         def backward(ctx, gradient):
@@ -103,7 +121,7 @@ def _differentiable_gate():
                 if torch.is_grad_enabled() or not supports_device_kernel(gradient, adjoint, torch):
                     dx = _apply_matrix_portable(gradient, adjoint, wires, width, ops)
                 else:
-                    dx = launch_gate(gradient, adjoint, wires, width)
+                    dx = _launch_device_gate(gradient, adjoint, wires, width)
             if ctx.needs_input_grad[1]:
                 dm = matrix_cotangent(state, gradient, wires, width, ops, matrix.shape)
             return dx, dm, None, None
@@ -113,19 +131,15 @@ def _differentiable_gate():
 
 def apply_device_gate(state, matrix, wires, width, torch):
     if not _use_triton_kernel(state, matrix, torch):
-        from .dense import _TensorOps, _apply_matrix_portable
+        from .dense import _apply_matrix_portable, _TensorOps
 
-        return _apply_matrix_portable(state, matrix, tuple(wires), width, _TensorOps("torch", state.real))
-    if torch.is_grad_enabled() and (state.requires_grad or matrix.requires_grad):
-        return _differentiable_gate().apply(state, matrix, tuple(wires), width)
+        return _apply_matrix_portable(
+            state, matrix, tuple(wires), width, _TensorOps("torch", state.real)
+        )
     wires_t = tuple(wires)
-    if len(wires_t) == 2 and state.ndim > 1 and matrix.ndim == 2:
-        from ._triton_kernels import launch_fused_batched_2q
-
-        return launch_fused_batched_2q(state, matrix, wires_t, width)
-    from ._triton_kernels import launch_gate
-
-    return launch_gate(state, matrix, wires_t, width)
+    if torch.is_grad_enabled() and (state.requires_grad or matrix.requires_grad):
+        return _differentiable_gate().apply(state, matrix, wires_t, width)
+    return _launch_device_gate(state, matrix, wires_t, width)
 
 
 @lru_cache(maxsize=1)
@@ -193,7 +207,9 @@ def apply_device_diagonal(state, group, bindings, ops):
         width = state.shape[-1].bit_length() - 1
         current = state
         for op in group.operations:
-            matrix = _gate_matrix(op.name, [p.evaluate(bindings) for p in op.params], ops, op.matrix)
+            matrix = _gate_matrix(
+                op.name, [p.evaluate(bindings) for p in op.params], ops, op.matrix
+            )
             current = _apply_matrix_portable(current, matrix, op.qubits, width, ops)
         return current
     from ._triton_phase import launch_diagonal
@@ -369,12 +385,16 @@ def _differentiable_gate_3q():
             dx = dU = None
             if ctx.needs_input_grad[0]:
                 if torch.is_grad_enabled() or not supports_device_kernel(grad, matrix, torch):
-                    dx = _apply_matrix_portable(grad, matrix.mH, wires, width, _TensorOps("torch", state.real))
+                    dx = _apply_matrix_portable(
+                        grad, matrix.mH, wires, width, _TensorOps("torch", state.real)
+                    )
                 else:
                     dx = launch_gate_3q(grad, matrix, wires, width, adjoint=True)
             if ctx.needs_input_grad[1]:
                 if torch.is_grad_enabled() or not supports_device_kernel(state, grad, torch):
-                    dU = matrix_cotangent(state, grad, wires, width, _TensorOps("torch", state.real), matrix.shape)
+                    dU = matrix_cotangent(
+                        state, grad, wires, width, _TensorOps("torch", state.real), matrix.shape
+                    )
                 else:
                     dU = launch_gate_3q_dU(state, grad, wires, width, matrix.shape)
             return dx, dU, None, None
@@ -384,9 +404,11 @@ def _differentiable_gate_3q():
 
 def apply_device_gate_3q(state, matrix, wires, width, torch):
     if not _use_triton_kernel(state, matrix, torch):
-        from .dense import _TensorOps, _apply_matrix_portable
+        from .dense import _apply_matrix_portable, _TensorOps
 
-        return _apply_matrix_portable(state, matrix, tuple(wires), width, _TensorOps("torch", state.real))
+        return _apply_matrix_portable(
+            state, matrix, tuple(wires), width, _TensorOps("torch", state.real)
+        )
     if torch.is_grad_enabled() and (state.requires_grad or matrix.requires_grad):
         return _differentiable_gate_3q().apply(state, matrix, tuple(wires), width)
     from ._triton_kernels import launch_gate_3q
@@ -407,7 +429,10 @@ def device_pauli_inner_product(bra, ket, flips, signs, y_mod4, torch):
     if bra.dtype != ket.dtype:
         raise ValueError(f"bra dtype {bra.dtype} does not match ket dtype {ket.dtype}.")
     if bra.ndim < 1 or ket.ndim < 1 or bra.shape[-1] != ket.shape[-1]:
-        raise ValueError(f"bra and ket must have matching last dimension, got {tuple(bra.shape)} vs {tuple(ket.shape)}.")
+        raise ValueError(
+            f"bra and ket must have matching last dimension, got {tuple(bra.shape)} "
+            f"vs {tuple(ket.shape)}."
+        )
 
     flips_t = torch.as_tensor(flips, device=ket.device, dtype=torch.int64).reshape(-1)
     signs_t = torch.as_tensor(signs, device=ket.device, dtype=torch.int64).reshape(-1)
@@ -415,7 +440,8 @@ def device_pauli_inner_product(bra, ket, flips, signs, y_mod4, torch):
     num_paulis = int(flips_t.numel())
     if signs_t.numel() != num_paulis or ymod4_t.numel() != num_paulis:
         raise ValueError(
-            f"flips, signs, and y_mod4 must have equal length, got ({num_paulis}, {signs_t.numel()}, {ymod4_t.numel()})."
+            f"flips, signs, and y_mod4 must have equal length, got ({num_paulis}, "
+            f"{signs_t.numel()}, {ymod4_t.numel()})."
         )
 
     batch_shape = tuple(torch.broadcast_shapes(bra.shape[:-1], ket.shape[:-1]))
@@ -425,8 +451,16 @@ def device_pauli_inner_product(bra, ket, flips, signs, y_mod4, torch):
         z = bra.real.new_zeros(batch_shape + (num_paulis,))
         return z, z.clone()
 
-    work_bra = bra.to(torch.complex64) if hasattr(torch, "complex32") and bra.dtype == torch.complex32 else bra
-    work_ket = ket.to(torch.complex64) if hasattr(torch, "complex32") and ket.dtype == torch.complex32 else ket
+    work_bra = (
+        bra.to(torch.complex64)
+        if hasattr(torch, "complex32") and bra.dtype == torch.complex32
+        else bra
+    )
+    work_ket = (
+        ket.to(torch.complex64)
+        if hasattr(torch, "complex32") and ket.dtype == torch.complex32
+        else ket
+    )
     b2d = work_bra.expand(batch_shape + (dim,)).reshape(rows, dim)
     k2d = work_ket.expand(batch_shape + (dim,)).reshape(rows, dim)
     k_idx = torch.arange(dim, device=ket.device, dtype=torch.int64)
@@ -510,6 +544,8 @@ def device_trajectory_pauli_jump_(states, pauli_codes, n_qubits, torch):
         updated = states[row, src] * sgn * phase
         states[row].copy_(updated)
     return states
+
+
 def _is_torch_tensor(obj):
     return type(obj).__module__.split(".", 1)[0] == "torch"
 
@@ -537,8 +573,12 @@ def device_batched_expectation_z(state, z_masks):
 
         return launch_batched_expectation_z(state, masks_t)
 
-    real_part = state.real.float() if state.real.dtype in (torch.float16, torch.bfloat16) else state.real
-    imag_part = state.imag.float() if state.imag.dtype in (torch.float16, torch.bfloat16) else state.imag
+    real_part = (
+        state.real.float() if state.real.dtype in (torch.float16, torch.bfloat16) else state.real
+    )
+    imag_part = (
+        state.imag.float() if state.imag.dtype in (torch.float16, torch.bfloat16) else state.imag
+    )
     probs = (real_part * real_part + imag_part * imag_part).reshape(-1, state.shape[-1])
     idx = torch.arange(state.shape[-1], device=state.device, dtype=torch.int64)
     cols = []
@@ -555,7 +595,7 @@ def device_batched_expectation_z(state, z_masks):
 
 
 def apply_device_diagonal_phases(psi, diag_phases):
-    """Apply precomputed diagonal phases in-place on (*batch, 2^n) statevector with lazy dispatch."""
+    "Apply precomputed diagonal phases in-place on (*batch, 2^n) statevector with lazy dispatch."
     if not _is_torch_tensor(psi):
         import numpy as np
 
@@ -604,7 +644,9 @@ def apply_device_kraus_1q(rho, kraus_ops, qubit, n_qubits):
         raise ValueError(f"qubit {qubit} out of range [0, {n_qubits}).")
     dim = 1 << n_qubits
     if rho.ndim not in (2, 3) or rho.shape[-2:] != (dim, dim):
-        raise ValueError(f"rho must have shape (B, {dim}, {dim}) or ({dim}, {dim}), got {tuple(rho.shape)}.")
+        raise ValueError(
+            f"rho must have shape (B, {dim}, {dim}) or ({dim}, {dim}), got {tuple(rho.shape)}."
+        )
 
     if not _is_torch_tensor(rho):
         import numpy as np
@@ -706,14 +748,18 @@ class DeviceStateVector:
         budget_mb = (
             max_memory_mb
             if max_memory_mb is not None
-            else (kernel.policy.max_memory_mb if kernel.policy.max_memory_mb is not None else 4096.0)
+            else (
+                kernel.policy.max_memory_mb if kernel.policy.max_memory_mb is not None else 4096.0
+            )
         )
         if resolved_backend == "torch":
             import torch
 
             torch_dtype = getattr(torch, dtype, None) if isinstance(dtype, str) else dtype
             if torch_dtype not in (torch.complex64, torch.complex128):
-                raise ValidationError("DeviceStateVector torch dtype must be complex64 or complex128.")
+                raise ValidationError(
+                    "DeviceStateVector torch dtype must be complex64 or complex128."
+                )
             itemsize = 8 if torch_dtype == torch.complex64 else 16
             kernel.admit(self.dim, budget_mb, itemsize=itemsize)
             target_device = torch.device("cuda" if device == "torch" else (device or "cpu"))
@@ -730,11 +776,14 @@ class DeviceStateVector:
                 if _is_torch_tensor(initial_state):
                     candidate = initial_state.to(device=target_device, dtype=torch_dtype).clone()
                 else:
-                    candidate = torch.as_tensor(initial_state, device=target_device, dtype=torch_dtype).clone()
+                    candidate = torch.as_tensor(
+                        initial_state, device=target_device, dtype=torch_dtype
+                    ).clone()
                     self.host_to_device_transfers += 1
                 if tuple(candidate.shape) != (self.dim,):
                     raise ValidationError(
-                        f"initial_state must have shape ({self.dim},), got {tuple(candidate.shape)}."
+                        f"initial_state must have shape ({self.dim},), got "
+                        f"{tuple(candidate.shape)}."
                     )
                 self.data = candidate
             else:
@@ -746,9 +795,13 @@ class DeviceStateVector:
             try:
                 np_dtype = np.dtype(dtype)
             except (TypeError, ValueError) as exc:
-                raise ValidationError("DeviceStateVector numpy dtype must be complex64 or complex128.") from exc
+                raise ValidationError(
+                    "DeviceStateVector numpy dtype must be complex64 or complex128."
+                ) from exc
             if np_dtype not in (np.dtype("complex64"), np.dtype("complex128")):
-                raise ValidationError("DeviceStateVector numpy dtype must be complex64 or complex128.")
+                raise ValidationError(
+                    "DeviceStateVector numpy dtype must be complex64 or complex128."
+                )
             kernel.admit(self.dim, budget_mb, itemsize=np_dtype.itemsize)
             if initial_state is not None:
                 candidate = np.asarray(initial_state, dtype=np_dtype).copy()
@@ -792,7 +845,7 @@ class DeviceStateVector:
 
         import torch
 
-        from .dense import _TensorOps, _apply_matrix_portable
+        from .dense import _apply_matrix_portable, _TensorOps
 
         mat = torch.as_tensor(matrix, device=self.data.device, dtype=self.data.dtype)
         if len(wires) <= 2 and supports_device_kernel(self.data, mat, torch):
@@ -820,7 +873,7 @@ class DeviceStateVector:
 
         import torch
 
-        from .dense import _TensorOps, _apply_matrix_portable
+        from .dense import _apply_matrix_portable, _TensorOps
 
         mat = torch.as_tensor(matrix, device=self.data.device, dtype=self.data.dtype)
         if supports_device_kernel(self.data, mat, torch):
@@ -840,7 +893,7 @@ class DeviceStateVector:
     def apply_fused_block(self, block, bindings=None) -> "DeviceStateVector":
         """Execute a fused gate block (GateGroup/FusedGateBlock/DiagonalGroup) on device."""
         from ._fusion import DiagonalGroup, FixedMatrix
-        from .dense import _TensorOps, _gate_matrix
+        from .dense import _gate_matrix, _TensorOps
 
         resolved = {} if bindings is None else bindings
         if isinstance(block, DiagonalGroup):
@@ -855,7 +908,9 @@ class DeviceStateVector:
                     return self
             ops = _TensorOps("torch", self.data.real) if self._backend == "torch" else _TensorOps()
             for op in block.operations:
-                mat = _gate_matrix(op.name, [p.evaluate(resolved) for p in op.params], ops, op.matrix)
+                mat = _gate_matrix(
+                    op.name, [p.evaluate(resolved) for p in op.params], ops, op.matrix
+                )
                 self.apply_gate(mat, op.qubits)
             self.fused_blocks_executed += 1
             return self
@@ -889,7 +944,7 @@ class DeviceStateVector:
         max_fused_qubits: int = 3,
     ) -> "DeviceStateVector":
         """Execute a sequence of IR operations on the resident statevector."""
-        from .dense import _TensorOps, _gate_matrix
+        from .dense import _gate_matrix, _TensorOps
 
         resolved = {} if bindings is None else bindings
         ops_list = [op for op in operations if op.name != "barrier"]
@@ -898,7 +953,9 @@ class DeviceStateVector:
         if fuse:
             from ._fusion import fuse_circuit_gates
 
-            blocks = fuse_circuit_gates(ops_list, self.num_qubits, max_fused_qubits=max_fused_qubits)
+            blocks = fuse_circuit_gates(
+                ops_list, self.num_qubits, max_fused_qubits=max_fused_qubits
+            )
             for block in blocks:
                 self.apply_fused_block(block, resolved)
             return self
@@ -954,7 +1011,7 @@ class DeviceStateVector:
         """Evaluate a batch of observables directly on the resident statevector."""
         from ..errors import ValidationError
         from ..ir.observables import PauliString, SparsePauliString, _pauli_terms
-        from .dense import _TensorOps, _expectations_from_state
+        from .dense import _expectations_from_state, _TensorOps
 
         obs_tuple = tuple(observables)
         if self._backend == "torch" and obs_tuple:
@@ -970,7 +1027,10 @@ class DeviceStateVector:
                     for term in _pauli_terms(observable):
                         if isinstance(term, PauliString) and len(term.paulis) == self.num_qubits:
                             word = term.paulis
-                        elif isinstance(term, SparsePauliString) and term.num_qubits == self.num_qubits:
+                        elif (
+                            isinstance(term, SparsePauliString)
+                            and term.num_qubits == self.num_qubits
+                        ):
                             labels = ["I"] * self.num_qubits
                             for wire, label in term.sites:
                                 labels[wire] = label
@@ -1007,7 +1067,9 @@ class DeviceStateVector:
                             values.append(zero)
                         elif len(route) == 1:
                             w_idx, coeff = route[0]
-                            values.append(raw[..., w_idx] if coeff == 1.0 else coeff * raw[..., w_idx])
+                            values.append(
+                                raw[..., w_idx] if coeff == 1.0 else coeff * raw[..., w_idx]
+                            )
                         else:
                             total = zero
                             for w_idx, coeff in route:
@@ -1054,7 +1116,9 @@ class DeviceStateVector:
         if not isinstance(circuit, Circuit):
             raise ValidationError("Expected an openqml.ir.Circuit instance.")
         if circuit.has_effects:
-            raise ValidationError("Checkpointed device evolution requires a unitary circuit without effects.")
+            raise ValidationError(
+                "Checkpointed device evolution requires a unitary circuit without effects."
+            )
         if isinstance(segments, bool) or not isinstance(segments, (int,)) or segments < 1:
             raise ValidationError("segments must be >= 1.")
 
@@ -1162,9 +1226,7 @@ def apply_device_density_channel(
     elif channel_name == "depolarizing_2q" and bit_shift_b is not None:
         from ._triton_kernels import launch_depolarizing_density_2q
 
-        out = launch_depolarizing_density_2q(
-            rho_2d, int(bit_shift), int(bit_shift_b), float(prob)
-        )
+        out = launch_depolarizing_density_2q(rho_2d, int(bit_shift), int(bit_shift_b), float(prob))
     else:
         return None
     return out.reshape(dim * dim) if was_1d else out
@@ -1174,7 +1236,11 @@ def device_density_pauli_expectation(rho, paulis: str, num_qubits: int):
     """Dispatch Tr(rho P) to Triton GPU density Pauli expectation kernel when active."""
     import torch
 
-    if not _use_triton_kernel(rho, None, torch) or (torch.is_grad_enabled() and rho.requires_grad) or rho.ndim != 2:
+    if (
+        not _use_triton_kernel(rho, None, torch)
+        or (torch.is_grad_enabled() and rho.requires_grad)
+        or rho.ndim != 2
+    ):
         return None
     from ._triton_kernels import launch_density_pauli_expectation
 
@@ -1202,7 +1268,9 @@ def device_state_overlap_gram(states):
     """Dispatch Hermitian overlap Gram matrix <psi_i|psi_j> to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(states, None, torch) or (torch.is_grad_enabled() and states.requires_grad):
+    if not _use_triton_kernel(states, None, torch) or (
+        torch.is_grad_enabled() and states.requires_grad
+    ):
         return None
     from ._triton_kernels import launch_state_overlap_gram
 
@@ -1213,7 +1281,9 @@ def device_fubini_study_gram(psi, dpsi):
     """Dispatch Fubini-Study metric tensor g_ij to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(psi, None, torch) or (torch.is_grad_enabled() and (psi.requires_grad or dpsi.requires_grad)):
+    if not _use_triton_kernel(psi, None, torch) or (
+        torch.is_grad_enabled() and (psi.requires_grad or dpsi.requires_grad)
+    ):
         return None
     from ._triton_kernels import launch_fubini_study_gram
 
@@ -1224,7 +1294,9 @@ def device_state_density_fidelity_batch(states, rho):
     """Dispatch batched <psi_b|rho|psi_b> fidelities to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(states, None, torch) or (torch.is_grad_enabled() and states.requires_grad):
+    if not _use_triton_kernel(states, None, torch) or (
+        torch.is_grad_enabled() and states.requires_grad
+    ):
         return None
     from ._triton_kernels import launch_state_density_fidelity_batch
 
@@ -1235,7 +1307,9 @@ def execute_device_gate_tape(state, arities, qubits, matrices, offsets=None):
     """Dispatch a fused 1Q/2Q/3Q/4Q gate tape to Triton GPU kernels when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or (torch.is_grad_enabled() and state.requires_grad):
+    if not _use_triton_kernel(state, None, torch) or (
+        torch.is_grad_enabled() and state.requires_grad
+    ):
         return None
     from ._triton_kernels import launch_gate_tape
 
@@ -1248,23 +1322,22 @@ def execute_device_adjoint_vjp_tape(
     """Dispatch fused reverse-mode adjoint VJP tape to Triton GPU kernels when active."""
     import torch
 
-    if (
-        not _use_triton_kernel(state, None, torch)
-        or (torch.is_grad_enabled() and (state.requires_grad or costate.requires_grad))
+    if not _use_triton_kernel(state, None, torch) or (
+        torch.is_grad_enabled() and (state.requires_grad or costate.requires_grad)
     ):
         return None
     from ._triton_kernels import launch_adjoint_vjp_tape
 
-    return launch_adjoint_vjp_tape(
-        state, costate, op_types, arities, qubits, inv_matrices, offsets
-    )
+    return launch_adjoint_vjp_tape(state, costate, op_types, arities, qubits, inv_matrices, offsets)
 
 
 def apply_device_mps_1q_site(site, matrix):
-    """Dispatch 1-qubit MPS site tensor update (chi_L, 2, chi_R) to Triton GPU kernel when active."""
+    "Dispatch 1-qubit MPS site tensor update (chi_L, 2, chi_R) to Triton GPU kernel when active."
     import torch
 
-    if not _use_triton_kernel(site, None, torch) or (torch.is_grad_enabled() and site.requires_grad):
+    if not _use_triton_kernel(site, None, torch) or (
+        torch.is_grad_enabled() and site.requires_grad
+    ):
         return None
     from ._triton_kernels import launch_mps_apply_1q_site
 
@@ -1275,9 +1348,8 @@ def contract_device_mps_2q_gate(left, right, matrix):
     """Dispatch fused 2-site MPS contraction + 4x4 gate to Triton GPU kernel when active."""
     import torch
 
-    if (
-        not _use_triton_kernel(left, None, torch)
-        or (torch.is_grad_enabled() and (left.requires_grad or right.requires_grad))
+    if not _use_triton_kernel(left, None, torch) or (
+        torch.is_grad_enabled() and (left.requires_grad or right.requires_grad)
     ):
         return None
     from ._triton_kernels import launch_mps_contract_2q_gate
@@ -1289,9 +1361,8 @@ def mps_device_transfer_left(env, site, pauli_code: int):
     """Dispatch MPS Pauli transfer-matrix contraction to Triton GPU kernel when active."""
     import torch
 
-    if (
-        not _use_triton_kernel(site, None, torch)
-        or (torch.is_grad_enabled() and (env.requires_grad or site.requires_grad))
+    if not _use_triton_kernel(site, None, torch) or (
+        torch.is_grad_enabled() and (env.requires_grad or site.requires_grad)
     ):
         return None
     from ._triton_kernels import launch_mps_transfer_left
@@ -1300,12 +1371,11 @@ def mps_device_transfer_left(env, site, pauli_code: int):
 
 
 def mps_device_transfer_right(env, site, pauli_code: int):
-    """Dispatch MPS right-environment Pauli transfer contraction to Triton GPU kernel when active."""
+    "Dispatch MPS right-environment Pauli transfer contraction to Triton GPU kernel when active."
     import torch
 
-    if (
-        not _use_triton_kernel(site, None, torch)
-        or (torch.is_grad_enabled() and (env.requires_grad or site.requires_grad))
+    if not _use_triton_kernel(site, None, torch) or (
+        torch.is_grad_enabled() and (env.requires_grad or site.requires_grad)
     ):
         return None
     from ._triton_kernels import launch_mps_transfer_right
@@ -1317,7 +1387,9 @@ def apply_device_phase_table(state, qubits, phases):
     """Dispatch diagonal phase-table multiplication to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or (torch.is_grad_enabled() and state.requires_grad):
+    if not _use_triton_kernel(state, None, torch) or (
+        torch.is_grad_enabled() and state.requires_grad
+    ):
         return None
     from ._triton_kernels import launch_apply_phase_table
 

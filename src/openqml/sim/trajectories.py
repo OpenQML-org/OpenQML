@@ -9,9 +9,9 @@ Hoeffding & Maurer-Pontil Empirical-Bernstein confidence bounds.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -59,13 +59,20 @@ class ChannelSpec:
                 raise ValidationError("CUSTOM_KRAUS requires non-empty kraus_ops.")
             k0 = np.asarray(self.kraus_ops[0], dtype=np.complex128)
             if k0.ndim != 2 or k0.shape[0] != k0.shape[1] or k0.shape[0] < 2:
-                raise ValidationError("CUSTOM_KRAUS matrices must be 2D square with dimension >= 2.")
+                raise ValidationError(
+                    "CUSTOM_KRAUS matrices must be 2D square with dimension >= 2."
+                )
             dim = k0.shape[0]
             for k in self.kraus_ops:
                 ka = np.asarray(k, dtype=np.complex128)
                 if ka.shape != (dim, dim) or not np.all(np.isfinite(ka)):
-                    raise ValidationError("All CUSTOM_KRAUS matrices must be finite with identical square shape.")
-            acc = sum(np.asarray(k, dtype=np.complex128).conj().T @ np.asarray(k, dtype=np.complex128) for k in self.kraus_ops)
+                    raise ValidationError(
+                        "All CUSTOM_KRAUS matrices must be finite with identical square shape."
+                    )
+            acc = sum(
+                np.asarray(k, dtype=np.complex128).conj().T @ np.asarray(k, dtype=np.complex128)
+                for k in self.kraus_ops
+            )
             if not np.allclose(acc, np.eye(dim, dtype=np.complex128), atol=1e-10):
                 raise ValidationError("Kraus operators violate completeness sum(K_k^dag K_k) = I.")
         elif not math.isfinite(self.p) or not (0.0 <= self.p <= 1.0):
@@ -84,12 +91,19 @@ class ChannelSpec:
         }
 
     @classmethod
-    def thermal_relaxation(cls, t: float, t1: float, t2: float) -> tuple["ChannelSpec", "ChannelSpec"]:
+    def thermal_relaxation(cls, t: float, t1: float, t2: float) -> tuple[ChannelSpec, ChannelSpec]:
         """Decompose T1/T2 thermal relaxation into (amplitude_damping, phase_damping)."""
-        if not (math.isfinite(t) and math.isfinite(t1) and math.isfinite(t2)) or t < 0.0 or t1 <= 0.0 or t2 <= 0.0:
+        if (
+            not (math.isfinite(t) and math.isfinite(t1) and math.isfinite(t2))
+            or t < 0.0
+            or t1 <= 0.0
+            or t2 <= 0.0
+        ):
             raise ValidationError("Require finite t >= 0, t1 > 0, t2 > 0.")
         if t2 > 2.0 * t1 + 1e-12:
-            raise ValidationError(f"Unphysical thermal relaxation: T2 ({t2}) > 2 * T1 ({2.0 * t1}).")
+            raise ValidationError(
+                f"Unphysical thermal relaxation: T2 ({t2}) > 2 * T1 ({2.0 * t1})."
+            )
         gamma = min(1.0, max(0.0, -math.expm1(-t / t1)))
         rate_phi = max(0.0, 2.0 / t2 - 1.0 / t1)
         lam_phi = min(1.0, max(0.0, -math.expm1(-t * rate_phi)))
@@ -208,7 +222,9 @@ class QuantumTrajectoryPlan:
     ) -> None:
         circ = as_ir_circuit(circuit)
         if circ.has_runtime_control or circ.has_effects:
-            raise ValidationError("QuantumTrajectoryPlan supports unitary circuits without runtime control/effects.")
+            raise ValidationError(
+                "QuantumTrajectoryPlan supports unitary circuits without runtime control/effects."
+            )
         if circ.parameters:
             raise ValidationError("QuantumTrajectoryPlan requires bound numeric parameters.")
         if noise_model is None:
@@ -239,11 +255,16 @@ class QuantumTrajectoryPlan:
         for obs in obs_tuple:
             if isinstance(obs, PauliString):
                 if len(obs.paulis) != self.n_qubits:
-                    raise ValidationError(f"PauliString length {len(obs.paulis)} != circuit n_qubits={self.n_qubits}.")
+                    raise ValidationError(
+                        f"PauliString length {len(obs.paulis)} != circuit n_qubits={self.n_qubits}."
+                    )
             elif isinstance(obs, Hamiltonian):
                 for t in obs.terms:
                     if len(t.paulis) != self.n_qubits:
-                        raise ValidationError(f"Hamiltonian term length {len(t.paulis)} != circuit n_qubits={self.n_qubits}.")
+                        raise ValidationError(
+                            f"Hamiltonian term length {len(t.paulis)} != circuit "
+                            f"n_qubits={self.n_qubits}."
+                        )
         cfg = self.config
         n_obs = len(obs_tuple)
         ranges = np.array([_obs_spectral_range(o) for o in obs_tuple], dtype=np.float64)
@@ -258,7 +279,9 @@ class QuantumTrajectoryPlan:
                 op.name,
                 tuple(op.qubits),
                 np.ascontiguousarray(
-                    _gate_matrix(op.name, [p.evaluate({}) for p in op.params], ops_helper, op.matrix),
+                    _gate_matrix(
+                        op.name, [p.evaluate({}) for p in op.params], ops_helper, op.matrix
+                    ),
                     dtype=np.complex128,
                 ),
             )
@@ -303,9 +326,7 @@ class QuantumTrajectoryPlan:
         )
 
     @staticmethod
-    def _resolve_channel_targets(
-        ch: ChannelSpec, wires: tuple[int, ...]
-    ) -> list[tuple[int, ...]]:
+    def _resolve_channel_targets(ch: ChannelSpec, wires: tuple[int, ...]) -> list[tuple[int, ...]]:
         if ch.kind is ChannelKind.DEPOLARIZING_2Q:
             if len(wires) != 2:
                 raise ValidationError("DEPOLARIZING_2Q channel requires a 2-qubit gate.")
@@ -337,7 +358,9 @@ class QuantumTrajectoryPlan:
             for ch in self.noise_model.channels_for(name, len(wires)):
                 for target_wires in self._resolve_channel_targets(ch, wires):
                     u_val = rng.random()
-                    u = np.array([np.nextafter(1.0, 0.0) - u_val if complement else u_val], dtype=np.float64)
+                    u = np.array(
+                        [np.nextafter(1.0, 0.0) - u_val if complement else u_val], dtype=np.float64
+                    )
                     if ch.is_unitary_mixture:
                         self._apply_unitary_mixture(states, target_wires, ch, u)
                     else:
@@ -346,7 +369,9 @@ class QuantumTrajectoryPlan:
                         if jumps % self.config.renorm_interval == 0:
                             self._renormalize_batch(states)
         self._renormalize_batch(states)
-        return np.array([float(_expect_batch(states, obs)[0]) for obs in observables], dtype=np.float64)
+        return np.array(
+            [float(_expect_batch(states, obs)[0]) for obs in observables], dtype=np.float64
+        )
 
     def _run_batch(
         self,
@@ -359,9 +384,13 @@ class QuantumTrajectoryPlan:
         if antithetic and self.batch_size == 1 and g == 1:
             # Strict 1-statevector memory budget: run pair sequentially
             rng = np.random.default_rng(group_seeds[0])
-            s0 = self._run_single_antithetic_half(rng, compiled_gates, observables, complement=False)
+            s0 = self._run_single_antithetic_half(
+                rng, compiled_gates, observables, complement=False
+            )
             rng_c = np.random.default_rng(group_seeds[0])
-            s1 = self._run_single_antithetic_half(rng_c, compiled_gates, observables, complement=True)
+            s1 = self._run_single_antithetic_half(
+                rng_c, compiled_gates, observables, complement=True
+            )
             return (0.5 * (s0 + s1))[None, :]
         b = 2 * g if antithetic else g
         rngs = [np.random.default_rng(s) for s in group_seeds]
@@ -399,7 +428,9 @@ class QuantumTrajectoryPlan:
         out[1::2] = np.nextafter(1.0, 0.0) - u
         return out
 
-    def _apply_indexed_1q(self, states: np.ndarray, idx: np.ndarray, wire: int, mat: np.ndarray) -> None:
+    def _apply_indexed_1q(
+        self, states: np.ndarray, idx: np.ndarray, wire: int, mat: np.ndarray
+    ) -> None:
         sub = np.ascontiguousarray(states[idx])
         states[idx] = _apply_numpy(sub, mat, (wire,), self.n_qubits)
 
@@ -487,8 +518,10 @@ class QuantumTrajectoryPlan:
         r = len(ops)
         probs = np.empty((b, r), dtype=np.float64)
         for k_idx, k_mat in enumerate(ops):
-            cand = _apply_numpy(states, np.ascontiguousarray(k_mat, dtype=np.complex128), wires, self.n_qubits)
-            probs[:, k_idx] = np.sum(cand.real ** 2 + cand.imag ** 2, axis=1)
+            cand = _apply_numpy(
+                states, np.ascontiguousarray(k_mat, dtype=np.complex128), wires, self.n_qubits
+            )
+            probs[:, k_idx] = np.sum(cand.real**2 + cand.imag**2, axis=1)
         probs = np.maximum(probs, 0.0)
         probs /= np.maximum(probs.sum(axis=1, keepdims=True), eps)
         cdf = np.cumsum(probs, axis=1)
@@ -498,7 +531,9 @@ class QuantumTrajectoryPlan:
             idx = np.flatnonzero(chosen == k_idx)
             if idx.size:
                 sub = np.ascontiguousarray(states[idx])
-                evolved = _apply_numpy(sub, np.ascontiguousarray(k_mat, dtype=np.complex128), wires, self.n_qubits)
+                evolved = _apply_numpy(
+                    sub, np.ascontiguousarray(k_mat, dtype=np.complex128), wires, self.n_qubits
+                )
                 inv_norm = 1.0 / np.sqrt(np.maximum(probs[idx, k_idx], eps))[:, None]
                 states[idx] = evolved * inv_norm
 

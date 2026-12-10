@@ -7,6 +7,37 @@ import openqml as oq
 from tests._comparison import arrays_close
 
 
+def test_transpile_routes_both_control_flow_paths_without_changing_layout():
+    from openqml.interop.transpile import BackendTarget, transpile
+
+    source = (
+        oq.Circuit(3)
+        .h(0)
+        .measure(0, 0)
+        .if_else(
+            oq.ClassicalCondition((0,), 1),
+            oq.Circuit(3).cx(0, 2),
+            oq.Circuit(3)
+            .h(2)
+            .cx(2, 0)
+            .if_else(oq.ClassicalCondition((0,), 1), oq.Circuit(3).cz(0, 2)),
+        )
+        .x(1)
+    )
+    target = BackendTarget("line", 3, ((0, 1), (1, 2)), frozenset({"h", "x", "cx"}))
+    result = transpile(source, target, routing_trials=1, export_format="openqasm3")
+    assert result.final_layout == {0: 0, 1: 1, 2: 2}
+    assert result.swaps_inserted == 6
+    for block in next(op.blocks for op in result.circuit.operations if op.blocks):
+        assert all(
+            abs(op.qubits[0] - op.qubits[1]) == 1 for op in block.operations if op.name == "cx"
+        )
+    expected = oq.density_matrix(source)
+    np.testing.assert_allclose(oq.density_matrix(result.circuit), expected, atol=1e-13)
+    imported = oq.convert(result.exported, target="ir").value
+    np.testing.assert_allclose(oq.density_matrix(imported), expected, atol=1e-13)
+
+
 def test_unconditional_loop_keeps_its_resources_and_batches_density_readouts():
     from openqml.ir._structure import connected_components
 

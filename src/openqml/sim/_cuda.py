@@ -94,8 +94,12 @@ def _draw_born_indices(probabilities, shots, generator):
         probabilities = probabilities.float()
     if probabilities.shape[-1] <= 1 << 24:
         total = probabilities.sum(dim=-1)
-        if not bool((torch.isfinite(probabilities).all(dim=-1) & torch.isfinite(total) & (total > 0)).all()):
-            raise BackendError("CUDA sampling requires finite, positive probability mass in each row.")
+        if not bool(
+            (torch.isfinite(probabilities).all(dim=-1) & torch.isfinite(total) & (total > 0)).all()
+        ):
+            raise BackendError(
+                "CUDA sampling requires finite, positive probability mass in each row."
+            )
         return torch.multinomial(probabilities, shots, replacement=True, generator=generator)
     cdf = probabilities.cumsum(dim=-1, dtype=torch.float64)
     total = cdf[..., -1:]

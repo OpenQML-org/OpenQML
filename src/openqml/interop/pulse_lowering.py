@@ -2,29 +2,36 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
 import math
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from numbers import Integral, Real
-from typing import Literal, Mapping, Sequence
+from typing import Literal
 
 import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit, Operation
-
-_UNSUPPORTED_PULSE_OPS = frozenset(CHANNEL_GATES) | frozenset(LOOP_OPERATIONS) | {
-    "if_else",
-    "classical_set",
-    "index_error",
-}
 from ..sim.dense import statevector
+
+_UNSUPPORTED_PULSE_OPS = (
+    frozenset(CHANNEL_GATES)
+    | frozenset(LOOP_OPERATIONS)
+    | {
+        "if_else",
+        "classical_set",
+        "index_error",
+    }
+)
 
 NativeBasis = Literal["ibm_ecr", "cz_native"]
 EnvelopeKind = Literal["GaussianDRAG", "Square", "CosineTapered", "FrameChange", "Acquire"]
 
 _SUPPORTED_BASES = frozenset({"ibm_ecr", "cz_native"})
-_SUPPORTED_ENVELOPES = frozenset({"GaussianDRAG", "Square", "CosineTapered", "FrameChange", "Acquire"})
+_SUPPORTED_ENVELOPES = frozenset(
+    {"GaussianDRAG", "Square", "CosineTapered", "FrameChange", "Acquire"}
+)
 
 
 def _validate_int(value: object, name: str, *, minimum: int = 0) -> int:
@@ -72,7 +79,9 @@ def _normalize_per_qubit_float(
         return out
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         if len(value) != num_qubits:
-            raise ValidationError(f"{name} sequence length {len(value)} != num_qubits ({num_qubits}).")
+            raise ValidationError(
+                f"{name} sequence length {len(value)} != num_qubits ({num_qubits})."
+            )
         return {q: validator(value[q], f"{name}[{q}]") for q in range(num_qubits)}
     scalar = validator(value, name)
     return {q: scalar for q in range(num_qubits)}
@@ -80,7 +89,7 @@ def _normalize_per_qubit_float(
 
 @dataclass(frozen=True)
 class HardwareTopology:
-    """Physical qubit coupling graph, gate durations, error rates, and T1/T2 coherence parameters."""
+    "Physical qubit coupling graph, gate durations, error rates, and T1/T2 coherence parameters."
 
     num_qubits: int
     coupling_edges: tuple[tuple[int, int], ...]
@@ -128,7 +137,9 @@ class HardwareTopology:
                 canonical_edges.append(pair)
         object.__setattr__(self, "coupling_edges", tuple(canonical_edges))
 
-        sq_err = _normalize_per_qubit_float(self.single_qubit_errors, n, "single_qubit_errors", is_error=True)
+        sq_err = _normalize_per_qubit_float(
+            self.single_qubit_errors, n, "single_qubit_errors", is_error=True
+        )
         object.__setattr__(self, "single_qubit_errors", sq_err)
 
         if isinstance(self.two_qubit_errors, Mapping):
@@ -147,7 +158,9 @@ class HardwareTopology:
             object.__setattr__(self, "two_qubit_errors", tq_err)
         else:
             scalar_2q = _validate_error_rate(self.two_qubit_errors, "two_qubit_errors")
-            object.__setattr__(self, "two_qubit_errors", {pair: scalar_2q for pair in canonical_edges})
+            object.__setattr__(
+                self, "two_qubit_errors", {pair: scalar_2q for pair in canonical_edges}
+            )
 
         t1_map = _normalize_per_qubit_float(self.t1_ns, n, "t1_ns", is_error=False)
         t2_map = _normalize_per_qubit_float(self.t2_ns, n, "t2_ns", is_error=False)
@@ -171,7 +184,7 @@ class HardwareTopology:
         two_qubit_errors: float | Mapping[tuple[int, int], float] = 1e-2,
         t1_ns: float | Sequence[float] | Mapping[int, float] = 100_000.0,
         t2_ns: float | Sequence[float] | Mapping[int, float] = 80_000.0,
-    ) -> "HardwareTopology":
+    ) -> HardwareTopology:
         num = _validate_int(n, "n", minimum=1)
         edges = tuple((i, i + 1) for i in range(num - 1))
         return cls(
@@ -197,7 +210,7 @@ class HardwareTopology:
         two_qubit_errors: float | Mapping[tuple[int, int], float] = 1e-2,
         t1_ns: float | Sequence[float] | Mapping[int, float] = 100_000.0,
         t2_ns: float | Sequence[float] | Mapping[int, float] = 80_000.0,
-    ) -> "HardwareTopology":
+    ) -> HardwareTopology:
         num = _validate_int(n, "n", minimum=2)
         edges = [(i, i + 1) for i in range(num - 1)]
         if num >= 3:
@@ -226,7 +239,7 @@ class HardwareTopology:
         two_qubit_errors: float | Mapping[tuple[int, int], float] = 1e-2,
         t1_ns: float | Sequence[float] | Mapping[int, float] = 100_000.0,
         t2_ns: float | Sequence[float] | Mapping[int, float] = 80_000.0,
-    ) -> "HardwareTopology":
+    ) -> HardwareTopology:
         r_cnt = _validate_int(rows, "rows", minimum=1)
         c_cnt = _validate_int(cols, "cols", minimum=1)
         edges: list[tuple[int, int]] = []
@@ -260,7 +273,7 @@ class HardwareTopology:
         two_qubit_errors: float | Mapping[tuple[int, int], float] = 1e-2,
         t1_ns: float | Sequence[float] | Mapping[int, float] = 100_000.0,
         t2_ns: float | Sequence[float] | Mapping[int, float] = 80_000.0,
-    ) -> "HardwareTopology":
+    ) -> HardwareTopology:
         """Build a connected heavy-hex lattice subgraph of n qubits (bipartite, max degree <= 3)."""
         num = _validate_int(n, "n", minimum=1)
         if num == 1:
@@ -357,7 +370,9 @@ class HardwareTopology:
     def distance_matrix(self, *, error_weight: float = 0.0) -> np.ndarray:
         """All-pairs shortest-path distances (hop count or noise-weighted)."""
         if isinstance(error_weight, bool) or not isinstance(error_weight, Real):
-            raise ValidationError(f"error_weight must be a real number in [0, 1]; got {error_weight!r}.")
+            raise ValidationError(
+                f"error_weight must be a real number in [0, 1]; got {error_weight!r}."
+            )
         ew = float(error_weight)
         if not math.isfinite(ew) or not (0.0 <= ew <= 1.0):
             raise ValidationError(f"error_weight must be finite and in [0, 1]; got {ew}.")
@@ -395,9 +410,13 @@ class PulseInstruction:
                 f"envelope must be one of {sorted(_SUPPORTED_ENVELOPES)}; got {self.envelope!r}."
             )
         if isinstance(self.start_ns, bool) or not isinstance(self.start_ns, Real):
-            raise ValidationError(f"start_ns must be a finite real number >= 0; got {self.start_ns!r}.")
+            raise ValidationError(
+                f"start_ns must be a finite real number >= 0; got {self.start_ns!r}."
+            )
         if isinstance(self.duration_ns, bool) or not isinstance(self.duration_ns, Real):
-            raise ValidationError(f"duration_ns must be a finite real number >= 0; got {self.duration_ns!r}.")
+            raise ValidationError(
+                f"duration_ns must be a finite real number >= 0; got {self.duration_ns!r}."
+            )
         start = float(self.start_ns)
         dur = float(self.duration_ns)
         if not math.isfinite(start) or start < 0.0:
@@ -411,12 +430,16 @@ class PulseInstruction:
         clean_params: dict[str, float] = {}
         for k, v in self.params.items():
             if isinstance(v, bool) or not isinstance(v, Real):
-                raise ValidationError(f"PulseInstruction.params[{k!r}] must be a finite real number; got {v!r}.")
+                raise ValidationError(
+                    f"PulseInstruction.params[{k!r}] must be a finite real number; got {v!r}."
+                )
             fv = float(v)
             if not math.isfinite(fv):
                 raise ValidationError(f"PulseInstruction.params[{k!r}] must be finite; got {fv}.")
             clean_params[str(k)] = fv
-        clean_qubits = tuple(_validate_int(q, "PulseInstruction.qubits element", minimum=0) for q in self.qubits)
+        clean_qubits = tuple(
+            _validate_int(q, "PulseInstruction.qubits element", minimum=0) for q in self.qubits
+        )
         object.__setattr__(self, "start_ns", start)
         object.__setattr__(self, "duration_ns", dur)
         object.__setattr__(self, "params", clean_params)
@@ -458,12 +481,18 @@ class PulseSchedule:
             'defcalgrammar "openpulse";',
             "",
             "cal {",
-            '    extern port d_port;',
-            '    extern port u_port;',
-            '    extern port m_port;',
-            '    extern gaussian_drag(complex[float[64]] amp, duration dur, duration sigma, float[64] beta) -> waveform;',
-            '    extern square(complex[float[64]] amp, duration dur) -> waveform;',
-            '    extern cosine_tapered(complex[float[64]] amp, duration dur, duration risefall) -> waveform;',
+            "    extern port d_port;",
+            "    extern port u_port;",
+            "    extern port m_port;",
+            (
+                "    extern gaussian_drag(complex[float[64]] amp, duration dur, duration "
+                "sigma, float[64] beta) -> waveform;"
+            ),
+            "    extern square(complex[float[64]] amp, duration dur) -> waveform;",
+            (
+                "    extern cosine_tapered(complex[float[64]] amp, duration dur, duration "
+                "risefall) -> waveform;"
+            ),
         ]
         for ch in self.channels():
             if ch.startswith("d"):
@@ -495,7 +524,8 @@ class PulseSchedule:
                 beta = inst.params.get("beta", 0.5)
                 lines.append(f"defcal {inst.gate_name}(angle[64] theta) {q_str} {{")
                 lines.append(
-                    f"    play({inst.channel}_frame, gaussian_drag({amp:.6f}, {inst.duration_ns:.2f}ns, "
+                    f"    play({inst.channel}_frame, "
+                    f"gaussian_drag({amp:.6f}, {inst.duration_ns:.2f}ns, "
                     f"{sigma:.2f}ns, {beta:.4f}));"
                 )
                 lines.append("}")
@@ -506,7 +536,8 @@ class PulseSchedule:
                 gname = inst.gate_name or "x"
                 lines.append(f"defcal {gname} {q_str} {{")
                 lines.append(
-                    f"    play({inst.channel}_frame, gaussian_drag({amp:.6f}, {inst.duration_ns:.2f}ns, "
+                    f"    play({inst.channel}_frame, "
+                    f"gaussian_drag({amp:.6f}, {inst.duration_ns:.2f}ns, "
                     f"{sigma:.2f}ns, {beta:.4f}));"
                 )
                 lines.append("}")
@@ -516,7 +547,8 @@ class PulseSchedule:
                 gname = inst.gate_name or ("cx" if self.native_basis == "ibm_ecr" else "cz")
                 lines.append(f"defcal {gname} {q_str} {{")
                 lines.append(
-                    f"    play({inst.channel}_frame, cosine_tapered({amp:.6f}, {inst.duration_ns:.2f}ns, "
+                    f"    play({inst.channel}_frame, "
+                    f"cosine_tapered({amp:.6f}, {inst.duration_ns:.2f}ns, "
                     f"{rf:.2f}ns));"
                 )
                 if gname == "cx":
@@ -529,12 +561,18 @@ class PulseSchedule:
                 amp = inst.params.get("amp", 0.2)
                 gname = inst.gate_name or "reset"
                 lines.append(f"defcal {gname} {q_str} {{")
-                lines.append(f"    play({inst.channel}_frame, square({amp:.6f}, {inst.duration_ns:.2f}ns));")
+                lines.append(
+                    f"    play({inst.channel}_frame, square({amp:.6f}, {inst.duration_ns:.2f}ns));"
+                )
                 lines.append("}")
             elif inst.envelope == "Acquire":
                 lines.append(f"defcal measure {q_str} -> bit {{")
-                lines.append(f"    play({inst.channel}_frame, square(0.250000, {inst.duration_ns:.2f}ns));")
-                lines.append(f"    return capture_v0({inst.channel}_frame, {inst.duration_ns:.2f}ns);")
+                lines.append(
+                    f"    play({inst.channel}_frame, square(0.250000, {inst.duration_ns:.2f}ns));"
+                )
+                lines.append(
+                    f"    return capture_v0({inst.channel}_frame, {inst.duration_ns:.2f}ns);"
+                )
                 lines.append("}")
             else:
                 raise ValidationError(f"Unsupported pulse envelope {inst.envelope!r}.")
@@ -552,7 +590,8 @@ class PulseSchedule:
                 lines.append(
                     f"// t=[{inst.start_ns:.2f}ns, {inst.end_ns:.2f}ns] "
                     f"{inst.channel}: GaussianDRAG(amp={inst.params.get('amp', 0.0):.4f}, "
-                    f"sigma={inst.params.get('sigma_ns', 0.0):.2f}ns, beta={inst.params.get('beta', 0.0):.3f})"
+                    f"sigma={inst.params.get('sigma_ns', 0.0):.2f}ns, "
+                    f"beta={inst.params.get('beta', 0.0):.3f})"
                 )
             elif inst.envelope == "CosineTapered":
                 lines.append(
@@ -691,20 +730,24 @@ class PulseLoweringCompiler:
             )
         if circuit.num_qubits > self.topology.num_qubits:
             raise ValidationError(
-                f"Circuit requires {circuit.num_qubits} qubits, exceeding topology capacity {self.topology.num_qubits}."
+                f"Circuit requires {circuit.num_qubits} qubits, exceeding topology "
+                f"capacity {self.topology.num_qubits}."
             )
         for op in circuit.operations:
             if op.condition is not None or op.blocks:
                 raise ValidationError(
-                    f"PulseLoweringCompiler does not support classical control flow or conditioned op {op.name!r}."
+                    f"PulseLoweringCompiler does not support classical control flow "
+                    f"or conditioned op {op.name!r}."
                 )
             if op.kraus is not None or op.name in _UNSUPPORTED_PULSE_OPS:
                 raise ValidationError(
-                    f"PulseLoweringCompiler does not support non-unitary/control operation {op.name!r}."
+                    f"PulseLoweringCompiler does not support non-unitary/control "
+                    f"operation {op.name!r}."
                 )
             if len(op.qubits) > 2 and op.name != "barrier":
                 raise ValidationError(
-                    f"PulseLoweringCompiler supports <= 2-qubit gates; got {op.name} on {op.qubits}."
+                    f"PulseLoweringCompiler supports <= 2-qubit gates; got {op.name} "
+                    f"on {op.qubits}."
                 )
 
     def _candidate_layouts(self, circuit: Circuit) -> list[dict[int, int]]:
@@ -752,14 +795,26 @@ class PulseLoweringCompiler:
             used_phys: set[int] = set()
             l0, l1 = top_pair
             if log_deg[l0] >= log_deg[l1]:
-                p0, p1 = (best_edge[0], best_edge[1]) if phys_score[best_edge[0]] >= phys_score[best_edge[1]] else (best_edge[1], best_edge[0])
+                p0, p1 = (
+                    (best_edge[0], best_edge[1])
+                    if phys_score[best_edge[0]] >= phys_score[best_edge[1]]
+                    else (best_edge[1], best_edge[0])
+                )
             else:
-                p0, p1 = (best_edge[1], best_edge[0]) if phys_score[best_edge[0]] >= phys_score[best_edge[1]] else (best_edge[0], best_edge[1])
+                p0, p1 = (
+                    (best_edge[1], best_edge[0])
+                    if phys_score[best_edge[0]] >= phys_score[best_edge[1]]
+                    else (best_edge[0], best_edge[1])
+                )
             layout_greedy[l0] = p0
             layout_greedy[l1] = p1
             used_phys.update({p0, p1})
 
-            remaining_log = sorted((q for q in range(n_log) if q not in layout_greedy), key=lambda q: log_deg[q], reverse=True)
+            remaining_log = sorted(
+                (q for q in range(n_log) if q not in layout_greedy),
+                key=lambda q: log_deg[q],
+                reverse=True,
+            )
             for lq in remaining_log:
                 # Prefer physical qubits adjacent to already-mapped neighbors of lq
                 mapped_nbrs = [
@@ -802,14 +857,15 @@ class PulseLoweringCompiler:
         dist = self.topology.distance_matrix(error_weight=0.5)
 
         layout = dict(initial_layout)
-        inv_layout = {p: l for l, p in layout.items()}
+        inv_layout = {p: logical for logical, p in layout.items()}
         ops = list(circuit.operations)
         for op_chk in ops:
             if len(op_chk.qubits) == 2 and op_chk.name != "barrier":
                 pu_c, pv_c = layout[op_chk.qubits[0]], layout[op_chk.qubits[1]]
                 if not math.isfinite(dist[pu_c, pv_c]):
                     raise ValidationError(
-                        f"HardwareTopology '{self.topology.name}' is disconnected between physical qubits {pu_c} and {pv_c}."
+                        f"HardwareTopology '{self.topology.name}' is disconnected "
+                        f"between physical qubits {pu_c} and {pv_c}."
                     )
         routed_ops: list[Operation] = []
         decay = np.ones(n_phys, dtype=np.float64)
@@ -823,7 +879,16 @@ class PulseLoweringCompiler:
             if len(op.qubits) <= 1 or op.name == "barrier":
                 mapped_q = tuple(layout[q] for q in op.qubits)
                 routed_ops.append(
-                    Operation(op.name, mapped_q, op.params, op.clbits, op.matrix, op.kraus, op.condition, op.blocks)
+                    Operation(
+                        op.name,
+                        mapped_q,
+                        op.params,
+                        op.clbits,
+                        op.matrix,
+                        op.kraus,
+                        op.condition,
+                        op.blocks,
+                    )
                 )
                 idx += 1
                 continue
@@ -832,7 +897,16 @@ class PulseLoweringCompiler:
             pu, pv = layout[u_log], layout[v_log]
             if pv in adj[pu]:
                 routed_ops.append(
-                    Operation(op.name, (pu, pv), op.params, op.clbits, op.matrix, op.kraus, op.condition, op.blocks)
+                    Operation(
+                        op.name,
+                        (pu, pv),
+                        op.params,
+                        op.clbits,
+                        op.matrix,
+                        op.kraus,
+                        op.condition,
+                        op.blocks,
+                    )
                 )
                 idx += 1
                 stagnant = 0
@@ -841,7 +915,8 @@ class PulseLoweringCompiler:
 
             if not math.isfinite(dist[pu, pv]):
                 raise ValidationError(
-                    f"HardwareTopology '{self.topology.name}' is disconnected between physical qubits {pu} and {pv}."
+                    f"HardwareTopology '{self.topology.name}' is disconnected between "
+                    f"physical qubits {pu} and {pv}."
                 )
 
             # Collect lookahead 2Q gates
@@ -948,7 +1023,12 @@ class PulseLoweringCompiler:
 
         for op in routed.operations:
             name = op.name
-            if op.condition is not None or op.blocks or op.kraus is not None or name in _UNSUPPORTED_PULSE_OPS:
+            if (
+                op.condition is not None
+                or op.blocks
+                or op.kraus is not None
+                or name in _UNSUPPORTED_PULSE_OPS
+            ):
                 raise ValidationError(f"Unsupported operation {name!r} in pulse lowering.")
             if name in {"measure", "reset", "barrier"}:
                 ops.append(op)
@@ -1038,7 +1118,9 @@ class PulseLoweringCompiler:
         for op in native_circuit.operations:
             name = op.name
             if op.condition is not None or op.blocks or op.kraus is not None:
-                raise ValidationError(f"Unsupported control/Kraus operation {name!r} in pulse scheduling.")
+                raise ValidationError(
+                    f"Unsupported control/Kraus operation {name!r} in pulse scheduling."
+                )
             if name == "id":
                 continue
             if name == "barrier":
@@ -1195,7 +1277,8 @@ class PulseLoweringCompiler:
                 busy_ns[v] += self.topology.two_qubit_duration_ns
             else:
                 raise ValidationError(
-                    f"Unsupported operation arity ({len(op.qubits)} qubits) for {op.name!r} in fidelity estimation."
+                    f"Unsupported operation arity ({len(op.qubits)} qubits) for "
+                    f"{op.name!r} in fidelity estimation."
                 )
 
         makespan = schedule.total_duration_ns
@@ -1218,35 +1301,39 @@ class PulseLoweringCompiler:
         new_ops: list[Operation] = []
 
         def _append_ccx(c0: int, c1: int, t: int) -> None:
-            new_ops.extend([
-                Operation("h", (t,)),
-                Operation("cx", (c1, t)),
-                Operation("tdg", (t,)),
-                Operation("cx", (c0, t)),
-                Operation("t", (t,)),
-                Operation("cx", (c1, t)),
-                Operation("tdg", (t,)),
-                Operation("cx", (c0, t)),
-                Operation("t", (c1,)),
-                Operation("t", (t,)),
-                Operation("cx", (c0, c1)),
-                Operation("h", (t,)),
-                Operation("t", (c0,)),
-                Operation("tdg", (c1,)),
-                Operation("cx", (c0, c1)),
-            ])
+            new_ops.extend(
+                [
+                    Operation("h", (t,)),
+                    Operation("cx", (c1, t)),
+                    Operation("tdg", (t,)),
+                    Operation("cx", (c0, t)),
+                    Operation("t", (t,)),
+                    Operation("cx", (c1, t)),
+                    Operation("tdg", (t,)),
+                    Operation("cx", (c0, t)),
+                    Operation("t", (c1,)),
+                    Operation("t", (t,)),
+                    Operation("cx", (c0, c1)),
+                    Operation("h", (t,)),
+                    Operation("t", (c0,)),
+                    Operation("tdg", (c1,)),
+                    Operation("cx", (c0, c1)),
+                ]
+            )
 
         for op in circuit.operations:
             if op.name == "iswap":
                 a, b = op.qubits
-                new_ops.extend([
-                    Operation("s", (a,)),
-                    Operation("s", (b,)),
-                    Operation("h", (a,)),
-                    Operation("cx", (a, b)),
-                    Operation("cx", (b, a)),
-                    Operation("h", (b,)),
-                ])
+                new_ops.extend(
+                    [
+                        Operation("s", (a,)),
+                        Operation("s", (b,)),
+                        Operation("h", (a,)),
+                        Operation("cx", (a, b)),
+                        Operation("cx", (b, a)),
+                        Operation("h", (b,)),
+                    ]
+                )
             elif op.name == "ccx":
                 _append_ccx(op.qubits[0], op.qubits[1], op.qubits[2])
             elif op.name == "cswap":
@@ -1280,7 +1367,8 @@ class PulseLoweringCompiler:
                 )
             if len(initial_layout) != circuit.num_qubits:
                 raise ValidationError(
-                    f"initial_layout must map all {circuit.num_qubits} logical qubits; got {len(initial_layout)}."
+                    f"initial_layout must map all {circuit.num_qubits} logical "
+                    f"qubits; got {len(initial_layout)}."
                 )
             layout_dict: dict[int, int] = {}
             used_phys: set[int] = set()
@@ -1288,9 +1376,13 @@ class PulseLoweringCompiler:
                 l_idx = _validate_int(lq, "initial_layout logical qubit", minimum=0)
                 p_idx = _validate_int(pq, "initial_layout physical qubit", minimum=0)
                 if l_idx >= circuit.num_qubits:
-                    raise ValidationError(f"Logical qubit {l_idx} out of range [0, {circuit.num_qubits}).")
+                    raise ValidationError(
+                        f"Logical qubit {l_idx} out of range [0, {circuit.num_qubits})."
+                    )
                 if p_idx >= self.topology.num_qubits:
-                    raise ValidationError(f"Physical qubit {p_idx} out of range [0, {self.topology.num_qubits}).")
+                    raise ValidationError(
+                        f"Physical qubit {p_idx} out of range [0, {self.topology.num_qubits})."
+                    )
                 if p_idx in used_phys:
                     raise ValidationError(f"Duplicate physical qubit {p_idx} in initial_layout.")
                 used_phys.add(p_idx)
@@ -1332,7 +1424,10 @@ class PulseLoweringCompiler:
                 gate_counts=gate_counts,
                 pulse_counts=pulse_counts,
             )
-            if best_report is None or report.estimated_fidelity > best_report.estimated_fidelity + 1e-12:
+            if (
+                best_report is None
+                or report.estimated_fidelity > best_report.estimated_fidelity + 1e-12
+            ):
                 best_report = report
 
         if best_report is None:

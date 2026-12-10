@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Iterable, Sequence
 
 import numpy as np
 
@@ -56,9 +56,7 @@ def _pauli_key(label: str) -> tuple[int, int]:
 
 def _key_to_label(key: tuple[int, int], num_qubits: int) -> str:
     x_mask, z_mask = key
-    return "".join(
-        _XZ_TO_PAULI[((x_mask >> i) & 1, (z_mask >> i) & 1)] for i in range(num_qubits)
-    )
+    return "".join(_XZ_TO_PAULI[((x_mask >> i) & 1, (z_mask >> i) & 1)] for i in range(num_qubits))
 
 
 def _pauli_mul(
@@ -111,9 +109,7 @@ def _real_commutator(
     return {k: v for k, v in out.items() if abs(v) > tol}
 
 
-def _sparse_dot(
-    a: dict[tuple[int, int], float], b: dict[tuple[int, int], float]
-) -> float:
+def _sparse_dot(a: dict[tuple[int, int], float], b: dict[tuple[int, int], float]) -> float:
     if len(a) > len(b):
         a, b = b, a
     return float(sum(v * b[k] for k, v in a.items() if k in b))
@@ -227,7 +223,12 @@ def extract_circuit_generators(circuit: Circuit) -> list[Hamiltonian]:
         elif name in {"rz", "z", "p", "s", "sdg", "t", "tdg"}:
             _add([(_single("Z", op.qubits[0]), 1.0)])
         elif name == "h":
-            _add([(_single("X", op.qubits[0]), 1.0 / np.sqrt(2.0)), (_single("Z", op.qubits[0]), 1.0 / np.sqrt(2.0))])
+            _add(
+                [
+                    (_single("X", op.qubits[0]), 1.0 / np.sqrt(2.0)),
+                    (_single("Z", op.qubits[0]), 1.0 / np.sqrt(2.0)),
+                ]
+            )
         elif name == "rxx":
             _add([(_two("X", op.qubits[0], "X", op.qubits[1]), 1.0)])
         elif name == "ryy":
@@ -245,11 +246,13 @@ def extract_circuit_generators(circuit: Circuit) -> list[Hamiltonian]:
             _add([(_single("Z", c), -0.5), (_single("Z", t), -0.5), (_two("Z", c, "Z", t), 0.5)])
         elif name == "swap":
             a, b = op.qubits
-            _add([
-                (_two("X", a, "X", b), 0.5),
-                (_two("Y", a, "Y", b), 0.5),
-                (_two("Z", a, "Z", b), 0.5),
-            ])
+            _add(
+                [
+                    (_two("X", a, "X", b), 0.5),
+                    (_two("Y", a, "Y", b), 0.5),
+                    (_two("Z", a, "Z", b), 0.5),
+                ]
+            )
         elif name == "iswap":
             a, b = op.qubits
             _add([(_two("X", a, "X", b), 0.5), (_two("Y", a, "Y", b), 0.5)])
@@ -268,35 +271,41 @@ def extract_circuit_generators(circuit: Circuit) -> list[Hamiltonian]:
         elif name == "ch":
             c, t = op.qubits
             inv_s = 0.5 / np.sqrt(2.0)
-            _add([
-                (_single("Z", c), -0.5),
-                (_single("X", t), -inv_s),
-                (_single("Z", t), -inv_s),
-                (_two("Z", c, "X", t), inv_s),
-                (_two("Z", c, "Z", t), inv_s),
-            ])
+            _add(
+                [
+                    (_single("Z", c), -0.5),
+                    (_single("X", t), -inv_s),
+                    (_single("Z", t), -inv_s),
+                    (_two("Z", c, "X", t), inv_s),
+                    (_two("Z", c, "Z", t), inv_s),
+                ]
+            )
         elif name == "ccx":
             a, b, t = op.qubits
-            _add([
-                (_single("Z", a), -0.125),
-                (_single("Z", b), -0.125),
-                (_single("X", t), -0.125),
-                (_two("Z", a, "Z", b), 0.125),
-                (_two("Z", a, "X", t), 0.125),
-                (_two("Z", b, "X", t), 0.125),
-                (_three("Z", a, "Z", b, "X", t), -0.125),
-            ])
+            _add(
+                [
+                    (_single("Z", a), -0.125),
+                    (_single("Z", b), -0.125),
+                    (_single("X", t), -0.125),
+                    (_two("Z", a, "Z", b), 0.125),
+                    (_two("Z", a, "X", t), 0.125),
+                    (_two("Z", b, "X", t), 0.125),
+                    (_three("Z", a, "Z", b, "X", t), -0.125),
+                ]
+            )
         elif name == "cswap":
             c, a, b = op.qubits
-            _add([
-                (_single("Z", c), -0.125),
-                (_two("X", a, "X", b), -0.125),
-                (_two("Y", a, "Y", b), -0.125),
-                (_two("Z", a, "Z", b), -0.125),
-                (_three("Z", c, "X", a, "X", b), 0.125),
-                (_three("Z", c, "Y", a, "Y", b), 0.125),
-                (_three("Z", c, "Z", a, "Z", b), 0.125),
-            ])
+            _add(
+                [
+                    (_single("Z", c), -0.125),
+                    (_two("X", a, "X", b), -0.125),
+                    (_two("Y", a, "Y", b), -0.125),
+                    (_two("Z", a, "Z", b), -0.125),
+                    (_three("Z", c, "X", a, "X", b), 0.125),
+                    (_three("Z", c, "Y", a, "Y", b), 0.125),
+                    (_three("Z", c, "Z", a, "Z", b), 0.125),
+                ]
+            )
         elif name == "u":
             q = op.qubits[0]
             _add([(_single("Z", q), 1.0)])
@@ -327,7 +336,9 @@ class DLAReport:
         """
         sparse_obs = _to_sparse_pauli(observable, self.num_qubits, tol=1e-12)
         scale = float(2.0 ** (self.num_qubits / 2.0))
-        return np.array([scale * _sparse_dot(b, sparse_obs) for b in self._sparse_basis], dtype=np.float64)
+        return np.array(
+            [scale * _sparse_dot(b, sparse_obs) for b in self._sparse_basis], dtype=np.float64
+        )
 
     def g_purity(self, observable: PauliString | Hamiltonian | str) -> float:
         """Compute the g-purity P_g(O) = Tr[Pi_g(O)^2] of an observable."""
@@ -350,7 +361,9 @@ class DLAReport:
             return float(total)
         raw_state = np.asarray(state)
         if raw_state.dtype == np.bool_ or not np.issubdtype(raw_state.dtype, np.number):
-            raise ValidationError(f"State must contain numeric values; got dtype {raw_state.dtype}.")
+            raise ValidationError(
+                f"State must contain numeric values; got dtype {raw_state.dtype}."
+            )
         arr = np.asarray(raw_state, dtype=np.complex128)
         if not np.all(np.isfinite(arr)):
             raise ValidationError("State must contain only finite values.")
@@ -438,7 +451,9 @@ def compute_dla(
         n = source.num_qubits
         raw_gens: Iterable[PauliString | Hamiltonian | str] = extract_circuit_generators(source)
     elif isinstance(source, (str, bytes, bytearray)):
-        raise ValidationError("source must be a Circuit or a sequence of generators, not a string/bytes.")
+        raise ValidationError(
+            "source must be a Circuit or a sequence of generators, not a string/bytes."
+        )
     else:
         gen_list = list(source)
         if not gen_list:
@@ -499,12 +514,7 @@ def compute_dla(
         frontier_start = frontier_end
 
     ham_basis = tuple(
-        Hamiltonian(
-            tuple(
-                PauliString(_key_to_label(k, n), float(v))
-                for k, v in sorted(b.items())
-            )
-        )
+        Hamiltonian(tuple(PauliString(_key_to_label(k, n), float(v)) for k, v in sorted(b.items())))
         for b in basis
     )
     max_possible = (1 << (2 * n)) - 1
@@ -564,9 +574,7 @@ class GSimPlan:
         tol: float = 1e-10,
     ) -> None:
         self.generators = tuple(generators)
-        self.report = compute_dla(
-            self.generators, num_qubits=num_qubits, max_dim=max_dim, tol=tol
-        )
+        self.report = compute_dla(self.generators, num_qubits=num_qubits, max_dim=max_dim, tol=tol)
         self._ad_matrices = tuple(self.report.adjoint_matrix(g) for g in self.generators)
         # Initial expectation vector for |0...0>: e_m = Tr(|0><0| B_m)
         self._init_vec = np.array(
@@ -615,7 +623,8 @@ class GSimPlan:
         # In our real basis where ad_{i H}(B) = -i [H, B]:
         # d/dt (e^{itH} B e^{-itH}) = i [H, B] = -ad_{iH}(B).
         # Wait: let's match exact sign:
-        # e^{i t H} B e^{-i t H} = B + i t [H, B] + ... = B - t (-i [H, B]) + ... = exp(-t * ad_{iH})(B)
+        # e^{i t H} B e^{-i t H} = B + i t [H, B] + ... = B - t (-i [H, B]) + ... = exp(-t *
+        # ad_{iH})(B)
         # For U = U_L ... U_1, U^dag O U = U_1^dag ... U_L^dag O U_L ... U_1.
         # Extract identity offset c_I (invariant under unitary evolution)
         id_coeff = 0.0
@@ -624,7 +633,9 @@ class GSimPlan:
         elif isinstance(observable, PauliString) and set(observable.paulis) == {"I"}:
             id_coeff = float(np.real(observable.coefficient))
         elif isinstance(observable, Hamiltonian):
-            id_coeff = float(sum(np.real(t.coefficient) for t in observable.terms if set(t.paulis) == {"I"}))
+            id_coeff = float(
+                sum(np.real(t.coefficient) for t in observable.terms if set(t.paulis) == {"I"})
+            )
         sparse_obs = _to_sparse_pauli(observable, self.report.num_qubits, tol=1e-12)
         obs_vec = np.array(
             [_sparse_dot(b, sparse_obs) for b in self.report._sparse_basis],
@@ -638,7 +649,7 @@ class GSimPlan:
                 "Observable has nonzero component outside the DLA span; g-sim requires O in i*g."
             )
         vec = obs_vec.copy()
-        for t, gidx in zip(reversed(theta), reversed(indices)):
+        for t, gidx in zip(reversed(theta), reversed(indices), strict=False):
             # Apply U_k^dag (.) U_k = exp(-t * ad_{i H_k})
             step = self._expm_skew(-float(t) * self._ad_matrices[gidx])
             vec = step @ vec

@@ -177,8 +177,7 @@ def test_setup_py_syntax_metadata_and_optional_build_ext():
     source = setup_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(setup_path))
     has_cmd = any(
-        isinstance(node, ast.ClassDef) and node.name == "_OptionalBuildExt"
-        for node in tree.body
+        isinstance(node, ast.ClassDef) and node.name == "_OptionalBuildExt" for node in tree.body
     )
     assert has_cmd
 

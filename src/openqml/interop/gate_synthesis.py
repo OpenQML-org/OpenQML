@@ -1,10 +1,13 @@
-"""Universal quantum gate synthesis, multi-controlled decomposition, and cross-framework gate semantics."""
+"""Universal quantum gate synthesis, multi-controlled decomposition, and cross-framework gate
+semantics.
+"""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -47,7 +50,9 @@ def _validate_unitary(matrix: Any, *, name: str = "unitary", atol: float = 1e-6)
     ident = np.eye(d, dtype=np.complex128)
     err = float(np.linalg.norm(arr @ arr.conj().T - ident, ord="fro"))
     if err > atol:
-        raise ValidationError(f"{name} is not unitary within tolerance {atol:.2e} (||UU^H - I||_F = {err:.2e}).")
+        raise ValidationError(
+            f"{name} is not unitary within tolerance {atol:.2e} (||UU^H - I||_F = {err:.2e})."
+        )
     return arr
 
 
@@ -107,13 +112,18 @@ def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
         raise ValidationError(f"Expected Circuit; got {type(circuit).__name__}.")
     if circuit.parameters:
         raise ValidationError(
-            f"circuit_to_unitary requires bound numeric parameters; got unbound {sorted(circuit.parameters)}."
+            f"circuit_to_unitary requires bound numeric parameters; got unbound "
+            f"{sorted(circuit.parameters)}."
         )
     n = circuit.num_qubits
     dim = 1 << n
     state = np.eye(dim, dtype=np.complex128).reshape((2,) * n + (dim,))
 
-    gp = float(circuit.global_phase.evaluate({})) if hasattr(circuit.global_phase, "evaluate") else 0.0
+    gp = (
+        float(circuit.global_phase.evaluate({}))
+        if hasattr(circuit.global_phase, "evaluate")
+        else 0.0
+    )
     if abs(gp) > 0.0:
         state = state * np.exp(1j * gp)
 
@@ -148,7 +158,9 @@ def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
             state = np.tensordot(mat4, state, axes=([2, 3], [q0, q1]))
             state = np.moveaxis(state, [0, 1], [q0, q1])
         else:
-            raise ValidationError(f"Unsupported {len(op.qubits)}-qubit gate '{op.name}' in unitary reconstruction.")
+            raise ValidationError(
+                f"Unsupported {len(op.qubits)}-qubit gate '{op.name}' in unitary reconstruction."
+            )
 
     return state.reshape(dim, dim)
 
@@ -199,7 +211,7 @@ class SynthesisReport:
         target_unitary: Any | None = None,
         method: str = "qsd",
         ancilla_qubits: Sequence[int] = (),
-    ) -> "SynthesisReport":
+    ) -> SynthesisReport:
         counts: dict[str, int] = {}
         cx_count = 0
         sq_count = 0
@@ -291,7 +303,8 @@ def _csd_2x2(u: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
     w10 = u10 @ a2.conj().T
     s_from_c = np.sqrt(np.maximum(0.0, 1.0 - c * c))
     s_from_w = np.linalg.norm(w10, axis=0)
-    # Near c == 1, sqrt(1 - c^2) loses half the machine precision (~1e-8); use ||w10[:, k]|| directly.
+    # Near c == 1, sqrt(1 - c^2) loses half the machine precision (~1e-8); use ||w10[:, k]||
+    # directly.
     s = np.clip(np.where(c > 0.7071067811865476, s_from_w, s_from_c), 0.0, 1.0)
     theta = 2.0 * np.arctan2(s, c)
 
@@ -409,7 +422,9 @@ def _emit_multiplexed_rot(
     ops.append(_op("cx", (c0, target)))
 
 
-def _qsd_recursive(u: np.ndarray, qubits: tuple[int, ...], ops: list[Operation], tol: float) -> None:
+def _qsd_recursive(
+    u: np.ndarray, qubits: tuple[int, ...], ops: list[Operation], tol: float
+) -> None:
     n = len(qubits)
     if n == 1:
         _emit_zyz(u, qubits[0], ops, tol=tol)
@@ -441,7 +456,8 @@ def qsd_decompose(
     *,
     atol: float = 1e-10,
 ) -> Circuit:
-    """Decompose an arbitrary 2^n x 2^n unitary matrix into {ry, rz, cx} using Quantum Shannon Decomposition.
+    """Decompose an arbitrary 2^n x 2^n unitary matrix into {ry, rz, cx} using Quantum Shannon
+    Decomposition.
 
     Supports n = 1, 2, 3, 4 (and general n >= 1) with MSB-first OpenQML qubit ordering.
     """
@@ -465,7 +481,9 @@ def qsd_decompose(
                 raise ValidationError(f"Qubit indices must be non-negative integers; got {q!r}.")
             q_list.append(q)
         if len(q_list) != n:
-            raise ValidationError(f"Expected {n} qubits for {u.shape[0]}x{u.shape[0]} unitary; got {len(q_list)}.")
+            raise ValidationError(
+                f"Expected {n} qubits for {u.shape[0]}x{u.shape[0]} unitary; got {len(q_list)}."
+            )
         if len(set(q_list)) != n:
             raise ValidationError(f"Qubit indices must be distinct; got {q_list}.")
         q_tuple = tuple(q_list)
@@ -515,7 +533,9 @@ def _emit_mcx_dirty_ancillae(
         _emit_toffoli(controls[0], controls[1], target, ops)
         return
     if len(dirty_ancillae) < k - 2:
-        raise ValidationError(f"Need at least {k - 2} dirty ancillae for {k} controls; got {len(dirty_ancillae)}.")
+        raise ValidationError(
+            f"Need at least {k - 2} dirty ancillae for {k} controls; got {len(dirty_ancillae)}."
+        )
 
     # V-chain with dirty ancillae:
     # anc[i] holds intermediate parity/AND flips; 2 passes (compute/uncompute) cancel dirty state.
@@ -543,7 +563,8 @@ def _emit_mcx_dirty_ancillae(
     #   for i = k-3 .. 1: T(c_{i+1}, a_{i-1}, a_i)
     #   T(c_0, c_1, a_0)
     #   for i = 1 .. k-3: T(c_{i+1}, a_{i-1}, a_i)
-    #Wait: let's verify! In _ladder() above, we did T(..., target) once; we need the second T(..., target) + inner uncompute!
+    # Wait: let's verify! In _ladder() above, we did T(..., target) once; we need the second T(...,
+    # target) + inner uncompute!
     _emit_toffoli(controls[k - 1], anc[k - 3], target, ops)
     for i in range(k - 3, 0, -1):
         _emit_toffoli(controls[i + 1], anc[i - 1], anc[i], ops)
@@ -594,7 +615,8 @@ def _emit_mcx_no_ancilla(controls: tuple[int, ...], target: int, ops: list[Opera
     # For k >= 3 without extra ancillae, Barenco Lemma 7.5:
     # Use V = sqrt(X) = H S H (note V^2 = X exactly, det(V) = i -> e^{i pi/4} SU(2)).
     # Actually, to avoid tracking phase on V in C^k(X) where X has det=-1,
-    # note that C^k(X) = C^k(i * (-i X))? No, X^2 = I, and V = [[(1+i)/2, (1-i)/2], [(1-i)/2, (1+i)/2]]
+    # note that C^k(X) = C^k(i * (-i X))? No, X^2 = I, and V = [[(1+i)/2, (1-i)/2], [(1-i)/2,
+    # (1+i)/2]]
     # satisfies V^2 = X EXACTLY (with global phase 1)!
     # When we decompose C(V) we MUST preserve V's global phase e^{i pi/4} on control=1!
     # Wait: C(e^{i pi/4} SU2) = P(pi/4) on control * C(SU2)!
@@ -642,7 +664,9 @@ def _emit_mcx_with_dirty_ancilla(
     _emit_mcx_dirty_ancillae(second, target, idle_for_second, ops)
 
 
-def _emit_cphase_recursive(alpha: float, controls: tuple[int, ...], ops: list[Operation], tol: float = _PHASE_TOL) -> None:
+def _emit_cphase_recursive(
+    alpha: float, controls: tuple[int, ...], ops: list[Operation], tol: float = _PHASE_TOL
+) -> None:
     """Apply phase exp(i * alpha) iff all qubits in `controls` are |1>."""
     if abs(alpha) <= tol or len(controls) == 0:
         return
@@ -731,7 +755,9 @@ def decompose_mcx(n_controls: int, *, ancilla: int | bool | str | None = None) -
         anc_qubit = n_controls + 1
     elif isinstance(ancilla, str):
         if ancilla.lower() not in {"clean", "borrowed", "dirty"}:
-            raise ValidationError(f"ancilla string must be 'clean', 'borrowed', or 'dirty'; got {ancilla!r}.")
+            raise ValidationError(
+                f"ancilla string must be 'clean', 'borrowed', or 'dirty'; got {ancilla!r}."
+            )
         anc_qubit = n_controls + 1
     elif isinstance(ancilla, int):
         if ancilla < 0 or ancilla <= target:
@@ -774,7 +800,11 @@ def synthesize_pauli_exponential(pauli_string: str, angle: float) -> Circuit:
     if invalid:
         raise ValidationError(f"pauli_string contains invalid characters: {sorted(invalid)}.")
 
-    if isinstance(angle, bool) or not isinstance(angle, (int, float)) or not math.isfinite(float(angle)):
+    if (
+        isinstance(angle, bool)
+        or not isinstance(angle, (int, float))
+        or not math.isfinite(float(angle))
+    ):
         raise ValidationError(f"angle must be a finite real number; got {angle!r}.")
     theta = float(angle)
 
@@ -851,13 +881,17 @@ def _identity_param(params: tuple[float, ...]) -> tuple[tuple[float, ...], float
 
 
 def _pi_pow_to_rad_halfphase(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
-    """Convert Cirq *PowGate(exponent=t) -> standard exp(-i*theta/2*G): theta = pi*t, phase = +pi*t/2."""
+    """Convert Cirq *PowGate(exponent=t) -> standard exp(-i*theta/2*G): theta = pi*t, phase =
+    +pi*t/2.
+    """
     t = params[0]
     return (math.pi * t,), 0.5 * math.pi * t
 
 
 def _rad_to_pi_pow_halfphase(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
-    """Convert standard exp(-i*theta/2*G) -> Cirq *PowGate(exponent=t): t = theta/pi, phase = -theta/2."""
+    """Convert standard exp(-i*theta/2*G) -> Cirq *PowGate(exponent=t): t = theta/pi, phase =
+    -theta/2.
+    """
     theta = params[0]
     return (theta / math.pi,), -0.5 * theta
 
@@ -873,7 +907,9 @@ def _rad_to_pi_pow_nophase(params: tuple[float, ...]) -> tuple[tuple[float, ...]
 
 
 def _u_to_qasm3_u(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
-    """Qiskit/OpenQML u(theta, phi, lam) -> OpenQASM3 U(theta, phi, lam) (differs by exp(i*(phi+lam)/2))."""
+    """Qiskit/OpenQML u(theta, phi, lam) -> OpenQASM3 U(theta, phi, lam) (differs by
+    exp(i*(phi+lam)/2)).
+    """
     theta, phi, lam = params
     return (theta, phi, lam), 0.5 * (phi + lam)
 
@@ -884,7 +920,7 @@ def _qasm3_u_to_u(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
 
 
 def _negate_phase(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
-    """PennyLane GlobalPhase(phi) = exp(-i*phi) vs OpenQML/Qiskit global_phase(phi) = exp(+i*phi)."""
+    "PennyLane GlobalPhase(phi) = exp(-i*phi) vs OpenQML/Qiskit global_phase(phi) = exp(+i*phi)."
     return (-params[0],), 0.0
 
 
@@ -900,7 +936,7 @@ def _phased_x_to_cirq(params: tuple[float, ...]) -> tuple[tuple[float, ...], flo
 
 
 class GateEquivalenceRegistry:
-    """Registry of 40+ cross-framework quantum gates and semantic parameter/phase alignment rules."""
+    "Registry of 40+ cross-framework quantum gates and semantic parameter/phase alignment rules."
 
     def __init__(self) -> None:
         self._specs: dict[str, GateMappingSpec] = {}
@@ -971,9 +1007,15 @@ class GateEquivalenceRegistry:
         src = source_dialect.strip().lower()
         dst = target_dialect.strip().lower()
         if src not in SUPPORTED_DIALECTS:
-            raise ValidationError(f"Unsupported source_dialect '{source_dialect}'. Must be one of {SUPPORTED_DIALECTS}.")
+            raise ValidationError(
+                f"Unsupported source_dialect '{source_dialect}'. Must be one of "
+                f"{SUPPORTED_DIALECTS}."
+            )
         if dst not in SUPPORTED_DIALECTS:
-            raise ValidationError(f"Unsupported target_dialect '{target_dialect}'. Must be one of {SUPPORTED_DIALECTS}.")
+            raise ValidationError(
+                f"Unsupported target_dialect '{target_dialect}'. Must be one of "
+                f"{SUPPORTED_DIALECTS}."
+            )
 
         spec = self.get_spec(name)
         canon = spec.canonical_name.lower()
@@ -995,19 +1037,22 @@ class GateEquivalenceRegistry:
         p_tuple = tuple(validated_params)
         if len(p_tuple) != spec.num_params:
             raise ValidationError(
-                f"Gate '{spec.canonical_name}' expects {spec.num_params} parameters; got {len(p_tuple)}."
+                f"Gate '{spec.canonical_name}' expects {spec.num_params} parameters; "
+                f"got {len(p_tuple)}."
             )
 
         if dst not in spec.dialect_names:
             raise ValidationError(
-                f"Gate '{spec.canonical_name}' has no direct mapping in target_dialect '{target_dialect}'."
+                f"Gate '{spec.canonical_name}' has no direct mapping in "
+                f"target_dialect '{target_dialect}'."
             )
 
         # Convert source -> canonical -> target, accumulating global phase shift
         to_fn = self._to_canonical.get((canon, src), _identity_param)
         from_fn = self._from_canonical.get((canon, dst), _identity_param)
 
-        # Also handle alias-based Cirq PowGate if user passed e.g. ZPowGate with source_dialect="cirq"
+        # Also handle alias-based Cirq PowGate if user passed e.g. ZPowGate with
+        # source_dialect="cirq"
         if src == "cirq" and name.strip().lower() == "zpowgate" and canon == "rz":
             to_fn = _pi_pow_to_rad_halfphase
         if dst == "cirq" and name.strip().lower() == "zpowgate" and canon == "rz":
@@ -1052,14 +1097,15 @@ class GateEquivalenceRegistry:
         )
 
     def _register_builtin_gates(self) -> None:
-        all6 = lambda n, q2=None, q3=None, qk=None, cq=None, pl=None: {
-            "openqml": n,
-            "openqasm2": q2 or n,
-            "openqasm3": q3 or n,
-            "qiskit": qk or n,
-            "cirq": cq or n,
-            "pennylane": pl or n.upper(),
-        }
+        def all6(n, q2=None, q3=None, qk=None, cq=None, pl=None):
+            return {
+                "openqml": n,
+                "openqasm2": q2 or n,
+                "openqasm3": q3 or n,
+                "qiskit": qk or n,
+                "cirq": cq or n,
+                "pennylane": pl or n.upper(),
+            }
 
         # Fixed 1-qubit gates (11)
         self._reg_simple("id", 1, 0, all6("id", cq="I", pl="Identity"), aliases=("i", "identity"))
@@ -1072,7 +1118,9 @@ class GateEquivalenceRegistry:
         self._reg_simple("t", 1, 0, all6("t", cq="T", pl="T"))
         self._reg_simple("tdg", 1, 0, all6("tdg", cq="T**-1", pl="adjoint(T)"))
         self._reg_simple("sx", 1, 0, all6("sx", q2="sx", q3="sx", cq="XPowGate(0.5)", pl="SX"))
-        self._reg_simple("sxdg", 1, 0, all6("sxdg", q2="sxdg", q3="sxdg", cq="XPowGate(-0.5)", pl="adjoint(SX)"))
+        self._reg_simple(
+            "sxdg", 1, 0, all6("sxdg", q2="sxdg", q3="sxdg", cq="XPowGate(-0.5)", pl="adjoint(SX)")
+        )
 
         # Fixed 2-qubit & 3-qubit gates (9)
         self._reg_simple("cx", 2, 0, all6("cx", cq="CNOT", pl="CNOT"), aliases=("cnot",))
@@ -1084,7 +1132,9 @@ class GateEquivalenceRegistry:
         self._reg_simple("ecr", 2, 0, all6("ecr", cq="ECR", pl="ECR"))
         self._reg_simple("csx", 2, 0, all6("csx", cq="ControlledGate(XPowGate(0.5))", pl="CSX"))
         self._reg_simple("dcx", 2, 0, all6("dcx", cq="DCX", pl="DCX"))
-        self._reg_simple("ccx", 3, 0, all6("ccx", cq="CCNOT", pl="Toffoli"), aliases=("toffoli", "ccnot"))
+        self._reg_simple(
+            "ccx", 3, 0, all6("ccx", cq="CCNOT", pl="Toffoli"), aliases=("toffoli", "ccnot")
+        )
         self._reg_simple("cswap", 3, 0, all6("cswap", cq="CSWAP", pl="CSWAP"), aliases=("fredkin",))
 
         # Parametric 1-qubit gates (7)
@@ -1094,7 +1144,9 @@ class GateEquivalenceRegistry:
                 num_qubits=1,
                 num_params=1,
                 dialect_names=all6("rx", cq="rx", pl="RX"),
-                param_conventions={d: "theta (radians) in exp(-i*theta/2*X)" for d in SUPPORTED_DIALECTS},
+                param_conventions={
+                    d: "theta (radians) in exp(-i*theta/2*X)" for d in SUPPORTED_DIALECTS
+                },
                 global_phase_offsets={d: "0" for d in SUPPORTED_DIALECTS},
                 notes="Cirq XPowGate(t) corresponds to exp(i*pi*t/2) * rx(pi*t).",
             )
@@ -1105,7 +1157,9 @@ class GateEquivalenceRegistry:
                 num_qubits=1,
                 num_params=1,
                 dialect_names=all6("ry", cq="ry", pl="RY"),
-                param_conventions={d: "theta (radians) in exp(-i*theta/2*Y)" for d in SUPPORTED_DIALECTS},
+                param_conventions={
+                    d: "theta (radians) in exp(-i*theta/2*Y)" for d in SUPPORTED_DIALECTS
+                },
                 global_phase_offsets={d: "0" for d in SUPPORTED_DIALECTS},
                 notes="Cirq YPowGate(t) corresponds to exp(i*pi*t/2) * ry(pi*t).",
             )
@@ -1116,9 +1170,13 @@ class GateEquivalenceRegistry:
                 num_qubits=1,
                 num_params=1,
                 dialect_names=all6("rz", cq="rz", pl="RZ"),
-                param_conventions={d: "theta (radians) in exp(-i*theta/2*Z)" for d in SUPPORTED_DIALECTS},
+                param_conventions={
+                    d: "theta (radians) in exp(-i*theta/2*Z)" for d in SUPPORTED_DIALECTS
+                },
                 global_phase_offsets={d: "0" for d in SUPPORTED_DIALECTS},
-                notes="Cirq ZPowGate(t) differs by global phase exp(i*pi*t/2) relative to rz(pi*t).",
+                notes=(
+                    "Cirq ZPowGate(t) differs by global phase exp(i*pi*t/2) relative to rz(pi*t)."
+                ),
             )
         )
         self.register(
@@ -1139,12 +1197,17 @@ class GateEquivalenceRegistry:
                     "openqasm2": "lambda (radians) in u1(lambda)",
                     "openqasm3": "lambda (radians) in p(lambda)",
                     "qiskit": "lambda (radians) in p(lambda)",
-                    "cirq": "exponent t in ZPowGate(exponent=t) = diag(1, exp(i*pi*t)), t = lambda/pi",
+                    "cirq": (
+                        "exponent t in ZPowGate(exponent=t) = diag(1, exp(i*pi*t)), t = lambda/pi"
+                    ),
                     "pennylane": "phi (radians) in PhaseShift(phi)",
                 },
                 global_phase_offsets={d: "0" for d in SUPPORTED_DIALECTS},
                 aliases=("u1", "phaseshift", "zpowgate"),
-                notes="Exact diagonal phase gate diag(1, exp(i*lam)); Cirq ZPowGate uses exponent=lam/pi.",
+                notes=(
+                    "Exact diagonal phase gate diag(1, exp(i*lam)); Cirq ZPowGate uses "
+                    "exponent=lam/pi."
+                ),
             ),
             to_canonical={"cirq": _pi_pow_to_rad_nophase},
             from_canonical={"cirq": _rad_to_pi_pow_nophase},
@@ -1163,9 +1226,14 @@ class GateEquivalenceRegistry:
                     "pennylane": "U3",
                 },
                 param_conventions={
-                    "openqml": "(theta, phi, lam) in [[cos(t/2), -e^{i*lam}sin(t/2)], [e^{i*phi}sin(t/2), e^{i(phi+lam)}cos(t/2)]]",
+                    "openqml": (
+                        "(theta, phi, lam) in [[cos(t/2), -e^{i*lam}sin(t/2)], "
+                        "[e^{i*phi}sin(t/2), e^{i(phi+lam)}cos(t/2)]]"
+                    ),
                     "openqasm2": "(theta, phi, lam) in u3(theta, phi, lam)",
-                    "openqasm3": "(theta, phi, lam) in U(theta, phi, lam) = rz(phi) ry(theta) rz(lam)",
+                    "openqasm3": (
+                        "(theta, phi, lam) in U(theta, phi, lam) = rz(phi) ry(theta) rz(lam)"
+                    ),
                     "qiskit": "(theta, phi, lam) in u(theta, phi, lam)",
                     "pennylane": "(theta, phi, lam) in U3(theta, phi, lam)",
                 },
@@ -1177,7 +1245,10 @@ class GateEquivalenceRegistry:
                     "pennylane": "0",
                 },
                 aliases=("u3",),
-                notes="OpenQASM 3 built-in U(theta, phi, lam) differs from Qiskit u / OpenQASM2 u3 by exp(i*(phi+lam)/2).",
+                notes=(
+                    "OpenQASM 3 built-in U(theta, phi, lam) differs from Qiskit u / "
+                    "OpenQASM2 u3 by exp(i*(phi+lam)/2)."
+                ),
             ),
             to_canonical={"openqasm3": _qasm3_u_to_u},
             from_canonical={"openqasm3": _u_to_qasm3_u},
@@ -1186,7 +1257,13 @@ class GateEquivalenceRegistry:
             "u2",
             1,
             2,
-            {"openqml": "u2", "openqasm2": "u2", "openqasm3": "u2", "qiskit": "u2", "pennylane": "U2"},
+            {
+                "openqml": "u2",
+                "openqasm2": "u2",
+                "openqasm3": "u2",
+                "qiskit": "u2",
+                "pennylane": "U2",
+            },
             notes="Equivalent to u(pi/2, phi, lam).",
         )
         self.register(
@@ -1283,7 +1360,10 @@ class GateEquivalenceRegistry:
                 },
                 global_phase_offsets={"cirq": "pi * t / 2"},
                 aliases=("zzpowgate", "isingzz"),
-                notes="Cirq ZZPowGate(t) = diag(1, e^{i*pi*t}, e^{i*pi*t}, 1) = exp(i*pi*t/2) * rzz(pi*t).",
+                notes=(
+                    "Cirq ZZPowGate(t) = diag(1, e^{i*pi*t}, e^{i*pi*t}, 1) = "
+                    "exp(i*pi*t/2) * rzz(pi*t)."
+                ),
             ),
             to_canonical={"cirq": _pi_pow_to_rad_halfphase},
             from_canonical={"cirq": _rad_to_pi_pow_halfphase},
@@ -1311,9 +1391,22 @@ class GateEquivalenceRegistry:
         self._reg_simple("crx", 2, 1, all6("crx", cq="ControlledGate(rx)", pl="CRX"))
         self._reg_simple("cry", 2, 1, all6("cry", cq="ControlledGate(ry)", pl="CRY"))
         self._reg_simple("crz", 2, 1, all6("crz", cq="ControlledGate(rz)", pl="CRZ"))
-        self._reg_simple("cu", 2, 4, all6("cu", q2="cu3", q3="cu", cq="ControlledGate(U)", pl="ControlledU"))
-        self._reg_simple("xx_plus_yy", 2, 2, all6("xx_plus_yy", qk="xx_plus_yy", cq="Givens", pl="SingleExcitation"))
-        self._reg_simple("fsim", 2, 2, all6("fsim", qk="fsim", cq="FSimGate", pl="FSimGate"), aliases=("fsimgate",))
+        self._reg_simple(
+            "cu", 2, 4, all6("cu", q2="cu3", q3="cu", cq="ControlledGate(U)", pl="ControlledU")
+        )
+        self._reg_simple(
+            "xx_plus_yy",
+            2,
+            2,
+            all6("xx_plus_yy", qk="xx_plus_yy", cq="Givens", pl="SingleExcitation"),
+        )
+        self._reg_simple(
+            "fsim",
+            2,
+            2,
+            all6("fsim", qk="fsim", cq="FSimGate", pl="FSimGate"),
+            aliases=("fsimgate",),
+        )
         self._reg_simple("syc", 2, 0, all6("syc", cq="SYC", pl="Sycamore"))
         self.register(
             GateMappingSpec(
@@ -1333,7 +1426,10 @@ class GateEquivalenceRegistry:
                     "pennylane": "phi in exp(-i*phi) (negated sign convention)",
                 },
                 aliases=("gphase", "globalphasegate", "globalphase"),
-                notes="PennyLane GlobalPhase(phi) applies exp(-i*phi) while OpenQML/Qiskit/OpenQASM3 apply exp(+i*phi).",
+                notes=(
+                    "PennyLane GlobalPhase(phi) applies exp(-i*phi) while "
+                    "OpenQML/Qiskit/OpenQASM3 apply exp(+i*phi)."
+                ),
             ),
             to_canonical={"pennylane": _negate_phase},
             from_canonical={"pennylane": _negate_phase},

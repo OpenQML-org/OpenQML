@@ -45,7 +45,9 @@ def _validate_binary_matrix(matrix: object, name: str) -> np.ndarray:
     if arr.dtype == np.bool_:
         return arr.astype(np.uint8, copy=True)
     if not np.issubdtype(arr.dtype, np.integer):
-        raise ValidationError(f"{name} must contain binary integers (0 or 1); got dtype={arr.dtype}.")
+        raise ValidationError(
+            f"{name} must contain binary integers (0 or 1); got dtype={arr.dtype}."
+        )
     if np.any((arr != 0) & (arr != 1)):
         raise ValidationError(f"{name} must contain only binary entries 0 and 1.")
     return arr.astype(np.uint8, copy=True)
@@ -64,7 +66,9 @@ def _validate_binary_vector(vector: object, length: int, name: str) -> np.ndarra
     if arr.dtype == np.bool_:
         return arr.astype(np.uint8, copy=True)
     if not np.issubdtype(arr.dtype, np.integer):
-        raise ValidationError(f"{name} must contain binary integers (0 or 1); got dtype={arr.dtype}.")
+        raise ValidationError(
+            f"{name} must contain binary integers (0 or 1); got dtype={arr.dtype}."
+        )
     if np.any((arr != 0) & (arr != 1)):
         raise ValidationError(f"{name} must contain only binary entries 0 and 1.")
     return arr.astype(np.uint8, copy=True)
@@ -153,7 +157,7 @@ def _gf2_quotient_basis(ker_basis: np.ndarray, sub_matrix: np.ndarray) -> np.nda
     selected: list[np.ndarray] = []
     for vec in ker_basis:
         reduced = vec.copy()
-        for row_vec, p_col in zip(basis_rows, pivot_cols):
+        for row_vec, p_col in zip(basis_rows, pivot_cols, strict=False):
             if reduced[p_col]:
                 reduced ^= row_vec
         if np.any(reduced):
@@ -199,9 +203,7 @@ class CSSCode:
             )
         comm = _gf2_matmul(hx_arr, hz_arr.T)
         if np.any(comm):
-            raise ValidationError(
-                "CSS orthogonality condition failed: hx @ hz.T != 0 (mod 2)."
-            )
+            raise ValidationError("CSS orthogonality condition failed: hx @ hz.T != 0 (mod 2).")
         if distance is not None:
             distance = _validate_positive_int(distance, "distance", minimum=1)
         if name is not None and not isinstance(name, str):
@@ -385,13 +387,16 @@ def _parse_monomial_term(term: object, name: str) -> tuple[int, int]:
         return (ix, iy)
     if isinstance(term, (tuple, list)) and len(term) == 2:
         a, b = term
-        if isinstance(a, bool) or isinstance(b, bool) or not (
-            isinstance(a, (int, np.integer)) and isinstance(b, (int, np.integer))
+        if (
+            isinstance(a, bool)
+            or isinstance(b, bool)
+            or not (isinstance(a, (int, np.integer)) and isinstance(b, (int, np.integer)))
         ):
             raise ValidationError(f"Each term in {name} must be a pair of integers; got {term!r}.")
         return (int(a), int(b))
     raise ValidationError(
-        f"Each term in {name} must be an (x_exp, y_exp) integer pair or monomial string; got {term!r}."
+        f"Each term in {name} must be an (x_exp, y_exp) integer pair or monomial "
+        f"string; got {term!r}."
     )
 
 
@@ -448,7 +453,9 @@ class BivariateBicycleCode(CSSCode):
             a_list = list(a_terms)
             b_list = list(b_terms)
         except TypeError as exc:
-            raise ValidationError("a_terms and b_terms must be iterables of monomial terms.") from exc
+            raise ValidationError(
+                "a_terms and b_terms must be iterables of monomial terms."
+            ) from exc
         parsed_a = tuple(_parse_monomial_term(t, "a_terms") for t in a_list)
         parsed_b = tuple(_parse_monomial_term(t, "b_terms") for t in b_list)
         if not parsed_a:
@@ -586,9 +593,7 @@ class BPOSDDecoder:
                 f"bp_method must be 'min_sum' or 'sum_product'; got {bp_method!r}."
             )
         if not isinstance(osd_method, str) or osd_method not in {"osd_0", "osd_cs"}:
-            raise ValidationError(
-                f"osd_method must be 'osd_0' or 'osd_cs'; got {osd_method!r}."
-            )
+            raise ValidationError(f"osd_method must be 'osd_0' or 'osd_cs'; got {osd_method!r}.")
         if isinstance(ms_scaling_factor, bool) or not isinstance(
             ms_scaling_factor, (int, float, np.integer, np.floating)
         ):
@@ -674,10 +679,13 @@ class BPOSDDecoder:
             probs = raw_probs.astype(np.float64, copy=False)
             if probs.ndim != 1 or probs.shape[0] != self._n:
                 raise ValidationError(
-                    f"channel_probs must be a 1D array of length {self._n}; got shape {probs.shape}."
+                    f"channel_probs must be a 1D array of length {self._n}; got shape "
+                    f"{probs.shape}."
                 )
             if np.any(~np.isfinite(probs)) or np.any(probs <= 0.0) or np.any(probs >= 1.0):
-                raise ValidationError("channel_probs entries must be finite and strictly in (0, 1).")
+                raise ValidationError(
+                    "channel_probs entries must be finite and strictly in (0, 1)."
+                )
             return np.log((1.0 - probs) / probs)
         if error_rate is None:
             p = self._error_rate
@@ -915,7 +923,7 @@ def _schedule_bipartite_edges(h_matrix: np.ndarray) -> list[list[tuple[int, int]
     """Greedy edge-coloring schedule of (check_idx, data_idx) pairs into parallel layers."""
     edges: list[tuple[int, int]] = []
     checks, datas = np.nonzero(h_matrix)
-    for c, d in zip(checks.tolist(), datas.tolist()):
+    for c, d in zip(checks.tolist(), datas.tolist(), strict=False):
         edges.append((c, d))
 
     layers: list[list[tuple[int, int]]] = []
@@ -924,7 +932,7 @@ def _schedule_bipartite_edges(h_matrix: np.ndarray) -> list[list[tuple[int, int]
 
     for c, d in edges:
         placed = False
-        for layer, uc, ud in zip(layers, used_checks, used_datas):
+        for layer, uc, ud in zip(layers, used_checks, used_datas, strict=False):
             if c not in uc and d not in ud:
                 layer.append((c, d))
                 uc.add(c)

@@ -25,8 +25,8 @@ UCRY circuits and Grinko et al. (2021) Iterative Quantum Amplitude Estimation:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -139,7 +139,8 @@ class QuantumOptionSpec:
         _validate_finite(self.dividend_yield, "dividend_yield")
         if self.option_type not in ("european_call", "european_put", "digital_call"):
             raise ValidationError(
-                f"option_type must be 'european_call', 'european_put', or 'digital_call'; got {self.option_type!r}."
+                f"option_type must be 'european_call', 'european_put', or "
+                f"'digital_call'; got {self.option_type!r}."
             )
 
 
@@ -217,7 +218,9 @@ class QuantumGreeksEstimator:
         shots_per_round: int = 64,
         seed: int | None = None,
     ) -> None:
-        if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(num_qubits, (int, np.integer)):
+        if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(
+            num_qubits, (int, np.integer)
+        ):
             raise ValidationError("num_qubits must be an integer in [2, 10].")
         self.num_qubits = int(num_qubits)
         if self.num_qubits < 2 or self.num_qubits > 10:
@@ -297,7 +300,8 @@ class QuantumGreeksEstimator:
             pathwise_delta_payoff = -(s_grid / s0) * (s_grid < k).astype(np.float64)
         else:
             payoff = (s_grid > k).astype(np.float64)
-            # Likelihood-ratio score for Delta of discontinuous digital call: Z / (S0 * sigma * sqrt(T))
+            # Likelihood-ratio score for Delta of discontinuous digital call: Z / (S0 * sigma *
+            # sqrt(T))
             pathwise_delta_payoff = payoff * (z_grid / (s0 * vol * sqrt_t))
 
         total_oq = 0
@@ -319,7 +323,8 @@ class QuantumGreeksEstimator:
         total_cq += cq
 
         # 3. Likelihood-Ratio Quantum Gamma:
-        # Broadie-Glasserman (1996) score: w_gamma(Z) = (Z^2 - 1 - Z * sigma * sqrt(T)) / (S0^2 * sigma^2 * T)
+        # Broadie-Glasserman (1996) score: w_gamma(Z) = (Z^2 - 1 - Z * sigma * sqrt(T)) / (S0^2 *
+        # sigma^2 * T)
         lr_gamma_score = (z_grid * z_grid - 1.0 - z_grid * vol * sqrt_t) / (
             s0 * s0 * vol * vol * spec.maturity
         )
@@ -331,9 +336,13 @@ class QuantumGreeksEstimator:
 
         # 4. Pathwise Quantum Vega for European Call/Put (exact & low-variance); LR for Digital
         if spec.option_type == "european_call":
-            vega_payoff = s_grid * (sqrt_t * z_grid - vol * spec.maturity) * (s_grid > k).astype(np.float64)
+            vega_payoff = (
+                s_grid * (sqrt_t * z_grid - vol * spec.maturity) * (s_grid > k).astype(np.float64)
+            )
         elif spec.option_type == "european_put":
-            vega_payoff = -s_grid * (sqrt_t * z_grid - vol * spec.maturity) * (s_grid < k).astype(np.float64)
+            vega_payoff = (
+                -s_grid * (sqrt_t * z_grid - vol * spec.maturity) * (s_grid < k).astype(np.float64)
+            )
         else:
             lr_vega_score = (z_grid * z_grid - 1.0) / vol - z_grid * sqrt_t
             vega_payoff = payoff * lr_vega_score
@@ -377,14 +386,18 @@ class QuantumBasketPricer:
             raise ValidationError("qubits_per_asset must be an integer in [2, 5].")
         self.qubits_per_asset = int(qubits_per_asset)
         if self.qubits_per_asset < 2 or self.qubits_per_asset > 5:
-            raise ValidationError(f"qubits_per_asset must be in [2, 5]; got {self.qubits_per_asset}.")
+            raise ValidationError(
+                f"qubits_per_asset must be in [2, 5]; got {self.qubits_per_asset}."
+            )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
         self.shots_per_round = int(shots_per_round)
         self.seed = seed
 
-    def build_correlated_circuit(self, correlation: float) -> tuple[Circuit, np.ndarray, np.ndarray]:
+    def build_correlated_circuit(
+        self, correlation: float
+    ) -> tuple[Circuit, np.ndarray, np.ndarray]:
         """Build a native ``{RY, CX}`` circuit loading correlated bivariate normal (Z1, Z2).
 
         Uses Grover-Rudolph on Z1 (qubits 0..m-1) and conditional Gaussian
@@ -416,7 +429,8 @@ class QuantumBasketPricer:
         builder = CircuitBuilder(2 * m)
         _append_grover_rudolph(builder, p_z1, m)
 
-        # Conditional Grover-Rudolph on register 2 conditioned on register 1 + prior bits of register 2
+        # Conditional Grover-Rudolph on register 2 conditioned on register 1 + prior bits of
+        # register 2
         for level in range(m):
             num_blocks = 1 << level
             block_size = 1 << (m - level)
@@ -452,7 +466,10 @@ class QuantumBasketPricer:
         """Price a correlated 2-asset Basket or Rainbow option via IQAE."""
         s1_0, s2_0 = _validate_pos(spots[0], "spots[0]"), _validate_pos(spots[1], "spots[1]")
         v1, v2 = _validate_pos(sigmas[0], "sigmas[0]"), _validate_pos(sigmas[1], "sigmas[1]")
-        w1, w2 = _validate_finite(weights[0], "weights[0]"), _validate_finite(weights[1], "weights[1]")
+        w1, w2 = (
+            _validate_finite(weights[0], "weights[0]"),
+            _validate_finite(weights[1], "weights[1]"),
+        )
         k = _validate_pos(strike, "strike")
         t = _validate_pos(maturity, "maturity")
         r = _validate_finite(rate, "rate")
@@ -625,7 +642,9 @@ class QuantumBarrierPricer:
         else:  # down_and_in_call
             active = (s1 <= h) | (s2 <= h)
         surv_prob = float(np.sum(probs_2d[active.reshape(-1)]))
-        intrinsic = np.maximum(k - s2, 0.0) if barrier_type.endswith("_put") else np.maximum(s2 - k, 0.0)
+        intrinsic = (
+            np.maximum(k - s2, 0.0) if barrier_type.endswith("_put") else np.maximum(s2 - k, 0.0)
+        )
         payoff = (intrinsic * active.astype(np.float64)).reshape(-1)
 
         disc = math.exp(-r * t)
@@ -728,14 +747,18 @@ class QuantumAsianPricer:
         sigma: float,
         option_type: Literal["asian_call", "asian_put"] = "asian_call",
     ) -> QuantumAsianResult:
-        """Price a 2-step discrete Arithmetic Average Asian call or put via native {RY, CX} + IQAE."""
+        """Price a 2-step discrete Arithmetic Average Asian call or put via native {RY, CX} +
+        IQAE.
+        """
         s0 = _validate_pos(spot, "spot")
         k = _validate_pos(strike, "strike")
         t = _validate_pos(maturity, "maturity")
         r = _validate_finite(rate, "rate")
         vol = _validate_pos(sigma, "sigma")
         if option_type not in ("asian_call", "asian_put"):
-            raise ValidationError(f"option_type must be 'asian_call' or 'asian_put'; got {option_type!r}.")
+            raise ValidationError(
+                f"option_type must be 'asian_call' or 'asian_put'; got {option_type!r}."
+            )
 
         m = self.qubits_per_step
         z_grid, p_step = _discretized_normal_grid(m, z_max=self.z_max)
@@ -902,7 +925,9 @@ class QuantumJumpDiffusionPricer:
         if sig_j < 0.0:
             raise ValidationError("jump_std must be >= 0.")
         if option_type not in ("european_call", "european_put"):
-            raise ValidationError(f"option_type must be 'european_call' or 'european_put'; got {option_type!r}.")
+            raise ValidationError(
+                f"option_type must be 'european_call' or 'european_put'; got {option_type!r}."
+            )
 
         kappa = math.exp(mu_j + 0.5 * sig_j * sig_j) - 1.0
         # Total log-return mean & std for grid span
@@ -928,7 +953,9 @@ class QuantumJumpDiffusionPricer:
         probs /= float(np.sum(probs))
 
         s_t = s0 * np.exp(x_mid)
-        payoff = np.maximum(s_t - k, 0.0) if option_type == "european_call" else np.maximum(k - s_t, 0.0)
+        payoff = (
+            np.maximum(s_t - k, 0.0) if option_type == "european_call" else np.maximum(k - s_t, 0.0)
+        )
         disc = math.exp(-r * t)
         p_max = float(np.max(payoff))
         merton_ref = self.merton_analytical(
@@ -1178,7 +1205,8 @@ class QuantumRainbowPricer:
     - ``worst_of_call``: ``max(min(S_T^{(1)}, S_T^{(2)}) - K, 0)``
     - ``best_of_put``: ``max(K - max(S_T^{(1)}, S_T^{(2)}), 0)``
     - ``worst_of_put``: ``max(K - min(S_T^{(1)}, S_T^{(2)}), 0)``
-    - ``exchange_call``: ``max(S_T^{(1)} - S_T^{(2)} - K, 0)`` (exact Margrabe 1978 formula at K = 0)
+    - ``exchange_call``: ``max(S_T^{(1)} - S_T^{(2)} - K, 0)`` (exact Margrabe 1978 formula at K =
+    0)
     """
 
     def __init__(
@@ -1197,7 +1225,9 @@ class QuantumRainbowPricer:
             raise ValidationError("qubits_per_asset must be an integer in [2, 5].")
         self.qubits_per_asset = int(qubits_per_asset)
         if self.qubits_per_asset < 2 or self.qubits_per_asset > 5:
-            raise ValidationError(f"qubits_per_asset must be in [2, 5]; got {self.qubits_per_asset}.")
+            raise ValidationError(
+                f"qubits_per_asset must be in [2, 5]; got {self.qubits_per_asset}."
+            )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -1215,7 +1245,9 @@ class QuantumRainbowPricer:
         correlation: float,
     ) -> float:
         """Exact Margrabe (1978) closed-form price for exchange option max(S_T^(1) - S_T^(2), 0)."""
-        sig_m = math.sqrt(max(sigma1 * sigma1 + sigma2 * sigma2 - 2.0 * correlation * sigma1 * sigma2, 1e-16))
+        sig_m = math.sqrt(
+            max(sigma1 * sigma1 + sigma2 * sigma2 - 2.0 * correlation * sigma1 * sigma2, 1e-16)
+        )
         sd = sig_m * math.sqrt(maturity)
         d1 = (math.log(spot1 / spot2) + 0.5 * sd * sd) / sd
         d2 = d1 - sd
@@ -1240,7 +1272,9 @@ class QuantumRainbowPricer:
             "exchange_call",
         ] = "best_of_call",
     ) -> QuantumRainbowResult:
-        """Price a correlated 2-asset Rainbow or Margrabe Exchange option via native {RY, CX} + IQAE."""
+        """Price a correlated 2-asset Rainbow or Margrabe Exchange option via native {RY, CX} +
+        IQAE.
+        """
         s1_0 = _validate_pos(spot1, "spot1")
         s2_0 = _validate_pos(spot2, "spot2")
         k = _validate_finite(strike, "strike")
@@ -1253,7 +1287,13 @@ class QuantumRainbowPricer:
         rho = _validate_finite(correlation, "correlation")
         if rho <= -1.0 or rho >= 1.0:
             raise ValidationError(f"correlation must lie strictly in (-1, 1); got {rho}.")
-        valid_types = ("best_of_call", "worst_of_call", "best_of_put", "worst_of_put", "exchange_call")
+        valid_types = (
+            "best_of_call",
+            "worst_of_call",
+            "best_of_put",
+            "worst_of_put",
+            "exchange_call",
+        )
         if option_type not in valid_types:
             raise ValidationError(f"option_type must be one of {valid_types}; got {option_type!r}.")
 
@@ -1268,7 +1308,9 @@ class QuantumRainbowPricer:
         z_perp = z_mid[None, :]
         z2 = rho * z1 + math.sqrt(1.0 - rho * rho) * z_perp
 
-        s1_t = s1_0 * np.exp((r - 0.5 * v1 * v1) * t + v1 * math.sqrt(t) * np.broadcast_to(z1, (n_bin, n_bin)))
+        s1_t = s1_0 * np.exp(
+            (r - 0.5 * v1 * v1) * t + v1 * math.sqrt(t) * np.broadcast_to(z1, (n_bin, n_bin))
+        )
         s2_t = s2_0 * np.exp((r - 0.5 * v2 * v2) * t + v2 * math.sqrt(t) * z2)
 
         s1_flat = s1_t.reshape(-1)
@@ -1361,8 +1403,10 @@ class QuantumAutocallablePricer:
     ``2 * qubits_per_step`` qubits via native ``{RY, CX}`` Grover-Rudolph circuits and
     estimates the path-dependent present-value payoff via IQAE:
 
-    1. Early knock-out at ``t1 = T/2`` if ``S_{t1} >= B_KO``: pays ``N * (1 + c * t1) * exp(-r * t1)``.
-    2. Maturity full-coupon if never knocked out and ``min(S_{t1}, S_{t2}) > B_KI`` (or ``S_{t2} >= B_KO``):
+    1. Early knock-out at ``t1 = T/2`` if ``S_{t1} >= B_KO``: pays ``N * (1 + c * t1) * exp(-r *
+    t1)``.
+    2. Maturity full-coupon if never knocked out and ``min(S_{t1}, S_{t2}) > B_KI`` (or ``S_{t2}
+    >= B_KO``):
        pays ``N * (1 + c * T) * exp(-r * T)``.
     3. Knock-in downside participation otherwise: pays ``N * min(S_{t2} / S_0, 1.0) * exp(-r * T)``.
     """
@@ -1540,7 +1584,9 @@ class QuantumHestonPricer:
         xi: float,
         rho: float,
     ) -> np.ndarray | complex:
-        """Branch-cut-free Albrecher et al. (2007) Little-Heston-Trap characteristic function of log(S_T)."""
+        """Branch-cut-free Albrecher et al. (2007) Little-Heston-Trap characteristic function of
+        log(S_T).
+        """
         iu = 1.0j * u
         b = kappa - rho * xi * iu
         d = np.sqrt(b * b + (xi * xi) * (iu + u * u))
@@ -1576,18 +1622,44 @@ class QuantumHestonPricer:
         w = 0.5 * u_max * weights
 
         phi_u = cls._heston_cf(
-            u, spot=spot, maturity=maturity, rate=rate, v0=v0, kappa=kappa, theta=theta, xi=xi, rho=rho
+            u,
+            spot=spot,
+            maturity=maturity,
+            rate=rate,
+            v0=v0,
+            kappa=kappa,
+            theta=theta,
+            xi=xi,
+            rho=rho,
         )
         phi_u_mi = cls._heston_cf(
-            u - 1.0j, spot=spot, maturity=maturity, rate=rate, v0=v0, kappa=kappa, theta=theta, xi=xi, rho=rho
+            u - 1.0j,
+            spot=spot,
+            maturity=maturity,
+            rate=rate,
+            v0=v0,
+            kappa=kappa,
+            theta=theta,
+            xi=xi,
+            rho=rho,
         )
         phi_mi = complex(
             cls._heston_cf(
-                -1.0j, spot=spot, maturity=maturity, rate=rate, v0=v0, kappa=kappa, theta=theta, xi=xi, rho=rho
+                -1.0j,
+                spot=spot,
+                maturity=maturity,
+                rate=rate,
+                v0=v0,
+                kappa=kappa,
+                theta=theta,
+                xi=xi,
+                rho=rho,
             )
         )
         e_logk = np.exp(-1.0j * u * math.log(strike))
-        p1 = 0.5 + (1.0 / math.pi) * float(np.sum(w * np.real(e_logk * phi_u_mi / (1.0j * u * phi_mi))))
+        p1 = 0.5 + (1.0 / math.pi) * float(
+            np.sum(w * np.real(e_logk * phi_u_mi / (1.0j * u * phi_mi)))
+        )
         p2 = 0.5 + (1.0 / math.pi) * float(np.sum(w * np.real(e_logk * phi_u / (1.0j * u))))
         call_val = float(spot * p1 - strike * math.exp(-rate * maturity) * p2)
         if option_type == "european_call":
@@ -1621,15 +1693,28 @@ class QuantumHestonPricer:
         if rho_v <= -1.0 or rho_v >= 1.0:
             raise ValidationError(f"rho must lie strictly in (-1, 1); got {rho_v}.")
         if option_type not in ("european_call", "european_put"):
-            raise ValidationError(f"option_type must be 'european_call' or 'european_put'; got {option_type!r}.")
+            raise ValidationError(
+                f"option_type must be 'european_call' or 'european_put'; got {option_type!r}."
+            )
 
         # Fang-Oosterlee (2008) cumulant truncation range [a, b] for log(S_T)
-        c1 = math.log(s0) + r * t + (1.0 - math.exp(-kap * t)) * (th - v0_v) / (2.0 * kap) - 0.5 * th * t
-        c2 = (1.0 / (8.0 * kap ** 3)) * (
+        c1 = (
+            math.log(s0)
+            + r * t
+            + (1.0 - math.exp(-kap * t)) * (th - v0_v) / (2.0 * kap)
+            - 0.5 * th * t
+        )
+        c2 = (1.0 / (8.0 * kap**3)) * (
             xi_v * t * kap * math.exp(-kap * t) * (v0_v - th) * (8.0 * kap * rho_v - 4.0 * xi_v)
             + kap * rho_v * xi_v * (1.0 - math.exp(-kap * t)) * (16.0 * th - 8.0 * v0_v)
             + 2.0 * th * kap * t * (-4.0 * kap * rho_v * xi_v + xi_v * xi_v + 4.0 * kap * kap)
-            + xi_v * xi_v * ((th - 2.0 * v0_v) * math.exp(-2.0 * kap * t) + th * (6.0 * math.exp(-kap * t) - 7.0) + 2.0 * v0_v)
+            + xi_v
+            * xi_v
+            * (
+                (th - 2.0 * v0_v) * math.exp(-2.0 * kap * t)
+                + th * (6.0 * math.exp(-kap * t) - 7.0)
+                + 2.0 * v0_v
+            )
             + 8.0 * kap * kap * (v0_v - th) * (1.0 - math.exp(-kap * t))
         )
         sd_est = math.sqrt(max(abs(c2), max(v0_v, th) * t, 1e-6))
@@ -1656,11 +1741,22 @@ class QuantumHestonPricer:
         probs /= float(np.sum(probs))
 
         s_t = np.exp(x_mid)
-        payoff = np.maximum(s_t - k, 0.0) if option_type == "european_call" else np.maximum(k - s_t, 0.0)
+        payoff = (
+            np.maximum(s_t - k, 0.0) if option_type == "european_call" else np.maximum(k - s_t, 0.0)
+        )
         disc = math.exp(-r * t)
         p_max = float(np.max(payoff))
         heston_ref = self.heston_analytical(
-            spot=s0, strike=k, maturity=t, rate=r, v0=v0_v, kappa=kap, theta=th, xi=xi_v, rho=rho_v, option_type=option_type
+            spot=s0,
+            strike=k,
+            maturity=t,
+            rate=r,
+            v0=v0_v,
+            kappa=kap,
+            theta=th,
+            xi=xi_v,
+            rho=rho_v,
+            option_type=option_type,
         )
         feller = float((2.0 * kap * th) / (xi_v * xi_v))
 
@@ -1722,8 +1818,10 @@ class QuantumCreditCVAPricer:
     """Native {RY, CX} + IQAE pricer for Unilateral Counterparty CVA with Wrong-Way Risk (WWR).
 
     Encodes a Cholesky-correlated 2-register joint risk-neutral market/credit factor model:
-        Z_S ~ N(0, 1)  (underlying log-return factor, S_T = S_0 exp((r - 0.5 sigma^2)T + sigma sqrt(T) Z_S))
-        Y   = rho_WWR * Z_S + sqrt(1 - rho_WWR^2) * Z_perp   (Vasicek creditworthiness latent factor)
+        Z_S ~ N(0, 1)  (underlying log-return factor, S_T = S_0 exp((r - 0.5 sigma^2)T + sigma
+        sqrt(T) Z_S))
+        Y   = rho_WWR * Z_S + sqrt(1 - rho_WWR^2) * Z_perp   (Vasicek creditworthiness latent
+        factor)
         Default event: Y <= Phi^{-1}(PD)
         CVA = exp(-r T) * (1 - R) * E^Q[ E_T * 1_{Y <= Phi^{-1}(PD)} ]
     directly onto ``2 * qubits_per_factor`` qubits via native ``{RY, CX}`` Grover-Rudolph
@@ -1750,7 +1848,9 @@ class QuantumCreditCVAPricer:
             raise ValidationError("qubits_per_factor must be an integer in [2, 5].")
         self.qubits_per_factor = int(qubits_per_factor)
         if self.qubits_per_factor < 2 or self.qubits_per_factor > 5:
-            raise ValidationError(f"qubits_per_factor must be in [2, 5]; got {self.qubits_per_factor}.")
+            raise ValidationError(
+                f"qubits_per_factor must be in [2, 5]; got {self.qubits_per_factor}."
+            )
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -1800,7 +1900,9 @@ class QuantumCreditCVAPricer:
         if rho <= -1.0 or rho >= 1.0:
             raise ValidationError(f"wrong_way_correlation must lie strictly in (-1, 1); got {rho}.")
         if option_type not in ("european_call", "european_put"):
-            raise ValidationError(f"option_type must be 'european_call' or 'european_put'; got {option_type!r}.")
+            raise ValidationError(
+                f"option_type must be 'european_call' or 'european_put'; got {option_type!r}."
+            )
 
         lgd = 1.0 - rec
         bs_val = float(black_scholes_price(s0, k, t, r, vol, option_type))
@@ -1819,8 +1921,12 @@ class QuantumCreditCVAPricer:
         default_thresh = self._norm_ppf(pd)
         default_ind = (y_latent <= default_thresh).astype(np.float64)
 
-        s_t = s0 * np.exp((r - 0.5 * vol * vol) * t + vol * math.sqrt(t) * np.broadcast_to(z_s, (n_bin, n_bin)))
-        exposure = np.maximum(s_t - k, 0.0) if option_type == "european_call" else np.maximum(k - s_t, 0.0)
+        s_t = s0 * np.exp(
+            (r - 0.5 * vol * vol) * t + vol * math.sqrt(t) * np.broadcast_to(z_s, (n_bin, n_bin))
+        )
+        exposure = (
+            np.maximum(s_t - k, 0.0) if option_type == "european_call" else np.maximum(k - s_t, 0.0)
+        )
         payoff = (lgd * exposure * default_ind).reshape(-1)
         probs = np.outer(p_1d, p_1d).reshape(-1)
         probs /= float(np.sum(probs))
@@ -1885,7 +1991,8 @@ class QuantumSABRResult:
 
 
 class QuantumSABRPricer:
-    """Native {RY, CX} + IQAE pricer for SABR (Hagan et al., 2002) Stochastic Volatility Interest-Rate Options.
+    """Native {RY, CX} + IQAE pricer for SABR (Hagan et al., 2002) Stochastic Volatility
+    Interest-Rate Options.
 
     Evaluates the exact Hagan-Kumar-Lesniewski-Woodward (2002) SABR implied volatility
     smile sigma_SABR(K), reconstructs the arbitrage-free risk-neutral terminal forward-rate
@@ -1934,12 +2041,16 @@ class QuantumSABRPricer:
         t = float(maturity)
         one_m_b = 1.0 - beta
         if abs(f0 - k) <= 1e-10 * max(f0, 1.0):
-            f_pow = f0 ** one_m_b
-            corr = 1.0 + (
-                (one_m_b * one_m_b * alpha * alpha) / (24.0 * f_pow * f_pow)
-                + (rho * beta * nu * alpha) / (4.0 * f_pow)
-                + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
-            ) * t
+            f_pow = f0**one_m_b
+            corr = (
+                1.0
+                + (
+                    (one_m_b * one_m_b * alpha * alpha) / (24.0 * f_pow * f_pow)
+                    + (rho * beta * nu * alpha) / (4.0 * f_pow)
+                    + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
+                )
+                * t
+            )
             return float((alpha / f_pow) * corr)
 
         fk = f0 * k
@@ -1954,13 +2065,17 @@ class QuantumSABRPricer:
             x_z = math.log((rad + z - rho) / (1.0 - rho))
             z_over_x = z / x_z
         denom = fk_half * (
-            1.0 + (one_m_b * one_m_b / 24.0) * log_fk2 + ((one_m_b ** 4) / 1920.0) * log_fk2 * log_fk2
+            1.0 + (one_m_b * one_m_b / 24.0) * log_fk2 + ((one_m_b**4) / 1920.0) * log_fk2 * log_fk2
         )
-        corr = 1.0 + (
-            (one_m_b * one_m_b * alpha * alpha) / (24.0 * fk_half * fk_half)
-            + (rho * beta * nu * alpha) / (4.0 * fk_half)
-            + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
-        ) * t
+        corr = (
+            1.0
+            + (
+                (one_m_b * one_m_b * alpha * alpha) / (24.0 * fk_half * fk_half)
+                + (rho * beta * nu * alpha) / (4.0 * fk_half)
+                + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
+            )
+            * t
+        )
         return float((alpha / denom) * z_over_x * corr)
 
     @staticmethod
@@ -1976,7 +2091,11 @@ class QuantumSABRPricer:
         """Exact Black-76 discounted price for a forward-rate Caplet or Floorlet."""
         disc = math.exp(-rate * maturity)
         if sigma <= 1e-15 or maturity <= 0.0:
-            intrinsic = max(forward - strike, 0.0) if option_type == "caplet" else max(strike - forward, 0.0)
+            intrinsic = (
+                max(forward - strike, 0.0)
+                if option_type == "caplet"
+                else max(strike - forward, 0.0)
+            )
             return float(disc * intrinsic)
         sd = sigma * math.sqrt(maturity)
         d1 = (math.log(forward / strike) + 0.5 * sd * sd) / sd
@@ -1999,7 +2118,9 @@ class QuantumSABRPricer:
         nu: float = 0.4,
         option_type: Literal["caplet", "floorlet"] = "caplet",
     ) -> QuantumSABRResult:
-        """Price a SABR Caplet or Floorlet via Breeden-Litzenberger smile density + native {RY, CX} + IQAE."""
+        """Price a SABR Caplet or Floorlet via Breeden-Litzenberger smile density + native {RY,
+        CX} + IQAE.
+        """
         f0 = _validate_pos(forward, "forward")
         k = _validate_pos(strike, "strike")
         t = _validate_pos(maturity, "maturity")
@@ -2015,13 +2136,19 @@ class QuantumSABRPricer:
         if nu_v < 0.0:
             raise ValidationError(f"nu must be >= 0; got {nu_v}.")
         if option_type not in ("caplet", "floorlet"):
-            raise ValidationError(f"option_type must be 'caplet' or 'floorlet'; got {option_type!r}.")
+            raise ValidationError(
+                f"option_type must be 'caplet' or 'floorlet'; got {option_type!r}."
+            )
 
-        iv_k = self.sabr_implied_vol(forward=f0, strike=k, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v)
+        iv_k = self.sabr_implied_vol(
+            forward=f0, strike=k, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
+        )
         b76_ref = self.black76_price(
             forward=f0, strike=k, maturity=t, rate=r, sigma=iv_k, option_type=option_type
         )
-        iv_atm = self.sabr_implied_vol(forward=f0, strike=f0, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v)
+        iv_atm = self.sabr_implied_vol(
+            forward=f0, strike=f0, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
+        )
         sd_atm = max(iv_atm * math.sqrt(t), 1e-3)
 
         # Log-spaced / positive forward-rate grid spanning +/- 4.5 ATM log-standard-deviations
@@ -2039,10 +2166,18 @@ class QuantumSABRPricer:
         for i, ke in enumerate(edges):
             kp = ke + eps_k
             km = max(ke - eps_k, 1e-8)
-            iv_p = self.sabr_implied_vol(forward=f0, strike=kp, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v)
-            iv_m = self.sabr_implied_vol(forward=f0, strike=km, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v)
-            cp = self.black76_price(forward=f0, strike=kp, maturity=t, rate=r, sigma=iv_p, option_type="caplet")
-            cm = self.black76_price(forward=f0, strike=km, maturity=t, rate=r, sigma=iv_m, option_type="caplet")
+            iv_p = self.sabr_implied_vol(
+                forward=f0, strike=kp, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
+            )
+            iv_m = self.sabr_implied_vol(
+                forward=f0, strike=km, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
+            )
+            cp = self.black76_price(
+                forward=f0, strike=kp, maturity=t, rate=r, sigma=iv_p, option_type="caplet"
+            )
+            cm = self.black76_price(
+                forward=f0, strike=km, maturity=t, rate=r, sigma=iv_m, option_type="caplet"
+            )
             slope = (cp - cm) / (kp - km)
             cdf_edges[i] = float(np.clip(1.0 + (slope / disc), 0.0, 1.0))
 
@@ -2053,7 +2188,9 @@ class QuantumSABRPricer:
         else:
             probs /= p_sum
 
-        payoff = np.maximum(f_mid - k, 0.0) if option_type == "caplet" else np.maximum(k - f_mid, 0.0)
+        payoff = (
+            np.maximum(f_mid - k, 0.0) if option_type == "caplet" else np.maximum(k - f_mid, 0.0)
+        )
         discrete_exact = float(disc * np.dot(probs, payoff))
         p_max = float(np.max(payoff))
         if p_max <= 1e-15:
@@ -2124,7 +2261,8 @@ class QuantumBermudanPricer:
 
     Strictly satisfies Merton's (1973) no-arbitrage theorems:
     - Bermudan Put >= European Put (positive early-exercise premium when r > 0)
-    - Bermudan Call == European Call (early_exercise_probability == 0 for non-dividend stock, r >= 0)
+    - Bermudan Call == European Call (early_exercise_probability == 0 for non-dividend stock, r >=
+    0)
     """
 
     def __init__(
@@ -2160,7 +2298,9 @@ class QuantumBermudanPricer:
         sigma: float,
         option_type: Literal["bermudan_put", "bermudan_call"] = "bermudan_put",
     ) -> QuantumBermudanResult:
-        """Price a 2-exercise-date Bermudan Put or Call via optimal stopping + native {RY, CX} + IQAE."""
+        """Price a 2-exercise-date Bermudan Put or Call via optimal stopping + native {RY, CX} +
+        IQAE.
+        """
         from .rough_vol_iqae import black_scholes_price
 
         s0 = _validate_pos(spot, "spot")
@@ -2169,7 +2309,9 @@ class QuantumBermudanPricer:
         r = _validate_finite(rate, "rate")
         vol = _validate_pos(sigma, "sigma")
         if option_type not in ("bermudan_put", "bermudan_call"):
-            raise ValidationError(f"option_type must be 'bermudan_put' or 'bermudan_call'; got {option_type!r}.")
+            raise ValidationError(
+                f"option_type must be 'bermudan_put' or 'bermudan_call'; got {option_type!r}."
+            )
 
         dt = 0.5 * t
         n_step = 1 << self.qubits_per_step
@@ -2243,7 +2385,9 @@ class QuantumBermudanPricer:
                 float(pv_max * res.confidence_interval[1]),
             ),
             european_price=euro_ref,
-            early_exercise_premium=float(max(discrete_exact - float(np.dot(probs, (disc_full * intr2).reshape(-1))), 0.0)),
+            early_exercise_premium=float(
+                max(discrete_exact - float(np.dot(probs, (disc_full * intr2).reshape(-1))), 0.0)
+            ),
             early_exercise_probability=early_ex_prob,
             discrete_exact_price=discrete_exact,
             option_type=option_type,
@@ -2271,14 +2415,16 @@ class QuantumVarianceSwapResult:
 
 
 class QuantumVarianceSwapPricer:
-    """Native {RY, CX} + IQAE pricer for Variance Swaps via Neuberger (1994) / Demeterfi et al. (1999) Log-Contract.
+    """Native {RY, CX} + IQAE pricer for Variance Swaps via Neuberger (1994) / Demeterfi et al.
+    (1999) Log-Contract.
 
     Prices the fair variance swap strike using the exact risk-neutral log-contract theorem:
         K_var = -(2 / T) * E^Q[ ln(S_T / F_0) ],   F_0 = S_0 * exp(r T)
     under either pure GBM (exact K_var = sigma^2) or Merton Jump-Diffusion
     (exact K_var = sigma^2 + 2 * lambda * (exp(mu_J + 0.5 * sigma_J^2) - 1 - mu_J)),
     encoding the terminal log-return density directly onto ``num_qubits`` via native
-    ``{RY, CX}`` Grover-Rudolph circuits and estimating the shifted log-contract expectation via IQAE.
+    ``{RY, CX}`` Grover-Rudolph circuits and estimating the shifted log-contract expectation via
+    IQAE.
     """
 
     def __init__(
@@ -2336,13 +2482,16 @@ class QuantumVarianceSwapPricer:
         kappa = math.exp(mu_j + 0.5 * sig_j * sig_j) - 1.0
         analytical_var = float(vol * vol + 2.0 * lam * (kappa - mu_j))
 
-        # Distribution of y = ln(S_T / F_0) = (-0.5*vol^2 - lam*kappa)*T + vol*sqrt(T)*Z + sum_{m=1}^{N_T} J_m
+        # Distribution of y = ln(S_T / F_0) = (-0.5*vol^2 - lam*kappa)*T + vol*sqrt(T)*Z +
+        # sum_{m=1}^{N_T} J_m
         mean_y = (-0.5 * vol * vol - lam * kappa + lam * mu_j) * t
         var_y = (vol * vol + lam * (mu_j * mu_j + sig_j * sig_j)) * t
         sd_y = math.sqrt(max(var_y, 1e-12))
 
         n_bins = 1 << self.num_qubits
-        edges = np.linspace(mean_y - self.z_max * sd_y, mean_y + self.z_max * sd_y, n_bins + 1, dtype=np.float64)
+        edges = np.linspace(
+            mean_y - self.z_max * sd_y, mean_y + self.z_max * sd_y, n_bins + 1, dtype=np.float64
+        )
         y_mid = 0.5 * (edges[:-1] + edges[1:])
 
         probs = np.zeros(n_bins, dtype=np.float64)
@@ -2393,7 +2542,6 @@ class QuantumVarianceSwapPricer:
         )
 
 
-
 @dataclass(frozen=True)
 class QuantumVasicekBondResult:
     """Quantum Vasicek zero-coupon bond option pricing result (Jamshidian 1989)."""
@@ -2438,9 +2586,17 @@ class QuantumVasicekBondPricer:
         shots_per_round: int = 256,
         seed: int | None = 42,
     ):
-        if isinstance(num_rate_qubits, bool) or not isinstance(num_rate_qubits, int) or num_rate_qubits < 3:
+        if (
+            isinstance(num_rate_qubits, bool)
+            or not isinstance(num_rate_qubits, int)
+            or num_rate_qubits < 3
+        ):
             raise ValidationError("num_rate_qubits must be an integer >= 3.")
-        if isinstance(shots_per_round, bool) or not isinstance(shots_per_round, int) or shots_per_round < 1:
+        if (
+            isinstance(shots_per_round, bool)
+            or not isinstance(shots_per_round, int)
+            or shots_per_round < 1
+        ):
             raise ValidationError("shots_per_round must be a positive integer.")
         eps_v = _validate_pos(epsilon, "epsilon")
         alpha_v = _validate_pos(confidence_alpha, "confidence_alpha")
@@ -2468,7 +2624,9 @@ class QuantumVasicekBondPricer:
         th = float(theta)
         sig = float(sigma)
         b_tau = (1.0 - math.exp(-k * tau)) / k
-        ln_a = (th - (sig * sig) / (2.0 * k * k)) * (b_tau - tau) - (sig * sig / (4.0 * k)) * (b_tau * b_tau)
+        ln_a = (th - (sig * sig) / (2.0 * k * k)) * (b_tau - tau) - (sig * sig / (4.0 * k)) * (
+            b_tau * b_tau
+        )
         return float(math.exp(ln_a - b_tau * float(r0)))
 
     @classmethod
@@ -2499,7 +2657,11 @@ class QuantumVasicekBondPricer:
         sigma_p = sig * b_t_s * math.sqrt((1.0 - math.exp(-2.0 * k * t)) / (2.0 * k))
 
         if sigma_p <= 1e-15:
-            intrinsic = max(p_0_s - k_str * p_0_t, 0.0) if option_type == "call" else max(k_str * p_0_t - p_0_s, 0.0)
+            intrinsic = (
+                max(p_0_s - k_str * p_0_t, 0.0)
+                if option_type == "call"
+                else max(k_str * p_0_t - p_0_s, 0.0)
+            )
             return float(notl * intrinsic), p_0_t, p_0_s, 0.0
 
         h = math.log(p_0_s / (p_0_t * k_str)) / sigma_p + 0.5 * sigma_p
@@ -2662,7 +2824,9 @@ class QuantumSwaptionPricer:
         if tau <= 0.0:
             return 1.0, 0.0
         b = (1.0 - math.exp(-kappa * tau)) / kappa
-        a_log = (theta - 0.5 * (sigma * sigma) / (kappa * kappa)) * (b - tau) - (sigma * sigma) / (4.0 * kappa) * (b * b)
+        a_log = (theta - 0.5 * (sigma * sigma) / (kappa * kappa)) * (b - tau) - (sigma * sigma) / (
+            4.0 * kappa
+        ) * (b * b)
         return math.exp(a_log), b
 
     @classmethod
@@ -2732,12 +2896,14 @@ class QuantumSwaptionPricer:
 
         coupons = [k_rate * dt for _ in range(n_pay)]
         coupons[-1] += 1.0
-        fwd_swap_val = notional * (p_t0 - sum(c * p for c, p in zip(coupons, p_tj)))
+        fwd_swap_val = notional * (p_t0 - sum(c * p for c, p in zip(coupons, p_tj, strict=False)))
 
         ab_list = [self._vasicek_ab(kappa, theta, sigma, tj - option_expiry) for tj in pay_times]
 
         def _bond_port(r_val: float) -> float:
-            return sum(c * a * math.exp(-b * r_val) for c, (a, b) in zip(coupons, ab_list))
+            return sum(
+                c * a * math.exp(-b * r_val) for c, (a, b) in zip(coupons, ab_list, strict=False)
+            )
 
         lo, hi = -2.0, 2.0
         for _ in range(100):
@@ -2748,9 +2914,9 @@ class QuantumSwaptionPricer:
                 hi = mid
         r_star = 0.5 * (lo + hi)
 
-        is_bond_call = (option_type == "receiver")
+        is_bond_call = option_type == "receiver"
         analytical = 0.0
-        for c, tj, (a, b) in zip(coupons, pay_times, ab_list):
+        for c, tj, (a, b) in zip(coupons, pay_times, ab_list, strict=False):
             x_j = a * math.exp(-b * r_star)
             analytical += c * self._vasicek_zcb_option(
                 r0, kappa, theta, sigma, option_expiry, tj, x_j, is_call=is_bond_call
@@ -2760,7 +2926,9 @@ class QuantumSwaptionPricer:
         exp_kt = math.exp(-kappa * option_expiry)
         exp_2kt = exp_kt * exp_kt
         mean_r_q = r0 * exp_kt + theta * (1.0 - exp_kt)
-        fwd_shift = -((sigma * sigma) / (kappa * kappa)) * (1.0 - exp_kt) + ((sigma * sigma) / (2.0 * kappa * kappa)) * (1.0 - exp_2kt)
+        fwd_shift = -((sigma * sigma) / (kappa * kappa)) * (1.0 - exp_kt) + (
+            (sigma * sigma) / (2.0 * kappa * kappa)
+        ) * (1.0 - exp_2kt)
         mean_r_fwd = mean_r_q + fwd_shift
         var_r = (sigma * sigma) / (2.0 * kappa) * (1.0 - exp_2kt)
         std_r = math.sqrt(max(var_r, 1e-18))
@@ -2774,7 +2942,11 @@ class QuantumSwaptionPricer:
 
         r_grid = mean_r_fwd + std_r * z_mid
         port_vals = np.array([_bond_port(float(rv)) for rv in r_grid], dtype=np.float64)
-        raw_payoff = np.maximum(1.0 - port_vals, 0.0) if option_type == "payer" else np.maximum(port_vals - 1.0, 0.0)
+        raw_payoff = (
+            np.maximum(1.0 - port_vals, 0.0)
+            if option_type == "payer"
+            else np.maximum(port_vals - 1.0, 0.0)
+        )
 
         scale = notional * p_t0
         discrete_exact = float(scale * np.dot(probs, raw_payoff))
@@ -2955,7 +3127,9 @@ class QuantumCIRBondPricer:
             x2 = 2.0 * r_star * (rho + psi)
             nc2 = (2.0 * rho * rho * r0 * exp_g) / (rho + psi)
 
-            call_val = p0_t1 * cls._ncx2_cdf(x1, df, nc1) - strike * p0_t0 * cls._ncx2_cdf(x2, df, nc2)
+            call_val = p0_t1 * cls._ncx2_cdf(x1, df, nc1) - strike * p0_t0 * cls._ncx2_cdf(
+                x2, df, nc2
+            )
 
         if option_type == "call":
             price = call_val
@@ -2978,9 +3152,11 @@ class QuantumCIRBondPricer:
         strike: float,
         option_type: str = "call",
     ) -> QuantumCIRBondResult:
-        """Price a European call or put on a zero-coupon bond under the CIR short-rate model via IQAE."""
+        """Use IQAE to price a European option on a zero-coupon bond under CIR rates."""
         if r0 <= 0.0 or kappa <= 0.0 or theta <= 0.0 or sigma <= 0.0:
-            raise ValidationError("CIR parameters r0, kappa, theta, sigma must be strictly positive.")
+            raise ValidationError(
+                "CIR parameters r0, kappa, theta, sigma must be strictly positive."
+            )
         if option_maturity <= 0.0 or bond_maturity <= option_maturity:
             raise ValidationError("Require 0 < option_maturity < bond_maturity.")
         if strike <= 0.0 or strike >= 1.0:
@@ -3106,7 +3282,10 @@ class QuantumDupireLocalVolPricer:
 
     Calibrates the Dupire local volatility surface :math:`\sigma_{\mathrm{loc}}(K, T)`
     from a parametric implied-volatility smile
-    :math:`\sigma_{\mathrm{imp}}(K, T) = \sigma_0 + \alpha \ln(K/S_0) + \beta [\ln(K/S_0)]^2 + \gamma T`
+    .. math::
+
+        \sigma_{\mathrm{imp}}(K, T) = \sigma_0 + \alpha \ln(K/S_0)
+        + \beta [\ln(K/S_0)]^2 + \gamma T
     via Dupire's exact PDE inversion:
 
     .. math::
@@ -3141,7 +3320,9 @@ class QuantumDupireLocalVolPricer:
         self.seed = seed
 
     @staticmethod
-    def _bs_call(spot: float, strike: float, rate: float, div: float, vol: float, tau: float) -> float:
+    def _bs_call(
+        spot: float, strike: float, rate: float, div: float, vol: float, tau: float
+    ) -> float:
         if tau <= 0.0:
             return max(spot - strike, 0.0)
         sq = vol * math.sqrt(tau)
@@ -3171,7 +3352,9 @@ class QuantumDupireLocalVolPricer:
 
         def _iv(k_val: float, t_val: float) -> float:
             m = math.log(k_val / spot)
-            return float(np.clip(atm_vol + skew * m + smile * m * m + term_slope * t_val, 0.02, 2.0))
+            return float(
+                np.clip(atm_vol + skew * m + smile * m * m + term_slope * t_val, 0.02, 2.0)
+            )
 
         def _c(k_val: float, t_val: float) -> float:
             return cls._bs_call(spot, k_val, rate, div, _iv(k_val, t_val), t_val)
@@ -3207,7 +3390,7 @@ class QuantumDupireLocalVolPricer:
         term_slope: float = 0.0,
         option_type: str = "call",
     ) -> QuantumLocalVolResult:
-        """Price a European call or put under the calibrated Dupire local-volatility model via IQAE."""
+        """Use IQAE to price a European option under calibrated Dupire local volatility."""
         if spot <= 0.0 or strike <= 0.0 or maturity <= 0.0 or atm_vol <= 0.0:
             raise ValidationError("spot, strike, maturity, and atm_vol must be strictly positive.")
         if option_type not in ("call", "put"):

@@ -22,7 +22,9 @@ class ContractionKernel:
         la, lb, shared = tuple(la), tuple(lb), tuple(shared)
         set_la, set_lb, set_shared = set(la), set(lb), set(shared)
         if len(set_la) != len(la) or len(set_lb) != len(lb) or len(set_shared) != len(shared):
-            raise ValidationError("Contraction indices must be unique within each operand and shared set.")
+            raise ValidationError(
+                "Contraction indices must be unique within each operand and shared set."
+            )
         if not set_shared.issubset(set_la & set_lb):
             raise ValidationError("Shared contraction indices must appear in both operands.")
         names = {label: i for i, label in enumerate(dict.fromkeys(la + lb))}

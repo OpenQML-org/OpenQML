@@ -13,8 +13,9 @@ frameworks raise `MissingDependencyError` when their factory/layer is invoked.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable, Sequence
 from functools import lru_cache
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -110,7 +111,7 @@ def _import_torch() -> Any:
         return torch
     except ImportError as exc:
         raise MissingDependencyError(
-            'PyTorch is required for TorchQuantumLayer / to_torch_module(). '
+            "PyTorch is required for TorchQuantumLayer / to_torch_module(). "
             'Install with: python -m pip install "openqml[torch]".'
         ) from exc
 
@@ -123,7 +124,7 @@ def _import_jax() -> tuple[Any, Any]:
         return jax, jnp
     except ImportError as exc:
         raise MissingDependencyError(
-            'JAX is required for jax_quantum_apply / as_jax_apply(). '
+            "JAX is required for jax_quantum_apply / as_jax_apply(). "
             'Install with: python -m pip install "openqml[jax]".'
         ) from exc
 
@@ -137,7 +138,7 @@ def _import_flax() -> tuple[Any, Any, Any]:
         return nn, jax, jnp
     except ImportError as exc:
         raise MissingDependencyError(
-            'Flax (and JAX) is required for FlaxQuantumLayer / as_flax_module(). '
+            "Flax (and JAX) is required for FlaxQuantumLayer / as_flax_module(). "
             'Install with: python -m pip install "openqml[flax]".'
         ) from exc
 
@@ -202,7 +203,11 @@ class UnifiedHybridLayer:
         self._jax_apply_fn: Callable[[Any, Any], Any] | None = None
 
         if seed is not None:
-            if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
+            if (
+                isinstance(seed, (bool, np.bool_))
+                or not isinstance(seed, (int, np.integer))
+                or int(seed) < 0
+            ):
                 raise ValidationError(f"seed must be a non-negative integer or None, got {seed!r}.")
             seed = int(seed)
         if init_weights is None:
@@ -329,9 +334,7 @@ class UnifiedHybridLayer:
         )
         return out[0] if unbatched else out
 
-    def _forward_batched_weights(
-        self, inputs: np.ndarray, weights_batch: np.ndarray
-    ) -> np.ndarray:
+    def _forward_batched_weights(self, inputs: np.ndarray, weights_batch: np.ndarray) -> np.ndarray:
         """Evaluate `(batch, out_features)` with per-sample weight rows `(batch, num_weights)`."""
         x_arr = np.ascontiguousarray(inputs, dtype=np.float64)
         w_arr = np.ascontiguousarray(weights_batch, dtype=np.float64)
@@ -341,7 +344,8 @@ class UnifiedHybridLayer:
             )
         if w_arr.shape != (x_arr.shape[0], self.num_weights):
             raise ValidationError(
-                f"Expected weights_batch shape {(x_arr.shape[0], self.num_weights)}; got {w_arr.shape}."
+                f"Expected weights_batch shape {(x_arr.shape[0], self.num_weights)}; "
+                f"got {w_arr.shape}."
             )
         if not np.isfinite(x_arr).all() or not np.isfinite(w_arr).all():
             raise ValidationError("inputs or weights_batch contains NaN or Inf values.")
@@ -366,7 +370,8 @@ class UnifiedHybridLayer:
             cot = cot[None, :]
         if cot.shape != (x_arr.shape[0], self.num_outputs):
             raise ValidationError(
-                f"Expected output gradient shape {(x_arr.shape[0], self.num_outputs)}; got {cot.shape}."
+                f"Expected output gradient shape {(x_arr.shape[0], self.num_outputs)}"
+                f"; got {cot.shape}."
             )
         if not need_input_grad and not need_weight_grad:
             return None, None
@@ -497,7 +502,11 @@ def _get_torch_layer_class() -> type:
                 )
             if not isinstance(weights, torch.Tensor) or not weights.is_floating_point():
                 raise ValidationError("Layer weights must be a floating-point torch.Tensor.")
-            if inputs.ndim < 1 or inputs.numel() == 0 or inputs.shape[-1] != hybrid_layer.num_inputs:
+            if (
+                inputs.ndim < 1
+                or inputs.numel() == 0
+                or inputs.shape[-1] != hybrid_layer.num_inputs
+            ):
                 raise ValidationError(
                     f"Expected non-empty input tensor of shape (..., {hybrid_layer.num_inputs}); "
                     f"got shape {tuple(inputs.shape)}."
@@ -516,12 +525,12 @@ def _get_torch_layer_class() -> type:
             x_c = inputs.to(dtype=compute_dtype)
             w_c = weights.to(dtype=compute_dtype)
             batch_shape = torch.broadcast_shapes(w_c.shape[:-1], x_c.shape[:-1])
-            bindings = {
-                name: x_c[..., i] for i, name in enumerate(hybrid_layer.input_parameters)
-            }
+            bindings = {name: x_c[..., i] for i, name in enumerate(hybrid_layer.input_parameters)}
             for j, name in enumerate(hybrid_layer.weight_parameters):
                 bindings[name] = w_c[..., j]
-            dev_type = x_c.device.type if x_c.device.type in {"cpu", "cuda", "mps", "xpu"} else "cpu"
+            dev_type = (
+                x_c.device.type if x_c.device.type in {"cpu", "cuda", "mps", "xpu"} else "cpu"
+            )
             with torch.amp.autocast(device_type=dev_type, enabled=False):
                 out = _torch_expectations(
                     hybrid_layer.circuit,
@@ -581,7 +590,9 @@ def _get_torch_layer_class() -> type:
 
 
 class TorchQuantumLayer:
-    """Lazy `torch.nn.Module` wrapper backed by native PyTorch tensor simulation (fullgraph `torch.compile` and AMP safe)."""
+    """Lazy `torch.nn.Module` wrapper backed by native PyTorch tensor simulation (fullgraph
+    `torch.compile` and AMP safe).
+    """
 
     def __new__(
         cls,
@@ -626,9 +637,14 @@ def jax_quantum_apply(hybrid_layer: UnifiedHybridLayer) -> Callable[[Any, Any], 
                     f"Expected weights of length {hybrid_layer.num_weights}; got {w_c.shape}."
                 )
         elif w_c.ndim == 2:
-            if x_c.ndim != 2 or w_c.shape[0] != x_c.shape[0] or w_c.shape[1] != hybrid_layer.num_weights:
+            if (
+                x_c.ndim != 2
+                or w_c.shape[0] != x_c.shape[0]
+                or w_c.shape[1] != hybrid_layer.num_weights
+            ):
                 raise ValidationError(
-                    f"Expected weights of shape ({x_c.shape[0]}, {hybrid_layer.num_weights}); got {w_c.shape}."
+                    f"Expected weights of shape ({x_c.shape[0]}, "
+                    f"{hybrid_layer.num_weights}); got {w_c.shape}."
                 )
         else:
             raise ValidationError(f"Expected 1D or 2D weights; got shape {w_c.shape}.")

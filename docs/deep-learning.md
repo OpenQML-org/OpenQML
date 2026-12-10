@@ -1,7 +1,7 @@
 # Deep Learning with OpenQML
 
 
-> **Scope Note**: Simulated small-qubit wrappers (`QuantumLinear`, `QuantumResidualBlock`, `HybridClassifier`, `HybridRegressor`) are retained as optional compatibility interfaces rather than drop-in replacements that outperform classical MLPs on CPU. For primary hybrid training with `torch.compile(fullgraph=True)`, AMP, and native JAX/XLA differentiation, use `UnifiedHybridLayer`, `TorchQuantumLayer`, `FlaxQuantumLayer`, `jax_quantum_apply`, and `CrossFrameworkQNode`.
+For framework-native training, use the interfaces in the hybrid training guide. The higher-level compatibility layers provide a smaller application API.
 
 OpenQML provides neural layers that work with PyTorch, JAX, and Flax using standard `in_features`, `out_features`, and `capacity` arguments (`QuantumLinear`, `QuantumResidualBlock`, `suggest_config`, and `embed_quantum_layer`).
 

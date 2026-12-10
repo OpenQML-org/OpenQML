@@ -1,10 +1,13 @@
-"""ASAP/ALAP circuit scheduling and exact unitary-preserving Dynamical Decoupling (CPMG, XY4, UDD)."""
+"""ASAP/ALAP circuit scheduling and exact unitary-preserving Dynamical Decoupling (CPMG, XY4,
+UDD).
+"""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, Mapping
+from typing import Literal
 
 from ..errors import ValidationError
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit, Operation
@@ -61,7 +64,9 @@ def _validate_durations(gate_durations_dt: Mapping[str, int] | None) -> dict[str
     if gate_durations_dt is None:
         return {}
     if not isinstance(gate_durations_dt, Mapping):
-        raise ValidationError("gate_durations_dt must be a mapping of gate names to nonnegative integers.")
+        raise ValidationError(
+            "gate_durations_dt must be a mapping of gate names to nonnegative integers."
+        )
     validated: dict[str, int] = {}
     for name, value in gate_durations_dt.items():
         if not isinstance(name, str) or not name:
@@ -148,11 +153,10 @@ def _dd_pulses(sequence: Literal["cpmg", "xy4", "udd"], q: int, udd_order: int) 
     if sequence == "udd":
         if udd_order < 2 or udd_order % 2 != 0:
             raise ValidationError("udd_order must be an even integer >= 2.")
-        return [
-            Operation("rx", (q,), (pi if (j % 2 == 0) else -pi,))
-            for j in range(udd_order)
-        ]
-    raise ValidationError(f"Unsupported DD sequence {sequence!r}. Expected 'cpmg', 'xy4', or 'udd'.")
+        return [Operation("rx", (q,), (pi if (j % 2 == 0) else -pi,)) for j in range(udd_order)]
+    raise ValidationError(
+        f"Unsupported DD sequence {sequence!r}. Expected 'cpmg', 'xy4', or 'udd'."
+    )
 
 
 def dynamical_decoupling(
@@ -165,7 +169,8 @@ def dynamical_decoupling(
     min_idle_dt: int | None = None,
     skip_initial_idle: bool = True,
 ) -> tuple[Circuit, ScheduleReport]:
-    """Insert exact unitary-preserving Dynamical Decoupling (CPMG / XY4 / UDD) on idle qubit windows.
+    """Insert exact unitary-preserving Dynamical Decoupling (CPMG / XY4 / UDD) on idle qubit
+    windows.
 
     Preserves strict unitary semantics (+I, zero global phase) and never crosses
     measurement, reset, or control-flow boundaries.
@@ -173,9 +178,14 @@ def dynamical_decoupling(
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
     if sequence not in {"cpmg", "xy4", "udd"}:
-        raise ValidationError(f"Unsupported DD sequence {sequence!r}. Expected 'cpmg', 'xy4', or 'udd'.")
+        raise ValidationError(
+            f"Unsupported DD sequence {sequence!r}. Expected 'cpmg', 'xy4', or 'udd'."
+        )
     if sequence == "udd" and (
-        isinstance(udd_order, bool) or not isinstance(udd_order, int) or udd_order < 2 or udd_order % 2 != 0
+        isinstance(udd_order, bool)
+        or not isinstance(udd_order, int)
+        or udd_order < 2
+        or udd_order % 2 != 0
     ):
         raise ValidationError("udd_order must be an even integer >= 2.")
     if min_idle_dt is not None and (

@@ -41,28 +41,37 @@ def test_quantum_fourier_spectrum_parseval_and_exact_reconstruction() -> None:
     # Parseval identity: (1 / 2pi) int |f(x)|^2 dx == sum |c_w|^2
     xs = np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False)
     vals = np.array(
-        [float(np.real(oq.expectation(circuit, obs, {**bindings, x_params[0]: float(x)}))) for x in xs]
+        [
+            float(np.real(oq.expectation(circuit, obs, {**bindings, x_params[0]: float(x)})))
+            for x in xs
+        ]
     )
-    assert abs(float(np.mean(vals ** 2)) - report.parseval_energy) < 1e-10
+    assert abs(float(np.mean(vals**2)) - report.parseval_energy) < 1e-10
 
 
 def test_data_reuploading_layer_torch_autograd_and_spectrum() -> None:
     torch.manual_seed(0)
     layer = DataReuploadingLayer(num_qubits=2, input_dim=2, num_layers=2, seed=0)
-    x = torch.tensor([[0.2, -0.5], [0.7, 0.3], [-0.4, 0.9]], dtype=torch.float32, requires_grad=True)
+    x = torch.tensor(
+        [[0.2, -0.5], [0.7, 0.3], [-0.4, 0.9]], dtype=torch.float32, requires_grad=True
+    )
     y = layer(x)
     assert y.shape == (3, 2)
-    loss = (y ** 2).mean()
+    loss = (y**2).mean()
     loss.backward()
     assert x.grad is not None and torch.all(torch.isfinite(x.grad))
-    assert layer.quantum.weights.grad is not None and torch.all(torch.isfinite(layer.quantum.weights.grad))
+    assert layer.quantum.weights.grad is not None and torch.all(
+        torch.isfinite(layer.quantum.weights.grad)
+    )
 
     spec = layer.analyze_spectrum(input_index=0, observable_index=0)
     assert spec.reconstruction_error < 1e-6
 
 
 def test_mps_quantum_layer_exact_dense_parity_and_torch_autograd() -> None:
-    circuit, in_p, w_p = build_mps_brickwall_circuit(num_qubits=4, depth=2, input_dim=2, entangler="rzz")
+    circuit, in_p, w_p = build_mps_brickwall_circuit(
+        num_qubits=4, depth=2, input_dim=2, entangler="rzz"
+    )
     obs = [oq.PauliString("ZIII"), oq.PauliString("IIZI")]
     layer = MPSQuantumLayer(
         circuit,
@@ -78,8 +87,8 @@ def test_mps_quantum_layer_exact_dense_parity_and_torch_autograd() -> None:
 
     # Exact parity against dense statevector
     for b in range(2):
-        bind = {n: float(v) for n, v in zip(w_p, layer.weights.detach().numpy())}
-        bind.update({n: float(v) for n, v in zip(in_p, x[b].detach().numpy())})
+        bind = {n: float(v) for n, v in zip(w_p, layer.weights.detach().numpy(), strict=False)}
+        bind.update({n: float(v) for n, v in zip(in_p, x[b].detach().numpy(), strict=False)})
         y_ref = np.asarray(dense_exp(circuit.bind(bind), obs), dtype=float)
         np.testing.assert_allclose(y[b].detach().numpy(), y_ref, atol=1e-12)
 
@@ -110,14 +119,18 @@ def test_mps_quantum_layer_exact_dense_parity_and_torch_autograd() -> None:
                 xp, xm = x0.clone(), x0.clone()
                 xp[b, j] += eps
                 xm[b, j] -= eps
-                gx_fd[b, j] = (float((layer(xp) * cot).sum()) - float((layer(xm) * cot).sum())) / (2.0 * eps)
+                gx_fd[b, j] = (float((layer(xp) * cot).sum()) - float((layer(xm) * cot).sum())) / (
+                    2.0 * eps
+                )
 
     np.testing.assert_allclose(gw_auto, gw_fd, atol=1e-5)
     np.testing.assert_allclose(gx_auto, gx_fd, atol=1e-5)
 
 
 def test_mps_quantum_layer_24_qubits_low_entanglement_scale() -> None:
-    circuit, in_p, w_p = build_mps_brickwall_circuit(num_qubits=24, depth=2, input_dim=4, entangler="rzz")
+    circuit, in_p, w_p = build_mps_brickwall_circuit(
+        num_qubits=24, depth=2, input_dim=4, entangler="rzz"
+    )
     obs = [
         oq.PauliString("Z" + "I" * 23),
         oq.PauliString("I" * 11 + "ZZ" + "I" * 11),
@@ -142,8 +155,11 @@ def test_mps_quantum_layer_24_qubits_low_entanglement_scale() -> None:
 
 
 def test_init_strategies_reports_true_identity_pairing_ratio() -> None:
-    # Unpaired single-layer circuit: 3 distinct (gate, qubit) keys -> pairing ratio must be 0.0, not hardcoded 1.0
-    c_unpaired = oq.Circuit(3).ry(oq.Parameter("a"), 0).rx(oq.Parameter("b"), 1).rz(oq.Parameter("c"), 2)
+    # Unpaired single-layer circuit: 3 distinct (gate, qubit) keys -> pairing ratio must be 0.0, not
+    # hardcoded 1.0
+    c_unpaired = (
+        oq.Circuit(3).ry(oq.Parameter("a"), 0).rx(oq.Parameter("b"), 1).rz(oq.Parameter("c"), 2)
+    )
     diag_unpaired = diagnose_barren_plateau(
         c_unpaired, oq.PauliString("ZII"), n_samples=4, init_strategy="identity_block", seed=0
     )
@@ -194,16 +210,26 @@ def test_meyer_wallach_analytic_identities_and_expressibility_kl() -> None:
     assert abs(float(np.sum(probs)) - 1.0) < 1e-12 and np.all(probs >= 0.0)
 
     # Entangling ansatz must have higher Meyer-Wallach Q and lower KL than product ansatz
-    c_prod = oq.Circuit(3).ry(oq.Parameter("a"), 0).ry(oq.Parameter("b"), 1).ry(oq.Parameter("c"), 2)
+    c_prod = (
+        oq.Circuit(3).ry(oq.Parameter("a"), 0).ry(oq.Parameter("b"), 1).ry(oq.Parameter("c"), 2)
+    )
     c_ent = (
         oq.Circuit(3)
-        .ry(oq.Parameter("a0"), 0).rz(oq.Parameter("b0"), 0)
-        .ry(oq.Parameter("a1"), 1).rz(oq.Parameter("b1"), 1)
-        .ry(oq.Parameter("a2"), 2).rz(oq.Parameter("b2"), 2)
-        .cx(0, 1).cx(1, 2).cx(2, 0)
-        .ry(oq.Parameter("c0"), 0).rz(oq.Parameter("d0"), 0)
-        .ry(oq.Parameter("c1"), 1).rz(oq.Parameter("d1"), 1)
-        .ry(oq.Parameter("c2"), 2).rz(oq.Parameter("d2"), 2)
+        .ry(oq.Parameter("a0"), 0)
+        .rz(oq.Parameter("b0"), 0)
+        .ry(oq.Parameter("a1"), 1)
+        .rz(oq.Parameter("b1"), 1)
+        .ry(oq.Parameter("a2"), 2)
+        .rz(oq.Parameter("b2"), 2)
+        .cx(0, 1)
+        .cx(1, 2)
+        .cx(2, 0)
+        .ry(oq.Parameter("c0"), 0)
+        .rz(oq.Parameter("d0"), 0)
+        .ry(oq.Parameter("c1"), 1)
+        .rz(oq.Parameter("d1"), 1)
+        .ry(oq.Parameter("c2"), 2)
+        .rz(oq.Parameter("d2"), 2)
     )
     rep_prod = expressibility_kl(c_prod, num_pairs=120, num_bins=30, seed=0)
     rep_ent = expressibility_kl(c_ent, num_pairs=120, num_bins=30, seed=0)
@@ -215,13 +241,18 @@ def test_meyer_wallach_analytic_identities_and_expressibility_kl() -> None:
 def test_jax_mps_layer_and_jax_reuploading_layer_gradients() -> None:
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
+
     from openqml.qml.fourier import jax_reuploading_layer
     from openqml.qml.mps_layer import jax_mps_layer
 
     # 1. jax_mps_layer custom_vjp parity vs central finite differences
-    circuit, in_p, w_p = build_mps_brickwall_circuit(num_qubits=4, depth=1, input_dim=2, entangler="rzz")
+    circuit, in_p, w_p = build_mps_brickwall_circuit(
+        num_qubits=4, depth=1, input_dim=2, entangler="rzz"
+    )
     obs = [oq.PauliString("ZIII"), oq.PauliString("IIZI")]
-    apply_mps = jax_mps_layer(circuit, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16)
+    apply_mps = jax_mps_layer(
+        circuit, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16
+    )
 
     x_np = np.array([[0.3, -0.4], [0.7, 0.2]], dtype=np.float32)
     w_np = np.linspace(-0.4, 0.4, len(w_p), dtype=np.float32)
@@ -240,13 +271,18 @@ def test_jax_mps_layer_and_jax_reuploading_layer_gradients() -> None:
         wp, wm = w_np.copy(), w_np.copy()
         wp[i] += eps
         wm[i] -= eps
-        gw_fd[i] = (float(loss_fn(jnp.asarray(x_np), jnp.asarray(wp))) - float(loss_fn(jnp.asarray(x_np), jnp.asarray(wm)))) / (2 * eps)
+        gw_fd[i] = (
+            float(loss_fn(jnp.asarray(x_np), jnp.asarray(wp)))
+            - float(loss_fn(jnp.asarray(x_np), jnp.asarray(wm)))
+        ) / (2 * eps)
     np.testing.assert_allclose(gw_j, gw_fd, atol=2e-3)
     assert np.all(np.isfinite(gx_j))
 
     # 2. jax_reuploading_layer native value_and_grad
     w_init, apply_ru, meta = jax_reuploading_layer(num_qubits=2, input_dim=2, num_layers=2, seed=0)
-    val, grad_w = jax.value_and_grad(lambda w: jnp.mean(apply_ru(jnp.asarray(x_np), w) ** 2))(w_init)
+    val, grad_w = jax.value_and_grad(lambda w: jnp.mean(apply_ru(jnp.asarray(x_np), w) ** 2))(
+        w_init
+    )
     assert np.isfinite(float(val))
     assert np.all(np.isfinite(np.asarray(grad_w)))
     assert len(meta["input_params"]) == 2
@@ -255,7 +291,8 @@ def test_jax_mps_layer_and_jax_reuploading_layer_gradients() -> None:
 def test_born_fisher_exact_analytic_and_effective_dimension_redundancy() -> None:
     from openqml.qml.effective_dimension import born_fisher_matrix, effective_dimension
 
-    # Analytic 1-qubit Born FIM: RY(x + w) -> p0 = cos^2((x+w)/2), p1 = sin^2((x+w)/2) -> F(w) == 1.0 identically!
+    # Analytic 1-qubit Born FIM: RY(x + w) -> p0 = cos^2((x+w)/2), p1 = sin^2((x+w)/2) -> F(w) ==
+    # 1.0 identically!
     c1 = oq.Circuit(1).ry(oq.Parameter("x") + oq.Parameter("w"), 0)
     fim = born_fisher_matrix(
         c1,
@@ -267,7 +304,8 @@ def test_born_fisher_exact_analytic_and_effective_dimension_redundancy() -> None
     assert fim.shape == (1, 1)
     assert abs(float(fim[0, 0]) - 1.0) < 1e-7
 
-    # Redundant parameter detection: RZ(w_dead) at end of circuit does not change computational-basis Born probs!
+    # Redundant parameter detection: RZ(w_dead) at end of circuit does not change
+    # computational-basis Born probs!
     c_red = (
         oq.Circuit(2)
         .ry(oq.Parameter("x0"), 0)
@@ -288,17 +326,23 @@ def test_born_fisher_exact_analytic_and_effective_dimension_redundancy() -> None
     )
     assert rep.redundant_param_count == 1
     assert rep.mean_fisher_rank == pytest.approx(1.0, abs=1e-6)
-    # For rank-1 FIM with Tr(F_hat)=d=2, exact formula gives 1 + log(2 + 1/kappa)/log(kappa) -> 1 as n -> inf
+    # For rank-1 FIM with Tr(F_hat)=d=2, exact formula gives 1 + log(2 + 1/kappa)/log(kappa) -> 1 as
+    # n -> inf
     assert 1.0 <= rep.effective_dimensions[-1] <= 1.2
-    assert rep.effective_dimensions[-1] < rep.effective_dimensions[0]  # finite-n O(1/log n) convergence to rank=1
+    assert (
+        rep.effective_dimensions[-1] < rep.effective_dimensions[0]
+    )  # finite-n O(1/log n) convergence to rank=1
 
 
 def test_flax_linen_mps_and_data_reuploading_layers() -> None:
     jax = pytest.importorskip("jax")
     pytest.importorskip("flax")
     import jax.numpy as jnp
+
     from openqml.qml.interfaces.flax import (
         DataReuploadingLayer as FlaxDataReuploadingLayer,
+    )
+    from openqml.qml.interfaces.flax import (
         MPSQuantumLayer as FlaxMPSQuantumLayer,
     )
 
@@ -312,7 +356,9 @@ def test_flax_linen_mps_and_data_reuploading_layers() -> None:
     assert np.all(np.isfinite(np.asarray(grads_ru["params"]["weights"])))
 
     # 2. Flax MPSQuantumLayer init + apply + grad
-    circuit, in_p, w_p = build_mps_brickwall_circuit(num_qubits=4, depth=1, input_dim=2, entangler="rzz")
+    circuit, in_p, w_p = build_mps_brickwall_circuit(
+        num_qubits=4, depth=1, input_dim=2, entangler="rzz"
+    )
     obs = (oq.PauliString("ZIII"), oq.PauliString("IIZI"))
     flax_mps = FlaxMPSQuantumLayer(
         circuit=circuit,
@@ -323,7 +369,9 @@ def test_flax_linen_mps_and_data_reuploading_layers() -> None:
         seed=0,
     )
     vars_mps = flax_mps.init(jax.random.PRNGKey(1), x_j)
-    val_mps, grads_mps = jax.value_and_grad(lambda v: jnp.mean(flax_mps.apply(v, x_j) ** 2))(vars_mps)
+    val_mps, grads_mps = jax.value_and_grad(lambda v: jnp.mean(flax_mps.apply(v, x_j) ** 2))(
+        vars_mps
+    )
     assert np.isfinite(float(val_mps))
     assert np.all(np.isfinite(np.asarray(grads_mps["params"]["weights"])))
 
@@ -342,8 +390,12 @@ def test_projected_quantum_kernel_mps_backend_parity_and_24q_scale() -> None:
     pqk_dense = ProjectedQuantumKernel(c4, x4, w4, gamma=0.8, backend="dense")
     pqk_mps = ProjectedQuantumKernel(c4, x4, w4, gamma=0.8, backend="mps", max_bond_dimension=16)
 
-    np.testing.assert_allclose(pqk_mps.features(X, weights=w_init), pqk_dense.features(X, weights=w_init), atol=1e-12)
-    np.testing.assert_allclose(pqk_mps.gram(X, weights=w_init), pqk_dense.gram(X, weights=w_init), atol=1e-12)
+    np.testing.assert_allclose(
+        pqk_mps.features(X, weights=w_init), pqk_dense.features(X, weights=w_init), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        pqk_mps.gram(X, weights=w_init), pqk_dense.gram(X, weights=w_init), atol=1e-12
+    )
 
     opt_d = pqk_dense.optimize_alignment(X, y, init_weights=w_init, steps=2, lr=0.05)
     opt_m = pqk_mps.optimize_alignment(X, y, init_weights=w_init, steps=2, lr=0.05)
@@ -351,7 +403,9 @@ def test_projected_quantum_kernel_mps_backend_parity_and_24q_scale() -> None:
     np.testing.assert_allclose(opt_m.bandwidth, opt_d.bandwidth, atol=1e-10)
 
     # 24-qubit low-entanglement MPS PQK (dense 2^24 statevector would require 256 MB per sample)
-    c24, x24, w24 = build_mps_brickwall_circuit(num_qubits=24, depth=1, input_dim=2, entangler="rzz")
+    c24, x24, w24 = build_mps_brickwall_circuit(
+        num_qubits=24, depth=1, input_dim=2, entangler="rzz"
+    )
     pqk_24 = ProjectedQuantumKernel(c24, x24, w24, gamma=0.5, backend="mps", max_bond_dimension=8)
     K_24 = pqk_24.gram(X[:3])
     assert K_24.shape == (3, 3)
@@ -396,9 +450,13 @@ def test_quantum_tail_risk_grover_rudolph_and_iqae_var_cvar() -> None:
     cdf = np.cumsum(probs)
     exact_var_idx = int(np.searchsorted(cdf, alpha, side="left"))
     exact_var = float(losses[exact_var_idx])
-    exact_cvar = float(exact_var + np.dot(probs, np.maximum(losses - exact_var, 0.0)) / (1.0 - alpha))
+    exact_cvar = float(
+        exact_var + np.dot(probs, np.maximum(losses - exact_var, 0.0)) / (1.0 - alpha)
+    )
 
-    est = QuantumTailRiskEstimator(epsilon=0.008, confidence_alpha=0.05, shots_per_round=64, seed=42)
+    est = QuantumTailRiskEstimator(
+        epsilon=0.008, confidence_alpha=0.05, shots_per_round=64, seed=42
+    )
     res = est.estimate(losses, probs, alpha=alpha)
     assert abs(res.var - exact_var) <= (losses[1] - losses[0]) + 1e-9
     assert abs(res.cvar - exact_cvar) < 0.25
@@ -407,8 +465,22 @@ def test_quantum_tail_risk_grover_rudolph_and_iqae_var_cvar() -> None:
     assert res.quantum_speedup_ratio > 1.0
 
 
+def test_quantum_tail_risk_resolves_discrete_threshold_and_bounds_cvar():
+    from openqml.finance import QuantumTailRiskEstimator
+
+    estimator = QuantumTailRiskEstimator(epsilon=0.03, seed=11)
+    result = estimator.estimate([0.0, 1.0, 1000.0], [0.95, 0.05, 0.0], alpha=0.95)
+    assert result.var == 0.0
+    assert 0.0 <= result.cvar_interval[0] <= result.cvar <= result.cvar_interval[1] <= 1.0
+    assert result.cvar_interval[1] == 1.0
+    with pytest.raises(oq.ValidationError, match="1D"):
+        estimator.estimate([[0.0, 1.0]], [0.95, 0.05])
+
+
 def test_mps_adjoint_vjp_exact_parity_and_20q_o1_backward() -> None:
-    """Native O(1) reverse-mode mps_adjoint_vjp matches dense adjoint_vjp (< 1e-12) and scales to 20Q."""
+    """Native O(1) reverse-mode mps_adjoint_vjp matches dense adjoint_vjp (< 1e-12) and scales to
+    20Q.
+    """
     from openqml.autodiff.adjoint import adjoint_vjp
     from openqml.ir.core import Circuit
     from openqml.ir.observables import Hamiltonian, PauliString
@@ -420,9 +492,15 @@ def test_mps_adjoint_vjp_exact_parity_and_20q_o1_backward() -> None:
     x0, x1, w0, w1, w2 = (Parameter(n) for n in ("x0", "x1", "w0", "w1", "w2"))
     c = (
         Circuit(4)
-        .ry(x0, 0).ry(x1, 1).ry(2.0 * x0 + 0.3, 2).rz(x1.sin(), 3)
-        .rzz(w0, 0, 1).rzz(w1, 2, 3)
-        .ry(w2, 1).cx(1, 2).rz(w2, 2)
+        .ry(x0, 0)
+        .ry(x1, 1)
+        .ry(2.0 * x0 + 0.3, 2)
+        .rz(x1.sin(), 3)
+        .rzz(w0, 0, 1)
+        .rzz(w1, 2, 3)
+        .ry(w2, 1)
+        .cx(1, 2)
+        .rz(w2, 2)
         .rzz(w0, 1, 2)
     )
     obs = [
@@ -437,24 +515,33 @@ def test_mps_adjoint_vjp_exact_parity_and_20q_o1_backward() -> None:
     g_dense = np.asarray(
         adjoint_vjp(c, obs, binding, cot[None, :], parameters=pnames), dtype=np.float64
     ).reshape(-1)
-    vals_mps, g_mps, peak_b, _ = mps_adjoint_vjp(c, obs, binding, cot, pnames, max_bond_dimension=16)
+    vals_mps, g_mps, peak_b, _ = mps_adjoint_vjp(
+        c, obs, binding, cot, pnames, max_bond_dimension=16
+    )
     assert vals_mps.shape == (3,)
     assert peak_b >= 1
     np.testing.assert_allclose(g_mps, g_dense, atol=1e-12)
 
     # 20-qubit low-entanglement brick-wall circuit (103 params in O(1) backward pass)
-    c20, x20, w20 = build_mps_brickwall_circuit(num_qubits=20, depth=2, input_dim=4, entangler="rzz")
+    c20, x20, w20 = build_mps_brickwall_circuit(
+        num_qubits=20, depth=2, input_dim=4, entangler="rzz"
+    )
     rng = np.random.default_rng(7)
     bind20 = {k: float(rng.uniform(-0.5, 0.5)) for k in x20 + w20}
     obs20 = [PauliString("I" * q + "Z" + "I" * (19 - q)) for q in range(4)]
-    _, g20, _, _ = mps_adjoint_vjp(c20, obs20, bind20, np.array([0.3, -0.5, 0.2, 0.7]), x20 + w20, max_bond_dimension=16)
+    _, g20, _, _ = mps_adjoint_vjp(
+        c20, obs20, bind20, np.array([0.3, -0.5, 0.2, 0.7]), x20 + w20, max_bond_dimension=16
+    )
     assert np.all(np.isfinite(g20)) and float(np.linalg.norm(g20)) > 0.0
 
     # MPSVariationalTrainer with grad_method='adjoint'
     c4, _, _ = build_mps_brickwall_circuit(num_qubits=4, depth=1, input_dim=2, entangler="rzz")
     c4_fixed = c4.substitute({"x_0": 0.3, "x_1": -0.4})
     res_tr = MPSVariationalTrainer(
-        c4_fixed, [PauliString("ZIII"), PauliString("IIIZ")], grad_method="adjoint", learning_rate=0.15
+        c4_fixed,
+        [PauliString("ZIII"), PauliString("IIIZ")],
+        grad_method="adjoint",
+        learning_rate=0.15,
     ).fit(steps=6)
     assert res_tr.final_energy < res_tr.loss_history[0]
 
@@ -475,12 +562,14 @@ def test_quantum_credit_risk_vasicek_and_euler_allocation() -> None:
     assert abs(float(np.sum(probs_full)) - 1.0) < 1e-13
 
     probs_d = np.sum(probs_full.reshape(8, 8), axis=0)
-    losses = np.array([sum(obligors[k].lgd for k in range(3) if (d >> (2 - k)) & 1) for d in range(8)])
+    losses = np.array(
+        [sum(obligors[k].lgd for k in range(3) if (d >> (2 - k)) & 1) for d in range(8)]
+    )
     exact_el = float(np.dot(probs_d, losses))
 
-    res = QuantumCreditRiskEstimator(factor_qubits=3, epsilon=0.012, shots_per_round=64, seed=42).estimate(
-        obligors, alpha=0.80
-    )
+    res = QuantumCreditRiskEstimator(
+        factor_qubits=3, epsilon=0.012, shots_per_round=64, seed=42
+    ).estimate(obligors, alpha=0.80)
     assert abs(res.expected_loss - exact_el) < 0.15
     assert res.cvar >= res.var - 1e-9
     assert abs(sum(res.euler_risk_contributions.values()) - res.cvar) < 1e-9
@@ -501,9 +590,13 @@ def test_mps_fubini_study_metric_and_qng_training() -> None:
     x0, w0, w1, w2 = (Parameter(n) for n in ("x0", "w0", "w1", "w2"))
     c4 = (
         Circuit(4)
-        .ry(x0, 0).ry(2.0 * x0 + 0.2, 2)
-        .rzz(w0, 0, 1).rzz(w1, 2, 3)
-        .ry(w2, 1).cx(1, 2).rz(w2.sin(), 2)
+        .ry(x0, 0)
+        .ry(2.0 * x0 + 0.2, 2)
+        .rzz(w0, 0, 1)
+        .rzz(w1, 2, 3)
+        .ry(w2, 1)
+        .cx(1, 2)
+        .rz(w2.sin(), 2)
         .rzz(w0, 1, 2)
     )
     bind = {"x0": 0.45, "w0": -0.32, "w1": 0.71, "w2": 0.53}
@@ -513,7 +606,9 @@ def test_mps_fubini_study_metric_and_qng_training() -> None:
     np.testing.assert_allclose(g_mps, g_dense, atol=1e-12)
 
     # 16-qubit MPS Fubini-Study metric symmetry & PSD
-    c16, x16, w16 = build_mps_brickwall_circuit(num_qubits=16, depth=1, input_dim=2, entangler="rzz")
+    c16, x16, w16 = build_mps_brickwall_circuit(
+        num_qubits=16, depth=1, input_dim=2, entangler="rzz"
+    )
     g16 = mps_fubini_study_metric(c16, {k: 0.25 for k in x16 + w16}, w16[:8], max_bond_dimension=8)
     np.testing.assert_allclose(g16, g16.T, atol=1e-14)
     assert float(np.min(np.linalg.eigvalsh(g16))) >= -1e-12
@@ -531,7 +626,11 @@ def test_mps_fubini_study_metric_and_qng_training() -> None:
 
     # MPSQuantumLayer.fubini_study_metric() integration
     layer = MPSQuantumLayer(
-        c4b, [PauliString("ZIII")], input_parameters=x4b, weight_parameters=w4b, max_bond_dimension=8
+        c4b,
+        [PauliString("ZIII")],
+        input_parameters=x4b,
+        weight_parameters=w4b,
+        max_bond_dimension=8,
     )
     g_layer = layer.fubini_study_metric(np.array([0.2, -0.3]))
     assert g_layer.shape == (len(w4b), len(w4b))
@@ -542,11 +641,14 @@ def test_mps_fubini_study_metric_and_qng_training() -> None:
 def test_quantum_greeks_and_correlated_basket_pricer() -> None:
     """Native {RY, CX} IQAE Price/Delta/Gamma/Vega vs BS + correlated 2-asset Rainbow dominance."""
     import math
+
     from openqml.finance import QuantumBasketPricer, QuantumGreeksEstimator, QuantumOptionSpec
     from openqml.finance.rough_vol_iqae import _norm_cdf, black_scholes_price
     from openqml.sim.dense import statevector
 
-    spec = QuantumOptionSpec(spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="european_call")
+    spec = QuantumOptionSpec(
+        spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="european_call"
+    )
     bs_p = black_scholes_price(100.0, 100.0, 1.0, 0.05, 0.20, "european_call")
     d1 = (math.log(100.0 / 100.0) + (0.05 + 0.5 * 0.04) * 1.0) / 0.20
     pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
@@ -554,7 +656,9 @@ def test_quantum_greeks_and_correlated_basket_pricer() -> None:
     bs_gamma = pdf_d1 / (100.0 * 0.20 * 1.0)
     bs_vega = 100.0 * pdf_d1 * 1.0
 
-    q_res = QuantumGreeksEstimator(num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42).estimate(spec)
+    q_res = QuantumGreeksEstimator(
+        num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42
+    ).estimate(spec)
     assert abs(q_res.price - bs_p) < 1.2
     assert abs(q_res.delta - bs_delta) < 0.05
     assert abs(q_res.gamma - bs_gamma) < 0.008
@@ -571,9 +675,33 @@ def test_quantum_greeks_and_correlated_basket_pricer() -> None:
     )
     assert abs(emp_corr - 0.6) < 0.08
 
-    p_best = bp.price(spots=(100.0, 100.0), sigmas=(0.2, 0.25), correlation=0.5, strike=100.0, maturity=1.0, rate=0.05, payoff_type="best_of_call")
-    p_bask = bp.price(spots=(100.0, 100.0), sigmas=(0.2, 0.25), correlation=0.5, strike=100.0, maturity=1.0, rate=0.05, payoff_type="basket_call")
-    p_worst = bp.price(spots=(100.0, 100.0), sigmas=(0.2, 0.25), correlation=0.5, strike=100.0, maturity=1.0, rate=0.05, payoff_type="worst_of_call")
+    p_best = bp.price(
+        spots=(100.0, 100.0),
+        sigmas=(0.2, 0.25),
+        correlation=0.5,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        payoff_type="best_of_call",
+    )
+    p_bask = bp.price(
+        spots=(100.0, 100.0),
+        sigmas=(0.2, 0.25),
+        correlation=0.5,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        payoff_type="basket_call",
+    )
+    p_worst = bp.price(
+        spots=(100.0, 100.0),
+        sigmas=(0.2, 0.25),
+        correlation=0.5,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        payoff_type="worst_of_call",
+    )
     assert p_best.price >= p_bask.price >= p_worst.price
 
 
@@ -608,7 +736,7 @@ cx q[1], q[2];
     np.testing.assert_allclose(fs_m, fs_d, atol=1e-12)
 
     # PyTorch autograd parity on MPS backend
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     mod = b_mps.to_torch_module(init_params=p)
     out = mod()
     out.backward()
@@ -633,7 +761,9 @@ cx q[1], q[2];
 
 
 def test_quantum_barrier_pricer_bounds_and_monotonicity() -> None:
-    """QuantumBarrierPricer native {RY, CX} 2-step discrete monitoring respects no-arbitrage bounds."""
+    """QuantumBarrierPricer native {RY, CX} 2-step discrete monitoring respects no-arbitrage
+    bounds.
+    """
     from openqml.finance import QuantumBarrierPricer
     from openqml.finance.rough_vol_iqae import black_scholes_price
 
@@ -642,10 +772,22 @@ def test_quantum_barrier_pricer_bounds_and_monotonicity() -> None:
 
     # Up-and-Out call: higher barrier => higher price, and always <= vanilla European call
     uo_tight = pricer.price(
-        spot=100.0, strike=100.0, barrier=115.0, maturity=1.0, rate=0.05, sigma=0.20, barrier_type="up_and_out_call"
+        spot=100.0,
+        strike=100.0,
+        barrier=115.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        barrier_type="up_and_out_call",
     )
     uo_wide = pricer.price(
-        spot=100.0, strike=100.0, barrier=145.0, maturity=1.0, rate=0.05, sigma=0.20, barrier_type="up_and_out_call"
+        spot=100.0,
+        strike=100.0,
+        barrier=145.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        barrier_type="up_and_out_call",
     )
     assert 0.0 <= uo_tight.price <= uo_wide.price + 0.5
     assert uo_wide.price <= bs_vanilla + 1.5
@@ -654,18 +796,33 @@ def test_quantum_barrier_pricer_bounds_and_monotonicity() -> None:
 
     # Down-and-Out call: lower barrier => higher survival & higher price
     do_low = pricer.price(
-        spot=100.0, strike=100.0, barrier=70.0, maturity=1.0, rate=0.05, sigma=0.20, barrier_type="down_and_out_call"
+        spot=100.0,
+        strike=100.0,
+        barrier=70.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        barrier_type="down_and_out_call",
     )
     do_high = pricer.price(
-        spot=100.0, strike=100.0, barrier=95.0, maturity=1.0, rate=0.05, sigma=0.20, barrier_type="down_and_out_call"
+        spot=100.0,
+        strike=100.0,
+        barrier=95.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        barrier_type="down_and_out_call",
     )
     assert do_low.price >= do_high.price - 0.5
     assert do_low.survival_probability >= do_high.survival_probability - 0.05
 
 
 def test_triton_gpu_grover_kernel_exact_parity() -> None:
-    """Triton GPU launch_grover_power matches dense Grover iterate (< 1e-13) on CPU and TRITON_INTERPRET."""
+    """Triton GPU launch_grover_power matches dense Grover iterate (< 1e-13) on CPU and
+    TRITON_INTERPRET.
+    """
     import os
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_grover_power
@@ -688,8 +845,11 @@ def test_triton_gpu_grover_kernel_exact_parity() -> None:
     ).numpy()
     np.testing.assert_allclose(out_cpu, phi_ref, atol=1e-13)
 
-    # 2. Subprocess with TRITON_INTERPRET=1 set prior to importing triton (executes @triton.jit GPU kernels)
-    import subprocess, sys
+    # 2. Subprocess with TRITON_INTERPRET=1 set prior to importing triton (executes @triton.jit GPU
+    # kernels)
+    import subprocess
+    import sys
+
     env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": "src"}
     code = """
 import numpy as np, torch
@@ -733,7 +893,9 @@ def test_fidelity_quantum_kernel_dense_and_mps_parity() -> None:
 
 
 def test_universal_hybrid_bridge_multi_observable_o1_vjp_and_mps_audit() -> None:
-    """UniversalHybridBridge supports multi-observable vector readouts with O(1) VJP on MPS/Torch/JAX."""
+    """UniversalHybridBridge supports multi-observable vector readouts with O(1) VJP on
+    MPS/Torch/JAX.
+    """
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -779,7 +941,12 @@ cx q[1], q[2];
 
     # Cross-framework audit_conversion on MPS backend
     report = UniversalHybridBridge.audit_conversion(
-        qasm3, bd.circuit, oq.PauliString("ZII"), num_samples=4, backend="mps", max_bond_dimension=16
+        qasm3,
+        bd.circuit,
+        oq.PauliString("ZII"),
+        num_samples=4,
+        backend="mps",
+        max_bond_dimension=16,
     )
     assert report.passed and report.max_forward_abs_error < 1e-12
 
@@ -793,23 +960,46 @@ def test_quantum_barrier_in_out_parity() -> None:
     bs_vanilla = black_scholes_price(100.0, 100.0, 1.0, 0.05, 0.20, "european_call")
 
     uo = pricer.price(
-        spot=100.0, strike=100.0, barrier=120.0, maturity=1.0, rate=0.05, sigma=0.20, barrier_type="up_and_out_call"
+        spot=100.0,
+        strike=100.0,
+        barrier=120.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        barrier_type="up_and_out_call",
     )
     ui = pricer.price(
-        spot=100.0, strike=100.0, barrier=120.0, maturity=1.0, rate=0.05, sigma=0.20, barrier_type="up_and_in_call"
+        spot=100.0,
+        strike=100.0,
+        barrier=120.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        barrier_type="up_and_in_call",
     )
     assert abs((uo.price + ui.price) - bs_vanilla) < 2.0
     assert abs((uo.survival_probability + ui.survival_probability) - 1.0) < 1e-12
 
     put_do = pricer.price(
-        spot=100.0, strike=100.0, barrier=80.0, maturity=1.0, rate=0.05, sigma=0.20, barrier_type="down_and_out_put"
+        spot=100.0,
+        strike=100.0,
+        barrier=80.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        barrier_type="down_and_out_put",
     )
     assert put_do.price >= 0.0 and 0.0 <= put_do.survival_probability <= 1.0
 
 
 def test_triton_gpu_state_overlap_gram_exact_parity() -> None:
-    """Triton GPU launch_state_overlap_gram matches <psi_i|psi_j> (< 1e-13) on CPU and TRITON_INTERPRET."""
-    import os, subprocess, sys
+    """Triton GPU launch_state_overlap_gram matches <psi_i|psi_j> (< 1e-13) on CPU and
+    TRITON_INTERPRET.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_state_overlap_gram
@@ -839,7 +1029,9 @@ assert float(np.max(np.abs(out - out.conj().T))) == 0.0
 
 
 def test_fidelity_quantum_kernel_analytic_qkta_optimization() -> None:
-    """FidelityQuantumKernel.optimize_alignment improves QKTA via exact analytic tangent gradients."""
+    """FidelityQuantumKernel.optimize_alignment improves QKTA via exact analytic tangent
+    gradients.
+    """
     from openqml.qml.kernels import FidelityQuantumKernel
     from openqml.qml.mps_layer import build_mps_brickwall_circuit
 
@@ -854,7 +1046,9 @@ def test_fidelity_quantum_kernel_analytic_qkta_optimization() -> None:
 
 
 def test_universal_hybrid_bridge_natural_gradient_dense_and_mps() -> None:
-    """UniversalHybridBridge.natural_gradient matches (< 1e-12) between dense and MPS on OpenQASM 3.0."""
+    """UniversalHybridBridge.natural_gradient matches (< 1e-12) between dense and MPS on OpenQASM
+    3.0.
+    """
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -881,15 +1075,21 @@ cx q[1], q[2];
 
 
 def test_quantum_asian_pricer_am_gm_bound_and_copula_tie_invariance() -> None:
-    """QuantumAsianPricer respects AM-GM Kemna-Vorst lower bound & copula _empirical_pit is tie-invariant."""
+    """QuantumAsianPricer respects AM-GM Kemna-Vorst lower bound & copula _empirical_pit is
+    tie-invariant.
+    """
     from openqml.finance import QuantumAsianPricer
     from openqml.finance.copula import _empirical_pit
     from openqml.finance.rough_vol_iqae import black_scholes_price
 
     pricer = QuantumAsianPricer(qubits_per_step=3, epsilon=0.012, shots_per_round=64, seed=42)
     bs_vanilla = black_scholes_price(100.0, 100.0, 1.0, 0.05, 0.20, "european_call")
-    ac = pricer.price(spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="asian_call")
-    ap = pricer.price(spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="asian_put")
+    ac = pricer.price(
+        spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="asian_call"
+    )
+    ap = pricer.price(
+        spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="asian_put"
+    )
 
     # AM-GM inequality: Arithmetic Asian Call >= Geometric Asian Call (within IQAE tolerance)
     assert ac.price >= ac.geometric_lower_bound - 0.8
@@ -908,8 +1108,13 @@ def test_quantum_asian_pricer_am_gm_bound_and_copula_tie_invariance() -> None:
 
 
 def test_triton_gpu_pauli_rotation_exact_parity() -> None:
-    """Triton GPU launch_pauli_rotation matches exact exp(-i*(angle/2)*P) (< 1e-13) on batched states."""
-    import os, subprocess, sys
+    """Triton GPU launch_pauli_rotation matches exact exp(-i*(angle/2)*P) (< 1e-13) on batched
+    states.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_pauli_rotation
@@ -953,19 +1158,21 @@ assert float(np.max(np.abs(out - ref))) < 1e-13
 
 
 def test_adapt_qnn_natural_gradient_and_circuit_export_parity() -> None:
-    """QNG-ADAPT converges cleanly and export_circuit() matches exact dense statevector (< 1e-12)."""
+    "QNG-ADAPT converges cleanly and export_circuit() matches exact dense statevector (< 1e-12)."
     from openqml.qml.adapt import AdaptQNNBuilder, AdaptQNNConfig, OperatorPool
     from openqml.sim.dense import statevector
 
     # 2-qubit transverse-field Ising Hamiltonian H = -Z0 Z1 - 0.7 (X0 + X1)
     Z = np.array([[1, 0], [0, -1]], dtype=np.complex128)
     X = np.array([[0, 1], [1, 0]], dtype=np.complex128)
-    I = np.eye(2, dtype=np.complex128)
-    H = -np.kron(Z, Z) - 0.7 * (np.kron(X, I) + np.kron(I, X))
+    identity = np.eye(2, dtype=np.complex128)
+    H = -np.kron(Z, Z) - 0.7 * (np.kron(X, identity) + np.kron(identity, X))
     psi0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
 
     pool = OperatorPool.pauli_local(2, max_weight=2)
-    cfg = AdaptQNNConfig(max_depth=4, reopt_steps=20, reopt_lr=0.15, use_natural_gradient=True, qng_damping=1e-2)
+    cfg = AdaptQNNConfig(
+        max_depth=4, reopt_steps=20, reopt_lr=0.15, use_natural_gradient=True, qng_damping=1e-2
+    )
     builder = AdaptQNNBuilder(pool, cfg)
     hist = builder.fit(psi0, lambda psi: (float(np.real(np.vdot(psi, H @ psi))), H))
     assert len(hist) >= 1
@@ -996,15 +1203,21 @@ ry(a + b) q[2];
 cx q[1], q[2];
 """
     obs = oq.PauliString("ZIZ")
-    rep_d = UniversalHybridBridge(qasm3, obs, backend="dense").barren_plateau_report(num_samples=6, seed=7)
-    rep_m = UniversalHybridBridge(qasm3, obs, backend="mps", max_bond_dimension=16).barren_plateau_report(num_samples=6, seed=7)
+    rep_d = UniversalHybridBridge(qasm3, obs, backend="dense").barren_plateau_report(
+        num_samples=6, seed=7
+    )
+    rep_m = UniversalHybridBridge(
+        qasm3, obs, backend="mps", max_bond_dimension=16
+    ).barren_plateau_report(num_samples=6, seed=7)
     assert rep_d["status"] == "trainable" and rep_m["status"] == "trainable"
     np.testing.assert_allclose(rep_m["grad_variances"], rep_d["grad_variances"], atol=1e-12)
     assert abs(rep_m["mean_effective_rank"] - rep_d["mean_effective_rank"]) < 1e-12
 
 
 def test_quantum_jump_diffusion_pricer_vs_merton_analytical() -> None:
-    """Native {RY, CX} + IQAE Merton Jump-Diffusion pricer matches exact Merton 1976 analytical series."""
+    """Native {RY, CX} + IQAE Merton Jump-Diffusion pricer matches exact Merton 1976 analytical
+    series.
+    """
     from openqml.finance import QuantumJumpDiffusionPricer
 
     pricer = QuantumJumpDiffusionPricer(num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42)
@@ -1037,8 +1250,13 @@ def test_quantum_jump_diffusion_pricer_vs_merton_analytical() -> None:
 
 
 def test_triton_gpu_fubini_study_gram_exact_parity() -> None:
-    """Triton GPU launch_fubini_study_gram matches exact Fubini-Study metric on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+    """Triton GPU launch_fubini_study_gram matches exact Fubini-Study metric on CPU &
+    TRITON_INTERPRET=1.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_fubini_study_gram
@@ -1077,16 +1295,30 @@ assert float(np.max(np.abs(out - out.T))) == 0.0
 
 
 def test_expressibility_kl_mps_matches_dense_exactly() -> None:
-    """MPS expressibility_kl + mps_meyer_wallach_entanglement match dense C99 diagnostics (< 1e-12)."""
+    """MPS expressibility_kl + mps_meyer_wallach_entanglement match dense C99 diagnostics (<
+    1e-12).
+    """
     from openqml.qml.expressibility import expressibility_kl
 
     c = oq.Circuit(4)
-    c = c.ry(oq.Parameter("a"), 0).ry(oq.Parameter("b"), 1).ry(oq.Parameter("c"), 2).ry(oq.Parameter("d"), 3)
+    c = (
+        c.ry(oq.Parameter("a"), 0)
+        .ry(oq.Parameter("b"), 1)
+        .ry(oq.Parameter("c"), 2)
+        .ry(oq.Parameter("d"), 3)
+    )
     c = c.cx(0, 1).cx(1, 2).cx(2, 3)
-    c = c.rz(oq.Parameter("e"), 0).rz(oq.Parameter("f"), 1).rz(oq.Parameter("g"), 2).rz(oq.Parameter("h"), 3)
+    c = (
+        c.rz(oq.Parameter("e"), 0)
+        .rz(oq.Parameter("f"), 1)
+        .rz(oq.Parameter("g"), 2)
+        .rz(oq.Parameter("h"), 3)
+    )
 
     rep_d = expressibility_kl(c, num_pairs=16, num_bins=20, seed=11, backend="dense")
-    rep_m = expressibility_kl(c, num_pairs=16, num_bins=20, seed=11, backend="mps", max_bond_dimension=16)
+    rep_m = expressibility_kl(
+        c, num_pairs=16, num_bins=20, seed=11, backend="mps", max_bond_dimension=16
+    )
 
     assert rep_d.backend == "dense" and rep_m.backend == "mps"
     assert abs(rep_d.kl_divergence - rep_m.kl_divergence) < 1e-12
@@ -1095,7 +1327,9 @@ def test_expressibility_kl_mps_matches_dense_exactly() -> None:
 
 
 def test_universal_hybrid_bridge_zne_forward_exact_limit_and_mitigation() -> None:
-    """UniversalHybridBridge.zne_forward is exact at p=0 and reduces bias under depolarizing noise."""
+    """UniversalHybridBridge.zne_forward is exact at p=0 and reduces bias under depolarizing
+    noise.
+    """
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -1112,12 +1346,16 @@ ry(theta + phi) q[1];
     params = np.array([0.7, 0.45], dtype=np.float64)
 
     # 1. Exact zero-noise limit (unitary folding U (U^dag U)^m == U)
-    res0 = bridge.zne_forward(params, noise_scales=(1, 3, 5), depolarizing_rate=0.0, extrapolation="richardson")
+    res0 = bridge.zne_forward(
+        params, noise_scales=(1, 3, 5), depolarizing_rate=0.0, extrapolation="richardson"
+    )
     assert abs(res0["mitigated_value"] - res0["ideal_value"]) < 1e-12
     np.testing.assert_allclose(res0["noisy_values"], res0["ideal_value"], atol=1e-12)
 
     # 2. Richardson ZNE strictly reduces bias under physical depolarizing noise
-    res_noisy = bridge.zne_forward(params, noise_scales=(1, 3, 5), depolarizing_rate=0.015, extrapolation="richardson")
+    res_noisy = bridge.zne_forward(
+        params, noise_scales=(1, 3, 5), depolarizing_rate=0.015, extrapolation="richardson"
+    )
     unmit_err = abs(res_noisy["unmitigated_value"] - res_noisy["ideal_value"])
     mit_err = abs(res_noisy["mitigated_value"] - res_noisy["ideal_value"])
     assert mit_err < unmit_err
@@ -1125,12 +1363,19 @@ ry(theta + phi) q[1];
 
 
 def test_quantum_lookback_pricer_dominance_and_accuracy() -> None:
-    """Native {RY, CX} + IQAE QuantumLookbackPricer satisfies exact no-arbitrage dominance & discrete accuracy."""
+    """Native {RY, CX} + IQAE QuantumLookbackPricer satisfies exact no-arbitrage dominance &
+    discrete accuracy.
+    """
     from openqml.finance import QuantumAsianPricer, QuantumLookbackPricer
 
     lb = QuantumLookbackPricer(qubits_per_step=3, epsilon=0.01, shots_per_round=64, seed=42)
     res_fixed = lb.price(
-        spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="fixed_strike_call"
+        spot=100.0,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        option_type="fixed_strike_call",
     )
     res_float = lb.price(
         spot=100.0, maturity=1.0, rate=0.05, sigma=0.20, option_type="floating_strike_call"
@@ -1147,8 +1392,13 @@ def test_quantum_lookback_pricer_dominance_and_accuracy() -> None:
 
 
 def test_triton_gpu_pauli_commutator_gradient_exact_parity() -> None:
-    """Triton GPU launch_pauli_commutator_gradient matches 2*Im(<chi|P_m|psi>) on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+    """Triton GPU launch_pauli_commutator_gradient matches 2*Im(<chi|P_m|psi>) on CPU &
+    TRITON_INTERPRET=1.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_pauli_commutator_gradient
@@ -1173,13 +1423,20 @@ def test_triton_gpu_pauli_commutator_gradient_exact_parity() -> None:
         for q, ch in enumerate(pstr):
             P = np.kron(P, mats[ch])
             bit = 1 << (n - 1 - q)
-            if ch in ("X", "Y"): x_m |= bit
-            if ch in ("Z", "Y"): z_m |= bit
-            if ch == "Y": y_c += 1
-        xm.append(x_m); zm.append(z_m); ym.append(y_c & 3)
+            if ch in ("X", "Y"):
+                x_m |= bit
+            if ch in ("Z", "Y"):
+                z_m |= bit
+            if ch == "Y":
+                y_c += 1
+        xm.append(x_m)
+        zm.append(z_m)
+        ym.append(y_c & 3)
         ref.append(float(2.0 * np.imag(np.vdot(chi, P @ psi))))
 
-    out_cpu = launch_pauli_commutator_gradient(torch.from_numpy(chi), torch.from_numpy(psi), xm, zm, ym).numpy()
+    out_cpu = launch_pauli_commutator_gradient(
+        torch.from_numpy(chi), torch.from_numpy(psi), xm, zm, ym
+    ).numpy()
     np.testing.assert_allclose(out_cpu, np.asarray(ref), atol=1e-13)
 
     env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": "src"}
@@ -1209,7 +1466,9 @@ for pstr in paulis:
         if ch == "Y": y_c += 1
     xm.append(x_m); zm.append(z_m); ym.append(y_c & 3)
     ref.append(float(2.0 * np.imag(np.vdot(chi, P @ psi))))
-out = launch_pauli_commutator_gradient(torch.from_numpy(chi), torch.from_numpy(psi), xm, zm, ym).numpy()
+out = launch_pauli_commutator_gradient(
+    torch.from_numpy(chi), torch.from_numpy(psi), xm, zm, ym
+).numpy()
 assert float(np.max(np.abs(out - np.asarray(ref)))) < 1e-13
 """
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
@@ -1217,7 +1476,9 @@ assert float(np.max(np.abs(out - np.asarray(ref)))) < 1e-13
 
 
 def test_universal_hybrid_bridge_classical_shadows_on_qasm3() -> None:
-    """UniversalHybridBridge.classical_shadow_expectations estimates multiple Paulis accurately from shared snapshots."""
+    """UniversalHybridBridge.classical_shadow_expectations estimates multiple Paulis accurately
+    from shared snapshots.
+    """
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -1245,33 +1506,61 @@ cx q[1], q[2];
 
 
 def test_quantum_rainbow_pricer_margrabe_and_dominance() -> None:
-    """Native {RY, CX} + IQAE QuantumRainbowPricer matches Margrabe (1978) & satisfies best_of >= worst_of."""
+    """Native {RY, CX} + IQAE QuantumRainbowPricer matches Margrabe (1978) & satisfies best_of >=
+    worst_of.
+    """
     from openqml.finance import QuantumRainbowPricer
 
     pricer = QuantumRainbowPricer(qubits_per_asset=3, epsilon=0.01, shots_per_round=64, seed=42)
     res_exch = pricer.price(
-        spot1=100.0, spot2=100.0, strike=0.0, maturity=1.0, rate=0.05,
-        sigma1=0.20, sigma2=0.25, correlation=0.4, option_type="exchange_call",
+        spot1=100.0,
+        spot2=100.0,
+        strike=0.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma1=0.20,
+        sigma2=0.25,
+        correlation=0.4,
+        option_type="exchange_call",
     )
     assert res_exch.margrabe_analytical_price is not None
     assert abs(res_exch.price - res_exch.margrabe_analytical_price) < 2.0
     assert abs(res_exch.price - res_exch.discrete_exact_price) < 1.5
 
     res_best = pricer.price(
-        spot1=100.0, spot2=100.0, strike=100.0, maturity=1.0, rate=0.05,
-        sigma1=0.20, sigma2=0.20, correlation=0.3, option_type="best_of_call",
+        spot1=100.0,
+        spot2=100.0,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma1=0.20,
+        sigma2=0.20,
+        correlation=0.3,
+        option_type="best_of_call",
     )
     res_worst = pricer.price(
-        spot1=100.0, spot2=100.0, strike=100.0, maturity=1.0, rate=0.05,
-        sigma1=0.20, sigma2=0.20, correlation=0.3, option_type="worst_of_call",
+        spot1=100.0,
+        spot2=100.0,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma1=0.20,
+        sigma2=0.20,
+        correlation=0.3,
+        option_type="worst_of_call",
     )
     assert res_best.price > res_worst.price
     assert res_best.quantum_speedup_ratio > 1.0
 
 
 def test_triton_gpu_density_pauli_expectation_exact_parity() -> None:
-    """Triton GPU launch_density_pauli_expectation matches exact Tr(rho P_m) on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+    """Triton GPU launch_density_pauli_expectation matches exact Tr(rho P_m) on CPU &
+    TRITON_INTERPRET=1.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_density_pauli_expectation
@@ -1296,10 +1585,15 @@ def test_triton_gpu_density_pauli_expectation_exact_parity() -> None:
         for q, ch in enumerate(pstr):
             P = np.kron(P, mats[ch])
             bit = 1 << (n - 1 - q)
-            if ch in ("X", "Y"): x_m |= bit
-            if ch in ("Z", "Y"): z_m |= bit
-            if ch == "Y": y_c += 1
-        xm.append(x_m); zm.append(z_m); ym.append(y_c & 3)
+            if ch in ("X", "Y"):
+                x_m |= bit
+            if ch in ("Z", "Y"):
+                z_m |= bit
+            if ch == "Y":
+                y_c += 1
+        xm.append(x_m)
+        zm.append(z_m)
+        ym.append(y_c & 3)
         ref.append(float(np.real(np.trace(rho @ P))))
 
     out_cpu = launch_density_pauli_expectation(torch.from_numpy(rho), xm, zm, ym).numpy()
@@ -1352,9 +1646,16 @@ def test_quantum_effective_dimension_dense_matches_mps() -> None:
         .cx(1, 2)
         .ry(oq.Parameter("d"), 2)
     )
-    rep_d = quantum_effective_dimension(c, dataset_sizes=(100, 1000, 10000), num_samples=6, seed=13, backend="dense")
+    rep_d = quantum_effective_dimension(
+        c, dataset_sizes=(100, 1000, 10000), num_samples=6, seed=13, backend="dense"
+    )
     rep_m = quantum_effective_dimension(
-        c, dataset_sizes=(100, 1000, 10000), num_samples=6, seed=13, backend="mps", max_bond_dimension=16
+        c,
+        dataset_sizes=(100, 1000, 10000),
+        num_samples=6,
+        seed=13,
+        backend="mps",
+        max_bond_dimension=16,
     )
     np.testing.assert_allclose(rep_d.effective_dimensions, rep_m.effective_dimensions, atol=1e-6)
     assert rep_d.mean_qfi_rank > 0.0
@@ -1365,7 +1666,7 @@ def test_quantum_effective_dimension_dense_matches_mps() -> None:
 
 
 def test_universal_hybrid_bridge_pec_forward_unbiased_cancellation() -> None:
-    """UniversalHybridBridge.pec_forward is exact at p=0 and unbiasedly reduces depolarizing bias."""
+    "UniversalHybridBridge.pec_forward is exact at p=0 and unbiasedly reduces depolarizing bias."
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -1392,17 +1693,31 @@ rz(theta) q[1];
 
 
 def test_quantum_autocallable_pricer_snowball_bounds_and_monotonicity() -> None:
-    """Native {RY, CX} + IQAE QuantumAutocallablePricer matches discrete exact value and coupon monotonicity."""
+    """Native {RY, CX} + IQAE QuantumAutocallablePricer matches discrete exact value and coupon
+    monotonicity.
+    """
     from openqml.finance import QuantumAutocallablePricer
 
     pricer = QuantumAutocallablePricer(qubits_per_step=3, epsilon=0.01, shots_per_round=64, seed=42)
     low_cpn = pricer.price(
-        spot=100.0, knock_out_barrier=103.0, knock_in_barrier=80.0,
-        coupon_rate=0.06, maturity=1.0, rate=0.03, sigma=0.22, notional=100.0,
+        spot=100.0,
+        knock_out_barrier=103.0,
+        knock_in_barrier=80.0,
+        coupon_rate=0.06,
+        maturity=1.0,
+        rate=0.03,
+        sigma=0.22,
+        notional=100.0,
     )
     high_cpn = pricer.price(
-        spot=100.0, knock_out_barrier=103.0, knock_in_barrier=80.0,
-        coupon_rate=0.16, maturity=1.0, rate=0.03, sigma=0.22, notional=100.0,
+        spot=100.0,
+        knock_out_barrier=103.0,
+        knock_in_barrier=80.0,
+        coupon_rate=0.16,
+        maturity=1.0,
+        rate=0.03,
+        sigma=0.22,
+        notional=100.0,
     )
     assert abs(low_cpn.price - low_cpn.discrete_exact_price) < 2.0
     assert abs(high_cpn.price - high_cpn.discrete_exact_price) < 2.0
@@ -1413,8 +1728,13 @@ def test_quantum_autocallable_pricer_snowball_bounds_and_monotonicity() -> None:
 
 
 def test_triton_gpu_depolarizing_density_1q_exact_parity() -> None:
-    """Triton GPU launch_depolarizing_density_1q matches exact Kraus E_p(rho) on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+    """Triton GPU launch_depolarizing_density_1q matches exact Kraus E_p(rho) on CPU &
+    TRITON_INTERPRET=1.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_depolarizing_density_1q
@@ -1463,7 +1783,9 @@ assert float(np.max(np.abs(out - ref))) < 1e-15
 
 
 def test_quantum_neural_tangent_kernel_dense_mps_and_natural() -> None:
-    """QuantumNeuralTangentKernel (standard & natural) matches across dense & MPS and predicts smoothly."""
+    """QuantumNeuralTangentKernel (standard & natural) matches across dense & MPS and predicts
+    smoothly.
+    """
     from openqml.qml.kernels import QuantumNeuralTangentKernel
 
     c = (
@@ -1483,8 +1805,12 @@ def test_quantum_neural_tangent_kernel_dense_mps_and_natural() -> None:
     X = np.array([[0.2, 0.5], [0.9, 0.1], [-0.4, 0.8], [0.6, -0.3]], dtype=np.float64)
     w = np.array([0.4, -0.7, 0.5, 0.3, -0.2], dtype=np.float64)
 
-    qntk_d = QuantumNeuralTangentKernel(c, ("x0", "x1"), ("w0", "w1", "w2", "w3", "w4"), obs, backend="dense")
-    qntk_m = QuantumNeuralTangentKernel(c, ("x0", "x1"), ("w0", "w1", "w2", "w3", "w4"), obs, backend="mps", max_bond_dimension=16)
+    qntk_d = QuantumNeuralTangentKernel(
+        c, ("x0", "x1"), ("w0", "w1", "w2", "w3", "w4"), obs, backend="dense"
+    )
+    qntk_m = QuantumNeuralTangentKernel(
+        c, ("x0", "x1"), ("w0", "w1", "w2", "w3", "w4"), obs, backend="mps", max_bond_dimension=16
+    )
 
     k_d = qntk_d.gram(X, weights=w)
     k_m = qntk_m.gram(X, weights=w)
@@ -1501,7 +1827,9 @@ def test_quantum_neural_tangent_kernel_dense_mps_and_natural() -> None:
 
 
 def test_universal_hybrid_bridge_clifford_data_regression_on_qasm3() -> None:
-    """UniversalHybridBridge.clifford_data_regression is exact at p=0 and reduces bias under noise."""
+    """UniversalHybridBridge.clifford_data_regression is exact at p=0 and reduces bias under
+    noise.
+    """
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -1517,10 +1845,14 @@ ry(theta + phi) q[1];
     bridge = UniversalHybridBridge(qasm3, oq.PauliString("ZZ"))
     params = np.array([0.75, 0.42], dtype=np.float64)
 
-    res0 = bridge.clifford_data_regression(params, depolarizing_rate=0.0, num_training_circuits=8, seed=7)
+    res0 = bridge.clifford_data_regression(
+        params, depolarizing_rate=0.0, num_training_circuits=8, seed=7
+    )
     assert abs(res0["mitigated_value"] - res0["ideal_value"]) < 1e-12
 
-    res = bridge.clifford_data_regression(params, depolarizing_rate=0.025, num_training_circuits=16, seed=7)
+    res = bridge.clifford_data_regression(
+        params, depolarizing_rate=0.025, num_training_circuits=16, seed=7
+    )
     unmit_err = abs(res["unmitigated_value"] - res["ideal_value"])
     mit_err = abs(res["mitigated_value"] - res["ideal_value"])
     assert mit_err < unmit_err
@@ -1528,37 +1860,68 @@ ry(theta + phi) q[1];
 
 
 def test_quantum_heston_pricer_vs_analytical_and_bs_limit() -> None:
-    """Native {RY, CX} + COS + IQAE QuantumHestonPricer matches Albrecher/Gil-Pelaez Heston & BS limit."""
+    """Native {RY, CX} + COS + IQAE QuantumHestonPricer matches Albrecher/Gil-Pelaez Heston & BS
+    limit.
+    """
     from openqml.finance import QuantumHestonPricer, black_scholes_price
 
     # 1. Analytical Heston reduces to exact Black-Scholes in the small vol-of-vol limit
     bs_ref = black_scholes_price(100.0, 100.0, 1.0, 0.05, 0.20, "european_call")
     h_bs = QuantumHestonPricer.heston_analytical(
-        spot=100.0, strike=100.0, maturity=1.0, rate=0.05,
-        v0=0.04, kappa=2.0, theta=0.04, xi=1e-3, rho=-0.5, option_type="european_call",
+        spot=100.0,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        v0=0.04,
+        kappa=2.0,
+        theta=0.04,
+        xi=1e-3,
+        rho=-0.5,
+        option_type="european_call",
     )
     assert abs(h_bs - bs_ref) < 1e-3
 
     # 2. Full skewed Heston stochastic volatility pricing via native {RY, CX} + IQAE
     pricer = QuantumHestonPricer(num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42)
     res_call = pricer.price(
-        spot=100.0, strike=100.0, maturity=1.0, rate=0.05,
-        v0=0.04, kappa=2.0, theta=0.04, xi=0.30, rho=-0.7, option_type="european_call",
+        spot=100.0,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        v0=0.04,
+        kappa=2.0,
+        theta=0.04,
+        xi=0.30,
+        rho=-0.7,
+        option_type="european_call",
     )
     assert abs(res_call.price - res_call.heston_analytical_price) < 1.5
     assert res_call.feller_ratio > 1.0
     assert res_call.quantum_speedup_ratio > 1.0
 
     res_put = pricer.price(
-        spot=100.0, strike=100.0, maturity=1.0, rate=0.05,
-        v0=0.04, kappa=2.0, theta=0.04, xi=0.30, rho=-0.7, option_type="european_put",
+        spot=100.0,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        v0=0.04,
+        kappa=2.0,
+        theta=0.04,
+        xi=0.30,
+        rho=-0.7,
+        option_type="european_put",
     )
     assert abs(res_put.price - res_put.heston_analytical_price) < 1.5
 
 
 def test_triton_gpu_amplitude_damping_density_1q_exact_parity() -> None:
-    """Triton GPU launch_amplitude_damping_density_1q matches exact Kraus channel on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+    """Triton GPU launch_amplitude_damping_density_1q matches exact Kraus channel on CPU &
+    TRITON_INTERPRET=1.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_amplitude_damping_density_1q
@@ -1603,7 +1966,9 @@ assert float(np.max(np.abs(out - ref))) < 1e-15
 
 
 def test_quantum_natural_spsa_converges_and_metric_unbiased() -> None:
-    """QuantumNaturalSPSA estimates Fubini-Study metric unbiasedly in O(1) cost and minimizes VQE energy."""
+    """QuantumNaturalSPSA estimates Fubini-Study metric unbiasedly in O(1) cost and minimizes VQE
+    energy.
+    """
     from openqml.autodiff.geometry import quantum_metric
     from openqml.qml import QuantumNaturalSPSA
 
@@ -1615,7 +1980,9 @@ def test_quantum_natural_spsa_converges_and_metric_unbiased() -> None:
         .rz(oq.Parameter("c"), 1)
     )
     obs = oq.PauliString("ZZ")
-    opt = QuantumNaturalSPSA(c, obs, lr=0.18, perturbation=0.04, regularization=0.05, resamplings=1, seed=7)
+    opt = QuantumNaturalSPSA(
+        c, obs, lr=0.18, perturbation=0.04, regularization=0.05, resamplings=1, seed=7
+    )
 
     # 1. Verify O(1)-cost 2-SPSA metric estimator is unbiased around exact Fubini-Study metric
     theta0 = np.array([0.6, -0.5, 0.4], dtype=np.float64)
@@ -1636,7 +2003,9 @@ def test_quantum_natural_spsa_converges_and_metric_unbiased() -> None:
 
 
 def test_universal_hybrid_bridge_pauli_twirling_exact_and_noisy() -> None:
-    """UniversalHybridBridge.pauli_twirling_forward is exact (< 1e-12) at zero noise and twirls CX/CZ under noise."""
+    """UniversalHybridBridge.pauli_twirling_forward is exact (< 1e-12) at zero noise and twirls
+    CX/CZ under noise.
+    """
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -1672,13 +2041,21 @@ ry(theta + phi) q[2];
 
 
 def test_quantum_credit_cva_pricer_independent_and_wrong_way_risk() -> None:
-    """Native {RY, CX} + IQAE QuantumCreditCVAPricer matches independent CVA & captures Wrong-Way Risk."""
+    """Native {RY, CX} + IQAE QuantumCreditCVAPricer matches independent CVA & captures Wrong-Way
+    Risk.
+    """
     from openqml.finance import QuantumCreditCVAPricer
 
     pricer = QuantumCreditCVAPricer(qubits_per_factor=3, epsilon=0.012, shots_per_round=64, seed=42)
     common = dict(
-        spot=100.0, strike=100.0, maturity=1.0, rate=0.05, sigma=0.20,
-        default_probability=0.15, recovery_rate=0.40, option_type="european_call",
+        spot=100.0,
+        strike=100.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        default_probability=0.15,
+        recovery_rate=0.40,
+        option_type="european_call",
     )
     res_ind = pricer.price(**common, wrong_way_correlation=0.0)
     res_wwr = pricer.price(**common, wrong_way_correlation=-0.65)
@@ -1687,14 +2064,20 @@ def test_quantum_credit_cva_pricer_independent_and_wrong_way_risk() -> None:
     # Independent case matches discrete exact & analytical (1-R)*PD*C_BS
     assert abs(res_ind.cva - res_ind.discrete_exact_cva) < 0.35
     assert abs(res_ind.cva - res_ind.independent_analytical_cva) < 0.50
-    # Wrong-Way Risk (rho < 0 for call) strictly increases CVA vs independent & Right-Way Risk (rho > 0)
+    # Wrong-Way Risk (rho < 0 for call) strictly increases CVA vs independent & Right-Way Risk (rho
+    # > 0)
     assert res_wwr.cva > res_ind.cva > res_rwr.cva
     assert res_wwr.quantum_speedup_ratio > 1.0
 
 
 def test_triton_gpu_phase_damping_density_1q_exact_parity() -> None:
-    """Triton GPU launch_phase_damping_density_1q matches exact Kraus T2 dephasing on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+    """Triton GPU launch_phase_damping_density_1q matches exact Kraus T2 dephasing on CPU &
+    TRITON_INTERPRET=1.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_phase_damping_density_1q
@@ -1739,7 +2122,9 @@ assert float(np.max(np.abs(out - ref))) < 1e-15
 
 
 def test_variational_qite_dense_mps_parity_and_monotonic_descent() -> None:
-    """McLachlan VariationalQITE matches across dense & MPS (< 1e-5) and monotonically lowers energy."""
+    """McLachlan VariationalQITE matches across dense & MPS (< 1e-5) and monotonically lowers
+    energy.
+    """
     from openqml.qml import VariationalQITE
 
     c = (
@@ -1756,19 +2141,21 @@ def test_variational_qite_dense_mps_parity_and_monotonic_descent() -> None:
     res_d = VariationalQITE(c, obs, backend="dense", regularization=1e-2, integrator="heun").evolve(
         init, tau_final=1.5, steps=12
     )
-    res_m = VariationalQITE(c, obs, backend="mps", max_bond_dimension=16, regularization=1e-2, integrator="heun").evolve(
-        init, tau_final=1.5, steps=12
-    )
+    res_m = VariationalQITE(
+        c, obs, backend="mps", max_bond_dimension=16, regularization=1e-2, integrator="heun"
+    ).evolve(init, tau_final=1.5, steps=12)
     np.testing.assert_allclose(res_d.parameters, res_m.parameters, atol=1e-5)
     np.testing.assert_allclose(res_d.energy_history, res_m.energy_history, atol=1e-5)
     assert res_d.final_energy < res_d.initial_energy - 0.5
     # Imaginary-time evolution monotonically decreases energy
-    for e_prev, e_next in zip(res_d.energy_history, res_d.energy_history[1:]):
+    for e_prev, e_next in zip(res_d.energy_history, res_d.energy_history[1:], strict=False):
         assert e_next <= e_prev + 1e-7
 
 
 def test_universal_hybrid_bridge_virtual_distillation_exact_and_suppression() -> None:
-    """UniversalHybridBridge.virtual_distillation_forward is exact at 0 noise and suppresses incoherent errors."""
+    """UniversalHybridBridge.virtual_distillation_forward is exact at 0 noise and suppresses
+    incoherent errors.
+    """
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -1791,10 +2178,18 @@ ry(theta + phi) q[1];
     assert abs(res0["purity"] - 1.0) < 1e-12
 
     res2 = bridge.virtual_distillation_forward(
-        params, order=2, depolarizing_rate=0.025, amplitude_damping_rate=0.0, phase_damping_rate=0.01
+        params,
+        order=2,
+        depolarizing_rate=0.025,
+        amplitude_damping_rate=0.0,
+        phase_damping_rate=0.01,
     )
     res3 = bridge.virtual_distillation_forward(
-        params, order=3, depolarizing_rate=0.025, amplitude_damping_rate=0.0, phase_damping_rate=0.01
+        params,
+        order=3,
+        depolarizing_rate=0.025,
+        amplitude_damping_rate=0.0,
+        phase_damping_rate=0.01,
     )
     unmit_err = abs(res2["unmitigated_value"] - res2["ideal_value"])
     err2 = abs(res2["mitigated_value"] - res2["ideal_value"])
@@ -1807,7 +2202,9 @@ ry(theta + phi) q[1];
 
 
 def test_quantum_sabr_pricer_smile_black76_and_parity() -> None:
-    """Native {RY, CX} + Breeden-Litzenberger + IQAE QuantumSABRPricer captures smile skew & matches Black-76."""
+    """Native {RY, CX} + Breeden-Litzenberger + IQAE QuantumSABRPricer captures smile skew &
+    matches Black-76.
+    """
     from openqml.finance import QuantumSABRPricer
 
     # Negative rho produces downward-sloping SABR volatility skew: IV(low K) > IV(high K)
@@ -1821,12 +2218,26 @@ def test_quantum_sabr_pricer_smile_black76_and_parity() -> None:
 
     pricer = QuantumSABRPricer(num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42)
     cap = pricer.price(
-        forward=0.04, strike=0.04, maturity=1.0, rate=0.03,
-        alpha=0.04, beta=0.5, rho=-0.35, nu=0.30, option_type="caplet",
+        forward=0.04,
+        strike=0.04,
+        maturity=1.0,
+        rate=0.03,
+        alpha=0.04,
+        beta=0.5,
+        rho=-0.35,
+        nu=0.30,
+        option_type="caplet",
     )
     flr = pricer.price(
-        forward=0.04, strike=0.04, maturity=1.0, rate=0.03,
-        alpha=0.04, beta=0.5, rho=-0.35, nu=0.30, option_type="floorlet",
+        forward=0.04,
+        strike=0.04,
+        maturity=1.0,
+        rate=0.03,
+        alpha=0.04,
+        beta=0.5,
+        rho=-0.35,
+        nu=0.30,
+        option_type="floorlet",
     )
     assert abs(cap.price - cap.black76_analytical_price) < 0.0015
     assert abs(flr.price - flr.black76_analytical_price) < 0.0015
@@ -1837,8 +2248,13 @@ def test_quantum_sabr_pricer_smile_black76_and_parity() -> None:
 
 
 def test_triton_gpu_depolarizing_density_2q_exact_parity() -> None:
-    """Triton GPU launch_depolarizing_density_2q matches exact 15-Pauli Kraus sum on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+    """Triton GPU launch_depolarizing_density_2q matches exact 15-Pauli Kraus sum on CPU &
+    TRITON_INTERPRET=1.
+    """
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_depolarizing_density_2q
@@ -1857,7 +2273,6 @@ def test_triton_gpu_depolarizing_density_2q_exact_parity() -> None:
     rho0 = a @ a.conj().T
     rho0 /= np.trace(rho0).real
     p = 0.27
-    qa, qb = 0, 2
     ref = (1.0 - p) * rho0
     for ia in range(4):
         for ib in range(4):
@@ -1900,17 +2315,19 @@ assert float(np.max(np.abs(out - ref))) < 1e-15
 
 
 def test_quantum_krylov_solver_exact_and_trotter_ground_state() -> None:
-    """QuantumKrylovSolver recovers exact TFIM ground state energy via exact & Trotter real-time Krylov."""
+
     from openqml.qml import QuantumKrylovSolver
 
     # 3-qubit Transverse-Field Ising Hamiltonian: H = -ZZI - IZZ - 0.8*(XII + IXI + IIX)
-    h = oq.Hamiltonian([
-        oq.PauliString("ZZI", -1.0),
-        oq.PauliString("IZZ", -1.0),
-        oq.PauliString("XII", -0.8),
-        oq.PauliString("IXI", -0.8),
-        oq.PauliString("IIX", -0.8),
-    ])
+    h = oq.Hamiltonian(
+        [
+            oq.PauliString("ZZI", -1.0),
+            oq.PauliString("IZZ", -1.0),
+            oq.PauliString("XII", -0.8),
+            oq.PauliString("IXI", -0.8),
+            oq.PauliString("IIX", -0.8),
+        ]
+    )
     init_circ = oq.Circuit(3).ry(0.6, 0).ry(0.4, 1).ry(0.5, 2)
 
     solver_ex = QuantumKrylovSolver(h, krylov_dim=8, dt=0.45, evolution="exact")
@@ -1927,8 +2344,9 @@ def test_quantum_krylov_solver_exact_and_trotter_ground_state() -> None:
 
 
 def test_universal_hybrid_bridge_magic_and_entanglement_exact_analytical() -> None:
-    """UniversalHybridBridge.magic_and_entanglement_report matches exact M_2=0 (Bell) & M_2=log2(4/3) (|T>)."""
+
     import math
+
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     # 1. Maximally entangled Bell state (Clifford -> Q == 1.0, M_2 == 0.0)
@@ -1954,7 +2372,7 @@ def test_universal_hybrid_bridge_magic_and_entanglement_exact_analytical() -> No
 
 
 def test_quantum_bermudan_pricer_early_exercise_and_merton_theorem() -> None:
-    """Native {RY, CX} + IQAE QuantumBermudanPricer captures Put early-exercise premium & obeys Merton's Call theorem."""
+
     from openqml.finance import QuantumBermudanPricer
 
     pricer = QuantumBermudanPricer(qubits_per_step=3, epsilon=0.01, shots_per_round=64, seed=42)
@@ -1977,22 +2395,29 @@ def test_quantum_bermudan_pricer_early_exercise_and_merton_theorem() -> None:
 
 
 def test_triton_gpu_state_density_fidelity_batch_exact_parity() -> None:
-    """Triton GPU launch_state_density_fidelity_batch matches Re(<psi_b|rho|psi_b>) on CPU & TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+
+    import os
+    import subprocess
+    import sys
+
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     from openqml.sim._triton_kernels import launch_state_density_fidelity_batch
 
     rng = np.random.default_rng(3031)
     batch, dim = 6, 16
-    states = (rng.normal(size=(batch, dim)) + 1j * rng.normal(size=(batch, dim))).astype(np.complex128)
+    states = (rng.normal(size=(batch, dim)) + 1j * rng.normal(size=(batch, dim))).astype(
+        np.complex128
+    )
     states /= np.linalg.norm(states, axis=1, keepdims=True)
     a = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))
     rho = a @ a.conj().T
     rho /= np.trace(rho).real
     ref = np.array([float(np.real(np.vdot(s, rho @ s))) for s in states], dtype=np.float64)
 
-    out_cpu = launch_state_density_fidelity_batch(torch.from_numpy(states), torch.from_numpy(rho)).numpy()
+    out_cpu = launch_state_density_fidelity_batch(
+        torch.from_numpy(states), torch.from_numpy(rho)
+    ).numpy()
     np.testing.assert_allclose(out_cpu, ref, atol=1e-14)
 
     env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": "src"}
@@ -2014,16 +2439,18 @@ assert float(np.max(np.abs(out - ref))) < 1e-14
 
 
 def test_quantum_thermalizer_gibbs_state_and_free_energy_bound() -> None:
-    """QuantumThermalizer minimizes Helmholtz free energy & prepares exact 2-qubit Gibbs state (> 0.99 fidelity)."""
+
     from openqml.qml import QuantumThermalizer
 
     # 2-qubit transverse-field Hamiltonian H = -0.8 Z0 - 0.5 Z1 - 0.6 X0 - 0.4 X1
-    h = oq.Hamiltonian([
-        oq.PauliString("ZI", -0.8),
-        oq.PauliString("IZ", -0.5),
-        oq.PauliString("XI", -0.6),
-        oq.PauliString("IX", -0.4),
-    ])
+    h = oq.Hamiltonian(
+        [
+            oq.PauliString("ZI", -0.8),
+            oq.PauliString("IZ", -0.5),
+            oq.PauliString("XI", -0.6),
+            oq.PauliString("IX", -0.4),
+        ]
+    )
     c = oq.Circuit(2).ry(oq.Parameter("a"), 0).ry(oq.Parameter("b"), 1)
     vqt = QuantumThermalizer(c, h, beta=1.2)
     res = vqt.prepare(steps=45, lr=0.25, seed=7)
@@ -2036,7 +2463,7 @@ def test_quantum_thermalizer_gibbs_state_and_free_energy_bound() -> None:
 
 
 def test_universal_hybrid_bridge_quantum_fisher_report_cramer_rao() -> None:
-    """UniversalHybridBridge.quantum_fisher_report matches across dense & MPS and satisfies F_Q >= F_C."""
+
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -2053,7 +2480,9 @@ cx q[1], q[2];
     obs = oq.PauliString("ZZZ")
     p = np.array([0.55, -0.42], dtype=np.float64)
     rep_d = UniversalHybridBridge(qasm3, obs, backend="dense").quantum_fisher_report(p)
-    rep_m = UniversalHybridBridge(qasm3, obs, backend="mps", max_bond_dimension=16).quantum_fisher_report(p)
+    rep_m = UniversalHybridBridge(
+        qasm3, obs, backend="mps", max_bond_dimension=16
+    ).quantum_fisher_report(p)
 
     np.testing.assert_allclose(rep_d["qfim"], rep_m["qfim"], atol=1e-12)
     assert rep_d["qfim_dominates_cfim"] is True
@@ -2062,7 +2491,7 @@ cx q[1], q[2];
 
 
 def test_quantum_variance_swap_pricer_gbm_and_merton_jump_skew() -> None:
-    """Native {RY, CX} + Log-Contract + IQAE QuantumVarianceSwapPricer matches GBM & Merton Jump-Diffusion."""
+
     from openqml.finance import QuantumVarianceSwapPricer
 
     pricer = QuantumVarianceSwapPricer(num_qubits=6, epsilon=0.008, shots_per_round=64, seed=42)
@@ -2073,17 +2502,23 @@ def test_quantum_variance_swap_pricer_gbm_and_merton_jump_skew() -> None:
     assert abs(res_gbm.fair_volatility_strike - 0.20) < 0.04
     assert res_gbm.quantum_speedup_ratio > 1.0
 
-    # 2. Merton Jump-Diffusion with negative crash jumps: fair variance strictly exceeds diffusion sigma^2
+    # 2. Merton Jump-Diffusion with negative crash jumps: fair variance strictly exceeds diffusion
+    # sigma^2
     res_jump = pricer.price(
-        spot=100.0, maturity=1.0, rate=0.05, sigma=0.20,
-        jump_intensity=0.8, jump_mean=-0.12, jump_std=0.15,
+        spot=100.0,
+        maturity=1.0,
+        rate=0.05,
+        sigma=0.20,
+        jump_intensity=0.8,
+        jump_mean=-0.12,
+        jump_std=0.15,
     )
     assert res_jump.analytical_fair_variance > res_gbm.analytical_fair_variance + 0.01
     assert abs(res_jump.fair_variance_strike - res_jump.analytical_fair_variance) < 0.025
 
 
 def test_triton_gpu_gad_density_1q_exact_parity() -> None:
-    """Triton GPU launch_generalized_amplitude_damping_density_1q matches exact 4-Kraus GAD (< 1e-14)."""
+
     import os
     import subprocess
     import sys
@@ -2116,27 +2551,43 @@ for q_target in range(n):
         for q in range(n):
             op = np.kron(op, k_mat if q == q_target else I2)
         ref += op @ rho0 @ op.conj().T
-    out = launch_generalized_amplitude_damping_density_1q(torch.from_numpy(rho0.copy()), shift, gamma, p_ex).numpy()
+    out = launch_generalized_amplitude_damping_density_1q(
+        torch.from_numpy(rho0.copy()), shift, gamma, p_ex
+    ).numpy()
     np.testing.assert_allclose(out, ref, atol=1e-14)
 print("OK")
 """
     env = dict(os.environ, TRITON_INTERPRET="1")
-    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True
+    )
     assert "OK" in proc.stdout
 
 
 def test_variational_quantum_deflation_ground_and_excited_states() -> None:
-    """VariationalQuantumDeflation recovers ground & excited eigenstates with orthogonal overlaps."""
+    "VariationalQuantumDeflation recovers ground & excited eigenstates with orthogonal overlaps."
     from openqml.qml import VariationalQuantumDeflation
 
     # 2-qubit Transverse-Field Ising Hamiltonian H = -1.0 ZZ - 0.6 XI - 0.4 IX
-    h = oq.Hamiltonian((
-        oq.PauliString("ZZ", -1.0),
-        oq.PauliString("XI", -0.6),
-        oq.PauliString("IX", -0.4),
-    ))
+    h = oq.Hamiltonian(
+        (
+            oq.PauliString("ZZ", -1.0),
+            oq.PauliString("XI", -0.6),
+            oq.PauliString("IX", -0.4),
+        )
+    )
     t = [oq.Parameter(f"t{i}") for i in range(6)]
-    c = oq.Circuit(2).ry(t[0], 0).ry(t[1], 1).cx(0, 1).ry(t[2], 0).ry(t[3], 1).cx(1, 0).ry(t[4], 0).ry(t[5], 1)
+    c = (
+        oq.Circuit(2)
+        .ry(t[0], 0)
+        .ry(t[1], 1)
+        .cx(0, 1)
+        .ry(t[2], 0)
+        .ry(t[3], 1)
+        .cx(1, 0)
+        .ry(t[4], 0)
+        .ry(t[5], 1)
+    )
 
     vqd = VariationalQuantumDeflation(c, h, num_states=3, seed=7)
     res = vqd.run(steps=120, lr=0.1, restarts=2)
@@ -2149,7 +2600,7 @@ def test_variational_quantum_deflation_ground_and_excited_states() -> None:
 
 
 def test_universal_hybrid_bridge_readout_mitigated_forward_exact_inversion() -> None:
-    """UniversalHybridBridge.readout_mitigated_forward recovers exact expectations (< 1e-13) under SPAM noise."""
+
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -2163,11 +2614,13 @@ cx q[0], q[1];
 ry(a - b) q[2];
 cx q[1], q[2];
 """
-    obs = oq.Hamiltonian((
-        oq.PauliString("ZZZ", 0.7),
-        oq.PauliString("XYI", -0.4),
-        oq.PauliString("IXZ", 0.3),
-    ))
+    obs = oq.Hamiltonian(
+        (
+            oq.PauliString("ZZZ", 0.7),
+            oq.PauliString("XYI", -0.4),
+            oq.PauliString("IXZ", 0.3),
+        )
+    )
     bridge = UniversalHybridBridge(qasm3, obs, backend="dense")
     rep = bridge.readout_mitigated_forward(
         np.array([0.65, -0.45]),
@@ -2181,7 +2634,7 @@ cx q[1], q[2];
 
 
 def test_quantum_vasicek_bond_pricer_vs_jamshidian_and_parity() -> None:
-    """QuantumVasicekBondPricer matches Jamshidian (1989) closed-form & satisfies ZCB put-call parity."""
+
     from openqml.finance import QuantumVasicekBondPricer
 
     pricer = QuantumVasicekBondPricer(num_rate_qubits=6, epsilon=0.008, shots_per_round=64, seed=42)
@@ -2200,7 +2653,10 @@ def test_quantum_vasicek_bond_pricer_vs_jamshidian_and_parity() -> None:
 
     # 1. Exact Jamshidian Put-Call Parity: C - P = N * (P(0, S) - K * P(0, T))
     rhs = params["notional"] * (call_res.bond_price_s - params["strike"] * call_res.bond_price_t)
-    assert abs((call_res.jamshidian_analytical_price - put_res.jamshidian_analytical_price) - rhs) < 1e-12
+    assert (
+        abs((call_res.jamshidian_analytical_price - put_res.jamshidian_analytical_price) - rhs)
+        < 1e-12
+    )
     # 2. Quantum IQAE matches Jamshidian analytical price closely
     assert abs(call_res.price - call_res.jamshidian_analytical_price) < 0.25
     assert abs(put_res.price - put_res.jamshidian_analytical_price) < 0.25
@@ -2208,7 +2664,7 @@ def test_quantum_vasicek_bond_pricer_vs_jamshidian_and_parity() -> None:
 
 
 def test_triton_gpu_gate_tape_and_device_density_dispatch() -> None:
-    """Triton GPU execute_device_gate_tape & apply_device_density_channel match exact NumPy (< 1e-13)."""
+
     import os
     import subprocess
     import sys
@@ -2234,7 +2690,8 @@ def rand_u(k):
     d = 1 << k
     z = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))
     q_m, r_m = np.linalg.qr(z)
-    return np.ascontiguousarray(q_m * (np.diag(r_m) / np.abs(np.diag(r_m)))[None, :], dtype=np.complex128)
+    diagonal = np.diag(r_m)
+    return np.ascontiguousarray(q_m * (diagonal / np.abs(diagonal))[None, :])
 
 u1, u2 = rand_u(1), rand_u(2)
 sv0 = rng.normal(size=dim) + 1j * rng.normal(size=dim)
@@ -2250,9 +2707,10 @@ out_t = execute_device_gate_tape(
 np.testing.assert_allclose(out_t.numpy(), ref, atol=1e-13)
 
 # Density channel + Pauli expectation dispatch
-c_noisy = oq.Circuit(3).ry(0.5, 0).cx(0, 1).cx(1, 2).depolarizing(0.08, 1).amplitude_damping(0.05, 2)
+clean = oq.Circuit(3).ry(0.5, 0).cx(0, 1).cx(1, 2)
+c_noisy = clean.depolarizing(0.08, 1).amplitude_damping(0.05, 2)
 rho_ref = density_matrix(c_noisy)
-rho_0 = density_matrix(oq.Circuit(3).ry(0.5, 0).cx(0, 1).cx(1, 2))
+rho_0 = density_matrix(clean)
 t_rho = torch.from_numpy(rho_0.reshape(-1).copy())
 t_rho = apply_device_density_channel(t_rho, "depolarizing", 1, 0.08, 3)
 t_rho = apply_device_density_channel(t_rho, "amplitude_damping", 0, 0.05, 3)
@@ -2264,22 +2722,26 @@ assert abs(ev_gpu - ev_ref) < 1e-13
 print("OK")
 """
     env = dict(os.environ, TRITON_INTERPRET="1")
-    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True
+    )
     assert "OK" in proc.stdout
 
 
 def test_quantum_subspace_expansion_noise_mitigation_and_excited_states() -> None:
     """QuantumSubspaceExpansion mitigates depolarizing noise and recovers excited-state spectrum."""
     from openqml.qml import QuantumSubspaceExpansion
-    from openqml.sim.density import density_matrix
     from openqml.sim.dense import statevector
+    from openqml.sim.density import density_matrix
 
     # 2-qubit Ising Hamiltonian H = -1.0 ZZ - 0.5 XI - 0.5 IX
-    h = oq.Hamiltonian((
-        oq.PauliString("ZZ", -1.0),
-        oq.PauliString("XI", -0.5),
-        oq.PauliString("IX", -0.5),
-    ))
+    h = oq.Hamiltonian(
+        (
+            oq.PauliString("ZZ", -1.0),
+            oq.PauliString("XI", -0.5),
+            oq.PauliString("IX", -0.5),
+        )
+    )
     qse = QuantumSubspaceExpansion(h)
     exact_evals = np.linalg.eigvalsh(qse._hamiltonian_matrix())
 
@@ -2298,7 +2760,7 @@ def test_quantum_subspace_expansion_noise_mitigation_and_excited_states() -> Non
 
 
 def test_universal_hybrid_bridge_transpile_for_hardware_targets() -> None:
-    """UniversalHybridBridge.transpile_for_target compiles OpenQASM 3.0 to IBM Heron / Sycamore / IonQ exactly."""
+
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -2333,7 +2795,7 @@ cz q[1], q[2];
 
 
 def test_quantum_singular_value_transformation_phase_synthesis_and_block_encoding() -> None:
-    """QSVT synthesizes phase angles and applies exact matrix polynomials P(A) via (n+1)-qubit block encoding."""
+
     from openqml.qml import QuantumSingularValueTransformation
 
     # 1. Exact block-encoding unitarity on 3-qubit Hermitian matrix A (||A||_2 <= 0.85)
@@ -2346,9 +2808,14 @@ def test_quantum_singular_value_transformation_phase_synthesis_and_block_encodin
     u_a = qsvt.block_encoding(a)
     np.testing.assert_allclose(u_a.conj().T @ u_a, np.eye(16), atol=1e-13)
 
-    # 2. Synthesize even target function f(x) = 0.5 * cos(1.6 * x) and verify spectral operator error
-    target_fn = lambda x: 0.5 * np.cos(1.6 * x)
-    phases, max_err = qsvt.synthesize_phases(target_fn, domain=(-0.85, 0.85), steps=280, restarts=2, seed=42)
+    # 2. Synthesize even target function f(x) = 0.5 * cos(1.6 * x) and verify spectral operator
+    # error
+    def target_fn(x):
+        return 0.5 * np.cos(1.6 * x)
+
+    phases, max_err = qsvt.synthesize_phases(
+        target_fn, domain=(-0.85, 0.85), steps=280, restarts=2, seed=42
+    )
     assert max_err < 5e-3
 
     psi = rng.normal(size=8) + 1j * rng.normal(size=8)
@@ -2359,7 +2826,7 @@ def test_quantum_singular_value_transformation_phase_synthesis_and_block_encodin
 
 
 def test_universal_hybrid_bridge_transpile_and_symbolic_optimize_pipeline() -> None:
-    """Chaining transpile_for_target('ibm_heron') -> optimize_circuit cuts gates & preserves exact gradients."""
+
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -2394,10 +2861,10 @@ cz q[1], q[2];
 
 
 def test_avx2_gate_tape_and_batched_adjoint_vjp_parity() -> None:
-    """AVX2+FMA execute_gate_tape and batched multi-observable adjoint_vjp_tape match NumPy (< 1e-13)."""
-    from openqml.autodiff.adjoint import AdjointPlan
-    import openqml.sim.dense as dense_mod
+
     import openqml.autodiff.adjoint as adj_mod
+    import openqml.sim.dense as dense_mod
+    from openqml.autodiff.adjoint import AdjointPlan
 
     n = 6
     c = oq.Circuit(n)
@@ -2443,8 +2910,11 @@ def test_avx2_gate_tape_and_batched_adjoint_vjp_parity() -> None:
 
 
 def test_triton_gpu_adjoint_vjp_tape_interpret_parity() -> None:
-    """Triton GPU launch_adjoint_vjp_tape matches exact adjoint VJP (< 1e-13) under TRITON_INTERPRET=1."""
-    import os, subprocess, sys
+
+    import os
+    import subprocess
+    import sys
+
     pytest.importorskip("torch")
     pytest.importorskip("triton")
 
@@ -2455,8 +2925,15 @@ from openqml.autodiff.adjoint import AdjointPlan
 from openqml.sim._triton_kernels import launch_adjoint_vjp_tape
 from openqml.sim._device_ops import execute_device_adjoint_vjp_tape
 
-c = oq.Circuit(3)
-c = c.rz(oq.Parameter("a"), 0).rx(oq.Parameter("b"), 1).cx(0, 1).ry(oq.Parameter("c"), 2).cz(1, 2).p(oq.Parameter("d"), 0)
+c = (
+    oq.Circuit(3)
+    .rz(oq.Parameter("a"), 0)
+    .rx(oq.Parameter("b"), 1)
+    .cx(0, 1)
+    .ry(oq.Parameter("c"), 2)
+    .cz(1, 2)
+    .p(oq.Parameter("d"), 0)
+)
 vals = {"a": 0.4, "b": -0.7, "c": 1.1, "d": 0.9}
 obs = oq.PauliString("ZZZ")
 plan = AdjointPlan(c, (obs,))
@@ -2464,13 +2941,16 @@ ref_grad = np.asarray(plan.vjp(vals, np.array([[1.0]])), dtype=np.float64).resha
 
 sv = np.asarray(oq.statevector(c.bind(vals)), dtype=np.complex128).reshape(1, -1)
 # ZZZ diagonal is +1/-1 by parity
-idx = np.arange(8)
-eig = np.where((np.bitwise_count(idx) & 1) == 1, -1.0, 1.0)
+eig = np.array([(-1.0) ** index.bit_count() for index in range(8)])
 costate = (sv * eig).astype(np.complex128)
 
 def rz(t): return np.array([[np.exp(-0.5j*t), 0], [0, np.exp(0.5j*t)]], dtype=np.complex128)
-def rx(t): return np.array([[np.cos(t/2), -1j*np.sin(t/2)], [-1j*np.sin(t/2), np.cos(t/2)]], dtype=np.complex128)
-def ry(t): return np.array([[np.cos(t/2), -np.sin(t/2)], [np.sin(t/2), np.cos(t/2)]], dtype=np.complex128)
+def rx(t):
+    c, s = np.cos(t / 2), np.sin(t / 2)
+    return np.array([[c, -1j*s], [-1j*s, c]], dtype=np.complex128)
+def ry(t):
+    c, s = np.cos(t / 2), np.sin(t / 2)
+    return np.array([[c, -s], [s, c]], dtype=np.complex128)
 def ph(t): return np.array([[1.0, 0], [0, np.exp(1j*t)]], dtype=np.complex128)
 cx = np.array([[1,0,0,0],[0,1,0,0],[0,0,0,1],[0,0,1,0]], dtype=np.complex128)
 cz = np.diag([1,1,1,-1]).astype(np.complex128)
@@ -2494,7 +2974,8 @@ for _, _, _, m in ops:
     off += m.size
 _, _, g_triton = launch_adjoint_vjp_tape(
     torch.as_tensor(sv), torch.as_tensor(costate),
-    op_types, arities, qubits, torch.as_tensor(np.concatenate(mats)), np.array(offsets, dtype=np.int64)
+    op_types, arities, qubits,
+    torch.as_tensor(np.concatenate(mats)), np.array(offsets, dtype=np.int64)
 )
 g_vec = g_triton.numpy()[0, [0, 1, 3, 5]]
 assert float(np.max(np.abs(g_vec - ref_grad))) < 1e-13, f"diff={np.max(np.abs(g_vec - ref_grad))}"
@@ -2505,7 +2986,7 @@ assert callable(execute_device_adjoint_vjp_tape)
 
 
 def test_quantum_advantage_diagnostic_huang_2021_spectral_separation() -> None:
-    """quantum_advantage_diagnostic computes exact Huang et al. (2021) geometric difference & optimal y*."""
+
     from openqml.qml import QuantumAdvantageReport, quantum_advantage_diagnostic
 
     rng = np.random.default_rng(77)
@@ -2536,7 +3017,7 @@ def test_quantum_advantage_diagnostic_huang_2021_spectral_separation() -> None:
 
 
 def test_universal_hybrid_bridge_shot_sampled_forward_with_m3_mitigation() -> None:
-    """UniversalHybridBridge.shot_sampled_forward allocates L1 shots and unbiases SPAM via M3/REM."""
+    "UniversalHybridBridge.shot_sampled_forward allocates L1 shots and unbiases SPAM via M3/REM."
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -2550,10 +3031,20 @@ cx q[0], q[1];
     bridge = UniversalHybridBridge(qasm3, ham, backend="dense")
 
     res_noisy = bridge.shot_sampled_forward(
-        [1.1], shots=20000, readout_error_01=0.05, readout_error_10=0.06, mitigate_readout=False, seed=42
+        [1.1],
+        shots=20000,
+        readout_error_01=0.05,
+        readout_error_10=0.06,
+        mitigate_readout=False,
+        seed=42,
     )
     res_mit = bridge.shot_sampled_forward(
-        [1.1], shots=20000, readout_error_01=0.05, readout_error_10=0.06, mitigate_readout=True, seed=42
+        [1.1],
+        shots=20000,
+        readout_error_01=0.05,
+        readout_error_10=0.06,
+        mitigate_readout=True,
+        seed=42,
     )
     assert sum(res_mit["shots_per_term"]) == 20000
     assert res_mit["shots_per_term"][0] > res_mit["shots_per_term"][1]
@@ -2566,7 +3057,7 @@ cx q[0], q[1];
 
 
 def test_c99_apply_phase_table_qaoa_exact_parity() -> None:
-    """In-place C99 apply_phase_table in dense _apply_phase_block matches NumPy (< 1e-13) on QAOA."""
+    "In-place C99 apply_phase_table in dense _apply_phase_block matches NumPy (< 1e-13) on QAOA."
     import openqml.sim.dense as dense_mod
 
     n = 8
@@ -2588,7 +3079,7 @@ def test_c99_apply_phase_table_qaoa_exact_parity() -> None:
 
 
 def test_universal_hybrid_bridge_zne_forward_linear_extrapolation_parity() -> None:
-    """UniversalHybridBridge.zne_forward linear extrapolation reduces depolarizing bias on OpenQASM 3.0."""
+
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -2599,9 +3090,13 @@ ry(theta) q[0];
 cx q[0], q[1];
 """
     bridge = UniversalHybridBridge(qasm3, oq.PauliString("ZZ"), backend="dense")
-    res = bridge.zne_forward([0.85], noise_scales=(1, 3, 5), depolarizing_rate=0.02, extrapolation="linear")
+    res = bridge.zne_forward(
+        [0.85], noise_scales=(1, 3, 5), depolarizing_rate=0.02, extrapolation="linear"
+    )
     assert res["extrapolation"] == "linear"
-    assert abs(res["mitigated_value"] - res["ideal_value"]) < abs(res["unmitigated_value"] - res["ideal_value"])
+    assert abs(res["mitigated_value"] - res["ideal_value"]) < abs(
+        res["unmitigated_value"] - res["ideal_value"]
+    )
 
 
 def test_quantum_swaption_pricer_jamshidian_and_payer_receiver_parity() -> None:
@@ -2610,17 +3105,33 @@ def test_quantum_swaption_pricer_jamshidian_and_payer_receiver_parity() -> None:
 
     pricer = QuantumSwaptionPricer(num_rate_qubits=6, epsilon=0.008, shots_per_round=128, seed=42)
     payer = pricer.price(
-        r0=0.04, kappa=0.35, theta=0.045, sigma=0.015,
-        option_expiry=1.0, swap_tenor=3.0, payment_freq=2,
-        strike_rate=0.042, notional=100.0, option_type="payer",
+        r0=0.04,
+        kappa=0.35,
+        theta=0.045,
+        sigma=0.015,
+        option_expiry=1.0,
+        swap_tenor=3.0,
+        payment_freq=2,
+        strike_rate=0.042,
+        notional=100.0,
+        option_type="payer",
     )
     receiver = pricer.price(
-        r0=0.04, kappa=0.35, theta=0.045, sigma=0.015,
-        option_expiry=1.0, swap_tenor=3.0, payment_freq=2,
-        strike_rate=0.042, notional=100.0, option_type="receiver",
+        r0=0.04,
+        kappa=0.35,
+        theta=0.045,
+        sigma=0.015,
+        option_expiry=1.0,
+        swap_tenor=3.0,
+        payment_freq=2,
+        strike_rate=0.042,
+        notional=100.0,
+        option_type="receiver",
     )
     # Exact analytical Payer - Receiver == Forward Swap Value
-    assert abs((payer.analytical_price - receiver.analytical_price) - payer.forward_swap_value) < 1e-10
+    assert (
+        abs((payer.analytical_price - receiver.analytical_price) - payer.forward_swap_value) < 1e-10
+    )
     # Discrete grid & IQAE prices agree closely with Jamshidian analytical benchmark
     assert abs(payer.discrete_exact_price - payer.analytical_price) < 0.08
     assert abs(receiver.discrete_exact_price - receiver.analytical_price) < 0.08
@@ -2630,8 +3141,8 @@ def test_quantum_swaption_pricer_jamshidian_and_payer_receiver_parity() -> None:
 
 
 def test_variational_quantum_linear_solver_local_cost_accuracy() -> None:
-    """VariationalQuantumLinearSolver (Bravo-Prieto 2023) solves A|x>=|b> to >0.999 fidelity via local cost."""
-    from openqml.qml import VQLSResult, VariationalQuantumLinearSolver
+
+    from openqml.qml import VariationalQuantumLinearSolver, VQLSResult
 
     # 2-qubit hardware-efficient ansatz (6 parameters)
     c = oq.Circuit(2)
@@ -2645,14 +3156,21 @@ def test_variational_quantum_linear_solver_local_cost_accuracy() -> None:
         .ry(oq.Parameter("a4"), 0)
         .ry(oq.Parameter("a5"), 1)
     )
-    I = np.eye(2, dtype=np.complex128)
+    identity = np.eye(2, dtype=np.complex128)
     X = np.array([[0, 1], [1, 0]], dtype=np.complex128)
     Z = np.array([[1, 0], [0, -1]], dtype=np.complex128)
     # Well-conditioned Hermitian PDE-style Pauli operator A = 2.0 II + 0.5 ZI + 0.4 IX + 0.25 ZZ
-    A = 2.0 * np.kron(I, I) + 0.5 * np.kron(Z, I) + 0.4 * np.kron(I, X) + 0.25 * np.kron(Z, Z)
+    A = (
+        2.0 * np.kron(identity, identity)
+        + 0.5 * np.kron(Z, identity)
+        + 0.4 * np.kron(identity, X)
+        + 0.25 * np.kron(Z, Z)
+    )
     b = np.array([0.6, -0.4, 0.5, 0.48], dtype=np.complex128)
 
-    vqls = VariationalQuantumLinearSolver(c, cost_type="local", steps=60, lr=0.1, use_bfgs_polish=True, seed=42)
+    vqls = VariationalQuantumLinearSolver(
+        c, cost_type="local", steps=60, lr=0.1, use_bfgs_polish=True, seed=42
+    )
     res = vqls.solve(A, b)
     assert isinstance(res, VQLSResult)
     assert res.fidelity > 0.999
@@ -2661,18 +3179,18 @@ def test_variational_quantum_linear_solver_local_cost_accuracy() -> None:
 
 
 def test_quantum_portfolio_cvar_decomposer_euler_additivity_and_iqae() -> None:
-    """QuantumPortfolioCVaRDecomposer matches Gaussian VaR/CVaR and satisfies exact Euler additivity."""
+    "QuantumPortfolioCVaRDecomposer matches Gaussian VaR/CVaR and satisfies exact Euler additivity."
     from openqml.finance import QuantumPortfolioCVaRDecomposer, QuantumPortfolioCVaRResult
 
     w = np.array([0.40, 0.35, 0.25], dtype=np.float64)
     mu = np.array([0.08, 0.06, 0.05], dtype=np.float64)
     cov = np.array(
-        [[0.040, 0.012, 0.008],
-         [0.012, 0.030, 0.006],
-         [0.008, 0.006, 0.020]],
+        [[0.040, 0.012, 0.008], [0.012, 0.030, 0.006], [0.008, 0.006, 0.020]],
         dtype=np.float64,
     )
-    decomp = QuantumPortfolioCVaRDecomposer(num_qubits=6, epsilon=0.01, alpha=0.95, shots_per_round=128, seed=42)
+    decomp = QuantumPortfolioCVaRDecomposer(
+        num_qubits=6, epsilon=0.01, alpha=0.95, shots_per_round=128, seed=42
+    )
     res = decomp.decompose(w, mu, cov)
     assert isinstance(res, QuantumPortfolioCVaRResult)
     # Exact Euler homogeneity: sum(Component CVaR_i) == CVaR
@@ -2686,7 +3204,7 @@ def test_quantum_portfolio_cvar_decomposer_euler_additivity_and_iqae() -> None:
 
 
 def test_universal_hybrid_bridge_quasiprobability_circuit_cutting_exact() -> None:
-    """UniversalHybridBridge.cut_and_evaluate reconstructs exact global <O_A x O_B> (< 1e-13) with gamma=3^k."""
+
     from openqml.interop.hybrid_bridge import UniversalHybridBridge
 
     qasm3 = """OPENQASM 3.0;
@@ -2719,8 +3237,12 @@ def test_mps_unlimited_qubit_50q_and_contraction_parity():
     from openqml.sim._mps import MPSBackend
 
     rng = np.random.default_rng(123)
-    left = (rng.standard_normal((8, 2, 12)) + 1j * rng.standard_normal((8, 2, 12))).astype(np.complex128)
-    right = (rng.standard_normal((12, 2, 6)) + 1j * rng.standard_normal((12, 2, 6))).astype(np.complex128)
+    left = (rng.standard_normal((8, 2, 12)) + 1j * rng.standard_normal((8, 2, 12))).astype(
+        np.complex128
+    )
+    right = (rng.standard_normal((12, 2, 6)) + 1j * rng.standard_normal((12, 2, 6))).astype(
+        np.complex128
+    )
     u2 = (rng.standard_normal((2, 2)) + 1j * rng.standard_normal((2, 2))).astype(np.complex128)
     u4 = (rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))).astype(np.complex128)
 
@@ -2786,7 +3308,7 @@ def test_quantum_cir_bond_pricer_feller_and_parity():
 
 
 def test_universal_bridge_batched_value_and_grad():
-    """Verify UniversalHybridBridge.batched_value_and_grad parity for single and multi observables."""
+    "Verify UniversalHybridBridge.batched_value_and_grad parity for single and multi observables."
     import openqml as oq
     from openqml.interop import UniversalHybridBridge
 
@@ -2819,16 +3341,16 @@ ry(a + b) q[1];
 
 
 def test_mps_move_center_step_and_100q_readout_parity():
-    """Verify 100-qubit MPS readout with Householder QR center sweep matches exact NumPy fallback."""
+    "Verify 100-qubit MPS readout with Householder QR center sweep matches exact NumPy fallback."
     import openqml as oq
     from openqml.sim import _mps
     from openqml.sim._mps import MPSBackend
 
     c = oq.Circuit(100)
-    for l in range(4):
+    for layer in range(4):
         for q in range(100):
-            c = c.ry(0.41 + 0.02 * ((q + l) % 11), q)
-        for q in range(l % 2, 99, 2):
+            c = c.ry(0.41 + 0.02 * ((q + layer) % 11), q)
+        for q in range(layer % 2, 99, 2):
             c = c.cx(q, q + 1)
     obs = oq.PauliString("Z" * 100)
     backend = MPSBackend(max_bond_dimension=16, max_discarded_weight=1e-4)
@@ -2845,12 +3367,14 @@ def test_mps_move_center_step_and_100q_readout_parity():
 
 
 def test_iterative_quantum_phase_estimator_exact_dyadic_phase():
-    """Verify 1-ancilla IterativeQuantumPhaseEstimator recovers exact dyadic eigenphases to 10-bit precision."""
+
     from openqml.qml import IterativeQuantumPhaseEstimator, QuantumPhaseEstimationResult
 
     # Exact dyadic phase phi = 5/16 = 0.3125 = 0.0101_2
     phi_true = 5.0 / 16.0
-    u = np.diag([1.0, np.exp(2j * np.pi * phi_true), -1.0, np.exp(2j * np.pi * 0.75)]).astype(np.complex128)
+    u = np.diag([1.0, np.exp(2j * np.pi * phi_true), -1.0, np.exp(2j * np.pi * 0.75)]).astype(
+        np.complex128
+    )
     psi = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.complex128)
     iqpe = IterativeQuantumPhaseEstimator(num_bits=10)
     res = iqpe.estimate(u, psi)
@@ -2862,22 +3386,39 @@ def test_iterative_quantum_phase_estimator_exact_dyadic_phase():
 
 
 def test_quantum_dupire_local_vol_pricer_flat_smile_and_skew():
-    """Verify QuantumDupireLocalVolPricer reduces to Black-Scholes on flat smile and converges with IQAE."""
+
     from openqml.finance import QuantumDupireLocalVolPricer, QuantumLocalVolResult
 
-    pricer = QuantumDupireLocalVolPricer(num_price_qubits=5, time_steps=20, epsilon=0.02, shots_per_round=128, seed=7)
+    pricer = QuantumDupireLocalVolPricer(
+        num_price_qubits=5, time_steps=20, epsilon=0.02, shots_per_round=128, seed=7
+    )
     # 1. Flat smile: Dupire local vol must equal atm_vol everywhere
     lv_flat = pricer.dupire_local_vol(
         spot=100.0, strike=105.0, rate=0.03, div=0.0, tau=0.5, atm_vol=0.22, skew=0.0, smile=0.0
     )
     assert abs(lv_flat - 0.22) < 1e-3
 
-    # 2. Skewed smile: IQAE price tracks discrete Fokker-Planck exact price and respects Put-Call Parity
+    # 2. Skewed smile: IQAE price tracks discrete Fokker-Planck exact price and respects Put-Call
+    # Parity
     call_res = pricer.price_option(
-        spot=100.0, strike=100.0, rate=0.04, maturity=0.5, atm_vol=0.20, skew=-0.12, smile=0.04, option_type="call"
+        spot=100.0,
+        strike=100.0,
+        rate=0.04,
+        maturity=0.5,
+        atm_vol=0.20,
+        skew=-0.12,
+        smile=0.04,
+        option_type="call",
     )
     put_res = pricer.price_option(
-        spot=100.0, strike=100.0, rate=0.04, maturity=0.5, atm_vol=0.20, skew=-0.12, smile=0.04, option_type="put"
+        spot=100.0,
+        strike=100.0,
+        rate=0.04,
+        maturity=0.5,
+        atm_vol=0.20,
+        skew=-0.12,
+        smile=0.04,
+        option_type="put",
     )
     assert isinstance(call_res, QuantumLocalVolResult)
     assert call_res.min_local_vol < call_res.max_local_vol
@@ -2915,17 +3456,17 @@ ry(b) q[1];
 
 
 def test_mps_transfer_left_100q_tfim_hamiltonian_parity():
-    """Verify C99 mps_transfer_left 100q TFIM Hamiltonian (199 Pauli terms) matches NumPy fallback."""
+    "Verify C99 mps_transfer_left 100q TFIM Hamiltonian (199 Pauli terms) matches NumPy fallback."
     import openqml as oq
     from openqml.sim import _mps, _mps_readout
     from openqml.sim._mps import MPSBackend
 
     nq = 100
     c = oq.Circuit(nq)
-    for l in range(4):
+    for layer in range(4):
         for q in range(nq):
-            c = c.ry(0.35 + 0.01 * ((q + l) % 9), q)
-        for q in range(l % 2, nq - 1, 2):
+            c = c.ry(0.35 + 0.01 * ((q + layer) % 9), q)
+        for q in range(layer % 2, nq - 1, 2):
             c = c.cx(q, q + 1)
     terms = []
     for q in range(nq - 1):
@@ -2946,7 +3487,12 @@ def test_mps_transfer_left_100q_tfim_hamiltonian_parity():
     try:
         res_np = backend.readout(c, observables=(ham,))
     finally:
-        _mps._MPS_1Q_C, _mps._MPS_2Q_C, _mps._MPS_MOVE_C, _mps_readout._MPS_TRANSFER_C = s1, s2, s3, st
+        _mps._MPS_1Q_C, _mps._MPS_2Q_C, _mps._MPS_MOVE_C, _mps_readout._MPS_TRANSFER_C = (
+            s1,
+            s2,
+            s3,
+            st,
+        )
 
     assert abs(float(res_c.values[0]) - float(res_np.values[0])) < 1e-11
 
@@ -2955,6 +3501,7 @@ def test_torch_and_jax_quantum_layer_native_jvp_hvp_value_and_grad_parity():
     """Verify native PyTorch and JAX QuantumLayer jvp, value_and_grad, and Pearlmutter hvp agree."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
+
     import openqml as oq
     from openqml.qml.interfaces.jax import QuantumLayer as JaxQL
     from openqml.qml.interfaces.torch import QuantumLayer as TorchQL
@@ -2963,7 +3510,13 @@ def test_torch_and_jax_quantum_layer_native_jvp_hvp_value_and_grad_parity():
     circ = oq.Circuit(2).ry(x0, 0).ry(w0, 0).cx(0, 1).rz(w1, 1).ry(w0 + w1, 1)
     obs = [oq.PauliString("ZZ"), oq.PauliString("XI")]
 
-    tql = TorchQL(circ, observables=obs, input_parameters=("x0",), weight_parameters=("w0", "w1"), dtype=torch.float64)
+    tql = TorchQL(
+        circ,
+        observables=obs,
+        input_parameters=("x0",),
+        weight_parameters=("w0", "w1"),
+        dtype=torch.float64,
+    )
     jql = JaxQL(circ, observables=obs, input_parameters=("x0",), weight_parameters=("w0", "w1"))
 
     w_np = np.array([0.35, -0.45], dtype=np.float64)
@@ -2972,7 +3525,9 @@ def test_torch_and_jax_quantum_layer_native_jvp_hvp_value_and_grad_parity():
     dx_np = np.array([[0.2], [-0.3]], dtype=np.float64)
 
     # 1. Native JVP parity
-    tp, td = tql.jvp(torch.tensor(w_np), torch.tensor(x_np), torch.tensor(dw_np), torch.tensor(dx_np))
+    tp, td = tql.jvp(
+        torch.tensor(w_np), torch.tensor(x_np), torch.tensor(dw_np), torch.tensor(dx_np)
+    )
     jp, jd = jql.jvp(jnp.array(w_np), jnp.array(x_np), jnp.array(dw_np), jnp.array(dx_np))
     np.testing.assert_allclose(tp.detach().numpy(), np.asarray(jp), atol=1e-5)
     np.testing.assert_allclose(td.detach().numpy(), np.asarray(jd), atol=1e-5)
@@ -2986,7 +3541,9 @@ def test_torch_and_jax_quantum_layer_native_jvp_hvp_value_and_grad_parity():
 
     # 3. Native Pearlmutter HVP parity (also under jax.jit)
     thv = tql.hvp(torch.tensor(w_np), torch.tensor(x_np), torch.tensor(dw_np))
-    jhv = jax.jit(lambda ww, xx, vv: jql.hvp(ww, xx, vv))(jnp.array(w_np), jnp.array(x_np), jnp.array(dw_np))
+    jhv = jax.jit(lambda ww, xx, vv: jql.hvp(ww, xx, vv))(
+        jnp.array(w_np), jnp.array(x_np), jnp.array(dw_np)
+    )
     np.testing.assert_allclose(thv.detach().numpy(), np.asarray(jhv), atol=1e-5)
 
 
@@ -2996,10 +3553,17 @@ def test_mps_quantum_layer_hvp_matches_dense_hessian():
     from openqml.qml.interfaces.torch import QuantumLayer as TorchQL
     from openqml.qml.mps_layer import MPSQuantumLayer, build_mps_brickwall_circuit
 
-    circ, in_p, w_p = build_mps_brickwall_circuit(num_qubits=4, depth=1, input_dim=2, entangler="rzz")
+    circ, in_p, w_p = build_mps_brickwall_circuit(
+        num_qubits=4, depth=1, input_dim=2, entangler="rzz"
+    )
     obs = [oq.PauliString("ZIII"), oq.PauliString("IIZI")]
     mps_layer = MPSQuantumLayer(
-        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16, dtype=torch.float64
+        circ,
+        obs,
+        input_parameters=in_p,
+        weight_parameters=w_p,
+        max_bond_dimension=16,
+        dtype=torch.float64,
     )
     dense_layer = TorchQL(
         circ, observables=obs, input_parameters=in_p, weight_parameters=w_p, dtype=torch.float64
@@ -3014,9 +3578,10 @@ def test_mps_quantum_layer_hvp_matches_dense_hessian():
 
 
 def test_torch_and_jax_quantum_layer_jacobian_and_gauss_newton_vp_parity():
-    """Verify native PyTorch and JAX QuantumLayer jacobian and PSD gauss_newton_vp agree with J^T J v."""
+
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
+
     import openqml as oq
     from openqml.qml.interfaces.jax import QuantumLayer as JaxQL
     from openqml.qml.interfaces.torch import QuantumLayer as TorchQL
@@ -3025,7 +3590,13 @@ def test_torch_and_jax_quantum_layer_jacobian_and_gauss_newton_vp_parity():
     circ = oq.Circuit(2).ry(x0, 0).ry(w0, 0).cx(0, 1).rz(w1, 1).ry(w0 + w1, 1)
     obs = [oq.PauliString("ZZ"), oq.PauliString("XI")]
 
-    tql = TorchQL(circ, observables=obs, input_parameters=("x0",), weight_parameters=("w0", "w1"), dtype=torch.float64)
+    tql = TorchQL(
+        circ,
+        observables=obs,
+        input_parameters=("x0",),
+        weight_parameters=("w0", "w1"),
+        dtype=torch.float64,
+    )
     jql = JaxQL(circ, observables=obs, input_parameters=("x0",), weight_parameters=("w0", "w1"))
 
     w_np = np.array([0.35, -0.45], dtype=np.float64)
@@ -3040,7 +3611,11 @@ def test_torch_and_jax_quantum_layer_jacobian_and_gauss_newton_vp_parity():
     j_flat = jac_t.reshape(-1, 2)
     gn_ref = j_flat.T @ (j_flat @ v_np)
 
-    gn_t = tql.gauss_newton_vp(torch.tensor(w_np), torch.tensor(x_np), torch.tensor(v_np)).detach().numpy()
+    gn_t = (
+        tql.gauss_newton_vp(torch.tensor(w_np), torch.tensor(x_np), torch.tensor(v_np))
+        .detach()
+        .numpy()
+    )
     gn_j = np.asarray(
         jax.jit(lambda ww, xx, vv: jql.gauss_newton_vp(ww, xx, vv))(
             jnp.array(w_np), jnp.array(x_np), jnp.array(v_np)
@@ -3053,15 +3628,20 @@ def test_torch_and_jax_quantum_layer_jacobian_and_gauss_newton_vp_parity():
 
 def test_jax_mps_hvp_matches_dense_hessian():
     """Verify unlimited-qubit jax_mps_hvp matches exact dense second-order HVP."""
-    jax = pytest.importorskip("jax")
+    pytest.importorskip("jax")
     import jax.numpy as jnp
+
     import openqml as oq
     from openqml.qml.interfaces.jax import QuantumLayer as JaxQL
     from openqml.qml.mps_layer import build_mps_brickwall_circuit, jax_mps_hvp, jax_mps_layer
 
-    circ, in_p, w_p = build_mps_brickwall_circuit(num_qubits=4, depth=1, input_dim=2, entangler="rzz")
+    circ, in_p, w_p = build_mps_brickwall_circuit(
+        num_qubits=4, depth=1, input_dim=2, entangler="rzz"
+    )
     obs = [oq.PauliString("ZIII"), oq.PauliString("IIZI")]
-    apply_mps = jax_mps_layer(circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16)
+    apply_mps = jax_mps_layer(
+        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16
+    )
     jql = JaxQL(circ, observables=obs, input_parameters=in_p, weight_parameters=w_p)
 
     x_j = jnp.array([[0.3, -0.4]], dtype=jnp.float32)
@@ -3074,14 +3654,20 @@ def test_jax_mps_hvp_matches_dense_hessian():
 
 
 def test_mixed_precision_bfloat16_and_dynamic_control_flow():
-    """Verify bfloat16/autocast across MPSQuantumLayer & UniversalHybridBridge, plus dynamic control flow."""
+
     import openqml as oq
     from openqml.interop import UniversalHybridBridge
     from openqml.qml.mps_layer import MPSQuantumLayer, build_mps_brickwall_circuit
 
     # 1. MPSQuantumLayer under torch.bfloat16 + torch.amp.autocast
     mc, in_p, w_p = build_mps_brickwall_circuit(num_qubits=4, depth=1, input_dim=2, entangler="rzz")
-    mps_l = MPSQuantumLayer(mc, [oq.PauliString("ZIII")], input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=8)
+    mps_l = MPSQuantumLayer(
+        mc,
+        [oq.PauliString("ZIII")],
+        input_parameters=in_p,
+        weight_parameters=w_p,
+        max_bond_dimension=8,
+    )
     x_bf = torch.tensor([[0.3, -0.4]], dtype=torch.bfloat16, requires_grad=True)
     with torch.amp.autocast("cpu", dtype=torch.bfloat16):
         y_bf = mps_l(x_bf)
@@ -3116,11 +3702,12 @@ ry(a) q[0];
     assert sum(counts.values()) == 128
 
 
-
 def test_triton_gpu_tape_and_phase_table_no_aliasing() -> None:
     """Verify Triton GPU flat 1D np.ndarray tape dispatch and zero in-place state aliasing."""
     import os
+
     import torch
+
     from openqml.sim import _triton_kernels as tk
 
     if not (torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1"):
@@ -3131,9 +3718,13 @@ def test_triton_gpu_tape_and_phase_table_no_aliasing() -> None:
     dim = 1 << n_qubits
     psi = rng.normal(size=dim) + 1j * rng.normal(size=dim)
     psi /= np.linalg.norm(psi)
-    u1 = np.array([[np.cos(0.3), -1j * np.sin(0.3)], [-1j * np.sin(0.3), np.cos(0.3)]], dtype=np.complex128)
+    u1 = np.array(
+        [[np.cos(0.3), -1j * np.sin(0.3)], [-1j * np.sin(0.3), np.cos(0.3)]], dtype=np.complex128
+    )
     u2 = np.eye(4, dtype=np.complex128)
-    u2[2:, 2:] = np.array([[np.cos(0.5), -np.sin(0.5)], [np.sin(0.5), np.cos(0.5)]], dtype=np.complex128)
+    u2[2:, 2:] = np.array(
+        [[np.cos(0.5), -np.sin(0.5)], [np.sin(0.5), np.cos(0.5)]], dtype=np.complex128
+    )
 
     arities = np.array([1, 2], dtype=np.int32)
     qubits4 = np.array([[0, -1, -1, -1], [1, 2, -1, -1]], dtype=np.int32)
@@ -3142,7 +3733,9 @@ def test_triton_gpu_tape_and_phase_table_no_aliasing() -> None:
     inv_mats = np.concatenate([u1.conj().T.ravel(), u2.conj().T.ravel()]).astype(np.complex128)
     offsets = np.array([0, 4], dtype=np.int64)
 
-    out_after_g0 = tk.launch_gate(torch.from_numpy(psi.copy()), torch.from_numpy(u1), (0,), n_qubits).numpy()
+    out_after_g0 = tk.launch_gate(
+        torch.from_numpy(psi.copy()), torch.from_numpy(u1), (0,), n_qubits
+    ).numpy()
     out = tk.launch_gate_tape(torch.from_numpy(psi.copy()), arities, qubits4, flat_mats, offsets)
     assert np.isfinite(out.numpy()).all()
     assert abs(np.linalg.norm(out.numpy()) - 1.0) < 1e-12
@@ -3166,7 +3759,9 @@ def test_triton_gpu_tape_and_phase_table_no_aliasing() -> None:
     phases = np.exp(1j * rng.uniform(-np.pi, np.pi, size=4)).astype(np.complex128)
     orig = torch.from_numpy(psi.copy()).contiguous()
     snap = orig.clone()
-    phased = tk.launch_apply_phase_table(orig, np.array([0, 2], dtype=np.int32), torch.from_numpy(phases))
+    phased = tk.launch_apply_phase_table(
+        orig, np.array([0, 2], dtype=np.int32), torch.from_numpy(phases)
+    )
     assert torch.equal(orig, snap)
     assert abs(np.linalg.norm(phased.numpy()) - 1.0) < 1e-12
 
@@ -3179,11 +3774,14 @@ def test_qiskit_estimator_v2_and_ebm_paulis_regression() -> None:
     from openqml.sim import expectation
 
     c = oq.Circuit(3).ry(0.4, 0).ry(-0.7, 1).ry(1.1, 2).cx(0, 1).cx(1, 2).rz(0.25, 1)
-    obs = oq.Hamiltonian((PauliString("ZII", 1.0), PauliString("ZIZ", 0.5), PauliString("IXI", -0.3)))
+    obs = oq.Hamiltonian(
+        (PauliString("ZII", 1.0), PauliString("ZIZ", 0.5), PauliString("IXI", -0.3))
+    )
     exact = float(expectation(c, obs))
 
     try:
         from qiskit.primitives import StatevectorEstimator
+
         from openqml.interop.providers import QiskitEstimatorBackend
 
         backend = QiskitEstimatorBackend(StatevectorEstimator())
@@ -3193,6 +3791,16 @@ def test_qiskit_estimator_v2_and_ebm_paulis_regression() -> None:
         pass
 
     from openqml.qml.ebm import PauliTerm as EBMPauliTerm
-    qbm = QuantumBoltzmannMachine(n_visible=2, n_hidden=0, observables=(EBMPauliTerm("ZI", 0.5), EBMPauliTerm("ZZ", 0.3)), seed=7)
+
+    qbm = QuantumBoltzmannMachine(
+        n_visible=2,
+        n_hidden=0,
+        observables=(EBMPauliTerm("ZI", 0.5), EBMPauliTerm("ZZ", 0.3)),
+        seed=7,
+    )
     H = qbm.build_hamiltonian()
-    assert H.shape == (4, 4) and np.allclose(H, H.conj().T) and np.isfinite(qbm.free_energy(np.array([1.0, 0.0])))
+    assert (
+        H.shape == (4, 4)
+        and np.allclose(H, H.conj().T)
+        and np.isfinite(qbm.free_energy(np.array([1.0, 0.0])))
+    )

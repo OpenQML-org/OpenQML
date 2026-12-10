@@ -8,10 +8,10 @@ import inspect
 import io
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -132,14 +132,24 @@ def test_zero_physics_api_contracts_and_fields() -> None:
 
     opt = oq.QuantPortfolioOptimizer(risk_aversion=1.0, max_weight=0.6, cardinality=2, seed=42)
     alloc = opt.optimize(returns)
-    for attr in ("weights", "expected_return", "volatility", "sharpe", "cvar_95", "effective_n", "summary"):
+    for attr in (
+        "weights",
+        "expected_return",
+        "volatility",
+        "sharpe",
+        "cvar_95",
+        "effective_n",
+        "summary",
+    ):
         assert hasattr(alloc, attr)
 
     bt = opt.backtest(returns, rebalance_every=20, lookback=60)
     for attr in ("cumulative_return", "sharpe", "max_drawdown", "avg_turnover"):
         assert hasattr(bt, attr)
 
-    risk = oq.QuantRiskEstimator(confidence=0.95, n_paths=512, seed=42).estimate(returns @ alloc.weights)
+    risk = oq.QuantRiskEstimator(confidence=0.95, n_paths=512, seed=42).estimate(
+        returns @ alloc.weights
+    )
     for attr in ("var", "cvar", "volatility", "tail_ratio", "qmc_std_error", "confidence"):
         assert hasattr(risk, attr)
 

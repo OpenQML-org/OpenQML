@@ -321,10 +321,14 @@ def _differentiate(value, name):
             elif current.op == "div":
                 result = (da * b - a * db) / b**2
             else:
-                db_val = (db.constant if db.is_affine else db.evaluate({})) if _constant(db) else None
+                db_val = (
+                    (db.constant if db.is_affine else db.evaluate({})) if _constant(db) else None
+                )
                 b_val = (b.constant if b.is_affine else b.evaluate({})) if _constant(b) else None
                 a_val = (a.constant if a.is_affine else a.evaluate({})) if _constant(a) else None
-                da_val = (da.constant if da.is_affine else da.evaluate({})) if _constant(da) else None
+                da_val = (
+                    (da.constant if da.is_affine else da.evaluate({})) if _constant(da) else None
+                )
                 if db_val == 0:
                     if b_val == 0:
                         result = expression(0)
@@ -358,10 +362,7 @@ class Expression:
 
     def __repr__(self) -> str:
         if self.op is None:
-            return (
-                f"Expression(terms={self.terms!r}, constant={self.constant!r}, "
-                f"op=None, args=())"
-            )
+            return f"Expression(terms={self.terms!r}, constant={self.constant!r}, op=None, args=())"
         rendered: dict[int, str] = {}
         for current in _postorder((self,)):
             if current.op is None:

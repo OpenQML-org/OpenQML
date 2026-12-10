@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import time
 
 import numpy as np
 
@@ -19,13 +19,17 @@ from ..ir.observables import (
     _pauli_sites,
     _pauli_terms,
 )
-from .dense import _TensorOps, _gate_matrix
+from .dense import _gate_matrix, _TensorOps
 from .subspace_sim import _normalize_scalar_bindings
 from .tensor_ops import (
     ContractionCostReport,
     TensorContractionOptimizer,
     _PlannedPath,
+)
+from .tensor_ops import (
     _contract_pair as _ops_contract_pair,
+)
+from .tensor_ops import (
     _execute_planned_path as _ops_execute_planned_path,
 )
 
@@ -105,7 +109,9 @@ class TensorNetworkSimulator:
         try:
             self.dtype = np.dtype(dtype)
         except (TypeError, ValueError) as exc:
-            raise ValidationError("TensorNetworkSimulator dtype must be complex64 or complex128.") from exc
+            raise ValidationError(
+                "TensorNetworkSimulator dtype must be complex64 or complex128."
+            ) from exc
         if self.dtype not in (np.dtype("complex64"), np.dtype("complex128")):
             raise ValidationError("TensorNetworkSimulator dtype must be complex64 or complex128.")
         if max_intermediate_dim is not None:
@@ -141,9 +147,7 @@ class TensorNetworkSimulator:
         self._tensor_ops = _TensorOps()
         self._ket0 = np.array([1.0, 0.0], dtype=self.dtype)
         self._ket1 = np.array([0.0, 1.0], dtype=self.dtype)
-        self._pauli_mats = {
-            k: v.astype(self.dtype, copy=False) for k, v in _PAULI_MATRICES.items()
-        }
+        self._pauli_mats = {k: v.astype(self.dtype, copy=False) for k, v in _PAULI_MATRICES.items()}
 
     def _contract_network(
         self,
@@ -160,9 +164,13 @@ class TensorNetworkSimulator:
             max_memory_bytes=budget,
             itemsize=int(self.dtype.itemsize),
         )
-        if self.max_intermediate_dim is not None and planned.max_intermediate_dim > self.max_intermediate_dim:
+        if (
+            self.max_intermediate_dim is not None
+            and planned.max_intermediate_dim > self.max_intermediate_dim
+        ):
             raise ValidationError(
-                f"Contraction intermediate dimension {planned.max_intermediate_dim} exceeds limit {self.max_intermediate_dim}."
+                f"Contraction intermediate dimension {planned.max_intermediate_dim} "
+                f"exceeds limit {self.max_intermediate_dim}."
             )
         if not planned.sliced_indices:
             val_arr = _ops_execute_planned_path(tensors, edges_list, planned)
@@ -217,7 +225,7 @@ class TensorNetworkSimulator:
             gate_tensor = mat.reshape((2,) * (2 * k))
             in_edges = [wire_edge[q] for q in op.qubits]
             out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges):
+            for q, oe in zip(op.qubits, out_edges, strict=False):
                 wire_edge[q] = oe
             tensors.append(gate_tensor)
             edges_list.append(tuple(out_edges) + tuple(in_edges))
@@ -268,7 +276,7 @@ class TensorNetworkSimulator:
             k = len(op.qubits)
             in_edges = [wire[q] for q in op.qubits]
             out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges):
+            for q, oe in zip(op.qubits, out_edges, strict=False):
                 wire[q] = oe
             tensors.append(mat.reshape((2,) * (2 * k)))
             edges_list.append(tuple(out_edges) + tuple(in_edges))
@@ -282,7 +290,7 @@ class TensorNetworkSimulator:
             adj = mat.conj().T.reshape((2,) * (2 * k))
             in_edges = [wire[q] for q in op.qubits]
             out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges):
+            for q, oe in zip(op.qubits, out_edges, strict=False):
                 wire[q] = oe
             tensors.append(adj)
             edges_list.append(tuple(out_edges) + tuple(in_edges))
@@ -350,29 +358,39 @@ class TensorNetworkSimulator:
             if len(out_e) == 1:
                 queue.append(nb)
 
-        cur_tensors = [a for a, ok in zip(arrs, alive) if ok and a is not None]
-        cur_edges = [e for e, ok in zip(edges_arr, alive) if ok]
+        cur_tensors = [a for a, ok in zip(arrs, alive, strict=False) if ok and a is not None]
+        cur_edges = [e for e, ok in zip(edges_arr, alive, strict=False) if ok]
         return cur_tensors, cur_edges, size_dict
 
-    def _parse_bitstring(self, bitstring: str | Sequence[int] | int, num_qubits: int) -> dict[int, int]:
+    def _parse_bitstring(
+        self, bitstring: str | Sequence[int] | int, num_qubits: int
+    ) -> dict[int, int]:
         if isinstance(bitstring, bool):
-            raise ValidationError("bitstring must be a string, sequence of 0/1, or integer (not bool).")
+            raise ValidationError(
+                "bitstring must be a string, sequence of 0/1, or integer (not bool)."
+            )
         if isinstance(bitstring, (int, np.integer)):
             bit_int = int(bitstring)
             if bit_int < 0 or bit_int >= (1 << num_qubits):
-                raise ValidationError(f"bitstring integer {bit_int} out of range for {num_qubits} qubits.")
+                raise ValidationError(
+                    f"bitstring integer {bit_int} out of range for {num_qubits} qubits."
+                )
             s = f"{bit_int:0{num_qubits}b}"
             return {q: int(ch) for q, ch in enumerate(s)}
         if isinstance(bitstring, str):
             if len(bitstring) != num_qubits or set(bitstring) - {"0", "1"}:
-                raise ValidationError(f"bitstring must be a length-{num_qubits} string of '0' and '1'.")
+                raise ValidationError(
+                    f"bitstring must be a length-{num_qubits} string of '0' and '1'."
+                )
             return {q: int(ch) for q, ch in enumerate(bitstring)}
         if isinstance(bitstring, Sequence):
             if len(bitstring) != num_qubits or any(
                 isinstance(b, bool) or not isinstance(b, (int, np.integer)) or int(b) not in (0, 1)
                 for b in bitstring
             ):
-                raise ValidationError(f"bitstring sequence must have length {num_qubits} with values 0 or 1.")
+                raise ValidationError(
+                    f"bitstring sequence must have length {num_qubits} with values 0 or 1."
+                )
             return {q: int(b) for q, b in enumerate(bitstring)}
         raise ValidationError("bitstring must be a string, sequence of 0/1, or integer.")
 
@@ -407,7 +425,7 @@ class TensorNetworkSimulator:
         for op in ops_list:
             in_edges = [wire[q] for q in op.qubits]
             out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges):
+            for q, oe in zip(op.qubits, out_edges, strict=False):
                 wire[q] = oe
             edges_list.append(tuple(out_edges) + tuple(in_edges))
 
@@ -444,7 +462,9 @@ class TensorNetworkSimulator:
         tensors, edges_list, size_dict = self._build_ket_network(
             ops_list, active_qubits, resolved, bra_bits=bra_bits
         )
-        tensors, edges_list, size_dict = self._absorb_rank1_boundaries(tensors, edges_list, size_dict)
+        tensors, edges_list, size_dict = self._absorb_rank1_boundaries(
+            tensors, edges_list, size_dict
+        )
 
         raw_val, plan, _ = self._contract_network(tensors, edges_list, size_dict)
         val = complex(raw_val.item())
@@ -490,7 +510,9 @@ class TensorNetworkSimulator:
         tensors, edges_list, size_dict = self._build_overlap_network(
             ops_a, ops_b, n, resolved_a, resolved_b
         )
-        tensors, edges_list, size_dict = self._absorb_rank1_boundaries(tensors, edges_list, size_dict)
+        tensors, edges_list, size_dict = self._absorb_rank1_boundaries(
+            tensors, edges_list, size_dict
+        )
 
         raw_val, plan, _ = self._contract_network(tensors, edges_list, size_dict)
         val = complex(raw_val.item())
@@ -594,7 +616,7 @@ class TensorNetworkSimulator:
             k = len(op.qubits)
             in_edges = [fwd_wire[q] for q in op.qubits]
             out_edges = [new_edge() for _ in op.qubits]
-            for q, oe in zip(op.qubits, out_edges):
+            for q, oe in zip(op.qubits, out_edges, strict=False):
                 fwd_wire[q] = oe
             tensors.append(mat.reshape((2,) * (2 * k)))
             edges_list.append(tuple(out_edges) + tuple(in_edges))
@@ -617,7 +639,7 @@ class TensorNetworkSimulator:
             adj = mat.conj().T.reshape((2,) * (2 * k))
             in_edges = [bwd_wire[q] for q in qubits]
             out_edges = [new_edge() for _ in qubits]
-            for q, oe in zip(qubits, out_edges):
+            for q, oe in zip(qubits, out_edges, strict=False):
                 bwd_wire[q] = oe
             tensors.append(adj)
             edges_list.append(tuple(out_edges) + tuple(in_edges))
@@ -627,7 +649,9 @@ class TensorNetworkSimulator:
             tensors.append(bra0)
             edges_list.append((bwd_wire[q],))
 
-        tensors, edges_list, size_dict = self._absorb_rank1_boundaries(tensors, edges_list, size_dict)
+        tensors, edges_list, size_dict = self._absorb_rank1_boundaries(
+            tensors, edges_list, size_dict
+        )
         raw_val, plan, _ = self._contract_network(tensors, edges_list, size_dict)
         val = float(np.real(complex(raw_val.item())) * coeff)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -652,8 +676,13 @@ class TensorNetworkSimulator:
         _require_unitary_circuit(circuit)
         if isinstance(observable, str):
             observable = PauliString(observable)
-        if not isinstance(observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)):
-            raise ValidationError("observable must be a PauliString, SparsePauliString, Hamiltonian, or SparseHamiltonian.")
+        if not isinstance(
+            observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)
+        ):
+            raise ValidationError(
+                "observable must be a PauliString, SparsePauliString, Hamiltonian, or "
+                "SparseHamiltonian."
+            )
         resolved = _normalize_scalar_bindings(circuit, bindings)
         ops_list = [op for op in circuit.operations if op.name != "barrier"]
 
@@ -662,11 +691,13 @@ class TensorNetworkSimulator:
         for term in _pauli_terms(observable):
             if isinstance(term, PauliString) and len(term.paulis) != circuit.num_qubits:
                 raise ValidationError(
-                    f"PauliString width {len(term.paulis)} does not match circuit qubits {circuit.num_qubits}."
+                    f"PauliString width {len(term.paulis)} does not match circuit "
+                    f"qubits {circuit.num_qubits}."
                 )
             if isinstance(term, SparsePauliString) and term.num_qubits != circuit.num_qubits:
                 raise ValidationError(
-                    f"SparsePauliString width {term.num_qubits} does not match circuit qubits {circuit.num_qubits}."
+                    f"SparsePauliString width {term.num_qubits} does not match "
+                    f"circuit qubits {circuit.num_qubits}."
                 )
             sites = _pauli_sites(term)
             val, rep = self._expectation_pauli_term(
@@ -684,4 +715,6 @@ class TensorNetworkSimulator:
         bindings: Mapping[str, object] | None = None,
     ) -> np.ndarray:
         """Compute expectation values for a sequence of observables."""
-        return np.array([self.expectation(circuit, ob, bindings) for ob in observables], dtype=np.float64)
+        return np.array(
+            [self.expectation(circuit, ob, bindings) for ob in observables], dtype=np.float64
+        )

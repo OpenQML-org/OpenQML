@@ -161,7 +161,9 @@ def bounded_circuit_json(circuit, maximum, *, indent=2, collect=True):
     maximum = integer(maximum, "max_bytes", 1)
     if indent is not None:
         if isinstance(indent, bool) or not isinstance(indent, (int, str)):
-            raise ValidationError("IR JSON indent must be None, a non-negative integer, or a short string.")
+            raise ValidationError(
+                "IR JSON indent must be None, a non-negative integer, or a short string."
+            )
         if isinstance(indent, int):
             if indent < 0 or indent > 64:
                 raise ValidationError("IR JSON indent must be between 0 and 64.")

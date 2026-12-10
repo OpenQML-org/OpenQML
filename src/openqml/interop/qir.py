@@ -1,4 +1,6 @@
-"""Zero-dependency QIR (Quantum Intermediate Representation / LLVM-IR) Base & Adaptive profile emitter."""
+"""Zero-dependency QIR (Quantum Intermediate Representation / LLVM-IR) Base & Adaptive profile
+emitter.
+"""
 
 from __future__ import annotations
 
@@ -83,7 +85,9 @@ def export_qir(
             src_prog = _preprocess_qasm3_extensions(src_prog)
         circuit = convert(src_prog, target="ir").value
 
-    if not isinstance(entry_name, str) or not re.fullmatch(r"[A-Za-z_.$][A-Za-z0-9_.$]*", entry_name):
+    if not isinstance(entry_name, str) or not re.fullmatch(
+        r"[A-Za-z_.$][A-Za-z0-9_.$]*", entry_name
+    ):
         raise ValidationError(f"entry_name must be a valid LLVM IR identifier; got {entry_name!r}.")
     if profile not in {"base", "adaptive"}:
         raise ValidationError("profile must be 'base' or 'adaptive'.")
@@ -95,13 +99,18 @@ def export_qir(
     lowered_ops: list[Operation] = []
     for op in circuit.operations:
         if op.kraus is not None:
-            raise ValidationError(f"Operation {op.name!r} with Kraus operators is not supported in QIR export.")
+            raise ValidationError(
+                f"Operation {op.name!r} with Kraus operators is not supported in QIR export."
+            )
         if op.condition is not None and op.name != "if_else":
             raise ValidationError(
-                f"Classically conditioned operation {op.name!r} must be represented as 'if_else' for QIR export."
+                f"Classically conditioned operation {op.name!r} must be represented "
+                f"as 'if_else' for QIR export."
             )
         if op.blocks and op.name != "if_else":
-            raise ValidationError(f"Operation {op.name!r} with control blocks is not supported in QIR export.")
+            raise ValidationError(
+                f"Operation {op.name!r} with control blocks is not supported in QIR export."
+            )
         l_ops, _ = _lower_operation(op, _QIR_BASIS)
         lowered_ops.extend(l_ops)
 
@@ -126,13 +135,18 @@ def export_qir(
         for op in ops:
             name = op.name
             if op.kraus is not None:
-                raise ValidationError(f"Operation {name!r} with Kraus operators is not supported in QIR export.")
+                raise ValidationError(
+                    f"Operation {name!r} with Kraus operators is not supported in QIR export."
+                )
             if op.condition is not None and name != "if_else":
                 raise ValidationError(
-                    f"Classically conditioned operation {name!r} must be represented as 'if_else' for QIR export."
+                    f"Classically conditioned operation {name!r} must be represented "
+                    f"as 'if_else' for QIR export."
                 )
             if op.blocks and name != "if_else":
-                raise ValidationError(f"Operation {name!r} with control blocks is not supported in QIR export.")
+                raise ValidationError(
+                    f"Operation {name!r} with control blocks is not supported in QIR export."
+                )
             if name == "id":
                 body.append("  ; id")
             elif name in _QIR_1Q_MAP:
@@ -157,7 +171,9 @@ def export_qir(
                 decls.add("declare void @__quantum__qis__mz__body(%Qubit*, %Result*)")
                 cbit = op.clbits[0] if op.clbits else result_count
                 result_count = max(result_count, cbit + 1)
-                body.append(f"  call void @__quantum__qis__mz__body({_qptr(op.qubits[0])}, {_rptr(cbit)})")
+                body.append(
+                    f"  call void @__quantum__qis__mz__body({_qptr(op.qubits[0])}, {_rptr(cbit)})"
+                )
             elif name == "barrier":
                 body.append("  ; barrier")
             elif name == "if_else":
@@ -171,7 +187,8 @@ def export_qir(
                 then_lbl = _next_label("then")
                 else_lbl = _next_label("else")
                 merge_lbl = _next_label("merge")
-                # Evaluate exact multi-bit equality: AND_k (read_result(bits[k]) == ((target_val >> k) & 1))
+                # Evaluate exact multi-bit equality: AND_k (read_result(bits[k]) == ((target_val >>
+                # k) & 1))
                 cond_vars = []
                 for bit_idx, cbit in enumerate(bits):
                     raw_v = _next_ssa()
@@ -199,7 +216,9 @@ def export_qir(
                 body.append(f"  br label %{merge_lbl}")
                 body.append(f"{merge_lbl}:")
             else:
-                raise ValidationError(f"Operation {name!r} is not supported in QIR {profile} profile export.")
+                raise ValidationError(
+                    f"Operation {name!r} is not supported in QIR {profile} profile export."
+                )
 
     _emit_ops(tuple(lowered_ops))
 
@@ -207,7 +226,9 @@ def export_qir(
     if result_count > 0:
         decls.add("declare void @__quantum__rt__tuple_record_output(i64, i8*)")
         decls.add("declare void @__quantum__rt__result_record_output(%Result*, i8*)")
-        body.append(f"  call void @__quantum__rt__tuple_record_output(i64 {result_count}, i8* null)")
+        body.append(
+            f"  call void @__quantum__rt__tuple_record_output(i64 {result_count}, i8* null)"
+        )
         for r in range(result_count):
             body.append(f"  call void @__quantum__rt__result_record_output({_rptr(r)}, i8* null)")
     body.append("  ret void")

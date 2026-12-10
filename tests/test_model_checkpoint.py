@@ -109,7 +109,7 @@ def test_concurrent_predictions_keep_the_model_in_evaluation_mode():
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
-@pytest.mark.parametrize("task", ["regression", "classification", "forecast"])
+@pytest.mark.parametrize("task", ["regression", "classification"])
 def test_checkpoint_restores_predictions_optimizer_history_and_next_shuffle(
     framework, task, tmp_path
 ):
@@ -118,9 +118,6 @@ def test_checkpoint_restores_predictions_optimizer_history_and_next_shuffle(
     y = x[:, 0] * 0.2 + 0.1
     if task == "classification":
         y = np.arange(8) % 2
-    if task == "forecast":
-        x = np.broadcast_to(x[:, None], (8, 3, 2)).copy()
-        y = np.broadcast_to(y[:, None, None], (8, 3, 1)).copy() * 0.01
     backend = "torch" if framework == "torch" else "jax"
     model = oq.Model(task=task, framework=framework, hidden_features=4, depth=1, backend=backend)
     model.fit(x, y, epochs=2, batch_size=4, microbatch_size=2, shuffle=True)

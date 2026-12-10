@@ -153,7 +153,12 @@ def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int)
         ):
             prev = merged[-1]
             # Case 1: prev has only then_block, op has only else_block
-            if prev.blocks[0].operations and not prev.blocks[1].operations and not op.blocks[0].operations and op.blocks[1].operations:
+            if (
+                prev.blocks[0].operations
+                and not prev.blocks[1].operations
+                and not op.blocks[0].operations
+                and op.blocks[1].operations
+            ):
                 merged[-1] = Operation(
                     "if_else",
                     (),
@@ -162,13 +167,22 @@ def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int)
                 )
                 continue
             # Case 2: prev has only then_block, op also has only then_block -> merge then_blocks
-            if prev.blocks[0].operations and not prev.blocks[1].operations and op.blocks[0].operations and not op.blocks[1].operations:
+            if (
+                prev.blocks[0].operations
+                and not prev.blocks[1].operations
+                and op.blocks[0].operations
+                and not op.blocks[1].operations
+            ):
                 merged[-1] = Operation(
                     "if_else",
                     (),
                     condition=prev.condition,
                     blocks=(
-                        Circuit(num_qubits, prev.blocks[0].operations + op.blocks[0].operations, num_clbits=num_clbits),
+                        Circuit(
+                            num_qubits,
+                            prev.blocks[0].operations + op.blocks[0].operations,
+                            num_clbits=num_clbits,
+                        ),
                         prev.blocks[1],
                     ),
                 )

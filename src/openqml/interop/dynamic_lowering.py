@@ -26,13 +26,17 @@ import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import CHANNEL_GATES, GATES, LOOP_OPERATIONS, Circuit, Operation
-
-_UNSUPPORTED_DYNAMIC_OPS = frozenset(CHANNEL_GATES) | frozenset(LOOP_OPERATIONS) | {
-    "if_else",
-    "classical_set",
-    "index_error",
-}
 from .qasm31 import _emit_ctrl_1q_unitary, _emit_multi_ctrl_1q_unitary, _op_unitary
+
+_UNSUPPORTED_DYNAMIC_OPS = (
+    frozenset(CHANNEL_GATES)
+    | frozenset(LOOP_OPERATIONS)
+    | {
+        "if_else",
+        "classical_set",
+        "index_error",
+    }
+)
 
 _MAX_UNROLL_OPS = 100_000
 _MAX_SOURCE_BYTES = 2_000_000
@@ -94,7 +98,8 @@ _1Q_FIXED_MATRICES: dict[str, np.ndarray] = {
     "t": np.diag([1.0, np.exp(1.0j * math.pi / 4.0)]).astype(np.complex128),
     "tdg": np.diag([1.0, np.exp(-1.0j * math.pi / 4.0)]).astype(np.complex128),
     "sx": np.array([[1.0 + 1.0j, 1.0 - 1.0j], [1.0 - 1.0j, 1.0 + 1.0j]], dtype=np.complex128) / 2.0,
-    "sxdg": np.array([[1.0 - 1.0j, 1.0 + 1.0j], [1.0 + 1.0j, 1.0 - 1.0j]], dtype=np.complex128) / 2.0,
+    "sxdg": np.array([[1.0 - 1.0j, 1.0 + 1.0j], [1.0 + 1.0j, 1.0 - 1.0j]], dtype=np.complex128)
+    / 2.0,
 }
 
 
@@ -183,9 +188,13 @@ def _eval_ast_node(node: ast.AST, env: Mapping[str, int | float], depth: int = 0
         try:
             val = float(_MATH_FUNCS[node.func.id](arg))
         except (OverflowError, ValueError, TypeError) as exc:
-            raise ValidationError(f"Math function {node.func.id!r} failed on {arg!r}: {exc}") from exc
+            raise ValidationError(
+                f"Math function {node.func.id!r} failed on {arg!r}: {exc}"
+            ) from exc
         if not math.isfinite(val):
-            raise ValidationError(f"Math function {node.func.id!r} produced non-finite value {val!r}.")
+            raise ValidationError(
+                f"Math function {node.func.id!r} produced non-finite value {val!r}."
+            )
         return val
     raise ValidationError("Unsupported expression syntax.")
 
@@ -219,7 +228,9 @@ def _eval_int_expr(expr: int | str, env: Mapping[str, int | float], label: str) 
     val = _eval_numeric_expr(expr, env)
     rounded = int(round(val))
     if abs(val - rounded) > 1e-9:
-        raise ValidationError(f"{label} expression {expr!r} did not evaluate to an integer (got {val}).")
+        raise ValidationError(
+            f"{label} expression {expr!r} did not evaluate to an integer (got {val})."
+        )
     if rounded < 0:
         raise ValidationError(f"{label} index must be >= 0; got {rounded}.")
     return rounded
@@ -264,7 +275,9 @@ class DynamicOp:
         if arity is not None and len(qubits) != arity:
             raise ValidationError(f"{norm_name!r} expects {arity} qubit(s); got {len(qubits)}.")
         if len(params) != nparams:
-            raise ValidationError(f"{norm_name!r} expects {nparams} parameter(s); got {len(params)}.")
+            raise ValidationError(
+                f"{norm_name!r} expects {nparams} parameter(s); got {len(params)}."
+            )
         if norm_name == "measure":
             if len(clbits) != 1:
                 raise ValidationError("'measure' requires exactly 1 classical bit.")
@@ -277,14 +290,18 @@ class DynamicOp:
                 raise ValidationError("DynamicOp.matrix must be a complex 2D matrix.") from exc
             dim = 1 << len(qubits)
             if mat.ndim != 2 or mat.shape != (dim, dim):
-                raise ValidationError(f"DynamicOp.matrix must have shape ({dim}, {dim}); got {mat.shape}.")
+                raise ValidationError(
+                    f"DynamicOp.matrix must have shape ({dim}, {dim}); got {mat.shape}."
+                )
             if not np.all(np.isfinite(mat)):
                 raise ValidationError("DynamicOp.matrix contains non-finite entries.")
 
 
 @dataclass(frozen=True)
 class ClassicalAssignOp:
-    """Classical bit assignment ``c[target] = expr`` (boolean/constant subset: 0, 1, ~c[j], c[j] ^ c[k], &, |)."""
+    """Classical bit assignment ``c[target] = expr`` (boolean/constant subset: 0, 1, ~c[j], c[j] ^
+    c[k], &, |).
+    """
 
     target: int | str
     op: str  # "const", "copy", "not", "xor", "and", "or"
@@ -303,15 +320,22 @@ class ClassicalAssignOp:
                 raise ValidationError("Classical constant assignment takes no source clbits.")
         elif self.op in {"copy", "not"}:
             if len(self.sources) != 1:
-                raise ValidationError(f"Classical '{self.op}' assignment requires exactly 1 source clbit.")
+                raise ValidationError(
+                    f"Classical '{self.op}' assignment requires exactly 1 source clbit."
+                )
             object.__setattr__(self, "sources", (_validate_index(self.sources[0], "clbit"),))
         else:
             if len(self.sources) != 2:
-                raise ValidationError(f"Classical '{self.op}' assignment requires exactly 2 source clbits.")
+                raise ValidationError(
+                    f"Classical '{self.op}' assignment requires exactly 2 source clbits."
+                )
             object.__setattr__(
                 self,
                 "sources",
-                (_validate_index(self.sources[0], "clbit"), _validate_index(self.sources[1], "clbit")),
+                (
+                    _validate_index(self.sources[0], "clbit"),
+                    _validate_index(self.sources[1], "clbit"),
+                ),
             )
 
 
@@ -373,7 +397,8 @@ def _validate_statements(stmts: Any, label: str) -> tuple[DynamicStatement, ...]
     for item in out:
         if not isinstance(item, (DynamicOp, ClassicalAssignOp, IfElseBlock, ForLoopBlock)):
             raise ValidationError(
-                f"{label} elements must be DynamicOp, IfElseBlock, or ForLoopBlock; got {type(item).__name__}."
+                f"{label} elements must be DynamicOp, IfElseBlock, or ForLoopBlock; "
+                f"got {type(item).__name__}."
             )
     return out
 
@@ -389,8 +414,12 @@ class DynamicProgramIR:
     creg_name: str = "c"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "num_qubits", _validate_int(self.num_qubits, "num_qubits", minimum=1))
-        object.__setattr__(self, "num_clbits", _validate_int(self.num_clbits, "num_clbits", minimum=0))
+        object.__setattr__(
+            self, "num_qubits", _validate_int(self.num_qubits, "num_qubits", minimum=1)
+        )
+        object.__setattr__(
+            self, "num_clbits", _validate_int(self.num_clbits, "num_clbits", minimum=0)
+        )
         object.__setattr__(self, "operations", _validate_statements(self.operations, "operations"))
         if not isinstance(self.qreg_name, str) or not self.qreg_name.isidentifier():
             raise ValidationError(f"qreg_name must be a valid identifier; got {self.qreg_name!r}.")
@@ -399,7 +428,9 @@ class DynamicProgramIR:
 
     def append(self, stmt: DynamicStatement) -> DynamicProgramIR:
         if not isinstance(stmt, (DynamicOp, ClassicalAssignOp, IfElseBlock, ForLoopBlock)):
-            raise ValidationError(f"Expected DynamicOp/IfElseBlock/ForLoopBlock; got {type(stmt).__name__}.")
+            raise ValidationError(
+                f"Expected DynamicOp/IfElseBlock/ForLoopBlock; got {type(stmt).__name__}."
+            )
         return DynamicProgramIR(
             num_qubits=self.num_qubits,
             num_clbits=self.num_clbits,
@@ -441,7 +472,9 @@ class DynamicProgramIR:
         value: int = 1,
     ) -> DynamicProgramIR:
         return self.append(
-            IfElseBlock(clbit=clbit, value=value, then_ops=tuple(then_ops), else_ops=tuple(else_ops))
+            IfElseBlock(
+                clbit=clbit, value=value, then_ops=tuple(then_ops), else_ops=tuple(else_ops)
+            )
         )
 
     def for_loop(
@@ -453,7 +486,9 @@ class DynamicProgramIR:
         *,
         step: int = 1,
     ) -> DynamicProgramIR:
-        return self.append(ForLoopBlock(var=var, start=start, stop=stop, step=step, body=tuple(body)))
+        return self.append(
+            ForLoopBlock(var=var, start=start, stop=stop, step=step, body=tuple(body))
+        )
 
     @classmethod
     def from_openqasm3(cls, source: str) -> DynamicProgramIR:
@@ -481,6 +516,7 @@ class DynamicLoweringReport:
 
 
 # OpenQASM 3.0 / 3.1 Tokenizer & Recursive-Descent Parser
+
 
 def _strip_qasm_comments(source: str) -> str:
     if not isinstance(source, str):
@@ -552,7 +588,10 @@ class _Qasm3Parser:
     ) -> None:
         if not isinstance(source, str):
             raise ValidationError(f"OpenQASM source must be a string; got {type(source).__name__}.")
-        if len(source) > max_source_bytes or len(source.encode("utf-8", errors="replace")) > max_source_bytes:
+        if (
+            len(source) > max_source_bytes
+            or len(source.encode("utf-8", errors="replace")) > max_source_bytes
+        ):
             raise ValidationError(f"OpenQASM 3 source exceeds max_source_bytes={max_source_bytes}.")
         self.max_register_bits = _validate_int(max_register_bits, "max_register_bits", minimum=1)
         self.max_depth = _validate_int(max_depth, "max_depth", minimum=1)
@@ -591,7 +630,7 @@ class _Qasm3Parser:
             elif depth_p == 0 and depth_b == 0 and ch in stop_chars:
                 break
             self.pos += 1
-        return self.clean[start:self.pos].strip()
+        return self.clean[start : self.pos].strip()
 
     def _expect_char(self, ch: str) -> None:
         self._skip_ws()
@@ -611,7 +650,7 @@ class _Qasm3Parser:
             elif ch == ")":
                 depth -= 1
                 if depth == 0:
-                    expr = self.clean[start:self.pos].strip()
+                    expr = self.clean[start : self.pos].strip()
                     self.pos += 1
                     return expr
             self.pos += 1
@@ -631,7 +670,9 @@ class _Qasm3Parser:
                 idx = _eval_int_expr(idx_expr, {}, kind)
             except ValidationError:
                 if len(idx_expr) > _MAX_EXPR_LENGTH:
-                    raise ValidationError(f"Index expression exceeds {_MAX_EXPR_LENGTH} characters.")
+                    raise ValidationError(
+                        f"Index expression exceeds {_MAX_EXPR_LENGTH} characters."
+                    ) from None
                 try:
                     tree = ast.parse(idx_expr, mode="eval")
                 except (SyntaxError, RecursionError) as exc:
@@ -644,7 +685,9 @@ class _Qasm3Parser:
                     raise
                 return f"({offset}) + ({idx_expr})" if offset != 0 else idx_expr
             if idx >= size:
-                raise ValidationError(f"{kind} index {idx} out of bounds for register {reg_name}[{size}].")
+                raise ValidationError(
+                    f"{kind} index {idx} out of bounds for register {reg_name}[{size}]."
+                )
             return offset + idx
         if re.fullmatch(r"[A-Za-z_]\w*", arg):
             if arg not in regs:
@@ -718,7 +761,9 @@ class _Qasm3Parser:
                 continue
             if re.match(r"(?:while|switch)\b(?![A-Za-z0-9_])", rest):
                 kw = rest.split(None, 1)[0].split("(", 1)[0]
-                raise ValidationError(f"Unsupported OpenQASM 3 control flow {kw!r} in dynamic lowering.")
+                raise ValidationError(
+                    f"Unsupported OpenQASM 3 control flow {kw!r} in dynamic lowering."
+                )
 
             # Regular statement terminated by ';'
             stmt = self._consume_until(";")
@@ -809,7 +854,9 @@ class _Qasm3Parser:
             return (self._parse_for_loop(depth=depth),)
         if re.match(r"(?:while|switch)\b(?![A-Za-z0-9_])", rest):
             kw = rest.split(None, 1)[0].split("(", 1)[0]
-            raise ValidationError(f"Unsupported OpenQASM 3 control flow {kw!r} in dynamic lowering.")
+            raise ValidationError(
+                f"Unsupported OpenQASM 3 control flow {kw!r} in dynamic lowering."
+            )
         stmt = self._consume_until(";")
         self._expect_char(";")
         if not stmt:
@@ -829,11 +876,14 @@ class _Qasm3Parser:
         if not m:
             raise ValidationError(f"Unsupported OpenQASM 3 for-loop syntax: {header!r}.")
         var = m.group(1)
+
         def _eval_signed_int(expr_s: str, label: str) -> int:
             val = _eval_numeric_expr(expr_s, {})
             rounded = int(round(val))
             if abs(val - rounded) > 1e-9:
-                raise ValidationError(f"For-loop {label} expression {expr_s!r} must be an integer (got {val}).")
+                raise ValidationError(
+                    f"For-loop {label} expression {expr_s!r} must be an integer (got {val})."
+                )
             return rounded
 
         range_parts = [p.strip() for p in m.group(2).split(":")]
@@ -869,7 +919,8 @@ class _Qasm3Parser:
             c_refs = self._resolve_reg_group(m_meas_arrow.group(2), self.cregs, "classical")
             if len(q_refs) != len(c_refs):
                 raise ValidationError(
-                    f"Measurement register width mismatch: {len(q_refs)} qubit(s) vs {len(c_refs)} classical bit(s)."
+                    f"Measurement register width mismatch: {len(q_refs)} qubit(s) vs "
+                    f"{len(c_refs)} classical bit(s)."
                 )
             return tuple(
                 DynamicOp(name="measure", qubits=(q_ref,), clbits=(c_ref,))
@@ -883,7 +934,8 @@ class _Qasm3Parser:
             q_refs = self._resolve_reg_group(m_meas_assign.group(2), self.qregs, "quantum")
             if len(q_refs) != len(c_refs):
                 raise ValidationError(
-                    f"Measurement register width mismatch: {len(q_refs)} qubit(s) vs {len(c_refs)} classical bit(s)."
+                    f"Measurement register width mismatch: {len(q_refs)} qubit(s) vs "
+                    f"{len(c_refs)} classical bit(s)."
                 )
             return tuple(
                 DynamicOp(name="measure", qubits=(q_ref,), clbits=(c_ref,))
@@ -902,7 +954,8 @@ class _Qasm3Parser:
                 raise ValidationError("Declare qubits before a barrier statement.")
             return (DynamicOp(name="barrier", qubits=tuple(range(self.num_qubits))),)
 
-        # Classical bit assignment: c[i] = 0|1 | ~c[j] | c[j] ^ c[k] | c[j] & c[k] | c[j] | c[k] | c[j]
+        # Classical bit assignment: c[i] = 0|1 | ~c[j] | c[j] ^ c[k] | c[j] & c[k] | c[j] | c[k] |
+        # c[j]
         if "=" in stmt and "==" not in stmt and "!=" not in stmt:
             lhs_s, rhs_s = stmt.split("=", 1)
             lhs_s, rhs_s = lhs_s.strip(), rhs_s.strip()
@@ -919,7 +972,11 @@ class _Qasm3Parser:
                     op_map = {"^": "xor", "&": "and", "|": "or"}
                     s0 = self._resolve_reg_arg(m_bin.group(1), self.cregs, "classical")
                     s1 = self._resolve_reg_arg(m_bin.group(3), self.cregs, "classical")
-                    return (ClassicalAssignOp(target=target_c, op=op_map[m_bin.group(2)], sources=(s0, s1)),)
+                    return (
+                        ClassicalAssignOp(
+                            target=target_c, op=op_map[m_bin.group(2)], sources=(s0, s1)
+                        ),
+                    )
                 try:
                     src = self._resolve_reg_arg(rhs_s, self.cregs, "classical")
                     return (ClassicalAssignOp(target=target_c, op="copy", sources=(src,)),)
@@ -949,9 +1006,13 @@ class _Qasm3Parser:
                     try:
                         tree = ast.parse(p_raw.strip(), mode="eval")
                     except (SyntaxError, RecursionError) as exc:
-                        raise ValidationError(f"Invalid gate parameter expression {p_raw!r}.") from exc
+                        raise ValidationError(
+                            f"Invalid gate parameter expression {p_raw!r}."
+                        ) from exc
                     has_free_var = any(
-                        isinstance(n, ast.Name) and n.id not in _MATH_CONSTS and n.id not in _MATH_FUNCS
+                        isinstance(n, ast.Name)
+                        and n.id not in _MATH_CONSTS
+                        and n.id not in _MATH_FUNCS
                         for n in ast.walk(tree)
                     )
                     if not has_free_var:
@@ -979,6 +1040,7 @@ class _Qasm3Parser:
 
 # Controlled Gate Lowering Helpers
 
+
 def _dynamic_op_to_static_op(op: DynamicOp, wire_map: Mapping[int, int]) -> Operation:
     phys_qubits = tuple(wire_map[int(q)] for q in op.qubits)
     params = tuple(float(p) for p in op.params)
@@ -988,7 +1050,9 @@ def _dynamic_op_to_static_op(op: DynamicOp, wire_map: Mapping[int, int]) -> Oper
 def _op_1q_matrix(op: DynamicOp) -> np.ndarray:
     if op.name in _1Q_FIXED_MATRICES:
         return _1Q_FIXED_MATRICES[op.name]
-    static_op = Operation(op.name, (0,), params=tuple(float(p) for p in op.params), matrix=op.matrix)
+    static_op = Operation(
+        op.name, (0,), params=tuple(float(p) for p in op.params), matrix=op.matrix
+    )
     return _op_unitary(static_op)
 
 
@@ -1011,7 +1075,9 @@ def _emit_controlled_op(
         if len(phys_qubits) == 1:
             t = phys_qubits[0]
             if c == t:
-                raise ValidationError("Control wire cannot equal target wire in deferred measurement.")
+                raise ValidationError(
+                    "Control wire cannot equal target wire in deferred measurement."
+                )
             if op.name == "id":
                 return []
             if op.name in {"x", "y", "z", "h"}:
@@ -1045,14 +1111,28 @@ def _emit_controlled_op(
                 base_op = DynamicOp(base_name, (op.qubits[1],), params=op.params)
                 return _emit_multi_ctrl_1q_unitary((c, a), b, _op_1q_matrix(base_op))
             if op.name in {"rzz", "rxx", "ryy"}:
-                center = [Operation("cx", (a, b)), Operation("crz", (c, b), params=params), Operation("cx", (a, b))]
+                center = [
+                    Operation("cx", (a, b)),
+                    Operation("crz", (c, b), params=params),
+                    Operation("cx", (a, b)),
+                ]
                 if op.name == "rzz":
                     return center
                 if op.name == "rxx":
                     outer = [Operation("h", (a,)), Operation("h", (b,))]
                     return outer + center + outer
-                before = [Operation("sdg", (a,)), Operation("sdg", (b,)), Operation("h", (a,)), Operation("h", (b,))]
-                after = [Operation("h", (a,)), Operation("h", (b,)), Operation("s", (a,)), Operation("s", (b,))]
+                before = [
+                    Operation("sdg", (a,)),
+                    Operation("sdg", (b,)),
+                    Operation("h", (a,)),
+                    Operation("h", (b,)),
+                ]
+                after = [
+                    Operation("h", (a,)),
+                    Operation("h", (b,)),
+                    Operation("s", (a,)),
+                    Operation("s", (b,)),
+                ]
                 return before + center + after
             if op.name == "iswap":
                 return [
@@ -1063,15 +1143,21 @@ def _emit_controlled_op(
                     Operation("ccx", (c, a, b)),
                     Operation("h", (b,)),
                 ]
-            raise ValidationError(f"Controlled lowering of 2-qubit gate {op.name!r} is not supported.")
+            raise ValidationError(
+                f"Controlled lowering of 2-qubit gate {op.name!r} is not supported."
+            )
 
-        raise ValidationError(f"Controlled lowering of {len(phys_qubits)}-qubit gate {op.name!r} is not supported.")
+        raise ValidationError(
+            f"Controlled lowering of {len(phys_qubits)}-qubit gate {op.name!r} is not supported."
+        )
 
     # Multi-control (nested if-else)
     if len(phys_qubits) == 1:
         t = phys_qubits[0]
         if t in controls:
-            raise ValidationError("Control wire cannot equal target wire in nested deferred measurement.")
+            raise ValidationError(
+                "Control wire cannot equal target wire in nested deferred measurement."
+            )
         if op.name == "id":
             return []
         return _emit_multi_ctrl_1q_unitary(tuple(controls), t, _op_1q_matrix(op))
@@ -1079,7 +1165,9 @@ def _emit_controlled_op(
     if len(phys_qubits) == 2:
         a, b = phys_qubits
         if a in controls or b in controls:
-            raise ValidationError(f"Control wire cannot collide with target {op.name.upper()} wires.")
+            raise ValidationError(
+                f"Control wire cannot collide with target {op.name.upper()} wires."
+            )
         if op.name == "cx":
             return _emit_multi_ctrl_1q_unitary(tuple(controls) + (a,), b, _1Q_FIXED_MATRICES["x"])
         if op.name == "cz":
@@ -1113,8 +1201,18 @@ def _emit_controlled_op(
             if op.name == "rxx":
                 outer = [Operation("h", (a,)), Operation("h", (b,))]
                 return outer + center + outer
-            before = [Operation("sdg", (a,)), Operation("sdg", (b,)), Operation("h", (a,)), Operation("h", (b,))]
-            after = [Operation("h", (a,)), Operation("h", (b,)), Operation("s", (a,)), Operation("s", (b,))]
+            before = [
+                Operation("sdg", (a,)),
+                Operation("sdg", (b,)),
+                Operation("h", (a,)),
+                Operation("h", (b,)),
+            ]
+            after = [
+                Operation("h", (a,)),
+                Operation("h", (b,)),
+                Operation("s", (a,)),
+                Operation("s", (b,)),
+            ]
             return before + center + after
         if op.name == "iswap":
             ctrl_swap = (
@@ -1136,14 +1234,22 @@ def _emit_controlled_op(
 
 # Pure-NumPy Exact Statevector & Projective Collapse Helpers
 
+
 def _gate_matrix_for_sim(op: DynamicOp) -> np.ndarray:
     if op.name in _1Q_FIXED_MATRICES:
         return _1Q_FIXED_MATRICES[op.name]
-    static_op = Operation(op.name, tuple(range(len(op.qubits))), params=tuple(float(p) for p in op.params), matrix=op.matrix)
+    static_op = Operation(
+        op.name,
+        tuple(range(len(op.qubits))),
+        params=tuple(float(p) for p in op.params),
+        matrix=op.matrix,
+    )
     return _op_unitary(static_op)
 
 
-def _apply_unitary_to_state(state: np.ndarray, matrix: np.ndarray, qubits: tuple[int, ...]) -> np.ndarray:
+def _apply_unitary_to_state(
+    state: np.ndarray, matrix: np.ndarray, qubits: tuple[int, ...]
+) -> np.ndarray:
     k = len(qubits)
     if k == 0:
         return state
@@ -1173,6 +1279,7 @@ def _measure_qubit(
 
 
 # Main Lowerer Class
+
 
 class DynamicControlFlowLowerer:
     """Parse, unroll, lower (OpenQASM 3.0 / Deferred Measurement), and simulate dynamic programs."""
@@ -1225,7 +1332,9 @@ class DynamicControlFlowLowerer:
                     if not stmt.body:
                         op_budget[0] += 1
                         if op_budget[0] > self.max_unroll_ops:
-                            raise ValidationError(f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}.")
+                            raise ValidationError(
+                                f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}."
+                            )
                     child_env = dict(env)
                     child_env[stmt.var] = idx
                     body_out, nested_loops = self._unroll_seq(
@@ -1241,38 +1350,69 @@ class DynamicControlFlowLowerer:
             elif isinstance(stmt, ClassicalAssignOp):
                 op_budget[0] += 1
                 if op_budget[0] > self.max_unroll_ops:
-                    raise ValidationError(f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}.")
+                    raise ValidationError(
+                        f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}."
+                    )
                 t_idx = _eval_int_expr(stmt.target, env, "clbit")
                 if t_idx >= num_clbits:
-                    raise ValidationError(f"Classical bit {t_idx} out of bounds for num_clbits={num_clbits}.")
+                    raise ValidationError(
+                        f"Classical bit {t_idx} out of bounds for num_clbits={num_clbits}."
+                    )
                 srcs = tuple(_eval_int_expr(s, env, "clbit") for s in stmt.sources)
                 if any(s >= num_clbits for s in srcs):
-                    raise ValidationError(f"Classical source bit out of bounds for num_clbits={num_clbits}.")
-                out.append(ClassicalAssignOp(target=t_idx, op=stmt.op, value=stmt.value, sources=srcs))
+                    raise ValidationError(
+                        f"Classical source bit out of bounds for num_clbits={num_clbits}."
+                    )
+                out.append(
+                    ClassicalAssignOp(target=t_idx, op=stmt.op, value=stmt.value, sources=srcs)
+                )
             elif isinstance(stmt, IfElseBlock):
                 c_idx = _eval_int_expr(stmt.clbit, env, "clbit")
                 if c_idx >= num_clbits:
-                    raise ValidationError(f"Classical bit {c_idx} out of bounds for num_clbits={num_clbits}.")
+                    raise ValidationError(
+                        f"Classical bit {c_idx} out of bounds for num_clbits={num_clbits}."
+                    )
                 then_out, n_then = self._unroll_seq(
-                    stmt.then_ops, env=env, num_qubits=num_qubits, num_clbits=num_clbits, op_budget=op_budget, depth=depth + 1
+                    stmt.then_ops,
+                    env=env,
+                    num_qubits=num_qubits,
+                    num_clbits=num_clbits,
+                    op_budget=op_budget,
+                    depth=depth + 1,
                 )
                 else_out, n_else = self._unroll_seq(
-                    stmt.else_ops, env=env, num_qubits=num_qubits, num_clbits=num_clbits, op_budget=op_budget, depth=depth + 1
+                    stmt.else_ops,
+                    env=env,
+                    num_qubits=num_qubits,
+                    num_clbits=num_clbits,
+                    op_budget=op_budget,
+                    depth=depth + 1,
                 )
                 loops_unrolled += n_then + n_else
-                out.append(IfElseBlock(clbit=c_idx, value=stmt.value, then_ops=then_out, else_ops=else_out))
+                out.append(
+                    IfElseBlock(clbit=c_idx, value=stmt.value, then_ops=then_out, else_ops=else_out)
+                )
             else:
                 op_budget[0] += 1
                 if op_budget[0] > self.max_unroll_ops:
-                    raise ValidationError(f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}.")
+                    raise ValidationError(
+                        f"Loop unrolling exceeded max_unroll_ops={self.max_unroll_ops}."
+                    )
                 qubits = tuple(_eval_int_expr(q, env, "qubit") for q in stmt.qubits)
                 if any(q >= num_qubits for q in qubits):
-                    raise ValidationError(f"Qubit index out of bounds in {stmt!r} for num_qubits={num_qubits}.")
+                    raise ValidationError(
+                        f"Qubit index out of bounds in {stmt!r} for num_qubits={num_qubits}."
+                    )
                 if len(set(qubits)) != len(qubits):
-                    raise ValidationError(f"Operation {stmt.name!r} cannot target the same qubit twice: {qubits}.")
+                    raise ValidationError(
+                        f"Operation {stmt.name!r} cannot target the same qubit twice: {qubits}."
+                    )
                 clbits = tuple(_eval_int_expr(c, env, "clbit") for c in stmt.clbits)
                 if any(c >= num_clbits for c in clbits):
-                    raise ValidationError(f"Classical bit index out of bounds in {stmt!r} for num_clbits={num_clbits}.")
+                    raise ValidationError(
+                        f"Classical bit index out of bounds in {stmt!r} for "
+                        f"num_clbits={num_clbits}."
+                    )
                 params = tuple(_eval_numeric_expr(p, env) for p in stmt.params)
                 out.append(
                     DynamicOp(
@@ -1296,7 +1436,9 @@ class DynamicControlFlowLowerer:
         ]
         if program.num_clbits > 0:
             lines.append(f"bit[{program.num_clbits}] {program.creg_name};")
-        self._emit_qasm3_block(program.operations, lines, indent="", qreg=program.qreg_name, creg=program.creg_name)
+        self._emit_qasm3_block(
+            program.operations, lines, indent="", qreg=program.qreg_name, creg=program.creg_name
+        )
         return "\n".join(lines) + "\n"
 
     def _emit_qasm3_block(
@@ -1314,14 +1456,17 @@ class DynamicControlFlowLowerer:
         for stmt in stmts:
             if isinstance(stmt, DynamicOp):
                 if stmt.name == "measure":
-                    lines.append(f"{indent}measure {qreg}[{stmt.qubits[0]}] -> {creg}[{stmt.clbits[0]}];")
+                    lines.append(
+                        f"{indent}measure {qreg}[{stmt.qubits[0]}] -> {creg}[{stmt.clbits[0]}];"
+                    )
                 elif stmt.name == "reset":
                     lines.append(f"{indent}reset {qreg}[{stmt.qubits[0]}];")
                 else:
                     q_str = ", ".join(f"{qreg}[{q}]" for q in stmt.qubits)
                     if stmt.params:
                         p_str = ", ".join(
-                            f"{float(p):.12g}" if isinstance(p, (int, float)) else str(p) for p in stmt.params
+                            f"{float(p):.12g}" if isinstance(p, (int, float)) else str(p)
+                            for p in stmt.params
                         )
                         lines.append(f"{indent}{stmt.name}({p_str}) {q_str};")
                     else:
@@ -1335,13 +1480,30 @@ class DynamicControlFlowLowerer:
                     lines.append(f"{indent}{creg}[{stmt.target}] = ~{creg}[{stmt.sources[0]}];")
                 else:
                     sym = {"xor": "^", "and": "&", "or": "|"}[stmt.op]
-                    lines.append(f"{indent}{creg}[{stmt.target}] = {creg}[{stmt.sources[0]}] {sym} {creg}[{stmt.sources[1]}];")
+                    lines.append(
+                        f"{indent}{creg}[{stmt.target}] = {creg}[{stmt.sources[0]}] "
+                        f"{sym} {creg}[{stmt.sources[1]}];"
+                    )
             elif isinstance(stmt, IfElseBlock):
                 lines.append(f"{indent}if ({creg}[{stmt.clbit}] == {stmt.value}) {{")
-                self._emit_qasm3_block(stmt.then_ops, lines, indent=indent + "  ", qreg=qreg, creg=creg, depth=depth + 1)
+                self._emit_qasm3_block(
+                    stmt.then_ops,
+                    lines,
+                    indent=indent + "  ",
+                    qreg=qreg,
+                    creg=creg,
+                    depth=depth + 1,
+                )
                 if stmt.else_ops:
                     lines.append(f"{indent}}} else {{")
-                    self._emit_qasm3_block(stmt.else_ops, lines, indent=indent + "  ", qreg=qreg, creg=creg, depth=depth + 1)
+                    self._emit_qasm3_block(
+                        stmt.else_ops,
+                        lines,
+                        indent=indent + "  ",
+                        qreg=qreg,
+                        creg=creg,
+                        depth=depth + 1,
+                    )
                 lines.append(f"{indent}}}")
             elif isinstance(stmt, ForLoopBlock):
                 if stmt.step == 1:
@@ -1349,10 +1511,14 @@ class DynamicControlFlowLowerer:
                 else:
                     rng = f"[{stmt.start}:{stmt.step}:{stmt.stop}]"
                 lines.append(f"{indent}for int {stmt.var} in {rng} {{")
-                self._emit_qasm3_block(stmt.body, lines, indent=indent + "  ", qreg=qreg, creg=creg, depth=depth + 1)
+                self._emit_qasm3_block(
+                    stmt.body, lines, indent=indent + "  ", qreg=qreg, creg=creg, depth=depth + 1
+                )
                 lines.append(f"{indent}}}")
             else:
-                raise ValidationError(f"Unsupported statement {type(stmt).__name__!r} in OpenQASM 3 export.")
+                raise ValidationError(
+                    f"Unsupported statement {type(stmt).__name__!r} in OpenQASM 3 export."
+                )
 
     def lower_by_deferred_measurement(self, program: DynamicProgramIR) -> Circuit:
         """Lower dynamic control flow to a pure static OpenQML Circuit via Deferred Measurement."""
@@ -1362,7 +1528,9 @@ class DynamicControlFlowLowerer:
     def lower_by_deferred_measurement_with_report(
         self, program: DynamicProgramIR
     ) -> tuple[Circuit, DynamicLoweringReport]:
-        """Lower via Deferred Measurement and return both the static Circuit and DynamicLoweringReport."""
+        """Lower via Deferred Measurement and return both the static Circuit and
+        DynamicLoweringReport.
+        """
         if not isinstance(program, DynamicProgramIR):
             raise ValidationError(f"Expected DynamicProgramIR; got {type(program).__name__}.")
 
@@ -1394,12 +1562,13 @@ class DynamicControlFlowLowerer:
             active_wire_values: Mapping[int, int],
         ) -> None:
             nonlocal next_ancilla
-            for idx, stmt in enumerate(stmts):
+            for _idx, stmt in enumerate(stmts):
                 if isinstance(stmt, DynamicOp):
                     if stmt.name == "measure":
                         if controls:
                             raise ValidationError(
-                                "Mid-circuit measurement inside an active classical branch is not supported in deferred lowering."
+                                "Mid-circuit measurement inside an active classical "
+                                "branch is not supported in deferred lowering."
                             )
                         counters["mid_circuit_measurements"] += 1
                         lq = int(stmt.qubits[0])
@@ -1442,8 +1611,8 @@ class DynamicControlFlowLowerer:
                         static_ops.extend(_emit_controlled_op(stmt, controls, wire_map))
                 elif isinstance(stmt, ClassicalAssignOp):
                     raise ValidationError(
-                        "Cannot losslessly lower runtime ClassicalAssignOp to a static deferred-measurement circuit. "
-                        "Use lower_to_openqasm3() or simulate() for programs with classical bit mutations."
+                        "Cannot lower runtime ClassicalAssignOp to a static deferred-measurement "
+                        "circuit without loss. Use lower_to_openqasm3() or simulate()."
                     )
                 elif isinstance(stmt, IfElseBlock):
                     counters["conditionals_lowered"] += 1
@@ -1480,11 +1649,15 @@ class DynamicControlFlowLowerer:
                             if stmt.value == 1:
                                 static_ops.append(Operation("x", (c_wire,)))
                 else:
-                    raise ValidationError(f"Unsupported statement {type(stmt).__name__!r} in deferred measurement lowering.")
+                    raise ValidationError(
+                        f"Unsupported statement {type(stmt).__name__!r} in deferred "
+                        f"measurement lowering."
+                    )
 
         _lower_stmts(unrolled_ops, (), {})
 
-        # Permute final logical qubits back onto wires 0..num_qubits-1 via SWAPs if any reset moved them
+        # Permute final logical qubits back onto wires 0..num_qubits-1 via SWAPs if any reset moved
+        # them
         current_pos = dict(wire_map)
         inv_pos = {phys: log for log, phys in current_pos.items()}
         for target_wire in range(program.num_qubits):
@@ -1594,7 +1767,9 @@ class DynamicControlFlowLowerer:
                             state = _apply_unitary_to_state(state, _1Q_FIXED_MATRICES["x"], (q,))
                     else:
                         mat = _get_matrix(stmt)
-                        state = _apply_unitary_to_state(state, mat, tuple(int(q) for q in stmt.qubits))
+                        state = _apply_unitary_to_state(
+                            state, mat, tuple(int(q) for q in stmt.qubits)
+                        )
                 elif isinstance(stmt, ClassicalAssignOp):
                     t_c = int(stmt.target)
                     if stmt.op == "const":
@@ -1604,11 +1779,17 @@ class DynamicControlFlowLowerer:
                     elif stmt.op == "not":
                         clbits[t_c] = 1 - int(clbits[int(stmt.sources[0])])
                     elif stmt.op == "xor":
-                        clbits[t_c] = int(clbits[int(stmt.sources[0])]) ^ int(clbits[int(stmt.sources[1])])
+                        clbits[t_c] = int(clbits[int(stmt.sources[0])]) ^ int(
+                            clbits[int(stmt.sources[1])]
+                        )
                     elif stmt.op == "and":
-                        clbits[t_c] = int(clbits[int(stmt.sources[0])]) & int(clbits[int(stmt.sources[1])])
+                        clbits[t_c] = int(clbits[int(stmt.sources[0])]) & int(
+                            clbits[int(stmt.sources[1])]
+                        )
                     elif stmt.op == "or":
-                        clbits[t_c] = int(clbits[int(stmt.sources[0])]) | int(clbits[int(stmt.sources[1])])
+                        clbits[t_c] = int(clbits[int(stmt.sources[0])]) | int(
+                            clbits[int(stmt.sources[1])]
+                        )
                 elif isinstance(stmt, IfElseBlock):
                     if count_stats:
                         stat_counters["conditionals_lowered"] += 1
@@ -1618,7 +1799,9 @@ class DynamicControlFlowLowerer:
                     elif stmt.else_ops:
                         state = _exec_stmts(stmt.else_ops, state, clbits, count_stats=count_stats)
                 else:
-                    raise ValidationError(f"Unsupported statement {type(stmt).__name__!r} in dynamic simulation.")
+                    raise ValidationError(
+                        f"Unsupported statement {type(stmt).__name__!r} in dynamic simulation."
+                    )
             return state
 
         init_state = np.zeros((2,) * n_q, dtype=np.complex128)
@@ -1635,7 +1818,9 @@ class DynamicControlFlowLowerer:
                 probs = np.abs(state.reshape(-1)) ** 2
                 total_p = float(np.sum(probs))
                 if not np.isfinite(total_p) or total_p <= 0.0:
-                    raise ValidationError("Statevector has zero or non-finite norm during dynamic simulation.")
+                    raise ValidationError(
+                        "Statevector has zero or non-finite norm during dynamic simulation."
+                    )
                 probs = probs / total_p
                 idx = int(rng.choice(len(probs), p=probs))
                 bitstring = format(idx, f"0{n_q}b")
@@ -1659,9 +1844,10 @@ class DynamicControlFlowLowerer:
         )
         return sorted_counts, report
 
-
     def expressiveness_report(self, program: DynamicProgramIR) -> dict[str, Any]:
-        """Audit a DynamicProgramIR for classical mutations, control flow, and lossless lowering limits."""
+        """Audit a DynamicProgramIR for classical mutations, control flow, and lossless lowering
+        limits.
+        """
         if not isinstance(program, DynamicProgramIR):
             raise ValidationError(f"Expected DynamicProgramIR; got {type(program).__name__}.")
         has_assign = False
@@ -1709,6 +1895,7 @@ class DynamicControlFlowLowerer:
             "has_measurements": has_mcm,
             "lossless_targets": tuple(lossless_targets),
         }
+
 
 __all__ = [
     "DynamicControlFlowLowerer",

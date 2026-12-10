@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import Any
 
 import numpy as np
@@ -32,7 +32,9 @@ class TTReport:
 
 
 class TensorTrainState:
-    """Matrix Product State (MPS / Tensor-Train) representation with cores (chi_left, 2, chi_right)."""
+    """Matrix Product State (MPS / Tensor-Train) representation with cores (chi_left, 2,
+    chi_right).
+    """
 
     def __init__(
         self,
@@ -50,7 +52,8 @@ class TensorTrainState:
             arr = np.asarray(core)
             if arr.ndim != 3:
                 raise ValidationError(
-                    f"MPS core {idx} must be 3-dimensional (chi_left, d, chi_right), got ndim={arr.ndim}."
+                    f"MPS core {idx} must be 3-dimensional (chi_left, d, chi_right), "
+                    f"got ndim={arr.ndim}."
                 )
             if idx == 0 and arr.shape[0] != 1:
                 raise ValidationError(
@@ -62,7 +65,8 @@ class TensorTrainState:
                 )
             if idx > 0 and validated[-1].shape[2] != arr.shape[0]:
                 raise ValidationError(
-                    f"Bond dimension mismatch between site {idx - 1} ({validated[-1].shape[2]}) and site {idx} ({arr.shape[0]})."
+                    f"Bond dimension mismatch between site {idx - 1} ("
+                    f"{validated[-1].shape[2]}) and site {idx} ({arr.shape[0]})."
                 )
             validated.append(arr)
 
@@ -143,7 +147,9 @@ def _compress_mpo_cores(cores: list[np.ndarray], *, rel_cutoff: float = 1e-14) -
         work[i] = q.reshape(chi_l, d_out, d_in, k)
         c_next = np.ascontiguousarray(work[i + 1])
         _, d_o2, d_i2, chi_r2 = c_next.shape
-        work[i + 1] = (r @ c_next.reshape(chi_r, d_o2 * d_i2 * chi_r2)).reshape(k, d_o2, d_i2, chi_r2)
+        work[i + 1] = (r @ c_next.reshape(chi_r, d_o2 * d_i2 * chi_r2)).reshape(
+            k, d_o2, d_i2, chi_r2
+        )
 
     # Right-to-left SVD sweep
     for i in range(n - 1, 0, -1):
@@ -184,7 +190,9 @@ def _parse_pauli_terms(
         if hasattr(item, "paulis") and hasattr(item, "coefficient"):
             p_str = str(item.paulis)
             coeff = complex(item.coefficient)
-        elif hasattr(item, "sites") and hasattr(item, "coefficient") and hasattr(item, "num_qubits"):
+        elif (
+            hasattr(item, "sites") and hasattr(item, "coefficient") and hasattr(item, "num_qubits")
+        ):
             if int(item.num_qubits) != n_qubits:
                 raise ValidationError(
                     f"SparsePauliString width {item.num_qubits} does not match n_qubits={n_qubits}."
@@ -244,11 +252,13 @@ class TensorTrainOperator:
             arr = np.asarray(core)
             if arr.ndim != 4:
                 raise ValidationError(
-                    f"MPO core {idx} must be 4-dimensional (chi_left, d_out, d_in, chi_right), got ndim={arr.ndim}."
+                    f"MPO core {idx} must be 4-dimensional (chi_left, d_out, d_in, "
+                    f"chi_right), got ndim={arr.ndim}."
                 )
             if arr.shape[1] != arr.shape[2]:
                 raise ValidationError(
-                    f"MPO core {idx} physical dimensions must match, got {arr.shape[1]} vs {arr.shape[2]}."
+                    f"MPO core {idx} physical dimensions must match, got "
+                    f"{arr.shape[1]} vs {arr.shape[2]}."
                 )
             if idx == 0 and arr.shape[0] != 1:
                 raise ValidationError(
@@ -260,7 +270,8 @@ class TensorTrainOperator:
                 )
             if idx > 0 and validated[-1].shape[3] != arr.shape[0]:
                 raise ValidationError(
-                    f"Bond dimension mismatch between MPO site {idx - 1} ({validated[-1].shape[3]}) and site {idx} ({arr.shape[0]})."
+                    f"Bond dimension mismatch between MPO site {idx - 1} ("
+                    f"{validated[-1].shape[3]}) and site {idx} ({arr.shape[0]})."
                 )
             validated.append(arr)
 
@@ -364,9 +375,7 @@ def tt_from_dense(
     else:
         size = int(arr.shape[0])
         if size < 2 or (size & (size - 1)) != 0:
-            raise ValidationError(
-                f"1D statevector length must be a power of 2 >= 2, got {size}."
-            )
+            raise ValidationError(f"1D statevector length must be a power of 2 >= 2, got {size}.")
         n_sites = size.bit_length() - 1
         flat = arr
 
@@ -390,7 +399,7 @@ def tt_from_dense(
             max_rank=max_bond_dim,
             cutoff=cutoff,
         )
-        trunc_err_sq += trunc_err ** 2
+        trunc_err_sq += trunc_err**2
         cores.append(u_trunc)
         chi_left = int(u_trunc.shape[2])
         next_mat = s_trunc[:, None] * vh_trunc
@@ -420,9 +429,7 @@ def tt_inner(tt_a: TensorTrainState, tt_b: TensorTrainState) -> complex:
     if not isinstance(tt_a, TensorTrainState) or not isinstance(tt_b, TensorTrainState):
         raise ValidationError("tt_inner requires two TensorTrainState instances.")
     if tt_a.n_sites != tt_b.n_sites:
-        raise ValidationError(
-            f"Site count mismatch in tt_inner: {tt_a.n_sites} vs {tt_b.n_sites}."
-        )
+        raise ValidationError(f"Site count mismatch in tt_inner: {tt_a.n_sites} vs {tt_b.n_sites}.")
     if tt_a.phys_dims != tt_b.phys_dims:
         raise ValidationError(
             f"Physical dimension mismatch in tt_inner: {tt_a.phys_dims} vs {tt_b.phys_dims}."
@@ -430,7 +437,7 @@ def tt_inner(tt_a: TensorTrainState, tt_b: TensorTrainState) -> complex:
 
     dtype = np.result_type(tt_a.dtype, tt_b.dtype)
     env = np.ones((1, 1), dtype=dtype)  # (a_l, b_l)
-    for core_a, core_b in zip(tt_a.cores, tt_b.cores):
+    for core_a, core_b in zip(tt_a.cores, tt_b.cores, strict=False):
         ca = np.ascontiguousarray(core_a)
         cb = np.ascontiguousarray(core_b)
         a_l, d, a_r = ca.shape
@@ -447,9 +454,7 @@ def tt_add(tt_a: TensorTrainState, tt_b: TensorTrainState) -> TensorTrainState:
     if not isinstance(tt_a, TensorTrainState) or not isinstance(tt_b, TensorTrainState):
         raise ValidationError("tt_add requires two TensorTrainState instances.")
     if tt_a.n_sites != tt_b.n_sites:
-        raise ValidationError(
-            f"Site count mismatch in tt_add: {tt_a.n_sites} vs {tt_b.n_sites}."
-        )
+        raise ValidationError(f"Site count mismatch in tt_add: {tt_a.n_sites} vs {tt_b.n_sites}.")
     if tt_a.phys_dims != tt_b.phys_dims:
         raise ValidationError(
             f"Physical dimension mismatch in tt_add: {tt_a.phys_dims} vs {tt_b.phys_dims}."
@@ -462,7 +467,7 @@ def tt_add(tt_a: TensorTrainState, tt_b: TensorTrainState) -> TensorTrainState:
         return TensorTrainState([core])
 
     cores: list[np.ndarray] = []
-    for idx, (ca, cb) in enumerate(zip(tt_a.cores, tt_b.cores)):
+    for idx, (ca, cb) in enumerate(zip(tt_a.cores, tt_b.cores, strict=False)):
         a_arr = ca.astype(dtype, copy=False)
         b_arr = cb.astype(dtype, copy=False)
         if idx == 0:
@@ -554,7 +559,8 @@ def tt_apply_two_qubit_gate(
         g_mat = np.ascontiguousarray(g_arr)
     else:
         raise ValidationError(
-            f"Two-site gate must have shape ({d12}, {d12}) or ({d1}, {d2}, {d1}, {d2}), got {g_arr.shape}."
+            f"Two-site gate must have shape ({d12}, {d12}) or ({d1}, {d2}, {d1}, {d2}"
+            f"), got {g_arr.shape}."
         )
 
     # Contract adjacent cores -> (chi_l, d1 * d2, chi_r) with a single BLAS GEMM
@@ -618,7 +624,7 @@ def tt_compress(
             max_rank=max_bond_dim,
             cutoff=cutoff,
         )
-        trunc_err_sq += trunc_err ** 2
+        trunc_err_sq += trunc_err**2
         cores[i] = vh_trunc
         c_prev = np.ascontiguousarray(cores[i - 1])
         prev_l, prev_d, prev_r = c_prev.shape
@@ -654,7 +660,7 @@ def tt_apply_mpo(
         raise ValidationError("cutoff must be finite and non-negative.")
 
     new_cores: list[np.ndarray] = []
-    for w_core, a_core in zip(mpo.cores, tt.cores):
+    for w_core, a_core in zip(mpo.cores, tt.cores, strict=False):
         # w_core: (w_l, d_out, d_in, w_r), a_core: (a_l, d_in, a_r)
         w_l, d_out, _, w_r = w_core.shape
         if w_l == 1 and w_r == 1:
@@ -662,7 +668,9 @@ def tt_apply_mpo(
             new_cores.append(np.matmul(w_core[0, :, :, 0], a_core))
         else:
             a_l, _, a_r = a_core.shape
-            contracted = np.tensordot(w_core, a_core, axes=([2], [1]))  # (w_l, d_out, w_r, a_l, a_r)
+            contracted = np.tensordot(
+                w_core, a_core, axes=([2], [1])
+            )  # (w_l, d_out, w_r, a_l, a_r)
             transposed = np.transpose(contracted, (0, 3, 1, 2, 4))
             new_cores.append(transposed.reshape(w_l * a_l, d_out, w_r * a_r))
     out = TensorTrainState(new_cores)
@@ -684,7 +692,9 @@ def tt_expectation(
 ) -> complex:
     """Compute <psi | H_MPO | psi> in O(n * chi^3) without expanding the 2^n statevector."""
     if not isinstance(tt, TensorTrainState) or not isinstance(mpo, TensorTrainOperator):
-        raise ValidationError("tt_expectation requires a TensorTrainState and a TensorTrainOperator.")
+        raise ValidationError(
+            "tt_expectation requires a TensorTrainState and a TensorTrainOperator."
+        )
     if tt.n_sites != mpo.n_sites:
         raise ValidationError(
             f"Site count mismatch in tt_expectation: {tt.n_sites} vs {mpo.n_sites}."
@@ -710,7 +720,7 @@ def tt_expectation(
     # Fast-path for product (bond-1) MPOs: 2D environment, pure BLAS matmul, zero 4D transposes
     if mpo.max_bond_dim == 1:
         env2 = np.ones((1, 1), dtype=dtype)  # (bra_l, ket_l)
-        for a_core, w_core in zip(tt.cores, mpo.cores):
+        for a_core, w_core in zip(tt.cores, mpo.cores, strict=False):
             ac = np.ascontiguousarray(a_core)
             chi_l, d, chi_r = ac.shape
             t1 = (env2 @ ac.reshape(chi_l, d * chi_r)).reshape(chi_l, d, chi_r)
@@ -720,7 +730,7 @@ def tt_expectation(
 
     # General MPO contraction with optimal O(chi^3 * w * d) order and BLAS GEMM
     env = np.ones((1, 1, 1), dtype=dtype)  # (bra_l, mpo_l, ket_l)
-    for a_core, w_core in zip(tt.cores, mpo.cores):
+    for a_core, w_core in zip(tt.cores, mpo.cores, strict=False):
         ac = np.ascontiguousarray(a_core)
         chi_l, d, chi_r = ac.shape
         mpo_l, _, _, mpo_r = w_core.shape
@@ -798,7 +808,10 @@ def _solve_two_site_ground(
     if dim <= 256:
         heff = np.einsum(
             "abk,bfcg,ghdi,jie->afhjkcde",
-            L, W1, W2, R,
+            L,
+            W1,
+            W2,
+            R,
             optimize=True,
         ).reshape(dim, dim)
         heff = 0.5 * (heff + heff.conj().T)
@@ -895,7 +908,7 @@ def tt_dmrg_ground_state(
     total_trunc = 0.0
     prev_e = float("inf")
 
-    for sw in range(sweeps):
+    for _sw in range(sweeps):
         # Rightward sweep: i = 0 .. n-2
         for i in range(n - 1):
             theta = np.einsum("lpc,cqr->lpqr", cores[i], cores[i + 1], optimize=True)

@@ -14,8 +14,9 @@ import os
 import platform
 import time
 import tracemalloc
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -134,17 +135,31 @@ class BenchmarkSuite:
         lines = [
             "### OpenQML Simulator Benchmark",
             "",
-            "| Case | Qubits | Engine | Status | Median (ms) | Fusion Ratio | C Speedup | ExpVal | AbsErr | Pass |",
+            (
+                "| Case | Qubits | Engine | Status | Median (ms) | Fusion Ratio | C "
+                "Speedup | ExpVal | AbsErr | Pass |"
+            ),
             "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |",
         ]
         for r in rows:
             wt = f"{r.wall_time_ms:.2f}" if r.wall_time_ms is not None else "—"
-            fr = f"{r.fusion_compression_ratio:.2f}x" if r.fusion_compression_ratio is not None else "—"
+            fr = (
+                f"{r.fusion_compression_ratio:.2f}x"
+                if r.fusion_compression_ratio is not None
+                else "—"
+            )
             sp = f"{r.speedup_vs_numpy:.2f}x" if r.speedup_vs_numpy is not None else "—"
             ev = f"{r.expectation_value:.6f}" if r.expectation_value is not None else "—"
             ae = f"{r.max_abs_error:.2e}" if r.max_abs_error is not None else "—"
-            ok = "PASS" if r.agreement_passed is True else ("FAIL" if r.agreement_passed is False else "—")
-            lines.append(f"| {r.case_name} | {r.n_qubits} | {r.engine} | {r.status} | {wt} | {fr} | {sp} | {ev} | {ae} | {ok} |")
+            ok = (
+                "PASS"
+                if r.agreement_passed is True
+                else ("FAIL" if r.agreement_passed is False else "—")
+            )
+            lines.append(
+                f"| {r.case_name} | {r.n_qubits} | {r.engine} | {r.status} | {wt} | "
+                f"{fr} | {sp} | {ev} | {ae} | {ok} |"
+            )
         return "\n".join(lines)
 
 
@@ -155,7 +170,9 @@ def _hea_circuit(n: int, depth: int, seed: int):
     c = Circuit(n)
     for _ in range(depth):
         for q in range(n):
-            c = c.ry(float(rng.uniform(-math.pi, math.pi)), q).rz(float(rng.uniform(-math.pi, math.pi)), q)
+            c = c.ry(float(rng.uniform(-math.pi, math.pi)), q).rz(
+                float(rng.uniform(-math.pi, math.pi)), q
+            )
         for q in range(0, n - 1, 2):
             c = c.cx(q, q + 1)
         for q in range(1, n - 1, 2):
@@ -195,7 +212,9 @@ def _z0_obs(n: int):
     return PauliString("Z" + "I" * (n - 1))
 
 
-def _time_call(fn: Callable[[], Any], n_warmup: int, n_repeats: int) -> tuple[Any, list[float], float]:
+def _time_call(
+    fn: Callable[[], Any], n_warmup: int, n_repeats: int
+) -> tuple[Any, list[float], float]:
     for _ in range(n_warmup):
         fn()
     times: list[float] = []
@@ -244,18 +263,26 @@ def run_simulator_benchmark(
     from .errors import ValidationError
     from .runtime.backends import ExecutionOptions
     from .runtime.environment import hardware_summary
+
     try:
         from .sim import _cpu_kernels
     except ImportError:
         _cpu_kernels = None
+    import openqml.sim.dense as dense_mod
+
     from .sim._extended_stabilizer import ExtendedStabilizerPlan
     from .sim._fusion import fuse_circuit_gates
     from .sim._mps import MPSBackend
     from .sim._stabilizer import readouts
     from .sim.dense import expectation
     from .sim.pauli_prop import PauliPropagationPlan
-    from .sim.trajectories import ChannelKind, ChannelSpec, NoiseModel, QuantumTrajectoryPlan, TrajectoryConfig
-    import openqml.sim.dense as dense_mod
+    from .sim.trajectories import (
+        ChannelKind,
+        ChannelSpec,
+        NoiseModel,
+        QuantumTrajectoryPlan,
+        TrajectoryConfig,
+    )
 
     if isinstance(qubit_counts, (str, bytes)):
         raise ValidationError(
@@ -269,13 +296,18 @@ def run_simulator_benchmark(
             "qubit_counts must be a non-empty sequence of positive integers.",
             hint="Pass a tuple or list of integers, e.g. qubit_counts=(6, 8).",
         ) from exc
-    if not qubit_list or any(not isinstance(n, int) or isinstance(n, bool) or n < 1 for n in qubit_list):
+    if not qubit_list or any(
+        not isinstance(n, int) or isinstance(n, bool) or n < 1 for n in qubit_list
+    ):
         raise ValidationError("qubit_counts must be a non-empty sequence of positive integers.")
     if engines is not None:
         if isinstance(engines, (str, bytes)):
             raise ValidationError(
                 "engines must be a sequence of engine names, not a string.",
-                hint="Pass a tuple or list of engine names, e.g. engines=('statevector_c', 'statevector_numpy').",
+                hint=(
+                    "Pass a tuple or list of engine names, e.g. engines=('statevector_c', "
+                    "'statevector_numpy')."
+                ),
             )
         try:
             engines = tuple(engines)
@@ -287,13 +319,31 @@ def run_simulator_benchmark(
         raise ValidationError("n_warmup must be a non-negative integer.")
     if not isinstance(n_repeats, int) or isinstance(n_repeats, bool) or n_repeats < 1:
         raise ValidationError("n_repeats must be a positive integer.")
-    if not isinstance(n_trajectories, int) or isinstance(n_trajectories, bool) or n_trajectories < 1:
+    if (
+        not isinstance(n_trajectories, int)
+        or isinstance(n_trajectories, bool)
+        or n_trajectories < 1
+    ):
         raise ValidationError("n_trajectories must be a positive integer.")
-    if not isinstance(mps_max_bond_dim, int) or isinstance(mps_max_bond_dim, bool) or mps_max_bond_dim < 1:
+    if (
+        not isinstance(mps_max_bond_dim, int)
+        or isinstance(mps_max_bond_dim, bool)
+        or mps_max_bond_dim < 1
+    ):
         raise ValidationError("mps_max_bond_dim must be a positive integer.")
-    if isinstance(pauli_truncation, bool) or not isinstance(pauli_truncation, (int, float)) or not math.isfinite(pauli_truncation) or pauli_truncation < 0:
+    if (
+        isinstance(pauli_truncation, bool)
+        or not isinstance(pauli_truncation, (int, float))
+        or not math.isfinite(pauli_truncation)
+        or pauli_truncation < 0
+    ):
         raise ValidationError("pauli_truncation must be a finite non-negative number.")
-    if isinstance(max_memory_mb, bool) or not isinstance(max_memory_mb, (int, float)) or not math.isfinite(max_memory_mb) or max_memory_mb <= 0:
+    if (
+        isinstance(max_memory_mb, bool)
+        or not isinstance(max_memory_mb, (int, float))
+        or not math.isfinite(max_memory_mb)
+        or max_memory_mb <= 0
+    ):
         raise ValidationError("max_memory_mb must be a finite positive number.")
     if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
         raise ValidationError("seed must be a non-negative integer.")
@@ -301,7 +351,9 @@ def run_simulator_benchmark(
         raise ValidationError("include_noisy must be a boolean.")
     if cases is not None:
         if isinstance(cases, (str, bytes)):
-            raise ValidationError("cases must be a sequence of BenchmarkCase objects, not a string.")
+            raise ValidationError(
+                "cases must be a sequence of BenchmarkCase objects, not a string."
+            )
         try:
             cases = tuple(cases)
         except TypeError as exc:
@@ -333,7 +385,9 @@ def run_simulator_benchmark(
                     circuit_family="random_hea",
                     circuit_factory=_hea_circuit,
                     observable_factory=_z0_obs,
-                    engines=tuple(engines) if engines is not None else ("statevector_c", "statevector_numpy", "mps"),
+                    engines=tuple(engines)
+                    if engines is not None
+                    else ("statevector_c", "statevector_numpy", "mps"),
                 )
             )
             built.append(
@@ -344,7 +398,14 @@ def run_simulator_benchmark(
                     circuit_family="clifford",
                     circuit_factory=_clifford_circuit,
                     observable_factory=_z0_obs,
-                    engines=tuple(engines) if engines is not None else ("statevector_c", "statevector_numpy", "clifford_tableau", "pauli_propagation"),
+                    engines=tuple(engines)
+                    if engines is not None
+                    else (
+                        "statevector_c",
+                        "statevector_numpy",
+                        "clifford_tableau",
+                        "pauli_propagation",
+                    ),
                 )
             )
             built.append(
@@ -355,7 +416,9 @@ def run_simulator_benchmark(
                     circuit_family="near_clifford_t",
                     circuit_factory=_near_clifford_circuit,
                     observable_factory=_z0_obs,
-                    engines=tuple(engines) if engines is not None else ("statevector_c", "statevector_numpy", "extended_stabilizer"),
+                    engines=tuple(engines)
+                    if engines is not None
+                    else ("statevector_c", "statevector_numpy", "extended_stabilizer"),
                 )
             )
             if include_noisy and n <= 12 and (engines is None or "quantum_trajectory" in engines):
@@ -378,7 +441,9 @@ def run_simulator_benchmark(
         circ = case.circuit_factory(case.n_qubits, case.depth, seed + idx)
         obs = case.observable_factory(case.n_qubits)
         raw_gates = len(circ.operations)
-        fused_blocks = fuse_circuit_gates(circ.operations, case.n_qubits, max_qubits=3, fold_constants=True)
+        fused_blocks = fuse_circuit_gates(
+            circ.operations, case.n_qubits, max_qubits=3, fold_constants=True
+        )
         fused_gates = len(fused_blocks)
         fusion_ratio = raw_gates / max(1, fused_gates)
 
@@ -390,8 +455,12 @@ def run_simulator_benchmark(
             if eng == "statevector_c" and not c_active:
                 case_results.append(
                     BenchmarkResult(
-                        case_name=case.name, circuit_family=case.circuit_family, engine=eng,
-                        n_qubits=case.n_qubits, depth=case.depth, status="skipped",
+                        case_name=case.name,
+                        circuit_family=case.circuit_family,
+                        engine=eng,
+                        n_qubits=case.n_qubits,
+                        depth=case.depth,
+                        status="skipped",
                         note="C/OpenMP extension not built",
                     )
                 )
@@ -400,8 +469,12 @@ def run_simulator_benchmark(
             if eng in {"statevector_c", "statevector_numpy"} and sv_mb > max_memory_mb:
                 case_results.append(
                     BenchmarkResult(
-                        case_name=case.name, circuit_family=case.circuit_family, engine=eng,
-                        n_qubits=case.n_qubits, depth=case.depth, status="skipped",
+                        case_name=case.name,
+                        circuit_family=case.circuit_family,
+                        engine=eng,
+                        n_qubits=case.n_qubits,
+                        depth=case.depth,
+                        status="skipped",
                         note="exceeds max_memory_mb",
                     )
                 )
@@ -410,10 +483,12 @@ def run_simulator_benchmark(
             try:
                 err_bound = 0.0
                 if eng == "statevector_c":
-                    def _run():
+
+                    def _run(circ=circ, obs=obs):
                         return float(np.real(expectation(circ, obs)))
                 elif eng == "statevector_numpy":
-                    def _run():
+
+                    def _run(circ=circ, obs=obs):
                         saved = dense_mod._cpu_kernels
                         dense_mod._cpu_kernels = None
                         try:
@@ -421,21 +496,27 @@ def run_simulator_benchmark(
                         finally:
                             dense_mod._cpu_kernels = saved
                 elif eng == "clifford_tableau":
-                    def _run():
+
+                    def _run(circ=circ, obs=obs):
                         return float(readouts(circ, (obs,))[0])
                 elif eng == "extended_stabilizer":
                     plan = ExtendedStabilizerPlan.compile(circ, (obs,), max_non_clifford=8)
-                    def _run():
+
+                    def _run(plan=plan):
                         return float(plan.expectations()[0])
                 elif eng == "mps":
                     mps = MPSBackend(max_bond_dimension=mps_max_bond_dim)
                     opts = ExecutionOptions(max_memory_mb=max_memory_mb)
-                    def _run():
+
+                    def _run(circ=circ, obs=obs, mps=mps, opts=opts):
                         res = mps.readout(circ, (obs,), options=opts)
                         return float(res.values[0]), float(res.absolute_error_bounds[0])
                 elif eng == "pauli_propagation":
-                    pp = PauliPropagationPlan(circ, obs, tau=pauli_truncation, w_max=min(case.n_qubits, 8))
-                    def _run():
+                    pp = PauliPropagationPlan(
+                        circ, obs, tau=pauli_truncation, w_max=min(case.n_qubits, 8)
+                    )
+
+                    def _run(pp=pp):
                         rep = pp.run()
                         return float(rep.expectation), float(rep.eps_trunc_op)
                 elif eng == "quantum_trajectory":
@@ -444,16 +525,27 @@ def run_simulator_benchmark(
                         default_2q=(ChannelSpec(ChannelKind.DEPOLARIZING_2Q, p=0.02),),
                     )
                     qtp = QuantumTrajectoryPlan(
-                        circ, nm, TrajectoryConfig(n_trajectories=n_trajectories, seed=seed + idx, max_memory_mb=max_memory_mb)
+                        circ,
+                        nm,
+                        TrajectoryConfig(
+                            n_trajectories=n_trajectories,
+                            seed=seed + idx,
+                            max_memory_mb=max_memory_mb,
+                        ),
                     )
-                    def _run():
+
+                    def _run(qtp=qtp, obs=obs):
                         rep = qtp.run((obs,))
                         return float(rep.expectations[0]), float(rep.empirical_bernstein_ci[0])
                 else:
                     case_results.append(
                         BenchmarkResult(
-                            case_name=case.name, circuit_family=case.circuit_family, engine=eng,
-                            n_qubits=case.n_qubits, depth=case.depth, status="skipped",
+                            case_name=case.name,
+                            circuit_family=case.circuit_family,
+                            engine=eng,
+                            n_qubits=case.n_qubits,
+                            depth=case.depth,
+                            status="skipped",
                             note=f"Unknown engine {eng!r}",
                         )
                     )
@@ -507,10 +599,15 @@ def run_simulator_benchmark(
                     )
                 )
 
-        # Fall back to statevector_numpy (or first ok engine) if reference_engine was skipped/omitted
+        # Fall back to statevector_numpy (or first ok engine) if reference_engine was
+        # skipped/omitted
         if ref_val is None:
             for r in case_results:
-                if r.status == "ok" and r.engine == "statevector_numpy" and r.expectation_value is not None:
+                if (
+                    r.status == "ok"
+                    and r.engine == "statevector_numpy"
+                    and r.expectation_value is not None
+                ):
                     ref_val = r.expectation_value
                     break
         if ref_val is None:
@@ -523,10 +620,22 @@ def run_simulator_benchmark(
             if r.status != "ok":
                 results.append(r)
                 continue
-            sp = (np_time / max(r.wall_time_ms or 1e-9, 1e-9)) if (r.engine == "statevector_c" and np_time is not None) else None
-            abs_err = abs(r.expectation_value - ref_val) if (ref_val is not None and r.expectation_value is not None) else None
+            sp = (
+                (np_time / max(r.wall_time_ms or 1e-9, 1e-9))
+                if (r.engine == "statevector_c" and np_time is not None)
+                else None
+            )
+            abs_err = (
+                abs(r.expectation_value - ref_val)
+                if (ref_val is not None and r.expectation_value is not None)
+                else None
+            )
             tol = case.atol_overrides.get(r.engine, max(1e-9, (r.error_bound or 0.0) + 1e-9))
-            passed = (math.isfinite(r.expectation_value) and abs_err <= tol) if (abs_err is not None and r.expectation_value is not None) else None
+            passed = (
+                (math.isfinite(r.expectation_value) and abs_err <= tol)
+                if (abs_err is not None and r.expectation_value is not None)
+                else None
+            )
             results.append(
                 BenchmarkResult(
                     **{

@@ -115,7 +115,7 @@ def _generate_pauli_basis(
         for sites in itertools.combinations(range(width), weight):
             for labels in itertools.product(("X", "Y", "Z"), repeat=weight):
                 chars = ["I"] * width
-                for site, label in zip(sites, labels):
+                for site, label in zip(sites, labels, strict=False):
                     chars[site] = label
                 basis.append("".join(chars))
     return tuple(basis)
@@ -129,7 +129,7 @@ def _pauli_commutator_i(p_word: str, q_word: str) -> tuple[float, str] | None:
     """
     phase_mod4 = 0
     out_chars: list[str] = []
-    for p_ch, q_ch in zip(p_word, q_word):
+    for p_ch, q_ch in zip(p_word, q_word, strict=False):
         dp, res = _PAULI_MUL[(p_ch, q_ch)]
         phase_mod4 = (phase_mod4 + dp) & 3
         out_chars.append(res)
@@ -221,7 +221,8 @@ def _extract_hamiltonian_terms(
     else:
         raise ValidationError(
             "hamiltonian must be a DiscoveredHamiltonian, Hamiltonian, SparseHamiltonian, "
-            f"PauliString, SparsePauliString, or Mapping[str, float]; got {type(hamiltonian).__name__}."
+            "PauliString, SparsePauliString, or Mapping[str, float]; "
+            f"got {type(hamiltonian).__name__}."
         )
 
     merged: dict[str, float] = {}
@@ -326,7 +327,11 @@ def _finite_difference_derivative(values: np.ndarray, times: np.ndarray) -> np.n
     ``np.gradient(..., edge_order=2)`` for shorter or non-uniform grids.
     """
     raw_t = np.asarray(times)
-    if raw_t.dtype == np.bool_ or np.iscomplexobj(raw_t) or not np.issubdtype(raw_t.dtype, np.number):
+    if (
+        raw_t.dtype == np.bool_
+        or np.iscomplexobj(raw_t)
+        or not np.issubdtype(raw_t.dtype, np.number)
+    ):
         raise ValidationError(f"times must contain real numeric values; got dtype {raw_t.dtype}.")
     t = np.asarray(raw_t, dtype=np.float64)
     if t.ndim != 1 or t.shape[0] < 2:
@@ -338,7 +343,11 @@ def _finite_difference_derivative(values: np.ndarray, times: np.ndarray) -> np.n
         raise ValidationError("times must be strictly increasing.")
 
     raw_vals = np.asarray(values)
-    if raw_vals.dtype == np.bool_ or np.iscomplexobj(raw_vals) or not np.issubdtype(raw_vals.dtype, np.number):
+    if (
+        raw_vals.dtype == np.bool_
+        or np.iscomplexobj(raw_vals)
+        or not np.issubdtype(raw_vals.dtype, np.number)
+    ):
         raise ValidationError("values must be real-valued.")
     values = np.asarray(raw_vals, dtype=np.float64)
     if not np.all(np.isfinite(values)):
@@ -347,7 +356,8 @@ def _finite_difference_derivative(values: np.ndarray, times: np.ndarray) -> np.n
     n_t = t.shape[0]
     if values.ndim < 1 or values.shape[0] != n_t:
         raise ValidationError(
-            f"Time axis length mismatch: values has {values.shape[0] if values.ndim >= 1 else 0} steps, times has {n_t}."
+            f"Time axis length mismatch: values has "
+            f"{values.shape[0] if values.ndim >= 1 else 0} steps, times has {n_t}."
         )
 
     if n_t == 2:
@@ -372,11 +382,7 @@ def _finite_difference_derivative(values: np.ndarray, times: np.ndarray) -> np.n
             - 3.0 * values[4]
         ) * inv_12dt
         deriv[1] = (
-            -3.0 * values[0]
-            - 10.0 * values[1]
-            + 18.0 * values[2]
-            - 6.0 * values[3]
-            + values[4]
+            -3.0 * values[0] - 10.0 * values[1] + 18.0 * values[2] - 6.0 * values[3] + values[4]
         ) * inv_12dt
         deriv[-2] = (
             -values[-5]
@@ -423,7 +429,9 @@ def _solve_ista(
     tol: float = 1e-10,
     fista: bool = True,
 ) -> tuple[np.ndarray, int]:
-    """Solve ``min_c (1 / (2N)) ||A c - b||_2^2 + l1_lambda ||c||_1`` via scale-invariant ISTA/FISTA."""
+    """Solve ``min_c (1 / (2N)) ||A c - b||_2^2 + l1_lambda ||c||_1`` via scale-invariant
+    ISTA/FISTA.
+    """
     n_samples, n_features = design.shape
     if n_samples == 0 or n_features == 0:
         raise ValidationError("Design matrix must be non-empty.")
@@ -587,9 +595,7 @@ class DiscoveredHamiltonian:
     def to_pauli_sum(self, *, tol: float = 0.0) -> Hamiltonian:
         """Export recovered sparse Hamiltonian as an OpenQML native ``Hamiltonian`` (PauliSum)."""
         terms = tuple(
-            PauliString(word, float(coeff))
-            for word, coeff in self.active_terms
-            if abs(coeff) > tol
+            PauliString(word, float(coeff)) for word, coeff in self.active_terms if abs(coeff) > tol
         )
         if not terms:
             return Hamiltonian((PauliString("I" * self.num_qubits, 0.0),))
@@ -609,15 +615,15 @@ class DiscoveredHamiltonian:
         ref_qubits, ref_terms = _extract_hamiltonian_terms(reference, coeff_tol=0.0)
         if ref_qubits != self.num_qubits:
             raise ValidationError(
-                f"Reference width ({ref_qubits}) does not match discovered width ({self.num_qubits})."
+                f"Reference width ({ref_qubits}) does not match discovered width ("
+                f"{self.num_qubits})."
             )
         identity = "I" * self.num_qubits
         all_words = (set(self.coefficients.keys()) | set(ref_terms.keys())) - {identity}
         if not all_words:
             return 0.0
         return max(
-            abs(self.coefficients.get(word, 0.0) - ref_terms.get(word, 0.0))
-            for word in all_words
+            abs(self.coefficients.get(word, 0.0) - ref_terms.get(word, 0.0)) for word in all_words
         )
 
 
@@ -678,9 +684,7 @@ class QuantumHamiltonianDiscovery:
             raise ValidationError(f"l1_lambda must be >= 0; got {self.l1_lambda}.")
         self.support_threshold = float(real(support_threshold))
         if self.support_threshold < 0.0:
-            raise ValidationError(
-                f"support_threshold must be >= 0; got {self.support_threshold}."
-            )
+            raise ValidationError(f"support_threshold must be >= 0; got {self.support_threshold}.")
         self.max_iter = integer(max_iter, "max_iter", 1)
         self.tol = float(real(tol))
         if self.tol <= 0.0:
@@ -688,7 +692,11 @@ class QuantumHamiltonianDiscovery:
         self.fista = bool(fista)
 
         if candidate_basis is None:
-            mw = min(self.num_qubits, 2) if max_weight is None else integer(max_weight, "max_weight", 1)
+            mw = (
+                min(self.num_qubits, 2)
+                if max_weight is None
+                else integer(max_weight, "max_weight", 1)
+            )
             self.basis = _generate_pauli_basis(self.num_qubits, mw, include_identity=False)
         else:
             parsed_basis: list[str] = []
@@ -721,12 +729,16 @@ class QuantumHamiltonianDiscovery:
         self, observables: Sequence[str | PauliString | np.ndarray]
     ) -> tuple[str | np.ndarray, ...]:
         if isinstance(observables, (str, bytes, Mapping)):
-            raise ValidationError("observables must be a non-empty sequence of Pauli strings or Hermitian matrices.")
+            raise ValidationError(
+                "observables must be a non-empty sequence of Pauli strings or Hermitian matrices."
+            )
         dim = 1 << self.num_qubits
         normalized: list[str | np.ndarray] = []
         for ob in observables:
             if isinstance(ob, PauliString):
-                normalized.append(_validate_pauli_word(ob.paulis, self.num_qubits, name="observable"))
+                normalized.append(
+                    _validate_pauli_word(ob.paulis, self.num_qubits, name="observable")
+                )
             elif isinstance(ob, str):
                 normalized.append(_validate_pauli_word(ob, self.num_qubits, name="observable"))
             else:
@@ -763,7 +775,9 @@ class QuantumHamiltonianDiscovery:
         """
         width = integer(num_qubits, "num_qubits", 1)
         dim = 1 << width
-        target_count = max(6, 2 * width + 2) if num_states is None else integer(num_states, "num_states", 1)
+        target_count = (
+            max(6, 2 * width + 2) if num_states is None else integer(num_states, "num_states", 1)
+        )
         seed_val = integer(seed, "seed", 0)
         rng = np.random.default_rng(seed_val)
 
@@ -803,8 +817,14 @@ class QuantumHamiltonianDiscovery:
         """
         num_qubits, h_mat = _hamiltonian_to_matrix(hamiltonian)
         raw_t = np.asarray(times)
-        if raw_t.dtype == np.bool_ or np.iscomplexobj(raw_t) or not np.issubdtype(raw_t.dtype, np.number):
-            raise ValidationError(f"times must contain real numeric values; got dtype {raw_t.dtype}.")
+        if (
+            raw_t.dtype == np.bool_
+            or np.iscomplexobj(raw_t)
+            or not np.issubdtype(raw_t.dtype, np.number)
+        ):
+            raise ValidationError(
+                f"times must contain real numeric values; got dtype {raw_t.dtype}."
+            )
         try:
             t_arr = np.asarray(raw_t, dtype=np.float64)
         except (TypeError, ValueError) as exc:
@@ -813,7 +833,9 @@ class QuantumHamiltonianDiscovery:
             raise ValidationError("times must be a finite 1D array with at least 2 timestamps.")
         raw_init = np.asarray(initial_states)
         if raw_init.dtype == np.bool_ or not np.issubdtype(raw_init.dtype, np.number):
-            raise ValidationError(f"initial_states must contain numeric values, not {raw_init.dtype}.")
+            raise ValidationError(
+                f"initial_states must contain numeric values, not {raw_init.dtype}."
+            )
         try:
             init_arr = np.asarray(raw_init, dtype=np.complex128)
         except (TypeError, ValueError) as exc:
@@ -936,23 +958,26 @@ class QuantumHamiltonianDiscovery:
             raise ValidationError(f"l1_lambda must be >= 0; got {lam}.")
         slv = self.solver if solver is None else _require_choice(solver, _SOLVERS, "solver")
         thresh = (
-            self.support_threshold
-            if support_threshold is None
-            else float(real(support_threshold))
+            self.support_threshold if support_threshold is None else float(real(support_threshold))
         )
         if thresh < 0.0:
             raise ValidationError(f"support_threshold must be >= 0; got {thresh}.")
 
         if design.shape[0] != target.shape[0]:
             raise ValidationError(
-                f"Design matrix rows ({design.shape[0]}) do not match target length ({target.shape[0]})."
+                f"Design matrix rows ({design.shape[0]}) do not match target length ("
+                f"{target.shape[0]})."
             )
 
         svals = np.linalg.svd(design, compute_uv=False)
         tol_rank = max(design.shape) * np.finfo(np.float64).eps * (svals[0] if len(svals) else 1.0)
         rank = int(np.sum(svals > tol_rank))
         is_full_col_rank = design.shape[0] >= design.shape[1] and len(svals) == design.shape[1]
-        cond = float(svals[0] / svals[-1]) if (is_full_col_rank and svals[-1] > 1e-15) else float("inf")
+        cond = (
+            float(svals[0] / svals[-1])
+            if (is_full_col_rank and svals[-1] > 1e-15)
+            else float("inf")
+        )
 
         iterations = 0
         if slv == "lstsq":
@@ -994,11 +1019,15 @@ class QuantumHamiltonianDiscovery:
         res_l2 = _safe_l2_norm(residual)
         residual_norm = float(res_l2 / math.sqrt(max(len(target), 1)))
         target_norm = _safe_l2_norm(target)
-        rel_residual = float(res_l2 / max(target_norm, 1e-15)) if math.isfinite(res_l2) and math.isfinite(target_norm) else float("inf")
+        rel_residual = (
+            float(res_l2 / max(target_norm, 1e-15))
+            if math.isfinite(res_l2) and math.isfinite(target_norm)
+            else float("inf")
+        )
 
         active_terms = tuple(
             (word, float(coeff))
-            for word, coeff in zip(self.basis, c_final)
+            for word, coeff in zip(self.basis, c_final, strict=False)
             if abs(coeff) > 0.0
         )
         coeff_dict = {word: coeff for word, coeff in active_terms}
@@ -1088,7 +1117,9 @@ class QuantumHamiltonianDiscovery:
         )
         raw_traj = np.asarray(trajectories)
         if raw_traj.dtype == np.bool_ or not np.issubdtype(raw_traj.dtype, np.number):
-            raise ValidationError(f"trajectories must contain numeric values, not {raw_traj.dtype}.")
+            raise ValidationError(
+                f"trajectories must contain numeric values, not {raw_traj.dtype}."
+            )
         try:
             traj = np.asarray(raw_traj, dtype=np.complex128)
         except (TypeError, ValueError) as exc:
@@ -1102,8 +1133,14 @@ class QuantumHamiltonianDiscovery:
             )
         n_states, n_times, _ = traj.shape
         raw_t = np.asarray(times)
-        if raw_t.dtype == np.bool_ or np.iscomplexobj(raw_t) or not np.issubdtype(raw_t.dtype, np.number):
-            raise ValidationError(f"times must contain real numeric values; got dtype {raw_t.dtype}.")
+        if (
+            raw_t.dtype == np.bool_
+            or np.iscomplexobj(raw_t)
+            or not np.issubdtype(raw_t.dtype, np.number)
+        ):
+            raise ValidationError(
+                f"times must contain real numeric values; got dtype {raw_t.dtype}."
+            )
         try:
             t_arr = np.asarray(raw_t, dtype=np.float64)
         except (TypeError, ValueError) as exc:
@@ -1114,7 +1151,10 @@ class QuantumHamiltonianDiscovery:
             )
 
         normed_flat = np.stack(
-            [_normalize_statevector(row, self.num_qubits, "trajectory state") for row in traj.reshape(-1, dim)],
+            [
+                _normalize_statevector(row, self.num_qubits, "trajectory state")
+                for row in traj.reshape(-1, dim)
+            ],
             axis=0,
         )
         traj = normed_flat.reshape(n_states, n_times, dim)
@@ -1128,13 +1168,16 @@ class QuantumHamiltonianDiscovery:
             try:
                 exp_vals = np.asarray(raw_obs, dtype=np.float64)
             except (TypeError, ValueError) as exc:
-                raise ValidationError("observable_trajectories must be convertible to a float array.") from exc
+                raise ValidationError(
+                    "observable_trajectories must be convertible to a float array."
+                ) from exc
             if exp_vals.ndim == 2 and n_states == 1:
                 exp_vals = exp_vals[None, :, :]
             expected_shape = (n_states, n_times, len(obs_list))
             if exp_vals.shape != expected_shape:
                 raise ValidationError(
-                    f"observable_trajectories must have shape {expected_shape}; got {exp_vals.shape}."
+                    f"observable_trajectories must have shape {expected_shape}; got "
+                    f"{exp_vals.shape}."
                 )
             if not np.all(np.isfinite(exp_vals)):
                 raise ValidationError("observable_trajectories contains non-finite values.")
@@ -1334,9 +1377,7 @@ class InverseCircuitDesigner:
 
         num_qubits, term_map = _extract_hamiltonian_terms(hamiltonian, coeff_tol=self.coeff_tol)
         if term_map:
-            pauli_sum = Hamiltonian(
-                tuple(PauliString(w, c) for w, c in sorted(term_map.items()))
-            )
+            pauli_sum = Hamiltonian(tuple(PauliString(w, c) for w, c in sorted(term_map.items())))
         else:
             pauli_sum = Hamiltonian((PauliString("I" * num_qubits, 0.0),))
 
@@ -1348,7 +1389,9 @@ class InverseCircuitDesigner:
             try:
                 raw_steps = [integer(s, "step_schedule element", 1) for s in step_schedule]
             except TypeError as exc:
-                raise ValidationError("step_schedule must be an iterable of positive integers.") from exc
+                raise ValidationError(
+                    "step_schedule must be an iterable of positive integers."
+                ) from exc
             if not raw_steps:
                 raise ValidationError("step_schedule must be non-empty.")
             schedule = sorted(set(raw_steps))
@@ -1363,7 +1406,8 @@ class InverseCircuitDesigner:
             cand.append(final_s)
             schedule = cand
         else:
-            # Auto-escalation schedule up to max_steps (or default_trotter_steps if no target_fidelity)
+            # Auto-escalation schedule up to max_steps (or default_trotter_steps if no
+            # target_fidelity)
             limit = max_steps if tf is not None else self.default_trotter_steps
             schedule = []
             s = 1

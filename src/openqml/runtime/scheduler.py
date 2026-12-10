@@ -2,8 +2,6 @@
 
 import hashlib
 import logging
-
-_LOGGER = logging.getLogger(__name__)
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +41,8 @@ from .recovery import (
     RecoveryPolicy,
     recovery_context,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 __all__ = (
     "BackendCapabilities",
@@ -122,7 +122,11 @@ def _release_gpu_memory():
         return
     try:
         cuda = getattr(torch, "cuda", None)
-        if cuda is not None and callable(getattr(cuda, "is_available", None)) and cuda.is_available():
+        if (
+            cuda is not None
+            and callable(getattr(cuda, "is_available", None))
+            and cuda.is_available()
+        ):
             empty_cache = getattr(cuda, "empty_cache", None)
             if callable(empty_cache):
                 empty_cache()
@@ -131,7 +135,9 @@ def _release_gpu_memory():
 
 
 def _preflight(device, check):
-    """Classify remote availability/quote or local GPU preflight failures before any billable call."""
+    """Classify remote availability/quote or local GPU preflight failures before any billable
+    call.
+    """
     try:
         return check()
     except Exception as exc:
@@ -146,9 +152,7 @@ def _preflight(device, check):
         if device.capabilities.device_type == "GPU" and isinstance(
             exc, (MemoryError, OSError, RuntimeError, BackendError)
         ):
-            raise BackendUnavailableError(
-                f"GPU {device.name!r} preflight failed: {exc}"
-            ) from exc
+            raise BackendUnavailableError(f"GPU {device.name!r} preflight failed: {exc}") from exc
         raise
 
 
@@ -639,9 +643,7 @@ class PriorityBackend:
         try:
             return invoke(device, "run_density", circuit, options=options)
         except Exception as exc:
-            fallback = self._gpu_cpu_fallback(
-                device, exc, "density", [circuit], options=options
-            )
+            fallback = self._gpu_cpu_fallback(device, exc, "density", [circuit], options=options)
             if fallback is None:
                 raise
             return invoke(fallback, "run_density", circuit, options=options)

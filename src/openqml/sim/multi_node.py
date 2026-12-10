@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import math
 import os
 import threading
-import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -24,7 +23,7 @@ from ..ir.observables import (
     _pauli_terms,
 )
 from ._device_ops import matrix_cotangent
-from .dense import _TensorOps, _apply_matrix, _gate_matrix, _pauli_expectation
+from .dense import _apply_matrix, _gate_matrix, _pauli_expectation, _TensorOps
 from .distributed_state import _apply_pauli_local, _require_unitary_circuit
 from .subspace_sim import _normalize_scalar_bindings
 
@@ -34,11 +33,18 @@ _RANK_GROUP_CACHE: dict[tuple[int, tuple[int, ...]], np.ndarray] = {}
 
 
 def _is_power_of_two(value: int) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1 and (value & (value - 1)) == 0
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 1
+        and (value & (value - 1)) == 0
+    )
 
 
 def _shards_as_matrix(shards: Sequence[np.ndarray]) -> np.ndarray:
-    """Return a contiguous (total_ranks, local_dim) view if shards share a backing buffer, else stack."""
+    """Return a contiguous (total_ranks, local_dim) view if shards share a backing buffer, else
+    stack.
+    """
     total_ranks = len(shards)
     if total_ranks == 0:
         return np.empty((0, 0), dtype=np.complex128)
@@ -63,7 +69,7 @@ def _shards_as_matrix(shards: Sequence[np.ndarray]) -> np.ndarray:
 
 
 def _rank_group_table(rank_bits: int, rank_wires: tuple[int, ...]) -> np.ndarray:
-    """Return cached (num_groups, group_size) rank index table for vectorized distributed slicing."""
+    "Return cached (num_groups, group_size) rank index table for vectorized distributed slicing."
     key = (rank_bits, rank_wires)
     with _RANK_GROUP_CACHE_LOCK:
         cached = _RANK_GROUP_CACHE.get(key)
@@ -95,7 +101,9 @@ def _rank_group_table(rank_bits: int, rank_wires: tuple[int, ...]) -> np.ndarray
 
 
 def _rank_phase_factors(rank_pauli: str, rank_bits: int, rank_flip: int) -> np.ndarray:
-    """Vectorized rank phase factors for all r in [0, 2**rank_bits), indexing ket rank r ^ rank_flip."""
+    """Vectorized rank phase factors for all r in [0, 2**rank_bits), indexing ket rank r ^
+    rank_flip.
+    """
     total_ranks = 1 << rank_bits
     r_ket = np.arange(total_ranks, dtype=np.intp) ^ rank_flip
     has_y = "Y" in rank_pauli
@@ -149,7 +157,11 @@ class NodeTopologyConfig:
             raise ValidationError("dtype must be 'complex64' or 'complex128'.") from exc
         if dt not in (np.dtype("complex64"), np.dtype("complex128")):
             raise ValidationError("dtype must be 'complex64' or 'complex128'.")
-        if not isinstance(self.max_qubits, int) or isinstance(self.max_qubits, bool) or self.max_qubits < 1:
+        if (
+            not isinstance(self.max_qubits, int)
+            or isinstance(self.max_qubits, bool)
+            or self.max_qubits < 1
+        ):
             raise ValidationError("max_qubits must be >= 1.")
 
     @property
@@ -238,9 +250,7 @@ def _permute_shards(
         shards[r] = permuted[r]
 
     node_changed = sum(1 for p in range(node_bits) if cur_p2l[p] != new_p2l[p])
-    local_rank_changed = sum(
-        1 for p in range(node_bits, rank_bits) if cur_p2l[p] != new_p2l[p]
-    )
+    local_rank_changed = sum(1 for p in range(node_bits, rank_bits) if cur_p2l[p] != new_p2l[p])
 
     intra_rounds = 0
     inter_rounds = 0
@@ -253,15 +263,15 @@ def _permute_shards(
         inter_bytes = total_ranks * ((n_nodes - 1) * bytes_per_shard // n_nodes)
         if local_rank_changed > 0 and local_rank_bits > 0:
             ranks_per_node = 1 << local_rank_bits
-            intra_bytes = total_ranks * ((ranks_per_node - 1) * bytes_per_shard // (n_nodes * ranks_per_node))
+            intra_bytes = total_ranks * (
+                (ranks_per_node - 1) * bytes_per_shard // (n_nodes * ranks_per_node)
+            )
     elif local_rank_changed > 0:
         intra_rounds = 1
         ranks_per_node = 1 << local_rank_bits
         intra_bytes = total_ranks * ((ranks_per_node - 1) * bytes_per_shard // ranks_per_node)
 
     return intra_rounds, inter_rounds, intra_bytes, inter_bytes
-
-
 
 
 def _distributed_permute_rank(
@@ -296,18 +306,26 @@ def _distributed_permute_rank(
     # Purely local permutation if all rank physical qubits are unchanged.
     if all(cur_p2l[p] == new_p2l[p] for p in range(rank_bits)):
         local_axes = [cur_l2p[new_p2l[rank_bits + lp]] - rank_bits for lp in range(local_qubits)]
-        out = local_shard.reshape((2,) * local_qubits).permute(*local_axes).contiguous().reshape(local_dim)
+        out = (
+            local_shard.reshape((2,) * local_qubits)
+            .permute(*local_axes)
+            .contiguous()
+            .reshape(local_dim)
+        )
         return out, 0, 0, 0, 0
 
-    # Global all-to-all swap requires local_qubits >= rank_bits (block_dim = local_dim // total_ranks >= 1).
+    # Global all-to-all swap requires local_qubits >= rank_bits (block_dim = local_dim //
+    # total_ranks >= 1).
     if local_qubits >= rank_bits:
         # Which logical qubits are currently in rank-space vs need to be in rank-space:
         # Target rank-space logical qubits: new_p2l[0..rank_bits-1]
         # Current rank-space logical qubits: cur_p2l[0..rank_bits-1]
         # Each rank sends chunk d to destination rank d, where d encodes the bits of
-        # target rank-space logical qubits that are currently in local-space (or already in rank-space).
+        # target rank-space logical qubits that are currently in local-space (or already in
+        # rank-space).
         # Specifically, arrange local tensor axes as (dest_rank_bits_in_local, remaining_local_bits)
-        # when all target rank qubits are currently local; or in general via full-axis decomposition:
+        # when all target rank qubits are currently local; or in general via full-axis
+        # decomposition:
         # Let target_rank_lqs = new_p2l[:rank_bits], target_local_lqs = new_p2l[rank_bits:].
         # Wait: if some target_rank_lqs are already in cur_rank_lqs, a direct all_to_all_single
         # over all total_ranks works cleanly when we pick `rank_bits` local qubits to swap out,
@@ -319,12 +337,14 @@ def _distributed_permute_rank(
         #   R_cur = cur_p2l[:rank_bits] (in rank r)
         #   L_cur = cur_p2l[rank_bits:] (in local i)
         # If R_new is disjoint from R_cur (standard SWAP-coalescing case), all R_new are in L_cur!
-        # If R_new overlaps R_cur, we can still do pairwise/subgroup all_to_all over ONLY the changed rank bits,
+        # If R_new overlaps R_cur, we can still do pairwise/subgroup all_to_all over ONLY the
+        # changed rank bits,
         # or if R_new subseteq L_cur, one global all_to_all_single does the exact transpose!
         r_new_set = set(new_p2l[:rank_bits])
         r_cur_set = set(cur_p2l[:rank_bits])
         if r_new_set.isdisjoint(r_cur_set):
-            # All target rank qubits are currently local: place them in leading rank_bits axes of local_shard.
+            # All target rank qubits are currently local: place them in leading rank_bits axes of
+            # local_shard.
             rem_local = [lq for lq in cur_p2l[rank_bits:] if lq not in r_new_set]
             # Order: (new_p2l[0..rank_bits-1], rem_local)
             send_lqs = list(new_p2l[:rank_bits]) + rem_local
@@ -352,20 +372,23 @@ def _distributed_permute_rank(
             )
         else:
             # General overlap case: swap only the k_swap rank positions that changed!
-            changed_r_pos = [p for p in range(rank_bits) if cur_p2l[p] != new_p2l[p]]
             # All-gather is only needed if k_swap > local_qubits; otherwise subgroup all_to_all!
             # For exactness when overlap exists, do a 2-step or direct subgroup exchange:
-            # Step 1: gather over the active subgroup of size 2^k_swap? Wait: if local_qubits >= rank_bits,
-            # we can always pick k_swap local qubits (the ones in r_new_set - r_cur_set, plus any extra if needed)
+            # Step 1: gather over the active subgroup of size 2^k_swap? Wait: if local_qubits >=
+            # rank_bits,
+            # we can always pick k_swap local qubits (the ones in r_new_set - r_cur_set, plus any
+            # extra if needed)
             # and exchange within the 2^k_swap rank subgroup!
             needed_from_local = [lq for lq in new_p2l[:rank_bits] if lq not in r_cur_set]
             k_swap = len(needed_from_local)
             if k_swap == 0:
                 # Only rank bits permuted among themselves + local bits permuted among themselves:
-                # Use all_to_all_single by temporarily pairing with k_swap_r = len(changed_r_pos) local bits.
+                # Use all_to_all_single by temporarily pairing with k_swap_r = len(changed_r_pos)
+                # local bits.
                 my_rank = dist.get_rank(group=group)
                 # Exchange full shard with partner rank mapped by rank permutation:
-                # Since ranks are power of 2, we can use all_to_all with 1 element? No, all_to_all_single
+                # Since ranks are power of 2, we can use all_to_all with 1 element? No,
+                # all_to_all_single
                 # over local_dim // total_ranks works if we gather or pairwise send/recv!
                 # Compute target rank for current rank's data:
                 target_rank = 0
@@ -383,23 +406,36 @@ def _distributed_permute_rank(
                 if target_rank != my_rank:
                     send_real = torch.view_as_real(local_shard.contiguous())
                     recv_real = torch.empty_like(send_real)
-                    reqs = dist.batch_isend_irecv([
-                        dist.P2POp(dist.isend, send_real, target_rank, group=group),
-                        dist.P2POp(dist.irecv, recv_real, src_rank, group=group),
-                    ])
+                    reqs = dist.batch_isend_irecv(
+                        [
+                            dist.P2POp(dist.isend, send_real, target_rank, group=group),
+                            dist.P2POp(dist.irecv, recv_real, src_rank, group=group),
+                        ]
+                    )
                     for req in reqs:
                         req.wait()
                     local_shard = torch.view_as_complex(recv_real)
                 local_axes = [cur_l2p[lq] - rank_bits for lq in new_p2l[rank_bits:]]
-                out = local_shard.reshape((2,) * local_qubits).permute(*local_axes).contiguous().reshape(local_dim)
+                out = (
+                    local_shard.reshape((2,) * local_qubits)
+                    .permute(*local_axes)
+                    .contiguous()
+                    .reshape(local_dim)
+                )
             else:
-                # Standard all-to-all over full world_size by placing `needed_from_local` + `(rank_bits - k_swap)` filler local bits
-                # Actually, we can simply use all_gather ONLY if world_size is small, OR subgroup all_to_all!
-                # Subgroup all_to_all: ranks that share the unchanged rank bits form a subgroup of size 2^k_swap.
-                # Even simpler: world_size * (local_dim // total_ranks) is ALREADY small when local_qubits >= rank_bits,
+                # Standard all-to-all over full world_size by placing `needed_from_local` +
+                # `(rank_bits - k_swap)` filler local bits
+                # Actually, we can simply use all_gather ONLY if world_size is small, OR subgroup
+                # all_to_all!
+                # Subgroup all_to_all: ranks that share the unchanged rank bits form a subgroup of
+                # size 2^k_swap.
+                # Even simpler: world_size * (local_dim // total_ranks) is ALREADY small when
+                # local_qubits >= rank_bits,
                 # and if we do 2-phase (first permute rank bits if needed, or subgroup all_to_all):
-                # Let's do exact subgroup all_to_all via world_size-wide all_to_all_single when k_swap == rank_bits,
-                # and for partial overlap (0 < k_swap < rank_bits), create/cache or use P2P batch_isend_irecv!
+                # Let's do exact subgroup all_to_all via world_size-wide all_to_all_single when
+                # k_swap == rank_bits,
+                # and for partial overlap (0 < k_swap < rank_bits), create/cache or use P2P
+                # batch_isend_irecv!
                 my_rank = dist.get_rank(group=group)
                 sub_size = 1 << k_swap
                 chunk_dim = local_dim // sub_size
@@ -435,8 +471,10 @@ def _distributed_permute_rank(
                     for req in dist.batch_isend_irecv(ops_p2p):
                         req.wait()
                 recv_buf = torch.view_as_complex(recv_real)
-                # Now rank bits at `changed_pos` hold `needed_from_local`, and local axes hold `[cur_p2l[p] for p in changed_pos] + rem_local`.
-                # If remaining rank bits need permutation among themselves, do a quick P2P rank remap:
+                # Now rank bits at `changed_pos` hold `needed_from_local`, and local axes hold
+                # `[cur_p2l[p] for p in changed_pos] + rem_local`.
+                # If remaining rank bits need permutation among themselves, do a quick P2P rank
+                # remap:
                 after_rank_lqs = [
                     needed_from_local[changed_pos.index(p)] if p in changed_pos else cur_p2l[p]
                     for p in range(rank_bits)
@@ -464,10 +502,12 @@ def _distributed_permute_rank(
                     if target_rank != my_rank:
                         sr = torch.view_as_real(out.contiguous())
                         rr = torch.empty_like(sr)
-                        for req in dist.batch_isend_irecv([
-                            dist.P2POp(dist.isend, sr, target_rank, group=group),
-                            dist.P2POp(dist.irecv, rr, src_rank, group=group),
-                        ]):
+                        for req in dist.batch_isend_irecv(
+                            [
+                                dist.P2POp(dist.isend, sr, target_rank, group=group),
+                                dist.P2POp(dist.irecv, rr, src_rank, group=group),
+                            ]
+                        ):
                             req.wait()
                         out = torch.view_as_complex(rr)
     else:
@@ -493,13 +533,14 @@ def _distributed_permute_rank(
         inter_bytes = total_ranks * ((n_nodes - 1) * bytes_per_shard // n_nodes)
         if local_rank_changed > 0 and local_rank_bits > 0:
             ranks_per_node = 1 << local_rank_bits
-            intra_bytes = total_ranks * ((ranks_per_node - 1) * bytes_per_shard // (n_nodes * ranks_per_node))
+            intra_bytes = total_ranks * (
+                (ranks_per_node - 1) * bytes_per_shard // (n_nodes * ranks_per_node)
+            )
     elif local_rank_changed > 0:
         intra_rounds = 1
         ranks_per_node = 1 << local_rank_bits
         intra_bytes = total_ranks * ((ranks_per_node - 1) * bytes_per_shard // ranks_per_node)
     return out, intra_rounds, inter_rounds, intra_bytes, inter_bytes
-
 
 
 def _distributed_spawn_worker(
@@ -514,6 +555,7 @@ def _distributed_spawn_worker(
     ret_dict,
 ) -> None:
     import os
+
     import torch.distributed as dist
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -547,7 +589,9 @@ class MultiNodeStateSimulator:
         self._cache_lock = threading.Lock()
         self._fixed_gate_cache: dict[tuple[str, np.dtype], tuple[np.ndarray, np.ndarray]] = {}
 
-    def _get_fixed_gate_and_inverse(self, op_name: str, op_matrix, dt: np.dtype) -> tuple[np.ndarray, np.ndarray]:
+    def _get_fixed_gate_and_inverse(
+        self, op_name: str, op_matrix, dt: np.dtype
+    ) -> tuple[np.ndarray, np.ndarray]:
         if op_matrix is None:
             key = (op_name, dt)
             with self._cache_lock:
@@ -624,8 +668,7 @@ class MultiNodeStateSimulator:
 
         rank_wire_pos = {p: i for i, p in enumerate(rank_wires)}
         mapped_qubits = tuple(
-            rank_wire_pos[p] if p < rank_bits else k_r + (p - rank_bits)
-            for p in phys_wires
+            rank_wire_pos[p] if p < rank_bits else k_r + (p - rank_bits) for p in phys_wires
         )
         group_n = k_r + local_qubits
         bytes_per_shard = shards[0].nbytes
@@ -645,7 +688,9 @@ class MultiNodeStateSimulator:
             return 1, 0, total_ranks * (group_size - 1) * bytes_per_shard, 0
 
         inter_bytes = total_ranks * (group_size - (1 << k_local_rank)) * bytes_per_shard
-        intra_bytes = total_ranks * ((1 << k_local_rank) - 1) * bytes_per_shard if k_local_rank > 0 else 0
+        intra_bytes = (
+            total_ranks * ((1 << k_local_rank) - 1) * bytes_per_shard if k_local_rank > 0 else 0
+        )
         return (1 if k_local_rank > 0 else 0), 1, intra_bytes, inter_bytes
 
     def _plan_coalesced_mapping(
@@ -661,10 +706,12 @@ class MultiNodeStateSimulator:
             cur_p2l[pq] = lq
 
         need_move_in = sorted(q for q in window_qubits if cur_l2p[q] < rank_bits)
-        evict_candidates = [cur_p2l[p] for p in range(rank_bits, n_qubits) if cur_p2l[p] not in window_qubits]
+        evict_candidates = [
+            cur_p2l[p] for p in range(rank_bits, n_qubits) if cur_p2l[p] not in window_qubits
+        ]
 
         new_l2p = list(cur_l2p)
-        for q_in, q_out in zip(need_move_in, evict_candidates):
+        for q_in, q_out in zip(need_move_in, evict_candidates, strict=False):
             p_in = new_l2p[q_in]
             p_out = new_l2p[q_out]
             new_l2p[q_in] = p_out
@@ -688,7 +735,9 @@ class MultiNodeStateSimulator:
         """Simulate the circuit across multi-node hierarchical shards."""
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = self._validate_circuit_width(n)
+        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = (
+            self._validate_circuit_width(n)
+        )
         local_dim = 1 << local_qubits
 
         resolved = _normalize_scalar_bindings(circuit, bindings)
@@ -756,7 +805,13 @@ class MultiNodeStateSimulator:
                         matrix = self._eval_op_matrix(w_op, resolved, dt)
                         phys_wires = tuple(cur_l2p[q] for q in w_op.qubits)
                         ir, nr, ib, nb = self._apply_gate_on_shards(
-                            shards, matrix, phys_wires, node_bits, local_rank_bits, local_qubits, ops
+                            shards,
+                            matrix,
+                            phys_wires,
+                            node_bits,
+                            local_rank_bits,
+                            local_qubits,
+                            ops,
                         )
                         intra_rounds += ir
                         inter_rounds += nr
@@ -839,12 +894,17 @@ class MultiNodeStateSimulator:
         num_qubits: int,
         logical_to_phys: Sequence[int],
     ) -> tuple[float, int, int, int, int]:
-        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = self._validate_circuit_width(num_qubits)
+        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = (
+            self._validate_circuit_width(num_qubits)
+        )
         if isinstance(observable, str):
             observable = PauliString(observable)
-        if not isinstance(observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)):
+        if not isinstance(
+            observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)
+        ):
             raise ValidationError(
-                "observable must be a PauliString, SparsePauliString, Hamiltonian, or SparseHamiltonian."
+                "observable must be a PauliString, SparsePauliString, Hamiltonian, or "
+                "SparseHamiltonian."
             )
 
         ops = self._ops
@@ -858,7 +918,9 @@ class MultiNodeStateSimulator:
         for term in _pauli_terms(observable):
             word = _dense_word(term)
             if len(word) != num_qubits:
-                raise ValidationError(f"Observable width {len(word)} does not match num_qubits {num_qubits}.")
+                raise ValidationError(
+                    f"Observable width {len(word)} does not match num_qubits {num_qubits}."
+                )
             phys_chars = ["I"] * num_qubits
             for lq, ch in enumerate(word):
                 phys_chars[logical_to_phys[lq]] = ch
@@ -1002,7 +1064,9 @@ class MultiNodeStateSimulator:
             rank_phases = _rank_phase_factors(rank_pauli, rank_bits, rank_flip) * weight
             for r in range(total_ranks):
                 r_partner = r ^ rank_flip
-                costate_mat[r] += rank_phases[r] * _apply_pauli_local(shards[r_partner], local_pauli)
+                costate_mat[r] += rank_phases[r] * _apply_pauli_local(
+                    shards[r_partner], local_pauli
+                )
 
         return [costate_mat[r] for r in range(total_ranks)]
 
@@ -1029,8 +1093,7 @@ class MultiNodeStateSimulator:
         k_r = len(rank_wires)
         rank_wire_pos = {q: i for i, q in enumerate(rank_wires)}
         mapped_qubits = tuple(
-            rank_wire_pos[q] if q < rank_bits else k_r + (q - rank_bits)
-            for q in op_qubits
+            rank_wire_pos[q] if q < rank_bits else k_r + (q - rank_bits) for q in op_qubits
         )
         group_n = k_r + local_qubits
         group_table = _rank_group_table(rank_bits, rank_wires)
@@ -1117,7 +1180,13 @@ class MultiNodeStateSimulator:
                             result[b, pos] += local * float(coeff_expr.evaluate(row_bindings))
 
                 self._apply_gate_on_shards(
-                    costate_shards, inverse, op.qubits, node_bits, local_rank_bits, local_qubits, ops
+                    costate_shards,
+                    inverse,
+                    op.qubits,
+                    node_bits,
+                    local_rank_bits,
+                    local_qubits,
+                    ops,
                 )
 
         if not np.isfinite(result).all():
@@ -1132,7 +1201,8 @@ class MultiNodeStateSimulator:
         bindings: Mapping[str, object] | None = None,
     ) -> float:
         """Compute von Neumann entanglement entropy S(rho_A) = -Tr(rho_A ln rho_A)
-        directly from distributed statevector shards without reconstructing the full 2^n statevector.
+        directly from distributed statevector shards without reconstructing the full 2^n
+        statevector.
         """
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
@@ -1144,7 +1214,9 @@ class MultiNodeStateSimulator:
         if len(set(sub)) != len(sub):
             raise ValidationError("subsystem_qubits must not contain duplicates.")
 
-        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = self._validate_circuit_width(n)
+        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = (
+            self._validate_circuit_width(n)
+        )
         if len(sub) == 0 or len(sub) == n:
             self.run_shards(circuit, bindings, restore_order=False)
             return 0.0
@@ -1211,7 +1283,7 @@ class MultiNodeStateSimulator:
         bindings: Mapping[str, object] | None = None,
         seed: int | None = None,
     ) -> dict[str, int]:
-        """Sample computational-basis bitstrings via per-rank local CDFs and cross-rank reduction."""
+        "Sample computational-basis bitstrings via per-rank local CDFs and cross-rank reduction."
         _require_unitary_circuit(circuit)
         if not isinstance(shots, int) or isinstance(shots, bool) or shots < 1:
             raise ValidationError("shots must be a positive integer.")
@@ -1228,7 +1300,9 @@ class MultiNodeStateSimulator:
             np.float64, copy=False
         )
         local_cdfs = np.cumsum(probs_mat, axis=1, dtype=np.float64)
-        local_totals = local_cdfs[:, -1] if local_dim > 0 else np.zeros((total_ranks,), dtype=np.float64)
+        local_totals = (
+            local_cdfs[:, -1] if local_dim > 0 else np.zeros((total_ranks,), dtype=np.float64)
+        )
 
         rank_cum_totals = np.cumsum(local_totals, dtype=np.float64)
         rank_offsets = rank_cum_totals - local_totals
@@ -1292,12 +1366,16 @@ class MultiNodeStateSimulator:
         mat_b = _shards_as_matrix(shards_b)
         overlap = complex(np.vdot(mat_a, mat_b))
 
-        fidelity = float(min(1.0, max(0.0, overlap.real * overlap.real + overlap.imag * overlap.imag)))
+        fidelity = float(
+            min(1.0, max(0.0, overlap.real * overlap.real + overlap.imag * overlap.imag))
+        )
 
         es_b = report_b.exchange_stats
         extra_ir = es_b.intra_node_rounds + (1 if self.topology.ranks_per_node > 1 else 0)
         extra_nr = es_b.inter_node_rounds + (1 if self.topology.n_nodes > 1 else 0)
-        extra_ib = es_b.intra_node_bytes + (total_ranks * 16 if self.topology.ranks_per_node > 1 else 0)
+        extra_ib = es_b.intra_node_bytes + (
+            total_ranks * 16 if self.topology.ranks_per_node > 1 else 0
+        )
         extra_nb = es_b.inter_node_bytes + (total_ranks * 16 if self.topology.n_nodes > 1 else 0)
         self._merge_readout_stats(report_a, extra_ir, extra_nr, extra_ib, extra_nb)
         return fidelity
@@ -1311,8 +1389,14 @@ class MultiNodeStateSimulator:
         initial_circuit: Circuit | None = None,
         order: int = 2,
     ) -> tuple[np.ndarray, MultiNodeSimReport]:
-        """Evolve a distributed statevector under H = sum_k c_k P_k using 1st/2nd-order Trotter-Suzuki."""
-        if isinstance(time, bool) or not isinstance(time, (int, float)) or not math.isfinite(float(time)):
+        """Evolve a distributed statevector under H = sum_k c_k P_k using 1st/2nd-order
+        Trotter-Suzuki.
+        """
+        if (
+            isinstance(time, bool)
+            or not isinstance(time, (int, float))
+            or not math.isfinite(float(time))
+        ):
             raise ValidationError("time must be a finite real number.")
         total_time = float(time)
         if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -1331,11 +1415,15 @@ class MultiNodeStateSimulator:
             raw_iter = [(float(t.coefficient), _dense_word(t)) for t in _pauli_terms(terms)]
         else:
             if isinstance(terms, (str, bytes, Mapping)):
-                raise ValidationError("terms must be a sequence of (coeff, PauliString_or_label) pairs.")
+                raise ValidationError(
+                    "terms must be a sequence of (coeff, PauliString_or_label) pairs."
+                )
             try:
                 terms_iter = iter(terms)
             except TypeError as exc:
-                raise ValidationError("terms must be a sequence of (coeff, PauliString_or_label) pairs.") from exc
+                raise ValidationError(
+                    "terms must be a sequence of (coeff, PauliString_or_label) pairs."
+                ) from exc
             raw_iter = []
             for item in terms_iter:
                 if not isinstance(item, (tuple, list)) or len(item) != 2:
@@ -1357,7 +1445,8 @@ class MultiNodeStateSimulator:
                     coeff_val *= float(pauli_raw.coefficient)
                 else:
                     raise ValidationError(
-                        "Term operator must be a Pauli label string, PauliString, or SparsePauliString."
+                        "Term operator must be a Pauli label string, PauliString, or "
+                        "SparsePauliString."
                     )
                 raw_iter.append((coeff_val, word))
 
@@ -1368,11 +1457,15 @@ class MultiNodeStateSimulator:
             if n is None:
                 n = len(word)
             elif len(word) != n:
-                raise ValidationError(f"Pauli term width {len(word)} does not match num_qubits {n}.")
+                raise ValidationError(
+                    f"Pauli term width {len(word)} does not match num_qubits {n}."
+                )
             parsed_terms.append((coeff_val, word))
 
         assert n is not None
-        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = self._validate_circuit_width(n)
+        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = (
+            self._validate_circuit_width(n)
+        )
         local_dim = 1 << local_qubits
 
         if initial_circuit is not None:
@@ -1394,7 +1487,9 @@ class MultiNodeStateSimulator:
         bytes_per_shard = shards[0].nbytes
 
         # Precompute rank masks, partner pairs, and phase factors ONCE before the Trotter step loop
-        compiled_terms: list[tuple[float, str, int, bool, np.ndarray, tuple[tuple[int, int, complex, complex], ...]]] = []
+        compiled_terms: list[
+            tuple[float, str, int, bool, np.ndarray, tuple[tuple[int, int, complex, complex], ...]]
+        ] = []
         for coeff_val, word in parsed_terms:
             rank_pauli = word[:rank_bits]
             local_pauli = word[rank_bits:]
@@ -1412,7 +1507,9 @@ class MultiNodeStateSimulator:
                     rp = r ^ rank_flip
                     if r < rp:
                         pairs.append((r, rp, complex(phases[r]), complex(phases[rp])))
-            compiled_terms.append((coeff_val, local_pauli, rank_flip, has_node_flip, phases, tuple(pairs)))
+            compiled_terms.append(
+                (coeff_val, local_pauli, rank_flip, has_node_flip, phases, tuple(pairs))
+            )
 
         def _apply_pauli_exp(
             coeff_val: float,
@@ -1500,18 +1597,22 @@ class MultiNodeStateSimulator:
 
         _require_unitary_circuit(circuit)
         n = circuit.num_qubits
-        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = self._validate_circuit_width(n)
+        node_bits, local_rank_bits, rank_bits, total_ranks, local_qubits = (
+            self._validate_circuit_width(n)
+        )
         local_dim = 1 << local_qubits
 
         if not dist.is_initialized():
             raise ValidationError(
-                "torch.distributed process group must be initialized before calling run_distributed_rank()."
+                "torch.distributed process group must be initialized before calling "
+                "run_distributed_rank()."
             )
         my_rank = dist.get_rank(group=process_group) if rank is None else int(rank)
         ws = dist.get_world_size(group=process_group) if world_size is None else int(world_size)
         if ws != total_ranks:
             raise ValidationError(
-                f"Topology expects total_ranks={total_ranks}, but torch.distributed world_size={ws}."
+                f"Topology expects total_ranks={total_ranks}, but torch.distributed "
+                f"world_size={ws}."
             )
 
         if device is None:
@@ -1551,8 +1652,14 @@ class MultiNodeStateSimulator:
             if all(p >= rank_bits for p in phys_wires):
                 local_wires = tuple(p - rank_bits for p in phys_wires)
                 mat_np = self._eval_op_matrix(op, resolved, np_dt)
-                mat_t = torch.as_tensor(mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True), dtype=torch_dt, device=device)
-                local_shard = _apply_matrix_portable(local_shard, mat_t, local_wires, local_qubits, ops)
+                mat_t = torch.as_tensor(
+                    mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True),
+                    dtype=torch_dt,
+                    device=device,
+                )
+                local_shard = _apply_matrix_portable(
+                    local_shard, mat_t, local_wires, local_qubits, ops
+                )
                 local_gates += 1
                 idx += 1
                 continue
@@ -1571,7 +1678,13 @@ class MultiNodeStateSimulator:
                     new_l2p = self._plan_coalesced_mapping(cur_l2p, window_qubits, n, rank_bits)
                     if new_l2p != cur_l2p:
                         local_shard, ir, er, ib, eb = _distributed_permute_rank(
-                            local_shard, cur_l2p, new_l2p, n, node_bits, local_rank_bits, group=process_group
+                            local_shard,
+                            cur_l2p,
+                            new_l2p,
+                            n,
+                            node_bits,
+                            local_rank_bits,
+                            group=process_group,
                         )
                         intra_rounds += ir
                         inter_rounds += er
@@ -1583,8 +1696,14 @@ class MultiNodeStateSimulator:
                         wop = active_ops[idx]
                         local_wires = tuple(cur_l2p[q] - rank_bits for q in wop.qubits)
                         mat_np = self._eval_op_matrix(wop, resolved, np_dt)
-                        mat_t = torch.as_tensor(mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True), dtype=torch_dt, device=device)
-                        local_shard = _apply_matrix_portable(local_shard, mat_t, local_wires, local_qubits, ops)
+                        mat_t = torch.as_tensor(
+                            mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True),
+                            dtype=torch_dt,
+                            device=device,
+                        )
+                        local_shard = _apply_matrix_portable(
+                            local_shard, mat_t, local_wires, local_qubits, ops
+                        )
                         local_gates += 1
                         idx += 1
                     continue
@@ -1593,7 +1712,13 @@ class MultiNodeStateSimulator:
             if len(op.qubits) <= local_qubits:
                 new_l2p = self._plan_coalesced_mapping(cur_l2p, set(op.qubits), n, rank_bits)
                 local_shard, ir, er, ib, eb = _distributed_permute_rank(
-                    local_shard, cur_l2p, new_l2p, n, node_bits, local_rank_bits, group=process_group
+                    local_shard,
+                    cur_l2p,
+                    new_l2p,
+                    n,
+                    node_bits,
+                    local_rank_bits,
+                    group=process_group,
                 )
                 intra_rounds += ir
                 inter_rounds += er
@@ -1602,15 +1727,27 @@ class MultiNodeStateSimulator:
                 cur_l2p = new_l2p
                 local_wires = tuple(cur_l2p[q] - rank_bits for q in op.qubits)
                 mat_np = self._eval_op_matrix(op, resolved, np_dt)
-                mat_t = torch.as_tensor(mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True), dtype=torch_dt, device=device)
-                local_shard = _apply_matrix_portable(local_shard, mat_t, local_wires, local_qubits, ops)
+                mat_t = torch.as_tensor(
+                    mat_np if mat_np.flags.writeable else np.array(mat_np, copy=True),
+                    dtype=torch_dt,
+                    device=device,
+                )
+                local_shard = _apply_matrix_portable(
+                    local_shard, mat_t, local_wires, local_qubits, ops
+                )
                 remote_gates += 1
             idx += 1
 
         if restore_order and cur_l2p != list(range(n)):
             identity_map = list(range(n))
             local_shard, ir, er, ib, eb = _distributed_permute_rank(
-                local_shard, cur_l2p, identity_map, n, node_bits, local_rank_bits, group=process_group
+                local_shard,
+                cur_l2p,
+                identity_map,
+                n,
+                node_bits,
+                local_rank_bits,
+                group=process_group,
             )
             intra_rounds += ir
             inter_rounds += er
@@ -1662,7 +1799,9 @@ class MultiNodeStateSimulator:
         local_qubits = n - rank_bits
         my_rank = dist.get_rank(group=process_group)
 
-        obs_list = [observables] if isinstance(observables, (str, PauliString)) else list(observables)
+        obs_list = (
+            [observables] if isinstance(observables, (str, PauliString)) else list(observables)
+        )
         cur_p2l = [0] * n
         for lq, pq in enumerate(cur_l2p):
             cur_p2l[pq] = lq
@@ -1670,7 +1809,7 @@ class MultiNodeStateSimulator:
         local_vals = []
         for obs in obs_list:
             ps = PauliString(obs) if isinstance(obs, str) else obs
-            word = ps.paulis.ljust(n, 'I')
+            word = ps.paulis.ljust(n, "I")
             coeff = float(np.real(getattr(ps, "coefficient", getattr(ps, "coeff", 1.0))))
             phys_word = [word[cur_p2l[p]] for p in range(n)]
             rank_pauli = "".join(phys_word[:rank_bits])
@@ -1686,7 +1825,7 @@ class MultiNodeStateSimulator:
                 if ch == "Z" and bit == 1:
                     phase_r = -phase_r
                 elif ch == "Y":
-                    phase_r *= (1j if bit == 1 else -1j)
+                    phase_r *= 1j if bit == 1 else -1j
 
             if rank_flip == 0:
                 partner_shard = local_shard
@@ -1694,10 +1833,12 @@ class MultiNodeStateSimulator:
                 partner = my_rank ^ rank_flip
                 send_real = torch.view_as_real(local_shard.contiguous())
                 recv_real = torch.empty_like(send_real)
-                for req in dist.batch_isend_irecv([
-                    dist.P2POp(dist.isend, send_real, partner, group=process_group),
-                    dist.P2POp(dist.irecv, recv_real, partner, group=process_group),
-                ]):
+                for req in dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(dist.isend, send_real, partner, group=process_group),
+                        dist.P2POp(dist.irecv, recv_real, partner, group=process_group),
+                    ]
+                ):
                     req.wait()
                 partner_shard = torch.view_as_complex(recv_real)
 
@@ -1706,7 +1847,13 @@ class MultiNodeStateSimulator:
             for lp_idx, ch in enumerate(local_pauli):
                 if ch in ("X", "Y"):
                     local_flip |= 1 << (local_qubits - 1 - lp_idx)
-            ket = partner_shard if local_flip == 0 else partner_shard[torch.arange(1 << local_qubits, device=local_shard.device) ^ local_flip]
+            ket = (
+                partner_shard
+                if local_flip == 0
+                else partner_shard[
+                    torch.arange(1 << local_qubits, device=local_shard.device) ^ local_flip
+                ]
+            )
             if any(ch in ("Y", "Z") for ch in local_pauli):
                 idx_vec = torch.arange(1 << local_qubits, device=local_shard.device)
                 local_phase = torch.ones_like(ket)
@@ -1715,8 +1862,10 @@ class MultiNodeStateSimulator:
                     if ch == "Z":
                         local_phase = torch.where(bit == 1, -local_phase, local_phase)
                     elif ch == "Y":
-                        # ket has been flipped, so original bit was 1 - bit -> phase is 1j if (original bit == 0) i.e. bit == 1?
-                        # <r, i | Y | r^flip, i^flip>: apply Y to ket: Y|0>=i|1>, Y|1>=-i|0>, so output at index i gets i if (i_bit==1) else -i
+                        # ket has been flipped, so original bit was 1 - bit -> phase is 1j if
+                        # (original bit == 0) i.e. bit == 1?
+                        # <r, i | Y | r^flip, i^flip>: apply Y to ket: Y|0>=i|1>, Y|1>=-i|0>, so
+                        # output at index i gets i if (i_bit==1) else -i
                         local_phase = torch.where(bit == 1, 1j * local_phase, -1j * local_phase)
                 ket = ket * local_phase
 
@@ -1743,6 +1892,7 @@ class MultiNodeStateSimulator:
         CUDA devices are available or `gloo` on CPU) so each rank holds only 1/P of the state.
         """
         import socket
+
         import torch
         import torch.distributed as dist
         import torch.multiprocessing as mp

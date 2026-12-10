@@ -19,8 +19,9 @@ p_theta(y | x) = |<y | U(x, theta) | 0>|^2:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -53,7 +54,9 @@ class EffectiveDimensionReport:
             "gamma": float(self.gamma),
             "dataset_sizes": list(self.dataset_sizes),
             "effective_dimensions": [float(v) for v in self.effective_dimensions],
-            "normalized_effective_dimensions": [float(v) for v in self.normalized_effective_dimensions],
+            "normalized_effective_dimensions": [
+                float(v) for v in self.normalized_effective_dimensions
+            ],
             "mean_fisher_trace": float(self.mean_fisher_trace),
             "mean_fisher_rank": float(self.mean_fisher_rank),
             "redundant_param_count": int(self.redundant_param_count),
@@ -112,8 +115,8 @@ def born_fisher_matrix(
     inv_2eps = 0.5 / float(eps)
 
     for b in range(n_samples):
-        base_bind = {name: float(val) for name, val in zip(in_names, x_arr[b])}
-        for name, val in zip(w_names, w_arr):
+        base_bind = {name: float(val) for name, val in zip(in_names, x_arr[b], strict=False)}
+        for name, val in zip(w_names, w_arr, strict=False):
             base_bind[name] = float(val)
         p0 = _born_probs(circuit, base_bind)
         jac = np.empty((n_outcomes, d), dtype=np.float64)
@@ -148,9 +151,18 @@ def effective_dimension(
     """Compute the Abbas et al. (2021) Quantum Fisher Effective Dimension curve."""
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
-    if isinstance(num_theta_samples, (bool, np.bool_)) or not isinstance(num_theta_samples, (int, np.integer)) or int(num_theta_samples) < 1:
+    if (
+        isinstance(num_theta_samples, (bool, np.bool_))
+        or not isinstance(num_theta_samples, (int, np.integer))
+        or int(num_theta_samples) < 1
+    ):
         raise ValidationError("num_theta_samples must be an integer >= 1.")
-    if isinstance(gamma, (bool, np.bool_)) or not isinstance(gamma, (int, float, np.number)) or float(gamma) <= 0.0 or not math.isfinite(float(gamma)):
+    if (
+        isinstance(gamma, (bool, np.bool_))
+        or not isinstance(gamma, (int, float, np.number))
+        or float(gamma) <= 0.0
+        or not math.isfinite(float(gamma))
+    ):
         raise ValidationError("gamma must be a finite positive real number.")
     ns = tuple(int(n) for n in dataset_sizes)
     if not ns or any(n < 3 for n in ns):

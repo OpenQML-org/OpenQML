@@ -36,7 +36,11 @@ _MAX_TREE_NODES = 65_536
 
 
 def _is_finite_real(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
 
 
 def _tensor_tree(value, arrays):
@@ -100,9 +104,7 @@ def _restore_tree(tree, arrays, seen, *, _depth=0, _budget=None):
     if kind == "scalar" and (value is None or type(value) in {bool, int, float, str}):
         return value
     if kind in {"tuple", "list"} and isinstance(value, list):
-        result = [
-            _restore_tree(v, arrays, seen, _depth=_depth + 1, _budget=_budget) for v in value
-        ]
+        result = [_restore_tree(v, arrays, seen, _depth=_depth + 1, _budget=_budget) for v in value]
         return tuple(result) if kind == "tuple" else result
     if kind == "dict" and isinstance(value, list):
         restored = {}

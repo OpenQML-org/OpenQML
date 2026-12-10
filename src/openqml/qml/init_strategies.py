@@ -50,7 +50,9 @@ class TrainabilityDiagnosis:
             "mean_grad_var": float(self.mean_grad_var),
             "per_param_var": [float(v) for v in self.per_param_var],
             "observable_scale_sq": float(self.observable_scale_sq),
-            "log_var_scaling": None if not math.isfinite(self.log_var_scaling) else float(self.log_var_scaling),
+            "log_var_scaling": None
+            if not math.isfinite(self.log_var_scaling)
+            else float(self.log_var_scaling),
             "active_param_fraction": float(self.active_param_fraction),
             "trainability_score": float(self.trainability_score),
             "status": self.status,
@@ -85,7 +87,9 @@ def _circuit_depth_estimate(circuit: Any, n_params: int) -> int:
     return max(1, n_params)
 
 
-def _param_gate_records(circuit: Any) -> tuple[tuple[str, ...], list[tuple[int, str, tuple[int, ...]]]]:
+def _param_gate_records(
+    circuit: Any,
+) -> tuple[tuple[str, ...], list[tuple[int, str, tuple[int, ...]]]]:
     """Extract ordered parameter names and (param_idx, gate_name, qubits) occurrences."""
     param_names = tuple(circuit.parameters)
     name_to_idx = {name: i for i, name in enumerate(param_names)}
@@ -103,8 +107,6 @@ def _param_gate_records(circuit: Any) -> tuple[tuple[str, ...], list[tuple[int, 
         if i not in seen:
             records.append((i, "rz", (0,)))
     return param_names, records
-
-
 
 
 def _compute_identity_pairing_ratio(circuit: Any) -> float:
@@ -128,10 +130,19 @@ def identity_block_init(
     seed: int | np.random.Generator | None = None,
 ) -> np.ndarray:
     """Grant et al. (2019) identity-block initialization for barren-plateau mitigation."""
-    if isinstance(block_depth, bool) or not isinstance(block_depth, (int, np.integer)) or int(block_depth) < 1:
+    if (
+        isinstance(block_depth, bool)
+        or not isinstance(block_depth, (int, np.integer))
+        or int(block_depth) < 1
+    ):
         raise ValidationError("block_depth must be an integer >= 1.")
     block_depth = int(block_depth)
-    if isinstance(noise_std, bool) or not isinstance(noise_std, (int, float, np.number)) or not math.isfinite(float(noise_std)) or float(noise_std) < 0.0:
+    if (
+        isinstance(noise_std, bool)
+        or not isinstance(noise_std, (int, float, np.number))
+        or not math.isfinite(float(noise_std))
+        or float(noise_std) < 0.0
+    ):
         raise ValidationError("noise_std must be finite and non-negative.")
     noise_std = float(noise_std)
     rng = _make_rng(seed)
@@ -144,7 +155,8 @@ def identity_block_init(
     n_q = max(1, int(getattr(circuit, "num_qubits", 1)))
     params_per_half = max(1, block_depth * n_q)
 
-    # Pair parameters matching (gate_name, qubits): first try mirrored block, else greedy same-(gate, qubits) pairs
+    # Pair parameters matching (gate_name, qubits): first try mirrored block, else greedy
+    # same-(gate, qubits) pairs
     pos = 0
     while pos + 2 <= len(records):
         half = min(params_per_half, (len(records) - pos) // 2)
@@ -153,7 +165,8 @@ def identity_block_init(
         first_half = records[pos : pos + half]
         second_half = records[pos + half : pos + 2 * half]
         mirrored = all(
-            (a[1], a[2]) == (b[1], b[2]) for a, b in zip(first_half, reversed(second_half))
+            (a[1], a[2]) == (b[1], b[2])
+            for a, b in zip(first_half, reversed(second_half), strict=False)
         )
         if mirrored:
             phi = rng.uniform(-math.pi, math.pi, size=half)
@@ -163,7 +176,8 @@ def identity_block_init(
                 theta[p_idx] = -phi[j] + (rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0)
             pos += 2 * half
         else:
-            # Non-mirrored repeating ansatz: pair consecutive occurrences of identical (gate_name, qubits)
+            # Non-mirrored repeating ansatz: pair consecutive occurrences of identical (gate_name,
+            # qubits)
             used: set[int] = set()
             by_key: dict[tuple[str, tuple[int, ...]], list[int]] = {}
             for p_idx, gname, qs in records[pos:]:
@@ -202,7 +216,12 @@ def gaussian_small_angle_init(
             raise ValidationError("depth must be an integer >= 1.")
         depth = int(depth)
     if scale is not None:
-        if isinstance(scale, bool) or not isinstance(scale, (int, float, np.number)) or not math.isfinite(float(scale)) or float(scale) <= 0.0:
+        if (
+            isinstance(scale, bool)
+            or not isinstance(scale, (int, float, np.number))
+            or not math.isfinite(float(scale))
+            or float(scale) <= 0.0
+        ):
             raise ValidationError("scale must be finite and strictly positive.")
         scale = float(scale)
     rng = _make_rng(seed)
@@ -240,8 +259,14 @@ def diagnose_barren_plateau(
     grad_method: Literal["auto", "adjoint", "parameter_shift"] = "auto",
 ) -> TrainabilityDiagnosis:
     """Estimate gradient variance scaling and recommend an initialization strategy."""
-    if isinstance(n_samples, bool) or not isinstance(n_samples, (int, np.integer)) or int(n_samples) < 2:
-        raise ValidationError("n_samples must be an integer >= 2 to compute unbiased gradient variance.")
+    if (
+        isinstance(n_samples, bool)
+        or not isinstance(n_samples, (int, np.integer))
+        or int(n_samples) < 2
+    ):
+        raise ValidationError(
+            "n_samples must be an integer >= 2 to compute unbiased gradient variance."
+        )
     n_samples = int(n_samples)
     if init_strategy not in {"uniform", "identity_block", "gaussian"}:
         raise ValidationError(f"Unsupported init_strategy {init_strategy!r}.")
@@ -291,7 +316,7 @@ def diagnose_barren_plateau(
         else:
             theta = gaussian_small_angle_init(circuit, seed=rng)
 
-        bindings = {name: float(val) for name, val in zip(param_names, theta)}
+        bindings = {name: float(val) for name, val in zip(param_names, theta, strict=False)}
         if use_adjoint:
             grad = np.asarray(
                 adjoint_vjp(circuit, (observable,), bindings, cot, parameters=param_names),
@@ -299,7 +324,8 @@ def diagnose_barren_plateau(
             ).reshape(-1)
         else:
             grad = np.empty(n_params, dtype=np.float64)
-            # Central finite-difference fallback handles scaled expressions (e.g. 2*p) & multi-use params
+            # Central finite-difference fallback handles scaled expressions (e.g. 2*p) & multi-use
+            # params
             eps_fd = 1e-6
             for k, pname in enumerate(param_names):
                 bp = dict(bindings)

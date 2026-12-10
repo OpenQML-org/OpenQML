@@ -216,8 +216,10 @@ class Ops(RealOps):
                     raise ValidationError(
                         "Financial arrays must contain real numeric values."
                     ) from exc
-            if dtype is not None and getattr(dtype, "kind", None) not in {"f", "i", "u"} and not (
-                self.name == "jax" and str(dtype) == "bfloat16"
+            if (
+                dtype is not None
+                and getattr(dtype, "kind", None) not in {"f", "i", "u"}
+                and not (self.name == "jax" and str(dtype) == "bfloat16")
             ):
                 raise ValidationError("Financial arrays must contain real numeric values.")
         result = self.array(value)
@@ -235,7 +237,11 @@ class Ops(RealOps):
         )
 
     def probabilities(self, value, size):
-        if isinstance(size, (bool, np.bool_)) or not isinstance(size, (int, np.integer)) or size < 1:
+        if (
+            isinstance(size, (bool, np.bool_))
+            or not isinstance(size, (int, np.integer))
+            or size < 1
+        ):
             raise ValidationError("Probability distributions need a nonempty scenario axis.")
         size = int(size)
         p = self.real(np.ones(size) if value is None else value)

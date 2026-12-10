@@ -163,12 +163,15 @@ def _try_extract_constant_angle(op: Operation, param_index: int = 0) -> float | 
 
 
 def _classify_angle(angle: float) -> str:
-    """Classify a constant rotation angle as 'identity', 'pauli', 'clifford', 't_gate', or 'continuous'."""
+    """Classify a constant rotation angle as 'identity', 'pauli', 'clifford', 't_gate', or
+    'continuous'.
+    """
     two_pi = 2.0 * math.pi
     norm = angle % two_pi
     if min(norm, two_pi - norm) <= _ANGLE_TOL:
         return "identity"
-    # Multiples of pi/2: even quarter-turns (pi) are Pauli, odd (pi/2, 3pi/2) are quarter-turn Clifford
+    # Multiples of pi/2: even quarter-turns (pi) are Pauli, odd (pi/2, 3pi/2) are quarter-turn
+    # Clifford
     quarter_turns = round(norm / (math.pi / 2.0))
     if abs(norm - quarter_turns * (math.pi / 2.0)) <= _ANGLE_TOL:
         return "pauli" if (quarter_turns % 2 == 0) else "clifford"
@@ -530,7 +533,9 @@ class _CliffordPauliFrame:
         elif name == "iswap":
             self.apply_iswap(qubits[0], qubits[1])
 
-    def conjugate_pauli(self, pauli_ops: tuple[tuple[int, str], ...]) -> tuple[str, tuple[int, ...]]:
+    def conjugate_pauli(
+        self, pauli_ops: tuple[tuple[int, str], ...]
+    ) -> tuple[str, tuple[int, ...]]:
         """Conjugate a tensor product of single-qubit Paulis by the accumulated Clifford frame.
 
         Returns ``(pauli_string, active_qubit_indices)``.
@@ -623,7 +628,10 @@ class LatticeSurgeryCompiler:
             if synthesis_error_rate is not None
             else None
         )
-        if not isinstance(distillation_protocol, str) or distillation_protocol not in _DISTILLATION_PROTOCOLS:
+        if (
+            not isinstance(distillation_protocol, str)
+            or distillation_protocol not in _DISTILLATION_PROTOCOLS
+        ):
             raise ValidationError(
                 f"distillation_protocol must be one of {tuple(_DISTILLATION_PROTOCOLS)}; "
                 f"got {distillation_protocol!r}."
@@ -1035,9 +1043,7 @@ class LatticeSurgeryCompiler:
                 )
                 continue
 
-            raise ValidationError(
-                f"Operation {name!r} is not supported by LatticeSurgeryCompiler."
-            )
+            raise ValidationError(f"Operation {name!r} is not supported by LatticeSurgeryCompiler.")
 
         # If the circuit had no explicit final measurements, append terminal PBC readout
         # for active logical qubits so the spacetime volume accounts for readout.
@@ -1124,7 +1130,8 @@ class LatticeSurgeryCompiler:
         magic_budget = self.target_logical_error_rate / 2.0
         distill_levels = self._select_distillation_levels(total_t_count, magic_budget)
 
-        # 5. Search minimum odd surface code distance d >= 3 satisfying total logical failure <= eps_target
+        # 5. Search minimum odd surface code distance d >= 3 satisfying total logical failure <=
+        # eps_target
         chosen_distance: int | None = None
         chosen_factory: MagicStateFactorySpec | None = None
         chosen_total_cycles = 0
@@ -1146,7 +1153,9 @@ class LatticeSurgeryCompiler:
                     )
                     rounds_single = int(math.ceil(total_t_count / probe.outputs_per_round))
                     raw_distill_cycles = rounds_single * probe.distillation_cycles
-                    n_factories = max(1, int(math.ceil(raw_distill_cycles / max(1, circuit_code_cycles))))
+                    n_factories = max(
+                        1, int(math.ceil(raw_distill_cycles / max(1, circuit_code_cycles)))
+                    )
                 else:
                     n_factories = 1
 

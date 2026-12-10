@@ -5,8 +5,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from ..errors import ValidationError
-from ..ir.core import integer
+from ..ir.core import Circuit, integer
 
 
 def select_network_input(batch, input_features, selector=None):
@@ -118,9 +120,11 @@ class StagewiseOptimizer:
                 if full_tree:
                     selected = frozenset(names)
                     local_gradients = jax.tree_util.tree_map_with_path(
-                        lambda path, g: g
-                        if path and getattr(path[0], "key", None) in selected
-                        else jnp.zeros_like(g),
+                        lambda path, g, selected=selected: (
+                            g
+                            if path and getattr(path[0], "key", None) in selected
+                            else jnp.zeros_like(g)
+                        ),
                         gradients,
                     )
                     local_parameters = parameters
@@ -142,7 +146,7 @@ class StagewiseOptimizer:
 
 @dataclass(frozen=True)
 class QNSPSAResult:
-    """Result of O(1)-circuit-cost Quantum Natural SPSA optimization (Gacon et al., Quantum 2021)."""
+    "Result of O(1)-circuit-cost Quantum Natural SPSA optimization (Gacon et al., Quantum 2021)."
 
     parameters: Any
     initial_loss: float
@@ -182,7 +186,9 @@ class QuantumNaturalSPSA:
             raise ValidationError("circuit must be an OpenQML Circuit.")
         self.circuit = circuit
         self.observable = observable
-        self.parameters = tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+        self.parameters = (
+            tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+        )
         if not self.parameters:
             raise ValidationError("QuantumNaturalSPSA requires at least one free parameter.")
         if not math.isfinite(float(lr)) or float(lr) <= 0.0:
@@ -200,15 +206,16 @@ class QuantumNaturalSPSA:
 
     def _state(self, theta):
         import numpy as np
+
         from ..sim.dense import statevector
 
-        bind = {name: float(v) for name, v in zip(self.parameters, theta)}
+        bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         return np.asarray(statevector(self.circuit.bind(bind)), dtype=np.complex128).reshape(-1)
 
     def _energy(self, theta) -> float:
         from ..sim.dense import expectation
 
-        bind = {name: float(v) for name, v in zip(self.parameters, theta)}
+        bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         return float(expectation(self.circuit, self.observable, bind))
 
     def estimate_metric_sample(self, theta, rng) -> tuple[Any, int]:
@@ -348,7 +355,9 @@ class VariationalQITE:
 
         self.circuit = circuit
         self.observable = observable
-        self.parameters = tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+        self.parameters = (
+            tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+        )
         if not self.parameters:
             raise ValidationError("VariationalQITE requires at least one free parameter.")
         self.backend = backend
@@ -359,24 +368,30 @@ class VariationalQITE:
     def _energy(self, theta) -> float:
         import numpy as np
 
-        bind = {name: float(v) for name, v in zip(self.parameters, theta)}
+        bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         if self.backend == "mps":
             from ..sim._mps import mps_adjoint_vjp
+
             vals, _, _, _ = mps_adjoint_vjp(
-                self.circuit, (self.observable,), bind,
-                np.array([1.0], dtype=np.float64), self.parameters,
+                self.circuit,
+                (self.observable,),
+                bind,
+                np.array([1.0], dtype=np.float64),
+                self.parameters,
                 max_bond_dimension=self.max_bond_dimension,
             )
             return float(np.asarray(vals, dtype=np.float64).reshape(-1)[0])
         from ..sim.dense import expectation
+
         return float(expectation(self.circuit, self.observable, bind))
 
     def _metric_and_grad(self, theta):
         import numpy as np
 
-        bind = {name: float(v) for name, v in zip(self.parameters, theta)}
+        bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         if self.backend == "mps":
             from ..sim._mps import mps_adjoint_vjp, mps_fubini_study_metric
+
             g_fs = np.asarray(
                 mps_fubini_study_metric(
                     self.circuit, bind, self.parameters, max_bond_dimension=self.max_bond_dimension
@@ -384,8 +399,11 @@ class VariationalQITE:
                 dtype=np.float64,
             )
             _, grad_arr, _, _ = mps_adjoint_vjp(
-                self.circuit, (self.observable,), bind,
-                np.array([1.0], dtype=np.float64), self.parameters,
+                self.circuit,
+                (self.observable,),
+                bind,
+                np.array([1.0], dtype=np.float64),
+                self.parameters,
                 max_bond_dimension=self.max_bond_dimension,
             )
             return g_fs, np.asarray(grad_arr, dtype=np.float64).reshape(-1)
@@ -393,13 +411,21 @@ class VariationalQITE:
         from ..autodiff.adjoint import AdjointPlan
         from ..autodiff.geometry import quantum_metric
 
-        g_fs = np.asarray(quantum_metric(self.circuit, parameters=self.parameters).matrix(bind), dtype=np.float64)
-        col_bind = {name: np.array([float(v)], dtype=np.float64) for name, v in zip(self.parameters, theta)}
+        g_fs = np.asarray(
+            quantum_metric(self.circuit, parameters=self.parameters).matrix(bind), dtype=np.float64
+        )
+        col_bind = {
+            name: np.array([float(v)], dtype=np.float64)
+            for name, v in zip(self.parameters, theta, strict=False)
+        }
         g_out = AdjointPlan(self.circuit, (self.observable,)).vjp(
             col_bind, np.array([[1.0]], dtype=np.float64), parameters=self.parameters
         )
         if isinstance(g_out, Mapping):
-            grad = np.array([float(np.asarray(g_out[name]).reshape(-1)[0]) for name in self.parameters], dtype=np.float64)
+            grad = np.array(
+                [float(np.asarray(g_out[name]).reshape(-1)[0]) for name in self.parameters],
+                dtype=np.float64,
+            )
         else:
             grad = np.asarray(g_out, dtype=np.float64).reshape(-1)
         return g_fs, grad
@@ -408,7 +434,9 @@ class VariationalQITE:
         import numpy as np
 
         g_fs, grad = self._metric_and_grad(theta)
-        a_mat = 0.5 * (g_fs + g_fs.T) + self.regularization * np.eye(len(self.parameters), dtype=np.float64)
+        a_mat = 0.5 * (g_fs + g_fs.T) + self.regularization * np.eye(
+            len(self.parameters), dtype=np.float64
+        )
         c_vec = -0.5 * grad
         return np.linalg.solve(a_mat, c_vec), g_fs
 
@@ -422,7 +450,9 @@ class VariationalQITE:
             raise ValidationError("tau_final must be finite and > 0.")
         theta = np.asarray(init_params, dtype=np.float64).reshape(-1).copy()
         if theta.shape[0] != len(self.parameters) or not np.all(np.isfinite(theta)):
-            raise ValidationError(f"init_params must be finite 1D of length {len(self.parameters)}.")
+            raise ValidationError(
+                f"init_params must be finite 1D of length {len(self.parameters)}."
+            )
 
         dtau = tf / float(steps)
         e0 = self._energy(theta)
@@ -472,7 +502,8 @@ class QuantumKrylovResult:
 
 
 class QuantumKrylovSolver:
-    """Real-Time Quantum Krylov Subspace Diagonalization (Motta et al., Nature Physics 2020; Stair et al., JCTC 2020).
+    """Real-Time Quantum Krylov Subspace Diagonalization (Motta et al., Nature Physics 2020; Stair
+    et al., JCTC 2020).
 
     Constructs the non-orthogonal real-time Krylov basis
         |phi_k> = exp(-i H k dt) |psi_0>,   k = 0, 1, ..., D - 1
@@ -526,6 +557,7 @@ class QuantumKrylovSolver:
 
     def _hamiltonian_terms_and_matrix(self, num_qubits: int):
         import numpy as np
+
         from ..ir.observables import Hamiltonian, PauliString
 
         h = self.hamiltonian
@@ -540,18 +572,24 @@ class QuantumKrylovSolver:
         elif isinstance(h, Hamiltonian):
             terms = [(float(term.coefficient), term.paulis) for term in h.terms]
         else:
-            raise ValidationError("hamiltonian must be a Hamiltonian, PauliString, or Hermitian ndarray.")
+            raise ValidationError(
+                "hamiltonian must be a Hamiltonian, PauliString, or Hermitian ndarray."
+            )
         dim = 1 << num_qubits
         h_mat = np.zeros((dim, dim), dtype=np.complex128)
         for coeff, pstr in terms:
             if len(pstr) != num_qubits:
-                raise ValidationError(f"Pauli term {pstr!r} width does not match num_qubits={num_qubits}.")
+                raise ValidationError(
+                    f"Pauli term {pstr!r} width does not match num_qubits={num_qubits}."
+                )
             h_mat += coeff * self._pauli_matrix(pstr)
         return terms, 0.5 * (h_mat + h_mat.conj().T)
 
     @staticmethod
     def _apply_pauli_exp(state, pauli_str: str, angle: float):
-        """Apply exp(-i * angle * P) |state> = cos(angle)|state> - i sin(angle) P|state> in O(2^n)."""
+        """Apply exp(-i * angle * P) |state> = cos(angle)|state> - i sin(angle) P|state> in
+        O(2^n).
+        """
         import numpy as np
 
         n = len(pauli_str)
@@ -580,13 +618,18 @@ class QuantumKrylovSolver:
         return math.cos(angle) * state - 1.0j * math.sin(angle) * p_state
 
     def solve(self, initial_state_or_circuit, *, bindings=None) -> QuantumKrylovResult:
-        """Compute low-lying spectrum & ground state via SVD-regularized Quantum Krylov Diagonalization."""
+        """Compute low-lying spectrum & ground state via SVD-regularized Quantum Krylov
+        Diagonalization.
+        """
         import numpy as np
+
         from ..ir.core import Circuit
         from ..sim.dense import statevector
 
         if isinstance(initial_state_or_circuit, Circuit):
-            bound = initial_state_or_circuit.bind(bindings) if bindings else initial_state_or_circuit
+            bound = (
+                initial_state_or_circuit.bind(bindings) if bindings else initial_state_or_circuit
+            )
             psi0 = np.asarray(statevector(bound), dtype=np.complex128).reshape(-1)
             n_qubits = int(bound.num_qubits)
         else:
@@ -672,7 +715,9 @@ class QuantumKrylovSolver:
 
 @dataclass(frozen=True)
 class QuantumThermalizerResult:
-    """Result of Variational Quantum Thermalizer (VQT — Verdon et al., 2019) Gibbs state preparation."""
+    """Result of Variational Quantum Thermalizer (VQT — Verdon et al., 2019) Gibbs state
+    preparation.
+    """
 
     free_energy: float
     exact_free_energy: float
@@ -694,8 +739,10 @@ class QuantumThermalizer:
         p_q = sigmoid(phi_q),
     and minimizes the exact Helmholtz free energy
         F(theta, phi) = Tr(rho(theta, phi) H) - (1 / beta) * S(rho(theta, phi)),
-    exploiting unitary invariance of von Neumann entropy S(rho) = -sum_q [p_q ln p_q + (1-p_q) ln(1-p_q)].
-    By the Gibbs variational principle, F(theta, phi) >= F_exact(beta) = -(1/beta) ln Tr(exp(-beta H))
+    exploiting unitary invariance of von Neumann entropy S(rho) = -sum_q [p_q ln p_q + (1-p_q)
+    ln(1-p_q)].
+    By the Gibbs variational principle, F(theta, phi) >= F_exact(beta) = -(1/beta) ln Tr(exp(-beta
+    H))
     with equality iff rho(theta, phi) == exp(-beta H) / Z(beta).
     """
 
@@ -716,12 +763,17 @@ class QuantumThermalizer:
         self.circuit = circuit
         self.hamiltonian = hamiltonian
         self.beta = float(beta)
-        self.parameters = tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+        self.parameters = (
+            tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+        )
         if not self.parameters:
-            raise ValidationError("QuantumThermalizer requires at least one free circuit parameter.")
+            raise ValidationError(
+                "QuantumThermalizer requires at least one free circuit parameter."
+            )
 
     def _hamiltonian_matrix(self):
         import numpy as np
+
         from ..ir.observables import Hamiltonian, PauliString
 
         n_q = int(self.circuit.num_qubits)
@@ -734,7 +786,9 @@ class QuantumThermalizer:
         elif isinstance(h, Hamiltonian):
             terms = [(float(term.coefficient), term.paulis) for term in h.terms]
         else:
-            raise ValidationError("hamiltonian must be a Hamiltonian, PauliString, or Hermitian ndarray.")
+            raise ValidationError(
+                "hamiltonian must be a Hamiltonian, PauliString, or Hermitian ndarray."
+            )
         dim = 1 << n_q
         h_mat = np.zeros((dim, dim), dtype=np.complex128)
         for coeff, pstr in terms:
@@ -743,11 +797,12 @@ class QuantumThermalizer:
 
     def _unitary(self, theta):
         import numpy as np
+
         from ..sim.dense import statevector
 
         n_q = int(self.circuit.num_qubits)
         dim = 1 << n_q
-        bind = {name: float(v) for name, v in zip(self.parameters, theta)}
+        bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         bound = self.circuit.bind(bind)
         u_mat = np.empty((dim, dim), dtype=np.complex128)
         for x in range(dim):
@@ -863,13 +918,17 @@ class QuantumThermalizer:
                 pq = float(np.clip(p_q[q], 1e-12, 1.0 - 1e-12))
                 e1 = float(np.sum(p_x[m1] * diag_e[m1])) / pq
                 e0 = float(np.sum(p_x[~m1] * diag_e[~m1])) / (1.0 - pq)
-                g_phi[q] = pq * (1.0 - pq) * ((e1 - e0) + float(np.clip(phi[q], -20.0, 20.0)) / self.beta)
+                g_phi[q] = (
+                    pq * (1.0 - pq) * ((e1 - e0) + float(np.clip(phi[q], -20.0, 20.0)) / self.beta)
+                )
 
             # Central finite-difference gradient wrt theta
             g_theta = np.empty(n_p, dtype=np.float64)
             for i in range(n_p):
-                tp = theta.copy(); tp[i] += eps_fd
-                tm = theta.copy(); tm[i] -= eps_fd
+                tp = theta.copy()
+                tp[i] += eps_fd
+                tm = theta.copy()
+                tm[i] -= eps_fd
                 up = self._unitary(tp)
                 um = self._unitary(tm)
                 ep = float(np.dot(p_x, np.real(np.sum(up.conj() * (h_mat @ up), axis=0))))
@@ -879,8 +938,8 @@ class QuantumThermalizer:
             g_all = np.concatenate([g_theta, g_phi])
             m_v = b1 * m_v + (1.0 - b1) * g_all
             v_v = b2 * v_v + (1.0 - b2) * (g_all * g_all)
-            m_hat = m_v / (1.0 - b1 ** step)
-            v_hat = v_v / (1.0 - b2 ** step)
+            m_hat = m_v / (1.0 - b1**step)
+            v_hat = v_v / (1.0 - b2**step)
             upd = float(lr) * m_hat / (np.sqrt(v_hat) + eps_adam)
             theta -= upd[:n_p]
             phi -= upd[n_p:]
@@ -959,9 +1018,7 @@ class VariationalQuantumDeflation:
 
         self.circuit = circuit
         self.hamiltonian = hamiltonian
-        self.parameters = (
-            tuple(parameters) if parameters is not None else tuple(circuit.parameters)
-        )
+        self.parameters = tuple(parameters) if parameters is not None else tuple(circuit.parameters)
         if not self.parameters:
             raise ValidationError("VariationalQuantumDeflation requires a parameterized circuit.")
         self.num_states = n_states
@@ -970,18 +1027,32 @@ class VariationalQuantumDeflation:
 
     def _hamiltonian_matrix(self):
         import numpy as np
-        from ..ir.observables import PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian, _pauli_terms, _pauli_sites
+
+        from ..ir.observables import (
+            Hamiltonian,
+            PauliString,
+            SparseHamiltonian,
+            SparsePauliString,
+            _pauli_sites,
+            _pauli_terms,
+        )
 
         n_q = self.circuit.num_qubits
         dim = 1 << n_q
         if isinstance(self.hamiltonian, np.ndarray):
             h = np.asarray(self.hamiltonian, dtype=np.complex128)
             if h.shape != (dim, dim):
-                raise ValidationError(f"Hamiltonian matrix must have shape {(dim, dim)}; got {h.shape}.")
+                raise ValidationError(
+                    f"Hamiltonian matrix must have shape {(dim, dim)}; got {h.shape}."
+                )
             return 0.5 * (h + h.conj().T)
 
-        if not isinstance(self.hamiltonian, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
-            raise ValidationError("hamiltonian must be a PauliString, Hamiltonian, SparseHamiltonian, or ndarray.")
+        if not isinstance(
+            self.hamiltonian, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+        ):
+            raise ValidationError(
+                "hamiltonian must be a PauliString, Hamiltonian, SparseHamiltonian, or ndarray."
+            )
 
         pauli_mats = {
             "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
@@ -1001,9 +1072,10 @@ class VariationalQuantumDeflation:
 
     def _statevector(self, theta):
         import numpy as np
+
         from ..sim.dense import statevector as _dense_sv
 
-        bind = {name: float(val) for name, val in zip(self.parameters, theta)}
+        bind = {name: float(val) for name, val in zip(self.parameters, theta, strict=False)}
         return np.asarray(_dense_sv(self.circuit.bind(bind)), dtype=np.complex128).reshape(-1)
 
     def run(
@@ -1054,7 +1126,7 @@ class VariationalQuantumDeflation:
         eps_fd = 1e-6
         b1, b2, eps_adam = 0.9, 0.999, 1e-8
 
-        for k in range(self.num_states):
+        for _k in range(self.num_states):
             best_loss = float("inf")
             best_theta = None
             best_sv = None
@@ -1082,18 +1154,22 @@ class VariationalQuantumDeflation:
 
                     grad = np.empty(n_p, dtype=np.float64)
                     for i in range(n_p):
-                        tp = theta.copy(); tp[i] += eps_fd
-                        tm = theta.copy(); tm[i] -= eps_fd
+                        tp = theta.copy()
+                        tp[i] += eps_fd
+                        tm = theta.copy()
+                        tm[i] -= eps_fd
                         lp, _, _ = _loss_and_energy(tp)
                         lm, _, _ = _loss_and_energy(tm)
                         grad[i] = (lp - lm) / (2.0 * eps_fd)
 
                     m_v = b1 * m_v + (1.0 - b1) * grad
                     v_v = b2 * v_v + (1.0 - b2) * (grad * grad)
-                    m_hat = m_v / (1.0 - b1 ** step)
-                    v_hat = v_v / (1.0 - b2 ** step)
+                    m_hat = m_v / (1.0 - b1**step)
+                    v_hat = v_v / (1.0 - b2**step)
                     # Cosine annealing for tight final convergence
-                    lr_t = float(lr) * (0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps)))
+                    lr_t = float(lr) * (
+                        0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps))
+                    )
                     theta -= lr_t * m_hat / (np.sqrt(v_hat) + eps_adam)
 
                 final_loss, final_en, final_sv = _loss_and_energy(theta)
@@ -1171,22 +1247,35 @@ class QuantumSubspaceExpansion:
         excitations=None,
         rcond: float = 1e-6,
     ):
-        from ..ir.observables import PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian
+        from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
 
         if not isinstance(rcond, (int, float)) or not math.isfinite(rcond) or rcond <= 0:
             raise ValidationError(f"rcond must be positive and finite; got {rcond!r}.")
         self.hamiltonian = hamiltonian
         self.rcond = float(rcond)
 
-        if isinstance(hamiltonian, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
-            n_q = hamiltonian.num_qubits if hasattr(hamiltonian, "num_qubits") else len(hamiltonian.paulis)
+        if isinstance(
+            hamiltonian, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+        ):
+            n_q = (
+                hamiltonian.num_qubits
+                if hasattr(hamiltonian, "num_qubits")
+                else len(hamiltonian.paulis)
+            )
         elif num_qubits is not None:
             n_q = integer(num_qubits, "num_qubits", 1)
         else:
             import numpy as np
+
             arr = np.asarray(hamiltonian)
-            if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or (arr.shape[0] & (arr.shape[0] - 1)) != 0:
-                raise ValidationError("Cannot infer num_qubits from hamiltonian; pass num_qubits explicitly.")
+            if (
+                arr.ndim != 2
+                or arr.shape[0] != arr.shape[1]
+                or (arr.shape[0] & (arr.shape[0] - 1)) != 0
+            ):
+                raise ValidationError(
+                    "Cannot infer num_qubits from hamiltonian; pass num_qubits explicitly."
+                )
             n_q = arr.shape[0].bit_length() - 1
         self.num_qubits = int(n_q)
 
@@ -1203,7 +1292,9 @@ class QuantumSubspaceExpansion:
                 e.paulis if isinstance(e, PauliString) else str(e) for e in excitations
             )
             if not self.excitations or any(len(w) != self.num_qubits for w in self.excitations):
-                raise ValidationError(f"All excitation Pauli strings must have length {self.num_qubits}.")
+                raise ValidationError(
+                    f"All excitation Pauli strings must have length {self.num_qubits}."
+                )
 
     def _pauli_matrix(self, word: str):
         import numpy as np
@@ -1223,16 +1314,30 @@ class QuantumSubspaceExpansion:
 
     def _hamiltonian_matrix(self):
         import numpy as np
-        from ..ir.observables import _pauli_terms, _pauli_sites, PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian
+
+        from ..ir.observables import (
+            Hamiltonian,
+            PauliString,
+            SparseHamiltonian,
+            SparsePauliString,
+            _pauli_sites,
+            _pauli_terms,
+        )
 
         dim = 1 << self.num_qubits
         if isinstance(self.hamiltonian, np.ndarray):
             h = np.asarray(self.hamiltonian, dtype=np.complex128)
             if h.shape != (dim, dim):
-                raise ValidationError(f"Hamiltonian matrix must have shape {(dim, dim)}; got {h.shape}.")
+                raise ValidationError(
+                    f"Hamiltonian matrix must have shape {(dim, dim)}; got {h.shape}."
+                )
             return 0.5 * (h + h.conj().T)
-        if not isinstance(self.hamiltonian, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
-            raise ValidationError("hamiltonian must be a PauliString, Hamiltonian, SparseHamiltonian, or ndarray.")
+        if not isinstance(
+            self.hamiltonian, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+        ):
+            raise ValidationError(
+                "hamiltonian must be a PauliString, Hamiltonian, SparseHamiltonian, or ndarray."
+            )
         h = np.zeros((dim, dim), dtype=np.complex128)
         for term in _pauli_terms(self.hamiltonian):
             coeff = float(getattr(term, "coefficient", getattr(term, "coeff", 1.0)))
@@ -1263,7 +1368,8 @@ class QuantumSubspaceExpansion:
             is_pure = False
         else:
             raise ValidationError(
-                f"state_or_rho must be a statevector of length {dim} or density matrix of shape {(dim, dim)}."
+                f"state_or_rho must be a statevector of length {dim} or density "
+                f"matrix of shape {(dim, dim)}."
             )
 
         h_mat = self._hamiltonian_matrix()
@@ -1287,7 +1393,8 @@ class QuantumSubspaceExpansion:
                 ea_dag = e_mats[a].conj().T
                 ea_dag_h = ea_dag @ h_mat
                 for b in range(a, k_dim):
-                    # Tr(rho E_a^dag E_b) = Tr(E_b rho E_a^dag) = sum_{ij} (E_b rho)_{ij} (E_a^dag)_{ji}
+                    # Tr(rho E_a^dag E_b) = Tr(E_b rho E_a^dag) = sum_{ij} (E_b rho)_{ij}
+                    # (E_a^dag)_{ji}
                     s_val = np.einsum("ij,ji->", e_rho[b], ea_dag)
                     h_val = np.einsum("ij,ji->", e_rho[b], ea_dag_h)
                     s_sub[a, b] = s_val
@@ -1430,7 +1537,9 @@ class QuantumSingularValueTransformation:
         xs = 0.5 * (lo + hi) + 0.5 * (hi - lo) * cheb
         ys = np.asarray([float(target_fn(float(xv))) for xv in xs], dtype=np.float64)
         if np.max(np.abs(ys)) > 1.0 + 1e-9:
-            raise ValidationError("target_fn(x) must satisfy |f(x)| <= 1 on domain for unitary QSVT.")
+            raise ValidationError(
+                "target_fn(x) must satisfy |f(x)| <= 1 on domain for unitary QSVT."
+            )
 
         d = self.degree
         rng = np.random.default_rng(int(seed))
@@ -1512,9 +1621,11 @@ class QuantumSingularValueTransformation:
                     break
                 m_v = b1 * m_v + (1.0 - b1) * grad
                 v_v = b2 * v_v + (1.0 - b2) * (grad * grad)
-                m_h = m_v / (1.0 - b1 ** step)
-                v_h = v_v / (1.0 - b2 ** step)
-                lr_t = float(lr) * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps)))
+                m_h = m_v / (1.0 - b1**step)
+                v_h = v_v / (1.0 - b2**step)
+                lr_t = float(lr) * (
+                    0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps))
+                )
                 phi -= lr_t * m_h / (np.sqrt(v_h) + eps_a)
 
         # Second-order BFGS polish using exact O(d) analytic QSP gradient (if scipy available)
@@ -1550,7 +1661,9 @@ class QuantumSingularValueTransformation:
         if float(np.max(np.abs(evals))) > 1.0 + 1e-9:
             raise ValidationError("Block encoding requires spectral norm ||A||_2 <= 1.")
         evals_c = np.clip(evals, -1.0, 1.0)
-        sqrt_comp = (evecs * np.sqrt(np.maximum(1.0 - evals_c * evals_c, 0.0))[None, :]) @ evecs.conj().T
+        sqrt_comp = (
+            evecs * np.sqrt(np.maximum(1.0 - evals_c * evals_c, 0.0))[None, :]
+        ) @ evecs.conj().T
         top = np.hstack([a, sqrt_comp])
         bot = np.hstack([sqrt_comp, -a])
         return np.vstack([top, bot])
@@ -1570,7 +1683,9 @@ class QuantumSingularValueTransformation:
         d = a.shape[0]
         sv = np.asarray(state, dtype=np.complex128).reshape(-1)
         if sv.shape[0] != d:
-            raise ValidationError(f"state length ({sv.shape[0]}) must match matrix dimension ({d}).")
+            raise ValidationError(
+                f"state length ({sv.shape[0]}) must match matrix dimension ({d})."
+            )
         phi = np.asarray(phases, dtype=np.float64).reshape(-1)
         if phi.size < 2:
             raise ValidationError("phases must have length >= 2.")
@@ -1635,23 +1750,23 @@ class VQLSResult:
 class VariationalQuantumLinearSolver:
     r"""Barren-Plateau-Resilient Variational Quantum Linear Solver (VQLS).
 
-    Solves the linear system :math:`A |x
-angle \propto |b
-angle` on :math:`n`
-    qubits using the local cost function of Bravo-Prieto et al. (*Quantum* 7,
-    1188, 2023), proven to avoid barren plateaus at logarithmic depth:
+        Solves the linear system :math:`A |x
+    angle \propto |b
+    angle` on :math:`n`
+        qubits using the local cost function of Bravo-Prieto et al. (*Quantum* 7,
+        1188, 2023), proven to avoid barren plateaus at logarithmic depth:
 
-    .. math::
-        C_L(	heta) = 1 - rac{\langle \psi(	heta) | A^\dagger U_b
-        \left(rac{1}{n}\sum_{j=0}^{n-1} |0_j
-angle\langle 0_j| \otimes I_{ar j}
-ight)
-        U_b^\dagger A | \psi(	heta)
-angle}{\langle \psi(	heta) | A^\dagger A | \psi(	heta)
-angle}
+        .. math::
+            C_L(	heta) = 1 - rac{\langle \psi(	heta) | A^\dagger U_b
+            \left(rac{1}{n}\sum_{j=0}^{n-1} |0_j
+    angle\langle 0_j| \otimes I_{ar j}
+    ight)
+            U_b^\dagger A | \psi(	heta)
+    angle}{\langle \psi(	heta) | A^\dagger A | \psi(	heta)
+    angle}
 
-    Combines exact analytic parameter-shift gradients of the Rayleigh-quotient
-    local cost with Adam warm-start and BFGS second-order refinement.
+        Combines exact analytic parameter-shift gradients of the Rayleigh-quotient
+        local cost with Adam warm-start and BFGS second-order refinement.
     """
 
     def __init__(
@@ -1664,8 +1779,9 @@ angle}
         use_bfgs_polish: bool = True,
         seed: int = 42,
     ) -> None:
-        from ..ir.core import Circuit
         from ..errors import ValidationError
+        from ..ir.core import Circuit
+
         if not isinstance(ansatz, Circuit):
             raise ValidationError("ansatz must be an OpenQML Circuit.")
         if cost_type not in ("local", "global"):
@@ -1684,6 +1800,7 @@ angle}
     @staticmethod
     def _build_local_projector(num_qubits: int, b_unitary: "np.ndarray") -> "np.ndarray":
         import numpy as np
+
         dim = 1 << num_qubits
         proj_0 = np.zeros((dim, dim), dtype=np.complex128)
         idx = np.arange(dim, dtype=np.int64)
@@ -1696,6 +1813,7 @@ angle}
     @staticmethod
     def _state_prep_unitary(b_vec: "np.ndarray") -> "np.ndarray":
         import numpy as np
+
         dim = b_vec.shape[0]
         e0 = np.zeros(dim, dtype=np.complex128)
         e0[0] = 1.0
@@ -1719,8 +1837,10 @@ angle}
     ) -> VQLSResult:
         """Solve A |x> = |b> variationally and verify exact residual & fidelity."""
         import numpy as np
+
         from ..errors import ValidationError
         from ..sim.dense import statevector
+
         a_mat = np.asarray(A, dtype=np.complex128)
         dim = 1 << self.num_qubits
         if a_mat.shape != (dim, dim) or not np.all(np.isfinite(a_mat)):
@@ -1758,7 +1878,7 @@ angle}
                 raise ValidationError(f"init_params must have length {n_p}.")
 
         def _state(vec):
-            bind = {name: float(val) for name, val in zip(self.param_names, vec)}
+            bind = {name: float(val) for name, val in zip(self.param_names, vec, strict=False)}
             return np.asarray(statevector(self.ansatz.bind(bind)), dtype=np.complex128).reshape(-1)
 
         def _cost_and_grad(vec):
@@ -1856,7 +1976,9 @@ angle}
 
         return VQLSResult(
             solution_state=psi_fin,
-            parameters={name: float(val) for name, val in zip(self.param_names, theta)},
+            parameters={
+                name: float(val) for name, val in zip(self.param_names, theta, strict=False)
+            },
             local_cost=float(max(0.0, loc_cost)),
             global_cost=float(max(0.0, glob_cost)),
             relative_residual=rel_res,
@@ -1881,7 +2003,7 @@ class QHLResult:
 
 
 class QuantumHamiltonianLearning:
-    r"""Heisenberg-equation Quantum Hamiltonian Learning (Wiebe et al. PRL 2014; Gu et al. Nat. Phys. 2024).
+    r"""Learn a Hamiltonian from dynamics using the Heisenberg equation.
 
     Reconstructs unknown Pauli-basis Hamiltonian coefficients :math:`c \in \mathbb{R}^K`
     in :math:`H = \sum_{k=1}^K c_k P_k` directly from short-time quantum dynamics
@@ -1992,13 +2114,18 @@ class QuantumHamiltonianLearning:
         import numpy as np
 
         if true_coefficients is None and evolution_fn is None:
-            raise ValidationError("Provide either true_coefficients or an evolution_fn(t, psi0) callable.")
+            raise ValidationError(
+                "Provide either true_coefficients or an evolution_fn(t, psi0) callable."
+            )
 
         true_vec: np.ndarray | None = None
         basis_mats = [self._pauli_matrix(p) for p in self.pauli_basis]
         if true_coefficients is not None:
             if isinstance(true_coefficients, Mapping):
-                true_vec = np.array([float(true_coefficients.get(p, 0.0)) for p in self.pauli_basis], dtype=np.float64)
+                true_vec = np.array(
+                    [float(true_coefficients.get(p, 0.0)) for p in self.pauli_basis],
+                    dtype=np.float64,
+                )
             else:
                 true_vec = np.asarray(true_coefficients, dtype=np.float64).reshape(-1)
                 if true_vec.size != len(self.pauli_basis):
@@ -2007,7 +2134,7 @@ class QuantumHamiltonianLearning:
         if evolution_fn is None:
             assert true_vec is not None
             h_true = np.zeros((1 << self.num_qubits, 1 << self.num_qubits), dtype=np.complex128)
-            for coeff, mat in zip(true_vec, basis_mats):
+            for coeff, mat in zip(true_vec, basis_mats, strict=False):
                 h_true += coeff * mat
             evals, evecs = np.linalg.eigh(h_true)
 
@@ -2031,8 +2158,7 @@ class QuantumHamiltonianLearning:
 
         # Precompute commutator operators i [P_k, O_m]
         comm_table = [
-            [1j * (p_mat @ o_mat - o_mat @ p_mat) for p_mat in basis_mats]
-            for o_mat in obs_mats
+            [1j * (p_mat @ o_mat - o_mat @ p_mat) for p_mat in basis_mats] for o_mat in obs_mats
         ]
 
         row = 0
@@ -2047,7 +2173,9 @@ class QuantumHamiltonianLearning:
                     exp_m += float(rng.normal(0.0, self.shot_noise_std))
                 rhs[row] = (exp_p - exp_m) / (2.0 * self.dt)
                 for k_idx in range(k_dim):
-                    design[row, k_idx] = float(np.real(np.vdot(psi0, comm_table[m_idx][k_idx] @ psi0)))
+                    design[row, k_idx] = float(
+                        np.real(np.vdot(psi0, comm_table[m_idx][k_idx] @ psi0))
+                    )
                 row += 1
 
         # SVD-based Tikhonov-regularized least squares
@@ -2063,7 +2191,9 @@ class QuantumHamiltonianLearning:
         max_err = float(np.max(np.abs(c_hat - true_vec))) if true_vec is not None else None
 
         return QHLResult(
-            estimated_coefficients={p: float(v) for p, v in zip(self.pauli_basis, c_hat)},
+            estimated_coefficients={
+                p: float(v) for p, v in zip(self.pauli_basis, c_hat, strict=False)
+            },
             design_condition_number=cond,
             residual_norm=res_norm,
             num_probes=len(probes),
@@ -2090,7 +2220,7 @@ class IterativeQuantumPhaseEstimator:
     r"""Single-ancilla Iterative Quantum Phase Estimation (Kitaev 1995; Dobsicek et al. PRA 2007).
 
     Estimates the eigenphase :math:`\phi \in [0, 1)` of a unitary operator :math:`U`
-    acting on an eigenstate :math:`|\psi\rangle` (:math:`U|\psi\rangle = e^{2\pi i \phi}|\psi\rangle`)
+    acting on an eigenstate :math:`|\psi\rangle` with phase :math:`2\pi\phi`
     using **only 1 ancilla qubit** instead of :math:`m` ancillas, extracting the
     binary expansion :math:`\phi = 0.\phi_1 \phi_2 \dots \phi_m` from least-significant
     bit :math:`\phi_m` to most-significant bit :math:`\phi_1` via controlled-:math:`U^{2^{k-1}}`
@@ -2138,7 +2268,7 @@ class IterativeQuantumPhaseEstimator:
             u_pow = powers[k]
             total_powers += 1 << k
             # Ancilla |0> -> H -> |+>, Controlled-U^{2^k} on |psi>, Rz(-2*pi*phase_feedback), H
-            # State before final H: (|0>|psi> + e^{-2*pi*i*phase_feedback} |1>(U^{2^k}|psi>)) / sqrt(2)
+            # The control applies the feedback phase before the final Hadamard.
             # After final H:
             #   |0> branch: 0.5 * (|psi> + e^{-i*omega} U^{2^k}|psi>)
             #   |1> branch: 0.5 * (|psi> - e^{-i*omega} U^{2^k}|psi>)

@@ -93,7 +93,9 @@ def hybrid_qnm(model, **options):
     return HybridQNM(model, **options)
 
 
-def newton_schulz_orthogonalize(matrix: np.ndarray, *, steps: int = 5, eps: float = 1e-7) -> np.ndarray:
+def newton_schulz_orthogonalize(
+    matrix: np.ndarray, *, steps: int = 5, eps: float = 1e-7
+) -> np.ndarray:
     """Quintic Newton-Schulz iteration (Muon) for the polar factor UV^T.
 
     Maps a 2D gradient/momentum matrix G to an approximately orthogonal update
@@ -101,7 +103,9 @@ def newton_schulz_orthogonalize(matrix: np.ndarray, *, steps: int = 5, eps: floa
     """
     arr = _as_finite_float_array(matrix, "matrix")
     if arr.ndim != 2:
-        raise ValidationError(f"newton_schulz_orthogonalize requires a 2D matrix, got ndim={arr.ndim}.")
+        raise ValidationError(
+            f"newton_schulz_orthogonalize requires a 2D matrix, got ndim={arr.ndim}."
+        )
     steps_val = _validate_int_scalar(steps, "steps", min_value=1)
     eps_val = _validate_real_scalar(eps, "eps", min_value=0.0, strict_min=True)
 
@@ -381,7 +385,9 @@ class SophiaOptimizer:
             or "m" not in state
             or "h" not in state
         ):
-            raise ValidationError("SophiaOptimizer state_dict must contain 'step_count', 'm', and 'h'.")
+            raise ValidationError(
+                "SophiaOptimizer state_dict must contain 'step_count', 'm', and 'h'."
+            )
         step_count = _validate_int_scalar(state["step_count"], "step_count", min_value=0)
         raw_m, raw_h = state["m"], state["h"]
         if not isinstance(raw_m, dict) or not isinstance(raw_h, dict):

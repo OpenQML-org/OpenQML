@@ -193,7 +193,9 @@ class QuantumAdapter(nn.Module):
         _dtype(self.dtype)
         inputs = jnp.asarray(inputs)
         if inputs.ndim < 1:
-            raise ValidationError("QuantumAdapter requires inputs with at least one feature dimension.")
+            raise ValidationError(
+                "QuantumAdapter requires inputs with at least one feature dimension."
+            )
         spec = hardware_efficient(self.num_qubits, self.depth)
         features = jnp.tanh(
             nn.Dense(self.num_qubits, dtype=self.dtype, param_dtype=self.dtype, name="encoder")(
@@ -262,8 +264,6 @@ class HyperQuantumAdapter(nn.Module):
         return layer(parameters, jnp.asarray(inputs, dtype=self.dtype))
 
 
-
-
 class MPSQuantumLayer(nn.Module):
     """Flax Linen layer backed by OpenQML's bounded-bond-dimension MPS engine."""
 
@@ -297,7 +297,7 @@ class MPSQuantumLayer(nn.Module):
                 raw = identity_block_init(self.circuit, seed=self.seed)
             else:
                 raw = gaussian_small_angle_init(self.circuit, seed=self.seed)
-            name_to_val = dict(zip(self.circuit.parameters, raw))
+            name_to_val = dict(zip(self.circuit.parameters, raw, strict=False))
             vec = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
             return jnp.asarray(vec, dtype=self.dtype)
 

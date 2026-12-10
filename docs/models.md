@@ -1,7 +1,7 @@
 # Models and Estimators
 
 
-> **Scope Note**: Simulated small-qubit wrappers (`QuantumLinear`, `QuantumResidualBlock`, `HybridClassifier`, `HybridRegressor`) are retained as optional compatibility interfaces rather than drop-in replacements that outperform classical MLPs on CPU. For primary hybrid training with `torch.compile(fullgraph=True)`, AMP, and native JAX/XLA differentiation, use `UnifiedHybridLayer`, `TorchQuantumLayer`, `FlaxQuantumLayer`, `jax_quantum_apply`, and `CrossFrameworkQNode`.
+For framework-native training, use the interfaces in the hybrid training guide. The higher-level compatibility layers provide a smaller application API.
 
 OpenQML provides two levels of modeling interfaces:
 
@@ -32,12 +32,16 @@ X = rng.normal(size=(80, 4))
 y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
 y_reg = np.sin(X[:, 0]) + 0.5 * X[:, 1]
 
-clf = QuantumClassifier(in_features=4, n_classes=2, capacity="small", epochs=20, seed=42).fit(X[:60], y_cls[:60])
+clf = QuantumClassifier(in_features=4, n_classes=2, capacity="small", epochs=20, seed=42).fit(
+    X[:60], y_cls[:60]
+)
 reg = QuantumRegressor(in_features=4, capacity="small", epochs=20, seed=42).fit(X[:60], y_reg[:60])
 fmap = QuantumFeatureMap(in_features=4, out_features=6, capacity="small", seed=42)
 K = fmap.fit(X[:20]).kernel_matrix(X[:20])
 
-print(f"Accuracy: {clf.score(X[60:], y_cls[60:]):.3f}, R^2: {reg.score(X[60:], y_reg[60:]):.3f}, K shape: {K.shape}")
+print(
+    f"Accuracy: {clf.score(X[60:], y_cls[60:]):.3f}, R^2: {reg.score(X[60:], y_reg[60:]):.3f}, K shape: {K.shape}"
+)
 ```
 
 ## Structured Hybrid Architectures

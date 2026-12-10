@@ -381,6 +381,7 @@ class AerBackend:
         engine = self._engine(options)
         transpile = dependency("qiskit", "qiskit").transpile
         from qiskit.transpiler.exceptions import TranspilerError
+
         width = max(c.num_qubits for c in circuits)
         if width > engine.num_qubits:
             engine.set_max_qubits(width)

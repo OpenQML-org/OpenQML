@@ -68,7 +68,9 @@ _FIXED["ch"] = np.eye(4, dtype=complex)
 _FIXED["ch"][2:, 2:] = _FIXED["h"]
 _FIXED["cswap"] = np.eye(8, dtype=complex)
 _FIXED["cswap"][4:, 4:] = _FIXED["swap"]
-_FIXED["iswap"] = np.array([[1, 0, 0, 0], [0, 0, 1j, 0], [0, 1j, 0, 0], [0, 0, 0, 1]], dtype=complex)
+_FIXED["iswap"] = np.array(
+    [[1, 0, 0, 0], [0, 0, 1j, 0], [0, 1j, 0, 0], [0, 0, 0, 1]], dtype=complex
+)
 for _k, _v in list(_FIXED.items()):
     _arr = np.ascontiguousarray(_v, dtype=np.complex128)
     _arr.flags.writeable = False
@@ -240,7 +242,9 @@ def _cached_numpy_rotation(name: str, angle: float) -> np.ndarray:
         c, s = math.cos(half), math.sin(half)
         out = np.array([[complex(c, -s), 0.0], [0.0, complex(c, s)]], dtype=np.complex128)
     elif name == "p":
-        out = np.array([[1.0, 0.0], [0.0, complex(math.cos(angle), math.sin(angle))]], dtype=np.complex128)
+        out = np.array(
+            [[1.0, 0.0], [0.0, complex(math.cos(angle), math.sin(angle))]], dtype=np.complex128
+        )
     elif name == "cp":
         out = np.eye(4, dtype=np.complex128)
         out[3, 3] = complex(math.cos(angle), math.sin(angle))
@@ -509,9 +513,7 @@ def _apply_numpy(state, matrix, qubits, num_qubits, *, out=None):
         else:
             result = np.empty_like(state)
         masks = tuple(1 << (num_qubits - 1 - wire) for wire in qubits)
-        _cpu_kernels.apply(
-            state, matrix, result, masks[0], masks[1] if n_q == 2 else 0, True
-        )
+        _cpu_kernels.apply(state, matrix, result, masks[0], masks[1] if n_q == 2 else 0, True)
         return result
     if (
         _cpu_kernels is not None
@@ -850,9 +852,15 @@ def _apply_phase_block(state, group, shape, bindings, num_qubits, ops):
         and state.dtype == np.dtype("complex128")
         and 1 <= len(group.qubits) <= 12
     ):
-        phase_flat = np.ascontiguousarray(np.broadcast_to(phases, (2,) * len(group.qubits)).reshape(-1), dtype=np.complex128)
+        phase_flat = np.ascontiguousarray(
+            np.broadcast_to(phases, (2,) * len(group.qubits)).reshape(-1), dtype=np.complex128
+        )
         qb_arr = np.asarray(group.qubits, dtype=np.int32)
-        out_state = state if (state.flags.writeable and state.flags.c_contiguous) else np.array(state, dtype=np.complex128, copy=True, order="C")
+        out_state = (
+            state
+            if (state.flags.writeable and state.flags.c_contiguous)
+            else np.array(state, dtype=np.complex128, copy=True, order="C")
+        )
         _cpu_kernels.apply_phase_table(out_state, qb_arr, phase_flat, True)
         return out_state
     axes = tuple(2 if q in group.qubits else 1 for q in range(num_qubits))
@@ -876,13 +884,46 @@ def _cached_multiq_groups(operations, num_qubits: int, max_qubits: int):
             return cached
     except TypeError:
         key = None
-    groups = tuple(fuse_circuit_gates(operations, num_qubits, max_qubits=max_qubits, fold_constants=True))
+    groups = tuple(
+        fuse_circuit_gates(operations, num_qubits, max_qubits=max_qubits, fold_constants=True)
+    )
     if key is not None:
         with _FUSED_MULTIQ_CACHE_LOCK:
             if len(_FUSED_MULTIQ_CACHE) >= 256:
                 _FUSED_MULTIQ_CACHE.pop(next(iter(_FUSED_MULTIQ_CACHE)))
             _FUSED_MULTIQ_CACHE[key] = groups
     return groups
+
+
+def _pack_cpu_tape(gates):
+    arities = np.fromiter((ar for ar, _, _ in gates), dtype=np.int32, count=len(gates))
+    qubits = np.zeros((len(gates), 4), dtype=np.int32)
+    offsets = np.empty(len(gates), dtype=np.int64)
+    offset = 0
+    for index, (arity, wires, matrix) in enumerate(gates):
+        qubits[index, :arity] = wires
+        offsets[index] = offset
+        offset += matrix.size
+    matrices = np.concatenate([matrix.reshape(-1) for _, _, matrix in gates])
+    return arities, qubits, matrices, offsets
+
+
+def _constant_cpu_tape(groups):
+    from ._fusion import FixedMatrix, GateGroup
+
+    if not 2 <= len(groups) <= 256:
+        return None
+    gates = []
+    for group in groups:
+        if (
+            not isinstance(group, GateGroup)
+            or len(group.pieces) != 1
+            or not isinstance(group.pieces[0], FixedMatrix)
+            or not 1 <= len(group.qubits) <= 2
+        ):
+            return None
+        gates.append((len(group.qubits), group.qubits, group.pieces[0].as_numpy()))
+    return tuple(array.tobytes() for array in _pack_cpu_tape(gates))
 
 
 def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, apply_matrix=None):
@@ -947,6 +988,23 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
         and state.dtype == np.dtype("complex128")
         and state.shape[-1] >= 8
     )
+    if use_c_tape and not bindings and elements:
+        # Keep the structural groups alive for this identity-based cache key.
+        _, tape = kernel.plan(
+            "constant-cpu-tape", id(groups), lambda: (groups, _constant_cpu_tape(groups))
+        )
+        if tape is not None and 2 * state.nbytes + sum(map(len, tape)) <= budget.max_bytes:
+            arities, qubits, matrices, offsets = tape
+            result = np.array(state, copy=True, order="C")
+            _cpu_kernels.execute_gate_tape(
+                result,
+                np.frombuffer(arities, dtype=np.int32),
+                np.frombuffer(qubits, dtype=np.int32).reshape(-1, 4),
+                np.frombuffer(matrices, dtype=np.complex128),
+                np.frombuffer(offsets, dtype=np.int64),
+                True,
+            )
+            return result
     pending_tape: list[tuple[int, tuple[int, ...], np.ndarray]] = []
 
     def _flush_tape():
@@ -968,22 +1026,7 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
             pending_tape.append((ar0, qs0, mat0))
         if state is orig_state or not state.flags.writeable or not state.flags.c_contiguous:
             state = np.array(state, dtype=np.complex128, copy=True, order="C")
-        n_g = len(pending_tape)
-        arities = np.empty(n_g, dtype=np.int32)
-        qubits_arr = np.zeros((n_g, 4), dtype=np.int32)
-        offsets = np.empty(n_g, dtype=np.int64)
-        total_elems = 0
-        for gi, (ar, qs, mat) in enumerate(pending_tape):
-            arities[gi] = ar
-            for ki in range(ar):
-                qubits_arr[gi, ki] = qs[ki]
-            offsets[gi] = total_elems
-            total_elems += mat.size
-        flat_mats = np.empty(total_elems, dtype=np.complex128)
-        for gi, (_, _, mat) in enumerate(pending_tape):
-            off = int(offsets[gi])
-            flat_mats[off : off + mat.size] = mat.reshape(-1)
-        _cpu_kernels.execute_gate_tape(state, arities, qubits_arr, flat_mats, offsets, True)
+        _cpu_kernels.execute_gate_tape(state, *_pack_cpu_tape(pending_tape), True)
         pending_tape.clear()
 
     for group in groups:
@@ -1052,8 +1095,10 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
                     if is_numpy
                     else embed_native(matrix, piece.qubits, group.qubits, ops)
                 )
-            combined = matrix if combined is None else (
-                kernel.matmul(matrix, combined) if is_numpy else ops.matmul(matrix, combined)
+            combined = (
+                matrix
+                if combined is None
+                else (kernel.matmul(matrix, combined) if is_numpy else ops.matmul(matrix, combined))
             )
         n_gq = len(group.qubits)
         if (
@@ -1076,20 +1121,38 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
             and combined.flags.c_contiguous
             and (combined.ndim == 2 or combined.shape[:-2] == state.shape[:-1])
         ):
-            if n_gq == 2 and state.shape[-1] >= 256 and hasattr(_cpu_kernels, "apply_two_qubit_batch"):
+            if (
+                n_gq == 2
+                and state.shape[-1] >= 256
+                and hasattr(_cpu_kernels, "apply_two_qubit_batch")
+            ):
                 _cpu_kernels.apply_two_qubit_batch(
                     state, combined, group.qubits[0], group.qubits[1], True
                 )
                 continue
-            if n_gq == 4 and state.shape[-1] >= 1024 and hasattr(_cpu_kernels, "apply_four_qubit_batch"):
+            if (
+                n_gq == 4
+                and state.shape[-1] >= 1024
+                and hasattr(_cpu_kernels, "apply_four_qubit_batch")
+            ):
                 _cpu_kernels.apply_four_qubit_batch(
-                    state, combined,
-                    group.qubits[0], group.qubits[1], group.qubits[2], group.qubits[3], True
+                    state,
+                    combined,
+                    group.qubits[0],
+                    group.qubits[1],
+                    group.qubits[2],
+                    group.qubits[3],
+                    True,
                 )
                 continue
         if can_reuse and n_gq <= 4:
             next_state = _apply_numpy(state, combined, group.qubits, num_qubits, out=spare_buf)
-            if state is not orig_state and state is not next_state and state.flags.writeable and state.flags.c_contiguous:
+            if (
+                state is not orig_state
+                and state is not next_state
+                and state.flags.writeable
+                and state.flags.c_contiguous
+            ):
                 spare_buf = state
             state = next_state
         else:
@@ -1445,10 +1508,7 @@ def _numpy_pauli_z_expectation_batch(state, z_masks):
     probs = state.real * state.real + state.imag * state.imag
     idx = np.arange(state.shape[-1], dtype=np.uint64)
     return np.stack(
-        [
-            np.sum(np.where(_numpy_parity(idx, int(m)), -probs, probs), axis=-1)
-            for m in masks_arr
-        ],
+        [np.sum(np.where(_numpy_parity(idx, int(m)), -probs, probs), axis=-1) for m in masks_arr],
         axis=-1,
     )
 

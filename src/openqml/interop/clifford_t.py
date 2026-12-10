@@ -760,7 +760,7 @@ def _optimize_circuit_ops(ops: list[Operation]) -> list[Operation]:
         # Track last unblocked 1Q op index in new_ops per qubit, or last 2Q op
         last_on_qubit: dict[int, int] = {}
 
-        def _invalidate(qubits: tuple[int, ...]) -> None:
+        def _invalidate(qubits: tuple[int, ...], last_on_qubit=last_on_qubit) -> None:
             for q in qubits:
                 last_on_qubit.pop(q, None)
 
@@ -829,7 +829,9 @@ def _optimize_circuit_ops(ops: list[Operation]) -> list[Operation]:
     return current
 
 
-def _compute_metrics(num_qubits: int, ops: Sequence[Operation]) -> tuple[int, int, int, dict[str, int]]:
+def _compute_metrics(
+    num_qubits: int, ops: Sequence[Operation]
+) -> tuple[int, int, int, dict[str, int]]:
     t_count = 0
     clifford_count = 0
     qubit_t_depth = [0] * num_qubits

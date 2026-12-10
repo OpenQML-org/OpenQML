@@ -116,10 +116,7 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
     if mask is not None and backend == "numpy":
         raw_m = np.asarray(mask)
         if raw_m.dtype != bool and not np.issubdtype(raw_m.dtype, np.bool_):
-            if not (
-                np.issubdtype(raw_m.dtype, np.integer)
-                and np.all((raw_m == 0) | (raw_m == 1))
-            ):
+            if not (np.issubdtype(raw_m.dtype, np.integer) and np.all((raw_m == 0) | (raw_m == 1))):
                 raise ValidationError("NLL mask must be boolean or 0/1 integer array.")
     valid = (
         xp.ones_like(y, dtype=xp.bool if backend == "torch" else bool)
@@ -192,8 +189,7 @@ def shifted_tokens(
             raw_m = np.asarray(value)
             if raw_m.dtype != bool and not np.issubdtype(raw_m.dtype, np.bool_):
                 if not (
-                    np.issubdtype(raw_m.dtype, np.integer)
-                    and np.all((raw_m == 0) | (raw_m == 1))
+                    np.issubdtype(raw_m.dtype, np.integer) and np.all((raw_m == 0) | (raw_m == 1))
                 ):
                     raise ValidationError("Token masks must be boolean or 0/1 integer arrays.")
         result = ops.kernel.asarray(

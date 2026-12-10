@@ -13,8 +13,8 @@ References
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -229,7 +229,8 @@ class ComplexRBMWavefunction:
 
     .. math::
         \\log \\psi_\\theta(s) = \\sum_{j=0}^{N-1} a_j s_j
-            + \\sum_{i=0}^{M-1} \\log\\!\\left(2 \\cosh\\!\\left(b_i + \\sum_{j=0}^{N-1} s_j W_{ji}\\right)\\right)
+            + \\sum_{i=0}^{M-1} \\log\\!\\left(2 \\cosh\\!\\left(b_i + \\sum_{j=0}^{N-1} s_j
+            W_{ji}\\right)\\right)
 
     where spins :math:`s \\in \\{-1, +1\\}^N` and complex variational parameters
     :math:`\\theta = (a, b, W) \\in \\mathbb{C}^{N + M + NM}` are holomorphic.
@@ -256,11 +257,14 @@ class ComplexRBMWavefunction:
             self.num_hidden = _require_int(num_hidden, "num_hidden", minimum=1)
             self.alpha = self.num_hidden / self.num_qubits
         else:
-            alpha_val = 2.0 if alpha is None else _require_float(alpha, "alpha", strictly_positive=True)
+            alpha_val = (
+                2.0 if alpha is None else _require_float(alpha, "alpha", strictly_positive=True)
+            )
             m = int(round(alpha_val * self.num_qubits))
             if m < 1:
                 raise ValidationError(
-                    f"alpha * num_qubits must be >= 1; got alpha={alpha_val}, num_qubits={self.num_qubits}."
+                    f"alpha * num_qubits must be >= 1; got alpha={alpha_val}, "
+                    f"num_qubits={self.num_qubits}."
                 )
             self.num_hidden = m
             self.alpha = self.num_hidden / self.num_qubits
@@ -304,9 +308,7 @@ class ComplexRBMWavefunction:
             raise ValidationError(f"{name} must be a numeric array; got dtype {raw.dtype}.")
         out = raw.astype(np.complex128, copy=True)
         if out.shape != expected_shape:
-            raise ValidationError(
-                f"{name} must have shape {expected_shape}; got {out.shape}."
-            )
+            raise ValidationError(f"{name} must have shape {expected_shape}; got {out.shape}.")
         if not np.all(np.isfinite(out)):
             raise ValidationError(f"{name} must contain only finite values.")
         return out
@@ -342,9 +344,7 @@ class ComplexRBMWavefunction:
             arr2d = arr
             is_single = False
         else:
-            raise ValidationError(
-                f"spins must be a 1D or 2D array; got {arr.ndim}D array."
-            )
+            raise ValidationError(f"spins must be a 1D or 2D array; got {arr.ndim}D array.")
 
         if not np.all(np.isfinite(arr2d)) or not np.all(np.abs(np.abs(arr2d) - 1.0) <= 1e-12):
             raise ValidationError("spins entries must be +1 or -1.")
@@ -357,9 +357,9 @@ class ComplexRBMWavefunction:
     @property
     def parameters(self) -> np.ndarray:
         """Return a flat complex128 parameter vector ``[a, b, W.ravel()]``."""
-        return np.concatenate(
-            [self.visible_bias, self.hidden_bias, self.weights.ravel()]
-        ).astype(np.complex128)
+        return np.concatenate([self.visible_bias, self.hidden_bias, self.weights.ravel()]).astype(
+            np.complex128
+        )
 
     def set_parameters(self, params: np.ndarray | Sequence[complex]) -> None:
         """Update ``(visible_bias, hidden_bias, weights)`` from a flat complex parameter vector."""
@@ -374,7 +374,8 @@ class ComplexRBMWavefunction:
         vec = raw.astype(np.complex128, copy=False)
         if vec.ndim != 1 or vec.shape[0] != self.num_parameters:
             raise ValidationError(
-                f"params must be a 1D vector of length {self.num_parameters}; got shape {vec.shape}."
+                f"params must be a 1D vector of length {self.num_parameters}; got "
+                f"shape {vec.shape}."
             )
         if not np.all(np.isfinite(vec)):
             raise ValidationError("params must contain only finite values.")
@@ -383,7 +384,7 @@ class ComplexRBMWavefunction:
         self.hidden_bias = vec[n : n + m].copy()
         self.weights = vec[n + m :].reshape(n, m).copy()
 
-    def copy(self) -> "ComplexRBMWavefunction":
+    def copy(self) -> ComplexRBMWavefunction:
         return ComplexRBMWavefunction(
             self.num_qubits,
             num_hidden=self.num_hidden,
@@ -411,7 +412,8 @@ class ComplexRBMWavefunction:
         return np.complex128(np.exp(lp)) if np.ndim(lp) == 0 else np.exp(lp)
 
     def log_derivatives(self, spins: np.ndarray | Sequence[float]) -> np.ndarray:
-        """Compute exact analytical holomorphic logarithmic derivatives ``O_k(s) = d log psi / d theta_k``.
+        """Compute exact analytical holomorphic logarithmic derivatives ``O_k(s) = d log psi / d
+        theta_k``.
 
         Ordering matches :attr:`parameters`: ``[d/da_j, d/db_i, d/dW_{ji}]`` where:
         - ``d log psi / d a_j = s_j``
@@ -594,16 +596,18 @@ class QuantumVMCSolver:
         init_scale: float = 0.05,
         seed: int | None = None,
         **solver_kwargs,
-    ) -> "QuantumVMCSolver":
+    ) -> QuantumVMCSolver:
         """Convenience constructor for a 1D TFIM ground-state VMC solver."""
-        ham = tfim_hamiltonian(num_qubits, j_coupling=j_coupling, h_field=h_field, periodic=periodic)
+        ham = tfim_hamiltonian(
+            num_qubits, j_coupling=j_coupling, h_field=h_field, periodic=periodic
+        )
         wf = ComplexRBMWavefunction(num_qubits, alpha=alpha, init_scale=init_scale, seed=seed)
         return cls(ham, wf, seed=seed, **solver_kwargs)
 
     # Local energy & observables
 
     def local_energy(self, spins: np.ndarray | Sequence[float]) -> np.ndarray | np.complex128:
-        """Compute local energy ``E_loc(s) = <s|H|psi> / <s|psi>`` for one spin config or a batch."""
+        "Compute local energy ``E_loc(s) = <s|H|psi> / <s|psi>`` for one spin config or a batch."
         s2d, is_single = self.wavefunction._validate_spins(spins)
         batch_size = s2d.shape[0]
         log_psi_s = self.wavefunction.log_psi(s2d)
@@ -665,10 +669,22 @@ class QuantumVMCSolver:
         sweep_steps: int | None = None,
     ) -> tuple[np.ndarray, float]:
         """Draw spin configurations distributed as ``|psi(s)|^2`` via Metropolis-Hastings MCMC."""
-        n_samp = self.num_samples if num_samples is None else _require_int(num_samples, "num_samples", minimum=1)
+        n_samp = (
+            self.num_samples
+            if num_samples is None
+            else _require_int(num_samples, "num_samples", minimum=1)
+        )
         n_burn = self.burn_in if burn_in is None else _require_int(burn_in, "burn_in", minimum=0)
-        n_chains = self.num_chains if num_chains is None else _require_int(num_chains, "num_chains", minimum=1)
-        n_sweep = self.sweep_steps if sweep_steps is None else _require_int(sweep_steps, "sweep_steps", minimum=1)
+        n_chains = (
+            self.num_chains
+            if num_chains is None
+            else _require_int(num_chains, "num_chains", minimum=1)
+        )
+        n_sweep = (
+            self.sweep_steps
+            if sweep_steps is None
+            else _require_int(sweep_steps, "sweep_steps", minimum=1)
+        )
 
         spins = self._rng.choice(np.array([-1.0, 1.0]), size=(n_chains, self.num_qubits))
         log_psi_cur = self.wavefunction.log_psi(spins)
@@ -727,7 +743,9 @@ class QuantumVMCSolver:
             try:
                 raw_w = np.asarray(weights)
             except (TypeError, ValueError) as exc:
-                raise ValidationError("weights must be a finite non-negative 1D real array.") from exc
+                raise ValidationError(
+                    "weights must be a finite non-negative 1D real array."
+                ) from exc
             if (
                 raw_w.dtype == np.bool_
                 or np.issubdtype(raw_w.dtype, np.complexfloating)
@@ -736,7 +754,9 @@ class QuantumVMCSolver:
                 raise ValidationError("weights must be a finite non-negative 1D real array.")
             w = raw_w.astype(np.float64, copy=False)
             if w.shape != (n_samp,) or np.any(w < 0.0) or not np.all(np.isfinite(w)):
-                raise ValidationError("weights must be a finite non-negative 1D array matching spins.")
+                raise ValidationError(
+                    "weights must be a finite non-negative 1D array matching spins."
+                )
             w_sum = float(np.sum(w))
             if w_sum <= 0.0:
                 raise ValidationError("weights must have strictly positive sum.")
@@ -796,11 +816,15 @@ class QuantumVMCSolver:
 
         Returns ``(energy, variance, energy_error, grad_norm, acceptance_rate)``.
         """
-        lr = self.learning_rate if learning_rate is None else _require_float(
-            learning_rate, "learning_rate", strictly_positive=True
+        lr = (
+            self.learning_rate
+            if learning_rate is None
+            else _require_float(learning_rate, "learning_rate", strictly_positive=True)
         )
-        shift = self.diag_shift if diag_shift is None else _require_float(
-            diag_shift, "diag_shift", minimum=0.0
+        shift = (
+            self.diag_shift
+            if diag_shift is None
+            else _require_float(diag_shift, "diag_shift", minimum=0.0)
         )
 
         if self.sampler == "exact":
@@ -809,11 +833,15 @@ class QuantumVMCSolver:
             log_prob = 2.0 * lp.real
             max_lp = float(np.max(log_prob))
             if not np.isfinite(max_lp):
-                raise ValidationError("Wavefunction has zero or non-finite norm over all spin states.")
+                raise ValidationError(
+                    "Wavefunction has zero or non-finite norm over all spin states."
+                )
             weights = np.exp(log_prob - max_lp)
             w_sum = float(np.sum(weights))
             if not np.isfinite(w_sum) or w_sum <= 0.0:
-                raise ValidationError("Wavefunction has zero or non-finite norm over all spin states.")
+                raise ValidationError(
+                    "Wavefunction has zero or non-finite norm over all spin states."
+                )
             weights /= w_sum
             qgt, force, energy, variance = self.compute_qgt_and_force(
                 self._all_spins, weights=weights

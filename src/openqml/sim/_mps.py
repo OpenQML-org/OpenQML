@@ -14,7 +14,6 @@ from ..ir.parameters import real
 from ..runtime.backends import BackendCapabilities, ExecutionOptions
 
 
-
 def _load_mps_c_kernels():
     """Return compiled C99 MPS kernels (1q, 2q, move_center_step) if available."""
     try:
@@ -28,12 +27,19 @@ def _load_mps_c_kernels():
 
 
 _MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C = _load_mps_c_kernels()
+# The native step avoids LAPACK setup for small bonds. Householder QR uses
+# blocked matrix operations at larger bonds and is more stable near rank loss.
+_NATIVE_QR_MAX_BOND = 16
 
 
 def _apply_1q_site(site: np.ndarray, matrix: np.ndarray, *, in_place: bool = True) -> np.ndarray:
-    """Apply a 2x2 operator to an MPS site tensor (chi_L, 2, chi_R) via C99 SIMD or fallback einsum."""
+    "Apply a 2x2 operator to an MPS site tensor (chi_L, 2, chi_R) via C99 SIMD or fallback einsum."
     if _MPS_1Q_C is not None and isinstance(site, np.ndarray) and site.dtype == np.complex128:
-        work = site if (in_place and site.flags.c_contiguous and site.flags.writeable) else np.array(site, dtype=np.complex128, order="C", copy=True)
+        work = (
+            site
+            if (in_place and site.flags.c_contiguous and site.flags.writeable)
+            else np.array(site, dtype=np.complex128, order="C", copy=True)
+        )
         mat_c = np.ascontiguousarray(matrix, dtype=np.complex128)
         _MPS_1Q_C(work, mat_c, True)
         return work
@@ -41,7 +47,7 @@ def _apply_1q_site(site: np.ndarray, matrix: np.ndarray, *, in_place: bool = Tru
 
 
 def _contract_2q_block(left: np.ndarray, right: np.ndarray, matrix: np.ndarray) -> np.ndarray:
-    """Fuse adjacent MPS site contraction and 4x4 gate directly into (2*chi_L, 2*chi_R) SVD layout."""
+    "Fuse adjacent MPS site contraction and 4x4 gate directly into (2*chi_L, 2*chi_R) SVD layout."
     rows, columns = 2 * left.shape[0], 2 * right.shape[2]
     if (
         _MPS_2Q_C is not None
@@ -221,13 +227,7 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance):
                 raise NumericalError("MPS QR decomposition did not converge.") from exc
         discarded = 0.0
     else:
-        if _MPS_2Q_C is not None and isinstance(block, np.ndarray) and block.dtype == np.complex128:
-            try:
-                u, singular, vh = np.linalg.svd(block, full_matrices=False)
-            except np.linalg.LinAlgError as exc:
-                raise NumericalError("MPS SVD decomposition did not converge.") from exc
-        else:
-            u, singular, vh = kernel.svd(block, full_matrices=False)
+        u, singular, vh = kernel.svd(block, full_matrices=False)
         tail = np.cumsum(np.square(singular[::-1]))
         total_weight = float(tail[-1]) if tail.size > 0 else 0.0
         if not math.isfinite(total_weight) or total_weight <= 0.0:
@@ -263,7 +263,7 @@ def _move_center(sites, center, target):
             and isinstance(nxt, np.ndarray)
             and cur.dtype == np.complex128
             and nxt.dtype == np.complex128
-            and right <= 128
+            and max(left, right) <= _NATIVE_QR_MAX_BOND
         ):
             k = min(2 * left, right)
             cur_c = np.ascontiguousarray(cur, dtype=np.complex128)
@@ -289,7 +289,7 @@ def _move_center(sites, center, target):
             and isinstance(prv, np.ndarray)
             and cur.dtype == np.complex128
             and prv.dtype == np.complex128
-            and left <= 128
+            and max(left, right) <= _NATIVE_QR_MAX_BOND
         ):
             k = min(left, 2 * right)
             cur_c = np.ascontiguousarray(cur, dtype=np.complex128)
@@ -367,7 +367,9 @@ class MPSBackend:
             raise ResourceError("MPS source exceeds the explicit max_qubits limit.")
         budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
         observables = _observables(
-            observables, (circuit,), max_items=min(self.max_work, budget // 8) // max(1, circuit.num_qubits)
+            observables,
+            (circuit,),
+            max_items=min(self.max_work, budget // 8) // max(1, circuit.num_qubits),
         )
         terms = sum(len(o.terms) if isinstance(o, Hamiltonian) else 1 for o in observables)
         if terms * circuit.num_qubits > self.max_work:
@@ -575,7 +577,7 @@ def mps_entanglement_report(
     rank_tol: float = 1e-12,
     include_schmidt_values: bool = True,
 ) -> MPSEntanglementReport:
-    """Evolve `circuit` on MPSBackend and compute exact Schmidt spectra, S_1/S_2 entropies, and fidelity bounds."""
+    "Evolve a circuit and report Schmidt spectra, entropies, and fidelity bounds."
     if log_base <= 0.0 or log_base == 1.0 or not math.isfinite(log_base):
         raise ValidationError("log_base must be finite, positive, and not equal to 1.0.")
     if rank_tol < 0.0 or not math.isfinite(rank_tol):
@@ -586,7 +588,10 @@ def mps_entanglement_report(
 
     circ = as_ir_circuit(circuit)
     if circ.has_runtime_control or circ.has_effects:
-        raise ValidationError("mps_entanglement_report supports pure unitary circuits without runtime control/effects.")
+        raise ValidationError(
+            "mps_entanglement_report supports pure unitary circuits without runtime "
+            "control/effects."
+        )
     if circ.parameters:
         raise ValidationError("mps_entanglement_report requires bound numeric parameters.")
 
@@ -708,7 +713,9 @@ def mps_entanglement_report(
                     right_wires=tuple(order[c:]),
                     bond_dimension=int(len(s_norm)),
                     effective_rank=eff_rank,
-                    schmidt_values=tuple(float(v) for v in s_norm) if include_schmidt_values else (),
+                    schmidt_values=tuple(float(v) for v in s_norm)
+                    if include_schmidt_values
+                    else (),
                     von_neumann_entropy=s1,
                     renyi2_entropy=s2,
                 )
@@ -777,7 +784,9 @@ class MPSVariationalTrainer:
         seed: int = 0,
     ) -> None:
         if grad_method not in {"adjoint", "qng", "parameter_shift", "spsa"}:
-            raise ValidationError("grad_method must be 'adjoint', 'qng', 'parameter_shift', or 'spsa'.")
+            raise ValidationError(
+                "grad_method must be 'adjoint', 'qng', 'parameter_shift', or 'spsa'."
+            )
         self.circuit = circuit
         self.param_names = tuple(str(p) for p in circuit.parameters)
         if isinstance(observables, (PauliString, Hamiltonian)):
@@ -801,11 +810,17 @@ class MPSVariationalTrainer:
             for row in param_rows
         ]
         # Evaluate using MPSBackend.expectations_batch
-        vals = self.backend.expectations_batch(circuits, self.observables, options=ExecutionOptions())
+        vals = self.backend.expectations_batch(
+            circuits, self.observables, options=ExecutionOptions()
+        )
         # Sum across observables (or Hamiltonian expectation)
         energies = np.sum(vals, axis=1)
         last_readout = self.backend.readout(circuits[-1], self.observables[:1])
-        return energies, int(last_readout.max_bond_dimension), float(last_readout.trace_distance_bound)
+        return (
+            energies,
+            int(last_readout.max_bond_dimension),
+            float(last_readout.trace_distance_bound),
+        )
 
     def fit(
         self,
@@ -872,7 +887,7 @@ class MPSVariationalTrainer:
                 grad = 0.5 * (e_arr[1::2] - e_arr[2::2])
             else:
                 delta = rng.choice([-1.0, 1.0], size=n_params)
-                ck = spsa_c / (t ** 0.101)
+                ck = spsa_c / (t**0.101)
                 batch = np.stack([theta, theta + ck * delta, theta - ck * delta], axis=0)
                 e_arr, b_used, d_w = self._eval_batch(batch)
                 loss = float(e_arr[0])
@@ -884,8 +899,8 @@ class MPSVariationalTrainer:
 
             m = beta1 * m + (1.0 - beta1) * grad
             v = beta2 * v + (1.0 - beta2) * (grad * grad)
-            m_hat = m / (1.0 - beta1 ** t)
-            v_hat = v / (1.0 - beta2 ** t)
+            m_hat = m / (1.0 - beta1**t)
+            v_hat = v / (1.0 - beta2**t)
             theta = theta - self.learning_rate * m_hat / (np.sqrt(v_hat) + eps)
 
         e_final, b_used, d_w = self._eval_batch(theta[None, :])
@@ -917,7 +932,7 @@ _PAULI_MATS = {
 def _mps_inner_product(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]) -> complex:
     """Exact MPS overlap <bra|ket> in O(n * chi^3)."""
     env = np.ones((1, 1), dtype=np.complex128)
-    for b, k in zip(bra_sites, ket_sites):
+    for b, k in zip(bra_sites, ket_sites, strict=False):
         # env[a, c] * conj(b[a, s, a']) * k[c, s, c'] -> env[a', c']
         tmp = np.tensordot(env, np.conj(b), axes=([0], [0]))  # (c, s, a')
         env = np.tensordot(tmp, k, axes=([0, 1], [0, 1]))  # (a', c')
@@ -934,7 +949,7 @@ def _mps_local_matrix_element(
     if len(wires) == 1:
         q = wires[0]
         env = np.ones((1, 1), dtype=np.complex128)
-        for idx, (b, k) in enumerate(zip(bra_sites, ket_sites)):
+        for idx, (b, k) in enumerate(zip(bra_sites, ket_sites, strict=False)):
             k_eff = np.einsum("st,atb->asb", op_matrix, k) if idx == q else k
             tmp = np.tensordot(env, np.conj(b), axes=([0], [0]))
             env = np.tensordot(tmp, k_eff, axes=([0, 1], [0, 1]))
@@ -1076,12 +1091,12 @@ def _build_costate_mps(
 ) -> list[np.ndarray]:
     """Construct |lambda> = sum_m c_m O_m |psi> with local-site grouping and SVD compression."""
     n = len(psi_sites)
-    # Group identity, 1-site operators (merged per site into a single 2x2 matrix), and multi-site Pauli strings
+    # Group identities, one-site matrices, and multi-site Pauli strings.
     id_coeff = 0.0 + 0.0j
     single_site_ops: dict[int, np.ndarray] = {}
     multi_terms: list[tuple[complex, tuple[tuple[int, str], ...]]] = []
 
-    for obs, c_val in zip(observables, cotangent):
+    for obs, c_val in zip(observables, cotangent, strict=False):
         c_f = complex(c_val)
         if abs(c_f) <= 1e-15:
             continue
@@ -1090,11 +1105,7 @@ def _build_costate_mps(
             w = c_f * complex(term.coefficient)
             if abs(w) <= 1e-15:
                 continue
-            active = tuple(
-                (wire_to_site[q], p)
-                for q, p in enumerate(term.paulis)
-                if p != "I"
-            )
+            active = tuple((wire_to_site[q], p) for q, p in enumerate(term.paulis) if p != "I")
             if len(active) == 0:
                 id_coeff += w
             elif len(active) == 1:
@@ -1169,9 +1180,9 @@ def mps_adjoint_vjp(
         Certified truncation trace-distance bound from forward SVD truncations.
     """
     from ..autodiff.adjoint import _derivative_matrix
+    from ._mps_readout import projector_word, read_words
     from .batch import _observables
     from .dense import _FIXED, _gate_matrix, _TensorOps
-    from ._mps_readout import projector_word, read_words
 
     _require_circuit(circuit)
     obs_tuple = _observables(observables, (circuit,))
@@ -1189,7 +1200,15 @@ def mps_adjoint_vjp(
     psi_sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in order]
     ops = _TensorOps()
     center, angle, peak = 0, 0.0, 1
-    tape: list[tuple[object | None, tuple[int, ...], np.ndarray, tuple[float, ...], tuple[tuple[int, int, float], ...]]] = []
+    tape: list[
+        tuple[
+            object | None,
+            tuple[int, ...],
+            np.ndarray,
+            tuple[float, ...],
+            tuple[tuple[int, int, float], ...],
+        ]
+    ] = []
 
     for gate, wires in _routed(circuit, order):
         if gate is None:
@@ -1232,9 +1251,7 @@ def mps_adjoint_vjp(
             words[proj] = None
         else:
             words.update(
-                (t.paulis, None)
-                for t in row
-                if t.coefficient and t.paulis.count("I") < len(order)
+                (t.paulis, None) for t in row if t.coefficient and t.paulis.count("I") < len(order)
             )
     cache, _ = read_words(psi_sites, order, words, 1 << 24)
     val_list: list[float] = []
@@ -1288,9 +1305,7 @@ def mps_adjoint_vjp(
                 _move_center(psi_sites, center, min(wires))
                 center = min(wires) + 1
             _two_site(psi_sites, wires, mat_dag, max_bond_dimension, tolerance)
-            _mps_apply_two_site_unnormalized(
-                lam_sites, wires, mat_dag, max_bond_costate, tolerance
-            )
+            _mps_apply_two_site_unnormalized(lam_sites, wires, mat_dag, max_bond_costate, tolerance)
 
     return values, grads, int(peak), trace_dist
 

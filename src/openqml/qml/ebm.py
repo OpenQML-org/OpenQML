@@ -11,8 +11,9 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -90,19 +91,49 @@ class QuantumBoltzmannMachine:
         qite_steps: int = 20,
         qite_samples: int = 64,
     ) -> None:
-        if isinstance(n_visible, (bool, np.bool_)) or not isinstance(n_visible, (int, np.integer)) or int(n_visible) < 1:
+        if (
+            isinstance(n_visible, (bool, np.bool_))
+            or not isinstance(n_visible, (int, np.integer))
+            or int(n_visible) < 1
+        ):
             raise ValidationError("n_visible must be an integer >= 1.")
-        if isinstance(n_hidden, (bool, np.bool_)) or not isinstance(n_hidden, (int, np.integer)) or int(n_hidden) < 0:
+        if (
+            isinstance(n_hidden, (bool, np.bool_))
+            or not isinstance(n_hidden, (int, np.integer))
+            or int(n_hidden) < 0
+        ):
             raise ValidationError("n_hidden must be an integer >= 0.")
-        if isinstance(beta, (bool, np.bool_)) or not isinstance(beta, (int, float, np.integer, np.floating)) or beta <= 0.0 or not np.isfinite(beta):
+        if (
+            isinstance(beta, (bool, np.bool_))
+            or not isinstance(beta, (int, float, np.integer, np.floating))
+            or beta <= 0.0
+            or not np.isfinite(beta)
+        ):
             raise ValidationError("Inverse temperature beta must be finite and > 0.")
-        if isinstance(transverse_field, (bool, np.bool_)) or not isinstance(transverse_field, (int, float, np.integer, np.floating)) or transverse_field < 0.0 or not np.isfinite(transverse_field):
+        if (
+            isinstance(transverse_field, (bool, np.bool_))
+            or not isinstance(transverse_field, (int, float, np.integer, np.floating))
+            or transverse_field < 0.0
+            or not np.isfinite(transverse_field)
+        ):
             raise ValidationError("transverse_field must be finite and >= 0.")
-        if isinstance(qite_steps, (bool, np.bool_)) or not isinstance(qite_steps, (int, np.integer)) or int(qite_steps) < 1:
+        if (
+            isinstance(qite_steps, (bool, np.bool_))
+            or not isinstance(qite_steps, (int, np.integer))
+            or int(qite_steps) < 1
+        ):
             raise ValidationError("qite_steps must be an integer >= 1.")
-        if isinstance(qite_samples, (bool, np.bool_)) or not isinstance(qite_samples, (int, np.integer)) or int(qite_samples) < 1:
+        if (
+            isinstance(qite_samples, (bool, np.bool_))
+            or not isinstance(qite_samples, (int, np.integer))
+            or int(qite_samples) < 1
+        ):
             raise ValidationError("qite_samples must be an integer >= 1.")
-        if seed is not None and (isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or int(seed) < 0):
+        if seed is not None and (
+            isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer))
+            or int(seed) < 0
+        ):
             raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
 
         self.n_visible = int(n_visible)
@@ -114,14 +145,18 @@ class QuantumBoltzmannMachine:
         self.rng = np.random.default_rng(seed)
 
         self.b = self.rng.normal(0.0, 0.05, size=self.n_qubits).astype(np.float64)
-        self.J = np.triu(self.rng.normal(0.0, 0.05, size=(self.n_qubits, self.n_qubits)), k=1).astype(np.float64)
+        self.J = np.triu(
+            self.rng.normal(0.0, 0.05, size=(self.n_qubits, self.n_qubits)), k=1
+        ).astype(np.float64)
         self.gamma = np.full(self.n_qubits, float(transverse_field), dtype=np.float64)
 
         self.observables: list[PauliTerm] = []
         for o in observables or ():
             term = o if isinstance(o, PauliTerm) else PauliTerm(pauli=o[0], coeff=float(o[1]))
             if len(term.pauli) != self.n_qubits:
-                raise ValidationError(f"Observable length {len(term.pauli)} != n_qubits={self.n_qubits}.")
+                raise ValidationError(
+                    f"Observable length {len(term.pauli)} != n_qubits={self.n_qubits}."
+                )
             self.observables.append(term)
         self.w = np.array([o.coeff for o in self.observables], dtype=np.float64)
         self._exact_threshold = 10
@@ -150,10 +185,17 @@ class QuantumBoltzmannMachine:
     def build_hamiltonian(self) -> np.ndarray:
         """Assemble dense Hermitian H_theta (2^n x 2^n) for n <= 10."""
         if self.n_qubits > self._exact_threshold:
-            raise ValidationError(f"Dense Hamiltonian requires n_qubits <= {self._exact_threshold}.")
+            raise ValidationError(
+                f"Dense Hamiltonian requires n_qubits <= {self._exact_threshold}."
+            )
         if self._z_ops is None:
             self._init_exact_ops()
-        assert self._z_ops is not None and self._x_ops is not None and self._zz_ops is not None and self._custom_ops is not None
+        assert (
+            self._z_ops is not None
+            and self._x_ops is not None
+            and self._zz_ops is not None
+            and self._custom_ops is not None
+        )
 
         dim = 1 << self.n_qubits
         H = np.zeros((dim, dim), dtype=np.complex128)
@@ -168,7 +210,9 @@ class QuantumBoltzmannMachine:
         return 0.5 * (H + H.conj().T)
 
     def exact_gibbs_state(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        """Log-sum-exp stabilized eigendecomposition returning (eigvals, eigvecs, boltzmann_weights, log_Z)."""
+        """Log-sum-exp stabilized eigendecomposition returning (eigvals, eigvecs,
+        boltzmann_weights, log_Z).
+        """
         H = self.build_hamiltonian()
         eigvals, eigvecs = np.linalg.eigh(H)
         e_min = float(eigvals[0])
@@ -202,18 +246,24 @@ class QuantumBoltzmannMachine:
         return probs / float(np.sum(probs))
 
     def free_energy(self, v: np.ndarray) -> np.ndarray:
-        """Compute F_theta(v) = -1/beta * log Tr(Lambda_v exp(-beta H_theta)) for binary vectors v."""
+        """Compute F_theta(v) = -1/beta * log Tr(Lambda_v exp(-beta H_theta)) for binary vectors
+        v.
+        """
         v_raw = np.asarray(v, dtype=np.float64)
         scalar = v_raw.ndim == 1
         if scalar:
             v_raw = v_raw[None, :]
         if v_raw.ndim != 2 or v_raw.shape[1] != self.n_visible:
-            raise ValidationError(f"Expected binary visible vectors of shape (..., {self.n_visible}).")
+            raise ValidationError(
+                f"Expected binary visible vectors of shape (..., {self.n_visible})."
+            )
         if not np.all((v_raw == 0.0) | (v_raw == 1.0)):
             raise ValidationError("free_energy requires binary 0/1 visible vectors.")
         v_arr = v_raw.astype(np.int64)
         eigvals, eigvecs, _, log_Z = self.exact_gibbs_state()
-        probs = self._visible_probs_from_eig(eigvecs, np.exp(-self.beta * (eigvals - eigvals[0]) - (log_Z + self.beta * eigvals[0])))
+        probs = self._visible_probs_from_eig(
+            eigvecs, np.exp(-self.beta * (eigvals - eigvals[0]) - (log_Z + self.beta * eigvals[0]))
+        )
         bit_weights = 1 << np.arange(self.n_visible - 1, -1, -1, dtype=np.int64)
         indices = v_arr @ bit_weights
         p_v = np.maximum(probs[indices], 1e-300)
@@ -222,7 +272,11 @@ class QuantumBoltzmannMachine:
 
     def sample(self, n_samples: int) -> np.ndarray:
         """Sample visible bitstrings of shape (n_samples, n_visible) from P_theta(v)."""
-        if isinstance(n_samples, (bool, np.bool_)) or not isinstance(n_samples, (int, np.integer)) or int(n_samples) < 1:
+        if (
+            isinstance(n_samples, (bool, np.bool_))
+            or not isinstance(n_samples, (int, np.integer))
+            or int(n_samples) < 1
+        ):
             raise ValidationError("n_samples must be an integer >= 1.")
         n_samples = int(n_samples)
         _, eigvecs, weights, _ = self.exact_gibbs_state()
@@ -249,7 +303,8 @@ class QuantumBoltzmannMachine:
         loss_history: list[float] = []
 
         for _ in range(epochs):
-            # Sample R thermal product/mean-field configurations via Metropolis-like Boltzmann weights
+            # Sample R thermal product/mean-field configurations via Metropolis-like Boltzmann
+            # weights
             # on visible+hidden spins under current (b, J, gamma)
             samples = self.rng.integers(0, 2, size=(self.qite_samples, self.n_qubits))
             s = 1.0 - 2.0 * samples.astype(np.float64)
@@ -284,7 +339,12 @@ class QuantumBoltzmannMachine:
             free_energy=0.0,
             exact_gibbs_probs=None,
             generated_samples=gen,
-            final_params={"b": self.b.copy(), "J": self.J.copy(), "gamma": self.gamma.copy(), "w": self.w.copy()},
+            final_params={
+                "b": self.b.copy(),
+                "J": self.J.copy(),
+                "gamma": self.gamma.copy(),
+                "w": self.w.copy(),
+            },
         )
 
     def fit(
@@ -296,11 +356,25 @@ class QuantumBoltzmannMachine:
         l2_reg: float = 1e-4,
     ) -> QBMTrainingResult:
         """Train QBM via exact Duhamel quantum cross-entropy gradient (Amin et al., 2018)."""
-        if isinstance(epochs, (bool, np.bool_)) or not isinstance(epochs, (int, np.integer)) or int(epochs) < 1:
+        if (
+            isinstance(epochs, (bool, np.bool_))
+            or not isinstance(epochs, (int, np.integer))
+            or int(epochs) < 1
+        ):
             raise ValidationError("epochs must be an integer >= 1.")
-        if isinstance(lr, (bool, np.bool_)) or not isinstance(lr, (int, float, np.integer, np.floating)) or not np.isfinite(lr) or lr <= 0.0:
+        if (
+            isinstance(lr, (bool, np.bool_))
+            or not isinstance(lr, (int, float, np.integer, np.floating))
+            or not np.isfinite(lr)
+            or lr <= 0.0
+        ):
             raise ValidationError("lr must be finite and > 0.")
-        if isinstance(l2_reg, (bool, np.bool_)) or not isinstance(l2_reg, (int, float, np.integer, np.floating)) or not np.isfinite(l2_reg) or l2_reg < 0.0:
+        if (
+            isinstance(l2_reg, (bool, np.bool_))
+            or not isinstance(l2_reg, (int, float, np.integer, np.floating))
+            or not np.isfinite(l2_reg)
+            or l2_reg < 0.0
+        ):
             raise ValidationError("l2_reg must be finite and >= 0.")
         epochs = int(epochs)
         lr = float(lr)
@@ -315,14 +389,23 @@ class QuantumBoltzmannMachine:
         bit_weights = 1 << np.arange(self.n_visible - 1, -1, -1, dtype=np.int64)
         data_idx = data @ bit_weights
         n_vis_states = 1 << self.n_visible
-        p_data = np.bincount(data_idx, minlength=n_vis_states).astype(np.float64) / float(data.shape[0])
+        p_data = np.bincount(data_idx, minlength=n_vis_states).astype(np.float64) / float(
+            data.shape[0]
+        )
         active_vis = np.flatnonzero(p_data > 0.0)
         if self.n_qubits > self._exact_threshold:
-            return self._fit_tpq_large_n(data, p_data, active_vis, epochs=epochs, lr=lr, l2_reg=l2_reg)
+            return self._fit_tpq_large_n(
+                data, p_data, active_vis, epochs=epochs, lr=lr, l2_reg=l2_reg
+            )
 
         n_hid_states = 1 << self.n_hidden
 
-        assert self._z_ops is not None and self._x_ops is not None and self._zz_ops is not None and self._custom_ops is not None
+        assert (
+            self._z_ops is not None
+            and self._x_ops is not None
+            and self._zz_ops is not None
+            and self._custom_ops is not None
+        )
         loss_history: list[float] = []
         last_probs = np.full(n_vis_states, 1.0 / n_vis_states, dtype=np.float64)
         last_fe = 0.0
@@ -331,7 +414,9 @@ class QuantumBoltzmannMachine:
             eigvals, eigvecs, weights, log_Z = self.exact_gibbs_state()
             last_fe = -log_Z / self.beta
             last_probs = self._visible_probs_from_eig(eigvecs, weights)
-            loss = float(-np.sum(p_data[active_vis] * np.log(np.maximum(last_probs[active_vis], 1e-15))))
+            loss = float(
+                -np.sum(p_data[active_vis] * np.log(np.maximum(last_probs[active_vis], 1e-15)))
+            )
             loss_history.append(loss)
 
             K = self._duhamel_kernel(eigvals)
@@ -349,7 +434,14 @@ class QuantumBoltzmannMachine:
                 proj_eig[int(v_id)] = P_v
                 proj_den[int(v_id)] = max(float(np.real(np.sum(np.diag(P_v) * exp_shifted))), 1e-30)
 
-            def _grad_for_deriv(H_prime: np.ndarray) -> float:
+            def _grad_for_deriv(
+                H_prime: np.ndarray,
+                eigvecs=eigvecs,
+                weights=weights,
+                K=K,
+                proj_eig=proj_eig,
+                proj_den=proj_den,
+            ) -> float:
                 Hp_eig = eigvecs.conj().T @ H_prime @ eigvecs
                 model_exp = float(np.real(np.sum(np.diag(Hp_eig) * weights)))
                 Hp_K = Hp_eig * K
@@ -359,8 +451,12 @@ class QuantumBoltzmannMachine:
                     clamped_exp += float(p_data[v_id]) * (num / proj_den[int(v_id)])
                 return self.beta * (clamped_exp - model_exp)
 
-            grad_b = np.array([_grad_for_deriv(-self._z_ops[i]) for i in range(self.n_qubits)], dtype=np.float64)
-            grad_g = np.array([_grad_for_deriv(-self._x_ops[i]) for i in range(self.n_qubits)], dtype=np.float64)
+            grad_b = np.array(
+                [_grad_for_deriv(-self._z_ops[i]) for i in range(self.n_qubits)], dtype=np.float64
+            )
+            grad_g = np.array(
+                [_grad_for_deriv(-self._x_ops[i]) for i in range(self.n_qubits)], dtype=np.float64
+            )
             grad_J = np.zeros_like(self.J)
             for i, j, zz in self._zz_ops:
                 grad_J[i, j] = _grad_for_deriv(-zz)
@@ -372,7 +468,11 @@ class QuantumBoltzmannMachine:
                 grad_w += l2_reg * self.w
 
             # Gradient norm clipping for stiff high-beta landscapes
-            total_norm = float(np.sqrt(np.sum(grad_b**2) + np.sum(grad_J**2) + np.sum(grad_g**2) + np.sum(grad_w**2)))
+            total_norm = float(
+                np.sqrt(
+                    np.sum(grad_b**2) + np.sum(grad_J**2) + np.sum(grad_g**2) + np.sum(grad_w**2)
+                )
+            )
             scale = min(1.0, 5.0 / max(total_norm, 1e-12))
 
             self.b -= lr * scale * grad_b
@@ -416,13 +516,31 @@ def quantum_score_matching_loss(
     seed: int | None = None,
 ) -> Any:
     """Denoising Score Matching (DSM) loss for continuous-variable hybrid EBMs."""
-    if isinstance(sigma, (bool, np.bool_)) or not isinstance(sigma, (int, float, np.integer, np.floating)) or sigma <= 0.0 or not np.isfinite(sigma):
+    if (
+        isinstance(sigma, (bool, np.bool_))
+        or not isinstance(sigma, (int, float, np.integer, np.floating))
+        or sigma <= 0.0
+        or not np.isfinite(sigma)
+    ):
         raise ValidationError("sigma must be finite and > 0.")
-    if isinstance(n_noise, (bool, np.bool_)) or not isinstance(n_noise, (int, np.integer)) or int(n_noise) < 1:
+    if (
+        isinstance(n_noise, (bool, np.bool_))
+        or not isinstance(n_noise, (int, np.integer))
+        or int(n_noise) < 1
+    ):
         raise ValidationError("n_noise must be an integer >= 1.")
-    if isinstance(fd_eps, (bool, np.bool_)) or not isinstance(fd_eps, (int, float, np.integer, np.floating)) or fd_eps <= 0.0 or not np.isfinite(fd_eps):
+    if (
+        isinstance(fd_eps, (bool, np.bool_))
+        or not isinstance(fd_eps, (int, float, np.integer, np.floating))
+        or fd_eps <= 0.0
+        or not np.isfinite(fd_eps)
+    ):
         raise ValidationError("fd_eps must be finite and > 0.")
-    if seed is not None and (isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or int(seed) < 0):
+    if seed is not None and (
+        isinstance(seed, (bool, np.bool_))
+        or not isinstance(seed, (int, np.integer))
+        or int(seed) < 0
+    ):
         raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
     n_noise = int(n_noise)
 
@@ -450,7 +568,9 @@ def quantum_score_matching_loss(
         b, d = x.shape
         key = jax.random.PRNGKey(0 if seed is None else int(seed))
         eps = jax.random.normal(key, (b, n_noise, d), dtype=x.dtype)
-        x_tilde = (x[:, None, :] + jnp.asarray(sigma, dtype=x.dtype) * eps).reshape((b * n_noise, d))
+        x_tilde = (x[:, None, :] + jnp.asarray(sigma, dtype=x.dtype) * eps).reshape(
+            (b * n_noise, d)
+        )
         grad_e = jax.grad(lambda z: jnp.sum(energy_fn(z)))(x_tilde)
         compute_dtype = jnp.result_type(grad_e.dtype, jnp.float32)
         target_score = -(eps.reshape((b * n_noise, d)).astype(compute_dtype) / float(sigma))

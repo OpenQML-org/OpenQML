@@ -48,7 +48,9 @@ def _check_int(val: object, name: str, *, min_value: int) -> int:
 
 
 def _check_real_scalar(val: object, name: str) -> float:
-    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+    if isinstance(val, (bool, np.bool_)) or not isinstance(
+        val, (int, float, np.integer, np.floating)
+    ):
         raise ValidationError(f"{name} must be a finite real number.")
     fval = float(val)
     if not math.isfinite(fval):
@@ -111,16 +113,19 @@ class QuantumCopulaPlan:
     def __init__(self, config: QuantumCopulaConfig) -> None:
         n_assets = _check_int(config.n_assets, "n_assets", min_value=2)
         qubits_per_asset = _check_int(config.qubits_per_asset, "qubits_per_asset", min_value=1)
-        n_layers = _check_int(config.n_layers, "n_layers", min_value=1)
+        _check_int(config.n_layers, "n_layers", min_value=1)
         _check_int(config.max_iters, "max_iters", min_value=1)
         _check_int(config.seed, "seed", min_value=0)
         n_total = n_assets * qubits_per_asset
         if n_total > 14:
             raise ValidationError("Exact statevector QCBM Copula supports up to 14 total qubits.")
         if not config.bandwidth_multipliers or any(
-            _check_real_scalar(m, "bandwidth_multipliers") <= 0.0 for m in config.bandwidth_multipliers
+            _check_real_scalar(m, "bandwidth_multipliers") <= 0.0
+            for m in config.bandwidth_multipliers
         ):
-            raise ValidationError("bandwidth_multipliers must be non-empty with finite positive values.")
+            raise ValidationError(
+                "bandwidth_multipliers must be non-empty with finite positive values."
+            )
         tq = _check_real_scalar(config.tail_quantile, "tail_quantile")
         if not (0.0 < tq <= 0.25):
             raise ValidationError("tail_quantile must lie in (0, 0.25].")
@@ -175,7 +180,9 @@ class QuantumCopulaPlan:
         sq = np.sum(sub * sub, axis=1, keepdims=True)
         dmat = np.sqrt(np.maximum(sq + sq.T - 2.0 * (sub @ sub.T), 0.0))
         med = max(float(np.median(dmat[np.triu_indices_from(dmat, k=1)])), 1e-3)
-        bandwidths = np.array([c * med for c in self.config.bandwidth_multipliers], dtype=np.float64)
+        bandwidths = np.array(
+            [c * med for c in self.config.bandwidth_multipliers], dtype=np.float64
+        )
 
         # Precompute kernel matrices K_gg (2^n x 2^n), K_gd (2^n x N), and data term
         K_gg = _rbf_multi_kernel(self._u_grid, self._u_grid, bandwidths)
@@ -207,12 +214,14 @@ class QuantumCopulaPlan:
 
             m_adam = 0.9 * m_adam + 0.1 * grad
             v_adam = 0.999 * v_adam + 0.001 * (grad * grad)
-            mh = m_adam / (1.0 - 0.9 ** step)
-            vh = v_adam / (1.0 - 0.999 ** step)
+            mh = m_adam / (1.0 - 0.9**step)
+            vh = v_adam / (1.0 - 0.999**step)
             theta = theta - self.config.lr * mh / (np.sqrt(vh) + 1e-8)
 
         self._theta = theta.copy()
-        u_samp = self.sample_uniform(max(1024, 16 * (1 << self.config.qubits_per_asset)), theta=theta)
+        u_samp = self.sample_uniform(
+            max(1024, 16 * (1 << self.config.qubits_per_asset)), theta=theta
+        )
         lam_l, lam_u = self.compute_tail_dependence(u_samp, q=self.config.tail_quantile)
         return CopulaFitResult(
             theta=theta,
@@ -272,7 +281,9 @@ class QuantumCopulaPlan:
         anchor_asset: int | None = None,
         seed: int | None = None,
     ) -> np.ndarray:
-        """Sample joint lower-tail stress scenarios mapped back to empirical asset return marginals."""
+        """Sample joint lower-tail stress scenarios mapped back to empirical asset return
+        marginals.
+        """
         if self._theta is None or self._sorted_marginals is None:
             raise ValidationError("Call fit(returns) before generating stress scenarios.")
         n_scenarios = _check_int(n_scenarios, "n_scenarios", min_value=1)

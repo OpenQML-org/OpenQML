@@ -62,7 +62,7 @@ class CuQuantumBackend(CUDABackend):
 
         if torch.version.cuda is None:
             raise MissingDependencyError(
-                'cuStateVec requires a CUDA-enabled PyTorch build (torch.version.cuda is None).'
+                "cuStateVec requires a CUDA-enabled PyTorch build (torch.version.cuda is None)."
             )
         sdk, _, _ = _library(torch.version.cuda)
         try:

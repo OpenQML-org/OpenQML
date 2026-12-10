@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Literal
 
 import numpy as np
 
@@ -91,8 +92,10 @@ class QuantumGraphOperator:
         sigma: float = 0.5,
         beta: float = 1.0,
         threshold: float = 0.0,
-    ) -> "QuantumGraphOperator":
-        """Construct a financial correlation-network QuantumGraphOperator from correlation matrix R."""
+    ) -> QuantumGraphOperator:
+        """Construct a financial correlation-network QuantumGraphOperator from correlation matrix
+        R.
+        """
         R = _as_finite_real_array(corr, "corr")
         if R.ndim != 2 or R.shape[0] != R.shape[1] or R.shape[0] < 1:
             raise ValidationError("corr must be a non-empty square (N, N) correlation matrix.")
@@ -107,7 +110,9 @@ class QuantumGraphOperator:
             abs_r = np.abs(R)
             mask = abs_r >= threshold
             if beta < 0.0 and np.any(mask & (abs_r == 0.0)):
-                raise ValidationError("beta < 0 requires strictly positive correlations above threshold.")
+                raise ValidationError(
+                    "beta < 0 requires strictly positive correlations above threshold."
+                )
             safe_r = np.where(mask & (abs_r > 0.0), abs_r, 1.0)
             A = np.where(mask, np.power(safe_r, beta), 0.0)
         else:
@@ -211,14 +216,17 @@ class QuantumGraphOperator:
         residual_weight: np.ndarray | None = None,
         activation: Callable[[np.ndarray], np.ndarray] | None = None,
     ) -> np.ndarray:
-        """Multi-scale CTQW spectral graph message passing: H = act(sum_s P(t_s) X W_s + X W_res + b)."""
+        """Multi-scale CTQW spectral graph message passing: H = act(sum_s P(t_s) X W_s + X W_res +
+        b).
+        """
         X = _as_finite_real_array(x, "x")
         unbatched = X.ndim == 2
         if unbatched:
             X = X[None, :, :]
         if X.ndim != 3 or X.shape[1] != self.num_nodes:
             raise ValidationError(
-                f"x must have shape (N, F_in) or (B, N, F_in) with N={self.num_nodes}, got {X.shape}."
+                f"x must have shape (N, F_in) or (B, N, F_in) with N={self.num_nodes}"
+                f", got {X.shape}."
             )
         t_vec = _as_finite_real_array(times, "times").reshape(-1)
         W = _as_finite_real_array(weights, "weights")
@@ -235,7 +243,8 @@ class QuantumGraphOperator:
             res_w = _as_finite_real_array(residual_weight, "residual_weight")
             if res_w.shape != (X.shape[2], W.shape[2]):
                 raise ValidationError(
-                    f"residual_weight must have shape {(X.shape[2], W.shape[2])}, got {res_w.shape}."
+                    f"residual_weight must have shape {(X.shape[2], W.shape[2])}, got "
+                    f"{res_w.shape}."
                 )
             out += np.einsum("bjf,fo->bjo", X, res_w)
         if bias is not None:
@@ -265,7 +274,8 @@ class QuantumGraphOperator:
             G = G[None, :, :]
         if X.ndim != 3 or X.shape[1] != self.num_nodes:
             raise ValidationError(
-                f"x must have shape (N, F_in) or (B, N, F_in) with N={self.num_nodes}, got {X.shape}."
+                f"x must have shape (N, F_in) or (B, N, F_in) with N={self.num_nodes}"
+                f", got {X.shape}."
             )
         t_vec = _as_finite_real_array(times, "times").reshape(-1)
         W = _as_finite_real_array(weights, "weights")
@@ -275,7 +285,8 @@ class QuantumGraphOperator:
             )
         if G.shape != (X.shape[0], self.num_nodes, W.shape[2]):
             raise ValidationError(
-                f"grad_out must have shape {(X.shape[0], self.num_nodes, W.shape[2])}, got {G.shape}."
+                f"grad_out must have shape {(X.shape[0], self.num_nodes, W.shape[2])}"
+                f", got {G.shape}."
             )
         P, dP = self.transition_kernel(t_vec, return_jacobian=True)
 
@@ -304,7 +315,9 @@ def build_torch_quantum_graph_conv(
     init_times: tuple[float, ...] = (0.25, 1.0, 2.5),
     learnable_times: bool = True,
 ):
-    """Build a PyTorch nn.Module implementing multi-scale CTQW graph convolution with smooth autograd."""
+    """Build a PyTorch nn.Module implementing multi-scale CTQW graph convolution with smooth
+    autograd.
+    """
     import torch
     import torch.nn as nn
 
@@ -333,7 +346,9 @@ def build_torch_quantum_graph_conv(
             lam = self.evals.to(dtype=x_in.dtype, device=x_in.device)
             ts = self.times.to(dtype=x_in.dtype, device=x_in.device)
             ws = self.weights.to(dtype=x_in.dtype, device=x_in.device)
-            out = torch.zeros(x_in.shape[0], V.shape[0], ws.shape[2], dtype=x_in.dtype, device=x_in.device)
+            out = torch.zeros(
+                x_in.shape[0], V.shape[0], ws.shape[2], dtype=x_in.dtype, device=x_in.device
+            )
             for s in range(ts.shape[0]):
                 theta = ts[s] * lam
                 C = (V * torch.cos(theta).unsqueeze(0)) @ V.T

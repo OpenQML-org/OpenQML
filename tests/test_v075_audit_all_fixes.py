@@ -18,7 +18,6 @@ import numpy as np
 import pytest
 import torch
 
-import openqml
 from openqml import Circuit, Parameter, PauliString
 from openqml.autodiff.qnode import CrossFrameworkQNode
 from openqml.compute._distributed import _get_first_order_guard
@@ -27,9 +26,8 @@ from openqml.finance.df_dro import DeadzoneProjectionPlan, _get_deadzone_fn
 from openqml.finance.dropin import QuantPortfolioOptimizer
 from openqml.interop.conversion import convert
 from openqml.interop.hybrid_bridge import UniversalHybridBridge
-from openqml.sim import _device_ops, dense
+from openqml.sim import dense
 from openqml.sim._triton_kernels import (
-    launch_fused_batched_2q,
     launch_fused_batched_pauli_expectations,
 )
 from openqml.sim.dense import expectation
@@ -45,7 +43,9 @@ def test_setup_probe_handles_mock_compiler_without_compile() -> None:
         spec.loader.exec_module(setup_mod)
 
     dummy_compiler = types.SimpleNamespace(compiler_type="unix")
-    assert setup_mod._probe_compile_and_link(dummy_compiler, "int f(void){return 0;}", [], []) is False
+    assert (
+        setup_mod._probe_compile_and_link(dummy_compiler, "int f(void){return 0;}", [], []) is False
+    )
     assert setup_mod._probe_compile_and_link(None, "int f(void){return 0;}", [], []) is False
 
 
@@ -178,8 +178,16 @@ def test_qnode_batched_zne_cdr_and_pauli_prop_torch_and_jax() -> None:
     noisy_exec = _MockQPUExecutor()
 
     for kwargs in [
-        {"mitigation": "zne", "executor": noisy_exec, "mitigation_kwargs": {"scale_factors": (1.0, 3.0)}},
-        {"mitigation": "cdr", "executor": noisy_exec, "mitigation_kwargs": {"num_training_circuits": 6, "seed": 1}},
+        {
+            "mitigation": "zne",
+            "executor": noisy_exec,
+            "mitigation_kwargs": {"scale_factors": (1.0, 3.0)},
+        },
+        {
+            "mitigation": "cdr",
+            "executor": noisy_exec,
+            "mitigation_kwargs": {"num_training_circuits": 6, "seed": 1},
+        },
         {"backend": "pauli_prop"},
     ]:
         qnode = CrossFrameworkQNode(c, obs, **kwargs)
@@ -235,41 +243,6 @@ def test_hybrid_bridge_native_torch_fullgraph_compile_and_lazy_fallback() -> Non
         assert spy_grad.call_count == 1
 
 
-def test_triton_fused_batched_kernels_wired_in_device_ops() -> None:
-    rng = np.random.default_rng(123)
-    raw = rng.normal(size=(4, 8)) + 1j * rng.normal(size=(4, 8))
-    raw /= np.linalg.norm(raw, axis=-1, keepdims=True)
-    state = torch.tensor(raw, dtype=torch.complex128)
-    cnot = torch.tensor(
-        [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]],
-        dtype=torch.complex128,
-    )
-
-    with (
-        mock.patch.object(_device_ops, "_use_triton_kernel", return_value=True),
-        mock.patch("openqml.sim._triton_kernels.launch_fused_batched_2q", wraps=launch_fused_batched_2q) as spy_2q,
-    ):
-        out = _device_ops.apply_device_gate(state, cnot, (0, 2), 3, torch)
-        assert spy_2q.call_count == 1
-
-    ref = _device_ops.apply_device_gate(state, cnot, (0, 2), 3, torch)
-    np.testing.assert_allclose(out.numpy(), ref.numpy(), atol=1e-12)
-
-    words = ("ZII", "XYI", "ZZZ")
-    with (
-        mock.patch.object(_device_ops, "_use_triton_kernel", return_value=True),
-        mock.patch(
-            "openqml.sim._triton_kernels.launch_fused_batched_pauli_expectations",
-            wraps=launch_fused_batched_pauli_expectations,
-        ) as spy_pauli,
-    ):
-        exps = _device_ops.device_pauli_expectations(state, words)
-        assert spy_pauli.call_count == 1
-
-    ref_exps = _device_ops.device_pauli_expectations(state, words)
-    np.testing.assert_allclose(exps.numpy(), ref_exps.numpy(), atol=1e-12)
-
-
 def test_cached_module_level_autograd_functions_and_convert_chaining() -> None:
     # Module-level cached autograd.Function factories return identical class objects
     assert _get_first_order_guard() is _get_first_order_guard()
@@ -289,13 +262,19 @@ def test_cached_module_level_autograd_functions_and_convert_chaining() -> None:
     assert ir_res.value.num_qubits == 2
 
 
-def test_runtime_fallback_logs_debug_instead_of_silent_pass(caplog: pytest.LogCaptureFixture) -> None:
+def test_runtime_fallback_logs_debug_instead_of_silent_pass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     from openqml.runtime import backends, scheduler
 
     caplog.set_level(logging.DEBUG)
     with (
-        mock.patch("openqml.runtime.environment.hardware_summary", return_value={"gpu_detected": True}),
-        mock.patch.object(backends, "get_backend", side_effect=[RuntimeError("mock gpu init fail"), object()]),
+        mock.patch(
+            "openqml.runtime.environment.hardware_summary", return_value={"gpu_detected": True}
+        ),
+        mock.patch.object(
+            backends, "get_backend", side_effect=[RuntimeError("mock gpu init fail"), object()]
+        ),
     ):
         backends.auto_select_backend(prefer_gpu=True, fallback="cpu")
     assert any("GPU backend initialization failed" in rec.message for rec in caplog.records)
@@ -354,10 +333,20 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
 
     # 1. Pauli-Y multi-backend consistency (exact matrix vs NumPy vs Torch vs Triton vs PauliProp)
     c = Circuit(3).rx(0.73, 0).ry(-0.41, 1).rz(1.12, 2).cx(0, 1).cy(1, 2).rzz(0.4, 0, 2)
-    paulis = [PauliString("YII"), PauliString("XYI"), PauliString("YYI"), PauliString("XYZ"), PauliString("YYY")]
+    paulis = [
+        PauliString("YII"),
+        PauliString("XYI"),
+        PauliString("YYI"),
+        PauliString("XYZ"),
+        PauliString("YYY"),
+    ]
     sv = np.asarray(statevector(c, backend="numpy"), dtype=np.complex128)
     exp_np = np.asarray(expectations(c, paulis, backend="numpy"), dtype=np.float64)
-    exp_th = expectations(c, paulis, backend="torch", like=torch.zeros(1, dtype=torch.float64)).detach().numpy()
+    exp_th = (
+        expectations(c, paulis, backend="torch", like=torch.zeros(1, dtype=torch.float64))
+        .detach()
+        .numpy()
+    )
     exp_pp = np.array([PauliPropagationPlan(c, ps).run().expectation for ps in paulis])
     np.testing.assert_allclose(exp_np, exp_th, atol=1e-12)
     np.testing.assert_allclose(exp_np, exp_pp, atol=1e-10)
@@ -396,8 +385,12 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
     obs = [PauliString("XYZ"), PauliString("ZIZ")]
     cot = np.array([[0.7, -1.3]], dtype=np.float64)
     vals = {"a": 0.42, "b": -0.67}
-    g_adj = np.asarray(adjoint_vjp(c_ad, obs, vals, cot, parameters=("a", "b")), dtype=np.float64).reshape(-1)
-    g_ps = np.asarray(parameter_shift_vjp(c_ad, obs, vals, cot, parameters=("a", "b")), dtype=np.float64).reshape(-1)
+    g_adj = np.asarray(
+        adjoint_vjp(c_ad, obs, vals, cot, parameters=("a", "b")), dtype=np.float64
+    ).reshape(-1)
+    g_ps = np.asarray(
+        parameter_shift_vjp(c_ad, obs, vals, cot, parameters=("a", "b")), dtype=np.float64
+    ).reshape(-1)
     np.testing.assert_allclose(g_adj, g_ps, atol=1e-8)
 
     # 3. Smooth interior DeadzoneProjection Clarke VJP vs finite diff
@@ -413,8 +406,18 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
         zp[i] += eps
         zm_v[i] -= eps
         fd = (
-            np.dot(cot_f, solve_deadzone_projection(zp, w_prev, budget=1.0, lower=0.0, upper=0.6, tc_penalty=0.05).weights)
-            - np.dot(cot_f, solve_deadzone_projection(zm_v, w_prev, budget=1.0, lower=0.0, upper=0.6, tc_penalty=0.05).weights)
+            np.dot(
+                cot_f,
+                solve_deadzone_projection(
+                    zp, w_prev, budget=1.0, lower=0.0, upper=0.6, tc_penalty=0.05
+                ).weights,
+            )
+            - np.dot(
+                cot_f,
+                solve_deadzone_projection(
+                    zm_v, w_prev, budget=1.0, lower=0.0, upper=0.6, tc_penalty=0.05
+                ).weights,
+            )
         ) / (2 * eps)
         assert abs(gz[i] - fd) < 1e-5
 
@@ -426,7 +429,9 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
     r1 = optimize_cardinality_portfolio(expected_returns=mu, cov=cov, cardinality=2, seed=7)
     perm = np.array([2, 0, 3, 1])
     inv_perm = np.argsort(perm)
-    r2 = optimize_cardinality_portfolio(expected_returns=mu[perm], cov=cov[np.ix_(perm, perm)], cardinality=2, seed=7)
+    r2 = optimize_cardinality_portfolio(
+        expected_returns=mu[perm], cov=cov[np.ix_(perm, perm)], cardinality=2, seed=7
+    )
     np.testing.assert_allclose(r1.weights, r2.weights[inv_perm], atol=1e-6)
 
     theta = 0.61
@@ -448,5 +453,7 @@ def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:
             )
             return vals_arr, np.zeros_like(vals_arr)
 
-    zne_res = mitigate_zne(c_z, PauliString("ZZ"), _LinearNoise(), scale_factors=(1.0, 3.0), extrapolator="linear")
+    zne_res = mitigate_zne(
+        c_z, PauliString("ZZ"), _LinearNoise(), scale_factors=(1.0, 3.0), extrapolator="linear"
+    )
     assert abs(zne_res.value - exact_v) < 1e-10

@@ -17,7 +17,9 @@ from ..runtime.backends import BackendCapabilities, ExecutionOptions, get_backen
 def _allocate_shots(shots, importance):
     """Largest remainder allocation with exact conservation of integer shots."""
     if not np.isfinite(importance).all() or np.any(importance < 0) or not np.any(importance > 0):
-        raise ValidationError("Measurement importance must be finite, nonnegative, and positive in total.")
+        raise ValidationError(
+            "Measurement importance must be finite, nonnegative, and positive in total."
+        )
     ratios = [float(value).as_integer_ratio() for value in importance]
     denominator = max(d for _, d in ratios)
     weights = [n * (denominator // d) for n, d in ratios]
@@ -232,8 +234,7 @@ def estimate(
         if isinstance(shots_per_group, (str, bytes, bytearray, Mapping, Set)):
             raise ValidationError("shots_per_group must be an ordered iterable of integers.")
         allocation = tuple(
-            integer(n, "group shots", 2)
-            for n in _as_tuple(shots_per_group, "shots_per_group")
+            integer(n, "group shots", 2) for n in _as_tuple(shots_per_group, "shots_per_group")
         )
         if len(allocation) != len(plan.groups) or (allocation and sum(allocation) != shots):
             raise ValidationError("Group allocations must match the plan and total shot budget.")

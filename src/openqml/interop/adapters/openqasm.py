@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ast
-import threading
 import math
 import re
+import threading
 from collections import Counter, deque
 from dataclasses import replace
 

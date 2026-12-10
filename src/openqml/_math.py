@@ -28,7 +28,9 @@ def logsumexp(
     if isinstance(axis, bool) or (
         isinstance(axis, tuple) and any(isinstance(ax, bool) for ax in axis)
     ):
-        raise ValueError(f"logsumexp axis must be an integer, tuple of integers, or None; got {axis!r}.")
+        raise ValueError(
+            f"logsumexp axis must be an integer, tuple of integers, or None; got {axis!r}."
+        )
     arr = _as_real_float64(a, "logsumexp")
     if arr.size == 0:
         raise ValueError("logsumexp requires a non-empty array.")
@@ -48,7 +50,11 @@ def softplus(x: np.ndarray) -> np.ndarray:
     arr = _as_real_float64(x, "softplus")
     with np.errstate(over="ignore", under="ignore"):
         pos = arr > 0.0
-        out = np.where(pos, arr + np.log1p(np.exp(-np.where(pos, arr, 0.0))), np.log1p(np.exp(np.where(pos, 0.0, arr))))
+        out = np.where(
+            pos,
+            arr + np.log1p(np.exp(-np.where(pos, arr, 0.0))),
+            np.log1p(np.exp(np.where(pos, 0.0, arr))),
+        )
     return np.where(arr == -np.inf, 0.0, out)
 
 

@@ -17,8 +17,9 @@ Key properties:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from functools import lru_cache
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -26,7 +27,13 @@ from ..errors import MissingDependencyError, ValidationError
 from ..ir.core import Circuit
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Parameter
-from ..sim._mps import MPSBackend, MPSEntanglementReport, mps_adjoint_vjp, mps_entanglement_report, mps_fubini_study_metric
+from ..sim._mps import (
+    MPSBackend,
+    MPSEntanglementReport,
+    mps_adjoint_vjp,
+    mps_entanglement_report,
+    mps_fubini_study_metric,
+)
 from .init_strategies import gaussian_small_angle_init, identity_block_init
 
 
@@ -147,7 +154,9 @@ def mps_layer_forward(
     w_names = tuple(str(p) for p in weight_parameters)
     w_arr = np.asarray(weights, dtype=np.float64).reshape(-1)
     if x_2d.shape[1] != len(in_names):
-        raise ValidationError(f"Expected inputs with {len(in_names)} features, got {x_2d.shape[1]}.")
+        raise ValidationError(
+            f"Expected inputs with {len(in_names)} features, got {x_2d.shape[1]}."
+        )
     if w_arr.shape[0] != len(w_names):
         raise ValidationError(f"Expected {len(w_names)} weights, got {w_arr.shape[0]}.")
     obs_tuple = tuple(observables)
@@ -157,10 +166,10 @@ def mps_layer_forward(
     )
     out = np.empty((x_2d.shape[0], len(obs_tuple)), dtype=np.float64)
     max_disc = 0.0
-    w_bind = {name: float(val) for name, val in zip(w_names, w_arr)}
+    w_bind = {name: float(val) for name, val in zip(w_names, w_arr, strict=False)}
     for b in range(x_2d.shape[0]):
         binding = dict(w_bind)
-        for name, val in zip(in_names, x_2d[b]):
+        for name, val in zip(in_names, x_2d[b], strict=False):
             binding[name] = float(val)
         vals, disc = _mps_eval_single(circuit, obs_tuple, binding, backend)
         out[b] = vals
@@ -187,8 +196,8 @@ def _get_torch_mps_layer_fn():
             max_discarded_weight: float | None,
             tracker: dict[str, float],
         ) -> torch.Tensor:
-            x_np = x.detach().to(device='cpu', dtype=torch.float64).numpy()
-            w_np = weights.detach().to(device='cpu', dtype=torch.float64).numpy()
+            x_np = x.detach().to(device="cpu", dtype=torch.float64).numpy()
+            w_np = weights.detach().to(device="cpu", dtype=torch.float64).numpy()
             out_np, max_disc = mps_layer_forward(
                 circuit,
                 observables,
@@ -212,9 +221,9 @@ def _get_torch_mps_layer_fn():
         @staticmethod
         def backward(ctx, grad_output: torch.Tensor):
             x, weights = ctx.saved_tensors
-            x_np = x.detach().to(device='cpu', dtype=torch.float64).numpy()
-            w_np = weights.detach().to(device='cpu', dtype=torch.float64).numpy()
-            go_np = grad_output.detach().to(device='cpu', dtype=torch.float64).numpy()
+            x_np = x.detach().to(device="cpu", dtype=torch.float64).numpy()
+            w_np = weights.detach().to(device="cpu", dtype=torch.float64).numpy()
+            go_np = grad_output.detach().to(device="cpu", dtype=torch.float64).numpy()
             squeeze = x_np.ndim == 1
             x_2d = x_np[None, :] if squeeze else x_np
             go_2d = go_np[None, :] if squeeze else go_np
@@ -236,10 +245,12 @@ def _get_torch_mps_layer_fn():
             if active_params:
                 active_tuple = tuple(active_params)
                 n_in = len(ctx.input_parameters) if need_x else 0
-                w_bind = {name: float(val) for name, val in zip(ctx.weight_parameters, w_np)}
+                w_bind = {
+                    name: float(val) for name, val in zip(ctx.weight_parameters, w_np, strict=False)
+                }
                 for b in range(x_2d.shape[0]):
                     binding = dict(w_bind)
-                    for name, val in zip(ctx.input_parameters, x_2d[b]):
+                    for name, val in zip(ctx.input_parameters, x_2d[b], strict=False):
                         binding[name] = float(val)
                     g_all = _mps_param_shift_vjp_single(
                         ctx.circuit,
@@ -301,7 +312,9 @@ def _create_torch_mps_quantum_layer():
                 raise ValidationError("observables must be non-empty.")
             self.input_parameters = tuple(str(p) for p in input_parameters)
             self.weight_parameters = tuple(str(p) for p in weight_parameters)
-            self.max_bond_dimension = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
+            self.max_bond_dimension = _validate_positive_int(
+                max_bond_dimension, "max_bond_dimension"
+            )
             self.max_discarded_weight = max_discarded_weight
             self._tracker: dict[str, float] = {"last_max_discarded_weight": 0.0}
 
@@ -311,7 +324,7 @@ def _create_torch_mps_quantum_layer():
                 raw_init = gaussian_small_angle_init(circuit, seed=seed)
             else:
                 raise ValidationError("init_strategy must be 'gaussian' or 'identity_block'.")
-            name_to_val = dict(zip(circuit.parameters, raw_init))
+            name_to_val = dict(zip(circuit.parameters, raw_init, strict=False))
             w_init = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
             t_dtype = torch.float32 if dtype is None else dtype
             self.weights = nn.Parameter(torch.tensor(w_init, dtype=t_dtype))
@@ -337,12 +350,16 @@ def _create_torch_mps_quantum_layer():
         def fubini_study_metric(self, sample_input: Any) -> np.ndarray:
             """Compute the exact MPS Fubini-Study metric tensor g_{ij} w.r.t. circuit weights."""
             x_np = np.asarray(
-                sample_input.detach().to(device='cpu', dtype=torch.float64).numpy() if hasattr(sample_input, "detach") else sample_input,
+                sample_input.detach().to(device="cpu", dtype=torch.float64).numpy()
+                if hasattr(sample_input, "detach")
+                else sample_input,
                 dtype=np.float64,
             ).reshape(-1)
-            w_np = self.weights.detach().to(device='cpu', dtype=torch.float64).numpy()
-            binding = {name: float(v) for name, v in zip(self.input_parameters, x_np)}
-            binding.update({name: float(v) for name, v in zip(self.weight_parameters, w_np)})
+            w_np = self.weights.detach().to(device="cpu", dtype=torch.float64).numpy()
+            binding = {name: float(v) for name, v in zip(self.input_parameters, x_np, strict=False)}
+            binding.update(
+                {name: float(v) for name, v in zip(self.weight_parameters, w_np, strict=False)}
+            )
             return mps_fubini_study_metric(
                 self.circuit,
                 binding,
@@ -359,7 +376,8 @@ def _create_torch_mps_quantum_layer():
             loss_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
             eps: float = 1e-4,
         ) -> torch.Tensor:
-            """Compute Hessian-vector product ``H_w @ weight_tangent`` for unlimited-qubit MPS layers.
+            """Compute Hessian-vector product ``H_w @ weight_tangent`` for unlimited-qubit MPS
+            layers.
 
             Uses symmetric directional finite differences of exact MPS adjoint gradients
             ``(g(w + eps*v) - g(w - eps*v)) / (2*eps)`` so second-order Newton-CG and
@@ -367,7 +385,10 @@ def _create_torch_mps_quantum_layer():
             """
             v = weight_tangent.detach().to(dtype=self.weights.dtype, device=self.weights.device)
             if v.shape != self.weights.shape:
-                raise ValueError(f"weight_tangent shape {tuple(v.shape)} must match weights {tuple(self.weights.shape)}.")
+                raise ValueError(
+                    f"weight_tangent shape {tuple(v.shape)} must match weights "
+                    f"{tuple(self.weights.shape)}."
+                )
             v_norm = float(torch.linalg.norm(v).item())
             if v_norm == 0.0:
                 return torch.zeros_like(self.weights)
@@ -392,14 +413,19 @@ def _create_torch_mps_quantum_layer():
             x_vec = np.asarray(sample_input, dtype=np.float64).reshape(-1)
             if x_vec.shape[0] != len(self.input_parameters):
                 raise ValidationError(
-                    f"sample_input must have length {len(self.input_parameters)}, got {x_vec.shape[0]}."
+                    f"sample_input must have length {len(self.input_parameters)}, got "
+                    f"{x_vec.shape[0]}."
                 )
-            w_np = self.weights.detach().to(device='cpu', dtype=torch.float64).numpy().reshape(-1)
-            binding = {name: float(val) for name, val in zip(self.weight_parameters, w_np)}
-            for name, val in zip(self.input_parameters, x_vec):
+            w_np = self.weights.detach().to(device="cpu", dtype=torch.float64).numpy().reshape(-1)
+            binding = {
+                name: float(val) for name, val in zip(self.weight_parameters, w_np, strict=False)
+            }
+            for name, val in zip(self.input_parameters, x_vec, strict=False):
                 binding[name] = float(val)
             bound = self.circuit.bind(binding)
-            return mps_entanglement_report(bound, backend=MPSBackend(max_bond_dimension=self.max_bond_dimension))
+            return mps_entanglement_report(
+                bound, backend=MPSBackend(max_bond_dimension=self.max_bond_dimension)
+            )
 
     return _MPSQuantumLayer
 
@@ -431,8 +457,6 @@ def MPSQuantumLayer(
     )
 
 
-
-
 def jax_mps_layer(
     circuit: Circuit,
     observables: Sequence[PauliString | Hamiltonian],
@@ -450,7 +474,6 @@ def jax_mps_layer(
     """
     try:
         import jax
-        import jax.numpy as jnp
     except ImportError as exc:
         raise MissingDependencyError("JAX is required for jax_mps_layer.") from exc
 
@@ -476,7 +499,9 @@ def jax_mps_layer(
         )
         return out_np
 
-    def _vjp_np(x_np: np.ndarray, w_np: np.ndarray, go_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _vjp_np(
+        x_np: np.ndarray, w_np: np.ndarray, go_np: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         x_arr = np.asarray(x_np, dtype=np.float64)
         w_arr = np.asarray(w_np, dtype=np.float64).reshape(-1)
         go_arr = np.asarray(go_np, dtype=np.float64)
@@ -488,10 +513,10 @@ def jax_mps_layer(
         n_in = len(in_names)
         gx_2d = np.zeros_like(x_2d)
         gw = np.zeros_like(w_arr)
-        w_bind = {name: float(val) for name, val in zip(w_names, w_arr)}
+        w_bind = {name: float(val) for name, val in zip(w_names, w_arr, strict=False)}
         for b in range(x_2d.shape[0]):
             binding = dict(w_bind)
-            for name, val in zip(in_names, x_2d[b]):
+            for name, val in zip(in_names, x_2d[b], strict=False):
                 binding[name] = float(val)
             g_all = _mps_param_shift_vjp_single(
                 circuit, obs_tuple, binding, go_2d[b], all_params, backend
@@ -522,7 +547,8 @@ def jax_mps_layer(
         gw_spec = jax.ShapeDtypeStruct(weights.shape, weights.dtype)
         gx, gw = jax.pure_callback(
             lambda xa, wa, ga: tuple(
-                arr.astype(dt) for arr, dt in zip(_vjp_np(xa, wa, ga), (x.dtype, weights.dtype))
+                arr.astype(dt)
+                for arr, dt in zip(_vjp_np(xa, wa, ga), (x.dtype, weights.dtype), strict=False)
             ),
             (gx_spec, gw_spec),
             x,
@@ -552,7 +578,8 @@ def jax_mps_hvp(
     loss_fn: Callable | None = None,
     eps: float = 1e-4,
 ):
-    """Compute Hessian-vector product ``H_w @ weight_tangent`` for an unlimited-qubit ``jax_mps_layer``.
+    """Compute Hessian-vector product ``H_w @ weight_tangent`` for an unlimited-qubit
+    ``jax_mps_layer``.
 
     Evaluates symmetric directional finite differences of exact ``jax.grad`` MPS adjoint
     gradients in O(1) memory, enabling Newton-CG and second-order curvature diagnostics on

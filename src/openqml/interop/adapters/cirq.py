@@ -496,7 +496,13 @@ def from_cirq(
     if set(key_map) - set(keys):
         raise conversion_error("MEASUREMENT_MAP", "measurement_map contains unused keys.")
     from ...ir._control import coalesce_complementary_if_else
-    return Circuit(len(order), coalesce_complementary_if_else(operations, len(order), num_clbits), num_clbits, phase)
+
+    return Circuit(
+        len(order),
+        coalesce_complementary_if_else(operations, len(order), num_clbits),
+        num_clbits,
+        phase,
+    )
 
 
 def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_depth=64):

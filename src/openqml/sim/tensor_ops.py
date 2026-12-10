@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-import itertools
-import math
 from typing import Any
 
 import numpy as np
@@ -480,7 +480,12 @@ def _contract_pair(
                     a_mat = arr_a if (ndim_a == 1 or contract_a[0] == 1) else arr_a.T
                     b_mat = arr_b if (ndim_b == 1 or contract_b[0] == 0) else arr_b.T
                     res = np.matmul(a_mat, b_mat)
-                elif not cur_edges and contract_a == contract_b and arr_a.flags.c_contiguous and arr_b.flags.c_contiguous:
+                elif (
+                    not cur_edges
+                    and contract_a == contract_b
+                    and arr_a.flags.c_contiguous
+                    and arr_b.flags.c_contiguous
+                ):
                     # Full contiguous contraction to scalar via BLAS dot
                     return np.asarray(np.dot(arr_a.ravel(), arr_b.ravel()))
                 elif (
@@ -567,10 +572,7 @@ def _select_slice_edge_static(
 ) -> Any | None:
     out_set = set(output_edges)
     candidates = {
-        e
-        for edges in tensor_edges
-        for e in edges
-        if e not in out_set and size_dict.get(e, 1) > 1
+        e for edges in tensor_edges for e in edges if e not in out_set and size_dict.get(e, 1) > 1
     }
     if not candidates:
         return None
@@ -612,12 +614,14 @@ def _plan_with_report_cached(
     output_edges: tuple[Any, ...],
     tensor_shapes: tuple[tuple[int, ...], ...],
     output_shapes: tuple[int, ...],
-) -> tuple[_PlannedPath, ContractionCostReport, tuple[tuple[Any, ...], ...], tuple[tuple[Any, int], ...]]:
+) -> tuple[
+    _PlannedPath, ContractionCostReport, tuple[tuple[Any, ...], ...], tuple[tuple[Any, int], ...]
+]:
     cur_sizes: dict[Any, int] = {}
-    for edges, shape in zip(edges_key, tensor_shapes):
-        for e, dim in zip(edges, shape):
+    for edges, shape in zip(edges_key, tensor_shapes, strict=False):
+        for e, dim in zip(edges, shape, strict=False):
             cur_sizes[e] = dim
-    for e, dim in zip(output_edges, output_shapes):
+    for e, dim in zip(output_edges, output_shapes, strict=False):
         cur_sizes[e] = dim
 
     out_bytes = _edge_dim(output_edges, cur_sizes) * elem_bytes
@@ -641,7 +645,8 @@ def _plan_with_report_cached(
         if edge is None:
             raise ValidationError(
                 f"Cannot satisfy memory budget {budget} bytes: peak memory "
-                f"{cur_plan.peak_memory_elements * elem_bytes} bytes with no remaining sliceable indices."
+                f"{cur_plan.peak_memory_elements * elem_bytes} bytes "
+                "with no remaining sliceable indices."
             )
         sliced.append(edge)
         slice_factor *= cur_sizes.pop(edge)
@@ -685,7 +690,9 @@ def _ncon_binary_spec_cached(
             )
         for axis, label in enumerate(conn):
             if label == 0:
-                raise ValidationError("NCON index 0 is invalid; use >0 for contracted or <0 for output.")
+                raise ValidationError(
+                    "NCON index 0 is invalid; use >0 for contracted or <0 for output."
+                )
             dim = shape[axis]
             if label in size_dict and size_dict[label] != dim:
                 raise ValidationError(
@@ -698,7 +705,9 @@ def _ncon_binary_spec_cached(
                 pos_counts[label] = pos_counts.get(label, 0) + 1
     for label, cnt in pos_counts.items():
         if cnt < 2:
-            raise ValidationError(f"Contracted NCON edge {label} appears only {cnt} time(s); expected >= 2.")
+            raise ValidationError(
+                f"Contracted NCON edge {label} appears only {cnt} time(s); expected >= 2."
+            )
     return tuple(sorted(neg_indices, reverse=True))
 
 
@@ -714,7 +723,8 @@ class TensorContractionOptimizer:
     ) -> None:
         if method not in ("greedy", "branch_and_bound"):
             raise ValidationError(
-                f"Unknown contraction optimizer method {method!r}; expected 'greedy' or 'branch_and_bound'."
+                f"Unknown contraction optimizer method {method!r}; expected 'greedy' "
+                f"or 'branch_and_bound'."
             )
         if max_memory_bytes is not None:
             if (
@@ -724,7 +734,11 @@ class TensorContractionOptimizer:
             ):
                 raise ValidationError("max_memory_bytes must be a positive integer.")
             max_memory_bytes = int(max_memory_bytes)
-        if isinstance(itemsize, bool) or not isinstance(itemsize, (int, np.integer)) or int(itemsize) <= 0:
+        if (
+            isinstance(itemsize, bool)
+            or not isinstance(itemsize, (int, np.integer))
+            or int(itemsize) <= 0
+        ):
             raise ValidationError("itemsize must be a positive integer.")
         self.method = method
         self.max_memory_bytes = max_memory_bytes
@@ -816,7 +830,11 @@ class TensorContractionOptimizer:
         else:
             budget = self.max_memory_bytes
         if itemsize is not None:
-            if isinstance(itemsize, bool) or not isinstance(itemsize, (int, np.integer)) or int(itemsize) <= 0:
+            if (
+                isinstance(itemsize, bool)
+                or not isinstance(itemsize, (int, np.integer))
+                or int(itemsize) <= 0
+            ):
                 raise ValidationError("itemsize must be a positive integer.")
             elem_bytes = int(itemsize)
         else:
@@ -866,15 +884,17 @@ class TensorContractionOptimizer:
         sliced_dims = [size_dict[e] for e in plan.sliced_indices]
         acc: np.ndarray | None = None
         for vals in itertools.product(*(range(d) for d in sliced_dims)):
-            val_map = dict(zip(plan.sliced_indices, vals))
+            val_map = dict(zip(plan.sliced_indices, vals, strict=False))
             sub_arrays = []
-            for arr, edges in zip(arrays, tensor_edges):
+            for arr, edges in zip(arrays, tensor_edges, strict=False):
                 if any(e in val_map for e in edges):
                     indexer = tuple(val_map[e] if e in val_map else slice(None) for e in edges)
                     sub_arrays.append(arr[indexer])
                 else:
                     sub_arrays.append(arr)
-            sub_res = _execute_planned_path(sub_arrays, sliced_edges, plan, output_edges=output_edges)
+            sub_res = _execute_planned_path(
+                sub_arrays, sliced_edges, plan, output_edges=output_edges
+            )
             if acc is None:
                 acc = np.array(sub_res, copy=True)
             else:
@@ -897,7 +917,8 @@ def ncon_contract(
     """
     if len(tensors) != len(connects):
         raise ValidationError(
-            f"Number of tensors ({len(tensors)}) must match number of connect lists ({len(connects)})."
+            f"Number of tensors ({len(tensors)}) must match number of connect lists ("
+            f"{len(connects)})."
         )
     arrays = [np.asarray(t) for t in tensors]
     if not arrays:
@@ -907,10 +928,13 @@ def ncon_contract(
         if isinstance(optimizer, str):
             if optimizer not in ("greedy", "branch_and_bound"):
                 raise ValidationError(
-                    f"Unknown contraction optimizer method {optimizer!r}; expected 'greedy' or 'branch_and_bound'."
+                    f"Unknown contraction optimizer method {optimizer!r}; expected "
+                    f"'greedy' or 'branch_and_bound'."
                 )
         elif not isinstance(optimizer, TensorContractionOptimizer):
-            raise ValidationError("optimizer must be None, a method string, or a TensorContractionOptimizer.")
+            raise ValidationError(
+                "optimizer must be None, a method string, or a TensorContractionOptimizer."
+            )
 
     effective_budget = max_memory_bytes
     if effective_budget is None and isinstance(optimizer, TensorContractionOptimizer):
@@ -928,7 +952,7 @@ def ncon_contract(
     pos_counts: dict[int, int] = {}
     tensor_edges: list[tuple[int, ...]] = []
 
-    for idx, (arr, conn) in enumerate(zip(arrays, connects)):
+    for idx, (arr, conn) in enumerate(zip(arrays, connects, strict=False)):
         conn_tuple = tuple(int(c) for c in conn)
         if len(conn_tuple) != arr.ndim:
             raise ValidationError(
@@ -936,7 +960,9 @@ def ncon_contract(
             )
         for axis, label in enumerate(conn_tuple):
             if label == 0:
-                raise ValidationError("NCON index 0 is invalid; use >0 for contracted or <0 for output.")
+                raise ValidationError(
+                    "NCON index 0 is invalid; use >0 for contracted or <0 for output."
+                )
             dim = int(arr.shape[axis])
             if label in size_dict and size_dict[label] != dim:
                 raise ValidationError(
@@ -951,7 +977,9 @@ def ncon_contract(
 
     for label, cnt in pos_counts.items():
         if cnt < 2:
-            raise ValidationError(f"Contracted NCON edge {label} appears only {cnt} time(s); expected >= 2.")
+            raise ValidationError(
+                f"Contracted NCON edge {label} appears only {cnt} time(s); expected >= 2."
+            )
 
     output_edges = tuple(sorted(neg_indices, reverse=True))
 
@@ -961,9 +989,13 @@ def ncon_contract(
 
     itemsize = _infer_itemsize(arrays)
     if optimizer is None:
-        opt = TensorContractionOptimizer("greedy", max_memory_bytes=max_memory_bytes, itemsize=itemsize)
+        opt = TensorContractionOptimizer(
+            "greedy", max_memory_bytes=max_memory_bytes, itemsize=itemsize
+        )
     elif isinstance(optimizer, str):
-        opt = TensorContractionOptimizer(optimizer, max_memory_bytes=max_memory_bytes, itemsize=itemsize)
+        opt = TensorContractionOptimizer(
+            optimizer, max_memory_bytes=max_memory_bytes, itemsize=itemsize
+        )
     else:
         opt = optimizer
 
@@ -990,7 +1022,8 @@ def mode_n_product(tensor: np.ndarray, matrix: np.ndarray, mode: int) -> np.ndar
         raise ValidationError(f"mode {mode} out of range for tensor with ndim={arr.ndim}.")
     if mat.shape[1] != arr.shape[norm_mode]:
         raise ValidationError(
-            f"Matrix column dimension {mat.shape[1]} does not match tensor axis {norm_mode} size {arr.shape[norm_mode]}."
+            f"Matrix column dimension {mat.shape[1]} does not match tensor axis "
+            f"{norm_mode} size {arr.shape[norm_mode]}."
         )
     d_mode = arr.shape[norm_mode]
     out_dim = mat.shape[0]
@@ -1024,7 +1057,11 @@ def svd_truncate_tensor(
     if arr.ndim < 2:
         raise ValidationError("svd_truncate_tensor requires a tensor with ndim >= 2.")
     if max_rank is not None:
-        if isinstance(max_rank, bool) or not isinstance(max_rank, (int, np.integer)) or int(max_rank) < 1:
+        if (
+            isinstance(max_rank, bool)
+            or not isinstance(max_rank, (int, np.integer))
+            or int(max_rank) < 1
+        ):
             raise ValidationError("max_rank must be >= 1 when specified.")
         max_rank = int(max_rank)
     if (
@@ -1141,14 +1178,18 @@ def tucker_decompose(
     if len(ranks) != arr.ndim:
         raise ValidationError(f"Expected {arr.ndim} ranks, got {len(ranks)}.")
     target_ranks = []
-    for mode, (raw_r, dim) in enumerate(zip(ranks, arr.shape)):
+    for mode, (raw_r, dim) in enumerate(zip(ranks, arr.shape, strict=False)):
         if isinstance(raw_r, bool) or not isinstance(raw_r, (int, np.integer)):
             raise ValidationError(f"Rank for mode {mode} must be an integer in [1, {dim}].")
         r = int(raw_r)
         if r < 1 or r > dim:
             raise ValidationError(f"Rank {r} for mode {mode} must be in [1, {dim}].")
         target_ranks.append(r)
-    if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)) or int(max_iter) < 0:
+    if (
+        isinstance(max_iter, bool)
+        or not isinstance(max_iter, (int, np.integer))
+        or int(max_iter) < 0
+    ):
         raise ValidationError("max_iter must be >= 0.")
     if (
         isinstance(tol, bool)
@@ -1174,7 +1215,7 @@ def tucker_decompose(
 
     # Order modes by smallest compression ratio first to shrink intermediates early
     compression_order = sorted(range(ndim), key=lambda m: target_ranks[m] / arr.shape[m])
-    all_full_rank = all(r == d for r, d in zip(target_ranks, arr.shape))
+    all_full_rank = all(r == d for r, d in zip(target_ranks, arr.shape, strict=False))
 
     # HOOI refinement.
     if not all_full_rank and max_iter > 0:
@@ -1238,7 +1279,8 @@ def batched_tensordot(
             raise ValidationError("Integer axes for batched_tensordot must be non-negative.")
         if k > arr_a.ndim - 1 or k > arr_b.ndim - 1:
             raise ValidationError(
-                f"Cannot contract {k} axes on tensors with non-batch dims {arr_a.ndim - 1} and {arr_b.ndim - 1}."
+                f"Cannot contract {k} axes on tensors with non-batch dims "
+                f"{arr_a.ndim - 1} and {arr_b.ndim - 1}."
             )
         axes_a = list(range(arr_a.ndim - k, arr_a.ndim))
         axes_b = list(range(1, 1 + k))
@@ -1277,10 +1319,11 @@ def batched_tensordot(
             seen_b.add(norm)
             axes_b.append(norm)
 
-    for ax_a, ax_b in zip(axes_a, axes_b):
+    for ax_a, ax_b in zip(axes_a, axes_b, strict=False):
         if arr_a.shape[ax_a] != arr_b.shape[ax_b]:
             raise ValidationError(
-                f"Contracted dimension mismatch: a.shape[{ax_a}]={arr_a.shape[ax_a]} vs b.shape[{ax_b}]={arr_b.shape[ax_b]}."
+                f"Contracted dimension mismatch: a.shape[{ax_a}]={arr_a.shape[ax_a]} "
+                f"vs b.shape[{ax_b}]={arr_b.shape[ax_b]}."
             )
 
     free_a = [i for i in range(1, arr_a.ndim) if i not in axes_a]
@@ -1293,8 +1336,16 @@ def batched_tensordot(
     dtype = np.result_type(arr_a.dtype, arr_b.dtype)
     perm_a = [0, *free_a, *axes_a]
     perm_b = [0, *axes_b, *free_b]
-    mat_a = np.transpose(arr_a, perm_a).astype(dtype, copy=False).reshape(batch, math.prod(free_a_shape), contract_dim)
-    mat_b = np.transpose(arr_b, perm_b).astype(dtype, copy=False).reshape(batch, contract_dim, math.prod(free_b_shape))
+    mat_a = (
+        np.transpose(arr_a, perm_a)
+        .astype(dtype, copy=False)
+        .reshape(batch, math.prod(free_a_shape), contract_dim)
+    )
+    mat_b = (
+        np.transpose(arr_b, perm_b)
+        .astype(dtype, copy=False)
+        .reshape(batch, contract_dim, math.prod(free_b_shape))
+    )
     out = np.matmul(mat_a, mat_b)
     return out.reshape(batch, *free_a_shape, *free_b_shape)
 
@@ -1334,7 +1385,11 @@ def cp_als_decompose(
     if isinstance(rank, bool) or not isinstance(rank, (int, np.integer)) or int(rank) < 1:
         raise ValidationError("rank must be >= 1.")
     r = int(rank)
-    if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)) or int(max_iter) < 0:
+    if (
+        isinstance(max_iter, bool)
+        or not isinstance(max_iter, (int, np.integer))
+        or int(max_iter) < 0
+    ):
         raise ValidationError("max_iter must be >= 0.")
     if (
         isinstance(tol, bool)

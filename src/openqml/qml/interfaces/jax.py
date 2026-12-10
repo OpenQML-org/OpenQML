@@ -233,7 +233,7 @@ class QuantumLayer(LayerSpecMixin):
         return jax.jvp(self, (weights, inputs), (dw, dx))
 
     def value_and_grad(self, weights, inputs, *, loss_fn=None):
-        """Return ``(loss_value, (grad_weights, grad_inputs))`` via native ``jax.value_and_grad``."""
+        "Return ``(loss_value, (grad_weights, grad_inputs))`` via native ``jax.value_and_grad``."
         w, x = jnp.asarray(weights), jnp.asarray(inputs)
 
         def _scalar(ww, xx):
@@ -243,7 +243,8 @@ class QuantumLayer(LayerSpecMixin):
         return jax.value_and_grad(_scalar, argnums=(0, 1))(w, x)
 
     def hvp(self, weights, inputs, weight_tangent, *, loss_fn=None):
-        """Compute exact Hessian-vector product ``H_w @ weight_tangent`` via Pearlmutter forward-over-reverse AD.
+        """Compute exact Hessian-vector product ``H_w @ weight_tangent`` via Pearlmutter
+        forward-over-reverse AD.
 
         Uses ``jax.jvp(jax.grad(loss), (weights,), (weight_tangent,))``, which is fully
         ``jax.jit``- and ``jax.vmap``-compatible and avoids materializing the ``(P, P)`` Hessian.
@@ -264,7 +265,9 @@ class QuantumLayer(LayerSpecMixin):
         return hv
 
     def jacobian(self, weights, inputs):
-        """Compute exact weight Jacobian ``d(self(weights, inputs))/d(weights)`` via ``jax.jacrev``."""
+        """Compute exact weight Jacobian ``d(self(weights, inputs))/d(weights)`` via
+        ``jax.jacrev``.
+        """
         w, x = jnp.asarray(weights), jnp.asarray(inputs)
         return jax.jacrev(lambda ww: self(ww, x))(w)
 
@@ -278,7 +281,10 @@ class QuantumLayer(LayerSpecMixin):
         v = jnp.asarray(weight_tangent, dtype=w.dtype)
         if v.shape != w.shape:
             raise ValidationError("weight_tangent shape must match weights.")
-        f = lambda ww: self(ww, x)
+
+        def f(ww):
+            return self(ww, x)
+
         _, jv = jax.jvp(f, (w,), (v,))
         _, vjp_fn = jax.vjp(f, w)
         return vjp_fn(jv)[0]

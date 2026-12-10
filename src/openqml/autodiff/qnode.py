@@ -1,12 +1,16 @@
-"""Unified Cross-Framework Differentiable QNode (Qiskit/PennyLane/Cirq/OpenQASM3/IR -> NumPy/PyTorch/JAX)."""
+"""Unified Cross-Framework Differentiable QNode (Qiskit/PennyLane/Cirq/OpenQASM3/IR ->
+NumPy/PyTorch/JAX).
+"""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from functools import lru_cache
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
+from .._math import as_ir_circuit as _ingest_circuit
 from ..errors import ValidationError
 from ..ir.core import Circuit
 from ..ir.observables import Hamiltonian, PauliString
@@ -16,17 +20,13 @@ from ..sim.pauli_prop import PauliPropagationPlan
 from .adjoint import adjoint_vjp
 
 
-from .._math import as_ir_circuit as _ingest_circuit
-
-
-
 @lru_cache(maxsize=1)
 def _get_torch_qnode_function():
     import torch
 
     class _CrossFrameworkQNodeFn(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, th_t: torch.Tensor, qnode: "CrossFrameworkQNode") -> torch.Tensor:
+        def forward(ctx, th_t: torch.Tensor, qnode: CrossFrameworkQNode) -> torch.Tensor:
             th_np = th_t.detach().to(device="cpu", dtype=torch.float64).numpy()
             out_np = qnode._eval_numpy(th_np)
             ctx.qnode = qnode
@@ -46,7 +46,8 @@ def _get_torch_qnode_function():
 
 
 class CrossFrameworkQNode:
-    """Wrap any parameterized circuit (IR, Qiskit, PennyLane, Cirq, OpenQASM 3) as a differentiable layer.
+    """Wrap any parameterized circuit (IR, Qiskit, PennyLane, Cirq, OpenQASM 3) as a
+    differentiable layer.
 
     Exposes unified forward & VJP differentiation across:
     - NumPy: ``qnode(theta)``, ``qnode.vjp(theta, cotangent)``, ``qnode.jacobian(theta)``
@@ -81,11 +82,17 @@ class CrossFrameworkQNode:
         self.observables = tuple(PauliString(o) if isinstance(o, str) else o for o in raw_obs)
 
         circ_params = tuple(self.circuit.parameters)
-        self.param_names = tuple(str(p) for p in (circ_params if param_names is None else param_names))
+        self.param_names = tuple(
+            str(p) for p in (circ_params if param_names is None else param_names)
+        )
         if backend not in {"statevector", "pauli_prop"}:
-            raise ValidationError(f"Unsupported backend {backend!r}. Expected 'statevector' or 'pauli_prop'.")
+            raise ValidationError(
+                f"Unsupported backend {backend!r}. Expected 'statevector' or 'pauli_prop'."
+            )
         if mitigation not in {"none", "zne", "cdr"}:
-            raise ValidationError(f"Unsupported mitigation {mitigation!r}. Expected 'none', 'zne', or 'cdr'.")
+            raise ValidationError(
+                f"Unsupported mitigation {mitigation!r}. Expected 'none', 'zne', or 'cdr'."
+            )
         if diff_method not in {"auto", "adjoint", "parameter_shift"}:
             raise ValidationError(f"Unsupported diff_method {diff_method!r}.")
         self.backend = backend
@@ -98,11 +105,15 @@ class CrossFrameworkQNode:
             raise ValidationError("executor is required when mitigation is enabled.")
         if diff_method == "auto":
             self.diff_method: Literal["adjoint", "parameter_shift"] = (
-                "adjoint" if (backend == "statevector" and mitigation == "none") else "parameter_shift"
+                "adjoint"
+                if (backend == "statevector" and mitigation == "none")
+                else "parameter_shift"
             )
         else:
             if diff_method == "adjoint" and (backend != "statevector" or mitigation != "none"):
-                raise ValidationError("diff_method='adjoint' requires backend='statevector' and mitigation='none'.")
+                raise ValidationError(
+                    "diff_method='adjoint' requires backend='statevector' and mitigation='none'."
+                )
             self.diff_method = diff_method
 
     @property
@@ -117,7 +128,7 @@ class CrossFrameworkQNode:
         arr = np.asarray(theta, dtype=np.float64).reshape(-1)
         if arr.shape[0] != self.n_params:
             raise ValidationError(f"Expected {self.n_params} parameters, got {arr.shape[0]}.")
-        return {name: float(val) for name, val in zip(self.param_names, arr)}
+        return {name: float(val) for name, val in zip(self.param_names, arr, strict=False)}
 
     def _eval_single(self, theta_1d: np.ndarray) -> np.ndarray:
         mapping = self._binding(theta_1d)
@@ -128,9 +139,13 @@ class CrossFrameworkQNode:
             vals = np.empty(self.n_outputs, dtype=np.float64)
             for idx, obs in enumerate(self.observables):
                 if self.mitigation == "zne":
-                    vals[idx] = mitigate_zne(bound, obs, self.executor, **self.mitigation_kwargs).value
+                    vals[idx] = mitigate_zne(
+                        bound, obs, self.executor, **self.mitigation_kwargs
+                    ).value
                 else:
-                    vals[idx] = mitigate_cdr(bound, obs, self.executor, **self.mitigation_kwargs).value
+                    vals[idx] = mitigate_cdr(
+                        bound, obs, self.executor, **self.mitigation_kwargs
+                    ).value
             return vals
 
         if self.backend == "pauli_prop":
@@ -158,7 +173,9 @@ class CrossFrameworkQNode:
         return out.reshape(batch_shape + (self.n_outputs,))
 
     def __call__(self, theta: Any) -> Any:
-        """Evaluate expectation vector f(theta), auto-dispatching PyTorch tensors and JAX arrays natively."""
+        """Evaluate expectation vector f(theta), auto-dispatching PyTorch tensors and JAX arrays
+        natively.
+        """
         mod = type(theta).__module__
         if mod == "torch" or mod.startswith("torch."):
             return self.torch_apply(theta)
@@ -170,14 +187,19 @@ class CrossFrameworkQNode:
             return cached(theta)
         return self._eval_numpy(theta)
 
-    def vjp(self, theta: Sequence[float] | np.ndarray, cotangent: Sequence[float] | np.ndarray) -> np.ndarray:
-        """Compute exact vector-Jacobian product d(cotangent . f(theta))/dtheta matching theta.shape."""
+    def vjp(
+        self, theta: Sequence[float] | np.ndarray, cotangent: Sequence[float] | np.ndarray
+    ) -> np.ndarray:
+        """Compute exact vector-Jacobian product d(cotangent . f(theta))/dtheta matching
+        theta.shape.
+        """
         th_raw = np.asarray(theta, dtype=np.float64)
         cot_raw = np.asarray(cotangent, dtype=np.float64)
         if th_raw.ndim >= 2:
             if th_raw.shape[-1] != self.n_params:
                 raise ValidationError(
-                    f"Expected trailing dimension {self.n_params} parameters, got shape {th_raw.shape}."
+                    f"Expected trailing dimension {self.n_params} parameters, got "
+                    f"shape {th_raw.shape}."
                 )
             batch_shape = th_raw.shape[:-1]
             expected_cot_shape = batch_shape + (self.n_outputs,)
@@ -197,7 +219,9 @@ class CrossFrameworkQNode:
         th = th_raw.reshape(-1)
         cot = cot_raw.reshape(-1)
         if cot.shape[0] != self.n_outputs:
-            raise ValidationError(f"Expected cotangent length {self.n_outputs}, got {cot.shape[0]}.")
+            raise ValidationError(
+                f"Expected cotangent length {self.n_outputs}, got {cot.shape[0]}."
+            )
         if self.n_params == 0:
             return np.zeros(0, dtype=np.float64)
 
@@ -232,7 +256,6 @@ class CrossFrameworkQNode:
 
         from ..ir.core import Operation
         from ..ir.parameters import Expression
-
         from .gradients import _CONTROL_SHIFTS, _TWO_SHIFTS
 
         mapping = self._binding(th)
@@ -247,13 +270,19 @@ class CrossFrameworkQNode:
                 out = np.empty(self.n_outputs, dtype=np.float64)
                 for m_idx, obs in enumerate(self.observables):
                     if self.mitigation == "zne":
-                        out[m_idx] = mitigate_zne(c_bound, obs, self.executor, **self.mitigation_kwargs).value
+                        out[m_idx] = mitigate_zne(
+                            c_bound, obs, self.executor, **self.mitigation_kwargs
+                        ).value
                     else:
-                        out[m_idx] = mitigate_cdr(c_bound, obs, self.executor, **self.mitigation_kwargs).value
+                        out[m_idx] = mitigate_cdr(
+                            c_bound, obs, self.executor, **self.mitigation_kwargs
+                        ).value
                 return out
             out = np.empty(self.n_outputs, dtype=np.float64)
             for m_idx, obs in enumerate(self.observables):
-                out[m_idx] = PauliPropagationPlan(c_bound, obs, **self.backend_kwargs).run().expectation
+                out[m_idx] = (
+                    PauliPropagationPlan(c_bound, obs, **self.backend_kwargs).run().expectation
+                )
             return out
 
         for op_idx, op in enumerate(ops):
@@ -270,10 +299,21 @@ class CrossFrameworkQNode:
                 val0 = base_vals[p_pos]
                 d_gate = 0.0
                 for delta, weight in recipe:
-                    shifted = tuple(val0 + delta if k == p_pos else base_vals[k] for k in range(len(base_vals)))
+                    shifted = tuple(
+                        val0 + delta if k == p_pos else base_vals[k] for k in range(len(base_vals))
+                    )
                     c_s = base_bound.replace_operation(
                         (op_idx,),
-                        Operation(op.name, op.qubits, shifted, op.clbits, op.matrix, op.kraus, op.condition, op.blocks),
+                        Operation(
+                            op.name,
+                            op.qubits,
+                            shifted,
+                            op.clbits,
+                            op.matrix,
+                            op.kraus,
+                            op.condition,
+                            op.blocks,
+                        ),
                     )
                     d_gate += float(weight) * float(np.dot(cot, _eval_bound(c_s)))
                 # Chain rule: exact symbolic derivative of Expression when available
@@ -289,7 +329,9 @@ class CrossFrameworkQNode:
                         mm = dict(mapping)
                         mp[pname] = mapping[pname] + eps
                         mm[pname] = mapping[pname] - eps
-                        d_expr = (float(param.evaluate(mp)) - float(param.evaluate(mm))) / (2.0 * eps)
+                        d_expr = (float(param.evaluate(mp)) - float(param.evaluate(mm))) / (
+                            2.0 * eps
+                        )
                     grad[j] += d_gate * d_expr
         return grad
 
@@ -303,7 +345,7 @@ class CrossFrameworkQNode:
         return J
 
     def torch_apply(self, theta):
-        """Differentiable PyTorch application preserving dtype, device, and fullgraph compilation."""
+        "Differentiable PyTorch application preserving dtype, device, and fullgraph compilation."
         import torch
 
         qnode = self
@@ -312,15 +354,24 @@ class CrossFrameworkQNode:
             const = torch.as_tensor(self(np.zeros(0)), dtype=theta.dtype, device=theta.device)
             return const + 0.0 * theta.sum()
 
-        if self.backend == "statevector" and self.mitigation == "none" and self.backend_kwargs.get("shots") is None and not self.circuit.has_effects:
+        if (
+            self.backend == "statevector"
+            and self.mitigation == "none"
+            and self.backend_kwargs.get("shots") is None
+            and not self.circuit.has_effects
+        ):
             from ..sim.dense import expectations as _torch_expectations
 
             out_dtype = theta.dtype
-            compute_dtype = torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+            compute_dtype = (
+                torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+            )
             th_c = theta.to(dtype=compute_dtype)
             batch_shape = th_c.shape[:-1]
             bindings = {name: th_c[..., i] for i, name in enumerate(self.param_names)}
-            dev_type = th_c.device.type if th_c.device.type in {"cpu", "cuda", "mps", "xpu"} else "cpu"
+            dev_type = (
+                th_c.device.type if th_c.device.type in {"cpu", "cuda", "mps", "xpu"} else "cpu"
+            )
             with torch.amp.autocast(device_type=dev_type, enabled=False):
                 res = _torch_expectations(
                     self.circuit,
@@ -358,8 +409,11 @@ class CrossFrameworkQNode:
         return _CrossFrameworkTorchModule()
 
     def as_jax_fn(self) -> Callable:
-        """Return a native JAX/XLA differentiable function compatible with jax.jit, grad, vmap, and hessian."""
+        """Return a native JAX/XLA differentiable function compatible with jax.jit, grad, vmap,
+        and hessian.
+        """
         import inspect
+
         import jax
         import jax.numpy as jnp
 
@@ -371,6 +425,7 @@ class CrossFrameworkQNode:
             and self.backend_kwargs.get("shots") is None
             and not self.circuit.has_effects
         ):
+
             def _native_jax_fn(theta):
                 th = jnp.asarray(theta)
                 if self.n_params == 0:
@@ -378,7 +433,9 @@ class CrossFrameworkQNode:
                     out_shape = th.shape[:-1] + (qnode.n_outputs,)
                     return jnp.broadcast_to(const, out_shape) + 0.0 * jnp.sum(th)
                 out_dtype = th.dtype
-                compute_dtype = jnp.float32 if out_dtype in (jnp.float16, jnp.bfloat16) else out_dtype
+                compute_dtype = (
+                    jnp.float32 if out_dtype in (jnp.float16, jnp.bfloat16) else out_dtype
+                )
                 th_c = th.astype(compute_dtype)
                 batch_shape = th_c.shape[:-1]
                 bindings = {name: th_c[..., i] for i, name in enumerate(self.param_names)}
@@ -416,9 +473,11 @@ class CrossFrameworkQNode:
         def _bwd(theta, cot):
             grad_shape = jax.ShapeDtypeStruct(theta.shape, theta.dtype)
             g = jax.pure_callback(
-                lambda t, c: qnode.vjp(
-                    np.asarray(t, dtype=np.float64), np.asarray(c, dtype=np.float64)
-                ).reshape(theta.shape).astype(theta.dtype),
+                lambda t, c: (
+                    qnode.vjp(np.asarray(t, dtype=np.float64), np.asarray(c, dtype=np.float64))
+                    .reshape(theta.shape)
+                    .astype(theta.dtype)
+                ),
                 grad_shape,
                 theta,
                 cot,

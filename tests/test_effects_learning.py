@@ -167,7 +167,8 @@ def test_jax_adaptive_jit_vmap_vjp_and_hessian_match_closed_form():
     if not arrays_close(jax.jit(jax.vmap(function))(values), jax.vmap(analytic)(values), atol=4e-7):
         pytest.fail("Numerical results differ.")
     _, vjp = jax.vjp(function, value)
-    if not arrays_close(vjp(jnp.array(2.0))[0], 2 * jax.grad(analytic)(value), atol=4e-7):
+    cotangent = jnp.array(2.0, dtype=value.dtype)
+    if not arrays_close(vjp(cotangent)[0], 2 * jax.grad(analytic)(value), atol=4e-7):
         pytest.fail("Numerical results differ.")
 
 

@@ -43,7 +43,8 @@ class PauliString:
         if isinstance(other, Hamiltonian):
             if len(self.paulis) != other.num_qubits:
                 raise ValidationError(
-                    f"Cannot add PauliString of width {len(self.paulis)} and Hamiltonian of width {other.num_qubits}."
+                    f"Cannot add PauliString of width {len(self.paulis)} and "
+                    f"Hamiltonian of width {other.num_qubits}."
                 )
             return Hamiltonian((self,) + other.terms)
         return NotImplemented
@@ -93,7 +94,8 @@ class Hamiltonian:
         if isinstance(other, PauliString):
             if self.num_qubits != len(other.paulis):
                 raise ValidationError(
-                    f"Cannot add Hamiltonian of width {self.num_qubits} and PauliString of width {len(other.paulis)}."
+                    f"Cannot add Hamiltonian of width {self.num_qubits} and "
+                    f"PauliString of width {len(other.paulis)}."
                 )
             return Hamiltonian(self.terms + (other,))
         if isinstance(other, Hamiltonian):
@@ -216,7 +218,9 @@ def _linear_observable(observables, features, offset=0.0):
         coeff_val = real(coefficient)
         ob = observables[index]
         for term in _pauli_terms(ob):
-            term_width = term.num_qubits if isinstance(term, SparsePauliString) else len(term.paulis)
+            term_width = (
+                term.num_qubits if isinstance(term, SparsePauliString) else len(term.paulis)
+            )
             if term_width != width:
                 raise ValidationError(
                     f"Cannot combine observables of width {width} and {term_width}."

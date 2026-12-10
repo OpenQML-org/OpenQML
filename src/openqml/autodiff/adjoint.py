@@ -189,6 +189,7 @@ def _weighted_pauli_action(state, terms):
             groups.setdefault(flip, []).append((sign, weight))
     return _weighted_pauli_action_groups(state, groups)
 
+
 def _costate(state, observables, cotangents, *, _precomputed=None):
     if _precomputed is not None:
         # _precomputed: tuple of (word, flip, sign, y_phase, tuple of (obs_idx, coeff))
@@ -268,16 +269,28 @@ def _direct_c1q_grad(name, state, costate, control, target, width):
         s0, s1 = sv[:, :, 0, :, 1, :], sv[:, :, 1, :, 1, :]
         c0, c1 = cv[:, :, 0, :, 1, :], cv[:, :, 1, :, 1, :]
     if name == "crz":
-        im0 = np.einsum("bpqs,bpqs->b", c0.real, s0.imag) - np.einsum("bpqs,bpqs->b", c0.imag, s0.real)
-        im1 = np.einsum("bpqs,bpqs->b", c1.real, s1.imag) - np.einsum("bpqs,bpqs->b", c1.imag, s1.real)
+        im0 = np.einsum("bpqs,bpqs->b", c0.real, s0.imag) - np.einsum(
+            "bpqs,bpqs->b", c0.imag, s0.real
+        )
+        im1 = np.einsum("bpqs,bpqs->b", c1.real, s1.imag) - np.einsum(
+            "bpqs,bpqs->b", c1.imag, s1.real
+        )
         return im0 - im1
     if name == "crx":
-        im01 = np.einsum("bpqs,bpqs->b", c0.real, s1.imag) - np.einsum("bpqs,bpqs->b", c0.imag, s1.real)
-        im10 = np.einsum("bpqs,bpqs->b", c1.real, s0.imag) - np.einsum("bpqs,bpqs->b", c1.imag, s0.real)
+        im01 = np.einsum("bpqs,bpqs->b", c0.real, s1.imag) - np.einsum(
+            "bpqs,bpqs->b", c0.imag, s1.real
+        )
+        im10 = np.einsum("bpqs,bpqs->b", c1.real, s0.imag) - np.einsum(
+            "bpqs,bpqs->b", c1.imag, s0.real
+        )
         return im01 + im10
     if name == "cry":
-        re10 = np.einsum("bpqs,bpqs->b", c1.real, s0.real) + np.einsum("bpqs,bpqs->b", c1.imag, s0.imag)
-        re01 = np.einsum("bpqs,bpqs->b", c0.real, s1.real) + np.einsum("bpqs,bpqs->b", c0.imag, s1.imag)
+        re10 = np.einsum("bpqs,bpqs->b", c1.real, s0.real) + np.einsum(
+            "bpqs,bpqs->b", c1.imag, s0.imag
+        )
+        re01 = np.einsum("bpqs,bpqs->b", c0.real, s1.real) + np.einsum(
+            "bpqs,bpqs->b", c0.imag, s1.imag
+        )
         return re10 - re01
     # name == "cp"
     im1 = np.einsum("bpqs,bpqs->b", c1.real, s1.imag) - np.einsum("bpqs,bpqs->b", c1.imag, s1.real)
@@ -372,7 +385,9 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
                     qubits_arr[gi, 1] = qs[1]
                 offsets[gi] = total_m
                 total_m += inv.size
-            flat_inv = np.concatenate([t[3].reshape(-1) for t in tape_ops]).astype(np.complex128, copy=False)
+            flat_inv = np.concatenate([t[3].reshape(-1) for t in tape_ops]).astype(
+                np.complex128, copy=False
+            )
             s_work = np.array(state, dtype=np.complex128, copy=True, order="C")
             c_work = np.array(costate, dtype=np.complex128, copy=True, order="C")
             out_grads = np.zeros((state.shape[0], n_g), dtype=np.float64)
@@ -399,9 +414,7 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
             if name in _DIRECT_1Q_GATES:
                 local = _direct_1q_grad(name, state, costate, op.qubits[0], width)
             else:
-                local = _direct_c1q_grad(
-                    name, state, costate, op.qubits[0], op.qubits[1], width
-                )
+                local = _direct_c1q_grad(name, state, costate, op.qubits[0], op.qubits[1], width)
             _, coefficients = angles[0]
             for position, coefficient in coefficients:
                 result[:, position] += local * _eval_expr(coefficient, bindings)
@@ -410,12 +423,30 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
             params = [_eval_expr(p, bindings) for p in op.params]
             matrix = _numpy_gate_matrix(name, params, op.matrix)
             inverse = matrix.conj().swapaxes(-1, -2)
-            next_state = _apply_numpy(state, inverse, op.qubits, width, out=state_buf) if fast_apply else _apply_matrix(state, inverse, op.qubits, width, _NUMPY_OPS)
-            if state is not orig_state and state is not next_state and state.flags.writeable and state.flags.c_contiguous:
+            next_state = (
+                _apply_numpy(state, inverse, op.qubits, width, out=state_buf)
+                if fast_apply
+                else _apply_matrix(state, inverse, op.qubits, width, _NUMPY_OPS)
+            )
+            if (
+                state is not orig_state
+                and state is not next_state
+                and state.flags.writeable
+                and state.flags.c_contiguous
+            ):
                 state_buf = state
             state = next_state
-            next_costate = _apply_numpy(costate, inverse, op.qubits, width, out=costate_buf) if fast_apply else _apply_matrix(costate, inverse, op.qubits, width, _NUMPY_OPS)
-            if costate is not orig_costate and costate is not next_costate and costate.flags.writeable and costate.flags.c_contiguous:
+            next_costate = (
+                _apply_numpy(costate, inverse, op.qubits, width, out=costate_buf)
+                if fast_apply
+                else _apply_matrix(costate, inverse, op.qubits, width, _NUMPY_OPS)
+            )
+            if (
+                costate is not orig_costate
+                and costate is not next_costate
+                and costate.flags.writeable
+                and costate.flags.c_contiguous
+            ):
                 costate_buf = costate
             costate = next_costate
             continue
@@ -449,7 +480,12 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
         if is_last:
             break
 
-        if state is not orig_state and state is not before and state.flags.writeable and state.flags.c_contiguous:
+        if (
+            state is not orig_state
+            and state is not before
+            and state.flags.writeable
+            and state.flags.c_contiguous
+        ):
             state_buf = state
         state = before
 
@@ -457,7 +493,12 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
             next_costate = _apply_numpy(costate, inverse, op.qubits, width, out=costate_buf)
         else:
             next_costate = _apply_matrix(costate, inverse, op.qubits, width, _NUMPY_OPS)
-        if costate is not orig_costate and costate is not next_costate and costate.flags.writeable and costate.flags.c_contiguous:
+        if (
+            costate is not orig_costate
+            and costate is not next_costate
+            and costate.flags.writeable
+            and costate.flags.c_contiguous
+        ):
             costate_buf = costate
         costate = next_costate
 
@@ -522,7 +563,9 @@ def _tangent_forward(circuit, bindings, derivatives, tangents, *, _precomputed_d
             op_dirs = _precomputed_dirs[op_idx]
             if op_dirs:
                 for index, direction in op_dirs:
-                    term = direction[:, None, None] * _derivative_matrix(name, params, index, matrix)
+                    term = direction[:, None, None] * _derivative_matrix(
+                        name, params, index, matrix
+                    )
                     if directional_matrix is None:
                         directional_matrix = term
                     else:
@@ -531,7 +574,9 @@ def _tangent_forward(circuit, bindings, derivatives, tangents, *, _precomputed_d
             for index, coefficients in angles:
                 direction = _angle_direction(coefficients, bindings, tangents)
                 if np.any(direction):
-                    term = direction[:, None, None] * _derivative_matrix(name, params, index, matrix)
+                    term = direction[:, None, None] * _derivative_matrix(
+                        name, params, index, matrix
+                    )
                     if directional_matrix is None:
                         directional_matrix = term
                     else:
@@ -575,7 +620,11 @@ def _jvp_observable_dot(state, tangent, precomputed_obs):
                 )
             amplitudes = state[:, source] if flip else state[:, start:stop]
             prod = t_conj * amplitudes
-            out += 2.0 * np.real(np.einsum("bi,i->b", prod, total) if np.ndim(total) else np.sum(prod, axis=-1) * total)
+            out += 2.0 * np.real(
+                np.einsum("bi,i->b", prod, total)
+                if np.ndim(total)
+                else np.sum(prod, axis=-1) * total
+            )
     return out
 
 
@@ -606,10 +655,7 @@ def _compile_observables(observables):
 
 def _is_simple_param(expr):
     return (
-        expr.op is None
-        and not expr.constant
-        and len(expr.terms) == 1
-        and expr.terms[0][1] == 1.0
+        expr.op is None and not expr.constant and len(expr.terms) == 1 and expr.terms[0][1] == 1.0
     )
 
 

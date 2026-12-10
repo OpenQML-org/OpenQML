@@ -8,9 +8,9 @@ when their lower communication cost offsets duplicate local arithmetic.
 
 import hashlib
 import math
-from functools import lru_cache
 import time
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 from ..errors import BackendError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import integer
@@ -42,9 +42,6 @@ def _get_first_order_guard():
 
 
 @dataclass(frozen=True)
-
-
-
 class Interconnect:
     """Sustained, caller-calibrated rates in bytes/s and complex multiply-adds/s.
 

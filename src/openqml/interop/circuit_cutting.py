@@ -45,7 +45,8 @@ _CUTTABLE_TWO_QUBIT_GATES = frozenset({"cx", "cz", "rzz"})
 _CONTROL_FLOW_GATES = frozenset({"if_else", "while_loop", "break_loop", "continue_loop"})
 
 # Peng et al. (2020) wire-cut decomposition:
-# I(rho) = 1/2 * sum_{P in {I,X,Y,Z}} sum_{s in {+1,-1}} coeff(P,s) * Tr(P rho) |psi_{P,s}><psi_{P,s}|
+# I(rho) = 1/2 * sum_{P in {I,X,Y,Z}} sum_{s in {+1,-1}} coeff(P,s) * Tr(P rho)
+# |psi_{P,s}><psi_{P,s}|
 # State labels: "0", "1", "+", "-", "+i", "-i"
 _WIRE_CUT_TERMS: tuple[tuple[str, str, float], ...] = (
     ("I", "0", 0.5),
@@ -199,7 +200,12 @@ def _validate_unitary_circuit(circuit: Circuit) -> Circuit:
     for op in circuit.operations:
         if op.name in _CONTROL_FLOW_GATES:
             raise ValidationError(f"Circuit cutting does not support control flow ({op.name!r}).")
-        if op.name in CHANNEL_GATES or op.name in {"measure", "reset", "classical_set", "index_error"}:
+        if op.name in CHANNEL_GATES or op.name in {
+            "measure",
+            "reset",
+            "classical_set",
+            "index_error",
+        }:
             raise ValidationError(
                 f"Circuit cutting requires unitary circuits without {op.name!r} operations."
             )
@@ -240,9 +246,7 @@ def _evaluate_circuit_with_measure_signs(
 
     bound = {} if bindings is None else dict(bindings)
     if set(bound) != set(circuit.parameters):
-        raise ValidationError(
-            f"Expected exactly these parameter bindings: {circuit.parameters}."
-        )
+        raise ValidationError(f"Expected exactly these parameter bindings: {circuit.parameters}.")
 
     ops = dense._TensorOps("numpy")
     sign_bits = set(measure_signs)
@@ -427,9 +431,7 @@ def _auto_bisect_wire_cut(circuit: Circuit) -> tuple[tuple[int, ...], ...]:
     n = circuit.num_qubits
     m = len(circuit.operations)
     if m < 2:
-        raise ValidationError(
-            "Automatic wire cutting requires at least 2 operations to bisect."
-        )
+        raise ValidationError("Automatic wire cutting requires at least 2 operations to bisect.")
 
     best_score: tuple[int, int, int] | None = None
     best_assign: list[int] | None = None
@@ -528,8 +530,7 @@ def _auto_bisect_wire_cut(circuit: Circuit) -> tuple[tuple[int, ...], ...]:
 
     if best_assign is None:
         raise ValidationError(
-            "Unable to automatically bisect circuit into subcircuits with fewer than "
-            f"{n} qubits."
+            f"Unable to automatically bisect circuit into subcircuits with fewer than {n} qubits."
         )
 
     p0 = tuple(i for i, p in enumerate(best_assign) if p == 0)
@@ -537,9 +538,7 @@ def _auto_bisect_wire_cut(circuit: Circuit) -> tuple[tuple[int, ...], ...]:
     return (p0, p1)
 
 
-def _partitions_from_cut_wires(
-    circuit: Circuit, cut_wires: Any
-) -> tuple[tuple[int, ...], ...]:
+def _partitions_from_cut_wires(circuit: Circuit, cut_wires: Any) -> tuple[tuple[int, ...], ...]:
     """Derive connected-component operation partitions from explicit cut_wires."""
     if isinstance(cut_wires, (str, bytes)):
         raise ValidationError("cut_wires must be a sequence of (qubit, op_index) pairs or qubits.")
@@ -572,7 +571,7 @@ def _partitions_from_cut_wires(
                     f"Qubit {q} participates in fewer than 2 operations and cannot be cut."
                 )
         # Pick midpoint cut on each target qubit
-        for q, pos in qubit_positions.items():
+        for pos in qubit_positions.values():
             mid = len(pos) // 2
             cut_edges_set.add((pos[mid - 1], pos[mid]))
     else:
@@ -591,12 +590,14 @@ def _partitions_from_cut_wires(
             if q >= n:
                 raise ValidationError(f"Cut qubit {q} out of range [0, {n}).")
             if not 0 < op_idx < m:
-                raise ValidationError(
-                    f"Cut op_index {op_idx} must satisfy 0 < op_index < {m}."
-                )
+                raise ValidationError(f"Cut op_index {op_idx} must satisfy 0 < op_index < {m}.")
             # Find the last op on q strictly before op_idx and first op on q at/after op_idx
-            prev_op = max((i for i in range(op_idx) if q in circuit.operations[i].qubits), default=None)
-            next_op = min((i for i in range(op_idx, m) if q in circuit.operations[i].qubits), default=None)
+            prev_op = max(
+                (i for i in range(op_idx) if q in circuit.operations[i].qubits), default=None
+            )
+            next_op = min(
+                (i for i in range(op_idx, m) if q in circuit.operations[i].qubits), default=None
+            )
             if prev_op is None or next_op is None:
                 raise ValidationError(
                     f"No wire segment on qubit {q} crosses operation index {op_idx}."
@@ -607,7 +608,7 @@ def _partitions_from_cut_wires(
     adj: list[list[int]] = [[] for _ in range(m)]
     for q in range(n):
         q_ops = [i for i, op in enumerate(circuit.operations) if q in op.qubits]
-        for a, b in zip(q_ops, q_ops[1:]):
+        for a, b in zip(q_ops, q_ops[1:], strict=False):
             if (a, b) not in cut_edges_set:
                 adj[a].append(b)
                 adj[b].append(a)
@@ -635,9 +636,7 @@ def _partitions_from_cut_wires(
     return tuple(components)
 
 
-def _validate_wire_partitions(
-    circuit: Circuit, partitions: Any
-) -> tuple[tuple[int, ...], ...]:
+def _validate_wire_partitions(circuit: Circuit, partitions: Any) -> tuple[tuple[int, ...], ...]:
     if isinstance(partitions, (str, bytes)):
         raise ValidationError("partitions must be a sequence of operation-index sequences.")
     try:
@@ -656,7 +655,9 @@ def _validate_wire_partitions(
         try:
             indices = tuple(sorted(integer(i, "operation index") for i in part))
         except TypeError as exc:
-            raise ValidationError("Each partition must be an iterable of operation indices.") from exc
+            raise ValidationError(
+                "Each partition must be an iterable of operation indices."
+            ) from exc
         if not indices:
             raise ValidationError("Partitions cannot be empty.")
         for idx in indices:
@@ -713,9 +714,7 @@ def _build_wire_subcircuit(
 # Gate Cutting Helpers (Mitarai-Fujii 2021)
 
 
-def _validate_qubit_partitions(
-    circuit: Circuit, partitions: Any
-) -> tuple[tuple[int, ...], ...]:
+def _validate_qubit_partitions(circuit: Circuit, partitions: Any) -> tuple[tuple[int, ...], ...]:
     if isinstance(partitions, (str, bytes)):
         raise ValidationError("partitions must be a sequence of qubit-index sequences.")
     try:
@@ -769,9 +768,7 @@ def _auto_bisect_qubits_for_gate_cut(circuit: Circuit) -> tuple[tuple[int, ...],
         all_qubits = set(range(n))
         for subset in itertools.combinations(range(n), half):
             s0 = set(subset)
-            cost = sum(
-                w for (a, b), w in weights.items() if (a in s0) != (b in s0)
-            )
+            cost = sum(w for (a, b), w in weights.items() if (a in s0) != (b in s0))
             if best_cost is None or cost < best_cost:
                 best_cost = cost
                 best_part = (tuple(sorted(s0)), tuple(sorted(all_qubits - s0)))
@@ -807,7 +804,9 @@ def _auto_bisect_qubits_for_gate_cut(circuit: Circuit) -> tuple[tuple[int, ...],
     return (tuple(sorted(s0)), tuple(sorted(s1)))
 
 
-def _gate_cut_decomposition(op: Operation) -> tuple[tuple[float, tuple[str, ...], tuple[str, ...]], ...]:
+def _gate_cut_decomposition(
+    op: Operation,
+) -> tuple[tuple[float, tuple[str, ...], tuple[str, ...]], ...]:
     """Return Mitarai-Fujii (2021) 6-term decomposition for cx, cz, or rzz.
 
     Each item is (weight, ops_on_qubit_0, ops_on_qubit_1), where ops are gate names
@@ -940,9 +939,7 @@ class CircuitCutter:
         for p_id, segs in enumerate(wire_data.partition_segments):
             if not segs:
                 raise ValidationError(f"Partition {p_id} has no active qubits.")
-            circ = _build_wire_subcircuit(
-                circuit, p_id, segs, wire_data.partition_ops[p_id], {}
-            )
+            circ = _build_wire_subcircuit(circuit, p_id, segs, wire_data.partition_ops[p_id], {})
             qmap = {seg.global_qubit: seg.local_qubit for seg in segs}
             in_cuts = tuple(seg.local_qubit for seg in segs if seg.incoming_cut is not None)
             out_cuts = tuple(seg.local_qubit for seg in segs if seg.outgoing_cut is not None)
@@ -1030,9 +1027,7 @@ class CircuitCutter:
         cut_lookup = {op_idx: k for k, op_idx in enumerate(cut_gate_indices)}
 
         # Enumerate quasi-probability terms
-        term_combos = (
-            [()] if not cut_decomps else list(itertools.product(*cut_decomps))
-        )
+        term_combos = [()] if not cut_decomps else list(itertools.product(*cut_decomps))
         gate_terms: list[_GateCutTerm] = []
         coeffs: list[float] = []
 
@@ -1081,9 +1076,7 @@ class CircuitCutter:
 
             specs = []
             for p_id, q_tuple in enumerate(qubit_partitions):
-                sub_circ = Circuit(
-                    len(q_tuple), part_ops[p_id], num_clbits=part_clbits[p_id]
-                )
+                sub_circ = Circuit(len(q_tuple), part_ops[p_id], num_clbits=part_clbits[p_id])
                 qmap = {g_q: q_to_local[g_q] for g_q in q_tuple}
                 specs.append(
                     SubcircuitSpec(
@@ -1216,14 +1209,14 @@ class CircuitCutter:
                 obs_list: list[PauliString] = []
                 for out_paulis in out_combos:
                     chars = list(part_base_pauli[p_id])
-                    for edge, p_label in zip(out_edges, out_paulis):
+                    for edge, p_label in zip(out_edges, out_paulis, strict=False):
                         chars[edge.upstream_local_qubit] = p_label
                     obs_list.append(PauliString("".join(chars)))
 
                 for in_states in in_combos:
                     prep_map = {
                         edge.cut_id: state_lbl
-                        for edge, state_lbl in zip(in_edges, in_states)
+                        for edge, state_lbl in zip(in_edges, in_states, strict=False)
                     }
                     circ = _build_wire_subcircuit(
                         cut_plan.original_circuit,
@@ -1239,7 +1232,7 @@ class CircuitCutter:
                         else None
                     )
                     vals = dense.expectations(circ, obs_list, bindings=sub_bindings)
-                    for out_paulis, val in zip(out_combos, vals):
+                    for out_paulis, val in zip(out_combos, vals, strict=False):
                         eval_cache[(p_id, in_states, out_paulis)] = float(val)
 
             # Sum over all 8^num_cuts wire-cut terms
@@ -1254,7 +1247,7 @@ class CircuitCutter:
                     weight = 1.0
                     cut_pauli = {}
                     cut_state = {}
-                    for edge, (p_lbl, s_lbl, w) in zip(wire_data.cut_edges, combo):
+                    for edge, (p_lbl, s_lbl, w) in zip(wire_data.cut_edges, combo, strict=False):
                         weight *= w
                         cut_pauli[edge.cut_id] = p_lbl
                         cut_state[edge.cut_id] = s_lbl

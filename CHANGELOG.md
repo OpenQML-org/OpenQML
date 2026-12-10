@@ -1,5 +1,15 @@
 # Changes
 
+## 0.76.0
+
+- Reuse packed native gate tapes for repeated fixed circuits and cap the cacheable tape size.
+- Keep broadcast and conjugate tensor views on the strided CUDA gate path.
+- Preserve FP64 weights when exporting PyTorch checkpoints.
+- Use LAPACK QR for larger MPS bond moves and apply the workspace policy to Schmidt splits.
+- Route gates inside control-flow blocks and restore the block's incoming qubit layout.
+- Reuse the loss-distribution preparation in IQAE risk estimates and bound CVaR by the loss support.
+- Clean up the release checks, redundant test audits, examples, and package introduction.
+
 ## 0.75.0 (2026-12-09)
 
 - `interop/transpile.py`, `ir/`: Fix custom 1Q basis lowering (`{u, cx}`, `{u3, cx}`, `{rx, rz}`) so non-basis gates do not pass through unlowered. Add memoized $O(V+E)$ DAG traversal in `ir/_structure.py`, control-depth guards in `ir/_control.py`, wire-arity checks in `PackedPaulis.apply`, lazy `LayerSpec` imports in `ir/templates.py`, and recursion/bit-width/multi-control bounds across `dynamic_lowering.py`, `universal_ir.py`, `qasm31.py`, and `qml/architecture.py`.

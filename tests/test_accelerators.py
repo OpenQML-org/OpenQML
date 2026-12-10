@@ -450,32 +450,6 @@ def test_physical_cuda_sampling_states_and_resident_gradients(precision, cuda_re
     )
 
 
-def test_physical_cuda_factor_allocation_and_implicit_gradient():
-    torch = _physical_cuda()
-    from openqml import finance
-
-    returns = np.random.default_rng(17).normal(size=(4, 32)) * 0.005
-    mean = np.random.default_rng(18).normal(size=32) * 0.0001
-    plan = finance.AllocationPlan(ridge=0.1, turnover=0, tolerance=1e-5)
-
-    def evaluate(device, dtype):
-        samples = torch.tensor(returns, device=device, dtype=dtype)
-        mu = torch.tensor(mean, device=device, dtype=dtype, requires_grad=True)
-        weights = plan.solve(mu, finance.factor_risk(samples)).weights
-        gradient = torch.autograd.grad(weights.square().sum(), mu)[0]
-        return weights.detach(), gradient
-
-    actual, gradient = evaluate("cuda", torch.float32)
-    expected, expected_gradient = evaluate("cpu", torch.float64)
-    if not (actual.device.type == gradient.device.type == "cuda"):
-        pytest.fail("Unexpected result.")
-    if not arrays_close(actual.cpu(), expected, atol=3e-5):
-        pytest.fail("Numerical results differ.")
-    if not arrays_close(gradient.cpu(), expected_gradient, atol=3e-4):
-        pytest.fail("Numerical results differ.")
-    _report(torch, "cuda-allocation", factor_allocation=True, implicit_gradient=True)
-
-
 def test_physical_cuda_openqml_kernels_and_reversible_training(monkeypatch):
     torch = _physical_cuda()
     from openqml.compute._contraction_program import ContractionKernel

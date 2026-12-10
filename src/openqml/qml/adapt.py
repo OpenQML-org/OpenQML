@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Sequence
 
 import numpy as np
 
@@ -26,7 +26,6 @@ def _pauli_to_matrix(label: str) -> np.ndarray:
     return out
 
 
-
 def _pauli_masks(label: str) -> tuple[int, int, int]:
     n = len(label)
     x_mask = z_mask = y_cnt = 0
@@ -41,11 +40,12 @@ def _pauli_masks(label: str) -> tuple[int, int, int]:
     return x_mask, z_mask, y_cnt & 3
 
 
-def _apply_pool_exp(op: "PoolOperator", angle: float, state: np.ndarray) -> np.ndarray:
+def _apply_pool_exp(op: PoolOperator, angle: float, state: np.ndarray) -> np.ndarray:
     """Apply exp(-i * angle * op) matrix-free via C99 apply_pauli_rotation when available."""
     if op.pauli_string is not None:
         try:
             from ..sim import _cpu_kernels
+
             fn = getattr(_cpu_kernels, "apply_pauli_rotation", None)
         except Exception:
             fn = None
@@ -114,7 +114,9 @@ class AdaptQNNConfig:
         if not np.isfinite(self.grad_tol) or self.grad_tol < 0.0:
             raise ValidationError(f"grad_tol must be finite and >= 0; got {self.grad_tol!r}.")
         if not np.isfinite(self.grad_norm_tol) or self.grad_norm_tol < 0.0:
-            raise ValidationError(f"grad_norm_tol must be finite and >= 0; got {self.grad_norm_tol!r}.")
+            raise ValidationError(
+                f"grad_norm_tol must be finite and >= 0; got {self.grad_norm_tol!r}."
+            )
         if not np.isfinite(self.reopt_lr) or self.reopt_lr <= 0.0:
             raise ValidationError(f"reopt_lr must be finite and > 0; got {self.reopt_lr!r}.")
         if not np.isfinite(self.qng_damping) or self.qng_damping <= 0.0:
@@ -130,7 +132,9 @@ class OperatorPool:
         for op in operators:
             mat = np.asarray(op.matrix, dtype=np.complex128)
             if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] < 1:
-                raise ValidationError(f"PoolOperator {op.name!r} matrix must be non-empty square 2D; got {mat.shape}.")
+                raise ValidationError(
+                    f"PoolOperator {op.name!r} matrix must be non-empty square 2D; got {mat.shape}."
+                )
             if not np.all(np.isfinite(mat)):
                 raise ValidationError(f"PoolOperator {op.name!r} matrix contains NaN or Inf.")
             if expected_dim is None:
@@ -145,14 +149,16 @@ class OperatorPool:
                 continue
             cleaned.append(PoolOperator(op.name, h / norm, op.weight, op.pauli_string))
         if not cleaned:
-            raise ValidationError("OperatorPool must contain at least one non-zero Hermitian operator.")
+            raise ValidationError(
+                "OperatorPool must contain at least one non-zero Hermitian operator."
+            )
         self.operators = tuple(cleaned)
 
     def __len__(self) -> int:
         return len(self.operators)
 
     @classmethod
-    def pauli_local(cls, n_qubits: int, *, max_weight: int = 2) -> "OperatorPool":
+    def pauli_local(cls, n_qubits: int, *, max_weight: int = 2) -> OperatorPool:
         """Build 1- and 2-local Pauli operator pool (excluding identity)."""
         if n_qubits < 1 or max_weight < 1:
             raise ValidationError("n_qubits and max_weight must be >= 1.")
@@ -173,7 +179,9 @@ class OperatorPool:
                             chars[i] = a1
                             chars[j] = a2
                             lbl = "".join(chars)
-                            ops.append(PoolOperator(lbl, _pauli_to_matrix(lbl), 2, PauliString(lbl)))
+                            ops.append(
+                                PoolOperator(lbl, _pauli_to_matrix(lbl), 2, PauliString(lbl))
+                            )
         return cls(ops)
 
 
@@ -222,7 +230,7 @@ class AdaptQNNBuilder:
                 )
             if not np.all(np.isfinite(thetas)):
                 raise ValidationError("params contains NaN or Inf.")
-        for op, th in zip(self._ansatz, thetas):
+        for op, th in zip(self._ansatz, thetas, strict=False):
             psi = _apply_pool_exp(op, float(th), psi)
         return psi
 
@@ -238,7 +246,9 @@ class AdaptQNNBuilder:
         h_mat = np.asarray(h_eff, dtype=np.complex128)
         dim = psi_v.shape[0]
         if h_mat.shape != (dim, dim) or not np.all(np.isfinite(h_mat)):
-            raise ValidationError(f"h_eff must be a finite ({dim}, {dim}) matrix; got {h_mat.shape}.")
+            raise ValidationError(
+                f"h_eff must be a finite ({dim}, {dim}) matrix; got {h_mat.shape}."
+            )
         psi = psi_v
         chi = h_mat @ psi
         grads = np.empty(len(self.pool), dtype=np.float64)
@@ -247,6 +257,7 @@ class AdaptQNNBuilder:
         if all(op.pauli_string is not None for op in self.pool.operators):
             try:
                 from ..sim import _cpu_kernels
+
                 c_comm = getattr(_cpu_kernels, "pauli_commutator_gradient_batch", None)
             except Exception:
                 c_comm = None
@@ -300,7 +311,7 @@ class AdaptQNNBuilder:
         for _ in range(self.config.reopt_steps):
             # Forward cache states after each gate
             states = [np.asarray(psi_0, dtype=np.complex128)]
-            for op, th in zip(self._ansatz, thetas):
+            for op, th in zip(self._ansatz, thetas, strict=False):
                 states.append(_apply_pool_exp(op, float(th), states[-1]))
             loss_val, h_eff = loss_and_h_eff_fn(states[-1])
             if not np.isfinite(loss_val) or not np.all(np.isfinite(h_eff)):
@@ -330,6 +341,7 @@ class AdaptQNNBuilder:
                     dpsi[k] = v
                 try:
                     from ..sim import _cpu_kernels
+
                     fs_fn = getattr(_cpu_kernels, "fubini_study_gram", None)
                 except ImportError:
                     fs_fn = None
@@ -363,10 +375,18 @@ class AdaptQNNBuilder:
         for step in range(self.config.max_depth):
             psi = self.statevector(psi_0)
             loss_before, h_eff = loss_and_h_eff_fn(psi)
-            excl = (self._ansatz[-1].name,) if (self.config.forbid_consecutive_repeat and self._ansatz) else ()
+            excl = (
+                (self._ansatz[-1].name,)
+                if (self.config.forbid_consecutive_repeat and self._ansatz)
+                else ()
+            )
             chosen, grads = self.screen_pool(psi, h_eff, exclude_names=excl)
             elig_grads = np.array(
-                [g for op, g in zip(self.pool.operators, grads) if op.name not in excl],
+                [
+                    g
+                    for op, g in zip(self.pool.operators, grads, strict=False)
+                    if op.name not in excl
+                ],
                 dtype=np.float64,
             )
             if elig_grads.size == 0:
@@ -385,7 +405,9 @@ class AdaptQNNBuilder:
             dla_dim = self._last_dla_dim
             dla_delta = 0
             trainability = 1.0
-            if self.config.track_dla_telemetry and all(op.pauli_string is not None for op in self._ansatz):
+            if self.config.track_dla_telemetry and all(
+                op.pauli_string is not None for op in self._ansatz
+            ):
                 try:
                     rep = compute_dla(
                         [op.pauli_string for op in self._ansatz if op.pauli_string is not None],
@@ -414,7 +436,6 @@ class AdaptQNNBuilder:
             )
         return history
 
-
     def export_circuit(
         self,
         *,
@@ -435,10 +456,12 @@ class AdaptQNNBuilder:
             n_q = int(round(np.log2(dim)))
             return Circuit(n_q)
         if any(op.pauli_string is None for op in self._ansatz):
-            raise ValidationError("export_circuit requires all grown operators to carry a PauliString.")
+            raise ValidationError(
+                "export_circuit requires all grown operators to carry a PauliString."
+            )
         n_q = len(self._ansatz[0].pauli_string.paulis)
         circ = Circuit(n_q)
-        for idx, (op, th) in enumerate(zip(self._ansatz, self._params)):
+        for idx, (op, th) in enumerate(zip(self._ansatz, self._params, strict=False)):
             paulis = op.pauli_string.paulis
             active = [q for q, ch in enumerate(paulis) if ch != "I"]
             if not active:
@@ -450,12 +473,16 @@ class AdaptQNNBuilder:
                 elif paulis[q] == "Y":
                     circ = circ.sdg(q).h(q)
             # CNOT ladder
-            for a, b in zip(active[:-1], active[1:]):
+            for a, b in zip(active[:-1], active[1:], strict=False):
                 circ = circ.cx(a, b)
-            angle = float(2.0 * th) if bind_parameters else (2.0 * Parameter(f"{parameter_prefix}_{idx}"))
+            angle = (
+                float(2.0 * th)
+                if bind_parameters
+                else (2.0 * Parameter(f"{parameter_prefix}_{idx}"))
+            )
             circ = circ.rz(angle, active[-1])
             # Uncompute CNOT ladder
-            for a, b in reversed(list(zip(active[:-1], active[1:]))):
+            for a, b in reversed(list(zip(active[:-1], active[1:], strict=False))):
                 circ = circ.cx(a, b)
             # Uncompute basis rotation
             for q in active:

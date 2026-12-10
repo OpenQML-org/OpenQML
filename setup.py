@@ -17,7 +17,9 @@ def _env_disabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
 
-def _probe_compile_and_link(compiler, code: str, compile_args: list[str], link_args: list[str]) -> bool:
+def _probe_compile_and_link(
+    compiler, code: str, compile_args: list[str], link_args: list[str]
+) -> bool:
     """Return True if a minimal C snippet compiles and links with the given flags."""
     if compiler is None or not callable(getattr(compiler, "compile", None)):
         return False
@@ -169,10 +171,9 @@ class _OptionalBuildExt(build_ext):
             raise
 
 
-build_native = (
-    sys.implementation.name == "cpython"
-    and os.environ.get("OPENQML_PURE_PYTHON", "").strip().lower() not in {"1", "true", "yes"}
-)
+build_native = sys.implementation.name == "cpython" and os.environ.get(
+    "OPENQML_PURE_PYTHON", ""
+).strip().lower() not in {"1", "true", "yes"}
 stable_abi = sys.version_info >= (3, 11) and not sysconfig.get_config_var("Py_GIL_DISABLED")
 extensions = (
     [

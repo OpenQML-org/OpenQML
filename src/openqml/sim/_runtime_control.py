@@ -229,7 +229,9 @@ def run_control(
             weights = (
                 np.asarray(abs(state) ** 2, dtype=np.float64)
                 if pure
-                else np.maximum(0.0, np.asarray(state.reshape(size, size).diagonal().real, dtype=np.float64))
+                else np.maximum(
+                    0.0, np.asarray(state.reshape(size, size).diagonal().real, dtype=np.float64)
+                )
             )
             w_total = float(weights.sum())
             if not math.isfinite(w_total) or w_total <= 0.0:

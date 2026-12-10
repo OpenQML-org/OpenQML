@@ -1,9 +1,12 @@
-"""Warm-Start CVaR-QAOA and Recursive QAOA (RQAOA) for cardinality-constrained portfolio optimization."""
+"""Warm-Start CVaR-QAOA and Recursive QAOA (RQAOA) for cardinality-constrained portfolio
+optimization.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -83,7 +86,8 @@ class CardinalityPortfolioResult:
         return (
             f"CardinalityPortfolioResult(selected_assets={self.selected_assets}, "
             f"expected_return={self.expected_return:.6f}, volatility={self.volatility:.6f}, "
-            f"sharpe={self.sharpe:.3f}, cvar_95={self.cvar_95:.6f}, effective_n={self.effective_n:.2f})"
+            f"sharpe={self.sharpe:.3f}, cvar_95={self.cvar_95:.6f}, "
+            f"effective_n={self.effective_n:.2f})"
         )
 
 
@@ -126,17 +130,25 @@ def warm_start_relaxation(
     projected gradient on the capped simplex and computes regularized warm-start
     angles theta_i = 2 * arcsin(sqrt(clip(c_i*, eps, 1 - eps))).
     """
-    if isinstance(eps, (bool, np.bool_)) or not isinstance(eps, (int, float, np.integer, np.floating)):
+    if isinstance(eps, (bool, np.bool_)) or not isinstance(
+        eps, (int, float, np.integer, np.floating)
+    ):
         raise ValidationError("eps must be a finite real number in (0, 0.5).")
     if not np.isfinite(float(eps)) or not (0.0 < float(eps) < 0.5):
         raise ValidationError("eps must lie strictly in (0, 0.5).")
-    if isinstance(max_iter, (bool, np.bool_)) or not isinstance(max_iter, (int, np.integer)) or int(max_iter) < 1:
+    if (
+        isinstance(max_iter, (bool, np.bool_))
+        or not isinstance(max_iter, (int, np.integer))
+        or int(max_iter) < 1
+    ):
         raise ValidationError("max_iter must be an integer >= 1.")
     M = np.asarray(problem.matrix, dtype=np.float64)
     b = np.asarray(problem.linear, dtype=np.float64).reshape(-1)
     n = b.shape[0]
     if n < 1 or M.ndim != 2 or M.shape != (n, n):
-        raise ValidationError("problem.matrix must be non-empty square (N, N) matching problem.linear.")
+        raise ValidationError(
+            "problem.matrix must be non-empty square (N, N) matching problem.linear."
+        )
     if not np.all(np.isfinite(M)) or not np.all(np.isfinite(b)) or not np.isfinite(problem.offset):
         raise ValidationError("problem matrix, linear, and offset must be finite.")
     if not (0 <= problem.cardinality <= n):
@@ -197,7 +209,9 @@ def warm_start_relaxation(
 def _qubo_to_ising(
     Q: np.ndarray, b: np.ndarray, offset: float = 0.0
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Convert min x^T Q x + b^T x + offset (x in {0,1}^N) to Ising sum h_i Z_i + sum_{i<j} J_ij Z_i Z_j + C."""
+    """Convert min x^T Q x + b^T x + offset (x in {0,1}^N) to Ising sum h_i Z_i + sum_{i<j} J_ij
+    Z_i Z_j + C.
+    """
     Q = 0.5 * (Q + Q.T)
     # x_i = (1 - Z_i) / 2
     # Diagonal terms Q_ii x_i^2 = Q_ii x_i
@@ -225,9 +239,18 @@ class WarmStartCVaRQAOAPlan:
         penalty_weight: float | None = None,
         eps: float = 0.1,
     ) -> None:
-        if isinstance(depth, (bool, np.bool_)) or not isinstance(depth, (int, np.integer)) or int(depth) < 1:
+        if (
+            isinstance(depth, (bool, np.bool_))
+            or not isinstance(depth, (int, np.integer))
+            or int(depth) < 1
+        ):
             raise ValidationError("depth must be an integer >= 1.")
-        if isinstance(cvar_alpha, (bool, np.bool_)) or not isinstance(cvar_alpha, (int, float, np.integer, np.floating)) or not np.isfinite(float(cvar_alpha)) or not (0.0 < float(cvar_alpha) <= 1.0):
+        if (
+            isinstance(cvar_alpha, (bool, np.bool_))
+            or not isinstance(cvar_alpha, (int, float, np.integer, np.floating))
+            or not np.isfinite(float(cvar_alpha))
+            or not (0.0 < float(cvar_alpha) <= 1.0)
+        ):
             raise ValidationError("cvar_alpha must lie in (0, 1].")
         if mixer not in {"warm_start", "xy"}:
             raise ValidationError("mixer must be 'warm_start' or 'xy'.")
@@ -270,10 +293,15 @@ class WarmStartCVaRQAOAPlan:
         self._num_qubits = n
         # Precompute exact objective values for all 2^n bitstrings (small-medium N <= 16)
         if n > 16:
-            raise ValidationError("Statevector WS-CVaR-QAOA supports up to 16 assets; use RecursiveQAOAPlan for larger N.")
+            raise ValidationError(
+                "Statevector WS-CVaR-QAOA supports up to 16 assets; use "
+                "RecursiveQAOAPlan for larger N."
+            )
         states = ((np.arange(1 << n)[:, None] >> np.arange(n - 1, -1, -1)) & 1).astype(np.float64)
         self._bitstrings = states
-        self._raw_energies = np.einsum("si,ij,sj->s", states, Q, states) + states @ b + problem.offset
+        self._raw_energies = (
+            np.einsum("si,ij,sj->s", states, Q, states) + states @ b + problem.offset
+        )
         self._feasible_mask = np.isclose(np.sum(states, axis=1), float(k))
 
     def build_circuit(self, gammas: Sequence[float], betas: Sequence[float]) -> Circuit:
@@ -286,12 +314,13 @@ class WarmStartCVaRQAOAPlan:
             for q in range(n):
                 c = c.ry(float(self.warm_start.angles_ry[q]), q)
         else:
-            # Initialize computational basis state with top-K relaxed weights (exact Hamming weight K)
+            # Initialize computational basis state with top-K relaxed weights (exact Hamming weight
+            # K)
             top_k = np.argsort(-self.warm_start.relaxed_weights)[: self.problem.cardinality]
             for q in top_k:
                 c = c.x(int(q))
 
-        for gamma, beta in zip(gammas, betas):
+        for gamma, beta in zip(gammas, betas, strict=False):
             g = float(gamma)
             b = float(beta)
             # Cost unitary exp(-i gamma H_C)
@@ -315,19 +344,24 @@ class WarmStartCVaRQAOAPlan:
                         c = c.rxx(b, q, nxt).ryy(b, q, nxt)
         return c
 
-    def cvar_energy(self, gammas: Sequence[float], betas: Sequence[float]) -> tuple[float, np.ndarray]:
+    def cvar_energy(
+        self, gammas: Sequence[float], betas: Sequence[float]
+    ) -> tuple[float, np.ndarray]:
         """Evaluate exact statevector CVaR_alpha tail energy over feasible bitstrings."""
         c = self.build_circuit(gammas, betas)
         sv = np.asarray(statevector(c), dtype=np.complex128)
         probs = np.abs(sv) ** 2
-        # Penalize infeasible bitstrings strictly above all feasible energies so CVaR focuses on valid K-subsets
+        # Penalize infeasible bitstrings strictly above all feasible energies so CVaR focuses on
+        # valid K-subsets
         if np.any(~self._feasible_mask):
             feas_max = float(np.max(self._raw_energies[self._feasible_mask]))
             infeas_min = float(np.min(self._raw_energies[~self._feasible_mask]))
             penalty = max(0.0, feas_max - infeas_min) + float(np.ptp(self._raw_energies)) + 10.0
         else:
             penalty = 0.0
-        eff_energies = np.where(self._feasible_mask, self._raw_energies, self._raw_energies + penalty)
+        eff_energies = np.where(
+            self._feasible_mask, self._raw_energies, self._raw_energies + penalty
+        )
         order = np.argsort(eff_energies)
         cum = 0.0
         weighted = 0.0
@@ -344,12 +378,16 @@ class WarmStartCVaRQAOAPlan:
 
     def solve(self, *, max_evals: int = 40) -> WSCAOQAResult:
         """Optimize (gammas, betas) from Trotterized adiabatic ramp via coordinate/Powell search."""
-        if isinstance(max_evals, (bool, np.bool_)) or not isinstance(max_evals, (int, np.integer)) or int(max_evals) < 1:
+        if (
+            isinstance(max_evals, (bool, np.bool_))
+            or not isinstance(max_evals, (int, np.integer))
+            or int(max_evals) < 1
+        ):
             raise ValidationError("max_evals must be an integer >= 1.")
         p = self.depth
         dt = 0.6
-        gammas = np.array([((l + 0.5) / p) * dt for l in range(p)], dtype=np.float64)
-        betas = np.array([(1.0 - (l + 0.5) / p) * dt for l in range(p)], dtype=np.float64)
+        gammas = np.array([((layer + 0.5) / p) * dt for layer in range(p)], dtype=np.float64)
+        betas = np.array([(1.0 - (layer + 0.5) / p) * dt for layer in range(p)], dtype=np.float64)
         best_val, best_probs = self.cvar_energy(gammas, betas)
 
         # Deterministic Nelder-Mead / coordinate pattern search (zero external optimizer dependency)
@@ -407,11 +445,24 @@ class RecursiveQAOAPlan:
         depth: int = 1,
         cvar_alpha: float = 0.2,
     ) -> None:
-        if isinstance(cutoff_size, (bool, np.bool_)) or not isinstance(cutoff_size, (int, np.integer)) or int(cutoff_size) < 2:
+        if (
+            isinstance(cutoff_size, (bool, np.bool_))
+            or not isinstance(cutoff_size, (int, np.integer))
+            or int(cutoff_size) < 2
+        ):
             raise ValidationError("cutoff_size must be an integer >= 2.")
-        if isinstance(depth, (bool, np.bool_)) or not isinstance(depth, (int, np.integer)) or int(depth) < 1:
+        if (
+            isinstance(depth, (bool, np.bool_))
+            or not isinstance(depth, (int, np.integer))
+            or int(depth) < 1
+        ):
             raise ValidationError("depth must be an integer >= 1.")
-        if isinstance(cvar_alpha, (bool, np.bool_)) or not isinstance(cvar_alpha, (int, float, np.integer, np.floating)) or not np.isfinite(float(cvar_alpha)) or not (0.0 < float(cvar_alpha) <= 1.0):
+        if (
+            isinstance(cvar_alpha, (bool, np.bool_))
+            or not isinstance(cvar_alpha, (int, float, np.integer, np.floating))
+            or not np.isfinite(float(cvar_alpha))
+            or not (0.0 < float(cvar_alpha) <= 1.0)
+        ):
             raise ValidationError("cvar_alpha must lie in (0, 1].")
         self.problem = problem
         self.cutoff_size = int(cutoff_size)
@@ -424,8 +475,14 @@ class RecursiveQAOAPlan:
         n = b.shape[0]
         k_target = int(self.problem.cardinality)
         if n < 1 or Q.ndim != 2 or Q.shape != (n, n):
-            raise ValidationError("problem.matrix must be non-empty square (N, N) matching problem.linear.")
-        if not np.all(np.isfinite(Q)) or not np.all(np.isfinite(b)) or not np.isfinite(self.problem.offset):
+            raise ValidationError(
+                "problem.matrix must be non-empty square (N, N) matching problem.linear."
+            )
+        if (
+            not np.all(np.isfinite(Q))
+            or not np.all(np.isfinite(b))
+            or not np.isfinite(self.problem.offset)
+        ):
             raise ValidationError("problem matrix, linear, and offset must be finite.")
         if not (0 <= k_target <= n):
             raise ValidationError("problem.cardinality must lie in [0, N].")
@@ -466,12 +523,13 @@ class RecursiveQAOAPlan:
                     c = c.rx(2.0 * beta, q)
                 sv = np.asarray(statevector(c), dtype=np.complex128)
                 probs = np.abs(sv) ** 2
-                bits = ((np.arange(1 << m)[:, None] >> np.arange(m - 1, -1, -1)) & 1)
+                bits = (np.arange(1 << m)[:, None] >> np.arange(m - 1, -1, -1)) & 1
                 spins = 1.0 - 2.0 * bits  # +1 for |0>, -1 for |1>
                 corr = (spins.T * probs) @ spins
             else:
                 # Analytic first-order QAOA correlation: -sin(2 beta) * sin(2 gamma J_ij)
                 corr = -np.sin(0.7) * np.sin(0.9 * J_norm)
+
             def _card_feasible(weights_list: list[int], offset_val: int) -> bool:
                 shift = sum(abs(w) for w in weights_list) + abs(offset_val) + abs(k_target) + 1
                 reachable = 1 << (offset_val + shift)
@@ -596,11 +654,20 @@ def optimize_cardinality_portfolio(
         raise ValidationError("min_weight and max_weight must be real numbers, not booleans.")
     min_w = float(min_weight)
     max_w = float(max_weight)
-    if not (math.isfinite(min_w) and math.isfinite(max_w)) or min_w < 0.0 or max_w > 1.0 or min_w > max_w:
+    if (
+        not (math.isfinite(min_w) and math.isfinite(max_w))
+        or min_w < 0.0
+        or max_w > 1.0
+        or min_w > max_w
+    ):
         raise ValidationError("Require 0.0 <= min_weight <= max_weight <= 1.0.")
 
     if seed is not None:
-        if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
+        if (
+            isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer))
+            or int(seed) < 0
+        ):
             raise ValidationError("seed must be None or a non-negative integer.")
 
     n_sources = sum(x is not None for x in (returns, cov, prices))
@@ -679,16 +746,16 @@ def optimize_cardinality_portfolio(
     if cardinality is None:
         k = n
     else:
-        if isinstance(cardinality, (bool, np.bool_)) or not isinstance(cardinality, (int, np.integer)):
+        if isinstance(cardinality, (bool, np.bool_)) or not isinstance(
+            cardinality, (int, np.integer)
+        ):
             raise ValidationError("cardinality must be None or a positive integer.")
         k = int(cardinality)
         if k < 1 or k > n:
             raise ValidationError(f"cardinality must be between 1 and {n}; got {k}.")
 
     if k * min_w > 1.0 + 1e-12 or k * max_w < 1.0 - 1e-12:
-        raise ValidationError(
-            f"Infeasible weight bounds [{min_w}, {max_w}] for cardinality={k}."
-        )
+        raise ValidationError(f"Infeasible weight bounds [{min_w}, {max_w}] for cardinality={k}.")
 
     if k == n:
         support = np.arange(n, dtype=np.int64)

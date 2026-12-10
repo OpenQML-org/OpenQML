@@ -24,8 +24,9 @@ encoding layers and parallel encoding qubits. This module provides:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -157,7 +158,7 @@ def quantum_fourier_spectrum(
     coefficients = raw_fft[order].astype(np.complex128)
     amplitudes = np.abs(coefficients)
 
-    power = amplitudes ** 2
+    power = amplitudes**2
     parseval_energy = float(np.sum(power))
     if parseval_energy > 1e-30:
         probs = power / parseval_energy
@@ -173,7 +174,9 @@ def quantum_fourier_spectrum(
     nonneg_freqs = frequencies[nonneg_mask]
     nonneg_amps = amplitudes[nonneg_mask]
     dom_order = np.argsort(-nonneg_amps)
-    dominant = tuple(int(nonneg_freqs[i]) for i in dom_order[: min(5, len(dom_order))] if nonneg_amps[i] > 1e-10)
+    dominant = tuple(
+        int(nonneg_freqs[i]) for i in dom_order[: min(5, len(dom_order))] if nonneg_amps[i] > 1e-10
+    )
 
     # Independent off-grid reconstruction check
     max_rec_err = 0.0
@@ -323,13 +326,15 @@ def _create_torch_data_reuploading_layer():
                     raw_init = gaussian_small_angle_init(circuit, seed=seed)
                 else:
                     raise ValidationError("init_strategy must be 'gaussian' or 'identity_block'.")
-                name_to_val = dict(zip(circuit.parameters, raw_init))
+                name_to_val = dict(zip(circuit.parameters, raw_init, strict=False))
                 init_vec = []
                 for wn in weight_names:
                     init_vec.append(float(name_to_val.get(wn, 0.0)))
                 for _fn in freq_names:
                     init_vec.append(1.0)
-                w_tensor = torch.tensor(init_vec, dtype=self.quantum.weights.dtype, device=self.quantum.weights.device)
+                w_tensor = torch.tensor(
+                    init_vec, dtype=self.quantum.weights.dtype, device=self.quantum.weights.device
+                )
                 self.quantum.weights.copy_(w_tensor)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -350,8 +355,12 @@ def _create_torch_data_reuploading_layer():
                 raise ValidationError(f"observable_index must be in [0, {len(self.observables)}).")
             weights_np = self.quantum.weights.detach().float().cpu().numpy().reshape(-1)
             all_trainable = self.weight_params + self.frequency_params
-            bindings = {name: float(val) for name, val in zip(all_trainable, weights_np)}
-            base_x = [0.0] * self.input_dim if fixed_inputs is None else [float(v) for v in fixed_inputs]
+            bindings = {
+                name: float(val) for name, val in zip(all_trainable, weights_np, strict=False)
+            }
+            base_x = (
+                [0.0] * self.input_dim if fixed_inputs is None else [float(v) for v in fixed_inputs]
+            )
             if len(base_x) != self.input_dim:
                 raise ValidationError(f"fixed_inputs must have length {self.input_dim}.")
             for i, name in enumerate(self.input_params):
@@ -391,8 +400,6 @@ def DataReuploadingLayer(
         init_strategy=init_strategy,
         seed=seed,
     )
-
-
 
 
 def jax_reuploading_layer(
@@ -445,7 +452,7 @@ def jax_reuploading_layer(
         raw_init = gaussian_small_angle_init(circuit, seed=seed)
     else:
         raise ValidationError("init_strategy must be 'gaussian' or 'identity_block'.")
-    name_to_val = dict(zip(circuit.parameters, raw_init))
+    name_to_val = dict(zip(circuit.parameters, raw_init, strict=False))
     init_vec = [float(name_to_val.get(wn, 0.0)) for wn in weight_names] + [1.0] * len(freq_names)
     init_weights = jnp.asarray(init_vec, dtype=jnp.float32)
 

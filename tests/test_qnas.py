@@ -123,25 +123,19 @@ def test_qnas_supervised_convergence() -> None:
 
 def test_pruner_preserves_fidelity_and_compresses() -> None:
     t0, t1, t2, t3 = Parameter("t0"), Parameter("t1"), Parameter("t2"), Parameter("t3")
-    circ = (
-        Circuit(2)
-        .ry(t0, 0)
-        .rx(t1, 1)
-        .cx(0, 1)
-        .rz(t2, 0)
-        .id(1)
-        .ry(t3, 1)
-    )
+    circ = Circuit(2).ry(t0, 0).rx(t1, 1).cx(0, 1).rz(t2, 0).id(1).ry(t3, 1)
     params = {
-        "t0": 1.15,          # significant rotation -> keep
-        "t1": 0.002,         # tiny angle -> prune
+        "t0": 1.15,  # significant rotation -> keep
+        "t1": 0.002,  # tiny angle -> prune
         "t2": 2 * np.pi + 0.001,  # near 2*pi (identity) -> prune
-        "t3": 0.85,          # significant rotation -> keep
+        "t3": 0.85,  # significant rotation -> keep
     }
     obs = PauliString("ZZ")
 
     for strategy in ("hybrid", "magnitude", "gradient", "fisher"):
-        pruner = QuantumCircuitPruner(angle_threshold=1e-2, sensitivity_threshold=1e-2, strategy=strategy)
+        pruner = QuantumCircuitPruner(
+            angle_threshold=1e-2, sensitivity_threshold=1e-2, strategy=strategy
+        )
         report = pruner.prune(circ, params, obs)
         assert isinstance(report, PruningReport)
         assert report.pruned_indices == (1, 3, 4)
@@ -163,7 +157,9 @@ def test_qnas_to_pruner_pipeline() -> None:
     nas = DifferentiableQuantumNAS(cfg, observable=obs)
     qnas_report = nas.search()
 
-    pruner = QuantumCircuitPruner(angle_threshold=0.05, sensitivity_threshold=0.05, strategy="hybrid")
+    pruner = QuantumCircuitPruner(
+        angle_threshold=0.05, sensitivity_threshold=0.05, strategy="hybrid"
+    )
     theta_sub = {k: qnas_report.theta[k] for k in qnas_report.exported_circuit.parameters}
     prune_report = pruner.prune(qnas_report.exported_circuit, theta_sub, obs)
 

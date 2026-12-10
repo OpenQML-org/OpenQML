@@ -110,14 +110,6 @@ def test_cost_and_contrast_profiles_avoid_unproductive_deep_circuits():
         oq.AdaptiveAmplitudeEstimationPlan(visibility=0).run(_oracle(), backend="numpy")
 
 
-
-
-
-
-
-
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [

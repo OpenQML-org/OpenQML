@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import cmath
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Sequence
 
 import numpy as np
 
@@ -25,7 +25,9 @@ from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
 
-_CLIFFORD_FIXED = frozenset({"id", "i", "x", "y", "z", "h", "s", "sdg", "sx", "sxdg", "cx", "cy", "cz", "swap", "iswap"})
+_CLIFFORD_FIXED = frozenset(
+    {"id", "i", "x", "y", "z", "h", "s", "sdg", "sx", "sxdg", "cx", "cy", "cz", "swap", "iswap"}
+)
 _ROTATION_GATES = frozenset({"rx", "ry", "rz", "p", "u1", "rzz", "rxx", "ryy"})
 _NON_CLIFFORD_FIXED = frozenset({"t", "tdg"})
 
@@ -45,7 +47,9 @@ def _eval_op_angle(op: Operation) -> float:
     if not op.params:
         return 0.0
     if len(op.params) != 1:
-        raise ValidationError(f"ExtendedStabilizerPlan expects single-angle rotation, got {op.name!r}.")
+        raise ValidationError(
+            f"ExtendedStabilizerPlan expects single-angle rotation, got {op.name!r}."
+        )
     p = op.params[0]
     if getattr(p, "parameters", ()):
         raise ValidationError("ExtendedStabilizerPlan requires bound (numeric) circuit parameters.")
@@ -74,8 +78,12 @@ def _pauli_string_to_xz(paulis: str) -> tuple[int, int]:
     return x_mask, z_mask
 
 
-def _heisenberg_clifford_step(name: str, qubits: tuple[int, ...], x: int, z: int, sign: int) -> tuple[int, int, int]:
-    """Conjugate Pauli P -> U^dag P U for a Clifford gate U, returning (x', z', sign' in {+1, -1})."""
+def _heisenberg_clifford_step(
+    name: str, qubits: tuple[int, ...], x: int, z: int, sign: int
+) -> tuple[int, int, int]:
+    """Conjugate Pauli P -> U^dag P U for a Clifford gate U, returning (x', z', sign' in {+1,
+    -1}).
+    """
     if name in {"id", "i"}:
         return x, z, sign
     if name == "x":
@@ -263,7 +271,9 @@ class ExtendedStabilizerPlan:
     non_clifford_count: int
     max_non_clifford: int = 12
     max_memory_mb: float | None = None
-    _compiled_ops: tuple[tuple[str, tuple[int, ...], float | None], ...] = field(default=(), repr=False)
+    _compiled_ops: tuple[tuple[str, tuple[int, ...], float | None], ...] = field(
+        default=(), repr=False
+    )
 
     @classmethod
     def compile(
@@ -273,12 +283,16 @@ class ExtendedStabilizerPlan:
         *,
         max_non_clifford: int = 12,
         max_memory_mb: float | None = None,
-    ) -> "ExtendedStabilizerPlan":
+    ) -> ExtendedStabilizerPlan:
         circ = as_ir_circuit(circuit)
         if circ.has_runtime_control or circ.has_effects:
-            raise ValidationError("ExtendedStabilizerPlan supports unitary circuits without runtime control/effects.")
+            raise ValidationError(
+                "ExtendedStabilizerPlan supports unitary circuits without runtime control/effects."
+            )
         if circ.parameters:
-            raise ValidationError("ExtendedStabilizerPlan requires a bound circuit with no free parameters.")
+            raise ValidationError(
+                "ExtendedStabilizerPlan requires a bound circuit with no free parameters."
+            )
         if (
             isinstance(max_non_clifford, bool)
             or not isinstance(max_non_clifford, (int, np.integer))
@@ -330,7 +344,8 @@ class ExtendedStabilizerPlan:
 
         if t_count > max_non_clifford:
             raise ResourceError(
-                f"Circuit has {t_count} non-Clifford gates, exceeding max_non_clifford={max_non_clifford}."
+                f"Circuit has {t_count} non-Clifford gates, exceeding "
+                f"max_non_clifford={max_non_clifford}."
             )
         if max_memory_mb is not None:
             budget = get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes
@@ -351,10 +366,11 @@ class ExtendedStabilizerPlan:
         )
 
     def _expectation_pauli_string(self, paulis: str) -> tuple[float, int]:
-        """Exact Heisenberg propagation of a single Pauli string returning (value, peak_branches)."""
+        "Exact Heisenberg propagation of a single Pauli string returning (value, peak_branches)."
         if len(paulis) != self.circuit.num_qubits:
             raise ValidationError(
-                f"PauliString length {len(paulis)} does not match circuit qubits {self.circuit.num_qubits}."
+                f"PauliString length {len(paulis)} does not match circuit qubits "
+                f"{self.circuit.num_qubits}."
             )
         x0, z0 = _pauli_string_to_xz(paulis)
         if x0 == 0 and z0 == 0:
@@ -431,7 +447,10 @@ class ExtendedStabilizerPlan:
             else:
                 raise ValidationError(f"Unsupported observable type {type(obs).__name__}.")
 
-        return tuple(results), {"peak_branches": max_branches, "non_clifford_count": self.non_clifford_count}
+        return tuple(results), {
+            "peak_branches": max_branches,
+            "non_clifford_count": self.non_clifford_count,
+        }
 
     def expectations(
         self, observables: Sequence[PauliString | Hamiltonian] | None = None
@@ -526,9 +545,21 @@ class ExtendedStabilizerPlan:
         # Recall: _heisenberg_clifford_step computes U^\dag P U.
         # To compute U P U^\dag, apply inverse gate:
         inv_map = {
-            "id": "id", "i": "i", "x": "x", "y": "y", "z": "z", "h": "h",
-            "s": "sdg", "sdg": "s", "sx": "sxdg", "sxdg": "sx",
-            "cx": "cx", "cy": "cy", "cz": "cz", "swap": "swap", "iswap": "iswap_dg",
+            "id": "id",
+            "i": "i",
+            "x": "x",
+            "y": "y",
+            "z": "z",
+            "h": "h",
+            "s": "sdg",
+            "sdg": "s",
+            "sx": "sxdg",
+            "sxdg": "sx",
+            "cx": "cx",
+            "cy": "cy",
+            "cz": "cz",
+            "swap": "swap",
+            "iswap": "iswap_dg",
         }
         pauli_branches: list[tuple[complex, int, int]] = [(1.0 + 0.0j, 0, 0)]
         for pos, name, qubits, angle in nc_positions:
@@ -562,7 +593,8 @@ class ExtendedStabilizerPlan:
             pauli_branches = [(c, kx, kz) for (kx, kz), c in nxt.items() if abs(c) > 1e-15]
 
         # 2. Compute the stabilizer generators of |phi_0> = C_0 |0^n>
-        # Start with Z_0, ..., Z_{n-1} (stabilizers of |0^n>) and forward-conjugate through cliff_ops
+        # Start with Z_0, ..., Z_{n-1} (stabilizers of |0^n>) and forward-conjugate through
+        # cliff_ops
         stab_x = [0] * n
         stab_z = [1 << q for q in range(n)]
         stab_r = [0] * n  # 0 -> +1, 1 -> -1
@@ -587,7 +619,7 @@ class ExtendedStabilizerPlan:
             plus = (j_ox & i_y) | (j_y & i_oz) | (j_oz & i_ox)
             minus = (j_y & i_ox) | (j_oz & i_y) | (j_ox & i_oz)
             # Commuting stabilizers have even exponent (0 or 2 mod 4)
-            phase_flip = (((plus.bit_count() - minus.bit_count()) % 4) == 2)
+            phase_flip = ((plus.bit_count() - minus.bit_count()) % 4) == 2
             stab_x[i] = ix ^ jx
             stab_z[i] = iz ^ jz
             stab_r[i] ^= stab_r[j] ^ (1 if phase_flip else 0)
@@ -655,10 +687,12 @@ class ExtendedStabilizerPlan:
                 if _bit_parity(stab_z[r] & y_int) != stab_r[r]:
                     return 0.0j
             # Express y_int = x_anchor ^ xor_{j in S} stab_x[j] using pivot bits!
-            # Since stab_x[j] is reduced row-echelon on pivots[j], j is in S iff bit pivots[j] of (y ^ x_anchor) is 1!
+            # Since stab_x[j] is reduced row-echelon on pivots[j], j is in S iff bit pivots[j] of (y
+            # ^ x_anchor) is 1!
             diff = y_int ^ x_anchor
             # Apply generator product G_S = prod_{j in S} g_j to |x_anchor>:
-            # g_j |cur> = (-1)^{r_j} * i^{popcount(x_j & z_j)} * (-1)^{popcount(z_j & cur)} |cur ^ x_j>
+            # g_j |cur> = (-1)^{r_j} * i^{popcount(x_j & z_j)} * (-1)^{popcount(z_j & cur)} |cur ^
+            # x_j>
             cur_x = x_anchor
             phase = 1.0 + 0.0j
             for j in range(rank):
@@ -684,7 +718,8 @@ class ExtendedStabilizerPlan:
 
         # Sum over branches: <x| P_b |phi_0> = <x| P_b |y_b> * <y_b | phi_0>
         # Since P_b |y> = i^{popcount(bx & bz)} (-1)^{popcount(bz & y)} |y ^ bx>,
-        # we have y_b = x_target ^ bx, and <x| P_b |y_b> = i^{popcount(bx & bz)} (-1)^{popcount(bz & y_b)}
+        # we have y_b = x_target ^ bx, and <x| P_b |y_b> = i^{popcount(bx & bz)} (-1)^{popcount(bz &
+        # y_b)}
         re_terms: list[float] = []
         im_terms: list[float] = []
         for coeff, bx, bz in pauli_branches:

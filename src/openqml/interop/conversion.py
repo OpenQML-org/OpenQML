@@ -1083,8 +1083,14 @@ _INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
         arbitrary_classical_arithmetic="unsupported",
         is_lossless_universal_compiler=False,
         limitations=(
-            "Arbitrary host-language classical arithmetic, external function calls, and pulse-level timing are outside lossless IR scope.",
-            "Classical bit assignments are restricted to constant/boolean bit operations (0/1, ~, ^, &, |).",
+            (
+                "Arbitrary host-language classical arithmetic, external function calls, "
+                "and pulse-level timing are outside lossless IR scope."
+            ),
+            (
+                "Classical bit assignments are restricted to constant/boolean bit "
+                "operations (0/1, ~, ^, &, |)."
+            ),
         ),
     ),
     "openqasm2": InteropCapability(
@@ -1099,7 +1105,10 @@ _INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
         arbitrary_classical_arithmetic="unsupported",
         is_lossless_universal_compiler=False,
         limitations=(
-            "OpenQASM 2 requires bound numeric parameters and does not support else branches, while loops, break/continue, or classical bit assignment.",
+            (
+                "OpenQASM 2 requires bound numeric parameters and does not support else "
+                "branches, while loops, break/continue, or classical bit assignment."
+            ),
         ),
     ),
     "qiskit": InteropCapability(
@@ -1114,8 +1123,14 @@ _INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
         arbitrary_classical_arithmetic="unsupported",
         is_lossless_universal_compiler=False,
         limitations=(
-            "General Python host control flow and arbitrary classical register expressions cannot be round-tripped losslessly.",
-            "Static deferred-measurement lowering cannot preserve arbitrary classical bit mutations.",
+            (
+                "General Python host control flow and arbitrary classical register "
+                "expressions cannot be round-tripped losslessly."
+            ),
+            (
+                "Static deferred-measurement lowering cannot preserve arbitrary classical "
+                "bit mutations."
+            ),
         ),
     ),
     "cirq": InteropCapability(
@@ -1130,7 +1145,11 @@ _INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
         arbitrary_classical_arithmetic="unsupported",
         is_lossless_universal_compiler=False,
         limitations=(
-            "Cirq classical controls support single-key/condition gating but not native runtime while loops, break/continue, or arbitrary classical bit mutation.",
+            (
+                "Cirq classical controls support single-key/condition gating but not "
+                "native runtime while loops, break/continue, or arbitrary classical bit "
+                "mutation."
+            ),
         ),
     ),
     "pennylane": InteropCapability(
@@ -1145,8 +1164,14 @@ _INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
         arbitrary_classical_arithmetic="unsupported",
         is_lossless_universal_compiler=False,
         limitations=(
-            "PennyLane tapes do not natively support OpenQASM 3 runtime while loops with break/continue or in-place classical register mutation.",
-            "Unbounded dynamic programs raise ConversionError instead of being silently approximated.",
+            (
+                "PennyLane tapes do not natively support OpenQASM 3 runtime while loops "
+                "with break/continue or in-place classical register mutation."
+            ),
+            (
+                "Unbounded dynamic programs raise ConversionError instead of being "
+                "silently approximated."
+            ),
         ),
     ),
     "json": InteropCapability(
@@ -1161,13 +1186,18 @@ _INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
         arbitrary_classical_arithmetic="unsupported",
         is_lossless_universal_compiler=False,
         limitations=(
-            "JSON IR preserves OpenQML's structured IR v6 constructs losslessly, but is not a universal compiler for arbitrary host-language programs.",
+            (
+                "JSON IR preserves OpenQML's structured IR v6 constructs losslessly, but "
+                "is not a universal compiler for arbitrary host-language programs."
+            ),
         ),
     ),
 }
 
 
-def interop_capabilities(target: str | None = None) -> InteropCapability | dict[str, InteropCapability]:
+def interop_capabilities(
+    target: str | None = None,
+) -> InteropCapability | dict[str, InteropCapability]:
     """Return explicit per-framework interoperability capabilities and expressiveness limits.
 
     OpenQML's cross-framework interop is a verified circuit and structured-control

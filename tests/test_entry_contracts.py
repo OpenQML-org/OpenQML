@@ -295,9 +295,3 @@ def test_optional_import_errors_identify_a_missing_transitive_dependency(monkeyp
         pytest.fail("Unexpected result.")
     with pytest.raises(oq.MissingDependencyError, match=r"openqml\[torch\]"):
         oq.compile_circuit(oq.Circuit(1), backend="torch", transform=lambda fn: fn)
-
-
-
-
-
-

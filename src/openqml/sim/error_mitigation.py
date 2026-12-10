@@ -1,14 +1,18 @@
-"""Unified cross-framework error mitigation pipeline: Adaptive ZNE, Sparse Pauli-Lindblad PEC, and Ridge CDR."""
+"""Unified cross-framework error mitigation pipeline: Adaptive ZNE, Sparse Pauli-Lindblad PEC, and
+Ridge CDR.
+"""
 
 from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, Sequence
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
+from .._math import as_ir_circuit as _to_ir
 from ..errors import ResourceError, ValidationError
 from ..ir.core import CHANNEL_GATES, Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
@@ -40,7 +44,10 @@ class NoisyDensityExecutor:
         two_qubit_error: float = 0.01,
         seed: int | None = None,
     ) -> None:
-        for label, val in (("single_qubit_error", single_qubit_error), ("two_qubit_error", two_qubit_error)):
+        for label, val in (
+            ("single_qubit_error", single_qubit_error),
+            ("two_qubit_error", two_qubit_error),
+        ):
             if (
                 isinstance(val, bool)
                 or not isinstance(val, (int, float, np.number))
@@ -54,7 +61,9 @@ class NoisyDensityExecutor:
         self._rng_lock = threading.Lock()
 
     def _inject_noise(self, circuit: Circuit) -> Circuit:
-        noisy = Circuit(circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase)
+        noisy = Circuit(
+            circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
+        )
         for op in circuit.operations:
             noisy = noisy.append(op)
             if op.name in {"barrier", "measure", "reset", "id"} or op.name in CHANNEL_GATES:
@@ -92,7 +101,11 @@ class NoisyDensityExecutor:
         shots: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         if shots is not None:
-            if isinstance(shots, bool) or not isinstance(shots, (int, np.integer)) or int(shots) < 1:
+            if (
+                isinstance(shots, bool)
+                or not isinstance(shots, (int, np.integer))
+                or int(shots) < 1
+            ):
                 raise ValidationError("shots must be a positive integer or None.")
             shots = int(shots)
         means = np.empty(len(circuits), dtype=np.float64)
@@ -129,9 +142,6 @@ class MitigationResult:
     diagnostics: dict[str, Any]
 
 
-from .._math import as_ir_circuit as _to_ir
-
-
 def _validate_mitigation_inputs(
     circuit: Circuit,
     observable: PauliString | Hamiltonian,
@@ -147,13 +157,15 @@ def _validate_mitigation_inputs(
     if isinstance(observable, PauliString):
         if len(observable.paulis) != circuit.num_qubits:
             raise ValidationError(
-                f"Observable length {len(observable.paulis)} != circuit num_qubits={circuit.num_qubits}."
+                f"Observable length {len(observable.paulis)} != circuit num_qubits="
+                f"{circuit.num_qubits}."
             )
     elif isinstance(observable, Hamiltonian):
         for term in observable.terms:
             if len(term.paulis) != circuit.num_qubits:
                 raise ValidationError(
-                    f"Hamiltonian term length {len(term.paulis)} != circuit num_qubits={circuit.num_qubits}."
+                    f"Hamiltonian term length {len(term.paulis)} != circuit "
+                    f"num_qubits={circuit.num_qubits}."
                 )
     else:
         raise ValidationError(f"Unsupported observable type {type(observable).__name__}.")
@@ -173,10 +185,13 @@ def _validate_executor_output(
         raise ValidationError(f"{label} executor must return real numeric arrays.") from exc
     if vals_arr.shape != (expected_len,) or ses_arr.shape != (expected_len,):
         raise ValidationError(
-            f"{label} executor returned shapes {vals_arr.shape} and {ses_arr.shape}; expected ({expected_len},)."
+            f"{label} executor returned shapes {vals_arr.shape} and {ses_arr.shape}; "
+            f"expected ({expected_len},)."
         )
     if not np.isfinite(vals_arr).all() or not np.isfinite(ses_arr).all():
-        raise ValidationError(f"{label} executor returned non-finite expectation values or standard errors.")
+        raise ValidationError(
+            f"{label} executor returned non-finite expectation values or standard errors."
+        )
     if np.any(ses_arr < 0.0):
         raise ValidationError(f"{label} executor returned negative standard errors.")
     return vals_arr, ses_arr
@@ -189,7 +204,9 @@ def fold_circuit_unitary(
     strategy: Literal["global", "local_left", "local_random"] = "local_left",
     seed: int | None = None,
 ) -> tuple[Circuit, float]:
-    """Continuous unitary folding U -> U (U^dag U)^n (L_s^dag L_s) achieving effective scale lambda."""
+    """Continuous unitary folding U -> U (U^dag U)^n (L_s^dag L_s) achieving effective scale
+    lambda.
+    """
     if (
         isinstance(scale_factor, bool)
         or not isinstance(scale_factor, (int, float, np.number))
@@ -228,7 +245,9 @@ def fold_circuit_unitary(
     eff_scale = 1.0 + (2.0 * k) / d
 
     if strategy == "global":
-        out = Circuit(circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase)
+        out = Circuit(
+            circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
+        )
         for op in ops:
             out = out.append(op)
         for _ in range(n_full):
@@ -256,8 +275,14 @@ def fold_circuit_unitary(
 
     # Local gate folding
     rng = np.random.default_rng(seed)
-    chosen = set(range(s)) if strategy == "local_left" else set(rng.choice(d, size=s, replace=False).tolist())
-    out = Circuit(circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase)
+    chosen = (
+        set(range(s))
+        if strategy == "local_left"
+        else set(rng.choice(d, size=s, replace=False).tolist())
+    )
+    out = Circuit(
+        circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
+    )
     for ch in leading_channels:
         out = out.append(ch)
     for idx, (u_op, ch_ops) in enumerate(unitary_blocks):
@@ -289,7 +314,9 @@ def mitigate_zne(
     shots: int | None = None,
     seed: int | None = None,
 ) -> MitigationResult:
-    """Zero-Noise Extrapolation (ZNE) with continuous folding and barycentric Richardson/exponential fit."""
+    """Zero-Noise Extrapolation (ZNE) with continuous folding and barycentric
+    Richardson/exponential fit.
+    """
     if extrapolator not in ("richardson", "exponential", "linear"):
         raise ValidationError("extrapolator must be 'richardson', 'exponential', or 'linear'.")
     if folding not in ("global", "local_left", "local_random"):
@@ -301,7 +328,12 @@ def mitigate_zne(
         raise ValidationError("scale_factors must have at least 2 distinct values >= 1.0.")
     scales: list[float] = []
     for s in scales_raw:
-        if isinstance(s, bool) or not isinstance(s, (int, float, np.number)) or not math.isfinite(float(s)) or float(s) < 1.0:
+        if (
+            isinstance(s, bool)
+            or not isinstance(s, (int, float, np.number))
+            or not math.isfinite(float(s))
+            or float(s) < 1.0
+        ):
             raise ValidationError("scale_factors must contain finite values >= 1.0.")
         scales.append(float(s))
     if max(scales) - min(scales) < 1e-12:
@@ -310,18 +342,24 @@ def mitigate_zne(
     folded_circuits: list[Circuit] = []
     eff_scales: list[float] = []
     for i, sf in enumerate(scales):
-        fc, es = fold_circuit_unitary(circuit, sf, strategy=folding, seed=None if seed is None else seed + i)
+        fc, es = fold_circuit_unitary(
+            circuit, sf, strategy=folding, seed=None if seed is None else seed + i
+        )
         folded_circuits.append(fc)
         eff_scales.append(es)
 
     lam = np.asarray(eff_scales, dtype=np.float64)
     raw_vals, raw_ses = executor.run_expectation(folded_circuits, observable, shots=shots)
-    vals, ses = _validate_executor_output(raw_vals, raw_ses, len(folded_circuits), label="mitigate_zne")
+    vals, ses = _validate_executor_output(
+        raw_vals, raw_ses, len(folded_circuits), label="mitigate_zne"
+    )
     unmit = float(vals[int(np.argmin(lam))])
 
     if extrapolator == "linear":
         if np.ptp(lam) < 1e-12:
-            raise ValidationError("Effective scale factors must contain at least 2 distinct values for linear ZNE.")
+            raise ValidationError(
+                "Effective scale factors must contain at least 2 distinct values for linear ZNE."
+            )
         # Weighted linear regression E(lambda) = a + b * lambda
         w = 1.0 / np.maximum(ses * ses, 1e-12)
         X = np.column_stack([np.ones_like(lam), lam])
@@ -333,11 +371,14 @@ def mitigate_zne(
             proj = np.linalg.pinv(xtwx) @ XtW
         beta = proj @ vals
         val0 = float(beta[0])
-        se0 = float(math.sqrt(float(np.sum((proj[0] ** 2) * (ses ** 2))))) if np.any(ses > 0) else 0.0
+        se0 = float(math.sqrt(float(np.sum((proj[0] ** 2) * (ses**2))))) if np.any(ses > 0) else 0.0
         overhead = float(np.sum(np.abs(proj[0])))
     elif extrapolator == "exponential":
         if np.ptp(lam) < 1e-12:
-            raise ValidationError("Effective scale factors must contain at least 2 distinct values for exponential ZNE.")
+            raise ValidationError(
+                "Effective scale factors must contain at least 2 distinct values for "
+                "exponential ZNE."
+            )
         # Fit E(lambda) = a + b * exp(-alpha * lambda) via stabilized profile search over alpha > 0
         w = 1.0 / np.maximum(ses * ses, 1e-12)
         w_sum = float(np.sum(w))
@@ -345,7 +386,11 @@ def mitigate_zne(
         if np.ptp(vals) < 1e-12:
             w0_const = w / w_sum
             val0 = mean_const
-            se0 = float(math.sqrt(float(np.sum((w0_const ** 2) * (ses ** 2))))) if np.any(ses > 0) else 0.0
+            se0 = (
+                float(math.sqrt(float(np.sum((w0_const**2) * (ses**2)))))
+                if np.any(ses > 0)
+                else 0.0
+            )
             overhead = 1.0
         else:
             # Linear baseline (alpha -> 0+ limit of a + b * exp(-alpha * lam))
@@ -402,7 +447,9 @@ def mitigate_zne(
                         best_val = float(ab[0] + ab[1])
                         best_w0 = w0
             val0 = best_val
-            se0 = float(math.sqrt(float(np.sum((best_w0 ** 2) * (ses ** 2))))) if np.any(ses > 0) else 0.0
+            se0 = (
+                float(math.sqrt(float(np.sum((best_w0**2) * (ses**2))))) if np.any(ses > 0) else 0.0
+            )
             overhead = float(np.sum(np.abs(best_w0)))
     elif extrapolator == "richardson":
         # Barycentric Lagrange weights at lambda = 0: c_j = prod_{k != j} lam_k / (lam_k - lam_j)
@@ -413,11 +460,13 @@ def mitigate_zne(
                 if k != j:
                     diff = lam[k] - lam[j]
                     if abs(diff) < 1e-12:
-                        raise ValidationError("Effective scale factors must be distinct for Richardson extrapolation.")
+                        raise ValidationError(
+                            "Effective scale factors must be distinct for Richardson extrapolation."
+                        )
                     coeffs[j] *= lam[k] / diff
         val0 = float(np.dot(coeffs, vals))
-        se0 = float(math.sqrt(float(np.sum((coeffs ** 2) * (ses ** 2)))))
-        overhead = float(np.sum(coeffs ** 2))
+        se0 = float(math.sqrt(float(np.sum((coeffs**2) * (ses**2)))))
+        overhead = float(np.sum(coeffs**2))
     else:
         raise ValidationError("extrapolator must be 'richardson', 'exponential', or 'linear'.")
 
@@ -452,7 +501,12 @@ class SparsePauliLindbladModel:
         if len(self.single_qubit_rates) != 3:
             raise ValidationError("single_qubit_rates must be a 3-tuple (lam_X, lam_Y, lam_Z).")
         for r in self.single_qubit_rates:
-            if isinstance(r, bool) or not isinstance(r, (int, float, np.number)) or not math.isfinite(float(r)) or float(r) < 0.0:
+            if (
+                isinstance(r, bool)
+                or not isinstance(r, (int, float, np.number))
+                or not math.isfinite(float(r))
+                or float(r) < 0.0
+            ):
                 raise ValidationError("single_qubit_rates must be finite and >= 0.")
         if (
             isinstance(self.two_qubit_rate, bool)
@@ -468,7 +522,7 @@ class SparsePauliLindbladModel:
         out: list[tuple[int, str, float]] = []
         if len(op.qubits) == 1:
             q = op.qubits[0]
-            for axis, r in zip(("x", "y", "z"), self.single_qubit_rates):
+            for axis, r in zip(("x", "y", "z"), self.single_qubit_rates, strict=False):
                 if r > 0.0:
                     out.append((q, axis, float(r)))
         elif len(op.qubits) == 2:
@@ -493,9 +547,14 @@ def mitigate_pec(
     """Probabilistic Error Cancellation (PEC) via Sparse Pauli-Lindblad quasi-probability sampling.
 
     Inverts Lambda(rho) = prod_k ((1 + e^{-2 lam_k})/2 I + (1 - e^{-2 lam_k})/2 P_k)
-    via unbiased Monte Carlo with log-space gamma budget guard (ResourceError if gamma > max_overhead).
+    via unbiased Monte Carlo with log-space gamma budget guard (ResourceError if gamma >
+    max_overhead).
     """
-    if isinstance(num_samples, bool) or not isinstance(num_samples, (int, np.integer)) or int(num_samples) < 1:
+    if (
+        isinstance(num_samples, bool)
+        or not isinstance(num_samples, (int, np.integer))
+        or int(num_samples) < 1
+    ):
         raise ValidationError("num_samples must be an integer >= 1.")
     if (
         isinstance(max_overhead, bool)
@@ -516,16 +575,19 @@ def mitigate_pec(
     if log_gamma > math.log(max_overhead) or 2.0 * log_gamma > 700.0:
         gamma_str = f"{math.exp(log_gamma):.2f}" if log_gamma < 700.0 else f"exp({log_gamma:.2f})"
         raise ResourceError(
-            f"PEC sampling overhead gamma = {gamma_str} exceeds max_overhead={max_overhead} or float64 precision."
+            f"PEC sampling overhead gamma = {gamma_str} exceeds max_overhead="
+            f"{max_overhead} or float64 precision."
         )
     gamma = math.exp(log_gamma)
 
     sampled_circuits: list[Circuit] = []
     signs = np.empty(num_samples, dtype=np.float64)
     for s_idx in range(num_samples):
-        c = Circuit(circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase)
+        c = Circuit(
+            circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
+        )
         sign = 1.0
-        for op, ch in zip(circuit.operations, op_channels):
+        for op, ch in zip(circuit.operations, op_channels, strict=False):
             c = c.append(op)
             for q, axis, rate in ch:
                 # Sample Pauli insertion with probability (1 - e^{-2 rate}) / 2
@@ -539,7 +601,9 @@ def mitigate_pec(
     raw_unmit, raw_unmit_se = executor.run_expectation([circuit], observable, shots=shots)
     unmit_vals, _ = _validate_executor_output(raw_unmit, raw_unmit_se, 1, label="mitigate_pec")
     raw_vals, raw_ses = executor.run_expectation(sampled_circuits, observable, shots=shots)
-    vals, _ = _validate_executor_output(raw_vals, raw_ses, len(sampled_circuits), label="mitigate_pec")
+    vals, _ = _validate_executor_output(
+        raw_vals, raw_ses, len(sampled_circuits), label="mitigate_pec"
+    )
     weighted = gamma * signs * vals
     est = float(np.mean(weighted))
     se = float(np.std(weighted, ddof=1) / math.sqrt(num_samples)) if num_samples > 1 else 0.0
@@ -564,7 +628,9 @@ def mitigate_cdr(
     shots: int | None = None,
     seed: int | None = None,
 ) -> MitigationResult:
-    """Clifford Data Regression (CDR) with near-Clifford training circuits and ridge stabilization."""
+    """Clifford Data Regression (CDR) with near-Clifford training circuits and ridge
+    stabilization.
+    """
     if (
         isinstance(num_training_circuits, bool)
         or not isinstance(num_training_circuits, (int, np.integer))
@@ -599,13 +665,18 @@ def mitigate_cdr(
     for _ in range(num_training_circuits):
         # Keep up to max_non_clifford rotations; snap the rest to nearest multiple of pi/2
         keep_count = min(len(rot_indices), max_non_clifford)
-        keep_set = set(rng.choice(rot_indices, size=keep_count, replace=False).tolist()) if keep_count > 0 else set()
+        keep_set = (
+            set(rng.choice(rot_indices, size=keep_count, replace=False).tolist())
+            if keep_count > 0
+            else set()
+        )
         ops_new: list[Operation] = []
         for i, op in enumerate(circuit.operations):
             if i in rot_indices and i not in keep_set:
                 p0 = op.params[0]
                 ang = float(p0.evaluate({})) if isinstance(p0, Expression) else float(p0)
-                # Snap to nearest Clifford angle k * pi/2 (with small random jitter of +/- pi/2 for diversity)
+                # Snap to nearest Clifford angle k * pi/2 (with small random jitter of +/- pi/2 for
+                # diversity)
                 k_near = int(round(ang / (0.5 * math.pi)))
                 if rng.random() < 0.3:
                     k_near += int(rng.choice([-1, 1]))
@@ -634,13 +705,22 @@ def mitigate_cdr(
     eval_train_circuits = [_strip_effects(c, strip_channels=False) for c in train_circuits]
     eval_target_circuit = _strip_effects(circuit, strip_channels=False)
     y_exact = np.array(
-        [float(exact_expectation(_strip_effects(c, strip_channels=True), observable)) for c in train_circuits],
+        [
+            float(exact_expectation(_strip_effects(c, strip_channels=True), observable))
+            for c in train_circuits
+        ],
         dtype=np.float64,
     )
     raw_y_noisy, raw_y_se = executor.run_expectation(eval_train_circuits, observable, shots=shots)
-    y_noisy, _ = _validate_executor_output(raw_y_noisy, raw_y_se, len(eval_train_circuits), label="mitigate_cdr")
-    raw_target, raw_target_se = executor.run_expectation([eval_target_circuit], observable, shots=shots)
-    target_noisy_arr, target_se_arr = _validate_executor_output(raw_target, raw_target_se, 1, label="mitigate_cdr")
+    y_noisy, _ = _validate_executor_output(
+        raw_y_noisy, raw_y_se, len(eval_train_circuits), label="mitigate_cdr"
+    )
+    raw_target, raw_target_se = executor.run_expectation(
+        [eval_target_circuit], observable, shots=shots
+    )
+    target_noisy_arr, target_se_arr = _validate_executor_output(
+        raw_target, raw_target_se, 1, label="mitigate_cdr"
+    )
     target_noisy = float(target_noisy_arr[0])
 
     # Ridge-stabilized linear regression: min sum (y_exact - a y_noisy - b)^2 + ridge * (a - 1)^2
@@ -653,7 +733,9 @@ def mitigate_cdr(
         a_hat, b_hat = np.linalg.lstsq(X, y_exact, rcond=None)[0]
     mitigated = float(a_hat * target_noisy + b_hat)
     resid_std = float(np.std(y_exact - (a_hat * y_noisy + b_hat), ddof=1))
-    se = math.sqrt((float(a_hat) * float(target_se_arr[0])) ** 2 + (resid_std ** 2) / num_training_circuits)
+    se = math.sqrt(
+        (float(a_hat) * float(target_se_arr[0])) ** 2 + (resid_std**2) / num_training_circuits
+    )
     return MitigationResult(
         value=mitigated,
         std_error=se,

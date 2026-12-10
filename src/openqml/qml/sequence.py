@@ -1,4 +1,6 @@
-"""Quantum-Classical Hybrid Sequence Models: Hamiltonian SSM (QSSM) & Gated Quantum Linear Attention."""
+"""Quantum-Classical Hybrid Sequence Models: Hamiltonian SSM (QSSM) & Gated Quantum Linear
+Attention.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +9,9 @@ from typing import Literal
 
 import numpy as np
 
+from .._math import sigmoid as _sigmoid
+from .._math import softplus as _softplus
 from ..errors import ValidationError
-
-
-from .._math import sigmoid as _sigmoid, softplus as _softplus
 
 
 def _as_finite_real_array(values, name: str) -> np.ndarray:
@@ -177,7 +178,9 @@ class HamiltonianSSMPlan:
         """Verify strict Lyapunov stability max_t |A_bar_t| < 1."""
         arr = _as_finite_real_array(x, "x")
         if arr.ndim not in (2, 3) or arr.shape[-1] != self.d_model or arr.size == 0:
-            raise ValidationError(f"Expected non-empty x shape (..., L, {self.d_model}), got {arr.shape}.")
+            raise ValidationError(
+                f"Expected non-empty x shape (..., L, {self.d_model}), got {arr.shape}."
+            )
         delta = _softplus(arr @ params.w_delta + params.b_delta)
         gamma = _softplus(arr @ params.w_gamma + params.b_gamma) + self.damping_floor
         return float(np.max(np.exp(-delta * gamma)))
@@ -231,13 +234,16 @@ class QuantumLinearAttentionPlan:
         k = _as_finite_real_array(keys, "keys")
         v = _as_finite_real_array(values, "values")
         if q.ndim != k.ndim or q.ndim != v.ndim:
-            raise ValidationError("queries, keys, and values must have the same number of dimensions.")
+            raise ValidationError(
+                "queries, keys, and values must have the same number of dimensions."
+            )
         unbatched = q.ndim == 2
         if unbatched:
             q, k, v = q[None, :, :], k[None, :, :], v[None, :, :]
         if q.ndim != 3 or k.shape != q.shape or v.shape[:2] != q.shape[:2]:
             raise ValidationError(
-                "queries and keys must have matching (B, L, d_k) shapes and values must match (B, L, d_v)."
+                "queries and keys must have matching (B, L, d_k) shapes and values "
+                "must match (B, L, d_v)."
             )
         bsz, seq_len, _ = q.shape
         phi_q = self._positive_features(q)
@@ -252,7 +258,9 @@ class QuantumLinearAttentionPlan:
             if unbatched and d_arr.ndim == 1:
                 d_arr = d_arr[None, :]
             if d_arr.shape != (bsz, seq_len):
-                raise ValidationError(f"decay_logits must have shape {(bsz, seq_len)}, got {d_arr.shape}.")
+                raise ValidationError(
+                    f"decay_logits must have shape {(bsz, seq_len)}, got {d_arr.shape}."
+                )
             decay = _sigmoid(d_arr)
 
         S = np.zeros((bsz, d_feat, d_val), dtype=np.float64)
@@ -270,9 +278,7 @@ class QuantumLinearAttentionPlan:
         return out[0] if unbatched else out
 
 
-def build_torch_hamiltonian_ssm(
-    d_model: int, d_state: int, *, damping_floor: float = 1e-4
-):
+def build_torch_hamiltonian_ssm(d_model: int, d_state: int, *, damping_floor: float = 1e-4):
     """Construct a PyTorch nn.Module implementing the dissipative Hamiltonian SSM."""
     import torch
     import torch.nn as nn
@@ -353,7 +359,9 @@ def jax_hamiltonian_ssm(x, params: dict, *, damping_floor: float = 1e-4):
     delta = jax.nn.softplus(x_in @ params["w_delta"] + params["b_delta"])
     omega = x_in @ params["w_omega"] + params["b_omega"]
     gamma = jax.nn.softplus(x_in @ params["w_gamma"] + params["b_gamma"]) + damping_floor
-    u_in = (x_in @ params["w_b"]).astype(jnp.complex128 if x_in.dtype == jnp.float64 else jnp.complex64)
+    u_in = (x_in @ params["w_b"]).astype(
+        jnp.complex128 if x_in.dtype == jnp.float64 else jnp.complex64
+    )
 
     z = delta * (-1.0j * omega - gamma)
     a_bar = jnp.exp(z)

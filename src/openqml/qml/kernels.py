@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any
 
 import numpy as np
 
+from .._math import sigmoid as _sigmoid
+from .._math import softplus as _softplus
 from ..autodiff.adjoint import adjoint_vjp
 from ..errors import ValidationError
 from ..ir.core import Circuit
@@ -14,9 +17,6 @@ from ..ir.observables import PauliString
 from ..sim._mps import MPSBackend
 from ..sim.dense import expectations
 from ..sim.shadows import shadow_estimate
-
-
-from .._math import sigmoid as _sigmoid, softplus as _softplus
 
 
 def _as_finite_real_array(values, name: str) -> np.ndarray:
@@ -146,7 +146,7 @@ def kernel_diagnostics(
     # s_K(N) = y^T (K + lambda I)^{-1} K (K + lambda I)^{-1} y
     proj_y = evecs.T @ y
     denom = clipped + ridge
-    s_k = float(np.sum((proj_y ** 2) * clipped / (denom ** 2)))
+    s_k = float(np.sum((proj_y**2) * clipped / (denom**2)))
     d_eff = float(np.sum(clipped / denom))
 
     g_cq: float | None = None
@@ -243,16 +243,18 @@ class ProjectedQuantumKernel:
             elif bw.shape == (len(self.feature_params),):
                 self.bandwidth = bw.copy()
             else:
-                raise ValidationError("init_bandwidth must be a scalar or match feature_params length.")
+                raise ValidationError(
+                    "init_bandwidth must be a scalar or match feature_params length."
+                )
 
     def _binding(
         self, x_row: np.ndarray, weights: np.ndarray, bandwidth: np.ndarray
     ) -> dict[str, float]:
         scaled = x_row * bandwidth
         mapping: dict[str, float] = {}
-        for name, val in zip(self.feature_params, scaled):
+        for name, val in zip(self.feature_params, scaled, strict=False):
             mapping[name] = float(val)
-        for name, val in zip(self.weight_params, weights):
+        for name, val in zip(self.weight_params, weights, strict=False):
             mapping[name] = float(val)
         return mapping
 
@@ -315,7 +317,9 @@ class ProjectedQuantumKernel:
         if chunk_size is not None:
             chunk_size = _validate_int(chunk_size, "chunk_size", 1)
         phi_x = self.features(X, weights=weights, bandwidth=bandwidth)
-        phi_ref = phi_x if X_ref is None else self.features(X_ref, weights=weights, bandwidth=bandwidth)
+        phi_ref = (
+            phi_x if X_ref is None else self.features(X_ref, weights=weights, bandwidth=bandwidth)
+        )
         n_x, n_r = phi_x.shape[0], phi_ref.shape[0]
         if chunk_size is not None and (n_x > chunk_size or n_r > chunk_size):
             K = np.empty((n_x, n_r), dtype=np.float64)
@@ -467,8 +471,8 @@ class ProjectedQuantumKernel:
 
             m = beta1 * m + (1.0 - beta1) * grad
             v = beta2 * v + (1.0 - beta2) * (grad * grad)
-            m_hat = m / (1.0 - beta1 ** step)
-            v_hat = v / (1.0 - beta2 ** step)
+            m_hat = m / (1.0 - beta1**step)
+            v_hat = v / (1.0 - beta2**step)
             state_vec = state_vec - lr * m_hat / (np.sqrt(v_hat) + eps)
 
         w_final = state_vec[:dim_w]
@@ -486,8 +490,6 @@ class ProjectedQuantumKernel:
             history=tuple(history),
             gram=K_final,
         )
-
-
 
 
 class FidelityQuantumKernel:
@@ -545,18 +547,22 @@ class FidelityQuantumKernel:
         else:
             w = _as_finite_real_array(weights, "weights").reshape(-1)
             if w.shape[0] != len(self.weight_params):
-                raise ValidationError(f"Expected {len(self.weight_params)} weights; got {w.shape[0]}.")
+                raise ValidationError(
+                    f"Expected {len(self.weight_params)} weights; got {w.shape[0]}."
+                )
         return X_arr, w
 
-    def gram(self, X: np.ndarray, *, weights: Sequence[float] | np.ndarray | None = None) -> np.ndarray:
+    def gram(
+        self, X: np.ndarray, *, weights: Sequence[float] | np.ndarray | None = None
+    ) -> np.ndarray:
         """Compute exact N x N PSD fidelity Gram matrix K_ij = |<psi(x_i)|psi(x_j)>|^2."""
         X_arr, w = self._prepare_inputs(X, weights)
         n = X_arr.shape[0]
 
         if self._mps_backend is not None:
+            from ..compute.kernel import get_compute_kernel
             from ..sim._mps import _mps_inner_product, _routed, _two_site
             from ..sim.dense import _FIXED, _gate_matrix, _TensorOps
-            from ..compute.kernel import get_compute_kernel
 
             n_q = self.circuit.num_qubits
             ops_helper = _TensorOps()
@@ -587,7 +593,9 @@ class FidelityQuantumKernel:
                     for target_pos in range(n_q):
                         cur = inv[target_pos]
                         while cur > target_pos:
-                            _two_site(sites, (cur - 1, cur), _FIXED["swap"], self.max_bond_dimension, None)
+                            _two_site(
+                                sites, (cur - 1, cur), _FIXED["swap"], self.max_bond_dimension, None
+                            )
                             q_left, q_right = order[cur - 1], order[cur]
                             order[cur - 1], order[cur] = q_right, q_left
                             inv[q_left], inv[q_right] = cur, cur - 1
@@ -614,6 +622,7 @@ class FidelityQuantumKernel:
 
         try:
             from ..sim import _cpu_kernels
+
             fn = getattr(_cpu_kernels, "state_overlap_gram", None)
         except ImportError:
             fn = None
@@ -658,7 +667,9 @@ class FidelityQuantumKernel:
         and contracts directly against the centered QKTA gradient dL/dK.
         """
         if not self.weight_params:
-            raise ValidationError("FidelityQuantumKernel.optimize_alignment requires non-empty weight_params.")
+            raise ValidationError(
+                "FidelityQuantumKernel.optimize_alignment requires non-empty weight_params."
+            )
         steps_val = _validate_int(steps, "steps", 1)
         lr_val = _validate_positive_real(lr, "lr")
         X_arr, w = self._prepare_inputs(X, init_weights)
@@ -691,7 +702,10 @@ class FidelityQuantumKernel:
             states = np.empty((n, dim), dtype=np.complex128)
             dstates = np.empty((p_dim, n, dim), dtype=np.complex128)
             for i in range(n):
-                row_bind = {k: np.array([v], dtype=np.float64) for k, v in self._binding(X_arr[i], w_cur).items()}
+                row_bind = {
+                    k: np.array([v], dtype=np.float64)
+                    for k, v in self._binding(X_arr[i], w_cur).items()
+                }
                 for k_idx in range(p_dim):
                     st_i, dt_i = _tangent_forward(
                         plan.circuit, row_bind, plan._derivatives, eye_p[k_idx : k_idx + 1]
@@ -714,7 +728,8 @@ class FidelityQuantumKernel:
                 - dL_dKc.mean(axis=1, keepdims=True)
                 + dL_dKc.mean()
             )
-            # Symmetric W = dL_dK => dL/dtheta_k = 4 Re(sum_{i,j} W_{ij} * conj(ov_{ij}) * <d_k psi_i | psi_j>)
+            # Symmetric W = dL_dK => dL/dtheta_k = 4 Re(sum_{i,j} W_{ij} * conj(ov_{ij}) * <d_k
+            # psi_i | psi_j>)
             weighted_conj = dL_dK * ov.conj()
             grad = np.empty(p_dim, dtype=np.float64)
             for k_idx in range(p_dim):
@@ -723,8 +738,8 @@ class FidelityQuantumKernel:
 
             m_adam = beta1 * m_adam + (1.0 - beta1) * grad
             v_adam = beta2 * v_adam + (1.0 - beta2) * (grad * grad)
-            m_hat = m_adam / (1.0 - beta1 ** step)
-            v_hat = v_adam / (1.0 - beta2 ** step)
+            m_hat = m_adam / (1.0 - beta1**step)
+            v_hat = v_adam / (1.0 - beta2**step)
             w_cur = w_cur - lr_val * m_hat / (np.sqrt(v_hat) + eps)
 
         K_final = self.gram(X_arr, weights=w_cur)
@@ -739,9 +754,6 @@ class FidelityQuantumKernel:
         )
 
 
-
-
-
 class QuantumNeuralTangentKernel:
     """Exact Quantum Neural Tangent Kernel (QNTK) & Natural QNTK (Liu et al. PRL 2022).
 
@@ -749,7 +761,8 @@ class QuantumNeuralTangentKernel:
         f_theta(x) = <0| U^dag(x, theta) O U(x, theta) |0>,
         Theta_QNTK(x_i, x_j) = grad_theta f_theta(x_i)^T grad_theta f_theta(x_j)
     and the Fubini-Study preconditioned Natural QNTK:
-        Theta_NQNTK(x_i, x_j) = grad_theta f_theta(x_i)^T (g_FS + damping * I)^{-1} grad_theta f_theta(x_j)
+        Theta_NQNTK(x_i, x_j) = grad_theta f_theta(x_i)^T (g_FS + damping * I)^{-1} grad_theta
+        f_theta(x_j)
     using exact O(1) reverse-mode adjoint gradients on both ``dense`` and ``mps`` backends,
     plus exact lazy-training analytical prediction ``lazy_predict``.
     """
@@ -777,11 +790,17 @@ class QuantumNeuralTangentKernel:
         self.backend = backend
         self.max_bond_dimension = int(max_bond_dimension)
 
-    def _validate_inputs(self, X: np.ndarray, weights: Sequence[float] | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _validate_inputs(
+        self, X: np.ndarray, weights: Sequence[float] | np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         x_arr = np.asarray(X, dtype=np.float64)
         if x_arr.ndim == 1:
             x_arr = x_arr[None, :]
-        if x_arr.ndim != 2 or x_arr.shape[1] != len(self.feature_params) or not np.all(np.isfinite(x_arr)):
+        if (
+            x_arr.ndim != 2
+            or x_arr.shape[1] != len(self.feature_params)
+            or not np.all(np.isfinite(x_arr))
+        ):
             raise ValidationError(f"X must be finite 2D of shape (N, {len(self.feature_params)}).")
         w_arr = np.asarray(weights, dtype=np.float64).reshape(-1)
         if w_arr.shape[0] != len(self.weight_params) or not np.all(np.isfinite(w_arr)):
@@ -789,15 +808,17 @@ class QuantumNeuralTangentKernel:
         return x_arr, w_arr
 
     def _binding(self, x_row: np.ndarray, w_arr: np.ndarray) -> dict[str, float]:
-        b = {name: float(v) for name, v in zip(self.feature_params, x_row)}
-        for name, v in zip(self.weight_params, w_arr):
+        b = {name: float(v) for name, v in zip(self.feature_params, x_row, strict=False)}
+        for name, v in zip(self.weight_params, w_arr, strict=False):
             b[name] = float(v)
         return b
 
     def forward_and_jacobian(
         self, X: np.ndarray, weights: Sequence[float] | np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute exact model predictions (N,) and weight Jacobian J (N, P) via reverse-mode adjoint."""
+        """Compute exact model predictions (N,) and weight Jacobian J (N, P) via reverse-mode
+        adjoint.
+        """
         x_arr, w_arr = self._validate_inputs(X, weights)
         n = x_arr.shape[0]
         p = len(self.weight_params)
@@ -866,6 +887,7 @@ class QuantumNeuralTangentKernel:
         inv_2eps = 0.5 / eps
         try:
             from ..sim import _cpu_kernels
+
             c_fs = getattr(_cpu_kernels, "fubini_study_gram", None)
         except Exception:
             c_fs = None
@@ -926,7 +948,7 @@ class QuantumNeuralTangentKernel:
         natural: bool = False,
         qng_damping: float = 1e-2,
     ) -> np.ndarray:
-        """Analytical lazy-training QNN prediction f_inf(X_test) via QNTK kernel ridge regression."""
+        "Analytical lazy-training QNN prediction f_inf(X_test) via QNTK kernel ridge regression."
         x_tr, w_arr = self._validate_inputs(X_train, weights)
         y_tr = np.asarray(y_train, dtype=np.float64).reshape(-1)
         if y_tr.shape[0] != x_tr.shape[0] or not np.all(np.isfinite(y_tr)):
@@ -942,10 +964,10 @@ class QuantumNeuralTangentKernel:
             k_tr = j_tr @ np.linalg.solve(g_reg, j_tr.T)
             k_te = j_te @ np.linalg.solve(g_reg, j_tr.T)
         k_tr = 0.5 * (k_tr + k_tr.T)
-        alpha = np.linalg.solve(k_tr + float(reg) * np.eye(x_tr.shape[0], dtype=np.float64), y_tr - f0_tr)
+        alpha = np.linalg.solve(
+            k_tr + float(reg) * np.eye(x_tr.shape[0], dtype=np.float64), y_tr - f0_tr
+        )
         return f0_te + k_te @ alpha
-
-
 
 
 @dataclass(frozen=True)
@@ -956,7 +978,8 @@ class QuantumAdvantageReport:
     prediction-error separation over a classical kernel :math:`K_C` on a dataset:
 
     .. math::
-        g(K_Q \| K_C) = \sqrt{\left\| \sqrt{K_Q}\,(K_C + \lambda I)^{-1}\,\sqrt{K_Q} \right\|_\infty},
+        g(K_Q \| K_C) = \sqrt{\left\| \sqrt{K_Q}\,(K_C + \lambda I)^{-1}\,\sqrt{K_Q}
+        \right\|_\infty},
         \qquad s_K(y) = y^T (K + \lambda I)^{-1} y.
     """
 
@@ -989,9 +1012,11 @@ def quantum_advantage_diagnostic(
     1. Symmetrizes and validates PSD Gram matrices :math:`K_Q, K_C \in \mathbb{R}^{N \times N}`.
     2. Computes the regularized geometric difference
        :math:`g(K_Q \| K_C) = \sqrt{\lambda_{\max}(\sqrt{K_Q}(K_C + \lambda I)^{-1}\sqrt{K_Q})}`.
-    3. Extracts the worst-case separation label vector :math:`y^* = \sqrt{K_Q} v_{\max} / \|\sqrt{K_Q} v_{\max}\|_2`
+    3. Extracts the worst-case separation label vector :math:`y^* = \sqrt{K_Q} v_{\max} /
+    \|\sqrt{K_Q} v_{\max}\|_2`
        that maximizes :math:`s_{K_C}(y^*) / s_{K_Q}(y^*)`.
-    4. Evaluates effective dimensions :math:`d_{\mathrm{eff}}(K) = \mathrm{tr}(K(K + \lambda I)^{-1})`
+    4. Evaluates effective dimensions :math:`d_{\mathrm{eff}}(K) = \mathrm{tr}(K(K + \lambda
+    I)^{-1})`
        and (when ``y`` is provided) empirical model complexities :math:`s_{K_Q}(y), s_{K_C}(y)`.
     """
     kq = _as_finite_real_array(K_quantum, "K_quantum")
@@ -999,7 +1024,9 @@ def quantum_advantage_diagnostic(
     if kq.ndim != 2 or kq.shape[0] != kq.shape[1] or kq.shape[0] < 2:
         raise ValidationError("K_quantum must be a square (N, N) matrix with N >= 2.")
     if kc.shape != kq.shape:
-        raise ValidationError(f"K_classical shape {kc.shape} must match K_quantum shape {kq.shape}.")
+        raise ValidationError(
+            f"K_classical shape {kc.shape} must match K_quantum shape {kq.shape}."
+        )
     lam = _validate_positive_real(reg, "reg")
 
     n = kq.shape[0]
@@ -1015,7 +1042,9 @@ def quantum_advantage_diagnostic(
 
     eig_c, vec_c = np.linalg.eigh(kc_sym)
     if float(np.min(eig_c)) < -1e-6 * max(1.0, float(np.max(np.abs(eig_c)))):
-        raise ValidationError("K_classical is significantly indefinite (minimum eigenvalue < -1e-6).")
+        raise ValidationError(
+            "K_classical is significantly indefinite (minimum eigenvalue < -1e-6)."
+        )
     eig_c_pos = np.maximum(eig_c, 0.0)
     inv_kc_reg = (vec_c * (1.0 / (eig_c_pos + lam))) @ vec_c.T
     inv_kq_reg = (vec_q * (1.0 / (eig_q_pos + lam))) @ vec_q.T

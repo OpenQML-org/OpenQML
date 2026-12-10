@@ -624,6 +624,7 @@ class Circuit(_CircuitGates):
         if not isinstance(other, Circuit):
             raise ValidationError("compose expects a Circuit.")
         other._check_control_depth()
+
         def _normalize_map(raw, label, width):
             if raw is None:
                 return None

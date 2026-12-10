@@ -175,11 +175,7 @@ def dimension_error(
     hint: str | None = None,
 ) -> ValidationError:
     """Build a clear dimension/shape mismatch ValidationError without physics jargon."""
-    default_hint = (
-        hint
-        if hint is not None
-        else f"Adjust {name} so its size matches {expected}."
-    )
+    default_hint = hint if hint is not None else f"Adjust {name} so its size matches {expected}."
     return ValidationError(
         f"Invalid dimension for {name}: expected {expected}, got {got}.",
         hint=default_hint,

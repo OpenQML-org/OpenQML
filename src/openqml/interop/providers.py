@@ -146,7 +146,9 @@ def _sampler_result(results, metadata):
         for i, row in enumerate(indices):
             counts = get_counts() if scalar else get_counts((i,))
             if not isinstance(counts, Mapping):
-                raise BackendError("Sampler get_counts() must return a mapping of bitstrings to counts.")
+                raise BackendError(
+                    "Sampler get_counts() must return a mapping of bitstrings to counts."
+                )
             width = metadata["widths"][row]
             sample_width = metadata.get("sample_widths", metadata["widths"])[row]
             writes = metadata["known_writes"][row] if "known_writes" in metadata else ()
@@ -508,15 +510,24 @@ class QiskitSamplerBackend:
                 native = self._cache.get(prototype, compile_circuit)
                 cregs = getattr(native, "cregs", None)
                 clbits = getattr(native, "clbits", None)
-                if cregs is None or clbits is None or len(cregs) != 1 or list(cregs[0]) != list(clbits):
-                    raise ValidationError("Sampler requires one register in canonical classical order.")
+                if (
+                    cregs is None
+                    or clbits is None
+                    or len(cregs) != 1
+                    or list(cregs[0]) != list(clbits)
+                ):
+                    raise ValidationError(
+                        "Sampler requires one register in canonical classical order."
+                    )
                 register = cregs[0].name
                 if not native.num_parameters:
                     jobs.extend((native, None) for _ in rows)
                     layouts.extend((row,) for row in rows)
                     registers.extend(register for _ in rows)
                     continue
-                values = binding_matrix(bindings, (p.name for p in native.parameters), rows=len(rows))
+                values = binding_matrix(
+                    bindings, (p.name for p in native.parameters), rows=len(rows)
+                )
                 jobs.append((native, values))
                 layouts.append(rows)
                 registers.append(register)
@@ -615,6 +626,7 @@ class CirqDensityBackend:
 
         engine = self._engine([circuit], options)
         import cirq
+
         return engine.simulate(
             to_cirq(decompose(circuit).with_global_phase(0)),
             qubit_order=cirq.LineQubit.range(circuit.num_qubits),

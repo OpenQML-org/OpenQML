@@ -7,16 +7,8 @@ Run:
 from __future__ import annotations
 
 import math
-from pathlib import Path
-import sys
 
 import numpy as np
-
-# Allow running directly from a source checkout without installation.
-_ROOT = Path(__file__).resolve().parents[1]
-_SRC = _ROOT / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
 
 import openqml
 from openqml.quickstart import (
@@ -102,7 +94,9 @@ def scenario_3_sklearn_classifier() -> None:
 def scenario_4_quant_finance() -> None:
     """Run QuantPortfolioOptimizer and QuantAlphaSignal on synthetic returns."""
     rng = np.random.default_rng(123)
-    returns = rng.normal([0.0003, 0.0011, 0.0014, -0.0001], [0.014, 0.011, 0.012, 0.015], size=(90, 4))
+    returns = rng.normal(
+        [0.0003, 0.0011, 0.0014, -0.0001], [0.014, 0.011, 0.012, 0.015], size=(90, 4)
+    )
     optimizer = openqml.QuantPortfolioOptimizer(cardinality=2, max_weight=0.6, seed=42)
     alloc = optimizer.optimize(returns)
     print(f"[Scenario 4] QuantPortfolioOptimizer weights: {np.round(alloc.weights, 3).tolist()}")

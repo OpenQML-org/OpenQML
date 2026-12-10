@@ -29,9 +29,7 @@ class _CachedJVP(_NumericalProduct):
     @staticmethod
     def forward(jacobian, inputs, weights, dx, dw):
         shape = broadcast_batch_shape(weights, inputs)
-        compute_dtype = torch.promote_types(
-            jacobian.dtype, torch.promote_types(dx.dtype, dw.dtype)
-        )
+        compute_dtype = torch.promote_types(jacobian.dtype, torch.promote_types(dx.dtype, dw.dtype))
         direction = torch.cat(
             (
                 dx.to(compute_dtype).expand(shape + (dx.shape[-1],)),

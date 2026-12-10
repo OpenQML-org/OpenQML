@@ -16,9 +16,10 @@ import math
 import threading
 import time
 import weakref
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -30,8 +31,12 @@ from ..ir.observables import Hamiltonian, PauliString
 _CLIFFORD_GATES = frozenset(
     {"id", "i", "x", "y", "z", "h", "s", "sdg", "sx", "sxdg", "cx", "cy", "cz", "swap", "iswap"}
 )
-_EXT_STAB_GATES = _CLIFFORD_GATES | frozenset({"t", "tdg", "rx", "ry", "rz", "p", "u1", "rzz", "rxx", "ryy", "barrier"})
-_PAULI_PROP_GATES = _CLIFFORD_GATES | frozenset({"t", "tdg", "rx", "ry", "rz", "p", "u", "rzz", "rxx", "ryy", "barrier"})
+_EXT_STAB_GATES = _CLIFFORD_GATES | frozenset(
+    {"t", "tdg", "rx", "ry", "rz", "p", "u1", "rzz", "rxx", "ryy", "barrier"}
+)
+_PAULI_PROP_GATES = _CLIFFORD_GATES | frozenset(
+    {"t", "tdg", "rx", "ry", "rz", "p", "u", "rzz", "rxx", "ryy", "barrier"}
+)
 _ROTATION_1Q_GATES = frozenset({"rx", "ry", "rz", "p", "u1"})
 _INV_HALF_PI = 2.0 / math.pi
 
@@ -72,13 +77,17 @@ class RouterConfig:
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0.0:
-            raise ValidationError(f"max_memory_mb must be finite and > 0; got {self.max_memory_mb!r}.")
+            raise ValidationError(
+                f"max_memory_mb must be finite and > 0; got {self.max_memory_mb!r}."
+            )
         if not math.isfinite(self.eps_target) or self.eps_target < 0.0:
             raise ValidationError(f"eps_target must be finite and >= 0; got {self.eps_target!r}.")
         if self.sv_max_qubits < 0:
             raise ValidationError(f"sv_max_qubits must be >= 0; got {self.sv_max_qubits!r}.")
         if self.ext_stab_min_qubits < 1:
-            raise ValidationError(f"ext_stab_min_qubits must be >= 1; got {self.ext_stab_min_qubits!r}.")
+            raise ValidationError(
+                f"ext_stab_min_qubits must be >= 1; got {self.ext_stab_min_qubits!r}."
+            )
         if self.ext_stab_max_non_clifford < 0:
             raise ValidationError(
                 f"ext_stab_max_non_clifford must be >= 0; got {self.ext_stab_max_non_clifford!r}."
@@ -86,15 +95,21 @@ class RouterConfig:
         if self.mps_max_bond_dim < 1:
             raise ValidationError(f"mps_max_bond_dim must be >= 1; got {self.mps_max_bond_dim!r}.")
         if self.mps_max_bandwidth < 0:
-            raise ValidationError(f"mps_max_bandwidth must be >= 0; got {self.mps_max_bandwidth!r}.")
+            raise ValidationError(
+                f"mps_max_bandwidth must be >= 0; got {self.mps_max_bandwidth!r}."
+            )
         if self.pp_max_terms < 1:
             raise ValidationError(f"pp_max_terms must be >= 1; got {self.pp_max_terms!r}.")
         if self.pp_max_2q_depth < 0:
             raise ValidationError(f"pp_max_2q_depth must be >= 0; got {self.pp_max_2q_depth!r}.")
         if not math.isfinite(self.pp_trunc_coeff) or self.pp_trunc_coeff < 0.0:
-            raise ValidationError(f"pp_trunc_coeff must be finite and >= 0; got {self.pp_trunc_coeff!r}.")
+            raise ValidationError(
+                f"pp_trunc_coeff must be finite and >= 0; got {self.pp_trunc_coeff!r}."
+            )
         if self.fusion_max_qubits < 1 or self.fusion_max_qubits > 4:
-            raise ValidationError(f"fusion_max_qubits must be in [1, 4]; got {self.fusion_max_qubits!r}.")
+            raise ValidationError(
+                f"fusion_max_qubits must be in [1, 4]; got {self.fusion_max_qubits!r}."
+            )
         if self.trajectory_samples < 4 or self.trajectory_samples % 2 != 0:
             raise ValidationError(
                 f"trajectory_samples must be even and >= 4; got {self.trajectory_samples!r}."
@@ -175,7 +190,7 @@ def _clifford_angle_turns_named(name: str, params: tuple[Any, ...]) -> tuple[boo
 
 
 def _lower_clifford_rotations(circuit: Circuit) -> Circuit:
-    """Lower Clifford-angle parametric rotations to fixed Clifford gates for _stabilizer.readouts."""
+    "Lower Clifford-angle parametric rotations to fixed Clifford gates for _stabilizer.readouts."
     new_ops: list[Operation] = []
     changed = False
     for op in circuit.operations:
@@ -479,7 +494,8 @@ class UnifiedSimRouter:
             reason="" if sv_ok else f"n={n} > {cfg.sv_max_qubits} or noise/RAM limit",
         )
 
-        # 3. Extended-Stabilizer Branching (unclamped branch estimate matching ExtendedStabilizerPlan.compile)
+        # 3. Extended-Stabilizer Branching (unclamped branch estimate matching
+        # ExtendedStabilizerPlan.compile)
         branches = (1 << t) if t <= 30 else float("inf")
         ext_mb = (branches * max(128.0, 32.0 * n)) / mb
         ext_ok = (
@@ -496,7 +512,12 @@ class UnifiedSimRouter:
             peak_memory_mb=ext_mb,
             estimated_flops=float(branches * max(1, profile.n_raw_gates)),
             feasible=ext_ok,
-            reason="" if ext_ok else f"requires n>={cfg.ext_stab_min_qubits}, 1<=t<={cfg.ext_stab_max_non_clifford}, supported gates",
+            reason=""
+            if ext_ok
+            else (
+                f"requires n>={cfg.ext_stab_min_qubits}, 1<=t<="
+                f"{cfg.ext_stab_max_non_clifford}, supported gates"
+            ),
             params={"max_branches": int(branches) if t <= 30 else -1},
         )
 
@@ -517,7 +538,9 @@ class UnifiedSimRouter:
             peak_memory_mb=pp_mb,
             estimated_flops=float(profile.n_raw_gates * cfg.pp_max_terms * words),
             feasible=pp_ok,
-            reason="" if pp_ok else f"requires shallow <=2Q unitary Pauli obs (d2q={profile.two_qubit_depth})",
+            reason=""
+            if pp_ok
+            else f"requires shallow <=2Q unitary Pauli obs (d2q={profile.two_qubit_depth})",
             params={"max_terms": cfg.pp_max_terms, "trunc_coeff": cfg.pp_trunc_coeff},
         )
 
@@ -528,9 +551,7 @@ class UnifiedSimRouter:
         if math.isfinite(max_mem_bytes):
             avail_mps_bytes = max(0.0, max_mem_bytes - mps_fixed_bytes)
             max_chi_mem = (
-                int(math.sqrt(avail_mps_bytes / mps_bytes_per_chi2))
-                if avail_mps_bytes > 0.0
-                else 0
+                int(math.sqrt(avail_mps_bytes / mps_bytes_per_chi2)) if avail_mps_bytes > 0.0 else 0
             )
         else:
             max_chi_mem = cfg.mps_max_bond_dim
@@ -554,7 +575,9 @@ class UnifiedSimRouter:
             peak_memory_mb=mps_mb,
             estimated_flops=mps_flops,
             feasible=mps_ok,
-            reason="" if mps_ok else f"bandwidth={profile.two_qubit_bandwidth} > {cfg.mps_max_bandwidth} or >2Q gates",
+            reason=""
+            if mps_ok
+            else f"bandwidth={profile.two_qubit_bandwidth} > {cfg.mps_max_bandwidth} or >2Q gates",
             params={"max_bond_dim": chi},
         )
 
@@ -570,7 +593,9 @@ class UnifiedSimRouter:
         out[EngineKind.QUANTUM_TRAJECTORY] = ResourceEstimate(
             engine=EngineKind.QUANTUM_TRAJECTORY,
             peak_memory_mb=traj_mb,
-            estimated_flops=float(cfg.trajectory_samples * profile.n_raw_gates * (1 << min(n, 24)) * 8),
+            estimated_flops=float(
+                cfg.trajectory_samples * profile.n_raw_gates * (1 << min(n, 24)) * 8
+            ),
             feasible=traj_ok,
             reason="" if traj_ok else "requires noise_model & n <= 22 within RAM budget",
         )
@@ -617,7 +642,9 @@ class UnifiedSimRouter:
 
         chain = [eng for eng in order if estimates[eng].feasible]
         if not chain:
-            summary = {k.value: f"{v.peak_memory_mb:.1f}MB ({v.reason})" for k, v in estimates.items()}
+            summary = {
+                k.value: f"{v.peak_memory_mb:.1f}MB ({v.reason})" for k, v in estimates.items()
+            }
             raise MemoryBudgetExceededError(
                 f"No feasible simulator for n={profile.n_qubits}, t={profile.non_clifford_count} "
                 f"within {self.config.max_memory_mb:.1f} MB: {summary}"
@@ -637,7 +664,9 @@ class UnifiedSimRouter:
         feats = _extract_circuit_features(circuit)
         profile = _build_profile(feats, observable, noise_model, source_fw)
         if circuit.parameters:
-            raise ValidationError("UnifiedSimRouter.run requires a bound circuit (no free parameters).")
+            raise ValidationError(
+                "UnifiedSimRouter.run requires a bound circuit (no free parameters)."
+            )
         single = isinstance(observable, (PauliString, Hamiltonian))
         obs_tuple = (observable,) if single else tuple(observable)
         if not obs_tuple:
@@ -744,9 +773,9 @@ class UnifiedSimRouter:
         if engine is EngineKind.FUSED_STATEVECTOR_C:
             from ._fusion import fuse_circuit_gates
             from .dense import (
-                _TensorOps,
                 _cpu_kernels,
                 _expectation_from_state,
+                _TensorOps,
                 expectation,
                 expectations,
                 statevector,
@@ -820,7 +849,9 @@ class UnifiedSimRouter:
             plan = ExtendedStabilizerPlan.compile(
                 circuit,
                 obs_tuple,
-                max_non_clifford=max(self.config.ext_stab_max_non_clifford, profile.non_clifford_count),
+                max_non_clifford=max(
+                    self.config.ext_stab_max_non_clifford, profile.non_clifford_count
+                ),
                 max_memory_mb=self.config.max_memory_mb,
             )
             vals, meta = plan.expectations_with_meta()
@@ -876,7 +907,9 @@ class UnifiedSimRouter:
             kept = 0
             for o in obs_tuple:
                 terms_o = (o,) if isinstance(o, PauliString) else o.terms
-                obs_max_w = max((sum(1 for ch in t.paulis if ch != "I") for t in terms_o), default=0)
+                obs_max_w = max(
+                    (sum(1 for ch in t.paulis if ch != "I") for t in terms_o), default=0
+                )
                 pp = PauliPropagationPlan(
                     circuit,
                     o,

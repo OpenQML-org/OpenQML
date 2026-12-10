@@ -19,8 +19,8 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.polynomial import chebyshev as cheb
@@ -74,7 +74,11 @@ def _as_1d_real_array(values: object, name: str) -> np.ndarray:
         raw = np.asarray(values)
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"{name} must be a 1D sequence of real numbers.") from exc
-    if raw.dtype == np.bool_ or np.issubdtype(raw.dtype, np.complexfloating) or not np.issubdtype(raw.dtype, np.number):
+    if (
+        raw.dtype == np.bool_
+        or np.issubdtype(raw.dtype, np.complexfloating)
+        or not np.issubdtype(raw.dtype, np.number)
+    ):
         raise ValidationError(f"{name} must contain finite real numbers; got dtype {raw.dtype}.")
     arr = raw.astype(np.float64, copy=True)
     if arr.ndim != 1 or arr.size == 0:
@@ -91,7 +95,11 @@ def _as_real_array_or_scalar(values: object, name: str) -> np.ndarray:
         raw = np.asarray(values)
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"{name} must be a finite real number or array.") from exc
-    if raw.dtype == np.bool_ or np.issubdtype(raw.dtype, np.complexfloating) or not np.issubdtype(raw.dtype, np.number):
+    if (
+        raw.dtype == np.bool_
+        or np.issubdtype(raw.dtype, np.complexfloating)
+        or not np.issubdtype(raw.dtype, np.number)
+    ):
         raise ValidationError(f"{name} must contain finite real values; got dtype {raw.dtype}.")
     arr = raw.astype(np.float64, copy=False)
     if not np.all(np.isfinite(arr)):
@@ -219,14 +227,14 @@ def _eval_symmetric_qsp_and_jacobian(
     return np.real(P), J
 
 
-
 def _to_python_matrix(matrix: np.ndarray) -> tuple[tuple[complex, ...], ...]:
     """Convert a 2D complex ndarray to immutable nested Python complex tuples for OpenQML IR."""
     return tuple(tuple(complex(v) for v in row) for row in matrix)
 
 
 def _build_exact_block_unitary(A_norm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Construct exact 1-ancilla block-encoding unitary U_A from normalized A_norm (||A_norm||_2 <= 1).
+    """Construct exact 1-ancilla block-encoding unitary U_A from normalized A_norm (||A_norm||_2
+    <= 1).
 
     Returns ``(U_A, singular_values)``.
     """
@@ -318,9 +326,7 @@ class BlockEncoding:
         A_arr = raw_A.astype(np.complex128, copy=True)
 
         if A_arr.ndim != 2 or A_arr.shape[0] == 0 or A_arr.shape[1] == 0:
-            raise ValidationError(
-                f"A must be a non-empty 2D matrix; got shape {A_arr.shape}."
-            )
+            raise ValidationError(f"A must be a non-empty 2D matrix; got shape {A_arr.shape}.")
         if not np.all(np.isfinite(A_arr)):
             raise ValidationError("A must contain only finite entries.")
 
@@ -338,7 +344,8 @@ class BlockEncoding:
                 raise ValidationError(f"alpha must be strictly positive; got {alpha_val}.")
             if spectral_norm > alpha_val * (1.0 + 1e-12):
                 raise ValidationError(
-                    f"Matrix spectral norm ||A||_2={spectral_norm:.6g} exceeds alpha={alpha_val:.6g}."
+                    f"Matrix spectral norm ||A||_2={spectral_norm:.6g} exceeds alpha="
+                    f"{alpha_val:.6g}."
                 )
 
         A_norm = A_arr / alpha_val
@@ -347,7 +354,8 @@ class BlockEncoding:
         unitarity_error = float(np.linalg.norm(U_A.conj().T @ U_A - np.eye(dim), ord="fro"))
         if unitarity_error > tol_val:
             raise ValidationError(
-                f"Block-encoding unitarity check failed: ||U^dag U - I||_F={unitarity_error:.3e} > {tol_val:.3e}."
+                f"Block-encoding unitarity check failed: ||U^dag U - I||_F="
+                f"{unitarity_error:.3e} > {tol_val:.3e}."
             )
 
         return cls(
@@ -453,15 +461,11 @@ class QSPPhaseFinder:
             raise ValidationError(f"tol must be positive; got {self.tol}.")
         self.max_iter = _as_positive_int(max_iter, "max_iter", minimum=1)
         if method not in ("gauss_newton", "lbfgs"):
-            raise ValidationError(
-                f"method must be 'gauss_newton' or 'lbfgs'; got {method!r}."
-            )
+            raise ValidationError(f"method must be 'gauss_newton' or 'lbfgs'; got {method!r}.")
         self.method = method
         self.max_target_norm = _as_real_scalar(max_target_norm, "max_target_norm")
         if not (0.0 < self.max_target_norm <= 1.0):
-            raise ValidationError(
-                f"max_target_norm must be in (0, 1]; got {self.max_target_norm}."
-            )
+            raise ValidationError(f"max_target_norm must be in (0, 1]; got {self.max_target_norm}.")
         self.lbfgs_memory = _as_positive_int(lbfgs_memory, "lbfgs_memory", minimum=1)
         self.validation_points = _as_positive_int(
             validation_points, "validation_points", minimum=16
@@ -501,9 +505,7 @@ class QSPPhaseFinder:
         max_it = self.max_iter if max_iter is None else _as_positive_int(max_iter, "max_iter", 1)
         opt_method = self.method if method is None else method
         if opt_method not in ("gauss_newton", "lbfgs"):
-            raise ValidationError(
-                f"method must be 'gauss_newton' or 'lbfgs'; got {opt_method!r}."
-            )
+            raise ValidationError(f"method must be 'gauss_newton' or 'lbfgs'; got {opt_method!r}.")
 
         parity_tol = 1e-12
         even_energy = float(np.max(np.abs(coeffs[0::2]))) if coeffs.size > 0 else 0.0
@@ -515,16 +517,19 @@ class QSPPhaseFinder:
             inferred_parity = int(parity)
             if inferred_parity == 0 and odd_energy > parity_tol:
                 raise ValidationError(
-                    f"Even parity requested, but odd Chebyshev coefficients are non-zero (max={odd_energy:.3e})."
+                    f"Even parity requested, but odd Chebyshev coefficients are "
+                    f"non-zero (max={odd_energy:.3e})."
                 )
             if inferred_parity == 1 and even_energy > parity_tol:
                 raise ValidationError(
-                    f"Odd parity requested, but even Chebyshev coefficients are non-zero (max={even_energy:.3e})."
+                    f"Odd parity requested, but even Chebyshev coefficients are "
+                    f"non-zero (max={even_energy:.3e})."
                 )
         else:
             if even_energy > parity_tol and odd_energy > parity_tol:
                 raise ValidationError(
-                    "Target Chebyshev polynomial must have definite parity (either purely even or purely odd)."
+                    "Target Chebyshev polynomial must have definite parity (either "
+                    "purely even or purely odd)."
                 )
             if odd_energy > parity_tol:
                 inferred_parity = 1
@@ -893,9 +898,7 @@ class QSPPhaseFinder:
         return _enforce_chebyshev_bound(coeffs, abs(sc))
 
     @staticmethod
-    def sign_filter_chebyshev(
-        degree: int, *, beta: float = 6.0, scale: float = 0.9
-    ) -> np.ndarray:
+    def sign_filter_chebyshev(degree: int, *, beta: float = 6.0, scale: float = 0.9) -> np.ndarray:
         """Odd Chebyshev approximation to the smooth sign filter ``scale * tanh(beta * x)``."""
         d = _as_positive_int(degree, "degree", minimum=1)
         if d % 2 != 1:
@@ -996,7 +999,8 @@ class QSVTTransform:
     ) -> None:
         if not isinstance(block_encoding, BlockEncoding):
             raise ValidationError(
-                f"block_encoding must be a BlockEncoding instance; got {type(block_encoding).__name__}."
+                f"block_encoding must be a BlockEncoding instance; got "
+                f"{type(block_encoding).__name__}."
             )
         if not isinstance(real_part, bool):
             raise ValidationError(f"real_part must be a bool; got {type(real_part).__name__}.")
@@ -1035,9 +1039,7 @@ class QSVTTransform:
         return cls(be, phase_res, real_part=real_part)
 
     @staticmethod
-    def _apply_single_sequence(
-        U_A: np.ndarray, phases: np.ndarray, m: int, n: int
-    ) -> np.ndarray:
+    def _apply_single_sequence(U_A: np.ndarray, phases: np.ndarray, m: int, n: int) -> np.ndarray:
         """Compute ``i^d * Pi_{tilde_0} U_A^(dag) ... U_A Pi_{tilde_d}``."""
         d = phases.size - 1
         tilde = _qsp_to_qsvt_phases(phases)
@@ -1096,9 +1098,7 @@ class QSVTTransform:
             alpha=self.block_encoding.alpha,
             real_part=self.real_part,
             unitarity_error=unitarity_error,
-            phase_error=(
-                self.phase_result.max_error if self.phase_result is not None else None
-            ),
+            phase_error=(self.phase_result.max_error if self.phase_result is not None else None),
             input_singular_values=in_sv,
             output_singular_values=out_sv,
         )
@@ -1116,9 +1116,7 @@ class QSVTTransform:
         """
         extra_ancilla = 1 if self.real_part else 0
         max_q = _as_positive_int(max_qubits, "max_qubits", minimum=2 + extra_ancilla)
-        U_pad, n_sys = self.block_encoding.to_padded_unitary(
-            max_qubits=max_q - extra_ancilla
-        )
+        U_pad, n_sys = self.block_encoding.to_padded_unitary(max_qubits=max_q - extra_ancilla)
         U_pad_py = _to_python_matrix(U_pad)
         U_pad_dag_py = _to_python_matrix(U_pad.conj().T)
         d = self.degree

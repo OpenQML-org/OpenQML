@@ -2,11 +2,10 @@
 
 import itertools
 import math
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
-
-import warnings
 
 import numpy as np
 
@@ -248,8 +247,8 @@ class CardinalityProblem:
 
     def qaoa(self, **options):
         warnings.warn(
-            "CardinalityProblem.qaoa() / CardinalityQAOAPlan is deprecated: un-warm-started penalty QAOA "
-            "is dominated by classical relaxations. Use WarmStartCVaRQAOAPlan or RecursiveQAOAPlan instead.",
+            "CardinalityProblem.qaoa() and CardinalityQAOAPlan are deprecated. "
+            "Use WarmStartCVaRQAOAPlan or RecursiveQAOAPlan instead.",
             DeprecationWarning,
             stacklevel=2,
         )

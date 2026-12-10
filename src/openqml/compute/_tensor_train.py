@@ -170,7 +170,9 @@ class TensorTrainPlan:
                     dtype = getattr(value, "dtype", None)
                     invalid = dtype is None or np.dtype(dtype).kind not in "fiu"
                 if invalid:
-                    raise ValidationError("Classical MPO inputs and cores must be real numeric arrays.")
+                    raise ValidationError(
+                        "Classical MPO inputs and cores must be real numeric arrays."
+                    )
         x = ops.array(inputs, real_value=True)
         local = tuple(ops.array(c, real_value=True) for c in cores)
         valid = ops.xp.stack(tuple(ops.xp.isfinite(v).all() for v in (x, *local))).all()

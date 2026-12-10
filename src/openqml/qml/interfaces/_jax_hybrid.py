@@ -121,7 +121,9 @@ class HyperQuantumAdapter:
             + parameters["axes"]["bias"]
         )
         coordinates = jnp.concatenate((angles, axes), axis=-1)
-        value = coordinates.astype(jnp.float32) if coordinates.dtype in _LOW_PRECISION else coordinates
+        value = (
+            coordinates.astype(jnp.float32) if coordinates.dtype in _LOW_PRECISION else coordinates
+        )
         quantum = self.graph.evaluate(value, backend="jax")
         return (
             inputs

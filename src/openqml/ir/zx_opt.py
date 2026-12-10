@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Literal, Mapping, Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -33,7 +34,10 @@ def _as_exact_dyadic(theta: float, tol: float = 1e-11) -> Fraction | None:
 
 
 def _is_numeric_op(op: Operation) -> bool:
-    return all(isinstance(p, (int, float)) or (isinstance(p, Expression) and not p.parameters) for p in op.params)
+    return all(
+        isinstance(p, (int, float)) or (isinstance(p, Expression) and not p.parameters)
+        for p in op.params
+    )
 
 
 def _eval_angle(p: float | Expression) -> float:
@@ -148,7 +152,8 @@ def synthesize_phase_polynomial(
         if abs(ang) > 1e-12:
             active[m_int] = ang
 
-    # Maintain current wire basis state B (row i = parity bitmask currently on wire i), initially I_n
+    # Maintain current wire basis state B (row i = parity bitmask currently on wire i), initially
+    # I_n
     basis = np.eye(n, dtype=np.uint8)
     circuit = Circuit(n)
     emitted_shift = 0.0
@@ -280,7 +285,9 @@ def _op_z_angle(op: Operation) -> float:
     return _eval_angle(op.params[0])
 
 
-def _optimize_phase_poly_segment(ops: Sequence[Operation], num_qubits: int) -> tuple[list[Operation], int, float]:
+def _optimize_phase_poly_segment(
+    ops: Sequence[Operation], num_qubits: int
+) -> tuple[list[Operation], int, float]:
     """Optimize a maximal {CNOT, RZ/Z/S/T/P} segment via exact phase-polynomial fusion."""
     basis = np.eye(num_qubits, dtype=np.uint8)
     parities: dict[int, float] = {}
@@ -311,8 +318,12 @@ def _optimize_phase_poly_segment(ops: Sequence[Operation], num_qubits: int) -> t
     return list(ops), 0, 0.0
 
 
-def _local_zx_rewrite_segment(ops: Sequence[Operation], num_qubits: int) -> tuple[list[Operation], int, float]:
-    """Apply ZX-inspired Hadamard-conjugation (H-CZ-H = CX, H-RZ-H = RX), spider fusion & phase-poly."""
+def _local_zx_rewrite_segment(
+    ops: Sequence[Operation], num_qubits: int
+) -> tuple[list[Operation], int, float]:
+    """Apply ZX-inspired Hadamard-conjugation (H-CZ-H = CX, H-RZ-H = RX), spider fusion &
+    phase-poly.
+    """
     work = list(ops)
     rewrites = 0
     gphase = 0.0
@@ -327,19 +338,34 @@ def _local_zx_rewrite_segment(ops: Sequence[Operation], num_qubits: int) -> tupl
         while i < m:
             op = work[i]
             # H-H cancellation
-            if i + 1 < m and op.name == "h" and work[i + 1].name == "h" and op.qubits == work[i + 1].qubits:
+            if (
+                i + 1 < m
+                and op.name == "h"
+                and work[i + 1].name == "h"
+                and op.qubits == work[i + 1].qubits
+            ):
                 i += 2
                 rewrites += 1
                 changed = True
                 continue
             # CX-CX cancellation
-            if i + 1 < m and op.name == "cx" and work[i + 1].name == "cx" and op.qubits == work[i + 1].qubits:
+            if (
+                i + 1 < m
+                and op.name == "cx"
+                and work[i + 1].name == "cx"
+                and op.qubits == work[i + 1].qubits
+            ):
                 i += 2
                 rewrites += 1
                 changed = True
                 continue
             # CZ-CZ cancellation
-            if i + 1 < m and op.name == "cz" and work[i + 1].name == "cz" and set(op.qubits) == set(work[i + 1].qubits):
+            if (
+                i + 1 < m
+                and op.name == "cz"
+                and work[i + 1].name == "cz"
+                and set(op.qubits) == set(work[i + 1].qubits)
+            ):
                 i += 2
                 rewrites += 1
                 changed = True
@@ -387,7 +413,9 @@ def _local_zx_rewrite_segment(ops: Sequence[Operation], num_qubits: int) -> tupl
                 and op.qubits[0] in work[i + 1].qubits
             ):
                 tgt = op.qubits[0]
-                ctrl = work[i + 1].qubits[1] if work[i + 1].qubits[0] == tgt else work[i + 1].qubits[0]
+                ctrl = (
+                    work[i + 1].qubits[1] if work[i + 1].qubits[0] == tgt else work[i + 1].qubits[0]
+                )
                 out.append(Operation("cx", (ctrl, tgt)))
                 i += 3
                 rewrites += 1

@@ -5597,6 +5597,11 @@ static PyObject *execute_gate_tape(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "execute_gate_tape requires a writable complex128 state array.");
         goto cleanup;
     }
+    if (overlap(&state, &arities) || overlap(&state, &qubits) ||
+        overlap(&state, &mats) || overlap(&state, &offsets)) {
+        PyErr_SetString(PyExc_ValueError, "execute_gate_tape requires separate state and tape buffers.");
+        goto cleanup;
+    }
     const Py_ssize_t dim_s = state.shape[state.ndim - 1];
     if (dim_s < 2 || !power_of_two(dim_s)) {
         PyErr_SetString(PyExc_ValueError, "execute_gate_tape state last dimension must be a power of two >= 2.");
@@ -5643,7 +5648,8 @@ static PyObject *execute_gate_tape(PyObject *self, PyObject *args)
         }
         const size_t mat_len = ((size_t)1u) << (size_t)(2 * ar);
         const int64_t off = off_ptr[g];
-        if (off < 0 || (size_t)off + mat_len > total_mat_elems) {
+        if (off < 0 || (uint64_t)off > total_mat_elems ||
+            mat_len > total_mat_elems - (size_t)off) {
             PyErr_SetString(PyExc_ValueError, "execute_gate_tape matrix offset out of bounds.");
             goto cleanup;
         }

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import math
 import threading
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
+from ..autodiff._common import _names, _observables, _real_array
+from ..autodiff.adjoint import _costate, _derivative_matrix
 from ..errors import ValidationError
 from ..ir.core import Circuit, _require_circuit
 from ..ir.observables import (
@@ -21,11 +23,9 @@ from ..ir.observables import (
     _masks,
     _pauli_terms,
 )
-from ..autodiff._common import _names, _observables, _real_array
-from ..autodiff.adjoint import _costate, _derivative_matrix
 from ._device_ops import matrix_cotangent
 from ._fusion import FixedMatrix, FusedGateBlock, embed_numpy_nd, fuse_circuit_gates
-from .dense import _TensorOps, _apply_numpy, _gate_matrix, _numpy_pauli_expectation
+from .dense import _apply_numpy, _gate_matrix, _numpy_pauli_expectation, _TensorOps
 from .distributed_state import _require_unitary_circuit
 
 try:
@@ -76,7 +76,11 @@ class HPCBatchConfig:
             or self.chunk_size < 1
         ):
             raise ValidationError("chunk_size must be a positive integer or None.")
-        if not isinstance(self.max_qubits, int) or isinstance(self.max_qubits, bool) or self.max_qubits < 1:
+        if (
+            not isinstance(self.max_qubits, int)
+            or isinstance(self.max_qubits, bool)
+            or self.max_qubits < 1
+        ):
             raise ValidationError("max_qubits must be >= 1.")
 
 
@@ -116,14 +120,10 @@ def _normalize_bindings_batch(
     if isinstance(bindings_list, Mapping):
         extra = set(bindings_list.keys()) - expected_names
         if extra:
-            raise ValidationError(
-                f"Unexpected parameter(s) {sorted(extra)!r} in bindings mapping."
-            )
+            raise ValidationError(f"Unexpected parameter(s) {sorted(extra)!r} in bindings mapping.")
         missing = expected_names - set(bindings_list.keys())
         if missing:
-            raise ValidationError(
-                f"Missing parameter(s) {sorted(missing)!r} in bindings mapping."
-            )
+            raise ValidationError(f"Missing parameter(s) {sorted(missing)!r} in bindings mapping.")
         if not param_names:
             return 1, {}
         raw_cols: dict[str, np.ndarray] = {}
@@ -151,7 +151,8 @@ def _normalize_bindings_batch(
                     batch_size = int(arr_f64.shape[0])
                 elif int(arr_f64.shape[0]) != batch_size:
                     raise ValidationError(
-                        f"Parameter {name!r} length {arr_f64.shape[0]} does not match batch size {batch_size}."
+                        f"Parameter {name!r} length {arr_f64.shape[0]} does not match "
+                        f"batch size {batch_size}."
                     )
             raw_cols[name] = arr_f64
         resolved_batch = 1 if batch_size is None else batch_size
@@ -172,9 +173,7 @@ def _normalize_bindings_batch(
     batch_size = len(rows)
     if batch_size == 0:
         return 0, {name: np.empty((0,), dtype=np.float64) for name in param_names}
-    columns = {
-        name: np.empty((batch_size,), dtype=np.float64) for name in param_names
-    }
+    columns = {name: np.empty((batch_size,), dtype=np.float64) for name in param_names}
 
     for idx, row in enumerate(rows):
         if not isinstance(row, Mapping):
@@ -197,7 +196,9 @@ def _normalize_bindings_batch(
                 raise ValidationError(f"Missing parameter {name!r} in bindings_list[{idx}].")
             val = row[name]
             if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
-                raise ValidationError(f"Parameter {name!r} at bindings_list[{idx}] must be a real scalar.")
+                raise ValidationError(
+                    f"Parameter {name!r} at bindings_list[{idx}] must be a real scalar."
+                )
             fval = float(val)
             if not math.isfinite(fval):
                 raise ValidationError(f"Parameter {name!r} at bindings_list[{idx}] must be finite.")
@@ -218,14 +219,18 @@ def _apply_numpy_batched(
     rows = state.shape[0]
     k = len(qubits)
     psi = state.reshape((rows,) + (2,) * num_qubits)
-    axes = (0,) + tuple(1 + q for q in qubits) + tuple(
-        1 + q for q in range(num_qubits) if q not in qubits
+    axes = (
+        (0,)
+        + tuple(1 + q for q in qubits)
+        + tuple(1 + q for q in range(num_qubits) if q not in qubits)
     )
     inv_axes = np.argsort(axes)
     perm = np.transpose(psi, axes).reshape(rows, 1 << k, -1)
     out_perm = matrix @ perm if matrix.ndim == 2 else np.matmul(matrix, perm)
     return _as_c128_contig(
-        np.transpose(out_perm.reshape((rows,) + (2,) * num_qubits), inv_axes).reshape(rows, 1 << num_qubits)
+        np.transpose(out_perm.reshape((rows,) + (2,) * num_qubits), inv_axes).reshape(
+            rows, 1 << num_qubits
+        )
     )
 
 
@@ -284,11 +289,7 @@ class HPCBatchSimulator:
         if self.config.reuse_buffers:
             tls = self._tls
             state_buf = getattr(tls, "state_buf", None)
-            if (
-                state_buf is None
-                or state_buf.shape[0] < rows
-                or state_buf.shape[1] != dim
-            ):
+            if state_buf is None or state_buf.shape[0] < rows or state_buf.shape[1] != dim:
                 tls.state_buf = np.empty((rows, dim), dtype=np.complex128)
                 tls.scratch_buf = np.empty((rows, dim), dtype=np.complex128)
             state = tls.state_buf[:rows, :]
@@ -317,7 +318,9 @@ class HPCBatchSimulator:
             np.empty((rows, dim), dtype=np.complex128),
         )
 
-    def _get_phase_buffers(self, rows: int, dim: int, batched: bool) -> tuple[np.ndarray, np.ndarray]:
+    def _get_phase_buffers(
+        self, rows: int, dim: int, batched: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
         needed = rows * dim if batched else dim
         if self.config.reuse_buffers:
             tls = self._tls
@@ -326,7 +329,9 @@ class HPCBatchSimulator:
                 tls.phase_re_buf = np.empty((needed,), dtype=np.float64)
                 tls.phase_im_buf = np.empty((needed,), dtype=np.float64)
             shape = (rows, dim) if batched else (dim,)
-            return tls.phase_re_buf[:needed].reshape(shape), tls.phase_im_buf[:needed].reshape(shape)
+            return tls.phase_re_buf[:needed].reshape(shape), tls.phase_im_buf[:needed].reshape(
+                shape
+            )
         shape = (rows, dim) if batched else (dim,)
         return np.empty(shape, dtype=np.float64), np.empty(shape, dtype=np.float64)
 
@@ -358,13 +363,19 @@ class HPCBatchSimulator:
                 mat = np.asarray(piece.values, dtype=np.complex128)
             else:
                 params = [p.evaluate(col_dict) for p in piece.params]
-                mat = np.asarray(_gate_matrix(piece.name, params, ops, piece.matrix), dtype=np.complex128)
+                mat = np.asarray(
+                    _gate_matrix(piece.name, params, ops, piece.matrix), dtype=np.complex128
+                )
                 if piece.qubits != block.qubits:
                     mat = embed_numpy_nd(mat, piece.qubits, block.qubits)
             if combined is None:
                 combined = mat
             else:
-                combined = mat @ combined if (combined.ndim == 2 and mat.ndim == 2) else np.matmul(mat, combined)
+                combined = (
+                    mat @ combined
+                    if (combined.ndim == 2 and mat.ndim == 2)
+                    else np.matmul(mat, combined)
+                )
         assert combined is not None
         out = _as_c128_contig(combined)
         if not block.parameters:
@@ -396,7 +407,9 @@ class HPCBatchSimulator:
                 piece_qubits = block.qubits
             else:
                 params = [p.evaluate(col_dict) for p in piece.params]
-                mat = np.asarray(_gate_matrix(piece.name, params, ops, piece.matrix), dtype=np.complex128)
+                mat = np.asarray(
+                    _gate_matrix(piece.name, params, ops, piece.matrix), dtype=np.complex128
+                )
                 d = np.diagonal(mat, axis1=-2, axis2=-1)
                 piece_qubits = piece.qubits
 
@@ -416,7 +429,9 @@ class HPCBatchSimulator:
                 for q in piece_qubits:
                     target_shape[len(b_shape) + pos_map[q]] = 2
                 d_aligned = d_view.reshape(target_shape)
-                d_bcast = np.broadcast_to(d_aligned, b_shape + (2,) * k).reshape(b_shape + (1 << k,))
+                d_bcast = np.broadcast_to(d_aligned, b_shape + (2,) * k).reshape(
+                    b_shape + (1 << k,)
+                )
             diag = d_bcast if diag is None else (diag * d_bcast)
 
         assert diag is not None
@@ -436,19 +451,28 @@ class HPCBatchSimulator:
         n: int,
         ops: _TensorOps,
     ) -> np.ndarray:
-        # Fast-path single native diagonal gates directly in C99 without materializing full 2^n phase arrays
+        # Fast-path single native diagonal gates directly in C99 without materializing full 2^n
+        # phase arrays
         if self._use_c and len(block.pieces) == 1:
             piece = block.pieces[0]
             if not isinstance(piece, FixedMatrix):
                 pname = piece.name
                 if pname == "rz" and self._has_rz:
                     angle = piece.params[0].evaluate(col_dict)
-                    ang_arg = float(angle) if np.ndim(angle) == 0 else _as_f64_contig(np.asarray(angle, dtype=np.float64))
+                    ang_arg = (
+                        float(angle)
+                        if np.ndim(angle) == 0
+                        else _as_f64_contig(np.asarray(angle, dtype=np.float64))
+                    )
                     _cpu_kernels.apply_rz(state, 1 << (n - 1 - piece.qubits[0]), ang_arg, True)
                     return state
                 if pname == "rzz" and self._has_rzz:
                     angle = piece.params[0].evaluate(col_dict)
-                    ang_arg = float(angle) if np.ndim(angle) == 0 else _as_f64_contig(np.asarray(angle, dtype=np.float64))
+                    ang_arg = (
+                        float(angle)
+                        if np.ndim(angle) == 0
+                        else _as_f64_contig(np.asarray(angle, dtype=np.float64))
+                    )
                     _cpu_kernels.apply_rzz(
                         state,
                         1 << (n - 1 - piece.qubits[0]),
@@ -526,7 +550,9 @@ class HPCBatchSimulator:
                 mat = _as_c128_contig(mat[0])
 
             if has_2q and k == 2 and dim >= 4:
-                _cpu_kernels.apply_two_qubit_batch(state, mat, block.qubits[0], block.qubits[1], True)
+                _cpu_kernels.apply_two_qubit_batch(
+                    state, mat, block.qubits[0], block.qubits[1], True
+                )
             elif use_c and k in (1, 2) and dim >= (1 << k):
                 q0 = block.qubits[0]
                 m0 = 1 << (n - 1 - q0)
@@ -589,12 +615,15 @@ class HPCBatchSimulator:
         for j, ob in enumerate(obs_norm):
             if not isinstance(ob, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)):
                 raise ValidationError(
-                    "observables must contain PauliString, SparsePauliString, Hamiltonian, or SparseHamiltonian."
+                    "observables must contain PauliString, SparsePauliString, "
+                    "Hamiltonian, or SparseHamiltonian."
                 )
             for term in _pauli_terms(ob):
                 word = _dense_word(term)
                 if len(word) != n:
-                    raise ValidationError(f"Observable width {len(word)} differs from circuit width {n}.")
+                    raise ValidationError(
+                        f"Observable width {len(word)} differs from circuit width {n}."
+                    )
                 coeff = float(term.coefficient)
                 if "X" not in word and "Y" not in word:
                     idx = z_index.get(word)
@@ -613,7 +642,11 @@ class HPCBatchSimulator:
 
         rows = state.shape[0]
         if rows == 0:
-            return np.empty((0,), dtype=np.float64) if single else np.empty((0, num_obs), dtype=np.float64)
+            return (
+                np.empty((0,), dtype=np.float64)
+                if single
+                else np.empty((0, num_obs), dtype=np.float64)
+            )
 
         result = np.zeros((rows, num_obs), dtype=np.float64)
 
@@ -659,7 +692,9 @@ class HPCBatchSimulator:
             else:
                 xyz_out = self._get_exp_buffer(rows, num_xyz)
                 for idx, w in enumerate(xyz_words):
-                    xyz_out[:, idx] = np.asarray(_numpy_pauli_expectation(state, w), dtype=np.float64)
+                    xyz_out[:, idx] = np.asarray(
+                        _numpy_pauli_expectation(state, w), dtype=np.float64
+                    )
 
             if num_xyz == 1 and len(xyz_entries) == 1:
                 _, j, coeff = xyz_entries[0]
@@ -695,7 +730,11 @@ class HPCBatchSimulator:
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
         blocks = self._get_fused_blocks(circuit)
 
-        chunk = batch_size if self.config.chunk_size is None else min(batch_size, self.config.chunk_size)
+        chunk = (
+            batch_size
+            if self.config.chunk_size is None
+            else min(batch_size, self.config.chunk_size)
+        )
         if chunk == batch_size:
             state = self._run_chunk(circuit, blocks, col_dict, batch_size)
             if observables is None:
@@ -831,7 +870,9 @@ class HPCBatchSimulator:
                 cached = self._fixed_gate_cache.get(op_name)
             if cached is not None:
                 return cached
-        matrix = _as_c128_contig(np.asarray(_gate_matrix(op_name, [], self._ops, op_matrix), dtype=np.complex128))
+        matrix = _as_c128_contig(
+            np.asarray(_gate_matrix(op_name, [], self._ops, op_matrix), dtype=np.complex128)
+        )
         inverse = _as_c128_contig(matrix.conj().swapaxes(-1, -2))
         if op_matrix is None:
             with self._cache_lock:
@@ -841,7 +882,9 @@ class HPCBatchSimulator:
         return matrix, inverse
 
     def fuse_and_profile(self, circuit: Circuit, batch_size: int = 1) -> HPCProfileReport:
-        """Fuse circuit gates and return fused block count, estimated FLOPs, and working-set bytes."""
+        """Fuse circuit gates and return fused block count, estimated FLOPs, and working-set
+        bytes.
+        """
         _require_circuit(circuit)
         _require_unitary_circuit(circuit)
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
@@ -868,7 +911,9 @@ class HPCBatchSimulator:
                     has_batched_diag = True
             else:
                 flops_per_circuit += 8.0 * (1 << k) * dim
-                mat_bytes = (1 << (2 * k)) * 16 * (batch_size if getattr(b, "parameters", ()) else 1)
+                mat_bytes = (
+                    (1 << (2 * k)) * 16 * (batch_size if getattr(b, "parameters", ()) else 1)
+                )
                 if mat_bytes > max_mat_bytes:
                     max_mat_bytes = mat_bytes
 
@@ -913,9 +958,7 @@ class HPCBatchSimulator:
         if single_obs:
             obs_norm = (PauliString(observables) if isinstance(observables, str) else observables,)
         else:
-            obs_norm = tuple(
-                PauliString(o) if isinstance(o, str) else o for o in observables
-            )
+            obs_norm = tuple(PauliString(o) if isinstance(o, str) else o for o in observables)
         obs = _observables(obs_norm, n, label="HPCBatchVJP")
         names = _names(parameters, circuit.parameters)
 
@@ -947,7 +990,11 @@ class HPCBatchSimulator:
         blocks = self._get_fused_blocks(circuit)
         ops = self._ops
         dim = 1 << n
-        chunk = batch_size if self.config.chunk_size is None else min(batch_size, self.config.chunk_size)
+        chunk = (
+            batch_size
+            if self.config.chunk_size is None
+            else min(batch_size, self.config.chunk_size)
+        )
 
         for start in range(0, batch_size, chunk):
             end = min(batch_size, start + chunk)
@@ -1002,11 +1049,15 @@ class HPCBatchSimulator:
                         m0 = 1 << (n - 1 - op.qubits[0])
                         _cpu_kernels.apply_rz(state, m0, neg_ang, True)
                         if angles:
-                            matrix = np.asarray(_gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128)
+                            matrix = np.asarray(
+                                _gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128
+                            )
                             local_grad = matrix_cotangent(state, costate, op.qubits, n, ops).conj()
                             for index, coefficients in angles:
                                 deriv = _derivative_matrix(op_name, params, index, matrix)
-                                local = 2.0 * np.real(np.einsum("...ij,...ij->...", local_grad, deriv))
+                                local = 2.0 * np.real(
+                                    np.einsum("...ij,...ij->...", local_grad, deriv)
+                                )
                                 for pos, coeff_expr in coefficients:
                                     result[row_sel, pos] += local * np.asarray(
                                         coeff_expr.evaluate(sub_cols), dtype=np.float64
@@ -1024,11 +1075,15 @@ class HPCBatchSimulator:
                         m1 = 1 << (n - 1 - op.qubits[1])
                         _cpu_kernels.apply_rzz(state, m0, m1, neg_ang, True)
                         if angles:
-                            matrix = np.asarray(_gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128)
+                            matrix = np.asarray(
+                                _gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128
+                            )
                             local_grad = matrix_cotangent(state, costate, op.qubits, n, ops).conj()
                             for index, coefficients in angles:
                                 deriv = _derivative_matrix(op_name, params, index, matrix)
-                                local = 2.0 * np.real(np.einsum("...ij,...ij->...", local_grad, deriv))
+                                local = 2.0 * np.real(
+                                    np.einsum("...ij,...ij->...", local_grad, deriv)
+                                )
                                 for pos, coeff_expr in coefficients:
                                     result[row_sel, pos] += local * np.asarray(
                                         coeff_expr.evaluate(sub_cols), dtype=np.float64
@@ -1036,7 +1091,9 @@ class HPCBatchSimulator:
                         _cpu_kernels.apply_rzz(costate, m0, m1, neg_ang, True)
                         continue
 
-                    matrix = np.asarray(_gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128)
+                    matrix = np.asarray(
+                        _gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128
+                    )
                     inverse = _as_c128_contig(matrix.conj().swapaxes(-1, -2))
                     if inverse.ndim == 3 and inverse.shape[0] == 1:
                         inverse = _as_c128_contig(inverse[0])

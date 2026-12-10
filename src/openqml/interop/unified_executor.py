@@ -1,4 +1,5 @@
-"""Cross-framework unified execution session, endianness normalization, and multi-dialect cross-validation.
+"""Cross-framework unified execution session, endianness normalization, and multi-dialect
+cross-validation.
 
 Pure NumPy + OpenQML native IR/Sim implementation with zero top-level external
 quantum framework dependencies.
@@ -102,9 +103,7 @@ def _tvd_from_counts(
     if total_a <= 0 or total_b <= 0:
         raise ValidationError("Cannot compute TVD from empty shot counts.")
     keys = set(counts_a.keys()) | set(counts_b.keys())
-    return 0.5 * sum(
-        abs(counts_a.get(k, 0) / total_a - counts_b.get(k, 0) / total_b) for k in keys
-    )
+    return 0.5 * sum(abs(counts_a.get(k, 0) / total_a - counts_b.get(k, 0) / total_b) for k in keys)
 
 
 @dataclass(frozen=True)
@@ -166,9 +165,7 @@ class EndiannessNormalizer:
 
         keys = list(counts.keys())
         is_str = all(isinstance(k, str) for k in keys)
-        is_int = all(
-            not isinstance(k, bool) and isinstance(k, (int, np.integer)) for k in keys
-        )
+        is_int = all(not isinstance(k, bool) and isinstance(k, (int, np.integer)) for k in keys)
         if not (is_str or is_int):
             raise ValidationError(
                 "counts keys must be uniformly bitstring str or non-negative int."
@@ -246,12 +243,7 @@ class EndiannessNormalizer:
         if src == tgt:
             return arr.copy()
 
-        return (
-            arr.reshape((2,) * nq)
-            .transpose(tuple(reversed(range(nq))))
-            .reshape(-1)
-            .copy()
-        )
+        return arr.reshape((2,) * nq).transpose(tuple(reversed(range(nq)))).reshape(-1).copy()
 
     @staticmethod
     def _parse_observable_terms(obs: Any, n_qubits: int) -> list[tuple[str, float]]:
@@ -259,8 +251,7 @@ class EndiannessNormalizer:
             return [(_validate_pauli_word(obs.paulis, n_qubits), float(obs.coefficient))]
         if isinstance(obs, Hamiltonian):
             return [
-                (_validate_pauli_word(t.paulis, n_qubits), float(t.coefficient))
-                for t in obs.terms
+                (_validate_pauli_word(t.paulis, n_qubits), float(t.coefficient)) for t in obs.terms
             ]
         if isinstance(obs, SparsePauliString):
             if obs.num_qubits != n_qubits:
@@ -357,7 +348,9 @@ class EndiannessNormalizer:
         target_order: EndiannessOrder = "little",
         target_format: str = "openqml",
     ) -> Any:
-        """Convert an observable across OpenQML, dict, and list representations with bit-order reversal."""
+        """Convert an observable across OpenQML, dict, and list representations with bit-order
+        reversal.
+        """
         nq = _validate_n_qubits(n_qubits, name="n_qubits")
         src = _validate_order(source_order, name="source_order")
         tgt = _validate_order(target_order, name="target_order")
@@ -507,7 +500,7 @@ class UnifiedExecutionSession:
         seed: int | None = None,
         backend: str | Any | None = None,
     ) -> NormalizedExecutionResult:
-        """Execute any supported quantum program in 'statevector', 'sampler', or 'estimator' mode."""
+        "Execute any supported quantum program in 'statevector', 'sampler', or 'estimator' mode."
         chosen_mode: ExecutionMode = _require_choice(mode, _EXECUTION_MODES, "mode")  # type: ignore[assignment]
         out_order = (
             self.output_order
@@ -621,7 +614,9 @@ class UnifiedExecutionSession:
         seed: int = 42,
         observable_order: EndiannessOrder | None = None,
     ) -> CrossValidationReport:
-        """Convert program to target dialects, execute each, and compare fidelity, expectation, and TVD."""
+        """Convert program to target dialects, execute each, and compare fidelity, expectation,
+        and TVD.
+        """
         if isinstance(dialects, (str, bytes)) or not isinstance(dialects, Sequence) or not dialects:
             raise ValidationError("dialects must be a non-empty sequence of dialect names.")
         norm_dialects = tuple(_normalize_dialect(d, label="dialect") for d in dialects)
@@ -686,7 +681,8 @@ class UnifiedExecutionSession:
 
         if not unitary:
             notes.append(
-                "Source circuit contains non-unitary operations; skipped statevector/estimator comparison."
+                "Source circuit contains non-unitary operations; skipped "
+                "statevector/estimator comparison."
             )
 
         min_fid = min(sv_fidelities.values()) if sv_fidelities else 1.0

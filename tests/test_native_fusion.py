@@ -8,6 +8,28 @@ from tests import as_numpy
 from tests._comparison import arrays_close, tensors_close
 
 
+def test_fixed_cpu_tape_reuses_immutable_gate_data_for_state_batches(monkeypatch):
+    from openqml.sim import dense
+
+    if not hasattr(dense._cpu_kernels, "execute_gate_tape"):
+        pytest.skip("The native CPU gate tape is unavailable.")
+    circuit = oq.Circuit(7).h(0).cx(0, 3).ry(0.3, 1).cx(1, 5).cx(3, 5)
+    expected = oq.statevector(circuit, backend="numpy", batch_shape=(2, 3), fusion=False)
+    packed = []
+    pack = dense._pack_cpu_tape
+
+    def observe(gates):
+        result = pack(gates)
+        packed.append(result)
+        return result
+
+    monkeypatch.setattr(dense, "_pack_cpu_tape", observe)
+    for _ in range(2):
+        actual = oq.statevector(circuit, backend="numpy", batch_shape=(2, 3))
+        np.testing.assert_allclose(actual, expected, atol=1e-13)
+    assert len(packed) == 1
+
+
 def test_complex64_statevector_admission_uses_the_allocated_precision():
     torch = pytest.importorskip("torch")
     circuit = oq.Circuit(17).h(0)

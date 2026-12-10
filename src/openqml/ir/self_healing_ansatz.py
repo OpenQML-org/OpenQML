@@ -132,9 +132,7 @@ def _normalize_params(
     except Exception as exc:
         raise ValidationError("params must be a mapping or 1D numeric sequence.") from exc
     if arr.ndim != 1 or arr.shape[0] != len(names):
-        raise ValidationError(
-            f"Expected {len(names)} parameter values; got shape {arr.shape}."
-        )
+        raise ValidationError(f"Expected {len(names)} parameter values; got shape {arr.shape}.")
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.number):
         raise ValidationError("Parameter values must be finite real numbers, not booleans.")
     return {name: float(real(arr[idx])) for idx, name in enumerate(names)}
@@ -358,7 +356,9 @@ class SelfHealingAnsatzCompiler:
         n_probes: int = 8,
         seed: int = 42,
     ) -> TrainabilityDiagnosis:
-        """Online diagnosis of local gradient variance, entangling density, QFIM rank, and BP risk."""
+        """Online diagnosis of local gradient variance, entangling density, QFIM rank, and BP
+        risk.
+        """
         num_qubits = _validate_circuit_and_observable(circuit, observable)
         probes_count = integer(n_probes, "n_probes", 2)
         seed_val = integer(seed, "seed", 0)
@@ -408,9 +408,7 @@ class SelfHealingAnsatzCompiler:
         base_vec = np.array([bindings[name] for name in param_names], dtype=np.float64)
         deltas = rng.normal(0.0, self.probe_radius, size=(probes_count - 1, num_params))
         probe_matrix = np.vstack([base_vec[None, :], base_vec[None, :] + deltas])
-        probe_bindings = {
-            name: probe_matrix[:, idx] for idx, name in enumerate(param_names)
-        }
+        probe_bindings = {name: probe_matrix[:, idx] for idx, name in enumerate(param_names)}
 
         plan = AdjointPlan(circuit, (observable,))
         cotangents = np.ones((probes_count, 1), dtype=np.float64)
@@ -419,7 +417,7 @@ class SelfHealingAnsatzCompiler:
         per_param_var = np.var(grads, axis=0, ddof=1)
         local_grad_var = float(np.mean(per_param_var))
         mean_grad_norm = float(np.mean(np.linalg.norm(grads, axis=1)))
-        mean_sq_grad = float(np.mean(grads ** 2))
+        mean_sq_grad = float(np.mean(grads**2))
         grad_variances = tuple(
             (name, float(per_param_var[idx])) for idx, name in enumerate(param_names)
         )
@@ -492,7 +490,9 @@ class SelfHealingAnsatzCompiler:
         target_expectation: float,
         seed: int,
     ) -> tuple[Circuit, dict[str, float]]:
-        """Construct a function-preserving shallow core + identity-initialized V(a) V^dagger(b) blocks."""
+        """Construct a function-preserving shallow core + identity-initialized V(a) V^dagger(b)
+        blocks.
+        """
         if not active_qubits:
             return Circuit(num_qubits), {}
 
@@ -535,7 +535,8 @@ class SelfHealingAnsatzCompiler:
                 full_builder.ry(Parameter(f_name), q)
                 f_ry_names.append((f_name, b_name, q))
 
-            # Exact reverse adjoint V^dagger(beta) with independent parameters beta initialized = alpha.
+            # Exact reverse adjoint V^dagger(beta) with independent parameters beta initialized =
+            # alpha.
             for f_name, b_name, q in reversed(f_ry_names):
                 full_builder.ry(-Parameter(b_name), q)
                 val = float(rng.uniform(-0.25, 0.25))
@@ -551,7 +552,8 @@ class SelfHealingAnsatzCompiler:
         healed_circuit = full_builder.build()
 
         # If target_expectation lay outside product-state energies (e.g. an entangled
-        # multi-term Hamiltonian eigenstate), refine via adjoint gradient descent on the full circuit.
+        # multi-term Hamiltonian eigenstate), refine via adjoint gradient descent on the full
+        # circuit.
         if residual > 1e-9:
             healed_params = self._refine_entangled_expectation(
                 healed_circuit, observable, healed_params, target_expectation, seed=seed

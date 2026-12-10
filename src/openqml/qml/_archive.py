@@ -55,7 +55,13 @@ def check_npz_payload(payload, maximum):
 
 def check_zip_member(item):
     name = item.filename
-    if not name or item.is_dir() or "\x00" in name or ".." in name or any(c in name for c in "/\\:"):
+    if (
+        not name
+        or item.is_dir()
+        or "\x00" in name
+        or ".." in name
+        or any(c in name for c in "/\\:")
+    ):
         raise ValidationError("Checkpoint archive member path is not allowed.")
     if item.flag_bits & 0x1:
         raise ValidationError("Encrypted checkpoint archive members are not supported.")

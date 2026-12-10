@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal, Sequence
+from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -27,7 +28,9 @@ def _edges_for_topology(num_qubits: int, topology: TopologyKind) -> list[tuple[i
         return edges
     if topology == "all_to_all":
         return [(i, j) for i in range(num_qubits) for j in range(i + 1, num_qubits)]
-    raise ValidationError(f"Unsupported topology {topology!r}. Expected 'ring', 'line', or 'all_to_all'.")
+    raise ValidationError(
+        f"Unsupported topology {topology!r}. Expected 'ring', 'line', or 'all_to_all'."
+    )
 
 
 def equivariant_ansatz(
@@ -46,11 +49,20 @@ def equivariant_ansatz(
     - ``"z2_flip"``: Global bit-flip symmetry X^{\\otimes n} using {RX, RZZ}.
     - ``"z2_parity"``: Global parity symmetry Z^{\\otimes n} using {RZ, RXX+RYY}.
     - ``"sn"``: Full qubit-permutation symmetry S_n with tied layer parameters
-      (dim(g) = O(n^3), polynomial-dimensional dynamical Lie algebra mitigating exponential gradient concentration under matching observables).
+      (dim(g) = O(n^3), polynomial-dimensional dynamical Lie algebra mitigating exponential
+      gradient concentration under matching observables).
     """
-    if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(num_qubits, (int, np.integer)) or int(num_qubits) < 1:
+    if (
+        isinstance(num_qubits, (bool, np.bool_))
+        or not isinstance(num_qubits, (int, np.integer))
+        or int(num_qubits) < 1
+    ):
         raise ValidationError("num_qubits must be an integer >= 1.")
-    if isinstance(depth, (bool, np.bool_)) or not isinstance(depth, (int, np.integer)) or int(depth) < 1:
+    if (
+        isinstance(depth, (bool, np.bool_))
+        or not isinstance(depth, (int, np.integer))
+        or int(depth) < 1
+    ):
         raise ValidationError("depth must be an integer >= 1.")
     num_qubits = int(num_qubits)
     depth = int(depth)

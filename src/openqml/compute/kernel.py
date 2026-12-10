@@ -807,9 +807,7 @@ class ComputeKernel:
                 try:
                     from scipy.linalg import svd as _scipy_svd
 
-                    values = _scipy_svd(
-                        matrix, full_matrices=full_matrices, lapack_driver="gesvd"
-                    )
+                    values = _scipy_svd(matrix, full_matrices=full_matrices, lapack_driver="gesvd")
                 except Exception:
                     raise NumericalError("Singular-value decomposition did not converge.") from exc
             else:

@@ -24,7 +24,9 @@ _VALID_SINGLE_QUBIT_OPS = ("rx", "ry", "rz", "identity")
 _VALID_ENTANGLER_OPS = ("cx_ring", "cx_linear", "cz_ring", "rzz_ring")
 _VALID_TAU_SCHEDULES = ("exponential", "linear", "cosine")
 _VALID_PRUNE_STRATEGIES = ("magnitude", "fisher", "gradient", "hybrid")
-_ROTATION_GATES = frozenset({"rx", "ry", "rz", "rxx", "ryy", "rzz", "p", "u", "crx", "cry", "crz", "cp"})
+_ROTATION_GATES = frozenset(
+    {"rx", "ry", "rz", "rxx", "ryy", "rzz", "p", "u", "crx", "cry", "crz", "cp"}
+)
 
 ObservableType = PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian
 
@@ -41,7 +43,8 @@ def _validate_observable(observable: Any, n_qubits: int) -> ObservableType:
         return PauliString("Z" * n_qubits)
     if not isinstance(observable, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
         raise ValidationError(
-            "observable must be a PauliString, Hamiltonian, SparsePauliString, or SparseHamiltonian."
+            "observable must be a PauliString, Hamiltonian, SparsePauliString, or "
+            "SparseHamiltonian."
         )
     return observable
 
@@ -101,21 +104,41 @@ class QNASConfig:
     seed: int | None = 42
 
     def __post_init__(self) -> None:
-        if isinstance(self.n_qubits, bool) or not isinstance(self.n_qubits, int) or self.n_qubits < 1:
+        if (
+            isinstance(self.n_qubits, bool)
+            or not isinstance(self.n_qubits, int)
+            or self.n_qubits < 1
+        ):
             raise ValidationError("n_qubits must be an integer >= 1.")
-        if isinstance(self.n_layers, bool) or not isinstance(self.n_layers, int) or self.n_layers < 1:
+        if (
+            isinstance(self.n_layers, bool)
+            or not isinstance(self.n_layers, int)
+            or self.n_layers < 1
+        ):
             raise ValidationError("n_layers must be an integer >= 1.")
-        if not self.single_qubit_ops or any(op not in _VALID_SINGLE_QUBIT_OPS for op in self.single_qubit_ops):
-            raise ValidationError(f"single_qubit_ops must be a non-empty subset of {_VALID_SINGLE_QUBIT_OPS}.")
+        if not self.single_qubit_ops or any(
+            op not in _VALID_SINGLE_QUBIT_OPS for op in self.single_qubit_ops
+        ):
+            raise ValidationError(
+                f"single_qubit_ops must be a non-empty subset of {_VALID_SINGLE_QUBIT_OPS}."
+            )
         if len(set(self.single_qubit_ops)) != len(self.single_qubit_ops):
             raise ValidationError("single_qubit_ops must not contain duplicates.")
-        if not self.entangler_ops or any(op not in _VALID_ENTANGLER_OPS for op in self.entangler_ops):
-            raise ValidationError(f"entangler_ops must be a non-empty subset of {_VALID_ENTANGLER_OPS}.")
+        if not self.entangler_ops or any(
+            op not in _VALID_ENTANGLER_OPS for op in self.entangler_ops
+        ):
+            raise ValidationError(
+                f"entangler_ops must be a non-empty subset of {_VALID_ENTANGLER_OPS}."
+            )
         if len(set(self.entangler_ops)) != len(self.entangler_ops):
             raise ValidationError("entangler_ops must not contain duplicates.")
         if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
             raise ValidationError("steps must be an integer >= 1.")
-        if isinstance(self.inner_steps, bool) or not isinstance(self.inner_steps, int) or self.inner_steps < 1:
+        if (
+            isinstance(self.inner_steps, bool)
+            or not isinstance(self.inner_steps, int)
+            or self.inner_steps < 1
+        ):
             raise ValidationError("inner_steps must be an integer >= 1.")
         for name, val in (
             ("lr_theta", self.lr_theta),
@@ -143,7 +166,9 @@ class QNASConfig:
             or not isinstance(self.seed, (int, np.integer))
             or int(self.seed) < 0
         ):
-            raise ValidationError(f"seed must be a non-negative integer or None; got {self.seed!r}.")
+            raise ValidationError(
+                f"seed must be a non-negative integer or None; got {self.seed!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -293,9 +318,7 @@ class DifferentiableQuantumNAS:
                 x_name = f"__x_{q}"
                 if x_name in c_params:
                     b[x_name] = (
-                        float(X[i, q % n_feats])
-                        if n_feats <= n_q
-                        else float(np.mean(X[i, q::n_q]))
+                        float(X[i, q % n_feats]) if n_feats <= n_q else float(np.mean(X[i, q::n_q]))
                     )
             batch.append(b)
         return batch
@@ -353,7 +376,7 @@ class DifferentiableQuantumNAS:
             dL_dy = np.ones(1, dtype=float)
         else:
             diff = y_hat - y
-            loss = float(np.mean(diff ** 2))
+            loss = float(np.mean(diff**2))
             dL_dy = (2.0 / float(n_samples)) * diff
 
         if self.config.l2_reg > 0.0:
@@ -364,7 +387,7 @@ class DifferentiableQuantumNAS:
         grad_p_1q = np.zeros_like(probs_1q)
         grad_p_ent = np.zeros_like(probs_ent)
 
-        for (kind, idx, _), cand_records in zip(slots, slot_exps):
+        for (kind, idx, _), cand_records in zip(slots, slot_exps, strict=False):
             for k, circ, prob, exps in cand_records:
                 g_p = float(np.dot(dL_dy, exps)) / float(num_slots)
                 if kind == "1q":
@@ -376,7 +399,9 @@ class DifferentiableQuantumNAS:
                     trainable_params = [p for p in circ.parameters if p in self.theta]
                     if trainable_params:
                         batch = self._make_bindings_batch(X, circ)
-                        cotangents = [[float(dL_dy[i] * prob / float(num_slots))] for i in range(n_samples)]
+                        cotangents = [
+                            [float(dL_dy[i] * prob / float(num_slots))] for i in range(n_samples)
+                        ]
                         vjp = np.asarray(
                             adjoint_vjp(
                                 circ,
@@ -409,7 +434,11 @@ class DifferentiableQuantumNAS:
         observable: ObservableType | None = None,
     ) -> QNASReport:
         """Run bilevel DARTS-style architecture search and return ``QNASReport``."""
-        obs = self.observable if observable is None else _validate_observable(observable, self.config.n_qubits)
+        obs = (
+            self.observable
+            if observable is None
+            else _validate_observable(observable, self.config.n_qubits)
+        )
 
         if (X_train is None) != (y_train is None):
             raise ValidationError("X_train and y_train must both be provided or both be None.")
@@ -433,7 +462,9 @@ class DifferentiableQuantumNAS:
             else:
                 x_va, y_va = _validate_dataset(X_val, y_val, "val")
                 if x_va.shape[1] != x_tr.shape[1]:
-                    raise ValidationError("X_train and X_val must have the same number of features.")
+                    raise ValidationError(
+                        "X_train and X_val must have the same number of features."
+                    )
         else:
             x_tr = y_tr = x_va = y_va = None
 
@@ -472,8 +503,8 @@ class DifferentiableQuantumNAS:
                 for pname, g in grad_theta.items():
                     m_theta[pname] = beta1 * m_theta[pname] + (1.0 - beta1) * g
                     v_theta[pname] = beta2 * v_theta[pname] + (1.0 - beta2) * (g * g)
-                    m_hat = m_theta[pname] / (1.0 - beta1 ** t_theta)
-                    v_hat = v_theta[pname] / (1.0 - beta2 ** t_theta)
+                    m_hat = m_theta[pname] / (1.0 - beta1**t_theta)
+                    v_hat = v_theta[pname] / (1.0 - beta2**t_theta)
                     self.theta[pname] -= self.config.lr_theta * m_hat / (np.sqrt(v_hat) + eps)
 
             # Outer loop: update architecture logits alpha on validation set
@@ -496,19 +527,19 @@ class DifferentiableQuantumNAS:
 
             t_alpha = step + 1
             m_a1 = beta1 * m_a1 + (1.0 - beta1) * grad_a1
-            v_a1 = beta2 * v_a1 + (1.0 - beta2) * (grad_a1 ** 2)
+            v_a1 = beta2 * v_a1 + (1.0 - beta2) * (grad_a1**2)
             self.alpha_1q -= (
                 self.config.lr_alpha
-                * (m_a1 / (1.0 - beta1 ** t_alpha))
-                / (np.sqrt(v_a1 / (1.0 - beta2 ** t_alpha)) + eps)
+                * (m_a1 / (1.0 - beta1**t_alpha))
+                / (np.sqrt(v_a1 / (1.0 - beta2**t_alpha)) + eps)
             )
 
             m_ae = beta1 * m_ae + (1.0 - beta1) * grad_ae
-            v_ae = beta2 * v_ae + (1.0 - beta2) * (grad_ae ** 2)
+            v_ae = beta2 * v_ae + (1.0 - beta2) * (grad_ae**2)
             self.alpha_ent -= (
                 self.config.lr_alpha
-                * (m_ae / (1.0 - beta1 ** t_alpha))
-                / (np.sqrt(v_ae / (1.0 - beta2 ** t_alpha)) + eps)
+                * (m_ae / (1.0 - beta1**t_alpha))
+                / (np.sqrt(v_ae / (1.0 - beta2**t_alpha)) + eps)
             )
 
             train_losses.append(float(tr_loss))
@@ -521,14 +552,14 @@ class DifferentiableQuantumNAS:
 
         selected_1q = [
             [
-                self.config.single_qubit_ops[int(np.argmax(self.alpha_1q[l, q]))]
+                self.config.single_qubit_ops[int(np.argmax(self.alpha_1q[layer, q]))]
                 for q in range(self.config.n_qubits)
             ]
-            for l in range(self.config.n_layers)
+            for layer in range(self.config.n_layers)
         ]
         selected_ent = [
-            self.config.entangler_ops[int(np.argmax(self.alpha_ent[l]))]
-            for l in range(self.config.n_layers)
+            self.config.entangler_ops[int(np.argmax(self.alpha_ent[layer]))]
+            for layer in range(self.config.n_layers)
         ]
 
         return QNASReport(
@@ -632,11 +663,12 @@ class QuantumCircuitPruner:
         arr = np.asarray(params, dtype=float).reshape(-1)
         if arr.shape[0] != len(c_params):
             raise ValidationError(
-                f"Expected {len(c_params)} parameter values aligned with circuit.parameters; got {arr.shape[0]}."
+                f"Expected {len(c_params)} parameter values aligned with "
+                f"circuit.parameters; got {arr.shape[0]}."
             )
         if not np.all(np.isfinite(arr)):
             raise ValidationError("All parameter values must be finite.")
-        return {name: float(val) for name, val in zip(c_params, arr)}
+        return {name: float(val) for name, val in zip(c_params, arr, strict=False)}
 
     def prune(
         self,
@@ -679,7 +711,7 @@ class QuantumCircuitPruner:
             for j, pname in enumerate(c_params):
                 col = vjp[:, j]
                 grad_mag_map[pname] = float(np.mean(np.abs(col)))
-                fisher_map[pname] = float(np.mean(col ** 2))
+                fisher_map[pname] = float(np.mean(col**2))
 
         kept_indices: list[int] = []
         pruned_indices: list[int] = []
@@ -723,20 +755,25 @@ class QuantumCircuitPruner:
                 score = max_angle
                 should_prune = max_angle <= self.angle_threshold
             elif self.strategy == "gradient":
-                score = max_angle * max(max_grad, 1e-12) if max_angle > self.angle_threshold else 0.0
+                score = (
+                    max_angle * max(max_grad, 1e-12) if max_angle > self.angle_threshold else 0.0
+                )
                 should_prune = (max_angle <= self.angle_threshold) or (
-                    max_angle <= 5.0 * self.angle_threshold and max_grad <= self.sensitivity_threshold
+                    max_angle <= 5.0 * self.angle_threshold
+                    and max_grad <= self.sensitivity_threshold
                 )
             elif self.strategy == "fisher":
                 score = max_angle * np.sqrt(max(max_fisher, 0.0))
                 should_prune = (max_angle <= self.angle_threshold) or (
-                    max_angle <= 5.0 * self.angle_threshold and max_fisher <= self.sensitivity_threshold
+                    max_angle <= 5.0 * self.angle_threshold
+                    and max_fisher <= self.sensitivity_threshold
                 )
             else:  # "hybrid"
                 sensitivity = 0.5 * (max_grad + float(np.sqrt(max(max_fisher, 0.0))))
                 score = max_angle * (1.0 + sensitivity)
                 should_prune = (max_angle <= self.angle_threshold) or (
-                    max_angle <= 5.0 * self.angle_threshold and sensitivity <= self.sensitivity_threshold
+                    max_angle <= 5.0 * self.angle_threshold
+                    and sensitivity <= self.sensitivity_threshold
                 )
 
             gate_scores.append(float(score))

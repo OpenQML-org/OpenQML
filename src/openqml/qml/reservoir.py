@@ -10,9 +10,9 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import RLock
-from typing import Optional, Sequence
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -20,7 +20,7 @@ from numpy.typing import ArrayLike, NDArray
 from ..errors import ValidationError
 from ..ir.core import Circuit
 from ..ir.observables import PauliString
-from ..sim.dense import _TensorOps, _evolve_unitary, _expectations_from_state
+from ..sim.dense import _evolve_unitary, _expectations_from_state, _TensorOps
 
 
 @dataclass(frozen=True)
@@ -36,29 +36,66 @@ class ReservoirConfig:
     ridge_alpha: float = 1e-3
     include_pair_corrs: bool = True
     trotter_steps: int = 4
-    seed: Optional[int] = None
+    seed: int | None = None
 
     def __post_init__(self) -> None:
-        if isinstance(self.n_qubits, (bool, np.bool_)) or not isinstance(self.n_qubits, (int, np.integer)) or int(self.n_qubits) < 2:
+        if (
+            isinstance(self.n_qubits, (bool, np.bool_))
+            or not isinstance(self.n_qubits, (int, np.integer))
+            or int(self.n_qubits) < 2
+        ):
             raise ValidationError(f"n_qubits must be an integer >= 2, got {self.n_qubits!r}.")
-        if isinstance(self.input_qubits, (bool, np.bool_)) or not isinstance(self.input_qubits, (int, np.integer)) or not (1 <= int(self.input_qubits) <= int(self.n_qubits)):
+        if (
+            isinstance(self.input_qubits, (bool, np.bool_))
+            or not isinstance(self.input_qubits, (int, np.integer))
+            or not (1 <= int(self.input_qubits) <= int(self.n_qubits))
+        ):
             raise ValidationError(
-                f"input_qubits must be an integer in [1, {self.n_qubits}], got {self.input_qubits!r}."
+                f"input_qubits must be an integer in [1, {self.n_qubits}], got "
+                f"{self.input_qubits!r}."
             )
-        if isinstance(self.leak_rate, (bool, np.bool_)) or not np.isfinite(self.leak_rate) or not (0.0 < self.leak_rate <= 1.0):
+        if (
+            isinstance(self.leak_rate, (bool, np.bool_))
+            or not np.isfinite(self.leak_rate)
+            or not (0.0 < self.leak_rate <= 1.0)
+        ):
             raise ValidationError(f"leak_rate must be in (0, 1], got {self.leak_rate!r}.")
-        if isinstance(self.ridge_alpha, (bool, np.bool_)) or not np.isfinite(self.ridge_alpha) or self.ridge_alpha < 0.0:
+        if (
+            isinstance(self.ridge_alpha, (bool, np.bool_))
+            or not np.isfinite(self.ridge_alpha)
+            or self.ridge_alpha < 0.0
+        ):
             raise ValidationError(f"ridge_alpha must be finite and >= 0, got {self.ridge_alpha!r}.")
         if isinstance(self.dt, (bool, np.bool_)) or not np.isfinite(self.dt) or self.dt <= 0.0:
             raise ValidationError(f"dt must be finite and > 0, got {self.dt!r}.")
-        if isinstance(self.coupling_strength, (bool, np.bool_)) or not np.isfinite(self.coupling_strength):
-            raise ValidationError(f"coupling_strength must be finite, got {self.coupling_strength!r}.")
-        if isinstance(self.transverse_field, (bool, np.bool_)) or not np.isfinite(self.transverse_field):
-            raise ValidationError(f"transverse_field must be finite, got {self.transverse_field!r}.")
-        if isinstance(self.trotter_steps, (bool, np.bool_)) or not isinstance(self.trotter_steps, (int, np.integer)) or int(self.trotter_steps) < 1:
-            raise ValidationError(f"trotter_steps must be an integer >= 1, got {self.trotter_steps!r}.")
-        if self.seed is not None and (isinstance(self.seed, (bool, np.bool_)) or not isinstance(self.seed, (int, np.integer)) or int(self.seed) < 0):
-            raise ValidationError(f"seed must be None or a non-negative integer, got {self.seed!r}.")
+        if isinstance(self.coupling_strength, (bool, np.bool_)) or not np.isfinite(
+            self.coupling_strength
+        ):
+            raise ValidationError(
+                f"coupling_strength must be finite, got {self.coupling_strength!r}."
+            )
+        if isinstance(self.transverse_field, (bool, np.bool_)) or not np.isfinite(
+            self.transverse_field
+        ):
+            raise ValidationError(
+                f"transverse_field must be finite, got {self.transverse_field!r}."
+            )
+        if (
+            isinstance(self.trotter_steps, (bool, np.bool_))
+            or not isinstance(self.trotter_steps, (int, np.integer))
+            or int(self.trotter_steps) < 1
+        ):
+            raise ValidationError(
+                f"trotter_steps must be an integer >= 1, got {self.trotter_steps!r}."
+            )
+        if self.seed is not None and (
+            isinstance(self.seed, (bool, np.bool_))
+            or not isinstance(self.seed, (int, np.integer))
+            or int(self.seed) < 0
+        ):
+            raise ValidationError(
+                f"seed must be None or a non-negative integer, got {self.seed!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -73,7 +110,9 @@ class ReservoirForecastResult:
     effective_memory_capacity: float
 
 
-def _pauli_op_on_qubit(pauli: NDArray[np.complex128], qubit: int, n_qubits: int) -> NDArray[np.complex128]:
+def _pauli_op_on_qubit(
+    pauli: NDArray[np.complex128], qubit: int, n_qubits: int
+) -> NDArray[np.complex128]:
     eye = np.eye(2, dtype=np.complex128)
     op = np.array([[1.0 + 0.0j]], dtype=np.complex128)
     for q in range(n_qubits):
@@ -152,7 +191,7 @@ class QuantumReservoirComputer:
         ridge_alpha: float = 1e-3,
         include_pair_corrs: bool = True,
         trotter_steps: int = 4,
-        seed: Optional[int] = None,
+        seed: int | None = None,
     ) -> None:
         self.config = ReservoirConfig(
             n_qubits=n_qubits,
@@ -188,8 +227,8 @@ class QuantumReservoirComputer:
         else:
             self._init_circuit_observables()
 
-        self._W_out: Optional[NDArray[np.float64]] = None
-        self._intercept: Optional[NDArray[np.float64]] = None
+        self._W_out: NDArray[np.float64] | None = None
+        self._intercept: NDArray[np.float64] | None = None
         self._feature_rank: int = 0
         self._memory_capacity: float = 0.0
         self._target_dim: int = 1
@@ -390,13 +429,18 @@ class QuantumReservoirComputer:
             )
             return feats
 
-    def _step_local(self, state: dict[str, object], u_t: NDArray[np.float64]) -> NDArray[np.float64]:
+    def _step_local(
+        self, state: dict[str, object], u_t: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
         if self._exact_mode:
             rho_next, feats = self._step_exact_with_state(state["rho"], u_t)  # type: ignore[arg-type]
             state["rho"] = rho_next
             return feats
         psi_next, phi_next, feats = self._step_circuit_with_state(
-            state["psi"], state["phi_prev"], state["rng"], u_t  # type: ignore[arg-type]
+            state["psi"],
+            state["phi_prev"],
+            state["rng"],
+            u_t,  # type: ignore[arg-type]
         )
         state["psi"] = psi_next
         state["phi_prev"] = phi_next
@@ -405,7 +449,9 @@ class QuantumReservoirComputer:
     def _step(self, u_t: NDArray[np.float64]) -> NDArray[np.float64]:
         return self._step_exact(u_t) if self._exact_mode else self._step_circuit(u_t)
 
-    def _rollout_features(self, X: NDArray[np.float64], *, reset: bool = True) -> NDArray[np.float64]:
+    def _rollout_features(
+        self, X: NDArray[np.float64], *, reset: bool = True
+    ) -> NDArray[np.float64]:
         with self._lock:
             if reset:
                 self.reset()
@@ -435,10 +481,10 @@ class QuantumReservoirComputer:
     def fit(
         self,
         series_or_X: ArrayLike,
-        targets: Optional[ArrayLike] = None,
+        targets: ArrayLike | None = None,
         *,
         washout: int = 10,
-    ) -> "QuantumReservoirComputer":
+    ) -> QuantumReservoirComputer:
         """Drive the quantum reservoir and solve closed-form Tikhonov readout."""
         arr = np.asarray(series_or_X, dtype=np.float64)
         if not np.all(np.isfinite(arr)):
@@ -476,9 +522,16 @@ class QuantumReservoirComputer:
             else:
                 raise ValidationError(f"Expected 1D or 2D targets, got shape {Y_arr.shape}.")
             if X.shape[0] != Y.shape[0]:
-                raise ValidationError(f"Sample mismatch: X has {X.shape[0]}, targets has {Y.shape[0]}.")
+                raise ValidationError(
+                    f"Sample mismatch: X has {X.shape[0]}, targets has {Y.shape[0]}."
+                )
 
-        if isinstance(washout, (bool, np.bool_)) or not isinstance(washout, (int, np.integer)) or int(washout) < 0 or int(washout) >= X.shape[0]:
+        if (
+            isinstance(washout, (bool, np.bool_))
+            or not isinstance(washout, (int, np.integer))
+            or int(washout) < 0
+            or int(washout) >= X.shape[0]
+        ):
             raise ValidationError(f"washout={washout!r} invalid for {X.shape[0]} samples.")
         washout = int(washout)
 
@@ -517,7 +570,7 @@ class QuantumReservoirComputer:
         seed_series: ArrayLike,
         horizon: int = 20,
         *,
-        ground_truth: Optional[ArrayLike] = None,
+        ground_truth: ArrayLike | None = None,
     ) -> ReservoirForecastResult:
         """Warm up on seed_series and roll out closed-loop autoregressive predictions."""
         with self._lock:
@@ -529,7 +582,11 @@ class QuantumReservoirComputer:
             memory_capacity = self._memory_capacity
         if W_out is None or intercept is None:
             raise ValidationError("QuantumReservoirComputer must be fitted before prediction.")
-        if isinstance(horizon, (bool, np.bool_)) or not isinstance(horizon, (int, np.integer)) or int(horizon) < 1:
+        if (
+            isinstance(horizon, (bool, np.bool_))
+            or not isinstance(horizon, (int, np.integer))
+            or int(horizon) < 1
+        ):
             raise ValidationError(f"horizon must be an integer >= 1, got {horizon!r}.")
         horizon = int(horizon)
 

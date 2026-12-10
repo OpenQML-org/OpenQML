@@ -1,10 +1,12 @@
-"""Pauli-Propagation fast Heisenberg-picture expectation simulator (Rudolph et al., PRX Quantum 2026)."""
+"""Pauli-Propagation fast Heisenberg-picture expectation simulator (Rudolph et al., PRX Quantum
+2026).
+"""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 
 import numpy as np
 
@@ -83,7 +85,9 @@ class PauliPropagationPlan:
         self.depolarizing_rate = float(depolarizing_rate)
         self._init_map = self._parse_observable(observable)
 
-    def _parse_observable(self, observable: PauliString | Hamiltonian | str) -> dict[tuple[int, int], float]:
+    def _parse_observable(
+        self, observable: PauliString | Hamiltonian | str
+    ) -> dict[tuple[int, int], float]:
         if isinstance(observable, str):
             observable = PauliString(observable)
         if not isinstance(observable, (PauliString, Hamiltonian)):
@@ -93,7 +97,8 @@ class PauliPropagationPlan:
         for t in terms:
             if len(t.paulis) != self.num_qubits:
                 raise ValidationError(
-                    f"Observable length {len(t.paulis)} does not match circuit qubits {self.num_qubits}."
+                    f"Observable length {len(t.paulis)} does not match circuit qubits "
+                    f"{self.num_qubits}."
                 )
             if abs(np.imag(t.coefficient)) > 1e-12:
                 raise ValidationError("PauliPropagationPlan requires Hermitian observables.")
@@ -106,7 +111,9 @@ class PauliPropagationPlan:
     def _truncate(
         self, cur: dict[tuple[int, int], float]
     ) -> tuple[dict[tuple[int, int], float], float, float, int]:
-        """Apply (tau, w_max, max_terms) truncation and return (kept, l2_sq_drop, l1_drop, n_dropped)."""
+        """Apply (tau, w_max, max_terms) truncation and return (kept, l2_sq_drop, l1_drop,
+        n_dropped).
+        """
         kept: dict[tuple[int, int], float] = {}
         drop_l2_sq = 0.0
         drop_l1 = 0.0
@@ -125,7 +132,7 @@ class PauliPropagationPlan:
         if len(kept) > self.max_terms:
             # Drop smallest-|c_P| tail into certified error budget
             items = sorted(kept.items(), key=lambda kv: abs(kv[1]), reverse=True)
-            for k, v in items[self.max_terms :]:
+            for _, v in items[self.max_terms :]:
                 drop_l2_sq += v * v
                 drop_l1 += abs(v)
                 n_dropped += 1
@@ -178,12 +185,16 @@ class PauliPropagationPlan:
         if name in {"id", "barrier"}:
             return cur, False
         if name == "rx":
-            return self._apply_rot(cur, (1 << op.qubits[0], 0), _eval_angle(op.params[0], bindings)), True
+            return self._apply_rot(
+                cur, (1 << op.qubits[0], 0), _eval_angle(op.params[0], bindings)
+            ), True
         if name == "ry":
             q = op.qubits[0]
             return self._apply_rot(cur, (1 << q, 1 << q), _eval_angle(op.params[0], bindings)), True
         if name in {"rz", "p"}:
-            return self._apply_rot(cur, (0, 1 << op.qubits[0]), _eval_angle(op.params[0], bindings)), True
+            return self._apply_rot(
+                cur, (0, 1 << op.qubits[0]), _eval_angle(op.params[0], bindings)
+            ), True
         if name == "x":
             return self._apply_rot(cur, (1 << op.qubits[0], 0), math.pi), False
         if name == "y":
@@ -223,7 +234,9 @@ class PauliPropagationPlan:
                 xc, zc = (xm >> c) & 1, (zm >> c) & 1
                 xt, zt = (xm >> t) & 1, (zm >> t) & 1
                 sign = -1.0 if (xc and zt and not (xt ^ zc)) else 1.0
-                nxt[(xm ^ (xc << t), zm ^ (zt << c))] = nxt.get((xm ^ (xc << t), zm ^ (zt << c)), 0.0) + sign * coeff
+                nxt[(xm ^ (xc << t), zm ^ (zt << c))] = (
+                    nxt.get((xm ^ (xc << t), zm ^ (zt << c)), 0.0) + sign * coeff
+                )
             return nxt, False
         if name == "cz":
             c, t = op.qubits
@@ -269,18 +282,24 @@ class PauliPropagationPlan:
             return nxt, False
         if name == "rxx":
             q0, q1 = op.qubits
-            return self._apply_rot(cur, ((1 << q0) | (1 << q1), 0), _eval_angle(op.params[0], bindings)), True
+            return self._apply_rot(
+                cur, ((1 << q0) | (1 << q1), 0), _eval_angle(op.params[0], bindings)
+            ), True
         if name == "ryy":
             q0, q1 = op.qubits
             m = (1 << q0) | (1 << q1)
             return self._apply_rot(cur, (m, m), _eval_angle(op.params[0], bindings)), True
         if name == "rzz":
             q0, q1 = op.qubits
-            return self._apply_rot(cur, (0, (1 << q0) | (1 << q1)), _eval_angle(op.params[0], bindings)), True
+            return self._apply_rot(
+                cur, (0, (1 << q0) | (1 << q1)), _eval_angle(op.params[0], bindings)
+            ), True
         raise ValidationError(f"PauliPropagationPlan does not support gate {name!r}.")
 
     def run(self, bindings: Mapping[str, float] | None = None) -> PauliPropagationResult:
-        """Back-propagate the observable and evaluate <0...0| U^dag O U |0...0> with error certificates."""
+        """Back-propagate the observable and evaluate <0...0| U^dag O U |0...0> with error
+        certificates.
+        """
         bind = {} if bindings is None else dict(bindings)
         cur, init_l2_sq, init_l1, init_nd = self._truncate(dict(self._init_map))
         peak = max(len(self._init_map), len(cur))
@@ -298,8 +317,7 @@ class PauliPropagationPlan:
                 for q in op.qubits:
                     qmask |= 1 << q
                 cur = {
-                    k: v * (damp ** (((k[0] | k[1]) & qmask).bit_count()))
-                    for k, v in cur.items()
+                    k: v * (damp ** (((k[0] | k[1]) & qmask).bit_count())) for k, v in cur.items()
                 }
             cur, branched = self._step_op(cur, op, bind)
             peak = max(peak, len(cur))

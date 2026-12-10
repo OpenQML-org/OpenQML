@@ -98,7 +98,9 @@ _MODIFIER_BASE_BASIS = _ALL_1Q_CLIFFORD_ROT | frozenset({"cx"})
 _QASM2_BASIS = _ALL_1Q_CLIFFORD_ROT | frozenset(
     {"u", "cx", "cy", "cz", "swap", "ccx", "measure", "reset", "barrier"}
 )
-_QASM3_BASIS = _QASM2_BASIS | frozenset({"if_else", "while_loop", "break_loop", "continue_loop", "classical_set"})
+_QASM3_BASIS = _QASM2_BASIS | frozenset(
+    {"if_else", "while_loop", "break_loop", "continue_loop", "classical_set"}
+)
 _QIR_BASIS = _ALL_1Q_CLIFFORD_ROT | frozenset(
     {"cx", "cz", "swap", "measure", "reset", "barrier", "if_else"}
 )
@@ -113,9 +115,12 @@ _TARGET_LEGAL_BASIS: dict[str, frozenset[str]] = {
     "openqasm2": _QASM2_BASIS,
     "openqasm3": _QASM3_BASIS,
     "qir": _QIR_BASIS,
-    "qiskit": _QASM3_BASIS | {"sxdg", "rxx", "ryy", "rzz", "iswap", "cp", "crx", "cry", "crz", "ch", "cswap", "unitary"},
-    "cirq": _QASM2_BASIS | {"rxx", "ryy", "rzz", "iswap", "cswap", "unitary", "if_else", "while_loop"},
-    "pennylane": _QASM2_BASIS | {"rxx", "ryy", "rzz", "iswap", "cp", "crx", "cry", "crz", "cswap", "unitary"},
+    "qiskit": _QASM3_BASIS
+    | {"sxdg", "rxx", "ryy", "rzz", "iswap", "cp", "crx", "cry", "crz", "ch", "cswap", "unitary"},
+    "cirq": _QASM2_BASIS
+    | {"rxx", "ryy", "rzz", "iswap", "cswap", "unitary", "if_else", "while_loop"},
+    "pennylane": _QASM2_BASIS
+    | {"rxx", "ryy", "rzz", "iswap", "cp", "crx", "cry", "crz", "cswap", "unitary"},
 }
 
 _JSON_IR_SCHEMAS = frozenset({"openqml.universal_ir", "openqml.ir", "openqml.portable_program"})
@@ -304,9 +309,7 @@ def _append_1q_zyz(ops: list[Operation], q: int, mat: np.ndarray, *, atol: float
         ops.append(Operation("rz", (q,), (beta,)))
 
 
-def _synthesize_2q_unitary(
-    mat: np.ndarray, q0: int, q1: int, *, atol: float
-) -> list[Operation]:
+def _synthesize_2q_unitary(mat: np.ndarray, q0: int, q1: int, *, atol: float) -> list[Operation]:
     """Exact pure-NumPy KAK + ZYZ synthesis of any 4x4 unitary into {rz, ry, rx, h, cx}."""
     kd = kak_decompose(mat)
     cx_w, cy_w, cz_w = kd.coordinates
@@ -464,7 +467,9 @@ def _lower_operation(
     if op.kraus is not None:
         raise ValidationError(f"Operation {name!r} with Kraus operators cannot be lowered.")
     if op.condition is not None and name != "if_else":
-        raise ValidationError(f"Classically conditioned operation {name!r} is not supported without if_else.")
+        raise ValidationError(
+            f"Classically conditioned operation {name!r} is not supported without if_else."
+        )
     if op.blocks and name != "if_else":
         raise ValidationError(f"Operation {name!r} with control blocks cannot be lowered.")
     if name == "if_else" and "if_else" in legal_basis:
@@ -737,12 +742,7 @@ def _lower_circuit_to_dialect(
             else:
                 out_ops.append(op)
             continue
-        if (
-            op.name in legal_basis
-            and op.kraus is None
-            and op.condition is None
-            and not op.blocks
-        ):
+        if op.name in legal_basis and op.kraus is None and op.condition is None and not op.blocks:
             out_ops.append(op)
             continue
         l_ops, l_names = _lower_operation(op, legal_basis, atol=atol)
@@ -768,6 +768,7 @@ def _lower_circuit_to_dialect(
 
 
 # OpenQASM 3.0 / 3.1 Gate-Modifier & ECR Preprocessor
+
 
 def _eval_numeric_expr(expr: str) -> float:
     import ast
@@ -798,7 +799,9 @@ def _eval_numeric_expr(expr: str) -> float:
 
     def _visit(node: ast.AST, depth: int = 0) -> float:
         if depth > 64:
-            raise ValidationError("Numeric expression in modifier/angle exceeds maximum nesting depth (64).")
+            raise ValidationError(
+                "Numeric expression in modifier/angle exceeds maximum nesting depth (64)."
+            )
         if isinstance(node, ast.Expression):
             return _visit(node.body, depth + 1)
         if isinstance(node, ast.Constant):
@@ -836,7 +839,9 @@ def _eval_numeric_expr(expr: str) -> float:
     except (ZeroDivisionError, OverflowError, ValueError, TypeError, RecursionError) as exc:
         raise ValidationError(f"Invalid numeric expression in modifier/angle: {expr!r}.") from exc
     if not math.isfinite(val):
-        raise ValidationError(f"Modifier expression must evaluate to a finite real number: {expr!r}.")
+        raise ValidationError(
+            f"Modifier expression must evaluate to a finite real number: {expr!r}."
+        )
     return val
 
 
@@ -930,7 +935,8 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 raise ValidationError(f"Unknown qubit register {rname!r} in modified gate.")
             if idx < 0 or idx >= qreg_sizes[rname]:
                 raise ValidationError(
-                    f"Qubit index {idx} out of range for register {rname!r} of size {qreg_sizes[rname]}."
+                    f"Qubit index {idx} out of range for register {rname!r} of size "
+                    f"{qreg_sizes[rname]}."
                 )
             return qreg_offsets[rname] + idx
         if tok in qreg_offsets:
@@ -1000,7 +1006,8 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                     nc_val = _eval_numeric_expr(mm.group(2))
                     if abs(nc_val - round(nc_val)) > 1e-9 or int(round(nc_val)) < 1:
                         raise ValidationError(
-                            f"{mm.group(1)} modifier requires a positive integer control count; got {mm.group(2)!r}."
+                            f"{mm.group(1)} modifier requires a positive integer "
+                            f"control count; got {mm.group(2)!r}."
                         )
                     nc = int(round(nc_val))
                 else:
@@ -1018,7 +1025,9 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             raise ValidationError(f"Invalid gate call in modified statement: {gate_call!r}.")
         gname = mg.group(1).lower()
         if gname in _NON_UNITARY_OPS or gname == "barrier":
-            raise ValidationError(f"Gate modifier cannot be applied to non-unitary operation {gname!r}.")
+            raise ValidationError(
+                f"Gate modifier cannot be applied to non-unitary operation {gname!r}."
+            )
         params = (
             tuple(_eval_numeric_expr(a) for a in mg.group(2).split(",") if a.strip())
             if mg.group(2) is not None
@@ -1029,7 +1038,8 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             raise ValidationError(f"Duplicate qubit wire in modified gate {gname!r}: {all_q}.")
         if len(all_q) <= total_ctrl_wires:
             raise ValidationError(
-                f"Gate {gname!r} with {total_ctrl_wires} control(s) received only {len(all_q)} qubit(s)."
+                f"Gate {gname!r} with {total_ctrl_wires} control(s) received only "
+                f"{len(all_q)} qubit(s)."
             )
         ctrl_wires = tuple(all_q[:total_ctrl_wires])
         tgt_wires = tuple(all_q[total_ctrl_wires:])
@@ -1039,7 +1049,9 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             lowered_ops = lowerer.lower_operation(base_op, modifiers, control_wires=ctrl_wires)
         else:
             if gname == "ecr":
-                base_ops = _synthesize_2q_unitary(_ECR_MATRIX, tgt_wires[0], tgt_wires[1], atol=atol)
+                base_ops = _synthesize_2q_unitary(
+                    _ECR_MATRIX, tgt_wires[0], tgt_wires[1], atol=atol
+                )
             else:
                 base_ops, _ = _lower_operation(
                     Operation(gname, tgt_wires, params),
@@ -1047,7 +1059,9 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                     atol=atol,
                 )
             sub = Circuit(max(all_q) + 1, operations=tuple(base_ops))
-            lowered_ops = list(lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires).operations)
+            lowered_ops = list(
+                lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires).operations
+            )
 
         out_lines.extend(indent + _fmt_op(o) for o in lowered_ops)
 
@@ -1055,6 +1069,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
 
 
 # Lightweight QIR -> OpenQML IR Parser (for roundtrip verification)
+
 
 def _parse_qir_to_ir(qir_text: str) -> Circuit:
     """Parse canonical OpenQML QIR LLVM-IR text back into an OpenQML Circuit."""
@@ -1069,7 +1084,9 @@ def _parse_qir_to_ir(qir_text: str) -> Circuit:
         if not s:
             continue
         if s.startswith("br i1 ") or "@__quantum__rt__read_result" in s:
-            raise ValidationError("Adaptive QIR control flow cannot be parsed into a flat static Circuit.")
+            raise ValidationError(
+                "Adaptive QIR control flow cannot be parsed into a flat static Circuit."
+            )
         if not s.startswith("call void @__quantum__qis__"):
             continue
         m_fn = _QIR_CALL_RE.match(s)
@@ -1078,9 +1095,7 @@ def _parse_qir_to_ir(qir_text: str) -> Circuit:
         fn_name, args_str = m_fn.group(1), m_fn.group(2)
         q_idxs = [int(x) for x in _QIR_QUBIT_RE.findall(args_str)]
         r_idxs = (
-            [int(x) for x in _QIR_RESULT_RE.findall(args_str)]
-            if "%Result*" in args_str
-            else []
+            [int(x) for x in _QIR_RESULT_RE.findall(args_str)] if "%Result*" in args_str else []
         )
         for qi in q_idxs:
             if qi > max_q:
@@ -1094,7 +1109,9 @@ def _parse_qir_to_ir(qir_text: str) -> Circuit:
             ops.append(Operation(_QIR_QIS_1Q[fn_name], (q_idxs[0],)))
         elif fn_name in _QIR_QIS_ROT:
             if len(q_idxs) != 1 or r_idxs:
-                raise ValidationError(f"Invalid qubit/result arity in QIR rotation instruction: {s!r}.")
+                raise ValidationError(
+                    f"Invalid qubit/result arity in QIR rotation instruction: {s!r}."
+                )
             m_ang = _QIR_DOUBLE_RE.search(args_str)
             if not m_ang:
                 raise ValidationError(f"Could not parse rotation angle in QIR line: {s!r}.")
@@ -1117,6 +1134,7 @@ def _parse_qir_to_ir(qir_text: str) -> Circuit:
 
 # JSON-IR Serialization / Deserialization
 
+
 def to_json_ir(
     program: Any,
     *,
@@ -1125,7 +1143,9 @@ def to_json_ir(
     as_dict: bool = False,
 ) -> str | dict[str, Any]:
     """Serialize any supported quantum program into lossless Universal JSON-IR."""
-    if isinstance(program, Circuit) and (source is None or _normalize_dialect(source, label="source") == "openqml"):
+    if isinstance(program, Circuit) and (
+        source is None or _normalize_dialect(source, label="source") == "openqml"
+    ):
         circuit = program
     else:
         converter = UniversalConverter()
@@ -1162,20 +1182,30 @@ def from_json_ir(
     schema = data.get("schema")
     if schema == "openqml.universal_ir":
         version = data.get("version")
-        if isinstance(version, bool) or version != 1 or not isinstance(data.get("circuit"), Mapping):
+        if (
+            isinstance(version, bool)
+            or version != 1
+            or not isinstance(data.get("circuit"), Mapping)
+        ):
             raise ValidationError("Invalid openqml.universal_ir payload version or circuit field.")
         circuit = Circuit.from_dict(dict(data["circuit"]))
         if "num_qubits" in data:
             nq = data["num_qubits"]
             if isinstance(nq, bool) or not isinstance(nq, int) or nq != circuit.num_qubits:
                 raise ValidationError(
-                    f"openqml.universal_ir num_qubits ({nq!r}) does not match circuit.num_qubits ({circuit.num_qubits})."
+                    f"openqml.universal_ir num_qubits ({nq!r}) does not match "
+                    f"circuit.num_qubits ({circuit.num_qubits})."
                 )
         if "num_clbits" in data:
             nc_bits = data["num_clbits"]
-            if isinstance(nc_bits, bool) or not isinstance(nc_bits, int) or nc_bits != circuit.num_clbits:
+            if (
+                isinstance(nc_bits, bool)
+                or not isinstance(nc_bits, int)
+                or nc_bits != circuit.num_clbits
+            ):
                 raise ValidationError(
-                    f"openqml.universal_ir num_clbits ({nc_bits!r}) does not match circuit.num_clbits ({circuit.num_clbits})."
+                    f"openqml.universal_ir num_clbits ({nc_bits!r}) does not match "
+                    f"circuit.num_clbits ({circuit.num_clbits})."
                 )
         return circuit
     if schema == "openqml.portable_program":
@@ -1188,6 +1218,7 @@ def from_json_ir(
 
 
 # UniversalConverter & Functional Entry Point
+
 
 def _bind_validated(circuit: Circuit, bindings: Mapping[str, float]) -> Circuit:
     bmap = _require_mapping(bindings, "bindings")
@@ -1216,7 +1247,12 @@ class UniversalConverter:
         fidelity_threshold: float = 1.0 - 1e-8,
         allow_fallback: bool = True,
     ) -> None:
-        if isinstance(atol, bool) or not isinstance(atol, (int, float)) or atol <= 0 or not math.isfinite(atol):
+        if (
+            isinstance(atol, bool)
+            or not isinstance(atol, (int, float))
+            or atol <= 0
+            or not math.isfinite(atol)
+        ):
             raise ValidationError("atol must be a finite positive float.")
         if (
             isinstance(fidelity_threshold, bool)
@@ -1245,8 +1281,7 @@ class UniversalConverter:
                 try:
                     parsed = load_json(stripped, 8_000_000, label="Dialect detection")
                     if isinstance(parsed, dict) and (
-                        parsed.get("schema") in _JSON_IR_SCHEMAS
-                        or "operations" in parsed
+                        parsed.get("schema") in _JSON_IR_SCHEMAS or "operations" in parsed
                     ):
                         return "json_ir"
                 except (ValidationError, ValueError, RecursionError):
@@ -1257,12 +1292,12 @@ class UniversalConverter:
                 cleaned = clean_source(program)
                 ver = validate_header(cleaned)
                 return "openqasm2" if ver == 2 else "openqasm3"
-            except ConversionError:
+            except ConversionError as exc:
                 if _QASM3_HEURISTIC_RE.search(program):
                     return "openqasm3"
                 if _QASM2_HEURISTIC_RE.search(program):
                     return "openqasm2"
-                raise ValidationError("Could not detect dialect from string input.")
+                raise ValidationError("Could not detect dialect from string input.") from exc
 
         modules = tuple(base.__module__ for base in type(program).__mro__)
         if any(m.startswith("qiskit") for m in modules):
@@ -1273,7 +1308,7 @@ class UniversalConverter:
             return "pennylane"
 
         # Duck-typed external objects
-        if hasattr(program, "circuit") and isinstance(getattr(program, "circuit"), Circuit):
+        if hasattr(program, "circuit") and isinstance(program.circuit, Circuit):
             return "openqml"
         if hasattr(program, "to_qasm") or hasattr(program, "qasm"):
             if hasattr(program, "moments") or hasattr(program, "all_qubits"):
@@ -1427,7 +1462,9 @@ class UniversalConverter:
                 if getattr(res, "parameter_map", None):
                     param_map = dict(res.parameter_map)
                     for orig_p, new_p in param_map.items():
-                        notes.append(f"Parameter {orig_p!r} renamed to {new_p!r} for {tgt_dialect}.")
+                        notes.append(
+                            f"Parameter {orig_p!r} renamed to {new_p!r} for {tgt_dialect}."
+                        )
             except ConversionError as exc:
                 raise ValidationError(str(exc)) from exc
         elif tgt_dialect in {"qiskit", "cirq", "pennylane"}:
@@ -1438,13 +1475,12 @@ class UniversalConverter:
                 output = res.value
             except (MissingDependencyError, ImportError, RuntimeError, SystemError, OSError) as exc:
                 if not self.allow_fallback:
-                    raise MissingDependencyError(
-                        f"Cannot export to {tgt_dialect}: {exc}"
-                    ) from exc
+                    raise MissingDependencyError(f"Cannot export to {tgt_dialect}: {exc}") from exc
                 output = PortableProgram(lowered, tgt_dialect)
                 fallback_used = "portable_program"
                 notes.append(
-                    f"Fallback: {tgt_dialect} runtime unavailable ({type(exc).__name__}); returned PortableProgram."
+                    f"Fallback: {tgt_dialect} runtime unavailable ("
+                    f"{type(exc).__name__}); returned PortableProgram."
                 )
         else:
             raise ValidationError(f"Unsupported target dialect {tgt_dialect!r}.")
@@ -1471,7 +1507,10 @@ class UniversalConverter:
         if source_ir.parameters:
             return False, None, None
 
-        if target_dialect == "qir" and (source_ir.has_runtime_control or any(op.name == "if_else" for _, op in source_ir.walk_operations())):
+        if target_dialect == "qir" and (
+            source_ir.has_runtime_control
+            or any(op.name == "if_else" for _, op in source_ir.walk_operations())
+        ):
             return False, None, None
         if isinstance(output, PortableProgram):
             rt_circuit = output.circuit

@@ -183,9 +183,17 @@ def haar_fidelity_bin_probs(num_qubits: int, num_bins: int = 75) -> np.ndarray:
     For Hilbert space dimension d = 2^n, P_Haar(F) = (d - 1)(1 - F)^(d - 2),
     so the exact integral over [a, b] is (1 - a)^(d - 1) - (1 - b)^(d - 1).
     """
-    if isinstance(num_qubits, (bool, np.bool_)) or not isinstance(num_qubits, (int, np.integer)) or int(num_qubits) < 1:
+    if (
+        isinstance(num_qubits, (bool, np.bool_))
+        or not isinstance(num_qubits, (int, np.integer))
+        or int(num_qubits) < 1
+    ):
         raise ValidationError("num_qubits must be an integer >= 1.")
-    if isinstance(num_bins, (bool, np.bool_)) or not isinstance(num_bins, (int, np.integer)) or int(num_bins) < 2:
+    if (
+        isinstance(num_bins, (bool, np.bool_))
+        or not isinstance(num_bins, (int, np.integer))
+        or int(num_bins) < 2
+    ):
         raise ValidationError("num_bins must be an integer >= 2.")
     d = 1 << int(num_qubits)
     edges = np.linspace(0.0, 1.0, int(num_bins) + 1, dtype=np.float64)
@@ -213,9 +221,17 @@ def expressibility_kl(
     """
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
-    if isinstance(num_pairs, (bool, np.bool_)) or not isinstance(num_pairs, (int, np.integer)) or int(num_pairs) < 4:
+    if (
+        isinstance(num_pairs, (bool, np.bool_))
+        or not isinstance(num_pairs, (int, np.integer))
+        or int(num_pairs) < 4
+    ):
         raise ValidationError("num_pairs must be an integer >= 4.")
-    if isinstance(num_bins, (bool, np.bool_)) or not isinstance(num_bins, (int, np.integer)) or int(num_bins) < 2:
+    if (
+        isinstance(num_bins, (bool, np.bool_))
+        or not isinstance(num_bins, (int, np.integer))
+        or int(num_bins) < 2
+    ):
         raise ValidationError("num_bins must be an integer >= 2.")
     if backend not in {"dense", "mps"}:
         raise ValidationError(f"backend must be 'dense' or 'mps'; got {backend!r}.")
@@ -243,8 +259,8 @@ def expressibility_kl(
         for i in range(n_pairs):
             th1 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
             th2 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
-            b1 = {name: float(v) for name, v in zip(param_names, th1)}
-            b2 = {name: float(v) for name, v in zip(param_names, th2)}
+            b1 = {name: float(v) for name, v in zip(param_names, th1, strict=False)}
+            b2 = {name: float(v) for name, v in zip(param_names, th2, strict=False)}
             s1 = _evolve_mps_canonical(circuit.bind(b1), chi)
             s2 = _evolve_mps_canonical(circuit.bind(b2), chi)
             ov = complex(_mps_inner_product(s1, s2))
@@ -257,8 +273,8 @@ def expressibility_kl(
         for i in range(n_pairs):
             th1 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
             th2 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
-            b1 = {name: float(v) for name, v in zip(param_names, th1)}
-            b2 = {name: float(v) for name, v in zip(param_names, th2)}
+            b1 = {name: float(v) for name, v in zip(param_names, th1, strict=False)}
+            b2 = {name: float(v) for name, v in zip(param_names, th2, strict=False)}
             psi1 = np.asarray(statevector(circuit.bind(b1)), dtype=np.complex128).reshape(-1)
             psi2 = np.asarray(statevector(circuit.bind(b2)), dtype=np.complex128).reshape(-1)
             all_states[2 * i] = psi1
@@ -284,7 +300,7 @@ def expressibility_kl(
 
     d = float(1 << n_qubits)
     haar_fp = 2.0 / (d * (d + 1.0))
-    emp_fp = float(np.mean(fidelities ** 2))
+    emp_fp = float(np.mean(fidelities**2))
     gap = emp_fp - haar_fp
 
     return ExpressibilityReport(
@@ -299,8 +315,6 @@ def expressibility_kl(
         frame_potential_gap=gap,
         backend=backend,
     )
-
-
 
 
 @dataclass(frozen=True)
@@ -355,7 +369,11 @@ def quantum_effective_dimension(
     """
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
-    if isinstance(num_samples, (bool, np.bool_)) or not isinstance(num_samples, (int, np.integer)) or int(num_samples) < 1:
+    if (
+        isinstance(num_samples, (bool, np.bool_))
+        or not isinstance(num_samples, (int, np.integer))
+        or int(num_samples) < 1
+    ):
         raise ValidationError("num_samples must be an integer >= 1.")
     if not math.isfinite(float(gamma)) or float(gamma) <= 0.0 or float(gamma) > 1.0:
         raise ValidationError("gamma must be finite in (0, 1].")
@@ -396,7 +414,7 @@ def quantum_effective_dimension(
 
         for _ in range(n_samp):
             th = rng.uniform(0.0, 2.0 * math.pi, size=d_params)
-            bind = {name: float(v) for name, v in zip(param_names, th)}
+            bind = {name: float(v) for name, v in zip(param_names, th, strict=False)}
             g_fs = np.asarray(
                 mps_fubini_study_metric(
                     circuit, bind, param_names, max_bond_dimension=int(max_bond_dimension)
@@ -411,6 +429,7 @@ def quantum_effective_dimension(
     else:
         try:
             from ..sim import _cpu_kernels
+
             c_fs = getattr(_cpu_kernels, "fubini_study_gram", None)
         except Exception:
             c_fs = None
@@ -418,8 +437,10 @@ def quantum_effective_dimension(
         inv_2eps = 0.5 / float(fd_eps)
         for _ in range(n_samp):
             th = rng.uniform(0.0, 2.0 * math.pi, size=d_params)
-            bind = {name: float(v) for name, v in zip(param_names, th)}
-            psi = np.ascontiguousarray(statevector(circuit.bind(bind)), dtype=np.complex128).reshape(dim)
+            bind = {name: float(v) for name, v in zip(param_names, th, strict=False)}
+            psi = np.ascontiguousarray(
+                statevector(circuit.bind(bind)), dtype=np.complex128
+            ).reshape(dim)
             dpsi = np.empty((d_params, dim), dtype=np.complex128)
             for j, name in enumerate(param_names):
                 bp = dict(bind)

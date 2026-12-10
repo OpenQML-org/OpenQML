@@ -27,9 +27,9 @@ portfolio risk engine combining:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
-from typing import Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -143,7 +143,9 @@ def build_vasicek_credit_circuit(
     ``D_k in {0, 1}`` via Gray-code uniformly controlled ``RY`` rotations with
     conditional Vasicek default probabilities ``p_k(z)``.
     """
-    if isinstance(factor_qubits, (bool, np.bool_)) or not isinstance(factor_qubits, (int, np.integer)):
+    if isinstance(factor_qubits, (bool, np.bool_)) or not isinstance(
+        factor_qubits, (int, np.integer)
+    ):
         raise ValidationError("factor_qubits must be an integer >= 1.")
     n_z = int(factor_qubits)
     if n_z < 1 or n_z > 6:
@@ -276,7 +278,8 @@ class QuantumCreditRiskEstimator:
 
         # 4. Quantum Euler Risk Contributions: RC_k = LGD_k * E[D_k | tail_alpha]
         # Exact Rockafellar-Uryasev subgradient allocation for discrete distributions:
-        # split boundary probability mass at L == VaR so total tail weight equals exactly (1 - alpha).
+        # split boundary probability mass at L == VaR so total tail weight equals exactly (1 -
+        # alpha).
         var_val = tail_res.var
         strict_tail = losses > var_val + 1e-12
         at_var = np.abs(losses - var_val) <= 1e-12
@@ -313,9 +316,11 @@ class QuantumCreditRiskEstimator:
         rc_sum = float(sum(raw_rc))
         if rc_sum > 1e-15 and tail_res.cvar > 0.0:
             scale_euler = tail_res.cvar / rc_sum
-            euler_rc = {ob.name: float(v * scale_euler) for ob, v in zip(obs_list, raw_rc)}
+            euler_rc = {
+                ob.name: float(v * scale_euler) for ob, v in zip(obs_list, raw_rc, strict=False)
+            }
         else:
-            euler_rc = {ob.name: float(v) for ob, v in zip(obs_list, raw_rc)}
+            euler_rc = {ob.name: float(v) for ob, v in zip(obs_list, raw_rc, strict=False)}
 
         economic_capital = max(0.0, float(tail_res.var - expected_loss))
         speedup = float(total_classical) / float(max(1, total_oracle))

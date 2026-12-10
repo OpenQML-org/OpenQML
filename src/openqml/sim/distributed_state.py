@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import time
 
 import numpy as np
 
@@ -18,7 +18,7 @@ from ..ir.observables import (
     _dense_word,
     _pauli_terms,
 )
-from .dense import _TensorOps, _apply_matrix, _gate_matrix, _pauli_expectation
+from .dense import _apply_matrix, _gate_matrix, _pauli_expectation, _TensorOps
 from .subspace_sim import _normalize_scalar_bindings
 
 
@@ -31,7 +31,11 @@ class DistributedStateConfig:
     max_qubits: int = 30
 
     def __post_init__(self) -> None:
-        if not isinstance(self.rank_bits, int) or isinstance(self.rank_bits, bool) or self.rank_bits < 0:
+        if (
+            not isinstance(self.rank_bits, int)
+            or isinstance(self.rank_bits, bool)
+            or self.rank_bits < 0
+        ):
             raise ValidationError("rank_bits must be a non-negative integer.")
         try:
             dt = np.dtype(self.dtype)
@@ -39,7 +43,11 @@ class DistributedStateConfig:
             raise ValidationError("dtype must be 'complex64' or 'complex128'.") from exc
         if dt not in (np.dtype("complex64"), np.dtype("complex128")):
             raise ValidationError("dtype must be 'complex64' or 'complex128'.")
-        if not isinstance(self.max_qubits, int) or isinstance(self.max_qubits, bool) or self.max_qubits < 1:
+        if (
+            not isinstance(self.max_qubits, int)
+            or isinstance(self.max_qubits, bool)
+            or self.max_qubits < 1
+        ):
             raise ValidationError("max_qubits must be >= 1.")
 
 
@@ -63,7 +71,9 @@ def _require_unitary_circuit(circuit: Circuit) -> None:
     if not isinstance(circuit, Circuit):
         raise ValidationError("Expected an openqml.ir.Circuit instance.")
     if circuit.has_effects:
-        raise ValidationError("DistributedStateSimulator requires a unitary circuit without effects.")
+        raise ValidationError(
+            "DistributedStateSimulator requires a unitary circuit without effects."
+        )
 
 
 def _apply_pauli_local(shard: np.ndarray, pauli_word: str) -> np.ndarray:
@@ -113,9 +123,7 @@ class DistributedStateSimulator:
             )
         r = self.config.rank_bits
         if r > num_qubits:
-            raise ValidationError(
-                f"rank_bits={r} cannot exceed circuit num_qubits={num_qubits}."
-            )
+            raise ValidationError(f"rank_bits={r} cannot exceed circuit num_qubits={num_qubits}.")
         from ..compute.kernel import get_compute_kernel
 
         kernel = get_compute_kernel()
@@ -146,10 +154,10 @@ class DistributedStateSimulator:
         num_ranks = 1 << rank_bits
         rank_wires = sorted(q for q in op_qubits if q < rank_bits)
         k_r = len(rank_wires)
-        # Map global qubits to local group buffer qubits: rank_wires (0..k_r-1) + local_wires (k_r..k_r+local_qubits-1)
+        # Map global qubits to local group buffer qubits: rank_wires (0..k_r-1) + local_wires
+        # (k_r..k_r+local_qubits-1)
         mapped_qubits = tuple(
-            rank_wires.index(q) if q < rank_bits else k_r + (q - rank_bits)
-            for q in op_qubits
+            rank_wires.index(q) if q < rank_bits else k_r + (q - rank_bits) for q in op_qubits
         )
         group_n = k_r + local_qubits
         local_dim = 1 << local_qubits
@@ -173,7 +181,8 @@ class DistributedStateSimulator:
             group_ranks = []
             for sub in range(group_size):
                 r_idx = base_rank
-                # sub is ordered with rank_wires[0] as MSB of sub, matching big-endian mapped_qubits.
+                # sub is ordered with rank_wires[0] as MSB of sub, matching big-endian
+                # mapped_qubits.
                 for w_idx, pos in enumerate(rank_bit_positions):
                     if (sub >> (k_r - 1 - w_idx)) & 1:
                         r_idx |= 1 << pos
@@ -190,7 +199,8 @@ class DistributedStateSimulator:
                 shards[r_idx] = out_buf[i].copy()
 
         # Pairwise / group exchange communication cost:
-        # For 1 participating rank bit (k_r == 1), every rank exchanges its shard with 1 partner -> 1 round, P * shard_bytes.
+        # For 1 participating rank bit (k_r == 1), every rank exchanges its shard with 1 partner ->
+        # 1 round, P * shard_bytes.
         # For k_r > 1, each group of size 2^k_r exchanges (2^k_r - 1) remote blocks per rank.
         comm_rounds = 1
         bytes_transferred = num_ranks * (group_size - 1) * bytes_per_shard
@@ -294,12 +304,18 @@ class DistributedStateSimulator:
         for idx, shard in enumerate(shards):
             if getattr(shard, "shape", None) != (local_dim,):
                 raise ValidationError(
-                    f"Shard {idx} must have shape ({local_dim},), got {getattr(shard, 'shape', None)}."
+                    f"Shard {idx} must have shape ({local_dim},), got "
+                    f"{getattr(shard, 'shape', None)}."
                 )
         if isinstance(observable, str):
             observable = PauliString(observable)
-        if not isinstance(observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)):
-            raise ValidationError("observable must be a PauliString, SparsePauliString, Hamiltonian, or SparseHamiltonian.")
+        if not isinstance(
+            observable, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)
+        ):
+            raise ValidationError(
+                "observable must be a PauliString, SparsePauliString, Hamiltonian, or "
+                "SparseHamiltonian."
+            )
 
         ops = _TensorOps()
         total = 0.0
@@ -310,7 +326,9 @@ class DistributedStateSimulator:
         for term in _pauli_terms(observable):
             word = _dense_word(term)
             if len(word) != num_qubits:
-                raise ValidationError(f"Observable width {len(word)} does not match num_qubits {num_qubits}.")
+                raise ValidationError(
+                    f"Observable width {len(word)} does not match num_qubits {num_qubits}."
+                )
             rank_pauli = word[:rank_bits]
             local_pauli = word[rank_bits:]
             coeff = float(term.coefficient)
@@ -328,7 +346,11 @@ class DistributedStateSimulator:
                     for q, p in enumerate(rank_pauli):
                         if p == "Z" and ((r >> (rank_bits - 1 - q)) & 1):
                             rank_phase *= -1.0
-                    local_exp = _pauli_expectation(shards[r], local_pauli, local_qubits, ops) if local_qubits > 0 else float(np.real(np.vdot(shards[r], shards[r])))
+                    local_exp = (
+                        _pauli_expectation(shards[r], local_pauli, local_qubits, ops)
+                        if local_qubits > 0
+                        else float(np.real(np.vdot(shards[r], shards[r])))
+                    )
                     term_sum += rank_phase * complex(local_exp)
                 total += coeff * float(np.real(term_sum))
             else:
@@ -358,9 +380,13 @@ class DistributedStateSimulator:
         observable,
         bindings: Mapping[str, object] | None = None,
     ) -> float:
-        """Simulate circuit in distributed shards and compute expectation via distributed dot product."""
+        """Simulate circuit in distributed shards and compute expectation via distributed dot
+        product.
+        """
         shards, report = self.run_shards(circuit, bindings)
-        val, exp_rounds, exp_bytes = self.expectation_from_shards(shards, observable, circuit.num_qubits)
+        val, exp_rounds, exp_bytes = self.expectation_from_shards(
+            shards, observable, circuit.num_qubits
+        )
         self.last_report = DistributedSimReport(
             num_qubits=report.num_qubits,
             rank_bits=report.rank_bits,

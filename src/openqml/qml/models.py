@@ -654,9 +654,3 @@ class Model:
         from ._checkpoint import load_model
 
         return load_model(cls, path, device=device, backend=backend, max_bytes=max_bytes)
-
-from .model_zoo import (
-    TopologicalFeatures,
-    create_model,
-    list_models,
-)

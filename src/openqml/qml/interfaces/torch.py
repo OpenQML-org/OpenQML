@@ -406,15 +406,21 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         """
         if not isinstance(weights, torch.Tensor) or not isinstance(inputs, torch.Tensor):
             raise ValidationError("weights and inputs must be torch.Tensor instances.")
-        if not isinstance(weight_tangent, torch.Tensor) or not isinstance(input_tangent, torch.Tensor):
-            raise ValidationError("weight_tangent and input_tangent must be torch.Tensor instances.")
+        if not isinstance(weight_tangent, torch.Tensor) or not isinstance(
+            input_tangent, torch.Tensor
+        ):
+            raise ValidationError(
+                "weight_tangent and input_tangent must be torch.Tensor instances."
+            )
         if weight_tangent.shape != weights.shape or input_tangent.shape != inputs.shape:
             raise ValidationError("JVP tangent shapes must match weights and inputs.")
         return torch.func.jvp(
             self.functional,
             (weights, inputs),
-            (weight_tangent.to(dtype=weights.dtype, device=weights.device),
-             input_tangent.to(dtype=inputs.dtype, device=inputs.device)),
+            (
+                weight_tangent.to(dtype=weights.dtype, device=weights.device),
+                input_tangent.to(dtype=inputs.dtype, device=inputs.device),
+            ),
         )
 
     def value_and_grad(self, weights, inputs, *, loss_fn=None):
@@ -446,7 +452,9 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         return hv
 
     def jacobian(self, weights, inputs):
-        """Compute exact weight Jacobian ``d(functional(weights, inputs))/d(weights)`` via ``torch.func.jacrev``."""
+        """Compute exact weight Jacobian ``d(functional(weights, inputs))/d(weights)`` via
+        ``torch.func.jacrev``.
+        """
         if not isinstance(weights, torch.Tensor) or not isinstance(inputs, torch.Tensor):
             raise ValidationError("weights and inputs must be torch.Tensor instances.")
         return torch.func.jacrev(lambda w: self.functional(w, inputs))(weights)

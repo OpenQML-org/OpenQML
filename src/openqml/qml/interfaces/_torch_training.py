@@ -181,7 +181,9 @@ class HybridTrainer:
                         (stop - start) * self.world_size / global_count.to(loss.dtype)
                     )
                     if weighted.requires_grad:
-                        (weighted if self.scaler is None else self.scaler.scale(weighted)).backward()
+                        (
+                            weighted if self.scaler is None else self.scaler.scale(weighted)
+                        ).backward()
             gradients = [p.grad for p in self.parameters if p.grad is not None]
             if not gradients or any(g.is_sparse for g in gradients):
                 raise ValidationError(

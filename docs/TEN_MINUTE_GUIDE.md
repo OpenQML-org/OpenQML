@@ -1,7 +1,7 @@
 # Quickstart Guide
 
 
-> **Scope Note**: Simulated small-qubit wrappers (`QuantumLinear`, `QuantumResidualBlock`, `HybridClassifier`, `HybridRegressor`) are retained as optional compatibility interfaces rather than drop-in replacements that outperform classical MLPs on CPU. For primary hybrid training with `torch.compile(fullgraph=True)`, AMP, and native JAX/XLA differentiation, use `UnifiedHybridLayer`, `TorchQuantumLayer`, `FlaxQuantumLayer`, `jax_quantum_apply`, and `CrossFrameworkQNode`.
+For framework-native training, use the interfaces in the hybrid training guide. The higher-level compatibility layers provide a smaller application API.
 
 This guide covers using OpenQML inside PyTorch, JAX, Flax, NumPy, and quantitative finance workflows with standard ML and finance arguments (`in_features`, `out_features`, `capacity`, `returns`, `fit`/`predict`/`optimize`).
 
@@ -125,7 +125,9 @@ print(f"95% VaR: {risk.var:.4f}, 95% CVaR: {risk.cvar:.4f}")
 # 3) Bounded nonlinear alpha signal in [-1, 1]
 factors = rng.normal(0.0, 0.8, size=(80, 4))
 fwd_ret = 0.01 * np.tanh(factors[:, 0] * factors[:, 1]) + rng.normal(0.0, 0.002, size=80)
-alpha = QuantAlphaSignal(capacity="small", epochs=20, lr=0.08, seed=42).fit(factors[:60], fwd_ret[:60])
+alpha = QuantAlphaSignal(capacity="small", epochs=20, lr=0.08, seed=42).fit(
+    factors[:60], fwd_ret[:60]
+)
 print(f"Out-of-sample IC: {alpha.information_coefficient(factors[60:], fwd_ret[60:]):.3f}")
 ```
 

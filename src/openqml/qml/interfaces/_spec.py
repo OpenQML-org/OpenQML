@@ -211,7 +211,7 @@ class LayerSpecMixin:
             raise ValidationError("Pass the functional layer's weight vector explicitly.")
         try:
             if type(weights).__module__.startswith("torch"):
-                weights = weights.detach().float().cpu().numpy()
+                weights = weights.detach().cpu().numpy()
             values = np.asarray(weights)
         except (TypeError, ValueError, RuntimeError) as exc:
             raise ValidationError(

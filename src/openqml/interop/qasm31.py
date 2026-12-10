@@ -1,10 +1,13 @@
-"""OpenQASM 3.1 Gate-Modifier Lowering (inv, pow, ctrl, negctrl) & Unified Cross-Framework Pipeline."""
+"""OpenQASM 3.1 Gate-Modifier Lowering (inv, pow, ctrl, negctrl) & Unified Cross-Framework
+Pipeline.
+"""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -36,7 +39,9 @@ def _op_unitary(op: Operation) -> np.ndarray:
     n = len(op.qubits)
     if n < 1:
         return np.ones((1, 1), dtype=np.complex128)
-    sub = Circuit(n).append(Operation(op.name, tuple(range(n)), op.params, op.clbits, op.matrix, op.kraus))
+    sub = Circuit(n).append(
+        Operation(op.name, tuple(range(n)), op.params, op.clbits, op.matrix, op.kraus)
+    )
     cols = []
     for k in range(1 << n):
         prep = Circuit(n)
@@ -48,7 +53,9 @@ def _op_unitary(op: Operation) -> np.ndarray:
 
 
 def zyz_decompose(u: np.ndarray, *, atol: float = 1e-12) -> tuple[float, float, float, float]:
-    """Exact ZYZ decomposition u = exp(i alpha) RZ(beta) RY(gamma) RZ(delta) with SU(2) sign check."""
+    """Exact ZYZ decomposition u = exp(i alpha) RZ(beta) RY(gamma) RZ(delta) with SU(2) sign
+    check.
+    """
     U = np.asarray(u, dtype=np.complex128)
     if U.shape != (2, 2) or not np.all(np.isfinite(U)):
         raise ValidationError("zyz_decompose requires a finite (2, 2) unitary matrix.")
@@ -89,7 +96,11 @@ def zyz_decompose(u: np.ndarray, *, atol: float = 1e-12) -> tuple[float, float, 
 
 def unitary_power(u: np.ndarray, k: float, *, atol: float = 1e-12) -> np.ndarray:
     """Principal matrix power U^k on branch (-pi, pi] for arbitrary unitary U in U(2^n)."""
-    if isinstance(k, bool) or not isinstance(k, (int, float, np.floating, np.integer)) or not math.isfinite(float(k)):
+    if (
+        isinstance(k, bool)
+        or not isinstance(k, (int, float, np.floating, np.integer))
+        or not math.isfinite(float(k))
+    ):
         raise ValidationError(f"Exponent k must be finite; got {k!r}.")
     U = np.asarray(u, dtype=np.complex128)
     if U.ndim != 2 or U.shape[0] == 0 or U.shape[1] != U.shape[0]:
@@ -119,7 +130,9 @@ def unitary_power(u: np.ndarray, k: float, *, atol: float = 1e-12) -> np.ndarray
     return (evecs * powered[None, :]) @ evecs.conj().T
 
 
-def _emit_ctrl_1q_unitary(ctrl: int, tgt: int, U: np.ndarray, *, atol: float = 1e-12) -> list[Operation]:
+def _emit_ctrl_1q_unitary(
+    ctrl: int, tgt: int, U: np.ndarray, *, atol: float = 1e-12
+) -> list[Operation]:
     """Exact ctrl(1) @ U lowering via ZYZ: ctrl(U) = (P(alpha) x I)(I x A) CX (I x B) CX (I x C)."""
     alpha, beta, gamma, delta = zyz_decompose(U, atol=atol)
     ops: list[Operation] = []
@@ -195,14 +208,19 @@ class GateModifierLowerer:
         control_wires: Sequence[int] = (),
     ) -> list[Operation]:
         """Lower a modifier stack M_1 @ ... @ M_r @ op (applied right-to-left) to standard IR."""
-        # Fold inv and pow into effective exponent k and collect control polarities (1=ctrl, 0=negctrl)
+        # Fold inv and pow into effective exponent k and collect control polarities (1=ctrl,
+        # 0=negctrl)
         eff_pow = 1.0
         polarities: list[int] = []
         for mod in reversed(modifiers):
             if mod.kind == "inv":
                 eff_pow = -eff_pow
             elif mod.kind == "pow":
-                if mod.exponent is None or isinstance(mod.exponent, bool) or not math.isfinite(float(mod.exponent)):
+                if (
+                    mod.exponent is None
+                    or isinstance(mod.exponent, bool)
+                    or not math.isfinite(float(mod.exponent))
+                ):
                     raise ValidationError("pow modifier requires a finite exponent.")
                 eff_pow *= float(mod.exponent)
             elif mod.kind == "ctrl":
@@ -237,10 +255,16 @@ class GateModifierLowerer:
         if len(op.qubits) != 1:
             if not polarities:
                 return [Operation("unitary", op.qubits, matrix=U)]
-            raise ValidationError("Controlled multi-qubit operations require decomposition to 1Q+CX first.")
+            raise ValidationError(
+                "Controlled multi-qubit operations require decomposition to 1Q+CX first."
+            )
 
         tgt = op.qubits[0]
-        pre_x = [Operation("x", (w,)) for w, pol in zip(control_wires, polarities) if pol == 0]
+        pre_x = [
+            Operation("x", (w,))
+            for w, pol in zip(control_wires, polarities, strict=False)
+            if pol == 0
+        ]
         core = _emit_multi_ctrl_1q_unitary(control_wires, tgt, U, atol=self.atol)
         return pre_x + core + pre_x
 
@@ -251,14 +275,20 @@ class GateModifierLowerer:
         *,
         control_wires: Sequence[int] = (),
     ) -> Circuit:
-        """Apply a modifier stack to an entire Circuit (handling circuit reversal for inv/negative pow)."""
+        """Apply a modifier stack to an entire Circuit (handling circuit reversal for inv/negative
+        pow).
+        """
         eff_pow = 1.0
         polarities: list[int] = []
         for mod in reversed(modifiers):
             if mod.kind == "inv":
                 eff_pow = -eff_pow
             elif mod.kind == "pow":
-                if mod.exponent is None or isinstance(mod.exponent, bool) or not math.isfinite(float(mod.exponent)):
+                if (
+                    mod.exponent is None
+                    or isinstance(mod.exponent, bool)
+                    or not math.isfinite(float(mod.exponent))
+                ):
                     raise ValidationError("pow modifier requires a finite exponent.")
                 eff_pow *= float(mod.exponent)
             elif mod.kind == "ctrl":
@@ -280,13 +310,27 @@ class GateModifierLowerer:
             raise ValidationError(f"Duplicate wire in control_wires: {tuple(control_wires)}.")
         ctrl_set = set(control_wires)
         for op in circuit.operations:
-            if op.name in {"measure", "reset", "if_else", "while_loop", "break_loop", "continue_loop", "classical_set", "index_error"} or op.kraus is not None:
+            if (
+                op.name
+                in {
+                    "measure",
+                    "reset",
+                    "if_else",
+                    "while_loop",
+                    "break_loop",
+                    "continue_loop",
+                    "classical_set",
+                    "index_error",
+                }
+                or op.kraus is not None
+            ):
                 raise ValidationError(
                     f"Gate modifiers cannot be applied to non-unitary operation {op.name!r}."
                 )
             if ctrl_set.intersection(op.qubits):
                 raise ValidationError(
-                    f"control_wires {tuple(control_wires)} cannot overlap circuit operation qubits {op.qubits}."
+                    f"control_wires {tuple(control_wires)} cannot overlap circuit "
+                    f"operation qubits {op.qubits}."
                 )
 
         n_total = max(circuit.num_qubits, (max(control_wires) + 1) if control_wires else 0)
@@ -295,7 +339,9 @@ class GateModifierLowerer:
 
         # For integer power k on multi-op circuits, repeat k times (inverted if k < 0)
         if abs(eff_pow - round(eff_pow)) > 1e-9:
-            raise ValidationError("Fractional pow() on multi-gate circuits requires single-operation lowering.")
+            raise ValidationError(
+                "Fractional pow() on multi-gate circuits requires single-operation lowering."
+            )
         k_int = int(round(eff_pow))
         base = circuit.inverse() if k_int < 0 else circuit
         repeated_ops = tuple(base.operations) * abs(k_int)
@@ -310,7 +356,11 @@ class GateModifierLowerer:
             )
 
         out_ops: list[Operation] = []
-        pre_x = [Operation("x", (w,)) for w, pol in zip(control_wires, polarities) if pol == 0]
+        pre_x = [
+            Operation("x", (w,))
+            for w, pol in zip(control_wires, polarities, strict=False)
+            if pol == 0
+        ]
         out_ops.extend(pre_x)
         # Controlled global phase becomes a relative phase on the control wires
         gp_val = float(eff_gp.evaluate({})) if isinstance(eff_gp, Expression) else float(eff_gp)
@@ -321,19 +371,29 @@ class GateModifierLowerer:
             else:
                 phase_u = np.exp(1.0j * gp_rem) * np.eye(2, dtype=np.complex128)
                 out_ops.extend(
-                    _emit_multi_ctrl_1q_unitary(control_wires[:-1], control_wires[-1], phase_u, atol=self.atol)
+                    _emit_multi_ctrl_1q_unitary(
+                        control_wires[:-1], control_wires[-1], phase_u, atol=self.atol
+                    )
                 )
         for op in repeated_ops:
             if len(op.qubits) == 1:
-                out_ops.extend(_emit_multi_ctrl_1q_unitary(control_wires, op.qubits[0], _op_unitary(op), atol=self.atol))
+                out_ops.extend(
+                    _emit_multi_ctrl_1q_unitary(
+                        control_wires, op.qubits[0], _op_unitary(op), atol=self.atol
+                    )
+                )
             elif op.name == "cx":
                 # C^m(CX(c, t)) == C^{m+1}(X) on controls + [c] targeting t
                 x_mat = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
                 out_ops.extend(
-                    _emit_multi_ctrl_1q_unitary(tuple(control_wires) + (op.qubits[0],), op.qubits[1], x_mat, atol=self.atol)
+                    _emit_multi_ctrl_1q_unitary(
+                        tuple(control_wires) + (op.qubits[0],), op.qubits[1], x_mat, atol=self.atol
+                    )
                 )
             else:
-                raise ValidationError(f"Controlled circuit lowering does not support 2Q gate {op.name!r}.")
+                raise ValidationError(
+                    f"Controlled circuit lowering does not support 2Q gate {op.name!r}."
+                )
         out_ops.extend(pre_x)
         return Circuit(n_total, operations=tuple(out_ops), num_clbits=circuit.num_clbits)
 
@@ -361,7 +421,7 @@ class PipelineResult:
 
 
 class CrossFrameworkPipeline:
-    """Single-call cross-framework compile -> ZX optimize -> transpile -> DD -> certify -> export."""
+    "Single-call cross-framework compile -> ZX optimize -> transpile -> DD -> certify -> export."
 
     def __init__(self, config: PipelineConfig | None = None) -> None:
         self.config = config or PipelineConfig()
@@ -391,16 +451,26 @@ class CrossFrameworkPipeline:
         # Certify equivalence when qubit count & layout are unchanged (no SWAP permutation)
         if swaps == 0 and cur.num_qubits == ref_circuit.num_qubits:
             cert = semantic_diff(ref_circuit, cur, ignore_global_phase=True, atol=self.config.atol)
-            if self.config.strict_certify and cert.status not in {"equivalent", "equivalent_up_to_global_phase"}:
-                raise ValidationError(f"CrossFrameworkPipeline semantic certification failed: {cert}")
+            if self.config.strict_certify and cert.status not in {
+                "equivalent",
+                "equivalent_up_to_global_phase",
+            }:
+                raise ValidationError(
+                    f"CrossFrameworkPipeline semantic certification failed: {cert}"
+                )
         else:
-            # Routed circuit with physical qubit permutation or ancilla change: do not fabricate a verified certificate
+            # Routed circuit with physical qubit permutation or ancilla change: do not fabricate a
+            # verified certificate
             cert = SemanticDiffReport(
                 status="inconclusive",
                 method="layout_changed",
                 global_phase_diff=None,
                 max_error_bound=float("nan"),
-                witness={"routed_swaps": swaps, "ref_qubits": ref_circuit.num_qubits, "compiled_qubits": cur.num_qubits},
+                witness={
+                    "routed_swaps": swaps,
+                    "ref_qubits": ref_circuit.num_qubits,
+                    "compiled_qubits": cur.num_qubits,
+                },
             )
 
         exports: dict[str, Any] = {}

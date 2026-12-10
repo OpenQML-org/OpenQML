@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import logging
-
-_LOGGER = logging.getLogger(__name__)
-
 import re
 from dataclasses import dataclass
 from difflib import get_close_matches
@@ -17,6 +14,8 @@ import numpy as np
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError
 from ..ir.core import UNITARY_GATES, Circuit, integer
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -117,7 +116,10 @@ class ExecutionOptions:
             width = min(width, integer(max_qubits, "max_qubits", 1))
         if width < 1:
             raise ResourceError(
-                f"Memory budget ({budget:g} MB for batch_size={count}) is too small to allocate a state buffer.",
+                (
+                    f"Memory budget ({budget:g} MB for batch_size={count}) is too small "
+                    f"to allocate a state buffer."
+                ),
                 hint="Increase max_memory_mb or reduce batch_size.",
             )
         return cls(width, budget, seed)
@@ -353,7 +355,10 @@ def _validate_backend(backend):
     ):
         raise ValidationError(
             "A backend needs a lowercase name and BackendCapabilities.",
-            hint="Use a lowercase alphanumeric name (e.g. 'my_backend') and a BackendCapabilities instance.",
+            hint=(
+                "Use a lowercase alphanumeric name (e.g. 'my_backend') and a "
+                "BackendCapabilities instance."
+            ),
         )
     capabilities = backend.capabilities
     states = callable(getattr(backend, "run", None))
@@ -409,7 +414,8 @@ def list_backends() -> tuple[str, ...]:
 
 
 def auto_select_backend(*, prefer_gpu: bool = True, fallback: str = "cpu") -> StatevectorBackend:
-    """Automatically choose the best available local backend without requiring manual simulator selection.
+    """Automatically choose the best available local backend without requiring manual simulator
+    selection.
 
     Degrades cleanly from GPU (when CUDA is detected and requested) to adaptive CPU/SIMD
     and finally to the pure-NumPy backend if optional packages are unavailable.
@@ -427,7 +433,9 @@ def auto_select_backend(*, prefer_gpu: bool = True, fallback: str = "cpu") -> St
             try:
                 return get_backend("gpu")
             except Exception as exc:
-                _LOGGER.debug("GPU backend initialization failed; falling back to %s: %s", fallback, exc)
+                _LOGGER.debug(
+                    "GPU backend initialization failed; falling back to %s: %s", fallback, exc
+                )
     try:
         return get_backend(fallback)
     except Exception as exc:

@@ -1,9 +1,12 @@
-"""Quantum Neural Tangent Kernel (QNTK), QNG-NTK, Effective Dimension, and Lazy-vs-Rich diagnostics."""
+"""Quantum Neural Tangent Kernel (QNTK), QNG-NTK, Effective Dimension, and Lazy-vs-Rich
+diagnostics.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -82,7 +85,9 @@ def empirical_qntk(
     """
     X_raw = _numpy_value(X)
     if X_raw.ndim != 2 or X_raw.shape[1] != len(feature_params) or X_raw.dtype.kind not in "iuf":
-        raise ValidationError("X must have shape (N, len(feature_params)) with finite real entries.")
+        raise ValidationError(
+            "X must have shape (N, len(feature_params)) with finite real entries."
+        )
     X_arr = X_raw.astype(np.float64, copy=False)
     if not np.all(np.isfinite(X_arr)):
         raise ValidationError("X must contain only finite real entries.")
@@ -103,10 +108,16 @@ def empirical_qntk(
     f_names = tuple(str(p) for p in feature_params)
 
     for i in range(n_samples):
-        mapping = {name: float(val) for name, val in zip(f_names, X_arr[i])}
-        mapping.update({name: float(val) for name, val in zip(w_names, w)})
+        mapping = {name: float(val) for name, val in zip(f_names, X_arr[i], strict=False)}
+        mapping.update({name: float(val) for name, val in zip(w_names, w, strict=False)})
         grads = np.asarray(
-            adjoint_vjp(circuit, (observable,), mapping, np.ones((1, 1), dtype=np.float64), parameters=w_names),
+            adjoint_vjp(
+                circuit,
+                (observable,),
+                mapping,
+                np.ones((1, 1), dtype=np.float64),
+                parameters=w_names,
+            ),
             dtype=np.float64,
         ).reshape(-1)
         J[i, :] = grads
@@ -124,7 +135,8 @@ def empirical_qntk(
             F_raw = _numpy_value(fisher_matrix)
             if F_raw.shape != (n_weights, n_weights) or F_raw.dtype.kind not in "iuf":
                 raise ValidationError(
-                    f"fisher_matrix must have shape ({n_weights}, {n_weights}) with finite real entries."
+                    f"fisher_matrix must have shape ({n_weights}, {n_weights}) with "
+                    f"finite real entries."
                 )
             F = F_raw.astype(np.float64, copy=False)
             if not np.all(np.isfinite(F)):
@@ -133,10 +145,14 @@ def empirical_qntk(
             # Average QFIM over the dataset X using OpenQML's quantum_fisher
             F = np.zeros((n_weights, n_weights), dtype=np.float64)
             for i in range(n_samples):
-                mapping = {name: float(val) for name, val in zip(f_names, X_arr[i])}
-                mapping.update({name: float(val) for name, val in zip(w_names, w)})
+                mapping = {name: float(val) for name, val in zip(f_names, X_arr[i], strict=False)}
+                mapping.update({name: float(val) for name, val in zip(w_names, w, strict=False)})
                 fi = np.asarray(
-                    4.0 * np.asarray(quantum_metric(circuit, parameters=w_names).matrix(mapping), dtype=np.float64),
+                    4.0
+                    * np.asarray(
+                        quantum_metric(circuit, parameters=w_names).matrix(mapping),
+                        dtype=np.float64,
+                    ),
                     dtype=np.float64,
                 )
                 F += fi
@@ -229,7 +245,10 @@ def effective_dimension(
         gamma = real(gamma)
         if gamma <= 0.0:
             raise ValidationError("gamma must be strictly positive.")
-        traces = [float(np.sum(np.maximum(np.linalg.eigvalsh(0.5 * (arr[k] + arr[k].T)), 0.0))) for k in range(m)]
+        traces = [
+            float(np.sum(np.maximum(np.linalg.eigvalsh(0.5 * (arr[k] + arr[k].T)), 0.0)))
+            for k in range(m)
+        ]
         mean_trace = float(np.mean(traces))
         if mean_trace <= 1e-300:
             return EffectiveDimensionResult(value=0.0, normalized=0.0, mode=mode, num_parameters=p)
@@ -269,7 +288,8 @@ class LazyRichTracker:
         rich_t = real(rich_threshold)
         if lazy_t < 0.0 or rich_t <= lazy_t:
             raise ValidationError(
-                "lazy_threshold and rich_threshold must be finite with 0 <= lazy_threshold < rich_threshold."
+                "lazy_threshold and rich_threshold must be finite with 0 <= "
+                "lazy_threshold < rich_threshold."
             )
         self.lazy_threshold = lazy_t
         self.rich_threshold = rich_t
@@ -279,7 +299,12 @@ class LazyRichTracker:
     def record(self, step: int, ntk: np.ndarray) -> LazyRichSnapshot:
         step_val = integer(step, "step", 0)
         K_raw = _numpy_value(ntk)
-        if K_raw.dtype.kind not in "iuf" or K_raw.ndim != 2 or K_raw.shape[0] == 0 or K_raw.shape[0] != K_raw.shape[1]:
+        if (
+            K_raw.dtype.kind not in "iuf"
+            or K_raw.ndim != 2
+            or K_raw.shape[0] == 0
+            or K_raw.shape[0] != K_raw.shape[1]
+        ):
             raise ValidationError("ntk must be a non-empty square 2D real numeric matrix.")
         K = K_raw.astype(np.float64, copy=False)
         if not np.all(np.isfinite(K)):
@@ -288,7 +313,9 @@ class LazyRichTracker:
         if self._init_ntk is None:
             self._init_ntk = K.copy()
         elif K.shape != self._init_ntk.shape:
-            raise ValidationError(f"ntk shape {K.shape} does not match initial shape {self._init_ntk.shape}.")
+            raise ValidationError(
+                f"ntk shape {K.shape} does not match initial shape {self._init_ntk.shape}."
+            )
         denom = float(np.linalg.norm(self._init_ntk, ord="fro") + 1e-12)
         drift = float(np.linalg.norm(K - self._init_ntk, ord="fro") / denom)
         cka = _centered_cka(self._init_ntk, K)

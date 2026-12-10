@@ -109,6 +109,7 @@ def test_duplicate_terms_execute_once_and_zero_terms_are_still_validated(monkeyp
 def test_wide_numpy_paulis_use_tiles_without_retaining_full_state_plans(monkeypatch, strided):
     import openqml.simulator as sim
 
+    monkeypatch.setattr(sim, "_cpu_kernels", None)
     width, rng = 13, np.random.default_rng(41)
     size = (2 if strided else 1) * 2**width
     state = rng.normal(size=(2, 3, size)) + 1j * rng.normal(size=(2, 3, size))

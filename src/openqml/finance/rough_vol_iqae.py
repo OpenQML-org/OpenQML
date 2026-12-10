@@ -14,8 +14,8 @@ Implements a pure-NumPy + native OpenQML IR/Simulator joint pricing engine combi
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -251,7 +251,9 @@ def black_scholes_price(
         return max(intrinsic, 0.0) if opt == "european_call" else max(-intrinsic, 0.0)
 
     vol_sqrt_t = sigma * math.sqrt(maturity)
-    d1 = (math.log(spot / strike) + (rate - dividend_yield + 0.5 * sigma * sigma) * maturity) / vol_sqrt_t
+    d1 = (
+        math.log(spot / strike) + (rate - dividend_yield + 0.5 * sigma * sigma) * maturity
+    ) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
     if opt == "european_call":
         return spot * disc_q * _norm_cdf(d1) - strike * disc_r * _norm_cdf(d2)
@@ -296,7 +298,10 @@ def black_scholes_implied_vol(
         )
 
     lo, hi = 0.0, 5.0
-    while black_scholes_price(spot, strike, maturity, rate, hi, opt, dividend_yield) < price and hi < 50.0:
+    while (
+        black_scholes_price(spot, strike, maturity, rate, hi, opt, dividend_yield) < price
+        and hi < 50.0
+    ):
         hi *= 2.0
     if black_scholes_price(spot, strike, maturity, rate, hi, opt, dividend_yield) < price:
         raise ValidationError("Unable to bracket implied volatility below 50.0.")
@@ -440,7 +445,9 @@ class IterativeQuantumAmplitudeEstimator:
             )
         self.confint_method = confint_method
         self.shots_per_round = _validate_int_scalar(shots_per_round, "shots_per_round", min_value=1)
-        self.min_ratio = _validate_real_scalar(min_ratio, "min_ratio", min_value=1.0, strict_min=True)
+        self.min_ratio = _validate_real_scalar(
+            min_ratio, "min_ratio", min_value=1.0, strict_min=True
+        )
         self.max_iterations = _validate_int_scalar(max_iterations, "max_iterations", min_value=1)
         self.seed = _validate_seed(seed)
 
@@ -458,7 +465,9 @@ class IterativeQuantumAmplitudeEstimator:
         probabilities: np.ndarray,
         payoffs: np.ndarray,
     ) -> Circuit:
-        """Build an (n_dist + 1)-qubit OpenQML circuit encoding sum_b sqrt(p_b) |b> (sqrt(1-f_b)|0> + sqrt(f_b)|1>)."""
+        """Build an (n_dist + 1)-qubit OpenQML circuit encoding sum_b sqrt(p_b) |b>
+        (sqrt(1-f_b)|0> + sqrt(f_b)|1>).
+        """
         raw_p = np.asarray(probabilities)
         raw_v = np.asarray(payoffs)
         if raw_p.dtype == np.bool_ or raw_v.dtype == np.bool_:
@@ -466,7 +475,9 @@ class IterativeQuantumAmplitudeEstimator:
         probs = np.asarray(raw_p, dtype=np.float64).reshape(-1)
         vals = np.asarray(raw_v, dtype=np.float64).reshape(-1)
         if probs.size == 0 or probs.shape != vals.shape:
-            raise ValidationError("probabilities and payoffs must be non-empty 1D arrays of equal length.")
+            raise ValidationError(
+                "probabilities and payoffs must be non-empty 1D arrays of equal length."
+            )
         if np.any(~np.isfinite(probs)) or np.any(probs < -1e-12):
             raise ValidationError("probabilities must be finite and non-negative.")
         total_p = float(np.sum(probs))
@@ -508,7 +519,9 @@ class IterativeQuantumAmplitudeEstimator:
         *,
         power: int = 1,
     ) -> np.ndarray:
-        """Apply Q^power = ((2|psi_A><psi_A| - I) S_chi)^power in O(power * 2^n) without dense matrices."""
+        """Apply Q^power = ((2|psi_A><psi_A| - I) S_chi)^power in O(power * 2^n) without dense
+        matrices.
+        """
         bit_shift = num_qubits - 1 - objective_qubit
         phi = np.ascontiguousarray(state, dtype=np.complex128).copy()
         p_int = int(power)
@@ -516,6 +529,7 @@ class IterativeQuantumAmplitudeEstimator:
             return phi
         try:
             from ..sim import _cpu_kernels as _ck  # type: ignore[attr-defined]
+
             if hasattr(_ck, "apply_grover_power"):
                 pa = np.ascontiguousarray(psi_a, dtype=np.complex128)
                 _ck.apply_grover_power(pa, phi, int(bit_shift), p_int, True)
@@ -556,7 +570,9 @@ class IterativeQuantumAmplitudeEstimator:
     ) -> Circuit:
         """Construct the real OpenQML Circuit for Q^power A."""
         if not isinstance(state_prep, Circuit):
-            raise ValidationError(f"state_prep must be an OpenQML Circuit; got {type(state_prep).__name__}.")
+            raise ValidationError(
+                f"state_prep must be an OpenQML Circuit; got {type(state_prep).__name__}."
+            )
         k = _validate_int_scalar(power, "power", min_value=0)
         obj_raw = _validate_int_scalar(objective_qubit, "objective_qubit")
 
@@ -610,7 +626,9 @@ class IterativeQuantumAmplitudeEstimator:
     ) -> IQAEResult:
         """Run Grinko et al. IQAE until confidence interval half-width <= epsilon."""
         if isinstance(state_prep, (bool, np.bool_)):
-            raise ValidationError("state_prep must be an OpenQML Circuit or float in [0, 1], not bool.")
+            raise ValidationError(
+                "state_prep must be an OpenQML Circuit or float in [0, 1], not bool."
+            )
         if isinstance(state_prep, (int, float, np.integer, np.floating)):
             circuit_a = self.build_amplitude_circuit(float(state_prep))
             obj_q = 0
@@ -625,11 +643,14 @@ class IterativeQuantumAmplitudeEstimator:
                 )
         else:
             raise ValidationError(
-                f"state_prep must be an OpenQML Circuit or float in [0, 1]; got {type(state_prep).__name__}."
+                f"state_prep must be an OpenQML Circuit or float in [0, 1]; got "
+                f"{type(state_prep).__name__}."
             )
 
-        # Matrix-free Grover evaluation: compute |psi_A> = A|0> ONCE (O(2^n) memory, zero 2^n x 2^n matrices).
-        # Note: On classical hardware this simulates the Grinko et al. IQAE protocol and tracks oracle queries.
+        # Matrix-free Grover evaluation: compute |psi_A> = A|0> ONCE (O(2^n) memory, zero 2^n x 2^n
+        # matrices).
+        # Note: On classical hardware this simulates the Grinko et al. IQAE protocol and tracks
+        # oracle queries.
         n_qubits = circuit_a.num_qubits
         psi_a = np.asarray(statevector(circuit_a, fusion=False), dtype=np.complex128)
         bit_shift = n_qubits - 1 - obj_q
@@ -662,8 +683,11 @@ class IterativeQuantumAmplitudeEstimator:
                     prob_cache[k_curr] = p0
                 else:
                     # Exact matrix-free Born probability P(1 | Q^k A |0>) = sin^2((2k+1) * theta_a),
-                    # identically equal to O(2^n) Householder reflections without O(4^n) dense matrices.
-                    prob_cache[k_curr] = min(1.0, max(0.0, math.sin((2 * k_curr + 1) * theta_true) ** 2))
+                    # identically equal to O(2^n) Householder reflections without O(4^n) dense
+                    # matrices.
+                    prob_cache[k_curr] = min(
+                        1.0, max(0.0, math.sin((2 * k_curr + 1) * theta_true) ** 2)
+                    )
 
             p_true_k = prob_cache[k_curr]
             ones = int(rng.binomial(self.shots_per_round, p_true_k))
@@ -717,7 +741,9 @@ class IterativeQuantumAmplitudeEstimator:
         a_est = 0.5 * (a_min + a_max)
         eps_achieved = 0.5 * (a_max - a_min)
 
-        classical_bound = int(math.ceil(math.log(2.0 / self.alpha) / (2.0 * self.epsilon * self.epsilon)))
+        classical_bound = int(
+            math.ceil(math.log(2.0 / self.alpha) / (2.0 * self.epsilon * self.epsilon))
+        )
         speedup = classical_bound / max(oracle_queries, 1)
 
         return IQAEResult(
@@ -766,7 +792,9 @@ class RoughBergomiParams:
         if float(self.eta) < 0.0:
             raise ValidationError(f"eta (vol-of-vol) must be >= 0; got {self.eta!r}.")
         if not (-1.0 <= float(self.rho) <= 1.0):
-            raise ValidationError(f"rho (leverage correlation) must lie in [-1, 1]; got {self.rho!r}.")
+            raise ValidationError(
+                f"rho (leverage correlation) must lie in [-1, 1]; got {self.rho!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -852,7 +880,9 @@ class RoughBergomiQuantumPricer:
                 dividend_yield=0.0 if dividend_yield is None else dividend_yield,
             )
         elif not isinstance(params, RoughBergomiParams):
-            raise ValidationError(f"params must be RoughBergomiParams; got {type(params).__name__}.")
+            raise ValidationError(
+                f"params must be RoughBergomiParams; got {type(params).__name__}."
+            )
         if not isinstance(antithetic, (bool, np.bool_)):
             raise ValidationError(f"antithetic must be a boolean; got {type(antithetic).__name__}.")
         if confidence_level is not None:
@@ -923,11 +953,11 @@ class RoughBergomiQuantumPricer:
             t_vec = t_pos[ju]
             r_vec = s_vec / t_vec
             inv_p2 = 2.0 / p
-            x_pow = _GL_X ** inv_p2  # (64,)
+            x_pow = _GL_X**inv_p2  # (64,)
             inner = (1.0 - r_vec)[:, None] + r_vec[:, None] * x_pow[None, :]
             integrand = 2.0 * _GL_X[None, :] * (inner ** (hurst - 0.5))
             vals = integrand @ _GL_W
-            c_upper = (s_vec ** p) * (t_vec ** (hurst - 0.5)) * vals / p
+            c_upper = (s_vec**p) * (t_vec ** (hurst - 0.5)) * vals / p
             cov[iu, ju] = c_upper
             cov[ju, iu] = c_upper
 
@@ -935,7 +965,7 @@ class RoughBergomiQuantumPricer:
         il, jl = np.tril_indices(m_steps)
         dt_lo = t_pos[il] - times[jl]
         dt_hi = np.maximum(t_pos[il] - times[jl + 1], 0.0)
-        c_cross = (dt_lo ** p - dt_hi ** p) / p
+        c_cross = (dt_lo**p - dt_hi**p) / p
         cov[il, m_steps + jl] = c_cross
         cov[m_steps + jl, il] = c_cross
 
@@ -953,7 +983,9 @@ class RoughBergomiQuantumPricer:
         num_steps: int | None = None,
         seed: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Simulate correlated (times, spot_paths, variance_paths) via exact Cholesky decomposition."""
+        """Simulate correlated (times, spot_paths, variance_paths) via exact Cholesky
+        decomposition.
+        """
         maturity = _validate_real_scalar(maturity, "maturity", min_value=0.0, strict_min=True)
         n_paths = (
             self.num_paths
@@ -1069,11 +1101,15 @@ class RoughBergomiQuantumPricer:
         """Zero-bias discretization into num_bins bins satisfying sum_b p_b * mu_b == mean(y)."""
         n = normalized_payoffs.size
         edges = np.linspace(0.0, 1.0, num_bins + 1, dtype=np.float64)
-        bin_idx = np.clip(np.searchsorted(edges, normalized_payoffs, side="right") - 1, 0, num_bins - 1)
+        bin_idx = np.clip(
+            np.searchsorted(edges, normalized_payoffs, side="right") - 1, 0, num_bins - 1
+        )
         counts = np.bincount(bin_idx, minlength=num_bins).astype(np.float64)
         sums = np.bincount(bin_idx, weights=normalized_payoffs, minlength=num_bins)
         probs = counts / float(n)
-        means = np.divide(sums, counts, out=np.zeros(num_bins, dtype=np.float64), where=counts > 0.0)
+        means = np.divide(
+            sums, counts, out=np.zeros(num_bins, dtype=np.float64), where=counts > 0.0
+        )
         return probs, np.clip(means, 0.0, 1.0)
 
     def price(
@@ -1121,7 +1157,9 @@ class RoughBergomiQuantumPricer:
                 raise ValidationError("spot_paths must be numeric, not boolean.")
             paths = np.asarray(raw_paths, dtype=np.float64)
             if paths.ndim != 2 or paths.shape[0] < 2 or paths.shape[1] < 2:
-                raise ValidationError("spot_paths must be a 2D array with shape (num_paths, num_steps + 1).")
+                raise ValidationError(
+                    "spot_paths must be a 2D array with shape (num_paths, num_steps + 1)."
+                )
             if not np.all(np.isfinite(paths)) or np.any(paths < 0.0):
                 raise ValidationError("spot_paths must contain only finite non-negative values.")
 
@@ -1131,7 +1169,9 @@ class RoughBergomiQuantumPricer:
         mc_price = float(np.mean(payoffs))
         payoff_scale = float(np.max(payoffs))
         if payoff_scale > 1e100:
-            mc_se = float(np.std(payoffs / payoff_scale, ddof=1) * payoff_scale / math.sqrt(payoffs.size))
+            mc_se = float(
+                np.std(payoffs / payoff_scale, ddof=1) * payoff_scale / math.sqrt(payoffs.size)
+            )
         else:
             mc_se = float(np.std(payoffs, ddof=1) / math.sqrt(payoffs.size))
 
@@ -1220,16 +1260,18 @@ class RoughBergomiQuantumPricer:
             seed=None if use_seed is None else int(use_seed) + 1,
         )
         observed_diff = call_report.price - put_report.price
-        theoretical_diff = (
-            float(self.params.spot) * math.exp(-float(self.params.dividend_yield) * float(maturity))
-            - float(strike) * math.exp(-float(self.params.rate) * float(maturity))
-        )
+        theoretical_diff = float(self.params.spot) * math.exp(
+            -float(self.params.dividend_yield) * float(maturity)
+        ) - float(strike) * math.exp(-float(self.params.rate) * float(maturity))
         parity_error = abs(observed_diff - theoretical_diff)
-        iqae_half_sum = (
-            0.5 * (call_report.price_confidence_interval[1] - call_report.price_confidence_interval[0])
-            + 0.5 * (put_report.price_confidence_interval[1] - put_report.price_confidence_interval[0])
+        iqae_half_sum = 0.5 * (
+            call_report.price_confidence_interval[1] - call_report.price_confidence_interval[0]
+        ) + 0.5 * (
+            put_report.price_confidence_interval[1] - put_report.price_confidence_interval[0]
         )
-        mc_tol = 4.0 * math.hypot(call_report.classical_mc_std_error, put_report.classical_mc_std_error)
+        mc_tol = 4.0 * math.hypot(
+            call_report.classical_mc_std_error, put_report.classical_mc_std_error
+        )
         return {
             "call_price": call_report.price,
             "put_price": put_report.price,
@@ -1246,7 +1288,9 @@ class RoughBergomiQuantumPricer:
         dk: float = 0.02,
         seed: int | None = None,
     ) -> float:
-        """Compute ATM implied volatility skew |d sigma_imp / dk|_{k=0} in log-moneyness k = ln(K/F)."""
+        """Compute ATM implied volatility skew |d sigma_imp / dk|_{k=0} in log-moneyness k =
+        ln(K/F).
+        """
         maturity = _validate_real_scalar(maturity, "maturity", min_value=0.0, strict_min=True)
         dk = _validate_real_scalar(
             dk, "dk", min_value=0.0, strict_min=True, max_value=0.25, strict_max=True
@@ -1271,6 +1315,7 @@ class RoughBergomiQuantumPricer:
         )
         if put_lo.implied_vol is None or call_hi.implied_vol is None:
             raise ValidationError(
-                "Could not extract implied volatility at ATM skew strikes; check parameters or increase paths."
+                "Could not extract implied volatility at ATM skew strikes; check "
+                "parameters or increase paths."
             )
         return abs(call_hi.implied_vol - put_lo.implied_vol) / (2.0 * float(dk))

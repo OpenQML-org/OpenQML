@@ -1,11 +1,14 @@
-"""Hardware-aware transpilation: LightSABRE bidirectional SWAP routing, Weyl-chamber KAK, and native basis lowering."""
+"""Hardware-aware transpilation: LightSABRE bidirectional SWAP routing, Weyl-chamber KAK, and
+native basis lowering.
+"""
 
 from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass, field
-from typing import Any, Literal, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
 
 import numpy as np
 
@@ -38,12 +41,12 @@ class BackendTarget:
     edge_errors: Mapping[tuple[int, int], float] = field(default_factory=dict)
 
     @classmethod
-    def line(cls, num_qubits: int, *, basis: str = "ibm_heron") -> "BackendTarget":
+    def line(cls, num_qubits: int, *, basis: str = "ibm_heron") -> BackendTarget:
         edges = tuple((i, i + 1) for i in range(num_qubits - 1))
         return cls._from_preset(f"line_{num_qubits}", num_qubits, edges, basis)
 
     @classmethod
-    def grid(cls, rows: int, cols: int, *, basis: str = "google_willow") -> "BackendTarget":
+    def grid(cls, rows: int, cols: int, *, basis: str = "google_willow") -> BackendTarget:
         edges = []
         for r in range(rows):
             for c in range(cols):
@@ -55,7 +58,9 @@ class BackendTarget:
         return cls._from_preset(f"grid_{rows}x{cols}", rows * cols, tuple(edges), basis)
 
     @classmethod
-    def ibm_heron(cls, num_qubits: int = 16, edges: Sequence[tuple[int, int]] | None = None) -> "BackendTarget":
+    def ibm_heron(
+        cls, num_qubits: int = 16, edges: Sequence[tuple[int, int]] | None = None
+    ) -> BackendTarget:
         if edges is None:
             edges = [(i, i + 1) for i in range(num_qubits - 1)]
         return cls(
@@ -66,7 +71,7 @@ class BackendTarget:
         )
 
     @classmethod
-    def ionq_forte(cls, num_qubits: int = 12) -> "BackendTarget":
+    def ionq_forte(cls, num_qubits: int = 12) -> BackendTarget:
         # All-to-all trapped-ion connectivity
         edges = tuple((i, j) for i in range(num_qubits) for j in range(i + 1, num_qubits))
         return cls(
@@ -77,11 +82,13 @@ class BackendTarget:
         )
 
     @classmethod
-    def google_willow(cls, rows: int = 3, cols: int = 4) -> "BackendTarget":
+    def google_willow(cls, rows: int = 3, cols: int = 4) -> BackendTarget:
         return cls.grid(rows, cols, basis="google_willow")
 
     @classmethod
-    def _from_preset(cls, name: str, num_qubits: int, edges: tuple[tuple[int, int], ...], basis: str) -> "BackendTarget":
+    def _from_preset(
+        cls, name: str, num_qubits: int, edges: tuple[tuple[int, int], ...], basis: str
+    ) -> BackendTarget:
         if basis == "ibm_heron":
             bg = frozenset({"cz", "rz", "sx", "x"})
         elif basis == "google_willow":
@@ -217,7 +224,7 @@ def kak_decompose(unitary: np.ndarray) -> KAKDecomposition:
     # Adjust sum of phis to 0 mod 2*pi so D in SU(4)
     total_phi = float(np.sum(phis))
     k_wrap = round(total_phi / (2.0 * math.pi))
-    phis[0] -= (total_phi - 2.0 * math.pi * k_wrap)
+    phis[0] -= total_phi - 2.0 * math.pi * k_wrap
     D = np.exp(1.0j * phis)
 
     Q_L = np.real(U_m @ Q_R @ np.diag(D.conj()))
@@ -295,7 +302,8 @@ def _emit_1q_ibm_heron(circuit: Circuit, q: int, U: np.ndarray) -> Circuit:
         if abs(ang_p) > 1e-12:
             circuit = circuit.rz(ang_p, q)
         return circuit
-    # Exact identity (err ~ 1e-16): RZ(phi + pi) SX RZ(theta + pi) SX RZ(lam) == -i RZ(phi) RY(theta) RZ(lam)
+    # Exact identity (err ~ 1e-16): RZ(phi + pi) SX RZ(theta + pi) SX RZ(lam) == -i RZ(phi)
+    # RY(theta) RZ(lam)
     if abs(lam) > 1e-12:
         circuit = circuit.rz(math.remainder(lam, 2.0 * math.pi), q)
     circuit = circuit.sx(q)
@@ -325,9 +333,7 @@ def _emit_1q_zyz(circuit: Circuit, q: int, U: np.ndarray) -> Circuit:
 
 def _decompose_multi_qubit(circuit: Circuit) -> Circuit:
     """Decompose 3-qubit gates (ccx, cswap) into exact 1Q/2Q gates prior to routing."""
-    needs_decomp = any(
-        op.blocks or len(op.qubits) > 2 for op in circuit.operations
-    )
+    needs_decomp = any(op.blocks or len(op.qubits) > 2 for op in circuit.operations)
     if not needs_decomp:
         return circuit
     out = Circuit(
@@ -400,7 +406,9 @@ def _decompose_multi_qubit(circuit: Circuit) -> Circuit:
 def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
     """Lower standard OpenQML IR gates (symbolic or numeric) into target.basis_gates."""
     bg = target.basis_gates
-    out = Circuit(target.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase)
+    out = Circuit(
+        target.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
+    )
     for op in circuit.operations:
         name = op.name
         if op.blocks:
@@ -418,7 +426,20 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                 )
             )
             continue
-        if name in bg or name in CHANNEL_GATES or name in {"measure", "reset", "barrier", "classical_set", "break_loop", "continue_loop", "index_error"}:
+        if (
+            name in bg
+            or name in CHANNEL_GATES
+            or name
+            in {
+                "measure",
+                "reset",
+                "barrier",
+                "classical_set",
+                "break_loop",
+                "continue_loop",
+                "index_error",
+            }
+        ):
             out = out.append(op)
             continue
         if name == "id":
@@ -558,12 +579,16 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                     .ry(-math.pi / 2.0, c)
                 )
                 continue
-        if len(op.qubits) == 1 and op.kraus is None and (
-            ("sx" in bg and "rz" in bg)
-            or ("ry" in bg and "rz" in bg)
-            or ("rx" in bg and "rz" in bg)
-            or ("u" in bg)
-            or ("u3" in bg)
+        if (
+            len(op.qubits) == 1
+            and op.kraus is None
+            and (
+                ("sx" in bg and "rz" in bg)
+                or ("ry" in bg and "rz" in bg)
+                or ("rx" in bg and "rz" in bg)
+                or ("u" in bg)
+                or ("u3" in bg)
+            )
         ):
             has_symbolic = any(p.parameters for p in op.params)
             if has_symbolic:
@@ -597,7 +622,9 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                 if "u" in bg or "u3" in bg:
                     u_name = "u" if "u" in bg else "u3"
                     if name == "rx":
-                        out = out.append(Operation(u_name, (q0,), (op.params[0], -math.pi / 2.0, math.pi / 2.0)))
+                        out = out.append(
+                            Operation(u_name, (q0,), (op.params[0], -math.pi / 2.0, math.pi / 2.0))
+                        )
                         continue
                     if name == "ry":
                         out = out.append(Operation(u_name, (q0,), (op.params[0], 0.0, 0.0)))
@@ -607,6 +634,7 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                         continue
             else:
                 from ..sim.dense import statevector
+
                 sub = Circuit(1).append(Operation(op.name, (0,), op.params, matrix=op.matrix))
                 c0 = np.asarray(statevector(sub), dtype=np.complex128)
                 c1 = np.asarray(statevector(Circuit(1).x(0).compose(sub)), dtype=np.complex128)
@@ -677,7 +705,11 @@ def _lightsabre_route(
         components.append(comp)
     components.sort(key=lambda c: (-len(c), c[0]))
     has_2q = any(len(o.qubits) == 2 and o.name != "barrier" for o in circuit.operations)
-    usable_pool = components[0] if (has_2q and components and len(components[0]) >= n_log) else list(range(n_phys))
+    usable_pool = (
+        components[0]
+        if (has_2q and components and len(components[0]) >= n_log)
+        else list(range(n_phys))
+    )
 
     # Initial layout: identity on largest connected component (or random permutation for trials > 0)
     if seed == 0:
@@ -685,7 +717,7 @@ def _lightsabre_route(
     else:
         perm = rng.permutation(usable_pool)[:n_log]
         layout = {i: int(perm[i]) for i in range(n_log)}
-    inv_layout = {p: l for l, p in layout.items()}
+    inv_layout = {p: logical for logical, p in layout.items()}
 
     # Fail fast if any 2Q gate connects qubits in different connected components
     for o in circuit.operations:
@@ -693,26 +725,45 @@ def _lightsabre_route(
             pu_chk, pv_chk = layout[o.qubits[0]], layout[o.qubits[1]]
             if not math.isfinite(dist[pu_chk, pv_chk]):
                 raise ValidationError(
-                    f"Target coupling graph has no path between physical qubits {pu_chk} and {pv_chk}."
+                    f"Target coupling graph has no path between physical qubits "
+                    f"{pu_chk} and {pv_chk}."
                 )
 
+    swap_count = 0
+
     def _remap_block(block: Circuit) -> Circuit:
+        nonlocal swap_count
         mapped_ops: list[Operation] = []
         for bop in block.operations:
+            wires = tuple(layout[q] for q in bop.qubits)
             if bop.blocks:
-                remapped_sub = tuple(_remap_block(sb) for sb in bop.blocks)
                 mapped_ops.append(
-                    Operation(bop.name, tuple(layout[q] for q in bop.qubits), bop.params, bop.clbits, bop.matrix, bop.kraus, bop.condition, remapped_sub)
+                    replace(bop, qubits=wires, blocks=tuple(_remap_block(sb) for sb in bop.blocks))
                 )
-            else:
-                mq = tuple(layout[q] for q in bop.qubits)
-                if bop.name != "barrier" and len(mq) == 2 and mq[1] not in adj[mq[0]]:
+                continue
+            if bop.name != "barrier" and len(wires) > 2:
+                raise ValidationError(
+                    f"Routing expects at most two qubits in a block gate, got {bop.name}."
+                )
+            if bop.name != "barrier" and len(wires) == 2 and wires[1] not in adj[wires[0]]:
+                current, target_wire = wires
+                if not math.isfinite(dist[current, target_wire]):
                     raise ValidationError(
-                        f"Control-flow block contains non-adjacent 2Q gate {bop.name} on physical qubits {mq}."
+                        f"Control-flow gate {bop.name} has no route between wires {wires}."
                     )
-                mapped_ops.append(
-                    Operation(bop.name, mq, bop.params, bop.clbits, bop.matrix, bop.kraus, bop.condition, bop.blocks)
-                )
+                # Restore the entry layout before any subsequent gate, branch
+                # join, or loop iteration can observe the physical placement.
+                chain = []
+                while target_wire not in adj[current]:
+                    neighbor = min(adj[current], key=lambda wire: (dist[wire, target_wire], wire))
+                    chain.append(Operation("swap", (current, neighbor)))
+                    current = neighbor
+                mapped_ops.extend(chain)
+                mapped_ops.append(replace(bop, qubits=(current, target_wire)))
+                mapped_ops.extend(reversed(chain))
+                swap_count += 2 * len(chain)
+                continue
+            mapped_ops.append(replace(bop, qubits=wires))
         return Circuit(
             n_phys,
             operations=tuple(mapped_ops),
@@ -723,7 +774,6 @@ def _lightsabre_route(
     ops = list(circuit.operations)
     routed_ops: list[Operation] = []
     decay = np.ones(n_phys, dtype=np.float64)
-    swap_count = 0
     idx = 0
     stagnant = 0
     max_stagnant = max(10, 4 * n_phys)
@@ -734,21 +784,54 @@ def _lightsabre_route(
             mapped_q = tuple(layout[q] for q in op.qubits)
             remapped_blocks = tuple(_remap_block(b) for b in op.blocks)
             routed_ops.append(
-                Operation(op.name, mapped_q, op.params, op.clbits, op.matrix, op.kraus, op.condition, remapped_blocks)
+                Operation(
+                    op.name,
+                    mapped_q,
+                    op.params,
+                    op.clbits,
+                    op.matrix,
+                    op.kraus,
+                    op.condition,
+                    remapped_blocks,
+                )
             )
             idx += 1
             continue
         if len(op.qubits) <= 1 or op.name == "barrier":
             mapped_q = tuple(layout[q] for q in op.qubits)
-            routed_ops.append(Operation(op.name, mapped_q, op.params, op.clbits, op.matrix, op.kraus, op.condition, op.blocks))
+            routed_ops.append(
+                Operation(
+                    op.name,
+                    mapped_q,
+                    op.params,
+                    op.clbits,
+                    op.matrix,
+                    op.kraus,
+                    op.condition,
+                    op.blocks,
+                )
+            )
             idx += 1
             continue
         if len(op.qubits) > 2:
-            raise ValidationError(f"Routing expects <= 2-qubit gates, got {op.name} on {op.qubits}.")
+            raise ValidationError(
+                f"Routing expects <= 2-qubit gates, got {op.name} on {op.qubits}."
+            )
         u_log, v_log = op.qubits
         pu, pv = layout[u_log], layout[v_log]
         if pv in adj[pu]:
-            routed_ops.append(Operation(op.name, (pu, pv), op.params, op.clbits, op.matrix, op.kraus, op.condition, op.blocks))
+            routed_ops.append(
+                Operation(
+                    op.name,
+                    (pu, pv),
+                    op.params,
+                    op.clbits,
+                    op.matrix,
+                    op.kraus,
+                    op.condition,
+                    op.blocks,
+                )
+            )
             idx += 1
             stagnant = 0
             continue
@@ -766,7 +849,9 @@ def _lightsabre_route(
         else:
             # Collect lookahead two-qubit gates
             ext_gates = [
-                o.qubits for o in ops[idx + 1 : idx + 1 + lookahead_size] if len(o.qubits) == 2 and o.name != "barrier"
+                o.qubits
+                for o in ops[idx + 1 : idx + 1 + lookahead_size]
+                if len(o.qubits) == 2 and o.name != "barrier"
             ]
             # Candidate SWAPs touch pu or pv
             candidates: set[tuple[int, int]] = set()
@@ -777,7 +862,7 @@ def _lightsabre_route(
             best_edge = None
             for e1, e2 in sorted(candidates):
                 # Virtual swap on (e1, e2)
-                def _after(l_q: int) -> int:
+                def _after(l_q: int, e1=e1, e2=e2) -> int:
                     p_q = layout[l_q]
                     if p_q == e1:
                         return e2

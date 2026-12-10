@@ -169,8 +169,6 @@ def test_routed_mps_handles_wide_register_under_budget_and_admits_before_svd(mon
         oq.sim.MPSBackend().readout(c, obs, options=oq.ExecutionOptions(max_memory_mb=0.001))
 
 
-
-
 @pytest.mark.parametrize("framework", ["qiskit", "cirq"])
 def test_imported_circuit_runs_through_dense_and_routed_readouts(framework):
     native = pytest.importorskip(framework)

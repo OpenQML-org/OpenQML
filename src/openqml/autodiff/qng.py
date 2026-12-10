@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -49,7 +50,9 @@ def _to_float64_1d(x: Any) -> np.ndarray:
         x = t.numpy()
     raw = np.asarray(x)
     if raw.dtype == np.bool_ or np.iscomplexobj(raw) or not np.issubdtype(raw.dtype, np.number):
-        raise ValidationError(f"Parameters must contain real numeric values; got dtype {raw.dtype}.")
+        raise ValidationError(
+            f"Parameters must contain real numeric values; got dtype {raw.dtype}."
+        )
     arr = np.asarray(raw, dtype=np.float64).reshape(-1)
     if not np.all(np.isfinite(arr)):
         raise ValidationError("Parameters must contain only finite values.")
@@ -80,7 +83,12 @@ class QuantumNaturalGradientOptimizer:
     ) -> None:
         if metric_mode not in {"exact", "block_diagonal", "spsa_diagonal"}:
             raise ValidationError(f"Unsupported metric_mode {metric_mode!r}.")
-        if _is_bool(lr) or _is_bool(damping_init) or not (math.isfinite(lr) and lr > 0.0) or not (math.isfinite(damping_init) and damping_init > 0.0):
+        if (
+            _is_bool(lr)
+            or _is_bool(damping_init)
+            or not (math.isfinite(lr) and lr > 0.0)
+            or not (math.isfinite(damping_init) and damping_init > 0.0)
+        ):
             raise ValidationError("lr and damping_init must be finite and strictly positive.")
         if (
             len(damping_bounds) != 2
@@ -102,7 +110,11 @@ class QuantumNaturalGradientOptimizer:
             or gain_thresholds[0] >= gain_thresholds[1]
         ):
             raise ValidationError("gain_thresholds must be finite (lo, hi) with 0 < lo < hi.")
-        if _is_bool(max_backtracks) or not isinstance(max_backtracks, (int, np.integer)) or int(max_backtracks) < 0:
+        if (
+            _is_bool(max_backtracks)
+            or not isinstance(max_backtracks, (int, np.integer))
+            or int(max_backtracks) < 0
+        ):
             raise ValidationError("max_backtracks must be a non-negative integer.")
         if (
             _is_bool(armijo_c1)
@@ -129,16 +141,30 @@ class QuantumNaturalGradientOptimizer:
             or not (math.isfinite(damping_factors[1]) and damping_factors[1] > 1.0)
         ):
             raise ValidationError("damping_factors must be finite and > 1.0.")
-        if max_step_norm is not None and (_is_bool(max_step_norm) or not (math.isfinite(max_step_norm) and max_step_norm > 0.0)):
+        if max_step_norm is not None and (
+            _is_bool(max_step_norm) or not (math.isfinite(max_step_norm) and max_step_norm > 0.0)
+        ):
             raise ValidationError("max_step_norm must be finite and strictly positive when set.")
-        if seed is not None and (_is_bool(seed) or not isinstance(seed, (int, np.integer)) or int(seed) < 0):
+        if seed is not None and (
+            _is_bool(seed) or not isinstance(seed, (int, np.integer)) or int(seed) < 0
+        ):
             raise ValidationError("seed must be a non-negative integer or None.")
         if blocks is not None:
-            if not blocks or any(len(b) == 0 for b in blocks) or any(_is_bool(i) or not isinstance(i, (int, np.integer)) for b in blocks for i in b):
-                raise ValidationError("blocks must be non-empty and contain non-empty integer index blocks.")
+            if (
+                not blocks
+                or any(len(b) == 0 for b in blocks)
+                or any(
+                    _is_bool(i) or not isinstance(i, (int, np.integer)) for b in blocks for i in b
+                )
+            ):
+                raise ValidationError(
+                    "blocks must be non-empty and contain non-empty integer index blocks."
+                )
 
         self.metric_mode: MetricMode = metric_mode
-        self.blocks = tuple(tuple(int(i) for i in b) for b in blocks) if blocks is not None else None
+        self.blocks = (
+            tuple(tuple(int(i) for i in b) for b in blocks) if blocks is not None else None
+        )
         self.lr = float(lr)
         self._damping_init = float(np.clip(damping_init, damping_bounds[0], damping_bounds[1]))
         self.damping = self._damping_init
@@ -160,8 +186,12 @@ class QuantumNaturalGradientOptimizer:
         self.damping = self._damping_init
         self._spsa_diag_ema = None
 
-    def _solve_damped_pd(self, g: np.ndarray, grad: np.ndarray, lam: float) -> tuple[np.ndarray, float, float]:
-        """Solve (g + lam * I) dx = grad via Cholesky with jitter escalation; return (dx, used_lam, cond)."""
+    def _solve_damped_pd(
+        self, g: np.ndarray, grad: np.ndarray, lam: float
+    ) -> tuple[np.ndarray, float, float]:
+        """Solve (g + lam * I) dx = grad via Cholesky with jitter escalation; return (dx,
+        used_lam, cond).
+        """
         n = grad.shape[0]
         if n == 0:
             return np.zeros(0, dtype=np.float64), lam, 1.0
@@ -201,7 +231,12 @@ class QuantumNaturalGradientOptimizer:
             f_p0 = float(overlap_fn(params, params + c * d1))
             f_mp = float(overlap_fn(params, params - c * d1 + c * d2))
             f_m0 = float(overlap_fn(params, params - c * d1))
-            if not (math.isfinite(f_pp) and math.isfinite(f_p0) and math.isfinite(f_mp) and math.isfinite(f_m0)):
+            if not (
+                math.isfinite(f_pp)
+                and math.isfinite(f_p0)
+                and math.isfinite(f_mp)
+                and math.isfinite(f_m0)
+            ):
                 raise ValidationError("overlap_fn must return finite values.")
             delta_f = f_pp - f_p0 - f_mp + f_m0
             acc += (-delta_f / (4.0 * c * c)) * (d1 * d2)
@@ -236,11 +271,19 @@ class QuantumNaturalGradientOptimizer:
         if metric_fn is None:
             raise ValidationError(f"{self.metric_mode} mode requires metric_fn (or a Circuit).")
         g_raw = np.asarray(metric_fn(params))
-        if g_raw.dtype == np.bool_ or np.iscomplexobj(g_raw) or not np.issubdtype(g_raw.dtype, np.number):
-            raise ValidationError(f"metric_fn must return real numeric values; got dtype {g_raw.dtype}.")
+        if (
+            g_raw.dtype == np.bool_
+            or np.iscomplexobj(g_raw)
+            or not np.issubdtype(g_raw.dtype, np.number)
+        ):
+            raise ValidationError(
+                f"metric_fn must return real numeric values; got dtype {g_raw.dtype}."
+            )
         g_full = np.asarray(g_raw, dtype=np.float64)
         if g_full.shape != (p_dim, p_dim):
-            raise ValidationError(f"metric_fn must return shape ({p_dim}, {p_dim}), got {g_full.shape}.")
+            raise ValidationError(
+                f"metric_fn must return shape ({p_dim}, {p_dim}), got {g_full.shape}."
+            )
         if not np.all(np.isfinite(g_full)):
             raise ValidationError("metric_fn must return only finite values.")
 
@@ -290,15 +333,19 @@ class QuantumNaturalGradientOptimizer:
         metric_evals = 1
 
         if grad_norm == 0.0:
-            return theta, loss_0, {
-                "grad_norm": 0.0,
-                "cond": 1.0,
-                "damping": self.damping,
-                "step_size": 0.0,
-                "loss_evals": float(loss_evals),
-                "metric_evals": 0.0,
-                "accepted": 1.0,
-            }
+            return (
+                theta,
+                loss_0,
+                {
+                    "grad_norm": 0.0,
+                    "cond": 1.0,
+                    "damping": self.damping,
+                    "step_size": 0.0,
+                    "loss_evals": float(loss_evals),
+                    "metric_evals": 0.0,
+                    "accepted": 1.0,
+                },
+            )
 
         for attempt in range(2):
             p_dir, used_lam, cond, pgp = self._compute_direction(
@@ -328,7 +375,10 @@ class QuantumNaturalGradientOptimizer:
                 cand = theta + eta * p_dir
                 cand_loss = float(loss_fn(cand))
                 loss_evals += 1
-                if math.isfinite(cand_loss) and cand_loss <= loss_0 + self.armijo_c1 * eta * dir_deriv:
+                if (
+                    math.isfinite(cand_loss)
+                    and cand_loss <= loss_0 + self.armijo_c1 * eta * dir_deriv
+                ):
                     accepted = True
                     next_theta = cand
                     next_loss = cand_loss
@@ -347,27 +397,35 @@ class QuantumNaturalGradientOptimizer:
                     self.damping = min(self.damping_bounds[1], used_lam * g_up)
                 else:
                     self.damping = used_lam
-                return next_theta, next_loss, {
-                    "grad_norm": grad_norm,
-                    "cond": cond,
-                    "damping": used_lam,
-                    "step_size": eta,
-                    "loss_evals": float(loss_evals),
-                    "metric_evals": float(metric_evals),
-                    "accepted": 1.0,
-                }
+                return (
+                    next_theta,
+                    next_loss,
+                    {
+                        "grad_norm": grad_norm,
+                        "cond": cond,
+                        "damping": used_lam,
+                        "step_size": eta,
+                        "loss_evals": float(loss_evals),
+                        "metric_evals": float(metric_evals),
+                        "accepted": 1.0,
+                    },
+                )
             # Escalate damping and retry once
             self.damping = min(self.damping_bounds[1], used_lam * (self.damping_factors[1] ** 2))
 
-        return theta, loss_0, {
-            "grad_norm": grad_norm,
-            "cond": cond,
-            "damping": self.damping,
-            "step_size": 0.0,
-            "loss_evals": float(loss_evals),
-            "metric_evals": float(metric_evals),
-            "accepted": 0.0,
-        }
+        return (
+            theta,
+            loss_0,
+            {
+                "grad_norm": grad_norm,
+                "cond": cond,
+                "damping": self.damping,
+                "step_size": 0.0,
+                "loss_evals": float(loss_evals),
+                "metric_evals": float(metric_evals),
+                "accepted": 0.0,
+            },
+        )
 
     def minimize(
         self,
@@ -389,7 +447,9 @@ class QuantumNaturalGradientOptimizer:
 
         if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 0:
             raise ValidationError("max_steps must be a non-negative integer.")
-        if not (math.isfinite(grad_tol) and grad_tol >= 0.0) or not (math.isfinite(loss_tol) and loss_tol >= 0.0):
+        if not (math.isfinite(grad_tol) and grad_tol >= 0.0) or not (
+            math.isfinite(loss_tol) and loss_tol >= 0.0
+        ):
             raise ValidationError("grad_tol and loss_tol must be finite and non-negative.")
         theta = _to_float64_1d(init_params)
 
@@ -400,21 +460,28 @@ class QuantumNaturalGradientOptimizer:
             param_names = tuple(parameters) if parameters is not None else tuple(circ.parameters)
             if len(param_names) != theta.shape[0]:
                 raise ValidationError(
-                    f"init_params length {theta.shape[0]} does not match circuit parameters {len(param_names)}."
+                    f"init_params length {theta.shape[0]} does not match circuit "
+                    f"parameters {len(param_names)}."
                 )
 
             from ..sim.dense import expectation, statevector
-            from .adjoint import adjoint_vjp
             from . import quantum_metric
+            from .adjoint import adjoint_vjp
 
             def _bind(v: np.ndarray) -> dict[str, float]:
-                return {name: float(val) for name, val in zip(param_names, v)}
+                return {name: float(val) for name, val in zip(param_names, v, strict=False)}
 
             def loss_fn(v: np.ndarray) -> float:
                 return float(np.real(expectation(circ, observable, _bind(v))))
 
             def _default_grad(v: np.ndarray) -> np.ndarray:
-                g = adjoint_vjp(circ, (observable,), _bind(v), np.ones((1, 1), dtype=np.float64), parameters=param_names)
+                g = adjoint_vjp(
+                    circ,
+                    (observable,),
+                    _bind(v),
+                    np.ones((1, 1), dtype=np.float64),
+                    parameters=param_names,
+                )
                 return np.asarray(g, dtype=np.float64).reshape(-1)
 
             qm_plan = (

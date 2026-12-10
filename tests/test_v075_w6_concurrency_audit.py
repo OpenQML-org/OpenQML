@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import math
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-import pytest
 
 import openqml
 import openqml._lazy as _lazy
@@ -26,7 +25,7 @@ from openqml.compute.kernel import ComputePolicy, compute_context, get_compute_k
 from openqml.ir.core import Circuit
 from openqml.ir.observables import PauliString
 from openqml.ir.parameters import Parameter
-from openqml.qml.model_zoo import create_model, list_models
+from openqml.qml.model_zoo import list_models
 from openqml.sim.dense import expectations, statevector
 from openqml.sim.router import _extract_circuit_features, auto_simulate, inspect_circuit
 
@@ -185,7 +184,9 @@ def test_concurrent_simulation_and_fusion_caches():
 
 
 def test_concurrent_gradient_computation_and_compute_context():
-    """16 threads concurrently computing adjoint_vjp, QNode jacobians, and isolated compute_context."""
+    """16 threads concurrently computing adjoint_vjp, QNode jacobians, and isolated
+    compute_context.
+    """
     a, b, c = Parameter("a"), Parameter("b"), Parameter("c")
     circ = Circuit(2).ry(a, 0).rz(b, 0).cx(0, 1).rx(c, 1).ry(a * 0.5, 1)
     obs = (PauliString("ZI"), PauliString("IZ"), PauliString("ZZ"))

@@ -13,12 +13,12 @@ Deterministic-seed adversarial differential fuzzing across OpenQML's independent
 from __future__ import annotations
 
 import math
+
 import numpy as np
 import pytest
 
 import openqml as oq
-from openqml import autodiff, finance, interop, ir, sim
-from openqml.finance import quantum_portfolio
+from openqml import autodiff, interop, ir, sim
 from openqml.interop import qasm_roundtrip
 from openqml.ir import compiler, pauli_fusion, phase_folding, zx_opt
 from openqml.sim.pauli_prop import PauliPropagationPlan
@@ -31,7 +31,6 @@ jax.config.update("jax_enable_x64", True)
 
 from openqml.qml.interfaces import jax as oq_jax  # noqa: E402
 from openqml.qml.interfaces import torch as oq_torch  # noqa: E402
-
 
 # ---------------------------------------------------------------------------
 # Deterministic random generators & equivalence helpers
@@ -133,7 +132,9 @@ def _random_pauli_string(n_qubits: int, rng: np.random.Generator) -> ir.PauliStr
     return ir.PauliString(paulis)
 
 
-def _random_hamiltonian(n_qubits: int, rng: np.random.Generator, n_terms: int = 3) -> ir.Hamiltonian:
+def _random_hamiltonian(
+    n_qubits: int, rng: np.random.Generator, n_terms: int = 3
+) -> ir.Hamiltonian:
     terms = []
     for _ in range(n_terms):
         ps = "".join(rng.choice(["I", "X", "Y", "Z"], size=n_qubits))
@@ -172,7 +173,9 @@ def _unitary_error_up_to_global_phase(U1: np.ndarray, U2: np.ndarray) -> float:
     return float(np.max(np.abs(U1 * phase - U2)))
 
 
-def _unpermute_statevector(sv: np.ndarray, final_layout: dict[int, int], n_qubits: int) -> np.ndarray:
+def _unpermute_statevector(
+    sv: np.ndarray, final_layout: dict[int, int], n_qubits: int
+) -> np.ndarray:
     tensor = np.asarray(sv, dtype=np.complex128).reshape((2,) * n_qubits)
     axes = [final_layout[logical] for logical in range(n_qubits)]
     return np.transpose(tensor, axes).reshape(-1)
@@ -210,8 +213,10 @@ def _make_random_param_circuit(
                 if allow_nonlinear and rng.random() < 0.25:
                     expr = 0.5 * (pA * pB) + float(rng.uniform(-0.5, 0.5))
                 else:
-                    expr = float(rng.uniform(-1.5, 1.5)) * pA + float(rng.uniform(-1.0, 1.0)) * pB + float(
-                        rng.uniform(-0.5, 0.5)
+                    expr = (
+                        float(rng.uniform(-1.5, 1.5)) * pA
+                        + float(rng.uniform(-1.0, 1.0)) * pB
+                        + float(rng.uniform(-0.5, 0.5))
                     )
                 c = getattr(c, g2)(expr, q, q2)
         else:
@@ -295,7 +300,9 @@ class TestDifferentialSimulatorParity:
 
         # 4. HPCBatchSimulator
         hpc = sim.HPCBatchSimulator()
-        exp_hpc = np.asarray(hpc.run_batch(circuit, [{}], observables=observables), dtype=np.float64)[0]
+        exp_hpc = np.asarray(
+            hpc.run_batch(circuit, [{}], observables=observables), dtype=np.float64
+        )[0]
         assert np.allclose(exp_hpc, exp_dense, atol=1e-9), (
             f"seed={seed}: HPCBatchSimulator diverged from dense: {exp_hpc} vs {exp_dense}"
         )
@@ -303,7 +310,9 @@ class TestDifferentialSimulatorParity:
         # 5. PauliPropagation (untruncated: tau=0.0, w_max=None)
         exp_pp = np.array(
             [
-                PauliPropagationPlan(circuit, obs, tau=0.0, w_max=None, max_terms=200000).run().expectation
+                PauliPropagationPlan(circuit, obs, tau=0.0, w_max=None, max_terms=200000)
+                .run()
+                .expectation
                 for obs in observables
             ],
             dtype=np.float64,
@@ -314,7 +323,9 @@ class TestDifferentialSimulatorParity:
 
     @pytest.mark.parametrize("seed", list(range(15)))
     def test_four_engine_rich_controlled_gates_parity(self, seed: int) -> None:
-        """Exact parity (atol=1e-9) on rich controlled-gate circuits across dense, density, mps, hpc_batch."""
+        """Exact parity (atol=1e-9) on rich controlled-gate circuits across dense, density, mps,
+        hpc_batch.
+        """
         rng = np.random.default_rng(1500 + seed)
         n_qubits = (seed % 4) + 2  # 2..5 qubits
         depth = int(rng.integers(6, 14))
@@ -325,7 +336,21 @@ class TestDifferentialSimulatorParity:
                 q2 = int((q + rng.integers(1, n_qubits)) % n_qubits)
                 g2 = str(
                     rng.choice(
-                        ["cx", "cy", "cz", "cp", "crx", "cry", "crz", "ch", "iswap", "swap", "rxx", "ryy", "rzz"]
+                        [
+                            "cx",
+                            "cy",
+                            "cz",
+                            "cp",
+                            "crx",
+                            "cry",
+                            "crz",
+                            "ch",
+                            "iswap",
+                            "swap",
+                            "rxx",
+                            "ryy",
+                            "rzz",
+                        ]
                     )
                 )
                 if g2 in {"cx", "cy", "cz", "ch", "iswap", "swap"}:
@@ -365,7 +390,9 @@ class TestDifferentialSimulatorParity:
 
     @pytest.mark.parametrize("seed", list(range(10)))
     def test_parameterized_batch_simulator_parity(self, seed: int) -> None:
-        """Batched parameter bindings parity across dense, density, mps, hpc_batch, and pauli_prop."""
+        """Batched parameter bindings parity across dense, density, mps, hpc_batch, and
+        pauli_prop.
+        """
         rng = np.random.default_rng(1800 + seed)
         n_qubits = (seed % 4) + 1
         c, pnames = _make_random_param_circuit(
@@ -410,7 +437,9 @@ class TestDifferentialSimulatorParity:
 class TestDifferentialCompilerEquivalence:
     @pytest.mark.parametrize("seed", list(range(30)))
     def test_compiler_passes_full_unitary_equivalence(self, seed: int) -> None:
-        """Full unitary & expectation equivalence (atol=1e-8) across all compiler passes & QASM3 round-trip."""
+        """Full unitary & expectation equivalence (atol=1e-8) across all compiler passes & QASM3
+        round-trip.
+        """
         rng = np.random.default_rng(2000 + seed)
         n_qubits = (seed % 4) + 1  # 1..4 qubits (full 2^n unitary)
         depth = int(rng.integers(6, 15))
@@ -429,7 +458,10 @@ class TestDifferentialCompilerEquivalence:
             ("optimize_zx[full_reduce]", zx_opt.optimize_zx(c, strategy="full_reduce").circuit),
             ("optimize_zx[phase_poly]", zx_opt.optimize_zx(c, strategy="phase_poly").circuit),
             ("phase_folding", phase_folding.fold_block(c, lambda _: None)[0]),
-            ("transpile_to_basis[ibm]", qasm_roundtrip.transpile_to_basis(c, basis=("rz", "sx", "x", "cx"))),
+            (
+                "transpile_to_basis[ibm]",
+                qasm_roundtrip.transpile_to_basis(c, basis=("rz", "sx", "x", "cx")),
+            ),
             ("transpile_to_basis[u3]", qasm_roundtrip.transpile_to_basis(c, basis=("u3", "cx"))),
             ("openqasm3_roundtrip", c_qasm3),
         ]
@@ -446,7 +478,9 @@ class TestDifferentialCompilerEquivalence:
 
     @pytest.mark.parametrize("seed", list(range(20)))
     def test_transpile_multi_basis_and_topology_equivalence(self, seed: int) -> None:
-        """Transpiler equivalence (atol=1e-8) across coupling topologies, basis sets, and opt levels 0..3."""
+        """Transpiler equivalence (atol=1e-8) across coupling topologies, basis sets, and opt
+        levels 0..3.
+        """
         rng = np.random.default_rng(2500 + seed)
         n_qubits = (seed % 3) + 2  # 2..4 qubits
         depth = int(rng.integers(6, 13))
@@ -488,12 +522,15 @@ class TestDifferentialCompilerEquivalence:
         res = oq.transpile(c, target, optimization_level=2, seed=0)
         for op in res.circuit.operations:
             assert op.name in target.basis_gates, (
-                f"Non-basis gate '{op.name}' leaked into transpiled circuit for basis={target.basis_gates}"
+                f"Non-basis gate '{op.name}' leaked into transpiled circuit for basis="
+                f"{target.basis_gates}"
             )
 
     @pytest.mark.parametrize("seed", list(range(15)))
     def test_parameterized_compiler_and_qasm3_roundtrip_equivalence(self, seed: int) -> None:
-        """Parameterized circuits survive compiler passes & OpenQASM 3 round-trip with exact unitary parity."""
+        """Parameterized circuits survive compiler passes & OpenQASM 3 round-trip with exact
+        unitary parity.
+        """
         rng = np.random.default_rng(2800 + seed)
         n_qubits = (seed % 3) + 2  # 2..4 qubits
         c, pnames = _make_random_param_circuit(
@@ -510,7 +547,10 @@ class TestDifferentialCompilerEquivalence:
             ("fuse_pauli_rotations", pauli_fusion.fuse_pauli_rotations(c).circuit),
             ("optimize_zx[full_reduce]", zx_opt.optimize_zx(c, strategy="full_reduce").circuit),
             ("phase_folding", phase_folding.fold_block(c, lambda _: None)[0]),
-            ("transpile_to_basis[ibm]", qasm_roundtrip.transpile_to_basis(c, basis=("rz", "sx", "x", "cx"))),
+            (
+                "transpile_to_basis[ibm]",
+                qasm_roundtrip.transpile_to_basis(c, basis=("rz", "sx", "x", "cx")),
+            ),
             ("openqasm3_roundtrip", c_qasm3),
         ]
         for pname, c_opt in passes:
@@ -538,7 +578,10 @@ class TestDifferentialCompilerEquivalence:
 
         c_id = c.compose(c.inverse())
         U_id = _circuit_unitary(c_id)
-        assert _unitary_error_up_to_global_phase(U_id, np.eye(1 << n_qubits, dtype=np.complex128)) <= 1e-8
+        assert (
+            _unitary_error_up_to_global_phase(U_id, np.eye(1 << n_qubits, dtype=np.complex128))
+            <= 1e-8
+        )
 
 
 # ===========================================================================
@@ -549,20 +592,27 @@ class TestDifferentialCompilerEquivalence:
 class TestDifferentialAutodiffParity:
     @pytest.mark.parametrize("seed", list(range(25)))
     def test_five_engine_autodiff_parity_random_circuits(self, seed: int) -> None:
-        """Exact gradient parity (atol=1e-6) across adjoint, parameter_shift, FD, PyTorch, and JAX."""
+        """Exact gradient parity (atol=1e-6) across adjoint, parameter_shift, FD, PyTorch, and
+        JAX.
+        """
         rng = np.random.default_rng(3000 + seed)
         n_qubits = (seed % 4) + 1  # 1..4 qubits
         n_params = int(rng.integers(2, 5))
         depth = int(rng.integers(6, 12))
         c, pnames = _make_random_param_circuit(
-            n_qubits, n_params=n_params, depth=depth, rng=rng, allow_controlled=True, allow_nonlinear=True
+            n_qubits,
+            n_params=n_params,
+            depth=depth,
+            rng=rng,
+            allow_controlled=True,
+            allow_nonlinear=True,
         )
         observables = [
             _random_pauli_string(n_qubits, rng),
             _random_hamiltonian(n_qubits, rng, n_terms=3),
         ]
         vals = rng.uniform(-math.pi, math.pi, size=len(pnames))
-        bindings = {name: float(v) for name, v in zip(pnames, vals)}
+        bindings = {name: float(v) for name, v in zip(pnames, vals, strict=False)}
         cot = rng.uniform(-1.5, 1.5, size=(1, len(observables)))
 
         # 1. Central finite differences (ground-truth numerical oracle)
@@ -586,7 +636,8 @@ class TestDifferentialAutodiffParity:
             f"seed={seed}: parameter_shift_vjp vs FD max_err={np.max(np.abs(g_ps - g_fd)):.3e}"
         )
         assert np.allclose(g_adj, g_ps, atol=1e-9), (
-            f"seed={seed}: adjoint_vjp vs parameter_shift_vjp max_err={np.max(np.abs(g_adj - g_ps)):.3e}"
+            f"seed={seed}: adjoint_vjp vs parameter_shift_vjp max_err="
+            f"{np.max(np.abs(g_adj - g_ps)):.3e}"
         )
 
         # 4. PyTorch autograd (CrossFrameworkQNode)
@@ -597,7 +648,8 @@ class TestDifferentialAutodiffParity:
         t_loss.backward()
         g_torch = t_params.grad.detach().cpu().numpy()
         assert np.allclose(g_torch, g_adj, atol=1e-6), (
-            f"seed={seed}: PyTorch autograd vs adjoint max_err={np.max(np.abs(g_torch - g_adj)):.3e}"
+            f"seed={seed}: PyTorch autograd vs adjoint max_err="
+            f"{np.max(np.abs(g_torch - g_adj)):.3e}"
         )
 
         # 5. JAX jax.grad (CrossFrameworkQNode)
@@ -613,13 +665,18 @@ class TestDifferentialAutodiffParity:
 
     @pytest.mark.parametrize("seed", list(range(12)))
     def test_autodiff_jvp_jacobian_and_hpc_vjp_parity(self, seed: int) -> None:
-        """Parity across adjoint_vjp, adjoint_jvp, parameter_shift_jacobian, HPCBatch vjp_batch, and PauliProp QNode."""
+        """Parity across adjoint_vjp, adjoint_jvp, parameter_shift_jacobian, HPCBatch vjp_batch,
+        and PauliProp QNode.
+        """
         rng = np.random.default_rng(3500 + seed)
         n_qubits = (seed % 3) + 2
         c, pnames = _make_random_param_circuit(
             n_qubits, n_params=3, depth=7, rng=rng, allow_controlled=False, allow_nonlinear=True
         )
-        observables = [_random_pauli_string(n_qubits, rng), _random_hamiltonian(n_qubits, rng, n_terms=2)]
+        observables = [
+            _random_pauli_string(n_qubits, rng),
+            _random_hamiltonian(n_qubits, rng, n_terms=2),
+        ]
         batch_size = 3
         bindings_batch = [
             {p: float(rng.uniform(-math.pi, math.pi)) for p in pnames} for _ in range(batch_size)
@@ -679,7 +736,9 @@ class TestDifferentialAutodiffParity:
 
     @pytest.mark.parametrize("seed", list(range(10)))
     def test_torch_and_jax_quantum_layer_parity(self, seed: int) -> None:
-        """Forward + input/weight gradient parity across torch.QuantumLayer, jax.QuantumLayer, and adjoint_vjp."""
+        """Forward + input/weight gradient parity across torch.QuantumLayer, jax.QuantumLayer, and
+        adjoint_vjp.
+        """
         rng = np.random.default_rng(3800 + seed)
         n_qubits = (seed % 3) + 2
         c, pnames = _make_random_param_circuit(
@@ -687,7 +746,10 @@ class TestDifferentialAutodiffParity:
         )
         in_params = pnames[:2]
         w_params = pnames[2:]
-        observables = [_random_pauli_string(n_qubits, rng), _random_hamiltonian(n_qubits, rng, n_terms=2)]
+        observables = [
+            _random_pauli_string(n_qubits, rng),
+            _random_hamiltonian(n_qubits, rng, n_terms=2),
+        ]
 
         batch_size = 3
         x_np = rng.uniform(-math.pi, math.pi, size=(batch_size, len(in_params)))
@@ -695,7 +757,9 @@ class TestDifferentialAutodiffParity:
         cot_np = rng.uniform(-1.0, 1.0, size=(batch_size, len(observables)))
 
         # PyTorch QuantumLayer
-        t_layer = oq_torch.QuantumLayer(c, in_params, w_params, observables=observables, dtype=torch.float64)
+        t_layer = oq_torch.QuantumLayer(
+            c, in_params, w_params, observables=observables, dtype=torch.float64
+        )
         with torch.no_grad():
             t_layer.weights.copy_(torch.tensor(w_np, dtype=torch.float64))
         tx = torch.tensor(x_np, dtype=torch.float64, requires_grad=True)
@@ -746,7 +810,9 @@ class TestDifferentialAutodiffParity:
 def _make_random_finance_dataset(
     seed: int, regime: str
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Generate (returns, expected_returns, cov) for PD, ill-conditioned, near-singular, or zero-var regimes."""
+    """Generate (returns, expected_returns, cov) for PD, ill-conditioned, near-singular, or
+    zero-var regimes.
+    """
     rng = np.random.default_rng(4000 + seed)
     n_assets = int(rng.integers(3, 8))
     n_periods = int(rng.integers(45, 95))
@@ -775,5 +841,3 @@ def _make_random_finance_dataset(
     if regime == "zero_variance":
         returns[:, 0] = mu[0]
     return returns, mu, cov
-
-

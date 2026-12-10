@@ -62,7 +62,10 @@ def _format_doctor_table(packages: dict, hw: dict) -> str:
     )
     lines = [
         "OpenQML Doctor",
-        f"  Python:               {platform.python_version()} ({platform.system()} {platform.machine()})",
+        (
+            f"  Python:               {platform.python_version()} ({platform.system()} "
+            f"{platform.machine()})"
+        ),
         f"  CPU Cores:            {hw['cpu_count']}",
         f"  C/SIMD Acceleration:  {'enabled' if hw['c_simd_kernel'] else 'numpy-fallback'}",
         f"  GPU Detected:         {'yes' if hw['gpu_detected'] else 'no'}",
@@ -122,9 +125,7 @@ def main(argv=None):
         prog="openqml",
         description="OpenQML: hybrid ML, quantitative finance, and circuit runtime toolkit.",
     )
-    parser.add_argument(
-        "-V", "--version", action="version", version=f"openqml {__version__}"
-    )
+    parser.add_argument("-V", "--version", action="version", version=f"openqml {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser(
@@ -135,10 +136,15 @@ def main(argv=None):
         "--report", action="store_true", help="Include full dependency and platform details"
     )
     doctor.add_argument(
-        "--json", dest="as_json", action="store_true", help="Emit JSON output (default unless --table is set)"
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit JSON output (default unless --table is set)",
     )
     doctor.add_argument(
-        "--table", action="store_true", help="Display a human-readable hardware and dependency table"
+        "--table",
+        action="store_true",
+        help="Display a human-readable hardware and dependency table",
     )
     doctor.add_argument(
         "--check-imports", action="store_true", help="Probe imports in isolated subprocesses"
@@ -345,7 +351,8 @@ def main(argv=None):
             else:
                 print(
                     f"OpenQML {__version__} is ready "
-                    f"(auto-backend -> {hw['resolved_default_engine']}, executed on '{result.backend}').\n"
+                    f"(auto-backend -> {hw['resolved_default_engine']}, "
+                    f"executed on '{result.backend}').\n"
                     "\nStarter snippet:\n"
                     "  import openqml as oq\n"
                     "  model = oq.Circuit(2).ry(0.5, 0).cx(0, 1)\n"

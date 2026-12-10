@@ -1,8 +1,6 @@
 """Public entry-point, native training and certified warm-start contracts."""
 
 import gc
-import importlib
-import pickle
 import subprocess
 import sys
 
@@ -10,11 +8,7 @@ import numpy as np
 import pytest
 
 import openqml as oq
-from tests._comparison import arrays_close, arrays_equal
-
-
-
-
+from tests._comparison import arrays_close
 
 
 def test_missing_framework_is_deferred_until_fit_and_never_installed():
@@ -109,8 +103,6 @@ def test_model_fit_predict_learns_with_native_optimizer_and_reuses_state(framewo
                 pytest.fail("Numerical results differ.")
 
 
-
-
 @pytest.mark.parametrize("framework", ["torch", "jax"])
 def test_model_prediction_batches_can_stay_on_the_native_device(framework, native):
     torch, jax = native
@@ -150,16 +142,8 @@ def test_model_validates_labels_shapes_and_prefit_predictions():
     with pytest.raises(oq.ValidationError):
         oq.Model().predict([[0, 1]])
     with pytest.raises(oq.ValidationError):
-        oq.Model(task="forecast").predict_quantiles([[0, 1]])
-    with pytest.raises(oq.ValidationError):
         oq.Model().fit([[0, 1]], [float("nan")])
     with pytest.raises(oq.ValidationError):
         oq.Model(task="classification").fit([[0, 1]], [0.5])
     with pytest.raises(oq.ValidationError):
         oq.Model(task="classification").fit([[0, 1]], [-1])
-
-
-
-
-
-

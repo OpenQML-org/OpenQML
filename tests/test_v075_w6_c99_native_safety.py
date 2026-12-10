@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import platform
+import shlex
+import shutil
 import subprocess
 import sysconfig
 import tempfile
@@ -23,12 +26,17 @@ C_SRC = ROOT / "src" / "openqml" / "sim" / "_cpu_kernels.c"
 
 
 def _compile_cpu_kernels(build_dir: Path, *, extra_flags: tuple[str, ...] = ()):
-    compiler = sysconfig.get_config_var("CC") or "gcc"
-    compiler_cmd = compiler.split()[0]
+    if os.name == "nt":
+        pytest.skip("This direct compiler check uses POSIX compiler flags.")
+    compiler = shlex.split(os.environ.get("CC") or sysconfig.get_config_var("CC") or "cc")
+    if not compiler or shutil.which(compiler[0]) is None:
+        compiler = [shutil.which("cc") or shutil.which("gcc")]
+        if compiler[0] is None:
+            pytest.skip("A C compiler is required.")
     include_dir = sysconfig.get_path("include")
     so_path = build_dir / "_cpu_kernels_w6_test.abi3.so"
     cmd = [
-        compiler_cmd,
+        *compiler,
         "-std=c99",
         "-O2",
         "-fPIC",
@@ -47,7 +55,8 @@ def _compile_cpu_kernels(build_dir: Path, *, extra_flags: tuple[str, ...] = ()):
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"C99 compile failed ({proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            f"C99 compile failed ({proc.returncode}):\nSTDOUT:\n{proc.stdout}"
+            f"\nSTDERR:\n{proc.stderr}"
         )
     spec = importlib.util.spec_from_file_location("_cpu_kernels", str(so_path))
     assert spec is not None and spec.loader is not None
@@ -61,8 +70,8 @@ def c_kernels():
     with tempfile.TemporaryDirectory(prefix="openqml_w6_c99_") as tmp:
         build_dir = Path(tmp)
         flags: list[str] = []
-        if platform.machine().lower() in {"x86_64", "amd64"}:
-            flags.extend(["-fopenmp", "-mavx2"])
+        if platform.system() == "Linux" and platform.machine().lower() in {"x86_64", "amd64"}:
+            flags.append("-fopenmp")
         try:
             mod = _compile_cpu_kernels(build_dir, extra_flags=tuple(flags))
         except RuntimeError:
@@ -204,7 +213,9 @@ def test_empty_batch_zero_qubit_and_unaligned_buffers(c_kernels):
     # 0-qubit (width=1)
     s1 = np.array([0.6 + 0.8j], dtype=np.complex128)
     assert np.allclose(c_kernels.probabilities_batch(s1), [1.0])
-    assert np.allclose(c_kernels.expectation_pauli_z_batch(s1, np.array([0], dtype=np.uint64)), [1.0])
+    assert np.allclose(
+        c_kernels.expectation_pauli_z_batch(s1, np.array([0], dtype=np.uint64)), [1.0]
+    )
 
     # Unaligned 4-byte-shifted buffer
     raw = np.zeros(16 * 8 + 8, dtype=np.uint8)
@@ -236,8 +247,9 @@ def test_openmp_wide_state_and_python_c_boundary_parity(c_kernels):
     # Verify dense.py & HPCBatchSimulator parity with compiled C kernels vs pure NumPy
     circ = Circuit(4)
     circ.h(0).ry(0.4, 1).cx(0, 1).rzz(0.3, 1, 2).cz(2, 3).rz(-0.5, 3)
-    with patch.object(dense_mod, "_cpu_kernels", c_kernels), patch.object(
-        hpc_mod, "_cpu_kernels", c_kernels
+    with (
+        patch.object(dense_mod, "_cpu_kernels", c_kernels),
+        patch.object(hpc_mod, "_cpu_kernels", c_kernels),
     ):
         sim_c = HPCBatchSimulator(HPCBatchConfig(use_cpu_kernels=True, max_fused_qubits=3))
         sim_np = HPCBatchSimulator(HPCBatchConfig(use_cpu_kernels=False, max_fused_qubits=3))
@@ -281,7 +293,9 @@ def test_apply_grover_power_c99_exact_and_guards(c_kernels):
 
 
 def test_state_overlap_gram_c99_exact_and_guards(c_kernels):
-    """C99 state_overlap_gram matches <psi_i|psi_j> (< 1e-13), preserves Hermitian symmetry, and enforces guards."""
+    """C99 state_overlap_gram matches <psi_i|psi_j> (< 1e-13), preserves Hermitian symmetry, and
+    enforces guards.
+    """
     rng = np.random.default_rng(19)
     for batch, dim in ((6, 64), (16, 1024)):
         states = rng.normal(size=(batch, dim)) + 1j * rng.normal(size=(batch, dim))
@@ -309,7 +323,7 @@ def test_state_overlap_gram_c99_exact_and_guards(c_kernels):
 
 
 def test_fubini_study_gram_c99_exact_and_guards(c_kernels):
-    """C99 fubini_study_gram matches Re(<d_i psi|d_j psi> - <d_i psi|psi><psi|d_j psi>) (< 1e-13)."""
+    "C99 fubini_study_gram matches Re(<d_i psi|d_j psi> - <d_i psi|psi><psi|d_j psi>) (< 1e-13)."
     rng = np.random.default_rng(31)
     for n_params, dim in ((6, 64), (16, 1024)):
         psi = rng.normal(size=dim) + 1j * rng.normal(size=dim)
@@ -339,7 +353,9 @@ def test_fubini_study_gram_c99_exact_and_guards(c_kernels):
 
 
 def test_apply_pauli_rotation_c99_exact_and_guards(c_kernels):
-    """C99 apply_pauli_rotation matches exact exp(-i*(angle/2)*P) (< 1e-13) for diagonal & general k-body Paulis."""
+    """C99 apply_pauli_rotation matches exact exp(-i*(angle/2)*P) (< 1e-13) for diagonal & general
+    k-body Paulis.
+    """
     mats = {
         "I": np.eye(2, dtype=np.complex128),
         "X": np.array([[0, 1], [1, 0]], dtype=np.complex128),
@@ -383,7 +399,9 @@ def test_apply_pauli_rotation_c99_exact_and_guards(c_kernels):
 
 
 def test_meyer_wallach_purity_batch_c99_exact_and_guards(c_kernels):
-    """C99 meyer_wallach_purity_batch matches exact Q(|psi>) (< 1e-14), handles OpenMP batching, and enforces guards."""
+    """C99 meyer_wallach_purity_batch matches exact Q(|psi>) (< 1e-14), handles OpenMP batching,
+    and enforces guards.
+    """
     rng = np.random.default_rng(101)
     n, batch = 6, 128
     dim = 1 << n
@@ -422,7 +440,9 @@ def test_meyer_wallach_purity_batch_c99_exact_and_guards(c_kernels):
 
     # Guard checks: non-power-of-two, wrong out length, non-finite
     with pytest.raises(ValueError):
-        c_kernels.meyer_wallach_purity_batch(np.ones((2, 6), dtype=np.complex128), np.empty(2, dtype=np.float64), False)
+        c_kernels.meyer_wallach_purity_batch(
+            np.ones((2, 6), dtype=np.complex128), np.empty(2, dtype=np.float64), False
+        )
     with pytest.raises(ValueError):
         c_kernels.meyer_wallach_purity_batch(states[:2], np.empty(3, dtype=np.float64), False)
     bad = states[:2].copy()
@@ -432,7 +452,9 @@ def test_meyer_wallach_purity_batch_c99_exact_and_guards(c_kernels):
 
 
 def test_pauli_commutator_gradient_batch_c99_exact_and_guards(c_kernels):
-    """C99 pauli_commutator_gradient_batch matches 2*Im(<chi|P_m|psi>) (< 1e-13) and enforces guards."""
+    """C99 pauli_commutator_gradient_batch matches 2*Im(<chi|P_m|psi>) (< 1e-13) and enforces
+    guards.
+    """
     mats = {
         "I": np.eye(2, dtype=np.complex128),
         "X": np.array([[0, 1], [1, 0]], dtype=np.complex128),
@@ -442,7 +464,9 @@ def test_pauli_commutator_gradient_batch_c99_exact_and_guards(c_kernels):
     rng = np.random.default_rng(202)
     n = 4
     dim = 1 << n
-    chi = np.ascontiguousarray(rng.normal(size=dim) + 1j * rng.normal(size=dim), dtype=np.complex128)
+    chi = np.ascontiguousarray(
+        rng.normal(size=dim) + 1j * rng.normal(size=dim), dtype=np.complex128
+    )
     psi = rng.normal(size=dim) + 1j * rng.normal(size=dim)
     psi = np.ascontiguousarray(psi / np.linalg.norm(psi), dtype=np.complex128)
     paulis = ["XIII", "YIII", "ZIII", "XYZI", "YYXX", "ZZYX", "IZXY", "YYYY", "XXXX", "ZZZZ"]
@@ -453,10 +477,15 @@ def test_pauli_commutator_gradient_batch_c99_exact_and_guards(c_kernels):
         for q, ch in enumerate(pstr):
             P = np.kron(P, mats[ch])
             bit = 1 << (n - 1 - q)
-            if ch in ("X", "Y"): x_m |= bit
-            if ch in ("Z", "Y"): z_m |= bit
-            if ch == "Y": y_c += 1
-        xm.append(x_m); zm.append(z_m); ym.append(y_c & 3)
+            if ch in ("X", "Y"):
+                x_m |= bit
+            if ch in ("Z", "Y"):
+                z_m |= bit
+            if ch == "Y":
+                y_c += 1
+        xm.append(x_m)
+        zm.append(z_m)
+        ym.append(y_c & 3)
         ref.append(float(2.0 * np.imag(np.vdot(chi, P @ psi))))
 
     out = np.empty(len(paulis), dtype=np.float64)
@@ -474,20 +503,32 @@ def test_pauli_commutator_gradient_batch_c99_exact_and_guards(c_kernels):
     # Guard checks: mask out of range, non-finite buffer
     with pytest.raises(ValueError):
         c_kernels.pauli_commutator_gradient_batch(
-            chi, psi, np.asarray([dim], dtype=np.uint64), np.asarray([0], dtype=np.uint64),
-            np.asarray([0], dtype=np.uint32), np.empty(1, dtype=np.float64), False,
+            chi,
+            psi,
+            np.asarray([dim], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint32),
+            np.empty(1, dtype=np.float64),
+            False,
         )
     bad = psi.copy()
     bad[0] = np.nan
     with pytest.raises(ValueError):
         c_kernels.pauli_commutator_gradient_batch(
-            chi, bad, np.asarray([1], dtype=np.uint64), np.asarray([0], dtype=np.uint64),
-            np.asarray([0], dtype=np.uint32), np.empty(1, dtype=np.float64), False,
+            chi,
+            bad,
+            np.asarray([1], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint32),
+            np.empty(1, dtype=np.float64),
+            False,
         )
 
 
 def test_density_pauli_expectation_batch_c99_exact_and_guards(c_kernels):
-    """C99 density_pauli_expectation_batch matches exact Tr(rho P_m) (< 1e-14) in O(M*2^n) and enforces guards."""
+    """C99 density_pauli_expectation_batch matches exact Tr(rho P_m) (< 1e-14) in O(M*2^n) and
+    enforces guards.
+    """
     mats = {
         "I": np.eye(2, dtype=np.complex128),
         "X": np.array([[0, 1], [1, 0]], dtype=np.complex128),
@@ -508,10 +549,15 @@ def test_density_pauli_expectation_batch_c99_exact_and_guards(c_kernels):
         for q, ch in enumerate(pstr):
             P = np.kron(P, mats[ch])
             bit = 1 << (n - 1 - q)
-            if ch in ("X", "Y"): x_m |= bit
-            if ch in ("Z", "Y"): z_m |= bit
-            if ch == "Y": y_c += 1
-        xm.append(x_m); zm.append(z_m); ym.append(y_c & 3)
+            if ch in ("X", "Y"):
+                x_m |= bit
+            if ch in ("Z", "Y"):
+                z_m |= bit
+            if ch == "Y":
+                y_c += 1
+        xm.append(x_m)
+        zm.append(z_m)
+        ym.append(y_c & 3)
         ref.append(float(np.real(np.trace(rho @ P))))
 
     out = np.empty(len(paulis), dtype=np.float64)
@@ -530,20 +576,29 @@ def test_density_pauli_expectation_batch_c99_exact_and_guards(c_kernels):
     with pytest.raises(ValueError):
         c_kernels.density_pauli_expectation_batch(
             np.ones((4, 8), dtype=np.complex128),
-            np.asarray([0], dtype=np.uint64), np.asarray([0], dtype=np.uint64),
-            np.asarray([0], dtype=np.uint32), np.empty(1, dtype=np.float64), False,
+            np.asarray([0], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint32),
+            np.empty(1, dtype=np.float64),
+            False,
         )
     bad = rho.copy()
     bad[0, 0] = np.nan
     with pytest.raises(ValueError):
         c_kernels.density_pauli_expectation_batch(
-            bad, np.asarray([0], dtype=np.uint64), np.asarray([0], dtype=np.uint64),
-            np.asarray([0], dtype=np.uint32), np.empty(1, dtype=np.float64), False,
+            bad,
+            np.asarray([0], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint64),
+            np.asarray([0], dtype=np.uint32),
+            np.empty(1, dtype=np.float64),
+            False,
         )
 
 
 def test_apply_depolarizing_density_1q_c99_exact_and_guards(c_kernels):
-    """C99 apply_depolarizing_density_1q matches exact Kraus E_p(rho) (< 1e-15), preserves trace/Hermiticity, and enforces guards."""
+    """C99 apply_depolarizing_density_1q matches exact Kraus E_p(rho) (< 1e-15), preserves
+    trace/Hermiticity, and enforces guards.
+    """
     I2 = np.eye(2, dtype=np.complex128)
     X2 = np.array([[0, 1], [1, 0]], dtype=np.complex128)
     Y2 = np.array([[0, -1j], [1j, 0]], dtype=np.complex128)
@@ -557,11 +612,13 @@ def test_apply_depolarizing_density_1q_c99_exact_and_guards(c_kernels):
     p = 0.21
     for q in range(n):
         bit_shift = n - 1 - q
-        def embed(op):
+
+        def embed(op, q=q):
             m = np.array([[1.0]], dtype=np.complex128)
             for j in range(n):
                 m = np.kron(m, op if j == q else I2)
             return m
+
         X, Y, Z = embed(X2), embed(Y2), embed(Z2)
         ref = (1.0 - p) * rho0 + (p / 3.0) * (X @ rho0 @ X + Y @ rho0 @ Y + Z @ rho0 @ Z)
         out = rho0.copy()
@@ -582,7 +639,9 @@ def test_apply_depolarizing_density_1q_c99_exact_and_guards(c_kernels):
 
 
 def test_apply_amplitude_damping_density_1q_c99_exact_and_guards(c_kernels):
-    """C99 apply_amplitude_damping_density_1q matches exact Kraus K0 rho K0^dag + K1 rho K1^dag (< 1e-15)."""
+    """C99 apply_amplitude_damping_density_1q matches exact Kraus K0 rho K0^dag + K1 rho K1^dag (<
+    1e-15).
+    """
     I2 = np.eye(2, dtype=np.complex128)
     rng = np.random.default_rng(1010)
     n = 4
@@ -595,11 +654,13 @@ def test_apply_amplitude_damping_density_1q_c99_exact_and_guards(c_kernels):
     k1_1 = np.array([[0.0, np.sqrt(gamma)], [0.0, 0.0]], dtype=np.complex128)
     for q in range(n):
         bit_shift = n - 1 - q
-        def embed(op):
+
+        def embed(op, q=q):
             m = np.array([[1.0]], dtype=np.complex128)
             for j in range(n):
                 m = np.kron(m, op if j == q else I2)
             return m
+
         K0, K1 = embed(k0_1), embed(k1_1)
         ref = K0 @ rho0 @ K0.conj().T + K1 @ rho0 @ K1.conj().T
         out = rho0.copy()
@@ -621,7 +682,9 @@ def test_apply_amplitude_damping_density_1q_c99_exact_and_guards(c_kernels):
 
 
 def test_apply_phase_damping_density_1q_c99_exact_and_guards(c_kernels):
-    """C99 apply_phase_damping_density_1q matches exact Kraus K0 rho K0^dag + K1 rho K1^dag (< 1e-15)."""
+    """C99 apply_phase_damping_density_1q matches exact Kraus K0 rho K0^dag + K1 rho K1^dag (<
+    1e-15).
+    """
     I2 = np.eye(2, dtype=np.complex128)
     rng = np.random.default_rng(1111)
     n = 4
@@ -634,11 +697,13 @@ def test_apply_phase_damping_density_1q_c99_exact_and_guards(c_kernels):
     k1_1 = np.array([[0.0, 0.0], [0.0, np.sqrt(gamma)]], dtype=np.complex128)
     for q in range(n):
         bit_shift = n - 1 - q
-        def embed(op):
+
+        def embed(op, q=q):
             m = np.array([[1.0]], dtype=np.complex128)
             for j in range(n):
                 m = np.kron(m, op if j == q else I2)
             return m
+
         K0, K1 = embed(k0_1), embed(k1_1)
         ref = K0 @ rho0 @ K0.conj().T + K1 @ rho0 @ K1.conj().T
         out = rho0.copy()
@@ -660,7 +725,9 @@ def test_apply_phase_damping_density_1q_c99_exact_and_guards(c_kernels):
 
 
 def test_apply_depolarizing_density_2q_c99_exact_and_guards(c_kernels):
-    """C99 apply_depolarizing_density_2q matches exact 15-Pauli Kraus sum (< 1e-15) across qubit pairs."""
+    """C99 apply_depolarizing_density_2q matches exact 15-Pauli Kraus sum (< 1e-15) across qubit
+    pairs.
+    """
     I2 = np.eye(2, dtype=np.complex128)
     paulis = [
         I2,
@@ -706,10 +773,14 @@ def test_apply_depolarizing_density_2q_c99_exact_and_guards(c_kernels):
 
 
 def test_state_density_fidelity_batch_c99_exact_and_guards(c_kernels):
-    """C99 state_density_fidelity_batch matches exact Re(<psi_b|rho|psi_b>) (< 1e-14) and enforces guards."""
+    """C99 state_density_fidelity_batch matches exact Re(<psi_b|rho|psi_b>) (< 1e-14) and enforces
+    guards.
+    """
     rng = np.random.default_rng(3030)
     batch, dim = 10, 16
-    states = (rng.normal(size=(batch, dim)) + 1j * rng.normal(size=(batch, dim))).astype(np.complex128)
+    states = (rng.normal(size=(batch, dim)) + 1j * rng.normal(size=(batch, dim))).astype(
+        np.complex128
+    )
     states /= np.linalg.norm(states, axis=1, keepdims=True)
     a = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))
     rho = a @ a.conj().T
@@ -731,7 +802,9 @@ def test_state_density_fidelity_batch_c99_exact_and_guards(c_kernels):
 
 
 def test_apply_generalized_amplitude_damping_density_1q_c99_exact_and_guards(c_kernels):
-    """C99 apply_generalized_amplitude_damping_density_1q matches exact 4-Kraus GAD (< 1e-15) and guards."""
+    """C99 apply_generalized_amplitude_damping_density_1q matches exact 4-Kraus GAD (< 1e-15) and
+    guards.
+    """
     rng = np.random.default_rng(4040)
     n = 3
     dim = 1 << n
@@ -743,7 +816,9 @@ def test_apply_generalized_amplitude_damping_density_1q_c99_exact_and_guards(c_k
 
     # Exact 4-Kraus Nielsen & Chuang Eq. (8.116)
     # p_ex = P(|1> thermal equilibrium), 1 - p_ex = P(|0> thermal equilibrium)
-    k0 = np.sqrt(1.0 - p_ex) * np.array([[1.0, 0.0], [0.0, np.sqrt(1.0 - gamma)]], dtype=np.complex128)
+    k0 = np.sqrt(1.0 - p_ex) * np.array(
+        [[1.0, 0.0], [0.0, np.sqrt(1.0 - gamma)]], dtype=np.complex128
+    )
     k1 = np.sqrt(1.0 - p_ex) * np.array([[0.0, np.sqrt(gamma)], [0.0, 0.0]], dtype=np.complex128)
     k2 = np.sqrt(p_ex) * np.array([[np.sqrt(1.0 - gamma), 0.0], [0.0, 1.0]], dtype=np.complex128)
     k3 = np.sqrt(p_ex) * np.array([[0.0, 0.0], [np.sqrt(gamma), 0.0]], dtype=np.complex128)
@@ -777,7 +852,9 @@ def test_apply_generalized_amplitude_damping_density_1q_c99_exact_and_guards(c_k
 
 
 def test_execute_gate_tape_c99_exact_and_density_integration(c_kernels):
-    """C99 execute_gate_tape matches exact dense evolution (< 1e-14), enforces guards, and integrates with dense/density."""
+    """C99 execute_gate_tape matches exact dense evolution (< 1e-14), enforces guards, and
+    integrates with dense/density.
+    """
     import openqml as oq
     import openqml.sim.dense as dense_mod
     import openqml.sim.density as density_mod
@@ -826,8 +903,20 @@ def test_execute_gate_tape_c99_exact_and_density_integration(c_kernels):
     np.testing.assert_allclose(out, ref, atol=1e-14)
 
     # Deep integration check: dense.statevector + density.density_matrix + expectation
-    c_pure = oq.Circuit(6).ry(0.4, 0).cx(0, 1).rz(0.7, 2).cx(1, 2).ry(-0.5, 3).cx(2, 3).cx(3, 4).cx(4, 5)
-    c_noisy = oq.Circuit(4).ry(0.6, 0).cx(0, 1).ry(-0.3, 2).cx(1, 2).cx(2, 3).depolarizing(0.05, 1).amplitude_damping(0.04, 2).phase_damping(0.03, 3)
+    c_pure = (
+        oq.Circuit(6).ry(0.4, 0).cx(0, 1).rz(0.7, 2).cx(1, 2).ry(-0.5, 3).cx(2, 3).cx(3, 4).cx(4, 5)
+    )
+    c_noisy = (
+        oq.Circuit(4)
+        .ry(0.6, 0)
+        .cx(0, 1)
+        .ry(-0.3, 2)
+        .cx(1, 2)
+        .cx(2, 3)
+        .depolarizing(0.05, 1)
+        .amplitude_damping(0.04, 2)
+        .phase_damping(0.03, 3)
+    )
     obs = oq.Hamiltonian((oq.PauliString("XYZI", 0.6), oq.PauliString("IZZX", -0.4)))
 
     saved_d, saved_rho = dense_mod._cpu_kernels, density_mod._cpu_kernels
@@ -853,7 +942,9 @@ def test_execute_gate_tape_c99_exact_and_density_integration(c_kernels):
 
     # Guard checks
     with pytest.raises(ValueError):
-        c_kernels.execute_gate_tape(sv0.copy(), np.array([5], dtype=np.int32), qubits[:1], flat_mats, offsets[:1], False)
+        c_kernels.execute_gate_tape(
+            sv0.copy(), np.array([5], dtype=np.int32), qubits[:1], flat_mats, offsets[:1], False
+        )
     bad_q = qubits[:2].copy()
     bad_q[1, 0] = bad_q[1, 1]
     with pytest.raises(ValueError):
@@ -865,10 +956,12 @@ def test_execute_gate_tape_c99_exact_and_density_integration(c_kernels):
 
 
 def test_adjoint_vjp_tape_c99_exact_and_integrated_vjp(c_kernels):
-    """C99 adjoint_vjp_tape matches exact AdjointPlan.vjp (< 1e-14) including CX/CZ fast paths & guards."""
+    """C99 adjoint_vjp_tape matches exact AdjointPlan.vjp (< 1e-14) including CX/CZ fast paths &
+    guards.
+    """
     import openqml as oq
-    import openqml.sim.dense as dense_mod
     import openqml.autodiff.adjoint as adj_mod
+    import openqml.sim.dense as dense_mod
 
     rng = np.random.default_rng(6060)
     n = 5
@@ -877,10 +970,14 @@ def test_adjoint_vjp_tape_c99_exact_and_integrated_vjp(c_kernels):
     pidx = 0
     for _ in range(3):
         for q in range(n):
-            p0, p1, p2 = oq.Parameter(f"t{pidx}"), oq.Parameter(f"t{pidx+1}"), oq.Parameter(f"t{pidx+2}")
+            p0, p1, p2 = (
+                oq.Parameter(f"t{pidx}"),
+                oq.Parameter(f"t{pidx + 1}"),
+                oq.Parameter(f"t{pidx + 2}"),
+            )
             params[f"t{pidx}"] = float(rng.uniform(-np.pi, np.pi))
-            params[f"t{pidx+1}"] = float(rng.uniform(-np.pi, np.pi))
-            params[f"t{pidx+2}"] = float(rng.uniform(-np.pi, np.pi))
+            params[f"t{pidx + 1}"] = float(rng.uniform(-np.pi, np.pi))
+            params[f"t{pidx + 2}"] = float(rng.uniform(-np.pi, np.pi))
             pidx += 3
             c = c.rx(p0, q).ry(p1, q).rz(p2, q)
         for q in range(n - 1):
@@ -905,19 +1002,33 @@ def test_adjoint_vjp_tape_c99_exact_and_integrated_vjp(c_kernels):
     np.testing.assert_allclose(g_c, g_np, atol=1e-14)
 
     # Guard checks: invalid op_type, non-finite state
-    st = np.zeros((1, 4), dtype=np.complex128); st[0, 0] = 1.0
+    st = np.zeros((1, 4), dtype=np.complex128)
+    st[0, 0] = 1.0
     cs = st.copy()
     mats = np.eye(2, dtype=np.complex128).reshape(-1)
     with pytest.raises(ValueError):
         c_kernels.adjoint_vjp_tape(
-            st, cs, np.array([9], dtype=np.int32), np.array([1], dtype=np.int32),
-            np.zeros((1, 2), dtype=np.int32), mats, np.array([0], dtype=np.int64),
-            np.zeros((1, 1), dtype=np.float64), False
+            st,
+            cs,
+            np.array([9], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.zeros((1, 2), dtype=np.int32),
+            mats,
+            np.array([0], dtype=np.int64),
+            np.zeros((1, 1), dtype=np.float64),
+            False,
         )
-    bad = st.copy(); bad[0, 0] = np.nan
+    bad = st.copy()
+    bad[0, 0] = np.nan
     with pytest.raises(ValueError):
         c_kernels.adjoint_vjp_tape(
-            bad, cs, np.array([1], dtype=np.int32), np.array([1], dtype=np.int32),
-            np.zeros((1, 2), dtype=np.int32), mats, np.array([0], dtype=np.int64),
-            np.zeros((1, 1), dtype=np.float64), False
+            bad,
+            cs,
+            np.array([1], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.zeros((1, 2), dtype=np.int32),
+            mats,
+            np.array([0], dtype=np.int64),
+            np.zeros((1, 1), dtype=np.float64),
+            False,
         )

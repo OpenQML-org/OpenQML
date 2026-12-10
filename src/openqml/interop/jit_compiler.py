@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Mapping, Sequence
-from concurrent.futures import Future
 import copy
-from dataclasses import dataclass, replace
 import hashlib
 import math
 import re
 import struct
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -23,15 +23,17 @@ from ..ir.compiler import simplify
 from ..ir.core import UNITARY_GATES, Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Expression, expression
-from .qasm31 import zyz_decompose
 from ..sim._fusion import FixedMatrix, FusedGateBlock, embed_numpy_nd, fuse_circuit_gates
 from ..sim.dense import (
-    _TensorOps,
     _apply_matrix,
     _expectation_from_state,
     _gate_matrix,
+    _TensorOps,
+)
+from ..sim.dense import (
     statevector as _dense_statevector,
 )
+from .qasm31 import zyz_decompose
 
 if TYPE_CHECKING:
     from .mlir_bridge import HybridSSAGraph
@@ -239,26 +241,24 @@ def _circuit_fingerprint(circuit: Circuit) -> bytes:
 
 def _validate_jit_circuit(circuit: Circuit) -> None:
     if circuit.has_runtime_control:
-        raise ValidationError(
-            "QuantumJITCompiler does not support dynamic classical control flow."
-        )
+        raise ValidationError("QuantumJITCompiler does not support dynamic classical control flow.")
     if circuit.has_effects:
         raise ValidationError(
-            "QuantumJITCompiler only supports unitary circuits (measurements, resets, and channels are not supported)."
+            "QuantumJITCompiler only supports unitary circuits (measurements, resets, "
+            "and channels are not supported)."
         )
     for op in circuit.operations:
         if op.name in _DYNAMIC_CONTROL_OPS or op.condition is not None or op.blocks:
             raise ValidationError(
-                f"Dynamic control flow operation {op.name!r} is not supported by QuantumJITCompiler."
+                f"Dynamic control flow operation {op.name!r} is not supported by "
+                f"QuantumJITCompiler."
             )
         if op.kraus is not None:
             raise ValidationError(
                 f"Non-unitary Kraus operation {op.name!r} is not supported by QuantumJITCompiler."
             )
         if op.name not in _ADMITTED_OPS:
-            raise ValidationError(
-                f"Operation {op.name!r} is not supported by QuantumJITCompiler."
-            )
+            raise ValidationError(f"Operation {op.name!r} is not supported by QuantumJITCompiler.")
 
 
 def _parse_program(program: Any) -> Circuit:
@@ -290,7 +290,8 @@ def _parse_program(program: Any) -> Circuit:
             )
         return result.value
     raise ValidationError(
-        f"program must be an openqml.ir.Circuit or OpenQASM 3.0 string; got {type(program).__name__}."
+        f"program must be an openqml.ir.Circuit or OpenQASM 3.0 string; got "
+        f"{type(program).__name__}."
     )
 
 
@@ -372,7 +373,9 @@ def _emit_c99_apply_matrix(
     for row in mat_im_exprs:
         lines.append("            {" + ", ".join(row) + "},")
     lines.append("        };")
-    lines.append(f"        const size_t masks[{k}] = {{" + ", ".join(f"{m}ULL" for m in bit_masks) + "};")
+    lines.append(
+        f"        const size_t masks[{k}] = {{" + ", ".join(f"{m}ULL" for m in bit_masks) + "};"
+    )
     all_mask = sum(bit_masks)
     lines.append(f"        for (size_t base = 0; base < {total_dim}ULL; ++base) {{")
     lines.append(f"            if ((base & {all_mask}ULL) != 0ULL) continue;")
@@ -400,7 +403,9 @@ def _emit_c99_apply_matrix(
     lines.append("    }")
 
 
-def _c99_param_gate_matrices(op: Operation, param_map: dict[str, str]) -> tuple[list[list[str]], list[list[str]]]:
+def _c99_param_gate_matrices(
+    op: Operation, param_map: dict[str, str]
+) -> tuple[list[list[str]], list[list[str]]]:
     name = op.name
     args = [_c99_expr(p, param_map) for p in op.params]
     if name == "rx":
@@ -423,30 +428,73 @@ def _c99_param_gate_matrices(op: Operation, param_map: dict[str, str]) -> tuple[
         ct, st = f"cos(0.5 * {th})", f"sin(0.5 * {th})"
         return (
             [[ct, f"(-cos({la}) * {st})"], [f"(cos({ph}) * {st})", f"(cos({ph} + {la}) * {ct})"]],
-            [["0.0", f"(-sin({la}) * {st})"], [f"(sin({ph}) * {st})", f"(sin({ph} + {la}) * {ct})"]],
+            [
+                ["0.0", f"(-sin({la}) * {st})"],
+                [f"(sin({ph}) * {st})", f"(sin({ph} + {la}) * {ct})"],
+            ],
         )
     if name == "cp":
         t = args[0]
-        re = [["1.0", "0.0", "0.0", "0.0"], ["0.0", "1.0", "0.0", "0.0"], ["0.0", "0.0", "1.0", "0.0"], ["0.0", "0.0", "0.0", f"cos({t})"]]
-        im = [["0.0", "0.0", "0.0", "0.0"], ["0.0", "0.0", "0.0", "0.0"], ["0.0", "0.0", "0.0", "0.0"], ["0.0", "0.0", "0.0", f"sin({t})"]]
+        re = [
+            ["1.0", "0.0", "0.0", "0.0"],
+            ["0.0", "1.0", "0.0", "0.0"],
+            ["0.0", "0.0", "1.0", "0.0"],
+            ["0.0", "0.0", "0.0", f"cos({t})"],
+        ]
+        im = [
+            ["0.0", "0.0", "0.0", "0.0"],
+            ["0.0", "0.0", "0.0", "0.0"],
+            ["0.0", "0.0", "0.0", "0.0"],
+            ["0.0", "0.0", "0.0", f"sin({t})"],
+        ]
         return re, im
     if name == "rzz":
         t = args[0]
         c, s = f"cos(0.5 * {t})", f"sin(0.5 * {t})"
-        re = [[c, "0.0", "0.0", "0.0"], ["0.0", c, "0.0", "0.0"], ["0.0", "0.0", c, "0.0"], ["0.0", "0.0", "0.0", c]]
-        im = [[f"(-{s})", "0.0", "0.0", "0.0"], ["0.0", s, "0.0", "0.0"], ["0.0", "0.0", s, "0.0"], ["0.0", "0.0", "0.0", f"(-{s})"]]
+        re = [
+            [c, "0.0", "0.0", "0.0"],
+            ["0.0", c, "0.0", "0.0"],
+            ["0.0", "0.0", c, "0.0"],
+            ["0.0", "0.0", "0.0", c],
+        ]
+        im = [
+            [f"(-{s})", "0.0", "0.0", "0.0"],
+            ["0.0", s, "0.0", "0.0"],
+            ["0.0", "0.0", s, "0.0"],
+            ["0.0", "0.0", "0.0", f"(-{s})"],
+        ]
         return re, im
     if name == "rxx":
         t = args[0]
         c, s = f"cos(0.5 * {t})", f"sin(0.5 * {t})"
-        re = [[c, "0.0", "0.0", "0.0"], ["0.0", c, "0.0", "0.0"], ["0.0", "0.0", c, "0.0"], ["0.0", "0.0", "0.0", c]]
-        im = [["0.0", "0.0", "0.0", f"(-{s})"], ["0.0", "0.0", f"(-{s})", "0.0"], ["0.0", f"(-{s})", "0.0", "0.0"], [f"(-{s})", "0.0", "0.0", "0.0"]]
+        re = [
+            [c, "0.0", "0.0", "0.0"],
+            ["0.0", c, "0.0", "0.0"],
+            ["0.0", "0.0", c, "0.0"],
+            ["0.0", "0.0", "0.0", c],
+        ]
+        im = [
+            ["0.0", "0.0", "0.0", f"(-{s})"],
+            ["0.0", "0.0", f"(-{s})", "0.0"],
+            ["0.0", f"(-{s})", "0.0", "0.0"],
+            [f"(-{s})", "0.0", "0.0", "0.0"],
+        ]
         return re, im
     if name == "ryy":
         t = args[0]
         c, s = f"cos(0.5 * {t})", f"sin(0.5 * {t})"
-        re = [[c, "0.0", "0.0", "0.0"], ["0.0", c, "0.0", "0.0"], ["0.0", "0.0", c, "0.0"], ["0.0", "0.0", "0.0", c]]
-        im = [["0.0", "0.0", "0.0", s], ["0.0", "0.0", f"(-{s})", "0.0"], ["0.0", f"(-{s})", "0.0", "0.0"], [s, "0.0", "0.0", "0.0"]]
+        re = [
+            [c, "0.0", "0.0", "0.0"],
+            ["0.0", c, "0.0", "0.0"],
+            ["0.0", "0.0", c, "0.0"],
+            ["0.0", "0.0", "0.0", c],
+        ]
+        im = [
+            ["0.0", "0.0", "0.0", s],
+            ["0.0", "0.0", f"(-{s})", "0.0"],
+            ["0.0", f"(-{s})", "0.0", "0.0"],
+            [s, "0.0", "0.0", "0.0"],
+        ]
         return re, im
     if name in {"crx", "cry", "crz"}:
         sub_op = Operation(name[1:], op.qubits[1:], op.params)
@@ -585,7 +633,8 @@ def _emit_fused_ir_code(circuit: Circuit, blocks: tuple[FusedGateBlock, ...]) ->
             for p in block.pieces
         ]
         lines.append(
-            f"block[{i}] qubits={block.qubits} diagonal={block.is_diagonal} pieces=[{', '.join(piece_desc)}]"
+            f"block[{i}] qubits={block.qubits} diagonal={block.is_diagonal} pieces=["
+            f"{', '.join(piece_desc)}]"
         )
     return "\n".join(lines) + "\n"
 
@@ -609,7 +658,9 @@ _Z_FIXED_GLOBAL_PHASES = {
 _SELF_INVERSE_OPT = frozenset({"x", "y", "z", "h", "cx", "cy", "cz", "swap", "ccx", "ch", "cswap"})
 _SYMMETRIC_SELF_INVERSE = frozenset({"cz", "swap"})
 _ADJOINT_PAIRS = {"s": "sdg", "sdg": "s", "t": "tdg", "tdg": "t", "sx": "sxdg", "sxdg": "sx"}
-_MERGEABLE_ROTATIONS = frozenset({"rx", "ry", "rz", "p", "rxx", "ryy", "rzz", "cp", "crx", "cry", "crz"})
+_MERGEABLE_ROTATIONS = frozenset(
+    {"rx", "ry", "rz", "p", "rxx", "ryy", "rzz", "cp", "crx", "cry", "crz"}
+)
 _SYMMETRIC_ROTATIONS = frozenset({"rxx", "ryy", "rzz", "cp"})
 _TWO_PI = 2.0 * math.pi
 _FOUR_PI = 4.0 * math.pi
@@ -690,7 +741,9 @@ def _commutes_with_x_on_qubit(op: Operation, qubit: int) -> bool:
     return False
 
 
-def _cancel_wire_adjacent_ops(ops: list[Operation], num_qubits: int) -> tuple[list[Operation], float]:
+def _cancel_wire_adjacent_ops(
+    ops: list[Operation], num_qubits: int
+) -> tuple[list[Operation], float]:
     """Single-pass O(N) wire-adjacent inverse cancellation and same-axis rotation fusion.
 
     Handles H-H, X-X, Y-Y, Z-Z, CNOT-CNOT, CZ-CZ, SWAP-SWAP (including symmetric qubit order),
@@ -746,8 +799,10 @@ def _cancel_wire_adjacent_ops(ops: list[Operation], num_qubits: int) -> tuple[li
                 rev_order = (k == 2) and (prev.qubits[0] == qs[1] and prev.qubits[1] == qs[0])
 
                 # 1. Self-inverse cancellation (H-H, X-X, CX-CX, CZ-CZ, SWAP-SWAP, ...)
-                if prev_name == name and name in _SELF_INVERSE_OPT and (
-                    same_order or (rev_order and name in _SYMMETRIC_SELF_INVERSE)
+                if (
+                    prev_name == name
+                    and name in _SELF_INVERSE_OPT
+                    and (same_order or (rev_order and name in _SYMMETRIC_SELF_INVERSE))
                 ):
                     out[prev_idx] = None
                     has_removed = True
@@ -764,8 +819,10 @@ def _cancel_wire_adjacent_ops(ops: list[Operation], num_qubits: int) -> tuple[li
                     continue
 
                 # 3. Same-axis rotation merging (1Q and 2Q)
-                if prev_name == name and name in _MERGEABLE_ROTATIONS and (
-                    same_order or (rev_order and name in _SYMMETRIC_ROTATIONS)
+                if (
+                    prev_name == name
+                    and name in _MERGEABLE_ROTATIONS
+                    and (same_order or (rev_order and name in _SYMMETRIC_ROTATIONS))
                 ):
                     ang = prev.params[0] + op.params[0]
                     merged_op = Operation(name, prev.qubits, (ang,))
@@ -958,7 +1015,9 @@ def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[O
         mat = np.eye(2, dtype=np.complex128)
         for sop in chain:
             params = [float(p.evaluate({})) for p in sop.params]
-            gmat = np.asarray(_gate_matrix(sop.name, params, _NUMPY_OPS, sop.matrix), dtype=np.complex128)
+            gmat = np.asarray(
+                _gate_matrix(sop.name, params, _NUMPY_OPS, sop.matrix), dtype=np.complex128
+            )
             mat = gmat @ mat
         # Fast path: chain collapsed to global phase * I
         if (
@@ -991,10 +1050,7 @@ def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[O
                 _flush(q)
             out.append(op)
             continue
-        is_const_1q = (
-            len(op.qubits) == 1
-            and all(not p.parameters for p in op.params)
-        )
+        is_const_1q = len(op.qubits) == 1 and all(not p.parameters for p in op.params)
         if is_const_1q:
             pending[op.qubits[0]].append(op)
         else:
@@ -1049,15 +1105,14 @@ class CompiledKernelPlan:
         self._params = optimized_circuit.parameters
         self._source_params = circuit.parameters
         self._global_phase = optimized_circuit.global_phase
-        self._has_global_phase = bool(
-            self._global_phase.parameters or self._global_phase.constant
-        )
+        self._has_global_phase = bool(self._global_phase.parameters or self._global_phase.constant)
 
     @staticmethod
     def _normalize_binding_value(name: str, value: Any) -> Any:
         if isinstance(value, (bool, str, bytes)):
             raise ValidationError(
-                f"Parameter {name!r} must be a real numeric scalar or array; got {type(value).__name__}."
+                f"Parameter {name!r} must be a real numeric scalar or array; got "
+                f"{type(value).__name__}."
             )
         if isinstance(value, (list, tuple)):
             arr = np.asarray(value)
@@ -1193,7 +1248,8 @@ class CompiledKernelPlan:
                 v = row[name]
                 if isinstance(v, (bool, str, bytes, complex)):
                     raise ValidationError(
-                        f"Parameter {name!r} at batch index {idx} must be a real numeric scalar; got {type(v).__name__}."
+                        f"Parameter {name!r} at batch index {idx} must be a real "
+                        f"numeric scalar; got {type(v).__name__}."
                     )
                 vals.append(v)
             arr = np.asarray(vals)
@@ -1216,12 +1272,11 @@ class CompiledKernelPlan:
         obs = PauliString(observable) if isinstance(observable, str) else observable
         if not isinstance(obs, (PauliString, Hamiltonian)):
             raise ValidationError(
-                f"observable must be a PauliString, Hamiltonian, or str; got {type(observable).__name__}."
+                f"observable must be a PauliString, Hamiltonian, or str; got "
+                f"{type(observable).__name__}."
             )
         state = self.run(bindings)
-        val = _expectation_from_state(
-            state, obs, self._num_qubits, _NUMPY_OPS
-        )
+        val = _expectation_from_state(state, obs, self._num_qubits, _NUMPY_OPS)
         arr = np.asarray(np.real(val), dtype=np.float64)
         return float(arr) if arr.ndim == 0 else arr
 
@@ -1233,13 +1288,9 @@ class CompiledKernelPlan:
     ) -> np.ndarray:
         """Compute exact reverse-mode vector-Jacobian product via adjoint_vjp."""
         if isinstance(observables, (str, PauliString, Hamiltonian)):
-            obs_tuple = (
-                PauliString(observables) if isinstance(observables, str) else observables,
-            )
+            obs_tuple = (PauliString(observables) if isinstance(observables, str) else observables,)
         else:
-            obs_tuple = tuple(
-                PauliString(o) if isinstance(o, str) else o for o in observables
-            )
+            obs_tuple = tuple(PauliString(o) if isinstance(o, str) else o for o in observables)
         circuit_params = set(self.circuit.parameters)
         if isinstance(bindings, Mapping):
             filtered_bindings: Any = self._normalize_binding_mapping(
@@ -1247,12 +1298,18 @@ class CompiledKernelPlan:
             )
             if filtered_bindings:
                 b_shape = np.broadcast_shapes(*(np.shape(v) for v in filtered_bindings.values()))
-                batch_count = int(b_shape[0]) if len(b_shape) == 1 else (int(np.prod(b_shape)) if b_shape else 1)
+                batch_count = (
+                    int(b_shape[0])
+                    if len(b_shape) == 1
+                    else (int(np.prod(b_shape)) if b_shape else 1)
+                )
             else:
                 batch_count = 1
         else:
             filtered_bindings = [
-                self._normalize_binding_mapping({k: v for k, v in row.items() if k in circuit_params})
+                self._normalize_binding_mapping(
+                    {k: v for k, v in row.items() if k in circuit_params}
+                )
                 for row in bindings
             ]
             batch_count = len(filtered_bindings)
@@ -1273,9 +1330,7 @@ class CompiledKernelPlan:
     ) -> dict[str, float | int]:
         """Measure execution latency (ms) and throughput (runs/sec) for this compiled plan."""
         if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
-            raise ValidationError(
-                f"repeats must be an integer >= 1; got {repeats!r}."
-            )
+            raise ValidationError(f"repeats must be an integer >= 1; got {repeats!r}.")
         # Warmup and validate bindings before timing
         self.run(bindings)
         latencies_ms: list[float] = []
@@ -1323,7 +1378,7 @@ class CompiledKernelPlan:
 
 
 class QuantumJITCompiler:
-    """Multi-target quantum-classical hybrid JIT compiler with structural-fingerprint LRU caching."""
+    "Multi-target quantum-classical hybrid JIT compiler with structural-fingerprint LRU caching."
 
     def __init__(self, config: JITCompileConfig | None = None) -> None:
         if config is None:
@@ -1441,7 +1496,8 @@ class QuantumJITCompiler:
         circuit = _parse_program(program)
         _validate_jit_circuit(circuit)
 
-        # Fast-path 3: structural-fingerprint LRU cache (matches rebuilt identical-topology circuits)
+        # Fast-path 3: structural-fingerprint LRU cache (matches rebuilt identical-topology
+        # circuits)
         cache_key = (
             _circuit_fingerprint(circuit),
             effective_target,
@@ -1481,7 +1537,9 @@ class QuantumJITCompiler:
                 self.cache_misses += 1
 
         if waiting_future is not None:
-            orig_c, opt_c, blocks, compiled_blocks, cached_report, cached_ssa = waiting_future.result()
+            orig_c, opt_c, blocks, compiled_blocks, cached_report, cached_ssa = (
+                waiting_future.result()
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return CompiledKernelPlan(
                 circuit=orig_c,
@@ -1514,9 +1572,7 @@ class QuantumJITCompiler:
                         qubits=op.qubits,
                         operations=(op,),
                         pieces=(op,),
-                        parameters=tuple(
-                            sorted({n for p in op.params for n in p.parameters})
-                        ),
+                        parameters=tuple(sorted({n for p in op.params for n in p.parameters})),
                         is_diagonal=False,
                     )
                     for op in opt_circuit.operations
@@ -1530,9 +1586,7 @@ class QuantumJITCompiler:
             if effective_target == "ssa":
                 from .mlir_bridge import lower_to_ssa, ssa_dead_code_eliminate
 
-                ssa_graph = ssa_dead_code_eliminate(
-                    lower_to_ssa(opt_circuit, name="hybrid_kernel")
-                )
+                ssa_graph = ssa_dead_code_eliminate(lower_to_ssa(opt_circuit, name="hybrid_kernel"))
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             report = JITReport(
@@ -1568,12 +1622,15 @@ class QuantumJITCompiler:
                 fidelity = float(abs(np.vdot(ref_state, jit_state)) ** 2)
                 if not math.isfinite(fidelity) or fidelity <= 1.0 - 1e-10:
                     raise ValidationError(
-                        f"JIT equivalence verification failed: fidelity={fidelity:.12f} <= 1 - 1e-10."
+                        f"JIT equivalence verification failed: fidelity="
+                        f"{fidelity:.12f} <= 1 - 1e-10."
                     )
                 fidelity_verified = True
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            report = replace(report, fidelity_verified=fidelity_verified, compile_time_ms=elapsed_ms)
+            report = replace(
+                report, fidelity_verified=fidelity_verified, compile_time_ms=elapsed_ms
+            )
             cached_ssa = self._clone_ssa(ssa_graph) if enable_cache else None
             plan = CompiledKernelPlan(
                 circuit=circuit,

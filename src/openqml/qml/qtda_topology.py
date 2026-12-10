@@ -65,7 +65,9 @@ def _validate_finite_float(
     max_value: float | None = None,
     strictly_positive: bool = False,
 ) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.floating, np.integer)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.floating, np.integer)
+    ):
         raise ValidationError(f"{name} must be a real finite number; got {value!r}.")
     out = float(value)
     if not np.isfinite(out):
@@ -104,7 +106,9 @@ def _validate_float_sequence(
     min_value: float = 0.0,
 ) -> np.ndarray:
     if isinstance(values, (str, bytes)):
-        raise ValidationError(f"{name} must be a sequence of real numbers; got {type(values).__name__}.")
+        raise ValidationError(
+            f"{name} must be a sequence of real numbers; got {type(values).__name__}."
+        )
     try:
         seq = list(values)
     except TypeError as exc:
@@ -124,7 +128,9 @@ def _validate_float_sequence(
 
 
 def _pairwise_euclidean_distances(points: np.ndarray) -> np.ndarray:
-    """Compute a strictly symmetric pairwise Euclidean distance matrix without cancellation or overflow."""
+    """Compute a strictly symmetric pairwise Euclidean distance matrix without cancellation or
+    overflow.
+    """
     raw_scale = float(np.max(np.abs(points))) if points.size > 0 else 0.0
     if raw_scale == 0.0:
         return np.zeros((points.shape[0], points.shape[0]), dtype=np.float64)
@@ -210,7 +216,9 @@ class SimplicialComplex:
             try:
                 u, v = raw_edge
             except (TypeError, ValueError) as exc:
-                raise ValidationError(f"Each edge must be a 2-tuple of vertex indices; got {raw_edge!r}.") from exc
+                raise ValidationError(
+                    f"Each edge must be a 2-tuple of vertex indices; got {raw_edge!r}."
+                ) from exc
             ui = _validate_positive_int(u, "edge vertex", min_value=0, max_value=n_v - 1)
             vi = _validate_positive_int(v, "edge vertex", min_value=0, max_value=n_v - 1)
             if ui == vi:
@@ -229,7 +237,9 @@ class SimplicialComplex:
             ji = _validate_positive_int(j, "triangle vertex", min_value=0, max_value=n_v - 1)
             ki = _validate_positive_int(k, "triangle vertex", min_value=0, max_value=n_v - 1)
             if len({ii, ji, ki}) != 3:
-                raise ValidationError(f"Degenerate triangle ({ii}, {ji}, {ki}) is not a valid 2-simplex.")
+                raise ValidationError(
+                    f"Degenerate triangle ({ii}, {ji}, {ki}) is not a valid 2-simplex."
+                )
             tri = tuple(sorted((ii, ji, ki)))
             a, b, c = tri
             if (a, b) not in edge_set or (a, c) not in edge_set or (b, c) not in edge_set:
@@ -338,7 +348,7 @@ class SimplicialComplex:
 
     @property
     def boundary_2(self) -> np.ndarray:
-        """Exact boundary operator d_2: C_2 -> C_1 with d_2([i, j, k]) = [j, k] - [i, k] + [i, j]."""
+        "Exact boundary operator d_2: C_2 -> C_1 with d_2([i, j, k]) = [j, k] - [i, k] + [i, j]."
         with self._lock:
             if self._boundary_2_cache is None:
                 n1 = len(self._edges)
@@ -378,7 +388,8 @@ class QuantumHodgeLaplacian:
     def __init__(self, simplicial_complex: SimplicialComplex) -> None:
         if not isinstance(simplicial_complex, SimplicialComplex):
             raise ValidationError(
-                f"simplicial_complex must be a SimplicialComplex instance; got {type(simplicial_complex).__name__}."
+                f"simplicial_complex must be a SimplicialComplex instance; got "
+                f"{type(simplicial_complex).__name__}."
             )
         self._complex = simplicial_complex
         b1 = simplicial_complex.boundary_1
@@ -597,10 +608,13 @@ class QuantumHodgeLaplacian:
         try:
             raw = np.asarray(initial_state, dtype=np.complex128)
         except (TypeError, ValueError) as exc:
-            raise ValidationError("initial_state must be convertible to a 1D complex vector.") from exc
+            raise ValidationError(
+                "initial_state must be convertible to a 1D complex vector."
+            ) from exc
         if raw.ndim != 1 or raw.shape[0] not in (dim, full_dim):
             raise ValidationError(
-                f"initial_state must be a 1D vector of length {dim} or {full_dim}; got shape {raw.shape}."
+                f"initial_state must be a 1D vector of length {dim} or {full_dim}; "
+                f"got shape {raw.shape}."
             )
         if not np.all(np.isfinite(raw)):
             raise ValidationError("initial_state contains NaN or Inf values.")
@@ -766,7 +780,9 @@ class QuantumTopologicalFeatureExtractor:
             else (_cap_radii[capacity] if capacity is not None else 8)
         )
         self._radii: np.ndarray | None = (
-            np.sort(_validate_float_sequence(radii, "radii", strictly_positive=False, min_value=0.0))
+            np.sort(
+                _validate_float_sequence(radii, "radii", strictly_positive=False, min_value=0.0)
+            )
             if radii is not None
             else None
         )
@@ -779,7 +795,9 @@ class QuantumTopologicalFeatureExtractor:
         )
         self._tol: float = _validate_finite_float(tol, "tol", strictly_positive=True)
         self._complex_tol: float = _validate_finite_float(complex_tol, "complex_tol", min_value=0.0)
-        self._num_auto_radii: int = _validate_positive_int(resolved_auto_radii, "num_auto_radii", min_value=2)
+        self._num_auto_radii: int = _validate_positive_int(
+            resolved_auto_radii, "num_auto_radii", min_value=2
+        )
         self._capacity = capacity
 
     @property
@@ -880,7 +898,9 @@ class QuantumTopologicalFeatureExtractor:
         )
 
     def fit(self, X: Any, y: Any = None) -> QuantumTopologicalFeatureExtractor:
-        """Learn a shared multi-scale filtration grid from a point cloud `(N, D)` or batch `(B, N, D)`."""
+        """Learn a shared multi-scale filtration grid from a point cloud `(N, D)` or batch `(B, N,
+        D)`.
+        """
         del y
         raw = np.asarray(X)
         if raw.ndim == 2:
@@ -902,7 +922,9 @@ class QuantumTopologicalFeatureExtractor:
             else:
                 max_safe = 0.5 * float(np.finfo(np.float64).max)
                 d_max = min(max_d, max_safe)
-                self._fitted_radii_ = np.linspace(0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64)
+                self._fitted_radii_ = np.linspace(
+                    0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64
+                )
         else:
             raise ValidationError(
                 f"X must be a 2D point cloud (N, D) or 3D batch (B, N, D); got shape {raw.shape}."
@@ -922,7 +944,10 @@ class QuantumTopologicalFeatureExtractor:
             if raw.shape[0] < 1:
                 raise ValidationError(f"points batch must be non-empty; got shape {raw.shape}.")
             return np.stack(
-                [self.extract(raw[b], radii=effective_radii).fingerprint for b in range(raw.shape[0])],
+                [
+                    self.extract(raw[b], radii=effective_radii).fingerprint
+                    for b in range(raw.shape[0])
+                ],
                 axis=0,
             )
         return self.extract(points, radii=effective_radii).fingerprint
@@ -960,11 +985,14 @@ class QuantumTopologicalFeatureExtractor:
         except (TypeError, ValueError) as exc:
             raise ValidationError("rotation must be convertible to a 2D float matrix.") from exc
         if rot.shape != (dim, dim) or not np.all(np.isfinite(rot)):
-            raise ValidationError(f"rotation must be a finite ({dim}, {dim}) matrix; got shape {rot.shape}.")
+            raise ValidationError(
+                f"rotation must be a finite ({dim}, {dim}) matrix; got shape {rot.shape}."
+            )
         orth_err = float(np.max(np.abs(rot.T @ rot - np.eye(dim))))
         if orth_err > 1e-8:
             raise ValidationError(
-                f"rotation must be an orthogonal matrix (||R^T R - I||_inf <= 1e-8); got {orth_err:.3e}."
+                f"rotation must be an orthogonal matrix (||R^T R - I||_inf <= 1e-8); "
+                f"got {orth_err:.3e}."
             )
 
         raw_trans = np.asarray(translation)
@@ -975,7 +1003,9 @@ class QuantumTopologicalFeatureExtractor:
         except (TypeError, ValueError) as exc:
             raise ValidationError("translation must be convertible to a 1D float vector.") from exc
         if trans.shape != (dim,) or not np.all(np.isfinite(trans)):
-            raise ValidationError(f"translation must be a finite ({dim},) vector; got shape {trans.shape}.")
+            raise ValidationError(
+                f"translation must be a finite ({dim},) vector; got shape {trans.shape}."
+            )
 
         transformed = pts @ rot.T + trans[np.newaxis, :]
         rep_orig = self.extract(pts, radii=radii)

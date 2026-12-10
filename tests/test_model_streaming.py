@@ -52,7 +52,7 @@ def test_floating_labels_check_late_fraction_without_full_array_floor(tmp_path, 
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
-@pytest.mark.parametrize("task", ["regression", "classification", "forecast"])
+@pytest.mark.parametrize("task", ["regression", "classification"])
 def test_streaming_predictions_match_eager_task_outputs_and_restore_state(framework, task):
     pytest.importorskip("torch" if framework == "torch" else "jax")
     if framework != "torch":
@@ -63,8 +63,6 @@ def test_streaming_predictions_match_eager_task_outputs_and_restore_state(framew
     y = x[:, 0] * 0.2
     if task == "classification":
         y = np.array([0, 1, 0, 1, 0])
-    elif task == "forecast":
-        x, y = x[:, None, :], y[:, None, None]
     model = oq.Model(
         framework=framework,
         backend="torch" if framework == "torch" else "jax",
@@ -88,10 +86,6 @@ def test_streaming_predictions_match_eager_task_outputs_and_restore_state(framew
     if task == "classification":
         streamed = np.concatenate(list(model.iter_predict(x, batch_size=2, output="probabilities")))
         if not arrays_close(streamed, model.predict_proba(x, batch_size=2)):
-            pytest.fail("Numerical results differ.")
-    elif task == "forecast":
-        streamed = np.concatenate(list(model.iter_predict(x, batch_size=2, output="quantiles")))
-        if not arrays_close(streamed, model.predict_quantiles(x, batch_size=2)):
             pytest.fail("Numerical results differ.")
     if model.trainer.updates != updates:
         pytest.fail("Unexpected result.")

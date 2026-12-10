@@ -216,7 +216,11 @@ def from_pennylane(
                         "kraus", tuple(mapping[q] for q in op.wires), kraus=op.kraus_matrices()
                     )
                 )
-            elif hasattr(qml.ops, "MidMeasureMP") and isinstance(op, qml.ops.MidMeasureMP) or type(op).__name__ in {"MidMeasure", "MidMeasureMP"}:
+            elif (
+                hasattr(qml.ops, "MidMeasureMP")
+                and isinstance(op, qml.ops.MidMeasureMP)
+                or type(op).__name__ in {"MidMeasure", "MidMeasureMP"}
+            ):
                 if getattr(op, "postselect", None) is not None:
                     raise conversion_error(
                         "UNSUPPORTED_OPERATION",
@@ -229,7 +233,11 @@ def from_pennylane(
                 operations.append(Operation("measure", (q_idx,), clbits=(cl_idx,)))
                 if getattr(op, "reset", False):
                     operations.append(Operation("reset", (q_idx,)))
-            elif type(op).__name__ == "Conditional" and hasattr(op, "meas_val") and (hasattr(op, "then_op") or hasattr(op, "base")):
+            elif (
+                type(op).__name__ == "Conditional"
+                and hasattr(op, "meas_val")
+                and (hasattr(op, "then_op") or hasattr(op, "base"))
+            ):
                 mv = op.meas_val
                 meas_list = getattr(mv, "measurements", ())
                 branches = getattr(mv, "branches", {})
@@ -315,7 +323,9 @@ def from_pennylane(
                 op.matrix,
                 op.kraus,
                 op.condition,
-                tuple(Circuit(len(wire_order), b.operations, num_clbits=n_clbits) for b in op.blocks),
+                tuple(
+                    Circuit(len(wire_order), b.operations, num_clbits=n_clbits) for b in op.blocks
+                ),
             )
             if op.name == "if_else"
             else op

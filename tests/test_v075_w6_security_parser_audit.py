@@ -3,33 +3,35 @@
 from __future__ import annotations
 
 import io
-import math
 import zipfile
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from openqml.errors import ConversionError, ResourceError, ValidationError
-from openqml.interop._qasm import clean_source, expand_includes
-from openqml.interop.adapters.openqasm import from_openqasm, to_openqasm
+from openqml.errors import ConversionError, ValidationError
+from openqml.interop._qasm import expand_includes
+from openqml.interop.adapters.openqasm import from_openqasm
 from openqml.interop.dynamic_lowering import (
     DynamicControlFlowLowerer,
     DynamicProgramIR,
     ForLoopBlock,
     IfElseBlock,
+)
+from openqml.interop.dynamic_lowering import (
     _eval_numeric_expr as dyn_eval_expr,
 )
 from openqml.interop.qasm31 import GateModifier, GateModifierLowerer, unitary_power, zyz_decompose
 from openqml.interop.universal_ir import (
     UniversalConverter,
+)
+from openqml.interop.universal_ir import (
     _eval_numeric_expr as univ_eval_expr,
 )
 from openqml.ir.core import Circuit, Operation
 from openqml.ir.parameters import Parameter
 from openqml.qml._archive import check_npz_payload, check_zip_member
 from openqml.qml.architecture import QuantumCellSpec
-
 
 # ---------------------------------------------------------------------------
 # 1. QASM2 / QASM3 Parsing & Export Robustness
@@ -122,7 +124,9 @@ def test_universal_ir_qasm31_register_oom_and_modifier_bounds():
     lowerer = GateModifierLowerer()
     op = Operation("x", (25,))
     with pytest.raises(ValidationError, match="at most 20"):
-        lowerer.lower_operation(op, [GateModifier("ctrl", num_controls=25)], control_wires=list(range(25)))
+        lowerer.lower_operation(
+            op, [GateModifier("ctrl", num_controls=25)], control_wires=list(range(25))
+        )
 
 
 # ---------------------------------------------------------------------------

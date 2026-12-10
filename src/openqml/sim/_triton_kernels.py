@@ -1,7 +1,9 @@
 """OpenQML CUDA statevector kernels. Import only after selecting a supported device."""
 
+from collections.abc import Sequence
 from math import prod
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -76,12 +78,21 @@ def _validate_gate_inputs(state, matrix, qubits, width):
     if not state.is_complex() or not matrix.is_complex():
         raise ValueError("Triton gate kernel requires complex state and matrix tensors.")
     if state.device != matrix.device:
-        raise ValueError(f"state device {state.device} does not match matrix device {matrix.device}.")
+        raise ValueError(
+            f"state device {state.device} does not match matrix device {matrix.device}."
+        )
     if state.dtype != matrix.dtype:
         raise ValueError(f"state dtype {state.dtype} does not match matrix dtype {matrix.dtype}.")
-    if isinstance(width, bool) or not isinstance(width, int) or width < 1 or state.ndim < 1 or state.shape[-1] != (1 << width):
+    if (
+        isinstance(width, bool)
+        or not isinstance(width, int)
+        or width < 1
+        or state.ndim < 1
+        or state.shape[-1] != (1 << width)
+    ):
         raise ValueError(
-            f"state last dimension {state.shape[-1] if state.ndim >= 1 else None} does not match 2^{width}."
+            f"state last dimension {state.shape[-1] if state.ndim >= 1 else None} "
+            f"does not match 2^{width}."
         )
     if (
         len(qubits) < 1
@@ -91,7 +102,9 @@ def _validate_gate_inputs(state, matrix, qubits, width):
         raise ValueError(f"Invalid target qubits {tuple(qubits)} for width {width}.")
     dim = 1 << len(qubits)
     if matrix.ndim < 2 or matrix.shape[-2:] != (dim, dim):
-        raise ValueError(f"matrix must have trailing shape ({dim}, {dim}), got {tuple(matrix.shape)}.")
+        raise ValueError(
+            f"matrix must have trailing shape ({dim}, {dim}), got {tuple(matrix.shape)}."
+        )
 
 
 def _validate_cotangent_inputs(state, grad, wires, width):
@@ -101,12 +114,19 @@ def _validate_cotangent_inputs(state, grad, wires, width):
         raise ValueError(f"state device {state.device} does not match grad device {grad.device}.")
     if state.dtype != grad.dtype:
         raise ValueError(f"state dtype {state.dtype} does not match grad dtype {grad.dtype}.")
-    if isinstance(width, bool) or not isinstance(width, int) or width < 1 or state.ndim < 1 or grad.ndim < 1:
+    if (
+        isinstance(width, bool)
+        or not isinstance(width, int)
+        or width < 1
+        or state.ndim < 1
+        or grad.ndim < 1
+    ):
         raise ValueError("state and grad must be at least 1-dimensional.")
     expected_dim = 1 << width
     if state.shape[-1] != expected_dim or grad.shape[-1] != expected_dim:
         raise ValueError(
-            f"state/grad last dimensions ({state.shape[-1]}, {grad.shape[-1]}) must equal 2^{width}={expected_dim}."
+            f"state/grad last dimensions ({state.shape[-1]}, {grad.shape[-1]}) must "
+            f"equal 2^{width}={expected_dim}."
         )
     if (
         len(wires) < 1
@@ -674,13 +694,22 @@ def launch_gate_3q(state, matrix, wires, width, *, adjoint=False):
     from contextlib import nullcontext
 
     if len(wires) != 3 or width < 3:
-        raise ValueError(f"launch_gate_3q requires 3 wires and width >= 3, got wires={tuple(wires)}, width={width}.")
+        raise ValueError(
+            f"launch_gate_3q requires 3 wires and width >= 3, got wires={tuple(wires)}"
+            f", width={width}."
+        )
     _validate_gate_inputs(state, matrix, wires, width)
     batch_shape = torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
     dim = state.shape[-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
     shared = matrix.ndim == 2
-    s2d = state.expand(batch_shape + (dim,)).reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
+    s2d = (
+        state.expand(batch_shape + (dim,))
+        .reshape(rows, dim)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+    )
     g_in = matrix if shared else matrix.expand(batch_shape + (8, 8)).reshape(rows, 8, 8)
     g_in = g_in.resolve_conj().resolve_neg().contiguous()
     out = torch.empty_like(s2d)
@@ -717,7 +746,10 @@ def launch_gate_3q_dU(state, grad, wires, width, matrix_shape):
     from contextlib import nullcontext
 
     if len(wires) != 3 or width < 3:
-        raise ValueError(f"launch_gate_3q_dU requires 3 wires and width >= 3, got wires={tuple(wires)}, width={width}.")
+        raise ValueError(
+            f"launch_gate_3q_dU requires 3 wires and width >= 3, got wires="
+            f"{tuple(wires)}, width={width}."
+        )
     _validate_cotangent_inputs(state, grad, wires, width)
     dim = state.shape[-1]
     batch_shape = tuple(torch.broadcast_shapes(state.shape[:-1], grad.shape[:-1]))
@@ -725,8 +757,20 @@ def launch_gate_3q_dU(state, grad, wires, width, matrix_shape):
     shared = len(matrix_shape) == 2
     if rows == 0 or dim == 0:
         return state.new_zeros(matrix_shape)
-    s2d = state.expand(batch_shape + (dim,)).reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
-    g2d = grad.expand(batch_shape + (dim,)).reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
+    s2d = (
+        state.expand(batch_shape + (dim,))
+        .reshape(rows, dim)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+    )
+    g2d = (
+        grad.expand(batch_shape + (dim,))
+        .reshape(rows, dim)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+    )
     groups = dim >> 3
     out_rows = 1 if shared else rows
     count = rows * groups if shared else groups
@@ -842,13 +886,17 @@ def launch_pauli_inner_product(bra, ket, flips, signs, y_mod4):
     if bra.dtype != ket.dtype:
         raise ValueError(f"bra dtype {bra.dtype} does not match ket dtype {ket.dtype}.")
     if bra.ndim < 1 or ket.ndim < 1 or bra.shape[-1] != ket.shape[-1]:
-        raise ValueError(f"bra and ket must have matching last dimension, got {tuple(bra.shape)} vs {tuple(ket.shape)}.")
+        raise ValueError(
+            f"bra and ket must have matching last dimension, got {tuple(bra.shape)} "
+            f"vs {tuple(ket.shape)}."
+        )
     flips = torch.as_tensor(flips, device=ket.device, dtype=torch.int64).reshape(-1).contiguous()
     signs = torch.as_tensor(signs, device=ket.device, dtype=torch.int64).reshape(-1).contiguous()
     y_mod4 = torch.as_tensor(y_mod4, device=ket.device, dtype=torch.int32).reshape(-1).contiguous()
     if flips.numel() != signs.numel() or flips.numel() != y_mod4.numel():
         raise ValueError(
-            f"flips, signs, and y_mod4 must have equal length, got ({flips.numel()}, {signs.numel()}, {y_mod4.numel()})."
+            f"flips, signs, and y_mod4 must have equal length, got ({flips.numel()}, "
+            f"{signs.numel()}, {y_mod4.numel()})."
         )
     batch_shape = torch.broadcast_shapes(bra.shape[:-1], ket.shape[:-1])
     dim = ket.shape[-1]
@@ -860,8 +908,20 @@ def launch_pauli_inner_product(bra, ket, flips, signs, y_mod4):
         z = bra.real.new_zeros(batch_shape + (num_paulis,))
         return z, z.clone()
 
-    b2d = bra.expand(batch_shape + (dim,)).reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
-    k2d = ket.expand(batch_shape + (dim,)).reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
+    b2d = (
+        bra.expand(batch_shape + (dim,))
+        .reshape(rows, dim)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+    )
+    k2d = (
+        ket.expand(batch_shape + (dim,))
+        .reshape(rows, dim)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+    )
 
     block = 256
     parts = min(64, triton.cdiv(dim, block))
@@ -937,19 +997,31 @@ def _trajectory_pauli_jump_kernel(
         bits_b = bits_b ^ (bits_b >> 16)
         bits_b = bits_b ^ (bits_b >> 8)
         bits_b = bits_b ^ (bits_b >> 4)
-        sgn_b = tl.where(((0x6996 >> (bits_b & 15)) & 1) != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
+        sgn_b = tl.where(((0x6996 >> (bits_b & 15)) & 1) != 0, -1.0, 1.0).to(
+            state_ptr.dtype.element_ty
+        )
 
         bits_a = a & sign
         bits_a = bits_a ^ (bits_a >> 32)
         bits_a = bits_a ^ (bits_a >> 16)
         bits_a = bits_a ^ (bits_a >> 8)
         bits_a = bits_a ^ (bits_a >> 4)
-        sgn_a = tl.where(((0x6996 >> (bits_a & 15)) & 1) != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
+        sgn_a = tl.where(((0x6996 >> (bits_a & 15)) & 1) != 0, -1.0, 1.0).to(
+            state_ptr.dtype.element_ty
+        )
 
-        na_r = sgn_b * tl.where(y_mod4 == 0, br, tl.where(y_mod4 == 1, -bi, tl.where(y_mod4 == 2, -br, bi)))
-        na_i = sgn_b * tl.where(y_mod4 == 0, bi, tl.where(y_mod4 == 1, br, tl.where(y_mod4 == 2, -bi, -br)))
-        nb_r = sgn_a * tl.where(y_mod4 == 0, ar, tl.where(y_mod4 == 1, -ai, tl.where(y_mod4 == 2, -ar, ai)))
-        nb_i = sgn_a * tl.where(y_mod4 == 0, ai, tl.where(y_mod4 == 1, ar, tl.where(y_mod4 == 2, -ai, -ar)))
+        na_r = sgn_b * tl.where(
+            y_mod4 == 0, br, tl.where(y_mod4 == 1, -bi, tl.where(y_mod4 == 2, -br, bi))
+        )
+        na_i = sgn_b * tl.where(
+            y_mod4 == 0, bi, tl.where(y_mod4 == 1, br, tl.where(y_mod4 == 2, -bi, -br))
+        )
+        nb_r = sgn_a * tl.where(
+            y_mod4 == 0, ar, tl.where(y_mod4 == 1, -ai, tl.where(y_mod4 == 2, -ar, ai))
+        )
+        nb_i = sgn_a * tl.where(
+            y_mod4 == 0, ai, tl.where(y_mod4 == 1, ar, tl.where(y_mod4 == 2, -ai, -ar))
+        )
 
         tl.store(state_ptr + 2 * (base + a), na_r, active)
         tl.store(state_ptr + 2 * (base + a) + 1, na_i, active)
@@ -969,14 +1041,18 @@ def _trajectory_pauli_jump_kernel(
         bits_a = bits_a ^ (bits_a >> 16)
         bits_a = bits_a ^ (bits_a >> 8)
         bits_a = bits_a ^ (bits_a >> 4)
-        sgn_a = tl.where(((0x6996 >> (bits_a & 15)) & 1) != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
+        sgn_a = tl.where(((0x6996 >> (bits_a & 15)) & 1) != 0, -1.0, 1.0).to(
+            state_ptr.dtype.element_ty
+        )
 
         bits_b = b & sign
         bits_b = bits_b ^ (bits_b >> 32)
         bits_b = bits_b ^ (bits_b >> 16)
         bits_b = bits_b ^ (bits_b >> 8)
         bits_b = bits_b ^ (bits_b >> 4)
-        sgn_b = tl.where(((0x6996 >> (bits_b & 15)) & 1) != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
+        sgn_b = tl.where(((0x6996 >> (bits_b & 15)) & 1) != 0, -1.0, 1.0).to(
+            state_ptr.dtype.element_ty
+        )
 
         tl.store(state_ptr + 2 * (base + a), sgn_a * ar, active)
         tl.store(state_ptr + 2 * (base + a) + 1, sgn_a * ai, active)
@@ -1018,6 +1094,8 @@ def launch_trajectory_pauli_jump_(states, pauli_codes, n_qubits):
             num_warps=4,
         )
     return states
+
+
 # GPU Triton/CUDA kernels:
 # 1. In-Place Fused Diagonal-Phase Kernel (_apply_diagonal_phases_kernel)
 # 2. In-Place Batched 1-Qubit Density-Matrix Kraus Kernel (_density_kraus_1q_kernel)
@@ -1062,7 +1140,9 @@ def launch_diagonal_phases_(state, diag_phases):
     if state.numel() == 0:
         return state
     if not state.is_contiguous() or state.is_conj() or state.is_neg():
-        raise ValueError("In-place diagonal phase kernel requires a contiguous, resolved complex tensor.")
+        raise ValueError(
+            "In-place diagonal phase kernel requires a contiguous, resolved complex tensor."
+        )
 
     dim = state.shape[-1]
     batch_shape = state.shape[:-1]
@@ -1222,9 +1302,13 @@ def launch_density_kraus_1q_(rho, kraus_ops, qubit, n_qubits):
         raise ValueError(f"rho must have shape (B, 2^n, 2^n), got {tuple(rho.shape)}.")
     dim = 1 << n_qubits
     if rho.shape[1] != dim or rho.shape[2] != dim:
-        raise ValueError(f"rho spatial shape {tuple(rho.shape[1:])} does not match 2^{n_qubits}={dim}.")
+        raise ValueError(
+            f"rho spatial shape {tuple(rho.shape[1:])} does not match 2^{n_qubits}={dim}."
+        )
     if not rho.is_contiguous() or rho.is_conj() or rho.is_neg():
-        raise ValueError("In-place density Kraus kernel requires a contiguous, resolved complex tensor.")
+        raise ValueError(
+            "In-place density Kraus kernel requires a contiguous, resolved complex tensor."
+        )
 
     if isinstance(kraus_ops, (list, tuple)):
         if len(kraus_ops) == 0:
@@ -1318,7 +1402,9 @@ def launch_batched_expectation_z(state, z_masks):
     dim = state.shape[-1]
     batch_shape = state.shape[:-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
-    masks_t = torch.as_tensor(z_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
+    masks_t = (
+        torch.as_tensor(z_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
+    )
     num_masks = int(masks_t.numel())
     if rows == 0 or num_masks == 0 or dim == 0:
         return state.real.new_zeros(batch_shape + (num_masks,))
@@ -1338,7 +1424,6 @@ def launch_batched_expectation_z(state, z_masks):
             num_warps=4,
         )
     return out.reshape(batch_shape + (num_masks,))
-
 
 
 # GPU Triton/CUDA kernel:
@@ -1426,7 +1511,13 @@ def launch_fused_batched_2q(state, matrix, wires, width):
         return state.clone()
 
     # Permute matrix rows/cols if q0 > q1 so bit_hi corresponds to q0 and bit_lo to q1
-    mat = torch.as_tensor(matrix, device=state.device, dtype=state.dtype).reshape(4, 4).contiguous()
+    mat = (
+        torch.as_tensor(matrix, device=state.device, dtype=state.dtype)
+        .reshape(4, 4)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+    )
     if q0 < q1:
         hi_q, lo_q = q0, q1
     else:
@@ -1523,7 +1614,9 @@ def _fused_batched_pauli_exp_kernel(
 def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
     """Compute <psi_b|P_m|psi_b> for batched states (*batch, 2^n) and M general Pauli strings."""
     if not state.is_complex() or state.ndim < 1:
-        raise ValueError("launch_fused_batched_pauli_expectations requires an at-least-1D complex tensor.")
+        raise ValueError(
+            "launch_fused_batched_pauli_expectations requires an at-least-1D complex tensor."
+        )
     dim = state.shape[-1]
     batch_shape = state.shape[:-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
@@ -1642,7 +1735,12 @@ def launch_grover_power(psi_a, state, bit_shift: int, power: int):
     dim = int(state.shape[0])
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValueError(f"state length must be a power of two >= 2; got {dim}.")
-    if isinstance(bit_shift, bool) or not isinstance(bit_shift, int) or bit_shift < 0 or (1 << bit_shift) >= dim:
+    if (
+        isinstance(bit_shift, bool)
+        or not isinstance(bit_shift, int)
+        or bit_shift < 0
+        or (1 << bit_shift) >= dim
+    ):
         raise ValueError(f"bit_shift={bit_shift} out of range for dim={dim}.")
     if isinstance(power, bool) or not isinstance(power, int) or power < 0:
         raise ValueError(f"power must be a non-negative integer; got {power!r}.")
@@ -1653,7 +1751,9 @@ def launch_grover_power(psi_a, state, bit_shift: int, power: int):
         return phi
 
     mask = 1 << bit_shift
-    use_triton = pa.is_cuda or bool(getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret)
+    use_triton = pa.is_cuda or bool(
+        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
+    )
     if not use_triton:
         idx = torch.arange(dim, device=phi.device, dtype=torch.int64)
         flip = (idx & mask) != 0
@@ -1736,7 +1836,9 @@ def launch_state_overlap_gram(states):
     from contextlib import nullcontext
 
     if not isinstance(states, torch.Tensor) or not states.is_complex() or states.ndim != 2:
-        raise ValueError("launch_state_overlap_gram requires a 2D complex torch.Tensor of shape (B, dim).")
+        raise ValueError(
+            "launch_state_overlap_gram requires a 2D complex torch.Tensor of shape (B, dim)."
+        )
     batch, dim = int(states.shape[0]), int(states.shape[1])
     if batch == 0:
         return states.new_empty((0, 0))
@@ -1777,7 +1879,9 @@ def _apply_pauli_rotation_kernel(
     base_im,
     BLOCK: tl.constexpr,
 ):
-    """Fused GPU matrix-free k-body Pauli exponential exp(-i * (angle/2) * P) across batched states."""
+    """Fused GPU matrix-free k-body Pauli exponential exp(-i * (angle/2) * P) across batched
+    states.
+    """
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1).to(tl.int64)
     idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -1808,8 +1912,8 @@ def _apply_pauli_rotation_kernel(
 
 def launch_pauli_rotation(state, x_mask: int, z_mask: int, y_mod4: int, angle: float):
     """Apply matrix-free k-body Pauli exponential exp(-i*(angle/2)*P) on GPU (Triton) or CPU."""
-    from contextlib import nullcontext
     import math
+    from contextlib import nullcontext
 
     if not isinstance(state, torch.Tensor) or not state.is_complex() or state.ndim < 1:
         raise ValueError("launch_pauli_rotation requires an at-least-1D complex torch.Tensor.")
@@ -1946,7 +2050,9 @@ def launch_fubini_study_gram(psi, dpsi):
     if not psi.is_complex() or not dpsi.is_complex():
         raise ValueError("launch_fubini_study_gram requires complex tensors.")
     if psi.ndim != 1 or dpsi.ndim != 2 or dpsi.shape[1] != psi.shape[0]:
-        raise ValueError("launch_fubini_study_gram requires psi shape (dim,) and dpsi shape (P, dim).")
+        raise ValueError(
+            "launch_fubini_study_gram requires psi shape (dim,) and dpsi shape (P, dim)."
+        )
     if psi.device != dpsi.device or psi.dtype != dpsi.dtype:
         raise ValueError("psi and dpsi must share the same device and complex dtype.")
 
@@ -1962,7 +2068,9 @@ def launch_fubini_study_gram(psi, dpsi):
     if not use_triton:
         # <psi | dpsi_i> = sum_k conj(psi[k]) * dpsi[i, k]
         ov = dp @ p.conj()
-        gram = (dp.conj() @ dp.T).real - (ov.real[:, None] * ov.real[None, :] + ov.imag[:, None] * ov.imag[None, :])
+        gram = (dp.conj() @ dp.T).real - (
+            ov.real[:, None] * ov.real[None, :] + ov.imag[:, None] * ov.imag[None, :]
+        )
         return 0.5 * (gram + gram.T)
 
     ov_re = torch.empty((n_params,), device=p.device, dtype=p.real.dtype)
@@ -2043,7 +2151,13 @@ def launch_pauli_commutator_gradient(chi, psi, x_masks, z_masks, y_mod4s):
 
     if not isinstance(chi, torch.Tensor) or not isinstance(psi, torch.Tensor):
         raise ValueError("launch_pauli_commutator_gradient requires torch.Tensor chi and psi.")
-    if not chi.is_complex() or not psi.is_complex() or chi.ndim != 1 or psi.ndim != 1 or chi.shape != psi.shape:
+    if (
+        not chi.is_complex()
+        or not psi.is_complex()
+        or chi.ndim != 1
+        or psi.ndim != 1
+        or chi.shape != psi.shape
+    ):
         raise ValueError("chi and psi must be 1D complex tensors of equal power-of-two length.")
     dim = int(chi.shape[0])
     if dim < 2 or (dim & (dim - 1)) != 0:
@@ -2148,8 +2262,15 @@ def launch_density_pauli_expectation(rho, x_masks, z_masks, y_mod4s):
     """Compute matrix-free density-matrix Pauli expectations Tr(rho P_m) on GPU (Triton) or CPU."""
     from contextlib import nullcontext
 
-    if not isinstance(rho, torch.Tensor) or not rho.is_complex() or rho.ndim != 2 or rho.shape[0] != rho.shape[1]:
-        raise ValueError("launch_density_pauli_expectation requires a square 2D complex torch.Tensor.")
+    if (
+        not isinstance(rho, torch.Tensor)
+        or not rho.is_complex()
+        or rho.ndim != 2
+        or rho.shape[0] != rho.shape[1]
+    ):
+        raise ValueError(
+            "launch_density_pauli_expectation requires a square 2D complex torch.Tensor."
+        )
     dim = int(rho.shape[0])
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValueError(f"rho dimension must be a power of two >= 2; got {dim}.")
@@ -2255,15 +2376,27 @@ def _apply_depolarizing_density_1q_kernel(
 
 def launch_depolarizing_density_1q(rho, bit_shift: int, p: float):
     """Apply exact 1-qubit depolarizing channel E_p(rho) on GPU (Triton) or CPU in O(4^n)."""
-    from contextlib import nullcontext
     import math
+    from contextlib import nullcontext
 
-    if not isinstance(rho, torch.Tensor) or not rho.is_complex() or rho.ndim != 2 or rho.shape[0] != rho.shape[1]:
-        raise ValueError("launch_depolarizing_density_1q requires a square 2D complex torch.Tensor.")
+    if (
+        not isinstance(rho, torch.Tensor)
+        or not rho.is_complex()
+        or rho.ndim != 2
+        or rho.shape[0] != rho.shape[1]
+    ):
+        raise ValueError(
+            "launch_depolarizing_density_1q requires a square 2D complex torch.Tensor."
+        )
     dim = int(rho.shape[0])
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValueError(f"rho dimension must be a power of two >= 2; got {dim}.")
-    if isinstance(bit_shift, bool) or not isinstance(bit_shift, int) or bit_shift < 0 or (1 << bit_shift) >= dim:
+    if (
+        isinstance(bit_shift, bool)
+        or not isinstance(bit_shift, int)
+        or bit_shift < 0
+        or (1 << bit_shift) >= dim
+    ):
         raise ValueError(f"bit_shift={bit_shift} out of range for dim={dim}.")
     p_val = float(p)
     if not math.isfinite(p_val) or p_val < 0.0 or p_val > 1.0:
@@ -2286,7 +2419,11 @@ def launch_depolarizing_density_1q(rho, bit_shift: int, p: float):
         q_axis = n_q - 1 - bit_shift
         t = r_in.reshape((2,) * (2 * n_q)).clone()
         # Move target bra/ket axes to front (0, 1)
-        perm = [q_axis, n_q + q_axis] + [i for i in range(n_q) if i != q_axis] + [n_q + i for i in range(n_q) if i != q_axis]
+        perm = (
+            [q_axis, n_q + q_axis]
+            + [i for i in range(n_q) if i != q_axis]
+            + [n_q + i for i in range(n_q) if i != q_axis]
+        )
         inv_perm = [0] * (2 * n_q)
         for new_i, old_i in enumerate(perm):
             inv_perm[old_i] = new_i
@@ -2367,15 +2504,27 @@ def _apply_amplitude_damping_density_1q_kernel(
 
 def launch_amplitude_damping_density_1q(rho, bit_shift: int, gamma: float):
     """Apply exact 1-qubit T1 amplitude damping channel E_gamma(rho) on GPU (Triton) or CPU."""
-    from contextlib import nullcontext
     import math
+    from contextlib import nullcontext
 
-    if not isinstance(rho, torch.Tensor) or not rho.is_complex() or rho.ndim != 2 or rho.shape[0] != rho.shape[1]:
-        raise ValueError("launch_amplitude_damping_density_1q requires a square 2D complex torch.Tensor.")
+    if (
+        not isinstance(rho, torch.Tensor)
+        or not rho.is_complex()
+        or rho.ndim != 2
+        or rho.shape[0] != rho.shape[1]
+    ):
+        raise ValueError(
+            "launch_amplitude_damping_density_1q requires a square 2D complex torch.Tensor."
+        )
     dim = int(rho.shape[0])
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValueError(f"rho dimension must be a power of two >= 2; got {dim}.")
-    if isinstance(bit_shift, bool) or not isinstance(bit_shift, int) or bit_shift < 0 or (1 << bit_shift) >= dim:
+    if (
+        isinstance(bit_shift, bool)
+        or not isinstance(bit_shift, int)
+        or bit_shift < 0
+        or (1 << bit_shift) >= dim
+    ):
         raise ValueError(f"bit_shift={bit_shift} out of range for dim={dim}.")
     g_val = float(gamma)
     if not math.isfinite(g_val) or g_val < 0.0 or g_val > 1.0:
@@ -2396,7 +2545,11 @@ def launch_amplitude_damping_density_1q(rho, bit_shift: int, gamma: float):
         n_q = dim.bit_length() - 1
         q_axis = n_q - 1 - bit_shift
         t = r_in.reshape((2,) * (2 * n_q)).clone()
-        perm = [q_axis, n_q + q_axis] + [i for i in range(n_q) if i != q_axis] + [n_q + i for i in range(n_q) if i != q_axis]
+        perm = (
+            [q_axis, n_q + q_axis]
+            + [i for i in range(n_q) if i != q_axis]
+            + [n_q + i for i in range(n_q) if i != q_axis]
+        )
         inv_perm = [0] * (2 * n_q)
         for new_i, old_i in enumerate(perm):
             inv_perm[old_i] = new_i
@@ -2475,15 +2628,27 @@ def _apply_phase_damping_density_1q_kernel(
 
 def launch_phase_damping_density_1q(rho, bit_shift: int, gamma: float):
     """Apply exact 1-qubit T2 pure phase damping channel E_gamma(rho) on GPU (Triton) or CPU."""
-    from contextlib import nullcontext
     import math
+    from contextlib import nullcontext
 
-    if not isinstance(rho, torch.Tensor) or not rho.is_complex() or rho.ndim != 2 or rho.shape[0] != rho.shape[1]:
-        raise ValueError("launch_phase_damping_density_1q requires a square 2D complex torch.Tensor.")
+    if (
+        not isinstance(rho, torch.Tensor)
+        or not rho.is_complex()
+        or rho.ndim != 2
+        or rho.shape[0] != rho.shape[1]
+    ):
+        raise ValueError(
+            "launch_phase_damping_density_1q requires a square 2D complex torch.Tensor."
+        )
     dim = int(rho.shape[0])
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValueError(f"rho dimension must be a power of two >= 2; got {dim}.")
-    if isinstance(bit_shift, bool) or not isinstance(bit_shift, int) or bit_shift < 0 or (1 << bit_shift) >= dim:
+    if (
+        isinstance(bit_shift, bool)
+        or not isinstance(bit_shift, int)
+        or bit_shift < 0
+        or (1 << bit_shift) >= dim
+    ):
         raise ValueError(f"bit_shift={bit_shift} out of range for dim={dim}.")
     g_val = float(gamma)
     if not math.isfinite(g_val) or g_val < 0.0 or g_val > 1.0:
@@ -2503,7 +2668,11 @@ def launch_phase_damping_density_1q(rho, bit_shift: int, gamma: float):
         n_q = dim.bit_length() - 1
         q_axis = n_q - 1 - bit_shift
         t = r_in.reshape((2,) * (2 * n_q)).clone()
-        perm = [q_axis, n_q + q_axis] + [i for i in range(n_q) if i != q_axis] + [n_q + i for i in range(n_q) if i != q_axis]
+        perm = (
+            [q_axis, n_q + q_axis]
+            + [i for i in range(n_q) if i != q_axis]
+            + [n_q + i for i in range(n_q) if i != q_axis]
+        )
         inv_perm = [0] * (2 * n_q)
         for new_i, old_i in enumerate(perm):
             inv_perm[old_i] = new_i
@@ -2540,7 +2709,9 @@ def _apply_depolarizing_density_2q_kernel(
     mix,
     BLOCK: tl.constexpr,
 ):
-    """Fused GPU exact closed-form 2-qubit 15-Pauli depolarizing channel E_p^(2)(rho) in one O(4^n) pass."""
+    """Fused GPU exact closed-form 2-qubit 15-Pauli depolarizing channel E_p^(2)(rho) in one
+    O(4^n) pass.
+    """
     gr = tl.program_id(0).to(tl.int64)
     c_tile = tl.program_id(1).to(tl.int64)
     gc = c_tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -2603,21 +2774,36 @@ def _apply_depolarizing_density_2q_kernel(
 
 def launch_depolarizing_density_2q(rho, bit_shift_a: int, bit_shift_b: int, p: float):
     """Apply exact 2-qubit 15-Pauli depolarizing channel E_p^(2)(rho) on GPU (Triton) or CPU."""
-    from contextlib import nullcontext
     import math
+    from contextlib import nullcontext
 
-    if not isinstance(rho, torch.Tensor) or not rho.is_complex() or rho.ndim != 2 or rho.shape[0] != rho.shape[1]:
-        raise ValueError("launch_depolarizing_density_2q requires a square 2D complex torch.Tensor.")
+    if (
+        not isinstance(rho, torch.Tensor)
+        or not rho.is_complex()
+        or rho.ndim != 2
+        or rho.shape[0] != rho.shape[1]
+    ):
+        raise ValueError(
+            "launch_depolarizing_density_2q requires a square 2D complex torch.Tensor."
+        )
     dim = int(rho.shape[0])
     if dim < 4 or (dim & (dim - 1)) != 0:
         raise ValueError(f"rho dimension must be a power of two >= 4; got {dim}.")
     if (
-        isinstance(bit_shift_a, bool) or isinstance(bit_shift_b, bool)
-        or not isinstance(bit_shift_a, int) or not isinstance(bit_shift_b, int)
-        or bit_shift_a < 0 or bit_shift_b < 0 or bit_shift_a == bit_shift_b
-        or (1 << bit_shift_a) >= dim or (1 << bit_shift_b) >= dim
+        isinstance(bit_shift_a, bool)
+        or isinstance(bit_shift_b, bool)
+        or not isinstance(bit_shift_a, int)
+        or not isinstance(bit_shift_b, int)
+        or bit_shift_a < 0
+        or bit_shift_b < 0
+        or bit_shift_a == bit_shift_b
+        or (1 << bit_shift_a) >= dim
+        or (1 << bit_shift_b) >= dim
     ):
-        raise ValueError(f"bit shifts ({bit_shift_a}, {bit_shift_b}) must be distinct and in range for dim={dim}.")
+        raise ValueError(
+            f"bit shifts ({bit_shift_a}, {bit_shift_b}) must be distinct and in range "
+            f"for dim={dim}."
+        )
     p_val = float(p)
     if not math.isfinite(p_val) or p_val < 0.0 or p_val > 1.0:
         raise ValueError(f"p must be finite in [0.0, 1.0]; got {p!r}.")
@@ -2651,7 +2837,12 @@ def launch_depolarizing_density_2q(rho, bit_shift_a: int, bit_shift_b: int, p: f
         out_tp = keep * tp
         for k in range(4):
             out_tp[k, k] = out_tp[k, k] + mix * tr
-        return out_tp.reshape((2, 2, 2, 2) + (2,) * (2 * (n_q - 2))).permute(inv_perm).reshape(dim, dim).contiguous()
+        return (
+            out_tp.reshape((2, 2, 2, 2) + (2,) * (2 * (n_q - 2)))
+            .permute(inv_perm)
+            .reshape(dim, dim)
+            .contiguous()
+        )
 
     out = torch.empty_like(r_in)
     block = 128
@@ -2705,14 +2896,21 @@ def _state_density_fidelity_batch_kernel(
 
 
 def launch_state_density_fidelity_batch(states, rho):
-    """Compute F_b = Re(<psi_b|rho|psi_b>) for batched pure states (B, D) and Hermitian rho (D, D)."""
+    """Compute F_b = Re(<psi_b|rho|psi_b>) for batched pure states (B, D) and Hermitian rho (D,
+    D).
+    """
     from contextlib import nullcontext
 
     if not isinstance(states, torch.Tensor) or not isinstance(rho, torch.Tensor):
         raise ValueError("launch_state_density_fidelity_batch requires torch.Tensor inputs.")
     if not states.is_complex() or not rho.is_complex():
         raise ValueError("launch_state_density_fidelity_batch requires complex tensors.")
-    if states.ndim != 2 or rho.ndim != 2 or rho.shape[0] != rho.shape[1] or states.shape[1] != rho.shape[0]:
+    if (
+        states.ndim != 2
+        or rho.ndim != 2
+        or rho.shape[0] != rho.shape[1]
+        or states.shape[1] != rho.shape[0]
+    ):
         raise ValueError("Expected states(B, D) and square rho(D, D) with matching D.")
     if states.device != rho.device or states.dtype != rho.dtype:
         raise ValueError("states and rho must share device and dtype.")
@@ -2796,17 +2994,34 @@ def _apply_gad_density_1q_kernel(
     tl.store(out_ptr + o10 + 1, sqrt_1mg * ci, active)
 
 
-def launch_generalized_amplitude_damping_density_1q(rho, bit_shift: int, gamma: float, p_excited: float):
-    """Apply exact finite-temperature 1-qubit Generalized Amplitude Damping (GAD) on GPU (Triton) or CPU."""
-    from contextlib import nullcontext
+def launch_generalized_amplitude_damping_density_1q(
+    rho, bit_shift: int, gamma: float, p_excited: float
+):
+    """Apply exact finite-temperature 1-qubit Generalized Amplitude Damping (GAD) on GPU (Triton)
+    or CPU.
+    """
     import math
+    from contextlib import nullcontext
 
-    if not isinstance(rho, torch.Tensor) or not rho.is_complex() or rho.ndim != 2 or rho.shape[0] != rho.shape[1]:
-        raise ValueError("launch_generalized_amplitude_damping_density_1q requires a square 2D complex torch.Tensor.")
+    if (
+        not isinstance(rho, torch.Tensor)
+        or not rho.is_complex()
+        or rho.ndim != 2
+        or rho.shape[0] != rho.shape[1]
+    ):
+        raise ValueError(
+            "launch_generalized_amplitude_damping_density_1q requires a square 2D "
+            "complex torch.Tensor."
+        )
     dim = int(rho.shape[0])
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValueError(f"rho dimension must be a power of two >= 2; got {dim}.")
-    if isinstance(bit_shift, bool) or not isinstance(bit_shift, int) or bit_shift < 0 or (1 << bit_shift) >= dim:
+    if (
+        isinstance(bit_shift, bool)
+        or not isinstance(bit_shift, int)
+        or bit_shift < 0
+        or (1 << bit_shift) >= dim
+    ):
         raise ValueError(f"bit_shift={bit_shift} out of range for dim={dim}.")
     g_val = float(gamma)
     p_ex = float(p_excited)
@@ -2833,7 +3048,11 @@ def launch_generalized_amplitude_damping_density_1q(rho, bit_shift: int, gamma: 
         n_q = dim.bit_length() - 1
         q_axis = n_q - 1 - bit_shift
         t = r_in.reshape((2,) * (2 * n_q)).clone()
-        perm = [q_axis, n_q + q_axis] + [i for i in range(n_q) if i != q_axis] + [n_q + i for i in range(n_q) if i != q_axis]
+        perm = (
+            [q_axis, n_q + q_axis]
+            + [i for i in range(n_q) if i != q_axis]
+            + [n_q + i for i in range(n_q) if i != q_axis]
+        )
         inv_perm = [0] * (2 * n_q)
         for new_i, old_i in enumerate(perm):
             inv_perm[old_i] = new_i
@@ -2927,8 +3146,14 @@ def _adjoint_1q_vjp_kernel(
     bit_shift,
     op_type,
     is_last,
-    u00r, u00i, u01r, u01i,
-    u10r, u10i, u11r, u11i,
+    u00r,
+    u00i,
+    u01r,
+    u01i,
+    u10r,
+    u10i,
+    u11r,
+    u11i,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -3034,7 +3259,9 @@ def launch_adjoint_vjp_tape(
         g_dim = 1 << ar
         if offsets is not None and hasattr(inv_matrices, "ndim") and inv_matrices.ndim == 1:
             off = int(offsets[g])
-            mat = torch.as_tensor(inv_matrices[off : off + g_dim * g_dim], dtype=torch.complex128, device=state.device).reshape(g_dim, g_dim)
+            mat = torch.as_tensor(
+                inv_matrices[off : off + g_dim * g_dim], dtype=torch.complex128, device=state.device
+            ).reshape(g_dim, g_dim)
         else:
             mat = inv_matrices[g]
             if not isinstance(mat, torch.Tensor):
@@ -3058,10 +3285,25 @@ def launch_adjoint_vjp_tape(
                 cr = c_work[r].real.contiguous()
                 ci = c_work[r].imag.contiguous()
                 _adjoint_1q_vjp_kernel[(grid_n,)](
-                    sr, si, cr, ci, partial,
-                    half_dim, bit_shift, ty, is_last,
-                    u00r, u00i, u01r, u01i, u10r, u10i, u11r, u11i,
-                    BLOCK=block, num_warps=4,
+                    sr,
+                    si,
+                    cr,
+                    ci,
+                    partial,
+                    half_dim,
+                    bit_shift,
+                    ty,
+                    is_last,
+                    u00r,
+                    u00i,
+                    u01r,
+                    u01i,
+                    u10r,
+                    u10i,
+                    u11r,
+                    u11i,
+                    BLOCK=block,
+                    num_warps=4,
                 )
                 if ty > 0:
                     out_grads[r, g] = partial.sum()
@@ -3132,7 +3374,11 @@ def launch_mps_apply_1q_site(site, matrix):
     chi_l, _, chi_r = int(site.shape[0]), int(site.shape[1]), int(site.shape[2])
     if chi_l == 0 or chi_r == 0:
         return site
-    mat_t = matrix if isinstance(matrix, torch.Tensor) else torch.as_tensor(matrix, dtype=torch.complex128)
+    mat_t = (
+        matrix
+        if isinstance(matrix, torch.Tensor)
+        else torch.as_tensor(matrix, dtype=torch.complex128)
+    )
     m_cpu = mat_t.detach().to(device="cpu", dtype=torch.complex128).reshape(2, 2)
     u00r, u00i = float(m_cpu[0, 0].real), float(m_cpu[0, 0].imag)
     u01r, u01i = float(m_cpu[0, 1].real), float(m_cpu[0, 1].imag)
@@ -3146,20 +3392,37 @@ def launch_mps_apply_1q_site(site, matrix):
     block = 256 if total >= 256 else 64
     grid_n = (total + block - 1) // block
     _mps_apply_1q_site_kernel[(grid_n,)](
-        sr, si, chi_l, chi_r,
-        u00r, u00i, u01r, u01i, u10r, u10i, u11r, u11i,
-        BLOCK=block, num_warps=4,
+        sr,
+        si,
+        chi_l,
+        chi_r,
+        u00r,
+        u00i,
+        u01r,
+        u01i,
+        u10r,
+        u10i,
+        u11r,
+        u11i,
+        BLOCK=block,
+        num_warps=4,
     )
     return torch.complex(sr, si).to(dtype=site.dtype)
 
 
 @triton.jit
 def _mps_contract_2q_gate_kernel(
-    lr_ptr, li_ptr,
-    rr_ptr, ri_ptr,
-    mr_ptr, mi_ptr,
-    or_ptr, oi_ptr,
-    chi_l, chi_m, chi_r,
+    lr_ptr,
+    li_ptr,
+    rr_ptr,
+    ri_ptr,
+    mr_ptr,
+    mi_ptr,
+    or_ptr,
+    oi_ptr,
+    chi_l,
+    chi_m,
+    chi_r,
     BLOCK_C: tl.constexpr,
 ):
     """Fused 2-site MPS contraction + 4x4 gate directly into (2*chi_L, 2*chi_R) SVD layout."""
@@ -3233,7 +3496,7 @@ def _mps_contract_2q_gate_kernel(
 
 
 def launch_mps_contract_2q_gate(left, right, matrix):
-    """Launch fused Triton GPU 2-site MPS contraction + 4x4 gate directly into (2*chi_L, 2*chi_R)."""
+    "Launch fused Triton GPU 2-site MPS contraction + 4x4 gate directly into (2*chi_L, 2*chi_R)."
     import torch
 
     if not isinstance(left, torch.Tensor) or not isinstance(right, torch.Tensor):
@@ -3249,7 +3512,11 @@ def launch_mps_contract_2q_gate(left, right, matrix):
 
     l_c = left.to(dtype=torch.complex128).contiguous()
     r_c = right.to(dtype=torch.complex128).contiguous()
-    m_t = matrix if isinstance(matrix, torch.Tensor) else torch.as_tensor(matrix, dtype=torch.complex128)
+    m_t = (
+        matrix
+        if isinstance(matrix, torch.Tensor)
+        else torch.as_tensor(matrix, dtype=torch.complex128)
+    )
     m_c = m_t.to(device=left.device, dtype=torch.complex128).reshape(4, 4).contiguous()
 
     lr, li = l_c.real.contiguous(), l_c.imag.contiguous()
@@ -3261,21 +3528,37 @@ def launch_mps_contract_2q_gate(left, right, matrix):
     block_c = 64 if chi_r <= 64 else 128
     grid = (chi_l, (chi_r + block_c - 1) // block_c)
     _mps_contract_2q_gate_kernel[grid](
-        lr, li, rr, ri, mr, mi, or_t, oi_t,
-        chi_l, chi_m, chi_r,
-        BLOCK_C=block_c, num_warps=4,
+        lr,
+        li,
+        rr,
+        ri,
+        mr,
+        mi,
+        or_t,
+        oi_t,
+        chi_l,
+        chi_m,
+        chi_r,
+        BLOCK_C=block_c,
+        num_warps=4,
     )
     return torch.complex(or_t, oi_t).to(dtype=left.dtype)
 
 
 @triton.jit
 def _mps_transfer_step_kernel(
-    er_ptr, ei_ptr,
-    sr_ptr, si_ptr,
-    or_ptr, oi_ptr,
-    chi_l, chi_r,
-    s_idx, t_idx,
-    coeff_re, coeff_im,
+    er_ptr,
+    ei_ptr,
+    sr_ptr,
+    si_ptr,
+    or_ptr,
+    oi_ptr,
+    chi_l,
+    chi_r,
+    s_idx,
+    t_idx,
+    coeff_re,
+    coeff_im,
     accumulate,
     BLOCK_C: tl.constexpr,
 ):
@@ -3322,12 +3605,12 @@ def _mps_transfer_step_kernel(
 
 
 _TRITON_PAULI_TERMS = {
-    0: ((0, 0, 1.0, 0.0), (1, 1, 1.0, 0.0)),   # I
-    1: ((0, 1, 1.0, 0.0), (1, 0, 1.0, 0.0)),   # X
+    0: ((0, 0, 1.0, 0.0), (1, 1, 1.0, 0.0)),  # I
+    1: ((0, 1, 1.0, 0.0), (1, 0, 1.0, 0.0)),  # X
     2: ((0, 1, 0.0, -1.0), (1, 0, 0.0, 1.0)),  # Y
     3: ((0, 0, 1.0, 0.0), (1, 1, -1.0, 0.0)),  # Z
-    4: ((0, 0, 1.0, 0.0),),                    # |0><0|
-    5: ((1, 1, 1.0, 0.0),),                    # |1><1|
+    4: ((0, 0, 1.0, 0.0),),  # |0><0|
+    5: ((1, 1, 1.0, 0.0),),  # |1><1|
 }
 
 
@@ -3351,22 +3634,39 @@ def launch_mps_transfer_left(env, site, pauli_code: int):
     grid = (chi_r, (chi_r + block_c - 1) // block_c)
     for idx, (s_i, t_i, c_re, c_im) in enumerate(_TRITON_PAULI_TERMS[pauli_code]):
         _mps_transfer_step_kernel[grid](
-            er, ei, sr, si, or_t, oi_t,
-            chi_l, chi_r, s_i, t_i, c_re, c_im,
+            er,
+            ei,
+            sr,
+            si,
+            or_t,
+            oi_t,
+            chi_l,
+            chi_r,
+            s_i,
+            t_i,
+            c_re,
+            c_im,
             1 if idx > 0 else 0,
-            BLOCK_C=block_c, num_warps=4,
+            BLOCK_C=block_c,
+            num_warps=4,
         )
     return torch.complex(or_t, oi_t).to(dtype=site.dtype)
 
 
 @triton.jit
 def _mps_transfer_right_step_kernel(
-    er_ptr, ei_ptr,
-    sr_ptr, si_ptr,
-    or_ptr, oi_ptr,
-    chi_l, chi_r,
-    s_idx, t_idx,
-    coeff_re, coeff_im,
+    er_ptr,
+    ei_ptr,
+    sr_ptr,
+    si_ptr,
+    or_ptr,
+    oi_ptr,
+    chi_l,
+    chi_r,
+    s_idx,
+    t_idx,
+    coeff_re,
+    coeff_im,
     accumulate,
     BLOCK_A: tl.constexpr,
 ):
@@ -3430,20 +3730,34 @@ def launch_mps_transfer_right(env, site, pauli_code: int):
     grid = (chi_l, (chi_l + block_a - 1) // block_a)
     for idx, (s_i, t_i, c_re, c_im) in enumerate(_TRITON_PAULI_TERMS[pauli_code]):
         _mps_transfer_right_step_kernel[grid](
-            er, ei, sr, si, or_t, oi_t,
-            chi_l, chi_r, s_i, t_i, c_re, c_im,
+            er,
+            ei,
+            sr,
+            si,
+            or_t,
+            oi_t,
+            chi_l,
+            chi_r,
+            s_i,
+            t_i,
+            c_re,
+            c_im,
             1 if idx > 0 else 0,
-            BLOCK_A=block_a, num_warps=4,
+            BLOCK_A=block_a,
+            num_warps=4,
         )
     return torch.complex(or_t, oi_t).to(dtype=site.dtype)
 
 
 @triton.jit
 def _apply_phase_table_kernel(
-    sr_ptr, si_ptr,
-    pr_ptr, pi_ptr,
+    sr_ptr,
+    si_ptr,
+    pr_ptr,
+    pi_ptr,
     shifts_ptr,
-    dim, k_qubits,
+    dim,
+    k_qubits,
     BLOCK: tl.constexpr,
 ):
     """In-place GPU diagonal phase-table multiplication across 2^n state amplitudes."""
@@ -3476,8 +3790,14 @@ def launch_apply_phase_table(state, qubits, phases):
     n_qubits = dim.bit_length() - 1
     q_list = [int(q) for q in qubits]
     k_q = len(q_list)
-    shifts = torch.tensor([n_qubits - 1 - q for q in q_list], dtype=torch.int64, device=state.device)
-    p_t = phases if isinstance(phases, torch.Tensor) else torch.as_tensor(phases, dtype=torch.complex128)
+    shifts = torch.tensor(
+        [n_qubits - 1 - q for q in q_list], dtype=torch.int64, device=state.device
+    )
+    p_t = (
+        phases
+        if isinstance(phases, torch.Tensor)
+        else torch.as_tensor(phases, dtype=torch.complex128)
+    )
     p_c = p_t.to(device=state.device, dtype=torch.complex128).reshape(-1).contiguous()
     pr, pi = p_c.real.contiguous(), p_c.imag.contiguous()
 

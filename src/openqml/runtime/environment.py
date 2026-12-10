@@ -86,7 +86,7 @@ def _detect_gpu_hint() -> bool:
 
 
 def hardware_summary() -> dict:
-    """Return a fast, lazy-import-safe summary of local compute readiness and auto-backend advice."""
+    "Return a fast, lazy-import-safe summary of local compute readiness and auto-backend advice."
     c_simd = _c_simd_available()
     ml_ready = {pkg: _package_installed(pkg) for pkg in _ML_FRAMEWORKS}
     gpu_detected = _detect_gpu_hint() and ml_ready.get("torch", False)

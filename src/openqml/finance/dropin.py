@@ -7,9 +7,9 @@ Heavy optional frameworks (such as PyTorch) are imported strictly lazily.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
-import math
 from typing import Any
 
 import numpy as np
@@ -28,9 +28,36 @@ from .quantum_portfolio import (
 )
 
 _PRIMES_QMC = (
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37,
-    41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
-    97, 101, 103, 107, 109, 113,
+    2,
+    3,
+    5,
+    7,
+    11,
+    13,
+    17,
+    19,
+    23,
+    29,
+    31,
+    37,
+    41,
+    43,
+    47,
+    53,
+    59,
+    61,
+    67,
+    71,
+    73,
+    79,
+    83,
+    89,
+    97,
+    101,
+    103,
+    107,
+    109,
+    113,
 )
 
 _VALID_OPTIMIZER_MODES = ("auto", "cardinality", "born", "hybrid", "continuous")
@@ -248,7 +275,11 @@ def _safe_std(arr: np.ndarray, *, axis: int | None = None, ddof: int = 1) -> np.
     scale = np.max(np.abs(diff), axis=axis, keepdims=True)
     safe_scale = np.where(scale > 0.0, scale, 1.0)
     scaled_std = np.std(diff / safe_scale, axis=axis, ddof=ddof)
-    out = scaled_std * np.squeeze(scale, axis=axis) if axis is not None else float(scaled_std * float(np.asarray(scale).item()))
+    out = (
+        scaled_std * np.squeeze(scale, axis=axis)
+        if axis is not None
+        else float(scaled_std * float(np.asarray(scale).item()))
+    )
     return out
 
 
@@ -310,7 +341,8 @@ class PortfolioAllocation:
         return (
             f"PortfolioAllocation(mode={mode_label}, active_assets={active}, "
             f"expected_return={self.expected_return:.6f}, volatility={self.volatility:.6f}, "
-            f"sharpe={self.sharpe:.3f}, cvar_95={self.cvar_95:.6f}, effective_n={self.effective_n:.2f})"
+            f"sharpe={self.sharpe:.3f}, cvar_95={self.cvar_95:.6f}, "
+            f"effective_n={self.effective_n:.2f})"
         )
 
     def __str__(self) -> str:
@@ -322,7 +354,7 @@ class PortfolioAllocation:
 
 @dataclass(frozen=True)
 class QuantBacktestSummary:
-    """Rolling out-of-sample portfolio backtest summary (net of transaction costs & weight drift)."""
+    "Rolling out-of-sample portfolio backtest summary (net of transaction costs & weight drift)."
 
     cumulative_return: float
     annualized_return: float
@@ -348,7 +380,8 @@ class QuantBacktestSummary:
             f"annualized_return={self.annualized_return:.4%}, volatility={self.volatility:.4%}, "
             f"sharpe={self.sharpe:.3f}, max_drawdown={self.max_drawdown:.4%}, "
             f"avg_turnover={self.avg_turnover:.4f}, total_tc={self.total_transaction_costs:.4%}, "
-            f"cost_bps={self.transaction_cost_bps + self.slippage_bps:.1f}, win_rate={self.win_rate:.2%})"
+            f"cost_bps={self.transaction_cost_bps + self.slippage_bps:.1f}, "
+            f"win_rate={self.win_rate:.2%})"
         )
 
     def __str__(self) -> str:
@@ -360,7 +393,9 @@ class QuantBacktestSummary:
 
 @dataclass(frozen=True)
 class RiskSnapshot:
-    """Tail-risk and dispersion snapshot estimated via classical randomized QMC (with optional IQAE simulation)."""
+    """Tail-risk and dispersion snapshot estimated via classical randomized QMC (with optional
+    IQAE simulation).
+    """
 
     var: float
     cvar: float
@@ -437,9 +472,7 @@ class QuantPortfolioOptimizer:
             cardinality = int(cardinality)
 
         if not isinstance(mode, str) or mode not in _VALID_OPTIMIZER_MODES:
-            raise ValidationError(
-                f"mode must be one of {_VALID_OPTIMIZER_MODES}; got {mode!r}."
-            )
+            raise ValidationError(f"mode must be one of {_VALID_OPTIMIZER_MODES}; got {mode!r}.")
         if mode == "cardinality" and cardinality is None:
             raise ValidationError("cardinality must be provided when mode='cardinality'.")
 
@@ -555,7 +588,7 @@ class QuantPortfolioOptimizer:
         max_iter: int = 100,
         min_weight: float | None = None,
     ) -> np.ndarray:
-        """FISTA-accelerated proximal gradient descent with exact L1-turnover deadzone projection."""
+        "FISTA-accelerated proximal gradient descent with exact L1-turnover deadzone projection."
         k = mu_sub.shape[0]
         if k == 1:
             return np.array([1.0], dtype=np.float64)
@@ -719,7 +752,9 @@ class QuantPortfolioOptimizer:
                     raise ValidationError("expected_returns must be a finite real numeric vector.")
                 mu = np.asarray(raw_mu, dtype=np.float64).reshape(-1)
                 if mu.shape != (n,) or not np.all(np.isfinite(mu)):
-                    raise ValidationError(f"expected_returns must be a finite vector of length {n}.")
+                    raise ValidationError(
+                        f"expected_returns must be a finite vector of length {n}."
+                    )
         else:
             cov_mat = _validate_cov_matrix(cov, "cov")
             n = cov_mat.shape[0]
@@ -731,7 +766,9 @@ class QuantPortfolioOptimizer:
                     raise ValidationError("expected_returns must be a finite real numeric vector.")
                 mu = np.asarray(raw_mu, dtype=np.float64).reshape(-1)
                 if mu.shape != (n,) or not np.all(np.isfinite(mu)):
-                    raise ValidationError(f"expected_returns must be a finite vector of length {n}.")
+                    raise ValidationError(
+                        f"expected_returns must be a finite vector of length {n}."
+                    )
 
         if prev_weights is None:
             w_prev = np.full(n, 1.0 / n, dtype=np.float64)
@@ -746,17 +783,17 @@ class QuantPortfolioOptimizer:
         if self.cardinality is not None:
             k = self.cardinality
             if k > n:
-                raise ValidationError(
-                    f"cardinality ({k}) cannot exceed number of assets ({n})."
-                )
+                raise ValidationError(f"cardinality ({k}) cannot exceed number of assets ({n}).")
             if k * self.min_weight > 1.0 + 1e-12 or k * self.max_weight < 1.0 - 1e-12:
                 raise ValidationError(
-                    f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] for cardinality={k}."
+                    f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] "
+                    f"for cardinality={k}."
                 )
         else:
             if n * self.min_weight > 1.0 + 1e-12 or n * self.max_weight < 1.0 - 1e-12:
                 raise ValidationError(
-                    f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] for {n} assets."
+                    f"Infeasible weight bounds [{self.min_weight}, {self.max_weight}] "
+                    f"for {n} assets."
                 )
 
         is_quantum_path = False
@@ -865,7 +902,8 @@ class QuantPortfolioOptimizer:
         risk_free_rate: float = 0.0,
         periods_per_year: int = 252,
     ) -> QuantBacktestSummary:
-        """Run a rolling-window out-of-sample portfolio backtest with weight drift and transaction costs.
+        """Run a rolling-window out-of-sample portfolio backtest with weight drift and transaction
+        costs.
 
         Between rebalances, asset weights drift naturally with realized returns rather than
         assuming costless daily rebalancing. On each rebalance date, one-way proportional
@@ -1116,7 +1154,9 @@ class QuantAlphaSignal:
         return x
 
     def fit(self, features: Any, forward_returns: Any) -> QuantAlphaSignal:
-        """Fit the bounded nonlinear alpha signal to historical factor features and forward returns."""
+        """Fit the bounded nonlinear alpha signal to historical factor features and forward
+        returns.
+        """
         x = self._validate_features(features)
         raw_y = np.asarray(forward_returns)
         if raw_y.dtype == np.bool_ or np.iscomplexobj(raw_y):
@@ -1133,7 +1173,9 @@ class QuantAlphaSignal:
         t_len, n_feat = x.shape
         self.n_features_ = n_feat
         self._feat_mean = np.mean(x, axis=0)
-        self._feat_std = np.maximum(np.asarray(_safe_std(x, axis=0, ddof=1), dtype=np.float64), 1e-6)
+        self._feat_std = np.maximum(
+            np.asarray(_safe_std(x, axis=0, ddof=1), dtype=np.float64), 1e-6
+        )
         x_norm = (x - self._feat_mean) / self._feat_std
 
         y_std = float(_safe_std(y, ddof=1))
@@ -1235,7 +1277,9 @@ class QuantAlphaSignal:
         return np.minimum(np.maximum(np.tanh(raw), -1.0), 1.0)
 
     def information_coefficient(self, features: Any, forward_returns: Any) -> float:
-        """Compute Pearson Information Coefficient (IC) between predicted signals and forward returns."""
+        """Compute Pearson Information Coefficient (IC) between predicted signals and forward
+        returns.
+        """
         preds = self.predict(features)
         raw_y = np.asarray(forward_returns)
         if raw_y.dtype == np.bool_ or np.iscomplexobj(raw_y):
@@ -1264,7 +1308,8 @@ class QuantAlphaSignal:
             from ..errors import MissingDependencyError
 
             raise MissingDependencyError(
-                'PyTorch is required for QuantAlphaSignal.to_torch(). Install with: pip install "openqml[torch]".'
+                "PyTorch is required for QuantAlphaSignal.to_torch(). Install with: "
+                'pip install "openqml[torch]".'
             ) from exc
 
         target_dtype = torch.float32 if dtype is None else dtype
@@ -1304,9 +1349,7 @@ class QuantAlphaSignal:
                     self.input_proj = nn.Linear(in_dim, n_q, dtype=target_dtype)
                     if proj_w is not None and proj_b is not None and proj_w.shape == (in_dim, n_q):
                         with torch.no_grad():
-                            self.input_proj.weight.copy_(
-                                torch.tensor(proj_w.T, dtype=target_dtype)
-                            )
+                            self.input_proj.weight.copy_(torch.tensor(proj_w.T, dtype=target_dtype))
                             self.input_proj.bias.copy_(torch.tensor(proj_b, dtype=target_dtype))
                 self.quantum_layer = hybrid_layer.to_torch_layer(
                     init_weights=init_qw, dtype=target_dtype
@@ -1314,9 +1357,7 @@ class QuantAlphaSignal:
                 self.readout = nn.Linear(n_q, 1, dtype=target_dtype)
                 if head_w is not None:
                     with torch.no_grad():
-                        self.readout.weight.copy_(
-                            torch.tensor(head_w[None, :], dtype=target_dtype)
-                        )
+                        self.readout.weight.copy_(torch.tensor(head_w[None, :], dtype=target_dtype))
                         self.readout.bias.copy_(torch.tensor([head_b], dtype=target_dtype))
                 if (
                     feat_mean is not None
@@ -1334,9 +1375,9 @@ class QuantAlphaSignal:
                 proj_dtype = self.input_proj.weight.dtype
                 x_c = x.to(dtype=proj_dtype)
                 if self.feat_mean is not None and self.feat_std is not None:
-                    x_c = (x_c - self.feat_mean.to(dtype=proj_dtype, device=x_c.device)) / self.feat_std.to(
-                        dtype=proj_dtype, device=x_c.device
-                    )
+                    x_c = (
+                        x_c - self.feat_mean.to(dtype=proj_dtype, device=x_c.device)
+                    ) / self.feat_std.to(dtype=proj_dtype, device=x_c.device)
                 u = _HALF_PI * torch.tanh(self.input_proj(x_c))
                 q_out = self.quantum_layer(u)
                 return torch.tanh(self.readout(q_out.to(dtype=proj_dtype))).to(dtype=orig_dtype)
@@ -1534,7 +1575,13 @@ class QuantRiskEstimator:
                         if (idx_b & 1) == 0:
                             qc = qc.x(1)
                         half_t = 0.5 * theta_b
-                        qc = qc.cry(half_t, 1, 2).cx(0, 1).cry(-half_t, 1, 2).cx(0, 1).cry(half_t, 0, 2)
+                        qc = (
+                            qc.cry(half_t, 1, 2)
+                            .cx(0, 1)
+                            .cry(-half_t, 1, 2)
+                            .cx(0, 1)
+                            .cry(half_t, 0, 2)
+                        )
                         if (idx_b & 1) == 0:
                             qc = qc.x(1)
                         if (idx_b & 2) == 0:

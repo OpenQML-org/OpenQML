@@ -102,9 +102,7 @@ def read_words(sites, order, words, workspace):
             if first is None:
                 first, stop = 0, 1
             else:
-                stop = next(
-                    i + 1 for i in range(width - 1, first - 1, -1) if word[order[i]] != "I"
-                )
+                stop = next(i + 1 for i in range(width - 1, first - 1, -1) if word[order[i]] != "I")
             groups.setdefault(first, []).append((word, stop))
             boundaries.add(stop)
             inner += stop - first

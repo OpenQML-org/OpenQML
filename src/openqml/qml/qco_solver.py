@@ -24,8 +24,9 @@ No top-level torch/jax/scipy/qiskit imports.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -66,7 +67,9 @@ def _bitstrings_table(n: int) -> np.ndarray:
 
 @dataclass
 class QUBOInstance:
-    """Quadratic Unconstrained Binary Optimization instance: min_{x in {0,1}^n} x^T Q x + linear^T x + offset."""
+    """Quadratic Unconstrained Binary Optimization instance: min_{x in {0,1}^n} x^T Q x + linear^T
+    x + offset.
+    """
 
     Q: np.ndarray
     linear: np.ndarray | None = None
@@ -100,7 +103,11 @@ class QUBOInstance:
                 raise ValidationError("linear must contain only finite values.")
             self.linear = lin.copy()
 
-        if isinstance(self.offset, (bool, np.bool_)) or not isinstance(self.offset, (int, float, np.integer, np.floating)) or not np.isfinite(self.offset):
+        if (
+            isinstance(self.offset, (bool, np.bool_))
+            or not isinstance(self.offset, (int, float, np.integer, np.floating))
+            or not np.isfinite(self.offset)
+        ):
             raise ValidationError("offset must be a finite real number.")
         self.offset = float(self.offset)
 
@@ -119,7 +126,7 @@ class QUBOInstance:
         *,
         name: str = "",
         metadata: dict[str, Any] | None = None,
-    ) -> "QUBOInstance":
+    ) -> QUBOInstance:
         """Construct a MaxCut QUBO (minimizing -Cut(x)) from a symmetric weight matrix."""
         raw_W = np.asarray(weights)
         if raw_W.dtype == bool or np.issubdtype(raw_W.dtype, np.bool_):
@@ -150,7 +157,7 @@ class QUBOInstance:
         edges: Sequence[tuple[int, int] | tuple[int, int, float]],
         *,
         name: str = "",
-    ) -> "QUBOInstance":
+    ) -> QUBOInstance:
         """Construct a MaxCut QUBO from a sequence of (u, v) or (u, v, weight) edges."""
         if not _is_int(n_nodes) or n_nodes < 2:
             raise ValidationError("n_nodes must be an integer >= 2.")
@@ -167,7 +174,9 @@ class QUBOInstance:
                 raise ValidationError(f"Edge endpoints ({u}, {v}) out of range [0, {n_nodes}).")
             if u == v:
                 continue
-            if isinstance(w, (bool, np.bool_)) or not isinstance(w, (int, float, np.integer, np.floating)):
+            if isinstance(w, (bool, np.bool_)) or not isinstance(
+                w, (int, float, np.integer, np.floating)
+            ):
                 raise ValidationError("Edge weight must be a finite real number.")
             w_f = float(w)
             if not np.isfinite(w_f):
@@ -224,7 +233,12 @@ class QUBOInstance:
 
     def to_hamiltonian(self, scale: float = 1.0) -> Hamiltonian:
         """Convert QUBO to an OpenQML `Hamiltonian` over I/Z PauliStrings."""
-        if isinstance(scale, (bool, np.bool_)) or not isinstance(scale, (int, float, np.integer, np.floating)) or not np.isfinite(scale) or scale <= 0.0:
+        if (
+            isinstance(scale, (bool, np.bool_))
+            or not isinstance(scale, (int, float, np.integer, np.floating))
+            or not np.isfinite(scale)
+            or scale <= 0.0
+        ):
             raise ValidationError("scale must be finite and > 0.")
         n = self.num_vars
         h, J_edges, const = self.to_ising()
@@ -342,8 +356,10 @@ def _approximation_ratio(energy: float, exact_energy: float, problem_type: str) 
         return float((-energy) / (-exact_energy))
     if abs(exact_energy) < 1e-12:
         return 1.0 if abs(energy) < 1e-12 else float(np.exp(-max(0.0, energy - exact_energy)))
-    return float(exact_energy / energy) if energy < 0 and exact_energy < 0 else float(
-        1.0 / (1.0 + max(0.0, energy - exact_energy) / (abs(exact_energy) + 1e-8))
+    return (
+        float(exact_energy / energy)
+        if energy < 0 and exact_energy < 0
+        else float(1.0 / (1.0 + max(0.0, energy - exact_energy) / (abs(exact_energy) + 1e-8)))
     )
 
 
@@ -371,13 +387,32 @@ class QuantumNeuralCOSolver:
             raise ValidationError("n_layers must be an integer >= 1.")
         if not _is_int(hidden_dim) or hidden_dim < 1:
             raise ValidationError("hidden_dim must be an integer >= 1.")
-        if isinstance(cvar_alpha, (bool, np.bool_)) or not isinstance(cvar_alpha, (int, float, np.integer, np.floating)) or not np.isfinite(cvar_alpha) or not (0.0 < cvar_alpha <= 1.0):
+        if (
+            isinstance(cvar_alpha, (bool, np.bool_))
+            or not isinstance(cvar_alpha, (int, float, np.integer, np.floating))
+            or not np.isfinite(cvar_alpha)
+            or not (0.0 < cvar_alpha <= 1.0)
+        ):
             raise ValidationError("cvar_alpha must be in (0, 1].")
-        if isinstance(lr, (bool, np.bool_)) or not isinstance(lr, (int, float, np.integer, np.floating)) or not np.isfinite(lr) or lr <= 0.0:
+        if (
+            isinstance(lr, (bool, np.bool_))
+            or not isinstance(lr, (int, float, np.integer, np.floating))
+            or not np.isfinite(lr)
+            or lr <= 0.0
+        ):
             raise ValidationError("lr must be finite and > 0.")
-        if grad_clip is not None and (isinstance(grad_clip, (bool, np.bool_)) or not isinstance(grad_clip, (int, float, np.integer, np.floating)) or not np.isfinite(grad_clip) or grad_clip <= 0.0):
+        if grad_clip is not None and (
+            isinstance(grad_clip, (bool, np.bool_))
+            or not isinstance(grad_clip, (int, float, np.integer, np.floating))
+            or not np.isfinite(grad_clip)
+            or grad_clip <= 0.0
+        ):
             raise ValidationError("grad_clip must be None or finite and > 0.")
-        if seed is not None and (isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or int(seed) < 0):
+        if seed is not None and (
+            isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer))
+            or int(seed) < 0
+        ):
             raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
 
         self.n_layers = int(n_layers)
@@ -398,8 +433,10 @@ class QuantumNeuralCOSolver:
 
         # Initialize bias b2 to a smooth linear QAOA annealing ramp (avoids barren plateaus)
         p = self.n_layers
-        gamma_init = np.array([0.3 + 0.5 * (l + 1) / p for l in range(p)], dtype=np.float64)
-        beta_init = np.array([-0.6 * (1.0 - l / max(1, p)) - 0.15 for l in range(p)], dtype=np.float64)
+        gamma_init = np.array([0.3 + 0.5 * (layer + 1) / p for layer in range(p)], dtype=np.float64)
+        beta_init = np.array(
+            [-0.6 * (1.0 - layer / max(1, p)) - 0.15 for layer in range(p)], dtype=np.float64
+        )
         self.b2 = np.concatenate([gamma_init, beta_init])
 
         # Adam state
@@ -417,9 +454,7 @@ class QuantumNeuralCOSolver:
     def _params_list(self) -> list[np.ndarray]:
         return [self.W1, self.b1, self.W2, self.b2]
 
-    def _predict_with_cache(
-        self, feat: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _predict_with_cache(self, feat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         z1 = self.W1 @ feat + self.b1
         h = np.tanh(z1)
         theta = self.W2 @ h + self.b2
@@ -453,17 +488,17 @@ class QuantumNeuralCOSolver:
         scale = instance.energy_scale()
         h, J_edges, _ = instance.to_ising()
 
-        gammas = [Parameter(f"gamma_{l}") for l in range(self.n_layers)]
-        betas = [Parameter(f"beta_{l}") for l in range(self.n_layers)]
+        gammas = [Parameter(f"gamma_{layer}") for layer in range(self.n_layers)]
+        betas = [Parameter(f"beta_{layer}") for layer in range(self.n_layers)]
         param_names = tuple(p.name for p in gammas + betas)
 
         circuit = Circuit(n)
         for q in range(n):
             circuit = circuit.h(q)
 
-        for l in range(self.n_layers):
-            g_l = gammas[l]
-            b_l = betas[l]
+        for layer in range(self.n_layers):
+            g_l = gammas[layer]
+            b_l = betas[layer]
             for i in range(n):
                 coeff = float(h[i]) / scale
                 if abs(coeff) > 1e-15:
@@ -525,8 +560,10 @@ class QuantumNeuralCOSolver:
         circuit, active_names, hamiltonian, _ = self._build_qaoa_circuit(instance)
         feat = instance.extract_features()
         theta, h_act, _ = self._predict_with_cache(feat)
-        full_names = [f"gamma_{l}" for l in range(self.n_layers)] + [f"beta_{l}" for l in range(self.n_layers)]
-        theta_map = {name: float(val) for name, val in zip(full_names, theta)}
+        full_names = [f"gamma_{layer}" for layer in range(self.n_layers)] + [
+            f"beta_{layer}" for layer in range(self.n_layers)
+        ]
+        theta_map = {name: float(val) for name, val in zip(full_names, theta, strict=False)}
         bindings = {name: theta_map[name] for name in active_names}
 
         sv = statevector(circuit, bindings)
@@ -577,7 +614,7 @@ class QuantumNeuralCOSolver:
         self._adam_step += 1
         beta1, beta2, eps = 0.9, 0.999, 1e-8
         params = self._params_list()
-        for idx, (param, grad) in enumerate(zip(params, grads)):
+        for idx, (param, grad) in enumerate(zip(params, grads, strict=False)):
             self._adam_m[idx] = beta1 * self._adam_m[idx] + (1.0 - beta1) * grad
             self._adam_v[idx] = beta2 * self._adam_v[idx] + (1.0 - beta2) * (grad**2)
             m_hat = self._adam_m[idx] / (1.0 - beta1**self._adam_step)
@@ -603,7 +640,10 @@ class QuantumNeuralCOSolver:
         if batch_size is not None and (not _is_int(batch_size) or batch_size < 1):
             raise ValidationError("batch_size must be None or an integer >= 1.")
 
-        if cvar_alpha is not None and (isinstance(cvar_alpha, (bool, np.bool_)) or not isinstance(cvar_alpha, (int, float, np.integer, np.floating))):
+        if cvar_alpha is not None and (
+            isinstance(cvar_alpha, (bool, np.bool_))
+            or not isinstance(cvar_alpha, (int, float, np.integer, np.floating))
+        ):
             raise ValidationError("cvar_alpha must be a real number in (0, 1].")
         alpha = self.cvar_alpha if cvar_alpha is None else float(cvar_alpha)
         if not np.isfinite(alpha) or not (0.0 < alpha <= 1.0):
@@ -646,14 +686,20 @@ class QuantumNeuralCOSolver:
             raise ValidationError("instance must be a QUBOInstance.")
         if not _is_int(n_shots) or n_shots < 1:
             raise ValidationError("n_shots must be an integer >= 1.")
-        if seed is not None and (isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or int(seed) < 0):
+        if seed is not None and (
+            isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer))
+            or int(seed) < 0
+        ):
             raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
 
         circuit, active_names, _, _ = self._build_qaoa_circuit(instance)
         gamma, beta = self.predict_angles(instance)
         theta = np.concatenate([gamma, beta])
-        full_names = [f"gamma_{l}" for l in range(self.n_layers)] + [f"beta_{l}" for l in range(self.n_layers)]
-        theta_map = {name: float(val) for name, val in zip(full_names, theta)}
+        full_names = [f"gamma_{layer}" for layer in range(self.n_layers)] + [
+            f"beta_{layer}" for layer in range(self.n_layers)
+        ]
+        theta_map = {name: float(val) for name, val in zip(full_names, theta, strict=False)}
         bindings = {name: theta_map[name] for name in active_names}
 
         sv = statevector(circuit, bindings)
@@ -714,13 +760,22 @@ class DifferentiableQUBOLayer:
         n_samples: int = 256,
         seed: int | None = 42,
     ) -> None:
-        if isinstance(temperature, (bool, np.bool_)) or not isinstance(temperature, (int, float, np.integer, np.floating)) or not np.isfinite(temperature) or temperature <= 0.0:
+        if (
+            isinstance(temperature, (bool, np.bool_))
+            or not isinstance(temperature, (int, float, np.integer, np.floating))
+            or not np.isfinite(temperature)
+            or temperature <= 0.0
+        ):
             raise ValidationError("temperature must be finite and > 0.")
         if method not in _VALID_RELAXATIONS:
             raise ValidationError(f"method must be one of {_VALID_RELAXATIONS}; got {method!r}.")
         if not _is_int(n_samples) or n_samples < 1:
             raise ValidationError("n_samples must be an integer >= 1.")
-        if seed is not None and (isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or int(seed) < 0):
+        if seed is not None and (
+            isinstance(seed, (bool, np.bool_))
+            or not isinstance(seed, (int, np.integer))
+            or int(seed) < 0
+        ):
             raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
 
         self.temperature = float(temperature)
@@ -763,7 +818,9 @@ class DifferentiableQUBOLayer:
             return 0.5 * (Q_arr + Q_arr.T)
         if self.Q is not None:
             if self.Q.shape != (n, n):
-                raise ValidationError(f"Configured Q has shape {self.Q.shape}, expected ({n}, {n}).")
+                raise ValidationError(
+                    f"Configured Q has shape {self.Q.shape}, expected ({n}, {n})."
+                )
             return self.Q
         return np.zeros((n, n), dtype=np.float64)
 
@@ -828,7 +885,11 @@ class DifferentiableQUBOLayer:
             raise ValidationError("c must be a non-empty 1D cost vector.")
         if not np.all(np.isfinite(c_arr)):
             raise ValidationError("c must contain only finite values.")
-        if isinstance(offset, (bool, np.bool_)) or not isinstance(offset, (int, float, np.integer, np.floating)) or not np.isfinite(offset):
+        if (
+            isinstance(offset, (bool, np.bool_))
+            or not isinstance(offset, (int, float, np.integer, np.floating))
+            or not np.isfinite(offset)
+        ):
             raise ValidationError("offset must be finite.")
 
         n = c_arr.shape[0]
@@ -888,7 +949,12 @@ class DifferentiableQUBOLayer:
         """Compute Vector-Jacobian Product J(c)^T @ cotangent for single or batched inputs."""
         raw_c = np.asarray(c)
         raw_v = np.asarray(cotangent)
-        if raw_c.dtype == bool or np.issubdtype(raw_c.dtype, np.bool_) or raw_v.dtype == bool or np.issubdtype(raw_v.dtype, np.bool_):
+        if (
+            raw_c.dtype == bool
+            or np.issubdtype(raw_c.dtype, np.bool_)
+            or raw_v.dtype == bool
+            or np.issubdtype(raw_v.dtype, np.bool_)
+        ):
             raise ValidationError("c and cotangent must contain real numbers, not booleans.")
         c_arr = np.asarray(raw_c, dtype=np.float64)
         v_arr = np.asarray(raw_v, dtype=np.float64)
@@ -926,7 +992,12 @@ class DifferentiableQUBOLayer:
         """
         raw_cp = np.asarray(c_pred)
         raw_ct = np.asarray(c_true)
-        if raw_cp.dtype == bool or np.issubdtype(raw_cp.dtype, np.bool_) or raw_ct.dtype == bool or np.issubdtype(raw_ct.dtype, np.bool_):
+        if (
+            raw_cp.dtype == bool
+            or np.issubdtype(raw_cp.dtype, np.bool_)
+            or raw_ct.dtype == bool
+            or np.issubdtype(raw_ct.dtype, np.bool_)
+        ):
             raise ValidationError("c_pred and c_true must contain real numbers, not booleans.")
         c_p = np.asarray(raw_cp, dtype=np.float64)
         c_t = np.asarray(raw_ct, dtype=np.float64)

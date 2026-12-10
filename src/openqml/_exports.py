@@ -467,7 +467,10 @@ EXPORTS = {
     "RoundtripEquivalenceReport": (".interop.qasm_roundtrip", "RoundtripEquivalenceReport"),
     "transpile_to_basis": (".interop.qasm_roundtrip", "transpile_to_basis"),
     "canonicalize_circuit": (".interop.qasm_roundtrip", "canonicalize_circuit"),
-    "verify_cross_framework_roundtrip": (".interop.qasm_roundtrip", "verify_cross_framework_roundtrip"),
+    "verify_cross_framework_roundtrip": (
+        ".interop.qasm_roundtrip",
+        "verify_cross_framework_roundtrip",
+    ),
     "BlockEncoding": (".ir.qsvt", "BlockEncoding"),
     "QSPPhaseResult": (".ir.qsvt", "QSPPhaseResult"),
     "QSPPhaseFinder": (".ir.qsvt", "QSPPhaseFinder"),
@@ -485,7 +488,10 @@ EXPORTS = {
     "FTQCResourceReport": (".interop.ftqc_lattice", "FTQCResourceReport"),
     "LatticeSurgeryCompiler": (".interop.ftqc_lattice", "LatticeSurgeryCompiler"),
     "IQAEResult": (".finance.rough_vol_iqae", "IQAEResult"),
-    "IterativeQuantumAmplitudeEstimator": (".finance.rough_vol_iqae", "IterativeQuantumAmplitudeEstimator"),
+    "IterativeQuantumAmplitudeEstimator": (
+        ".finance.rough_vol_iqae",
+        "IterativeQuantumAmplitudeEstimator",
+    ),
     "RoughBergomiParams": (".finance.rough_vol_iqae", "RoughBergomiParams"),
     "RoughVolPricingReport": (".finance.rough_vol_iqae", "RoughVolPricingReport"),
     "RoughBergomiQuantumPricer": (".finance.rough_vol_iqae", "RoughBergomiQuantumPricer"),
@@ -508,7 +514,10 @@ EXPORTS = {
     "SimplicialComplex": (".qml.qtda_topology", "SimplicialComplex"),
     "PersistentTopologyReport": (".qml.qtda_topology", "PersistentTopologyReport"),
     "QuantumHodgeLaplacian": (".qml.qtda_topology", "QuantumHodgeLaplacian"),
-    "QuantumTopologicalFeatureExtractor": (".qml.qtda_topology", "QuantumTopologicalFeatureExtractor"),
+    "QuantumTopologicalFeatureExtractor": (
+        ".qml.qtda_topology",
+        "QuantumTopologicalFeatureExtractor",
+    ),
     # v0.72.0: Quantum Inverse Design & Hamiltonian Discovery
     "DiscoveredHamiltonian": (".ir.qinverse_design", "DiscoveredHamiltonian"),
     "InverseCircuitDesigner": (".ir.qinverse_design", "InverseCircuitDesigner"),
@@ -529,7 +538,10 @@ EXPORTS = {
     "create_model": (".qml.model_zoo", "create_model"),
     "list_models": (".qml.model_zoo", "list_models"),
     "CardinalityPortfolioResult": (".finance.quantum_portfolio", "CardinalityPortfolioResult"),
-    "optimize_cardinality_portfolio": (".finance.quantum_portfolio", "optimize_cardinality_portfolio"),
+    "optimize_cardinality_portfolio": (
+        ".finance.quantum_portfolio",
+        "optimize_cardinality_portfolio",
+    ),
     "format_error_message": (".errors", "format_error_message"),
     "dimension_error": (".errors", "dimension_error"),
     "backend_error": (".errors", "backend_error"),

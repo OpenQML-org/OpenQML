@@ -11,9 +11,9 @@ All deep-learning framework imports (`torch`, `jax`, `flax`) are strictly lazy.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import time
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -45,7 +45,7 @@ def _import_torch() -> Any:
         return torch
     except ImportError as exc:
         raise MissingDependencyError(
-            'PyTorch is required for embed_quantum_layer / HybridLinear / HybridResidualBlock. '
+            "PyTorch is required for embed_quantum_layer / HybridLinear / HybridResidualBlock. "
             'Install with: python -m pip install "openqml[torch]".'
         ) from exc
 
@@ -129,9 +129,8 @@ def suggest_config(
         raise ValidationError(f"out_features must be a positive integer; got {out_features!r}.")
     in_features = int(in_features)
     out_features = int(out_features)
-    if (
-        isinstance(latency_budget_ms, (bool, np.bool_))
-        or not isinstance(latency_budget_ms, (int, float, np.integer, np.floating))
+    if isinstance(latency_budget_ms, (bool, np.bool_)) or not isinstance(
+        latency_budget_ms, (int, float, np.integer, np.floating)
     ):
         raise ValidationError(
             f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."
@@ -481,7 +480,9 @@ def embed_quantum_layer(
         dtype=orig_linear.weight.dtype,
         device=orig_linear.weight.device,
         shortcut_weight=orig_linear.weight.data if residual else None,
-        shortcut_bias=orig_linear.bias.data if (residual and orig_linear.bias is not None) else None,
+        shortcut_bias=orig_linear.bias.data
+        if (residual and orig_linear.bias is not None)
+        else None,
         n_qubits=n_qubits,
         n_layers=n_layers,
     )
@@ -542,7 +543,9 @@ def quick_benchmark(
     *,
     seed: int = 42,
 ) -> QuickstartReport:
-    """Run a sub-2-second synthetic diagnostic measuring classical baseline and OpenQML hybrid metrics."""
+    """Run a sub-2-second synthetic diagnostic measuring classical baseline and OpenQML hybrid
+    metrics.
+    """
     if task not in ("classification", "regression", "portfolio"):
         raise ValidationError(
             f"task must be 'classification', 'regression', or 'portfolio'; got {task!r}."

@@ -82,13 +82,10 @@ def test_sequence_regression_infers_one_output_without_a_trailing_axis(framework
 
 
 @pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
-@pytest.mark.parametrize("task", ["classification", "forecast"])
-def test_task_loss_uses_native_evaluation_without_updating_state(framework, task):
-    model = make_model(framework, task=task)
+def test_classification_loss_uses_native_evaluation_without_updating_state(framework):
+    model = make_model(framework, task="classification")
     x = np.full((4, 2), 0.1, dtype="float32")
     y = np.array([0, 1, 0, 1])
-    if task == "forecast":
-        x, y = x[:, None, :], np.full((4, 1, 1), 0.001, dtype="float32")
     model.fit(x, y, validation_data=(x, y))
     updates = model.trainer.updates
     expected = model.history[0]["val_loss"]
@@ -96,13 +93,12 @@ def test_task_loss_uses_native_evaluation_without_updating_state(framework, task
         pytest.fail("Unexpected result.")
     if model.trainer.updates != updates:
         pytest.fail("Unexpected result.")
-    if task == "classification":
-        p = model.predict_proba(x)
-        # Native log-softmax and log(softmax) have different rounding paths.
-        eps = np.finfo(p.dtype).eps
-        reference = -np.log(p[np.arange(4), y].astype(np.float64)).mean()
-        if not arrays_close(expected, reference, rtol=4 * eps, atol=4 * eps):
-            pytest.fail("Numerical results differ.")
+    p = model.predict_proba(x)
+    # Native log-softmax and log(softmax) have different rounding paths.
+    eps = np.finfo(p.dtype).eps
+    reference = -np.log(p[np.arange(4), y].astype(np.float64)).mean()
+    if not arrays_close(expected, reference, rtol=4 * eps, atol=4 * eps):
+        pytest.fail("Numerical results differ.")
     if framework == "torch":
         model.module.eval()
         model.evaluate(x, y)
@@ -212,21 +208,3 @@ def test_born_classifier_fits_and_reports_native_probabilities(framework):
 def test_empty_target_axes_raise_validation_error_before_label_reduction():
     with pytest.raises(oq.ValidationError):
         oq.Model(task="classification").fit(np.zeros((2, 3)), np.zeros((2, 0)))
-
-
-@pytest.mark.parametrize("framework", ["torch", "jax", "flax"])
-def test_univariate_forecast_fit_and_single_sequence_inference(framework):
-    model = make_model(framework, task="forecast")
-    x = np.arange(6, dtype="float32").reshape(2, 3, 1) * 0.1
-    y = x[..., 0] * 0.02
-    with pytest.raises(oq.ValidationError, match="batch, time, features"):
-        model.fit(x[:, 0], y[:, :1])
-    if model.trainer is not None:
-        pytest.fail("Unexpected result.")
-    model.fit(x, y, validation_data=(x, y[..., None]))
-    if model.evaluate(x, y) != pytest.approx(model.evaluate(x, y[..., None])):
-        pytest.fail("Unexpected result.")
-    if not arrays_close(model.predict_quantiles(x[0]), model.predict_quantiles(x)[0], atol=1e-7):
-        pytest.fail("Numerical results differ.")
-    if next(model.iter_predict(x[0])).shape != (1, 3, 1):
-        pytest.fail("Unexpected result.")

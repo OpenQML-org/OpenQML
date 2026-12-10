@@ -1,8 +1,8 @@
 """Bounded local-matrix and diagonal fusion plans for statevector evolution."""
 
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
-import threading
 from typing import NamedTuple
 
 import numpy as np
@@ -394,9 +394,9 @@ def embed_numpy_nd(matrix, qubits, target):
         eye = _EYE_CACHE.get(n_spec)
         if eye is None or eye.dtype != matrix.dtype:
             eye = np.eye(1 << n_spec, dtype=matrix.dtype)
-        expanded = (
-            matrix[..., :, None, :, None] * eye[None, :, None, :]
-        ).reshape(batch + (2,) * (2 * m))
+        expanded = (matrix[..., :, None, :, None] * eye[None, :, None, :]).reshape(
+            batch + (2,) * (2 * m)
+        )
     else:
         expanded = matrix.reshape(batch + (2,) * (2 * m))
     perm = tuple(range(rank)) + tuple(rank + p for p in base_perm) if rank else base_perm
@@ -566,7 +566,10 @@ def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fo
             _pop_gate(best)
         blocks.append(
             _fuse_block_group(
-                block, _mask_to_qubits(wire_mask), max_qubits=max_qubits, fold_constants=fold_constants
+                block,
+                _mask_to_qubits(wire_mask),
+                max_qubits=max_qubits,
+                fold_constants=fold_constants,
             )
         )
     return blocks

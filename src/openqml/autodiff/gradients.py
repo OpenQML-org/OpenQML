@@ -33,10 +33,7 @@ _CONST_EXPR = {0.0: expression(0.0), 1.0: expression(1.0), 0.75: expression(0.75
 
 def _is_simple_param(expr):
     return (
-        expr.op is None
-        and not expr.constant
-        and len(expr.terms) == 1
-        and expr.terms[0][1] == 1.0
+        expr.op is None and not expr.constant and len(expr.terms) == 1 and expr.terms[0][1] == 1.0
     )
 
 
@@ -493,7 +490,9 @@ class ShiftPlan:
             object.__setattr__(self, "_unitary_template", tpl)
         return tpl
 
-    def _unitary_shift_tasks(self, columns, count, occurrences, mode, vectors, slot_exprs, slot_map):
+    def _unitary_shift_tasks(
+        self, columns, count, occurrences, mode, vectors, slot_exprs, slot_map
+    ):
         for members in self._groups(columns, count):
             indices = np.asarray(members, dtype=int)
             if mode == "vjp":
@@ -562,11 +561,7 @@ class ShiftPlan:
                 if mode == "jvp":
                     result[row] += coefficients[0] * delta
                 else:
-                    product = (
-                        float(kernel.matmul(vectors[row], delta))
-                        if mode == "vjp"
-                        else delta
-                    )
+                    product = float(kernel.matmul(vectors[row], delta)) if mode == "vjp" else delta
                     for position, coefficient in coefficients:
                         if mode == "vjp":
                             result[row, position] += coefficient * product
@@ -575,11 +570,7 @@ class ShiftPlan:
             elif mode == "jvp":
                 result[rows] += coefficients[:, None] * delta
             else:
-                product = (
-                    kernel.matmul(vectors[rows], delta)
-                    if mode == "vjp"
-                    else delta
-                )
+                product = kernel.matmul(vectors[rows], delta) if mode == "vjp" else delta
                 for position, coefficient in coefficients:
                     if mode == "vjp":
                         result[rows, position] += coefficient * product
@@ -627,7 +618,9 @@ class ShiftPlan:
                     max_qubits=options["max_qubits"],
                     max_memory_mb=options["max_memory_mb"],
                 )
-                values = _expectations_from_state(states, self.observables, template.num_qubits, ops)
+                values = _expectations_from_state(
+                    states, self.observables, template.num_qubits, ops
+                )
                 self._accumulate_chunk(values, group, mode, vectors, result, kernel)
             if not np.isfinite(result).all():
                 raise ValidationError("Shift derivatives exceed finite real precision.")

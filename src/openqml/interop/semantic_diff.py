@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
+from .._math import as_ir_circuit as _to_ir
 from ..errors import ValidationError
+from ..ir.compiler import simplify
 from ..ir.core import Circuit, Operation
 from ..ir.dla import _key_to_label, _pauli_commutes, _pauli_key, _pauli_mul
 from ..ir.observables import PauliString
 from ..ir.parameters import Expression
-from ..ir.compiler import simplify
 from ..ir.zx_opt import optimize_zx
 
 
@@ -28,9 +30,9 @@ class SemanticDiffReport:
     witness: dict[str, Any] | None = None
 
 
-
 def _circuit_unitary(circuit: Circuit) -> np.ndarray:
     from ..sim.dense import statevector
+
     n = circuit.num_qubits
     d = 1 << n
     cols = []
@@ -42,8 +44,6 @@ def _circuit_unitary(circuit: Circuit) -> np.ndarray:
         cols.append(np.asarray(statevector(prep.compose(circuit)), dtype=np.complex128))
     return np.column_stack(cols)
 
-from .._math import as_ir_circuit as _to_ir
-
 
 def _eval_angle(p: float | Expression) -> float:
     if isinstance(p, Expression):
@@ -54,7 +54,22 @@ def _eval_angle(p: float | Expression) -> float:
 
 
 def _is_clifford_circuit(circuit: Circuit) -> bool:
-    cliff = {"h", "x", "y", "z", "s", "sdg", "sx", "sxdg", "cx", "cy", "cz", "swap", "id", "barrier"}
+    cliff = {
+        "h",
+        "x",
+        "y",
+        "z",
+        "s",
+        "sdg",
+        "sx",
+        "sxdg",
+        "cx",
+        "cy",
+        "cz",
+        "swap",
+        "id",
+        "barrier",
+    }
     for op in circuit.operations:
         if op.name in cliff:
             continue
@@ -84,7 +99,8 @@ def _propagate_pauli_op(
     if name in {"id", "barrier"}:
         return pauli_map, 0.0
 
-    # Express gate as sequence of elementary Pauli rotations exp(-i theta/2 Q) or Clifford conjugations
+    # Express gate as sequence of elementary Pauli rotations exp(-i theta/2 Q) or Clifford
+    # conjugations
     def _rot_conj(
         cur: dict[tuple[int, int], float],
         gen_key: tuple[int, int],
@@ -186,9 +202,30 @@ def _propagate_pauli_op(
         return nxt, 0.0
     if name == "cz":
         c, t = op.qubits
-        cur, d1 = _propagate_pauli_op(pauli_map, Operation("h", (t,)), num_qubits, cutoff=cutoff, max_weight=max_weight, max_terms=max_terms)
-        cur, d2 = _propagate_pauli_op(cur, Operation("cx", (c, t)), num_qubits, cutoff=cutoff, max_weight=max_weight, max_terms=max_terms)
-        cur, d3 = _propagate_pauli_op(cur, Operation("h", (t,)), num_qubits, cutoff=cutoff, max_weight=max_weight, max_terms=max_terms)
+        cur, d1 = _propagate_pauli_op(
+            pauli_map,
+            Operation("h", (t,)),
+            num_qubits,
+            cutoff=cutoff,
+            max_weight=max_weight,
+            max_terms=max_terms,
+        )
+        cur, d2 = _propagate_pauli_op(
+            cur,
+            Operation("cx", (c, t)),
+            num_qubits,
+            cutoff=cutoff,
+            max_weight=max_weight,
+            max_terms=max_terms,
+        )
+        cur, d3 = _propagate_pauli_op(
+            cur,
+            Operation("h", (t,)),
+            num_qubits,
+            cutoff=cutoff,
+            max_weight=max_weight,
+            max_terms=max_terms,
+        )
         return cur, d1 + d2 + d3
     if name == "swap":
         a, b = op.qubits
@@ -224,14 +261,38 @@ def semantic_diff(
       error bound eps_trunc and exact violating Pauli witness.
     - Tier 4: Dense unitary overlap (for n <= 8 when global phase or unsupported gates apply).
     """
-    if isinstance(atol, bool) or not isinstance(atol, (int, float, np.integer, np.floating)) or not math.isfinite(float(atol)) or float(atol) < 0.0:
+    if (
+        isinstance(atol, bool)
+        or not isinstance(atol, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(atol))
+        or float(atol) < 0.0
+    ):
         raise ValidationError(f"atol must be a finite nonnegative float; got {atol!r}.")
-    if isinstance(pauli_coeff_cutoff, bool) or not isinstance(pauli_coeff_cutoff, (int, float, np.integer, np.floating)) or not math.isfinite(float(pauli_coeff_cutoff)) or float(pauli_coeff_cutoff) < 0.0:
-        raise ValidationError(f"pauli_coeff_cutoff must be a finite nonnegative float; got {pauli_coeff_cutoff!r}.")
-    if max_pauli_weight is not None and (isinstance(max_pauli_weight, bool) or not isinstance(max_pauli_weight, int) or max_pauli_weight < 1):
-        raise ValidationError(f"max_pauli_weight must be an integer >= 1 or None; got {max_pauli_weight!r}.")
-    if max_pauli_terms is not None and (isinstance(max_pauli_terms, bool) or not isinstance(max_pauli_terms, int) or max_pauli_terms < 1):
-        raise ValidationError(f"max_pauli_terms must be an integer >= 1 or None; got {max_pauli_terms!r}.")
+    if (
+        isinstance(pauli_coeff_cutoff, bool)
+        or not isinstance(pauli_coeff_cutoff, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(pauli_coeff_cutoff))
+        or float(pauli_coeff_cutoff) < 0.0
+    ):
+        raise ValidationError(
+            f"pauli_coeff_cutoff must be a finite nonnegative float; got {pauli_coeff_cutoff!r}."
+        )
+    if max_pauli_weight is not None and (
+        isinstance(max_pauli_weight, bool)
+        or not isinstance(max_pauli_weight, int)
+        or max_pauli_weight < 1
+    ):
+        raise ValidationError(
+            f"max_pauli_weight must be an integer >= 1 or None; got {max_pauli_weight!r}."
+        )
+    if max_pauli_terms is not None and (
+        isinstance(max_pauli_terms, bool)
+        or not isinstance(max_pauli_terms, int)
+        or max_pauli_terms < 1
+    ):
+        raise ValidationError(
+            f"max_pauli_terms must be an integer >= 1 or None; got {max_pauli_terms!r}."
+        )
     atol = float(atol)
     pauli_coeff_cutoff = float(pauli_coeff_cutoff)
 
@@ -243,7 +304,11 @@ def semantic_diff(
             method="symplectic",
             global_phase_diff=None,
             max_error_bound=float("inf"),
-            witness={"reason": "num_qubits_mismatch", "source": c1.num_qubits, "target": c2.num_qubits},
+            witness={
+                "reason": "num_qubits_mismatch",
+                "source": c1.num_qubits,
+                "target": c2.num_qubits,
+            },
         )
     n = c1.num_qubits
 
@@ -255,7 +320,8 @@ def semantic_diff(
                     f"Observable {word!r} must be a length-{n} Pauli string over I, X, Y, Z."
                 )
 
-    # Fast path: exact structural identity (handles arbitrary qubits, parameters, and dynamic control flow)
+    # Fast path: exact structural identity (handles arbitrary qubits, parameters, and dynamic
+    # control flow)
     if c1 == c2:
         return SemanticDiffReport(
             status="equivalent",
@@ -268,10 +334,14 @@ def semantic_diff(
     if c1.parameters or c2.parameters:
         raise ValidationError("semantic_diff requires bound numerical parameters.")
     if c1.has_effects or c2.has_effects:
-        raise ValidationError("semantic_diff requires unitary circuits without measurements, resets, channels, or classical control.")
+        raise ValidationError(
+            "semantic_diff requires unitary circuits without measurements, resets, "
+            "channels, or classical control."
+        )
 
     # Construct and locally simplify miter (pick shorter of U1^dag U2 vs U2 U1^dag;
-    # both are I iff U1 == U2 with identical global phase, cancelling both shared prefixes and suffixes)
+    # both are I iff U1 == U2 with identical global phase, cancelling both shared prefixes and
+    # suffixes)
     c1_inv = c1.inverse()
     miter_a = simplify(c2.compose(c1_inv))
     if len(miter_a.operations) == 0:
@@ -280,7 +350,11 @@ def semantic_diff(
         miter_b = simplify(c1_inv.compose(c2))
         miter = miter_b if len(miter_b.operations) < len(miter_a.operations) else miter_a
     if observables is None and len(miter.operations) == 0:
-        gp = float(miter.global_phase.evaluate({}) if isinstance(miter.global_phase, Expression) else miter.global_phase)
+        gp = float(
+            miter.global_phase.evaluate({})
+            if isinstance(miter.global_phase, Expression)
+            else miter.global_phase
+        )
         gp_rem = math.remainder(gp, 2.0 * math.pi)
         if abs(gp_rem) <= atol:
             return SemanticDiffReport(
@@ -315,7 +389,11 @@ def semantic_diff(
             return SemanticDiffReport(
                 status="equivalent_up_to_global_phase",
                 method="zx_miter",
-                global_phase_diff=float(zx_res.circuit.global_phase.evaluate({}) if isinstance(zx_res.circuit.global_phase, Expression) else zx_res.circuit.global_phase),
+                global_phase_diff=float(
+                    zx_res.circuit.global_phase.evaluate({})
+                    if isinstance(zx_res.circuit.global_phase, Expression)
+                    else zx_res.circuit.global_phase
+                ),
                 max_error_bound=0.0,
                 witness=None,
             )
@@ -325,8 +403,7 @@ def semantic_diff(
     # Determine probe Pauli strings: either user observables or full 2n generator set {X_k, Z_k}
     if observables is not None:
         probes = [
-            _pauli_key(o.paulis if isinstance(o, PauliString) else str(o))
-            for o in observables
+            _pauli_key(o.paulis if isinstance(o, PauliString) else str(o)) for o in observables
         ]
     else:
         probes = [((1 << q), 0) for q in range(n)] + [(0, (1 << q)) for q in range(n)]
@@ -346,7 +423,9 @@ def semantic_diff(
                 drop1 = 0.0
                 for op in reversed(c1.operations):
                     cur1, d_sq = _propagate_pauli_op(
-                        cur1, op, n,
+                        cur1,
+                        op,
+                        n,
                         cutoff=0.0 if is_cliff else pauli_coeff_cutoff,
                         max_weight=None if is_cliff else max_pauli_weight,
                         max_terms=None if is_cliff else max_pauli_terms,
@@ -356,7 +435,9 @@ def semantic_diff(
                 drop2 = 0.0
                 for op in reversed(c2.operations):
                     cur2, d_sq = _propagate_pauli_op(
-                        cur2, op, n,
+                        cur2,
+                        op,
+                        n,
                         cutoff=0.0 if is_cliff else pauli_coeff_cutoff,
                         max_weight=None if is_cliff else max_pauli_weight,
                         max_terms=None if is_cliff else max_pauli_terms,
@@ -436,7 +517,9 @@ def semantic_diff(
         u2 = _circuit_unitary(c2)
         overlap = complex(np.trace(u1.conj().T @ u2)) / (1 << n)
         phase_diff = float(np.angle(overlap)) if abs(overlap) > 1e-12 else 0.0
-        err_up_to_phase = float(np.linalg.norm(u2 - np.exp(1.0j * phase_diff) * u1, ord="fro")) / math.sqrt(1 << n)
+        err_up_to_phase = float(
+            np.linalg.norm(u2 - np.exp(1.0j * phase_diff) * u1, ord="fro")
+        ) / math.sqrt(1 << n)
         err_exact = float(np.linalg.norm(u2 - u1, ord="fro")) / math.sqrt(1 << n)
         if err_exact <= atol:
             return SemanticDiffReport(

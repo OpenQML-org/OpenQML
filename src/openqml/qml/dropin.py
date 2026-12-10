@@ -11,8 +11,8 @@ All deep-learning framework imports (`torch`, `jax`, `flax`) are strictly lazy.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -40,7 +40,8 @@ def _import_torch() -> Any:
         return torch
     except ImportError as exc:
         raise MissingDependencyError(
-            'PyTorch is required for .to_torch(). Install with: python -m pip install "openqml[torch]".'
+            "PyTorch is required for .to_torch(). Install with: python -m pip install "
+            '"openqml[torch]".'
         ) from exc
 
 
@@ -65,7 +66,8 @@ def _import_flax() -> tuple[Any, Any, Any]:
         return nn, jax, jnp
     except ImportError as exc:
         raise MissingDependencyError(
-            'Flax (and JAX) is required for .as_flax(). Install with: python -m pip install "openqml[flax]".'
+            "Flax (and JAX) is required for .as_flax(). Install with: python -m pip "
+            'install "openqml[flax]".'
         ) from exc
 
 
@@ -78,7 +80,11 @@ def _validate_capacity(capacity: str) -> tuple[int, int]:
 
 
 def _validate_positive_int(value: int, name: str) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or int(value) < 1:
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or int(value) < 1
+    ):
         raise ValidationError(f"{name} must be a positive integer; got {value!r}.")
     return int(value)
 
@@ -163,7 +169,9 @@ def _validate_array_2d(
         x = x[None, :]
         unbatched = True
     if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
-        expected = f"(batch, {expected_cols})" if expected_cols is not None else "(batch, in_features)"
+        expected = (
+            f"(batch, {expected_cols})" if expected_cols is not None else "(batch, in_features)"
+        )
         raise ValidationError(
             f"{name} expected 2D input tensor of shape {expected}; got {x.shape}."
         )
@@ -411,11 +419,15 @@ class QuantumLinear:
 
         rng = np.random.default_rng(validated_seed)
         self.in_proj = (
-            rng.normal(0.0, 1.0 / np.sqrt(self.in_features), size=(self.in_features, self.latent_dim))
+            rng.normal(
+                0.0, 1.0 / np.sqrt(self.in_features), size=(self.in_features, self.latent_dim)
+            )
         ).astype(np.float64)
         self.q_weights = self.hybrid_layer.init_weights.copy()
         self.out_proj = (
-            rng.normal(0.0, 1.0 / np.sqrt(self.latent_dim), size=(self.latent_dim, self.out_features))
+            rng.normal(
+                0.0, 1.0 / np.sqrt(self.latent_dim), size=(self.latent_dim, self.out_features)
+            )
         ).astype(np.float64)
         self.bias = np.zeros(self.out_features, dtype=np.float64) if self.use_bias else None
 
@@ -527,10 +539,7 @@ class QuantumLinear:
                 else:
                     self.skip = None
 
-                if (
-                    shortcut_bias is not None
-                    and self.out_proj.bias is not None
-                ):
+                if shortcut_bias is not None and self.out_proj.bias is not None:
                     with torch.no_grad():
                         self.out_proj.bias.copy_(
                             shortcut_bias.detach().to(dtype=self.out_proj.bias.dtype)
@@ -539,7 +548,8 @@ class QuantumLinear:
             def forward(self, x: Any) -> Any:
                 if not isinstance(x, torch.Tensor) or not x.is_floating_point():
                     raise ValidationError(
-                        f"Expected floating-point torch.Tensor of shape (batch, {self.in_features})."
+                        f"Expected floating-point torch.Tensor of shape (batch, "
+                        f"{self.in_features})."
                     )
                 if x.ndim < 1 or x.numel() == 0:
                     raise ValidationError(
@@ -548,14 +558,13 @@ class QuantumLinear:
                     )
                 if x.shape[-1] != self.in_features:
                     raise ValidationError(
-                        f"Expected {self.in_features} input features (shape (batch, {self.in_features})), "
+                        f"Expected {self.in_features} input features "
+                        f"(shape (batch, {self.in_features})), "
                         f"got {x.shape[-1]} (shape {tuple(x.shape)})."
                     )
                 orig_shape = tuple(x.shape[:-1])
                 x_in = (
-                    x.unsqueeze(0)
-                    if x.ndim == 1
-                    else x.contiguous().reshape(-1, self.in_features)
+                    x.unsqueeze(0) if x.ndim == 1 else x.contiguous().reshape(-1, self.in_features)
                 )
                 target_dt = x_in.dtype
                 w_in = self.in_proj.weight.to(dtype=target_dt, device=x_in.device)
@@ -567,7 +576,9 @@ class QuantumLinear:
                     if self.out_proj.bias is not None
                     else None
                 )
-                y = torch.nn.functional.linear(q_out.to(dtype=target_dt, device=x_in.device), w_out, b_out)
+                y = torch.nn.functional.linear(
+                    q_out.to(dtype=target_dt, device=x_in.device), w_out, b_out
+                )
                 if self.residual:
                     if self.skip is not None:
                         w_skip = self.skip.weight.to(dtype=target_dt, device=x_in.device)
@@ -721,7 +732,9 @@ class QuantumResidualBlock:
                 f"Conflicting input dimensions: dim={dim} vs in_features={in_features}."
             )
         in_dim = _validate_positive_int(dim if dim is not None else in_features, "in_features")  # type: ignore[arg-type]
-        out_dim = in_dim if out_features is None else _validate_positive_int(out_features, "out_features")
+        out_dim = (
+            in_dim if out_features is None else _validate_positive_int(out_features, "out_features")
+        )
 
         width, depth = _resolve_latent_and_depth(
             capacity,
@@ -850,7 +863,8 @@ class QuantumResidualBlock:
             def forward(self, x: Any) -> Any:
                 if not isinstance(x, torch.Tensor) or not x.is_floating_point():
                     raise ValidationError(
-                        f"Expected floating-point torch.Tensor of shape (batch, {self.in_features})."
+                        f"Expected floating-point torch.Tensor of shape (batch, "
+                        f"{self.in_features})."
                     )
                 if x.ndim < 1 or x.numel() == 0 or x.shape[-1] != self.in_features:
                     raise ValidationError(
@@ -1226,7 +1240,8 @@ class QuantumFeatureMap:
     def transform(self, X: np.ndarray) -> np.ndarray:
         if self._layer is None:
             raise ValidationError(
-                "HybridFeatureMap must be fitted via .fit(X) before transform() when in_features=None."
+                "HybridFeatureMap must be fitted via .fit(X) before transform() when "
+                "in_features=None."
             )
         x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
         if self._mean is not None and self._std is not None:
@@ -1276,7 +1291,11 @@ class _BaseQuantumEstimator:
             n_qubits=n_qubits,
             n_layers=n_layers,
         )
-        if isinstance(epochs, (bool, np.bool_)) or not isinstance(epochs, (int, np.integer)) or int(epochs) < 1:
+        if (
+            isinstance(epochs, (bool, np.bool_))
+            or not isinstance(epochs, (int, np.integer))
+            or int(epochs) < 1
+        ):
             raise ValidationError(f"epochs must be a positive integer; got {epochs!r}.")
         if (
             isinstance(lr, (bool, np.bool_))
@@ -1316,9 +1335,9 @@ class _BaseQuantumEstimator:
             rng.normal(0.0, 1.0 / np.sqrt(in_features), size=(in_features, self.latent_dim))
         ).astype(np.float64)
         self._q_weights = self.hybrid_layer.init_weights.copy()
-        self._out_proj = (
-            rng.normal(0.0, 0.25, size=(self.latent_dim, out_features))
-        ).astype(np.float64)
+        self._out_proj = (rng.normal(0.0, 0.25, size=(self.latent_dim, out_features))).astype(
+            np.float64
+        )
         self._out_bias = np.zeros(out_features, dtype=np.float64)
 
     def _standardize(self, x_arr: np.ndarray) -> np.ndarray:
@@ -1327,7 +1346,9 @@ class _BaseQuantumEstimator:
         return (x_arr - self._mean) / self._std
 
     def _forward_logits(self, x_std: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        assert self._in_proj is not None and self._out_proj is not None and self._out_bias is not None
+        assert (
+            self._in_proj is not None and self._out_proj is not None and self._out_bias is not None
+        )
         pre_act = x_std @ self._in_proj
         encoded = np.tanh(pre_act) * np.pi
         q_out = self.hybrid_layer.forward(encoded, self._q_weights)
@@ -1339,7 +1360,9 @@ class _BaseQuantumEstimator:
         X: np.ndarray,
         loss_and_grad_fn: Any,
     ) -> None:
-        assert self._in_proj is not None and self._out_proj is not None and self._out_bias is not None
+        assert (
+            self._in_proj is not None and self._out_proj is not None and self._out_bias is not None
+        )
         self._mean, self._std = _safe_mean_std(X, axis=0, floor=1e-8)
         x_std = self._standardize(X)
 
@@ -1363,19 +1386,17 @@ class _BaseQuantumEstimator:
             d_out_bias = np.sum(d_logits, axis=0)
             d_q_out = d_logits @ self._out_proj.T
 
-            d_encoded, d_q_weights = self.hybrid_layer.vjp(
-                encoded, self._q_weights, d_q_out
-            )
+            d_encoded, d_q_weights = self.hybrid_layer.vjp(encoded, self._q_weights, d_q_out)
             assert d_encoded is not None and d_q_weights is not None
-            d_pre_act = d_encoded * np.pi * (1.0 - tanh_pre ** 2)
+            d_pre_act = d_encoded * np.pi * (1.0 - tanh_pre**2)
             d_in_proj = x_std.T @ d_pre_act
 
             grads = [d_in_proj, d_q_weights, d_out_proj, d_out_bias]
-            for idx, (p, g) in enumerate(zip(params, grads)):
+            for idx, (p, g) in enumerate(zip(params, grads, strict=False)):
                 m[idx] = beta1 * m[idx] + (1.0 - beta1) * g
                 v[idx] = beta2 * v[idx] + (1.0 - beta2) * (g * g)
-                m_hat = m[idx] / (1.0 - beta1 ** step)
-                v_hat = v[idx] / (1.0 - beta2 ** step)
+                m_hat = m[idx] / (1.0 - beta1**step)
+                v_hat = v[idx] / (1.0 - beta2**step)
                 p -= self.lr * m_hat / (np.sqrt(v_hat) + eps)
 
         self._is_fitted = True
@@ -1444,9 +1465,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
                 raise ValidationError("Class labels must be finite integer values.")
         y_int = y_arr.astype(np.int64)
         if len(np.unique(y_int)) < 2:
-            raise ValidationError(
-                "Classifier requires at least 2 distinct classes in y to fit."
-            )
+            raise ValidationError("Classifier requires at least 2 distinct classes in y to fit.")
         if self.n_classes is None:
             if np.any(y_int < 0):
                 raise ValidationError("Class labels must be non-negative integers.")
@@ -1488,7 +1507,9 @@ class QuantumClassifier(_BaseQuantumEstimator):
         y_arr = np.asarray(y, dtype=np.int64).reshape(-1)
         preds = self.predict(X)
         if y_arr.shape != preds.shape:
-            raise ValidationError(f"y shape {y_arr.shape} does not match predictions {preds.shape}.")
+            raise ValidationError(
+                f"y shape {y_arr.shape} does not match predictions {preds.shape}."
+            )
         return float(np.mean(preds == y_arr))
 
 
@@ -1579,7 +1600,9 @@ class QuantumRegressor(_BaseQuantumEstimator):
         if preds.ndim == 1 and y_arr.ndim == 2 and y_arr.shape[1] == 1:
             y_arr = y_arr[:, 0]
         if preds.shape != y_arr.shape:
-            raise ValidationError(f"y shape {y_arr.shape} does not match predictions {preds.shape}.")
+            raise ValidationError(
+                f"y shape {y_arr.shape} does not match predictions {preds.shape}."
+            )
         ss_res = float(np.sum((y_arr - preds) ** 2))
         ss_tot = float(np.sum((y_arr - np.mean(y_arr, axis=0)) ** 2))
         return 1.0 - ss_res / max(ss_tot, 1e-12)
@@ -1645,9 +1668,8 @@ def auto_layer(
         _validate_capacity(capacity)
         chosen_capacity = capacity
     elif latency_budget_ms is not None:
-        if (
-            isinstance(latency_budget_ms, (bool, np.bool_))
-            or not isinstance(latency_budget_ms, (int, float, np.integer, np.floating))
+        if isinstance(latency_budget_ms, (bool, np.bool_)) or not isinstance(
+            latency_budget_ms, (int, float, np.integer, np.floating)
         ):
             raise ValidationError(
                 f"latency_budget_ms must be positive and finite; got {latency_budget_ms!r}."

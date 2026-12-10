@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -73,7 +73,8 @@ def _normalize_observable(observable: Any, num_qubits: int):
             )
         return obs
     raise ValidationError(
-        "observable must be a PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian, or Pauli string."
+        "observable must be a PauliString, Hamiltonian, SparsePauliString, "
+        "SparseHamiltonian, or Pauli string."
     )
 
 
@@ -147,7 +148,9 @@ class ParameterGraph:
     def num_nodes(self) -> int:
         return len(self.nodes)
 
-    def _to_bindings(self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]) -> dict[str, float]:
+    def _to_bindings(
+        self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]
+    ) -> dict[str, float]:
         if isinstance(param_values, Mapping):
             expected = set(self.free_parameters)
             if set(param_values) != expected:
@@ -157,9 +160,14 @@ class ParameterGraph:
                 )
             return {name: real(param_values[name]) for name in self.free_parameters}
         arr = np.asarray(param_values)
-        if arr.dtype.kind not in "iuf" or arr.ndim != 1 or arr.shape[0] != len(self.free_parameters):
+        if (
+            arr.dtype.kind not in "iuf"
+            or arr.ndim != 1
+            or arr.shape[0] != len(self.free_parameters)
+        ):
             raise ValidationError(
-                f"Expected 1D real array of length {len(self.free_parameters)}; got shape {arr.shape}."
+                f"Expected 1D real array of length {len(self.free_parameters)}; got "
+                f"shape {arr.shape}."
             )
         if not np.isfinite(arr).all():
             raise ValidationError("Parameter values must be finite.")
@@ -181,7 +189,6 @@ class ParameterGraph:
         for i, node in enumerate(self.nodes):
             jac[i] = node.jacobian_row(bindings, self.free_parameters)
         return jac
-
 
 
 @dataclass(frozen=True)
@@ -238,7 +245,9 @@ def extract_parameter_graph(
         try:
             free_parameters = tuple(parameter_name(p) for p in parameters)
         except TypeError as exc:
-            raise ValidationError("parameters must be an ordered sequence of parameter names.") from exc
+            raise ValidationError(
+                "parameters must be an ordered sequence of parameter names."
+            ) from exc
         if len(set(free_parameters)) != len(free_parameters):
             raise ValidationError("parameters must not contain duplicates.")
         if set(free_parameters) != set(available):
@@ -284,7 +293,6 @@ def extract_parameter_graph(
     )
 
 
-
 @lru_cache(maxsize=1)
 def _get_hybrid_bridge_fallback_fn():
     import torch
@@ -318,7 +326,9 @@ def _get_hybrid_bridge_fallback_fn():
             grad_in_np = ctx.bridge._vjp_columns(columns, cot, batch_size, ctx.method)
             if is_scalar:
                 grad_in_np = grad_in_np[0]
-            grad_tensor = torch.as_tensor(grad_in_np, dtype=ctx.input_dtype, device=ctx.input_device)
+            grad_tensor = torch.as_tensor(
+                grad_in_np, dtype=ctx.input_dtype, device=ctx.input_device
+            )
             return grad_tensor, None, None
 
     return _HybridBridgeFallbackFunction
@@ -330,7 +340,12 @@ class UniversalHybridBridge:
     def __init__(
         self,
         source: Circuit | str | Any,
-        observable: PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian | str | None = None,
+        observable: PauliString
+        | Hamiltonian
+        | SparsePauliString
+        | SparseHamiltonian
+        | str
+        | None = None,
         *,
         parameters: Sequence[str] | None = None,
         max_qubits: int | None = None,
@@ -363,6 +378,7 @@ class UniversalHybridBridge:
         self._adjoint_plan: AdjointPlan | None = None
         if self.backend == "mps":
             from ..sim._mps import MPSBackend
+
             self._mps_backend = MPSBackend(max_bond_dimension=self.max_bond_dimension)
         elif not self.graph.circuit.has_effects:
             try:
@@ -461,7 +477,9 @@ class UniversalHybridBridge:
             try:
                 shape = np.broadcast_shapes(*(v.shape for v in arrays.values()))
             except ValueError as exc:
-                raise ValidationError("Parameter binding vectors must have broadcastable lengths.") from exc
+                raise ValidationError(
+                    "Parameter binding vectors must have broadcastable lengths."
+                ) from exc
             batch_size = shape[0] if shape else 1
             if batch_size == 0:
                 raise ValidationError("Batch size must be at least 1.")
@@ -476,7 +494,9 @@ class UniversalHybridBridge:
         try:
             arr = np.asarray(param_values)
         except Exception as exc:
-            raise ValidationError("param_values must be convertible to a real NumPy array.") from exc
+            raise ValidationError(
+                "param_values must be convertible to a real NumPy array."
+            ) from exc
         if arr.dtype == object or arr.dtype.kind not in "iuf":
             raise ValidationError("param_values must contain finite real numeric entries.")
         arr = arr.astype(np.float64, copy=False)
@@ -485,19 +505,18 @@ class UniversalHybridBridge:
 
         if arr.ndim == 1:
             if arr.shape[0] != num_params:
-                raise ValidationError(
-                    f"Expected {num_params} parameters; got {arr.shape[0]}."
-                )
+                raise ValidationError(f"Expected {num_params} parameters; got {arr.shape[0]}.")
             columns = {name: np.array([arr[i]], dtype=np.float64) for i, name in enumerate(names)}
             return columns, 1, True
         if arr.ndim == 2:
             if arr.shape[1] != num_params:
-                raise ValidationError(
-                    f"Expected shape (batch, {num_params}); got {arr.shape}."
-                )
+                raise ValidationError(f"Expected shape (batch, {num_params}); got {arr.shape}.")
             if arr.shape[0] == 0:
                 raise ValidationError("Batch size must be at least 1.")
-            columns = {name: np.array(arr[:, i], dtype=np.float64, copy=True) for i, name in enumerate(names)}
+            columns = {
+                name: np.array(arr[:, i], dtype=np.float64, copy=True)
+                for i, name in enumerate(names)
+            }
             return columns, arr.shape[0], False
         raise ValidationError(
             f"param_values must be 1D (num_params,) or 2D (batch, num_params); got ndim={arr.ndim}."
@@ -558,7 +577,9 @@ class UniversalHybridBridge:
         batch_size: int,
         method: str,
     ) -> np.ndarray:
-        """Compute O(1) reverse-mode VJP (batch, num_params) for arbitrary cotangents (batch, n_obs)."""
+        """Compute O(1) reverse-mode VJP (batch, num_params) for arbitrary cotangents (batch,
+        n_obs).
+        """
         if method not in {"adjoint", "finite_diff"}:
             raise ValidationError(f"method must be 'adjoint' or 'finite_diff'; got {method!r}.")
         if self.num_parameters == 0:
@@ -569,6 +590,7 @@ class UniversalHybridBridge:
             return np.einsum("bm,bmp->bp", cot, jac)
         if self._mps_backend is not None:
             from ..sim._mps import mps_adjoint_vjp
+
             grads = np.empty((batch_size, self.num_parameters), dtype=np.float64)
             for i in range(batch_size):
                 row = {name: float(columns[name][i]) for name in self.free_parameters}
@@ -634,7 +656,9 @@ class UniversalHybridBridge:
             return np.asarray(val[0, 0], dtype=np.float64), grad[0, 0]
         return val[:, 0], grad[:, 0, :]
 
-    def forward(self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]) -> float | np.ndarray:
+    def forward(
+        self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]
+    ) -> float | np.ndarray:
         """Evaluate expectation value(s) for single or batched free parameter values."""
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         vals = self._forward_columns(columns, batch_size)
@@ -673,7 +697,9 @@ class UniversalHybridBridge:
 
     def to_numpy_callable(
         self, method: str = "adjoint"
-    ) -> Callable[[Sequence[float] | np.ndarray | Mapping[str, Any]], tuple[float | np.ndarray, np.ndarray]]:
+    ) -> Callable[
+        [Sequence[float] | np.ndarray | Mapping[str, Any]], tuple[float | np.ndarray, np.ndarray]
+    ]:
         """Return a pure-NumPy callable returning (value, grad)."""
         if method not in {"adjoint", "finite_diff"}:
             raise ValidationError(f"method must be 'adjoint' or 'finite_diff'; got {method!r}.")
@@ -788,10 +814,13 @@ class UniversalHybridBridge:
         """Compute the exact Fubini-Study metric tensor on the imported cross-framework circuit."""
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
-            raise ValidationError("fubini_study_metric requires a single parameter vector or binding.")
+            raise ValidationError(
+                "fubini_study_metric requires a single parameter vector or binding."
+            )
         row = {name: float(columns[name][0]) for name in self.free_parameters}
         if self.backend == "mps":
             from ..sim._mps import mps_fubini_study_metric
+
             return mps_fubini_study_metric(
                 self.circuit,
                 row,
@@ -799,11 +828,11 @@ class UniversalHybridBridge:
                 max_bond_dimension=self.max_bond_dimension,
             )
         from ..autodiff.geometry import quantum_metric
+
         return np.asarray(
             quantum_metric(self.circuit, parameters=self.free_parameters).matrix(row),
             dtype=np.float64,
         )
-
 
     def natural_gradient(
         self,
@@ -812,7 +841,9 @@ class UniversalHybridBridge:
         method: str = "adjoint",
         damping: float = 1e-3,
     ) -> np.ndarray:
-        """Compute Quantum Natural Gradient (QNG) (G(theta) + damping * I)^{-1} grad on dense or MPS."""
+        """Compute Quantum Natural Gradient (QNG) (G(theta) + damping * I)^{-1} grad on dense or
+        MPS.
+        """
         damp = _validate_real_scalar(damping, "damping")
         if damp <= 0.0:
             raise ValidationError("damping must be strictly positive.")
@@ -827,7 +858,6 @@ class UniversalHybridBridge:
         reg = metric + damp * np.eye(grad.size, dtype=np.float64)
         return np.asarray(np.linalg.solve(reg, grad), dtype=np.float64)
 
-
     def barren_plateau_report(
         self,
         *,
@@ -836,10 +866,14 @@ class UniversalHybridBridge:
         method: str = "adjoint",
         rank_tol: float = 1e-6,
     ) -> dict[str, Any]:
-        """Diagnose gradient variance & Fubini-Study effective rank on any imported cross-framework circuit."""
+        """Diagnose gradient variance & Fubini-Study effective rank on any imported
+        cross-framework circuit.
+        """
         integer(num_samples, "num_samples", 2)
         if self._multi_observable:
-            raise ValidationError("barren_plateau_report requires a scalar (single-observable) bridge.")
+            raise ValidationError(
+                "barren_plateau_report requires a scalar (single-observable) bridge."
+            )
         n_p = self.num_parameters
         if n_p == 0:
             return {
@@ -866,9 +900,7 @@ class UniversalHybridBridge:
             ranks.append(int(np.sum(evals > rank_tol)))
         mean_rank = float(np.mean(ranks))
         status = (
-            "barren_plateau"
-            if mean_var < 1e-6
-            else ("warning" if mean_var < 1e-3 else "trainable")
+            "barren_plateau" if mean_var < 1e-6 else ("warning" if mean_var < 1e-3 else "trainable")
         )
         return {
             "num_qubits": self.circuit.num_qubits,
@@ -949,8 +981,6 @@ class UniversalHybridBridge:
         _jax_fn.defvjp(_fwd, _bwd)
         return _jax_fn
 
-
-
     def zne_forward(
         self,
         param_values: Sequence[float] | np.ndarray | Mapping[str, Any],
@@ -979,7 +1009,9 @@ class UniversalHybridBridge:
         scales: list[int] = []
         for s in noise_scales:
             if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)):
-                raise ValidationError(f"noise_scales must contain odd positive integers; got {s!r}.")
+                raise ValidationError(
+                    f"noise_scales must contain odd positive integers; got {s!r}."
+                )
             si = int(s)
             if si < 1 or (si % 2) == 0:
                 raise ValidationError(f"Each noise scale must be an odd integer >= 1; got {si}.")
@@ -989,9 +1021,13 @@ class UniversalHybridBridge:
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
-            raise ValidationError("zne_forward requires a single parameter point (1D array or scalar mapping).")
+            raise ValidationError(
+                "zne_forward requires a single parameter point (1D array or scalar mapping)."
+            )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
-            raise ValidationError("zne_forward requires a pure unitary circuit without runtime control/effects.")
+            raise ValidationError(
+                "zne_forward requires a pure unitary circuit without runtime control/effects."
+            )
 
         binding = {name: float(columns[name][0]) for name in self.free_parameters}
         bound = self.circuit.bind(binding) if binding else self.circuit
@@ -1041,7 +1077,11 @@ class UniversalHybridBridge:
 
         unmit_err = float(np.linalg.norm(unmitigated_arr - ideal_arr))
         mit_err = float(np.linalg.norm(mitigated_arr - ideal_arr))
-        err_ratio = (unmit_err / mit_err) if mit_err > 1e-15 else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        err_ratio = (
+            (unmit_err / mit_err)
+            if mit_err > 1e-15
+            else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        )
 
         if self._multi_observable:
             mit_out: float | np.ndarray = mitigated_arr
@@ -1065,7 +1105,6 @@ class UniversalHybridBridge:
             "depolarizing_rate": p_rate,
             "error_reduction_ratio": float(err_ratio),
         }
-
 
     def classical_shadow_expectations(
         self,
@@ -1097,14 +1136,16 @@ class UniversalHybridBridge:
             lbl = obs.paulis if isinstance(obs, PauliString) else str(obs)
             if len(lbl) != n_qubits or any(ch not in "IXYZ" for ch in lbl):
                 raise ValidationError(
-                    f"Each observable must be a length-{n_qubits} Pauli string over I/X/Y/Z; got {obs!r}."
+                    f"Each observable must be a length-{n_qubits} Pauli string over "
+                    f"I/X/Y/Z; got {obs!r}."
                 )
             pauli_labels.append(lbl)
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
             raise ValidationError(
-                "classical_shadow_expectations requires a single parameter point (1D array or scalar mapping)."
+                "classical_shadow_expectations requires a single parameter point (1D "
+                "array or scalar mapping)."
             )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("classical_shadow_expectations requires a pure unitary circuit.")
@@ -1115,7 +1156,9 @@ class UniversalHybridBridge:
 
         inv_sqrt2 = 1.0 / math.sqrt(2.0)
         rot_x = np.array([[inv_sqrt2, inv_sqrt2], [inv_sqrt2, -inv_sqrt2]], dtype=np.complex128)
-        rot_y = np.array([[inv_sqrt2, -1.0j * inv_sqrt2], [inv_sqrt2, 1.0j * inv_sqrt2]], dtype=np.complex128)
+        rot_y = np.array(
+            [[inv_sqrt2, -1.0j * inv_sqrt2], [inv_sqrt2, 1.0j * inv_sqrt2]], dtype=np.complex128
+        )
 
         n_snap = int(num_snapshots)
         rng = np.random.default_rng(int(seed))
@@ -1182,7 +1225,6 @@ class UniversalHybridBridge:
             "num_medians": k_groups,
         }
 
-
     def pec_forward(
         self,
         param_values: Sequence[float] | np.ndarray | Mapping[str, Any],
@@ -1204,7 +1246,8 @@ class UniversalHybridBridge:
         p_rate = _validate_real_scalar(depolarizing_rate, "depolarizing_rate")
         if p_rate < 0.0 or p_rate >= 0.75:
             raise ValidationError(
-                f"depolarizing_rate must be in [0.0, 0.75) for invertible depolarizing channel; got {p_rate}."
+                f"depolarizing_rate must be in [0.0, 0.75) for invertible "
+                f"depolarizing channel; got {p_rate}."
             )
         integer(num_samples, "num_samples", 1)
         if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
@@ -1212,9 +1255,13 @@ class UniversalHybridBridge:
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
-            raise ValidationError("pec_forward requires a single parameter point (1D array or scalar mapping).")
+            raise ValidationError(
+                "pec_forward requires a single parameter point (1D array or scalar mapping)."
+            )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
-            raise ValidationError("pec_forward requires a pure unitary circuit without runtime control/effects.")
+            raise ValidationError(
+                "pec_forward requires a pure unitary circuit without runtime control/effects."
+            )
 
         binding = {name: float(columns[name][0]) for name in self.free_parameters}
         bound = self.circuit.bind(binding) if binding else self.circuit
@@ -1235,7 +1282,9 @@ class UniversalHybridBridge:
                 "mitigated_value": val_out,
                 "unmitigated_value": val_out,
                 "ideal_value": val_out,
-                "standard_error": (np.zeros(n_obs, dtype=np.float64) if self._multi_observable else 0.0),
+                "standard_error": (
+                    np.zeros(n_obs, dtype=np.float64) if self._multi_observable else 0.0
+                ),
                 "sampling_overhead": 1.0,
                 "num_noise_locations": n_slots,
                 "num_samples": int(num_samples),
@@ -1247,7 +1296,7 @@ class UniversalHybridBridge:
         eta_i = (1.0 - p_rate / 3.0) / denom
         eta_p = -(p_rate / 3.0) / denom
         gamma_1 = abs(eta_i) + 3.0 * abs(eta_p)
-        gamma_total = float(gamma_1 ** n_slots)
+        gamma_total = float(gamma_1**n_slots)
         q_i = abs(eta_i) / gamma_1
         q_p = abs(eta_p) / gamma_1
         probs_pauli = np.array([q_i, q_p, q_p, q_p], dtype=np.float64)
@@ -1292,11 +1341,19 @@ class UniversalHybridBridge:
             weighted[s] = (gamma_total * sign) * cache[pat]
 
         mitigated_arr = np.mean(weighted, axis=0)
-        stderr_arr = np.std(weighted, axis=0, ddof=1) / math.sqrt(float(n_samp)) if n_samp > 1 else np.zeros(n_obs)
+        stderr_arr = (
+            np.std(weighted, axis=0, ddof=1) / math.sqrt(float(n_samp))
+            if n_samp > 1
+            else np.zeros(n_obs)
+        )
 
         return {
-            "mitigated_value": (mitigated_arr if self._multi_observable else float(mitigated_arr[0])),
-            "unmitigated_value": (unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])),
+            "mitigated_value": (
+                mitigated_arr if self._multi_observable else float(mitigated_arr[0])
+            ),
+            "unmitigated_value": (
+                unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])
+            ),
             "ideal_value": (ideal_arr if self._multi_observable else float(ideal_arr[0])),
             "standard_error": (stderr_arr if self._multi_observable else float(stderr_arr[0])),
             "sampling_overhead": gamma_total,
@@ -1306,7 +1363,6 @@ class UniversalHybridBridge:
             "depolarizing_rate": p_rate,
         }
 
-
     def clifford_data_regression(
         self,
         param_values: Sequence[float] | np.ndarray | Mapping[str, Any],
@@ -1315,7 +1371,8 @@ class UniversalHybridBridge:
         num_training_circuits: int = 16,
         seed: int = 0,
     ) -> dict[str, Any]:
-        """Run Clifford Data Regression (CDR — Czarnik et al., Quantum 2021) on any imported circuit.
+        """Run Clifford Data Regression (CDR — Czarnik et al., Quantum 2021) on any imported
+        circuit.
 
         Generates near-Clifford training circuits by snapping rotation angles to Clifford
         multiples of pi/2 while preserving the exact entangling topology of the imported
@@ -1334,7 +1391,8 @@ class UniversalHybridBridge:
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
             raise ValidationError(
-                "clifford_data_regression requires a single parameter point (1D array or scalar mapping)."
+                "clifford_data_regression requires a single parameter point (1D array "
+                "or scalar mapping)."
             )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("clifford_data_regression requires a pure unitary circuit.")
@@ -1364,7 +1422,9 @@ class UniversalHybridBridge:
         if p_rate == 0.0:
             return {
                 "mitigated_value": (ideal_arr if self._multi_observable else float(ideal_arr[0])),
-                "unmitigated_value": (unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])),
+                "unmitigated_value": (
+                    unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])
+                ),
                 "ideal_value": (ideal_arr if self._multi_observable else float(ideal_arr[0])),
                 "slope": (np.ones(n_obs, dtype=np.float64) if self._multi_observable else 1.0),
                 "intercept": (np.zeros(n_obs, dtype=np.float64) if self._multi_observable else 0.0),
@@ -1387,11 +1447,25 @@ class UniversalHybridBridge:
                     for expr in op.params:
                         val = float(expr.evaluate({}))
                         nearest = int(round(val / half_pi))
-                        # First sample uses exact nearest Clifford; others perturb by Clifford multiples
-                        delta = 0 if k == 0 else int(rng.choice([0, 1, -1, 2], p=[0.4, 0.25, 0.25, 0.1]))
+                        # First sample uses exact nearest Clifford; others perturb by Clifford
+                        # multiples
+                        delta = (
+                            0
+                            if k == 0
+                            else int(rng.choice([0, 1, -1, 2], p=[0.4, 0.25, 0.25, 0.1]))
+                        )
                         snapped.append(((nearest + delta) % 4) * half_pi)
                     c_clif = c_clif.append(
-                        Operation(op.name, op.qubits, tuple(snapped), op.clbits, op.matrix, op.kraus, op.condition, op.blocks)
+                        Operation(
+                            op.name,
+                            op.qubits,
+                            tuple(snapped),
+                            op.clbits,
+                            op.matrix,
+                            op.kraus,
+                            op.condition,
+                            op.blocks,
+                        )
                     )
                 else:
                     c_clif = c_clif.append(op)
@@ -1423,11 +1497,19 @@ class UniversalHybridBridge:
 
         unmit_err = float(np.linalg.norm(unmitigated_arr - ideal_arr))
         mit_err = float(np.linalg.norm(mitigated_arr - ideal_arr))
-        err_ratio = (unmit_err / mit_err) if mit_err > 1e-15 else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        err_ratio = (
+            (unmit_err / mit_err)
+            if mit_err > 1e-15
+            else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        )
 
         return {
-            "mitigated_value": (mitigated_arr if self._multi_observable else float(mitigated_arr[0])),
-            "unmitigated_value": (unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])),
+            "mitigated_value": (
+                mitigated_arr if self._multi_observable else float(mitigated_arr[0])
+            ),
+            "unmitigated_value": (
+                unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])
+            ),
             "ideal_value": (ideal_arr if self._multi_observable else float(ideal_arr[0])),
             "slope": (slopes if self._multi_observable else float(slopes[0])),
             "intercept": (intercepts if self._multi_observable else float(intercepts[0])),
@@ -1445,7 +1527,8 @@ class UniversalHybridBridge:
         num_samples: int = 32,
         seed: int = 0,
     ) -> dict[str, Any]:
-        """Run Randomized Compiling / Pauli Twirling (Wallman & Emerson, PRA 2016) on any imported circuit.
+        """Run Randomized Compiling / Pauli Twirling (Wallman & Emerson, PRA 2016) on any imported
+        circuit.
 
         Conjugates every 2-qubit Clifford entangler (``cx``, ``cz``) with uniformly random
         2-qubit Pauli pairs ``(P_a, P_b)`` and their exact Clifford-conjugated inverse
@@ -1467,7 +1550,8 @@ class UniversalHybridBridge:
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
             raise ValidationError(
-                "pauli_twirling_forward requires a single parameter point (1D array or scalar mapping)."
+                "pauli_twirling_forward requires a single parameter point (1D array or "
+                "scalar mapping)."
             )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("pauli_twirling_forward requires a pure unitary circuit.")
@@ -1480,16 +1564,40 @@ class UniversalHybridBridge:
 
         # Exact 16-entry Clifford conjugation tables: C (P_0 x P_1) C^dagger = +/- (P'_0 x P'_1)
         cx_table: dict[tuple[str, str], tuple[str, str]] = {
-            ("I", "I"): ("I", "I"), ("I", "X"): ("I", "X"), ("I", "Y"): ("Z", "Y"), ("I", "Z"): ("Z", "Z"),
-            ("X", "I"): ("X", "X"), ("X", "X"): ("X", "I"), ("X", "Y"): ("Y", "Z"), ("X", "Z"): ("Y", "Y"),
-            ("Y", "I"): ("Y", "X"), ("Y", "X"): ("Y", "I"), ("Y", "Y"): ("X", "Z"), ("Y", "Z"): ("X", "Y"),
-            ("Z", "I"): ("Z", "I"), ("Z", "X"): ("Z", "X"), ("Z", "Y"): ("I", "Y"), ("Z", "Z"): ("I", "Z"),
+            ("I", "I"): ("I", "I"),
+            ("I", "X"): ("I", "X"),
+            ("I", "Y"): ("Z", "Y"),
+            ("I", "Z"): ("Z", "Z"),
+            ("X", "I"): ("X", "X"),
+            ("X", "X"): ("X", "I"),
+            ("X", "Y"): ("Y", "Z"),
+            ("X", "Z"): ("Y", "Y"),
+            ("Y", "I"): ("Y", "X"),
+            ("Y", "X"): ("Y", "I"),
+            ("Y", "Y"): ("X", "Z"),
+            ("Y", "Z"): ("X", "Y"),
+            ("Z", "I"): ("Z", "I"),
+            ("Z", "X"): ("Z", "X"),
+            ("Z", "Y"): ("I", "Y"),
+            ("Z", "Z"): ("I", "Z"),
         }
         cz_table: dict[tuple[str, str], tuple[str, str]] = {
-            ("I", "I"): ("I", "I"), ("I", "X"): ("Z", "X"), ("I", "Y"): ("Z", "Y"), ("I", "Z"): ("I", "Z"),
-            ("X", "I"): ("X", "Z"), ("X", "X"): ("Y", "Y"), ("X", "Y"): ("Y", "X"), ("X", "Z"): ("X", "I"),
-            ("Y", "I"): ("Y", "Z"), ("Y", "X"): ("X", "Y"), ("Y", "Y"): ("X", "X"), ("Y", "Z"): ("Y", "I"),
-            ("Z", "I"): ("Z", "I"), ("Z", "X"): ("I", "X"), ("Z", "Y"): ("I", "Y"), ("Z", "Z"): ("Z", "Z"),
+            ("I", "I"): ("I", "I"),
+            ("I", "X"): ("Z", "X"),
+            ("I", "Y"): ("Z", "Y"),
+            ("I", "Z"): ("I", "Z"),
+            ("X", "I"): ("X", "Z"),
+            ("X", "X"): ("Y", "Y"),
+            ("X", "Y"): ("Y", "X"),
+            ("X", "Z"): ("X", "I"),
+            ("Y", "I"): ("Y", "Z"),
+            ("Y", "X"): ("X", "Y"),
+            ("Y", "Y"): ("X", "X"),
+            ("Y", "Z"): ("Y", "I"),
+            ("Z", "I"): ("Z", "I"),
+            ("Z", "X"): ("I", "X"),
+            ("Z", "Y"): ("I", "Y"),
+            ("Z", "Z"): ("Z", "Z"),
         }
         pauli_names = ("I", "X", "Y", "Z")
 
@@ -1557,7 +1665,9 @@ class UniversalHybridBridge:
 
         return {
             "twirled_value": (twirled_arr if self._multi_observable else float(twirled_arr[0])),
-            "unmitigated_value": (unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])),
+            "unmitigated_value": (
+                unmitigated_arr if self._multi_observable else float(unmitigated_arr[0])
+            ),
             "ideal_value": (ideal_arr if self._multi_observable else float(ideal_arr[0])),
             "standard_error": (stderr_arr if self._multi_observable else float(stderr_arr[0])),
             "num_twirled_gates": int(num_twirled),
@@ -1575,7 +1685,8 @@ class UniversalHybridBridge:
         amplitude_damping_rate: float = 0.0,
         phase_damping_rate: float = 0.0,
     ) -> dict[str, Any]:
-        """Run Virtual Distillation / Error Suppression by Derangement (Huggins et al., PRX 2021; Koczor, PRX 2021).
+        """Run Virtual Distillation / Error Suppression by Derangement (Huggins et al., PRX 2021;
+        Koczor, PRX 2021).
 
         Computes the order-M purified expectation
             <O>_VD^(M) = Tr(rho^M O) / Tr(rho^M)
@@ -1601,7 +1712,8 @@ class UniversalHybridBridge:
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
             raise ValidationError(
-                "virtual_distillation_forward requires a single parameter point (1D array or scalar mapping)."
+                "virtual_distillation_forward requires a single parameter point (1D "
+                "array or scalar mapping)."
             )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("virtual_distillation_forward requires a pure unitary circuit.")
@@ -1633,7 +1745,9 @@ class UniversalHybridBridge:
         rho_m = np.linalg.matrix_power(rho, int(order))
         tr_m = float(np.real(np.trace(rho_m)))
         if tr_m <= 1e-15:
-            raise ValidationError("Virtual distillation trace Tr(rho^M) underflowed; noise is too extreme.")
+            raise ValidationError(
+                "Virtual distillation trace Tr(rho^M) underflowed; noise is too extreme."
+            )
         rho_purified = rho_m / tr_m
 
         ops = _TensorOps("numpy")
@@ -1648,7 +1762,11 @@ class UniversalHybridBridge:
 
         unmit_err = float(np.linalg.norm(unmit_arr - ideal_arr))
         mit_err = float(np.linalg.norm(mit_arr - ideal_arr))
-        err_ratio = (unmit_err / mit_err) if mit_err > 1e-15 else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        err_ratio = (
+            (unmit_err / mit_err)
+            if mit_err > 1e-15
+            else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        )
 
         return {
             "mitigated_value": (mit_arr if self._multi_observable else float(mit_arr[0])),
@@ -1668,7 +1786,8 @@ class UniversalHybridBridge:
         self,
         param_values: Sequence[float] | np.ndarray | Mapping[str, Any] = (),
     ) -> dict[str, Any]:
-        """Compute exact Stabilizer 2-Renyi Entropy (Quantum Magic M_2) & Meyer-Wallach Entanglement Q.
+        """Compute exact Stabilizer 2-Renyi Entropy (Quantum Magic M_2) & Meyer-Wallach
+        Entanglement Q.
 
         Implements Leone, Oliviero & Hamma (PRL 128, 050402, 2022) non-stabilizerness
             M_2(|psi>) = -log_2( (1 / 2^n) * sum_{P in {I,X,Y,Z}^n} <psi|P|psi>^4 )
@@ -1690,7 +1809,8 @@ class UniversalHybridBridge:
             columns, batch_size, is_scalar = self._prepare_batch(param_values)
             if not is_scalar or batch_size != 1:
                 raise ValidationError(
-                    "magic_and_entanglement_report requires a single parameter point (1D array or scalar mapping)."
+                    "magic_and_entanglement_report requires a single parameter point "
+                    "(1D array or scalar mapping)."
                 )
             binding = {name: float(columns[name][0]) for name in self.free_parameters}
             bound = self.circuit.bind(binding)
@@ -1703,8 +1823,10 @@ class UniversalHybridBridge:
 
         # Compute exact sum_{P in {I,X,Y,Z}^n} <psi|P|psi>^4 via Walsh-Hadamard / fast bit-masking
         # For each x_mask in 0..dim-1, let v_x[j] = conj(psi[j]) * psi[j ^ x_mask].
-        # Then for any z_mask, sum_j (-1)^{popcount(j & z_mask)} v_x[j] is the Walsh-Hadamard transform of v_x!
-        # Since <psi|P_{x,z}|psi> = Re( (-i)^{popcount(x & z)} * WHT(v_x)[z] ), all 4^n expectations take O(n * 4^n)!
+        # Then for any z_mask, sum_j (-1)^{popcount(j & z_mask)} v_x[j] is the Walsh-Hadamard
+        # transform of v_x!
+        # Since <psi|P_{x,z}|psi> = Re( (-i)^{popcount(x & z)} * WHT(v_x)[z] ), all 4^n expectations
+        # take O(n * 4^n)!
         sum_p4 = 0.0
         for x_mask in range(dim):
             v = psi.conj() * psi[idx ^ x_mask]
@@ -1724,10 +1846,9 @@ class UniversalHybridBridge:
                 y_cnt += (xz >> bit) & 1
             ym4 = y_cnt & 3
             exp_vals = np.where(
-                ym4 == 0, v.real,
-                np.where(ym4 == 1, v.imag, np.where(ym4 == 2, -v.real, -v.imag))
+                ym4 == 0, v.real, np.where(ym4 == 1, v.imag, np.where(ym4 == 2, -v.real, -v.imag))
             )
-            sum_p4 += float(np.sum(exp_vals ** 4))
+            sum_p4 += float(np.sum(exp_vals**4))
 
         xi_2 = max(sum_p4 / float(dim), 1e-30)
         m2 = max(0.0, float(-math.log2(xi_2)))
@@ -1745,9 +1866,27 @@ class UniversalHybridBridge:
             mw_q = max(0.0, float(2.0 * (1.0 - purity_sum / float(n_q))))
 
         clifford_names = {"i", "id", "x", "y", "z", "h", "s", "sdg", "cx", "cz", "swap", "cy"}
-        entangler_names = {"cx", "cz", "cy", "swap", "rxx", "ryy", "rzz", "crx", "cry", "crz", "cp", "ccx", "cswap"}
+        entangler_names = {
+            "cx",
+            "cz",
+            "cy",
+            "swap",
+            "rxx",
+            "ryy",
+            "rzz",
+            "crx",
+            "cry",
+            "crz",
+            "cp",
+            "ccx",
+            "cswap",
+        }
         n_non_cliff = sum(1 for op in bound.operations if op.name.lower() not in clifford_names)
-        n_ent = sum(1 for op in bound.operations if op.name.lower() in entangler_names or len(op.qubits) >= 2)
+        n_ent = sum(
+            1
+            for op in bound.operations
+            if op.name.lower() in entangler_names or len(op.qubits) >= 2
+        )
 
         return {
             "stabilizer_renyi_entropy_m2": m2,
@@ -1769,14 +1908,16 @@ class UniversalHybridBridge:
         Evaluates F_Q(theta) = 4 * g_FS(theta) (on dense or MPS) and computational-basis
         Classical Fisher Information F_C(theta)_ij = sum_x (1/p_x) (dp_x/dtheta_i)(dp_x/dtheta_j),
         verifying the Quantum Cramer-Rao Bound F_Q(theta) >= F_C(theta) (Helstrom 1967;
-        Braunstein & Caves, PRL 1994) on ANY imported Qiskit/PennyLane/Cirq/OpenQASM/OpenQML circuit.
+        Braunstein & Caves, PRL 1994) on ANY imported Qiskit/PennyLane/Cirq/OpenQASM/OpenQML
+        circuit.
         """
         from ..sim.dense import statevector as _dense_sv
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
             raise ValidationError(
-                "quantum_fisher_report requires a single parameter point (1D array or scalar mapping)."
+                "quantum_fisher_report requires a single parameter point (1D array or "
+                "scalar mapping)."
             )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("quantum_fisher_report requires a pure unitary circuit.")
@@ -1800,11 +1941,14 @@ class UniversalHybridBridge:
         q_evals = np.linalg.eigvalsh(qfim)
         eff_rank = int(np.sum(q_evals > float(rank_tol)))
 
-        # Compute Z-basis Classical Fisher Information Matrix via central finite differences of p(x|theta)
-        theta0 = np.array([float(columns[name][0]) for name in self.free_parameters], dtype=np.float64)
+        # Compute Z-basis Classical Fisher Information Matrix via central finite differences of
+        # p(x|theta)
+        theta0 = np.array(
+            [float(columns[name][0]) for name in self.free_parameters], dtype=np.float64
+        )
 
         def _probs(th_vec):
-            bind = {name: float(v) for name, v in zip(self.free_parameters, th_vec)}
+            bind = {name: float(v) for name, v in zip(self.free_parameters, th_vec, strict=False)}
             sv = np.asarray(_dense_sv(self.circuit.bind(bind)), dtype=np.complex128).reshape(-1)
             return sv.real * sv.real + sv.imag * sv.imag
 
@@ -1812,8 +1956,10 @@ class UniversalHybridBridge:
         eps = 1e-6
         dp = np.empty((n_p, p0.shape[0]), dtype=np.float64)
         for i in range(n_p):
-            tp = theta0.copy(); tp[i] += eps
-            tm = theta0.copy(); tm[i] -= eps
+            tp = theta0.copy()
+            tp[i] += eps
+            tm = theta0.copy()
+            tm[i] -= eps
             dp[i] = (_probs(tp) - _probs(tm)) / (2.0 * eps)
 
         supp = p0 > 1e-12
@@ -1868,13 +2014,14 @@ class UniversalHybridBridge:
         :math:`M^{-1} = \bigotimes_q M_q^{-1}` to recover exact readout-mitigated
         expectation values.
         """
-        from ..ir.observables import _pauli_terms, _pauli_sites
+        from ..ir.observables import _pauli_sites, _pauli_terms
         from ..sim.dense import statevector as _dense_sv
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
             raise ValidationError(
-                "readout_mitigated_forward requires a single parameter point (1D array or scalar mapping)."
+                "readout_mitigated_forward requires a single parameter point (1D array "
+                "or scalar mapping)."
             )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("readout_mitigated_forward requires a pure unitary circuit.")
@@ -1895,7 +2042,9 @@ class UniversalHybridBridge:
         e01 = _parse_rates(readout_error_01, "readout_error_01")
         e10 = _parse_rates(readout_error_10, "readout_error_10")
         if np.any(e01 + e10 >= 1.0):
-            raise ValidationError("Each qubit must satisfy readout_error_01 + readout_error_10 < 1.")
+            raise ValidationError(
+                "Each qubit must satisfy readout_error_01 + readout_error_10 < 1."
+            )
 
         mats = []
         inv_mats = []
@@ -1906,10 +2055,13 @@ class UniversalHybridBridge:
                 dtype=np.float64,
             )
             det = 1.0 - e01[q] - e10[q]
-            inv_q = np.array(
-                [[1.0 - e10[q], -e10[q]], [-e01[q], 1.0 - e01[q]]],
-                dtype=np.float64,
-            ) / det
+            inv_q = (
+                np.array(
+                    [[1.0 - e10[q], -e10[q]], [-e01[q], 1.0 - e01[q]]],
+                    dtype=np.float64,
+                )
+                / det
+            )
             mats.append(m_q)
             inv_mats.append(inv_q)
             svals = np.linalg.svd(m_q, compute_uv=False)
@@ -1927,7 +2079,9 @@ class UniversalHybridBridge:
 
         inv_sqrt2 = 1.0 / math.sqrt(2.0)
         u_x = np.array([[inv_sqrt2, inv_sqrt2], [inv_sqrt2, -inv_sqrt2]], dtype=np.complex128)
-        u_y = np.array([[inv_sqrt2, -1.0j * inv_sqrt2], [inv_sqrt2, 1.0j * inv_sqrt2]], dtype=np.complex128)
+        u_y = np.array(
+            [[inv_sqrt2, -1.0j * inv_sqrt2], [inv_sqrt2, 1.0j * inv_sqrt2]], dtype=np.complex128
+        )
 
         dim = 1 << n_q
         idx = np.arange(dim, dtype=np.int64)
@@ -1978,7 +2132,11 @@ class UniversalHybridBridge:
 
         unmit_err = float(np.linalg.norm(unmit_arr - ideal_arr))
         mit_err = float(np.linalg.norm(mit_arr - ideal_arr))
-        err_ratio = (unmit_err / mit_err) if mit_err > 1e-15 else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        err_ratio = (
+            (unmit_err / mit_err)
+            if mit_err > 1e-15
+            else (1.0 if unmit_err <= 1e-15 else float("inf"))
+        )
 
         return {
             "mitigated_value": (mit_arr if self._multi_observable else float(mit_arr[0])),
@@ -1986,11 +2144,13 @@ class UniversalHybridBridge:
             "ideal_value": (ideal_arr if self._multi_observable else float(ideal_arr[0])),
             "condition_number": float(cond_num),
             "error_reduction_ratio": float(err_ratio),
-            "readout_error_01": (float(e01[0]) if np.all(e01 == e01[0]) else tuple(float(v) for v in e01)),
-            "readout_error_10": (float(e10[0]) if np.all(e10 == e10[0]) else tuple(float(v) for v in e10)),
+            "readout_error_01": (
+                float(e01[0]) if np.all(e01 == e01[0]) else tuple(float(v) for v in e01)
+            ),
+            "readout_error_10": (
+                float(e10[0]) if np.all(e10 == e10[0]) else tuple(float(v) for v in e10)
+            ),
         }
-
-
 
     def shot_sampled_forward(
         self,
@@ -2002,7 +2162,7 @@ class UniversalHybridBridge:
         mitigate_readout: bool = False,
         seed: int | None = 42,
     ) -> dict[str, Any]:
-        r"""L1-importance finite-shot expectation estimator with optional SPAM noise & M3/REM mitigation.
+        r"""Estimate expectations with finite shots and optional SPAM noise and mitigation.
 
         Works uniformly across circuits imported from Qiskit, PennyLane, Cirq,
         OpenQASM 3.0, or native OpenQML. For arbitrary Pauli strings or multi-term
@@ -2014,7 +2174,7 @@ class UniversalHybridBridge:
         Kronecker-factored M3/REM inversion :math:`M^{-1} \hat{p}` to recover
         unbiased mitigated expectations along with exact standard error and 95% CI.
         """
-        from ..ir.observables import _pauli_terms, _pauli_sites
+        from ..ir.observables import _pauli_sites, _pauli_terms
         from ..sim.dense import statevector as _dense_sv
 
         if not isinstance(shots, int) or isinstance(shots, bool) or shots < 1:
@@ -2022,7 +2182,8 @@ class UniversalHybridBridge:
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
         if not is_scalar or batch_size != 1:
             raise ValidationError(
-                "shot_sampled_forward requires a single parameter point (1D array or scalar mapping)."
+                "shot_sampled_forward requires a single parameter point (1D array or "
+                "scalar mapping)."
             )
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("shot_sampled_forward requires a pure unitary circuit.")
@@ -2045,7 +2206,9 @@ class UniversalHybridBridge:
         e01 = _parse_rates(readout_error_01, "readout_error_01")
         e10 = _parse_rates(readout_error_10, "readout_error_10")
         if np.any(e01 + e10 >= 1.0):
-            raise ValidationError("Each qubit must satisfy readout_error_01 + readout_error_10 < 1.")
+            raise ValidationError(
+                "Each qubit must satisfy readout_error_01 + readout_error_10 < 1."
+            )
 
         has_spam = bool(np.any(e01 > 0.0) or np.any(e10 > 0.0))
         mats = []
@@ -2053,7 +2216,9 @@ class UniversalHybridBridge:
         for q in range(n_q):
             m_q = np.array([[1.0 - e01[q], e10[q]], [e01[q], 1.0 - e10[q]]], dtype=np.float64)
             det = 1.0 - e01[q] - e10[q]
-            inv_q = np.array([[1.0 - e10[q], -e10[q]], [-e01[q], 1.0 - e01[q]]], dtype=np.float64) / det
+            inv_q = (
+                np.array([[1.0 - e10[q], -e10[q]], [-e01[q], 1.0 - e01[q]]], dtype=np.float64) / det
+            )
             mats.append(m_q)
             inv_mats.append(inv_q)
 
@@ -2113,7 +2278,7 @@ class UniversalHybridBridge:
             total_ideal = const_shift
             total_var = 0.0
 
-            for (coeff, pstr), s_k in zip(non_id, alloc):
+            for (coeff, pstr), s_k in zip(non_id, alloc, strict=False):
                 c_real = float(np.real(coeff))
                 sites = _pauli_sites(pstr)
                 rot_sv = sv.reshape((2,) * n_q).copy()
@@ -2139,12 +2304,13 @@ class UniversalHybridBridge:
                 p_emp = counts.astype(np.float64) / float(s_k)
 
                 if mitigate_readout and has_spam:
-                    # Exact Kronecker-factored M3/REM estimator: w^T M^{-1} p_emp = ((M^{-T} w)^T p_emp)
+                    # Exact Kronecker-factored M3/REM estimator: w^T M^{-1} p_emp = ((M^{-T} w)^T
+                    # p_emp)
                     inv_t_ops = [op.T for op in inv_mats]
                     eff_weights = _apply_kron_2x2(parity, inv_t_ops)
                     est_term = float(np.dot(eff_weights, p_emp))
                     # Exact unbiased variance of linear functional of multinomial sample
-                    second_mom = float(np.dot(eff_weights ** 2, p_emp))
+                    second_mom = float(np.dot(eff_weights**2, p_emp))
                     var_term = max(0.0, second_mom - est_term * est_term) / max(1, s_k)
                 else:
                     est_term = float(np.dot(parity, p_emp))
@@ -2167,7 +2333,9 @@ class UniversalHybridBridge:
             est_out = np.asarray(est_vals, dtype=np.float64)
             ideal_out = np.asarray(ideal_vals, dtype=np.float64)
             se_out = np.asarray(std_errs, dtype=np.float64)
-            ci_out = [(e - 1.96 * s, e + 1.96 * s) for e, s in zip(est_vals, std_errs)]
+            ci_out = [
+                (e - 1.96 * s, e + 1.96 * s) for e, s in zip(est_vals, std_errs, strict=False)
+            ]
             spt_out = shots_per_obs
 
         return {
@@ -2180,37 +2348,36 @@ class UniversalHybridBridge:
             "mitigated": bool(mitigate_readout and has_spam),
         }
 
-
-
     def cut_and_evaluate(
         self,
         param_values: Sequence[float] | np.ndarray | Mapping[str, Any],
         *,
         partition_a: Sequence[int],
     ) -> dict[str, Any]:
-        r"""Exact Quasiprobability Circuit Cutting / Knitting (Mitarai-Fujii 2021; Peng et al. 2020).
+        r"""Cut circuits using the quasiprobability expansion of inter-partition gates.
 
-        Splits an imported :math:`n`-qubit circuit (from Qiskit, PennyLane, Cirq,
-        OpenQASM 3.0, or native OpenQML) into two independent subcircuits on
-        disjoint partitions :math:`A` (:math:`n_A` qubits) and :math:`B`
-        (:math:`n_B` qubits) by cutting every cross-partition ``CZ`` or ``CX``
-        gate via its exact 6-channel local quasiprobability decomposition
-        (:math:`\gamma = 3` per cut):
+                Splits an imported :math:`n`-qubit circuit (from Qiskit, PennyLane, Cirq,
+                OpenQASM 3.0, or native OpenQML) into two independent subcircuits on
+                disjoint partitions :math:`A` (:math:`n_A` qubits) and :math:`B`
+                (:math:`n_B` qubits) by cutting every cross-partition ``CZ`` or ``CX``
+                gate via its exact 6-channel local quasiprobability decomposition
+                (:math:`\gamma = 3` per cut):
 
-        .. math::
-            \mathcal{U}_{\mathrm{CZ}}(
-ho) = \sum_{k=1}^{6} c_k \,
-            (\mathcal{E}_{A,k} \otimes \mathcal{E}_{B,k})(
-ho), \qquad
-            \sum_{k=1}^{6} |c_k| = 3.
+                .. math::
+                    \mathcal{U}_{\mathrm{CZ}}(
+        ho) = \sum_{k=1}^{6} c_k \,
+                    (\mathcal{E}_{A,k} \otimes \mathcal{E}_{B,k})(
+        ho), \qquad
+                    \sum_{k=1}^{6} |c_k| = 3.
 
-        Executes the :math:`n_A`-qubit and :math:`n_B`-qubit subcircuits
-        completely independently and reconstructs the exact global expectation
-        :math:`\langle O_A \otimes O_B 
-angle` to machine precision.
+                Executes the :math:`n_A`-qubit and :math:`n_B`-qubit subcircuits
+                completely independently and reconstructs the exact global expectation
+                :math:`\langle O_A \otimes O_B
+        angle` to machine precision.
         """
         from itertools import product as _it_product
-        from ..ir.observables import _pauli_terms, _pauli_sites
+
+        from ..ir.observables import _pauli_sites, _pauli_terms
         from ..sim.dense import _numpy_gate_matrix
 
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
@@ -2245,7 +2412,8 @@ angle` to machine precision.
             else:
                 if len(qs) != 2 or op.name not in ("cz", "cx"):
                     raise ValidationError(
-                        f"cut_and_evaluate supports cross-partition CZ and CX gates; got {op.name!r}."
+                        f"cut_and_evaluate supports cross-partition CZ and CX gates; "
+                        f"got {op.name!r}."
                     )
                 q0, q1 = qs
                 if op.name == "cx":
@@ -2259,7 +2427,9 @@ angle` to machine precision.
 
         num_cuts = len(cut_positions)
         if num_cuts > 4:
-            raise ValidationError(f"cut_and_evaluate caps exact enumeration at 4 cuts (got {num_cuts}).")
+            raise ValidationError(
+                f"cut_and_evaluate caps exact enumeration at 4 cuts (got {num_cuts})."
+            )
 
         obs = self.observables[0]
         terms = list(_pauli_terms(obs))
@@ -2283,7 +2453,13 @@ angle` to machine precision.
             sites = _pauli_sites(t)
             sites_a = [(map_a[q], ch) for q, ch in sites if q in part_a_set]
             sites_b = [(map_b[q], ch) for q, ch in sites if q not in part_a_set]
-            term_ops.append((coeff, _local_pauli_op(len(part_a), sites_a), _local_pauli_op(len(part_b), sites_b)))
+            term_ops.append(
+                (
+                    coeff,
+                    _local_pauli_op(len(part_a), sites_a),
+                    _local_pauli_op(len(part_b), sites_b),
+                )
+            )
 
         u_i = np.eye(2, dtype=np.complex128)
         u_z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
@@ -2312,7 +2488,9 @@ angle` to machine precision.
         def _apply_mz_dm(rho: np.ndarray, q: int, n_sub: int) -> np.ndarray:
             return _apply_1q_dm(rho, p0_m, q, n_sub) - _apply_1q_dm(rho, p1_m, q, n_sub)
 
-        def _apply_gate_dm(rho: np.ndarray, mat: np.ndarray, qs: tuple[int, ...], n_sub: int) -> np.ndarray:
+        def _apply_gate_dm(
+            rho: np.ndarray, mat: np.ndarray, qs: tuple[int, ...], n_sub: int
+        ) -> np.ndarray:
             dim_s = 1 << n_sub
             k_ar = len(qs)
             u_t = mat.reshape((2,) * k_ar + (2,) * k_ar)
@@ -2324,7 +2502,9 @@ angle` to machine precision.
             t = np.moveaxis(t, list(range(k_ar)), bra_axes)
             return t.reshape(dim_s, dim_s)
 
-        def _run_partition(part_map: dict[int, int], n_sub: int, is_a: bool, cut_choices: tuple[int, ...]) -> np.ndarray:
+        def _run_partition(
+            part_map: dict[int, int], n_sub: int, is_a: bool, cut_choices: tuple[int, ...]
+        ) -> np.ndarray:
             dim_s = 1 << n_sub
             rho = np.zeros((dim_s, dim_s), dtype=np.complex128)
             rho[0, 0] = 1.0
@@ -2374,7 +2554,7 @@ angle` to machine precision.
             "exact_value": exact_val,
             "abs_error": float(abs(reconstructed - exact_val)),
             "num_cuts": num_cuts,
-            "sampling_overhead_gamma": float(3.0 ** num_cuts),
+            "sampling_overhead_gamma": float(3.0**num_cuts),
             "num_subcircuit_pairs": n_pairs,
             "partition_a": part_a,
             "partition_b": part_b,
@@ -2407,9 +2587,7 @@ angle` to machine precision.
             "ionq_aria": ("rx", "ry", "rz", "cx"),
         }
         if target_norm not in basis_map:
-            raise ValidationError(
-                f"Unknown target {target!r}; expected one of {tuple(basis_map)}."
-            )
+            raise ValidationError(f"Unknown target {target!r}; expected one of {tuple(basis_map)}.")
         if self.circuit.has_effects or self.circuit.has_runtime_control:
             raise ValidationError("transpile_for_target requires a pure unitary circuit.")
 
@@ -2447,7 +2625,13 @@ angle` to machine precision.
                 out = out.rz(ps[0], qs[0])
             elif name == "rx":
                 if target_norm == "ibm_heron":
-                    out = out.rz(half_pi, qs[0]).sx(qs[0]).rz(ps[0] + pi_val, qs[0]).sx(qs[0]).rz(half_pi, qs[0])
+                    out = (
+                        out.rz(half_pi, qs[0])
+                        .sx(qs[0])
+                        .rz(ps[0] + pi_val, qs[0])
+                        .sx(qs[0])
+                        .rz(half_pi, qs[0])
+                    )
                 else:
                     out = out.rx(ps[0], qs[0])
             elif name == "ry":
@@ -2534,7 +2718,6 @@ angle` to machine precision.
             "audit_passed": audit_passed,
         }
 
-
     def optimize_circuit(
         self,
         *,
@@ -2582,7 +2765,7 @@ angle` to machine precision.
             out_ops: list[Operation] = []
             last_on_qubit: dict[int, int] = {}
 
-            def _rebuild_last():
+            def _rebuild_last(out_ops=out_ops, last_on_qubit=last_on_qubit):
                 last_on_qubit.clear()
                 for idx_o, o in enumerate(out_ops):
                     for q in o.qubits:
@@ -2614,7 +2797,9 @@ angle` to machine precision.
                                 _rebuild_last()
                                 changed = True
                                 continue
-                            if (name in self_inverse_1q and pname == name) or ((pname, name) in adj_pairs):
+                            if (name in self_inverse_1q and pname == name) or (
+                                (pname, name) in adj_pairs
+                            ):
                                 out_ops.pop(prev_idx)
                                 _rebuild_last()
                                 changed = True
@@ -2683,14 +2868,14 @@ angle` to machine precision.
             "audit_passed": audit_ok,
         }
 
-
     def hessian(
         self,
         param_values: Any,
         *,
         eps: float = 1e-5,
     ) -> np.ndarray:
-        """Compute second-order Hessian d^2<O>/dtheta_i dtheta_j via central differences of exact analytic gradients.
+        """Compute second-order Hessian d^2<O>/dtheta_i dtheta_j via central differences of exact
+        analytic gradients.
 
         Handles arbitrary shared and composite parameter expressions (e.g., ``ry(a + b)``)
         uniformly across Qiskit, PennyLane, Cirq, OpenQASM 3, PyTorch, JAX, dense, and MPS
@@ -2713,7 +2898,7 @@ angle` to machine precision.
         # Central difference of exact analytic gradient: handles arbitrary composite expressions
         # (e.g. ry(a + b), shared parameters) with O(eps^2) accuracy and only 2*P gradient calls.
         if eps <= 0.0:
-            raise ValidationError('eps must be positive.')
+            raise ValidationError("eps must be positive.")
         cols = []
         for j in range(n_p):
             t_p = theta.copy()
@@ -2751,9 +2936,7 @@ angle` to machine precision.
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
         if arr.ndim != 2:
-            raise ValidationError(
-                f"param_batch must be 2D (B, P), got shape {arr.shape}."
-            )
+            raise ValidationError(f"param_batch must be 2D (B, P), got shape {arr.shape}.")
         if arr.shape[1] != len(self.free_parameters):
             raise ValidationError(
                 f"Expected {len(self.free_parameters)} parameters per row, got {arr.shape[1]}."
@@ -2804,10 +2987,18 @@ def audit_conversion(
         raise ValidationError("min_cosine_similarity must be in [-1.0, 1.0].")
 
     bridge_a = UniversalHybridBridge(
-        source_a, observable, parameters=parameters_a, backend=backend, max_bond_dimension=max_bond_dimension
+        source_a,
+        observable,
+        parameters=parameters_a,
+        backend=backend,
+        max_bond_dimension=max_bond_dimension,
     )
     bridge_b = UniversalHybridBridge(
-        source_b, observable, parameters=parameters_b, backend=backend, max_bond_dimension=max_bond_dimension
+        source_b,
+        observable,
+        parameters=parameters_b,
+        backend=backend,
+        max_bond_dimension=max_bond_dimension,
     )
 
     if bridge_a.circuit.num_qubits != bridge_b.circuit.num_qubits:
@@ -2842,17 +3033,15 @@ def audit_conversion(
 
     min_cos = float(np.min(cos_sims))
     mean_cos = float(np.mean(cos_sims))
-    passed = (
-        max_fwd_err <= atol_val
-        and max_grad_err <= atol_val
-        and min_cos >= min_cos_val
-    )
+    passed = max_fwd_err <= atol_val and max_grad_err <= atol_val and min_cos >= min_cos_val
 
     details = tuple(
         {
             "sample_index": i,
             "forward_abs_error": float(fwd_errors[i]),
-            "grad_max_abs_error": float(np.max(np.abs(grads_a[i] - grads_b[i]))) if num_params else 0.0,
+            "grad_max_abs_error": float(np.max(np.abs(grads_a[i] - grads_b[i])))
+            if num_params
+            else 0.0,
             "grad_cosine_similarity": cos_sims[i],
         }
         for i in range(num_samples)

@@ -173,9 +173,7 @@ def _resolve_bipartition(
                 raise ValidationError(f"Qubit index must be an integer; got {q!r}.")
             qi = int(q)
             if qi < 0 or qi >= n_qubits:
-                raise ValidationError(
-                    f"Qubit index {qi} out of range for {n_qubits}-qubit system."
-                )
+                raise ValidationError(f"Qubit index {qi} out of range for {n_qubits}-qubit system.")
             if qi in seen:
                 raise ValidationError(f"Duplicate qubit index {qi} in subsystem_a.")
             seen.add(qi)
@@ -185,9 +183,7 @@ def _resolve_bipartition(
 
     resolved_cut = n_qubits // 2 if cut is None else _validate_positive_int(cut, "cut")
     if resolved_cut < 1 or resolved_cut >= n_qubits:
-        raise ValidationError(
-            f"cut must satisfy 1 <= cut <= {n_qubits - 1}; got {resolved_cut}."
-        )
+        raise ValidationError(f"cut must satisfy 1 <= cut <= {n_qubits - 1}; got {resolved_cut}.")
     return tuple(range(resolved_cut)), tuple(range(resolved_cut, n_qubits))
 
 
@@ -207,14 +203,10 @@ def _extract_pure_state(
     else:
         vec = _to_complex_array(state, "state")
         if vec.ndim != 1:
-            raise ValidationError(
-                f"Pure statevector must be 1D; got array of shape {vec.shape}."
-            )
+            raise ValidationError(f"Pure statevector must be 1D; got array of shape {vec.shape}.")
         dim = vec.shape[0]
         if not _is_power_of_two(dim):
-            raise ValidationError(
-                f"Statevector length must be a power of 2 (>= 2); got {dim}."
-            )
+            raise ValidationError(f"Statevector length must be a power of 2 (>= 2); got {dim}.")
         n_qubits = int(dim.bit_length() - 1)
 
     if not np.all(np.isfinite(vec)):
@@ -273,9 +265,7 @@ def _extract_density_matrix(
 
     if arr.ndim == 1:
         if arr.shape[0] < 2:
-            raise ValidationError(
-                f"Statevector must have dimension >= 2; got shape {arr.shape}."
-            )
+            raise ValidationError(f"Statevector must have dimension >= 2; got shape {arr.shape}.")
         if not np.all(np.isfinite(arr)):
             raise ValidationError("Statevector contains NaN or Inf values.")
         norm = float(np.linalg.norm(arr))
@@ -297,9 +287,7 @@ def _validate_priors(priors: Sequence[float] | None, count: int) -> np.ndarray:
         return np.full(count, 1.0 / count, dtype=np.float64)
     arr = _to_real_array(priors, "priors")
     if arr.ndim != 1 or arr.shape[0] != count:
-        raise ValidationError(
-            f"priors must have length {count}; got shape {arr.shape}."
-        )
+        raise ValidationError(f"priors must have length {count}; got shape {arr.shape}.")
     if not np.all(np.isfinite(arr)):
         raise ValidationError("priors contains NaN or Inf values.")
     if np.any(arr < 0.0):
@@ -553,9 +541,7 @@ def compress_state_adaptive(
     if min_k > cap_k:
         raise ValidationError(f"min_rank ({min_k}) cannot exceed max_rank ({cap_k}).")
 
-    orig_report = _build_spectrum_report(
-        n_qubits, sub_a, sub_b, s, log_base=base, rank_tol=tol
-    )
+    orig_report = _build_spectrum_report(n_qubits, sub_a, sub_b, s, log_base=base, rank_tol=tol)
     probs = orig_report.schmidt_probabilities
     cum_weights = np.cumsum(probs)
 
@@ -578,9 +564,7 @@ def compress_state_adaptive(
     s_k = (s[:kept_rank] / np.sqrt(kept_weight)).astype(np.float64)
     vh_k = vh[:kept_rank, :].copy()
 
-    compressed_vec = _reconstruct_from_bipartite_svd(
-        u_k, s_k, vh_k, n_qubits, sub_a, sub_b
-    )
+    compressed_vec = _reconstruct_from_bipartite_svd(u_k, s_k, vh_k, n_qubits, sub_a, sub_b)
     overlap = np.vdot(vec, compressed_vec)
     achieved_fidelity = float(np.clip(np.real(overlap * np.conj(overlap)), 0.0, 1.0))
 
@@ -592,9 +576,7 @@ def compress_state_adaptive(
 
     compression_ratio = float(max_possible_rank / kept_rank)
     retained_rank_fraction = float(kept_rank / max_possible_rank)
-    entropy_reduction = float(
-        orig_report.von_neumann_entropy - comp_report.von_neumann_entropy
-    )
+    entropy_reduction = float(orig_report.von_neumann_entropy - comp_report.von_neumann_entropy)
     met_target = bool(achieved_fidelity >= fid_target - 1e-12)
 
     return QIBCompressionReport(
@@ -683,7 +665,9 @@ class QuantumInformationBottleneck:
 
     @staticmethod
     def renyi2_entropy(rho: np.ndarray, *, log_base: float = 2.0) -> float:
-        """Compute the Renyi-2 collision entropy :math:`S_2(\\rho) = -\\log_b \\mathrm{Tr}(\\rho^2)`."""
+        """Compute the Renyi-2 collision entropy :math:`S_2(\\rho) = -\\log_b
+        \\mathrm{Tr}(\\rho^2)`.
+        """
         base = _validate_log_base(log_base)
         mat = _validate_density_matrix(rho)
         evals = np.linalg.eigvalsh(mat)
@@ -780,7 +764,9 @@ class QuantumInformationBottleneck:
         try:
             items = list(bindings_list)
         except TypeError as exc:
-            raise ValidationError("bindings_list must be a sequence of binding mappings or None.") from exc
+            raise ValidationError(
+                "bindings_list must be a sequence of binding mappings or None."
+            ) from exc
         if len(items) != count:
             raise ValidationError(
                 f"bindings_list length ({len(items)}) must match states length ({count})."
@@ -808,7 +794,9 @@ class QuantumInformationBottleneck:
         try:
             state_items = list(states)
         except TypeError as exc:
-            raise ValidationError("states must be a non-empty sequence of states or circuits.") from exc
+            raise ValidationError(
+                "states must be a non-empty sequence of states or circuits."
+            ) from exc
         if not state_items:
             raise ValidationError("states must be non-empty.")
 
@@ -817,7 +805,7 @@ class QuantumInformationBottleneck:
 
         rhos: list[np.ndarray] = []
         dim: int | None = None
-        for item, bind in zip(state_items, bindings):
+        for item, bind in zip(state_items, bindings, strict=False):
             rho, _ = _extract_density_matrix(item, bindings=bind)
             if dim is None:
                 dim = rho.shape[0]
@@ -829,7 +817,7 @@ class QuantumInformationBottleneck:
 
         rho_avg = np.zeros((dim, dim), dtype=np.complex128)
         cond_entropy = 0.0
-        for p_x, rho_x in zip(probs, rhos):
+        for p_x, rho_x in zip(probs, rhos, strict=False):
             if p_x <= 0.0:
                 continue
             rho_avg = rho_avg + p_x * rho_x
@@ -853,7 +841,9 @@ class QuantumInformationBottleneck:
         try:
             state_items = list(states)
         except TypeError as exc:
-            raise ValidationError("states must be a non-empty sequence of states or circuits.") from exc
+            raise ValidationError(
+                "states must be a non-empty sequence of states or circuits."
+            ) from exc
         if not state_items:
             raise ValidationError("states must be non-empty.")
 
@@ -867,7 +857,7 @@ class QuantumInformationBottleneck:
         expected_dim: int | None = None
         sub_a_resolved: tuple[int, ...] | None = None
 
-        for item, bind in zip(state_items, bindings):
+        for item, bind in zip(state_items, bindings, strict=False):
             rho, _ = _extract_density_matrix(item, bindings=bind)
             dim = rho.shape[0]
             if not _is_power_of_two(dim):
@@ -922,7 +912,9 @@ class QuantumInformationBottleneck:
         try:
             state_items = list(states)
         except TypeError as exc:
-            raise ValidationError("states must be a non-empty sequence of states or circuits.") from exc
+            raise ValidationError(
+                "states must be a non-empty sequence of states or circuits."
+            ) from exc
         if not state_items:
             raise ValidationError("states must be non-empty.")
         bindings = self._prepare_bindings(len(state_items), bindings_list)
@@ -939,7 +931,7 @@ class QuantumInformationBottleneck:
                 log_base=self.log_base,
                 rank_tol=self.rank_tol,
             )
-            for item, bind in zip(state_items, bindings)
+            for item, bind in zip(state_items, bindings, strict=False)
         ]
         return tuple(reports)
 
@@ -965,7 +957,9 @@ class QuantumInformationBottleneck:
         try:
             state_items = list(states)
         except TypeError as exc:
-            raise ValidationError("states must be a non-empty sequence of states or circuits.") from exc
+            raise ValidationError(
+                "states must be a non-empty sequence of states or circuits."
+            ) from exc
         if not state_items:
             raise ValidationError("states must be non-empty.")
         if not isinstance(pareto_only, bool):
@@ -979,7 +973,7 @@ class QuantumInformationBottleneck:
         all_pure = True
         extracted_rhos: list[np.ndarray] = []
         dim: int | None = None
-        for item, bind in zip(state_items, bindings):
+        for item, bind in zip(state_items, bindings, strict=False):
             rho, is_pure = _extract_density_matrix(item, bindings=bind)
             if dim is None:
                 dim = rho.shape[0]
@@ -1004,7 +998,7 @@ class QuantumInformationBottleneck:
 
             pure_vecs = [
                 _extract_pure_state(item, bindings=bind)[0]
-                for item, bind in zip(state_items, bindings)
+                for item, bind in zip(state_items, bindings, strict=False)
             ]
             svds = [_bipartite_svd(vec, n_qubits, sub_a, sub_b) for vec in pure_vecs]
 
@@ -1012,7 +1006,7 @@ class QuantumInformationBottleneck:
                 comp_states: list[np.ndarray] = []
                 mean_fid = 0.0
                 mean_ent = 0.0
-                for p_x, vec, (u, s, vh) in zip(probs, pure_vecs, svds):
+                for p_x, vec, (u, s, vh) in zip(probs, pure_vecs, svds, strict=False):
                     w_k = float(np.sum(s[:k] * s[:k]))
                     if w_k <= _PROB_TOL:
                         s_k = np.zeros(k, dtype=np.float64)
@@ -1058,7 +1052,7 @@ class QuantumInformationBottleneck:
                 comp_rhos: list[np.ndarray] = []
                 mean_fid = 0.0
                 mean_ent = 0.0
-                for p_x, rho_x, (evals, evecs) in zip(probs, extracted_rhos, eigs):
+                for p_x, rho_x, (evals, evecs) in zip(probs, extracted_rhos, eigs, strict=False):
                     order_desc = np.argsort(evals)[::-1]
                     top_idx = order_desc[:k]
                     top_vals = np.clip(evals[top_idx], 0.0, None)
@@ -1098,7 +1092,8 @@ class QuantumInformationBottleneck:
                     )
                 )
 
-        # Sort by ascending rate_bits (and rank) and identify Pareto-optimal frontier in (rate, distortion).
+        # Sort by ascending rate_bits (and rank) and identify Pareto-optimal frontier in (rate,
+        # distortion).
         raw_points.sort(key=lambda pt: (pt.rate_bits, pt.rank))
         marked: list[ParetoPoint] = []
         best_distortion = float("inf")
@@ -1137,7 +1132,9 @@ class QuantumInformationBottleneck:
         try:
             items = list(ranks)
         except TypeError as exc:
-            raise ValidationError("ranks must be a non-empty sequence of positive integers.") from exc
+            raise ValidationError(
+                "ranks must be a non-empty sequence of positive integers."
+            ) from exc
         if not items:
             raise ValidationError("ranks must be non-empty.")
         validated = sorted({_validate_positive_int(r, "rank", max_value=max_rank) for r in items})
@@ -1166,7 +1163,9 @@ class QuantumInformationBottleneck:
         try:
             points = list(frontier)
         except TypeError as exc:
-            raise ValidationError("frontier must be a non-empty sequence of ParetoPoint instances.") from exc
+            raise ValidationError(
+                "frontier must be a non-empty sequence of ParetoPoint instances."
+            ) from exc
         if not points or not all(isinstance(pt, ParetoPoint) for pt in points):
             raise ValidationError("frontier must be a non-empty sequence of ParetoPoint instances.")
         if objective not in ("rd", "ib"):

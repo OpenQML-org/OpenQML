@@ -236,16 +236,18 @@ def test_large_numpy_contraction_uses_bounded_tiles_and_preserves_batched_matric
 def test_opt_in_statevector_policy_uses_memory_budget_without_relaxing_it(
     budget, batch, cap, expected
 ):
-    options = oq.ExecutionOptions.for_statevector(budget, batch_size=batch, max_qubits=cap, seed=7)
+    with oq.compute_context(policy=oq.ComputePolicy()):
+        options = oq.ExecutionOptions.for_statevector(
+            budget, batch_size=batch, max_qubits=cap, seed=7
+        )
+        defaults = oq.ExecutionOptions()
     if not (
         options.max_qubits == expected and options.max_memory_mb == budget and options.seed == 7
     ):
         pytest.fail("Unexpected result.")
     if not (4 * 16 * batch * 2**expected <= budget * 2**20):
         pytest.fail("Unexpected result.")
-    if not (
-        oq.ExecutionOptions().max_qubits is None and oq.ExecutionOptions().max_memory_mb == 256
-    ):
+    if not (defaults.max_qubits is None and defaults.max_memory_mb == 256):
         pytest.fail("Unexpected result.")
 
 
