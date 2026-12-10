@@ -136,6 +136,7 @@ jobs:
           python - <<'PY'
           import hashlib
           import importlib.metadata
+          import math
           import pathlib
           import subprocess
           import sys
@@ -171,11 +172,21 @@ jobs:
                       raise SystemExit(f'Missing installed source: {target}.')
                   if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(target.read_bytes()).digest():
                       raise SystemExit(f'Installed source differs from checkout: {source}.')
-          paths = [[[-.1], [.2]], [[-.1], [-.2]], [[.1], [.3]], [[.1], [-.1]]]
-          nodes = [[0, 1, 0], [0, 1, 1], [0, 2, 2], [0, 2, 3]]
-          tree = oq.finance.ScenarioTreePlan(paths, nodes)
-          result = tree.rollout([[.5], [.6], [.4]], [.2, .3, .25, .25], budget=.5)
-          if result.terminal_wealth.shape != (4,) or not result.risk.value < 1:
-              raise SystemExit('Installed scenario tree returned an invalid result.')
+          import numpy as np
+          from openqml.finance.credit_risk import HestonCOSParams, HestonCOSPricer
+          from openqml.sim.sparse_pauli import fast_hadamard_transform
+
+          bell = oq.statevector(oq.Circuit(2).h(0).cx(0, 1), backend='numpy')
+          np.testing.assert_allclose(bell, [2 ** -.5, 0, 0, 2 ** -.5], atol=1e-14, rtol=0)
+          np.testing.assert_array_equal(
+              fast_hadamard_transform(np.arange(4.0), normalize='none'), [6, -2, -4, 0],
+          )
+          params = HestonCOSParams()
+          pricer = HestonCOSPricer(params)
+          call = pricer.price(100.0, 105.0, 1.0, 'call').price
+          put = pricer.price(100.0, 105.0, 1.0, 'put').price
+          parity = 100.0 * math.exp(-params.q) - 105.0 * math.exp(-params.r)
+          if not (0 < call < 100 and 0 < put < 105 and abs(call - put - parity) <= 1e-11):
+              raise SystemExit('Installed Heston COS pricer returned an invalid result.')
           print(f'Published openqml {version} verified')
           PY
