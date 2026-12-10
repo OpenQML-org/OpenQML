@@ -4114,26 +4114,20 @@ def _nqs_rbm_log_ratio_kernel(
         den = tl.where(swap_xy, abs_y, abs_x)
         u = num / tl.where(den > 0.0, den, 1.0)
         # Stage 2 reduction: u in [0, 1] -> t in [-0.26795, 0.26795]
-        sqrt3 = 1.7320508075688772
-        hi_u = u > 0.2679491924311227
-        t = tl.where(hi_u, (sqrt3 * u - 1.0) / (u + sqrt3), u)
+        one = tl.full((), 1.0, tl.float64)
+        sqrt3 = tl.full((), 1.7320508075688772, tl.float64)
+        pi = tl.full((), 3.141592653589793, tl.float64)
+        hi_u = u > 2.0 - sqrt3
+        t = tl.where(hi_u, (sqrt3 * u - one) / (u + sqrt3), u)
         t2 = t * t
         # Horner evaluation of odd Taylor series up to t^23 (error < 3e-15 on |t| <= 0.268)
-        poly = 1.0 / 23.0
-        poly = -1.0 / 21.0 + t2 * poly
-        poly = 1.0 / 19.0 + t2 * poly
-        poly = -1.0 / 17.0 + t2 * poly
-        poly = 1.0 / 15.0 + t2 * poly
-        poly = -1.0 / 13.0 + t2 * poly
-        poly = 1.0 / 11.0 + t2 * poly
-        poly = -1.0 / 9.0 + t2 * poly
-        poly = 1.0 / 7.0 + t2 * poly
-        poly = -1.0 / 5.0 + t2 * poly
-        poly = 1.0 / 3.0 + t2 * poly
-        at = t * (1.0 - t2 * poly)
-        at = tl.where(hi_u, at + 0.5235987755982989, at)
-        at = tl.where(swap_xy, 1.5707963267948966 - at, at)
-        at = tl.where(vr < 0.0, 3.141592653589793 - at, at)
+        poly = one / 23.0
+        for degree in tl.static_range(21, 2, -2):
+            poly = one / degree - t2 * poly
+        at = t * (one - t2 * poly)
+        at = tl.where(hi_u, at + pi / 6.0, at)
+        at = tl.where(swap_xy, pi / 2.0 - at, at)
+        at = tl.where(vr < 0.0, pi - at, at)
         at = tl.where(vi < 0.0, -at, at)
         at = tl.where((vr == 0.0) & (vi == 0.0), 0.0, at)
         ni = szi + at

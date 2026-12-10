@@ -124,6 +124,27 @@ def test_device_ising_diagonal_matches_cpu():
     np.testing.assert_allclose(got.cpu().numpy(), expected, rtol=0.0, atol=1e-12)
 
 
+def test_device_nqs_log_cosh_ratio_preserves_double_precision():
+    torch, device = _runtime()
+    import numpy as np
+
+    from openqml.sim._triton_kernels import _nqs_rbm_log_ratio_kernel
+
+    rng = np.random.default_rng(4)
+    batch, width = 3, 139
+    theta = 0.15 * (rng.normal(size=(batch, width)) + 1j * rng.normal(size=(batch, width)))
+    delta = 0.03 * (rng.normal(size=theta.shape) + 1j * rng.normal(size=theta.shape))
+    old = np.log(2.0 * np.cosh(theta))
+    arrays = (theta.real, theta.imag, old.real, old.imag, delta.real, delta.imag)
+    tensors = [torch.as_tensor(np.ascontiguousarray(a), device=device) for a in arrays]
+    real = torch.empty(batch, device=device, dtype=torch.float64)
+    imag = torch.empty_like(real)
+    _nqs_rbm_log_ratio_kernel[(batch,)](*tensors, real, imag, width, BLOCK_H=128, num_warps=4)
+    actual = torch.complex(real, imag).cpu().numpy()
+    expected = (np.log(2.0 * np.cosh(theta + delta)) - old).sum(axis=1)
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-12)
+
+
 @pytest.mark.parametrize("precision", ["complex64", "complex128"])
 @pytest.mark.parametrize("wires", [(2,), (4, 0), (2, 0, 3)])
 def test_gate_kernel_matches_portable_complex_vjp(wires, precision):
