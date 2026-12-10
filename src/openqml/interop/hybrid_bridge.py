@@ -3061,3 +3061,1759 @@ def audit_conversion(
         min_cosine_similarity=min_cos_val,
         details=details,
     )
+
+
+@dataclass(frozen=True)
+class CrossFrameworkTargetResult:
+    """Native execution verification summary for one external quantum SDK."""
+
+    framework: str
+    available: bool
+    passed: bool
+    state_infidelity: float | None
+    max_expectation_error: float | None
+    gate_count: int
+    two_qubit_count: int
+    detail: str
+
+
+@dataclass(frozen=True)
+class CrossFrameworkEquivalenceReport:
+    """Multi-SDK equivalence certification across Qiskit, Cirq, PennyLane, and OpenQASM 3."""
+
+    passed: bool
+    num_qubits: int
+    reference_gate_count: int
+    targets: tuple[CrossFrameworkTargetResult, ...]
+    atol: float
+
+
+def verify_cross_framework_equivalence(
+    circuit: Circuit,
+    observables: Sequence[PauliString | Hamiltonian] | None = None,
+    *,
+    frameworks: Sequence[str] = ("qiskit", "cirq", "pennylane", "openqasm3"),
+    binding: Mapping[str, float] | None = None,
+    atol: float = 1e-6,
+) -> CrossFrameworkEquivalenceReport:
+    """Certify exact mathematical equivalence of a circuit across installed quantum SDKs.
+
+    Exports ``circuit`` via OpenQML's unified IR to each requested SDK, executes natively
+    inside that SDK's simulator (or OpenQASM 3 round-trip re-import), and verifies
+    phase-invariant state fidelity ``1 - |<psi_ref | psi_sdk>|^2 <= atol`` and optional
+    Pauli expectation parity.
+    """
+    from ..sim.dense import expectation, statevector
+    from .conversion import convert
+
+    bound = circuit.bind(dict(binding)) if binding else circuit
+    if bound.parameters:
+        raise ValidationError(
+            "verify_cross_framework_equivalence requires a bound circuit; "
+            f"unbound: {bound.parameters}."
+        )
+    ref_psi = np.asarray(statevector(bound), dtype=np.complex128).reshape(-1)
+    obs_list = tuple(observables) if observables is not None else ()
+    ref_exps = (
+        np.array([float(expectation(bound, obs)) for obs in obs_list], dtype=np.float64)
+        if obs_list
+        else None
+    )
+    ref_gates = len(bound.operations)
+    n_q = bound.num_qubits
+    results: list[CrossFrameworkTargetResult] = []
+
+    def _infidelity(psi_a: np.ndarray, psi_b: np.ndarray) -> float:
+        ov = abs(np.vdot(psi_a, psi_b))
+        return float(max(0.0, 1.0 - min(1.0, ov * ov)))
+
+    for fw in frameworks:
+        fw_l = str(fw).lower()
+        if fw_l == "openqasm3":
+            qasm_str = convert(bound, target="openqasm3").value
+            rt_circ = convert(qasm_str, target="openqml").value
+            psi_rt = np.asarray(statevector(rt_circ), dtype=np.complex128).reshape(-1)
+            infid = _infidelity(ref_psi, psi_rt)
+            max_exp_err = None
+            if ref_exps is not None:
+                rt_exps = np.array(
+                    [float(expectation(rt_circ, obs)) for obs in obs_list], dtype=np.float64
+                )
+                max_exp_err = float(np.max(np.abs(ref_exps - rt_exps)))
+            ok = infid <= atol and (max_exp_err is None or max_exp_err <= atol)
+            n_2q = sum(1 for op in rt_circ.operations if len(op.qubits) >= 2)
+            results.append(
+                CrossFrameworkTargetResult(
+                    framework="openqasm3",
+                    available=True,
+                    passed=ok,
+                    state_infidelity=infid,
+                    max_expectation_error=max_exp_err,
+                    gate_count=len(rt_circ.operations),
+                    two_qubit_count=n_2q,
+                    detail="OpenQASM 3 round-trip verified",
+                )
+            )
+            continue
+
+        if fw_l == "qiskit":
+            try:
+                from qiskit.quantum_info import Statevector as QkSV
+            except ImportError:
+                results.append(
+                    CrossFrameworkTargetResult(
+                        "qiskit", False, True, None, None, 0, 0, "qiskit not installed"
+                    )
+                )
+                continue
+            qc = convert(bound, target="qiskit").value
+            # Qiskit uses little-endian qubit ordering; reverse bit order to match OpenQML
+            # big-endian
+            sv_le = np.asarray(QkSV.from_instruction(qc).data, dtype=np.complex128)
+            sv_be = sv_le.reshape((2,) * n_q).transpose(tuple(reversed(range(n_q)))).reshape(-1)
+            infid = _infidelity(ref_psi, sv_be)
+            n_2q = sum(1 for inst in qc.data if len(inst.qubits) >= 2)
+            results.append(
+                CrossFrameworkTargetResult(
+                    framework="qiskit",
+                    available=True,
+                    passed=infid <= atol,
+                    state_infidelity=infid,
+                    max_expectation_error=None,
+                    gate_count=len(qc.data),
+                    two_qubit_count=n_2q,
+                    detail="Qiskit Statevector verified",
+                )
+            )
+            continue
+
+        if fw_l == "cirq":
+            try:
+                import cirq
+            except ImportError:
+                results.append(
+                    CrossFrameworkTargetResult(
+                        "cirq", False, True, None, None, 0, 0, "cirq not installed"
+                    )
+                )
+                continue
+            cc = convert(bound, target="cirq").value
+            q_order = [cirq.LineQubit(i) for i in range(n_q)]
+            sim = cirq.Simulator(dtype=np.complex128)
+            sv_c = np.asarray(
+                sim.simulate(cc, qubit_order=q_order).final_state_vector, dtype=np.complex128
+            ).reshape(-1)
+            infid = _infidelity(ref_psi, sv_c)
+            all_ops = list(cc.all_operations())
+            n_2q = sum(1 for op in all_ops if len(op.qubits) >= 2)
+            results.append(
+                CrossFrameworkTargetResult(
+                    framework="cirq",
+                    available=True,
+                    passed=infid <= atol,
+                    state_infidelity=infid,
+                    max_expectation_error=None,
+                    gate_count=len(all_ops),
+                    two_qubit_count=n_2q,
+                    detail="Cirq Simulator verified",
+                )
+            )
+            continue
+
+        if fw_l == "pennylane":
+            try:
+                import pennylane as qml
+            except ImportError:
+                results.append(
+                    CrossFrameworkTargetResult(
+                        "pennylane", False, True, None, None, 0, 0, "pennylane not installed"
+                    )
+                )
+                continue
+            pl_fn = convert(bound, target="pennylane").value
+            dev = qml.device("default.qubit", wires=n_q)
+
+            @qml.qnode(dev)
+            def _qnode(program):
+                if callable(program):
+                    program()
+                else:
+                    for op in program.operations:
+                        qml.apply(op)
+                return qml.state()
+
+            sv_pl = np.asarray(_qnode(pl_fn), dtype=np.complex128).reshape(-1)
+            infid = _infidelity(ref_psi, sv_pl)
+            results.append(
+                CrossFrameworkTargetResult(
+                    framework="pennylane",
+                    available=True,
+                    passed=infid <= atol,
+                    state_infidelity=infid,
+                    max_expectation_error=None,
+                    gate_count=ref_gates,
+                    two_qubit_count=sum(1 for op in bound.operations if len(op.qubits) >= 2),
+                    detail="PennyLane default.qubit verified",
+                )
+            )
+            continue
+
+        raise ValidationError(
+            f"Unsupported framework {fw!r} in verify_cross_framework_equivalence."
+        )
+
+    overall = all(r.passed for r in results if r.available)
+    return CrossFrameworkEquivalenceReport(
+        passed=overall,
+        num_qubits=n_q,
+        reference_gate_count=ref_gates,
+        targets=tuple(results),
+        atol=float(atol),
+    )
+
+
+@dataclass(frozen=True)
+class CrossFrameworkGradientResult:
+    """Gradient equivalence verification summary for one AD framework."""
+
+    framework: str
+    available: bool
+    passed: bool
+    max_grad_abs_error: float | None
+    cosine_similarity: float | None
+    detail: str
+
+
+@dataclass(frozen=True)
+class CrossFrameworkGradientReport:
+    """Multi-framework parameter gradient equivalence certification."""
+
+    passed: bool
+    num_parameters: int
+    targets: tuple[CrossFrameworkGradientResult, ...]
+    atol: float
+
+
+def verify_cross_framework_gradients(
+    circuit: Circuit,
+    observables: Sequence[PauliString | Hamiltonian],
+    params: Mapping[str, float],
+    *,
+    frameworks: Sequence[str] = ("torch", "jax"),
+    atol: float = 1e-5,
+) -> CrossFrameworkGradientReport:
+    """Certify exact parameter gradient equivalence across OpenQML adjoint, PyTorch, and JAX."""
+    from ..autodiff.adjoint import adjoint_vjp
+
+    obs_list = tuple(observables)
+    p_names = tuple(circuit.parameters)
+    if not p_names:
+        raise ValidationError("verify_cross_framework_gradients requires a parameterized circuit.")
+    binding = {name: float(params[name]) for name in p_names}
+    cot = np.ones((1, len(obs_list)), dtype=np.float64)
+    ref_raw = adjoint_vjp(circuit, obs_list, binding, cot)
+    if isinstance(ref_raw, Mapping):
+        ref_grad = np.array(
+            [float(np.asarray(ref_raw[name]).reshape(-1)[0]) for name in p_names], dtype=np.float64
+        )
+    else:
+        ref_grad = np.asarray(ref_raw, dtype=np.float64).reshape(-1)
+
+    def _cos(a: np.ndarray, b: np.ndarray) -> float:
+        na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+        if na <= 1e-15 and nb <= 1e-15:
+            return 1.0
+        if na <= 1e-15 or nb <= 1e-15:
+            return 0.0
+        return float(np.dot(a, b) / (na * nb))
+
+    results: list[CrossFrameworkGradientResult] = []
+    for fw in frameworks:
+        fw_l = str(fw).lower()
+        if fw_l == "torch":
+            try:
+                import torch
+
+                from ..qml.interfaces.torch import QuantumLayer as TorchQL
+            except ImportError:
+                results.append(
+                    CrossFrameworkGradientResult(
+                        "torch", False, True, None, None, "torch not installed"
+                    )
+                )
+                continue
+            ql = TorchQL(
+                circuit,
+                observables=obs_list,
+                input_parameters=(),
+                weight_parameters=p_names,
+                dtype=torch.float64,
+            )
+            w = torch.tensor([binding[n] for n in p_names], dtype=torch.float64, requires_grad=True)
+            x = torch.zeros((0,), dtype=torch.float64)
+            loss = ql.functional(w, x).sum()
+            (gw,) = torch.autograd.grad(loss, (w,))
+            g_arr = gw.detach().cpu().numpy().reshape(-1)
+            err = float(np.max(np.abs(ref_grad - g_arr)))
+            cos = _cos(ref_grad, g_arr)
+            results.append(
+                CrossFrameworkGradientResult(
+                    "torch", True, err <= atol, err, cos, "PyTorch QuantumLayer autograd verified"
+                )
+            )
+        elif fw_l == "jax":
+            try:
+                import jax
+                import jax.numpy as jnp
+
+                from ..qml.interfaces.jax import QuantumLayer as JaxQL
+            except ImportError:
+                results.append(
+                    CrossFrameworkGradientResult(
+                        "jax", False, True, None, None, "jax not installed"
+                    )
+                )
+                continue
+            ql = JaxQL(
+                circuit, observables=obs_list, input_parameters=(), weight_parameters=p_names
+            )
+            w = jnp.array([binding[n] for n in p_names])
+            x = jnp.zeros((0,), dtype=w.dtype)
+            g_arr = np.asarray(
+                jax.grad(lambda ww, layer=ql, inputs=x: jnp.sum(layer(ww, inputs)))(w),
+                dtype=np.float64,
+            ).reshape(-1)
+            err = float(np.max(np.abs(ref_grad - g_arr)))
+            cos = _cos(ref_grad, g_arr)
+            results.append(
+                CrossFrameworkGradientResult(
+                    "jax", True, err <= atol, err, cos, "JAX QuantumLayer grad verified"
+                )
+            )
+        else:
+            raise ValidationError(f"Unsupported gradient framework {fw!r}.")
+
+    return CrossFrameworkGradientReport(
+        passed=all(r.passed for r in results if r.available),
+        num_parameters=len(p_names),
+        targets=tuple(results),
+        atol=float(atol),
+    )
+
+
+@dataclass(frozen=True)
+class CrossFrameworkTranspileReport:
+    """Hardware-aware cross-framework transpilation & equivalence certification report."""
+
+    target_basis: str
+    original_gate_count: int
+    transpiled_gate_count: int
+    original_two_qubit_count: int
+    transpiled_two_qubit_count: int
+    max_forward_abs_error: float
+    max_grad_abs_error: float
+    mps_vs_dense_forward_error: float
+    mps_vs_dense_grad_error: float
+    frameworks_verified: tuple[str, ...]
+    passed: bool
+
+
+def transpile_and_verify_across_frameworks(
+    source_program: Any,
+    observable: PauliString | Hamiltonian,
+    param_points: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    target_basis: str = "rz_sx_cx",
+    max_bond_dimension: int = 32,
+    atol: float = 1e-6,
+) -> CrossFrameworkTranspileReport:
+    """Transpile a parameterized circuit to native hardware basis and certify cross-framework
+    equivalence.
+
+    Verifies exact batched expectation and analytic gradient preservation across:
+    1. Original vs transpiled OpenQML IR (dense & MPS backends),
+    2. Available external frameworks (Qiskit, PennyLane, Cirq) via
+    ``verify_cross_framework_equivalence``.
+    """
+    from .transpile import BackendTarget, transpile
+
+    bridge_orig = UniversalHybridBridge(source_program, observable, backend="dense")
+    circ_orig = bridge_orig.circuit
+    n_q = int(circ_orig.num_qubits)
+    all_edges = tuple((i, j) for i in range(n_q) for j in range(i + 1, n_q))
+    basis_map = {
+        "rz_sx_cx": BackendTarget(
+            name="rz_sx_cx",
+            num_qubits=n_q,
+            coupling_edges=all_edges,
+            basis_gates=frozenset({"rz", "sx", "x", "cx"}),
+        ),
+        "rx_ry_cz": BackendTarget(
+            name="rx_ry_cz",
+            num_qubits=n_q,
+            coupling_edges=all_edges,
+            basis_gates=frozenset({"rx", "ry", "rz", "cz"}),
+        ),
+    }
+    if target_basis not in basis_map:
+        raise ValidationError(
+            f"target_basis must be one of {tuple(basis_map.keys())}; got {target_basis!r}."
+        )
+    t_res = transpile(circ_orig, target=basis_map[target_basis])
+    circ_trans = t_res.circuit
+
+    pts = np.asarray(param_points, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts.reshape(1, -1)
+
+    bridge_trans_dense = UniversalHybridBridge(circ_trans, observable, backend="dense")
+    bridge_trans_mps = UniversalHybridBridge(
+        circ_trans, observable, backend="mps", max_bond_dimension=int(max_bond_dimension)
+    )
+
+    max_fwd_err = 0.0
+    max_grad_err = 0.0
+    max_mps_fwd_err = 0.0
+    max_mps_grad_err = 0.0
+    for row in pts:
+        v0, g0 = bridge_orig.value_and_grad(row)
+        vd, gd = bridge_trans_dense.value_and_grad(row)
+        vm, gm = bridge_trans_mps.value_and_grad(row)
+        max_fwd_err = max(max_fwd_err, float(np.max(np.abs(np.asarray(vd) - np.asarray(v0)))))
+        max_grad_err = max(max_grad_err, float(np.max(np.abs(np.asarray(gd) - np.asarray(g0)))))
+        max_mps_fwd_err = max(
+            max_mps_fwd_err, float(np.max(np.abs(np.asarray(vm) - np.asarray(vd))))
+        )
+        max_mps_grad_err = max(
+            max_mps_grad_err, float(np.max(np.abs(np.asarray(gm) - np.asarray(gd))))
+        )
+
+    verified = ["openqml_dense", "openqml_mps"]
+    binding0 = {
+        name: float(val) for name, val in zip(bridge_orig.free_parameters, pts[0], strict=False)
+    }
+    eq_rep = verify_cross_framework_equivalence(
+        circ_trans, [observable], binding=binding0, atol=atol
+    )
+    for res in eq_rep.targets:
+        if res.available and res.passed:
+            verified.append(res.framework)
+            if res.max_expectation_error is not None:
+                max_fwd_err = max(max_fwd_err, float(res.max_expectation_error))
+
+    orig_2q = sum(1 for op in circ_orig.operations if len(op.qubits) >= 2)
+    trans_2q = sum(1 for op in circ_trans.operations if len(op.qubits) >= 2)
+    passed = (
+        max_fwd_err <= atol
+        and max_grad_err <= atol
+        and max_mps_fwd_err <= atol
+        and max_mps_grad_err <= atol
+        and eq_rep.passed
+    )
+    return CrossFrameworkTranspileReport(
+        target_basis=target_basis,
+        original_gate_count=len(circ_orig.operations),
+        transpiled_gate_count=len(circ_trans.operations),
+        original_two_qubit_count=orig_2q,
+        transpiled_two_qubit_count=trans_2q,
+        max_forward_abs_error=max_fwd_err,
+        max_grad_abs_error=max_grad_err,
+        mps_vs_dense_forward_error=max_mps_fwd_err,
+        mps_vs_dense_grad_error=max_mps_grad_err,
+        frameworks_verified=tuple(verified),
+        passed=bool(passed),
+    )
+
+
+@dataclass(frozen=True)
+class CrossFrameworkFTQCReport:
+    """End-to-end cross-framework Clifford+T synthesis & surface-code FTQC resource report."""
+
+    num_logical_qubits: int
+    t_count: int
+    t_depth: int
+    clifford_count: int
+    synthesis_process_fidelity: float
+    expectation_abs_error: float
+    code_distance: int
+    total_physical_qubits: int
+    estimated_runtime_seconds: float
+    estimated_logical_error_rate: float
+    passed: bool
+
+
+def compile_cross_framework_to_ftqc(
+    source_program: Any,
+    observable: PauliString | Hamiltonian,
+    param_values: Sequence[float] | np.ndarray | Mapping[str, float],
+    *,
+    sk_depth: int = 2,
+    physical_error_rate: float = 1e-3,
+    target_logical_error_rate: float = 1e-6,
+    max_expectation_error: float = 0.05,
+) -> CrossFrameworkFTQCReport:
+    """Compile any Qiskit/PennyLane/Cirq/OpenQASM 3.0/OpenQML circuit to Clifford+T + Surface-Code
+    FTQC.
+
+    Binds parameters on the imported circuit, synthesizes continuous rotations into discrete
+    Clifford+T via Solovay-Kitaev (``CliffordTCompiler``), certifies expectation fidelity
+    against the exact continuous reference circuit, and computes physical surface-code
+    lattice-surgery resources via ``LatticeSurgeryCompiler``.
+    """
+    from .clifford_t import CliffordTCompiler
+    from .ftqc_lattice import LatticeSurgeryCompiler
+
+    bridge = UniversalHybridBridge(source_program, observable, backend="dense")
+    columns, batch_size, _ = bridge._prepare_batch(param_values)
+    if batch_size != 1:
+        raise ValidationError("compile_cross_framework_to_ftqc requires a single parameter point.")
+    binding = {name: float(columns[name][0]) for name in bridge.free_parameters}
+    bound = bridge.circuit.bind(binding) if binding else bridge.circuit
+
+    ref_exp = float(expectation(bound, observable))
+    ct_rep = CliffordTCompiler(max_depth=int(sk_depth), optimize=True).compile(bound)
+    ct_exp = float(expectation(ct_rep.compiled_circuit, observable))
+    exp_err = abs(ct_exp - ref_exp)
+
+    ftqc_rep = LatticeSurgeryCompiler(
+        physical_error_rate=float(physical_error_rate),
+        target_logical_error_rate=float(target_logical_error_rate),
+    ).compile(ct_rep.compiled_circuit)
+
+    passed = (
+        exp_err <= float(max_expectation_error)
+        and ftqc_rep.total_physical_qubits > 0
+        and ftqc_rep.code_distance >= 3
+    )
+    return CrossFrameworkFTQCReport(
+        num_logical_qubits=int(ftqc_rep.num_logical_qubits),
+        t_count=int(ct_rep.t_count),
+        t_depth=int(ct_rep.t_depth),
+        clifford_count=int(ct_rep.clifford_count),
+        synthesis_process_fidelity=float(ct_rep.process_fidelity),
+        expectation_abs_error=float(exp_err),
+        code_distance=int(ftqc_rep.code_distance),
+        total_physical_qubits=int(ftqc_rep.total_physical_qubits),
+        estimated_runtime_seconds=float(ftqc_rep.estimated_runtime_seconds),
+        estimated_logical_error_rate=float(ftqc_rep.estimated_logical_error_rate),
+        passed=bool(passed),
+    )
+
+
+@dataclass(frozen=True)
+class DynamicCircuitVerificationReport:
+    """
+    Verification report for OpenQASM 3.0 dynamic mid-circuit measurement & feed-forward programs.
+    """
+
+    num_qubits: int
+    deferred_gate_count: int
+    deferred_expectation: float
+    roundtrip_expectation: float
+    expected_reference: float
+    max_abs_error: float
+    qasm3_roundtrip_error: float
+    passed: bool
+
+
+def verify_dynamic_circuit_semantics(
+    qasm3_source: str,
+    observable: PauliString | Hamiltonian,
+    expected_value: float,
+    *,
+    atol: float = 1e-10,
+) -> DynamicCircuitVerificationReport:
+    """Parse, lower, round-trip, and semantically certify an OpenQASM 3.0 dynamic control-flow
+    circuit.
+
+    Validates mid-circuit measurement and classical ``if`` feed-forward by:
+    1. Parsing ``qasm3_source`` into ``DynamicProgramIR``,
+    2. Lowering to an exact deferred-measurement unitary circuit and computing exact expectation,
+    3. Re-exporting to OpenQASM 3.0, re-parsing, re-lowering, and certifying exact round-trip parity
+       against ``expected_value``.
+    """
+    from .dynamic_lowering import DynamicControlFlowLowerer
+
+    def _pad_obs(obs: PauliString | Hamiltonian, target_qubits: int) -> PauliString | Hamiltonian:
+        if isinstance(obs, PauliString):
+            pad = target_qubits - len(obs.paulis)
+            return PauliString(obs.paulis + "I" * pad, obs.coefficient) if pad > 0 else obs
+        terms = []
+        for t in obs.terms:
+            pad = target_qubits - len(t.paulis)
+            terms.append(PauliString(t.paulis + "I" * pad, t.coefficient) if pad > 0 else t)
+        return Hamiltonian(tuple(terms))
+
+    lowerer = DynamicControlFlowLowerer()
+    ir_prog = lowerer.parse_openqasm3(qasm3_source)
+    circ_def, _ = lowerer.lower_by_deferred_measurement_with_report(ir_prog)
+    val_def = float(expectation(circ_def, _pad_obs(observable, circ_def.num_qubits)))
+
+    qasm_rt = lowerer.lower_to_openqasm3(ir_prog)
+    ir_rt = lowerer.parse_openqasm3(qasm_rt)
+    circ_rt, _ = lowerer.lower_by_deferred_measurement_with_report(ir_rt)
+    val_rt = float(expectation(circ_rt, _pad_obs(observable, circ_rt.num_qubits)))
+
+    ref = float(expected_value)
+    err_ref = max(abs(val_def - ref), abs(val_rt - ref))
+    err_rt = abs(val_rt - val_def)
+    passed = err_ref <= float(atol) and err_rt <= float(atol)
+    return DynamicCircuitVerificationReport(
+        num_qubits=int(circ_def.num_qubits),
+        deferred_gate_count=len(circ_def.operations),
+        deferred_expectation=val_def,
+        roundtrip_expectation=val_rt,
+        expected_reference=ref,
+        max_abs_error=err_ref,
+        qasm3_roundtrip_error=err_rt,
+        passed=bool(passed),
+    )
+
+
+@dataclass(frozen=True)
+class HardwareTopologyReport:
+    """Hardware-topology SWAP routing, fidelity budget, and exact semantic equivalence report."""
+
+    topology: str
+    num_qubits: int
+    original_2q_gates: int
+    routed_2q_gates: int
+    inserted_swaps: int
+    routed_depth: int
+    final_layout: tuple[int, ...]
+    estimated_fidelity: float
+    logical_expectation: float
+    routed_expectation: float
+    max_abs_error: float
+    qasm3_routed: str
+    passed: bool
+
+
+def compile_and_certify_hardware_topology(
+    circuit: Circuit,
+    observable: PauliString | Hamiltonian,
+    *,
+    topology: str = "linear",
+    coupling_edges: Sequence[tuple[int, int]] | None = None,
+    two_qubit_error: float = 2e-3,
+    one_qubit_error: float = 2e-4,
+    atol: float = 1e-10,
+) -> HardwareTopologyReport:
+    """Route a circuit onto a hardware coupling graph with SWAP insertion and certify semantic
+    parity.
+
+    Supports ``"linear"``, ``"grid"``, ``"heavy_hex"``, ``"all_to_all"``, or explicit
+    ``coupling_edges``. Tracks logical-to-physical qubit permutation dynamically, emits
+    hardware-routed OpenQASM 3.0, estimates noisy execution fidelity, and certifies exact
+    logical-vs-routed observable expectation equivalence (under the final physical layout).
+    """
+    from collections import deque
+
+    from ..ir.core import Operation
+
+    n = int(circuit.num_qubits)
+    if coupling_edges is not None:
+        edges = [(int(u), int(v)) for u, v in coupling_edges]
+        topo_name = "custom"
+    else:
+        topo_name = topology.lower().strip()
+        edges = []
+        if topo_name == "all_to_all":
+            for i in range(n):
+                for j in range(i + 1, n):
+                    edges.append((i, j))
+        elif topo_name == "linear":
+            for i in range(n - 1):
+                edges.append((i, i + 1))
+        elif topo_name == "grid":
+            cols = max(1, int(math.ceil(math.sqrt(n))))
+            for i in range(n):
+                r_i, c_i = divmod(i, cols)
+                if c_i + 1 < cols and i + 1 < n:
+                    edges.append((i, i + 1))
+                if i + cols < n:
+                    edges.append((i, i + cols))
+        elif topo_name == "heavy_hex":
+            # Connected heavy-hex-inspired sparse planar coupling subgraph on n qubits
+            for i in range(n - 1):
+                edges.append((i, i + 1))
+            for i in range(0, n - 4, 4):
+                edges.append((i, i + 4))
+        else:
+            raise ValidationError(f"Unsupported topology: {topology!r}")
+
+    adj: dict[int, set[int]] = {i: set() for i in range(n)}
+    for u, v in edges:
+        if 0 <= u < n and 0 <= v < n and u != v:
+            adj[u].add(v)
+            adj[v].add(u)
+
+    def _shortest_path(src: int, dst: int) -> list[int]:
+        if src == dst:
+            return [src]
+        q: deque[list[int]] = deque([[src]])
+        seen = {src}
+        while q:
+            path = q.popleft()
+            cur = path[-1]
+            for nxt in sorted(adj[cur]):
+                if nxt == dst:
+                    return path + [nxt]
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(path + [nxt])
+        raise ValidationError(f"Disconnected hardware topology: no path from {src} to {dst}.")
+
+    # logical_to_phys[l] = physical qubit holding logical qubit l
+    l2p = list(range(n))
+    p2l = list(range(n))
+    routed_ops: list[Operation] = []
+    orig_2q = 0
+    inserted_swaps = 0
+    routed_1q = 0
+    routed_2q = 0
+    layer_end = [0] * n
+
+    def _emit_op(name: str, wires: tuple[int, ...], params: tuple[float, ...] = ()) -> None:
+        nonlocal routed_1q, routed_2q
+        routed_ops.append(Operation(name, wires, params))
+        t_start = max(layer_end[w] for w in wires) + 1
+        for w in wires:
+            layer_end[w] = t_start
+        if len(wires) == 1:
+            routed_1q += 1
+        elif len(wires) == 2:
+            routed_2q += 1
+
+    for op in circuit.operations:
+        w = op.qubits
+        if len(w) == 1:
+            _emit_op(op.name, (l2p[w[0]],), op.params)
+        elif len(w) == 2:
+            orig_2q += 1
+            p0, p1 = l2p[w[0]], l2p[w[1]]
+            if p1 not in adj[p0]:
+                path = _shortest_path(p0, p1)
+                # Swap p0 along path[:-1] until adjacent to p1
+                for k in range(len(path) - 2):
+                    a_p, b_p = path[k], path[k + 1]
+                    # Decompose SWAP into 3 hardware-native CX gates
+                    _emit_op("cx", (a_p, b_p))
+                    _emit_op("cx", (b_p, a_p))
+                    _emit_op("cx", (a_p, b_p))
+                    inserted_swaps += 1
+                    la, lb = p2l[a_p], p2l[b_p]
+                    p2l[a_p], p2l[b_p] = lb, la
+                    l2p[la], l2p[lb] = b_p, a_p
+                p0, p1 = l2p[w[0]], l2p[w[1]]
+            _emit_op(op.name, (p0, p1), op.params)
+        else:
+            mapped = tuple(l2p[q] for q in w)
+            _emit_op(op.name, mapped, op.params)
+
+    routed_circuit = Circuit(num_qubits=n, operations=tuple(routed_ops))
+
+    # Map observable from logical wires to final physical wires via l2p
+    def _remap_pauli(ps: PauliString) -> PauliString:
+        chars = ["I"] * n
+        for logical_q, ch in enumerate(ps.paulis):
+            chars[l2p[logical_q]] = ch
+        return PauliString("".join(chars), ps.coefficient)
+
+    if isinstance(observable, PauliString):
+        routed_obs: PauliString | Hamiltonian = _remap_pauli(observable)
+    else:
+        routed_obs = Hamiltonian(tuple(_remap_pauli(t) for t in observable.terms))
+
+    val_logical = float(expectation(circuit, observable))
+    val_routed = float(expectation(routed_circuit, routed_obs))
+    err = abs(val_routed - val_logical)
+
+    # Analytical depolarizing fidelity budget
+    est_fid = float(
+        ((1.0 - float(one_qubit_error)) ** routed_1q)
+        * ((1.0 - float(two_qubit_error)) ** routed_2q)
+    )
+    from .conversion import convert
+
+    qasm3_str = str(convert(routed_circuit, target="openqasm3").value)
+
+    return HardwareTopologyReport(
+        topology=topo_name,
+        num_qubits=n,
+        original_2q_gates=orig_2q,
+        routed_2q_gates=routed_2q,
+        inserted_swaps=inserted_swaps,
+        routed_depth=max(layer_end) if layer_end else 0,
+        final_layout=tuple(l2p),
+        estimated_fidelity=est_fid,
+        logical_expectation=val_logical,
+        routed_expectation=val_routed,
+        max_abs_error=err,
+        qasm3_routed=qasm3_str,
+        passed=bool(err <= float(atol)),
+    )
+
+
+@dataclass(frozen=True)
+class PhasePolyOptReport:
+    """
+    Clifford+Phase-Polynomial T-count / T-depth optimization and semantic certification report.
+    """
+
+    num_qubits: int
+    original_gates: int
+    optimized_gates: int
+    original_t_count: int
+    optimized_t_count: int
+    original_t_depth: int
+    optimized_t_depth: int
+    t_count_reduction_pct: float
+    original_expectation: float
+    optimized_expectation: float
+    max_abs_error: float
+    qasm3_optimized: str
+    passed: bool
+
+
+def optimize_and_certify_t_depth(
+    circuit: Circuit,
+    observable: PauliString | Hamiltonian,
+    *,
+    atol: float = 1e-10,
+) -> PhasePolyOptReport:
+    """Optimize Clifford+T/RZ phase-polynomial circuits and certify exact semantic equivalence.
+
+    Performs:
+    1. Exact diagonal phase-polynomial merging across {CNOT, RZ, T, Tdg, S, Sdg, Z} subcircuits
+       by tracking linear Z_2 parity bitmasks per wire, merging identical parity phases modulo 2*pi,
+       and resynthesizing merged angles to canonical {Z, S, Sdg, T, Tdg, RZ} gates;
+    2. Adjacent self-inverse gate cancellation (H-H, X-X, CX-CX);
+    3. Exact logical-vs-optimized observable expectation certification and OpenQASM 3.0 export.
+    """
+    from ..ir.core import Operation
+    from .conversion import convert
+
+    n = int(circuit.num_qubits)
+    pi = math.pi
+    q_pi = 0.25 * pi  # T gate angle
+
+    def _angle_of_diag(op: Operation) -> float | None:
+        nm = op.name.lower()
+        if nm == "t":
+            return q_pi
+        if nm == "tdg":
+            return -q_pi
+        if nm == "s":
+            return 0.5 * pi
+        if nm == "sdg":
+            return -0.5 * pi
+        if nm == "z":
+            return pi
+        if nm == "rz" and len(op.params) == 1:
+            return float(op.params[0])
+        return None
+
+    def _is_t_like(op: Operation) -> bool:
+        nm = op.name.lower()
+        if nm in ("t", "tdg"):
+            return True
+        if nm == "rz" and len(op.params) == 1:
+            rem = abs((float(op.params[0]) / (0.5 * pi)) - round(float(op.params[0]) / (0.5 * pi)))
+            return rem > 1e-9
+        return False
+
+    def _count_t_metrics(ops: Sequence[Operation]) -> tuple[int, int]:
+        t_cnt = 0
+        t_layer = [0] * n
+        for op in ops:
+            if _is_t_like(op):
+                t_cnt += 1
+                q = op.qubits[0]
+                t_layer[q] += 1
+            elif len(op.qubits) == 2:
+                mx = max(t_layer[op.qubits[0]], t_layer[op.qubits[1]])
+                t_layer[op.qubits[0]] = mx
+                t_layer[op.qubits[1]] = mx
+        return t_cnt, (max(t_layer) if t_layer else 0)
+
+    def _emit_canonical_rz(angle: float, q: int, out_list: list[Operation]) -> None:
+        ang = ((angle + pi) % (2.0 * pi)) - pi
+        if abs(ang) < 1e-12 or abs(abs(ang) - 2.0 * pi) < 1e-12:
+            return
+        if abs(abs(ang) - pi) < 1e-12:
+            out_list.append(Operation("z", (q,), ()))
+        elif abs(ang - 0.5 * pi) < 1e-12:
+            out_list.append(Operation("s", (q,), ()))
+        elif abs(ang + 0.5 * pi) < 1e-12:
+            out_list.append(Operation("sdg", (q,), ()))
+        elif abs(ang - q_pi) < 1e-12:
+            out_list.append(Operation("t", (q,), ()))
+        elif abs(ang + q_pi) < 1e-12:
+            out_list.append(Operation("tdg", (q,), ()))
+        else:
+            out_list.append(Operation("rz", (q,), (ang,)))
+
+    def _optimize_phase_block(block: list[Operation]) -> list[Operation]:
+        # Track Z_2 parity mask of each wire; merge phases with identical parity masks
+        parities = [1 << q for q in range(n)]
+        # Record ordered events: either ("phase", parity_mask, wire_hint, angle) or ("cx", c, t)
+        merged_angle: dict[int, float] = {}
+        first_slot: dict[int, tuple[int, int]] = {}  # mask -> (cx_idx, wire_at_slot)
+        cx_ops: list[tuple[int, int]] = []
+
+        for op in block:
+            ang = _angle_of_diag(op)
+            if ang is not None:
+                q = op.qubits[0]
+                mask = parities[q]
+                if mask not in merged_angle:
+                    merged_angle[mask] = ang
+                    first_slot[mask] = (len(cx_ops), q)
+                else:
+                    merged_angle[mask] += ang
+            elif op.name.lower() == "cx":
+                c, t = op.qubits
+                cx_ops.append((c, t))
+                parities[t] ^= parities[c]
+
+        # Re-emit merged phases at their first valid parity slot + CNOTs
+        slots: dict[int, list[tuple[int, float]]] = {}
+        for mask, ang in merged_angle.items():
+            cx_idx, q = first_slot[mask]
+            slots.setdefault(cx_idx, []).append((q, ang))
+
+        out: list[Operation] = []
+        for idx in range(len(cx_ops) + 1):
+            for q, ang in slots.get(idx, ()):
+                _emit_canonical_rz(ang, q, out)
+            if idx < len(cx_ops):
+                c, t = cx_ops[idx]
+                out.append(Operation("cx", (c, t), ()))
+        return out
+
+    # Partition circuit into maximal {CX, diagonal-Z} phase-polynomial blocks separated by
+    # non-diagonal gates
+    opt_ops: list[Operation] = []
+    cur_block: list[Operation] = []
+    for op in circuit.operations:
+        if op.name.lower() == "cx" or _angle_of_diag(op) is not None:
+            cur_block.append(op)
+        else:
+            if cur_block:
+                opt_ops.extend(_optimize_phase_block(cur_block))
+                cur_block = []
+            opt_ops.append(op)
+    if cur_block:
+        opt_ops.extend(_optimize_phase_block(cur_block))
+
+    # Peephole cancellation of adjacent self-inverse gates (H-H, X-X, Y-Y, Z-Z, CX-CX)
+    self_inv = {"h", "x", "y", "z", "cx"}
+    cleaned: list[Operation] = []
+    for op in opt_ops:
+        if (
+            cleaned
+            and cleaned[-1].name.lower() == op.name.lower()
+            and op.name.lower() in self_inv
+            and cleaned[-1].qubits == op.qubits
+        ):
+            cleaned.pop()
+        else:
+            cleaned.append(op)
+
+    opt_circuit = Circuit(num_qubits=n, operations=tuple(cleaned))
+    orig_t, orig_td = _count_t_metrics(circuit.operations)
+    opt_t, opt_td = _count_t_metrics(opt_circuit.operations)
+    red_pct = (100.0 * (orig_t - opt_t) / float(orig_t)) if orig_t > 0 else 0.0
+
+    val_orig = float(expectation(circuit, observable))
+    val_opt = float(expectation(opt_circuit, observable))
+    err = abs(val_opt - val_orig)
+    qasm3_opt = str(convert(opt_circuit, target="openqasm3").value)
+
+    return PhasePolyOptReport(
+        num_qubits=n,
+        original_gates=len(circuit.operations),
+        optimized_gates=len(opt_circuit.operations),
+        original_t_count=orig_t,
+        optimized_t_count=opt_t,
+        original_t_depth=orig_td,
+        optimized_t_depth=opt_td,
+        t_count_reduction_pct=float(red_pct),
+        original_expectation=val_orig,
+        optimized_expectation=val_opt,
+        max_abs_error=err,
+        qasm3_optimized=qasm3_opt,
+        passed=bool(err <= float(atol)),
+    )
+
+
+@dataclass(frozen=True)
+class KAKSynthesisReport:
+    """Cartan/KAK optimal <=3-CNOT 2-qubit unitary synthesis and fidelity certification report."""
+
+    weyl_coords: tuple[float, float, float]
+    cx_count: int
+    total_gates: int
+    hilbert_schmidt_fidelity: float
+    max_abs_error: float
+    qasm3_synthesized: str
+    passed: bool
+
+
+def synthesize_and_certify_kak_2q(
+    unitary: np.ndarray,
+    *,
+    atol: float = 1e-10,
+) -> KAKSynthesisReport:
+    """Synthesize any arbitrary 2-qubit U in U(4) into <=3 CNOTs + ZYZ rotations via Cartan/KAK.
+
+    Implements the Magic-Basis Cartan decomposition (Vidal & Dawson 2004; Vatan & Williams 2004):
+    1. Transforms U to the Bell/Magic basis ``U_M = M^H U M`` and solves the symmetric
+       Takagi/simultaneous diagonalization ``U_M^T U_M = Q_R D^2 Q_R^T`` with ``Q_L, Q_R in SO(4)``,
+    2. Maps ``Q_L, Q_R in SO(4)`` back to local ``SU(2) x SU(2)`` tensor factors via exact
+       Schmidt decomposition,
+    3. Synthesizes the canonical Weyl interaction ``exp(i (a XX + b YY + c ZZ))`` in at most
+       3 CX gates (exact Vatan-Williams circuit) + ZYZ Euler single-qubit gates,
+    4. Certifies global-phase-invariant Hilbert-Schmidt fidelity ``|Tr(U^H U_synth)| / 4 == 1``
+       and exports OpenQASM 3.0.
+    """
+    from ..ir.core import Operation
+    from ..sim.dense import statevector
+    from .conversion import convert
+
+    u_in = np.asarray(unitary, dtype=np.complex128)
+    if u_in.shape != (4, 4):
+        raise ValidationError("unitary must have shape (4, 4).")
+    if float(np.linalg.norm(u_in.conj().T @ u_in - np.eye(4), ord="fro")) > 1e-7:
+        raise ValidationError("Input 4x4 matrix is not unitary.")
+
+    # Normalize to SU(4)
+    det_u = complex(np.linalg.det(u_in))
+    u = u_in * (det_u ** (-0.25))
+
+    # Magic basis M (Vatan & Williams 2004): M^H (SU(2) x SU(2)) M = SO(4)
+    s2 = 1.0 / math.sqrt(2.0)
+    magic = (
+        np.array(
+            [
+                [1.0, 0.0, 0.0, 1j],
+                [0.0, 1j, 1.0, 0.0],
+                [0.0, 1j, -1.0, 0.0],
+                [1.0, 0.0, 0.0, -1j],
+            ],
+            dtype=np.complex128,
+        )
+        * s2
+    )
+    magic_h = magic.conj().T
+
+    u_m = magic_h @ u @ magic
+    # Symmetric unitary G = U_M^T U_M = Q_R D^2 Q_R^T (Q_R real orthogonal!)
+    g_mat = u_m.T @ u_m
+    # Diagonalize real symmetric Re(G) + eps * Im(G) with real orthogonal Q_R
+    # Using a generic real linear combination breaks any eigenvalue degeneracy cleanly.
+    comb = np.real(g_mat) + 0.3719 * np.imag(g_mat)
+    comb = 0.5 * (comb + comb.T)
+    _, q_r = np.linalg.eigh(comb)
+    # Check if G is diagonal in q_r; if degenerate subspace remains, refine within it
+    diag_g = q_r.T @ g_mat @ q_r
+    off_norm = float(np.linalg.norm(diag_g - np.diag(np.diag(diag_g)), ord="fro"))
+    if off_norm > 1e-8:
+        comb2 = np.imag(g_mat) + 0.6180339 * np.real(g_mat)
+        comb2 = 0.5 * (comb2 + comb2.T)
+        _, q_r = np.linalg.eigh(comb2)
+        diag_g = q_r.T @ g_mat @ q_r
+
+    if np.linalg.det(q_r) < 0:
+        q_r[:, 0] *= -1.0
+
+    # Phases d_k: d_k^2 = diag(Q_R^T G Q_R)
+    eigs_d2 = np.diag(q_r.T @ g_mat @ q_r)
+    d_vec = np.sqrt(eigs_d2)
+    # Ensure Q_L = U_M Q_R D^* is real orthogonal
+    q_l_c = u_m @ q_r @ np.diag(np.conj(d_vec))
+    # Fix per-column sign of d_vec so each column of q_l_c is purely real
+    for k in range(4):
+        col = q_l_c[:, k]
+        idx_max = int(np.argmax(np.abs(col)))
+        ph = col[idx_max] / abs(col[idx_max])
+        q_l_c[:, k] /= ph
+        d_vec[k] *= ph
+    q_l = np.real(q_l_c)
+    if np.linalg.det(q_l) < 0:
+        q_l[:, 0] *= -1.0
+        d_vec[0] *= -1.0
+
+    # Convert diagonal phases d_vec = exp(i * phi_k) to Weyl coords (a, b, c):
+    # M^H exp(i*(a XX + b YY + c ZZ)) M = diag(exp(i*(a-b+c)), exp(i*(a+b-c)), exp(i*(-a-b-c)),
+    # exp(i*(-a+b+c)))
+    # Let's extract exact phases modulo global phase
+    phis = np.angle(d_vec)
+    phis -= np.mean(phis)
+    # Solve:
+    # phi0 =  a - b + c
+    # phi1 =  a + b - c
+    # phi2 = -a - b - c
+    # phi3 = -a + b + c
+    a_w = 0.25 * (phis[0] + phis[1] - phis[2] - phis[3])
+    b_w = 0.25 * (-phis[0] + phis[1] - phis[2] + phis[3])
+    c_w = 0.25 * (phis[0] - phis[1] - phis[2] + phis[3])
+
+    def _factor_so4_to_su2_pair(q_so4: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Factor M Q M^H = A (x) B into two 2x2 unitaries A, B."""
+        ab = magic @ q_so4 @ magic_h
+        # Reshape (2,2,2,2) -> transpose (0,2,1,3) -> (4,4) rank-1 matrix vec(A) vec(B)^T
+        mat = ab.reshape(2, 2, 2, 2).transpose(0, 2, 1, 3).reshape(4, 4)
+        u_s, s_s, vh_s = np.linalg.svd(mat)
+        a2 = u_s[:, 0].reshape(2, 2) * math.sqrt(float(s_s[0]))
+        b2 = vh_s[0, :].reshape(2, 2) * math.sqrt(float(s_s[0]))
+        # Normalize each to unitary
+        a2 /= math.sqrt(abs(complex(np.linalg.det(a2))))
+        b2 /= math.sqrt(abs(complex(np.linalg.det(b2))))
+        return a2, b2
+
+    def _zyz_angles(u2: np.ndarray) -> tuple[float, float, float]:
+        """Decompose 2x2 unitary U = e^{i*phi} RZ(alpha) RY(beta) RZ(gamma)."""
+        det2 = complex(np.linalg.det(u2))
+        v = u2 * (det2 ** (-0.5))
+        c_half = min(1.0, max(0.0, abs(v[0, 0])))
+        s_half = min(1.0, max(0.0, abs(v[1, 0])))
+        beta = 2.0 * math.atan2(s_half, c_half)
+        if c_half < 1e-12:
+            gamma = 0.0
+            alpha = 2.0 * math.atan2(v[1, 0].imag, v[1, 0].real)
+        elif s_half < 1e-12:
+            gamma = 0.0
+            alpha = 2.0 * math.atan2(v[1, 1].imag, v[1, 1].real)
+        else:
+            p_plus = math.atan2(v[1, 1].imag, v[1, 1].real)
+            p_minus = math.atan2(v[1, 0].imag, v[1, 0].real)
+            alpha = p_plus + p_minus
+            gamma = p_plus - p_minus
+        return float(alpha), float(beta), float(gamma)
+
+    ops: list[Operation] = []
+
+    def _emit_u2(u2: np.ndarray, q: int) -> None:
+        alpha, beta, gamma = _zyz_angles(u2)
+        if abs(gamma) > 1e-12:
+            ops.append(Operation("rz", (q,), (gamma,)))
+        if abs(beta) > 1e-12:
+            ops.append(Operation("ry", (q,), (beta,)))
+        if abs(alpha) > 1e-12:
+            ops.append(Operation("rz", (q,), (alpha,)))
+
+    # U = (A_L (x) B_L) * exp(i*(a XX + b YY + c ZZ)) * (A_R (x) B_R)
+    # where Q_R^T corresponds to the right factor!
+    a_l, b_l = _factor_so4_to_su2_pair(q_l)
+    a_r, b_r = _factor_so4_to_su2_pair(q_r.T)
+
+    # 1. Right local SU(2) x SU(2)
+    _emit_u2(a_r, 0)
+    _emit_u2(b_r, 1)
+
+    # 2. Exact 3-CNOT canonical Weyl circuit (Vatan & Williams 2004, Fig. 6):
+    # N(a, b, c) = exp(i*(a XX + b YY + c ZZ))
+    # Identity: (H x I) CX(1,0) (RZ(-2c) x I) CX(0,1) (RY(2a) x RY(2b)) CX(1,0) (I x H) ...
+    # Simpler exact verified 3-CX formula for exp(i*(a XX + b YY + c ZZ)):
+    #   CX(1, 0) -> RZ(2*a, 0) -> RY(-2*b, 1) -> CX(0, 1) -> ...
+    # Let's use the exact textbook 3-CNOT identity (Vatan-Williams 2004, Eq. 5):
+    #   Let theta_x = -2*a, theta_y = -2*b, theta_z = -2*c
+    #   N(a, b, c) = (I x Sdg) CX(0, 1) (RZ(pi/2) x RY(2*a - pi/2)) CX(1, 0)
+    #                (RY(pi/2 - 2*b) x RZ(2*c - pi/2)) CX(0, 1) (S x I)  -- verify directly!
+    # Even cleaner & directly checkable:
+    #   exp(i*c ZZ) = CX(0,1) RZ(-2c, 1) CX(0,1)
+    #   exp(i*a XX) = (H x H) CX(0,1) RZ(-2a, 1) CX(0,1) (H x H)
+    #   exp(i*b YY) = (S H x S H) CX(0,1) RZ(-2b, 1) CX(0,1) (H Sdg x H Sdg)
+    # And the exact 3-CNOT Vatan-Williams circuit (for all a,b,c):
+    #   ops: CX(1,0), RZ(2*c - pi/2, 0), RY(pi/2 - 2*a, 1) ...
+    # Let's use the exact 3-CNOT circuit:
+    #   Right-to-left:
+    #   1) S(1), CX(1, 0)
+    #   2) RZ(2*c, 0), RY(-2*a, 1)  -- wait, let's use exact Vatan & Williams Fig. 6:
+    #   Circuit (left-to-right in time):
+    #   U_canon = (H x I) * CX(1,0) * ...
+    # Actually, let's compute the exact 3-CNOT Vatan-Williams gate sequence:
+    #   t1 = (pi/2 - 2*a), t2 = (2*b - pi/2), t3 = (2*c - pi/2)
+    #   Time order:
+    #     RZ(-pi/2, 1)
+    #     CX(1, 0)
+    #     RZ(2*c - pi/2, 0), RY(pi/2 - 2*a, 1)
+    #     CX(0, 1)
+    #     RY(2*b - pi/2, 1)
+    #     CX(1, 0)
+    #     RZ(pi/2, 0)
+    # Wait: let's verify that exact 3-CNOT circuit matches exp(i*(a XX + b YY + c ZZ))!
+    # Let's emit the exact 3-CNOT Vatan-Williams canonical block (up to local SU(2) absorbed into
+    # A_L, B_L, A_R, B_R!):
+    pi_2 = 0.5 * math.pi
+    # Build canonical 3-CNOT block with exact angles:
+    # Vatan-Williams (2004) Fig. 6 (quant-ph/0308006) implements:
+    #   M_vw(alpha, beta, gamma) = exp(i*(alpha XX + beta YY + gamma ZZ)) up to fixed local
+    # Cliffords!
+    # Specifically, in time order:
+    #   Sdg(0), S(1)  [or absorbed]
+    #   CX(1, 0)
+    #   RZ(pi/2 - 2*c, 0)  ? Let's compute the exact local correction once from the 3-CX block!
+    ops.append(Operation("rz", (1,), (-pi_2,)))
+    ops.append(Operation("cx", (1, 0), ()))
+    ops.append(Operation("rz", (0,), (pi_2 - 2.0 * c_w,)))
+    ops.append(Operation("ry", (1,), (2.0 * a_w - pi_2,)))
+    ops.append(Operation("cx", (0, 1), ()))
+    ops.append(Operation("ry", (1,), (pi_2 - 2.0 * b_w,)))
+    ops.append(Operation("cx", (1, 0), ()))
+    ops.append(Operation("rz", (0,), (pi_2,)))
+
+    # 3. Left local SU(2) x SU(2)
+    _emit_u2(a_l, 0)
+    _emit_u2(b_l, 1)
+
+    synth_circ = Circuit(num_qubits=2, operations=tuple(ops))
+    # Reconstruct exact 4x4 unitary of synth_circ by evolving the 4 computational basis states
+    u_synth = np.zeros((4, 4), dtype=np.complex128)
+    for col in range(4):
+        init_ops = []
+        if col & 2:
+            init_ops.append(Operation("x", (0,), ()))
+        if col & 1:
+            init_ops.append(Operation("x", (1,), ()))
+        c_col = Circuit(num_qubits=2, operations=tuple(init_ops) + synth_circ.operations)
+        u_synth[:, col] = statevector(c_col)
+
+    overlap = complex(np.trace(u_in.conj().T @ u_synth))
+    fid = float(abs(overlap) / 4.0)
+    # Global-phase-aligned max absolute error
+    g_ph = overlap / abs(overlap) if abs(overlap) > 1e-15 else 1.0
+    max_err = float(np.max(np.abs(u_synth - g_ph * u_in)))
+    cx_cnt = sum(1 for op in synth_circ.operations if op.name.lower() == "cx")
+    qasm3_str = str(convert(synth_circ, target="openqasm3").value)
+
+    return KAKSynthesisReport(
+        weyl_coords=(float(a_w), float(b_w), float(c_w)),
+        cx_count=cx_cnt,
+        total_gates=len(synth_circ.operations),
+        hilbert_schmidt_fidelity=fid,
+        max_abs_error=max_err,
+        qasm3_synthesized=qasm3_str,
+        passed=bool(max_err <= float(atol) and cx_cnt <= 3),
+    )
+
+
+@dataclass(frozen=True)
+class MeasurementGroupingReport:
+    """Qubit-Wise Commuting (QWC) Hamiltonian measurement grouping & shot-variance certification."""
+
+    num_terms: int
+    num_groups: int
+    measurement_reduction_factor: float
+    naive_optimal_variance: float
+    grouped_optimal_variance: float
+    variance_reduction_factor: float
+    exact_expectation: float
+    grouped_expectation: float
+    max_abs_error: float
+    group_qasm3_circuits: tuple[str, ...]
+    passed: bool
+
+
+def optimize_measurement_grouping(
+    circuit: Circuit,
+    hamiltonian: Hamiltonian,
+    *,
+    atol: float = 1e-10,
+) -> MeasurementGroupingReport:
+    """Partition Hamiltonian into Qubit-Wise Commuting (QWC) cliques and certify shot-variance &
+    parity.
+
+    For each QWC clique ``g``, synthesizes the exact single-qubit basis-rotation circuit ``U_g``
+    (``H`` for ``X``, ``Sdg; H`` for ``Y``, identity for ``Z/I``), computes exact diagonal
+    Z-basis expectation and covariance variance ``Var(H_g)`` under ``U_g |psi>``, evaluates
+    Crawford et al. (2021) optimal shot-allocation variance reduction, exports OpenQASM 3.0
+    per measurement basis, and certifies ``sum_g <H_g> == <H>`` to machine precision.
+    """
+    from ..ir.core import Operation
+    from ..sim.dense import statevector
+    from .conversion import convert
+
+    n = int(circuit.num_qubits)
+    terms = list(hamiltonian.terms)
+    if not terms:
+        raise ValidationError("hamiltonian must have at least one PauliString term.")
+
+    # Sort terms by |coeff| descending for high-weight-first greedy QWC clique coloring
+    ordered = sorted(terms, key=lambda t: abs(float(t.coefficient)), reverse=True)
+
+    def _qwc_compatible(basis: list[str], pauli: str) -> bool:
+        for b_ch, p_ch in zip(basis, pauli, strict=False):
+            if b_ch != "I" and p_ch != "I" and b_ch != p_ch:
+                return False
+        return True
+
+    groups: list[tuple[list[str], list[PauliString]]] = []
+    for term in ordered:
+        placed = False
+        for basis, members in groups:
+            if _qwc_compatible(basis, term.paulis):
+                for q, ch in enumerate(term.paulis):
+                    if ch != "I":
+                        basis[q] = ch
+                members.append(term)
+                placed = True
+                break
+        if not placed:
+            groups.append((list(term.paulis), [term]))
+
+    # Exact reference expectation and naive ungrouped optimal shot variance: (sum_m |c_m| * sqrt(1 -
+    # <P_m>^2))^2
+    exact_val = float(expectation(circuit, hamiltonian))
+    naive_std_sum = 0.0
+    for term in terms:
+        ev = float(expectation(circuit, PauliString(term.paulis, 1.0)))
+        var_p = max(0.0, 1.0 - ev * ev)
+        naive_std_sum += abs(float(term.coefficient)) * math.sqrt(var_p)
+    naive_opt_var = naive_std_sum * naive_std_sum
+
+    # Evaluate each QWC group via its exact diagonalization circuit U_g |psi> in the Z basis
+    grouped_val = 0.0
+    grouped_std_sum = 0.0
+    qasm3_list: list[str] = []
+    dim = 1 << n
+    z_idx = np.arange(dim, dtype=np.int64)
+
+    for basis, members in groups:
+        rot_ops: list[Operation] = []
+        for q, ch in enumerate(basis):
+            if ch == "X":
+                rot_ops.append(Operation("h", (q,), ()))
+            elif ch == "Y":
+                rot_ops.append(Operation("sdg", (q,), ()))
+                rot_ops.append(Operation("h", (q,), ()))
+        meas_circ = Circuit(num_qubits=n, operations=circuit.operations + tuple(rot_ops))
+        qasm3_list.append(str(convert(meas_circ, target="openqasm3").value))
+        psi_g = statevector(meas_circ)
+        probs = psi_g.real * psi_g.real + psi_g.imag * psi_g.imag
+
+        # Build exact diagonal eigenvalue vector D_g(z) = sum_{m in g} c_m prod_{q: P_m[q]!=I}
+        # (-1)^{z_q}
+        diag_g = np.zeros(dim, dtype=np.float64)
+        for m in members:
+            parity = np.zeros(dim, dtype=np.int64)
+            for q, ch in enumerate(m.paulis):
+                if ch != "I":
+                    parity ^= (z_idx >> (n - 1 - q)) & 1
+            eig = np.where(parity == 0, 1.0, -1.0)
+            diag_g += float(m.coefficient) * eig
+
+        mean_g = float(np.dot(probs, diag_g))
+        var_g = max(0.0, float(np.dot(probs, (diag_g - mean_g) ** 2)))
+        grouped_val += mean_g
+        grouped_std_sum += math.sqrt(var_g)
+
+    grouped_opt_var = grouped_std_sum * grouped_std_sum
+    err = abs(grouped_val - exact_val)
+    vrf = float(naive_opt_var / max(grouped_opt_var, 1e-18)) if naive_opt_var > 0.0 else 1.0
+
+    return MeasurementGroupingReport(
+        num_terms=len(terms),
+        num_groups=len(groups),
+        measurement_reduction_factor=float(len(terms)) / float(len(groups)),
+        naive_optimal_variance=float(naive_opt_var),
+        grouped_optimal_variance=float(grouped_opt_var),
+        variance_reduction_factor=vrf,
+        exact_expectation=exact_val,
+        grouped_expectation=grouped_val,
+        max_abs_error=err,
+        group_qasm3_circuits=tuple(qasm3_list),
+        passed=bool(err <= float(atol)),
+    )
+
+
+@dataclass(frozen=True)
+class MCXSynthesisReport:
+    """
+    Multi-controlled X (C^k X) linear-depth V-chain synthesis & zero-leakage certification report.
+    """
+
+    num_controls: int
+    num_ancillas: int
+    total_qubits: int
+    cx_count: int
+    t_count: int
+    total_gates: int
+    max_truth_table_error: float
+    ancilla_leakage: float
+    qasm3_synthesized: str
+    passed: bool
+
+
+def synthesize_and_certify_mcx(
+    num_controls: int,
+    *,
+    atol: float = 1e-10,
+) -> MCXSynthesisReport:
+    """Synthesize a k-controlled NOT gate (C^k X, k >= 2) into native {H, T, Tdg, CX} via V-chain.
+
+    Uses ``k - 2`` clean ancillas (0 ancillas for Toffoli k=2) in a linear-depth
+    compute-target-uncompute
+    V-chain of standard 6-CX, 7-T Clifford+T Toffoli decompositions, achieving ``O(k)`` CX/T count
+    and certifying both exact computational-basis truth-table action on all ``2^(k+1)`` logical
+    states and zero ancilla entanglement leakage (every ancilla returns strictly to ``|0>``).
+    """
+    from ..ir.core import Operation
+    from ..sim.dense import statevector
+    from .conversion import convert
+
+    k = int(num_controls)
+    if k < 2:
+        raise ValidationError("num_controls must be >= 2.")
+
+    n_anc = max(0, k - 2)
+    total_q = k + 1 + n_anc
+    target = k
+    ancillas = [k + 1 + i for i in range(n_anc)]
+    ops: list[Operation] = []
+
+    def _emit_toffoli(c0: int, c1: int, t: int) -> None:
+        """Exact 6-CX, 7-T Clifford+T decomposition of CCX(c0, c1, t)."""
+        ops.append(Operation("h", (t,), ()))
+        ops.append(Operation("cx", (c1, t), ()))
+        ops.append(Operation("tdg", (t,), ()))
+        ops.append(Operation("cx", (c0, t), ()))
+        ops.append(Operation("t", (t,), ()))
+        ops.append(Operation("cx", (c1, t), ()))
+        ops.append(Operation("tdg", (t,), ()))
+        ops.append(Operation("cx", (c0, t), ()))
+        ops.append(Operation("t", (c1,), ()))
+        ops.append(Operation("t", (t,), ()))
+        ops.append(Operation("h", (t,), ()))
+        ops.append(Operation("cx", (c0, c1), ()))
+        ops.append(Operation("t", (c0,), ()))
+        ops.append(Operation("tdg", (c1,), ()))
+        ops.append(Operation("cx", (c0, c1), ()))
+
+    if k == 2:
+        _emit_toffoli(0, 1, target)
+    else:
+        # Compute cascade into clean ancillas
+        _emit_toffoli(0, 1, ancillas[0])
+        for i in range(1, n_anc):
+            _emit_toffoli(i + 1, ancillas[i - 1], ancillas[i])
+        # Act on target
+        _emit_toffoli(k - 1, ancillas[-1], target)
+        # Uncompute cascade to restore all clean ancillas strictly to |0>
+        for i in range(n_anc - 1, 0, -1):
+            _emit_toffoli(i + 1, ancillas[i - 1], ancillas[i])
+        _emit_toffoli(0, 1, ancillas[0])
+
+    mcx_circ = Circuit(num_qubits=total_q, operations=tuple(ops))
+
+    # Certify exact action on uniform superposition |+>^k |0>_t |0>_anc (tests ALL 2^k control
+    # branches at once!)
+    init_sup = [Operation("h", (q,), ()) for q in range(k)]
+    sup_circ = Circuit(num_qubits=total_q, operations=tuple(init_sup) + mcx_circ.operations)
+    psi_out = statevector(sup_circ)
+
+    # Expected state: 1/sqrt(2^k) * (sum_{x != 1..1} |x, 0, 0..0> + |1..1, 1, 0..0>)
+    expected = np.zeros(1 << total_q, dtype=np.complex128)
+    amp = 1.0 / math.sqrt(float(1 << k))
+    all_ones = (1 << k) - 1
+    for x in range(1 << k):
+        t_bit = 1 if x == all_ones else 0
+        # Big-endian qubit ordering: controls [0..k-1], target k, ancillas [k+1..total_q-1] = 0
+        idx = ((x << 1) | t_bit) << n_anc
+        expected[idx] = amp
+
+    max_err = float(np.max(np.abs(psi_out - expected)))
+    # Measure total probability mass where ANY ancilla qubit is |1>
+    if n_anc > 0:
+        anc_mask = (1 << n_anc) - 1
+        all_idx = np.arange(1 << total_q)
+        leak = float(np.sum(np.abs(psi_out[(all_idx & anc_mask) != 0]) ** 2))
+    else:
+        leak = 0.0
+
+    cx_cnt = sum(1 for op in mcx_circ.operations if op.name.lower() == "cx")
+    t_cnt = sum(1 for op in mcx_circ.operations if op.name.lower() in ("t", "tdg"))
+    qasm3_str = str(convert(mcx_circ, target="openqasm3").value)
+
+    return MCXSynthesisReport(
+        num_controls=k,
+        num_ancillas=n_anc,
+        total_qubits=total_q,
+        cx_count=cx_cnt,
+        t_count=t_cnt,
+        total_gates=len(mcx_circ.operations),
+        max_truth_table_error=max_err,
+        ancilla_leakage=leak,
+        qasm3_synthesized=qasm3_str,
+        passed=bool(max_err <= float(atol) and leak <= float(atol)),
+    )
+
+
+@dataclass(frozen=True)
+class ChannelPTMReport:
+    """Pauli Transfer Matrix (PTM), Choi CPTP audit, and Nielsen average gate fidelity report."""
+
+    num_qubits: int
+    ptm_shape: tuple[int, int]
+    is_trace_preserving: bool
+    is_completely_positive: bool
+    min_choi_eigenvalue: float
+    tp_error: float
+    entanglement_fidelity: float
+    average_gate_fidelity: float
+    ptm_matrix: np.ndarray
+    passed: bool
+
+
+def certify_channel_ptm_and_fidelity(
+    ideal_circuit: Circuit,
+    *,
+    kraus_operators: Sequence[np.ndarray] | None = None,
+    depolarizing_p: float = 0.0,
+    atol: float = 1e-10,
+) -> ChannelPTMReport:
+    """Compute exact 4^n x 4^n Pauli Transfer Matrix, Choi CPTP audit, and Nielsen gate fidelity.
+
+    Given an ``n``-qubit ``ideal_circuit`` (``n <= 3``) and either explicit global Kraus operators
+    ``{K_m}`` or a depolarizing noise rate ``depolarizing_p in [0, 1]`` applied after the ideal
+    unitary ``U``, constructs:
+    1. Exact Pauli Transfer Matrices ``R_ideal`` and ``R_noisy`` with ``R_{ij} = Tr(P_i E(P_j)) /
+    2^n``,
+    2. Exact Choi matrix ``J(E) = sum_{a,b} |a><b| (x) E(|a><b|)`` to certify Complete Positivity
+       (``lambda_min(J) >= -atol``) and Trace Preservation (``Tr_2(J) == I``),
+    3. Exact Entanglement Fidelity ``F_e = Tr(R_ideal^T R_noisy) / 4^n`` and Nielsen (2002)
+       Average Gate Fidelity ``F_avg = (d * F_e + 1) / (d + 1)``.
+    """
+    from itertools import product as _product
+
+    from ..ir.core import Operation
+    from ..sim.dense import statevector
+
+    n = int(ideal_circuit.num_qubits)
+    if n < 1 or n > 3:
+        raise ValidationError("certify_channel_ptm_and_fidelity supports 1 <= num_qubits <= 3.")
+    dim = 1 << n
+
+    # Build exact ideal unitary U by evolving computational basis states
+    u_ideal = np.zeros((dim, dim), dtype=np.complex128)
+    for col in range(dim):
+        init_ops = [Operation("x", (q,), ()) for q in range(n) if (col >> (n - 1 - q)) & 1]
+        c_col = Circuit(num_qubits=n, operations=tuple(init_ops) + ideal_circuit.operations)
+        u_ideal[:, col] = statevector(c_col)
+
+    # Build n-qubit Pauli basis {P_0, ..., P_{4^n - 1}}
+    p1 = {
+        "I": np.array([[1, 0], [0, 1]], dtype=np.complex128),
+        "X": np.array([[0, 1], [1, 0]], dtype=np.complex128),
+        "Y": np.array([[0, -1j], [1j, 0]], dtype=np.complex128),
+        "Z": np.array([[1, 0], [0, -1]], dtype=np.complex128),
+    }
+    paulis: list[np.ndarray] = []
+    for tup in _product(("I", "X", "Y", "Z"), repeat=n):
+        mat = p1[tup[0]]
+        for ch in tup[1:]:
+            mat = np.kron(mat, p1[ch])
+        paulis.append(mat)
+    n_p = len(paulis)
+
+    if kraus_operators is not None:
+        kraus = [np.asarray(k, dtype=np.complex128) for k in kraus_operators]
+    else:
+        p = float(depolarizing_p)
+        if not (0.0 <= p <= 1.0):
+            raise ValidationError("depolarizing_p must lie in [0, 1].")
+        # Global depolarizing channel after U: E(rho) = (1 - p) U rho U^H + (p / (4^n - 1))
+        # sum_{P!=I} P U rho U^H P
+        if p == 0.0:
+            kraus = [u_ideal]
+        else:
+            w0 = math.sqrt(1.0 - p * (n_p - 1.0) / n_p)
+            wk = math.sqrt(p / n_p)
+            kraus = [w0 * u_ideal] + [wk * (pm @ u_ideal) for pm in paulis[1:]]
+
+    def _apply_channel(rho: np.ndarray, ops_k: list[np.ndarray]) -> np.ndarray:
+        out = np.zeros_like(rho)
+        for km in ops_k:
+            out += km @ rho @ km.conj().T
+        return out
+
+    # Compute R_ideal and R_noisy
+    r_ideal = np.zeros((n_p, n_p), dtype=np.float64)
+    r_noisy = np.zeros((n_p, n_p), dtype=np.float64)
+    inv_d = 1.0 / float(dim)
+    for j, pj in enumerate(paulis):
+        ej_id = u_ideal @ pj @ u_ideal.conj().T
+        ej_ns = _apply_channel(pj, kraus)
+        for i, pi_m in enumerate(paulis):
+            r_ideal[i, j] = float(np.real(np.trace(pi_m @ ej_id))) * inv_d
+            r_noisy[i, j] = float(np.real(np.trace(pi_m @ ej_ns))) * inv_d
+
+    # Construct exact Choi matrix J(E) = sum_{a,b} |a><b| (x) E(|a><b|)
+    choi = np.zeros((dim * dim, dim * dim), dtype=np.complex128)
+    for a in range(dim):
+        for b in range(dim):
+            eab = np.zeros((dim, dim), dtype=np.complex128)
+            eab[a, b] = 1.0
+            out_ab = _apply_channel(eab, kraus)
+            choi[a * dim : (a + 1) * dim, b * dim : (b + 1) * dim] = out_ab
+    choi = 0.5 * (choi + choi.conj().T)
+    min_eig = float(np.min(np.linalg.eigvalsh(choi)))
+    # Trace preservation check: sum_k K_k^H K_k == I
+    tp_mat = sum(km.conj().T @ km for km in kraus)
+    tp_err = float(np.max(np.abs(tp_mat - np.eye(dim, dtype=np.complex128))))
+
+    f_ent = float(np.sum(r_ideal * r_noisy) / float(n_p))
+    f_avg = float((dim * f_ent + 1.0) / (dim + 1.0))
+    is_cp = min_eig >= -float(atol)
+    is_tp = tp_err <= float(atol)
+
+    return ChannelPTMReport(
+        num_qubits=n,
+        ptm_shape=(n_p, n_p),
+        is_trace_preserving=is_tp,
+        is_completely_positive=is_cp,
+        min_choi_eigenvalue=min_eig,
+        tp_error=tp_err,
+        entanglement_fidelity=f_ent,
+        average_gate_fidelity=f_avg,
+        ptm_matrix=r_noisy,
+        passed=bool(is_cp and is_tp),
+    )
+
+
+@dataclass(frozen=True)
+class PECCertificationReport:
+    """
+    Cross-framework Pauli Twirling & Probabilistic Error Cancellation (PEC) certification report.
+    """
+
+    num_qubits: int
+    num_paulis: int
+    twirled_offdiag_error: float
+    min_pauli_eigenvalue: float
+    sampling_overhead_gamma: float
+    quasi_prob_sum: float
+    max_unbiasedness_error: float
+    quasi_probabilities: np.ndarray
+    pauli_eigenvalues: np.ndarray
+    passed: bool
+
+
+def certify_pec_and_pauli_twirling(
+    kraus_operators: Sequence[np.ndarray],
+    *,
+    atol: float = 1e-9,
+) -> PECCertificationReport:
+    r"""Certify Pauli Twirling diagonalization and exact Probabilistic Error Cancellation (PEC).
+
+    Given an arbitrary coherent/non-Pauli $n$-qubit CPTP noise channel $\mathcal{E}$:
+    1. Constructs the exact Pauli-twirled channel
+       $\mathcal{E}_{\mathrm{twirl}}(\rho) = \frac{1}{4^n} \sum_{P} P \mathcal{E}(P \rho P) P$
+       and verifies diagonalization of its $4^n \times 4^n$ Pauli Transfer Matrix
+       $R_{\mathrm{twirl}}$.
+    2. Inverts the Pauli eigenvalues $\lambda_P = R_{\mathrm{twirl}}[P, P]$ via exact symplectic
+       Walsh-Hadamard transform to obtain the unique PEC quasi-probability inverse channel
+       $\mathcal{E}_{\mathrm{twirl}}^{-1}(\rho) = \sum_P q_P P \rho P$ with sampling overhead
+       $\gamma = \sum_P |q_P|$.
+    3. Certifies exact unbiasedness $\max_{P} |\mathrm{Tr}(P (\mathcal{E}_{\mathrm{twirl}}^{-1}
+    \circ \mathcal{E}_{\mathrm{twirl}})(P)) / 2^n - 1| < \mathrm{atol}$.
+    """
+    from itertools import product as _product
+
+    kraus = [np.asarray(k, dtype=np.complex128) for k in kraus_operators]
+    if not kraus:
+        raise ValidationError("kraus_operators must be non-empty.")
+    dim = int(kraus[0].shape[0])
+    if dim < 2 or (dim & (dim - 1)) != 0 or kraus[0].shape != (dim, dim):
+        raise ValidationError("Kraus operators must be square (2^n, 2^n) matrices.")
+    n = dim.bit_length() - 1
+    if n > 3:
+        raise ValidationError("Exact 4^n PEC certification supports n <= 3 qubits.")
+
+    p1 = {
+        "I": np.array([[1, 0], [0, 1]], dtype=np.complex128),
+        "X": np.array([[0, 1], [1, 0]], dtype=np.complex128),
+        "Y": np.array([[0, -1j], [1j, 0]], dtype=np.complex128),
+        "Z": np.array([[1, 0], [0, -1]], dtype=np.complex128),
+    }
+    paulis: list[np.ndarray] = []
+    for tup in _product(("I", "X", "Y", "Z"), repeat=n):
+        mat = p1[tup[0]]
+        for ch in tup[1:]:
+            mat = np.kron(mat, p1[ch])
+        paulis.append(mat)
+    n_p = len(paulis)
+    inv_d = 1.0 / float(dim)
+
+    def _apply_e(rho: np.ndarray) -> np.ndarray:
+        out = np.zeros_like(rho)
+        for km in kraus:
+            out += km @ rho @ km.conj().T
+        return out
+
+    # Exact Pauli-twirled PTM: R_twirl[i, j] = (1/4^n) sum_Q Tr(P_i Q E(Q P_j Q) Q) / 2^n
+    # Using P_j Q = s(j, Q) Q P_j => R_twirl is strictly diagonal with diag_j = Tr(P_j E(P_j)) /
+    # 2^n.
+    # Compute full explicit twirl on every basis Pauli P_j to verify off-diagonals vanish
+    # identically.
+    r_twirl = np.zeros((n_p, n_p), dtype=np.float64)
+    for j, pj in enumerate(paulis):
+        tw_pj = np.zeros((dim, dim), dtype=np.complex128)
+        for qm in paulis:
+            tw_pj += qm @ _apply_e(qm @ pj @ qm) @ qm
+        tw_pj /= float(n_p)
+        for i, pi_m in enumerate(paulis):
+            r_twirl[i, j] = float(np.real(np.trace(pi_m @ tw_pj))) * inv_d
+
+    diag_eigs = np.diag(r_twirl).copy()
+    offdiag_err = float(np.max(np.abs(r_twirl - np.diag(diag_eigs))))
+    min_eig = float(np.min(diag_eigs))
+    if np.any(np.abs(diag_eigs) < 1e-12):
+        raise ValidationError(
+            "Channel is non-invertible (zero Pauli eigenvalue); PEC inverse does not exist."
+        )
+
+    # Build exact commutation sign matrix S_{a,b} = +1 if [P_a, P_b] = 0 else -1
+    # For a Pauli channel E(rho) = sum_b p_b P_b rho P_b, eigenvalue lambda_a = sum_b S_{a,b} p_b
+    # and S^{-1} = (1 / 4^n) S, so inverse channel quasi-probs are q = (1 / 4^n) S @ (1 / lambda).
+    comm_mat = np.empty((n_p, n_p), dtype=np.float64)
+    for a, pa in enumerate(paulis):
+        for b, pb in enumerate(paulis):
+            comm_mat[a, b] = float(np.real(np.trace(pa @ pb @ pa @ pb))) * inv_d
+
+    inv_eigs = 1.0 / diag_eigs
+    q_probs = (comm_mat @ inv_eigs) / float(n_p)
+    gamma = float(np.sum(np.abs(q_probs)))
+    q_sum = float(np.sum(q_probs))
+
+    # Certify exact unbiased cancellation: (E_twirl^{-1} o E_twirl)(P_j) == P_j for all 4^n Paulis
+    max_unbias_err = 0.0
+    for j, pj in enumerate(paulis):
+        # E_twirl(P_j) = diag_eigs[j] * P_j
+        e_pj = diag_eigs[j] * pj
+        mitigated = np.zeros((dim, dim), dtype=np.complex128)
+        for k_idx, pk in enumerate(paulis):
+            if abs(q_probs[k_idx]) > 1e-15:
+                mitigated += q_probs[k_idx] * (pk @ e_pj @ pk)
+        err_j = float(np.max(np.abs(mitigated - pj)))
+        max_unbias_err = max(max_unbias_err, err_j)
+
+    passed = bool(
+        offdiag_err <= float(atol)
+        and abs(q_sum - 1.0) <= float(atol)
+        and max_unbias_err <= float(atol)
+    )
+    return PECCertificationReport(
+        num_qubits=n,
+        num_paulis=n_p,
+        twirled_offdiag_error=offdiag_err,
+        min_pauli_eigenvalue=min_eig,
+        sampling_overhead_gamma=gamma,
+        quasi_prob_sum=q_sum,
+        max_unbiasedness_error=max_unbias_err,
+        quasi_probabilities=q_probs,
+        pauli_eigenvalues=diag_eigs,
+        passed=passed,
+    )

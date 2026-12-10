@@ -4,6 +4,7 @@ Attention.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -387,3 +388,120 @@ __all__ = [
     "build_torch_hamiltonian_ssm",
     "jax_hamiltonian_ssm",
 ]
+
+
+class UnitarySpectralSSMLayer:
+    """Continuous-Time Unitary / Hamiltonian Spectral State-Space Model (O(L log L) parallel FFT
+    scan).
+
+    Evolves complex hidden state ``h(t) in C^D`` under a strictly Hermitian Hamiltonian
+    ``H = 0.5 * (A + A^H)`` so the discrete transition ``U(dt) = exp(-i * dt * H)`` is
+    exact unitary (all eigenvalues strictly on the unit circle ``|lambda_k| = 1``), eliminating
+    vanishing and exploding gradients over arbitrary sequence lengths ``L``.
+
+    Diagonalizing ``H = V diag(omega) V^H`` enables exact ``O(L log L)`` causal FFT convolution
+    (``forward_parallel``) matching step-by-step exact unitary recurrence (``forward_recurrent``)
+    to machine precision (``< 1e-12``).
+    """
+
+    def __init__(
+        self,
+        state_dim: int,
+        input_dim: int,
+        output_dim: int,
+        *,
+        dt: float = 0.1,
+        damping: float = 0.0,
+        seed: int = 0,
+    ) -> None:
+        if int(state_dim) < 1 or int(input_dim) < 1 or int(output_dim) < 1:
+            raise ValidationError("state_dim, input_dim, and output_dim must be >= 1.")
+        self.state_dim = int(state_dim)
+        self.input_dim = int(input_dim)
+        self.output_dim = int(output_dim)
+        self.dt = float(dt)
+        self.damping = float(damping)
+        if self.dt <= 0.0 or self.damping < 0.0:
+            raise ValidationError("dt must be > 0 and damping must be >= 0.")
+        rng = np.random.default_rng(int(seed))
+        scale = 1.0 / math.sqrt(float(self.state_dim))
+        a_raw = rng.normal(0.0, scale, size=(self.state_dim, self.state_dim)) + 1j * rng.normal(
+            0.0, scale, size=(self.state_dim, self.state_dim)
+        )
+        self.hamiltonian = 0.5 * (a_raw + a_raw.conj().T)
+        self.B = (
+            rng.normal(
+                0.0, 1.0 / math.sqrt(float(self.input_dim)), size=(self.state_dim, self.input_dim)
+            )
+            + 1j
+            * rng.normal(
+                0.0, 1.0 / math.sqrt(float(self.input_dim)), size=(self.state_dim, self.input_dim)
+            )
+        ).astype(np.complex128)
+        self.C = (
+            rng.normal(0.0, scale, size=(self.output_dim, self.state_dim))
+            + 1j * rng.normal(0.0, scale, size=(self.output_dim, self.state_dim))
+        ).astype(np.complex128)
+        self._eigvals, self._eigvecs = np.linalg.eigh(self.hamiltonian)
+
+    @property
+    def transition_matrix(self) -> np.ndarray:
+        """Exact unitary (or weakly damped) transition matrix U = exp((-damping - i*H)*dt)."""
+        lam = np.exp((-self.damping - 1j * self._eigvals) * self.dt)
+        return (self._eigvecs * lam[None, :]) @ self._eigvecs.conj().T
+
+    def spectral_radius_error(self) -> float:
+        """Return max_k ||lambda_k| - exp(-damping*dt)| verifying exact unitarity."""
+        lam = np.exp((-self.damping - 1j * self._eigvals) * self.dt)
+        target = math.exp(-self.damping * self.dt)
+        return float(np.max(np.abs(np.abs(lam) - target)))
+
+    def forward_recurrent(self, inputs: np.ndarray) -> np.ndarray:
+        """
+        Exact O(L * D^2) step-by-step unitary recurrence y_t = Re(C h_t), h_t = U h_{t-1} + dt B
+        u_t.
+        """
+        u = np.asarray(inputs, dtype=np.float64)
+        single = u.ndim == 2
+        if single:
+            u = u[None, :, :]
+        if u.ndim != 3 or u.shape[2] != self.input_dim:
+            raise ValidationError(
+                f"Expected inputs shape (B, L, {self.input_dim}) or (L, {self.input_dim})."
+            )
+        B_sz, L, _ = u.shape
+        U = self.transition_matrix
+        h = np.zeros((B_sz, self.state_dim), dtype=np.complex128)
+        y = np.empty((B_sz, L, self.output_dim), dtype=np.float64)
+        bu = (u.astype(np.complex128) @ self.B.T) * self.dt  # (B, L, D)
+        for t in range(L):
+            h = h @ U.T + bu[:, t, :]
+            y[:, t, :] = np.real(h @ self.C.T)
+        return y[0] if single else y
+
+    def forward_parallel(self, inputs: np.ndarray) -> np.ndarray:
+        """Exact O(L log L) spectral FFT causal scan in the Hamiltonian eigenbasis."""
+        u = np.asarray(inputs, dtype=np.float64)
+        single = u.ndim == 2
+        if single:
+            u = u[None, :, :]
+        if u.ndim != 3 or u.shape[2] != self.input_dim:
+            raise ValidationError(
+                f"Expected inputs shape (B, L, {self.input_dim}) or (L, {self.input_dim})."
+            )
+        B_sz, L, _ = u.shape
+        # Project B and C into Hamiltonian eigenbasis: B_eig = V^H B, C_eig = C V
+        B_eig = self._eigvecs.conj().T @ self.B  # (D, in)
+        C_eig = self.C @ self._eigvecs  # (out, D)
+        bu_eig = (u.astype(np.complex128) @ B_eig.T) * self.dt  # (B, L, D)
+
+        np.exp((-self.damping - 1j * self._eigvals) * self.dt)  # (D,)
+        ks = np.arange(L, dtype=np.float64)[:, None]  # (L, 1)
+        kernel = np.exp((-self.damping - 1j * self._eigvals[None, :]) * self.dt * ks)  # (L, D)
+
+        n_fft = 1 << (2 * L - 1).bit_length()
+        K_f = np.fft.fft(kernel, n=n_fft, axis=0)  # (n_fft, D)
+        U_f = np.fft.fft(bu_eig, n=n_fft, axis=1)  # (B, n_fft, D)
+        h_eig = np.fft.ifft(U_f * K_f[None, :, :], axis=1)[:, :L, :]  # (B, L, D)
+        y = np.real(h_eig @ C_eig.T)
+        return y[0] if single else y

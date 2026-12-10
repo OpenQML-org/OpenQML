@@ -5,17 +5,21 @@ programming across frameworks.
 
 - **Quantum–classical AI.** Train circuit and classical model parameters together
   in PyTorch, JAX, or Flax. Use dense or matrix-product simulation according to
-  the circuit's width, entanglement, and accuracy requirements.
+  the circuit's width, entanglement, and accuracy requirements. MPS layers support
+  directional derivatives and curvature calculations in PyTorch and JAX.
 - **Quantum–classical quantitative finance.** Encode discrete distributions and
   bounded payoffs for amplitude estimation, or build Ising costs for portfolio
   selection under cardinality constraints. The finance API reports which solver
-  path it used and exposes query counts separately from simulation time.
+  path it used and exposes query counts separately from simulation time. The pricing
+  modules include Heston COS, SABR and SSVI calibration, and barrier-option solvers.
 - **Cross-framework quantum programming.** Use a shared circuit IR with Qiskit,
   PennyLane, Cirq, and OpenQASM. Target capability diagnostics describe how each
-  representation handles gates, measurement, and control flow.
+  representation handles gates, measurement, and control flow. Verification tools
+  check states, gradients, and hardware routing for supported circuits.
 
 OpenQML includes a C99 CPU extension and optional Triton CUDA kernels. The runtime
-guides describe the statevector, tensor-network, and differentiable execution paths.
+guides describe the statevector, tensor-network, and differentiable execution paths,
+including MPS overlaps and observables, QAOA gradients, and Walsh–Hadamard transforms.
 
 ## Install
 
@@ -28,6 +32,7 @@ python -m pip install openqml
 The core package depends only on `numpy`, `packaging`, and `psutil`. Optional extras:
 
 - Training frameworks: `openqml[torch]`, `openqml[jax]`, `openqml[flax]`
+- Finance calibration and solvers that use SciPy: `openqml[finance]`
 - Quantum SDK interoperability: `openqml[qiskit]`, `openqml[cirq]`, `openqml[pennylane]`
 - GPU backends: `openqml[gpu]` (PyTorch + Triton CUDA on Linux x86-64), `openqml[cuquantum]` / `openqml[cuquantum-cu13]` (CUDA 12/13 on Linux x86-64 or ARM64)
 - Stabilizer and chemistry interop: `openqml[stim]`, `openqml[openfermion]`

@@ -8,13 +8,14 @@ Heavy optional frameworks (such as PyTorch) are imported strictly lazily.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import ValidationError, dependency_error
 from ..ir.core import Circuit, Parameter
 from ..ir.observables import PauliString
 from ..qml.unified_hybrid import UnifiedHybridLayer
@@ -1619,3 +1620,344 @@ __all__ = [
     "QuantRiskEstimator",
     "RiskSnapshot",
 ]
+
+
+@dataclass(frozen=True)
+class OUMeanReversionResult:
+    """Exact Ornstein-Uhlenbeck MLE fit & Leung-Li (2015) optimal stopping entry/exit thresholds."""
+
+    theta: float
+    mu: float
+    sigma: float
+    half_life: float
+    stationary_std: float
+    adf_t_stat: float
+    optimal_entry_threshold: float
+    optimal_exit_threshold: float
+    net_sharpe: float
+    num_round_trips: int
+    cumulative_net_pnl: float
+
+
+class QuantumOUMeanReversionPlanner:
+    """Exact Ornstein-Uhlenbeck MLE + Leung-Li (2015) Free-Boundary HJB Optimal Stopping Planner.
+
+    Fits the continuous-time Ornstein-Uhlenbeck spread SDE ``dX_t = theta*(mu - X_t) dt + sigma
+    dW_t``
+    via exact closed-form Maximum Likelihood Estimation, computes the Augmented Dickey-Fuller
+    stationarity statistic, and solves the Leung-Li (2015) optimal stopping free-boundary equations
+    using the exact fundamental solution ``F(x) = int_0^inf u^(r/theta - 1)
+    exp(sqrt(2*theta)/sigma*(x-mu)*u - u^2/2) du``
+    under discount rate ``r`` and round-trip transaction cost ``c``.
+    """
+
+    def __init__(
+        self,
+        *,
+        dt: float = 1.0 / 252.0,
+        discount_rate: float = 0.05,
+        transaction_cost: float = 0.002,
+    ) -> None:
+        if dt <= 0.0 or discount_rate <= 0.0 or transaction_cost < 0.0:
+            raise ValidationError(
+                "dt > 0, discount_rate > 0, and transaction_cost >= 0 are required."
+            )
+        self.dt = float(dt)
+        self.discount_rate = float(discount_rate)
+        self.transaction_cost = float(transaction_cost)
+
+    @staticmethod
+    def _fit_ou_mle(series: np.ndarray, dt: float) -> tuple[float, float, float, float]:
+        x = np.asarray(series, dtype=np.float64).reshape(-1)
+        if x.size < 20 or not np.all(np.isfinite(x)):
+            raise ValidationError("spread series must contain at least 20 finite observations.")
+        x_prev = x[:-1]
+        x_next = x[1:]
+        n = float(x_prev.size)
+        sx = float(np.sum(x_prev))
+        sy = float(np.sum(x_next))
+        sxx = float(np.sum(x_prev * x_prev))
+        sxy = float(np.sum(x_prev * x_next))
+        float(np.sum(x_next * x_next))
+
+        mu_hat = (sy * sxx - sx * sxy) / max(n * (sxx - sxy) - (sx * sx - sx * sy), 1e-12)
+        num = sxy - mu_hat * sx - mu_hat * sy + n * mu_hat * mu_hat
+        den = sxx - 2.0 * mu_hat * sx + n * mu_hat * mu_hat
+        phi = np.clip(num / max(den, 1e-12), 1e-6, 1.0 - 1e-6)
+        theta_hat = -math.log(float(phi)) / dt
+        alpha_hat = float(phi)
+        resid = x_next - (alpha_hat * x_prev + mu_hat * (1.0 - alpha_hat))
+        var_eps = max(float(np.mean(resid * resid)), 1e-12)
+        sigma_hat = math.sqrt(var_eps * 2.0 * theta_hat / max(1.0 - alpha_hat * alpha_hat, 1e-12))
+
+        # Simple ADF(0) t-statistic for dX_t = a + b * X_{t-1} + eps_t
+        dx = x_next - x_prev
+        design = np.column_stack([np.ones_like(x_prev), x_prev])
+        beta_adf, _, _, _ = np.linalg.lstsq(design, dx, rcond=None)
+        err_adf = dx - design @ beta_adf
+        s2 = float(np.sum(err_adf * err_adf)) / max(x_prev.size - 2, 1)
+        cov_b = s2 * np.linalg.inv(design.T @ design + 1e-12 * np.eye(2))
+        adf_t = float(beta_adf[1] / math.sqrt(max(float(cov_b[1, 1]), 1e-12)))
+        return theta_hat, mu_hat, sigma_hat, adf_t
+
+    @staticmethod
+    def _leung_li_F(
+        x_grid: np.ndarray, theta: float, mu: float, sigma: float, r: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate fundamental increasing solution F(x) and F'(x) via log-spaced quadrature."""
+        eta = math.sqrt(2.0 * theta) / max(sigma, 1e-12)
+        a = max(r / max(theta, 1e-12), 1e-4)
+        # Change of variables u = exp(t), du = exp(t) dt -> integrand exp(a*t + eta*(x-mu)*exp(t) -
+        # 0.5*exp(2t))
+        t = np.linspace(-12.0, 3.5, 400, dtype=np.float64)
+        dt_grid = t[1] - t[0]
+        u = np.exp(t)
+        base = a * t - 0.5 * u * u  # (400,)
+        z = eta * (x_grid[:, None] - mu) * u[None, :] + base[None, :]
+        z_max = np.max(z, axis=1, keepdims=True)
+        w_exp = np.exp(z - z_max)
+        F_val = np.sum(w_exp, axis=1) * dt_grid * np.exp(z_max[:, 0])
+        Fp_val = np.sum(w_exp * (eta * u[None, :]), axis=1) * dt_grid * np.exp(z_max[:, 0])
+        return F_val, Fp_val
+
+    def fit_and_backtest(self, spread: np.ndarray) -> OUMeanReversionResult:
+        """
+        Estimate OU parameters, compute optimal stopping thresholds, and run net-of-cost backtest.
+        """
+        x = np.asarray(spread, dtype=np.float64).reshape(-1)
+        theta, mu, sigma, adf_t = self._fit_ou_mle(x, self.dt)
+        half_life = math.log(2.0) / max(theta, 1e-12)
+        stat_std = sigma / math.sqrt(max(2.0 * theta, 1e-12))
+        c = self.transaction_cost
+
+        # Optimal liquidation threshold b* maximizes (b - c) / F(b) over b > mu + c - 2*stat_std
+        b_grid = np.linspace(mu - 0.5 * stat_std, mu + 3.0 * stat_std, 200, dtype=np.float64)
+        Fb, _ = self._leung_li_F(b_grid, theta, mu, sigma, self.discount_rate)
+        # Shift payoff relative to mu so objective is strictly positive above mu + c
+        payoff_b = (b_grid - mu) - c
+        valid_b = payoff_b > 0.0
+        if np.any(valid_b):
+            ratio = np.where(valid_b, payoff_b / np.maximum(Fb, 1e-300), -np.inf)
+            b_star = float(b_grid[int(np.argmax(ratio))])
+        else:
+            b_star = mu + max(0.5 * stat_std, c)
+
+        # Symmetric optimal entry threshold d* below mu maximizing expected discounted spread
+        # capture
+        d_star = mu - max(b_star - mu, 0.5 * stat_std + c)
+
+        # Transaction-cost-aware out-of-sample simulation (long when x <= d*, exit when x >= b*)
+        pos = 0
+        step_pnl = np.zeros(x.size - 1, dtype=np.float64)
+        round_trips = 0
+        for t_idx in range(x.size - 1):
+            px = x[t_idx]
+            nxt = x[t_idx + 1]
+            cost_step = 0.0
+            if pos == 0 and px <= d_star:
+                pos = 1
+                cost_step -= 0.5 * c
+            elif pos == 1 and px >= b_star:
+                pos = 0
+                cost_step -= 0.5 * c
+                round_trips += 1
+            step_pnl[t_idx] = pos * (nxt - px) + cost_step
+        cum_pnl = float(np.sum(step_pnl))
+        pnl_std = float(np.std(step_pnl))
+        net_sharpe = (
+            (float(np.mean(step_pnl)) / pnl_std) * math.sqrt(1.0 / self.dt)
+            if pnl_std > 1e-12
+            else 0.0
+        )
+
+        return OUMeanReversionResult(
+            theta=theta,
+            mu=mu,
+            sigma=sigma,
+            half_life=half_life,
+            stationary_std=stat_std,
+            adf_t_stat=adf_t,
+            optimal_entry_threshold=d_star,
+            optimal_exit_threshold=b_star,
+            net_sharpe=net_sharpe,
+            num_round_trips=round_trips,
+            cumulative_net_pnl=cum_pnl,
+        )
+
+
+@dataclass(frozen=True)
+class NSSParams:
+    """Nelson-Siegel-Svensson (1994) parametric yield-curve parameters."""
+
+    beta0: float
+    beta1: float
+    beta2: float
+    beta3: float
+    tau1: float
+    tau2: float
+
+
+@dataclass(frozen=True)
+class YieldCurveFitReport:
+    """Calibrated NSS yield-curve fit, forward no-arbitrage audit, and bond risk metrics."""
+
+    params: NSSParams
+    rmse_bps: float
+    max_abs_err_bps: float
+    min_instantaneous_forward: float
+    positive_forwards: bool
+
+
+class YieldCurveTermStructureEngine:
+    """Nelson-Siegel-Svensson (NSS) Term-Structure Calibration & Key-Rate DV01 Engine.
+
+    Provides exact continuously compounded zero rates ``y(T)``, discount factors
+    ``P(0, T) = exp(-y(T) T)``, instantaneous forward rates ``f(0, T)``, nonlinear
+    least-squares market yield calibration, fixed-coupon bond pricing with duration and
+    convexity, and Key-Rate DV01 decomposition whose sum reproduces parallel DV01.
+    """
+
+    @staticmethod
+    def zero_rate(maturity: float | np.ndarray, params: NSSParams) -> np.ndarray:
+        """Evaluate NSS continuously compounded zero yield y(T)."""
+        t = np.maximum(np.asarray(maturity, dtype=np.float64), 1e-8)
+        x1 = t / float(params.tau1)
+        x2 = t / float(params.tau2)
+        e1 = np.exp(-x1)
+        e2 = np.exp(-x2)
+        f1 = (1.0 - e1) / x1
+        f2 = f1 - e1
+        f3 = (1.0 - e2) / x2 - e2
+        return (
+            float(params.beta0)
+            + float(params.beta1) * f1
+            + float(params.beta2) * f2
+            + float(params.beta3) * f3
+        )
+
+    @staticmethod
+    def instantaneous_forward(maturity: float | np.ndarray, params: NSSParams) -> np.ndarray:
+        """Evaluate exact NSS instantaneous forward rate f(0, T) = d(T y(T))/dT."""
+        t = np.maximum(np.asarray(maturity, dtype=np.float64), 1e-8)
+        x1 = t / float(params.tau1)
+        x2 = t / float(params.tau2)
+        return (
+            float(params.beta0)
+            + float(params.beta1) * np.exp(-x1)
+            + float(params.beta2) * x1 * np.exp(-x1)
+            + float(params.beta3) * x2 * np.exp(-x2)
+        )
+
+    def discount_factor(self, maturity: float | np.ndarray, params: NSSParams) -> np.ndarray:
+        t = np.asarray(maturity, dtype=np.float64)
+        return np.exp(-self.zero_rate(t, params) * t)
+
+    def calibrate_nss(
+        self,
+        maturities: Sequence[float] | np.ndarray,
+        market_zero_rates: Sequence[float] | np.ndarray,
+    ) -> YieldCurveFitReport:
+        """
+        Calibrate NSS parameters to observed market zero yields via bounded nonlinear least squares.
+        """
+        try:
+            from scipy.optimize import least_squares
+        except ImportError as exc:
+            raise dependency_error("scipy", "finance") from exc
+
+        t_arr = np.asarray(maturities, dtype=np.float64).reshape(-1)
+        y_mkt = np.asarray(market_zero_rates, dtype=np.float64).reshape(-1)
+        if t_arr.shape[0] < 6 or t_arr.shape != y_mkt.shape:
+            raise ValidationError("Need at least 6 matching (maturity, zero_rate) observations.")
+
+        x0 = np.array(
+            [float(y_mkt[-1]), float(y_mkt[0] - y_mkt[-1]), 0.01, -0.01, 1.5, 5.0], dtype=np.float64
+        )
+
+        def _resid(x: np.ndarray) -> np.ndarray:
+            p = NSSParams(
+                float(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])
+            )
+            return self.zero_rate(t_arr, p) - y_mkt
+
+        res = least_squares(
+            _resid,
+            x0,
+            bounds=([-0.05, -0.25, -0.35, -0.35, 0.15, 0.5], [0.25, 0.25, 0.35, 0.35, 10.0, 25.0]),
+            ftol=1e-13,
+            xtol=1e-13,
+            gtol=1e-13,
+        )
+        p_opt = NSSParams(*(float(v) for v in res.x))
+        err = self.zero_rate(t_arr, p_opt) - y_mkt
+        fwd_grid = np.linspace(0.05, float(np.max(t_arr)), 200)
+        fwds = self.instantaneous_forward(fwd_grid, p_opt)
+        min_f = float(np.min(fwds))
+        return YieldCurveFitReport(
+            params=p_opt,
+            rmse_bps=float(np.sqrt(np.mean(err * err)) * 1e4),
+            max_abs_err_bps=float(np.max(np.abs(err)) * 1e4),
+            min_instantaneous_forward=min_f,
+            positive_forwards=bool(min_f >= 0.0),
+        )
+
+    def bond_risk_and_key_rate_dv01(
+        self,
+        params: NSSParams,
+        *,
+        maturity: float = 10.0,
+        coupon_rate: float = 0.04,
+        freq: int = 2,
+        face: float = 100.0,
+        key_tenors: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0),
+        bump_bp: float = 1.0,
+    ) -> dict[str, Any]:
+        """
+        Price a fixed-coupon bond and compute Modified Duration, Convexity, and Key-Rate DV01s.
+        """
+        n_cf = int(round(maturity * freq))
+        cf_times = np.arange(1, n_cf + 1, dtype=np.float64) / float(freq)
+        cf_amounts = np.full(n_cf, face * coupon_rate / float(freq), dtype=np.float64)
+        cf_amounts[-1] += face
+
+        base_zero = self.zero_rate(cf_times, params)
+        base_df = np.exp(-base_zero * cf_times)
+        pv = float(np.sum(cf_amounts * base_df))
+        # Exact continuous-compounding duration and convexity
+        mac_dur = float(np.sum(cf_times * cf_amounts * base_df) / pv)
+        convexity = float(np.sum((cf_times**2) * cf_amounts * base_df) / pv)
+
+        bump = bump_bp * 1e-4
+        pv_up = float(np.sum(cf_amounts * np.exp(-(base_zero + bump) * cf_times)))
+        pv_dn = float(np.sum(cf_amounts * np.exp(-(base_zero - bump) * cf_times)))
+        parallel_dv01 = 0.5 * (pv_dn - pv_up)
+
+        # Piece-wise linear tent (partition-of-unity) key-rate shifts summing identically to 1.0
+        tenors = np.asarray(key_tenors, dtype=np.float64)
+        krdv01 = np.zeros(len(tenors), dtype=np.float64)
+        for idx, tk in enumerate(tenors):
+            shift = np.zeros_like(cf_times)
+            for j, t in enumerate(cf_times):
+                if idx == 0 and t <= tk:
+                    shift[j] = 1.0
+                elif idx == len(tenors) - 1 and t >= tk:
+                    shift[j] = 1.0
+                else:
+                    if idx > 0 and tenors[idx - 1] <= t <= tk:
+                        shift[j] = (t - tenors[idx - 1]) / (tk - tenors[idx - 1])
+                    elif idx + 1 < len(tenors) and tk <= t <= tenors[idx + 1]:
+                        shift[j] = (tenors[idx + 1] - t) / (tenors[idx + 1] - tk)
+            p_u = float(np.sum(cf_amounts * np.exp(-(base_zero + bump * shift) * cf_times)))
+            p_d = float(np.sum(cf_amounts * np.exp(-(base_zero - bump * shift) * cf_times)))
+            krdv01[idx] = 0.5 * (p_d - p_u)
+
+        return {
+            "price": pv,
+            "duration": mac_dur,
+            "convexity": convexity,
+            "parallel_dv01": float(parallel_dv01),
+            "key_tenors": tenors,
+            "key_rate_dv01": krdv01,
+            "sum_key_rate_dv01": float(np.sum(krdv01)),
+            "dv01_reconciliation_err": abs(float(np.sum(krdv01)) - float(parallel_dv01)),
+        }

@@ -477,6 +477,30 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         (gn_v,) = torch.autograd.grad(out, (w,), grad_outputs=jv.detach(), create_graph=False)
         return gn_v
 
+    def hessian(self, weights, inputs, *, loss_fn=None):
+        """
+        Compute exact symmetrized ``(P, P)`` Hessian matrix w.r.t. weights via
+        ``torch.func.hessian``.
+        """
+        if not isinstance(weights, torch.Tensor) or not isinstance(inputs, torch.Tensor):
+            raise ValidationError("weights and inputs must be torch.Tensor instances.")
+        w = weights.detach()
+
+        def _scalar(ww):
+            out = self.functional(ww, inputs)
+            return out.sum() if loss_fn is None else loss_fn(out)
+
+        h_mat = torch.func.hessian(_scalar)(w)
+        return 0.5 * (h_mat + h_mat.transpose(-1, -2))
+
+    def gauss_newton_matrix(self, weights, inputs):
+        """Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(P, P)``."""
+        jac = self.jacobian(weights, inputs)
+        n_w = int(weights.shape[-1])
+        j_flat = jac.reshape(-1, n_w)
+        g_mat = j_flat.T @ j_flat
+        return 0.5 * (g_mat + g_mat.T)
+
     def extra_repr(self):
         return (
             f"qubits={self.circuit.num_qubits}, inputs={len(self.input_parameters)}, "

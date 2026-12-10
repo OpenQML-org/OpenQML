@@ -335,3 +335,106 @@ def shadow_estimate(
         max_work,
         max_memory_mb,
     )
+
+
+def shadow_pauli_expectation_fast(
+    bases: np.ndarray,
+    outcomes: np.ndarray,
+    observables,
+    *,
+    num_groups: int = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate M Pauli observables from S randomized Pauli shadow snapshots on arbitrary N qubits.
+
+    Uses the GIL-free OpenMP C99 ``shadow_pauli_expectation_batch`` kernel when compiled,
+    computing exact Huang-Kueng-Preskill Median-of-Means (``num_groups > 1``) or unbiased
+    mean (``num_groups == 1``) expectations and empirical standard errors in ``O(S * M * w)``.
+
+    Parameters
+    ----------
+    bases:
+        ``int8`` array of shape ``(S, N)`` with entries ``0=X, 1=Y, 2=Z``.
+    outcomes:
+        ``int8`` array of shape ``(S, N)`` with measurement bits ``0`` (+1) or ``1`` (-1).
+    observables:
+        Sequence of Pauli strings (e.g. ``"IXYZ"``), ``PauliString``, or ``dict[int, str]``.
+    num_groups:
+        Number of Median-of-Means groups ``K >= 1``.
+    """
+    b_arr = np.ascontiguousarray(bases, dtype=np.int8)
+    o_arr = np.ascontiguousarray(outcomes, dtype=np.int8)
+    if b_arr.ndim != 2 or o_arr.shape != b_arr.shape:
+        raise ValidationError("bases and outcomes must be 2D arrays of matching shape (S, N).")
+    S, N = b_arr.shape
+    K = integer(num_groups, "num_groups", 1)
+
+    axis_map = {"X": 0, "Y": 1, "Z": 2}
+    p_off = [0]
+    p_q: list[int] = []
+    p_ax: list[int] = []
+    coeffs: list[float] = []
+    for obs in observables:
+        coeff = 1.0
+        if isinstance(obs, dict):
+            items = [(int(q), str(ch).upper()) for q, ch in obs.items() if str(ch).upper() != "I"]
+        elif hasattr(obs, "paulis"):
+            coeff = float(getattr(obs, "coefficient", 1.0))
+            items = [(q, ch) for q, ch in enumerate(obs.paulis) if ch != "I"]
+        elif isinstance(obs, str):
+            items = [(q, ch) for q, ch in enumerate(obs.upper()) if ch != "I"]
+        else:
+            raise ValidationError(f"Unsupported observable type {type(obs).__name__}.")
+        for q, ch in items:
+            if q < 0 or q >= N or ch not in axis_map:
+                raise ValidationError(f"Invalid Pauli entry ({q}, {ch!r}) for {N} qubits.")
+            p_q.append(q)
+            p_ax.append(axis_map[ch])
+        p_off.append(len(p_q))
+        coeffs.append(coeff)
+
+    M = len(coeffs)
+    if M == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    off_arr = np.array(p_off, dtype=np.int32)
+    q_arr = np.array(p_q, dtype=np.int32)
+    ax_arr = np.array(p_ax, dtype=np.int8)
+    c_arr = np.array(coeffs, dtype=np.float64)
+    out_val = np.empty(M, dtype=np.float64)
+    out_err = np.empty(M, dtype=np.float64)
+
+    try:
+        from . import _cpu_kernels as _ck
+
+        c_fn = getattr(_ck, "shadow_pauli_expectation_batch", None)
+    except ImportError:
+        c_fn = None
+
+    if c_fn is not None:
+        c_fn(b_arr, o_arr, off_arr, q_arr, ax_arr, int(K), out_val, out_err)
+        return c_arr * out_val, np.abs(c_arr) * out_err
+
+    # Vectorized NumPy fallback
+    K_eff = min(int(K), S)
+    for m in range(M):
+        st, en = int(off_arr[m]), int(off_arr[m + 1])
+        w = en - st
+        if w == 0:
+            out_val[m] = 1.0
+            out_err[m] = 0.0
+            continue
+        qs = q_arr[st:en]
+        axs = ax_arr[st:en]
+        matched = np.all(b_arr[:, qs] == axs[None, :], axis=1)
+        parity = np.sum(o_arr[:, qs] & 1, axis=1) & 1
+        vals = np.where(matched, np.where(parity == 0, 3.0**w, -(3.0**w)), 0.0)
+        if K_eff == 1:
+            out_val[m] = float(np.mean(vals))
+        else:
+            splits = [
+                float(np.mean(vals[(g * S) // K_eff : ((g + 1) * S) // K_eff]))
+                for g in range(K_eff)
+            ]
+            out_val[m] = float(np.median(splits))
+        out_err[m] = float(np.std(vals, ddof=1) / np.sqrt(S)) if S > 1 else 0.0
+    return c_arr * out_val, np.abs(c_arr) * out_err

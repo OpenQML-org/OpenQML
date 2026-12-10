@@ -1394,3 +1394,54 @@ def apply_device_phase_table(state, qubits, phases):
     from ._triton_kernels import launch_apply_phase_table
 
     return launch_apply_phase_table(state, qubits, phases)
+
+
+def mps_overlap_device(sites_a, sites_b):
+    """Dispatch exact MPS-MPS overlap <phi | psi> to Triton GPU kernel when active."""
+    import torch
+
+    if (
+        not sites_a
+        or not _use_triton_kernel(sites_a[0], None, torch)
+        or (
+            torch.is_grad_enabled()
+            and (any(s.requires_grad for s in sites_a) or any(s.requires_grad for s in sites_b))
+        )
+    ):
+        return None
+    from ._triton_kernels import launch_mps_overlap
+
+    return launch_mps_overlap(sites_a, sites_b)
+
+
+def mps_pauli_expectation_batch_device(sites, codes, starts, stops):
+    """Dispatch multi-term MPS Pauli expectation batch to Triton GPU kernel when active."""
+    import torch
+
+    if (
+        not sites
+        or not _use_triton_kernel(sites[0], None, torch)
+        or (torch.is_grad_enabled() and any(s.requires_grad for s in sites))
+    ):
+        return None
+    from ._triton_kernels import launch_mps_pauli_expectation_batch
+
+    return launch_mps_pauli_expectation_batch(sites, codes, starts, stops)
+
+
+def mps_local_expectation_device(sites_a, sites_b, site_a: int, site_b: int, op_matrix):
+    """Dispatch exact MPS local matrix element <bra | O_{wires} | ket> to Triton GPU when active."""
+    import torch
+
+    if (
+        not sites_a
+        or not _use_triton_kernel(sites_a[0], None, torch)
+        or (
+            torch.is_grad_enabled()
+            and (any(s.requires_grad for s in sites_a) or any(s.requires_grad for s in sites_b))
+        )
+    ):
+        return None
+    from ._triton_kernels import launch_mps_local_expectation
+
+    return launch_mps_local_expectation(sites_a, sites_b, site_a, site_b, op_matrix)

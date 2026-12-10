@@ -15,18 +15,22 @@ from ..runtime.backends import BackendCapabilities, ExecutionOptions
 
 
 def _load_mps_c_kernels():
-    """Return compiled C99 MPS kernels (1q, 2q, move_center_step) if available."""
+    """
+    Return compiled C99 MPS kernels (1q, 2q, move_center_step, overlap, local_exp) if available.
+    """
     try:
         from . import _cpu_kernels as _ck
     except ImportError:
-        return None, None, None
+        return None, None, None, None, None
     fn1 = getattr(_ck, "mps_apply_1q_site", None)
     fn2 = getattr(_ck, "mps_contract_2q_gate", None)
     fn3 = getattr(_ck, "mps_move_center_step", None)
-    return fn1, fn2, fn3
+    fn4 = getattr(_ck, "mps_overlap", None)
+    fn5 = getattr(_ck, "mps_local_expectation", None)
+    return fn1, fn2, fn3, fn4, fn5
 
 
-_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C = _load_mps_c_kernels()
+_MPS_1Q_C, _MPS_2Q_C, _MPS_MOVE_C, _MPS_OVERLAP_C, _MPS_LOCAL_EXP_C = _load_mps_c_kernels()
 # The native step avoids LAPACK setup for small bonds. Householder QR uses
 # blocked matrix operations at larger bonds and is more stable near rank loss.
 _NATIVE_QR_MAX_BOND = 16
@@ -930,7 +934,17 @@ _PAULI_MATS = {
 
 
 def _mps_inner_product(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]) -> complex:
-    """Exact MPS overlap <bra|ket> in O(n * chi^3)."""
+    """Exact MPS overlap <bra|ket> in O(n * chi^3), accelerated by C99 when available."""
+    if (
+        _MPS_OVERLAP_C is not None
+        and len(bra_sites) > 0
+        and len(bra_sites) == len(ket_sites)
+        and all(isinstance(b, np.ndarray) and b.dtype == np.complex128 for b in bra_sites)
+        and all(isinstance(k, np.ndarray) and k.dtype == np.complex128 for k in ket_sites)
+    ):
+        bra_c = [np.ascontiguousarray(b, dtype=np.complex128) for b in bra_sites]
+        ket_c = [np.ascontiguousarray(k, dtype=np.complex128) for k in ket_sites]
+        return complex(_MPS_OVERLAP_C(bra_c, ket_c, True))
     env = np.ones((1, 1), dtype=np.complex128)
     for b, k in zip(bra_sites, ket_sites, strict=False):
         # env[a, c] * conj(b[a, s, a']) * k[c, s, c'] -> env[a', c']
@@ -945,7 +959,26 @@ def _mps_local_matrix_element(
     wires: tuple[int, ...],
     op_matrix: np.ndarray,
 ) -> complex:
-    """Compute <bra| O_{wires} |ket> without mutating bra_sites or ket_sites."""
+    """Compute <bra| O_{wires} |ket> without mutating bra_sites or ket_sites (C99-accelerated)."""
+    if (
+        _MPS_LOCAL_EXP_C is not None
+        and len(bra_sites) > 0
+        and len(bra_sites) == len(ket_sites)
+        and all(isinstance(b, np.ndarray) and b.dtype == np.complex128 for b in bra_sites)
+        and all(isinstance(k, np.ndarray) and k.dtype == np.complex128 for k in ket_sites)
+    ):
+        bra_c = [np.ascontiguousarray(b, dtype=np.complex128) for b in bra_sites]
+        ket_c = [np.ascontiguousarray(k, dtype=np.complex128) for k in ket_sites]
+        if len(wires) == 1:
+            op_c = np.ascontiguousarray(op_matrix, dtype=np.complex128)
+            return complex(_MPS_LOCAL_EXP_C(bra_c, ket_c, int(wires[0]), -1, op_c, True))
+        a, b_wire = sorted(wires)
+        if b_wire == a + 1:
+            mat = op_matrix
+            if wires[0] != a:
+                mat = mat.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
+            op_c = np.ascontiguousarray(mat, dtype=np.complex128)
+            return complex(_MPS_LOCAL_EXP_C(bra_c, ket_c, int(a), int(b_wire), op_c, True))
     if len(wires) == 1:
         q = wires[0]
         env = np.ones((1, 1), dtype=np.complex128)
@@ -1136,14 +1169,16 @@ def _build_costate_mps(
         if float(np.max(np.abs(op2))) <= 1e-15:
             continue
         t_sites = [s.copy() for s in psi_sites]
-        t_sites[site_idx] = np.einsum("st,atb->asb", op2, t_sites[site_idx])
+        t_sites[site_idx] = _apply_1q_site(t_sites[site_idx], op2, in_place=True)
         _accumulate(t_sites)
 
     for w, active in multi_terms:
         t_sites = [s.copy() for s in psi_sites]
         t_sites[0] = w * t_sites[0]
         for site_idx, p_char in active:
-            t_sites[site_idx] = np.einsum("st,atb->asb", _PAULI_MATS[p_char], t_sites[site_idx])
+            t_sites[site_idx] = _apply_1q_site(
+                t_sites[site_idx], _PAULI_MATS[p_char], in_place=True
+            )
         _accumulate(t_sites)
 
     if lam_sites is None:
@@ -1281,29 +1316,90 @@ def mps_adjoint_vjp(
         psi_sites, obs_tuple, cot, wire_to_site, max_bond_costate, tolerance
     )
 
-    # 3. Single reverse adjoint pass (O(1) sweep regardless of parameter count P)
+    # 3. Single reverse adjoint pass with O(1) incremental left/right environment cache
+    #    Drops total complexity from O(G * N * chi^3) to O(G * chi^3) across unlimited qubits.
+    n_sites = len(psi_sites)
+    unit_env = np.ones((1, 1), dtype=np.complex128)
+    left_envs: list[np.ndarray | None] = [None] * (n_sites + 1)
+    right_envs: list[np.ndarray | None] = [None] * (n_sites + 1)
+    left_envs[0] = unit_env
+    right_envs[n_sites] = unit_env
+    valid_left = 0
+    valid_right = n_sites
+
     for gate, wires, matrix, eval_params, deriv_entries in reversed(tape):
         mat_dag = matrix.conj().T
+        a = min(wires)
+        b_stop = max(wires) + 1
         if gate is not None and deriv_entries:
-            # Group by parameter slot so _derivative_matrix is computed once per slot
+            while valid_left < a:
+                tmp_l = np.tensordot(
+                    left_envs[valid_left], np.conj(lam_sites[valid_left]), axes=([0], [0])
+                )
+                left_envs[valid_left + 1] = np.tensordot(
+                    tmp_l, psi_sites[valid_left], axes=([0, 1], [0, 1])
+                )
+                valid_left += 1
+            while valid_right > b_stop:
+                k = valid_right - 1
+                tmp_r = np.tensordot(
+                    np.conj(lam_sites[k]), right_envs[valid_right], axes=([2], [0])
+                )
+                right_envs[k] = np.tensordot(tmp_r, psi_sites[k], axes=([1, 2], [1, 2]))
+                valid_right = k
+
+            l_env = left_envs[a]
+            r_env = right_envs[b_stop]
             slot_cache: dict[int, np.ndarray] = {}
             for p_slot, p_idx, d_expr in deriv_entries:
                 if p_slot not in slot_cache:
                     dU = _derivative_matrix(gate.name, eval_params, p_slot, matrix)
-                    # After-gate generator: D = (dU/dtheta) U^\dagger
                     slot_cache[p_slot] = dU @ mat_dag
-                overlap = _mps_local_matrix_element(lam_sites, psi_sites, wires, slot_cache[p_slot])
+                op_d = slot_cache[p_slot]
+                if len(wires) == 1:
+                    k_eff = _apply_1q_site(psi_sites[a], op_d, in_place=False)
+                    t1 = np.tensordot(l_env, np.conj(lam_sites[a]), axes=([0], [0]))
+                    t2 = np.tensordot(t1, k_eff, axes=([0, 1], [0, 1]))
+                    overlap = complex(np.sum(t2 * r_env))
+                else:
+                    mat_d = op_d
+                    if wires[0] != a:
+                        mat_d = mat_d.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
+                    ket_op = _contract_2q_block(psi_sites[a], psi_sites[a + 1], mat_d).reshape(
+                        psi_sites[a].shape[0], 2, 2, psi_sites[a + 1].shape[2]
+                    )
+                    bra_blk = np.einsum(
+                        "asb,btc->astc", np.conj(lam_sites[a]), np.conj(lam_sites[a + 1])
+                    )
+                    t1 = np.tensordot(l_env, bra_blk, axes=([0], [0]))
+                    t2 = np.tensordot(t1, ket_op, axes=([0, 1, 2], [0, 1, 2]))
+                    overlap = complex(np.sum(t2 * r_env))
                 grads[p_idx] += 2.0 * float(overlap.real) * d_expr
 
-        # Uncompute both |psi> and |lambda> by U^\dagger
+        # Uncompute both |psi> and |lambda> by U^\dagger and invalidate only touched sites
         if len(wires) == 1:
             q = wires[0]
             psi_sites[q] = _apply_1q_site(psi_sites[q], mat_dag, in_place=True)
             lam_sites[q] = _apply_1q_site(lam_sites[q], mat_dag, in_place=True)
+            if valid_left > q:
+                valid_left = q
+            if valid_right < q + 1:
+                valid_right = q + 1
         else:
             if tolerance is not None:
-                _move_center(psi_sites, center, min(wires))
-                center = min(wires) + 1
+                lo_mod = min(center, a)
+                hi_mod = max(center + 1, b_stop)
+                _move_center(psi_sites, center, a)
+                center = a + 1
+                if valid_left > lo_mod:
+                    valid_left = lo_mod
+                if valid_right < hi_mod:
+                    valid_right = hi_mod
+            else:
+                if valid_left > a:
+                    valid_left = a
+                if valid_right < b_stop:
+                    valid_right = b_stop
             _two_site(psi_sites, wires, mat_dag, max_bond_dimension, tolerance)
             _mps_apply_two_site_unnormalized(lam_sites, wires, mat_dag, max_bond_costate, tolerance)
 
@@ -1435,3 +1531,118 @@ def mps_fubini_study_metric(
             metric[j, i] = val
 
     return 0.5 * (metric + metric.T)
+
+
+def mps_inner_product(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]) -> complex:
+    """Compute exact MPS overlap <bra | ket> across arbitrary qubit counts in O(n * chi^3)."""
+    if len(bra_sites) == 0 or len(bra_sites) != len(ket_sites):
+        raise ValidationError(
+            "bra_sites and ket_sites must be non-empty sequences of equal length."
+        )
+    return _mps_inner_product(bra_sites, ket_sites)
+
+
+def mps_fidelity(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray]) -> float:
+    """Compute exact MPS state fidelity |<bra | ket>|^2 / (<bra|bra><ket|ket>)."""
+    ov = mps_inner_product(bra_sites, ket_sites)
+    na = float(mps_inner_product(bra_sites, bra_sites).real)
+    nb = float(mps_inner_product(ket_sites, ket_sites).real)
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return float(min(1.0, max(0.0, (abs(ov) ** 2) / (na * nb))))
+
+
+def _hermitian_expm_4x4(h_mat: np.ndarray, factor: complex) -> np.ndarray:
+    """Exact matrix exponential exp(factor * H) for a 4x4 Hermitian bond Hamiltonian."""
+    h_arr = np.asarray(h_mat, dtype=np.complex128)
+    if h_arr.shape != (4, 4):
+        raise ValidationError(
+            f"Each 2-site bond Hamiltonian must have shape (4, 4), got {h_arr.shape}."
+        )
+    h_herm = 0.5 * (h_arr + h_arr.conj().T)
+    evals, evecs = np.linalg.eigh(h_herm)
+    phases = np.exp(factor * evals)
+    return (evecs * phases[None, :]) @ evecs.conj().T
+
+
+def mps_tebd_evolve(
+    sites: list[np.ndarray],
+    bond_hamiltonians: dict[int, np.ndarray] | list[np.ndarray],
+    *,
+    dt: float,
+    n_steps: int = 1,
+    max_bond_dimension: int = 64,
+    max_discarded_weight: float | None = 1e-12,
+    imaginary_time: bool = False,
+) -> tuple[list[np.ndarray], float]:
+    """2nd-order Suzuki-Trotter TEBD time evolution on an open-boundary MPS.
+
+    Applies U(dt) = U_even(dt/2) U_odd(dt) U_even(dt/2) for ``n_steps`` using
+    canonical center movement and C99-accelerated 2-site gate contraction + SVD truncation.
+    When ``imaginary_time=True``, evolves by exp(-dt * H) and renormalizes after each step
+    (ground-state cooling).
+
+    Returns:
+        (evolved_sites, total_discarded_weight)
+    """
+    n_sites = len(sites)
+    if n_sites < 2:
+        raise ValidationError("mps_tebd_evolve requires at least 2 MPS sites.")
+    if n_steps < 1:
+        raise ValidationError("n_steps must be >= 1.")
+    dt_val = float(dt)
+    if not math.isfinite(dt_val):
+        raise ValidationError("dt must be finite.")
+
+    if isinstance(bond_hamiltonians, dict):
+        bonds = {int(k): np.asarray(v, dtype=np.complex128) for k, v in bond_hamiltonians.items()}
+    else:
+        if len(bond_hamiltonians) != n_sites - 1:
+            raise ValidationError(
+                f"Expected {n_sites - 1} bond Hamiltonians for {n_sites} sites, "
+                f"got {len(bond_hamiltonians)}."
+            )
+        bonds = {i: np.asarray(h, dtype=np.complex128) for i, h in enumerate(bond_hamiltonians)}
+
+    for b_idx in bonds:
+        if b_idx < 0 or b_idx >= n_sites - 1:
+            raise ValidationError(f"Bond index {b_idx} out of range [0, {n_sites - 2}].")
+
+    factor_half: complex = (-0.5 * dt_val) if imaginary_time else (-0.5j * dt_val)
+    factor_full: complex = (-dt_val) if imaginary_time else (-1.0j * dt_val)
+
+    even_gates = {b: _hermitian_expm_4x4(h, factor_half) for b, h in bonds.items() if b % 2 == 0}
+    odd_gates = {b: _hermitian_expm_4x4(h, factor_full) for b, h in bonds.items() if b % 2 == 1}
+
+    work = [np.array(s, dtype=np.complex128, order="C", copy=True) for s in sites]
+    # Canonicalize to site 0 so truncation errors are exact in L2 norm
+    for k in range(n_sites - 1, 0, -1):
+        _move_center(work, k, k - 1)
+    center = 0
+    total_discarded = 0.0
+    tol = max_discarded_weight
+
+    even_keys = sorted(even_gates.keys())
+    odd_keys = sorted(odd_gates.keys())
+
+    for _ in range(n_steps):
+        # Half-step on even bonds (left-to-right)
+        for b in even_keys:
+            _move_center(work, center, b)
+            center = b + 1
+            disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
+            total_discarded += float(disc)
+        # Full-step on odd bonds (right-to-left to minimize center sweeps)
+        for b in reversed(odd_keys):
+            _move_center(work, center, b)
+            center = b + 1
+            disc, _ = _two_site(work, (b, b + 1), odd_gates[b], max_bond_dimension, tol)
+            total_discarded += float(disc)
+        # Half-step on even bonds (left-to-right)
+        for b in even_keys:
+            _move_center(work, center, b)
+            center = b + 1
+            disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
+            total_discarded += float(disc)
+
+    return work, float(total_discarded)

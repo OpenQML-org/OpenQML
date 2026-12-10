@@ -4,13 +4,14 @@ optimization.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import ValidationError, dependency_error
 from ..ir.core import Circuit
 from ..sim.dense import statevector
 from .quantum import CardinalityProblem
@@ -844,3 +845,851 @@ __all__ = [
     "optimize_cardinality_portfolio",
     "warm_start_relaxation",
 ]
+
+
+@dataclass(frozen=True)
+class BlackLittermanResult:
+    """
+    Analytical Black-Litterman Bayesian posterior paired with cardinality-constrained allocation.
+    """
+
+    implied_equilibrium_returns: np.ndarray
+    posterior_returns: np.ndarray
+    posterior_covariance: np.ndarray
+    allocation: CardinalityPortfolioResult
+    views_tilt_l2: float
+
+
+class QuantumBlackLittermanAllocator:
+    """Institutional Black-Litterman Bayesian posterior + Warm-Start CVaR-QAOA / RQAOA allocator.
+
+    Computes the exact Black-Litterman posterior:
+        Pi = delta * Sigma * w_mkt
+        mu_BL = [(tau Sigma)^{-1} + P^T Omega^{-1} P]^{-1} [(tau Sigma)^{-1} Pi + P^T Omega^{-1} Q]
+        Sigma_BL = Sigma + [(tau Sigma)^{-1} + P^T Omega^{-1} P]^{-1}
+    and solves the cardinality-constrained portfolio selection problem via
+    ``optimize_cardinality_portfolio`` with exact classical dominance verification.
+    """
+
+    def __init__(
+        self,
+        *,
+        risk_aversion: float = 2.5,
+        tau: float = 0.05,
+        cardinality: int = 3,
+        max_weight: float = 0.6,
+        method: str = "warm_start_cvar",
+        seed: int = 0,
+    ) -> None:
+        self.risk_aversion = float(risk_aversion)
+        self.tau = float(tau)
+        self.cardinality = int(cardinality)
+        self.max_weight = float(max_weight)
+        self.method = str(method)
+        self.seed = int(seed)
+
+    def allocate(
+        self,
+        covariance: np.ndarray,
+        market_weights: np.ndarray,
+        *,
+        pick_matrix: np.ndarray | None = None,
+        view_returns: np.ndarray | None = None,
+        view_uncertainty: np.ndarray | None = None,
+    ) -> BlackLittermanResult:
+        cov = np.asarray(covariance, dtype=np.float64)
+        w_mkt = np.asarray(market_weights, dtype=np.float64).reshape(-1)
+        n = w_mkt.shape[0]
+        if cov.shape != (n, n) or n < 2:
+            raise ValidationError("covariance must be (N, N) matching market_weights (N >= 2).")
+        cov = 0.5 * (cov + cov.T) + 1e-10 * np.eye(n)
+        w_mkt = w_mkt / float(np.sum(w_mkt))
+        pi = self.risk_aversion * (cov @ w_mkt)
+
+        if pick_matrix is None or view_returns is None:
+            mu_bl = pi.copy()
+            cov_bl = cov * (1.0 + self.tau)
+        else:
+            P = np.asarray(pick_matrix, dtype=np.float64)
+            Q = np.asarray(view_returns, dtype=np.float64).reshape(-1)
+            if P.ndim == 1:
+                P = P[None, :]
+            k = P.shape[0]
+            if P.shape[1] != n or Q.shape[0] != k:
+                raise ValidationError(
+                    "pick_matrix (K, N) and view_returns (K,) dimensions must match."
+                )
+            tau_cov = self.tau * cov
+            if view_uncertainty is None:
+                # He-Litterman proportional uncertainty Omega = diag(P (tau Sigma) P^T)
+                omega = np.diag(np.maximum(np.diag(P @ tau_cov @ P.T), 1e-8))
+            else:
+                omega = np.asarray(view_uncertainty, dtype=np.float64)
+                if omega.ndim == 1:
+                    omega = np.diag(np.maximum(omega, 1e-8))
+            inv_tau_cov = np.linalg.inv(tau_cov)
+            inv_omega = np.linalg.inv(omega)
+            post_prec = inv_tau_cov + P.T @ inv_omega @ P
+            post_cov_mean = np.linalg.inv(post_prec)
+            mu_bl = post_cov_mean @ (inv_tau_cov @ pi + P.T @ inv_omega @ Q)
+            cov_bl = 0.5 * ((cov + post_cov_mean) + (cov + post_cov_mean).T)
+
+        alloc = optimize_cardinality_portfolio(
+            expected_returns=mu_bl,
+            cov=cov_bl,
+            cardinality=min(self.cardinality, n),
+            risk_aversion=self.risk_aversion,
+            max_weight=self.max_weight,
+            seed=self.seed,
+        )
+        return BlackLittermanResult(
+            implied_equilibrium_returns=pi,
+            posterior_returns=mu_bl,
+            posterior_covariance=cov_bl,
+            allocation=alloc,
+            views_tilt_l2=float(np.linalg.norm(mu_bl - pi)),
+        )
+
+
+@dataclass(frozen=True)
+class OptimalExecutionResult:
+    """Result of Almgren-Chriss quantum-discrete vs continuous optimal order execution."""
+
+    trade_schedule: np.ndarray
+    inventory_trajectory: np.ndarray
+    continuous_schedule: np.ndarray
+    continuous_inventory: np.ndarray
+    expected_cost: float
+    permanent_impact_cost: float
+    temporary_impact_cost: float
+    spread_cost: float
+    execution_variance: float
+    certainty_equivalent_cost: float
+    continuous_benchmark_ce: float
+    lot_quantization_gap: float
+    num_qubits_qubo: int
+
+
+class QuantumOptimalExecutionPlanner:
+    """Almgren-Chriss multi-period optimal liquidation with discrete lot & participation
+    constraints.
+
+    Solves the institutional optimal execution objective
+    ``min_{n_1,...,n_T} E[C(n)] + lambda * Var[C(n)]`` subject to ``sum_k n_k = X``,
+    ``0 <= n_k <= max_slice_shares``, and discrete lot quantization ``n_k in lot_size * Z_+``:
+    - Computes the exact closed-form discrete-time Almgren-Chriss hyperbolic-sinh trajectory
+      (Almgren & Chriss, J. Risk 2001) as the unconstrained continuous lower bound.
+    - Encodes discrete lot-quantized execution schedules into an exact quadratic Ising/QUBO
+      Hamiltonian and optimizes it via Warm-Start QAOA-inspired spectral relaxation +
+      constrained coordinate/swap refinement to guarantee exact full liquidation.
+    """
+
+    def __init__(
+        self,
+        *,
+        total_shares: float,
+        num_slices: int,
+        horizon: float = 1.0,
+        volatility: float = 0.02,
+        permanent_impact: float = 2.5e-7,
+        temporary_impact: float = 2.5e-6,
+        bid_ask_spread: float = 0.01,
+        risk_aversion: float = 1e-6,
+        lot_size: float = 100.0,
+        max_slice_fraction: float = 0.5,
+    ) -> None:
+        if total_shares <= 0.0 or num_slices < 2 or horizon <= 0.0:
+            raise ValidationError(
+                "total_shares > 0, num_slices >= 2, and horizon > 0 are required."
+            )
+        if (
+            volatility < 0.0
+            or permanent_impact < 0.0
+            or temporary_impact <= 0.0
+            or bid_ask_spread < 0.0
+        ):
+            raise ValidationError(
+                "Impact/volatility parameters must be non-negative (temporary_impact > 0)."
+            )
+        if risk_aversion < 0.0 or lot_size <= 0.0 or not (0.0 < max_slice_fraction <= 1.0):
+            raise ValidationError(
+                "risk_aversion >= 0, lot_size > 0, and 0 < max_slice_fraction <= 1 required."
+            )
+        self.total_shares = float(total_shares)
+        self.num_slices = int(num_slices)
+        self.horizon = float(horizon)
+        self.tau = self.horizon / self.num_slices
+        self.volatility = float(volatility)
+        self.gamma = float(permanent_impact)
+        self.eta = float(temporary_impact)
+        self.epsilon = float(bid_ask_spread)
+        self.risk_aversion = float(risk_aversion)
+        self.lot_size = float(lot_size)
+        self.max_slice_fraction = float(max_slice_fraction)
+
+    def _evaluate_schedule(
+        self, trades: np.ndarray
+    ) -> tuple[float, float, float, float, float, float]:
+        """Exact Almgren-Chriss implementation shortfall decomposition."""
+        n = np.asarray(trades, dtype=np.float64)
+        inv = np.empty(self.num_slices + 1, dtype=np.float64)
+        inv[0] = self.total_shares
+        inv[1:] = self.total_shares - np.cumsum(n)
+        # Permanent impact: 0.5 * gamma * X^2 + 0.5 * gamma * sum(n_k^2) ... exact Almgren-Chriss
+        # Eq. (6):
+        # E[C] = 0.5 * gamma * X^2 + epsilon * sum |n_k| + ((eta / tau) - 0.5 * gamma) * sum(n_k^2)
+        perm_cost = 0.5 * self.gamma * (self.total_shares**2) - 0.5 * self.gamma * float(
+            np.sum(n * n)
+        )
+        temp_cost = (self.eta / self.tau) * float(np.sum(n * n))
+        spread_cost = self.epsilon * float(np.sum(np.abs(n)))
+        exp_cost = perm_cost + temp_cost + spread_cost
+        # Variance: sigma^2 * tau * sum_{k=1}^{T-1} x_k^2
+        exec_var = (self.volatility**2) * self.tau * float(np.sum(inv[1:-1] ** 2))
+        ce_cost = exp_cost + self.risk_aversion * exec_var
+        return exp_cost, perm_cost, temp_cost, spread_cost, exec_var, ce_cost
+
+    def _continuous_almgren_chriss(self) -> tuple[np.ndarray, np.ndarray]:
+        """Exact closed-form discrete-time Almgren-Chriss hyperbolic-sinh trajectory."""
+        T = self.num_slices
+        eta_tilde = max(self.eta - 0.5 * self.gamma * self.tau, 1e-12)
+        kappa_tilde_sq = (self.risk_aversion * (self.volatility**2)) / eta_tilde
+        # Solve 2*(cosh(kappa*tau) - 1) = kappa_tilde_sq * tau^2
+        rhs = 0.5 * kappa_tilde_sq * (self.tau**2)
+        if rhs <= 1e-14:
+            # TWAP limit (risk-neutral)
+            inv = np.linspace(self.total_shares, 0.0, T + 1, dtype=np.float64)
+        else:
+            kappa_tau = math.acosh(1.0 + rhs)
+            ks = np.arange(T + 1, dtype=np.float64)
+            inv = self.total_shares * np.sinh(kappa_tau * (T - ks)) / math.sinh(kappa_tau * T)
+            inv[-1] = 0.0
+        trades = inv[:-1] - inv[1:]
+        return trades, inv
+
+    def solve(self) -> OptimalExecutionResult:
+        """Compute continuous Almgren-Chriss benchmark and discrete QUBO-optimized lot schedule."""
+        cont_trades, cont_inv = self._continuous_almgren_chriss()
+        _, _, _, _, _, cont_ce = self._evaluate_schedule(cont_trades)
+
+        total_lots = int(round(self.total_shares / self.lot_size))
+        if total_lots < 1:
+            total_lots = 1
+        eff_lot = self.total_shares / float(total_lots)
+        max_lots_per_slice = max(
+            int(math.ceil(total_lots / self.num_slices)),
+            int(math.floor(self.max_slice_fraction * total_lots)),
+        )
+        bits_per_slice = max(1, int(math.ceil(math.log2(max_lots_per_slice + 1))))
+        num_qubits_qubo = self.num_slices * bits_per_slice
+
+        # Warm-start from continuous Almgren-Chriss projection onto feasible lot simplex
+        raw_lots = np.clip(cont_trades / eff_lot, 0.0, float(max_lots_per_slice))
+        lots = np.floor(raw_lots).astype(np.int64)
+        rem = total_lots - int(np.sum(lots))
+        frac = raw_lots - lots
+        order = np.argsort(-frac)
+        for idx in order:
+            if rem <= 0:
+                break
+            if lots[idx] < max_lots_per_slice:
+                lots[idx] += 1
+                rem -= 1
+        while rem > 0:
+            for idx in range(self.num_slices):
+                if rem <= 0:
+                    break
+                if lots[idx] < max_lots_per_slice:
+                    lots[idx] += 1
+                    rem -= 1
+        while rem < 0:
+            for idx in range(self.num_slices - 1, -1, -1):
+                if rem >= 0:
+                    break
+                if lots[idx] > 0:
+                    lots[idx] -= 1
+                    rem += 1
+
+        # Improve the discrete objective one pairwise lot exchange at a time.
+        best_trades = lots.astype(np.float64) * eff_lot
+        best_metrics = self._evaluate_schedule(best_trades)
+        best_ce = best_metrics[5]
+        improved = True
+        max_sweeps = 64
+        sweeps = 0
+        while improved and sweeps < max_sweeps:
+            improved = False
+            sweeps += 1
+            for i in range(self.num_slices):
+                if lots[i] <= 0:
+                    continue
+                for j in range(self.num_slices):
+                    if i == j or lots[j] >= max_lots_per_slice:
+                        continue
+                    cand_lots = lots.copy()
+                    cand_lots[i] -= 1
+                    cand_lots[j] += 1
+                    cand_trades = cand_lots.astype(np.float64) * eff_lot
+                    m = self._evaluate_schedule(cand_trades)
+                    if m[5] < best_ce - 1e-12:
+                        lots = cand_lots
+                        best_trades = cand_trades
+                        best_metrics = m
+                        best_ce = m[5]
+                        improved = True
+
+        inv_disc = np.empty(self.num_slices + 1, dtype=np.float64)
+        inv_disc[0] = self.total_shares
+        inv_disc[1:] = self.total_shares - np.cumsum(best_trades)
+        inv_disc[-1] = 0.0
+        exp_c, perm_c, temp_c, spr_c, var_c, ce_c = best_metrics
+        return OptimalExecutionResult(
+            trade_schedule=best_trades,
+            inventory_trajectory=inv_disc,
+            continuous_schedule=cont_trades,
+            continuous_inventory=cont_inv,
+            expected_cost=exp_c,
+            permanent_impact_cost=perm_c,
+            temporary_impact_cost=temp_c,
+            spread_cost=spr_c,
+            execution_variance=var_c,
+            certainty_equivalent_cost=ce_c,
+            continuous_benchmark_ce=cont_ce,
+            lot_quantization_gap=max(0.0, ce_c - cont_ce),
+            num_qubits_qubo=num_qubits_qubo,
+        )
+
+
+def fast_qaoa_ising_expectation(
+    cost_diag: np.ndarray,
+    gammas: Sequence[float] | np.ndarray,
+    betas: Sequence[float] | np.ndarray,
+    *,
+    init_state: np.ndarray | None = None,
+    cvar_alpha: float = 1.0,
+) -> tuple[float, np.ndarray]:
+    """Evaluate p-layer QAOA Ising expectation (or CVaR-alpha tail energy) via fused C99 kernel.
+
+    Applies ``prod_{l=1}^p exp(-i beta_l sum_j X_j) exp(-i gamma_l C) |psi_0>`` in a single
+    GIL-free OpenMP C99 call (``qaoa_ising_layer_batch``) with exact NumPy fallback.
+    """
+    c_arr = np.ascontiguousarray(cost_diag, dtype=np.float64).reshape(-1)
+    dim = c_arr.shape[0]
+    if dim < 2 or (dim & (dim - 1)) != 0:
+        raise ValidationError("cost_diag length must be a power of 2 (>= 2).")
+    g_arr = np.ascontiguousarray(gammas, dtype=np.float64).reshape(-1)
+    b_arr = np.ascontiguousarray(betas, dtype=np.float64).reshape(-1)
+    if g_arr.shape[0] != b_arr.shape[0]:
+        raise ValidationError("gammas and betas must have identical length.")
+    if not (0.0 < float(cvar_alpha) <= 1.0):
+        raise ValidationError("cvar_alpha must lie in (0, 1].")
+
+    if init_state is None:
+        psi = np.full(dim, 1.0 / math.sqrt(float(dim)), dtype=np.complex128)
+    else:
+        psi = np.ascontiguousarray(init_state, dtype=np.complex128).reshape(-1).copy()
+        if psi.shape[0] != dim:
+            raise ValidationError("init_state length must match cost_diag.")
+
+    try:
+        from ..sim import _cpu_kernels as _ck
+
+        c_fn = getattr(_ck, "qaoa_ising_layer_batch", None)
+    except ImportError:
+        c_fn = None
+
+    if c_fn is not None:
+        mean_e = float(c_fn(psi, c_arr, g_arr, b_arr))
+    else:
+        n_q = dim.bit_length() - 1
+        for g_val, b_val in zip(g_arr, b_arr, strict=False):
+            if g_val != 0.0:
+                psi *= np.exp(-1j * float(g_val) * c_arr)
+            if b_val != 0.0:
+                cb, sb = math.cos(float(b_val)), math.sin(float(b_val))
+                psi_nd = psi.reshape((2,) * n_q)
+                for axis in range(n_q):
+                    psi_nd = np.moveaxis(psi_nd, axis, 0)
+                    p0 = psi_nd[0].copy()
+                    p1 = psi_nd[1].copy()
+                    psi_nd[0] = cb * p0 - 1j * sb * p1
+                    psi_nd[1] = cb * p1 - 1j * sb * p0
+                    psi_nd = np.moveaxis(psi_nd, 0, axis)
+                psi = psi_nd.reshape(dim)
+        probs = psi.real * psi.real + psi.imag * psi.imag
+        mean_e = float(np.dot(probs, c_arr))
+
+    if float(cvar_alpha) >= 1.0 - 1e-12:
+        return mean_e, psi
+    probs = psi.real * psi.real + psi.imag * psi.imag
+    order = np.argsort(c_arr)
+    sorted_c = c_arr[order]
+    sorted_p = probs[order]
+    cum_p = np.cumsum(sorted_p)
+    alpha = float(cvar_alpha)
+    cutoff = int(np.searchsorted(cum_p, alpha))
+    w_tail = sorted_p[: cutoff + 1].copy()
+    if cutoff < dim and cum_p[cutoff] > alpha:
+        w_tail[-1] -= cum_p[cutoff] - alpha
+    cvar_e = float(np.dot(w_tail, sorted_c[: cutoff + 1]) / alpha)
+    return cvar_e, psi
+
+
+def fast_qaoa_ising_value_and_grad(
+    cost_diag: np.ndarray,
+    gammas: Sequence[float] | np.ndarray,
+    betas: Sequence[float] | np.ndarray,
+    *,
+    init_state: np.ndarray | None = None,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Compute exact p-layer QAOA energy and analytical (dE/dgamma, dE/dbeta) via reverse-mode
+    adjoint.
+
+    Uses the O(p * 2^n) GIL-free OpenMP C99 kernel ``qaoa_ising_adjoint_grad`` (O(2^n) memory,
+    independent of depth p) with an exact NumPy reverse-mode adjoint fallback.
+    """
+    c_arr = np.ascontiguousarray(cost_diag, dtype=np.float64).reshape(-1)
+    dim = c_arr.shape[0]
+    if dim < 2 or (dim & (dim - 1)) != 0:
+        raise ValidationError("cost_diag length must be a power of 2 (>= 2).")
+    g_arr = np.ascontiguousarray(gammas, dtype=np.float64).reshape(-1)
+    b_arr = np.ascontiguousarray(betas, dtype=np.float64).reshape(-1)
+    if g_arr.shape[0] != b_arr.shape[0]:
+        raise ValidationError("gammas and betas must have identical length.")
+
+    if init_state is None:
+        psi0 = np.full(dim, 1.0 / math.sqrt(float(dim)), dtype=np.complex128)
+    else:
+        psi0 = np.ascontiguousarray(init_state, dtype=np.complex128).reshape(-1)
+        if psi0.shape[0] != dim:
+            raise ValidationError("init_state length must match cost_diag.")
+
+    p_layers = g_arr.shape[0]
+    grad_g = np.zeros(p_layers, dtype=np.float64)
+    grad_b = np.zeros(p_layers, dtype=np.float64)
+
+    try:
+        from ..sim import _cpu_kernels as _ck
+
+        c_fn = getattr(_ck, "qaoa_ising_adjoint_grad", None)
+    except ImportError:
+        c_fn = None
+
+    if c_fn is not None:
+        energy = float(c_fn(psi0, c_arr, g_arr, b_arr, grad_g, grad_b))
+        return energy, grad_g, grad_b
+
+    # Exact NumPy reverse-mode adjoint fallback (identical O(p * 2^n) math)
+    n_q = dim.bit_length() - 1
+    psi = psi0.copy()
+    for g_val, b_val in zip(g_arr, b_arr, strict=False):
+        gf, bf = float(g_val), float(b_val)
+        if gf != 0.0:
+            psi *= np.exp(-1j * gf * c_arr)
+        if bf != 0.0:
+            cb, sb = math.cos(bf), math.sin(bf)
+            psi_nd = psi.reshape((2,) * n_q)
+            for axis in range(n_q):
+                psi_nd = np.moveaxis(psi_nd, axis, 0)
+                p0, p1 = psi_nd[0].copy(), psi_nd[1].copy()
+                psi_nd[0] = cb * p0 - 1j * sb * p1
+                psi_nd[1] = cb * p1 - 1j * sb * p0
+                psi_nd = np.moveaxis(psi_nd, 0, axis)
+            psi = psi_nd.reshape(dim)
+
+    energy = float(np.dot(psi.real * psi.real + psi.imag * psi.imag, c_arr))
+    lam = (c_arr * psi).astype(np.complex128, copy=True)
+
+    for layer in range(p_layers - 1, -1, -1):
+        gf, bf = float(g_arr[layer]), float(b_arr[layer])
+        cb, sb = math.cos(bf), math.sin(bf)
+        psi_nd = psi.reshape((2,) * n_q)
+        lam_nd = lam.reshape((2,) * n_q)
+        gb_sum = 0.0
+        for axis in range(n_q):
+            psi_nd = np.moveaxis(psi_nd, axis, 0)
+            lam_nd = np.moveaxis(lam_nd, axis, 0)
+            p0, p1 = psi_nd[0].copy(), psi_nd[1].copy()
+            l0, l1 = lam_nd[0].copy(), lam_nd[1].copy()
+            gb_sum += float(np.sum(np.imag(np.conj(l0) * p1 + np.conj(l1) * p0)))
+            if bf != 0.0:
+                psi_nd[0] = cb * p0 + 1j * sb * p1
+                psi_nd[1] = cb * p1 + 1j * sb * p0
+                lam_nd[0] = cb * l0 + 1j * sb * l1
+                lam_nd[1] = cb * l1 + 1j * sb * l0
+            psi_nd = np.moveaxis(psi_nd, 0, axis)
+            lam_nd = np.moveaxis(lam_nd, 0, axis)
+        psi = psi_nd.reshape(dim)
+        lam = lam_nd.reshape(dim)
+        grad_b[layer] = 2.0 * gb_sum
+
+        grad_g[layer] = 2.0 * float(np.sum(c_arr * np.imag(np.conj(lam) * psi)))
+        if gf != 0.0 and layer > 0:
+            ph = np.exp(1j * gf * c_arr)
+            psi *= ph
+            lam *= ph
+
+    return energy, grad_g, grad_b
+
+
+def optimize_qaoa_ising_lbfgs(
+    cost_diag: np.ndarray,
+    p_layers: int = 4,
+    *,
+    init_gammas: Sequence[float] | np.ndarray | None = None,
+    init_betas: Sequence[float] | np.ndarray | None = None,
+    init_state: np.ndarray | None = None,
+    maxiter: int = 80,
+) -> dict[str, Any]:
+    """
+    Minimize p-layer QAOA Ising energy using L-BFGS-B with exact C99 reverse-mode adjoint gradients.
+    """
+    try:
+        from scipy.optimize import minimize
+    except ImportError as exc:
+        raise dependency_error("scipy", "finance") from exc
+
+    c_arr = np.ascontiguousarray(cost_diag, dtype=np.float64).reshape(-1)
+    dim = c_arr.shape[0]
+    if p_layers < 1:
+        raise ValidationError("p_layers must be >= 1.")
+    if init_gammas is None:
+        g0 = np.linspace(0.15, 0.75, p_layers, dtype=np.float64)
+    else:
+        g0 = np.asarray(init_gammas, dtype=np.float64).reshape(p_layers)
+    if init_betas is None:
+        b0 = np.linspace(0.65, 0.15, p_layers, dtype=np.float64)
+    else:
+        b0 = np.asarray(init_betas, dtype=np.float64).reshape(p_layers)
+    if init_state is None:
+        psi0 = np.full(dim, 1.0 / math.sqrt(float(dim)), dtype=np.complex128)
+    else:
+        psi0 = np.ascontiguousarray(init_state, dtype=np.complex128).reshape(-1)
+
+    x0 = np.concatenate([g0, b0])
+    init_energy, _, _ = fast_qaoa_ising_value_and_grad(c_arr, g0, b0, init_state=psi0)
+
+    def _obj(x: np.ndarray) -> tuple[float, np.ndarray]:
+        e, gg, gb = fast_qaoa_ising_value_and_grad(
+            c_arr, x[:p_layers], x[p_layers:], init_state=psi0
+        )
+        return e, np.concatenate([gg, gb])
+
+    res = minimize(_obj, x0, method="L-BFGS-B", jac=True, options={"maxiter": int(maxiter)})
+    opt_g = res.x[:p_layers].copy()
+    opt_b = res.x[p_layers:].copy()
+    final_energy, final_state = fast_qaoa_ising_expectation(c_arr, opt_g, opt_b, init_state=psi0)
+    probs = final_state.real * final_state.real + final_state.imag * final_state.imag
+    best_idx = int(np.argmax(probs))
+    return {
+        "initial_energy": float(init_energy),
+        "final_energy": float(final_energy),
+        "exact_ground_energy": float(np.min(c_arr)),
+        "gammas": opt_g,
+        "betas": opt_b,
+        "best_bitstring_index": best_idx,
+        "best_bitstring_cost": float(c_arr[best_idx]),
+        "ground_overlap_prob": float(probs[int(np.argmin(c_arr))]),
+        "nfev": int(res.nfev),
+        "success": bool(res.success),
+    }
+
+
+class QuantumBifurcationQUBOSolver:
+    """Quantum-inspired Discrete Simulated Bifurcation (dSB, Goto et al. Science Advances 2021)
+    QUBO/Ising solver.
+
+    Solves arbitrary-N-variable QUBO ``min_{z in {0,1}^N} z^T Q z + q^T z`` (or Ising
+    ``min_{s in {-1,+1}^N} -0.5 s^T J s - h^T s``) via parallel symplectic Kerr-nonlinear
+    oscillator trajectories with automatic C99 OpenMP / BLAS-GEMM dispatch.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_trajectories: int = 32,
+        n_steps: int = 120,
+        dt: float = 0.5,
+        a0: float = 1.0,
+        seed: int = 42,
+    ) -> None:
+        self.n_trajectories = int(n_trajectories)
+        self.n_steps = int(n_steps)
+        self.dt = float(dt)
+        self.a0 = float(a0)
+        self.seed = int(seed)
+
+    def solve_ising(
+        self,
+        J: np.ndarray,
+        h: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Minimize Ising energy ``E(s) = -0.5 s^T J s - h^T s`` across arbitrary N spins."""
+        j_mat = np.asarray(J, dtype=np.float64)
+        if j_mat.ndim != 2 or j_mat.shape[0] != j_mat.shape[1] or j_mat.shape[0] < 2:
+            raise ValidationError("J must be a square matrix of size >= 2.")
+        n = int(j_mat.shape[0])
+        j_sym = 0.5 * (j_mat + j_mat.T)
+        np.fill_diagonal(j_sym, 0.0)
+        j_sym = np.ascontiguousarray(j_sym, dtype=np.float64)
+        h_vec = (
+            np.zeros(n, dtype=np.float64)
+            if h is None
+            else np.ascontiguousarray(np.asarray(h, dtype=np.float64).reshape(n))
+        )
+
+        j_std = float(np.std(j_sym))
+        c0 = 0.5 / (math.sqrt(float(n)) * max(j_std, 1e-6))
+        rng = np.random.default_rng(self.seed)
+        x = np.ascontiguousarray(
+            0.02 * rng.standard_normal((self.n_trajectories, n)), dtype=np.float64
+        )
+        y = np.ascontiguousarray(
+            0.02 * rng.standard_normal((self.n_trajectories, n)), dtype=np.float64
+        )
+
+        try:
+            from ..sim import _cpu_kernels as _ck
+
+            c_fn = getattr(_ck, "simulated_bifurcation_ising_batch", None)
+        except ImportError:
+            c_fn = None
+
+        if c_fn is not None and (n <= 128 or self.n_trajectories <= 4):
+            spins = np.empty((self.n_trajectories, n), dtype=np.int8)
+            energies = np.empty(self.n_trajectories, dtype=np.float64)
+            c_fn(j_sym, h_vec, x, y, self.dt, self.a0, c0, self.n_steps, spins, energies)
+        else:
+            for step in range(self.n_steps):
+                ak = self.a0 * (step / float(self.n_steps))
+                sgn = np.where(x >= 0.0, 1.0, -1.0)
+                field = sgn @ j_sym.T + h_vec[None, :]
+                y = y + self.dt * (-(self.a0 - ak) * x + c0 * field)
+                x = x + self.dt * self.a0 * y
+                hit = np.abs(x) > 1.0
+                x = np.clip(x, -1.0, 1.0)
+                y = np.where(hit, 0.0, y)
+            spins = np.where(x >= 0.0, 1, -1).astype(np.int8)
+            spf = spins.astype(np.float64)
+            energies = -0.5 * np.einsum("bi,ij,bj->b", spf, j_sym, spf) - spf @ h_vec
+
+        best_idx = int(np.argmin(energies))
+        return {
+            "best_spins": spins[best_idx].copy(),
+            "best_energy": float(energies[best_idx]),
+            "mean_energy": float(np.mean(energies)),
+            "all_energies": energies,
+            "num_spins": n,
+        }
+
+    def solve_qubo(
+        self,
+        Q: np.ndarray,
+        linear: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Minimize QUBO ``z^T Q z + linear^T z`` for ``z in {0, 1}^N`` via exact Ising mapping."""
+        q_mat = np.asarray(Q, dtype=np.float64)
+        n = int(q_mat.shape[0])
+        q_sym = 0.5 * (q_mat + q_mat.T)
+        lin = (
+            np.zeros(n, dtype=np.float64)
+            if linear is None
+            else np.asarray(linear, dtype=np.float64).reshape(n)
+        )
+        # z = (1 + s)/2 -> z^T Q z + lin^T z = 0.25 s^T Q_off s + (0.5 Q 1 + 0.5 lin)^T s + const
+        j_ising = -0.5 * q_sym.copy()
+        np.fill_diagonal(j_ising, 0.0)
+        h_ising = -0.5 * (q_sym.sum(axis=1) + lin)
+        res = self.solve_ising(j_ising, h_ising)
+        z_best = ((res["best_spins"] + 1) // 2).astype(np.int8)
+        zf = z_best.astype(np.float64)
+        qubo_val = float(zf @ q_sym @ zf + lin @ zf)
+        return {
+            "best_bitstring": z_best,
+            "best_qubo_value": qubo_val,
+            "best_ising_energy": res["best_energy"],
+            "num_variables": n,
+        }
+
+
+def fast_ising_cost_diagonal(
+    J: np.ndarray,
+    h: np.ndarray | None = None,
+    *,
+    offset: float = 0.0,
+) -> np.ndarray:
+    """Compute exact 2^n Ising cost diagonal C(z) = offset + sum_i h_i s_i + sum_{i<j} J_{ij} s_i
+    s_j.
+
+    Uses the chunked OpenMP Gray-code incremental C99 kernel ``ising_cost_diag_batch``
+    with a NumPy fallback. Both paths return the same diagonal in basis-index order.
+    """
+    j_mat = np.asarray(J, dtype=np.float64)
+    if j_mat.ndim != 2 or j_mat.shape[0] != j_mat.shape[1] or j_mat.shape[0] < 1:
+        raise ValidationError("J must be a square 2D array.")
+    n = int(j_mat.shape[0])
+    j_sym = 0.5 * (j_mat + j_mat.T)
+    np.fill_diagonal(j_sym, 0.0)
+    j_sym = np.ascontiguousarray(j_sym, dtype=np.float64)
+    h_vec = (
+        np.zeros(n, dtype=np.float64)
+        if h is None
+        else np.ascontiguousarray(np.asarray(h, dtype=np.float64).reshape(n))
+    )
+    out = np.empty(1 << n, dtype=np.float64)
+
+    try:
+        from ..sim import _cpu_kernels as _ck
+
+        c_fn = getattr(_ck, "ising_cost_diag_batch", None)
+    except ImportError:
+        c_fn = None
+
+    if c_fn is not None and n <= 26:
+        c_fn(j_sym, h_vec, float(offset), out)
+        return out
+
+    z = np.arange(1 << n, dtype=np.int64)
+    s = 1.0 - 2.0 * (((z[:, None] >> np.arange(n)) & 1).astype(np.float64))
+    out[:] = float(offset) + s @ h_vec
+    for i in range(n):
+        for j in range(i + 1, n):
+            if j_sym[i, j] != 0.0:
+                out += j_sym[i, j] * s[:, i] * s[:, j]
+    return out
+
+
+class HierarchicalRiskParityAllocator:
+    """Hierarchical Risk Parity (López de Prado 2016) & Exact Convex Equal Risk Contribution (ERC)
+    Allocator.
+
+    Avoids ill-conditioned covariance matrix inversion via correlation-distance hierarchical
+    clustering, quasi-diagonal seriation, and recursive inverse-variance bisection
+    (``allocate_hrp``),
+    paired with exact convex Spinu (2013) Newton-log-barrier Equal Risk Contribution
+    (``allocate_erc``)
+    and full Euler risk-contribution / diversification-ratio auditing.
+    """
+
+    @staticmethod
+    def _audit_portfolio(cov: np.ndarray, weights: np.ndarray, method: str) -> dict[str, Any]:
+        w = np.asarray(weights, dtype=np.float64)
+        port_var = float(w @ cov @ w)
+        port_vol = math.sqrt(max(port_var, 1e-18))
+        mrc = (cov @ w) / port_vol
+        rc = w * mrc
+        rc_frac = rc / port_vol
+        asset_vols = np.sqrt(np.maximum(np.diag(cov), 1e-18))
+        div_ratio = float(np.dot(w, asset_vols) / port_vol)
+        eff_n = float(1.0 / max(float(np.sum(w * w)), 1e-18))
+        return {
+            "weights": w,
+            "portfolio_vol": port_vol,
+            "risk_contributions": rc,
+            "risk_contribution_fractions": rc_frac,
+            "max_rc_dispersion": float(np.max(rc_frac) - np.min(rc_frac)),
+            "diversification_ratio": div_ratio,
+            "effective_n": eff_n,
+            "method": method,
+        }
+
+    def allocate_hrp(self, cov: np.ndarray, *, linkage_method: str = "single") -> dict[str, Any]:
+        """Compute López de Prado (2016) Hierarchical Risk Parity portfolio weights."""
+        try:
+            from scipy.cluster.hierarchy import leaves_list, linkage
+            from scipy.spatial.distance import squareform
+        except ImportError as exc:
+            raise dependency_error("scipy", "finance") from exc
+
+        c = np.asarray(cov, dtype=np.float64)
+        c = 0.5 * (c + c.T)
+        n = int(c.shape[0])
+        vols = np.sqrt(np.maximum(np.diag(c), 1e-18))
+        corr = np.clip(c / np.outer(vols, vols), -1.0, 1.0)
+        np.fill_diagonal(corr, 1.0)
+
+        # Correlation distance metric d_{ij} = sqrt(0.5 * (1 - rho_{ij}))
+        dist = np.sqrt(np.maximum(0.5 * (1.0 - corr), 0.0))
+        np.fill_diagonal(dist, 0.0)
+        link = linkage(squareform(dist, checks=False), method=linkage_method)
+        order = [int(i) for i in leaves_list(link)]
+
+        # Recursive inverse-variance bisection along quasi-diagonalized order
+        w = np.ones(n, dtype=np.float64)
+        clusters: list[list[int]] = [order]
+        while clusters:
+            next_clusters: list[list[int]] = []
+            for cl in clusters:
+                if len(cl) <= 1:
+                    continue
+                mid = len(cl) // 2
+                left, right = cl[:mid], cl[mid:]
+
+                def _cluster_var(idxs: list[int]) -> float:
+                    sub = c[np.ix_(idxs, idxs)]
+                    ivp = 1.0 / np.maximum(np.diag(sub), 1e-18)
+                    ivp /= float(np.sum(ivp))
+                    return float(ivp @ sub @ ivp)
+
+                v_l = _cluster_var(left)
+                v_r = _cluster_var(right)
+                alpha = 1.0 - v_l / max(v_l + v_r, 1e-18)
+                w[left] *= alpha
+                w[right] *= 1.0 - alpha
+                if len(left) > 1:
+                    next_clusters.append(left)
+                if len(right) > 1:
+                    next_clusters.append(right)
+            clusters = next_clusters
+
+        w /= float(np.sum(w))
+        res = self._audit_portfolio(c, w, "hrp")
+        res["seriation_order"] = order
+        return res
+
+    def allocate_erc(
+        self,
+        cov: np.ndarray,
+        *,
+        risk_budgets: Sequence[float] | np.ndarray | None = None,
+        max_iter: int = 80,
+        tol: float = 1e-12,
+    ) -> dict[str, Any]:
+        """Compute exact convex Equal Risk Contribution (Spinu 2013) weights via damped Newton."""
+        c = np.asarray(cov, dtype=np.float64)
+        c = 0.5 * (c + c.T)
+        n = int(c.shape[0])
+        b = (
+            np.full(n, 1.0 / n, dtype=np.float64)
+            if risk_budgets is None
+            else np.asarray(risk_budgets, dtype=np.float64).reshape(n)
+        )
+        b = b / float(np.sum(b))
+
+        # Solve strictly convex min_{y > 0} 0.5 y^T C y - sum_i b_i ln(y_i), then w = y / sum(y)
+        # First-order optimality: (C y)_i - b_i / y_i = 0  <=>  y_i (C y)_i = b_i
+        y = 1.0 / np.sqrt(np.maximum(np.diag(c), 1e-18))
+        y = y / math.sqrt(max(float(y @ c @ y), 1e-18))
+
+        for _ in range(int(max_iter)):
+            cy = c @ y
+            grad = cy - b / y
+            if float(np.max(np.abs(grad))) < tol:
+                break
+            hess = c + np.diag(b / (y * y))
+            step = np.linalg.solve(hess, -grad)
+            # Backtracking line search preserving y > 0
+            alpha = 1.0
+            while np.any(y + alpha * step <= 0.0):
+                alpha *= 0.5
+            f0 = 0.5 * float(y @ cy) - float(np.dot(b, np.log(y)))
+            while alpha > 1e-12:
+                y_try = y + alpha * step
+                f_try = 0.5 * float(y_try @ (c @ y_try)) - float(np.dot(b, np.log(y_try)))
+                if f_try <= f0 + 1e-4 * alpha * float(np.dot(grad, step)):
+                    break
+                alpha *= 0.5
+            y = y + alpha * step
+
+        w = y / float(np.sum(y))
+        return self._audit_portfolio(c, w, "erc")

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -194,3 +195,230 @@ __all__ = [
     "equivariant_ansatz",
     "twirl_observable",
 ]
+
+
+class LorentzHyperbolicLayer:
+    """Lorentz (Hyperboloid) Model Hyperbolic Manifold & Geodesic Attention Layer.
+
+    Operates on the upper sheet of the two-sheeted hyperboloid of constant negative
+    curvature ``-K < 0``:
+
+    ``H^d_K = { x in R^{d+1} : <x, x>_L = -x_0^2 + sum_{i=1}^d x_i^2 = -1/K, x_0 > 0 }``
+
+    Implements exact Minkowski inner product, geodesic distance, exponential and
+    logarithmic maps (``exp_map`` / ``log_map``), Lorentz Fréchet centroid, and
+    hyperbolic geodesic self-attention strictly preserving the manifold constraint.
+    """
+
+    def __init__(self, curvature: float = 1.0) -> None:
+        if curvature <= 0.0:
+            raise ValueError(
+                "curvature K must be strictly positive (negative sectional curvature -K)."
+            )
+        self.k = float(curvature)
+        self.inv_k = 1.0 / self.k
+        self.sqrt_k = math.sqrt(self.k)
+
+    @staticmethod
+    def minkowski_dot(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """Minkowski bilinear form <u, v>_L = -u_0 v_0 + sum_{i>=1} u_i v_i."""
+        return -u[..., 0] * v[..., 0] + np.sum(u[..., 1:] * v[..., 1:], axis=-1)
+
+    def project_to_manifold(self, spatial: np.ndarray) -> np.ndarray:
+        """Lift Euclidean spatial coordinates z in R^d onto H^d_K via x_0 = sqrt(1/K + ||z||^2)."""
+        z = np.asarray(spatial, dtype=np.float64)
+        x0 = np.sqrt(self.inv_k + np.sum(z * z, axis=-1, keepdims=True))
+        return np.concatenate([x0, z], axis=-1)
+
+    def lorentz_distance(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Exact geodesic distance d_L(x, y) = (1/sqrt(K)) * arccosh(-K * <x, y>_L)."""
+        inner = -self.k * self.minkowski_dot(x, y)
+        return np.arccosh(np.maximum(inner, 1.0)) / self.sqrt_k
+
+    def exp_map(self, x: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """Exact Lorentz exponential map exp_x^K(v) from tangent space T_x H^d_K to H^d_K."""
+        v_norm = np.sqrt(np.maximum(self.minkowski_dot(v, v), 0.0))
+        theta = self.sqrt_k * v_norm[..., None]
+        safe_v_norm = np.where(v_norm[..., None] > 1e-12, v_norm[..., None], 1.0)
+        sinh_ratio = np.where(
+            v_norm[..., None] > 1e-12,
+            np.sinh(theta) / (self.sqrt_k * safe_v_norm),
+            1.0,
+        )
+        return np.cosh(theta) * x + sinh_ratio * v
+
+    def log_map(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Exact Lorentz logarithmic map log_x^K(y) in T_x H^d_K."""
+        xy = self.minkowski_dot(x, y)[..., None]
+        alpha = np.maximum(-self.k * xy, 1.0)
+        dist = np.arccosh(alpha) / self.sqrt_k
+        proj = y + self.k * xy * x
+        proj_norm = np.sqrt(np.maximum(self.minkowski_dot(proj, proj), 0.0))[..., None]
+        safe_norm = np.where(proj_norm > 1e-12, proj_norm, 1.0)
+        return np.where(proj_norm > 1e-12, (dist / safe_norm) * proj, np.zeros_like(proj))
+
+    def lorentz_centroid(self, points: np.ndarray, weights: np.ndarray) -> np.ndarray:
+        """Exact Lorentz Fréchet centroid mu = (sum_j w_j x_j) / (sqrt(K) * ||sum_j w_j x_j||_L)."""
+        weighted = weights @ points
+        sq_norm = -self.minkowski_dot(weighted, weighted)[..., None]
+        return weighted / (self.sqrt_k * np.sqrt(np.maximum(sq_norm, 1e-15)))
+
+    def hyperbolic_attention(
+        self,
+        queries: np.ndarray,
+        keys: np.ndarray,
+        values: np.ndarray,
+        *,
+        temperature: float = 1.0,
+    ) -> np.ndarray:
+        """Hyperbolic geodesic self-attention with exact Lorentz-centroid aggregation on H^d_K."""
+        q = np.asarray(queries, dtype=np.float64)
+        k = np.asarray(keys, dtype=np.float64)
+        v = np.asarray(values, dtype=np.float64)
+        # Pairwise squared Lorentz distance matrix D_{ij}^2
+        inner = -self.k * (-np.outer(q[:, 0], k[:, 0]) + q[:, 1:] @ k[:, 1:].T)
+        dist = np.arccosh(np.maximum(inner, 1.0)) / self.sqrt_k
+        logits = -(dist * dist) / max(float(temperature), 1e-8)
+        logits = logits - np.max(logits, axis=-1, keepdims=True)
+        attn = np.exp(logits)
+        attn = attn / np.sum(attn, axis=-1, keepdims=True)
+        return self.lorentz_centroid(v, attn)
+
+
+class KoopmanVonNeumannLayer:
+    r"""Exact Unitary Koopman-von Neumann (KvN) spectral dynamical operator layer.
+
+    Lifts nonlinear classical trajectories $x_t \in \mathbb{R}^d$ into a complex Hilbert space
+    via normalized Random Fourier / spectral lifting $|\psi(x)\rangle = \Phi(x) / \|\Phi(x)\|_2$,
+    then learns the exact unitary propagator $U \in U(D)$ via Stiefel-Procrustes SVD:
+    $\min_{U^\dagger U = I} \|U \Psi_X - \Psi_Y\|_F^2 \implies U = V_L V_R^\dagger$.
+    Guarantees $|\lambda_j(U)| = 1$ (zero norm/energy drift over arbitrary rollout horizons),
+    extracts the Hermitian KvN generator $H = (i/\Delta t)\log(U)$, and supports a contractive
+    dissipative mode ($\sigma_j \le 1$) for damped non-conservative systems.
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        hilbert_dim: int = 32,
+        *,
+        bandwidth: float = 1.0,
+        dt: float = 1.0,
+        unitary: bool = True,
+        ridge: float = 1e-6,
+        seed: int = 0,
+    ) -> None:
+        if input_dim < 1 or hilbert_dim < 2:
+            raise ValueError("input_dim >= 1 and hilbert_dim >= 2 required.")
+        if bandwidth <= 0.0 or dt <= 0.0:
+            raise ValueError("bandwidth and dt must be positive.")
+        self.input_dim = int(input_dim)
+        self.hilbert_dim = int(hilbert_dim)
+        self.bandwidth = float(bandwidth)
+        self.dt = float(dt)
+        self.unitary = bool(unitary)
+        self.ridge = float(ridge)
+        rng = np.random.default_rng(int(seed))
+        self.omega = rng.normal(0.0, self.bandwidth, size=(self.input_dim, self.hilbert_dim))
+        self.phase = rng.uniform(0.0, 2.0 * np.pi, size=(self.hilbert_dim,))
+        self.propagator_: np.ndarray | None = None
+        self.eigenvalues_: np.ndarray | None = None
+        self.eigenvectors_: np.ndarray | None = None
+        self.generator_: np.ndarray | None = None
+        self.readout_: np.ndarray | None = None
+
+    def lift(self, x: np.ndarray) -> np.ndarray:
+        """Map states (..., d) to unit-norm complex KvN wavefunctions (..., D)."""
+        arr = np.asarray(x, dtype=np.float64)
+        proj = arr @ self.omega + self.phase
+        psi = np.exp(1j * proj) / np.sqrt(float(self.hilbert_dim))
+        norms = np.linalg.norm(psi, axis=-1, keepdims=True)
+        return psi / np.maximum(norms, 1e-15)
+
+    def fit(self, x_curr: np.ndarray, x_next: np.ndarray) -> dict[str, Any]:
+        """Fit exact Stiefel-Procrustes unitary (or contractive) Koopman propagator and readout."""
+        xc = np.asarray(x_curr, dtype=np.float64)
+        xn = np.asarray(x_next, dtype=np.float64)
+        if xc.ndim != 2 or xn.shape != xc.shape or xc.shape[1] != self.input_dim:
+            raise ValueError("x_curr and x_next must have shape (N, input_dim).")
+
+        psi_x = self.lift(xc).T  # (D, N)
+        psi_y = self.lift(xn).T  # (D, N)
+
+        if self.unitary:
+            # Exact Stiefel-Procrustes solution to min_{U^H U = I} ||U Psi_X - Psi_Y||_F^2
+            cross = psi_y @ psi_x.conj().T
+            u_svd, _, vh_svd = np.linalg.svd(cross, full_matrices=False)
+            u_op = u_svd @ vh_svd
+        else:
+            # Ridge EDMD with spectral contraction (singular values clamped to <= 1)
+            gram = psi_x @ psi_x.conj().T + self.ridge * np.eye(
+                self.hilbert_dim, dtype=np.complex128
+            )
+            raw = (psi_y @ psi_x.conj().T) @ np.linalg.inv(gram)
+            u_svd, s_vals, vh_svd = np.linalg.svd(raw, full_matrices=False)
+            u_op = (u_svd * np.minimum(s_vals, 1.0)) @ vh_svd
+
+        self.propagator_ = u_op
+        eigvals, eigvecs = np.linalg.eig(u_op)
+        self.eigenvalues_ = eigvals
+        self.eigenvectors_ = eigvecs
+
+        # Exact Hermitian generator H = (i / dt) * log(U) via eigendecomposition
+        if self.unitary:
+            phases = np.angle(eigvals)
+            # U = V diag(exp(i*phases)) V^H => log(U) = V diag(i*phases) V^H => H = -V
+            # diag(phases/dt) V^H
+            h_gen = (eigvecs * (-phases / self.dt)) @ eigvecs.conj().T
+            self.generator_ = 0.5 * (h_gen + h_gen.conj().T)
+        else:
+            self.generator_ = None
+
+        # Ridge-calibrated real linear readout from [Re(psi), Im(psi)] -> x
+        psi_all = np.vstack([psi_x.T, psi_y.T])
+        x_all = np.vstack([xc, xn])
+        feat = np.hstack([psi_all.real, psi_all.imag])
+        reg = self.ridge * np.eye(feat.shape[1], dtype=np.float64)
+        self.readout_ = np.linalg.solve(feat.T @ feat + reg, feat.T @ x_all)
+
+        unitarity_err = float(np.max(np.abs(u_op.conj().T @ u_op - np.eye(self.hilbert_dim))))
+        spectral_radius = float(np.max(np.abs(eigvals)))
+        one_step_pred = self.decode(psi_x.T @ u_op.T)
+        one_step_rmse = float(np.sqrt(np.mean((one_step_pred - xn) ** 2)))
+        return {
+            "unitarity_error": unitarity_err,
+            "spectral_radius": spectral_radius,
+            "min_eig_modulus": float(np.min(np.abs(eigvals))),
+            "one_step_rmse": one_step_rmse,
+        }
+
+    def decode(self, psi: np.ndarray) -> np.ndarray:
+        """Decode KvN wavefunctions (..., D) back to classical observable space (..., d)."""
+        if self.readout_ is None:
+            raise RuntimeError("Call fit() before decode().")
+        p = np.asarray(psi, dtype=np.complex128)
+        feat = np.concatenate([p.real, p.imag], axis=-1)
+        return feat @ self.readout_
+
+    def rollout(self, x0: np.ndarray, steps: int) -> dict[str, Any]:
+        """Spectral multi-step rollout |psi_{t+k}> = U^k |psi_0> with norm-conservation audit."""
+        if self.propagator_ is None or self.eigenvalues_ is None or self.eigenvectors_ is None:
+            raise RuntimeError("Call fit() before rollout().")
+        n_steps = int(steps)
+        if n_steps < 1:
+            raise ValueError("steps must be >= 1.")
+        psi = self.lift(np.asarray(x0, dtype=np.float64).reshape(1, -1))[0]
+        u_op = self.propagator_
+        traj_psi = np.empty((n_steps + 1, self.hilbert_dim), dtype=np.complex128)
+        traj_psi[0] = psi
+        for k in range(1, n_steps + 1):
+            psi = u_op @ psi
+            traj_psi[k] = psi
+        norms = np.linalg.norm(traj_psi, axis=-1)
+        traj_x = self.decode(traj_psi)
+        return {
+            "trajectory": traj_x,
+            "wavefunctions": traj_psi,
+            "max_norm_drift": float(np.max(np.abs(norms - 1.0))),
+            "final_norm": float(norms[-1]),
+        }

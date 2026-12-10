@@ -436,6 +436,17 @@ def tt_inner(tt_a: TensorTrainState, tt_b: TensorTrainState) -> complex:
         )
 
     dtype = np.result_type(tt_a.dtype, tt_b.dtype)
+    if dtype == np.complex128 and all(d == 2 for d in tt_a.phys_dims):
+        try:
+            from . import _cpu_kernels as _ck
+
+            c_ov = getattr(_ck, "mps_overlap", None)
+        except ImportError:
+            c_ov = None
+        if c_ov is not None:
+            cores_a = [np.ascontiguousarray(c, dtype=np.complex128) for c in tt_a.cores]
+            cores_b = [np.ascontiguousarray(c, dtype=np.complex128) for c in tt_b.cores]
+            return complex(c_ov(cores_a, cores_b))
     env = np.ones((1, 1), dtype=dtype)  # (a_l, b_l)
     for core_a, core_b in zip(tt_a.cores, tt_b.cores, strict=False):
         ca = np.ascontiguousarray(core_a)
@@ -563,10 +574,29 @@ def tt_apply_two_qubit_gate(
             f"), got {g_arr.shape}."
         )
 
-    # Contract adjacent cores -> (chi_l, d1 * d2, chi_r) with a single BLAS GEMM
-    theta = (a.reshape(chi_l * d1, chi_m) @ b.reshape(chi_m, d2 * chi_r)).reshape(chi_l, d12, chi_r)
-    # Apply gate via broadcasted batched BLAS GEMM without 4D transpose
-    theta_out = np.matmul(g_mat, theta).reshape(chi_l, d1, d2, chi_r)
+    theta_out = None
+    if d1 == 2 and d2 == 2 and np.result_type(a.dtype, b.dtype, g_mat.dtype) == np.complex128:
+        try:
+            from . import _cpu_kernels as _ck
+
+            c_2q = getattr(_ck, "mps_contract_2q_gate", None)
+        except ImportError:
+            c_2q = None
+        if c_2q is not None:
+            out_2d = np.empty((2 * chi_l, 2 * chi_r), dtype=np.complex128)
+            c_2q(
+                np.ascontiguousarray(a, dtype=np.complex128),
+                np.ascontiguousarray(b, dtype=np.complex128),
+                np.ascontiguousarray(g_mat, dtype=np.complex128),
+                out_2d,
+                True,
+            )
+            theta_out = out_2d.reshape(chi_l, 2, 2, chi_r)
+    if theta_out is None:
+        theta = (a.reshape(chi_l * d1, chi_m) @ b.reshape(chi_m, d2 * chi_r)).reshape(
+            chi_l, d12, chi_r
+        )
+        theta_out = np.matmul(g_mat, theta).reshape(chi_l, d1, d2, chi_r)
 
     u_trunc, s_trunc, vh_trunc, trunc_err = svd_truncate_tensor(
         theta_out,
@@ -784,11 +814,24 @@ def _apply_two_site_heff(
     R: np.ndarray,
     theta: np.ndarray,
 ) -> np.ndarray:
-    """Apply 2-site effective Hamiltonian to theta(chi_l, d1, d2, chi_r)."""
-    # t1: (bra_l=a, w_l=b, q1=c, q2=d, ket_r=e)
-    # W1: (w_l=b, p1=f, q1=c, w_m=g) -> t2: (a, f, d, e, g)
-    # W2: (w_m=g, p2=h, q2=d, w_r=i) -> t3: (a, f, h, e, i)
-    # R:  (bra_r=j, w_r=i, ket_r=e) -> out: (a, f, h, j)
+    """
+    Apply 2-site effective Hamiltonian to theta(chi_l, d1, d2, chi_r) via C99 OpenMP or einsum.
+    """
+    try:
+        from . import _cpu_kernels as _ck
+
+        c_fn = getattr(_ck, "mps_mpo_heff_matvec", None)
+    except ImportError:
+        c_fn = None
+    if c_fn is not None and max(theta.shape[0], theta.shape[3]) <= 24:
+        l_c = np.ascontiguousarray(L, dtype=np.complex128)
+        w1_c = np.ascontiguousarray(W1, dtype=np.complex128)
+        w2_c = np.ascontiguousarray(W2, dtype=np.complex128)
+        r_c = np.ascontiguousarray(R, dtype=np.complex128)
+        th_c = np.ascontiguousarray(theta, dtype=np.complex128)
+        out = np.empty_like(th_c)
+        c_fn(l_c, w1_c, w2_c, r_c, th_c, out)
+        return out
     t1 = np.einsum("abk,kcde->abcde", L, theta, optimize=True)
     t2 = np.einsum("abcde,bfcg->afdeg", t1, W1, optimize=True)
     t3 = np.einsum("afdeg,ghdi->afhei", t2, W2, optimize=True)

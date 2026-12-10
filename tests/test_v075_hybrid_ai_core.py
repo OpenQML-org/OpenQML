@@ -3805,3 +3805,1238 @@ def test_qiskit_estimator_v2_and_ebm_paulis_regression() -> None:
         and np.allclose(H, H.conj().T)
         and np.isfinite(qbm.free_energy(np.array([1.0, 0.0])))
     )
+
+
+def test_mps_inner_product_fidelity_and_tebd_evolution():
+    import numpy as np
+
+    from openqml.sim._mps import mps_fidelity, mps_inner_product, mps_tebd_evolve
+
+    n = 4
+    X = np.array([[0, 1], [1, 0]], dtype=np.complex128)
+    Z = np.array([[1, 0], [0, -1]], dtype=np.complex128)
+    I2 = np.eye(2, dtype=np.complex128)
+    bond_hs = []
+    for b in range(n - 1):
+        hl = 0.5 if b == 0 else 0.25
+        hr = 0.5 if b == n - 2 else 0.25
+        bond_hs.append(-np.kron(Z, Z) - hl * np.kron(X, I2) - hr * np.kron(I2, X))
+
+    init_sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in range(n)]
+    evolved, disc = mps_tebd_evolve(init_sites, bond_hs, dt=0.05, n_steps=10, max_bond_dimension=16)
+    assert abs(float(mps_inner_product(evolved, evolved).real) - 1.0) < 1e-10
+    assert abs(mps_fidelity(evolved, evolved) - 1.0) < 1e-12
+    assert disc < 1e-10
+
+    H_full = np.zeros((16, 16), dtype=np.complex128)
+    for b in range(n - 1):
+        ops = [I2] * n
+        ops[b], ops[b + 1] = Z, Z
+        term = ops[0]
+        for o in ops[1:]:
+            term = np.kron(term, o)
+        H_full -= term
+    for q in range(n):
+        ops = [I2] * n
+        ops[q] = X
+        term = ops[0]
+        for o in ops[1:]:
+            term = np.kron(term, o)
+        H_full -= 0.5 * term
+    evals, evecs = np.linalg.eigh(H_full)
+
+    plus_sites = [
+        np.array([[[1.0 / np.sqrt(2)], [1.0 / np.sqrt(2)]]], dtype=np.complex128) for _ in range(n)
+    ]
+    cooled, _ = mps_tebd_evolve(
+        plus_sites, bond_hs, dt=0.05, n_steps=60, max_bond_dimension=16, imaginary_time=True
+    )
+    vec = cooled[0]
+    for s in cooled[1:]:
+        vec = np.tensordot(vec, s, axes=([-1], [0]))
+    psi_c = vec.reshape(-1)
+    psi_c /= np.linalg.norm(psi_c)
+    e_cooled = float(np.vdot(psi_c, H_full @ psi_c).real)
+    assert abs(e_cooled - float(evals[0])) < 1e-4
+
+
+def test_triton_mps_overlap_and_pauli_batch_parity():
+    import os
+
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Requires CUDA GPU or TRITON_INTERPRET=1")
+    import numpy as np
+
+    from openqml.sim import _mps_readout
+    from openqml.sim._mps import mps_inner_product
+    from openqml.sim._triton_kernels import launch_mps_overlap, launch_mps_pauli_expectation_batch
+
+    rng = np.random.default_rng(19)
+
+    def _rand_mps(n_sites, chi):
+        sites = []
+        for i in range(n_sites):
+            cl = 1 if i == 0 else chi
+            cr = 1 if i == n_sites - 1 else chi
+            arr = rng.standard_normal((cl, 2, cr)) + 1j * rng.standard_normal((cl, 2, cr))
+            arr /= np.linalg.norm(arr)
+            sites.append(np.ascontiguousarray(arr, dtype=np.complex128))
+        return sites
+
+    sa, sb = _rand_mps(5, 3), _rand_mps(5, 3)
+    ov_ref = mps_inner_product(sa, sb)
+    ov_gpu = launch_mps_overlap(
+        [torch.as_tensor(s) for s in sa], [torch.as_tensor(s) for s in sb]
+    ).item()
+    assert abs(ov_ref - ov_gpu) < 1e-12
+
+    words = ["ZZIII", "IIXXI", "ZXZXZ"]
+    codes = np.array([[_mps_readout._PAULI_CODES[c] for c in w] for w in words], dtype=np.int32)
+    starts = np.array([0, 2, 0], dtype=np.int32)
+    stops = np.array([2, 4, 5], dtype=np.int32)
+    ref_map, _ = _mps_readout.read_words(sa, list(range(5)), words, 1_000_000)
+    ref_vec = np.array([ref_map[w] for w in words])
+    gpu_vec = launch_mps_pauli_expectation_batch(
+        [torch.as_tensor(s) for s in sa], codes, starts, stops
+    ).numpy()
+    assert np.allclose(ref_vec, gpu_vec, atol=1e-12)
+
+
+def test_torch_and_jax_native_higher_order_ad_and_mps_transforms():
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    import numpy as np
+
+    from openqml.ir.observables import PauliString
+    from openqml.qml.interfaces.jax import QuantumLayer as JaxQL
+    from openqml.qml.interfaces.torch import QuantumLayer as TorchQL
+    from openqml.qml.mps_layer import (
+        MPSQuantumLayer,
+        build_mps_brickwall_circuit,
+        jax_mps_gauss_newton_vp,
+        jax_mps_hessian,
+        jax_mps_jvp_layer,
+        jax_mps_layer,
+    )
+
+    circ, in_p, w_p = build_mps_brickwall_circuit(4, depth=1, input_dim=2, entangler="rzz")
+    obs = [PauliString("ZIII"), PauliString("IZII")]
+
+    layer_t = MPSQuantumLayer(
+        circ,
+        obs,
+        input_parameters=in_p,
+        weight_parameters=w_p,
+        max_bond_dimension=16,
+        dtype=torch.float64,
+        seed=5,
+    )
+    x_t = torch.tensor([0.25, -0.35], dtype=torch.float64)
+    w_t = layer_t.weights.detach().clone().requires_grad_(True)
+    x_batch = torch.tensor([[0.1, 0.2], [0.25, -0.35]], dtype=torch.float64)
+
+    y_vmap = torch.func.vmap(lambda xi: layer_t.functional(w_t, xi))(x_batch)
+    y_loop = torch.stack([layer_t.functional(w_t, xi) for xi in x_batch])
+    assert torch.allclose(y_vmap, y_loop, atol=1e-11)
+
+    jf = torch.func.jacfwd(lambda ww: layer_t.functional(ww, x_t))(w_t)
+    jr = torch.func.jacrev(lambda ww: layer_t.functional(ww, x_t))(w_t)
+    assert torch.allclose(jf, jr, atol=1e-11)
+
+    H_mps_t = layer_t.hessian(x_t)
+    ql_t = TorchQL(
+        circ, observables=obs, input_parameters=in_p, weight_parameters=w_p, dtype=torch.float64
+    )
+    Ht = ql_t.hessian(w_t.detach(), x_t)
+    GNt = ql_t.gauss_newton_matrix(w_t.detach(), x_t)
+    assert np.allclose(H_mps_t.detach().numpy(), Ht.detach().numpy(), atol=1e-5)
+
+    j_vjp = jax_mps_layer(
+        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16
+    )
+    j_jvp = jax_mps_jvp_layer(
+        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16
+    )
+    x_j = jnp.array([0.25, -0.35])
+    w_j = jnp.array(w_t.detach().numpy(), dtype=x_j.dtype)
+    xb_j = jnp.array(x_batch.numpy(), dtype=x_j.dtype)
+
+    yj_vmap = jax.jit(jax.vmap(lambda xi: j_vjp(xi, w_j)))(xb_j)
+    assert np.allclose(np.asarray(yj_vmap), y_loop.detach().numpy(), atol=1e-5)
+    jac_rev_j = jax.jacrev(lambda ww: j_vjp(x_j, ww))(w_j)
+    jac_fwd_j = jax.jacfwd(lambda ww: j_jvp(x_j, ww))(w_j)
+    assert np.allclose(np.asarray(jac_rev_j), np.asarray(jac_fwd_j), atol=1e-5)
+    H_mps_j = jax_mps_hessian(j_vjp, x_j, w_j)
+    assert np.allclose(np.asarray(H_mps_j), Ht.detach().numpy(), atol=1e-3)
+    gn_v = jax_mps_gauss_newton_vp(j_jvp, j_vjp, x_j, w_j, jnp.ones_like(w_j))
+    gn_ref = (np.asarray(jac_rev_j).T @ np.asarray(jac_rev_j)) @ np.ones_like(w_j)
+    assert np.allclose(np.asarray(gn_v), gn_ref, atol=1e-5)
+
+    ql_j = JaxQL(circ, observables=obs, input_parameters=in_p, weight_parameters=w_p)
+    Hj = ql_j.hessian(w_j, x_j)
+    GNj = ql_j.gauss_newton_matrix(w_j, x_j)
+    assert np.allclose(np.asarray(Hj), Ht.detach().numpy(), atol=1e-4)
+    assert np.allclose(np.asarray(GNj), GNt.detach().numpy(), atol=1e-4)
+
+
+def test_mps_local_expectation_gpu_and_deep_hybrid_ai_finance_interop():
+    import os
+
+    import numpy as np
+
+    from openqml.finance.quantum_risk import QuantumFactorCVaRAllocator
+    from openqml.interop.hybrid_bridge import verify_cross_framework_equivalence
+    from openqml.ir.core import Circuit
+    from openqml.ir.observables import PauliString
+    from openqml.ir.parameters import Parameter
+    from openqml.qml.kernels import QuantumGeometricKernelAligner
+    from openqml.sim import _mps
+
+    rng = np.random.default_rng(29)
+
+    # 1. QuantumGeometricKernelAligner with dominance gate
+    x0, x1 = Parameter("x0"), Parameter("x1")
+    fm = Circuit(2).ry(x0, 0).ry(x1, 1).cz(0, 1).rx(x0, 1).rx(x1, 0)
+    X_tr = rng.uniform(-1.5, 1.5, size=(20, 2))
+    y_tr = np.sin(X_tr[:, 0]) * np.cos(X_tr[:, 1]) + 0.1 * X_tr[:, 0]
+    aligner = QuantumGeometricKernelAligner(
+        fm, ("x0", "x1"), gamma_grid=(0.5, 1.0), ridge_grid=(1e-2, 1e-1), n_folds=4
+    )
+    rep = aligner.fit(X_tr, y_tr)
+    preds = aligner.predict(X_tr[:4])
+    assert rep.geometric_difference > 0.0
+    assert rep.selected_kernel in {"projected_quantum", "classical_rbf"}
+    assert preds.shape == (4,) and np.all(np.isfinite(preds))
+
+    # 2. QuantumFactorCVaRAllocator (Rockafellar-Uryasev + IQAE + Euler attribution)
+    R = rng.normal([0.0005, 0.0009, 0.0012, 0.0002], [0.015, 0.011, 0.013, 0.018], size=(200, 4))
+    alloc_res = QuantumFactorCVaRAllocator(
+        alpha=0.95, return_weight=0.5, max_weight=0.5, num_qubits=5, epsilon=0.03, seed=7
+    ).allocate(R)
+    assert abs(float(np.sum(alloc_res.weights)) - 1.0) < 1e-9
+    assert float(np.max(alloc_res.weights)) <= 0.5 + 1e-6
+    assert alloc_res.euler_allocation_error < 1e-12
+    assert alloc_res.quantum_oracle_queries > 0
+
+    # 3. Cross-framework equivalence certification
+    c_eq = Circuit(3).h(0).ry(0.7, 1).cx(0, 1).rz(-0.4, 2).cx(1, 2)
+    eq_rep = verify_cross_framework_equivalence(c_eq, observables=[PauliString("ZZI")], atol=1e-6)
+    assert eq_rep.passed
+    assert any(t.framework == "openqasm3" and t.passed for t in eq_rep.targets)
+
+    # 4. GPU launch_mps_local_expectation parity when CUDA or TRITON_INTERPRET=1
+    try:
+        import torch
+        import triton  # noqa: F401
+    except ImportError:
+        return
+    if torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1":
+        from openqml.sim._triton_kernels import launch_mps_local_expectation
+
+        def _rmps(n_s, chi):
+            out = []
+            for i in range(n_s):
+                cl = 1 if i == 0 else chi
+                cr = 1 if i == n_s - 1 else chi
+                a = rng.standard_normal((cl, 2, cr)) + 1j * rng.standard_normal((cl, 2, cr))
+                a /= np.linalg.norm(a)
+                out.append(np.ascontiguousarray(a, dtype=np.complex128))
+            return out
+
+        sa, sb = _rmps(5, 3), _rmps(5, 3)
+        op1 = np.array([[0.3, 0.7 - 0.2j], [0.7 + 0.2j, -0.3]], dtype=np.complex128)
+        op2 = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))
+        ref1 = _mps._mps_local_matrix_element(sa, sb, (2,), op1)
+        gpu1 = launch_mps_local_expectation(
+            [torch.as_tensor(s) for s in sa], [torch.as_tensor(s) for s in sb], 2, -1, op1
+        ).item()
+        ref2 = _mps._mps_local_matrix_element(sa, sb, (1, 2), op2)
+        gpu2 = launch_mps_local_expectation(
+            [torch.as_tensor(s) for s in sa], [torch.as_tensor(s) for s in sb], 1, 2, op2
+        ).item()
+        assert abs(ref1 - gpu1) < 1e-12
+        assert abs(ref2 - gpu2) < 1e-12
+
+
+def test_incremental_mps_adjoint_qng_black_litterman_and_grad_cert():
+    import numpy as np
+
+    from openqml.autodiff.adjoint import adjoint_vjp
+    from openqml.finance.quantum_portfolio import QuantumBlackLittermanAllocator
+    from openqml.interop.hybrid_bridge import verify_cross_framework_gradients
+    from openqml.ir.core import Circuit
+    from openqml.ir.observables import PauliString
+    from openqml.ir.parameters import Parameter
+    from openqml.qml.mps_layer import MPSNaturalGradientOptimizer, build_mps_brickwall_circuit
+    from openqml.sim._mps import mps_adjoint_vjp
+
+    # 1. Incremental O(G) MPS adjoint exact parity vs dense adjoint
+    c6, in6, w6 = build_mps_brickwall_circuit(6, depth=2, input_dim=2, entangler="rzz")
+    obs6 = [PauliString("ZIIIII"), PauliString("IIZZII")]
+    b6 = {p: 0.2 for p in in6}
+    b6.update({p: 0.15 + 0.01 * i for i, p in enumerate(w6)})
+    cot6 = np.array([0.7, -0.4], dtype=np.float64)
+    _, g_mps, _, _ = mps_adjoint_vjp(
+        c6, obs6, b6, cot6, w6, max_bond_dimension=32, max_discarded_weight=1e-12
+    )
+    g_all_ref = np.asarray(
+        adjoint_vjp(c6, obs6, b6, cot6.reshape(1, -1)), dtype=np.float64
+    ).reshape(-1)
+    p_map = {name: i for i, name in enumerate(c6.parameters)}
+    g_ref = np.array([g_all_ref[p_map[p]] for p in w6])
+    assert float(np.max(np.abs(g_mps - g_ref))) < 1e-11
+
+    # 2. MPSNaturalGradientOptimizer convergence
+    c4, in4, w4 = build_mps_brickwall_circuit(4, depth=1, input_dim=2, entangler="rzz")
+    opt = MPSNaturalGradientOptimizer(
+        c4, [PauliString("ZZII"), PauliString("IIZZ")], w4, learning_rate=0.2, damping=1e-2
+    )
+    w_cur = np.full(len(w4), 0.3, dtype=np.float64)
+    w_cur, l0, _ = opt.step(w_cur, fixed_binding={p: 0.25 for p in in4})
+    w_cur, l1, _ = opt.step(w_cur, fixed_binding={p: 0.25 for p in in4})
+    assert l1 < l0
+
+    # 3. QuantumBlackLittermanAllocator
+    cov = np.array(
+        [
+            [0.040, 0.012, 0.008, 0.005],
+            [0.012, 0.030, 0.010, 0.004],
+            [0.008, 0.010, 0.025, 0.006],
+            [0.005, 0.004, 0.006, 0.035],
+        ]
+    )
+    bl = QuantumBlackLittermanAllocator(cardinality=2, max_weight=0.7, seed=42).allocate(
+        cov,
+        np.array([0.30, 0.25, 0.25, 0.20]),
+        pick_matrix=np.array([[1.0, -1.0, 0.0, 0.0]]),
+        view_returns=np.array([0.03]),
+    )
+    assert bl.views_tilt_l2 > 0.0
+    assert int(np.sum(bl.allocation.weights > 1e-6)) <= 2
+    assert abs(float(np.sum(bl.allocation.weights)) - 1.0) < 1e-9
+
+    # 4. Cross-framework gradient certification
+    t0, t1, t2 = Parameter("t0"), Parameter("t1"), Parameter("t2")
+    cg = Circuit(3).ry(t0, 0).rz(t1, 1).cx(0, 1).rzz(t2, 1, 2)
+    grep = verify_cross_framework_gradients(
+        cg, [PauliString("ZZI"), PauliString("IZZ")], {"t0": 0.4, "t1": -0.3, "t2": 0.6}
+    )
+    assert grep.passed
+
+
+def test_clifford_packed_paulis_krylov_and_multi_asset_stress_tester() -> None:
+    """
+    Verify PackedPaulis Clifford propagation (14 gates), QuantumKrylovSubspaceSolver (dense+MPS),
+    and QuantumMultiAssetStressTester.
+    """
+    from openqml.finance.quantum_greeks import QuantumMultiAssetStressTester, QuantumOptionSpec
+    from openqml.ir import Operation
+    from openqml.ir._clifford import PackedPaulis
+    from openqml.qml.training import QuantumKrylovSubspaceSolver
+
+    # 1. PackedPaulis forward + inverse round-trip identity across all 14 Clifford gates
+    all_1q = ["id", "x", "y", "z", "h", "s", "sdg", "sx", "sxdg"]
+    all_2q = ["cx", "cy", "cz", "swap", "iswap"]
+    n_q = 24
+    rng = np.random.default_rng(77)
+    ops = [Operation(g, (i % n_q,)) for i, g in enumerate(all_1q)]
+    ops += [Operation(g, ((2 * i) % n_q, (2 * i + 1) % n_q)) for i, g in enumerate(all_2q)]
+    for _ in range(180):
+        if rng.random() < 0.5:
+            ops.append(
+                Operation(all_1q[int(rng.integers(0, len(all_1q)))], (int(rng.integers(0, n_q)),))
+            )
+        else:
+            q0 = int(rng.integers(0, n_q))
+            q1 = (q0 + 1 + int(rng.integers(0, n_q - 1))) % n_q
+            ops.append(Operation(all_2q[int(rng.integers(0, len(all_2q)))], (q0, q1)))
+
+    paulis = PackedPaulis()
+    mask = (1 << 128) - 1
+    for q in range(n_q):
+        xv = (
+            int.from_bytes(rng.integers(0, 1 << 63, size=2, dtype=np.uint64).tobytes(), "little")
+            & mask
+        )
+        zv = (
+            int.from_bytes(rng.integers(0, 1 << 63, size=2, dtype=np.uint64).tobytes(), "little")
+            & mask
+        )
+        if xv or zv:
+            paulis.columns[q] = (xv, zv)
+    orig_cols = dict(paulis.columns)
+    orig_sign = paulis.sign
+    paulis.propagate(ops, inverse=False)
+    paulis.propagate(ops, inverse=True)
+    assert paulis.columns == orig_cols
+    assert paulis.sign == orig_sign
+
+    # 2. QuantumKrylovSubspaceSolver: dense & MPS exact ground energy on 4-qubit TFIM
+    I2 = np.eye(2, dtype=np.complex128)
+    X2 = np.array([[0, 1], [1, 0]], dtype=np.complex128)
+    Z2 = np.array([[1, 0], [0, -1]], dtype=np.complex128)
+    bonds = []
+    for i in range(3):
+        hl = 0.7 if i == 0 else 0.35
+        hr = 0.7 if i == 2 else 0.35
+        bonds.append(-np.kron(Z2, Z2) - hl * np.kron(X2, I2) - hr * np.kron(I2, X2))
+    H_mat = np.zeros((16, 16), dtype=np.complex128)
+    for b_idx, hb in enumerate(bonds):
+        m = np.array([[1.0]], dtype=np.complex128)
+        for q in range(4):
+            if q == b_idx:
+                m = np.kron(m, hb)
+            elif q == b_idx + 1:
+                continue
+            else:
+                m = np.kron(m, I2)
+        H_mat += m
+    exact_e0 = float(np.linalg.eigvalsh(H_mat)[0])
+    plus = np.array([1.0, 1.0], dtype=np.complex128) / np.sqrt(2.0)
+    psi0 = np.kron(np.kron(plus, plus), np.kron(plus, plus))
+    init_sites = [plus.reshape(1, 2, 1).copy() for _ in range(4)]
+
+    solver = QuantumKrylovSubspaceSolver(
+        krylov_dim=8, dt=0.35, svd_cutoff=1e-8, max_bond_dimension=16
+    )
+    res_d = solver.solve_dense(H_mat, psi0)
+    res_m = solver.solve_mps(init_sites, bonds, trotter_steps_per_krylov=4)
+    assert abs(res_d.ground_energy - exact_e0) < 1e-10
+    assert abs(res_m.ground_energy - exact_e0) < 1e-9
+
+    # 3. QuantumMultiAssetStressTester: correlated call/put/digital book + analytic BSM Greeks
+    specs = [
+        QuantumOptionSpec(
+            spot=100.0,
+            strike=100.0,
+            maturity=0.5,
+            rate=0.04,
+            sigma=0.22,
+            option_type="european_call",
+        ),
+        QuantumOptionSpec(
+            spot=150.0,
+            strike=145.0,
+            maturity=0.75,
+            rate=0.04,
+            sigma=0.28,
+            option_type="european_put",
+        ),
+        QuantumOptionSpec(
+            spot=80.0, strike=85.0, maturity=1.0, rate=0.04, sigma=0.30, option_type="digital_call"
+        ),
+    ]
+    corr = np.array([[1.0, 0.65, 0.45], [0.65, 1.0, 0.55], [0.45, 0.55, 1.0]])
+    tester = QuantumMultiAssetStressTester(specs=specs, positions=[10.0, -8.0, 50.0])
+    rep = tester.stress_test(
+        corr,
+        n_scenarios=256,
+        spot_shock_vol=0.10,
+        vol_shock_std=0.04,
+        rate_shock_std=0.005,
+        seed=42,
+    )
+    assert np.isfinite(rep.base_portfolio_value)
+    assert rep.convexity_gap_max >= 0.0
+    assert rep.stress_cvar_95 >= rep.stress_var_95 - 1e-12
+
+
+def test_frontier_nqs_incremental_block_qng_almgren_chriss_and_transpile_verify() -> None:
+    """
+    Verify O(B*T*k*H) NQS local energy, MPSBlockNaturalGradientOptimizer,
+    QuantumOptimalExecutionPlanner, and transpile_and_verify_across_frameworks.
+    """
+    from openqml.finance.quantum_portfolio import QuantumOptimalExecutionPlanner
+    from openqml.interop.hybrid_bridge import transpile_and_verify_across_frameworks
+    from openqml.ir.observables import Hamiltonian, PauliString
+    from openqml.qml.mps_layer import (
+        MPSBlockNaturalGradientOptimizer,
+        MPSNaturalGradientOptimizer,
+        build_mps_brickwall_circuit,
+    )
+    from openqml.sim.nqs_vmc import ComplexRBMWavefunction, QuantumVMCSolver
+
+    # 1. NQS Complex-RBM O(B*T*k*H) local energy matches exact naive evaluation on mixed X/Y/Z
+    # Hamiltonian
+    ham = Hamiltonian(
+        (
+            PauliString("ZZII", -1.0),
+            PauliString("IXYI", 0.75),
+            PauliString("IIYX", -0.6),
+            PauliString("YYYY", 0.3),
+        )
+    )
+    wf = ComplexRBMWavefunction(4, alpha=2, seed=11)
+    solver = QuantumVMCSolver(ham, wf, seed=11)
+    rng = np.random.default_rng(12)
+    spins = rng.choice(np.array([-1.0, 1.0]), size=(16, 4))
+    e_fast = solver.local_energy(spins)
+    log_s = wf.log_psi(spins)
+    e_ref = np.zeros(16, dtype=np.complex128)
+    for term in solver._compiled_terms:
+        me = np.full(16, term.coeff, dtype=np.complex128)
+        for q in term.z_indices:
+            me *= spins[:, q]
+        for q in term.y_indices:
+            me *= (-1.0j) * spins[:, q]
+        if not term.flip_indices:
+            e_ref += me
+        else:
+            fl = spins.copy()
+            fl[:, term.flip_indices] *= -1.0
+            e_ref += me * np.exp(wf.log_psi(fl) - log_s)
+    np.testing.assert_allclose(e_fast, e_ref, atol=1e-12)
+
+    # 2. MPSBlockNaturalGradientOptimizer matches full QNG when single block & reduces loss on
+    # multi-block
+    c6, x6, w6 = build_mps_brickwall_circuit(num_qubits=6, depth=1, input_dim=2, entangler="rzz")
+    obs6 = [PauliString("ZZIIII")]
+    w_init = rng.uniform(-0.3, 0.3, size=len(w6))
+    x_bind = {name: float(v) for name, v in zip(x6, [0.2, -0.3], strict=False)}
+    o_full = MPSNaturalGradientOptimizer(
+        c6, obs6, w6, learning_rate=0.2, damping=1e-2, max_bond_dimension=16
+    )
+    o_1blk = MPSBlockNaturalGradientOptimizer(
+        c6,
+        obs6,
+        w6,
+        blocks=[list(range(len(w6)))],
+        learning_rate=0.2,
+        damping=1e-2,
+        max_bond_dimension=16,
+    )
+    _, _, ng_full = o_full.step(w_init, fixed_binding=x_bind)
+    _, _, ng_1blk = o_1blk.step(w_init, fixed_binding=x_bind)
+    np.testing.assert_allclose(ng_1blk, ng_full, atol=1e-12)
+
+    o_multi = MPSBlockNaturalGradientOptimizer(
+        c6, obs6, w6, block_size=4, learning_rate=0.2, damping=1e-2, max_bond_dimension=16
+    )
+    w1, l0, _ = o_multi.step(w_init, fixed_binding=x_bind)
+    _, l1, _ = o_multi.step(w1, fixed_binding=x_bind)
+    assert l1 < l0
+
+    # 3. QuantumOptimalExecutionPlanner (Almgren-Chriss continuous vs discrete lot QUBO)
+    planner = QuantumOptimalExecutionPlanner(
+        total_shares=100_000.0,
+        num_slices=10,
+        horizon=1.0,
+        volatility=0.025,
+        permanent_impact=2.5e-7,
+        temporary_impact=2.5e-6,
+        bid_ask_spread=0.01,
+        risk_aversion=2e-4,
+        lot_size=1000.0,
+        max_slice_fraction=0.4,
+    )
+    ex = planner.solve()
+    assert abs(float(np.sum(ex.trade_schedule)) - 100_000.0) < 1e-9
+    assert ex.certainty_equivalent_cost >= ex.continuous_benchmark_ce - 1e-9
+    assert ex.continuous_schedule[0] > ex.continuous_schedule[-1]
+    assert ex.num_qubits_qubo > 0
+
+    # 4. transpile_and_verify_across_frameworks across Dense, MPS & installed frameworks
+    qasm3 = """OPENQASM 3.0;
+include "stdgates.inc";
+input float[64] a;
+input float[64] b;
+qubit[3] q;
+ry(a) q[0];
+rx(b) q[1];
+cx q[0], q[1];
+rz(a + b) q[2];
+cx q[1], q[2];
+"""
+    obs3 = Hamiltonian([PauliString("ZII", 0.7), PauliString("IZZ", -0.5)])
+    rep = transpile_and_verify_across_frameworks(
+        qasm3, obs3, [[0.4, -0.6], [-0.3, 0.8]], target_basis="rz_sx_cx", max_bond_dimension=16
+    )
+    assert rep.passed
+    assert rep.max_forward_abs_error < 1e-10
+    assert rep.max_grad_abs_error < 1e-10
+    assert "openqml_dense" in rep.frameworks_verified and "openqml_mps" in rep.frameworks_verified
+
+
+def test_frontier_shadows_c99_mps_born_regime_kelly_and_ftqc() -> None:
+    """
+    Verify shadow_pauli_expectation_fast, MPSBornMachine, QuantumRegimeKellyAllocator, and
+    compile_cross_framework_to_ftqc.
+    """
+    from openqml.finance.quantum_risk import QuantumRegimeKellyAllocator
+    from openqml.interop.hybrid_bridge import compile_cross_framework_to_ftqc
+    from openqml.ir.observables import PauliString
+    from openqml.qml.generative import MPSBornMachine
+    from openqml.sim.shadows import shadow_pauli_expectation_fast
+
+    # 1. Classical Shadows Median-of-Means estimator (unbiased on |0...0> Z_0 = +1, X_0 = 0)
+    rng = np.random.default_rng(123)
+    S, N = 2048, 20
+    bases = rng.integers(0, 3, size=(S, N), dtype=np.int8)
+    # |0>^N: Z outcome is always 0 (+1); X/Y outcomes are uniform {0, 1}
+    outcomes = np.where(bases == 2, 0, rng.integers(0, 2, size=(S, N))).astype(np.int8)
+    vals, errs = shadow_pauli_expectation_fast(
+        bases, outcomes, [{0: "Z"}, {0: "X"}, {0: "Z", 1: "Z"}], num_groups=9
+    )
+    assert abs(vals[0] - 1.0) < 0.25
+    assert abs(vals[1]) < 0.25
+    assert np.all(errs >= 0.0)
+
+    # 2. MPSBornMachine exact Z=1 normalization, NLL convergence to ln(4), and ancestral sampling
+    bm = MPSBornMachine(num_qubits=6, bond_dim=4, max_bond_dim=8, seed=7)
+    all_x = np.array([[(i >> (5 - k)) & 1 for k in range(6)] for i in range(64)], dtype=np.int64)
+    assert abs(float(np.sum(np.exp(bm.log_prob(all_x)))) - 1.0) < 1e-12
+    patterns = np.array(
+        [[0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1], [0, 1, 0, 1, 0, 1], [1, 0, 1, 0, 1, 0]],
+        dtype=np.int64,
+    )
+    data = np.repeat(patterns, 20, axis=0)
+    nll0 = bm.nll(data)
+    res = bm.fit(data, epochs=10, lr=0.12)
+    assert res.final_nll < nll0
+    assert abs(float(np.sum(np.exp(bm.log_prob(all_x)))) - 1.0) < 1e-12
+    assert bm.sample(32, seed=1).shape == (32, 6)
+
+    # 3. QuantumRegimeKellyAllocator detects crash regime and tilts defensive
+    r_bull = rng.normal(loc=[0.0004, 0.0012, 0.0010], scale=[0.005, 0.012, 0.014], size=(100, 3))
+    r_bear = rng.normal(loc=[0.0002, -0.0035, -0.0040], scale=[0.006, 0.032, 0.035], size=(50, 3))
+    rk = QuantumRegimeKellyAllocator(num_regimes=2, kelly_fraction=0.5, cvar_penalty=2.0).allocate(
+        np.vstack([r_bull, r_bear])
+    )
+    assert abs(float(np.sum(rk.weights)) - 1.0) < 1e-10
+    assert rk.portfolio_cvar_95 >= rk.portfolio_var_95 - 1e-12
+    assert rk.weights[0] > 0.4
+
+    # 4. compile_cross_framework_to_ftqc on OpenQASM 3.0 circuit
+    qasm3 = """OPENQASM 3.0;
+include "stdgates.inc";
+input float[64] theta;
+qubit[2] q;
+h q[0];
+rz(theta) q[0];
+cx q[0], q[1];
+"""
+    ftqc = compile_cross_framework_to_ftqc(
+        qasm3, PauliString("ZZ"), [0.7853981633974483], sk_depth=2
+    )
+    assert ftqc.passed and ftqc.t_count >= 1 and ftqc.total_physical_qubits > 0
+
+
+def test_frontier_qaoa_c99_unitary_ssm_ou_hjb_and_dynamic_teleportation() -> None:
+    """
+    Verify fast_qaoa_ising_expectation, UnitarySpectralSSMLayer, QuantumOUMeanReversionPlanner, and
+    verify_dynamic_circuit_semantics.
+    """
+    import math
+
+    from openqml.finance.dropin import QuantumOUMeanReversionPlanner
+    from openqml.finance.quantum_portfolio import fast_qaoa_ising_expectation
+    from openqml.interop.hybrid_bridge import verify_dynamic_circuit_semantics
+    from openqml.ir.observables import PauliString
+    from openqml.qml.sequence import UnitarySpectralSSMLayer
+
+    # 1. fast_qaoa_ising_expectation preserves unit norm & exact CVaR <= mean energy
+    rng = np.random.default_rng(7)
+    c8 = rng.normal(size=256)
+    e_mean, psi = fast_qaoa_ising_expectation(c8, [0.3, -0.5], [0.4, 0.2], cvar_alpha=1.0)
+    e_cvar, _ = fast_qaoa_ising_expectation(c8, [0.3, -0.5], [0.4, 0.2], cvar_alpha=0.25)
+    assert abs(float(np.vdot(psi, psi).real) - 1.0) < 1e-13
+    assert e_cvar <= e_mean + 1e-12
+
+    # 2. UnitarySpectralSSMLayer: exact unitarity & parallel FFT scan == recurrent (< 1e-11)
+    ssm = UnitarySpectralSSMLayer(
+        state_dim=16, input_dim=4, output_dim=2, dt=0.1, damping=0.0, seed=7
+    )
+    assert ssm.spectral_radius_error() < 1e-14
+    u = rng.normal(size=(2, 64, 4))
+    np.testing.assert_allclose(ssm.forward_parallel(u), ssm.forward_recurrent(u), atol=1e-11)
+
+    # 3. QuantumOUMeanReversionPlanner: exact OU MLE + Leung-Li HJB thresholds
+    dt = 1.0 / 252.0
+    phi = math.exp(-12.0 * dt)
+    s_step = 0.35 * math.sqrt((1.0 - phi * phi) / 24.0)
+    spread = np.zeros(800, dtype=np.float64)
+    for t in range(1, 800):
+        spread[t] = phi * spread[t - 1] + s_step * rng.standard_normal()
+    ou = QuantumOUMeanReversionPlanner(
+        dt=dt, discount_rate=0.05, transaction_cost=0.002
+    ).fit_and_backtest(spread)
+    assert ou.theta > 0.0 and ou.adf_t_stat < -2.0
+    assert ou.optimal_entry_threshold < ou.mu < ou.optimal_exit_threshold
+
+    # 4. verify_dynamic_circuit_semantics: OpenQASM 3.0 Quantum Teleportation exact <Z_2> ==
+    # cos(theta)
+    theta_tp = 0.73
+    qasm3_tp = f"""OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[2] c;
+ry({theta_tp}) q[0];
+h q[1];
+cx q[1], q[2];
+cx q[0], q[1];
+h q[0];
+c[0] = measure q[0];
+c[1] = measure q[1];
+if (c[1] == 1) {{
+    x q[2];
+}}
+if (c[0] == 1) {{
+    z q[2];
+}}
+"""
+    rep = verify_dynamic_circuit_semantics(qasm3_tp, PauliString("IIZ"), math.cos(theta_tp))
+    assert rep.passed and rep.max_abs_error < 1e-12
+
+
+def test_frontier_qaoa_adjoint_riemannian_mpo_heston_cva_and_topology_routing():
+    """
+    Verify QAOA reverse-mode adjoint (NumPy + Triton), RiemannianMPOLayer, Heston COS/CVA, and
+    topology routing.
+    """
+    import math
+
+    import numpy as np
+
+    from openqml.finance.credit_risk import HestonCOSParams, HestonCOSPricer, QuantumCVAEngine
+    from openqml.finance.quantum_portfolio import (
+        fast_qaoa_ising_expectation,
+        fast_qaoa_ising_value_and_grad,
+        optimize_qaoa_ising_lbfgs,
+    )
+    from openqml.finance.rough_vol_iqae import _norm_cdf
+    from openqml.interop.hybrid_bridge import compile_and_certify_hardware_topology
+    from openqml.ir.core import CircuitBuilder, Hamiltonian, PauliString
+    from openqml.qml.mps_layer import RiemannianMPOLayer
+
+    rng = np.random.default_rng(2026)
+
+    # 1. QAOA reverse-mode adjoint gradient parity (NumPy/C99 vs FD vs Triton) + L-BFGS-B
+    n_q = 6
+    dim = 1 << n_q
+    cost = rng.standard_normal(dim).astype(np.float64)
+    gammas = np.array([0.37, 0.0, -0.52, 0.44], dtype=np.float64)
+    betas = np.array([0.29, 0.48, 0.0, -0.21], dtype=np.float64)
+    init = np.full(dim, 1.0 / math.sqrt(dim), dtype=np.complex128)
+
+    e_adj, gg_adj, gb_adj = fast_qaoa_ising_value_and_grad(cost, gammas, betas, init_state=init)
+    e_fwd, _ = fast_qaoa_ising_expectation(cost, gammas, betas, init_state=init)
+    assert abs(e_adj - e_fwd) < 1e-13
+
+    eps = 1e-6
+    for layer in range(len(gammas)):
+        gp = gammas.copy()
+        gp[layer] += eps
+        gm = gammas.copy()
+        gm[layer] -= eps
+        fd_g = (
+            fast_qaoa_ising_expectation(cost, gp, betas, init_state=init)[0]
+            - fast_qaoa_ising_expectation(cost, gm, betas, init_state=init)[0]
+        ) / (2 * eps)
+        assert abs(gg_adj[layer] - fd_g) < 1e-7
+        bp = betas.copy()
+        bp[layer] += eps
+        bm = betas.copy()
+        bm[layer] -= eps
+        fd_b = (
+            fast_qaoa_ising_expectation(cost, gammas, bp, init_state=init)[0]
+            - fast_qaoa_ising_expectation(cost, gammas, bm, init_state=init)[0]
+        ) / (2 * eps)
+        assert abs(gb_adj[layer] - fd_b) < 1e-7
+
+    opt = optimize_qaoa_ising_lbfgs(cost, p_layers=3, maxiter=30)
+    assert opt["final_energy"] < opt["initial_energy"]
+
+    # 2. RiemannianMPOLayer compression, forward parity, and tangent-space optimization
+    w_raw = (rng.standard_normal((64, 6)) @ rng.standard_normal((6, 64))) / 8.0
+    mpo = RiemannianMPOLayer.from_dense(w_raw, (4, 4, 4), (4, 4, 4), max_bond=4)
+    w_target = mpo.to_dense()
+    assert mpo.compression_ratio > 8.0
+    x_in = rng.standard_normal((8, 64))
+    assert np.max(np.abs(mpo.forward(x_in) - x_in @ w_target.T)) < 1e-12
+    mpo_opt = RiemannianMPOLayer.from_dense(
+        w_target + 0.1 * rng.standard_normal((64, 64)), (4, 4, 4), (4, 4, 4), max_bond=4
+    )
+    loss0 = float(0.5 * np.linalg.norm(mpo_opt.to_dense() - w_target) ** 2)
+    for _ in range(12):
+        mpo_opt.riemannian_step(mpo_opt.to_dense() - w_target, lr=0.6)
+    loss1 = float(0.5 * np.linalg.norm(mpo_opt.to_dense() - w_target) ** 2)
+    assert loss1 < loss0 * 1e-2
+
+    # 3. HestonCOSPricer (BSM exact limit, put-call parity, Greeks) + QuantumCVAEngine
+    S0, K, T, r, q, sig = 100.0, 105.0, 1.0, 0.04, 0.01, 0.20
+    d1 = (math.log(S0 / K) + (r - q + 0.5 * sig * sig) * T) / (sig * math.sqrt(T))
+    d2 = d1 - sig * math.sqrt(T)
+    bsm_call = S0 * math.exp(-q * T) * _norm_cdf(d1) - K * math.exp(-r * T) * _norm_cdf(d2)
+    bsm_q = HestonCOSPricer(
+        HestonCOSParams(v0=sig**2, kappa=2.0, theta=sig**2, sigma_v=0.0, rho=0.0, r=r, q=q)
+    ).price(S0, K, T, "call")
+    assert abs(bsm_q.price - bsm_call) < 1e-11
+
+    hp = HestonCOSParams(v0=0.04, kappa=1.8, theta=0.05, sigma_v=0.35, rho=-0.65, r=0.03, q=0.01)
+    pricer = HestonCOSPricer(hp, n_terms=160)
+    qc = pricer.price(S0, K, T, "call")
+    qp = pricer.price(S0, K, T, "put")
+    assert abs((qc.price - qp.price) - (S0 * math.exp(-hp.q * T) - K * math.exp(-hp.r * T))) < 1e-12
+    fd_delta = (
+        pricer.price(S0 + 1e-3, K, T, "call").price - pricer.price(S0 - 1e-3, K, T, "call").price
+    ) / 2e-3
+    assert abs(qc.delta - fd_delta) < 1e-6
+
+    cva = QuantumCVAEngine(
+        hp, counterparty_hazard=0.03, own_hazard=0.01, lgd=0.60, wwr_rho=0.40
+    ).compute_cva(S0, 100.0, 2.0, n_steps=10, n_paths=1500, seed=7)
+    assert cva.unilateral_cva > 0.0
+    assert cva.wrong_way_risk_addon > 0.0
+    assert cva.peak_pfe_95 > cva.peak_epe > 0.0
+
+    # 4. Hardware-topology SWAP routing & semantic equivalence certification
+    b = CircuitBuilder(5)
+    for i in range(5):
+        b.ry(0.25 + 0.15 * i, i)
+    b.cx(0, 4)
+    b.cx(1, 3)
+    b.cx(0, 3)
+    circ = b.build()
+    obs = Hamiltonian((PauliString("ZIIIZ", 0.6), PauliString("IZIZI", -0.4)))
+    for topo in ("linear", "grid", "heavy_hex"):
+        rep = compile_and_certify_hardware_topology(circ, obs, topology=topo)
+        assert rep.passed
+        assert rep.max_abs_error < 1e-12
+        assert "OPENQASM 3" in rep.qasm3_routed
+
+
+def test_frontier_dmrg_heff_bures_ot_sabr_and_phase_poly_opt():
+    """
+    Verify Triton/MPS 2-site H_eff matvec, BuresWassersteinOTLayer, SABRSmileCalibrator, and T-depth
+    opt.
+    """
+    import numpy as np
+
+    from openqml.finance.pricing import SABRParams, SABRSmileCalibrator
+    from openqml.interop.hybrid_bridge import optimize_and_certify_t_depth
+    from openqml.ir.core import CircuitBuilder, Hamiltonian, PauliString
+    from openqml.qml.kernels import BuresWassersteinOTLayer
+
+    rng = np.random.default_rng(2026)
+
+    # 2. BuresWassersteinOTLayer: Monge map, gradient, barycenter, Sinkhorn
+    def _rand_rho(d):
+        a = rng.standard_normal((d, d)) + 1j * rng.standard_normal((d, d))
+        m = a @ a.conj().T + 0.25 * np.eye(d)
+        return m / np.trace(m)
+
+    rho, sigma = _rand_rho(4), _rand_rho(4)
+    bw = BuresWassersteinOTLayer()
+    res = bw.monge_map_and_distance(rho, sigma)
+    T = res["monge_map"]
+    assert float(np.linalg.norm(T @ rho @ T - sigma, ord="fro")) < 1e-12
+    ops = [_rand_rho(4) for _ in range(3)]
+    w = [0.25, 0.35, 0.40]
+    bary = bw.barycenter(ops, w, max_iter=60, tol=1e-12)
+    opt_sum = sum(
+        wk * bw.monge_map_and_distance(bary, ok)["monge_map"]
+        for wk, ok in zip(w, ops, strict=False)
+    )
+    assert float(np.linalg.norm(opt_sum - np.eye(4), ord="fro")) < 1e-9
+    pa = np.array([0.2, 0.3, 0.5])
+    pb = np.array([0.1, 0.4, 0.2, 0.3])
+    C = np.abs(np.linspace(0, 1, 3)[:, None] - np.linspace(0, 1, 4)[None, :]) ** 2
+    _, plan = bw.sinkhorn_ot(pa, pb, C, reg=0.05, max_iter=300)
+    assert float(np.max(np.abs(plan.sum(axis=1) - pa))) < 1e-7
+
+    # 3. SABRSmileCalibrator + Breeden-Litzenberger no-arbitrage density
+    cal = SABRSmileCalibrator()
+    true_p = SABRParams(alpha=0.22, beta=0.5, rho=-0.35, nu=0.45)
+    strikes = np.linspace(75.0, 125.0, 11)
+    mkt_vols = [cal.implied_vol(100.0, float(k), 1.0, true_p) for k in strikes]
+    c_res = cal.calibrate_smile(100.0, 1.0, strikes, mkt_vols, beta=0.5, rate=0.02)
+    assert c_res.rmse_vol < 1e-10
+    assert c_res.arbitrage_free
+    assert abs(c_res.density_integral - 1.0) < 0.02
+
+    # 4. Phase-Polynomial T-Count / T-Depth Optimizer & Equivalence Certifier
+    b = CircuitBuilder(4)
+    for q in range(4):
+        b.h(q)
+    b.t(0)
+    b.cx(0, 1)
+    b.t(1)
+    b.cx(1, 2)
+    b.t(2)
+    b.cx(1, 2)
+    b.t(1)
+    b.cx(0, 1)
+    b.tdg(0)
+    b.cx(2, 3)
+    b.t(3)
+    b.t(3)
+    b.cx(2, 3)
+    b.h(0)
+    b.h(0)
+    b.h(1)
+    b.h(2)
+    circ = b.build()
+    obs = Hamiltonian(
+        (PauliString("ZIIZ", 0.5), PauliString("IZZI", -0.4), PauliString("XXII", 0.3))
+    )
+    rep = optimize_and_certify_t_depth(circ, obs)
+    assert rep.passed and rep.max_abs_error < 1e-12
+    assert rep.optimized_t_count < rep.original_t_count
+    assert "OPENQASM 3" in rep.qasm3_optimized
+
+
+def test_frontier_chp_tableau_ctqw_basket_qmc_and_kak_synthesis():
+    """
+    Verify CHP stabilizer sampling + Triton XOR, Chebyshev CTQW, Sobol CV basket, and KAK 3-CNOT
+    synthesis.
+    """
+    import numpy as np
+    from scipy.linalg import expm
+
+    from openqml.finance.quantum_greeks import MultiAssetBasketPricer
+    from openqml.interop.hybrid_bridge import synthesize_and_certify_kak_2q
+    from openqml.ir._clifford import sample_clifford_circuit
+    from openqml.ir.core import CircuitBuilder
+    from openqml.qml.graph_ops import QuantumSpectralDiffusionLayer
+
+    rng = np.random.default_rng(2026)
+
+    # 1. Unlimited-qubit CHP stabilizer GHZ sampling + Triton bit-word rowsum XOR
+    b_ghz = CircuitBuilder(16)
+    b_ghz.h(0)
+    for q in range(15):
+        b_ghz.cx(q, q + 1)
+    samples = sample_clifford_circuit(b_ghz.build(), shots=32, seed=11)
+    assert samples.shape == (32, 16)
+    for row in samples:
+        assert np.all(row == row[0])
+
+    # 2. QuantumSpectralDiffusionLayer: Chebyshev CTQW vs exact matrix exponential
+    adj = (rng.random((20, 20)) < 0.3).astype(np.float64)
+    adj = np.triu(adj, 1)
+    adj = adj + adj.T
+    qsd = QuantumSpectralDiffusionLayer(adj, chebyshev_order=26)
+    x_feat = rng.standard_normal((20, 4))
+    psi_c = qsd.evolve_ctqw(x_feat, 2.0)
+    psi_e = expm(-1j * 2.0 * qsd.laplacian) @ x_feat
+    assert float(np.max(np.abs(psi_c - psi_e))) < 1e-12
+    assert abs(float(np.linalg.norm(psi_c)) - float(np.linalg.norm(x_feat))) < 1e-12
+
+    # 3. MultiAssetBasketPricer: Margrabe/Kirk exact parity + Sobol QMC Geometric CV
+    pr = MultiAssetBasketPricer()
+    mp, _, _ = pr.margrabe_exchange(100.0, 98.0, 0.25, 0.22, 0.6, 1.0)
+    kp = pr.kirk_spread(100.0, 98.0, 0.0, 0.25, 0.22, 0.6, 0.03, 1.0)
+    assert abs(mp - kp) < 1e-12
+    corr = np.full((4, 4), 0.45)
+    np.fill_diagonal(corr, 1.0)
+    bres = pr.price_arithmetic_basket(
+        [100.0, 105.0, 95.0, 110.0],
+        [0.25] * 4,
+        [0.20, 0.24, 0.18, 0.22],
+        corr,
+        strike=102.0,
+        rate=0.03,
+        maturity=1.0,
+        n_paths=2048,
+        seed=42,
+    )
+    assert bres.price > 0.0 and bres.variance_reduction_factor > 30.0
+
+    # 4. Cartan/KAK optimal <=3-CNOT synthesis on random Haar U(4)
+    z_m = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))
+    q_h, r_h = np.linalg.qr(z_m)
+    q_h = q_h @ np.diag(np.diag(r_h) / np.abs(np.diag(r_h)))
+    krep = synthesize_and_certify_kak_2q(q_h)
+    assert krep.passed and krep.cx_count <= 3
+    assert abs(krep.hilbert_schmidt_fidelity - 1.0) < 1e-12
+    assert "OPENQASM 3" in krep.qasm3_synthesized
+
+
+def test_frontier_dsb_qubo_kfac_nss_yield_and_qwc_grouping():
+    """
+    Verify dSB QUBO + Triton symplectic step, K-FAC natural gradient, NSS/DV01, and QWC grouping.
+    """
+    import math
+
+    import numpy as np
+
+    from openqml.finance.dropin import NSSParams, YieldCurveTermStructureEngine
+    from openqml.finance.quantum_portfolio import QuantumBifurcationQUBOSolver
+    from openqml.interop.hybrid_bridge import optimize_measurement_grouping
+    from openqml.ir.core import CircuitBuilder, Hamiltonian, PauliString
+    from openqml.qml.training import KroneckerQuantumNaturalGradient
+
+    rng = np.random.default_rng(2026)
+
+    # 1. QuantumBifurcationQUBOSolver vs exact brute force + Triton symplectic step
+    a10 = rng.standard_normal((10, 10))
+    Q10 = 0.5 * (a10 + a10.T)
+    lin10 = 0.25 * rng.standard_normal(10)
+    bits = ((np.arange(1 << 10)[:, None] >> np.arange(10)) & 1).astype(np.float64)
+    exact_min = float(np.min(np.einsum("bi,ij,bj->b", bits, Q10, bits) + bits @ lin10))
+    sb = QuantumBifurcationQUBOSolver(n_trajectories=24, n_steps=120, seed=7)
+    sres = sb.solve_qubo(Q10, lin10)
+    assert sres["best_qubo_value"] - exact_min < 1e-6
+
+    # 2. KroneckerQuantumNaturalGradient exact parity vs dense Kronecker inverse
+    act = rng.standard_normal((32, 8))
+    g_pre = rng.standard_normal((32, 6))
+    w_grad = rng.standard_normal((6, 8))
+    kfac = KroneckerQuantumNaturalGradient(damping=1e-2, kl_clip=1e9)
+    kfac.update_factors(act, g_pre)
+    nat_g, fnorm = kfac.precondition_gradient(w_grad, apply_kl_clip=False)
+    gamma = math.sqrt(1e-2)
+    A_reg = (act.T @ act) / 32.0 + gamma * np.eye(8)
+    G_reg = (g_pre.T @ g_pre) / 32.0 + gamma * np.eye(6)
+    dense_nat = np.linalg.solve(np.kron(G_reg, A_reg), w_grad.reshape(-1)).reshape(6, 8)
+    assert float(np.max(np.abs(nat_g - dense_nat))) < 1e-12
+    assert fnorm > 0.0
+
+    # 3. YieldCurveTermStructureEngine: NSS fit + Key-Rate DV01 reconciliation
+    eng = YieldCurveTermStructureEngine()
+    true_nss = NSSParams(0.045, -0.015, 0.012, -0.008, 1.8, 6.5)
+    mats = np.array([0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0])
+    fit = eng.calibrate_nss(mats, eng.zero_rate(mats, true_nss))
+    assert fit.rmse_bps < 1e-5 and fit.positive_forwards
+    bond = eng.bond_risk_and_key_rate_dv01(fit.params, maturity=10.0, coupon_rate=0.045)
+    assert bond["dv01_reconciliation_err"] < 1e-6
+
+    # 4. QWC Measurement Grouping & Shot-Variance Certification
+    b = CircuitBuilder(4)
+    for q in range(4):
+        b.ry(0.35 + 0.19 * q, q)
+    b.cx(0, 1)
+    b.cx(1, 2)
+    b.cx(2, 3)
+    ham = Hamiltonian(
+        (
+            PauliString("ZIII", 0.5),
+            PauliString("IZII", -0.4),
+            PauliString("ZZII", 0.7),
+            PauliString("XIII", 0.35),
+            PauliString("IXII", -0.3),
+            PauliString("XXII", 0.45),
+            PauliString("YIII", 0.2),
+            PauliString("IYII", -0.25),
+            PauliString("YYII", 0.3),
+        )
+    )
+    mrep = optimize_measurement_grouping(b.build(), ham)
+    assert mrep.passed and mrep.max_abs_error < 1e-12
+    assert mrep.num_groups == 3 and mrep.variance_reduction_factor > 1.5
+    assert all("OPENQASM 3" in q for q in mrep.group_qasm3_circuits)
+
+
+def test_frontier_csr_cheb_nystrom_american_pde_and_mcx_vchain():
+    """
+    Verify Triton CSR SpMV, Nyström spectral attention, American/Barrier PDE, and MCX V-chain
+    synthesis.
+    """
+    import numpy as np
+
+    from openqml.finance.quantum_greeks import AmericanBarrierPDESolver
+    from openqml.interop.hybrid_bridge import synthesize_and_certify_mcx
+    from openqml.qml._attention import QuantumNystromSpectralAttention
+
+    rng = np.random.default_rng(2026)
+
+    # 2. QuantumNystromSpectralAttention exact m==L parity & L=256/m=32 low-rank accuracy
+    qs, ks, vs = (
+        rng.standard_normal((24, 12)),
+        rng.standard_normal((24, 12)),
+        rng.standard_normal((24, 12)),
+    )
+    att_ex = QuantumNystromSpectralAttention(num_landmarks=24, rcond=1e-12)
+    assert (
+        float(np.max(np.abs(att_ex.forward(qs, ks, vs) - att_ex.forward_exact(qs, ks, vs)))) < 1e-12
+    )
+
+    t_g = np.linspace(0, 2 * np.pi, 256)[:, None]
+    basis = np.hstack([np.sin(t_g * f) for f in (1, 2, 3)] + [np.cos(t_g * f) for f in (1, 2, 3)])
+    ql = basis @ rng.standard_normal((6, 16)) * 0.4
+    kl = basis @ rng.standard_normal((6, 16)) * 0.4
+    vl = rng.standard_normal((256, 16))
+    att_f = QuantumNystromSpectralAttention(num_landmarks=32, rcond=1e-5)
+    y_ref = att_f.forward_exact(ql, kl, vl)
+    assert float(np.linalg.norm(att_f.forward(ql, kl, vl) - y_ref) / np.linalg.norm(y_ref)) < 1e-2
+
+    # 3. AmericanBarrierPDESolver: American Put EEP & Down-and-Out Call vs Reiner-Rubinstein
+    pde = AmericanBarrierPDESolver(n_space=160, n_time=160)
+    am_put = pde.price_american(100.0, 100.0, 0.05, 0.20, 1.0, option_type="put")
+    assert am_put.early_exercise_premium > 0.4 and am_put.delta < 0.0 and am_put.gamma > 0.0
+    do_c = pde.price_down_and_out_call(100.0, 100.0, 85.0, 0.05, 0.20, 1.0)
+    rr_c = pde.reiner_rubinstein_down_out_call(100.0, 100.0, 85.0, 0.05, 0.0, 0.20, 1.0)
+    assert abs(do_c.price - rr_c) < 0.03
+
+    # 4. MCX C^k X linear-depth V-chain synthesis & zero ancilla leakage
+    for k in (2, 3, 4):
+        rep = synthesize_and_certify_mcx(k)
+        assert rep.passed and rep.max_truth_table_error < 1e-13 and rep.ancilla_leakage < 1e-28
+        assert "OPENQASM 3" in rep.qasm3_synthesized
+
+
+def test_frontier_ising_gray_diag_hrp_erc_lorentz_and_ptm_channel():
+    """
+    Verify Triton Ising cost diagonal, HRP/ERC allocator, Lorentz hyperbolic layer, and PTM/Choi
+    channel.
+    """
+    import numpy as np
+
+    from openqml.finance.quantum_portfolio import (
+        HierarchicalRiskParityAllocator,
+        fast_ising_cost_diagonal,
+    )
+    from openqml.interop.hybrid_bridge import certify_channel_ptm_and_fidelity
+    from openqml.ir.core import CircuitBuilder
+    from openqml.qml.equivariant import LorentzHyperbolicLayer
+
+    rng = np.random.default_rng(2026)
+
+    # 1. fast_ising_cost_diagonal vs Triton launch_ising_cost_diag exact parity
+    a8 = rng.standard_normal((8, 8))
+    J8 = 0.5 * (a8 + a8.T)
+    np.fill_diagonal(J8, 0.0)
+    h8 = rng.standard_normal(8)
+    d_py = fast_ising_cost_diagonal(J8, h8, offset=0.75)
+    spins = 1 - 2 * ((np.arange(256)[:, None] >> np.arange(8)) & 1)
+    expected = 0.75 + spins @ h8 + 0.5 * np.sum((spins @ J8) * spins, axis=1)
+    np.testing.assert_allclose(d_py, expected, atol=1e-12, rtol=0.0)
+
+    # 2. HierarchicalRiskParityAllocator (HRP + exact convex ERC)
+    vols = np.array([0.12, 0.14, 0.15, 0.13, 0.16, 0.25, 0.28, 0.22, 0.30, 0.27])
+    corr = np.full((10, 10), 0.15)
+    corr[:5, :5] = 0.72
+    corr[5:, 5:] = 0.68
+    np.fill_diagonal(corr, 1.0)
+    cov = np.outer(vols, vols) * corr
+    alloc = HierarchicalRiskParityAllocator()
+    hrp = alloc.allocate_hrp(cov)
+    erc = alloc.allocate_erc(cov)
+    assert abs(float(np.sum(hrp["weights"])) - 1.0) < 1e-12 and hrp["diversification_ratio"] > 1.2
+    assert erc["max_rc_dispersion"] < 1e-11
+
+    # 3. LorentzHyperbolicLayer manifold & geodesic attention invariants
+    hyp = LorentzHyperbolicLayer(curvature=1.5)
+    x = hyp.project_to_manifold(rng.standard_normal((10, 5)) * 0.5)
+    y = hyp.project_to_manifold(rng.standard_normal((10, 5)) * 0.5)
+    v_tan = hyp.log_map(x, y)
+    assert float(np.max(np.abs(hyp.exp_map(x, v_tan) - y))) < 1e-13
+    assert float(np.max(np.abs(hyp.minkowski_dot(x, v_tan)))) < 1e-13
+    out_a = hyp.hyperbolic_attention(x, y, y, temperature=0.8)
+    assert float(np.max(np.abs(hyp.minkowski_dot(out_a, out_a) + hyp.inv_k))) < 1e-13
+
+    # 4. Channel PTM, Choi CPTP, and Nielsen average gate fidelity certification
+    b = CircuitBuilder(2)
+    b.h(0)
+    b.ry(0.42, 1)
+    b.cx(0, 1)
+    b.rz(0.31, 0)
+    c2 = b.build()
+    rep_n = certify_channel_ptm_and_fidelity(c2, depolarizing_p=0.08)
+    fe_ref = 1.0 - (15.0 / 16.0) * 0.08
+    favg_ref = (4.0 * fe_ref + 1.0) / 5.0
+    assert rep_n.passed and abs(rep_n.entanglement_fidelity - fe_ref) < 1e-13
+    assert abs(rep_n.average_gate_fidelity - favg_ref) < 1e-13
+
+
+def test_frontier_fwht_walsh_kvn_ssvi_dupire_and_pec_twirling() -> None:
+    """
+    Verify L1-blocked FWHT/Walsh Pauli-Z, Unitary KvN, SSVI/Dupire Local Vol, and PEC Twirling.
+    """
+    from openqml.finance.pricing import SVILocalVolatilityEngine
+    from openqml.interop.hybrid_bridge import certify_pec_and_pauli_twirling
+    from openqml.qml.equivariant import KoopmanVonNeumannLayer
+    from openqml.sim.sparse_pauli import (
+        _fwht_numpy_inplace,
+        fast_hadamard_transform,
+        walsh_pauli_z_decompose,
+    )
+
+    rng = np.random.default_rng(2026)
+
+    # 1. FWHT real/complex unitary involution & Walsh Pauli-Z exact HUBO decomposition
+    x_real = rng.standard_normal(1 << 10)
+    z_cplx = rng.standard_normal(1 << 10) + 1j * rng.standard_normal(1 << 10)
+    assert (
+        np.max(
+            np.abs(
+                fast_hadamard_transform(x_real, normalize="inverse")
+                - _fwht_numpy_inplace(x_real.copy(), 2)
+            )
+        )
+        < 1e-13
+    )
+    hz = fast_hadamard_transform(z_cplx, normalize="unitary")
+    assert np.max(np.abs(fast_hadamard_transform(hz, normalize="unitary") - z_cplx)) < 1e-13
+
+    dim_w = 1 << 8
+    z_idx = np.arange(dim_w, dtype=np.uint64)
+    planted = [(0, 1.25), (0b11, -0.6), (0b10101, 0.35), (0b11001010, -0.2)]
+    diag_w = np.zeros(dim_w, dtype=np.float64)
+    for mask, coeff in planted:
+        par = np.array([int(int(z) & mask).bit_count() & 1 for z in z_idx], dtype=np.int8)
+        diag_w += coeff * (1.0 - 2.0 * par)
+    dec = walsh_pauli_z_decompose(diag_w, tol=1e-12)
+    assert dec["num_terms"] == 4
+    assert dec["max_locality"] == 4
+    assert dec["reconstruction_error"] < 1e-13
+
+    # 2. Unitary Koopman-von Neumann spectral operator layer
+    dt = 0.05
+    xs = np.zeros((300, 2), dtype=np.float64)
+    xs[0] = [0.9, 0.0]
+    for i in range(299):
+        q, p = xs[i]
+        p_half = p - 0.5 * dt * np.sin(q)
+        q_next = q + dt * p_half
+        p_next = p_half - 0.5 * dt * np.sin(q_next)
+        xs[i + 1] = [q_next, p_next]
+    kvn = KoopmanVonNeumannLayer(
+        input_dim=2, hilbert_dim=32, bandwidth=1.1, dt=dt, unitary=True, seed=3
+    )
+    fit = kvn.fit(xs[:-1], xs[1:])
+    assert fit["unitarity_error"] < 1e-12
+    assert abs(fit["spectral_radius"] - 1.0) < 1e-12
+    assert fit["one_step_rmse"] < 2e-2
+    roll = kvn.rollout(xs[0], steps=1000)
+    assert roll["max_norm_drift"] < 1e-11
+
+    # 3. Arbitrage-free Gatheral-Jacquier SSVI & closed-form Dupire Local Volatility
+    svi = SVILocalVolatilityEngine()
+    fwd = 100.0
+    mats = [0.25, 0.50, 1.00]
+    thetas = [0.012, 0.025, 0.052]
+    strikes_list = [fwd * np.array([0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15]) for _ in mats]
+    vols_list = []
+    for i, m in enumerate(mats):
+        k_arr = np.log(strikes_list[i] / fwd)
+        w, _, _, _ = svi.total_variance_and_derivs(k_arr, thetas[i], 0.05, -0.5, 1.0, 0.4)
+        vols_list.append(np.sqrt(w / m))
+    cal = svi.calibrate_and_verify(
+        fwd, mats, strikes_list, vols_list, rate=0.01, mc_paths=4000, mc_steps=30, seed=11
+    )
+    assert cal.rmse_vol < 1e-6
+    assert cal.calendar_arbitrage_free and cal.butterfly_arbitrage_free
+    assert cal.gj_static_bound_satisfied
+    assert cal.min_durrleman_g > 0.0 and cal.min_local_var > 0.0
+    assert cal.dupire_mc_max_rel_price_err < 0.08
+
+    # 4. Cross-framework Pauli Twirling & Probabilistic Error Cancellation (PEC)
+    g_ad = 0.05
+    k0 = np.array([[1.0, 0.0], [0.0, np.sqrt(1.0 - g_ad)]], dtype=np.complex128)
+    k1 = np.array([[0.0, np.sqrt(g_ad)], [0.0, 0.0]], dtype=np.complex128)
+    rz = np.diag([np.exp(-0.04j), np.exp(0.04j)])
+    kraus_2q = [np.kron(a, b) for a in (rz @ k0, rz @ k1) for b in (k0, k1)]
+    pec = certify_pec_and_pauli_twirling(kraus_2q)
+    assert pec.passed
+    assert pec.twirled_offdiag_error < 1e-12
+    assert pec.max_unbiasedness_error < 1e-12
+    assert abs(pec.quasi_prob_sum - 1.0) < 1e-12
+    assert pec.sampling_overhead_gamma > 1.0

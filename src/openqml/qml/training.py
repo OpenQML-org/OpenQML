@@ -1748,25 +1748,11 @@ class VQLSResult:
 
 
 class VariationalQuantumLinearSolver:
-    r"""Barren-Plateau-Resilient Variational Quantum Linear Solver (VQLS).
+    """Solve a linear system with a variational circuit and a local cost.
 
-        Solves the linear system :math:`A |x
-    angle \propto |b
-    angle` on :math:`n`
-        qubits using the local cost function of Bravo-Prieto et al. (*Quantum* 7,
-        1188, 2023), proven to avoid barren plateaus at logarithmic depth:
-
-        .. math::
-            C_L(	heta) = 1 - rac{\langle \psi(	heta) | A^\dagger U_b
-            \left(rac{1}{n}\sum_{j=0}^{n-1} |0_j
-    angle\langle 0_j| \otimes I_{ar j}
-    ight)
-            U_b^\dagger A | \psi(	heta)
-    angle}{\langle \psi(	heta) | A^\dagger A | \psi(	heta)
-    angle}
-
-        Combines exact analytic parameter-shift gradients of the Rayleigh-quotient
-        local cost with Adam warm-start and BFGS second-order refinement.
+    The implementation follows the local-cost formulation of Bravo-Prieto et al.
+    (Quantum 7, 1188, 2023) and uses parameter-shift gradients with an Adam
+    warm start and BFGS refinement.
     """
 
     def __init__(
@@ -2294,3 +2280,214 @@ class IterativeQuantumPhaseEstimator:
             num_bits=self.num_bits,
             total_controlled_u_powers=total_powers,
         )
+
+
+@dataclass(frozen=True)
+class KrylovSubspaceResult:
+    """Result of Quantum Krylov Subspace Diagonalization (QKSD)."""
+
+    eigenvalues: np.ndarray
+    ground_energy: float
+    effective_rank: int
+    krylov_dim: int
+    overlap_condition_number: float
+    backend: str
+
+
+class QuantumKrylovSubspaceSolver:
+    """Quantum Krylov Subspace Diagonalization (QKSD) for barren-plateau-free eigensolving.
+
+    Constructs the real-time Krylov basis ``{|psi_k> = exp(-i k dt H) |psi_0>}_{k=0}^{K-1}``
+    (supporting both dense statevector evolution and unlimited-qubit MPS TEBD evolution),
+    assembles the projected Hamiltonian ``H_sub[j,k] = <psi_j | H | psi_k>`` and overlap
+    Gram matrix ``S_sub[j,k] = <psi_j | psi_k>``, applies SVD threshold regularization on
+    ``S_sub`` to remove near-linearly-dependent directions, and solves the generalized
+    eigenvalue problem ``H_sub c = E S_sub c``.
+    """
+
+    def __init__(
+        self,
+        *,
+        krylov_dim: int = 6,
+        dt: float = 0.25,
+        svd_cutoff: float = 1e-8,
+        max_bond_dimension: int = 32,
+    ) -> None:
+        if int(krylov_dim) < 2:
+            raise ValidationError("krylov_dim must be >= 2.")
+        self.krylov_dim = int(krylov_dim)
+        self.dt = float(dt)
+        self.svd_cutoff = float(svd_cutoff)
+        self.max_bond_dimension = int(max_bond_dimension)
+
+    def _solve_generalized(
+        self, H_sub: np.ndarray, S_sub: np.ndarray, backend: str
+    ) -> KrylovSubspaceResult:
+        S_herm = 0.5 * (S_sub + S_sub.conj().T)
+        H_herm = 0.5 * (H_sub + H_sub.conj().T)
+        s_vals, u_mat = np.linalg.eigh(S_herm)
+        max_s = float(np.max(s_vals)) if s_vals.size > 0 else 0.0
+        keep = s_vals > max(self.svd_cutoff * max(max_s, 1.0), 1e-14)
+        if not np.any(keep):
+            raise ValidationError(
+                "Krylov overlap matrix S_sub has no positive eigenvalues above svd_cutoff."
+            )
+        s_kept = s_vals[keep]
+        u_kept = u_mat[:, keep]
+        cond = float(np.max(s_kept) / np.min(s_kept))
+        X = u_kept / np.sqrt(s_kept)[None, :]
+        H_orth = X.conj().T @ H_herm @ X
+        H_orth = 0.5 * (H_orth + H_orth.conj().T)
+        evals = np.linalg.eigvalsh(H_orth)
+        return KrylovSubspaceResult(
+            eigenvalues=evals.astype(np.float64),
+            ground_energy=float(evals[0]),
+            effective_rank=int(s_kept.size),
+            krylov_dim=self.krylov_dim,
+            overlap_condition_number=cond,
+            backend=backend,
+        )
+
+    def solve_dense(
+        self, hamiltonian_matrix: np.ndarray, init_state: np.ndarray
+    ) -> KrylovSubspaceResult:
+        """Solve via exact dense real-time Krylov evolution ``exp(-i k dt H) |psi_0>``."""
+        H = np.asarray(hamiltonian_matrix, dtype=np.complex128)
+        psi0 = np.asarray(init_state, dtype=np.complex128).reshape(-1)
+        if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != psi0.shape[0]:
+            raise ValidationError(
+                "hamiltonian_matrix (D, D) and init_state (D,) shapes must match."
+            )
+        H = 0.5 * (H + H.conj().T)
+        psi0 = psi0 / float(np.linalg.norm(psi0))
+        evals_h, evecs_h = np.linalg.eigh(H)
+        coeffs = evecs_h.conj().T @ psi0
+        basis = []
+        for k in range(self.krylov_dim):
+            phases = np.exp(-1j * k * self.dt * evals_h)
+            basis.append(evecs_h @ (phases * coeffs))
+        B = np.stack(basis, axis=1)  # (D, K)
+        S_sub = B.conj().T @ B
+        H_sub = B.conj().T @ (H @ B)
+        return self._solve_generalized(H_sub, S_sub, backend="dense")
+
+    def solve_mps(
+        self,
+        init_sites: list[np.ndarray],
+        bond_hamiltonians: list[np.ndarray],
+        *,
+        trotter_steps_per_krylov: int = 4,
+    ) -> KrylovSubspaceResult:
+        """Solve on arbitrary-qubit MPS using 2nd-order Suzuki-Trotter TEBD + C99 overlaps."""
+        from ..sim._mps import _mps_local_matrix_element, mps_inner_product, mps_tebd_evolve
+
+        basis_mps: list[list[np.ndarray]] = [[s.copy() for s in init_sites]]
+        cur = [s.copy() for s in init_sites]
+        sub_dt = self.dt / max(int(trotter_steps_per_krylov), 1)
+        for _ in range(1, self.krylov_dim):
+            cur, _ = mps_tebd_evolve(
+                cur,
+                bond_hamiltonians,
+                dt=sub_dt,
+                n_steps=max(int(trotter_steps_per_krylov), 1),
+                max_bond_dimension=self.max_bond_dimension,
+            )
+            basis_mps.append(cur)
+
+        K = self.krylov_dim
+        S_sub = np.zeros((K, K), dtype=np.complex128)
+        H_sub = np.zeros((K, K), dtype=np.complex128)
+        for i in range(K):
+            for j in range(i, K):
+                ov = mps_inner_product(basis_mps[i], basis_mps[j])
+                S_sub[i, j] = ov
+                S_sub[j, i] = np.conj(ov)
+                h_ij = 0.0 + 0.0j
+                for b_idx, h_bond in enumerate(bond_hamiltonians):
+                    h_ij += _mps_local_matrix_element(
+                        basis_mps[i], basis_mps[j], (b_idx, b_idx + 1), h_bond
+                    )
+                H_sub[i, j] = h_ij
+                H_sub[j, i] = np.conj(h_ij)
+        return self._solve_generalized(H_sub, S_sub, backend="mps_tebd")
+
+
+class KroneckerQuantumNaturalGradient:
+    """Kronecker-Factored Approximate Curvature (K-FAC) Natural Gradient Preconditioner.
+
+    Exploits the exact Kronecker structure ``F_l ≈ A_l (x) G_l`` of layerwise Fisher /
+    Fubini-Study blocks (Martens & Grosse 2015), reducing natural-gradient inversion from
+    ``O((d_in * d_out)^3)`` to ``O(d_in^3 + d_out^3)`` via exact identity:
+
+    ``((A + gamma I)^{-1} (x) (G + gamma I)^{-1}) vec(M) = (G + gamma I)^{-1} M (A + gamma I)^{-1}``
+
+    Supports exponential moving-average factor tracking and KL trust-region clipping.
+    """
+
+    def __init__(
+        self,
+        damping: float = 1e-3,
+        ema_decay: float = 0.95,
+        kl_clip: float = 1e-2,
+    ) -> None:
+        self.damping = float(damping)
+        self.ema_decay = float(ema_decay)
+        self.kl_clip = float(kl_clip)
+        self.cov_a: np.ndarray | None = None
+        self.cov_g: np.ndarray | None = None
+        self.steps: int = 0
+
+    def update_factors(self, activations: np.ndarray, pre_act_grads: np.ndarray) -> None:
+        """Update Kronecker covariance factors A = E[a a^T] and G = E[g g^T]."""
+        a = np.asarray(activations, dtype=np.float64)
+        g = np.asarray(pre_act_grads, dtype=np.float64)
+        if a.ndim != 2 or g.ndim != 2 or a.shape[0] != g.shape[0]:
+            raise ValueError(
+                "activations (B, d_in) and pre_act_grads (B, d_out) must share batch size B."
+            )
+        b = float(a.shape[0])
+        a_cov = (a.T @ a) / b
+        g_cov = (g.T @ g) / b
+        if self.cov_a is None or self.cov_g is None:
+            self.cov_a = a_cov
+            self.cov_g = g_cov
+        else:
+            d = self.ema_decay
+            self.cov_a = d * self.cov_a + (1.0 - d) * a_cov
+            self.cov_g = d * self.cov_g + (1.0 - d) * g_cov
+        self.steps += 1
+
+    def precondition_gradient(
+        self,
+        weight_grad: np.ndarray,
+        *,
+        lr: float = 1.0,
+        apply_kl_clip: bool = True,
+    ) -> tuple[np.ndarray, float]:
+        """
+        Compute exact Kronecker-preconditioned natural gradient ``(G + gI)^{-1} M (A + gI)^{-1}``.
+        """
+        if self.cov_a is None or self.cov_g is None:
+            raise ValueError("Call update_factors() before precondition_gradient().")
+        m = np.asarray(weight_grad, dtype=np.float64)
+        d_out, d_in = m.shape
+        if self.cov_g.shape != (d_out, d_out) or self.cov_a.shape != (d_in, d_in):
+            raise ValueError("weight_grad shape does not match Kronecker factors (d_out, d_in).")
+
+        # Factored Tikhonov damping gamma = sqrt(damping)
+        gamma = math.sqrt(max(self.damping, 1e-18))
+        g_reg = 0.5 * (self.cov_g + self.cov_g.T) + gamma * np.eye(d_out, dtype=np.float64)
+        a_reg = 0.5 * (self.cov_a + self.cov_a.T) + gamma * np.eye(d_in, dtype=np.float64)
+
+        # Solve G_reg @ X = M, then Y @ A_reg = X -> Y = (A_reg^{-1} X^T)^T
+        x_mid = np.linalg.solve(g_reg, m)
+        nat_grad = np.linalg.solve(a_reg, x_mid.T).T
+
+        # Fisher quadratic norm nu = <M, nat_grad>
+        fisher_norm_sq = max(0.0, float(np.sum(m * nat_grad)))
+        scale = 1.0
+        if apply_kl_clip and fisher_norm_sq > 0.0:
+            step_kl = (float(lr) ** 2) * fisher_norm_sq
+            if step_kl > self.kl_clip:
+                scale = math.sqrt(self.kl_clip / step_kl)
+        return nat_grad * scale, fisher_norm_sq

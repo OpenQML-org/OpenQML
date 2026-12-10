@@ -26,12 +26,13 @@ UCRY circuits and Grinko et al. (2021) Iterative Quantum Amplitude Estimation:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
 
-from ..errors import ValidationError
+from ..errors import ValidationError, dependency_error
 from ..ir.core import Circuit, CircuitBuilder
 from ..sim.dense import statevector
 from .quantum_risk import (
@@ -79,6 +80,8 @@ __all__ = [
     "QuantumLocalVolResult",
     "QuantumDupireLocalVolPricer",
     "QuantumSwaptionPricer",
+    "MultiAssetStressReport",
+    "QuantumMultiAssetStressTester",
 ]
 
 OptionKind = Literal["european_call", "european_put", "digital_call"]
@@ -2792,7 +2795,7 @@ class QuantumSwaptionPricer:
     evaluates the coupon-bond portfolio swap payoff
     :math:`\max(\pm(1 - \sum_{j=1}^m c_j P(T_0, T_j; r_{T_0})), 0)` through a
     quantum payoff oracle, and estimates the discounted price with Iterative
-    Quantum Amplitude Estimation (IQAE) at :math:`O(1/arepsilon)` quadratic
+    Quantum Amplitude Estimation (IQAE) at :math:`O(1/\varepsilon)` quadratic
     speedup.
 
     Benchmarks against the exact **Jamshidian (1989)** analytical decomposition
@@ -3506,4 +3509,615 @@ class QuantumDupireLocalVolPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
+        )
+
+
+@dataclass(frozen=True)
+class MultiAssetStressReport:
+    """Correlated multi-asset option portfolio stress test with Greeks convexity attribution."""
+
+    base_portfolio_value: float
+    delta_vector: np.ndarray
+    gamma_vector: np.ndarray
+    vega_vector: np.ndarray
+    rho_vector: np.ndarray
+    exact_stress_pnl: np.ndarray
+    taylor_delta_gamma_vega_pnl: np.ndarray
+    convexity_gap_max: float
+    stress_var_95: float
+    stress_cvar_95: float
+
+
+class QuantumMultiAssetStressTester:
+    """Institutional correlated multi-asset derivative stress testing & Greeks convexity engine.
+
+    Evaluates a book of European options across correlated spot, volatility, and rate shock
+    scenarios (using Cholesky-correlated Monte Carlo or user-supplied macro stress scenarios),
+    comparing exact Black-Scholes full repricing against 2nd-order Delta-Gamma-Vega-Rho
+    Taylor attribution to isolate convexity / higher-order tail risk.
+    """
+
+    def __init__(
+        self,
+        specs: Sequence[QuantumOptionSpec],
+        positions: Sequence[float],
+    ) -> None:
+        if len(specs) == 0 or len(specs) != len(positions):
+            raise ValidationError(
+                "specs and positions must be non-empty sequences of equal length."
+            )
+        self.specs = tuple(specs)
+        self.positions = np.asarray(positions, dtype=np.float64).reshape(-1)
+
+    @staticmethod
+    def _bs_price_and_greeks(
+        spec: QuantumOptionSpec, spot: float, vol: float, rate: float
+    ) -> tuple[float, float, float, float, float]:
+        S = max(float(spot), 1e-12)
+        K = float(spec.strike)
+        r = float(rate)
+        q = float(spec.dividend_yield)
+        T = max(float(spec.maturity), 1e-12)
+        sig = max(float(vol), 1e-8)
+        sqrt_t = math.sqrt(T)
+        d1 = (math.log(S / K) + (r - q + 0.5 * sig * sig) * T) / (sig * sqrt_t)
+        d2 = d1 - sig * sqrt_t
+        nd1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
+        nd2 = 0.5 * (1.0 + math.erf(d2 / math.sqrt(2.0)))
+        pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+        pdf_d2 = math.exp(-0.5 * d2 * d2) / math.sqrt(2.0 * math.pi)
+        disc_r = math.exp(-r * T)
+        disc_q = math.exp(-q * T)
+        if spec.option_type == "european_call":
+            price = S * disc_q * nd1 - K * disc_r * nd2
+            delta = disc_q * nd1
+            gamma = disc_q * pdf_d1 / (S * sig * sqrt_t)
+            vega = S * disc_q * pdf_d1 * sqrt_t
+            rho = K * T * disc_r * nd2
+        elif spec.option_type == "european_put":
+            price = K * disc_r * (1.0 - nd2) - S * disc_q * (1.0 - nd1)
+            delta = disc_q * (nd1 - 1.0)
+            gamma = disc_q * pdf_d1 / (S * sig * sqrt_t)
+            vega = S * disc_q * pdf_d1 * sqrt_t
+            rho = -K * T * disc_r * (1.0 - nd2)
+        else:  # digital_call
+            price = disc_r * nd2
+            delta = disc_r * pdf_d2 / (S * sig * sqrt_t)
+            gamma = -disc_r * d1 * pdf_d2 / (S * S * sig * sig * T)
+            vega = -disc_r * pdf_d2 * d1 / sig
+            rho = -T * disc_r * nd2 + disc_r * pdf_d2 * sqrt_t / sig
+        return price, delta, gamma, vega, rho
+
+    def stress_test(
+        self,
+        correlation: np.ndarray,
+        *,
+        n_scenarios: int = 512,
+        spot_shock_vol: float = 0.08,
+        vol_shock_std: float = 0.03,
+        rate_shock_std: float = 0.005,
+        seed: int = 42,
+    ) -> MultiAssetStressReport:
+        n = len(self.specs)
+        corr = np.asarray(correlation, dtype=np.float64)
+        if corr.shape != (n, n):
+            raise ValidationError(f"correlation must have shape ({n}, {n}), got {corr.shape}.")
+        corr_sym = 0.5 * (corr + corr.T) + 1e-10 * np.eye(n)
+        chol = np.linalg.cholesky(corr_sym)
+
+        base_prices = np.empty(n, dtype=np.float64)
+        deltas = np.empty(n, dtype=np.float64)
+        gammas = np.empty(n, dtype=np.float64)
+        vegas = np.empty(n, dtype=np.float64)
+        rhos = np.empty(n, dtype=np.float64)
+        for i, spec in enumerate(self.specs):
+            p0, d0, g0, v0, r0 = self._bs_price_and_greeks(spec, spec.spot, spec.sigma, spec.rate)
+            base_prices[i] = p0
+            deltas[i] = d0 * self.positions[i]
+            gammas[i] = g0 * self.positions[i]
+            vegas[i] = v0 * self.positions[i]
+            rhos[i] = r0 * self.positions[i]
+        base_val = float(np.dot(self.positions, base_prices))
+
+        rng = np.random.default_rng(seed)
+        z_spot = rng.standard_normal((int(n_scenarios), n)) @ chol.T
+        # Leverage effect: negative spot shocks correlate with positive volatility spikes
+        z_vol = -0.6 * z_spot + math.sqrt(1.0 - 0.36) * rng.standard_normal((int(n_scenarios), n))
+        dr = rng.normal(0.0, float(rate_shock_std), size=int(n_scenarios))
+
+        exact_pnl = np.zeros(int(n_scenarios), dtype=np.float64)
+        taylor_pnl = np.zeros(int(n_scenarios), dtype=np.float64)
+        for s_idx in range(int(n_scenarios)):
+            v_exact = 0.0
+            v_taylor = 0.0
+            for i, spec in enumerate(self.specs):
+                ds = spec.spot * (math.exp(float(spot_shock_vol) * z_spot[s_idx, i]) - 1.0)
+                dv = float(vol_shock_std) * z_vol[s_idx, i]
+                new_vol = max(spec.sigma + dv, 1e-4)
+                eff_dv = new_vol - spec.sigma
+                p_new, _, _, _, _ = self._bs_price_and_greeks(
+                    spec, spec.spot + ds, new_vol, spec.rate + dr[s_idx]
+                )
+                v_exact += self.positions[i] * (p_new - base_prices[i])
+                v_taylor += (
+                    deltas[i] * ds
+                    + 0.5 * gammas[i] * (ds * ds)
+                    + vegas[i] * eff_dv
+                    + rhos[i] * dr[s_idx]
+                )
+            exact_pnl[s_idx] = v_exact
+            taylor_pnl[s_idx] = v_taylor
+
+        losses = -exact_pnl
+        var95 = float(np.quantile(losses, 0.95))
+        tail = losses[losses >= var95 - 1e-12]
+        cvar95 = float(np.mean(tail)) if tail.size > 0 else var95
+        return MultiAssetStressReport(
+            base_portfolio_value=base_val,
+            delta_vector=deltas,
+            gamma_vector=gammas,
+            vega_vector=vegas,
+            rho_vector=rhos,
+            exact_stress_pnl=exact_pnl,
+            taylor_delta_gamma_vega_pnl=taylor_pnl,
+            convexity_gap_max=float(np.max(np.abs(exact_pnl - taylor_pnl))),
+            stress_var_95=var95,
+            stress_cvar_95=cvar95,
+        )
+
+
+@dataclass(frozen=True)
+class BasketOptionResult:
+    """Multi-asset basket/spread option price, variance-reduction audit, and Greeks."""
+
+    price: float
+    std_error: float
+    crude_mc_std_error: float
+    variance_reduction_factor: float
+    geometric_control_price: float
+    deltas: np.ndarray
+    method: str
+
+
+class MultiAssetBasketPricer:
+    """Multi-asset spread & arithmetic basket option pricer with Sobol QMC + Geometric Control
+    Variate.
+
+    Implements:
+    - Exact Margrabe (1978) exchange option price & analytical deltas (``margrabe_exchange``),
+    - Analytical Kirk (1995) spread option approximation (``kirk_spread``),
+    - Exact Gentle (1993) closed-form geometric-average basket price
+    (``geometric_basket_closed_form``),
+    - Randomized Sobol Quasi-Monte Carlo with exact geometric-basket control variate
+      (``price_arithmetic_basket``).
+    """
+
+    @staticmethod
+    def margrabe_exchange(
+        s1: float,
+        s2: float,
+        sigma1: float,
+        sigma2: float,
+        rho: float,
+        maturity: float,
+        *,
+        q1: float = 0.0,
+        q2: float = 0.0,
+    ) -> tuple[float, float, float]:
+        """
+        Exact Margrabe (1978) closed-form exchange option max(S1_T - S2_T, 0) and (delta1, delta2).
+        """
+        from .rough_vol_iqae import _norm_cdf
+
+        sig = math.sqrt(max(sigma1 * sigma1 + sigma2 * sigma2 - 2.0 * rho * sigma1 * sigma2, 1e-16))
+        sqrt_t = math.sqrt(maturity)
+        f1 = s1 * math.exp(-q1 * maturity)
+        f2 = s2 * math.exp(-q2 * maturity)
+        d1 = (math.log(f1 / f2) + 0.5 * sig * sig * maturity) / (sig * sqrt_t)
+        d2 = d1 - sig * sqrt_t
+        n1 = _norm_cdf(d1)
+        n2 = _norm_cdf(d2)
+        price = float(f1 * n1 - f2 * n2)
+        return price, float(math.exp(-q1 * maturity) * n1), float(-math.exp(-q2 * maturity) * n2)
+
+    @staticmethod
+    def kirk_spread(
+        s1: float,
+        s2: float,
+        strike: float,
+        sigma1: float,
+        sigma2: float,
+        rho: float,
+        rate: float,
+        maturity: float,
+        *,
+        q1: float = 0.0,
+        q2: float = 0.0,
+    ) -> float:
+        """Kirk (1995) analytical spread option approximation for max(S1_T - S2_T - K, 0)."""
+        from .rough_vol_iqae import _norm_cdf
+
+        disc = math.exp(-rate * maturity)
+        f1 = s1 * math.exp((rate - q1) * maturity)
+        f2 = s2 * math.exp((rate - q2) * maturity)
+        denom = f2 + strike
+        ratio = f2 / denom
+        sig_k = math.sqrt(
+            max(
+                sigma1 * sigma1 - 2.0 * rho * sigma1 * sigma2 * ratio + (sigma2 * ratio) ** 2, 1e-16
+            )
+        )
+        sqrt_t = math.sqrt(maturity)
+        d1 = (math.log(f1 / denom) + 0.5 * sig_k * sig_k * maturity) / (sig_k * sqrt_t)
+        d2 = d1 - sig_k * sqrt_t
+        return float(disc * (f1 * _norm_cdf(d1) - denom * _norm_cdf(d2)))
+
+    @staticmethod
+    def geometric_basket_closed_form(
+        spots: np.ndarray,
+        weights: np.ndarray,
+        vols: np.ndarray,
+        corr: np.ndarray,
+        strike: float,
+        rate: float,
+        maturity: float,
+        *,
+        option_type: str = "call",
+    ) -> float:
+        """Exact closed-form price of European option on geometric basket prod_i S_i^{w_i}."""
+        from .rough_vol_iqae import _norm_cdf
+
+        s = np.asarray(spots, dtype=np.float64)
+        w = np.asarray(weights, dtype=np.float64)
+        v = np.asarray(vols, dtype=np.float64)
+        c = np.asarray(corr, dtype=np.float64)
+        cov = np.outer(v, v) * c
+        var_g = float(w @ cov @ w)
+        sig_g = math.sqrt(max(var_g, 1e-16))
+        mu_g = float(rate - 0.5 * np.dot(w, v * v) + 0.5 * var_g)
+        g0 = float(np.prod(s**w))
+        fwd_g = g0 * math.exp(mu_g * maturity)
+        disc = math.exp(-rate * maturity)
+        sqrt_t = math.sqrt(maturity)
+        d1 = (math.log(fwd_g / strike) + 0.5 * sig_g * sig_g * maturity) / (sig_g * sqrt_t)
+        d2 = d1 - sig_g * sqrt_t
+        if option_type.lower() == "call":
+            return float(disc * (fwd_g * _norm_cdf(d1) - strike * _norm_cdf(d2)))
+        return float(disc * (strike * _norm_cdf(-d2) - fwd_g * _norm_cdf(-d1)))
+
+    def price_arithmetic_basket(
+        self,
+        spots: Sequence[float] | np.ndarray,
+        weights: Sequence[float] | np.ndarray,
+        vols: Sequence[float] | np.ndarray,
+        corr: np.ndarray,
+        strike: float,
+        rate: float,
+        maturity: float,
+        *,
+        option_type: str = "call",
+        n_paths: int = 4096,
+        seed: int = 42,
+    ) -> BasketOptionResult:
+        """
+        Price an arithmetic multi-asset basket option via Sobol QMC + Geometric Control Variate.
+        """
+        try:
+            from scipy.stats import norm, qmc
+        except ImportError as exc:
+            raise dependency_error("scipy", "finance") from exc
+
+        s = np.asarray(spots, dtype=np.float64).reshape(-1)
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        v = np.asarray(vols, dtype=np.float64).reshape(-1)
+        c = np.asarray(corr, dtype=np.float64)
+        d = s.shape[0]
+        if w.shape[0] != d or v.shape[0] != d or c.shape != (d, d):
+            raise ValidationError("spots, weights, vols, and corr dimensions must match.")
+
+        chol = np.linalg.cholesky(0.5 * (c + c.T) + 1e-12 * np.eye(d))
+        m_pow = max(8, int(round(math.log2(max(n_paths, 256)))))
+        sobol = qmc.Sobol(d=d, scramble=True, seed=seed)
+        u = np.clip(sobol.random_base2(m=m_pow), 1e-9, 1.0 - 1e-9)
+        z = norm.ppf(u) @ chol.T  # shape (N, d)
+
+        drift = (rate - 0.5 * v * v) * maturity
+        diff = v * math.sqrt(maturity)
+        s_t = s[None, :] * np.exp(drift[None, :] + z * diff[None, :])
+        disc = math.exp(-rate * maturity)
+
+        arith_b = s_t @ w
+        geom_b = np.prod(s_t ** w[None, :], axis=1)
+        is_call = option_type.lower() == "call"
+        if is_call:
+            y_arith = disc * np.maximum(arith_b - strike, 0.0)
+            y_geom = disc * np.maximum(geom_b - strike, 0.0)
+        else:
+            y_arith = disc * np.maximum(strike - arith_b, 0.0)
+            y_geom = disc * np.maximum(strike - geom_b, 0.0)
+
+        exact_geom = self.geometric_basket_closed_form(
+            s, w, v, c, strike, rate, maturity, option_type=option_type
+        )
+        cov_yg = float(np.cov(y_arith, y_geom, ddof=1)[0, 1])
+        var_g = float(np.var(y_geom, ddof=1))
+        beta_cv = cov_yg / var_g if var_g > 1e-16 else 0.0
+
+        y_cv = y_arith - beta_cv * (y_geom - exact_geom)
+        price = float(np.mean(y_cv))
+        se_cv = float(np.std(y_cv, ddof=1) / math.sqrt(len(y_cv)))
+        se_crude = float(np.std(y_arith, ddof=1) / math.sqrt(len(y_arith)))
+        vrf = float((se_crude / max(se_cv, 1e-15)) ** 2)
+
+        # Pathwise Deltas: dPayoff/dS_i = disc * 1_{ITM} * w_i * (S_i(T) / S_i(0))
+        itm = (
+            (arith_b > strike).astype(np.float64)
+            if is_call
+            else -(arith_b < strike).astype(np.float64)
+        )
+        deltas = disc * np.mean((itm[:, None] * (s_t / s[None, :])) * w[None, :], axis=0)
+
+        return BasketOptionResult(
+            price=max(0.0, price),
+            std_error=se_cv,
+            crude_mc_std_error=se_crude,
+            variance_reduction_factor=vrf,
+            geometric_control_price=exact_geom,
+            deltas=deltas,
+            method="sobol_qmc_geometric_cv",
+        )
+
+
+@dataclass(frozen=True)
+class PDEOptionResult:
+    """Crank-Nicolson + Projected SOR PDE price, Greeks, and early-exercise / barrier audit."""
+
+    price: float
+    european_price: float
+    early_exercise_premium: float
+    delta: float
+    gamma: float
+    theta: float
+    option_style: str
+
+
+class AmericanBarrierPDESolver:
+    """Crank-Nicolson + Projected SOR (PSOR) PDE Solver for American & Continuously Monitored
+    Barrier Options.
+
+    Solves the Black-Scholes PDE on a uniform log-spot grid ``x = ln(S)`` with second-order
+    Crank-Nicolson time stepping and Brennan-Schwartz / Projected SOR free-boundary projection
+    for American early exercise, plus Dirichlet knock-out boundary conditions for continuous
+    Down-and-Out / Up-and-Out barrier options.
+    """
+
+    def __init__(self, *, n_space: int = 200, n_time: int = 200, omega: float = 1.25) -> None:
+        if n_space < 40 or n_time < 40:
+            raise ValidationError("n_space and n_time must be >= 40.")
+        self.n_space = int(n_space)
+        self.n_time = int(n_time)
+        self.omega = float(omega)
+
+    @staticmethod
+    def _bsm_euro(
+        spot: float, strike: float, r: float, q: float, sigma: float, T: float, opt: str
+    ) -> float:
+        from .rough_vol_iqae import _norm_cdf
+
+        sqrt_t = math.sqrt(T)
+        d1 = (math.log(spot / strike) + (r - q + 0.5 * sigma * sigma) * T) / (sigma * sqrt_t)
+        d2 = d1 - sigma * sqrt_t
+        if opt == "call":
+            return float(
+                spot * math.exp(-q * T) * _norm_cdf(d1) - strike * math.exp(-r * T) * _norm_cdf(d2)
+            )
+        return float(
+            strike * math.exp(-r * T) * _norm_cdf(-d2) - spot * math.exp(-q * T) * _norm_cdf(-d1)
+        )
+
+    @staticmethod
+    def reiner_rubinstein_down_out_call(
+        spot: float, strike: float, barrier: float, r: float, q: float, sigma: float, T: float
+    ) -> float:
+        """
+        Exact Reiner-Rubinstein (1991) closed-form continuously monitored Down-and-Out Call (H < K).
+        """
+        from .rough_vol_iqae import _norm_cdf
+
+        if spot <= barrier:
+            return 0.0
+        sig2 = sigma * sigma
+        sqrt_t = math.sqrt(T)
+        lam = (r - q + 0.5 * sig2) / sig2
+        c_bs = AmericanBarrierPDESolver._bsm_euro(spot, strike, r, q, sigma, T, "call")
+        h_s = barrier / spot
+        x1 = math.log(barrier * barrier / (spot * strike)) / (sigma * sqrt_t) + lam * sigma * sqrt_t
+        c_di = spot * math.exp(-q * T) * (h_s ** (2.0 * lam)) * _norm_cdf(x1) - strike * math.exp(
+            -r * T
+        ) * (h_s ** (2.0 * lam - 2.0)) * _norm_cdf(x1 - sigma * sqrt_t)
+        return float(max(0.0, c_bs - c_di))
+
+    def price_american(
+        self,
+        spot: float,
+        strike: float,
+        rate: float,
+        sigma: float,
+        maturity: float,
+        *,
+        dividend: float = 0.0,
+        option_type: str = "put",
+    ) -> PDEOptionResult:
+        """
+        Price an American Put or Call via Crank-Nicolson + Projected SOR free-boundary enforcement.
+        """
+        opt = option_type.lower().strip()
+        if opt not in ("call", "put"):
+            raise ValidationError("option_type must be 'call' or 'put'.")
+
+        m = self.n_space
+        n_t = self.n_time
+        dt = float(maturity) / float(n_t)
+        x0 = math.log(spot)
+        span = 5.5 * sigma * math.sqrt(maturity)
+        x_min, x_max = x0 - span, x0 + span
+        dx = (x_max - x_min) / float(m)
+        x_grid = np.linspace(x_min, x_max, m + 1, dtype=np.float64)
+        s_grid = np.exp(x_grid)
+
+        payoff = (
+            np.maximum(strike - s_grid, 0.0) if opt == "put" else np.maximum(s_grid - strike, 0.0)
+        )
+        v = payoff.copy()
+
+        mu = rate - dividend - 0.5 * sigma * sigma
+        a_coef = 0.25 * dt * (sigma * sigma / (dx * dx) - mu / dx)
+        b_coef = -0.5 * dt * (sigma * sigma / (dx * dx) + rate)
+        c_coef = 0.25 * dt * (sigma * sigma / (dx * dx) + mu / dx)
+
+        # Implicit matrix M_L has diag (1 - b_coef), sub (-a_coef), sup (-c_coef)
+        diag_l = 1.0 - b_coef
+        sub_l = -a_coef
+        sup_l = -c_coef
+        w_sor = self.omega
+
+        v_prev = v.copy()
+        for step in range(n_t):
+            v_prev = v.copy()
+            tau = (step + 1) * dt
+            # Boundary values
+            if opt == "put":
+                v_lo = max(
+                    strike - s_grid[0],
+                    strike * math.exp(-rate * tau) - s_grid[0] * math.exp(-dividend * tau),
+                )
+                v_hi = 0.0
+            else:
+                v_lo = 0.0
+                v_hi = max(
+                    s_grid[-1] - strike,
+                    s_grid[-1] * math.exp(-dividend * tau) - strike * math.exp(-rate * tau),
+                )
+
+            rhs = a_coef * v[:-2] + (1.0 + b_coef) * v[1:-1] + c_coef * v[2:]
+            rhs[0] += a_coef * v_lo
+            rhs[-1] += c_coef * v_hi
+
+            v_new = v.copy()
+            v_new[0] = v_lo
+            v_new[-1] = v_hi
+            # Projected SOR sweep enforcing v_new >= payoff
+            for _ in range(60):
+                max_diff = 0.0
+                for j in range(1, m):
+                    gs = (rhs[j - 1] - sub_l * v_new[j - 1] - sup_l * v_new[j + 1]) / diag_l
+                    val = max(payoff[j], v_new[j] + w_sor * (gs - v_new[j]))
+                    diff = abs(val - v_new[j])
+                    if diff > max_diff:
+                        max_diff = diff
+                    v_new[j] = val
+                if max_diff < 1e-10:
+                    break
+            v = v_new
+
+        # Interpolate at x0 = ln(spot) (exact center node m//2 when m is even)
+        idx = int(np.argmin(np.abs(x_grid - x0)))
+        price_val = float(v[idx])
+        euro_val = self._bsm_euro(spot, strike, rate, dividend, sigma, maturity, opt)
+        # Greeks in spot coordinates from log-spot grid
+        dv_dx = (v[idx + 1] - v[idx - 1]) / (2.0 * dx)
+        d2v_dx2 = (v[idx + 1] - 2.0 * v[idx] + v[idx - 1]) / (dx * dx)
+        delta = float(dv_dx / spot)
+        gamma = float((d2v_dx2 - dv_dx) / (spot * spot))
+        theta = float((v_prev[idx] - v[idx]) / dt)
+        return PDEOptionResult(
+            price=price_val,
+            european_price=euro_val,
+            early_exercise_premium=max(0.0, price_val - euro_val),
+            delta=delta,
+            gamma=gamma,
+            theta=theta,
+            option_style=f"american_{opt}",
+        )
+
+    def price_down_and_out_call(
+        self,
+        spot: float,
+        strike: float,
+        barrier: float,
+        rate: float,
+        sigma: float,
+        maturity: float,
+        *,
+        dividend: float = 0.0,
+    ) -> PDEOptionResult:
+        """
+        Price a continuously monitored Down-and-Out Call via Crank-Nicolson PDE with Dirichlet
+        barrier.
+        """
+        if barrier >= spot:
+            return PDEOptionResult(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "down_and_out_call")
+        m = self.n_space
+        n_t = self.n_time
+        dt = float(maturity) / float(n_t)
+        x_min = math.log(barrier)
+        x_max = math.log(spot) + 5.0 * sigma * math.sqrt(maturity)
+        dx = (x_max - x_min) / float(m)
+        x_grid = np.linspace(x_min, x_max, m + 1, dtype=np.float64)
+        s_grid = np.exp(x_grid)
+
+        v = np.maximum(s_grid - strike, 0.0)
+        v[0] = 0.0
+
+        mu = rate - dividend - 0.5 * sigma * sigma
+        a_coef = 0.25 * dt * (sigma * sigma / (dx * dx) - mu / dx)
+        b_coef = -0.5 * dt * (sigma * sigma / (dx * dx) + rate)
+        c_coef = 0.25 * dt * (sigma * sigma / (dx * dx) + mu / dx)
+
+        # Tridiagonal Thomas solver (exact in O(m) per time step)
+        n_in = m - 1
+        sub = np.full(n_in - 1, -a_coef, dtype=np.float64)
+        diag = np.full(n_in, 1.0 - b_coef, dtype=np.float64)
+        sup = np.full(n_in - 1, -c_coef, dtype=np.float64)
+
+        v_prev = v.copy()
+        for step in range(n_t):
+            v_prev = v.copy()
+            tau = (step + 1) * dt
+            v_hi = max(0.0, s_grid[-1] * math.exp(-dividend * tau) - strike * math.exp(-rate * tau))
+            rhs = a_coef * v[:-2] + (1.0 + b_coef) * v[1:-1] + c_coef * v[2:]
+            rhs[-1] += c_coef * v_hi
+
+            # Thomas forward sweep
+            c_prime = np.empty(n_in - 1, dtype=np.float64)
+            d_prime = np.empty(n_in, dtype=np.float64)
+            c_prime[0] = sup[0] / diag[0]
+            d_prime[0] = rhs[0] / diag[0]
+            for i in range(1, n_in):
+                denom = diag[i] - sub[i - 1] * c_prime[i - 1]
+                if i < n_in - 1:
+                    c_prime[i] = sup[i] / denom
+                d_prime[i] = (rhs[i] - sub[i - 1] * d_prime[i - 1]) / denom
+            sol = np.empty(n_in, dtype=np.float64)
+            sol[-1] = d_prime[-1]
+            for i in range(n_in - 2, -1, -1):
+                sol[i] = d_prime[i] - c_prime[i] * sol[i + 1]
+            v[0] = 0.0
+            v[1:-1] = sol
+            v[-1] = v_hi
+
+        x0 = math.log(spot)
+        price_val = float(np.interp(x0, x_grid, v))
+        idx = int(np.clip(np.searchsorted(x_grid, x0), 1, m - 1))
+        dv_dx = (v[idx + 1] - v[idx - 1]) / (2.0 * dx)
+        d2v_dx2 = (v[idx + 1] - 2.0 * v[idx] + v[idx - 1]) / (dx * dx)
+        euro_val = self._bsm_euro(spot, strike, rate, dividend, sigma, maturity, "call")
+        return PDEOptionResult(
+            price=price_val,
+            european_price=euro_val,
+            early_exercise_premium=0.0,
+            delta=float(dv_dx / spot),
+            gamma=float((d2v_dx2 - dv_dx) / (spot * spot)),
+            theta=float((v_prev[idx] - v[idx]) / dt),
+            option_style="down_and_out_call",
         )

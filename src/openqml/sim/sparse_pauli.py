@@ -11,6 +11,7 @@ import math
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from itertools import product
+from typing import Any
 
 import numpy as np
 
@@ -378,3 +379,94 @@ def _transitions(op, bindings, charge, max_work, max_memory_mb):
         return tuple(result)
 
     return transfer
+
+
+def _fwht_numpy_inplace(arr: np.ndarray, normalize: int) -> np.ndarray:
+    """Exact vectorized NumPy fallback for 1D/2D Fast Walsh-Hadamard Transform."""
+    dim = arr.shape[-1]
+    step = 1
+    while step < dim:
+        reshaped = arr.reshape(*arr.shape[:-1], dim // (2 * step), 2, step)
+        a = reshaped[..., 0, :].copy()
+        b = reshaped[..., 1, :].copy()
+        reshaped[..., 0, :] = a + b
+        reshaped[..., 1, :] = a - b
+        step <<= 1
+    if normalize == 1:
+        arr *= float(dim) ** -0.5
+    elif normalize == 2:
+        arr /= float(dim)
+    return arr
+
+
+def fast_hadamard_transform(
+    data: np.ndarray,
+    *,
+    normalize: str = "unitary",
+) -> np.ndarray:
+    r"""Fast Walsh-Hadamard Transform (H^{\otimes n}) dispatched to L1-blocked OpenMP C99 kernel.
+
+    Parameters
+    ----------
+    data:
+        1D ``(2^n,)`` or 2D ``(B, 2^n)`` real ``float64`` or complex ``complex128`` array.
+    normalize:
+        ``"none"`` (0), ``"unitary"`` (1, $1/\sqrt{2^n}$), or ``"inverse"`` (2, $1/2^n$).
+    """
+    norm_map = {"none": 0, "unitary": 1, "inverse": 2}
+    if normalize not in norm_map:
+        raise ValueError(f"normalize must be one of {tuple(norm_map)}, got {normalize!r}.")
+    norm_code = norm_map[normalize]
+    arr = np.asarray(data)
+    if arr.ndim not in (1, 2):
+        raise ValueError("data must be a 1D or 2D array.")
+    dim = int(arr.shape[-1])
+    if dim < 1 or (dim & (dim - 1)) != 0:
+        raise ValueError("Last dimension of data must be a positive power of 2.")
+    is_cplx = np.iscomplexobj(arr)
+    out = np.ascontiguousarray(arr, dtype=np.complex128 if is_cplx else np.float64).copy()
+    try:
+        from . import _cpu_kernels  # type: ignore[attr-defined]
+
+        fn = getattr(_cpu_kernels, "fwht_complex_batch" if is_cplx else "fwht_real_batch", None)
+        if fn is not None:
+            fn(out, norm_code)
+            return out
+    except Exception:
+        pass
+    return _fwht_numpy_inplace(out, norm_code)
+
+
+def walsh_pauli_z_decompose(
+    cost_diagonal: np.ndarray,
+    *,
+    tol: float = 1e-12,
+) -> dict[str, Any]:
+    r"""Decompose an arbitrary n-qubit diagonal Hamiltonian/HUBO C(z) into exact sparse Pauli-Z
+    terms.
+
+    Uses the C99 Fast Walsh-Hadamard Transform in $O(n 2^n)$ to compute
+    $w_S = \frac{1}{2^n} \sum_{z=0}^{2^n-1} (-1)^{\mathrm{popcount}(S \land z)} C(z)$
+    such that $C(z) = \sum_S w_S \prod_{q \in S} Z_q$ exactly.
+    """
+    diag = np.ascontiguousarray(np.asarray(cost_diagonal, dtype=np.float64).reshape(-1))
+    dim = int(diag.shape[0])
+    if dim < 1 or (dim & (dim - 1)) != 0:
+        raise ValueError("cost_diagonal length must be a positive power of 2.")
+    num_qubits = dim.bit_length() - 1
+    spectrum = fast_hadamard_transform(diag, normalize="inverse")
+    nz = np.flatnonzero(np.abs(spectrum) > float(tol))
+    terms = [(int(mask), float(spectrum[mask])) for mask in nz]
+    # Exact inverse reconstruction check (unnormalized FWHT of spectrum recovers C(z))
+    recon = fast_hadamard_transform(spectrum, normalize="none")
+    recon_err = float(np.max(np.abs(recon - diag)))
+    max_locality = max((int(mask).bit_count() for mask in nz), default=0)
+    return {
+        "num_qubits": num_qubits,
+        "num_terms": len(terms),
+        "max_locality": max_locality,
+        "l1_norm": float(np.sum(np.abs(spectrum[nz]))) if len(nz) > 0 else 0.0,
+        "terms": terms,
+        "spectrum": spectrum,
+        "reconstruction_error": recon_err,
+    }

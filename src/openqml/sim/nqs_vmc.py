@@ -583,6 +583,25 @@ class QuantumVMCSolver:
         self._all_spins: np.ndarray | None = (
             _all_spin_configurations(self.num_qubits) if self.num_qubits <= 14 else None
         )
+        # Prepack compiled Pauli terms into flat CSR buffers for O(B*T*k*H) C99/incremental local
+        # energy
+        self._csr_coeffs = np.array([complex(t.coeff) for t in compiled_terms], dtype=np.complex128)
+        z_off, z_idx = [0], []
+        y_off, y_idx = [0], []
+        f_off, f_idx = [0], []
+        for t in compiled_terms:
+            z_idx.extend(int(q) for q in t.z_indices)
+            z_off.append(len(z_idx))
+            y_idx.extend(int(q) for q in t.y_indices)
+            y_off.append(len(y_idx))
+            f_idx.extend(int(q) for q in t.flip_indices)
+            f_off.append(len(f_idx))
+        self._csr_z_off = np.array(z_off, dtype=np.int32)
+        self._csr_z_idx = np.array(z_idx, dtype=np.int32)
+        self._csr_y_off = np.array(y_off, dtype=np.int32)
+        self._csr_y_idx = np.array(y_idx, dtype=np.int32)
+        self._csr_f_off = np.array(f_off, dtype=np.int32)
+        self._csr_f_idx = np.array(f_idx, dtype=np.int32)
 
     @classmethod
     def for_tfim(
@@ -607,26 +626,69 @@ class QuantumVMCSolver:
     # Local energy & observables
 
     def local_energy(self, spins: np.ndarray | Sequence[float]) -> np.ndarray | np.complex128:
-        "Compute local energy ``E_loc(s) = <s|H|psi> / <s|psi>`` for one spin config or a batch."
+        """
+        Compute local energy ``E_loc(s) = <s|H|psi> / <s|psi>`` using O(B*T*k*H) C99/incremental
+        updates.
+        """
         s2d, is_single = self.wavefunction._validate_spins(spins)
         batch_size = s2d.shape[0]
-        log_psi_s = self.wavefunction.log_psi(s2d)
-        e_loc = np.zeros(batch_size, dtype=np.complex128)
+        a = np.ascontiguousarray(self.wavefunction.visible_bias, dtype=np.complex128)
+        b = np.ascontiguousarray(self.wavefunction.hidden_bias, dtype=np.complex128)
+        w = np.ascontiguousarray(self.wavefunction.weights, dtype=np.complex128)
+        s_c = np.ascontiguousarray(s2d, dtype=np.float64)
 
+        # Precompute hidden pre-activations theta(s) = b + s @ W and log(2*cosh(theta)) ONCE per
+        # batch
+        theta = np.ascontiguousarray(b[None, :] + s_c @ w, dtype=np.complex128)
+        l2c = np.ascontiguousarray(_stable_log2cosh(theta), dtype=np.complex128)
+
+        try:
+            from . import _cpu_kernels as _ck
+
+            c_fn = getattr(_ck, "nqs_rbm_local_energy_batch", None)
+        except ImportError:
+            c_fn = None
+
+        if c_fn is not None and len(self._compiled_terms) > 0:
+            e_loc = np.empty(batch_size, dtype=np.complex128)
+            c_fn(
+                s_c,
+                a,
+                w,
+                theta,
+                l2c,
+                self._csr_coeffs,
+                self._csr_z_off,
+                self._csr_z_idx,
+                self._csr_y_off,
+                self._csr_y_idx,
+                self._csr_f_off,
+                self._csr_f_idx,
+                e_loc,
+            )
+            return np.complex128(e_loc[0]) if is_single else e_loc
+
+        # Fast O(B*T*k*H) incremental NumPy fallback (avoids full O(B*N*H) matmul per term)
+        e_loc = np.zeros(batch_size, dtype=np.complex128)
         for term in self._compiled_terms:
             me = np.full(batch_size, term.coeff, dtype=np.complex128)
             for q in term.z_indices:
-                me *= s2d[:, q]
+                me *= s_c[:, q]
             for q in term.y_indices:
-                me *= (-1.0j) * s2d[:, q]
+                me *= (-1.0j) * s_c[:, q]
 
             if not term.flip_indices:
                 e_loc += me
             else:
-                flipped = s2d.copy()
-                flipped[:, term.flip_indices] *= -1.0
-                log_psi_sp = self.wavefunction.log_psi(flipped)
-                e_loc += me * np.exp(log_psi_sp - log_psi_s)
+                flips = term.flip_indices
+                log_ratio = np.zeros(batch_size, dtype=np.complex128)
+                dtheta = np.zeros_like(theta)
+                for q in flips:
+                    sq2 = -2.0 * s_c[:, q]
+                    log_ratio += sq2 * a[q]
+                    dtheta += sq2[:, None] * w[q][None, :]
+                log_ratio += np.sum(_stable_log2cosh(theta + dtheta) - l2c, axis=1)
+                e_loc += me * np.exp(log_ratio)
 
         return np.complex128(e_loc[0]) if is_single else e_loc
 

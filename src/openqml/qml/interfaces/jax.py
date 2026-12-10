@@ -289,6 +289,28 @@ class QuantumLayer(LayerSpecMixin):
         _, vjp_fn = jax.vjp(f, w)
         return vjp_fn(jv)[0]
 
+    def hessian(self, weights, inputs, *, loss_fn=None):
+        """
+        Compute exact symmetrized ``(P, P)`` Hessian matrix via ``jax.hessian`` (JIT/vmap
+        compatible).
+        """
+        w, x = jnp.asarray(weights), jnp.asarray(inputs)
+
+        def _scalar(ww):
+            out = self(ww, x)
+            return jnp.sum(out) if loss_fn is None else loss_fn(out)
+
+        h_mat = jax.hessian(_scalar)(w)
+        return 0.5 * (h_mat + jnp.swapaxes(h_mat, -1, -2))
+
+    def gauss_newton_matrix(self, weights, inputs):
+        """Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(P, P)``."""
+        jac = self.jacobian(weights, inputs)
+        n_w = int(jnp.asarray(weights).shape[-1])
+        j_flat = jac.reshape(-1, n_w)
+        g_mat = j_flat.T @ j_flat
+        return 0.5 * (g_mat + g_mat.T)
+
     def __call__(self, weights, inputs):
         weights, inputs = jnp.asarray(weights), jnp.asarray(inputs)
         if weights.ndim < 1 or weights.shape[-1] != len(self.weight_parameters):

@@ -39,11 +39,15 @@ def _load_mps_transfer_c():
     try:
         from . import _cpu_kernels as _ck
     except ImportError:
-        return None, None
-    return getattr(_ck, "mps_transfer_left", None), getattr(_ck, "mps_transfer_right", None)
+        return None, None, None
+    return (
+        getattr(_ck, "mps_transfer_left", None),
+        getattr(_ck, "mps_transfer_right", None),
+        getattr(_ck, "mps_pauli_expectation_batch", None),
+    )
 
 
-_MPS_TRANSFER_C, _MPS_TRANSFER_RIGHT_C = _load_mps_transfer_c()
+_MPS_TRANSFER_C, _MPS_TRANSFER_RIGHT_C, _MPS_PAULI_BATCH_C = _load_mps_transfer_c()
 
 
 def _right_id(env, site, kernel):
@@ -88,16 +92,55 @@ def _left(env, site, pauli, kernel):
 def read_words(sites, order, words, workspace):
     """Share exact identity environments; retain only right boundaries actually used."""
     width = len(sites)
+    words_list = list(words)
+    n_words = len(words_list)
+    if n_words == 0:
+        return {}, 0
+
+    # Fast GIL-free OpenMP C99 batch path when all sites are complex128 ndarrays
+    if _MPS_PAULI_BATCH_C is not None and all(
+        isinstance(s, np.ndarray) and s.dtype == np.complex128 for s in sites
+    ):
+        codes = np.empty((n_words, width), dtype=np.int32)
+        starts = np.empty(n_words, dtype=np.int32)
+        stops = np.empty(n_words, dtype=np.int32)
+        inner_steps = 0
+        for idx, word in enumerate(words_list):
+            first = -1
+            last = -1
+            for j, q in enumerate(order):
+                code = _PAULI_CODES[word[q]]
+                codes[idx, j] = code
+                if code != 0:
+                    if first < 0:
+                        first = j
+                    last = j
+            if first < 0:
+                starts[idx] = 0
+                stops[idx] = 1
+                inner_steps += 1
+            else:
+                starts[idx] = first
+                stops[idx] = last + 1
+                inner_steps += last + 1 - first
+        sites_c = [np.ascontiguousarray(s, dtype=np.complex128) for s in sites]
+        out = np.empty(n_words, dtype=np.float64)
+        _MPS_PAULI_BATCH_C(sites_c, codes, starts, stops, out, True)
+        max_start = int(np.max(starts))
+        min_stop = int(np.min(stops))
+        shared_steps = max_start + (width - min_stop) + inner_steps
+        return {word: float(out[idx]) for idx, word in enumerate(words_list)}, shared_steps
+
     unit = np.ones((1, 1), dtype=complex)
     kernel = get_compute_kernel()
     values = {}
-    straight = len(words) * width
+    straight = n_words * width
     groups, boundaries = {}, set()
     shared_steps = straight
     # The direct path retains one environment and no width-sized strings per term.
-    if len(words) > 1 and 512 * len(words) <= workspace:
+    if n_words > 1 and 512 * n_words <= workspace:
         inner = 0
-        for word in words:
+        for word in words_list:
             first = next((i for i, q in enumerate(order) if word[q] != "I"), None)
             if first is None:
                 first, stop = 0, 1
@@ -107,11 +150,11 @@ def read_words(sites, order, words, workspace):
             boundaries.add(stop)
             inner += stop - first
         shared_steps = max(groups) + width - min(boundaries) + inner
-        storage = 512 * len(words) + sum(16 * sites[b - 1].shape[2] ** 2 for b in boundaries)
+        storage = 512 * n_words + sum(16 * sites[b - 1].shape[2] ** 2 for b in boundaries)
         if storage > workspace:
             shared_steps = straight
     if shared_steps >= straight:
-        for word in words:
+        for word in words_list:
             env = unit
             for site, wire in zip(sites, order, strict=True):
                 env = _left(env, site, word[wire], kernel)

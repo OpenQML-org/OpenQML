@@ -1,5 +1,13 @@
 # Changes
 
+## 0.76.2
+
+- Extend MPS simulation with overlap, local observables, TEBD, and higher-order PyTorch and JAX differentiation.
+- Add native kernels for Clifford sampling, classical shadows, QAOA gradients, Ising costs, sparse products, and Walsh–Hadamard transforms.
+- Add volatility, credit, portfolio, and execution models alongside circuit-based risk and optimization methods.
+- Check state, gradient, dynamic-control, hardware-routing, and channel semantics across supported representations.
+- Run accelerator checks with Triton separately from the CPU release suite and keep native sampling compatible with the probability kernel.
+
 ## 0.76.1
 
 - Keep density-channel gradients inside full-graph capture on older PyTorch versions.

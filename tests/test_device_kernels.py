@@ -17,6 +17,107 @@ def _runtime():
     return torch, "cuda"
 
 
+def test_qaoa_device_adjoint_matches_cpu_energy_and_gradients():
+    torch, device = _runtime()
+    import numpy as np
+
+    from openqml.finance.quantum_portfolio import fast_qaoa_ising_value_and_grad
+    from openqml.sim._triton_kernels import launch_qaoa_ising_adjoint_grad
+
+    rng = np.random.default_rng(2026)
+    cost = rng.standard_normal(64)
+    gammas = [0.37, 0.0, -0.52, 0.44]
+    betas = [0.29, 0.48, 0.0, -0.21]
+    state = np.full(64, 0.125, dtype=np.complex128)
+    expected = fast_qaoa_ising_value_and_grad(cost, gammas, betas, init_state=state)
+    actual = launch_qaoa_ising_adjoint_grad(
+        torch.as_tensor(state, device=device), cost, gammas, betas
+    )
+    for value, reference in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(value.cpu().numpy(), reference, rtol=0.0, atol=1e-12)
+
+
+def test_device_mps_effective_hamiltonian_matches_cpu():
+    torch, device = _runtime()
+    import numpy as np
+
+    from openqml.sim._triton_kernels import launch_mps_mpo_heff_matvec
+    from openqml.sim.tensor_train import _apply_two_site_heff
+
+    rng = np.random.default_rng(2026)
+
+    def complex_random(shape):
+        return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+
+    left = complex_random((6, 3, 6))
+    first = complex_random((3, 2, 2, 4))
+    second = complex_random((4, 2, 2, 3))
+    right = complex_random((6, 3, 6))
+    theta = complex_random((6, 2, 2, 6))
+    expected = _apply_two_site_heff(left, first, second, right, theta)
+    actual = launch_mps_mpo_heff_matvec(
+        left, first, second, right, torch.as_tensor(theta, device=device)
+    )
+    np.testing.assert_allclose(actual.cpu().numpy(), expected, rtol=0.0, atol=1e-11)
+
+
+def test_device_clifford_rowsum_updates_only_selected_rows():
+    torch, device = _runtime()
+    from openqml.sim._triton_kernels import launch_clifford_rowsum_xor
+
+    xt = torch.arange(24, dtype=torch.int64, device=device).reshape(8, 3) << 35
+    zt = xt.flip(0)
+    selected = torch.tensor([1, 0, 1, 0, 0, 1, 0, 1], dtype=torch.bool, device=device)
+    got_x, got_z = launch_clifford_rowsum_xor(xt, zt, selected, pivot_row=2)
+    assert torch.equal(got_x, torch.where(selected[:, None], xt ^ xt[2], xt))
+    assert torch.equal(got_z, torch.where(selected[:, None], zt ^ zt[2], zt))
+
+
+def test_device_symplectic_step_respects_inelastic_walls():
+    torch, device = _runtime()
+    from openqml.sim._triton_kernels import launch_sb_symplectic_step
+
+    x = torch.tensor([[0.9, -0.8, 0.1]], dtype=torch.float64, device=device)
+    y = torch.tensor([[1.6, -1.6, 0.2]], dtype=x.dtype, device=device)
+    coupling = torch.zeros((3, 3), dtype=x.dtype, device=device)
+    field = torch.tensor([0.2, -0.3, 0.4], dtype=x.dtype, device=device)
+    unconstrained_y = y + 0.5 * (-0.75 * x + 0.2 * field)
+    unconstrained_x = x + 0.5 * unconstrained_y
+    got_x, got_y = launch_sb_symplectic_step(coupling, field, x, y, 0.5, 1.0, 0.25, 0.2)
+    torch.testing.assert_close(got_x, unconstrained_x.clamp(-1.0, 1.0))
+    torch.testing.assert_close(
+        got_y, torch.where(unconstrained_x.abs() > 1.0, 0.0, unconstrained_y)
+    )
+
+
+def test_device_csr_multiply_includes_empty_rows():
+    torch, device = _runtime()
+    from openqml.sim._triton_kernels import launch_csr_complex_spmv
+
+    values = [0.25, -1.5, 3.0]
+    matrix = torch.tensor([[0.25, 0, -1.5], [0, 0, 0], [0, 3.0, 0]], dtype=torch.complex128)
+    vector = torch.tensor([1 + 1j, 2 - 1j, 4j], dtype=matrix.dtype, device=device)
+    actual = launch_csr_complex_spmv([0, 2, 2, 3], [0, 2, 1], values, vector)
+    torch.testing.assert_close(actual, matrix.to(device) @ vector, rtol=0.0, atol=1e-13)
+
+
+def test_device_ising_diagonal_matches_cpu():
+    torch, device = _runtime()
+    import numpy as np
+
+    from openqml.finance.quantum_portfolio import fast_ising_cost_diagonal
+    from openqml.sim._triton_kernels import launch_ising_cost_diag
+
+    rng = np.random.default_rng(2026)
+    pair = rng.standard_normal((8, 8))
+    pair = 0.5 * (pair + pair.T)
+    np.fill_diagonal(pair, 0.0)
+    field = rng.standard_normal(8)
+    expected = fast_ising_cost_diagonal(pair, field, offset=0.75)
+    got = launch_ising_cost_diag(torch.as_tensor(pair, device=device), field, 0.75)
+    np.testing.assert_allclose(got.cpu().numpy(), expected, rtol=0.0, atol=1e-12)
+
+
 @pytest.mark.parametrize("precision", ["complex64", "complex128"])
 @pytest.mark.parametrize("wires", [(2,), (4, 0), (2, 0, 3)])
 def test_gate_kernel_matches_portable_complex_vjp(wires, precision):

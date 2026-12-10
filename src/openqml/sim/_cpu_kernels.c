@@ -5461,6 +5461,1175 @@ cleanup:
     return result;
 }
 
+
+/* =========================================================================
+ * Internal raw C99 MPS Pauli transfer helpers (GIL-free, caller-managed tmp)
+ * ========================================================================= */
+static void mps_transfer_left_raw(
+    const Complex *e_ptr,
+    const Complex *s_ptr,
+    size_t chi_l,
+    size_t chi_r,
+    int pauli_code,
+    Complex *o_ptr,
+    Complex *tmp)
+{
+    int n_terms = 0;
+    int s_idx[2] = {0, 0}, t_idx[2] = {0, 0};
+    double c_re[2] = {0.0, 0.0}, c_im[2] = {0.0, 0.0};
+    switch (pauli_code) {
+        case 0:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = 1.0; break;
+        case 1:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 0; c_re[1] = 1.0; break;
+        case 2:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_im[0] = -1.0; s_idx[1] = 1; t_idx[1] = 0; c_im[1] = 1.0; break;
+        case 3:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = -1.0; break;
+        case 4:
+            n_terms = 1; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; break;
+        case 5:
+            n_terms = 1; s_idx[0] = 1; t_idx[0] = 1; c_re[0] = 1.0; break;
+        default:
+            break;
+    }
+    memset(o_ptr, 0, chi_r * chi_r * sizeof(Complex));
+    const size_t site_stride_a = 2u * chi_r;
+    for (int term = 0; term < n_terms; ++term) {
+        const size_t s_off = (size_t)s_idx[term] * chi_r;
+        const size_t t_off = (size_t)t_idx[term] * chi_r;
+        const double cr = c_re[term];
+        const double ci = c_im[term];
+        /* tmp[a, d] = sum_b E[a, b] * A[b, t, d] */
+        for (size_t a = 0; a < chi_l; ++a) {
+            const Complex *e_row = e_ptr + a * chi_l;
+            Complex *t_row = tmp + a * chi_r;
+            memset(t_row, 0, chi_r * sizeof(Complex));
+            for (size_t b = 0; b < chi_l; ++b) {
+                const double er = e_row[b].real;
+                const double ei = e_row[b].imag;
+                if (er == 0.0 && ei == 0.0) {
+                    continue;
+                }
+                const Complex *a_row = s_ptr + b * site_stride_a + t_off;
+                for (size_t d = 0; d < chi_r; ++d) {
+                    t_row[d].real += er * a_row[d].real - ei * a_row[d].imag;
+                    t_row[d].imag += er * a_row[d].imag + ei * a_row[d].real;
+                }
+            }
+        }
+        /* out[c, d] += coeff * sum_a conj(A[a, s, c]) * tmp[a, d] */
+        for (size_t a = 0; a < chi_l; ++a) {
+            const Complex *a_s = s_ptr + a * site_stride_a + s_off;
+            const Complex *t_row = tmp + a * chi_r;
+            for (size_t c = 0; c < chi_r; ++c) {
+                const double ar = a_s[c].real;
+                const double ai = -a_s[c].imag;
+                const double wr = cr * ar - ci * ai;
+                const double wi = cr * ai + ci * ar;
+                if (wr == 0.0 && wi == 0.0) {
+                    continue;
+                }
+                Complex *o_row = o_ptr + c * chi_r;
+                for (size_t d = 0; d < chi_r; ++d) {
+                    o_row[d].real += wr * t_row[d].real - wi * t_row[d].imag;
+                    o_row[d].imag += wr * t_row[d].imag + wi * t_row[d].real;
+                }
+            }
+        }
+    }
+}
+
+static void mps_transfer_right_raw(
+    const Complex *e_ptr,
+    const Complex *s_ptr,
+    size_t chi_l,
+    size_t chi_r,
+    int pauli_code,
+    Complex *o_ptr,
+    Complex *tmp)
+{
+    int n_terms = 0;
+    int s_idx[2] = {0, 0}, t_idx[2] = {0, 0};
+    double c_re[2] = {0.0, 0.0}, c_im[2] = {0.0, 0.0};
+    switch (pauli_code) {
+        case 0:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = 1.0; break;
+        case 1:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 0; c_re[1] = 1.0; break;
+        case 2:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 1; c_im[0] = -1.0; s_idx[1] = 1; t_idx[1] = 0; c_im[1] = 1.0; break;
+        case 3:
+            n_terms = 2; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; s_idx[1] = 1; t_idx[1] = 1; c_re[1] = -1.0; break;
+        case 4:
+            n_terms = 1; s_idx[0] = 0; t_idx[0] = 0; c_re[0] = 1.0; break;
+        case 5:
+            n_terms = 1; s_idx[0] = 1; t_idx[0] = 1; c_re[0] = 1.0; break;
+        default:
+            break;
+    }
+    memset(o_ptr, 0, chi_l * chi_l * sizeof(Complex));
+    const size_t site_stride_a = 2u * chi_r;
+    for (int term = 0; term < n_terms; ++term) {
+        const size_t s_off = (size_t)s_idx[term] * chi_r;
+        const size_t t_off = (size_t)t_idx[term] * chi_r;
+        const double cr = c_re[term];
+        const double ci = c_im[term];
+        /* tmp[a, d] = sum_c A[a, s, c] * E[c, d] */
+        for (size_t a = 0; a < chi_l; ++a) {
+            const Complex *a_s = s_ptr + a * site_stride_a + s_off;
+            Complex *t_row = tmp + a * chi_r;
+            memset(t_row, 0, chi_r * sizeof(Complex));
+            for (size_t c = 0; c < chi_r; ++c) {
+                const double ar = a_s[c].real;
+                const double ai = a_s[c].imag;
+                if (ar == 0.0 && ai == 0.0) {
+                    continue;
+                }
+                const Complex *e_row = e_ptr + c * chi_r;
+                for (size_t d = 0; d < chi_r; ++d) {
+                    t_row[d].real += ar * e_row[d].real - ai * e_row[d].imag;
+                    t_row[d].imag += ar * e_row[d].imag + ai * e_row[d].real;
+                }
+            }
+        }
+        /* out[a, b] += coeff * sum_d tmp[a, d] * conj(A[b, t, d]) */
+        for (size_t a = 0; a < chi_l; ++a) {
+            const Complex *t_row = tmp + a * chi_r;
+            Complex *o_row = o_ptr + a * chi_l;
+            for (size_t b = 0; b < chi_l; ++b) {
+                const Complex *a_t = s_ptr + b * site_stride_a + t_off;
+                double sr = 0.0, si = 0.0;
+                for (size_t d = 0; d < chi_r; ++d) {
+                    const double br = a_t[d].real;
+                    const double bi = -a_t[d].imag;
+                    sr += t_row[d].real * br - t_row[d].imag * bi;
+                    si += t_row[d].real * bi + t_row[d].imag * br;
+                }
+                o_row[b].real += cr * sr - ci * si;
+                o_row[b].imag += cr * si + ci * sr;
+            }
+        }
+    }
+}
+
+/*
+ * mps_pauli_expectation_batch(sites, codes, starts, stops, out, trusted=False)
+ *
+ * Evaluates M Pauli expectation values on an N-site open-boundary MPS in one
+ * GIL-free C99/OpenMP call: builds shared left/right identity environments once,
+ * then OpenMP-parallelizes across all M Pauli words with thread-local scratch.
+ */
+static PyObject *mps_pauli_expectation_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *sites_seq = NULL, *codes_obj = NULL, *starts_obj = NULL, *stops_obj = NULL, *out_obj = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    int alloc_ok = 1;
+    Py_buffer codes = {0}, starts = {0}, stops = {0}, out = {0};
+    Py_buffer *site_bufs = NULL;
+    size_t n_sites = 0;
+    size_t n_acquired = 0;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "OOOOO|p", &sites_seq, &codes_obj, &starts_obj, &stops_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    Py_ssize_t seq_len = PySequence_Length(sites_seq);
+    if (seq_len < 1) {
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_ValueError, "mps_pauli_expectation_batch requires at least 1 MPS site.");
+        }
+        return NULL;
+    }
+    n_sites = (size_t)seq_len;
+    if (PyObject_GetBuffer(codes_obj, &codes, rflags) ||
+        PyObject_GetBuffer(starts_obj, &starts, rflags) ||
+        PyObject_GetBuffer(stops_obj, &stops, rflags) ||
+        PyObject_GetBuffer(out_obj, &out, wflags)) {
+        goto cleanup;
+    }
+    if (codes.ndim != 2 || codes.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        (size_t)codes.shape[1] != n_sites ||
+        starts.ndim != 1 || starts.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        starts.shape[0] != codes.shape[0] ||
+        stops.ndim != 1 || stops.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        stops.shape[0] != codes.shape[0] ||
+        !is_float64(&out) || out.ndim != 1 || out.shape[0] != codes.shape[0]) {
+        PyErr_SetString(PyExc_ValueError,
+                        "mps_pauli_expectation_batch requires int32 codes(M,N), starts(M), stops(M) and float64 out(M).");
+        goto cleanup;
+    }
+
+    site_bufs = (Py_buffer *)calloc(n_sites, sizeof(Py_buffer));
+    if (site_bufs == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    size_t max_chi = 1u;
+    for (size_t i = 0; i < n_sites; ++i) {
+        PyObject *item = PySequence_GetItem(sites_seq, (Py_ssize_t)i);
+        if (item == NULL) {
+            goto cleanup;
+        }
+        int ok = PyObject_GetBuffer(item, &site_bufs[i], rflags);
+        Py_DECREF(item);
+        if (ok != 0) {
+            goto cleanup;
+        }
+        n_acquired = i + 1u;
+        if (!is_complex128(&site_bufs[i]) || site_bufs[i].ndim != 3 || site_bufs[i].shape[1] != 2 ||
+            site_bufs[i].shape[0] < 1 || site_bufs[i].shape[2] < 1) {
+            PyErr_SetString(PyExc_ValueError, "Each MPS site must be a contiguous complex128 (chi_L, 2, chi_R) array.");
+            goto cleanup;
+        }
+        if (i == 0 && site_bufs[i].shape[0] != 1) {
+            PyErr_SetString(PyExc_ValueError, "First MPS site must have chi_L == 1.");
+            goto cleanup;
+        }
+        if (i > 0 && site_bufs[i].shape[0] != site_bufs[i - 1].shape[2]) {
+            PyErr_SetString(PyExc_ValueError, "Adjacent MPS bond dimensions must match.");
+            goto cleanup;
+        }
+        if ((size_t)site_bufs[i].shape[0] > max_chi) {
+            max_chi = (size_t)site_bufs[i].shape[0];
+        }
+        if ((size_t)site_bufs[i].shape[2] > max_chi) {
+            max_chi = (size_t)site_bufs[i].shape[2];
+        }
+    }
+    if (site_bufs[n_sites - 1u].shape[2] != 1) {
+        PyErr_SetString(PyExc_ValueError, "Last MPS site must have chi_R == 1.");
+        goto cleanup;
+    }
+
+    const size_t n_words = (size_t)codes.shape[0];
+    const int32_t *c_ptr = (const int32_t *)codes.buf;
+    const int32_t *st_ptr = (const int32_t *)starts.buf;
+    const int32_t *sp_ptr = (const int32_t *)stops.buf;
+    double *out_ptr = (double *)out.buf;
+
+    /* Validate starts/stops and codes before releasing GIL */
+    size_t min_stop = n_sites;
+    size_t max_start = 0u;
+    for (size_t m = 0; m < n_words; ++m) {
+        const int32_t s0 = st_ptr[m];
+        const int32_t s1 = sp_ptr[m];
+        if (s0 < 0 || s1 <= s0 || (size_t)s1 > n_sites) {
+            PyErr_SetString(PyExc_ValueError, "Invalid start/stop range in mps_pauli_expectation_batch.");
+            goto cleanup;
+        }
+        if ((size_t)s1 < min_stop) {
+            min_stop = (size_t)s1;
+        }
+        if ((size_t)s0 > max_start) {
+            max_start = (size_t)s0;
+        }
+        for (size_t j = (size_t)s0; j < (size_t)s1; ++j) {
+            const int32_t pc = c_ptr[m * n_sites + j];
+            if (pc < 0 || pc > 5) {
+                PyErr_SetString(PyExc_ValueError, "Pauli codes must be in 0..5.");
+                goto cleanup;
+            }
+        }
+    }
+
+    if (n_words == 0u) {
+        Py_INCREF(Py_None);
+        result = Py_None;
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        for (size_t i = 0; i < n_sites; ++i) {
+            if (!finite_buffer(&site_bufs[i])) {
+                finite = 0;
+                break;
+            }
+        }
+    }
+    if (finite) {
+        const size_t env_cap = max_chi * max_chi;
+        /* Shared right identity environments R[k] for k in [min_stop..n_sites] */
+        const size_t n_right = n_sites - min_stop + 1u;
+        const size_t n_left = max_start + 1u;
+        Complex *right_envs = (Complex *)calloc(n_right * env_cap, sizeof(Complex));
+        Complex *left_envs = (Complex *)calloc(n_left * env_cap, sizeof(Complex));
+        Complex *sweep_tmp = (Complex *)malloc(env_cap * sizeof(Complex));
+        if (right_envs == NULL || left_envs == NULL || sweep_tmp == NULL) {
+            alloc_ok = 0;
+        } else {
+            /* R[n_sites] = [[1]] */
+            right_envs[(n_sites - min_stop) * env_cap].real = 1.0;
+            for (size_t i = n_sites; i > min_stop; --i) {
+                const size_t site_idx = i - 1u;
+                const size_t chi_l = (size_t)site_bufs[site_idx].shape[0];
+                const size_t chi_r = (size_t)site_bufs[site_idx].shape[2];
+                const Complex *e_in = right_envs + (i - min_stop) * env_cap;
+                Complex *e_out = right_envs + (site_idx - min_stop) * env_cap;
+                mps_transfer_right_raw(e_in, (const Complex *)site_bufs[site_idx].buf, chi_l, chi_r, 0, e_out, sweep_tmp);
+            }
+            /* L[0] = [[1]] */
+            left_envs[0].real = 1.0;
+            for (size_t i = 0; i < max_start; ++i) {
+                const size_t chi_l = (size_t)site_bufs[i].shape[0];
+                const size_t chi_r = (size_t)site_bufs[i].shape[2];
+                const Complex *e_in = left_envs + i * env_cap;
+                Complex *e_out = left_envs + (i + 1u) * env_cap;
+                mps_transfer_left_raw(e_in, (const Complex *)site_bufs[i].buf, chi_l, chi_r, 0, e_out, sweep_tmp);
+            }
+
+            /* Parallelize across all M Pauli words */
+            #ifdef _OPENMP
+            #pragma omp parallel if(n_words >= 8u)
+            #endif
+            {
+                Complex *buf_a = (Complex *)malloc(env_cap * sizeof(Complex));
+                Complex *buf_b = (Complex *)malloc(env_cap * sizeof(Complex));
+                Complex *t_tmp = (Complex *)malloc(env_cap * sizeof(Complex));
+                if (buf_a == NULL || buf_b == NULL || t_tmp == NULL) {
+                    #ifdef _OPENMP
+                    #pragma omp atomic write
+                    #endif
+                    alloc_ok = 0;
+                } else {
+                    #ifdef _OPENMP
+                    #pragma omp for schedule(dynamic, 4)
+                    #endif
+                    for (ptrdiff_t mi = 0; mi < (ptrdiff_t)n_words; ++mi) {
+                        const size_t m = (size_t)mi;
+                        const size_t s0 = (size_t)st_ptr[m];
+                        const size_t s1 = (size_t)sp_ptr[m];
+                        const size_t chi0 = (size_t)site_bufs[s0].shape[0];
+                        memcpy(buf_a, left_envs + s0 * env_cap, chi0 * chi0 * sizeof(Complex));
+                        Complex *cur = buf_a;
+                        Complex *nxt = buf_b;
+                        for (size_t j = s0; j < s1; ++j) {
+                            const size_t chi_l = (size_t)site_bufs[j].shape[0];
+                            const size_t chi_r = (size_t)site_bufs[j].shape[2];
+                            const int pc = (int)c_ptr[m * n_sites + j];
+                            mps_transfer_left_raw(cur, (const Complex *)site_bufs[j].buf, chi_l, chi_r, pc, nxt, t_tmp);
+                            Complex *sw = cur; cur = nxt; nxt = sw;
+                        }
+                        const size_t chi_end = (size_t)site_bufs[s1 - 1u].shape[2];
+                        const Complex *r_env = right_envs + (s1 - min_stop) * env_cap;
+                        double acc = 0.0;
+                        for (size_t a = 0; a < chi_end; ++a) {
+                            const Complex *c_row = cur + a * chi_end;
+                            for (size_t b = 0; b < chi_end; ++b) {
+                                const Complex r_ba = r_env[b * chi_end + a];
+                                acc += c_row[b].real * r_ba.real - c_row[b].imag * r_ba.imag;
+                            }
+                        }
+                        out_ptr[m] = acc;
+                    }
+                }
+                free(buf_a);
+                free(buf_b);
+                free(t_tmp);
+            }
+        }
+        free(right_envs);
+        free(left_envs);
+        free(sweep_tmp);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_pauli_expectation_batch encountered non-finite values.");
+        goto cleanup;
+    }
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (site_bufs != NULL) {
+        for (size_t i = 0; i < n_acquired; ++i) {
+            PyBuffer_Release(&site_bufs[i]);
+        }
+        free(site_bufs);
+    }
+    if (codes.buf) PyBuffer_Release(&codes);
+    if (starts.buf) PyBuffer_Release(&starts);
+    if (stops.buf) PyBuffer_Release(&stops);
+    if (out.buf) PyBuffer_Release(&out);
+    return result;
+}
+
+/*
+ * mps_overlap(sites_a, sites_b, trusted=False) -> complex
+ *
+ * Exact MPS-MPS inner product <phi | psi> = sum_s conj(A_s) B_s across N sites
+ * in one GIL-free C99 sweep with ping-pong scratch buffers.
+ */
+static PyObject *mps_overlap(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *seq_a = NULL, *seq_b = NULL;
+    PyObject *result = NULL;
+    int trusted = 0;
+    int finite = 1;
+    int alloc_ok = 1;
+    Py_buffer *buf_a = NULL;
+    Py_buffer *buf_b = NULL;
+    size_t n_sites = 0;
+    size_t n_acq_a = 0, n_acq_b = 0;
+    double out_re = 0.0, out_im = 0.0;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OO|p", &seq_a, &seq_b, &trusted)) {
+        return NULL;
+    }
+    Py_ssize_t len_a = PySequence_Length(seq_a);
+    Py_ssize_t len_b = PySequence_Length(seq_b);
+    if (len_a < 1 || len_a != len_b) {
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_ValueError, "mps_overlap requires two non-empty MPS sequences of equal length.");
+        }
+        return NULL;
+    }
+    n_sites = (size_t)len_a;
+    buf_a = (Py_buffer *)calloc(n_sites, sizeof(Py_buffer));
+    buf_b = (Py_buffer *)calloc(n_sites, sizeof(Py_buffer));
+    if (buf_a == NULL || buf_b == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    size_t max_env = 1u;
+    size_t max_tmp = 1u;
+    for (size_t i = 0; i < n_sites; ++i) {
+        PyObject *ia = PySequence_GetItem(seq_a, (Py_ssize_t)i);
+        if (ia == NULL) goto cleanup;
+        int oka = PyObject_GetBuffer(ia, &buf_a[i], rflags);
+        Py_DECREF(ia);
+        if (oka != 0) goto cleanup;
+        n_acq_a = i + 1u;
+
+        PyObject *ib = PySequence_GetItem(seq_b, (Py_ssize_t)i);
+        if (ib == NULL) goto cleanup;
+        int okb = PyObject_GetBuffer(ib, &buf_b[i], rflags);
+        Py_DECREF(ib);
+        if (okb != 0) goto cleanup;
+        n_acq_b = i + 1u;
+
+        if (!is_complex128(&buf_a[i]) || buf_a[i].ndim != 3 || buf_a[i].shape[1] != 2 ||
+            !is_complex128(&buf_b[i]) || buf_b[i].ndim != 3 || buf_b[i].shape[1] != 2 ||
+            buf_a[i].shape[0] < 1 || buf_a[i].shape[2] < 1 ||
+            buf_b[i].shape[0] < 1 || buf_b[i].shape[2] < 1) {
+            PyErr_SetString(PyExc_ValueError, "Each MPS site must be a contiguous complex128 (chi_L, 2, chi_R) array.");
+            goto cleanup;
+        }
+        if (i == 0 && (buf_a[i].shape[0] != 1 || buf_b[i].shape[0] != 1)) {
+            PyErr_SetString(PyExc_ValueError, "First MPS sites must have chi_L == 1.");
+            goto cleanup;
+        }
+        if (i > 0 && (buf_a[i].shape[0] != buf_a[i - 1].shape[2] || buf_b[i].shape[0] != buf_b[i - 1].shape[2])) {
+            PyErr_SetString(PyExc_ValueError, "Adjacent MPS bond dimensions must match.");
+            goto cleanup;
+        }
+        const size_t e_sz = (size_t)buf_a[i].shape[2] * (size_t)buf_b[i].shape[2];
+        const size_t t_sz = (size_t)buf_a[i].shape[0] * (size_t)buf_b[i].shape[2];
+        if (e_sz > max_env) max_env = e_sz;
+        if (t_sz > max_tmp) max_tmp = t_sz;
+    }
+    if (buf_a[n_sites - 1u].shape[2] != 1 || buf_b[n_sites - 1u].shape[2] != 1) {
+        PyErr_SetString(PyExc_ValueError, "Last MPS sites must have chi_R == 1.");
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        for (size_t i = 0; i < n_sites; ++i) {
+            if (!finite_buffer(&buf_a[i]) || !finite_buffer(&buf_b[i])) {
+                finite = 0;
+                break;
+            }
+        }
+    }
+    if (finite) {
+        Complex *cur = (Complex *)calloc(max_env, sizeof(Complex));
+        Complex *nxt = (Complex *)calloc(max_env, sizeof(Complex));
+        Complex *tmp = (Complex *)malloc(max_tmp * sizeof(Complex));
+        if (cur == NULL || nxt == NULL || tmp == NULL) {
+            alloc_ok = 0;
+        } else {
+            cur[0].real = 1.0;
+            cur[0].imag = 0.0;
+            for (size_t i = 0; i < n_sites; ++i) {
+                const size_t al = (size_t)buf_a[i].shape[0];
+                const size_t ar = (size_t)buf_a[i].shape[2];
+                const size_t bl = (size_t)buf_b[i].shape[0];
+                const size_t br = (size_t)buf_b[i].shape[2];
+                const Complex *a_ptr = (const Complex *)buf_a[i].buf;
+                const Complex *b_ptr = (const Complex *)buf_b[i].buf;
+                const size_t a_stride = 2u * ar;
+                const size_t b_stride = 2u * br;
+                memset(nxt, 0, ar * br * sizeof(Complex));
+                for (size_t s = 0; s < 2u; ++s) {
+                    const size_t a_off = s * ar;
+                    const size_t b_off = s * br;
+                    /* tmp[aL, bR] = sum_bL cur[aL, bL] * B[bL, s, bR] */
+                    for (size_t a_l = 0; a_l < al; ++a_l) {
+                        const Complex *e_row = cur + a_l * bl;
+                        Complex *t_row = tmp + a_l * br;
+                        memset(t_row, 0, br * sizeof(Complex));
+                        for (size_t b_l = 0; b_l < bl; ++b_l) {
+                            const double er = e_row[b_l].real;
+                            const double ei = e_row[b_l].imag;
+                            if (er == 0.0 && ei == 0.0) continue;
+                            const Complex *b_row = b_ptr + b_l * b_stride + b_off;
+                            for (size_t b_r = 0; b_r < br; ++b_r) {
+                                t_row[b_r].real += er * b_row[b_r].real - ei * b_row[b_r].imag;
+                                t_row[b_r].imag += er * b_row[b_r].imag + ei * b_row[b_r].real;
+                            }
+                        }
+                    }
+                    /* nxt[aR, bR] += sum_aL conj(A[aL, s, aR]) * tmp[aL, bR] */
+                    for (size_t a_l = 0; a_l < al; ++a_l) {
+                        const Complex *a_row = a_ptr + a_l * a_stride + a_off;
+                        const Complex *t_row = tmp + a_l * br;
+                        for (size_t a_r = 0; a_r < ar; ++a_r) {
+                            const double wr = a_row[a_r].real;
+                            const double wi = -a_row[a_r].imag;
+                            if (wr == 0.0 && wi == 0.0) continue;
+                            Complex *n_row = nxt + a_r * br;
+                            for (size_t b_r = 0; b_r < br; ++b_r) {
+                                n_row[b_r].real += wr * t_row[b_r].real - wi * t_row[b_r].imag;
+                                n_row[b_r].imag += wr * t_row[b_r].imag + wi * t_row[b_r].real;
+                            }
+                        }
+                    }
+                }
+                Complex *sw = cur; cur = nxt; nxt = sw;
+            }
+            out_re = cur[0].real;
+            out_im = cur[0].imag;
+        }
+        free(cur);
+        free(nxt);
+        free(tmp);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_overlap encountered non-finite values.");
+        goto cleanup;
+    }
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    result = PyComplex_FromDoubles(out_re, out_im);
+
+cleanup:
+    if (buf_a != NULL) {
+        for (size_t i = 0; i < n_acq_a; ++i) PyBuffer_Release(&buf_a[i]);
+        free(buf_a);
+    }
+    if (buf_b != NULL) {
+        for (size_t i = 0; i < n_acq_b; ++i) PyBuffer_Release(&buf_b[i]);
+        free(buf_b);
+    }
+    return result;
+}
+
+
+/*
+ * mps_local_expectation(bra_sites, ket_sites, site_a, site_b, op_matrix, trusted=False) -> complex
+ *
+ * Exact <bra | O_{wires} | ket> for 1-site (site_b < 0, 2x2 op) or adjacent 2-site
+ * (site_b == site_a + 1, 4x4 op) in a single GIL-free C99 sweep across arbitrary N sites.
+ */
+static PyObject *mps_local_expectation(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *seq_a = NULL, *seq_b = NULL, *op_obj = NULL;
+    PyObject *result = NULL;
+    Py_ssize_t site_a = 0, site_b = -1;
+    int trusted = 0;
+    int finite = 1;
+    int alloc_ok = 1;
+    Py_buffer *buf_a = NULL;
+    Py_buffer *buf_b = NULL;
+    Py_buffer op_buf = {0};
+    size_t n_sites = 0;
+    size_t n_acq_a = 0, n_acq_b = 0;
+    double out_re = 0.0, out_im = 0.0;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOnnO|p", &seq_a, &seq_b, &site_a, &site_b, &op_obj, &trusted)) {
+        return NULL;
+    }
+    Py_ssize_t len_a = PySequence_Length(seq_a);
+    Py_ssize_t len_b = PySequence_Length(seq_b);
+    if (len_a < 1 || len_a != len_b) {
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_ValueError, "mps_local_expectation requires two non-empty MPS sequences of equal length.");
+        }
+        return NULL;
+    }
+    n_sites = (size_t)len_a;
+    const int is_two_site = (site_b >= 0);
+    if (site_a < 0 || (size_t)site_a >= n_sites) {
+        PyErr_SetString(PyExc_ValueError, "site_a out of range.");
+        return NULL;
+    }
+    if (is_two_site && (site_b != site_a + 1 || (size_t)site_b >= n_sites)) {
+        PyErr_SetString(PyExc_ValueError, "For 2-site operator, site_b must equal site_a + 1 < n_sites.");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(op_obj, &op_buf, rflags) != 0) {
+        return NULL;
+    }
+    const Py_ssize_t expected_dim = is_two_site ? 4 : 2;
+    if (!is_complex128(&op_buf) || op_buf.ndim != 2 ||
+        op_buf.shape[0] != expected_dim || op_buf.shape[1] != expected_dim) {
+        PyErr_SetString(PyExc_ValueError, "op_matrix must be contiguous complex128 (2,2) or (4,4).");
+        goto cleanup;
+    }
+
+    buf_a = (Py_buffer *)calloc(n_sites, sizeof(Py_buffer));
+    buf_b = (Py_buffer *)calloc(n_sites, sizeof(Py_buffer));
+    if (buf_a == NULL || buf_b == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    size_t max_env = 1u;
+    size_t max_tmp = 1u;
+    for (size_t i = 0; i < n_sites; ++i) {
+        PyObject *ia = PySequence_GetItem(seq_a, (Py_ssize_t)i);
+        if (ia == NULL) goto cleanup;
+        int oka = PyObject_GetBuffer(ia, &buf_a[i], rflags);
+        Py_DECREF(ia);
+        if (oka != 0) goto cleanup;
+        n_acq_a = i + 1u;
+
+        PyObject *ib = PySequence_GetItem(seq_b, (Py_ssize_t)i);
+        if (ib == NULL) goto cleanup;
+        int okb = PyObject_GetBuffer(ib, &buf_b[i], rflags);
+        Py_DECREF(ib);
+        if (okb != 0) goto cleanup;
+        n_acq_b = i + 1u;
+
+        if (!is_complex128(&buf_a[i]) || buf_a[i].ndim != 3 || buf_a[i].shape[1] != 2 ||
+            !is_complex128(&buf_b[i]) || buf_b[i].ndim != 3 || buf_b[i].shape[1] != 2 ||
+            buf_a[i].shape[0] < 1 || buf_a[i].shape[2] < 1 ||
+            buf_b[i].shape[0] < 1 || buf_b[i].shape[2] < 1) {
+            PyErr_SetString(PyExc_ValueError, "Each MPS site must be contiguous complex128 (chi_L, 2, chi_R).");
+            goto cleanup;
+        }
+        if (i == 0 && (buf_a[i].shape[0] != 1 || buf_b[i].shape[0] != 1)) {
+            PyErr_SetString(PyExc_ValueError, "First MPS sites must have chi_L == 1.");
+            goto cleanup;
+        }
+        if (i > 0 && (buf_a[i].shape[0] != buf_a[i - 1].shape[2] || buf_b[i].shape[0] != buf_b[i - 1].shape[2])) {
+            PyErr_SetString(PyExc_ValueError, "Adjacent MPS bond dimensions must match.");
+            goto cleanup;
+        }
+        const size_t e_sz = (size_t)buf_a[i].shape[2] * (size_t)buf_b[i].shape[2];
+        const size_t t_sz = (size_t)buf_a[i].shape[0] * (size_t)buf_b[i].shape[2];
+        if (e_sz > max_env) max_env = e_sz;
+        if (t_sz > max_tmp) max_tmp = t_sz;
+    }
+    if (buf_a[n_sites - 1u].shape[2] != 1 || buf_b[n_sites - 1u].shape[2] != 1) {
+        PyErr_SetString(PyExc_ValueError, "Last MPS sites must have chi_R == 1.");
+        goto cleanup;
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        if (!finite_buffer(&op_buf)) finite = 0;
+        for (size_t i = 0; i < n_sites && finite; ++i) {
+            if (!finite_buffer(&buf_a[i]) || !finite_buffer(&buf_b[i])) {
+                finite = 0;
+                break;
+            }
+        }
+    }
+    if (finite) {
+        const Complex *op = (const Complex *)op_buf.buf;
+        Complex *cur = (Complex *)calloc(max_env, sizeof(Complex));
+        Complex *nxt = (Complex *)calloc(max_env, sizeof(Complex));
+        Complex *tmp = (Complex *)malloc(max_tmp * sizeof(Complex));
+        if (cur == NULL || nxt == NULL || tmp == NULL) {
+            alloc_ok = 0;
+        } else {
+            cur[0].real = 1.0;
+            cur[0].imag = 0.0;
+            const size_t qa = (size_t)site_a;
+
+            /* 1. Sweep left of qa */
+            for (size_t i = 0; i < qa; ++i) {
+                const size_t al = (size_t)buf_a[i].shape[0], ar = (size_t)buf_a[i].shape[2];
+                const size_t bl = (size_t)buf_b[i].shape[0], br = (size_t)buf_b[i].shape[2];
+                const Complex *a_ptr = (const Complex *)buf_a[i].buf;
+                const Complex *b_ptr = (const Complex *)buf_b[i].buf;
+                const size_t a_st = 2u * ar, b_st = 2u * br;
+                memset(nxt, 0, ar * br * sizeof(Complex));
+                for (size_t s = 0; s < 2u; ++s) {
+                    const size_t a_off = s * ar, b_off = s * br;
+                    for (size_t a_l = 0; a_l < al; ++a_l) {
+                        const Complex *e_row = cur + a_l * bl;
+                        Complex *t_row = tmp + a_l * br;
+                        memset(t_row, 0, br * sizeof(Complex));
+                        for (size_t b_l = 0; b_l < bl; ++b_l) {
+                            const double er = e_row[b_l].real, ei = e_row[b_l].imag;
+                            if (er == 0.0 && ei == 0.0) continue;
+                            const Complex *b_row = b_ptr + b_l * b_st + b_off;
+                            for (size_t b_r = 0; b_r < br; ++b_r) {
+                                t_row[b_r].real += er * b_row[b_r].real - ei * b_row[b_r].imag;
+                                t_row[b_r].imag += er * b_row[b_r].imag + ei * b_row[b_r].real;
+                            }
+                        }
+                    }
+                    for (size_t a_l = 0; a_l < al; ++a_l) {
+                        const Complex *a_row = a_ptr + a_l * a_st + a_off;
+                        const Complex *t_row = tmp + a_l * br;
+                        for (size_t a_r = 0; a_r < ar; ++a_r) {
+                            const double wr = a_row[a_r].real, wi = -a_row[a_r].imag;
+                            if (wr == 0.0 && wi == 0.0) continue;
+                            Complex *n_row = nxt + a_r * br;
+                            for (size_t b_r = 0; b_r < br; ++b_r) {
+                                n_row[b_r].real += wr * t_row[b_r].real - wi * t_row[b_r].imag;
+                                n_row[b_r].imag += wr * t_row[b_r].imag + wi * t_row[b_r].real;
+                            }
+                        }
+                    }
+                }
+                Complex *sw = cur; cur = nxt; nxt = sw;
+            }
+
+            /* 2. Apply local 1-site or 2-site operator */
+            size_t next_i = qa + 1u;
+            if (!is_two_site) {
+                const size_t al = (size_t)buf_a[qa].shape[0], ar = (size_t)buf_a[qa].shape[2];
+                const size_t bl = (size_t)buf_b[qa].shape[0], br = (size_t)buf_b[qa].shape[2];
+                const Complex *a_ptr = (const Complex *)buf_a[qa].buf;
+                const Complex *b_ptr = (const Complex *)buf_b[qa].buf;
+                const size_t a_st = 2u * ar, b_st = 2u * br;
+                memset(nxt, 0, ar * br * sizeof(Complex));
+                for (size_t s = 0; s < 2u; ++s) {
+                    for (size_t t = 0; t < 2u; ++t) {
+                        const double cr = op[s * 2u + t].real;
+                        const double ci = op[s * 2u + t].imag;
+                        if (cr == 0.0 && ci == 0.0) continue;
+                        const size_t a_off = s * ar, b_off = t * br;
+                        for (size_t a_l = 0; a_l < al; ++a_l) {
+                            const Complex *e_row = cur + a_l * bl;
+                            Complex *t_row = tmp + a_l * br;
+                            memset(t_row, 0, br * sizeof(Complex));
+                            for (size_t b_l = 0; b_l < bl; ++b_l) {
+                                const double er = e_row[b_l].real, ei = e_row[b_l].imag;
+                                if (er == 0.0 && ei == 0.0) continue;
+                                const Complex *b_row = b_ptr + b_l * b_st + b_off;
+                                for (size_t b_r = 0; b_r < br; ++b_r) {
+                                    t_row[b_r].real += er * b_row[b_r].real - ei * b_row[b_r].imag;
+                                    t_row[b_r].imag += er * b_row[b_r].imag + ei * b_row[b_r].real;
+                                }
+                            }
+                        }
+                        for (size_t a_l = 0; a_l < al; ++a_l) {
+                            const Complex *a_row = a_ptr + a_l * a_st + a_off;
+                            const Complex *t_row = tmp + a_l * br;
+                            for (size_t a_r = 0; a_r < ar; ++a_r) {
+                                const double ar_v = a_row[a_r].real, ai_v = -a_row[a_r].imag;
+                                const double wr = cr * ar_v - ci * ai_v;
+                                const double wi = cr * ai_v + ci * ar_v;
+                                if (wr == 0.0 && wi == 0.0) continue;
+                                Complex *n_row = nxt + a_r * br;
+                                for (size_t b_r = 0; b_r < br; ++b_r) {
+                                    n_row[b_r].real += wr * t_row[b_r].real - wi * t_row[b_r].imag;
+                                    n_row[b_r].imag += wr * t_row[b_r].imag + wi * t_row[b_r].real;
+                                }
+                            }
+                        }
+                    }
+                }
+                Complex *sw = cur; cur = nxt; nxt = sw;
+            } else {
+                const size_t qb = qa + 1u;
+                next_i = qb + 1u;
+                const size_t al = (size_t)buf_a[qa].shape[0], am = (size_t)buf_a[qa].shape[2], ar = (size_t)buf_a[qb].shape[2];
+                const size_t bl = (size_t)buf_b[qa].shape[0], bm = (size_t)buf_b[qa].shape[2], br = (size_t)buf_b[qb].shape[2];
+                const Complex *a0 = (const Complex *)buf_a[qa].buf;
+                const Complex *a1 = (const Complex *)buf_a[qb].buf;
+                const Complex *b0 = (const Complex *)buf_b[qa].buf;
+                const Complex *b1 = (const Complex *)buf_b[qb].buf;
+                /* Precompute two-site ket_blk[4, bl, br] and bra_blk[4, al, ar] */
+                Complex *ket_blk = (Complex *)calloc(4u * bl * br, sizeof(Complex));
+                Complex *bra_blk = (Complex *)calloc(4u * al * ar, sizeof(Complex));
+                Complex *tmp2 = (Complex *)malloc(al * br * sizeof(Complex));
+                if (ket_blk == NULL || bra_blk == NULL || tmp2 == NULL) {
+                    alloc_ok = 0;
+                } else {
+                    for (size_t s0 = 0; s0 < 2u; ++s0) {
+                        for (size_t s1 = 0; s1 < 2u; ++s1) {
+                            const size_t st = s0 * 2u + s1;
+                            Complex *kb = ket_blk + st * bl * br;
+                            for (size_t i0 = 0; i0 < bl; ++i0) {
+                                const Complex *b0_row = b0 + (i0 * 2u + s0) * bm;
+                                Complex *k_row = kb + i0 * br;
+                                for (size_t m = 0; m < bm; ++m) {
+                                    const double vr = b0_row[m].real, vi = b0_row[m].imag;
+                                    if (vr == 0.0 && vi == 0.0) continue;
+                                    const Complex *b1_row = b1 + (m * 2u + s1) * br;
+                                    for (size_t j = 0; j < br; ++j) {
+                                        k_row[j].real += vr * b1_row[j].real - vi * b1_row[j].imag;
+                                        k_row[j].imag += vr * b1_row[j].imag + vi * b1_row[j].real;
+                                    }
+                                }
+                            }
+                            Complex *bb = bra_blk + st * al * ar;
+                            for (size_t i0 = 0; i0 < al; ++i0) {
+                                const Complex *a0_row = a0 + (i0 * 2u + s0) * am;
+                                Complex *br_row = bb + i0 * ar;
+                                for (size_t m = 0; m < am; ++m) {
+                                    const double vr = a0_row[m].real, vi = a0_row[m].imag;
+                                    if (vr == 0.0 && vi == 0.0) continue;
+                                    const Complex *a1_row = a1 + (m * 2u + s1) * ar;
+                                    for (size_t j = 0; j < ar; ++j) {
+                                        br_row[j].real += vr * a1_row[j].real - vi * a1_row[j].imag;
+                                        br_row[j].imag += vr * a1_row[j].imag + vi * a1_row[j].real;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    memset(nxt, 0, ar * br * sizeof(Complex));
+                    for (size_t uv = 0; uv < 4u; ++uv) {
+                        for (size_t st = 0; st < 4u; ++st) {
+                            const double cr = op[uv * 4u + st].real;
+                            const double ci = op[uv * 4u + st].imag;
+                            if (cr == 0.0 && ci == 0.0) continue;
+                            const Complex *kb = ket_blk + st * bl * br;
+                            const Complex *bb = bra_blk + uv * al * ar;
+                            for (size_t a_l = 0; a_l < al; ++a_l) {
+                                const Complex *e_row = cur + a_l * bl;
+                                Complex *t_row = tmp2 + a_l * br;
+                                memset(t_row, 0, br * sizeof(Complex));
+                                for (size_t b_l = 0; b_l < bl; ++b_l) {
+                                    const double er = e_row[b_l].real, ei = e_row[b_l].imag;
+                                    if (er == 0.0 && ei == 0.0) continue;
+                                    const Complex *k_row = kb + b_l * br;
+                                    for (size_t b_r = 0; b_r < br; ++b_r) {
+                                        t_row[b_r].real += er * k_row[b_r].real - ei * k_row[b_r].imag;
+                                        t_row[b_r].imag += er * k_row[b_r].imag + ei * k_row[b_r].real;
+                                    }
+                                }
+                            }
+                            for (size_t a_l = 0; a_l < al; ++a_l) {
+                                const Complex *b_row = bb + a_l * ar;
+                                const Complex *t_row = tmp2 + a_l * br;
+                                for (size_t a_r = 0; a_r < ar; ++a_r) {
+                                    const double br_v = b_row[a_r].real, bi_v = -b_row[a_r].imag;
+                                    const double wr = cr * br_v - ci * bi_v;
+                                    const double wi = cr * bi_v + ci * br_v;
+                                    if (wr == 0.0 && wi == 0.0) continue;
+                                    Complex *n_row = nxt + a_r * br;
+                                    for (size_t b_r = 0; b_r < br; ++b_r) {
+                                        n_row[b_r].real += wr * t_row[b_r].real - wi * t_row[b_r].imag;
+                                        n_row[b_r].imag += wr * t_row[b_r].imag + wi * t_row[b_r].real;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Complex *sw = cur; cur = nxt; nxt = sw;
+                }
+                free(ket_blk);
+                free(bra_blk);
+                free(tmp2);
+            }
+
+            /* 3. Sweep remaining sites right of operator */
+            if (alloc_ok) {
+                for (size_t i = next_i; i < n_sites; ++i) {
+                    const size_t al = (size_t)buf_a[i].shape[0], ar = (size_t)buf_a[i].shape[2];
+                    const size_t bl = (size_t)buf_b[i].shape[0], br = (size_t)buf_b[i].shape[2];
+                    const Complex *a_ptr = (const Complex *)buf_a[i].buf;
+                    const Complex *b_ptr = (const Complex *)buf_b[i].buf;
+                    const size_t a_st = 2u * ar, b_st = 2u * br;
+                    memset(nxt, 0, ar * br * sizeof(Complex));
+                    for (size_t s = 0; s < 2u; ++s) {
+                        const size_t a_off = s * ar, b_off = s * br;
+                        for (size_t a_l = 0; a_l < al; ++a_l) {
+                            const Complex *e_row = cur + a_l * bl;
+                            Complex *t_row = tmp + a_l * br;
+                            memset(t_row, 0, br * sizeof(Complex));
+                            for (size_t b_l = 0; b_l < bl; ++b_l) {
+                                const double er = e_row[b_l].real, ei = e_row[b_l].imag;
+                                if (er == 0.0 && ei == 0.0) continue;
+                                const Complex *b_row = b_ptr + b_l * b_st + b_off;
+                                for (size_t b_r = 0; b_r < br; ++b_r) {
+                                    t_row[b_r].real += er * b_row[b_r].real - ei * b_row[b_r].imag;
+                                    t_row[b_r].imag += er * b_row[b_r].imag + ei * b_row[b_r].real;
+                                }
+                            }
+                        }
+                        for (size_t a_l = 0; a_l < al; ++a_l) {
+                            const Complex *a_row = a_ptr + a_l * a_st + a_off;
+                            const Complex *t_row = tmp + a_l * br;
+                            for (size_t a_r = 0; a_r < ar; ++a_r) {
+                                const double wr = a_row[a_r].real, wi = -a_row[a_r].imag;
+                                if (wr == 0.0 && wi == 0.0) continue;
+                                Complex *n_row = nxt + a_r * br;
+                                for (size_t b_r = 0; b_r < br; ++b_r) {
+                                    n_row[b_r].real += wr * t_row[b_r].real - wi * t_row[b_r].imag;
+                                    n_row[b_r].imag += wr * t_row[b_r].imag + wi * t_row[b_r].real;
+                                }
+                            }
+                        }
+                    }
+                    Complex *sw = cur; cur = nxt; nxt = sw;
+                }
+                out_re = cur[0].real;
+                out_im = cur[0].imag;
+            }
+        }
+        free(cur);
+        free(nxt);
+        free(tmp);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "mps_local_expectation encountered non-finite values.");
+        goto cleanup;
+    }
+    if (!alloc_ok) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    result = PyComplex_FromDoubles(out_re, out_im);
+
+cleanup:
+    if (op_buf.buf) PyBuffer_Release(&op_buf);
+    if (buf_a != NULL) {
+        for (size_t i = 0; i < n_acq_a; ++i) PyBuffer_Release(&buf_a[i]);
+        free(buf_a);
+    }
+    if (buf_b != NULL) {
+        for (size_t i = 0; i < n_acq_b; ++i) PyBuffer_Release(&buf_b[i]);
+        free(buf_b);
+    }
+    return result;
+}
+
+
+/*
+ * clifford_propagate_tape(x_words, z_words, sign_words, gate_codes, q0, q1, inverse=False)
+ *
+ * GIL-free 64-bit word-packed symplectic Clifford propagation across arbitrary N qubits
+ * and M = 64 * n_chunks parallel Pauli words.
+ * Gate codes:
+ *   0=id, 1=x, 2=y, 3=z, 4=h, 5=s, 6=sdg, 7=sx, 8=sxdg,
+ *   9=cx, 10=cy, 11=cz, 12=swap, 13=iswap
+ */
+static PyObject *clifford_propagate_tape(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *x_obj = NULL, *z_obj = NULL, *s_obj = NULL;
+    PyObject *g_obj = NULL, *q0_obj = NULL, *q1_obj = NULL;
+    int inverse = 0;
+    Py_buffer x_buf = {0}, z_buf = {0}, s_buf = {0};
+    Py_buffer g_buf = {0}, q0_buf = {0}, q1_buf = {0};
+    PyObject *result = NULL;
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int wflags = PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOOOOO|p", &x_obj, &z_obj, &s_obj, &g_obj, &q0_obj, &q1_obj, &inverse)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(x_obj, &x_buf, wflags) ||
+        PyObject_GetBuffer(z_obj, &z_buf, wflags) ||
+        PyObject_GetBuffer(s_obj, &s_buf, wflags) ||
+        PyObject_GetBuffer(g_obj, &g_buf, rflags) ||
+        PyObject_GetBuffer(q0_obj, &q0_buf, rflags) ||
+        PyObject_GetBuffer(q1_obj, &q1_buf, rflags)) {
+        goto cleanup;
+    }
+    if (x_buf.ndim != 2 || z_buf.ndim != 2 || s_buf.ndim != 1 ||
+        x_buf.itemsize != (Py_ssize_t)sizeof(uint64_t) ||
+        z_buf.itemsize != (Py_ssize_t)sizeof(uint64_t) ||
+        s_buf.itemsize != (Py_ssize_t)sizeof(uint64_t) ||
+        x_buf.shape[0] != z_buf.shape[0] || x_buf.shape[1] != z_buf.shape[1] ||
+        s_buf.shape[0] != x_buf.shape[1] ||
+        g_buf.ndim != 1 || q0_buf.ndim != 1 || q1_buf.ndim != 1 ||
+        g_buf.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        q0_buf.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        q1_buf.itemsize != (Py_ssize_t)sizeof(int32_t) ||
+        g_buf.shape[0] != q0_buf.shape[0] || g_buf.shape[0] != q1_buf.shape[0]) {
+        PyErr_SetString(PyExc_ValueError,
+                        "clifford_propagate_tape requires uint64 x(N,C), z(N,C), sign(C) and int32 gates(G), q0(G), q1(G).");
+        goto cleanup;
+    }
+
+    const size_t n_q = (size_t)x_buf.shape[0];
+    const size_t n_c = (size_t)x_buf.shape[1];
+    const size_t n_g = (size_t)g_buf.shape[0];
+    uint64_t *x_ptr = (uint64_t *)x_buf.buf;
+    uint64_t *z_ptr = (uint64_t *)z_buf.buf;
+    uint64_t *s_ptr = (uint64_t *)s_buf.buf;
+    const int32_t *g_ptr = (const int32_t *)g_buf.buf;
+    const int32_t *q0_ptr = (const int32_t *)q0_buf.buf;
+    const int32_t *q1_ptr = (const int32_t *)q1_buf.buf;
+
+    /* Validate qubit indices before releasing GIL */
+    for (size_t g = 0; g < n_g; ++g) {
+        const int32_t code = g_ptr[g];
+        const int32_t a = q0_ptr[g];
+        const int32_t b = q1_ptr[g];
+        if (code < 0 || code > 13) {
+            PyErr_SetString(PyExc_ValueError, "Invalid Clifford gate code.");
+            goto cleanup;
+        }
+        if (code != 0) {
+            if (a < 0 || (size_t)a >= n_q) {
+                PyErr_SetString(PyExc_ValueError, "Clifford gate q0 out of range.");
+                goto cleanup;
+            }
+            if (code >= 9 && (b < 0 || (size_t)b >= n_q || b == a)) {
+                PyErr_SetString(PyExc_ValueError, "Two-qubit Clifford gate q1 out of range or equal to q0.");
+                goto cleanup;
+            }
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    for (size_t step = 0; step < n_g; ++step) {
+        const size_t idx = inverse ? (n_g - 1u - step) : step;
+        const int32_t code = g_ptr[idx];
+        if (code == 0) continue;
+        const size_t a = (size_t)q0_ptr[idx];
+        uint64_t *xa = x_ptr + a * n_c;
+        uint64_t *za = z_ptr + a * n_c;
+
+        if (code == 1) { /* X */
+            for (size_t c = 0; c < n_c; ++c) s_ptr[c] ^= za[c];
+        } else if (code == 2) { /* Y */
+            for (size_t c = 0; c < n_c; ++c) s_ptr[c] ^= xa[c] ^ za[c];
+        } else if (code == 3) { /* Z */
+            for (size_t c = 0; c < n_c; ++c) s_ptr[c] ^= xa[c];
+        } else if (code == 4) { /* H */
+            for (size_t c = 0; c < n_c; ++c) {
+                const uint64_t xv = xa[c], zv = za[c];
+                s_ptr[c] ^= xv & zv;
+                xa[c] = zv;
+                za[c] = xv;
+            }
+        } else if (code == 5 || code == 6) { /* S / SDG */
+            const int flip_z = ((code == 6) ^ (inverse != 0));
+            for (size_t c = 0; c < n_c; ++c) {
+                const uint64_t xv = xa[c], zv = za[c];
+                s_ptr[c] ^= xv & (flip_z ? ~zv : zv);
+                za[c] = zv ^ xv;
+            }
+        } else if (code == 7 || code == 8) { /* SX / SXDG */
+            const int use_x = ((code == 8) ^ (inverse != 0));
+            for (size_t c = 0; c < n_c; ++c) {
+                const uint64_t xv = xa[c], zv = za[c];
+                s_ptr[c] ^= zv & (use_x ? xv : ~xv);
+                xa[c] = xv ^ zv;
+            }
+        } else {
+            const size_t b = (size_t)q1_ptr[idx];
+            uint64_t *xb = x_ptr + b * n_c;
+            uint64_t *zb = z_ptr + b * n_c;
+            if (code == 9) { /* CX */
+                for (size_t c = 0; c < n_c; ++c) {
+                    const uint64_t xv = xa[c], zv = za[c], uv = xb[c], vv = zb[c];
+                    s_ptr[c] ^= xv & vv & ~(uv ^ zv);
+                    za[c] = zv ^ vv;
+                    xb[c] = uv ^ xv;
+                }
+            } else if (code == 12) { /* SWAP */
+                for (size_t c = 0; c < n_c; ++c) {
+                    const uint64_t tx = xa[c], tz = za[c];
+                    xa[c] = xb[c]; za[c] = zb[c];
+                    xb[c] = tx; zb[c] = tz;
+                }
+            } else if (code == 11) { /* CZ = H(b) CX(a,b) H(b) */
+                for (size_t c = 0; c < n_c; ++c) {
+                    uint64_t xv = xa[c], zv = za[c], uv = xb[c], vv = zb[c];
+                    uint64_t sg = s_ptr[c];
+                    /* H(b) */
+                    sg ^= uv & vv;
+                    uint64_t t = uv; uv = vv; vv = t;
+                    /* CX(a,b) */
+                    sg ^= xv & vv & ~(uv ^ zv);
+                    zv ^= vv;
+                    uv ^= xv;
+                    /* H(b) */
+                    sg ^= uv & vv;
+                    t = uv; uv = vv; vv = t;
+                    s_ptr[c] = sg;
+                    xa[c] = xv; za[c] = zv; xb[c] = uv; zb[c] = vv;
+                }
+            } else if (code == 10) { /* CY = SDG(b) CX(a,b) S(b) */
+                for (size_t c = 0; c < n_c; ++c) {
+                    uint64_t xv = xa[c], zv = za[c], uv = xb[c], vv = zb[c];
+                    uint64_t sg = s_ptr[c];
+                    /* SDG(b) */
+                    sg ^= uv & ~vv;
+                    vv ^= uv;
+                    /* CX(a,b) */
+                    sg ^= xv & vv & ~(uv ^ zv);
+                    zv ^= vv;
+                    uv ^= xv;
+                    /* S(b) */
+                    sg ^= uv & vv;
+                    vv ^= uv;
+                    s_ptr[c] = sg;
+                    xa[c] = xv; za[c] = zv; xb[c] = uv; zb[c] = vv;
+                }
+            } else if (code == 13) { /* iSWAP = SWAP(a,b) S(a) S(b) CZ(a,b) */
+                const int flip_z = (inverse != 0);
+                for (size_t c = 0; c < n_c; ++c) {
+                    uint64_t xv = xb[c], zv = zb[c], uv = xa[c], vv = za[c]; /* after SWAP */
+                    uint64_t sg = s_ptr[c];
+                    /* S(a) */
+                    sg ^= xv & (flip_z ? ~zv : zv);
+                    zv ^= xv;
+                    /* S(b) */
+                    sg ^= uv & (flip_z ? ~vv : vv);
+                    vv ^= uv;
+                    /* CZ(a,b) */
+                    sg ^= uv & vv;
+                    uint64_t t = uv; uv = vv; vv = t;
+                    sg ^= xv & vv & ~(uv ^ zv);
+                    zv ^= vv;
+                    uv ^= xv;
+                    sg ^= uv & vv;
+                    t = uv; uv = vv; vv = t;
+                    s_ptr[c] = sg;
+                    xa[c] = xv; za[c] = zv; xb[c] = uv; zb[c] = vv;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_INCREF(Py_None);
+    result = Py_None;
+
+cleanup:
+    if (x_buf.buf) PyBuffer_Release(&x_buf);
+    if (z_buf.buf) PyBuffer_Release(&z_buf);
+    if (s_buf.buf) PyBuffer_Release(&s_buf);
+    if (g_buf.buf) PyBuffer_Release(&g_buf);
+    if (q0_buf.buf) PyBuffer_Release(&q0_buf);
+    if (q1_buf.buf) PyBuffer_Release(&q1_buf);
+    return result;
+}
+
 static PyObject *kernel_capabilities(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -6431,6 +7600,1958 @@ cleanup:
     return result;
 }
 
+
+static inline void c99_stable_log2cosh(double zr, double zi, double *out_r, double *out_i)
+{
+    double s = (zr >= 0.0) ? 1.0 : -1.0;
+    double szr = s * zr;
+    double szi = s * zi;
+    double er = exp(-2.0 * szr);
+    double ang = -2.0 * szi;
+    double ca = cos(ang);
+    double sa = sin(ang);
+    double vr = 1.0 + er * ca;
+    double vi = er * sa;
+    *out_r = szr + 0.5 * log1p(er * (er + 2.0 * ca));
+    *out_i = szi + atan2(vi, vr);
+}
+
+static PyObject *nqs_rbm_local_energy_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *spins_obj, *a_obj, *w_obj, *theta_obj, *l2c_obj;
+    PyObject *coeffs_obj, *z_off_obj, *z_idx_obj, *y_off_obj, *y_idx_obj, *f_off_obj, *f_idx_obj, *out_obj;
+    PyObject *result = NULL;
+    Py_buffer spins = {0}, a_buf = {0}, w_buf = {0}, theta_buf = {0}, l2c_buf = {0};
+    Py_buffer coeffs = {0}, z_off = {0}, z_idx = {0}, y_off = {0}, y_idx = {0}, f_off = {0}, f_idx = {0}, out = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOOOOOOO",
+            &spins_obj, &a_obj, &w_obj, &theta_obj, &l2c_obj,
+            &coeffs_obj, &z_off_obj, &z_idx_obj, &y_off_obj, &y_idx_obj,
+            &f_off_obj, &f_idx_obj, &out_obj)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(spins_obj, &spins, flags) ||
+        PyObject_GetBuffer(a_obj, &a_buf, flags) ||
+        PyObject_GetBuffer(w_obj, &w_buf, flags) ||
+        PyObject_GetBuffer(theta_obj, &theta_buf, flags) ||
+        PyObject_GetBuffer(l2c_obj, &l2c_buf, flags) ||
+        PyObject_GetBuffer(coeffs_obj, &coeffs, flags) ||
+        PyObject_GetBuffer(z_off_obj, &z_off, flags) ||
+        PyObject_GetBuffer(z_idx_obj, &z_idx, flags) ||
+        PyObject_GetBuffer(y_off_obj, &y_off, flags) ||
+        PyObject_GetBuffer(y_idx_obj, &y_idx, flags) ||
+        PyObject_GetBuffer(f_off_obj, &f_off, flags) ||
+        PyObject_GetBuffer(f_idx_obj, &f_idx, flags) ||
+        PyObject_GetBuffer(out_obj, &out, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_float64(&spins) || !is_complex128(&a_buf) || !is_complex128(&w_buf) ||
+        !is_complex128(&theta_buf) || !is_complex128(&l2c_buf) ||
+        !is_complex128(&coeffs) || !is_complex128(&out) ||
+        spins.ndim != 2 || a_buf.ndim != 1 || w_buf.ndim != 2 ||
+        theta_buf.ndim != 2 || l2c_buf.ndim != 2 || coeffs.ndim != 1 || out.ndim != 1 ||
+        z_off.ndim != 1 || z_idx.ndim != 1 || y_off.ndim != 1 || y_idx.ndim != 1 ||
+        f_off.ndim != 1 || f_idx.ndim != 1 ||
+        z_off.itemsize != 4 || z_idx.itemsize != 4 || y_off.itemsize != 4 || y_idx.itemsize != 4 ||
+        f_off.itemsize != 4 || f_idx.itemsize != 4) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffer types or ranks for nqs_rbm_local_energy_batch.");
+        goto cleanup;
+    }
+
+    Py_ssize_t B = spins.shape[0];
+    Py_ssize_t N = spins.shape[1];
+    Py_ssize_t H = w_buf.shape[1];
+    Py_ssize_t T = coeffs.shape[0];
+    if (a_buf.shape[0] != N || w_buf.shape[0] != N ||
+        theta_buf.shape[0] != B || theta_buf.shape[1] != H ||
+        l2c_buf.shape[0] != B || l2c_buf.shape[1] != H ||
+        out.shape[0] != B ||
+        z_off.shape[0] != T + 1 || y_off.shape[0] != T + 1 || f_off.shape[0] != T + 1) {
+        PyErr_SetString(PyExc_ValueError, "Buffer shape mismatch in nqs_rbm_local_energy_batch.");
+        goto cleanup;
+    }
+
+    const double *s_ptr = (const double *)spins.buf;
+    const double *a_ptr = (const double *)a_buf.buf;
+    const double *w_ptr = (const double *)w_buf.buf;
+    const double *th_ptr = (const double *)theta_buf.buf;
+    const double *l2_ptr = (const double *)l2c_buf.buf;
+    const double *c_ptr = (const double *)coeffs.buf;
+    const int32_t *z_o = (const int32_t *)z_off.buf;
+    const int32_t *z_i = (const int32_t *)z_idx.buf;
+    const int32_t *y_o = (const int32_t *)y_off.buf;
+    const int32_t *y_i = (const int32_t *)y_idx.buf;
+    const int32_t *f_o = (const int32_t *)f_off.buf;
+    const int32_t *f_i = (const int32_t *)f_idx.buf;
+    double *out_ptr = (double *)out.buf;
+
+    Py_ssize_t z_len = z_idx.shape[0];
+    Py_ssize_t y_len = y_idx.shape[0];
+    Py_ssize_t f_len = f_idx.shape[0];
+    for (Py_ssize_t t = 0; t < T; t++) {
+        if (z_o[t] < 0 || z_o[t + 1] < z_o[t] || z_o[t + 1] > z_len ||
+            y_o[t] < 0 || y_o[t + 1] < y_o[t] || y_o[t + 1] > y_len ||
+            f_o[t] < 0 || f_o[t + 1] < f_o[t] || f_o[t + 1] > f_len) {
+            PyErr_SetString(PyExc_ValueError, "Invalid CSR offsets in nqs_rbm_local_energy_batch.");
+            goto cleanup;
+        }
+    }
+    for (Py_ssize_t k = 0; k < z_len; k++) {
+        if (z_i[k] < 0 || z_i[k] >= N) {
+            PyErr_SetString(PyExc_ValueError, "z_idx out of range.");
+            goto cleanup;
+        }
+    }
+    for (Py_ssize_t k = 0; k < y_len; k++) {
+        if (y_i[k] < 0 || y_i[k] >= N) {
+            PyErr_SetString(PyExc_ValueError, "y_idx out of range.");
+            goto cleanup;
+        }
+    }
+    for (Py_ssize_t k = 0; k < f_len; k++) {
+        if (f_i[k] < 0 || f_i[k] >= N) {
+            PyErr_SetString(PyExc_ValueError, "f_idx out of range.");
+            goto cleanup;
+        }
+    }
+
+    Py_BEGIN_ALLOW_THREADS
+    Py_ssize_t b_idx;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (B >= 16)
+#endif
+    for (b_idx = 0; b_idx < B; b_idx++) {
+        const double *sb = s_ptr + b_idx * N;
+        const double *thb = th_ptr + b_idx * (2 * H);
+        const double *l2b = l2_ptr + b_idx * (2 * H);
+        double acc_r = 0.0;
+        double acc_i = 0.0;
+
+        for (Py_ssize_t t = 0; t < T; t++) {
+            double me_r = c_ptr[2 * t];
+            double me_i = c_ptr[2 * t + 1];
+            for (int32_t k = z_o[t]; k < z_o[t + 1]; k++) {
+                double sq = sb[z_i[k]];
+                me_r *= sq;
+                me_i *= sq;
+            }
+            for (int32_t k = y_o[t]; k < y_o[t + 1]; k++) {
+                double sq = sb[y_i[k]];
+                /* Multiply by (-i * sq): (mr + i mi) * (-i * sq) = (mi * sq) + i * (-mr * sq) */
+                double nr = me_i * sq;
+                double ni = -me_r * sq;
+                me_r = nr;
+                me_i = ni;
+            }
+
+            int32_t fs = f_o[t];
+            int32_t fe = f_o[t + 1];
+            if (fs == fe) {
+                acc_r += me_r;
+                acc_i += me_i;
+            } else {
+                double lr_r = 0.0;
+                double lr_i = 0.0;
+                for (int32_t k = fs; k < fe; k++) {
+                    int32_t q = f_i[k];
+                    double sq2 = -2.0 * sb[q];
+                    lr_r += sq2 * a_ptr[2 * q];
+                    lr_i += sq2 * a_ptr[2 * q + 1];
+                }
+                for (Py_ssize_t h = 0; h < H; h++) {
+                    double dtr = 0.0;
+                    double dti = 0.0;
+                    for (int32_t k = fs; k < fe; k++) {
+                        int32_t q = f_i[k];
+                        double sq2 = -2.0 * sb[q];
+                        const double *wq = w_ptr + (q * H + h) * 2;
+                        dtr += sq2 * wq[0];
+                        dti += sq2 * wq[1];
+                    }
+                    double n_l2r, n_l2i;
+                    c99_stable_log2cosh(thb[2 * h] + dtr, thb[2 * h + 1] + dti, &n_l2r, &n_l2i);
+                    lr_r += n_l2r - l2b[2 * h];
+                    lr_i += n_l2i - l2b[2 * h + 1];
+                }
+                double amp = exp(lr_r);
+                double rr = amp * cos(lr_i);
+                double ri = amp * sin(lr_i);
+                acc_r += me_r * rr - me_i * ri;
+                acc_i += me_r * ri + me_i * rr;
+            }
+        }
+        out_ptr[2 * b_idx] = acc_r;
+        out_ptr[2 * b_idx + 1] = acc_i;
+    }
+    Py_END_ALLOW_THREADS
+
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (f_idx.obj) PyBuffer_Release(&f_idx);
+    if (f_off.obj) PyBuffer_Release(&f_off);
+    if (y_idx.obj) PyBuffer_Release(&y_idx);
+    if (y_off.obj) PyBuffer_Release(&y_off);
+    if (z_idx.obj) PyBuffer_Release(&z_idx);
+    if (z_off.obj) PyBuffer_Release(&z_off);
+    if (coeffs.obj) PyBuffer_Release(&coeffs);
+    if (l2c_buf.obj) PyBuffer_Release(&l2c_buf);
+    if (theta_buf.obj) PyBuffer_Release(&theta_buf);
+    if (w_buf.obj) PyBuffer_Release(&w_buf);
+    if (a_buf.obj) PyBuffer_Release(&a_buf);
+    if (spins.obj) PyBuffer_Release(&spins);
+    return result;
+}
+
+
+static int cmp_double_asc(const void *a, const void *b)
+{
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *bases_obj, *outcomes_obj, *p_off_obj, *p_q_obj, *p_ax_obj, *out_val_obj, *out_err_obj;
+    Py_ssize_t num_groups = 1;
+    PyObject *result = NULL;
+    Py_buffer bases = {0}, outcomes = {0}, p_off = {0}, p_q = {0}, p_ax = {0}, out_val = {0}, out_err = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(
+            args, "OOOOOnOO",
+            &bases_obj, &outcomes_obj, &p_off_obj, &p_q_obj, &p_ax_obj,
+            &num_groups, &out_val_obj, &out_err_obj)) {
+        return NULL;
+    }
+    if (num_groups < 1) {
+        PyErr_SetString(PyExc_ValueError, "num_groups must be >= 1.");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(bases_obj, &bases, flags) ||
+        PyObject_GetBuffer(outcomes_obj, &outcomes, flags) ||
+        PyObject_GetBuffer(p_off_obj, &p_off, flags) ||
+        PyObject_GetBuffer(p_q_obj, &p_q, flags) ||
+        PyObject_GetBuffer(p_ax_obj, &p_ax, flags) ||
+        PyObject_GetBuffer(out_val_obj, &out_val, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(out_err_obj, &out_err, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (bases.ndim != 2 || outcomes.ndim != 2 ||
+        bases.itemsize != 1 || outcomes.itemsize != 1 ||
+        p_off.ndim != 1 || p_q.ndim != 1 || p_ax.ndim != 1 ||
+        p_off.itemsize != 4 || p_q.itemsize != 4 || p_ax.itemsize != 1 ||
+        !is_float64(&out_val) || !is_float64(&out_err) ||
+        out_val.ndim != 1 || out_err.ndim != 1) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffer types/ranks for shadow_pauli_expectation_batch.");
+        goto cleanup;
+    }
+
+    Py_ssize_t S = bases.shape[0];
+    Py_ssize_t N = bases.shape[1];
+    Py_ssize_t M = out_val.shape[0];
+    if (outcomes.shape[0] != S || outcomes.shape[1] != N ||
+        p_off.shape[0] != M + 1 || out_err.shape[0] != M ||
+        p_q.shape[0] != p_ax.shape[0] || S < 1) {
+        PyErr_SetString(PyExc_ValueError, "Buffer shape mismatch in shadow_pauli_expectation_batch.");
+        goto cleanup;
+    }
+
+    const int8_t *b_ptr = (const int8_t *)bases.buf;
+    const int8_t *o_ptr = (const int8_t *)outcomes.buf;
+    const int32_t *off_ptr = (const int32_t *)p_off.buf;
+    const int32_t *q_ptr = (const int32_t *)p_q.buf;
+    const int8_t *ax_ptr = (const int8_t *)p_ax.buf;
+    double *v_out = (double *)out_val.buf;
+    double *e_out = (double *)out_err.buf;
+
+    Py_ssize_t nnz = p_q.shape[0];
+    for (Py_ssize_t m = 0; m < M; m++) {
+        if (off_ptr[m] < 0 || off_ptr[m + 1] < off_ptr[m] || off_ptr[m + 1] > nnz) {
+            PyErr_SetString(PyExc_ValueError, "Invalid CSR offsets in shadow_pauli_expectation_batch.");
+            goto cleanup;
+        }
+    }
+    for (Py_ssize_t k = 0; k < nnz; k++) {
+        if (q_ptr[k] < 0 || q_ptr[k] >= N) {
+            PyErr_SetString(PyExc_ValueError, "Pauli qubit index out of range.");
+            goto cleanup;
+        }
+    }
+
+    Py_ssize_t K = (num_groups > S) ? S : num_groups;
+
+    Py_BEGIN_ALLOW_THREADS
+    Py_ssize_t m;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (M >= 8)
+#endif
+    for (m = 0; m < M; m++) {
+        int32_t st = off_ptr[m];
+        int32_t en = off_ptr[m + 1];
+        int32_t w = en - st;
+        if (w == 0) {
+            v_out[m] = 1.0;
+            e_out[m] = 0.0;
+            continue;
+        }
+        double scale = 1.0;
+        for (int32_t k = 0; k < w; k++) {
+            scale *= 3.0;
+        }
+
+        if (K == 1) {
+            double sum = 0.0;
+            double sum2 = 0.0;
+            for (Py_ssize_t s = 0; s < S; s++) {
+                const int8_t *bs = b_ptr + s * N;
+                const int8_t *os = o_ptr + s * N;
+                int matched = 1;
+                int parity = 0;
+                for (int32_t k = st; k < en; k++) {
+                    int32_t q = q_ptr[k];
+                    if (bs[q] != ax_ptr[k]) {
+                        matched = 0;
+                        break;
+                    }
+                    parity ^= (os[q] & 1);
+                }
+                if (matched) {
+                    double val = parity ? -scale : scale;
+                    sum += val;
+                    sum2 += val * val;
+                }
+            }
+            double mean = sum / (double)S;
+            double var = (S > 1) ? ((sum2 - (double)S * mean * mean) / (double)(S - 1)) : 0.0;
+            if (var < 0.0) var = 0.0;
+            v_out[m] = mean;
+            e_out[m] = sqrt(var / (double)S);
+        } else {
+            double g_means_stack[64];
+            double *g_means = (K <= 64) ? g_means_stack : (double *)malloc((size_t)K * sizeof(double));
+            if (g_means != NULL) {
+                double tot_sum = 0.0;
+                double tot_sum2 = 0.0;
+                for (Py_ssize_t g = 0; g < K; g++) {
+                    Py_ssize_t s0 = (g * S) / K;
+                    Py_ssize_t s1 = ((g + 1) * S) / K;
+                    Py_ssize_t cnt = s1 - s0;
+                    double gsum = 0.0;
+                    for (Py_ssize_t s = s0; s < s1; s++) {
+                        const int8_t *bs = b_ptr + s * N;
+                        const int8_t *os = o_ptr + s * N;
+                        int matched = 1;
+                        int parity = 0;
+                        for (int32_t k = st; k < en; k++) {
+                            int32_t q = q_ptr[k];
+                            if (bs[q] != ax_ptr[k]) {
+                                matched = 0;
+                                break;
+                            }
+                            parity ^= (os[q] & 1);
+                        }
+                        if (matched) {
+                            double val = parity ? -scale : scale;
+                            gsum += val;
+                            tot_sum += val;
+                            tot_sum2 += val * val;
+                        }
+                    }
+                    g_means[g] = (cnt > 0) ? (gsum / (double)cnt) : 0.0;
+                }
+                qsort(g_means, (size_t)K, sizeof(double), cmp_double_asc);
+                v_out[m] = (K & 1) ? g_means[K / 2] : 0.5 * (g_means[K / 2 - 1] + g_means[K / 2]);
+                double mean = tot_sum / (double)S;
+                double var = (S > 1) ? ((tot_sum2 - (double)S * mean * mean) / (double)(S - 1)) : 0.0;
+                if (var < 0.0) var = 0.0;
+                e_out[m] = sqrt(var / (double)S);
+                if (g_means != g_means_stack) free(g_means);
+            } else {
+                v_out[m] = 0.0;
+                e_out[m] = 0.0;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    result = Py_None;
+    Py_INCREF(result);
+cleanup:
+    if (out_err.obj) PyBuffer_Release(&out_err);
+    if (out_val.obj) PyBuffer_Release(&out_val);
+    if (p_ax.obj) PyBuffer_Release(&p_ax);
+    if (p_q.obj) PyBuffer_Release(&p_q);
+    if (p_off.obj) PyBuffer_Release(&p_off);
+    if (outcomes.obj) PyBuffer_Release(&outcomes);
+    if (bases.obj) PyBuffer_Release(&bases);
+    return result;
+}
+
+
+static PyObject *qaoa_ising_layer_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj, *cost_obj, *gammas_obj, *betas_obj;
+    PyObject *result = NULL;
+    Py_buffer state = {0}, cost = {0}, gammas = {0}, betas = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOOO", &state_obj, &cost_obj, &gammas_obj, &betas_obj)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(cost_obj, &cost, flags) ||
+        PyObject_GetBuffer(gammas_obj, &gammas, flags) ||
+        PyObject_GetBuffer(betas_obj, &betas, flags)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_float64(&cost) || !is_float64(&gammas) || !is_float64(&betas) ||
+        state.ndim != 1 || cost.ndim != 1 || gammas.ndim != 1 || betas.ndim != 1 ||
+        overlap(&state, &cost) || overlap(&state, &gammas) || overlap(&state, &betas)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for qaoa_ising_layer_batch.");
+        goto cleanup;
+    }
+    Py_ssize_t dim = state.shape[0];
+    if (!power_of_two(dim) || cost.shape[0] != dim || gammas.shape[0] != betas.shape[0]) {
+        PyErr_SetString(PyExc_ValueError, "State/cost dimension must be a power of 2 and len(gammas) == len(betas).");
+        goto cleanup;
+    }
+    int n_qubits = 0;
+    for (Py_ssize_t tmp = dim; tmp > 1; tmp >>= 1) {
+        n_qubits++;
+    }
+    Py_ssize_t p_layers = gammas.shape[0];
+    double *psi = (double *)state.buf;
+    const double *c_ptr = (const double *)cost.buf;
+    const double *g_ptr = (const double *)gammas.buf;
+    const double *b_ptr = (const double *)betas.buf;
+    double exp_energy = 0.0;
+
+    Py_BEGIN_ALLOW_THREADS
+    for (Py_ssize_t layer = 0; layer < p_layers; layer++) {
+        double gamma = g_ptr[layer];
+        double beta = b_ptr[layer];
+        /* 1. Fused diagonal cost phase U_C(gamma) = exp(-i * gamma * C(z)) */
+        if (gamma != 0.0) {
+            Py_ssize_t idx;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if (dim >= 4096)
+#endif
+            for (idx = 0; idx < dim; idx++) {
+                double ang = -gamma * c_ptr[idx];
+                double cr = cos(ang);
+                double ci = sin(ang);
+                double ar = psi[2 * idx];
+                double ai = psi[2 * idx + 1];
+                psi[2 * idx] = ar * cr - ai * ci;
+                psi[2 * idx + 1] = ar * ci + ai * cr;
+            }
+        }
+        /* 2. Fused n-qubit transverse-field X-mixer prod_j exp(-i * beta * X_j) */
+        if (beta != 0.0) {
+            double cb = cos(beta);
+            double sb = sin(beta); /* -i * sin(beta) off-diagonal */
+            for (int q = 0; q < n_qubits; q++) {
+                Py_ssize_t stride = (Py_ssize_t)1 << q;
+                Py_ssize_t block = stride << 1;
+                Py_ssize_t num_pairs = dim >> 1;
+                Py_ssize_t pair;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if (num_pairs >= 2048)
+#endif
+                for (pair = 0; pair < num_pairs; pair++) {
+                    Py_ssize_t blk = pair / stride;
+                    Py_ssize_t off = pair % stride;
+                    Py_ssize_t i0 = blk * block + off;
+                    Py_ssize_t i1 = i0 + stride;
+                    double r0 = psi[2 * i0], im0 = psi[2 * i0 + 1];
+                    double r1 = psi[2 * i1], im1 = psi[2 * i1 + 1];
+                    /* [cb, -i*sb; -i*sb, cb] @ [z0, z1] */
+                    /* -i * sb * (r + i*im) = sb * im - i * sb * r */
+                    psi[2 * i0]     = cb * r0 + sb * im1;
+                    psi[2 * i0 + 1] = cb * im0 - sb * r1;
+                    psi[2 * i1]     = cb * r1 + sb * im0;
+                    psi[2 * i1 + 1] = cb * im1 - sb * r0;
+                }
+            }
+        }
+    }
+    /* 3. Exact expectation <psi|C|psi> in one final OpenMP reduction pass */
+    {
+        double e_sum = 0.0;
+        Py_ssize_t idx;
+#ifdef _OPENMP
+        #pragma omp parallel for reduction(+:e_sum) schedule(static) if (dim >= 4096)
+#endif
+        for (idx = 0; idx < dim; idx++) {
+            double ar = psi[2 * idx];
+            double ai = psi[2 * idx + 1];
+            e_sum += (ar * ar + ai * ai) * c_ptr[idx];
+        }
+        exp_energy = e_sum;
+    }
+    Py_END_ALLOW_THREADS
+
+    result = PyFloat_FromDouble(exp_energy);
+cleanup:
+    if (betas.obj) PyBuffer_Release(&betas);
+    if (gammas.obj) PyBuffer_Release(&gammas);
+    if (cost.obj) PyBuffer_Release(&cost);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+
+
+static PyObject *qaoa_ising_adjoint_grad(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *state_obj, *cost_obj, *gammas_obj, *betas_obj, *out_gg_obj, *out_gb_obj;
+    PyObject *result = NULL;
+    Py_buffer state = {0}, cost = {0}, gammas = {0}, betas = {0}, out_gg = {0}, out_gb = {0};
+    double *psi = NULL;
+    double *lam = NULL;
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(
+            args, "OOOOOO",
+            &state_obj, &cost_obj, &gammas_obj, &betas_obj, &out_gg_obj, &out_gb_obj)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(state_obj, &state, flags) ||
+        PyObject_GetBuffer(cost_obj, &cost, flags) ||
+        PyObject_GetBuffer(gammas_obj, &gammas, flags) ||
+        PyObject_GetBuffer(betas_obj, &betas, flags) ||
+        PyObject_GetBuffer(out_gg_obj, &out_gg, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(out_gb_obj, &out_gb, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&state) || !is_float64(&cost) ||
+        !is_float64(&gammas) || !is_float64(&betas) ||
+        !is_float64(&out_gg) || !is_float64(&out_gb) ||
+        state.ndim != 1 || cost.ndim != 1 || gammas.ndim != 1 || betas.ndim != 1 ||
+        out_gg.ndim != 1 || out_gb.ndim != 1 ||
+        overlap(&out_gg, &out_gb) || overlap(&out_gg, &gammas) || overlap(&out_gb, &betas)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for qaoa_ising_adjoint_grad.");
+        goto cleanup;
+    }
+    Py_ssize_t dim = state.shape[0];
+    Py_ssize_t p_layers = gammas.shape[0];
+    if (!power_of_two(dim) || cost.shape[0] != dim ||
+        betas.shape[0] != p_layers || out_gg.shape[0] != p_layers || out_gb.shape[0] != p_layers) {
+        PyErr_SetString(PyExc_ValueError, "Dimension mismatch in qaoa_ising_adjoint_grad.");
+        goto cleanup;
+    }
+    int n_qubits = 0;
+    for (Py_ssize_t tmp = dim; tmp > 1; tmp >>= 1) {
+        n_qubits++;
+    }
+
+    size_t vec_bytes = (size_t)dim * 2u * sizeof(double);
+    psi = (double *)malloc(vec_bytes);
+    lam = (double *)malloc(vec_bytes);
+    if (psi == NULL || lam == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    memcpy(psi, state.buf, vec_bytes);
+
+    const double *c_ptr = (const double *)cost.buf;
+    const double *g_ptr = (const double *)gammas.buf;
+    const double *b_ptr = (const double *)betas.buf;
+    double *gg_ptr = (double *)out_gg.buf;
+    double *gb_ptr = (double *)out_gb.buf;
+    double exp_energy = 0.0;
+
+    Py_BEGIN_ALLOW_THREADS
+    /* 1. Forward pass: |psi_p> = prod_l U_X(beta_l) U_C(gamma_l) |psi_0> */
+    for (Py_ssize_t layer = 0; layer < p_layers; layer++) {
+        double gamma = g_ptr[layer];
+        double beta = b_ptr[layer];
+        if (gamma != 0.0) {
+            Py_ssize_t idx;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if (dim >= 4096)
+#endif
+            for (idx = 0; idx < dim; idx++) {
+                double ang = -gamma * c_ptr[idx];
+                double cr = cos(ang);
+                double ci = sin(ang);
+                double ar = psi[2 * idx];
+                double ai = psi[2 * idx + 1];
+                psi[2 * idx]     = ar * cr - ai * ci;
+                psi[2 * idx + 1] = ar * ci + ai * cr;
+            }
+        }
+        if (beta != 0.0) {
+            double cb = cos(beta);
+            double sb = sin(beta);
+            for (int q = 0; q < n_qubits; q++) {
+                Py_ssize_t stride = (Py_ssize_t)1 << q;
+                Py_ssize_t block = stride << 1;
+                Py_ssize_t num_pairs = dim >> 1;
+                Py_ssize_t pair;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if (num_pairs >= 2048)
+#endif
+                for (pair = 0; pair < num_pairs; pair++) {
+                    Py_ssize_t blk = pair / stride;
+                    Py_ssize_t off = pair % stride;
+                    Py_ssize_t i0 = blk * block + off;
+                    Py_ssize_t i1 = i0 + stride;
+                    double r0 = psi[2 * i0], im0 = psi[2 * i0 + 1];
+                    double r1 = psi[2 * i1], im1 = psi[2 * i1 + 1];
+                    psi[2 * i0]     = cb * r0 + sb * im1;
+                    psi[2 * i0 + 1] = cb * im0 - sb * r1;
+                    psi[2 * i1]     = cb * r1 + sb * im0;
+                    psi[2 * i1 + 1] = cb * im1 - sb * r0;
+                }
+            }
+        }
+    }
+
+    /* 2. Energy E = <psi_p|C|psi_p> and adjoint init |lam> = C |psi_p> */
+    {
+        double e_sum = 0.0;
+        Py_ssize_t idx;
+#ifdef _OPENMP
+        #pragma omp parallel for reduction(+:e_sum) schedule(static) if (dim >= 4096)
+#endif
+        for (idx = 0; idx < dim; idx++) {
+            double ar = psi[2 * idx];
+            double ai = psi[2 * idx + 1];
+            double c = c_ptr[idx];
+            e_sum += (ar * ar + ai * ai) * c;
+            lam[2 * idx]     = c * ar;
+            lam[2 * idx + 1] = c * ai;
+        }
+        exp_energy = e_sum;
+    }
+
+    /* 3. Exact reverse-mode adjoint pass in O(p * 2^n) with O(2^n) memory */
+    for (Py_ssize_t layer = p_layers - 1; layer >= 0; layer--) {
+        double gamma = g_ptr[layer];
+        double beta = b_ptr[layer];
+
+        /* 3a. dE/d(beta_l) = 2 * sum_q Im(<lam|X_q|psi>) fused with U_X^dagger(beta_l) */
+        double gb_total = 0.0;
+        double cb = cos(beta);
+        double sb = sin(beta);
+        int do_x_uncompute = (beta != 0.0);
+        for (int q = 0; q < n_qubits; q++) {
+            Py_ssize_t stride = (Py_ssize_t)1 << q;
+            Py_ssize_t block = stride << 1;
+            Py_ssize_t num_pairs = dim >> 1;
+            double gb_q = 0.0;
+            Py_ssize_t pair;
+#ifdef _OPENMP
+            #pragma omp parallel for reduction(+:gb_q) schedule(static) if (num_pairs >= 2048)
+#endif
+            for (pair = 0; pair < num_pairs; pair++) {
+                Py_ssize_t blk = pair / stride;
+                Py_ssize_t off = pair % stride;
+                Py_ssize_t i0 = blk * block + off;
+                Py_ssize_t i1 = i0 + stride;
+                double pr0 = psi[2 * i0], pi0 = psi[2 * i0 + 1];
+                double pr1 = psi[2 * i1], pi1 = psi[2 * i1 + 1];
+                double lr0 = lam[2 * i0], li0 = lam[2 * i0 + 1];
+                double lr1 = lam[2 * i1], li1 = lam[2 * i1 + 1];
+                gb_q += (lr0 * pi1 - li0 * pr1) + (lr1 * pi0 - li1 * pr0);
+                if (do_x_uncompute) {
+                    psi[2 * i0]     = cb * pr0 - sb * pi1;
+                    psi[2 * i0 + 1] = cb * pi0 + sb * pr1;
+                    psi[2 * i1]     = cb * pr1 - sb * pi0;
+                    psi[2 * i1 + 1] = cb * pi1 + sb * pr0;
+                    lam[2 * i0]     = cb * lr0 - sb * li1;
+                    lam[2 * i0 + 1] = cb * li0 + sb * lr1;
+                    lam[2 * i1]     = cb * lr1 - sb * li0;
+                    lam[2 * i1 + 1] = cb * li1 + sb * lr0;
+                }
+            }
+            gb_total += gb_q;
+        }
+        gb_ptr[layer] = 2.0 * gb_total;
+
+        /* 3b. dE/d(gamma_l) = 2 * Im(<lam|C|psi>) fused with U_C^dagger(gamma_l) */
+        double gg_sum = 0.0;
+        int do_c_uncompute = (gamma != 0.0 && layer > 0);
+        {
+            Py_ssize_t idx;
+#ifdef _OPENMP
+            #pragma omp parallel for reduction(+:gg_sum) schedule(static) if (dim >= 4096)
+#endif
+            for (idx = 0; idx < dim; idx++) {
+                double c = c_ptr[idx];
+                double pr = psi[2 * idx], pi = psi[2 * idx + 1];
+                double lr = lam[2 * idx], li = lam[2 * idx + 1];
+                gg_sum += c * (lr * pi - li * pr);
+                if (do_c_uncompute) {
+                    double ang = gamma * c;
+                    double cr = cos(ang);
+                    double ci = sin(ang);
+                    psi[2 * idx]     = pr * cr - pi * ci;
+                    psi[2 * idx + 1] = pr * ci + pi * cr;
+                    lam[2 * idx]     = lr * cr - li * ci;
+                    lam[2 * idx + 1] = lr * ci + li * cr;
+                }
+            }
+        }
+        gg_ptr[layer] = 2.0 * gg_sum;
+    }
+    Py_END_ALLOW_THREADS
+
+    result = PyFloat_FromDouble(exp_energy);
+cleanup:
+    free(lam);
+    free(psi);
+    if (out_gb.obj) PyBuffer_Release(&out_gb);
+    if (out_gg.obj) PyBuffer_Release(&out_gg);
+    if (betas.obj) PyBuffer_Release(&betas);
+    if (gammas.obj) PyBuffer_Release(&gammas);
+    if (cost.obj) PyBuffer_Release(&cost);
+    if (state.obj) PyBuffer_Release(&state);
+    return result;
+}
+
+
+
+static PyObject *mps_mpo_heff_matvec(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *l_obj, *w1_obj, *w2_obj, *r_obj, *theta_obj, *out_obj;
+    PyObject *result = NULL;
+    Py_buffer l_buf = {0}, w1_buf = {0}, w2_buf = {0}, r_buf = {0}, theta_buf = {0}, out_buf = {0};
+    double *t1 = NULL, *t2 = NULL, *t3 = NULL;
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOOOOO", &l_obj, &w1_obj, &w2_obj, &r_obj, &theta_obj, &out_obj)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(l_obj, &l_buf, flags) ||
+        PyObject_GetBuffer(w1_obj, &w1_buf, flags) ||
+        PyObject_GetBuffer(w2_obj, &w2_buf, flags) ||
+        PyObject_GetBuffer(r_obj, &r_buf, flags) ||
+        PyObject_GetBuffer(theta_obj, &theta_buf, flags) ||
+        PyObject_GetBuffer(out_obj, &out_buf, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&l_buf) || !is_complex128(&w1_buf) || !is_complex128(&w2_buf) ||
+        !is_complex128(&r_buf) || !is_complex128(&theta_buf) || !is_complex128(&out_buf) ||
+        l_buf.ndim != 3 || w1_buf.ndim != 4 || w2_buf.ndim != 4 ||
+        r_buf.ndim != 3 || theta_buf.ndim != 4 || out_buf.ndim != 4 ||
+        overlap(&out_buf, &theta_buf) || overlap(&out_buf, &l_buf) || overlap(&out_buf, &r_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for mps_mpo_heff_matvec.");
+        goto cleanup;
+    }
+    Py_ssize_t chi_l = l_buf.shape[0];
+    Py_ssize_t w_l   = l_buf.shape[1];
+    Py_ssize_t d1    = w1_buf.shape[1];
+    Py_ssize_t w_m   = w1_buf.shape[3];
+    Py_ssize_t d2    = w2_buf.shape[1];
+    Py_ssize_t w_r   = w2_buf.shape[3];
+    Py_ssize_t chi_r = r_buf.shape[0];
+
+    if (l_buf.shape[2] != chi_l ||
+        w1_buf.shape[0] != w_l || w1_buf.shape[2] != d1 ||
+        w2_buf.shape[0] != w_m || w2_buf.shape[2] != d2 ||
+        r_buf.shape[1] != w_r || r_buf.shape[2] != chi_r ||
+        theta_buf.shape[0] != chi_l || theta_buf.shape[1] != d1 ||
+        theta_buf.shape[2] != d2 || theta_buf.shape[3] != chi_r ||
+        out_buf.shape[0] != chi_l || out_buf.shape[1] != d1 ||
+        out_buf.shape[2] != d2 || out_buf.shape[3] != chi_r) {
+        PyErr_SetString(PyExc_ValueError, "Shape mismatch in mps_mpo_heff_matvec.");
+        goto cleanup;
+    }
+
+    Py_ssize_t s1 = d1 * d2 * chi_r;
+    Py_ssize_t s2 = d2 * chi_r;
+    size_t sz1 = (size_t)(chi_l * w_l * s1) * 2u * sizeof(double);
+    size_t sz2 = (size_t)(chi_l * d1 * w_m * s2) * 2u * sizeof(double);
+    size_t sz3 = (size_t)(chi_l * d1 * d2 * w_r * chi_r) * 2u * sizeof(double);
+    t1 = (double *)malloc(sz1);
+    t2 = (double *)malloc(sz2);
+    t3 = (double *)malloc(sz3);
+    if (t1 == NULL || t2 == NULL || t3 == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+
+    const double *L = (const double *)l_buf.buf;
+    const double *W1 = (const double *)w1_buf.buf;
+    const double *W2 = (const double *)w2_buf.buf;
+    const double *R = (const double *)r_buf.buf;
+    const double *TH = (const double *)theta_buf.buf;
+    double *OUT = (double *)out_buf.buf;
+
+    Py_BEGIN_ALLOW_THREADS
+    /* Stage 1: T1[a, b, u] = sum_k L[a, b, k] * TH[k, u], u in [0, s1) */
+    {
+        Py_ssize_t ab_total = chi_l * w_l;
+        Py_ssize_t ab;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (ab_total * s1 * chi_l >= 262144)
+#endif
+        for (ab = 0; ab < ab_total; ab++) {
+            double *dst = t1 + (ab * s1) * 2;
+            memset(dst, 0, (size_t)s1 * 2u * sizeof(double));
+            const double *l_row = L + (ab * chi_l) * 2;
+            for (Py_ssize_t k = 0; k < chi_l; k++) {
+                double lr = l_row[2 * k];
+                double li = l_row[2 * k + 1];
+                if (lr == 0.0 && li == 0.0) continue;
+                const double *th_row = TH + (k * s1) * 2;
+                for (Py_ssize_t u = 0; u < s1; u++) {
+                    double tr = th_row[2 * u];
+                    double ti = th_row[2 * u + 1];
+                    dst[2 * u]     += lr * tr - li * ti;
+                    dst[2 * u + 1] += lr * ti + li * tr;
+                }
+            }
+        }
+    }
+
+    /* Stage 2: T2[a, f, g, v] = sum_{b, c} W1[b, f, c, g] * T1[a, b, c, v], v in [0, s2) */
+    {
+        Py_ssize_t afg_total = chi_l * d1 * w_m;
+        Py_ssize_t afg;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (afg_total * s2 >= 65536)
+#endif
+        for (afg = 0; afg < afg_total; afg++) {
+            Py_ssize_t a = afg / (d1 * w_m);
+            Py_ssize_t rem = afg - a * (d1 * w_m);
+            Py_ssize_t f = rem / w_m;
+            Py_ssize_t g = rem - f * w_m;
+            double *dst = t2 + (afg * s2) * 2;
+            memset(dst, 0, (size_t)s2 * 2u * sizeof(double));
+            for (Py_ssize_t b = 0; b < w_l; b++) {
+                const double *t1_ab = t1 + ((a * w_l + b) * s1) * 2;
+                for (Py_ssize_t c = 0; c < d1; c++) {
+                    Py_ssize_t w1_idx = (((b * d1 + f) * d1 + c) * w_m + g) * 2;
+                    double wr = W1[w1_idx];
+                    double wi = W1[w1_idx + 1];
+                    if (wr == 0.0 && wi == 0.0) continue;
+                    const double *src = t1_ab + (c * s2) * 2;
+                    for (Py_ssize_t v = 0; v < s2; v++) {
+                        double sr = src[2 * v];
+                        double si = src[2 * v + 1];
+                        dst[2 * v]     += wr * sr - wi * si;
+                        dst[2 * v + 1] += wr * si + wi * sr;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Stage 3: T3[a, f, h, i, e] = sum_{g, d} W2[g, h, d, i] * T2[a, f, g, d, e] */
+    {
+        Py_ssize_t afhi_total = chi_l * d1 * d2 * w_r;
+        Py_ssize_t afhi;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (afhi_total * chi_r >= 65536)
+#endif
+        for (afhi = 0; afhi < afhi_total; afhi++) {
+            Py_ssize_t af = afhi / (d2 * w_r);
+            Py_ssize_t rem = afhi - af * (d2 * w_r);
+            Py_ssize_t h = rem / w_r;
+            Py_ssize_t i = rem - h * w_r;
+            double *dst = t3 + (afhi * chi_r) * 2;
+            memset(dst, 0, (size_t)chi_r * 2u * sizeof(double));
+            for (Py_ssize_t g = 0; g < w_m; g++) {
+                const double *t2_afg = t2 + ((af * w_m + g) * s2) * 2;
+                for (Py_ssize_t d = 0; d < d2; d++) {
+                    Py_ssize_t w2_idx = (((g * d2 + h) * d2 + d) * w_r + i) * 2;
+                    double wr = W2[w2_idx];
+                    double wi = W2[w2_idx + 1];
+                    if (wr == 0.0 && wi == 0.0) continue;
+                    const double *src = t2_afg + (d * chi_r) * 2;
+                    for (Py_ssize_t e = 0; e < chi_r; e++) {
+                        double sr = src[2 * e];
+                        double si = src[2 * e + 1];
+                        dst[2 * e]     += wr * sr - wi * si;
+                        dst[2 * e + 1] += wr * si + wi * sr;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Stage 4: OUT[a, f, h, j] = sum_{i, e} T3[a, f, h, i, e] * R[j, i, e] */
+    {
+        Py_ssize_t afh_total = chi_l * d1 * d2;
+        Py_ssize_t w_r_chi_r = w_r * chi_r;
+        Py_ssize_t afh;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (afh_total * chi_r * w_r_chi_r >= 262144)
+#endif
+        for (afh = 0; afh < afh_total; afh++) {
+            const double *t3_row = t3 + (afh * w_r_chi_r) * 2;
+            double *out_row = OUT + (afh * chi_r) * 2;
+            for (Py_ssize_t j = 0; j < chi_r; j++) {
+                const double *r_row = R + (j * w_r_chi_r) * 2;
+                double acc_r = 0.0;
+                double acc_i = 0.0;
+                for (Py_ssize_t ie = 0; ie < w_r_chi_r; ie++) {
+                    double tr = t3_row[2 * ie];
+                    double ti = t3_row[2 * ie + 1];
+                    double rr = r_row[2 * ie];
+                    double ri = r_row[2 * ie + 1];
+                    acc_r += tr * rr - ti * ri;
+                    acc_i += tr * ri + ti * rr;
+                }
+                out_row[2 * j]     = acc_r;
+                out_row[2 * j + 1] = acc_i;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    free(t3);
+    free(t2);
+    free(t1);
+    if (out_buf.obj) PyBuffer_Release(&out_buf);
+    if (theta_buf.obj) PyBuffer_Release(&theta_buf);
+    if (r_buf.obj) PyBuffer_Release(&r_buf);
+    if (w2_buf.obj) PyBuffer_Release(&w2_buf);
+    if (w1_buf.obj) PyBuffer_Release(&w1_buf);
+    if (l_buf.obj) PyBuffer_Release(&l_buf);
+    return result;
+}
+
+
+
+static inline int chp_popcount64(uint64_t x)
+{
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    return (int)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+}
+
+static inline void chp_rowsum(
+    uint64_t *xh, uint64_t *zh, uint8_t *rh,
+    const uint64_t *xi, const uint64_t *zi, uint8_t ri,
+    Py_ssize_t n_words
+)
+{
+    int sum_g = 0;
+    for (Py_ssize_t w = 0; w < n_words; w++) {
+        uint64_t x1 = xi[w];
+        uint64_t z1 = zi[w];
+        uint64_t x2 = xh[w];
+        uint64_t z2 = zh[w];
+        uint64_t pos = (x1 & z1 & (~x2) & z2) | (x1 & (~z1) & x2 & z2) | ((~x1) & z1 & x2 & (~z2));
+        uint64_t neg = (x1 & z1 & x2 & (~z2)) | (x1 & (~z1) & (~x2) & z2) | ((~x1) & z1 & x2 & z2);
+        sum_g += chp_popcount64(pos) - chp_popcount64(neg);
+        xh[w] = x2 ^ x1;
+        zh[w] = z2 ^ z1;
+    }
+    int total = 2 * (int)(*rh) + 2 * (int)ri + sum_g;
+    int mod4 = ((total % 4) + 4) % 4;
+    *rh = (uint8_t)(mod4 == 2 ? 1 : 0);
+}
+
+/*
+ * clifford_measure_tableau_z(n_qubits, gate_codes, q0, q1, measure_qubits, rand_bits, out_bits)
+ * Runs exact 64-bit word-packed Aaronson-Gottesman CHP stabilizer simulation + Z-basis
+ * projective measurement across arbitrary N qubits (100q - 10,000q+) in one GIL-free C99 call.
+ * Gate codes: 0=H, 1=S, 2=SDG, 3=X, 4=Y, 5=Z, 6=CX, 7=CZ, 8=SWAP.
+ */
+static PyObject *clifford_measure_tableau_z(PyObject *self, PyObject *args)
+{
+    (void)self;
+    Py_ssize_t n_qubits = 0;
+    PyObject *g_obj, *q0_obj, *q1_obj, *mq_obj, *rb_obj, *out_obj;
+    PyObject *result = NULL;
+    Py_buffer g_buf = {0}, q0_buf = {0}, q1_buf = {0}, mq_buf = {0}, rb_buf = {0}, out_buf = {0};
+    uint64_t *x_tab = NULL;
+    uint64_t *z_tab = NULL;
+    uint8_t *r_tab = NULL;
+    uint64_t *acc_x = NULL;
+    uint64_t *acc_z = NULL;
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(
+            args, "nOOOOOO",
+            &n_qubits, &g_obj, &q0_obj, &q1_obj, &mq_obj, &rb_obj, &out_obj)) {
+        return NULL;
+    }
+    if (n_qubits < 1) {
+        PyErr_SetString(PyExc_ValueError, "n_qubits must be >= 1.");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(g_obj, &g_buf, flags) ||
+        PyObject_GetBuffer(q0_obj, &q0_buf, flags) ||
+        PyObject_GetBuffer(q1_obj, &q1_buf, flags) ||
+        PyObject_GetBuffer(mq_obj, &mq_buf, flags) ||
+        PyObject_GetBuffer(rb_obj, &rb_buf, flags) ||
+        PyObject_GetBuffer(out_obj, &out_buf, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (g_buf.ndim != 1 || q0_buf.ndim != 1 || q1_buf.ndim != 1 ||
+        mq_buf.ndim != 1 || rb_buf.ndim != 1 || out_buf.ndim != 1 ||
+        g_buf.itemsize != 4 || q0_buf.itemsize != 4 || q1_buf.itemsize != 4 ||
+        mq_buf.itemsize != 4 || rb_buf.itemsize != 1 || out_buf.itemsize != 1 ||
+        g_buf.shape[0] != q0_buf.shape[0] || g_buf.shape[0] != q1_buf.shape[0] ||
+        mq_buf.shape[0] != rb_buf.shape[0] || mq_buf.shape[0] != out_buf.shape[0]) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffer shapes or dtypes for clifford_measure_tableau_z.");
+        goto cleanup;
+    }
+
+    Py_ssize_t n_rows = 2 * n_qubits;
+    Py_ssize_t n_words = (n_qubits + 63) / 64;
+    Py_ssize_t n_gates = g_buf.shape[0];
+    Py_ssize_t n_meas = mq_buf.shape[0];
+
+    x_tab = (uint64_t *)calloc((size_t)(n_rows * n_words), sizeof(uint64_t));
+    z_tab = (uint64_t *)calloc((size_t)(n_rows * n_words), sizeof(uint64_t));
+    r_tab = (uint8_t *)calloc((size_t)n_rows, sizeof(uint8_t));
+    acc_x = (uint64_t *)calloc((size_t)n_words, sizeof(uint64_t));
+    acc_z = (uint64_t *)calloc((size_t)n_words, sizeof(uint64_t));
+    if (!x_tab || !z_tab || !r_tab || !acc_x || !acc_z) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+
+    const int32_t *g_ptr = (const int32_t *)g_buf.buf;
+    const int32_t *q0_ptr = (const int32_t *)q0_buf.buf;
+    const int32_t *q1_ptr = (const int32_t *)q1_buf.buf;
+    const int32_t *mq_ptr = (const int32_t *)mq_buf.buf;
+    const uint8_t *rb_ptr = (const uint8_t *)rb_buf.buf;
+    uint8_t *out_ptr = (uint8_t *)out_buf.buf;
+    int bad_qubit = 0;
+
+    Py_BEGIN_ALLOW_THREADS
+    /* Initialize |0...0>: destabilizer i = X_i, stabilizer n+i = Z_i */
+    for (Py_ssize_t i = 0; i < n_qubits; i++) {
+        Py_ssize_t w = i >> 6;
+        uint64_t bit = (uint64_t)1ULL << (i & 63);
+        x_tab[i * n_words + w] = bit;
+        z_tab[(n_qubits + i) * n_words + w] = bit;
+    }
+
+    /* Execute Clifford gate tape */
+    for (Py_ssize_t gi = 0; gi < n_gates; gi++) {
+        int32_t code = g_ptr[gi];
+        int32_t a = q0_ptr[gi];
+        int32_t b = q1_ptr[gi];
+        if (a < 0 || a >= n_qubits || ((code >= 6 && code <= 8) && (b < 0 || b >= n_qubits || a == b))) {
+            bad_qubit = 1;
+            break;
+        }
+        Py_ssize_t wa = (Py_ssize_t)(a >> 6);
+        uint64_t ba = (uint64_t)1ULL << (a & 63);
+        if (code == 0) { /* H */
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                uint64_t *xr = x_tab + row * n_words + wa;
+                uint64_t *zr = z_tab + row * n_words + wa;
+                uint64_t xv = (*xr & ba) ? 1ULL : 0ULL;
+                uint64_t zv = (*zr & ba) ? 1ULL : 0ULL;
+                r_tab[row] ^= (uint8_t)(xv & zv);
+                if (xv != zv) {
+                    *xr ^= ba;
+                    *zr ^= ba;
+                }
+            }
+        } else if (code == 1) { /* S */
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                uint64_t *xr = x_tab + row * n_words + wa;
+                uint64_t *zr = z_tab + row * n_words + wa;
+                uint64_t xv = (*xr & ba) ? 1ULL : 0ULL;
+                uint64_t zv = (*zr & ba) ? 1ULL : 0ULL;
+                r_tab[row] ^= (uint8_t)(xv & zv);
+                if (xv) *zr ^= ba;
+            }
+        } else if (code == 2) { /* SDG */
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                uint64_t *xr = x_tab + row * n_words + wa;
+                uint64_t *zr = z_tab + row * n_words + wa;
+                uint64_t xv = (*xr & ba) ? 1ULL : 0ULL;
+                uint64_t zv = (*zr & ba) ? 1ULL : 0ULL;
+                r_tab[row] ^= (uint8_t)(xv & (zv ^ 1ULL));
+                if (xv) *zr ^= ba;
+            }
+        } else if (code == 3) { /* X */
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                if (z_tab[row * n_words + wa] & ba) r_tab[row] ^= 1;
+            }
+        } else if (code == 4) { /* Y */
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                uint8_t xv = (x_tab[row * n_words + wa] & ba) ? 1 : 0;
+                uint8_t zv = (z_tab[row * n_words + wa] & ba) ? 1 : 0;
+                r_tab[row] ^= (uint8_t)(xv ^ zv);
+            }
+        } else if (code == 5) { /* Z */
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                if (x_tab[row * n_words + wa] & ba) r_tab[row] ^= 1;
+            }
+        } else if (code == 6) { /* CX(a, b) */
+            Py_ssize_t wb = (Py_ssize_t)(b >> 6);
+            uint64_t bb = (uint64_t)1ULL << (b & 63);
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                uint64_t *xrow = x_tab + row * n_words;
+                uint64_t *zrow = z_tab + row * n_words;
+                uint8_t xa = (xrow[wa] & ba) ? 1 : 0;
+                uint8_t za = (zrow[wa] & ba) ? 1 : 0;
+                uint8_t xb = (xrow[wb] & bb) ? 1 : 0;
+                uint8_t zb = (zrow[wb] & bb) ? 1 : 0;
+                r_tab[row] ^= (uint8_t)(xa & zb & (xb ^ za ^ 1));
+                if (xa) xrow[wb] ^= bb;
+                if (zb) zrow[wa] ^= ba;
+            }
+        } else if (code == 7) { /* CZ(a, b) */
+            Py_ssize_t wb = (Py_ssize_t)(b >> 6);
+            uint64_t bb = (uint64_t)1ULL << (b & 63);
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                uint64_t *xrow = x_tab + row * n_words;
+                uint64_t *zrow = z_tab + row * n_words;
+                uint8_t xa = (xrow[wa] & ba) ? 1 : 0;
+                uint8_t za = (zrow[wa] & ba) ? 1 : 0;
+                uint8_t xb = (xrow[wb] & bb) ? 1 : 0;
+                uint8_t zb = (zrow[wb] & bb) ? 1 : 0;
+                r_tab[row] ^= (uint8_t)(xa & xb & (za ^ zb));
+                if (xb) zrow[wa] ^= ba;
+                if (xa) zrow[wb] ^= bb;
+            }
+        } else if (code == 8) { /* SWAP(a, b) */
+            Py_ssize_t wb = (Py_ssize_t)(b >> 6);
+            uint64_t bb = (uint64_t)1ULL << (b & 63);
+            for (Py_ssize_t row = 0; row < n_rows; row++) {
+                uint64_t *xrow = x_tab + row * n_words;
+                uint64_t *zrow = z_tab + row * n_words;
+                uint8_t xa = (xrow[wa] & ba) ? 1 : 0;
+                uint8_t xb = (xrow[wb] & bb) ? 1 : 0;
+                if (xa != xb) { xrow[wa] ^= ba; xrow[wb] ^= bb; }
+                uint8_t za = (zrow[wa] & ba) ? 1 : 0;
+                uint8_t zb = (zrow[wb] & bb) ? 1 : 0;
+                if (za != zb) { zrow[wa] ^= ba; zrow[wb] ^= bb; }
+            }
+        }
+    }
+
+    /* Projective Z-basis measurement sequence */
+    if (!bad_qubit) {
+        for (Py_ssize_t mi = 0; mi < n_meas; mi++) {
+            int32_t q = mq_ptr[mi];
+            if (q < 0 || q >= n_qubits) {
+                bad_qubit = 1;
+                break;
+            }
+            Py_ssize_t wq = (Py_ssize_t)(q >> 6);
+            uint64_t bq = (uint64_t)1ULL << (q & 63);
+            Py_ssize_t p = -1;
+            for (Py_ssize_t row = n_qubits; row < n_rows; row++) {
+                if (x_tab[row * n_words + wq] & bq) {
+                    p = row;
+                    break;
+                }
+            }
+            if (p >= 0) {
+                /* Random outcome: collapse stabilizer p */
+                const uint64_t *xp = x_tab + p * n_words;
+                const uint64_t *zp = z_tab + p * n_words;
+                uint8_t rp = r_tab[p];
+                for (Py_ssize_t row = 0; row < n_rows; row++) {
+                    if (row != p && (x_tab[row * n_words + wq] & bq)) {
+                        chp_rowsum(
+                            x_tab + row * n_words, z_tab + row * n_words, &r_tab[row],
+                            xp, zp, rp, n_words
+                        );
+                    }
+                }
+                Py_ssize_t dest = p - n_qubits;
+                memcpy(x_tab + dest * n_words, xp, (size_t)n_words * sizeof(uint64_t));
+                memcpy(z_tab + dest * n_words, zp, (size_t)n_words * sizeof(uint64_t));
+                r_tab[dest] = rp;
+                memset(x_tab + p * n_words, 0, (size_t)n_words * sizeof(uint64_t));
+                memset(z_tab + p * n_words, 0, (size_t)n_words * sizeof(uint64_t));
+                z_tab[p * n_words + wq] = bq;
+                uint8_t bit = rb_ptr[mi] & 1;
+                r_tab[p] = bit;
+                out_ptr[mi] = bit;
+            } else {
+                /* Deterministic outcome */
+                memset(acc_x, 0, (size_t)n_words * sizeof(uint64_t));
+                memset(acc_z, 0, (size_t)n_words * sizeof(uint64_t));
+                uint8_t acc_r = 0;
+                for (Py_ssize_t row = 0; row < n_qubits; row++) {
+                    if (x_tab[row * n_words + wq] & bq) {
+                        Py_ssize_t stab = row + n_qubits;
+                        chp_rowsum(
+                            acc_x, acc_z, &acc_r,
+                            x_tab + stab * n_words, z_tab + stab * n_words, r_tab[stab], n_words
+                        );
+                    }
+                }
+                out_ptr[mi] = acc_r;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (bad_qubit) {
+        PyErr_SetString(PyExc_ValueError, "Qubit index out of range in clifford_measure_tableau_z.");
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    free(acc_z);
+    free(acc_x);
+    free(r_tab);
+    free(z_tab);
+    free(x_tab);
+    if (out_buf.obj) PyBuffer_Release(&out_buf);
+    if (rb_buf.obj) PyBuffer_Release(&rb_buf);
+    if (mq_buf.obj) PyBuffer_Release(&mq_buf);
+    if (q1_buf.obj) PyBuffer_Release(&q1_buf);
+    if (q0_buf.obj) PyBuffer_Release(&q0_buf);
+    if (g_buf.obj) PyBuffer_Release(&g_buf);
+    return result;
+}
+
+
+
+/*
+ * simulated_bifurcation_ising_batch(J, h, x_batch, y_batch, dt, a0, c0, n_steps, out_spins, out_energies)
+ * Runs B parallel Discrete Simulated Bifurcation (dSB, Goto et al. Science Advances 2021)
+ * quantum-inspired Kerr-oscillator trajectories on an arbitrary-N-spin Ising Hamiltonian
+ * E(s) = -0.5 * s^T J s - h^T s in one GIL-free OpenMP C99 call.
+ */
+static PyObject *simulated_bifurcation_ising_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *j_obj, *h_obj, *x_obj, *y_obj, *spins_obj, *energies_obj;
+    double dt = 0.0, a0 = 1.0, c0 = 1.0;
+    Py_ssize_t n_steps = 0;
+    PyObject *result = NULL;
+    Py_buffer j_buf = {0}, h_buf = {0}, x_buf = {0}, y_buf = {0}, spins_buf = {0}, en_buf = {0};
+    double *sgn_all = NULL;
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(
+            args, "OOOOdddnOO",
+            &j_obj, &h_obj, &x_obj, &y_obj, &dt, &a0, &c0, &n_steps, &spins_obj, &energies_obj)) {
+        return NULL;
+    }
+    if (n_steps < 1 || dt <= 0.0) {
+        PyErr_SetString(PyExc_ValueError, "n_steps must be >= 1 and dt > 0.");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(j_obj, &j_buf, flags) ||
+        PyObject_GetBuffer(h_obj, &h_buf, flags) ||
+        PyObject_GetBuffer(x_obj, &x_buf, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(y_obj, &y_buf, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(spins_obj, &spins_buf, flags | PyBUF_WRITABLE) ||
+        PyObject_GetBuffer(energies_obj, &en_buf, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_float64(&j_buf) || !is_float64(&h_buf) || !is_float64(&x_buf) ||
+        !is_float64(&y_buf) || !is_float64(&en_buf) ||
+        j_buf.ndim != 2 || h_buf.ndim != 1 || x_buf.ndim != 2 || y_buf.ndim != 2 ||
+        spins_buf.ndim != 2 || en_buf.ndim != 1 || spins_buf.itemsize != 1) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffer dtypes or ranks for simulated_bifurcation_ising_batch.");
+        goto cleanup;
+    }
+    Py_ssize_t n = j_buf.shape[0];
+    Py_ssize_t b_cnt = x_buf.shape[0];
+    if (j_buf.shape[1] != n || h_buf.shape[0] != n ||
+        x_buf.shape[1] != n || y_buf.shape[0] != b_cnt || y_buf.shape[1] != n ||
+        spins_buf.shape[0] != b_cnt || spins_buf.shape[1] != n || en_buf.shape[0] != b_cnt) {
+        PyErr_SetString(PyExc_ValueError, "Shape mismatch in simulated_bifurcation_ising_batch.");
+        goto cleanup;
+    }
+
+    sgn_all = (double *)malloc((size_t)(b_cnt * n) * sizeof(double));
+    if (!sgn_all) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+
+    const double *J = (const double *)j_buf.buf;
+    const double *H = (const double *)h_buf.buf;
+    double *X = (double *)x_buf.buf;
+    double *Y = (double *)y_buf.buf;
+    int8_t *SP = (int8_t *)spins_buf.buf;
+    double *EN = (double *)en_buf.buf;
+    double inv_steps = 1.0 / (double)n_steps;
+
+    Py_BEGIN_ALLOW_THREADS
+    {
+        Py_ssize_t b;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (b_cnt >= 2)
+#endif
+        for (b = 0; b < b_cnt; b++) {
+            double *xb = X + b * n;
+            double *yb = Y + b * n;
+            double *sb = sgn_all + b * n;
+            int8_t *spb = SP + b * n;
+
+            for (Py_ssize_t step = 0; step < n_steps; step++) {
+                double ak = a0 * ((double)step * inv_steps);
+                double detune = a0 - ak;
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    sb[i] = (xb[i] >= 0.0) ? 1.0 : -1.0;
+                }
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    const double *j_row = J + i * n;
+                    double field = H[i];
+                    for (Py_ssize_t j = 0; j < n; j++) {
+                        field += j_row[j] * sb[j];
+                    }
+                    double yi = yb[i] + dt * (-detune * xb[i] + c0 * field);
+                    double xi = xb[i] + dt * a0 * yi;
+                    if (xi > 1.0) {
+                        xi = 1.0;
+                        yi = 0.0;
+                    } else if (xi < -1.0) {
+                        xi = -1.0;
+                        yi = 0.0;
+                    }
+                    xb[i] = xi;
+                    yb[i] = yi;
+                }
+            }
+
+            /* Final discrete spin readout and exact Ising energy E = -0.5 s^T J s - h^T s */
+            for (Py_ssize_t i = 0; i < n; i++) {
+                double si = (xb[i] >= 0.0) ? 1.0 : -1.0;
+                sb[i] = si;
+                spb[i] = (si > 0.0) ? (int8_t)1 : (int8_t)-1;
+            }
+            double quad = 0.0;
+            double lin = 0.0;
+            for (Py_ssize_t i = 0; i < n; i++) {
+                const double *j_row = J + i * n;
+                double acc = 0.0;
+                for (Py_ssize_t j = 0; j < n; j++) {
+                    acc += j_row[j] * sb[j];
+                }
+                quad += sb[i] * acc;
+                lin += H[i] * sb[i];
+            }
+            EN[b] = -0.5 * quad - lin;
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    free(sgn_all);
+    if (en_buf.obj) PyBuffer_Release(&en_buf);
+    if (spins_buf.obj) PyBuffer_Release(&spins_buf);
+    if (y_buf.obj) PyBuffer_Release(&y_buf);
+    if (x_buf.obj) PyBuffer_Release(&x_buf);
+    if (h_buf.obj) PyBuffer_Release(&h_buf);
+    if (j_buf.obj) PyBuffer_Release(&j_buf);
+    return result;
+}
+
+
+
+/*
+ * csr_chebyshev_expm_batch(indptr, indices, data, x_mat, coeffs, out_mat)
+ * Computes sum_{k=0}^K coeffs[k] * T_k(A_csr) @ X in a single GIL-free OpenMP C99 call,
+ * where A_csr is a real (N x N) CSR matrix (spectrum in [-1, 1]), X is complex128 (N x D),
+ * and coeffs is complex128 (K+1,). Accelerates sparse CTQW exp(-i t L) X, QSVT, and Krylov
+ * filters across arbitrary graph/Hilbert sizes without O(N^2) dense storage.
+ */
+static PyObject *csr_chebyshev_expm_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *indptr_obj, *indices_obj, *data_obj, *x_obj, *coeffs_obj, *out_obj;
+    PyObject *result = NULL;
+    Py_buffer indptr_buf = {0}, indices_buf = {0}, data_buf = {0};
+    Py_buffer x_buf = {0}, coeffs_buf = {0}, out_buf = {0};
+    double *t_prev = NULL, *t_cur = NULL, *t_next = NULL;
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(
+            args, "OOOOOO",
+            &indptr_obj, &indices_obj, &data_obj, &x_obj, &coeffs_obj, &out_obj)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(indptr_obj, &indptr_buf, flags) ||
+        PyObject_GetBuffer(indices_obj, &indices_buf, flags) ||
+        PyObject_GetBuffer(data_obj, &data_buf, flags) ||
+        PyObject_GetBuffer(x_obj, &x_buf, flags) ||
+        PyObject_GetBuffer(coeffs_obj, &coeffs_buf, flags) ||
+        PyObject_GetBuffer(out_obj, &out_buf, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (indptr_buf.ndim != 1 || indices_buf.ndim != 1 || data_buf.ndim != 1 ||
+        indptr_buf.itemsize != 4 || indices_buf.itemsize != 4 || !is_float64(&data_buf) ||
+        !is_complex128(&x_buf) || !is_complex128(&coeffs_buf) || !is_complex128(&out_buf) ||
+        x_buf.ndim != 2 || coeffs_buf.ndim != 1 || out_buf.ndim != 2 ||
+        overlap(&out_buf, &x_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for csr_chebyshev_expm_batch.");
+        goto cleanup;
+    }
+
+    Py_ssize_t n = indptr_buf.shape[0] - 1;
+    Py_ssize_t nnz = indices_buf.shape[0];
+    Py_ssize_t d = x_buf.shape[1];
+    Py_ssize_t n_coeffs = coeffs_buf.shape[0];
+    if (n < 1 || d < 1 || n_coeffs < 1 || data_buf.shape[0] != nnz ||
+        x_buf.shape[0] != n || out_buf.shape[0] != n || out_buf.shape[1] != d) {
+        PyErr_SetString(PyExc_ValueError, "Shape mismatch in csr_chebyshev_expm_batch.");
+        goto cleanup;
+    }
+
+    size_t mat_bytes = (size_t)(n * d) * 2u * sizeof(double);
+    t_prev = (double *)malloc(mat_bytes);
+    t_cur = (double *)malloc(mat_bytes);
+    t_next = (double *)malloc(mat_bytes);
+    if (!t_prev || !t_cur || !t_next) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+
+    const int32_t *indptr = (const int32_t *)indptr_buf.buf;
+    const int32_t *indices = (const int32_t *)indices_buf.buf;
+    const double *data = (const double *)data_buf.buf;
+    const double *X = (const double *)x_buf.buf;
+    const double *C = (const double *)coeffs_buf.buf;
+    double *OUT = (double *)out_buf.buf;
+
+    Py_BEGIN_ALLOW_THREADS
+    /* k = 0: T_0 = X, OUT = c_0 * T_0 */
+    {
+        double c0r = C[0], c0i = C[1];
+        Py_ssize_t total = n * d;
+        Py_ssize_t idx;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (total >= 4096)
+#endif
+        for (idx = 0; idx < total; idx++) {
+            double xr = X[2 * idx], xi = X[2 * idx + 1];
+            t_prev[2 * idx]     = xr;
+            t_prev[2 * idx + 1] = xi;
+            OUT[2 * idx]     = c0r * xr - c0i * xi;
+            OUT[2 * idx + 1] = c0r * xi + c0i * xr;
+        }
+    }
+
+    /* k = 1: T_1 = A @ T_0, OUT += c_1 * T_1 */
+    if (n_coeffs >= 2) {
+        double c1r = C[2], c1i = C[3];
+        Py_ssize_t row;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (nnz * d >= 8192)
+#endif
+        for (row = 0; row < n; row++) {
+            int32_t start = indptr[row];
+            int32_t end = indptr[row + 1];
+            double *dst = t_cur + (row * d) * 2;
+            double *out_row = OUT + (row * d) * 2;
+            memset(dst, 0, (size_t)d * 2u * sizeof(double));
+            for (int32_t p = start; p < end; p++) {
+                double val = data[p];
+                const double *src = t_prev + ((Py_ssize_t)indices[p] * d) * 2;
+                for (Py_ssize_t j = 0; j < d; j++) {
+                    dst[2 * j]     += val * src[2 * j];
+                    dst[2 * j + 1] += val * src[2 * j + 1];
+                }
+            }
+            for (Py_ssize_t j = 0; j < d; j++) {
+                double tr = dst[2 * j], ti = dst[2 * j + 1];
+                out_row[2 * j]     += c1r * tr - c1i * ti;
+                out_row[2 * j + 1] += c1r * ti + c1i * tr;
+            }
+        }
+    }
+
+    /* k = 2..K: T_next = 2 * A @ T_cur - T_prev, OUT += c_k * T_next */
+    for (Py_ssize_t k = 2; k < n_coeffs; k++) {
+        double ckr = C[2 * k], cki = C[2 * k + 1];
+        Py_ssize_t row;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (nnz * d >= 8192)
+#endif
+        for (row = 0; row < n; row++) {
+            int32_t start = indptr[row];
+            int32_t end = indptr[row + 1];
+            double *dst = t_next + (row * d) * 2;
+            const double *prv = t_prev + (row * d) * 2;
+            double *out_row = OUT + (row * d) * 2;
+            for (Py_ssize_t j = 0; j < d; j++) {
+                dst[2 * j]     = -prv[2 * j];
+                dst[2 * j + 1] = -prv[2 * j + 1];
+            }
+            for (int32_t p = start; p < end; p++) {
+                double val2 = 2.0 * data[p];
+                const double *src = t_cur + ((Py_ssize_t)indices[p] * d) * 2;
+                for (Py_ssize_t j = 0; j < d; j++) {
+                    dst[2 * j]     += val2 * src[2 * j];
+                    dst[2 * j + 1] += val2 * src[2 * j + 1];
+                }
+            }
+            for (Py_ssize_t j = 0; j < d; j++) {
+                double tr = dst[2 * j], ti = dst[2 * j + 1];
+                out_row[2 * j]     += ckr * tr - cki * ti;
+                out_row[2 * j + 1] += ckr * ti + cki * tr;
+            }
+        }
+        double *tmp = t_prev;
+        t_prev = t_cur;
+        t_cur = t_next;
+        t_next = tmp;
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    free(t_next);
+    free(t_cur);
+    free(t_prev);
+    if (out_buf.obj) PyBuffer_Release(&out_buf);
+    if (coeffs_buf.obj) PyBuffer_Release(&coeffs_buf);
+    if (x_buf.obj) PyBuffer_Release(&x_buf);
+    if (data_buf.obj) PyBuffer_Release(&data_buf);
+    if (indices_buf.obj) PyBuffer_Release(&indices_buf);
+    if (indptr_buf.obj) PyBuffer_Release(&indptr_buf);
+    return result;
+}
+
+
+
+static inline int ctz_u64(uint64_t x)
+{
+    int c = 0;
+    while ((x & 1ULL) == 0ULL) {
+        x >>= 1;
+        c++;
+    }
+    return c;
+}
+
+/*
+ * ising_cost_diag_batch(J, h, offset, out_cost)
+ * Computes C(z) = offset + sum_i h_i s_i + sum_{i<j} J_{ij} s_i s_j for all 2^n states
+ * (s_q = 1 - 2*((z >> q) & 1)) via chunked OpenMP Gray-code incremental local-field updates.
+ * Zero O(n*2^n) temporary allocation and O(n_lo) FMA ops per state.
+ */
+static PyObject *ising_cost_diag_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *j_obj, *h_obj, *out_obj;
+    double offset = 0.0;
+    PyObject *result = NULL;
+    Py_buffer j_buf = {0}, h_buf = {0}, out_buf = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (!PyArg_ParseTuple(args, "OOdO", &j_obj, &h_obj, &offset, &out_obj)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(j_obj, &j_buf, flags) ||
+        PyObject_GetBuffer(h_obj, &h_buf, flags) ||
+        PyObject_GetBuffer(out_obj, &out_buf, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_float64(&j_buf) || !is_float64(&h_buf) || !is_float64(&out_buf) ||
+        j_buf.ndim != 2 || h_buf.ndim != 1 || out_buf.ndim != 1) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffer types or ranks for ising_cost_diag_batch.");
+        goto cleanup;
+    }
+    Py_ssize_t n = h_buf.shape[0];
+    if (n < 1 || n > 26 || j_buf.shape[0] != n || j_buf.shape[1] != n ||
+        out_buf.shape[0] != ((Py_ssize_t)1 << n)) {
+        PyErr_SetString(PyExc_ValueError, "Shape mismatch or unsupported n (1..26) in ising_cost_diag_batch.");
+        goto cleanup;
+    }
+
+    const double *J = (const double *)j_buf.buf;
+    const double *H = (const double *)h_buf.buf;
+    double *OUT = (double *)out_buf.buf;
+
+    int n_hi = (n > 8) ? 8 : (int)n;
+    int n_lo = (int)n - n_hi;
+    Py_ssize_t num_chunks = (Py_ssize_t)1 << n_hi;
+    Py_ssize_t chunk_len = (Py_ssize_t)1 << n_lo;
+
+    Py_BEGIN_ALLOW_THREADS
+    {
+        Py_ssize_t chunk;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (num_chunks >= 8 && n >= 12)
+#endif
+        for (chunk = 0; chunk < num_chunks; chunk++) {
+            double s[28];
+            double field[28];
+            Py_ssize_t z_base = chunk << n_lo;
+            for (int q = 0; q < (int)n; q++) {
+                s[q] = ((z_base >> q) & 1) ? -1.0 : 1.0;
+            }
+            /* Initial energy and local fields for low bits [0..n_lo-1] */
+            double energy = offset;
+            for (int i = 0; i < (int)n; i++) {
+                energy += H[i] * s[i];
+                for (int j = i + 1; j < (int)n; j++) {
+                    energy += J[i * n + j] * s[i] * s[j];
+                }
+            }
+            for (int i = 0; i < n_lo; i++) {
+                double f = H[i];
+                const double *j_row = J + i * n;
+                for (int j = 0; j < (int)n; j++) {
+                    if (j != i) {
+                        f += j_row[j] * s[j];
+                    }
+                }
+                field[i] = f;
+            }
+            OUT[z_base] = energy;
+
+            /* Gray-code walk over all 2^n_lo low-bit assignments: 1 bit flip per step */
+            for (Py_ssize_t g = 1; g < chunk_len; g++) {
+                int bit = ctz_u64((uint64_t)g);
+                Py_ssize_t gray = g ^ (g >> 1);
+                double s_old = s[bit];
+                double s_new = -s_old;
+                s[bit] = s_new;
+                energy += (s_new - s_old) * field[bit];
+                OUT[z_base | gray] = energy;
+                double delta_s = s_new - s_old; /* +/- 2.0 */
+                const double *j_b = J + bit * n;
+                for (int q = 0; q < n_lo; q++) {
+                    if (q != bit) {
+                        field[q] += delta_s * j_b[q];
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    if (out_buf.obj) PyBuffer_Release(&out_buf);
+    if (h_buf.obj) PyBuffer_Release(&h_buf);
+    if (j_buf.obj) PyBuffer_Release(&j_buf);
+    return result;
+}
+
+
+/*
+ * fwht_real_batch(data, normalize)
+ * In-place L1-cache-blocked OpenMP Fast Walsh-Hadamard Transform across (B, 2^n) float64 rows.
+ * normalize: 0 = unnormalized, 1 = unitary (1/sqrt(2^n)), 2 = inverse/Walsh spectrum (1/2^n).
+ */
+static void fwht_real_row(double *row, Py_ssize_t dim, int normalize)
+{
+    /* Stage 1: L1-resident cache-blocked butterflies up to block size 1024 (8 KB) */
+    const Py_ssize_t l1_block = (dim < 1024) ? dim : 1024;
+    Py_ssize_t n_blocks = dim / l1_block;
+    Py_ssize_t b;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(dim >= 16384)
+#endif
+    for (b = 0; b < n_blocks; b++) {
+        double *ptr = row + b * l1_block;
+        for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                double *a = ptr + i;
+                double *c = a + len;
+                for (Py_ssize_t j = 0; j < len; j++) {
+                    double u = a[j];
+                    double v = c[j];
+                    a[j] = u + v;
+                    c[j] = u - v;
+                }
+            }
+        }
+    }
+    /* Stage 2: Outer stride stages (>= 1024) */
+    for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
+        Py_ssize_t step = len << 1;
+        Py_ssize_t num_pairs = dim / step;
+        Py_ssize_t p;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(dim >= 16384 && num_pairs >= 4)
+#endif
+        for (p = 0; p < num_pairs; p++) {
+            double *a = row + p * step;
+            double *c = a + len;
+            for (Py_ssize_t j = 0; j < len; j++) {
+                double u = a[j];
+                double v = c[j];
+                a[j] = u + v;
+                c[j] = u - v;
+            }
+        }
+    }
+    if (normalize == 1 || normalize == 2) {
+        double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
+        Py_ssize_t i;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(dim >= 16384)
+#endif
+        for (i = 0; i < dim; i++) {
+            row[i] *= scale;
+        }
+    }
+}
+
+static PyObject *fwht_real_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *data_obj;
+    int normalize = 0;
+    PyObject *result = NULL;
+    Py_buffer buf = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "O|i", &data_obj, &normalize)) {
+        return NULL;
+    }
+    if (normalize < 0 || normalize > 2) {
+        PyErr_SetString(PyExc_ValueError, "normalize must be 0, 1, or 2.");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(data_obj, &buf, flags)) {
+        return NULL;
+    }
+    if (!is_float64(&buf) || (buf.ndim != 1 && buf.ndim != 2)) {
+        PyErr_SetString(PyExc_ValueError, "fwht_real_batch requires 1D or 2D contiguous float64 buffer.");
+        goto cleanup;
+    }
+    Py_ssize_t rows = (buf.ndim == 2) ? buf.shape[0] : 1;
+    Py_ssize_t dim = (buf.ndim == 2) ? buf.shape[1] : buf.shape[0];
+    if (dim < 1 || (dim & (dim - 1)) != 0) {
+        PyErr_SetString(PyExc_ValueError, "Last dimension must be a positive power of 2.");
+        goto cleanup;
+    }
+    double *data = (double *)buf.buf;
+
+    Py_BEGIN_ALLOW_THREADS
+    if (rows == 1) {
+        fwht_real_row(data, dim, normalize);
+    } else {
+        Py_ssize_t r;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(rows >= 2 && dim >= 256)
+#endif
+        for (r = 0; r < rows; r++) {
+            double *row = data + r * dim;
+            const Py_ssize_t l1_block = (dim < 1024) ? dim : 1024;
+            for (Py_ssize_t b = 0; b < dim; b += l1_block) {
+                double *ptr = row + b;
+                for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
+                    Py_ssize_t step = len << 1;
+                    for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                        double *a = ptr + i;
+                        double *c = a + len;
+                        for (Py_ssize_t j = 0; j < len; j++) {
+                            double u = a[j];
+                            double v = c[j];
+                            a[j] = u + v;
+                            c[j] = u - v;
+                        }
+                    }
+                }
+            }
+            for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
+                Py_ssize_t step = len << 1;
+                for (Py_ssize_t i = 0; i < dim; i += step) {
+                    double *a = row + i;
+                    double *c = a + len;
+                    for (Py_ssize_t j = 0; j < len; j++) {
+                        double u = a[j];
+                        double v = c[j];
+                        a[j] = u + v;
+                        c[j] = u - v;
+                    }
+                }
+            }
+            if (normalize == 1 || normalize == 2) {
+                double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
+                for (Py_ssize_t i = 0; i < dim; i++) {
+                    row[i] *= scale;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    if (buf.obj) PyBuffer_Release(&buf);
+    return result;
+}
+
+/*
+ * fwht_complex_batch(data, normalize)
+ * In-place L1-cache-blocked OpenMP Complex Fast Walsh-Hadamard Transform (H^n |psi>)
+ * across (B, 2^n) complex128 statevectors.
+ * normalize: 0 = unnormalized, 1 = unitary (1/sqrt(2^n)), 2 = inverse (1/2^n).
+ */
+static void fwht_complex_row(double *row, Py_ssize_t dim, int normalize)
+{
+    const Py_ssize_t l1_block = (dim < 512) ? dim : 512; /* 512 complex128 = 8 KB L1 */
+    Py_ssize_t n_blocks = dim / l1_block;
+    Py_ssize_t b;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(dim >= 8192)
+#endif
+    for (b = 0; b < n_blocks; b++) {
+        double *ptr = row + 2 * b * l1_block;
+        for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                double *a = ptr + 2 * i;
+                double *c = a + 2 * len;
+                for (Py_ssize_t j = 0; j < len; j++) {
+                    double ur = a[2 * j], ui = a[2 * j + 1];
+                    double vr = c[2 * j], vi = c[2 * j + 1];
+                    a[2 * j] = ur + vr;
+                    a[2 * j + 1] = ui + vi;
+                    c[2 * j] = ur - vr;
+                    c[2 * j + 1] = ui - vi;
+                }
+            }
+        }
+    }
+    for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
+        Py_ssize_t step = len << 1;
+        Py_ssize_t num_pairs = dim / step;
+        Py_ssize_t p;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(dim >= 8192 && num_pairs >= 4)
+#endif
+        for (p = 0; p < num_pairs; p++) {
+            double *a = row + 2 * p * step;
+            double *c = a + 2 * len;
+            for (Py_ssize_t j = 0; j < len; j++) {
+                double ur = a[2 * j], ui = a[2 * j + 1];
+                double vr = c[2 * j], vi = c[2 * j + 1];
+                a[2 * j] = ur + vr;
+                a[2 * j + 1] = ui + vi;
+                c[2 * j] = ur - vr;
+                c[2 * j + 1] = ui - vi;
+            }
+        }
+    }
+    if (normalize == 1 || normalize == 2) {
+        double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
+        Py_ssize_t n2 = 2 * dim;
+        Py_ssize_t i;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(dim >= 8192)
+#endif
+        for (i = 0; i < n2; i++) {
+            row[i] *= scale;
+        }
+    }
+}
+
+static PyObject *fwht_complex_batch(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *data_obj;
+    int normalize = 1;
+    PyObject *result = NULL;
+    Py_buffer buf = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT | PyBUF_WRITABLE;
+
+    if (!PyArg_ParseTuple(args, "O|i", &data_obj, &normalize)) {
+        return NULL;
+    }
+    if (normalize < 0 || normalize > 2) {
+        PyErr_SetString(PyExc_ValueError, "normalize must be 0, 1, or 2.");
+        return NULL;
+    }
+    if (PyObject_GetBuffer(data_obj, &buf, flags)) {
+        return NULL;
+    }
+    if (!is_complex128(&buf) || (buf.ndim != 1 && buf.ndim != 2)) {
+        PyErr_SetString(PyExc_ValueError, "fwht_complex_batch requires 1D or 2D contiguous complex128 buffer.");
+        goto cleanup;
+    }
+    Py_ssize_t rows = (buf.ndim == 2) ? buf.shape[0] : 1;
+    Py_ssize_t dim = (buf.ndim == 2) ? buf.shape[1] : buf.shape[0];
+    if (dim < 1 || (dim & (dim - 1)) != 0) {
+        PyErr_SetString(PyExc_ValueError, "Last dimension must be a positive power of 2.");
+        goto cleanup;
+    }
+    double *data = (double *)buf.buf;
+
+    Py_BEGIN_ALLOW_THREADS
+    if (rows == 1) {
+        fwht_complex_row(data, dim, normalize);
+    } else {
+        Py_ssize_t r;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(rows >= 2 && dim >= 256)
+#endif
+        for (r = 0; r < rows; r++) {
+            double *row = data + 2 * r * dim;
+            const Py_ssize_t l1_block = (dim < 512) ? dim : 512;
+            for (Py_ssize_t b = 0; b < dim; b += l1_block) {
+                double *ptr = row + 2 * b;
+                for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
+                    Py_ssize_t step = len << 1;
+                    for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                        double *a = ptr + 2 * i;
+                        double *c = a + 2 * len;
+                        for (Py_ssize_t j = 0; j < len; j++) {
+                            double ur = a[2 * j], ui = a[2 * j + 1];
+                            double vr = c[2 * j], vi = c[2 * j + 1];
+                            a[2 * j] = ur + vr;
+                            a[2 * j + 1] = ui + vi;
+                            c[2 * j] = ur - vr;
+                            c[2 * j + 1] = ui - vi;
+                        }
+                    }
+                }
+            }
+            for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
+                Py_ssize_t step = len << 1;
+                for (Py_ssize_t i = 0; i < dim; i += step) {
+                    double *a = row + 2 * i;
+                    double *c = a + 2 * len;
+                    for (Py_ssize_t j = 0; j < len; j++) {
+                        double ur = a[2 * j], ui = a[2 * j + 1];
+                        double vr = c[2 * j], vi = c[2 * j + 1];
+                        a[2 * j] = ur + vr;
+                        a[2 * j + 1] = ui + vi;
+                        c[2 * j] = ur - vr;
+                        c[2 * j + 1] = ui - vi;
+                    }
+                }
+            }
+            if (normalize == 1 || normalize == 2) {
+                double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
+                Py_ssize_t n2 = 2 * dim;
+                for (Py_ssize_t i = 0; i < n2; i++) {
+                    row[i] *= scale;
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    if (buf.obj) PyBuffer_Release(&buf);
+    return result;
+}
+
 static PyMethodDef methods[] = {
     {"apply_two_qubit_batch", apply_two_qubit_batch, METH_VARARGS,
      "Apply an arbitrary 2-qubit 4x4 gate in-place to finite complex128 buffers."},
@@ -6496,6 +9617,34 @@ static PyMethodDef methods[] = {
      "Single-call C99 MPS Pauli transfer-matrix contraction E' = sum P_st A_s^H E A_t."},
     {"mps_transfer_right", mps_transfer_right, METH_VARARGS,
      "Single-call C99 MPS right-environment Pauli transfer contraction E' = sum P_st A_s E A_t^H."},
+    {"mps_pauli_expectation_batch", mps_pauli_expectation_batch, METH_VARARGS,
+     "Single-call C99/OpenMP batched multi-term Pauli expectation evaluation on an N-site MPS."},
+    {"fwht_real_batch", fwht_real_batch, METH_VARARGS,
+     "In-place L1-cache-blocked OpenMP C99 Fast Walsh-Hadamard Transform across (B, 2^n) float64 arrays."},
+    {"fwht_complex_batch", fwht_complex_batch, METH_VARARGS,
+     "In-place L1-cache-blocked OpenMP C99 Complex Fast Walsh-Hadamard Transform H^n |psi> across (B, 2^n) complex128 states."},
+    {"ising_cost_diag_batch", ising_cost_diag_batch, METH_VARARGS,
+     "Chunked OpenMP Gray-code incremental C99 Ising/QUBO cost-diagonal evaluator in zero temporary memory."},
+    {"csr_chebyshev_expm_batch", csr_chebyshev_expm_batch, METH_VARARGS,
+     "Fused GIL-free OpenMP C99 sparse-CSR Chebyshev recurrence sum_k c_k T_k(A) X across arbitrary graph/Hilbert dimensions."},
+    {"simulated_bifurcation_ising_batch", simulated_bifurcation_ising_batch, METH_VARARGS,
+     "GIL-free OpenMP C99 Discrete Simulated Bifurcation (dSB) solver across arbitrary-N Ising/QUBO spins."},
+    {"qaoa_ising_adjoint_grad", qaoa_ising_adjoint_grad, METH_VARARGS,
+     "Exact O(p*2^n) GIL-free OpenMP C99 reverse-mode adjoint gradient engine for p-layer QAOA Ising circuits."},
+    {"qaoa_ising_layer_batch", qaoa_ising_layer_batch, METH_VARARGS,
+     "Fused GIL-free OpenMP C99 p-layer QAOA Ising cost-phase + n-qubit X-mixer evolution and exact energy evaluation."},
+    {"shadow_pauli_expectation_batch", shadow_pauli_expectation_batch, METH_VARARGS,
+     "GIL-free OpenMP C99 Classical Shadows Median-of-Means Pauli expectation estimator across arbitrary N qubits."},
+    {"nqs_rbm_local_energy_batch", nqs_rbm_local_energy_batch, METH_VARARGS,
+     "O(B*T*k*H) incremental GIL-free OpenMP C99 NQS Complex-RBM local energy evaluation."},
+    {"clifford_measure_tableau_z", clifford_measure_tableau_z, METH_VARARGS,
+     "GIL-free 64-bit word-packed Aaronson-Gottesman CHP stabilizer simulation and Z-basis measurement across arbitrary N qubits."},
+    {"clifford_propagate_tape", clifford_propagate_tape, METH_VARARGS, "GIL-free 64-bit word-packed Clifford symplectic propagation across arbitrary N qubits."},
+    {"mps_local_expectation", mps_local_expectation, METH_VARARGS, "Exact <bra|O_wires|ket> for 1-site or adjacent 2-site operator across N-site MPS."},
+    {"mps_mpo_heff_matvec", mps_mpo_heff_matvec, METH_VARARGS,
+     "Fused 4-stage GIL-free OpenMP C99 2-site DMRG/TDVP effective Hamiltonian matvec across arbitrary qubits."},
+    {"mps_overlap", mps_overlap, METH_VARARGS,
+     "Single-call C99 exact MPS-MPS inner product <phi|psi> across arbitrary qubit counts."},
     {"kernel_capabilities", kernel_capabilities, METH_NOARGS,
      "Return active SIMD and OpenMP capabilities of the compiled CPU kernel."},
     {NULL, NULL, 0, NULL},

@@ -244,3 +244,83 @@ def _gaussian(ctx, q, k, v, mask):
             weights = weights / xp.where(live, mass, 1)
             outputs.append(ctx.einsum("bhij,bhjv->bhiv", weights, v))
     return ctx.cat(outputs, axis=2)
+
+
+class QuantumNystromSpectralAttention:
+    """Linear-time O(L * m * d) Quantum-Inspired Nyström Landmark Spectral Attention.
+
+    Approximates full O(L^2 d) positive-definite kernel / softmax attention via m << L
+    landmark tokens using SVD-stabilized Moore-Penrose pseudoinverse Nyström factorization:
+
+    ``K_hat = K_{Q, M} K_{M, M}^+ K_{M, K}``
+
+    Enforces exact row-stochastic normalization (``sum_j A_{ij} = 1``) and collapses
+    identically to exact full attention when ``m == L`` or the kernel rank <= m.
+    """
+
+    def __init__(self, num_landmarks: int = 32, *, rcond: float = 1e-6) -> None:
+        if num_landmarks < 2:
+            raise ValueError("num_landmarks must be >= 2.")
+        self.num_landmarks = int(num_landmarks)
+        self.rcond = float(rcond)
+
+    @staticmethod
+    def _exp_kernel(a: np.ndarray, b: np.ndarray, inv_sqrt_d: float) -> np.ndarray:
+        logits = (a @ b.T) * inv_sqrt_d
+        shift = float(np.max(logits))
+        return np.exp(logits - shift)
+
+    def forward_exact(self, q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """Reference exact O(L^2 d) softmax attention for error certification."""
+        q_a = np.asarray(q, dtype=np.float64)
+        k_a = np.asarray(k, dtype=np.float64)
+        v_a = np.asarray(v, dtype=np.float64)
+        inv_s = 1.0 / math.sqrt(float(q_a.shape[-1]))
+        logits = (q_a @ k_a.T) * inv_s
+        logits = logits - np.max(logits, axis=-1, keepdims=True)
+        w = np.exp(logits)
+        w = w / np.sum(w, axis=-1, keepdims=True)
+        return w @ v_a
+
+    def forward(self, q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """Compute O(L * m * d) Nyström-factorized spectral attention."""
+        q_a = np.asarray(q, dtype=np.float64)
+        k_a = np.asarray(k, dtype=np.float64)
+        v_a = np.asarray(v, dtype=np.float64)
+        seq_len, d = q_a.shape
+        m = min(self.num_landmarks, seq_len)
+        inv_s = 1.0 / math.sqrt(float(d))
+
+        if m == seq_len:
+            q_land, k_land = q_a, k_a
+        else:
+            # Segment-averaged landmarks (Nyströmformer)
+            idx_splits = np.array_split(np.arange(seq_len), m)
+            q_land = np.stack([np.mean(q_a[s], axis=0) for s in idx_splits], axis=0)
+            k_land = np.stack([np.mean(k_a[s], axis=0) for s in idx_splits], axis=0)
+
+        # Shift all three blocks by a common max logit for exact scale consistency
+        l_qm = (q_a @ k_land.T) * inv_s
+        l_mm = (q_land @ k_land.T) * inv_s
+        l_mk = (q_land @ k_a.T) * inv_s
+        max_l = max(float(np.max(l_qm)), float(np.max(l_mm)), float(np.max(l_mk)))
+
+        k_qm = np.exp(l_qm - max_l)
+        k_mm = np.exp(l_mm - max_l)
+        k_mk = np.exp(l_mk - max_l)
+
+        # SVD-stabilized Moore-Penrose pseudoinverse K_{MM}^+
+        u_s, s_s, vt_s = np.linalg.svd(k_mm, full_matrices=False)
+        cutoff = self.rcond * float(s_s[0]) if s_s.size > 0 else 0.0
+        s_inv = np.where(s_s > cutoff, 1.0 / np.maximum(s_s, 1e-30), 0.0)
+        k_mm_pinv = (vt_s.T * s_inv[None, :]) @ u_s.T
+
+        # O(L m d) right-to-left associative contraction: K_qm @ (K_mm^+ @ (K_mk @ V))
+        kv = k_mk @ v_a
+        mid = k_mm_pinv @ kv
+        num = k_qm @ mid
+        # Row normalization denominator: K_qm @ (K_mm^+ @ (K_mk @ 1))
+        ones = np.ones((k_a.shape[0], 1), dtype=np.float64)
+        denom = k_qm @ (k_mm_pinv @ (k_mk @ ones))
+        denom = np.maximum(denom, 1e-12)
+        return num / denom

@@ -49,6 +49,11 @@ __all__ = [
     "QuantumCreditRiskResult",
     "build_vasicek_credit_circuit",
     "QuantumCreditRiskEstimator",
+    "HestonCOSParams",
+    "HestonCOSQuote",
+    "HestonCOSPricer",
+    "CVAResult",
+    "QuantumCVAEngine",
 ]
 
 
@@ -339,4 +344,300 @@ class QuantumCreditRiskEstimator:
             quantum_speedup_ratio=speedup,
             num_qubits=circ.num_qubits,
             factor_qubits=self.factor_qubits,
+        )
+
+
+@dataclass(frozen=True)
+class HestonCOSParams:
+    """Parameters for the Heston stochastic volatility model."""
+
+    v0: float = 0.04
+    kappa: float = 1.5
+    theta: float = 0.04
+    sigma_v: float = 0.3
+    rho: float = -0.7
+    r: float = 0.03
+    q: float = 0.0
+
+
+@dataclass(frozen=True)
+class HestonCOSQuote:
+    """European option price and analytical Greeks from the Fang-Oosterlee COS method."""
+
+    price: float
+    delta: float
+    gamma: float
+    vega: float
+    option_type: str
+    n_terms: int
+
+
+class HestonCOSPricer:
+    """Exponentially convergent Fourier-COS Heston stochastic volatility pricer.
+
+    Implements the Fang & Oosterlee (2008) COS expansion with the numerically stable
+    Albrecher et al. (2007) "Little Heston Trap" characteristic function, yielding
+    machine-precision European option prices and exact analytical COS Greeks (Delta,
+    Gamma, Vega).
+    """
+
+    def __init__(
+        self, params: HestonCOSParams, n_terms: int = 128, truncation_l: float = 12.0
+    ) -> None:
+        if params.v0 <= 0.0 or params.kappa <= 0.0 or params.theta <= 0.0:
+            raise ValidationError("v0, kappa, and theta must be strictly positive.")
+        if params.sigma_v < 0.0 or not (-1.0 < params.rho < 1.0):
+            raise ValidationError("sigma_v must be >= 0 and rho must lie in (-1, 1).")
+        if n_terms < 16:
+            raise ValidationError("n_terms must be >= 16.")
+        self.params = params
+        self.n_terms = int(n_terms)
+        self.truncation_l = float(truncation_l)
+
+    def _char_func_and_b(self, u: np.ndarray, T: float) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate Heston log-return characteristic function phi(u) and B(u, T)."""
+        p = self.params
+        iu = 1j * u
+        if p.sigma_v < 1e-10:
+            # Exact deterministic variance limit: int_0^T v(t) dt
+            int_v = p.theta * T + (p.v0 - p.theta) * (1.0 - math.exp(-p.kappa * T)) / p.kappa
+            b_u = -0.5 * (u * u + iu) * (1.0 - math.exp(-p.kappa * T)) / p.kappa
+            c_u = iu * (p.r - p.q) * T - 0.5 * (u * u + iu) * (
+                p.theta * T - p.theta * (1.0 - math.exp(-p.kappa * T)) / p.kappa
+            )
+            phi = np.exp(iu * (p.r - p.q) * T - 0.5 * (u * u + iu) * int_v)
+            return phi, b_u
+
+        sig2 = p.sigma_v * p.sigma_v
+        alpha = p.kappa - p.rho * p.sigma_v * iu
+        d = np.sqrt(alpha * alpha + (u * u + iu) * sig2)
+        g = (alpha - d) / (alpha + d)
+        exp_dt = np.exp(-d * T)
+        one_minus_ge = 1.0 - g * exp_dt
+        one_minus_g = 1.0 - g
+        c_u = iu * (p.r - p.q) * T + (p.kappa * p.theta / sig2) * (
+            (alpha - d) * T - 2.0 * np.log(one_minus_ge / one_minus_g)
+        )
+        b_u = ((alpha - d) / sig2) * ((1.0 - exp_dt) / one_minus_ge)
+        phi = np.exp(c_u + b_u * p.v0)
+        return phi, b_u
+
+    def _truncation_bounds(self, x: float, T: float) -> tuple[float, float]:
+        p = self.params
+        ek = math.exp(-p.kappa * T)
+        c1 = (p.r - p.q) * T + (1.0 - ek) * (p.theta - p.v0) / (2.0 * p.kappa) - 0.5 * p.theta * T
+        sig = p.sigma_v
+        sig2 = sig * sig
+        k = p.kappa
+        c2 = (1.0 / (8.0 * k**3)) * (
+            sig * T * k * ek * (p.v0 - p.theta) * (8.0 * k * p.rho - 4.0 * sig)
+            + k * p.rho * sig * (1.0 - ek) * (16.0 * p.theta - 8.0 * p.v0)
+            + 2.0 * p.theta * k * T * (-4.0 * k * p.rho * sig + sig2 + 4.0 * k * k)
+            + sig2 * ((p.theta - 2.0 * p.v0) * ek * ek + p.theta * (6.0 * ek - 7.0) + 2.0 * p.v0)
+            + 8.0 * k * k * (p.v0 - p.theta) * (1.0 - ek)
+        )
+        spread = self.truncation_l * math.sqrt(max(abs(c2), 1e-8))
+        return x + c1 - spread, x + c1 + spread
+
+    @staticmethod
+    def _chi_psi(
+        k_idx: np.ndarray, a: float, b: float, c: float, d: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        u = k_idx * (math.pi / (b - a))
+        ca = u * (c - a)
+        da = u * (d - a)
+        ed = math.exp(d)
+        ec = math.exp(c)
+        chi = (np.cos(da) * ed - np.cos(ca) * ec + u * np.sin(da) * ed - u * np.sin(ca) * ec) / (
+            1.0 + u * u
+        )
+        psi = np.empty_like(u)
+        psi[0] = d - c
+        psi[1:] = (np.sin(da[1:]) - np.sin(ca[1:])) / u[1:]
+        return chi, psi
+
+    def price(
+        self,
+        spot: float,
+        strike: float,
+        maturity: float,
+        option_type: str = "call",
+    ) -> HestonCOSQuote:
+        """Price a European call or put and compute exact analytical COS Delta, Gamma, and Vega."""
+        if spot <= 0.0 or strike <= 0.0 or maturity <= 0.0:
+            raise ValidationError("spot, strike, and maturity must be strictly positive.")
+        opt = option_type.lower().strip()
+        if opt not in ("call", "put"):
+            raise ValidationError("option_type must be 'call' or 'put'.")
+
+        x = math.log(spot / strike)
+        a, b = self._truncation_bounds(x, maturity)
+        k_idx = np.arange(self.n_terms, dtype=np.float64)
+        u = k_idx * (math.pi / (b - a))
+
+        # Bounded put COS expansion on [a, 0] (Fang & Oosterlee 2008 Remark 3.1) avoids
+        # exp(b) amplification at large b and guarantees machine-precision put-call parity.
+        chi, psi = self._chi_psi(k_idx, a, b, a, 0.0)
+        v_k = (2.0 / (b - a)) * strike * (-chi + psi)
+
+        phi, b_u = self._char_func_and_b(u, maturity)
+        e_phase = np.exp(1j * u * (x - a))
+        base = phi * e_phase
+
+        weights = np.ones(self.n_terms, dtype=np.float64)
+        weights[0] = 0.5
+        disc_r = math.exp(-self.params.r * maturity)
+        disc_q = math.exp(-self.params.q * maturity)
+
+        put_price = float(disc_r * np.sum(weights * np.real(base) * v_k))
+        put_delta = float(disc_r * np.sum(weights * np.real(base * (1j * u)) * v_k) / spot)
+        gamma_val = float(
+            disc_r * np.sum(weights * np.real(base * (-u * u - 1j * u)) * v_k) / (spot * spot)
+        )
+        vega_val = float(
+            disc_r * 2.0 * math.sqrt(self.params.v0) * np.sum(weights * np.real(base * b_u) * v_k)
+        )
+        if opt == "call":
+            price_val = put_price + spot * disc_q - strike * disc_r
+            delta_val = put_delta + disc_q
+        else:
+            price_val = put_price
+            delta_val = put_delta
+        return HestonCOSQuote(
+            price=max(0.0, price_val),
+            delta=delta_val,
+            gamma=gamma_val,
+            vega=vega_val,
+            option_type=opt,
+            n_terms=self.n_terms,
+        )
+
+
+@dataclass(frozen=True)
+class CVAResult:
+    """Counterparty Credit Valuation Adjustment (CVA/DVA) and exposure profile summary."""
+
+    unilateral_cva: float
+    dva: float
+    bilateral_cva: float
+    wrong_way_risk_addon: float
+    peak_epe: float
+    peak_pfe_95: float
+    time_grid: np.ndarray
+    epe_profile: np.ndarray
+    pfe_95_profile: np.ndarray
+
+
+class QuantumCVAEngine:
+    """Multi-horizon derivative exposure & Wrong-Way Risk CVA/DVA engine.
+
+    Combines Heston stochastic volatility dynamics with a Gaussian-copula Wrong-Way Risk
+    (WWR) counterparty default intensity model to compute Expected Positive Exposure (EPE),
+    95% Potential Future Exposure (PFE), unilateral CVA, DVA, and bilateral CVA.
+    """
+
+    def __init__(
+        self,
+        heston_params: HestonCOSParams,
+        *,
+        counterparty_hazard: float = 0.025,
+        own_hazard: float = 0.010,
+        lgd: float = 0.60,
+        wwr_rho: float = 0.35,
+    ) -> None:
+        if not (0.0 <= lgd <= 1.0):
+            raise ValidationError("lgd must lie in [0, 1].")
+        if not (-0.99 <= wwr_rho <= 0.99):
+            raise ValidationError("wwr_rho must lie in [-0.99, 0.99].")
+        self.heston = heston_params
+        self.counterparty_hazard = float(counterparty_hazard)
+        self.own_hazard = float(own_hazard)
+        self.lgd = float(lgd)
+        self.wwr_rho = float(wwr_rho)
+
+    def compute_cva(
+        self,
+        spot: float,
+        strike: float,
+        maturity: float,
+        *,
+        n_steps: int = 12,
+        n_paths: int = 2000,
+        seed: int = 42,
+    ) -> CVAResult:
+        """Simulate Heston exposure paths and integrate unilateral/bilateral CVA with WWR."""
+        if n_steps < 2 or n_paths < 100:
+            raise ValidationError("n_steps must be >= 2 and n_paths >= 100.")
+        rng = np.random.default_rng(seed)
+        p = self.heston
+        dt = float(maturity) / float(n_steps)
+        sqrt_dt = math.sqrt(dt)
+        time_grid = np.linspace(dt, float(maturity), n_steps, dtype=np.float64)
+
+        s = np.full(n_paths, float(spot), dtype=np.float64)
+        v = np.full(n_paths, float(p.v0), dtype=np.float64)
+        # Systemic market factor cumulative Z for Wrong-Way Risk correlation
+        z_cum = np.zeros(n_paths, dtype=np.float64)
+
+        epe = np.zeros(n_steps, dtype=np.float64)
+        ene = np.zeros(n_steps, dtype=np.float64)
+        pfe95 = np.zeros(n_steps, dtype=np.float64)
+        wwr_epe = np.zeros(n_steps, dtype=np.float64)
+
+        rho_orth = math.sqrt(max(1.0 - p.rho * p.rho, 0.0))
+
+        for step in range(n_steps):
+            t_cur = float(time_grid[step])
+            z1 = rng.standard_normal(n_paths)
+            z2 = p.rho * z1 + rho_orth * rng.standard_normal(n_paths)
+            v_pos = np.maximum(v, 0.0)
+            s = s * np.exp((p.r - p.q - 0.5 * v_pos) * dt + np.sqrt(v_pos) * sqrt_dt * z1)
+            v = np.maximum(
+                v_pos
+                + p.kappa * (p.theta - v_pos) * dt
+                + p.sigma_v * np.sqrt(v_pos) * sqrt_dt * z2,
+                1e-8,
+            )
+            z_cum += z1 * sqrt_dt
+
+            # Forward-value proxy MTM = S_t - K * exp(-r*(T - t)) (forward / swap-like linear
+            # exposure)
+            rem = max(0.0, float(maturity) - t_cur)
+            mtm = s - float(strike) * math.exp(-p.r * rem)
+            pos_exp = np.maximum(mtm, 0.0)
+            neg_exp = np.maximum(-mtm, 0.0)
+
+            epe[step] = float(np.mean(pos_exp))
+            ene[step] = float(np.mean(neg_exp))
+            pfe95[step] = float(np.quantile(pos_exp, 0.95))
+
+            # Wrong-Way Risk stochastic hazard weight: exp(wwr_rho * z_cum / sqrt(t) - 0.5 *
+            # wwr_rho^2)
+            # Positive wwr_rho increases default probability when market rises (positive exposure).
+            z_std = z_cum / math.sqrt(t_cur)
+            wwr_weight = np.exp(self.wwr_rho * z_std - 0.5 * self.wwr_rho * self.wwr_rho)
+            wwr_weight /= float(np.mean(wwr_weight))
+            wwr_epe[step] = float(np.mean(pos_exp * wwr_weight))
+
+        # Integrate discounted CVA / DVA over survival probability increments
+        t_prev = np.concatenate([[0.0], time_grid[:-1]])
+        dp_cpty = np.exp(-self.counterparty_hazard * t_prev) - np.exp(
+            -self.counterparty_hazard * time_grid
+        )
+        dp_own = np.exp(-self.own_hazard * t_prev) - np.exp(-self.own_hazard * time_grid)
+        disc = np.exp(-p.r * time_grid)
+
+        cva_indep = float(self.lgd * np.sum(disc * epe * dp_cpty))
+        cva_wwr = float(self.lgd * np.sum(disc * wwr_epe * dp_cpty))
+        dva = float(self.lgd * np.sum(disc * ene * dp_own))
+        return CVAResult(
+            unilateral_cva=cva_wwr,
+            dva=dva,
+            bilateral_cva=cva_wwr - dva,
+            wrong_way_risk_addon=cva_wwr - cva_indep,
+            peak_epe=float(np.max(epe)),
+            peak_pfe_95=float(np.max(pfe95)),
+            time_grid=time_grid,
+            epe_profile=epe,
+            pfe_95_profile=pfe95,
         )

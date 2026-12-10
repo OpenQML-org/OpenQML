@@ -319,3 +319,215 @@ class QuantumDiffusionPlan:
         if like is None and backend != "numpy" and _array_backend(rho) == backend:
             like = rho
         return _TensorOps(backend, getattr(like, "real", like))
+
+
+@dataclass(frozen=True)
+class MPSBornMachineResult:
+    """Training summary for Matrix Product State Born Machine (Han et al., PRX 2018)."""
+
+    nll_history: tuple[float, ...]
+    final_nll: float
+    bond_dimensions: tuple[int, ...]
+    num_qubits: int
+
+
+class MPSBornMachine:
+    """Unlimited-qubit Matrix Product State Born Machine (Han et al., Phys. Rev. X 8, 031012, 2018).
+
+    Represents a normalized joint probability distribution over binary strings
+    ``x in {0, 1}^N`` via the Born rule ``p(x) = |<x|psi_MPS>|^2`` with exact partition
+    function ``Z = <psi|psi> = 1`` (maintained in right-canonical QR form):
+    - ``log_prob(samples)``: exact ``O(B * N * chi^2)`` normalized log-likelihood.
+    - ``sample(num_samples)``: exact ``O(N * chi^2)`` autoregressive ancestral sampling
+      (zero MCMC burn-in, zero autocorrelation).
+    - ``fit(samples)``: two-site DMRG-style bond-tensor NLL gradient descent with adaptive SVD.
+    """
+
+    def __init__(
+        self,
+        num_qubits: int,
+        *,
+        bond_dim: int = 8,
+        max_bond_dim: int = 16,
+        cutoff: float = 1e-10,
+        seed: int = 0,
+    ) -> None:
+        self.num_qubits = integer(num_qubits, "num_qubits", 2)
+        self.bond_dim = integer(bond_dim, "bond_dim", 1)
+        self.max_bond_dim = integer(max_bond_dim, "max_bond_dim", 1)
+        self.cutoff = float(cutoff)
+        rng = np.random.default_rng(int(seed))
+        self.cores: list[np.ndarray] = []
+        b_dims = [
+            1
+            if k == 0 or k == self.num_qubits
+            else min(self.bond_dim, 1 << min(k, self.num_qubits - k, 10))
+            for k in range(self.num_qubits + 1)
+        ]
+        for k in range(self.num_qubits):
+            dl, dr = b_dims[k], b_dims[k + 1]
+            # Near-uniform initialization plus small random perturbation
+            core = np.zeros((dl, 2, dr), dtype=np.float64)
+            core[0, :, 0] = 1.0 / math.sqrt(2.0)
+            core += rng.normal(0.0, 0.05, size=(dl, 2, dr))
+            self.cores.append(core)
+        self._right_canonicalize()
+
+    def _right_canonicalize(self) -> None:
+        """Sweep right-to-left via QR so every core k >= 1 is right-isometric and ||psi|| = 1."""
+        for k in range(self.num_qubits - 1, 0, -1):
+            c = self.cores[k]
+            dl, d, dr = c.shape
+            q, r = np.linalg.qr(c.reshape(dl, d * dr).T, mode="reduced")
+            new_dl = q.shape[1]
+            self.cores[k] = q.T.reshape(new_dl, d, dr)
+            self.cores[k - 1] = np.einsum("asd,de->ase", self.cores[k - 1], r.T)
+        nrm = float(np.linalg.norm(self.cores[0]))
+        if nrm > 0.0:
+            self.cores[0] = self.cores[0] / nrm
+
+    def _amplitudes(self, samples: np.ndarray) -> np.ndarray:
+        x = np.asarray(samples, dtype=np.int64)
+        if x.ndim == 1:
+            x = x.reshape(1, -1)
+        if x.shape[1] != self.num_qubits:
+            raise ValidationError(
+                f"Expected samples with {self.num_qubits} bits, got {x.shape[1]}."
+            )
+        x.shape[0]
+        # v has shape (B, chi)
+        v = self.cores[0][0, x[:, 0], :]  # (B, chi_1)
+        for k in range(1, self.num_qubits):
+            ck = self.cores[k]  # (chi_l, 2, chi_r)
+            mats = ck[:, x[:, k], :]  # (chi_l, B, chi_r)
+            v = np.einsum("bl,lbr->br", v, mats)
+        return v[:, 0]
+
+    def log_prob(self, samples: np.ndarray) -> np.ndarray:
+        """Exact normalized log p(x) = log(|<x|psi>|^2) in O(B * N * chi^2)."""
+        amps = self._amplitudes(samples)
+        probs = np.maximum(amps * amps, 1e-300)
+        return np.log(probs)
+
+    def nll(self, samples: np.ndarray) -> float:
+        """Exact mean negative log-likelihood -(1/B) sum log p(x)."""
+        return float(-np.mean(self.log_prob(samples)))
+
+    def sample(self, num_samples: int, *, seed: int = 0) -> np.ndarray:
+        """Exact O(N * chi^2) autoregressive ancestral sampling (zero MCMC burn-in)."""
+        n_samp = integer(num_samples, "num_samples", 1)
+        self._right_canonicalize()
+        rng = np.random.default_rng(int(seed))
+        out = np.empty((n_samp, self.num_qubits), dtype=np.int8)
+        # Because cores[k+1:] are right-isometric, the right environment at site k is I!
+        # Thus p(x_k = s | x_{<k}) = || v_{<k} @ A_k[:, s, :] ||^2 / || v_{<k} ||^2.
+        v = np.ones((n_samp, 1), dtype=np.float64)
+        for k in range(self.num_qubits):
+            c0 = self.cores[k][:, 0, :]  # (chi_l, chi_r)
+            c1 = self.cores[k][:, 1, :]  # (chi_l, chi_r)
+            v0 = v @ c0
+            v1 = v @ c1
+            p0 = np.sum(v0 * v0, axis=1)
+            p1 = np.sum(v1 * v1, axis=1)
+            denom = np.maximum(p0 + p1, 1e-300)
+            prob1 = p1 / denom
+            bits = (rng.random(n_samp) < prob1).astype(np.int8)
+            out[:, k] = bits
+            v = np.where(bits[:, None] == 1, v1, v0)
+            norms = np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-300)
+            v = v / norms
+        return out
+
+    def fit(
+        self,
+        samples: np.ndarray,
+        *,
+        epochs: int = 8,
+        lr: float = 0.08,
+    ) -> MPSBornMachineResult:
+        """Train MPS Born Machine via two-site DMRG-style exact NLL gradient sweeps."""
+        x = np.asarray(samples, dtype=np.int64)
+        if x.ndim != 2 or x.shape[1] != self.num_qubits:
+            raise ValidationError(f"samples must have shape (B, {self.num_qubits}).")
+        B = x.shape[0]
+        n_ep = integer(epochs, "epochs", 1)
+        step_lr = float(lr)
+        history: list[float] = []
+
+        for _ in range(n_ep):
+            self._right_canonicalize()
+            # Precompute right environments R[k] of shape (B, chi_k) for k = 0..N-1
+            R_envs: list[np.ndarray] = [np.empty(0)] * self.num_qubits
+            r_cur = np.ones((B, 1), dtype=np.float64)
+            for k in range(self.num_qubits - 1, -1, -1):
+                R_envs[k] = r_cur
+                ck = self.cores[k]  # (chi_l, 2, chi_r)
+                mats = ck[:, x[:, k], :]  # (chi_l, B, chi_r)
+                r_cur = np.einsum("lbr,br->bl", mats, r_cur)
+
+            # Left-to-right 2-site DMRG sweep
+            l_cur = np.ones((B, 1), dtype=np.float64)
+            for k in range(self.num_qubits - 1):
+                a = self.cores[k]  # (chi_l, 2, chi_m)
+                b = self.cores[k + 1]  # (chi_m, 2, chi_r)
+                chi_l, _, _ = a.shape
+                _, _, chi_r = b.shape
+                bond = np.einsum("asm,mtr->astr", a, b)  # (chi_l, 2, 2, chi_r)
+                bond_norm_sq = max(float(np.sum(bond * bond)), 1e-30)
+                r_next = R_envs[k + 1]  # (B, chi_r)
+
+                # psi(x) = sum_{l, r} l_cur[b, l] * bond[l, x_k, x_{k+1}, r] * r_next[b, r]
+                # d(NLL)/d(bond) = 2 * bond / ||bond||^2 - (2/B) * sum_b (l_cur[b] x r_next[b]) /
+                # psi(x_b)
+                b_sel = bond[:, x[:, k], x[:, k + 1], :]  # (chi_l, B, chi_r)
+                psi_vals = np.einsum("bl,lbr,br->b", l_cur, b_sel, r_next)
+                inv_psi = np.where(
+                    np.abs(psi_vals) > 1e-12,
+                    1.0 / np.where(np.abs(psi_vals) > 1e-12, psi_vals, 1.0),
+                    0.0,
+                )
+
+                grad_data = np.zeros_like(bond)
+                for s0 in (0, 1):
+                    for s1 in (0, 1):
+                        mask = (x[:, k] == s0) & (x[:, k + 1] == s1)
+                        if np.any(mask):
+                            w_l = l_cur[mask] * inv_psi[mask, None]
+                            grad_data[:, s0, s1, :] = w_l.T @ r_next[mask]
+                grad = (2.0 / bond_norm_sq) * bond - (2.0 / float(B)) * grad_data
+                g_norm = float(np.linalg.norm(grad))
+                if g_norm > 5.0:
+                    grad = grad * (5.0 / g_norm)
+                bond_new = bond - step_lr * grad
+                bn = float(np.linalg.norm(bond_new))
+                if bn > 0.0:
+                    bond_new = bond_new / bn
+
+                u, s, vh = np.linalg.svd(
+                    bond_new.reshape(chi_l * 2, 2 * chi_r), full_matrices=False
+                )
+                keep = min(self.max_bond_dim, int(np.sum(s > self.cutoff * max(float(s[0]), 1.0))))
+                keep = max(1, keep)
+                u_k = u[:, :keep]
+                s_k = s[:keep]
+                vh_k = vh[:keep, :]
+                s_norm = float(np.linalg.norm(s_k))
+                if s_norm > 0.0:
+                    s_k = s_k / s_norm
+                self.cores[k] = u_k.reshape(chi_l, 2, keep)
+                self.cores[k + 1] = (s_k[:, None] * vh_k).reshape(keep, 2, chi_r)
+
+                # Advance left environment
+                mats_k = self.cores[k][:, x[:, k], :]
+                l_cur = np.einsum("bl,lbr->br", l_cur, mats_k)
+
+            self._right_canonicalize()
+            history.append(self.nll(x))
+
+        bdims = tuple(int(c.shape[2]) for c in self.cores[:-1])
+        return MPSBornMachineResult(
+            nll_history=tuple(history),
+            final_nll=history[-1],
+            bond_dimensions=bdims,
+            num_qubits=self.num_qubits,
+        )

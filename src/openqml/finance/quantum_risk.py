@@ -437,10 +437,10 @@ class QuantumPortfolioCVaRDecomposer:
     :math:`L = -w^T R \sim \mathcal{N}(-w^T \mu, w^T \Sigma w)` into a native
     :math:`\{\mathrm{RY}, \mathrm{CX}\}` Grover-Rudolph amplitude register,
     runs quantum bisection + IQAE (Woerner & Egger, *npj Quantum Information* 5,
-    15, 2019) to estimate :math:`\mathrm{VaR}_lpha` and
-    :math:`\mathrm{CVaR}_lpha`, and computes exact Euler-homogeneity
+    15, 2019) to estimate :math:`\mathrm{VaR}_\alpha` and
+    :math:`\mathrm{CVaR}_\alpha`, and computes exact Euler-homogeneity
     **Marginal CVaR** and **Component CVaR** per asset satisfying
-    :math:`\sum_{i=1}^N w_i rac{\partial \mathrm{CVaR}_lpha}{\partial w_i} = \mathrm{CVaR}_lpha`.
+    :math:`\sum_{i=1}^N w_i \partial_{w_i} \mathrm{CVaR}_\alpha = \mathrm{CVaR}_\alpha`.
     """
 
     def __init__(
@@ -544,4 +544,398 @@ class QuantumPortfolioCVaRDecomposer:
             oracle_queries=int(qres.oracle_queries),
             quantum_speedup_ratio=float(qres.quantum_speedup_ratio),
             num_qubits=int(qres.num_qubits),
+        )
+
+
+@dataclass(frozen=True)
+class FactorCVaRAllocationResult:
+    """Institutional Rockafellar-Uryasev + Quantum IQAE CVaR allocation and Euler risk report."""
+
+    weights: np.ndarray
+    expected_return: float
+    empirical_var: float
+    empirical_cvar: float
+    quantum_var: float
+    quantum_cvar: float
+    marginal_cvar: np.ndarray
+    component_cvar: np.ndarray
+    euler_allocation_error: float
+    quantum_oracle_queries: int
+    quantum_speedup_ratio: float
+    alpha: float
+
+
+class QuantumFactorCVaRAllocator:
+    """Convex Rockafellar-Uryasev CVaR allocator with IQAE tail verification & Euler attribution.
+
+    Solves the exact convex CVaR-return problem:
+        min_{w in Delta_box, eta}  eta + (1 / ((1 - alpha) * T)) * sum_t max(-r_t^T w - eta, 0) -
+        lam * mu^T w
+    via smoothed Nesterov/projected-gradient optimization with capped simplex projection,
+    then certifies tail VaR/CVaR via Iterative Quantum Amplitude Estimation (IQAE) and
+    computes exact Euler Component CVaR attribution (sum_i w_i * MCVaR_i == CVaR).
+    """
+
+    def __init__(
+        self,
+        *,
+        alpha: float = 0.95,
+        return_weight: float = 0.5,
+        max_weight: float = 0.5,
+        num_qubits: int = 5,
+        epsilon: float = 0.02,
+        seed: int = 0,
+    ) -> None:
+        if not (0.5 <= float(alpha) < 1.0):
+            raise ValidationError("alpha must be in [0.5, 1.0).")
+        if float(return_weight) < 0.0:
+            raise ValidationError("return_weight must be >= 0.")
+        if not (0.0 < float(max_weight) <= 1.0):
+            raise ValidationError("max_weight must be in (0, 1].")
+        self.alpha = float(alpha)
+        self.return_weight = float(return_weight)
+        self.max_weight = float(max_weight)
+        self.num_qubits = int(num_qubits)
+        self.epsilon = float(epsilon)
+        self.seed = int(seed)
+
+    @staticmethod
+    def _project_capped_simplex(v: np.ndarray, cap: float) -> np.ndarray:
+        """Exact Euclidean projection onto {w: 0 <= w_i <= cap, sum(w) = 1} via bisection."""
+        n = v.shape[0]
+        if n * cap < 1.0 - 1e-12:
+            raise ValidationError(f"Infeasible cap={cap} for n={n} assets (n*cap < 1).")
+        lo = float(np.min(v)) - cap - 1.0
+        hi = float(np.max(v)) + 1.0
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            s = float(np.sum(np.clip(v - mid, 0.0, cap)))
+            if s > 1.0:
+                lo = mid
+            else:
+                hi = mid
+        w = np.clip(v - 0.5 * (lo + hi), 0.0, cap)
+        tot = float(np.sum(w))
+        return w / tot if tot > 0.0 else np.full(n, 1.0 / n, dtype=np.float64)
+
+    def allocate(
+        self,
+        returns: np.ndarray,
+        *,
+        max_iter: int = 400,
+    ) -> FactorCVaRAllocationResult:
+        """Optimize CVaR-constrained portfolio weights and run IQAE + Euler risk attribution."""
+        R = np.asarray(returns, dtype=np.float64)
+        if R.ndim != 2 or R.shape[0] < 10 or R.shape[1] < 2:
+            raise ValidationError("returns must be a 2D array of shape (T >= 10, N >= 2).")
+        if not np.all(np.isfinite(R)):
+            raise ValidationError("returns must be finite.")
+        T, N = R.shape
+        cap = max(self.max_weight, 1.0 / N + 1e-9)
+        mu = np.mean(R, axis=0)
+        losses_mat = -R  # (T, N)
+
+        w = np.full(N, 1.0 / N, dtype=np.float64)
+        eta = float(np.quantile(losses_mat @ w, self.alpha))
+        w_avg = w.copy()
+        inv_tail = 1.0 / ((1.0 - self.alpha) * T)
+        tau = 1e-3 * max(float(np.std(losses_mat)), 1e-4)
+
+        best_obj = float("inf")
+        best_w = w.copy()
+        for step in range(1, int(max_iter) + 1):
+            port_loss = losses_mat @ w
+            diff = (port_loss - eta) / tau
+            # Numerically stable sigmoid for smooth Rockafellar-Uryasev subgradient
+            sig = np.where(
+                diff >= 0.0,
+                1.0 / (1.0 + np.exp(-np.clip(diff, -40.0, 40.0))),
+                np.exp(np.clip(diff, -40.0, 40.0)) / (1.0 + np.exp(np.clip(diff, -40.0, 40.0))),
+            )
+            grad_w = inv_tail * (losses_mat.T @ sig) - self.return_weight * mu
+            grad_eta = 1.0 - inv_tail * float(np.sum(sig))
+            lr = 0.25 / math.sqrt(float(step))
+            w = self._project_capped_simplex(w - lr * grad_w, cap)
+            eta = eta - lr * grad_eta
+            w_avg = (w_avg * (step - 1) + w) / step
+
+            # Evaluate exact non-smooth RU objective on averaged iterate
+            l_cur = losses_mat @ w_avg
+            var_cur = float(np.quantile(l_cur, self.alpha))
+            cvar_cur = var_cur + float(np.mean(np.maximum(l_cur - var_cur, 0.0))) / (
+                1.0 - self.alpha
+            )
+            obj_cur = cvar_cur - self.return_weight * float(np.dot(w_avg, mu))
+            if obj_cur < best_obj:
+                best_obj = obj_cur
+                best_w = w_avg.copy()
+
+        # Exact empirical VaR/CVaR & Euler Component CVaR decomposition
+        port_losses = losses_mat @ best_w
+        emp_var = float(np.quantile(port_losses, self.alpha))
+        tail_mask = port_losses >= emp_var - 1e-12
+        n_tail = int(np.sum(tail_mask))
+        # Exact subgradient / conditional expectation E[L_i | L >= VaR]
+        if n_tail > 0:
+            marginal_cvar = np.mean(losses_mat[tail_mask], axis=0)
+            emp_cvar = float(np.mean(port_losses[tail_mask]))
+        else:
+            marginal_cvar = np.mean(losses_mat, axis=0)
+            emp_cvar = float(np.mean(port_losses))
+        component_cvar = best_w * marginal_cvar
+        euler_err = abs(float(np.sum(component_cvar)) - emp_cvar)
+
+        # Quantum IQAE certification on discretized empirical loss distribution
+        n_bins = 1 << self.num_qubits
+        lo_l, hi_l = float(np.min(port_losses)), float(np.max(port_losses))
+        if hi_l - lo_l < 1e-12:
+            hi_l = lo_l + 1e-6
+        counts, edges = np.histogram(port_losses, bins=n_bins, range=(lo_l, hi_l))
+        probs = counts.astype(np.float64) / float(T)
+        mids = 0.5 * (edges[:-1] + edges[1:])
+        q_est = QuantumTailRiskEstimator(
+            epsilon=self.epsilon,
+            confidence_alpha=0.05,
+            shots_per_round=128,
+            seed=self.seed,
+        )
+        q_res = q_est.estimate(mids, probs, alpha=self.alpha)
+
+        return FactorCVaRAllocationResult(
+            weights=best_w,
+            expected_return=float(np.dot(best_w, mu)),
+            empirical_var=emp_var,
+            empirical_cvar=emp_cvar,
+            quantum_var=float(q_res.var),
+            quantum_cvar=float(q_res.cvar),
+            marginal_cvar=marginal_cvar,
+            component_cvar=component_cvar,
+            euler_allocation_error=float(euler_err),
+            quantum_oracle_queries=int(q_res.oracle_queries),
+            quantum_speedup_ratio=float(q_res.quantum_speedup_ratio),
+            alpha=self.alpha,
+        )
+
+
+@dataclass(frozen=True)
+class RegimeKellyResult:
+    """Result of Hidden Markov Regime-Switching Fractional-Kelly + CVaR portfolio allocation."""
+
+    weights: np.ndarray
+    regime_probabilities: np.ndarray
+    transition_matrix: np.ndarray
+    regime_means: np.ndarray
+    regime_volatilities: np.ndarray
+    expected_log_growth: float
+    portfolio_var_95: float
+    portfolio_cvar_95: float
+    regime_sharpe_ratio: float
+    num_regimes: int
+
+
+class QuantumRegimeKellyAllocator:
+    """Hidden Markov Regime-Switching Fractional-Kelly + CVaR-Constrained Portfolio Optimizer.
+
+    1. Fits a ``K``-state multivariate Gaussian Hidden Markov Model via log-space Baum-Welch EM
+       with ridge-regularized regime covariances to identify latent market regimes (e.g. Low-Vol
+       Expansion vs High-Vol Stress) and filtered terminal regime probabilities ``pi_T``.
+    2. Maximizes the regime-mixture fractional-Kelly log-growth objective penalized by exact
+       Rockafellar-Uryasev tail CVaR over the long-only simplex:
+       ``max_{w in Delta_d} sum_k pi_k E_k[log(1 + kappa * w^T r)] - lambda_cvar * CVaR_alpha(w)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_regimes: int = 2,
+        kelly_fraction: float = 0.5,
+        cvar_alpha: float = 0.95,
+        cvar_penalty: float = 1.5,
+        max_em_iters: int = 40,
+        max_opt_iters: int = 250,
+    ) -> None:
+        if num_regimes < 2:
+            raise ValidationError("num_regimes must be >= 2.")
+        if kelly_fraction <= 0.0 or not (0.5 < cvar_alpha < 1.0) or cvar_penalty < 0.0:
+            raise ValidationError("Invalid kelly_fraction, cvar_alpha, or cvar_penalty.")
+        self.num_regimes = int(num_regimes)
+        self.kelly_fraction = float(kelly_fraction)
+        self.cvar_alpha = float(cvar_alpha)
+        self.cvar_penalty = float(cvar_penalty)
+        self.max_em_iters = int(max_em_iters)
+        self.max_opt_iters = int(max_opt_iters)
+
+    @staticmethod
+    def _project_simplex(v: np.ndarray) -> np.ndarray:
+        """Exact Duchi et al. (2008) Euclidean projection onto the probability simplex."""
+        u = np.sort(v)[::-1]
+        cssv = np.cumsum(u) - 1.0
+        ind = np.arange(1, len(v) + 1)
+        cond = u - cssv / ind > 0
+        rho = int(ind[cond][-1])
+        theta = cssv[rho - 1] / float(rho)
+        return np.maximum(v - theta, 0.0)
+
+    def _fit_hmm(
+        self, returns: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        T, D = returns.shape
+        K = self.num_regimes
+        # Deterministic quantile initialization on realized cross-sectional volatility
+        row_vol = np.linalg.norm(returns - np.mean(returns, axis=0, keepdims=True), axis=1)
+        order = np.argsort(row_vol)
+        means = np.empty((K, D), dtype=np.float64)
+        covs = np.empty((K, D, D), dtype=np.float64)
+        for k in range(K):
+            idx = order[(k * T) // K : ((k + 1) * T) // K]
+            sub = returns[idx] if len(idx) > 1 else returns
+            means[k] = np.mean(sub, axis=0)
+            c = np.cov(sub, rowvar=False) if sub.shape[0] > 1 else np.eye(D) * 1e-4
+            c = np.atleast_2d(c)
+            covs[k] = 0.5 * (c + c.T) + 1e-5 * np.eye(D)
+
+        pi0 = np.full(K, 1.0 / K, dtype=np.float64)
+        trans = np.full((K, K), 0.1 / max(K - 1, 1), dtype=np.float64)
+        np.fill_diagonal(trans, 0.9)
+
+        gamma = np.full((T, K), 1.0 / K, dtype=np.float64)
+        for _ in range(self.max_em_iters):
+            log_emit = np.empty((T, K), dtype=np.float64)
+            for k in range(K):
+                cov_k = covs[k] + 1e-6 * np.eye(D)
+                sign, logdet = np.linalg.slogdet(cov_k)
+                if sign <= 0:
+                    cov_k = cov_k + 1e-4 * np.eye(D)
+                    _, logdet = np.linalg.slogdet(cov_k)
+                diff = returns - means[k]
+                sol = np.linalg.solve(cov_k, diff.T).T
+                maha = np.sum(diff * sol, axis=1)
+                log_emit[:, k] = -0.5 * (D * math.log(2.0 * math.pi) + logdet + maha)
+
+            # Log-space forward pass
+            log_trans = np.log(np.maximum(trans, 1e-12))
+            log_alpha = np.empty((T, K), dtype=np.float64)
+            log_alpha[0] = np.log(np.maximum(pi0, 1e-12)) + log_emit[0]
+            for t in range(1, T):
+                m_prev = log_alpha[t - 1][:, None] + log_trans
+                mx = np.max(m_prev, axis=0)
+                log_alpha[t] = (
+                    mx + np.log(np.sum(np.exp(m_prev - mx[None, :]), axis=0)) + log_emit[t]
+                )
+
+            # Log-space backward pass
+            log_beta = np.zeros((T, K), dtype=np.float64)
+            for t in range(T - 2, -1, -1):
+                m_next = log_trans + (log_emit[t + 1] + log_beta[t + 1])[None, :]
+                mx = np.max(m_next, axis=1)
+                log_beta[t] = mx + np.log(np.sum(np.exp(m_next - mx[:, None]), axis=1))
+
+            log_gamma = log_alpha + log_beta
+            lg_max = np.max(log_gamma, axis=1, keepdims=True)
+            gamma = np.exp(log_gamma - lg_max)
+            gamma /= np.maximum(np.sum(gamma, axis=1, keepdims=True), 1e-15)
+
+            # Transition updates
+            xi_sum = np.zeros((K, K), dtype=np.float64)
+            for t in range(T - 1):
+                log_xi = (
+                    log_alpha[t][:, None]
+                    + log_trans
+                    + log_emit[t + 1][None, :]
+                    + log_beta[t + 1][None, :]
+                )
+                log_xi -= float(np.max(log_xi))
+                xi = np.exp(log_xi)
+                xi /= max(float(np.sum(xi)), 1e-15)
+                xi_sum += xi
+            trans = (xi_sum + 1e-3) / np.maximum(
+                np.sum(xi_sum + 1e-3, axis=1, keepdims=True), 1e-15
+            )
+            pi0 = np.maximum(gamma[0], 1e-6)
+            pi0 /= float(np.sum(pi0))
+
+            for k in range(K):
+                wk = gamma[:, k]
+                w_sum = max(float(np.sum(wk)), 1e-8)
+                means[k] = (wk @ returns) / w_sum
+                diff = returns - means[k]
+                cov_k = (diff.T * wk[None, :]) @ diff / w_sum
+                covs[k] = 0.5 * (cov_k + cov_k.T) + 1e-5 * np.eye(D)
+
+        # Next-period predictive regime probabilities pi_{T+1} = gamma[-1] @ trans
+        pi_next = gamma[-1] @ trans
+        pi_next = np.maximum(pi_next, 0.0)
+        pi_next /= max(float(np.sum(pi_next)), 1e-15)
+        return pi_next, trans, means, covs, gamma
+
+    def allocate(self, returns: np.ndarray) -> RegimeKellyResult:
+        """Fit HMM regimes and solve fractional-Kelly + CVaR-penalized allocation."""
+        r = np.asarray(returns, dtype=np.float64)
+        if r.ndim != 2 or r.shape[0] < 10 or r.shape[1] < 2:
+            raise ValidationError(
+                "returns must be a 2D array with at least 10 periods and 2 assets."
+            )
+        T, D = r.shape
+        pi_next, trans, means, covs, gamma = self._fit_hmm(r)
+
+        # Regime-weighted sample probabilities for Kelly + CVaR objective
+        sample_w = np.zeros(T, dtype=np.float64)
+        for k in range(self.num_regimes):
+            gk = gamma[:, k]
+            gk_sum = max(float(np.sum(gk)), 1e-12)
+            sample_w += pi_next[k] * (gk / gk_sum)
+        sample_w /= max(float(np.sum(sample_w)), 1e-15)
+
+        w = np.full(D, 1.0 / D, dtype=np.float64)
+        kappa = self.kelly_fraction
+        lr = 0.25
+        for step in range(self.max_opt_iters):
+            port_r = r @ w
+            # Fractional-Kelly growth gradient: E[kappa * r / (1 + kappa * w^T r)]
+            denom = np.maximum(1.0 + kappa * port_r, 1e-4)
+            grad_kelly = (sample_w * (kappa / denom)) @ r
+
+            # Exact weighted CVaR subgradient
+            losses = -port_r
+            var_q = float(np.quantile(losses, self.cvar_alpha))
+            tail = losses >= var_q - 1e-12
+            tail_w = np.where(tail, sample_w, 0.0)
+            tw_sum = float(np.sum(tail_w))
+            grad_cvar = (
+                (-(tail_w / tw_sum) @ r) if tw_sum > 1e-12 else np.zeros(D, dtype=np.float64)
+            )
+
+            grad = grad_kelly - self.cvar_penalty * grad_cvar
+            step_size = lr / math.sqrt(1.0 + 0.05 * step)
+            w_new = self._project_simplex(w + step_size * grad)
+            if float(np.linalg.norm(w_new - w)) < 1e-8:
+                w = w_new
+                break
+            w = w_new
+
+        port_r = r @ w
+        exp_log_growth = float(np.sum(sample_w * np.log(np.maximum(1.0 + kappa * port_r, 1e-6))))
+        losses = -port_r
+        var95 = float(np.quantile(losses, self.cvar_alpha))
+        tail_losses = losses[losses >= var95 - 1e-12]
+        cvar95 = float(np.mean(tail_losses)) if tail_losses.size > 0 else var95
+        mean_r = float(np.sum(sample_w * port_r))
+        std_r = math.sqrt(max(float(np.sum(sample_w * ((port_r - mean_r) ** 2))), 1e-12))
+        sharpe = mean_r / std_r
+        reg_vols = np.array(
+            [math.sqrt(max(float(np.trace(covs[k])) / D, 0.0)) for k in range(self.num_regimes)],
+            dtype=np.float64,
+        )
+
+        return RegimeKellyResult(
+            weights=w,
+            regime_probabilities=pi_next,
+            transition_matrix=trans,
+            regime_means=means,
+            regime_volatilities=reg_vols,
+            expected_log_growth=exp_log_growth,
+            portfolio_var_95=var95,
+            portfolio_cvar_95=cvar95,
+            regime_sharpe_ratio=sharpe,
+            num_regimes=self.num_regimes,
         )

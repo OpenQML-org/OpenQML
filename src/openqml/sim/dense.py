@@ -2175,8 +2175,17 @@ def _execute(
         pure = replace(pure, operations=tuple(op for op in pure.operations if op.name != "barrier"))
     pure = decompose(pure, basis=device.capabilities.gates)
     state = validate_state(invoke(device, "run", pure, options=options), pure)
-    with np.errstate(over="ignore", invalid="ignore"):
-        probabilities = np.abs(state) ** 2
+    if (
+        _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "probabilities_batch")
+        and isinstance(state, np.ndarray)
+        and state.dtype == np.complex128
+        and state.ndim == 1
+    ):
+        probabilities = _cpu_kernels.probabilities_batch(np.ascontiguousarray(state), True)
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            probabilities = np.abs(state) ** 2
     counts = None
     if shots is not None:
         counts = _sample_probabilities(

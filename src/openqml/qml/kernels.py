@@ -560,8 +560,7 @@ class FidelityQuantumKernel:
         n = X_arr.shape[0]
 
         if self._mps_backend is not None:
-            from ..compute.kernel import get_compute_kernel
-            from ..sim._mps import _mps_inner_product, _routed, _two_site
+            from ..sim._mps import _apply_1q_site, _mps_inner_product, _routed, _two_site
             from ..sim.dense import _FIXED, _gate_matrix, _TensorOps
 
             n_q = self.circuit.num_qubits
@@ -584,7 +583,7 @@ class FidelityQuantumKernel:
                     )
                     if len(wires) == 1:
                         q = wires[0]
-                        sites[q] = get_compute_kernel().einsum("st,atb->asb", mat, sites[q])
+                        sites[q] = _apply_1q_site(sites[q], mat, in_place=True)
                     else:
                         _two_site(sites, wires, mat, self.max_bond_dimension, None)
                 # Restore canonical qubit ordering (0..n_q-1) so inner products align across samples
@@ -1120,3 +1119,324 @@ __all__ = [
     "qkta_loss",
     "quantum_advantage_diagnostic",
 ]
+
+
+@dataclass(frozen=True)
+class GeometricAlignmentReport:
+    """Result of quantum-classical geometric kernel alignment and dominance gating."""
+
+    geometric_difference: float
+    quantum_kta: float
+    classical_kta: float
+    quantum_cv_r2: float
+    classical_cv_r2: float
+    best_gamma: float
+    best_ridge_alpha: float
+    quantum_activated: bool
+    selected_kernel: str
+    alpha_weights: np.ndarray
+
+
+class QuantumGeometricKernelAligner:
+    """Quantum-classical hybrid kernel ridge model with Huang-et-al. geometric dominance gating.
+
+    Constructs an exponentially-concentration-free Projected Quantum Kernel (PQK) from
+    single-qubit reduced density matrices, computes the exact geometric difference
+    g(K_C || K_Q) = sqrt(|| sqrt(K_Q) (K_C + reg*I)^{-1} sqrt(K_Q) ||_2) and centered
+    Kernel-Target Alignment (KTA) against tuned classical RBF and linear kernels, and
+    activates the quantum branch ONLY when g(K_C || K_Q) > 1 and cross-validated
+    generalization strictly beats the classical baseline.
+    """
+
+    def __init__(
+        self,
+        circuit: Circuit,
+        feature_params: Sequence[str],
+        *,
+        gamma_grid: Sequence[float] = (0.25, 0.5, 1.0, 2.0),
+        ridge_grid: Sequence[float] = (1e-3, 1e-2, 1e-1),
+        n_folds: int = 4,
+    ) -> None:
+        self.circuit = circuit
+        self.feature_params = tuple(str(p) for p in feature_params)
+        self.gamma_grid = tuple(float(g) for g in gamma_grid)
+        self.ridge_grid = tuple(float(a) for a in ridge_grid)
+        self.n_folds = _validate_int(n_folds, "n_folds", 2)
+        self._pqk: ProjectedQuantumKernel | None = None
+        self._X_train: np.ndarray | None = None
+        self._report: GeometricAlignmentReport | None = None
+        self._classical_gamma: float = 1.0
+
+    @staticmethod
+    def _center_kernel(K: np.ndarray) -> np.ndarray:
+        K.shape[0]
+        row_mean = np.mean(K, axis=1, keepdims=True)
+        col_mean = np.mean(K, axis=0, keepdims=True)
+        return K - row_mean - col_mean + float(np.mean(K))
+
+    @classmethod
+    def _centered_kta(cls, K: np.ndarray, y: np.ndarray) -> float:
+        yc = y - float(np.mean(y))
+        Ky = np.outer(yc, yc)
+        Kc = cls._center_kernel(K)
+        denom = float(np.linalg.norm(Kc, "fro") * np.linalg.norm(Ky, "fro"))
+        if denom <= 1e-15:
+            return 0.0
+        return float(np.sum(Kc * Ky) / denom)
+
+    @staticmethod
+    def _rbf_gram(X1: np.ndarray, X2: np.ndarray, gamma: float) -> np.ndarray:
+        d2 = (
+            np.sum(X1 * X1, axis=1, keepdims=True)
+            + np.sum(X2 * X2, axis=1, keepdims=True).T
+            - 2.0 * (X1 @ X2.T)
+        )
+        return np.exp(-float(gamma) * np.maximum(d2, 0.0))
+
+    def _cv_ridge_r2(self, K: np.ndarray, y: np.ndarray, alpha: float) -> float:
+        n = K.shape[0]
+        k_folds = min(self.n_folds, n)
+        preds = np.zeros(n, dtype=np.float64)
+        for fold in range(k_folds):
+            val_idx = np.arange(fold, n, k_folds)
+            tr_idx = np.setdiff1d(np.arange(n), val_idx)
+            K_tr = K[np.ix_(tr_idx, tr_idx)] + float(alpha) * np.eye(len(tr_idx))
+            coef = np.linalg.solve(K_tr, y[tr_idx])
+            preds[val_idx] = K[np.ix_(val_idx, tr_idx)] @ coef
+        ss_res = float(np.sum((y - preds) ** 2))
+        ss_tot = float(np.sum((y - float(np.mean(y))) ** 2))
+        if ss_tot <= 1e-15:
+            return 0.0
+        return float(1.0 - ss_res / ss_tot)
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> GeometricAlignmentReport:
+        X_arr = _as_finite_real_array(X, "X")
+        y_arr = _as_finite_real_array(y, "y").reshape(-1)
+        if X_arr.ndim != 2 or X_arr.shape[0] != y_arr.shape[0] or X_arr.shape[0] < 4:
+            raise ValidationError("X must have shape (N, D) with N >= 4 matching y.")
+
+        # 1. Tune classical RBF baseline across gamma_grid x ridge_grid
+        best_c_r2 = -1e9
+        best_c_K = None
+        best_c_alpha = self.ridge_grid[0]
+        best_c_gamma = self.gamma_grid[0]
+        for gam in self.gamma_grid:
+            Kc = self._rbf_gram(X_arr, X_arr, gam)
+            for alp in self.ridge_grid:
+                r2 = self._cv_ridge_r2(Kc, y_arr, alp)
+                if r2 > best_c_r2:
+                    best_c_r2 = r2
+                    best_c_K = Kc
+                    best_c_alpha = alp
+                    best_c_gamma = gam
+
+        # 2. Tune Projected Quantum Kernel across gamma_grid x ridge_grid
+        best_q_r2 = -1e9
+        best_q_K = None
+        best_q_alpha = self.ridge_grid[0]
+        best_q_gamma = self.gamma_grid[0]
+        best_pqk = None
+        for gam in self.gamma_grid:
+            pqk = ProjectedQuantumKernel(self.circuit, self.feature_params, gamma=gam)
+            Kq = pqk.gram(X_arr)
+            for alp in self.ridge_grid:
+                r2 = self._cv_ridge_r2(Kq, y_arr, alp)
+                if r2 > best_q_r2:
+                    best_q_r2 = r2
+                    best_q_K = Kq
+                    best_q_alpha = alp
+                    best_q_gamma = gam
+                    best_pqk = pqk
+
+        assert best_c_K is not None and best_q_K is not None and best_pqk is not None
+        diag = quantum_advantage_diagnostic(best_q_K, best_c_K, y_arr, reg=1e-4)
+        g_cq = float(diag.geometric_difference)
+        q_kta = self._centered_kta(best_q_K, y_arr)
+        c_kta = self._centered_kta(best_c_K, y_arr)
+
+        activate_q = (g_cq > 1.0) and (best_q_r2 > best_c_r2)
+        chosen_K = best_q_K if activate_q else best_c_K
+        chosen_alpha = best_q_alpha if activate_q else best_c_alpha
+        coef = np.linalg.solve(chosen_K + chosen_alpha * np.eye(X_arr.shape[0]), y_arr)
+
+        self._pqk = best_pqk
+        self._X_train = X_arr.copy()
+        self._classical_gamma = best_c_gamma
+        self._report = GeometricAlignmentReport(
+            geometric_difference=g_cq,
+            quantum_kta=q_kta,
+            classical_kta=c_kta,
+            quantum_cv_r2=float(best_q_r2),
+            classical_cv_r2=float(best_c_r2),
+            best_gamma=float(best_q_gamma if activate_q else best_c_gamma),
+            best_ridge_alpha=float(chosen_alpha),
+            quantum_activated=bool(activate_q),
+            selected_kernel="projected_quantum" if activate_q else "classical_rbf",
+            alpha_weights=coef,
+        )
+        return self._report
+
+    def predict(self, X_new: np.ndarray) -> np.ndarray:
+        if self._report is None or self._X_train is None or self._pqk is None:
+            raise ValidationError("Call fit(X, y) before predict(X_new).")
+        X_q = _as_finite_real_array(X_new, "X_new")
+        if self._report.quantum_activated:
+            # Compute cross-Gram via ProjectedQuantumKernel reduced density matrices
+            rdm_new = self._pqk.features(X_q)
+            rdm_tr = self._pqk.features(self._X_train)
+            n_new, n_tr = rdm_new.shape[0], rdm_tr.shape[0]
+            a = rdm_new.reshape(n_new, -1)
+            b = rdm_tr.reshape(n_tr, -1)
+            d2 = (
+                np.sum(np.abs(a) ** 2, axis=1, keepdims=True)
+                + np.sum(np.abs(b) ** 2, axis=1, keepdims=True).T
+                - 2.0 * np.real(a @ b.conj().T)
+            )
+            K_cross = np.exp(-self._pqk.gamma * np.maximum(d2, 0.0))
+        else:
+            K_cross = self._rbf_gram(X_q, self._X_train, self._classical_gamma)
+        return K_cross @ self._report.alpha_weights
+
+
+class BuresWassersteinOTLayer:
+    """Exact Quantum Bures-Wasserstein Optimal Transport & Sinkhorn Alignment Layer.
+
+    Operates directly on positive semi-definite quantum density / covariance operators
+    using the exact Bures-Wasserstein Riemannian metric:
+
+    ``d_BW(rho, sigma)^2 = Tr(rho) + Tr(sigma) - 2 Tr((rho^{1/2} sigma rho^{1/2})^{1/2})``
+
+    Provides:
+    - Exact ``distance`` and ``fidelity`` (Uhlmann fidelity ``F(rho, sigma) = (Tr((rho^{1/2} sigma
+    rho^{1/2})^{1/2}))^2``),
+    - Exact analytical Euclidean gradient ``grad_rho d_BW^2(rho, sigma) = I - T_{rho->sigma}``
+      and Monge optimal transport map ``T_{rho->sigma} = rho^{-1/2} (rho^{1/2} sigma
+      rho^{1/2})^{1/2} rho^{-1/2}``
+      (Bhatia, Jain & Lim, 2019),
+    - Exponentially convergent Alvarez-Esteban et al. (2016) Bures-Wasserstein barycenter
+      on the PSD / density-operator manifold,
+    - Log-domain stabilized Sinkhorn-Knopp entropic optimal transport (``sinkhorn_ot``).
+    """
+
+    def __init__(self, reg_eps: float = 1e-9) -> None:
+        self.reg_eps = float(reg_eps)
+
+    @staticmethod
+    def _spd_sqrt_and_invsqrt(mat: np.ndarray, eps: float = 1e-12) -> tuple[np.ndarray, np.ndarray]:
+        h = 0.5 * (mat + mat.conj().T)
+        evals, evecs = np.linalg.eigh(h)
+        evals_clipped = np.maximum(np.real(evals), eps)
+        s = np.sqrt(evals_clipped)
+        sqrt_m = (evecs * s[None, :]) @ evecs.conj().T
+        inv_sqrt_m = (evecs * (1.0 / s)[None, :]) @ evecs.conj().T
+        return sqrt_m, inv_sqrt_m
+
+    def monge_map_and_distance(
+        self,
+        rho: np.ndarray,
+        sigma: np.ndarray,
+    ) -> dict[str, Any]:
+        """
+        Compute Bures-Wasserstein distance, Uhlmann fidelity, Monge map T, and exact grad_rho
+        d_BW^2.
+        """
+        r = np.asarray(rho, dtype=np.complex128)
+        s = np.asarray(sigma, dtype=np.complex128)
+        if r.ndim != 2 or r.shape != s.shape or r.shape[0] != r.shape[1]:
+            raise ValueError("rho and sigma must be square matrices of identical shape.")
+        r = 0.5 * (r + r.conj().T)
+        s = 0.5 * (s + s.conj().T)
+        r_sqrt, r_inv_sqrt = self._spd_sqrt_and_invsqrt(r, eps=self.reg_eps)
+        inner = r_sqrt @ s @ r_sqrt
+        inner = 0.5 * (inner + inner.conj().T)
+        inner_sqrt, _ = self._spd_sqrt_and_invsqrt(inner, eps=0.0)
+        tr_cross = float(np.real(np.trace(inner_sqrt)))
+        tr_r = float(np.real(np.trace(r)))
+        tr_s = float(np.real(np.trace(s)))
+        d2 = max(0.0, tr_r + tr_s - 2.0 * tr_cross)
+        monge_t = r_inv_sqrt @ inner_sqrt @ r_inv_sqrt
+        monge_t = 0.5 * (monge_t + monge_t.conj().T)
+        grad_rho = np.eye(r.shape[0], dtype=np.complex128) - monge_t
+        return {
+            "bures_wasserstein_distance": float(np.sqrt(d2)),
+            "bures_wasserstein_sq": float(d2),
+            "uhlmann_fidelity": float(tr_cross * tr_cross),
+            "monge_map": monge_t,
+            "grad_rho": grad_rho,
+        }
+
+    def barycenter(
+        self,
+        operators: Sequence[np.ndarray],
+        weights: Sequence[float] | None = None,
+        *,
+        max_iter: int = 40,
+        tol: float = 1e-10,
+    ) -> np.ndarray:
+        """
+        Compute the exact Bures-Wasserstein Fréchet barycenter via Alvarez-Esteban fixed-point
+        iteration.
+        """
+        ops = [
+            0.5 * (np.asarray(o, dtype=np.complex128) + np.asarray(o, dtype=np.complex128).conj().T)
+            for o in operators
+        ]
+        m = len(ops)
+        if m == 0:
+            raise ValueError("operators must be non-empty.")
+        if weights is None:
+            w = np.full(m, 1.0 / m, dtype=np.float64)
+        else:
+            w = np.asarray(weights, dtype=np.float64)
+            w = w / float(np.sum(w))
+
+        bary = sum(float(wk) * ok for wk, ok in zip(w, ops, strict=False))
+        for _ in range(int(max_iter)):
+            b_sqrt, b_inv_sqrt = self._spd_sqrt_and_invsqrt(bary, eps=self.reg_eps)
+            acc = np.zeros_like(bary)
+            for wk, ok in zip(w, ops, strict=False):
+                inner = b_sqrt @ ok @ b_sqrt
+                inner_sqrt, _ = self._spd_sqrt_and_invsqrt(inner, eps=0.0)
+                acc += float(wk) * inner_sqrt
+            b_next = b_inv_sqrt @ (acc @ acc) @ b_inv_sqrt
+            b_next = 0.5 * (b_next + b_next.conj().T)
+            diff = float(np.linalg.norm(b_next - bary, ord="fro"))
+            bary = b_next
+            if diff <= tol:
+                break
+        return bary
+
+    @staticmethod
+    def sinkhorn_ot(
+        a: np.ndarray,
+        b: np.ndarray,
+        cost_matrix: np.ndarray,
+        *,
+        reg: float = 0.05,
+        max_iter: int = 200,
+        tol: float = 1e-9,
+    ) -> tuple[float, np.ndarray]:
+        """Log-domain stabilized Sinkhorn-Knopp entropic optimal transport."""
+        pa = np.asarray(a, dtype=np.float64).reshape(-1)
+        pb = np.asarray(b, dtype=np.float64).reshape(-1)
+        pa = pa / float(np.sum(pa))
+        pb = pb / float(np.sum(pb))
+        c = np.asarray(cost_matrix, dtype=np.float64)
+        log_a = np.log(np.maximum(pa, 1e-300))
+        log_b = np.log(np.maximum(pb, 1e-300))
+        k_log = -c / float(reg)
+        f = np.zeros_like(pa)
+        g = np.zeros_like(pb)
+        for _ in range(int(max_iter)):
+            f_prev = f
+            m_row = k_log + g[None, :]
+            m_row_max = np.max(m_row, axis=1, keepdims=True)
+            f = log_a - (m_row_max[:, 0] + np.log(np.sum(np.exp(m_row - m_row_max), axis=1)))
+            m_col = k_log + f[:, None]
+            m_col_max = np.max(m_col, axis=0, keepdims=True)
+            g = log_b - (m_col_max[0, :] + np.log(np.sum(np.exp(m_col - m_col_max), axis=0)))
+            if float(np.max(np.abs(f - f_prev))) < tol:
+                break
+        plan = np.exp(f[:, None] + k_log + g[None, :])
+        ot_cost = float(np.sum(plan * c))
+        return ot_cost, plan
