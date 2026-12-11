@@ -129,6 +129,7 @@ def from_cirq(
         (cirq.YYPowGate, "ryy"),
         (cirq.ZZPowGate, "rzz"),
     ]
+    controlled_rotations = (cirq.CXPowGate, getattr(cirq, "CYPowGate", ()))
     operations, diagnostics = [], []
     keys = dict(_incoming_keys or ())
     written_bits = {bit for targets in keys.values() for bit in targets}
@@ -384,7 +385,7 @@ def from_cirq(
                     angle = sympy_expression(gate.exponent * pi, location)
                     operations.append(Operation("cp", qubits, (angle,)))
                     phase += angle * float(gate.global_shift)
-                elif isinstance(gate, (cirq.CXPowGate, cirq.CYPowGate)):
+                elif isinstance(gate, controlled_rotations):
                     pi = dependency("sympy", "cirq").pi if cirq.is_parameterized(gate) else math.pi
                     angle = sympy_expression(gate.exponent * pi, location)
                     axis = "crx" if isinstance(gate, cirq.CXPowGate) else "cry"

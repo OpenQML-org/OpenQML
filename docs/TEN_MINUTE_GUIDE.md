@@ -1,171 +1,149 @@
-# Quickstart Guide
+# First steps with OpenQML
 
+Start with a circuit on your CPU. The sections that follow show how to calculate
+a gradient, train a layer, export a circuit, and allocate a portfolio. Each example
+can run on its own.
 
-For framework-native training, use the interfaces in the hybrid training guide. The higher-level compatibility layers provide a smaller application API.
+## Install and run a circuit
 
-This guide covers using OpenQML inside PyTorch, JAX, Flax, NumPy, and quantitative finance workflows with standard ML and finance arguments (`in_features`, `out_features`, `capacity`, `returns`, `fit`/`predict`/`optimize`).
+Use Python 3.10 or later. Run this command in a terminal.
 
-## 1. Choose a Layer Capacity from a Latency Budget
-
-`suggest_config` selects a capacity preset (`"small"`, `"medium"`, or `"expressive"`) from tensor dimensions and a target forward-pass latency:
-
-```python
-from openqml import suggest_config
-
-cfg = suggest_config(in_features=16, out_features=16, latency_budget_ms=8.0)
-print(cfg)  # AutoConfig(capacity='medium', in=16 -> out=16, hidden_dim=6, ...)
+```sh
+python -m pip install openqml
 ```
 
-## 2. Use Layers in PyTorch, JAX, Flax, or NumPy
+Save the following code as `first_circuit.py`, then run
+`python first_circuit.py` in the same environment.
 
-`QuantumLinear` and `QuantumResidualBlock` (aliased as `HybridLinear` and `HybridResidualBlock`, alongside multi-layer `HybridMLP`) take standard feature dimensions and expose `.to_torch()`, `.as_jax()`, and `.as_flax()` adapters as well as direct NumPy evaluation.
+```python
+import openqml as oq
 
-### PyTorch (`nn.Sequential`)
+circuit = oq.Circuit(2).h(0).cx(0, 1)
+state = oq.statevector(circuit, backend="numpy")
+print((abs(state) ** 2).round(3))
+```
+
+The output is `[0.5 0.  0.  0.5]`. The entries correspond to the states
+`00`, `01`, `10`, and `11`. OpenQML numbers qubits from zero. Each gate
+method returns a new circuit, so assign its result when adding gates in a loop.
+
+## Measure a circuit and calculate a gradient
+
+`Parameter` gives a gate angle a name. Use a dictionary to supply its value at
+execution time. This example measures the Pauli Z expectation and calculates its
+derivative with respect to the angle.
+
+```python
+import openqml as oq
+
+angle = oq.Parameter("angle")
+circuit = oq.Circuit(1).ry(angle, 0)
+observable = oq.PauliString("Z")
+bindings = {"angle": 0.4}
+
+value = oq.expectation(circuit, observable, bindings)
+gradient = oq.adjoint_vjp(circuit, [observable], bindings, [[1.0]])[0, 0]
+print(f"Expectation: {value:.6f}")
+print(f"Derivative:  {gradient:.6f}")
+```
+
+For this rotation, the expectation is `0.921061` and its derivative is
+`-0.389418`. The cotangent `[[1.0]]` asks for the gradient of the single
+expectation in this example.
+
+## Train a layer with PyTorch
+
+Install the PyTorch extra in the same environment.
+
+```sh
+python -m pip install "openqml[torch]"
+```
+
+`QuantumLinear` takes an input feature count and an output feature count.
+`.to_torch()` returns a module that you can use inside a PyTorch model.
 
 ```python
 import torch
-import torch.nn as nn
-from openqml import QuantumLinear, QuantumResidualBlock
 
-model = nn.Sequential(
-    nn.Linear(16, 8),
-    QuantumResidualBlock(8, capacity="medium", seed=42).to_torch(),
-    QuantumLinear(8, 2, capacity="small", seed=42).to_torch(),
+import openqml as oq
+
+model = torch.nn.Sequential(
+    torch.nn.Linear(3, 2),
+    oq.QuantumLinear(2, 1, capacity="small", seed=42).to_torch(),
 )
+inputs = torch.tensor([[0.1, 0.2, 0.3], [-0.2, 0.4, 0.1]])
+targets = torch.tensor([[0.4], [0.0]])
 
-x = torch.randn(16, 16)
-logits = model(x)
-logits.sum().backward()
+optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+optimizer.zero_grad()
+predictions = model(inputs)
+loss = torch.nn.functional.mse_loss(predictions, targets)
+loss.backward()
+optimizer.step()
+print(predictions.shape)
 ```
 
-### JAX and Flax
+The output shape is `torch.Size([2, 1])`. Adam receives the trainable
+parameters of both layers. JAX, Flax, and layers with custom circuits are
+covered in the [hybrid training guide](hybrid-training.md).
+For NumPy models with `fit` and `predict`, see [models and estimators](models.md).
+
+## Export a circuit to OpenQASM
+
+Export to OpenQASM 3 with the base installation. The result's `.value` field
+contains the program text.
 
 ```python
-import jax
-import jax.numpy as jnp
-from openqml import QuantumLinear, QuantumResidualBlock
+import openqml as oq
 
-# Functional JAX (params, apply_fn)
-params, apply_fn = QuantumLinear(8, 4, capacity="small", seed=42).as_jax()
-y = apply_fn(params, jnp.ones((8, 8)))
-
-# Flax Linen module
-block = QuantumResidualBlock(8, capacity="small", seed=42).as_flax()
-variables = block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
-out = block.apply(variables, jnp.ones((4, 8)))
+circuit = oq.Circuit(2).h(0).cx(0, 1)
+result = oq.convert(circuit, target="openqasm3")
+print(result.value)
 ```
 
-Note: for PyTorch-only code, `from openqml.quickstart import QuantumLinear, QuantumResidualBlock` returns `torch.nn.Module` instances directly without calling `.to_torch()`.
+Check the supported gates and control flow for your target before converting
+larger circuits. See the [interoperability guide](interoperability.md).
 
-## 3. Replace a Linear Layer in an Existing PyTorch Model
+## Allocate a portfolio and estimate risk
 
-`embed_quantum_layer` replaces a `nn.Linear` layer in place with a shape-preserving residual layer and copies the original linear weights onto the skip branch:
-
-```python
-import torch
-import torch.nn as nn
-from openqml import embed_quantum_layer
-
-mlp = nn.Sequential(nn.Linear(12, 8), nn.ReLU(), nn.Linear(8, 4))
-
-# Targets the second-to-last nn.Linear by default (or pass target_layer="0")
-embed_quantum_layer(mlp, capacity="medium", residual=True, seed=42)
-
-opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
-```
-
-## 4. Tabular Classification, Regression, and Feature Maps
-
-Tabular workloads run directly on NumPy without PyTorch or JAX (`QuantumClassifier` and `QuantumRegressor` are also exported as `HybridClassifier` and `HybridRegressor`; `list_models()` and `create_model()` expose additional architectures such as `"moe_transformer"` and `"gnn"`):
+Pass daily returns as a two-dimensional array with one row per trading day and
+one column per asset. This example uses synthetic returns for three assets and
+asks the optimizer for a portfolio with at most two holdings.
 
 ```python
 import numpy as np
-from openqml import QuantumClassifier, QuantumRegressor, QuantumFeatureMap
+
+import openqml as oq
 
 rng = np.random.default_rng(42)
-X = rng.normal(size=(80, 4))
-y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
-y_reg = np.sin(X[:, 0]) + 0.3 * X[:, 1]
+returns = rng.normal(0.0005, 0.01, size=(60, 3))
+optimizer = oq.QuantPortfolioOptimizer(cardinality=2, max_weight=0.65, seed=42)
+allocation = optimizer.optimize(returns)
+print("Weights:", allocation.weights.round(3))
 
-clf = QuantumClassifier(in_features=4, n_classes=2, capacity="small", epochs=20, seed=42)
-clf.fit(X[:60], y_cls[:60])
-print("Classification accuracy:", clf.score(X[60:], y_cls[60:]))
-
-reg = QuantumRegressor(in_features=4, capacity="small", epochs=20, seed=42)
-reg.fit(X[:60], y_reg[:60])
-print("Regression R^2:", reg.score(X[60:], y_reg[60:]))
-
-fmap = QuantumFeatureMap(in_features=4, out_features=6, capacity="small", seed=42)
-Z = fmap.fit_transform(X[:20])
-K = fmap.kernel_matrix(X[:20])  # (20, 20) cosine similarity kernel matrix
+portfolio_returns = returns @ allocation.weights
+risk = oq.QuantRiskEstimator(confidence=0.95, n_paths=512, seed=42)
+report = risk.estimate(portfolio_returns)
+print(f"95% VaR: {report.var:.4f}, 95% CVaR: {report.cvar:.4f}")
 ```
 
-## 5. Quantitative Finance Interfaces
+The weights follow the order of the input columns. See the [finance guide](finance.md)
+for solver selection, rolling backtests, and transaction costs.
 
-Pass historical return matrices `(T, N)` and factor matrices `(T, D)` directly, or call `optimize_cardinality_portfolio(returns, cardinality=2, max_weight=0.6, seed=42)` for a single cardinality-constrained solve:
+## Run the examples from a checkout
 
-```python
-import numpy as np
-from openqml import QuantPortfolioOptimizer, QuantRiskEstimator, QuantAlphaSignal
-
-rng = np.random.default_rng(123)
-returns = rng.normal([0.0003, 0.0011, 0.0014, -0.0001], [0.014, 0.011, 0.012, 0.015], size=(120, 4))
-
-# 1) Portfolio optimization and rolling out-of-sample backtest
-opt = QuantPortfolioOptimizer(risk_aversion=1.0, max_weight=0.6, cardinality=2, seed=42)
-alloc = opt.optimize(returns)
-bt = opt.backtest(returns, rebalance_every=20, lookback=60)
-print(alloc.summary())
-print(f"Backtest Sharpe: {bt.sharpe:.3f}, Max Drawdown: {bt.max_drawdown:.3%}")
-
-# 2) Tail-risk estimation (VaR, CVaR, volatility, tail ratio)
-risk = QuantRiskEstimator(confidence=0.95, n_paths=1024, seed=42).estimate(returns @ alloc.weights)
-print(f"95% VaR: {risk.var:.4f}, 95% CVaR: {risk.cvar:.4f}")
-
-# 3) Bounded nonlinear alpha signal in [-1, 1]
-factors = rng.normal(0.0, 0.8, size=(80, 4))
-fwd_ret = 0.01 * np.tanh(factors[:, 0] * factors[:, 1]) + rng.normal(0.0, 0.002, size=80)
-alpha = QuantAlphaSignal(capacity="small", epochs=20, lr=0.08, seed=42).fit(
-    factors[:60], fwd_ret[:60]
-)
-print(f"Out-of-sample IC: {alpha.information_coefficient(factors[60:], fwd_ret[60:]):.3f}")
-```
-
-## 6. Synthetic Sanity Check
-
-`quick_benchmark` runs a small synthetic check on classification, regression, or portfolio allocation to verify an installation (not a general performance benchmark):
-
-```python
-from openqml import quick_benchmark
-
-for task in ("classification", "regression", "portfolio"):
-    print(quick_benchmark(task, seed=42))
-```
-
-## 7. CLI Checks and Example Scripts
-
-Inspect the environment, run a smoke test, or run the engine benchmark from the CLI:
+After installing OpenQML, run these commands from the repository root.
 
 ```sh
-python -m openqml info --json
-python -m openqml doctor --json
-python -m openqml quickstart --json
-python -m openqml benchmark --json
+python examples/ten_minute_quickstart.py
+python examples/pytorch_zero_physics.py
+python examples/quant_zero_physics.py
 ```
 
-Run the standalone example scripts from a source checkout:
+The first script uses the base installation. The PyTorch script trains a layer
+when PyTorch is available and runs a NumPy example otherwise.
 
-```sh
-PYTHONPATH=src python3 examples/ten_minute_quickstart.py
-PYTHONPATH=src python3 examples/pytorch_zero_physics.py
-PYTHONPATH=src python3 examples/quant_zero_physics.py
-```
-
-## Advanced Documentation
-
-For direct control over circuits, observables, custom ansatze, or SDK interoperability:
-
-- [Deep Learning Layers and `HybridArchitecture`](deep-learning.md)
-- [Differentiable Financial Solvers and Scenario Models](finance.md)
-- [Cross-Framework Interoperability (Qiskit, PennyLane, Cirq, OpenQASM)](interoperability.md)
-- [Full Python API Reference](api.md)
+If an import fails, use `python -m pip show openqml` to check which environment
+contains the package. Run `python -m openqml doctor` to see available backends
+and optional dependencies. See the [Python API reference](api.md) for function
+signatures.
