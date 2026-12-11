@@ -4,6 +4,8 @@
 
 - Fix native simulation and tensor-network readouts, including MPS discarded-weight reporting,
   batched Pauli phases, mixed-precision CUDA angles, and noisy trajectory sampling.
+- Keep the identity coefficient exactly zero when propagating a traceless Pauli through
+  a unitary gate.
 - Apply autocast to PyTorch MPS readouts while retaining master-weight gradient dtypes. Keep
   JAX polar derivatives finite at repeated singular values in both differentiation modes.
 - Keep graph input checks and geometry workspace estimates traceable in older PyTorch. Plan

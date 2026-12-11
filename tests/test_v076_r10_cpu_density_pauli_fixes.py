@@ -226,7 +226,7 @@ def test_pauli_plan_evaluate_torch_int_and_float_order_independent():
 
 
 # ---------------------------------------------------------------------------
-# Defect 6: SparsePauliPlan.evaluate records peak_terms before mid-loop trim
+# Report the sparse Pauli frontier before trimming
 # ---------------------------------------------------------------------------
 
 
@@ -238,15 +238,15 @@ def test_sparse_pauli_plan_peak_terms_recorded_before_mid_loop_trim():
     circuit = CircuitBuilder(2).unitary(u2, 0, 1).build()
 
     res_exact = sparse_pauli.SparsePauliPlan(
-        circuit, [PauliString("ZZ")], max_terms=100, max_error=0.0
+        circuit, [PauliString("ZZ")], max_terms=15, max_error=0.0
     ).evaluate()
     res_trim = sparse_pauli.SparsePauliPlan(
         circuit, [PauliString("ZZ")], max_terms=2, max_error=100.0
     ).evaluate()
 
-    assert res_exact.peak_terms == (16,)
-    assert res_trim.peak_terms == (16,)
-    assert res_trim.discarded_terms == (14,)
+    assert res_exact.peak_terms == (15,)
+    assert res_trim.peak_terms == (15,)
+    assert res_trim.discarded_terms == (13,)
 
 
 # ---------------------------------------------------------------------------

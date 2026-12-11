@@ -337,12 +337,13 @@ def _transitions(op, bindings, charge, max_work, max_memory_mb):
     if exponent >= capacity.bit_length():
         raise ResourceError("Local Pauli transfer expansion exceeds work/memory budget.")
     charge(1 << exponent)
-    if name == "kraus":
-        matrices = tuple(np.asarray(k, complex) for k in op.kraus)
-    else:
+    unitary = name != "kraus"
+    if unitary:
         matrices = (
             _gate_matrix(name, [p.evaluate(bindings) for p in op.params], _TensorOps(), op.matrix),
         )
+    else:
+        matrices = tuple(np.asarray(k, complex) for k in op.kraus)
     basis = []
     for digits in product(range(4), repeat=arity):
         matrix = np.ones((1, 1), complex)
@@ -357,6 +358,8 @@ def _transitions(op, bindings, charge, max_work, max_memory_mb):
         local = 0
         for q in wires:
             local = (local << 2) | ((x >> q) & 1) | (((z >> q) & 1) << 1)
+        if local == 0:
+            return (((x, z), 1.0),)
         if local not in cache:
             evolved = sum(
                 get_compute_kernel().matmul(
@@ -367,6 +370,9 @@ def _transitions(op, bindings, charge, max_work, max_memory_mb):
             coefficients = get_compute_kernel().einsum("aij,ji->a", basis, evolved).real / len(
                 evolved
             )
+            if unitary:
+                # Conjugating a nonidentity Pauli by a unitary preserves its zero trace.
+                coefficients[0] = 0.0
             cache[local] = tuple((i, float(c)) for i, c in enumerate(coefficients) if c)
             charge(len(coefficients) * len(evolved) ** 2 * max(1, len(matrices)))
         result = []
