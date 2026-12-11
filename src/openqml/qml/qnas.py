@@ -17,6 +17,7 @@ from ..ir.observables import (
     PauliString,
     SparseHamiltonian,
     SparsePauliString,
+    _pauli_terms,
 )
 from ..sim import expectation, expectations_batch, statevector
 
@@ -47,6 +48,15 @@ def _validate_observable(observable: Any, n_qubits: int) -> ObservableType:
             "observable must be a PauliString, Hamiltonian, SparsePauliString, or "
             "SparseHamiltonian."
         )
+    terms = _pauli_terms(observable)
+    if not terms:
+        raise ValidationError("observable must contain at least one term.")
+    for term in terms:
+        width = term.num_qubits if isinstance(term, SparsePauliString) else len(term.paulis)
+        if width != n_qubits:
+            raise ValidationError(
+                f"observable qubit width ({width}) must match circuit n_qubits ({n_qubits})."
+            )
     return observable
 
 
@@ -120,22 +130,47 @@ class QNASConfig:
         ):
             raise ValidationError("n_layers must be an integer >= 1.")
         object.__setattr__(self, "n_layers", int(self.n_layers))
-        if not self.single_qubit_ops or any(
-            op not in _VALID_SINGLE_QUBIT_OPS for op in self.single_qubit_ops
+        if isinstance(self.single_qubit_ops, (str, bytes)):
+            raise ValidationError(
+                f"single_qubit_ops must be a sequence of gate names, not "
+                f"{type(self.single_qubit_ops).__name__}."
+            )
+        try:
+            sq_ops = tuple(self.single_qubit_ops)
+        except TypeError as exc:
+            raise ValidationError(
+                f"single_qubit_ops must be a non-empty subset of {_VALID_SINGLE_QUBIT_OPS}."
+            ) from exc
+        if not sq_ops or any(
+            not isinstance(op, str) or op not in _VALID_SINGLE_QUBIT_OPS for op in sq_ops
         ):
             raise ValidationError(
                 f"single_qubit_ops must be a non-empty subset of {_VALID_SINGLE_QUBIT_OPS}."
             )
-        if len(set(self.single_qubit_ops)) != len(self.single_qubit_ops):
+        if len(set(sq_ops)) != len(sq_ops):
             raise ValidationError("single_qubit_ops must not contain duplicates.")
-        if not self.entangler_ops or any(
-            op not in _VALID_ENTANGLER_OPS for op in self.entangler_ops
+        object.__setattr__(self, "single_qubit_ops", sq_ops)
+
+        if isinstance(self.entangler_ops, (str, bytes)):
+            raise ValidationError(
+                f"entangler_ops must be a sequence of entangler names, not "
+                f"{type(self.entangler_ops).__name__}."
+            )
+        try:
+            ent_ops = tuple(self.entangler_ops)
+        except TypeError as exc:
+            raise ValidationError(
+                f"entangler_ops must be a non-empty subset of {_VALID_ENTANGLER_OPS}."
+            ) from exc
+        if not ent_ops or any(
+            not isinstance(op, str) or op not in _VALID_ENTANGLER_OPS for op in ent_ops
         ):
             raise ValidationError(
                 f"entangler_ops must be a non-empty subset of {_VALID_ENTANGLER_OPS}."
             )
-        if len(set(self.entangler_ops)) != len(self.entangler_ops):
+        if len(set(ent_ops)) != len(ent_ops):
             raise ValidationError("entangler_ops must not contain duplicates.")
+        object.__setattr__(self, "entangler_ops", ent_ops)
         if (
             isinstance(self.steps, (bool, np.bool_))
             or not isinstance(self.steps, (int, np.integer))

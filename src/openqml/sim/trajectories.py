@@ -63,24 +63,34 @@ class ChannelSpec:
         if self.kind is ChannelKind.CUSTOM_KRAUS:
             if not self.kraus_ops:
                 raise ValidationError("CUSTOM_KRAUS requires non-empty kraus_ops.")
-            k0 = np.asarray(self.kraus_ops[0], dtype=np.complex128)
-            if k0.ndim != 2 or k0.shape[0] != k0.shape[1] or k0.shape[0] < 2:
+            try:
+                converted = tuple(
+                    np.ascontiguousarray(k, dtype=np.complex128) for k in self.kraus_ops
+                )
+            except (TypeError, ValueError) as exc:
                 raise ValidationError(
-                    "CUSTOM_KRAUS matrices must be 2D square with dimension >= 2."
+                    "All CUSTOM_KRAUS matrices must be valid complex numeric 2D arrays."
+                ) from exc
+            k0 = converted[0]
+            if (
+                k0.ndim != 2
+                or k0.shape[0] != k0.shape[1]
+                or k0.shape[0] < 2
+                or (k0.shape[0] & (k0.shape[0] - 1)) != 0
+            ):
+                raise ValidationError(
+                    "CUSTOM_KRAUS matrices must be 2D square with power-of-two dimension >= 2."
                 )
             dim = k0.shape[0]
-            for k in self.kraus_ops:
-                ka = np.asarray(k, dtype=np.complex128)
+            for ka in converted:
                 if ka.shape != (dim, dim) or not np.all(np.isfinite(ka)):
                     raise ValidationError(
                         "All CUSTOM_KRAUS matrices must be finite with identical square shape."
                     )
-            acc = sum(
-                np.asarray(k, dtype=np.complex128).conj().T @ np.asarray(k, dtype=np.complex128)
-                for k in self.kraus_ops
-            )
+            acc = sum(ka.conj().T @ ka for ka in converted)
             if not np.allclose(acc, np.eye(dim, dtype=np.complex128), atol=1e-10):
                 raise ValidationError("Kraus operators violate completeness sum(K_k^dag K_k) = I.")
+            object.__setattr__(self, "kraus_ops", converted)
         elif (
             isinstance(self.p, bool)
             or not isinstance(self.p, (int, float, np.integer, np.floating))
@@ -104,20 +114,26 @@ class ChannelSpec:
     @classmethod
     def thermal_relaxation(cls, t: float, t1: float, t2: float) -> tuple[ChannelSpec, ChannelSpec]:
         """Decompose T1/T2 thermal relaxation into (amplitude_damping, phase_damping)."""
+        for name, val in (("t", t), ("t1", t1), ("t2", t2)):
+            if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
+                raise ValidationError(
+                    f"thermal_relaxation parameter {name}={val!r} must be a real number."
+                )
+        tf, t1f, t2f = float(t), float(t1), float(t2)
         if (
-            not (math.isfinite(t) and math.isfinite(t1) and math.isfinite(t2))
-            or t < 0.0
-            or t1 <= 0.0
-            or t2 <= 0.0
+            not (math.isfinite(tf) and math.isfinite(t1f) and math.isfinite(t2f))
+            or tf < 0.0
+            or t1f <= 0.0
+            or t2f <= 0.0
         ):
             raise ValidationError("Require finite t >= 0, t1 > 0, t2 > 0.")
-        if t2 > 2.0 * t1 + 1e-12:
+        if t2f > 2.0 * t1f + 1e-12:
             raise ValidationError(
-                f"Unphysical thermal relaxation: T2 ({t2}) > 2 * T1 ({2.0 * t1})."
+                f"Unphysical thermal relaxation: T2 ({t2f}) > 2 * T1 ({2.0 * t1f})."
             )
-        gamma = min(1.0, max(0.0, -math.expm1(-t / t1)))
-        rate_phi = max(0.0, 2.0 / t2 - 1.0 / t1)
-        lam_phi = min(1.0, max(0.0, -math.expm1(-t * rate_phi)))
+        gamma = min(1.0, max(0.0, -math.expm1(-tf / t1f)))
+        rate_phi = max(0.0, 2.0 / t2f - 1.0 / t1f)
+        lam_phi = min(1.0, max(0.0, -math.expm1(-tf * rate_phi)))
         return (
             cls(ChannelKind.AMPLITUDE_DAMPING, p=gamma),
             cls(ChannelKind.PHASE_DAMPING, p=lam_phi),
@@ -133,6 +149,25 @@ class NoiseModel:
     gate_overrides: Mapping[str, tuple[ChannelSpec, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        def _validate_channels(channels: object, label: str) -> tuple[ChannelSpec, ...]:
+            if isinstance(channels, (str, bytes, Mapping)):
+                raise ValidationError(f"{label} must be a sequence of ChannelSpec instances.")
+            try:
+                ch_tuple = tuple(channels)  # type: ignore[arg-type]
+            except TypeError as exc:
+                raise ValidationError(
+                    f"{label} must be a sequence of ChannelSpec instances."
+                ) from exc
+            for ch in ch_tuple:
+                if not isinstance(ch, ChannelSpec):
+                    raise ValidationError(
+                        f"All entries in {label} must be ChannelSpec instances; "
+                        f"got {type(ch).__name__}."
+                    )
+            return ch_tuple
+
+        object.__setattr__(self, "default_1q", _validate_channels(self.default_1q, "default_1q"))
+        object.__setattr__(self, "default_2q", _validate_channels(self.default_2q, "default_2q"))
         if not isinstance(self.gate_overrides, Mapping):
             raise ValidationError(
                 "gate_overrides must be a mapping from gate name to ChannelSpec tuple."
@@ -146,7 +181,7 @@ class NoiseModel:
                 raise ValidationError(
                     f"Duplicate case-insensitive gate_overrides key: {k!r} collides with {low!r}."
                 )
-            normalized[low] = tuple(v)
+            normalized[low] = _validate_channels(v, f"gate_overrides[{k!r}]")
         object.__setattr__(self, "gate_overrides", normalized)
 
     @property
@@ -304,7 +339,16 @@ class QuantumTrajectoryPlan:
             self.batch_size -= self.batch_size % 2
 
     def run(self, observables: Sequence[PauliString | Hamiltonian]) -> TrajectoryResult:
-        obs_tuple = tuple(observables)
+        if isinstance(observables, (str, bytes, Mapping, PauliString, Hamiltonian)):
+            raise ValidationError(
+                "observables must be a non-empty sequence of PauliString or Hamiltonian instances."
+            )
+        try:
+            obs_tuple = tuple(observables)
+        except TypeError as exc:
+            raise ValidationError(
+                "observables must be a non-empty sequence of PauliString or Hamiltonian instances."
+            ) from exc
         if not obs_tuple:
             raise ValidationError("At least one observable is required.")
         for obs in obs_tuple:
@@ -320,6 +364,8 @@ class QuantumTrajectoryPlan:
                             f"Hamiltonian term length {len(t.paulis)} != circuit "
                             f"n_qubits={self.n_qubits}."
                         )
+            else:
+                raise ValidationError(f"Unsupported observable type {type(obs).__name__}.")
         cfg = self.config
         n_obs = len(obs_tuple)
         ranges = np.array([_obs_spectral_range(o) for o in obs_tuple], dtype=np.float64)
@@ -543,19 +589,20 @@ class QuantumTrajectoryPlan:
                 return
             # Compute P_1(q) = sum_{bit q = 1} |psi_i|^2 directly via reshaped view
             view = states.reshape(states.shape[0], 1 << q, 2, 1 << (self.n_qubits - 1 - q))
+            p0_raw = np.sum(view[:, :, 0, :].real ** 2 + view[:, :, 0, :].imag ** 2, axis=(1, 2))
             p1_raw = np.sum(view[:, :, 1, :].real ** 2 + view[:, :, 1, :].imag ** 2, axis=(1, 2))
-            p1 = np.clip(gamma * p1_raw, 0.0, 1.0)
-            jump = u < p1
+            p1_prob = np.clip(gamma * p1_raw / np.maximum(p0_raw + p1_raw, eps), 0.0, 1.0)
+            no_jump_norm_sq = p0_raw + (1.0 - gamma) * p1_raw
+            jump = (u < p1_prob) | ((no_jump_norm_sq <= eps) & (p1_raw > 0.0))
             no_jump = ~jump
             if np.any(jump):
                 idx = np.flatnonzero(jump)
-                scale = np.sqrt(gamma / np.maximum(p1[idx], eps))[:, None, None]
+                scale = (1.0 / np.sqrt(np.maximum(p1_raw[idx], eps)))[:, None, None]
                 view[idx, :, 0, :] = view[idx, :, 1, :] * scale
                 view[idx, :, 1, :] = 0.0
             if np.any(no_jump):
                 idx = np.flatnonzero(no_jump)
-                p0 = np.maximum(1.0 - p1[idx], eps)
-                inv_sq_p0 = (1.0 / np.sqrt(p0))[:, None, None]
+                inv_sq_p0 = (1.0 / np.sqrt(np.maximum(no_jump_norm_sq[idx], eps)))[:, None, None]
                 view[idx, :, 0, :] *= inv_sq_p0
                 view[idx, :, 1, :] *= inv_sq_p0 * math.sqrt(max(0.0, 1.0 - gamma))
             return
@@ -582,9 +629,15 @@ class QuantumTrajectoryPlan:
             probs[:, k_idx] = np.sum(cand.real**2 + cand.imag**2, axis=1)
         probs = np.maximum(probs, 0.0)
         probs /= np.maximum(probs.sum(axis=1, keepdims=True), eps)
+        has_pos = probs > 0.0
+        last_nz = np.where(
+            np.any(has_pos, axis=1),
+            r - 1 - np.argmax(has_pos[:, ::-1], axis=1),
+            0,
+        )
         cdf = np.cumsum(probs, axis=1)
         cdf[:, -1] = 1.0
-        chosen = (u[:, None] >= cdf).sum(axis=1)
+        chosen = np.minimum((u[:, None] >= cdf).sum(axis=1), last_nz)
         for k_idx, k_mat in enumerate(ops):
             idx = np.flatnonzero(chosen == k_idx)
             if idx.size:

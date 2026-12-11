@@ -38,29 +38,28 @@ def test_openqml_models_not_shadowed_and_preserves_exports():
 
 def test_muon_optimizer_does_not_mutate_buffer_on_numerical_error():
     # Case 1: first step overflows -> _buf stays empty and step_count stays 0
-    opt = MuonOptimizer(lr=1e200, weight_decay=1e200)
+    opt = MuonOptimizer(lr=1e308, weight_decay=0.0)
     with pytest.raises(NumericalError):
-        opt.step(np.array([1.0, 2.0]), np.array([0.1, 0.2]))
+        opt.step(np.array([1e308, 1e308]), np.array([-1.0, -1.0]))
     assert opt.step_count == 0
     assert opt.state_dict() == {"step_count": 0, "buf": {}}
 
     # Case 2: after a valid step, a subsequent failing step leaves prior buffer intact
     opt2 = MuonOptimizer(lr=0.1, weight_decay=0.0)
-    p1 = opt2.step(np.array([1.0, 2.0]), np.array([0.5, -0.5]))
+    opt2.step(np.array([1.0, 2.0]), np.array([0.5, -0.5]))
     assert opt2.step_count == 1
     saved_buf = opt2._buf[0].copy()
 
-    opt2.lr = 1e200
-    opt2.weight_decay = 1e200
+    opt2.lr = 1e308
     with pytest.raises(NumericalError):
-        opt2.step(p1, np.array([0.2, 0.3]))
+        opt2.step(np.array([1e308, 1e308]), np.array([-0.2, -0.3]))
     assert opt2.step_count == 1
     np.testing.assert_array_equal(opt2._buf[0], saved_buf)
 
     # Case 3: large-gradient branch (grad_scale > 1e150) failing step leaves state intact
-    opt3 = MuonOptimizer(lr=1e200, weight_decay=1e200)
+    opt3 = MuonOptimizer(lr=1e308, weight_decay=0.0)
     with pytest.raises(NumericalError):
-        opt3.step(np.array([1.0, 2.0]), np.array([1e160, -1e160]))
+        opt3.step(np.array([1e308, 1e308]), np.array([-1e160, -1e160]))
     assert opt3.step_count == 0
     assert opt3._buf == {}
 

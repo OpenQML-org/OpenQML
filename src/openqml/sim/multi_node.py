@@ -556,10 +556,13 @@ def _distributed_spawn_worker(
 ) -> None:
     import os
 
+    import torch
     import torch.distributed as dist
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
+    if backend_name == "nccl" and torch.cuda.is_available():
+        torch.cuda.set_device(rank % max(1, torch.cuda.device_count()))
     dist.init_process_group(backend_name, rank=rank, world_size=world_size)
     try:
         sim = MultiNodeStateSimulator(topology)

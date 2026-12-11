@@ -246,8 +246,10 @@ def black_scholes_price(
     dividend_yield = _validate_real_scalar(dividend_yield, "dividend_yield")
     disc_r = math.exp(-rate * maturity)
     disc_q = math.exp(-dividend_yield * maturity)
+    fwd_s = spot * disc_q
+    pv_k = strike * disc_r
     if sigma == 0.0:
-        intrinsic = spot * disc_q - strike * disc_r
+        intrinsic = fwd_s - pv_k
         return max(intrinsic, 0.0) if opt == "european_call" else max(-intrinsic, 0.0)
 
     vol_sqrt_t = sigma * math.sqrt(maturity)
@@ -255,9 +257,18 @@ def black_scholes_price(
         math.log(spot / strike) + (rate - dividend_yield + 0.5 * sigma * sigma) * maturity
     ) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
+    # Compute ITM options via put-call parity from the OTM counterpart using the
+    # complementary normal tail (_norm_cdf = 0.5 * erfc(-x / sqrt(2))) so deep ITM
+    # time values never suffer catastrophic cancellation against intrinsic value.
+    if fwd_s >= pv_k:
+        otm_put = max(0.0, pv_k * _norm_cdf(-d2) - fwd_s * _norm_cdf(-d1))
+        if opt == "european_put":
+            return otm_put
+        return (fwd_s - pv_k) + otm_put
+    otm_call = max(0.0, fwd_s * _norm_cdf(d1) - pv_k * _norm_cdf(d2))
     if opt == "european_call":
-        return spot * disc_q * _norm_cdf(d1) - strike * disc_r * _norm_cdf(d2)
-    return strike * disc_r * _norm_cdf(-d2) - spot * disc_q * _norm_cdf(-d1)
+        return otm_call
+    return (pv_k - fwd_s) + otm_call
 
 
 def black_scholes_implied_vol(
@@ -285,12 +296,10 @@ def black_scholes_implied_vol(
     tol = _validate_real_scalar(tol, "tol", min_value=0.0, strict_min=True)
     disc_r = math.exp(-rate * maturity)
     disc_q = math.exp(-dividend_yield * maturity)
-    intrinsic = (
-        max(spot * disc_q - strike * disc_r, 0.0)
-        if opt == "european_call"
-        else max(strike * disc_r - spot * disc_q, 0.0)
-    )
-    upper_bound = spot * disc_q if opt == "european_call" else strike * disc_r
+    fwd_s = spot * disc_q
+    pv_k = strike * disc_r
+    intrinsic = max(fwd_s - pv_k, 0.0) if opt == "european_call" else max(pv_k - fwd_s, 0.0)
+    upper_bound = fwd_s if opt == "european_call" else pv_k
     lo_eps = 1e-15 * intrinsic
     hi_eps = 1e-15 * upper_bound
     if price <= intrinsic + lo_eps or price >= upper_bound - hi_eps:
@@ -299,22 +308,37 @@ def black_scholes_implied_vol(
             f"({intrinsic:.6g}, {upper_bound:.6g})."
         )
 
+    # Map ITM quotes to their OTM time value via put-call parity so bisection
+    # operates on the cancellation-free OTM price and scales tolerance by time value.
+    if opt == "european_call" and fwd_s > pv_k:
+        target_opt = "european_put"
+        target_price = price - (fwd_s - pv_k)
+    elif opt == "european_put" and pv_k > fwd_s:
+        target_opt = "european_call"
+        target_price = price - (pv_k - fwd_s)
+    else:
+        target_opt = opt
+        target_price = price
+
     lo, hi = 0.0, 5.0
     while (
-        black_scholes_price(spot, strike, maturity, rate, hi, opt, dividend_yield) < price
+        black_scholes_price(spot, strike, maturity, rate, hi, target_opt, dividend_yield)
+        < target_price
         and hi < 50.0
     ):
         hi *= 2.0
-    if black_scholes_price(spot, strike, maturity, rate, hi, opt, dividend_yield) < price:
+    if (
+        black_scholes_price(spot, strike, maturity, rate, hi, target_opt, dividend_yield)
+        < target_price
+    ):
         raise ValidationError("Unable to bracket implied volatility below 50.0.")
 
-    price_tol = tol * max(abs(price), 1e-300)
-    for _ in range(100):
+    for _ in range(120):
         mid = 0.5 * (lo + hi)
-        val = black_scholes_price(spot, strike, maturity, rate, mid, opt, dividend_yield)
-        if abs(val - price) <= price_tol or (hi - lo) <= tol:
+        val = black_scholes_price(spot, strike, maturity, rate, mid, target_opt, dividend_yield)
+        if val == target_price or (hi - lo) <= tol:
             return mid
-        if val < price:
+        if val < target_price:
             lo = mid
         else:
             hi = mid

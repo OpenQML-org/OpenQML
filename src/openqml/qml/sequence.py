@@ -269,6 +269,8 @@ class QuantumLinearAttentionPlan:
                 "queries and keys must have matching (B, L, d_k) shapes and values "
                 "must match (B, L, d_v)."
             )
+        if q.shape[-1] < 1 or v.shape[-1] < 1:
+            raise ValidationError("queries, keys, and values must have feature dimension >= 1.")
         bsz, seq_len, _ = q.shape
         phi_q = self._positive_features(q)
         phi_k = self._positive_features(k)
@@ -304,6 +306,9 @@ class QuantumLinearAttentionPlan:
 
 def build_torch_hamiltonian_ssm(d_model: int, d_state: int, *, damping_floor: float = 1e-4):
     """Construct a PyTorch nn.Module implementing the dissipative Hamiltonian SSM."""
+    d_model = _validate_int(d_model, "d_model", 1)
+    d_state = _validate_int(d_state, "d_state", 1)
+    damping_floor = _validate_real(damping_floor, "damping_floor", strictly_positive=True)
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -325,7 +330,14 @@ def build_torch_hamiltonian_ssm(d_model: int, d_state: int, *, damping_floor: fl
             unbatched = x.ndim == 2
             if unbatched:
                 x = x.unsqueeze(0)
+            if x.ndim != 3 or x.shape[2] != self.d_model:
+                raise ValidationError(
+                    f"Expected x shape (..., L, {self.d_model}), got {tuple(x.shape)}."
+                )
             bsz, seq_len, _ = x.shape
+            if seq_len == 0:
+                y = x.new_empty((bsz, 0, self.d_model))
+                return y[0] if unbatched else y
             delta = F.softplus(self.proj_delta(x))
             omega = self.proj_omega(x)
             gamma = F.softplus(self.proj_gamma(x)) + self.damping_floor

@@ -21,6 +21,29 @@ def _remove_hooks(handles):
     handles.clear()
 
 
+class _HybridBlockAdapter:
+    def __init__(self, network, param_name, parameter, execution):
+        self.network = network
+        self.param_name = param_name
+        self.weights = parameter
+        self._execution = execution
+        self.circuit = execution.spec.circuit
+        self.input_parameters = execution.spec.input_parameters
+        self.weight_parameters = execution.spec.weight_parameters
+        if execution.layer is not None and hasattr(execution.layer, "limits"):
+            self.limits = execution.layer.limits
+        else:
+            self.limits = {
+                "max_memory_mb": network.architecture.max_memory_mb,
+                "max_qubits": None,
+            }
+        self.execution_backend = (
+            "torch"
+            if not execution.external and not execution.distributed and not execution.native_state
+            else "external"
+        )
+
+
 class HybridQNM(torch.optim.AdamW):
     """AdamW classical groups and QFIM/momentum/polar quantum groups.
 
@@ -42,6 +65,7 @@ class HybridQNM(torch.optim.AdamW):
         weight_decay=0.01,
         **adam_options,
     ):
+        from ._torch_network import HybridNetwork
         from .torch import QuantumLayer
 
         if not isinstance(model, torch.nn.Module):
@@ -66,11 +90,16 @@ class HybridQNM(torch.optim.AdamW):
             raise ValidationError("Use block_shapes and quantum_lr for group layout and rates.")
         wrapped = isinstance(model, torch.nn.parallel.DistributedDataParallel)
         owner = model.module if wrapped else model
-        layers = [
-            (name, layer)
-            for name, layer in owner.named_modules()
-            if isinstance(layer, QuantumLayer)
-        ]
+        layers = []
+        for name, mod in owner.named_modules():
+            if isinstance(mod, QuantumLayer):
+                layers.append((name, mod))
+            elif isinstance(mod, HybridNetwork):
+                for param_name, parameter, execution in mod._quantum_block_entries():
+                    full_name = f"{name}.{param_name}" if name else param_name
+                    layers.append(
+                        (full_name, _HybridBlockAdapter(mod, param_name, parameter, execution))
+                    )
         if wrapped and isinstance(block_shapes, Mapping):
             names = {name for name, _ in layers}
             canonical = {}
@@ -123,7 +152,10 @@ class HybridQNM(torch.optim.AdamW):
             shapes = (
                 block_shapes.get(name) if isinstance(block_shapes, Mapping) else block_shapes
             ) or ((1, len(names)),)
-            geometry = DistanceAwareQNM(plan, shapes, learning_rate=quantum_lr, **options)
+            block_options = dict(options)
+            if "max_iterations" not in block_options and len(names) > 16:
+                block_options["max_iterations"] = max(32, 2 * len(names))
+            geometry = DistanceAwareQNM(plan, shapes, learning_rate=quantum_lr, **block_options)
             self._quantum.append((name, layer, parameter, positions, geometry))
             quantum_ids.add(id(parameter))
         if not self._quantum:
@@ -148,7 +180,7 @@ class HybridQNM(torch.optim.AdamW):
         owner = weakref.ref(self)
         for name, layer, _, _, _ in self._quantum:
 
-            def hook(module, args, kwargs, output, name=name):
+            def register_capture(inputs, output, *, max_memory_mb, name=name):
                 optimizer = owner()
                 if (
                     optimizer is None
@@ -156,7 +188,6 @@ class HybridQNM(torch.optim.AdamW):
                     or not output.requires_grad
                 ):
                     return
-                inputs = args[0] if args else kwargs.get("inputs")
                 with optimizer._lock:
                     if optimizer._closed:
                         return
@@ -179,7 +210,7 @@ class HybridQNM(torch.optim.AdamW):
                         needed = count * inputs.shape[-1] * inputs.element_size()
                         get_compute_kernel().admit(
                             optimizer._captured_bytes + needed,
-                            module.limits["max_memory_mb"],
+                            max_memory_mb,
                             itemsize=1,
                         )
                         values = inputs.detach().reshape(count, inputs.shape[-1]).clone()
@@ -188,7 +219,23 @@ class HybridQNM(torch.optim.AdamW):
 
                 handle.append(output.register_hook(capture))
 
-            handles.append(layer.register_forward_hook(hook, with_kwargs=True))
+            if isinstance(layer, _HybridBlockAdapter):
+                max_mem = layer.limits["max_memory_mb"]
+                handles.append(
+                    layer.network.register_quantum_hook(
+                        layer.param_name,
+                        lambda inputs, output, _cb=register_capture, _m=max_mem: _cb(
+                            inputs, output, max_memory_mb=_m
+                        ),
+                    )
+                )
+            else:
+
+                def hook(module, args, kwargs, output, _cb=register_capture):
+                    inputs = args[0] if args else kwargs.get("inputs")
+                    _cb(inputs, output, max_memory_mb=module.limits["max_memory_mb"])
+
+                handles.append(layer.register_forward_hook(hook, with_kwargs=True))
         self._finalize = weakref.finalize(self, _remove_hooks, handles)
 
     def close(self):

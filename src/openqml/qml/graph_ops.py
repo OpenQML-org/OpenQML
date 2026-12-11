@@ -433,13 +433,16 @@ class QuantumSpectralDiffusionLayer:
         a = np.maximum(a, 0.0)
         self.chebyshev_order = integer(chebyshev_order, "chebyshev_order", 0)
         deg = np.sum(a, axis=1)
-        inv_sqrt_deg = np.where(deg > 1e-12, 1.0 / np.sqrt(np.maximum(deg, 1e-12)), 0.0)
+        isolated = deg <= 1e-12
+        inv_sqrt_deg = np.where(isolated, 0.0, 1.0 / np.sqrt(np.maximum(deg, 1e-12)))
         norm_adj = (inv_sqrt_deg[:, None] * a) * inv_sqrt_deg[None, :]
         self.num_nodes = int(a.shape[0])
-        # Normalized Laplacian L = I - norm_adj has eigenvalues in [0, 2];
-        # Rescaled L_tilde = L - I = -norm_adj has eigenvalues strictly in [-1, 1]!
-        self.l_tilde = -norm_adj
-        self.laplacian = np.eye(self.num_nodes, dtype=np.float64) - norm_adj
+        active = (~isolated).astype(np.float64)
+        # Normalized Laplacian L = diag(active) - norm_adj has eigenvalues in [0, 2]
+        # (isolated nodes have eigenvalue 0 and zero phase drift);
+        # Rescaled L_tilde = L - I has eigenvalues strictly in [-1, 1].
+        self.laplacian = np.diag(active) - norm_adj
+        self.l_tilde = self.laplacian - np.eye(self.num_nodes, dtype=np.float64)
 
     def evolve_ctqw(self, features: np.ndarray, t: float) -> np.ndarray:
         """Apply unitary CTQW ``exp(-i t L) @ features`` via O(K * |E| * D) Chebyshev recurrence."""
@@ -461,7 +464,14 @@ class QuantumSpectralDiffusionLayer:
             raise ValidationError(
                 f"Expected features with {self.num_nodes} nodes and >= 1 feature, got {x.shape}."
             )
-        k_max = self.chebyshev_order
+        k_max = (
+            self.chebyshev_order
+            if t_f == 0.0
+            else max(
+                self.chebyshev_order,
+                int(math.ceil(abs(t_f) + 6.0 * (abs(t_f) ** (1.0 / 3.0)) + 12)),
+            )
+        )
         ks = np.arange(k_max + 1)
         coeffs = np.exp(-1j * t_f) * np.where(ks == 0, 1.0, 2.0) * ((-1j) ** ks) * jv(ks, t_f)
         coeffs = np.ascontiguousarray(coeffs, dtype=np.complex128)

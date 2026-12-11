@@ -118,7 +118,7 @@ def export_qir(
     body: list[str] = []
     label_counter = 0
     ssa_counter = 0
-    result_count = max(circuit.num_clbits, 0)
+    measured_results: set[int] = set()
 
     def _next_ssa() -> str:
         nonlocal ssa_counter
@@ -133,7 +133,7 @@ def export_qir(
     seen_measure = False
 
     def _emit_ops(ops: tuple[Operation, ...]) -> None:
-        nonlocal result_count, seen_measure
+        nonlocal seen_measure
         for op in ops:
             name = op.name
             if op.kraus is not None:
@@ -188,8 +188,12 @@ def export_qir(
             elif name == "measure":
                 seen_measure = True
                 decls.add("declare void @__quantum__qis__mz__body(%Qubit*, %Result*)")
-                cbit = op.clbits[0] if op.clbits else result_count
-                result_count = max(result_count, cbit + 1)
+                cbit = (
+                    op.clbits[0]
+                    if op.clbits
+                    else ((max(measured_results) + 1) if measured_results else 0)
+                )
+                measured_results.add(cbit)
                 body.append(
                     f"  call void @__quantum__qis__mz__body({_qptr(op.qubits[0])}, {_rptr(cbit)})"
                 )
@@ -241,14 +245,18 @@ def export_qir(
 
     _emit_ops(tuple(lowered_ops))
 
+    recorded_results = sorted(measured_results)
+    required_num_results = (max(recorded_results) + 1) if recorded_results else 0
+
     # Record outputs per QIR Base/Adaptive specification
-    if result_count > 0:
+    if recorded_results:
         decls.add("declare void @__quantum__rt__tuple_record_output(i64, i8*)")
         decls.add("declare void @__quantum__rt__result_record_output(%Result*, i8*)")
         body.append(
-            f"  call void @__quantum__rt__tuple_record_output(i64 {result_count}, i8* null)"
+            "  call void @__quantum__rt__tuple_record_output("
+            f"i64 {len(recorded_results)}, i8* null)"
         )
-        for r in range(result_count):
+        for r in recorded_results:
             body.append(f"  call void @__quantum__rt__result_record_output({_rptr(r)}, i8* null)")
     body.append("  ret void")
 
@@ -268,7 +276,7 @@ def export_qir(
         (
             f'attributes #0 = {{ "entry_point" "output_labeling_schema"="schema_id" '
             f'"qir_profiles"="{profile_attr}" "required_num_qubits"="{circuit.num_qubits}" '
-            f'"required_num_results"="{result_count}" }}'
+            f'"required_num_results"="{required_num_results}" }}'
         ),
         "",
     ]

@@ -254,6 +254,7 @@ class SparsePauliPlan:
                             charge(1)
                             output[key] = output.get(key, 0.0) + coefficient * factor
                         if len(output) > 2 * self._capacity:
+                            peak = max(peak, len(output))
                             output = trim(output)
                     peak = max(peak, len(output))
                     frontier = trim(output)
@@ -449,13 +450,23 @@ def walsh_pauli_z_decompose(
     $w_S = \frac{1}{2^n} \sum_{z=0}^{2^n-1} (-1)^{\mathrm{popcount}(S \land z)} C(z)$
     such that $C(z) = \sum_S w_S \prod_{q \in S} Z_q$ exactly.
     """
-    diag = np.ascontiguousarray(np.asarray(cost_diagonal, dtype=np.float64).reshape(-1))
+    tol_val = real(tol)
+    if tol_val < 0.0:
+        raise ValidationError(f"tol must be a finite non-negative real number; got {tol!r}.")
+    raw = np.asarray(cost_diagonal)
+    if raw.ndim != 1:
+        raise ValidationError(f"cost_diagonal must be a 1D real array; got ndim={raw.ndim}.")
+    if raw.dtype.kind not in "iuf":
+        raise ValidationError(f"cost_diagonal must have a real numeric dtype; got {raw.dtype}.")
+    diag = np.ascontiguousarray(raw, dtype=np.float64)
+    if not np.all(np.isfinite(diag)):
+        raise ValidationError("cost_diagonal entries must all be finite.")
     dim = int(diag.shape[0])
     if dim < 1 or (dim & (dim - 1)) != 0:
-        raise ValueError("cost_diagonal length must be a positive power of 2.")
+        raise ValidationError("cost_diagonal length must be a positive power of 2.")
     num_qubits = dim.bit_length() - 1
     spectrum = fast_hadamard_transform(diag, normalize="inverse")
-    nz = np.flatnonzero(np.abs(spectrum) > float(tol))
+    nz = np.flatnonzero(np.abs(spectrum) > tol_val)
     terms = [(int(mask), float(spectrum[mask])) for mask in nz]
     # Reconstruct C(z) from the thresholded terms to report the actual truncation error.
     filtered = np.zeros_like(spectrum)

@@ -290,16 +290,18 @@ def run_simulator_benchmark(
             hint="Pass a tuple or list of integers, e.g. qubit_counts=(6, 8).",
         )
     try:
-        qubit_list = tuple(qubit_counts)
+        raw_qubits = tuple(qubit_counts)
     except TypeError as exc:
         raise ValidationError(
             "qubit_counts must be a non-empty sequence of positive integers.",
             hint="Pass a tuple or list of integers, e.g. qubit_counts=(6, 8).",
         ) from exc
-    if not qubit_list or any(
-        not isinstance(n, int) or isinstance(n, bool) or n < 1 for n in qubit_list
+    if not raw_qubits or any(
+        isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or int(n) < 1
+        for n in raw_qubits
     ):
         raise ValidationError("qubit_counts must be a non-empty sequence of positive integers.")
+    qubit_list = tuple(int(n) for n in raw_qubits)
     if engines is not None:
         if isinstance(engines, (str, bytes)):
             raise ValidationError(
@@ -313,40 +315,64 @@ def run_simulator_benchmark(
             engines = tuple(engines)
         except TypeError as exc:
             raise ValidationError("engines must be a sequence of engine names.") from exc
-    if not isinstance(depth, int) or isinstance(depth, bool) or depth < 1:
-        raise ValidationError("depth must be a positive integer.")
-    if not isinstance(n_warmup, int) or isinstance(n_warmup, bool) or n_warmup < 0:
-        raise ValidationError("n_warmup must be a non-negative integer.")
-    if not isinstance(n_repeats, int) or isinstance(n_repeats, bool) or n_repeats < 1:
-        raise ValidationError("n_repeats must be a positive integer.")
     if (
-        not isinstance(n_trajectories, int)
-        or isinstance(n_trajectories, bool)
-        or n_trajectories < 1
+        isinstance(depth, (bool, np.bool_))
+        or not isinstance(depth, (int, np.integer))
+        or int(depth) < 1
+    ):
+        raise ValidationError("depth must be a positive integer.")
+    depth = int(depth)
+    if (
+        isinstance(n_warmup, (bool, np.bool_))
+        or not isinstance(n_warmup, (int, np.integer))
+        or int(n_warmup) < 0
+    ):
+        raise ValidationError("n_warmup must be a non-negative integer.")
+    n_warmup = int(n_warmup)
+    if (
+        isinstance(n_repeats, (bool, np.bool_))
+        or not isinstance(n_repeats, (int, np.integer))
+        or int(n_repeats) < 1
+    ):
+        raise ValidationError("n_repeats must be a positive integer.")
+    n_repeats = int(n_repeats)
+    if (
+        isinstance(n_trajectories, (bool, np.bool_))
+        or not isinstance(n_trajectories, (int, np.integer))
+        or int(n_trajectories) < 1
     ):
         raise ValidationError("n_trajectories must be a positive integer.")
+    n_trajectories = int(n_trajectories)
     if (
-        not isinstance(mps_max_bond_dim, int)
-        or isinstance(mps_max_bond_dim, bool)
-        or mps_max_bond_dim < 1
+        isinstance(mps_max_bond_dim, (bool, np.bool_))
+        or not isinstance(mps_max_bond_dim, (int, np.integer))
+        or int(mps_max_bond_dim) < 1
     ):
         raise ValidationError("mps_max_bond_dim must be a positive integer.")
+    mps_max_bond_dim = int(mps_max_bond_dim)
     if (
-        isinstance(pauli_truncation, bool)
-        or not isinstance(pauli_truncation, (int, float))
-        or not math.isfinite(pauli_truncation)
-        or pauli_truncation < 0
+        isinstance(pauli_truncation, (bool, np.bool_))
+        or not isinstance(pauli_truncation, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(pauli_truncation))
+        or float(pauli_truncation) < 0
     ):
         raise ValidationError("pauli_truncation must be a finite non-negative number.")
+    pauli_truncation = float(pauli_truncation)
     if (
-        isinstance(max_memory_mb, bool)
-        or not isinstance(max_memory_mb, (int, float))
-        or not math.isfinite(max_memory_mb)
-        or max_memory_mb <= 0
+        isinstance(max_memory_mb, (bool, np.bool_))
+        or not isinstance(max_memory_mb, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(max_memory_mb))
+        or float(max_memory_mb) <= 0
     ):
         raise ValidationError("max_memory_mb must be a finite positive number.")
-    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+    max_memory_mb = float(max_memory_mb)
+    if (
+        isinstance(seed, (bool, np.bool_))
+        or not isinstance(seed, (int, np.integer))
+        or int(seed) < 0
+    ):
         raise ValidationError("seed must be a non-negative integer.")
+    seed = int(seed)
     if type(include_noisy) is not bool:
         raise ValidationError("include_noisy must be a boolean.")
     if cases is not None:

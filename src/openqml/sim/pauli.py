@@ -539,18 +539,43 @@ def _prepare_bindings(
         bindings = clean
     ops = _TensorOps(backend, like)
     if like is None and backend != "numpy":
-        native_type = ops.xp.Tensor if backend == "torch" else ops.xp.ndarray
-        prototype = next(
-            (
+        if backend == "torch":
+            native_values = [v for v in bindings.values() if isinstance(v, ops.xp.Tensor)]
+            if native_values:
+                first_device = native_values[0].device
+                for v in native_values[1:]:
+                    if v.device != first_device:
+                        raise ValidationError("PyTorch circuit bindings must share a device.")
+                floating = [v for v in native_values if v.is_floating_point()]
+                if floating:
+                    dtype = floating[0].dtype
+                    for v in floating[1:]:
+                        dtype = ops.xp.promote_types(dtype, v.dtype)
+                    prototype = (
+                        floating[0]
+                        if floating[0].dtype == dtype
+                        else ops.xp.empty((), dtype=dtype, device=first_device)
+                    )
+                else:
+                    prototype = ops.xp.empty((), dtype=ops.xp.float64, device=first_device)
+                ops = _TensorOps(backend, prototype)
+        else:
+            native_values = [
                 v
                 for v in bindings.values()
-                if isinstance(v, native_type)
-                or (backend == "jax" and type(v).__module__.startswith(("jax", "jaxlib")))
-            ),
-            None,
-        )
-        if prototype is not None:
-            ops = _TensorOps(backend, prototype)
+                if isinstance(v, ops.xp.ndarray) or type(v).__module__.startswith(("jax", "jaxlib"))
+            ]
+            if native_values:
+                floating = [
+                    v
+                    for v in native_values
+                    if ops.xp.issubdtype(ops.xp.asarray(v).dtype, ops.xp.floating)
+                ]
+                if floating:
+                    prototype = floating[0]
+                else:
+                    prototype = ops.xp.asarray(0.0, dtype=ops.xp.float64)
+                ops = _TensorOps(backend, prototype)
     for value in bindings.values():
         if backend == "torch" and isinstance(value, ops.xp.Tensor):
             if value.dtype in (ops.xp.bool, ops.xp.complex32, ops.xp.complex64, ops.xp.complex128):

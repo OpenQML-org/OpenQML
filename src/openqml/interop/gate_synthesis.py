@@ -970,9 +970,9 @@ def _xx_plus_yy_to_pennylane(params: tuple[float, ...]) -> tuple[tuple[float, ..
     theta, beta = params
     beta_rem = math.remainder(beta, 2.0 * math.pi)
     if abs(beta_rem - math.pi / 2.0) <= 1e-12:
-        return (theta,), 0.0
-    if abs(beta_rem + math.pi / 2.0) <= 1e-12:
         return (-theta,), 0.0
+    if abs(beta_rem + math.pi / 2.0) <= 1e-12:
+        return (theta,), 0.0
     raise ValidationError(
         "xx_plus_yy(theta, beta) maps directly to PennyLane SingleExcitation(phi) only when "
         f"beta == +/-pi/2 (mod 2*pi); got beta={beta!r}."
@@ -980,18 +980,18 @@ def _xx_plus_yy_to_pennylane(params: tuple[float, ...]) -> tuple[tuple[float, ..
 
 
 def _pennylane_to_xx_plus_yy(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
-    """PennyLane SingleExcitation(phi) -> xx_plus_yy(phi, pi/2)."""
-    return (params[0], math.pi / 2.0), 0.0
+    """PennyLane SingleExcitation(phi) -> xx_plus_yy(-phi, pi/2)."""
+    return (-params[0], math.pi / 2.0), 0.0
 
 
 def _xx_plus_yy_to_cirq(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
-    """xx_plus_yy(theta, beta) -> Cirq Givens(theta/2) when beta == +/-pi/2 (mod 2*pi)."""
+    """xx_plus_yy(theta, beta) -> Cirq Givens(-theta/2) when beta == +/-pi/2 (mod 2*pi)."""
     theta, beta = params
     beta_rem = math.remainder(beta, 2.0 * math.pi)
     if abs(beta_rem - math.pi / 2.0) <= 1e-12:
-        return (0.5 * theta,), 0.0
-    if abs(beta_rem + math.pi / 2.0) <= 1e-12:
         return (-0.5 * theta,), 0.0
+    if abs(beta_rem + math.pi / 2.0) <= 1e-12:
+        return (0.5 * theta,), 0.0
     raise ValidationError(
         "xx_plus_yy(theta, beta) maps directly to Cirq Givens(angle) only when "
         f"beta == +/-pi/2 (mod 2*pi); got beta={beta!r}."
@@ -999,8 +999,8 @@ def _xx_plus_yy_to_cirq(params: tuple[float, ...]) -> tuple[tuple[float, ...], f
 
 
 def _cirq_to_xx_plus_yy(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
-    """Cirq Givens(angle) -> xx_plus_yy(2 * angle, pi/2)."""
-    return (2.0 * params[0], math.pi / 2.0), 0.0
+    """Cirq Givens(angle) -> xx_plus_yy(-2 * angle, pi/2)."""
+    return (-2.0 * params[0], math.pi / 2.0), 0.0
 
 
 class GateEquivalenceRegistry:

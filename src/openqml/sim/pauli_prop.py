@@ -14,7 +14,7 @@ from ..errors import ValidationError
 from ..ir.core import Circuit, Operation
 from ..ir.dla import _pauli_commutes, _pauli_key, _pauli_mul
 from ..ir.observables import Hamiltonian, PauliString
-from ..ir.parameters import Expression
+from ..ir.parameters import Expression, real
 
 
 @dataclass(frozen=True)
@@ -33,8 +33,8 @@ class PauliPropagationResult:
 
 def _eval_angle(p: float | Expression, bindings: Mapping[str, float]) -> float:
     if isinstance(p, Expression):
-        return float(p.evaluate(bindings))
-    return float(p)
+        return real(p.evaluate(bindings))
+    return real(p)
 
 
 class PauliPropagationPlan:
@@ -300,7 +300,34 @@ class PauliPropagationPlan:
         """Back-propagate the observable and evaluate <0...0| U^dag O U |0...0> with error
         certificates.
         """
-        bind = {} if bindings is None else dict(bindings)
+        if bindings is None:
+            raw_bindings: Mapping[str, float] = {}
+        elif not isinstance(bindings, Mapping):
+            raise ValidationError(
+                f"bindings must be a mapping or None; got {type(bindings).__name__}."
+            )
+        else:
+            raw_bindings = bindings
+        if set(raw_bindings) != set(self.circuit.parameters):
+            raise ValidationError(
+                f"Expected exactly these parameter bindings: {self.circuit.parameters}."
+            )
+        bind: dict[str, float] = {}
+        for name, value in raw_bindings.items():
+            if isinstance(value, (bool, np.bool_, complex, str, bytes)):
+                raise ValidationError(
+                    f"Binding for {name!r} must be a finite real scalar; got {value!r}."
+                )
+            if isinstance(value, np.ndarray):
+                if value.ndim != 0 or value.dtype.kind not in "iuf":
+                    raise ValidationError(
+                        f"Binding for {name!r} must be a finite real scalar; "
+                        f"got shape {value.shape} and dtype {value.dtype}."
+                    )
+                bind[name] = real(value.item())
+            else:
+                bind[name] = real(value)
+        real(self.circuit.global_phase.evaluate(bind))
         cur, init_l2_sq, init_l1, init_nd = self._truncate(dict(self._init_map))
         peak = max(len(self._init_map), len(cur))
         eps_hs = math.sqrt(init_l2_sq) if init_nd > 0 else 0.0

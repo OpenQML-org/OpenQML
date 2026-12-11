@@ -125,6 +125,31 @@ def born_probabilities(moments, *, backend="numpy", like=None, depolarization=0.
     return (1 - noise) * probabilities + noise / classes if noise else probabilities
 
 
+def _validate_and_cast_mask(mask, *, backend: str, ops, xp, err_msg: str):
+    raw_m = ops.kernel.asarray(mask, xp=xp, backend=backend, device=ops.device)
+    dtype_str = str(raw_m.dtype).replace("torch.", "")
+    if dtype_str == "bool":
+        return raw_m.to(xp.bool) if backend == "torch" else raw_m.astype(bool)
+    if "int" in dtype_str:
+        binary_ok = (raw_m == 0) | (raw_m == 1)
+        if backend == "numpy":
+            if not bool(np.all(binary_ok)):
+                raise ValidationError(err_msg)
+        elif backend == "torch":
+            is_compiling = getattr(xp.compiler, "is_compiling", lambda: False)()
+            if not xp.jit.is_tracing() and not is_compiling:
+                if not bool(xp.all(binary_ok).item()):
+                    raise ValidationError(err_msg)
+        elif backend == "jax":
+            import jax as _jax
+
+            if not isinstance(raw_m, _jax.core.Tracer):
+                if not bool(xp.all(binary_ok)):
+                    raise ValidationError(err_msg)
+        return raw_m.to(xp.bool) if backend == "torch" else raw_m.astype(bool)
+    raise ValidationError(err_msg)
+
+
 def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="mean"):
     ops = _TensorOps(backend, probabilities)
     p = _real_tensor(probabilities, ops)
@@ -134,22 +159,15 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
     y = ops.kernel.asarray(targets, xp=xp, backend=backend, device=ops.device)
     if y.shape != p.shape[:-1] or "int" not in str(y.dtype) or "uint" in str(y.dtype):
         raise ValidationError("Targets must be signed integers with the probability batch shape.")
-    if mask is not None and backend == "numpy":
-        raw_m = np.asarray(mask)
-        if raw_m.dtype != bool and not np.issubdtype(raw_m.dtype, np.bool_):
-            if not (np.issubdtype(raw_m.dtype, np.integer) and np.all((raw_m == 0) | (raw_m == 1))):
-                raise ValidationError("NLL mask must be boolean or 0/1 integer array.")
     valid = (
         xp.ones_like(y, dtype=xp.bool if backend == "torch" else bool)
         if mask is None
-        else (
-            ops.kernel.asarray(
-                mask,
-                xp=xp,
-                backend=backend,
-                device=ops.device,
-                dtype=xp.bool if backend == "torch" else bool,
-            )
+        else _validate_and_cast_mask(
+            mask,
+            backend=backend,
+            ops=ops,
+            xp=xp,
+            err_msg="NLL mask must be boolean or 0/1 integer array.",
         )
     )
     if valid.shape != y.shape or reduction not in {"none", "sum", "mean"}:
@@ -215,21 +233,21 @@ def shifted_tokens(
 
     def boolean(value, default):
         if value is None:
-            value = np.full(ids.shape, default, bool)
-        elif backend == "numpy":
-            raw_m = np.asarray(value)
-            if raw_m.dtype != bool and not np.issubdtype(raw_m.dtype, np.bool_):
-                if not (
-                    np.issubdtype(raw_m.dtype, np.integer) and np.all((raw_m == 0) | (raw_m == 1))
-                ):
-                    raise ValidationError("Token masks must be boolean or 0/1 integer arrays.")
-        result = ops.kernel.asarray(
-            value,
-            xp=xp,
-            backend=backend,
-            device=ops.device,
-            dtype=xp.bool if backend == "torch" else bool,
-        )
+            result = ops.kernel.asarray(
+                np.full(ids.shape, default, bool),
+                xp=xp,
+                backend=backend,
+                device=ops.device,
+                dtype=xp.bool if backend == "torch" else bool,
+            )
+        else:
+            result = _validate_and_cast_mask(
+                value,
+                backend=backend,
+                ops=ops,
+                xp=xp,
+                err_msg="Token masks must be boolean or 0/1 integer arrays.",
+            )
         if result.shape != ids.shape:
             raise ValidationError("Token masks must match IDs[B,T].")
         return result
@@ -495,6 +513,8 @@ class MPSBornMachine:
     ) -> MPSBornMachineResult:
         """Train MPS Born Machine via two-site DMRG-style exact NLL gradient sweeps."""
         x_raw = np.asarray(samples)
+        if x_raw.dtype == np.bool_ or not np.issubdtype(x_raw.dtype, np.integer):
+            raise ValidationError("samples must be an integer array with binary entries in {0, 1}.")
         if x_raw.ndim != 2 or x_raw.shape[1] != self.num_qubits or x_raw.shape[0] < 1:
             raise ValidationError(f"samples must have shape (B, {self.num_qubits}) with B >= 1.")
         if not np.all((x_raw == 0) | (x_raw == 1)):

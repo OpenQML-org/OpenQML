@@ -232,27 +232,27 @@ def solve_deadzone_projection(
             if total_slack > 0.0:
                 w_star[mask] += rem * (slack[mask] / total_slack)
         w_star = np.clip(w_star, lo, hi)
-    eps_act = 1e-11 * max(1.0, float(np.max(np.abs(z))))
-    shift = z - nu_star - w_prev
-    in_box_interior = (w_star > lo + eps_act) & (w_star < hi - eps_act)
-    outside_deadzone = (kappa <= 0.0) | (np.abs(shift) > kappa + eps_act)
+    eps_box = 1e-11 * max(1.0, float(np.max(np.abs(hi - lo))))
+    eps_shift = 1e-11 * max(1.0, float(np.max(np.abs(z_s))), float(np.max(kappa)))
+    shift = z_s - nu_s - w_prev
+    in_box_interior = (w_star > lo + eps_box) & (w_star < hi - eps_box)
+    outside_deadzone = (kappa <= 0.0) | (np.abs(shift) > kappa + eps_shift)
     active_mask = in_box_interior & outside_deadzone
     deadzone_mask = (
         (kappa > 0.0)
-        & (w_prev > lo + eps_act)
-        & (w_prev < hi - eps_act)
-        & (np.abs(shift) < kappa - eps_act)
+        & (w_prev > lo + eps_box)
+        & (w_prev < hi - eps_box)
+        & (np.abs(shift) < kappa - eps_shift)
     )
     upper_boundary_mask = np.zeros(n, dtype=bool)
     lower_boundary_mask = np.zeros(n, dtype=bool)
     if not np.any(active_mask) and np.any(deadzone_mask):
-        bnd_tol = 1e-11 * max(1.0, float(np.max(np.abs(z))), float(np.max(kappa)))
-        upper_edge = z - w_prev - kappa
-        lower_edge = z - w_prev + kappa
+        upper_edge = z_s - w_prev - kappa
+        lower_edge = z_s - w_prev + kappa
         u_max = float(np.max(upper_edge[deadzone_mask]))
         l_min = float(np.min(lower_edge[deadzone_mask]))
-        upper_boundary_mask = deadzone_mask & (upper_edge >= u_max - bnd_tol)
-        lower_boundary_mask = deadzone_mask & (lower_edge <= l_min + bnd_tol)
+        upper_boundary_mask = deadzone_mask & (upper_edge >= u_max - eps_shift)
+        lower_boundary_mask = deadzone_mask & (lower_edge <= l_min + eps_shift)
     residual = abs(float(np.sum(w_star)) - budget)
     return DeadzoneProjectionResult(
         weights=w_star,
@@ -749,11 +749,7 @@ class DecisionFocusedWDROPlan:
                 f"metric_factors columns ({self.metric_factors.shape[1]}) must match "
                 f"weights length ({w.shape[0]})."
             )
-        d_inv = (
-            np.ones_like(w)
-            if self.metric_diag is None
-            else 1.0 / np.maximum(self.metric_diag, 1e-12)
-        )
+        d_inv = np.ones_like(w) if self.metric_diag is None else 1.0 / self.metric_diag
         d_inv_w = d_inv * w
         if self.metric_factors is None or self.metric_factors.size == 0:
             return float(np.sqrt(max(float(np.dot(w, d_inv_w)), 0.0)))

@@ -2,17 +2,18 @@
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from threading import RLock
 
 import numpy as np
 
-from ..compute.kernel import memory_budget
+from ..compute.kernel import _torch_capturing, memory_budget
 from ..errors import BackendError, ConversionError, ResourceError, ValidationError, _require_choice
 from ..interop._parameter_batches import CircuitCache, binding_matrix, parameter_batches
 from ..ir.core import UNITARY_GATES
-from ..ir.parameters import _ParameterColumns
+from ..ir.parameters import _checked, _ParameterColumns
 from ..runtime.backends import BackendCapabilities
 
 
@@ -23,19 +24,51 @@ def _fp32_angles(values):
     large = np.abs(values) > 4 * math.pi
     if not large.any():
         return values
-    values = values.copy()
+    values = (
+        values.copy()
+        if np.issubdtype(values.dtype, np.floating)
+        else np.array(values, dtype=np.float64, copy=True)
+    )
     half = values[large] * 0.5
     values[large] = 2 * np.arctan2(np.sin(half), np.cos(half))
     return values
 
 
-def _fp32_circuit(circuit):
-    """Reduce bound rotation angles before copying them into float32 state kernels."""
-    if circuit.parameters:
+def _fp32_binding_value(value, torch):
+    """Validate range/finiteness and reduce one plain-mapping binding angle for float32 kernels."""
+    value = _checked(np.asarray(value) if isinstance(value, (list, tuple)) else value)
+    if isinstance(value, torch.Tensor):
+        limit = float(np.finfo(np.float32).max)
+        if not _torch_capturing(value):
+            if not bool(torch.isfinite(value).all()) or not bool((torch.abs(value) <= limit).all()):
+                raise ValidationError("Circuit parameter exceeds the GPU working precision.")
+            work = value if value.dtype == torch.float64 else value.to(dtype=torch.float64)
+            large = torch.abs(work) > 4 * math.pi
+            if not bool(large.any()):
+                return value
+            half = work * 0.5
+            reduced = 2.0 * torch.atan2(torch.sin(half), torch.cos(half))
+            return torch.where(large, reduced, work)
+        work = value if value.dtype == torch.float64 else value.to(dtype=torch.float64)
+        half = work * 0.5
+        reduced = 2.0 * torch.atan2(torch.sin(half), torch.cos(half))
+        return torch.where(torch.abs(work) > 4 * math.pi, reduced, work)
+    return _fp32_angles(np.asarray(value))
+
+
+def _fp32_bindings(bindings, torch):
+    return {name: _fp32_binding_value(value, torch) for name, value in bindings.items()}
+
+
+def _fp32_circuit(circuit, *, allow_parameters: bool = False):
+    """Reduce constant rotation angles before copying them into float32 state kernels."""
+    if circuit.parameters and not allow_parameters:
         raise ValidationError("GPU precision conversion requires a fully bound circuit.")
     limit = float(np.finfo(np.float32).max)
 
     def angle(value):
+        if value.parameters:
+            return value
         original = value.constant if value.op is None else value.evaluate({})
         if not math.isfinite(original) or abs(original) > limit:
             raise ValidationError("Circuit parameter exceeds the GPU working precision.")
@@ -377,6 +410,8 @@ class CUDABackend:
     def admit(self, task, circuits, observables, *, options):
         options = self._options(options)
         if task == "expectations":
+            if 8 * len(circuits) * len(observables) > memory_budget(options.max_memory_mb) * 2**20:
+                raise ResourceError("GPU readout output exceeds max_memory_mb.")
             for _, prototype, _ in parameter_batches(circuits, options.max_memory_mb):
                 self._readout(prototype, observables, options)
             return
@@ -461,8 +496,10 @@ class CUDABackend:
 
         from .dense import statevector
 
-        if like.dtype == torch.float32 and not circuit.parameters:
-            circuit = _fp32_circuit(circuit)
+        if like.dtype == torch.float32:
+            circuit = _fp32_circuit(circuit, allow_parameters=True)
+            if isinstance(bindings, Mapping) and type(bindings) is not _ParameterColumns:
+                bindings = _fp32_bindings(bindings, torch)
         return statevector(
             circuit,
             bindings,

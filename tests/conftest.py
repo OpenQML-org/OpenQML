@@ -20,6 +20,14 @@ def fresh_kernel(monkeypatch):
 
 
 @pytest.fixture
+def launch_diagonal():
+    pytest.importorskip("triton", minversion="3.4")
+    from openqml.sim._triton_phase import launch_diagonal
+
+    return launch_diagonal
+
+
+@pytest.fixture
 def native_x64(release_compilations):
     torch = pytest.importorskip("torch")
     jax = pytest.importorskip("jax")

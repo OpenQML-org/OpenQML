@@ -258,6 +258,7 @@ class UnifiedHybridLayer:
             "weight_parameters": self.weight_parameters,
             "observables": self.observables,
             "init_weights": self.init_weights,
+            "_has_explicit_init_weights": self._has_explicit_init_weights,
             "max_qubits": self.max_qubits,
             "max_memory_mb": self.max_memory_mb,
         }
@@ -274,6 +275,7 @@ class UnifiedHybridLayer:
         self.max_qubits = state["max_qubits"]
         self.max_memory_mb = state["max_memory_mb"]
         self.init_weights = np.ascontiguousarray(state["init_weights"], dtype=np.float64)
+        self._has_explicit_init_weights = bool(state.get("_has_explicit_init_weights", False))
         self.plan = _get_adjoint_plan(
             self.circuit,
             self.observables,

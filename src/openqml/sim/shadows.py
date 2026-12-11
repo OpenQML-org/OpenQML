@@ -8,6 +8,7 @@ This implementation uses bounded blocks and greedy pair matching, not the
 paper's full graph-partitioning pipeline.
 """
 
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from itertools import product
 
@@ -386,6 +387,12 @@ def shadow_pauli_expectation_fast(
     o_arr = np.ascontiguousarray(raw_outcomes, dtype=np.int8)
     K = integer(num_groups, "num_groups", 1)
 
+    if isinstance(observables, (str, bytes, bytearray, Mapping, Set)):
+        raise ValidationError(
+            "observables must be an ordered sequence of Pauli observables, not a bare string, "
+            "bytes, mapping, or set."
+        )
+
     axis_map = {"X": 0, "Y": 1, "Z": 2}
     p_off = [0]
     p_q: list[int] = []
@@ -416,6 +423,10 @@ def shadow_pauli_expectation_fast(
             items = [(q, ch) for q, ch in enumerate(obs.upper()) if ch != "I"]
         else:
             raise ValidationError(f"Unsupported observable type {type(obs).__name__}.")
+        if len(items) > 646:
+            raise ValidationError(
+                f"Pauli weight {len(items)} exceeds maximum representable 3^w (w <= 646)."
+            )
         for q, ch in items:
             if q < 0 or q >= N or ch not in axis_map:
                 raise ValidationError(f"Invalid Pauli entry ({q}, {ch!r}) for {N} qubits.")
@@ -455,18 +466,20 @@ def shadow_pauli_expectation_fast(
             out_val[m] = 1.0
             out_err[m] = 0.0
             continue
+        if w > 646:
+            raise ValidationError(f"Pauli weight {w} exceeds maximum representable 3^w (w <= 646).")
         qs = q_arr[st:en]
         axs = ax_arr[st:en]
         matched = np.all(b_arr[:, qs] == axs[None, :], axis=1)
         parity = np.sum(o_arr[:, qs] & 1, axis=1) & 1
-        vals = np.where(matched, np.where(parity == 0, 3.0**w, -(3.0**w)), 0.0)
+        raw = np.where(matched, np.where(parity == 0, 1.0, -1.0), 0.0)
+        scale = 3.0**w
         if K_eff == 1:
-            out_val[m] = float(np.mean(vals))
+            out_val[m] = float(np.mean(raw)) * scale
         else:
             splits = [
-                float(np.mean(vals[(g * S) // K_eff : ((g + 1) * S) // K_eff]))
-                for g in range(K_eff)
+                float(np.mean(raw[(g * S) // K_eff : ((g + 1) * S) // K_eff])) for g in range(K_eff)
             ]
-            out_val[m] = float(np.median(splits))
-        out_err[m] = float(np.std(vals, ddof=1) / np.sqrt(S)) if S > 1 else 0.0
+            out_val[m] = float(np.median(splits)) * scale
+        out_err[m] = (float(np.std(raw, ddof=1) / np.sqrt(S)) * scale) if S > 1 else 0.0
     return c_arr * out_val, np.abs(c_arr) * out_err

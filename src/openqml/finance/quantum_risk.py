@@ -488,7 +488,16 @@ class QuantumPortfolioCVaRDecomposer:
             raise ValidationError("weights, mean_returns, and covariance dimensions must match.")
         if not (np.all(np.isfinite(w)) and np.all(np.isfinite(mu)) and np.all(np.isfinite(cov))):
             raise ValidationError("weights, mean_returns, and covariance must be finite.")
+        if not np.allclose(cov, cov.T, atol=1e-6, rtol=1e-5):
+            raise ValidationError("covariance must be symmetric.")
         cov_sym = 0.5 * (cov + cov.T)
+        eigs = np.linalg.eigvalsh(cov_sym)
+        max_abs_eig = float(np.max(np.abs(eigs))) if eigs.size > 0 else 0.0
+        min_eig = float(eigs[0])
+        if min_eig < -1e-10 * max(1.0, max_abs_eig):
+            raise ValidationError(
+                f"covariance must be positive semidefinite (min eigenvalue {min_eig:.3e})."
+            )
         a_lvl = self.alpha if alpha is None else float(alpha)
         if not (0.5 <= a_lvl < 1.0):
             raise ValidationError("alpha must be in [0.5, 1.0).")
@@ -579,8 +588,10 @@ def _weighted_var_cvar_tail_weights(
         var_alpha + np.sum(w * np.maximum(losses - var_alpha, 0.0)) / one_minus_alpha
     )
 
-    strict_mask = losses > var_alpha + 1e-12
-    tie_mask = np.abs(losses - var_alpha) <= 1e-12
+    loss_scale = max(float(np.max(np.abs(losses))), float(np.ptp(losses)), 0.0) if n > 0 else 0.0
+    tie_tol = 1e-12 * loss_scale
+    strict_mask = losses > var_alpha + tie_tol
+    tie_mask = np.abs(losses - var_alpha) <= tie_tol
     p_strict = float(np.sum(w[strict_mask]))
     p_rem = max(0.0, one_minus_alpha - p_strict)
     p_tie = float(np.sum(w[tie_mask]))

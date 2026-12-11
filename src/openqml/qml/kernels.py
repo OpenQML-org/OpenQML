@@ -239,6 +239,8 @@ class ProjectedQuantumKernel:
             self.bandwidth = np.full(len(self.feature_params), default_c, dtype=np.float64)
         else:
             bw = _as_finite_real_array(init_bandwidth, "init_bandwidth")
+            if np.any(bw <= 0.0):
+                raise ValidationError("init_bandwidth must be strictly positive (> 0).")
             if bw.ndim == 0:
                 self.bandwidth = np.full(len(self.feature_params), float(bw), dtype=np.float64)
             elif bw.shape == (len(self.feature_params),):
@@ -380,8 +382,14 @@ class ProjectedQuantumKernel:
         )
         if w.shape[0] != len(self.weight_params):
             raise ValidationError("init_weights length must match weight_params.")
-        c_raw = _inv_softplus(self.bandwidth - 1e-4)
-        g_raw = float(_inv_softplus(np.array([self.gamma - 1e-4]))[0])
+        c_fixed = self.bandwidth.copy()
+        g_fixed = float(self.gamma)
+        c_raw = (
+            _inv_softplus(self.bandwidth - 1e-4)
+            if train_bandwidth
+            else np.zeros(len(self.bandwidth), dtype=np.float64)
+        )
+        g_raw = float(_inv_softplus(np.array([self.gamma - 1e-4]))[0]) if train_gamma else 0.0
 
         Y = np.outer(y_arr, y_arr)
         Yc = Y - Y.mean(axis=0, keepdims=True) - Y.mean(axis=1, keepdims=True) + Y.mean()
@@ -402,8 +410,8 @@ class ProjectedQuantumKernel:
             w_cur = state_vec[:dim_w]
             c_raw_cur = state_vec[dim_w : dim_w + dim_c]
             g_raw_cur = state_vec[-1]
-            c_cur = _softplus(c_raw_cur) + 1e-4
-            g_cur = float(_softplus(np.array([g_raw_cur]))[0] + 1e-4)
+            c_cur = (_softplus(c_raw_cur) + 1e-4) if train_bandwidth else c_fixed
+            g_cur = float(_softplus(np.array([g_raw_cur]))[0] + 1e-4) if train_gamma else g_fixed
 
             phi = self.features(X_arr, weights=w_cur, bandwidth=c_cur)
             sq = np.sum(phi * phi, axis=1, keepdims=True)
@@ -477,12 +485,18 @@ class ProjectedQuantumKernel:
             state_vec = state_vec - lr * m_hat / (np.sqrt(v_hat) + eps)
 
         w_final = state_vec[:dim_w]
-        c_final = _softplus(state_vec[dim_w : dim_w + dim_c]) + 1e-4
-        g_final = float(_softplus(np.array([state_vec[-1]]))[0] + 1e-4)
+        c_final = (
+            (_softplus(state_vec[dim_w : dim_w + dim_c]) + 1e-4)
+            if train_bandwidth
+            else c_fixed.copy()
+        )
+        g_final = float(_softplus(np.array([state_vec[-1]]))[0] + 1e-4) if train_gamma else g_fixed
         K_final = self.gram(X_arr, weights=w_final, bandwidth=c_final, gamma=g_final)
         final_align = -qkta_loss(K_final, y_arr, centered=True)
-        self.bandwidth = c_final.copy()
-        self.gamma = g_final
+        if train_bandwidth:
+            self.bandwidth = c_final.copy()
+        if train_gamma:
+            self.gamma = g_final
         return QKTAOptimizationResult(
             weights=w_final,
             bandwidth=c_final,
@@ -666,6 +680,10 @@ class FidelityQuantumKernel:
             dK_{ij}/dtheta_k = 2 Re(<psi_j|psi_i> (<d_k psi_i|psi_j> + <psi_i|d_k psi_j>))
         and contracts directly against the centered QKTA gradient dL/dK.
         """
+        if self._mps_backend is not None:
+            raise ValidationError(
+                "FidelityQuantumKernel.optimize_alignment requires backend='dense'."
+            )
         if not self.weight_params:
             raise ValidationError(
                 "FidelityQuantumKernel.optimize_alignment requires non-empty weight_params."
@@ -793,17 +811,15 @@ class QuantumNeuralTangentKernel:
     def _validate_inputs(
         self, X: np.ndarray, weights: Sequence[float] | np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        x_arr = np.asarray(X, dtype=np.float64)
+        x_arr = _as_finite_real_array(X, "X")
         if x_arr.ndim == 1:
             x_arr = x_arr[None, :]
-        if (
-            x_arr.ndim != 2
-            or x_arr.shape[1] != len(self.feature_params)
-            or not np.all(np.isfinite(x_arr))
-        ):
-            raise ValidationError(f"X must be finite 2D of shape (N, {len(self.feature_params)}).")
-        w_arr = np.asarray(weights, dtype=np.float64).reshape(-1)
-        if w_arr.shape[0] != len(self.weight_params) or not np.all(np.isfinite(w_arr)):
+        if x_arr.ndim != 2 or x_arr.shape[0] < 1 or x_arr.shape[1] != len(self.feature_params):
+            raise ValidationError(
+                f"X must be finite 2D of shape (N >= 1, {len(self.feature_params)})."
+            )
+        w_arr = _as_finite_real_array(weights, "weights").reshape(-1)
+        if w_arr.shape[0] != len(self.weight_params):
             raise ValidationError(f"weights must be finite 1D of length {len(self.weight_params)}.")
         return x_arr, w_arr
 
@@ -924,6 +940,7 @@ class QuantumNeuralTangentKernel:
         metric_ref: np.ndarray | None = None,
     ) -> np.ndarray:
         """Compute exact QNTK (or Fubini-Study preconditioned Natural QNTK) Gram matrix."""
+        qng_damping_val = _validate_positive_real(qng_damping, "qng_damping")
         x1, w_arr = self._validate_inputs(X, weights)
         j1 = self.jacobian(x1, w_arr)
         if X2 is None:
@@ -942,7 +959,7 @@ class QuantumNeuralTangentKernel:
             else:
                 x_ref = x1
             g_fs = self._mean_fubini_study(x_ref, w_arr)
-            reg = g_fs + float(qng_damping) * np.eye(len(self.weight_params), dtype=np.float64)
+            reg = g_fs + qng_damping_val * np.eye(len(self.weight_params), dtype=np.float64)
             inv_j2t = np.linalg.solve(reg, j2.T)
             k_mat = j1 @ inv_j2t
         if X2 is None:
@@ -961,9 +978,11 @@ class QuantumNeuralTangentKernel:
         qng_damping: float = 1e-2,
     ) -> np.ndarray:
         "Analytical lazy-training QNN prediction f_inf(X_test) via QNTK kernel ridge regression."
+        reg_val = _validate_positive_real(reg, "reg")
+        qng_damping_val = _validate_positive_real(qng_damping, "qng_damping")
         x_tr, w_arr = self._validate_inputs(X_train, weights)
-        y_tr = np.asarray(y_train, dtype=np.float64).reshape(-1)
-        if y_tr.shape[0] != x_tr.shape[0] or not np.all(np.isfinite(y_tr)):
+        y_tr = _as_finite_real_array(y_train, "y_train").reshape(-1)
+        if y_tr.shape[0] != x_tr.shape[0]:
             raise ValidationError("y_train must be finite 1D matching X_train rows.")
         f0_tr, j_tr = self.forward_and_jacobian(x_tr, w_arr)
         f0_te, j_te = self.forward_and_jacobian(X_test, w_arr)
@@ -972,12 +991,12 @@ class QuantumNeuralTangentKernel:
             k_te = j_te @ j_tr.T
         else:
             g_fs = self._mean_fubini_study(x_tr, w_arr)
-            g_reg = g_fs + float(qng_damping) * np.eye(len(self.weight_params), dtype=np.float64)
+            g_reg = g_fs + qng_damping_val * np.eye(len(self.weight_params), dtype=np.float64)
             k_tr = j_tr @ np.linalg.solve(g_reg, j_tr.T)
             k_te = j_te @ np.linalg.solve(g_reg, j_tr.T)
         k_tr = 0.5 * (k_tr + k_tr.T)
         alpha = np.linalg.solve(
-            k_tr + float(reg) * np.eye(x_tr.shape[0], dtype=np.float64), y_tr - f0_tr
+            k_tr + reg_val * np.eye(x_tr.shape[0], dtype=np.float64), y_tr - f0_tr
         )
         return f0_te + k_te @ alpha
 
@@ -1229,7 +1248,7 @@ class QuantumGeometricKernelAligner:
             raise ValidationError("X must have shape (N, D) with N >= 4 matching y.")
 
         # 1. Tune classical RBF baseline across gamma_grid x ridge_grid
-        best_c_r2 = -1e9
+        best_c_r2 = float("-inf")
         best_c_K = None
         best_c_alpha = self.ridge_grid[0]
         best_c_gamma = self.gamma_grid[0]
@@ -1237,14 +1256,14 @@ class QuantumGeometricKernelAligner:
             Kc = self._rbf_gram(X_arr, X_arr, gam)
             for alp in self.ridge_grid:
                 r2 = self._cv_ridge_r2(Kc, y_arr, alp)
-                if r2 > best_c_r2:
+                if best_c_K is None or r2 > best_c_r2:
                     best_c_r2 = r2
                     best_c_K = Kc
                     best_c_alpha = alp
                     best_c_gamma = gam
 
         # 2. Tune Projected Quantum Kernel across gamma_grid x ridge_grid
-        best_q_r2 = -1e9
+        best_q_r2 = float("-inf")
         best_q_K = None
         best_q_alpha = self.ridge_grid[0]
         best_q_gamma = self.gamma_grid[0]
@@ -1254,7 +1273,7 @@ class QuantumGeometricKernelAligner:
             Kq = pqk.gram(X_arr)
             for alp in self.ridge_grid:
                 r2 = self._cv_ridge_r2(Kq, y_arr, alp)
-                if r2 > best_q_r2:
+                if best_q_K is None or r2 > best_q_r2:
                     best_q_r2 = r2
                     best_q_K = Kq
                     best_q_alpha = alp
@@ -1293,6 +1312,11 @@ class QuantumGeometricKernelAligner:
         if self._report is None or self._X_train is None or self._pqk is None:
             raise ValidationError("Call fit(X, y) before predict(X_new).")
         X_q = _as_finite_real_array(X_new, "X_new")
+        if X_q.ndim != 2 or X_q.shape[0] < 1 or X_q.shape[1] != self._X_train.shape[1]:
+            raise ValidationError(
+                f"X_new must be a 2D array of shape (M >= 1, {self._X_train.shape[1]}), "
+                f"got {X_q.shape}."
+            )
         if self._report.quantum_activated:
             K_cross = self._pqk.gram(X_q, self._X_train)
         else:

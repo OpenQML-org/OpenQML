@@ -4,11 +4,13 @@ import hashlib
 import logging
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+from numbers import Integral
 from types import MappingProxyType
 
 from ..compute.kernel import compute_operation, get_compute_kernel, memory_budget
@@ -273,6 +275,60 @@ class QPUBackend:
             circuit = args[0] if len(args) > 0 else kwargs.get("circuit")
             if circuit is not None:
                 return validate_density(result, circuit)
+        elif name == "sample_batch":
+            circuits = args[0] if len(args) > 0 else kwargs.get("circuits")
+            shots = args[1] if len(args) > 1 else kwargs.get("shots")
+            if circuits is not None:
+                if (
+                    isinstance(result, (str, bytes, bytearray, Mapping))
+                    or not isinstance(result, Sequence)
+                    or len(result) != len(circuits)
+                ):
+                    raise BackendError("Backend returned an invalid sample_batch result sequence.")
+                expected_shots = (
+                    int(shots)
+                    if isinstance(shots, Integral)
+                    and not isinstance(shots, bool)
+                    and int(shots) > 0
+                    else None
+                )
+                validated = []
+                for counts, circuit in zip(result, circuits, strict=True):
+                    if not isinstance(counts, Mapping):
+                        raise BackendError("Backend sample_batch entries must be mappings.")
+                    expected_width = (
+                        circuit.num_clbits if circuit.num_clbits > 0 else circuit.num_qubits
+                    )
+                    total = 0
+                    clean_counts = {}
+                    for bitstring, count in counts.items():
+                        if (
+                            not isinstance(bitstring, str)
+                            or len(bitstring) != expected_width
+                            or any(ch not in ("0", "1") for ch in bitstring)
+                        ):
+                            raise BackendError(
+                                f"Backend returned an invalid measurement bitstring {bitstring!r} "
+                                f"(expected length {expected_width} over '0'/'1')."
+                            )
+                        if (
+                            isinstance(count, bool)
+                            or not isinstance(count, Integral)
+                            or int(count) < 0
+                        ):
+                            raise BackendError(
+                                f"Backend returned an invalid shot count {count!r} "
+                                f"for bitstring {bitstring!r}."
+                            )
+                        c_int = int(count)
+                        total += c_int
+                        clean_counts[bitstring] = c_int
+                    if expected_shots is not None and total != expected_shots:
+                        raise BackendError(
+                            f"Backend returned {total} total shots, expected {expected_shots}."
+                        )
+                    validated.append(clean_counts)
+                return validated
         return result
 
     def __getattr__(self, name):
@@ -1027,7 +1083,7 @@ class _ObservedBackend:
             "run_density": "density",
         }.get(method, self.task)
         observables = tuple(args[1]) if task == "expectations" and method else self.observables
-        shots = args[1] if method in {"sample_batch", "submit_samples"} else self.shots
+        shots = args[1] if method in {"sample_batch", "submit_samples"} else (self.shots or None)
         if method in {"expectations_batch", "submit_expectations"}:
             from ..ir.observables import _pauli_terms
 

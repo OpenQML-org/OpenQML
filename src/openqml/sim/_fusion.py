@@ -8,7 +8,8 @@ from typing import NamedTuple
 import numpy as np
 
 from ..compute.kernel import _torch_compiling, get_compute_kernel
-from ..errors import ResourceError
+from ..errors import ResourceError, ValidationError
+from ..ir.core import UNITARY_GATES
 
 _NUMPY_OPS_CACHE = None
 _NUMPY_OPS_LOCK = threading.Lock()
@@ -229,6 +230,21 @@ def _dependency_order(operations):
     yield from _order_window(window)
 
 
+def _validate_unitary_ops(operations) -> None:
+    for op in operations:
+        if op.name == "barrier":
+            continue
+        if (
+            op.name not in UNITARY_GATES
+            or getattr(op, "condition", None) is not None
+            or getattr(op, "blocks", ())
+            or getattr(op, "kraus", None) is not None
+        ):
+            raise ValidationError(
+                f"Gate fusion only supports unitary operations and barriers, got {op.name!r}."
+            )
+
+
 def _program(operations, *, fold_constants=True):
     groups, pending, wires = [], [], []
 
@@ -344,6 +360,7 @@ def _phase_program(operations, width=None, *, fold_constants=True):
 
 def fusion_program(operations, num_qubits, *, phase_blocks=False, device_blocks=False):
     operations = operations if isinstance(operations, tuple) else tuple(operations)
+    _validate_unitary_ops(operations)
     if _torch_compiling():
         return (
             _phase_program(operations, fold_constants=False)
@@ -595,6 +612,7 @@ def fuse_circuit_gates(
     if isinstance(max_block_ops, bool) or not isinstance(max_block_ops, int) or max_block_ops < 1:
         raise ValueError("max_block_ops must be an integer >= 1.")
     ops_tuple = operations if isinstance(operations, tuple) else tuple(operations)
+    _validate_unitary_ops(ops_tuple)
     groups = []
     window = []
     for op in ops_tuple:

@@ -326,6 +326,7 @@ class MPSReadout:
     routing_swaps: int
     simulated_wires: tuple[int, ...] | None = None
     readout_transfers: int = 0
+    discarded_weight: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -443,6 +444,7 @@ class MPSBackend:
         order = list(initial_order)
         sites = [np.array([[[1], [0]]], dtype=complex) for _ in order]
         ops, center, angle, peak = _TensorOps(), 0, 0.0, 1
+        total_discarded = 0.0
         for gate, wires in _routed(circuit, order):
             matrix = (
                 _FIXED["swap"]
@@ -467,6 +469,7 @@ class MPSBackend:
                 weight, size = _two_site(sites, wires, matrix, self.max_bond_dimension, cutoff)
                 if controller is not None:
                     controller.record(weight)
+                total_discarded += max(float(weight), 0.0)
                 angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
                 peak = max(peak, size)
         distance = math.sin(min(angle, math.pi / 2))
@@ -523,6 +526,7 @@ class MPSBackend:
             int(peak),
             int(profile["routing_swaps"]),
             readout_transfers=int(transfers),
+            discarded_weight=float(total_discarded),
         )
 
     def expectations_batch(self, circuits, observables, *, options):
@@ -1264,6 +1268,8 @@ def mps_adjoint_vjp(
         ]
     ] = []
 
+    canonical = True
+    n_sites_fwd = len(psi_sites)
     for gate, wires in _routed(circuit, order):
         if gate is None:
             matrix = _FIXED["swap"]
@@ -1288,9 +1294,22 @@ def mps_adjoint_vjp(
             q = wires[0]
             psi_sites[q] = _apply_1q_site(psi_sites[q], matrix, in_place=True)
         else:
-            if tolerance is not None:
-                _move_center(psi_sites, center, min(wires))
-                center = min(wires) + 1
+            a, b = sorted(wires)
+            will_truncate = (
+                min(2 * psi_sites[a].shape[0], 2 * psi_sites[b].shape[2]) > max_bond_dimension
+            )
+            if tolerance is not None or will_truncate:
+                if canonical:
+                    _move_center(psi_sites, center, a)
+                else:
+                    _move_center(psi_sites, 0, a)
+                    _move_center(psi_sites, n_sites_fwd - 1, a)
+                    canonical = True
+                center = b
+            elif a == center:
+                center = b
+            else:
+                canonical = False
             weight, size = _two_site(psi_sites, wires, matrix, max_bond_dimension, tolerance)
             angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
             peak = max(peak, size)
@@ -1405,16 +1424,31 @@ def mps_adjoint_vjp(
             if valid_right < q + 1:
                 valid_right = q + 1
         else:
-            if tolerance is not None:
-                lo_mod = min(center, a)
-                hi_mod = max(center + 1, b_stop)
-                _move_center(psi_sites, center, a)
-                center = a + 1
+            b = a + 1
+            will_truncate = (
+                min(2 * psi_sites[a].shape[0], 2 * psi_sites[b].shape[2]) > max_bond_dimension
+            )
+            if tolerance is not None or will_truncate:
+                if canonical:
+                    lo_mod = min(center, a)
+                    hi_mod = max(center + 1, b_stop)
+                    _move_center(psi_sites, center, a)
+                else:
+                    lo_mod = 0
+                    hi_mod = n_sites
+                    _move_center(psi_sites, 0, a)
+                    _move_center(psi_sites, n_sites - 1, a)
+                    canonical = True
+                center = b
                 if valid_left > lo_mod:
                     valid_left = lo_mod
                 if valid_right < hi_mod:
                     valid_right = hi_mod
             else:
+                if a == center:
+                    center = b
+                else:
+                    canonical = False
                 if valid_left > a:
                     valid_left = a
                 if valid_right < b_stop:
@@ -1477,6 +1511,8 @@ def mps_fubini_study_metric(
     dpsi: list[list[np.ndarray] | None] = [None] * n_p
     ops = _TensorOps()
     center = 0
+    canonical = True
+    n_sites = len(psi_sites)
 
     for gate, wires in _routed(circuit, order):
         if gate is None:
@@ -1510,9 +1546,22 @@ def mps_fubini_study_metric(
             q = wires[0]
             psi_sites[q] = _apply_1q_site(psi_sites[q], matrix, in_place=True)
         else:
-            if tolerance is not None:
-                _move_center(psi_sites, center, min(wires))
-                center = min(wires) + 1
+            a, b = sorted(wires)
+            will_truncate = (
+                min(2 * psi_sites[a].shape[0], 2 * psi_sites[b].shape[2]) > max_bond_dimension
+            )
+            if tolerance is not None or will_truncate:
+                if canonical:
+                    _move_center(psi_sites, center, a)
+                else:
+                    _move_center(psi_sites, 0, a)
+                    _move_center(psi_sites, n_sites - 1, a)
+                    canonical = True
+                center = b
+            elif a == center:
+                center = b
+            else:
+                canonical = False
             _two_site(psi_sites, wires, matrix, max_bond_dimension, tolerance)
 
         # 3. Inject local derivative contributions D = (dU/dtheta) U^dagger |psi_{t+1}>

@@ -1151,8 +1151,14 @@ class PulseLoweringCompiler:
                 emit_ry(t, -math.pi / 4.0)
                 continue
             if len(op.qubits) == 1:
-                if (self.native_basis == "ibm_ecr" and name in {"rz", "sx", "x"}) or (
-                    self.native_basis == "cz_native" and name in {"rz", "rx", "ry"}
+                if self.native_basis == "cz_native" and name in {"rx", "ry"}:
+                    p0 = op.params[0]
+                    theta = float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)
+                    theta = math.remainder(theta, 2.0 * math.pi)
+                    if abs(theta) >= 1e-12:
+                        ops.append(Operation(name, op.qubits, (theta,)))
+                elif (self.native_basis == "ibm_ecr" and name in {"rz", "sx", "x"}) or (
+                    self.native_basis == "cz_native" and name == "rz"
                 ):
                     ops.append(op)
                 else:
@@ -1224,7 +1230,9 @@ class PulseLoweringCompiler:
                 continue
             if name in {"rx", "ry"}:
                 q = op.qubits[0]
-                theta = float(op.params[0].evaluate({}))
+                theta = math.remainder(float(op.params[0].evaluate({})), 2.0 * math.pi)
+                if abs(theta) < 1e-12:
+                    continue
                 t0 = qubit_ready[q]
                 amp = 0.5 * (theta / math.pi)
                 phase = 0.0 if name == "rx" else math.pi / 2.0

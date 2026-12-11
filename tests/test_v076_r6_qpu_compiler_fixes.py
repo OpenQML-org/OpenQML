@@ -203,16 +203,18 @@ def test_gate_registry_xx_plus_yy_pennylane_and_cirq() -> None:
         tr = reg.translate_gate("xx_plus_yy", (theta, beta), "openqml", "pennylane")
         assert tr.name == "SingleExcitation"
         assert len(tr.params) == 1
-        u_qk = qlib.XXPlusYYGate(theta, beta).to_matrix()
+        perm = [0, 2, 1, 3]
+        u_qk_msb = qlib.XXPlusYYGate(theta, beta).to_matrix()[np.ix_(perm, perm)]
         u_pl = qml.matrix(qml.SingleExcitation(*tr.params, wires=[0, 1]))
-        assert np.allclose(u_qk, u_pl, atol=1e-12)
+        assert np.allclose(u_qk_msb, u_pl, atol=1e-12)
 
-    # Reverse: PennyLane SingleExcitation(phi) -> xx_plus_yy(phi, pi/2)
+    # Reverse: PennyLane SingleExcitation(phi) -> xx_plus_yy(-phi, pi/2)
     back = reg.translate_gate("SingleExcitation", (0.85,), "pennylane", "openqml")
     assert back.name == "xx_plus_yy"
     assert len(back.params) == 2
+    perm = [0, 2, 1, 3]
     assert np.allclose(
-        qlib.XXPlusYYGate(*back.params).to_matrix(),
+        qlib.XXPlusYYGate(*back.params).to_matrix()[np.ix_(perm, perm)],
         qml.matrix(qml.SingleExcitation(0.85, wires=[0, 1])),
         atol=1e-12,
     )

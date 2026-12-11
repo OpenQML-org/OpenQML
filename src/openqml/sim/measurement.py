@@ -511,6 +511,13 @@ class ShotBackend:
         ]
 
     def run(self, circuit, *, options):
+        wrapped = get_backend(self.backend)
+        if not callable(getattr(wrapped, "run", None)):
+            backend_name = getattr(wrapped, "name", self.backend)
+            raise ValidationError(
+                f"ShotBackend(backend={backend_name!r}) only supports sample() and expectations() "
+                "for this backend (statevector run() is unsupported)."
+            )
         from .dense import statevector
 
         return statevector(
@@ -521,6 +528,15 @@ class ShotBackend:
         )
 
     def run_density(self, circuit, *, options):
+        wrapped = get_backend(self.backend)
+        if not (
+            self.capabilities.density_matrix and callable(getattr(wrapped, "run_density", None))
+        ):
+            backend_name = getattr(wrapped, "name", self.backend)
+            raise ValidationError(
+                f"ShotBackend(backend={backend_name!r}) only supports sample() and expectations() "
+                "for this backend (density-matrix run_density() is unsupported)."
+            )
         from .density import density_matrix
 
         return density_matrix(

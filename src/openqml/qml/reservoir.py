@@ -488,14 +488,20 @@ class QuantumReservoirComputer:
         for k in range(1, k_max + 1):
             Phi_k = Phi[k:]
             u_lag = u_scalar[:-k][:, None]
-            if float(np.var(u_lag)) <= 1e-15:
+            n_k = Phi_k.shape[0]
+            n_train = int(0.7 * n_k)
+            if n_train < 2 or (n_k - n_train) < 2:
                 continue
-            W_k, b_k, _ = _solve_ridge(Phi_k, u_lag, self.config.ridge_alpha)
-            pred_k = Phi_k @ W_k + b_k
-            if float(np.var(pred_k)) <= 1e-15:
+            Phi_tr, Phi_te = Phi_k[:n_train], Phi_k[n_train:]
+            u_tr, u_te = u_lag[:n_train], u_lag[n_train:]
+            if float(np.var(u_tr)) <= 1e-15 or float(np.var(u_te)) <= 1e-15:
                 continue
-            _, _, r2_k = _regression_metrics(u_lag, pred_k)
-            mc += max(0.0, r2_k)
+            W_k, b_k, _ = _solve_ridge(Phi_tr, u_tr, self.config.ridge_alpha)
+            pred_te = Phi_te @ W_k + b_k
+            if float(np.var(pred_te)) <= 1e-15:
+                continue
+            _, _, r2_k = _regression_metrics(u_te, pred_te)
+            mc += float(np.clip(r2_k, 0.0, 1.0))
         return float(mc)
 
     def fit(

@@ -621,7 +621,16 @@ class QuantumConv2d(nn.Module):
         projected = self.projection(quantum.to(dtype=self.projection.weight.dtype)).reshape(
             inputs.shape[0], height * width, self.out_channels
         )
-        return projected.transpose(1, 2).reshape(inputs.shape[0], self.out_channels, height, width)
+        target_dtype = (
+            torch.get_autocast_dtype(inputs.device.type)
+            if torch.is_autocast_enabled(inputs.device.type)
+            else inputs.dtype
+        )
+        return (
+            projected.transpose(1, 2)
+            .reshape(inputs.shape[0], self.out_channels, height, width)
+            .to(target_dtype)
+        )
 
 
 def __getattr__(name):

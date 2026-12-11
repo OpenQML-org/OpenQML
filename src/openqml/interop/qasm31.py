@@ -13,7 +13,7 @@ import numpy as np
 
 from .._math import as_ir_circuit
 from ..errors import ValidationError
-from ..ir.core import Circuit, Operation
+from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit, Operation
 from ..ir.parameters import Expression
 from ..ir.zx_opt import optimize_zx
 from ..sim.dense import statevector
@@ -24,6 +24,12 @@ from .transpile import BackendTarget, transpile
 
 ModifierKind = Literal["inv", "pow", "ctrl", "negctrl"]
 ExportTarget = Literal["qiskit", "pennylane", "cirq", "openqasm3", "qir"]
+
+_NON_UNITARY_OPS: frozenset[str] = (
+    frozenset(CHANNEL_GATES)
+    | frozenset(LOOP_OPERATIONS)
+    | frozenset({"measure", "reset", "if_else", "classical_set", "index_error"})
+)
 
 
 @dataclass(frozen=True)
@@ -135,6 +141,14 @@ def _emit_ctrl_1q_unitary(
 ) -> list[Operation]:
     """Exact ctrl(1) @ U lowering via ZYZ: ctrl(U) = (P(alpha) x I)(I x A) CX (I x B) CX (I x C)."""
     alpha, beta, gamma, delta = zyz_decompose(U, atol=atol)
+    U_arr = np.asarray(U, dtype=np.complex128)
+    if (
+        abs(U_arr[0, 1]) <= atol
+        and abs(U_arr[1, 0]) <= atol
+        and abs(U_arr[0, 0] - U_arr[1, 1]) <= atol
+    ):
+        phase = float(math.remainder(float(np.angle(U_arr[0, 0])), 2.0 * math.pi))
+        return [Operation("p", (ctrl,), (phase,))] if abs(phase) > atol else []
     ops: list[Operation] = []
     # Circuit order (rightmost matrix applied first): C -> CX -> B -> CX -> A -> P(alpha)
     c_ang = 0.5 * (delta - beta)
@@ -208,6 +222,15 @@ class GateModifierLowerer:
         control_wires: Sequence[int] = (),
     ) -> list[Operation]:
         """Lower a modifier stack M_1 @ ... @ M_r @ op (applied right-to-left) to standard IR."""
+        if (
+            op.name in _NON_UNITARY_OPS
+            or op.name == "barrier"
+            or op.kraus is not None
+            or op.condition is not None
+        ):
+            raise ValidationError(
+                f"Gate modifiers cannot be applied to non-unitary operation {op.name!r}."
+            )
         # Fold inv and pow into effective exponent k and collect control polarities (1=ctrl,
         # 0=negctrl)
         eff_pow = 1.0
@@ -310,20 +333,7 @@ class GateModifierLowerer:
             raise ValidationError(f"Duplicate wire in control_wires: {tuple(control_wires)}.")
         ctrl_set = set(control_wires)
         for op in circuit.operations:
-            if (
-                op.name
-                in {
-                    "measure",
-                    "reset",
-                    "if_else",
-                    "while_loop",
-                    "break_loop",
-                    "continue_loop",
-                    "classical_set",
-                    "index_error",
-                }
-                or op.kraus is not None
-            ):
+            if op.name in _NON_UNITARY_OPS or op.kraus is not None or op.condition is not None:
                 raise ValidationError(
                     f"Gate modifiers cannot be applied to non-unitary operation {op.name!r}."
                 )
@@ -402,6 +412,121 @@ class GateModifierLowerer:
         return Circuit(n_total, operations=tuple(out_ops), num_clbits=circuit.num_clbits)
 
 
+def _decompose_dd_op_to_basis(
+    op: Operation, basis_gates: frozenset[str]
+) -> tuple[list[Operation], float]:
+    """Decompose an inserted 1Q DD pulse (rx/ry) into target basis_gates without cancelling."""
+    if op.name in basis_gates or op.name not in {"rx", "ry"} or len(op.qubits) != 1:
+        return [op], 0.0
+    theta = float(op.params[0].evaluate({}))
+    half_pi = 0.5 * math.pi
+    if op.name == "rx":
+        if abs(abs(theta) - math.pi) <= 1e-12:
+            phase = -half_pi if theta > 0.0 else half_pi
+            if "x" in basis_gates:
+                return [Operation("x", op.qubits)], phase
+            if "sx" in basis_gates:
+                return [Operation("sx", op.qubits), Operation("sx", op.qubits)], phase
+            if "ry" in basis_gates and "rz" in basis_gates:
+                return [
+                    Operation("rz", op.qubits, (half_pi,)),
+                    Operation("ry", op.qubits, (theta,)),
+                    Operation("rz", op.qubits, (-half_pi,)),
+                ], 0.0
+            if "h" in basis_gates and "z" in basis_gates:
+                return [
+                    Operation("h", op.qubits),
+                    Operation("z", op.qubits),
+                    Operation("h", op.qubits),
+                ], phase
+            if "h" in basis_gates and "rz" in basis_gates:
+                return [
+                    Operation("h", op.qubits),
+                    Operation("rz", op.qubits, (theta,)),
+                    Operation("h", op.qubits),
+                ], 0.0
+        elif "ry" in basis_gates and "rz" in basis_gates:
+            return [
+                Operation("rz", op.qubits, (half_pi,)),
+                Operation("ry", op.qubits, (theta,)),
+                Operation("rz", op.qubits, (-half_pi,)),
+            ], 0.0
+        elif "h" in basis_gates and "rz" in basis_gates:
+            return [
+                Operation("h", op.qubits),
+                Operation("rz", op.qubits, (theta,)),
+                Operation("h", op.qubits),
+            ], 0.0
+    elif op.name == "ry":
+        if abs(abs(theta) - math.pi) <= 1e-12:
+            phase = -half_pi if theta > 0.0 else half_pi
+            if "y" in basis_gates:
+                return [Operation("y", op.qubits)], phase
+            if "rz" in basis_gates and "rx" in basis_gates:
+                return [
+                    Operation("rz", op.qubits, (-half_pi,)),
+                    Operation("rx", op.qubits, (theta,)),
+                    Operation("rz", op.qubits, (half_pi,)),
+                ], 0.0
+            if "rz" in basis_gates and "x" in basis_gates:
+                return [
+                    Operation("rz", op.qubits, (-half_pi,)),
+                    Operation("x", op.qubits),
+                    Operation("rz", op.qubits, (half_pi,)),
+                ], phase
+            if "rz" in basis_gates and "sx" in basis_gates:
+                return [
+                    Operation("rz", op.qubits, (-half_pi,)),
+                    Operation("sx", op.qubits),
+                    Operation("sx", op.qubits),
+                    Operation("rz", op.qubits, (half_pi,)),
+                ], phase
+            if "p" in basis_gates and "x" in basis_gates:
+                return [
+                    Operation("p", op.qubits, (-half_pi,)),
+                    Operation("x", op.qubits),
+                    Operation("p", op.qubits, (half_pi,)),
+                ], phase
+            if "s" in basis_gates and "sdg" in basis_gates and "x" in basis_gates:
+                return [
+                    Operation("sdg", op.qubits),
+                    Operation("x", op.qubits),
+                    Operation("s", op.qubits),
+                ], phase
+        elif "rz" in basis_gates and "rx" in basis_gates:
+            return [
+                Operation("rz", op.qubits, (-half_pi,)),
+                Operation("rx", op.qubits, (theta,)),
+                Operation("rz", op.qubits, (half_pi,)),
+            ], 0.0
+    raise ValidationError(
+        f"Cannot decompose DD pulse {op.name!r} into target basis_gates {sorted(basis_gates)}."
+    )
+
+
+def _decompose_dd_pulses_to_basis(circuit: Circuit, basis_gates: frozenset[str]) -> Circuit:
+    """Decompose any non-basis DD 1Q pulses in circuit into target basis_gates."""
+    new_ops: list[Operation] = []
+    phase_delta = 0.0
+    changed = False
+    for op in circuit.operations:
+        if op.name not in basis_gates and op.name in {"rx", "ry"}:
+            dec_ops, dp = _decompose_dd_op_to_basis(op, basis_gates)
+            new_ops.extend(dec_ops)
+            phase_delta += dp
+            changed = True
+        else:
+            new_ops.append(op)
+    if not changed:
+        return circuit
+    return Circuit(
+        circuit.num_qubits,
+        operations=tuple(new_ops),
+        num_clbits=circuit.num_clbits,
+        global_phase=circuit.global_phase + phase_delta,
+    )
+
+
 @dataclass(frozen=True)
 class PipelineConfig:
     """Configuration for the unified end-to-end CrossFrameworkPipeline."""
@@ -453,6 +578,8 @@ class CrossFrameworkPipeline:
         if self.config.dd_sequence != "none" and not cur.has_effects:
             cur, dd_rep = dynamical_decoupling(cur, sequence=self.config.dd_sequence)
             dd_pulses = dd_rep.inserted_pulses
+            if self.config.target is not None and dd_pulses > 0:
+                cur = _decompose_dd_pulses_to_basis(cur, self.config.target.basis_gates)
 
         # Certify equivalence when qubit count is unchanged and no SWAPs were inserted;
         # if transpilation applied a pure 0-SWAP layout bijection, remap back to logical wires.

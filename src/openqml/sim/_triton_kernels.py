@@ -3689,7 +3689,7 @@ def _mps_transfer_right_step_kernel(
     accumulate,
     BLOCK_A: tl.constexpr,
 ):
-    """Compute one Pauli term coeff * A_s @ E @ A_t^H for right MPS environment on GPU."""
+    """Compute one Pauli term coeff * A_t @ E @ A_s^H for right MPS environment on GPU."""
     a = tl.program_id(0)
     ap_blk = tl.program_id(1)
     ap = ap_blk * BLOCK_A + tl.arange(0, BLOCK_A)
@@ -3701,14 +3701,14 @@ def _mps_transfer_right_step_kernel(
 
     cp = 0
     while cp < chi_r:
-        # tmp_a[cp] = sum_c site[a, s_idx, c] * env[c, cp]
+        # tmp_a[cp] = sum_c site[a, t_idx, c] * env[c, cp]
         tr = tl.full((), 0.0, tl.float64)
         ti = tl.full((), 0.0, tl.float64)
-        s_base = a * stride_a + s_idx * chi_r
+        t_base = a * stride_a + t_idx * chi_r
         c = 0
         while c < chi_r:
-            sr = tl.load(sr_ptr + s_base + c)
-            si = tl.load(si_ptr + s_base + c)
+            sr = tl.load(sr_ptr + t_base + c)
+            si = tl.load(si_ptr + t_base + c)
             er = tl.load(er_ptr + c * chi_r + cp)
             ei = tl.load(ei_ptr + c * chi_r + cp)
             tr += sr * er - si * ei
@@ -3718,9 +3718,9 @@ def _mps_transfer_right_step_kernel(
         wr = coeff_re * tr - coeff_im * ti
         wi = coeff_re * ti + coeff_im * tr
 
-        t_off = ap * stride_a + t_idx * chi_r + cp
-        br = tl.load(sr_ptr + t_off, mask=mask, other=0.0)
-        bi = -tl.load(si_ptr + t_off, mask=mask, other=0.0)
+        s_off = ap * stride_a + s_idx * chi_r + cp
+        br = tl.load(sr_ptr + s_off, mask=mask, other=0.0)
+        bi = -tl.load(si_ptr + s_off, mask=mask, other=0.0)
         acc_r += wr * br - wi * bi
         acc_i += wr * bi + wi * br
         cp += 1
@@ -3734,7 +3734,7 @@ def _mps_transfer_right_step_kernel(
 
 
 def launch_mps_transfer_right(env, site, pauli_code: int):
-    """Launch fused Triton GPU MPS right-environment Pauli transfer E' = sum P_st A_s E A_t^H."""
+    """Launch fused Triton GPU MPS right-environment Pauli transfer E' = sum P_st A_t E A_s^H."""
     import torch
 
     if not isinstance(env, torch.Tensor) or not isinstance(site, torch.Tensor):
@@ -4729,7 +4729,8 @@ def launch_sb_symplectic_step(J, h, x_batch, y_batch, dt: float, a0: float, ak: 
 def _csr_complex_spmv_kernel(
     indptr_ptr,
     indices_ptr,
-    data_ptr,
+    dr_ptr,
+    di_ptr,
     xr_ptr,
     xi_ptr,
     yr_ptr,
@@ -4749,20 +4750,30 @@ def _csr_complex_spmv_kernel(
         pos = start + lanes
         valid = pos < end
         col = tl.load(indices_ptr + pos, valid, other=0).to(tl.int64)
-        val = tl.load(data_ptr + pos, valid, other=0.0)
-        acc_r += val * tl.load(xr_ptr + col, valid, other=0.0)
-        acc_i += val * tl.load(xi_ptr + col, valid, other=0.0)
+        dr = tl.load(dr_ptr + pos, valid, other=0.0)
+        di = tl.load(di_ptr + pos, valid, other=0.0)
+        xr = tl.load(xr_ptr + col, valid, other=0.0)
+        xi = tl.load(xi_ptr + col, valid, other=0.0)
+        acc_r += dr * xr - di * xi
+        acc_i += dr * xi + di * xr
         start += BLOCK
     tl.store(yr_ptr + row, tl.sum(acc_r, axis=0))
     tl.store(yi_ptr + row, tl.sum(acc_i, axis=0))
 
 
 def launch_csr_complex_spmv(indptr, indices, data, x_vec):
-    """GPU Triton sparse-CSR real-matrix times complex128-vector product."""
+    """GPU Triton sparse-CSR real-or-complex matrix times complex128-vector product."""
     dev = x_vec.device if isinstance(x_vec, torch.Tensor) else torch.device("cpu")
     ip = torch.as_tensor(indptr, device=dev, dtype=torch.int32).contiguous()
     ix = torch.as_tensor(indices, device=dev, dtype=torch.int32).contiguous()
-    dt = torch.as_tensor(data, device=dev, dtype=torch.float64).contiguous()
+    raw_d = torch.as_tensor(data, device=dev)
+    if raw_d.is_complex():
+        dc = raw_d.to(dtype=torch.complex128).contiguous()
+        dr = dc.real.contiguous()
+        di = dc.imag.contiguous()
+    else:
+        dr = raw_d.to(dtype=torch.float64).contiguous()
+        di = torch.zeros_like(dr)
     xv = torch.as_tensor(x_vec, device=dev, dtype=torch.complex128).contiguous()
     n_rows = int(ip.shape[0] - 1)
     yr = torch.empty((n_rows,), device=dev, dtype=torch.float64)
@@ -4772,7 +4783,8 @@ def launch_csr_complex_spmv(indptr, indices, data, x_vec):
             _csr_complex_spmv_kernel[(n_rows,)](
                 ip,
                 ix,
-                dt,
+                dr,
+                di,
                 xv.real.contiguous(),
                 xv.imag.contiguous(),
                 yr,

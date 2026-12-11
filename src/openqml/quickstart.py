@@ -387,13 +387,10 @@ def embed_quantum_layer(
         return replacement
 
     def _is_hybrid_wrapper(mod: Any) -> bool:
-        return (
-            hasattr(mod, "q_layer")
-            or hasattr(mod, "q_linear")
-            or hasattr(mod, "quantum")
-            or hasattr(mod, "hybrid_layer")
-            or (hasattr(mod, "readout") and hasattr(mod, "encoder"))
-        )
+        if getattr(mod, "_openqml_hybrid_wrapper", False):
+            return True
+        mod_origin = getattr(type(mod), "__module__", "")
+        return isinstance(mod_origin, str) and mod_origin.startswith("openqml.")
 
     linear_entries: list[tuple[Any, str, str, Any]] = []
     visited: set[int] = set()

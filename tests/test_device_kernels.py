@@ -408,6 +408,7 @@ def test_offline_cuda_codegen(precision):
         _csr_complex_spmv_kernel,
         _gate_cotangent,
         _mps_heff_stage4_kernel,
+        _mps_transfer_right_step_kernel,
         _pauli_pair,
     )
     from openqml.sim._triton_phase import _diagonal_run
@@ -428,7 +429,9 @@ def test_offline_cuda_codegen(precision):
             {"BLOCK": 32},
             {
                 **dict.fromkeys(("indptr_ptr", "indices_ptr"), "*i32"),
-                **dict.fromkeys(("data_ptr", "xr_ptr", "xi_ptr", "yr_ptr", "yi_ptr"), "*fp64"),
+                **dict.fromkeys(
+                    ("dr_ptr", "di_ptr", "xr_ptr", "xi_ptr", "yr_ptr", "yi_ptr"), "*fp64"
+                ),
                 "n_rows": "i32",
             },
             num_warps=1,
@@ -440,6 +443,19 @@ def test_offline_cuda_codegen(precision):
                 **dict.fromkeys(("t3_r_ptr", "t3_i_ptr", "r_r_ptr", "r_i_ptr"), "*fp64"),
                 **dict.fromkeys(("out_r_ptr", "out_i_ptr"), "*fp64"),
                 **dict.fromkeys(("afh_total", "chi_r", "wr_chir"), "i32"),
+            },
+            num_warps=4,
+        )
+        compile_kernel(
+            _mps_transfer_right_step_kernel,
+            {"BLOCK_A": 64},
+            {
+                **dict.fromkeys(
+                    ("er_ptr", "ei_ptr", "sr_ptr", "si_ptr", "or_ptr", "oi_ptr"), "*fp64"
+                ),
+                **dict.fromkeys(("chi_l", "chi_r", "s_idx", "t_idx", "accumulate"), "i32"),
+                "coeff_re": "fp32",
+                "coeff_im": "fp32",
             },
             num_warps=4,
         )

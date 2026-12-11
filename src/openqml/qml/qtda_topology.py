@@ -199,6 +199,7 @@ class SimplicialComplex:
         num_vertices: int,
         edges: Sequence[tuple[int, int]] = (),
         triangles: Sequence[tuple[int, int, int]] = (),
+        tetrahedra: Sequence[tuple[int, int, int, int]] = (),
         *,
         radius: float | None = None,
     ) -> None:
@@ -210,6 +211,8 @@ class SimplicialComplex:
             raise ValidationError("edges must be a sequence of (u, v) vertex pairs.")
         if isinstance(triangles, (str, bytes)):
             raise ValidationError("triangles must be a sequence of (i, j, k) vertex triples.")
+        if isinstance(tetrahedra, (str, bytes)):
+            raise ValidationError("tetrahedra must be a sequence of (i, j, k, l) vertex 4-tuples.")
 
         edge_set: set[tuple[int, int]] = set()
         for raw_edge in edges:
@@ -249,13 +252,47 @@ class SimplicialComplex:
                 )
             tri_set.add(tri)
 
+        tet_set: set[tuple[int, int, int, int]] = set()
+        for raw_tet in tetrahedra:
+            try:
+                i, j, k, fourth = raw_tet
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(
+                    f"Each tetrahedron must be a 4-tuple of vertex indices; got {raw_tet!r}."
+                ) from exc
+            ii = _validate_positive_int(i, "tetrahedron vertex", min_value=0, max_value=n_v - 1)
+            ji = _validate_positive_int(j, "tetrahedron vertex", min_value=0, max_value=n_v - 1)
+            ki = _validate_positive_int(k, "tetrahedron vertex", min_value=0, max_value=n_v - 1)
+            li = _validate_positive_int(
+                fourth, "tetrahedron vertex", min_value=0, max_value=n_v - 1
+            )
+            if len({ii, ji, ki, li}) != 4:
+                raise ValidationError(
+                    f"Degenerate tetrahedron ({ii}, {ji}, {ki}, {li}) is not a valid 3-simplex."
+                )
+            tet = tuple(sorted((ii, ji, ki, li)))
+            a, b, c, d = tet
+            if (
+                (b, c, d) not in tri_set
+                or (a, c, d) not in tri_set
+                or (a, b, d) not in tri_set
+                or (a, b, c) not in tri_set
+            ):
+                raise ValidationError(
+                    f"Simplicial closure violated: tetrahedron {tet} requires triangles "
+                    f"{(b, c, d)}, {(a, c, d)}, {(a, b, d)}, {(a, b, c)}."
+                )
+            tet_set.add(tet)
+
         self._num_vertices: int = n_v
         self._vertices: tuple[tuple[int], ...] = tuple((idx,) for idx in range(n_v))
         self._edges: tuple[tuple[int, int], ...] = tuple(sorted(edge_set))
         self._triangles: tuple[tuple[int, int, int], ...] = tuple(sorted(tri_set))
+        self._tetrahedra: tuple[tuple[int, int, int, int], ...] = tuple(sorted(tet_set))
         self._radius: float | None = radius
         self._boundary_1_cache: np.ndarray | None = None
         self._boundary_2_cache: np.ndarray | None = None
+        self._boundary_3_cache: np.ndarray | None = None
         self._lock = threading.RLock()
 
     @classmethod
@@ -290,7 +327,20 @@ class SimplicialComplex:
                 if k > j:
                     triangles.append((i, j, k))
 
-        return cls(num_vertices=n, edges=edges, triangles=triangles, radius=r)
+        tetrahedra: list[tuple[int, int, int, int]] = []
+        for i, j, k in triangles:
+            common_4 = adj[i].intersection(adj[j], adj[k])
+            for fourth in sorted(common_4):
+                if fourth > k:
+                    tetrahedra.append((i, j, k, fourth))
+
+        return cls(
+            num_vertices=n,
+            edges=edges,
+            triangles=triangles,
+            tetrahedra=tetrahedra,
+            radius=r,
+        )
 
     @property
     def num_vertices(self) -> int:
@@ -305,6 +355,10 @@ class SimplicialComplex:
         return len(self._triangles)
 
     @property
+    def num_tetrahedra(self) -> int:
+        return len(self._tetrahedra)
+
+    @property
     def vertices(self) -> tuple[tuple[int], ...]:
         return self._vertices
 
@@ -317,20 +371,37 @@ class SimplicialComplex:
         return self._triangles
 
     @property
+    def tetrahedra(self) -> tuple[tuple[int, int, int, int], ...]:
+        return self._tetrahedra
+
+    @property
     def radius(self) -> float | None:
         return self._radius
 
     @property
-    def f_vector(self) -> tuple[int, int, int]:
+    def f_vector(self) -> tuple[int, ...]:
+        if self._tetrahedra:
+            return (
+                self._num_vertices,
+                len(self._edges),
+                len(self._triangles),
+                len(self._tetrahedra),
+            )
         return (self._num_vertices, len(self._edges), len(self._triangles))
 
     @property
     def euler_characteristic(self) -> int:
-        return self._num_vertices - len(self._edges) + len(self._triangles)
+        return self._num_vertices - len(self._edges) + len(self._triangles) - len(self._tetrahedra)
 
     def simplex_count(self, k: int) -> int:
-        order = _validate_positive_int(k, "k", min_value=0, max_value=2)
-        return self.f_vector[order]
+        order = _validate_positive_int(k, "k", min_value=0, max_value=3)
+        counts = (
+            self._num_vertices,
+            len(self._edges),
+            len(self._triangles),
+            len(self._tetrahedra),
+        )
+        return counts[order]
 
     @property
     def boundary_1(self) -> np.ndarray:
@@ -362,19 +433,43 @@ class SimplicialComplex:
                 self._boundary_2_cache = b2
             return self._boundary_2_cache.copy()
 
+    @property
+    def boundary_3(self) -> np.ndarray:
+        """Return the alternating sum of the four oriented faces of each tetrahedron."""
+        with self._lock:
+            if self._boundary_3_cache is None:
+                n2 = len(self._triangles)
+                n3 = len(self._tetrahedra)
+                b3 = np.zeros((n2, n3), dtype=np.float64)
+                tri_index = {tri: idx for idx, tri in enumerate(self._triangles)}
+                for col, (i, j, k, fourth) in enumerate(self._tetrahedra):
+                    b3[tri_index[(j, k, fourth)], col] = 1.0
+                    b3[tri_index[(i, k, fourth)], col] = -1.0
+                    b3[tri_index[(i, j, fourth)], col] = 1.0
+                    b3[tri_index[(i, j, k)], col] = -1.0
+                self._boundary_3_cache = b3
+            return self._boundary_3_cache.copy()
+
     def boundary_operator(self, k: int) -> np.ndarray:
-        """Return the k-th boundary operator d_k for k in {1, 2}."""
-        order = _validate_positive_int(k, "k", min_value=1, max_value=2)
-        return self.boundary_1 if order == 1 else self.boundary_2
+        """Return the k-th boundary operator d_k for k in {1, 2, 3}."""
+        order = _validate_positive_int(k, "k", min_value=1, max_value=3)
+        if order == 1:
+            return self.boundary_1
+        if order == 2:
+            return self.boundary_2
+        return self.boundary_3
 
     def chain_complex_residual(self) -> float:
-        """Return Frobenius norm ||d_1 @ d_2||_F verifying the chain-complex identity."""
+        """Return max Frobenius norm of ||d_1 @ d_2||_F and ||d_2 @ d_3||_F."""
         b1 = self.boundary_1
         b2 = self.boundary_2
-        if b1.shape[1] == 0 or b2.shape[1] == 0:
-            return 0.0
-        prod = b1 @ b2
-        return float(np.linalg.norm(prod))
+        b3 = self.boundary_3
+        res = 0.0
+        if b1.shape[1] > 0 and b2.shape[1] > 0:
+            res = max(res, float(np.linalg.norm(b1 @ b2)))
+        if b2.shape[1] > 0 and b3.shape[1] > 0:
+            res = max(res, float(np.linalg.norm(b2 @ b3)))
+        return res
 
     def verify_chain_complex(self, atol: float = 1e-12) -> bool:
         """Return True iff ||d_1 @ d_2||_F <= atol."""
@@ -394,6 +489,7 @@ class QuantumHodgeLaplacian:
         self._complex = simplicial_complex
         b1 = simplicial_complex.boundary_1
         b2 = simplicial_complex.boundary_2
+        b3 = simplicial_complex.boundary_3
 
         d0 = b1 @ b1.T
         d0 = 0.5 * (d0 + d0.T)
@@ -409,7 +505,9 @@ class QuantumHodgeLaplacian:
         if b2.shape[1] == 0:
             d2 = np.zeros((0, 0), dtype=np.float64)
         else:
-            d2 = b2.T @ b2
+            d2_down = b2.T @ b2
+            d2_up = b3 @ b3.T if b3.shape[1] > 0 else np.zeros_like(d2_down)
+            d2 = d2_down + d2_up
             d2 = 0.5 * (d2 + d2.T)
 
         self._laplacians: dict[int, np.ndarray] = {0: d0, 1: d1, 2: d2}

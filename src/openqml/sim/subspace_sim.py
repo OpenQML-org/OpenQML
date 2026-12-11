@@ -186,7 +186,7 @@ def _normalize_scalar_bindings(
         raise ValidationError("bindings must match circuit parameter names exactly.")
     resolved: dict[str, float] = {}
     for name, val in bindings.items():
-        if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
+        if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
             raise ValidationError(f"Binding for {name!r} must be a real scalar.")
         fval = float(val)
         if not math.isfinite(fval):

@@ -5,7 +5,7 @@ retain every trigonometric alias; likelihood optimization does not certify them.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -223,7 +223,13 @@ class AmplitudeEstimationPlan:
     max_work: int = 100_000_000
 
     def __post_init__(self):
-        powers = tuple(integer(m, "Grover power") for m in self.powers)
+        if isinstance(self.powers, (str, bytes, Mapping, Set)):
+            raise ValidationError("Grover powers require an ordered iterable.")
+        try:
+            raw_powers = tuple(self.powers)
+        except TypeError as exc:
+            raise ValidationError("Grover powers require an ordered iterable.") from exc
+        powers = tuple(integer(m, "Grover power") for m in raw_powers)
         if (
             not powers
             or powers[0] != 0

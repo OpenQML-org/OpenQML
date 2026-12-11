@@ -1,8 +1,11 @@
 """Resident quantum geometry and geometry-first spectral steps for Torch/JAX."""
 
+import math
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import NamedTuple
+
+import numpy as np
 
 from ..compute.kernel import _array_backend, compute_operation, get_compute_kernel
 from ..errors import ValidationError
@@ -207,7 +210,10 @@ def _metric_product(plan, local, vector, mass, ops, backend):
         _, pullback = vjp(state, coordinates)
         half = psi.shape[-1] // 2
         phase = cat((-psi[..., half:], psi[..., :half]))
-        projected = velocity - psi * dot(psi, velocity) - phase * dot(phase, velocity)
+        projected = velocity - psi * dot(psi, velocity)
+        projected = projected - phase * dot(phase, projected)
+        projected = projected - psi * dot(psi, projected)
+        projected = projected - phase * dot(phase, projected)
         product = pullback(projected * mass[..., None])[0]
         if product.ndim > 1:
             product = product.sum(dim=0) if backend == "torch" else product.sum(axis=0)
@@ -254,6 +260,13 @@ def _natural_solve(
 
     if not plan.parameters:
         raise ValidationError("A natural-gradient solve needs selected parameters.")
+    if isinstance(metric_scale, (bool, np.bool_)) or not isinstance(
+        metric_scale, (int, float, np.integer, np.floating)
+    ):
+        raise ValidationError("metric_scale must be a finite positive real number.")
+    metric_scale = float(metric_scale)
+    if not math.isfinite(metric_scale) or metric_scale <= 0:
+        raise ValidationError("metric_scale must be a finite positive real number.")
     if metric_reducer is not None and not callable(metric_reducer):
         raise ValidationError("metric_reducer must be callable or None.")
 
@@ -403,6 +416,59 @@ def _get_torch_partial_polar_fn():
     return _PartialPolarFactor
 
 
+@lru_cache(maxsize=1)
+def _get_jax_partial_polar_fn():
+    import jax
+    import jax.numpy as jnp
+
+    def _compute(matrix):
+        a, b = matrix.shape
+        is_zero = jnp.linalg.norm(matrix.reshape(-1)) == 0
+        eye = jnp.eye(a, b, dtype=matrix.dtype)
+        safe_matrix = jnp.where(is_zero, eye, matrix)
+        u, singular, vh = jnp.linalg.svd(safe_matrix, full_matrices=False)
+        eps = 2.220446049250313e-16 if "64" in str(matrix.dtype) else 1.1920928955078125e-7
+        active = (singular > eps * max(a, b) * singular.max()) & (~is_zero)
+        polar = jnp.where(
+            is_zero,
+            jnp.zeros_like(matrix),
+            (u * active.astype(u.dtype)[None, :]) @ vh,
+        )
+        rank = active.sum().astype(matrix.dtype)
+        return polar, rank, u, singular, vh, active
+
+    @jax.custom_jvp
+    def _jax_partial_polar_fn(matrix):
+        polar, rank, _, _, _, _ = _compute(matrix)
+        return polar, rank
+
+    @_jax_partial_polar_fn.defjvp
+    def _polar_jvp(primals, tangents):
+        (matrix,) = primals
+        (tangent,) = tangents
+        polar, rank, u, singular, vh, active = _compute(matrix)
+        mask = active.astype(tangent.dtype)
+        u_a = u * mask[None, :]
+        vh_a = mask[:, None] * vh
+        left_projected = jnp.conj(u_a).T @ tangent
+        right_projected = tangent @ jnp.conj(vh_a).T
+        core = left_projected @ jnp.conj(vh_a).T
+        active_pair = active[:, None] & active[None, :]
+        s_sum = singular[:, None] + singular[None, :]
+        safe_sum = jnp.where(active_pair, s_sum, jnp.ones_like(s_sum))
+        skew = jnp.where(active_pair, (core - jnp.conj(core).T) / safe_sum, 0)
+        safe_s = jnp.where(active, singular, jnp.ones_like(singular))
+        s_inv = jnp.where(active, 1.0 / safe_s, jnp.zeros_like(singular))
+        polar_tangent = (
+            u_a @ skew @ vh_a
+            + ((right_projected - u_a @ core) * s_inv[None, :]) @ vh_a
+            + u_a @ (s_inv[:, None] * (left_projected - core @ vh_a))
+        )
+        return (polar, rank), (polar_tangent, jnp.zeros_like(rank))
+
+    return _jax_partial_polar_fn
+
+
 def _polar_mix(vector, shapes, mixing, ops, backend):
     xp, parts, start = ops.xp, [], 0
     for a, b in shapes if mixing else ():
@@ -411,16 +477,7 @@ def _polar_mix(vector, shapes, mixing, ops, backend):
         if backend == "torch":
             polar, rank = _get_torch_partial_polar_fn().apply(matrix)
         else:
-            is_zero = norm == 0
-            # Mask zero-norm inputs before SVD so backward never differentiates at zero.
-            eye = xp.eye(a, b, dtype=matrix.dtype)
-            safe_matrix = xp.where(is_zero, eye, matrix)
-            u, singular, vh = xp.linalg.svd(safe_matrix, full_matrices=False)
-            # The partial polar factor must leave zero singular subspaces inactive.
-            eps = 2.220446049250313e-16 if "64" in str(matrix.dtype) else 1.1920928955078125e-7
-            active = (singular > eps * max(a, b) * singular.max()) & (~is_zero)
-            polar = xp.where(is_zero, 0, ops.matmul(u * active[None, :], vh))
-            rank = ops.array(active.sum(), real_value=True)
+            polar, rank = _get_jax_partial_polar_fn()(matrix)
         scaled = polar * norm / xp.sqrt(xp.where(rank > 0, rank, 1))
         parts.append(((1 - mixing) * matrix + mixing * scaled).reshape(-1))
         start += a * b

@@ -35,6 +35,63 @@ _MLIR_SKIP_ATTRS = frozenset({"matrix", "circuit", "param_exprs", "phase_expr"})
 
 # Precompiled regex for OpenQASM 3.0 identifier validation.
 _QASM3_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_QASM3_RESERVED_IDENTS = frozenset(
+    {
+        "gate",
+        "qubit",
+        "bit",
+        "angle",
+        "input",
+        "output",
+        "for",
+        "while",
+        "if",
+        "else",
+        "switch",
+        "case",
+        "default",
+        "return",
+        "break",
+        "continue",
+        "const",
+        "let",
+        "def",
+        "cal",
+        "defcal",
+        "extern",
+        "include",
+        "measure",
+        "reset",
+        "barrier",
+        "delay",
+        "box",
+        "gphase",
+        "ctrl",
+        "negctrl",
+        "inv",
+        "pow",
+        "int",
+        "uint",
+        "float",
+        "bool",
+        "complex",
+        "array",
+        "duration",
+        "stretch",
+        "creg",
+        "qreg",
+        "void",
+        "true",
+        "false",
+        "in",
+        "end",
+        "pragma",
+        "OPENQASM",
+        "pi",
+        "tau",
+        "euler",
+    }
+)
 
 # Cached NumPy tensor ops singleton for SSA evaluation.
 _NUMPY_OPS = _TensorOps("numpy")
@@ -506,7 +563,7 @@ def lower_to_ssa(
         current_q = next_q
 
     gp = circuit.global_phase
-    if gp.parameters or gp.constant:
+    if gp.parameters or abs(float(gp.evaluate({}))) > 0.0:
         q_counter += 1
         next_q = _fresh_name(f"q{q_counter}")
         gp_params = sorted(gp.parameters) if gp.parameters else ()
@@ -767,7 +824,7 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
         'include "stdgates.inc";',
     ]
     for p in used_params:
-        if not _QASM3_IDENT_RE.match(p):
+        if not _QASM3_IDENT_RE.match(p) or p in _QASM3_RESERVED_IDENTS:
             raise conversion_error(
                 "INVALID_PARAM_NAME",
                 f"Parameter name {p!r} is not a valid OpenQASM 3.0 identifier.",
@@ -803,6 +860,7 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                     )
             param_exprs = attrs.get("param_exprs", ())
             if gname in _QASM3_DIRECT_GATES:
+                qasm_gname = "U" if gname == "u" else gname
                 q_args = (
                     f"{qreg}[{qubits[0]}]"
                     if len(qubits) == 1
@@ -829,9 +887,9 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                             else f"{float(p):.17g}"
                             for p in param_exprs
                         )
-                    lines.append(f"{gname}({p_str}) {q_args};")
+                    lines.append(f"{qasm_gname}({p_str}) {q_args};")
                 else:
-                    lines.append(f"{gname} {q_args};")
+                    lines.append(f"{qasm_gname} {q_args};")
                 emitted_gates += 1
             elif gname == "rzz":
                 p0 = param_exprs[0]

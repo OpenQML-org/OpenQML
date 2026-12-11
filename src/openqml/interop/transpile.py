@@ -28,6 +28,23 @@ _MAGIC = (1.0 / math.sqrt(2.0)) * np.array(
     dtype=np.complex128,
 )
 _MAGIC_DAG = _MAGIC.conj().T
+_H2 = (1.0 / math.sqrt(2.0)) * np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128)
+# IBM Eagle echoed cross-resonance gate ECR = (X ⊗ I - Y ⊗ X) / sqrt(2) in MSB-first wire order.
+_ECR_MATRIX = (1.0 / math.sqrt(2.0)) * np.array(
+    [
+        [0.0, 0.0, 1.0, 1.0j],
+        [0.0, 0.0, 1.0j, 1.0],
+        [1.0, -1.0j, 0.0, 0.0],
+        [-1.0j, 1.0, 0.0, 0.0],
+    ],
+    dtype=np.complex128,
+)
+
+
+def _is_ecr_unitary(op: Operation) -> bool:
+    if op.name != "unitary" or len(op.qubits) != 2 or op.matrix is None:
+        return False
+    return bool(np.allclose(np.asarray(op.matrix, dtype=np.complex128), _ECR_MATRIX, atol=1e-10))
 
 
 @dataclass(frozen=True)
@@ -414,6 +431,13 @@ def _decompose_multi_qubit(circuit: Circuit) -> Circuit:
                 .cx(c, b)
             )
             continue
+        if op.name == "unitary" and len(op.qubits) > 2 and op.matrix is not None:
+            from .gate_synthesis import qsd_decompose
+
+            sub = qsd_decompose(np.asarray(op.matrix, dtype=np.complex128), qubits=op.qubits)
+            for sop in sub.operations:
+                out = out.append(sop)
+            continue
         out = out.append(op)
     return out
 
@@ -556,6 +580,9 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                 out = out.append(sop)
             continue
         if name == "unitary" and len(op.qubits) == 2 and op.matrix is not None:
+            if "ecr" in bg and _is_ecr_unitary(op):
+                out = out.append(op)
+                continue
             a, b = op.qubits
             kak = kak_decompose(np.asarray(op.matrix, dtype=np.complex128))
             cx_c, cy_c, cz_c = kak.coordinates
@@ -605,6 +632,33 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                 for sop in _lower_to_basis(post, target).operations:
                     out = out.append(sop)
                 continue
+            if "ecr" in bg:
+                pre = Circuit(target.num_qubits).rz(-math.pi / 2.0, c).rx(-math.pi / 2.0, t)
+                post = Circuit(target.num_qubits).x(c)
+                for sop in _lower_to_basis(pre, target).operations:
+                    out = out.append(sop)
+                out = out.unitary(_ECR_MATRIX, c, t)
+                for sop in _lower_to_basis(post, target).operations:
+                    out = out.append(sop)
+                continue
+            if "iswap" in bg:
+                pre = (
+                    Circuit(target.num_qubits)
+                    .rz(-math.pi / 2.0, c)
+                    .rx(math.pi / 2.0, t)
+                    .rz(math.pi / 2.0, t)
+                )
+                mid = Circuit(target.num_qubits).rx(math.pi / 2.0, c)
+                post = Circuit(target.num_qubits).rz(math.pi / 2.0, t)
+                for sop in _lower_to_basis(pre, target).operations:
+                    out = out.append(sop)
+                out = out.iswap(c, t)
+                for sop in _lower_to_basis(mid, target).operations:
+                    out = out.append(sop)
+                out = out.iswap(c, t)
+                for sop in _lower_to_basis(post, target).operations:
+                    out = out.append(sop)
+                continue
         if (
             len(op.qubits) == 1
             and op.kraus is None
@@ -612,6 +666,8 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                 ("sx" in bg and "rz" in bg)
                 or ("ry" in bg and "rz" in bg)
                 or ("rx" in bg and "rz" in bg)
+                or ("h" in bg and "rz" in bg)
+                or ("rx" in bg and "ry" in bg)
                 or ("u" in bg)
                 or ("u3" in bg)
             )
@@ -619,9 +675,12 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
             has_symbolic = any(p.parameters for p in op.params)
             if has_symbolic:
                 q0 = op.qubits[0]
-                if name == "p":
+                if name in {"p", "rz"}:
                     if "rz" in bg:
                         out = out.rz(op.params[0], q0)
+                        continue
+                    if "rx" in bg and "ry" in bg:
+                        out = out.rx(-math.pi / 2.0, q0).ry(op.params[0], q0).rx(math.pi / 2.0, q0)
                         continue
                     if "u" in bg or "u3" in bg:
                         u_name = "u" if "u" in bg else "u3"
@@ -640,6 +699,15 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                     if "rx" in bg and "rz" in bg:
                         out = out.rz(-math.pi / 2.0, q0).rx(op.params[0], q0).rz(math.pi / 2.0, q0)
                         continue
+                    if "h" in bg and "rz" in bg:
+                        out = (
+                            out.rz(-math.pi / 2.0, q0)
+                            .h(q0)
+                            .rz(op.params[0], q0)
+                            .h(q0)
+                            .rz(math.pi / 2.0, q0)
+                        )
+                        continue
                 if name == "rx":
                     if "sx" in bg and "rz" in bg:
                         out = (
@@ -652,6 +720,9 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                         continue
                     if "ry" in bg and "rz" in bg:
                         out = out.rz(math.pi / 2.0, q0).ry(op.params[0], q0).rz(-math.pi / 2.0, q0)
+                        continue
+                    if "h" in bg and "rz" in bg:
+                        out = out.h(q0).rz(op.params[0], q0).h(q0)
                         continue
                 if "u" in bg or "u3" in bg:
                     u_name = "u" if "u" in bg else "u3"
@@ -673,17 +744,17 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                 c0 = np.asarray(statevector(sub), dtype=np.complex128)
                 c1 = np.asarray(statevector(Circuit(1).x(0).compose(sub)), dtype=np.complex128)
                 u1 = np.column_stack([c0, c1])
+                q0 = op.qubits[0]
                 if "u" in bg or "u3" in bg:
                     phi, theta, lam, _ = _su2_zyz_angles(u1)
                     u_name = "u" if "u" in bg else "u3"
-                    out = out.append(Operation(u_name, (op.qubits[0],), (theta, phi, lam)))
+                    out = out.append(Operation(u_name, (q0,), (theta, phi, lam)))
                 elif "sx" in bg and "rz" in bg:
-                    out = _emit_1q_ibm_heron(out, op.qubits[0], u1, allow_x="x" in bg)
+                    out = _emit_1q_ibm_heron(out, q0, u1, allow_x="x" in bg)
                 elif "ry" in bg and "rz" in bg:
-                    out = _emit_1q_zyz(out, op.qubits[0], u1)
-                else:
+                    out = _emit_1q_zyz(out, q0, u1)
+                elif "rx" in bg and "rz" in bg:
                     phi, theta, lam, _ = _su2_zyz_angles(u1)
-                    q0 = op.qubits[0]
                     if abs(theta) < 1e-12:
                         ang = math.remainder(phi + lam, 2.0 * math.pi)
                         if abs(ang) > 1e-12:
@@ -696,6 +767,36 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                         ang_phi = math.remainder(phi + math.pi / 2.0, 2.0 * math.pi)
                         if abs(ang_phi) > 1e-12:
                             out = out.rz(ang_phi, q0)
+                elif "h" in bg and "rz" in bg:
+                    phi, theta, lam, _ = _su2_zyz_angles(u1)
+                    if abs(theta) < 1e-12:
+                        ang = math.remainder(phi + lam, 2.0 * math.pi)
+                        if abs(ang) > 1e-12:
+                            out = out.rz(ang, q0)
+                    else:
+                        ang_lam = math.remainder(lam - math.pi / 2.0, 2.0 * math.pi)
+                        if abs(ang_lam) > 1e-12:
+                            out = out.rz(ang_lam, q0)
+                        out = out.h(q0).rz(theta, q0).h(q0)
+                        ang_phi = math.remainder(phi + math.pi / 2.0, 2.0 * math.pi)
+                        if abs(ang_phi) > 1e-12:
+                            out = out.rz(ang_phi, q0)
+                else:
+                    # {"rx", "ry"} X-Y-X Euler decomposition via H-conjugation
+                    alpha, neg_beta, gamma, _ = _su2_zyz_angles(_H2 @ u1 @ _H2)
+                    beta = -neg_beta
+                    if abs(beta) < 1e-12:
+                        ang = math.remainder(alpha + gamma, 2.0 * math.pi)
+                        if abs(ang) > 1e-12:
+                            out = out.rx(ang, q0)
+                    else:
+                        ang_gamma = math.remainder(gamma, 2.0 * math.pi)
+                        if abs(ang_gamma) > 1e-12:
+                            out = out.rx(ang_gamma, q0)
+                        out = out.ry(beta, q0)
+                        ang_alpha = math.remainder(alpha, 2.0 * math.pi)
+                        if abs(ang_alpha) > 1e-12:
+                            out = out.rx(ang_alpha, q0)
                 continue
         out = out.append(op)
     _validate_basis_gates(out, target)
@@ -729,6 +830,7 @@ def _validate_basis_gates(circuit: Circuit, target: BackendTarget) -> None:
             or op.name in _DIRECTIVE_OPS
             or op.name in CHANNEL_GATES
             or op.kraus is not None
+            or ("ecr" in bg and _is_ecr_unitary(op))
         ):
             continue
         raise ValidationError(
@@ -744,7 +846,7 @@ def _lightsabre_route(
     lookahead_weight: float = 0.5,
     decay_delta: float = 0.001,
     seed: int = 0,
-) -> tuple[Circuit, dict[int, int], int]:
+) -> tuple[Circuit, dict[int, int], dict[int, int], int]:
     """LightSABRE-style SWAP router with lookahead, decay, and release-valve deadlock breaker."""
     n_log = circuit.num_qubits
     n_phys = target.num_qubits
@@ -786,6 +888,7 @@ def _lightsabre_route(
     else:
         perm = rng.permutation(usable_pool)[:n_log]
         layout = {i: int(perm[i]) for i in range(n_log)}
+    initial_layout = dict(layout)
     inv_layout = {p: logical for logical, p in layout.items()}
 
     # Fail fast if any 2Q gate connects qubits in different connected components
@@ -984,7 +1087,7 @@ def _lightsabre_route(
         num_clbits=circuit.num_clbits,
         global_phase=circuit.global_phase,
     )
-    return routed, layout, swap_count
+    return routed, initial_layout, layout, swap_count
 
 
 @dataclass(frozen=True)
@@ -997,6 +1100,7 @@ class TranspileResult:
     swaps_inserted: int
     exported: Any = None
     export_format: str | None = None
+    initial_layout: dict[int, int] = field(default_factory=dict)
 
 
 def transpile(
@@ -1029,19 +1133,21 @@ def transpile(
         circuit = optimize_zx(circuit, strategy="full_reduce").circuit
 
     best_routed = None
+    best_initial_layout: dict[int, int] = {}
     best_layout: dict[int, int] = {}
     best_swaps = 10**9
     last_error: ValidationError | None = None
     trials = max(1, int(routing_trials))
     for t in range(trials):
         try:
-            routed, layout, swaps = _lightsabre_route(circuit, target, seed=seed + t)
+            routed, init_layout, layout, swaps = _lightsabre_route(circuit, target, seed=seed + t)
         except ValidationError as exc:
             last_error = exc
             continue
         if swaps < best_swaps:
             best_swaps = swaps
             best_routed = routed
+            best_initial_layout = init_layout
             best_layout = layout
             if swaps == 0:
                 break
@@ -1076,6 +1182,7 @@ def transpile(
         swaps_inserted=best_swaps,
         exported=exported,
         export_format=export_format,
+        initial_layout=best_initial_layout,
     )
 
 

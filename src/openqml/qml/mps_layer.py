@@ -98,7 +98,10 @@ def _mps_eval_single(
     bound = circuit.bind(binding)
     readout = backend.readout(bound, observables)
     vals = np.asarray(readout.values, dtype=np.float64).reshape(-1)
-    disc = float(getattr(readout, "discarded_weight", 0.0))
+    raw_disc = getattr(readout, "discarded_weight", None)
+    if raw_disc is None:
+        raw_disc = getattr(readout, "trace_distance_bound", 0.0)
+    disc = float(raw_disc)
     return vals, disc
 
 
@@ -295,6 +298,26 @@ def _get_torch_mps_layer_fn():
         out_dtype = torch.promote_types(x.dtype, weights.dtype)
         if not out_dtype.is_floating_point:
             out_dtype = torch.get_default_dtype()
+        device_type = x.device.type
+        if device_type not in ("cpu", "cuda") or out_dtype == torch.float64:
+            return out_dtype
+        try:
+            autocast_on = bool(torch.is_autocast_enabled(device_type))
+        except TypeError:
+            autocast_on = bool(
+                torch.is_autocast_cpu_enabled()
+                if device_type == "cpu"
+                else torch.is_autocast_enabled()
+            )
+        if autocast_on:
+            try:
+                out_dtype = torch.get_autocast_dtype(device_type)
+            except AttributeError:
+                out_dtype = (
+                    torch.get_autocast_cpu_dtype()
+                    if device_type == "cpu"
+                    else torch.get_autocast_gpu_dtype()
+                )
         return out_dtype
 
     class _MPSHVPFunction(torch.autograd.Function):
@@ -1008,6 +1031,12 @@ def _get_torch_mps_layer_fn():
     return _MPSLayerAutogradFn
 
 
+def _reconstruct_torch_mps_quantum_layer():
+    cls = _create_torch_mps_quantum_layer()
+    return cls.__new__(cls)
+
+
+@lru_cache(maxsize=1)
 def _create_torch_mps_quantum_layer():
     try:
         import torch
@@ -1057,6 +1086,9 @@ def _create_torch_mps_quantum_layer():
             t_dtype = torch.float32 if dtype is None else dtype
             self.weights = nn.Parameter(torch.tensor(w_init, dtype=t_dtype))
 
+        def __reduce__(self):
+            return (_reconstruct_torch_mps_quantum_layer, (), self.__dict__)
+
         @property
         def last_max_discarded_weight(self) -> float:
             return float(self._tracker["last_max_discarded_weight"])
@@ -1065,6 +1097,7 @@ def _create_torch_mps_quantum_layer():
             """
             Evaluate with explicit weights tensor (compatible with
             torch.func.vmap/jvp/jacfwd/jacrev).
+            Readouts follow type promotion and the active autocast dtype.
             """
             fn = _get_torch_mps_layer_fn()
             return fn.apply(
@@ -1266,7 +1299,9 @@ def jax_mps_layer(
 
     @jax.custom_vjp
     def apply_fn(x, weights):
-        out_dtype = jnp.result_type(x.dtype, weights.dtype, jnp.float32)
+        out_dtype = jnp.result_type(x.dtype, weights.dtype)
+        if not jnp.issubdtype(out_dtype, jnp.floating):
+            out_dtype = jnp.float32
         out_shape = jax.ShapeDtypeStruct(
             (len(obs_tuple),) if x.ndim == 1 else (x.shape[0], len(obs_tuple)),
             out_dtype,
@@ -1284,7 +1319,9 @@ def jax_mps_layer(
 
     def _bwd(res, g):
         x, weights = res
-        out_dtype = jnp.result_type(x.dtype, weights.dtype, jnp.float32)
+        out_dtype = jnp.result_type(x.dtype, weights.dtype)
+        if not jnp.issubdtype(out_dtype, jnp.floating):
+            out_dtype = jnp.float32
         x_float = jnp.issubdtype(x.dtype, jnp.floating)
         w_float = jnp.issubdtype(weights.dtype, jnp.floating)
         gx_dt = x.dtype if x_float else out_dtype
@@ -1368,7 +1405,9 @@ def jax_mps_jvp_layer(
 
     @jax.custom_jvp
     def apply_fn(x, weights):
-        out_dtype = jnp.result_type(x.dtype, weights.dtype, jnp.float32)
+        out_dtype = jnp.result_type(x.dtype, weights.dtype)
+        if not jnp.issubdtype(out_dtype, jnp.floating):
+            out_dtype = jnp.float32
         out_shape = jax.ShapeDtypeStruct(
             (len(obs_tuple),) if x.ndim == 1 else (x.shape[0], len(obs_tuple)),
             out_dtype,

@@ -122,17 +122,21 @@ def newton_schulz_orthogonalize(
     # Scale by max_abs before Frobenius norm to prevent float64 overflow on extreme gradients
     scaled = arr / max_abs
     scaled_norm = float(np.linalg.norm(scaled, ord="fro"))
-    if max_abs <= eps_val and max_abs * scaled_norm <= eps_val:
-        out = np.zeros_like(arr)
-        return (out.T if transposed else out).copy()
 
-    x = scaled / (scaled_norm + eps_val / max_abs)
+    x = scaled / scaled_norm
     # Quintic coefficients tuned for fast convergence of singular values to 1
     a, b, c = 3.4445, -4.7750, 2.0315
     for _ in range(steps_val):
         a_mat = x @ x.T
         b_mat = b * a_mat + c * (a_mat @ a_mat)
         x = a * x + b_mat @ x
+    # Smoothly damp updates through ||G||_F ~ eps without a discontinuous cliff at eps.
+    if max_abs >= eps_val:
+        damp = scaled_norm / (scaled_norm + eps_val / max_abs)
+    else:
+        ratio = (max_abs / eps_val) * scaled_norm
+        damp = ratio / (1.0 + ratio)
+    x = x * damp
     return (x.T if transposed else x).copy()
 
 
@@ -197,6 +201,11 @@ class MuonOptimizer:
         self.weight_decay = _validate_real_scalar(
             weight_decay, "weight_decay", min_value=0.0, strict_min=False
         )
+        if not math.isfinite(self.lr * self.weight_decay) or self.lr * self.weight_decay > 1.0:
+            raise ValidationError(
+                "lr * weight_decay must be <= 1.0; "
+                f"got lr={self.lr!r}, weight_decay={self.weight_decay!r}."
+            )
         self.eps = _validate_real_scalar(eps, "eps", min_value=0.0, strict_min=True)
         self._buf: dict[int, np.ndarray] = {}
         self.step_count = 0
@@ -303,6 +312,11 @@ class SophiaOptimizer:
         self.weight_decay = _validate_real_scalar(
             weight_decay, "weight_decay", min_value=0.0, strict_min=False
         )
+        if not math.isfinite(self.lr * self.weight_decay) or self.lr * self.weight_decay > 1.0:
+            raise ValidationError(
+                "lr * weight_decay must be <= 1.0; "
+                f"got lr={self.lr!r}, weight_decay={self.weight_decay!r}."
+            )
         self.eps = _validate_real_scalar(eps, "eps", min_value=0.0, strict_min=True)
         self._m: dict[int, np.ndarray] = {}
         self._h: dict[int, np.ndarray] = {}

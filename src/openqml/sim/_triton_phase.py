@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..errors import ValidationError
+
 
 @triton.jit
 def _diagonal_run(
@@ -70,7 +72,9 @@ def _diagonal_run(
             real, imag = real * c - imag * s, real * s + imag * c
         if WRITE_ANGLES and angle >= 0:
             value = tl.sum(tl.where(selected, tl.where(negative, -torque, torque), 0), axis=0)
-            tl.store(partial + (batch * ANGLES + angle) * tiles + block, value)
+            slot = partial + (batch * ANGLES + angle) * tiles + block
+            prev = tl.load(slot)
+            tl.store(slot, prev + value)
     if WRITE_STATE:
         tl.store(output + destination, x * real - y * imag, active)
         tl.store(output + destination + 1, x * imag + y * real, active)
@@ -84,6 +88,19 @@ def launch_diagonal(
         raise ValueError("launch_diagonal requires an at-least-1D complex tensor.")
     if not isinstance(angles, torch.Tensor) or angles.ndim < 1:
         raise ValueError("launch_diagonal requires an at-least-1D angles tensor.")
+    if angles.device != data.device:
+        raise ValidationError("launch_diagonal requires angles tensor on the same device as data.")
+    if angle_grad and (
+        result is None
+        or not isinstance(result, torch.Tensor)
+        or not result.is_complex()
+        or result.shape != data.shape
+        or result.device != data.device
+    ):
+        raise ValueError(
+            "launch_diagonal with angle_grad=True requires a complex result tensor "
+            "matching data shape and device."
+        )
     shape, size = tuple(data.shape[:-1]), data.shape[-1]
     orig_angles_shape = tuple(angles.shape)
     target_angles_shape = shape + (angles.shape[-1],)
@@ -97,11 +114,18 @@ def launch_diagonal(
     block = 256
     parts = triton.cdiv(size, block)
     output = torch.empty_like(data, memory_format=torch.contiguous_format) if state_grad else data
-    partial = data.real.new_empty(target_angles_shape + (parts,)) if angle_grad else data.real
+    partial = data.real.new_zeros(target_angles_shape + (parts,)) if angle_grad else data.real
     if not data.numel():
-        return output, torch.zeros_like(angles) if angle_grad else None
+        return (
+            output,
+            torch.zeros_like(angles, dtype=data.real.dtype, device=data.device)
+            if angle_grad
+            else None,
+        )
+    if not angles.is_floating_point():
+        raise ValidationError("launch_diagonal requires a floating-point angles tensor.")
     data = data.resolve_neg()
-    angles_c = angles_b.contiguous()
+    angles_c = angles_b.to(dtype=data.real.dtype).contiguous()
     # Compute trigonometric factors once per angle row, independent of state width.
     phases = (
         torch.polar(torch.ones_like(angles_c), angles_c).contiguous() if state_grad else angles_c

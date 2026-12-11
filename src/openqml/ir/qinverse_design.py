@@ -1381,7 +1381,7 @@ class InverseCircuitDesigner:
         else:
             pauli_sum = Hamiltonian((PauliString("I" * num_qubits, 0.0),))
 
-        exact_state = self.exact_evolve(pauli_sum, t, initial_state)
+        exact_state = self.exact_evolve(hamiltonian, t, initial_state)
 
         if step_schedule is not None:
             if isinstance(step_schedule, (str, bytes)):

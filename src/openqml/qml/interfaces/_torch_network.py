@@ -153,6 +153,20 @@ class _QuantumExecution:
             self.layer._prepare_constants(like, device=self.target)
 
 
+class _QuantumHookHandle:
+    def __init__(self, hooks_map, param_name, hook):
+        self._hooks_map = hooks_map
+        self._param_name = param_name
+        self._hook = hook
+
+    def remove(self):
+        hooks = self._hooks_map.get(self._param_name)
+        if hooks is not None and self._hook in hooks:
+            hooks.remove(self._hook)
+            if not hooks:
+                self._hooks_map.pop(self._param_name, None)
+
+
 class HybridNetwork(nn.Module):
     """One stable parameter tree, adaptive projections and executable quantum cells."""
 
@@ -236,6 +250,7 @@ class HybridNetwork(nn.Module):
         self._routing = (depth, None, executions)
         self._routing_lock = RLock()
         self._route_keys = [None] * architecture.depth
+        self._quantum_hooks = {}
         if isinstance(self.runtime, CostAwareBackend) and tensor_mesh is None:
             self.reschedule()
 
@@ -257,9 +272,28 @@ class HybridNetwork(nn.Module):
     def _executions(self):
         return self._routing[2]
 
+    def register_quantum_hook(self, param_name, hook):
+        hooks_map = getattr(self, "_quantum_hooks", None)
+        if hooks_map is None:
+            hooks_map = {}
+            self._quantum_hooks = hooks_map
+        hooks_map.setdefault(param_name, []).append(hook)
+        return _QuantumHookHandle(hooks_map, param_name, hook)
+
+    def _quantum_block_entries(self):
+        executions = self._executions
+        entries = []
+        for index, execution in enumerate(executions):
+            prefix = f"block_{index}_"
+            for descriptor in self.architecture.parameters:
+                if descriptor.role == "quantum" and descriptor.name.startswith(prefix):
+                    entries.append((descriptor.name, self.values[descriptor.name], execution))
+        return entries
+
     def __getstate__(self):
         state = super().__getstate__()
         state.pop("_routing_lock", None)
+        state.pop("_quantum_hooks", None)
         return state
 
     def __setstate__(self, state):
@@ -271,6 +305,7 @@ class HybridNetwork(nn.Module):
             )
         super().__setstate__(state)
         self._routing_lock = RLock()
+        self._quantum_hooks = {}
 
     def activate_depth(self, depth, *, workload=None, metadata=None, microbatch_samples=None):
         depth = self.architecture.active(depth)
@@ -359,8 +394,31 @@ class HybridNetwork(nn.Module):
 
             def block(x, *weights):
                 local = dict(zip(names, weights, strict=True))
+                hooks_map = getattr(self, "_quantum_hooks", None)
+                evaluator = execution
+                if hooks_map:
+                    param_by_id = {
+                        id(local[p_name]): p_name for p_name in names if p_name in hooks_map
+                    }
+                    if param_by_id:
+
+                        def evaluator(
+                            w,
+                            x_in,
+                            _exec=execution,
+                            _hooks_map=hooks_map,
+                            _by_id=param_by_id,
+                            **scan_options,
+                        ):
+                            out = _exec(w, x_in, **scan_options)
+                            p_name = _by_id.get(id(w))
+                            if p_name is not None:
+                                for hook in tuple(_hooks_map.get(p_name, ())):
+                                    hook(x_in, out)
+                            return out
+
                 return self.architecture.block(
-                    index, local, x, backend="torch", quantum_evaluator=execution, context=context
+                    index, local, x, backend="torch", quantum_evaluator=evaluator, context=context
                 )
 
             weights = tuple(parameters[name] for name in names)

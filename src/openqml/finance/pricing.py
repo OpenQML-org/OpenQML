@@ -233,35 +233,40 @@ class SABRSmileCalibrator:
         fk = f * k
         fk_pow = fk ** (0.5 * one_m_b)
 
+        def _positive_hagan_corr(x: float) -> float:
+            if x >= -0.5:
+                return 1.0 + x
+            return max(0.5 * math.exp(max(2.0 * (x + 0.5), -700.0)), 1e-12)
+
         if abs(f - k) < 1e-12 * f:
             # Exact ATM limit
             f_pow = f**one_m_b
             term1 = ((one_m_b**2) / 24.0) * (a * a) / (f_pow * f_pow)
             term2 = 0.25 * r * b * v * a / f_pow
             term3 = ((2.0 - 3.0 * r * r) / 24.0) * (v * v)
-            return float((a / f_pow) * (1.0 + (term1 + term2 + term3) * t))
+            return float((a / f_pow) * _positive_hagan_corr((term1 + term2 + term3) * t))
 
         log_fk = math.log(f / k)
         z = (v / a) * fk_pow * log_fk
         if abs(z) < 1e-8:
             z_over_xz = 1.0 - 0.5 * r * z + ((2.0 - 3.0 * r * r) / 12.0) * z * z
         else:
-            disc = max(1.0 - 2.0 * r * z + z * z, 1e-16)
-            xz = math.log((math.sqrt(disc) + z - r) / (1.0 - r))
+            sqrt_disc = math.hypot(z - r, math.sqrt(max(1.0 - r * r, 0.0)))
+            if z < 0.0:
+                xz = math.log((1.0 + r) / (sqrt_disc - z + r))
+            else:
+                xz = math.log((sqrt_disc + z - r) / (1.0 - r))
             z_over_xz = z / xz
 
         denom = fk_pow * (
             1.0 + ((one_m_b**2) / 24.0) * (log_fk**2) + ((one_m_b**4) / 1920.0) * (log_fk**4)
         )
-        corr = (
-            1.0
-            + (
-                ((one_m_b**2) / 24.0) * (a * a) / (fk_pow * fk_pow)
-                + 0.25 * r * b * v * a / fk_pow
-                + ((2.0 - 3.0 * r * r) / 24.0) * (v * v)
-            )
-            * t
-        )
+        corr_term = (
+            ((one_m_b**2) / 24.0) * (a * a) / (fk_pow * fk_pow)
+            + 0.25 * r * b * v * a / fk_pow
+            + ((2.0 - 3.0 * r * r) / 24.0) * (v * v)
+        ) * t
+        corr = _positive_hagan_corr(corr_term)
         return float((a / denom) * z_over_xz * corr)
 
     @staticmethod
@@ -451,23 +456,52 @@ class SVILocalVolatilityEngine:
         gamma: float,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Exact closed-form (w, dw/dk, d2w/dk2, dw/dT) for power-law SSVI."""
-        k = np.asarray(log_moneyness, dtype=np.float64)
-        th = np.maximum(np.asarray(theta, dtype=np.float64), 1e-12)
-        dth = np.asarray(dtheta_dt, dtype=np.float64)
+        for fname, val in (("rho", rho), ("eta", eta), ("gamma", gamma)):
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"SSVI {fname} must be a finite real number.")
+        rho_f = float(rho)
+        eta_f = float(eta)
+        gamma_f = float(gamma)
+        if not (-1.0 < rho_f < 1.0):
+            raise ValidationError(f"SSVI rho must satisfy |rho| < 1; got {rho!r}.")
+        if eta_f < 0.0:
+            raise ValidationError(f"SSVI eta must be non-negative; got {eta!r}.")
+        if not (0.0 < gamma_f <= 0.5):
+            raise ValidationError(f"SSVI gamma must satisfy 0 < gamma <= 0.5; got {gamma!r}.")
 
-        phi = self._phi(th, eta, gamma)
-        dphi_dth = -float(gamma) * phi / th
-        z = phi * k + float(rho)
-        rad = np.sqrt(z * z + max(1.0 - float(rho) * float(rho), 1e-12))
+        raw_k = np.asarray(log_moneyness)
+        raw_th = np.asarray(theta)
+        raw_dth = np.asarray(dtheta_dt)
+        for fname, raw_arr in (
+            ("log_moneyness", raw_k),
+            ("theta", raw_th),
+            ("dtheta_dt", raw_dth),
+        ):
+            if raw_arr.dtype == np.bool_ or raw_arr.dtype.kind not in "fiu":
+                raise ValidationError(f"SSVI {fname} must contain real numeric values.")
+        k = np.asarray(raw_k, dtype=np.float64)
+        th = np.asarray(raw_th, dtype=np.float64)
+        dth = np.asarray(raw_dth, dtype=np.float64)
+        if not (np.all(np.isfinite(k)) and np.all(np.isfinite(th)) and np.all(np.isfinite(dth))):
+            raise ValidationError("SSVI log_moneyness, theta, and dtheta_dt must be finite.")
+        if np.any(th <= 0.0):
+            raise ValidationError("SSVI theta must be strictly positive.")
 
-        w = 0.5 * th * (1.0 + float(rho) * phi * k + rad)
-        dw_dk = 0.5 * th * phi * (float(rho) + z / rad)
-        d2w_dk2 = 0.5 * th * (phi * phi) * (1.0 - float(rho) * float(rho)) / np.power(rad, 3)
+        phi = self._phi(th, eta_f, gamma_f)
+        dphi_dth = -gamma_f * phi / th
+        z = phi * k + rho_f
+        rad = np.sqrt(z * z + max(1.0 - rho_f * rho_f, 1e-12))
+
+        w = 0.5 * th * (1.0 + rho_f * phi * k + rad)
+        dw_dk = 0.5 * th * phi * (rho_f + z / rad)
+        d2w_dk2 = 0.5 * th * (phi * phi) * (1.0 - rho_f * rho_f) / np.power(rad, 3)
 
         # Exact chain rule dw/dT = (dw/dtheta) * (dtheta/dT)
-        dw_dth = 0.5 * (1.0 + float(rho) * phi * k + rad) + 0.5 * th * dphi_dth * k * (
-            float(rho) + z / rad
-        )
+        dw_dth = 0.5 * (1.0 + rho_f * phi * k + rad) + 0.5 * th * dphi_dth * k * (rho_f + z / rad)
         dw_dt = dw_dth * dth
         return w, dw_dk, d2w_dk2, dw_dt
 
@@ -483,12 +517,15 @@ class SVILocalVolatilityEngine:
         """
         Compute Durrleman butterfly density g(k, T) and Dupire local variance sigma_loc^2(k, T).
         """
+        w, wp, wpp, wt = self.total_variance_and_derivs(
+            log_moneyness, theta, dtheta_dt, rho, eta, gamma
+        )
         k = np.asarray(log_moneyness, dtype=np.float64)
-        w, wp, wpp, wt = self.total_variance_and_derivs(k, theta, dtheta_dt, rho, eta, gamma)
         w_safe = np.maximum(w, 1e-12)
         term1 = 1.0 - (k * wp) / (2.0 * w_safe)
         g = term1 * term1 - 0.25 * (wp * wp) * (1.0 / w_safe + 0.25) + 0.5 * wpp
-        local_var = wt / np.maximum(g, 1e-12)
+        g_safe = np.where(np.abs(g) < 1e-12, np.where(g < 0.0, -1e-12, 1e-12), g)
+        local_var = wt / g_safe
         return g, local_var
 
     @staticmethod

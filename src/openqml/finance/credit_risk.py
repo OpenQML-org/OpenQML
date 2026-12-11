@@ -208,7 +208,57 @@ class QuantumCreditRiskEstimator:
         shots_per_round: int = 32,
         seed: int | None = None,
     ) -> None:
-        self.factor_qubits = int(factor_qubits)
+        if isinstance(factor_qubits, (bool, np.bool_)) or not isinstance(
+            factor_qubits, (int, np.integer)
+        ):
+            raise ValidationError("factor_qubits must be an integer in [1, 6].")
+        n_z = int(factor_qubits)
+        if n_z < 1 or n_z > 6:
+            raise ValidationError(f"factor_qubits must be in [1, 6]; got {n_z}.")
+        if (
+            isinstance(z_max, (bool, np.bool_))
+            or not isinstance(z_max, (int, float, np.number))
+            or not math.isfinite(float(z_max))
+            or float(z_max) <= 0.0
+        ):
+            raise ValidationError(f"z_max must be a finite positive real number; got {z_max!r}.")
+        if (
+            isinstance(epsilon, (bool, np.bool_))
+            or not isinstance(epsilon, (int, float, np.number))
+            or not math.isfinite(float(epsilon))
+            or not (0.0 < float(epsilon) < 0.5)
+        ):
+            raise ValidationError(
+                f"epsilon must be a finite real number in (0, 0.5); got {epsilon!r}."
+            )
+        if (
+            isinstance(confidence_alpha, (bool, np.bool_))
+            or not isinstance(confidence_alpha, (int, float, np.number))
+            or not math.isfinite(float(confidence_alpha))
+            or not (0.0 < float(confidence_alpha) < 1.0)
+        ):
+            raise ValidationError(
+                "confidence_alpha must be a finite real number in (0, 1); "
+                f"got {confidence_alpha!r}."
+            )
+        if (
+            isinstance(shots_per_round, (bool, np.bool_))
+            or not isinstance(shots_per_round, (int, np.integer))
+            or int(shots_per_round) < 1
+        ):
+            raise ValidationError(
+                f"shots_per_round must be an integer >= 1; got {shots_per_round!r}."
+            )
+        if seed is not None:
+            if (
+                isinstance(seed, (bool, np.bool_))
+                or not isinstance(seed, (int, np.integer))
+                or int(seed) < 0
+            ):
+                raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
+            seed = int(seed)
+
+        self.factor_qubits = n_z
         self.z_max = float(z_max)
         self.epsilon = float(epsilon)
         self.confidence_alpha = float(confidence_alpha)
@@ -331,15 +381,48 @@ class QuantumCreditRiskEstimator:
             total_classical += rc_res.classical_queries_bound
             raw_rc.append(float(ob.lgd) * float(rc_res.amplitude) / (1.0 - alpha_val))
 
-        # Project onto exact Euler sum sum_k RC_k = CVaR_alpha (eliminating tiny IQAE shot jitter)
-        rc_sum = float(sum(raw_rc))
-        if rc_sum > 1e-15 and tail_res.cvar > 0.0:
-            scale_euler = tail_res.cvar / rc_sum
-            euler_rc = {
-                ob.name: float(v * scale_euler) for ob, v in zip(obs_list, raw_rc, strict=False)
-            }
+        # Project raw_rc onto box-constrained simplex {rc : 0 <= rc_k <= lgd_k, sum(rc) = cvar}
+        # so Euler risk contributions never exceed obligor LGD while summing to CVaR.
+        raw_arr = np.clip(np.asarray(raw_rc, dtype=np.float64), 0.0, lgds)
+        target_cvar = float(tail_res.cvar)
+        if target_cvar <= 0.0:
+            proj_rc = np.zeros(n_k, dtype=np.float64)
+        elif target_cvar >= total_lgd:
+            proj_rc = lgds.copy()
         else:
-            euler_rc = {ob.name: float(v) for ob, v in zip(obs_list, raw_rc, strict=False)}
+            # Capped proportional water-filling preserves zero entries when feasible
+            proj_rc = np.zeros(n_k, dtype=np.float64)
+            active = raw_arr > 1e-15
+            rem_cvar = target_cvar
+            while np.any(active) and rem_cvar > 1e-15:
+                active_sum = float(np.sum(raw_arr[active]))
+                if active_sum <= 1e-15:
+                    break
+                scaled = raw_arr[active] * (rem_cvar / active_sum)
+                over = scaled > lgds[active]
+                if not np.any(over):
+                    proj_rc[active] = scaled
+                    rem_cvar = 0.0
+                    break
+                active_idx = np.flatnonzero(active)
+                over_idx = active_idx[over]
+                proj_rc[over_idx] = lgds[over_idx]
+                rem_cvar = max(0.0, target_cvar - float(np.sum(proj_rc)))
+                active[over_idx] = False
+            # Fallback to Euclidean box-simplex projection if active LGDs could not absorb cvar
+            if abs(float(np.sum(proj_rc)) - target_cvar) > 1e-12:
+                v_base = np.asarray(raw_rc, dtype=np.float64)
+                lam_lo = float(np.min(v_base - lgds)) - 1.0
+                lam_hi = float(np.max(v_base)) + 1.0
+                for _ in range(80):
+                    lam_mid = 0.5 * (lam_lo + lam_hi)
+                    s_mid = float(np.sum(np.clip(v_base - lam_mid, 0.0, lgds)))
+                    if s_mid > target_cvar:
+                        lam_lo = lam_mid
+                    else:
+                        lam_hi = lam_mid
+                proj_rc = np.clip(v_base - 0.5 * (lam_lo + lam_hi), 0.0, lgds)
+        euler_rc = {ob.name: float(v) for ob, v in zip(obs_list, proj_rc, strict=False)}
 
         economic_capital = max(0.0, float(tail_res.var - expected_loss))
         speedup = float(total_classical) / float(max(1, total_oracle))
@@ -507,7 +590,24 @@ class HestonCOSPricer:
                 * ((p.theta - 2.0 * p.v0) * ek * ek + p.theta * (4.0 * ek - 5.0) + 2.0 * p.v0)
                 + 8.0 * k * k * (p.v0 - p.theta) * (1.0 - ek)
             )
-        spread = self.truncation_l * math.sqrt(max(abs(c2), 1e-8))
+        # Estimate fourth cumulant c4 from Re(log phi(u)) = -0.5 c2 u^2 + (1/24) c4 u^4 + ...
+        # via c4 ~ 2 * (f(2h) - 4 * f(h)) / h^4 for Fang-Oosterlee (2008) eq. (49) tail coverage.
+        h = min(0.25, max(1e-3, 0.05 / math.sqrt(max(abs(c2), 1e-4))))
+        phi_h, _ = self._char_func_and_b(np.array([h, 2.0 * h], dtype=np.float64), T)
+        abs_phi = np.abs(phi_h)
+        c4 = 0.0
+        if np.all(np.isfinite(abs_phi)) and np.all(abs_phi > 1e-300):
+            f1 = math.log(float(abs_phi[0]))
+            f2 = math.log(float(abs_phi[1]))
+            c4_est = 2.0 * (f2 - 4.0 * f1) / (h**4)
+            if math.isfinite(c4_est):
+                c4 = abs(c4_est)
+        # Widen truncation interval with fourth-cumulant c4 in deep ITM/OTM wings while
+        # preserving optimal ATM frequency resolution for fixed n_terms.
+        wing_weight = min(1.0, (x * x) / max(4.0 * abs(c2), 1e-4))
+        spread = self.truncation_l * math.sqrt(
+            max(abs(c2) + wing_weight * 0.25 * math.sqrt(c4), 1e-8)
+        )
         return x + c1 - spread, x + c1 + spread
 
     @staticmethod
@@ -546,6 +646,8 @@ class HestonCOSPricer:
         spot_f = float(spot)
         strike_f = float(strike)
         maturity_f = float(maturity)
+        if not isinstance(option_type, str):
+            raise ValidationError("option_type must be 'call' or 'put'.")
         opt = option_type.lower().strip()
         if opt not in ("call", "put"):
             raise ValidationError("option_type must be 'call' or 'put'.")
@@ -592,8 +694,15 @@ class HestonCOSPricer:
         # Enforce no-arbitrage bounds while preserving exact put-call parity
         put_lower = max(0.0, strike_f * disc_r - spot_f * disc_q)
         put_upper = strike_f * disc_r
+        clamped = put_price <= put_lower or put_price >= put_upper
         put_price = min(put_upper, max(put_lower, put_price))
         put_delta = min(0.0, max(-disc_q, put_delta))
+        if clamped:
+            gamma_val = 0.0
+            vega_val = 0.0
+        else:
+            gamma_val = max(0.0, gamma_val)
+            vega_val = max(0.0, vega_val)
 
         if opt == "call":
             price_val = put_price + spot_f * disc_q - strike_f * disc_r

@@ -110,16 +110,19 @@ def _param_gate_records(
 
 
 def _compute_identity_pairing_ratio(circuit: Any) -> float:
-    """Compute the true fraction of circuit parameters paired by (gate_name, qubits)."""
-    param_names, records = _param_gate_records(circuit)
+    """Compute the fraction of circuit parameters covered by exact inverse-mirror pairs."""
+    param_names = tuple(circuit.parameters)
     n_params = len(param_names)
     if n_params == 0:
         return 1.0
-    by_key: dict[tuple[str, tuple[int, ...]], int] = {}
-    for _, gname, qs in records:
-        by_key[(gname, qs)] = by_key.get((gname, qs), 0) + 1
-    paired = sum((cnt // 2) * 2 for cnt in by_key.values())
-    return float(paired) / float(n_params)
+    mirror_pairs = _extract_exact_mirror_pairs(circuit, param_names, max_block_depth=None)
+    if mirror_pairs is None:
+        return 0.0
+    paired_indices: set[int] = set()
+    for p1, p2 in mirror_pairs:
+        paired_indices.add(p1)
+        paired_indices.add(p2)
+    return float(len(paired_indices)) / float(n_params)
 
 
 _SELF_INVERSE_FIXED_GATES = frozenset(
@@ -152,6 +155,7 @@ _INVERSE_FIXED_GATE_PAIRS = {
 _NEGATABLE_PARAM_GATES = frozenset(
     {"rx", "ry", "rz", "p", "phase", "rxx", "ryy", "rzz", "crx", "cry", "crz", "cp", "cphase"}
 )
+_SYMMETRIC_2Q_GATES = frozenset({"cz", "swap", "rxx", "ryy", "rzz", "cp", "cphase"})
 
 
 def _match_inverse_ops(
@@ -163,7 +167,12 @@ def _match_inverse_ops(
     """Check whether op_b is the exact inverse of op_a (up to negating a single free param)."""
     ga = op_a.name.lower()
     gb = op_b.name.lower()
-    if tuple(op_a.qubits) != tuple(op_b.qubits):
+    qa = tuple(op_a.qubits)
+    qb = tuple(op_b.qubits)
+    if ga == gb and ga in _SYMMETRIC_2Q_GATES and len(qa) == 2 and len(qb) == 2:
+        if frozenset(qa) != frozenset(qb):
+            return False, None
+    elif qa != qb:
         return False, None
     params_a = tuple(getattr(op_a, "params", ()))
     params_b = tuple(getattr(op_b, "params", ()))
@@ -204,9 +213,40 @@ def _match_inverse_ops(
     return False, None
 
 
+def _ops_depth(ops_slice: list[Any]) -> int:
+    layers: dict[int, int] = {}
+    max_d = 0
+    for op in ops_slice:
+        wires = tuple(op.qubits)
+        if not wires:
+            continue
+        nxt = max((layers.get(w, 0) for w in wires), default=0) + 1
+        for w in wires:
+            layers[w] = nxt
+        if nxt > max_d:
+            max_d = nxt
+    return max(1, max_d)
+
+
+def _group_asap_layers(ops: list[Any]) -> list[list[Any]]:
+    wire_layer: dict[int, int] = {}
+    layers: list[list[Any]] = []
+    for op in ops:
+        wires = tuple(op.qubits)
+        lvl = max((wire_layer.get(w, -1) for w in wires), default=-1) + 1
+        while len(layers) <= lvl:
+            layers.append([])
+        layers[lvl].append(op)
+        for w in wires:
+            wire_layer[w] = lvl
+    return layers
+
+
 def _extract_exact_mirror_pairs(
     circuit: Any,
     param_names: tuple[str, ...],
+    *,
+    max_block_depth: int | None = None,
 ) -> list[tuple[int, int]] | None:
     """
     Return exact opposite-sign parameter pairs if the full circuit is inverse-mirror symmetric.
@@ -226,6 +266,8 @@ def _extract_exact_mirror_pairs(
                 param_counts[pname] = param_counts.get(pname, 0) + 1
 
     def _check_block(start: int, half: int) -> list[tuple[int, int]] | None:
+        if max_block_depth is not None and _ops_depth(ops[start : start + half]) > max_block_depth:
+            return None
         pairs: list[tuple[int, int]] = []
         for offset in range(half):
             ok, pair = _match_inverse_ops(
@@ -263,7 +305,74 @@ def _extract_exact_mirror_pairs(
         memo[pos] = None
         return None
 
-    return _solve(0)
+    op_result = _solve(0)
+    if op_result is not None:
+        return op_result
+
+    # Layer-level fallback: handles commuting disjoint-qubit gates within each layer
+    layers = _group_asap_layers(ops)
+    n_layers = len(layers)
+    if n_layers == 0 or (n_layers % 2) != 0:
+        return None
+
+    def _match_inverse_layers(
+        layer_a: list[Any], layer_b: list[Any]
+    ) -> list[tuple[int, int]] | None:
+        if len(layer_a) != len(layer_b):
+            return None
+        by_qset = {frozenset(op.qubits): op for op in layer_b}
+        if len(by_qset) != len(layer_b):
+            return None
+        pairs: list[tuple[int, int]] = []
+        for op_a in layer_a:
+            op_b = by_qset.get(frozenset(op_a.qubits))
+            if op_b is None:
+                return None
+            ok, pair = _match_inverse_ops(op_a, op_b, name_to_idx, param_counts)
+            if not ok:
+                return None
+            if pair is not None:
+                pairs.append(pair)
+        return pairs
+
+    def _check_layer_block(start_l: int, half_l: int) -> list[tuple[int, int]] | None:
+        if max_block_depth is not None and half_l > max_block_depth:
+            return None
+        pairs: list[tuple[int, int]] = []
+        for offset in range(half_l):
+            lp = _match_inverse_layers(
+                layers[start_l + offset],
+                layers[start_l + 2 * half_l - 1 - offset],
+            )
+            if lp is None:
+                return None
+            pairs.extend(lp)
+        return pairs
+
+    full_layer_pairs = _check_layer_block(0, n_layers // 2)
+    if full_layer_pairs is not None:
+        return full_layer_pairs
+
+    layer_memo: dict[int, list[tuple[int, int]] | None] = {n_layers: []}
+
+    def _solve_layers(pos_l: int) -> list[tuple[int, int]] | None:
+        if pos_l in layer_memo:
+            return layer_memo[pos_l]
+        max_half_l = (n_layers - pos_l) // 2
+        if max_block_depth is not None:
+            max_half_l = min(max_half_l, max_block_depth)
+        for half_l in range(max_half_l, 0, -1):
+            bp = _check_layer_block(pos_l, half_l)
+            if bp is not None:
+                rest = _solve_layers(pos_l + 2 * half_l)
+                if rest is not None:
+                    res = bp + rest
+                    layer_memo[pos_l] = res
+                    return res
+        layer_memo[pos_l] = None
+        return None
+
+    return _solve_layers(0)
 
 
 def identity_block_init(
@@ -297,7 +406,7 @@ def identity_block_init(
         return np.empty(0, dtype=np.float64)
     theta = np.zeros(n_params, dtype=np.float64)
 
-    mirror_pairs = _extract_exact_mirror_pairs(circuit, param_names)
+    mirror_pairs = _extract_exact_mirror_pairs(circuit, param_names, max_block_depth=block_depth)
     if mirror_pairs is not None and len(mirror_pairs) * 2 == n_params:
         phi = rng.uniform(-math.pi, math.pi, size=len(mirror_pairs))
         for j, (p1, p2) in enumerate(mirror_pairs):

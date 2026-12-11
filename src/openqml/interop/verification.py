@@ -346,16 +346,7 @@ def _verify_conversion(
         if not isinstance(bindings, Mapping) or set(bindings) != set(circuit.parameters):
             raise ValidationError("Verification requires all source parameter bindings.")
         values = {name: real(value) for name, value in bindings.items()}
-        plan = plan_conversion(
-            circuit,
-            target=plan.target_format,
-            bindings=values,
-            max_operations=plan.max_operations,
-            max_depth=plan.max_depth,
-            max_output_statements=plan.max_output_statements,
-            max_output_bytes=plan.max_output_bytes,
-            portable=plan.portable,
-        )
+        plan = plan.bind(values)
         circuit = plan.circuit
     if circuit.parameters:
         raise ValidationError("Bind all parameters before conversion verification.")

@@ -105,34 +105,62 @@ def schedule_circuit(
     if n_ops == 0:
         return {}, 0
 
-    # Build per-qubit predecessor/successor chains
+    def _op_clbits(op: Operation) -> tuple[int, ...]:
+        bits: set[int] = set(op.clbits)
+        if op.condition is not None:
+            bits.update(op.condition.bits)
+        for blk in op.blocks:
+            for _, sub_op in blk.walk_operations():
+                bits.update(sub_op.clbits)
+                if sub_op.condition is not None:
+                    bits.update(sub_op.condition.bits)
+        return tuple(sorted(bits))
+
+    # Build per-qubit and per-classical-bit predecessor/successor chains
+    op_clbits = [_op_clbits(op) for op in ops]
+    num_clbits = max(
+        circuit.num_clbits,
+        max((max(cs) + 1 for cs in op_clbits if cs), default=0),
+    )
     qubit_ready = [0] * circuit.num_qubits
+    clbit_ready = [0] * num_clbits
     asap: dict[int, int] = {}
     op_durs = [_gate_duration(op, durations) for op in ops]
 
     for idx, op in enumerate(ops):
         qs = op.qubits if op.qubits else tuple(range(circuit.num_qubits))
-        start = max(qubit_ready[q] for q in qs)
+        cs = op_clbits[idx]
+        q_start = max((qubit_ready[q] for q in qs), default=0)
+        c_start = max((clbit_ready[c] for c in cs), default=0)
+        start = max(q_start, c_start)
         asap[idx] = start
         end = start + op_durs[idx]
         for q in qs:
             qubit_ready[q] = end
-    makespan = max(qubit_ready) if qubit_ready else 0
+        for c in cs:
+            clbit_ready[c] = end
+    makespan = max(max(qubit_ready, default=0), max(clbit_ready, default=0))
 
     if strategy == "asap":
         return asap, makespan
 
     # ALAP backward pass
     qubit_latest = [makespan] * circuit.num_qubits
+    clbit_latest = [makespan] * num_clbits
     alap: dict[int, int] = {}
     for idx in range(n_ops - 1, -1, -1):
         op = ops[idx]
         qs = op.qubits if op.qubits else tuple(range(circuit.num_qubits))
-        end = min(qubit_latest[q] for q in qs)
+        cs = op_clbits[idx]
+        q_end = min((qubit_latest[q] for q in qs), default=makespan)
+        c_end = min((clbit_latest[c] for c in cs), default=makespan)
+        end = min(q_end, c_end)
         start = end - op_durs[idx]
         alap[idx] = start
         for q in qs:
             qubit_latest[q] = start
+        for c in cs:
+            clbit_latest[c] = start
     return alap, makespan
 
 
@@ -219,7 +247,9 @@ def dynamical_decoupling(
         total_pulse_dur = 2 * rx_dur + 2 * ry_dur
     else:
         total_pulse_dur = udd_order * rx_dur
-    min_window = (total_pulse_dur + 32) if min_idle_dt is None else min_idle_dt
+    min_window = (
+        (total_pulse_dur + 32) if min_idle_dt is None else max(total_pulse_dur, min_idle_dt)
+    )
 
     # Collect timed events (time_dt, tie_breaker, Operation)
     events: list[tuple[int, int, Operation]] = [(starts[i], i * 2, op) for i, op in enumerate(ops)]

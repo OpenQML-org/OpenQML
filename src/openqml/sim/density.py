@@ -12,6 +12,7 @@ except ImportError:
     _cpu_kernels = None
 
 from ..compute.kernel import (
+    _array_backend,
     _broadcast_shape,
     _torch_compiling,
     compute_operation,
@@ -70,6 +71,8 @@ def _validate_channel_inputs(circuit, bindings=None, ops=None):
 
 def channel_kraus(op, bindings=None):
     """Bound, q0-MSB Kraus operators for SDK export; named probabilities are canonical."""
+    if op.name not in CHANNEL_GATES | {"reset"}:
+        raise ValidationError(f"Operation {op.name!r} has no Kraus channel representation.")
     if op.name == "kraus":
         return tuple(np.asarray(matrix, dtype=complex) for matrix in op.kraus)
     if op.name == "reset":
@@ -438,7 +441,12 @@ def _compiled_density(circuit, program, bindings, ops, max_qubits, max_memory_mb
         for source in step.drops:
             slots[source] = None
     return _finish_density(
-        {index: slots[index] for index in program.outputs}, ops, shape, bindings, n
+        {index: slots[index] for index in program.outputs},
+        ops,
+        shape,
+        bindings,
+        n,
+        global_phase=circuit.global_phase,
     )
 
 
@@ -472,6 +480,14 @@ def _simulate(
         bindings = clean
     ops = _TensorOps(backend, like, binding_values=bindings.values())
     shape = _state_batch_shape(ops, bindings, batch_shape)
+    phase_expr = circuit.global_phase
+    if not (phase_expr.op is None and not phase_expr.terms and phase_expr.constant == 0):
+        phase_val = ops.array(phase_expr.evaluate(ops.native_bindings(bindings)), real_value=True)
+        ops.check(
+            phase_val,
+            ops.xp.isfinite(phase_val),
+            "Parameter expression is undefined over finite real values.",
+        )
     if circuit.has_runtime_control:
         from ._absorption import absorbing_instrument
         from ._runtime_control import RecurrentControl, run_control
@@ -584,19 +600,33 @@ def density_matrix(
             if isinstance(actual, _ObservedBackend):
                 actual = actual.backend
             if route.device == "CPU" or isinstance(actual, CUDABackend):
-                context, target = None, "numpy"
+                is_cuda = isinstance(actual, CUDABackend)
+                if is_cuda and like is not None:
+                    raise ValidationError("External density backends do not accept tensor context.")
+                context, target = like, "numpy"
                 execution = options
                 native_circuit = circuit
-                if isinstance(actual, CUDABackend):
+                if is_cuda:
                     import torch
 
                     target, context = "torch", _cuda_native_context(actual)
                     execution = actual._options(options)
                     if context.dtype == torch.float32 and not circuit.parameters:
                         native_circuit = _fp32_circuit(circuit)
+                else:
+                    inferred = "numpy"
+                    for candidate in (() if like is None else (like,)) + tuple(
+                        (bindings or {}).values()
+                    ):
+                        cand_backend = _array_backend(candidate)
+                        if cand_backend != "numpy":
+                            if inferred != "numpy" and inferred != cand_backend:
+                                raise ValidationError("Use one tensor framework per computation.")
+                            inferred = cand_backend
+                    target = inferred
 
                 def native_execute():
-                    with torch.no_grad() if target == "torch" else nullcontext():
+                    with torch.no_grad() if is_cuda else nullcontext():
                         return density_matrix(
                             native_circuit,
                             bindings,
@@ -614,7 +644,7 @@ def density_matrix(
                     if isinstance(route._backend, _ObservedBackend)
                     else native_execute()
                 )
-                return result if target == "numpy" else result.detach().cpu().numpy()
+                return result.detach().cpu().numpy() if is_cuda else result
         if max_loop_steps != 100_000 and circuit.has_runtime_control:
             raise ValidationError("max_loop_steps applies to local NumPy execution.")
         if like is not None or batch_shape is not None:
@@ -680,10 +710,12 @@ def density_matrix(
         max_branches=max_branches,
         max_loop_steps=max_loop_steps,
     )
-    return _finish_density(states, ops, shape, bindings, circuit.num_qubits)
+    return _finish_density(
+        states, ops, shape, bindings, circuit.num_qubits, global_phase=circuit.global_phase
+    )
 
 
-def _finish_density(states, ops, shape, bindings, num_qubits):
+def _finish_density(states, ops, shape, bindings, num_qubits, *, global_phase=None):
     dimension = 2**num_qubits
     rho = (
         sum(states.values())
@@ -700,6 +732,18 @@ def _finish_density(states, ops, shape, bindings, num_qubits):
             "Bindings must be finite real scalars or arrays.",
         )
         zero = zero + arr.sum() * 0
+    if global_phase is not None and not (
+        global_phase.op is None and not global_phase.terms and global_phase.constant == 0
+    ):
+        phase = ops.array(
+            global_phase.evaluate(ops.native_bindings(bindings or {})), real_value=True
+        )
+        phase = ops.check(
+            phase,
+            ops.xp.isfinite(phase),
+            "Parameter expression is undefined over finite real values.",
+        )
+        zero = zero + phase.sum() * 0
     return (rho + zero).reshape(shape + (dimension, dimension))
 
 

@@ -271,18 +271,55 @@ class QuantumCopulaPlan:
             raise ValidationError("u_samples must contain only finite values.")
         if np.any(U < 0.0) or np.any(U > 1.0):
             raise ValidationError("u_samples must lie within [0.0, 1.0].")
-        q_lo = np.quantile(U, q_val, axis=0)
-        q_hi = np.quantile(U, 1.0 - q_val, axis=0)
-        low = (U <= q_lo).astype(np.float64)
-        high = (U >= q_hi).astype(np.float64)
-        cnt_l = np.sum(low, axis=0)
-        cnt_u = np.sum(high, axis=0)
-        denom_l = np.sqrt(np.maximum(np.outer(cnt_l, cnt_l), 1.0))
-        denom_u = np.sqrt(np.maximum(np.outer(cnt_u, cnt_u), 1.0))
-        lam_l = np.clip((low.T @ low) / denom_l, 0.0, 1.0)
-        lam_u = np.clip((high.T @ high) / denom_u, 0.0, 1.0)
-        np.fill_diagonal(lam_l, 1.0)
-        np.fill_diagonal(lam_u, 1.0)
+        m_samples, d = U.shape
+        target = q_val * float(m_samples)
+        low = np.zeros((m_samples, d), dtype=np.float64)
+        high = np.zeros((m_samples, d), dtype=np.float64)
+
+        def _fractional_tail_weights(col: np.ndarray) -> np.ndarray:
+            """Rank-based lower-tail weights summing to q * M with exact tie-splitting."""
+            w = np.zeros(m_samples, dtype=np.float64)
+            s = np.sort(col)
+            k_idx = max(0, min(m_samples - 1, int(math.ceil(target)) - 1))
+            thresh = s[k_idx]
+            strict = col < thresh
+            n_strict = int(np.sum(strict))
+            w[strict] = 1.0
+            rem = target - float(n_strict)
+            if rem > 0.0:
+                tied = col == thresh
+                n_tied = int(np.sum(tied))
+                if n_tied > 0:
+                    w[tied] = min(1.0, rem / float(n_tied))
+            return w
+
+        for j in range(d):
+            col = U[:, j]
+            if float(np.ptp(col)) <= 0.0:
+                # Constant / zero-variance column has zero off-diagonal tail dependence.
+                continue
+            low[:, j] = _fractional_tail_weights(col)
+            high[:, j] = _fractional_tail_weights(-col)
+
+        def _tail_matrix(weights: np.ndarray) -> np.ndarray:
+            # For unit-sum-q_M weights w_j (mean q_val), the exact identity
+            # P(A & B) / q = q + (1 - q) * corr(w_i, w_j) matches (w^T w) / (q M)
+            # identically on tie-free data, avoids inflation on independent discrete
+            # grids, preserves 1.0 on comonotonic discrete grids, and yields 0.0
+            # off-diagonal for zero-variance/constant columns.
+            centered = weights - np.mean(weights, axis=0, keepdims=True)
+            norms = np.sqrt(np.sum(centered * centered, axis=0))
+            denom = np.outer(norms, norms)
+            lam = np.zeros((d, d), dtype=np.float64)
+            valid = denom > 1e-15
+            if np.any(valid):
+                corr = (centered.T @ centered)[valid] / denom[valid]
+                lam[valid] = np.clip(q_val + (1.0 - q_val) * corr, 0.0, 1.0)
+            np.fill_diagonal(lam, 1.0)
+            return lam
+
+        lam_l = _tail_matrix(low)
+        lam_u = _tail_matrix(high)
         return lam_l, lam_u
 
     def generate_stress_scenarios(

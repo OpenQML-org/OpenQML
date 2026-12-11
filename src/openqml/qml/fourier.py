@@ -48,12 +48,13 @@ class FourierSpectrumReport:
     parseval_energy: float
     effective_bandwidth: float
     spectral_entropy: float
-    dominant_frequencies: tuple[int, ...]
+    dominant_frequencies: tuple[int | float, ...]
     reconstruction_error: float
 
     def to_dict(self) -> dict[str, Any]:
+        is_int = np.issubdtype(self.frequencies.dtype, np.integer)
         return {
-            "frequencies": [int(f) for f in self.frequencies],
+            "frequencies": [int(f) if is_int else float(f) for f in self.frequencies],
             "amplitudes": [float(a) for a in self.amplitudes],
             "parseval_energy": float(self.parseval_energy),
             "effective_bandwidth": float(self.effective_bandwidth),
@@ -110,17 +111,18 @@ def accessible_frequencies(
     return np.sort(current)
 
 
-def _effective_frequency_bound(
+def _extract_frequency_scales(
     circuit: Circuit,
     param_name: str,
     base_bindings: Mapping[str, float],
-) -> int:
-    total_scale = 0.0
+) -> list[tuple[float, str]]:
+    scales: list[tuple[float, str]] = []
     b0 = dict(base_bindings)
     b0[param_name] = 0.0
     b1 = dict(base_bindings)
     b1[param_name] = 1.0
     for op in circuit.operations:
+        op_name = op.name.lower()
         for expr in op.params:
             if param_name in getattr(expr, "parameters", ()):
                 if hasattr(expr, "evaluate"):
@@ -128,10 +130,61 @@ def _effective_frequency_bound(
                     v1 = float(expr.evaluate(b1))
                     if not (math.isfinite(v0) and math.isfinite(v1)):
                         raise ValidationError("Bindings must produce finite parameter values.")
-                    total_scale += abs(v1 - v0)
+                    scales.append((abs(v1 - v0), op_name))
                 else:
-                    total_scale += 1.0
+                    scales.append((1.0, op_name))
+    return scales
+
+
+def _effective_frequency_bound(
+    circuit: Circuit,
+    param_name: str,
+    base_bindings: Mapping[str, float],
+) -> int:
+    scales = _extract_frequency_scales(circuit, param_name, base_bindings)
+    total_scale = sum(s for s, _ in scales)
     return max(1, int(math.ceil(total_scale - 1e-12)))
+
+
+def _deduplicate_frequencies(vals: np.ndarray, tol: float = 1e-9) -> np.ndarray:
+    sorted_vals = np.sort(np.asarray(vals, dtype=np.float64).reshape(-1))
+    if sorted_vals.size == 0:
+        return np.array([0.0], dtype=np.float64)
+    merged: list[float] = []
+    cluster_sum = float(sorted_vals[0])
+    cluster_cnt = 1
+    cluster_ref = float(sorted_vals[0])
+    for v in sorted_vals[1:]:
+        vf = float(v)
+        if abs(vf - cluster_ref) <= tol:
+            cluster_sum += vf
+            cluster_cnt += 1
+        else:
+            mean_v = cluster_sum / float(cluster_cnt)
+            merged.append(0.0 if abs(mean_v) <= tol else mean_v)
+            cluster_sum = vf
+            cluster_cnt = 1
+            cluster_ref = vf
+    mean_v = cluster_sum / float(cluster_cnt)
+    merged.append(0.0 if abs(mean_v) <= tol else mean_v)
+    return np.asarray(merged, dtype=np.float64)
+
+
+def _noninteger_accessible_frequencies(
+    scales: Sequence[tuple[float, str]],
+    tol: float = 1e-9,
+) -> np.ndarray:
+    current = np.array([0.0], dtype=np.float64)
+    for s, op_name in scales:
+        if s <= 1e-12:
+            continue
+        if op_name in {"crx", "cry", "crz"}:
+            diffs = np.array([-s, -0.5 * s, 0.0, 0.5 * s, s], dtype=np.float64)
+        else:
+            diffs = np.array([-s, 0.0, s], dtype=np.float64)
+        combined = (current[:, None] + diffs[None, :]).reshape(-1)
+        current = _deduplicate_frequencies(combined, tol=tol)
+    return current
 
 
 def quantum_fourier_spectrum(
@@ -143,11 +196,12 @@ def quantum_fourier_spectrum(
     max_frequency: int | None = None,
     verify_samples: int = 5,
 ) -> FourierSpectrumReport:
-    """Extract exact Fourier coefficients c_omega(theta) via Nyquist-grid DFT.
+    """Extract Fourier coefficients using a DFT or a Vandermonde solve.
 
-    Evaluates f(x) = <0|U^dag(x, theta) O U(x, theta)|0> on M = 2*K + 1 equally
-    spaced points x_m = 2*pi*m / M in [0, 2*pi), where K >= max_frequency
-    (defaulting to the exact number of occurrences of `input_param` in `circuit`).
+    For integer frequency scales, evaluates f(x) = <0|U^dag(x, theta) O U(x, theta)|0> on
+    M = 2*K + 1 equally spaced points in [0, 2*pi) and applies an exact centered DFT.
+    For non-integer trainable frequency scales, constructs the exact Minkowski-sum frequency
+    set Omega and solves the oversampled Vandermonde least-squares system.
     """
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
@@ -159,25 +213,64 @@ def quantum_fourier_spectrum(
     if missing:
         raise ValidationError(f"Missing bindings for non-input parameters: {missing}.")
 
-    if max_frequency is None:
-        k_max = _effective_frequency_bound(circuit, pname, base_bindings)
+    scales = _extract_frequency_scales(circuit, pname, base_bindings)
+    all_integer_scales = True
+    for s, op_name in scales:
+        if s <= 1e-12:
+            continue
+        unit_step = 0.5 * s if op_name in {"crx", "cry", "crz"} else s
+        if abs(unit_step - round(unit_step)) > 1e-9:
+            all_integer_scales = False
+            break
+
+    if all_integer_scales:
+        if max_frequency is None:
+            k_max = max(1, int(math.ceil(sum(s for s, _ in scales) - 1e-12)))
+        else:
+            k_max = _validate_positive_int(max_frequency, "max_frequency")
+
+        m_grid = 2 * k_max + 1
+        xs = np.linspace(0.0, 2.0 * math.pi, m_grid, endpoint=False, dtype=np.float64)
+        ys = np.empty(m_grid, dtype=np.float64)
+        for idx, x_val in enumerate(xs):
+            b = dict(base_bindings)
+            b[pname] = float(x_val)
+            ys[idx] = float(np.real(expectation(circuit, observable, b)))
+
+        # Exact centered DFT: c_omega = (1/M) sum_m f(x_m) exp(-i omega x_m)
+        raw_fft = np.fft.fft(ys) / float(m_grid)
+        freqs_raw = np.fft.fftfreq(m_grid, d=1.0 / float(m_grid))
+        order = np.argsort(freqs_raw)
+        frequencies: np.ndarray = np.round(freqs_raw[order]).astype(np.int64)
+        coefficients = raw_fft[order].astype(np.complex128)
     else:
-        k_max = _validate_positive_int(max_frequency, "max_frequency")
+        omega = _noninteger_accessible_frequencies(scales, tol=1e-9)
+        if max_frequency is not None:
+            k_max = _validate_positive_int(max_frequency, "max_frequency")
+            filtered = omega[np.abs(omega) <= float(k_max) + 1e-9]
+            omega = filtered if filtered.size > 0 else np.array([0.0], dtype=np.float64)
 
-    m_grid = 2 * k_max + 1
-    xs = np.linspace(0.0, 2.0 * math.pi, m_grid, endpoint=False, dtype=np.float64)
-    ys = np.empty(m_grid, dtype=np.float64)
-    for idx, x_val in enumerate(xs):
-        b = dict(base_bindings)
-        b[pname] = float(x_val)
-        ys[idx] = float(np.real(expectation(circuit, observable, b)))
+        n_freq = int(omega.size)
+        diffs = np.diff(omega)
+        min_gap = float(np.min(diffs)) if diffs.size > 0 else 1.0
+        span = min(max(2.0 * math.pi, 2.0 * math.pi / max(min_gap, 0.05)), 200.0 * math.pi)
+        m_grid = max(2 * n_freq + 5, 25)
+        rng_grid = np.random.default_rng(12345)
+        step_x = span / float(m_grid)
+        xs = (
+            np.arange(m_grid, dtype=np.float64) + rng_grid.uniform(0.1, 0.9, size=m_grid)
+        ) * step_x
+        ys = np.empty(m_grid, dtype=np.float64)
+        for idx, x_val in enumerate(xs):
+            b = dict(base_bindings)
+            b[pname] = float(x_val)
+            ys[idx] = float(np.real(expectation(circuit, observable, b)))
 
-    # Exact centered DFT: c_omega = (1/M) sum_m f(x_m) exp(-i omega x_m)
-    raw_fft = np.fft.fft(ys) / float(m_grid)
-    freqs_raw = np.fft.fftfreq(m_grid, d=1.0 / float(m_grid))
-    order = np.argsort(freqs_raw)
-    frequencies = np.round(freqs_raw[order]).astype(np.int64)
-    coefficients = raw_fft[order].astype(np.complex128)
+        vand = np.exp(1j * np.outer(xs, omega))
+        coeffs_ls, _, _, _ = np.linalg.lstsq(vand, ys, rcond=None)
+        frequencies = omega.astype(np.float64)
+        coefficients = coeffs_ls.astype(np.complex128)
+
     amplitudes = np.abs(coefficients)
 
     power = amplitudes**2
@@ -196,8 +289,11 @@ def quantum_fourier_spectrum(
     nonneg_freqs = frequencies[nonneg_mask]
     nonneg_amps = amplitudes[nonneg_mask]
     dom_order = np.argsort(-nonneg_amps)
-    dominant = tuple(
-        int(nonneg_freqs[i]) for i in dom_order[: min(5, len(dom_order))] if nonneg_amps[i] > 1e-10
+    is_int_freq = np.issubdtype(frequencies.dtype, np.integer)
+    dominant: tuple[int | float, ...] = tuple(
+        int(nonneg_freqs[i]) if is_int_freq else float(nonneg_freqs[i])
+        for i in dom_order[: min(5, len(dom_order))]
+        if nonneg_amps[i] > 1e-10
     )
 
     # Independent off-grid reconstruction check
@@ -381,7 +477,7 @@ def _create_torch_data_reuploading_layer():
                 raise ValidationError(f"input_index must be in [0, {self.input_dim}).")
             if not (0 <= observable_index < len(self.observables)):
                 raise ValidationError(f"observable_index must be in [0, {len(self.observables)}).")
-            weights_np = self.quantum.weights.detach().float().cpu().numpy().reshape(-1)
+            weights_np = self.quantum.weights.detach().to(torch.float64).cpu().numpy().reshape(-1)
             all_trainable = self.weight_params + self.frequency_params
             bindings = {
                 name: float(val) for name, val in zip(all_trainable, weights_np, strict=False)

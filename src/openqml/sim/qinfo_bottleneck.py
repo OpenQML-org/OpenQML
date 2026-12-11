@@ -230,7 +230,7 @@ def _validate_density_matrix(rho: Any) -> np.ndarray:
         )
     if not np.all(np.isfinite(mat)):
         raise ValidationError("Density matrix contains NaN or Inf values.")
-    if not np.allclose(mat, mat.conj().T, atol=_HERMITIAN_TOL):
+    if not np.allclose(mat, mat.conj().T, rtol=0.0, atol=_HERMITIAN_TOL):
         raise ValidationError("Density matrix must be Hermitian within numerical tolerance.")
     herm = 0.5 * (mat + mat.conj().T)
     tr = float(np.real(np.trace(herm)))

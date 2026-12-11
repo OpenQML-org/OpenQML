@@ -881,10 +881,27 @@ class QuantumBlackLittermanAllocator:
         method: str = "warm_start_cvar",
         seed: int = 0,
     ) -> None:
-        self.risk_aversion = float(risk_aversion)
-        self.tau = float(tau)
+        ra_f = float(risk_aversion)
+        if not math.isfinite(ra_f) or ra_f <= 0.0:
+            raise ValidationError(
+                f"risk_aversion must be finite and strictly positive; got {risk_aversion}."
+            )
+        tau_f = float(tau)
+        if not math.isfinite(tau_f) or tau_f <= 0.0:
+            raise ValidationError(f"tau must be finite and strictly positive; got {tau}.")
+        if (
+            isinstance(cardinality, (bool, np.bool_))
+            or not isinstance(cardinality, (int, np.integer))
+            or int(cardinality) < 1
+        ):
+            raise ValidationError(f"cardinality must be an integer >= 1; got {cardinality}.")
+        mw_f = float(max_weight)
+        if not math.isfinite(mw_f) or mw_f <= 0.0 or mw_f > 1.0:
+            raise ValidationError(f"max_weight must be in (0, 1]; got {max_weight}.")
+        self.risk_aversion = ra_f
+        self.tau = tau_f
         self.cardinality = int(cardinality)
-        self.max_weight = float(max_weight)
+        self.max_weight = mw_f
         self.method = str(method)
         self.seed = int(seed)
 
@@ -902,8 +919,15 @@ class QuantumBlackLittermanAllocator:
         n = w_mkt.shape[0]
         if cov.shape != (n, n) or n < 2:
             raise ValidationError("covariance must be (N, N) matching market_weights (N >= 2).")
+        if not np.all(np.isfinite(cov)):
+            raise ValidationError("covariance must contain only finite values.")
+        if not np.all(np.isfinite(w_mkt)):
+            raise ValidationError("market_weights must contain only finite values.")
+        w_sum = float(np.sum(w_mkt))
+        if abs(w_sum) <= 1e-12:
+            raise ValidationError("market_weights sum must be non-zero.")
         cov = 0.5 * (cov + cov.T) + 1e-10 * np.eye(n)
-        w_mkt = w_mkt / float(np.sum(w_mkt))
+        w_mkt = w_mkt / w_sum
         pi = self.risk_aversion * (cov @ w_mkt)
 
         if pick_matrix is None or view_returns is None:
@@ -919,19 +943,51 @@ class QuantumBlackLittermanAllocator:
                 raise ValidationError(
                     "pick_matrix (K, N) and view_returns (K,) dimensions must match."
                 )
+            if not np.all(np.isfinite(P)) or not np.all(np.isfinite(Q)):
+                raise ValidationError(
+                    "pick_matrix and view_returns must contain only finite values."
+                )
             tau_cov = self.tau * cov
             if view_uncertainty is None:
                 # He-Litterman proportional uncertainty Omega = diag(P (tau Sigma) P^T)
                 omega = np.diag(np.maximum(np.diag(P @ tau_cov @ P.T), 1e-8))
             else:
                 omega = np.asarray(view_uncertainty, dtype=np.float64)
+                if not np.all(np.isfinite(omega)):
+                    raise ValidationError("view_uncertainty must contain only finite values.")
                 if omega.ndim == 1:
-                    omega = np.diag(np.maximum(omega, 1e-8))
-            inv_tau_cov = np.linalg.inv(tau_cov)
-            inv_omega = np.linalg.inv(omega)
-            post_prec = inv_tau_cov + P.T @ inv_omega @ P
-            post_cov_mean = np.linalg.inv(post_prec)
-            mu_bl = post_cov_mean @ (inv_tau_cov @ pi + P.T @ inv_omega @ Q)
+                    if omega.shape != (k,) or np.any(omega <= 0.0):
+                        raise ValidationError(
+                            "1D view_uncertainty must have length K with strictly positive entries."
+                        )
+                    omega = np.diag(omega)
+                elif omega.ndim == 2:
+                    if omega.shape != (k, k):
+                        raise ValidationError(
+                            f"2D view_uncertainty must have shape ({k}, {k}); got {omega.shape}."
+                        )
+                    if not np.allclose(omega, omega.T, rtol=1e-5, atol=1e-8):
+                        raise ValidationError("view_uncertainty must be symmetric.")
+                    omega = 0.5 * (omega + omega.T)
+                    if float(np.min(np.linalg.eigvalsh(omega))) <= 0.0:
+                        raise ValidationError(
+                            "view_uncertainty must be symmetric positive definite."
+                        )
+                else:
+                    raise ValidationError("view_uncertainty must be a 1D or 2D array.")
+            try:
+                eye_n = np.eye(n, dtype=np.float64)
+                inv_tau_cov = np.linalg.solve(tau_cov, eye_n)
+                inv_omega_p = np.linalg.solve(omega, P)
+                inv_omega_q = np.linalg.solve(omega, Q)
+                post_prec = inv_tau_cov + P.T @ inv_omega_p
+                rhs = np.linalg.solve(tau_cov, pi) + P.T @ inv_omega_q
+                mu_bl = np.linalg.solve(post_prec, rhs)
+                post_cov_mean = np.linalg.solve(post_prec, eye_n)
+            except np.linalg.LinAlgError as exc:
+                raise ValidationError(
+                    "Singular covariance or view_uncertainty in Black-Litterman posterior."
+                ) from exc
             cov_bl = 0.5 * ((cov + post_cov_mean) + (cov + post_cov_mean).T)
 
         alloc = optimize_cardinality_portfolio(
@@ -1600,20 +1656,32 @@ class HierarchicalRiskParityAllocator:
     @staticmethod
     def _audit_portfolio(cov: np.ndarray, weights: np.ndarray, method: str) -> dict[str, Any]:
         w = np.asarray(weights, dtype=np.float64)
+        diag = np.diag(cov)
+        diag_scale = float(np.max(diag)) if diag.size > 0 else 0.0
         port_var = float(w @ cov @ w)
-        port_vol = math.sqrt(max(port_var, 1e-18))
-        mrc = (cov @ w) / port_vol
-        rc = w * mrc
-        rc_frac = rc / port_vol
-        asset_vols = np.sqrt(np.maximum(np.diag(cov), 1e-18))
-        div_ratio = float(np.dot(w, asset_vols) / port_vol)
+        var_tol = 1e-15 * max(diag_scale, 1.0)
+        if port_var <= var_tol:
+            port_vol = 0.0
+            rc = np.zeros_like(w)
+            n = w.shape[0]
+            rc_frac = np.full(n, 1.0 / n, dtype=np.float64) if n > 0 else np.zeros_like(w)
+            div_ratio = 1.0
+        else:
+            port_vol = math.sqrt(port_var)
+            mrc = (cov @ w) / port_vol
+            rc = w * mrc
+            rc_frac = rc / port_vol
+            asset_vols = np.sqrt(np.maximum(diag, 0.0))
+            div_ratio = float(np.dot(w, asset_vols) / port_vol)
         eff_n = float(1.0 / max(float(np.sum(w * w)), 1e-18))
         return {
             "weights": w,
             "portfolio_vol": port_vol,
             "risk_contributions": rc,
             "risk_contribution_fractions": rc_frac,
-            "max_rc_dispersion": float(np.max(rc_frac) - np.min(rc_frac)),
+            "max_rc_dispersion": float(np.max(rc_frac) - np.min(rc_frac))
+            if rc_frac.size > 0
+            else 0.0,
             "diversification_ratio": div_ratio,
             "effective_n": eff_n,
             "method": method,
@@ -1663,7 +1731,8 @@ class HierarchicalRiskParityAllocator:
 
                 v_l = _cluster_var(left)
                 v_r = _cluster_var(right)
-                alpha = 1.0 - v_l / max(v_l + v_r, 1e-18)
+                denom_v = v_l + v_r
+                alpha = 0.5 if denom_v <= 1e-18 else 1.0 - v_l / denom_v
                 w[left] *= alpha
                 w[right] *= 1.0 - alpha
                 if len(left) > 1:

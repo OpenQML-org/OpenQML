@@ -2619,7 +2619,7 @@ class UniversalHybridBridge:
             qs = op.qubits
             ps = op.params
 
-            if name == "i":
+            if name in {"i", "id"}:
                 continue
             elif name == "rz":
                 out = out.rz(ps[0], qs[0])
@@ -2713,7 +2713,13 @@ class UniversalHybridBridge:
             "two_qubit_gate_count": int(two_q_count),
             "transpiled_circuit": out,
             "transpiled_bridge": transpiled_bridge,
-            "qasm3": str(_convert_circuit(out, target="openqasm3")),
+            "qasm3": str(
+                getattr(
+                    _qasm3_res := _convert_circuit(out, target="openqasm3"),
+                    "value",
+                    _qasm3_res,
+                )
+            ),
             "audit_max_abs_error": audit_max_err,
             "audit_passed": audit_passed,
         }
@@ -2774,7 +2780,7 @@ class UniversalHybridBridge:
             for op in ops:
                 name = op.name.lower()
                 qs = op.qubits
-                if name == "i":
+                if name in {"i", "id"}:
                     changed = True
                     continue
                 if name in rot_gates and _is_zero_const_angle(op.params[0]):
@@ -2836,10 +2842,12 @@ class UniversalHybridBridge:
         for op in ops:
             opt_circ = opt_circ.append(op)
 
+        opt_param_set = set(opt_circ.parameters)
+        opt_params = [p for p in self.free_parameters if p in opt_param_set]
         opt_bridge = UniversalHybridBridge(
             opt_circ,
             self.observables if self._multi_observable else self.observable,
-            parameters=self.free_parameters if self.free_parameters else None,
+            parameters=opt_params if opt_params else None,
             backend=self.backend,
             max_bond_dimension=self.max_bond_dimension,
         )
@@ -2848,7 +2856,14 @@ class UniversalHybridBridge:
         audit_ok = None
         if audit_params is not None:
             v0 = np.asarray(self.forward(audit_params), dtype=np.float64)
-            v1 = np.asarray(opt_bridge.forward(audit_params), dtype=np.float64)
+            if isinstance(audit_params, Mapping):
+                opt_audit_params: Any = {p: audit_params[p] for p in opt_params}
+            else:
+                orig_bindings = self.graph._to_bindings(audit_params)
+                opt_audit_params = np.array(
+                    [orig_bindings[p] for p in opt_params], dtype=np.float64
+                )
+            v1 = np.asarray(opt_bridge.forward(opt_audit_params), dtype=np.float64)
             audit_err = float(np.max(np.abs(v0 - v1)))
             audit_ok = bool(audit_err <= float(atol))
 
@@ -2882,12 +2897,13 @@ class UniversalHybridBridge:
         backends in ``2 * P`` exact gradient evaluations, returning a symmetric float64 array
         of shape ``(P, P)`` (single observable) or ``(M, P, P)`` (multiple observables).
         """
-        theta = np.asarray(
-            param_values.detach().float().cpu().numpy()
-            if hasattr(param_values, "detach")
-            else param_values,
-            dtype=np.float64,
-        ).reshape(-1)
+        if hasattr(param_values, "detach"):
+            import torch
+
+            raw_params = param_values.detach().to(dtype=torch.float64).cpu().numpy()
+        else:
+            raw_params = param_values
+        theta = np.asarray(raw_params, dtype=np.float64).reshape(-1)
         n_p = len(self.free_parameters)
         if theta.size != n_p:
             raise ValidationError(f"Expected {n_p} parameters, got {theta.size}.")
@@ -2927,12 +2943,13 @@ class UniversalHybridBridge:
         C99/Triton and unlimited-qubit MPS backends, returning ``(values, grads)``
         as float64 NumPy arrays of shapes ``(B,)`` / ``(B, M)`` and ``(B, P)`` / ``(B, M, P)``.
         """
-        arr = np.asarray(
-            param_batch.detach().float().cpu().numpy()
-            if hasattr(param_batch, "detach")
-            else param_batch,
-            dtype=np.float64,
-        )
+        if hasattr(param_batch, "detach"):
+            import torch
+
+            raw_batch = param_batch.detach().to(dtype=torch.float64).cpu().numpy()
+        else:
+            raw_batch = param_batch
+        arr = np.asarray(raw_batch, dtype=np.float64)
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
         if arr.ndim != 2:

@@ -549,12 +549,28 @@ class ComputeKernel:
                 return jax.device_put(xp.asarray(value, dtype=dtype), like.sharding)
         return xp.asarray(value, dtype=dtype)
 
+    def _torch_operands(self, operands, xp, *, like=None):
+        for operand in operands:
+            if isinstance(operand, xp.Tensor):
+                like = operand
+                break
+        return tuple(
+            operand
+            if isinstance(operand, xp.Tensor)
+            else self.asarray(operand, xp=xp, backend="torch", like=like)
+            for operand in operands
+        )
+
     def matmul(self, left, right, *, xp=None, out=None):
         xp, backend = _namespace(xp, None, left, right, out)
         if xp is np:
             left, right = np.asarray(left), np.asarray(right)
-        elif backend == "torch" and left.dtype != right.dtype:
-            left, right = _promote_torch_pair(left, right, xp)
+        elif backend == "torch":
+            if not isinstance(left, xp.Tensor) or not isinstance(right, xp.Tensor):
+                like = out if isinstance(out, xp.Tensor) else None
+                left, right = self._torch_operands((left, right), xp, like=like)
+            if left.dtype != right.dtype:
+                left, right = _promote_torch_pair(left, right, xp)
         if self.policy.max_memory_mb is not None and left.ndim and right.ndim:
             batch = _broadcast_shape((tuple(left.shape[:-2]), tuple(right.shape[:-2])))
             shape = (
@@ -571,6 +587,8 @@ class ComputeKernel:
         xp, backend = _namespace(xp, backend, *operands)
         if backend == "numpy":
             operands = tuple(np.asarray(v) for v in operands)
+        elif backend == "torch":
+            operands = self._torch_operands(operands, xp)
         if self.policy.max_memory_mb is not None:
             shape = _einsum_shape(equation, tuple(tuple(v.shape) for v in operands))
             self._workspace(operands, shape)
@@ -673,6 +691,9 @@ class ComputeKernel:
         xp, backend = _namespace(xp, backend, matrix, rhs)
         if backend == "numpy":
             matrix, rhs = np.asarray(matrix), np.asarray(rhs)
+        elif backend == "torch":
+            if not isinstance(matrix, xp.Tensor) or not isinstance(rhs, xp.Tensor):
+                matrix, rhs = self._torch_operands((matrix, rhs), xp)
         matrix, rhs = (_linalg_value(value, xp, backend) for value in (matrix, rhs))
         if backend == "torch" and matrix.dtype != rhs.dtype:
             matrix, rhs = _promote_torch_pair(matrix, rhs, xp)
@@ -724,6 +745,9 @@ class ComputeKernel:
         xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
             matrix = np.asarray(matrix)
+        elif backend == "torch":
+            if not isinstance(matrix, xp.Tensor):
+                matrix = self.asarray(matrix, xp=xp, backend="torch")
         matrix = _linalg_value(matrix, xp, backend)
         if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
             raise ValidationError("Linear solves require square coefficient matrices.")
@@ -753,6 +777,8 @@ class ComputeKernel:
         )
 
         def apply(rhs):
+            if backend == "torch" and not isinstance(rhs, xp.Tensor):
+                rhs = self.asarray(rhs, xp=xp, backend="torch", like=matrix)
             rhs = _linalg_value(rhs, xp, backend)
             vector = rhs.ndim == 1 or (
                 backend == "torch" and tuple(rhs.shape) == tuple(matrix.shape[:-1])

@@ -211,9 +211,15 @@ class LorentzHyperbolicLayer:
     """
 
     def __init__(self, curvature: float = 1.0) -> None:
-        if curvature <= 0.0:
-            raise ValueError(
-                "curvature K must be strictly positive (negative sectional curvature -K)."
+        if (
+            isinstance(curvature, (bool, np.bool_))
+            or not isinstance(curvature, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(curvature))
+            or float(curvature) <= 0.0
+        ):
+            raise ValidationError(
+                "curvature K must be finite and strictly positive "
+                "(negative sectional curvature -K)."
             )
         self.k = float(curvature)
         self.inv_k = 1.0 / self.k
@@ -358,6 +364,8 @@ class KoopmanVonNeumannLayer:
         xn = np.asarray(x_next, dtype=np.float64)
         if xc.ndim != 2 or xn.shape != xc.shape or xc.shape[1] != self.input_dim:
             raise ValueError("x_curr and x_next must have shape (N, input_dim).")
+        if xc.shape[0] < 1:
+            raise ValidationError("x_curr and x_next must be non-empty (N >= 1).")
         if not np.all(np.isfinite(xc)) or not np.all(np.isfinite(xn)):
             raise ValidationError("x_curr and x_next must contain only finite values.")
 

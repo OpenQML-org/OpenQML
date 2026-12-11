@@ -501,6 +501,8 @@ class QuantumLinear:
         target_device = self.device if device is None else device
 
         class _TorchQuantumLinear(nn.Module):
+            _openqml_hybrid_wrapper = True
+
             def __init__(self) -> None:
                 super().__init__()
                 self.in_features = in_f
@@ -838,6 +840,8 @@ class QuantumResidualBlock:
         skip_np = self.skip_proj
 
         class _TorchQuantumResidualBlock(nn.Module):
+            _openqml_hybrid_wrapper = True
+
             def __init__(self) -> None:
                 super().__init__()
                 self.dim = in_f
@@ -1118,6 +1122,8 @@ class HybridMLP:
         drop_p = self.dropout
 
         class _TorchHybridMLP(nn.Module):
+            _openqml_hybrid_wrapper = True
+
             def __init__(self) -> None:
                 super().__init__()
                 self.in_features = in_f
@@ -1474,6 +1480,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
             n_classes = int(n_classes)
         self.n_classes: int | None = n_classes
         self.n_classes_: int | None = None
+        self.classes_: np.ndarray | None = None
         super().__init__(
             in_features,
             n_classes,
@@ -1545,23 +1552,33 @@ class QuantumClassifier(_BaseQuantumEstimator):
             if not np.all(np.isfinite(y_arr)) or not np.all(y_arr == np.floor(y_arr)):
                 raise ValidationError("Class labels must be finite integer values.")
         y_int = y_arr.astype(np.int64)
-        if len(np.unique(y_int)) < 2:
+        unique_classes = np.unique(y_int)
+        if len(unique_classes) < 2:
             raise ValidationError("Classifier requires at least 2 distinct classes in y to fit.")
         if self.n_classes is None:
-            if np.any(y_int < 0):
-                raise ValidationError("Class labels must be non-negative integers.")
-            n_classes_fit = int(np.max(y_int)) + 1
+            classes = unique_classes
+            n_classes_fit = int(len(classes))
         else:
-            n_classes_fit = self.n_classes
-        if np.any((y_int < 0) | (y_int >= n_classes_fit)):
-            raise ValidationError(f"Class labels must be integers in [0, {n_classes_fit - 1}].")
+            if np.all((y_int >= 0) & (y_int < self.n_classes)):
+                classes = np.arange(self.n_classes, dtype=np.int64)
+                n_classes_fit = self.n_classes
+            elif len(unique_classes) == self.n_classes:
+                classes = unique_classes
+                n_classes_fit = self.n_classes
+            else:
+                raise ValidationError(
+                    f"Class labels must be integers in [0, {self.n_classes - 1}] "
+                    f"or contain exactly {self.n_classes} distinct integer classes."
+                )
 
+        self.classes_ = classes
         self.n_classes_ = n_classes_fit
         self._init_parameters(x_arr.shape[1], n_classes_fit)
 
+        y_idx = np.searchsorted(classes, y_int)
         n = x_arr.shape[0]
         one_hot = np.zeros((n, n_classes_fit), dtype=np.float64)
-        one_hot[np.arange(n), y_int] = 1.0
+        one_hot[np.arange(n), y_idx] = 1.0
 
         def _loss_and_grad(logits: np.ndarray) -> tuple[float, np.ndarray]:
             shifted = logits - np.max(logits, axis=1, keepdims=True)
@@ -1584,14 +1601,16 @@ class QuantumClassifier(_BaseQuantumEstimator):
         return exp_l / np.sum(exp_l, axis=1, keepdims=True)
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        return np.argmax(self.predict_proba(X), axis=1)
+        idx = np.argmax(self.predict_proba(X), axis=1)
+        assert self.classes_ is not None
+        return self.classes_[idx]
 
     def score(self, X: np.ndarray, y: np.ndarray) -> float:
         preds = self.predict(X)
         y_raw = np.asarray(y)
-        if y_raw.ndim != 1:
-            y_raw = y_raw.reshape(-1)
-        if y_raw.shape != preds.shape:
+        if y_raw.ndim == 2 and y_raw.shape[1] == 1:
+            y_raw = y_raw[:, 0]
+        if y_raw.ndim != 1 or y_raw.shape != preds.shape:
             raise ValidationError(
                 f"y shape {y_raw.shape} does not match predictions {preds.shape}."
             )
@@ -1686,9 +1705,16 @@ class QuantumRegressor(_BaseQuantumEstimator):
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumRegressor:
         x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
-        y_raw = np.asarray(y, dtype=np.float64)
+        y_in = np.asarray(y)
+        if (
+            y_in.dtype == np.bool_
+            or np.iscomplexobj(y_in)
+            or not np.issubdtype(y_in.dtype, np.number)
+        ):
+            raise ValidationError("y must be a finite real numeric array.")
+        y_raw = np.asarray(y_in, dtype=np.float64)
         assert self.out_features is not None
-        if y_raw.ndim == 1 and self.out_features == 1:
+        if y_raw.ndim == 1 and self.out_features == 1 and y_raw.shape[0] == x_arr.shape[0]:
             y_arr = y_raw[:, None]
             self._squeeze_output = True
         elif y_raw.ndim == 2 and y_raw.shape == (x_arr.shape[0], self.out_features):
@@ -1738,6 +1764,8 @@ class QuantumRegressor(_BaseQuantumEstimator):
             raise ValidationError("y contains NaN or Inf values.")
         if preds.ndim == 1 and y_arr.ndim == 2 and y_arr.shape[1] == 1:
             y_arr = y_arr[:, 0]
+        elif preds.ndim == 2 and preds.shape[1] == 1 and y_arr.ndim == 1:
+            y_arr = y_arr[:, None]
         if preds.shape != y_arr.shape:
             raise ValidationError(
                 f"y shape {y_arr.shape} does not match predictions {preds.shape}."

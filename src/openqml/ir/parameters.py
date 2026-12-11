@@ -458,8 +458,6 @@ class Expression:
                 "_raw_constants",
                 self._parameter_free or any(v._raw_constants for v in self.args),
             )
-            if self._parameter_free:
-                real(self.evaluate({}))
             return
         if self.args:
             raise ValidationError("Affine expressions cannot contain graph arguments.")

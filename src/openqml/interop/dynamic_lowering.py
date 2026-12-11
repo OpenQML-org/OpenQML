@@ -1426,15 +1426,47 @@ class DynamicControlFlowLowerer:
                 )
         return tuple(out), loops_unrolled
 
+    _QASM3_NON_STDGATE_DEFS: dict[str, str] = {
+        "sxdg": "gate sxdg a { h a; sdg a; h a; }",
+        "iswap": "gate iswap a, b { s a; s b; h a; cx a, b; cx b, a; h b; }",
+        "rxx": "gate rxx(theta) a, b { h a; h b; cx a, b; rz(theta) b; cx a, b; h a; h b; }",
+        "ryy": (
+            "gate ryy(theta) a, b { rx(pi/2) a; rx(pi/2) b; "
+            "cx a, b; rz(theta) b; cx a, b; rx(-pi/2) a; rx(-pi/2) b; }"
+        ),
+        "rzz": "gate rzz(theta) a, b { cx a, b; rz(theta) b; cx a, b; }",
+    }
+
+    @classmethod
+    def _collect_used_gates(
+        cls, stmts: tuple[DynamicStatement, ...], used: set[str], depth: int = 0
+    ) -> None:
+        if depth > 128:
+            return
+        for stmt in stmts:
+            if isinstance(stmt, DynamicOp):
+                used.add(stmt.name)
+            elif isinstance(stmt, IfElseBlock):
+                cls._collect_used_gates(stmt.then_ops, used, depth + 1)
+                if stmt.else_ops:
+                    cls._collect_used_gates(stmt.else_ops, used, depth + 1)
+            elif isinstance(stmt, ForLoopBlock):
+                cls._collect_used_gates(stmt.body, used, depth + 1)
+
     def lower_to_openqasm3(self, program: DynamicProgramIR) -> str:
         """Export DynamicProgramIR to canonical OpenQASM 3.0 dynamic circuit text."""
         if not isinstance(program, DynamicProgramIR):
             raise ValidationError(f"Expected DynamicProgramIR; got {type(program).__name__}.")
+        used_gates: set[str] = set()
+        self._collect_used_gates(program.operations, used_gates)
         lines = [
             "OPENQASM 3.0;",
             'include "stdgates.inc";',
-            f"qubit[{program.num_qubits}] {program.qreg_name};",
         ]
+        for gname, gdef in self._QASM3_NON_STDGATE_DEFS.items():
+            if gname in used_gates:
+                lines.append(gdef)
+        lines.append(f"qubit[{program.num_qubits}] {program.qreg_name};")
         if program.num_clbits > 0:
             lines.append(f"bit[{program.num_clbits}] {program.creg_name};")
         self._emit_qasm3_block(
@@ -1463,15 +1495,16 @@ class DynamicControlFlowLowerer:
                 elif stmt.name == "reset":
                     lines.append(f"{indent}reset {qreg}[{stmt.qubits[0]}];")
                 else:
+                    qasm_name = "U" if stmt.name == "u" else stmt.name
                     q_str = ", ".join(f"{qreg}[{q}]" for q in stmt.qubits)
                     if stmt.params:
                         p_str = ", ".join(
                             f"{float(p):.12g}" if isinstance(p, (int, float)) else str(p)
                             for p in stmt.params
                         )
-                        lines.append(f"{indent}{stmt.name}({p_str}) {q_str};")
+                        lines.append(f"{indent}{qasm_name}({p_str}) {q_str};")
                     else:
-                        lines.append(f"{indent}{stmt.name} {q_str};")
+                        lines.append(f"{indent}{qasm_name} {q_str};")
             elif isinstance(stmt, ClassicalAssignOp):
                 if stmt.op == "const":
                     lines.append(f"{indent}{creg}[{stmt.target}] = {stmt.value};")

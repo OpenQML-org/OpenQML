@@ -26,7 +26,7 @@ __all__ = [
     "compile_qldpc_syndrome_circuit",
 ]
 
-_MONOMIAL_RE = re.compile(r"^\s*(?:1|x(?:\^(\d+))?(?:\s*\*\s*y(?:\^(\d+))?)?|y(?:\^(\d+))?)\s*$")
+_MONOMIAL_FACTOR_RE = re.compile(r"^(?:(1)|([xy])(?:\^(-?\d+))?)$")
 
 
 # Exact GF(2) linear algebra primitives (pure NumPy)
@@ -376,14 +376,23 @@ def _parse_monomial_term(term: object, name: str) -> tuple[int, int]:
         s = term.strip()
         if not s:
             raise ValidationError(f"{name} contains an empty monomial string.")
-        if s == "1":
-            return (0, 0)
-        match = _MONOMIAL_RE.match(s)
-        if match is None or ("x" not in s and "y" not in s):
-            raise ValidationError(f"Invalid monomial string {term!r} in {name}.")
-        ix = int(match.group(1)) if match.group(1) is not None else (1 if "x" in s else 0)
-        y_exp = match.group(2) if match.group(2) is not None else match.group(3)
-        iy = int(y_exp) if y_exp is not None else (1 if "y" in s else 0)
+        ix = 0
+        iy = 0
+        for raw_factor in s.split("*"):
+            factor = raw_factor.strip()
+            if not factor:
+                raise ValidationError(f"Invalid monomial string {term!r} in {name}.")
+            match = _MONOMIAL_FACTOR_RE.match(factor)
+            if match is None:
+                raise ValidationError(f"Invalid monomial string {term!r} in {name}.")
+            if match.group(1) is not None:
+                continue
+            var = match.group(2)
+            exp = int(match.group(3)) if match.group(3) is not None else 1
+            if var == "x":
+                ix += exp
+            else:
+                iy += exp
         return (ix, iy)
     if isinstance(term, (tuple, list)) and len(term) == 2:
         a, b = term
@@ -708,9 +717,9 @@ class BPOSDDecoder:
     ) -> tuple[np.ndarray, bool, int, np.ndarray]:
         """Run LLR-domain BP on the Tanner graph."""
         if self._num_edges == 0:
-            zero_e = np.zeros(self._n, dtype=np.uint8)
+            hard = (prior_llr < 0.0).astype(np.uint8)
             sat = bool(not np.any(syndrome))
-            return zero_e, sat, 0, prior_llr.copy()
+            return hard, sat, 0, prior_llr.copy()
 
         # Signs for check syndrome: +1 if s_c == 0 else -1
         syn_signs = np.where(syndrome == 0, 1.0, -1.0)

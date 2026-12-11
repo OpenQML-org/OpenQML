@@ -790,7 +790,7 @@ class HybridArchitecture:
                 value = invariant_pair_readout(value, context, backend)
             elif self.readout_pooling == "first":
                 flat = value.reshape((value.shape[0], -1, value.shape[-1]))
-                if self.has_terminal:
+                if context.get("node_mask", context.get("mask")) is not None:
                     active = self._masked(ops.xp.ones_like(value[..., :1]), context, backend)
                     active = active.reshape(flat.shape[:2])
                     first = ops.xp.argmax(active, axis=1)
@@ -799,9 +799,9 @@ class HybridArchitecture:
                         if backend == "torch"
                         else ops.xp.arange(flat.shape[0])
                     )
-                    value = ops.xp.where(
-                        active.any(axis=1)[..., None], flat[rows, first], 1 / flat.shape[-1]
-                    )
+                    has_active = active.any(dim=1) if backend == "torch" else active.any(axis=1)
+                    fallback = (1 / flat.shape[-1]) if self.has_terminal else 0.0
+                    value = ops.xp.where(has_active[..., None], flat[rows, first], fallback)
                 else:
                     value = flat[:, 0]
             else:

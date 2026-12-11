@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Literal
 
@@ -91,6 +91,11 @@ class ShadowEstimatorPlan:
         n_mom_blocks: int | None = None,
         seed: int = 0,
     ) -> None:
+        if isinstance(observables, (str, bytes, bytearray, Mapping, Set)):
+            raise ValidationError(
+                "observables must be an ordered sequence of Pauli strings, not a bare string, "
+                "bytes, mapping, or set."
+            )
         if not observables:
             raise ValidationError("observables must be non-empty.")
         if (
@@ -241,6 +246,11 @@ class ShadowEstimatorPlan:
         if bound not in {"auto", "hoeffding", "empirical_bernstein", "mom"}:
             raise ValidationError(
                 "bound must be 'auto', 'hoeffding', 'empirical_bernstein', or 'mom'."
+            )
+        if self.mode == "randomized_mom" and bound not in {"auto", "mom"}:
+            raise ValidationError(
+                f"bound={bound!r} is not supported in mode='randomized_mom'; "
+                "use bound='mom' or bound='auto'."
             )
         try:
             raw_bits = np.asarray(bitstrings)

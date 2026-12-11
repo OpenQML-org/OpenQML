@@ -1062,8 +1062,22 @@ class VariationalQuantumDeflation:
         }
         h = np.zeros((dim, dim), dtype=np.complex128)
         for term in _pauli_terms(self.hamiltonian):
+            if isinstance(term, PauliString):
+                if len(term.paulis) != n_q:
+                    raise ValidationError(
+                        f"PauliString qubit width ({len(term.paulis)}) must match "
+                        f"circuit num_qubits ({n_q})."
+                    )
+            elif isinstance(term, SparsePauliString):
+                if term.num_qubits != n_q:
+                    raise ValidationError(
+                        f"SparsePauliString qubit width ({term.num_qubits}) must match "
+                        f"circuit num_qubits ({n_q})."
+                    )
             coeff = float(getattr(term, "coefficient", getattr(term, "coeff", 1.0)))
             site_map = dict(_pauli_sites(term))
+            if any(q < 0 or q >= n_q for q in site_map):
+                raise ValidationError(f"Pauli term acts on qubit index outside [0, {n_q - 1}].")
             mat = np.array([[1.0]], dtype=np.complex128)
             for q in range(n_q):
                 mat = np.kron(mat, pauli_mats[site_map.get(q, "I")])
@@ -1367,6 +1381,14 @@ class QuantumSubspaceExpansion:
             if not math.isfinite(tr) or tr <= 1e-15:
                 raise ValidationError("Density matrix must have finite positive trace.")
             rho = rho / tr
+            if not np.all(np.isfinite(rho)):
+                raise ValidationError("Density matrix must contain only finite values.")
+            min_eig = float(np.min(np.linalg.eigvalsh(rho)))
+            if not math.isfinite(min_eig) or min_eig < -1e-9:
+                raise ValidationError(
+                    f"Density matrix must be positive semi-definite; "
+                    f"got min eigenvalue {min_eig:.3e}."
+                )
             is_pure = False
         else:
             raise ValidationError(
@@ -1679,6 +1701,7 @@ class QuantumSingularValueTransformation:
         phases,
         *,
         target_fn=None,
+        hermitian_part: bool = True,
     ) -> QSVTResult:
         """Apply QSVT polynomial P(A) to state |psi> via (n+1)-qubit block-encoded circuit."""
         import numpy as np
@@ -1715,7 +1738,8 @@ class QuantumSingularValueTransformation:
             cur = _apply_pi_left(cur, j)
         p_a = cur[:d, :]
         # Hermitian part Re(P(A)) = (P(A) + P(A)^dag)/2 (exact via LCU with conjugate phases)
-        out_vec = p_a @ sv
+        block_op = 0.5 * (p_a + p_a.conj().T) if hermitian_part else p_a
+        out_vec = block_op @ sv
         success_prob = float(np.real(np.vdot(out_vec, out_vec)))
 
         op_err = None
@@ -1724,12 +1748,11 @@ class QuantumSingularValueTransformation:
             evals, evecs = np.linalg.eigh(a_h)
             f_evals = np.array([float(target_fn(float(ev))) for ev in evals], dtype=np.float64)
             f_a = (evecs * f_evals[None, :]) @ evecs.conj().T
-            p_real_a = 0.5 * (p_a + p_a.conj().T)
-            op_err = float(np.linalg.norm(p_real_a - f_a, ord=2))
+            op_err = float(np.linalg.norm(block_op - f_a, ord=2))
 
         return QSVTResult(
             transformed_state=out_vec,
-            block_operator=p_a,
+            block_operator=block_op,
             phases=tuple(float(v) for v in phi),
             degree=int(phi.size - 1),
             success_probability=success_prob,
@@ -1782,7 +1805,14 @@ class VariationalQuantumLinearSolver:
         if not self.param_names:
             raise ValidationError("ansatz must contain at least one free parameter.")
         self.cost_type = cost_type
-        self.steps = int(steps)
+        self.steps = integer(steps, "steps", 1)
+        if (
+            isinstance(lr, (bool, np.bool_))
+            or not isinstance(lr, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(lr))
+            or float(lr) <= 0.0
+        ):
+            raise ValidationError(f"lr must be positive and finite; got {lr!r}.")
         self.lr = float(lr)
         self.use_bfgs_polish = bool(use_bfgs_polish)
         self.seed = int(seed)
@@ -2374,12 +2404,24 @@ class QuantumKrylovSubspaceSolver:
         svd_cutoff: float = 1e-8,
         max_bond_dimension: int = 32,
     ) -> None:
-        if int(krylov_dim) < 2:
-            raise ValidationError("krylov_dim must be >= 2.")
-        self.krylov_dim = int(krylov_dim)
+        self.krylov_dim = integer(krylov_dim, "krylov_dim", 2)
+        if (
+            isinstance(dt, (bool, np.bool_))
+            or not isinstance(dt, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(dt))
+            or float(dt) <= 0.0
+        ):
+            raise ValidationError(f"dt must be positive and finite; got {dt!r}.")
+        if (
+            isinstance(svd_cutoff, (bool, np.bool_))
+            or not isinstance(svd_cutoff, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(svd_cutoff))
+            or float(svd_cutoff) <= 0.0
+        ):
+            raise ValidationError(f"svd_cutoff must be positive and finite; got {svd_cutoff!r}.")
         self.dt = float(dt)
         self.svd_cutoff = float(svd_cutoff)
-        self.max_bond_dimension = int(max_bond_dimension)
+        self.max_bond_dimension = integer(max_bond_dimension, "max_bond_dimension", 1)
 
     def _solve_generalized(
         self, H_sub: np.ndarray, S_sub: np.ndarray, backend: str

@@ -64,8 +64,12 @@ class EffectiveDimensionReport:
         }
 
 
+def _born_statevector(circuit: Circuit, bindings: dict[str, float]) -> np.ndarray:
+    return np.asarray(statevector(circuit.bind(bindings)), dtype=np.complex128).reshape(-1)
+
+
 def _born_probs(circuit: Circuit, bindings: dict[str, float]) -> np.ndarray:
-    psi = np.asarray(statevector(circuit.bind(bindings)), dtype=np.complex128).reshape(-1)
+    psi = _born_statevector(circuit, bindings)
     probs = (psi.real * psi.real) + (psi.imag * psi.imag)
     return np.maximum(probs, 0.0)
 
@@ -136,19 +140,26 @@ def born_fisher_matrix(
         base_bind = {name: float(val) for name, val in zip(in_names, x_arr[b], strict=False)}
         for name, val in zip(w_names, w_arr, strict=False):
             base_bind[name] = float(val)
-        p0 = _born_probs(circuit, base_bind)
-        jac = np.empty((n_outcomes, d), dtype=np.float64)
+        psi0 = _born_statevector(circuit, base_bind)
+        p0 = (psi0.real * psi0.real) + (psi0.imag * psi0.imag)
+        dpsi = np.empty((n_outcomes, d), dtype=np.complex128)
         for k, wname in enumerate(w_names):
             bp = dict(base_bind)
             bm = dict(base_bind)
             bp[wname] += eps_f
             bm[wname] -= eps_f
-            jac[:, k] = (_born_probs(circuit, bp) - _born_probs(circuit, bm)) * inv_2eps
-        valid = p0 > prob_floor_f
-        if np.any(valid):
-            inv_p = 1.0 / p0[valid]
-            jv = jac[valid]  # (M, d)
-            fim += (jv * inv_p[:, None]).T @ jv
+            dpsi[:, k] = (
+                _born_statevector(circuit, bp) - _born_statevector(circuit, bm)
+            ) * inv_2eps
+        interior = p0 > prob_floor_f
+        if np.any(interior):
+            unit_conj = np.conj(psi0[interior]) / np.sqrt(p0[interior])
+            dsqrt_p = np.real(unit_conj[:, None] * dpsi[interior, :])
+            fim += 4.0 * (dsqrt_p.T @ dsqrt_p)
+        boundary = ~interior
+        if np.any(boundary):
+            db = dpsi[boundary, :]
+            fim += 4.0 * np.real(db.conj().T @ db)
 
     fim /= float(n_samples)
     return 0.5 * (fim + fim.T)

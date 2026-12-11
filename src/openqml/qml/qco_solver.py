@@ -350,12 +350,14 @@ class QCOReport:
 
 def _approximation_ratio(energy: float, exact_energy: float, problem_type: str) -> float:
     """Compute approximation ratio in [0, 1] (for MaxCut or shifted QUBO)."""
-    if problem_type == "maxcut":
-        if abs(exact_energy) < 1e-12:
-            return 1.0 if abs(energy) < 1e-12 else 0.0
-        return float((-energy) / (-exact_energy))
     if energy <= exact_energy + 1e-12:
         return 1.0
+    if problem_type == "maxcut":
+        if exact_energy < -1e-12:
+            return float(max(0.0, min(1.0, (-energy) / (-exact_energy))))
+        if abs(exact_energy) <= 1e-12:
+            return 1.0 if abs(energy) <= 1e-12 else 0.0
+        return float(1.0 / (1.0 + max(0.0, energy - exact_energy) / max(abs(exact_energy), 1.0)))
     if exact_energy < -1e-12:
         return float(max(0.0, min(1.0, energy / exact_energy)))
     return float(1.0 / (1.0 + max(0.0, energy - exact_energy) / max(abs(exact_energy), 1.0)))

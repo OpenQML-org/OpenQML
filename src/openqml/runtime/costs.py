@@ -232,6 +232,10 @@ class SchedulingRequest:
     workload: TrainingWorkload
     shots: int | None = None
 
+    def __post_init__(self):
+        if self.shots is not None:
+            object.__setattr__(self, "shots", integer(self.shots, "shots", 1))
+
 
 @dataclass(frozen=True)
 class ExecutionCost:
@@ -276,7 +280,11 @@ def _estimate_cost(profile, request, policy, exact, adjustable_shots):
         raise ResourceError("Quality-constrained scheduling requires a noise estimate.")
     bias = 0 if exact else norm * (profile.noise_bias or 0)
     variance = 0 if exact else norm * norm * profile.variance
-    shots = 0 if exact else (profile.shots if request.shots is None else request.shots)
+    shots = (
+        0
+        if exact
+        else integer(profile.shots if request.shots is None else request.shots, "shots", 1)
+    )
     if not exact and request.shots is None and policy.max_rmse is not None:
         slack = policy.max_rmse**2 - bias**2
         if slack <= 0 and (variance or bias > policy.max_rmse):
@@ -297,7 +305,7 @@ def _estimate_cost(profile, request, policy, exact, adjustable_shots):
             raise ResourceError(
                 "Configured shots cannot meet max_rmse; backend cannot adjust shots."
             )
-    if shots and not profile.min_shots <= shots <= profile.max_shots:
+    if not exact and not profile.min_shots <= shots <= profile.max_shots:
         raise ResourceError("Required shots exceed the provider's configured shot range.")
     rmse = math.sqrt(bias**2 + (variance / shots if shots else 0))
     totals = [0] * 5

@@ -2006,6 +2006,12 @@ class YieldCurveTermStructureEngine:
 
         # Piece-wise linear tent (partition-of-unity) key-rate shifts summing identically to 1.0
         tenors = np.asarray(key_tenors, dtype=np.float64)
+        if tenors.ndim != 1 or tenors.size == 0:
+            raise ValidationError("key_tenors must be a non-empty 1D sequence.")
+        if not np.all(np.isfinite(tenors)) or np.any(tenors <= 0.0):
+            raise ValidationError("key_tenors must contain only finite strictly positive values.")
+        if tenors.size > 1 and np.any(np.diff(tenors) <= 0.0):
+            raise ValidationError("key_tenors must be strictly increasing with no duplicates.")
         krdv01 = np.zeros(len(tenors), dtype=np.float64)
         for idx, tk in enumerate(tenors):
             shift = np.zeros_like(cf_times)

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from threading import RLock
 from types import MappingProxyType
 
-from ..compute.kernel import get_compute_kernel
+from ..compute.kernel import _array_backend, get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 
@@ -630,7 +630,13 @@ def input_metadata(inputs, input_features):
     x = context.get("nodes", context.get("x")) if context else inputs
     if x is None or x.ndim < 1 or x.shape[-1] != input_features:
         raise ValidationError("Batched input feature width differs from the architecture.")
-    if getattr(x, "dtype", None) is not None and str(x.dtype) in {"bool", "torch.bool"}:
+    if _array_backend(x) == "torch":
+        import torch
+
+        boolean_features = x.dtype == torch.bool
+    else:
+        boolean_features = str(getattr(x, "dtype", None)) == "bool"
+    if boolean_features:
         raise ValidationError("Input features must be numeric, not boolean.")
     if any(size < 1 for size in x.shape):
         raise ValidationError("Input batch and feature/site dimensions must be nonempty.")

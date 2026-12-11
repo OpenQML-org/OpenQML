@@ -252,9 +252,10 @@ def test_pauli_and_hamiltonian_mul_returns_not_implemented_for_non_real():
         ("pow", (expression(-1), expression(0.5))),
     ],
 )
-def test_direct_expression_rejects_invalid_constant_domain(op, args):
-    with pytest.raises(ValidationError):
-        Expression(op=op, args=args)
+def test_raw_expression_rejects_invalid_constant_domain_on_evaluation(op, args):
+    raw = Expression(op=op, args=args)
+    with np.errstate(all="ignore"), pytest.raises(ValidationError):
+        raw.evaluate({})
 
 
 def test_direct_expression_valid_constant_and_symbolic_roundtrip():

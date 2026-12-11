@@ -174,6 +174,15 @@ def _evolve_mps_canonical(circuit: Circuit, max_bond_dimension: int) -> list[np.
             _move_center(sites, center, min(wires))
             center = min(wires) + 1
             _two_site(sites, wires, matrix, max_bond_dimension, None)
+    swap_mat = _FIXED["swap"]
+    for target in range(n_qubits):
+        pos = order.index(target)
+        while pos > target:
+            _move_center(sites, center, pos - 1)
+            center = pos
+            _two_site(sites, (pos - 1, pos), swap_mat, max_bond_dimension, None)
+            order[pos - 1], order[pos] = order[pos], order[pos - 1]
+            pos -= 1
     return sites
 
 
@@ -531,7 +540,7 @@ def quantum_effective_dimension(
             )
             max_h = float(np.max(half_log_dets))
             log_mean = max_h + math.log(float(np.mean(np.exp(half_log_dets - max_h))))
-            denom = math.log1p(kappa)
+            denom = math.log(kappa) if kappa > 1.0 else math.log1p(kappa)
             d_eff = (
                 float(np.clip(2.0 * log_mean / denom, 0.0, float(d_params))) if denom > 0.0 else 0.0
             )

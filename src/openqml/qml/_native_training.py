@@ -161,7 +161,14 @@ def _solve_metric(
         length = global_norm(direction.values(), ops.xp, ops.backend)
         # A Rayleigh quotient underestimates the operator norm. Cap the
         # roundoff allowance so poor directions still fail the residual check.
-        roundoff = 4 * eps * (residual_norm + operator_scale * length)
+        roundoff = (
+            4
+            * eps
+            * (
+                residual_norm
+                + ops.xp.maximum(operator_scale, ops.array(1.0, real_value=True)) * length
+            )
+        )
         threshold = ops.xp.maximum(
             threshold, ops.xp.minimum(roundoff, math.sqrt(eps) * residual_norm)
         )

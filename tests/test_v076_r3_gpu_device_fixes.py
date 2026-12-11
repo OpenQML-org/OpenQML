@@ -122,11 +122,11 @@ def test_apply_device_kraus_1q_empty_kraus_ops():
 
 
 # ---------------------------------------------------------------------------
-# Fix 4: JAXNativeBackend.admit rejects unbound parameterized circuits
+# Fix 4: JAX plans parameterized circuits and executes bound circuits
 # ---------------------------------------------------------------------------
 
 
-def test_jax_native_backend_admit_rejects_unbound_circuits():
+def test_jax_native_backend_plans_unbound_circuits_and_executes_bound_circuits():
     pytest.importorskip("jax")
     from openqml.qml.interfaces._jax_backend import JAXNativeBackend
     from openqml.sim.dense import expectation
@@ -135,27 +135,18 @@ def test_jax_native_backend_admit_rejects_unbound_circuits():
     opts = ExecutionOptions(max_qubits=8, max_memory_mb=256)
     obs = [PauliString("ZI"), PauliString("XX")]
 
-    # Unbound parameterized circuit rejected identically in admit() and expectations_batch()
     theta = Parameter("theta")
     cp = Circuit(2).rx(theta, 0).cx(0, 1)
-    with pytest.raises(
-        ValidationError, match="JAX backend execution requires fully bound circuits."
-    ):
-        be.admit("expectations", [cp], obs, options=opts)
-    assert len(be._admitted) == 0
+    be.admit("expectations", [cp], obs, options=opts)
 
     with pytest.raises(
         ValidationError, match="JAX backend execution requires fully bound circuits."
     ):
         be.expectations_batch([cp], obs, options=opts)
 
-    # Bound circuits are admitted and evaluated accurately with empty weight parameters
     c1 = Circuit(2).h(0).cx(0, 1)
     c2 = cp.bind({"theta": 0.6})
     be.admit("expectations", [c1, c2], obs, options=opts)
-    assert len(be._admitted) == 2
-    for layer in be._admitted.values():
-        assert layer.weight_parameters == ()
 
     res = be.expectations_batch([c1, c2], obs, options=opts)
     assert res.shape == (2, 2)

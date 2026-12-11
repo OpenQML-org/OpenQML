@@ -13,6 +13,7 @@ References
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -677,7 +678,10 @@ class QuantumVMCSolver:
                 self._csr_f_idx,
                 e_loc,
             )
-            return np.complex128(e_loc[0]) if is_single else e_loc
+            if np.all(np.isfinite(e_loc)) and (
+                batch_size == 0 or float(np.max(np.abs(e_loc))) < 1e300
+            ):
+                return np.complex128(e_loc[0]) if is_single else e_loc
 
         # Fast O(B*T*k*H) incremental NumPy fallback (avoids full O(B*N*H) matmul per term)
         e_loc = np.zeros(batch_size, dtype=np.complex128)
@@ -699,7 +703,8 @@ class QuantumVMCSolver:
                     log_ratio += sq2 * a[q]
                     dtheta += sq2[:, None] * w[q][None, :]
                 log_ratio += np.sum(_stable_log2cosh(theta + dtheta) - l2c, axis=1)
-                re = np.clip(log_ratio.real, -700.0, 700.0)
+                max_re = max(0.0, 680.0 - math.log(max(abs(term.coeff), 1.0)))
+                re = np.clip(log_ratio.real, -700.0, max_re)
                 im = log_ratio.imag
                 e_loc += me * (np.exp(re) * (np.cos(im) + 1.0j * np.sin(im)))
 
@@ -930,8 +935,14 @@ class QuantumVMCSolver:
     # Optimization Step & Full VMC Solve Loop
 
     def _compute_update(self, qgt: np.ndarray, force: np.ndarray, diag_shift: float) -> np.ndarray:
+        if not np.all(np.isfinite(force)) or not np.all(np.isfinite(qgt)):
+            raise ValidationError(
+                "Non-finite values encountered in VMC force or Quantum Geometric Tensor."
+            )
         f_scale = float(np.max(np.abs(force))) if force.size else 0.0
-        if f_scale == 0.0:
+        if not np.isfinite(f_scale) or f_scale == 0.0:
+            if not np.isfinite(f_scale):
+                raise ValidationError("Non-finite force scale encountered in VMC update.")
             return np.zeros_like(force)
         f_scaled = force / f_scale
         if self.optimizer == "sgd":
@@ -945,12 +956,19 @@ class QuantumVMCSolver:
                 u, *_ = np.linalg.lstsq(reg_qgt, f_scaled, rcond=1e-10)
             if not np.all(np.isfinite(u)):
                 u, *_ = np.linalg.lstsq(reg_qgt, f_scaled, rcond=1e-8)
+            if not np.all(np.isfinite(u)):
+                raise ValidationError("Non-finite VMC parameter update encountered.")
 
         u_norm = _safe_norm(u)
+        if not np.isfinite(u_norm):
+            raise ValidationError("Non-finite VMC parameter update norm encountered.")
         if self.max_step_norm is not None and u_norm > 0.0:
             if f_scale > self.max_step_norm / u_norm:
                 return u * (self.max_step_norm / u_norm)
-        return u * f_scale
+        step_vec = u * f_scale
+        if not np.all(np.isfinite(step_vec)):
+            raise ValidationError("Non-finite VMC parameter update encountered.")
+        return step_vec
 
     def step(
         self,
@@ -1066,12 +1084,16 @@ class QuantumVMCSolver:
         rel_err: float | None = None
         fidelity: float | None = None
         if exact_reference and self.num_qubits <= 12:
-            exact_e0, psi0 = exact_ground_state(self.hamiltonian)
+            h_mat = hamiltonian_to_matrix(self.hamiltonian, max_qubits=12)
+            evals, evecs = np.linalg.eigh(h_mat)
+            exact_e0 = float(evals[0].real)
             ref_e = exact_e if exact_e is not None else final_energy
             denom = max(abs(exact_e0), 1e-12)
             rel_err = float(abs(ref_e - exact_e0) / denom)
             psi_rbm = self.wavefunction.statevector()
-            fidelity = float(abs(np.vdot(psi0, psi_rbm)) ** 2)
+            gs_mask = (evals - evals[0]) <= 1e-10
+            overlaps = evecs[:, gs_mask].conj().T @ psi_rbm
+            fidelity = float(np.clip(np.sum(np.abs(overlaps) ** 2), 0.0, 1.0))
 
         return VMCReport(
             energy=final_energy,

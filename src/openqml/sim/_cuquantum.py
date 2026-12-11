@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -10,7 +10,8 @@ from ..compute.kernel import _torch_capturing, memory_budget
 from ..errors import MissingDependencyError, ResourceError, ValidationError
 from ..ir.parameters import _checked, _ParameterColumns
 from ..runtime._dependencies import load_dependency
-from ._cuda import CUDABackend, _fp32_circuit
+from ..runtime.backends import BackendCapabilities
+from ._cuda import CUDABackend, _fp32_binding_value, _fp32_circuit
 from .dense import (
     _apply_operation,
     _evolve_fused,
@@ -40,6 +41,12 @@ class CuQuantumBackend(CUDABackend):
     """Use NVIDIA cuStateVec for pure-state gates and OpenQML for density circuits."""
 
     name: str = "cuquantum"
+    capabilities: BackendCapabilities = field(
+        default_factory=lambda: replace(
+            CUDABackend.__dataclass_fields__["capabilities"].default_factory(),
+            sparse_observables=True,
+        )
+    )
 
     def is_available(self):
         if not super().is_available():
@@ -85,7 +92,12 @@ class CuQuantumBackend(CUDABackend):
     def admit(self, task, circuits, observables, *, options):
         if task != "expectations":
             return super().admit(task, circuits, observables, options=options)
+        from .batch import _observables
+
+        observables = _observables(observables, circuits, allow_sparse=True)
         options = self._options(options)
+        if 8 * len(circuits) * len(observables) > memory_budget(options.max_memory_mb) * 2**20:
+            raise ResourceError("cuQuantum readout output exceeds max_memory_mb.")
         for circuit in circuits:
             if circuit.has_effects:
                 self._readout(circuit, observables, options)
@@ -138,8 +150,8 @@ class CuQuantumBackend(CUDABackend):
             raise ResourceError(
                 "cuStateVec execution requires a stream outside CUDA Graph capture."
             )
-        if like.dtype == torch.float32 and not circuit.parameters:
-            circuit = _fp32_circuit(circuit)
+        if like.dtype == torch.float32:
+            circuit = _fp32_circuit(circuit, allow_parameters=True)
         bindings = {} if bindings is None else bindings
         if not isinstance(bindings, Mapping) or set(bindings) != set(circuit.parameters):
             raise ValidationError(
@@ -149,7 +161,12 @@ class CuQuantumBackend(CUDABackend):
         if type(bindings) is not _ParameterColumns:
             limits = {}
             for name, value in bindings.items():
-                value = _checked(np.asarray(value) if isinstance(value, (list, tuple)) else value)
+                if like.dtype == torch.float32:
+                    value = _fp32_binding_value(value, torch)
+                else:
+                    value = _checked(
+                        np.asarray(value) if isinstance(value, (list, tuple)) else value
+                    )
                 value = ops.array(value, real_value=True)
                 limits[name] = ops.check(
                     value, torch.isfinite(value), "Circuit parameter exceeds GPU precision."

@@ -325,14 +325,29 @@ class QuantumGreeksEstimator:
         total_oq += oq
         total_cq += cq
 
-        # 3. Likelihood-Ratio Quantum Gamma:
-        # Broadie-Glasserman (1996) score: w_gamma(Z) = (Z^2 - 1 - Z * sigma * sqrt(T)) / (S0^2 *
-        # sigma^2 * T)
-        lr_gamma_score = (z_grid * z_grid - 1.0 - z_grid * vol * sqrt_t) / (
-            s0 * s0 * vol * vol * spec.maturity
-        )
+        # 3. Quantum Gamma via IQAE:
+        # For European calls/puts, use the bounded mixed Pathwise-Likelihood-Ratio
+        # (Broadie & Glasserman 1996) identity:
+        #   Gamma_call = e^{-rT} E[(K / S0) * 1_{S_T > K} * Z / (S0 * sigma * sqrt(T))]
+        #   Gamma_put  = -e^{-rT} E[(K / S0) * 1_{S_T < K} * Z / (S0 * sigma * sqrt(T))]
+        # which equals e^{-qT} phi(d1) / (S0 * sigma * sqrt(T)) identically while avoiding
+        # exponential S_T right-tail amplification in IQAE normalization.
+        # For discontinuous digital calls, use the pure LR second-order score.
+        if spec.option_type == "european_call":
+            gamma_payoff = (
+                (k / s0) * (s_grid > k).astype(np.float64) * (z_grid / (s0 * vol * sqrt_t))
+            )
+        elif spec.option_type == "european_put":
+            gamma_payoff = (
+                -(k / s0) * (s_grid < k).astype(np.float64) * (z_grid / (s0 * vol * sqrt_t))
+            )
+        else:
+            lr_gamma_score = (z_grid * z_grid - 1.0 - z_grid * vol * sqrt_t) / (
+                s0 * s0 * vol * vol * spec.maturity
+            )
+            gamma_payoff = payoff * lr_gamma_score
         gamma_val, _, oq, cq, call_idx = self._estimate_signed_expectation(
-            probs, disc * payoff * lr_gamma_score, call_idx
+            probs, disc * gamma_payoff, call_idx
         )
         total_oq += oq
         total_cq += cq
@@ -1619,6 +1634,13 @@ class QuantumHestonPricer:
         n_quad: int = 512,
     ) -> float:
         """Exact Heston (1993) semi-analytical price via Gil-Pelaez Fourier inversion."""
+        if not isinstance(option_type, str) or option_type not in (
+            "european_call",
+            "european_put",
+        ):
+            raise ValidationError(
+                f"option_type must be 'european_call' or 'european_put'; got {option_type!r}."
+            )
         # Gauss-Legendre quadrature on [0, u_max]
         nodes, weights = np.polynomial.legendre.leggauss(n_quad)
         u = 0.5 * u_max * (nodes + 1.0)
@@ -2106,6 +2128,10 @@ class QuantumSABRPricer:
         option_type: Literal["caplet", "floorlet"] = "caplet",
     ) -> float:
         """Exact Black-76 discounted price for a forward-rate Caplet or Floorlet."""
+        if not isinstance(option_type, str) or option_type not in ("caplet", "floorlet"):
+            raise ValidationError(
+                f"option_type must be 'caplet' or 'floorlet'; got {option_type!r}."
+            )
         disc = math.exp(-rate * maturity)
         if sigma <= 1e-15 or maturity <= 0.0:
             intrinsic = (
@@ -2704,6 +2730,8 @@ class QuantumVasicekBondPricer:
         notional: float = 1.0,
     ) -> tuple[float, float, float, float]:
         """Exact Jamshidian (1989) closed-form price for a Vasicek ZCB option."""
+        if not isinstance(option_type, str) or option_type not in ("call", "put"):
+            raise ValidationError(f"option_type must be 'call' or 'put'; got {option_type!r}.")
         t = float(option_maturity)
         s = float(bond_maturity)
         k_str = float(strike)
@@ -3858,6 +3886,8 @@ class MultiAssetBasketPricer:
         option_type: str = "call",
     ) -> float:
         """Exact closed-form price of European option on geometric basket prod_i S_i^{w_i}."""
+        if not isinstance(option_type, str) or option_type.lower() not in ("call", "put"):
+            raise ValidationError(f"option_type must be 'call' or 'put'; got {option_type!r}.")
         from .rough_vol_iqae import _norm_cdf
 
         s = np.asarray(spots, dtype=np.float64)
@@ -3896,6 +3926,8 @@ class MultiAssetBasketPricer:
         """
         Price an arithmetic multi-asset basket option via Sobol QMC + Geometric Control Variate.
         """
+        if not isinstance(option_type, str) or option_type.lower() not in ("call", "put"):
+            raise ValidationError(f"option_type must be 'call' or 'put'; got {option_type!r}.")
         try:
             from scipy.stats import norm, qmc
         except ImportError as exc:

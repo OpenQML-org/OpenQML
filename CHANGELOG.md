@@ -2,15 +2,18 @@
 
 ## 0.76.3
 
-- Preserve full-graph geometry optimizer updates when estimating workspace without a precomputed size.
-
-- Keep compute-kernel detection compatible with legacy PyTorch Dynamo full-graph compilation.
-- Admit parameterized JAX circuits during workload planning while requiring bound parameters for direct execution.
-
-- Correct circuit-lowering, wire-mapping, observable, and SDK conversion edge cases.
-- Fix native simulation, tensor-network, distributed readout, and device-dispatch paths.
-- Preserve derivative and dtype behavior across PyTorch and JAX, and validate invalid or degenerate inputs in finance and model APIs.
-- Restore model factory imports through `openqml.models` and add regression coverage for the fixes.
+- Fix native simulation and tensor-network readouts, including MPS discarded-weight reporting,
+  batched Pauli phases, mixed-precision CUDA angles, and noisy trajectory sampling.
+- Apply autocast to PyTorch MPS readouts while retaining master-weight gradient dtypes. Keep
+  JAX polar derivatives finite at repeated singular values in both differentiation modes.
+- Keep graph input checks and geometry workspace estimates traceable in older PyTorch. Plan
+  parameterized JAX circuits and check that direct execution receives bound parameters.
+- Correct controlled-gate lowering, OpenQASM custom gate modifiers, QIR measurement outputs,
+  and boundary cases in Clifford synthesis and pulse scheduling.
+- Stabilize Black–Scholes prices, volatility and credit calculations, and portfolio risk
+  estimates at extreme or degenerate inputs.
+- Keep raw expression graphs compatible with binding and substitution, and restore model
+  factory imports from `openqml.models`.
 
 ## 0.76.2
 

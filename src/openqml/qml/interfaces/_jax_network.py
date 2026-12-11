@@ -19,8 +19,19 @@ from ..execution import (
 )
 from ..training import DepthSchedule, StagewiseOptimizer, _batch_rows, select_network_input
 from ._jax_backend import JAXNativeBackend
-from ._jax_hybrid import _dtype
 from ._jax_training import make_train_step
+
+_LOW_PRECISION = {jnp.dtype("float16"), jnp.dtype("bfloat16")}
+_SUPPORTED_DTYPES = _LOW_PRECISION | {jnp.dtype("float32"), jnp.dtype("float64")}
+
+
+def _network_dtype(dtype):
+    resolved = jnp.dtype(dtype)
+    if resolved not in _SUPPORTED_DTYPES:
+        raise ValidationError("Hybrid model weights require a supported real floating dtype.")
+    if resolved == jnp.float64 and not jax.config.x64_enabled:
+        raise ValidationError("Enable JAX x64 before requesting float64 parameters.")
+    return resolved
 
 
 def _checkpoint(function, *args):
@@ -86,7 +97,7 @@ class HybridNetwork:
 
     def init(self, key, *, dtype=None):
         dtype = jnp.asarray(0.0).dtype if dtype is None else dtype
-        _dtype(dtype)
+        dtype = _network_dtype(dtype)
         keys = jax.random.split(key, len(self.architecture.parameters))
         return {
             p.name: self.architecture.initialize_one(
@@ -180,13 +191,25 @@ class HybridNetwork:
             )
             local = {name: values[name] for name in names}
 
+            def evaluate_quantum(w, features, **scan_options):
+                w_arr, x_arr = jnp.asarray(w), jnp.asarray(features)
+                out_dtype = x_arr.dtype
+                if w_arr.dtype in _LOW_PRECISION or x_arr.dtype in _LOW_PRECISION:
+                    result = layer(
+                        w_arr.astype(jnp.float32), x_arr.astype(jnp.float32), **scan_options
+                    )
+                    if isinstance(result, tuple):
+                        return (result[0].astype(out_dtype),) + result[1:]
+                    return result.astype(out_dtype)
+                return layer(w, features, **scan_options)
+
             def block(weights, features):
                 return self.architecture.block(
                     index,
                     weights,
                     features,
                     backend="jax",
-                    quantum_evaluator=layer,
+                    quantum_evaluator=evaluate_quantum,
                     context=context,
                 )
 
@@ -196,16 +219,28 @@ class HybridNetwork:
                 else block(local, x)
             )
 
+        target_dtype = jnp.asarray(parameters["stem_weight"]).dtype
+        promote = target_dtype in _LOW_PRECISION
+        work_dtype = jnp.float32 if promote else target_dtype
+        work_parameters = (
+            jax.tree_util.tree_map(
+                lambda v: (
+                    jnp.asarray(v).astype(work_dtype)
+                    if jnp.issubdtype(jnp.asarray(v).dtype, jnp.floating)
+                    else v
+                ),
+                parameters,
+            )
+            if promote
+            else parameters
+        )
+
         def feature(value):
             array = jnp.asarray(value)
-            return (
-                array.astype(parameters["stem_weight"].dtype)
-                if jnp.issubdtype(array.dtype, jnp.floating)
-                else array
-            )
+            return array.astype(work_dtype) if jnp.issubdtype(array.dtype, jnp.floating) else array
 
-        return self.architecture.evaluate(
-            parameters,
+        result = self.architecture.evaluate(
+            work_parameters,
             jax.tree_util.tree_map(feature, inputs),
             backend="jax",
             active_depth=self.active_depth,
@@ -213,6 +248,12 @@ class HybridNetwork:
             state=state,
             return_state=return_state,
         )
+        if not promote:
+            return result
+        if return_state:
+            output, next_state = result
+            return output.astype(target_dtype), next_state
+        return result.astype(target_dtype)
 
     def optimizer(self, optimizer):
         return StagewiseOptimizer(self.architecture, optimizer, self.active_depth)

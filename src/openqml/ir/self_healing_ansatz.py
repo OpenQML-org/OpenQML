@@ -429,7 +429,8 @@ class SelfHealingAnsatzCompiler:
             seed=seed_val,
         )
         eff_rank, num_rank, qfim_trace = _spectral_effective_rank(eigs, self.qfim_tol)
-        rank_ratio = float(np.clip(eff_rank / num_params, 0.0, 1.0))
+        spec_dim = max(int(eigs.size), 1)
+        rank_ratio = float(np.clip(eff_rank / spec_dim, 0.0, 1.0))
 
         # Composite barren-plateau risk score in [0, 1]:
         #   1) Vanishing gradient signal (dominant factor)

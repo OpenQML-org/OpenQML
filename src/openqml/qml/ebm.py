@@ -638,8 +638,14 @@ def quantum_score_matching_loss(
 
     torch = _lazy_torch()
     if torch is not None and isinstance(x, torch.Tensor):
-        if x.ndim != 2:
-            raise ValidationError("x must be a 2D tensor of shape (B, d).")
+        if not x.is_floating_point():
+            raise ValidationError("x must be a floating-point tensor.")
+        if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
+            raise ValidationError("x must be a non-empty 2D tensor of shape (B >= 1, d >= 1).")
+        is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
+        if not torch.jit.is_tracing() and not is_compiling:
+            if not bool(torch.isfinite(x).all().item()):
+                raise ValidationError("x contains NaN or Inf.")
         b, d = x.shape
         gen = None
         if seed is not None:
@@ -655,8 +661,13 @@ def quantum_score_matching_loss(
 
     jax, jnp = _lazy_jax()
     if jax is not None and isinstance(x, (jax.Array, jax.core.Tracer)):
-        if x.ndim != 2:
-            raise ValidationError("x must be a 2D array of shape (B, d).")
+        if not jnp.issubdtype(x.dtype, jnp.floating):
+            raise ValidationError("x must be a floating-point array.")
+        if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
+            raise ValidationError("x must be a non-empty 2D array of shape (B >= 1, d >= 1).")
+        if not isinstance(x, jax.core.Tracer):
+            if not bool(jnp.all(jnp.isfinite(x))):
+                raise ValidationError("x contains NaN or Inf.")
         b, d = x.shape
         key = jax.random.PRNGKey(0 if seed is None else int(seed))
         eps = jax.random.normal(key, (b, n_noise, d), dtype=x.dtype)
