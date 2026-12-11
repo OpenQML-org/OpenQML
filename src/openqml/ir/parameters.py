@@ -44,8 +44,13 @@ def _namespace(value):
     return np
 
 
+_SCALAR_FAST_TYPES = (float, int, np.float64, np.float32, np.int64, np.int32)
+_NUMPY_OR_SCALAR_TYPES = (float, int, np.float64, np.float32, np.int64, np.int32, np.ndarray)
+
+
 def _checked(value):
-    if type(value) is int or type(value) is float:
+    t = type(value)
+    if t is float or t is int:
         try:
             finite = isfinite(value)
         except (OverflowError, ValueError) as exc:
@@ -53,21 +58,43 @@ def _checked(value):
         if not finite:
             raise ValidationError("Parameter expression is undefined over finite real values.")
         return value
-    if isinstance(value, (bool, complex, str, bytes)):
-        raise ValidationError("Parameter expressions require real numeric scalars or arrays.")
-    if isinstance(value, Real) and not isinstance(value, np.generic):
-        real(value)
-        return value
-    if isinstance(value, (Real, np.ndarray, np.generic)):
-        dtype = getattr(value, "dtype", None)
-        if dtype is not None and dtype.kind not in "iuf":
-            raise ValidationError("Parameter expressions require real numeric scalars or arrays.")
-        try:
-            finite = np.all(np.isfinite(value))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValidationError("Parameter expressions require real numeric values.") from exc
-        if not finite:
+    if t is np.float64 or t is np.float32:
+        if not isfinite(float(value)):
             raise ValidationError("Parameter expression is undefined over finite real values.")
+        return value
+    if t is np.int64 or t is np.int32:
+        return value
+    if (
+        t is bool
+        or t is complex
+        or t is str
+        or t is bytes
+        or isinstance(value, (bool, complex, str, bytes))
+    ):
+        raise ValidationError("Parameter expressions require real numeric scalars or arrays.")
+    if t is np.ndarray:
+        kind = value.dtype.kind
+        if kind not in "iuf":
+            raise ValidationError("Parameter expressions require real numeric scalars or arrays.")
+        if kind == "f":
+            if value.ndim == 0:
+                if not isfinite(float(value.item())):
+                    raise ValidationError(
+                        "Parameter expression is undefined over finite real values."
+                    )
+            elif not bool(np.isfinite(value).all()):
+                raise ValidationError("Parameter expression is undefined over finite real values.")
+        return value
+    if isinstance(value, np.floating):
+        if not isfinite(float(value)):
+            raise ValidationError("Parameter expression is undefined over finite real values.")
+        return value
+    if isinstance(value, np.integer):
+        return value
+    if isinstance(value, np.generic):
+        raise ValidationError("Parameter expressions require real numeric scalars or arrays.")
+    if isinstance(value, Real):
+        real(value)
         return value
     from ..compute.kernel import _array_backend, _jax_tracing, _torch_capturing
 
@@ -93,7 +120,12 @@ def _broadcast_operands(left, right):
     # Operands have already passed _checked. Scalars broadcast to every shape;
     # every other admitted value is an array. Avoid hasattr on native tensors,
     # which breaks fullgraph capture in older Dynamo versions.
-    if isinstance(left, (Real, np.generic)) or isinstance(right, (Real, np.generic)):
+    if (
+        type(left) in _SCALAR_FAST_TYPES
+        or type(right) in _SCALAR_FAST_TYPES
+        or isinstance(left, (Real, np.generic))
+        or isinstance(right, (Real, np.generic))
+    ):
         return
     from ..compute.kernel import _broadcast_shape
 
@@ -150,7 +182,7 @@ def _tree_profile(value, profile=None):
 
 
 def _native_scalar(value, like):
-    if not isinstance(value, (int, float, np.generic)):
+    if type(like) in _NUMPY_OR_SCALAR_TYPES or not isinstance(value, (int, float, np.generic)):
         return value
     from ..compute.kernel import _array_backend
 
@@ -166,19 +198,39 @@ class _ParameterColumns(dict):
 
 
 def _leaf_value(value, bindings):
-    if type(bindings) is _ParameterColumns and value.constant == 0 and len(value.terms) == 1:
-        name, coefficient = value.terms[0]
-        if coefficient == 1 and name in bindings:
+    terms = value.terms
+    if not terms:
+        return value.constant
+    if len(terms) == 1 and value.constant == 0.0:
+        name, coefficient = terms[0]
+        if name not in bindings:
+            raise ValidationError(f"Missing parameter binding: {name}.")
+        if type(bindings) is _ParameterColumns and coefficient == 1.0:
             return bindings[name]
-    result = None if value.constant == 0 and value.terms else value.constant
-    for name, coefficient in value.terms:
+        bound = _checked(bindings[name])
+        if coefficient == 1.0:
+            return bound
+        tb = type(bound)
+        if tb is float or tb is int or tb is np.float64 or tb is np.float32:
+            res = coefficient * bound
+            if not isfinite(float(res)):
+                raise ValidationError("Parameter expression is undefined over finite real values.")
+            return res
+        try:
+            return _checked(_native_scalar(coefficient, bound) * bound)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValidationError(
+                f"Parameter binding {name!r} cannot be evaluated as broadcastable real values."
+            ) from exc
+    result = None if value.constant == 0.0 else value.constant
+    for name, coefficient in terms:
         if name not in bindings:
             raise ValidationError(f"Missing parameter binding: {name}.")
         bound = _checked(bindings[name])
         if result is not None:
             _broadcast_operands(result, bound)
         try:
-            term = bound if coefficient == 1 else _native_scalar(coefficient, bound) * bound
+            term = bound if coefficient == 1.0 else _native_scalar(coefficient, bound) * bound
             result = term if result is None else _native_scalar(result, term) + term
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValidationError(
@@ -406,6 +458,8 @@ class Expression:
                 "_raw_constants",
                 self._parameter_free or any(v._raw_constants for v in self.args),
             )
+            if self._parameter_free:
+                real(self.evaluate({}))
             return
         if self.args:
             raise ValidationError("Affine expressions cannot contain graph arguments.")
@@ -488,7 +542,8 @@ class Expression:
         return self.op is None
 
     def evaluate(self, bindings: Mapping[str, Any]):
-        _require_mapping(bindings)
+        if type(bindings) is not dict and type(bindings) is not _ParameterColumns:
+            _require_mapping(bindings)
         if self.op is None:
             return _leaf_value(self, bindings)
         if all(arg.op is None for arg in self.args):

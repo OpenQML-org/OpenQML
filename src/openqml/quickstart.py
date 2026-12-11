@@ -367,7 +367,7 @@ def embed_quantum_layer(
     if not isinstance(model, torch.nn.Module):
         raise ValidationError(f"Expected a torch.nn.Module; got {type(model).__name__}.")
 
-    if isinstance(model, torch.nn.Linear) and target_layer is None:
+    if isinstance(model, torch.nn.Linear) and (target_layer is None or target_layer is model):
         replacement = _make_torch_dropin_module(
             model.in_features,
             model.out_features,

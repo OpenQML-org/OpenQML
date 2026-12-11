@@ -20,6 +20,13 @@ from ..sim.pauli_prop import PauliPropagationPlan
 from .adjoint import adjoint_vjp
 
 
+def _as_real_numpy(value: Any, name: str = "theta") -> np.ndarray:
+    raw = np.asarray(value)
+    if raw.dtype.kind not in "iuf":
+        raise ValidationError(f"{name} must contain real numeric values, got dtype {raw.dtype}.")
+    return np.asarray(raw, dtype=np.float64)
+
+
 @lru_cache(maxsize=1)
 def _get_torch_qnode_function():
     import torch
@@ -125,7 +132,7 @@ class CrossFrameworkQNode:
         return len(self.observables)
 
     def _binding(self, theta: np.ndarray) -> dict[str, float]:
-        arr = np.asarray(theta, dtype=np.float64).reshape(-1)
+        arr = _as_real_numpy(theta, "theta").reshape(-1)
         if arr.shape[0] != self.n_params:
             raise ValidationError(f"Expected {self.n_params} parameters, got {arr.shape[0]}.")
         return {name: float(val) for name, val in zip(self.param_names, arr, strict=False)}
@@ -158,7 +165,16 @@ class CrossFrameworkQNode:
         return np.asarray(expectations(bound, self.observables), dtype=np.float64)
 
     def _eval_numpy(self, theta: Any) -> np.ndarray:
-        arr = np.asarray(theta, dtype=np.float64)
+        arr = _as_real_numpy(theta, "theta")
+        if self.n_params == 0:
+            if arr.ndim == 0:
+                raise ValidationError("Expected 0 parameters, got a 0-D scalar.")
+            if arr.shape[-1] != 0:
+                raise ValidationError(
+                    f"Expected trailing dimension 0 parameters, got shape {arr.shape}."
+                )
+            single = self._eval_single(np.empty(0, dtype=np.float64))
+            return np.broadcast_to(single, arr.shape[:-1] + (self.n_outputs,)).copy()
         if arr.ndim <= 1:
             return self._eval_single(arr)
         if arr.shape[-1] != self.n_params:
@@ -193,8 +209,8 @@ class CrossFrameworkQNode:
         """Compute exact vector-Jacobian product d(cotangent . f(theta))/dtheta matching
         theta.shape.
         """
-        th_raw = np.asarray(theta, dtype=np.float64)
-        cot_raw = np.asarray(cotangent, dtype=np.float64)
+        th_raw = _as_real_numpy(theta, "theta")
+        cot_raw = _as_real_numpy(cotangent, "cotangent")
         if th_raw.ndim >= 2:
             if th_raw.shape[-1] != self.n_params:
                 raise ValidationError(
@@ -256,7 +272,7 @@ class CrossFrameworkQNode:
 
         from ..ir.core import Operation
         from ..ir.parameters import Expression
-        from .gradients import _CONTROL_SHIFTS, _TWO_SHIFTS
+        from .gradients import _recipe
 
         mapping = self._binding(th)
         name_to_idx = {name: i for i, name in enumerate(self.param_names)}
@@ -288,7 +304,6 @@ class CrossFrameworkQNode:
         for op_idx, op in enumerate(ops):
             if not op.params:
                 continue
-            recipe = _CONTROL_SHIFTS if op.name in {"crx", "cry", "crz"} else _TWO_SHIFTS
             base_vals = tuple(
                 float(pr.evaluate(mapping)) if isinstance(pr, Expression) else float(pr)
                 for pr in op.params
@@ -297,10 +312,12 @@ class CrossFrameworkQNode:
                 if not isinstance(param, Expression) or not param.parameters:
                     continue
                 val0 = base_vals[p_pos]
+                recipe, absolute = _recipe(op.name, val0)
                 d_gate = 0.0
                 for delta, weight in recipe:
                     shifted = tuple(
-                        val0 + delta if k == p_pos else base_vals[k] for k in range(len(base_vals))
+                        (delta if absolute else val0 + delta) if k == p_pos else base_vals[k]
+                        for k in range(len(base_vals))
                     )
                     c_s = base_bound.replace_operation(
                         (op_idx,),
@@ -351,8 +368,35 @@ class CrossFrameworkQNode:
         qnode = self
 
         if self.n_params == 0:
-            const = torch.as_tensor(self(np.zeros(0)), dtype=theta.dtype, device=theta.device)
-            return const + 0.0 * theta.sum()
+            if theta.ndim == 0:
+                raise ValidationError(
+                    "Expected trailing dimension 0 parameters, got a 0-D scalar tensor."
+                )
+            if theta.shape[-1] != 0:
+                raise ValidationError(
+                    f"Expected trailing dimension 0 parameters, got shape {tuple(theta.shape)}."
+                )
+            const = torch.as_tensor(
+                self._eval_numpy(np.empty(0, dtype=np.float64)),
+                dtype=theta.dtype,
+                device=theta.device,
+            )
+            out_shape = theta.shape[:-1] + (self.n_outputs,)
+            return torch.broadcast_to(const, out_shape) + 0.0 * theta.sum()
+
+        if theta.ndim == 0:
+            if self.n_params == 1:
+                theta = theta.unsqueeze(0)
+            else:
+                raise ValidationError(
+                    f"Expected trailing dimension {self.n_params} parameters, "
+                    "got a 0-D scalar tensor."
+                )
+        elif theta.shape[-1] != self.n_params:
+            raise ValidationError(
+                f"Expected trailing dimension {self.n_params} parameters, "
+                f"got shape {tuple(theta.shape)}."
+            )
 
         if (
             self.backend == "statevector"
@@ -395,11 +439,22 @@ class CrossFrameworkQNode:
         class _CrossFrameworkTorchModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                init = (
-                    np.zeros(qnode.n_params, dtype=np.float64)
-                    if init_params is None
-                    else np.asarray(init_params, dtype=np.float64)
-                )
+                if init_params is None:
+                    init = np.zeros(qnode.n_params, dtype=np.float64)
+                else:
+                    raw_val = (
+                        init_params.detach().cpu().numpy()
+                        if isinstance(init_params, torch.Tensor)
+                        else init_params
+                    )
+                    init = _as_real_numpy(raw_val, "init_params")
+                    if init.shape != (qnode.n_params,):
+                        raise ValidationError(
+                            f"Expected init_params with shape ({qnode.n_params},), "
+                            f"got shape {init.shape}."
+                        )
+                    if not np.all(np.isfinite(init)):
+                        raise ValidationError("init_params must contain finite real values.")
                 self.theta = nn.Parameter(torch.tensor(init, dtype=torch.float64))
 
             def forward(self, x: torch.Tensor | None = None) -> torch.Tensor:

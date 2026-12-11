@@ -40,11 +40,11 @@ __all__ = (
 
 
 def _torch_compiling():
-    torch = sys.modules.get("torch")
-    if torch is None:
+    dynamo = sys.modules.get("torch._dynamo")
+    if dynamo is None:
         return False
     try:
-        if not torch._dynamo.is_compiling():
+        if not dynamo.is_compiling():
             return False
     except AttributeError:
         return False
@@ -386,6 +386,8 @@ def _linalg_value(value, xp, backend):
             return value.float()
         if hasattr(xp, "complex32") and value.dtype == xp.complex32:
             return value.to(xp.complex64)
+        if not (value.dtype.is_floating_point or value.dtype.is_complex):
+            return value.to(xp.float64)
         return value
     if backend in {"numpy", "jax"} and (
         value.dtype == xp.float16 or (backend == "jax" and value.dtype == xp.bfloat16)
@@ -755,9 +757,7 @@ class ComputeKernel:
         def apply(rhs):
             rhs = _linalg_value(rhs, xp, backend)
             vector = rhs.ndim == 1 or (
-                tuple(rhs.shape) == tuple(matrix.shape[:-1])
-                if backend == "torch"
-                else rhs.ndim == lu.ndim - 1 and rhs.shape[-1] == lu.shape[-1]
+                backend == "torch" and tuple(rhs.shape) == tuple(matrix.shape[:-1])
             )
             core = 1 if vector else 2
             if rhs.ndim < core or rhs.shape[-core] != matrix.shape[-1]:
@@ -779,7 +779,8 @@ class ComputeKernel:
             else:
                 from jax.scipy.linalg import lu_solve
 
-                result = lu_solve((lu, pivots), rhs)
+                rhs_eff = xp.broadcast_to(rhs, batch + tuple(rhs.shape[-2:]))
+                result = lu_solve((lu, pivots), rhs_eff)
             if vector:
                 result = result[..., 0]
             return self.finite(result, xp=xp, backend=backend)

@@ -274,12 +274,20 @@ class MPSQuantumLayer(nn.Module):
     max_bond_dimension: int = 32
     max_discarded_weight: float | None = None
     init_strategy: str = "gaussian"
-    seed: int = 0
+    seed: int | None = None
     dtype: object = jnp.float32
 
     @nn.compact
     def __call__(self, inputs):
-        from ..init_strategies import gaussian_small_angle_init, identity_block_init
+        import math
+
+        import jax
+
+        from ..init_strategies import (
+            _circuit_depth_estimate,
+            gaussian_small_angle_init,
+            identity_block_init,
+        )
         from ..mps_layer import jax_mps_layer
 
         _dtype(self.dtype)
@@ -292,17 +300,35 @@ class MPSQuantumLayer(nn.Module):
             max_discarded_weight=self.max_discarded_weight,
         )
 
-        def _init_weights(_key):
+        def _init_weights(key):
+            if self.seed is not None:
+                if self.init_strategy == "identity_block":
+                    raw = identity_block_init(self.circuit, seed=self.seed)
+                else:
+                    raw = gaussian_small_angle_init(self.circuit, seed=self.seed)
+                name_to_val = dict(zip(self.circuit.parameters, raw, strict=False))
+                vec = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
+                return jnp.asarray(vec, dtype=self.dtype)
             if self.init_strategy == "identity_block":
-                raw = identity_block_init(self.circuit, seed=self.seed)
-            else:
-                raw = gaussian_small_angle_init(self.circuit, seed=self.seed)
-            name_to_val = dict(zip(self.circuit.parameters, raw, strict=False))
-            vec = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
-            return jnp.asarray(vec, dtype=self.dtype)
+                eff_seed = int(jax.random.randint(key, (), 0, 2**31 - 1, dtype=jnp.int32))
+                raw = identity_block_init(self.circuit, seed=eff_seed)
+                name_to_val = dict(zip(self.circuit.parameters, raw, strict=False))
+                vec = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
+                return jnp.asarray(vec, dtype=self.dtype)
+            l_eff = _circuit_depth_estimate(self.circuit, len(self.circuit.parameters))
+            sigma = float(min(math.pi, max(1e-6, 1.0 / math.sqrt(max(1, l_eff)))))
+            return jax.random.normal(key, (len(self.weight_parameters),), dtype=self.dtype) * sigma
 
         weights = self.param("weights", _init_weights)
-        return apply_fn(jnp.asarray(inputs, dtype=self.dtype), weights)
+        x = jnp.asarray(inputs, dtype=self.dtype)
+        if x.ndim == 0:
+            raise ValidationError("Expected input tensor of shape (..., in_features).")
+        if x.ndim > 2:
+            batch_shape = x.shape[:-1]
+            flat_x = x.reshape((-1, x.shape[-1]))
+            flat_out = apply_fn(flat_x, weights)
+            return flat_out.reshape((*batch_shape, flat_out.shape[-1]))
+        return apply_fn(x, weights)
 
 
 class DataReuploadingLayer(nn.Module):
@@ -315,15 +341,20 @@ class DataReuploadingLayer(nn.Module):
     entangler: str = "rzz"
     trainable_frequencies: bool = True
     init_strategy: str = "gaussian"
-    seed: int = 0
+    seed: int | None = None
     dtype: object = jnp.float32
 
     @nn.compact
     def __call__(self, inputs):
+        import math
+
+        import jax
+
         from ..fourier import jax_reuploading_layer
+        from ..init_strategies import _circuit_depth_estimate, identity_block_init
 
         _dtype(self.dtype)
-        init_w, apply_fn, _ = jax_reuploading_layer(
+        init_w, apply_fn, meta = jax_reuploading_layer(
             self.num_qubits,
             self.input_dim,
             num_layers=self.num_layers,
@@ -331,9 +362,32 @@ class DataReuploadingLayer(nn.Module):
             entangler=self.entangler,
             trainable_frequencies=self.trainable_frequencies,
             init_strategy=self.init_strategy,
-            seed=self.seed,
+            seed=0 if self.seed is None else self.seed,
         )
-        weights = self.param("weights", lambda _key: jnp.asarray(init_w, dtype=self.dtype))
+
+        def _init_weights(key):
+            if self.seed is not None:
+                return jnp.asarray(init_w, dtype=self.dtype)
+            circuit = meta["circuit"]
+            weight_names = meta["weight_params"]
+            freq_names = meta["frequency_params"]
+            if self.init_strategy == "identity_block":
+                eff_seed = int(jax.random.randint(key, (), 0, 2**31 - 1, dtype=jnp.int32))
+                raw = identity_block_init(circuit, seed=eff_seed)
+                name_to_val = dict(zip(circuit.parameters, raw, strict=False))
+                vec = [float(name_to_val.get(wn, 0.0)) for wn in weight_names] + [1.0] * len(
+                    freq_names
+                )
+                return jnp.asarray(vec, dtype=self.dtype)
+            l_eff = _circuit_depth_estimate(circuit, len(circuit.parameters))
+            sigma = float(min(math.pi, max(1e-6, 1.0 / math.sqrt(max(1, l_eff)))))
+            w_part = jax.random.normal(key, (len(weight_names),), dtype=self.dtype) * sigma
+            if freq_names:
+                f_part = jnp.ones((len(freq_names),), dtype=self.dtype)
+                return jnp.concatenate((w_part, f_part), axis=0)
+            return w_part
+
+        weights = self.param("weights", _init_weights)
         return apply_fn(jnp.asarray(inputs, dtype=self.dtype), weights)
 
 

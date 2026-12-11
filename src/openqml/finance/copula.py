@@ -119,9 +119,14 @@ class QuantumCopulaPlan:
         n_total = n_assets * qubits_per_asset
         if n_total > 14:
             raise ValidationError("Exact statevector QCBM Copula supports up to 14 total qubits.")
-        if not config.bandwidth_multipliers or any(
-            _check_real_scalar(m, "bandwidth_multipliers") <= 0.0
-            for m in config.bandwidth_multipliers
+        try:
+            bw_mults = tuple(config.bandwidth_multipliers)
+        except TypeError as exc:
+            raise ValidationError(
+                "bandwidth_multipliers must be non-empty with finite positive values."
+            ) from exc
+        if not bw_mults or any(
+            _check_real_scalar(m, "bandwidth_multipliers") <= 0.0 for m in bw_mults
         ):
             raise ValidationError(
                 "bandwidth_multipliers must be non-empty with finite positive values."
@@ -264,11 +269,18 @@ class QuantumCopulaPlan:
             raise ValidationError(f"u_samples must have shape (M >= 1, {self.config.n_assets}).")
         if not np.all(np.isfinite(U)):
             raise ValidationError("u_samples must contain only finite values.")
-        m = U.shape[0]
-        low = (U <= q_val).astype(np.float64)
-        high = (U >= 1.0 - q_val).astype(np.float64)
-        lam_l = np.clip((low.T @ low) / (m * q_val), 0.0, 1.0)
-        lam_u = np.clip((high.T @ high) / (m * q_val), 0.0, 1.0)
+        if np.any(U < 0.0) or np.any(U > 1.0):
+            raise ValidationError("u_samples must lie within [0.0, 1.0].")
+        q_lo = np.quantile(U, q_val, axis=0)
+        q_hi = np.quantile(U, 1.0 - q_val, axis=0)
+        low = (U <= q_lo).astype(np.float64)
+        high = (U >= q_hi).astype(np.float64)
+        cnt_l = np.sum(low, axis=0)
+        cnt_u = np.sum(high, axis=0)
+        denom_l = np.sqrt(np.maximum(np.outer(cnt_l, cnt_l), 1.0))
+        denom_u = np.sqrt(np.maximum(np.outer(cnt_u, cnt_u), 1.0))
+        lam_l = np.clip((low.T @ low) / denom_l, 0.0, 1.0)
+        lam_u = np.clip((high.T @ high) / denom_u, 0.0, 1.0)
         np.fill_diagonal(lam_l, 1.0)
         np.fill_diagonal(lam_u, 1.0)
         return lam_l, lam_u

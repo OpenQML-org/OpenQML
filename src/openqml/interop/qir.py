@@ -130,8 +130,10 @@ def export_qir(
         label_counter += 1
         return f"{prefix}_{label_counter}"
 
+    seen_measure = False
+
     def _emit_ops(ops: tuple[Operation, ...]) -> None:
-        nonlocal result_count
+        nonlocal result_count, seen_measure
         for op in ops:
             name = op.name
             if op.kraus is not None:
@@ -147,6 +149,22 @@ def export_qir(
                 raise ValidationError(
                     f"Operation {name!r} with control blocks is not supported in QIR export."
                 )
+            if profile == "base":
+                if name == "reset":
+                    raise ValidationError(
+                        "Operation 'reset' is not supported in QIR base profile; "
+                        "use profile='adaptive'."
+                    )
+                if seen_measure and (
+                    name in _QIR_1Q_MAP
+                    or name in _QIR_ROT_MAP
+                    or name == "p"
+                    or name in _QIR_2Q_MAP
+                ):
+                    raise ValidationError(
+                        f"Quantum operation {name!r} after measurement is not supported in "
+                        "QIR base profile; use profile='adaptive'."
+                    )
             if name == "id":
                 body.append("  ; id")
             elif name in _QIR_1Q_MAP:
@@ -168,6 +186,7 @@ def export_qir(
                 decls.add(f"declare void @{fn}(%Qubit*, %Qubit*)")
                 body.append(f"  call void @{fn}({_qptr(op.qubits[0])}, {_qptr(op.qubits[1])})")
             elif name == "measure":
+                seen_measure = True
                 decls.add("declare void @__quantum__qis__mz__body(%Qubit*, %Result*)")
                 cbit = op.clbits[0] if op.clbits else result_count
                 result_count = max(result_count, cbit + 1)

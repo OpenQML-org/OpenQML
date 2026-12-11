@@ -108,11 +108,29 @@ def born_fisher_matrix(
         raise ValidationError(f"weights must be a finite vector of length {d}.")
     if not np.all(np.isfinite(x_arr)):
         raise ValidationError("inputs must contain only finite real values.")
+    if (
+        isinstance(eps, (bool, np.bool_))
+        or not isinstance(eps, (int, float, np.number))
+        or not math.isfinite(float(eps))
+        or float(eps) <= 0.0
+    ):
+        raise ValidationError(f"eps must be a finite positive real number; got {eps!r}.")
+    if (
+        isinstance(prob_floor, (bool, np.bool_))
+        or not isinstance(prob_floor, (int, float, np.number))
+        or not math.isfinite(float(prob_floor))
+        or float(prob_floor) <= 0.0
+    ):
+        raise ValidationError(
+            f"prob_floor must be a finite positive real number; got {prob_floor!r}."
+        )
+    eps_f = float(eps)
+    prob_floor_f = float(prob_floor)
 
     n_samples = x_arr.shape[0]
     n_outcomes = 1 << int(circuit.num_qubits)
     fim = np.zeros((d, d), dtype=np.float64)
-    inv_2eps = 0.5 / float(eps)
+    inv_2eps = 0.5 / eps_f
 
     for b in range(n_samples):
         base_bind = {name: float(val) for name, val in zip(in_names, x_arr[b], strict=False)}
@@ -123,10 +141,10 @@ def born_fisher_matrix(
         for k, wname in enumerate(w_names):
             bp = dict(base_bind)
             bm = dict(base_bind)
-            bp[wname] += eps
-            bm[wname] -= eps
+            bp[wname] += eps_f
+            bm[wname] -= eps_f
             jac[:, k] = (_born_probs(circuit, bp) - _born_probs(circuit, bm)) * inv_2eps
-        valid = p0 > prob_floor
+        valid = p0 > prob_floor_f
         if np.any(valid):
             inv_p = 1.0 / p0[valid]
             jv = jac[valid]  # (M, d)

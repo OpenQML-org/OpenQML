@@ -1015,6 +1015,10 @@ class QuantumOptimalExecutionPlanner:
             raise ValidationError(
                 "risk_aversion >= 0, lot_size > 0, and 0 < max_slice_fraction <= 1 required."
             )
+        if int(num_slices) * float(max_slice_fraction) < 1.0 - 1e-12:
+            raise ValidationError(
+                "Infeasible execution schedule: num_slices * max_slice_fraction must be >= 1.0."
+            )
         self.total_shares = float(total_shares)
         self.num_slices = int(num_slices)
         self.horizon = float(horizon)
@@ -1076,10 +1080,13 @@ class QuantumOptimalExecutionPlanner:
         if total_lots < 1:
             total_lots = 1
         eff_lot = self.total_shares / float(total_lots)
-        max_lots_per_slice = max(
-            int(math.ceil(total_lots / self.num_slices)),
-            int(math.floor(self.max_slice_fraction * total_lots)),
-        )
+        max_lots_per_slice = int(math.floor(self.max_slice_fraction * total_lots + 1e-12))
+        if self.num_slices * max_lots_per_slice < total_lots:
+            raise ValidationError(
+                f"Infeasible discrete lot schedule: num_slices ({self.num_slices}) * "
+                f"max_lots_per_slice ({max_lots_per_slice}) < total_lots ({total_lots}) "
+                f"for max_slice_fraction={self.max_slice_fraction}."
+            )
         bits_per_slice = max(1, int(math.ceil(math.log2(max_lots_per_slice + 1))))
         num_qubits_qubo = self.num_slices * bits_per_slice
 
@@ -1572,6 +1579,25 @@ class HierarchicalRiskParityAllocator:
     """
 
     @staticmethod
+    def _validate_covariance(cov: np.ndarray) -> np.ndarray:
+        c = np.asarray(cov, dtype=np.float64)
+        if c.ndim != 2 or c.shape[0] != c.shape[1] or c.shape[0] < 1:
+            raise ValidationError("cov must be a non-empty 2D square matrix.")
+        if not np.all(np.isfinite(c)):
+            raise ValidationError("cov must contain only finite values.")
+        if not np.allclose(c, c.T, rtol=1e-6, atol=1e-8):
+            raise ValidationError("cov must be symmetric.")
+        c = 0.5 * (c + c.T)
+        if np.any(np.diag(c) < 0.0):
+            raise ValidationError("cov diagonal variances must be non-negative.")
+        min_eig = float(np.min(np.linalg.eigvalsh(c)))
+        if min_eig < -1e-10:
+            raise ValidationError(
+                f"cov must be positive semidefinite (min eigenvalue {min_eig:.3e} < -1e-10)."
+            )
+        return c
+
+    @staticmethod
     def _audit_portfolio(cov: np.ndarray, weights: np.ndarray, method: str) -> dict[str, Any]:
         w = np.asarray(weights, dtype=np.float64)
         port_var = float(w @ cov @ w)
@@ -1601,9 +1627,13 @@ class HierarchicalRiskParityAllocator:
         except ImportError as exc:
             raise dependency_error("scipy", "finance") from exc
 
-        c = np.asarray(cov, dtype=np.float64)
-        c = 0.5 * (c + c.T)
+        c = self._validate_covariance(cov)
         n = int(c.shape[0])
+        if n == 1:
+            w = np.array([1.0], dtype=np.float64)
+            res = self._audit_portfolio(c, w, "hrp")
+            res["seriation_order"] = [0]
+            return res
         vols = np.sqrt(np.maximum(np.diag(c), 1e-18))
         corr = np.clip(c / np.outer(vols, vols), -1.0, 1.0)
         np.fill_diagonal(corr, 1.0)
@@ -1656,28 +1686,45 @@ class HierarchicalRiskParityAllocator:
         tol: float = 1e-12,
     ) -> dict[str, Any]:
         """Compute exact convex Equal Risk Contribution (Spinu 2013) weights via damped Newton."""
-        c = np.asarray(cov, dtype=np.float64)
-        c = 0.5 * (c + c.T)
+        c = self._validate_covariance(cov)
         n = int(c.shape[0])
-        b = (
-            np.full(n, 1.0 / n, dtype=np.float64)
-            if risk_budgets is None
-            else np.asarray(risk_budgets, dtype=np.float64).reshape(n)
-        )
+        if risk_budgets is None:
+            b = np.full(n, 1.0 / n, dtype=np.float64)
+        else:
+            b = np.asarray(risk_budgets, dtype=np.float64)
+            if b.ndim != 1 or b.shape[0] != n:
+                raise ValidationError(f"risk_budgets must be a 1D array of length {n}.")
+            if not np.all(np.isfinite(b)) or np.any(b <= 0.0):
+                raise ValidationError("risk_budgets must be finite and strictly positive.")
         b = b / float(np.sum(b))
+
+        # Add a tiny Tikhonov ridge only when cov is singular or near-singular so the
+        # Newton-log-barrier subproblem remains strictly convex; audit on the original cov.
+        diag_scale = float(np.max(np.diag(c)))
+        min_eig = float(np.min(np.linalg.eigvalsh(c)))
+        if min_eig <= 1e-12 * max(diag_scale, 1.0):
+            ridge = max(1e-8 * diag_scale, 1e-12)
+            c_opt = c + ridge * np.eye(n, dtype=np.float64)
+        else:
+            c_opt = c
 
         # Solve strictly convex min_{y > 0} 0.5 y^T C y - sum_i b_i ln(y_i), then w = y / sum(y)
         # First-order optimality: (C y)_i - b_i / y_i = 0  <=>  y_i (C y)_i = b_i
-        y = 1.0 / np.sqrt(np.maximum(np.diag(c), 1e-18))
-        y = y / math.sqrt(max(float(y @ c @ y), 1e-18))
+        y = 1.0 / np.sqrt(np.maximum(np.diag(c_opt), 1e-18))
+        y = y / math.sqrt(max(float(y @ c_opt @ y), 1e-18))
 
+        eye_n = np.eye(n, dtype=np.float64)
         for _ in range(int(max_iter)):
-            cy = c @ y
+            cy = c_opt @ y
             grad = cy - b / y
             if float(np.max(np.abs(grad))) < tol:
                 break
-            hess = c + np.diag(b / (y * y))
-            step = np.linalg.solve(hess, -grad)
+            hess = c_opt + np.diag(b / (y * y))
+            try:
+                step = np.linalg.solve(hess, -grad)
+            except np.linalg.LinAlgError:
+                damp = max(1e-8 * float(np.max(np.abs(np.diag(hess)))), 1e-12)
+                step = np.linalg.solve(hess + damp * eye_n, -grad)
             # Backtracking line search preserving y > 0
             alpha = 1.0
             while np.any(y + alpha * step <= 0.0):
@@ -1685,7 +1732,7 @@ class HierarchicalRiskParityAllocator:
             f0 = 0.5 * float(y @ cy) - float(np.dot(b, np.log(y)))
             while alpha > 1e-12:
                 y_try = y + alpha * step
-                f_try = 0.5 * float(y_try @ (c @ y_try)) - float(np.dot(b, np.log(y_try)))
+                f_try = 0.5 * float(y_try @ (c_opt @ y_try)) - float(np.dot(b, np.log(y_try)))
                 if f_try <= f0 + 1e-4 * alpha * float(np.dot(grad, step)):
                     break
                 alpha *= 0.5

@@ -675,9 +675,18 @@ class QuantPortfolioOptimizer:
         n = mu.shape[0]
         if k == n:
             return np.arange(n, dtype=np.int64), "cardinality_full", None
+        wp = (
+            np.full(n, 1.0 / n, dtype=np.float64)
+            if w_prev is None
+            else np.asarray(w_prev, dtype=np.float64)
+        )
         q_mat = (0.5 * self.risk_aversion / (k * k)) * cov
         q_mat = 0.5 * (q_mat + q_mat.T)
         b_vec = -mu / float(k)
+        if self.turnover_penalty > 0.0:
+            # Linear turnover proxy: marginal cost of selecting asset i (w_i ~ 1/k)
+            # versus dropping it (w_i = 0, paying |wp_i| liquidation cost)
+            b_vec = b_vec + self.turnover_penalty * (np.abs((1.0 / float(k)) - wp) - np.abs(wp))
         problem = CardinalityProblem(q_mat, b_vec, k)
         ws = None
         if n <= 12:
@@ -696,30 +705,40 @@ class QuantPortfolioOptimizer:
         if ws is None:
             ws = warm_start_relaxation(problem)
         classical_support = np.sort(np.argsort(-ws.relaxed_weights)[:k])
-        if support.shape[0] != k:
-            return classical_support, "cardinality_classical_fallback", None
 
-        if not np.array_equal(support, classical_support):
-            wp = np.full(n, 1.0 / n, dtype=np.float64) if w_prev is None else w_prev
+        candidates: list[tuple[np.ndarray, str]] = []
+        if support.shape[0] == k:
+            candidates.append((support, mode_used))
+        if not any(np.array_equal(classical_support, c[0]) for c in candidates):
+            candidates.append((classical_support, "cardinality_classical_fallback"))
+        if self.turnover_penalty > 0.0:
+            prev_supp = np.sort(np.argsort(-wp)[:k])
+            if not any(np.array_equal(prev_supp, c[0]) for c in candidates):
+                candidates.append((prev_supp, "cardinality_classical_fallback"))
 
-            def _solve_and_obj(supp: np.ndarray) -> tuple[np.ndarray, float]:
-                mu_s = mu[supp]
-                cov_s = cov[np.ix_(supp, supp)]
-                w_s = self._solve_continuous_subspace(mu_s, cov_s, wp[supp])
-                obj = (
-                    0.5 * self.risk_aversion * float(w_s @ cov_s @ w_s)
-                    - float(np.dot(mu_s, w_s))
-                    + self.turnover_penalty * float(np.sum(np.abs(w_s - wp[supp])))
-                )
-                return w_s, obj
+        if len(candidates) == 1:
+            return candidates[0][0], candidates[0][1], None
 
-            w_cl, obj_cl = _solve_and_obj(classical_support)
-            w_q, obj_q = _solve_and_obj(support)
-            if obj_cl + 1e-12 < obj_q:
-                return classical_support, "cardinality_classical_fallback", w_cl
-            return support, mode_used, w_q
+        def _solve_and_obj(supp: np.ndarray) -> tuple[np.ndarray, float]:
+            mu_s = mu[supp]
+            cov_s = cov[np.ix_(supp, supp)]
+            w_s = self._solve_continuous_subspace(mu_s, cov_s, wp[supp])
+            w_full = np.zeros(n, dtype=np.float64)
+            w_full[supp] = w_s
+            obj = (
+                0.5 * self.risk_aversion * float(w_s @ cov_s @ w_s)
+                - float(np.dot(mu_s, w_s))
+                + self.turnover_penalty * float(np.sum(np.abs(w_full - wp)))
+            )
+            return w_s, obj
 
-        return support, mode_used, None
+        best_supp, best_mode = candidates[0]
+        best_w, best_obj = _solve_and_obj(best_supp)
+        for cand_supp, cand_mode in candidates[1:]:
+            cand_w, cand_obj = _solve_and_obj(cand_supp)
+            if cand_obj + 1e-12 < best_obj:
+                best_supp, best_mode, best_w, best_obj = cand_supp, cand_mode, cand_w, cand_obj
+        return best_supp, best_mode, best_w
 
     def optimize(
         self,
@@ -994,13 +1013,13 @@ class QuantPortfolioOptimizer:
         rf_per_period = (1.0 + rf_ann) ** (1.0 / ppy) - 1.0 if rf_ann > -1.0 else 0.0
         sharpe = ((mean_r - rf_per_period) / std_r) * math.sqrt(ppy) if std_r > 1e-12 else 0.0
 
-        peaks = np.maximum.accumulate(equity)
+        peaks = np.maximum.accumulate(np.concatenate(([1.0], equity)))[1:]
         drawdowns = (peaks - equity) / np.maximum(peaks, 1e-12)
         max_dd = float(drawdowns.max())
         calmar = (
             float(ann_ret / max(max_dd, 1e-12))
             if max_dd > 1e-12
-            else (0.0 if ann_ret == 0.0 else float("inf"))
+            else (0.0 if ann_ret == 0.0 else math.copysign(float("inf"), ann_ret))
         )
         avg_to = float(np.mean(turnovers)) if turnovers else 0.0
         win_rate = float(np.mean(oos_net_returns > 0.0))
@@ -1560,13 +1579,50 @@ class QuantRiskEstimator:
         if self.method == "iqae_simulation":
             execution_path = "iqae_simulation"
             losses_flat = np.sort(-sim_all.reshape(-1))
-            tail_excess = np.maximum(losses_flat - var_est, 0.0)
-            max_excess = float(np.max(tail_excess))
-            if max_excess > 1e-12:
+            n_total = losses_flat.size
+            tail_mass = (1.0 - self.confidence) * float(n_total)
+            if n_total > 0:
+                if tail_mass <= 1.0:
+                    tail_vals = losses_flat[-1:]
+                    tail_w = np.array([1.0], dtype=np.float64)
+                else:
+                    k_ceil = min(n_total, max(1, int(math.ceil(tail_mass))))
+                    tail_vals = losses_flat[-k_ceil:]
+                    tail_w = np.ones(k_ceil, dtype=np.float64)
+                    if k_ceil > tail_mass:
+                        tail_w[0] = tail_mass - float(k_ceil - 1)
+                    tail_w /= float(np.sum(tail_w))
+                tail_excess = np.maximum(tail_vals - var_est, 0.0)
+                max_excess = float(np.max(tail_excess))
+            else:
+                tail_excess = np.empty(0, dtype=np.float64)
+                tail_w = np.empty(0, dtype=np.float64)
+                max_excess = 0.0
+            if tail_excess.size > 0 and max_excess > 1e-12:
                 from .rough_vol_iqae import IterativeQuantumAmplitudeEstimator
 
-                bin_edges = np.array_split(tail_excess / max_excess, 4)
-                bin_amps = [float(np.mean(b)) for b in bin_edges]
+                norm_excess = tail_excess / max_excess
+                # Partition the exact tie-split top (1 - alpha) tail mass into 4 equal-probability
+                # IQAE bins so 0.25 * sum(bin_amps) == E[(L - VaR)_+ / max_excess | top 1-alpha
+                # tail]
+                if norm_excess.size >= 4:
+                    cum_hi = np.cumsum(tail_w)
+                    cum_lo = cum_hi - tail_w
+                    bin_amps: list[float] = []
+                    for b_idx in range(4):
+                        q_lo = 0.25 * b_idx
+                        q_hi = 0.25 * (b_idx + 1)
+                        overlap = np.maximum(
+                            np.minimum(cum_hi, q_hi) - np.maximum(cum_lo, q_lo), 0.0
+                        )
+                        w_sum = float(np.sum(overlap))
+                        if w_sum > 1e-15:
+                            bin_amps.append(float(np.dot(overlap, norm_excess) / w_sum))
+                        else:
+                            bin_amps.append(float(np.dot(tail_w, norm_excess)))
+                else:
+                    cond_mean = float(np.dot(tail_w, norm_excess))
+                    bin_amps = [cond_mean] * 4
                 qc = Circuit(3).h(0).h(1)
                 for idx_b, amp in enumerate(bin_amps):
                     theta_b = 2.0 * math.asin(math.sqrt(min(max(amp, 0.0), 1.0)))
@@ -1592,12 +1648,15 @@ class QuantRiskEstimator:
                 )
                 iqae_res = iqae.estimate(qc, objective_qubit=2)
                 oracle_queries = int(iqae_res.oracle_queries)
-                iqae_cvar = max(
-                    var_est + (float(iqae_res.amplitude) * max_excess) / max(1.0 - conf, 1e-6),
-                    var_est,
+                iqae_cvar = float(
+                    np.clip(
+                        var_est + float(iqae_res.amplitude) * max_excess,
+                        var_est,
+                        var_est + max_excess,
+                    )
                 )
             else:
-                iqae_cvar = cvar_qmc
+                iqae_cvar = float(np.clip(cvar_qmc, var_est, var_est + max(max_excess, 0.0)))
 
         return RiskSnapshot(
             var=var_est,
@@ -1676,16 +1735,22 @@ class QuantumOUMeanReversionPlanner:
         n = float(x_prev.size)
         sx = float(np.sum(x_prev))
         sy = float(np.sum(x_next))
-        sxx = float(np.sum(x_prev * x_prev))
-        sxy = float(np.sum(x_prev * x_next))
+        float(np.sum(x_prev * x_prev))
+        float(np.sum(x_prev * x_next))
         float(np.sum(x_next * x_next))
 
-        mu_hat = (sy * sxx - sx * sxy) / max(n * (sxx - sxy) - (sx * sx - sx * sy), 1e-12)
-        num = sxy - mu_hat * sx - mu_hat * sy + n * mu_hat * mu_hat
-        den = sxx - 2.0 * mu_hat * sx + n * mu_hat * mu_hat
-        phi = np.clip(num / max(den, 1e-12), 1e-6, 1.0 - 1e-6)
-        theta_hat = -math.log(float(phi)) / dt
-        alpha_hat = float(phi)
+        mean_x = sx / n
+        mean_y = sy / n
+        dx_c = x_prev - mean_x
+        dy_c = x_next - mean_y
+        phi_raw = float(np.dot(dx_c, dy_c)) / max(float(np.dot(dx_c, dx_c)), 1e-12)
+        phi = float(np.clip(phi_raw, 1e-6, 1.0 - 1e-6))
+        if phi >= 1.0 - 1e-4:
+            mu_hat = mean_x
+        else:
+            mu_hat = (mean_y - phi * mean_x) / (1.0 - phi)
+        theta_hat = -math.log(phi) / dt
+        alpha_hat = phi
         resid = x_next - (alpha_hat * x_prev + mu_hat * (1.0 - alpha_hat))
         var_eps = max(float(np.mean(resid * resid)), 1e-12)
         sigma_hat = math.sqrt(var_eps * 2.0 * theta_hat / max(1.0 - alpha_hat * alpha_hat, 1e-12))
@@ -1915,9 +1980,16 @@ class YieldCurveTermStructureEngine:
         """
         Price a fixed-coupon bond and compute Modified Duration, Convexity, and Key-Rate DV01s.
         """
-        n_cf = int(round(maturity * freq))
-        cf_times = np.arange(1, n_cf + 1, dtype=np.float64) / float(freq)
-        cf_amounts = np.full(n_cf, face * coupon_rate / float(freq), dtype=np.float64)
+        if not math.isfinite(maturity) or maturity <= 0.0:
+            raise ValidationError(f"maturity must be a finite positive number; got {maturity}.")
+        if not isinstance(freq, (int, np.integer)) or isinstance(freq, bool) or int(freq) < 1:
+            raise ValidationError(f"freq must be an integer >= 1; got {freq}.")
+        freq_i = int(freq)
+        n_cf = max(1, int(math.ceil(maturity * freq_i - 1e-12)))
+        cf_times = maturity - np.arange(n_cf - 1, -1, -1, dtype=np.float64) / float(freq_i)
+        cf_amounts = np.full(n_cf, face * coupon_rate / float(freq_i), dtype=np.float64)
+        if cf_times[0] < (1.0 / float(freq_i)) - 1e-12:
+            cf_amounts[0] *= float(cf_times[0]) * float(freq_i)
         cf_amounts[-1] += face
 
         base_zero = self.zero_rate(cf_times, params)

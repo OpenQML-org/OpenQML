@@ -158,7 +158,6 @@ def test_compat_aliases_resolve_cleanly_to_canonical_modules():
 
     sample_aliases = (
         "openqml.simulator",
-        "openqml.models",
         "openqml.gradients",
         "openqml.compiler",
         "openqml.backends",

@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+- Correct circuit-lowering, wire-mapping, observable, and SDK conversion edge cases.
+- Fix native simulation, tensor-network, distributed readout, and device-dispatch paths.
+- Preserve derivative and dtype behavior across PyTorch and JAX, and validate invalid or degenerate inputs in finance and model APIs.
+- Restore model factory imports through `openqml.models` and add regression coverage for the fixes.
+
 ## 0.76.2
 
 - Extend MPS simulation with overlap, local observables, TEBD, and higher-order PyTorch and JAX differentiation.

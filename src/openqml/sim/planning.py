@@ -204,11 +204,9 @@ class DensityPlan:
     classical_bits: tuple[int, ...] | None = None
 
     def estimated_memory_mb(self, batch_size=1):
-        integer(batch_size, "batch_size")
+        batch = integer(batch_size, "batch_size", 1)
         try:
-            return math.ldexp(
-                float(max(1, batch_size) * self.peak_branches), 2 * self.num_qubits - 14
-            )
+            return math.ldexp(float(batch * self.peak_branches), 2 * self.num_qubits - 14)
         except OverflowError:
             return math.inf
 

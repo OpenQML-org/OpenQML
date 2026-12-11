@@ -219,8 +219,16 @@ class SABRSmileCalibrator:
         k = float(strike)
         t = float(maturity)
         a, b, r, v = float(params.alpha), float(params.beta), float(params.rho), float(params.nu)
+        if not all(math.isfinite(x) for x in (f, k, t, a, b, r, v)):
+            raise ValidationError("All SABR inputs must be finite real numbers.")
         if f <= 0.0 or k <= 0.0 or t <= 0.0 or a <= 0.0:
             raise ValidationError("forward, strike, maturity, and alpha must be strictly positive.")
+        if not (0.0 <= b <= 1.0):
+            raise ValidationError("SABR beta must satisfy 0.0 <= beta <= 1.0.")
+        if v < 0.0:
+            raise ValidationError("SABR nu must be non-negative.")
+        if not (-1.0 < r < 1.0):
+            raise ValidationError("SABR rho must satisfy -1.0 < rho < 1.0.")
         one_m_b = 1.0 - b
         fk = f * k
         fk_pow = fk ** (0.5 * one_m_b)
@@ -290,12 +298,34 @@ class SABRSmileCalibrator:
         except ImportError as exc:
             raise dependency_error("scipy", "finance") from exc
 
+        if (
+            not math.isfinite(forward)
+            or forward <= 0.0
+            or not math.isfinite(maturity)
+            or maturity <= 0.0
+        ):
+            raise ValidationError("forward and maturity must be finite and strictly positive.")
+        if not math.isfinite(beta) or not (0.0 <= beta <= 1.0):
+            raise ValidationError("beta must be finite and satisfy 0.0 <= beta <= 1.0.")
+        if not math.isfinite(rate):
+            raise ValidationError("rate must be finite.")
         k_arr = np.asarray(strikes, dtype=np.float64).reshape(-1)
         v_mkt = np.asarray(market_vols, dtype=np.float64).reshape(-1)
         if k_arr.shape[0] < 3 or k_arr.shape != v_mkt.shape:
             raise ValidationError("Need at least 3 matching (strike, market_vol) quotes.")
+        if not np.all(np.isfinite(k_arr)) or np.any(k_arr <= 0.0):
+            raise ValidationError("strikes must be finite and strictly positive.")
+        if not np.all(np.isfinite(v_mkt)) or np.any(v_mkt <= 0.0):
+            raise ValidationError("market_vols must be finite and strictly positive.")
+        if (
+            isinstance(density_grid_points, (bool, np.bool_))
+            or not isinstance(density_grid_points, (int, np.integer))
+            or int(density_grid_points) < 3
+        ):
+            raise ValidationError("density_grid_points must be an integer >= 3.")
 
-        atm_vol = float(np.interp(forward, k_arr, v_mkt))
+        sort_idx = np.argsort(k_arr)
+        atm_vol = float(np.interp(forward, k_arr[sort_idx], v_mkt[sort_idx]))
         alpha0 = max(1e-4, atm_vol * (forward ** (1.0 - beta)))
         x0 = np.array([alpha0, -0.25, 0.40], dtype=np.float64)
 
@@ -329,22 +359,22 @@ class SABRSmileCalibrator:
         sig_atm = self.implied_vol(forward, forward, maturity, opt_p)
         k_lo = max(1e-3 * forward, forward * math.exp(-4.5 * sig_atm * math.sqrt(maturity)))
         k_hi = forward * math.exp(4.5 * sig_atm * math.sqrt(maturity))
-        grid = np.linspace(k_lo, k_hi, int(density_grid_points), dtype=np.float64)
-        dk = float(grid[1] - grid[0])
-        eps_k = 0.25 * dk
+        grid = np.geomspace(k_lo, k_hi, int(density_grid_points), dtype=np.float64)
         density = np.zeros_like(grid)
         exp_rt = math.exp(rate * maturity)
         for idx, k_val in enumerate(grid):
-            kp = float(k_val + eps_k)
-            km = max(1e-6, float(k_val - eps_k))
+            kf = float(k_val)
+            eps_k = min(1e-3 * kf, 0.25 * kf)
+            kp = kf + eps_k
+            km = kf - eps_k
             cp = self._black_call(
                 forward, kp, maturity, self.implied_vol(forward, kp, maturity, opt_p), rate
             )
             c0 = self._black_call(
                 forward,
-                float(k_val),
+                kf,
                 maturity,
-                self.implied_vol(forward, float(k_val), maturity, opt_p),
+                self.implied_vol(forward, kf, maturity, opt_p),
                 rate,
             )
             cm = self._black_call(
@@ -497,28 +527,77 @@ class SVILocalVolatilityEngine:
         except ImportError as exc:
             raise dependency_error("scipy", "finance") from exc
 
+        if (
+            isinstance(forward, (bool, np.bool_))
+            or not isinstance(forward, (int, float, np.number))
+            or not math.isfinite(float(forward))
+            or float(forward) <= 0.0
+        ):
+            raise ValidationError("forward must be finite and strictly positive.")
+        if (
+            isinstance(rate, (bool, np.bool_))
+            or not isinstance(rate, (int, float, np.number))
+            or not math.isfinite(float(rate))
+        ):
+            raise ValidationError("rate must be a finite real number.")
+        if (
+            isinstance(mc_paths, (bool, np.bool_))
+            or not isinstance(mc_paths, (int, np.integer))
+            or int(mc_paths) < 2
+        ):
+            raise ValidationError("mc_paths must be an integer >= 2.")
+        if (
+            isinstance(mc_steps, (bool, np.bool_))
+            or not isinstance(mc_steps, (int, np.integer))
+            or int(mc_steps) < 1
+        ):
+            raise ValidationError("mc_steps must be an integer >= 1.")
+
         mats = np.asarray(maturities, dtype=np.float64)
-        if mats.ndim != 1 or mats.shape[0] < 2 or np.any(np.diff(mats) <= 0.0) or mats[0] <= 0.0:
-            raise ValidationError("Need at least 2 strictly increasing positive maturities.")
+        if (
+            mats.ndim != 1
+            or mats.shape[0] < 2
+            or not np.all(np.isfinite(mats))
+            or np.any(np.diff(mats) <= 0.0)
+            or mats[0] <= 0.0
+        ):
+            raise ValidationError("Need at least 2 strictly increasing finite positive maturities.")
         n_mat = int(mats.shape[0])
 
-        k_list = [
-            np.log(np.asarray(ks, dtype=np.float64) / float(forward)) for ks in strikes_by_maturity
-        ]
-        v_list = [np.asarray(vs, dtype=np.float64) for vs in market_vols_by_maturity]
-        if len(k_list) != n_mat or len(v_list) != n_mat:
+        strikes_seq = list(strikes_by_maturity)
+        vols_seq = list(market_vols_by_maturity)
+        if len(strikes_seq) != n_mat or len(vols_seq) != n_mat:
             raise ValidationError(
                 "strikes_by_maturity and market_vols_by_maturity must match maturities."
             )
 
+        k_list: list[np.ndarray] = []
+        v_list: list[np.ndarray] = []
+        for i in range(n_mat):
+            ks_arr = np.asarray(strikes_seq[i], dtype=np.float64).reshape(-1)
+            vs_arr = np.asarray(vols_seq[i], dtype=np.float64).reshape(-1)
+            if ks_arr.shape[0] < 1 or ks_arr.shape != vs_arr.shape:
+                raise ValidationError(
+                    f"Maturity {i}: strikes and market_vols must be non-empty with matching shape."
+                )
+            if not np.all(np.isfinite(ks_arr)) or np.any(ks_arr <= 0.0):
+                raise ValidationError(
+                    f"Maturity {i}: strikes must be finite and strictly positive."
+                )
+            if not np.all(np.isfinite(vs_arr)) or np.any(vs_arr <= 0.0):
+                raise ValidationError(
+                    f"Maturity {i}: market_vols must be finite and strictly positive."
+                )
+            k_list.append(np.log(ks_arr / float(forward)))
+            v_list.append(vs_arr)
+
         # Initial ATM total variance increments (strictly positive for calendar no-arbitrage)
-        init_thetas = np.array(
-            [
-                float(np.interp(0.0, k_list[i], v_list[i])) ** 2 * float(mats[i])
-                for i in range(n_mat)
-            ],
-            dtype=np.float64,
-        )
+        init_thetas_vals: list[float] = []
+        for i in range(n_mat):
+            ord_i = np.argsort(k_list[i])
+            atm_v = float(np.interp(0.0, k_list[i][ord_i], v_list[i][ord_i]))
+            init_thetas_vals.append(atm_v * atm_v * float(mats[i]))
+        init_thetas = np.array(init_thetas_vals, dtype=np.float64)
         init_thetas = np.maximum.accumulate(np.maximum(init_thetas, 1e-5))
         init_dth = np.diff(np.concatenate([[0.0], init_thetas]))
         init_dth = np.maximum(init_dth, 1e-5)

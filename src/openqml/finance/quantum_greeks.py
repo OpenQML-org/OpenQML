@@ -637,13 +637,13 @@ class QuantumBarrierPricer:
         s2 = s1 * np.exp(drift + diff * z2_m)
 
         if barrier_type in ("up_and_out_call", "up_and_out_put"):
-            active = (s1 < h) & (s2 < h)
+            active = (s0 < h) & (s1 < h) & (s2 < h)
         elif barrier_type == "up_and_in_call":
-            active = (s1 >= h) | (s2 >= h)
+            active = (s0 >= h) | (s1 >= h) | (s2 >= h)
         elif barrier_type in ("down_and_out_call", "down_and_out_put"):
-            active = (s1 > h) & (s2 > h)
+            active = (s0 > h) & (s1 > h) & (s2 > h)
         else:  # down_and_in_call
-            active = (s1 <= h) | (s2 <= h)
+            active = (s0 <= h) | (s1 <= h) | (s2 <= h)
         surv_prob = float(np.sum(probs_2d[active.reshape(-1)]))
         intrinsic = (
             np.maximum(k - s2, 0.0) if barrier_type.endswith("_put") else np.maximum(s2 - k, 0.0)
@@ -2042,6 +2042,20 @@ class QuantumSABRPricer:
         f0 = float(forward)
         k = float(strike)
         t = float(maturity)
+        alpha = float(alpha)
+        beta = float(beta)
+        rho = float(rho)
+        nu = float(nu)
+        if not all(math.isfinite(x) for x in (f0, k, t, alpha, beta, rho, nu)):
+            raise ValidationError("All SABR inputs must be finite real numbers.")
+        if f0 <= 0.0 or k <= 0.0 or t <= 0.0 or alpha <= 0.0:
+            raise ValidationError("forward, strike, maturity, and alpha must be strictly positive.")
+        if not (0.0 <= beta <= 1.0):
+            raise ValidationError("SABR beta must satisfy 0.0 <= beta <= 1.0.")
+        if nu < 0.0:
+            raise ValidationError("SABR nu must be non-negative.")
+        if not (-1.0 < rho < 1.0):
+            raise ValidationError("SABR rho must satisfy -1.0 < rho < 1.0.")
         one_m_b = 1.0 - beta
         if abs(f0 - k) <= 1e-10 * max(f0, 1.0):
             f_pow = f0**one_m_b
@@ -2154,21 +2168,39 @@ class QuantumSABRPricer:
         )
         sd_atm = max(iv_atm * math.sqrt(t), 1e-3)
 
-        # Log-spaced / positive forward-rate grid spanning +/- 4.5 ATM log-standard-deviations
-        k_lo = max(f0 * math.exp(-4.5 * sd_atm), f0 * 1e-3)
-        k_hi = f0 * math.exp(4.5 * sd_atm)
+        # Grid edges centered around f0: normal-scale for low-beta (Normal SABR),
+        # log-spaced (geomspace) for high-beta (Lognormal SABR)
         n_bins = 1 << self.num_qubits
-        edges = np.linspace(k_lo, k_hi, n_bins + 1, dtype=np.float64)
+        if b_val < 0.5:
+            normal_sd = max(
+                a0 * (f0**b_val) * math.sqrt(t),
+                iv_atm * f0 * math.sqrt(t),
+                1e-4 * f0,
+            )
+            k_lo = max(1e-6, 0.05 * f0, f0 - 4.5 * normal_sd)
+            k_hi = f0 + 4.5 * normal_sd
+            if k_hi <= k_lo:
+                k_hi = k_lo + max(1e-4 * f0, 1e-6)
+            edges = np.linspace(k_lo, k_hi, n_bins + 1, dtype=np.float64)
+        else:
+            k_lo = max(f0 * math.exp(-4.5 * sd_atm), f0 * 1e-3, 1e-6)
+            k_hi = f0 * math.exp(4.5 * sd_atm)
+            edges = np.geomspace(k_lo, k_hi, n_bins + 1, dtype=np.float64)
         f_mid = 0.5 * (edges[:-1] + edges[1:])
         disc = math.exp(-r * t)
-        dk = (k_hi - k_lo) / float(n_bins)
-        eps_k = 1e-4 * dk
 
         # Breeden-Litzenberger CDF at each bin edge: F(K) = 1 + exp(rT) * dC_SABR(K)/dK
         cdf_edges = np.empty(n_bins + 1, dtype=np.float64)
         for i, ke in enumerate(edges):
-            kp = ke + eps_k
-            km = max(ke - eps_k, 1e-8)
+            if i == 0:
+                local_dk = float(edges[1] - edges[0])
+            elif i == n_bins:
+                local_dk = float(edges[n_bins] - edges[n_bins - 1])
+            else:
+                local_dk = float(min(edges[i] - edges[i - 1], edges[i + 1] - edges[i]))
+            eps_k = min(max(1e-4 * local_dk, 1e-8), 0.25 * float(ke))
+            kp = float(ke) + eps_k
+            km = max(float(ke) - eps_k, 1e-9)
             iv_p = self.sabr_implied_vol(
                 forward=f0, strike=kp, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
             )
@@ -2184,12 +2216,28 @@ class QuantumSABRPricer:
             slope = (cp - cm) / (kp - km)
             cdf_edges[i] = float(np.clip(1.0 + (slope / disc), 0.0, 1.0))
 
+        # Enforce monotonicity outward from ATM (f0) so extreme-wing Hagan saturation
+        # can never corrupt the interior CDF, then absorb tail masses into boundary bins
+        atm_idx = int(np.argmin(np.abs(edges - f0)))
+        for i in range(atm_idx - 1, -1, -1):
+            if cdf_edges[i] > cdf_edges[i + 1]:
+                cdf_edges[i] = cdf_edges[i + 1]
+        for i in range(atm_idx + 1, n_bins + 1):
+            if cdf_edges[i] < cdf_edges[i - 1]:
+                cdf_edges[i] = cdf_edges[i - 1]
         probs = np.maximum(np.diff(cdf_edges), 0.0)
+        probs[0] += max(float(cdf_edges[0]), 0.0)
+        probs[-1] += max(1.0 - float(cdf_edges[-1]), 0.0)
         p_sum = float(np.sum(probs))
         if p_sum <= 1e-15:
             probs = np.full(n_bins, 1.0 / float(n_bins), dtype=np.float64)
         else:
             probs /= p_sum
+
+        # Enforce discrete forward martingale E[F] = f0 so caplet-floorlet parity holds
+        mean_f = float(np.dot(probs, f_mid))
+        if mean_f > 1e-15:
+            f_mid = f_mid * (f0 / mean_f)
 
         payoff = (
             np.maximum(f_mid - k, 0.0) if option_type == "caplet" else np.maximum(k - f_mid, 0.0)
@@ -2620,17 +2668,26 @@ class QuantumVasicekBondPricer:
         maturity: float,
     ) -> float:
         """Exact Vasicek (1977) zero-coupon bond price P(0, tau)."""
-        tau = float(maturity)
-        if tau <= 0.0:
-            return 1.0
+        r0_f = float(r0)
         k = float(kappa)
         th = float(theta)
         sig = float(sigma)
-        b_tau = (1.0 - math.exp(-k * tau)) / k
-        ln_a = (th - (sig * sig) / (2.0 * k * k)) * (b_tau - tau) - (sig * sig / (4.0 * k)) * (
-            b_tau * b_tau
-        )
-        return float(math.exp(ln_a - b_tau * float(r0)))
+        tau = float(maturity)
+        if not all(math.isfinite(x) for x in (r0_f, k, th, sig, tau)):
+            raise ValidationError("All Vasicek bond pricer arguments must be finite.")
+        if k < 0.0 or sig < 0.0 or tau < 0.0:
+            raise ValidationError("kappa, sigma, and maturity must be non-negative.")
+        if tau == 0.0:
+            return 1.0
+        if abs(k) < 1e-10:
+            b_tau = tau
+            ln_a = (sig * sig * (tau**3)) / 6.0
+        else:
+            b_tau = (1.0 - math.exp(-k * tau)) / k
+            ln_a = (th - (sig * sig) / (2.0 * k * k)) * (b_tau - tau) - (sig * sig / (4.0 * k)) * (
+                b_tau * b_tau
+            )
+        return float(math.exp(ln_a - b_tau * r0_f))
 
     @classmethod
     def jamshidian_analytical(
@@ -3194,12 +3251,13 @@ class QuantumCIRBondPricer:
 
         mean_x = df + nc2
         std_x = math.sqrt(2.0 * (df + 2.0 * nc2))
-        x_lo = max(1e-6, mean_x - 5.0 * std_x)
+        x_lo = max(0.0, mean_x - 5.0 * std_x)
         x_hi = mean_x + 6.0 * std_x
         n_bins = 1 << self.num_rate_qubits
         edges = np.linspace(x_lo, x_hi, n_bins + 1)
         mids = 0.5 * (edges[:-1] + edges[1:])
-        probs = self._ncx2_pdf(mids, df, nc2)
+        cdf_vals = np.array([self._ncx2_cdf(float(e), df, nc2) for e in edges], dtype=np.float64)
+        probs = np.maximum(np.diff(cdf_vals), 0.0)
         p_sum = float(np.sum(probs))
         probs = probs / p_sum if p_sum > 0.0 else np.full(n_bins, 1.0 / n_bins, dtype=np.float64)
 
@@ -3400,60 +3458,95 @@ class QuantumDupireLocalVolPricer:
             raise ValidationError("option_type must be 'call' or 'put'.")
 
         n_bins = 1 << self.num_price_qubits
+        factor = max(4, int(math.ceil(128.0 / float(n_bins))))
+        n_pde = n_bins * factor
         x_span = max(4.5 * atm_vol * math.sqrt(maturity), 0.6)
-        x_grid = np.linspace(-x_span, x_span, n_bins, dtype=np.float64)
-        dx = float(x_grid[1] - x_grid[0])
-        s_grid = spot * np.exp(x_grid)
+        x_pde = np.linspace(-x_span, x_span, n_pde, dtype=np.float64)
+        dx = float(x_pde[1] - x_pde[0])
+        s_pde = spot * np.exp(x_pde)
 
-        # Narrow Gaussian initial density centered at x = 0 (S = S_0)
-        p = np.exp(-0.5 * (x_grid / (1.25 * dx)) ** 2)
-        p /= float(np.sum(p))
+        # Discrete point mass linearly split between the two grid nodes bracketing x = 0
+        # so that sum(p_pde) = 1 and sum(p_pde * s_pde) = spot identically
+        p_pde = np.zeros(n_pde, dtype=np.float64)
+        idx_hi = int(np.searchsorted(x_pde, 0.0))
+        idx_hi = min(max(idx_hi, 1), n_pde - 1)
+        idx_lo = idx_hi - 1
+        s_lo, s_hi = float(s_pde[idx_lo]), float(s_pde[idx_hi])
+        w_hi = (spot - s_lo) / (s_hi - s_lo) if s_hi > s_lo else 0.5
+        w_hi = float(np.clip(w_hi, 0.0, 1.0))
+        p_pde[idx_lo] = 1.0 - w_hi
+        p_pde[idx_hi] = w_hi
 
         dt = float(maturity) / self.time_steps
-        eye_n = np.eye(n_bins, dtype=np.float64)
+        eye_n = np.eye(n_pde, dtype=np.float64)
         local_vols: list[float] = []
+        is_flat_vol = abs(skew) <= 1e-15 and abs(smile) <= 1e-15 and abs(term_slope) <= 1e-15
 
-        # Crank-Nicolson Fokker-Planck propagation for log-price x = ln(S/S_0):
+        # Fokker-Planck propagation for log-price x = ln(S/S_0) with Rannacher startup
+        # (two implicit-Euler half-steps on step 0, then Crank-Nicolson):
         # dp/dt = -d/dx[(r - q - 0.5*sigma^2)*p] + 0.5*d^2/dx^2[sigma^2 * p]
         for step in range(self.time_steps):
             t_mid = (step + 0.5) * dt
-            sig = np.array(
-                [
-                    self.dupire_local_vol(
-                        spot=spot,
-                        strike=float(s_val),
-                        rate=rate,
-                        div=div,
-                        tau=t_mid,
-                        atm_vol=atm_vol,
-                        skew=skew,
-                        smile=smile,
-                        term_slope=term_slope,
-                    )
-                    for s_val in s_grid
-                ],
-                dtype=np.float64,
-            )
+            if is_flat_vol:
+                sig = np.full(n_pde, float(np.clip(atm_vol, 0.02, 2.0)), dtype=np.float64)
+            else:
+                sig = np.array(
+                    [
+                        self.dupire_local_vol(
+                            spot=spot,
+                            strike=float(s_val),
+                            rate=rate,
+                            div=div,
+                            tau=t_mid,
+                            atm_vol=atm_vol,
+                            skew=skew,
+                            smile=smile,
+                            term_slope=term_slope,
+                        )
+                        for s_val in s_pde
+                    ],
+                    dtype=np.float64,
+                )
             local_vols.extend(float(v) for v in sig)
             sig2 = sig * sig
             mu = (rate - div) - 0.5 * sig2
 
             # Conservative finite-volume Fokker-Planck generator L (columns sum to 0 internally)
-            gen = np.zeros((n_bins, n_bins), dtype=np.float64)
-            for i in range(1, n_bins - 1):
-                diff_c = 0.5 * sig2[i] / (dx * dx)
-                adv_c = mu[i] / (2.0 * dx)
-                gen[i - 1, i] = diff_c - adv_c
-                gen[i, i] = -2.0 * diff_c
-                gen[i + 1, i] = diff_c + adv_c
+            gen = np.zeros((n_pde, n_pde), dtype=np.float64)
+            idx_i = np.arange(1, n_pde - 1)
+            diff_c = 0.5 * sig2[idx_i] / (dx * dx)
+            adv_c = mu[idx_i] / (2.0 * dx)
+            gen[idx_i - 1, idx_i] = diff_c - adv_c
+            gen[idx_i, idx_i] = -2.0 * diff_c
+            gen[idx_i + 1, idx_i] = diff_c + adv_c
 
-            lhs = eye_n - 0.5 * dt * gen
-            rhs = (eye_n + 0.5 * dt * gen) @ p
-            p = np.linalg.solve(lhs, rhs)
-            p = np.maximum(p, 0.0)
-            p_sum = float(np.sum(p))
+            if step == 0:
+                # Two Rannacher implicit-Euler half-steps damp point-mass oscillations
+                lhs_ie = eye_n - 0.5 * dt * gen
+                p_pde = np.linalg.solve(lhs_ie, p_pde)
+                p_pde = np.linalg.solve(lhs_ie, p_pde)
+            else:
+                lhs = eye_n - 0.5 * dt * gen
+                rhs = (eye_n + 0.5 * dt * gen) @ p_pde
+                p_pde = np.linalg.solve(lhs, rhs)
+            p_pde = np.maximum(p_pde, 0.0)
+            p_sum = float(np.sum(p_pde))
             if p_sum > 0.0:
-                p /= p_sum
+                p_pde /= p_sum
+
+        # Coarsen fine-grid density onto the 2^num_price_qubits bins preserving mass & E[S_T]
+        p_blocks = p_pde.reshape(n_bins, factor)
+        s_blocks = s_pde.reshape(n_bins, factor)
+        p = np.sum(p_blocks, axis=1)
+        p_sum = float(np.sum(p))
+        if p_sum > 0.0:
+            p /= p_sum
+        s_mean_fallback = np.mean(s_blocks, axis=1)
+        s_grid = np.where(
+            p > 1e-15,
+            np.sum(p_blocks * s_blocks, axis=1) / np.where(p > 1e-15, p, 1.0),
+            s_mean_fallback,
+        )
 
         disc = math.exp(-rate * maturity)
         if option_type == "call":
@@ -3774,7 +3867,8 @@ class MultiAssetBasketPricer:
         cov = np.outer(v, v) * c
         var_g = float(w @ cov @ w)
         sig_g = math.sqrt(max(var_g, 1e-16))
-        mu_g = float(rate - 0.5 * np.dot(w, v * v) + 0.5 * var_g)
+        sum_w = float(np.sum(w))
+        mu_g = float(sum_w * rate - 0.5 * np.dot(w, v * v) + 0.5 * var_g)
         g0 = float(np.prod(s**w))
         fwd_g = g0 * math.exp(mu_g * maturity)
         disc = math.exp(-rate * maturity)
@@ -3827,7 +3921,19 @@ class MultiAssetBasketPricer:
         disc = math.exp(-rate * maturity)
 
         arith_b = s_t @ w
-        geom_b = np.prod(s_t ** w[None, :], axis=1)
+        sum_w = float(np.sum(w))
+        if sum_w > 1e-12 and strike > 0.0:
+            w_norm = w / sum_w
+            k_norm = strike / sum_w
+            geom_b = sum_w * np.prod(s_t ** w_norm[None, :], axis=1)
+            exact_geom = sum_w * self.geometric_basket_closed_form(
+                s, w_norm, v, c, k_norm, rate, maturity, option_type=option_type
+            )
+        else:
+            geom_b = np.prod(s_t ** w[None, :], axis=1)
+            exact_geom = self.geometric_basket_closed_form(
+                s, w, v, c, strike, rate, maturity, option_type=option_type
+            )
         is_call = option_type.lower() == "call"
         if is_call:
             y_arith = disc * np.maximum(arith_b - strike, 0.0)
@@ -3835,10 +3941,6 @@ class MultiAssetBasketPricer:
         else:
             y_arith = disc * np.maximum(strike - arith_b, 0.0)
             y_geom = disc * np.maximum(strike - geom_b, 0.0)
-
-        exact_geom = self.geometric_basket_closed_form(
-            s, w, v, c, strike, rate, maturity, option_type=option_type
-        )
         cov_yg = float(np.cov(y_arith, y_geom, ddof=1)[0, 1])
         var_g = float(np.var(y_geom, ddof=1))
         beta_cv = cov_yg / var_g if var_g > 1e-16 else 0.0
@@ -3920,7 +4022,8 @@ class AmericanBarrierPDESolver:
         spot: float, strike: float, barrier: float, r: float, q: float, sigma: float, T: float
     ) -> float:
         """
-        Exact Reiner-Rubinstein (1991) closed-form continuously monitored Down-and-Out Call (H < K).
+        Exact Reiner-Rubinstein (1991) closed-form continuously monitored Down-and-Out Call
+        for both H <= K and H > K.
         """
         from .rough_vol_iqae import _norm_cdf
 
@@ -3929,13 +4032,31 @@ class AmericanBarrierPDESolver:
         sig2 = sigma * sigma
         sqrt_t = math.sqrt(T)
         lam = (r - q + 0.5 * sig2) / sig2
-        c_bs = AmericanBarrierPDESolver._bsm_euro(spot, strike, r, q, sigma, T, "call")
         h_s = barrier / spot
-        x1 = math.log(barrier * barrier / (spot * strike)) / (sigma * sqrt_t) + lam * sigma * sqrt_t
-        c_di = spot * math.exp(-q * T) * (h_s ** (2.0 * lam)) * _norm_cdf(x1) - strike * math.exp(
-            -r * T
-        ) * (h_s ** (2.0 * lam - 2.0)) * _norm_cdf(x1 - sigma * sqrt_t)
-        return float(max(0.0, c_bs - c_di))
+        if barrier <= strike:
+            c_bs = AmericanBarrierPDESolver._bsm_euro(spot, strike, r, q, sigma, T, "call")
+            y = (
+                math.log(barrier * barrier / (spot * strike)) / (sigma * sqrt_t)
+                + lam * sigma * sqrt_t
+            )
+            c_di = spot * math.exp(-q * T) * (h_s ** (2.0 * lam)) * _norm_cdf(
+                y
+            ) - strike * math.exp(-r * T) * (h_s ** (2.0 * lam - 2.0)) * _norm_cdf(
+                y - sigma * sqrt_t
+            )
+            return float(max(0.0, c_bs - c_di))
+        x1 = math.log(spot / barrier) / (sigma * sqrt_t) + lam * sigma * sqrt_t
+        y1 = math.log(barrier / spot) / (sigma * sqrt_t) + lam * sigma * sqrt_t
+        c_do = (
+            spot * math.exp(-q * T) * _norm_cdf(x1)
+            - strike * math.exp(-r * T) * _norm_cdf(x1 - sigma * sqrt_t)
+            - spot * math.exp(-q * T) * (h_s ** (2.0 * lam)) * _norm_cdf(y1)
+            + strike
+            * math.exp(-r * T)
+            * (h_s ** (2.0 * lam - 2.0))
+            * _norm_cdf(y1 - sigma * sqrt_t)
+        )
+        return float(max(0.0, c_do))
 
     def price_american(
         self,
@@ -4020,16 +4141,37 @@ class AmericanBarrierPDESolver:
                     break
             v = v_new
 
-        # Interpolate at x0 = ln(spot) (exact center node m//2 when m is even)
-        idx = int(np.argmin(np.abs(x_grid - x0)))
-        price_val = float(v[idx])
+        # Interpolate at x0 = ln(spot) (exact center node m//2 when m is even, smooth when odd)
+        i_lo = int(np.clip(np.searchsorted(x_grid, x0, side="right") - 1, 1, m - 2))
+        i_hi = i_lo + 1
+        t_frac = float((x0 - x_grid[i_lo]) / dx)
+        # 4-point cubic Lagrange weights on (i_lo - 1, i_lo, i_hi, i_hi + 1)
+        l_m1 = -t_frac * (t_frac - 1.0) * (t_frac - 2.0) / 6.0
+        l_0 = (t_frac + 1.0) * (t_frac - 1.0) * (t_frac - 2.0) / 2.0
+        l_1 = -(t_frac + 1.0) * t_frac * (t_frac - 2.0) / 2.0
+        l_2 = (t_frac + 1.0) * t_frac * (t_frac - 1.0) / 6.0
+        intrinsic_0 = max(strike - spot, 0.0) if opt == "put" else max(spot - strike, 0.0)
+        price_val = max(
+            intrinsic_0,
+            float(l_m1 * v[i_lo - 1] + l_0 * v[i_lo] + l_1 * v[i_hi] + l_2 * v[i_hi + 1]),
+        )
+        v_prev_x0 = float(
+            l_m1 * v_prev[i_lo - 1]
+            + l_0 * v_prev[i_lo]
+            + l_1 * v_prev[i_hi]
+            + l_2 * v_prev[i_hi + 1]
+        )
         euro_val = self._bsm_euro(spot, strike, rate, dividend, sigma, maturity, opt)
-        # Greeks in spot coordinates from log-spot grid
-        dv_dx = (v[idx + 1] - v[idx - 1]) / (2.0 * dx)
-        d2v_dx2 = (v[idx + 1] - 2.0 * v[idx] + v[idx - 1]) / (dx * dx)
+        # Interpolated Greeks in spot coordinates from log-spot grid
+        dv_lo = (v[i_lo + 1] - v[i_lo - 1]) / (2.0 * dx)
+        dv_hi = (v[i_hi + 1] - v[i_hi - 1]) / (2.0 * dx)
+        dv_dx = (1.0 - t_frac) * dv_lo + t_frac * dv_hi
+        d2v_lo = (v[i_lo + 1] - 2.0 * v[i_lo] + v[i_lo - 1]) / (dx * dx)
+        d2v_hi = (v[i_hi + 1] - 2.0 * v[i_hi] + v[i_hi - 1]) / (dx * dx)
+        d2v_dx2 = (1.0 - t_frac) * d2v_lo + t_frac * d2v_hi
         delta = float(dv_dx / spot)
         gamma = float((d2v_dx2 - dv_dx) / (spot * spot))
-        theta = float((v_prev[idx] - v[idx]) / dt)
+        theta = float((v_prev_x0 - price_val) / dt)
         return PDEOptionResult(
             price=price_val,
             european_price=euro_val,

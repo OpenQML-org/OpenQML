@@ -457,8 +457,10 @@ def walsh_pauli_z_decompose(
     spectrum = fast_hadamard_transform(diag, normalize="inverse")
     nz = np.flatnonzero(np.abs(spectrum) > float(tol))
     terms = [(int(mask), float(spectrum[mask])) for mask in nz]
-    # Exact inverse reconstruction check (unnormalized FWHT of spectrum recovers C(z))
-    recon = fast_hadamard_transform(spectrum, normalize="none")
+    # Reconstruct C(z) from the thresholded terms to report the actual truncation error.
+    filtered = np.zeros_like(spectrum)
+    filtered[nz] = spectrum[nz]
+    recon = fast_hadamard_transform(filtered, normalize="none")
     recon_err = float(np.max(np.abs(recon - diag)))
     max_locality = max((int(mask).bit_count() for mask in nz), default=0)
     return {

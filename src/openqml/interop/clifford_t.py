@@ -885,27 +885,35 @@ class CliffordTCompiler:
         for g in gates:
             out.append(Operation(name=g, qubits=(qubit,)))
 
-    def _record_synth_error(self, target_u2: np.ndarray, gates: Sequence[str]) -> None:
+    def _record_synth_error(
+        self, target_u2: np.ndarray, gates: Sequence[str], error_acc: list[float]
+    ) -> None:
         err = self.synthesizer.approximation_error(target_u2, gates)
         if err > 1e-12:
-            self._error_bound += err
+            error_acc[0] += err
 
-    def _emit_rz(self, angle: float, qubit: int, out: list[Operation]) -> None:
+    def _emit_rz(
+        self, angle: float, qubit: int, out: list[Operation], error_acc: list[float]
+    ) -> None:
         gates = self.synthesizer.synthesize_rz(angle)
-        self._record_synth_error(_gate_matrix_1q("rz", (angle,)), gates)
+        self._record_synth_error(_gate_matrix_1q("rz", (angle,)), gates, error_acc)
         self._emit_gates(gates, qubit, out)
 
-    def _emit_ry(self, angle: float, qubit: int, out: list[Operation]) -> None:
+    def _emit_ry(
+        self, angle: float, qubit: int, out: list[Operation], error_acc: list[float]
+    ) -> None:
         gates = self.synthesizer.synthesize_ry(angle)
-        self._record_synth_error(_gate_matrix_1q("ry", (angle,)), gates)
+        self._record_synth_error(_gate_matrix_1q("ry", (angle,)), gates, error_acc)
         self._emit_gates(gates, qubit, out)
 
-    def _emit_rx(self, angle: float, qubit: int, out: list[Operation]) -> None:
+    def _emit_rx(
+        self, angle: float, qubit: int, out: list[Operation], error_acc: list[float]
+    ) -> None:
         gates = self.synthesizer.synthesize_rx(angle)
-        self._record_synth_error(_gate_matrix_1q("rx", (angle,)), gates)
+        self._record_synth_error(_gate_matrix_1q("rx", (angle,)), gates, error_acc)
         self._emit_gates(gates, qubit, out)
 
-    def _compile_1q_op(self, op: Operation, out: list[Operation]) -> None:
+    def _compile_1q_op(self, op: Operation, out: list[Operation], error_acc: list[float]) -> None:
         q = op.qubits[0]
         name = op.name
         params = tuple(float(p.evaluate({})) for p in op.params)
@@ -922,13 +930,13 @@ class CliffordTCompiler:
             self._emit_gates(("h", "sdg", "h"), q, out)
             return
         if name in {"rz", "p"}:
-            self._emit_rz(params[0], q, out)
+            self._emit_rz(params[0], q, out, error_acc)
             return
         if name == "ry":
-            self._emit_ry(params[0], q, out)
+            self._emit_ry(params[0], q, out, error_acc)
             return
         if name == "rx":
-            self._emit_rx(params[0], q, out)
+            self._emit_rx(params[0], q, out, error_acc)
             return
         if name == "u":
             theta, phi, lam = params
@@ -937,18 +945,18 @@ class CliffordTCompiler:
                 + self.synthesizer.synthesize_ry(theta)
                 + self.synthesizer.synthesize_rz(phi)
             )
-            self._record_synth_error(_gate_matrix_1q("u", params), gates)
+            self._record_synth_error(_gate_matrix_1q("u", params), gates, error_acc)
             self._emit_gates(gates, q, out)
             return
         if name == "unitary" and op.matrix is not None:
             mat = np.asarray(op.matrix, dtype=np.complex128)
             gates = self.synthesizer.synthesize(mat)
-            self._record_synth_error(mat, gates)
+            self._record_synth_error(mat, gates, error_acc)
             self._emit_gates(gates, q, out)
             return
         raise ValidationError(f"Unsupported 1Q operation {name!r} in CliffordTCompiler.")
 
-    def _expand_op(self, op: Operation, out: list[Operation]) -> None:
+    def _expand_op(self, op: Operation, out: list[Operation], error_acc: list[float]) -> None:
         name = op.name
         if name == "barrier":
             return
@@ -957,7 +965,7 @@ class CliffordTCompiler:
                 f"CliffordTCompiler does not support non-unitary operation {name!r}."
             )
         if len(op.qubits) == 1:
-            self._compile_1q_op(op, out)
+            self._compile_1q_op(op, out, error_acc)
             return
 
         params = tuple(float(p.evaluate({})) for p in op.params)
@@ -985,18 +993,18 @@ class CliffordTCompiler:
                 out.append(Operation(name="cx", qubits=(b, a)))
                 out.append(Operation(name="h", qubits=(b,)))
             elif name == "ch":
-                self._emit_ry(math.pi / 4.0, b, out)
+                self._emit_ry(math.pi / 4.0, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_ry(-math.pi / 4.0, b, out)
+                self._emit_ry(-math.pi / 4.0, b, out, error_acc)
             elif name == "rzz":
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_rz(params[0], b, out)
+                self._emit_rz(params[0], b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
             elif name == "rxx":
                 out.append(Operation(name="h", qubits=(a,)))
                 out.append(Operation(name="h", qubits=(b,)))
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_rz(params[0], b, out)
+                self._emit_rz(params[0], b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
                 out.append(Operation(name="h", qubits=(a,)))
                 out.append(Operation(name="h", qubits=(b,)))
@@ -1006,7 +1014,7 @@ class CliffordTCompiler:
                 out.append(Operation(name="sdg", qubits=(b,)))
                 out.append(Operation(name="h", qubits=(b,)))
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_rz(params[0], b, out)
+                self._emit_rz(params[0], b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
                 out.append(Operation(name="h", qubits=(a,)))
                 out.append(Operation(name="s", qubits=(a,)))
@@ -1014,29 +1022,29 @@ class CliffordTCompiler:
                 out.append(Operation(name="s", qubits=(b,)))
             elif name == "cp":
                 half = params[0] / 2.0
-                self._emit_rz(half, a, out)
-                self._emit_rz(half, b, out)
+                self._emit_rz(half, a, out, error_acc)
+                self._emit_rz(half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_rz(-half, b, out)
+                self._emit_rz(-half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
             elif name == "crz":
                 half = params[0] / 2.0
-                self._emit_rz(half, b, out)
+                self._emit_rz(half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_rz(-half, b, out)
+                self._emit_rz(-half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
             elif name == "cry":
                 half = params[0] / 2.0
-                self._emit_ry(half, b, out)
+                self._emit_ry(half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_ry(-half, b, out)
+                self._emit_ry(-half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
             elif name == "crx":
                 half = params[0] / 2.0
                 out.append(Operation(name="h", qubits=(b,)))
-                self._emit_rz(half, b, out)
+                self._emit_rz(half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
-                self._emit_rz(-half, b, out)
+                self._emit_rz(-half, b, out, error_acc)
                 out.append(Operation(name="cx", qubits=(a, b)))
                 out.append(Operation(name="h", qubits=(b,)))
             elif name == "unitary" and op.matrix is not None:
@@ -1050,7 +1058,7 @@ class CliffordTCompiler:
                         params=sub_op.params,
                         matrix=sub_op.matrix,
                     )
-                    self._expand_op(remapped, out)
+                    self._expand_op(remapped, out, error_acc)
             else:
                 raise ValidationError(f"Unsupported 2Q operation {name!r} in CliffordTCompiler.")
             return
@@ -1081,7 +1089,7 @@ class CliffordTCompiler:
         if len(op.qubits) == 3 and name == "cswap":
             c, a, b = op.qubits
             out.append(Operation(name="cx", qubits=(b, a)))
-            self._expand_op(Operation(name="ccx", qubits=(c, a, b)), out)
+            self._expand_op(Operation(name="ccx", qubits=(c, a, b)), out, error_acc)
             out.append(Operation(name="cx", qubits=(b, a)))
             return
 
@@ -1098,13 +1106,18 @@ class CliffordTCompiler:
                 f"Circuit contains unbound parameters: {sorted(circuit.parameters)}."
             )
 
-        self._error_bound = 0.0
+        error_acc = [0.0]
         raw_ops: list[Operation] = []
         for op in circuit.operations:
-            self._expand_op(op, raw_ops)
+            self._expand_op(op, raw_ops, error_acc)
 
         final_ops = _optimize_circuit_ops(raw_ops) if self.optimize else raw_ops
-        compiled = Circuit(circuit.num_qubits, final_ops, num_clbits=circuit.num_clbits)
+        compiled = Circuit(
+            circuit.num_qubits,
+            final_ops,
+            num_clbits=circuit.num_clbits,
+            global_phase=circuit.global_phase,
+        )
 
         t_count, t_depth, clifford_count, gate_counts = _compute_metrics(
             circuit.num_qubits, compiled.operations
@@ -1124,7 +1137,7 @@ class CliffordTCompiler:
                 fidelity = 1.0
         else:
             # Rigorous triangle-inequality upper bound from exact per-gate SU(2) synthesis errors
-            approx_err = float(min(2.0, self._error_bound))
+            approx_err = float(min(2.0, error_acc[0]))
             if approx_err < 1e-12:
                 approx_err = 0.0
             fidelity = float(max(0.0, 1.0 - 0.5 * approx_err * approx_err))

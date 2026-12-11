@@ -321,7 +321,7 @@ class PauliPropagationPlan:
                 }
             cur, branched = self._step_op(cur, op, bind)
             peak = max(peak, len(cur))
-            if branched or self.depolarizing_rate > 0.0:
+            if branched or self.depolarizing_rate > 0.0 or self.w_max is not None:
                 cur, l2_sq, l1, nd = self._truncate(cur)
                 if nd > 0:
                     eps_hs += math.sqrt(l2_sq)

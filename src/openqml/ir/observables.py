@@ -1,6 +1,7 @@
 """Real Pauli observables and sums; characters follow q0, q1, ... order."""
 
 from dataclasses import dataclass
+from numbers import Real
 
 from ..errors import ValidationError
 from .parameters import real
@@ -28,6 +29,8 @@ class PauliString:
         return PauliString(self.paulis, -self.coefficient)
 
     def __mul__(self, other) -> "PauliString":
+        if isinstance(other, bool) or not isinstance(other, Real):
+            return NotImplemented
         return PauliString(self.paulis, self.coefficient * real(other))
 
     def __rmul__(self, other) -> "PauliString":
@@ -68,7 +71,11 @@ class Hamiltonian:
     terms: tuple[PauliString, ...]
 
     def __post_init__(self):
-        object.__setattr__(self, "terms", tuple(self.terms))
+        try:
+            terms = tuple(self.terms)
+        except TypeError as exc:
+            raise ValidationError("A Hamiltonian needs an iterable of Pauli terms.") from exc
+        object.__setattr__(self, "terms", terms)
         if (
             not self.terms
             or any(not isinstance(p, PauliString) for p in self.terms)
@@ -84,6 +91,8 @@ class Hamiltonian:
         return Hamiltonian(tuple(-t for t in self.terms))
 
     def __mul__(self, other) -> "Hamiltonian":
+        if isinstance(other, bool) or not isinstance(other, Real):
+            return NotImplemented
         scale = real(other)
         return Hamiltonian(tuple(t * scale for t in self.terms))
 
@@ -159,7 +168,12 @@ class SparseHamiltonian:
     terms: tuple[SparsePauliString, ...]
 
     def __post_init__(self):
-        terms = tuple(self.terms)
+        try:
+            terms = tuple(self.terms)
+        except TypeError as exc:
+            raise ValidationError(
+                "A sparse Hamiltonian needs an iterable of sparse Pauli terms."
+            ) from exc
         if (
             not terms
             or any(not isinstance(p, SparsePauliString) for p in terms)

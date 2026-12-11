@@ -123,7 +123,8 @@ def _apply_channel(rho, op, bindings, n, ops):
     if (
         (ops.backend != "torch" or not _torch_compiling())
         and len(op.qubits) == 1
-        and op.name in {"depolarizing", "amplitude_damping", "phase_damping"}
+        and op.name
+        in {"depolarizing", "amplitude_damping", "phase_damping", "bit_flip", "phase_flip"}
         and rho.ndim == 1
         and p.ndim == 0
     ):
@@ -142,6 +143,7 @@ def _apply_channel(rho, op, bindings, n, ops):
                 return out
         elif (
             ops.backend == "torch"
+            and op.name in {"depolarizing", "amplitude_damping", "phase_damping"}
             and rho.is_cuda
             and not ops.xp.is_grad_enabled()
             and isinstance(probability, (float, int))
@@ -691,7 +693,13 @@ def _finish_density(states, ops, shape, bindings, num_qubits):
     # Retain zero derivatives for global phases and inactive branch parameters.
     zero = 0
     for value in (bindings or {}).values():
-        zero = zero + ops.array(value, real_value=True).sum() * 0
+        arr = ops.array(value, real_value=True)
+        arr = ops.check(
+            arr,
+            ops.xp.isfinite(arr),
+            "Bindings must be finite real scalars or arrays.",
+        )
+        zero = zero + arr.sum() * 0
     return (rho + zero).reshape(shape + (dimension, dimension))
 
 
@@ -758,6 +766,47 @@ def _expectations_from_density(rho, observables, num_qubits, ops):
         )
         return ops.real(value)
 
+    grouped = None
+    if (
+        ops.backend == "numpy"
+        and _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "density_pauli_expectation_batch")
+        and rho.ndim == 2
+        and rho.dtype == np.dtype("complex128")
+    ):
+
+        def _batch_paulis(words):
+            non_diag = [word for word in words if "X" in word or "Y" in word]
+            if len(non_diag) <= 1:
+                return {}
+            m = len(non_diag)
+            flips = np.empty(m, dtype=np.uint64)
+            signs = np.empty(m, dtype=np.uint64)
+            yc = np.empty(m, dtype=np.uint32)
+            for idx, word in enumerate(non_diag):
+                flip = 0
+                sign = 0
+                y_cnt = 0
+                for q, ch in enumerate(word):
+                    bit = 1 << (num_qubits - 1 - q)
+                    if ch == "X":
+                        flip |= bit
+                    elif ch == "Y":
+                        flip |= bit
+                        sign |= bit
+                        y_cnt += 1
+                    elif ch == "Z":
+                        sign |= bit
+                flips[idx] = flip
+                signs[idx] = sign
+                yc[idx] = y_cnt
+            out = np.empty(m, dtype=np.float64)
+            rho_c = rho if rho.flags.c_contiguous else np.ascontiguousarray(rho)
+            _cpu_kernels.density_pauli_expectation_batch(rho_c, flips, signs, yc, out, True)
+            return {word: np.float64(out[idx]) for idx, word in enumerate(non_diag)}
+
+        grouped = _batch_paulis
+
     return _evaluate_readouts(
         observables,
         num_qubits,
@@ -765,6 +814,7 @@ def _expectations_from_density(rho, observables, num_qubits, ops):
         rho[..., 0, 0],
         diagonal,
         lambda word: _density_pauli_expectation(rho, word, num_qubits, ops),
+        grouped=grouped,
     )
 
 

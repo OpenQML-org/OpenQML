@@ -35,8 +35,15 @@ def validate_classical_bits(circuit, bits):
 def project_counts(counts, bits):
     if bits is None:
         return counts
+    bits = tuple(integer(bit, "classical bit") for bit in bits)
+    max_bit = max(bits, default=-1)
     output = {}
     for key, value in counts.items():
+        if not isinstance(key, str) or len(key) <= max_bit:
+            raise BackendError(
+                f"Backend returned an invalid or truncated measurement bitstring {key!r} "
+                f"for classical bits {bits!r}."
+            )
         target = "".join(key[bit] for bit in bits)
         output[target] = output.get(target, 0) + value
     return output
@@ -57,8 +64,8 @@ def invoke(device, method, *args, **kwargs):
 def validate_state(value, circuit):
     try:
         raw = np.asarray(value)
-        if raw.dtype.kind == "b":
-            raise TypeError("Boolean state amplitudes are invalid.")
+        if raw.dtype.kind not in "iufc":
+            raise TypeError("State/density amplitudes must be numeric.")
         state = raw.astype(np.complex128, copy=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise BackendError("Backend returned nonnumeric state data.") from exc
@@ -114,8 +121,8 @@ def validate_shots(shots):
 def validate_density(value, circuit):
     try:
         raw = np.asarray(value)
-        if raw.dtype.kind == "b":
-            raise TypeError("Boolean density amplitudes are invalid.")
+        if raw.dtype.kind not in "iufc":
+            raise TypeError("State/density amplitudes must be numeric.")
         rho = raw.astype(np.complex128, copy=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise BackendError("Backend returned invalid density data.") from exc

@@ -14,6 +14,50 @@ from ..errors import ValidationError
 _PAULI_CODE = {"I": 0, "X": 1, "Y": 2, "Z": 3}
 
 
+def _validate_real_vector(values: object, name: str, expected_len: int | None = None) -> np.ndarray:
+    """
+    Validate a sequence of finite real numbers, rejecting bool, complex, and non-numeric inputs.
+    """
+    if isinstance(values, (str, bytes, bytearray)):
+        raise ValidationError(f"{name} must be a sequence of finite real numbers.")
+    if isinstance(values, np.ndarray):
+        raw = values
+    else:
+        try:
+            raw = np.asarray(values, dtype=object)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"{name} must be a sequence of finite real numbers.") from exc
+    if raw.dtype == object:
+        for item in raw.flat:
+            if (
+                isinstance(item, (bool, np.bool_))
+                or isinstance(item, (complex, np.complexfloating))
+                or not isinstance(item, (int, float, np.integer, np.floating))
+            ):
+                raise ValidationError(
+                    f"{name} must contain only finite real numbers (not bool/complex/str)."
+                )
+    elif (
+        raw.dtype == np.bool_
+        or np.issubdtype(raw.dtype, np.complexfloating)
+        or not np.issubdtype(raw.dtype, np.number)
+    ):
+        raise ValidationError(
+            f"{name} must contain only finite real numbers (not bool/complex/str)."
+        )
+    try:
+        arr = raw.astype(np.float64, copy=False).reshape(-1)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValidationError(f"{name} must contain only finite real numbers.") from exc
+    if expected_len is not None and arr.shape[0] != expected_len:
+        raise ValidationError(
+            f"{name} length must match expected length {expected_len}, got {arr.shape[0]}."
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValidationError(f"{name} must contain only finite real numbers.")
+    return arr
+
+
 @dataclass(frozen=True)
 class DerandomizedShadowEstimate:
     """Classical shadow expectation estimates with rigorous Hoeffding/Bernstein/MoM bounds."""
@@ -136,12 +180,19 @@ class ShadowEstimatorPlan:
             return rng.integers(1, 4, size=(M, n), dtype=np.uint8)
 
         # HKP (2021) derandomized greedy schedule minimizing log-space Hoeffding potential
-        eta = 1.0 - math.exp(-0.5 * self.epsilon * self.epsilon)
         nu = 0.5 * self.epsilon * self.epsilon
+        eta = -math.expm1(-nu)
         sched = np.zeros((M, n), dtype=np.uint8)
         hits_done = np.zeros(L, dtype=np.float64)
         p_unassigned_row = 3.0 ** (-self._obs_weights.astype(np.float64))  # (L,)
-        log_unassigned_step = np.log1p(-eta * p_unassigned_row)  # (L,)
+
+        def _log_one_minus_eta_p(p: np.ndarray) -> np.ndarray:
+            # When p == 1, log(1 - eta * 1) = log(exp(-nu)) = -nu exactly, avoiding log1p(-1) = -inf
+            is_one = np.abs(p - 1.0) <= 1e-15
+            safe_p = np.where(is_one, 0.0, p)
+            return np.where(is_one, -nu, np.log1p(-eta * safe_p))
+
+        log_unassigned_step = _log_one_minus_eta_p(p_unassigned_row)  # (L,)
 
         for m in range(M):
             rem_rows = M - m - 1
@@ -161,12 +212,14 @@ class ShadowEstimatorPlan:
                     p_cur = np.where(
                         comp_w, 3.0 ** (-np.maximum(unass_w, 0).astype(np.float64)), 0.0
                     )
-                    log_terms = (
-                        -nu * hits_done + np.log1p(-eta * p_cur) + rem_rows * log_unassigned_step
-                    )
+                    rem_term = rem_rows * log_unassigned_step if rem_rows > 0 else 0.0
+                    log_terms = -nu * hits_done + _log_one_minus_eta_p(p_cur) + rem_term
                     # Shifted log-sum-exp for numerical stability
                     shift = float(np.max(log_terms))
-                    pot = shift + math.log(float(np.sum(np.exp(log_terms - shift))))
+                    if math.isinf(shift) and shift < 0.0:
+                        pot = float("-inf")
+                    else:
+                        pot = shift + math.log(float(np.sum(np.exp(log_terms - shift))))
                     if pot < best_pot:
                         best_pot = pot
                         best_w = w
@@ -245,11 +298,21 @@ class ShadowEstimatorPlan:
                         radii[i] = float("inf")
                         continue
                     ys = parities[self._hits[:, i], i]
-                    k_i = min(K, h_i)
-                    b_i = h_i // k_i
-                    blocks_i = ys[: k_i * b_i].reshape(k_i, b_i)
-                    values[i] = float(np.clip(np.median(np.mean(blocks_i, axis=1)), -1.0, 1.0))
-                    radii[i] = math.sqrt(2.0 * math.log(2.0 * L / self.delta) / h_i)
+                    k_i = min(K, max(1, h_i // 2))
+                    if k_i == 1:
+                        values[i] = float(np.clip(np.mean(ys), -1.0, 1.0))
+                        radii[i] = math.sqrt(2.0 * math.log(2.0 * L / self.delta) / h_i)
+                    else:
+                        b_i = h_i // k_i
+                        block_means = [float(np.mean(blk)) for blk in np.array_split(ys, k_i)]
+                        values[i] = float(np.clip(np.median(block_means), -1.0, 1.0))
+                        # Rigorous Chernoff/Hoeffding block-median upper bound for [-1, 1]
+                        # variables:
+                        # Pr(|MoM - mu| >= eps) <= (4 * 2 * exp(-b_i * eps^2 / 2))^(k_i / 2) <=
+                        # delta / L
+                        radii[i] = math.sqrt(
+                            (2.0 / b_i) * (math.log(8.0) + 2.0 * math.log(L / self.delta) / k_i)
+                        )
             else:
                 B = self.n_measurements // K
                 used = K * B
@@ -259,8 +322,18 @@ class ShadowEstimatorPlan:
                 blocks = snaps.reshape(K, B, L)
                 block_means = np.mean(blocks, axis=1)
                 values = np.clip(np.median(block_means, axis=0), -1.0, 1.0)
+                # Chebyshev + binomial median-tail bound valid for any K >= 1 and delta in (0, 1):
+                # Pr(|block_mean - mu| >= eps) <= 3^{w_i} / (B * eps^2) = p;
+                # K == 1: p <= delta / L; K >= 2: Pr(Bin(K, p) >= K/2) <= (4p)^{K/2} <= delta / L.
+                if K == 1:
+                    delta_factor = L / self.delta
+                else:
+                    log_factor = (2.0 / K) * math.log(L / self.delta)
+                    delta_factor = (
+                        4.0 * math.exp(log_factor) if log_factor < 700.0 else float("inf")
+                    )
                 radii = np.sqrt(
-                    34.0 * (3.0 ** self._obs_weights.astype(np.float64)) * K / max(used, 1)
+                    (3.0 ** self._obs_weights.astype(np.float64)) * delta_factor / max(B, 1)
                 )
             used_bound: Literal["hoeffding", "empirical_bernstein", "mom", "auto"] = "mom"
         else:
@@ -302,11 +375,7 @@ class ShadowEstimatorPlan:
         ham_val = None
         ham_rad = None
         if coeffs is not None:
-            c = np.asarray(coeffs, dtype=np.float64).reshape(-1)
-            if c.shape[0] != L:
-                raise ValidationError("coeffs length must match observables.")
-            if not np.all(np.isfinite(c)):
-                raise ValidationError("coeffs must be finite real numbers.")
+            c = _validate_real_vector(coeffs, "coeffs", expected_len=L)
             nz = c != 0.0
             if np.any(nz):
                 ham_val = float(np.dot(c[nz], values[nz]))
@@ -347,20 +416,8 @@ class ShadowEstimatorPlan:
         if abs(sin_s) < 1e-12:
             raise ValidationError("Parameter-shift angle must not be a multiple of pi.")
         inv_2sin = 0.5 / sin_s
-        try:
-            raw_th = np.asarray(theta)
-        except (TypeError, ValueError) as exc:
-            raise ValidationError("theta must be a finite real numeric sequence.") from exc
-        if (
-            raw_th.dtype == np.bool_
-            or np.issubdtype(raw_th.dtype, np.complexfloating)
-            or not np.issubdtype(raw_th.dtype, np.number)
-        ):
-            raise ValidationError("theta must be a finite real numeric sequence.")
-        th = raw_th.astype(np.float64, copy=False).reshape(-1)
-        if not np.all(np.isfinite(th)):
-            raise ValidationError("theta must contain only finite real values.")
-        c = np.asarray(coeffs, dtype=np.float64).reshape(-1)
+        th = _validate_real_vector(theta, "theta")
+        c = _validate_real_vector(coeffs, "coeffs", expected_len=len(self.observables))
         grads = np.zeros_like(th)
         radii = np.zeros_like(th)
         for j in range(th.shape[0]):

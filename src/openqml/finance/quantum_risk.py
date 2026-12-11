@@ -547,6 +547,56 @@ class QuantumPortfolioCVaRDecomposer:
         )
 
 
+def _weighted_var_cvar_tail_weights(
+    losses: np.ndarray,
+    weights: np.ndarray,
+    alpha: float,
+) -> tuple[float, float, np.ndarray]:
+    """Compute exact discrete alpha-VaR, Rockafellar-Uryasev CVaR, and normalized tail weights.
+
+    Returns ``(var_alpha, cvar_alpha, tail_weights)`` where ``tail_weights >= 0``,
+    ``sum(tail_weights) == 1.0``, and ``float(tail_weights @ losses) == cvar_alpha``
+    identically (including under tied-at-VaR loss distributions).
+    """
+    n = losses.shape[0]
+    w = np.asarray(weights, dtype=np.float64)
+    w_sum = float(np.sum(w))
+    if w_sum <= 0.0:
+        w = np.full(n, 1.0 / n, dtype=np.float64)
+    else:
+        w = w / w_sum
+
+    order = np.argsort(losses, kind="mergesort")
+    sorted_l = losses[order]
+    sorted_w = w[order]
+    cdf = np.cumsum(sorted_w)
+    idx = int(np.searchsorted(cdf, alpha - 1e-12, side="left"))
+    idx = min(max(idx, 0), n - 1)
+    var_alpha = float(sorted_l[idx])
+
+    one_minus_alpha = max(1.0 - alpha, 1e-12)
+    cvar_alpha = float(
+        var_alpha + np.sum(w * np.maximum(losses - var_alpha, 0.0)) / one_minus_alpha
+    )
+
+    strict_mask = losses > var_alpha + 1e-12
+    tie_mask = np.abs(losses - var_alpha) <= 1e-12
+    p_strict = float(np.sum(w[strict_mask]))
+    p_rem = max(0.0, one_minus_alpha - p_strict)
+    p_tie = float(np.sum(w[tie_mask]))
+
+    tail_w = np.where(strict_mask, w, 0.0)
+    if p_rem > 0.0 and p_tie > 1e-15:
+        tail_w = tail_w + np.where(tie_mask, w * (p_rem / p_tie), 0.0)
+
+    tw_sum = float(np.sum(tail_w))
+    if tw_sum > 1e-15:
+        tail_w = tail_w / tw_sum
+    else:
+        tail_w = w.copy()
+    return var_alpha, cvar_alpha, tail_w
+
+
 @dataclass(frozen=True)
 class FactorCVaRAllocationResult:
     """Institutional Rockafellar-Uryasev + Quantum IQAE CVaR allocation and Euler risk report."""
@@ -631,57 +681,89 @@ class QuantumFactorCVaRAllocator:
         if not np.all(np.isfinite(R)):
             raise ValidationError("returns must be finite.")
         T, N = R.shape
-        cap = max(self.max_weight, 1.0 / N + 1e-9)
+        if N * self.max_weight < 1.0 - 1e-12:
+            raise ValidationError(
+                f"Infeasible max_weight={self.max_weight} for N={N} assets (N * max_weight < 1)."
+            )
+        cap = self.max_weight
+        unif_w = np.full(T, 1.0 / T, dtype=np.float64)
         mu = np.mean(R, axis=0)
         losses_mat = -R  # (T, N)
 
-        w = np.full(N, 1.0 / N, dtype=np.float64)
-        eta = float(np.quantile(losses_mat @ w, self.alpha))
-        w_avg = w.copy()
-        inv_tail = 1.0 / ((1.0 - self.alpha) * T)
-        tau = 1e-3 * max(float(np.std(losses_mat)), 1e-4)
+        # Solve exact Rockafellar-Uryasev CVaR LP when scipy is available; otherwise
+        # fall back to normalized exact-subgradient projection on the capped simplex.
+        best_w: np.ndarray | None = None
+        try:
+            from scipy import sparse
+            from scipy.optimize import linprog
 
-        best_obj = float("inf")
-        best_w = w.copy()
-        for step in range(1, int(max_iter) + 1):
-            port_loss = losses_mat @ w
-            diff = (port_loss - eta) / tau
-            # Numerically stable sigmoid for smooth Rockafellar-Uryasev subgradient
-            sig = np.where(
-                diff >= 0.0,
-                1.0 / (1.0 + np.exp(-np.clip(diff, -40.0, 40.0))),
-                np.exp(np.clip(diff, -40.0, 40.0)) / (1.0 + np.exp(np.clip(diff, -40.0, 40.0))),
+            inv_tail = 1.0 / ((1.0 - self.alpha) * float(T))
+            c = np.concatenate(
+                [
+                    -self.return_weight * mu,
+                    np.array([1.0], dtype=np.float64),
+                    np.full(T, inv_tail, dtype=np.float64),
+                ]
             )
-            grad_w = inv_tail * (losses_mat.T @ sig) - self.return_weight * mu
-            grad_eta = 1.0 - inv_tail * float(np.sum(sig))
-            lr = 0.25 / math.sqrt(float(step))
-            w = self._project_capped_simplex(w - lr * grad_w, cap)
-            eta = eta - lr * grad_eta
-            w_avg = (w_avg * (step - 1) + w) / step
-
-            # Evaluate exact non-smooth RU objective on averaged iterate
-            l_cur = losses_mat @ w_avg
-            var_cur = float(np.quantile(l_cur, self.alpha))
-            cvar_cur = var_cur + float(np.mean(np.maximum(l_cur - var_cur, 0.0))) / (
-                1.0 - self.alpha
+            # Constraints: losses_mat @ w - eta - u <= 0
+            a_ub = sparse.hstack(
+                [
+                    sparse.csc_matrix(losses_mat),
+                    sparse.csc_matrix(-np.ones((T, 1), dtype=np.float64)),
+                    -sparse.eye(T, format="csc", dtype=np.float64),
+                ],
+                format="csc",
             )
-            obj_cur = cvar_cur - self.return_weight * float(np.dot(w_avg, mu))
-            if obj_cur < best_obj:
-                best_obj = obj_cur
-                best_w = w_avg.copy()
+            b_ub = np.zeros(T, dtype=np.float64)
+            a_eq = sparse.csc_matrix(
+                (np.ones(N, dtype=np.float64), (np.zeros(N, dtype=np.int64), np.arange(N))),
+                shape=(1, N + 1 + T),
+            )
+            b_eq = np.array([1.0], dtype=np.float64)
+            bounds = [(0.0, cap)] * N + [(None, None)] + [(0.0, None)] * T
+            lp_res = linprog(
+                c, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs"
+            )
+            if lp_res.success and lp_res.x is not None and np.all(np.isfinite(lp_res.x[:N])):
+                best_w = self._project_capped_simplex(
+                    np.asarray(lp_res.x[:N], dtype=np.float64), cap
+                )
+        except Exception:
+            best_w = None
 
-        # Exact empirical VaR/CVaR & Euler Component CVaR decomposition
+        if best_w is None:
+            w = np.full(N, 1.0 / N, dtype=np.float64)
+            w_avg = w.copy()
+            best_obj = float("inf")
+            best_w = w.copy()
+            for step in range(1, int(max_iter) + 1):
+                port_loss = losses_mat @ w
+                _, cvar_w, tail_w = _weighted_var_cvar_tail_weights(port_loss, unif_w, self.alpha)
+                obj_w = cvar_w - self.return_weight * float(np.dot(w, mu))
+                if obj_w < best_obj:
+                    best_obj = obj_w
+                    best_w = w.copy()
+
+                grad_w = tail_w @ losses_mat - self.return_weight * mu
+                g_norm = float(np.linalg.norm(grad_w))
+                if g_norm > 1e-12:
+                    lr = 0.25 / (g_norm * math.sqrt(float(step)))
+                    w = self._project_capped_simplex(w - lr * grad_w, cap)
+                w_avg = (w_avg * (step - 1) + w) / step
+
+                l_cur = losses_mat @ w_avg
+                _, cvar_cur, _ = _weighted_var_cvar_tail_weights(l_cur, unif_w, self.alpha)
+                obj_cur = cvar_cur - self.return_weight * float(np.dot(w_avg, mu))
+                if obj_cur < best_obj:
+                    best_obj = obj_cur
+                    best_w = w_avg.copy()
+
+        # Exact empirical VaR/CVaR & Euler Component CVaR decomposition with tie-splitting
         port_losses = losses_mat @ best_w
-        emp_var = float(np.quantile(port_losses, self.alpha))
-        tail_mask = port_losses >= emp_var - 1e-12
-        n_tail = int(np.sum(tail_mask))
-        # Exact subgradient / conditional expectation E[L_i | L >= VaR]
-        if n_tail > 0:
-            marginal_cvar = np.mean(losses_mat[tail_mask], axis=0)
-            emp_cvar = float(np.mean(port_losses[tail_mask]))
-        else:
-            marginal_cvar = np.mean(losses_mat, axis=0)
-            emp_cvar = float(np.mean(port_losses))
+        emp_var, emp_cvar, tail_weights = _weighted_var_cvar_tail_weights(
+            port_losses, unif_w, self.alpha
+        )
+        marginal_cvar = tail_weights @ losses_mat
         component_cvar = best_w * marginal_cvar
         euler_err = abs(float(np.sum(component_cvar)) - emp_cvar)
 
@@ -875,6 +957,8 @@ class QuantumRegimeKellyAllocator:
             raise ValidationError(
                 "returns must be a 2D array with at least 10 periods and 2 assets."
             )
+        if not np.all(np.isfinite(r)):
+            raise ValidationError("returns must contain only finite values.")
         T, D = r.shape
         pi_next, trans, means, covs, gamma = self._fit_hmm(r)
 
@@ -895,15 +979,10 @@ class QuantumRegimeKellyAllocator:
             denom = np.maximum(1.0 + kappa * port_r, 1e-4)
             grad_kelly = (sample_w * (kappa / denom)) @ r
 
-            # Exact weighted CVaR subgradient
+            # Exact regime-weighted CVaR subgradient
             losses = -port_r
-            var_q = float(np.quantile(losses, self.cvar_alpha))
-            tail = losses >= var_q - 1e-12
-            tail_w = np.where(tail, sample_w, 0.0)
-            tw_sum = float(np.sum(tail_w))
-            grad_cvar = (
-                (-(tail_w / tw_sum) @ r) if tw_sum > 1e-12 else np.zeros(D, dtype=np.float64)
-            )
+            _, _, tail_w = _weighted_var_cvar_tail_weights(losses, sample_w, self.cvar_alpha)
+            grad_cvar = -(tail_w @ r)
 
             grad = grad_kelly - self.cvar_penalty * grad_cvar
             step_size = lr / math.sqrt(1.0 + 0.05 * step)
@@ -916,9 +995,7 @@ class QuantumRegimeKellyAllocator:
         port_r = r @ w
         exp_log_growth = float(np.sum(sample_w * np.log(np.maximum(1.0 + kappa * port_r, 1e-6))))
         losses = -port_r
-        var95 = float(np.quantile(losses, self.cvar_alpha))
-        tail_losses = losses[losses >= var95 - 1e-12]
-        cvar95 = float(np.mean(tail_losses)) if tail_losses.size > 0 else var95
+        var95, cvar95, _ = _weighted_var_cvar_tail_weights(losses, sample_w, self.cvar_alpha)
         mean_r = float(np.sum(sample_w * port_r))
         std_r = math.sqrt(max(float(np.sum(sample_w * ((port_r - mean_r) ** 2))), 1e-12))
         sharpe = mean_r / std_r

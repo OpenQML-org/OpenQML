@@ -877,7 +877,7 @@ class BPOSDDecoder:
         syn = _validate_binary_vector(syndrome, self._m, "syndrome")
         prior_llr = self._compute_channel_llrs(error_rate, channel_probs)
 
-        if not np.any(syn):
+        if not np.any(syn) and np.all(prior_llr >= 0.0):
             return BPOSDResult(
                 correction=np.zeros(self._n, dtype=np.uint8),
                 converged_bp=True,

@@ -655,9 +655,15 @@ class AdaptiveBackend:
 
     def expectations_batch(self, circuits, observables, *, options):
         from ..interop._parameter_batches import parameter_batches
+        from ..ir.core import UNITARY_GATES
+        from ..runtime.backends import _LocalBackend, get_backend
 
         options = replace(options, max_memory_mb=memory_budget(options.max_memory_mb))
         output = np.empty((len(circuits), len(observables)))
+        numpy_dev = get_backend("numpy")
+        can_dense_fast = (
+            type(numpy_dev) is _LocalBackend and numpy_dev.capabilities.gates == UNITARY_GATES
+        )
         for rows, prototype, bindings in parameter_batches(circuits, options.max_memory_mb):
             key = (
                 prototype,
@@ -677,6 +683,38 @@ class AdaptiveBackend:
                 ),
             )
             plan.raise_for_errors()
+            if (
+                can_dense_fast
+                and plan.selected_method in {"statevector", "mps"}
+                and not prototype.has_effects
+                and prototype.num_qubits <= 16
+                and (options.max_qubits is None or prototype.num_qubits <= options.max_qubits)
+                and all(op.name in UNITARY_GATES for op in prototype.operations)
+            ):
+                row_bytes = (
+                    64 * (1 << prototype.num_qubits) + 8 * len(bindings) + 64 * len(observables)
+                )
+                budget_bytes = int(options.max_memory_mb * (2**20))
+                if row_bytes <= budget_bytes:
+                    from .dense import _expectations_from_state, _TensorOps, statevector
+
+                    ops = _TensorOps()
+                    chunk = max(1, min(128, budget_bytes // (2 * row_bytes)))
+                    for start in range(0, len(rows), chunk):
+                        selected = rows[start : start + chunk]
+                        parameters = {k: v[start : start + chunk] for k, v in bindings.items()}
+                        states = statevector(
+                            prototype,
+                            parameters,
+                            backend="numpy",
+                            batch_shape=(len(selected),),
+                            max_qubits=options.max_qubits,
+                            max_memory_mb=options.max_memory_mb,
+                        )
+                        output[list(selected)] = _expectations_from_state(
+                            states, observables, prototype.num_qubits, ops
+                        )
+                    continue
             if plan.selected_method == "stabilizer":
                 output[list(rows)] = plan._stabilizer_values
             elif plan.selected_method in {

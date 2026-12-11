@@ -291,8 +291,180 @@ def mps_layer_forward(
 def _get_torch_mps_layer_fn():
     import torch
 
+    def _torch_out_dtype(x: torch.Tensor, weights: torch.Tensor) -> torch.dtype:
+        out_dtype = torch.promote_types(x.dtype, weights.dtype)
+        if not out_dtype.is_floating_point:
+            out_dtype = torch.get_default_dtype()
+        return out_dtype
+
+    class _MPSHVPFunction(torch.autograd.Function):
+        """Composable vmap-compatible directional derivative of MPS VJP (second-order HVP)."""
+
+        @staticmethod
+        def forward(
+            x: torch.Tensor,
+            weights: torch.Tensor,
+            grad_output: torch.Tensor,
+            vx: torch.Tensor | None,
+            vw: torch.Tensor | None,
+            circuit: Circuit,
+            observables: tuple[PauliString | Hamiltonian, ...],
+            input_parameters: tuple[str, ...],
+            weight_parameters: tuple[str, ...],
+            max_bond_dimension: int,
+            max_discarded_weight: float | None,
+            need_x: bool,
+            need_w: bool,
+        ):
+            out_dtype = _torch_out_dtype(x, weights)
+            x_dt = x.dtype if x.is_floating_point() else out_dtype
+            w_dt = weights.dtype if weights.is_floating_point() else out_dtype
+            x_np = x.detach().to(device="cpu", dtype=torch.float64).numpy()
+            w_np = weights.detach().to(device="cpu", dtype=torch.float64).numpy()
+            go_np = grad_output.detach().to(device="cpu", dtype=torch.float64).numpy()
+            vx_np = (
+                np.zeros_like(x_np)
+                if vx is None
+                else vx.detach().to(device="cpu", dtype=torch.float64).numpy()
+            )
+            vw_np = (
+                np.zeros_like(w_np)
+                if vw is None
+                else vw.detach().to(device="cpu", dtype=torch.float64).numpy()
+            )
+            norm = float(np.sqrt(np.sum(vx_np * vx_np) + np.sum(vw_np * vw_np)))
+            if norm == 0.0 or not (need_x or need_w):
+                return (
+                    torch.zeros(x.shape, dtype=x_dt, device=x.device),
+                    torch.zeros(weights.shape, dtype=w_dt, device=weights.device),
+                )
+            step = 1e-4 / max(norm, 1.0)
+            gxp, gwp = _mps_batch_vjp_np(
+                circuit,
+                observables,
+                x_np + step * vx_np,
+                w_np + step * vw_np,
+                go_np,
+                input_parameters,
+                weight_parameters,
+                max_bond_dimension,
+                max_discarded_weight,
+                need_x=need_x,
+                need_w=need_w,
+            )
+            gxm, gwm = _mps_batch_vjp_np(
+                circuit,
+                observables,
+                x_np - step * vx_np,
+                w_np - step * vw_np,
+                go_np,
+                input_parameters,
+                weight_parameters,
+                max_bond_dimension,
+                max_discarded_weight,
+                need_x=need_x,
+                need_w=need_w,
+            )
+            hx_t = (
+                torch.as_tensor((gxp - gxm) / (2.0 * step), dtype=x_dt, device=x.device)
+                if need_x
+                else torch.zeros(x.shape, dtype=x_dt, device=x.device)
+            )
+            hw_t = (
+                torch.as_tensor((gwp - gwm) / (2.0 * step), dtype=w_dt, device=weights.device)
+                if need_w
+                else torch.zeros(weights.shape, dtype=w_dt, device=weights.device)
+            )
+            return hx_t, hw_t
+
+        @staticmethod
+        def setup_context(ctx, inputs, output):
+            pass
+
+        @staticmethod
+        def vmap(
+            info,
+            in_dims,
+            x,
+            weights,
+            grad_output,
+            vx,
+            vw,
+            circuit,
+            observables,
+            input_parameters,
+            weight_parameters,
+            max_bond_dimension,
+            max_discarded_weight,
+            need_x,
+            need_w,
+        ):
+            x_dim, w_dim, go_dim, vx_dim, vw_dim = in_dims[:5]
+            if (
+                x_dim is None
+                and w_dim is None
+                and go_dim is None
+                and vx_dim is None
+                and vw_dim is None
+            ):
+                hx, hw = _MPSHVPFunction.apply(
+                    x,
+                    weights,
+                    grad_output,
+                    vx,
+                    vw,
+                    circuit,
+                    observables,
+                    input_parameters,
+                    weight_parameters,
+                    max_bond_dimension,
+                    max_discarded_weight,
+                    need_x,
+                    need_w,
+                )
+                return (hx, hw), (None, None)
+            x_b = x.movedim(x_dim, 0) if (x_dim is not None and x is not None) else None
+            w_b = weights.movedim(w_dim, 0) if (w_dim is not None and weights is not None) else None
+            go_b = (
+                grad_output.movedim(go_dim, 0)
+                if (go_dim is not None and grad_output is not None)
+                else None
+            )
+            vx_b = vx.movedim(vx_dim, 0) if (vx_dim is not None and vx is not None) else None
+            vw_b = vw.movedim(vw_dim, 0) if (vw_dim is not None and vw is not None) else None
+            ref = next(t for t in (x_b, w_b, go_b, vx_b, vw_b) if t is not None)
+            batch_size = int(ref.shape[0])
+            hxs, hws = [], []
+            for idx in range(batch_size):
+                xi = x_b[idx] if x_b is not None else x
+                wi = w_b[idx] if w_b is not None else weights
+                goi = go_b[idx] if go_b is not None else grad_output
+                vxi = vx_b[idx] if vx_b is not None else vx
+                vwi = vw_b[idx] if vw_b is not None else vw
+                hxi, hwi = _MPSHVPFunction.apply(
+                    xi,
+                    wi,
+                    goi,
+                    vxi,
+                    vwi,
+                    circuit,
+                    observables,
+                    input_parameters,
+                    weight_parameters,
+                    max_bond_dimension,
+                    max_discarded_weight,
+                    need_x,
+                    need_w,
+                )
+                hxs.append(hxi)
+                hws.append(hwi)
+            return (torch.stack(hxs, dim=0), torch.stack(hws, dim=0)), (0, 0)
+
     class _MPSVJPFunction(torch.autograd.Function):
-        """Differentiable VJP node enabling native ``create_graph=True`` double-backward on MPS."""
+        """
+        Differentiable VJP node enabling native ``create_graph=True`` and ``torch.func``
+        higher-order AD.
+        """
 
         @staticmethod
         def forward(
@@ -308,6 +480,9 @@ def _get_torch_mps_layer_fn():
             need_x: bool,
             need_w: bool,
         ):
+            out_dtype = _torch_out_dtype(x, weights)
+            x_dt = x.dtype if x.is_floating_point() else out_dtype
+            w_dt = weights.dtype if weights.is_floating_point() else out_dtype
             x_np = x.detach().to(device="cpu", dtype=torch.float64).numpy()
             w_np = weights.detach().to(device="cpu", dtype=torch.float64).numpy()
             go_np = grad_output.detach().to(device="cpu", dtype=torch.float64).numpy()
@@ -324,8 +499,8 @@ def _get_torch_mps_layer_fn():
                 need_x=need_x,
                 need_w=need_w,
             )
-            gx_t = torch.as_tensor(gx_np, dtype=x.dtype, device=x.device)
-            gw_t = torch.as_tensor(gw_np, dtype=weights.dtype, device=weights.device)
+            gx_t = torch.as_tensor(gx_np, dtype=x_dt, device=x.device)
+            gw_t = torch.as_tensor(gw_np, dtype=w_dt, device=weights.device)
             return gx_t, gw_t
 
         @staticmethod
@@ -344,6 +519,7 @@ def _get_torch_mps_layer_fn():
                 need_w,
             ) = inputs
             ctx.save_for_backward(x, weights, grad_output)
+            ctx.save_for_forward(x, weights, grad_output)
             ctx.circuit = circuit
             ctx.observables = observables
             ctx.input_parameters = input_parameters
@@ -356,90 +532,95 @@ def _get_torch_mps_layer_fn():
         @staticmethod
         def backward(ctx, d_gx: torch.Tensor, d_gw: torch.Tensor):
             x, weights, grad_output = ctx.saved_tensors
-            x_np = x.detach().to(device="cpu", dtype=torch.float64).numpy()
-            w_np = weights.detach().to(device="cpu", dtype=torch.float64).numpy()
-            go_np = grad_output.detach().to(device="cpu", dtype=torch.float64).numpy()
-            dgx_np = (
-                np.zeros_like(x_np)
-                if d_gx is None
-                else d_gx.detach().to(device="cpu", dtype=torch.float64).numpy()
-            )
-            dgw_np = (
-                np.zeros_like(w_np)
-                if d_gw is None
-                else d_gw.detach().to(device="cpu", dtype=torch.float64).numpy()
-            )
+            vx = d_gx if ctx.need_x else None
+            vw = d_gw if ctx.need_w else None
 
             # 1. Gradient w.r.t. grad_output is exact J_x @ d_gx + J_w @ d_gw
             d_go_t = None
             if ctx.needs_input_grad[2]:
-                d_go_np = _mps_batch_jvp_np(
+                d_go_t = _MPSJVPFunction.apply(
+                    x,
+                    weights,
+                    vx,
+                    vw,
                     ctx.circuit,
                     ctx.observables,
-                    x_np,
-                    w_np,
-                    dgx_np if ctx.need_x else None,
-                    dgw_np if ctx.need_w else None,
                     ctx.input_parameters,
                     ctx.weight_parameters,
                     ctx.max_bond_dimension,
                     ctx.max_discarded_weight,
-                )
-                d_go_t = torch.as_tensor(
-                    d_go_np, dtype=grad_output.dtype, device=grad_output.device
-                )
+                ).to(dtype=grad_output.dtype, device=grad_output.device)
 
-            # 2. Second-order gradients w.r.t. (x, weights) via symmetric directional diff of exact
-            # VJP
-            need_hx = ctx.needs_input_grad[0]
-            need_hw = ctx.needs_input_grad[1]
+            # 2. Second-order gradients w.r.t. (x, weights) via vmap-compatible HVP node
+            need_hx = bool(ctx.needs_input_grad[0])
+            need_hw = bool(ctx.needs_input_grad[1])
             hx_t = None
             hw_t = None
             if need_hx or need_hw:
-                norm = float(np.sqrt(np.sum(dgx_np * dgx_np) + np.sum(dgw_np * dgw_np)))
-                if norm == 0.0:
-                    if need_hx:
-                        hx_t = torch.zeros_like(x)
-                    if need_hw:
-                        hw_t = torch.zeros_like(weights)
-                else:
-                    step = 1e-4 / max(norm, 1.0)
-                    gxp, gwp = _mps_batch_vjp_np(
-                        ctx.circuit,
-                        ctx.observables,
-                        x_np + step * dgx_np,
-                        w_np + step * dgw_np,
-                        go_np,
-                        ctx.input_parameters,
-                        ctx.weight_parameters,
-                        ctx.max_bond_dimension,
-                        ctx.max_discarded_weight,
-                        need_x=need_hx,
-                        need_w=need_hw,
-                    )
-                    gxm, gwm = _mps_batch_vjp_np(
-                        ctx.circuit,
-                        ctx.observables,
-                        x_np - step * dgx_np,
-                        w_np - step * dgw_np,
-                        go_np,
-                        ctx.input_parameters,
-                        ctx.weight_parameters,
-                        ctx.max_bond_dimension,
-                        ctx.max_discarded_weight,
-                        need_x=need_hx,
-                        need_w=need_hw,
-                    )
-                    if need_hx:
-                        hx_t = torch.as_tensor(
-                            (gxp - gxm) / (2.0 * step), dtype=x.dtype, device=x.device
-                        )
-                    if need_hw:
-                        hw_t = torch.as_tensor(
-                            (gwp - gwm) / (2.0 * step), dtype=weights.dtype, device=weights.device
-                        )
+                hx_raw, hw_raw = _MPSHVPFunction.apply(
+                    x,
+                    weights,
+                    grad_output,
+                    vx,
+                    vw,
+                    ctx.circuit,
+                    ctx.observables,
+                    ctx.input_parameters,
+                    ctx.weight_parameters,
+                    ctx.max_bond_dimension,
+                    ctx.max_discarded_weight,
+                    need_hx,
+                    need_hw,
+                )
+                if need_hx:
+                    hx_t = hx_raw
+                if need_hw:
+                    hw_t = hw_raw
 
             return hx_t, hw_t, d_go_t, None, None, None, None, None, None, None, None
+
+        @staticmethod
+        def jvp(ctx, tx, tw, t_go, *rest):
+            x, weights, grad_output = ctx.saved_for_forward
+            out_dtype = _torch_out_dtype(x, weights)
+            x_dt = x.dtype if x.is_floating_point() else out_dtype
+            w_dt = weights.dtype if weights.is_floating_point() else out_dtype
+            if tx is not None or tw is not None:
+                d_gx, d_gw = _MPSHVPFunction.apply(
+                    x,
+                    weights,
+                    grad_output,
+                    tx,
+                    tw,
+                    ctx.circuit,
+                    ctx.observables,
+                    ctx.input_parameters,
+                    ctx.weight_parameters,
+                    ctx.max_bond_dimension,
+                    ctx.max_discarded_weight,
+                    ctx.need_x,
+                    ctx.need_w,
+                )
+            else:
+                d_gx = torch.zeros(x.shape, dtype=x_dt, device=x.device)
+                d_gw = torch.zeros(weights.shape, dtype=w_dt, device=weights.device)
+            if t_go is not None:
+                gxo, gwo = _MPSVJPFunction.apply(
+                    x,
+                    weights,
+                    t_go,
+                    ctx.circuit,
+                    ctx.observables,
+                    ctx.input_parameters,
+                    ctx.weight_parameters,
+                    ctx.max_bond_dimension,
+                    ctx.max_discarded_weight,
+                    ctx.need_x,
+                    ctx.need_w,
+                )
+                d_gx = d_gx + gxo
+                d_gw = d_gw + gwo
+            return d_gx, d_gw
 
         @staticmethod
         def vmap(
@@ -541,11 +722,77 @@ def _get_torch_mps_layer_fn():
                 max_bond_dimension,
                 max_discarded_weight,
             )
-            return torch.as_tensor(dy_np, dtype=x.dtype, device=x.device)
+            return torch.as_tensor(dy_np, dtype=_torch_out_dtype(x, weights), device=x.device)
 
         @staticmethod
         def setup_context(ctx, inputs, output):
-            pass
+            (
+                x,
+                weights,
+                dx,
+                dw,
+                circuit,
+                observables,
+                input_parameters,
+                weight_parameters,
+                max_bond_dimension,
+                max_discarded_weight,
+            ) = inputs
+            ctx.save_for_backward(x, weights, dx, dw)
+            ctx.circuit = circuit
+            ctx.observables = observables
+            ctx.input_parameters = input_parameters
+            ctx.weight_parameters = weight_parameters
+            ctx.max_bond_dimension = max_bond_dimension
+            ctx.max_discarded_weight = max_discarded_weight
+
+        @staticmethod
+        def backward(ctx, grad_dy: torch.Tensor):
+            x, weights, dx, dw = ctx.saved_tensors
+            need_x = bool(ctx.needs_input_grad[0])
+            need_w = bool(ctx.needs_input_grad[1])
+            need_dx = bool(ctx.needs_input_grad[2]) and dx is not None
+            need_dw = bool(ctx.needs_input_grad[3]) and dw is not None
+            hx_t = hw_t = g_dx = g_dw = None
+            if need_x or need_w:
+                hx_raw, hw_raw = _MPSHVPFunction.apply(
+                    x,
+                    weights,
+                    grad_dy,
+                    dx,
+                    dw,
+                    ctx.circuit,
+                    ctx.observables,
+                    ctx.input_parameters,
+                    ctx.weight_parameters,
+                    ctx.max_bond_dimension,
+                    ctx.max_discarded_weight,
+                    need_x,
+                    need_w,
+                )
+                if need_x:
+                    hx_t = hx_raw
+                if need_w:
+                    hw_t = hw_raw
+            if need_dx or need_dw:
+                gdx_raw, gdw_raw = _MPSVJPFunction.apply(
+                    x,
+                    weights,
+                    grad_dy,
+                    ctx.circuit,
+                    ctx.observables,
+                    ctx.input_parameters,
+                    ctx.weight_parameters,
+                    ctx.max_bond_dimension,
+                    ctx.max_discarded_weight,
+                    need_dx,
+                    need_dw,
+                )
+                if need_dx:
+                    g_dx = gdx_raw
+                if need_dw:
+                    g_dw = gdw_raw
+            return hx_t, hw_t, g_dx, g_dw, None, None, None, None, None, None
 
         @staticmethod
         def vmap(
@@ -633,7 +880,7 @@ def _get_torch_mps_layer_fn():
                 max_discarded_weight=max_discarded_weight,
             )
             tracker["last_max_discarded_weight"] = max_disc
-            return torch.as_tensor(out_np, dtype=x.dtype, device=x.device)
+            return torch.as_tensor(out_np, dtype=_torch_out_dtype(x, weights), device=x.device)
 
         @staticmethod
         def setup_context(ctx, inputs, output):
@@ -904,7 +1151,12 @@ def _create_torch_mps_quantum_layer():
 
         def entanglement_report(self, sample_input: Sequence[float]) -> MPSEntanglementReport:
             """Compute bipartite entanglement entropy & bond-dimension profile at a sample point."""
-            x_vec = np.asarray(sample_input, dtype=np.float64).reshape(-1)
+            x_vec = np.asarray(
+                sample_input.detach().to(device="cpu", dtype=torch.float64).numpy()
+                if isinstance(sample_input, torch.Tensor)
+                else sample_input,
+                dtype=np.float64,
+            ).reshape(-1)
             if x_vec.shape[0] != len(self.input_parameters):
                 raise ValidationError(
                     f"sample_input must have length {len(self.input_parameters)}, got "
@@ -1010,14 +1262,17 @@ def jax_mps_layer(
             need_w=True,
         )
 
+    import jax.numpy as jnp
+
     @jax.custom_vjp
     def apply_fn(x, weights):
+        out_dtype = jnp.result_type(x.dtype, weights.dtype, jnp.float32)
         out_shape = jax.ShapeDtypeStruct(
             (len(obs_tuple),) if x.ndim == 1 else (x.shape[0], len(obs_tuple)),
-            x.dtype,
+            out_dtype,
         )
         return jax.pure_callback(
-            lambda xa, wa: _eval_np(xa, wa).astype(x.dtype),
+            lambda xa, wa: _eval_np(xa, wa).astype(out_dtype),
             out_shape,
             x,
             weights,
@@ -1029,12 +1284,16 @@ def jax_mps_layer(
 
     def _bwd(res, g):
         x, weights = res
-        gx_spec = jax.ShapeDtypeStruct(x.shape, x.dtype)
-        gw_spec = jax.ShapeDtypeStruct(weights.shape, weights.dtype)
+        out_dtype = jnp.result_type(x.dtype, weights.dtype, jnp.float32)
+        x_float = jnp.issubdtype(x.dtype, jnp.floating)
+        w_float = jnp.issubdtype(weights.dtype, jnp.floating)
+        gx_dt = x.dtype if x_float else out_dtype
+        gw_dt = weights.dtype if w_float else out_dtype
+        gx_spec = jax.ShapeDtypeStruct(x.shape, gx_dt)
+        gw_spec = jax.ShapeDtypeStruct(weights.shape, gw_dt)
         gx, gw = jax.pure_callback(
             lambda xa, wa, ga: tuple(
-                arr.astype(dt)
-                for arr, dt in zip(_vjp_np(xa, wa, ga), (x.dtype, weights.dtype), strict=False)
+                arr.astype(dt) for arr, dt in zip(_vjp_np(xa, wa, ga), (gx_dt, gw_dt), strict=False)
             ),
             (gx_spec, gw_spec),
             x,
@@ -1042,7 +1301,7 @@ def jax_mps_layer(
             g,
             vmap_method="sequential",
         )
-        return gx, gw
+        return (gx if x_float else None), (gw if w_float else None)
 
     apply_fn.defvjp(_fwd, _bwd)
     return apply_fn
@@ -1105,14 +1364,17 @@ def jax_mps_jvp_layer(
             max_discarded_weight,
         )
 
+    import jax.numpy as jnp
+
     @jax.custom_jvp
     def apply_fn(x, weights):
+        out_dtype = jnp.result_type(x.dtype, weights.dtype, jnp.float32)
         out_shape = jax.ShapeDtypeStruct(
             (len(obs_tuple),) if x.ndim == 1 else (x.shape[0], len(obs_tuple)),
-            x.dtype,
+            out_dtype,
         )
         return jax.pure_callback(
-            lambda xa, wa: _eval_np(xa, wa).astype(x.dtype),
+            lambda xa, wa: _eval_np(xa, wa).astype(out_dtype),
             out_shape,
             x,
             weights,
@@ -1124,14 +1386,20 @@ def jax_mps_jvp_layer(
         x, weights = primals
         dx, dw = tangents
         primal_out = apply_fn(x, weights)
+        dx_num = jnp.zeros(x.shape, dtype=primal_out.dtype) if dx.dtype == jax.dtypes.float0 else dx
+        dw_num = (
+            jnp.zeros(weights.shape, dtype=primal_out.dtype)
+            if dw.dtype == jax.dtypes.float0
+            else dw
+        )
         out_shape = jax.ShapeDtypeStruct(primal_out.shape, primal_out.dtype)
         tangent_out = jax.pure_callback(
             lambda xa, wa, dxa, dwa: _jvp_np(xa, wa, dxa, dwa).astype(primal_out.dtype),
             out_shape,
             x,
             weights,
-            dx,
-            dw,
+            dx_num,
+            dw_num,
             vmap_method="sequential",
         )
         return primal_out, tangent_out
@@ -1162,10 +1430,9 @@ def jax_mps_hvp(
     v = jnp.asarray(weight_tangent, dtype=w.dtype)
     if v.shape != w.shape:
         raise ValueError(f"weight_tangent shape {v.shape} must match weights {w.shape}.")
-    v_norm = float(jnp.linalg.norm(v))
-    if v_norm == 0.0:
-        return jnp.zeros_like(w)
-    step = float(eps) / max(v_norm, 1.0)
+    v_norm = jnp.linalg.norm(v)
+    is_zero = v_norm == 0.0
+    step = jnp.asarray(eps, dtype=w.dtype) / jnp.maximum(v_norm, jnp.asarray(1.0, dtype=w.dtype))
 
     def _scalar(ww):
         out = apply_fn(x, ww)
@@ -1174,7 +1441,8 @@ def jax_mps_hvp(
     grad_fn = jax.grad(_scalar)
     gp = grad_fn(w + step * v)
     gm = grad_fn(w - step * v)
-    return (gp - gm) / (2.0 * step)
+    hvp = (gp - gm) / (2.0 * step)
+    return jnp.where(is_zero, jnp.zeros_like(w), hvp)
 
 
 def jax_mps_hessian(
@@ -1517,10 +1785,11 @@ class RiemannianMPOLayer:
         dense W.
         """
         x_arr = np.asarray(x, dtype=np.float64)
-        single = x_arr.ndim == 1
-        if single:
-            x_arr = x_arr[None, :]
-        batch = x_arr.shape[0]
+        in_total = int(np.prod(self.in_dims))
+        if x_arr.ndim < 1 or x_arr.shape[-1] != in_total:
+            raise ValueError(f"Expected input of shape (..., {in_total}); got {x_arr.shape}.")
+        prefix = x_arr.shape[:-1]
+        batch = int(np.prod(prefix))
         # state shape: (batch, r_k, o_0, ..., o_{k-1}, i_k, ..., i_{L-1})
         state = x_arr.reshape((batch, 1) + self.in_dims)
         for k in range(self.n_modes):
@@ -1534,8 +1803,7 @@ class RiemannianMPOLayer:
             # einsum: b r p i s, r o i t -> b t p o s
             st = np.einsum("brpis,roit->btpos", st, core, optimize=True)
             state = st.reshape(batch, r_next, out_prefix * o_k, in_suffix)
-        out = state.reshape(batch, int(np.prod(self.out_dims)))
-        return out[0] if single else out
+        return state.reshape(prefix + (int(np.prod(self.out_dims)),))
 
     def _left_right_orthogonal_factors(self) -> tuple[list[np.ndarray], list[np.ndarray]]:
         """Build left-orthogonal U_k (k=0..L-2) and right-orthogonal V_k (k=1..L-1) cores."""

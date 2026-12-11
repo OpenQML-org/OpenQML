@@ -141,6 +141,38 @@ def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int)
     """Merge adjacent complementary if_else(cond, A, empty) + if_else(cond, empty, B) blocks."""
     from .core import Circuit, Operation
 
+    def _inspect_block(body) -> tuple[set[int], bool]:
+        written: set[int] = set()
+        has_jump = False
+        stack = [body]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            for sub_op in cur.operations:
+                if sub_op.name in {"measure", "classical_set"}:
+                    written.update(sub_op.clbits)
+                elif sub_op.name in {"break_loop", "continue_loop"}:
+                    has_jump = True
+                if sub_op.blocks:
+                    stack.extend(sub_op.blocks)
+        return written, has_jump
+
+    def _can_coalesce(prev, op) -> bool:
+        if op.condition is None:
+            return False
+        cond_bits = set(op.condition.bits)
+        for idx, blk in enumerate(prev.blocks):
+            if blk.operations:
+                written, has_jump = _inspect_block(blk)
+                if written.intersection(cond_bits):
+                    return False
+                if idx == 0 and has_jump:
+                    return False
+        return True
+
     merged = []
     for op in operations:
         if (
@@ -158,12 +190,20 @@ def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int)
                 and not prev.blocks[1].operations
                 and not op.blocks[0].operations
                 and op.blocks[1].operations
+                and _can_coalesce(prev, op)
             ):
                 merged[-1] = Operation(
                     "if_else",
                     (),
                     condition=prev.condition,
-                    blocks=(prev.blocks[0], op.blocks[1]),
+                    blocks=(
+                        prev.blocks[0].with_global_phase(
+                            prev.blocks[0].global_phase + op.blocks[0].global_phase
+                        ),
+                        op.blocks[1].with_global_phase(
+                            op.blocks[1].global_phase + prev.blocks[1].global_phase
+                        ),
+                    ),
                 )
                 continue
             # Case 2: prev has only then_block, op also has only then_block -> merge then_blocks
@@ -172,6 +212,7 @@ def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int)
                 and not prev.blocks[1].operations
                 and op.blocks[0].operations
                 and not op.blocks[1].operations
+                and _can_coalesce(prev, op)
             ):
                 merged[-1] = Operation(
                     "if_else",
@@ -182,8 +223,11 @@ def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int)
                             num_qubits,
                             prev.blocks[0].operations + op.blocks[0].operations,
                             num_clbits=num_clbits,
+                            global_phase=prev.blocks[0].global_phase + op.blocks[0].global_phase,
                         ),
-                        prev.blocks[1],
+                        prev.blocks[1].with_global_phase(
+                            prev.blocks[1].global_phase + op.blocks[1].global_phase
+                        ),
                     ),
                 )
                 continue
@@ -202,12 +246,21 @@ def coalesce_complementary_if_else(operations, num_qubits: int, num_clbits: int)
             and not merged[-1].blocks[1].operations
             and op.blocks[0].operations
             and not op.blocks[1].operations
+            and _can_coalesce(merged[-1], op)
         ):
+            prev = merged[-1]
             merged[-1] = Operation(
                 "if_else",
                 (),
-                condition=merged[-1].condition,
-                blocks=(merged[-1].blocks[0], op.blocks[0]),
+                condition=prev.condition,
+                blocks=(
+                    prev.blocks[0].with_global_phase(
+                        prev.blocks[0].global_phase + op.blocks[1].global_phase
+                    ),
+                    op.blocks[0].with_global_phase(
+                        op.blocks[0].global_phase + prev.blocks[1].global_phase
+                    ),
+                ),
             )
             continue
         merged.append(op)

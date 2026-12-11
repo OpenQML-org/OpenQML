@@ -605,8 +605,11 @@ class QuantumHodgeLaplacian:
         dim: int,
         full_dim: int,
     ) -> np.ndarray:
+        raw_in = np.asarray(initial_state)
+        if raw_in.dtype == np.bool_:
+            raise ValidationError("initial_state must be numeric, not boolean.")
         try:
-            raw = np.asarray(initial_state, dtype=np.complex128)
+            raw = np.asarray(raw_in, dtype=np.complex128)
         except (TypeError, ValueError) as exc:
             raise ValidationError(
                 "initial_state must be convertible to a 1D complex vector."
@@ -897,37 +900,65 @@ class QuantumTopologicalFeatureExtractor:
             num_vertices=pts.shape[0],
         )
 
+    @staticmethod
+    def _is_point_cloud_sequence(data: Any) -> bool:
+        """Return True if data is a non-empty list/tuple of 2D point-cloud array-likes."""
+        if not isinstance(data, (list, tuple)) or len(data) == 0:
+            return False
+        first = data[0]
+        if isinstance(first, np.ndarray):
+            return first.ndim == 2
+        if isinstance(first, (list, tuple)):
+            try:
+                return np.asarray(first).ndim == 2
+            except ValueError:
+                return False
+        return False
+
     def fit(self, X: Any, y: Any = None) -> QuantumTopologicalFeatureExtractor:
-        """Learn a shared multi-scale filtration grid from a point cloud `(N, D)` or batch `(B, N,
-        D)`.
+        """Learn a shared multi-scale filtration grid from a point cloud `(N, D)`,
+        a 3D batch `(B, N, D)`, or a sequence of variable-size 2D point clouds.
         """
         del y
-        raw = np.asarray(X)
-        if raw.ndim == 2:
-            pts = _validate_point_cloud(raw, "X")
-            self._fitted_radii_ = self._resolve_radii(pts, None)
-        elif raw.ndim == 3 and raw.shape[0] >= 1:
-            max_d = 0.0
-            for b in range(raw.shape[0]):
-                pts_b = _validate_point_cloud(raw[b], f"X[{b}]")
-                dist_b = _pairwise_euclidean_distances(pts_b)
-                upper = dist_b[np.triu_indices(pts_b.shape[0], k=1)]
-                pos = upper[(upper > 0.0) & np.isfinite(upper)]
-                if pos.size > 0:
-                    max_d = max(max_d, float(np.max(pos)))
-            if self._radii is not None:
-                self._fitted_radii_ = self._radii.copy()
-            elif max_d <= 0.0:
-                self._fitted_radii_ = np.linspace(0.0, 1.0, self._num_auto_radii, dtype=np.float64)
-            else:
-                max_safe = 0.5 * float(np.finfo(np.float64).max)
-                d_max = min(max_d, max_safe)
-                self._fitted_radii_ = np.linspace(
-                    0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64
-                )
+        if self._is_point_cloud_sequence(X):
+            clouds: list[Any] = list(X)
         else:
-            raise ValidationError(
-                f"X must be a 2D point cloud (N, D) or 3D batch (B, N, D); got shape {raw.shape}."
+            try:
+                raw = np.asarray(X)
+            except ValueError as exc:
+                raise ValidationError(
+                    "X must be a 2D point cloud (N, D), a 3D batch (B, N, D), "
+                    "or a sequence of 2D point clouds."
+                ) from exc
+            if raw.ndim == 2:
+                pts = _validate_point_cloud(raw, "X")
+                self._fitted_radii_ = self._resolve_radii(pts, None)
+                return self
+            if raw.ndim == 3 and raw.shape[0] >= 1:
+                clouds = [raw[b] for b in range(raw.shape[0])]
+            else:
+                raise ValidationError(
+                    "X must be a 2D point cloud (N, D) or 3D batch (B, N, D); "
+                    f"got shape {raw.shape}."
+                )
+
+        max_d = 0.0
+        for b, cloud in enumerate(clouds):
+            pts_b = _validate_point_cloud(cloud, f"X[{b}]")
+            dist_b = _pairwise_euclidean_distances(pts_b)
+            upper = dist_b[np.triu_indices(pts_b.shape[0], k=1)]
+            pos = upper[(upper > 0.0) & np.isfinite(upper)]
+            if pos.size > 0:
+                max_d = max(max_d, float(np.max(pos)))
+        if self._radii is not None:
+            self._fitted_radii_ = self._radii.copy()
+        elif max_d <= 0.0:
+            self._fitted_radii_ = np.linspace(0.0, 1.0, self._num_auto_radii, dtype=np.float64)
+        else:
+            max_safe = 0.5 * float(np.finfo(np.float64).max)
+            d_max = min(max_d, max_safe)
+            self._fitted_radii_ = np.linspace(
+                0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64
             )
         return self
 
@@ -937,9 +968,20 @@ class QuantumTopologicalFeatureExtractor:
         *,
         radii: Sequence[float] | None = None,
     ) -> np.ndarray:
-        """Return a 1D fingerprint for `(N, D)` or 2D `(B, F)` fingerprints for `(B, N, D)`."""
+        """Return a 1D fingerprint for `(N, D)` or 2D `(B, F)` fingerprints for batches."""
         effective_radii = radii if radii is not None else self._fitted_radii_
-        raw = np.asarray(points)
+        if self._is_point_cloud_sequence(points):
+            return np.stack(
+                [self.extract(cloud, radii=effective_radii).fingerprint for cloud in points],
+                axis=0,
+            )
+        try:
+            raw = np.asarray(points)
+        except ValueError as exc:
+            raise ValidationError(
+                "points must be a 2D point cloud (N, D), a 3D batch (B, N, D), "
+                "or a sequence of 2D point clouds."
+            ) from exc
         if raw.ndim == 3:
             if raw.shape[0] < 1:
                 raise ValidationError(f"points batch must be non-empty; got shape {raw.shape}.")

@@ -961,8 +961,9 @@ class _Qasm3Parser:
             lhs_s, rhs_s = lhs_s.strip(), rhs_s.strip()
             if not rhs_s.startswith("measure"):
                 target_c = self._resolve_reg_arg(lhs_s, self.cregs, "classical")
-                if rhs_s in {"0", "1"}:
-                    return (ClassicalAssignOp(target=target_c, op="const", value=int(rhs_s)),)
+                if rhs_s in {"0", "1", "true", "false"}:
+                    val = 1 if rhs_s in {"1", "true"} else 0
+                    return (ClassicalAssignOp(target=target_c, op="const", value=val),)
                 m_not = re.fullmatch(r"[~!]\s*(.+)", rhs_s)
                 if m_not:
                     src = self._resolve_reg_arg(m_not.group(1), self.cregs, "classical")
@@ -1485,7 +1486,8 @@ class DynamicControlFlowLowerer:
                         f"{sym} {creg}[{stmt.sources[1]}];"
                     )
             elif isinstance(stmt, IfElseBlock):
-                lines.append(f"{indent}if ({creg}[{stmt.clbit}] == {stmt.value}) {{")
+                bool_lit = "true" if stmt.value == 1 else "false"
+                lines.append(f"{indent}if ({creg}[{stmt.clbit}] == {bool_lit}) {{")
                 self._emit_qasm3_block(
                     stmt.then_ops,
                     lines,

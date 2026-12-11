@@ -182,8 +182,31 @@ class HamiltonianSSMPlan:
             raise ValidationError(
                 f"Expected non-empty x shape (..., L, {self.d_model}), got {arr.shape}."
             )
+        if arr.ndim == 2:
+            arr = arr[None, :, :]
         delta = _softplus(arr @ params.w_delta + params.b_delta)
         gamma = _softplus(arr @ params.w_gamma + params.b_gamma) + self.damping_floor
+        if self.discretization == "cayley":
+            bsz, seq_len, _ = arr.shape
+            omega = arr @ params.w_omega + params.b_omega
+            eye = np.eye(self.d_state, dtype=np.complex128)
+            h_base = (
+                np.zeros((self.d_state, self.d_state), dtype=np.complex128)
+                if params.h_coupling is None
+                else 0.5 * (params.h_coupling + params.h_coupling.conj().T)
+            )
+            max_sr = 0.0
+            for t in range(seq_len):
+                for b in range(bsz):
+                    dt = float(np.mean(delta[b, t, :]))
+                    gen = 1.0j * (h_base + np.diag(omega[b, t])) + np.diag(gamma[b, t])
+                    lhs = eye + 0.5 * dt * gen
+                    rhs = eye - 0.5 * dt * gen
+                    a_bar = np.linalg.solve(lhs, rhs)
+                    sr = float(np.max(np.abs(np.linalg.eigvals(a_bar))))
+                    if sr > max_sr:
+                        max_sr = sr
+            return max_sr
         return float(np.max(np.exp(-delta * gamma)))
 
 
@@ -385,6 +408,7 @@ __all__ = [
     "HamiltonianSSMParams",
     "HamiltonianSSMPlan",
     "QuantumLinearAttentionPlan",
+    "UnitarySpectralSSMLayer",
     "build_torch_hamiltonian_ssm",
     "jax_hamiltonian_ssm",
 ]
@@ -419,10 +443,24 @@ class UnitarySpectralSSMLayer:
         self.state_dim = int(state_dim)
         self.input_dim = int(input_dim)
         self.output_dim = int(output_dim)
+        if (
+            isinstance(dt, (bool, np.bool_))
+            or not isinstance(dt, (int, float, np.number))
+            or isinstance(dt, (complex, np.complexfloating))
+        ):
+            raise ValidationError("dt must be a finite real number > 0.")
         self.dt = float(dt)
+        if not math.isfinite(self.dt) or self.dt <= 0.0:
+            raise ValidationError("dt must be finite and > 0.")
+        if (
+            isinstance(damping, (bool, np.bool_))
+            or not isinstance(damping, (int, float, np.number))
+            or isinstance(damping, (complex, np.complexfloating))
+        ):
+            raise ValidationError("damping must be a finite real number >= 0.")
         self.damping = float(damping)
-        if self.dt <= 0.0 or self.damping < 0.0:
-            raise ValidationError("dt must be > 0 and damping must be >= 0.")
+        if not math.isfinite(self.damping) or self.damping < 0.0:
+            raise ValidationError("damping must be finite and >= 0.")
         rng = np.random.default_rng(int(seed))
         scale = 1.0 / math.sqrt(float(self.state_dim))
         a_raw = rng.normal(0.0, scale, size=(self.state_dim, self.state_dim)) + 1j * rng.normal(
@@ -469,6 +507,8 @@ class UnitarySpectralSSMLayer:
             raise ValidationError(
                 f"Expected inputs shape (B, L, {self.input_dim}) or (L, {self.input_dim})."
             )
+        if not np.all(np.isfinite(u)):
+            raise ValidationError("inputs must contain only finite values.")
         B_sz, L, _ = u.shape
         U = self.transition_matrix
         h = np.zeros((B_sz, self.state_dim), dtype=np.complex128)
@@ -489,6 +529,8 @@ class UnitarySpectralSSMLayer:
             raise ValidationError(
                 f"Expected inputs shape (B, L, {self.input_dim}) or (L, {self.input_dim})."
             )
+        if not np.all(np.isfinite(u)):
+            raise ValidationError("inputs must contain only finite values.")
         B_sz, L, _ = u.shape
         # Project B and C into Hamiltonian eigenbasis: B_eig = V^H B, C_eig = C V
         B_eig = self._eigvecs.conj().T @ self.B  # (D, in)

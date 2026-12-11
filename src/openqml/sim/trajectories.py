@@ -54,6 +54,12 @@ class ChannelSpec:
     use_unitary_dephasing: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.kind, ChannelKind):
+            try:
+                coerced = ChannelKind(self.kind)
+            except (ValueError, TypeError) as exc:
+                raise ValidationError(f"Unsupported channel kind: {self.kind!r}") from exc
+            object.__setattr__(self, "kind", coerced)
         if self.kind is ChannelKind.CUSTOM_KRAUS:
             if not self.kraus_ops:
                 raise ValidationError("CUSTOM_KRAUS requires non-empty kraus_ops.")
@@ -75,8 +81,13 @@ class ChannelSpec:
             )
             if not np.allclose(acc, np.eye(dim, dtype=np.complex128), atol=1e-10):
                 raise ValidationError("Kraus operators violate completeness sum(K_k^dag K_k) = I.")
-        elif not math.isfinite(self.p) or not (0.0 <= self.p <= 1.0):
-            raise ValidationError(f"Channel parameter p={self.p} must be finite in [0, 1].")
+        elif (
+            isinstance(self.p, bool)
+            or not isinstance(self.p, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(self.p))
+            or not (0.0 <= float(self.p) <= 1.0)
+        ):
+            raise ValidationError(f"Channel parameter p={self.p!r} must be finite in [0, 1].")
 
     @property
     def is_unitary_mixture(self) -> bool:
@@ -121,6 +132,23 @@ class NoiseModel:
     default_2q: tuple[ChannelSpec, ...] = ()
     gate_overrides: Mapping[str, tuple[ChannelSpec, ...]] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.gate_overrides, Mapping):
+            raise ValidationError(
+                "gate_overrides must be a mapping from gate name to ChannelSpec tuple."
+            )
+        normalized: dict[str, tuple[ChannelSpec, ...]] = {}
+        for k, v in self.gate_overrides.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValidationError(f"gate_overrides key must be a non-empty string; got {k!r}.")
+            low = k.lower()
+            if low in normalized:
+                raise ValidationError(
+                    f"Duplicate case-insensitive gate_overrides key: {k!r} collides with {low!r}."
+                )
+            normalized[low] = tuple(v)
+        object.__setattr__(self, "gate_overrides", normalized)
+
     @property
     def is_empty(self) -> bool:
         return not (self.default_1q or self.default_2q or any(self.gate_overrides.values()))
@@ -139,7 +167,7 @@ class NoiseModel:
 @dataclass(frozen=True)
 class TrajectoryConfig:
     n_trajectories: int = 512
-    seed: int = 42
+    seed: int | None = 42
     antithetic: bool = True
     delta: float = 0.05
     max_memory_mb: float = 512.0
@@ -154,13 +182,35 @@ class TrajectoryConfig:
             or self.n_trajectories < 1
         ):
             raise ValidationError("n_trajectories must be an integer >= 1.")
+        if self.seed is not None and (
+            isinstance(self.seed, bool)
+            or not isinstance(self.seed, (int, np.integer))
+            or int(self.seed) < 0
+        ):
+            raise ValidationError("seed must be None or a non-negative integer.")
+        if not isinstance(self.antithetic, bool):
+            raise ValidationError("antithetic must be a bool.")
         if self.antithetic and (self.n_trajectories < 4 or self.n_trajectories % 2 != 0):
             raise ValidationError("n_trajectories must be even and >= 4 when antithetic=True.")
-        if self.renorm_interval < 1:
-            raise ValidationError("renorm_interval must be >= 1.")
-        if not (0.0 < self.delta < 1.0):
+        if (
+            isinstance(self.renorm_interval, bool)
+            or not isinstance(self.renorm_interval, (int, np.integer))
+            or int(self.renorm_interval) < 1
+        ):
+            raise ValidationError("renorm_interval must be an integer >= 1.")
+        if (
+            isinstance(self.delta, bool)
+            or not isinstance(self.delta, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(self.delta))
+            or not (0.0 < float(self.delta) < 1.0)
+        ):
             raise ValidationError("delta must lie in (0, 1).")
-        if not math.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0.0:
+        if (
+            isinstance(self.max_memory_mb, bool)
+            or not isinstance(self.max_memory_mb, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(self.max_memory_mb))
+            or float(self.max_memory_mb) <= 0.0
+        ):
             raise ValidationError("max_memory_mb must be finite and strictly positive.")
         if (
             not isinstance(self.max_batch_size, (int, np.integer))
@@ -168,7 +218,12 @@ class TrajectoryConfig:
             or self.max_batch_size < 1
         ):
             raise ValidationError("max_batch_size must be an integer >= 1.")
-        if not math.isfinite(self.norm_eps) or self.norm_eps <= 0.0:
+        if (
+            isinstance(self.norm_eps, bool)
+            or not isinstance(self.norm_eps, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(self.norm_eps))
+            or float(self.norm_eps) <= 0.0
+        ):
             raise ValidationError("norm_eps must be finite and strictly positive.")
 
 
@@ -181,7 +236,7 @@ class TrajectoryResult:
     n_trajectories: int
     n_effective_samples: int
     delta: float
-    seed: int
+    seed: int | None
 
 
 def _obs_spectral_range(obs: PauliString | Hamiltonian) -> float:
@@ -474,6 +529,8 @@ class QuantumTrajectoryPlan:
                     self._apply_indexed_1q(states, idx, wires[0], _PAULI_MATS[pa])
                 if pb != "I":
                     self._apply_indexed_1q(states, idx, wires[1], _PAULI_MATS[pb])
+        else:
+            raise ValidationError(f"Unsupported unitary-mixture channel kind: {ch.kind!r}")
 
     def _apply_non_unitary_kraus(
         self, states: np.ndarray, wires: tuple[int, ...], ch: ChannelSpec, u: np.ndarray
@@ -504,14 +561,15 @@ class QuantumTrajectoryPlan:
             return
 
         # General Kraus fallback (CUSTOM_KRAUS or explicit non-unitary PHASE_DAMPING)
-        ops = (
-            ch.kraus_ops
-            if ch.kind is ChannelKind.CUSTOM_KRAUS
-            else (
+        if ch.kind is ChannelKind.CUSTOM_KRAUS:
+            ops = ch.kraus_ops
+        elif ch.kind is ChannelKind.PHASE_DAMPING:
+            ops = (
                 np.diag([1.0, math.sqrt(max(0.0, 1.0 - ch.p))]).astype(np.complex128),
                 np.diag([0.0, math.sqrt(ch.p)]).astype(np.complex128),
             )
-        )
+        else:
+            raise ValidationError(f"Unsupported non-unitary channel kind: {ch.kind!r}")
         assert ops is not None
         # Compute p_k = ||K_k |psi>||^2 for each trajectory
         b = states.shape[0]

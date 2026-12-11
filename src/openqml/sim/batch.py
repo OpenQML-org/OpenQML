@@ -271,21 +271,38 @@ def expectations_batch(
     from .dense import _expectations_from_state, _TensorOps
 
     options = ExecutionOptions(max_qubits, max_memory_mb, seed, max_branches)
-    if (
-        isinstance(circuits, Circuit)
-        and not circuits.has_effects
-        and isinstance(backend, str)
-        and backend == "numpy"
-    ):
-        from ..ir.core import UNITARY_GATES
-        from ..runtime.backends import _LocalBackend
-        from ._parameter_batch import numpy_expectations
+    if isinstance(circuits, Circuit) and not circuits.has_effects:
+        is_numpy = isinstance(backend, str) and backend == "numpy"
+        from ..runtime import backends as _rt_backends
 
-        device = get_backend("numpy")
-        if type(device) is _LocalBackend and device.capabilities.gates == UNITARY_GATES:
-            output = numpy_expectations(circuits, observables, bindings, options, device)
-            if output is not None:
-                return output
+        has_hw_candidate = any(
+            getattr(b, "capabilities", None) is not None
+            and b.capabilities.device_type in {"QPU", "GPU"}
+            and getattr(b, "is_available", lambda: True)()
+            for b in _rt_backends._REGISTRY.values()
+        )
+        is_default_auto = not has_hw_candidate and (
+            (isinstance(backend, str) and backend == "auto")
+            or (not isinstance(backend, str) and backend is get_backend("auto"))
+        )
+        if is_numpy or (
+            is_default_auto
+            and circuits.num_qubits <= 16
+            and (options.max_qubits is None or circuits.num_qubits <= options.max_qubits)
+        ):
+            from ..ir.core import UNITARY_GATES
+            from ..runtime.backends import _LocalBackend
+            from ._parameter_batch import numpy_expectations
+
+            device = get_backend("numpy")
+            if (
+                type(device) is _LocalBackend
+                and device.capabilities.gates == UNITARY_GATES
+                and (is_numpy or all(op.name in UNITARY_GATES for op in circuits.operations))
+            ):
+                output = numpy_expectations(circuits, observables, bindings, options, device)
+                if output is not None:
+                    return output
     values = _bound(circuits, bindings)
     sources = (circuits,) if not values and isinstance(circuits, Circuit) else values
     observables = _observables(observables, sources, allow_sparse=True)

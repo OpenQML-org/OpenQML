@@ -1,6 +1,7 @@
 """OpenQML CUDA statevector kernels. Import only after selecting a supported device."""
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from math import cos, prod, sin
 
 import numpy as np
@@ -1529,7 +1530,10 @@ def launch_fused_batched_2q(state, matrix, wires, width):
     bit_lo = 1 << (width - 1 - lo_q)
 
     s2d = state.reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
-    if not s2d.is_cuda:
+    use_triton = s2d.is_cuda or bool(
+        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
+    )
+    if not use_triton:
         # Portable PyTorch vectorized fallback
         t = s2d.reshape(rows, 1 << hi_q, 2, 1 << (lo_q - hi_q - 1), 2, 1 << (width - 1 - lo_q))
         t = t.permute(0, 1, 3, 5, 2, 4).reshape(rows, -1, 4)
@@ -1544,7 +1548,7 @@ def launch_fused_batched_2q(state, matrix, wires, width):
     out_buf = torch.empty_like(s2d)
     block = 128
     grid = (rows, (num_groups + block - 1) // block)
-    with torch.cuda.device(s2d.device):
+    with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
         _fused_batched_2q_kernel[grid](
             torch.view_as_real(s2d),
             torch.view_as_real(mat),
@@ -1582,8 +1586,9 @@ def _fused_batched_pauli_exp_kernel(
     s_base = row * state_row_stride
     acc = tl.zeros((BLOCK,), dtype=state_ptr.dtype.element_ty)
 
-    for tile in range(tl.cdiv(dim, BLOCK)):
-        idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    start = tl.full((), 0, tl.int64)
+    while start < dim:
+        idx = start + tl.arange(0, BLOCK).to(tl.int64)
         active = idx < dim
         partner = idx ^ x_mask
 
@@ -1607,6 +1612,7 @@ def _fused_batched_pauli_exp_kernel(
         odd = (0x6996 >> (bits & 15)) & 1
         sgn = tl.where(odd != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
         acc += sgn * val
+        start += BLOCK
 
     tl.store(out_ptr + row * out_row_stride + m, tl.sum(acc, axis=0))
 
@@ -1628,7 +1634,10 @@ def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
         return state.real.new_zeros(batch_shape + (num_obs,))
 
     s2d = state.reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
-    if not s2d.is_cuda:
+    use_triton = s2d.is_cuda or bool(
+        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
+    )
+    if not use_triton:
         idx = torch.arange(dim, device=state.device, dtype=torch.int64)
         out = s2d.real.new_empty((rows, num_obs))
         i_powers = (1.0 + 0j, -1j, -1.0 + 0j, 1j)
@@ -1648,7 +1657,7 @@ def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
 
     out = s2d.real.new_empty((rows, num_obs))
     block = 256
-    with torch.cuda.device(s2d.device):
+    with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
         _fused_batched_pauli_exp_kernel[(rows, num_obs)](
             torch.view_as_real(s2d),
             xm,
@@ -3141,27 +3150,24 @@ def _adjoint_1q_vjp_kernel(
     si_ptr,
     cr_ptr,
     ci_ptr,
+    mat_ptr,
     partial_ptr,
     half_dim,
     bit_shift,
     op_type,
     is_last,
-    u00r,
-    u00i,
-    u01r,
-    u01i,
-    u10r,
-    u10i,
-    u11r,
-    u11i,
+    grid_n,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(1).to(tl.int64)
     k = pid * BLOCK + tl.arange(0, BLOCK)
     mask = k < half_dim
     low_mask = (1 << bit_shift) - 1
-    i0 = ((k >> bit_shift) << (bit_shift + 1)) | (k & low_mask)
-    i1 = i0 | (1 << bit_shift)
+    base_i0 = ((k >> bit_shift) << (bit_shift + 1)) | (k & low_mask)
+    row_off = row * (2 * half_dim)
+    i0 = row_off + base_i0
+    i1 = row_off + (base_i0 | (1 << bit_shift))
 
     s0r = tl.load(sr_ptr + i0, mask=mask, other=0.0)
     s0i = tl.load(si_ptr + i0, mask=mask, other=0.0)
@@ -3184,9 +3190,17 @@ def _adjoint_1q_vjp_kernel(
         acc = -2.0 * (c1r * s1i - c1i * s1r)
     acc = tl.where(mask, acc, 0.0)
     if op_type > 0:
-        tl.store(partial_ptr + pid, tl.sum(acc, axis=0))
+        tl.store(partial_ptr + row * grid_n + pid, tl.sum(acc, axis=0))
 
     if is_last == 0:
+        u00r = tl.load(mat_ptr + 0)
+        u00i = tl.load(mat_ptr + 1)
+        u01r = tl.load(mat_ptr + 2)
+        u01i = tl.load(mat_ptr + 3)
+        u10r = tl.load(mat_ptr + 4)
+        u10i = tl.load(mat_ptr + 5)
+        u11r = tl.load(mat_ptr + 6)
+        u11i = tl.load(mat_ptr + 7)
         ns0r = u00r * s0r - u00i * s0i + u01r * s1r - u01i * s1i
         ns0i = u00r * s0i + u00i * s0r + u01r * s1i + u01i * s1r
         ns1r = u10r * s0r - u10i * s0i + u11r * s1r - u11i * s1i
@@ -3245,12 +3259,16 @@ def launch_adjoint_vjp_tape(
     if len(ar_list) != n_gates:
         raise ValueError("launch_adjoint_vjp_tape op_types and arities length mismatch.")
 
+    dev = state.device
     s_work = state.to(dtype=torch.complex128).clone().contiguous()
     c_work = costate.to(dtype=torch.complex128).clone().contiguous()
-    out_grads = torch.zeros((rows, n_gates), dtype=torch.float64, device=state.device)
+    out_grads = torch.zeros((rows, n_gates), dtype=torch.float64, device=dev)
+    if rows == 0:
+        return s_work.to(dtype=state.dtype), c_work.to(dtype=costate.dtype), out_grads
 
     block = min(1024, max(64, 1 << (half_dim - 1).bit_length()))
     grid_n = (half_dim + block - 1) // block
+    partial = torch.empty((rows, grid_n), dtype=torch.float64, device=dev)
 
     for g in range(n_gates - 1, -1, -1):
         ty = ty_list[g]
@@ -3260,56 +3278,45 @@ def launch_adjoint_vjp_tape(
         if offsets is not None and hasattr(inv_matrices, "ndim") and inv_matrices.ndim == 1:
             off = int(offsets[g])
             mat = torch.as_tensor(
-                inv_matrices[off : off + g_dim * g_dim], dtype=torch.complex128, device=state.device
+                inv_matrices[off : off + g_dim * g_dim], dtype=torch.complex128, device=dev
             ).reshape(g_dim, g_dim)
         else:
             mat = inv_matrices[g]
             if not isinstance(mat, torch.Tensor):
-                mat = torch.as_tensor(mat, dtype=torch.complex128, device=state.device)
+                mat = torch.as_tensor(mat, dtype=torch.complex128, device=dev)
             else:
-                mat = mat.to(device=state.device, dtype=torch.complex128)
+                mat = mat.to(device=dev, dtype=torch.complex128)
             mat = mat.reshape(g_dim, g_dim)
 
         if ar == 1:
             q0 = int(qubits[g][0])
             bit_shift = width - 1 - q0
-            m_cpu = mat.detach().cpu()
-            u00r, u00i = float(m_cpu[0, 0].real), float(m_cpu[0, 0].imag)
-            u01r, u01i = float(m_cpu[0, 1].real), float(m_cpu[0, 1].imag)
-            u10r, u10i = float(m_cpu[1, 0].real), float(m_cpu[1, 0].imag)
-            u11r, u11i = float(m_cpu[1, 1].real), float(m_cpu[1, 1].imag)
-            partial = torch.empty((grid_n,), dtype=torch.float64, device=state.device)
-            for r in range(rows):
-                sr = s_work[r].real.contiguous()
-                si = s_work[r].imag.contiguous()
-                cr = c_work[r].real.contiguous()
-                ci = c_work[r].imag.contiguous()
-                _adjoint_1q_vjp_kernel[(grid_n,)](
+            mat_ri = torch.view_as_real(mat.contiguous()).reshape(-1)
+            sr = s_work.real.contiguous()
+            si = s_work.imag.contiguous()
+            cr = c_work.real.contiguous()
+            ci = c_work.imag.contiguous()
+            with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+                _adjoint_1q_vjp_kernel[(rows, grid_n)](
                     sr,
                     si,
                     cr,
                     ci,
+                    mat_ri,
                     partial,
                     half_dim,
                     bit_shift,
                     ty,
                     is_last,
-                    u00r,
-                    u00i,
-                    u01r,
-                    u01i,
-                    u10r,
-                    u10i,
-                    u11r,
-                    u11i,
+                    grid_n,
                     BLOCK=block,
                     num_warps=4,
                 )
-                if ty > 0:
-                    out_grads[r, g] = partial.sum()
-                if is_last == 0:
-                    s_work[r] = torch.complex(sr, si)
-                    c_work[r] = torch.complex(cr, ci)
+            if ty > 0:
+                out_grads[:, g] = partial.sum(dim=1)
+            if is_last == 0:
+                s_work = torch.complex(sr, si)
+                c_work = torch.complex(cr, ci)
         elif ar == 2:
             if is_last == 0:
                 wires = (int(qubits[g][0]), int(qubits[g][1]))
@@ -3390,23 +3397,25 @@ def launch_mps_apply_1q_site(site, matrix):
     si = work.imag.contiguous()
     total = chi_l * chi_r
     block = 256 if total >= 256 else 64
+    dev = site.device
     grid_n = (total + block - 1) // block
-    _mps_apply_1q_site_kernel[(grid_n,)](
-        sr,
-        si,
-        chi_l,
-        chi_r,
-        u00r,
-        u00i,
-        u01r,
-        u01i,
-        u10r,
-        u10i,
-        u11r,
-        u11i,
-        BLOCK=block,
-        num_warps=4,
-    )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        _mps_apply_1q_site_kernel[(grid_n,)](
+            sr,
+            si,
+            chi_l,
+            chi_r,
+            u00r,
+            u00i,
+            u01r,
+            u01i,
+            u10r,
+            u10i,
+            u11r,
+            u11i,
+            BLOCK=block,
+            num_warps=4,
+        )
     return torch.complex(sr, si).to(dtype=site.dtype)
 
 
@@ -3527,23 +3536,25 @@ def launch_mps_contract_2q_gate(left, right, matrix):
     or_t = torch.empty((2 * chi_l, 2 * chi_r), dtype=torch.float64, device=left.device)
     oi_t = torch.empty((2 * chi_l, 2 * chi_r), dtype=torch.float64, device=left.device)
 
+    dev = left.device
     block_c = 64 if chi_r <= 64 else 128
     grid = (chi_l, (chi_r + block_c - 1) // block_c)
-    _mps_contract_2q_gate_kernel[grid](
-        lr,
-        li,
-        rr,
-        ri,
-        mr,
-        mi,
-        or_t,
-        oi_t,
-        chi_l,
-        chi_m,
-        chi_r,
-        BLOCK_C=block_c,
-        num_warps=4,
-    )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        _mps_contract_2q_gate_kernel[grid](
+            lr,
+            li,
+            rr,
+            ri,
+            mr,
+            mi,
+            or_t,
+            oi_t,
+            chi_l,
+            chi_m,
+            chi_r,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
     return torch.complex(or_t, oi_t).to(dtype=left.dtype)
 
 
@@ -3636,26 +3647,28 @@ def launch_mps_transfer_left(env, site, pauli_code: int):
     or_t = torch.zeros((chi_r, chi_r), dtype=torch.float64, device=site.device)
     oi_t = torch.zeros((chi_r, chi_r), dtype=torch.float64, device=site.device)
 
+    dev = site.device
     block_c = 64 if chi_r <= 64 else 128
     grid = (chi_r, (chi_r + block_c - 1) // block_c)
-    for idx, (s_i, t_i, c_re, c_im) in enumerate(_TRITON_PAULI_TERMS[pauli_code]):
-        _mps_transfer_step_kernel[grid](
-            er,
-            ei,
-            sr,
-            si,
-            or_t,
-            oi_t,
-            chi_l,
-            chi_r,
-            s_i,
-            t_i,
-            c_re,
-            c_im,
-            1 if idx > 0 else 0,
-            BLOCK_C=block_c,
-            num_warps=4,
-        )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        for idx, (s_i, t_i, c_re, c_im) in enumerate(_TRITON_PAULI_TERMS[pauli_code]):
+            _mps_transfer_step_kernel[grid](
+                er,
+                ei,
+                sr,
+                si,
+                or_t,
+                oi_t,
+                chi_l,
+                chi_r,
+                s_i,
+                t_i,
+                c_re,
+                c_im,
+                1 if idx > 0 else 0,
+                BLOCK_C=block_c,
+                num_warps=4,
+            )
     return torch.complex(or_t, oi_t).to(dtype=site.dtype)
 
 
@@ -3736,26 +3749,28 @@ def launch_mps_transfer_right(env, site, pauli_code: int):
     or_t = torch.zeros((chi_l, chi_l), dtype=torch.float64, device=site.device)
     oi_t = torch.zeros((chi_l, chi_l), dtype=torch.float64, device=site.device)
 
+    dev = site.device
     block_a = 64 if chi_l <= 64 else 128
     grid = (chi_l, (chi_l + block_a - 1) // block_a)
-    for idx, (s_i, t_i, c_re, c_im) in enumerate(_TRITON_PAULI_TERMS[pauli_code]):
-        _mps_transfer_right_step_kernel[grid](
-            er,
-            ei,
-            sr,
-            si,
-            or_t,
-            oi_t,
-            chi_l,
-            chi_r,
-            s_i,
-            t_i,
-            c_re,
-            c_im,
-            1 if idx > 0 else 0,
-            BLOCK_A=block_a,
-            num_warps=4,
-        )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        for idx, (s_i, t_i, c_re, c_im) in enumerate(_TRITON_PAULI_TERMS[pauli_code]):
+            _mps_transfer_right_step_kernel[grid](
+                er,
+                ei,
+                sr,
+                si,
+                or_t,
+                oi_t,
+                chi_l,
+                chi_r,
+                s_i,
+                t_i,
+                c_re,
+                c_im,
+                1 if idx > 0 else 0,
+                BLOCK_A=block_a,
+                num_warps=4,
+            )
     return torch.complex(or_t, oi_t).to(dtype=site.dtype)
 
 
@@ -3813,13 +3828,17 @@ def launch_apply_phase_table(state, qubits, phases):
 
     work = state.to(dtype=torch.complex128).reshape(-1, dim).clone().contiguous()
     rows = int(work.shape[0])
+    dev = state.device
     block = 256 if dim >= 256 else 64
     grid = ((dim + block - 1) // block,)
-    for r in range(rows):
-        sr = work[r].real.contiguous()
-        si = work[r].imag.contiguous()
-        _apply_phase_table_kernel[grid](sr, si, pr, pi, shifts, dim, k_q, BLOCK=block, num_warps=4)
-        work[r] = torch.complex(sr, si)
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        for r in range(rows):
+            sr = work[r].real.contiguous()
+            si = work[r].imag.contiguous()
+            _apply_phase_table_kernel[grid](
+                sr, si, pr, pi, shifts, dim, k_q, BLOCK=block, num_warps=4
+            )
+            work[r] = torch.complex(sr, si)
     return work.reshape(state.shape).to(dtype=state.dtype)
 
 
@@ -3903,24 +3922,25 @@ def launch_mps_overlap(sites_a, sites_b):
         oi_t = torch.empty((ar, br), dtype=torch.float64, device=dev)
         block_br = 64 if br <= 64 else 128
         grid = (ar, (br + block_br - 1) // block_br)
-        _mps_overlap_step_kernel[grid](
-            er,
-            ei,
-            ar_t,
-            ai_t,
-            br_t,
-            bi_t,
-            or_t,
-            oi_t,
-            al,
-            ar,
-            bl,
-            br,
-            BLOCK_BR=block_br,
-            num_warps=4,
-        )
+        with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+            _mps_overlap_step_kernel[grid](
+                er,
+                ei,
+                ar_t,
+                ai_t,
+                br_t,
+                bi_t,
+                or_t,
+                oi_t,
+                al,
+                ar,
+                bl,
+                br,
+                BLOCK_BR=block_br,
+                num_warps=4,
+            )
         er, ei = or_t, oi_t
-    return torch.complex(er[0, 0], ei[0, 0])
+    return torch.complex(er[0, 0], ei[0, 0]).to(dtype=sites_a[0].dtype)
 
 
 def launch_mps_pauli_expectation_batch(sites, codes, starts, stops):
@@ -4011,22 +4031,23 @@ def launch_mps_local_expectation(sites_a, sites_b, site_a: int, site_b: int, op_
         or_t = torch.empty((ar, br), dtype=torch.float64, device=dev)
         oi_t = torch.empty((ar, br), dtype=torch.float64, device=dev)
         blk = 64 if br <= 64 else 128
-        _mps_overlap_step_kernel[(ar, (br + blk - 1) // blk)](
-            er,
-            ei,
-            a_c.real.contiguous(),
-            a_c.imag.contiguous(),
-            b_c.real.contiguous(),
-            b_c.imag.contiguous(),
-            or_t,
-            oi_t,
-            al,
-            ar,
-            bl,
-            br,
-            BLOCK_BR=blk,
-            num_warps=4,
-        )
+        with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+            _mps_overlap_step_kernel[(ar, (br + blk - 1) // blk)](
+                er,
+                ei,
+                a_c.real.contiguous(),
+                a_c.imag.contiguous(),
+                b_c.real.contiguous(),
+                b_c.imag.contiguous(),
+                or_t,
+                oi_t,
+                al,
+                ar,
+                bl,
+                br,
+                BLOCK_BR=blk,
+                num_warps=4,
+            )
         er, ei = or_t, oi_t
     env = torch.complex(er, ei)
     # Fused 2-site GPU contraction for ket block with 4x4 operator
@@ -4046,22 +4067,23 @@ def launch_mps_local_expectation(sites_a, sites_b, site_a: int, site_b: int, op_
         or_t = torch.empty((ar, br), dtype=torch.float64, device=dev)
         oi_t = torch.empty((ar, br), dtype=torch.float64, device=dev)
         blk = 64 if br <= 64 else 128
-        _mps_overlap_step_kernel[(ar, (br + blk - 1) // blk)](
-            er,
-            ei,
-            a_c.real.contiguous(),
-            a_c.imag.contiguous(),
-            b_c.real.contiguous(),
-            b_c.imag.contiguous(),
-            or_t,
-            oi_t,
-            al,
-            ar,
-            bl,
-            br,
-            BLOCK_BR=blk,
-            num_warps=4,
-        )
+        with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+            _mps_overlap_step_kernel[(ar, (br + blk - 1) // blk)](
+                er,
+                ei,
+                a_c.real.contiguous(),
+                a_c.imag.contiguous(),
+                b_c.real.contiguous(),
+                b_c.imag.contiguous(),
+                or_t,
+                oi_t,
+                al,
+                ar,
+                bl,
+                br,
+                BLOCK_BR=blk,
+                num_warps=4,
+            )
         er, ei = or_t, oi_t
     return torch.complex(er[0, 0], ei[0, 0])
 
@@ -4185,19 +4207,20 @@ def launch_nqs_rbm_local_energy(
                 dtheta = dtheta + sq2.unsqueeze(1) * w_t[int(q)].unsqueeze(0)
             out_r = torch.empty(B, dtype=torch.float64, device=dev)
             out_i = torch.empty(B, dtype=torch.float64, device=dev)
-            _nqs_rbm_log_ratio_kernel[(B,)](
-                th_r,
-                th_i,
-                l2_r,
-                l2_i,
-                dtheta.real.contiguous(),
-                dtheta.imag.contiguous(),
-                out_r,
-                out_i,
-                H,
-                BLOCK_H=blk,
-                num_warps=4,
-            )
+            with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+                _nqs_rbm_log_ratio_kernel[(B,)](
+                    th_r,
+                    th_i,
+                    l2_r,
+                    l2_i,
+                    dtheta.real.contiguous(),
+                    dtheta.imag.contiguous(),
+                    out_r,
+                    out_i,
+                    H,
+                    BLOCK_H=blk,
+                    num_warps=4,
+                )
             log_ratio = vis_lr + torch.complex(out_r, out_i)
             e_loc = e_loc + me * torch.exp(log_ratio)
     return e_loc
@@ -4267,7 +4290,10 @@ def launch_shadow_pauli_expectation(bases, outcomes, p_off, p_q, p_ax):
     if M == 0:
         return out
     blk = 128 if S >= 128 else 64
-    _shadow_pauli_exp_kernel[(M,)](b_t, o_t, off_t, q_t, ax_t, out, S, N, BLOCK_S=blk, num_warps=4)
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        _shadow_pauli_exp_kernel[(M,)](
+            b_t, o_t, off_t, q_t, ax_t, out, S, N, BLOCK_S=blk, num_warps=4
+        )
     return out
 
 
@@ -4334,21 +4360,22 @@ def launch_qaoa_ising_layer(state, cost_diag, gammas, betas):
     blk = 256 if dim >= 256 else 64
     num_pairs = dim >> 1
     blk_p = 256 if num_pairs >= 256 else max(1, num_pairs)
-    for g_val, b_val in zip(gammas, betas, strict=False):
-        gf = float(g_val)
-        bf = float(b_val)
-        if gf != 0.0:
-            _qaoa_cost_phase_kernel[(triton.cdiv(dim, blk),)](
-                psi_r, psi_i, cost, gf, dim, BLOCK=blk, num_warps=4
-            )
-        if bf != 0.0:
-            cb = float(cos(bf))
-            sb = float(sin(bf))
-            for q in range(n_qubits):
-                stride = 1 << q
-                _qaoa_x_mixer_bit_kernel[(triton.cdiv(num_pairs, blk_p),)](
-                    psi_r, psi_i, cb, sb, stride, num_pairs, BLOCK=blk_p, num_warps=4
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        for g_val, b_val in zip(gammas, betas, strict=False):
+            gf = float(g_val)
+            bf = float(b_val)
+            if gf != 0.0:
+                _qaoa_cost_phase_kernel[(triton.cdiv(dim, blk),)](
+                    psi_r, psi_i, cost, gf, dim, BLOCK=blk, num_warps=4
                 )
+            if bf != 0.0:
+                cb = float(cos(bf))
+                sb = float(sin(bf))
+                for q in range(n_qubits):
+                    stride = 1 << q
+                    _qaoa_x_mixer_bit_kernel[(triton.cdiv(num_pairs, blk_p),)](
+                        psi_r, psi_i, cb, sb, stride, num_pairs, BLOCK=blk_p, num_warps=4
+                    )
     out_state = torch.complex(psi_r, psi_i)
     energy = torch.sum((psi_r * psi_r + psi_i * psi_i) * cost)
     return out_state, energy
@@ -4445,73 +4472,74 @@ def launch_qaoa_ising_adjoint_grad(state, cost_diag, gammas, betas):
     n_blocks_dim = triton.cdiv(dim, blk)
     n_blocks_pairs = triton.cdiv(num_pairs, blk_p)
 
-    # 1. Forward pass
-    for g_val, b_val in zip(gammas, betas, strict=False):
-        gf = float(g_val)
-        bf = float(b_val)
-        if gf != 0.0:
-            _qaoa_cost_phase_kernel[(n_blocks_dim,)](
-                psi_r, psi_i, cost, gf, dim, BLOCK=blk, num_warps=4
-            )
-        if bf != 0.0:
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        # 1. Forward pass
+        for g_val, b_val in zip(gammas, betas, strict=False):
+            gf = float(g_val)
+            bf = float(b_val)
+            if gf != 0.0:
+                _qaoa_cost_phase_kernel[(n_blocks_dim,)](
+                    psi_r, psi_i, cost, gf, dim, BLOCK=blk, num_warps=4
+                )
+            if bf != 0.0:
+                cb = float(cos(bf))
+                sb = float(sin(bf))
+                for q in range(n_qubits):
+                    stride = 1 << q
+                    _qaoa_x_mixer_bit_kernel[(n_blocks_pairs,)](
+                        psi_r, psi_i, cb, sb, stride, num_pairs, BLOCK=blk_p, num_warps=4
+                    )
+
+        energy = torch.sum((psi_r * psi_r + psi_i * psi_i) * cost)
+        lam_r = (cost * psi_r).contiguous()
+        lam_i = (cost * psi_i).contiguous()
+        partial_dim = torch.empty((n_blocks_dim,), device=dev, dtype=torch.float64)
+        partial_pairs = torch.empty((n_blocks_pairs,), device=dev, dtype=torch.float64)
+        grad_gammas = torch.empty((p_layers,), device=dev, dtype=torch.float64)
+        grad_betas = torch.empty((p_layers,), device=dev, dtype=torch.float64)
+
+        # 2. Exact reverse-mode adjoint pass
+        for layer in range(p_layers - 1, -1, -1):
+            gf = float(gammas[layer])
+            bf = float(betas[layer])
             cb = float(cos(bf))
             sb = float(sin(bf))
+            gb_acc = torch.zeros((), device=dev, dtype=torch.float64)
+            do_x = bf != 0.0
             for q in range(n_qubits):
                 stride = 1 << q
-                _qaoa_x_mixer_bit_kernel[(n_blocks_pairs,)](
-                    psi_r, psi_i, cb, sb, stride, num_pairs, BLOCK=blk_p, num_warps=4
+                _qaoa_adjoint_x_mixer_bit_kernel[(n_blocks_pairs,)](
+                    psi_r,
+                    psi_i,
+                    lam_r,
+                    lam_i,
+                    partial_pairs,
+                    cb,
+                    sb,
+                    stride,
+                    num_pairs,
+                    DO_UNCOMPUTE=do_x,
+                    BLOCK=blk_p,
+                    num_warps=4,
                 )
+                gb_acc = gb_acc + torch.sum(partial_pairs)
+            grad_betas[layer] = 2.0 * gb_acc
 
-    energy = torch.sum((psi_r * psi_r + psi_i * psi_i) * cost)
-    lam_r = (cost * psi_r).contiguous()
-    lam_i = (cost * psi_i).contiguous()
-    partial_dim = torch.empty((n_blocks_dim,), device=dev, dtype=torch.float64)
-    partial_pairs = torch.empty((n_blocks_pairs,), device=dev, dtype=torch.float64)
-    grad_gammas = torch.empty((p_layers,), device=dev, dtype=torch.float64)
-    grad_betas = torch.empty((p_layers,), device=dev, dtype=torch.float64)
-
-    # 2. Exact reverse-mode adjoint pass
-    for layer in range(p_layers - 1, -1, -1):
-        gf = float(gammas[layer])
-        bf = float(betas[layer])
-        cb = float(cos(bf))
-        sb = float(sin(bf))
-        gb_acc = torch.zeros((), device=dev, dtype=torch.float64)
-        do_x = bf != 0.0
-        for q in range(n_qubits):
-            stride = 1 << q
-            _qaoa_adjoint_x_mixer_bit_kernel[(n_blocks_pairs,)](
+            do_c = gf != 0.0 and layer > 0
+            _qaoa_adjoint_cost_phase_kernel[(n_blocks_dim,)](
                 psi_r,
                 psi_i,
                 lam_r,
                 lam_i,
-                partial_pairs,
-                cb,
-                sb,
-                stride,
-                num_pairs,
-                DO_UNCOMPUTE=do_x,
-                BLOCK=blk_p,
+                cost,
+                partial_dim,
+                gf,
+                dim,
+                DO_UNCOMPUTE=do_c,
+                BLOCK=blk,
                 num_warps=4,
             )
-            gb_acc = gb_acc + torch.sum(partial_pairs)
-        grad_betas[layer] = 2.0 * gb_acc
-
-        do_c = gf != 0.0 and layer > 0
-        _qaoa_adjoint_cost_phase_kernel[(n_blocks_dim,)](
-            psi_r,
-            psi_i,
-            lam_r,
-            lam_i,
-            cost,
-            partial_dim,
-            gf,
-            dim,
-            DO_UNCOMPUTE=do_c,
-            BLOCK=blk,
-            num_warps=4,
-        )
-        grad_gammas[layer] = 2.0 * torch.sum(partial_dim)
+            grad_gammas[layer] = 2.0 * torch.sum(partial_dim)
 
     return energy, grad_gammas, grad_betas
 
@@ -4572,19 +4600,20 @@ def launch_mps_mpo_heff_matvec(L, W1, W2, R, theta):
     out_r = torch.empty((afh_total * chi_r,), device=dev, dtype=torch.float64)
     out_i = torch.empty((afh_total * chi_r,), device=dev, dtype=torch.float64)
     blk_ie = 128 if wr_chir >= 128 else 32
-    _mps_heff_stage4_kernel[(afh_total * chi_r,)](
-        t3.real.contiguous(),
-        t3.imag.contiguous(),
-        r_t.real.contiguous(),
-        r_t.imag.contiguous(),
-        out_r,
-        out_i,
-        afh_total,
-        chi_r,
-        wr_chir,
-        BLOCK_IE=blk_ie,
-        num_warps=4,
-    )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        _mps_heff_stage4_kernel[(afh_total * chi_r,)](
+            t3.real.contiguous(),
+            t3.imag.contiguous(),
+            r_t.real.contiguous(),
+            r_t.imag.contiguous(),
+            out_r,
+            out_i,
+            afh_total,
+            chi_r,
+            wr_chir,
+            BLOCK_IE=blk_ie,
+            num_warps=4,
+        )
     return torch.complex(out_r, out_i).reshape(chi_l, d1, d2, chi_r)
 
 
@@ -4626,13 +4655,16 @@ def launch_clifford_rowsum_xor(x_tab, z_tab, mask_rows, pivot_row: int):
     zt = torch.as_tensor(z_tab, device=dev, dtype=torch.int64).clone().contiguous()
     mr = torch.as_tensor(mask_rows, device=dev, dtype=torch.int8).contiguous()
     n_rows, n_words = int(xt.shape[0]), int(xt.shape[1])
+    if n_rows == 0 or n_words == 0:
+        return xt, zt
     px = xt[int(pivot_row)].clone().contiguous()
     pz = zt[int(pivot_row)].clone().contiguous()
     blk_w = 64 if n_words >= 64 else max(1, 1 << (n_words - 1).bit_length())
     grid = (n_rows, triton.cdiv(n_words, blk_w))
-    _clifford_rowsum_xor_kernel[grid](
-        xt, zt, mr, px, pz, n_rows, n_words, BLOCK_W=blk_w, num_warps=4
-    )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        _clifford_rowsum_xor_kernel[grid](
+            xt, zt, mr, px, pz, n_rows, n_words, BLOCK_W=blk_w, num_warps=4
+        )
     return xt, zt
 
 
@@ -4677,18 +4709,19 @@ def launch_sb_symplectic_step(J, h, x_batch, y_batch, dt: float, a0: float, ak: 
     field = (sgn @ j_t.T + h_t[None, :]).contiguous()
     total = int(x_t.numel())
     blk = 256 if total >= 256 else 64
-    _sb_symplectic_wall_kernel[(triton.cdiv(total, blk),)](
-        x_t,
-        y_t,
-        field,
-        float(a0 - ak),
-        float(dt),
-        float(a0),
-        float(c0),
-        total,
-        BLOCK=blk,
-        num_warps=4,
-    )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        _sb_symplectic_wall_kernel[(triton.cdiv(total, blk),)](
+            x_t,
+            y_t,
+            field,
+            float(a0 - ak),
+            float(dt),
+            float(a0),
+            float(c0),
+            total,
+            BLOCK=blk,
+            num_warps=4,
+        )
     return x_t, y_t
 
 
@@ -4735,18 +4768,19 @@ def launch_csr_complex_spmv(indptr, indices, data, x_vec):
     yr = torch.empty((n_rows,), device=dev, dtype=torch.float64)
     yi = torch.empty((n_rows,), device=dev, dtype=torch.float64)
     if n_rows:
-        _csr_complex_spmv_kernel[(n_rows,)](
-            ip,
-            ix,
-            dt,
-            xv.real.contiguous(),
-            xv.imag.contiguous(),
-            yr,
-            yi,
-            n_rows,
-            BLOCK=32,
-            num_warps=1,
-        )
+        with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+            _csr_complex_spmv_kernel[(n_rows,)](
+                ip,
+                ix,
+                dt,
+                xv.real.contiguous(),
+                xv.imag.contiguous(),
+                yr,
+                yi,
+                n_rows,
+                BLOCK=32,
+                num_warps=1,
+            )
     return torch.complex(yr, yi)
 
 
@@ -4784,9 +4818,10 @@ def launch_ising_cost_diag(J, h, offset: float = 0.0):
     dim = 1 << n
     out = torch.empty((dim,), device=dev, dtype=torch.float64)
     blk = 256 if dim >= 256 else max(1, dim)
-    _ising_cost_diag_kernel[(triton.cdiv(dim, blk),)](
-        j_t, h_t, out, float(offset), dim, N_QUBITS=n, BLOCK=blk, num_warps=4
-    )
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        _ising_cost_diag_kernel[(triton.cdiv(dim, blk),)](
+            j_t, h_t, out, float(offset), dim, N_QUBITS=n, BLOCK=blk, num_warps=4
+        )
     return out
 
 
@@ -4820,11 +4855,12 @@ def launch_fwht_real(data, normalize: int = 0):
     n_pairs = dim // 2
     blk = 256 if n_pairs >= 256 else max(1, n_pairs)
     half_len = 1
-    while half_len < dim:
-        _fwht_stage_kernel[(triton.cdiv(n_pairs, blk),)](
-            x, half_len, n_pairs, BLOCK=blk, num_warps=4
-        )
-        half_len <<= 1
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        while half_len < dim:
+            _fwht_stage_kernel[(triton.cdiv(n_pairs, blk),)](
+                x, half_len, n_pairs, BLOCK=blk, num_warps=4
+            )
+            half_len <<= 1
     if normalize == 1:
         x = x * (dim**-0.5)
     elif normalize == 2:

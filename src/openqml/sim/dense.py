@@ -1782,6 +1782,62 @@ def expectations(
     if not native and not local_controls:
         if batch_shape is not None and not routed:
             raise ValidationError("batch_shape requires a native or automatic backend.")
+        from ..runtime import backends as _rt_backends
+
+        has_hw_candidate = any(
+            getattr(b, "capabilities", None) is not None
+            and b.capabilities.device_type in {"QPU", "GPU"}
+            and getattr(b, "is_available", lambda: True)()
+            for b in _rt_backends._REGISTRY.values()
+        )
+        is_default_auto = not has_hw_candidate and (
+            (isinstance(backend, str) and backend == "auto") or device is get_backend("auto")
+        )
+        if (
+            is_default_auto
+            and not circuit.has_effects
+            and circuit.num_qubits <= 16
+            and (limits.get("max_qubits") is None or circuit.num_qubits <= limits["max_qubits"])
+        ):
+            from ..ir.core import UNITARY_GATES
+            from ..runtime.backends import _LocalBackend
+
+            numpy_dev = get_backend("numpy")
+            if (
+                type(numpy_dev) is _LocalBackend
+                and numpy_dev.capabilities.gates == UNITARY_GATES
+                and all(op.name in UNITARY_GATES for op in circuit.operations)
+            ):
+                budget = get_compute_kernel()._prepare_budget(limits.get("max_memory_mb", 256))
+                bind_map = {} if bindings is None else bindings
+                is_batched = batch_shape is not None or any(np.ndim(v) for v in bind_map.values())
+                if not is_batched:
+                    if 64 * (1 << circuit.num_qubits) <= budget.max_bytes:
+                        backend = "numpy"
+                        native = True
+                else:
+                    try:
+                        requested = (
+                            ()
+                            if batch_shape is None
+                            else tuple(
+                                integer(n, "batch dimension")
+                                for n in _as_tuple(batch_shape, "batch_shape")
+                            )
+                        )
+                        arrays = {
+                            name: _checked(np.asarray(value)) for name, value in bind_map.items()
+                        }
+                        shape = np.broadcast_shapes(requested, *(v.shape for v in arrays.values()))
+                    except (TypeError, ValueError) as exc:
+                        raise ValidationError(
+                            "Circuit parameter batch shapes cannot be broadcast together."
+                        ) from exc
+                    count = math.prod(shape)
+                    if count > 0 and 64 * count * (1 << circuit.num_qubits) <= budget.max_bytes:
+                        backend = "numpy"
+                        native = True
+    if not native and not local_controls:
         if device.capabilities.native_expectations:
             from .batch import expectations_batch
 

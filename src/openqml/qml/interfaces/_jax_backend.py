@@ -18,7 +18,7 @@ class JAXNativeBackend:
         native_expectations=True,
         exact_expectations=True,
         deterministic_expectations=True,
-        density_matrix=True,
+        density_matrix=False,
         channels=True,
         reset=True,
         classical_control=True,
@@ -47,6 +47,8 @@ class JAXNativeBackend:
         from ...sim.batch import _observables
 
         observables = _observables(observables, circuits)
+        if any(circuit.parameters for circuit in circuits):
+            raise ValidationError("JAX backend execution requires fully bound circuits.")
         for circuit in circuits:
             self._layer(circuit, observables, options)
 
@@ -65,7 +67,7 @@ class JAXNativeBackend:
                 self._admitted[key] = QuantumLayer(
                     circuit,
                     (),
-                    tuple(sorted(circuit.parameters)),
+                    (),
                     observables,
                     backend="jax",
                     max_qubits=options.max_qubits,

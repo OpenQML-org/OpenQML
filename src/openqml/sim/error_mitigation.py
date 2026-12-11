@@ -64,9 +64,14 @@ class NoisyDensityExecutor:
         noisy = Circuit(
             circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
         )
-        for op in circuit.operations:
+        virtual_indices = getattr(circuit, "_pec_virtual_op_indices", ())
+        for idx, op in enumerate(circuit.operations):
             noisy = noisy.append(op)
-            if op.name in {"barrier", "measure", "reset", "id"} or op.name in CHANNEL_GATES:
+            if (
+                idx in virtual_indices
+                or op.name in {"barrier", "measure", "reset", "id"}
+                or op.name in CHANNEL_GATES
+            ):
                 continue
             if len(op.qubits) == 1 and self.single_qubit_error > 0.0:
                 noisy = noisy.depolarizing(self.single_qubit_error, op.qubits[0])
@@ -216,7 +221,29 @@ def fold_circuit_unitary(
         raise ValidationError("scale_factor must be finite and >= 1.0.")
     if strategy not in ("global", "local_left", "local_random"):
         raise ValidationError("strategy must be 'global', 'local_left', or 'local_random'.")
-    ops = [op for op in circuit.operations if op.name not in {"barrier", "measure", "reset"}]
+    for op in circuit.operations:
+        if op.name == "reset":
+            raise ValidationError(
+                "fold_circuit_unitary does not support non-unitary 'reset' operations."
+            )
+        if (
+            op.condition is not None
+            or op.blocks
+            or op.name
+            in {
+                "if_else",
+                "while_loop",
+                "break_loop",
+                "continue_loop",
+                "classical_set",
+                "index_error",
+            }
+        ):
+            raise ValidationError(
+                f"fold_circuit_unitary does not support mid-circuit control flow or classical "
+                f"operation {op.name!r}."
+            )
+    ops = [op for op in circuit.operations if op.name not in {"barrier", "measure"}]
     # Group each unitary gate with any immediately-following noise channels so folding
     # never attempts to take the unitary inverse of non-unitary quantum channels.
     leading_channels: list[Operation] = []
@@ -240,7 +267,7 @@ def fold_circuit_unitary(
         )
         return cleaned, 1.0
 
-    k = int(round(d * (scale_factor - 1.0) / 2.0))
+    k = int(math.floor(d * (scale_factor - 1.0) / 2.0 + 0.5))
     n_full, s = divmod(k, d)
     eff_scale = 1.0 + (2.0 * k) / d
 
@@ -339,11 +366,47 @@ def mitigate_zne(
     if max(scales) - min(scales) < 1e-12:
         raise ValidationError("scale_factors must have at least 2 distinct values >= 1.0.")
 
+    d_unitary = sum(
+        1
+        for op in circuit.operations
+        if op.name not in {"barrier", "measure", "reset"} and op.name not in CHANNEL_GATES
+    )
+    if d_unitary == 0:
+        cleaned, _ = fold_circuit_unitary(circuit, 1.0, strategy=folding, seed=seed)
+        raw_vals, raw_ses = executor.run_expectation([cleaned], observable, shots=shots)
+        vals, ses = _validate_executor_output(raw_vals, raw_ses, 1, label="mitigate_zne")
+        unmit = float(vals[0])
+        return MitigationResult(
+            value=unmit,
+            std_error=float(ses[0]),
+            unmitigated_value=unmit,
+            sampling_overhead=1.0,
+            method=f"zne_{extrapolator}",
+            diagnostics={
+                "effective_scales": (1.0,),
+                "raw_values": vals.tolist(),
+                "unclamped_value": unmit,
+            },
+        )
     folded_circuits: list[Circuit] = []
     eff_scales: list[float] = []
+    seen_req_scales: list[float] = []
+    used_ks: set[int] = set()
     for i, sf in enumerate(scales):
+        req_is_dup = any(abs(sf - prev) < 1e-12 for prev in seen_req_scales)
+        target_sf = sf
+        if d_unitary > 0:
+            k_cand = (
+                0 if abs(sf - 1.0) < 1e-9 else int(math.floor(d_unitary * (sf - 1.0) / 2.0 + 0.5))
+            )
+            if not req_is_dup and k_cand in used_ks:
+                while k_cand in used_ks:
+                    k_cand += 1
+                target_sf = 1.0 + (2.0 * k_cand) / d_unitary
+            used_ks.add(k_cand)
+        seen_req_scales.append(sf)
         fc, es = fold_circuit_unitary(
-            circuit, sf, strategy=folding, seed=None if seed is None else seed + i
+            circuit, target_sf, strategy=folding, seed=None if seed is None else seed + i
         )
         folded_circuits.append(fc)
         eff_scales.append(es)
@@ -372,7 +435,7 @@ def mitigate_zne(
         beta = proj @ vals
         val0 = float(beta[0])
         se0 = float(math.sqrt(float(np.sum((proj[0] ** 2) * (ses**2))))) if np.any(ses > 0) else 0.0
-        overhead = float(np.sum(np.abs(proj[0])))
+        overhead = float(np.sum(np.abs(proj[0])) ** 2)
     elif extrapolator == "exponential":
         if np.ptp(lam) < 1e-12:
             raise ValidationError(
@@ -450,7 +513,7 @@ def mitigate_zne(
             se0 = (
                 float(math.sqrt(float(np.sum((best_w0**2) * (ses**2))))) if np.any(ses > 0) else 0.0
             )
-            overhead = float(np.sum(np.abs(best_w0)))
+            overhead = float(np.sum(np.abs(best_w0)) ** 2)
     elif extrapolator == "richardson":
         # Barycentric Lagrange weights at lambda = 0: c_j = prod_{k != j} lam_k / (lam_k - lam_j)
         m = len(lam)
@@ -466,7 +529,7 @@ def mitigate_zne(
                     coeffs[j] *= lam[k] / diff
         val0 = float(np.dot(coeffs, vals))
         se0 = float(math.sqrt(float(np.sum((coeffs**2) * (ses**2)))))
-        overhead = float(np.sum(coeffs**2))
+        overhead = float(np.sum(np.abs(coeffs)) ** 2)
     else:
         raise ValidationError("extrapolator must be 'richardson', 'exponential', or 'linear'.")
 
@@ -580,6 +643,24 @@ def mitigate_pec(
         )
     gamma = math.exp(log_gamma)
 
+    pauli_mul = {
+        ("i", "i"): "i",
+        ("i", "x"): "x",
+        ("i", "y"): "y",
+        ("i", "z"): "z",
+        ("x", "i"): "x",
+        ("x", "x"): "i",
+        ("x", "y"): "z",
+        ("x", "z"): "y",
+        ("y", "i"): "y",
+        ("y", "x"): "z",
+        ("y", "y"): "i",
+        ("y", "z"): "x",
+        ("z", "i"): "z",
+        ("z", "x"): "y",
+        ("z", "y"): "x",
+        ("z", "z"): "i",
+    }
     sampled_circuits: list[Circuit] = []
     signs = np.empty(num_samples, dtype=np.float64)
     for s_idx in range(num_samples):
@@ -587,14 +668,22 @@ def mitigate_pec(
             circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
         )
         sign = 1.0
+        virtual_indices: set[int] = set()
         for op, ch in zip(circuit.operations, op_channels, strict=False):
             c = c.append(op)
+            net_pauli: dict[int, str] = {}
             for q, axis, rate in ch:
                 # Sample Pauli insertion with probability (1 - e^{-2 rate}) / 2
                 p_ins = 0.5 * (1.0 - math.exp(-2.0 * rate))
                 if rng.random() < p_ins:
-                    c = c.gate(axis, q)
+                    net_pauli[q] = pauli_mul[(net_pauli.get(q, "i"), axis)]
                     sign = -sign
+            for q, axis in net_pauli.items():
+                if axis != "i":
+                    virtual_indices.add(len(c.operations))
+                    c = c.gate(axis, q)
+        if virtual_indices:
+            object.__setattr__(c, "_pec_virtual_op_indices", frozenset(virtual_indices))
         sampled_circuits.append(c)
         signs[s_idx] = sign
 
@@ -652,36 +741,78 @@ def mitigate_cdr(
         raise ValidationError("ridge_alpha must be finite and >= 0.0.")
     circuit = _to_ir(program)
     _validate_mitigation_inputs(circuit, observable, shots, label="mitigate_cdr")
+    for op in circuit.operations:
+        if op.name == "reset":
+            raise ValidationError("mitigate_cdr does not support non-unitary 'reset' operations.")
+        if (
+            op.condition is not None
+            or op.blocks
+            or op.name
+            in {
+                "if_else",
+                "while_loop",
+                "break_loop",
+                "continue_loop",
+                "classical_set",
+                "index_error",
+            }
+        ):
+            raise ValidationError(
+                f"mitigate_cdr does not support mid-circuit control flow or classical "
+                f"operation {op.name!r}."
+            )
     rng = np.random.default_rng(seed)
 
-    # Identify non-Clifford parameterized rotation indices
-    rot_indices = [
+    # Identify non-Clifford gate indices (parameterized rotations/u/controlled rotations + t/tdg)
+    param_non_clifford = {
+        "rx",
+        "ry",
+        "rz",
+        "p",
+        "rxx",
+        "ryy",
+        "rzz",
+        "u",
+        "crx",
+        "cry",
+        "crz",
+        "cp",
+    }
+    fixed_non_clifford = {"t", "tdg"}
+    non_clifford = [
         i
         for i, op in enumerate(circuit.operations)
-        if op.name in {"rx", "ry", "rz", "p", "rxx", "ryy", "rzz"}
+        if op.name in param_non_clifford or op.name in fixed_non_clifford
     ]
+    clifford_t_replacements = ("s", "sdg", "z", "id")
 
     train_circuits: list[Circuit] = []
     for _ in range(num_training_circuits):
-        # Keep up to max_non_clifford rotations; snap the rest to nearest multiple of pi/2
-        keep_count = min(len(rot_indices), max_non_clifford)
+        # Always replace at least one non-Clifford gate when present so training circuits
+        # are never exact clones of the target circuit.
+        keep_count = min(max(len(non_clifford) - 1, 0), max_non_clifford)
         keep_set = (
-            set(rng.choice(rot_indices, size=keep_count, replace=False).tolist())
+            set(rng.choice(non_clifford, size=keep_count, replace=False).tolist())
             if keep_count > 0
             else set()
         )
         ops_new: list[Operation] = []
         for i, op in enumerate(circuit.operations):
-            if i in rot_indices and i not in keep_set:
-                p0 = op.params[0]
-                ang = float(p0.evaluate({})) if isinstance(p0, Expression) else float(p0)
-                # Snap to nearest Clifford angle k * pi/2 (with small random jitter of +/- pi/2 for
-                # diversity)
-                k_near = int(round(ang / (0.5 * math.pi)))
-                if rng.random() < 0.3:
-                    k_near += int(rng.choice([-1, 1]))
-                snapped = k_near * 0.5 * math.pi
-                ops_new.append(Operation(op.name, op.qubits, (snapped,)))
+            if i in non_clifford and i not in keep_set:
+                if op.name in fixed_non_clifford:
+                    cliff_name = clifford_t_replacements[int(rng.integers(0, 4))]
+                    ops_new.append(Operation(cliff_name, op.qubits))
+                else:
+                    snapped_params = []
+                    for p in op.params:
+                        ang = float(p.evaluate({})) if isinstance(p, Expression) else float(p)
+                        # Snap to nearest Clifford angle k * pi/2 (with small random jitter of
+                        # +/- pi/2 for diversity)
+                        k_near = int(round(ang / (0.5 * math.pi)))
+                        if rng.random() < 0.3:
+                            k_near += int(rng.choice([-1, 1]))
+                        snapped_params.append(k_near * 0.5 * math.pi)
+                    ops_new.append(Operation(op.name, op.qubits, tuple(snapped_params)))
             else:
                 ops_new.append(op)
         train_circuits.append(
@@ -692,7 +823,7 @@ def mitigate_cdr(
         kept = tuple(
             op
             for op in circ.operations
-            if op.name not in {"barrier", "measure", "reset"}
+            if op.name not in {"barrier", "measure"}
             and (not strip_channels or op.name not in CHANNEL_GATES)
         )
         return Circuit(

@@ -519,15 +519,19 @@ class PulseSchedule:
                 lines.append(f"    shift_phase({inst.channel}_frame, -theta);")
                 lines.append("}")
             elif inst.gate_name in {"rx", "ry"}:
-                amp = inst.params.get("amp", 0.5)
+                pi_amp = inst.params.get("pi_amp", 0.5)
                 sigma = inst.params.get("sigma_ns", 8.75)
                 beta = inst.params.get("beta", 0.5)
                 lines.append(f"defcal {inst.gate_name}(angle[64] theta) {q_str} {{")
+                if inst.gate_name == "ry":
+                    lines.append(f"    shift_phase({inst.channel}_frame, pi / 2);")
                 lines.append(
                     f"    play({inst.channel}_frame, "
-                    f"gaussian_drag({amp:.6f}, {inst.duration_ns:.2f}ns, "
+                    f"gaussian_drag((theta / pi) * {pi_amp:.6f}, {inst.duration_ns:.2f}ns, "
                     f"{sigma:.2f}ns, {beta:.4f}));"
                 )
+                if inst.gate_name == "ry":
+                    lines.append(f"    shift_phase({inst.channel}_frame, -pi / 2);")
                 lines.append("}")
             elif inst.envelope == "GaussianDRAG":
                 amp = inst.params.get("amp", 0.25)
@@ -1021,6 +1025,17 @@ class PulseLoweringCompiler:
                 ops.append(Operation("cz", (c, t)))
                 _emit_1q_native(ops, t, h_mat, self.native_basis)
 
+        def emit_ry(q: int, angle: float) -> None:
+            if abs(angle) < 1e-15:
+                return
+            if self.native_basis == "cz_native":
+                ops.append(Operation("ry", (q,), (angle,)))
+            else:
+                c_half = math.cos(angle / 2.0)
+                s_half = math.sin(angle / 2.0)
+                ry_mat = np.array([[c_half, -s_half], [s_half, c_half]], dtype=np.complex128)
+                _emit_1q_native(ops, q, ry_mat, self.native_basis)
+
         for op in routed.operations:
             name = op.name
             if (
@@ -1089,6 +1104,51 @@ class PulseLoweringCompiler:
                 emit_cx(c, t)
                 _emit_1q_native(ops, c, rx_m, self.native_basis)
                 _emit_1q_native(ops, t, rx_m, self.native_basis)
+                continue
+            if name == "crz":
+                c, t = op.qubits
+                p0 = op.params[0]
+                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
+                ops.append(Operation("rz", (t,), (half,)))
+                emit_cx(c, t)
+                ops.append(Operation("rz", (t,), (-half,)))
+                emit_cx(c, t)
+                continue
+            if name == "cry":
+                c, t = op.qubits
+                p0 = op.params[0]
+                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
+                emit_ry(t, half)
+                emit_cx(c, t)
+                emit_ry(t, -half)
+                emit_cx(c, t)
+                continue
+            if name == "crx":
+                c, t = op.qubits
+                p0 = op.params[0]
+                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
+                _emit_1q_native(ops, t, h_mat, self.native_basis)
+                ops.append(Operation("rz", (t,), (half,)))
+                emit_cx(c, t)
+                ops.append(Operation("rz", (t,), (-half,)))
+                emit_cx(c, t)
+                _emit_1q_native(ops, t, h_mat, self.native_basis)
+                continue
+            if name == "cp":
+                c, t = op.qubits
+                p0 = op.params[0]
+                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
+                ops.append(Operation("rz", (c,), (half,)))
+                ops.append(Operation("rz", (t,), (half,)))
+                emit_cx(c, t)
+                ops.append(Operation("rz", (t,), (-half,)))
+                emit_cx(c, t)
+                continue
+            if name == "ch":
+                c, t = op.qubits
+                emit_ry(t, math.pi / 4.0)
+                emit_cx(c, t)
+                emit_ry(t, -math.pi / 4.0)
                 continue
             if len(op.qubits) == 1:
                 if (self.native_basis == "ibm_ecr" and name in {"rz", "sx", "x"}) or (

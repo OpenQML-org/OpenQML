@@ -195,7 +195,13 @@ def _differentiable_diagonal():
                 if dangle and index >= 0:
                     weight = torch.where(negative, -torque, torque) if a else torque
                     values.append(torch.where(selected, weight, 0).sum(dim=-1))
-            return state, torch.stack(values, dim=-1) if dangle else None, None
+            return (
+                state,
+                (torch.stack(values, dim=-1) if values else torch.zeros_like(angles))
+                if dangle
+                else None,
+                None,
+            )
 
     return Diagonal
 
@@ -276,30 +282,85 @@ def apply_device_contraction(plan, left, right, ops):
     return launch_contraction(plan, left, right)
 
 
+def _any_requires_grad(torch, *args) -> bool:
+    if not torch.is_grad_enabled():
+        return False
+    for arg in args:
+        if isinstance(arg, torch.Tensor):
+            if arg.requires_grad:
+                return True
+        elif isinstance(arg, (list, tuple)):
+            for item in arg:
+                if isinstance(item, torch.Tensor) and item.requires_grad:
+                    return True
+    return False
+
+
+def _launch_pauli_grouped(state, words, weight=None):
+    import torch
+
+    from ..ir.observables import _masks
+    from ._triton_kernels import launch_pauli_group
+
+    word_tuple = tuple(words)
+    if not word_tuple:
+        return launch_pauli_group(state, word_tuple, weight)
+    if any(not isinstance(word, str) or (1 << len(word)) != state.shape[-1] for word in word_tuple):
+        return launch_pauli_group(state, word_tuple, weight)
+
+    groups: dict[int, list[tuple[int, str]]] = {}
+    for idx, word in enumerate(word_tuple):
+        flip = _masks(word[::-1])[0]
+        groups.setdefault(flip, []).append((idx, word))
+    if len(groups) == 1:
+        return launch_pauli_group(state, word_tuple, weight)
+
+    if weight is None:
+        out = state.real.new_empty(state.shape[:-1] + (len(word_tuple),))
+        for items in groups.values():
+            idxs = [i for i, _ in items]
+            grp_words = tuple(w for _, w in items)
+            grp_res = launch_pauli_group(state, grp_words)
+            for local_i, orig_i in enumerate(idxs):
+                out[..., orig_i] = grp_res[..., local_i]
+        return out
+
+    total = None
+    for items in groups.values():
+        idxs = [i for i, _ in items]
+        grp_words = tuple(w for _, w in items)
+        idx_t = torch.tensor(idxs, dtype=torch.long, device=weight.device)
+        grp_weight = weight.index_select(-1, idx_t)
+        grp_grad = launch_pauli_group(state, grp_words, grp_weight)
+        total = grp_grad if total is None else total + grp_grad
+    return total
+
+
 @lru_cache(maxsize=1)
 def _differentiable_pauli():
     import torch
 
-    from ._triton_kernels import launch_pauli_group
     from .dense import _native_pauli_plan
 
     class PauliExpectation(torch.autograd.Function):
         @staticmethod
         def forward(ctx, state, words):
             ctx.single = isinstance(words, str)
-            ctx.words = (words,) if ctx.single else words
+            ctx.words = (words,) if ctx.single else tuple(words)
             ctx.save_for_backward(state)
-            result = launch_pauli_group(state, ctx.words)
+            result = _launch_pauli_grouped(state, ctx.words)
             return result[..., 0] if ctx.single else result
 
         @staticmethod
         def backward(ctx, weight):
             (state,) = ctx.saved_tensors
+            if not ctx.words:
+                return torch.zeros_like(state), None
             if ctx.single:
                 weight = weight[..., None]
-            if not torch.is_grad_enabled() and supports_device_kernel(state, None, torch):
-                return launch_pauli_group(state, ctx.words, weight), None
-            gradient = 0
+            if not torch.is_grad_enabled() and _use_triton_kernel(state, None, torch):
+                return _launch_pauli_grouped(state, ctx.words, weight), None
+            gradient = torch.zeros_like(state)
             for i, word in enumerate(ctx.words):
                 index, phase = _native_pauli_plan(word, torch, state.dtype, state.device)
                 gradient = (
@@ -361,7 +422,7 @@ def device_pauli_expectations(state, words):
             z_masks.append(zm)
             y_mod4.append(ym & 3)
         return launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4)
-    return launch_pauli_group(state, word_tuple)
+    return _launch_pauli_grouped(state, word_tuple)
 
 
 @lru_cache(maxsize=1)
@@ -417,7 +478,7 @@ def apply_device_gate_3q(state, matrix, wires, width, torch):
 
 
 def device_pauli_inner_product(bra, ket, flips, signs, y_mod4, torch):
-    if supports_device_kernel(ket, bra, torch):
+    if supports_device_kernel(ket, bra, torch) and not _any_requires_grad(torch, bra, ket):
         from ._triton_kernels import launch_pauli_inner_product
 
         return launch_pauli_inner_product(bra, ket, flips, signs, y_mod4)
@@ -652,8 +713,8 @@ def apply_device_kraus_1q(rho, kraus_ops, qubit, n_qubits):
         import numpy as np
 
         k_arr = np.asarray(kraus_ops, dtype=rho.dtype)
-        if k_arr.ndim != 3 or k_arr.shape[1:] != (2, 2):
-            raise ValueError(f"kraus_ops must have shape (K, 2, 2), got {k_arr.shape}.")
+        if k_arr.ndim != 3 or k_arr.shape[0] == 0 or k_arr.shape[1:] != (2, 2):
+            raise ValueError(f"kraus_ops must have shape (K, 2, 2) with K >= 1, got {k_arr.shape}.")
         was_2d = rho.ndim == 2
         r3 = rho[None, ...] if was_2d else rho
         b_size = r3.shape[0]
@@ -668,6 +729,8 @@ def apply_device_kraus_1q(rho, kraus_ops, qubit, n_qubits):
     import torch
 
     if isinstance(kraus_ops, (list, tuple)):
+        if not kraus_ops:
+            raise ValueError("kraus_ops must be non-empty with shape (K, 2, 2).")
         k_tensor = torch.stack(
             [torch.as_tensor(op, device=rho.device, dtype=rho.dtype) for op in kraus_ops],
             dim=0,
@@ -675,8 +738,10 @@ def apply_device_kraus_1q(rho, kraus_ops, qubit, n_qubits):
     else:
         k_tensor = torch.as_tensor(kraus_ops, device=rho.device, dtype=rho.dtype)
 
-    if k_tensor.ndim != 3 or k_tensor.shape[1:] != (2, 2):
-        raise ValueError(f"kraus_ops must have shape (K, 2, 2), got {tuple(k_tensor.shape)}.")
+    if k_tensor.ndim != 3 or k_tensor.shape[0] == 0 or k_tensor.shape[1:] != (2, 2):
+        raise ValueError(
+            f"kraus_ops must have shape (K, 2, 2) with K >= 1, got {tuple(k_tensor.shape)}."
+        )
 
     was_2d = rho.ndim == 2
     if (
@@ -1203,6 +1268,8 @@ def apply_device_density_channel(
     if not _use_triton_kernel(rho, None, torch) or (torch.is_grad_enabled() and rho.requires_grad):
         return None
     dim = 1 << int(num_qubits)
+    if rho.ndim not in (1, 2) or rho.numel() != dim * dim:
+        return None
     was_1d = rho.ndim == 1
     rho_2d = rho.clone().reshape(dim, dim).contiguous()
     if channel_name == "depolarizing":
@@ -1294,9 +1361,7 @@ def device_state_density_fidelity_batch(states, rho):
     """Dispatch batched <psi_b|rho|psi_b> fidelities to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(states, None, torch) or (
-        torch.is_grad_enabled() and states.requires_grad
-    ):
+    if not _use_triton_kernel(states, None, torch) or _any_requires_grad(torch, states, rho):
         return None
     from ._triton_kernels import launch_state_density_fidelity_batch
 
@@ -1307,9 +1372,7 @@ def execute_device_gate_tape(state, arities, qubits, matrices, offsets=None):
     """Dispatch a fused 1Q/2Q/3Q/4Q gate tape to Triton GPU kernels when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or (
-        torch.is_grad_enabled() and state.requires_grad
-    ):
+    if not _use_triton_kernel(state, None, torch) or _any_requires_grad(torch, state, matrices):
         return None
     from ._triton_kernels import launch_gate_tape
 
@@ -1322,8 +1385,8 @@ def execute_device_adjoint_vjp_tape(
     """Dispatch fused reverse-mode adjoint VJP tape to Triton GPU kernels when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or (
-        torch.is_grad_enabled() and (state.requires_grad or costate.requires_grad)
+    if not _use_triton_kernel(state, None, torch) or _any_requires_grad(
+        torch, state, costate, inv_matrices
     ):
         return None
     from ._triton_kernels import launch_adjoint_vjp_tape
@@ -1335,9 +1398,7 @@ def apply_device_mps_1q_site(site, matrix):
     "Dispatch 1-qubit MPS site tensor update (chi_L, 2, chi_R) to Triton GPU kernel when active."
     import torch
 
-    if not _use_triton_kernel(site, None, torch) or (
-        torch.is_grad_enabled() and site.requires_grad
-    ):
+    if not _use_triton_kernel(site, None, torch) or _any_requires_grad(torch, site, matrix):
         return None
     from ._triton_kernels import launch_mps_apply_1q_site
 
@@ -1348,9 +1409,7 @@ def contract_device_mps_2q_gate(left, right, matrix):
     """Dispatch fused 2-site MPS contraction + 4x4 gate to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(left, None, torch) or (
-        torch.is_grad_enabled() and (left.requires_grad or right.requires_grad)
-    ):
+    if not _use_triton_kernel(left, None, torch) or _any_requires_grad(torch, left, right, matrix):
         return None
     from ._triton_kernels import launch_mps_contract_2q_gate
 
@@ -1387,9 +1446,7 @@ def apply_device_phase_table(state, qubits, phases):
     """Dispatch diagonal phase-table multiplication to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or (
-        torch.is_grad_enabled() and state.requires_grad
-    ):
+    if not _use_triton_kernel(state, None, torch) or _any_requires_grad(torch, state, phases):
         return None
     from ._triton_kernels import launch_apply_phase_table
 
@@ -1436,10 +1493,7 @@ def mps_local_expectation_device(sites_a, sites_b, site_a: int, site_b: int, op_
     if (
         not sites_a
         or not _use_triton_kernel(sites_a[0], None, torch)
-        or (
-            torch.is_grad_enabled()
-            and (any(s.requires_grad for s in sites_a) or any(s.requires_grad for s in sites_b))
-        )
+        or _any_requires_grad(torch, sites_a, sites_b, op_matrix)
     ):
         return None
     from ._triton_kernels import launch_mps_local_expectation

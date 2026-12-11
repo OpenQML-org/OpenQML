@@ -63,15 +63,17 @@ def _pauli_mul(
     key_a: tuple[int, int], key_b: tuple[int, int], num_qubits: int
 ) -> tuple[complex, tuple[int, int]]:
     """Return (phase, key_c) such that P_a P_b = phase * P_c."""
+    del num_qubits
     xa, za = key_a
     xb, zb = key_b
-    phase = 1.0 + 0.0j
-    for i in range(num_qubits):
-        pa = _XZ_TO_PAULI[((xa >> i) & 1, (za >> i) & 1)]
-        pb = _XZ_TO_PAULI[((xb >> i) & 1, (zb >> i) & 1)]
-        p, _ = _SINGLE_MUL[(pa, pb)]
-        phase *= p
-    return phase, (xa ^ xb, za ^ zb)
+    xc, zc = xa ^ xb, za ^ zb
+    exp = (
+        (xa & za).bit_count()
+        + (xb & zb).bit_count()
+        + 2 * (za & xb).bit_count()
+        - (xc & zc).bit_count()
+    ) & 3
+    return (1.0 + 0.0j, 1.0j, -1.0 + 0.0j, -1.0j)[exp], (xc, zc)
 
 
 def _pauli_commutes(key_a: tuple[int, int], key_b: tuple[int, int]) -> bool:
@@ -180,6 +182,66 @@ def _to_sparse_pauli(
             out[key] = out.get(key, 0.0) + float(np.real(term.coefficient))
         return {k: v for k, v in out.items() if abs(v) > tol}
     raise ValidationError(f"Unsupported generator type: {type(item).__name__}.")
+
+
+def _decompose_hermitian_to_paulis(
+    mat: np.ndarray, prefix: str, out: list[tuple[str, float]], tol: float
+) -> None:
+    """Recursively expand a 2^k x 2^k Hermitian matrix into (pauli_label, real_coeff) pairs."""
+    dim = mat.shape[0]
+    if dim == 1:
+        coeff = float(np.real(mat[0, 0]))
+        if abs(coeff) > tol:
+            out.append((prefix, coeff))
+        return
+    half = dim // 2
+    a = mat[:half, :half]
+    b = mat[:half, half:]
+    c = mat[half:, :half]
+    d = mat[half:, half:]
+    blocks = (
+        ("I", 0.5 * (a + d)),
+        ("Z", 0.5 * (a - d)),
+        ("X", 0.5 * (b + c)),
+        ("Y", 0.5j * (b - c)),
+    )
+    for label, blk in blocks:
+        if float(np.max(np.abs(blk))) > tol:
+            _decompose_hermitian_to_paulis(blk, prefix + label, out, tol)
+
+
+def _unitary_pauli_terms(
+    matrix: object, qubits: Sequence[int], num_qubits: int, tol: float = 1e-12
+) -> list[tuple[str, float]]:
+    """Compute the traceless Hermitian generator H = 1j * logm(U) in the Pauli basis."""
+    if matrix is None:
+        raise ValidationError("Unitary operation is missing its matrix.")
+    k = len(qubits)
+    d_u = 1 << k
+    u = np.asarray(matrix, dtype=np.complex128)
+    if u.shape != (d_u, d_u) or not np.all(np.isfinite(u)):
+        raise ValidationError(f"Unitary matrix must be finite with shape ({d_u}, {d_u}).")
+    if not np.allclose(u @ u.conj().T, np.eye(d_u, dtype=np.complex128), atol=1e-6):
+        raise ValidationError("Unitary gate matrix must satisfy U U^dag = I.")
+    evals, evecs = np.linalg.eig(u)
+    phi = np.angle(evals)
+    phi = np.where(np.isclose(phi, -np.pi, atol=1e-12), np.pi, phi)
+    # U = V diag(exp(i phi)) V^{-1} -> H = 1j * logm(U) = -V diag(phi) V^{-1}
+    h_mat = np.linalg.solve(evecs.T, (-phi[:, None]) * evecs.T).T
+    h_mat = 0.5 * (h_mat + h_mat.conj().T)
+    h_mat = h_mat - (np.trace(h_mat) / d_u) * np.eye(d_u, dtype=np.complex128)
+    local_terms: list[tuple[str, float]] = []
+    _decompose_hermitian_to_paulis(h_mat, "", local_terms, tol)
+    all_id = "I" * k
+    full_terms: list[tuple[str, float]] = []
+    for local_label, coeff in local_terms:
+        if local_label == all_id:
+            continue
+        chars = ["I"] * num_qubits
+        for q_idx, ch in zip(qubits, local_label, strict=True):
+            chars[q_idx] = ch
+        full_terms.append(("".join(chars), coeff))
+    return full_terms
 
 
 def extract_circuit_generators(circuit: Circuit) -> list[Hamiltonian]:
@@ -310,6 +372,16 @@ def extract_circuit_generators(circuit: Circuit) -> list[Hamiltonian]:
             q = op.qubits[0]
             _add([(_single("Z", q), 1.0)])
             _add([(_single("Y", q), 1.0)])
+        elif name == "unitary":
+            terms = _unitary_pauli_terms(op.matrix, op.qubits, n)
+            if terms:
+                _add(terms)
+        elif name in {"barrier", "id", "global_phase"}:
+            continue
+        else:
+            raise ValidationError(
+                f"Unsupported operation {name!r} for Dynamical Lie Algebra generator extraction."
+            )
     return generators
 
 
@@ -370,8 +442,25 @@ class DLAReport:
         if arr.ndim == 1:
             if arr.shape[0] != d:
                 raise ValidationError(f"Expected statevector of length {d}, got {arr.shape[0]}.")
+            norm = float(np.linalg.norm(arr))
+            if not np.isfinite(norm) or norm == 0.0 or abs(norm - 1.0) > 1e-6:
+                raise ValidationError(
+                    f"Statevector must have unit norm (||psi|| = 1); got norm {norm}."
+                )
             rho = np.outer(arr, arr.conj())
         elif arr.ndim == 2 and arr.shape == (d, d):
+            if not np.allclose(arr, arr.conj().T, atol=1e-6):
+                raise ValidationError("Density matrix must be Hermitian.")
+            tr = np.trace(arr)
+            if abs(tr - 1.0) > 1e-6:
+                raise ValidationError(
+                    f"Density matrix must have unit trace (Tr(rho) = 1); got {tr}."
+                )
+            min_eig = float(np.min(np.linalg.eigvalsh(0.5 * (arr + arr.conj().T))))
+            if min_eig < -1e-7:
+                raise ValidationError(
+                    f"Density matrix must be positive semidefinite; min eigenvalue is {min_eig}."
+                )
             rho = arr
         else:
             raise ValidationError(f"Expected state of shape ({d},) or ({d}, {d}).")
@@ -396,10 +485,10 @@ class DLAReport:
         For a simple ideal g forming a 2-design:
             Var_theta[L(theta)] = P_g(rho) * P_g(O) / dim(g).
         """
-        if self.dim == 0:
-            return 0.0
         p_rho = self.state_g_purity(state)
         p_obs = self.g_purity(observable)
+        if self.dim == 0:
+            return 0.0
         return float(p_rho * p_obs / self.dim)
 
     def adjoint_matrix(self, generator: PauliString | Hamiltonian | str) -> np.ndarray:

@@ -269,7 +269,13 @@ def _parse_program(program: Any) -> Circuit:
         if not text:
             raise conversion_error("EMPTY_SOURCE", "OpenQASM 3.0 source string is empty.")
         # Reject obvious dynamic control flow before or during conversion
-        if re.search(r"\b(if|else|while|for|switch|break|continue)\b", text):
+        # Strip // line comments, /* */ block comments, and string literals first
+        stripped = re.sub(
+            r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/',
+            " ",
+            text,
+        )
+        if re.search(r"\b(if|else|while|for|switch|break|continue)\b", stripped):
             raise conversion_error(
                 "UNSUPPORTED_CONTROL_FLOW",
                 "OpenQASM 3.0 dynamic control flow is not supported by QuantumJITCompiler.",

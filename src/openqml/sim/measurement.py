@@ -9,7 +9,14 @@ import numpy as np
 from ..compute.kernel import get_compute_kernel
 from ..errors import BackendError, NumericalError, ValidationError, _as_tuple
 from ..ir.core import integer
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _dense_word,
+    _pauli_terms,
+)
 from ..ir.parameters import real
 from ..runtime.backends import BackendCapabilities, ExecutionOptions, get_backend
 
@@ -85,7 +92,7 @@ class EstimateResult:
 
 
 def _measurement_observables(observables):
-    if isinstance(observables, (PauliString, Hamiltonian)):
+    if isinstance(observables, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
         return (observables,)
     return _as_tuple(observables, "observables")
 
@@ -102,14 +109,19 @@ def measurement_plan(observables):
         raise ValidationError("A measurement plan needs at least one observable.")
     words, width = {}, None
     for index, observable in enumerate(observables):
-        terms = observable.terms if isinstance(observable, Hamiltonian) else (observable,)
-        for term in terms:
-            if not isinstance(term, PauliString):
+        if not isinstance(
+            observable, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+        ):
+            raise ValidationError("Measurement plans require Pauli observables.")
+        for term in _pauli_terms(observable):
+            if not isinstance(term, (PauliString, SparsePauliString)):
                 raise ValidationError("Measurement plans require Pauli observables.")
-            if width is not None and len(term.paulis) != width:
+            word = _dense_word(term)
+            term_width = len(word)
+            if width is not None and term_width != width:
                 raise ValidationError("All measured observables must share a width.")
-            width = len(term.paulis)
-            coefficients = words.setdefault(term.paulis, np.zeros(len(observables)))
+            width = term_width
+            coefficients = words.setdefault(word, np.zeros(len(observables)))
             combined = float(coefficients[index]) + term.coefficient
             if not math.isfinite(combined):
                 raise NumericalError("Combined Pauli coefficient exceeds finite precision.")
@@ -460,6 +472,7 @@ class ShotBackend:
             runtime_index_checks=native.runtime_index_checks,
             mid_circuit_measurements=native.mid_circuit_measurements,
             measurement_expectations=native.mid_circuit_measurements,
+            sparse_observables=True,
             device_type=native.device_type,
         )
 

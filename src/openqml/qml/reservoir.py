@@ -56,26 +56,37 @@ class ReservoirConfig:
             )
         if (
             isinstance(self.leak_rate, (bool, np.bool_))
+            or not isinstance(self.leak_rate, (int, float, np.integer, np.floating))
             or not np.isfinite(self.leak_rate)
             or not (0.0 < self.leak_rate <= 1.0)
         ):
             raise ValidationError(f"leak_rate must be in (0, 1], got {self.leak_rate!r}.")
         if (
             isinstance(self.ridge_alpha, (bool, np.bool_))
+            or not isinstance(self.ridge_alpha, (int, float, np.integer, np.floating))
             or not np.isfinite(self.ridge_alpha)
             or self.ridge_alpha < 0.0
         ):
             raise ValidationError(f"ridge_alpha must be finite and >= 0, got {self.ridge_alpha!r}.")
-        if isinstance(self.dt, (bool, np.bool_)) or not np.isfinite(self.dt) or self.dt <= 0.0:
+        if (
+            isinstance(self.dt, (bool, np.bool_))
+            or not isinstance(self.dt, (int, float, np.integer, np.floating))
+            or not np.isfinite(self.dt)
+            or self.dt <= 0.0
+        ):
             raise ValidationError(f"dt must be finite and > 0, got {self.dt!r}.")
-        if isinstance(self.coupling_strength, (bool, np.bool_)) or not np.isfinite(
-            self.coupling_strength
+        if (
+            isinstance(self.coupling_strength, (bool, np.bool_))
+            or not isinstance(self.coupling_strength, (int, float, np.integer, np.floating))
+            or not np.isfinite(self.coupling_strength)
         ):
             raise ValidationError(
                 f"coupling_strength must be finite, got {self.coupling_strength!r}."
             )
-        if isinstance(self.transverse_field, (bool, np.bool_)) or not np.isfinite(
-            self.transverse_field
+        if (
+            isinstance(self.transverse_field, (bool, np.bool_))
+            or not isinstance(self.transverse_field, (int, float, np.integer, np.floating))
+            or not np.isfinite(self.transverse_field)
         ):
             raise ValidationError(
                 f"transverse_field must be finite, got {self.transverse_field!r}."
@@ -294,8 +305,11 @@ class QuantumReservoirComputer:
         flat = np.asarray(u_t, dtype=np.float64).ravel()
         if flat.size == 0:
             raise ValidationError("Empty input vector at time step.")
-        tiled = np.resize(flat, n_in)
-        return np.pi * np.tanh(tiled)
+        if flat.size != n_in:
+            raise ValidationError(
+                f"Input feature dimension {flat.size} does not match input_qubits={n_in}."
+            )
+        return np.pi * np.tanh(flat)
 
     def _make_initial_state(self) -> dict[str, object]:
         n = self.config.n_qubits
@@ -463,6 +477,8 @@ class QuantumReservoirComputer:
         u_eff: NDArray[np.float64],
     ) -> float:
         u_scalar = u_eff[:, 0] if u_eff.ndim == 2 else u_eff
+        if float(np.var(u_scalar)) <= 1e-15:
+            return 0.0
         t_eff = Phi.shape[0]
         k_max = min(20, t_eff // 3)
         if k_max < 1:
@@ -472,8 +488,12 @@ class QuantumReservoirComputer:
         for k in range(1, k_max + 1):
             Phi_k = Phi[k:]
             u_lag = u_scalar[:-k][:, None]
+            if float(np.var(u_lag)) <= 1e-15:
+                continue
             W_k, b_k, _ = _solve_ridge(Phi_k, u_lag, self.config.ridge_alpha)
             pred_k = Phi_k @ W_k + b_k
+            if float(np.var(pred_k)) <= 1e-15:
+                continue
             _, _, r2_k = _regression_metrics(u_lag, pred_k)
             mc += max(0.0, r2_k)
         return float(mc)
@@ -486,7 +506,10 @@ class QuantumReservoirComputer:
         washout: int = 10,
     ) -> QuantumReservoirComputer:
         """Drive the quantum reservoir and solve closed-form Tikhonov readout."""
-        arr = np.asarray(series_or_X, dtype=np.float64)
+        raw_x = np.asarray(series_or_X)
+        if raw_x.dtype == np.bool_ or np.iscomplexobj(raw_x):
+            raise ValidationError("series_or_X must be a real numeric array, not bool or complex.")
+        arr = np.asarray(raw_x, dtype=np.float64)
         if not np.all(np.isfinite(arr)):
             raise ValidationError("Input series_or_X contains NaN or Inf.")
 
@@ -504,7 +527,10 @@ class QuantumReservoirComputer:
             else:
                 raise ValidationError(f"Expected 1D or 2D input, got shape {arr.shape}.")
         else:
-            Y_arr = np.asarray(targets, dtype=np.float64)
+            raw_y = np.asarray(targets)
+            if raw_y.dtype == np.bool_ or np.iscomplexobj(raw_y):
+                raise ValidationError("targets must be a real numeric array, not bool or complex.")
+            Y_arr = np.asarray(raw_y, dtype=np.float64)
             if not np.all(np.isfinite(Y_arr)):
                 raise ValidationError("targets contains NaN or Inf.")
             if arr.ndim == 1:
@@ -526,6 +552,11 @@ class QuantumReservoirComputer:
                     f"Sample mismatch: X has {X.shape[0]}, targets has {Y.shape[0]}."
                 )
 
+        if X.shape[1] != self.config.input_qubits:
+            raise ValidationError(
+                f"Input feature dimension {X.shape[1]} does not match "
+                f"input_qubits={self.config.input_qubits}."
+            )
         if (
             isinstance(washout, (bool, np.bool_))
             or not isinstance(washout, (int, np.integer))
@@ -590,7 +621,10 @@ class QuantumReservoirComputer:
             raise ValidationError(f"horizon must be an integer >= 1, got {horizon!r}.")
         horizon = int(horizon)
 
-        seed_arr = np.asarray(seed_series, dtype=np.float64)
+        raw_seed = np.asarray(seed_series)
+        if raw_seed.dtype == np.bool_ or np.iscomplexobj(raw_seed):
+            raise ValidationError("seed_series must be a real numeric array, not bool or complex.")
+        seed_arr = np.asarray(raw_seed, dtype=np.float64)
         if not np.all(np.isfinite(seed_arr)):
             raise ValidationError("seed_series contains NaN or Inf.")
         if seed_arr.ndim == 1:
@@ -601,6 +635,16 @@ class QuantumReservoirComputer:
             raise ValidationError(f"Expected 1D or 2D seed_series, got shape {seed_arr.shape}.")
         if X_seed.shape[0] < 1:
             raise ValidationError("seed_series must contain at least 1 step.")
+        if X_seed.shape[1] != self.config.input_qubits:
+            raise ValidationError(
+                f"seed_series feature dimension {X_seed.shape[1]} does not match "
+                f"input_qubits={self.config.input_qubits}."
+            )
+        if horizon > 1 and target_dim != self.config.input_qubits:
+            raise ValidationError(
+                f"Autoregressive rollout requires target_dim={target_dim} to match "
+                f"input_qubits={self.config.input_qubits}."
+            )
 
         local_state = self._make_initial_state()
         phi_last = self._step_local(local_state, X_seed[0])
@@ -618,11 +662,18 @@ class QuantumReservoirComputer:
         out_preds = preds[:, 0].copy() if is_1d_target else preds
 
         if ground_truth is not None:
-            gt = np.asarray(ground_truth, dtype=np.float64)
+            raw_gt = np.asarray(ground_truth)
+            if raw_gt.dtype == np.bool_ or np.iscomplexobj(raw_gt):
+                raise ValidationError(
+                    "ground_truth must be a real numeric array, not bool or complex."
+                )
+            gt = np.asarray(raw_gt, dtype=np.float64)
             if gt.shape != out_preds.shape:
                 raise ValidationError(
                     f"ground_truth shape {gt.shape} != predictions shape {out_preds.shape}."
                 )
+            if not np.all(np.isfinite(gt)):
+                raise ValidationError("ground_truth contains NaN or Inf.")
             mse, nrmse, r2 = _regression_metrics(gt, out_preds)
         else:
             mse, nrmse, r2 = float("nan"), float("nan"), float("nan")

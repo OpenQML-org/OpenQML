@@ -586,7 +586,11 @@ def fuse_circuit_gates(
 ):
     """Greedy 2Q/3Q/4Q circuit gate-fusion pass returning a tuple of FusedGateBlock."""
     effective_max = max_fused_qubits if max_qubits is None else max_qubits
-    if isinstance(effective_max, bool) or effective_max not in (1, 2, 3, 4):
+    if (
+        isinstance(effective_max, bool)
+        or not isinstance(effective_max, int)
+        or effective_max not in (1, 2, 3, 4)
+    ):
         raise ValueError("max_fused_qubits must be 1, 2, 3, or 4.")
     if isinstance(max_block_ops, bool) or not isinstance(max_block_ops, int) or max_block_ops < 1:
         raise ValueError("max_block_ops must be an integer >= 1.")

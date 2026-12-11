@@ -1736,6 +1736,12 @@ class MultiNodeStateSimulator:
                     local_shard, mat_t, local_wires, local_qubits, ops
                 )
                 remote_gates += 1
+            else:
+                raise ValidationError(
+                    f"Gate '{op.name}' spans {len(op.qubits)} qubits, which exceeds "
+                    f"local_qubits={local_qubits} per rank (n_qubits={n}, "
+                    f"total_ranks={total_ranks})."
+                )
             idx += 1
 
         if restore_order and cur_l2p != list(range(n)):
@@ -1778,6 +1784,61 @@ class MultiNodeStateSimulator:
         self.last_report = report
         return local_shard, report, cur_l2p
 
+    def _validate_distributed_circuit_ops(self, circuit: Circuit) -> None:
+        _require_unitary_circuit(circuit)
+        n = circuit.num_qubits
+        _, _, _, total_ranks, local_qubits = self._validate_circuit_width(n)
+        for op in circuit.operations:
+            if op.name == "barrier":
+                continue
+            if len(op.qubits) > local_qubits:
+                raise ValidationError(
+                    f"Gate '{op.name}' spans {len(op.qubits)} qubits, which exceeds "
+                    f"local_qubits={local_qubits} per rank (n_qubits={n}, "
+                    f"total_ranks={total_ranks})."
+                )
+
+    def _normalize_distributed_observables(
+        self,
+        observables,
+        num_qubits: int,
+    ) -> tuple[bool, list[list[tuple[str, float]]]]:
+        single_types = (str, PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)
+        if isinstance(observables, single_types):
+            is_single = True
+            raw_list = [observables]
+        elif isinstance(observables, Sequence) and not isinstance(observables, (bytes, bytearray)):
+            is_single = False
+            raw_list = list(observables)
+        else:
+            raise ValidationError(
+                "observables must be a PauliString, SparsePauliString, Hamiltonian, "
+                "SparseHamiltonian, Pauli word str, or a sequence thereof."
+            )
+
+        expanded: list[list[tuple[str, float]]] = []
+        for obs in raw_list:
+            if isinstance(obs, str):
+                obs = PauliString(obs)
+            if not isinstance(
+                obs, (PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)
+            ):
+                raise ValidationError(
+                    "Each observable must be a PauliString, SparsePauliString, Hamiltonian, "
+                    "SparseHamiltonian, or Pauli word str."
+                )
+            terms: list[tuple[str, float]] = []
+            for term in _pauli_terms(obs):
+                word = _dense_word(term)
+                if len(word) != num_qubits:
+                    raise ValidationError(
+                        f"Observable width {len(word)} does not match num_qubits {num_qubits}."
+                    )
+                coeff = float(np.real(getattr(term, "coefficient", getattr(term, "coeff", 1.0))))
+                terms.append((word, coeff))
+            expanded.append(terms)
+        return is_single, expanded
+
     def expectation_distributed_rank(
         self,
         circuit: Circuit,
@@ -1786,96 +1847,108 @@ class MultiNodeStateSimulator:
         *,
         process_group=None,
         device=None,
-    ) -> np.ndarray:
+    ) -> np.ndarray | float:
         """Compute exact Pauli expectations on the calling torch.distributed rank via all_reduce."""
         import torch
         import torch.distributed as dist
 
+        n = circuit.num_qubits
+        is_single, expanded_obs = self._normalize_distributed_observables(observables, n)
+
         local_shard, _, cur_l2p = self.run_distributed_rank(
             circuit, bindings, process_group=process_group, device=device, restore_order=False
         )
-        n = circuit.num_qubits
+        if not expanded_obs:
+            return np.empty(0, dtype=np.float64)
+
         rank_bits = self.topology.total_rank_bits
         local_qubits = n - rank_bits
         my_rank = dist.get_rank(group=process_group)
 
-        obs_list = (
-            [observables] if isinstance(observables, (str, PauliString)) else list(observables)
-        )
         cur_p2l = [0] * n
         for lq, pq in enumerate(cur_l2p):
             cur_p2l[pq] = lq
 
-        local_vals = []
-        for obs in obs_list:
-            ps = PauliString(obs) if isinstance(obs, str) else obs
-            word = ps.paulis.ljust(n, "I")
-            coeff = float(np.real(getattr(ps, "coefficient", getattr(ps, "coeff", 1.0))))
-            phys_word = [word[cur_p2l[p]] for p in range(n)]
-            rank_pauli = "".join(phys_word[:rank_bits])
-            local_pauli = "".join(phys_word[rank_bits:])
+        unique_words: list[str] = []
+        word_to_idx: dict[str, int] = {}
+        for terms in expanded_obs:
+            for word, _ in terms:
+                if word not in word_to_idx:
+                    word_to_idx[word] = len(unique_words)
+                    unique_words.append(word)
 
-            rank_flip = 0
-            for p_idx, ch in enumerate(rank_pauli):
-                if ch in ("X", "Y"):
-                    rank_flip |= 1 << (rank_bits - 1 - p_idx)
-            phase_r = 1.0 + 0.0j
-            for p_idx, ch in enumerate(rank_pauli):
-                bit = (my_rank >> (rank_bits - 1 - p_idx)) & 1
-                if ch == "Z" and bit == 1:
-                    phase_r = -phase_r
-                elif ch == "Y":
-                    phase_r *= 1j if bit == 1 else -1j
+        if unique_words:
+            local_vals = []
+            for word in unique_words:
+                phys_word = [word[cur_p2l[p]] for p in range(n)]
+                rank_pauli = "".join(phys_word[:rank_bits])
+                local_pauli = "".join(phys_word[rank_bits:])
 
-            if rank_flip == 0:
-                partner_shard = local_shard
-            else:
-                partner = my_rank ^ rank_flip
-                send_real = torch.view_as_real(local_shard.contiguous())
-                recv_real = torch.empty_like(send_real)
-                for req in dist.batch_isend_irecv(
-                    [
-                        dist.P2POp(dist.isend, send_real, partner, group=process_group),
-                        dist.P2POp(dist.irecv, recv_real, partner, group=process_group),
-                    ]
-                ):
-                    req.wait()
-                partner_shard = torch.view_as_complex(recv_real)
-
-            # Apply local_pauli to partner_shard in native PyTorch
-            local_flip = 0
-            for lp_idx, ch in enumerate(local_pauli):
-                if ch in ("X", "Y"):
-                    local_flip |= 1 << (local_qubits - 1 - lp_idx)
-            ket = (
-                partner_shard
-                if local_flip == 0
-                else partner_shard[
-                    torch.arange(1 << local_qubits, device=local_shard.device) ^ local_flip
-                ]
-            )
-            if any(ch in ("Y", "Z") for ch in local_pauli):
-                idx_vec = torch.arange(1 << local_qubits, device=local_shard.device)
-                local_phase = torch.ones_like(ket)
-                for lp_idx, ch in enumerate(local_pauli):
-                    bit = (idx_vec >> (local_qubits - 1 - lp_idx)) & 1
-                    if ch == "Z":
-                        local_phase = torch.where(bit == 1, -local_phase, local_phase)
+                rank_flip = 0
+                for p_idx, ch in enumerate(rank_pauli):
+                    if ch in ("X", "Y"):
+                        rank_flip |= 1 << (rank_bits - 1 - p_idx)
+                phase_r = 1.0 + 0.0j
+                for p_idx, ch in enumerate(rank_pauli):
+                    bit = (my_rank >> (rank_bits - 1 - p_idx)) & 1
+                    if ch == "Z" and bit == 1:
+                        phase_r = -phase_r
                     elif ch == "Y":
-                        # ket has been flipped, so original bit was 1 - bit -> phase is 1j if
-                        # (original bit == 0) i.e. bit == 1?
-                        # <r, i | Y | r^flip, i^flip>: apply Y to ket: Y|0>=i|1>, Y|1>=-i|0>, so
-                        # output at index i gets i if (i_bit==1) else -i
-                        local_phase = torch.where(bit == 1, 1j * local_phase, -1j * local_phase)
-                ket = ket * local_phase
+                        phase_r *= 1j if bit == 1 else -1j
 
-            dot_val = torch.sum(torch.conj(local_shard) * ket) * phase_r
-            local_vals.append(torch.real(dot_val) * coeff)
+                if rank_flip == 0:
+                    partner_shard = local_shard
+                else:
+                    partner = my_rank ^ rank_flip
+                    send_real = torch.view_as_real(local_shard.contiguous())
+                    recv_real = torch.empty_like(send_real)
+                    for req in dist.batch_isend_irecv(
+                        [
+                            dist.P2POp(dist.isend, send_real, partner, group=process_group),
+                            dist.P2POp(dist.irecv, recv_real, partner, group=process_group),
+                        ]
+                    ):
+                        req.wait()
+                    partner_shard = torch.view_as_complex(recv_real)
 
-        stacked = torch.stack(local_vals).to(dtype=torch.float64)
-        dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=process_group)
-        out = stacked.detach().cpu().numpy()
-        return float(out[0]) if isinstance(observables, (str, PauliString)) else out
+                # Apply local_pauli to partner_shard in native PyTorch
+                local_flip = 0
+                for lp_idx, ch in enumerate(local_pauli):
+                    if ch in ("X", "Y"):
+                        local_flip |= 1 << (local_qubits - 1 - lp_idx)
+                ket = (
+                    partner_shard
+                    if local_flip == 0
+                    else partner_shard[
+                        torch.arange(1 << local_qubits, device=local_shard.device) ^ local_flip
+                    ]
+                )
+                if any(ch in ("Y", "Z") for ch in local_pauli):
+                    idx_vec = torch.arange(1 << local_qubits, device=local_shard.device)
+                    local_phase = torch.ones_like(ket)
+                    for lp_idx, ch in enumerate(local_pauli):
+                        bit = (idx_vec >> (local_qubits - 1 - lp_idx)) & 1
+                        if ch == "Z":
+                            local_phase = torch.where(bit == 1, -local_phase, local_phase)
+                        elif ch == "Y":
+                            # <r, i | Y | r^flip, i^flip>: apply Y to ket: Y|0>=i|1>, Y|1>=-i|0>, so
+                            # output at index i gets i if (i_bit==1) else -i
+                            local_phase = torch.where(bit == 1, 1j * local_phase, -1j * local_phase)
+                    ket = ket * local_phase
+
+                dot_val = torch.sum(torch.conj(local_shard) * ket) * phase_r
+                local_vals.append(torch.real(dot_val))
+
+            stacked = torch.stack(local_vals).to(dtype=torch.float64)
+            dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=process_group)
+            word_vals = stacked.detach().cpu().numpy()
+        else:
+            word_vals = np.empty(0, dtype=np.float64)
+
+        out = np.empty(len(expanded_obs), dtype=np.float64)
+        for obs_idx, terms in enumerate(expanded_obs):
+            out[obs_idx] = sum(coeff * float(word_vals[word_to_idx[word]]) for word, coeff in terms)
+        return float(out[0]) if is_single else out
 
     def run_distributed(
         self,
@@ -1903,6 +1976,10 @@ class MultiNodeStateSimulator:
                 return val, self.last_report
             shard, report, _ = self.run_distributed_rank(circuit, bindings, restore_order=True)
             return shard, report
+
+        self._validate_distributed_circuit_ops(circuit)
+        if observables is not None:
+            self._normalize_distributed_observables(observables, circuit.num_qubits)
 
         world_size = self.topology.total_ranks
         if backend is None:

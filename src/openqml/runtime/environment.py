@@ -3,6 +3,7 @@
 import importlib.metadata as metadata
 import os
 import platform
+import shlex
 import shutil
 import stat
 import subprocess
@@ -41,7 +42,11 @@ _ML_FRAMEWORKS = ("numpy", "torch", "jax", "flax", "optax")
 def _compiler_report():
     raw_cxx = (os.environ.get("CXX") or "").strip()
     command = raw_cxx or ("cl" if platform.system() == "Windows" else "c++")
-    path = shutil.which(command)
+    try:
+        tokens = shlex.split(command, posix=(platform.system() != "Windows"))
+    except ValueError:
+        tokens = [command]
+    path = shutil.which(tokens[0]) if tokens else None
     return {
         "command": command,
         "path": path,

@@ -34,18 +34,25 @@ def _data(value, name, *, check_finite=True):
     backend = _array_backend(value)
     if backend == "torch":
         xp = _require("torch", "torch")
-        valid = not value.is_complex() and (not check_finite or bool(xp.isfinite(value).all()))
+        valid = (
+            not value.is_complex()
+            and value.dtype != xp.bool
+            and (not check_finite or bool(xp.isfinite(value).all()))
+        )
     elif backend == "jax":
         xp = _require("jax.numpy", "jax")
-        valid = not np.issubdtype(value.dtype, np.complexfloating) and (
-            not check_finite or bool(xp.isfinite(value).all())
+        valid = (
+            not np.issubdtype(value.dtype, np.complexfloating)
+            and value.dtype != getattr(xp, "bool", np.bool_)
+            and not np.issubdtype(value.dtype, np.bool_)
+            and (not check_finite or bool(xp.isfinite(value).all()))
         )
     else:
         try:
             value = np.asarray(value)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValidationError(f"{name} must be a nonempty finite real array.") from exc
-        valid = value.dtype.kind in "fibu" and (
+        valid = value.dtype.kind in "fiu" and (
             not check_finite or all(np.isfinite(chunk).all() for chunk in _numpy_chunks(value))
         )
     if not valid or value.ndim == 0 or 0 in value.shape:
@@ -340,13 +347,20 @@ class Model:
                 else np
             )
             if module == "torch":
-                integral = not xp.is_floating_point(y) or bool((y == y.floor()).all())
+                integral = y.dtype != xp.bool and (
+                    not xp.is_floating_point(y) or bool((y == y.floor()).all())
+                )
             elif xp is np:
-                integral = y.dtype.kind in "ibu" or all(
-                    (chunk == np.floor(chunk)).all() for chunk in _numpy_chunks(y)
+                integral = y.dtype.kind in "iu" or (
+                    y.dtype.kind == "f"
+                    and all((chunk == np.floor(chunk)).all() for chunk in _numpy_chunks(y))
                 )
             else:
-                integral = bool((y == xp.floor(y)).all())
+                integral = (
+                    y.dtype != getattr(xp, "bool", np.bool_)
+                    and not np.issubdtype(y.dtype, np.bool_)
+                    and bool((y == xp.floor(y)).all())
+                )
             if not integral or int(y.min()) < 0 or int(y.max()) >= outputs:
                 raise ValidationError("Classification labels must be integers in the class range.")
         elif y.shape != prefix + (outputs,) and not (outputs == 1 and y.shape == prefix):

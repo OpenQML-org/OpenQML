@@ -700,6 +700,13 @@ class CirqDensityBackend:
                     "CONTROL_FLOW_UNSUPPORTED",
                     "Cirq cannot preserve an atomic feedback body containing measurement.",
                 )
+            if any(op.name == "classical_set" for _, op in circuit.walk_operations()):
+                from ..errors import conversion_error
+
+                raise conversion_error(
+                    "CLASSICAL_STORE_UNSUPPORTED",
+                    "Cirq does not support classical bit store operations.",
+                )
             latest = {}
 
             for op in circuit.operations:

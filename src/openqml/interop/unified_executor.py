@@ -529,7 +529,17 @@ class UnifiedExecutionSession:
         }
 
         if chosen_mode == "statevector":
+            if not _is_unitary_circuit(circuit):
+                raise ValidationError(
+                    "mode='statevector' requires a pure unitary circuit without noise channels, "
+                    "reset, or mid-circuit measurements; use mode='sampler' or mode='estimator'."
+                )
             sim_res = _dense_execute(circuit, backend=active_backend)
+            if sim_res.statevector is None:
+                raise ValidationError(
+                    "mode='statevector' requires a pure unitary circuit without noise channels, "
+                    "reset, or mid-circuit measurements; use mode='sampler' or mode='estimator'."
+                )
             sv_big = np.asarray(sim_res.statevector, dtype=np.complex128)
             sv = EndiannessNormalizer.normalize_statevector(sv_big, n_qubits, "big", out_order)
             probs = np.abs(sv) ** 2
@@ -582,6 +592,16 @@ class UnifiedExecutionSession:
         # Estimator mode
         if observable is None:
             raise ValidationError("observable must be provided when mode='estimator'.")
+        n_shots: int | None = None
+        if shots is not None:
+            n_shots = _validate_shots(shots, name="shots")
+        run_seed = self.seed if seed is None else seed
+        if run_seed is not None and (
+            isinstance(run_seed, bool) or not isinstance(run_seed, (int, np.integer))
+        ):
+            raise ValidationError(
+                f"seed must be an integer or None; got {type(run_seed).__name__}."
+            )
         obs_openqml = EndiannessNormalizer.convert_observable(
             observable,
             n_qubits,
@@ -589,7 +609,30 @@ class UnifiedExecutionSession:
             target_order="big",
             target_format="openqml",
         )
-        exp_val = float(_dense_expectation(circuit, obs_openqml, backend=active_backend))
+        if n_shots is None:
+            exp_val = float(_dense_expectation(circuit, obs_openqml, backend=active_backend))
+        else:
+            rng = np.random.default_rng(None if run_seed is None else int(run_seed))
+            terms = (obs_openqml,) if isinstance(obs_openqml, PauliString) else obs_openqml.terms
+            exp_val = 0.0
+            for term in terms:
+                if set(term.paulis) <= {"I"}:
+                    est_term = 1.0
+                else:
+                    exact_mu = float(
+                        np.clip(
+                            _dense_expectation(
+                                circuit, PauliString(term.paulis, 1.0), backend=active_backend
+                            ),
+                            -1.0,
+                            1.0,
+                        )
+                    )
+                    p_plus = 0.5 * (1.0 + exact_mu)
+                    k_plus = int(rng.binomial(n_shots, p_plus))
+                    est_term = (2.0 * k_plus - n_shots) / float(n_shots)
+                exp_val += float(term.coefficient) * est_term
+            base_meta["shots"] = n_shots
         base_meta["observable_order"] = obs_order
         return NormalizedExecutionResult(
             mode="estimator",
@@ -597,6 +640,7 @@ class UnifiedExecutionSession:
             endianness=out_order,
             num_qubits=n_qubits,
             expectation=exp_val,
+            shots=n_shots,
             ir_circuit=circuit,
             metadata=base_meta,
         )

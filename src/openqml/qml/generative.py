@@ -83,6 +83,13 @@ def born_probabilities(moments, *, backend="numpy", like=None, depolarization=0.
     if not 0 <= noise < 1:
         raise ValidationError("depolarization must lie in [0,1).")
     xp = ops.xp
+    moment_tol = 8 * xp.finfo(moments.dtype).eps
+    moments = _checked(
+        moments,
+        xp.isfinite(moments) & (moments >= -1 - moment_tol) & (moments <= 1 + moment_tol),
+        ops,
+        "Born moments must be finite and in [-1, 1].",
+    )
     identity = xp.ones_like(moments[..., :1])
     value = (
         xp.cat((identity, moments), dim=-1)
@@ -101,6 +108,20 @@ def born_probabilities(moments, *, backend="numpy", like=None, depolarization=0.
         ).reshape(original)
         stride *= 2
     probabilities = value / classes
+    prob_tol = max(
+        64 * classes * xp.finfo(probabilities.dtype).eps,
+        1e-12 if "64" in str(probabilities.dtype) else 1e-5,
+    )
+    probabilities = _checked(
+        probabilities,
+        xp.isfinite(probabilities) & (probabilities >= -prob_tol),
+        ops,
+        "Born moments yield negative probabilities.",
+    )
+    zero = ops.array(0, real_value=True)
+    probabilities = (
+        probabilities.clamp_min(0.0) if backend == "torch" else xp.maximum(probabilities, zero)
+    )
     return (1 - noise) * probabilities + noise / classes if noise else probabilities
 
 
@@ -134,12 +155,22 @@ def born_nll(probabilities, targets, *, backend="numpy", mask=None, reduction="m
     if valid.shape != y.shape or reduction not in {"none", "sum", "mean"}:
         raise ValidationError("Invalid NLL mask or reduction.")
     dtype = getattr(probabilities, "dtype", p.dtype)
-    tolerance = 8 * xp.finfo(dtype if "float" in str(dtype) else p.dtype).eps
+    eff_dtype = dtype if "float" in str(dtype) else p.dtype
+    eps = xp.finfo(eff_dtype).eps
+    tolerance = 8 * eps
     p = _checked(
         p,
         ~valid[..., None] | (xp.isfinite(p) & (p >= -tolerance) & (p <= 1 + tolerance)),
         ops,
         "Active Born probabilities must be in [0,1].",
+    )
+    sum_tol = max(64 * p.shape[-1] * eps, 1e-6 if "64" in str(eff_dtype) else 1e-4)
+    prob_sum = p.sum(dim=-1) if backend == "torch" else p.sum(axis=-1)
+    p = _checked(
+        p,
+        (~valid | (xp.abs(prob_sum - 1) <= sum_tol))[..., None],
+        ops,
+        "Active Born probabilities must sum to 1.",
     )
     in_range = ~valid | ((y >= 0) & (y < p.shape[-1]))
     marker = _checked(
@@ -355,7 +386,19 @@ class MPSBornMachine:
         self.num_qubits = integer(num_qubits, "num_qubits", 2)
         self.bond_dim = integer(bond_dim, "bond_dim", 1)
         self.max_bond_dim = integer(max_bond_dim, "max_bond_dim", 1)
+        if (
+            isinstance(cutoff, (bool, np.bool_))
+            or not isinstance(cutoff, (int, float, np.number))
+            or isinstance(cutoff, (complex, np.complexfloating))
+        ):
+            raise ValidationError(
+                f"cutoff must be a finite non-negative real number; got {cutoff!r}."
+            )
         self.cutoff = float(cutoff)
+        if not math.isfinite(self.cutoff) or self.cutoff < 0.0:
+            raise ValidationError(
+                f"cutoff must be a finite non-negative real number; got {cutoff!r}."
+            )
         rng = np.random.default_rng(int(seed))
         self.cores: list[np.ndarray] = []
         b_dims = [
@@ -387,14 +430,19 @@ class MPSBornMachine:
             self.cores[0] = self.cores[0] / nrm
 
     def _amplitudes(self, samples: np.ndarray) -> np.ndarray:
-        x = np.asarray(samples, dtype=np.int64)
-        if x.ndim == 1:
-            x = x.reshape(1, -1)
-        if x.shape[1] != self.num_qubits:
+        raw = np.asarray(samples)
+        if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+            raise ValidationError("samples must be an integer array with binary entries in {0, 1}.")
+        if raw.ndim == 1:
+            raw = raw.reshape(1, -1)
+        if raw.ndim != 2 or raw.shape[1] != self.num_qubits or raw.shape[0] < 1:
             raise ValidationError(
-                f"Expected samples with {self.num_qubits} bits, got {x.shape[1]}."
+                f"Expected samples with {self.num_qubits} bits and at least 1 row, "
+                f"got shape {raw.shape}."
             )
-        x.shape[0]
+        if not np.all((raw == 0) | (raw == 1)):
+            raise ValidationError("samples must contain only binary entries in {0, 1}.")
+        x = raw.astype(np.int64, copy=False)
         # v has shape (B, chi)
         v = self.cores[0][0, x[:, 0], :]  # (B, chi_1)
         for k in range(1, self.num_qubits):
@@ -446,11 +494,21 @@ class MPSBornMachine:
         lr: float = 0.08,
     ) -> MPSBornMachineResult:
         """Train MPS Born Machine via two-site DMRG-style exact NLL gradient sweeps."""
-        x = np.asarray(samples, dtype=np.int64)
-        if x.ndim != 2 or x.shape[1] != self.num_qubits:
-            raise ValidationError(f"samples must have shape (B, {self.num_qubits}).")
+        x_raw = np.asarray(samples)
+        if x_raw.ndim != 2 or x_raw.shape[1] != self.num_qubits or x_raw.shape[0] < 1:
+            raise ValidationError(f"samples must have shape (B, {self.num_qubits}) with B >= 1.")
+        if not np.all((x_raw == 0) | (x_raw == 1)):
+            raise ValidationError("samples must contain only binary entries in {0, 1}.")
+        x = x_raw.astype(np.int64)
         B = x.shape[0]
         n_ep = integer(epochs, "epochs", 1)
+        if (
+            isinstance(lr, (bool, np.bool_))
+            or not isinstance(lr, (int, float, np.number))
+            or not math.isfinite(float(lr))
+            or float(lr) <= 0.0
+        ):
+            raise ValidationError(f"lr must be a finite positive real number; got {lr!r}.")
         step_lr = float(lr)
         history: list[float] = []
 

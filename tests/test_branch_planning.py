@@ -217,8 +217,8 @@ def test_sparse_register_plans_and_huge_quantum_estimates_do_not_allocate():
         pytest.fail("Unexpected result.")
     if not (np.isinf(plan_density(Circuit(1_000_000_000)).estimated_memory_mb())):
         pytest.fail("Unexpected result.")
-    if not (plan_density(Circuit(1)).estimated_memory_mb(batch_size=0) > 0):
-        pytest.fail("Unexpected result.")
+    with pytest.raises(ValidationError):
+        plan_density(Circuit(1)).estimated_memory_mb(batch_size=0)
     for kwargs in ({"retain_classical": 1}, {"max_branches": 0}):
         with pytest.raises(ValidationError):
             plan_density(Circuit(1), **kwargs)

@@ -127,40 +127,36 @@ def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
     if abs(gp) > 0.0:
         state = state * np.exp(1j * gp)
 
+    from ..sim.dense import _numpy_gate_matrix
+
     for op in circuit.operations:
-        params = tuple(float(p.evaluate({})) for p in op.params)
         if op.name == "barrier":
             continue
-        if len(op.qubits) == 1:
-            q = op.qubits[0]
-            mat = _gate_matrix_1q(op.name, params)
-            state = np.tensordot(mat, state, axes=([1], [q]))
-            state = np.moveaxis(state, 0, q)
-        elif len(op.qubits) == 2:
-            q0, q1 = op.qubits
-            if op.name == "cx":
-                mat2 = np.array(
-                    [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]],
-                    dtype=np.complex128,
-                )
-            elif op.name == "cz":
-                mat2 = np.diag([1.0, 1.0, 1.0, -1.0]).astype(np.complex128)
-            elif op.name == "swap":
-                mat2 = np.array(
-                    [[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]],
-                    dtype=np.complex128,
-                )
-            elif op.name == "cp":
-                mat2 = np.diag([1.0, 1.0, 1.0, np.exp(1j * params[0])]).astype(np.complex128)
-            else:
-                raise ValidationError(f"Unsupported 2Q gate '{op.name}' in unitary reconstruction.")
-            mat4 = mat2.reshape(2, 2, 2, 2)
-            state = np.tensordot(mat4, state, axes=([2, 3], [q0, q1]))
-            state = np.moveaxis(state, [0, 1], [q0, q1])
-        else:
+        if op.blocks or op.kraus is not None or op.name in {"measure", "reset", "classical_set"}:
             raise ValidationError(
-                f"Unsupported {len(op.qubits)}-qubit gate '{op.name}' in unitary reconstruction."
+                f"Non-unitary operation '{op.name}' is not supported in unitary reconstruction."
             )
+        k = len(op.qubits)
+        if k == 0:
+            raise ValidationError(
+                f"Unsupported 0-qubit gate '{op.name}' in unitary reconstruction."
+            )
+        if op.name == "unitary":
+            if op.matrix is None:
+                raise ValidationError("Unitary operation is missing its matrix.")
+            mat = np.asarray(op.matrix, dtype=np.complex128)
+        else:
+            params = tuple(float(p.evaluate({})) for p in op.params)
+            mat = np.asarray(_numpy_gate_matrix(op.name, params, op.matrix), dtype=np.complex128)
+        expected_dim = 1 << k
+        if mat.shape != (expected_dim, expected_dim):
+            raise ValidationError(
+                f"Gate '{op.name}' on {k} qubit(s) has matrix shape {mat.shape}, "
+                f"expected {(expected_dim, expected_dim)}."
+            )
+        mat_tensor = mat.reshape((2,) * (2 * k))
+        state = np.tensordot(mat_tensor, state, axes=(list(range(k, 2 * k)), list(op.qubits)))
+        state = np.moveaxis(state, list(range(k)), list(op.qubits))
 
     return state.reshape(dim, dim)
 
@@ -935,6 +931,78 @@ def _phased_x_to_cirq(params: tuple[float, ...]) -> tuple[tuple[float, ...], flo
     return (phi / math.pi, theta / math.pi), -0.5 * theta
 
 
+def _u_to_cirq_phased_xz(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """OpenQML/Qiskit u(theta, phi, lam) -> Cirq PhasedXZGate(x_exp, z_exp, axis_phase_exp)."""
+    theta, phi, lam = params
+    return (theta / math.pi, (phi + lam) / math.pi, -lam / math.pi + 0.5), -0.5 * theta
+
+
+def _cirq_phased_xz_to_u(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """Cirq PhasedXZGate(x_exp, z_exp, axis_phase_exp) -> OpenQML u(theta, phi, lam)."""
+    x_exp, z_exp, axis_phase_exp = params
+    theta = math.pi * x_exp
+    lam = math.pi * (0.5 - axis_phase_exp)
+    phi = math.pi * z_exp - lam
+    return (theta, phi, lam), 0.5 * theta
+
+
+def _r_to_pennylane_rot(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """OpenQML/Qiskit r(theta, phi) -> PennyLane Rot(pi/2 - phi, theta, phi - pi/2)."""
+    theta, phi = params
+    return (math.pi / 2.0 - phi, theta, phi - math.pi / 2.0), 0.0
+
+
+def _pennylane_rot_to_r(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """PennyLane Rot(phi, theta, omega) -> r(theta, phi) when phi + omega == 0 (mod 2*pi)."""
+    phi_pl, theta_pl, omega_pl = params
+    if abs(math.remainder(phi_pl + omega_pl, 2.0 * math.pi)) > 1e-12:
+        raise ValidationError(
+            "PennyLane Rot(phi, theta, omega) maps directly to r(theta, phi) only when "
+            f"phi + omega == 0 (mod 2*pi); got phi={phi_pl!r}, omega={omega_pl!r}."
+        )
+    return (theta_pl, omega_pl + math.pi / 2.0), 0.0
+
+
+def _xx_plus_yy_to_pennylane(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """
+    xx_plus_yy(theta, beta) -> PennyLane SingleExcitation(phi) when beta == +/-pi/2 (mod 2*pi).
+    """
+    theta, beta = params
+    beta_rem = math.remainder(beta, 2.0 * math.pi)
+    if abs(beta_rem - math.pi / 2.0) <= 1e-12:
+        return (theta,), 0.0
+    if abs(beta_rem + math.pi / 2.0) <= 1e-12:
+        return (-theta,), 0.0
+    raise ValidationError(
+        "xx_plus_yy(theta, beta) maps directly to PennyLane SingleExcitation(phi) only when "
+        f"beta == +/-pi/2 (mod 2*pi); got beta={beta!r}."
+    )
+
+
+def _pennylane_to_xx_plus_yy(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """PennyLane SingleExcitation(phi) -> xx_plus_yy(phi, pi/2)."""
+    return (params[0], math.pi / 2.0), 0.0
+
+
+def _xx_plus_yy_to_cirq(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """xx_plus_yy(theta, beta) -> Cirq Givens(theta/2) when beta == +/-pi/2 (mod 2*pi)."""
+    theta, beta = params
+    beta_rem = math.remainder(beta, 2.0 * math.pi)
+    if abs(beta_rem - math.pi / 2.0) <= 1e-12:
+        return (0.5 * theta,), 0.0
+    if abs(beta_rem + math.pi / 2.0) <= 1e-12:
+        return (-0.5 * theta,), 0.0
+    raise ValidationError(
+        "xx_plus_yy(theta, beta) maps directly to Cirq Givens(angle) only when "
+        f"beta == +/-pi/2 (mod 2*pi); got beta={beta!r}."
+    )
+
+
+def _cirq_to_xx_plus_yy(params: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+    """Cirq Givens(angle) -> xx_plus_yy(2 * angle, pi/2)."""
+    return (2.0 * params[0], math.pi / 2.0), 0.0
+
+
 class GateEquivalenceRegistry:
     "Registry of 40+ cross-framework quantum gates and semantic parameter/phase alignment rules."
 
@@ -943,6 +1011,7 @@ class GateEquivalenceRegistry:
         self._lookup: dict[str, str] = {}
         self._to_canonical: dict[tuple[str, str], _ParamFn] = {}
         self._from_canonical: dict[tuple[str, str], _ParamFn] = {}
+        self._dialect_num_params: dict[tuple[str, str], int] = {}
         self._register_builtin_gates()
 
     @property
@@ -974,6 +1043,7 @@ class GateEquivalenceRegistry:
         *,
         to_canonical: Mapping[str, _ParamFn] | None = None,
         from_canonical: Mapping[str, _ParamFn] | None = None,
+        dialect_num_params: Mapping[str, int] | None = None,
     ) -> None:
         canon = spec.canonical_name.lower()
         self._specs[canon] = spec
@@ -988,6 +1058,9 @@ class GateEquivalenceRegistry:
         if from_canonical:
             for d, fn in from_canonical.items():
                 self._from_canonical[(canon, d.strip().lower())] = fn
+        if dialect_num_params:
+            for d, count in dialect_num_params.items():
+                self._dialect_num_params[(canon, d.strip().lower())] = count
 
     def translate_gate(
         self,
@@ -1035,10 +1108,11 @@ class GateEquivalenceRegistry:
                 raise ValidationError(f"Gate parameter must be finite; got {p!r}.")
             validated_params.append(val)
         p_tuple = tuple(validated_params)
-        if len(p_tuple) != spec.num_params:
+        expected_params = self._dialect_num_params.get((canon, src), spec.num_params)
+        if len(p_tuple) != expected_params:
             raise ValidationError(
-                f"Gate '{spec.canonical_name}' expects {spec.num_params} parameters; "
-                f"got {len(p_tuple)}."
+                f"Gate '{spec.canonical_name}' in dialect '{src}' expects {expected_params} "
+                f"parameters; got {len(p_tuple)}."
             )
 
         if dst not in spec.dialect_names:
@@ -1250,8 +1324,8 @@ class GateEquivalenceRegistry:
                     "OpenQASM2 u3 by exp(i*(phi+lam)/2)."
                 ),
             ),
-            to_canonical={"openqasm3": _qasm3_u_to_u},
-            from_canonical={"openqasm3": _u_to_qasm3_u},
+            to_canonical={"openqasm3": _qasm3_u_to_u, "cirq": _cirq_phased_xz_to_u},
+            from_canonical={"openqasm3": _u_to_qasm3_u, "cirq": _u_to_cirq_phased_xz},
         )
         self._reg_simple(
             "u2",
@@ -1286,8 +1360,9 @@ class GateEquivalenceRegistry:
                 global_phase_offsets={"cirq": "pi * exponent / 2"},
                 aliases=("phasedxpowgate",),
             ),
-            to_canonical={"cirq": _phased_x_from_cirq},
-            from_canonical={"cirq": _phased_x_to_cirq},
+            to_canonical={"cirq": _phased_x_from_cirq, "pennylane": _pennylane_rot_to_r},
+            from_canonical={"cirq": _phased_x_to_cirq, "pennylane": _r_to_pennylane_rot},
+            dialect_num_params={"pennylane": 3},
         )
 
         # Parametric 2-qubit & global-phase gates (12+)
@@ -1394,11 +1469,33 @@ class GateEquivalenceRegistry:
         self._reg_simple(
             "cu", 2, 4, all6("cu", q2="cu3", q3="cu", cq="ControlledGate(U)", pl="ControlledU")
         )
-        self._reg_simple(
-            "xx_plus_yy",
-            2,
-            2,
-            all6("xx_plus_yy", qk="xx_plus_yy", cq="Givens", pl="SingleExcitation"),
+        self.register(
+            GateMappingSpec(
+                canonical_name="xx_plus_yy",
+                num_qubits=2,
+                num_params=2,
+                dialect_names=all6(
+                    "xx_plus_yy", qk="xx_plus_yy", cq="Givens", pl="SingleExcitation"
+                ),
+                param_conventions={
+                    "openqml": (
+                        "(theta, beta) in exp(-i*theta/2 * (cos(beta)(XX+YY) + sin(beta)(YX-XY))/2)"
+                    ),
+                    "openqasm2": "(theta, beta) radians",
+                    "openqasm3": "(theta, beta) radians",
+                    "qiskit": "(theta, beta) radians in XXPlusYYGate(theta, beta)",
+                    "cirq": "angle = theta/2 in Givens(angle) (beta == +/-pi/2)",
+                    "pennylane": "phi = theta in SingleExcitation(phi) (beta == +/-pi/2)",
+                },
+                global_phase_offsets={d: "0" for d in SUPPORTED_DIALECTS},
+                notes=(
+                    "Direct mapping to PennyLane SingleExcitation(phi) and Cirq Givens(theta/2) "
+                    "requires beta == +/-pi/2 (mod 2*pi)."
+                ),
+            ),
+            to_canonical={"pennylane": _pennylane_to_xx_plus_yy, "cirq": _cirq_to_xx_plus_yy},
+            from_canonical={"pennylane": _xx_plus_yy_to_pennylane, "cirq": _xx_plus_yy_to_cirq},
+            dialect_num_params={"pennylane": 1, "cirq": 1},
         )
         self._reg_simple(
             "fsim",

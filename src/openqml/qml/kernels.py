@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -920,15 +921,27 @@ class QuantumNeuralTangentKernel:
         weights: Sequence[float] | np.ndarray,
         natural: bool = False,
         qng_damping: float = 1e-2,
+        metric_ref: np.ndarray | None = None,
     ) -> np.ndarray:
         """Compute exact QNTK (or Fubini-Study preconditioned Natural QNTK) Gram matrix."""
         x1, w_arr = self._validate_inputs(X, weights)
         j1 = self.jacobian(x1, w_arr)
-        j2 = j1 if X2 is None else self.jacobian(X2, w_arr)
+        if X2 is None:
+            x2 = None
+            j2 = j1
+        else:
+            x2, _ = self._validate_inputs(X2, w_arr)
+            j2 = self.jacobian(x2, w_arr)
         if not natural:
             k_mat = j1 @ j2.T
         else:
-            g_fs = self._mean_fubini_study(x1, w_arr)
+            if metric_ref is not None:
+                x_ref, _ = self._validate_inputs(metric_ref, w_arr)
+            elif x2 is not None:
+                x_ref = np.vstack([x1, x2])
+            else:
+                x_ref = x1
+            g_fs = self._mean_fubini_study(x_ref, w_arr)
             reg = g_fs + float(qng_damping) * np.eye(len(self.weight_params), dtype=np.float64)
             inv_j2t = np.linalg.solve(reg, j2.T)
             k_mat = j1 @ inv_j2t
@@ -1281,18 +1294,7 @@ class QuantumGeometricKernelAligner:
             raise ValidationError("Call fit(X, y) before predict(X_new).")
         X_q = _as_finite_real_array(X_new, "X_new")
         if self._report.quantum_activated:
-            # Compute cross-Gram via ProjectedQuantumKernel reduced density matrices
-            rdm_new = self._pqk.features(X_q)
-            rdm_tr = self._pqk.features(self._X_train)
-            n_new, n_tr = rdm_new.shape[0], rdm_tr.shape[0]
-            a = rdm_new.reshape(n_new, -1)
-            b = rdm_tr.reshape(n_tr, -1)
-            d2 = (
-                np.sum(np.abs(a) ** 2, axis=1, keepdims=True)
-                + np.sum(np.abs(b) ** 2, axis=1, keepdims=True).T
-                - 2.0 * np.real(a @ b.conj().T)
-            )
-            K_cross = np.exp(-self._pqk.gamma * np.maximum(d2, 0.0))
+            K_cross = self._pqk.gram(X_q, self._X_train)
         else:
             K_cross = self._rbf_gram(X_q, self._X_train, self._classical_gamma)
         return K_cross @ self._report.alpha_weights
@@ -1322,13 +1324,21 @@ class BuresWassersteinOTLayer:
         self.reg_eps = float(reg_eps)
 
     @staticmethod
-    def _spd_sqrt_and_invsqrt(mat: np.ndarray, eps: float = 1e-12) -> tuple[np.ndarray, np.ndarray]:
+    def _spd_sqrt_and_invsqrt(
+        mat: np.ndarray,
+        eps: float = 1e-12,
+        compute_inv: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         h = 0.5 * (mat + mat.conj().T)
         evals, evecs = np.linalg.eigh(h)
         evals_clipped = np.maximum(np.real(evals), eps)
         s = np.sqrt(evals_clipped)
         sqrt_m = (evecs * s[None, :]) @ evecs.conj().T
-        inv_sqrt_m = (evecs * (1.0 / s)[None, :]) @ evecs.conj().T
+        if not compute_inv:
+            return sqrt_m, None
+        inv_s = np.zeros_like(s)
+        np.divide(1.0, s, out=inv_s, where=s > 0.0)
+        inv_sqrt_m = (evecs * inv_s[None, :]) @ evecs.conj().T
         return sqrt_m, inv_sqrt_m
 
     def monge_map_and_distance(
@@ -1349,7 +1359,7 @@ class BuresWassersteinOTLayer:
         r_sqrt, r_inv_sqrt = self._spd_sqrt_and_invsqrt(r, eps=self.reg_eps)
         inner = r_sqrt @ s @ r_sqrt
         inner = 0.5 * (inner + inner.conj().T)
-        inner_sqrt, _ = self._spd_sqrt_and_invsqrt(inner, eps=0.0)
+        inner_sqrt, _ = self._spd_sqrt_and_invsqrt(inner, eps=0.0, compute_inv=False)
         tr_cross = float(np.real(np.trace(inner_sqrt)))
         tr_r = float(np.real(np.trace(r)))
         tr_s = float(np.real(np.trace(s)))
@@ -1396,7 +1406,7 @@ class BuresWassersteinOTLayer:
             acc = np.zeros_like(bary)
             for wk, ok in zip(w, ops, strict=False):
                 inner = b_sqrt @ ok @ b_sqrt
-                inner_sqrt, _ = self._spd_sqrt_and_invsqrt(inner, eps=0.0)
+                inner_sqrt, _ = self._spd_sqrt_and_invsqrt(inner, eps=0.0, compute_inv=False)
                 acc += float(wk) * inner_sqrt
             b_next = b_inv_sqrt @ (acc @ acc) @ b_inv_sqrt
             b_next = 0.5 * (b_next + b_next.conj().T)
@@ -1417,14 +1427,29 @@ class BuresWassersteinOTLayer:
         tol: float = 1e-9,
     ) -> tuple[float, np.ndarray]:
         """Log-domain stabilized Sinkhorn-Knopp entropic optimal transport."""
+        reg_val = float(reg)
+        if not math.isfinite(reg_val) or reg_val <= 0.0:
+            raise ValidationError("reg must be finite and strictly positive.")
         pa = np.asarray(a, dtype=np.float64).reshape(-1)
         pb = np.asarray(b, dtype=np.float64).reshape(-1)
+        c = np.asarray(cost_matrix, dtype=np.float64)
+        if pa.size == 0 or pb.size == 0:
+            raise ValidationError("a and b must be non-empty.")
+        if not np.all(np.isfinite(pa)) or np.any(pa < 0.0) or float(np.sum(pa)) <= 0.0:
+            raise ValidationError("a must be finite, non-negative, with strictly positive sum.")
+        if not np.all(np.isfinite(pb)) or np.any(pb < 0.0) or float(np.sum(pb)) <= 0.0:
+            raise ValidationError("b must be finite, non-negative, with strictly positive sum.")
+        if c.ndim != 2 or c.shape != (pa.size, pb.size):
+            raise ValidationError(
+                f"cost_matrix must have shape ({pa.size}, {pb.size}), got {c.shape}."
+            )
+        if not np.all(np.isfinite(c)):
+            raise ValidationError("cost_matrix must contain only finite values.")
         pa = pa / float(np.sum(pa))
         pb = pb / float(np.sum(pb))
-        c = np.asarray(cost_matrix, dtype=np.float64)
         log_a = np.log(np.maximum(pa, 1e-300))
         log_b = np.log(np.maximum(pb, 1e-300))
-        k_log = -c / float(reg)
+        k_log = -c / reg_val
         f = np.zeros_like(pa)
         g = np.zeros_like(pb)
         for _ in range(int(max_iter)):

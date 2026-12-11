@@ -273,15 +273,16 @@ class NetworkTrainer:
                 raise ValidationError("Provide initial parameters or a JAX key.")
             parameters = model.init(key)
         model.architecture.validate_parameters(parameters)
-        self.model, self.optimizer, self.loss_function = model, optimizer, loss_function
-        self.parameters = parameters
-        self.optimizer_state = model.optimizer(optimizer).init(parameters)
         self.depth_schedule = (
             DepthSchedule(((0, model.active_depth),)) if depth_schedule is None else depth_schedule
         )
         if not isinstance(self.depth_schedule, DepthSchedule):
             raise ValidationError("depth_schedule must be DepthSchedule.")
         model.architecture.active(self.depth_schedule.stages[-1][1])
+        model = model.with_depth(self.depth_schedule.depth_at(0))
+        self.model, self.optimizer, self.loss_function = model, optimizer, loss_function
+        self.parameters = parameters
+        self.optimizer_state = model.optimizer(optimizer).init(parameters)
         self.options, self.updates, self.attempts = options, 0, 0
         if input_selector is not None and not callable(input_selector):
             raise ValidationError("input_selector must be callable.")

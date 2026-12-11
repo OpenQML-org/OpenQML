@@ -61,7 +61,9 @@ def _centered_cka(A: np.ndarray, B: np.ndarray, eps: float = 1e-12) -> float:
     Ac_s = Ac / sa
     Bc_s = Bc / sb
     num = float(np.sum(Ac_s * Bc_s))
-    den = float(np.sqrt(np.sum(Ac_s * Ac_s) * np.sum(Bc_s * Bc_s)) + eps / (sa * sb))
+    den = float(np.sqrt(np.sum(Ac_s * Ac_s) * np.sum(Bc_s * Bc_s)))
+    if den <= eps:
+        return 0.0
     return float(np.clip(num / den, -1.0, 1.0))
 
 

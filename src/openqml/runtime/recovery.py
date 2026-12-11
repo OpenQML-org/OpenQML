@@ -348,6 +348,16 @@ class PendingBatch:
                     stage="batch",
                     submitted=submitted,
                 )
+            if len(self.completed) != len(self.calls):
+                missing = [i for i in range(len(self.calls)) if i not in self.completed]
+                raise BackendJobError(
+                    f"Provider batch has {len(missing)} unexecuted chunks; "
+                    f"missing indices: {missing}.",
+                    pending=self,
+                    retryable=False,
+                    stage="batch",
+                    submitted=True if self.completed else False,
+                )
             values = list(self.values)
         return self.combine(values)
 

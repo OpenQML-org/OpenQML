@@ -259,9 +259,21 @@ class LorentzHyperbolicLayer:
 
     def lorentz_centroid(self, points: np.ndarray, weights: np.ndarray) -> np.ndarray:
         """Exact Lorentz Fréchet centroid mu = (sum_j w_j x_j) / (sqrt(K) * ||sum_j w_j x_j||_L)."""
-        weighted = weights @ points
+        pts = np.asarray(points, dtype=np.float64)
+        w = np.asarray(weights, dtype=np.float64)
+        if not np.all(np.isfinite(pts)):
+            raise ValidationError("points must contain only finite values.")
+        if w.ndim == 0 or not np.all(np.isfinite(w)) or np.any(w < 0.0):
+            raise ValidationError("weights must be finite and non-negative.")
+        if np.any(np.sum(w, axis=-1) <= 0.0):
+            raise ValidationError("weights must have strictly positive sum.")
+        weighted = w @ pts
         sq_norm = -self.minkowski_dot(weighted, weighted)[..., None]
-        return weighted / (self.sqrt_k * np.sqrt(np.maximum(sq_norm, 1e-15)))
+        if not np.all(np.isfinite(sq_norm)) or np.any(sq_norm <= 0.0):
+            raise ValidationError(
+                "Weighted sum has non-positive Lorentz squared norm; centroid is undefined."
+            )
+        return weighted / (self.sqrt_k * np.sqrt(sq_norm))
 
     def hyperbolic_attention(
         self,
@@ -275,8 +287,11 @@ class LorentzHyperbolicLayer:
         q = np.asarray(queries, dtype=np.float64)
         k = np.asarray(keys, dtype=np.float64)
         v = np.asarray(values, dtype=np.float64)
-        # Pairwise squared Lorentz distance matrix D_{ij}^2
-        inner = -self.k * (-np.outer(q[:, 0], k[:, 0]) + q[:, 1:] @ k[:, 1:].T)
+        # Pairwise squared Lorentz distance matrix D_{ij}^2 (supports 2D (L, D) and batched (..., L,
+        # D))
+        time_dot = q[..., 0:1] @ np.swapaxes(k[..., 0:1], -1, -2)
+        space_dot = q[..., 1:] @ np.swapaxes(k[..., 1:], -1, -2)
+        inner = -self.k * (-time_dot + space_dot)
         dist = np.arccosh(np.maximum(inner, 1.0)) / self.sqrt_k
         logits = -(dist * dist) / max(float(temperature), 1e-8)
         logits = logits - np.max(logits, axis=-1, keepdims=True)
@@ -330,6 +345,8 @@ class KoopmanVonNeumannLayer:
     def lift(self, x: np.ndarray) -> np.ndarray:
         """Map states (..., d) to unit-norm complex KvN wavefunctions (..., D)."""
         arr = np.asarray(x, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValidationError("x must contain only finite values.")
         proj = arr @ self.omega + self.phase
         psi = np.exp(1j * proj) / np.sqrt(float(self.hilbert_dim))
         norms = np.linalg.norm(psi, axis=-1, keepdims=True)
@@ -341,6 +358,8 @@ class KoopmanVonNeumannLayer:
         xn = np.asarray(x_next, dtype=np.float64)
         if xc.ndim != 2 or xn.shape != xc.shape or xc.shape[1] != self.input_dim:
             raise ValueError("x_curr and x_next must have shape (N, input_dim).")
+        if not np.all(np.isfinite(xc)) or not np.all(np.isfinite(xn)):
+            raise ValidationError("x_curr and x_next must contain only finite values.")
 
         psi_x = self.lift(xc).T  # (D, N)
         psi_y = self.lift(xn).T  # (D, N)

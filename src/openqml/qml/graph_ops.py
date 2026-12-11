@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 
 from ..errors import ValidationError
+from ..ir.core import integer
 
 
 def _as_finite_real_array(values, name: str) -> np.ndarray:
@@ -113,8 +114,12 @@ class QuantumGraphOperator:
                 raise ValidationError(
                     "beta < 0 requires strictly positive correlations above threshold."
                 )
-            safe_r = np.where(mask & (abs_r > 0.0), abs_r, 1.0)
-            A = np.where(mask, np.power(safe_r, beta), 0.0)
+            if beta == 0.0:
+                A = np.where(mask, 1.0, 0.0)
+            else:
+                positive = mask & (abs_r > 0.0)
+                safe_r = np.where(positive, abs_r, 1.0)
+                A = np.where(positive, np.power(safe_r, beta), 0.0)
         else:
             raise ValidationError("method must be 'rbf' or 'power'.")
         np.fill_diagonal(A, 0.0)
@@ -318,30 +323,64 @@ def build_torch_quantum_graph_conv(
     """Build a PyTorch nn.Module implementing multi-scale CTQW graph convolution with smooth
     autograd.
     """
+    if not isinstance(operator, QuantumGraphOperator):
+        raise ValidationError("operator must be a QuantumGraphOperator.")
+    in_features = integer(in_features, "in_features", 1)
+    out_features = integer(out_features, "out_features", 1)
+    t_arr = _as_finite_real_array(init_times, "init_times").reshape(-1)
+    if t_arr.size == 0:
+        raise ValidationError("init_times must be non-empty.")
+    t_values = tuple(float(v) for v in t_arr)
+
     import torch
     import torch.nn as nn
 
     spec = operator.spectrum
+    num_nodes = operator.num_nodes
 
     class TorchQuantumGraphConv(nn.Module):
         def __init__(self) -> None:
             super().__init__()
+            self.num_nodes = num_nodes
+            self.in_features = in_features
+            self.out_features = out_features
             self.register_buffer("evecs", torch.as_tensor(spec.eigenvectors, dtype=torch.float64))
             self.register_buffer("evals", torch.as_tensor(spec.eigenvalues, dtype=torch.float64))
-            t_tensor = torch.tensor(init_times, dtype=torch.float64)
+            t_tensor = torch.tensor(t_values, dtype=torch.float64)
             if learnable_times:
                 self.times = nn.Parameter(t_tensor)
             else:
                 self.register_buffer("times", t_tensor)
             scale = 1.0 / math.sqrt(max(in_features, 1))
             self.weights = nn.Parameter(
-                torch.randn(len(init_times), in_features, out_features, dtype=torch.float64) * scale
+                torch.randn(len(t_values), in_features, out_features, dtype=torch.float64) * scale
             )
             self.bias = nn.Parameter(torch.zeros(out_features, dtype=torch.float64))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if not isinstance(x, torch.Tensor) or not x.is_floating_point():
+                raise ValidationError(
+                    f"x must be a floating-point torch.Tensor of shape "
+                    f"({self.num_nodes}, {self.in_features}) or "
+                    f"(B, {self.num_nodes}, {self.in_features})."
+                )
+            if x.ndim not in (2, 3):
+                raise ValidationError(f"x must have 2 or 3 dimensions, got shape {tuple(x.shape)}.")
             unbatched = x.ndim == 2
             x_in = x.unsqueeze(0) if unbatched else x
+            if (
+                x_in.shape[0] < 1
+                or x_in.shape[1] != self.num_nodes
+                or x_in.shape[2] != self.in_features
+            ):
+                raise ValidationError(
+                    f"x must have shape ({self.num_nodes}, {self.in_features}) or "
+                    f"(B, {self.num_nodes}, {self.in_features}) with B >= 1, got {tuple(x.shape)}."
+                )
+            is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
+            if not torch.jit.is_tracing() and not is_compiling:
+                if not torch.isfinite(x_in).all():
+                    raise ValidationError("x must contain only finite values.")
             V = self.evecs.to(dtype=x_in.dtype, device=x_in.device)
             lam = self.evals.to(dtype=x_in.dtype, device=x_in.device)
             ts = self.times.to(dtype=x_in.dtype, device=x_in.device)
@@ -365,6 +404,7 @@ def build_torch_quantum_graph_conv(
 __all__ = [
     "LaplacianSpectrum",
     "QuantumGraphOperator",
+    "QuantumSpectralDiffusionLayer",
     "build_torch_quantum_graph_conv",
 ]
 
@@ -384,10 +424,14 @@ class QuantumSpectralDiffusionLayer:
     """
 
     def __init__(self, adjacency: np.ndarray, *, chebyshev_order: int = 24) -> None:
-        a = np.asarray(adjacency, dtype=np.float64)
+        a = _as_finite_real_array(adjacency, "adjacency")
         if a.ndim != 2 or a.shape[0] != a.shape[1] or a.shape[0] < 2:
-            raise ValueError("adjacency must be a square matrix of size >= 2.")
+            raise ValidationError("adjacency must be a square matrix of size >= 2.")
         a = 0.5 * (a + a.T)
+        if float(np.min(a)) < -1e-12:
+            raise ValidationError("adjacency must be non-negative.")
+        a = np.maximum(a, 0.0)
+        self.chebyshev_order = integer(chebyshev_order, "chebyshev_order", 0)
         deg = np.sum(a, axis=1)
         inv_sqrt_deg = np.where(deg > 1e-12, 1.0 / np.sqrt(np.maximum(deg, 1e-12)), 0.0)
         norm_adj = (inv_sqrt_deg[:, None] * a) * inv_sqrt_deg[None, :]
@@ -396,20 +440,27 @@ class QuantumSpectralDiffusionLayer:
         # Rescaled L_tilde = L - I = -norm_adj has eigenvalues strictly in [-1, 1]!
         self.l_tilde = -norm_adj
         self.laplacian = np.eye(self.num_nodes, dtype=np.float64) - norm_adj
-        self.chebyshev_order = int(chebyshev_order)
 
     def evolve_ctqw(self, features: np.ndarray, t: float) -> np.ndarray:
         """Apply unitary CTQW ``exp(-i t L) @ features`` via O(K * |E| * D) Chebyshev recurrence."""
         from scipy.special import jv
 
-        x = np.asarray(features, dtype=np.complex128)
+        t_f = _validate_real(t, "t")
+        raw = np.asarray(features)
+        if raw.dtype == np.bool_ or raw.dtype.kind not in "iufc":
+            raise ValidationError("features must be a real or complex numeric array.")
+        x = raw.astype(np.complex128, copy=False)
+        if x.ndim not in {1, 2}:
+            raise ValidationError(f"features must be 1D or 2D, got shape {x.shape}.")
+        if not np.all(np.isfinite(x)):
+            raise ValidationError("features must contain only finite values.")
         single = x.ndim == 1
         if single:
             x = x[:, None]
-        if x.shape[0] != self.num_nodes:
-            raise ValueError(f"Expected {self.num_nodes} nodes, got {x.shape[0]}.")
-
-        t_f = float(t)
+        if x.shape[0] != self.num_nodes or x.shape[1] < 1:
+            raise ValidationError(
+                f"Expected features with {self.num_nodes} nodes and >= 1 feature, got {x.shape}."
+            )
         k_max = self.chebyshev_order
         ks = np.arange(k_max + 1)
         coeffs = np.exp(-1j * t_f) * np.where(ks == 0, 1.0, 2.0) * ((-1j) ** ks) * jv(ks, t_f)
@@ -451,9 +502,14 @@ class QuantumSpectralDiffusionLayer:
         times: tuple[float, ...] = (0.5, 1.5, 3.0),
     ) -> np.ndarray:
         """Extract real+imag multi-scale CTQW interference features across evolution times."""
+        t_arr = _as_finite_real_array(times, "times").reshape(-1)
+        if t_arr.size == 0:
+            raise ValidationError("times must be non-empty.")
         blocks = []
-        for t in times:
+        for t in t_arr:
             psi = self.evolve_ctqw(features, float(t))
+            if psi.ndim == 1:
+                psi = psi[:, None]
             blocks.append(psi.real)
             blocks.append(psi.imag)
         return np.concatenate(blocks, axis=-1)

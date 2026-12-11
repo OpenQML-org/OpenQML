@@ -268,7 +268,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "doctor":
-            if args.report or args.check_imports or args.sizes or args.output or args.extra:
+            if (
+                args.report
+                or args.check_imports
+                or args.sizes
+                or args.extra
+                or (args.output and not args.table)
+            ):
                 report = environment_report(
                     check_imports=args.check_imports, include_sizes=args.sizes, extras=args.extra
                 )
@@ -313,7 +319,11 @@ def main(argv=None):
             }
             packages["registered_backends"] = list(list_backends())
             if args.table:
-                print(_format_doctor_table(packages, hw), end="")
+                text = _format_doctor_table(packages, hw)
+                if args.output:
+                    _write_output(args.output, text, args.force)
+                else:
+                    print(text, end="")
             else:
                 print(json.dumps(packages, indent=2))
             return 0

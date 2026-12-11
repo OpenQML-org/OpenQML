@@ -27,6 +27,7 @@ _VALID_PRUNE_STRATEGIES = ("magnitude", "fisher", "gradient", "hybrid")
 _ROTATION_GATES = frozenset(
     {"rx", "ry", "rz", "rxx", "ryy", "rzz", "p", "u", "crx", "cry", "crz", "cp"}
 )
+_CONTROLLED_PAULI_ROTATION_GATES = frozenset({"crx", "cry", "crz"})
 
 ObservableType = PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian
 
@@ -81,8 +82,9 @@ def _entangler_pairs(n_qubits: int, topology: str) -> list[tuple[int, int]]:
     return [(q, (q + 1) % n_qubits) for q in range(n_qubits)]
 
 
-def _wrapped_angle_distance(angle: float) -> float:
-    return float(abs((angle + np.pi) % (2.0 * np.pi) - np.pi))
+def _wrapped_angle_distance(angle: float, *, period: float = 2.0 * np.pi) -> float:
+    half = 0.5 * period
+    return float(abs((angle + half) % period - half))
 
 
 @dataclass(frozen=True)
@@ -105,17 +107,19 @@ class QNASConfig:
 
     def __post_init__(self) -> None:
         if (
-            isinstance(self.n_qubits, bool)
-            or not isinstance(self.n_qubits, int)
-            or self.n_qubits < 1
+            isinstance(self.n_qubits, (bool, np.bool_))
+            or not isinstance(self.n_qubits, (int, np.integer))
+            or int(self.n_qubits) < 1
         ):
             raise ValidationError("n_qubits must be an integer >= 1.")
+        object.__setattr__(self, "n_qubits", int(self.n_qubits))
         if (
-            isinstance(self.n_layers, bool)
-            or not isinstance(self.n_layers, int)
-            or self.n_layers < 1
+            isinstance(self.n_layers, (bool, np.bool_))
+            or not isinstance(self.n_layers, (int, np.integer))
+            or int(self.n_layers) < 1
         ):
             raise ValidationError("n_layers must be an integer >= 1.")
+        object.__setattr__(self, "n_layers", int(self.n_layers))
         if not self.single_qubit_ops or any(
             op not in _VALID_SINGLE_QUBIT_OPS for op in self.single_qubit_ops
         ):
@@ -132,14 +136,20 @@ class QNASConfig:
             )
         if len(set(self.entangler_ops)) != len(self.entangler_ops):
             raise ValidationError("entangler_ops must not contain duplicates.")
-        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
-            raise ValidationError("steps must be an integer >= 1.")
         if (
-            isinstance(self.inner_steps, bool)
-            or not isinstance(self.inner_steps, int)
-            or self.inner_steps < 1
+            isinstance(self.steps, (bool, np.bool_))
+            or not isinstance(self.steps, (int, np.integer))
+            or int(self.steps) < 1
+        ):
+            raise ValidationError("steps must be an integer >= 1.")
+        object.__setattr__(self, "steps", int(self.steps))
+        if (
+            isinstance(self.inner_steps, (bool, np.bool_))
+            or not isinstance(self.inner_steps, (int, np.integer))
+            or int(self.inner_steps) < 1
         ):
             raise ValidationError("inner_steps must be an integer >= 1.")
+        object.__setattr__(self, "inner_steps", int(self.inner_steps))
         for name, val in (
             ("lr_theta", self.lr_theta),
             ("lr_alpha", self.lr_alpha),
@@ -272,6 +282,7 @@ class DifferentiableQuantumNAS:
         *,
         encode_features: bool,
         skip_identity: bool = False,
+        bind_theta: bool = False,
     ) -> Circuit:
         c = Circuit(self.config.n_qubits)
         if encode_features:
@@ -285,7 +296,10 @@ class DifferentiableQuantumNAS:
                     if not skip_identity:
                         c = c.id(q)
                 else:
-                    param = Parameter(f"theta_1q_l{layer}_q{q}_{op_name}")
+                    pname = f"theta_1q_l{layer}_q{q}_{op_name}"
+                    param: Parameter | float = (
+                        float(self.theta[pname]) if bind_theta else Parameter(pname)
+                    )
                     c = getattr(c, op_name)(param, q)
 
             ent_name = self.config.entangler_ops[int(choices_ent[layer])]
@@ -296,7 +310,8 @@ class DifferentiableQuantumNAS:
                 elif ent_name == "cz_ring":
                     c = c.cz(q0, q1)
                 elif ent_name == "rzz_ring":
-                    param = Parameter(f"theta_ent_l{layer}_rzz_e{e_idx}")
+                    pname = f"theta_ent_l{layer}_rzz_e{e_idx}"
+                    param = float(self.theta[pname]) if bind_theta else Parameter(pname)
                     c = c.rzz(param, q0, q1)
         return c
 
@@ -591,16 +606,13 @@ class DifferentiableQuantumNAS:
         """Discretize learned architecture logits into a standard ``openqml.ir.Circuit``."""
         choices_1q = np.argmax(self.alpha_1q, axis=-1)
         choices_ent = np.argmax(self.alpha_ent, axis=-1)
-        circ = self._build_circuit(
+        return self._build_circuit(
             choices_1q,
             choices_ent,
             encode_features=encode_features,
             skip_identity=True,
+            bind_theta=bind_params,
         )
-        if bind_params:
-            c_params = set(circ.parameters)
-            circ = circ.bind({k: v for k, v in self.theta.items() if k in c_params})
-        return circ
 
 
 class QuantumCircuitPruner:
@@ -730,13 +742,14 @@ class QuantumCircuitPruner:
 
             angle_dists: list[float] = []
             op_param_names: set[str] = set()
+            period = 4.0 * np.pi if op.name in _CONTROLLED_PAULI_ROTATION_GATES else 2.0 * np.pi
             for p_expr in op.params:
                 if hasattr(p_expr, "evaluate"):
                     val = float(p_expr.evaluate(bindings))
                     op_param_names.update(p_expr.parameters)
                 else:
                     val = float(p_expr)
-                angle_dists.append(_wrapped_angle_distance(val))
+                angle_dists.append(_wrapped_angle_distance(val, period=period))
 
             if any(p.startswith("__x_") for p in op_param_names):
                 kept_indices.append(idx)
@@ -751,7 +764,7 @@ class QuantumCircuitPruner:
                 max_grad = 0.0
                 max_fisher = 0.0
 
-            if self.strategy == "magnitude":
+            if not op_param_names or self.strategy == "magnitude":
                 score = max_angle
                 should_prune = max_angle <= self.angle_threshold
             elif self.strategy == "gradient":

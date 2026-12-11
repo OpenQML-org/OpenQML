@@ -6,6 +6,7 @@ import numpy as np
 
 from ..compute.kernel import _torch_compiling, _torch_transforming, floating_array
 from ..errors import ValidationError
+from ..ir.core import integer
 
 
 def quantum_attention(ctx):
@@ -259,10 +260,51 @@ class QuantumNystromSpectralAttention:
     """
 
     def __init__(self, num_landmarks: int = 32, *, rcond: float = 1e-6) -> None:
-        if num_landmarks < 2:
-            raise ValueError("num_landmarks must be >= 2.")
-        self.num_landmarks = int(num_landmarks)
-        self.rcond = float(rcond)
+        self.num_landmarks = integer(num_landmarks, "num_landmarks", 2)
+        if isinstance(rcond, (bool, np.bool_)) or not isinstance(
+            rcond, (int, float, np.integer, np.floating)
+        ):
+            raise ValidationError("rcond must be a finite non-negative real number.")
+        rcond_f = float(rcond)
+        if not math.isfinite(rcond_f) or rcond_f < 0.0:
+            raise ValidationError("rcond must be a finite non-negative real number.")
+        self.rcond = rcond_f
+
+    @staticmethod
+    def _validate_qkv(
+        q: np.ndarray, k: np.ndarray, v: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        arrays = []
+        for arr, name in ((q, "q"), (k, "k"), (v, "v")):
+            raw = np.asarray(arr)
+            if raw.dtype == np.bool_ or raw.dtype.kind not in "iuf":
+                raise ValidationError(f"{name} must be a real numeric array (not bool or complex).")
+            out = raw.astype(np.float64, copy=False)
+            if out.ndim != 2:
+                raise ValidationError(f"{name} must be a 2D array (L, d), got shape {out.shape}.")
+            if out.shape[0] < 1 or out.shape[1] < 1:
+                raise ValidationError(f"{name} must be non-empty, got shape {out.shape}.")
+            if not np.all(np.isfinite(out)):
+                raise ValidationError(f"{name} must contain only finite real values.")
+            arrays.append(out)
+        q_a, k_a, v_a = arrays
+        if q_a.shape[1] != k_a.shape[1]:
+            raise ValidationError(
+                f"q and k must have matching feature dimensions, got {q_a.shape[1]} and "
+                f"{k_a.shape[1]}."
+            )
+        if k_a.shape[0] != v_a.shape[0]:
+            raise ValidationError(
+                f"k and v must have matching sequence lengths, got {k_a.shape[0]} and "
+                f"{v_a.shape[0]}."
+            )
+        return q_a, k_a, v_a
+
+    @staticmethod
+    def _row_softmax(logits: np.ndarray) -> np.ndarray:
+        shifted = logits - np.max(logits, axis=-1, keepdims=True)
+        w = np.exp(shifted)
+        return w / np.sum(w, axis=-1, keepdims=True)
 
     @staticmethod
     def _exp_kernel(a: np.ndarray, b: np.ndarray, inv_sqrt_d: float) -> np.ndarray:
@@ -272,55 +314,41 @@ class QuantumNystromSpectralAttention:
 
     def forward_exact(self, q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
         """Reference exact O(L^2 d) softmax attention for error certification."""
-        q_a = np.asarray(q, dtype=np.float64)
-        k_a = np.asarray(k, dtype=np.float64)
-        v_a = np.asarray(v, dtype=np.float64)
+        q_a, k_a, v_a = self._validate_qkv(q, k, v)
         inv_s = 1.0 / math.sqrt(float(q_a.shape[-1]))
-        logits = (q_a @ k_a.T) * inv_s
-        logits = logits - np.max(logits, axis=-1, keepdims=True)
-        w = np.exp(logits)
-        w = w / np.sum(w, axis=-1, keepdims=True)
+        w = self._row_softmax((q_a @ k_a.T) * inv_s)
         return w @ v_a
 
     def forward(self, q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
-        """Compute O(L * m * d) Nyström-factorized spectral attention."""
-        q_a = np.asarray(q, dtype=np.float64)
-        k_a = np.asarray(k, dtype=np.float64)
-        v_a = np.asarray(v, dtype=np.float64)
-        seq_len, d = q_a.shape
-        m = min(self.num_landmarks, seq_len)
+        """Compute O(L * m * d) row-stochastic Nyström-factorized spectral attention."""
+        q_a, k_a, v_a = self._validate_qkv(q, k, v)
+        l_q, d = q_a.shape
+        l_k = k_a.shape[0]
+        m = min(self.num_landmarks, l_q, l_k)
         inv_s = 1.0 / math.sqrt(float(d))
 
-        if m == seq_len:
-            q_land, k_land = q_a, k_a
+        if m == l_q:
+            q_land = q_a
         else:
-            # Segment-averaged landmarks (Nyströmformer)
-            idx_splits = np.array_split(np.arange(seq_len), m)
-            q_land = np.stack([np.mean(q_a[s], axis=0) for s in idx_splits], axis=0)
-            k_land = np.stack([np.mean(k_a[s], axis=0) for s in idx_splits], axis=0)
+            q_splits = np.array_split(np.arange(l_q), m)
+            q_land = np.stack([np.mean(q_a[s], axis=0) for s in q_splits], axis=0)
 
-        # Shift all three blocks by a common max logit for exact scale consistency
-        l_qm = (q_a @ k_land.T) * inv_s
-        l_mm = (q_land @ k_land.T) * inv_s
-        l_mk = (q_land @ k_a.T) * inv_s
-        max_l = max(float(np.max(l_qm)), float(np.max(l_mm)), float(np.max(l_mk)))
+        if m == l_k:
+            k_land = k_a
+        else:
+            k_splits = np.array_split(np.arange(l_k), m)
+            k_land = np.stack([np.mean(k_a[s], axis=0) for s in k_splits], axis=0)
 
-        k_qm = np.exp(l_qm - max_l)
-        k_mm = np.exp(l_mm - max_l)
-        k_mk = np.exp(l_mk - max_l)
+        # Row-stochastic Nyströmformer factorization: S_qm @ S_mm^+ @ S_mk @ V
+        s_qm = self._row_softmax((q_a @ k_land.T) * inv_s)
+        s_mm = self._row_softmax((q_land @ k_land.T) * inv_s)
+        s_mk = self._row_softmax((q_land @ k_a.T) * inv_s)
 
-        # SVD-stabilized Moore-Penrose pseudoinverse K_{MM}^+
-        u_s, s_s, vt_s = np.linalg.svd(k_mm, full_matrices=False)
+        # SVD-stabilized Moore-Penrose pseudoinverse S_{MM}^+
+        u_s, s_s, vt_s = np.linalg.svd(s_mm, full_matrices=False)
         cutoff = self.rcond * float(s_s[0]) if s_s.size > 0 else 0.0
         s_inv = np.where(s_s > cutoff, 1.0 / np.maximum(s_s, 1e-30), 0.0)
-        k_mm_pinv = (vt_s.T * s_inv[None, :]) @ u_s.T
+        s_mm_pinv = (vt_s.T * s_inv[None, :]) @ u_s.T
 
-        # O(L m d) right-to-left associative contraction: K_qm @ (K_mm^+ @ (K_mk @ V))
-        kv = k_mk @ v_a
-        mid = k_mm_pinv @ kv
-        num = k_qm @ mid
-        # Row normalization denominator: K_qm @ (K_mm^+ @ (K_mk @ 1))
-        ones = np.ones((k_a.shape[0], 1), dtype=np.float64)
-        denom = k_qm @ (k_mm_pinv @ (k_mk @ ones))
-        denom = np.maximum(denom, 1e-12)
-        return num / denom
+        # O(L m d) right-to-left associative contraction: S_qm @ (S_mm^+ @ (S_mk @ V))
+        return s_qm @ (s_mm_pinv @ (s_mk @ v_a))

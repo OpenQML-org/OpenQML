@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 
 from ..errors import ValidationError
+from ..ir.core import integer
+from ..ir.parameters import real
 from .tensor_ops import svd_truncate_tensor
 
 _PAULI_MATS: dict[str, np.ndarray] = {
@@ -44,8 +46,9 @@ class TensorTrainState:
     ) -> None:
         if not cores:
             raise ValidationError("TensorTrainState requires at least one core.")
-        if truncation_error < 0:
-            raise ValidationError("truncation_error must be non-negative.")
+        trunc_err = real(truncation_error)
+        if trunc_err < 0.0:
+            raise ValidationError("truncation_error must be a finite non-negative real number.")
 
         validated: list[np.ndarray] = []
         for idx, core in enumerate(cores):
@@ -55,6 +58,14 @@ class TensorTrainState:
                     f"MPS core {idx} must be 3-dimensional (chi_left, d, chi_right), "
                     f"got ndim={arr.ndim}."
                 )
+            if not np.issubdtype(arr.dtype, np.number):
+                raise ValidationError(f"MPS core {idx} must have a numeric dtype, got {arr.dtype}.")
+            if any(dim < 1 for dim in arr.shape):
+                raise ValidationError(
+                    f"MPS core {idx} dimensions must all be >= 1, got shape {arr.shape}."
+                )
+            if not np.all(np.isfinite(arr)):
+                raise ValidationError(f"MPS core {idx} must contain only finite values.")
             if idx == 0 and arr.shape[0] != 1:
                 raise ValidationError(
                     f"First MPS core must have chi_left == 1, got {arr.shape[0]}."
@@ -71,7 +82,7 @@ class TensorTrainState:
             validated.append(arr)
 
         self.cores: list[np.ndarray] = validated
-        self.truncation_error: float = float(truncation_error)
+        self.truncation_error: float = trunc_err
 
     @property
     def n_sites(self) -> int:
@@ -228,11 +239,18 @@ def _parse_pauli_terms(
             )
         if set(p_str) - {"I", "X", "Y", "Z"}:
             raise ValidationError(f"Invalid Pauli characters in {p_str!r}; expected I/X/Y/Z.")
+        if not (math.isfinite(coeff.real) and math.isfinite(coeff.imag)):
+            raise ValidationError(f"Pauli term coefficient must be finite, got {coeff!r}.")
         parsed.append((coeff, p_str))
 
     merged: dict[str, complex] = {}
     for coeff, p_str in parsed:
-        merged[p_str] = merged.get(p_str, 0.0 + 0.0j) + coeff
+        total = merged.get(p_str, 0.0 + 0.0j) + coeff
+        if not (math.isfinite(total.real) and math.isfinite(total.imag)):
+            raise ValidationError(
+                f"Merged Pauli term coefficient for {p_str!r} must be finite, got {total!r}."
+            )
+        merged[p_str] = total
 
     deduped = [(coeff, p_str) for p_str, coeff in merged.items() if coeff != 0.0]
     if not deduped:
@@ -255,6 +273,14 @@ class TensorTrainOperator:
                     f"MPO core {idx} must be 4-dimensional (chi_left, d_out, d_in, "
                     f"chi_right), got ndim={arr.ndim}."
                 )
+            if not np.issubdtype(arr.dtype, np.number):
+                raise ValidationError(f"MPO core {idx} must have a numeric dtype, got {arr.dtype}.")
+            if any(dim < 1 for dim in arr.shape):
+                raise ValidationError(
+                    f"MPO core {idx} dimensions must all be >= 1, got shape {arr.shape}."
+                )
+            if not np.all(np.isfinite(arr)):
+                raise ValidationError(f"MPO core {idx} must contain only finite values.")
             if arr.shape[1] != arr.shape[2]:
                 raise ValidationError(
                     f"MPO core {idx} physical dimensions must match, got "
@@ -317,12 +343,10 @@ class TensorTrainOperator:
         terms: Any,
     ) -> TensorTrainOperator:
         """Construct an exact MPO representation of a sum of Pauli strings."""
-        n = int(n_qubits)
-        if n < 1:
-            raise ValidationError("n_qubits must be >= 1.")
+        n = integer(n_qubits, "n_qubits", 1)
 
         parsed = _parse_pauli_terms(n, terms)
-        num_terms = len(parsed)
+        len(parsed)
 
         if n == 1:
             core = np.zeros((1, 2, 2, 1), dtype=np.complex128)
@@ -330,28 +354,67 @@ class TensorTrainOperator:
                 core[0, :, :, 0] += coeff * _PAULI_MATS[p_str[0]]
             return cls([core])
 
+        def _build_bucket_cores(bucket: list[tuple[complex, str]]) -> list[np.ndarray]:
+            m = len(bucket)
+            scale = max((abs(c) for c, _ in bucket), default=0.0)
+            inv_scale = 1.0 / scale if scale > 0.0 else 1.0
+            b_cores: list[np.ndarray] = []
+            c0 = np.zeros((1, 2, 2, m), dtype=np.complex128)
+            for k, (coeff, p_str) in enumerate(bucket):
+                c0[0, :, :, k] = (coeff * inv_scale) * _PAULI_MATS[p_str[0]]
+            b_cores.append(c0)
+
+            for site in range(1, n - 1):
+                ci = np.zeros((m, 2, 2, m), dtype=np.complex128)
+                for k, (_, p_str) in enumerate(bucket):
+                    ci[k, :, :, k] = _PAULI_MATS[p_str[site]]
+                b_cores.append(ci)
+
+            cl = np.zeros((m, 2, 2, 1), dtype=np.complex128)
+            for k, (_, p_str) in enumerate(bucket):
+                cl[k, :, :, 0] = _PAULI_MATS[p_str[-1]]
+            b_cores.append(cl)
+
+            if m > 1:
+                b_cores = _compress_mpo_cores(b_cores, rel_cutoff=1e-14)
+            if scale > 0.0:
+                b_cores[0] = b_cores[0] * scale
+            return b_cores
+
+        # Partition terms into narrow dynamic-range scale buckets (ratio <= 1e3)
+        # so relative SVD compression within each bucket never annihilates smaller-scale terms.
+        ordered = sorted(parsed, key=lambda item: abs(item[0]), reverse=True)
+        buckets: list[list[tuple[complex, str]]] = []
+        bucket_max = 0.0
+        for item in ordered:
+            mag = abs(item[0])
+            if not buckets or (bucket_max > 0.0 and mag < bucket_max * 1e-3):
+                buckets.append([item])
+                bucket_max = mag
+            else:
+                buckets[-1].append(item)
+
+        bucket_mpos = [_build_bucket_cores(b) for b in buckets]
+        if len(bucket_mpos) == 1:
+            return cls(bucket_mpos[0])
+
+        # Exact block-diagonal direct sum of compressed scale-bucket MPOs.
         cores: list[np.ndarray] = []
-        # Site 0: (1, 2, 2, num_terms)
-        c0 = np.zeros((1, 2, 2, num_terms), dtype=np.complex128)
-        for k, (coeff, p_str) in enumerate(parsed):
-            c0[0, :, :, k] = coeff * _PAULI_MATS[p_str[0]]
-        cores.append(c0)
-
-        # Intermediate sites: (num_terms, 2, 2, num_terms)
+        cores.append(np.concatenate([bm[0] for bm in bucket_mpos], axis=3))
         for site in range(1, n - 1):
-            ci = np.zeros((num_terms, 2, 2, num_terms), dtype=np.complex128)
-            for k, (_, p_str) in enumerate(parsed):
-                ci[k, :, :, k] = _PAULI_MATS[p_str[site]]
-            cores.append(ci)
-
-        # Last site: (num_terms, 2, 2, 1)
-        cl = np.zeros((num_terms, 2, 2, 1), dtype=np.complex128)
-        for k, (_, p_str) in enumerate(parsed):
-            cl[k, :, :, 0] = _PAULI_MATS[p_str[-1]]
-        cores.append(cl)
-
-        if num_terms > 1:
-            cores = _compress_mpo_cores(cores, rel_cutoff=1e-14)
+            tot_l = sum(bm[site].shape[0] for bm in bucket_mpos)
+            tot_r = sum(bm[site].shape[3] for bm in bucket_mpos)
+            merged_core = np.zeros((tot_l, 2, 2, tot_r), dtype=np.complex128)
+            off_l = 0
+            off_r = 0
+            for bm in bucket_mpos:
+                c = bm[site]
+                dl, _, _, dr = c.shape
+                merged_core[off_l : off_l + dl, :, :, off_r : off_r + dr] = c
+                off_l += dl
+                off_r += dr
+            cores.append(merged_core)
+        cores.append(np.concatenate([bm[-1] for bm in bucket_mpos], axis=0))
         return cls(cores)
 
 
@@ -383,6 +446,8 @@ def tt_from_dense(
         raise ValidationError("max_bond_dim must be >= 1 when specified.")
     if not math.isfinite(cutoff) or cutoff < 0:
         raise ValidationError("cutoff must be finite and non-negative.")
+    if not np.issubdtype(flat.dtype, np.number) or not np.all(np.isfinite(flat)):
+        raise ValidationError("statevector must contain only finite numeric values.")
 
     if n_sites == 1:
         return TensorTrainState([flat.reshape(1, 2, 1).copy()], truncation_error=0.0)
@@ -918,8 +983,14 @@ def tt_dmrg_ground_state(
     n = mpo.n_sites
     if n < 2:
         raise ValidationError("DMRG requires at least 2 sites.")
-    if max_bond < 1 or sweeps < 1:
-        raise ValidationError("max_bond and sweeps must be positive integers.")
+    max_bond = integer(max_bond, "max_bond", 1)
+    sweeps = integer(sweeps, "sweeps", 1)
+    cutoff_val = real(cutoff)
+    if cutoff_val < 0.0:
+        raise ValidationError("cutoff must be a finite non-negative real number.")
+    tol_val = real(tol)
+    if tol_val < 0.0:
+        raise ValidationError("tol must be a finite non-negative real number.")
 
     if initial_state is None:
         rng = np.random.default_rng(seed)
@@ -932,6 +1003,18 @@ def tt_dmrg_ground_state(
             cores.append(arr.astype(np.complex128))
         tt = tt_canonicalize(TensorTrainState(cores), center=0)
     else:
+        if not isinstance(initial_state, TensorTrainState):
+            raise ValidationError("initial_state must be a TensorTrainState or None.")
+        if initial_state.n_sites != mpo.n_sites:
+            raise ValidationError(
+                f"initial_state.n_sites ({initial_state.n_sites}) must match "
+                f"mpo.n_sites ({mpo.n_sites})."
+            )
+        if initial_state.phys_dims != mpo.phys_dims:
+            raise ValidationError(
+                f"initial_state.phys_dims ({initial_state.phys_dims}) must match "
+                f"mpo.phys_dims ({mpo.phys_dims})."
+            )
         tt = tt_canonicalize(initial_state, center=0)
 
     cores = [c.astype(np.complex128, copy=True) for c in tt.cores]
@@ -960,7 +1043,7 @@ def tt_dmrg_ground_state(
             )
             chi_l, d1, d2, chi_r = theta_opt.shape
             u, s, vh = np.linalg.svd(theta_opt.reshape(chi_l * d1, d2 * chi_r), full_matrices=False)
-            keep = int(np.sum(s > cutoff * max(float(s[0]), 1.0)))
+            keep = int(np.sum(s > cutoff_val * max(float(s[0]), 1.0)))
             keep = max(1, min(keep, max_bond, s.shape[0]))
             if keep < s.shape[0]:
                 total_trunc += float(np.sum(s[keep:] ** 2))
@@ -977,7 +1060,7 @@ def tt_dmrg_ground_state(
             )
             chi_l, d1, d2, chi_r = theta_opt.shape
             u, s, vh = np.linalg.svd(theta_opt.reshape(chi_l * d1, d2 * chi_r), full_matrices=False)
-            keep = int(np.sum(s > cutoff * max(float(s[0]), 1.0)))
+            keep = int(np.sum(s > cutoff_val * max(float(s[0]), 1.0)))
             keep = max(1, min(keep, max_bond, s.shape[0]))
             if keep < s.shape[0]:
                 total_trunc += float(np.sum(s[keep:] ** 2))
@@ -987,7 +1070,7 @@ def tt_dmrg_ground_state(
             R_envs[i + 1] = _dmrg_right_env(R_envs[i + 2], cores[i + 1], W[i + 1])
 
         energy_history.append(float(e_val))
-        if abs(prev_e - e_val) < tol:
+        if abs(prev_e - e_val) < tol_val:
             break
         prev_e = e_val
 

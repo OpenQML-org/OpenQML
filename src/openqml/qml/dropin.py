@@ -1203,25 +1203,64 @@ class QuantumFeatureMap:
             n_qubits=n_qubits,
             n_layers=n_layers,
         )
-        self.out_features = (
-            width if out_features is None else _validate_positive_int(out_features, "out_features")
+        self.out_features: int | None = (
+            None if out_features is None else _validate_positive_int(out_features, "out_features")
         )
-        self.hidden_dim = width
+        self._resolved_out_features = width if self.out_features is None else self.out_features
+        self.hidden_dim = hidden_dim
+        self.n_qubits = n_qubits
+        self.n_layers = n_layers
+        self.latent_dim = width
         self.depth = depth
         self.capacity: CapacityLevel = capacity
         self.seed = _validate_seed(seed)
+        self.in_features_: int | None = None
+        self.out_features_: int = self._resolved_out_features
         self._layer: QuantumLinear | None = None
         if self.in_features is not None:
             self._init_layer(self.in_features)
         self._mean: np.ndarray | None = None
         self._std: np.ndarray | None = None
 
+    def get_params(self, deep: bool = True) -> dict[str, Any]:
+        del deep
+        return {
+            "in_features": self.in_features,
+            "out_features": self.out_features,
+            "hidden_dim": self.hidden_dim,
+            "capacity": self.capacity,
+            "seed": self.seed,
+            "n_qubits": self.n_qubits,
+            "n_layers": self.n_layers,
+        }
+
+    def set_params(self, **params: Any) -> QuantumFeatureMap:
+        valid = self.get_params(deep=False)
+        for key in params:
+            if key not in valid:
+                raise ValueError(
+                    f"Invalid parameter {key!r} for estimator {type(self).__name__}. "
+                    f"Valid parameters are: {sorted(valid)}."
+                )
+        merged = {**valid, **params}
+        self.__init__(
+            in_features=merged["in_features"],
+            out_features=merged["out_features"],
+            hidden_dim=merged["hidden_dim"],
+            capacity=merged["capacity"],
+            seed=merged["seed"],
+            n_qubits=merged["n_qubits"],
+            n_layers=merged["n_layers"],
+        )
+        return self
+
     def _init_layer(self, in_features: int) -> None:
-        self.in_features = in_features
+        self.in_features_ = int(in_features)
+        self.out_features_ = self._resolved_out_features
         self._layer = QuantumLinear(
-            in_features,
-            self.out_features,
-            hidden_dim=self.hidden_dim,
+            self.in_features_,
+            self._resolved_out_features,
+            hidden_dim=self.latent_dim,
             capacity=self.capacity,
             residual=False,
             bias=False,
@@ -1232,18 +1271,17 @@ class QuantumFeatureMap:
     def fit(self, X: np.ndarray, y: np.ndarray | None = None) -> QuantumFeatureMap:
         del y
         x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
-        if self._layer is None:
-            self._init_layer(x_arr.shape[1])
+        self._init_layer(x_arr.shape[1])
         self._mean, self._std = _safe_mean_std(x_arr, axis=0, floor=1e-8)
         return self
 
     def transform(self, X: np.ndarray) -> np.ndarray:
-        if self._layer is None:
+        if self._layer is None or self.in_features_ is None:
             raise ValidationError(
                 "HybridFeatureMap must be fitted via .fit(X) before transform() when "
                 "in_features=None."
             )
-        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features_)
         if self._mean is not None and self._std is not None:
             x_arr = (x_arr - self._mean) / self._std
         return self._layer.forward(x_arr)
@@ -1309,12 +1347,16 @@ class _BaseQuantumEstimator:
         self.epochs = int(epochs)
         self.lr = float(lr)
         self.seed = validated_seed
+        self.hidden_dim = hidden_dim
+        self.n_qubits = n_qubits
+        self.n_layers = n_layers
 
         self.latent_dim = width
-        self.hidden_dim = width
         self.depth = depth
         self.hybrid_layer = _build_dropin_hybrid_layer(width, depth, seed=validated_seed)
 
+        self.in_features_: int | None = None
+        self.out_features_: int | None = None
         self._in_proj: np.ndarray | None = None
         self._q_weights: np.ndarray = self.hybrid_layer.init_weights.copy()
         self._out_proj: np.ndarray | None = None
@@ -1328,8 +1370,8 @@ class _BaseQuantumEstimator:
             self._init_parameters(self.in_features, self.out_features)
 
     def _init_parameters(self, in_features: int, out_features: int) -> None:
-        self.in_features = in_features
-        self.out_features = out_features
+        self.in_features_ = int(in_features)
+        self.out_features_ = int(out_features)
         rng = np.random.default_rng(self.seed)
         self._in_proj = (
             rng.normal(0.0, 1.0 / np.sqrt(in_features), size=(in_features, self.latent_dim))
@@ -1430,9 +1472,8 @@ class QuantumClassifier(_BaseQuantumEstimator):
             ):
                 raise ValidationError(f"n_classes must be an integer >= 2; got {n_classes!r}.")
             n_classes = int(n_classes)
-        elif in_features is not None:
-            n_classes = 2
         self.n_classes: int | None = n_classes
+        self.n_classes_: int | None = None
         super().__init__(
             in_features,
             n_classes,
@@ -1444,6 +1485,42 @@ class QuantumClassifier(_BaseQuantumEstimator):
             n_qubits=n_qubits,
             n_layers=n_layers,
         )
+
+    def get_params(self, deep: bool = True) -> dict[str, Any]:
+        del deep
+        return {
+            "in_features": self.in_features,
+            "n_classes": self.n_classes,
+            "hidden_dim": self.hidden_dim,
+            "capacity": self.capacity,
+            "epochs": self.epochs,
+            "lr": self.lr,
+            "seed": self.seed,
+            "n_qubits": self.n_qubits,
+            "n_layers": self.n_layers,
+        }
+
+    def set_params(self, **params: Any) -> QuantumClassifier:
+        valid = self.get_params(deep=False)
+        for key in params:
+            if key not in valid:
+                raise ValueError(
+                    f"Invalid parameter {key!r} for estimator {type(self).__name__}. "
+                    f"Valid parameters are: {sorted(valid)}."
+                )
+        merged = {**valid, **params}
+        self.__init__(
+            in_features=merged["in_features"],
+            n_classes=merged["n_classes"],
+            hidden_dim=merged["hidden_dim"],
+            capacity=merged["capacity"],
+            epochs=merged["epochs"],
+            lr=merged["lr"],
+            seed=merged["seed"],
+            n_qubits=merged["n_qubits"],
+            n_layers=merged["n_layers"],
+        )
+        return self
 
     def __repr__(self) -> str:
         return (
@@ -1458,7 +1535,11 @@ class QuantumClassifier(_BaseQuantumEstimator):
             raise ValidationError(
                 f"y must be 1D with length {x_arr.shape[0]}; got shape {y_arr.shape}."
             )
-        if y_arr.dtype == np.bool_ or not np.issubdtype(y_arr.dtype, np.number):
+        if (
+            y_arr.dtype == np.bool_
+            or np.iscomplexobj(y_arr)
+            or not np.issubdtype(y_arr.dtype, np.number)
+        ):
             raise ValidationError("Class labels must be non-negative integer values.")
         if np.issubdtype(y_arr.dtype, np.floating):
             if not np.all(np.isfinite(y_arr)) or not np.all(y_arr == np.floor(y_arr)):
@@ -1469,15 +1550,17 @@ class QuantumClassifier(_BaseQuantumEstimator):
         if self.n_classes is None:
             if np.any(y_int < 0):
                 raise ValidationError("Class labels must be non-negative integers.")
-            self.n_classes = int(np.max(y_int)) + 1
-        if np.any((y_int < 0) | (y_int >= self.n_classes)):
-            raise ValidationError(f"Class labels must be integers in [0, {self.n_classes - 1}].")
+            n_classes_fit = int(np.max(y_int)) + 1
+        else:
+            n_classes_fit = self.n_classes
+        if np.any((y_int < 0) | (y_int >= n_classes_fit)):
+            raise ValidationError(f"Class labels must be integers in [0, {n_classes_fit - 1}].")
 
-        if self._in_proj is None or self._out_proj is None:
-            self._init_parameters(x_arr.shape[1], self.n_classes)
+        self.n_classes_ = n_classes_fit
+        self._init_parameters(x_arr.shape[1], n_classes_fit)
 
         n = x_arr.shape[0]
-        one_hot = np.zeros((n, self.n_classes), dtype=np.float64)
+        one_hot = np.zeros((n, n_classes_fit), dtype=np.float64)
         one_hot[np.arange(n), y_int] = 1.0
 
         def _loss_and_grad(logits: np.ndarray) -> tuple[float, np.ndarray]:
@@ -1494,7 +1577,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         if not self._is_fitted:
             raise ValidationError("Classifier must be fitted via .fit(X, y) before predict().")
-        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features_)
         logits, _, _ = self._forward_logits(self._standardize(x_arr))
         shifted = logits - np.max(logits, axis=1, keepdims=True)
         exp_l = np.exp(shifted)
@@ -1504,12 +1587,24 @@ class QuantumClassifier(_BaseQuantumEstimator):
         return np.argmax(self.predict_proba(X), axis=1)
 
     def score(self, X: np.ndarray, y: np.ndarray) -> float:
-        y_arr = np.asarray(y, dtype=np.int64).reshape(-1)
         preds = self.predict(X)
-        if y_arr.shape != preds.shape:
+        y_raw = np.asarray(y)
+        if y_raw.ndim != 1:
+            y_raw = y_raw.reshape(-1)
+        if y_raw.shape != preds.shape:
             raise ValidationError(
-                f"y shape {y_arr.shape} does not match predictions {preds.shape}."
+                f"y shape {y_raw.shape} does not match predictions {preds.shape}."
             )
+        if (
+            y_raw.dtype == np.bool_
+            or np.iscomplexobj(y_raw)
+            or not np.issubdtype(y_raw.dtype, np.number)
+        ):
+            raise ValidationError("Class labels must be finite integer values.")
+        if np.issubdtype(y_raw.dtype, np.floating):
+            if not np.all(np.isfinite(y_raw)) or not np.all(y_raw == np.floor(y_raw)):
+                raise ValidationError("Class labels must be finite integer values.")
+        y_arr = y_raw.astype(np.int64)
         return float(np.mean(preds == y_arr))
 
 
@@ -1547,6 +1642,42 @@ class QuantumRegressor(_BaseQuantumEstimator):
         self._y_std: Any = 1.0
         self._squeeze_output = out_features == 1
 
+    def get_params(self, deep: bool = True) -> dict[str, Any]:
+        del deep
+        return {
+            "in_features": self.in_features,
+            "out_features": self.out_features,
+            "hidden_dim": self.hidden_dim,
+            "capacity": self.capacity,
+            "epochs": self.epochs,
+            "lr": self.lr,
+            "seed": self.seed,
+            "n_qubits": self.n_qubits,
+            "n_layers": self.n_layers,
+        }
+
+    def set_params(self, **params: Any) -> QuantumRegressor:
+        valid = self.get_params(deep=False)
+        for key in params:
+            if key not in valid:
+                raise ValueError(
+                    f"Invalid parameter {key!r} for estimator {type(self).__name__}. "
+                    f"Valid parameters are: {sorted(valid)}."
+                )
+        merged = {**valid, **params}
+        self.__init__(
+            in_features=merged["in_features"],
+            out_features=merged["out_features"],
+            hidden_dim=merged["hidden_dim"],
+            capacity=merged["capacity"],
+            epochs=merged["epochs"],
+            lr=merged["lr"],
+            seed=merged["seed"],
+            n_qubits=merged["n_qubits"],
+            n_layers=merged["n_layers"],
+        )
+        return self
+
     def __repr__(self) -> str:
         return (
             f"HybridRegressor(in_features={self.in_features}, out_features={self.out_features}, "
@@ -1570,8 +1701,7 @@ class QuantumRegressor(_BaseQuantumEstimator):
         if not np.all(np.isfinite(y_arr)):
             raise ValidationError("y contains NaN or Inf values.")
 
-        if self._in_proj is None or self._out_proj is None:
-            self._init_parameters(x_arr.shape[1], self.out_features)
+        self._init_parameters(x_arr.shape[1], self.out_features)
 
         self._y_mean, self._y_std = _safe_mean_std(y_arr, axis=0, floor=1e-8)
         y_norm = (y_arr - self._y_mean) / self._y_std
@@ -1589,14 +1719,23 @@ class QuantumRegressor(_BaseQuantumEstimator):
     def predict(self, X: np.ndarray) -> np.ndarray:
         if not self._is_fitted:
             raise ValidationError("Regressor must be fitted via .fit(X, y) before predict().")
-        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features)
+        x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features_)
         preds_norm, _, _ = self._forward_logits(self._standardize(x_arr))
         preds = preds_norm * self._y_std + self._y_mean
         return preds[:, 0] if self._squeeze_output else preds
 
     def score(self, X: np.ndarray, y: np.ndarray) -> float:
         preds = self.predict(X)
-        y_arr = np.asarray(y, dtype=np.float64)
+        y_raw = np.asarray(y)
+        if (
+            y_raw.dtype == np.bool_
+            or np.iscomplexobj(y_raw)
+            or not np.issubdtype(y_raw.dtype, np.number)
+        ):
+            raise ValidationError("y must be a finite real numeric array.")
+        y_arr = np.asarray(y_raw, dtype=np.float64)
+        if not np.all(np.isfinite(y_arr)):
+            raise ValidationError("y contains NaN or Inf values.")
         if preds.ndim == 1 and y_arr.ndim == 2 and y_arr.shape[1] == 1:
             y_arr = y_arr[:, 0]
         if preds.shape != y_arr.shape:
@@ -1605,7 +1744,9 @@ class QuantumRegressor(_BaseQuantumEstimator):
             )
         ss_res = float(np.sum((y_arr - preds) ** 2))
         ss_tot = float(np.sum((y_arr - np.mean(y_arr, axis=0)) ** 2))
-        return 1.0 - ss_res / max(ss_tot, 1e-12)
+        if ss_tot <= 1e-12:
+            return 1.0 if ss_res <= 1e-12 else 0.0
+        return float(1.0 - ss_res / ss_tot)
 
 
 # Zero-quantum-jargon aliases

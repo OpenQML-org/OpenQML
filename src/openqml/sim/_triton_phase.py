@@ -82,21 +82,35 @@ def launch_diagonal(
     """Apply one phase run or accumulate its adjoint and real-angle derivatives."""
     if not data.is_complex() or data.ndim < 1:
         raise ValueError("launch_diagonal requires an at-least-1D complex tensor.")
+    if not isinstance(angles, torch.Tensor) or angles.ndim < 1:
+        raise ValueError("launch_diagonal requires an at-least-1D angles tensor.")
     shape, size = tuple(data.shape[:-1]), data.shape[-1]
+    orig_angles_shape = tuple(angles.shape)
+    target_angles_shape = shape + (angles.shape[-1],)
+    try:
+        angles_b = torch.broadcast_to(angles, target_angles_shape)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"launch_diagonal angles shape {orig_angles_shape} "
+            f"cannot broadcast to {target_angles_shape}."
+        ) from exc
     block = 256
     parts = triton.cdiv(size, block)
     output = torch.empty_like(data, memory_format=torch.contiguous_format) if state_grad else data
-    partial = data.real.new_empty(angles.shape + (parts,)) if angle_grad else data.real
+    partial = data.real.new_empty(target_angles_shape + (parts,)) if angle_grad else data.real
     if not data.numel():
         return output, torch.zeros_like(angles) if angle_grad else None
     data = data.resolve_neg()
+    angles_c = angles_b.contiguous()
     # Compute trigonometric factors once per angle row, independent of state width.
-    phases = torch.polar(torch.ones_like(angles), angles).contiguous() if state_grad else angles
+    phases = (
+        torch.polar(torch.ones_like(angles_c), angles_c).contiguous() if state_grad else angles_c
+    )
     input_ = torch.view_as_real(data.conj() if data.is_conj() else data)
     with torch.cuda.device(data.device) if data.is_cuda else nullcontext():
         _diagonal_run[(data.numel() // size * parts,)](
             input_,
-            torch.view_as_real(phases) if state_grad else angles,
+            torch.view_as_real(phases) if state_grad else angles_c,
             input_
             if result is None
             else torch.view_as_real(result.resolve_conj().resolve_neg().contiguous()),
@@ -108,11 +122,27 @@ def launch_diagonal(
             data.stride(-1),
             data.is_conj(),
             tuple(value for term in terms for value in term),
-            angles.shape[-1],
+            angles_c.shape[-1],
             state_grad,
             angle_grad,
             inverse,
             block,
             num_warps=4,
         )
-    return output, partial.sum(dim=-1) if angle_grad else None
+    if not angle_grad:
+        return output, None
+    grad_angles = partial.sum(dim=-1)
+    if orig_angles_shape != target_angles_shape:
+        extra_dims = len(target_angles_shape) - len(orig_angles_shape)
+        if extra_dims > 0:
+            grad_angles = grad_angles.sum(dim=tuple(range(extra_dims)))
+        reduced_dims = tuple(
+            i
+            for i, (orig_d, cur_d) in enumerate(
+                zip(orig_angles_shape, grad_angles.shape, strict=True)
+            )
+            if orig_d == 1 and cur_d != 1
+        )
+        if reduced_dims:
+            grad_angles = grad_angles.sum(dim=reduced_dims, keepdim=True)
+    return output, grad_angles

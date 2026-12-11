@@ -16,7 +16,7 @@ import numpy as np
 from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import BackendError, ResourceError, ValidationError
 from ..ir.core import Circuit, integer
-from ..ir.observables import Hamiltonian
+from ..ir.observables import _dense_word, _pauli_terms
 from ..ir.parameters import real
 from ..runtime.backends import ExecutionOptions
 from .dense import _I, _X, _Y, _Z
@@ -183,7 +183,7 @@ def _readouts(
     width, count = production[0].shape[1], len(production[0])
     if plan.num_qubits != width:
         raise ValidationError("Shadow observable width must match its samples.")
-    terms = sum(len(o.terms) if isinstance(o, Hamiltonian) else 1 for o in observables)
+    terms = sum(len(_pauli_terms(o)) for o in observables)
     if terms * count * width > max_work:
         raise ResourceError("Shadow postprocessing exceeds max_work.")
     if (3 * count * len(observables) + 4 * len(observables) ** 2) * 8 > memory_budget(
@@ -198,12 +198,13 @@ def _readouts(
         indices.append(outcome)
     scores = np.zeros((count, len(observables)))
     for column, observable in enumerate(observables):
-        for term in observable.terms if isinstance(observable, Hamiltonian) else (observable,):
+        for term in _pauli_terms(observable):
+            word = _dense_word(term)
             value = np.full(count, term.coefficient)
             for block, dual, outcome in zip(blocks, duals, indices, strict=True):
                 target = 0
                 for q in block:
-                    target = target * 4 + "IXYZ".index(term.paulis[q])
+                    target = target * 4 + "IXYZ".index(word[q])
                 value *= dual[outcome, target]
             scores[:, column] += value
     mean = scores.mean(axis=0)
@@ -270,7 +271,7 @@ def shadow_estimate(
     if circuit.parameters:
         raise ValidationError("Bind all parameters before shadow acquisition.")
     width = circuit.num_qubits
-    terms = sum(len(o.terms) if isinstance(o, Hamiltonian) else 1 for o in observables)
+    terms = sum(len(_pauli_terms(o)) for o in observables)
     if terms * (shots - pilot_shots) * width > max_work:
         raise ResourceError("Shadow postprocessing exceeds max_work.")
     if shots * (width + len(observables)) + pilot_shots * width**2 * 16 > max_work:
@@ -361,11 +362,28 @@ def shadow_pauli_expectation_fast(
     num_groups:
         Number of Median-of-Means groups ``K >= 1``.
     """
-    b_arr = np.ascontiguousarray(bases, dtype=np.int8)
-    o_arr = np.ascontiguousarray(outcomes, dtype=np.int8)
-    if b_arr.ndim != 2 or o_arr.shape != b_arr.shape:
+    try:
+        raw_bases = np.asarray(bases)
+        raw_outcomes = np.asarray(outcomes)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(
+            "bases and outcomes must be 2D integer arrays of matching shape (S, N)."
+        ) from exc
+    if raw_bases.dtype == np.bool_ or not np.issubdtype(raw_bases.dtype, np.integer):
+        raise ValidationError("bases must be an integer array with entries in {0, 1, 2}.")
+    if raw_outcomes.dtype == np.bool_ or not np.issubdtype(raw_outcomes.dtype, np.integer):
+        raise ValidationError("outcomes must be an integer array with entries in {0, 1}.")
+    if raw_bases.ndim != 2 or raw_outcomes.shape != raw_bases.shape:
         raise ValidationError("bases and outcomes must be 2D arrays of matching shape (S, N).")
-    S, N = b_arr.shape
+    S, N = raw_bases.shape
+    if S < 1 or N < 1:
+        raise ValidationError("bases and outcomes must have shape (S, N) with S >= 1 and N >= 1.")
+    if not np.all((raw_bases >= 0) & (raw_bases <= 2)):
+        raise ValidationError("bases entries must be in {0 (X), 1 (Y), 2 (Z)}.")
+    if not np.all((raw_outcomes == 0) | (raw_outcomes == 1)):
+        raise ValidationError("outcomes entries must be in {0, 1}.")
+    b_arr = np.ascontiguousarray(raw_bases, dtype=np.int8)
+    o_arr = np.ascontiguousarray(raw_outcomes, dtype=np.int8)
     K = integer(num_groups, "num_groups", 1)
 
     axis_map = {"X": 0, "Y": 1, "Z": 2}
@@ -376,11 +394,25 @@ def shadow_pauli_expectation_fast(
     for obs in observables:
         coeff = 1.0
         if isinstance(obs, dict):
-            items = [(int(q), str(ch).upper()) for q, ch in obs.items() if str(ch).upper() != "I"]
+            items = []
+            for q, ch in obs.items():
+                if isinstance(q, bool) or not isinstance(q, (int, np.integer)):
+                    raise ValidationError(f"Invalid qubit index {q!r} in observable dict.")
+                ch_u = str(ch).upper()
+                if ch_u != "I":
+                    items.append((int(q), ch_u))
         elif hasattr(obs, "paulis"):
+            if len(obs.paulis) != N:
+                raise ValidationError(
+                    f"Observable width {len(obs.paulis)} does not match shadow qubit count {N}."
+                )
             coeff = float(getattr(obs, "coefficient", 1.0))
             items = [(q, ch) for q, ch in enumerate(obs.paulis) if ch != "I"]
         elif isinstance(obs, str):
+            if len(obs) != N:
+                raise ValidationError(
+                    f"Observable width {len(obs)} does not match shadow qubit count {N}."
+                )
             items = [(q, ch) for q, ch in enumerate(obs.upper()) if ch != "I"]
         else:
             raise ValidationError(f"Unsupported observable type {type(obs).__name__}.")

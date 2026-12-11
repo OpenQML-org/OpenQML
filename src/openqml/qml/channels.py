@@ -228,18 +228,22 @@ class QuantumChannelPlan:
             if validate_state
             else ops.array(rho)
         )
-        return _roundoff_density(self._step(weights, controls, rho, ops), ops)
+        out = self._step(weights, controls, rho, ops)
+        return _roundoff_density(out, ops) if validate_state else out
 
     def _read(self, rho, ops, visible, depolarization, povm, matrices=None):
+        d = 1 << self.memory_qubits
+        if depolarization > 0.0:
+            eye = ops.array(np.eye(d, dtype=np.float64) / d)
+            rho = (1.0 - depolarization) * rho + depolarization * eye
         if povm is not None:
             return povm.probabilities(rho)
         if visible:
-            d, k = 1 << self.memory_qubits, 1 << visible
+            k = 1 << visible
             diagonal = ops.real(ops.einsum("...ii->...i", rho)).reshape(
                 rho.shape[:-2] + (k, d // k)
             )
-            value = diagonal.sum(dim=-1) if ops.backend == "torch" else diagonal.sum(axis=-1)
-            return (1 - depolarization) * value + depolarization / k
+            return diagonal.sum(dim=-1) if ops.backend == "torch" else diagonal.sum(axis=-1)
         matrices = ops.array(self._readout_matrices()) if matrices is None else matrices
         return ops.real(ops.einsum("...ab,kba->...k", rho, matrices))
 

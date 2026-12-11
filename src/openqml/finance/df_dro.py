@@ -26,6 +26,8 @@ class DeadzoneProjectionResult:
     active_mask: np.ndarray
     deadzone_mask: np.ndarray
     residual: float
+    upper_boundary_mask: np.ndarray | None = None
+    lower_boundary_mask: np.ndarray | None = None
 
 
 def _check_real_scalar(val: object, name: str) -> float:
@@ -241,6 +243,16 @@ def solve_deadzone_projection(
         & (w_prev < hi - eps_act)
         & (np.abs(shift) < kappa - eps_act)
     )
+    upper_boundary_mask = np.zeros(n, dtype=bool)
+    lower_boundary_mask = np.zeros(n, dtype=bool)
+    if not np.any(active_mask) and np.any(deadzone_mask):
+        bnd_tol = 1e-11 * max(1.0, float(np.max(np.abs(z))), float(np.max(kappa)))
+        upper_edge = z - w_prev - kappa
+        lower_edge = z - w_prev + kappa
+        u_max = float(np.max(upper_edge[deadzone_mask]))
+        l_min = float(np.min(lower_edge[deadzone_mask]))
+        upper_boundary_mask = deadzone_mask & (upper_edge >= u_max - bnd_tol)
+        lower_boundary_mask = deadzone_mask & (lower_edge <= l_min + bnd_tol)
     residual = abs(float(np.sum(w_star)) - budget)
     return DeadzoneProjectionResult(
         weights=w_star,
@@ -248,6 +260,8 @@ def solve_deadzone_projection(
         active_mask=active_mask,
         deadzone_mask=deadzone_mask,
         residual=residual,
+        upper_boundary_mask=upper_boundary_mask,
+        lower_boundary_mask=lower_boundary_mask,
     )
 
 
@@ -264,7 +278,29 @@ def deadzone_projection_vjp(
     n_act = float(np.sum(act))
     if n_act < 0.5:
         grad_z = np.zeros_like(g)
-        grad_prev = dz * g
+        n_dz = float(np.sum(dz))
+        if n_dz > 0.5:
+            mean_g_dz = float(np.dot(dz, g)) / n_dz
+            u_bnd = result.upper_boundary_mask
+            l_bnd = result.lower_boundary_mask
+            if u_bnd is not None and l_bnd is not None:
+                u_f = u_bnd.astype(np.float64)
+                l_f = l_bnd.astype(np.float64)
+                n_u = float(np.sum(u_f))
+                n_l = float(np.sum(l_f))
+                if n_u > 0.5 and n_l > 0.5:
+                    g_upper_mean = float(np.dot(u_f, g)) / n_u
+                    g_lower_mean = float(np.dot(l_f, g)) / n_l
+                    c_lo = min(g_upper_mean, g_lower_mean)
+                    c_hi = max(g_upper_mean, g_lower_mean)
+                    c_dz = float(np.clip(mean_g_dz, c_lo, c_hi))
+                else:
+                    c_dz = mean_g_dz
+            else:
+                c_dz = mean_g_dz
+            grad_prev = dz * (g - c_dz)
+        else:
+            grad_prev = np.zeros_like(g)
         return grad_z, grad_prev
     mean_g_act = float(np.dot(act, g)) / n_act
     grad_z = act * (g - mean_g_act)
@@ -294,13 +330,27 @@ def _get_deadzone_fn():
             w_out = np.empty((bsz, n), dtype=np.float64)
             acts = np.empty((bsz, n), dtype=bool)
             dzs = np.empty((bsz, n), dtype=bool)
+            u_bnds = np.empty((bsz, n), dtype=bool)
+            l_bnds = np.empty((bsz, n), dtype=bool)
             for b in range(bsz):
                 res = plan.solve(z_np[b], wp_np[b])
                 w_out[b] = res.weights
                 acts[b] = res.active_mask
                 dzs[b] = res.deadzone_mask
+                u_bnds[b] = (
+                    res.upper_boundary_mask
+                    if res.upper_boundary_mask is not None
+                    else np.zeros(n, dtype=bool)
+                )
+                l_bnds[b] = (
+                    res.lower_boundary_mask
+                    if res.lower_boundary_mask is not None
+                    else np.zeros(n, dtype=bool)
+                )
             ctx.acts = acts
             ctx.dzs = dzs
+            ctx.u_bnds = u_bnds
+            ctx.l_bnds = l_bnds
             ctx.unbatched = unbatched
             ctx.z_dtype = z_t.dtype
             ctx.z_device = z_t.device
@@ -325,6 +375,8 @@ def _get_deadzone_fn():
                     active_mask=ctx.acts[b],
                     deadzone_mask=ctx.dzs[b],
                     residual=0.0,
+                    upper_boundary_mask=ctx.u_bnds[b],
+                    lower_boundary_mask=ctx.l_bnds[b],
                 )
                 gz[b], gp[b] = deadzone_projection_vjp(g_np[b], dummy)
             gz_t = torch.as_tensor(
@@ -374,34 +426,150 @@ class DeadzoneProjectionPlan:
         return _get_deadzone_fn().apply(target, prev_weights, self)
 
     def jax_apply(self, target, prev_weights):
-        """Differentiable JAX custom_vjp wrapper (eager / host-callback free on concrete arrays)."""
+        """Differentiable JAX custom_vjp wrapper supporting jit, grad, vmap, and 1D/2D inputs."""
         import jax
         import jax.numpy as jnp
 
         plan = self
+        z_in = jnp.asarray(target)
+        wp_in = jnp.asarray(prev_weights)
+        if z_in.ndim not in (1, 2):
+            raise ValidationError("target must be a 1D (N,) or 2D (B, N) array.")
+        if z_in.shape != wp_in.shape:
+            raise ValidationError(
+                "target and prev_weights must have identical shape, "
+                f"got {z_in.shape} vs {wp_in.shape}."
+            )
+        if not jnp.issubdtype(z_in.dtype, jnp.floating):
+            z_in = z_in.astype(jnp.float32)
+        if wp_in.dtype != z_in.dtype:
+            wp_in = wp_in.astype(z_in.dtype)
+
+        def _host_solve_weights(z_arr, wp_arr):
+            z_np = np.asarray(z_arr, dtype=np.float64)
+            wp_np = np.asarray(wp_arr, dtype=np.float64)
+            orig_shape = z_np.shape
+            n = orig_shape[-1]
+            z_2d = z_np.reshape(-1, n)
+            wp_2d = wp_np.reshape(-1, n)
+            w_out = np.empty_like(z_2d, dtype=np.float64)
+            for b in range(z_2d.shape[0]):
+                w_out[b] = plan.solve(z_2d[b], wp_2d[b]).weights
+            return w_out.reshape(orig_shape).astype(np.dtype(z_arr.dtype), copy=False)
+
+        def _host_solve_full(z_arr, wp_arr):
+            z_np = np.asarray(z_arr, dtype=np.float64)
+            wp_np = np.asarray(wp_arr, dtype=np.float64)
+            orig_shape = z_np.shape
+            n = orig_shape[-1]
+            z_2d = z_np.reshape(-1, n)
+            wp_2d = wp_np.reshape(-1, n)
+            w_out = np.empty_like(z_2d, dtype=np.float64)
+            acts = np.empty(z_2d.shape, dtype=bool)
+            dzs = np.empty(z_2d.shape, dtype=bool)
+            u_bnds = np.empty(z_2d.shape, dtype=bool)
+            l_bnds = np.empty(z_2d.shape, dtype=bool)
+            for b in range(z_2d.shape[0]):
+                res = plan.solve(z_2d[b], wp_2d[b])
+                w_out[b] = res.weights
+                acts[b] = res.active_mask
+                dzs[b] = res.deadzone_mask
+                u_bnds[b] = (
+                    res.upper_boundary_mask
+                    if res.upper_boundary_mask is not None
+                    else np.zeros(n, dtype=bool)
+                )
+                l_bnds[b] = (
+                    res.lower_boundary_mask
+                    if res.lower_boundary_mask is not None
+                    else np.zeros(n, dtype=bool)
+                )
+            return (
+                w_out.reshape(orig_shape).astype(np.dtype(z_arr.dtype), copy=False),
+                acts.reshape(orig_shape),
+                dzs.reshape(orig_shape),
+                u_bnds.reshape(orig_shape),
+                l_bnds.reshape(orig_shape),
+            )
 
         @jax.custom_vjp
         def _proj(z, wp):
-            res = plan.solve(np.asarray(z), np.asarray(wp))
-            return jnp.asarray(res.weights, dtype=z.dtype)
+            w_spec = jax.ShapeDtypeStruct(z.shape, z.dtype)
+            return jax.pure_callback(
+                _host_solve_weights,
+                w_spec,
+                z,
+                wp,
+                vmap_method="broadcast_all",
+            )
 
         def _fwd(z, wp):
-            res = plan.solve(np.asarray(z), np.asarray(wp))
-            return jnp.asarray(res.weights, dtype=z.dtype), (res.active_mask, res.deadzone_mask)
+            w_spec = jax.ShapeDtypeStruct(z.shape, z.dtype)
+            mask_spec = jax.ShapeDtypeStruct(z.shape, jnp.bool_)
+            w, act, dz, u_bnd, l_bnd = jax.pure_callback(
+                _host_solve_full,
+                (w_spec, mask_spec, mask_spec, mask_spec, mask_spec),
+                z,
+                wp,
+                vmap_method="broadcast_all",
+            )
+            return w, (act, dz, u_bnd, l_bnd)
 
         def _bwd(residuals, g):
-            act, dz = residuals
+            act, dz, u_bnd, l_bnd = residuals
             act_f = jnp.asarray(act, dtype=g.dtype)
             dz_f = jnp.asarray(dz, dtype=g.dtype)
-            n_act = jnp.sum(act_f)
-            safe_n = jnp.maximum(n_act, 1.0)
-            mean_g = jnp.where(n_act > 0.5, jnp.sum(act_f * g) / safe_n, 0.0)
-            gz = jnp.where(n_act > 0.5, act_f * (g - mean_g), jnp.zeros_like(g))
-            gp = dz_f * (g - mean_g)
+            u_f = jnp.asarray(u_bnd, dtype=g.dtype)
+            l_f = jnp.asarray(l_bnd, dtype=g.dtype)
+            zero = jnp.asarray(0.0, dtype=g.dtype)
+            one = jnp.asarray(1.0, dtype=g.dtype)
+            half = jnp.asarray(0.5, dtype=g.dtype)
+            n_act = jnp.sum(act_f, axis=-1, keepdims=True)
+            n_dz = jnp.sum(dz_f, axis=-1, keepdims=True)
+            n_u = jnp.sum(u_f, axis=-1, keepdims=True)
+            n_l = jnp.sum(l_f, axis=-1, keepdims=True)
+            has_act = n_act > half
+            has_dz = n_dz > half
+            has_bnd = (n_u > half) & (n_l > half)
+            mean_g_act = jnp.where(
+                has_act,
+                jnp.sum(act_f * g, axis=-1, keepdims=True) / jnp.maximum(n_act, one),
+                zero,
+            )
+            mean_g_dz = jnp.where(
+                has_dz,
+                jnp.sum(dz_f * g, axis=-1, keepdims=True) / jnp.maximum(n_dz, one),
+                zero,
+            )
+            g_upper_mean = jnp.where(
+                n_u > half,
+                jnp.sum(u_f * g, axis=-1, keepdims=True) / jnp.maximum(n_u, one),
+                mean_g_dz,
+            )
+            g_lower_mean = jnp.where(
+                n_l > half,
+                jnp.sum(l_f * g, axis=-1, keepdims=True) / jnp.maximum(n_l, one),
+                mean_g_dz,
+            )
+            c_dz = jnp.where(
+                has_bnd,
+                jnp.clip(
+                    mean_g_dz,
+                    jnp.minimum(g_upper_mean, g_lower_mean),
+                    jnp.maximum(g_upper_mean, g_lower_mean),
+                ),
+                mean_g_dz,
+            )
+            gz = jnp.where(has_act, act_f * (g - mean_g_act), jnp.zeros_like(g))
+            gp = jnp.where(
+                has_act,
+                dz_f * (g - mean_g_act),
+                jnp.where(has_dz, dz_f * (g - c_dz), jnp.zeros_like(g)),
+            )
             return gz, gp
 
         _proj.defvjp(_fwd, _bwd)
-        return _proj(target, prev_weights)
+        return _proj(z_in, wp_in)
 
 
 class BoundedSpectrumPolicy:
@@ -477,9 +645,11 @@ class BoundedSpectrumPolicy:
         if self.kind == "born":
             for q in range(n_q):
                 ang = float(p[q]) + (float(x[q % x.shape[0]]) if x.size else 0.0)
-                c = c.ry(ang, q).rz(float(p[n_q + q]), q)
+                c = c.ry(ang, q)
             for q in range(n_q - 1):
                 c = c.cx(q, q + 1)
+            for q in range(n_q):
+                c = c.ry(float(p[n_q + q]), q)
             sv = np.asarray(statevector(c), dtype=np.complex128)
             probs = np.abs(sv) ** 2
             out = probs[: self.num_assets]

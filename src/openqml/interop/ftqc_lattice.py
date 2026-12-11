@@ -450,28 +450,85 @@ class FTQCResourceReport:
 
 
 class _CliffordPauliFrame:
-    """Tracks the accumulated Clifford frame C via conjugation P -> C^dagger P C.
+    """Tracks the accumulated Clifford frame C via signed conjugation P -> C^dagger P C.
 
     Row i (0 <= i < n) stores the conjugated image of X_i;
     Row n + i stores the conjugated image of Z_i.
-    Columns 0..n-1 are X bits, columns n..2n-1 are Z bits (over GF(2)).
+    Columns 0..n-1 are X bits, columns n..2n-1 are Z bits (over GF(2)),
+    and ``self.signs[row]`` (0 for +1, 1 for -1) tracks the Aaronson-Gottesman
+    sign bit under the convention P(x, z, r) = (-1)^r prod_j i^{x_j z_j} X_j^{x_j} Z_j^{z_j}.
     """
 
     def __init__(self, num_qubits: int) -> None:
         self.n = num_qubits
         self.tableau = np.eye(2 * num_qubits, dtype=np.uint8)
+        self.signs = np.zeros(2 * num_qubits, dtype=np.uint8)
+
+    @staticmethod
+    def _pauli_mul_i_exp(vec_a: np.ndarray, vec_b: np.ndarray, n: int) -> int:
+        """Return e in {0, 1, 2, 3} such that P(vec_a) P(vec_b) = i^e P(vec_a ^ vec_b)."""
+        xa = vec_a[:n].astype(np.int64)
+        za = vec_a[n:].astype(np.int64)
+        xb = vec_b[:n].astype(np.int64)
+        zb = vec_b[n:].astype(np.int64)
+        xc = xa ^ xb
+        zc = za ^ zb
+        exp = int(np.sum(xa * za + xb * zb + 2 * za * xb - xc * zc))
+        return exp & 3
+
+    def _mul_rows(
+        self,
+        vec_a: np.ndarray,
+        sign_a: int,
+        vec_b: np.ndarray,
+        sign_b: int,
+        extra_i_power: int = 0,
+    ) -> tuple[np.ndarray, int]:
+        """Compute i^{extra_i_power} * (-1)^{sign_a} P(vec_a) * (-1)^{sign_b} P(vec_b)."""
+        e = self._pauli_mul_i_exp(vec_a, vec_b, self.n)
+        total_i = (extra_i_power + e + 2 * (int(sign_a) & 1) + 2 * (int(sign_b) & 1)) & 3
+        return (vec_a ^ vec_b), (total_i >> 1) & 1
+
+    def apply_x(self, q: int) -> None:
+        self.signs[self.n + q] ^= 1
+
+    def apply_y(self, q: int) -> None:
+        self.signs[q] ^= 1
+        self.signs[self.n + q] ^= 1
+
+    def apply_z(self, q: int) -> None:
+        self.signs[q] ^= 1
 
     def apply_h(self, q: int) -> None:
         n = self.n
         self.tableau[[q, n + q]] = self.tableau[[n + q, q]]
+        self.signs[q], self.signs[n + q] = self.signs[n + q], self.signs[q]
 
     def apply_s(self, q: int) -> None:
         n = self.n
-        self.tableau[q] ^= self.tableau[n + q]
+        # S^dag X S = -Y = -i X Z (extra_i_power = 3)
+        vec, sign = self._mul_rows(
+            self.tableau[q],
+            int(self.signs[q]),
+            self.tableau[n + q],
+            int(self.signs[n + q]),
+            extra_i_power=3,
+        )
+        self.tableau[q] = vec
+        self.signs[q] = sign
 
     def apply_sdg(self, q: int) -> None:
         n = self.n
-        self.tableau[q] ^= self.tableau[n + q]
+        # S X S^dag = +Y = +i X Z (extra_i_power = 1)
+        vec, sign = self._mul_rows(
+            self.tableau[q],
+            int(self.signs[q]),
+            self.tableau[n + q],
+            int(self.signs[n + q]),
+            extra_i_power=1,
+        )
+        self.tableau[q] = vec
+        self.signs[q] = sign
 
     def apply_sx(self, q: int) -> None:
         self.apply_h(q)
@@ -485,13 +542,41 @@ class _CliffordPauliFrame:
 
     def apply_cx(self, control: int, target: int) -> None:
         n = self.n
-        self.tableau[control] ^= self.tableau[target]
-        self.tableau[n + target] ^= self.tableau[n + control]
+        vec_x, sign_x = self._mul_rows(
+            self.tableau[control],
+            int(self.signs[control]),
+            self.tableau[target],
+            int(self.signs[target]),
+        )
+        vec_z, sign_z = self._mul_rows(
+            self.tableau[n + control],
+            int(self.signs[n + control]),
+            self.tableau[n + target],
+            int(self.signs[n + target]),
+        )
+        self.tableau[control] = vec_x
+        self.signs[control] = sign_x
+        self.tableau[n + target] = vec_z
+        self.signs[n + target] = sign_z
 
     def apply_cz(self, a: int, b: int) -> None:
         n = self.n
-        self.tableau[a] ^= self.tableau[n + b]
-        self.tableau[b] ^= self.tableau[n + a]
+        vec_a, sign_a = self._mul_rows(
+            self.tableau[a],
+            int(self.signs[a]),
+            self.tableau[n + b],
+            int(self.signs[n + b]),
+        )
+        vec_b, sign_b = self._mul_rows(
+            self.tableau[n + a],
+            int(self.signs[n + a]),
+            self.tableau[b],
+            int(self.signs[b]),
+        )
+        self.tableau[a] = vec_a
+        self.signs[a] = sign_a
+        self.tableau[b] = vec_b
+        self.signs[b] = sign_b
 
     def apply_cy(self, control: int, target: int) -> None:
         self.apply_sdg(target)
@@ -501,7 +586,9 @@ class _CliffordPauliFrame:
     def apply_swap(self, a: int, b: int) -> None:
         n = self.n
         self.tableau[[a, b]] = self.tableau[[b, a]]
+        self.signs[a], self.signs[b] = self.signs[b], self.signs[a]
         self.tableau[[n + a, n + b]] = self.tableau[[n + b, n + a]]
+        self.signs[n + a], self.signs[n + b] = self.signs[n + b], self.signs[n + a]
 
     def apply_iswap(self, a: int, b: int) -> None:
         self.apply_s(a)
@@ -509,10 +596,53 @@ class _CliffordPauliFrame:
         self.apply_cz(a, b)
         self.apply_swap(a, b)
 
+    def is_qubit_disentangled(self, q: int) -> bool:
+        """Return True iff qubit q's X/Z images act only on q and no other qubit acts on q."""
+        n = self.n
+        for j in range(n):
+            if j == q:
+                continue
+            if (
+                self.tableau[q, j]
+                or self.tableau[q, n + j]
+                or self.tableau[n + q, j]
+                or self.tableau[n + q, n + j]
+            ):
+                return False
+            if (
+                self.tableau[j, q]
+                or self.tableau[j, n + q]
+                or self.tableau[n + j, q]
+                or self.tableau[n + j, n + q]
+            ):
+                return False
+        return True
+
+    def reset_qubit(self, q: int) -> None:
+        """Reset a disentangled qubit's Pauli frame back to (+X_q, +Z_q)."""
+        if not self.is_qubit_disentangled(q):
+            raise ValidationError(
+                f"Cannot compile reset on qubit {q}: qubit is entangled with another qubit "
+                "in the Clifford Pauli frame (non-Clifford / measurement-conditioned reset)."
+            )
+        n = self.n
+        self.tableau[q, :] = 0
+        self.tableau[q, q] = 1
+        self.signs[q] = 0
+        self.tableau[n + q, :] = 0
+        self.tableau[n + q, n + q] = 1
+        self.signs[n + q] = 0
+
     def apply_clifford_gate(self, name: str, qubits: tuple[int, ...]) -> None:
-        if name in {"id", "x", "y", "z"}:
+        if name == "id":
             return
-        if name == "h":
+        if name == "x":
+            self.apply_x(qubits[0])
+        elif name == "y":
+            self.apply_y(qubits[0])
+        elif name == "z":
+            self.apply_z(qubits[0])
+        elif name == "h":
             self.apply_h(qubits[0])
         elif name == "s":
             self.apply_s(qubits[0])
@@ -535,20 +665,36 @@ class _CliffordPauliFrame:
 
     def conjugate_pauli(
         self, pauli_ops: tuple[tuple[int, str], ...]
-    ) -> tuple[str, tuple[int, ...]]:
+    ) -> tuple[int, str, tuple[int, ...]]:
         """Conjugate a tensor product of single-qubit Paulis by the accumulated Clifford frame.
 
-        Returns ``(pauli_string, active_qubit_indices)``.
+        Returns ``(sign, pauli_string, active_qubit_indices)`` where ``sign`` is ``+1`` or ``-1``
+        satisfying ``C^dagger P C = sign * P'``.
         """
         n = self.n
         vec = np.zeros(2 * n, dtype=np.uint8)
+        i_power = 0
         for q, axis in pauli_ops:
             if axis == "X":
-                vec ^= self.tableau[q]
+                f_vec = self.tableau[q]
+                f_sign = int(self.signs[q])
             elif axis == "Z":
-                vec ^= self.tableau[n + q]
+                f_vec = self.tableau[n + q]
+                f_sign = int(self.signs[n + q])
             elif axis == "Y":
-                vec ^= self.tableau[q] ^ self.tableau[n + q]
+                f_vec, f_sign = self._mul_rows(
+                    self.tableau[q],
+                    int(self.signs[q]),
+                    self.tableau[n + q],
+                    int(self.signs[n + q]),
+                    extra_i_power=1,
+                )
+            else:
+                continue
+            e = self._pauli_mul_i_exp(vec, f_vec, n)
+            i_power = (i_power + e + 2 * (f_sign & 1)) & 3
+            vec = vec ^ f_vec
+        sign = -1 if (i_power & 3) == 2 else 1
         x_bits = vec[:n]
         z_bits = vec[n:]
         chars: list[str] = []
@@ -567,7 +713,7 @@ class _CliffordPauliFrame:
             else:
                 chars.append("Y")
                 active.append(idx)
-        return "".join(chars), tuple(active)
+        return sign, "".join(chars), tuple(active)
 
 
 # Lattice Surgery / PBC Compiler
@@ -712,7 +858,8 @@ class LatticeSurgeryCompiler:
             angle: float | None,
             opcode: str,
         ) -> None:
-            p_str, active = frame.conjugate_pauli(pauli_ops)
+            sign, p_str, active = frame.conjugate_pauli(pauli_ops)
+            signed_angle = None if angle is None else (-angle if sign == -1 else angle)
             # In Litinski PBC, a T injection requires 1 merge-and-split + auto-correction
             # (1 logical cycle per T state; +1 if Y-basis twist is present on any active qubit)
             has_y = "Y" in p_str
@@ -727,7 +874,7 @@ class LatticeSurgeryCompiler:
                     logical_cycles=logical_cycles,
                     routing_tiles=_routing_for_support(active),
                     source_gate=source_gate,
-                    angle=angle,
+                    angle=signed_angle,
                 )
             )
 
@@ -768,16 +915,30 @@ class LatticeSurgeryCompiler:
                         continue
                     if kind == "pauli":
                         clifford_count += 1
+                        frame.apply_clifford_gate(axis.lower(), (op.qubits[0],))
                         continue
                     if kind == "clifford":
                         clifford_count += 1
+                        pos_quarter = math.remainder(angle, 2.0 * math.pi) > 0.0
                         if axis == "Z":
-                            frame.apply_s(op.qubits[0])
+                            if pos_quarter:
+                                frame.apply_s(op.qubits[0])
+                            else:
+                                frame.apply_sdg(op.qubits[0])
                         elif axis == "X":
-                            frame.apply_sx(op.qubits[0])
+                            if pos_quarter:
+                                frame.apply_sx(op.qubits[0])
+                            else:
+                                frame.apply_sxdg(op.qubits[0])
                         else:
-                            # RY(+-pi/2) swaps X <-> Z in unsigned Pauli frame (same as H)
-                            frame.apply_h(op.qubits[0])
+                            if pos_quarter:
+                                # RY(+pi/2) = H Z
+                                frame.apply_z(op.qubits[0])
+                                frame.apply_h(op.qubits[0])
+                            else:
+                                # RY(-pi/2) = Z H
+                                frame.apply_h(op.qubits[0])
+                                frame.apply_z(op.qubits[0])
                         continue
                     if kind == "t_gate":
                         explicit_t_count += 1
@@ -809,19 +970,23 @@ class LatticeSurgeryCompiler:
                         continue
                     if kind == "pauli":
                         clifford_count += 1
+                        frame.apply_clifford_gate(axis.lower(), (op.qubits[0],))
+                        frame.apply_clifford_gate(axis.lower(), (op.qubits[1],))
                         continue
                     if kind == "clifford":
                         clifford_count += 1
                         qa, qb = op.qubits[0], op.qubits[1]
+                        pos_quarter = math.remainder(angle, 2.0 * math.pi) > 0.0
+                        apply_phase = frame.apply_s if pos_quarter else frame.apply_sdg
                         if axis == "Z":
-                            frame.apply_s(qa)
-                            frame.apply_s(qb)
+                            apply_phase(qa)
+                            apply_phase(qb)
                             frame.apply_cz(qa, qb)
                         elif axis == "X":
                             frame.apply_h(qa)
                             frame.apply_h(qb)
-                            frame.apply_s(qa)
-                            frame.apply_s(qb)
+                            apply_phase(qa)
+                            apply_phase(qb)
                             frame.apply_cz(qa, qb)
                             frame.apply_h(qa)
                             frame.apply_h(qb)
@@ -830,8 +995,8 @@ class LatticeSurgeryCompiler:
                             frame.apply_sdg(qb)
                             frame.apply_h(qa)
                             frame.apply_h(qb)
-                            frame.apply_s(qa)
-                            frame.apply_s(qb)
+                            apply_phase(qa)
+                            apply_phase(qb)
                             frame.apply_cz(qa, qb)
                             frame.apply_h(qa)
                             frame.apply_h(qb)
@@ -864,24 +1029,34 @@ class LatticeSurgeryCompiler:
                 angle = _try_extract_constant_angle(op, 0)
                 kind = _classify_angle(angle) if angle is not None else "continuous"
                 if kind == "identity":
+                    # crx, cry, crz have 4*pi periodicity: angle == 2*pi (mod 4*pi) is Z_ctrl x I
+                    if name != "cp" and angle is not None:
+                        norm4 = angle % (4.0 * math.pi)
+                        if abs(norm4 - 2.0 * math.pi) <= _ANGLE_TOL:
+                            clifford_count += 1
+                            frame.apply_z(op.qubits[0])
                     continue
                 if kind == "pauli":
-                    # Controlled-Pauli rotation at angle=pi is purely Clifford
+                    # Controlled-Pauli rotation at angle=pi (mod 2*pi) is purely Clifford
                     if name == "cp":
                         clifford_count += 1
                         frame.apply_cz(op.qubits[0], op.qubits[1])
-                    elif name == "crz":
-                        clifford_count += 2
-                        frame.apply_s(op.qubits[0])
-                        frame.apply_cz(op.qubits[0], op.qubits[1])
-                    elif name == "crx":
-                        clifford_count += 2
-                        frame.apply_s(op.qubits[0])
-                        frame.apply_cx(op.qubits[0], op.qubits[1])
                     else:
+                        assert angle is not None
+                        norm4 = angle % (4.0 * math.pi)
                         clifford_count += 2
-                        frame.apply_s(op.qubits[0])
-                        frame.apply_cy(op.qubits[0], op.qubits[1])
+                        # R_P(pi) = -i P => C-R_P(pi) = (Sdg x I) C_P;
+                        # R_P(3*pi) = +i P => C-R_P(3*pi) = (S x I) C_P.
+                        if abs(norm4 - math.pi) <= _ANGLE_TOL:
+                            frame.apply_sdg(op.qubits[0])
+                        else:
+                            frame.apply_s(op.qubits[0])
+                        if name == "crz":
+                            frame.apply_cz(op.qubits[0], op.qubits[1])
+                        elif name == "crx":
+                            frame.apply_cx(op.qubits[0], op.qubits[1])
+                        else:
+                            frame.apply_cy(op.qubits[0], op.qubits[1])
                     continue
                 clifford_count += 2  # Two CNOTs in standard controlled-rotation decomposition
                 if kind == "clifford":
@@ -968,13 +1143,23 @@ class LatticeSurgeryCompiler:
                             continue
                         if kind == "pauli":
                             clifford_count += 1
+                            frame.apply_clifford_gate(axis.lower(), (op.qubits[0],))
                             continue
                         if kind == "clifford":
                             clifford_count += 1
+                            pos_quarter = math.remainder(angle, 2.0 * math.pi) > 0.0
                             if axis == "Z":
-                                frame.apply_s(op.qubits[0])
+                                if pos_quarter:
+                                    frame.apply_s(op.qubits[0])
+                                else:
+                                    frame.apply_sdg(op.qubits[0])
                             else:
-                                frame.apply_h(op.qubits[0])
+                                if pos_quarter:
+                                    frame.apply_z(op.qubits[0])
+                                    frame.apply_h(op.qubits[0])
+                                else:
+                                    frame.apply_h(op.qubits[0])
+                                    frame.apply_z(op.qubits[0])
                             continue
                         if kind == "t_gate":
                             explicit_t_count += 1
@@ -1012,7 +1197,7 @@ class LatticeSurgeryCompiler:
                 continue
 
             if name == "measure":
-                p_str, active = frame.conjugate_pauli(((op.qubits[0], "Z"),))
+                _, p_str, active = frame.conjugate_pauli(((op.qubits[0], "Z"),))
                 instructions.append(
                     LatticeSurgeryInstruction(
                         opcode="PAULI_MEASUREMENT",
@@ -1028,7 +1213,14 @@ class LatticeSurgeryCompiler:
                 continue
 
             if name == "reset":
-                p_str, active = frame.conjugate_pauli(((op.qubits[0], "Z"),))
+                q = op.qubits[0]
+                if not frame.is_qubit_disentangled(q):
+                    raise ValidationError(
+                        f"Cannot compile reset on qubit {q}: qubit is entangled with another "
+                        "qubit in the Clifford Pauli frame "
+                        "(non-Clifford / measurement-conditioned reset)."
+                    )
+                _, p_str, active = frame.conjugate_pauli(((q, "Z"),))
                 instructions.append(
                     LatticeSurgeryInstruction(
                         opcode="LOGICAL_RESET",
@@ -1041,6 +1233,7 @@ class LatticeSurgeryCompiler:
                         angle=None,
                     )
                 )
+                frame.reset_qubit(q)
                 continue
 
             raise ValidationError(f"Operation {name!r} is not supported by LatticeSurgeryCompiler.")
@@ -1049,7 +1242,7 @@ class LatticeSurgeryCompiler:
         # for active logical qubits so the spacetime volume accounts for readout.
         if not any(inst.opcode == "PAULI_MEASUREMENT" for inst in instructions):
             for q in range(n):
-                p_str, active = frame.conjugate_pauli(((q, "Z"),))
+                _, p_str, active = frame.conjugate_pauli(((q, "Z"),))
                 instructions.append(
                     LatticeSurgeryInstruction(
                         opcode="PAULI_MEASUREMENT",
@@ -1120,6 +1313,18 @@ class LatticeSurgeryCompiler:
         total_t_count = explicit_t_count + synthesized_t_count
         num_logical_qubits = circuit.num_qubits
 
+        p_synth = (
+            _compound_failure_probability(eps_synth, continuous_rotation_count)
+            if continuous_rotation_count > 0
+            else 0.0
+        )
+        if continuous_rotation_count > 0 and p_synth >= self.target_logical_error_rate:
+            raise ValidationError(
+                f"Compounded rotation synthesis error ({p_synth:.3e} across "
+                f"{continuous_rotation_count} continuous rotations at eps_synth={eps_synth:.3e}) "
+                f"meets or exceeds target_logical_error_rate={self.target_logical_error_rate:.3e}."
+            )
+
         # 3. Data & routing patch layout (Litinski compact data block)
         data_tiles = num_logical_qubits
         max_inst_routing = max((inst.routing_tiles for inst in instructions), default=1)
@@ -1127,7 +1332,8 @@ class LatticeSurgeryCompiler:
         total_logical_cycles = max(1, sum(inst.logical_cycles for inst in instructions))
 
         # 4. Determine magic state distillation cascade depth (if T gates are needed)
-        magic_budget = self.target_logical_error_rate / 2.0
+        remaining_budget = (self.target_logical_error_rate - p_synth) / max(1e-300, 1.0 - p_synth)
+        magic_budget = remaining_budget / 2.0
         distill_levels = self._select_distillation_levels(total_t_count, magic_budget)
 
         # 5. Search minimum odd surface code distance d >= 3 satisfying total logical failure <=
@@ -1182,7 +1388,15 @@ class LatticeSurgeryCompiler:
             )
             active_tile_cycles = (data_tiles + routing_tiles) * total_code_cycles
             p_mem = _compound_failure_probability(p_l, active_tile_cycles)
-            p_total = p_mem + p_magic - p_mem * p_magic
+            p_total = (
+                p_mem
+                + p_magic
+                + p_synth
+                - p_mem * p_magic
+                - p_mem * p_synth
+                - p_magic * p_synth
+                + p_mem * p_magic * p_synth
+            )
 
             if p_total <= self.target_logical_error_rate:
                 chosen_distance = d

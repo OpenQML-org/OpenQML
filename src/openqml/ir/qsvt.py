@@ -151,6 +151,12 @@ def _eval_qsp_poly(phases: np.ndarray, x: np.ndarray) -> np.ndarray:
     """Evaluate the complex QSP polynomial ``P_Phi(x) = (U_Phi(x))_{00}``."""
     x_arr = np.asarray(x, dtype=np.float64)
     flat = x_arr.ravel()
+    if flat.size > 0:
+        if not np.all(np.isfinite(flat)):
+            raise ValidationError("x must contain only finite values in [-1, 1].")
+        if np.any(np.abs(flat) > 1.0 + 1e-12):
+            raise ValidationError("QSP polynomial evaluation requires x in [-1, 1].")
+    flat = np.clip(flat, -1.0, 1.0)
     n = flat.size
     s = np.sqrt(np.maximum(0.0, (1.0 - flat) * (1.0 + flat)))
 

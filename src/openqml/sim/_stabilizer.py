@@ -8,7 +8,7 @@ from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES, PackedPaulis, packed_rows
 from ..ir.observables import Hamiltonian
-from ..runtime._validation import validate_shots
+from ..runtime._validation import validate_classical_bits, validate_shots
 from ..runtime.backends import BackendCapabilities
 
 
@@ -151,6 +151,7 @@ def sample_counts(circuit, shots, options, classical_bits):
     """Inputs have been bound and validated before dispatch."""
     if options.max_qubits is not None and circuit.num_qubits > options.max_qubits:
         raise ResourceError("Circuit exceeds the requested qubit limit.")
+    classical_bits = validate_classical_bits(circuit, classical_bits)
     budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
     if classical_bits == ():
         return {"": shots}

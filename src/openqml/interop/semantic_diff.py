@@ -30,6 +30,21 @@ class SemanticDiffReport:
     witness: dict[str, Any] | None = None
 
 
+_PAULI_MATS: dict[str, np.ndarray] = {
+    "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
+    "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
+    "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
+    "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
+}
+
+
+def _pauli_label_to_matrix(label: str) -> np.ndarray:
+    mat = np.array([[1.0]], dtype=np.complex128)
+    for ch in label:
+        mat = np.kron(mat, _PAULI_MATS[ch])
+    return mat
+
+
 def _circuit_unitary(circuit: Circuit) -> np.ndarray:
     from ..sim.dense import statevector
 
@@ -175,7 +190,7 @@ def _propagate_pauli_op(
         cur, d1 = _rot_conj(pauli_map, _single_key("Z", q), math.pi / 2.0)
         cur, d2 = _rot_conj(cur, _single_key("X", q), math.pi / 2.0)
         cur, d3 = _rot_conj(cur, _single_key("Z", q), math.pi / 2.0)
-        return cur, d1 + d2 + d3
+        return cur, (math.sqrt(d1) + math.sqrt(d2) + math.sqrt(d3)) ** 2
     if name == "rxx":
         q0, q1 = op.qubits
         return _rot_conj(pauli_map, ((1 << q0) | (1 << q1), 0), _eval_angle(op.params[0]))
@@ -200,6 +215,35 @@ def _propagate_pauli_op(
             n_zm = zm ^ (zt << c)
             nxt[(n_xm, n_zm)] = nxt.get((n_xm, n_zm), 0.0) + sign * coeff
         return nxt, 0.0
+    if name == "cy":
+        c, t = op.qubits
+        # CY(c, t) = S(t) CX(c, t) Sdg(t) in matrix order (circuit order: sdg(t), cx(c, t), s(t)).
+        # Back-propagation CY^dag P CY applies S(t), then CX(c, t), then Sdg(t).
+        cur, d1 = _propagate_pauli_op(
+            pauli_map,
+            Operation("s", (t,)),
+            num_qubits,
+            cutoff=cutoff,
+            max_weight=max_weight,
+            max_terms=max_terms,
+        )
+        cur, d2 = _propagate_pauli_op(
+            cur,
+            Operation("cx", (c, t)),
+            num_qubits,
+            cutoff=cutoff,
+            max_weight=max_weight,
+            max_terms=max_terms,
+        )
+        cur, d3 = _propagate_pauli_op(
+            cur,
+            Operation("sdg", (t,)),
+            num_qubits,
+            cutoff=cutoff,
+            max_weight=max_weight,
+            max_terms=max_terms,
+        )
+        return cur, (math.sqrt(d1) + math.sqrt(d2) + math.sqrt(d3)) ** 2
     if name == "cz":
         c, t = op.qubits
         cur, d1 = _propagate_pauli_op(
@@ -226,7 +270,7 @@ def _propagate_pauli_op(
             max_weight=max_weight,
             max_terms=max_terms,
         )
-        return cur, d1 + d2 + d3
+        return cur, (math.sqrt(d1) + math.sqrt(d2) + math.sqrt(d3)) ** 2
     if name == "swap":
         a, b = op.qubits
         nxt = {}
@@ -430,7 +474,7 @@ def semantic_diff(
                         max_weight=None if is_cliff else max_pauli_weight,
                         max_terms=None if is_cliff else max_pauli_terms,
                     )
-                    drop1 += d_sq
+                    drop1 += math.sqrt(d_sq)
                 cur2 = {p_key: 1.0}
                 drop2 = 0.0
                 for op in reversed(c2.operations):
@@ -442,8 +486,8 @@ def semantic_diff(
                         max_weight=None if is_cliff else max_pauli_weight,
                         max_terms=None if is_cliff else max_pauli_terms,
                     )
-                    drop2 += d_sq
-                trunc_err = math.sqrt(drop1) + math.sqrt(drop2)
+                    drop2 += math.sqrt(d_sq)
+                trunc_err = drop1 + drop2
                 diff_sq = 0.0
                 keys = set(cur1.keys()) | set(cur2.keys())
                 for k in keys:
@@ -452,7 +496,7 @@ def semantic_diff(
                 cur = cur2
             else:
                 cur = {p_key: 1.0}
-                dropped_sq = 0.0
+                dropped_err = 0.0
                 # Back-propagate through reduced miter M = C_1^dag C_2 (reverse order of ops in M)
                 for op in reversed(zx_miter_circ.operations):
                     cur, d_sq = _propagate_pauli_op(
@@ -463,8 +507,8 @@ def semantic_diff(
                         max_weight=None if is_cliff else max_pauli_weight,
                         max_terms=None if is_cliff else max_pauli_terms,
                     )
-                    dropped_sq += d_sq
-                trunc_err = math.sqrt(dropped_sq)
+                    dropped_err += math.sqrt(d_sq)
+                trunc_err = dropped_err
                 # Distance || M^dag P M - P ||_HS / 2^{n/2} = sqrt(sum_Q (c_Q - delta_{Q,P})^2)
                 diff_sq = 0.0
                 keys = set(cur.keys()) | {p_key}
@@ -515,6 +559,37 @@ def semantic_diff(
     if n <= 8:
         u1 = _circuit_unitary(c1)
         u2 = _circuit_unitary(c2)
+        if observables is not None:
+            norm_scale = math.sqrt(1 << n)
+            u1_dag = u1.conj().T
+            u2_dag = u2.conj().T
+            max_obs_err = 0.0
+            for p_key in probes:
+                label = _key_to_label(p_key, n)
+                obs_mat = _pauli_label_to_matrix(label)
+                a_k = u1_dag @ obs_mat @ u1
+                b_k = u2_dag @ obs_mat @ u2
+                obs_err = float(np.linalg.norm(a_k - b_k, ord="fro")) / norm_scale
+                if obs_err > max_obs_err:
+                    max_obs_err = obs_err
+                if obs_err > atol:
+                    return SemanticDiffReport(
+                        status="non_equivalent",
+                        method="dense",
+                        global_phase_diff=None,
+                        max_error_bound=obs_err,
+                        witness={
+                            "probe_pauli": label,
+                            "frobenius_error": obs_err,
+                        },
+                    )
+            return SemanticDiffReport(
+                status="equivalent_up_to_global_phase",
+                method="dense",
+                global_phase_diff=None,
+                max_error_bound=max_obs_err,
+                witness=None,
+            )
         overlap = complex(np.trace(u1.conj().T @ u2)) / (1 << n)
         phase_diff = float(np.angle(overlap)) if abs(overlap) > 1e-12 else 0.0
         err_up_to_phase = float(

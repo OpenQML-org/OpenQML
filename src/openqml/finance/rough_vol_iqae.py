@@ -291,7 +291,9 @@ def black_scholes_implied_vol(
         else max(strike * disc_r - spot * disc_q, 0.0)
     )
     upper_bound = spot * disc_q if opt == "european_call" else strike * disc_r
-    if price <= intrinsic + 1e-12 or price >= upper_bound - 1e-12:
+    lo_eps = 1e-15 * intrinsic
+    hi_eps = 1e-15 * upper_bound
+    if price <= intrinsic + lo_eps or price >= upper_bound - hi_eps:
         raise ValidationError(
             f"Option price {price:.6g} is outside strict no-arbitrage bounds "
             f"({intrinsic:.6g}, {upper_bound:.6g})."
@@ -306,10 +308,11 @@ def black_scholes_implied_vol(
     if black_scholes_price(spot, strike, maturity, rate, hi, opt, dividend_yield) < price:
         raise ValidationError("Unable to bracket implied volatility below 50.0.")
 
+    price_tol = tol * max(abs(price), 1e-300)
     for _ in range(100):
         mid = 0.5 * (lo + hi)
         val = black_scholes_price(spot, strike, maturity, rate, mid, opt, dividend_yield)
-        if abs(val - price) <= tol or (hi - lo) <= tol:
+        if abs(val - price) <= price_tol or (hi - lo) <= tol:
             return mid
         if val < price:
             lo = mid
@@ -472,6 +475,8 @@ class IterativeQuantumAmplitudeEstimator:
         raw_v = np.asarray(payoffs)
         if raw_p.dtype == np.bool_ or raw_v.dtype == np.bool_:
             raise ValidationError("probabilities and payoffs must be numeric, not boolean.")
+        if np.iscomplexobj(raw_p) or np.iscomplexobj(raw_v):
+            raise ValidationError("probabilities and payoffs must be real-valued, not complex.")
         probs = np.asarray(raw_p, dtype=np.float64).reshape(-1)
         vals = np.asarray(raw_v, dtype=np.float64).reshape(-1)
         if probs.size == 0 or probs.shape != vals.shape:
@@ -522,7 +527,15 @@ class IterativeQuantumAmplitudeEstimator:
         """Apply Q^power = ((2|psi_A><psi_A| - I) S_chi)^power in O(power * 2^n) without dense
         matrices.
         """
-        bit_shift = num_qubits - 1 - objective_qubit
+        n_q = _validate_int_scalar(num_qubits, "num_qubits", min_value=1)
+        obj_raw = _validate_int_scalar(objective_qubit, "objective_qubit")
+        obj_q = obj_raw if obj_raw >= 0 else n_q + obj_raw
+        if not (0 <= obj_q < n_q):
+            raise ValidationError(
+                f"objective_qubit {objective_qubit} is out of bounds for {n_q} qubits."
+            )
+        num_qubits = n_q
+        bit_shift = num_qubits - 1 - obj_q
         phi = np.ascontiguousarray(state, dtype=np.complex128).copy()
         p_int = int(power)
         if p_int <= 0:
@@ -1004,7 +1017,7 @@ class RoughBergomiQuantumPricer:
         dt = float(maturity) / m_steps
         sqrt_dt = math.sqrt(dt)
 
-        cache_key = (round(float(maturity), 12), int(m_steps))
+        cache_key = (round(float(self.params.hurst), 12), round(float(maturity), 12), int(m_steps))
         chol_cache = getattr(self, "_volterra_chol_cache", None)
         if chol_cache is None:
             chol_cache = {}
@@ -1155,6 +1168,8 @@ class RoughBergomiQuantumPricer:
             raw_paths = np.asarray(spot_paths)
             if raw_paths.dtype == np.bool_:
                 raise ValidationError("spot_paths must be numeric, not boolean.")
+            if np.iscomplexobj(raw_paths):
+                raise ValidationError("spot_paths must be real-valued, not complex.")
             paths = np.asarray(raw_paths, dtype=np.float64)
             if paths.ndim != 2 or paths.shape[0] < 2 or paths.shape[1] < 2:
                 raise ValidationError(

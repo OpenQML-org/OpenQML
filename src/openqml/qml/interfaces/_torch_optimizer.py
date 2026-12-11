@@ -241,6 +241,8 @@ class HybridQNM(torch.optim.AdamW):
             if self._distributed:
                 torch.distributed.all_reduce(total, group=self._group)
             if not bool(total > 0):
+                if not bool(gradient.any()):
+                    continue
                 raise ValidationError(
                     "No geometry inputs were captured; call the owned layer's forward "
                     "before backward."

@@ -24,15 +24,17 @@ _validation_library.define("_graph_indices(Tensor edge, Tensor enabled, int node
 
 
 def _graph_indices(edge, enabled, nodes):
-    invalid = ((edge < 0) | (edge >= nodes)).any(dim=-1) & enabled
-    if bool(invalid.any()):
-        raise RuntimeError(
-            "[OpenQML:ValidationError] An active graph edge has an out-of-range node index."
-        )
+    if not _torch_stream_capturing(torch, edge.device):
+        invalid = ((edge < 0) | (edge >= nodes)).any(dim=-1) & enabled
+        if bool(invalid.any()):
+            raise RuntimeError(
+                "[OpenQML:ValidationError] An active graph edge has an out-of-range node index."
+            )
     return edge.masked_fill(~enabled[..., None], 0).contiguous()
 
 
-_validation_library.impl("_graph_indices", _graph_indices, "CPU")
+for _dispatch_key in ("CPU", "CUDA", "MPS"):
+    _validation_library.impl("_graph_indices", _graph_indices, _dispatch_key)
 _validation_library.impl(
     "_graph_indices",
     lambda edge, enabled, nodes: torch.empty(edge.shape, device=edge.device, dtype=edge.dtype),

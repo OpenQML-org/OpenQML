@@ -104,6 +104,17 @@ def _stable_tanh(z: np.ndarray) -> np.ndarray:
     return sign * (1.0 - e_neg) / (1.0 + e_neg)
 
 
+def _safe_norm(vec: np.ndarray) -> float:
+    """Overflow-safe Euclidean norm for complex or real vectors."""
+    a = np.abs(vec)
+    if a.size == 0:
+        return 0.0
+    m = float(np.max(a))
+    if m == 0.0 or not np.isfinite(m):
+        return m
+    return m * float(np.linalg.norm(a / m))
+
+
 def _observable_num_qubits(observable: _Observable) -> int:
     if isinstance(observable, (Hamiltonian, SparseHamiltonian)):
         return int(observable.num_qubits)
@@ -688,9 +699,77 @@ class QuantumVMCSolver:
                     log_ratio += sq2 * a[q]
                     dtheta += sq2[:, None] * w[q][None, :]
                 log_ratio += np.sum(_stable_log2cosh(theta + dtheta) - l2c, axis=1)
-                e_loc += me * np.exp(log_ratio)
+                re = np.clip(log_ratio.real, -700.0, 700.0)
+                im = log_ratio.imag
+                e_loc += me * (np.exp(re) * (np.cos(im) + 1.0j * np.sin(im)))
 
         return np.complex128(e_loc[0]) if is_single else e_loc
+
+    def _exact_statevector(self) -> np.ndarray:
+        if self._all_spins is None:
+            raise ValidationError(
+                f"Exact energy evaluation supports at most 14 qubits; got {self.num_qubits}."
+            )
+        lp = self.wavefunction.log_psi(self._all_spins)
+        max_re = float(np.max(lp.real))
+        if not np.isfinite(max_re):
+            raise ValidationError("Wavefunction has zero or non-finite norm over all spin states.")
+        psi = np.exp(lp - max_re)
+        norm = float(np.linalg.norm(psi))
+        if not np.isfinite(norm) or norm <= 0.0:
+            raise ValidationError("Wavefunction has zero or non-finite norm over all spin states.")
+        psi /= norm
+        return psi
+
+    def _apply_hamiltonian_to_state(self, psi: np.ndarray) -> np.ndarray:
+        assert self._all_spins is not None
+        dim = psi.shape[0]
+        indices = np.arange(dim, dtype=np.intp)
+        s_all = self._all_spins
+        h_psi = np.zeros(dim, dtype=np.complex128)
+        n = self.num_qubits
+        for term in self._compiled_terms:
+            me = np.full(dim, term.coeff, dtype=np.complex128)
+            for q in term.z_indices:
+                me *= s_all[:, q]
+            for q in term.y_indices:
+                me *= (-1.0j) * s_all[:, q]
+            if not term.flip_indices:
+                h_psi += me * psi
+            else:
+                flip_mask = 0
+                for q in term.flip_indices:
+                    flip_mask |= 1 << (n - 1 - q)
+                h_psi += me * psi[indices ^ flip_mask]
+        return h_psi
+
+    def _exact_qgt_and_force(self) -> tuple[np.ndarray, np.ndarray, float, float]:
+        assert self._all_spins is not None
+        psi = self._exact_statevector()
+        h_psi = self._apply_hamiltonian_to_state(psi)
+        e_mean_complex = np.vdot(psi, h_psi)
+        energy = float(e_mean_complex.real)
+        h2_mean = float(np.vdot(h_psi, h_psi).real)
+        variance = max(0.0, h2_mean - energy * energy)
+
+        active = (psi.real != 0.0) | (psi.imag != 0.0)
+        psi_act = psi[active]
+        h_psi_act = h_psi[active]
+        w_act = (psi_act.real * psi_act.real) + (psi_act.imag * psi_act.imag)
+        s_act = self._all_spins[active]
+
+        o_mat = self.wavefunction.log_derivatives(s_act)  # (B_act, P)
+        o_mean = np.sum(w_act[:, None] * o_mat, axis=0)  # (P,)
+        delta_o = o_mat - o_mean[None, :]  # (B_act, P)
+
+        # psi(s)^* * (H|psi>(s) - E * psi(s)) avoids dividing by underflowed psi(s)
+        w_delta_e = psi_act.conj() * (h_psi_act - e_mean_complex * psi_act)  # (B_act,)
+        force = np.sum(w_delta_e[:, None] * delta_o.conj(), axis=0)  # (P,)
+
+        weighted_delta_o = delta_o * w_act[:, None]
+        qgt = delta_o.conj().T @ weighted_delta_o
+        qgt = 0.5 * (qgt + qgt.conj().T)
+        return qgt, force, energy, variance
 
     def exact_energy(self) -> tuple[float, float]:
         """Compute exact variational energy ``<H>`` and variance ``Var(H)`` over all 2^N states.
@@ -698,26 +777,11 @@ class QuantumVMCSolver:
         Strictly obeys the Rayleigh-Ritz variational principle ``<H> >= E_0`` for any
         Hermitian Hamiltonian.
         """
-        if self._all_spins is None:
-            raise ValidationError(
-                f"Exact energy evaluation supports at most 14 qubits; got {self.num_qubits}."
-            )
-        lp = self.wavefunction.log_psi(self._all_spins)
-        log_prob = 2.0 * lp.real
-        max_lp = float(np.max(log_prob))
-        if not np.isfinite(max_lp):
-            raise ValidationError("Wavefunction has zero or non-finite norm over all spin states.")
-        weights = np.exp(log_prob - max_lp)
-        w_sum = float(np.sum(weights))
-        if not np.isfinite(w_sum) or w_sum <= 0.0:
-            raise ValidationError("Wavefunction has zero or non-finite norm over all spin states.")
-        weights /= w_sum
-
-        active = weights > 0.0
-        w_act = weights[active]
-        e_loc = self.local_energy(self._all_spins[active])
-        energy = float(np.sum(w_act * e_loc).real)
-        variance = float(np.sum(w_act * np.abs(e_loc - energy) ** 2).real)
+        psi = self._exact_statevector()
+        h_psi = self._apply_hamiltonian_to_state(psi)
+        energy = float(np.vdot(psi, h_psi).real)
+        h2_mean = float(np.vdot(h_psi, h_psi).real)
+        variance = h2_mean - energy * energy
         return energy, max(0.0, variance)
 
     # Vectorized multi-chain Metropolis-Hastings sampler
@@ -824,6 +888,18 @@ class QuantumVMCSolver:
                 raise ValidationError("weights must have strictly positive sum.")
             w = w / w_sum
 
+        if (
+            self.sampler == "exact"
+            and self._all_spins is not None
+            and weights is not None
+            and s2d.shape == self._all_spins.shape
+            and np.array_equal(s2d, self._all_spins)
+        ):
+            psi = self._exact_statevector()
+            psi_w = (psi.real * psi.real) + (psi.imag * psi.imag)
+            if np.allclose(w, psi_w, rtol=1e-10, atol=1e-12):
+                return self._exact_qgt_and_force()
+
         active = w > 0.0
         w_act = w[active]
         s_act = s2d[active]
@@ -832,7 +908,11 @@ class QuantumVMCSolver:
 
         e_mean_complex = np.sum(w_act * e_loc)
         energy = float(e_mean_complex.real)
-        variance = float(np.sum(w_act * np.abs(e_loc - energy) ** 2).real)
+        diff = np.abs(e_loc - energy)
+        with np.errstate(over="ignore"):
+            variance = float(np.sum(w_act * (diff * diff)).real)
+        if not np.isfinite(variance):
+            variance = float(np.finfo(np.float64).max)
 
         o_mean = np.sum(w_act[:, None] * o_mat, axis=0)  # (P,)
         delta_o = o_mat - o_mean[None, :]  # (B_act, P)
@@ -850,23 +930,27 @@ class QuantumVMCSolver:
     # Optimization Step & Full VMC Solve Loop
 
     def _compute_update(self, qgt: np.ndarray, force: np.ndarray, diag_shift: float) -> np.ndarray:
+        f_scale = float(np.max(np.abs(force))) if force.size else 0.0
+        if f_scale == 0.0:
+            return np.zeros_like(force)
+        f_scaled = force / f_scale
         if self.optimizer == "sgd":
-            delta = force.copy()
+            u = f_scaled.copy()
         else:
             p = qgt.shape[0]
             reg_qgt = qgt + diag_shift * np.eye(p, dtype=np.complex128)
             try:
-                delta = np.linalg.solve(reg_qgt, force)
+                u = np.linalg.solve(reg_qgt, f_scaled)
             except np.linalg.LinAlgError:
-                delta, *_ = np.linalg.lstsq(reg_qgt, force, rcond=1e-10)
-            if not np.all(np.isfinite(delta)):
-                delta, *_ = np.linalg.lstsq(reg_qgt, force, rcond=1e-8)
+                u, *_ = np.linalg.lstsq(reg_qgt, f_scaled, rcond=1e-10)
+            if not np.all(np.isfinite(u)):
+                u, *_ = np.linalg.lstsq(reg_qgt, f_scaled, rcond=1e-8)
 
-        if self.max_step_norm is not None:
-            norm = float(np.linalg.norm(delta))
-            if norm > self.max_step_norm and norm > 0.0:
-                delta = delta * (self.max_step_norm / norm)
-        return delta
+        u_norm = _safe_norm(u)
+        if self.max_step_norm is not None and u_norm > 0.0:
+            if f_scale > self.max_step_norm / u_norm:
+                return u * (self.max_step_norm / u_norm)
+        return u * f_scale
 
     def step(
         self,
@@ -891,23 +975,7 @@ class QuantumVMCSolver:
 
         if self.sampler == "exact":
             assert self._all_spins is not None
-            lp = self.wavefunction.log_psi(self._all_spins)
-            log_prob = 2.0 * lp.real
-            max_lp = float(np.max(log_prob))
-            if not np.isfinite(max_lp):
-                raise ValidationError(
-                    "Wavefunction has zero or non-finite norm over all spin states."
-                )
-            weights = np.exp(log_prob - max_lp)
-            w_sum = float(np.sum(weights))
-            if not np.isfinite(w_sum) or w_sum <= 0.0:
-                raise ValidationError(
-                    "Wavefunction has zero or non-finite norm over all spin states."
-                )
-            weights /= w_sum
-            qgt, force, energy, variance = self.compute_qgt_and_force(
-                self._all_spins, weights=weights
-            )
+            qgt, force, energy, variance = self._exact_qgt_and_force()
             energy_error = 0.0
             acceptance_rate = None
         else:
@@ -915,7 +983,7 @@ class QuantumVMCSolver:
             qgt, force, energy, variance = self.compute_qgt_and_force(samples)
             energy_error = float(np.sqrt(variance / samples.shape[0]))
 
-        grad_norm = float(np.linalg.norm(force))
+        grad_norm = _safe_norm(force)
         delta = self._compute_update(qgt, force, shift)
         new_params = self.wavefunction.parameters - lr * delta
         self.wavefunction.set_parameters(new_params)

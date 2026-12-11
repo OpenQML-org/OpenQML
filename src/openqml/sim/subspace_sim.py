@@ -29,6 +29,7 @@ _DIAG_1Q_GATES = frozenset({"id", "i", "z", "s", "sdg", "t", "tdg", "rz", "p"})
 _DIAG_2Q_GATES = frozenset({"cz", "cp", "rzz"})
 _HOP_2Q_GATES = frozenset({"swap", "iswap", "xx_plus_yy", "givens"})
 _SUPPORTED_SUBSPACE_GATES = _DIAG_1Q_GATES | _DIAG_2Q_GATES | _HOP_2Q_GATES | {"unitary", "barrier"}
+_UNSET = object()
 
 
 def _popcount_u64(x: np.ndarray) -> np.ndarray:
@@ -527,18 +528,19 @@ class CheckpointStatevectorSimulator:
             )
         resolved = _normalize_scalar_bindings(circuit, bindings)
         ops = _TensorOps()
-        state = np.zeros((1 << circuit.num_qubits,), dtype=np.dtype(self.config.dtype))
+        cdtype = np.dtype(self.config.dtype)
+        state = np.zeros((1 << circuit.num_qubits,), dtype=cdtype)
         state[0] = 1.0
         for op in circuit.operations:
             if op.name == "barrier":
                 continue
             matrix = _gate_matrix(
                 op.name, [p.evaluate(resolved) for p in op.params], ops, op.matrix
-            )
+            ).astype(state.dtype, copy=False)
             state = _apply_matrix(state, matrix, op.qubits, circuit.num_qubits, ops)
         gp = float(circuit.global_phase.evaluate(resolved))
         if gp != 0.0:
-            state *= np.exp(1j * gp)
+            state *= cdtype.type(np.exp(1j * gp))
         return state
 
     def adjoint_vjp_checkpointed(
@@ -546,7 +548,7 @@ class CheckpointStatevectorSimulator:
         circuit: Circuit,
         observable,
         bindings,
-        segments: int | None = 4,
+        segments: int | None = _UNSET,  # type: ignore[assignment]
         *,
         cotangents=None,
         parameters=None,
@@ -594,7 +596,9 @@ class CheckpointStatevectorSimulator:
 
         ops_list = [op for op in circuit.operations if op.name != "barrier"]
         num_ops = len(ops_list)
-        if segments is None:
+        if segments is _UNSET:
+            seg_count = min(self.config.segments, max(1, num_ops))
+        elif segments is None:
             seg_count = max(1, math.isqrt(num_ops)) if num_ops > 0 else 1
         else:
             integer(segments, "segments", 1)
@@ -633,7 +637,8 @@ class CheckpointStatevectorSimulator:
                     cursor += length
 
         ops = _TensorOps()
-        state = np.zeros((count, 1 << circuit.num_qubits), dtype=np.dtype(self.config.dtype))
+        cdtype = np.dtype(self.config.dtype)
+        state = np.zeros((count, 1 << circuit.num_qubits), dtype=cdtype)
         state[:, 0] = 1.0
 
         # Forward pass: retain only segment-boundary checkpoint states.
@@ -644,7 +649,7 @@ class CheckpointStatevectorSimulator:
                 op = ops_list[k]
                 matrix = _gate_matrix(
                     op.name, [p.evaluate(resolved_bindings) for p in op.params], ops, op.matrix
-                )
+                ).astype(state.dtype, copy=False)
                 state = _apply_matrix(state, matrix, op.qubits, circuit.num_qubits, ops)
 
         self.last_num_checkpoints = len(checkpoints)
@@ -652,7 +657,7 @@ class CheckpointStatevectorSimulator:
         # Peak = remaining checkpoints + recomputed local segment states + costate
         self.last_peak_states = len(checkpoints) + max_seg_len + 1
 
-        costate = _costate(state, obs_tuple, cotangent_arr)
+        costate = _costate(state, obs_tuple, cotangent_arr).astype(cdtype, copy=False)
         del state
 
         # Reverse pass: recompute one segment at a time from its checkpoint.
@@ -663,7 +668,9 @@ class CheckpointStatevectorSimulator:
             for k in range(start, end):
                 op = ops_list[k]
                 params = [p.evaluate(resolved_bindings) for p in op.params]
-                matrix = _gate_matrix(op.name, params, ops, op.matrix)
+                matrix = _gate_matrix(op.name, params, ops, op.matrix).astype(
+                    seg_state.dtype, copy=False
+                )
                 local_matrices.append(matrix)
                 if k + 1 < end:
                     seg_state = _apply_matrix(seg_state, matrix, op.qubits, circuit.num_qubits, ops)

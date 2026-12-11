@@ -142,6 +142,10 @@ def _circuit_has_channels(circuit: Circuit) -> bool:
     return any(op.name in CHANNEL_GATES for op in circuit._unique_operations())
 
 
+def _circuit_requires_density_matrix(circuit: Circuit) -> bool:
+    return circuit.has_effects or circuit.has_runtime_control or _circuit_has_channels(circuit)
+
+
 def _resolve_bipartition(
     n_qubits: int,
     cut: int | None,
@@ -193,9 +197,10 @@ def _extract_pure_state(
     bindings: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, int]:
     if isinstance(state, Circuit):
-        if _circuit_has_channels(state):
+        if _circuit_requires_density_matrix(state):
             raise ValidationError(
-                "Pure-state Schmidt analysis requires a unitary circuit without noise channels; "
+                "Pure-state Schmidt analysis requires a unitary circuit without noise channels, "
+                "non-unitary effects, or dynamic control; "
                 "use QuantumInformationBottleneck for noisy/mixed-state ensembles."
             )
         vec = np.asarray(statevector(state, bindings=bindings), dtype=np.complex128)
@@ -249,7 +254,7 @@ def _extract_density_matrix(
 ) -> tuple[np.ndarray, bool]:
     """Return ``(rho, is_pure_input)`` for a Circuit, statevector, or density matrix."""
     if isinstance(state, Circuit):
-        if _circuit_has_channels(state):
+        if _circuit_requires_density_matrix(state):
             dm = np.asarray(density_matrix(state, bindings=bindings), dtype=np.complex128)
             return _validate_density_matrix(dm), False
         sv = np.asarray(statevector(state, bindings=bindings), dtype=np.complex128)

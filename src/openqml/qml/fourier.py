@@ -87,6 +87,14 @@ def accessible_frequencies(
     Omega = {-R, -R+1, ..., 0, ..., R-1, R} (2R + 1 integer harmonics).
     """
     r = _validate_positive_int(num_encodings, "num_encodings")
+    if (
+        isinstance(tol, (bool, np.bool_))
+        or not isinstance(tol, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(tol))
+        or float(tol) <= 0.0
+    ):
+        raise ValidationError("tol must be a finite positive float.")
+    tol = float(tol)
     eigs = np.asarray(generator_eigenvalues, dtype=np.float64).reshape(-1)
     if eigs.size < 2 or not np.all(np.isfinite(eigs)):
         raise ValidationError("generator_eigenvalues must contain at least 2 finite real values.")
@@ -102,13 +110,28 @@ def accessible_frequencies(
     return np.sort(current)
 
 
-def _count_param_occurrences(circuit: Circuit, param_name: str) -> int:
-    count = 0
+def _effective_frequency_bound(
+    circuit: Circuit,
+    param_name: str,
+    base_bindings: Mapping[str, float],
+) -> int:
+    total_scale = 0.0
+    b0 = dict(base_bindings)
+    b0[param_name] = 0.0
+    b1 = dict(base_bindings)
+    b1[param_name] = 1.0
     for op in circuit.operations:
         for expr in op.params:
             if param_name in getattr(expr, "parameters", ()):
-                count += 1
-    return count
+                if hasattr(expr, "evaluate"):
+                    v0 = float(expr.evaluate(b0))
+                    v1 = float(expr.evaluate(b1))
+                    if not (math.isfinite(v0) and math.isfinite(v1)):
+                        raise ValidationError("Bindings must produce finite parameter values.")
+                    total_scale += abs(v1 - v0)
+                else:
+                    total_scale += 1.0
+    return max(1, int(math.ceil(total_scale - 1e-12)))
 
 
 def quantum_fourier_spectrum(
@@ -137,8 +160,7 @@ def quantum_fourier_spectrum(
         raise ValidationError(f"Missing bindings for non-input parameters: {missing}.")
 
     if max_frequency is None:
-        n_occ = max(1, _count_param_occurrences(circuit, pname))
-        k_max = n_occ
+        k_max = _effective_frequency_bound(circuit, pname, base_bindings)
     else:
         k_max = _validate_positive_int(max_frequency, "max_frequency")
 
@@ -213,15 +235,21 @@ def build_reuploading_circuit(
     """Construct a data re-uploading ansatz with optional trainable frequency scaling.
 
     Returns ``(circuit, input_params, weight_params, frequency_params)`` where:
-    - Each layer l in [0, num_layers) encodes input feature ``x_{q % input_dim}``
-      via ``RY(freq_{l,q} * x_{q % input_dim}, q)`` (or ``RY(x_{q % input_dim}, q)``
-      when ``trainable_frequencies=False``),
+    - Each layer l in [0, num_layers) encodes input feature
+      ``x_{(l * num_qubits + q) % input_dim}`` via
+      ``RY(freq_{l,q} * x_{(l * num_qubits + q) % input_dim}, q)`` (or
+      ``RY(x_{(l * num_qubits + q) % input_dim}, q)`` when ``trainable_frequencies=False``),
     - Followed by trainable local ``RY``/``RZ`` rotations and nearest-neighbor
       entangling gates (``rzz`` or ``cz``).
     """
     n_q = _validate_positive_int(num_qubits, "num_qubits")
     n_l = _validate_positive_int(num_layers, "num_layers")
     n_in = _validate_positive_int(input_dim, "input_dim")
+    if n_l * n_q < n_in:
+        raise ValidationError(
+            f"Total encoding slots (num_layers * num_qubits = {n_l * n_q}) must be >= "
+            f"input_dim ({n_in})."
+        )
     if entangler not in {"rzz", "cz"}:
         raise ValidationError(f"Unsupported entangler {entangler!r}; choose 'rzz' or 'cz'.")
 
@@ -234,7 +262,7 @@ def build_reuploading_circuit(
     for layer in range(n_l):
         # Data re-uploading encoding block
         for q in range(n_q):
-            feat = x_params[q % n_in]
+            feat = x_params[(layer * n_q + q) % n_in]
             if trainable_frequencies:
                 fp = Parameter(f"freq_l{layer}_q{q}")
                 freq_names.append(fp.name)

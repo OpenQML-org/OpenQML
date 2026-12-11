@@ -218,11 +218,10 @@ class MuonOptimizer:
             update_g = ((g / grad_scale) + self.momentum * buf_s) if self.nesterov else buf_s
             buf_s_max = float(np.max(np.abs(buf_s)))
             safe_buf_scale = min(grad_scale, 1e300 / max(buf_s_max, 1.0))
-            self._buf[key] = buf_s * safe_buf_scale
+            next_buf = buf_s * safe_buf_scale
         else:
-            buf = self.momentum * buf + g
-            self._buf[key] = buf
-            update_g = (g + self.momentum * buf) if self.nesterov else buf
+            next_buf = self.momentum * buf + g
+            update_g = (g + self.momentum * next_buf) if self.nesterov else next_buf
 
         if p.ndim == 2 and min(p.shape) >= 2:
             ortho = newton_schulz_orthogonalize(update_g, steps=self.ns_steps, eps=self.eps)
@@ -244,6 +243,7 @@ class MuonOptimizer:
             out = p - self.lr * delta
         if not np.all(np.isfinite(out)):
             raise NumericalError("MuonOptimizer update exceeded finite precision.")
+        self._buf[key] = next_buf
         self.step_count += 1
         return out
 

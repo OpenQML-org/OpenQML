@@ -286,7 +286,7 @@ def _import_structured_qasm(
         for node in tree.statements
         if isinstance(node, ast.IODeclaration)
         and node.io_identifier == ast.IOKeyword.input
-        and isinstance(node.type, ast.FloatType)
+        and isinstance(node.type, (ast.FloatType, ast.AngleType))
     }
     names, nodes, pending = set(), 0, [(tree, 0)]
     while pending:

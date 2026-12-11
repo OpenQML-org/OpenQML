@@ -354,13 +354,11 @@ def _approximation_ratio(energy: float, exact_energy: float, problem_type: str) 
         if abs(exact_energy) < 1e-12:
             return 1.0 if abs(energy) < 1e-12 else 0.0
         return float((-energy) / (-exact_energy))
-    if abs(exact_energy) < 1e-12:
-        return 1.0 if abs(energy) < 1e-12 else float(np.exp(-max(0.0, energy - exact_energy)))
-    return (
-        float(exact_energy / energy)
-        if energy < 0 and exact_energy < 0
-        else float(1.0 / (1.0 + max(0.0, energy - exact_energy) / (abs(exact_energy) + 1e-8)))
-    )
+    if energy <= exact_energy + 1e-12:
+        return 1.0
+    if exact_energy < -1e-12:
+        return float(max(0.0, min(1.0, energy / exact_energy)))
+    return float(1.0 / (1.0 + max(0.0, energy - exact_energy) / max(abs(exact_energy), 1.0)))
 
 
 class QuantumNeuralCOSolver:
@@ -848,7 +846,7 @@ class DifferentiableQUBOLayer:
 
     def _perturbed_stats(
         self, c: np.ndarray, Q_mat: np.ndarray, offset: float = 0.0
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Perturbed-optimizer relaxation via Gumbel/Gaussian noise + exact enumeration."""
         n = c.shape[0]
         X = self._get_table(n)
@@ -868,7 +866,7 @@ class DifferentiableQUBOLayer:
         numer = X_opt.T @ eps
         denom = max(self.n_samples * self.temperature, 1e-300)
         jacobian = np.where(numer == 0.0, 0.0, numer / denom)
-        return x_bar, jacobian, base_energies
+        return x_bar, jacobian, base_energies, best_idx, eps
 
     def forward(
         self,
@@ -902,13 +900,13 @@ class DifferentiableQUBOLayer:
             best_energy = float(energies[best_idx])
             expected_energy = float(np.dot(probs, energies))
         else:
-            x_bar, jac, energies = self._perturbed_stats(c_arr, Q_mat, float(offset))
+            x_bar, jac, energies, sample_idx, _ = self._perturbed_stats(c_arr, Q_mat, float(offset))
             probs = None
             best_idx = int(np.argmin(energies))
             X = self._get_table(n)
             best_bits = X[best_idx].astype(np.int64)
             best_energy = float(energies[best_idx])
-            expected_energy = float(x_bar @ c_arr + x_bar @ Q_mat @ x_bar + offset)
+            expected_energy = float(np.mean(energies[sample_idx]))
 
         return QCOReport(
             best_bitstring=best_bits,
@@ -1034,10 +1032,16 @@ class DifferentiableQUBOLayer:
             eff_temp = max(self.temperature, 1e-300)
             grad_c_pred = np.where(numer == 0.0, 0.0, numer / eff_temp)
         else:
-            e_smooth_under_true = float(x_bar @ c_t + x_bar @ Q_mat @ x_bar + offset)
-            smooth_regret = e_smooth_under_true - e_opt
-            cotangent = c_t + 2.0 * (Q_mat @ x_bar)
-            grad_c_pred = rep_pred.jacobian.T @ cotangent
+            _, _, _, sample_idx, eps = self._perturbed_stats(c_p, Q_mat, float(offset))
+            X = self._get_table(n)
+            e_true_all = X @ c_t + np.einsum("bi,ij,bj->b", X, Q_mat, X) + offset
+            e_true_samples = e_true_all[sample_idx]
+            e_expected_true = float(np.mean(e_true_samples))
+            smooth_regret = e_expected_true - e_opt
+            centered_e = e_true_samples - e_expected_true
+            numer = centered_e @ eps
+            denom = max(self.n_samples * self.temperature, 1e-300)
+            grad_c_pred = np.where(numer == 0.0, 0.0, numer / denom)
 
         return discrete_regret, smooth_regret, grad_c_pred
 

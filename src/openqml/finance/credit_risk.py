@@ -155,6 +155,13 @@ def build_vasicek_credit_circuit(
     n_z = int(factor_qubits)
     if n_z < 1 or n_z > 6:
         raise ValidationError(f"factor_qubits must be in [1, 6]; got {n_z}.")
+    if (
+        isinstance(z_max, (bool, np.bool_))
+        or not isinstance(z_max, (int, float, np.number))
+        or not math.isfinite(float(z_max))
+        or float(z_max) <= 0.0
+    ):
+        raise ValidationError(f"z_max must be a finite positive real number; got {z_max!r}.")
     obs_list = list(obligors)
     if not obs_list:
         raise ValidationError("obligors must be non-empty.")
@@ -218,6 +225,13 @@ class QuantumCreditRiskEstimator:
         obs_list = list(obligors)
         if not obs_list:
             raise ValidationError("obligors must be non-empty.")
+        seen_names: set[str] = set()
+        for ob in obs_list:
+            if not isinstance(ob, Obligor):
+                raise ValidationError("All entries in obligors must be Obligor instances.")
+            if ob.name in seen_names:
+                raise ValidationError(f"Duplicate obligor name {ob.name!r} in portfolio.")
+            seen_names.add(ob.name)
         if isinstance(alpha, (bool, np.bool_)) or not isinstance(alpha, (int, float, np.number)):
             raise ValidationError("alpha must be a finite float in (0, 1).")
         alpha_val = float(alpha)
@@ -359,6 +373,20 @@ class HestonCOSParams:
     r: float = 0.03
     q: float = 0.0
 
+    def __post_init__(self) -> None:
+        for fname in ("v0", "kappa", "theta", "sigma_v", "rho", "r", "q"):
+            val = getattr(self, fname)
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"HestonCOSParams.{fname} must be a finite real number.")
+        if float(self.v0) <= 0.0 or float(self.kappa) <= 0.0 or float(self.theta) <= 0.0:
+            raise ValidationError("v0, kappa, and theta must be strictly positive.")
+        if float(self.sigma_v) < 0.0 or not (-1.0 < float(self.rho) < 1.0):
+            raise ValidationError("sigma_v must be >= 0 and rho must lie in (-1, 1).")
+
 
 @dataclass(frozen=True)
 class HestonCOSQuote:
@@ -384,12 +412,33 @@ class HestonCOSPricer:
     def __init__(
         self, params: HestonCOSParams, n_terms: int = 128, truncation_l: float = 12.0
     ) -> None:
+        if not isinstance(params, HestonCOSParams):
+            raise ValidationError("params must be a HestonCOSParams instance.")
+        for fname in ("v0", "kappa", "theta", "sigma_v", "rho", "r", "q"):
+            val = getattr(params, fname)
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"HestonCOSParams.{fname} must be a finite real number.")
         if params.v0 <= 0.0 or params.kappa <= 0.0 or params.theta <= 0.0:
             raise ValidationError("v0, kappa, and theta must be strictly positive.")
         if params.sigma_v < 0.0 or not (-1.0 < params.rho < 1.0):
             raise ValidationError("sigma_v must be >= 0 and rho must lie in (-1, 1).")
-        if n_terms < 16:
-            raise ValidationError("n_terms must be >= 16.")
+        if (
+            isinstance(n_terms, (bool, np.bool_))
+            or not isinstance(n_terms, (int, np.integer))
+            or int(n_terms) < 16
+        ):
+            raise ValidationError("n_terms must be an integer >= 16.")
+        if (
+            isinstance(truncation_l, (bool, np.bool_))
+            or not isinstance(truncation_l, (int, float, np.number))
+            or not math.isfinite(float(truncation_l))
+            or float(truncation_l) <= 0.0
+        ):
+            raise ValidationError("truncation_l must be a finite positive real number.")
         self.params = params
         self.n_terms = int(n_terms)
         self.truncation_l = float(truncation_l)
@@ -424,18 +473,40 @@ class HestonCOSPricer:
 
     def _truncation_bounds(self, x: float, T: float) -> tuple[float, float]:
         p = self.params
-        ek = math.exp(-p.kappa * T)
-        c1 = (p.r - p.q) * T + (1.0 - ek) * (p.theta - p.v0) / (2.0 * p.kappa) - 0.5 * p.theta * T
         sig = p.sigma_v
         sig2 = sig * sig
         k = p.kappa
-        c2 = (1.0 / (8.0 * k**3)) * (
-            sig * T * k * ek * (p.v0 - p.theta) * (8.0 * k * p.rho - 4.0 * sig)
-            + k * p.rho * sig * (1.0 - ek) * (16.0 * p.theta - 8.0 * p.v0)
-            + 2.0 * p.theta * k * T * (-4.0 * k * p.rho * sig + sig2 + 4.0 * k * k)
-            + sig2 * ((p.theta - 2.0 * p.v0) * ek * ek + p.theta * (6.0 * ek - 7.0) + 2.0 * p.v0)
-            + 8.0 * k * k * (p.v0 - p.theta) * (1.0 - ek)
-        )
+        kt = k * T
+        if kt < 1e-3:
+            # Stable Taylor/analytic limit as kappa * T -> 0 to avoid 0/0 cancellation
+            c1 = (
+                (p.r - p.q) * T
+                - 0.5 * p.v0 * T
+                - 0.25 * (p.theta - p.v0) * kt * T * (1.0 - kt / 3.0 + (kt * kt) / 12.0)
+            )
+            c2_0 = p.v0 * T * (1.0 - 0.5 * p.rho * sig * T + (sig2 * T * T) / 12.0)
+            c2_1 = (kt * T / 48.0) * (
+                24.0 * (p.theta - p.v0)
+                + 8.0 * p.rho * sig * T * (2.0 * p.v0 - p.theta)
+                + sig2 * T * T * (p.theta - 4.0 * p.v0)
+            )
+            c2_2 = (kt * kt * T / 240.0) * (
+                40.0 * (p.v0 - p.theta)
+                + 10.0 * p.rho * sig * T * (2.0 * p.theta - 3.0 * p.v0)
+                + sig2 * T * T * (11.0 * p.v0 - 4.0 * p.theta)
+            )
+            c2 = c2_0 + c2_1 + c2_2
+        else:
+            ek = math.exp(-kt)
+            c1 = (p.r - p.q) * T + (1.0 - ek) * (p.theta - p.v0) / (2.0 * k) - 0.5 * p.theta * T
+            c2 = (1.0 / (8.0 * k**3)) * (
+                sig * T * k * ek * (p.v0 - p.theta) * (8.0 * k * p.rho - 4.0 * sig)
+                + k * p.rho * sig * (1.0 - ek) * (16.0 * p.theta - 8.0 * p.v0)
+                + 2.0 * p.theta * k * T * (-4.0 * k * p.rho * sig + sig2 + 4.0 * k * k)
+                + sig2
+                * ((p.theta - 2.0 * p.v0) * ek * ek + p.theta * (4.0 * ek - 5.0) + 2.0 * p.v0)
+                + 8.0 * k * k * (p.v0 - p.theta) * (1.0 - ek)
+            )
         spread = self.truncation_l * math.sqrt(max(abs(c2), 1e-8))
         return x + c1 - spread, x + c1 + spread
 
@@ -464,47 +535,74 @@ class HestonCOSPricer:
         option_type: str = "call",
     ) -> HestonCOSQuote:
         """Price a European call or put and compute exact analytical COS Delta, Gamma, and Vega."""
-        if spot <= 0.0 or strike <= 0.0 or maturity <= 0.0:
-            raise ValidationError("spot, strike, and maturity must be strictly positive.")
+        for fname, val in (("spot", spot), ("strike", strike), ("maturity", maturity)):
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+                or float(val) <= 0.0
+            ):
+                raise ValidationError(f"{fname} must be a finite strictly positive real number.")
+        spot_f = float(spot)
+        strike_f = float(strike)
+        maturity_f = float(maturity)
         opt = option_type.lower().strip()
         if opt not in ("call", "put"):
             raise ValidationError("option_type must be 'call' or 'put'.")
 
-        x = math.log(spot / strike)
-        a, b = self._truncation_bounds(x, maturity)
+        x = math.log(spot_f / strike_f)
+        a, b = self._truncation_bounds(x, maturity_f)
         k_idx = np.arange(self.n_terms, dtype=np.float64)
         u = k_idx * (math.pi / (b - a))
 
-        # Bounded put COS expansion on [a, 0] (Fang & Oosterlee 2008 Remark 3.1) avoids
-        # exp(b) amplification at large b and guarantees machine-precision put-call parity.
-        chi, psi = self._chi_psi(k_idx, a, b, a, 0.0)
-        v_k = (2.0 / (b - a)) * strike * (-chi + psi)
+        # Bounded put COS expansion on [a, min(b, 0)] (Fang & Oosterlee 2008 Remark 3.1) avoids
+        # exp(b) amplification and handles regimes where [a, b] does not straddle 0.
+        if a >= 0.0:
+            v_k = np.zeros_like(k_idx)
+        else:
+            d_upper = min(b, 0.0)
+            chi, psi = self._chi_psi(k_idx, a, b, a, d_upper)
+            v_k = (2.0 / (b - a)) * strike_f * (-chi + psi)
 
-        phi, b_u = self._char_func_and_b(u, maturity)
+        phi, b_u = self._char_func_and_b(u, maturity_f)
         e_phase = np.exp(1j * u * (x - a))
         base = phi * e_phase
 
         weights = np.ones(self.n_terms, dtype=np.float64)
         weights[0] = 0.5
-        disc_r = math.exp(-self.params.r * maturity)
-        disc_q = math.exp(-self.params.q * maturity)
+        disc_r = math.exp(-self.params.r * maturity_f)
+        disc_q = math.exp(-self.params.q * maturity_f)
 
         put_price = float(disc_r * np.sum(weights * np.real(base) * v_k))
-        put_delta = float(disc_r * np.sum(weights * np.real(base * (1j * u)) * v_k) / spot)
+        put_delta = float(disc_r * np.sum(weights * np.real(base * (1j * u)) * v_k) / spot_f)
         gamma_val = float(
-            disc_r * np.sum(weights * np.real(base * (-u * u - 1j * u)) * v_k) / (spot * spot)
+            disc_r * np.sum(weights * np.real(base * (-u * u - 1j * u)) * v_k) / (spot_f * spot_f)
         )
         vega_val = float(
             disc_r * 2.0 * math.sqrt(self.params.v0) * np.sum(weights * np.real(base * b_u) * v_k)
         )
+        if not (
+            math.isfinite(put_price)
+            and math.isfinite(put_delta)
+            and math.isfinite(gamma_val)
+            and math.isfinite(vega_val)
+        ):
+            raise ValidationError("Heston COS evaluation produced non-finite price or Greeks.")
+
+        # Enforce no-arbitrage bounds while preserving exact put-call parity
+        put_lower = max(0.0, strike_f * disc_r - spot_f * disc_q)
+        put_upper = strike_f * disc_r
+        put_price = min(put_upper, max(put_lower, put_price))
+        put_delta = min(0.0, max(-disc_q, put_delta))
+
         if opt == "call":
-            price_val = put_price + spot * disc_q - strike * disc_r
+            price_val = put_price + spot_f * disc_q - strike_f * disc_r
             delta_val = put_delta + disc_q
         else:
             price_val = put_price
             delta_val = put_delta
         return HestonCOSQuote(
-            price=max(0.0, price_val),
+            price=price_val,
             delta=delta_val,
             gamma=gamma_val,
             vega=vega_val,
@@ -545,9 +643,48 @@ class QuantumCVAEngine:
         lgd: float = 0.60,
         wwr_rho: float = 0.35,
     ) -> None:
-        if not (0.0 <= lgd <= 1.0):
+        if not isinstance(heston_params, HestonCOSParams):
+            raise ValidationError("heston_params must be a HestonCOSParams instance.")
+        for fname in ("v0", "kappa", "theta", "sigma_v", "rho", "r", "q"):
+            val = getattr(heston_params, fname)
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"heston_params.{fname} must be a finite real number.")
+        if (
+            float(heston_params.v0) <= 0.0
+            or float(heston_params.kappa) <= 0.0
+            or float(heston_params.theta) <= 0.0
+        ):
+            raise ValidationError("heston_params v0, kappa, and theta must be strictly positive.")
+        if float(heston_params.sigma_v) < 0.0 or not (-1.0 < float(heston_params.rho) < 1.0):
+            raise ValidationError("heston_params sigma_v must be >= 0 and rho must lie in (-1, 1).")
+        for fname, val in (
+            ("counterparty_hazard", counterparty_hazard),
+            ("own_hazard", own_hazard),
+        ):
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                raise ValidationError(f"{fname} must be a finite non-negative real number.")
+        if (
+            isinstance(lgd, (bool, np.bool_))
+            or not isinstance(lgd, (int, float, np.number))
+            or not math.isfinite(float(lgd))
+            or not (0.0 <= float(lgd) <= 1.0)
+        ):
             raise ValidationError("lgd must lie in [0, 1].")
-        if not (-0.99 <= wwr_rho <= 0.99):
+        if (
+            isinstance(wwr_rho, (bool, np.bool_))
+            or not isinstance(wwr_rho, (int, float, np.number))
+            or not math.isfinite(float(wwr_rho))
+            or not (-0.99 <= float(wwr_rho) <= 0.99)
+        ):
             raise ValidationError("wwr_rho must lie in [-0.99, 0.99].")
         self.heston = heston_params
         self.counterparty_hazard = float(counterparty_hazard)
@@ -566,7 +703,22 @@ class QuantumCVAEngine:
         seed: int = 42,
     ) -> CVAResult:
         """Simulate Heston exposure paths and integrate unilateral/bilateral CVA with WWR."""
-        if n_steps < 2 or n_paths < 100:
+        for fname, val in (("spot", spot), ("strike", strike), ("maturity", maturity)):
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+                or float(val) <= 0.0
+            ):
+                raise ValidationError(f"{fname} must be a finite strictly positive real number.")
+        if (
+            isinstance(n_steps, (bool, np.bool_))
+            or not isinstance(n_steps, (int, np.integer))
+            or isinstance(n_paths, (bool, np.bool_))
+            or not isinstance(n_paths, (int, np.integer))
+            or int(n_steps) < 2
+            or int(n_paths) < 100
+        ):
             raise ValidationError("n_steps must be >= 2 and n_paths >= 100.")
         rng = np.random.default_rng(seed)
         p = self.heston
@@ -600,10 +752,9 @@ class QuantumCVAEngine:
             )
             z_cum += z1 * sqrt_dt
 
-            # Forward-value proxy MTM = S_t - K * exp(-r*(T - t)) (forward / swap-like linear
-            # exposure)
+            # Forward-value proxy MTM = S_t * exp(-q*(T - t)) - K * exp(-r*(T - t))
             rem = max(0.0, float(maturity) - t_cur)
-            mtm = s - float(strike) * math.exp(-p.r * rem)
+            mtm = s * math.exp(-p.q * rem) - float(strike) * math.exp(-p.r * rem)
             pos_exp = np.maximum(mtm, 0.0)
             neg_exp = np.maximum(-mtm, 0.0)
 

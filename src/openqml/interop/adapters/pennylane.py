@@ -258,7 +258,7 @@ def from_pennylane(
                 is_negated = len(true_keys) != 1
                 key = false_keys[0] if is_negated else true_keys[0]
                 bits = tuple(meas_map[m] for m in meas_list)
-                val = sum((int(b) & 1) << idx for idx, b in enumerate(reversed(key)))
+                val = sum((int(b) & 1) << idx for idx, b in enumerate(key))
                 cond = ClassicalCondition(bits=bits, value=val)
                 body_circ = from_pennylane(
                     qml.tape.QuantumScript([getattr(op, "then_op", getattr(op, "base", None))], []),

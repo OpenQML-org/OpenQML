@@ -94,6 +94,7 @@ class SubcircuitSpec:
     final_qubits: dict[int, int] = field(default_factory=dict)
     measure_signs: tuple[int, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    local_to_global: dict[int, int] = field(default_factory=dict)
 
     @property
     def num_qubits(self) -> int:
@@ -308,9 +309,11 @@ def _build_wire_partition_data(
         for op_idx in op_list:
             op_to_part[op_idx] = p_id
 
-    # Trace each global qubit across operations in circuit order
+    # Trace each global qubit across operations in circuit order (barriers are no-ops)
     qubit_ops: dict[int, list[tuple[int, int]]] = {q: [] for q in range(circuit.num_qubits)}
     for op_idx, op in enumerate(circuit.operations):
+        if op.name == "barrier":
+            continue
         p_id = op_to_part[op_idx]
         for q in op.qubits:
             qubit_ops[q].append((op_idx, p_id))
@@ -401,7 +404,9 @@ def _evaluate_wire_partition_cost(
     """Return (num_cuts, max_qubits, size_diff) or None if any partition is empty or >= n qubits."""
     n = circuit.num_qubits
     counts = [0, 0]
-    for p in op_to_part:
+    for op_idx, p in enumerate(op_to_part):
+        if circuit.operations[op_idx].name == "barrier":
+            continue
         counts[p] += 1
     if counts[0] == 0 or counts[1] == 0:
         return None
@@ -411,6 +416,8 @@ def _evaluate_wire_partition_cost(
     for q in range(n):
         last_p = None
         for op_idx, op in enumerate(circuit.operations):
+            if op.name == "barrier":
+                continue
             if q in op.qubits:
                 p = op_to_part[op_idx]
                 if last_p is None:
@@ -430,7 +437,7 @@ def _auto_bisect_wire_cut(circuit: Circuit) -> tuple[tuple[int, ...], ...]:
     """Find a bisection of circuit operations minimizing cut wires with max_qubits < n."""
     n = circuit.num_qubits
     m = len(circuit.operations)
-    if m < 2:
+    if sum(1 for op in circuit.operations if op.name != "barrier") < 2:
         raise ValidationError("Automatic wire cutting requires at least 2 operations to bisect.")
 
     best_score: tuple[int, int, int] | None = None
@@ -449,9 +456,11 @@ def _auto_bisect_wire_cut(circuit: Circuit) -> tuple[tuple[int, ...], ...]:
         consider(assign)
 
     # 2. Check qubit-component / balanced qubit-guided bisections
-    # Build qubit adjacency
+    # Build qubit adjacency (barriers do not entangle qubits)
     adj: dict[int, set[int]] = {q: set() for q in range(n)}
     for op in circuit.operations:
+        if op.name == "barrier":
+            continue
         for i in range(len(op.qubits)):
             for j in range(i + 1, len(op.qubits)):
                 a, b = op.qubits[i], op.qubits[j]
@@ -487,7 +496,7 @@ def _auto_bisect_wire_cut(circuit: Circuit) -> tuple[tuple[int, ...], ...]:
                 c0 += len(comp)
             else:
                 c1 += len(comp)
-        assign = [q_part[op.qubits[0]] for op in circuit.operations]
+        assign = [q_part[op.qubits[0]] if op.qubits else 0 for op in circuit.operations]
         consider(assign)
     else:
         # BFS-based qubit bisection + local refinement
@@ -551,7 +560,7 @@ def _partitions_from_cut_wires(circuit: Circuit, cut_wires: Any) -> tuple[tuple[
 
     m = len(circuit.operations)
     n = circuit.num_qubits
-    cut_edges_set: set[tuple[int, int]] = set()  # (prev_op_idx, next_op_idx)
+    cut_edges_set: set[tuple[int, int, int]] = set()  # (qubit, prev_op_idx, next_op_idx)
 
     if all(isinstance(x, int) and not isinstance(x, bool) for x in items):
         # User supplied qubit indices to cut: find optimal cut points on those qubits
@@ -562,6 +571,8 @@ def _partitions_from_cut_wires(circuit: Circuit, cut_wires: Any) -> tuple[tuple[
         # Try splitting at every occurrence of target_qubits
         qubit_positions: dict[int, list[int]] = {q: [] for q in target_qubits}
         for idx, op in enumerate(circuit.operations):
+            if op.name == "barrier":
+                continue
             for q in op.qubits:
                 if q in target_qubits:
                     qubit_positions[q].append(idx)
@@ -571,9 +582,9 @@ def _partitions_from_cut_wires(circuit: Circuit, cut_wires: Any) -> tuple[tuple[
                     f"Qubit {q} participates in fewer than 2 operations and cannot be cut."
                 )
         # Pick midpoint cut on each target qubit
-        for pos in qubit_positions.values():
+        for q, pos in qubit_positions.items():
             mid = len(pos) // 2
-            cut_edges_set.add((pos[mid - 1], pos[mid]))
+            cut_edges_set.add((q, pos[mid - 1], pos[mid]))
     else:
         for item in items:
             if (
@@ -593,23 +604,35 @@ def _partitions_from_cut_wires(circuit: Circuit, cut_wires: Any) -> tuple[tuple[
                 raise ValidationError(f"Cut op_index {op_idx} must satisfy 0 < op_index < {m}.")
             # Find the last op on q strictly before op_idx and first op on q at/after op_idx
             prev_op = max(
-                (i for i in range(op_idx) if q in circuit.operations[i].qubits), default=None
+                (
+                    i
+                    for i in range(op_idx)
+                    if circuit.operations[i].name != "barrier" and q in circuit.operations[i].qubits
+                ),
+                default=None,
             )
             next_op = min(
-                (i for i in range(op_idx, m) if q in circuit.operations[i].qubits), default=None
+                (
+                    i
+                    for i in range(op_idx, m)
+                    if circuit.operations[i].name != "barrier" and q in circuit.operations[i].qubits
+                ),
+                default=None,
             )
             if prev_op is None or next_op is None:
                 raise ValidationError(
                     f"No wire segment on qubit {q} crosses operation index {op_idx}."
                 )
-            cut_edges_set.add((prev_op, next_op))
+            cut_edges_set.add((q, prev_op, next_op))
 
     # Build undirected graph of operations with cut_edges_set removed
     adj: list[list[int]] = [[] for _ in range(m)]
     for q in range(n):
-        q_ops = [i for i, op in enumerate(circuit.operations) if q in op.qubits]
+        q_ops = [
+            i for i, op in enumerate(circuit.operations) if op.name != "barrier" and q in op.qubits
+        ]
         for a, b in zip(q_ops, q_ops[1:], strict=False):
-            if (a, b) not in cut_edges_set:
+            if (q, a, b) not in cut_edges_set:
                 adj[a].append(b)
                 adj[b].append(a)
 
@@ -696,6 +719,8 @@ def _build_wire_subcircuit(
 
     for op_idx in op_indices:
         orig_op = original.operations[op_idx]
+        if orig_op.name == "barrier":
+            continue
         local_qubits = tuple(seg_by_op[(op_idx, q)] for q in orig_op.qubits)
         ops.append(
             Operation(
@@ -941,6 +966,7 @@ class CircuitCutter:
                 raise ValidationError(f"Partition {p_id} has no active qubits.")
             circ = _build_wire_subcircuit(circuit, p_id, segs, wire_data.partition_ops[p_id], {})
             qmap = {seg.global_qubit: seg.local_qubit for seg in segs}
+            local_to_global = {seg.local_qubit: seg.global_qubit for seg in segs}
             in_cuts = tuple(seg.local_qubit for seg in segs if seg.incoming_cut is not None)
             out_cuts = tuple(seg.local_qubit for seg in segs if seg.outgoing_cut is not None)
             final_q = {
@@ -956,6 +982,7 @@ class CircuitCutter:
                     input_cut_wires=in_cuts,
                     output_cut_wires=out_cuts,
                     final_qubits=final_q,
+                    local_to_global=local_to_global,
                 )
             )
 
@@ -1078,6 +1105,7 @@ class CircuitCutter:
             for p_id, q_tuple in enumerate(qubit_partitions):
                 sub_circ = Circuit(len(q_tuple), part_ops[p_id], num_clbits=part_clbits[p_id])
                 qmap = {g_q: q_to_local[g_q] for g_q in q_tuple}
+                local_to_global = {q_to_local[g_q]: g_q for g_q in q_tuple}
                 specs.append(
                     SubcircuitSpec(
                         subcircuit_id=p_id,
@@ -1085,6 +1113,7 @@ class CircuitCutter:
                         qubit_map=qmap,
                         final_qubits=qmap,
                         measure_signs=tuple(part_signs[p_id]),
+                        local_to_global=local_to_global,
                     )
                 )
             gate_terms.append(

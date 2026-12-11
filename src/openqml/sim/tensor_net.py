@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -684,7 +685,21 @@ class TensorNetworkSimulator:
                 "SparseHamiltonian."
             )
         resolved = _normalize_scalar_bindings(circuit, bindings)
+        gp_val = float(circuit.global_phase.evaluate(resolved))
+        if not math.isfinite(gp_val):
+            raise ValidationError("Circuit global_phase evaluated to a non-finite value.")
         ops_list = [op for op in circuit.operations if op.name != "barrier"]
+        seen_exprs: set[int] = set()
+        for op in ops_list:
+            for p in op.params:
+                key = id(p)
+                if key not in seen_exprs:
+                    seen_exprs.add(key)
+                    pval = float(p.evaluate(resolved))
+                    if not math.isfinite(pval):
+                        raise ValidationError(
+                            "Circuit gate parameter evaluated to a non-finite value."
+                        )
 
         total = 0.0
         last_rep: TensorNetworkReport | None = None

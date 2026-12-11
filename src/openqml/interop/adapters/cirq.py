@@ -633,11 +633,28 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
             append(destination, gate, controls)
         phase = block.global_phase
         if phase.parameters:
+            if not qubits:
+                raise conversion_error(
+                    "CIRQ_SYMBOLIC_GLOBAL_PHASE",
+                    "Cirq cannot represent a symbolic global phase on a 0-qubit circuit.",
+                )
             sympy = dependency("sympy", "cirq")
-            coefficient = sympy.exp(sympy.I * to_sympy(phase, real_symbols=False))
-        else:
+            angle = to_sympy(phase, real_symbols=False)
+            exponent = angle / sympy.pi
+            # Cirq 1.7's GlobalPhaseGate crashes str(circuit) on symbolic coefficients;
+            # ZPowGate(e, 0) followed by ZPowGate(-e, -1) equals exp(i * pi * e) * I.
+            append(
+                destination,
+                cirq.ZPowGate(exponent=exponent, global_shift=0.0).on(qubits[0]),
+                controls,
+            )
+            append(
+                destination,
+                cirq.ZPowGate(exponent=-exponent, global_shift=-1.0).on(qubits[0]),
+                controls,
+            )
+        elif phase.constant:
             coefficient = np.exp(1j * phase.constant)
-        if phase.parameters or phase.constant:
             append(destination, cirq.global_phase_operation(coefficient), controls)
 
     emit(circuit, native, top=True)

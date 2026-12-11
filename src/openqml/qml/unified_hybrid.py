@@ -12,6 +12,7 @@ frameworks raise `MissingDependencyError` when their factory/layer is invoked.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable, Sequence
 from functools import lru_cache
@@ -210,6 +211,7 @@ class UnifiedHybridLayer:
             ):
                 raise ValidationError(f"seed must be a non-negative integer or None, got {seed!r}.")
             seed = int(seed)
+        self._has_explicit_init_weights = init_weights is not None
         if init_weights is None:
             rng = np.random.default_rng(seed)
             self.init_weights = rng.uniform(-0.1, 0.1, size=self.num_weights).astype(np.float64)
@@ -475,11 +477,13 @@ def _reconstruct_torch_quantum_module(
     weights_np: np.ndarray,
     dtype_name: str,
     training: bool,
+    requires_grad: bool = True,
 ) -> Any:
     """Top-level pickle reconstructor for `_TorchQuantumModule`."""
     torch = _import_torch()
     dtype = getattr(torch, dtype_name, torch.float64)
     mod = TorchQuantumLayer(hybrid_layer, init_weights=weights_np, dtype=dtype)
+    mod.weights.requires_grad_(bool(requires_grad))
     mod.train(training)
     return mod
 
@@ -502,13 +506,9 @@ def _get_torch_layer_class() -> type:
                 )
             if not isinstance(weights, torch.Tensor) or not weights.is_floating_point():
                 raise ValidationError("Layer weights must be a floating-point torch.Tensor.")
-            if (
-                inputs.ndim < 1
-                or inputs.numel() == 0
-                or inputs.shape[-1] != hybrid_layer.num_inputs
-            ):
+            if inputs.ndim < 1 or inputs.shape[-1] != hybrid_layer.num_inputs:
                 raise ValidationError(
-                    f"Expected non-empty input tensor of shape (..., {hybrid_layer.num_inputs}); "
+                    f"Expected input tensor of shape (..., {hybrid_layer.num_inputs}); "
                     f"got shape {tuple(inputs.shape)}."
                 )
             if weights.ndim < 1 or weights.shape[-1] != hybrid_layer.num_weights:
@@ -525,6 +525,16 @@ def _get_torch_layer_class() -> type:
             x_c = inputs.to(dtype=compute_dtype)
             w_c = weights.to(dtype=compute_dtype)
             batch_shape = torch.broadcast_shapes(w_c.shape[:-1], x_c.shape[:-1])
+            if math.prod(batch_shape) == 0:
+                return (
+                    torch.zeros(
+                        (*batch_shape, hybrid_layer.num_outputs),
+                        dtype=compute_dtype,
+                        device=x_c.device,
+                    )
+                    + (x_c * 0).square().sum()
+                    + (w_c * 0).square().sum()
+                ).to(dtype=output_dtype)
             bindings = {name: x_c[..., i] for i, name in enumerate(hybrid_layer.input_parameters)}
             for j, name in enumerate(hybrid_layer.weight_parameters):
                 bindings[name] = w_c[..., j]
@@ -557,11 +567,17 @@ def _get_torch_layer_class() -> type:
                     raise ValidationError("hybrid_layer must be a UnifiedHybridLayer instance.")
                 self.hybrid_layer = hybrid_layer
                 target_dtype = torch.float64 if dtype is None else dtype
-                w_init = (
-                    hybrid_layer.init_weights
-                    if init_weights is None
-                    else np.asarray(init_weights, dtype=np.float64).reshape(-1)
-                )
+                if init_weights is None:
+                    w_init = hybrid_layer.init_weights
+                else:
+                    w_init = np.asarray(init_weights, dtype=np.float64).reshape(-1)
+                    if w_init.shape != (hybrid_layer.num_weights,):
+                        raise ValidationError(
+                            f"init_weights must have {hybrid_layer.num_weights} elements; "
+                            f"got shape {w_init.shape}."
+                        )
+                    if not np.isfinite(w_init).all():
+                        raise ValidationError("init_weights contains NaN or Inf values.")
                 self.weights = torch.nn.Parameter(
                     torch.tensor(w_init, dtype=target_dtype, device=device)
                 )
@@ -575,7 +591,13 @@ def _get_torch_layer_class() -> type:
                 dtype_name = str(self.weights.dtype).replace("torch.", "")
                 return (
                     _reconstruct_torch_quantum_module,
-                    (self.hybrid_layer, w_np, dtype_name, bool(self.training)),
+                    (
+                        self.hybrid_layer,
+                        w_np,
+                        dtype_name,
+                        bool(self.training),
+                        bool(self.weights.requires_grad),
+                    ),
                 )
 
             def extra_repr(self) -> str:
@@ -623,35 +645,25 @@ def jax_quantum_apply(hybrid_layer: UnifiedHybridLayer) -> Callable[[Any, Any], 
                 f"Expected input tensor of shape (..., {hybrid_layer.num_inputs}); got {x.shape}."
             )
         out_dtype = x.dtype
-        compute_dtype = (
-            jnp.float32
-            if out_dtype in (jnp.float16, jnp.bfloat16) or w.dtype in (jnp.float16, jnp.bfloat16)
-            else jnp.result_type(w.dtype, x.dtype)
-        )
+        compute_dtype = jnp.result_type(w.dtype, x.dtype, jnp.float32)
         x_c = x.astype(compute_dtype)
         w_c = w.astype(compute_dtype)
-        batch_shape = x_c.shape[:-1]
-        if w_c.ndim == 1:
-            if w_c.shape[0] != hybrid_layer.num_weights:
-                raise ValidationError(
-                    f"Expected weights of length {hybrid_layer.num_weights}; got {w_c.shape}."
-                )
-        elif w_c.ndim == 2:
-            if (
-                x_c.ndim != 2
-                or w_c.shape[0] != x_c.shape[0]
-                or w_c.shape[1] != hybrid_layer.num_weights
-            ):
-                raise ValidationError(
-                    f"Expected weights of shape ({x_c.shape[0]}, "
-                    f"{hybrid_layer.num_weights}); got {w_c.shape}."
-                )
-        else:
-            raise ValidationError(f"Expected 1D or 2D weights; got shape {w_c.shape}.")
+        if w_c.ndim < 1 or w_c.shape[-1] != hybrid_layer.num_weights:
+            raise ValidationError(
+                f"Expected weight tensor of shape (..., {hybrid_layer.num_weights}); "
+                f"got shape {w_c.shape}."
+            )
+        try:
+            batch_shape = jnp.broadcast_shapes(w_c.shape[:-1], x_c.shape[:-1])
+        except ValueError as exc:
+            raise ValidationError(
+                f"Weight batch shape {w_c.shape[:-1]} is not broadcast-compatible "
+                f"with input batch shape {x_c.shape[:-1]}."
+            ) from exc
 
         bindings = {name: x_c[..., i] for i, name in enumerate(hybrid_layer.input_parameters)}
         for j, name in enumerate(hybrid_layer.weight_parameters):
-            bindings[name] = w_c[j] if w_c.ndim == 1 else w_c[:, j]
+            bindings[name] = w_c[..., j]
 
         res = _jax_expectations(
             hybrid_layer.circuit,
@@ -660,6 +672,7 @@ def jax_quantum_apply(hybrid_layer: UnifiedHybridLayer) -> Callable[[Any, Any], 
             backend="jax",
             like=x_c,
             batch_shape=batch_shape,
+            max_memory_mb=hybrid_layer.max_memory_mb,
         )
         return res.astype(out_dtype)
 
@@ -674,7 +687,7 @@ def _get_flax_layer_class() -> type:
         if _FLAX_LAYER_CLS is not None:
             return _FLAX_LAYER_CLS
 
-        nn, _, jnp = _import_flax()
+        nn, jax, jnp = _import_flax()
 
         class _FlaxQuantumModule(nn.Module):
             hybrid_layer: UnifiedHybridLayer
@@ -683,11 +696,15 @@ def _get_flax_layer_class() -> type:
             @nn.compact
             def __call__(self, inputs: Any, *, weights: Any = None) -> Any:
                 if weights is None:
+
+                    def _init_weights(key, shape, dt):
+                        if getattr(self.hybrid_layer, "_has_explicit_init_weights", False):
+                            return jnp.asarray(self.hybrid_layer.init_weights, dtype=dt)
+                        return jax.random.uniform(key, shape, dtype=dt, minval=-0.1, maxval=0.1)
+
                     w = self.param(
                         "weights",
-                        lambda _key, _shape, dt: jnp.asarray(
-                            self.hybrid_layer.init_weights, dtype=dt
-                        ),
+                        _init_weights,
                         (self.hybrid_layer.num_weights,),
                         self.dtype,
                     )

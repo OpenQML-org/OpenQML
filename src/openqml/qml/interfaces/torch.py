@@ -425,11 +425,12 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
 
     def value_and_grad(self, weights, inputs, *, loss_fn=None):
         """Return ``(loss_value, (grad_weights, grad_inputs))`` in a single native autograd pass."""
-        w = weights.detach().requires_grad_(True)
-        x = inputs.detach().requires_grad_(True)
-        out = self.functional(w, x)
-        loss = out.sum() if loss_fn is None else loss_fn(out)
-        gw, gx = torch.autograd.grad(loss, (w, x), create_graph=False)
+        with torch.enable_grad():
+            w = weights.detach().requires_grad_(True)
+            x = inputs.detach().requires_grad_(True)
+            out = self.functional(w, x)
+            loss = out.sum() if loss_fn is None else loss_fn(out)
+            gw, gx = torch.autograd.grad(loss, (w, x), create_graph=False)
         return loss.detach(), (gw, gx)
 
     def hvp(self, weights, inputs, weight_tangent, *, loss_fn=None):
@@ -443,12 +444,13 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
             raise ValidationError("weights and weight_tangent must be torch.Tensor instances.")
         if weight_tangent.shape != weights.shape:
             raise ValidationError("weight_tangent shape must match weights.")
-        w = weights.detach().requires_grad_(True)
-        v = weight_tangent.detach().to(dtype=w.dtype, device=w.device)
-        out = self.functional(w, inputs)
-        loss = out.sum() if loss_fn is None else loss_fn(out)
-        (gw,) = torch.autograd.grad(loss, (w,), create_graph=True)
-        (hv,) = torch.autograd.grad((gw * v).sum(), (w,), create_graph=False)
+        with torch.enable_grad():
+            w = weights.detach().requires_grad_(True)
+            v = weight_tangent.detach().to(dtype=w.dtype, device=w.device)
+            out = self.functional(w, inputs)
+            loss = out.sum() if loss_fn is None else loss_fn(out)
+            (gw,) = torch.autograd.grad(loss, (w,), create_graph=True)
+            (hv,) = torch.autograd.grad((gw * v).sum(), (w,), create_graph=False)
         return hv
 
     def jacobian(self, weights, inputs):
@@ -470,16 +472,17 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
             raise ValidationError("weights and weight_tangent must be torch.Tensor instances.")
         if weight_tangent.shape != weights.shape:
             raise ValidationError("weight_tangent shape must match weights.")
-        w = weights.detach().requires_grad_(True)
-        v = weight_tangent.detach().to(dtype=w.dtype, device=w.device)
-        _, jv = torch.func.jvp(lambda ww: self.functional(ww, inputs), (w,), (v,))
-        out = self.functional(w, inputs)
-        (gn_v,) = torch.autograd.grad(out, (w,), grad_outputs=jv.detach(), create_graph=False)
+        with torch.enable_grad():
+            w = weights.detach().requires_grad_(True)
+            v = weight_tangent.detach().to(dtype=w.dtype, device=w.device)
+            _, jv = torch.func.jvp(lambda ww: self.functional(ww, inputs), (w,), (v,))
+            out = self.functional(w, inputs)
+            (gn_v,) = torch.autograd.grad(out, (w,), grad_outputs=jv.detach(), create_graph=False)
         return gn_v
 
     def hessian(self, weights, inputs, *, loss_fn=None):
         """
-        Compute exact symmetrized ``(P, P)`` Hessian matrix w.r.t. weights via
+        Compute exact symmetrized ``(*w.shape, *w.shape)`` Hessian tensor w.r.t. weights via
         ``torch.func.hessian``.
         """
         if not isinstance(weights, torch.Tensor) or not isinstance(inputs, torch.Tensor):
@@ -491,12 +494,15 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
             return out.sum() if loss_fn is None else loss_fn(out)
 
         h_mat = torch.func.hessian(_scalar)(w)
-        return 0.5 * (h_mat + h_mat.transpose(-1, -2))
+        perm = tuple(range(w.ndim, 2 * w.ndim)) + tuple(range(w.ndim))
+        return 0.5 * (h_mat + h_mat.permute(perm))
 
     def gauss_newton_matrix(self, weights, inputs):
-        """Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(P, P)``."""
+        """
+        Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(N_w, N_w)``.
+        """
         jac = self.jacobian(weights, inputs)
-        n_w = int(weights.shape[-1])
+        n_w = int(weights.numel())
         j_flat = jac.reshape(-1, n_w)
         g_mat = j_flat.T @ j_flat
         return 0.5 * (g_mat + g_mat.T)
@@ -543,7 +549,9 @@ class QuantumAdapter(nn.Module):
     def forward(self, inputs):
         encoded = self.encoder(inputs.to(dtype=self.encoder.weight.dtype))
         quantum = self.quantum(torch.tanh(encoded))
-        return inputs + self.projection(quantum.to(dtype=self.projection.weight.dtype))
+        return (inputs + self.projection(quantum.to(dtype=self.projection.weight.dtype))).to(
+            inputs.dtype
+        )
 
 
 class QuantumConv2d(nn.Module):

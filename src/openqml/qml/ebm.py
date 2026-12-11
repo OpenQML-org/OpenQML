@@ -47,6 +47,17 @@ class PauliTerm:
     pauli: str
     coeff: float = 1.0
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.coeff, (bool, np.bool_))
+            or not isinstance(self.coeff, (int, float, np.integer, np.floating))
+            or not np.isfinite(self.coeff)
+        ):
+            raise ValidationError(
+                f"PauliTerm.coeff must be a finite real number; got {self.coeff!r}."
+            )
+        object.__setattr__(self, "coeff", float(self.coeff))
+
 
 @dataclass
 class QBMTrainingResult:
@@ -152,7 +163,15 @@ class QuantumBoltzmannMachine:
 
         self.observables: list[PauliTerm] = []
         for o in observables or ():
-            term = o if isinstance(o, PauliTerm) else PauliTerm(pauli=o[0], coeff=float(o[1]))
+            term = o if isinstance(o, PauliTerm) else PauliTerm(pauli=o[0], coeff=o[1])
+            if (
+                isinstance(term.coeff, (bool, np.bool_))
+                or not isinstance(term.coeff, (int, float, np.integer, np.floating))
+                or not np.isfinite(term.coeff)
+            ):
+                raise ValidationError(
+                    f"PauliTerm.coeff must be a finite real number; got {term.coeff!r}."
+                )
             if len(term.pauli) != self.n_qubits:
                 raise ValidationError(
                     f"Observable length {len(term.pauli)} != n_qubits={self.n_qubits}."
@@ -249,7 +268,12 @@ class QuantumBoltzmannMachine:
         """Compute F_theta(v) = -1/beta * log Tr(Lambda_v exp(-beta H_theta)) for binary vectors
         v.
         """
-        v_raw = np.asarray(v, dtype=np.float64)
+        v_in = np.asarray(v)
+        if v_in.dtype == np.bool_ or np.iscomplexobj(v_in):
+            raise ValidationError(
+                "free_energy requires real numeric 0/1 visible vectors, not bool or complex."
+            )
+        v_raw = np.asarray(v_in, dtype=np.float64)
         scalar = v_raw.ndim == 1
         if scalar:
             v_raw = v_raw[None, :]
@@ -270,6 +294,66 @@ class QuantumBoltzmannMachine:
         f_v = -(log_Z + np.log(p_v)) / self.beta
         return f_v[0] if scalar else f_v
 
+    def _sample_gibbs_spins(
+        self,
+        n_samples: int,
+        n_sweeps: int | None = None,
+        *,
+        clamped_vis_spins: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Thermal Gibbs sampler returning +/-1 spin arrays for n > 10.
+
+        When ``clamped_vis_spins`` is provided (shape ``(N, n_visible)``), visible
+        spins are held fixed and only hidden spins ``n_visible..n_qubits-1`` are
+        sampled conditioned on the clamped visible configuration.
+        """
+        sweeps = max(10, self.qite_steps) if n_sweeps is None else max(1, int(n_sweeps))
+        if clamped_vis_spins is not None:
+            n_batch = int(clamped_vis_spins.shape[0])
+            s = np.empty((n_batch, self.n_qubits), dtype=np.float64)
+            s[:, : self.n_visible] = clamped_vis_spins
+            if self.n_hidden > 0:
+                s[:, self.n_visible :] = np.where(
+                    self.rng.integers(0, 2, size=(n_batch, self.n_hidden)) == 0, 1.0, -1.0
+                )
+            site_range = range(self.n_visible, self.n_qubits)
+        else:
+            n_batch = int(n_samples)
+            s = np.where(self.rng.integers(0, 2, size=(n_batch, self.n_qubits)) == 0, 1.0, -1.0)
+            site_range = range(self.n_qubits)
+
+        j_sym = self.J + self.J.T
+        diag_terms: list[tuple[float, list[int]]] = []
+        for k, obs in enumerate(self.observables):
+            if all(ch in ("I", "Z") for ch in obs.pauli):
+                z_sites = [idx for idx, ch in enumerate(obs.pauli) if ch == "Z"]
+                if z_sites:
+                    diag_terms.append((float(self.w[k]), z_sites))
+
+        for _ in range(sweeps):
+            for i in site_range:
+                h_i = self.b[i] + s @ j_sym[:, i]
+                for coeff, z_sites in diag_terms:
+                    if i in z_sites:
+                        prod = np.ones(n_batch, dtype=np.float64)
+                        for j in z_sites:
+                            if j != i:
+                                prod *= s[:, j]
+                        h_i = h_i - coeff * prod
+                g_i = float(self.gamma[i])
+                eff = np.hypot(h_i, g_i)
+                safe_eff = np.where(eff > 1e-15, eff, 1.0)
+                mag_z = np.where(eff > 1e-15, (h_i / safe_eff) * np.tanh(self.beta * eff), 0.0)
+                p_plus = np.clip(0.5 * (1.0 + mag_z), 0.0, 1.0)
+                u = self.rng.random(size=n_batch)
+                s[:, i] = np.where(u < p_plus, 1.0, -1.0)
+        return s
+
+    def _sample_gibbs_large_n(self, n_samples: int, n_sweeps: int | None = None) -> np.ndarray:
+        """Thermal Gibbs sampler over spins using model couplings (b, J, gamma, w) for n > 10."""
+        s = self._sample_gibbs_spins(n_samples, n_sweeps=n_sweeps)
+        return (s < 0.0).astype(np.uint8)
+
     def sample(self, n_samples: int) -> np.ndarray:
         """Sample visible bitstrings of shape (n_samples, n_visible) from P_theta(v)."""
         if (
@@ -279,6 +363,9 @@ class QuantumBoltzmannMachine:
         ):
             raise ValidationError("n_samples must be an integer >= 1.")
         n_samples = int(n_samples)
+        if self.n_qubits > self._exact_threshold:
+            full_samples = self._sample_gibbs_large_n(n_samples)
+            return full_samples[:, : self.n_visible]
         _, eigvecs, weights, _ = self.exact_gibbs_state()
         probs = self._visible_probs_from_eig(eigvecs, weights)
         idx = self.rng.choice(1 << self.n_visible, size=n_samples, p=probs)
@@ -288,55 +375,57 @@ class QuantumBoltzmannMachine:
     def _fit_tpq_large_n(
         self,
         data: np.ndarray,
-        p_data: np.ndarray,
-        active_vis: np.ndarray,
+        p_data: np.ndarray | None = None,
+        active_vis: np.ndarray | None = None,
         *,
         epochs: int,
         lr: float,
         l2_reg: float,
     ) -> QBMTrainingResult:
-        """Mean-field / TPQ-sampled clamped vs free expectation training for n_qubits > 10."""
-        # Spin expectations from empirical data on visible qubits (+ mean-field hidden)
+        """Gibbs-sampled clamped vs free expectation training for n_qubits > 10."""
+        del p_data, active_vis
         spins_data = 1.0 - 2.0 * data.astype(np.float64)
         mean_z_vis = np.mean(spins_data, axis=0)
         mean_zz_vis = (spins_data.T @ spins_data) / float(data.shape[0])
         loss_history: list[float] = []
+        n_sweeps = max(5, self.qite_steps // 2)
 
         for _ in range(epochs):
-            # Sample R thermal product/mean-field configurations via Metropolis-like Boltzmann
-            # weights
-            # on visible+hidden spins under current (b, J, gamma)
-            samples = self.rng.integers(0, 2, size=(self.qite_samples, self.n_qubits))
-            s = 1.0 - 2.0 * samples.astype(np.float64)
-            # Energy E(s) = -s @ b - sum_{i<j} J_ij s_i s_j
-            energies = -(s @ self.b) - np.sum((s @ self.J) * s, axis=1)
-            e_min = float(np.min(energies))
-            log_w = -self.beta * (energies - e_min)
-            w = np.exp(log_w - float(logsumexp(log_w)))
-            model_z = w @ s
-            model_zz = (s.T * w[None, :]) @ s
+            s_free = self._sample_gibbs_spins(self.qite_samples, n_sweeps=n_sweeps)
+            model_z = np.mean(s_free, axis=0)
+            model_zz = (s_free.T @ s_free) / float(s_free.shape[0])
 
-            # Pseudo-log-likelihood loss
+            if self.n_hidden > 0:
+                s_clamped = self._sample_gibbs_spins(
+                    spins_data.shape[0],
+                    n_sweeps=n_sweeps,
+                    clamped_vis_spins=spins_data,
+                )
+                clamped_z = np.mean(s_clamped, axis=0)
+                clamped_zz = (s_clamped.T @ s_clamped) / float(s_clamped.shape[0])
+            else:
+                clamped_z = mean_z_vis
+                clamped_zz = mean_zz_vis
+
+            # Pseudo-log-likelihood moment-matching loss
             loss = float(np.mean((model_z[: self.n_visible] - mean_z_vis) ** 2))
             loss_history.append(loss)
 
-            grad_b = np.zeros_like(self.b)
-            grad_b[: self.n_visible] = self.beta * (model_z[: self.n_visible] - mean_z_vis)
-            grad_J = np.zeros_like(self.J)
-            for i in range(self.n_visible):
-                for j in range(i + 1, self.n_visible):
-                    grad_J[i, j] = self.beta * (model_zz[i, j] - mean_zz_vis[i, j])
+            grad_b = self.beta * (model_z - clamped_z)
+            grad_J = np.triu(self.beta * (model_zz - clamped_zz), k=1)
             if l2_reg > 0.0:
-                grad_b += l2_reg * self.b
-                grad_J += l2_reg * self.J
+                # Apply L2 decay only to parameters with active gradients (b and upper-tri J);
+                # gamma and custom observable weights w are untouched in classical Gibbs mode.
+                grad_b = grad_b + l2_reg * self.b
+                grad_J = grad_J + l2_reg * np.triu(self.J, k=1)
             self.b -= lr * np.clip(grad_b, -5.0, 5.0)
             self.J -= lr * np.clip(grad_J, -5.0, 5.0)
 
-        gen = self.rng.integers(0, 2, size=(max(16, data.shape[0]), self.n_visible), dtype=np.uint8)
+        gen = self.sample(max(16, data.shape[0]))
         return QBMTrainingResult(
             loss_history=loss_history,
-            kl_divergence=0.0,
-            free_energy=0.0,
+            kl_divergence=float("nan"),
+            free_energy=float("nan"),
             exact_gibbs_probs=None,
             generated_samples=gen,
             final_params={
@@ -379,12 +468,19 @@ class QuantumBoltzmannMachine:
         epochs = int(epochs)
         lr = float(lr)
         l2_reg = float(l2_reg)
-        data_raw = np.asarray(data_binary, dtype=np.float64)
+        data_in = np.asarray(data_binary)
+        if data_in.dtype == np.bool_ or np.iscomplexobj(data_in):
+            raise ValidationError(
+                "data_binary must be a real numeric 0/1 array, not bool or complex."
+            )
+        data_raw = np.asarray(data_in, dtype=np.float64)
         if data_raw.ndim != 2 or data_raw.shape[1] != self.n_visible or data_raw.shape[0] < 1:
             raise ValidationError(f"data_binary must have shape (N >= 1, {self.n_visible}).")
         if not np.all((data_raw == 0.0) | (data_raw == 1.0)):
             raise ValidationError("data_binary must contain only 0 and 1.")
         data = data_raw.astype(np.int64)
+        if self.n_qubits > self._exact_threshold:
+            return self._fit_tpq_large_n(data, epochs=epochs, lr=lr, l2_reg=l2_reg)
 
         bit_weights = 1 << np.arange(self.n_visible - 1, -1, -1, dtype=np.int64)
         data_idx = data @ bit_weights
@@ -393,10 +489,6 @@ class QuantumBoltzmannMachine:
             data.shape[0]
         )
         active_vis = np.flatnonzero(p_data > 0.0)
-        if self.n_qubits > self._exact_threshold:
-            return self._fit_tpq_large_n(
-                data, p_data, active_vis, epochs=epochs, lr=lr, l2_reg=l2_reg
-            )
 
         n_hid_states = 1 << self.n_hidden
 

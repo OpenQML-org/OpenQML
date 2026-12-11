@@ -757,7 +757,12 @@ def from_openqasm(
             name = symbol.group(1)
             from ..conversion import _QASM_RESERVED
 
-            if name in symbols or name in qregs or name in cregs or name in _QASM_RESERVED:
+            if (
+                name in symbols
+                or name in qregs
+                or name in cregs
+                or name in (_QASM_RESERVED - {"q", "c"})
+            ):
                 raise conversion_error(
                     "PARAMETER_DECLARATION", "Duplicate/reserved parameter.", location
                 )

@@ -122,6 +122,150 @@ def _compute_identity_pairing_ratio(circuit: Any) -> float:
     return float(paired) / float(n_params)
 
 
+_SELF_INVERSE_FIXED_GATES = frozenset(
+    {
+        "x",
+        "y",
+        "z",
+        "h",
+        "cx",
+        "cnot",
+        "cy",
+        "cz",
+        "swap",
+        "ccx",
+        "toffoli",
+        "cswap",
+        "fredkin",
+        "id",
+        "i",
+    }
+)
+_INVERSE_FIXED_GATE_PAIRS = {
+    "s": "sdg",
+    "sdg": "s",
+    "t": "tdg",
+    "tdg": "t",
+    "sx": "sxdg",
+    "sxdg": "sx",
+}
+_NEGATABLE_PARAM_GATES = frozenset(
+    {"rx", "ry", "rz", "p", "phase", "rxx", "ryy", "rzz", "crx", "cry", "crz", "cp", "cphase"}
+)
+
+
+def _match_inverse_ops(
+    op_a: Any,
+    op_b: Any,
+    name_to_idx: dict[str, int],
+    param_counts: dict[str, int],
+) -> tuple[bool, tuple[int, int] | None]:
+    """Check whether op_b is the exact inverse of op_a (up to negating a single free param)."""
+    ga = op_a.name.lower()
+    gb = op_b.name.lower()
+    if tuple(op_a.qubits) != tuple(op_b.qubits):
+        return False, None
+    params_a = tuple(getattr(op_a, "params", ()))
+    params_b = tuple(getattr(op_b, "params", ()))
+    if not params_a and not params_b:
+        if (ga == gb and ga in _SELF_INVERSE_FIXED_GATES) or (
+            _INVERSE_FIXED_GATE_PAIRS.get(ga) == gb
+        ):
+            return True, None
+        return False, None
+    if ga == gb and ga in _NEGATABLE_PARAM_GATES and len(params_a) == 1 and len(params_b) == 1:
+        ea, eb = params_a[0], params_b[0]
+        p_a = tuple(getattr(ea, "parameters", ()))
+        p_b = tuple(getattr(eb, "parameters", ()))
+        if not p_a and not p_b:
+            va = float(ea.evaluate({}))
+            vb = float(eb.evaluate({}))
+            if abs(va + vb) < 1e-12:
+                return True, None
+            return False, None
+        if len(p_a) == 1 and len(p_b) == 1:
+            na, nb = p_a[0], p_b[0]
+            if na != nb and param_counts.get(na, 0) == 1 and param_counts.get(nb, 0) == 1:
+                a0 = float(ea.evaluate({na: 0.0}))
+                b0 = float(eb.evaluate({nb: 0.0}))
+                a1 = float(ea.evaluate({na: 1.0}))
+                am1 = float(ea.evaluate({na: -1.0}))
+                b1 = float(eb.evaluate({nb: 1.0}))
+                bm1 = float(eb.evaluate({nb: -1.0}))
+                if (
+                    abs(a0) < 1e-12
+                    and abs(b0) < 1e-12
+                    and abs(a1 + am1) < 1e-12
+                    and abs(b1 + bm1) < 1e-12
+                    and abs(a1 - b1) < 1e-12
+                    and abs(a1) > 1e-12
+                ):
+                    return True, (name_to_idx[na], name_to_idx[nb])
+    return False, None
+
+
+def _extract_exact_mirror_pairs(
+    circuit: Any,
+    param_names: tuple[str, ...],
+) -> list[tuple[int, int]] | None:
+    """
+    Return exact opposite-sign parameter pairs if the full circuit is inverse-mirror symmetric.
+    """
+    if not hasattr(circuit, "operations"):
+        return None
+    ops = [op for op in circuit.operations if op.name.lower() != "barrier"]
+    m = len(ops)
+    if m == 0 or (m % 2) != 0:
+        return None
+
+    name_to_idx = {name: i for i, name in enumerate(param_names)}
+    param_counts: dict[str, int] = {}
+    for op in ops:
+        for expr in getattr(op, "params", ()):
+            for pname in getattr(expr, "parameters", ()):
+                param_counts[pname] = param_counts.get(pname, 0) + 1
+
+    def _check_block(start: int, half: int) -> list[tuple[int, int]] | None:
+        pairs: list[tuple[int, int]] = []
+        for offset in range(half):
+            ok, pair = _match_inverse_ops(
+                ops[start + offset],
+                ops[start + 2 * half - 1 - offset],
+                name_to_idx,
+                param_counts,
+            )
+            if not ok:
+                return None
+            if pair is not None:
+                pairs.append(pair)
+        return pairs
+
+    # Fast path: single full-circuit inverse-mirror block V V^dagger
+    full_pairs = _check_block(0, m // 2)
+    if full_pairs is not None:
+        return full_pairs
+
+    # General path: partition ops into consecutive exact inverse-mirror blocks V_1 V_1^dagger ...
+    memo: dict[int, list[tuple[int, int]] | None] = {m: []}
+
+    def _solve(pos: int) -> list[tuple[int, int]] | None:
+        if pos in memo:
+            return memo[pos]
+        max_half = (m - pos) // 2
+        for half in range(max_half, 0, -1):
+            block_pairs = _check_block(pos, half)
+            if block_pairs is not None:
+                rest = _solve(pos + 2 * half)
+                if rest is not None:
+                    res = block_pairs + rest
+                    memo[pos] = res
+                    return res
+        memo[pos] = None
+        return None
+
+    return _solve(0)
+
+
 def identity_block_init(
     circuit: Any,
     *,
@@ -147,58 +291,22 @@ def identity_block_init(
     noise_std = float(noise_std)
     rng = _make_rng(seed)
 
-    param_names, records = _param_gate_records(circuit)
+    param_names = tuple(circuit.parameters)
     n_params = len(param_names)
     if n_params == 0:
         return np.empty(0, dtype=np.float64)
     theta = np.zeros(n_params, dtype=np.float64)
-    n_q = max(1, int(getattr(circuit, "num_qubits", 1)))
-    params_per_half = max(1, block_depth * n_q)
 
-    # Pair parameters matching (gate_name, qubits): first try mirrored block, else greedy
-    # same-(gate, qubits) pairs
-    pos = 0
-    while pos + 2 <= len(records):
-        half = min(params_per_half, (len(records) - pos) // 2)
-        if half < 1:
-            break
-        first_half = records[pos : pos + half]
-        second_half = records[pos + half : pos + 2 * half]
-        mirrored = all(
-            (a[1], a[2]) == (b[1], b[2])
-            for a, b in zip(first_half, reversed(second_half), strict=False)
-        )
-        if mirrored:
-            phi = rng.uniform(-math.pi, math.pi, size=half)
-            for j, (p_idx, _, _) in enumerate(first_half):
-                theta[p_idx] = phi[j] + (rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0)
-            for j, (p_idx, _, _) in enumerate(reversed(second_half)):
-                theta[p_idx] = -phi[j] + (rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0)
-            pos += 2 * half
-        else:
-            # Non-mirrored repeating ansatz: pair consecutive occurrences of identical (gate_name,
-            # qubits)
-            used: set[int] = set()
-            by_key: dict[tuple[str, tuple[int, ...]], list[int]] = {}
-            for p_idx, gname, qs in records[pos:]:
-                by_key.setdefault((gname, qs), []).append(p_idx)
-            for key_list in by_key.values():
-                for j in range(0, len(key_list) - 1, 2):
-                    p1, p2 = key_list[j], key_list[j + 1]
-                    val = float(rng.uniform(-math.pi, math.pi))
-                    theta[p1] = val + (rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0)
-                    theta[p2] = -val + (rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0)
-                    used.add(p1)
-                    used.add(p2)
-            for p_idx, _, _ in records[pos:]:
-                if p_idx not in used:
-                    theta[p_idx] = rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0
-            pos = len(records)
-
-    while pos < len(records):
-        p_idx, _, _ = records[pos]
-        theta[p_idx] = rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0
-        pos += 1
+    mirror_pairs = _extract_exact_mirror_pairs(circuit, param_names)
+    if mirror_pairs is not None and len(mirror_pairs) * 2 == n_params:
+        phi = rng.uniform(-math.pi, math.pi, size=len(mirror_pairs))
+        for j, (p1, p2) in enumerate(mirror_pairs):
+            theta[p1] = phi[j] + (rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0)
+            theta[p2] = -phi[j] + (rng.normal(0.0, noise_std) if noise_std > 0.0 else 0.0)
+    else:
+        # Non-mirrored or entangler-separated circuit: fall back to zero + Gaussian noise
+        if noise_std > 0.0:
+            theta = rng.normal(0.0, noise_std, size=n_params).astype(np.float64)
 
     return theta
 

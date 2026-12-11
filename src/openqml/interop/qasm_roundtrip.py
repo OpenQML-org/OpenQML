@@ -67,6 +67,11 @@ _EXPR_HALF_PI = expression(math.pi / 2.0)
 _EXPR_NEG_HALF_PI = expression(-math.pi / 2.0)
 _EXPR_QUARTER_PI = expression(math.pi / 4.0)
 _EXPR_NEG_QUARTER_PI = expression(-math.pi / 4.0)
+_EXPR_EIGHTH_PI = expression(math.pi / 8.0)
+_EXPR_NEG_EIGHTH_PI = expression(-math.pi / 8.0)
+
+_DEFAULT_EXACT_FIDELITY_THRESHOLD = 1.0 - 1e-10
+_DEFAULT_CLIFFORD_T_FIDELITY_THRESHOLD = 1.0 - 1e-3
 
 _TWO_PI = 2.0 * math.pi
 _FOUR_PI = 4.0 * math.pi
@@ -254,73 +259,109 @@ def _is_const_zero(expr: Expression, *, atol: float = 1e-12) -> bool:
     return phase is not None and abs(phase) <= atol
 
 
-def _lower_1q_to_heron(op: Operation) -> list[Operation]:
-    """Exact decomposition of any 1Q gate into ('rz', 'sx', 'x')."""
+def _exact_unitary_phase_delta(
+    u_target: np.ndarray, ops: Sequence[Operation], qubits: tuple[int, ...]
+) -> float:
+    """Return phase delta such that exp(1j * delta) * U(ops) == u_target."""
+    qmap = {q: idx for idx, q in enumerate(qubits)}
+    remapped = tuple(
+        Operation(
+            op.name,
+            tuple(qmap[q] for q in op.qubits),
+            op.params,
+            op.clbits,
+            op.matrix,
+            op.kraus,
+        )
+        for op in ops
+    )
+    u_lowered = _circuit_unitary_tensor(Circuit(len(qubits), operations=remapped))
+    overlap = np.trace(u_target.conj().T @ u_lowered)
+    if abs(overlap) <= 1e-15:
+        return 0.0
+    return float(-np.angle(overlap))
+
+
+def _lower_1q_to_heron(op: Operation) -> tuple[list[Operation], Expression]:
+    """Exact decomposition of any 1Q gate into ('rz', 'sx', 'x') with global phase delta."""
     name = op.name
     q = op.qubits
     p = op.params
     if name == "id":
-        return []
+        return [], _EXPR_ZERO
     if name in _HERON_DIRECT:
-        if name == "rz" and _is_const_zero(p[0]):
-            return []
-        return [op]
+        if name == "rz":
+            ph = _identity_angle_phase(p[0], period=_FOUR_PI)
+            if ph is not None:
+                return [], expression(ph)
+        return [op], _EXPR_ZERO
     if name == "p":
         if _identity_angle_phase(p[0], period=_TWO_PI) is not None:
-            return []
-        return [Operation("rz", q, (p[0],))]
+            return [], _EXPR_ZERO
+        return [Operation("rz", q, (p[0],))], 0.5 * p[0]
     if name == "z":
-        return [Operation("rz", q, (_EXPR_PI,))]
+        return [Operation("rz", q, (_EXPR_PI,))], _EXPR_HALF_PI
     if name == "s":
-        return [Operation("rz", q, (_EXPR_HALF_PI,))]
+        return [Operation("rz", q, (_EXPR_HALF_PI,))], _EXPR_QUARTER_PI
     if name == "sdg":
-        return [Operation("rz", q, (_EXPR_NEG_HALF_PI,))]
+        return [Operation("rz", q, (_EXPR_NEG_HALF_PI,))], _EXPR_NEG_QUARTER_PI
     if name == "t":
-        return [Operation("rz", q, (_EXPR_QUARTER_PI,))]
+        return [Operation("rz", q, (_EXPR_QUARTER_PI,))], _EXPR_EIGHTH_PI
     if name == "tdg":
-        return [Operation("rz", q, (_EXPR_NEG_QUARTER_PI,))]
+        return [Operation("rz", q, (_EXPR_NEG_QUARTER_PI,))], _EXPR_NEG_EIGHTH_PI
     if name == "h":
-        return [
-            Operation("rz", q, (_EXPR_HALF_PI,)),
-            Operation("sx", q),
-            Operation("rz", q, (_EXPR_HALF_PI,)),
-        ]
+        return (
+            [
+                Operation("rz", q, (_EXPR_HALF_PI,)),
+                Operation("sx", q),
+                Operation("rz", q, (_EXPR_HALF_PI,)),
+            ],
+            _EXPR_QUARTER_PI,
+        )
     if name == "y":
-        return [Operation("x", q), Operation("rz", q, (_EXPR_PI,))]
+        return [Operation("x", q), Operation("rz", q, (_EXPR_PI,))], _EXPR_ZERO
     if name == "sxdg":
-        return [Operation("x", q), Operation("sx", q)]
+        return [Operation("x", q), Operation("sx", q)], _EXPR_ZERO
     if name == "rx":
         theta = p[0]
-        if _is_const_zero(theta):
-            return []
-        return [
-            Operation("rz", q, (_EXPR_HALF_PI,)),
-            Operation("sx", q),
-            Operation("rz", q, (theta + _EXPR_PI,)),
-            Operation("sx", q),
-            Operation("rz", q, (_EXPR_HALF_PI,)),
-        ]
+        ph = _identity_angle_phase(theta, period=_FOUR_PI)
+        if ph is not None:
+            return [], expression(ph)
+        return (
+            [
+                Operation("rz", q, (_EXPR_HALF_PI,)),
+                Operation("sx", q),
+                Operation("rz", q, (theta + _EXPR_PI,)),
+                Operation("sx", q),
+                Operation("rz", q, (_EXPR_HALF_PI,)),
+            ],
+            _EXPR_HALF_PI,
+        )
     if name == "ry":
         theta = p[0]
-        if _is_const_zero(theta):
-            return []
-        return [
-            Operation("sx", q),
-            Operation("rz", q, (theta + _EXPR_PI,)),
-            Operation("sx", q),
-            Operation("rz", q, (_EXPR_PI,)),
-        ]
+        ph = _identity_angle_phase(theta, period=_FOUR_PI)
+        if ph is not None:
+            return [], expression(ph)
+        return (
+            [
+                Operation("sx", q),
+                Operation("rz", q, (theta + _EXPR_PI,)),
+                Operation("sx", q),
+                Operation("rz", q, (_EXPR_PI,)),
+            ],
+            _EXPR_HALF_PI,
+        )
     if name == "u":
         theta, phi, lam = p
         if not (theta.parameters or phi.parameters or lam.parameters):
             th = float(theta.evaluate({}))
-            ph = float(phi.evaluate({}))
+            ph_val = float(phi.evaluate({}))
             la = float(lam.evaluate({}))
             c_th = math.cos(0.5 * th)
             s_th = math.sin(0.5 * th)
             e_la = complex(math.cos(la), math.sin(la))
-            e_ph = complex(math.cos(ph), math.sin(ph))
-            e_ph_la = complex(math.cos(ph + la), math.sin(ph + la))
+            e_ph = complex(math.cos(ph_val), math.sin(ph_val))
+            e_ph_la = complex(math.cos(ph_val + la), math.sin(ph_val + la))
             mat = np.array(
                 [
                     [c_th, -e_la * s_th],
@@ -329,64 +370,86 @@ def _lower_1q_to_heron(op: Operation) -> list[Operation]:
                 dtype=np.complex128,
             )
             tmp = _emit_1q_ibm_heron(Circuit(1), 0, mat)
-            return [Operation(sop.name, q, sop.params) for sop in tmp.operations]
-        return [
-            Operation("rz", q, (lam,)),
-            Operation("sx", q),
-            Operation("rz", q, (theta + _EXPR_PI,)),
-            Operation("sx", q),
-            Operation("rz", q, (phi + _EXPR_PI,)),
-        ]
+            delta = _exact_unitary_phase_delta(mat, tmp.operations, (0,))
+            return [Operation(sop.name, q, sop.params) for sop in tmp.operations], expression(delta)
+        return (
+            [
+                Operation("rz", q, (lam,)),
+                Operation("sx", q),
+                Operation("rz", q, (theta + _EXPR_PI,)),
+                Operation("sx", q),
+                Operation("rz", q, (phi + _EXPR_PI,)),
+            ],
+            0.5 * (phi + lam) + _EXPR_HALF_PI,
+        )
     if name == "unitary" and op.matrix is not None:
-        tmp = _emit_1q_ibm_heron(Circuit(1), 0, np.asarray(op.matrix, dtype=np.complex128))
-        return [Operation(sop.name, q, sop.params) for sop in tmp.operations]
+        mat = np.asarray(op.matrix, dtype=np.complex128)
+        tmp = _emit_1q_ibm_heron(Circuit(1), 0, mat)
+        delta = _exact_unitary_phase_delta(mat, tmp.operations, (0,))
+        return [Operation(sop.name, q, sop.params) for sop in tmp.operations], expression(delta)
     raise ValidationError(f"Cannot lower 1Q gate {name!r} into ('rz', 'sx', 'x', 'cx').")
 
 
-def _lower_1q_to_u(op: Operation) -> list[Operation]:
-    """Exact decomposition of any 1Q gate into ('u',)."""
+def _lower_1q_to_u(op: Operation) -> tuple[list[Operation], Expression]:
+    """Exact decomposition of any 1Q gate into ('u',) with global phase delta."""
     name = op.name
     q = op.qubits
     p = op.params
     if name == "id":
-        return []
+        return [], _EXPR_ZERO
     if name == "u":
-        return [op]
-    if name == "rz" or name == "p":
-        if _is_const_zero(p[0]):
-            return []
-        return [Operation("u", q, (_EXPR_ZERO, p[0], _EXPR_ZERO))]
+        return [op], _EXPR_ZERO
+    if name == "p":
+        if _identity_angle_phase(p[0], period=_TWO_PI) is not None:
+            return [], _EXPR_ZERO
+        return [Operation("u", q, (_EXPR_ZERO, p[0], _EXPR_ZERO))], _EXPR_ZERO
+    if name == "rz":
+        ph = _identity_angle_phase(p[0], period=_FOUR_PI)
+        if ph is not None:
+            return [], expression(ph)
+        return [Operation("u", q, (_EXPR_ZERO, p[0], _EXPR_ZERO))], -0.5 * p[0]
     if name == "ry":
-        if _is_const_zero(p[0]):
-            return []
-        return [Operation("u", q, (p[0], _EXPR_ZERO, _EXPR_ZERO))]
+        ph = _identity_angle_phase(p[0], period=_FOUR_PI)
+        if ph is not None:
+            return [], expression(ph)
+        return [Operation("u", q, (p[0], _EXPR_ZERO, _EXPR_ZERO))], _EXPR_ZERO
     if name == "rx":
-        if _is_const_zero(p[0]):
-            return []
-        return [Operation("u", q, (p[0], _EXPR_NEG_HALF_PI, _EXPR_HALF_PI))]
+        ph = _identity_angle_phase(p[0], period=_FOUR_PI)
+        if ph is not None:
+            return [], expression(ph)
+        return [Operation("u", q, (p[0], _EXPR_NEG_HALF_PI, _EXPR_HALF_PI))], _EXPR_ZERO
     if name == "h":
-        return [Operation("u", q, (_EXPR_HALF_PI, _EXPR_ZERO, _EXPR_PI))]
+        return [Operation("u", q, (_EXPR_HALF_PI, _EXPR_ZERO, _EXPR_PI))], _EXPR_ZERO
     if name == "x":
-        return [Operation("u", q, (_EXPR_PI, _EXPR_ZERO, _EXPR_PI))]
+        return [Operation("u", q, (_EXPR_PI, _EXPR_ZERO, _EXPR_PI))], _EXPR_ZERO
     if name == "y":
-        return [Operation("u", q, (_EXPR_PI, _EXPR_HALF_PI, _EXPR_HALF_PI))]
+        return [Operation("u", q, (_EXPR_PI, _EXPR_HALF_PI, _EXPR_HALF_PI))], _EXPR_ZERO
     if name == "z":
-        return [Operation("u", q, (_EXPR_ZERO, _EXPR_PI, _EXPR_ZERO))]
+        return [Operation("u", q, (_EXPR_ZERO, _EXPR_PI, _EXPR_ZERO))], _EXPR_ZERO
     if name == "s":
-        return [Operation("u", q, (_EXPR_ZERO, _EXPR_HALF_PI, _EXPR_ZERO))]
+        return [Operation("u", q, (_EXPR_ZERO, _EXPR_HALF_PI, _EXPR_ZERO))], _EXPR_ZERO
     if name == "sdg":
-        return [Operation("u", q, (_EXPR_ZERO, _EXPR_NEG_HALF_PI, _EXPR_ZERO))]
+        return [Operation("u", q, (_EXPR_ZERO, _EXPR_NEG_HALF_PI, _EXPR_ZERO))], _EXPR_ZERO
     if name == "t":
-        return [Operation("u", q, (_EXPR_ZERO, _EXPR_QUARTER_PI, _EXPR_ZERO))]
+        return [Operation("u", q, (_EXPR_ZERO, _EXPR_QUARTER_PI, _EXPR_ZERO))], _EXPR_ZERO
     if name == "tdg":
-        return [Operation("u", q, (_EXPR_ZERO, _EXPR_NEG_QUARTER_PI, _EXPR_ZERO))]
+        return [Operation("u", q, (_EXPR_ZERO, _EXPR_NEG_QUARTER_PI, _EXPR_ZERO))], _EXPR_ZERO
     if name == "sx":
-        return [Operation("u", q, (_EXPR_HALF_PI, _EXPR_NEG_HALF_PI, _EXPR_HALF_PI))]
+        return (
+            [Operation("u", q, (_EXPR_HALF_PI, _EXPR_NEG_HALF_PI, _EXPR_HALF_PI))],
+            _EXPR_QUARTER_PI,
+        )
     if name == "sxdg":
-        return [Operation("u", q, (_EXPR_NEG_HALF_PI, _EXPR_NEG_HALF_PI, _EXPR_HALF_PI))]
+        return (
+            [Operation("u", q, (_EXPR_NEG_HALF_PI, _EXPR_NEG_HALF_PI, _EXPR_HALF_PI))],
+            _EXPR_NEG_QUARTER_PI,
+        )
     if name == "unitary" and op.matrix is not None:
-        _, beta, gamma, delta = zyz_decompose(np.asarray(op.matrix, dtype=np.complex128))
-        return [Operation("u", q, (expression(gamma), expression(beta), expression(delta)))]
+        alpha, beta, gamma, delta = zyz_decompose(np.asarray(op.matrix, dtype=np.complex128))
+        return (
+            [Operation("u", q, (expression(gamma), expression(beta), expression(delta)))],
+            expression(alpha - 0.5 * (beta + delta)),
+        )
     raise ValidationError(f"Cannot lower 1Q gate {name!r} into ('u3', 'cx').")
 
 
@@ -440,13 +503,14 @@ def _exact_rz_multiple_of_pi_4(
     return ops
 
 
-def _lower_1q_to_hst(op: Operation, synthesizer: Any) -> list[Operation]:
+def _lower_1q_to_hst(op: Operation, synthesizer: Any) -> tuple[list[Operation], Expression]:
     name = op.name
     q = op.qubits
     if name == "id":
-        return []
+        return [], _EXPR_ZERO
     if name in _HST_CLIFFORD_DIRECT:
-        return _map_clifford_t_name(name, q)
+        phase = _EXPR_HALF_PI if name == "y" else _EXPR_ZERO
+        return _map_clifford_t_name(name, q), phase
     for param in op.params:
         if param.parameters:
             raise ValidationError(
@@ -457,33 +521,36 @@ def _lower_1q_to_hst(op: Operation, synthesizer: Any) -> list[Operation]:
     if name == "rz" or name == "p":
         exact = _exact_rz_multiple_of_pi_4(params[0], q)
         if exact is not None:
-            return exact
+            phase = _EXPR_ZERO if name == "p" else expression(-0.5 * params[0])
+            return exact, phase
         gates = synthesizer.synthesize_rz(params[0])
     elif name == "rx":
         exact = _exact_rz_multiple_of_pi_4(params[0], q)
         if exact is not None:
             h_op = Operation("h", q)
-            return [h_op, *exact, h_op]
+            return [h_op, *exact, h_op], expression(-0.5 * params[0])
         gates = synthesizer.synthesize_rx(params[0])
     elif name == "ry":
         exact = _exact_rz_multiple_of_pi_4(params[0], q)
         if exact is not None:
             h_op = Operation("h", q)
-            return [
-                *_map_clifford_t_name("sdg", q),
-                h_op,
-                *exact,
-                h_op,
-                Operation("s", q),
-            ]
+            return (
+                [
+                    *_map_clifford_t_name("sdg", q),
+                    h_op,
+                    *exact,
+                    h_op,
+                    Operation("s", q),
+                ],
+                expression(-0.5 * params[0]),
+            )
         gates = synthesizer.synthesize_ry(params[0])
     elif name == "u":
         theta, phi, lam = op.params
-        return (
-            _lower_1q_to_hst(Operation("rz", q, (lam,)), synthesizer)
-            + _lower_1q_to_hst(Operation("ry", q, (theta,)), synthesizer)
-            + _lower_1q_to_hst(Operation("rz", q, (phi,)), synthesizer)
-        )
+        ops_l, ph_l = _lower_1q_to_hst(Operation("rz", q, (lam,)), synthesizer)
+        ops_t, ph_t = _lower_1q_to_hst(Operation("ry", q, (theta,)), synthesizer)
+        ops_p, ph_p = _lower_1q_to_hst(Operation("rz", q, (phi,)), synthesizer)
+        return ops_l + ops_t + ops_p, ph_l + ph_t + ph_p + 0.5 * (phi + lam)
     elif name == "unitary" and op.matrix is not None:
         gates = synthesizer.synthesize(np.asarray(op.matrix, dtype=np.complex128))
     else:
@@ -492,7 +559,7 @@ def _lower_1q_to_hst(op: Operation, synthesizer: Any) -> list[Operation]:
     out: list[Operation] = []
     for g in gates:
         out.extend(_map_clifford_t_name(g, q))
-    return out
+    return out, _EXPR_ZERO
 
 
 def _merge_adjacent_rz(ops: list[Operation]) -> tuple[list[Operation], float]:
@@ -529,6 +596,7 @@ def _transpile_to_basis_validated(
     basis_set = frozenset(norm_basis)
     lowered_ops: list[Operation] = []
     orig_count = 0
+    phase_delta: Expression = _EXPR_ZERO
     for op in circuit.operations:
         name = op.name
         if name == "barrier":
@@ -538,32 +606,51 @@ def _transpile_to_basis_validated(
             lowered_ops.append(op)
         else:
             l_ops, _ = _lower_operation(op, _INTERMEDIATE_BASIS, atol=1e-12)
+            if name == "unitary" and op.matrix is not None:
+                delta = _exact_unitary_phase_delta(
+                    np.asarray(op.matrix, dtype=np.complex128), l_ops, op.qubits
+                )
+                if abs(delta) > 1e-15:
+                    phase_delta = phase_delta + delta
             lowered_ops.extend(l_ops)
 
     out_ops: list[Operation] = []
-    phase_delta = 0.0
     if basis_set == _HERON_BASIS_SET:
         for op in lowered_ops:
             if op.name == "cx":
                 out_ops.append(op)
             else:
-                out_ops.extend(_lower_1q_to_heron(op))
-        out_ops, phase_delta = _merge_adjacent_rz(out_ops)
+                sub_ops, sub_phase = _lower_1q_to_heron(op)
+                out_ops.extend(sub_ops)
+                if sub_phase.parameters or abs(float(sub_phase.evaluate({}))) > 1e-15:
+                    phase_delta = phase_delta + sub_phase
+        out_ops, merge_phase = _merge_adjacent_rz(out_ops)
+        if abs(merge_phase) > 1e-15:
+            phase_delta = phase_delta + merge_phase
     elif basis_set == _U3_BASIS_SET or basis_set == _U_BASIS_SET:
         for op in lowered_ops:
             if op.name == "cx":
                 out_ops.append(op)
             else:
-                out_ops.extend(_lower_1q_to_u(op))
+                sub_ops, sub_phase = _lower_1q_to_u(op)
+                out_ops.extend(sub_ops)
+                if sub_phase.parameters or abs(float(sub_phase.evaluate({}))) > 1e-15:
+                    phase_delta = phase_delta + sub_phase
     else:
         synthesizer = _get_sk_synthesizer()
         for op in lowered_ops:
             if op.name == "cx":
                 out_ops.append(op)
             else:
-                out_ops.extend(_lower_1q_to_hst(op, synthesizer))
+                sub_ops, sub_phase = _lower_1q_to_hst(op, synthesizer)
+                out_ops.extend(sub_ops)
+                if sub_phase.parameters or abs(float(sub_phase.evaluate({}))) > 1e-15:
+                    phase_delta = phase_delta + sub_phase
 
-    gp = circuit.global_phase + phase_delta if abs(phase_delta) > 1e-15 else circuit.global_phase
+    if phase_delta.parameters or abs(float(phase_delta.evaluate({}))) > 1e-15:
+        gp = circuit.global_phase + phase_delta
+    else:
+        gp = circuit.global_phase
     canonical = Circuit(
         circuit.num_qubits,
         operations=tuple(out_ops),
@@ -648,16 +735,16 @@ def verify_cross_framework_roundtrip(
     *,
     dialects: Sequence[str] = ("openqml", "openqasm3", "qir", "json_ir"),
     basis: Sequence[str] = ("rz", "sx", "x", "cx"),
-    fidelity_threshold: float = 1.0 - 1e-10,
+    fidelity_threshold: float | None = None,
 ) -> RoundtripEquivalenceReport:
-    """Execute full-chain cross-dialect roundtrip and verify process fidelity > 1 - 1e-10."""
+    """Execute full-chain cross-dialect roundtrip and verify process fidelity."""
     _validate_static_unitary_circuit(circuit, context="verify_cross_framework_roundtrip")
     if circuit.num_qubits > _MAX_ROUNDTRIP_UNITARY_QUBITS:
         raise ValidationError(
             f"verify_cross_framework_roundtrip supports at most {_MAX_ROUNDTRIP_UNITARY_QUBITS} "
             f"qubits for dense unitary equivalence verification; got {circuit.num_qubits}."
         )
-    if (
+    if fidelity_threshold is not None and (
         isinstance(fidelity_threshold, bool)
         or not isinstance(fidelity_threshold, (int, float))
         or not math.isfinite(float(fidelity_threshold))
@@ -671,6 +758,17 @@ def verify_cross_framework_roundtrip(
 
     norm_dialects = tuple(_normalize_dialect(d, label="dialects") for d in dialects)
     norm_basis = _normalize_basis(basis)
+    is_approx_basis = frozenset(norm_basis) == _HST_BASIS_SET
+    if fidelity_threshold is None:
+        effective_threshold = (
+            _DEFAULT_CLIFFORD_T_FIDELITY_THRESHOLD
+            if is_approx_basis
+            else _DEFAULT_EXACT_FIDELITY_THRESHOLD
+        )
+        dialect_threshold = _DEFAULT_EXACT_FIDELITY_THRESHOLD
+    else:
+        effective_threshold = float(fidelity_threshold)
+        dialect_threshold = effective_threshold
 
     work = circuit
     if work.parameters:
@@ -682,12 +780,15 @@ def verify_cross_framework_roundtrip(
     canonical, u_ref, u_can = _canonicalize_circuit_impl(work, norm_basis)
     if u_ref is None:
         u_ref = _circuit_unitary_tensor(work)
+    if u_can is None:
+        u_can = _circuit_unitary_tensor(canonical.circuit)
 
-    converter = UniversalConverter(atol=1e-12, fidelity_threshold=fidelity_threshold)
+    converter = UniversalConverter(atol=1e-12, fidelity_threshold=dialect_threshold)
     cur_ir = canonical.circuit
     cur_u = u_can
     step_fidelities: dict[str, float] = {}
     min_fidelity = 1.0
+    min_dialect_preservation = 1.0
 
     for dialect in norm_dialects:
         try:
@@ -712,10 +813,24 @@ def verify_cross_framework_roundtrip(
         step_fidelities[dialect] = f_step
         if f_step < min_fidelity:
             min_fidelity = f_step
+        if is_approx_basis and fidelity_threshold is None:
+            f_pres = _process_fidelity(u_can, u_step)
+            if f_pres < min_dialect_preservation:
+                min_dialect_preservation = f_pres
         cur_ir = reimported
         cur_u = u_step
 
-    is_equiv = bool(math.isfinite(min_fidelity) and min_fidelity > fidelity_threshold)
+    is_equiv = bool(
+        math.isfinite(min_fidelity)
+        and min_fidelity >= effective_threshold
+        and (
+            not (is_approx_basis and fidelity_threshold is None)
+            or (
+                math.isfinite(min_dialect_preservation)
+                and min_dialect_preservation >= dialect_threshold
+            )
+        )
+    )
     return RoundtripEquivalenceReport(
         source_dialect=norm_dialects[0],
         target_dialect=norm_dialects[-1],

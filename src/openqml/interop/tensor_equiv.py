@@ -390,7 +390,7 @@ class CircuitEquivalenceChecker:
             u_b = _circuit_unitary_tensor(bound_b)
 
             tau = np.vdot(u_a, u_b)
-            f_pro = min(1.0, float(abs(tau) / dim))
+            f_pro = min(1.0, float((abs(tau) / dim) ** 2))
             phase = float(np.angle(tau)) if abs(tau) > 1e-15 else 0.0
             delta = u_b - np.exp(1.0j * phase) * u_a
             _, svals, vh = np.linalg.svd(delta, full_matrices=False)

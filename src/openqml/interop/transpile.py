@@ -265,6 +265,18 @@ def kak_decompose(unitary: np.ndarray) -> KAKDecomposition:
     A2, B2 = _so4_to_su2_pair(Q_R.T)
     # Verify exact sign of A1 kron B1 and A2 kron B2 and store exact Cartan coordinates
     # that reconstruct U = exp(i gphase) (A1 kron B1) exp(i(cx XX + cy YY + cz ZZ)) (A2 kron B2)
+    s1 = (
+        -1
+        if float(np.real(np.trace(np.kron(A1, B1).conj().T @ (_MAGIC @ Q_L @ _MAGIC_DAG)))) < 0.0
+        else 1
+    )
+    s2 = (
+        -1
+        if float(np.real(np.trace(np.kron(A2, B2).conj().T @ (_MAGIC @ Q_R.T @ _MAGIC_DAG)))) < 0.0
+        else 1
+    )
+    if s1 * s2 < 0:
+        gphase = math.remainder(gphase + math.pi, 2.0 * math.pi)
     cx_w, cy_w, cz_w = float(cx_raw), float(cy_raw), float(cz_raw)
     return KAKDecomposition(
         coordinates=(cx_w, cy_w, cz_w),
@@ -275,7 +287,7 @@ def kak_decompose(unitary: np.ndarray) -> KAKDecomposition:
     )
 
 
-def _emit_1q_ibm_heron(circuit: Circuit, q: int, U: np.ndarray) -> Circuit:
+def _emit_1q_ibm_heron(circuit: Circuit, q: int, U: np.ndarray, *, allow_x: bool = True) -> Circuit:
     """Lower arbitrary 1Q unitary to {RZ, SX, X} (IBM Heron/Eagle native basis).
 
     Uses exact identity (up to global phase):
@@ -297,7 +309,10 @@ def _emit_1q_ibm_heron(circuit: Circuit, q: int, U: np.ndarray) -> Circuit:
     if abs(theta - math.pi) < 1e-12:
         if abs(lam) > 1e-12:
             circuit = circuit.rz(lam, q)
-        circuit = circuit.x(q)
+        if allow_x:
+            circuit = circuit.x(q)
+        else:
+            circuit = circuit.sx(q).sx(q)
         ang_p = math.remainder(phi + math.pi, 2.0 * math.pi)
         if abs(ang_p) > 1e-12:
             circuit = circuit.rz(ang_p, q)
@@ -560,24 +575,35 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
         if name == "cx":
             c, t = op.qubits
             if "cz" in bg:
-                h_mat = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
-                if "sx" in bg:
-                    out = _emit_1q_ibm_heron(out, t, h_mat)
-                    out = out.cz(c, t)
-                    out = _emit_1q_ibm_heron(out, t, h_mat)
-                else:
-                    out = out.rz(math.pi / 2.0, t).rx(math.pi / 2.0, t).rz(math.pi / 2.0, t)
-                    out = out.cz(c, t)
-                    out = out.rz(math.pi / 2.0, t).rx(math.pi / 2.0, t).rz(math.pi / 2.0, t)
+                h_ops = _lower_to_basis(Circuit(target.num_qubits).h(t), target).operations
+                for sop in h_ops:
+                    out = out.append(sop)
+                out = out.cz(c, t)
+                for sop in h_ops:
+                    out = out.append(sop)
+                continue
+            if "rzz" in bg:
+                pre = Circuit(target.num_qubits).h(t)
+                post = Circuit(target.num_qubits).rz(-math.pi / 2.0, c).rz(-math.pi / 2.0, t).h(t)
+                for sop in _lower_to_basis(pre, target).operations:
+                    out = out.append(sop)
+                out = out.rzz(math.pi / 2.0, c, t)
+                for sop in _lower_to_basis(post, target).operations:
+                    out = out.append(sop)
                 continue
             if "rxx" in bg:
-                out = (
-                    out.ry(math.pi / 2.0, c)
-                    .rxx(math.pi / 2.0, c, t)
+                pre = Circuit(target.num_qubits).ry(math.pi / 2.0, c)
+                post = (
+                    Circuit(target.num_qubits)
                     .rx(-math.pi / 2.0, c)
                     .rx(-math.pi / 2.0, t)
                     .ry(-math.pi / 2.0, c)
                 )
+                for sop in _lower_to_basis(pre, target).operations:
+                    out = out.append(sop)
+                out = out.rxx(math.pi / 2.0, c, t)
+                for sop in _lower_to_basis(post, target).operations:
+                    out = out.append(sop)
                 continue
         if (
             len(op.qubits) == 1
@@ -594,8 +620,13 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
             if has_symbolic:
                 q0 = op.qubits[0]
                 if name == "p":
-                    out = out.rz(op.params[0], q0)
-                    continue
+                    if "rz" in bg:
+                        out = out.rz(op.params[0], q0)
+                        continue
+                    if "u" in bg or "u3" in bg:
+                        u_name = "u" if "u" in bg else "u3"
+                        out = out.append(Operation(u_name, (q0,), (0.0, 0.0, op.params[0])))
+                        continue
                 if name == "u":
                     theta_e, phi_e, lam_e = op.params
                     sub = Circuit(target.num_qubits).rz(lam_e, q0).ry(theta_e, q0).rz(phi_e, q0)
@@ -605,6 +636,9 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                 if name == "ry":
                     if "sx" in bg and "rz" in bg:
                         out = out.sx(q0).rz(op.params[0] + math.pi, q0).sx(q0).rz(math.pi, q0)
+                        continue
+                    if "rx" in bg and "rz" in bg:
+                        out = out.rz(-math.pi / 2.0, q0).rx(op.params[0], q0).rz(math.pi / 2.0, q0)
                         continue
                 if name == "rx":
                     if "sx" in bg and "rz" in bg:
@@ -644,7 +678,7 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                     u_name = "u" if "u" in bg else "u3"
                     out = out.append(Operation(u_name, (op.qubits[0],), (theta, phi, lam)))
                 elif "sx" in bg and "rz" in bg:
-                    out = _emit_1q_ibm_heron(out, op.qubits[0], u1)
+                    out = _emit_1q_ibm_heron(out, op.qubits[0], u1, allow_x="x" in bg)
                 elif "ry" in bg and "rz" in bg:
                     out = _emit_1q_zyz(out, op.qubits[0], u1)
                 else:
@@ -664,7 +698,42 @@ def _lower_to_basis(circuit: Circuit, target: BackendTarget) -> Circuit:
                             out = out.rz(ang_phi, q0)
                 continue
         out = out.append(op)
+    _validate_basis_gates(out, target)
     return out
+
+
+_DIRECTIVE_OPS = frozenset(
+    {
+        "measure",
+        "reset",
+        "barrier",
+        "classical_set",
+        "break_loop",
+        "continue_loop",
+        "index_error",
+        "if_else",
+        "while_loop",
+    }
+)
+
+
+def _validate_basis_gates(circuit: Circuit, target: BackendTarget) -> None:
+    """Ensure every non-directive, non-channel gate in circuit belongs to target.basis_gates."""
+    bg = target.basis_gates
+    for op in circuit.operations:
+        if op.blocks:
+            for blk in op.blocks:
+                _validate_basis_gates(blk, target)
+        if (
+            op.name in bg
+            or op.name in _DIRECTIVE_OPS
+            or op.name in CHANNEL_GATES
+            or op.kraus is not None
+        ):
+            continue
+        raise ValidationError(
+            f"Lowered circuit emitted gate {op.name!r} outside target basis_gates {sorted(bg)}."
+        )
 
 
 def _lightsabre_route(

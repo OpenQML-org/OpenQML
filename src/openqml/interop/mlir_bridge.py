@@ -773,7 +773,17 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 f"Parameter name {p!r} is not a valid OpenQASM 3.0 identifier.",
             )
         lines.append(f"input float[64] {p};")
-    lines.append(f"qubit[{num_qubits}] q;")
+    used_param_set = set(used_params)
+    if "q" not in used_param_set:
+        qreg = "q"
+    elif "q_reg" not in used_param_set:
+        qreg = "q_reg"
+    else:
+        reg_idx = 0
+        while f"q_reg_{reg_idx}" in used_param_set:
+            reg_idx += 1
+        qreg = f"q_reg_{reg_idx}"
+    lines.append(f"qubit[{num_qubits}] {qreg};")
 
     emitted_gates = 0
     for n in q_ops:
@@ -794,12 +804,12 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
             param_exprs = attrs.get("param_exprs", ())
             if gname in _QASM3_DIRECT_GATES:
                 q_args = (
-                    f"q[{qubits[0]}]"
+                    f"{qreg}[{qubits[0]}]"
                     if len(qubits) == 1
                     else (
-                        f"q[{qubits[0]}], q[{qubits[1]}]"
+                        f"{qreg}[{qubits[0]}], {qreg}[{qubits[1]}]"
                         if len(qubits) == 2
-                        else ", ".join(f"q[{q}]" for q in qubits)
+                        else ", ".join(f"{qreg}[{q}]" for q in qubits)
                     )
                 )
                 if gname == "barrier":
@@ -831,9 +841,9 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 q0, q1 = qubits[0], qubits[1]
                 lines.extend(
                     (
-                        f"cx q[{q0}], q[{q1}];",
-                        f"rz({p_str}) q[{q1}];",
-                        f"cx q[{q0}], q[{q1}];",
+                        f"cx {qreg}[{q0}], {qreg}[{q1}];",
+                        f"rz({p_str}) {qreg}[{q1}];",
+                        f"cx {qreg}[{q0}], {qreg}[{q1}];",
                     )
                 )
                 emitted_gates += 1
@@ -841,12 +851,12 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 q0, q1 = qubits[0], qubits[1]
                 lines.extend(
                     (
-                        f"s q[{q0}];",
-                        f"s q[{q1}];",
-                        f"h q[{q0}];",
-                        f"cx q[{q0}], q[{q1}];",
-                        f"cx q[{q1}], q[{q0}];",
-                        f"h q[{q1}];",
+                        f"s {qreg}[{q0}];",
+                        f"s {qreg}[{q1}];",
+                        f"h {qreg}[{q0}];",
+                        f"cx {qreg}[{q0}], {qreg}[{q1}];",
+                        f"cx {qreg}[{q1}], {qreg}[{q0}];",
+                        f"h {qreg}[{q1}];",
                     )
                 )
                 emitted_gates += 1
@@ -858,13 +868,13 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 q0, q1 = qubits[0], qubits[1]
                 lines.extend(
                     (
-                        f"h q[{q0}];",
-                        f"h q[{q1}];",
-                        f"cx q[{q0}], q[{q1}];",
-                        f"rz({p_str}) q[{q1}];",
-                        f"cx q[{q0}], q[{q1}];",
-                        f"h q[{q0}];",
-                        f"h q[{q1}];",
+                        f"h {qreg}[{q0}];",
+                        f"h {qreg}[{q1}];",
+                        f"cx {qreg}[{q0}], {qreg}[{q1}];",
+                        f"rz({p_str}) {qreg}[{q1}];",
+                        f"cx {qreg}[{q0}], {qreg}[{q1}];",
+                        f"h {qreg}[{q0}];",
+                        f"h {qreg}[{q1}];",
                     )
                 )
                 emitted_gates += 1
@@ -876,13 +886,13 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 q0, q1 = qubits[0], qubits[1]
                 lines.extend(
                     (
-                        f"rx(1.5707963267948966) q[{q0}];",
-                        f"rx(1.5707963267948966) q[{q1}];",
-                        f"cx q[{q0}], q[{q1}];",
-                        f"rz({p_str}) q[{q1}];",
-                        f"cx q[{q0}], q[{q1}];",
-                        f"rx(-1.5707963267948966) q[{q0}];",
-                        f"rx(-1.5707963267948966) q[{q1}];",
+                        f"rx(1.5707963267948966) {qreg}[{q0}];",
+                        f"rx(1.5707963267948966) {qreg}[{q1}];",
+                        f"cx {qreg}[{q0}], {qreg}[{q1}];",
+                        f"rz({p_str}) {qreg}[{q1}];",
+                        f"cx {qreg}[{q0}], {qreg}[{q1}];",
+                        f"rx(-1.5707963267948966) {qreg}[{q0}];",
+                        f"rx(-1.5707963267948966) {qreg}[{q1}];",
                     )
                 )
                 emitted_gates += 1
@@ -890,9 +900,9 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 q0 = qubits[0]
                 lines.extend(
                     (
-                        f"h q[{q0}];",
-                        f"sdg q[{q0}];",
-                        f"h q[{q0}];",
+                        f"h {qreg}[{q0}];",
+                        f"sdg {qreg}[{q0}];",
+                        f"h {qreg}[{q0}];",
                     )
                 )
                 emitted_gates += 1
@@ -903,11 +913,11 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                 phi, beta, gamma, delta = zyz_decompose(u_mat)
                 q0 = qubits[0]
                 if abs(delta) > 1e-12:
-                    lines.append(f"rz({delta:.17g}) q[{q0}];")
+                    lines.append(f"rz({delta:.17g}) {qreg}[{q0}];")
                 if abs(gamma) > 1e-12:
-                    lines.append(f"ry({gamma:.17g}) q[{q0}];")
+                    lines.append(f"ry({gamma:.17g}) {qreg}[{q0}];")
                 if abs(beta) > 1e-12:
-                    lines.append(f"rz({beta:.17g}) q[{q0}];")
+                    lines.append(f"rz({beta:.17g}) {qreg}[{q0}];")
                 if abs(phi) > 1e-12:
                     lines.append(f"gphase({phi:.17g});")
                 emitted_gates += 1

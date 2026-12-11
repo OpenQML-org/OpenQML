@@ -195,10 +195,18 @@ def haar_fidelity_bin_probs(num_qubits: int, num_bins: int = 75) -> np.ndarray:
         or int(num_bins) < 2
     ):
         raise ValidationError("num_bins must be an integer >= 2.")
-    d = 1 << int(num_qubits)
+    n_q = int(num_qubits)
     edges = np.linspace(0.0, 1.0, int(num_bins) + 1, dtype=np.float64)
-    # Exact survival function S(F) = (1 - F)^(d - 1)
-    surv = np.power(np.maximum(1.0 - edges, 0.0), d - 1)
+    # Exact survival function S(F) = (1 - F)^(d - 1) in log-space to avoid float overflow
+    if n_q > 1000:
+        surv = np.zeros_like(edges)
+        surv[0] = 1.0
+    else:
+        d_minus_1 = float((1 << n_q) - 1)
+        surv = np.zeros_like(edges)
+        surv[0] = 1.0
+        interior = edges[1:-1]
+        surv[1:-1] = np.exp(d_minus_1 * np.log1p(-interior))
     probs = surv[:-1] - surv[1:]
     probs = np.maximum(probs, 0.0)
     return probs / float(np.sum(probs))
@@ -241,6 +249,12 @@ def expressibility_kl(
         or int(max_bond_dimension) < 1
     ):
         raise ValidationError("max_bond_dimension must be an integer >= 1.")
+    if (
+        isinstance(seed, (bool, np.bool_))
+        or not isinstance(seed, (int, np.integer))
+        or int(seed) < 0
+    ):
+        raise ValidationError("seed must be a non-negative integer.")
 
     n_pairs = int(num_pairs)
     n_bins = int(num_bins)
@@ -375,13 +389,49 @@ def quantum_effective_dimension(
         or int(num_samples) < 1
     ):
         raise ValidationError("num_samples must be an integer >= 1.")
-    if not math.isfinite(float(gamma)) or float(gamma) <= 0.0 or float(gamma) > 1.0:
+    if (
+        isinstance(gamma, (bool, np.bool_))
+        or not isinstance(gamma, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(gamma))
+        or float(gamma) <= 0.0
+        or float(gamma) > 1.0
+    ):
         raise ValidationError("gamma must be finite in (0, 1].")
+    if (
+        isinstance(seed, (bool, np.bool_))
+        or not isinstance(seed, (int, np.integer))
+        or int(seed) < 0
+    ):
+        raise ValidationError("seed must be a non-negative integer.")
     if backend not in {"dense", "mps"}:
         raise ValidationError(f"backend must be 'dense' or 'mps'; got {backend!r}.")
-    n_list = tuple(int(n) for n in dataset_sizes)
-    if not n_list or any(n < 10 for n in n_list):
+    if (
+        isinstance(max_bond_dimension, (bool, np.bool_))
+        or not isinstance(max_bond_dimension, (int, np.integer))
+        or int(max_bond_dimension) < 1
+    ):
+        raise ValidationError("max_bond_dimension must be an integer >= 1.")
+    if (
+        isinstance(rank_tol, (bool, np.bool_))
+        or not isinstance(rank_tol, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(rank_tol))
+        or float(rank_tol) < 0.0
+    ):
+        raise ValidationError("rank_tol must be finite and >= 0.")
+    if (
+        isinstance(fd_eps, (bool, np.bool_))
+        or not isinstance(fd_eps, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(fd_eps))
+        or float(fd_eps) <= 0.0
+    ):
+        raise ValidationError("fd_eps must be finite and > 0.")
+    raw_sizes = tuple(dataset_sizes)
+    if not raw_sizes or any(
+        isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or int(n) < 10
+        for n in raw_sizes
+    ):
         raise ValidationError("dataset_sizes must be a non-empty sequence of integers >= 10.")
+    n_list = tuple(int(n) for n in raw_sizes)
 
     n_qubits = int(circuit.num_qubits)
     param_names = tuple(circuit.parameters)
@@ -476,16 +526,15 @@ def quantum_effective_dimension(
         eigs_list = [np.maximum(np.linalg.eigvalsh(scale_f * fm), 0.0) for fm in qfi_mats]
         for n_val in n_list:
             kappa = (g_val * float(n_val)) / (2.0 * math.pi * math.log(float(n_val)))
-            if kappa <= 1.0 + 1e-12:
-                eff_dims.append(0.0)
-                norm_eff_dims.append(0.0)
-                continue
             half_log_dets = np.array(
                 [0.5 * float(np.sum(np.log1p(kappa * ev))) for ev in eigs_list], dtype=np.float64
             )
             max_h = float(np.max(half_log_dets))
             log_mean = max_h + math.log(float(np.mean(np.exp(half_log_dets - max_h))))
-            d_eff = float(np.clip(2.0 * log_mean / math.log(kappa), 0.0, float(d_params)))
+            denom = math.log1p(kappa)
+            d_eff = (
+                float(np.clip(2.0 * log_mean / denom, 0.0, float(d_params))) if denom > 0.0 else 0.0
+            )
             eff_dims.append(d_eff)
             norm_eff_dims.append(d_eff / float(d_params))
 

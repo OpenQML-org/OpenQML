@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any
 
@@ -3774,12 +3774,22 @@ def compile_and_certify_hardware_topology(
     routed_2q = 0
     layer_end = [0] * n
 
-    def _emit_op(name: str, wires: tuple[int, ...], params: tuple[float, ...] = ()) -> None:
+    def _emit_op(
+        name: str,
+        wires: tuple[int, ...],
+        params: tuple[Any, ...] = (),
+        *,
+        src_op: Operation | None = None,
+    ) -> None:
         nonlocal routed_1q, routed_2q
-        routed_ops.append(Operation(name, wires, params))
-        t_start = max(layer_end[w] for w in wires) + 1
-        for w in wires:
-            layer_end[w] = t_start
+        if src_op is not None:
+            routed_ops.append(replace(src_op, qubits=wires))
+        else:
+            routed_ops.append(Operation(name, wires, params))
+        if wires:
+            t_start = max(layer_end[w] for w in wires) + 1
+            for w in wires:
+                layer_end[w] = t_start
         if len(wires) == 1:
             routed_1q += 1
         elif len(wires) == 2:
@@ -3787,8 +3797,16 @@ def compile_and_certify_hardware_topology(
 
     for op in circuit.operations:
         w = op.qubits
+        if op.name == "barrier":
+            mapped = tuple(l2p[q] for q in w)
+            routed_ops.append(replace(op, qubits=mapped))
+            if mapped:
+                t_bar = max(layer_end[q] for q in mapped)
+                for q in mapped:
+                    layer_end[q] = t_bar
+            continue
         if len(w) == 1:
-            _emit_op(op.name, (l2p[w[0]],), op.params)
+            _emit_op(op.name, (l2p[w[0]],), op.params, src_op=op)
         elif len(w) == 2:
             orig_2q += 1
             p0, p1 = l2p[w[0]], l2p[w[1]]
@@ -3806,10 +3824,10 @@ def compile_and_certify_hardware_topology(
                     p2l[a_p], p2l[b_p] = lb, la
                     l2p[la], l2p[lb] = b_p, a_p
                 p0, p1 = l2p[w[0]], l2p[w[1]]
-            _emit_op(op.name, (p0, p1), op.params)
+            _emit_op(op.name, (p0, p1), op.params, src_op=op)
         else:
             mapped = tuple(l2p[q] for q in w)
-            _emit_op(op.name, mapped, op.params)
+            _emit_op(op.name, mapped, op.params, src_op=op)
 
     routed_circuit = Circuit(num_qubits=n, operations=tuple(routed_ops))
 
@@ -3898,6 +3916,16 @@ def optimize_and_certify_t_depth(
     pi = math.pi
     q_pi = 0.25 * pi  # T gate angle
 
+    def _param_angle(param: Any) -> float:
+        if isinstance(param, Expression):
+            if param.parameters:
+                raise ValidationError(
+                    "optimize_and_certify_t_depth requires bound numeric RZ parameters; "
+                    f"got unbound symbolic parameter {param!r}."
+                )
+            return float(param.evaluate({}))
+        return float(param)
+
     def _angle_of_diag(op: Operation) -> float | None:
         nm = op.name.lower()
         if nm == "t":
@@ -3911,7 +3939,7 @@ def optimize_and_certify_t_depth(
         if nm == "z":
             return pi
         if nm == "rz" and len(op.params) == 1:
-            return float(op.params[0])
+            return _param_angle(op.params[0])
         return None
 
     def _is_t_like(op: Operation) -> bool:
@@ -3919,7 +3947,8 @@ def optimize_and_certify_t_depth(
         if nm in ("t", "tdg"):
             return True
         if nm == "rz" and len(op.params) == 1:
-            rem = abs((float(op.params[0]) / (0.5 * pi)) - round(float(op.params[0]) / (0.5 * pi)))
+            ang = _param_angle(op.params[0])
+            rem = abs((ang / (0.5 * pi)) - round(ang / (0.5 * pi)))
             return rem > 1e-9
         return False
 

@@ -217,7 +217,7 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance):
     rows, columns = 2 * left.shape[0], 2 * right.shape[2]
     block = _contract_2q_block(left, right, matrix)
     kernel = get_compute_kernel()
-    if tolerance is None:
+    if tolerance is None and min(rows, columns) <= max_bond:
         size = min(rows, columns)
         kernel._workspace((block,), ((rows + columns) * size,))
         block = kernel.finite(block)
@@ -236,7 +236,11 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance):
         total_weight = float(tail[-1]) if tail.size > 0 else 0.0
         if not math.isfinite(total_weight) or total_weight <= 0.0:
             raise NumericalError("MPS SVD singular values collapsed to non-finite or zero norm.")
-        drop = int(np.searchsorted(tail, tolerance * total_weight, side="right"))
+        drop = (
+            0
+            if tolerance is None
+            else int(np.searchsorted(tail, tolerance * total_weight, side="right"))
+        )
         size = min(max_bond, max(1, len(singular) - drop))
         discarded = (
             min(1.0, float(tail[len(singular) - size - 1]) / total_weight)
@@ -1186,6 +1190,19 @@ def _build_costate_mps(
     return _mps_compress(lam_sites, max_bond_costate, tolerance)
 
 
+def _validate_mps_truncation_params(
+    max_bond_dimension: int,
+    max_discarded_weight: float | None,
+) -> tuple[int, float | None]:
+    max_bond = integer(max_bond_dimension, "max_bond_dimension", 1)
+    if max_discarded_weight is None:
+        return max_bond, None
+    tol = real(max_discarded_weight)
+    if not 0.0 <= tol < 1.0:
+        raise ValidationError("max_discarded_weight must be in [0, 1).")
+    return max_bond, tol
+
+
 def mps_adjoint_vjp(
     circuit,
     observables,
@@ -1220,6 +1237,9 @@ def mps_adjoint_vjp(
     from .dense import _FIXED, _gate_matrix, _TensorOps
 
     _require_circuit(circuit)
+    max_bond_dimension, tolerance = _validate_mps_truncation_params(
+        max_bond_dimension, max_discarded_weight
+    )
     obs_tuple = _observables(observables, (circuit,))
     cot = np.asarray(cotangent, dtype=np.float64).reshape(-1)
     if cot.shape[0] != len(obs_tuple):
@@ -1228,7 +1248,6 @@ def mps_adjoint_vjp(
         )
     pnames = tuple(str(p) for p in param_names)
     p_index = {name: i for i, name in enumerate(pnames)}
-    tolerance = max_discarded_weight
 
     # 1. Single forward pass recording routed gate tape
     order = list(range(circuit.num_qubits))
@@ -1443,12 +1462,14 @@ def mps_fubini_study_metric(
     from .dense import _FIXED, _gate_matrix, _TensorOps
 
     _require_circuit(circuit)
+    max_bond_dimension, tolerance = _validate_mps_truncation_params(
+        max_bond_dimension, max_discarded_weight
+    )
     pnames = tuple(str(p) for p in param_names)
     n_p = len(pnames)
     if n_p == 0:
         return np.zeros((0, 0), dtype=np.float64)
     p_index = {name: i for i, name in enumerate(pnames)}
-    tolerance = max_discarded_weight
     max_bond_deriv = max(2 * max_bond_dimension, 64)
 
     order = list(range(circuit.num_qubits))
@@ -1559,6 +1580,10 @@ def _hermitian_expm_4x4(h_mat: np.ndarray, factor: complex) -> np.ndarray:
         raise ValidationError(
             f"Each 2-site bond Hamiltonian must have shape (4, 4), got {h_arr.shape}."
         )
+    if not np.all(np.isfinite(h_arr)):
+        raise ValidationError("Each 2-site bond Hamiltonian must contain only finite entries.")
+    if not np.allclose(h_arr, h_arr.conj().T, atol=1e-10, rtol=1e-8):
+        raise ValidationError("Each 2-site bond Hamiltonian must be Hermitian.")
     h_herm = 0.5 * (h_arr + h_arr.conj().T)
     evals, evecs = np.linalg.eigh(h_herm)
     phases = np.exp(factor * evals)
@@ -1588,11 +1613,11 @@ def mps_tebd_evolve(
     n_sites = len(sites)
     if n_sites < 2:
         raise ValidationError("mps_tebd_evolve requires at least 2 MPS sites.")
-    if n_steps < 1:
-        raise ValidationError("n_steps must be >= 1.")
-    dt_val = float(dt)
-    if not math.isfinite(dt_val):
-        raise ValidationError("dt must be finite.")
+    n_steps = integer(n_steps, "n_steps", 1)
+    max_bond_dimension, tol = _validate_mps_truncation_params(
+        max_bond_dimension, max_discarded_weight
+    )
+    dt_val = real(dt)
 
     if isinstance(bond_hamiltonians, dict):
         bonds = {int(k): np.asarray(v, dtype=np.complex128) for k, v in bond_hamiltonians.items()}
@@ -1620,7 +1645,6 @@ def mps_tebd_evolve(
         _move_center(work, k, k - 1)
     center = 0
     total_discarded = 0.0
-    tol = max_discarded_weight
 
     even_keys = sorted(even_gates.keys())
     odd_keys = sorted(odd_gates.keys())

@@ -106,6 +106,7 @@ _QIR_BASIS = _ALL_1Q_CLIFFORD_ROT | frozenset(
 )
 _FULL_IR_BASIS = frozenset(
     set(_QASM3_BASIS)
+    | set(CHANNEL_GATES)
     | {"sxdg", "rxx", "ryy", "rzz", "iswap", "cp", "crx", "cry", "crz", "ch", "cswap", "unitary"}
 )
 
@@ -116,10 +117,13 @@ _TARGET_LEGAL_BASIS: dict[str, frozenset[str]] = {
     "openqasm3": _QASM3_BASIS,
     "qir": _QIR_BASIS,
     "qiskit": _QASM3_BASIS
+    | set(CHANNEL_GATES)
     | {"sxdg", "rxx", "ryy", "rzz", "iswap", "cp", "crx", "cry", "crz", "ch", "cswap", "unitary"},
     "cirq": _QASM2_BASIS
+    | set(CHANNEL_GATES)
     | {"rxx", "ryy", "rzz", "iswap", "cswap", "unitary", "if_else", "while_loop"},
     "pennylane": _QASM2_BASIS
+    | set(CHANNEL_GATES)
     | {"rxx", "ryy", "rzz", "iswap", "cp", "crx", "cry", "crz", "cswap", "unitary"},
 }
 
@@ -442,6 +446,9 @@ def _synthesize_nq_unitary(
         ops.extend(pre_x)
         ops.extend(inv_swap_ops)
 
+    ph0 = diag_phases[0]
+    if abs(ph0 - 1.0) > atol:
+        _emit_two_level(0, 1, np.diag([ph0, 1.0 + 0.0j]))
     for idx in range(1, dim):
         ph = diag_phases[idx]
         if abs(ph - 1.0) > atol:
@@ -465,6 +472,8 @@ def _lower_operation(
     """
     name = op.name
     if op.kraus is not None:
+        if name in legal_basis and op.condition is None and not op.blocks:
+            return [op], []
         raise ValidationError(f"Operation {name!r} with Kraus operators cannot be lowered.")
     if op.condition is not None and name != "if_else":
         raise ValidationError(
@@ -742,7 +751,12 @@ def _lower_circuit_to_dialect(
             else:
                 out_ops.append(op)
             continue
-        if op.name in legal_basis and op.kraus is None and op.condition is None and not op.blocks:
+        if (
+            op.name in legal_basis
+            and (op.kraus is None or op.name == "kraus")
+            and op.condition is None
+            and not op.blocks
+        ):
             out_ops.append(op)
             continue
         l_ops, l_names = _lower_operation(op, legal_basis, atol=atol)

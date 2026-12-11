@@ -691,7 +691,7 @@ class SelfHealingAnsatzCompiler:
         for restart in range(6):
             vec = init_vec.copy() if restart == 0 else rng.uniform(-0.8, 0.8, size=len(names))
             stalled = 0
-            for _ in range(60):
+            for _ in range(150):
                 cur_map = {n: float(vec[i]) for i, n in enumerate(names)}
                 cur_val = _eval_expectation(circuit, observable, cur_map)
                 diff = cur_val - target_expectation
@@ -710,7 +710,8 @@ class SelfHealingAnsatzCompiler:
                     if stalled >= 3:
                         break
                     continue
-                step = (diff / (gnorm_sq + 1e-8)) * grad
+                damping = max(1e-14, min(1e-8, 0.1 * gnorm_sq))
+                step = (diff / (gnorm_sq + damping)) * grad
                 step_norm = float(np.linalg.norm(step))
                 if step_norm > 0.6:
                     step *= 0.6 / step_norm

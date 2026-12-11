@@ -291,8 +291,8 @@ class QuantumLayer(LayerSpecMixin):
 
     def hessian(self, weights, inputs, *, loss_fn=None):
         """
-        Compute exact symmetrized ``(P, P)`` Hessian matrix via ``jax.hessian`` (JIT/vmap
-        compatible).
+        Compute exact symmetrized ``(*w.shape, *w.shape)`` Hessian tensor via ``jax.hessian``
+        (JIT/vmap compatible).
         """
         w, x = jnp.asarray(weights), jnp.asarray(inputs)
 
@@ -301,12 +301,15 @@ class QuantumLayer(LayerSpecMixin):
             return jnp.sum(out) if loss_fn is None else loss_fn(out)
 
         h_mat = jax.hessian(_scalar)(w)
-        return 0.5 * (h_mat + jnp.swapaxes(h_mat, -1, -2))
+        perm = tuple(range(w.ndim, 2 * w.ndim)) + tuple(range(w.ndim))
+        return 0.5 * (h_mat + jnp.transpose(h_mat, perm))
 
     def gauss_newton_matrix(self, weights, inputs):
-        """Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(P, P)``."""
+        """
+        Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(N_w, N_w)``.
+        """
         jac = self.jacobian(weights, inputs)
-        n_w = int(jnp.asarray(weights).shape[-1])
+        n_w = int(jnp.asarray(weights).size)
         j_flat = jac.reshape(-1, n_w)
         g_mat = j_flat.T @ j_flat
         return 0.5 * (g_mat + g_mat.T)
@@ -322,6 +325,7 @@ class QuantumLayer(LayerSpecMixin):
         dtypes = {inputs.dtype, weights.dtype}
         if dtypes - (wide | narrow):
             raise ValidationError("Inputs and weights must use compatible real floating dtypes.")
+        output_dtype = inputs.dtype
         if dtypes & narrow or len(dtypes) > 1:
             dtype = jnp.result_type(weights.dtype, inputs.dtype, jnp.float32)
             weights, inputs = weights.astype(dtype), inputs.astype(dtype)
@@ -334,7 +338,7 @@ class QuantumLayer(LayerSpecMixin):
                 jnp.zeros(shape + (len(self.observables),), dtype=inputs.dtype)
                 + jnp.square(inputs * 0).sum()
                 + jnp.square(weights * 0).sum()
-            )
+            ).astype(output_dtype)
         if self.batch_chunk_size is not None:
             if count > self.batch_chunk_size:
                 flat = jnp.broadcast_to(inputs, shape + (len(self.input_parameters),)).reshape(
@@ -357,13 +361,13 @@ class QuantumLayer(LayerSpecMixin):
                     result = jnp.concatenate(
                         (result, self(flat_weights[full:], flat[full:])), axis=0
                     )
-                return result.reshape(shape + (len(self.observables),))
+                return result.reshape(shape + (len(self.observables),)).astype(output_dtype)
         if self.execution_backend != "jax":
             if self.gradient_method == "batched-shift":
                 from ._jax_stencil import batched_shift_call
 
-                return batched_shift_call(self, weights, inputs)
-            return _external_layer(self, weights, inputs)
+                return batched_shift_call(self, weights, inputs).astype(output_dtype)
+            return _external_layer(self, weights, inputs).astype(output_dtype)
         bindings = {
             name: inputs[..., i]
             for i, name in enumerate(self.input_parameters)
@@ -390,7 +394,7 @@ class QuantumLayer(LayerSpecMixin):
         if self._has_removed_parameters:
             result = result + jnp.square(inputs * 0).sum(-1, keepdims=True)
             result = result + jnp.square(weights * 0).sum(-1, keepdims=True)
-        return result
+        return result.astype(output_dtype)
 
 
 def _checkpoint_weights(checkpoint, spec, dtype=None):

@@ -983,6 +983,22 @@ class HPCBatchSimulator:
             for op in circuit.operations
         )
 
+        if batch_size > 0:
+            gp_val = circuit.global_phase.evaluate(col_dict)
+            if not np.all(np.isfinite(gp_val)):
+                raise ValidationError("Circuit global_phase evaluated to a non-finite value.")
+            seen_exprs: set[int] = set()
+            for op in circuit.operations:
+                for angle in op.params:
+                    key = id(angle)
+                    if key not in seen_exprs:
+                        seen_exprs.add(key)
+                        val = angle.evaluate(col_dict)
+                        if not np.all(np.isfinite(val)):
+                            raise ValidationError(
+                                "Circuit gate parameter evaluated to a non-finite value."
+                            )
+
         result = np.zeros((batch_size, len(names)), dtype=np.float64)
         if batch_size == 0 or not any(derivatives):
             return result

@@ -610,10 +610,24 @@ class UnifiedSimRouter:
         """Return ordered preference chain of feasible engines."""
         if self.config.force_engine is not None:
             est = estimates[self.config.force_engine]
+            if (
+                profile.has_noise_model
+                and self.config.force_engine != EngineKind.QUANTUM_TRAJECTORY
+            ):
+                raise ValidationError(
+                    f"Forced engine {est.engine.value!r} is noiseless and cannot execute a "
+                    f"circuit with a noise_model; use {EngineKind.QUANTUM_TRAJECTORY.value!r} "
+                    "or omit force_engine."
+                )
             if est.peak_memory_mb > self.config.max_memory_mb:
                 raise MemoryBudgetExceededError(
                     f"Forced engine {est.engine.value} needs {est.peak_memory_mb:.1f} MB "
                     f"> budget {self.config.max_memory_mb:.1f} MB."
+                )
+            if not est.feasible:
+                raise ValidationError(
+                    f"Forced engine {est.engine.value!r} is not feasible for this circuit: "
+                    f"{est.reason or 'incompatible circuit or configuration'}."
                 )
             return [self.config.force_engine]
 

@@ -63,7 +63,6 @@ import sys
 import openqml
 pairs = [
     ("openqml.simulator", "openqml.sim.dense"),
-    ("openqml.models", "openqml.qml.models"),
     ("openqml.gradients", "openqml.autodiff.gradients"),
     ("openqml.adapters.qiskit", "openqml.interop.adapters.qiskit"),
 ]

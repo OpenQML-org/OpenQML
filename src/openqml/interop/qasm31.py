@@ -369,13 +369,17 @@ class GateModifierLowerer:
             if len(control_wires) == 1:
                 out_ops.append(Operation("p", (control_wires[0],), (gp_rem,)))
             else:
-                phase_u = np.exp(1.0j * gp_rem) * np.eye(2, dtype=np.complex128)
+                phase_u = np.diag([1.0, np.exp(1.0j * gp_rem)]).astype(np.complex128)
                 out_ops.extend(
                     _emit_multi_ctrl_1q_unitary(
                         control_wires[:-1], control_wires[-1], phase_u, atol=self.atol
                     )
                 )
         for op in repeated_ops:
+            if op.name == "barrier":
+                barrier_qubits = tuple(control_wires) + op.qubits if op.qubits else ()
+                out_ops.append(Operation("barrier", barrier_qubits))
+                continue
             if len(op.qubits) == 1:
                 out_ops.extend(
                     _emit_multi_ctrl_1q_unitary(
@@ -439,18 +443,55 @@ class CrossFrameworkPipeline:
         if self.config.zx_optimize and not cur.has_effects and not cur.parameters:
             cur = optimize_zx(cur, strategy="full_reduce").circuit
 
+        final_layout: dict[int, int] | None = None
         if self.config.target is not None:
             tr = transpile(cur, self.config.target, optimization_level=2)
             cur = tr.circuit
             swaps = tr.swaps_inserted
+            final_layout = tr.final_layout
 
         if self.config.dd_sequence != "none" and not cur.has_effects:
             cur, dd_rep = dynamical_decoupling(cur, sequence=self.config.dd_sequence)
             dd_pulses = dd_rep.inserted_pulses
 
-        # Certify equivalence when qubit count & layout are unchanged (no SWAP permutation)
-        if swaps == 0 and cur.num_qubits == ref_circuit.num_qubits:
-            cert = semantic_diff(ref_circuit, cur, ignore_global_phase=True, atol=self.config.atol)
+        # Certify equivalence when qubit count is unchanged and no SWAPs were inserted;
+        # if transpilation applied a pure 0-SWAP layout bijection, remap back to logical wires.
+        n_ref = ref_circuit.num_qubits
+        cert_circuit: Circuit | None = None
+        if swaps == 0 and cur.num_qubits == n_ref:
+            identity_layout = {i: i for i in range(n_ref)}
+            if final_layout is None or final_layout == identity_layout:
+                cert_circuit = cur
+            elif (
+                len(final_layout) == n_ref
+                and set(final_layout.keys()) == set(range(n_ref))
+                and set(final_layout.values()) == set(range(n_ref))
+            ):
+                from dataclasses import replace
+
+                inv_layout = {phys: log for log, phys in final_layout.items()}
+
+                def _remap_circuit(c: Circuit) -> Circuit:
+                    return Circuit(
+                        c.num_qubits,
+                        operations=tuple(
+                            replace(
+                                op,
+                                qubits=tuple(inv_layout[q] for q in op.qubits),
+                                blocks=tuple(_remap_circuit(b) for b in op.blocks),
+                            )
+                            for op in c.operations
+                        ),
+                        num_clbits=c.num_clbits,
+                        global_phase=c.global_phase,
+                    )
+
+                cert_circuit = _remap_circuit(cur)
+
+        if cert_circuit is not None:
+            cert = semantic_diff(
+                ref_circuit, cert_circuit, ignore_global_phase=True, atol=self.config.atol
+            )
             if self.config.strict_certify and cert.status not in {
                 "equivalent",
                 "equivalent_up_to_global_phase",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 from numbers import Integral
 
@@ -572,20 +572,71 @@ class Circuit(_CircuitGates):
                     (block, depth + 1) for op in circuit.operations for block in op.blocks
                 )
 
+    def _validate_path(self, path):
+        if isinstance(path, (str, bytes, bytearray, Mapping, Set)):
+            raise ValidationError(
+                "Operation path must be a nonempty odd-length sequence of indices."
+            )
+        try:
+            indices = tuple(path)
+        except TypeError as exc:
+            raise ValidationError(
+                "Operation path must be a nonempty odd-length sequence of indices."
+            ) from exc
+        if not indices or len(indices) % 2 == 0:
+            raise ValidationError(
+                "Operation path must be a nonempty odd-length sequence of indices."
+            )
+        return tuple(integer(idx, "operation path index") for idx in indices)
+
     def operation_at(self, path):
-        op = self.operations[path[0]]
-        return op if len(path) == 1 else op.blocks[path[1]].operation_at(path[2:])
+        indices = self._validate_path(path)
+        current = self
+        for pos in range(0, len(indices), 2):
+            op_idx = indices[pos]
+            if op_idx >= len(current.operations):
+                raise ValidationError(
+                    f"Operation index {op_idx} out of range for circuit "
+                    f"with {len(current.operations)} operations."
+                )
+            op = current.operations[op_idx]
+            if pos == len(indices) - 1:
+                return op
+            blk_idx = indices[pos + 1]
+            if blk_idx >= len(op.blocks):
+                raise ValidationError(
+                    f"Block index {blk_idx} out of range for operation {op.name!r} "
+                    f"with {len(op.blocks)} blocks."
+                )
+            current = op.blocks[blk_idx]
 
     def replace_operation(self, path, operation):
-        operations = list(self.operations)
-        if len(path) == 1:
-            operations[path[0]] = operation
-        else:
-            parent = operations[path[0]]
-            blocks = list(parent.blocks)
-            blocks[path[1]] = blocks[path[1]].replace_operation(path[2:], operation)
-            operations[path[0]] = replace(parent, blocks=tuple(blocks))
-        return replace(self, operations=tuple(operations))
+        indices = self._validate_path(path)
+
+        def _replace(circuit, offset):
+            op_idx = indices[offset]
+            if op_idx >= len(circuit.operations):
+                raise ValidationError(
+                    f"Operation index {op_idx} out of range for circuit "
+                    f"with {len(circuit.operations)} operations."
+                )
+            operations = list(circuit.operations)
+            if offset == len(indices) - 1:
+                operations[op_idx] = operation
+            else:
+                parent = operations[op_idx]
+                blk_idx = indices[offset + 1]
+                if blk_idx >= len(parent.blocks):
+                    raise ValidationError(
+                        f"Block index {blk_idx} out of range for operation {parent.name!r} "
+                        f"with {len(parent.blocks)} blocks."
+                    )
+                blocks = list(parent.blocks)
+                blocks[blk_idx] = _replace(blocks[blk_idx], offset + 2)
+                operations[op_idx] = replace(parent, blocks=tuple(blocks))
+            return replace(circuit, operations=tuple(operations))
+
+        return _replace(self, 0)
 
     def append(self, operation: Operation) -> Circuit:
         """Append in amortized O(1), sharing validated immutable prefix chunks."""

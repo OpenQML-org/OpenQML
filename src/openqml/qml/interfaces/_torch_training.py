@@ -1,6 +1,7 @@
 """Microbatched hybrid optimization, DDP sample weighting and resumable state."""
 
 import contextlib
+import inspect
 import pickle
 from collections.abc import Mapping
 from copy import deepcopy
@@ -67,6 +68,22 @@ def _validate_checkpoint_values(model, optimizer):
                     raise ValidationError(f"Checkpoint optimizer {key} must be nonnegative.")
 
 
+def _validate_scheduler(scheduler):
+    step = getattr(scheduler, "step", None)
+    if not callable(step):
+        raise ValidationError("scheduler must provide a callable step() method.")
+    if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+        return
+    try:
+        inspect.signature(step).bind()
+    except TypeError as exc:
+        raise ValidationError(
+            "scheduler.step() must accept zero arguments (or be a PyTorch ReduceLROnPlateau)."
+        ) from exc
+    except ValueError:
+        pass
+
+
 class HybridTrainer:
     """A scalar-mean loss(model, microbatch) or per-example loss vector.
 
@@ -99,6 +116,8 @@ class HybridTrainer:
             raise ValidationError("train_mode must be a boolean.")
         if amp_dtype not in (None, torch.bfloat16, torch.float16):
             raise ValidationError("amp_dtype must be None, torch.bfloat16 or torch.float16.")
+        if scheduler is not None:
+            _validate_scheduler(scheduler)
         self.model, self.optimizer, self.scheduler = model, optimizer, scheduler
         self.max_grad_norm, self.amp_dtype, self.train_mode = max_grad_norm, amp_dtype, train_mode
         owned = {id(p) for p in model.parameters()}
@@ -210,6 +229,7 @@ class HybridTrainer:
                 )
                 torch.distributed.all_reduce(total_loss, group=self.group)
             skipped = not bool(accepted.item())
+            step_loss = float((total_loss / global_count).item())
             if not skipped:
                 if self.scaler is None:
                     self.optimizer.step()
@@ -221,12 +241,15 @@ class HybridTrainer:
                         skipped = self.scaler.get_scale() < previous_scale
                 if not skipped:
                     if self.scheduler is not None:
-                        self.scheduler.step()
+                        if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                            self.scheduler.step(step_loss)
+                        else:
+                            self.scheduler.step()
                     self.updates += 1
             elif self.scaler is not None:
                 self.scaler.update(new_scale=self.scaler.get_scale() * 0.5)
             return {
-                "loss": float((total_loss / global_count).item()),
+                "loss": step_loss,
                 "grad_norm": float(norm.item()),
                 "samples": int(global_count.item()),
                 "skipped": skipped,

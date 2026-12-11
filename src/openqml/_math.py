@@ -25,8 +25,8 @@ def logsumexp(
     keepdims: bool = False,
 ) -> np.ndarray:
     """Numerically stable log-sum-exp in float64 (handles ±inf slices and empty arrays)."""
-    if isinstance(axis, bool) or (
-        isinstance(axis, tuple) and any(isinstance(ax, bool) for ax in axis)
+    if isinstance(axis, (bool, np.bool_)) or (
+        isinstance(axis, tuple) and any(isinstance(ax, (bool, np.bool_)) for ax in axis)
     ):
         raise ValueError(
             f"logsumexp axis must be an integer, tuple of integers, or None; got {axis!r}."

@@ -33,13 +33,13 @@ _NON_CLIFFORD_FIXED = frozenset({"t", "tdg"})
 
 
 def _is_clifford_angle(angle: float, atol: float = 1e-12) -> tuple[bool, int]:
-    """Return (is_clifford, quarter_turns mod 4) for angle in radians."""
+    """Return (is_clifford, quarter_turns mod 8) for angle in radians."""
     if not math.isfinite(angle):
         raise ValidationError(f"Rotation angle must be finite; got {angle!r}.")
     q = angle / (0.5 * math.pi)
     q_round = round(q)
     if abs(q - q_round) <= atol:
-        return True, int(q_round) % 4
+        return True, int(q_round) % 8
     return False, 0
 
 
@@ -246,6 +246,281 @@ def _rotation_generator(name: str, qubits: tuple[int, ...], angle: float) -> tup
     raise ValidationError(f"Unsupported non-Clifford gate {name!r} in ExtendedStabilizerPlan.")
 
 
+class _CHFormState:
+    """Exact CH-form (Bravyi et al., 2019) stabilizer state omega * U_C * U_H |s>."""
+
+    __slots__ = ("n", "F", "G", "M", "gamma", "v", "s", "omega")
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+        self.F = [1 << i for i in range(n)]
+        self.G = [1 << i for i in range(n)]
+        self.M = [0] * n
+        self.gamma = [0] * n
+        self.v = 0
+        self.s = 0
+        self.omega: complex = 1.0 + 0.0j
+
+    def left_s(self, q: int) -> None:
+        self.M[q] ^= self.G[q]
+        self.gamma[q] = (self.gamma[q] - 1) & 3
+
+    def left_cz(self, q: int, r: int) -> None:
+        self.M[q] ^= self.G[r]
+        self.M[r] ^= self.G[q]
+
+    def left_cx(self, q: int, r: int) -> None:
+        self.gamma[q] = (
+            self.gamma[q] + self.gamma[r] + 2 * ((self.M[q] & self.F[r]).bit_count() & 1)
+        ) & 3
+        self.G[r] ^= self.G[q]
+        self.F[q] ^= self.F[r]
+        self.M[q] ^= self.M[r]
+
+    def _right_s(self, a: int) -> None:
+        ba = 1 << a
+        F, M, gamma = self.F, self.M, self.gamma
+        for p in range(self.n):
+            if F[p] & ba:
+                M[p] ^= ba
+                gamma[p] = (gamma[p] - 1) & 3
+
+    def _right_cz(self, a: int, b: int) -> None:
+        ba = 1 << a
+        bb = 1 << b
+        F, M, gamma = self.F, self.M, self.gamma
+        for p in range(self.n):
+            fp = F[p]
+            fa = bool(fp & ba)
+            fb = bool(fp & bb)
+            if fa:
+                M[p] ^= bb
+            if fb:
+                M[p] ^= ba
+            if fa and fb:
+                gamma[p] = (gamma[p] + 2) & 3
+
+    def _right_cx(self, a: int, b: int) -> None:
+        ba = 1 << a
+        bb = 1 << b
+        F, G, M = self.F, self.G, self.M
+        for p in range(self.n):
+            if G[p] & bb:
+                G[p] ^= ba
+            if F[p] & ba:
+                F[p] ^= bb
+            if M[p] & bb:
+                M[p] ^= ba
+
+    def left_h(self, q: int) -> None:
+        v = self.v
+        s = self.s
+        gq = self.G[q]
+        fq = self.F[q]
+        mq = self.M[q]
+
+        t = s ^ (gq & v)
+        alpha = -1.0 if ((gq & ~v & s).bit_count() & 1) else 1.0
+
+        xp = (fq & ~v) | (mq & v)
+        zp = (mq & ~v) | (fq & v)
+        u = s ^ xp
+        b_sgn = -1.0 if (((fq & mq & v).bit_count() + (zp & s).bit_count()) & 1) else 1.0
+        beta = ((1.0, 1.0j, -1.0, -1.0j)[self.gamma[q]]) * b_sgn
+
+        if t == u:
+            self.omega *= (alpha + beta) * (0.5**0.5)
+            self.s = t
+            return
+
+        self.omega *= alpha
+        delta = beta / alpha
+        d = t ^ u
+        d0 = d & ~v
+        d1 = d & v
+
+        q0 = -1
+        if d0:
+            lsb0 = d0 & -d0
+            q0 = lsb0.bit_length() - 1
+            rem = d0 ^ lsb0
+            tq0 = (t >> q0) & 1
+            uq0 = (u >> q0) & 1
+            while rem:
+                bit = rem & -rem
+                j = bit.bit_length() - 1
+                self._right_cx(q0, j)
+                if tq0:
+                    t ^= bit
+                if uq0:
+                    u ^= bit
+                rem ^= bit
+
+        q1 = -1
+        if d1:
+            lsb1 = d1 & -d1
+            q1 = lsb1.bit_length() - 1
+            rem = d1 ^ lsb1
+            tq1 = (t >> q1) & 1
+            uq1 = (u >> q1) & 1
+            while rem:
+                bit = rem & -rem
+                j = bit.bit_length() - 1
+                self._right_cx(j, q1)
+                if tq1:
+                    t ^= bit
+                if uq1:
+                    u ^= bit
+                rem ^= bit
+
+        if d0 and d1:
+            self._right_cz(q1, q0)
+            if (t >> q0) & 1:
+                t ^= 1 << q1
+            if (u >> q0) & 1:
+                u ^= 1 << q1
+            r = q0
+        else:
+            r = q0 if d0 else q1
+
+        if (t >> r) & 1:
+            t, u = u, t
+            self.omega *= delta
+            delta = delta.conjugate()
+
+        if delta.real > 0.5:
+            d_idx = 0
+        elif delta.real < -0.5:
+            d_idx = 2
+        elif delta.imag > 0.5:
+            d_idx = 1
+        else:
+            d_idx = 3
+
+        br = 1 << r
+        if not (v & br):
+            self.v = v | br
+            if d_idx == 0:
+                self.s = t
+            elif d_idx == 2:
+                self.s = u
+            elif d_idx == 1:
+                self._right_s(r)
+                self.s = t
+            else:
+                self._right_s(r)
+                self.s = u
+        else:
+            if d_idx == 0:
+                self.v = v ^ br
+                self.s = t
+            elif d_idx == 2:
+                self.v = v ^ br
+                self.s = u
+            elif d_idx == 1:
+                self._right_s(r)
+                self.s = u
+                self.omega *= cmath.exp(0.25j * math.pi)
+            else:
+                self._right_s(r)
+                self.s = t
+                self.omega *= cmath.exp(-0.25j * math.pi)
+
+    def apply_clifford(self, name: str, qubits: tuple[int, ...]) -> None:
+        if name in {"id", "i"}:
+            return
+        if name == "s":
+            self.left_s(qubits[0])
+        elif name == "z":
+            q = qubits[0]
+            self.left_s(q)
+            self.left_s(q)
+        elif name == "sdg":
+            q = qubits[0]
+            self.left_s(q)
+            self.left_s(q)
+            self.left_s(q)
+        elif name == "h":
+            self.left_h(qubits[0])
+        elif name == "x":
+            q = qubits[0]
+            self.left_h(q)
+            self.left_s(q)
+            self.left_s(q)
+            self.left_h(q)
+        elif name == "y":
+            q = qubits[0]
+            # Y = S X Sdg (exact, no global phase)
+            self.left_s(q)
+            self.left_s(q)
+            self.left_s(q)
+            self.left_h(q)
+            self.left_s(q)
+            self.left_s(q)
+            self.left_h(q)
+            self.left_s(q)
+        elif name == "sx":
+            q = qubits[0]
+            self.left_h(q)
+            self.left_s(q)
+            self.left_h(q)
+        elif name == "sxdg":
+            q = qubits[0]
+            self.left_h(q)
+            self.left_s(q)
+            self.left_s(q)
+            self.left_s(q)
+            self.left_h(q)
+        elif name == "cx":
+            self.left_cx(qubits[0], qubits[1])
+        elif name == "cz":
+            self.left_cz(qubits[0], qubits[1])
+        elif name == "cy":
+            c, t = qubits
+            # CY = S_t CX(c, t) Sdg_t (applied right-to-left: Sdg_t, then CX, then S_t)
+            self.left_s(t)
+            self.left_s(t)
+            self.left_s(t)
+            self.left_cx(c, t)
+            self.left_s(t)
+        elif name == "swap":
+            a, b = qubits
+            self.left_cx(a, b)
+            self.left_cx(b, a)
+            self.left_cx(a, b)
+        elif name == "iswap":
+            a, b = qubits
+            # iSWAP = S_a S_b CZ(a, b) SWAP(a, b)
+            self.left_cx(a, b)
+            self.left_cx(b, a)
+            self.left_cx(a, b)
+            self.left_cz(a, b)
+            self.left_s(a)
+            self.left_s(b)
+        else:
+            raise ValidationError(f"Unsupported Clifford gate {name!r} in CH-form.")
+
+    def amplitude(self, x_int: int) -> complex:
+        """Exact <x | omega U_C U_H | s> with full global phase."""
+        acc_x = 0
+        acc_z = 0
+        acc_exp = 0
+        F, M, gamma = self.F, self.M, self.gamma
+        rem = x_int
+        while rem:
+            lsb = rem & -rem
+            p = lsb.bit_length() - 1
+            acc_exp = (acc_exp + gamma[p] + 2 * ((acc_z & F[p]).bit_count() & 1)) & 3
+            acc_x ^= F[p]
+            acc_z ^= M[p]
+            rem ^= lsb
+        if (acc_x ^ self.s) & ~self.v:
+            return 0.0j
+        h_phase = -1.0 if ((acc_x & self.s & self.v).bit_count() & 1) else 1.0
+        inv_i = (1.0, -1.0j, -1.0, 1.0j)[acc_exp]
+        return self.omega * inv_i * h_phase * (2.0 ** (-0.5 * self.v.bit_count()))
+
+
 @dataclass(frozen=True)
 class StabilizerBranch:
     """Single stabilizer branch coefficient and metadata."""
@@ -274,6 +549,7 @@ class ExtendedStabilizerPlan:
     _compiled_ops: tuple[tuple[str, tuple[int, ...], float | None], ...] = field(
         default=(), repr=False
     )
+    _global_phase: complex = field(default=1.0 + 0.0j, repr=False)
 
     @classmethod
     def compile(
@@ -301,6 +577,8 @@ class ExtendedStabilizerPlan:
             raise ValidationError("max_non_clifford must be a non-negative integer.")
         max_non_clifford = int(max_non_clifford)
 
+        gp_val = float(circ.global_phase.evaluate({}))
+        scalar_phase: complex = cmath.exp(1j * gp_val) if gp_val != 0.0 else (1.0 + 0.0j)
         compiled: list[tuple[str, tuple[int, ...], float | None]] = []
         t_count = 0
         for op in circ.operations:
@@ -314,26 +592,45 @@ class ExtendedStabilizerPlan:
                 t_count += 1
             elif name in _ROTATION_GATES:
                 ang = _eval_op_angle(op)
-                is_cl, q_turns = _is_clifford_angle(ang)
-                if is_cl and name in {"rz", "p", "u1"}:
+                is_cl, q_mod8 = _is_clifford_angle(ang)
+                q_turns = q_mod8 % 4
+                half_sign = -1.0 if q_mod8 >= 4 else 1.0
+                if is_cl and name in {"p", "u1"}:
                     if q_turns == 1:
                         compiled.append(("s", tuple(op.qubits), None))
                     elif q_turns == 2:
                         compiled.append(("z", tuple(op.qubits), None))
                     elif q_turns == 3:
                         compiled.append(("sdg", tuple(op.qubits), None))
+                elif is_cl and name == "rz":
+                    scalar_phase *= half_sign
+                    if q_turns == 1:
+                        compiled.append(("s", tuple(op.qubits), None))
+                        scalar_phase *= cmath.exp(-0.25j * math.pi)
+                    elif q_turns == 2:
+                        compiled.append(("z", tuple(op.qubits), None))
+                        scalar_phase *= -1.0j
+                    elif q_turns == 3:
+                        compiled.append(("sdg", tuple(op.qubits), None))
+                        scalar_phase *= cmath.exp(-0.75j * math.pi)
                 elif is_cl and name == "rx":
+                    scalar_phase *= half_sign
                     if q_turns == 1:
                         compiled.append(("sx", tuple(op.qubits), None))
+                        scalar_phase *= cmath.exp(-0.25j * math.pi)
                     elif q_turns == 2:
                         compiled.append(("x", tuple(op.qubits), None))
+                        scalar_phase *= -1.0j
                     elif q_turns == 3:
                         compiled.append(("sxdg", tuple(op.qubits), None))
+                        scalar_phase *= cmath.exp(-0.75j * math.pi)
                 elif is_cl and name == "ry" and q_turns in (0, 2):
+                    scalar_phase *= half_sign
                     if q_turns == 2:
                         compiled.append(("y", tuple(op.qubits), None))
+                        scalar_phase *= -1.0j
                 elif is_cl and name in {"rxx", "ryy", "rzz"} and q_turns == 0:
-                    pass
+                    scalar_phase *= half_sign
                 else:
                     compiled.append((name, tuple(op.qubits), ang))
                     t_count += 1
@@ -363,6 +660,7 @@ class ExtendedStabilizerPlan:
             max_non_clifford=max_non_clifford,
             max_memory_mb=max_memory_mb,
             _compiled_ops=tuple(compiled),
+            _global_phase=scalar_phase,
         )
 
     def _expectation_pauli_string(self, paulis: str) -> tuple[float, int]:
@@ -592,123 +890,14 @@ class ExtendedStabilizerPlan:
                     nxt[(nx, nz)] = nxt.get((nx, nz), 0.0j) + coeff * c1 * ph
             pauli_branches = [(c, kx, kz) for (kx, kz), c in nxt.items() if abs(c) > 1e-15]
 
-        # 2. Compute the stabilizer generators of |phi_0> = C_0 |0^n>
-        # Start with Z_0, ..., Z_{n-1} (stabilizers of |0^n>) and forward-conjugate through
-        # cliff_ops
-        stab_x = [0] * n
-        stab_z = [1 << q for q in range(n)]
-        stab_r = [0] * n  # 0 -> +1, 1 -> -1
+        # 2. Evolve |phi_0> = C_0 |0^n> in exact CH-form (tracks exact global phase in O(n^2))
+        ch_state = _CHFormState(n)
         for cname, cqubits in cliff_ops:
-            inv_c = inv_map[cname]
-            for i in range(n):
-                nx, nz, sgn = _heisenberg_clifford_step(inv_c, cqubits, stab_x[i], stab_z[i], 1)
-                stab_x[i], stab_z[i] = nx, nz
-                if sgn == -1:
-                    stab_r[i] ^= 1
-
-        # 3. Gaussian elimination on stab_x to extract affine support A + x0 and rank k
-        # Put (stab_x, stab_z, stab_r) in row-echelon form on X-part:
-        # rows 0..k-1 have linearly independent X-vectors (with pivot bits piv[0..k-1]);
-        # rows k..n-1 are pure Z-stabilizers defining the affine subspace!
-        def _mul_stab(i: int, j: int) -> None:
-            """Row i <- Row j * Row i (exact Pauli product sign mod 4)."""
-            jx, jz = stab_x[j], stab_z[j]
-            ix, iz = stab_x[i], stab_z[i]
-            j_ox, j_oz, j_y = jx & ~jz, jz & ~jx, jx & jz
-            i_ox, i_oz, i_y = ix & ~iz, iz & ~ix, ix & iz
-            plus = (j_ox & i_y) | (j_y & i_oz) | (j_oz & i_ox)
-            minus = (j_y & i_ox) | (j_oz & i_y) | (j_ox & i_oz)
-            # Commuting stabilizers have even exponent (0 or 2 mod 4)
-            phase_flip = ((plus.bit_count() - minus.bit_count()) % 4) == 2
-            stab_x[i] = ix ^ jx
-            stab_z[i] = iz ^ jz
-            stab_r[i] ^= stab_r[j] ^ (1 if phase_flip else 0)
-
-        rank = 0
-        pivots: list[int] = []
-        for q in range(n):
-            bq = 1 << q
-            found = -1
-            for r in range(rank, n):
-                if stab_x[r] & bq:
-                    found = r
-                    break
-            if found == -1:
-                continue
-            if found != rank:
-                stab_x[rank], stab_x[found] = stab_x[found], stab_x[rank]
-                stab_z[rank], stab_z[found] = stab_z[found], stab_z[rank]
-                stab_r[rank], stab_r[found] = stab_r[found], stab_r[rank]
-            for r in range(n):
-                if r != rank and (stab_x[r] & bq):
-                    _mul_stab(r, rank)
-            pivots.append(q)
-            rank += 1
-
-        # Find canonical anchor bitstring x_anchor in support of |phi_0>:
-        # Solve Z-only constraints (rows rank..n-1): popcount(stab_z[r] & x) % 2 == stab_r[r]
-        # Eliminate pure Z-rows on non-pivot bits
-        z_rows = [(stab_z[r], stab_r[r]) for r in range(rank, n)]
-        # Set pivot bits of x_anchor to 0 and solve for remaining bits via GF(2) elimination
-        z_mat = [[z, rv] for z, rv in z_rows]
-        z_pivots: list[tuple[int, int]] = []
-        cur = 0
-        for q in range(n):
-            if q in pivots:
-                continue
-            bq = 1 << q
-            found = -1
-            for r in range(cur, len(z_mat)):
-                if z_mat[r][0] & bq:
-                    found = r
-                    break
-            if found == -1:
-                continue
-            if found != cur:
-                z_mat[cur], z_mat[found] = z_mat[found], z_mat[cur]
-            for r in range(len(z_mat)):
-                if r != cur and (z_mat[r][0] & bq):
-                    z_mat[r][0] ^= z_mat[cur][0]
-                    z_mat[r][1] ^= z_mat[cur][1]
-            z_pivots.append((cur, q))
-            cur += 1
-
-        x_anchor = 0
-        for row_idx, q in z_pivots:
-            if z_mat[row_idx][1]:
-                x_anchor |= 1 << q
-
-        norm_mag = 2.0 ** (-0.5 * rank)
+            ch_state.apply_clifford(cname, cqubits)
 
         def _phi0_amp(y_int: int) -> complex:
-            """Exact <y|phi_0> (fixing <x_anchor|phi_0> = 2^{-rank/2} > 0)."""
-            # Check all pure Z-stabilizers
-            for r in range(rank, n):
-                if _bit_parity(stab_z[r] & y_int) != stab_r[r]:
-                    return 0.0j
-            # Express y_int = x_anchor ^ xor_{j in S} stab_x[j] using pivot bits!
-            # Since stab_x[j] is reduced row-echelon on pivots[j], j is in S iff bit pivots[j] of (y
-            # ^ x_anchor) is 1!
-            diff = y_int ^ x_anchor
-            # Apply generator product G_S = prod_{j in S} g_j to |x_anchor>:
-            # g_j |cur> = (-1)^{r_j} * i^{popcount(x_j & z_j)} * (-1)^{popcount(z_j & cur)} |cur ^
-            # x_j>
-            cur_x = x_anchor
-            phase = 1.0 + 0.0j
-            for j in range(rank):
-                if (diff >> pivots[j]) & 1:
-                    xj, zj, rj = stab_x[j], stab_z[j], stab_r[j]
-                    # Action of Pauli operator (-1)^rj * P(xj, zj) on |cur_x>:
-                    # On each qubit q:
-                    # I|b> = |b>, X|b> = |b^1>, Z|b> = (-1)^b |b>, Y|b> = i (-1)^b |b^1>
-                    y_cnt = (xj & zj).bit_count()
-                    z_par = _bit_parity(zj & cur_x)
-                    sgn = -1 if (rj ^ z_par) else 1
-                    phase *= sgn * ((1j) ** (y_cnt % 4))
-                    cur_x ^= xj
-            if cur_x != y_int:
-                return 0.0j
-            return norm_mag * phase
+            """Exact <y|phi_0> including the exact Clifford global phase."""
+            return ch_state.amplitude(y_int)
 
         # Target bitstring integer (wire 0 = bit 0)
         x_target = 0
@@ -734,7 +923,7 @@ class ExtendedStabilizerPlan:
             re_terms.append(val.real)
             im_terms.append(val.imag)
 
-        return complex(math.fsum(re_terms), math.fsum(im_terms))
+        return self._global_phase * complex(math.fsum(re_terms), math.fsum(im_terms))
 
     def amplitudes(self, bitstrings: Sequence[str | int]) -> np.ndarray:
         """Compute exact amplitudes for a sequence of computational-basis bitstrings."""

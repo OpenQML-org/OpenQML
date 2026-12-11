@@ -1,6 +1,7 @@
 """Resident quantum geometry and geometry-first spectral steps for Torch/JAX."""
 
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import NamedTuple
 
 from ..compute.kernel import _array_backend, compute_operation, get_compute_kernel
@@ -347,17 +348,81 @@ def spectral_step(
     return SpectralStepResult(step, natural, (gradient * step).sum(), fallback | (mixing == 0))
 
 
+@lru_cache(maxsize=1)
+def _get_torch_partial_polar_fn():
+    import torch
+
+    class _PartialPolarFactor(torch.autograd.Function):
+        """Partial polar factor P = U I_active V^H with Sylvester/Lyapunov backward.
+
+        The polar-factor derivative depends only on (sigma_i + sigma_j) > 0, never
+        (sigma_i - sigma_j), so repeated singular values differentiate cleanly without
+        NaNs, and zero/inactive singular subspaces return zero gradient.
+        """
+
+        @staticmethod
+        def forward(ctx, matrix):
+            a, b = matrix.shape
+            is_zero = torch.linalg.vector_norm(matrix.reshape(-1)) == 0
+            eye = torch.eye(a, b, dtype=matrix.dtype, device=matrix.device)
+            safe_matrix = torch.where(is_zero, eye, matrix)
+            u, singular, vh = torch.linalg.svd(safe_matrix, full_matrices=False)
+            eps = (
+                2.220446049250313e-16
+                if matrix.dtype in (torch.float64, torch.complex128)
+                else 1.1920928955078125e-7
+            )
+            active = (singular > eps * max(a, b) * singular.max()) & (~is_zero)
+            polar = torch.where(
+                is_zero,
+                torch.zeros_like(matrix),
+                (u * active.to(u.dtype).unsqueeze(0)) @ vh,
+            )
+            rank = active.sum().to(dtype=matrix.dtype)
+            ctx.save_for_backward(u, singular, vh, active)
+            ctx.mark_non_differentiable(rank)
+            return polar, rank
+
+        @staticmethod
+        def backward(ctx, grad_polar, _grad_rank):
+            u, singular, vh, active = ctx.saved_tensors
+            mask = active.to(grad_polar.dtype)
+            u_a = u * mask.unsqueeze(0)
+            vh_a = mask.unsqueeze(1) * vh
+            gp_va = grad_polar @ vh_a.mH
+            m_mat = u_a.mH @ gp_va
+            active_pair = active.unsqueeze(1) & active.unsqueeze(0)
+            s_sum = singular.unsqueeze(1) + singular.unsqueeze(0)
+            safe_sum = torch.where(active_pair, s_sum, torch.ones_like(s_sum))
+            w_mat = torch.where(active_pair, (m_mat - m_mat.mH) / safe_sum, torch.zeros_like(m_mat))
+            safe_s = torch.where(active, singular, torch.ones_like(singular))
+            s_inv = torch.where(active, 1.0 / safe_s, torch.zeros_like(singular))
+            term1 = u_a @ w_mat @ vh_a
+            term2 = ((gp_va - u_a @ m_mat) * s_inv.unsqueeze(0)) @ vh_a
+            term3 = u_a @ (s_inv.unsqueeze(1) * (u_a.mH @ grad_polar - m_mat @ vh_a))
+            return term1 + term2 + term3
+
+    return _PartialPolarFactor
+
+
 def _polar_mix(vector, shapes, mixing, ops, backend):
     xp, parts, start = ops.xp, [], 0
     for a, b in shapes if mixing else ():
         matrix = vector[start : start + a * b].reshape((a, b))
-        u, singular, vh = xp.linalg.svd(matrix, full_matrices=False)
-        # The partial polar factor must leave zero singular subspaces inactive.
-        eps = 2.220446049250313e-16 if "64" in str(matrix.dtype) else 1.1920928955078125e-7
-        active = singular > eps * max(a, b) * singular.max()
-        polar = ops.matmul(u * active[None, :], vh)
-        rank = ops.array(active.sum(), real_value=True)
         norm = ops.norm(matrix.reshape(-1))
+        if backend == "torch":
+            polar, rank = _get_torch_partial_polar_fn().apply(matrix)
+        else:
+            is_zero = norm == 0
+            # Mask zero-norm inputs before SVD so backward never differentiates at zero.
+            eye = xp.eye(a, b, dtype=matrix.dtype)
+            safe_matrix = xp.where(is_zero, eye, matrix)
+            u, singular, vh = xp.linalg.svd(safe_matrix, full_matrices=False)
+            # The partial polar factor must leave zero singular subspaces inactive.
+            eps = 2.220446049250313e-16 if "64" in str(matrix.dtype) else 1.1920928955078125e-7
+            active = (singular > eps * max(a, b) * singular.max()) & (~is_zero)
+            polar = xp.where(is_zero, 0, ops.matmul(u * active[None, :], vh))
+            rank = ops.array(active.sum(), real_value=True)
         scaled = polar * norm / xp.sqrt(xp.where(rank > 0, rank, 1))
         parts.append(((1 - mixing) * matrix + mixing * scaled).reshape(-1))
         start += a * b

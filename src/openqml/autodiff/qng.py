@@ -149,22 +149,45 @@ class QuantumNaturalGradientOptimizer:
             _is_bool(seed) or not isinstance(seed, (int, np.integer)) or int(seed) < 0
         ):
             raise ValidationError("seed must be a non-negative integer or None.")
+        materialized_blocks: tuple[tuple[int, ...], ...] | None = None
         if blocks is not None:
-            if (
-                not blocks
-                or any(len(b) == 0 for b in blocks)
-                or any(
-                    _is_bool(i) or not isinstance(i, (int, np.integer)) for b in blocks for i in b
-                )
-            ):
+            if isinstance(blocks, (str, bytes)):
                 raise ValidationError(
                     "blocks must be non-empty and contain non-empty integer index blocks."
                 )
+            try:
+                raw_blocks = tuple(blocks)
+            except TypeError as exc:
+                raise ValidationError(
+                    "blocks must be non-empty and contain non-empty integer index blocks."
+                ) from exc
+            parsed_blocks: list[tuple[int, ...]] = []
+            for b in raw_blocks:
+                if isinstance(b, (str, bytes)):
+                    raise ValidationError(
+                        "blocks must be non-empty and contain non-empty integer index blocks."
+                    )
+                try:
+                    block_items = tuple(b)
+                except TypeError as exc:
+                    raise ValidationError(
+                        "blocks must be non-empty and contain non-empty integer index blocks."
+                    ) from exc
+                if not block_items or any(
+                    _is_bool(i) or not isinstance(i, (int, np.integer)) for i in block_items
+                ):
+                    raise ValidationError(
+                        "blocks must be non-empty and contain non-empty integer index blocks."
+                    )
+                parsed_blocks.append(tuple(int(i) for i in block_items))
+            if not parsed_blocks:
+                raise ValidationError(
+                    "blocks must be non-empty and contain non-empty integer index blocks."
+                )
+            materialized_blocks = tuple(parsed_blocks)
 
         self.metric_mode: MetricMode = metric_mode
-        self.blocks = (
-            tuple(tuple(int(i) for i in b) for b in blocks) if blocks is not None else None
-        )
+        self.blocks = materialized_blocks
         self.lr = float(lr)
         self._damping_init = float(np.clip(damping_init, damping_bounds[0], damping_bounds[1]))
         self.damping = self._damping_init
@@ -205,8 +228,8 @@ class QuantumNaturalGradientOptimizer:
                 y = np.linalg.solve(L, grad)
                 dx = np.linalg.solve(L.T, y)
                 evals = np.linalg.eigvalsh(g_sym)
-                lo = max(float(evals[0]), 0.0) + used_lam
-                hi = max(float(evals[-1]), 0.0) + used_lam
+                lo = float(evals[0]) + used_lam
+                hi = float(evals[-1]) + used_lam
                 return dx, used_lam, hi / max(lo, 1e-30)
             except np.linalg.LinAlgError:
                 used_lam = min(self.damping_bounds[1], max(10.0 * used_lam, 1e-6))
@@ -445,12 +468,24 @@ class QuantumNaturalGradientOptimizer:
         """Run full QNG optimization loop on a Circuit+Observable or callable loss."""
         from ..ir.core import Circuit
 
-        if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 0:
+        if (
+            _is_bool(max_steps)
+            or not isinstance(max_steps, (int, np.integer))
+            or int(max_steps) < 0
+        ):
             raise ValidationError("max_steps must be a non-negative integer.")
-        if not (math.isfinite(grad_tol) and grad_tol >= 0.0) or not (
-            math.isfinite(loss_tol) and loss_tol >= 0.0
+        max_steps = int(max_steps)
+        if (
+            _is_bool(grad_tol)
+            or _is_bool(loss_tol)
+            or not isinstance(grad_tol, (int, float, np.integer, np.floating))
+            or not isinstance(loss_tol, (int, float, np.integer, np.floating))
+            or not (math.isfinite(grad_tol) and grad_tol >= 0.0)
+            or not (math.isfinite(loss_tol) and loss_tol >= 0.0)
         ):
             raise ValidationError("grad_tol and loss_tol must be finite and non-negative.")
+        grad_tol = float(grad_tol)
+        loss_tol = float(loss_tol)
         theta = _to_float64_1d(init_params)
 
         if isinstance(circuit_or_loss, Circuit):

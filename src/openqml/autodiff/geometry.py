@@ -152,6 +152,8 @@ class QuantumMetricPlan:
                     0
                 ]
             )
+        if not np.isfinite(result).all():
+            raise ValidationError("Quantum metric products exceed finite real precision.")
         return result
 
     def matvec(self, bindings, vector):

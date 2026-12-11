@@ -1352,18 +1352,20 @@ class QuantumSubspaceExpansion:
         import numpy as np
 
         arr = np.asarray(state_or_rho, dtype=np.complex128)
+        if not np.all(np.isfinite(arr)):
+            raise ValidationError("state_or_rho must contain only finite values.")
         dim = 1 << self.num_qubits
         if arr.ndim == 1 and arr.shape[0] == dim:
             norm = float(np.linalg.norm(arr))
-            if norm <= 1e-15:
-                raise ValidationError("Statevector must have non-zero norm.")
+            if not math.isfinite(norm) or norm <= 1e-15:
+                raise ValidationError("Statevector must have finite non-zero norm.")
             sv = arr / norm
             is_pure = True
         elif arr.ndim == 2 and arr.shape == (dim, dim):
             rho = 0.5 * (arr + arr.conj().T)
             tr = float(np.real(np.trace(rho)))
-            if tr <= 1e-15:
-                raise ValidationError("Density matrix must have positive trace.")
+            if not math.isfinite(tr) or tr <= 1e-15:
+                raise ValidationError("Density matrix must have finite positive trace.")
             rho = rho / tr
             is_pure = False
         else:
@@ -1656,6 +1658,8 @@ class QuantumSingularValueTransformation:
         a = np.asarray(matrix, dtype=np.complex128)
         if a.ndim != 2 or a.shape[0] != a.shape[1] or a.shape[0] < 2:
             raise ValidationError("matrix must be a square 2D array of size >= 2.")
+        if not np.all(np.isfinite(a)):
+            raise ValidationError("matrix must contain only finite values.")
         a = 0.5 * (a + a.conj().T)
         evals, evecs = np.linalg.eigh(a)
         if float(np.max(np.abs(evals))) > 1.0 + 1e-9:
@@ -1814,6 +1818,91 @@ class VariationalQuantumLinearSolver:
             u = np.eye(dim, dtype=np.complex128) - 2.0 * np.outer(v, v.conj())
         return u * np.conj(phase)
 
+    def _build_cost_and_grad(self, a_mat: "np.ndarray", b_unit: "np.ndarray"):
+        import numpy as np
+
+        from ..autodiff.adjoint import AdjointPlan, _forward, _reverse
+        from ..errors import ResourceError, ValidationError
+        from ..ir.observables import PauliString
+        from ..sim.dense import statevector
+
+        u_b = self._state_prep_unitary(b_unit)
+        ada = a_mat.conj().T @ a_mat
+        if self.cost_type == "local":
+            p_loc = self._build_local_projector(self.num_qubits, u_b)
+            h_num = a_mat.conj().T @ p_loc @ a_mat
+        else:
+            h_num = a_mat.conj().T @ np.outer(b_unit, b_unit.conj()) @ a_mat
+        h_num = 0.5 * (h_num + h_num.conj().T)
+        ada = 0.5 * (ada + ada.conj().T)
+        n_p = len(self.param_names)
+
+        def _state(vec):
+            bind = {name: float(val) for name, val in zip(self.param_names, vec, strict=False)}
+            return np.asarray(statevector(self.ansatz.bind(bind)), dtype=np.complex128).reshape(-1)
+
+        try:
+            adjoint_plan: AdjointPlan | None = AdjointPlan(
+                self.ansatz,
+                (PauliString("I" * self.num_qubits),),
+                parameters=self.param_names,
+            )
+        except (ValidationError, ResourceError):
+            adjoint_plan = None
+        use_adjoint = adjoint_plan is not None
+
+        def _cost_only(vec):
+            psi = _state(vec)
+            num = float(np.real(np.vdot(psi, h_num @ psi)))
+            den = max(float(np.real(np.vdot(psi, ada @ psi))), 1e-15)
+            return 1.0 - num / den
+
+        def _cost_and_grad(vec):
+            nonlocal use_adjoint
+            vec = np.asarray(vec, dtype=np.float64).reshape(-1)
+            if use_adjoint and adjoint_plan is not None:
+                try:
+                    bindings = {
+                        name: np.asarray([float(val)], dtype=np.float64)
+                        for name, val in zip(self.param_names, vec, strict=False)
+                    }
+                    state = _forward(self.ansatz, bindings, 1)
+                    psi = state[0]
+                    h_psi = h_num @ psi
+                    ada_psi = ada @ psi
+                    num = float(np.real(np.vdot(psi, h_psi)))
+                    den = max(float(np.real(np.vdot(psi, ada_psi))), 1e-15)
+                    cost = 1.0 - num / den
+                    costate_vec = (num / (den * den)) * ada_psi - (1.0 / den) * h_psi
+                    costate = np.ascontiguousarray(costate_vec.reshape(1, -1), dtype=np.complex128)
+                    grad = _reverse(
+                        self.ansatz,
+                        bindings,
+                        state,
+                        costate,
+                        adjoint_plan._derivatives,
+                        n_p,
+                    )[0].astype(np.float64, copy=False)
+                    return cost, grad
+                except (ValidationError, ResourceError):
+                    use_adjoint = False
+
+            psi = _state(vec)
+            num = float(np.real(np.vdot(psi, h_num @ psi)))
+            den = max(float(np.real(np.vdot(psi, ada @ psi))), 1e-15)
+            cost = 1.0 - num / den
+            grad = np.empty(n_p, dtype=np.float64)
+            eps_fd = 1e-6
+            for k in range(n_p):
+                vp = vec.copy()
+                vm = vec.copy()
+                vp[k] += eps_fd
+                vm[k] -= eps_fd
+                grad[k] = (_cost_only(vp) - _cost_only(vm)) / (2.0 * eps_fd)
+            return cost, grad
+
+        return u_b, h_num, ada, _state, _cost_and_grad
+
     def solve(
         self,
         A: "np.ndarray",
@@ -1825,7 +1914,6 @@ class VariationalQuantumLinearSolver:
         import numpy as np
 
         from ..errors import ValidationError
-        from ..sim.dense import statevector
 
         a_mat = np.asarray(A, dtype=np.complex128)
         dim = 1 << self.num_qubits
@@ -1840,19 +1928,11 @@ class VariationalQuantumLinearSolver:
         b_unit = b_arr / b_norm
 
         svals = np.linalg.svd(a_mat, compute_uv=False)
-        cond = float(svals[0] / max(svals[-1], 1e-15))
+        if svals[-1] <= 1e-12 * max(float(svals[0]), 1.0):
+            raise ValidationError("A must be non-singular (full rank).")
+        cond = float(svals[0] / svals[-1])
         x_exact = np.linalg.solve(a_mat, b_unit)
         x_exact = x_exact / max(float(np.linalg.norm(x_exact)), 1e-15)
-
-        u_b = self._state_prep_unitary(b_unit)
-        ada = a_mat.conj().T @ a_mat
-        if self.cost_type == "local":
-            p_loc = self._build_local_projector(self.num_qubits, u_b)
-            h_num = a_mat.conj().T @ p_loc @ a_mat
-        else:
-            h_num = a_mat.conj().T @ np.outer(b_unit, b_unit.conj()) @ a_mat
-        h_num = 0.5 * (h_num + h_num.conj().T)
-        ada = 0.5 * (ada + ada.conj().T)
 
         n_p = len(self.param_names)
         rng = np.random.default_rng(self.seed)
@@ -1863,34 +1943,7 @@ class VariationalQuantumLinearSolver:
             if theta.shape[0] != n_p:
                 raise ValidationError(f"init_params must have length {n_p}.")
 
-        def _state(vec):
-            bind = {name: float(val) for name, val in zip(self.param_names, vec, strict=False)}
-            return np.asarray(statevector(self.ansatz.bind(bind)), dtype=np.complex128).reshape(-1)
-
-        def _cost_and_grad(vec):
-            psi = _state(vec)
-            num = float(np.real(np.vdot(psi, h_num @ psi)))
-            den = max(float(np.real(np.vdot(psi, ada @ psi))), 1e-15)
-            cost = 1.0 - num / den
-            grad = np.empty(n_p, dtype=np.float64)
-            shift = 0.5 * math.pi
-            for k in range(n_p):
-                vp = vec.copy()
-                vm = vec.copy()
-                vp[k] += shift
-                vm[k] -= shift
-                psip = _state(vp)
-                psim = _state(vm)
-                d_num = 0.5 * (
-                    float(np.real(np.vdot(psip, h_num @ psip)))
-                    - float(np.real(np.vdot(psim, h_num @ psim)))
-                )
-                d_den = 0.5 * (
-                    float(np.real(np.vdot(psip, ada @ psip)))
-                    - float(np.real(np.vdot(psim, ada @ psim)))
-                )
-                grad[k] = -(d_num * den - num * d_den) / (den * den)
-            return cost, grad
+        u_b, h_num, ada, _state, _cost_and_grad = self._build_cost_and_grad(a_mat, b_unit)
 
         m_v = np.zeros(n_p, dtype=np.float64)
         v_v = np.zeros(n_p, dtype=np.float64)
@@ -2229,13 +2282,21 @@ class IterativeQuantumPhaseEstimator:
 
         u_mat = np.asarray(unitary, dtype=np.complex128)
         psi = np.asarray(eigenstate, dtype=np.complex128).reshape(-1)
-        if u_mat.ndim != 2 or u_mat.shape[0] != u_mat.shape[1]:
-            raise ValidationError("unitary must be a square 2D matrix.")
+        if u_mat.ndim != 2 or u_mat.shape[0] != u_mat.shape[1] or u_mat.shape[0] < 1:
+            raise ValidationError("unitary must be a non-empty square 2D matrix.")
+        if not np.all(np.isfinite(u_mat)):
+            raise ValidationError("unitary must contain only finite values.")
         dim = u_mat.shape[0]
+        if not np.allclose(
+            u_mat.conj().T @ u_mat, np.eye(dim, dtype=np.complex128), atol=1e-7, rtol=1e-6
+        ):
+            raise ValidationError("unitary must satisfy U^dag U = I.")
         if psi.size != dim:
             raise ValidationError("eigenstate length must match unitary dimension.")
+        if not np.all(np.isfinite(psi)):
+            raise ValidationError("eigenstate must contain only finite values.")
         norm = float(np.linalg.norm(psi))
-        if norm <= 1e-15:
+        if not math.isfinite(norm) or norm <= 1e-15:
             raise ValidationError("eigenstate must be non-zero.")
         psi = psi / norm
 
@@ -2354,12 +2415,19 @@ class QuantumKrylovSubspaceSolver:
         """Solve via exact dense real-time Krylov evolution ``exp(-i k dt H) |psi_0>``."""
         H = np.asarray(hamiltonian_matrix, dtype=np.complex128)
         psi0 = np.asarray(init_state, dtype=np.complex128).reshape(-1)
-        if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != psi0.shape[0]:
+        if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != psi0.shape[0] or H.shape[0] < 1:
             raise ValidationError(
                 "hamiltonian_matrix (D, D) and init_state (D,) shapes must match."
             )
+        if not np.all(np.isfinite(H)):
+            raise ValidationError("hamiltonian_matrix must contain only finite values.")
+        if not np.all(np.isfinite(psi0)):
+            raise ValidationError("init_state must contain only finite values.")
+        norm = float(np.linalg.norm(psi0))
+        if not math.isfinite(norm) or norm <= 1e-15:
+            raise ValidationError("init_state must have finite non-zero norm.")
         H = 0.5 * (H + H.conj().T)
-        psi0 = psi0 / float(np.linalg.norm(psi0))
+        psi0 = psi0 / norm
         evals_h, evecs_h = np.linalg.eigh(H)
         coeffs = evecs_h.conj().T @ psi0
         basis = []
@@ -2430,6 +2498,27 @@ class KroneckerQuantumNaturalGradient:
         ema_decay: float = 0.95,
         kl_clip: float = 1e-2,
     ) -> None:
+        if (
+            isinstance(damping, (bool, np.bool_))
+            or not isinstance(damping, (int, float, np.number))
+            or not math.isfinite(float(damping))
+            or float(damping) <= 0.0
+        ):
+            raise ValidationError("damping must be a finite positive real number.")
+        if (
+            isinstance(ema_decay, (bool, np.bool_))
+            or not isinstance(ema_decay, (int, float, np.number))
+            or not math.isfinite(float(ema_decay))
+            or not (0.0 <= float(ema_decay) < 1.0)
+        ):
+            raise ValidationError("ema_decay must be a finite real number in [0, 1).")
+        if (
+            isinstance(kl_clip, (bool, np.bool_))
+            or not isinstance(kl_clip, (int, float, np.number))
+            or not math.isfinite(float(kl_clip))
+            or float(kl_clip) <= 0.0
+        ):
+            raise ValidationError("kl_clip must be a finite positive real number.")
         self.damping = float(damping)
         self.ema_decay = float(ema_decay)
         self.kl_clip = float(kl_clip)
@@ -2441,10 +2530,20 @@ class KroneckerQuantumNaturalGradient:
         """Update Kronecker covariance factors A = E[a a^T] and G = E[g g^T]."""
         a = np.asarray(activations, dtype=np.float64)
         g = np.asarray(pre_act_grads, dtype=np.float64)
-        if a.ndim != 2 or g.ndim != 2 or a.shape[0] != g.shape[0]:
-            raise ValueError(
-                "activations (B, d_in) and pre_act_grads (B, d_out) must share batch size B."
+        if (
+            a.ndim != 2
+            or g.ndim != 2
+            or a.shape[0] != g.shape[0]
+            or a.shape[0] < 1
+            or a.shape[1] < 1
+            or g.shape[1] < 1
+        ):
+            raise ValidationError(
+                "activations (B, d_in) and pre_act_grads (B, d_out) must be non-empty 2D arrays "
+                "sharing batch size B >= 1."
             )
+        if not np.all(np.isfinite(a)) or not np.all(np.isfinite(g)):
+            raise ValidationError("activations and pre_act_grads must contain only finite values.")
         b = float(a.shape[0])
         a_cov = (a.T @ a) / b
         g_cov = (g.T @ g) / b
@@ -2468,11 +2567,24 @@ class KroneckerQuantumNaturalGradient:
         Compute exact Kronecker-preconditioned natural gradient ``(G + gI)^{-1} M (A + gI)^{-1}``.
         """
         if self.cov_a is None or self.cov_g is None:
-            raise ValueError("Call update_factors() before precondition_gradient().")
+            raise ValidationError("Call update_factors() before precondition_gradient().")
+        if (
+            isinstance(lr, (bool, np.bool_))
+            or not isinstance(lr, (int, float, np.number))
+            or not math.isfinite(float(lr))
+            or float(lr) < 0.0
+        ):
+            raise ValidationError("lr must be a finite non-negative real number.")
         m = np.asarray(weight_grad, dtype=np.float64)
+        if m.ndim != 2 or m.shape[0] < 1 or m.shape[1] < 1:
+            raise ValidationError("weight_grad must be a non-empty 2D array.")
+        if not np.all(np.isfinite(m)):
+            raise ValidationError("weight_grad must contain only finite values.")
         d_out, d_in = m.shape
         if self.cov_g.shape != (d_out, d_out) or self.cov_a.shape != (d_in, d_in):
-            raise ValueError("weight_grad shape does not match Kronecker factors (d_out, d_in).")
+            raise ValidationError(
+                "weight_grad shape does not match Kronecker factors (d_out, d_in)."
+            )
 
         # Factored Tikhonov damping gamma = sqrt(damping)
         gamma = math.sqrt(max(self.damping, 1e-18))

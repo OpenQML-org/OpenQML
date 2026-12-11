@@ -655,6 +655,17 @@ def numeric_rows(layer, weights, inputs):
     ]
 
 
+def _numeric_float_dtype(weights, inputs):
+    import numpy as np
+
+    promoted = np.result_type(inputs.dtype, weights.dtype)
+    if np.issubdtype(promoted, np.floating):
+        return promoted
+    if promoted in (np.dtype(np.int64), np.dtype(np.uint64)):
+        return np.dtype(np.float64)
+    return np.result_type(promoted, np.float32)
+
+
 def numeric_vjp(layer, weights, inputs, cotangents, *, input_grad=True, weight_grad=True):
     """Scatter streamed gradient columns back to source ownership and batch shapes."""
     import numpy as np
@@ -689,8 +700,11 @@ def numeric_vjp(layer, weights, inputs, cotangents, *, input_grad=True, weight_g
         )
     positions = {name: i for i, name in enumerate(selected)}
     shape = broadcast_batch_shape(weights, inputs)
-    dx = np.zeros_like(inputs) if input_grad else None
-    dw = np.zeros_like(weights) if weight_grad else None
+    out_dtype = _numeric_float_dtype(weights, inputs)
+    dx_dtype = inputs.dtype if np.issubdtype(inputs.dtype, np.floating) else out_dtype
+    dw_dtype = weights.dtype if np.issubdtype(weights.dtype, np.floating) else out_dtype
+    dx = np.zeros(inputs.shape, dtype=dx_dtype) if input_grad else None
+    dw = np.zeros(weights.shape, dtype=dw_dtype) if weight_grad else None
     for i, name in enumerate(layer.input_parameters if input_grad else ()):
         if name in positions:
             dx[..., i] = _sum_to_shape(values[:, positions[name]].reshape(shape), inputs.shape[:-1])
@@ -736,4 +750,5 @@ def numeric_jvp(layer, weights, inputs, weight_tangent, input_tangent):
             batch_size=count,
             chunk_size=layer.gradient_chunk_size,
         )
-    return result.reshape(shape + (len(layer.observables),)).astype(inputs.dtype)
+    out_dtype = _numeric_float_dtype(weights, inputs)
+    return result.reshape(shape + (len(layer.observables),)).astype(out_dtype)

@@ -1,5 +1,7 @@
 """Conjugate independent Hermitian Pauli words in parallel, one bit per word."""
 
+from numbers import Integral
+
 import numpy as np
 
 _ONE_WIRE_GATES = frozenset("id x y z h s sdg sx sxdg".split())
@@ -190,23 +192,67 @@ def sample_clifford_circuit(
     1,000+ qubits in milliseconds) with an exact pure-Python CHP tableau fallback.
     Returns a ``uint8`` array of shape ``(shots, len(measure_qubits))``.
     """
+    if isinstance(shots, bool) or not isinstance(shots, Integral) or int(shots) <= 0:
+        raise ValueError(f"shots must be a positive integer, got {shots!r}.")
     n = int(circuit.num_qubits)
     mq = (
         np.arange(n, dtype=np.int32)
         if measure_qubits is None
         else np.asarray(measure_qubits, dtype=np.int32)
     )
+    if mq.ndim != 1 or not np.all((mq >= 0) & (mq < n)):
+        raise ValueError(
+            f"measure_qubits must be a 1D sequence of qubit indices in [0, {n}), "
+            f"got {measure_qubits!r}."
+        )
     gate_map = {"h": 0, "s": 1, "sdg": 2, "x": 3, "y": 4, "z": 5, "cx": 6, "cz": 7, "swap": 8}
     g_codes: list[int] = []
     q0s: list[int] = []
     q1s: list[int] = []
+
+    def _emit(code: int, a: int, b: int = 0) -> None:
+        g_codes.append(code)
+        q0s.append(a)
+        q1s.append(b)
+
+    seen_measure = False
     for op in circuit.operations:
         nm = op.name.lower()
-        if nm not in gate_map:
+        if nm in {"id", "i", "barrier"}:
+            continue
+        if nm == "measure":
+            seen_measure = True
+            continue
+        if seen_measure:
+            raise ValueError(
+                f"Mid-circuit measurement followed by {op.name!r} is not supported in "
+                "sample_clifford_circuit."
+            )
+        if nm in gate_map:
+            _emit(gate_map[nm], int(op.qubits[0]), int(op.qubits[1]) if len(op.qubits) > 1 else 0)
+        elif nm == "sx":
+            a = int(op.qubits[0])
+            _emit(0, a)
+            _emit(1, a)
+            _emit(0, a)
+        elif nm == "sxdg":
+            a = int(op.qubits[0])
+            _emit(0, a)
+            _emit(2, a)
+            _emit(0, a)
+        elif nm == "cy":
+            a, b = int(op.qubits[0]), int(op.qubits[1])
+            _emit(2, b)
+            _emit(6, a, b)
+            _emit(1, b)
+        elif nm == "iswap":
+            a, b = int(op.qubits[0]), int(op.qubits[1])
+            _emit(8, a, b)
+            _emit(1, a)
+            _emit(1, b)
+            _emit(7, a, b)
+        else:
             raise ValueError(f"Non-Clifford gate {op.name!r} in sample_clifford_circuit.")
-        g_codes.append(gate_map[nm])
-        q0s.append(int(op.qubits[0]))
-        q1s.append(int(op.qubits[1]) if len(op.qubits) > 1 else 0)
 
     g_arr = np.asarray(g_codes, dtype=np.int32)
     q0_arr = np.asarray(q0s, dtype=np.int32)

@@ -37,7 +37,11 @@ jobs:
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install ".[gpu]" "${{ matrix.compiler }}" pytest
       - run: python -m pytest -q tests/test_device_kernels.py -k offline
-      - run: python -m pytest -q tests/test_device_kernels.py -k 'not offline'
+      - run: >-
+          python -m pytest -q tests/test_device_kernels.py
+          tests/test_v076_gpu_accelerator_fixes.py tests/test_v076_r2_gpu_ntk_fixes.py
+          tests/test_v076_r3_gpu_device_fixes.py tests/test_v076_r8_gpu_triton_mps_fixes.py
+          -k 'not offline'
         env:
           TRITON_INTERPRET: '1'
   tensor-distribution:

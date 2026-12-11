@@ -400,6 +400,8 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
                     _, coefficients = angles[0]
                     for position, coefficient in coefficients:
                         result[:, position] += local * _eval_expr(coefficient, bindings)
+            if not np.isfinite(result).all():
+                raise ValidationError("Adjoint derivatives exceed finite real precision.")
             return result
 
     for idx in range(len(ops_seq) - 1, first_active - 1, -1):

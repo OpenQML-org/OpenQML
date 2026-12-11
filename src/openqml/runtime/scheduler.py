@@ -20,7 +20,13 @@ from ..errors import (
     ValidationError,
     _as_tuple,
 )
-from ._validation import validate_shots
+from ._validation import (
+    validate_density,
+    validate_expectations,
+    validate_shots,
+    validate_state,
+    validate_states,
+)
 from .backends import BackendCapabilities, ExecutionOptions
 from .costs import (
     BudgetLedger,
@@ -244,6 +250,31 @@ class QPUBackend:
             raise ValidationError("QPU availability checks must return a boolean.")
         return value
 
+    def _validate_sync_result(self, name, result, args, kwargs):
+        if name == "expectations_batch":
+            circuits = args[0] if len(args) > 0 else kwargs.get("circuits")
+            observables = args[1] if len(args) > 1 else kwargs.get("observables")
+            if circuits is not None and observables is not None:
+                return validate_expectations(
+                    result,
+                    len(circuits),
+                    observables,
+                    bounded=self.capabilities.bounded_expectations,
+                )
+        elif name == "run":
+            circuit = args[0] if len(args) > 0 else kwargs.get("circuit")
+            if circuit is not None:
+                return validate_state(result, circuit)
+        elif name == "run_batch":
+            circuits = args[0] if len(args) > 0 else kwargs.get("circuits")
+            if circuits is not None:
+                return validate_states(result, circuits)
+        elif name == "run_density":
+            circuit = args[0] if len(args) > 0 else kwargs.get("circuit")
+            if circuit is not None:
+                return validate_density(result, circuit)
+        return result
+
     def __getattr__(self, name):
         implementation = getattr(object.__getattribute__(self, "backend"), name)
         if name == "with_shots" and callable(implementation):
@@ -261,10 +292,14 @@ class QPUBackend:
             def invoke(*args, **kwargs):
                 if not self.is_available():
                     raise BackendUnavailableError(f"QPU {self.name!r} is unavailable.")
+                from .recovery import PendingJob
+
                 ticket = self._breaker.acquire()
                 try:
                     with recovery_context(self.recovery):
                         result = implementation(*args, **kwargs)
+                    if not isinstance(result, PendingJob):
+                        result = self._validate_sync_result(name, result, args, kwargs)
                 except BaseException as exc:
                     if (
                         getattr(exc, "submitted", None) is not False
@@ -281,8 +316,6 @@ class QPUBackend:
                     else:
                         self._breaker.abandon_probe(ticket)
                     raise
-                from .recovery import PendingJob
-
                 if isinstance(result, PendingJob):
                     result._track_breaker(self._breaker, ticket)
                 else:

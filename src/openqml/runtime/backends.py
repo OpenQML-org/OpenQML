@@ -431,7 +431,10 @@ def auto_select_backend(*, prefer_gpu: bool = True, fallback: str = "cpu") -> St
 
         if hardware_summary().get("gpu_detected"):
             try:
-                return get_backend("gpu")
+                gpu = get_backend("gpu")
+                if gpu.is_available():
+                    return gpu
+                _LOGGER.debug("GPU backend reported unavailable; falling back to %s.", fallback)
             except Exception as exc:
                 _LOGGER.debug(
                     "GPU backend initialization failed; falling back to %s: %s", fallback, exc

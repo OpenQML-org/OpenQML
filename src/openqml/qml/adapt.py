@@ -40,9 +40,26 @@ def _pauli_masks(label: str) -> tuple[int, int, int]:
     return x_mask, z_mask, y_cnt & 3
 
 
+def _pauli_sign(pauli_string: PauliString) -> float:
+    """Return +1.0 or -1.0 matching the normalized real sign of a PauliString coefficient."""
+    coeff = complex(pauli_string.coefficient)
+    if not (np.isfinite(coeff.real) and np.isfinite(coeff.imag)):
+        raise ValidationError(
+            "PoolOperator PauliString coefficient must be finite; "
+            f"got {pauli_string.coefficient!r}."
+        )
+    if abs(coeff.imag) > 1e-12 or abs(coeff.real) <= 1e-12:
+        raise ValidationError(
+            f"PoolOperator PauliString coefficient must be non-zero real; "
+            f"got {pauli_string.coefficient!r}."
+        )
+    return -1.0 if float(coeff.real) < 0.0 else 1.0
+
+
 def _apply_pool_exp(op: PoolOperator, angle: float, state: np.ndarray) -> np.ndarray:
     """Apply exp(-i * angle * op) matrix-free via C99 apply_pauli_rotation when available."""
     if op.pauli_string is not None:
+        sign = _pauli_sign(op.pauli_string)
         try:
             from ..sim import _cpu_kernels
 
@@ -52,7 +69,7 @@ def _apply_pool_exp(op: PoolOperator, angle: float, state: np.ndarray) -> np.nda
         if fn is not None:
             xm, zm, ym = _pauli_masks(op.pauli_string.paulis)
             out = np.ascontiguousarray(state, dtype=np.complex128).copy()
-            fn(out, xm, zm, ym, 2.0 * float(angle), True)
+            fn(out, xm, zm, ym, 2.0 * sign * float(angle), True)
             return out
     return _expm_hermitian(op.matrix, float(angle)) @ state
 
@@ -109,18 +126,28 @@ class AdaptQNNConfig:
             ("dla_dim_cap", self.dla_dim_cap, 1),
             ("reopt_steps", self.reopt_steps, 0),
         ):
-            if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < low:
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, np.integer))
+                or int(val) < low
+            ):
                 raise ValidationError(f"{name} must be an integer >= {low}; got {val!r}.")
-        if not np.isfinite(self.grad_tol) or self.grad_tol < 0.0:
-            raise ValidationError(f"grad_tol must be finite and >= 0; got {self.grad_tol!r}.")
-        if not np.isfinite(self.grad_norm_tol) or self.grad_norm_tol < 0.0:
-            raise ValidationError(
-                f"grad_norm_tol must be finite and >= 0; got {self.grad_norm_tol!r}."
-            )
-        if not np.isfinite(self.reopt_lr) or self.reopt_lr <= 0.0:
-            raise ValidationError(f"reopt_lr must be finite and > 0; got {self.reopt_lr!r}.")
-        if not np.isfinite(self.qng_damping) or self.qng_damping <= 0.0:
-            raise ValidationError(f"qng_damping must be finite and > 0; got {self.qng_damping!r}.")
+        for name, val in (("grad_tol", self.grad_tol), ("grad_norm_tol", self.grad_norm_tol)):
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.integer, np.floating))
+                or not np.isfinite(val)
+                or float(val) < 0.0
+            ):
+                raise ValidationError(f"{name} must be finite and >= 0; got {val!r}.")
+        for name, val in (("reopt_lr", self.reopt_lr), ("qng_damping", self.qng_damping)):
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.integer, np.floating))
+                or not np.isfinite(val)
+                or float(val) <= 0.0
+            ):
+                raise ValidationError(f"{name} must be finite and > 0; got {val!r}.")
 
 
 class OperatorPool:
@@ -147,6 +174,8 @@ class OperatorPool:
             norm = float(np.linalg.norm(h, ord=2))
             if norm < 1e-12:
                 continue
+            if op.pauli_string is not None:
+                _pauli_sign(op.pauli_string)
             cleaned.append(PoolOperator(op.name, h / norm, op.weight, op.pauli_string))
         if not cleaned:
             raise ValidationError(
@@ -159,29 +188,35 @@ class OperatorPool:
 
     @classmethod
     def pauli_local(cls, n_qubits: int, *, max_weight: int = 2) -> OperatorPool:
-        """Build 1- and 2-local Pauli operator pool (excluding identity)."""
-        if n_qubits < 1 or max_weight < 1:
-            raise ValidationError("n_qubits and max_weight must be >= 1.")
+        """Build k-local Pauli operator pool up to max_weight (excluding identity)."""
+        import itertools
+
+        if (
+            isinstance(n_qubits, (bool, np.bool_))
+            or not isinstance(n_qubits, (int, np.integer))
+            or int(n_qubits) < 1
+        ):
+            raise ValidationError(f"n_qubits must be an integer >= 1; got {n_qubits!r}.")
+        n_q = int(n_qubits)
+        if (
+            isinstance(max_weight, (bool, np.bool_))
+            or not isinstance(max_weight, (int, np.integer))
+            or int(max_weight) < 1
+            or int(max_weight) > n_q
+        ):
+            raise ValidationError(
+                f"max_weight must be an integer in [1, {n_q}]; got {max_weight!r}."
+            )
+        max_w = min(int(max_weight), n_q)
         ops: list[PoolOperator] = []
-        # 1-body Paulis
-        for q in range(n_qubits):
-            for ax in ("X", "Y", "Z"):
-                chars = ["I"] * n_qubits
-                chars[q] = ax
-                lbl = "".join(chars)
-                ops.append(PoolOperator(lbl, _pauli_to_matrix(lbl), 1, PauliString(lbl)))
-        if max_weight >= 2:
-            for i in range(n_qubits):
-                for j in range(i + 1, n_qubits):
-                    for a1 in ("X", "Y", "Z"):
-                        for a2 in ("X", "Y", "Z"):
-                            chars = ["I"] * n_qubits
-                            chars[i] = a1
-                            chars[j] = a2
-                            lbl = "".join(chars)
-                            ops.append(
-                                PoolOperator(lbl, _pauli_to_matrix(lbl), 2, PauliString(lbl))
-                            )
+        for weight in range(1, max_w + 1):
+            for sites in itertools.combinations(range(n_q), weight):
+                for axes in itertools.product(("X", "Y", "Z"), repeat=weight):
+                    chars = ["I"] * n_q
+                    for site, ax in zip(sites, axes, strict=False):
+                        chars[site] = ax
+                    lbl = "".join(chars)
+                    ops.append(PoolOperator(lbl, _pauli_to_matrix(lbl), weight, PauliString(lbl)))
         return cls(ops)
 
 
@@ -265,10 +300,15 @@ class AdaptQNNBuilder:
             masks_cache = getattr(self.pool, "_pauli_masks_cache", None)
             if masks_cache is None:
                 parsed = [_pauli_masks(op.pauli_string.paulis) for op in self.pool.operators]
+                signs = np.asarray(
+                    [_pauli_sign(op.pauli_string) for op in self.pool.operators],
+                    dtype=np.float64,
+                )
                 masks_cache = (
                     np.asarray([m[0] for m in parsed], dtype=np.uint64),
                     np.asarray([m[1] for m in parsed], dtype=np.uint64),
                     np.asarray([m[2] for m in parsed], dtype=np.uint32),
+                    signs,
                 )
                 self.pool._pauli_masks_cache = masks_cache
             c_comm(
@@ -280,6 +320,7 @@ class AdaptQNNBuilder:
                 grads,
                 True,
             )
+            grads *= masks_cache[3]
             grads[np.abs(grads) < 1e-14] = 0.0
         else:
             for idx, op in enumerate(self.pool.operators):
@@ -453,7 +494,12 @@ class AdaptQNNBuilder:
 
         if not self._ansatz:
             dim = self.pool.operators[0].matrix.shape[0]
-            n_q = int(round(np.log2(dim)))
+            if dim < 2 or (dim & (dim - 1)) != 0:
+                raise ValidationError(
+                    "export_circuit requires operator dimension to be a power of 2 >= 2; "
+                    f"got {dim}."
+                )
+            n_q = dim.bit_length() - 1
             return Circuit(n_q)
         if any(op.pauli_string is None for op in self._ansatz):
             raise ValidationError(
@@ -475,10 +521,11 @@ class AdaptQNNBuilder:
             # CNOT ladder
             for a, b in zip(active[:-1], active[1:], strict=False):
                 circ = circ.cx(a, b)
+            sign = _pauli_sign(op.pauli_string)
             angle = (
-                float(2.0 * th)
+                float(2.0 * sign * th)
                 if bind_parameters
-                else (2.0 * Parameter(f"{parameter_prefix}_{idx}"))
+                else ((2.0 * sign) * Parameter(f"{parameter_prefix}_{idx}"))
             )
             circ = circ.rz(angle, active[-1])
             # Uncompute CNOT ladder

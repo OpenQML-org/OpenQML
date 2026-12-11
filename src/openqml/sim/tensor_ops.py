@@ -498,9 +498,10 @@ def _contract_pair(
                     c_dim = math.prod(arr_a.shape[ndim_a - k :])
                     fa_shape = arr_a.shape[: ndim_a - k]
                     fb_shape = arr_b.shape[k:]
-                    res = np.matmul(arr_a.reshape(-1, c_dim), arr_b.reshape(c_dim, -1)).reshape(
-                        *fa_shape, *fb_shape
-                    )
+                    res = np.matmul(
+                        arr_a.reshape(math.prod(fa_shape), c_dim),
+                        arr_b.reshape(c_dim, math.prod(fb_shape)),
+                    ).reshape(*fa_shape, *fb_shape)
                 else:
                     res = np.tensordot(arr_a, arr_b, axes=(contract_a, contract_b))
 
@@ -1029,10 +1030,10 @@ def mode_n_product(tensor: np.ndarray, matrix: np.ndarray, mode: int) -> np.ndar
     out_dim = mat.shape[0]
     arr_c = np.ascontiguousarray(arr)
     if norm_mode == 0:
-        out = np.matmul(mat, arr_c.reshape(d_mode, -1))
+        out = np.matmul(mat, arr_c.reshape(d_mode, math.prod(arr_c.shape[1:])))
         return out.reshape(out_dim, *arr_c.shape[1:])
     if norm_mode == arr_c.ndim - 1:
-        out = np.matmul(arr_c.reshape(-1, d_mode), mat.T)
+        out = np.matmul(arr_c.reshape(math.prod(arr_c.shape[:-1]), d_mode), mat.T)
         return out.reshape(*arr_c.shape[:-1], out_dim)
     left_shape = arr_c.shape[:norm_mode]
     right_shape = arr_c.shape[norm_mode + 1 :]
@@ -1423,7 +1424,7 @@ def cp_als_decompose(
     for m in range(ndim):
         if seed is None and shape[m] >= r:
             unfolded = _unfold_mode(arr, m)
-            u, _, _ = np.linalg.svd(unfolded, full_matrices=False)
+            u, _, _ = np.linalg.svd(unfolded, full_matrices=(unfolded.shape[1] < r))
             f = u[:, :r].astype(dtype, copy=True)
         else:
             re = rng.normal(size=(shape[m], r))

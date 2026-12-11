@@ -263,9 +263,18 @@ class QuantumRMSNorm:
                         f"(e.g. shape (batch, {self.dim})), got shape {tuple(x.shape)}."
                     )
                 x_c = x.contiguous()
-                rms = torch.sqrt(torch.mean(x_c * x_c, dim=-1, keepdim=True) + self.eps)
+                is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
+                if not torch.jit.is_tracing() and not is_compiling:
+                    if not torch.isfinite(x_c).all():
+                        raise ValidationError("Input to HybridRMSNorm contains NaN or Inf values.")
+                scale = x_c.abs().amax(dim=-1, keepdim=True).clamp_min(1.0).detach()
+                scaled = x_c / scale
+                eps_scaled = (self.eps / scale) / scale
+                rms_scaled = torch.sqrt(
+                    torch.mean(scaled * scaled, dim=-1, keepdim=True) + eps_scaled
+                )
                 g = self.gamma.to(dtype=x_c.dtype, device=x_c.device)
-                return (x_c / rms) * g
+                return (scaled / rms_scaled) * g
 
             def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
                 g_np = self.gamma.detach().cpu().to(torch.float64).contiguous().numpy()
@@ -416,6 +425,10 @@ class QuantumSwiGLU:
                         f"(e.g. shape (batch, {self.in_features})), got shape {tuple(x.shape)}."
                     )
                 x_c = x.contiguous()
+                is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
+                if not torch.jit.is_tracing() and not is_compiling:
+                    if not torch.isfinite(x_c).all():
+                        raise ValidationError("Input to HybridSwiGLU contains NaN or Inf values.")
                 dt = x_c.dtype
                 dev = x_c.device
                 g_pre = x_c @ self.w_gate.to(dtype=dt, device=dev)

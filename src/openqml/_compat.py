@@ -98,7 +98,6 @@ _ALIASES = MappingProxyType(
         "openqml.layers": "openqml.qml.layers",
         "openqml.measurement": "openqml.sim.measurement",
         "openqml.mitigation": "openqml.sim.mitigation",
-        "openqml.models": "openqml.qml.models",
         "openqml.multiscale": "openqml.qml.multiscale",
         "openqml.observables": "openqml.ir.observables",
         "openqml.optimization": "openqml.autodiff.optimization",
