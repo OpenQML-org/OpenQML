@@ -1934,21 +1934,56 @@ class YieldCurveTermStructureEngine:
         y_mkt = np.asarray(market_zero_rates, dtype=np.float64).reshape(-1)
         if t_arr.shape[0] < 6 or t_arr.shape != y_mkt.shape:
             raise ValidationError("Need at least 6 matching (maturity, zero_rate) observations.")
+        if not np.all(np.isfinite(t_arr)) or not np.all(np.isfinite(y_mkt)):
+            raise ValidationError("maturities and market_zero_rates must be finite.")
+        if np.any(t_arr <= 0.0):
+            raise ValidationError("maturities must be strictly positive.")
 
-        x0 = np.array(
-            [float(y_mkt[-1]), float(y_mkt[0] - y_mkt[-1]), 0.01, -0.01, 1.5, 5.0], dtype=np.float64
+        order = np.argsort(t_arr)
+        t_sorted = t_arr[order]
+        y_sorted = y_mkt[order]
+
+        y_min = float(np.min(y_sorted))
+        y_max = float(np.max(y_sorted))
+        spread_scale = max(0.25, float(y_max - y_min) + 0.15)
+        lb = np.array(
+            [
+                min(-0.05, y_min - 0.10),
+                -spread_scale,
+                -max(0.35, spread_scale),
+                -max(0.35, spread_scale),
+                0.15,
+                0.5,
+            ],
+            dtype=np.float64,
         )
+        ub = np.array(
+            [
+                max(0.25, y_max + 0.10),
+                spread_scale,
+                max(0.35, spread_scale),
+                max(0.35, spread_scale),
+                10.0,
+                25.0,
+            ],
+            dtype=np.float64,
+        )
+        x0 = np.array(
+            [float(y_sorted[-1]), float(y_sorted[0] - y_sorted[-1]), 0.01, -0.01, 1.5, 5.0],
+            dtype=np.float64,
+        )
+        x0 = np.clip(x0, lb + 1e-6, ub - 1e-6)
 
         def _resid(x: np.ndarray) -> np.ndarray:
             p = NSSParams(
                 float(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])
             )
-            return self.zero_rate(t_arr, p) - y_mkt
+            return self.zero_rate(t_sorted, p) - y_sorted
 
         res = least_squares(
             _resid,
             x0,
-            bounds=([-0.05, -0.25, -0.35, -0.35, 0.15, 0.5], [0.25, 0.25, 0.35, 0.35, 10.0, 25.0]),
+            bounds=(lb, ub),
             ftol=1e-13,
             xtol=1e-13,
             gtol=1e-13,

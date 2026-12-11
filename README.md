@@ -128,4 +128,4 @@ Run from a source checkout:
 - [Shared Compute Kernel and Compilation](docs/compute.md)
 - [Backends, GPU, and Tensor Networks](docs/runtime.md)
 
-[API Reference](docs/api.md) | [Changelog](CHANGELOG.md) | [Contributing](CONTRIBUTING.md) | [Apache-2.0](LICENSE)
+[API Reference](docs/api.md) | [Contributing](CONTRIBUTING.md) | [Apache-2.0](LICENSE)

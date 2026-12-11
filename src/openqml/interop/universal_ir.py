@@ -878,7 +878,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
     cleaned = clean_source(source)
     lines: list[str] = []
     for raw_line in cleaned.splitlines():
-        if ";" not in raw_line or "{" in raw_line or "}" in raw_line:
+        if ";" not in raw_line:
             lines.append(raw_line)
             continue
         indent = raw_line[: len(raw_line) - len(raw_line.lstrip())]
@@ -886,8 +886,8 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         quote: str | None = None
         escaped = False
         for ch in raw_line:
-            buf.append(ch)
             if quote is not None:
+                buf.append(ch)
                 if escaped:
                     escaped = False
                 elif ch == "\\":
@@ -896,11 +896,18 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                     quote = None
             elif ch in {'"', "'"}:
                 quote = ch
-            elif ch == ";":
-                seg = "".join(buf).strip()
-                if seg:
-                    lines.append(indent + seg)
+                buf.append(ch)
+            elif ch == "}":
+                tail = "".join(buf).strip()
+                if tail:
+                    lines.append(indent + tail)
+                lines.append(indent + "}")
                 buf.clear()
+            else:
+                buf.append(ch)
+                if ch in ";{":
+                    lines.append(indent + "".join(buf).strip())
+                    buf.clear()
         tail = "".join(buf).strip()
         if tail:
             lines.append(indent + tail)
@@ -1031,12 +1038,42 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 mods.append(GateModifier("pow", exponent=exp_val))
         return mods, ctrl_count
 
+    _GPHASE_ZERO_RE = re.compile(r"^gphase\s*\((.*)\)$", re.IGNORECASE)
+
+    def _lower_modified_gphase(
+        params_gp: tuple[float, ...],
+        all_q_gp: list[int],
+        mods_gp: list[GateModifier],
+        ctrl_n_gp: int,
+    ) -> tuple[list[Operation], float | None]:
+        if len(all_q_gp) != ctrl_n_gp:
+            raise ValidationError(
+                f"Gate 'gphase' with {ctrl_n_gp} control(s) expects "
+                f"{ctrl_n_gp} qubit(s), got {len(all_q_gp)}."
+            )
+        if len(params_gp) != 1:
+            raise ValidationError(f"Gate 'gphase' expects 1 angle parameter; got {len(params_gp)}.")
+        theta_gp = float(params_gp[0])
+        eff_mods = []
+        for mod in mods_gp:
+            if mod.kind == "inv":
+                theta_gp = -theta_gp
+            elif mod.kind == "pow":
+                theta_gp *= float(mod.exponent)
+            else:
+                eff_mods.append(mod)
+        if ctrl_n_gp == 0:
+            return [], theta_gp
+        phase_circuit = Circuit(max(all_q_gp) + 1, global_phase=theta_gp)
+        lowered = lowerer.lower_circuit(phase_circuit, eff_mods, control_wires=all_q_gp)
+        return list(lowered.operations), None
+
     def _inline_custom_gate(
         cg_name: str,
         actual_params: tuple[float, ...],
         actual_qubits: tuple[int, ...],
         depth: int = 0,
-    ) -> list[Operation]:
+    ) -> Circuit:
         if depth > 32:
             raise ValidationError(
                 f"Custom gate expansion for {cg_name!r} exceeds maximum recursion depth (32)."
@@ -1055,6 +1092,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         p_env = dict(zip(formal_params, actual_params, strict=True))
         q_env = dict(zip(formal_qubits, actual_qubits, strict=True))
         ops_out: list[Operation] = []
+        global_phase = 0.0
         for bstmt in body_stmts:
             if "@" in bstmt:
                 bparts = [pt.strip() for pt in bstmt.split("@")]
@@ -1063,6 +1101,16 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             else:
                 bmods, bctrl_n = [], 0
                 bcall = bstmt
+            phase_match = _GPHASE_ZERO_RE.match(bcall)
+            if phase_match:
+                phase_params = tuple(
+                    _eval_numeric_expr(angle, env=p_env)
+                    for angle in phase_match.group(1).split(",")
+                    if angle.strip()
+                )
+                _, phase = _lower_modified_gphase(phase_params, [], bmods, bctrl_n)
+                global_phase += float(phase)
+                continue
             bmg = _GATE_CALL_RE.match(bcall)
             if not bmg:
                 raise ValidationError(f"Invalid statement {bstmt!r} in custom gate {cg_name!r}.")
@@ -1093,6 +1141,10 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 raise ValidationError(
                     f"Duplicate qubit wire in custom gate {cg_name!r} body: {sall_q}."
                 )
+            if sname == "gphase":
+                gp_ops, _ = _lower_modified_gphase(sparams, sall_q, bmods, bctrl_n)
+                ops_out.extend(gp_ops)
+                continue
             if bmods:
                 if len(sall_q) <= bctrl_n:
                     raise ValidationError(
@@ -1106,8 +1158,13 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 stgt = tuple(sall_q)
 
             if sname in custom_gates:
-                sub_ops = _inline_custom_gate(sname, sparams, stgt, depth + 1)
-            elif sname == "ecr":
+                sub = _inline_custom_gate(sname, sparams, stgt, depth + 1)
+                if bmods:
+                    sub = lowerer.lower_circuit(sub, bmods, control_wires=sctrl)
+                ops_out.extend(sub.operations)
+                global_phase += float(sub.global_phase.evaluate({}))
+                continue
+            if sname == "ecr":
                 sub_ops = _synthesize_2q_unitary(_ECR_MATRIX, stgt[0], stgt[1], atol=atol)
             elif len(stgt) == 1:
                 sub_ops = [Operation(sname, stgt, sparams)]
@@ -1119,7 +1176,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 )
 
             if bmods:
-                if len(stgt) == 1 and sname not in custom_gates:
+                if len(stgt) == 1:
                     sub_ops = lowerer.lower_operation(sub_ops[0], bmods, control_wires=sctrl)
                 else:
                     sub_c = Circuit(max(sall_q) + 1, operations=tuple(sub_ops))
@@ -1127,7 +1184,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                         lowerer.lower_circuit(sub_c, bmods, control_wires=sctrl).operations
                     )
             ops_out.extend(sub_ops)
-        return ops_out
+        return Circuit(max(actual_qubits) + 1, operations=tuple(ops_out), global_phase=global_phase)
 
     out_lines: list[str] = []
     gate_brace_depth = 0
@@ -1176,6 +1233,15 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         mod_tokens, gate_call = parts[:-1], parts[-1]
         modifiers, total_ctrl_wires = _parse_modifier_tokens(mod_tokens)
 
+        mg0 = _GPHASE_ZERO_RE.match(gate_call)
+        if mg0:
+            params = tuple(_eval_numeric_expr(a) for a in mg0.group(1).split(",") if a.strip())
+            gp_ops, theta_zero = _lower_modified_gphase(params, [], modifiers, total_ctrl_wires)
+            if theta_zero is not None:
+                out_lines.append(indent + f"gphase({theta_zero!r});")
+            else:
+                out_lines.extend(indent + _fmt_op(o) for o in gp_ops)
+            continue
         mg = _GATE_CALL_RE.match(gate_call)
         if not mg:
             raise ValidationError(f"Invalid gate call in modified statement: {gate_call!r}.")
@@ -1192,6 +1258,13 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         all_q = [_resolve_qubit(t) for t in mg.group(3).split(",")]
         if len(set(all_q)) != len(all_q):
             raise ValidationError(f"Duplicate qubit wire in modified gate {gname!r}: {all_q}.")
+        if gname == "gphase":
+            gp_ops, theta_zero = _lower_modified_gphase(params, all_q, modifiers, total_ctrl_wires)
+            if theta_zero is not None:
+                out_lines.append(indent + f"gphase({theta_zero!r});")
+            else:
+                out_lines.extend(indent + _fmt_op(o) for o in gp_ops)
+            continue
         if len(all_q) <= total_ctrl_wires:
             raise ValidationError(
                 f"Gate {gname!r} with {total_ctrl_wires} control(s) received only "
@@ -1201,11 +1274,12 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         tgt_wires = tuple(all_q[total_ctrl_wires:])
 
         if gname in custom_gates:
-            base_ops = _inline_custom_gate(gname, params, tgt_wires)
-            sub = Circuit(max(all_q) + 1, operations=tuple(base_ops))
-            lowered_ops = list(
-                lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires).operations
-            )
+            sub = _inline_custom_gate(gname, params, tgt_wires)
+            lowered = lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires)
+            phase = float(lowered.global_phase.evaluate({}))
+            if phase:
+                out_lines.append(indent + f"gphase({phase!r});")
+            lowered_ops = list(lowered.operations)
         elif len(tgt_wires) == 1:
             base_op = Operation(gname, tgt_wires, params)
             lowered_ops = lowerer.lower_operation(base_op, modifiers, control_wires=ctrl_wires)
@@ -1612,10 +1686,11 @@ class UniversalConverter:
         elif tgt_dialect == "json_ir":
             output = to_json_ir(lowered, source="openqml", as_dict=json_as_dict)
         elif tgt_dialect == "qir":
-            has_ctrl_flow = lowered.has_runtime_control or any(
-                op.name == "if_else" for _, op in lowered.walk_operations()
+            from .qir import _requires_adaptive_profile
+
+            profile: Literal["base", "adaptive"] = (
+                "adaptive" if _requires_adaptive_profile(lowered) else "base"
             )
-            profile: Literal["base", "adaptive"] = "adaptive" if has_ctrl_flow else "base"
             output = export_qir(lowered, profile=profile)
         elif tgt_dialect in {"openqasm2", "openqasm3"}:
             from .conversion import convert as _legacy_convert

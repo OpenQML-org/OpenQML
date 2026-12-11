@@ -364,3 +364,175 @@ def test_builtin_numpy_instance_retains_native_density_batch_options():
     rho = density_matrix(Circuit(1), backend=get_backend("numpy"), batch_shape=(3,))
     if rho.shape != (3, 2, 2):
         pytest.fail("Unexpected result.")
+
+
+def test_mps_tebd_imaginary_time_and_canonical_truncation():
+    import numpy as np
+
+    from openqml import Circuit, Parameter, PauliString
+    from openqml.autodiff.adjoint import adjoint_vjp
+    from openqml.autodiff.geometry import quantum_metric
+    from openqml.sim._mps import mps_adjoint_vjp, mps_fubini_study_metric, mps_tebd_evolve
+
+    plus = np.array([1.0, 1.0], dtype=np.complex128) / np.sqrt(2.0)
+    sites = [plus.reshape(1, 2, 1).copy() for _ in range(4)]
+    zz = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.complex128)
+    evolved, _ = mps_tebd_evolve(
+        sites,
+        {0: -2.0 * zz, 1: -2.0 * zz, 2: -2.0 * zz},
+        dt=1.0,
+        n_steps=100,
+        max_bond_dimension=16,
+        max_discarded_weight=None,
+        imaginary_time=True,
+    )
+    sv = evolved[0]
+    for s in evolved[1:]:
+        sv = np.tensordot(sv, s, axes=([-1], [0]))
+    sv = sv.reshape(-1)
+    assert abs(float(np.linalg.norm(sv)) - 1.0) < 1e-10
+    assert float(abs(sv[0]) ** 2 + abs(sv[-1]) ** 2) > 1.0 - 1e-8
+
+    n = 6
+    params = [Parameter(f"t{i}") for i in range(n)]
+    c = Circuit(n)
+    for _ in range(2):
+        for q in range(n):
+            c = c.ry(params[q], q)
+        for q in range(0, n - 1, 2):
+            c = c.cx(q, q + 1)
+        for q in range(1, n - 1, 2):
+            c = c.cx(q, q + 1)
+    bind = {p.name: 0.3 + 0.1 * i for i, p in enumerate(params)}
+    obs = [PauliString("Z" + "I" * (n - 1))]
+    _, grads_mps, _, _ = mps_adjoint_vjp(
+        c,
+        obs,
+        bind,
+        np.array([1.0]),
+        param_names=[p.name for p in params],
+        max_bond_dimension=4,
+        max_discarded_weight=1e-4,
+    )
+    exact_grads = adjoint_vjp(
+        c, obs, bind, np.array([[1.0]]), parameters=[p.name for p in params]
+    ).reshape(-1)
+    assert np.allclose(grads_mps, exact_grads, atol=5e-2)
+
+    qfi_mps = mps_fubini_study_metric(
+        c,
+        bind,
+        param_names=[p.name for p in params],
+        max_bond_dimension=4,
+        max_discarded_weight=1e-4,
+    )
+    qfi_exact = np.asarray(
+        quantum_metric(c, parameters=[p.name for p in params]).matrix(bind), dtype=np.float64
+    )
+    assert np.allclose(qfi_mps, qfi_exact, atol=5e-2)
+
+
+def test_batched_density_1q_channels_parity():
+    import numpy as np
+
+    from openqml.ir import Operation
+    from openqml.sim.dense import _TensorOps
+    from openqml.sim.density import _apply_channel
+
+    rng = np.random.default_rng(11)
+    n = 3
+    dim = 1 << n
+    rhos = []
+    for _ in range(6):
+        psi = rng.normal(size=dim) + 1j * rng.normal(size=dim)
+        psi /= np.linalg.norm(psi)
+        rhos.append(np.outer(psi, psi.conj()).reshape(-1))
+    batch_2d = np.stack(rhos[:4], axis=0)
+    batch_3d = np.stack(rhos, axis=0).reshape(2, 3, dim * dim)
+    ops = _TensorOps("numpy", ())
+
+    for ch in ("depolarizing", "amplitude_damping", "phase_damping", "bit_flip", "phase_flip"):
+        op = Operation(ch, (1,), (0.15,))
+        out_2d = _apply_channel(batch_2d, op, {}, n, ops)
+        ref_2d = np.stack([_apply_channel(batch_2d[i], op, {}, n, ops) for i in range(4)], axis=0)
+        assert np.allclose(out_2d, ref_2d, atol=1e-13)
+
+        out_3d = _apply_channel(batch_3d, op, {}, n, ops)
+        ref_3d = np.stack([_apply_channel(r, op, {}, n, ops) for r in rhos], axis=0).reshape(
+            2, 3, dim * dim
+        )
+        assert np.allclose(out_3d, ref_3d, atol=1e-13)
+
+
+def test_density_2q_depolarizing_1q_gad_and_fidelity_batch():
+    import math
+
+    from openqml.ir.core import Operation
+    from openqml.sim.density import state_fidelity_batch
+
+    p_d = 0.24
+    p1 = [
+        np.eye(2),
+        np.array([[0, 1], [1, 0]]),
+        np.array([[0, -1j], [1j, 0]]),
+        np.array([[1, 0], [0, -1]]),
+    ]
+    k_dep2 = [math.sqrt(1 - p_d) * np.eye(4, dtype=np.complex128)] + [
+        math.sqrt(p_d / 15.0) * np.kron(p1[a], p1[b]).astype(np.complex128)
+        for a in range(4)
+        for b in range(4)
+        if not (a == 0 and b == 0)
+    ]
+    psi_bell = np.array([1.0 / math.sqrt(2.0), 0.0, 0.0, 1.0 / math.sqrt(2.0)], dtype=np.complex128)
+    rho_bell = np.outer(psi_bell, psi_bell.conj())
+    for phase in (0.0, 1e-6):
+        first = k_dep2[0] @ np.diag([np.exp(1j * phase), 1, 1, 1])
+        kraus = (first, *k_dep2[1:])
+        operations = (
+            Operation("h", (0,)),
+            Operation("cx", (0, 1)),
+            Operation("kraus", (0, 1), kraus=kraus),
+        )
+        np.testing.assert_allclose(
+            density_matrix(Circuit(2, operations)),
+            sum(k @ rho_bell @ k.conj().T for k in kraus),
+            atol=1e-13,
+            rtol=1e-12,
+        )
+
+    gam, p_ex = 0.3, 0.25
+    k_gad = (
+        math.sqrt(1 - p_ex) * np.array([[1, 0], [0, math.sqrt(1 - gam)]], dtype=np.complex128),
+        math.sqrt(1 - p_ex) * np.array([[0, math.sqrt(gam)], [0, 0]], dtype=np.complex128),
+        math.sqrt(p_ex) * np.array([[math.sqrt(1 - gam), 0], [0, 1]], dtype=np.complex128),
+        math.sqrt(p_ex) * np.array([[0, 0], [math.sqrt(gam), 0]], dtype=np.complex128),
+    )
+    c_gad = Circuit(
+        2, (Operation("h", (0,)), Operation("cx", (0, 1)), Operation("kraus", (0,), kraus=k_gad))
+    )
+    k_full = [np.kron(k, np.eye(2)) for k in k_gad]
+    np.testing.assert_allclose(
+        density_matrix(c_gad), sum(k @ rho_bell @ k.conj().T for k in k_full), atol=1e-13
+    )
+    fids = state_fidelity_batch(np.array([psi_bell, [1, 0, 0, 0]], dtype=np.complex128), rho_bell)
+    np.testing.assert_allclose(fids, [1.0, 0.5], atol=1e-13)
+
+
+def test_density_4kraus_asymmetric_pauli_not_misclassified_as_gad():
+    import math
+
+    from openqml.ir.core import Operation
+
+    p0 = (0.85 + math.sqrt(0.70)) / 2.0
+    pz = (0.85 - math.sqrt(0.70)) / 2.0
+    px, py = 0.12, 0.03
+    k_pauli = (
+        math.sqrt(p0) * np.eye(2, dtype=np.complex128),
+        math.sqrt(px) * np.array([[0, 1], [1, 0]], dtype=np.complex128),
+        math.sqrt(py) * np.array([[0, -1j], [1j, 0]], dtype=np.complex128),
+        math.sqrt(pz) * np.array([[1, 0], [0, -1]], dtype=np.complex128),
+    )
+    c = Circuit(1, (Operation("h", (0,)), Operation("kraus", (0,), kraus=k_pauli)))
+    rho_plus = np.array([[0.5, 0.5], [0.5, 0.5]], dtype=np.complex128)
+    expected = sum(k @ rho_plus @ k.conj().T for k in k_pauli)
+    np.testing.assert_allclose(density_matrix(c), expected, atol=1e-13)

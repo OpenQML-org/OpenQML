@@ -255,7 +255,7 @@ class QuantumNystromSpectralAttention:
 
     ``K_hat = K_{Q, M} K_{M, M}^+ K_{M, K}``
 
-    Enforces exact row-stochastic normalization (``sum_j A_{ij} = 1``) and collapses
+    Enforces exact row-sum normalization (``sum_j A_{ij} = 1``) and collapses
     identically to exact full attention when ``m == L`` or the kernel rank <= m.
     """
 
@@ -350,5 +350,9 @@ class QuantumNystromSpectralAttention:
         s_inv = np.where(s_s > cutoff, 1.0 / np.maximum(s_s, 1e-30), 0.0)
         s_mm_pinv = (vt_s.T * s_inv[None, :]) @ u_s.T
 
-        # O(L m d) right-to-left associative contraction: S_qm @ (S_mm^+ @ (S_mk @ V))
-        return s_qm @ (s_mm_pinv @ (s_mk @ v_a))
+        # O(L m d) right-to-left associative contraction with row-sum normalization
+        w_qm = s_qm @ s_mm_pinv
+        out = w_qm @ (s_mk @ v_a)
+        denom = w_qm @ np.ones((m, 1), dtype=np.float64)
+        safe_denom = np.where(np.abs(denom) > 1e-12, denom, 1.0)
+        return out / safe_denom

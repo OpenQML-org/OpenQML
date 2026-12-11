@@ -328,6 +328,38 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
     costate_buf = None
     fast_apply = _apply_matrix is _DEFAULT_APPLY_MATRIX
 
+    def _run_c_segment(seg_ops, s_arr, c_arr, has_earlier):
+        run_ops = (
+            [(0, 1, (0,), np.eye(2, dtype=np.complex128), ())] + seg_ops if has_earlier else seg_ops
+        )
+        n_g = len(run_ops)
+        op_types = np.fromiter((t[0] for t in run_ops), dtype=np.int32, count=n_g)
+        arities = np.fromiter((t[1] for t in run_ops), dtype=np.int32, count=n_g)
+        qubits_arr = np.zeros((n_g, 2), dtype=np.int32)
+        offsets = np.empty(n_g, dtype=np.int64)
+        total_m = 0
+        for gi, (_, ar, qs, inv, _) in enumerate(run_ops):
+            qubits_arr[gi, 0] = qs[0]
+            if ar == 2:
+                qubits_arr[gi, 1] = qs[1]
+            offsets[gi] = total_m
+            total_m += inv.size
+        flat_inv = np.concatenate([t[3].reshape(-1) for t in run_ops]).astype(
+            np.complex128, copy=False
+        )
+        out_grads = np.zeros((s_arr.shape[0], n_g), dtype=np.float64)
+        _cpu_kernels.adjoint_vjp_tape(
+            s_arr, c_arr, op_types, arities, qubits_arr, flat_inv, offsets, out_grads, True
+        )
+        start_gi = 1 if has_earlier else 0
+        for gi in range(start_gi, n_g):
+            ty, _, _, _, angles = run_ops[gi]
+            if 1 <= ty <= 4 and angles:
+                local = out_grads[:, gi]
+                _, coefficients = angles[0]
+                for position, coefficient in coefficients:
+                    result[:, position] += local * _eval_expr(coefficient, bindings)
+
     if (
         fast_apply
         and _cpu_kernels is not None
@@ -339,8 +371,8 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
         and state.shape[0] >= 1
     ):
         _op_type_map = {"rz": 1, "rx": 2, "ry": 3, "p": 4}
-        tape_ops = []
-        can_use_c_adjoint = True
+        segments = []
+        cur_c = []
         for idx in range(first_active, len(ops_seq)):
             op = ops_seq[idx]
             name = op.name
@@ -348,58 +380,153 @@ def _reverse(circuit, bindings, state, costate, derivatives, size):
                 continue
             angles = derivatives[idx]
             ar = len(op.qubits)
-            if ar < 1 or ar > 2:
-                can_use_c_adjoint = False
-                break
-            if angles:
-                ty = _op_type_map.get(name, -1)
-                if ty < 0:
-                    can_use_c_adjoint = False
-                    break
+            c_entry = None
+            if 1 <= ar <= 2:
+                ty = (
+                    _op_type_map.get(name, -1)
+                    if angles
+                    else (5 if name == "cx" else (6 if name == "cz" else 0))
+                )
+                if ty >= 0:
+                    fixed_inv = _FIXED_INV.get(name)
+                    if fixed_inv is not None and not angles:
+                        c_entry = (ty, ar, op.qubits, fixed_inv, angles)
+                    else:
+                        params = [_eval_expr(p, bindings) for p in op.params]
+                        mat = _numpy_gate_matrix(name, params, op.matrix)
+                        if mat.ndim == 3 and mat.shape[0] == 1:
+                            mat = mat[0]
+                        if mat.ndim == 2:
+                            inv = np.ascontiguousarray(mat.conj().T, dtype=np.complex128)
+                            c_entry = (ty, ar, op.qubits, inv, angles)
+            if c_entry is not None:
+                cur_c.append((idx, c_entry))
             else:
-                ty = 5 if name == "cx" else (6 if name == "cz" else 0)
-            fixed_inv = _FIXED_INV.get(name)
-            if fixed_inv is not None and not angles:
-                inv = fixed_inv
-            else:
-                params = [_eval_expr(p, bindings) for p in op.params]
-                mat = _numpy_gate_matrix(name, params, op.matrix)
-                if mat.ndim == 3 and mat.shape[0] == 1:
-                    mat = mat[0]
-                if mat.ndim != 2:
-                    can_use_c_adjoint = False
-                    break
-                inv = np.ascontiguousarray(mat.conj().T, dtype=np.complex128)
-            tape_ops.append((ty, ar, op.qubits, inv, angles))
+                if cur_c:
+                    segments.append(("c", cur_c))
+                    cur_c = []
+                segments.append(("py", idx))
+        if cur_c:
+            segments.append(("c", cur_c))
 
-        if can_use_c_adjoint and tape_ops:
-            n_g = len(tape_ops)
-            op_types = np.fromiter((t[0] for t in tape_ops), dtype=np.int32, count=n_g)
-            arities = np.fromiter((t[1] for t in tape_ops), dtype=np.int32, count=n_g)
-            qubits_arr = np.zeros((n_g, 2), dtype=np.int32)
-            offsets = np.empty(n_g, dtype=np.int64)
-            total_m = 0
-            for gi, (_, ar, qs, inv, _) in enumerate(tape_ops):
-                qubits_arr[gi, 0] = qs[0]
-                if ar == 2:
-                    qubits_arr[gi, 1] = qs[1]
-                offsets[gi] = total_m
-                total_m += inv.size
-            flat_inv = np.concatenate([t[3].reshape(-1) for t in tape_ops]).astype(
-                np.complex128, copy=False
-            )
+        if len(segments) == 1 and segments[0][0] == "c":
             s_work = np.array(state, dtype=np.complex128, copy=True, order="C")
             c_work = np.array(costate, dtype=np.complex128, copy=True, order="C")
-            out_grads = np.zeros((state.shape[0], n_g), dtype=np.float64)
-            _cpu_kernels.adjoint_vjp_tape(
-                s_work, c_work, op_types, arities, qubits_arr, flat_inv, offsets, out_grads, True
-            )
-            for gi, (ty, _, _, _, angles) in enumerate(tape_ops):
-                if 1 <= ty <= 4 and angles:
-                    local = out_grads[:, gi]
-                    _, coefficients = angles[0]
-                    for position, coefficient in coefficients:
-                        result[:, position] += local * _eval_expr(coefficient, bindings)
+            _run_c_segment([item[1] for item in segments[0][1]], s_work, c_work, False)
+            if not np.isfinite(result).all():
+                raise ValidationError("Adjoint derivatives exceed finite real precision.")
+            return result
+
+        if any(kind == "c" and len(payload) >= 2 for kind, payload in segments):
+            state = np.array(state, dtype=np.complex128, copy=True, order="C")
+            costate = np.array(costate, dtype=np.complex128, copy=True, order="C")
+            for seg_pos in range(len(segments) - 1, -1, -1):
+                kind, payload = segments[seg_pos]
+                has_earlier = seg_pos > 0
+                if kind == "c":
+                    if len(payload) >= 2:
+                        if not state.flags.c_contiguous or not state.flags.writeable:
+                            state = np.array(state, dtype=np.complex128, copy=True, order="C")
+                        if not costate.flags.c_contiguous or not costate.flags.writeable:
+                            costate = np.array(costate, dtype=np.complex128, copy=True, order="C")
+                        _run_c_segment([item[1] for item in payload], state, costate, has_earlier)
+                        continue
+                    py_indices = [item[0] for item in reversed(payload)]
+                else:
+                    py_indices = [payload]
+                for idx in py_indices:
+                    op = ops_seq[idx]
+                    name = op.name
+                    angles = derivatives[idx]
+                    is_last = idx == first_active
+                    if angles and name in _DIRECT_GRAD_GATES:
+                        local = (
+                            _direct_1q_grad(name, state, costate, op.qubits[0], width)
+                            if name in _DIRECT_1Q_GATES
+                            else _direct_c1q_grad(
+                                name, state, costate, op.qubits[0], op.qubits[1], width
+                            )
+                        )
+                        _, coefficients = angles[0]
+                        for position, coefficient in coefficients:
+                            result[:, position] += local * _eval_expr(coefficient, bindings)
+                        if is_last:
+                            break
+                        params = [_eval_expr(p, bindings) for p in op.params]
+                        inverse = (
+                            _numpy_gate_matrix(name, params, op.matrix).conj().swapaxes(-1, -2)
+                        )
+                        next_state = _apply_numpy(state, inverse, op.qubits, width, out=state_buf)
+                        if (
+                            state is not orig_state
+                            and state is not next_state
+                            and state.flags.writeable
+                            and state.flags.c_contiguous
+                        ):
+                            state_buf = state
+                        state = next_state
+                        next_costate = _apply_numpy(
+                            costate, inverse, op.qubits, width, out=costate_buf
+                        )
+                        if (
+                            costate is not orig_costate
+                            and costate is not next_costate
+                            and costate.flags.writeable
+                            and costate.flags.c_contiguous
+                        ):
+                            costate_buf = costate
+                        costate = next_costate
+                        continue
+                    fixed_inv = _FIXED_INV.get(name)
+                    if fixed_inv is not None and not angles:
+                        inverse, params, matrix = fixed_inv, None, None
+                    else:
+                        params = [_eval_expr(p, bindings) for p in op.params]
+                        matrix = _numpy_gate_matrix(name, params, op.matrix)
+                        inverse = matrix.conj().swapaxes(-1, -2)
+                    before = (
+                        _apply_numpy(state, inverse, op.qubits, width, out=state_buf)
+                        if len(op.qubits) <= 2
+                        else _apply_matrix(state, inverse, op.qubits, width, _NUMPY_OPS)
+                    )
+                    if angles:
+                        local_grad = (
+                            _local_grad_1q(before, costate, op.qubits[0], width)
+                            if len(op.qubits) == 1
+                            else matrix_cotangent(
+                                before, costate, op.qubits, width, _NUMPY_OPS
+                            ).conj()
+                        )
+                        for index, coefficients in angles:
+                            derivative = _derivative_matrix(name, params, index, matrix)
+                            local = 2.0 * np.real(
+                                np.einsum("...ij,...ij->...", local_grad, derivative)
+                            )
+                            for position, coefficient in coefficients:
+                                result[:, position] += local * _eval_expr(coefficient, bindings)
+                    if is_last:
+                        break
+                    if (
+                        state is not orig_state
+                        and state is not before
+                        and state.flags.writeable
+                        and state.flags.c_contiguous
+                    ):
+                        state_buf = state
+                    state = before
+                    next_costate = (
+                        _apply_numpy(costate, inverse, op.qubits, width, out=costate_buf)
+                        if len(op.qubits) <= 2
+                        else _apply_matrix(costate, inverse, op.qubits, width, _NUMPY_OPS)
+                    )
+                    if (
+                        costate is not orig_costate
+                        and costate is not next_costate
+                        and costate.flags.writeable
+                        and costate.flags.c_contiguous
+                    ):
+                        costate_buf = costate
+                    costate = next_costate
             if not np.isfinite(result).all():
                 raise ValidationError("Adjoint derivatives exceed finite real precision.")
             return result
@@ -607,6 +734,38 @@ def _jvp_observable_dot(state, tangent, precomputed_obs):
     if not precomputed_obs:
         return out
     width = state.shape[-1]
+    if (
+        _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "pauli_inner_product_batch")
+        and state.dtype == np.dtype("complex128")
+        and tangent.dtype == np.dtype("complex128")
+        and state.flags.c_contiguous
+        and tangent.flags.c_contiguous
+        and width >= 1024
+        and state.shape[0] >= 1
+    ):
+        flips_l = []
+        signs_l = []
+        weights_l = []
+        for flip, phases in precomputed_obs:
+            for sign, weight in phases:
+                flips_l.append(flip)
+                signs_l.append(sign)
+                weights_l.append(complex(weight))
+        if flips_l:
+            flips_arr = np.asarray(flips_l, dtype=np.uint64)
+            signs_arr = np.asarray(signs_l, dtype=np.uint64)
+            weights_arr = np.asarray(weights_l, dtype=np.complex128)
+            is_imag = np.abs(weights_arr.imag) > 0.0
+            if np.all((weights_arr.real == 0.0) | (weights_arr.imag == 0.0)):
+                y_arr = is_imag.astype(np.uint32)
+                eff_coeff = np.where(is_imag, weights_arr.imag, weights_arr.real)
+                out_re = np.empty((state.shape[0], len(flips_l)), dtype=np.float64)
+                out_im = np.empty((state.shape[0], len(flips_l)), dtype=np.float64)
+                _cpu_kernels.pauli_inner_product_batch(
+                    tangent, state, flips_arr, signs_arr, y_arr, out_re, out_im, True
+                )
+                return 2.0 * (out_re @ eff_coeff)
     rows = max(1, state.size // width)
     tile = max(1, (1 << 20) // (80 * rows + 48))
     for start in range(0, width, tile):

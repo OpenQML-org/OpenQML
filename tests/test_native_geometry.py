@@ -230,3 +230,36 @@ def test_native_geometry_runs_on_a_physical_cuda_device():
         pytest.fail("Unexpected result.")
     if not (bool(result.converged)):
         pytest.fail("Unexpected result.")
+
+
+def test_quantum_metric_plan_matrix_matches_matvec():
+    from openqml import Circuit, Parameter
+    from openqml.autodiff.geometry import QuantumMetricPlan
+
+    c = Circuit(4)
+    ps = [Parameter(f"p{i}") for i in range(6)]
+    for i in range(4):
+        c = c.ry(ps[i], i)
+    c = c.cx(0, 1).cx(2, 3).rz(ps[4], 0).rx(ps[5], 2)
+    gmp = QuantumMetricPlan(c)
+    b = {f"p{i}": 0.2 + 0.1 * i for i in range(6)}
+    mat = gmp.matrix(b)
+    for j in range(6):
+        ej = np.zeros(6)
+        ej[j] = 1.0
+        np.testing.assert_allclose(mat[:, j], gmp.matvec(b, ej), atol=1e-12)
+
+
+def test_quantum_metric_plan_matrix_shared_param_memory_fallback():
+    from openqml import Circuit, Parameter
+    from openqml.autodiff.geometry import QuantumMetricPlan
+
+    t0, t1, t2 = Parameter("t0"), Parameter("t1"), Parameter("t2")
+    c = Circuit(10).ry(t0, 0).rx(t1, 1)
+    for q in range(7):
+        c = c.cx(q, q + 1)
+    c = c.ry(t0, 8).rz(t2, 9).cx(8, 9)
+    binds = {"t0": 0.4, "t1": -0.6, "t2": 0.9}
+    m_full = QuantumMetricPlan(c).matrix(binds)
+    m_low = QuantumMetricPlan(c, max_memory_mb=0.072).matrix(binds)
+    np.testing.assert_allclose(m_low, m_full, atol=1e-12)

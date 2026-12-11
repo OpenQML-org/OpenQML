@@ -271,7 +271,6 @@ def from_pennylane(
                 empty_circ = Circuit(len(wire_order), ())
                 blocks = (empty_circ, body_circ) if is_negated else (body_circ, empty_circ)
                 operations.append(Operation("if_else", (), condition=cond, blocks=blocks))
-                phase += body_circ.global_phase.constant
             elif type(op) is qml.QubitUnitary:
                 check_matrix_width(len(op.wires), max_matrix_qubits, location)
                 operations.append(
@@ -324,7 +323,13 @@ def from_pennylane(
                 op.kraus,
                 op.condition,
                 tuple(
-                    Circuit(len(wire_order), b.operations, num_clbits=n_clbits) for b in op.blocks
+                    Circuit(
+                        len(wire_order),
+                        b.operations,
+                        num_clbits=n_clbits,
+                        global_phase=b.global_phase,
+                    )
+                    for b in op.blocks
                 ),
             )
             if op.name == "if_else"

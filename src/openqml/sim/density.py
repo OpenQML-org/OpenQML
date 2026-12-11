@@ -110,10 +110,156 @@ def _damping_coherence(p, xp):
     return xp.where(positive, xp.sqrt(xp.where(positive, remaining, 1)), 0)
 
 
+_PAULI_1Q = (
+    np.array([[1, 0], [0, 1]], dtype=np.complex128),
+    np.array([[0, 1], [1, 0]], dtype=np.complex128),
+    np.array([[0, -1j], [1j, 0]], dtype=np.complex128),
+    np.array([[1, 0], [0, -1]], dtype=np.complex128),
+)
+_PAULI_2Q_NON_ID = tuple(
+    np.kron(_PAULI_1Q[a], _PAULI_1Q[b]) for a in range(4) for b in range(4) if (a != 0 or b != 0)
+)
+
+
+def _match_depolarizing_2q_kraus(kraus):
+    if len(kraus) != 16:
+        return None
+    k0 = np.asarray(kraus[0], dtype=np.complex128)
+    if k0.shape != (4, 4):
+        return None
+    s0 = float(np.real(k0[0, 0]))
+    if s0 < 0.0 or s0 > 1.0 + 1e-12:
+        return None
+    if not np.allclose(k0, s0 * np.eye(4, dtype=np.complex128), rtol=0, atol=1e-12):
+        return None
+    p_val = 1.0 - s0 * s0
+    if p_val < 0.0 or p_val > 1.0 + 1e-12:
+        return None
+    p_val = min(max(p_val, 0.0), 1.0)
+    if p_val <= 1e-15:
+        for kj in kraus[1:]:
+            if float(np.max(np.abs(kj))) > 1e-11:
+                return None
+        return 0.0
+    scale = math.sqrt(p_val / 15.0)
+    seen = 0
+    for kj in kraus[1:]:
+        arr = np.asarray(kj, dtype=np.complex128)
+        if arr.shape != (4, 4):
+            return None
+        matched = -1
+        for idx, pauli in enumerate(_PAULI_2Q_NON_ID):
+            ov = np.vdot(pauli, arr) / (4.0 * scale)
+            if abs(abs(ov) - 1.0) < 1e-10 and np.allclose(
+                arr, ov * scale * pauli, rtol=0, atol=1e-12
+            ):
+                matched = idx
+                break
+        if matched < 0 or (seen & (1 << matched)):
+            return None
+        seen |= 1 << matched
+    return p_val if seen == (1 << 15) - 1 else None
+
+
+def _match_gad_1q_kraus(kraus):
+    if len(kraus) != 4:
+        return None
+    mats = [np.asarray(k, dtype=np.complex128) for k in kraus]
+    if any(m.shape != (2, 2) for m in mats):
+        return None
+    for m in mats:
+        has_diag = abs(m[0, 0]) > 1e-12 or abs(m[1, 1]) > 1e-12
+        has_01 = abs(m[0, 1]) > 1e-12
+        has_10 = abs(m[1, 0]) > 1e-12
+        if (has_diag and (has_01 or has_10)) or (has_01 and has_10):
+            return None
+    if abs(sum(m[0, 1] * np.conj(m[1, 0]) for m in mats)) > 1e-11:
+        return None
+    c00 = sum(float(abs(m[0, 0]) ** 2) for m in mats)
+    c01 = sum(float(abs(m[0, 1]) ** 2) for m in mats)
+    c10 = sum(float(abs(m[1, 0]) ** 2) for m in mats)
+    c11 = sum(float(abs(m[1, 1]) ** 2) for m in mats)
+    off = sum(m[0, 0] * np.conj(m[1, 1]) for m in mats)
+    if abs(off.imag) > 1e-11 or off.real < -1e-11:
+        return None
+    off_r = min(max(float(off.real), 0.0), 1.0)
+    gamma = min(max(1.0 - off_r * off_r, 0.0), 1.0)
+    if gamma <= 1e-12:
+        if abs(c00 - 1.0) < 1e-11 and abs(c11 - 1.0) < 1e-11 and c01 < 1e-11 and c10 < 1e-11:
+            return (0.0, 0.0)
+        return None
+    p_excited = min(max(c10 / gamma, 0.0), 1.0)
+    if (
+        abs(c00 - (1.0 - gamma * p_excited)) < 1e-10
+        and abs(c01 - gamma * (1.0 - p_excited)) < 1e-10
+        and abs(c10 - gamma * p_excited) < 1e-10
+        and abs(c11 - (1.0 - gamma * (1.0 - p_excited))) < 1e-10
+    ):
+        return (gamma, p_excited)
+    return None
+
+
+def state_fidelity_batch(states, rho):
+    """Compute <psi | rho | psi> for every statevector in a batch."""
+    s_arr = np.ascontiguousarray(states, dtype=np.complex128)
+    r_arr = np.ascontiguousarray(rho, dtype=np.complex128)
+    if (
+        _cpu_kernels is not None
+        and hasattr(_cpu_kernels, "state_density_fidelity_batch")
+        and s_arr.ndim == 2
+        and r_arr.ndim == 2
+        and s_arr.shape[1] >= 2
+        and r_arr.shape == (s_arr.shape[1], s_arr.shape[1])
+    ):
+        out = np.empty(s_arr.shape[0], dtype=np.float64)
+        _cpu_kernels.state_density_fidelity_batch(s_arr, r_arr, out, True)
+        return out
+    return np.real(np.einsum("bi,ij,bj->b", s_arr.conj(), r_arr, s_arr))
+
+
 def _apply_channel(rho, op, bindings, n, ops):
     from .dense import _apply_matrix, _gate_matrix
 
     if op.name == "kraus":
+        if (
+            ops.backend == "numpy"
+            and _cpu_kernels is not None
+            and rho.dtype == np.dtype("complex128")
+            and rho.ndim >= 1
+        ):
+            dim = 1 << n
+            if len(op.qubits) == 2 and hasattr(_cpu_kernels, "apply_depolarizing_density_2q"):
+                p_dep2 = _match_depolarizing_2q_kraus(op.kraus)
+                if p_dep2 is not None:
+                    b0 = n - 1 - op.qubits[0]
+                    b1 = n - 1 - op.qubits[1]
+                    out = np.array(rho, dtype=np.complex128, copy=True, order="C")
+                    if out.ndim == 1:
+                        _cpu_kernels.apply_depolarizing_density_2q(
+                            out.reshape(dim, dim), b0, b1, p_dep2, True
+                        )
+                    else:
+                        for row in out.reshape(-1, dim, dim):
+                            _cpu_kernels.apply_depolarizing_density_2q(row, b0, b1, p_dep2, True)
+                    return out
+            elif len(op.qubits) == 1 and hasattr(
+                _cpu_kernels, "apply_generalized_amplitude_damping_density_1q"
+            ):
+                gad = _match_gad_1q_kraus(op.kraus)
+                if gad is not None:
+                    gamma_v, p_exc = gad
+                    b0 = n - 1 - op.qubits[0]
+                    out = np.array(rho, dtype=np.complex128, copy=True, order="C")
+                    if out.ndim == 1:
+                        _cpu_kernels.apply_generalized_amplitude_damping_density_1q(
+                            out.reshape(dim, dim), b0, gamma_v, p_exc, True
+                        )
+                    else:
+                        for row in out.reshape(-1, dim, dim):
+                            _cpu_kernels.apply_generalized_amplitude_damping_density_1q(
+                                row, b0, gamma_v, p_exc, True
+                            )
+                    return out
         result = rho * 0
         for matrix in op.kraus:
             result = result + _conjugate(rho, ops.array(matrix), op.qubits, n, ops)
@@ -128,7 +274,7 @@ def _apply_channel(rho, op, bindings, n, ops):
         and len(op.qubits) == 1
         and op.name
         in {"depolarizing", "amplitude_damping", "phase_damping", "bit_flip", "phase_flip"}
-        and rho.ndim == 1
+        and rho.ndim >= 1
         and p.ndim == 0
     ):
         bit_shift = n - 1 - op.qubits[0]
@@ -142,10 +288,16 @@ def _apply_channel(rho, op, bindings, n, ops):
             if c_fn is not None:
                 dim = 1 << n
                 out = np.array(rho, dtype=np.complex128, copy=True, order="C")
-                c_fn(out.reshape(dim, dim), bit_shift, float(p), True)
+                if out.ndim == 1:
+                    c_fn(out.reshape(dim, dim), bit_shift, float(p), True)
+                else:
+                    p_val = float(p)
+                    for row in out.reshape(-1, dim, dim):
+                        c_fn(row, bit_shift, p_val, True)
                 return out
         elif (
             ops.backend == "torch"
+            and rho.ndim == 1
             and op.name in {"depolarizing", "amplitude_damping", "phase_damping"}
             and rho.is_cuda
             and not ops.xp.is_grad_enabled()

@@ -11,6 +11,8 @@ statevector simulation OOMs.
 
 from __future__ import annotations
 
+import contextvars
+import math
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any
@@ -29,6 +31,8 @@ from ..sim._mps import (
     mps_fubini_study_metric,
 )
 from .init_strategies import gaussian_small_angle_init, identity_block_init
+
+_MPS_HVP_EPS: contextvars.ContextVar[float] = contextvars.ContextVar("_MPS_HVP_EPS", default=1e-4)
 
 
 def _validate_positive_int(val: Any, name: str) -> int:
@@ -361,7 +365,7 @@ def _get_torch_mps_layer_fn():
                     torch.zeros(x.shape, dtype=x_dt, device=x.device),
                     torch.zeros(weights.shape, dtype=w_dt, device=weights.device),
                 )
-            step = 1e-4 / max(norm, 1.0)
+            step = float(_MPS_HVP_EPS.get()) / max(norm, 1.0)
             gxp, gwp = _mps_batch_vjp_np(
                 circuit,
                 observables,
@@ -1147,6 +1151,13 @@ def _create_torch_mps_quantum_layer():
             """
             Compute Hessian-vector product ``H_w @ weight_tangent`` for unlimited-qubit MPS layers.
             """
+            if (
+                isinstance(eps, bool)
+                or not isinstance(eps, (int, float, np.floating, np.integer))
+                or not math.isfinite(float(eps))
+                or float(eps) <= 0.0
+            ):
+                raise ValueError(f"eps must be a finite strictly positive float; got {eps!r}.")
             v = weight_tangent.detach().to(dtype=self.weights.dtype, device=self.weights.device)
             if v.shape != self.weights.shape:
                 raise ValueError(
@@ -1156,12 +1167,16 @@ def _create_torch_mps_quantum_layer():
             v_norm = float(torch.linalg.norm(v).item())
             if v_norm == 0.0:
                 return torch.zeros_like(self.weights)
-            w = self.weights.detach().clone().requires_grad_(True)
-            out = self.functional(w, x)
-            loss = out.sum() if loss_fn is None else loss_fn(out)
-            (gw,) = torch.autograd.grad(loss, (w,), create_graph=True)
-            (hv,) = torch.autograd.grad((gw * v).sum(), (w,), create_graph=False)
-            return hv
+            token = _MPS_HVP_EPS.set(float(eps))
+            try:
+                w = self.weights.detach().clone().requires_grad_(True)
+                out = self.functional(w, x)
+                loss = out.sum() if loss_fn is None else loss_fn(out)
+                (gw,) = torch.autograd.grad(loss, (w,), create_graph=True)
+                (hv,) = torch.autograd.grad((gw * v).sum(), (w,), create_graph=False)
+                return hv
+            finally:
+                _MPS_HVP_EPS.reset(token)
 
         def hessian(
             self,

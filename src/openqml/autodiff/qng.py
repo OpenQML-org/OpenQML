@@ -529,8 +529,16 @@ class QuantumNaturalGradientOptimizer:
                 assert qm_plan is not None
                 return np.asarray(qm_plan.matrix(_bind(v)), dtype=np.float64)
 
+            _overlap_cache: list[Any] = [None, None]
+
             def _default_overlap(v1: np.ndarray, v2: np.ndarray) -> float:
-                s1 = statevector(circ, _bind(v1))
+                k1 = np.asarray(v1, dtype=np.float64).tobytes()
+                if _overlap_cache[0] == k1:
+                    s1 = _overlap_cache[1]
+                else:
+                    s1 = statevector(circ, _bind(v1))
+                    _overlap_cache[0] = k1
+                    _overlap_cache[1] = s1
                 s2 = statevector(circ, _bind(v2))
                 ov = np.vdot(s1, s2)
                 return float(ov.real * ov.real + ov.imag * ov.imag)

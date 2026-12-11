@@ -163,15 +163,56 @@ class QuantumMetricPlan:
 
     def matrix(self, bindings):
         """Explicit small-metric diagnostic; the natural-gradient solver avoids it."""
+        from ..sim.dense import _cpu_kernels
+
         columns = self._bindings(bindings)
         count = len(self.parameters)
-        if count * count * 8 + self._row_mib * 2**20 > memory_budget(self.max_memory_mb) * 2**20:
+        budget_bytes = memory_budget(self.max_memory_mb) * 2**20
+        if count * count * 8 + self._row_mib * 2**20 > budget_bytes:
             raise ResourceError("Explicit metric plus working state exceeds max_memory_mb.")
-        result = np.empty((count, count))
-        for j in range(count):
-            direction = np.zeros(count)
-            direction[j] = 1
-            result[:, j] = self._product(columns, direction)
+        result = np.zeros((count, count), dtype=np.float64)
+        if count == 0:
+            return result
+        has_gram = _cpu_kernels is not None and hasattr(_cpu_kernels, "fubini_study_gram")
+        for plan, indices in self._plans:
+            idx_arr = np.asarray(indices, dtype=np.intp)
+            p_comp = int(idx_arr.size)
+            if p_comp == 0:
+                continue
+            dim = 1 << int(plan.circuit.num_qubits)
+            tangent_bytes = p_comp * dim * 16
+            if count * count * 8 + tangent_bytes + self._row_mib * 2**20 <= budget_bytes:
+                local = {p: np.broadcast_to(columns[p], (p_comp,)) for p in plan.circuit.parameters}
+                state, tangent = _tangent_forward(
+                    plan.circuit, local, plan._derivatives, np.eye(p_comp, dtype=np.float64)
+                )
+                psi = np.ascontiguousarray(state[0], dtype=np.complex128)
+                dpsi = np.ascontiguousarray(tangent, dtype=np.complex128)
+                gram = np.empty((p_comp, p_comp), dtype=np.float64)
+                if has_gram and dim >= 1:
+                    _cpu_kernels.fubini_study_gram(psi, dpsi, gram, True)
+                else:
+                    ov = dpsi.conj() @ psi
+                    gram[:] = np.real(dpsi @ dpsi.conj().T - np.outer(ov, ov.conj()))
+                result[np.ix_(idx_arr, idx_arr)] += gram
+            else:
+                local = {p: columns[p] for p in plan.circuit.parameters}
+                for j_local, j_global in enumerate(idx_arr):
+                    e_local = np.zeros((1, p_comp), dtype=np.float64)
+                    e_local[0, j_local] = 1.0
+                    state, tangent = _tangent_forward(
+                        plan.circuit, local, plan._derivatives, e_local
+                    )
+                    overlap = np.sum(state.conj() * tangent, axis=-1)
+                    projected = tangent - state * overlap[:, None]
+                    result[idx_arr, int(j_global)] += (
+                        0.5
+                        * _reverse(
+                            plan.circuit, local, state, projected, plan._derivatives, p_comp
+                        )[0]
+                    )
+        if not np.isfinite(result).all():
+            raise ValidationError("Quantum metric products exceed finite real precision.")
         return (result + result.T) * 0.5
 
     def native_matvec(

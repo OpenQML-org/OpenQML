@@ -951,9 +951,22 @@ def _solve_two_site_ground(
         for j in range(k + 1):
             w = w - np.vdot(Q[j], w) * Q[j]
         beta = float(np.linalg.norm(w))
-        if beta < 1e-12 or k == max_iter - 1:
+        if k == max_iter - 1:
             m_actual = k + 1
             break
+        if beta < 1e-12:
+            betas[k] = 0.0
+            rng = np.random.default_rng(k + dim)
+            r = rng.normal(size=dim) + 1j * rng.normal(size=dim)
+            for _ in range(2):
+                for j in range(k + 1):
+                    r = r - np.vdot(Q[j], r) * Q[j]
+            r_norm = float(np.linalg.norm(r))
+            if r_norm < 1e-12:
+                m_actual = k + 1
+                break
+            Q[k + 1] = r / r_norm
+            continue
         betas[k] = beta
         Q[k + 1] = w / beta
 

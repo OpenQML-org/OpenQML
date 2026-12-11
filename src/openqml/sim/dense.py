@@ -143,6 +143,10 @@ class _TensorOps(KernelOps):
                     self.real_dtype = torch.get_default_dtype() if dtype is None else dtype
                 else:
                     self.real_dtype = like.dtype
+                if self.real_dtype == torch.complex64:
+                    self.real_dtype = torch.float32
+                elif self.real_dtype == torch.complex128:
+                    self.real_dtype = torch.float64
                 if self.real_dtype in {torch.float16, torch.bfloat16}:
                     self.real_dtype = torch.float32
                 if self.real_dtype not in {torch.float32, torch.float64}:
@@ -156,14 +160,32 @@ class _TensorOps(KernelOps):
 
                 self.xp = jnp
                 if like is None:
-                    like = next((v for v in binding_values if _array_backend(v) == "jax"), None)
+                    promoted_dtype = None
+                    for v in binding_values:
+                        if _array_backend(v) == "jax" or hasattr(v, "dtype"):
+                            if like is None and _array_backend(v) == "jax":
+                                like = v
+                            vd = jnp.asarray(v).dtype
+                            if jnp.issubdtype(vd, jnp.floating):
+                                promoted_dtype = (
+                                    vd
+                                    if promoted_dtype is None
+                                    else jnp.result_type(promoted_dtype, vd)
+                                )
                     if like is None:
                         like = next((v for v in binding_values if hasattr(v, "dtype")), None)
-                    self.real_dtype = jnp.asarray(0.0 if like is None else like).dtype
-                    if jnp.issubdtype(self.real_dtype, jnp.integer):
-                        self.real_dtype = jnp.asarray(0.0).dtype
+                    if promoted_dtype is not None:
+                        self.real_dtype = promoted_dtype
+                    else:
+                        self.real_dtype = jnp.asarray(0.0 if like is None else like).dtype
+                        if jnp.issubdtype(self.real_dtype, jnp.integer):
+                            self.real_dtype = jnp.asarray(0.0).dtype
                 else:
                     self.real_dtype = jnp.asarray(like).dtype
+                if self.real_dtype == jnp.dtype("complex64"):
+                    self.real_dtype = jnp.dtype("float32")
+                elif self.real_dtype == jnp.dtype("complex128"):
+                    self.real_dtype = jnp.dtype("float64")
                 if self.real_dtype in {jnp.dtype("float16"), jnp.dtype("bfloat16")}:
                     self.real_dtype = jnp.dtype("float32")
                 if self.real_dtype not in {jnp.dtype("float32"), jnp.dtype("float64")}:
@@ -1514,18 +1536,32 @@ def _numpy_pauli_z_expectation_batch(state, z_masks):
 
 
 def _numpy_grouped_z_readouts(state, words):
-    """Batch all Z-only Pauli words into a single C99 expectation_pauli_z_batch call."""
-    z_words = [w for w in words if "X" not in w and "Y" not in w]
-    if not z_words:
+    """Batch Z-only and non-diagonal X/Y Pauli words into C99 batch calls."""
+    if not words:
         return {}
-    n = len(z_words[0])
-    masks = np.array(
-        [sum(1 << (n - q - 1) for q, p in enumerate(w) if p == "Z") for w in z_words],
-        dtype=np.uint64,
-    )
-    out = np.empty(state.shape[:-1] + (len(z_words),), dtype=np.float64)
-    _cpu_kernels.expectation_pauli_z_batch(state, masks, out, True)
-    return {w: out[..., i] for i, w in enumerate(z_words)}
+    results = {}
+    z_words = [w for w in words if "X" not in w and "Y" not in w]
+    if z_words:
+        n = len(z_words[0])
+        masks = np.array(
+            [sum(1 << (n - q - 1) for q, p in enumerate(w) if p == "Z") for w in z_words],
+            dtype=np.uint64,
+        )
+        out = np.empty(state.shape[:-1] + (len(z_words),), dtype=np.float64)
+        _cpu_kernels.expectation_pauli_z_batch(state, masks, out, True)
+        for i, w in enumerate(z_words):
+            results[w] = out[..., i]
+    xy_words = [w for w in words if "X" in w or "Y" in w]
+    if xy_words and hasattr(_cpu_kernels, "pauli_expectation_batch"):
+        pairs = [_masks(w[::-1]) for w in xy_words]
+        flips = np.array([p[0] for p in pairs], dtype=np.uint64)
+        signs = np.array([p[1] for p in pairs], dtype=np.uint64)
+        y_cnts = np.array([w.count("Y") for w in xy_words], dtype=np.uint32)
+        out_xy = np.empty(state.shape[:-1] + (len(xy_words),), dtype=np.float64)
+        _cpu_kernels.pauli_expectation_batch(state, flips, signs, y_cnts, out_xy, True)
+        for i, w in enumerate(xy_words):
+            results[w] = out_xy[..., i]
+    return results
 
 
 def _numpy_pauli_expectation(state, paulis):

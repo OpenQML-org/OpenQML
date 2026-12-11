@@ -647,10 +647,10 @@ class CrossFrameworkPipeline:
 
         for tgt in targets:
             if tgt == "qir":
-                has_ctrl = cur.has_runtime_control or any(
-                    op.name == "if_else" for _, op in cur.walk_operations()
-                )
-                exports[tgt] = export_qir(cur, profile="adaptive" if has_ctrl else "base")
+                from .qir import _requires_adaptive_profile
+
+                profile = "adaptive" if _requires_adaptive_profile(cur) else "base"
+                exports[tgt] = export_qir(cur, profile=profile)
             elif tgt == "json_ir":
                 exports[tgt] = to_json_ir(cur)
             else:

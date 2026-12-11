@@ -459,3 +459,12 @@ def test_bug12_unitary_ssm_rejects_non_finite_inputs() -> None:
         ssm.forward_recurrent(inf_in)
     with pytest.raises(ValidationError):
         ssm.forward_parallel(inf_in)
+
+
+def test_bures_barycenter_rejects_invalid_weights():
+    bw = BuresWassersteinOTLayer()
+    r1 = np.array([[0.8, 0.1], [0.1, 0.2]], dtype=complex)
+    r2 = np.array([[0.3, -0.1j], [0.1j, 0.7]], dtype=complex)
+    for bad_w in ([0.0, 0.0], [-1.0, 2.0], [0.5, 0.3, 0.2], [float("nan"), 1.0]):
+        with pytest.raises(ValidationError):
+            bw.barycenter([r1, r2], weights=bad_w)

@@ -1,10 +1,10 @@
 """10-minute quickstart assistant for OpenQML.
 
 Provides classical-friendly configuration recommendation (`suggest_config`),
-one-line in-place PyTorch model upgrading (`embed_quantum_layer` / `embed_hybrid_layer`),
-zero-quantum-jargon PyTorch builders (`HybridLinear`, `HybridResidualBlock`,
+in-place PyTorch model wrapping (`embed_quantum_layer` / `embed_hybrid_layer`),
+PyTorch hybrid builders (`HybridLinear`, `HybridResidualBlock`,
 `HybridMLP`, `HybridClassifier`, `HybridRegressor`, `auto_layer`), and
-sub-2-second end-to-end baseline comparisons (`quick_benchmark`).
+end-to-end baseline comparisons (`quick_benchmark`).
 
 All deep-learning framework imports (`torch`, `jax`, `flax`) are strictly lazy.
 """

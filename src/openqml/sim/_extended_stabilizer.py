@@ -830,7 +830,7 @@ class ExtendedStabilizerPlan:
         # Commute each non-Clifford generator Q forward to the end of the circuit:
         # C_after * Q = (C_after Q C_after^\dag) * C_after
         # Note: forward conjugation U Q U^\dag is identical to backward conjugation through U^\dag!
-        # Let's track the list of (qx_final, qz_final, sign_final, c0, c1) for each non-Clifford op.
+        # Track (qx_final, qz_final, sign_final, c0, c1) for each non-Clifford op.
         cliff_ops: list[tuple[str, tuple[int, ...]]] = []
         nc_positions: list[tuple[int, str, tuple[int, ...], float]] = []
         for name, qubits, angle in self._compiled_ops:

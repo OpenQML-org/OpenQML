@@ -359,15 +359,20 @@ class QuantumSwiGLU:
                 f"(e.g. shape (batch, {self.in_features})), got shape {arr.shape}."
             )
         max_abs = float(np.max(np.abs(arr)))
-        if max_abs > 1e70:
+        if max_abs > 1e140:
             scale = max_abs / 1e70
             arr_s = arr / scale
             g_pre = arr_s @ self.w_gate
             silu_g = g_pre * self._sigmoid(g_pre)
             up = arr_s @ self.w_up
-            q_mod = 1.0 + self.quantum_modulation * np.cos(arr_s @ self.w_phase)
-            hidden = np.clip(silu_g * up * q_mod, -1e150, 1e150)
-            return np.clip(hidden @ self.w_down, -1e300, 1e300)
+            q_mod = 1.0 + self.quantum_modulation * np.cos(
+                (arr_s if max_abs > 1e250 else arr) @ self.w_phase
+            )
+            hidden = silu_g * up * q_mod
+            out = hidden @ self.w_down
+            if scale > 1e150:
+                return np.clip(out * 1e150, -1e300, 1e300)
+            return np.clip(out * (scale * scale), -1e300, 1e300)
         g_pre = arr @ self.w_gate
         silu_g = g_pre * self._sigmoid(g_pre)
         up = arr @ self.w_up

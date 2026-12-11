@@ -68,12 +68,6 @@ def _born_statevector(circuit: Circuit, bindings: dict[str, float]) -> np.ndarra
     return np.asarray(statevector(circuit.bind(bindings)), dtype=np.complex128).reshape(-1)
 
 
-def _born_probs(circuit: Circuit, bindings: dict[str, float]) -> np.ndarray:
-    psi = _born_statevector(circuit, bindings)
-    probs = (psi.real * psi.real) + (psi.imag * psi.imag)
-    return np.maximum(probs, 0.0)
-
-
 def born_fisher_matrix(
     circuit: Circuit,
     inputs: np.ndarray,

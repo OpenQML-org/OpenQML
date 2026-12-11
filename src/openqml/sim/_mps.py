@@ -1454,6 +1454,14 @@ def mps_adjoint_vjp(
                 if valid_right < b_stop:
                     valid_right = b_stop
             _two_site(psi_sites, wires, mat_dag, max_bond_dimension, tolerance)
+            lam_will_truncate = (
+                min(2 * lam_sites[a].shape[0], 2 * lam_sites[b].shape[2]) > max_bond_costate
+            )
+            if tolerance is not None or lam_will_truncate:
+                _move_center(lam_sites, 0, a)
+                _move_center(lam_sites, n_sites - 1, a)
+                valid_left = 0
+                valid_right = n_sites
             _mps_apply_two_site_unnormalized(lam_sites, wires, mat_dag, max_bond_costate, tolerance)
 
     return values, grads, int(peak), trace_dist
@@ -1539,6 +1547,13 @@ def mps_fubini_study_metric(
                 q = wires[0]
                 cur[q] = _apply_1q_site(cur[q], matrix, in_place=True)
             else:
+                a_d, b_d = sorted(wires)
+                if (
+                    tolerance is not None
+                    or min(2 * cur[a_d].shape[0], 2 * cur[b_d].shape[2]) > max_bond_deriv
+                ):
+                    _move_center(cur, 0, a_d)
+                    _move_center(cur, n_sites - 1, a_d)
                 _mps_apply_two_site_unnormalized(cur, wires, matrix, max_bond_deriv, tolerance)
 
         # 2. Propagate |psi> forward by U_t
@@ -1698,6 +1713,12 @@ def mps_tebd_evolve(
     even_keys = sorted(even_gates.keys())
     odd_keys = sorted(odd_gates.keys())
 
+    def _renorm_center(c_idx: int) -> None:
+        nrm = float(np.linalg.norm(work[c_idx]))
+        if not np.isfinite(nrm) or nrm <= 0.0:
+            raise NumericalError("MPS imaginary-time TEBD state norm became non-finite or zero.")
+        work[c_idx] = work[c_idx] / nrm
+
     for _ in range(n_steps):
         # Half-step on even bonds (left-to-right)
         for b in even_keys:
@@ -1705,17 +1726,23 @@ def mps_tebd_evolve(
             center = b + 1
             disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
             total_discarded += float(disc)
+            if imaginary_time:
+                _renorm_center(center)
         # Full-step on odd bonds (right-to-left to minimize center sweeps)
         for b in reversed(odd_keys):
             _move_center(work, center, b)
             center = b + 1
             disc, _ = _two_site(work, (b, b + 1), odd_gates[b], max_bond_dimension, tol)
             total_discarded += float(disc)
+            if imaginary_time:
+                _renorm_center(center)
         # Half-step on even bonds (left-to-right)
         for b in even_keys:
             _move_center(work, center, b)
             center = b + 1
             disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
             total_discarded += float(disc)
+            if imaginary_time:
+                _renorm_center(center)
 
     return work, float(total_discarded)

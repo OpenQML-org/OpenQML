@@ -40,10 +40,6 @@ def test_unpooled_family_supports_full_schmidt_rank():
         pytest.fail("Unexpected result.")
 
 
-def _crossing_pairs():
-    return oq.CircuitBuilder(4).h(0).h(1).cx(0, 2).cx(3, 1).cx(1, 3).build()
-
-
 def test_multiscale_resource_budgets_and_validation():
     with pytest.raises(oq.ResourceError):
         oq.MultiscalePlan(8, max_operations=8)

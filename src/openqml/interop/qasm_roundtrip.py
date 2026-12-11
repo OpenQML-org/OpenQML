@@ -254,11 +254,6 @@ def _identity_angle_phase(
     return None
 
 
-def _is_const_zero(expr: Expression, *, atol: float = 1e-12) -> bool:
-    phase = _identity_angle_phase(expr, period=_FOUR_PI, atol=atol)
-    return phase is not None and abs(phase) <= atol
-
-
 def _exact_unitary_phase_delta(
     u_target: np.ndarray, ops: Sequence[Operation], qubits: tuple[int, ...]
 ) -> float:

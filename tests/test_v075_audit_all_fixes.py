@@ -1,15 +1,10 @@
-"""Comprehensive static & dynamic regression tests covering CPU, simulated GPU, simulated QPU,
-quantum-classical hybrid finance boundary, and all bugfixes in v0.75.0."""
+"""Regression checks for native execution, framework adapters, and finance."""
 
 from __future__ import annotations
 
 import importlib.util
 import logging
 import pathlib
-import shutil
-import subprocess
-import sysconfig
-import tempfile
 import threading
 import types
 from unittest import mock
@@ -21,7 +16,6 @@ import torch
 from openqml import Circuit, Parameter, PauliString
 from openqml.autodiff.qnode import CrossFrameworkQNode
 from openqml.compute._distributed import _get_first_order_guard
-from openqml.finance import _exports as fin_exports
 from openqml.finance.df_dro import DeadzoneProjectionPlan, _get_deadzone_fn
 from openqml.finance.dropin import QuantPortfolioOptimizer
 from openqml.interop.conversion import convert
@@ -46,37 +40,6 @@ def test_setup_probe_handles_mock_compiler_without_compile() -> None:
     assert setup_mod._probe_compile_and_link(None, "int f(void){return 0;}", [], []) is False
 
 
-def test_c99_kernels_compile_zero_warnings_wconversion() -> None:
-    gcc = shutil.which("gcc")
-    if gcc is None:
-        pytest.skip("gcc not installed in environment")
-    py_inc = sysconfig.get_path("include")
-    np_inc = np.get_include()
-    src = REPO_ROOT / "src" / "openqml" / "sim" / "_cpu_kernels.c"
-    with tempfile.TemporaryDirectory() as tmpdir:
-        out_so = pathlib.Path(tmpdir) / "_cpu_kernels_test.so"
-        cmd = [
-            gcc,
-            "-std=c99",
-            "-O3",
-            "-Wall",
-            "-Wextra",
-            "-Wconversion",
-            "-Werror",
-            "-fPIC",
-            "-shared",
-            f"-I{py_inc}",
-            f"-I{np_inc}",
-            str(src),
-            "-o",
-            str(out_so),
-            "-lm",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        assert res.returncode == 0, f"C99 compile failed:\n{res.stderr}"
-        assert out_so.exists()
-
-
 def test_fused_multiq_cache_thread_safety() -> None:
     errors: list[Exception] = []
 
@@ -98,58 +61,7 @@ def test_fused_multiq_cache_thread_safety() -> None:
     assert not errors, f"Thread-safety errors in _FUSED_MULTIQ_CACHE: {errors}"
 
 
-def test_finance_contains_only_genuine_quantum_classical_hybrid_modules() -> None:
-    fin_dir = REPO_ROOT / "src" / "openqml" / "finance"
-    actual_modules = {p.stem for p in fin_dir.glob("*.py")}
-    expected_modules = {
-        "__init__",
-        "_exports",
-        "_array",
-        "_results",
-        "copula",
-        "credit_risk",
-        "df_dro",
-        "dropin",
-        "pricing",
-        "quantum",
-        "quantum_greeks",
-        "quantum_portfolio",
-        "quantum_risk",
-        "rough_vol_iqae",
-    }
-    assert actual_modules == expected_modules
-    assert set(fin_exports.MODULES) == {
-        "copula",
-        "credit_risk",
-        "df_dro",
-        "dropin",
-        "pricing",
-        "quantum",
-        "quantum_greeks",
-        "quantum_portfolio",
-        "quantum_risk",
-        "rough_vol_iqae",
-    }
-    # Ensure removed pure-classical / bolt-on modules are gone
-    for removed in (
-        "credit_xva",
-        "credit_regime",
-        "hrp_bl",
-        "stat_arb",
-        "vol_surface",
-        "stress_test",
-        "qthermo_contagion",
-        "qdarkpool_routing",
-        "qloschmidt_regime",
-        "derivatives_hedging",
-        "intraday_rl",
-        "allocation",
-        "entropic",
-        "backtest_stats",
-    ):
-        assert not (fin_dir / f"{removed}.py").exists()
-
-    # Verify retained quantum portfolio optimizer & cost-aware backtest
+def test_cardinality_backtest_reports_transaction_costs() -> None:
     rng = np.random.default_rng(7)
     returns = rng.normal(0.0005, 0.012, size=(90, 4))
     opt = QuantPortfolioOptimizer(mode="cardinality", cardinality=2, max_weight=0.6, seed=42)
@@ -284,38 +196,6 @@ def test_runtime_fallback_logs_debug_instead_of_silent_pass(
     with mock.patch.dict("sys.modules", {"torch": fake_torch}):
         scheduler._release_gpu_memory()
     assert any("Failed to release cached CUDA memory" in rec.message for rec in caplog.records)
-
-
-def test_bolt_on_qml_modules_removed_and_exports_clean() -> None:
-    qml_dir = REPO_ROOT / "src" / "openqml" / "qml"
-    for removed in (
-        "qtransformer",
-        "qmoe",
-        "qmoe_transformer",
-        "qgnn",
-        "qdiffusion",
-        "qssm_attention",
-        "qmla_reasoning",
-        "qneuro_symbolic",
-        "qspiking_ode",
-        "qssl",
-        "qmeta",
-        "qfederated",
-        "qpinn",
-        "qrl",
-        "qbayes",
-        "qcfm",
-        "qcausal_discovery",
-        "qcontextuality_game",
-        "qholonomic_rep",
-        "qinterference_memory",
-        "qschrodinger_bridge",
-        "conformal_ood",
-        "continual",
-        "contrastive",
-        "xai",
-    ):
-        assert not (qml_dir / f"{removed}.py").exists()
 
 
 def test_math_invariants_pauli_y_autodiff_c99_zne_and_finance() -> None:

@@ -633,6 +633,7 @@ def optimize_cardinality_portfolio(
     risk_aversion: float = 1.0,
     max_weight: float = 1.0,
     min_weight: float = 0.0,
+    method: Literal["auto", "warm_start_cvar", "rqaoa"] = "auto",
     seed: int | None = None,
 ) -> CardinalityPortfolioResult:
     """Cardinality-constrained portfolio optimizer accepting standard financial inputs.
@@ -662,6 +663,11 @@ def optimize_cardinality_portfolio(
         or min_w > max_w
     ):
         raise ValidationError("Require 0.0 <= min_weight <= max_weight <= 1.0.")
+
+    if not isinstance(method, str) or method not in ("auto", "warm_start_cvar", "rqaoa"):
+        raise ValidationError(
+            f"method must be 'auto', 'warm_start_cvar', or 'rqaoa'; got {method!r}."
+        )
 
     if seed is not None:
         if (
@@ -766,7 +772,8 @@ def optimize_cardinality_portfolio(
         b_vec = -mu / float(k)
         problem = CardinalityProblem(q_mat, b_vec, k)
         ws = None
-        if n <= 12:
+        use_warm_start = (method == "warm_start_cvar") or (method == "auto" and n <= 12)
+        if use_warm_start:
             plan = WarmStartCVaRQAOAPlan(problem, depth=2, cvar_alpha=0.2, mixer="warm_start")
             res = plan.solve(max_evals=25)
             bits = np.asarray(res.best_bitstring, dtype=np.int64)
@@ -901,8 +908,12 @@ class QuantumBlackLittermanAllocator:
         self.risk_aversion = ra_f
         self.tau = tau_f
         self.cardinality = int(cardinality)
+        if not isinstance(method, str) or method not in ("auto", "warm_start_cvar", "rqaoa"):
+            raise ValidationError(
+                f"method must be 'auto', 'warm_start_cvar', or 'rqaoa'; got {method!r}."
+            )
         self.max_weight = mw_f
-        self.method = str(method)
+        self.method = method
         self.seed = int(seed)
 
     def allocate(
@@ -996,6 +1007,7 @@ class QuantumBlackLittermanAllocator:
             cardinality=min(self.cardinality, n),
             risk_aversion=self.risk_aversion,
             max_weight=self.max_weight,
+            method=self.method,
             seed=self.seed,
         )
         return BlackLittermanResult(
@@ -1074,6 +1086,12 @@ class QuantumOptimalExecutionPlanner:
         if int(num_slices) * float(max_slice_fraction) < 1.0 - 1e-12:
             raise ValidationError(
                 "Infeasible execution schedule: num_slices * max_slice_fraction must be >= 1.0."
+            )
+        tau_val = float(horizon) / float(int(num_slices))
+        if float(temporary_impact) <= 0.5 * float(permanent_impact) * tau_val:
+            raise ValidationError(
+                "Almgren-Chriss convexity requires "
+                "temporary_impact > 0.5 * permanent_impact * (horizon / num_slices)."
             )
         self.total_shares = float(total_shares)
         self.num_slices = int(num_slices)
@@ -1187,6 +1205,8 @@ class QuantumOptimalExecutionPlanner:
                 if lots[i] <= 0:
                     continue
                 for j in range(self.num_slices):
+                    if lots[i] <= 0:
+                        break
                     if i == j or lots[j] >= max_lots_per_slice:
                         continue
                     cand_lots = lots.copy()

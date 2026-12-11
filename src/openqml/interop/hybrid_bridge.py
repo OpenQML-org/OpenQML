@@ -12,7 +12,7 @@ import numpy as np
 
 from .._math import as_ir_circuit
 from ..autodiff.adjoint import AdjointPlan, adjoint_vjp
-from ..errors import ConversionError, MissingDependencyError, ValidationError
+from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 from ..ir.observables import (
     Hamiltonian,
@@ -933,35 +933,39 @@ class UniversalHybridBridge:
         @jax.custom_vjp
         def _jax_fn(params):
             arr = jnp.asarray(params)
-            out_dtype = jnp.result_type(arr, jnp.float32)
-            arr = arr.astype(out_dtype)
-            is_1d = arr.ndim == 1
+            orig_dtype = arr.dtype if jnp.issubdtype(arr.dtype, jnp.floating) else jnp.float32
+            cb_dtype = jnp.float64 if orig_dtype == jnp.dtype("float64") else jnp.float32
+            arr_cb = arr.astype(cb_dtype)
+            is_1d = arr_cb.ndim == 1
             if is_multi:
-                shape = (n_obs,) if is_1d else (arr.shape[0], n_obs)
+                shape = (n_obs,) if is_1d else (arr_cb.shape[0], n_obs)
             else:
-                shape = () if is_1d else (arr.shape[0],)
-            out_shape = jax.ShapeDtypeStruct(shape, out_dtype)
-            np_out_dtype = np.dtype(out_dtype)
+                shape = () if is_1d else (arr_cb.shape[0],)
+            out_shape = jax.ShapeDtypeStruct(shape, cb_dtype)
+            np_cb_dtype = np.dtype(cb_dtype)
 
             def _cb(p_np):
                 v = bridge.forward(np.asarray(p_np, dtype=np.float64))
-                return np.asarray(v, dtype=np_out_dtype)
+                return np.asarray(v, dtype=np_cb_dtype)
 
-            return jax.pure_callback(_cb, out_shape, arr)
+            res_cb = jax.pure_callback(_cb, out_shape, arr_cb, vmap_method="sequential")
+            return res_cb.astype(orig_dtype)
 
         def _fwd(params):
             arr = jnp.asarray(params)
-            out_dtype = jnp.result_type(arr, jnp.float32)
-            arr = arr.astype(out_dtype)
+            orig_dtype = arr.dtype if jnp.issubdtype(arr.dtype, jnp.floating) else jnp.float32
+            arr = arr.astype(orig_dtype)
             val = _jax_fn(arr)
             return val, arr
 
         def _bwd(res, g_out):
             arr = res
-            out_dtype = arr.dtype
-            g_arr = jnp.asarray(g_out, dtype=out_dtype)
-            out_shape = jax.ShapeDtypeStruct(arr.shape, out_dtype)
-            np_out_dtype = np.dtype(out_dtype)
+            orig_dtype = arr.dtype
+            cb_dtype = jnp.float64 if orig_dtype == jnp.dtype("float64") else jnp.float32
+            arr_cb = arr.astype(cb_dtype)
+            g_arr = jnp.asarray(g_out, dtype=cb_dtype)
+            out_shape = jax.ShapeDtypeStruct(arr_cb.shape, cb_dtype)
+            np_cb_dtype = np.dtype(cb_dtype)
 
             def _grad_cb(p_np, go_np):
                 p_val = np.asarray(p_np, dtype=np.float64)
@@ -974,9 +978,12 @@ class UniversalHybridBridge:
                 vjp_val = bridge._vjp_columns(columns, cot, batch_size, method)
                 if is_scalar:
                     vjp_val = vjp_val[0]
-                return np.asarray(vjp_val, dtype=np_out_dtype)
+                return np.asarray(vjp_val, dtype=np_cb_dtype)
 
-            return (jax.pure_callback(_grad_cb, out_shape, arr, g_arr),)
+            grad_cb = jax.pure_callback(
+                _grad_cb, out_shape, arr_cb, g_arr, vmap_method="sequential"
+            )
+            return (grad_cb.astype(orig_dtype),)
 
         _jax_fn.defvjp(_fwd, _bwd)
         return _jax_fn
@@ -1952,32 +1959,44 @@ class UniversalHybridBridge:
             sv = np.asarray(_dense_sv(self.circuit.bind(bind)), dtype=np.complex128).reshape(-1)
             return sv.real * sv.real + sv.imag * sv.imag
 
-        p0 = _probs(theta0)
-        eps = 1e-6
-        dp = np.empty((n_p, p0.shape[0]), dtype=np.float64)
-        for i in range(n_p):
-            tp = theta0.copy()
-            tp[i] += eps
-            tm = theta0.copy()
-            tm[i] -= eps
-            dp[i] = (_probs(tp) - _probs(tm)) / (2.0 * eps)
-
-        supp = p0 > 1e-12
-        if np.any(supp):
-            scaled = dp[:, supp] / np.sqrt(p0[supp])[None, :]
-            cfim = scaled @ scaled.T
-            cfim = 0.5 * (cfim + cfim.T)
-        else:
-            cfim = np.zeros((n_p, n_p), dtype=np.float64)
-
-        diff_evals = np.linalg.eigvalsh(qfim - cfim)
-        dominates = bool(float(np.min(diff_evals)) >= -1e-6)
-
         q_pos = q_evals[q_evals > float(rank_tol)]
-        c_evals = np.linalg.eigvalsh(cfim)
-        c_pos = c_evals[c_evals > float(rank_tol)]
         q_crb = float(np.sum(1.0 / q_pos)) if q_pos.size > 0 else float("inf")
-        c_crb = float(np.sum(1.0 / c_pos)) if c_pos.size > 0 else float("inf")
+
+        skip_dense_cfim = self.backend == "mps" and self.circuit.num_qubits > 20
+        cfim: np.ndarray | None = None
+        dominates: bool | None = None
+        c_crb: float | None = None
+        if not skip_dense_cfim:
+            try:
+                p0 = _probs(theta0)
+                eps = 1e-6
+                dp = np.empty((n_p, p0.shape[0]), dtype=np.float64)
+                for i in range(n_p):
+                    tp = theta0.copy()
+                    tp[i] += eps
+                    tm = theta0.copy()
+                    tm[i] -= eps
+                    dp[i] = (_probs(tp) - _probs(tm)) / (2.0 * eps)
+
+                supp = p0 > 1e-12
+                if np.any(supp):
+                    scaled = dp[:, supp] / np.sqrt(p0[supp])[None, :]
+                    cfim = scaled @ scaled.T
+                    cfim = 0.5 * (cfim + cfim.T)
+                else:
+                    cfim = np.zeros((n_p, n_p), dtype=np.float64)
+
+                diff_evals = np.linalg.eigvalsh(qfim - cfim)
+                dominates = bool(float(np.min(diff_evals)) >= -1e-6)
+                c_evals = np.linalg.eigvalsh(cfim)
+                c_pos = c_evals[c_evals > float(rank_tol)]
+                c_crb = float(np.sum(1.0 / c_pos)) if c_pos.size > 0 else float("inf")
+            except ResourceError:
+                if self.backend != "mps":
+                    raise
+                cfim = None
+                dominates = None
+                c_crb = None
 
         return {
             "qfim": qfim,
@@ -3812,7 +3831,52 @@ def compile_and_certify_hardware_topology(
         elif len(wires) == 2:
             routed_2q += 1
 
-    for op in circuit.operations:
+    if circuit.has_runtime_control:
+        raise ValidationError(
+            "compile_and_certify_hardware_topology does not support runtime classical control flow."
+        )
+    routing_src = circuit
+    if any(op.name != "barrier" and len(op.qubits) > 2 for op in routing_src.operations):
+        from ..ir.compiler import decompose as _decompose_circuit
+
+        routing_src = _decompose_circuit(
+            routing_src,
+            basis=frozenset(
+                {
+                    "id",
+                    "x",
+                    "y",
+                    "z",
+                    "h",
+                    "s",
+                    "sdg",
+                    "t",
+                    "tdg",
+                    "sx",
+                    "sxdg",
+                    "rx",
+                    "ry",
+                    "rz",
+                    "p",
+                    "u",
+                    "cx",
+                    "cy",
+                    "cz",
+                    "swap",
+                    "rxx",
+                    "ryy",
+                    "rzz",
+                }
+            ),
+        )
+    for op in routing_src.operations:
+        if op.name != "barrier" and len(op.qubits) > 2:
+            raise ValidationError(
+                f"Operation {op.name!r} acts on {len(op.qubits)} qubits and cannot be routed "
+                "onto 2-qubit hardware coupling edges."
+            )
+
+    for op in routing_src.operations:
         w = op.qubits
         if op.name == "barrier":
             mapped = tuple(l2p[q] for q in w)
@@ -3846,7 +3910,12 @@ def compile_and_certify_hardware_topology(
             mapped = tuple(l2p[q] for q in w)
             _emit_op(op.name, mapped, op.params, src_op=op)
 
-    routed_circuit = Circuit(num_qubits=n, operations=tuple(routed_ops))
+    routed_circuit = Circuit(
+        num_qubits=n,
+        operations=tuple(routed_ops),
+        num_clbits=routing_src.num_clbits,
+        global_phase=routing_src.global_phase,
+    )
 
     # Map observable from logical wires to final physical wires via l2p
     def _remap_pauli(ps: PauliString) -> PauliString:

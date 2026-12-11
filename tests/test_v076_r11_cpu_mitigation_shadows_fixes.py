@@ -12,7 +12,11 @@ from openqml.errors import ValidationError
 from openqml.ir.core import Circuit, ClassicalCondition, Operation
 from openqml.ir.observables import Hamiltonian, PauliString
 from openqml.runtime.backends import BackendCapabilities, ExecutionOptions
-from openqml.sim import _cpu_kernels
+
+try:
+    from openqml.sim import _cpu_kernels
+except ImportError:
+    _cpu_kernels = None
 from openqml.sim.dense import statevector
 from openqml.sim.density import density_matrix
 from openqml.sim.error_mitigation import (
@@ -271,7 +275,8 @@ def test_shadows_reject_bare_string_bytes_mapping_or_set_observables(bad_obs) ->
 def test_shadow_pauli_expectation_fast_numpy_fallback_high_weight_no_overflow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(_cpu_kernels, "shadow_pauli_expectation_batch", None)
+    if _cpu_kernels is not None:
+        monkeypatch.setattr(_cpu_kernels, "shadow_pauli_expectation_batch", None)
 
     for w in (324, 400, 646):
         S = 8

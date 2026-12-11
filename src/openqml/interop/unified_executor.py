@@ -534,7 +534,8 @@ class UnifiedExecutionSession:
                     "mode='statevector' requires a pure unitary circuit without noise channels, "
                     "reset, or mid-circuit measurements; use mode='sampler' or mode='estimator'."
                 )
-            sim_res = _dense_execute(circuit, backend=active_backend)
+            dense_backend = "numpy" if active_backend in ("torch", "jax") else active_backend
+            sim_res = _dense_execute(circuit, backend=dense_backend)
             if sim_res.statevector is None:
                 raise ValidationError(
                     "mode='statevector' requires a pure unitary circuit without noise channels, "
@@ -563,7 +564,8 @@ class UnifiedExecutionSession:
                 raise ValidationError(
                     f"seed must be an integer or None; got {type(run_seed).__name__}."
                 )
-            sim_res = _dense_execute(circuit, backend=active_backend, shots=n_shots, seed=run_seed)
+            dense_backend = "numpy" if active_backend in ("torch", "jax") else active_backend
+            sim_res = _dense_execute(circuit, backend=dense_backend, shots=n_shots, seed=run_seed)
             raw_counts = dict(sim_res.counts)
             bit_len = (
                 len(next(iter(raw_counts)))
@@ -573,9 +575,12 @@ class UnifiedExecutionSession:
             counts = EndiannessNormalizer.normalize_bitstrings(
                 raw_counts, "big", out_order, n_qubits=bit_len
             )
-            probs = np.zeros(1 << bit_len, dtype=np.float64)
-            for bitstr, count in counts.items():
-                probs[int(bitstr, 2)] = count / float(n_shots)
+            if bit_len <= 20:
+                probs: np.ndarray | None = np.zeros(1 << bit_len, dtype=np.float64)
+                for bitstr, count in counts.items():
+                    probs[int(bitstr, 2)] = count / float(n_shots)
+            else:
+                probs = None
             base_meta["shots"] = n_shots
             return NormalizedExecutionResult(
                 mode="sampler",

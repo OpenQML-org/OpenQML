@@ -201,3 +201,82 @@ def test_qasm3_gate_name_aliases_parse_with_official_sdk_and_avoid_existing_name
     renamed = {result.parameter_map.get(name, name): v for name, v in values.items()}
     if not arrays_close(statevector(restored, renamed), statevector(c, values), atol=1e-13):
         pytest.fail("Numerical results differ.")
+
+
+def test_qir_adaptive_profile_auto_selection_and_qasm31_modifiers():
+    import numpy as np
+
+    import openqml as oqml
+    from openqml import Circuit, ClassicalCondition
+    from openqml.interop import universal_convert
+    from openqml.interop.qasm31 import CrossFrameworkPipeline
+    from openqml.interop.transpile import BackendTarget, transpile
+
+    c_reset = Circuit(1).h(0).reset(0).x(0)
+    c_mid = Circuit(2, num_clbits=1).h(0).measure(0, 0).x(1)
+    c_mid_rxx = Circuit(2, num_clbits=1).h(0).measure(0, 0).rxx(0.3, 0, 1)
+    c_if = (
+        Circuit(2, num_clbits=1)
+        .h(0)
+        .measure(0, 0)
+        .if_else(
+            ClassicalCondition((0,), 1),
+            Circuit(2, num_clbits=1).x(1),
+            Circuit(2, num_clbits=1).z(1),
+        )
+    )
+    tgt = BackendTarget(
+        name="lin2",
+        num_qubits=2,
+        coupling_edges=((0, 1),),
+        basis_gates=frozenset({"rz", "sx", "x", "cx"}),
+    )
+
+    for circ in (c_reset, c_mid, c_mid_rxx):
+        assert "define" in CrossFrameworkPipeline().run(circ, targets=("qir",)).exports["qir"]
+        assert "define" in universal_convert(circ, target="qir").output
+    assert "define" in transpile(c_if, target=tgt, export_format="qir").exported
+    assert (
+        "define"
+        in transpile(Circuit(2).h(0).reset(0).x(0), target=tgt, export_format="qir").exported
+    )
+
+    qasm_header = 'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+    for stmt in (
+        "if (c[0] == 1) { ctrl @ x q[1], q[2]; }",
+        "if (c[0] == 1) { ecr q[0], q[1]; }",
+    ):
+        qasm = qasm_header + f"qubit[3] q;\nbit[1] c;\nh q[0];\nc[0] = measure q[0];\n{stmt}\n"
+        ir = universal_convert(qasm, target="ir").output
+        assert any(op.name == "if_else" for op in ir.operations)
+
+    qasm_gp = qasm_header + "qubit[2] q;\nh q[0];\nctrl @ gphase(0.5) q[0];\n"
+    sv_gp = oqml.statevector(universal_convert(qasm_gp, target="ir").output)
+    assert abs((sv_gp[2] / sv_gp[0]) - np.exp(0.5j)) < 1e-6
+
+    qasm_ngp = qasm_header + "qubit[2] q;\nh q[0];\nnegctrl @ gphase(0.5) q[0];\n"
+    sv_ngp = oqml.statevector(universal_convert(qasm_ngp, target="ir").output)
+    assert abs((sv_ngp[2] / sv_ngp[0]) - np.exp(-0.5j)) < 1e-6
+
+    qasm_c2 = qasm_header + "qubit[2] q;\nh q[0];\nh q[1];\nctrl(2) @ gphase(0.5) q[0], q[1];\n"
+    sv_c2 = oqml.statevector(universal_convert(qasm_c2, target="ir").output)
+    assert abs((sv_c2[3] / sv_c2[0]) - np.exp(0.5j)) < 1e-6
+
+    for stmt in ("inv @ gphase(0.5);", "pow(2) @ gphase(0.5);"):
+        assert (
+            universal_convert(qasm_header + f"qubit[1] q;\n{stmt}\n", target="ir").output.num_qubits
+            == 1
+        )
+
+    qasm_custom = qasm_header + (
+        "gate mygp a { ctrl @ gphase(0.5) a; }\nqubit[2] q;\nh q[0];\nctrl @ mygp q[0], q[1];\n"
+    )
+    assert universal_convert(qasm_custom, target="ir").output.num_qubits == 2
+
+    nested_phase = qasm_header + (
+        "gate phase_term(t) a { gphase(t / 2); }\n"
+        "gate reversed_phase(t) a { inv @ phase_term(t) a; }\n"
+        "qubit[2] q;\nh q[0];\nctrl @ reversed_phase(0.6) q[0], q[1];\n"
+    )
+    actual = oqml.statevector(universal_convert(nested_phase, target="ir").output)
+    np.testing.assert_allclose(actual, np.array([1, 0, np.exp(-0.3j), 0]) / np.sqrt(2), atol=1e-12)

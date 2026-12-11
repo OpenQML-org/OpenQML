@@ -102,14 +102,20 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
 
         if type(allow_cast) is not bool or not isinstance(checkpoint, LayerCheckpoint):
             raise ValidationError("Use a LayerCheckpoint and boolean allow_cast.")
-        if not allow_cast and jnp.dtype(self.dtype).name != checkpoint.dtype:
+        req_dtype = jnp.dtype(self.dtype)
+        param_dtype = (
+            jnp.float32 if req_dtype in {jnp.dtype("float16"), jnp.dtype("bfloat16")} else req_dtype
+        )
+        if not allow_cast and jnp.dtype(param_dtype).name != checkpoint.dtype:
             raise ValidationError("Checkpoint precision differs; set allow_cast=True explicitly.")
-        return {"params": {"weights": _checkpoint_weights(checkpoint, self.to_spec(), self.dtype)}}
+        return {"params": {"weights": _checkpoint_weights(checkpoint, self.to_spec(), param_dtype)}}
 
     @nn.compact
     def __call__(self, inputs, *, weights=None):
         """Use owned weights or differentiable weights supplied by a classical model."""
-        _dtype(self.dtype)
+        req_dtype = jnp.dtype(self.dtype)
+        low_prec = req_dtype in {jnp.dtype("float16"), jnp.dtype("bfloat16")}
+        param_dtype = jnp.float32 if low_prec else _dtype(self.dtype)
         if weights is None:
             scale = real(self.init_scale)
             if scale < 0:
@@ -130,10 +136,10 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
                 "weights",
                 initialize,
                 (len(self.weight_parameters),),
-                self.dtype,
+                param_dtype,
             )
         else:
-            weights = jnp.asarray(weights, dtype=self.dtype)
+            weights = jnp.asarray(weights, dtype=param_dtype)
         layer = FunctionalLayer(
             self.circuit,
             self.input_parameters,
@@ -155,7 +161,13 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
             planning_options=self.planning_options,
             tensor_options=self.tensor_options,
         )
-        return layer(weights, jnp.asarray(inputs, dtype=self.dtype))
+        inp_arr = jnp.asarray(inputs)
+        if low_prec:
+            inp_arr = inp_arr.astype(req_dtype)
+        elif inp_arr.dtype not in {jnp.dtype("float16"), jnp.dtype("bfloat16")}:
+            inp_arr = inp_arr.astype(param_dtype)
+        out = layer(weights, inp_arr)
+        return out.astype(req_dtype) if low_prec else out
 
 
 class NativePennyLaneLayer(nn.Module):
@@ -264,6 +276,54 @@ class HyperQuantumAdapter(nn.Module):
         return layer(parameters, jnp.asarray(inputs, dtype=self.dtype))
 
 
+def _jax_identity_block_init(
+    key,
+    circuit,
+    target_parameters,
+    dtype,
+    *,
+    block_depth: int = 2,
+    noise_std: float = 1e-2,
+):
+    """Pure-JAX Grant et al. (2019) identity-block initializer safe under jax.jit/eval_shape."""
+    import math
+
+    import jax
+
+    from ..init_strategies import _extract_exact_mirror_pairs
+
+    param_names = tuple(circuit.parameters)
+    n_params = len(param_names)
+    if n_params == 0:
+        return jnp.zeros((len(target_parameters),), dtype=dtype)
+
+    mirror_pairs = _extract_exact_mirror_pairs(circuit, param_names, max_block_depth=block_depth)
+    if mirror_pairs is not None and len(mirror_pairs) * 2 == n_params:
+        k_phi, k_noise = jax.random.split(key)
+        phi = jax.random.uniform(
+            k_phi, (len(mirror_pairs),), dtype=dtype, minval=-math.pi, maxval=math.pi
+        )
+        idx1 = jnp.asarray([p1 for p1, _ in mirror_pairs], dtype=jnp.int32)
+        idx2 = jnp.asarray([p2 for _, p2 in mirror_pairs], dtype=jnp.int32)
+        theta = jnp.zeros((n_params,), dtype=dtype).at[idx1].set(phi).at[idx2].set(-phi)
+        if noise_std > 0.0:
+            theta = theta + jax.random.normal(k_noise, (n_params,), dtype=dtype) * noise_std
+    else:
+        if noise_std > 0.0:
+            theta = jax.random.normal(key, (n_params,), dtype=dtype) * noise_std
+        else:
+            theta = jnp.zeros((n_params,), dtype=dtype)
+
+    name_to_idx = {name: i for i, name in enumerate(param_names)}
+    out_elems = []
+    for wn in target_parameters:
+        idx = name_to_idx.get(wn)
+        out_elems.append(theta[idx] if idx is not None else jnp.zeros((), dtype=dtype))
+    if not out_elems:
+        return jnp.zeros((0,), dtype=dtype)
+    return jnp.stack(out_elems, axis=0).astype(dtype)
+
+
 class MPSQuantumLayer(nn.Module):
     """Flax Linen layer backed by OpenQML's bounded-bond-dimension MPS engine."""
 
@@ -310,11 +370,9 @@ class MPSQuantumLayer(nn.Module):
                 vec = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
                 return jnp.asarray(vec, dtype=self.dtype)
             if self.init_strategy == "identity_block":
-                eff_seed = int(jax.random.randint(key, (), 0, 2**31 - 1, dtype=jnp.int32))
-                raw = identity_block_init(self.circuit, seed=eff_seed)
-                name_to_val = dict(zip(self.circuit.parameters, raw, strict=False))
-                vec = [float(name_to_val.get(wn, 0.0)) for wn in self.weight_parameters]
-                return jnp.asarray(vec, dtype=self.dtype)
+                return _jax_identity_block_init(
+                    key, self.circuit, self.weight_parameters, self.dtype
+                )
             l_eff = _circuit_depth_estimate(self.circuit, len(self.circuit.parameters))
             sigma = float(min(math.pi, max(1e-6, 1.0 / math.sqrt(max(1, l_eff)))))
             return jax.random.normal(key, (len(self.weight_parameters),), dtype=self.dtype) * sigma
@@ -351,7 +409,7 @@ class DataReuploadingLayer(nn.Module):
         import jax
 
         from ..fourier import jax_reuploading_layer
-        from ..init_strategies import _circuit_depth_estimate, identity_block_init
+        from ..init_strategies import _circuit_depth_estimate
 
         _dtype(self.dtype)
         init_w, apply_fn, meta = jax_reuploading_layer(
@@ -372,13 +430,11 @@ class DataReuploadingLayer(nn.Module):
             weight_names = meta["weight_params"]
             freq_names = meta["frequency_params"]
             if self.init_strategy == "identity_block":
-                eff_seed = int(jax.random.randint(key, (), 0, 2**31 - 1, dtype=jnp.int32))
-                raw = identity_block_init(circuit, seed=eff_seed)
-                name_to_val = dict(zip(circuit.parameters, raw, strict=False))
-                vec = [float(name_to_val.get(wn, 0.0)) for wn in weight_names] + [1.0] * len(
-                    freq_names
-                )
-                return jnp.asarray(vec, dtype=self.dtype)
+                w_part = _jax_identity_block_init(key, circuit, weight_names, self.dtype)
+                if freq_names:
+                    f_part = jnp.ones((len(freq_names),), dtype=self.dtype)
+                    return jnp.concatenate((w_part, f_part), axis=0)
+                return w_part
             l_eff = _circuit_depth_estimate(circuit, len(circuit.parameters))
             sigma = float(min(math.pi, max(1e-6, 1.0 / math.sqrt(max(1, l_eff)))))
             w_part = jax.random.normal(key, (len(weight_names),), dtype=self.dtype) * sigma

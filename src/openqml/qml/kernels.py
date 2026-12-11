@@ -1422,13 +1422,20 @@ class BuresWassersteinOTLayer:
             w = np.full(m, 1.0 / m, dtype=np.float64)
         else:
             w = np.asarray(weights, dtype=np.float64)
-            w = w / float(np.sum(w))
+            if w.ndim != 1 or w.shape[0] != m or not np.all(np.isfinite(w)) or np.any(w < 0.0):
+                raise ValidationError(
+                    "weights must be a finite non-negative 1D array matching operators length."
+                )
+            total_w = float(np.sum(w))
+            if total_w <= 0.0:
+                raise ValidationError("weights must have a positive sum.")
+            w = w / total_w
 
-        bary = sum(float(wk) * ok for wk, ok in zip(w, ops, strict=False))
+        bary = sum(float(wk) * ok for wk, ok in zip(w, ops, strict=True))
         for _ in range(int(max_iter)):
             b_sqrt, b_inv_sqrt = self._spd_sqrt_and_invsqrt(bary, eps=self.reg_eps)
             acc = np.zeros_like(bary)
-            for wk, ok in zip(w, ops, strict=False):
+            for wk, ok in zip(w, ops, strict=True):
                 inner = b_sqrt @ ok @ b_sqrt
                 inner_sqrt, _ = self._spd_sqrt_and_invsqrt(inner, eps=0.0, compute_inv=False)
                 acc += float(wk) * inner_sqrt

@@ -87,28 +87,6 @@ def _circuit_depth_estimate(circuit: Any, n_params: int) -> int:
     return max(1, n_params)
 
 
-def _param_gate_records(
-    circuit: Any,
-) -> tuple[tuple[str, ...], list[tuple[int, str, tuple[int, ...]]]]:
-    """Extract ordered parameter names and (param_idx, gate_name, qubits) occurrences."""
-    param_names = tuple(circuit.parameters)
-    name_to_idx = {name: i for i, name in enumerate(param_names)}
-    records: list[tuple[int, str, tuple[int, ...]]] = []
-    seen: set[int] = set()
-    for op in getattr(circuit, "operations", ()):
-        for expr in getattr(op, "params", ()):
-            for pname in getattr(expr, "parameters", ()):
-                idx = name_to_idx[pname]
-                if idx not in seen:
-                    seen.add(idx)
-                    records.append((idx, op.name.lower(), tuple(op.qubits)))
-    # Append any trailing parameters not matched directly
-    for i in range(len(param_names)):
-        if i not in seen:
-            records.append((i, "rz", (0,)))
-    return param_names, records
-
-
 def _compute_identity_pairing_ratio(circuit: Any) -> float:
     """Compute the fraction of circuit parameters covered by exact inverse-mirror pairs."""
     param_names = tuple(circuit.parameters)

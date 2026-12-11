@@ -246,3 +246,77 @@ def test_randomized_nonadjacent_gate_execution(framework, seed):
         execute(circuit, backend=framework).statevector, statevector(circuit), atol=1e-12
     ):
         pytest.fail("Numerical results differ.")
+
+
+def test_flax_mixed_precision_jit_init_mps_hvp_and_kfac_kl_clip():
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import pytest
+    import torch
+
+    from openqml import Circuit, Parameter, PauliString
+    from openqml.qml.interfaces.flax import DataReuploadingLayer
+    from openqml.qml.interfaces.flax import MPSQuantumLayer as FlaxMPS
+    from openqml.qml.interfaces.flax import QuantumLayer as FlaxQL
+    from openqml.qml.mps_layer import MPSQuantumLayer, build_mps_brickwall_circuit
+    from openqml.qml.training import KroneckerQuantumNaturalGradient
+
+    mc, in_p, w_p = build_mps_brickwall_circuit(4, depth=2, input_dim=2)
+    m1 = FlaxMPS(
+        circuit=mc,
+        observables=(PauliString("ZIII"),),
+        input_parameters=tuple(in_p),
+        weight_parameters=tuple(w_p),
+        init_strategy="identity_block",
+    )
+    v1 = jax.jit(m1.init)(jax.random.PRNGKey(0), jnp.ones((2, 2)))
+    assert m1.apply(v1, jnp.ones((2, 2))).shape[0] == 2
+
+    m2 = DataReuploadingLayer(
+        num_qubits=3, input_dim=2, num_layers=2, init_strategy="identity_block"
+    )
+    v2 = jax.jit(m2.init)(jax.random.PRNGKey(1), jnp.ones((2, 2)))
+    assert m2.apply(v2, jnp.ones((2, 2))).shape[0] == 2
+
+    x0, w0 = Parameter("x0"), Parameter("w0")
+    c = Circuit(2).ry(x0, 0).rx(w0, 1).cx(0, 1)
+    fl_fp32 = FlaxQL(
+        circuit=c,
+        observables=(PauliString("ZI"),),
+        input_parameters=("x0",),
+        weight_parameters=("w0",),
+        dtype=jnp.float32,
+    )
+    vars_fp32 = fl_fp32.init(jax.random.PRNGKey(0), jnp.array([[0.3]], dtype=jnp.float32))
+    assert fl_fp32.apply(vars_fp32, jnp.array([[0.3]], dtype=jnp.bfloat16)).dtype == jnp.bfloat16
+
+    fl_bf = FlaxQL(
+        circuit=c,
+        observables=(PauliString("ZI"),),
+        input_parameters=("x0",),
+        weight_parameters=("w0",),
+        dtype=jnp.bfloat16,
+    )
+    vars_bf = fl_bf.init(jax.random.PRNGKey(0), jnp.array([[0.3]], dtype=jnp.bfloat16))
+    assert vars_bf["params"]["weights"].dtype == jnp.float32
+    assert fl_bf.apply(vars_bf, jnp.array([[0.3]], dtype=jnp.bfloat16)).dtype == jnp.bfloat16
+    ckpt = fl_fp32.checkpoint(vars_fp32["params"]["weights"])
+    assert fl_bf.load_checkpoint(ckpt, allow_cast=True)["params"]["weights"].dtype == jnp.float32
+
+    layer = MPSQuantumLayer(mc, [PauliString("ZIII")], input_parameters=in_p, weight_parameters=w_p)
+    x_t = torch.tensor([[0.2, 0.3]], dtype=torch.float64)
+    v_t = torch.ones_like(layer.weights)
+    with pytest.raises(ValueError):
+        layer.hvp(x_t, v_t, eps=0.0)
+    with pytest.raises(ValueError):
+        layer.hvp(x_t, v_t, eps=-1e-3)
+    h1 = layer.hvp(x_t, v_t, eps=1e-2)
+    h2 = layer.hvp(x_t, v_t, eps=1e-4)
+    assert torch.all(torch.isfinite(h1)) and torch.all(torch.isfinite(h2))
+
+    kfac = KroneckerQuantumNaturalGradient(damping=1e-12, ema_decay=0.0, kl_clip=0.15)
+    kfac.update_factors(np.array([[1.0]]), np.array([[1.0]]))
+    nat_grad, fnorm = kfac.precondition_gradient(np.array([[1.0]]), lr=0.5)
+    assert abs(float(nat_grad[0, 0]) - (1.0 + 1e-6) ** -2) < 1e-12
+    assert abs(fnorm - (1.0 + 1e-6) ** -2) < 1e-12

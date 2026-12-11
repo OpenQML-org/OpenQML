@@ -1167,9 +1167,10 @@ def transpile(
     exported = None
     if export_format is not None:
         if export_format == "qir":
-            from .qir import export_qir
+            from .qir import _requires_adaptive_profile, export_qir
 
-            exported = export_qir(lowered)
+            qir_profile = "adaptive" if _requires_adaptive_profile(lowered) else "base"
+            exported = export_qir(lowered, profile=qir_profile)
         else:
             from .conversion import convert
 

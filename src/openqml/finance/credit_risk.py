@@ -887,13 +887,21 @@ class QuantumCVAEngine:
         dp_own = np.exp(-self.own_hazard * t_prev) - np.exp(-self.own_hazard * time_grid)
         disc = np.exp(-p.r * time_grid)
 
+        t_mid = 0.5 * (t_prev + time_grid)
+        surv_own = np.exp(-self.own_hazard * t_mid)
+        surv_cpty = np.exp(-self.counterparty_hazard * t_mid)
+
         cva_indep = float(self.lgd * np.sum(disc * epe * dp_cpty))
         cva_wwr = float(self.lgd * np.sum(disc * wwr_epe * dp_cpty))
         dva = float(self.lgd * np.sum(disc * ene * dp_own))
+        bilateral_cva = float(
+            self.lgd * np.sum(disc * wwr_epe * surv_own * dp_cpty)
+            - self.lgd * np.sum(disc * ene * surv_cpty * dp_own)
+        )
         return CVAResult(
             unilateral_cva=cva_wwr,
             dva=dva,
-            bilateral_cva=cva_wwr - dva,
+            bilateral_cva=bilateral_cva,
             wrong_way_risk_addon=cva_wwr - cva_indep,
             peak_epe=float(np.max(epe)),
             peak_pfe_95=float(np.max(pfe95)),

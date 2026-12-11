@@ -136,16 +136,6 @@ def _extract_frequency_scales(
     return scales
 
 
-def _effective_frequency_bound(
-    circuit: Circuit,
-    param_name: str,
-    base_bindings: Mapping[str, float],
-) -> int:
-    scales = _extract_frequency_scales(circuit, param_name, base_bindings)
-    total_scale = sum(s for s, _ in scales)
-    return max(1, int(math.ceil(total_scale - 1e-12)))
-
-
 def _deduplicate_frequencies(vals: np.ndarray, tol: float = 1e-9) -> np.ndarray:
     sorted_vals = np.sort(np.asarray(vals, dtype=np.float64).reshape(-1))
     if sorted_vals.size == 0:

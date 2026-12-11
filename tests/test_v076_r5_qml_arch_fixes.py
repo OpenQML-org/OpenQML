@@ -345,3 +345,30 @@ class TestModelBoolRejection:
             m._check_targets(np.ones((4, 4)), np.array([True, False, True, False]), 2, features=4)
         with pytest.raises(ValidationError):
             m._check_targets(x_float, y_bool, 2, features=4)
+
+
+def test_nystrom_attention_row_sum_conservation_under_truncation():
+    rng = np.random.default_rng(1)
+    q = rng.normal(size=(8, 4)) * 3.0
+    k = rng.normal(size=(8, 4)) * 3.0
+    out = QuantumNystromSpectralAttention(num_landmarks=4, rcond=0.2).forward(q, k, np.eye(8))
+    np.testing.assert_allclose(out.sum(axis=-1), np.ones(8), atol=1e-12)
+
+
+def test_hybrid_swiglu_preserves_quadratic_scaling_above_1e70():
+    from openqml.qml.activations import HybridSwiGLU
+
+    layer = HybridSwiGLU(
+        in_features=4, hidden_features=4, out_features=4, quantum_modulation=0.0, seed=42
+    )
+    y1 = layer.forward(np.array([[1e70, -1e70, 0.5e70, -0.5e70]]))
+    y2 = layer.forward(np.array([[1e71, -1e71, 0.5e71, -0.5e71]]))
+    np.testing.assert_allclose(y2 / y1, 100.0, rtol=1e-6)
+
+
+def test_hybrid_swiglu_finite_at_extreme_1e308_input():
+    from openqml.qml.activations import HybridSwiGLU
+
+    layer = HybridSwiGLU(in_features=16, hidden_features=16, seed=0)
+    out = layer.forward(np.full((2, 16), 1e308, dtype=np.float64))
+    assert out.shape == (2, 16) and np.all(np.isfinite(out))

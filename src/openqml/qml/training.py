@@ -2641,7 +2641,7 @@ class KroneckerQuantumNaturalGradient:
         fisher_norm_sq = max(0.0, float(np.sum(m * nat_grad)))
         scale = 1.0
         if apply_kl_clip and fisher_norm_sq > 0.0:
-            step_kl = (float(lr) ** 2) * fisher_norm_sq
+            step_kl = 0.5 * (float(lr) ** 2) * fisher_norm_sq
             if step_kl > self.kl_clip:
                 scale = math.sqrt(self.kl_clip / step_kl)
         return nat_grad * scale, fisher_norm_sq

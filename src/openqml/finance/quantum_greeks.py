@@ -1723,25 +1723,38 @@ class QuantumHestonPricer:
             )
 
         # Fang-Oosterlee (2008) cumulant truncation range [a, b] for log(S_T)
-        c1 = (
-            math.log(s0)
-            + r * t
-            + (1.0 - math.exp(-kap * t)) * (th - v0_v) / (2.0 * kap)
-            - 0.5 * th * t
-        )
-        c2 = (1.0 / (8.0 * kap**3)) * (
-            xi_v * t * kap * math.exp(-kap * t) * (v0_v - th) * (8.0 * kap * rho_v - 4.0 * xi_v)
-            + kap * rho_v * xi_v * (1.0 - math.exp(-kap * t)) * (16.0 * th - 8.0 * v0_v)
-            + 2.0 * th * kap * t * (-4.0 * kap * rho_v * xi_v + xi_v * xi_v + 4.0 * kap * kap)
-            + xi_v
-            * xi_v
-            * (
-                (th - 2.0 * v0_v) * math.exp(-2.0 * kap * t)
-                + th * (6.0 * math.exp(-kap * t) - 7.0)
-                + 2.0 * v0_v
+        kt = kap * t
+        xi2 = xi_v * xi_v
+        if kt < 1e-3:
+            # Stable Taylor expansion as kappa * T -> 0 to avoid 0/0 cancellation
+            c1 = (
+                math.log(s0)
+                + r * t
+                - 0.5 * v0_v * t
+                - 0.25 * (th - v0_v) * kt * t * (1.0 - kt / 3.0 + (kt * kt) / 12.0)
             )
-            + 8.0 * kap * kap * (v0_v - th) * (1.0 - math.exp(-kap * t))
-        )
+            c2_0 = v0_v * t * (1.0 - 0.5 * rho_v * xi_v * t + (xi2 * t * t) / 12.0)
+            c2_1 = (kt * t / 48.0) * (
+                24.0 * (th - v0_v)
+                + 8.0 * rho_v * xi_v * t * (2.0 * v0_v - th)
+                + xi2 * t * t * (th - 4.0 * v0_v)
+            )
+            c2_2 = (kt * kt * t / 240.0) * (
+                40.0 * (v0_v - th)
+                + 10.0 * rho_v * xi_v * t * (2.0 * th - 3.0 * v0_v)
+                + xi2 * t * t * (11.0 * v0_v - 4.0 * th)
+            )
+            c2 = c2_0 + c2_1 + c2_2
+        else:
+            ek = math.exp(-kt)
+            c1 = math.log(s0) + r * t + (1.0 - ek) * (th - v0_v) / (2.0 * kap) - 0.5 * th * t
+            c2 = (1.0 / (8.0 * kap**3)) * (
+                xi_v * t * kap * ek * (v0_v - th) * (8.0 * kap * rho_v - 4.0 * xi_v)
+                + kap * rho_v * xi_v * (1.0 - ek) * (16.0 * th - 8.0 * v0_v)
+                + 2.0 * th * kap * t * (-4.0 * kap * rho_v * xi_v + xi2 + 4.0 * kap * kap)
+                + xi2 * ((th - 2.0 * v0_v) * ek * ek + th * (4.0 * ek - 5.0) + 2.0 * v0_v)
+                + 8.0 * kap * kap * (v0_v - th) * (1.0 - ek)
+            )
         sd_est = math.sqrt(max(abs(c2), max(v0_v, th) * t, 1e-6))
         a_lo = c1 - 5.0 * sd_est
         b_hi = c1 + 5.0 * sd_est
@@ -2079,18 +2092,20 @@ class QuantumSABRPricer:
         if not (-1.0 < rho < 1.0):
             raise ValidationError("SABR rho must satisfy -1.0 < rho < 1.0.")
         one_m_b = 1.0 - beta
+
+        def _positive_hagan_corr(x: float) -> float:
+            if x >= -0.5:
+                return 1.0 + x
+            return max(0.5 * math.exp(max(2.0 * (x + 0.5), -700.0)), 1e-12)
+
         if abs(f0 - k) <= 1e-10 * max(f0, 1.0):
             f_pow = f0**one_m_b
-            corr = (
-                1.0
-                + (
-                    (one_m_b * one_m_b * alpha * alpha) / (24.0 * f_pow * f_pow)
-                    + (rho * beta * nu * alpha) / (4.0 * f_pow)
-                    + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
-                )
-                * t
-            )
-            return float((alpha / f_pow) * corr)
+            corr_arg = (
+                (one_m_b * one_m_b * alpha * alpha) / (24.0 * f_pow * f_pow)
+                + (rho * beta * nu * alpha) / (4.0 * f_pow)
+                + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
+            ) * t
+            return float((alpha / f_pow) * _positive_hagan_corr(corr_arg))
 
         fk = f0 * k
         fk_half = fk ** (0.5 * one_m_b)
@@ -2098,24 +2113,23 @@ class QuantumSABRPricer:
         log_fk2 = log_fk * log_fk
         z = (nu / alpha) * fk_half * log_fk
         if abs(z) < 1e-8:
-            z_over_x = 1.0
+            z_over_x = 1.0 - 0.5 * rho * z + ((2.0 - 3.0 * rho * rho) / 12.0) * z * z
         else:
-            rad = math.sqrt(max(1.0 - 2.0 * rho * z + z * z, 1e-16))
-            x_z = math.log((rad + z - rho) / (1.0 - rho))
+            rad = math.hypot(z - rho, math.sqrt(max(1.0 - rho * rho, 0.0)))
+            if z < rho:
+                x_z = math.log((1.0 + rho) / (rad - z + rho))
+            else:
+                x_z = math.log((rad + z - rho) / (1.0 - rho))
             z_over_x = z / x_z
         denom = fk_half * (
             1.0 + (one_m_b * one_m_b / 24.0) * log_fk2 + ((one_m_b**4) / 1920.0) * log_fk2 * log_fk2
         )
-        corr = (
-            1.0
-            + (
-                (one_m_b * one_m_b * alpha * alpha) / (24.0 * fk_half * fk_half)
-                + (rho * beta * nu * alpha) / (4.0 * fk_half)
-                + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
-            )
-            * t
-        )
-        return float((alpha / denom) * z_over_x * corr)
+        corr_arg = (
+            (one_m_b * one_m_b * alpha * alpha) / (24.0 * fk_half * fk_half)
+            + (rho * beta * nu * alpha) / (4.0 * fk_half)
+            + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
+        ) * t
+        return float((alpha / denom) * z_over_x * _positive_hagan_corr(corr_arg))
 
     @staticmethod
     def black76_price(
@@ -2705,11 +2719,18 @@ class QuantumVasicekBondPricer:
             raise ValidationError("kappa, sigma, and maturity must be non-negative.")
         if tau == 0.0:
             return 1.0
-        if abs(k) < 1e-10:
-            b_tau = tau
-            ln_a = (sig * sig * (tau**3)) / 6.0
+        kt = k * tau
+        if abs(kt) < 1e-4:
+            # Cancellation-free Taylor expansion as kappa * tau -> 0
+            b_tau = tau * (1.0 - 0.5 * kt + (kt * kt) / 6.0 - (kt * kt * kt) / 24.0)
+            b_minus_tau = (
+                -k * tau * tau * (0.5 - kt / 6.0 + (kt * kt) / 24.0 - (kt * kt * kt) / 120.0)
+            )
+            ln_a = th * b_minus_tau + (sig * sig * (tau**3) / 6.0) * (
+                1.0 - 0.75 * kt + 0.35 * kt * kt - 0.125 * kt * kt * kt
+            )
         else:
-            b_tau = (1.0 - math.exp(-k * tau)) / k
+            b_tau = -math.expm1(-kt) / k
             ln_a = (th - (sig * sig) / (2.0 * k * k)) * (b_tau - tau) - (sig * sig / (4.0 * k)) * (
                 b_tau * b_tau
             )
@@ -2741,8 +2762,12 @@ class QuantumVasicekBondPricer:
 
         p_0_t = cls.zero_coupon_bond_price(r0, k, theta, sig, t)
         p_0_s = cls.zero_coupon_bond_price(r0, k, theta, sig, s)
-        b_t_s = (1.0 - math.exp(-k * (s - t))) / k
-        sigma_p = sig * b_t_s * math.sqrt((1.0 - math.exp(-2.0 * k * t)) / (2.0 * k))
+        if abs(k) < 1e-10:
+            b_t_s = s - t
+            sigma_p = sig * b_t_s * math.sqrt(max(t, 0.0))
+        else:
+            b_t_s = -math.expm1(-k * (s - t)) / k
+            sigma_p = sig * b_t_s * math.sqrt(max(-math.expm1(-2.0 * k * t) / (2.0 * k), 0.0))
 
         if sigma_p <= 1e-15:
             intrinsic = (
@@ -4153,8 +4178,6 @@ class AmericanBarrierPDESolver:
                 )
 
             rhs = a_coef * v[:-2] + (1.0 + b_coef) * v[1:-1] + c_coef * v[2:]
-            rhs[0] += a_coef * v_lo
-            rhs[-1] += c_coef * v_hi
 
             v_new = v.copy()
             v_new[0] = v_lo

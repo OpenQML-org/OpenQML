@@ -8,6 +8,7 @@ import platform
 import shlex
 import shutil
 import subprocess
+import sys
 import sysconfig
 import tempfile
 from pathlib import Path
@@ -34,7 +35,9 @@ def _compile_cpu_kernels(build_dir: Path, *, extra_flags: tuple[str, ...] = ()):
         if compiler[0] is None:
             pytest.skip("A C compiler is required.")
     include_dir = sysconfig.get_path("include")
-    so_path = build_dir / "_cpu_kernels_w6_test.abi3.so"
+    limited_api = sys.version_info >= (3, 11) and not sysconfig.get_config_var("Py_GIL_DISABLED")
+    extension_suffix = ".abi3.so" if limited_api else sysconfig.get_config_var("EXT_SUFFIX")
+    so_path = build_dir / f"_cpu_kernels_test{extension_suffix}"
     cmd = [
         *compiler,
         "-std=c99",
@@ -43,8 +46,9 @@ def _compile_cpu_kernels(build_dir: Path, *, extra_flags: tuple[str, ...] = ()):
         "-shared",
         "-Wall",
         "-Wextra",
+        "-Wconversion",
         "-Werror",
-        "-DPy_LIMITED_API=0x030B0000",
+        *(("-DPy_LIMITED_API=0x030B0000",) if limited_api else ()),
         *extra_flags,
         f"-I{include_dir}",
         str(C_SRC),

@@ -245,3 +245,194 @@ def test_iqae_cvar_edge_cases_constant_and_tiny_tail():
     assert snap_tiny.iqae_cvar is not None
     assert np.isfinite(snap_tiny.iqae_cvar)
     assert snap_tiny.var <= snap_tiny.iqae_cvar <= max(max_obs_loss, snap_tiny.cvar) + 1e-6
+
+
+def test_heston_c2_cumulant_and_small_kappa_taylor_continuity():
+    import math
+
+    from openqml.finance.quantum_greeks import QuantumHestonPricer
+
+    pricer = QuantumHestonPricer(num_qubits=8, cos_terms=128, seed=42)
+    for kap in (0.2, 0.05, 0.01, 1e-4, 1e-6):
+        res = pricer.price(
+            spot=100.0,
+            strike=100.0,
+            maturity=2.0,
+            rate=0.03,
+            v0=0.04,
+            kappa=kap,
+            theta=0.04,
+            xi=0.5,
+            rho=-0.7,
+        )
+        assert math.isfinite(res.price)
+        assert math.isfinite(res.heston_analytical_price)
+        assert abs(res.price - res.heston_analytical_price) < 0.75
+
+    asym = {}
+    for kap in (0.2, 1e-3, 5e-4, 1e-4, 1e-6):
+        res = pricer.price(
+            spot=100.0,
+            strike=100.0,
+            maturity=2.0,
+            rate=0.03,
+            v0=0.09,
+            kappa=kap,
+            theta=0.02,
+            xi=0.5,
+            rho=-0.7,
+        )
+        assert math.isfinite(res.heston_analytical_price)
+        assert res.price_interval[0] <= res.heston_analytical_price <= res.price_interval[1]
+        asym[kap] = res.heston_analytical_price
+    assert abs(asym[1e-3] - asym[5e-4]) < 0.01
+    assert abs(asym[1e-4] - asym[1e-6]) < 0.01
+
+
+def test_american_call_zero_dividend_no_early_exercise_premium():
+    from openqml.finance.quantum_greeks import AmericanBarrierPDESolver
+
+    solver = AmericanBarrierPDESolver(n_space=100, n_time=100)
+    res = solver.price_american(
+        spot=100.0,
+        strike=100.0,
+        rate=0.05,
+        sigma=0.02,
+        maturity=5.0,
+        dividend=0.0,
+        option_type="call",
+    )
+    assert abs(res.price - res.european_price) < 0.05
+    assert abs(res.early_exercise_premium) < 0.05
+
+
+def test_optimal_execution_convexity_and_nonnegative_schedule():
+    import numpy as np
+    import pytest
+
+    from openqml.errors import ValidationError
+    from openqml.finance.quantum_portfolio import QuantumOptimalExecutionPlanner
+
+    with pytest.raises(ValidationError, match="convexity"):
+        QuantumOptimalExecutionPlanner(
+            total_shares=10000.0,
+            num_slices=5,
+            horizon=5.0,
+            volatility=0.02,
+            permanent_impact=0.01,
+            temporary_impact=0.001,
+            risk_aversion=1e-6,
+        )
+
+    planner = QuantumOptimalExecutionPlanner(
+        total_shares=10000.0,
+        num_slices=5,
+        horizon=5.0,
+        volatility=0.02,
+        permanent_impact=0.001,
+        temporary_impact=0.002,
+        risk_aversion=1e-6,
+    )
+    res = planner.solve()
+    assert np.all(res.trade_schedule >= -1e-12)
+    assert np.all(np.diff(res.inventory_trajectory) <= 1e-12)
+    assert abs(float(np.sum(res.trade_schedule)) - 10000.0) < 1e-9
+
+
+def test_sabr_implied_vol_positive_and_cancellation_free():
+    import math
+
+    from openqml.finance.quantum_greeks import QuantumSABRPricer
+
+    for kwargs in (
+        dict(forward=100.0, strike=100.0, maturity=15.0, alpha=0.5, beta=0.5, rho=-0.95, nu=2.0),
+        dict(forward=100.0, strike=80.0, maturity=10.0, alpha=0.5, beta=0.5, rho=-0.95, nu=2.0),
+        dict(forward=100.0, strike=250.0, maturity=5.0, alpha=0.4, beta=0.5, rho=-0.9, nu=1.5),
+        dict(
+            forward=100.0,
+            strike=100.00001,
+            maturity=1.0,
+            alpha=0.5,
+            beta=1.0,
+            rho=-0.999999999999,
+            nu=0.5,
+        ),
+    ):
+        iv = QuantumSABRPricer.sabr_implied_vol(**kwargs)
+        assert iv > 0.0 and math.isfinite(iv)
+
+
+def test_yield_curve_nss_high_yield_and_inverted():
+    import math
+
+    import numpy as np
+    import pytest
+
+    from openqml.errors import ValidationError
+    from openqml.finance.dropin import YieldCurveTermStructureEngine
+
+    yc = YieldCurveTermStructureEngine()
+    for mats, ylds in (
+        ([0.5, 1.0, 2.0, 5.0, 10.0, 20.0], [0.28, 0.27, 0.26, 0.26, 0.27, 0.27]),
+        ([0.25, 0.5, 1.0, 5.0, 10.0, 30.0], [0.22, 0.19, 0.15, 0.05, 0.01, -0.04]),
+    ):
+        rep = yc.calibrate_nss(np.array(mats), np.array(ylds))
+        assert math.isfinite(rep.rmse_bps) and rep.rmse_bps < 25.0
+
+    with pytest.raises(ValidationError):
+        yc.calibrate_nss(np.array([0.0, 1.0, 2.0, 5.0, 10.0, 20.0]), np.full(6, 0.03))
+
+
+def test_black_litterman_method_validation_and_dispatch():
+    import numpy as np
+    import pytest
+
+    from openqml.errors import ValidationError
+    from openqml.finance.quantum_portfolio import QuantumBlackLittermanAllocator
+
+    with pytest.raises(ValidationError, match="method"):
+        QuantumBlackLittermanAllocator(method="invalid_solver", cardinality=2, seed=42)
+
+    cov = np.array([[0.04, 0.01, 0.005], [0.01, 0.05, 0.008], [0.005, 0.008, 0.03]])
+    mw = np.array([0.4, 0.3, 0.3])
+    for m in ("auto", "warm_start_cvar", "rqaoa"):
+        res = QuantumBlackLittermanAllocator(method=m, cardinality=2, seed=42).allocate(
+            cov, mw, pick_matrix=np.array([[1.0, -1.0, 0.0]]), view_returns=np.array([0.02])
+        )
+        assert res.allocation.cardinality == 2
+        assert abs(float(np.sum(res.allocation.weights)) - 1.0) < 1e-6
+
+
+def test_vasicek_jamshidian_kappa_zero_and_bilateral_cva_survival():
+    import math
+
+    from openqml.finance.credit_risk import HestonCOSParams, QuantumCVAEngine
+    from openqml.finance.quantum_greeks import QuantumVasicekBondPricer
+
+    p0, p0t, p0s, sig0 = QuantumVasicekBondPricer.jamshidian_analytical(
+        r0=0.04,
+        kappa=0.0,
+        theta=0.05,
+        sigma=0.01,
+        option_maturity=1.0,
+        bond_maturity=5.0,
+        strike=0.80,
+    )
+    pe, _, _, sige = QuantumVasicekBondPricer.jamshidian_analytical(
+        r0=0.04,
+        kappa=1e-7,
+        theta=0.05,
+        sigma=0.01,
+        option_maturity=1.0,
+        bond_maturity=5.0,
+        strike=0.80,
+    )
+    assert math.isfinite(p0) and abs(p0 - pe) < 1e-5 and abs(sig0 - sige) < 1e-5
+    assert p0t > p0s > 0.0
+
+    params = HestonCOSParams(v0=0.04, kappa=2.0, theta=0.04, sigma_v=0.01, rho=0.0, r=0.0, q=0.0)
+    cva_res = QuantumCVAEngine(
+        params, counterparty_hazard=1.0, own_hazard=1.0, lgd=1.0, wwr_rho=0.0
+    ).compute_cva(spot=100.0, strike=10.0, maturity=5.0, n_steps=100, n_paths=2000, seed=42)
+    assert 40.0 < cva_res.bilateral_cva < 50.0
+    assert cva_res.unilateral_cva > 80.0

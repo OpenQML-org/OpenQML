@@ -72,7 +72,7 @@ static int _openqml_has_avx2_fma(void)
 
 #define OMP_WIDTH_THRESHOLD 32768u
 #define OMP_TOTAL_THRESHOLD 65536u
-#define OMP_TAPE_THRESHOLD 1048576u
+#define OMP_TAPE_THRESHOLD 32768u
 #define OMP_2Q_TOTAL_THRESHOLD 32768u
 #define OMP_3Q_TOTAL_THRESHOLD 16384u
 #define OMP_4Q_TOTAL_THRESHOLD 8192u
@@ -3884,9 +3884,11 @@ static PyObject *pauli_commutator_gradient_batch(PyObject *self, PyObject *args)
     }
     if (!is_u64(&xm) || !is_u64(&zm) || !is_u32(&ym) || !is_float64(&out)
         || xm.ndim != 1 || zm.ndim != 1 || ym.ndim != 1 || out.ndim != 1
-        || xm.shape[0] != zm.shape[0] || xm.shape[0] != ym.shape[0] || xm.shape[0] != out.shape[0]) {
+        || xm.shape[0] != zm.shape[0] || xm.shape[0] != ym.shape[0] || xm.shape[0] != out.shape[0]
+        || overlap(&out, &chi) || overlap(&out, &psi)
+        || overlap(&out, &xm) || overlap(&out, &zm) || overlap(&out, &ym)) {
         PyErr_SetString(PyExc_ValueError,
-                        "pauli_commutator_gradient_batch requires matching 1D uint64 x_masks/z_masks, uint32 y_mod4s, and writable float64 out_grad.");
+                        "pauli_commutator_gradient_batch requires non-overlapping matching 1D uint64 x_masks/z_masks, uint32 y_mod4s, and writable float64 out_grad.");
         goto cleanup;
     }
     const size_t dim = (size_t)chi.shape[0];
@@ -4920,9 +4922,10 @@ static PyObject *mps_contract_2q_gate(PyObject *self, PyObject *args)
         !is_complex128(&mat) || mat.ndim != 2 || mat.shape[0] != 4 || mat.shape[1] != 4 ||
         !is_complex128(&out) || out.ndim != 2 ||
         out.shape[0] != 2 * left.shape[0] || out.shape[1] != 2 * right.shape[2] ||
-        left.shape[0] < 0 || left.shape[2] < 0 || right.shape[2] < 0) {
+        left.shape[0] < 0 || left.shape[2] < 0 || right.shape[2] < 0 ||
+        overlap(&out, &left) || overlap(&out, &right) || overlap(&out, &mat)) {
         PyErr_SetString(PyExc_ValueError,
-                        "mps_contract_2q_gate requires complex128 left(chi_L,2,chi_M), right(chi_M,2,chi_R), mat(4,4), out(2*chi_L,2*chi_R).");
+                        "mps_contract_2q_gate requires non-overlapping complex128 left(chi_L,2,chi_M), right(chi_M,2,chi_R), mat(4,4), out(2*chi_L,2*chi_R).");
         goto cleanup;
     }
 
@@ -5063,43 +5066,53 @@ static int complex_householder_thin_qr(
     memcpy(w, a_in, m * n * sizeof(Complex));
 
     for (size_t k = 0; k < n; ++k) {
-        /* Compute 2-norm squared of column k from row k..m-1 */
-        double norm2 = 0.0;
+        /* Compute scaled 2-norm of column k from row k..m-1 to prevent underflow/overflow NaNs */
+        double col_max = 0.0;
         for (size_t i = k; i < m; ++i) {
             const Complex x = w[i * n + k];
-            norm2 += x.real * x.real + x.imag * x.imag;
+            const double ar = fabs(x.real);
+            const double ai = fabs(x.imag);
+            if (ar > col_max) col_max = ar;
+            if (ai > col_max) col_max = ai;
         }
-        const double norm = sqrt(norm2);
-        if (norm == 0.0) {
+        if (col_max == 0.0) {
             tau[k].real = 0.0;
             tau[k].imag = 0.0;
             continue;
         }
-        const Complex alpha = w[k * n + k];
-        const double abs_alpha = hypot(alpha.real, alpha.imag);
-        /* Choose sign to avoid cancellation: beta = -exp(i*arg(alpha)) * norm */
-        double beta_r, beta_i;
-        if (abs_alpha == 0.0) {
-            beta_r = -norm;
-            beta_i = 0.0;
-        } else {
-            const double scale = -norm / abs_alpha;
-            beta_r = alpha.real * scale;
-            beta_i = alpha.imag * scale;
+        double scaled_norm2 = 0.0;
+        for (size_t i = k; i < m; ++i) {
+            const double sr = w[i * n + k].real / col_max;
+            const double si = w[i * n + k].imag / col_max;
+            scaled_norm2 += sr * sr + si * si;
         }
-        /* v_0 = alpha - beta */
-        const double v0r = alpha.real - beta_r;
-        const double v0i = alpha.imag - beta_i;
-        const double v0_norm2 = v0r * v0r + v0i * v0i;
-        /* Normalize v so v[0] = 1: v[i] = w[i,k] / v0 for i > k */
-        const double inv_v0_r = v0r / v0_norm2;
-        const double inv_v0_i = -v0i / v0_norm2;
+        const double scaled_norm = sqrt(scaled_norm2);
+        const double sa_r = w[k * n + k].real / col_max;
+        const double sa_i = w[k * n + k].imag / col_max;
+        const double abs_sa = hypot(sa_r, sa_i);
+        /* Choose sign to avoid cancellation: beta = -exp(i*arg(alpha)) * norm */
+        double sb_r, sb_i;
+        if (abs_sa == 0.0) {
+            sb_r = -scaled_norm;
+            sb_i = 0.0;
+        } else {
+            sb_r = -(sa_r / abs_sa) * scaled_norm;
+            sb_i = -(sa_i / abs_sa) * scaled_norm;
+        }
+        const double beta_r = col_max * sb_r;
+        const double beta_i = col_max * sb_i;
+        /* Scaled v_0 = (alpha - beta) / col_max has |sv0| >= scaled_norm >= 1.0 */
+        const double sv0r = sa_r - sb_r;
+        const double sv0i = sa_i - sb_i;
+        const double sv0_norm2 = sv0r * sv0r + sv0i * sv0i;
+        const double inv_sv0_r = sv0r / sv0_norm2;
+        const double inv_sv0_i = -sv0i / sv0_norm2;
         double v_tail_norm2 = 0.0;
         for (size_t i = k + 1u; i < m; ++i) {
-            const double xr = w[i * n + k].real;
-            const double xi = w[i * n + k].imag;
-            const double vr = xr * inv_v0_r - xi * inv_v0_i;
-            const double vi = xr * inv_v0_i + xi * inv_v0_r;
+            const double sxr = w[i * n + k].real / col_max;
+            const double sxi = w[i * n + k].imag / col_max;
+            const double vr = sxr * inv_sv0_r - sxi * inv_sv0_i;
+            const double vi = sxr * inv_sv0_i + sxi * inv_sv0_r;
             w[i * n + k].real = vr;
             w[i * n + k].imag = vi;
             v_tail_norm2 += vr * vr + vi * vi;
@@ -5208,8 +5221,10 @@ static PyObject *mps_move_center_step(PyObject *self, PyObject *args)
         !is_complex128(&nbr) || nbr.ndim != 3 || nbr.shape[1] != 2 ||
         !is_complex128(&out_cur) || out_cur.ndim != 3 || out_cur.shape[1] != 2 ||
         !is_complex128(&out_nbr) || out_nbr.ndim != 3 || out_nbr.shape[1] != 2 ||
-        (direction != 1 && direction != -1)) {
-        PyErr_SetString(PyExc_ValueError, "mps_move_center_step requires complex128 3D MPS tensors and direction +/-1.");
+        (direction != 1 && direction != -1) ||
+        overlap(&out_cur, &out_nbr) || overlap(&out_cur, &cur) || overlap(&out_cur, &nbr) ||
+        overlap(&out_nbr, &cur) || overlap(&out_nbr, &nbr)) {
+        PyErr_SetString(PyExc_ValueError, "mps_move_center_step requires non-overlapping complex128 3D MPS tensors and direction +/-1.");
         goto cleanup;
     }
 
@@ -5423,9 +5438,10 @@ static PyObject *mps_transfer_left(PyObject *self, PyObject *args)
         site.shape[0] != env.shape[0] ||
         !is_complex128(&out) || out.ndim != 2 ||
         out.shape[0] != site.shape[2] || out.shape[1] != site.shape[2] ||
-        pauli_code < 0 || pauli_code > 5) {
+        pauli_code < 0 || pauli_code > 5 ||
+        overlap(&out, &env) || overlap(&out, &site)) {
         PyErr_SetString(PyExc_ValueError,
-                        "mps_transfer_left requires complex128 env(chi_L,chi_L), site(chi_L,2,chi_R), pauli_code in 0..5, out(chi_R,chi_R).");
+                        "mps_transfer_left requires non-overlapping complex128 env(chi_L,chi_L), site(chi_L,2,chi_R), pauli_code in 0..5, out(chi_R,chi_R).");
         goto cleanup;
     }
 
@@ -5565,9 +5581,10 @@ static PyObject *mps_transfer_right(PyObject *self, PyObject *args)
         site.shape[2] != env.shape[0] ||
         !is_complex128(&out) || out.ndim != 2 ||
         out.shape[0] != site.shape[0] || out.shape[1] != site.shape[0] ||
-        pauli_code < 0 || pauli_code > 5) {
+        pauli_code < 0 || pauli_code > 5 ||
+        overlap(&out, &env) || overlap(&out, &site)) {
         PyErr_SetString(PyExc_ValueError,
-                        "mps_transfer_right requires complex128 env(chi_R,chi_R), site(chi_L,2,chi_R), pauli_code in 0..5, out(chi_L,chi_L).");
+                        "mps_transfer_right requires non-overlapping complex128 env(chi_R,chi_R), site(chi_L,2,chi_R), pauli_code in 0..5, out(chi_L,chi_L).");
         goto cleanup;
     }
 
@@ -7767,14 +7784,25 @@ static PyObject *apply_phase_table(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "apply_phase_table invalid qubit count or phase table length.");
         goto cleanup;
     }
+    if (overlap(&state, &phases) || overlap(&state, &qubits)) {
+        PyErr_SetString(PyExc_ValueError, "apply_phase_table buffers must not overlap.");
+        goto cleanup;
+    }
     const int32_t *qb_ptr = (const int32_t *)qubits.buf;
     size_t shifts[12];
+    uint64_t seen_mask = 0u;
     for (size_t j = 0; j < k; ++j) {
         const int32_t q = qb_ptr[j];
         if (q < 0 || (size_t)q >= n_qubits) {
             PyErr_SetString(PyExc_ValueError, "apply_phase_table qubit index out of range.");
             goto cleanup;
         }
+        uint64_t bit = ((uint64_t)1u) << (unsigned)q;
+        if (seen_mask & bit) {
+            PyErr_SetString(PyExc_ValueError, "apply_phase_table qubit indices must be unique.");
+            goto cleanup;
+        }
+        seen_mask |= bit;
         shifts[j] = n_qubits - 1u - (size_t)q;
     }
 
@@ -7795,11 +7823,15 @@ static PyObject *apply_phase_table(PyObject *self, PyObject *args)
         }
         const size_t low_shift = shifts[k - 1];
         const size_t table_mask = (((size_t)1u) << k) - 1u;
+#ifdef _OPENMP
+        const int par_rows = should_par_rows(rows, dim, OMP_WIDTH_THRESHOLD);
+        #pragma omp parallel for schedule(static) if(par_rows)
+#endif
         for (size_t r = 0; r < rows; ++r) {
             Complex *s = base + r * dim;
             if (contiguous) {
 #ifdef _OPENMP
-                const int par = (dim >= OMP_TAPE_THRESHOLD);
+                const int par = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
                 #pragma omp parallel for schedule(static) if(par)
 #endif
                 for (size_t i = 0; i < dim; ++i) {
@@ -7811,7 +7843,7 @@ static PyObject *apply_phase_table(PyObject *self, PyObject *args)
                 }
             } else {
 #ifdef _OPENMP
-                const int par = (dim >= OMP_TAPE_THRESHOLD);
+                const int par = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
                 #pragma omp parallel for schedule(static) if(par)
 #endif
                 for (size_t i = 0; i < dim; ++i) {
@@ -8422,7 +8454,10 @@ static PyObject *qaoa_ising_adjoint_grad(PyObject *self, PyObject *args)
         !is_float64(&out_gg) || !is_float64(&out_gb) ||
         state.ndim != 1 || cost.ndim != 1 || gammas.ndim != 1 || betas.ndim != 1 ||
         out_gg.ndim != 1 || out_gb.ndim != 1 ||
-        overlap(&out_gg, &out_gb) || overlap(&out_gg, &gammas) || overlap(&out_gb, &betas)) {
+        overlap(&out_gg, &out_gb) || overlap(&out_gg, &gammas) || overlap(&out_gg, &betas) ||
+        overlap(&out_gg, &cost) || overlap(&out_gg, &state) ||
+        overlap(&out_gb, &gammas) || overlap(&out_gb, &betas) ||
+        overlap(&out_gb, &cost) || overlap(&out_gb, &state)) {
         PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for qaoa_ising_adjoint_grad.");
         goto cleanup;
     }
@@ -9157,7 +9192,11 @@ static PyObject *simulated_bifurcation_ising_batch(PyObject *self, PyObject *arg
         spins_buf.ndim != 2 || en_buf.ndim != 1 ||
         overlap(&x_buf, &y_buf) || overlap(&x_buf, &j_buf) || overlap(&y_buf, &j_buf) ||
         overlap(&x_buf, &h_buf) || overlap(&y_buf, &h_buf) ||
-        overlap(&en_buf, &j_buf) || overlap(&en_buf, &h_buf)) {
+        overlap(&en_buf, &j_buf) || overlap(&en_buf, &h_buf) ||
+        overlap(&en_buf, &x_buf) || overlap(&en_buf, &y_buf) ||
+        overlap(&spins_buf, &j_buf) || overlap(&spins_buf, &h_buf) ||
+        overlap(&spins_buf, &x_buf) || overlap(&spins_buf, &y_buf) ||
+        overlap(&spins_buf, &en_buf)) {
         PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for simulated_bifurcation_ising_batch.");
         goto cleanup;
     }
@@ -9480,8 +9519,9 @@ static PyObject *ising_cost_diag_batch(PyObject *self, PyObject *args)
         goto cleanup;
     }
     if (!is_float64(&j_buf) || !is_float64(&h_buf) || !is_float64(&out_buf) ||
-        j_buf.ndim != 2 || h_buf.ndim != 1 || out_buf.ndim != 1) {
-        PyErr_SetString(PyExc_ValueError, "Invalid buffer types or ranks for ising_cost_diag_batch.");
+        j_buf.ndim != 2 || h_buf.ndim != 1 || out_buf.ndim != 1 ||
+        overlap(&out_buf, &j_buf) || overlap(&out_buf, &h_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for ising_cost_diag_batch.");
         goto cleanup;
     }
     Py_ssize_t n = h_buf.shape[0];
@@ -9523,10 +9563,10 @@ static PyObject *ising_cost_diag_batch(PyObject *self, PyObject *args)
             }
             for (int i = 0; i < n_lo; i++) {
                 double f = H[i];
-                const double *j_row = J + i * n;
                 for (int j = 0; j < (int)n; j++) {
                     if (j != i) {
-                        f += j_row[j] * s[j];
+                        double j_ij = (i < j) ? J[i * n + j] : J[j * n + i];
+                        f += j_ij * s[j];
                     }
                 }
                 field[i] = f;
@@ -9543,10 +9583,10 @@ static PyObject *ising_cost_diag_batch(PyObject *self, PyObject *args)
                 energy += (s_new - s_old) * field[bit];
                 OUT[z_base | gray] = energy;
                 double delta_s = s_new - s_old; /* +/- 2.0 */
-                const double *j_b = J + bit * n;
                 for (int q = 0; q < n_lo; q++) {
                     if (q != bit) {
-                        field[q] += delta_s * j_b[q];
+                        double j_qb = (q < bit) ? J[q * n + bit] : J[bit * n + q];
+                        field[q] += delta_s * j_qb;
                     }
                 }
             }

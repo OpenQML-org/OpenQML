@@ -206,6 +206,8 @@ def _readouts(
                 target = 0
                 for q in block:
                     target = target * 4 + "IXYZ".index(word[q])
+                if target == 0:
+                    continue
                 value *= dual[outcome, target]
             scores[:, column] += value
     mean = scores.mean(axis=0)

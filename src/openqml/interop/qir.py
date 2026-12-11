@@ -58,6 +58,22 @@ def _rptr(idx: int) -> str:
     return f"%Result* inttoptr (i64 {idx} to %Result*)"
 
 
+def _requires_adaptive_profile(circuit: Circuit) -> bool:
+    """Return True if exporting *circuit* to QIR requires the adaptive profile."""
+    if circuit.has_runtime_control:
+        return True
+    seen_measure = False
+    for _, op in circuit.walk_operations():
+        name = op.name
+        if name in ("if_else", "reset"):
+            return True
+        if name == "measure":
+            seen_measure = True
+        elif seen_measure and op.qubits and name not in ("measure", "barrier", "id"):
+            return True
+    return False
+
+
 def export_qir(
     program: Any,
     *,
