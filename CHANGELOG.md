@@ -1,6 +1,9 @@
 # Changes
 
-## Unreleased
+## 0.76.3
+
+- Keep compute-kernel detection compatible with legacy PyTorch Dynamo full-graph compilation.
+- Admit parameterized JAX circuits during workload planning while requiring bound parameters for direct execution.
 
 - Correct circuit-lowering, wire-mapping, observable, and SDK conversion edge cases.
 - Fix native simulation, tensor-network, distributed readout, and device-dispatch paths.

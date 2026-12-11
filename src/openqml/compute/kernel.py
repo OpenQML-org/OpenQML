@@ -40,13 +40,11 @@ __all__ = (
 
 
 def _torch_compiling():
-    dynamo = sys.modules.get("torch._dynamo")
-    if dynamo is None:
+    if "torch._dynamo" not in sys.modules:
         return False
-    try:
-        if not dynamo.is_compiling():
-            return False
-    except AttributeError:
+    from torch._dynamo import is_compiling
+
+    if not is_compiling():
         return False
     from ._torch import _dynamo_tracing
 

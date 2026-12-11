@@ -47,8 +47,6 @@ class JAXNativeBackend:
         from ...sim.batch import _observables
 
         observables = _observables(observables, circuits)
-        if any(circuit.parameters for circuit in circuits):
-            raise ValidationError("JAX backend execution requires fully bound circuits.")
         for circuit in circuits:
             self._layer(circuit, observables, options)
 
@@ -66,7 +64,7 @@ class JAXNativeBackend:
             if key not in self._admitted:
                 self._admitted[key] = QuantumLayer(
                     circuit,
-                    (),
+                    circuit.parameters,
                     (),
                     observables,
                     backend="jax",
