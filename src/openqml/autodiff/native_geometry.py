@@ -74,13 +74,11 @@ def _inputs(plan, bindings, vector, backend, sample_weights=None, sample_chunk_s
 def _working_bytes(plan, local, mass, sample_chunk_size):
     workspace = getattr(plan, "_native_workspace", None)
     if workspace is None:
-        workspace = max(
-            (
-                16 * (1 << p.circuit.num_qubits) * (16 + 8 * len(p.circuit.operations))
-                for p, _ in plan._plans
-            ),
-            default=0,
-        )
+        workspace = 0
+        for p, _ in plan._plans:
+            workspace = max(
+                workspace, 16 * (1 << p.circuit.num_qubits) * (16 + 8 * len(p.circuit.operations))
+            )
     count = mass.shape[0] if mass.ndim else 1
     active = count if sample_chunk_size is None else min(count, sample_chunk_size)
     coordinates = sum(value.shape[0] if value.ndim else 1 for value in local.values())

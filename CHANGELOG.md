@@ -2,6 +2,8 @@
 
 ## 0.76.3
 
+- Preserve full-graph geometry optimizer updates when estimating workspace without a precomputed size.
+
 - Keep compute-kernel detection compatible with legacy PyTorch Dynamo full-graph compilation.
 - Admit parameterized JAX circuits during workload planning while requiring bound parameters for direct execution.
 
