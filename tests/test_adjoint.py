@@ -459,11 +459,13 @@ def test_explicit_gradient_methods_reject_incompatible_backends_and_effects(inte
 
 def test_cross_framework_qnode_kwargs_shapes_dynamic_and_bf16():
     import math
+
     import jax
     import jax.numpy as jnp
     import numpy as np
     import pytest
     import torch
+
     import openqml as oqml
     from openqml import Circuit, ClassicalCondition, Parameter, PauliString
     from openqml.autodiff.qnode import CrossFrameworkQNode
@@ -471,8 +473,10 @@ def test_cross_framework_qnode_kwargs_shapes_dynamic_and_bf16():
 
     a = Parameter("a")
     q_shots = CrossFrameworkQNode(
-        Circuit(1).ry(a, 0), [PauliString("Z")],
-        backend="statevector", backend_kwargs={"shots": 10, "seed": 42},
+        Circuit(1).ry(a, 0),
+        [PauliString("Z")],
+        backend="statevector",
+        backend_kwargs={"shots": 10, "seed": 42},
     )
     for val in (
         float(q_shots(np.array([0.7]))[0]),
@@ -498,37 +502,66 @@ def test_cross_framework_qnode_kwargs_shapes_dynamic_and_bf16():
         q0.vjp(np.array([1.0, 2.0]), np.array([1.0]))
 
     mod_bf16 = q1.as_torch_module(init_params=torch.tensor([0.7], dtype=torch.bfloat16))
-    assert abs(float(mod_bf16().item()) - math.cos(float(torch.tensor(0.7, dtype=torch.bfloat16)))) < 1e-3
+    assert (
+        abs(float(mod_bf16().item()) - math.cos(float(torch.tensor(0.7, dtype=torch.bfloat16))))
+        < 1e-3
+    )
 
     c_dyn = (
-        Circuit(2, num_clbits=1).h(0).measure(0, 0)
-        .if_else(ClassicalCondition((0,), 1), Circuit(2, num_clbits=1).ry(a, 1), Circuit(2, num_clbits=1).rx(a, 1))
+        Circuit(2, num_clbits=1)
+        .h(0)
+        .measure(0, 0)
+        .if_else(
+            ClassicalCondition((0,), 1),
+            Circuit(2, num_clbits=1).ry(a, 1),
+            Circuit(2, num_clbits=1).rx(a, 1),
+        )
     )
-    qn_auto = CrossFrameworkQNode(c_dyn, PauliString("IZ"), diff_method="auto", backend_kwargs={"max_branches": 64})
+    qn_auto = CrossFrameworkQNode(
+        c_dyn, PauliString("IZ"), diff_method="auto", backend_kwargs={"max_branches": 64}
+    )
     assert qn_auto.diff_method == "parameter_shift"
     assert abs(float(qn_auto.vjp([0.7], [1.0])[0]) - (-math.sin(0.7))) < 1e-10
 
     body = Circuit(3, num_clbits=1).ry(a, 2).cx(0, 1).x(0).measure(1, 0)
     c_while = Circuit(3, num_clbits=1).while_loop(ClassicalCondition((0,), 0), body)
-    qn_while = CrossFrameworkQNode(c_while, PauliString("IIZ"), diff_method="auto", backend_kwargs={"max_branches": 64})
+    qn_while = CrossFrameworkQNode(
+        c_while, PauliString("IIZ"), diff_method="auto", backend_kwargs={"max_branches": 64}
+    )
     with pytest.raises(ValidationError):
         qn_while.vjp([0.7], [1.0])
 
     jax.config.update("jax_enable_x64", True)
     b = Parameter("b")
     c_ab = Circuit(2).ry(a, 0).ry(b, 1)
-    sv1 = oqml.statevector(c_ab, {"a": jnp.array(0.3, dtype=jnp.float32), "b": jnp.array(0.5, dtype=jnp.float64)}, backend="jax")
-    sv2 = oqml.statevector(c_ab, {"a": jnp.array(0.3, dtype=jnp.float64), "b": jnp.array(0.5, dtype=jnp.float32)}, backend="jax")
+    sv1 = oqml.statevector(
+        c_ab,
+        {"a": jnp.array(0.3, dtype=jnp.float32), "b": jnp.array(0.5, dtype=jnp.float64)},
+        backend="jax",
+    )
+    sv2 = oqml.statevector(
+        c_ab,
+        {"a": jnp.array(0.3, dtype=jnp.float64), "b": jnp.array(0.5, dtype=jnp.float32)},
+        backend="jax",
+    )
     assert sv1.dtype == jnp.complex128 and sv2.dtype == jnp.complex128
     c2 = Circuit(2).h(0).cx(0, 1)
-    assert oqml.statevector(c2, backend="torch", like=torch.zeros(4, dtype=torch.complex64)).dtype == torch.complex64
-    assert oqml.statevector(c2, backend="jax", like=jnp.zeros(4, dtype=jnp.complex64)).dtype == jnp.complex64
+    assert (
+        oqml.statevector(c2, backend="torch", like=torch.zeros(4, dtype=torch.complex64)).dtype
+        == torch.complex64
+    )
+    assert (
+        oqml.statevector(c2, backend="jax", like=jnp.zeros(4, dtype=jnp.complex64)).dtype
+        == jnp.complex64
+    )
 
 
 def test_qng_spsa_overlap_cache_reduces_redundant_statevectors(monkeypatch):
     import math
     from collections import Counter
+
     import numpy as np
+
     import openqml.autodiff.qng as qng_mod
     import openqml.sim.dense as dense_mod
     from openqml import Circuit, Parameter, PauliString
@@ -549,7 +582,9 @@ def test_qng_spsa_overlap_cache_reduces_redundant_statevectors(monkeypatch):
         return orig_sv(circ, bindings, *args, **kwargs)
 
     monkeypatch.setattr(dense_mod, "statevector", counted_sv)
-    opt = qng_mod.QuantumNaturalGradientOptimizer(metric_mode="spsa_diagonal", spsa_samples=4, lr=0.05, seed=42)
+    opt = qng_mod.QuantumNaturalGradientOptimizer(
+        metric_mode="spsa_diagonal", spsa_samples=4, lr=0.05, seed=42
+    )
     res = opt.minimize(c, np.full(n, 0.2), observable=PauliString("Z" + "I" * (n - 1)), max_steps=1)
     assert math.isfinite(float(res.loss_history[-1]))
     assert Counter(calls).most_common(1)[0][1] <= 4
@@ -563,7 +598,14 @@ def test_adjoint_segmented_c99_vjp_and_pauli_inner_product_jvp():
     params = [Parameter(f"a{i}") for i in range(12)]
     for i in range(10):
         c = c.ry(params[i], i)
-    c = c.cx(0, 1).rzz(params[10], 2, 3).rx(params[11], 4).u(0.1, 0.2, 0.3, 5).rz(params[0], 5).cx(5, 6)
+    c = (
+        c.cx(0, 1)
+        .rzz(params[10], 2, 3)
+        .rx(params[11], 4)
+        .u(0.1, 0.2, 0.3, 5)
+        .rz(params[0], 5)
+        .cx(5, 6)
+    )
     obs = [
         PauliString("X" + "I" * 9)
         + 0.5 * PauliString("IIIY" + "I" * 6)
@@ -576,8 +618,10 @@ def test_adjoint_segmented_c99_vjp_and_pauli_inner_product_jvp():
     eps = 1e-6
     for k_i in (0, 2, 10, 11):
         pos = plan.parameters.index(f"a{k_i}")
-        bp = dict(binds); bp[f"a{k_i}"] += eps
-        bm = dict(binds); bm[f"a{k_i}"] -= eps
+        bp = dict(binds)
+        bp[f"a{k_i}"] += eps
+        bm = dict(binds)
+        bm[f"a{k_i}"] -= eps
         fd = (expectation(c, obs[0], bindings=bp) - expectation(c, obs[0], bindings=bm)) / (2 * eps)
         np.testing.assert_allclose(grad[pos], fd, atol=1e-6)
     jvp_val = plan.jvp(binds, [np.ones(12)])[0, 0]

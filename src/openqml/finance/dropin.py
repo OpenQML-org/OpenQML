@@ -1869,10 +1869,13 @@ class NSSParams:
                 or not isinstance(val, (int, float, np.number))
                 or not math.isfinite(float(val))
             ):
-                raise ValidationError(f"NSSParams.{name} must be a finite real number; got {val!r}.")
+                raise ValidationError(
+                    f"NSSParams.{name} must be a finite real number; got {val!r}."
+                )
         if float(self.tau1) <= 0.0 or float(self.tau2) <= 0.0:
             raise ValidationError(
-                f"NSSParams.tau1 and tau2 must be strictly positive; got ({self.tau1}, {self.tau2})."
+                f"NSSParams.tau1 and tau2 must be strictly positive; got ({self.tau1}, "
+                f"{self.tau2})."
             )
 
 
@@ -1961,11 +1964,25 @@ class YieldCurveTermStructureEngine:
         y_max = float(np.max(y_sorted))
         spread_scale = max(0.25, float(y_max - y_min) + 0.15)
         lb = np.array(
-            [min(-0.05, y_min - 0.10), -spread_scale, -max(0.35, spread_scale), -max(0.35, spread_scale), 0.15, 0.5],
+            [
+                min(-0.05, y_min - 0.10),
+                -spread_scale,
+                -max(0.35, spread_scale),
+                -max(0.35, spread_scale),
+                0.15,
+                0.5,
+            ],
             dtype=np.float64,
         )
         ub = np.array(
-            [max(0.25, y_max + 0.10), spread_scale, max(0.35, spread_scale), max(0.35, spread_scale), 10.0, 25.0],
+            [
+                max(0.25, y_max + 0.10),
+                spread_scale,
+                max(0.35, spread_scale),
+                max(0.35, spread_scale),
+                10.0,
+                25.0,
+            ],
             dtype=np.float64,
         )
         x0 = np.array(
@@ -2038,7 +2055,9 @@ class YieldCurveTermStructureEngine:
         if face_f <= 0.0:
             raise ValidationError(f"face must be a finite positive number; got {face}.")
         if coupon_f < 0.0:
-            raise ValidationError(f"coupon_rate must be a finite non-negative number; got {coupon_rate}.")
+            raise ValidationError(
+                f"coupon_rate must be a finite non-negative number; got {coupon_rate}."
+            )
         if bump_bp_f <= 0.0:
             raise ValidationError(f"bump_bp must be a finite positive number; got {bump_bp}.")
         freq_i = int(freq)

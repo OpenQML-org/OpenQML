@@ -370,6 +370,7 @@ class TestQuantumGeometricKernelAlignerFixes:
 
 def test_koopman_generator_reconstructs_degenerate_unitary():
     from scipy.linalg import expm
+
     from openqml.qml.equivariant import KoopmanVonNeumannLayer
 
     rng = np.random.default_rng(0)
@@ -377,7 +378,9 @@ def test_koopman_generator_reconstructs_degenerate_unitary():
     x1 = rng.normal(size=(4, 2))
     layer = KoopmanVonNeumannLayer(input_dim=2, hilbert_dim=16, dt=0.5, unitary=True, seed=0)
     layer.fit(np.vstack([x0, x1]), np.vstack([x1, x0]))
-    np.testing.assert_allclose(expm(-1j * layer.generator_ * layer.dt), layer.propagator_, atol=1e-10)
+    np.testing.assert_allclose(
+        expm(-1j * layer.generator_ * layer.dt), layer.propagator_, atol=1e-10
+    )
 
 
 def test_mps_born_machine_trains_at_80_qubits():

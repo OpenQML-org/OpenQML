@@ -16,9 +16,9 @@ from ..errors import ConversionError, MissingDependencyError, ResourceError, Val
 from ..ir._clifford import CLIFFORD_GATES
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import (
+    _EFFECT_EXEMPT_GATES,
     LOOP_OPERATIONS,
     UNITARY_GATES,
-    _EFFECT_EXEMPT_GATES,
     _require_circuit,
     integer,
 )
@@ -846,7 +846,9 @@ class AdaptivePlan:
         if local:
             names = tuple(local)
             col_lists = [np.broadcast_to(local[name], shape).reshape(-1).tolist() for name in names]
-            row_bindings = [dict(zip(names, vals)) for vals in zip(*col_lists)]
+            row_bindings = [
+                dict(zip(names, vals, strict=False)) for vals in zip(*col_lists, strict=False)
+            ]
         else:
             row_bindings = [{} for _ in range(rows)]
         values = expectations_batch(
@@ -927,7 +929,9 @@ def _build_execution_plan(
                         eligible,
                         "Bit-packed exact Clifford readouts fit the work and memory budget."
                         if eligible
-                        else "Requires named Clifford gates and sufficient work and memory budgets.",
+                        else (
+                            "Requires named Clifford gates and sufficient work and memory budgets."
+                        ),
                         workspace,
                     )
                 )
@@ -1057,7 +1061,9 @@ def _build_execution_plan(
                                 eligible,
                                 "Independent quantum/classical factors fit the memory budget."
                                 if eligible
-                                else "No smaller dependency factor; prefer the unfactored executor.",
+                                else (
+                                    "No smaller dependency factor; prefer the unfactored executor."
+                                ),
                                 components.working_bytes,
                             )
                         )
@@ -1139,9 +1145,7 @@ def _build_execution_plan(
                     )
                     needed = _dense_bytes(width, itemsize=_backend_state_itemsize(cuda))
                     gpu_ok = (
-                        available
-                        and needed is not None
-                        and needed <= min(free // 2, budget_bytes)
+                        available and needed is not None and needed <= min(free // 2, budget_bytes)
                     )
                     candidates.append(
                         ExecutionCandidate(

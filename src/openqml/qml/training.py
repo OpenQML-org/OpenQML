@@ -3,11 +3,10 @@
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
-
-from functools import lru_cache
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, integer
@@ -115,9 +114,7 @@ def _batched_unitaries(
     dim = 1 << n_q
     if b_size == 1:
         init_state = np.eye(dim, dtype=np.complex128)
-        bindings = {
-            name: float(batch[0, idx]) for idx, name in enumerate(param_names)
-        }
+        bindings = {name: float(batch[0, idx]) for idx, name in enumerate(param_names)}
         evolved = _evolve_fused(
             init_state, list(circuit.operations), bindings, n_q, _NUMPY_OPS, 256
         )
@@ -134,9 +131,7 @@ def _batched_unitaries(
         name: np.ascontiguousarray(batch[:, idx], dtype=np.float64)[:, None]
         for idx, name in enumerate(param_names)
     }
-    evolved = _evolve_fused(
-        init_state, list(circuit.operations), bindings, n_q, _NUMPY_OPS, 256
-    )
+    evolved = _evolve_fused(init_state, list(circuit.operations), bindings, n_q, _NUMPY_OPS, 256)
     phase = circuit.global_phase
     if not (phase.op is None and not phase.terms and phase.constant == 0):
         ph_vals = np.asarray(phase.evaluate(bindings), dtype=np.float64)
@@ -597,9 +592,8 @@ class VariationalQITE:
         self.integrator = integrator
         self._metric_plan = None
         self._adjoint_plan = None
-        self._fast_dense = (
-            self.backend == "dense"
-            and _can_use_fast_numpy_circuit(self.circuit, self.parameters)
+        self._fast_dense = self.backend == "dense" and _can_use_fast_numpy_circuit(
+            self.circuit, self.parameters
         )
         self._unit_cotangent_1d = np.array([1.0], dtype=np.float64)
         self._unit_cotangent_2d = np.array([[1.0]], dtype=np.float64)
@@ -1420,7 +1414,7 @@ class VariationalQuantumDeflation:
                 else None
             )
 
-            def _loss_and_energy(th_vec):
+            def _loss_and_energy(th_vec, prev_conj_t=prev_conj_t, beta_vec=beta_vec):
                 sv = self._statevector(th_vec)
                 en = float(np.real(np.vdot(sv, h_mat @ sv)))
                 pen = 0.0
@@ -1848,7 +1842,7 @@ class QuantumSingularValueTransformation:
         p00_buf = np.empty((n_p_buf, n_x), dtype=np.complex128)
         p01_buf = np.empty((n_p_buf, n_x), dtype=np.complex128)
         scale = 2.0 / float(n_x)
-        inv_nx = 1.0 / float(n_x)
+        1.0 / float(n_x)
 
         def _loss_and_grad(phi: np.ndarray) -> tuple[float, np.ndarray]:
             # Only top row (p00, p01) of L_j and left column (r00, r10) of R_j contribute to P(x)
@@ -1906,9 +1900,7 @@ class QuantumSingularValueTransformation:
                 v_v += (1.0 - b2) * (grad * grad)
                 m_h = m_v / (1.0 - b1**step)
                 v_h = v_v / (1.0 - b2**step)
-                lr_t = lr_f * (
-                    0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps))
-                )
+                lr_t = lr_f * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps)))
                 phi -= lr_t * m_h / (np.sqrt(v_h) + eps_a)
 
         # Second-order BFGS polish using exact O(d) analytic QSP gradient (if scipy available)

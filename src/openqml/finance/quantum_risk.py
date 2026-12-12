@@ -155,7 +155,11 @@ def _append_ucry(
         nq = builder.num_qubits
         if not isinstance(target, bool) and isinstance(target, (int, np.integer)):
             t_int = int(target)
-            c_ints = [int(c) for c in controls if not isinstance(c, bool) and isinstance(c, (int, np.integer))]
+            c_ints = [
+                int(c)
+                for c in controls
+                if not isinstance(c, bool) and isinstance(c, (int, np.integer))
+            ]
             if (
                 len(c_ints) == k
                 and 0 <= t_int < nq
@@ -588,9 +592,7 @@ class QuantumPortfolioCVaRDecomposer:
             or not math.isfinite(float(confidence_alpha))
             or not (0.0 < float(confidence_alpha) < 1.0)
         ):
-            raise ValidationError(
-                f"confidence_alpha must be in (0, 1); got {confidence_alpha!r}."
-            )
+            raise ValidationError(f"confidence_alpha must be in (0, 1); got {confidence_alpha!r}.")
         if (
             isinstance(shots_per_round, bool)
             or not isinstance(shots_per_round, (int, np.integer))
@@ -650,8 +652,10 @@ class QuantumPortfolioCVaRDecomposer:
         elif p <= p_high:
             q = p - 0.5
             r = q * q
-            x = (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q / (
-                ((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0
+            x = (
+                (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6)
+                * q
+                / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0)
             )
         else:
             q = math.sqrt(-2.0 * math.log(1.0 - p))
@@ -697,7 +701,7 @@ class QuantumPortfolioCVaRDecomposer:
             if min_eig < -1e-10 * max(1.0, max_abs_eig):
                 raise ValidationError(
                     f"covariance must be positive semidefinite (min eigenvalue {min_eig:.3e})."
-                )
+                ) from None
         if alpha is not None and (
             isinstance(alpha, (bool, complex, np.complexfloating))
             or not isinstance(alpha, (int, float, np.number))
@@ -907,7 +911,12 @@ def batch_weighted_var_cvar(
     if n == 0:
         raise ValidationError("losses must be non-empty.")
     alpha_arr = np.asarray(alphas, dtype=np.float64).reshape(-1)
-    if alpha_arr.size == 0 or np.any(~np.isfinite(alpha_arr)) or np.any(alpha_arr <= 0.0) or np.any(alpha_arr >= 1.0):
+    if (
+        alpha_arr.size == 0
+        or np.any(~np.isfinite(alpha_arr))
+        or np.any(alpha_arr <= 0.0)
+        or np.any(alpha_arr >= 1.0)
+    ):
         raise ValidationError("alphas must be finite values strictly in (0, 1).")
 
     if weights is None:
@@ -1470,9 +1479,7 @@ class QuantumRegimeKellyAllocator:
             pi0_safe = np.maximum(pi0, 1e-12)
             emit_scaled = np.exp(log_emit - np.max(log_emit, axis=1, keepdims=True))
 
-            alpha, beta, c_scale = _hmm_forward_backward_scaled(
-                emit_scaled, pi0_safe, trans_safe
-            )
+            alpha, beta, c_scale = _hmm_forward_backward_scaled(emit_scaled, pi0_safe, trans_safe)
 
             gamma = alpha * beta
             gamma /= np.maximum(np.sum(gamma, axis=1, keepdims=True), 1e-15)

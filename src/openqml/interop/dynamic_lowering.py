@@ -247,7 +247,8 @@ def _eval_int_expr(expr: int | str, env: Mapping[str, int | float], label: str) 
         local_idx = _eval_int_expr(expr.local_expr, env, label)
         if local_idx >= expr.size:
             raise ValidationError(
-                f"{label} index {local_idx} out of bounds for register {expr.reg_name}[{expr.size}]."
+                f"{label} index {local_idx} out of bounds for register "
+                f"{expr.reg_name}[{expr.size}]."
             )
         return expr.offset + local_idx
     if not isinstance(expr, str):

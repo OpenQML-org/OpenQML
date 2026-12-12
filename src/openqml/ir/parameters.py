@@ -719,7 +719,13 @@ def _evaluate(value, bindings):
             t = type(val)
             if t is float or t is int:
                 pass
-            elif t is np.ndarray or t is np.float64 or t is np.float32 or t is np.int64 or t is np.int32:
+            elif (
+                t is np.ndarray
+                or t is np.float64
+                or t is np.float32
+                or t is np.int64
+                or t is np.int32
+            ):
                 all_py_scalar = False
             else:
                 all_py_scalar = False
@@ -1142,7 +1148,9 @@ class Expression:
         *,
         names: tuple[str, ...] | list[str] | None = None,
     ) -> np.ndarray:
-        """Evaluate over a batch of bindings (mapping of arrays, 2D array, or sequence of mappings)."""
+        """Evaluate over a batch of bindings (mapping of arrays, 2D array, or sequence
+        of mappings).
+        """
         if isinstance(batch, Mapping):
             return np.asarray(self.evaluate(batch))
         if isinstance(batch, np.ndarray):

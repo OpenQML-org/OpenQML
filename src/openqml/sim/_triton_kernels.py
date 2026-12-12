@@ -11,6 +11,8 @@ from functools import lru_cache
 from math import cos, prod, sin
 from typing import Any
 
+import numpy as np
+
 _DEFERRED_JIT_FNS: dict[str, Any] = {}
 _TORCH_READY = False
 _TRITON_READY = False
@@ -28,6 +30,7 @@ class _LazyTriton:
 
     def jit(self, fn: Any = None, **kwargs: Any) -> Any:
         if fn is None:
+
             def _decorator(inner: Any) -> Any:
                 _DEFERRED_JIT_FNS[inner.__name__] = (inner, kwargs)
                 return inner
@@ -123,7 +126,9 @@ def _ensure_contiguous_resolved(t: Any) -> Any:
 
 
 @lru_cache(maxsize=2048)
-def _gate_geometry(qubits: tuple[int, ...], width: int) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+def _gate_geometry(
+    qubits: tuple[int, ...], width: int
+) -> tuple[tuple[int, ...], tuple[int, ...], int]:
     dimension = 1 << len(qubits)
     masks = tuple(1 << (width - 1 - q) for q in qubits)
     offsets = tuple(
@@ -950,7 +955,9 @@ def launch_gate_3q(state, matrix, wires, width, *, adjoint=False):
         )
     _validate_gate_inputs(state, matrix, wires, width)
     shared = matrix.ndim == 2
-    batch_shape = state.shape[:-1] if shared else torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
+    batch_shape = (
+        state.shape[:-1] if shared else torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
+    )
     dim = state.shape[-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
     s_exp = state if state.shape[:-1] == batch_shape else state.expand(batch_shape + (dim,))
@@ -1805,7 +1812,11 @@ def launch_fused_batched_2q(state, matrix, wires, width):
         d_lo = 1 << (width - 1 - lo_q)
         t = s2d.view(rows, d_hi, 2, d_mid, 2, d_lo).permute(0, 1, 3, 5, 2, 4).reshape(rows, -1, 4)
         out = torch.matmul(t, mat.T)
-        out = out.view(rows, d_hi, d_mid, d_lo, 2, 2).permute(0, 1, 4, 2, 5, 3).reshape(batch_shape + (dim,))
+        out = (
+            out.view(rows, d_hi, d_mid, d_lo, 2, 2)
+            .permute(0, 1, 4, 2, 5, 3)
+            .reshape(batch_shape + (dim,))
+        )
         return out
 
     num_groups = dim >> 2
@@ -1949,7 +1960,10 @@ def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
             z_sub = zm[diag_indices]
             sgn = _z_parity_signs(idx, z_sub, rdtype)
             scales = torch.tensor(
-                [1.0 if ym_list[m] == 0 else (-1.0 if ym_list[m] == 2 else 0.0) for m in diag_indices],
+                [
+                    1.0 if ym_list[m] == 0 else (-1.0 if ym_list[m] == 2 else 0.0)
+                    for m in diag_indices
+                ],
                 device=state.device,
                 dtype=rdtype,
             )
@@ -2258,7 +2272,6 @@ def launch_pauli_rotation(state, x_mask: int, z_mask: int, y_mod4: int, angle: f
     """Apply matrix-free k-body Pauli exponential exp(-i*(angle/2)*P) on GPU (Triton) or CPU."""
     if not _TORCH_READY:
         _ensure_torch()
-    import math
     from contextlib import nullcontext
 
     if not isinstance(state, torch.Tensor) or not state.is_complex() or state.ndim < 1:
@@ -2752,7 +2765,6 @@ def launch_depolarizing_density_1q(rho, bit_shift: int, p: float):
     """Apply exact 1-qubit depolarizing channel E_p(rho) on GPU (Triton) or CPU in O(4^n)."""
     if not _TORCH_READY:
         _ensure_torch()
-    import math
     from contextlib import nullcontext
 
     if (
@@ -2874,7 +2886,6 @@ def launch_amplitude_damping_density_1q(rho, bit_shift: int, gamma: float):
     """Apply exact 1-qubit T1 amplitude damping channel E_gamma(rho) on GPU (Triton) or CPU."""
     if not _TORCH_READY:
         _ensure_torch()
-    import math
     from contextlib import nullcontext
 
     if (
@@ -2989,7 +3000,6 @@ def launch_phase_damping_density_1q(rho, bit_shift: int, gamma: float):
     """Apply exact 1-qubit T2 pure phase damping channel E_gamma(rho) on GPU (Triton) or CPU."""
     if not _TORCH_READY:
         _ensure_torch()
-    import math
     from contextlib import nullcontext
 
     if (
@@ -3128,7 +3138,6 @@ def launch_depolarizing_density_2q(rho, bit_shift_a: int, bit_shift_b: int, p: f
     """Apply exact 2-qubit 15-Pauli depolarizing channel E_p^(2)(rho) on GPU (Triton) or CPU."""
     if not _TORCH_READY:
         _ensure_torch()
-    import math
     from contextlib import nullcontext
 
     if (
@@ -3350,7 +3359,6 @@ def launch_generalized_amplitude_damping_density_1q(
     """
     if not _TORCH_READY:
         _ensure_torch()
-    import math
     from contextlib import nullcontext
 
     if (
@@ -3406,9 +3414,7 @@ def launch_generalized_amplitude_damping_density_1q(
         return out
 
     out = torch.empty_like(r_in)
-    coeffs = torch.tensor(
-        [c00, c01, c10, c11, sqrt_1mg], device=r_in.device, dtype=r_in.real.dtype
-    )
+    coeffs = torch.tensor([c00, c01, c10, c11, sqrt_1mg], device=r_in.device, dtype=r_in.real.dtype)
     block = 128
     with torch.cuda.device(r_in.device) if r_in.is_cuda else nullcontext():
         _apply_gad_density_1q_kernel[(half_dim, triton.cdiv(half_dim, block))](
@@ -3505,12 +3511,12 @@ def _fuse_gate_tape_ops(
 
 
 def launch_gate_tape(
-    state: "torch.Tensor",
-    arities: "Sequence[int] | np.ndarray",
-    qubits: "Sequence[Sequence[int]] | np.ndarray",
-    matrices: "Sequence[torch.Tensor] | torch.Tensor",
-    offsets: "Sequence[int] | np.ndarray | None" = None,
-) -> "torch.Tensor":
+    state: torch.Tensor,
+    arities: Sequence[int] | np.ndarray,
+    qubits: Sequence[Sequence[int]] | np.ndarray,
+    matrices: Sequence[torch.Tensor] | torch.Tensor,
+    offsets: Sequence[int] | np.ndarray | None = None,
+) -> torch.Tensor:
     """Execute a fused sequence of 1Q/2Q/3Q/4Q gates on GPU via Triton kernels.
 
     Fuses consecutive compatible 1Q/2Q gates on shared <=2-qubit subspaces before
@@ -3641,14 +3647,14 @@ def _adjoint_1q_vjp_kernel(
 
 
 def launch_adjoint_vjp_tape(
-    state: "torch.Tensor",
-    costate: "torch.Tensor",
-    op_types: "Sequence[int] | np.ndarray",
-    arities: "Sequence[int] | np.ndarray",
-    qubits: "Sequence[Sequence[int]] | np.ndarray",
-    inv_matrices: "Sequence[torch.Tensor] | torch.Tensor",
-    offsets: "Sequence[int] | np.ndarray | None" = None,
-) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    state: torch.Tensor,
+    costate: torch.Tensor,
+    op_types: Sequence[int] | np.ndarray,
+    arities: Sequence[int] | np.ndarray,
+    qubits: Sequence[Sequence[int]] | np.ndarray,
+    inv_matrices: Sequence[torch.Tensor] | torch.Tensor,
+    offsets: Sequence[int] | np.ndarray | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """GPU Triton fused reverse-mode adjoint VJP tape engine.
 
     Matches C99 `adjoint_vjp_tape` semantics for op_types 0..6:
@@ -3826,7 +3832,12 @@ def launch_mps_apply_1q_site(site, matrix):
         else torch.as_tensor(matrix, device=dev, dtype=torch.complex128)
     )
     u_dev = torch.view_as_real(
-        mat_t.detach().to(device=dev, dtype=torch.complex128).reshape(2, 2).resolve_conj().resolve_neg().contiguous()
+        mat_t.detach()
+        .to(device=dev, dtype=torch.complex128)
+        .reshape(2, 2)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
     ).reshape(-1)
 
     work = site.to(dtype=torch.complex128).contiguous()

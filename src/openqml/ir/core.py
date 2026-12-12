@@ -706,9 +706,7 @@ class Circuit(_CircuitGates):
         _obj_setattr(self, "num_qubits", num_qubits)
         _obj_setattr(self, "num_clbits", num_clbits)
         _obj_setattr(self, "global_phase", global_phase)
-        _obj_setattr(
-            self, "_buffer", OperationBuffer.from_tuple(_operation_items(operations))
-        )
+        _obj_setattr(self, "_buffer", OperationBuffer.from_tuple(_operation_items(operations)))
         self.__post_init__()
 
     def __post_init__(self):
@@ -1377,8 +1375,7 @@ class Circuit(_CircuitGates):
             ops = current.operations
             if op_idx >= len(ops):
                 raise ValidationError(
-                    f"Operation index {op_idx} out of range for circuit "
-                    f"with {len(ops)} operations."
+                    f"Operation index {op_idx} out of range for circuit with {len(ops)} operations."
                 )
             op = ops[op_idx]
             if pos == len(indices) - 1:
@@ -1399,8 +1396,7 @@ class Circuit(_CircuitGates):
             ops = circuit.operations
             if op_idx >= len(ops):
                 raise ValidationError(
-                    f"Operation index {op_idx} out of range for circuit "
-                    f"with {len(ops)} operations."
+                    f"Operation index {op_idx} out of range for circuit with {len(ops)} operations."
                 )
             operations = list(ops)
             if offset == len(indices) - 1:
@@ -1548,9 +1544,7 @@ class Circuit(_CircuitGates):
                 if ocond is None or c_is_id:
                     ncond = ocond
                 else:
-                    ncond = _fast_condition(
-                        tuple(classical[c] for c in ocond.bits), ocond.value
-                    )
+                    ncond = _fast_condition(tuple(classical[c] for c in ocond.bits), ocond.value)
 
                 ob = op.blocks
                 if ob:
@@ -1561,9 +1555,7 @@ class Circuit(_CircuitGates):
                 if nq is oq and nc is oc and ncond is ocond and nb is ob:
                     append_out(op)
                 else:
-                    append_out(
-                        _fast_op(op.name, nq, op.params, nc, op.matrix, op.kraus, ncond, nb)
-                    )
+                    append_out(_fast_op(op.name, nq, op.params, nc, op.matrix, op.kraus, ncond, nb))
             return tuple(out)
 
         mapped = _remap_ops(other_ops)
@@ -1580,7 +1572,8 @@ class Circuit(_CircuitGates):
         """Return an exact inverse; measurement has no unitary inverse."""
         if self.has_effects:
             raise ValidationError(
-                "Quantum channels, reset, measurement and classical control have no unitary inverse."
+                "Quantum channels, reset, measurement and classical control have no unitary "
+                "inverse."
             )
         ops = self.operations
         if len(ops) <= 100_000:
@@ -1607,7 +1600,9 @@ class Circuit(_CircuitGates):
                     append_out(_fast_op(adjoint[name], op.qubits))
                 elif name == "unitary":
                     mat = op.matrix
-                    inv_mat = tuple(tuple(z.conjugate() for z in col) for col in zip(*mat))
+                    inv_mat = tuple(
+                        tuple(z.conjugate() for z in col) for col in zip(*mat, strict=False)
+                    )
                     append_out(_fast_op("unitary", op.qubits, matrix=inv_mat))
                 elif name not in fast_basis:
                     fast_ok = False
@@ -1941,7 +1936,9 @@ class Circuit(_CircuitGates):
                     if op_name == "index_error":
                         raise ValidationError("Runtime index errors require IR v7.")
                     if version < 5 and op_name not in GATES_V4:
-                        raise ValidationError("This IR schema does not support classical assignment.")
+                        raise ValidationError(
+                            "This IR schema does not support classical assignment."
+                        )
                     if version < 3 and op_name == "unitary":
                         raise ValidationError("This IR schema does not support matrix payloads.")
                 raw_q = op["qubits"]

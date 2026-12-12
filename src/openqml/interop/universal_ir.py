@@ -1089,9 +1089,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 f"{ctrl_n_gp} qubit(s), got {len(all_q_gp)}."
             )
         if len(params_gp) != 1:
-            raise ValidationError(
-                f"Gate 'gphase' expects 1 angle parameter; got {len(params_gp)}."
-            )
+            raise ValidationError(f"Gate 'gphase' expects 1 angle parameter; got {len(params_gp)}.")
         theta_gp = float(params_gp[0])
         eff_mods = []
         for mod in mods_gp:

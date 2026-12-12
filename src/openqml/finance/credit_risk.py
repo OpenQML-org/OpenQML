@@ -864,7 +864,9 @@ class HestonCOSPricer:
 
         put_price = float(disc_r * float(np.dot(wv, base_re)))
         put_delta = float(disc_r * (-im_u_dot) / spot_f)
-        gamma_val = float(disc_r * (-float(np.dot(u * u_wv, base_re)) + im_u_dot) / (spot_f * spot_f))
+        gamma_val = float(
+            disc_r * (-float(np.dot(u * u_wv, base_re)) + im_u_dot) / (spot_f * spot_f)
+        )
         vega_val = float(
             disc_r
             * self._two_sqrt_v0

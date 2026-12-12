@@ -42,12 +42,11 @@ _ADJOINT_GATES = {
     "sx": "sxdg",
     "sxdg": "sx",
 }
-_ROTATION_GATES = frozenset(
-    {"rx", "ry", "rz", "p", "rxx", "ryy", "rzz", "crx", "cry", "crz", "cp"}
-)
+_ROTATION_GATES = frozenset({"rx", "ry", "rz", "p", "rxx", "ryy", "rzz", "crx", "cry", "crz", "cp"})
 
 _PAULI_CODES = ("i", "x", "y", "z")
 _PAULI_STR_TO_CODE = {"i": 0, "x": 1, "y": 2, "z": 3}
+
 
 # Precomputed 2-qubit Clifford Pauli-twirling conjugation tables:
 # table[p0, p1] = (q0, q1) such that (Q0 x Q1) G (P0 x P1) = e^{i phi} G.
@@ -326,7 +325,9 @@ class NoisyDensityExecutor:
         self,
         observable: PauliString | Hamiltonian,
         n: int,
-        compiled: tuple[np.ndarray | None, list[tuple[complex, np.ndarray, np.ndarray, np.ndarray]]],
+        compiled: tuple[
+            np.ndarray | None, list[tuple[complex, np.ndarray, np.ndarray, np.ndarray]]
+        ],
     ) -> float:
         if isinstance(observable, PauliString):
             return abs(float(observable.coefficient))
@@ -800,7 +801,8 @@ def mitigate_zne(
                 s01 = np.sum(Bw, axis=1)  # (A,)
                 s11 = np.sum(Bw * B, axis=1)  # (A,)
 
-                # Exact eigenvalues and condition number of symmetric 2x2 PSD matrix [[s00, s01], [s01, s11]]
+                # Exact eigenvalues and condition number of symmetric 2x2 PSD matrix [[s00, s01],
+                # [s01, s11]]
                 tr = s00 + s11
                 diff_diag = s00 - s11
                 disc = np.sqrt(diff_diag * diff_diag + 4.0 * s01 * s01)
@@ -840,7 +842,8 @@ def mitigate_zne(
             )
             overhead = float(np.sum(np.abs(best_w0)) ** 2)
     elif extrapolator == "richardson":
-        # Vectorized barycentric Lagrange weights at lambda = 0: c_j = prod_{k != j} lam_k / (lam_k - lam_j)
+        # Vectorized barycentric Lagrange weights at lambda = 0: c_j = prod_{k != j} lam_k / (lam_k
+        # - lam_j)
         m = len(lam)
         diff = lam[:, None] - lam[None, :]  # diff[k, j] = lam[k] - lam[j]
         diag_mask = np.eye(m, dtype=bool)
@@ -1181,7 +1184,9 @@ def mitigate_cdr(
         elif op.name in param_non_clifford:
             step = math.pi if op.name in controlled_param_non_clifford else 0.5 * math.pi
             k_nears = [
-                int(round((float(p.evaluate({})) if isinstance(p, Expression) else float(p)) / step))
+                int(
+                    round((float(p.evaluate({})) if isinstance(p, Expression) else float(p)) / step)
+                )
                 for p in op.params
             ]
             pre_angles[i] = (step, k_nears)
@@ -1206,9 +1211,7 @@ def mitigate_cdr(
                     ops_eval.append(new_op)
                     ops_exact.append(new_op)
                 elif op.name == "ch":
-                    new_op = Operation(
-                        clifford_2q_replacements[int(rng.integers(0, 4))], op.qubits
-                    )
+                    new_op = Operation(clifford_2q_replacements[int(rng.integers(0, 4))], op.qubits)
                     ops_eval.append(new_op)
                     ops_exact.append(new_op)
                 elif op.name in {"ccx", "cswap"}:
@@ -1410,9 +1413,7 @@ def _counts_to_bitmasks(
         bitmasks = np.empty(len(keys), dtype=np.uint64)
         for i, bs in enumerate(keys):
             if not isinstance(bs, str) or len(bs) != n_qubits:
-                raise ValidationError(
-                    f"Expected bitstring of length {n_qubits}, got {bs!r}."
-                )
+                raise ValidationError(f"Expected bitstring of length {n_qubits}, got {bs!r}.")
             bitmasks[i] = int(bs, 2)
     else:
         raise ValidationError("Bitmask fast path supports up to 64 qubits.")
@@ -1458,7 +1459,9 @@ class M3ReadoutMitigator:
         self._z_weights = inv[:, 0, :] - inv[:, 1, :]
 
     def _build_reduced_matrix(self, bits: np.ndarray) -> np.ndarray:
-        """Build K x K reduced assignment matrix M_red[i, j] = prod_q A_q[bits[i, q], bits[j, q]]."""
+        """Build K x K reduced assignment matrix M_red[i, j] = prod_q A_q[bits[i, q],
+        bits[j, q]].
+        """
         k = bits.shape[0]
         mat = np.ones((k, k), dtype=np.float64)
         for q in range(self.num_qubits):

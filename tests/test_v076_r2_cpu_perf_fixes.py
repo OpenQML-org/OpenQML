@@ -10,9 +10,10 @@ import pytest
 
 from openqml import Circuit, Hamiltonian, PauliString, SparsePauliString
 from openqml.ir.dla import _SINGLE_MUL, _XZ_TO_PAULI, _pauli_mul
+
 ck = pytest.importorskip("openqml.sim._cpu_kernels")
-from openqml.sim import density as density_sim
-from openqml.sim.dense import _TensorOps
+from openqml.sim import density as density_sim  # noqa: E402
+from openqml.sim.dense import _TensorOps  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 1. C99 overlap() guards across all 6 kernels (+ density_pauli_expectation_batch)

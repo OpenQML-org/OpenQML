@@ -543,7 +543,9 @@ class MPSBornMachine:
                 mats = ck[:, x[:, k], :]  # (chi_l, B, chi_r)
                 r_cur = np.einsum("lbr,br->bl", mats, r_cur)
                 r_norms = np.linalg.norm(r_cur, axis=1, keepdims=True)
-                r_cur = np.where(r_norms > 0.0, r_cur / np.where(r_norms > 0.0, r_norms, 1.0), r_cur)
+                r_cur = np.where(
+                    r_norms > 0.0, r_cur / np.where(r_norms > 0.0, r_norms, 1.0), r_cur
+                )
 
             # Left-to-right 2-site DMRG sweep
             l_cur = np.ones((B, 1), dtype=np.float64)
@@ -604,7 +606,9 @@ class MPSBornMachine:
                 mats_k = self.cores[k][:, x[:, k], :]
                 l_cur = np.einsum("bl,lbr->br", l_cur, mats_k)
                 l_norms = np.linalg.norm(l_cur, axis=1, keepdims=True)
-                l_cur = np.where(l_norms > 0.0, l_cur / np.where(l_norms > 0.0, l_norms, 1.0), l_cur)
+                l_cur = np.where(
+                    l_norms > 0.0, l_cur / np.where(l_norms > 0.0, l_norms, 1.0), l_cur
+                )
 
             self._right_canonicalize()
             history.append(self.nll(x))

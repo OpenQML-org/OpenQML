@@ -95,15 +95,7 @@ def test_plan_cache_bounded_and_type_distinct_keys():
 
 def _broadcast_test_plan():
     a, b, c = oq.Parameter("a"), oq.Parameter("b"), oq.Parameter("c")
-    circuit = (
-        oq.Circuit(3)
-        .ry(a, 0)
-        .cx(0, 1)
-        .rz(b, 1)
-        .cx(1, 2)
-        .rx(c, 2)
-        .ry(a * b, 0)
-    )
+    circuit = oq.Circuit(3).ry(a, 0).cx(0, 1).rz(b, 1).cx(1, 2).rx(c, 2).ry(a * b, 0)
     return oq.quantum_metric(circuit, parameters=("a", "b", "c"))
 
 
@@ -111,7 +103,7 @@ def test_native_geometry_cpu_fast_paths_broadcast_shape_one_numpy():
     plan = _broadcast_test_plan()
     rng = np.random.default_rng(42)
     vec = rng.normal(size=3)
-    grad = rng.normal(size=3)
+    rng.normal(size=3)
 
     a_val = np.array([0.35], dtype=np.float64)
     b_batch = np.array([0.1, -0.4, 0.7, 0.25], dtype=np.float64)
@@ -168,8 +160,6 @@ def test_native_geometry_cpu_fast_paths_broadcast_shape_one_numpy():
         rtol=1e-12,
         atol=1e-12,
     )
-
-
 
 
 def test_native_geometry_broadcast_shape_one_torch():
@@ -252,7 +242,9 @@ def test_compiled_fubini_study_metric_thread_safe(mode):
         for q in range(3):
             c = c.cx(q, q + 1)
 
-    blocks = ((0, 1, 2, 3), (4, 5, 6, 7), tuple(range(8, idx))) if mode == "block_diagonal" else None
+    blocks = (
+        ((0, 1, 2, 3), (4, 5, 6, 7), tuple(range(8, idx))) if mode == "block_diagonal" else None
+    )
     compiled = CompiledFubiniStudyMetric(c, mode=mode, blocks=blocks)
 
     rng = np.random.default_rng(777)

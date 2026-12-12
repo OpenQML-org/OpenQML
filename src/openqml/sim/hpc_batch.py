@@ -28,7 +28,6 @@ from ._device_ops import matrix_cotangent
 from ._fusion import FixedMatrix, FusedGateBlock, embed_numpy_nd, fuse_circuit_gates
 from .dense import (
     _apply_numpy,
-    _gate_matrix,
     _numpy_gate_matrix,
     _numpy_parity,
     _numpy_pauli_expectation,
@@ -498,7 +497,9 @@ def _apply_diagonal_inplace_numpy(
     qubits: tuple[int, ...],
     n: int,
 ) -> np.ndarray:
-    """Multiply (rows, 2**n) state in-place by a local diagonal without materializing 2**n phases."""
+    """Multiply (rows, 2**n) state in-place by a local diagonal without materializing
+    2**n phases.
+    """
     rows = state.shape[0]
     if diag.ndim == 2 and diag.shape[0] == 1 and rows > 1:
         diag = diag[0]
@@ -777,7 +778,11 @@ class HPCBatchSimulator:
                 next_idx = idx + 1
                 while next_idx < num_pieces:
                     nxt = pieces[next_idx]
-                    if isinstance(nxt, FixedMatrix) or len(nxt.qubits) != 1 or nxt.qubits[0] != wire:
+                    if (
+                        isinstance(nxt, FixedMatrix)
+                        or len(nxt.qubits) != 1
+                        or nxt.qubits[0] != wire
+                    ):
                         break
                     nxt_params = [p.evaluate(col_dict) for p in nxt.params]
                     nxt_mat = _numpy_gate_matrix(nxt.name, nxt_params, nxt.matrix)
@@ -1260,11 +1265,7 @@ class HPCBatchSimulator:
                 if len(non_id) == 1 and non_id[0][1] in ("X", "Y"):
                     q0, p0 = non_id[0]
                     s1_map.setdefault(q0, {})[p0] = idx
-                elif (
-                    len(non_id) == 2
-                    and non_id[0][1] in ("X", "Y")
-                    and non_id[1][1] in ("X", "Y")
-                ):
+                elif len(non_id) == 2 and non_id[0][1] in ("X", "Y") and non_id[1][1] in ("X", "Y"):
                     pair = (non_id[0][0], non_id[1][0])
                     s2_map.setdefault(pair, {})[non_id[0][1] + non_id[1][1]] = idx
                 else:
@@ -1756,7 +1757,9 @@ class HPCBatchSimulator:
         counts_list: list[dict[str, int]] = []
         for b in range(batch_size):
             uniq, cnts = np.unique(samples[b], return_counts=True)
-            counts_list.append({format(int(k), f"0{n}b"): int(v) for k, v in zip(uniq, cnts)})
+            counts_list.append(
+                {format(int(k), f"0{n}b"): int(v) for k, v in zip(uniq, cnts, strict=False)}
+            )
         return counts_list
 
     def benchmark(self, circuit: Circuit, batch_size: int = 32) -> HPCBenchmarkReport:
@@ -2116,9 +2119,7 @@ class HPCBatchSimulator:
                             m1 = 1 << (n - 1 - op.qubits[1])
                             _cpu_kernels.apply_rzz(state, m0, m1, neg_ang, True)
                         else:
-                            _apply_rzz_inplace_numpy(
-                                state, op.qubits[0], op.qubits[1], neg_ang, n
-                            )
+                            _apply_rzz_inplace_numpy(state, op.qubits[0], op.qubits[1], neg_ang, n)
                         if angles:
                             matrix = _numpy_gate_matrix(op_name, params, op.matrix)
                             local_grad = matrix_cotangent(state, costate, op.qubits, n, ops).conj()

@@ -295,8 +295,16 @@ def _run_flat_fast(flat_program, program, raw, assignment, ops, statistics=None)
             na = left.ndim - left_rank
             nb = right.ndim - right_rank
             if na == 0 and nb == 0:
-                lv = left.reshape(m, k_dim) if left_is_id else left.transpose(left_axes).reshape(m, k_dim)
-                rv = right.reshape(k_dim, n) if right_is_id else right.transpose(right_axes).reshape(k_dim, n)
+                lv = (
+                    left.reshape(m, k_dim)
+                    if left_is_id
+                    else left.transpose(left_axes).reshape(m, k_dim)
+                )
+                rv = (
+                    right.reshape(k_dim, n)
+                    if right_is_id
+                    else right.transpose(right_axes).reshape(k_dim, n)
+                )
                 val = _kmm(lv, rv) if _use_kernel_mm else (lv @ rv)
                 values[out_slot] = val.reshape(out_suffix)
             else:
@@ -338,8 +346,16 @@ def _run_flat_fast(flat_program, program, raw, assignment, ops, statistics=None)
             na = left.ndim - left_rank
             nb = right.ndim - right_rank
             if na == 0 and nb == 0:
-                lv = left.reshape(m, k_dim) if left_is_id else left.permute(left_axes).reshape(m, k_dim)
-                rv = right.reshape(k_dim, n) if right_is_id else right.permute(right_axes).reshape(k_dim, n)
+                lv = (
+                    left.reshape(m, k_dim)
+                    if left_is_id
+                    else left.permute(left_axes).reshape(m, k_dim)
+                )
+                rv = (
+                    right.reshape(k_dim, n)
+                    if right_is_id
+                    else right.permute(right_axes).reshape(k_dim, n)
+                )
                 values[out_slot] = (lv @ rv).reshape(out_suffix)
             else:
                 if left_is_id:
@@ -377,8 +393,16 @@ def _run_flat_fast(flat_program, program, raw, assignment, ops, statistics=None)
             na = left.ndim - left_rank
             nb = right.ndim - right_rank
             if na == 0 and nb == 0:
-                lv = left.reshape(m, k_dim) if left_is_id else left.transpose(left_axes).reshape(m, k_dim)
-                rv = right.reshape(k_dim, n) if right_is_id else right.transpose(right_axes).reshape(k_dim, n)
+                lv = (
+                    left.reshape(m, k_dim)
+                    if left_is_id
+                    else left.transpose(left_axes).reshape(m, k_dim)
+                )
+                rv = (
+                    right.reshape(k_dim, n)
+                    if right_is_id
+                    else right.transpose(right_axes).reshape(k_dim, n)
+                )
                 values[out_slot] = (lv @ rv).reshape(out_suffix)
             else:
                 if left_is_id:
@@ -932,7 +956,9 @@ def _backend_module(backend):
 
 
 def _parse_einsum_subscripts(subscripts, shapes):
-    """Parse einsum subscripts (with explicit/implicit output and ellipsis) into canonical labels."""
+    """Parse einsum subscripts (with explicit/implicit output and ellipsis) into
+    canonical labels.
+    """
     eq = subscripts.replace(" ", "")
     lhs, arrow, rhs = eq.partition("->")
     terms = lhs.split(",")
@@ -993,7 +1019,8 @@ def _parse_einsum_subscripts(subscripts, shapes):
                 local_sizes[label] = extent
             elif local_prev != extent:
                 raise ValueError(
-                    f"Inconsistent dimension sizes for repeated index '{label}': {local_prev} vs {extent}."
+                    f"Inconsistent dimension sizes for repeated index '{label}': {local_prev} vs "
+                    f"{extent}."
                 )
         for label, extent in local_sizes.items():
             prev = dim_sizes.get(label)
@@ -1172,14 +1199,28 @@ class BinaryGEMMPlan:
             ).reshape(self.out_shape)
         if self.is_hadamard:
             if not self.left_is_id:
-                left = left.permute(self.left_perm) if backend == "torch" else left.transpose(self.left_perm)
+                left = (
+                    left.permute(self.left_perm)
+                    if backend == "torch"
+                    else left.transpose(self.left_perm)
+                )
             if not self.right_is_id:
-                right = right.permute(self.right_perm) if backend == "torch" else right.transpose(self.right_perm)
+                right = (
+                    right.permute(self.right_perm)
+                    if backend == "torch"
+                    else right.transpose(self.right_perm)
+                )
             res = left * right
             if self.is_scalar_out:
                 return res.reshape(())
-            return res if self.out_is_id else (
-                res.permute(self.out_perm) if backend == "torch" else res.transpose(self.out_perm)
+            return (
+                res
+                if self.out_is_id
+                else (
+                    res.permute(self.out_perm)
+                    if backend == "torch"
+                    else res.transpose(self.out_perm)
+                )
             )
 
         if self.needs_left_expand:
@@ -1190,8 +1231,16 @@ class BinaryGEMMPlan:
             right = xp.broadcast_to(right, self.right_expand)
 
         if backend == "torch":
-            lv = left.reshape(self.left_mat_shape) if self.left_is_id else left.permute(self.left_perm).reshape(self.left_mat_shape)
-            rv = right.reshape(self.right_mat_shape) if self.right_is_id else right.permute(self.right_perm).reshape(self.right_mat_shape)
+            lv = (
+                left.reshape(self.left_mat_shape)
+                if self.left_is_id
+                else left.permute(self.left_perm).reshape(self.left_mat_shape)
+            )
+            rv = (
+                right.reshape(self.right_mat_shape)
+                if self.right_is_id
+                else right.permute(self.right_perm).reshape(self.right_mat_shape)
+            )
             res = lv @ rv
             if self.is_scalar_out:
                 return res.reshape(())
@@ -1199,8 +1248,16 @@ class BinaryGEMMPlan:
                 return res.reshape(self.out_shape)
             return res.reshape(self.natural_shape).permute(self.out_perm)
 
-        lv = left.reshape(self.left_mat_shape) if self.left_is_id else left.transpose(self.left_perm).reshape(self.left_mat_shape)
-        rv = right.reshape(self.right_mat_shape) if self.right_is_id else right.transpose(self.right_perm).reshape(self.right_mat_shape)
+        lv = (
+            left.reshape(self.left_mat_shape)
+            if self.left_is_id
+            else left.transpose(self.left_perm).reshape(self.left_mat_shape)
+        )
+        rv = (
+            right.reshape(self.right_mat_shape)
+            if self.right_is_id
+            else right.transpose(self.right_perm).reshape(self.right_mat_shape)
+        )
         res = lv @ rv
         if self.is_scalar_out:
             return res.reshape(())
@@ -1276,7 +1333,7 @@ class UnaryContractionPlan:
 
 def _pair_output_labels(la, lb, remaining_counts, out_set):
     """Compute output labels for contracting two tensors in a multi-tensor network."""
-    la_set = frozenset(la)
+    frozenset(la)
     lb_set = frozenset(lb)
     seen = set()
     out = []
@@ -1359,7 +1416,9 @@ def _dp_path(in_labels, out_labels, dim_sizes):
                 lb = subset_labels[other]
                 union_labels = frozenset(la) | frozenset(lb)
                 union_sz = math.prod((dim_sizes[x] for x in union_labels), start=1)
-                step_flops = 2 * union_sz if len(union_labels) > len(subset_labels[mask]) else union_sz
+                step_flops = (
+                    2 * union_sz if len(union_labels) > len(subset_labels[mask]) else union_sz
+                )
                 total_f = f1 + f2 + step_flops
                 peak_sz = max(p1, p2, out_sz)
                 cost = (total_f, peak_sz)
@@ -1371,7 +1430,6 @@ def _dp_path(in_labels, out_labels, dim_sizes):
 
     # Reconstruct binary contraction sequence in standard einsum_path (i, j) index format.
     live = list(range(n))
-    mask_to_pos = {}
     pair_path = []
 
     def emit(mask):

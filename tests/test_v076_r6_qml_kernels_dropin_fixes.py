@@ -398,6 +398,7 @@ def test_defect7_lorentz_hyperbolic_attention_2d_3d_4d() -> None:
 
 def test_qsvt_jacobi_anger_large_tau_no_aliasing() -> None:
     from scipy.special import jv
+
     from openqml.ir.qsvt import QSPPhaseFinder
 
     c_cos = QSPPhaseFinder.jacobi_anger_cos(300.0, degree=4, scale=0.8)
@@ -405,7 +406,9 @@ def test_qsvt_jacobi_anger_large_tau_no_aliasing() -> None:
     assert np.allclose(c_cos, exact_cos, atol=1e-10)
 
     c_sin = QSPPhaseFinder.jacobi_anger_sin(300.0, degree=5, scale=0.8)
-    exact_sin = 0.8 * np.array([0.0, 2.0 * jv(1, 300.0), 0.0, -2.0 * jv(3, 300.0), 0.0, 2.0 * jv(5, 300.0)])
+    exact_sin = 0.8 * np.array(
+        [0.0, 2.0 * jv(1, 300.0), 0.0, -2.0 * jv(3, 300.0), 0.0, 2.0 * jv(5, 300.0)]
+    )
     assert np.allclose(c_sin, exact_sin, atol=1e-10)
 
 

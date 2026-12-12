@@ -32,8 +32,8 @@ import numpy as np
 from ..errors import MissingDependencyError, ValidationError
 
 __all__ = [
-    "QuantumMuonOptimizer",
-    "RiemannianStiefelAdamW",
+    "QuantumMuonOptimizer",  # noqa: F822
+    "RiemannianStiefelAdamW",  # noqa: F822
     "mpo_spectral_entropy_loss",
     "prune_mpo_ranks",
 ]
@@ -97,7 +97,9 @@ def _optimal_quintic_remez(
     *,
     max_iter: int = 30,
 ) -> tuple[float, float, float]:
-    """Solve the Remez equioscillation problem for an odd degree-5 sign approximant on [lower, upper]."""
+    """Solve the Remez equioscillation problem for an odd degree-5 sign approximant on [lower,
+    upper].
+    """
     if 1.0 - 5e-6 <= lower / upper:
         inv_u = 1.0 / upper
         inv_u3 = inv_u * inv_u * inv_u
@@ -468,14 +470,10 @@ def _build_quantum_muon_optimizer_cls() -> type:
             if polar_lower_bound is not None:
                 plb_f = _validate_finite_float(polar_lower_bound, "polar_lower_bound")
                 if not (0.0 < plb_f < 1.0):
-                    raise ValidationError(
-                        f"polar_lower_bound must lie in (0, 1); got {plb_f}."
-                    )
+                    raise ValidationError(f"polar_lower_bound must lie in (0, 1); got {plb_f}.")
             psf_f = _validate_finite_float(polar_safety_factor, "polar_safety_factor")
             if psf_f < 1.0:
-                raise ValidationError(
-                    f"polar_safety_factor must be >= 1.0; got {psf_f}."
-                )
+                raise ValidationError(f"polar_safety_factor must be >= 1.0; got {psf_f}.")
 
             defaults = {
                 "lr": lr_f,
@@ -750,7 +748,8 @@ def _build_riemannian_stiefel_adamw_cls() -> type:
                     for p in group["params"]:
                         if p.ndim != 2:
                             raise ValidationError(
-                                f"Stiefel manifold parameters must be 2D; got shape {tuple(p.shape)}."
+                                f"Stiefel manifold parameters must be 2D; got shape "
+                                f"{tuple(p.shape)}."
                             )
 
         @torch.no_grad()
@@ -866,9 +865,7 @@ def mpo_spectral_entropy_loss(
     if target_entropy is not None:
         target_f = _validate_finite_float(target_entropy, "target_entropy")
         if not (0.0 <= target_f <= 1.0):
-            raise ValidationError(
-                f"target_entropy must lie in [0, 1]; got {target_f}."
-            )
+            raise ValidationError(f"target_entropy must lie in [0, 1]; got {target_f}.")
 
     core_lists = _iter_mpo_core_lists(model)
     entropies: list[Any] = []
@@ -978,17 +975,13 @@ def prune_mpo_ranks(
 
     thresh = _validate_finite_float(energy_threshold, "energy_threshold")
     if not (0.0 < thresh <= 1.0):
-        raise ValidationError(
-            f"energy_threshold must lie in (0, 1]; got {thresh}."
-        )
+        raise ValidationError(f"energy_threshold must lie in (0, 1]; got {thresh}.")
     min_b = _validate_positive_int(min_bond_dim, "min_bond_dim", minimum=1)
     max_b: int | None = None
     if max_bond_dim is not None:
         max_b = _validate_positive_int(max_bond_dim, "max_bond_dim", minimum=1)
         if max_b < min_b:
-            raise ValidationError(
-                f"max_bond_dim ({max_b}) must be >= min_bond_dim ({min_b})."
-            )
+            raise ValidationError(f"max_bond_dim ({max_b}) must be >= min_bond_dim ({min_b}).")
 
     pruned_modules: list[str] = []
     before_params = 0
@@ -1003,9 +996,7 @@ def prune_mpo_ranks(
         ):
             continue
 
-        orig_cores = [
-            c.detach().to(device="cpu", dtype=torch.float64).numpy() for c in mod.cores
-        ]
+        orig_cores = [c.detach().to(device="cpu", dtype=torch.float64).numpy() for c in mod.cores]
         orig_requires_grad = [bool(c.requires_grad) for c in mod.cores]
         device = mod.cores[0].device
         dtype = mod.cores[0].dtype
@@ -1032,7 +1023,7 @@ def prune_mpo_ranks(
                         torch.as_tensor(c, device=device, dtype=dtype).clone(),
                         requires_grad=rg,
                     )
-                    for c, rg in zip(rounded_cores, orig_requires_grad)
+                    for c, rg in zip(rounded_cores, orig_requires_grad, strict=False)
                 ]
             )
             mod.bond_dims = tuple(int(c.shape[0]) for c in mod.cores) + (
@@ -1048,9 +1039,7 @@ def prune_mpo_ranks(
             max_rel_err = rel_err
 
     compression_ratio = (
-        float(before_params) / float(max(1, after_params))
-        if before_params > 0
-        else 1.0
+        float(before_params) / float(max(1, after_params)) if before_params > 0 else 1.0
     )
     return {
         "pruned_modules": pruned_modules,

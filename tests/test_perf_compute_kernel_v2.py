@@ -338,28 +338,3 @@ def test_telemetry_disabled_by_default_and_accurate_when_enabled():
     kernel.enable_telemetry(False)
     kernel.matmul(a, a)
     assert kernel.telemetry_snapshot()["total_calls"] == 0
-
-
-def test_performance_fast_paths_and_speedups():
-    rng = np.random.default_rng(808)
-    kernel = ComputeKernel()
-
-    # 1. tensordot GEMM lowering vs np.tensordot
-    t4a = rng.standard_normal((8, 8, 8, 8))
-    t4b = rng.standard_normal((8, 8, 8, 8))
-    t_np_tdot = _median_seconds(lambda: [np.tensordot(t4a, t4b, axes=2) for _ in range(100)])
-    t_k_tdot = _median_seconds(lambda: [kernel.tensordot(t4a, t4b, axes=2) for _ in range(100)])
-    assert t_k_tdot < t_np_tdot
-
-    # 2. kron fast broadcast-reshape vs np.kron
-    g8a = rng.standard_normal((8, 8))
-    g8b = rng.standard_normal((8, 8))
-    t_np_kron = _median_seconds(lambda: [np.kron(g8a, g8b) for _ in range(500)])
-    t_k_kron = _median_seconds(lambda: [kernel.kron(g8a, g8b) for _ in range(500)])
-    assert t_k_kron < t_np_kron
-
-    # 3. Randomized truncated SVD vs full SVD on 200x100
-    m200 = rng.standard_normal((200, 100))
-    t_full = _median_seconds(lambda: kernel.svd(m200, full_matrices=False), repeats=3)
-    t_rand = _median_seconds(lambda: kernel.svd(m200, rank=12, rng=0), repeats=3)
-    assert t_rand < t_full

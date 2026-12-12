@@ -257,7 +257,9 @@ def _compact_circuit_and_observable(
     if m == circuit.num_qubits:
         if len(kept_ops) == len(ops):
             return circuit, observable, 0.0
-        pruned = circuit._spawn(OperationBuffer.from_tuple(tuple(kept_ops)), global_phase=_ZERO_PHASE)
+        pruned = circuit._spawn(
+            OperationBuffer.from_tuple(tuple(kept_ops)), global_phase=_ZERO_PHASE
+        )
         return pruned, observable, 0.0
 
     sorted_qubits = tuple(sorted(used))
@@ -588,9 +590,7 @@ def _fast_tangent_gram(
             elif name == "rz":
                 _apply_rz_scalar_inplace(st, theta, q, width)
             else:
-                _apply_diag_1q_inplace(
-                    st, 1.0, complex(math.cos(theta), math.sin(theta)), q, width
-                )
+                _apply_diag_1q_inplace(st, 1.0, complex(math.cos(theta), math.sin(theta)), q, width)
             if derivs:
                 _, coeffs = derivs[0]
                 vp = st[0].reshape(1 << q, 2, 1 << (width - 1 - q))
@@ -973,7 +973,9 @@ class SelfHealingAnsatzCompiler:
                 compact_c, compact_o, const_val = _compact_circuit_and_observable(
                     circuit, observable, mask=mask
                 )
-                exp_val = const_val if compact_c is None else _eval_expectation(compact_c, compact_o, {})
+                exp_val = (
+                    const_val if compact_c is None else _eval_expectation(compact_c, compact_o, {})
+                )
             diag = TrainabilityDiagnosis(
                 num_qubits=num_qubits,
                 num_parameters=0,
@@ -1001,7 +1003,9 @@ class SelfHealingAnsatzCompiler:
         # Build local probe batch: probe 0 is the exact operating point; remaining probes
         # sample local Gaussian perturbations around params.
         rng = np.random.default_rng(seed_val)
-        base_vec = np.fromiter((bindings[name] for name in param_names), dtype=np.float64, count=num_params)
+        base_vec = np.fromiter(
+            (bindings[name] for name in param_names), dtype=np.float64, count=num_params
+        )
         deltas = rng.normal(0.0, self.probe_radius, size=(probes_count - 1, num_params))
         probe_matrix = np.empty((probes_count, num_params), dtype=np.float64)
         probe_matrix[0] = base_vec
@@ -1318,7 +1322,9 @@ class SelfHealingAnsatzCompiler:
                 axis=0,
             )
 
-        struct_vals = _eval_product_core_batch(structured, ry_idx, rz_idx, const_term, compiled_terms)
+        struct_vals = _eval_product_core_batch(
+            structured, ry_idx, rz_idx, const_term, compiled_terms
+        )
         candidates: list[tuple[np.ndarray, float]] = [
             (structured[i], float(struct_vals[i])) for i in range(structured.shape[0])
         ]
@@ -1460,11 +1466,11 @@ class SelfHealingAnsatzCompiler:
                 if h_mat is not None:
                     return np.real(np.sum(states.conj() * (states @ h_mat.T), axis=1))
                 assert plan is not None
-                return _expectations_from_state(
-                    states, plan.observables, width, _NUMPY_OPS
-                )[:, 0]
+                return _expectations_from_state(states, plan.observables, width, _NUMPY_OPS)[:, 0]
 
-            def reverse_grad(vec: np.ndarray, state_1d: np.ndarray, lam_1d: np.ndarray) -> np.ndarray:
+            def reverse_grad(
+                vec: np.ndarray, state_1d: np.ndarray, lam_1d: np.ndarray
+            ) -> np.ndarray:
                 pair = np.empty((2, dim), dtype=np.complex128)
                 pair[0] = state_1d
                 pair[1] = lam_1d
@@ -1475,7 +1481,10 @@ class SelfHealingAnsatzCompiler:
                         vp = pair[0].reshape(1 << q0, 2, 1 << (width - 1 - q0))
                         vl = pair[1].reshape(1 << q0, 2, 1 << (width - 1 - q0))
                         g = float(
-                            np.real(np.vdot(vl[:, 1, :], vp[:, 0, :]) - np.vdot(vl[:, 0, :], vp[:, 1, :]))
+                            np.real(
+                                np.vdot(vl[:, 1, :], vp[:, 0, :])
+                                - np.vdot(vl[:, 0, :], vp[:, 1, :])
+                            )
                         )
                         grad[pidx] += coeff * g
                         _apply_ry_scalar_inplace(pair, -th, q0, width)
@@ -1483,14 +1492,21 @@ class SelfHealingAnsatzCompiler:
                         vp = pair[0].reshape(1 << q0, 2, 1 << (width - 1 - q0))
                         vl = pair[1].reshape(1 << q0, 2, 1 << (width - 1 - q0))
                         g = float(
-                            np.imag(np.vdot(vl[:, 0, :], vp[:, 0, :]) - np.vdot(vl[:, 1, :], vp[:, 1, :]))
+                            np.imag(
+                                np.vdot(vl[:, 0, :], vp[:, 0, :])
+                                - np.vdot(vl[:, 1, :], vp[:, 1, :])
+                            )
                         )
                         grad[pidx] += coeff * g
                         _apply_rz_scalar_inplace(pair, -th, q0, width)
                     else:
                         hi, lo = (q0, q1) if q0 < q1 else (q1, q0)
-                        vp = pair[0].reshape(1 << hi, 2, 1 << (lo - hi - 1), 2, 1 << (width - 1 - lo))
-                        vl = pair[1].reshape(1 << hi, 2, 1 << (lo - hi - 1), 2, 1 << (width - 1 - lo))
+                        vp = pair[0].reshape(
+                            1 << hi, 2, 1 << (lo - hi - 1), 2, 1 << (width - 1 - lo)
+                        )
+                        vl = pair[1].reshape(
+                            1 << hi, 2, 1 << (lo - hi - 1), 2, 1 << (width - 1 - lo)
+                        )
                         g = float(
                             np.imag(
                                 np.vdot(vl[:, 0, :, 0, :], vp[:, 1, :, 1, :])

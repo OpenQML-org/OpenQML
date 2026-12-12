@@ -358,7 +358,9 @@ def test_nystrom_attention_row_sum_conservation_under_truncation():
 def test_hybrid_swiglu_preserves_quadratic_scaling_above_1e70():
     from openqml.qml.activations import HybridSwiGLU
 
-    layer = HybridSwiGLU(in_features=4, hidden_features=4, out_features=4, quantum_modulation=0.0, seed=42)
+    layer = HybridSwiGLU(
+        in_features=4, hidden_features=4, out_features=4, quantum_modulation=0.0, seed=42
+    )
     y1 = layer.forward(np.array([[1e70, -1e70, 0.5e70, -0.5e70]]))
     y2 = layer.forward(np.array([[1e71, -1e71, 0.5e71, -0.5e71]]))
     np.testing.assert_allclose(y2 / y1, 100.0, rtol=1e-6)

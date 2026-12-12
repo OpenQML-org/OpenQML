@@ -375,8 +375,7 @@ class LindbladPlan:
             return spec
 
         comp_specs = tuple(
-            None if kind == "damping" else _get_spec(payload)
-            for kind, _, payload, _ in components
+            None if kind == "damping" else _get_spec(payload) for kind, _, payload, _ in components
         )
         diag_idx = []
         diag_rows = []
@@ -606,9 +605,7 @@ class LindbladPlan:
                 rho[..., 0, 0] = 1.0
                 return rho
             if ops.backend == "torch":
-                rho = xp.zeros(
-                    prefix + (dimension, dimension), dtype=ops.dtype, device=ops.device
-                )
+                rho = xp.zeros(prefix + (dimension, dimension), dtype=ops.dtype, device=ops.device)
                 rho[..., 0, 0] = 1.0
                 return rho
             rho = xp.zeros(prefix + (dimension, dimension), dtype=ops.dtype)
@@ -696,7 +693,9 @@ class LindbladPlan:
         )
 
     def _advance_numpy(self, rho, hamiltonian, rates, duration, prefix, scratch, tmp):
-        """In-place NumPy Strang splitting with precomputed interval coefficients and FSAL fusion."""
+        """In-place NumPy Strang splitting with precomputed interval coefficients and
+        FSAL fusion.
+        """
         n = self.num_qubits
         comps = self._components
         specs = self._comp_specs
@@ -1078,9 +1077,7 @@ class LindbladPlan:
         rho = self._state(state, prefix, ops) + marker[..., None, None]
 
         if backend == "numpy":
-            outputs = np.empty(
-                prefix + (count, len(self.observables)), dtype=ops.real_dtype
-            )
+            outputs = np.empty(prefix + (count, len(self.observables)), dtype=ops.real_dtype)
             scratch = np.empty_like(rho)
             tmp = np.empty_like(rho)
             work = np.empty_like(rho) if prefix else None
@@ -1127,9 +1124,7 @@ class LindbladPlan:
         tables = self._prepare_backend_tables(ops)
 
         def step(current, h_step, r_step, dt_step, active_step):
-            updated = self._advance_backend(
-                current, h_step, r_step, dt_step, prefix, ops, tables
-            )
+            updated = self._advance_backend(current, h_step, r_step, dt_step, prefix, ops, tables)
             updated = ops.xp.where(active_step[..., None, None], updated, current)
             output = self._eval_observables_backend(updated, ops, tables)
             return updated, output
@@ -1237,7 +1232,9 @@ class LindbladPlan:
         return self._liouvillian_action_fast(rho, h, r, hermitian=hermitian)
 
     def steady_state(self, coefficients, rates, *, tol=1e-12, maxiter=500, restart=None):
-        """Find the steady-state density matrix L(rho) = 0, Tr(rho) = 1 without dense superoperators."""
+        """Find the steady-state density matrix L(rho) = 0, Tr(rho) = 1 without dense
+        superoperators.
+        """
         dim = 1 << self.num_qubits
         h = np.asarray(coefficients, dtype=np.float64).reshape(-1)
         r = np.asarray(rates, dtype=np.float64).reshape(-1)
@@ -1341,12 +1338,12 @@ def lindblad_rhs(
         h = np.asarray(hamiltonian, dtype=np.complex128)
         if h.shape != (dim, dim):
             raise ValidationError("Hamiltonian must match rho dimension.")
-        h_eff = h if l_stack is None else (h - 0.5j * np.einsum("kji,kjl->il", l_stack.conj(), l_stack))
+        h_eff = (
+            h if l_stack is None else (h - 0.5j * np.einsum("kji,kjl->il", l_stack.conj(), l_stack))
+        )
     else:
         h_eff = np.asarray(h_eff, dtype=np.complex128)
-    return _lindblad_rhs_prepped(
-        rho, -1j * h_eff, l_stack, l_dag_stack, hermitian=hermitian
-    )
+    return _lindblad_rhs_prepped(rho, -1j * h_eff, l_stack, l_dag_stack, hermitian=hermitian)
 
 
 def lindblad_rk4(
@@ -1387,9 +1384,7 @@ def lindblad_rk4(
         k3 = _lindblad_rhs_prepped(
             rho + half_dt * k2, neg_i_heff, l_stack, l_dag_stack, hermitian=True
         )
-        k4 = _lindblad_rhs_prepped(
-            rho + dt * k3, neg_i_heff, l_stack, l_dag_stack, hermitian=True
-        )
+        k4 = _lindblad_rhs_prepped(rho + dt * k3, neg_i_heff, l_stack, l_dag_stack, hermitian=True)
         rho = rho + sixth_dt * (k1 + 2.0 * (k2 + k3) + k4)
         rho = 0.5 * (rho + rho.conj().T)
         if return_trajectory:
@@ -1398,7 +1393,11 @@ def lindblad_rk4(
     return traj if return_trajectory else rho
 
 
-def _pack_hermitian(mat, triu_r, triu_c, inv_sqrt2=math.sqrt(2.0)):
+_SQRT_2 = math.sqrt(2.0)
+_INV_SQRT_2 = math.sqrt(0.5)
+
+
+def _pack_hermitian(mat, triu_r, triu_c, inv_sqrt2=_SQRT_2):
     """Isometrically pack a Hermitian (D, D) matrix into a real vector of length D^2."""
     d = mat.shape[0]
     out = np.empty(d * d, dtype=np.float64)
@@ -1410,7 +1409,7 @@ def _pack_hermitian(mat, triu_r, triu_c, inv_sqrt2=math.sqrt(2.0)):
     return out
 
 
-def _unpack_hermitian(vec, d, triu_r, triu_c, scale=math.sqrt(0.5)):
+def _unpack_hermitian(vec, d, triu_r, triu_c, scale=_INV_SQRT_2):
     """Unpack a real vector of length D^2 into a Hermitian (D, D) complex128 matrix."""
     mat = np.zeros((d, d), dtype=np.complex128)
     idx = np.arange(d)
@@ -1422,7 +1421,9 @@ def _unpack_hermitian(vec, d, triu_r, triu_c, scale=math.sqrt(0.5)):
     return mat
 
 
-def _solve_hermitian_steady_state(dim, action_fn, *, alpha=1.0, tol=1e-12, maxiter=500, restart=None):
+def _solve_hermitian_steady_state(
+    dim, action_fn, *, alpha=1.0, tol=1e-12, maxiter=500, restart=None
+):
     """Solve L(rho) + alpha * Tr(rho) * (I / D) = alpha * (I / D) in the real Hermitian subspace."""
     from scipy.sparse.linalg import LinearOperator, gmres
 
@@ -1468,7 +1469,9 @@ def lindblad_steady_state(
     maxiter=500,
     restart=None,
 ):
-    """Solve for the steady state L(rho_ss) = 0, Tr(rho_ss) = 1 matrix-free via real Hermitian GMRES."""
+    """Solve for the steady state L(rho_ss) = 0, Tr(rho_ss) = 1 matrix-free via real Hermitian
+    GMRES.
+    """
     h = np.asarray(hamiltonian, dtype=np.complex128)
     if h.ndim != 2 or h.shape[0] != h.shape[1]:
         raise ValidationError("Hamiltonian must be a square 2D matrix.")
@@ -1479,9 +1482,7 @@ def lindblad_steady_state(
     alpha = max(1.0, float(np.linalg.norm(h_eff, ord="fro")))
     return _solve_hermitian_steady_state(
         dim,
-        lambda rho: _lindblad_rhs_prepped(
-            rho, neg_i_heff, l_stack, l_dag_stack, hermitian=True
-        ),
+        lambda rho: _lindblad_rhs_prepped(rho, neg_i_heff, l_stack, l_dag_stack, hermitian=True),
         alpha=alpha,
         tol=tol,
         maxiter=maxiter,

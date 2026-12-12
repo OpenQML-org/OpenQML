@@ -33,8 +33,8 @@ from ..errors import MissingDependencyError, ValidationError
 
 __all__ = [
     "HybridLMConfig",
-    "HybridQuantumLM",
-    "HybridQuantumTimeSeriesForecaster",
+    "HybridQuantumLM",  # noqa: F822
+    "HybridQuantumTimeSeriesForecaster",  # noqa: F822
 ]
 
 _CLASS_CACHE: dict[str, type] = {}
@@ -164,8 +164,7 @@ class HybridLMConfig:
 
         if self.ffn_type not in ("mpo", "butterfly_moe", "standard"):
             raise ValidationError(
-                "ffn_type must be 'mpo', 'butterfly_moe', or 'standard'; "
-                f"got {self.ffn_type!r}."
+                f"ffn_type must be 'mpo', 'butterfly_moe', or 'standard'; got {self.ffn_type!r}."
             )
 
         _validate_positive_int(self.num_experts, "num_experts")
@@ -274,7 +273,8 @@ def _build_hybrid_quantum_lm_cls() -> type:
         ) -> Any:
             if self.mixer_type != "ssm" and (state is not None or return_state):
                 raise ValidationError(
-                    "state and return_state=True are only supported when mixer='ssm' and causal=True."
+                    "state and return_state=True are only supported when mixer='ssm' and "
+                    "causal=True."
                 )
             h = self.norm1(x)
             if self.mixer_type == "ssm":
@@ -305,9 +305,7 @@ def _build_hybrid_quantum_lm_cls() -> type:
 
         def step(self, x_t: Any, state: Any = None) -> tuple[Any, Any]:
             if self.mixer_type != "ssm" or not self.causal:
-                raise ValidationError(
-                    "step() is only supported when mixer='ssm' and causal=True."
-                )
+                raise ValidationError("step() is only supported when mixer='ssm' and causal=True.")
             mixed, next_state = self.mixer.step(self.norm1(x_t), state=state)
             x_t = x_t + self.resid_dropout(mixed)
             moe_out = self.ffn(self.norm2(x_t).unsqueeze(1), return_aux_loss=False).squeeze(1)
@@ -390,7 +388,11 @@ def _build_hybrid_quantum_lm_cls() -> type:
                 raise ValidationError(
                     f"input_ids must have shape (B, T); got {tuple(input_ids.shape)}."
                 )
-            if input_ids.is_floating_point() or input_ids.is_complex() or input_ids.dtype == torch.bool:
+            if (
+                input_ids.is_floating_point()
+                or input_ids.is_complex()
+                or input_ids.dtype == torch.bool
+            ):
                 raise ValidationError(
                     f"input_ids must have an integer dtype; got {input_ids.dtype}."
                 )
@@ -408,8 +410,7 @@ def _build_hybrid_quantum_lm_cls() -> type:
                     "init_states() is only supported when all layers use mixer='ssm'."
                 )
             return [
-                layer.init_state(batch_size, device=device, dtype=dtype)
-                for layer in self.layers
+                layer.init_state(batch_size, device=device, dtype=dtype) for layer in self.layers
             ]
 
         def _forward_impl(
@@ -423,7 +424,8 @@ def _build_hybrid_quantum_lm_cls() -> type:
             self._validate_input_ids(input_ids)
             if (states is not None or return_states) and not self.supports_recurrent_decoding:
                 raise ValidationError(
-                    "states and return_states=True are only supported when all layers use mixer='ssm'."
+                    "states and return_states=True are only supported when all layers use "
+                    "mixer='ssm'."
                 )
             if states is not None and len(states) != len(self.layers):
                 raise ValidationError(
@@ -498,9 +500,7 @@ def _build_hybrid_quantum_lm_cls() -> type:
         ) -> tuple[Any, list[Any]]:
             """Exact O(1)-memory single-token autoregressive step for all-SSM models."""
             if not self.supports_recurrent_decoding:
-                raise ValidationError(
-                    "step() is only supported when all layers use mixer='ssm'."
-                )
+                raise ValidationError("step() is only supported when all layers use mixer='ssm'.")
             if not isinstance(token_ids, torch.Tensor):
                 raise ValidationError(
                     f"token_ids must be a torch.Tensor; got {type(token_ids).__name__}."
@@ -514,9 +514,7 @@ def _build_hybrid_quantum_lm_cls() -> type:
                     f"token_ids must have shape (B,) or (B, 1); got {tuple(token_ids.shape)}."
                 )
             if tok.is_floating_point() or tok.is_complex() or tok.dtype == torch.bool:
-                raise ValidationError(
-                    f"token_ids must have an integer dtype; got {tok.dtype}."
-                )
+                raise ValidationError(f"token_ids must have an integer dtype; got {tok.dtype}.")
             if states is not None and len(states) != len(self.layers):
                 raise ValidationError(
                     f"Expected {len(self.layers)} layer states; got {len(states)}."
@@ -661,20 +659,14 @@ def _build_hybrid_quantum_lm_cls() -> type:
             b_dim = _validate_positive_int(bond_dim, "bond_dim")
             b_size = _validate_positive_int(block_size, "block_size")
             if quant_type not in ("nf4", "int4"):
-                raise ValidationError(
-                    f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}."
-                )
+                raise ValidationError(f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}.")
 
             replaced = 0
             for parent in list(self.modules()):
                 for child_name, child in list(parent.named_children()):
                     if not isinstance(child, nn.Linear):
                         continue
-                    if (
-                        parent is self
-                        and child_name == "lm_head"
-                        and self.config.tie_embeddings
-                    ):
+                    if parent is self and child_name == "lm_head" and self.config.tie_embeddings:
                         continue
                     if isinstance(parent, QuantumButterflyMoE) and child_name == "router":
                         continue
@@ -740,9 +732,7 @@ def _build_hybrid_timeseries_forecaster_cls() -> type:
             self.d_state = _validate_positive_int(d_state, "d_state")
             self.pred_len = _validate_positive_int(pred_len, "pred_len")
             if not isinstance(use_moe, bool):
-                raise ValidationError(
-                    f"use_moe must be a bool; got {type(use_moe).__name__}."
-                )
+                raise ValidationError(f"use_moe must be a bool; got {type(use_moe).__name__}.")
             self.use_moe = use_moe
             self.num_experts = _validate_positive_int(num_experts, "num_experts")
             self.top_k = _validate_positive_int(top_k, "top_k")
@@ -782,9 +772,7 @@ def _build_hybrid_timeseries_forecaster_cls() -> type:
                     ffn_mult=2,
                     dropout=drop_p,
                 )
-                self.moe_dropout: Any = (
-                    nn.Dropout(p=drop_p) if drop_p > 0.0 else nn.Identity()
-                )
+                self.moe_dropout: Any = nn.Dropout(p=drop_p) if drop_p > 0.0 else nn.Identity()
             else:
                 self.moe_norm = None
                 self.regime_moe = None
@@ -807,9 +795,7 @@ def _build_hybrid_timeseries_forecaster_cls() -> type:
         ) -> Any:
             """Forecast ``(mean, std)`` of shape ``(B, pred_len, out_features)``."""
             if not isinstance(x, torch.Tensor):
-                raise ValidationError(
-                    f"x must be a torch.Tensor; got {type(x).__name__}."
-                )
+                raise ValidationError(f"x must be a torch.Tensor; got {type(x).__name__}.")
             if x.ndim != 3 or int(x.shape[-1]) != self.in_features:
                 raise ValidationError(
                     f"Expected x of shape (B, T, {self.in_features}); got {tuple(x.shape)}."
@@ -826,9 +812,7 @@ def _build_hybrid_timeseries_forecaster_cls() -> type:
 
             if self.use_moe:
                 if return_aux_loss:
-                    moe_out, aux_loss = self.regime_moe(
-                        self.moe_norm(h), return_aux_loss=True
-                    )
+                    moe_out, aux_loss = self.regime_moe(self.moe_norm(h), return_aux_loss=True)
                 else:
                     moe_out = self.regime_moe(self.moe_norm(h), return_aux_loss=False)
                     aux_loss = None
@@ -840,9 +824,7 @@ def _build_hybrid_timeseries_forecaster_cls() -> type:
             summary = h[:, -1, :]
 
             mean = self.mean_head(summary).reshape(bsz, self.pred_len, self.out_features)
-            raw_log_std = self.log_std_head(summary).reshape(
-                bsz, self.pred_len, self.out_features
-            )
+            raw_log_std = self.log_std_head(summary).reshape(bsz, self.pred_len, self.out_features)
             with _autocast_disabled(torch, x.device.type):
                 std_f = F.softplus(raw_log_std.float()) + self._min_std
             std = std_f.to(dtype=out_dtype)

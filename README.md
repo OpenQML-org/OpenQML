@@ -1,25 +1,25 @@
 # OpenQML
 
-OpenQML is a Python library for quantum simulation, hybrid training, and quantum
-programming across frameworks.
+OpenQML is a Python library for simulating quantum circuits, training hybrid
+models, and converting circuits between quantum frameworks. Start with NumPy on a
+CPU and install framework or accelerator support as needed.
 
-- **Quantum–classical AI.** Train circuit and classical model parameters together
-  in PyTorch, JAX, or Flax. Use dense or matrix-product simulation according to
-  the circuit's width, entanglement, and accuracy requirements. MPS layers support
-  directional derivatives and curvature calculations in PyTorch and JAX.
-- **Quantum–classical quantitative finance.** Encode discrete distributions and
-  bounded payoffs for amplitude estimation, or build Ising costs for portfolio
-  selection under cardinality constraints. The finance API reports which solver
-  path it used and exposes query counts separately from simulation time. The pricing
-  modules include Heston COS, SABR and SSVI calibration, and barrier-option solvers.
-- **Cross-framework quantum programming.** Use a shared circuit IR with Qiskit,
-  PennyLane, Cirq, and OpenQASM. Target capability diagnostics describe how each
-  representation handles gates, measurement, and control flow. Verification tools
-  check states, gradients, and hardware routing for supported circuits.
+- **Quantum–classical AI.** Train circuit readouts alongside layers in PyTorch,
+  JAX, and Flax. Use tensor-network layers and adapters for model compression and
+  fine-tuning. The library also includes sequence models and tools for computing
+  derivatives and curvature.
+- **Quantum–classical quantitative finance.** Allocate portfolios, estimate tail
+  risk, and price derivatives. The finance module includes classical solvers and
+  circuit-based methods for selected tasks, including portfolio selection with a
+  fixed number of assets and amplitude estimation for bounded payoffs.
+- **Cross-framework quantum programming.** Convert supported circuits between
+  OpenQML, Qiskit, PennyLane, Cirq, and OpenQASM through a shared intermediate
+  representation. Inspect how the target handles measurements and control flow
+  before converting, and verify the resulting circuit where supported.
 
-OpenQML includes a C99 CPU extension and optional Triton CUDA kernels. The runtime
-guides describe the statevector, tensor-network, and differentiable execution paths,
-including MPS overlaps and observables, QAOA gradients, and Walsh–Hadamard transforms.
+The simulator includes dense statevector, stabilizer, and matrix product state
+execution, with a compiled CPU extension and optional CUDA support. The
+[runtime guide](docs/runtime.md) lists the available backends and their limits.
 
 ## Install
 
@@ -43,7 +43,6 @@ Check your environment and default backend from the CLI (each command supports `
 python -m openqml info --json
 python -m openqml doctor --json
 python -m openqml quickstart --json
-python -m openqml benchmark --json
 ```
 
 ## Quickstart
@@ -54,9 +53,11 @@ python -m openqml benchmark --json
 import openqml as oq
 
 theta = oq.Parameter("theta")
-circuit = oq.Circuit(4).ry(theta, 0).cx(0, 1).cx(1, 2).cx(2, 3)
-val = oq.expectation(circuit, oq.PauliString("ZZZZ"), {"theta": 0.4})
-grad = oq.adjoint_vjp(circuit, [oq.PauliString("ZZZZ")], {"theta": 0.4}, [[1.0]])
+circuit = oq.Circuit(2).ry(theta, 0).cx(0, 1)
+bindings = {"theta": 0.4}
+readout = oq.PauliString("ZI")
+value = oq.expectation(circuit, readout, bindings, backend="numpy")
+gradient = oq.adjoint_vjp(circuit, [readout], bindings, [[1.0]])
 ```
 
 For low-entanglement circuits, MPS workflows can control memory through the bond
@@ -128,4 +129,4 @@ Run from a source checkout:
 - [Shared Compute Kernel and Compilation](docs/compute.md)
 - [Backends, GPU, and Tensor Networks](docs/runtime.md)
 
-[API Reference](docs/api.md) | [Changelog](CHANGELOG.md) | [Contributing](CONTRIBUTING.md) | [Apache-2.0](LICENSE)
+[API Reference](docs/api.md) | [Website](https://openqml.org/) | [Contributing](CONTRIBUTING.md) | [Apache-2.0](LICENSE)

@@ -316,7 +316,9 @@ def _parity_u32(values: np.ndarray) -> np.ndarray:
     return _PARITY_LUT[x & np.uint32(0xFF)]
 
 
-def _parity_sign_matrix(basis: np.ndarray, signs: tuple[int, ...], scales: tuple[float, ...] | None = None) -> np.ndarray:
+def _parity_sign_matrix(
+    basis: np.ndarray, signs: tuple[int, ...], scales: tuple[float, ...] | None = None
+) -> np.ndarray:
     """Build a (len(basis), len(signs)) float64 sign/weight matrix."""
     if basis.dtype == np.uint32:
         sign_arr = np.asarray(signs, dtype=np.uint32)
@@ -348,12 +350,16 @@ def _bitstring_table(num_qubits: int) -> tuple[str, ...]:
     return tuple(format(i, fmt) for i in range(1 << num_qubits))
 
 
-def _format_counts_dict(indices_nz: np.ndarray, counts_nz: np.ndarray, num_qubits: int) -> dict[str, int]:
+def _format_counts_dict(
+    indices_nz: np.ndarray, counts_nz: np.ndarray, num_qubits: int
+) -> dict[str, int]:
     if num_qubits <= 12:
         table = _bitstring_table(num_qubits)
-        return {table[k]: v for k, v in zip(indices_nz.tolist(), counts_nz.tolist())}
+        return {table[k]: v for k, v in zip(indices_nz.tolist(), counts_nz.tolist(), strict=False)}
     fmt = f"0{num_qubits}b"
-    return {format(k, fmt): v for k, v in zip(indices_nz.tolist(), counts_nz.tolist())}
+    return {
+        format(k, fmt): v for k, v in zip(indices_nz.tolist(), counts_nz.tolist(), strict=False)
+    }
 
 
 def sample_statevector(
@@ -475,7 +481,11 @@ def _compile_pauli_readouts(num_qubits: int, paulis: tuple[str, ...]) -> _Compil
 
     dim = 1 << num_qubits
     w_diag: np.ndarray | None = None
-    if diag_obs and num_qubits <= _MAX_PRECOMPUTED_QUBITS and dim * len(diag_obs) <= _MAX_PRECOMPUTED_WEIGHT_ENTRIES:
+    if (
+        diag_obs
+        and num_qubits <= _MAX_PRECOMPUTED_QUBITS
+        and dim * len(diag_obs) <= _MAX_PRECOMPUTED_WEIGHT_ENTRIES
+    ):
         basis = np.arange(dim, dtype=np.uint32)
         w_diag = _parity_sign_matrix(basis, tuple(diag_signs))
 
@@ -538,7 +548,9 @@ def _compile_pauli_readouts(num_qubits: int, paulis: tuple[str, ...]) -> _Compil
     )
 
 
-def _evaluate_paulis_from_state_numpy(state: np.ndarray, compiled: _CompiledPauliReadouts) -> np.ndarray:
+def _evaluate_paulis_from_state_numpy(
+    state: np.ndarray, compiled: _CompiledPauliReadouts
+) -> np.ndarray:
     """Evaluate a compiled batch of Pauli strings on a shared NumPy statevector."""
     batch_shape = state.shape[:-1]
     out = np.empty(batch_shape + (compiled.count,), dtype=np.float64)
@@ -760,10 +772,16 @@ def _try_compile_linear_output(program) -> _LinearOutputPlan | None:
                 return None
             if not m0:
                 scale = c0
-                regs[target] = (c0 * c1, {k: v * scale for k, v in m1.items()} if scale != 0.0 else {})
+                regs[target] = (
+                    c0 * c1,
+                    {k: v * scale for k, v in m1.items()} if scale != 0.0 else {},
+                )
             else:
                 scale = c1
-                regs[target] = (c0 * c1, {k: v * scale for k, v in m0.items()} if scale != 0.0 else {})
+                regs[target] = (
+                    c0 * c1,
+                    {k: v * scale for k, v in m0.items()} if scale != 0.0 else {},
+                )
         else:
             return None
         for slot in dead:
@@ -889,7 +907,9 @@ def _build_union_dense_plan(plan: "ExpectationPlan") -> _UnionDensePlan | None:
     op_param_slots: dict[int, tuple[int, ...]] = {}
     for g in dense_groups:
         pos_map = dict(zip(g.dense_program.names, g.program_indices, strict=True))
-        for src_idx, local_op in zip(g.source_operations, g.dense_program.circuit.operations, strict=True):
+        for src_idx, local_op in zip(
+            g.source_operations, g.dense_program.circuit.operations, strict=True
+        ):
             if src_idx not in op_param_slots:
                 op_param_slots[src_idx] = tuple(pos_map[p.terms[0][0]] for p in local_op.params)
 
@@ -1000,9 +1020,7 @@ def _evaluate_dense_numpy(plan: "ExpectationPlan", coefficients, factors, ops, s
                 local_shape = shape
             else:
                 bindings = {
-                    name: np.stack(
-                        tuple(coefficients[..., lane[column]] for lane in lanes), axis=0
-                    )
+                    name: np.stack(tuple(coefficients[..., lane[column]] for lane in lanes), axis=0)
                     for column, name in enumerate(batch.names)
                 }
                 local_shape = (len(lanes),) + shape
@@ -1017,7 +1035,9 @@ def _evaluate_dense_numpy(plan: "ExpectationPlan", coefficients, factors, ops, s
             )
 
             # Group readouts in this pack by identical active lane subset
-            lane_groups: dict[tuple[int, ...], list[tuple[int, list[tuple[int, tuple[int, ...]]]]]] = {}
+            lane_groups: dict[
+                tuple[int, ...], list[tuple[int, list[tuple[int, tuple[int, ...]]]]]
+            ] = {}
             for readout_idx, active in packed[start // width].items():
                 lane_key = tuple(lane for lane, _ in active)
                 lane_groups.setdefault(lane_key, []).append((readout_idx, active))
@@ -1418,10 +1438,9 @@ class _Builder:
                         self.charge(2 * n_draft_ops + dense_program.construction_nodes)
                         dense_bytes += 8 * (len(dense_program.nodes) + len(dense_program.roots) + 8)
                         if dense_bytes <= available:
-                            dense_work = (
-                                2 * (1 << width) * (len(readouts) + gate_weight_sum)
-                                + _program_work(dense_program.nodes)
-                            )
+                            dense_work = 2 * (1 << width) * (
+                                len(readouts) + gate_weight_sum
+                            ) + _program_work(dense_program.nodes)
                         else:
                             notes.append(
                                 Diagnostic(

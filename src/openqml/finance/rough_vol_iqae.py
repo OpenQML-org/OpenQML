@@ -139,22 +139,14 @@ def _erfc_vec(x: np.ndarray) -> np.ndarray:
         y = ax[m1]
         y2 = y * y
         p = (
-            (
-                ((1.85777706184603153e-1 * y2 + 3.16112374387056560e00) * y2 + 1.13864154151050156e02)
-                * y2
-                + 3.77485237685302021e02
-            )
+            ((1.85777706184603153e-1 * y2 + 3.16112374387056560e00) * y2 + 1.13864154151050156e02)
             * y2
-            + 3.20937758913846947e03
-        )
+            + 3.77485237685302021e02
+        ) * y2 + 3.20937758913846947e03
         q = (
-            (
-                ((1.0 * y2 + 2.36012909523441209e01) * y2 + 2.44024637934444173e02) * y2
-                + 1.28261652607737228e03
-            )
-            * y2
-            + 2.84423683343917062e03
-        )
+            ((1.0 * y2 + 2.36012909523441209e01) * y2 + 2.44024637934444173e02) * y2
+            + 1.28261652607737228e03
+        ) * y2 + 2.84423683343917062e03
         res[m1] = 1.0 - y * (p / q)
 
     m2 = (ax > 0.46875) & (ax <= 4.0)
@@ -214,32 +206,26 @@ def _erfc_vec(x: np.ndarray) -> np.ndarray:
         z = 1.0 / (y * y)
         p = (
             (
-                (
-                    ((1.63153871373020978e-2 * z + 3.05326634961232344e-1) * z + 3.60344899949804439e-1)
-                    * z
-                    + 1.25781726111229246e-1
-                )
+                ((1.63153871373020978e-2 * z + 3.05326634961232344e-1) * z + 3.60344899949804439e-1)
                 * z
-                + 1.60837851487422766e-2
+                + 1.25781726111229246e-1
             )
             * z
-            + 6.58749161529837803e-4
-        )
+            + 1.60837851487422766e-2
+        ) * z + 6.58749161529837803e-4
         q = (
             (
-                (
-                    ((1.0 * z + 2.56852019228982242e00) * z + 1.87295284992346047e00) * z
-                    + 5.27905102951428412e-1
-                )
-                * z
-                + 6.05183413124413191e-2
+                ((1.0 * z + 2.56852019228982242e00) * z + 1.87295284992346047e00) * z
+                + 5.27905102951428412e-1
             )
             * z
-            + 2.33520497626869185e-3
-        )
+            + 6.05183413124413191e-2
+        ) * z + 2.33520497626869185e-3
         y_hi = np.floor(y * 16.0) * 0.0625
         y_lo = (y - y_hi) * (y + y_hi)
-        res[m3] = np.exp(-y_hi * y_hi) * np.exp(-y_lo) * ((0.56418958354775628695 - z * (p / q)) / y)
+        res[m3] = (
+            np.exp(-y_hi * y_hi) * np.exp(-y_lo) * ((0.56418958354775628695 - z * (p / q)) / y)
+        )
 
     m4 = ax >= 26.543
     if np.any(m4):
@@ -777,7 +763,9 @@ def black_scholes_implied_vol_vec(
 
         done = (diff == 0.0) | ((hia - loa) <= vta)
         d1_sq = d1 * d1
-        vega = np.where(d1_sq < 1400.0, fs * _INV_SQRT2PI * np.exp(-0.5 * np.minimum(d1_sq, 1400.0)), 0.0)
+        vega = np.where(
+            d1_sq < 1400.0, fs * _INV_SQRT2PI * np.exp(-0.5 * np.minimum(d1_sq, 1400.0)), 0.0
+        )
 
         safe_vega = np.where(vega > 1e-300, vega, 1.0)
         dn = np.where(vega > 1e-300, diff / safe_vega, 0.0)
@@ -1132,19 +1120,6 @@ class IterativeQuantumAmplitudeEstimator:
         builder.unitary(q_pow, *range(n_qubits))
         return builder.build()
 
-    def _good_probability(
-        self,
-        circuit: Circuit,
-        objective_qubit: int,
-    ) -> float:
-        """Evaluate exact Born-rule P(objective_qubit == 1) on OpenQML dense simulator."""
-        sv = np.asarray(statevector(circuit, fusion=False), dtype=np.complex128)
-        n_qubits = circuit.num_qubits
-        bit_shift = n_qubits - 1 - objective_qubit
-        good = sv.reshape(-1, 2, 1 << bit_shift)[:, 1, :]
-        prob = float(np.vdot(good, good).real)
-        return min(1.0, max(0.0, prob))
-
     def _confidence_interval(
         self,
         successes: int,
@@ -1167,9 +1142,7 @@ class IterativeQuantumAmplitudeEstimator:
                 "state_prep must be an OpenQML Circuit or float in [0, 1], not bool."
             )
         if isinstance(state_prep, (int, float, np.integer, np.floating)):
-            p0 = _validate_real_scalar(
-                float(state_prep), "amplitude", min_value=0.0, max_value=1.0
-            )
+            p0 = _validate_real_scalar(float(state_prep), "amplitude", min_value=0.0, max_value=1.0)
         elif isinstance(state_prep, Circuit):
             n_qubits = state_prep.num_qubits
             obj_raw = _validate_int_scalar(objective_qubit, "objective_qubit")
@@ -1782,7 +1755,8 @@ class RoughBergomiQuantumPricer:
         opt = _OPTION_ALIASES.get(option_type)
         if opt not in ("european_call", "european_put"):
             raise ValidationError(
-                f"Turbocharged pricing requires 'european_call' or 'european_put'; got {option_type!r}."
+                f"Turbocharged pricing requires 'european_call' or 'european_put'; got "
+                f"{option_type!r}."
             )
         maturity = _validate_real_scalar(maturity, "maturity", min_value=0.0, strict_min=True)
         k_arr = np.asarray(strikes, dtype=np.float64)

@@ -54,16 +54,10 @@ _PAULI_CODE: dict[str, int] = {"I": 0, "X": 1, "Y": 2, "Z": 3}
 _DEPOL2Q_PA = np.array([_PAULI_CODE[a] for a, _ in _PAULIS_2Q], dtype=np.int8)
 _DEPOL2Q_PB = np.array([_PAULI_CODE[b] for _, b in _PAULIS_2Q], dtype=np.int8)
 
-_CX_LT = np.array(
-    [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=np.complex128
-)
-_CX_GT = np.array(
-    [[1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, 1, 0, 0]], dtype=np.complex128
-)
+_CX_LT = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=np.complex128)
+_CX_GT = np.array([[1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, 1, 0, 0]], dtype=np.complex128)
 _CZ_MAT = np.diag([1.0, 1.0, 1.0, -1.0]).astype(np.complex128)
-_SWAP_MAT = np.array(
-    [[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.complex128
-)
+_SWAP_MAT = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.complex128)
 
 _OBS_DENSE_QUBIT_LIMIT = 14
 _OBS_TILE_SIZE = 16384
@@ -425,8 +419,7 @@ def _compile_gate(wires: tuple[int, ...], mat: np.ndarray) -> _CompiledGate:
                 )
             return _CompiledGate("2q_adj", wires, mat)
         sep_rows = tuple(
-            tuple((c, complex(mat[r, c])) for c in range(4) if mat[r, c] != 0.0)
-            for r in range(4)
+            tuple((c, complex(mat[r, c])) for c in range(4) if mat[r, c] != 0.0) for r in range(4)
         )
         return _CompiledGate("2q_sep", wires, mat, sep_rows=sep_rows)
 
@@ -642,9 +635,7 @@ def _apply_gate_nb(
             v[:, 2, :] = v[:, 3, :]
             v[:, 3, :] = tmp
         else:
-            v = states.reshape(
-                1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b
-            )
+            v = states.reshape(1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b)
             tmp = v[:, 1, :, 0, :].copy()
             v[:, 1, :, 0, :] = v[:, 1, :, 1, :]
             v[:, 1, :, 1, :] = tmp
@@ -658,9 +649,7 @@ def _apply_gate_nb(
             v[:, 1, :] = v[:, 3, :]
             v[:, 3, :] = tmp
         else:
-            v = states.reshape(
-                1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b
-            )
+            v = states.reshape(1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b)
             tmp = v[:, 0, :, 1, :].copy()
             v[:, 0, :, 1, :] = v[:, 1, :, 1, :]
             v[:, 1, :, 1, :] = tmp
@@ -672,9 +661,7 @@ def _apply_gate_nb(
             v = states.reshape(1 << q0, 4, (1 << (n_qubits - 2 - q0)) * b)
             np.negative(v[:, 3, :], out=v[:, 3, :])
         else:
-            v = states.reshape(
-                1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b
-            )
+            v = states.reshape(1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b)
             np.negative(v[:, 1, :, 1, :], out=v[:, 1, :, 1, :])
         return states, scratch
 
@@ -686,9 +673,7 @@ def _apply_gate_nb(
             v[:, 1, :] = v[:, 2, :]
             v[:, 2, :] = tmp
         else:
-            v = states.reshape(
-                1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b
-            )
+            v = states.reshape(1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b)
             tmp = v[:, 0, :, 1, :].copy()
             v[:, 0, :, 1, :] = v[:, 1, :, 0, :]
             v[:, 1, :, 0, :] = tmp
@@ -705,9 +690,7 @@ def _apply_gate_nb(
                 elif val != 1.0:
                     v[:, idx_d, :] *= val
         else:
-            v = states.reshape(
-                1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b
-            )
+            v = states.reshape(1 << q0, 2, 1 << (q1 - q0 - 1), 2, (1 << (n_qubits - 1 - q1)) * b)
             for idx_d, val in enumerate(gate.diag4):
                 if val == 1.0:
                     continue
@@ -1154,9 +1137,7 @@ def _apply_channel_nb(
             else:
                 v = states.reshape(left, 4, right, b)
                 slices = [v[:, i, :, :] for i in range(4)]
-                cols = [
-                    (sl.real * sl.real + sl.imag * sl.imag).sum(axis=(0, 1)) for sl in slices
-                ]
+                cols = [(sl.real * sl.real + sl.imag * sl.imag).sum(axis=(0, 1)) for sl in slices]
                 for i in range(4):
                     si = slices[i]
                     for j in range(i + 1, 4):
@@ -1186,12 +1167,8 @@ def _apply_channel_nb(
                     si = slices[i]
                     for j in range(i + 1, 4):
                         sj = slices[j]
-                        cols.append(
-                            (si.real * sj.real + si.imag * sj.imag).sum(axis=(0, 1, 2))
-                        )
-                        cols.append(
-                            (si.imag * sj.real - si.real * sj.imag).sum(axis=(0, 1, 2))
-                        )
+                        cols.append((si.real * sj.real + si.imag * sj.imag).sum(axis=(0, 1, 2)))
+                        cols.append((si.imag * sj.real - si.real * sj.imag).sum(axis=(0, 1, 2)))
                 raw_probs = np.maximum(np.column_stack(cols) @ ch.m_mat.T, 0.0)
 
         probs = raw_probs / np.maximum(raw_probs.sum(axis=1, keepdims=True), eps)
@@ -1272,9 +1249,7 @@ def _renormalize_nb(states: np.ndarray, prob_buf: np.ndarray, eps: float) -> Non
 class _CompiledObservables:
     """Precompiled batched expectation evaluator for (2^n, B) statevectors."""
 
-    def __init__(
-        self, observables: tuple[PauliString | Hamiltonian, ...], n_qubits: int
-    ) -> None:
+    def __init__(self, observables: tuple[PauliString | Hamiltonian, ...], n_qubits: int) -> None:
         self.n_obs = len(observables)
         self.n_qubits = n_qubits
         self.const_terms = np.zeros(self.n_obs, dtype=np.float64)
@@ -1540,9 +1515,7 @@ class QuantumTrajectoryPlan:
                 continue
             wires = tuple(op.qubits)
             mat = np.ascontiguousarray(
-                _gate_matrix(
-                    op.name, [p.evaluate({}) for p in op.params], ops_helper, op.matrix
-                ),
+                _gate_matrix(op.name, [p.evaluate({}) for p in op.params], ops_helper, op.matrix),
                 dtype=np.complex128,
             )
             c_gate = _compile_gate(wires, mat)
@@ -1698,9 +1671,7 @@ class QuantumTrajectoryPlan:
             for ch in channels:
                 u = u_all[noise_step]  # type: ignore[index]
                 noise_step += 1
-                states, scratch = _apply_channel_nb(
-                    states, scratch, prob_buf, ch, u, n_qubits, eps
-                )
+                states, scratch = _apply_channel_nb(states, scratch, prob_buf, ch, u, n_qubits, eps)
                 if ch.is_non_unitary and ch.kind != "noop":
                     non_unitary_jumps += 1
                     if non_unitary_jumps % renorm_interval == 0:

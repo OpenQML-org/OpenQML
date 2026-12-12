@@ -384,12 +384,7 @@ def from_cirq(
             )
         if key in key_map:
             targets = key_map[key]
-        elif (
-            width == 1
-            and key
-            and key[0] == "c"
-            and _MEAS_KEY_RE.fullmatch(key) is not None
-        ):
+        elif width == 1 and key and key[0] == "c" and _MEAS_KEY_RE.fullmatch(key) is not None:
             targets = (int(key[1:]),)
         else:
             raise conversion_error(
@@ -679,7 +674,11 @@ def from_cirq(
                         name = fixed_map.get(gate)
                     except TypeError:
                         name = next(
-                            (cand_name for candidate, cand_name in fixed_items if gate == candidate),
+                            (
+                                cand_name
+                                for candidate, cand_name in fixed_items
+                                if gate == candidate
+                            ),
                             None,
                         )
                 if name is not None:
@@ -776,9 +775,7 @@ def from_cirq(
                         location = f"operations[{index}]"
                         check_matrix_width(nq, max_matrix_qubits, location)
                         if not cirq.is_parameterized(operation) and cirq.has_unitary(operation):
-                            ops_append(
-                                Operation("unitary", qubits, matrix=cirq.unitary(operation))
-                            )
+                            ops_append(Operation("unitary", qubits, matrix=cirq.unitary(operation)))
                             continue
                         raise conversion_error(
                             "UNSUPPORTED_OPERATION",

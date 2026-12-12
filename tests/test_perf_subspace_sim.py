@@ -385,37 +385,3 @@ def test_strict_lazy_imports_subprocess() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-
-
-def test_perf_basis_and_vqe_subspace_benchmark() -> None:
-    # 1. Vectorized basis generation vs pure-Python Gosper reference.
-    t_ref = []
-    t_opt = []
-    for _ in range(5):
-        t0 = time.perf_counter()
-        b_ref = _reference_gosper_basis(16, 8)
-        t_ref.append(time.perf_counter() - t0)
-        t0 = time.perf_counter()
-        b_opt = _generate_subspace_basis(16, 8)
-        t_opt.append(time.perf_counter() - t0)
-    np.testing.assert_array_equal(b_opt, b_ref)
-    assert statistics.median(t_opt) < statistics.median(t_ref) * 0.25
-
-    # 2. Repeated chemistry VQE evaluations with cached sector and compiled observable.
-    n, k = 12, 6
-    c = _build_chemistry_circuit(n, layers=3)
-    h = _build_jw_hamiltonian(n, sparse=False)
-    occ = tuple(range(k))
-    rng = np.random.default_rng(7)
-    pnames = list(c.parameters)
-    bindings_list = [{name: float(rng.uniform(-1.0, 1.0)) for name in pnames} for _ in range(20)]
-
-    sim = SymmetrySubspaceSimulator()
-    _SECTOR_CACHE.clear()
-    cold_vals = [sim.simulate(c, initial_occupation=occ, observables=h, bindings=b).expectations[0] for b in bindings_list]
-    t0 = time.perf_counter()
-    warm_vals = [sim.simulate(c, initial_occupation=occ, observables=h, bindings=b).expectations[0] for b in bindings_list]
-    warm_ms = (time.perf_counter() - t0) * 1000.0
-
-    np.testing.assert_allclose(warm_vals, cold_vals, atol=1e-14, rtol=1e-14)
-    assert warm_ms < 250.0

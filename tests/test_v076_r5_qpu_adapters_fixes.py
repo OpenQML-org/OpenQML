@@ -245,6 +245,7 @@ def test_dynamic_lowering_parses_true_and_false_bit_assignments():
 
 def test_from_pennylane_preserves_conditional_global_phase_in_block():
     import pennylane as qml
+
     from openqml.interop.adapters.pennylane import from_pennylane
 
     with qml.tape.QuantumTape() as tape:
@@ -252,6 +253,8 @@ def test_from_pennylane_preserves_conditional_global_phase_in_block():
         m = qml.measure(0)
         qml.cond(m, qml.GlobalPhase)(np.pi / 2, wires=[1])
     circ = from_pennylane(tape)
-    blk_phases = [b.global_phase.constant for op in circ.operations if op.name == "if_else" for b in op.blocks]
+    blk_phases = [
+        b.global_phase.constant for op in circ.operations if op.name == "if_else" for b in op.blocks
+    ]
     assert abs(circ.global_phase.constant) < 1e-12
     assert any(abs(ph + np.pi / 2) < 1e-12 for ph in blk_phases)

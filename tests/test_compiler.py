@@ -12,6 +12,7 @@ from openqml import (
     statevector,
 )
 from openqml.ir import GATES, UNITARY_GATES
+from openqml.ir.zx_opt import optimize_zx
 from tests._comparison import arrays_close
 
 
@@ -70,6 +71,14 @@ def test_symbolic_global_phase_lowering_and_inverse():
         compare_unitaries(circuit, lowered, bindings)
         combined = circuit.compose(circuit.inverse())
         compare_unitaries(combined, Circuit(3), bindings)
+
+
+def test_zx_rewrite_preserves_parameterized_nonlocal_gates():
+    theta = Parameter("theta")
+    circuit = Circuit(3).h(2).cx(2, 0).rz(theta / 2, 0).rz(theta / 2, 0).cx(2, 0).h(2)
+    optimized = optimize_zx(circuit).circuit
+    for angle in (0.17, -0.43):
+        compare_unitaries(circuit, optimized, {"theta": angle})
 
 
 def test_transformations_diagnose_invalid_basis_limits_and_measurement_inverse():

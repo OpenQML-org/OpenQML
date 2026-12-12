@@ -231,9 +231,7 @@ class BitPackedPauliTableau:
                             z_arr[ia] = za ^ xb
                             z_arr[ib] = zb ^ xa
                         elif name == "cy":
-                            s_arr[:] ^= np.bitwise_xor.reduce(
-                                xa & (zb ^ xb) & (xb ^ za), axis=0
-                            )
+                            s_arr[:] ^= np.bitwise_xor.reduce(xa & (zb ^ xb) & (xb ^ za), axis=0)
                             z_arr[ia] = za ^ xb ^ zb
                             x_arr[ib] = xb ^ xa
                             z_arr[ib] = zb ^ xa
@@ -759,9 +757,7 @@ def _affine_support_packed(circuit, wires, active_wires=None):
                 tail_m = m_rows[i + 1 :, r_w]
                 zi = z_rows[i]
                 pp = phases[i]
-                cross = (
-                    np.bitwise_count(tail_z[hits] & xi).sum(axis=1, dtype=np.uint64) & _U64_ONE
-                )
+                cross = np.bitwise_count(tail_z[hits] & xi).sum(axis=1, dtype=np.uint64) & _U64_ONE
                 tail_p[hits] = (tail_p[hits] + pp + (cross << _U64_ONE)) & _U64_THREE
                 tail_x[hits] ^= xi
                 tail_z[hits] ^= zi
@@ -800,10 +796,9 @@ def _draw_packed(
         if nz.size * (128 + width) + 32 * size > budget:
             raise ResourceError("Stabilizer count strings exceed max_memory_mb.")
         masks = m_out[:, 0]
-        parities = (
-            (np.bitwise_count(nz[:, None].astype(np.uint64) & masks[None, :]) & 1).astype(np.uint8)
-            ^ offsets_out[None, :]
-        )
+        parities = (np.bitwise_count(nz[:, None].astype(np.uint64) & masks[None, :]) & 1).astype(
+            np.uint8
+        ) ^ offsets_out[None, :]
         raw = (parities + 48).tobytes()
         counts = {}
         for idx_pos, state_idx in enumerate(nz):
@@ -858,8 +853,7 @@ def _draw_packed(
             for key in chunk_keys:
                 if (
                     key not in counts
-                    and (len(counts) + 1) * (128 + width) + chunk * (32 + 4 * width + rank)
-                    > budget
+                    and (len(counts) + 1) * (128 + width) + chunk * (32 + 4 * width + rank) > budget
                 ):
                     raise ResourceError("Stabilizer count strings exceed max_memory_mb.")
                 counts[key] = counts.get(key, 0) + 1

@@ -28,9 +28,9 @@ from typing import Any, Literal
 from ..errors import ValidationError
 
 __all__ = [
-    "HybridQuantumTransformerBlock",
-    "TorchQuantumNystromAttention",
-    "TorchUnitarySpectralSSM",
+    "HybridQuantumTransformerBlock",  # noqa: F822
+    "TorchQuantumNystromAttention",  # noqa: F822
+    "TorchUnitarySpectralSSM",  # noqa: F822
 ]
 
 _CLASS_CACHE: dict[str, type] = {}
@@ -176,9 +176,7 @@ def _build_unitary_spectral_ssm_cls() -> type:
             self.dt_min = _validate_real(dt_min, "dt_min", strictly_positive=True)
             self.dt_max = _validate_real(dt_max, "dt_max", strictly_positive=True)
             if self.dt_min > self.dt_max:
-                raise ValidationError(
-                    f"dt_min ({self.dt_min}) must be <= dt_max ({self.dt_max})."
-                )
+                raise ValidationError(f"dt_min ({self.dt_min}) must be <= dt_max ({self.dt_max}).")
             if not isinstance(bidirectional, bool):
                 raise ValidationError(
                     f"bidirectional must be a bool; got {type(bidirectional).__name__}."
@@ -250,9 +248,7 @@ def _build_unitary_spectral_ssm_cls() -> type:
         ) -> Any:
             """Allocate a zero complex recurrent state of shape ``(batch_size, d_state)``."""
             if self.bidirectional:
-                raise ValidationError(
-                    "init_state() is only supported when bidirectional=False."
-                )
+                raise ValidationError("init_state() is only supported when bidirectional=False.")
             bsz = _validate_positive_int(batch_size, "batch_size", minimum=0)
             dev = self.log_dt.device if device is None else device
             if dtype is None:
@@ -308,9 +304,9 @@ def _build_unitary_spectral_ssm_cls() -> type:
             u_t = u.transpose(1, 2).contiguous()
             u_f = torch.fft.rfft(u_t, n=n_fft, dim=-1)
             k_f = torch.fft.rfft(k_pair, n=n_fft, dim=-1)
-            h_pair = torch.fft.irfft(
-                u_f.unsqueeze(0) * k_f.unsqueeze(1), n=n_fft, dim=-1
-            )[..., :seq_len]
+            h_pair = torch.fft.irfft(u_f.unsqueeze(0) * k_f.unsqueeze(1), n=n_fft, dim=-1)[
+                ..., :seq_len
+            ]
             h_re = h_pair[0]
             h_im = h_pair[1]
 
@@ -346,7 +342,8 @@ def _build_unitary_spectral_ssm_cls() -> type:
                     )
                 if state.ndim != 2 or tuple(state.shape) != (bsz, self.d_state):
                     raise ValidationError(
-                        f"Expected state of shape ({bsz}, {self.d_state}); got {tuple(state.shape)}."
+                        f"Expected state of shape ({bsz}, {self.d_state}); got "
+                        f"{tuple(state.shape)}."
                     )
 
             out_dtype = _target_output_dtype(torch, x)
@@ -369,17 +366,14 @@ def _build_unitary_spectral_ssm_cls() -> type:
 
                 dt, gamma, omega = self._dynamics_params(backward=False, dtype=work_dtype)
                 h_re, h_im = self._fft_causal_scan(u, dt, gamma, omega, state=state)
-                y_f = (
-                    F.linear(h_re, self.c_re.to(dtype=work_dtype))
-                    - F.linear(h_im, self.c_im.to(dtype=work_dtype))
+                y_f = F.linear(h_re, self.c_re.to(dtype=work_dtype)) - F.linear(
+                    h_im, self.c_im.to(dtype=work_dtype)
                 )
 
                 if self.bidirectional:
                     dt_b, gamma_b, omega_b = self._dynamics_params(backward=True, dtype=work_dtype)
                     u_rev = torch.flip(u, dims=(1,))
-                    hb_re, hb_im = self._fft_causal_scan(
-                        u_rev, dt_b, gamma_b, omega_b, state=None
-                    )
+                    hb_re, hb_im = self._fft_causal_scan(u_rev, dt_b, gamma_b, omega_b, state=None)
                     yb_rev = F.linear(hb_re, self.c_re_bwd.to(dtype=work_dtype)) - F.linear(
                         hb_im, self.c_im_bwd.to(dtype=work_dtype)
                     )
@@ -398,9 +392,7 @@ def _build_unitary_spectral_ssm_cls() -> type:
         def step(self, x_t: Any, state: Any = None) -> tuple[Any, Any]:
             """Exact O(1)-per-token autoregressive update for ``x_t`` of shape ``(B, d_model)``."""
             if self.bidirectional:
-                raise ValidationError(
-                    "step() is only supported when bidirectional=False."
-                )
+                raise ValidationError("step() is only supported when bidirectional=False.")
             if x_t.ndim != 2 or x_t.shape[-1] != self.d_model:
                 raise ValidationError(
                     f"Expected x_t of shape (B, {self.d_model}); got {tuple(x_t.shape)}."
@@ -413,7 +405,8 @@ def _build_unitary_spectral_ssm_cls() -> type:
                     )
                 if state.ndim != 2 or tuple(state.shape) != (bsz, self.d_state):
                     raise ValidationError(
-                        f"Expected state of shape ({bsz}, {self.d_state}); got {tuple(state.shape)}."
+                        f"Expected state of shape ({bsz}, {self.d_state}); got "
+                        f"{tuple(state.shape)}."
                     )
 
             out_dtype = _target_output_dtype(torch, x_t)
@@ -598,7 +591,9 @@ def _build_quantum_nystrom_attention_cls() -> type:
             return torch.cat(outputs, dim=2)
 
         def forward(self, x: Any) -> Any:
-            """Apply linear-complexity multi-head attention to ``x`` of shape ``(B, T, d_model)``."""
+            """Apply linear-complexity multi-head attention to ``x`` of shape ``(B, T,
+            d_model)``.
+            """
             if x.ndim != 3 or x.shape[-1] != self.d_model:
                 raise ValidationError(
                     f"Expected x of shape (B, T, {self.d_model}); got {tuple(x.shape)}."
@@ -793,7 +788,8 @@ def _build_hybrid_transformer_block_cls() -> type:
                 )
             if self.mixer_type != "ssm" and (state is not None or return_state):
                 raise ValidationError(
-                    "state and return_state=True are only supported when mixer='ssm' and causal=True."
+                    "state and return_state=True are only supported when mixer='ssm' and "
+                    "causal=True."
                 )
             h = self.norm1(x)
             if self.mixer_type == "ssm":
@@ -815,9 +811,7 @@ def _build_hybrid_transformer_block_cls() -> type:
         def step(self, x_t: Any, state: Any = None) -> tuple[Any, Any]:
             """Exact O(1) autoregressive token step when ``mixer='ssm'`` and ``causal=True``."""
             if self.mixer_type != "ssm" or not self.causal:
-                raise ValidationError(
-                    "step() is only supported when mixer='ssm' and causal=True."
-                )
+                raise ValidationError("step() is only supported when mixer='ssm' and causal=True.")
             if x_t.ndim != 2 or x_t.shape[-1] != self.d_model:
                 raise ValidationError(
                     f"Expected x_t of shape (B, {self.d_model}); got {tuple(x_t.shape)}."

@@ -11,8 +11,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from openqml.errors import ValidationError
 import openqml.qml.ecosystem_jax as ej
+from openqml.errors import ValidationError
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -82,7 +82,13 @@ def test_mpo_functional_jit_vmap_and_value_and_grad(in_f: int, out_f: int) -> No
     # jax.vmap over batch axis
     vmap_fwd = jax.vmap(
         lambda xi: ej.jax_mpo_forward(
-            xi, cores, bias, in_dims=in_dims, out_dims=out_dims, in_features=in_f, out_features=out_f
+            xi,
+            cores,
+            bias,
+            in_dims=in_dims,
+            out_dims=out_dims,
+            in_features=in_f,
+            out_features=out_f,
         )
     )
     y_vmap = vmap_fwd(x)
@@ -129,9 +135,7 @@ def test_butterfly_functional_jit_vmap_and_value_and_grad(dim: int) -> None:
     assert np.allclose(np.asarray(y_vmap), np.asarray(y_ref), atol=1e-6)
 
     # Transpose recovers exact input: R^T (R x) == x
-    x_rec = ej.jax_butterfly_orthogonal_apply(
-        y_ref, angles, block_size=block_size, transpose=True
-    )
+    x_rec = ej.jax_butterfly_orthogonal_apply(y_ref, angles, block_size=block_size, transpose=True)
     assert np.allclose(np.asarray(x_rec), np.asarray(x), atol=1e-5)
 
     # jax.value_and_grad w.r.t. angles
@@ -179,9 +183,7 @@ def test_exact_numerical_parity_with_pytorch_ecosystem() -> None:
                 out_features=out_f,
             )
         )
-        w_jax = np.asarray(
-            ej.jax_mpo_dense_weight(jax_cores, in_features=in_f, out_features=out_f)
-        )
+        w_jax = np.asarray(ej.jax_mpo_dense_weight(jax_cores, in_features=in_f, out_features=out_f))
         assert np.max(np.abs(y_jax - y_pt)) < 1e-5
         assert np.max(np.abs(w_jax - w_pt)) < 1e-5
 
@@ -365,12 +367,12 @@ def test_flax_mpo_linear_and_adapters_zero_init_and_optax_training(in_f: int, ou
     base_kernel_orig = lora_vars["params"]["kernel"].copy()
     base_bias_orig = lora_vars["params"]["bias"].copy()
     ref_base_out = x @ base_kernel_orig + base_bias_orig
-    assert np.allclose(np.asarray(lora_mod.apply(lora_vars, x)), np.asarray(ref_base_out), atol=1e-5)
+    assert np.allclose(
+        np.asarray(lora_mod.apply(lora_vars, x)), np.asarray(ref_base_out), atol=1e-5
+    )
 
     # Mask weight decay on frozen base params so stop_gradient keeps base bit-for-bit fixed
-    wd_mask = {
-        "params": {k: (k not in ("kernel", "bias")) for k in lora_vars["params"]}
-    }
+    wd_mask = {"params": {k: (k not in ("kernel", "bias")) for k in lora_vars["params"]}}
     opt_lora = optax.adamw(learning_rate=2e-2, weight_decay=1e-2, mask=wd_mask)
     lora_state = opt_lora.init(lora_vars)
 
@@ -412,9 +414,7 @@ def test_flax_mpo_linear_and_adapters_zero_init_and_optax_training(in_f: int, ou
     oft_ref_out = x @ oft_kernel_orig + oft_bias_orig
     assert np.allclose(np.asarray(oft_mod.apply(oft_vars, x)), np.asarray(oft_ref_out), atol=1e-5)
 
-    oft_wd_mask = {
-        "params": {k: (k not in ("kernel", "bias")) for k in oft_vars["params"]}
-    }
+    oft_wd_mask = {"params": {k: (k not in ("kernel", "bias")) for k in oft_vars["params"]}}
     opt_oft = optax.adamw(learning_rate=5e-2, weight_decay=1e-2, mask=oft_wd_mask)
     oft_state = opt_oft.init(oft_vars)
 
@@ -459,9 +459,9 @@ def test_flax_bfloat16_compute_and_unfrozen_base_and_validation() -> None:
         assert jnp.isfinite(y).all()
         assert all(p.dtype == jnp.float32 for p in jax.tree_util.tree_leaves(variables))
 
-        grads = jax.grad(lambda p: jnp.mean(mod.apply(p, x_bf16).astype(jnp.float32) ** 2))(
-            variables
-        )
+        grads = jax.grad(
+            lambda p, mod=mod: jnp.mean(mod.apply(p, x_bf16).astype(jnp.float32) ** 2)
+        )(variables)
         assert all(jnp.isfinite(g).all() for g in jax.tree_util.tree_leaves(grads))
 
     # freeze_base=False allows gradients to flow into base kernel
@@ -500,7 +500,9 @@ def test_jax_adversarial_validation_edge_cases():
     with pytest.raises(ValidationError, match="bias length"):
         jax_mpo_forward(jnp.ones((2, 8)), cores, bias=jnp.ones((5,)), in_features=8, out_features=8)
     with pytest.raises(ValidationError, match="1D"):
-        jax_mpo_forward(jnp.ones((2, 8)), cores, bias=jnp.ones((2, 8)), in_features=8, out_features=8)
+        jax_mpo_forward(
+            jnp.ones((2, 8)), cores, bias=jnp.ones((2, 8)), in_features=8, out_features=8
+        )
 
     with pytest.raises(ValidationError, match="power of 2"):
         jax_butterfly_orthogonal_apply(jnp.ones((2, 8)), jnp.zeros((0, 2, 1)), block_size=3)
@@ -510,7 +512,11 @@ def test_jax_adversarial_validation_edge_cases():
         jax_butterfly_orthogonal_apply(jnp.ones((2, 8)), jnp.zeros((0,)))
 
     key = jax.random.PRNGKey(0)
-    for mod in (FlaxMPOLinear(out_features=4), FlaxMPOLoRALinear(out_features=4), FlaxButterflyOFTLinear(out_features=4)):
+    for mod in (
+        FlaxMPOLinear(out_features=4),
+        FlaxMPOLoRALinear(out_features=4),
+        FlaxButterflyOFTLinear(out_features=4),
+    ):
         with pytest.raises(ValidationError, match="rank >= 1"):
             mod.init(key, jnp.array(1.0))
         with pytest.raises(ValidationError, match="positive last dimension"):

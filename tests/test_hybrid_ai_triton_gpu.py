@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -75,7 +76,9 @@ def _reference_born_fidelity_attention(
     scores = tau * (ip * ip)
     if causal:
         tq, tk = q.shape[2], k.shape[2]
-        mask = torch.arange(tk, device=q.device)[None, :] <= torch.arange(tq, device=q.device)[:, None]
+        mask = (
+            torch.arange(tk, device=q.device)[None, :] <= torch.arange(tq, device=q.device)[:, None]
+        )
         scores = scores.masked_fill(~mask[None, None, :, :], -float("inf"))
     attn = torch.softmax(scores, dim=-1)
     return torch.matmul(attn, v_f)
@@ -116,14 +119,15 @@ def test_lazy_import_does_not_load_torch_or_triton() -> None:
 def test_backend_info_matches_environment() -> None:
     info = th.triton_hybrid_backend_info()
     assert info["torch_available"] is True
-    assert info["triton_available"] is True
-    if os.environ.get("TRITON_INTERPRET") == "1":
+    has_triton = importlib.util.find_spec("triton") is not None
+    assert info["triton_available"] is has_triton
+    assert info["triton_interpret"] is (os.environ.get("TRITON_INTERPRET") == "1")
+    if has_triton and info["triton_interpret"]:
         assert info["triton_interpret"] is True
         assert info["active_backend"] == "triton_interpret"
-    elif torch.cuda.is_available():
+    elif has_triton and torch.cuda.is_available():
         assert info["active_backend"] == "cuda_triton"
     else:
-        assert info["triton_interpret"] is False
         assert info["active_backend"] == "torch_fallback"
 
 
@@ -147,12 +151,16 @@ def test_butterfly_orthogonal_forward_and_inverse_parity(dim: int, block_size: i
 
     # Forward parity against ButterflyOFTLinear._apply_butterfly_orthogonal
     ref_fwd = _apply_butterfly_orthogonal(x, adapter.stage_angles, block_size, inverse=False)
-    got_fwd = th.triton_butterfly_orthogonal_apply(x, adapter.stage_angles, block_size, inverse=False)
+    got_fwd = th.triton_butterfly_orthogonal_apply(
+        x, adapter.stage_angles, block_size, inverse=False
+    )
     assert (got_fwd - ref_fwd).abs().max().item() < 1e-5
 
     # Inverse parity
     ref_inv = _apply_butterfly_orthogonal(got_fwd, adapter.stage_angles, block_size, inverse=True)
-    got_inv = th.triton_butterfly_orthogonal_apply(got_fwd, adapter.stage_angles, block_size, inverse=True)
+    got_inv = th.triton_butterfly_orthogonal_apply(
+        got_fwd, adapter.stage_angles, block_size, inverse=True
+    )
     assert (got_inv - ref_inv).abs().max().item() < 1e-5
     assert (got_inv - x).abs().max().item() < 1e-5
 
@@ -220,7 +228,9 @@ def test_butterfly_orthogonal_bfloat16() -> None:
     dim, block_size = 50, 16
     n_blocks = dim // block_size
     x = torch.randn(4, dim, dtype=torch.bfloat16, requires_grad=True)
-    stacked = (torch.randn(4, n_blocks, block_size // 2, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    stacked = (
+        torch.randn(4, n_blocks, block_size // 2, dtype=torch.bfloat16) * 0.5
+    ).requires_grad_(True)
 
     y = th.triton_butterfly_orthogonal_apply(x, stacked, block_size, inverse=False)
     assert y.dtype == torch.bfloat16
@@ -228,7 +238,10 @@ def test_butterfly_orthogonal_bfloat16() -> None:
 
     ref = _apply_butterfly_orthogonal(
         x.float(),
-        [stacked[k].float().reshape(n_blocks, block_size // (2 * (1 << k)), 1 << k) for k in range(4)],
+        [
+            stacked[k].float().reshape(n_blocks, block_size // (2 * (1 << k)), 1 << k)
+            for k in range(4)
+        ],
         block_size,
         inverse=False,
     )
@@ -236,7 +249,11 @@ def test_butterfly_orthogonal_bfloat16() -> None:
 
     y.sum().backward()
     assert x.grad is not None and x.grad.dtype == torch.bfloat16 and torch.isfinite(x.grad).all()
-    assert stacked.grad is not None and stacked.grad.dtype == torch.bfloat16 and torch.isfinite(stacked.grad).all()
+    assert (
+        stacked.grad is not None
+        and stacked.grad.dtype == torch.bfloat16
+        and torch.isfinite(stacked.grad).all()
+    )
 
 
 @pytest.mark.parametrize("use_h0", [False, True])
@@ -336,7 +353,12 @@ def test_unitary_ssm_scan_bfloat16() -> None:
     assert torch.isfinite(h_re).all() and torch.isfinite(h_im).all()
 
     ref_re, ref_im = _reference_ssm_scan(
-        u_re.detach(), u_im.detach(), lam_re.detach(), lam_im.detach(), h0_re.detach(), h0_im.detach()
+        u_re.detach(),
+        u_im.detach(),
+        lam_re.detach(),
+        lam_im.detach(),
+        h0_re.detach(),
+        h0_im.detach(),
     )
     assert (h_re.float() - ref_re).abs().max().item() < 5e-2
     assert (h_im.float() - ref_im).abs().max().item() < 5e-2
@@ -417,7 +439,9 @@ def test_born_fidelity_attention_bfloat16() -> None:
 
     out.float().sum().backward()
     for t in (q, k, v):
-        assert t.grad is not None and t.grad.dtype == torch.bfloat16 and torch.isfinite(t.grad).all()
+        assert (
+            t.grad is not None and t.grad.dtype == torch.bfloat16 and torch.isfinite(t.grad).all()
+        )
 
 
 def _reference_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -540,7 +564,9 @@ def test_rmsnorm_bfloat16_forward_and_backward(shape: tuple[int, ...]) -> None:
     eps = 1e-6
 
     x_ref = torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
-    w_ref = (torch.ones(dim, dtype=torch.bfloat16) + 0.2 * torch.randn(dim, dtype=torch.bfloat16)).requires_grad_(True)
+    w_ref = (
+        torch.ones(dim, dtype=torch.bfloat16) + 0.2 * torch.randn(dim, dtype=torch.bfloat16)
+    ).requires_grad_(True)
 
     x_got = x_ref.detach().clone().requires_grad_(True)
     w_got = w_ref.detach().clone().requires_grad_(True)

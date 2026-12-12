@@ -648,9 +648,9 @@ def _get_triton_kernels() -> dict[str, Any]:
             mask = cols < n_cols
             h = tl.load(x_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             if HAS_RESIDUAL:
-                res = tl.load(
-                    res_ptr + row_idx * stride_res_row + cols, mask=mask, other=0.0
-                ).to(tl.float32)
+                res = tl.load(res_ptr + row_idx * stride_res_row + cols, mask=mask, other=0.0).to(
+                    tl.float32
+                )
                 h = h + res
             if STORE_RESIDUAL:
                 tl.store(res_out_ptr + row_idx * stride_res_out_row + cols, h, mask=mask)
@@ -783,12 +783,8 @@ def _get_triton_kernels() -> dict[str, Any]:
                         ).to(tl.float32)
                         dx = dx + dh_out
                     tl.store(dx_ptr + row_idx * stride_dx_row + cols, dx, mask=mask)
-                    dw_prev = tl.load(
-                        dw_partial_ptr + pid * n_cols + cols, mask=mask, other=0.0
-                    )
-                    tl.store(
-                        dw_partial_ptr + pid * n_cols + cols, dw_prev + dy * x_hat, mask=mask
-                    )
+                    dw_prev = tl.load(dw_partial_ptr + pid * n_cols + cols, mask=mask, other=0.0)
+                    tl.store(dw_partial_ptr + pid * n_cols + cols, dw_prev + dy * x_hat, mask=mask)
 
     @triton.jit
     def _nf4_linear_fwd_kernel(
@@ -1146,10 +1142,7 @@ def _get_triton_kernels() -> dict[str, Any]:
 
             if STORE_STATES:
                 s_ptrs = (
-                    s_base
-                    + c_idx * stride_s_c
-                    + k_offs[:, None] * stride_s_k
-                    + v_offs[None, :]
+                    s_base + c_idx * stride_s_c + k_offs[:, None] * stride_s_k + v_offs[None, :]
                 )
                 tl.store(s_ptrs, s_state, mask=kv_mask)
                 if NORMALIZE:
@@ -1300,10 +1293,7 @@ def _get_triton_kernels() -> dict[str, Any]:
             ).to(tl.float32)
 
             s_c = tl.load(
-                s_base
-                + c_idx * stride_s_c
-                + k_offs[:, None] * stride_s_k
-                + v_offs[None, :],
+                s_base + c_idx * stride_s_c + k_offs[:, None] * stride_s_k + v_offs[None, :],
                 mask=kv_mask,
                 other=0.0,
             ).to(tl.float32)
@@ -1318,9 +1308,9 @@ def _get_triton_kernels() -> dict[str, Any]:
                 inv_den = tl.where(t_mask, 1.0 / den_c, 0.0)
                 g_num = do_c * inv_den[:, None]
                 g_den = -tl.sum(do_c * out_c, axis=1) * inv_den
-                z_c = tl.load(
-                    z_base + c_idx * stride_z_c + k_offs, mask=k_mask, other=0.0
-                ).to(tl.float32)
+                z_c = tl.load(z_base + c_idx * stride_z_c + k_offs, mask=k_mask, other=0.0).to(
+                    tl.float32
+                )
             else:
                 g_num = do_c
                 g_den = tl.zeros((BLOCK_T,), dtype=tl.float32)
@@ -1747,7 +1737,9 @@ def _get_autograd_funcs() -> dict[str, type]:
             k_3d = k.reshape(bsz * heads, seq_k, head_dim).contiguous()
             v_3d = v.reshape(bsz * heads, seq_k, head_dim).contiguous()
 
-            out_f32 = torch.empty((bsz * heads, seq_q, head_dim), device=device, dtype=torch.float32)
+            out_f32 = torch.empty(
+                (bsz * heads, seq_q, head_dim), device=device, dtype=torch.float32
+            )
             lse = torch.empty((bsz * heads, seq_q), device=device, dtype=torch.float32)
 
             block_m = 32 if seq_q >= 32 else 16
@@ -1886,7 +1878,11 @@ def _get_autograd_funcs() -> dict[str, type]:
         n_rows = int(x_2d.shape[0])
 
         has_residual = residual is not None
-        res_2d = residual.to(device=device).reshape(n_rows, n_cols).contiguous() if has_residual else x_2d
+        res_2d = (
+            residual.to(device=device).reshape(n_rows, n_cols).contiguous()
+            if has_residual
+            else x_2d
+        )
         w_f32 = weight.to(device=device, dtype=torch.float32).contiguous()
         store_dtype = _triton_store_dtype(torch, orig_dtype)
         out_2d = torch.empty((n_rows, n_cols), device=device, dtype=store_dtype)
@@ -1958,9 +1954,7 @@ def _get_autograd_funcs() -> dict[str, type]:
                 else torch.zeros((n_rows, n_cols), device=device, dtype=orig_dtype)
             )
             grad_x = dh_2d.reshape(orig_shape).to(dtype=orig_dtype) if need_dx else None
-            grad_w = (
-                torch.zeros((n_cols,), device=device, dtype=weight_dtype) if need_dw else None
-            )
+            grad_w = torch.zeros((n_cols,), device=device, dtype=weight_dtype) if need_dw else None
             grad_res = (
                 dh_2d.reshape(orig_shape).to(dtype=res_dtype)
                 if (has_residual and need_dres)
@@ -1973,9 +1967,7 @@ def _get_autograd_funcs() -> dict[str, type]:
 
         dy_2d = grad_out.reshape(n_rows, n_cols).contiguous()
         has_dh_out = grad_res_out is not None
-        dh_out_2d = (
-            grad_res_out.reshape(n_rows, n_cols).contiguous() if has_dh_out else dy_2d
-        )
+        dh_out_2d = grad_res_out.reshape(n_rows, n_cols).contiguous() if has_dh_out else dy_2d
         store_dtype = _triton_store_dtype(torch, orig_dtype)
         dx_2d = torch.empty((n_rows, n_cols), device=device, dtype=store_dtype)
 
@@ -2119,9 +2111,7 @@ def _get_autograd_funcs() -> dict[str, type]:
             return out_2d.reshape(orig_shape), h_saved.reshape(orig_shape)
 
         @staticmethod
-        def backward(
-            ctx: Any, grad_out: Any, grad_res_out: Any
-        ) -> tuple[Any, Any, None, Any]:
+        def backward(ctx: Any, grad_out: Any, grad_res_out: Any) -> tuple[Any, Any, None, Any]:
             if getattr(ctx, "empty", False):
                 (weight,) = ctx.saved_tensors
                 dev = grad_out.device if grad_out is not None else grad_res_out.device
@@ -2199,11 +2189,7 @@ def _get_autograd_funcs() -> dict[str, type]:
                 return torch.empty((*prefix_shape, out_features), device=device, dtype=orig_dtype)
 
             ctx.empty = False
-            bias_f32 = (
-                bias.to(device=device, dtype=torch.float32).contiguous()
-                if has_bias
-                else lut
-            )
+            bias_f32 = bias.to(device=device, dtype=torch.float32).contiguous() if has_bias else lut
             store_dtype = _triton_store_dtype(torch, orig_dtype)
             y_out = torch.empty((m_rows, out_features), device=device, dtype=store_dtype)
 
@@ -2290,7 +2276,9 @@ def _get_autograd_funcs() -> dict[str, type]:
                     BLOCK_N=block_n,
                     BLOCK_K=block_k,
                 )
-                dx_res = dx_out if dx_store_dtype == ctx.orig_dtype else dx_out.to(dtype=ctx.orig_dtype)
+                dx_res = (
+                    dx_out if dx_store_dtype == ctx.orig_dtype else dx_out.to(dtype=ctx.orig_dtype)
+                )
                 grad_x = dx_res.reshape(ctx.orig_shape)
 
             grad_bias = None
@@ -2368,14 +2356,10 @@ def _get_autograd_funcs() -> dict[str, type]:
             dg_store = _triton_store_dtype(torch, ctx.gate_dtype)
             du_store = _triton_store_dtype(torch, ctx.up_dtype)
             dgate_buf = (
-                torch.empty((numel,), device=device, dtype=dg_store)
-                if need_dgate
-                else dout_flat
+                torch.empty((numel,), device=device, dtype=dg_store) if need_dgate else dout_flat
             )
             dup_buf = (
-                torch.empty((numel,), device=device, dtype=du_store)
-                if need_dup
-                else dout_flat
+                torch.empty((numel,), device=device, dtype=du_store) if need_dup else dout_flat
             )
 
             block_size = 1024 if numel >= 1024 else max(64, triton.next_power_of_2(numel))
@@ -2393,12 +2377,16 @@ def _get_autograd_funcs() -> dict[str, type]:
             )
 
             grad_gate = (
-                (dgate_buf if dg_store == ctx.gate_dtype else dgate_buf.to(dtype=ctx.gate_dtype)).reshape(ctx.orig_shape)
+                (
+                    dgate_buf if dg_store == ctx.gate_dtype else dgate_buf.to(dtype=ctx.gate_dtype)
+                ).reshape(ctx.orig_shape)
                 if need_dgate
                 else None
             )
             grad_up = (
-                (dup_buf if du_store == ctx.up_dtype else dup_buf.to(dtype=ctx.up_dtype)).reshape(ctx.orig_shape)
+                (dup_buf if du_store == ctx.up_dtype else dup_buf.to(dtype=ctx.up_dtype)).reshape(
+                    ctx.orig_shape
+                )
                 if need_dup
                 else None
             )
@@ -2448,7 +2436,9 @@ def _get_autograd_funcs() -> dict[str, type]:
                 return x.clone()
 
             ctx.empty = False
-            idx_flat = expert_indices.to(device=device, dtype=torch.int64).reshape(n_rows).contiguous()
+            idx_flat = (
+                expert_indices.to(device=device, dtype=torch.int64).reshape(n_rows).contiguous()
+            )
 
             if x_was_2d:
                 x_head = x[:, :active_dim].to(dtype=torch.float32).contiguous()
@@ -2518,7 +2508,7 @@ def _get_autograd_funcs() -> dict[str, type]:
                     gx = grad_out.to(dtype=ctx.orig_dtype).clone()
                 zero_thetas = tuple(
                     torch.zeros(shape, device=grad_out.device, dtype=dtype)
-                    for shape, dtype in zip(ctx.stage_shapes, ctx.stage_dtypes)
+                    for shape, dtype in zip(ctx.stage_shapes, ctx.stage_dtypes, strict=False)
                 )
                 return (gx, None, None, None, None, *zero_thetas)
 
@@ -2544,7 +2534,12 @@ def _get_autograd_funcs() -> dict[str, type]:
             device = y_cur.device
 
             go_nk = grad_out.reshape(n_tokens, top_k, dim)
-            gy_cur = go_nk.reshape(n_rows, dim)[:, :active_dim].to(dtype=torch.float32).contiguous().clone()
+            gy_cur = (
+                go_nk.reshape(n_rows, dim)[:, :active_dim]
+                .to(dtype=torch.float32)
+                .contiguous()
+                .clone()
+            )
             x_prev = torch.empty_like(y_cur)
             gx_prev = torch.empty_like(gy_cur)
 
@@ -2767,17 +2762,23 @@ def _get_autograd_funcs() -> dict[str, type]:
 
             bsz, heads = ctx.bsz, ctx.heads
             grad_q = (
-                (dq_3d if dq_store == ctx.q_dtype else dq_3d.to(dtype=ctx.q_dtype)).reshape(bsz, heads, seq_len, head_dim_k)
+                (dq_3d if dq_store == ctx.q_dtype else dq_3d.to(dtype=ctx.q_dtype)).reshape(
+                    bsz, heads, seq_len, head_dim_k
+                )
                 if ctx.needs_input_grad[0]
                 else None
             )
             grad_k = (
-                (dk_3d if dk_store == ctx.k_dtype else dk_3d.to(dtype=ctx.k_dtype)).reshape(bsz, heads, seq_len, head_dim_k)
+                (dk_3d if dk_store == ctx.k_dtype else dk_3d.to(dtype=ctx.k_dtype)).reshape(
+                    bsz, heads, seq_len, head_dim_k
+                )
                 if ctx.needs_input_grad[1]
                 else None
             )
             grad_v = (
-                (dv_3d if dv_store == ctx.v_dtype else dv_3d.to(dtype=ctx.v_dtype)).reshape(bsz, heads, seq_len, head_dim_v)
+                (dv_3d if dv_store == ctx.v_dtype else dv_3d.to(dtype=ctx.v_dtype)).reshape(
+                    bsz, heads, seq_len, head_dim_v
+                )
                 if ctx.needs_input_grad[2]
                 else None
             )
@@ -2928,9 +2929,7 @@ def triton_butterfly_orthogonal_apply(
         fn = _get_autograd_funcs()["butterfly"]
         return fn.apply(x, b_size, inverse, *stage_tensors)
 
-    return _butterfly_orthogonal_torch_fallback(
-        torch, x, stage_tensors, b_size, inverse=inverse
-    )
+    return _butterfly_orthogonal_torch_fallback(torch, x, stage_tensors, b_size, inverse=inverse)
 
 
 def _unitary_ssm_scan_torch_fallback(
@@ -2947,7 +2946,11 @@ def _unitary_ssm_scan_torch_fallback(
     out_dtype = u_real.dtype
 
     u_re_f = u_real.float()
-    u_im_f = torch.zeros_like(u_re_f) if u_imag is None else u_imag.to(device=device, dtype=torch.float32)
+    u_im_f = (
+        torch.zeros_like(u_re_f)
+        if u_imag is None
+        else u_imag.to(device=device, dtype=torch.float32)
+    )
     lam_re_f = lam_real.to(device=device, dtype=torch.float32)
     lam_im_f = lam_imag.to(device=device, dtype=torch.float32)
 
@@ -3003,26 +3006,36 @@ def triton_unitary_ssm_scan(
         raise ValidationError("u_real must be a 3D torch.Tensor of shape (B, T, D).")
     bsz, seq_len, d_state = u_real.shape
 
-    if u_imag is not None and (not isinstance(u_imag, torch.Tensor) or tuple(u_imag.shape) != (bsz, seq_len, d_state)):
+    if u_imag is not None and (
+        not isinstance(u_imag, torch.Tensor) or tuple(u_imag.shape) != (bsz, seq_len, d_state)
+    ):
         raise ValidationError(
             f"u_imag must match u_real shape {(bsz, seq_len, d_state)}; "
             f"got {getattr(u_imag, 'shape', type(u_imag).__name__)}."
         )
     if not isinstance(lam_real, torch.Tensor) or tuple(lam_real.shape) != (d_state,):
         raise ValidationError(
-            f"lam_real must have shape ({d_state},); got {getattr(lam_real, 'shape', type(lam_real).__name__)}."
+            f"lam_real must have shape ({d_state},); got "
+            f"{getattr(lam_real, 'shape', type(lam_real).__name__)}."
         )
     if not isinstance(lam_imag, torch.Tensor) or tuple(lam_imag.shape) != (d_state,):
         raise ValidationError(
-            f"lam_imag must have shape ({d_state},); got {getattr(lam_imag, 'shape', type(lam_imag).__name__)}."
+            f"lam_imag must have shape ({d_state},); got "
+            f"{getattr(lam_imag, 'shape', type(lam_imag).__name__)}."
         )
-    if h0_real is not None and (not isinstance(h0_real, torch.Tensor) or tuple(h0_real.shape) != (bsz, d_state)):
+    if h0_real is not None and (
+        not isinstance(h0_real, torch.Tensor) or tuple(h0_real.shape) != (bsz, d_state)
+    ):
         raise ValidationError(
-            f"h0_real must have shape {(bsz, d_state)}; got {getattr(h0_real, 'shape', type(h0_real).__name__)}."
+            f"h0_real must have shape {(bsz, d_state)}; got "
+            f"{getattr(h0_real, 'shape', type(h0_real).__name__)}."
         )
-    if h0_imag is not None and (not isinstance(h0_imag, torch.Tensor) or tuple(h0_imag.shape) != (bsz, d_state)):
+    if h0_imag is not None and (
+        not isinstance(h0_imag, torch.Tensor) or tuple(h0_imag.shape) != (bsz, d_state)
+    ):
         raise ValidationError(
-            f"h0_imag must have shape {(bsz, d_state)}; got {getattr(h0_imag, 'shape', type(h0_imag).__name__)}."
+            f"h0_imag must have shape {(bsz, d_state)}; got "
+            f"{getattr(h0_imag, 'shape', type(h0_imag).__name__)}."
         )
 
     if seq_len == 0 or bsz == 0 or d_state == 0:
@@ -3115,9 +3128,7 @@ def triton_born_fidelity_attention(
             f"k shape {tuple(k.shape)} is incompatible with q shape {tuple(q.shape)}."
         )
     if v.shape != k.shape:
-        raise ValidationError(
-            f"v shape {tuple(v.shape)} must match k shape {tuple(k.shape)}."
-        )
+        raise ValidationError(f"v shape {tuple(v.shape)} must match k shape {tuple(k.shape)}.")
 
     tau_val = _validate_finite_float(tau, "tau")
     eps_val = _validate_finite_float(eps, "eps", strictly_positive=True)
@@ -3203,9 +3214,7 @@ def triton_nf4_dequantize(
         raise ValidationError(f"absmax must be a torch.Tensor; got {type(absmax).__name__}.")
     bsize = _validate_positive_int(block_size, "block_size", minimum=1)
     if quant_type not in ("nf4", "int4"):
-        raise ValidationError(
-            f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}."
-        )
+        raise ValidationError(f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}.")
 
     shape = tuple(_validate_positive_int(int(s), "orig_shape entry", minimum=0) for s in orig_shape)
     numel = int(math.prod(shape)) if shape else 1
@@ -3403,7 +3412,8 @@ def triton_nf4_linear(
 
     Args:
         x: Input tensor of shape ``(*batch, in_features)``.
-        packed_uint8: Nibble-packed ``torch.uint8`` tensor of length ``ceil(out_features * in_features / 2)``.
+        packed_uint8: Nibble-packed ``torch.uint8`` tensor of length ``ceil(out_features *
+        in_features / 2)``.
         absmax: Blockwise scale tensor of length ``ceil(out_features * in_features / block_size)``.
         out_features: Number of output features.
         in_features: Number of input features (must match ``x.shape[-1]``).
@@ -3432,9 +3442,7 @@ def triton_nf4_linear(
     k_in = _validate_positive_int(in_features, "in_features", minimum=1)
     bsize = _validate_positive_int(block_size, "block_size", minimum=1)
     if quant_type not in ("nf4", "int4"):
-        raise ValidationError(
-            f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}."
-        )
+        raise ValidationError(f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}.")
     if int(x.shape[-1]) != k_in:
         raise ValidationError(
             f"Last dimension of x ({int(x.shape[-1])}) must match in_features ({k_in})."
@@ -3529,7 +3537,8 @@ def _normalize_batched_butterfly_angles(
     if isinstance(expert_angles, torch.Tensor):
         if expert_angles.ndim != 4:
             raise ValidationError(
-                "Stacked expert_angles must have shape (depth, num_experts, num_blocks, block_size // 2); "
+                "Stacked expert_angles must have shape (depth, num_experts, num_blocks, "
+                "block_size // 2); "
                 f"got {tuple(expert_angles.shape)}."
             )
         depth = int(expert_angles.shape[0])
@@ -3538,7 +3547,8 @@ def _normalize_batched_butterfly_angles(
             raise ValidationError(f"num_experts must be >= 1; got {num_experts}.")
         if int(expert_angles.shape[2]) != n_blocks or int(expert_angles.shape[3]) != half_block:
             raise ValidationError(
-                f"Stacked expert_angles shape mismatch: expected (depth, E, {n_blocks}, {half_block}); "
+                f"Stacked expert_angles shape mismatch: expected (depth, E, {n_blocks}, "
+                f"{half_block}); "
                 f"got {tuple(expert_angles.shape)}."
             )
         return tuple(expert_angles[k] for k in range(depth)), num_experts
@@ -3573,7 +3583,8 @@ def _normalize_batched_butterfly_angles(
 
     raise ValidationError(
         "expert_angles must be a Sequence[Tensor] of shape (E, num_blocks, groups, stride) "
-        f"or a 4D Tensor (depth, E, num_blocks, block_size // 2); got {type(expert_angles).__name__}."
+        f"or a 4D Tensor (depth, E, num_blocks, block_size // 2); got "
+        f"{type(expert_angles).__name__}."
     )
 
 
@@ -3600,7 +3611,11 @@ def _batched_butterfly_torch_fallback(
     device = x.device
     idx_long = expert_indices.to(device=device, dtype=torch.long)
 
-    head = x_nk[..., :active_dim].to(dtype=torch.float32).reshape(n_tokens, top_k, n_blocks, block_size)
+    head = (
+        x_nk[..., :active_dim]
+        .to(dtype=torch.float32)
+        .reshape(n_tokens, top_k, n_blocks, block_size)
+    )
     tail = x_nk[..., active_dim:] if active_dim < dim else None
 
     stages = list(enumerate(stage_tensors))
@@ -3663,12 +3678,11 @@ def triton_batched_butterfly_apply(
     torch = _import_torch()
     if not isinstance(x, torch.Tensor) or x.ndim not in (2, 3):
         raise ValidationError(
-            f"x must be a 2D (N, D) or 3D (N, K, D) torch.Tensor; got {getattr(x, 'shape', type(x).__name__)}."
+            f"x must be a 2D (N, D) or 3D (N, K, D) torch.Tensor; got "
+            f"{getattr(x, 'shape', type(x).__name__)}."
         )
     if not isinstance(expert_indices, torch.Tensor) or expert_indices.ndim != 2:
-        raise ValidationError(
-            "expert_indices must be a 2D integer torch.Tensor of shape (N, K)."
-        )
+        raise ValidationError("expert_indices must be a 2D integer torch.Tensor of shape (N, K).")
     if expert_indices.dtype not in (
         torch.int8,
         torch.int16,
@@ -3864,9 +3878,7 @@ def triton_chunkwise_causal_attention(
 
     bsz, heads, seq_len, head_dim_k = q.shape
     if tuple(k.shape) != (bsz, heads, seq_len, head_dim_k):
-        raise ValidationError(
-            f"k shape {tuple(k.shape)} must match q shape {tuple(q.shape)}."
-        )
+        raise ValidationError(f"k shape {tuple(k.shape)} must match q shape {tuple(q.shape)}.")
     if v.shape[0] != bsz or v.shape[1] != heads or v.shape[2] != seq_len:
         raise ValidationError(
             f"v leading dimensions {tuple(v.shape[:3])} must match q {tuple(q.shape[:3])}."
@@ -3889,16 +3901,14 @@ def triton_chunkwise_causal_attention(
         raise ValidationError(f"normalize must be a bool; got {type(normalize).__name__}.")
 
     if scale is None:
-        scale_val = 1.0 if feature_map in ("none", "identity") else 1.0 / math.sqrt(float(head_dim_k))
+        scale_val = (
+            1.0 if feature_map in ("none", "identity") else 1.0 / math.sqrt(float(head_dim_k))
+        )
     else:
         scale_val = _validate_finite_float(scale, "scale")
 
     orig_dtype = q.dtype
-    if (
-        getattr(q, "is_meta", False)
-        or getattr(k, "is_meta", False)
-        or getattr(v, "is_meta", False)
-    ):
+    if getattr(q, "is_meta", False) or getattr(k, "is_meta", False) or getattr(v, "is_meta", False):
         return torch.empty((bsz, heads, seq_len, head_dim_v), device=q.device, dtype=orig_dtype)
 
     if seq_len == 0 or bsz == 0 or heads == 0:

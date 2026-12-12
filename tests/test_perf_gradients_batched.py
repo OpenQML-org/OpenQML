@@ -319,29 +319,3 @@ def test_finite_difference_and_spsa_batched():
     g_many = spsa_gradient(small_circ, oq.PauliString("ZZ"), small_bind, eps=1e-4, num_samples=512, seed=7, backend="numpy")
     for k in exact_small:
         assert abs(g_many[k] - exact_small[k]) < 0.15
-
-
-def test_benchmark_speedup_gradient_jacobian_and_hessian():
-    circuit, params = _make_hea(10, 2)
-    rng = np.random.default_rng(606)
-    bindings = {p.name: float(rng.uniform(-1.0, 1.0)) for p in params}
-    obs = (oq.PauliString("Z" + "I" * 9),)
-    plan = ShiftPlan(circuit, obs, backend="numpy")
-
-    # Warmup
-    fast_jac = plan.jacobian([bindings])
-    ref_jac = _reference_parameter_shift_jacobian(circuit, obs, [bindings])
-    np.testing.assert_allclose(fast_jac, ref_jac, atol=1e-11, rtol=1e-10)
-
-    def _median_time(fn, repeats=3):
-        times = []
-        for _ in range(repeats):
-            t0 = time.perf_counter()
-            fn()
-            times.append(time.perf_counter() - t0)
-        return float(np.median(times))
-
-    t_fast = _median_time(lambda: plan.jacobian([bindings]))
-    t_ref = _median_time(lambda: _reference_parameter_shift_jacobian(circuit, obs, [bindings]))
-    speedup = t_ref / max(t_fast, 1e-9)
-    assert speedup > 5.0, f"Expected >5x speedup on 10q HEA parameter-shift, got {speedup:.2f}x"

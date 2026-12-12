@@ -413,8 +413,8 @@ def test_fix9_dynamic_lower_to_openqasm3_inside_if_else() -> None:
 
 
 def test_semantic_diff_pauli_tier_sound_error_bound() -> None:
-    from openqml.ir.core import Circuit
     from openqml.interop.semantic_diff import semantic_diff
+    from openqml.ir.core import Circuit
 
     c1 = Circuit(1).rx(9e-9, 0)
     c2 = Circuit(1).ry(1.5e-8, 0)
@@ -434,15 +434,13 @@ def test_dynamic_lowering_oob_loop_indexing_nested_parens_and_roundtrip() -> Non
     lowerer = DynamicControlFlowLowerer()
 
     src_pos = (
-        "OPENQASM 3.0;\nqubit[2] qa;\nqubit[2] qb;\nbit[4] c;\n"
-        "for int i in [0:2] { x qa[i]; }\n"
+        "OPENQASM 3.0;\nqubit[2] qa;\nqubit[2] qb;\nbit[4] c;\nfor int i in [0:2] { x qa[i]; }\n"
     )
     with pytest.raises(ValidationError, match="out of bounds"):
         lowerer.unroll_loops(lowerer.parse_openqasm3(src_pos))
 
     src_neg = (
-        "OPENQASM 3.0;\nqubit[2] qa;\nqubit[2] qb;\nbit[4] c;\n"
-        "for int i in [-1:0] { x qb[i]; }\n"
+        "OPENQASM 3.0;\nqubit[2] qa;\nqubit[2] qb;\nbit[4] c;\nfor int i in [-1:0] { x qb[i]; }\n"
     )
     with pytest.raises(ValidationError):
         lowerer.unroll_loops(lowerer.parse_openqasm3(src_neg))
@@ -456,7 +454,9 @@ def test_dynamic_lowering_oob_loop_indexing_nested_parens_and_roundtrip() -> Non
         rt = lowerer.parse_openqasm3(qasm)
         assert rt.operations[0].name == gname
 
-    p_u = DynamicProgramIR(1, 0, operations=(DynamicOp("unitary", (0,), matrix=((0.0, 1.0), (1.0, 0.0))),))
+    p_u = DynamicProgramIR(
+        1, 0, operations=(DynamicOp("unitary", (0,), matrix=((0.0, 1.0), (1.0, 0.0))),)
+    )
     with pytest.raises(ValidationError):
         lowerer.lower_to_openqasm3(p_u)
 

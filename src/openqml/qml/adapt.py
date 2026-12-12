@@ -86,12 +86,12 @@ def _pauli_sign(pauli_string: PauliString) -> float:
     return -1.0 if float(coeff.real) < 0.0 else 1.0
 
 
-def _compile_pauli_plan(paulis: str, sign: float) -> tuple[int, tuple[slice, ...], bool, tuple[int, ...], complex]:
+def _compile_pauli_plan(
+    paulis: str, sign: float
+) -> tuple[int, tuple[slice, ...], bool, tuple[int, ...], complex]:
     """Compile a matrix-free Pauli action plan (flip slices, Z-phase strides, global phase)."""
     n = len(paulis)
-    flip_slices = tuple(
-        slice(None, None, -1) if ch in ("X", "Y") else slice(None) for ch in paulis
-    )
+    flip_slices = tuple(slice(None, None, -1) if ch in ("X", "Y") else slice(None) for ch in paulis)
     has_flip = any(ch in ("X", "Y") for ch in paulis)
     z_strides = tuple(1 << (n - 1 - q) for q, ch in enumerate(paulis) if ch in ("Z", "Y"))
     y_mod = paulis.count("Y") & 3
@@ -608,7 +608,8 @@ class AdaptQNNBuilder:
                 if self.config.use_natural_gradient and m_ops > 0:
                     psi_f = states[-1]
                     dpsi = np.empty((m_ops, psi_f.shape[0]), dtype=np.complex128)
-                    # Propagate exact tangent vectors |d_k psi> = U_m ... U_{k+1} (-i A_k) |psi_{k+1}>
+                    # Propagate exact tangent vectors |d_k psi> = U_m ... U_{k+1} (-i A_k)
+                    # |psi_{k+1}>
                     for k in range(m_ops):
                         if k > 0:
                             dpsi[:k] = _apply_pool_exp_batch(

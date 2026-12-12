@@ -446,9 +446,7 @@ def expressibility_kl(
                 s1 = _evolve_mps_canonical(circuit.bind(b1), chi)
                 s2 = _evolve_mps_canonical(circuit.bind(b2), chi)
                 ov = complex(_mps_inner_product(s1, s2))
-                fidelities[i] = float(
-                    np.clip((ov.real * ov.real) + (ov.imag * ov.imag), 0.0, 1.0)
-                )
+                fidelities[i] = float(np.clip((ov.real * ov.real) + (ov.imag * ov.imag), 0.0, 1.0))
                 mw_values[2 * i] = mps_meyer_wallach_entanglement(s1)
                 mw_values[2 * i + 1] = mps_meyer_wallach_entanglement(s2)
     else:

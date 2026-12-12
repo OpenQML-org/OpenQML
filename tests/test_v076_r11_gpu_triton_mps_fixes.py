@@ -400,7 +400,7 @@ def test_triton_fp64_ptx_preserves_scalar_precision() -> None:
 
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("Offline PTX compilation requires the JIT frontend")
-    triton = pytest.importorskip("triton", minversion="3.4")
+    pytest.importorskip("triton", minversion="3.4")
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile
 
@@ -540,7 +540,9 @@ def test_triton_linearized_kernels_and_bounds_guards() -> None:
     costate = torch.randn(1, 4, dtype=torch.complex128)
     u = torch.tensor([[0.0, 1.0j], [-1.0j, 0.0]], dtype=torch.complex128).conj()
     s_out, c_out, grads = tk.launch_adjoint_vjp_tape(psi, costate, [1], [1], [[0]], [u])
-    assert torch.isfinite(s_out).all() and torch.isfinite(c_out).all() and torch.isfinite(grads).all()
+    assert (
+        torch.isfinite(s_out).all() and torch.isfinite(c_out).all() and torch.isfinite(grads).all()
+    )
 
     # 3. Zero-dim fidelity batch returns zeros, not uninitialized memory
     zero_fid = tk.launch_state_density_fidelity_batch(
@@ -597,7 +599,9 @@ def test_triton_linearized_kernels_and_bounds_guards() -> None:
         (tk.launch_generalized_amplitude_damping_density_1q, (rho, 0, 0.2, 0.3)),
     ):
         r_out = fn(*args)
-        assert torch.allclose(torch.trace(r_out).real, torch.tensor(1.0, dtype=torch.float64), atol=1e-12)
+        assert torch.allclose(
+            torch.trace(r_out).real, torch.tensor(1.0, dtype=torch.float64), atol=1e-12
+        )
 
     cost = tk.launch_ising_cost_diag(
         torch.tensor([[0.0, 0.5], [0.5, 0.0]], dtype=torch.float64),

@@ -152,9 +152,9 @@ def _randomized_hmt_svd_2d(
     if m <= n:
         # Sketch row space from the left: Y = A^H @ Omega_l -> (n, r)
         if is_complex:
-            omega = (
-                gen.standard_normal((m, r)) + 1j * gen.standard_normal((m, r))
-            ).astype(dt, copy=False)
+            omega = (gen.standard_normal((m, r)) + 1j * gen.standard_normal((m, r))).astype(
+                dt, copy=False
+            )
             y = a.conj().T @ omega
         else:
             omega = gen.standard_normal((m, r)).astype(dt, copy=False)
@@ -172,9 +172,9 @@ def _randomized_hmt_svd_2d(
 
     # Sketch column space from the right: Y = A @ Omega -> (m, r)
     if is_complex:
-        omega = (
-            gen.standard_normal((n, r)) + 1j * gen.standard_normal((n, r))
-        ).astype(dt, copy=False)
+        omega = (gen.standard_normal((n, r)) + 1j * gen.standard_normal((n, r))).astype(
+            dt, copy=False
+        )
     else:
         omega = gen.standard_normal((n, r)).astype(dt, copy=False)
     y = a @ omega
@@ -229,7 +229,11 @@ def _svd_truncate_matrix(
     a = np.asarray(mat, dtype=dt)
     k_min = min(m, n)
 
-    if method == "randomized" and max_rank is not None and (max_rank + oversampling) * 3 <= k_min * 2:
+    if (
+        method == "randomized"
+        and max_rank is not None
+        and (max_rank + oversampling) * 3 <= k_min * 2
+    ):
         frob_sq = float(np.real(np.vdot(a, a)))
         u, s, vh = _randomized_hmt_svd_2d(
             a,
@@ -629,9 +633,9 @@ class TensorTrainOperator:
         for idx in range(1, n):
             core = self.cores[idx]  # (chi_l, d_o, d_i, chi_r)
             chi_l, d_o, d_i, chi_r = core.shape
-            tmp = (mat.reshape(dim_out * dim_in, chi_l) @ core.reshape(chi_l, d_o * d_i * chi_r)).reshape(
-                dim_out, dim_in, d_o, d_i, chi_r
-            )
+            tmp = (
+                mat.reshape(dim_out * dim_in, chi_l) @ core.reshape(chi_l, d_o * d_i * chi_r)
+            ).reshape(dim_out, dim_in, d_o, d_i, chi_r)
             tmp = np.transpose(tmp, (0, 2, 1, 3, 4))
             dim_out *= d_o
             dim_in *= d_i
@@ -838,9 +842,7 @@ def tt_eval(
         for i in range(n):
             val_i = int(idx[i])
             if val_i < 0 or val_i >= phys[i]:
-                raise ValidationError(
-                    f"Index {val_i} at site {i} out of range [0, {phys[i] - 1}]."
-                )
+                raise ValidationError(f"Index {val_i} at site {i} out of range [0, {phys[i] - 1}].")
         v = tt.cores[0][0, int(idx[0]), :]
         for i in range(1, n):
             v = v @ tt.cores[i][:, int(idx[i]), :]
@@ -1153,9 +1155,7 @@ def tt_compress(
     if not math.isfinite(cutoff) or cutoff < 0:
         raise ValidationError("cutoff must be finite and non-negative.")
     if method not in ("svd", "exact", "randomized"):
-        raise ValidationError(
-            f"method must be 'svd', 'exact', or 'randomized', got {method!r}."
-        )
+        raise ValidationError(f"method must be 'svd', 'exact', or 'randomized', got {method!r}.")
 
     n = tt.n_sites
     if n == 1:
@@ -1398,7 +1398,19 @@ def _apply_two_site_heff_prepared(
     theta: np.ndarray,
 ) -> np.ndarray:
     """Apply pre-transposed 2-site H_eff factors to theta via 4 contiguous BLAS GEMMs."""
-    a, b, k, f, c, g, h, d, i_dim, j, e = dims[0], dims[1], dims[2], dims[3], dims[4], dims[5], dims[6], dims[7], dims[8], dims[9], theta.shape[3]
+    a, b, k, f, c, g, h, d, i_dim, j, e = (
+        dims[0],
+        dims[1],
+        dims[2],
+        dims[3],
+        dims[4],
+        dims[5],
+        dims[6],
+        dims[7],
+        dims[8],
+        dims[9],
+        theta.shape[3],
+    )
     th_c = theta if theta.flags.c_contiguous else np.ascontiguousarray(theta)
     # Step 1: L(a*b, k) @ theta(k, c*d*e) -> (a, b, c, d, e)
     t1 = (L_mat @ th_c.reshape(k, c * d * e)).reshape(a, b, c, d, e)
@@ -1830,7 +1842,8 @@ def mpo_mps_src_contract(
             t2_mat = np.transpose(t2, (0, 2, 1, 3)).reshape(d_l * chi_l, full_right)
             r_cur = (t2_mat @ omega_t).reshape(d_l, chi_l, r_k)
 
-        # Normalize right environment (invariant for column space of Y_k; prevents overflow/underflow)
+        # Normalize right environment (invariant for column space of Y_k; prevents
+        # overflow/underflow)
         r_norm = float(np.linalg.norm(r_cur))
         if r_norm > 0.0:
             r_cur = r_cur / r_norm

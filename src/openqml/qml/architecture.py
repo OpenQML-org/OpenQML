@@ -5,12 +5,12 @@ Framework adapters own tensors and autodiff; execution adapters own hardware.
 Increasing active depth changes execution, never the allocated parameter tree.
 """
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from functools import lru_cache
 import hashlib
 import json
 import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from functools import lru_cache
 from types import MappingProxyType
 
 import numpy as np
@@ -18,7 +18,7 @@ import numpy as np
 from ..compute._tensor_train import TensorTrainPlan
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError
-from ..ir.core import Operation, OperationBuffer, _ZERO_PHASE, _spawn_circuit, integer
+from ..ir.core import _ZERO_PHASE, Operation, OperationBuffer, _spawn_circuit, integer
 from ..ir.observables import PauliString
 from ..ir.parameters import Expression, _make_param_expr, real
 from ..sim.dense import _TensorOps
@@ -48,7 +48,9 @@ _VALID_CELL_KINDS = frozenset(
 )
 _ENCODING_V2_KINDS = frozenset({"qcnn", "multiscale"})
 _PROJECTION_POLICIES = frozenset({"auto", "dense", "tensor-train"})
-_NATIVE_EXECUTION_MODES = frozenset({"auto", "pauli", "pauli-transfer", "planned", "tensor-network"})
+_NATIVE_EXECUTION_MODES = frozenset(
+    {"auto", "pauli", "pauli-transfer", "planned", "tensor-network"}
+)
 _READOUT_POOLING_MODES = frozenset({"none", "mean", "sum", "first", "pair-invariant"})
 _INPUT_LIFT_MODES = frozenset({"none", "graph-pairs"})
 _INITIALIZERS = frozenset({"normal", "zeros", "ones", "quantum"})
@@ -94,7 +96,9 @@ def _make_circuit_fast(num_qubits: int, ops: list, param_names: tuple[str, ...])
     return circuit
 
 
-def _make_layer_spec_fast(circuit, inputs: tuple[str, ...], weights: tuple[str, ...], observables: tuple):
+def _make_layer_spec_fast(
+    circuit, inputs: tuple[str, ...], weights: tuple[str, ...], observables: tuple
+):
     spec = _layer_spec_new(LayerSpec)
     _obj_setattr(spec, "circuit", circuit)
     _obj_setattr(spec, "input_parameters", inputs)
@@ -849,7 +853,9 @@ class HybridArchitecture:
             if self.operators.implementation.terminal and depth > 1:
                 raise ValidationError("A probability readout must be the final network operator.")
             if self.input_lift == "graph-pairs" and self.operators.kind != "pair-graph":
-                raise ValidationError("graph-pairs uses pair-graph first, then pair/pointwise blocks.")
+                raise ValidationError(
+                    "graph-pairs uses pair-graph first, then pair/pointwise blocks."
+                )
         else:
             operators = tuple(self.operators)
             if len(operators) != depth or any(not isinstance(o, OperatorSpec) for o in operators):
@@ -857,12 +863,16 @@ class HybridArchitecture:
             last_idx = depth - 1
             for index, op in enumerate(operators):
                 if op.implementation.terminal and index != last_idx:
-                    raise ValidationError("A probability readout must be the final network operator.")
+                    raise ValidationError(
+                        "A probability readout must be the final network operator."
+                    )
             if self.input_lift == "graph-pairs" and (
                 operators[0].kind != "pair-graph"
                 or any(o.kind not in _GRAPH_PAIR_OPS for o in operators)
             ):
-                raise ValidationError("graph-pairs uses pair-graph first, then pair/pointwise blocks.")
+                raise ValidationError(
+                    "graph-pairs uses pair-graph first, then pair/pointwise blocks."
+                )
 
         _obj_setattr(self, "operators", operators)
         _obj_setattr(self, "operator_specs", operators)
@@ -930,13 +940,17 @@ class HybridArchitecture:
                     n_el = d0 * d1
                 else:
                     norm_shape = tuple(
-                        v if type(v) is int and v >= min_dim else integer(v, "parameter dimension", min_dim)
+                        v
+                        if type(v) is int and v >= min_dim
+                        else integer(v, "parameter dimension", min_dim)
                         for v in shape
                     )
                     n_el = math.prod(norm_shape)
             else:
                 norm_shape = tuple(
-                    v if type(v) is int and v >= min_dim else integer(v, "parameter dimension", min_dim)
+                    v
+                    if type(v) is int and v >= min_dim
+                    else integer(v, "parameter dimension", min_dim)
                     for v in shape
                 )
                 n_el = math.prod(norm_shape)
@@ -1450,7 +1464,9 @@ class HybridArchitecture:
         self.validate_parameters(parameters)
         depth = self.active(active_depth)
         state = {} if state is None else state
-        if not isinstance(state, Mapping) or (state and not self._stateful_blocks.issuperset(state)):
+        if not isinstance(state, Mapping) or (
+            state and not self._stateful_blocks.issuperset(state)
+        ):
             raise ValidationError("State must map stateful block names to density carries.")
         next_states = dict(state)
         inputs, context, metadata = input_metadata(inputs, self.input_features)

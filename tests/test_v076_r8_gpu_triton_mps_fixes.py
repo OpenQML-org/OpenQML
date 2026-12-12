@@ -451,7 +451,9 @@ def test_mps_layer_no_grad_hvp_empty_vmap_and_cuda_graph_guard():
         hv = layer.hvp(x, v)
         hess = layer.hessian(x)
     assert hv.shape == layer.weights.shape and torch.isfinite(hv).all()
-    assert hess.shape == (layer.weights.numel(), layer.weights.numel()) and torch.isfinite(hess).all()
+    assert (
+        hess.shape == (layer.weights.numel(), layer.weights.numel()) and torch.isfinite(hess).all()
+    )
 
     # Empty vmap batch_size == 0 preserves autograd graph and backward()
     x_empty = torch.empty((0, 2), dtype=torch.float64, requires_grad=True)
@@ -490,7 +492,9 @@ def test_torch_interfaces_autocast_fp64_and_device_validation():
     assert y64.dtype == torch.float64
 
     # ChannelLayer preserves complex128 under bfloat16 autocast and validates device
-    ch = ChannelLayer(QuantumChannelPlan(memory_qubits=1, environment_qubits=1, depth=1), dtype=torch.float32)
+    ch = ChannelLayer(
+        QuantumChannelPlan(memory_qubits=1, environment_qubits=1, depth=1), dtype=torch.float32
+    )
     rho = torch.tensor([[1.0, 0.0], [0.0, 0.0]], dtype=torch.complex128)
     ctrl = torch.tensor([0.3], dtype=torch.float32)
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):

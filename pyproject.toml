@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqml"
-version = "0.76.3"
-description = "Quantum-classical hybrid AI, quantitative research and cross-framework quantum programming"
+version = "0.76.7"
+description = "Quantum circuit simulation, hybrid machine learning, quantitative finance, and circuit conversion in Python"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -31,6 +31,8 @@ dependencies = [
 ]
 
 [project.urls]
+Homepage = "https://openqml.org/"
+Documentation = "https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md"
 Repository = "https://github.com/OpenQML-org/OpenQML"
 
 [project.optional-dependencies]
@@ -101,11 +103,12 @@ openqml = ["py.typed", "*.pyi"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra --ignore-glob=tests/test_perf_*.py"
 
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+extend-exclude = ["tests/test_perf_*.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

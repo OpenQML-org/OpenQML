@@ -168,7 +168,7 @@ def _redistribution(labels, old, new, hardware):
     changes = 0
     sharded_old = 0
     sharded_new = 0
-    for a, b in zip(old, new):
+    for a, b in zip(old, new, strict=False):
         a_in = a is not None and a in label_set
         if a_in:
             sharded_old += 1
@@ -353,7 +353,7 @@ def _plan_graph(graph, bits, hardware, budget, beam_width, max_layouts, charge, 
                     bytes_a = 0
                 else:
                     changes_a = 0
-                    for oa, na in zip(live_a, new_a):
+                    for oa, na in zip(live_a, new_a, strict=False):
                         if oa != na and oa in la_set:
                             changes_a += 1
                     if changes_a:
@@ -369,7 +369,7 @@ def _plan_graph(graph, bits, hardware, budget, beam_width, max_layouts, charge, 
                     bytes_b = 0
                 else:
                     changes_b = 0
-                    for ob, nb in zip(live_b, new_b):
+                    for ob, nb in zip(live_b, new_b, strict=False):
                         if ob != nb and ob in lb_set:
                             changes_b += 1
                     if changes_b:
@@ -789,15 +789,9 @@ def _build_step_meta(layout, la, lb, shared):
     local_k = 1 << (len(k) - sum(x in shared_set for x in layout_set))
     local_b = 1 << (len(b) - sum(x in lb_free_set for x in layout_set))
 
-    left_mat_kind = tuple(
-        0 if x in la_free_set else 1 if x in shared_set else -1 for x in layout
-    )
-    right_mat_kind = tuple(
-        0 if x in shared_set else 1 if x in lb_free_set else -1 for x in layout
-    )
-    out_mat_kind = tuple(
-        0 if x in la_free_set else 1 if x in lb_free_set else -1 for x in layout
-    )
+    left_mat_kind = tuple(0 if x in la_free_set else 1 if x in shared_set else -1 for x in layout)
+    right_mat_kind = tuple(0 if x in shared_set else 1 if x in lb_free_set else -1 for x in layout)
+    out_mat_kind = tuple(0 if x in la_free_set else 1 if x in lb_free_set else -1 for x in layout)
     local_out_modes = tuple(1 if x in layout_set else 2 for x in out)
     full_out_modes = (2,) * len(out)
 
@@ -862,14 +856,10 @@ class _DTensorExecutor:
     def _placements(self, labels, layout, prefix):
         rep = self._rep
         get_shard = self._get_shard
-        return tuple(
-            get_shard(prefix + labels.index(x)) if x in labels else rep for x in layout
-        )
+        return tuple(get_shard(prefix + labels.index(x)) if x in labels else rep for x in layout)
 
     def input(self, value, labels):
-        return self.tensor_type.from_local(
-            value, self.mesh, self._replicated_list, run_check=False
-        )
+        return self.tensor_type.from_local(value, self.mesh, self._replicated_list, run_check=False)
 
     def _matrix_fast(
         self,
@@ -972,9 +962,7 @@ class _DTensorExecutor:
         # Complete reductions before changing shape; a partial local result
         # must not be reinterpreted as an independently replicated value.
         val_placements = tuple(value.placements)
-        placements = tuple(
-            get_shard(p.dim) if p.is_shard() else rep for p in val_placements
-        )
+        placements = tuple(get_shard(p.dim) if p.is_shard() else rep for p in val_placements)
         if val_placements != placements:
             value = value.redistribute(placements=placements)
         if len(shape) == 1:
@@ -983,9 +971,7 @@ class _DTensorExecutor:
         local = local.reshape(tuple(shape) + tuple(local.shape[-2:]))
         full_shape = tuple(shape) + tuple(value.shape[-2:])
         n_batch = len(shape)
-        expanded = tuple(
-            get_shard(n_batch + p.dim - 1) if p.is_shard() else p for p in placements
-        )
+        expanded = tuple(get_shard(n_batch + p.dim - 1) if p.is_shard() else p for p in placements)
         return self.tensor_type.from_local(
             local,
             self.mesh,
@@ -1039,7 +1025,9 @@ class _DTensorExecutor:
             l_prefix = ll.ndim - n_la
             r_prefix = lr.ndim - n_lb
             if not left_perm_is_id:
-                ll = ll.permute(tuple(range(l_prefix)) + tuple(l_prefix + i for i in left_mode_perm))
+                ll = ll.permute(
+                    tuple(range(l_prefix)) + tuple(l_prefix + i for i in left_mode_perm)
+                )
             ll = ll.reshape(tuple(ll.shape[:l_prefix]) + (dim_a, dim_k))
             if not right_perm_is_id:
                 lr = lr.permute(
@@ -1089,9 +1077,7 @@ class _DTensorExecutor:
         local = value.to_local(grad_placements=placements)
         local = local.reshape(tuple(local.shape[:prefix]) + local_out_modes)
         if not out_perm_is_id:
-            local = local.permute(
-                tuple(range(prefix)) + tuple(prefix + i for i in out_mode_perm)
-            )
+            local = local.permute(tuple(range(prefix)) + tuple(prefix + i for i in out_mode_perm))
         shape = tuple(value.shape[:prefix]) + full_out_modes
         return self.tensor_type.from_local(
             local,

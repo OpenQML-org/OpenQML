@@ -335,11 +335,16 @@ def test_external_vjp_skips_frozen_parameters():
 
 def test_unified_executor_torch_jax_wide_clbits_and_bridge_jax_vmap():
     import math
+
     import jax
     import jax.numpy as jnp
     import numpy as np
+
     from openqml import Circuit, Parameter, PauliString
-    from openqml.interop.hybrid_bridge import UniversalHybridBridge, compile_and_certify_hardware_topology
+    from openqml.interop.hybrid_bridge import (
+        UniversalHybridBridge,
+        compile_and_certify_hardware_topology,
+    )
     from openqml.interop.unified_executor import UnifiedExecutionSession
 
     c = Circuit(1).h(0)
@@ -353,12 +358,16 @@ def test_unified_executor_torch_jax_wide_clbits_and_bridge_jax_vmap():
 
     wide = UnifiedExecutionSession(backend="numpy").run(
         Circuit(2, num_clbits=64).h(0).cx(0, 1).measure(0, 0).measure(1, 63),
-        mode="sampler", shots=16, seed=0,
+        mode="sampler",
+        shots=16,
+        seed=0,
     )
     assert sum(wide.counts.values()) == 16 and wide.probabilities is None
 
     c3 = Circuit(3, num_clbits=2, global_phase=0.4).h(0).ccx(0, 1, 2)
-    cert = compile_and_certify_hardware_topology(c3, PauliString("ZII"), coupling_edges=[(0, 1), (1, 2)])
+    cert = compile_and_certify_hardware_topology(
+        c3, PauliString("ZII"), coupling_edges=[(0, 1), (1, 2)]
+    )
     assert cert.passed is True
     assert cert.max_abs_error < 1e-6
     assert "bit[2]" in cert.qasm3_routed
@@ -366,16 +375,20 @@ def test_unified_executor_torch_jax_wide_clbits_and_bridge_jax_vmap():
 
     th = Parameter("th")
     jf = UniversalHybridBridge(Circuit(1).ry(th, 0), PauliString("Z")).to_jax_callable()
-    grads = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(jf)(x))))(jnp.array([[0.3], [0.7]], dtype=jnp.float32))
+    grads = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(jf)(x))))(
+        jnp.array([[0.3], [0.7]], dtype=jnp.float32)
+    )
     assert np.allclose(np.asarray(grads), [[-math.sin(0.3)], [-math.sin(0.7)]], atol=1e-4)
-    v_bf16, g_bf16 = jax.jit(jax.value_and_grad(lambda p: jf(p)))(jnp.array([0.7], dtype=jnp.bfloat16))
+    v_bf16, g_bf16 = jax.jit(jax.value_and_grad(lambda p: jf(p)))(
+        jnp.array([0.7], dtype=jnp.bfloat16)
+    )
     assert v_bf16.dtype == jnp.bfloat16 and g_bf16.dtype == jnp.bfloat16
 
     n_wide = 22
     cw = Circuit(n_wide)
     for q in range(n_wide):
         cw = cw.ry(Parameter(f"w{q}"), q)
-    rep = UniversalHybridBridge(cw, PauliString("Z" + "I" * (n_wide - 1)), backend="mps").quantum_fisher_report(
-        np.full(n_wide, 0.2)
-    )
+    rep = UniversalHybridBridge(
+        cw, PauliString("Z" + "I" * (n_wide - 1)), backend="mps"
+    ).quantum_fisher_report(np.full(n_wide, 0.2))
     assert rep["qfim"].shape == (n_wide, n_wide) and rep["cfim"] is None

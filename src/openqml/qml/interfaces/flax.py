@@ -104,9 +104,7 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
             raise ValidationError("Use a LayerCheckpoint and boolean allow_cast.")
         req_dtype = jnp.dtype(self.dtype)
         param_dtype = (
-            jnp.float32
-            if req_dtype in {jnp.dtype("float16"), jnp.dtype("bfloat16")}
-            else req_dtype
+            jnp.float32 if req_dtype in {jnp.dtype("float16"), jnp.dtype("bfloat16")} else req_dtype
         )
         if not allow_cast and jnp.dtype(param_dtype).name != checkpoint.dtype:
             raise ValidationError("Checkpoint precision differs; set allow_cast=True explicitly.")

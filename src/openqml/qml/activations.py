@@ -365,7 +365,9 @@ class QuantumSwiGLU:
             g_pre = arr_s @ self.w_gate
             silu_g = g_pre * self._sigmoid(g_pre)
             up = arr_s @ self.w_up
-            q_mod = 1.0 + self.quantum_modulation * np.cos((arr_s if max_abs > 1e250 else arr) @ self.w_phase)
+            q_mod = 1.0 + self.quantum_modulation * np.cos(
+                (arr_s if max_abs > 1e250 else arr) @ self.w_phase
+            )
             hidden = silu_g * up * q_mod
             out = hidden @ self.w_down
             if scale > 1e150:

@@ -83,9 +83,7 @@ _DIAG_1Q_GATES = frozenset({"z", "s", "sdg", "t", "tdg", "rz", "p"})
 _ZERO_SKIP_1P_GATES = frozenset(
     {"rx", "ry", "rz", "p", "cp", "crx", "cry", "crz", "rxx", "ryy", "rzz"}
 )
-_Z_COMMUTING_GATES = frozenset(
-    {"z", "s", "sdg", "t", "tdg", "rz", "p", "cz", "cp", "crz", "rzz"}
-)
+_Z_COMMUTING_GATES = frozenset({"z", "s", "sdg", "t", "tdg", "rz", "p", "cz", "cp", "crz", "rzz"})
 _X_COMMUTING_GATES = frozenset({"x", "sx", "sxdg", "rx", "rxx"})
 _Y_COMMUTING_GATES = frozenset({"y", "ry", "ryy"})
 _CTRL_TARGET_COMMUTE: dict[str, str | None] = {
@@ -745,7 +743,9 @@ class TensorNetworkSimulator:
         resolved: Mapping[str, object],
         bra_bits: Mapping[int, int],
     ) -> tuple[list[np.ndarray], list[tuple[str, ...]], dict[str, int], complex]:
-        """Build an amplitude tensor network with 1q fusion, 2q absorption, and boundary contraction."""
+        """Build an amplitude tensor network with 1q fusion, 2q absorption, and boundary
+        contraction.
+        """
         dtype = self.dtype
         ops = self._tensor_ops
         init_vec: dict[int, np.ndarray | None] = {q: self._ket0 for q in active_qubits}
@@ -1008,7 +1008,9 @@ class TensorNetworkSimulator:
             return [], [], {}, 1.0 + 0.0j
 
         init_vec: dict[int, np.ndarray | None] = {q: self._ket0 for q in range(num_qubits)}
-        pending_diag: dict[int, tuple[complex, complex] | None] = {q: None for q in range(num_qubits)}
+        pending_diag: dict[int, tuple[complex, complex] | None] = {
+            q: None for q in range(num_qubits)
+        }
         pending_mat: dict[int, np.ndarray | None] = {q: None for q in range(num_qubits)}
         wire_edge: dict[int, str | None] = {q: None for q in range(num_qubits)}
         last_tid: dict[int, int] = {}
@@ -1503,14 +1505,28 @@ class TensorNetworkSimulator:
                     p1 = pure_pauli.get(q1) if in1 else None
                     if (not in0 or p0 is not None) and (not in1 or p1 is not None):
                         if (
-                            (name in _Z_COMMUTING_GATES and (not in0 or p0 == "Z") and (not in1 or p1 == "Z"))
-                            or (name in _X_COMMUTING_GATES and (not in0 or p0 == "X") and (not in1 or p1 == "X"))
-                            or (name in _Y_COMMUTING_GATES and (not in0 or p0 == "Y") and (not in1 or p1 == "Y"))
+                            (
+                                name in _Z_COMMUTING_GATES
+                                and (not in0 or p0 == "Z")
+                                and (not in1 or p1 == "Z")
+                            )
+                            or (
+                                name in _X_COMMUTING_GATES
+                                and (not in0 or p0 == "X")
+                                and (not in1 or p1 == "X")
+                            )
+                            or (
+                                name in _Y_COMMUTING_GATES
+                                and (not in0 or p0 == "Y")
+                                and (not in1 or p1 == "Y")
+                            )
                         ):
                             continue
                         if name in _CTRL_TARGET_COMMUTE:
                             tp = _CTRL_TARGET_COMMUTE[name]
-                            if (not in0 or p0 == "Z") and (not in1 or (tp is not None and p1 == tp)):
+                            if (not in0 or p0 == "Z") and (
+                                not in1 or (tp is not None and p1 == tp)
+                            ):
                                 continue
                     pure_pauli.pop(q0, None)
                     pure_pauli.pop(q1, None)
@@ -1533,9 +1549,7 @@ class TensorNetworkSimulator:
                     target_p = _CTRL_TARGET_COMMUTE[name]
                     ctrl_qs = qubits[:-1]
                     tgt_q = qubits[-1]
-                    if all(
-                        (c not in active or pure_pauli.get(c) == "Z") for c in ctrl_qs
-                    ) and (
+                    if all((c not in active or pure_pauli.get(c) == "Z") for c in ctrl_qs) and (
                         tgt_q not in active
                         or (target_p is not None and pure_pauli.get(tgt_q) == target_p)
                     ):

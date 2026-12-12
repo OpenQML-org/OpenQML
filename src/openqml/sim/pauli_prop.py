@@ -266,9 +266,7 @@ def _cliff_swap_inplace(cur: dict[tuple[int, int], float], b_ab: int) -> None:
             cur[new_k] = v
 
 
-def _cliff_cx_inplace(
-    cur: dict[tuple[int, int], float], bc: int, bt: int
-) -> list[tuple[int, int]]:
+def _cliff_cx_inplace(cur: dict[tuple[int, int], float], bc: int, bt: int) -> list[tuple[int, int]]:
     moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
     append = moved.append
     for k, v in cur.items():
@@ -606,10 +604,7 @@ def _rot_generic_inplace(
                 nx = gx ^ px
                 nz = gz ^ pz
                 exp = (
-                    g_y
-                    + (px & pz).bit_count()
-                    + 2 * (gz & px).bit_count()
-                    - (nx & nz).bit_count()
+                    g_y + (px & pz).bit_count() + 2 * (gz & px).bit_count() - (nx & nz).bit_count()
                 ) & 3
                 # Since {G, P} = 0, G*P = (+i if exp==1 else -i) * (G^P),
                 # so i * G * P = (-1 if exp==1 else +1) * (G^P).
@@ -635,10 +630,7 @@ def _rot_generic_inplace(
             nx = gx ^ px
             nz = gz ^ pz
             exp = (
-                g_y
-                + (px & pz).bit_count()
-                + 2 * (gz & px).bit_count()
-                - (nx & nz).bit_count()
+                g_y + (px & pz).bit_count() + 2 * (gz & px).bit_count() - (nx & nz).bit_count()
             ) & 3
             sign_s = s_ang if (exp & 2) else -s_ang
             kp = (nx, nz)
@@ -1016,7 +1008,9 @@ class PauliPropagationPlan:
 
         for name, bit_or_mask, qmask, extra, params in self._compiled_ops:
             if name == "unsupported":
-                raise ValidationError(f"PauliPropagationPlan does not support gate {bit_or_mask!r}.")
+                raise ValidationError(
+                    f"PauliPropagationPlan does not support gate {bit_or_mask!r}."
+                )
             if not cur:
                 break
             # O(1) lightcone skip: every term in `cur` is I on all qubits of this gate.

@@ -17,11 +17,11 @@ from ..autodiff.adjoint import (
     _apply_obs_spec_into,
     _costate_fast,
     _expectations_from_state,
-    _forward as _adjoint_forward,
-    _reverse as _adjoint_reverse,
     _reverse_multi_observable_numpy,
     adjoint_vjp,
 )
+from ..autodiff.adjoint import _forward as _adjoint_forward
+from ..autodiff.adjoint import _reverse as _adjoint_reverse
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 from ..ir.observables import (
@@ -369,9 +369,7 @@ def _get_hybrid_bridge_adjoint_fn():
                 cot = go_np[None, :] if is_scalar else go_np
             else:
                 cot = np.asarray(go_np, dtype=np.float64).reshape(batch_size, 1)
-            grad_in_np = bridge._vjp_from_state(
-                ctx.columns, ctx.state, cot, batch_size, "adjoint"
-            )
+            grad_in_np = bridge._vjp_from_state(ctx.columns, ctx.state, cot, batch_size, "adjoint")
             if is_scalar:
                 grad_in_np = grad_in_np[0]
             grad_tensor = _float64_numpy_to_torch_tensor(
@@ -1011,19 +1009,6 @@ class UniversalHybridBridge:
         grad = self._gradient_columns(columns, batch_size, method)
         return vals, grad
 
-    def _value_and_grad_array(
-        self, arr: np.ndarray, *, method: str = "adjoint"
-    ) -> tuple[np.ndarray, np.ndarray]:
-        columns, batch_size, is_scalar = self._prepare_batch(arr)
-        val, grad = self._forward_and_gradient_columns(columns, batch_size, method)
-        if self._multi_observable:
-            if is_scalar:
-                return val[0], grad[0]
-            return val, grad
-        if is_scalar:
-            return np.asarray(val[0, 0], dtype=np.float64), grad[0, 0]
-        return val[:, 0], grad[:, 0, :]
-
     def forward(
         self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]
     ) -> float | np.ndarray:
@@ -1319,11 +1304,7 @@ class UniversalHybridBridge:
         def _jax_fn(params):
             arr = jnp.asarray(params)
             orig_dtype = arr.dtype if jnp.issubdtype(arr.dtype, jnp.floating) else jnp.float32
-            cb_dtype = (
-                jnp.float64
-                if orig_dtype == jnp.dtype("float64")
-                else jnp.float32
-            )
+            cb_dtype = jnp.float64 if orig_dtype == jnp.dtype("float64") else jnp.float32
             arr_cb = arr.astype(cb_dtype)
             lead = arr_cb.shape[:-1]
             shape = lead + (n_obs,) if is_multi else lead
@@ -1359,11 +1340,7 @@ class UniversalHybridBridge:
         def _bwd(res, g_out):
             arr = res
             orig_dtype = arr.dtype
-            cb_dtype = (
-                jnp.float64
-                if orig_dtype == jnp.dtype("float64")
-                else jnp.float32
-            )
+            cb_dtype = jnp.float64 if orig_dtype == jnp.dtype("float64") else jnp.float32
             arr_cb = arr.astype(cb_dtype)
             g_arr = jnp.asarray(g_out, dtype=cb_dtype)
             out_shape = jax.ShapeDtypeStruct(arr_cb.shape, cb_dtype)
@@ -3375,9 +3352,7 @@ class UniversalHybridBridge:
         if batch_size == 0:
             val_shape = (0, self._n_obs) if self._multi_observable else (0,)
             grad_shape = (
-                (0, self._n_obs, self._n_params)
-                if self._multi_observable
-                else (0, self._n_params)
+                (0, self._n_obs, self._n_params) if self._multi_observable else (0, self._n_params)
             )
             return np.empty(val_shape, dtype=np.float64), np.empty(grad_shape, dtype=np.float64)
 
@@ -4239,8 +4214,29 @@ def compile_and_certify_hardware_topology(
             routing_src,
             basis=frozenset(
                 {
-                    "id", "x", "y", "z", "h", "s", "sdg", "t", "tdg", "sx", "sxdg",
-                    "rx", "ry", "rz", "p", "u", "cx", "cy", "cz", "swap", "rxx", "ryy", "rzz",
+                    "id",
+                    "x",
+                    "y",
+                    "z",
+                    "h",
+                    "s",
+                    "sdg",
+                    "t",
+                    "tdg",
+                    "sx",
+                    "sxdg",
+                    "rx",
+                    "ry",
+                    "rz",
+                    "p",
+                    "u",
+                    "cx",
+                    "cy",
+                    "cz",
+                    "swap",
+                    "rxx",
+                    "ryy",
+                    "rzz",
                 }
             ),
         )

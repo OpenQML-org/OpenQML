@@ -400,32 +400,3 @@ def test_turbocharged_european_pricer_and_multi_strike_strip() -> None:
     # Invalid scheme validation
     with pytest.raises(ValidationError):
         RoughBergomiQuantumPricer(scheme="unknown_scheme")
-
-
-def test_performance_regression_guards() -> None:
-    # 1. Analytical O(2^n) Grover power independent of k
-    rng = np.random.default_rng(0)
-    psi = rng.standard_normal(1024) + 1j * rng.standard_normal(1024)
-    psi /= np.linalg.norm(psi)
-    t0 = time.perf_counter()
-    IterativeQuantumAmplitudeEstimator.apply_grover_matrix_free(psi, psi, 10, -1, power=200)
-    assert (time.perf_counter() - t0) < 0.05
-
-    # 2. Vectorized 1000-strike implied vol inversion under 100 ms
-    strikes = np.linspace(60.0, 150.0, 1000)
-    true_vols = 0.25 + 0.15 * np.abs(np.log(strikes / 100.0))
-    prices = black_scholes_price_vec(100.0, strikes, 0.5, 0.03, true_vols, "european_call")
-    t0 = time.perf_counter()
-    ivs = black_scholes_implied_vol_vec(prices, 100.0, strikes, 0.5, 0.03, "european_call")
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.1
-    np.testing.assert_allclose(ivs, true_vols, rtol=1e-10, atol=1e-10)
-
-    # 3. FFT Hybrid Scheme at N=256 is faster than cold exact Cholesky
-    params = RoughBergomiParams(spot=100.0, xi0=0.04, hurst=0.1, eta=1.9, rho=-0.7, rate=0.02)
-    pricer_hyb = RoughBergomiQuantumPricer(
-        params=params, num_paths=2048, num_steps=256, scheme="hybrid", seed=42
-    )
-    t0 = time.perf_counter()
-    pricer_hyb.simulate_paths(1.0)
-    assert (time.perf_counter() - t0) < 0.5

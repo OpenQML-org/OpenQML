@@ -272,7 +272,9 @@ def _should_materialize_mpo(
     in_features: int,
     out_features: int,
 ) -> bool:
-    """Select between compact dense materialization + BLAS ``F.linear`` and factorized contraction."""
+    """Select between compact dense materialization + BLAS ``F.linear`` and factorized
+    contraction.
+    """
     if n_rows <= 0 or in_features * out_features > _MPO_MATERIALIZE_MAX_ELEMENTS:
         return False
     flops_a, flops_b = _estimate_mpo_contraction_flops(
@@ -365,7 +367,9 @@ def _contract_mpo_forward_materialize(
     interleaved_shape: tuple[int, ...] | None = None,
     perm: tuple[int, ...] | None = None,
 ) -> Any:
-    """Materialize compact MPO cores into ``(out_features, in_features)`` and run BLAS ``F.linear``."""
+    """Materialize compact MPO cores into ``(out_features, in_features)`` and run BLAS
+    ``F.linear``.
+    """
     _, _, F = _import_torch()
     weight = _materialize_mpo_weight(
         cores,
@@ -446,7 +450,9 @@ def _materialize_mpo_weight(
     interleaved_shape: tuple[int, ...] | None = None,
     perm: tuple[int, ...] | None = None,
 ) -> Any:
-    """Materialize the dense ``(out_features, in_features)`` weight matrix via a 2D BLAS ``mm`` chain."""
+    """Materialize the dense ``(out_features, in_features)`` weight matrix via a 2D BLAS ``mm``
+    chain.
+    """
     torch, _, _ = _import_torch()
     target_dtype = cores[0].dtype if dtype is None else dtype
     target_device = cores[0].device if device is None else device
@@ -653,9 +659,7 @@ def _build_mpo_linear_cls() -> type:
             self._interleaved_shape = tuple(
                 d for pair in zip(self.out_dims, self.in_dims, strict=True) for d in pair
             )
-            self._materialize_perm = tuple(range(0, 2 * modes, 2)) + tuple(
-                range(1, 2 * modes, 2)
-            )
+            self._materialize_perm = tuple(range(0, 2 * modes, 2)) + tuple(range(1, 2 * modes, 2))
 
             target_std = (1.0 / math.sqrt(float(self.in_features))) ** (1.0 / float(modes))
             cores = []
@@ -672,9 +676,7 @@ def _build_mpo_linear_cls() -> type:
                 cores.append(nn.Parameter(t))
             self.cores = nn.ParameterList(cores)
             if bias:
-                self.bias = nn.Parameter(
-                    torch.zeros(self.out_features, device=device, dtype=dtype)
-                )
+                self.bias = nn.Parameter(torch.zeros(self.out_features, device=device, dtype=dtype))
             else:
                 self.register_parameter("bias", None)
             self.relative_frobenius_error: float | None = None
@@ -819,7 +821,8 @@ def _build_mpo_lora_linear_cls() -> type:
             super().__init__()
             if not isinstance(base_layer, nn.Linear):
                 raise ValidationError(
-                    f"MPOLoRALinear requires a torch.nn.Linear base_layer; got {type(base_layer).__name__}."
+                    f"MPOLoRALinear requires a torch.nn.Linear base_layer; got "
+                    f"{type(base_layer).__name__}."
                 )
             self.bond_dim = _validate_positive_int(bond_dim, "bond_dim")
             self.alpha = _validate_finite_float(alpha, "alpha")
@@ -846,9 +849,7 @@ def _build_mpo_lora_linear_cls() -> type:
             self._interleaved_shape = tuple(
                 d for pair in zip(self.out_dims, self.in_dims, strict=True) for d in pair
             )
-            self._materialize_perm = tuple(range(0, 2 * modes, 2)) + tuple(
-                range(1, 2 * modes, 2)
-            )
+            self._materialize_perm = tuple(range(0, 2 * modes, 2)) + tuple(range(1, 2 * modes, 2))
             self.scaling = float(self.alpha) / float(self.bond_dim)
             self._has_dropout = drop_p > 0.0
             self.dropout = nn.Dropout(p=drop_p) if self._has_dropout else nn.Identity()
@@ -980,13 +981,12 @@ def _build_butterfly_oft_linear_cls() -> type:
             super().__init__()
             if not isinstance(base_layer, nn.Linear):
                 raise ValidationError(
-                    f"ButterflyOFTLinear requires a torch.nn.Linear base_layer; got {type(base_layer).__name__}."
+                    f"ButterflyOFTLinear requires a torch.nn.Linear base_layer; got "
+                    f"{type(base_layer).__name__}."
                 )
             req_block = _validate_positive_int(block_size, "block_size", minimum=2)
             if req_block & (req_block - 1) != 0:
-                raise ValidationError(
-                    f"block_size must be a power of 2 >= 2; got {req_block}."
-                )
+                raise ValidationError(f"block_size must be a power of 2 >= 2; got {req_block}.")
 
             self.base_layer = base_layer
             if freeze_base:
@@ -1014,9 +1014,7 @@ def _build_butterfly_oft_linear_cls() -> type:
                 else:
                     eff_depth = 0
             self.depth = eff_depth
-            self.num_blocks = (
-                self.out_features // self.block_size if self.block_size >= 2 else 0
-            )
+            self.num_blocks = self.out_features // self.block_size if self.block_size >= 2 else 0
             self.merged = False
             self._merged_angles: tuple[Any, ...] | None = None
 
@@ -1058,7 +1056,9 @@ def _build_butterfly_oft_linear_cls() -> type:
                     inverse=False,
                 ).transpose(-1, -2)
                 active_dim = self.num_blocks * self.block_size
-                mat = torch.zeros((self.out_features, self.out_features), device=device, dtype=dtype)
+                mat = torch.zeros(
+                    (self.out_features, self.out_features), device=device, dtype=dtype
+                )
                 idx = torch.arange(self.num_blocks, device=device)
                 mat_blocks = mat[:active_dim, :active_dim].view(
                     self.num_blocks, self.block_size, self.num_blocks, self.block_size
@@ -1075,15 +1075,15 @@ def _build_butterfly_oft_linear_cls() -> type:
             ).T.contiguous()
 
         def merge(self) -> None:
-            """Fold ``R(theta)`` into ``base_layer.weight`` in-place in ``O(d_out * d_in * log B)``."""
+            """Fold ``R(theta)`` into ``base_layer.weight`` in-place in ``O(d_out *
+            d_in * log B)``.
+            """
             if self.merged:
                 return
             with torch.no_grad():
                 angles = tuple(p.detach().clone() for p in self.stage_angles)
                 w_t = self.base_layer.weight.T
-                rot_t = _apply_butterfly_orthogonal(
-                    w_t, angles, self.block_size, inverse=False
-                )
+                rot_t = _apply_butterfly_orthogonal(w_t, angles, self.block_size, inverse=False)
                 self.base_layer.weight.copy_(rot_t.T)
             self._merged_angles = angles
             self.merged = True
@@ -1093,11 +1093,11 @@ def _build_butterfly_oft_linear_cls() -> type:
             if not self.merged:
                 return
             with torch.no_grad():
-                angles = self._merged_angles if self._merged_angles is not None else self.stage_angles
-                w_t = self.base_layer.weight.T
-                unrot_t = _apply_butterfly_orthogonal(
-                    w_t, angles, self.block_size, inverse=True
+                angles = (
+                    self._merged_angles if self._merged_angles is not None else self.stage_angles
                 )
+                w_t = self.base_layer.weight.T
+                unrot_t = _apply_butterfly_orthogonal(w_t, angles, self.block_size, inverse=True)
                 self.base_layer.weight.copy_(unrot_t.T)
             self._merged_angles = None
             self.merged = False
@@ -1210,9 +1210,7 @@ class QuantumAdapterConfig:
             raise ValidationError(f"dropout must be in [0, 1); got {drop_f}.")
         blk = _validate_positive_int(self.butterfly_block_size, "butterfly_block_size", minimum=2)
         if blk & (blk - 1) != 0:
-            raise ValidationError(
-                f"butterfly_block_size must be a power of 2 >= 2; got {blk}."
-            )
+            raise ValidationError(f"butterfly_block_size must be a power of 2 >= 2; got {blk}.")
         if self.butterfly_depth is not None:
             _validate_positive_int(self.butterfly_depth, "butterfly_depth", minimum=1)
 
@@ -1433,7 +1431,8 @@ def load_adapter_state_dict(
         src = state_dict[key]
         if tuple(target.shape) != tuple(src.shape):
             raise ValidationError(
-                f"Shape mismatch for adapter tensor {key!r}: expected {tuple(target.shape)}, got {tuple(src.shape)}."
+                f"Shape mismatch for adapter tensor {key!r}: expected {tuple(target.shape)}, got "
+                f"{tuple(src.shape)}."
             )
 
     merged_adapters = [
@@ -1511,7 +1510,8 @@ def load_quantum_adapter(
         raise ValidationError(f"Malformed adapter_config.json in {in_dir}: {exc}.") from exc
     if not isinstance(meta, dict):
         raise ValidationError(
-            f"adapter_config.json in {in_dir} must contain a JSON object; got {type(meta).__name__}."
+            f"adapter_config.json in {in_dir} must contain a JSON object; got "
+            f"{type(meta).__name__}."
         )
 
     weights_name = meta.get("weights_file", "adapter_model.pt")

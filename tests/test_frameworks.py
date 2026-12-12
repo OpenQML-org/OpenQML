@@ -254,33 +254,50 @@ def test_flax_mixed_precision_jit_init_mps_hvp_and_kfac_kl_clip():
     import numpy as np
     import pytest
     import torch
+
     from openqml import Circuit, Parameter, PauliString
-    from openqml.errors import ValidationError
-    from openqml.qml.interfaces.flax import DataReuploadingLayer, MPSQuantumLayer as FlaxMPS, QuantumLayer as FlaxQL
-    from openqml.qml.mps_layer import MPSQuantumLayer
+    from openqml.qml.interfaces.flax import DataReuploadingLayer
+    from openqml.qml.interfaces.flax import MPSQuantumLayer as FlaxMPS
+    from openqml.qml.interfaces.flax import QuantumLayer as FlaxQL
+    from openqml.qml.mps_layer import MPSQuantumLayer, build_mps_brickwall_circuit
     from openqml.qml.training import KroneckerQuantumNaturalGradient
 
-    from openqml.qml.mps_layer import build_mps_brickwall_circuit
     mc, in_p, w_p = build_mps_brickwall_circuit(4, depth=2, input_dim=2)
     m1 = FlaxMPS(
-        circuit=mc, observables=(PauliString("ZIII"),),
-        input_parameters=tuple(in_p), weight_parameters=tuple(w_p),
+        circuit=mc,
+        observables=(PauliString("ZIII"),),
+        input_parameters=tuple(in_p),
+        weight_parameters=tuple(w_p),
         init_strategy="identity_block",
     )
     v1 = jax.jit(m1.init)(jax.random.PRNGKey(0), jnp.ones((2, 2)))
     assert m1.apply(v1, jnp.ones((2, 2))).shape[0] == 2
 
-    m2 = DataReuploadingLayer(num_qubits=3, input_dim=2, num_layers=2, init_strategy="identity_block")
+    m2 = DataReuploadingLayer(
+        num_qubits=3, input_dim=2, num_layers=2, init_strategy="identity_block"
+    )
     v2 = jax.jit(m2.init)(jax.random.PRNGKey(1), jnp.ones((2, 2)))
     assert m2.apply(v2, jnp.ones((2, 2))).shape[0] == 2
 
     x0, w0 = Parameter("x0"), Parameter("w0")
     c = Circuit(2).ry(x0, 0).rx(w0, 1).cx(0, 1)
-    fl_fp32 = FlaxQL(circuit=c, observables=(PauliString("ZI"),), input_parameters=("x0",), weight_parameters=("w0",), dtype=jnp.float32)
+    fl_fp32 = FlaxQL(
+        circuit=c,
+        observables=(PauliString("ZI"),),
+        input_parameters=("x0",),
+        weight_parameters=("w0",),
+        dtype=jnp.float32,
+    )
     vars_fp32 = fl_fp32.init(jax.random.PRNGKey(0), jnp.array([[0.3]], dtype=jnp.float32))
     assert fl_fp32.apply(vars_fp32, jnp.array([[0.3]], dtype=jnp.bfloat16)).dtype == jnp.bfloat16
 
-    fl_bf = FlaxQL(circuit=c, observables=(PauliString("ZI"),), input_parameters=("x0",), weight_parameters=("w0",), dtype=jnp.bfloat16)
+    fl_bf = FlaxQL(
+        circuit=c,
+        observables=(PauliString("ZI"),),
+        input_parameters=("x0",),
+        weight_parameters=("w0",),
+        dtype=jnp.bfloat16,
+    )
     vars_bf = fl_bf.init(jax.random.PRNGKey(0), jnp.array([[0.3]], dtype=jnp.bfloat16))
     assert vars_bf["params"]["weights"].dtype == jnp.float32
     assert fl_bf.apply(vars_bf, jnp.array([[0.3]], dtype=jnp.bfloat16)).dtype == jnp.bfloat16

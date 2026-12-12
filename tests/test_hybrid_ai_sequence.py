@@ -12,10 +12,10 @@ import pytest
 from openqml.errors import ValidationError
 
 torch = pytest.importorskip("torch")
-import torch.nn as nn
+import torch.nn as nn  # noqa: E402
 
-from openqml.qml import ecosystem_sequence
-from openqml.qml.ecosystem_sequence import (
+from openqml.qml import ecosystem_sequence  # noqa: E402
+from openqml.qml.ecosystem_sequence import (  # noqa: E402
     HybridQuantumTransformerBlock,
     TorchQuantumNystromAttention,
     TorchUnitarySpectralSSM,
@@ -243,9 +243,7 @@ def test_unitary_ssm_bfloat16_amp_and_torch_compile() -> None:
 @pytest.mark.parametrize("seq_len", [8, 32, 64])
 def test_nystrom_attention_shapes_and_gradients(causal: bool, seq_len: int) -> None:
     torch.manual_seed(23)
-    attn = TorchQuantumNystromAttention(
-        d_model=32, num_heads=4, num_landmarks=16, causal=causal
-    )
+    attn = TorchQuantumNystromAttention(d_model=32, num_heads=4, num_landmarks=16, causal=causal)
     x = torch.randn(2, seq_len, 32, requires_grad=True)
     y = attn(x)
     assert y.shape == (2, seq_len, 32)
@@ -275,9 +273,7 @@ def test_nystrom_attention_causal_zero_leakage(seq_len: int, split: int) -> None
 @pytest.mark.parametrize("causal", [False, True])
 def test_nystrom_attention_long_sequence_and_amp_compile(causal: bool) -> None:
     torch.manual_seed(31)
-    attn = TorchQuantumNystromAttention(
-        d_model=64, num_heads=8, num_landmarks=32, causal=causal
-    )
+    attn = TorchQuantumNystromAttention(d_model=64, num_heads=8, num_landmarks=32, causal=causal)
     x_long = torch.randn(2, 512, 64)
     y_long = attn(x_long)
     assert y_long.shape == (2, 512, 64)
@@ -366,9 +362,7 @@ def test_hybrid_block_mpo_parameter_compression() -> None:
     block_mpo = HybridQuantumTransformerBlock(
         d_model=64, mixer="ssm", ffn="mpo", ffn_mult=4, mpo_bond_dim=4
     )
-    block_std = HybridQuantumTransformerBlock(
-        d_model=64, mixer="ssm", ffn="standard", ffn_mult=4
-    )
+    block_std = HybridQuantumTransformerBlock(d_model=64, mixer="ssm", ffn="standard", ffn_mult=4)
     params_mpo = sum(p.numel() for p in block_mpo.parameters())
     params_std = sum(p.numel() for p in block_std.parameters())
     assert params_mpo < params_std

@@ -34,9 +34,7 @@ from typing import Any, Literal
 
 from ..errors import MissingDependencyError, ValidationError
 from .ecosystem import (
-    _MPO_MATERIALIZE_MAX_ELEMENTS,
     _auto_mode_count,
-    _contract_mpo_forward,
     _materialize_mpo_weight,
     _mpo_bond_schedule,
     factorize_dimension,
@@ -45,8 +43,8 @@ from .ecosystem import (
 QuantType = Literal["nf4", "int4"]
 
 __all__ = [
-    "MPOQuantizedLoRALinear",
-    "QuantumButterflyMoE",
+    "MPOQuantizedLoRALinear",  # noqa: F822
+    "QuantumButterflyMoE",  # noqa: F822
     "QuantumSpectralReport",
     "analyze_hybrid_model",
     "dequantize_nf4_blockwise",
@@ -313,7 +311,9 @@ def dequantize_nf4_blockwise(
             f"packed_uint8 must be a torch.Tensor; got {type(packed_uint8).__name__}."
         )
     if packed_uint8.dtype != torch.uint8:
-        raise ValidationError(f"packed_uint8 must have dtype torch.uint8; got {packed_uint8.dtype}.")
+        raise ValidationError(
+            f"packed_uint8 must have dtype torch.uint8; got {packed_uint8.dtype}."
+        )
     if not isinstance(absmax, torch.Tensor):
         raise ValidationError(f"absmax must be a torch.Tensor; got {type(absmax).__name__}.")
     bsize = _validate_positive_int(block_size, "block_size", minimum=1)
@@ -718,9 +718,7 @@ def _build_expert_butterfly_matrices(
         r1 = view[..., 1, :, :]
         y0 = c * r0 - s * r1
         y1 = s * r0 + c * r1
-        rot = torch.stack((y0, y1), dim=-3).reshape(
-            num_experts, num_blocks, block_size, block_size
-        )
+        rot = torch.stack((y0, y1), dim=-3).reshape(num_experts, num_blocks, block_size, block_size)
     return rot
 
 
@@ -778,7 +776,12 @@ def _apply_butterfly_moe_grouped_bmm(
     )
     flat_e = idx_flat.reshape(-1)
     flat_w = weights_flat.to(dtype=h_head.dtype).reshape(-1)
-    tok_ids = torch.arange(n_tokens, device=h_head.device).unsqueeze(1).expand(n_tokens, top_k).reshape(-1)
+    tok_ids = (
+        torch.arange(n_tokens, device=h_head.device)
+        .unsqueeze(1)
+        .expand(n_tokens, top_k)
+        .reshape(-1)
+    )
     order = torch.argsort(flat_e, stable=False)
     sorted_e = flat_e[order]
     sorted_tok = tok_ids[order]
@@ -817,7 +820,12 @@ def _apply_butterfly_moe_grouped_stages(
     active_dim = num_blocks * block_size
     flat_e = idx_flat.reshape(-1)
     flat_w = weights_flat.to(dtype=h_head.dtype).reshape(-1)
-    tok_ids = torch.arange(n_tokens, device=h_head.device).unsqueeze(1).expand(n_tokens, top_k).reshape(-1)
+    tok_ids = (
+        torch.arange(n_tokens, device=h_head.device)
+        .unsqueeze(1)
+        .expand(n_tokens, top_k)
+        .reshape(-1)
+    )
     order = torch.argsort(flat_e, stable=False)
     sorted_e = flat_e[order]
     sorted_tok = tok_ids[order]
@@ -897,9 +905,7 @@ def _build_mpo_quantized_lora_linear_cls() -> type:
             self.dropout_p = drop_p
             self.block_size = _validate_positive_int(block_size, "block_size", minimum=1)
             if quant_type not in ("nf4", "int4"):
-                raise ValidationError(
-                    f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}."
-                )
+                raise ValidationError(f"quant_type must be 'nf4' or 'int4'; got {quant_type!r}.")
             self.quant_type: QuantType = quant_type
             self._compute_dtype = torch.float32 if compute_dtype is None else compute_dtype
 
@@ -1020,9 +1026,8 @@ def _build_mpo_quantized_lora_linear_cls() -> type:
             shape = self._weight_shape
             if getattr(self.qweight, "is_meta", False):
                 return torch.empty(shape, device=self.qweight.device, dtype=target_dtype)
-            if (
-                not getattr(torch.compiler, "is_compiling", lambda: False)()
-                and (self.qweight.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")
+            if not getattr(torch.compiler, "is_compiling", lambda: False)() and (
+                self.qweight.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"
             ):
                 from ._triton_hybrid import _should_use_triton, triton_nf4_dequantize
 
@@ -1079,7 +1084,9 @@ def _build_mpo_quantized_lora_linear_cls() -> type:
                 )
                 linear.weight.copy_(w_merged)
                 if self.base_bias is not None and linear.bias is not None:
-                    linear.bias.copy_(self.base_bias.to(device=w_merged.device, dtype=w_merged.dtype))
+                    linear.bias.copy_(
+                        self.base_bias.to(device=w_merged.device, dtype=w_merged.dtype)
+                    )
             return linear
 
         def memory_footprint_bytes(self) -> dict[str, int | float]:
@@ -1219,9 +1226,7 @@ def _build_quantum_butterfly_moe_cls() -> type:
             self.ffn_mult = _validate_positive_int(ffn_mult, "ffn_mult")
             req_block = _validate_positive_int(block_size, "block_size", minimum=2)
             if req_block & (req_block - 1) != 0:
-                raise ValidationError(
-                    f"block_size must be a power of 2 >= 2; got {req_block}."
-                )
+                raise ValidationError(f"block_size must be a power of 2 >= 2; got {req_block}.")
             drop_p = _validate_real(dropout, "dropout", minimum=0.0, maximum_exclusive=1.0)
             self.dropout_p = drop_p
             self.router_jitter = _validate_real(router_jitter, "router_jitter", minimum=0.0)
@@ -1261,13 +1266,9 @@ def _build_quantum_butterfly_moe_cls() -> type:
             """Compare parameter count against an equivalent dense ``num_experts`` SwiGLU MoE."""
             router_params = int(self.router.weight.numel())
             shared_base_params = int(
-                self.w_gate.weight.numel()
-                + self.w_up.weight.numel()
-                + self.w_down.weight.numel()
+                self.w_gate.weight.numel() + self.w_up.weight.numel() + self.w_down.weight.numel()
             )
-            expert_butterfly_params = int(
-                sum(p.numel() for exp in self.expert_angles for p in exp)
-            )
+            expert_butterfly_params = int(sum(p.numel() for exp in self.expert_angles for p in exp))
             actual_params = router_params + shared_base_params + expert_butterfly_params
             dense_moe_params = router_params + self.num_experts * shared_base_params
             return {
@@ -1314,9 +1315,9 @@ def _build_quantum_butterfly_moe_cls() -> type:
                 one_hot = F.one_hot(idx_flat, num_classes=self.num_experts).float()
                 f_e = one_hot.sum(dim=(0, 1)) / float(n_tokens * self.top_k)
             else:
-                f_e = torch.bincount(
-                    idx_flat.reshape(-1), minlength=self.num_experts
-                ).to(dtype=probs_flat.dtype) / float(n_tokens * self.top_k)
+                f_e = torch.bincount(idx_flat.reshape(-1), minlength=self.num_experts).to(
+                    dtype=probs_flat.dtype
+                ) / float(n_tokens * self.top_k)
             p_e = probs_flat.mean(dim=0)
             aux_loss = float(self.num_experts) * torch.sum(f_e * p_e)
 

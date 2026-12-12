@@ -248,7 +248,7 @@ def _decode_pauli_masks(x_mask: int, z_mask: int, n: int) -> tuple[str, tuple[in
     append_part = parts.append
     active = []
     extend_active = active.extend
-    for xi, zi, mi, st in zip(xb, zb, mb, stables):
+    for xi, zi, mi, st in zip(xb, zb, mb, stables, strict=False):
         append_part(nib[((xi & 0xF) << 4) | (zi & 0xF)])
         append_part(nib[(xi & 0xF0) | (zi >> 4)])
         if mi:

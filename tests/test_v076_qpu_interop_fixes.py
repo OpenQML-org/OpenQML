@@ -292,6 +292,7 @@ def test_pennylane_nested_conditional_and_max_depth() -> None:
 
 def test_qasm_roundtrip_wraps_unexpected_errors_as_conversion_error() -> None:
     from unittest.mock import patch
+
     from openqml.interop import qasm_roundtrip as qr
 
     c = Circuit(1).h(0)

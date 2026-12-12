@@ -19,8 +19,6 @@ from typing import Any
 
 import numpy as np
 
-_MPS_HVP_EPS: contextvars.ContextVar[float] = contextvars.ContextVar("_MPS_HVP_EPS", default=1e-4)
-
 from ..compute.kernel import _torch_capturing
 from ..errors import MissingDependencyError, NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit
@@ -34,6 +32,8 @@ from ..sim._mps import (
     mps_fubini_study_metric,
 )
 from .init_strategies import gaussian_small_angle_init, identity_block_init
+
+_MPS_HVP_EPS: contextvars.ContextVar[float] = contextvars.ContextVar("_MPS_HVP_EPS", default=1e-4)
 
 
 def _validate_positive_int(val: Any, name: str) -> int:
@@ -111,7 +111,9 @@ _PAULI_2X2: dict[str, np.ndarray] = {
 
 
 def _b_apply_1q(site: np.ndarray, mat: np.ndarray, *, in_place: bool = False) -> np.ndarray:
-    """Apply a 1-qubit gate matrix ``(2, 2)`` or batched ``(B, 2, 2)`` to site ``(B, cl, 2, cr)``."""
+    """Apply a 1-qubit gate matrix ``(2, 2)`` or batched ``(B, 2, 2)`` to site ``(B,
+    cl, 2, cr)``.
+    """
     if mat.ndim == 2:
         m01 = mat[0, 1]
         m10 = mat[1, 0]
@@ -204,7 +206,9 @@ def _b_move_center(sites: list[np.ndarray], center: int, target: int) -> None:
             sites[q] = np.ascontiguousarray(q_mat).reshape(b_sz, cl, 2, new_r)
             nxt = sites[q + 1]
             nr = nxt.shape[3]
-            sites[q + 1] = np.matmul(r_mat, nxt.reshape(b_sz, cr, 2 * nr)).reshape(b_sz, new_r, 2, nr)
+            sites[q + 1] = np.matmul(r_mat, nxt.reshape(b_sz, cr, 2 * nr)).reshape(
+                b_sz, new_r, 2, nr
+            )
     elif center > target:
         for q in range(center, target, -1):
             s = sites[q]
@@ -251,9 +255,7 @@ def _b_two_site(
         if not np.isfinite(block).all():
             raise NumericalError("Compute input or result is not finite.")
         if rows <= cols:
-            u = np.broadcast_to(
-                np.eye(rows, dtype=np.complex128), (b_sz, rows, rows)
-            ).copy()
+            u = np.broadcast_to(np.eye(rows, dtype=np.complex128), (b_sz, rows, rows)).copy()
             rem = block
         else:
             try:
@@ -282,7 +284,9 @@ def _b_two_site(
         if normalize:
             kept_norm = np.linalg.norm(kept, axis=1, keepdims=True)
             if not np.all(np.isfinite(kept_norm)) or np.any(kept_norm <= 0.0):
-                raise NumericalError("MPS SVD singular values collapsed to non-finite or zero norm.")
+                raise NumericalError(
+                    "MPS SVD singular values collapsed to non-finite or zero norm."
+                )
             scaled = kept / kept_norm
         else:
             scaled = kept
@@ -330,7 +334,9 @@ def _b_mps_compress(sites: list[np.ndarray], max_bond: int) -> list[np.ndarray]:
             sites[q] = np.ascontiguousarray(q_mat).reshape(b_sz, cl, 2, keep)
             nxt = sites[q + 1]
             nr = nxt.shape[3]
-            sites[q + 1] = np.matmul(r_mat, nxt.reshape(b_sz, cr, 2 * nr)).reshape(b_sz, keep, 2, nr)
+            sites[q + 1] = np.matmul(r_mat, nxt.reshape(b_sz, cr, 2 * nr)).reshape(
+                b_sz, keep, 2, nr
+            )
         else:
             u, sv, vh = np.linalg.svd(s.reshape(b_sz, cl * 2, cr), full_matrices=False)
             keep = min(max_bond, sv.shape[1])
@@ -357,9 +363,9 @@ def _b_gram_envs(
         ks = ket_sites[q]
         bl, _, br = bs.shape[1], bs.shape[2], bs.shape[3]
         kl, _, kr = ks.shape[1], ks.shape[2], ks.shape[3]
-        tmp = np.matmul(
-            cur_l.transpose(0, 2, 1), np.conj(bs).reshape(b_sz, bl, 2 * br)
-        ).reshape(b_sz, kl * 2, br)
+        tmp = np.matmul(cur_l.transpose(0, 2, 1), np.conj(bs).reshape(b_sz, bl, 2 * br)).reshape(
+            b_sz, kl * 2, br
+        )
         cur_l = np.matmul(tmp.transpose(0, 2, 1), ks.reshape(b_sz, kl * 2, kr))
         left_envs[q + 1] = cur_l
     cur_r = unit
@@ -381,7 +387,9 @@ def _b_read_observables(
     *,
     factor: float = 1.0,
 ) -> np.ndarray:
-    """Evaluate ``factor * Re(<bra|O_m|ket>)`` for all observables using cached Gram environments."""
+    """Evaluate ``factor * Re(<bra|O_m|ket>)`` for all observables using cached Gram
+    environments.
+    """
     n = len(ket_sites)
     b_sz = ket_sites[0].shape[0]
     terms_by_out = tuple(o.terms if isinstance(o, Hamiltonian) else (o,) for o in obs_tuple)
@@ -411,9 +419,9 @@ def _b_read_observables(
             ks = _b_apply_pauli_1q(ket_sites[q], word[q])
             bl, br = bs.shape[1], bs.shape[3]
             kl, kr = ks.shape[1], ks.shape[3]
-            tmp = np.matmul(
-                cur.transpose(0, 2, 1), np.conj(bs).reshape(b_sz, bl, 2 * br)
-            ).reshape(b_sz, kl * 2, br)
+            tmp = np.matmul(cur.transpose(0, 2, 1), np.conj(bs).reshape(b_sz, bl, 2 * br)).reshape(
+                b_sz, kl * 2, br
+            )
             cur = np.matmul(tmp.transpose(0, 2, 1), ks.reshape(b_sz, kl * 2, kr))
         word_vals[word] = np.sum(cur * right_envs[q_end + 1], axis=(1, 2)).real
 
@@ -475,7 +483,9 @@ def _compile_batched_tape(
                 bindings_cache.append(bd)
         return bindings_cache
 
-    compiled: list[tuple[object | None, tuple[int, ...], np.ndarray | None, np.ndarray | None, list]] = []
+    compiled: list[
+        tuple[object | None, tuple[int, ...], np.ndarray | None, np.ndarray | None, list]
+    ] = []
     for gate, wires in _routed(circuit, order):
         if gate is None:
             compiled.append((None, wires, _FIXED["swap"], None, []))
@@ -769,7 +779,9 @@ def _batched_mps_forward_eval(
             else:
                 sites[q] = _b_apply_1q(sites[q], mat, in_place=True)
         else:
-            disc, _, _ = _b_two_site(sites, wires, mat, max_bond_dimension, diag=diag, normalize=True)
+            disc, _, _ = _b_two_site(
+                sites, wires, mat, max_bond_dimension, diag=diag, normalize=True
+            )
             total_discarded += disc
 
     out = _b_read_observables(sites, sites, obs_norm)
@@ -779,7 +791,11 @@ def _batched_mps_forward_eval(
 
 
 def _b_tile_gate_param(arr: np.ndarray | None, k_costates: int) -> np.ndarray | None:
-    if arr is None or arr.ndim == 1 or (arr.ndim == 2 and arr.shape[0] in (2, 4) and arr.shape[1] in (2, 4)):
+    if (
+        arr is None
+        or arr.ndim == 1
+        or (arr.ndim == 2 and arr.shape[0] in (2, 4) and arr.shape[1] in (2, 4))
+    ):
         return arr
     # Batched (B, ...) -> repeat along K axis to (K * B, ...)
     b_sz = arr.shape[0]
@@ -815,7 +831,9 @@ def _b_run_forward_with_tape(
                 psi_sites[q] = _b_apply_1q(psi_sites[q], mat, in_place=True)
         else:
             a, b = (wires[0], wires[1]) if wires[0] < wires[1] else (wires[1], wires[0])
-            will_trunc = min(2 * psi_sites[a].shape[1], 2 * psi_sites[b].shape[3]) > max_bond_dimension
+            will_trunc = (
+                min(2 * psi_sites[a].shape[1], 2 * psi_sites[b].shape[3]) > max_bond_dimension
+            )
             if will_trunc:
                 if canonical:
                     _b_move_center(psi_sites, center, a)
@@ -871,9 +889,9 @@ def _b_reverse_adjoint_multi(
                 kl, kr = ks.shape[1], ks.shape[3]
                 bs_k = np.conj(bs).reshape(k_costates, b_sz, bl, 2 * br)
                 ks_1 = ks.reshape(1, b_sz, kl * 2, kr)
-                tmp_l = np.matmul(
-                    left_envs[valid_left].transpose(0, 1, 3, 2), bs_k
-                ).reshape(k_costates, b_sz, kl * 2, br)
+                tmp_l = np.matmul(left_envs[valid_left].transpose(0, 1, 3, 2), bs_k).reshape(
+                    k_costates, b_sz, kl * 2, br
+                )
                 left_envs[valid_left + 1] = np.matmul(tmp_l.transpose(0, 1, 3, 2), ks_1)
                 valid_left += 1
             while valid_right > b_stop:
@@ -930,7 +948,9 @@ def _b_reverse_adjoint_multi(
                             d_use = d_use[..., [0, 2, 1, 3]]
                         elif m_use is not None:
                             if m_use.ndim == 2:
-                                m_use = m_use.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
+                                m_use = (
+                                    m_use.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
+                                )
                             else:
                                 m_use = (
                                     m_use.reshape(-1, 2, 2, 2, 2)
@@ -951,7 +971,9 @@ def _b_reverse_adjoint_multi(
             if diag is not None:
                 diag_dag = np.conj(diag)
                 psi_sites[q] = _b_apply_1q_diag(psi_sites[q], diag_dag, in_place=True)
-                lam_diag = diag_dag if diag_dag.ndim == 1 else _b_tile_gate_param(diag_dag, k_costates)
+                lam_diag = (
+                    diag_dag if diag_dag.ndim == 1 else _b_tile_gate_param(diag_dag, k_costates)
+                )
                 lam_sites[q] = _b_apply_1q_diag(lam_sites[q], lam_diag, in_place=True)
             else:
                 mat_dag = np.conj(mat.T) if mat.ndim == 2 else np.conj(mat.transpose(0, 2, 1))
@@ -964,7 +986,9 @@ def _b_reverse_adjoint_multi(
                 valid_right = q + 1
         else:
             b = a + 1
-            will_trunc = min(2 * psi_sites[a].shape[1], 2 * psi_sites[b].shape[3]) > max_bond_dimension
+            will_trunc = (
+                min(2 * psi_sites[a].shape[1], 2 * psi_sites[b].shape[3]) > max_bond_dimension
+            )
             if will_trunc:
                 if canonical:
                     lo_mod = min(center, a)
@@ -994,24 +1018,28 @@ def _b_reverse_adjoint_multi(
             if diag is not None:
                 diag_dag = np.conj(diag)
                 mat_dag = None
-                lam_diag = diag_dag if diag_dag.ndim == 1 else _b_tile_gate_param(diag_dag, k_costates)
+                lam_diag = (
+                    diag_dag if diag_dag.ndim == 1 else _b_tile_gate_param(diag_dag, k_costates)
+                )
                 lam_mat = None
             else:
                 diag_dag = None
                 mat_dag = np.conj(mat.T) if mat.ndim == 2 else np.conj(mat.transpose(0, 2, 1))
                 lam_diag = None
                 lam_mat = mat_dag if mat_dag.ndim == 2 else _b_tile_gate_param(mat_dag, k_costates)
-            _b_two_site(psi_sites, wires, mat_dag, max_bond_dimension, diag=diag_dag, normalize=True)
+            _b_two_site(
+                psi_sites, wires, mat_dag, max_bond_dimension, diag=diag_dag, normalize=True
+            )
 
-            lam_will_trunc = min(2 * lam_sites[a].shape[1], 2 * lam_sites[b].shape[3]) > max_bond_costate
+            lam_will_trunc = (
+                min(2 * lam_sites[a].shape[1], 2 * lam_sites[b].shape[3]) > max_bond_costate
+            )
             if lam_will_trunc:
                 _b_move_center(lam_sites, 0, a)
                 _b_move_center(lam_sites, n_sites - 1, a)
                 valid_left = 0
                 valid_right = n_sites
-            _b_two_site(
-                lam_sites, wires, lam_mat, max_bond_costate, diag=lam_diag, normalize=False
-            )
+            _b_two_site(lam_sites, wires, lam_mat, max_bond_costate, diag=lam_diag, normalize=False)
 
 
 def _b_collect_costate_terms(
@@ -1121,16 +1149,16 @@ def _batched_mps_vjp_eval(
     if len(term_mps_list) <= 8:
         # Stack all K terms along batch axis: zero bond-dimension inflation, zero SVD compression
         k_costates = len(term_mps_list)
-        lam_sites = [
-            np.concatenate([t[q] for t in term_mps_list], axis=0) for q in range(n_sites)
-        ]
+        lam_sites = [np.concatenate([t[q] for t in term_mps_list], axis=0) for q in range(n_sites)]
     else:
         while len(term_mps_list) > 1:
             nxt_lvl: list[list[np.ndarray]] = []
             i = 0
             while i + 1 < len(term_mps_list):
                 nxt_lvl.append(
-                    _b_mps_compress(_b_mps_add(term_mps_list[i], term_mps_list[i + 1]), max_bond_costate)
+                    _b_mps_compress(
+                        _b_mps_add(term_mps_list[i], term_mps_list[i + 1]), max_bond_costate
+                    )
                 )
                 i += 2
             if i < len(term_mps_list):
@@ -1251,6 +1279,7 @@ def _batched_mps_jvp_eval(
             _accum_jvp,
         )
     return out
+
 
 def _mps_eval_single(
     circuit: Circuit,
@@ -1485,6 +1514,7 @@ def mps_layer_forward(
         if disc > max_disc:
             max_disc = disc
     return (out[0] if squeeze else out), max_disc
+
 
 @lru_cache(maxsize=1)
 def _empty_vmap_tensor(torch, shape, dtype, device, *refs):
@@ -3170,9 +3200,7 @@ class RiemannianMPOLayer:
         """
         x_arr = np.asarray(x, dtype=np.float64)
         if x_arr.ndim < 1 or x_arr.shape[-1] != self._in_total:
-            raise ValueError(
-                f"Expected input of shape (..., {self._in_total}); got {x_arr.shape}."
-            )
+            raise ValueError(f"Expected input of shape (..., {self._in_total}); got {x_arr.shape}.")
         prefix = x_arr.shape[:-1]
         batch = math.prod(prefix) if prefix else 1
         # Zero-transpose BLAS3 contraction keeping (batch * out_prefix, r_k * i_k, in_suffix)
@@ -3194,7 +3222,10 @@ class RiemannianMPOLayer:
         return state.reshape(prefix + (self._out_total,))
 
     def _left_right_orthogonal_factors(self) -> tuple[list[np.ndarray], list[np.ndarray]]:
-        """Build rank-consistent left-orthogonal U_k (k=0..L-2) and right-orthogonal V_k (k=1..L-1) cores."""
+        """Build rank-consistent left-orthogonal U_k (k=0..L-2) and right-orthogonal V_k (k=1..L-1)
+        cores.
+        """
+
         def _right_sweep(src: list[np.ndarray]) -> list[np.ndarray]:
             cores = [c.copy() for c in src]
             for k in range(self.n_modes - 1, 0, -1):
@@ -3225,7 +3256,7 @@ class RiemannianMPOLayer:
 
         v_cores = _right_sweep(self.cores)
         u_cores = _left_sweep(v_cores)
-        if any(u.shape != v.shape for u, v in zip(u_cores, v_cores)):
+        if any(u.shape != v.shape for u, v in zip(u_cores, v_cores, strict=False)):
             v_cores = _right_sweep(u_cores)
         return u_cores, v_cores
 
@@ -3252,8 +3283,7 @@ class RiemannianMPOLayer:
         if n_modes == 1:
             tangent_norm = float(np.linalg.norm(g_t))
             self.cores = [
-                self.cores[0]
-                - float(lr) * g_t.reshape(1, self.out_dims[0], self.in_dims[0], 1)
+                self.cores[0] - float(lr) * g_t.reshape(1, self.out_dims[0], self.in_dims[0], 1)
             ]
             return tangent_norm
 
@@ -3268,7 +3298,8 @@ class RiemannianMPOLayer:
             v_mat = v_cores[k].reshape(r_l, o_k * i_k * r_r)
             r_envs[k] = r_envs[k + 1].reshape(-1, o_k * i_k * r_r) @ v_mat.T
 
-        # 2. Compute gauge-fixed orthogonal tangent cores delta_C_k (U_k^T delta_C_k = 0 for k < L-1)
+        # 2. Compute gauge-fixed orthogonal tangent cores delta_C_k (U_k^T delta_C_k = 0 for k <
+        # L-1)
         delta_cores: list[np.ndarray] = []
         norm_sq = 0.0
         for k in range(n_modes):
@@ -3328,7 +3359,9 @@ class RiemannianMPOLayer:
             u, s, vt = np.linalg.svd(tt_cores[k].reshape(r_l * d_k, r_r), full_matrices=False)
             r_new = min(self.max_bond, s.shape[0])
             retracted_cores.append(
-                np.ascontiguousarray(u[:, :r_new]).reshape(r_l, self.out_dims[k], self.in_dims[k], r_new)
+                np.ascontiguousarray(u[:, :r_new]).reshape(
+                    r_l, self.out_dims[k], self.in_dims[k], r_new
+                )
             )
             svt = s[:r_new, None] * vt[:r_new, :]
             _, nd_k, nr_r = tt_cores[k + 1].shape

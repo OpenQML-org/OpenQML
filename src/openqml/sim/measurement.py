@@ -73,9 +73,7 @@ def _infer_num_qubits(length: int, num_qubits: int | None) -> int:
     if num_qubits is not None:
         n = integer(num_qubits, "num_qubits", 0)
         if n != inferred:
-            raise ValidationError(
-                f"Expected array length {1 << n} for {n} qubits, got {length}."
-            )
+            raise ValidationError(f"Expected array length {1 << n} for {n} qubits, got {length}.")
         return n
     return inferred
 
@@ -105,7 +103,10 @@ def format_bitstring_counts(
     if out_arr.size == 0:
         return {}
     fmt = f"0{n}b"
-    return {format(int(k), fmt): int(c) for k, c in zip(out_arr.tolist(), cnt_arr.tolist())}
+    return {
+        format(int(k), fmt): int(c)
+        for k, c in zip(out_arr.tolist(), cnt_arr.tolist(), strict=False)
+    }
 
 
 def sample_outcomes(
@@ -304,9 +305,7 @@ def marginal_counts(
         return {"": sum(vals)}
 
     try:
-        raw = np.frombuffer("".join(keys).encode("ascii"), dtype=np.uint8).reshape(
-            len(keys), width
-        )
+        raw = np.frombuffer("".join(keys).encode("ascii"), dtype=np.uint8).reshape(len(keys), width)
     except UnicodeEncodeError as exc:
         raise ValidationError("Bitstrings must contain only '0' and '1'.") from exc
     if not np.all((raw == 48) | (raw == 49)):
@@ -386,7 +385,12 @@ def _counts_to_packed_outcomes(
             raise ValidationError("Bitstrings must contain only '0' and '1'.") from exc
         if not np.all((raw == 48) | (raw == 49)):
             raise ValidationError("Bitstrings must contain only '0' and '1'.")
-        return _pack_bits_compact(raw - np.uint8(48)), np.asarray(vals, dtype=np.float64), width, False
+        return (
+            _pack_bits_compact(raw - np.uint8(48)),
+            np.asarray(vals, dtype=np.float64),
+            width,
+            False,
+        )
 
     if isinstance(counts, tuple) and len(counts) == 2:
         cnt_arr = np.asarray(counts[1], dtype=np.float64)
@@ -507,9 +511,7 @@ def diagonal_expectations_from_counts(
         if not multi_word:
             parities = _popcount_uint(out_chunk[:, None] & masks[None, :]) & np.uint8(1)
         else:
-            parities = (
-                _popcount_uint(out_chunk[:, None, :] & masks[None, :, :]).sum(axis=-1) & 1
-            )
+            parities = _popcount_uint(out_chunk[:, None, :] & masks[None, :, :]).sum(axis=-1) & 1
         odd_prob += weights[start:end] @ parities.astype(np.float64)
     return 1.0 - 2.0 * odd_prob
 
@@ -627,9 +629,7 @@ def _encode_pauli_words_xz(
 
 def _decode_basis_xz(gx: int, gz: int, width: int) -> str:
     """Reconstruct a Pauli basis string from (x_mask, z_mask) bitmasks."""
-    return "".join(
-        _CODE_TO_PAULI[((gx >> q) & 1) | (((gz >> q) & 1) << 1)] for q in range(width)
-    )
+    return "".join(_CODE_TO_PAULI[((gx >> q) & 1) | (((gz >> q) & 1) << 1)] for q in range(width))
 
 
 def measurement_plan(observables):
@@ -816,9 +816,9 @@ def _statistics(counts, group, width, shots, *, _prepared=None):
     def _chunk_parities(out_chunk):
         if not multi_word:
             return _popcount_uint(out_chunk[:, None] & masks[None, :]) & np.uint8(1)
-        return (
-            _popcount_uint(out_chunk[:, None, :] & masks[None, :, :]).sum(axis=-1) & 1
-        ).astype(np.uint8)
+        return (_popcount_uint(out_chunk[:, None, :] & masks[None, :, :]).sum(axis=-1) & 1).astype(
+            np.uint8
+        )
 
     # Subtract reference signs before scoring so constant contributions
     # cannot erase the variation in a different Pauli term:

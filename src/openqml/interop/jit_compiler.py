@@ -18,11 +18,11 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from ..autodiff.adjoint import adjoint_vjp
+from ..compute.kernel import get_compute_kernel
 from ..errors import OpenQMLError, ValidationError, conversion_error
 from ..ir.core import UNITARY_GATES, Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Expression, expression
-from ..compute.kernel import get_compute_kernel
 from ..sim._fusion import (
     _DIAGONAL,
     FixedMatrix,
@@ -81,12 +81,10 @@ def _const_angle(expr: Expression) -> float | None:
     return None
 
 
-def _build_block_index_tables() -> (
-    tuple[
-        dict[tuple[int, int], tuple[np.ndarray, np.ndarray]],
-        dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    ]
-):
+def _build_block_index_tables() -> tuple[
+    dict[tuple[int, int], tuple[np.ndarray, np.ndarray]],
+    dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+]:
     pairs_1q: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
     quads_2q: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     for k in (1, 2, 3, 4):
@@ -885,9 +883,7 @@ def _merge_same_axis_op(
     return Operation(name, qubits, (ang,)), 0.0
 
 
-def _merge_z_axis_ops(
-    q: int, prev: Operation, op: Operation
-) -> tuple[Operation | None, float]:
+def _merge_z_axis_ops(q: int, prev: Operation, op: Operation) -> tuple[Operation | None, float]:
     """Merge two Z-axis 1Q ops (rz, z, s, sdg, t, tdg) into rz or identity."""
     p_name = prev.name
     o_name = op.name
@@ -1309,7 +1305,9 @@ def _gate_2x2_scalars(op: Operation) -> tuple[complex, complex, complex, complex
 def _zyz_decompose_scalars(
     u00: complex, u01: complex, u10: complex, u11: complex, *, atol: float = 1e-12
 ) -> tuple[float, float, float, float]:
-    """Fast scalar ZYZ decomposition of a 2x2 unitary: u = exp(i alpha) RZ(beta) RY(gamma) RZ(delta)."""
+    """Fast scalar ZYZ decomposition of a 2x2 unitary: u = exp(i alpha) RZ(beta) RY(gamma)
+    RZ(delta).
+    """
     det = u00 * u11 - u01 * u10
     alpha = 0.5 * math.atan2(det.imag, det.real)
     inv_phase = complex(math.cos(alpha), -math.sin(alpha))
@@ -1434,7 +1432,11 @@ def _optimize_level1_circuit(circuit: Circuit) -> Circuit:
     """Level-1 optimization: single-pass O(G) wire-adjacent peephole simplification."""
     ops_in = list(circuit.operations)
     ops, phase = _cancel_wire_adjacent_ops(ops_in, circuit.num_qubits)
-    if len(ops) == len(ops_in) and abs(phase) <= 1e-15 and all(a is b for a, b in zip(ops, ops_in)):
+    if (
+        len(ops) == len(ops_in)
+        and abs(phase) <= 1e-15
+        and all(a is b for a, b in zip(ops, ops_in, strict=False))
+    ):
         return circuit
     new_gp = circuit.global_phase + phase if abs(phase) > 1e-15 else circuit.global_phase
     return replace(circuit, operations=tuple(ops), global_phase=new_gp)
@@ -1454,7 +1456,7 @@ def _optimize_level2_circuit(circuit: Circuit) -> Circuit:
     if (
         len(ops) == len(ops_in)
         and abs(total_phase) <= 1e-15
-        and all(a is b for a, b in zip(ops, ops_in))
+        and all(a is b for a, b in zip(ops, ops_in, strict=False))
     ):
         return circuit
     new_gp = (
@@ -1491,7 +1493,7 @@ def _optimize_level3_circuit(circuit: Circuit) -> Circuit:
     if (
         len(ops) == len(ops_in)
         and abs(total_phase) <= 1e-15
-        and all(a is b for a, b in zip(ops, ops_in))
+        and all(a is b for a, b in zip(ops, ops_in, strict=False))
     ):
         return circuit
     new_gp = (
@@ -1507,7 +1509,9 @@ def _apply_const_op_to_block_matrix(
     k: int,
     block_qubits: tuple[int, ...],
 ) -> np.ndarray:
-    """Left-multiply small (2^k, 2^k) block unitary by a constant op in-place without embed_numpy_nd."""
+    """Left-multiply small (2^k, 2^k) block unitary by a constant op in-place without
+    embed_numpy_nd.
+    """
     name = op.name
     qs = op.qubits
     if len(qs) == 1:
@@ -2224,10 +2228,6 @@ class QuantumJITCompiler:
             report=replace(cached_report, cache_hit=True, compile_time_ms=elapsed_ms),
             ssa_graph=self._clone_ssa(cached_ssa),
         )
-
-    def _hit_plan(self, cache_key: tuple, t0: float) -> CompiledKernelPlan:
-        with self._lock:
-            return self._hit_plan_locked(cache_key, t0)
 
     def compile(
         self,

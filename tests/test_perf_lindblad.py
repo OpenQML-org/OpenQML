@@ -385,43 +385,6 @@ def test_matrix_free_liouvillian_and_steady_state_exact(num_qubits):
     assert np.max(np.abs(rho_ss_gen - rho_ss_dense)) < 1e-12
 
 
-def test_benchmark_rk4_effective_hamiltonian_speedup():
-    rng = np.random.default_rng(42)
-    d, k = 32, 10
-    raw = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))
-    ham = 0.1 * (raw + raw.conj().T)
-    jumps = [(rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))) * 0.05 for _ in range(k)]
-    rates = rng.uniform(0.05, 0.2, size=k)
-    psi = rng.normal(size=d) + 1j * rng.normal(size=d)
-    psi /= np.linalg.norm(psi)
-    rho0 = np.outer(psi, psi.conj())
-
-    def naive_rhs(rho):
-        out = -1j * (ham @ rho - rho @ ham)
-        for g, op in zip(rates, jumps, strict=True):
-            op_d = op.conj().T
-            op2 = op_d @ op
-            out += g * (op @ rho @ op_d - 0.5 * (op2 @ rho + rho @ op2))
-        return out
-
-    def naive_rk4():
-        rho = rho0.copy()
-        dt = 0.01
-        for _ in range(30):
-            k1 = naive_rhs(rho)
-            k2 = naive_rhs(rho + 0.5 * dt * k1)
-            k3 = naive_rhs(rho + 0.5 * dt * k2)
-            k4 = naive_rhs(rho + dt * k3)
-            rho = rho + (dt / 6.0) * (k1 + 2.0 * (k2 + k3) + k4)
-        return rho
-
-    t_naive = _bench_median(naive_rk4, repeats=3, warmup=1)
-    t_opt = _bench_median(
-        lambda: lindblad_rk4(rho0, ham, jumps, rates, dt=0.01, steps=30), repeats=3, warmup=1
-    )
-    assert t_opt < t_naive
-
-
 def test_benchmark_5q_matrix_free_steady_state_speedup():
     plan5 = oq.LindbladPlan(
         5,

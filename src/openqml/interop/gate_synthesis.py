@@ -264,9 +264,7 @@ def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
         qubits = op.qubits
         k = len(qubits)
         if k == 0:
-            raise ValidationError(
-                f"Unsupported 0-qubit gate '{name}' in unitary reconstruction."
-            )
+            raise ValidationError(f"Unsupported 0-qubit gate '{name}' in unitary reconstruction.")
 
         if k == 1 and name != "unitary":
             q = qubits[0]
@@ -690,7 +688,8 @@ def _kak_factor_su4(u4: np.ndarray) -> KAKDecomposition:
     al, bl = _so4_to_su2_pair(ql)
     ar, br = _so4_to_su2_pair(qr.T)
 
-    # Reduce each Weyl coordinate into [-pi/4, pi/4] by absorbing exp(i * (pi/2) * P x P) = i (P x P).
+    # Reduce each Weyl coordinate into [-pi/4, pi/4] by absorbing exp(i * (pi/2) * P x P) = i (P x
+    # P).
     half_pi = 0.5 * math.pi
     nx = round(cx / half_pi)
     if nx != 0:
@@ -733,7 +732,9 @@ def _emit_kak(
     ops: list[Operation],
     tol: float = _PHASE_TOL,
 ) -> float:
-    """Append optimal 0/1/2/3-CNOT KAK synthesis of U in U(4) onto (q0, q1) and return global phase."""
+    """Append optimal 0/1/2/3-CNOT KAK synthesis of U in U(4) onto (q0, q1) and return
+    global phase.
+    """
     decomp = _kak_factor_su4(u4)
     gamma = decomp.global_phase
     al = decomp.left_0

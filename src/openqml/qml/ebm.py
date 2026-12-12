@@ -262,9 +262,7 @@ class QuantumBoltzmannMachine:
         self._rows = rows
         self._z_mat = np.where((rows[:, None] >> shifts[None, :]) & 1, -1.0, 1.0)
         self._x_masks = (1 << shifts).astype(np.intp)
-        self._custom_paulis = [
-            _pauli_string_sparse(o.pauli, self._z_mat) for o in self.observables
-        ]
+        self._custom_paulis = [_pauli_string_sparse(o.pauli, self._z_mat) for o in self.observables]
 
     def _ensure_exact_ops(self) -> None:
         if self.n_qubits > self._exact_threshold:
@@ -309,9 +307,7 @@ class QuantumBoltzmannMachine:
         """Assemble dense H_theta as float64 (when real symmetric) or complex128."""
         self._ensure_exact_ops()
         assert (
-            self._rows is not None
-            and self._x_masks is not None
-            and self._custom_paulis is not None
+            self._rows is not None and self._x_masks is not None and self._custom_paulis is not None
         )
         rows = self._rows
         dim = rows.size
@@ -391,7 +387,9 @@ class QuantumBoltzmannMachine:
         return probs / float(np.sum(probs))
 
     def _exact_visible_probs_and_log_z(self) -> tuple[np.ndarray, float]:
-        """Compute exact visible marginal P_theta(v) and log Z without full eigvecs when diagonal."""
+        """Compute exact visible marginal P_theta(v) and log Z without full eigvecs
+        when diagonal.
+        """
         self._ensure_exact_ops()
         if self._is_diagonal_hamiltonian():
             diag = self._diagonal_energies()
@@ -481,16 +479,15 @@ class QuantumBoltzmannMachine:
                     if wk != 0.0:
                         has_diag_terms = True
                         for site in z_sites:
-                            others = np.array(
-                                [j for j in z_sites if j != site], dtype=np.intp
-                            )
+                            others = np.array([j for j in z_sites if j != site], dtype=np.intp)
                             diag_terms_by_site[site].append((wk, others))
 
         beta = self.beta
         b_list = self.b.tolist()
         g_list = self.gamma.tolist()
 
-        # Fast bipartite / RBM block-Gibbs path when no intra-layer couplings or diagonal Paulis exist
+        # Fast bipartite / RBM block-Gibbs path when no intra-layer couplings or diagonal Paulis
+        # exist
         if not has_diag_terms and self.n_hidden > 0:
             nv = self.n_visible
             j_hh = j_sym[nv:, nv:]
@@ -779,8 +776,13 @@ class QuantumBoltzmannMachine:
             active_comp_rows = active_vis.astype(np.intp)
         else:
             active_comp_rows = (
-                active_vis[:, None] * n_hid_states + np.arange(n_hid_states, dtype=np.int64)[None, :]
-            ).reshape(-1).astype(np.intp)
+                (
+                    active_vis[:, None] * n_hid_states
+                    + np.arange(n_hid_states, dtype=np.int64)[None, :]
+                )
+                .reshape(-1)
+                .astype(np.intp)
+            )
 
         loss_history: list[float] = []
         last_probs = np.full(n_vis_states, 1.0 / n_vis_states, dtype=np.float64)
@@ -855,9 +857,7 @@ class QuantumBoltzmannMachine:
 
                 d_active_vis = p_data[active_vis] / np.maximum(unnorm_vis[active_vis], 1e-30)
                 d_active = (
-                    d_active_vis
-                    if self.n_hidden == 0
-                    else np.repeat(d_active_vis, n_hid_states)
+                    d_active_vis if self.n_hidden == 0 else np.repeat(d_active_vis, n_hid_states)
                 )
 
                 # Factorized Duhamel gradient matrix:

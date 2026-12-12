@@ -184,7 +184,9 @@ def _real_commutator(
             zc = za ^ zb
             # Anticommuting Paulis always have phase in {+i, -i} (exp in {1, 3}).
             # -i [P_a, P_b] = -2j * phase * P_c = (+2 if exp == 1 else -2) * P_c.
-            exp = (ya + (xb & zb).bit_count() + 2 * (za & xb).bit_count() - (xc & zc).bit_count()) & 3
+            exp = (
+                ya + (xb & zb).bit_count() + 2 * (za & xb).bit_count() - (xc & zc).bit_count()
+            ) & 3
             coeff = ca2 * cb if exp == 1 else -ca2 * cb
             if abs(coeff) > tol:
                 kc = (xc, zc)
@@ -653,9 +655,7 @@ class DLAReport:
             if not cols:
                 return np.zeros(self.dim, dtype=np.float64)
             return q_mat[:, cols] @ np.asarray(vals, dtype=np.float64)
-        return np.array(
-            [_sparse_dot(b, sparse_obs) for b in self._sparse_basis], dtype=np.float64
-        )
+        return np.array([_sparse_dot(b, sparse_obs) for b in self._sparse_basis], dtype=np.float64)
 
     def project_observable(self, observable: PauliString | Hamiltonian | str) -> np.ndarray:
         """Return coordinates of an observable projected onto the orthonormal DLA basis.
@@ -735,7 +735,10 @@ class DLAReport:
         else:
             pauli_to_col = cache["pauli_to_col"]
             basis_exps = np.array(
-                [sum(c * pauli_exps[pauli_to_col[k]] for k, c in b.items()) for b in self._sparse_basis],
+                [
+                    sum(c * pauli_exps[pauli_to_col[k]] for k, c in b.items())
+                    for b in self._sparse_basis
+                ],
                 dtype=np.float64,
             )
         return float(np.dot(basis_exps, basis_exps) / d)
@@ -942,7 +945,7 @@ def _closure_pauli_monomial(
 
 
 def _pack_op_u64(
-    op: dict[tuple[int, int], float]
+    op: dict[tuple[int, int], float],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pack a sparse Pauli dict into (x_u64, z_u64, y_pop_i64, c2_f64) arrays."""
     keys = list(op.keys())
@@ -1217,6 +1220,7 @@ def _closure_general(
             "Q": q_final,
         }
     return basis, cache
+
 
 def _compute_killing_rank_fast(
     basis: Sequence[dict[tuple[int, int], float]],

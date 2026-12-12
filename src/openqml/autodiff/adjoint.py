@@ -247,7 +247,7 @@ def _apply_1q_layer_fused(arr, buf, qubit_mats, width):
     i = 0
     n = len(qs)
     while i < n:
-        q0 = qs[i]
+        qs[i]
         # Find maximal contiguous run starting at q0
         j = i + 1
         while j < n and qs[j] == qs[j - 1] + 1:
@@ -539,7 +539,9 @@ def _forward_fast_numpy(circuit, bindings, batch_size):
             _apply_swap_inplace(arr, buf, op.qubits[0], op.qubits[1], width)
         elif name in _DIRECT_2Q_PAULI_GATES:
             theta = _eval_expr(op.params[0], bindings)
-            _apply_2q_pauli_inplace(arr, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=False)
+            _apply_2q_pauli_inplace(
+                arr, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=False
+            )
         elif name == "cp":
             theta = _eval_expr(op.params[0], bindings)
             _apply_cp_inplace(arr, theta, op.qubits[0], op.qubits[1], width, adjoint=False)
@@ -548,7 +550,9 @@ def _forward_fast_numpy(circuit, bindings, batch_size):
             _apply_crz_inplace(arr, theta, op.qubits[0], op.qubits[1], width, adjoint=False)
         elif name in ("crx", "cry"):
             theta = _eval_expr(op.params[0], bindings)
-            _apply_c1q_mix_inplace(arr, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=False)
+            _apply_c1q_mix_inplace(
+                arr, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=False
+            )
         else:
             fixed = _FIXED.get(name)
             if fixed is not None:
@@ -624,11 +628,12 @@ def _compile_nonparam_region(ops_seq, start, stop, width):
             new_hi = max(new_qset)
             new_span = new_hi - new_lo + 1
             overlaps = bool(qset & opj_qs)
-            # Avoid inflating a 2q block to 3q by absorbing a disjoint gate that belongs to the next block;
-            # allow disjoint merge only at the bottom 4 qubits where a single 16x16 matmul saves a pass.
-            can_contig = (
-                (new_span <= 3 and (overlaps or len(qset) == 1))
-                or (new_span <= 4 and new_lo >= width - 4)
+            # Avoid inflating a 2q block to 3q by absorbing a disjoint gate that belongs to the next
+            # block;
+            # allow disjoint merge only at the bottom 4 qubits where a single 16x16 matmul saves a
+            # pass.
+            can_contig = (new_span <= 3 and (overlaps or len(qset) == 1)) or (
+                new_span <= 4 and new_lo >= width - 4
             )
             can_pair = len(new_qset) == 2 and (overlaps or len(qset) == 1)
             if not (can_contig or can_pair):
@@ -827,7 +832,9 @@ def _forward_scheduled_numpy(circuit, bindings, batch_size, schedule):
                     mat = fixed
                 else:
                     params = [_eval_expr(p, bindings) for p in op.params]
-                    mat = _squeeze_mat_if_b1(_numpy_gate_matrix(name, params, op.matrix), batch_size)
+                    mat = _squeeze_mat_if_b1(
+                        _numpy_gate_matrix(name, params, op.matrix), batch_size
+                    )
                 arr, buf = _apply_general_multi(arr, buf, mat, op.qubits, width)
     return arr[0]
 
@@ -1038,7 +1045,9 @@ def _apply_obs_spec_into(state, obs_spec, width, out, diag_cache, obs_idx, max_d
     np.copyto(out, res)
 
 
-def _costate_fast(state, observables, cotangents, fast_obs, width, diag_cache, max_diag_bytes, precomputed):
+def _costate_fast(
+    state, observables, cotangents, fast_obs, width, diag_cache, max_diag_bytes, precomputed
+):
     """Fast specialized costate construction for single/multi/diagonal observables."""
     B, K = cotangents.shape
     if K == 1:
@@ -1065,7 +1074,9 @@ def _costate_fast(state, observables, cotangents, fast_obs, width, diag_cache, m
             if spec[0] != "general":
                 w0 = float(cotangents[0, j])
                 if not math.isfinite(w0):
-                    raise ValidationError("Adjoint readout coefficients exceed finite real precision.")
+                    raise ValidationError(
+                        "Adjoint readout coefficients exceed finite real precision."
+                    )
                 out = np.empty_like(state)
                 _apply_obs_spec_into(state, spec, width, out, diag_cache, j, max_diag_bytes)
                 if w0 != 1.0:
@@ -1074,8 +1085,12 @@ def _costate_fast(state, observables, cotangents, fast_obs, width, diag_cache, m
     return _costate(state, observables, cotangents, _precomputed=precomputed)
 
 
-def _jvp_observable_dot_fast(state, tangent, obs_spec, pre_obs, width, diag_cache, max_diag_bytes, obs_idx):
-    """Zero-copy real-part inner product 2 * Re(<tangent | O | state>) for specialized observables."""
+def _jvp_observable_dot_fast(
+    state, tangent, obs_spec, pre_obs, width, diag_cache, max_diag_bytes, obs_idx
+):
+    """Zero-copy real-part inner product 2 * Re(<tangent | O | state>) for specialized
+    observables.
+    """
     kind = obs_spec[0]
     B = state.shape[0]
     if kind == "zero":
@@ -1084,7 +1099,9 @@ def _jvp_observable_dot_fast(state, tangent, obs_spec, pre_obs, width, diag_cach
         coeff = obs_spec[1]
         if B == 1:
             return np.array([2.0 * coeff * np.vdot(tangent[0], state[0]).real], dtype=np.float64)
-        re = np.einsum("bi,bi->b", tangent.real, state.real) + np.einsum("bi,bi->b", tangent.imag, state.imag)
+        re = np.einsum("bi,bi->b", tangent.real, state.real) + np.einsum(
+            "bi,bi->b", tangent.imag, state.imag
+        )
         return (2.0 * coeff) * re
     if kind == "1q":
         _, q, ch, coeff = obs_spec
@@ -1105,12 +1122,20 @@ def _jvp_observable_dot_fast(state, tangent, obs_spec, pre_obs, width, diag_cach
         s0, s1 = sv[:, :, 0, :], sv[:, :, 1, :]
         t0, t1 = tv[:, :, 0, :], tv[:, :, 1, :]
         if ch == "Z":
-            re0 = np.einsum("bps,bps->b", t0.real, s0.real) + np.einsum("bps,bps->b", t0.imag, s0.imag)
-            re1 = np.einsum("bps,bps->b", t1.real, s1.real) + np.einsum("bps,bps->b", t1.imag, s1.imag)
+            re0 = np.einsum("bps,bps->b", t0.real, s0.real) + np.einsum(
+                "bps,bps->b", t0.imag, s0.imag
+            )
+            re1 = np.einsum("bps,bps->b", t1.real, s1.real) + np.einsum(
+                "bps,bps->b", t1.imag, s1.imag
+            )
             return (2.0 * coeff) * (re0 - re1)
         if ch == "X":
-            re01 = np.einsum("bps,bps->b", t0.real, s1.real) + np.einsum("bps,bps->b", t0.imag, s1.imag)
-            re10 = np.einsum("bps,bps->b", t1.real, s0.real) + np.einsum("bps,bps->b", t1.imag, s0.imag)
+            re01 = np.einsum("bps,bps->b", t0.real, s1.real) + np.einsum(
+                "bps,bps->b", t0.imag, s1.imag
+            )
+            re10 = np.einsum("bps,bps->b", t1.real, s0.real) + np.einsum(
+                "bps,bps->b", t1.imag, s0.imag
+            )
             return (2.0 * coeff) * (re01 + re10)
         # Y
         im01 = np.einsum("bps,bps->b", t0.real, s1.imag) - np.einsum("bps,bps->b", t0.imag, s1.real)
@@ -1267,8 +1292,12 @@ def _local_grad_1q(before, costate, q, width):
         bv = before.reshape(2, suffix)
         cv = costate.reshape(2, suffix)
         return np.array(
-            [[[np.vdot(cv[0], bv[0]), np.vdot(cv[0], bv[1])],
-              [np.vdot(cv[1], bv[0]), np.vdot(cv[1], bv[1])]]],
+            [
+                [
+                    [np.vdot(cv[0], bv[0]), np.vdot(cv[0], bv[1])],
+                    [np.vdot(cv[1], bv[0]), np.vdot(cv[1], bv[1])],
+                ]
+            ],
             dtype=np.complex128,
         )
     bv = before.reshape(b, prefix, 2, suffix)
@@ -1322,23 +1351,33 @@ def _gram_block_1q_multi_obs(state_conj_1d, costates_kd, q_start, k, width):
     d = 1 << k
     suf = 1 << (width - q_start - k)
     if p == 1:
-        G = np.matmul(
-            costates_kd.reshape(K * d, suf), state_conj_1d.reshape(d, suf).T
-        ).reshape(K, d, d).conj()
+        G = (
+            np.matmul(costates_kd.reshape(K * d, suf), state_conj_1d.reshape(d, suf).T)
+            .reshape(K, d, d)
+            .conj()
+        )
     elif suf == 1:
         G = np.matmul(
             costates_kd.reshape(K, p, d).swapaxes(-1, -2), state_conj_1d.reshape(p, d)
         ).conj()
     elif suf >= 16 or suf >= p:
-        G = np.matmul(
-            costates_kd.reshape(K, p, d, suf),
-            state_conj_1d.reshape(1, p, d, suf).swapaxes(-1, -2),
-        ).sum(axis=1).conj()
+        G = (
+            np.matmul(
+                costates_kd.reshape(K, p, d, suf),
+                state_conj_1d.reshape(1, p, d, suf).swapaxes(-1, -2),
+            )
+            .sum(axis=1)
+            .conj()
+        )
     else:
-        G = np.matmul(
-            costates_kd.reshape(K, p, d, suf).transpose(0, 3, 2, 1),
-            state_conj_1d.reshape(1, p, d, suf).transpose(0, 3, 1, 2),
-        ).sum(axis=1).conj()
+        G = (
+            np.matmul(
+                costates_kd.reshape(K, p, d, suf).transpose(0, 3, 2, 1),
+                state_conj_1d.reshape(1, p, d, suf).transpose(0, 3, 1, 2),
+            )
+            .sum(axis=1)
+            .conj()
+        )
     if k == 1:
         return [G]
     out = []
@@ -1403,16 +1442,28 @@ def _direct_c1q_grad_multi_obs(name, state_1d, costates_kd, control, target, wid
         s0, s1 = sv[:, 0, :, 1, :], sv[:, 1, :, 1, :]
         c0, c1 = cv[:, :, 0, :, 1, :], cv[:, :, 1, :, 1, :]
     if name == "crz":
-        im0 = np.einsum("kpqs,pqs->k", c0.real, s0.imag) - np.einsum("kpqs,pqs->k", c0.imag, s0.real)
-        im1 = np.einsum("kpqs,pqs->k", c1.real, s1.imag) - np.einsum("kpqs,pqs->k", c1.imag, s1.real)
+        im0 = np.einsum("kpqs,pqs->k", c0.real, s0.imag) - np.einsum(
+            "kpqs,pqs->k", c0.imag, s0.real
+        )
+        im1 = np.einsum("kpqs,pqs->k", c1.real, s1.imag) - np.einsum(
+            "kpqs,pqs->k", c1.imag, s1.real
+        )
         return im0 - im1
     if name == "crx":
-        im01 = np.einsum("kpqs,pqs->k", c0.real, s1.imag) - np.einsum("kpqs,pqs->k", c0.imag, s1.real)
-        im10 = np.einsum("kpqs,pqs->k", c1.real, s0.imag) - np.einsum("kpqs,pqs->k", c1.imag, s0.real)
+        im01 = np.einsum("kpqs,pqs->k", c0.real, s1.imag) - np.einsum(
+            "kpqs,pqs->k", c0.imag, s1.real
+        )
+        im10 = np.einsum("kpqs,pqs->k", c1.real, s0.imag) - np.einsum(
+            "kpqs,pqs->k", c1.imag, s0.real
+        )
         return im01 + im10
     if name == "cry":
-        re10 = np.einsum("kpqs,pqs->k", c1.real, s0.real) + np.einsum("kpqs,pqs->k", c1.imag, s0.imag)
-        re01 = np.einsum("kpqs,pqs->k", c0.real, s1.real) + np.einsum("kpqs,pqs->k", c0.imag, s1.imag)
+        re10 = np.einsum("kpqs,pqs->k", c1.real, s0.real) + np.einsum(
+            "kpqs,pqs->k", c1.imag, s0.imag
+        )
+        re01 = np.einsum("kpqs,pqs->k", c0.real, s1.real) + np.einsum(
+            "kpqs,pqs->k", c0.imag, s1.imag
+        )
         return re10 - re01
     im1 = np.einsum("kpqs,pqs->k", c1.real, s1.imag) - np.einsum("kpqs,pqs->k", c1.imag, s1.real)
     return -2.0 * im1
@@ -1431,7 +1482,9 @@ def _direct_2q_pauli_grad_multi_obs(name, state_1d, costates_kd, q0, q1, width):
     c10, c11 = cv[:, :, 1, :, 0, :], cv[:, :, 1, :, 1, :]
 
     def _im_dot(ca, sb):
-        return np.einsum("kpqs,pqs->k", ca.real, sb.imag) - np.einsum("kpqs,pqs->k", ca.imag, sb.real)
+        return np.einsum("kpqs,pqs->k", ca.real, sb.imag) - np.einsum(
+            "kpqs,pqs->k", ca.imag, sb.real
+        )
 
     if name == "rzz":
         return _im_dot(c00, s00) - _im_dot(c01, s01) - _im_dot(c10, s10) + _im_dot(c11, s11)
@@ -1577,7 +1630,9 @@ def _eval_1q_layer_reverse(
 def _eval_1q_layer_reverse_multi_obs(
     layer_ops_by_q, ops_seq, derivatives, bindings, sc, buf, result, width, is_last_layer
 ):
-    """Evaluate gradients for K costates simultaneously in a 1q layer and uncompute (1+K) vectors."""
+    """Evaluate gradients for K costates simultaneously in a 1q layer and uncompute
+    (1+K) vectors.
+    """
     state_1d = sc[0, 0]
     costates_kd = sc[1:, 0]
 
@@ -1740,8 +1795,7 @@ def _reverse_multi_observable_numpy(
             if is_last and item[1] < first_active:
                 # Filter out ops before first_active when subset parameters skip early ops
                 rev_by_q = {
-                    q: tuple(i for i in idxs if i >= first_active)
-                    for q, idxs in rev_by_q.items()
+                    q: tuple(i for i in idxs if i >= first_active) for q, idxs in rev_by_q.items()
                 }
                 rev_by_q = {q: idxs for q, idxs in rev_by_q.items() if idxs}
             sc, buf = _eval_1q_layer_reverse_multi_obs(
@@ -1830,7 +1884,9 @@ def _reverse_multi_observable_numpy(
                     before, sc[1 + m_idx], op.qubits, width, _NUMPY_OPS
                 ).conj()
                 for coefficients, derivative in deriv_mats:
-                    local = float(2.0 * np.real(np.einsum("...ij,...ij->...", local_grad, derivative))[0])
+                    local = float(
+                        2.0 * np.real(np.einsum("...ij,...ij->...", local_grad, derivative))[0]
+                    )
                     for position, coefficient in coefficients:
                         result[m_idx, position] += local * float(
                             _eval_expr(coefficient, bindings_scalar)
@@ -1856,7 +1912,9 @@ def _reverse_multi_observable_numpy(
 def _reverse_scheduled_numpy(
     ops_seq, width, bindings, state, costate, derivatives, first_active, size, schedule
 ):
-    """Reverse sweep using precompiled fused non-parameterized gate blocks & stacked [state, costate]."""
+    """Reverse sweep using precompiled fused non-parameterized gate blocks & stacked [state,
+    costate].
+    """
     B = state.shape[0]
     result = np.zeros((B, size), dtype=np.float64)
 
@@ -1899,8 +1957,7 @@ def _reverse_scheduled_numpy(
             rev_by_q = item[4]
             if is_last and item[1] < first_active:
                 rev_by_q = {
-                    q: tuple(i for i in idxs if i >= first_active)
-                    for q, idxs in rev_by_q.items()
+                    q: tuple(i for i in idxs if i >= first_active) for q, idxs in rev_by_q.items()
                 }
                 rev_by_q = {q: idxs for q, idxs in rev_by_q.items() if idxs}
             sc, buf = _eval_1q_layer_reverse(
@@ -2043,7 +2100,15 @@ def _reverse_fast_numpy(
                 idx -= 1
             is_last_layer = idx < first_active
             sc, buf = _eval_1q_layer_reverse(
-                layer_ops_by_q, ops_seq, derivatives, bindings, sc, buf, result, width, is_last_layer
+                layer_ops_by_q,
+                ops_seq,
+                derivatives,
+                bindings,
+                sc,
+                buf,
+                result,
+                width,
+                is_last_layer,
             )
             continue
 
@@ -2060,7 +2125,9 @@ def _reverse_fast_numpy(
             if is_last:
                 break
             theta = _eval_expr(op.params[0], bindings)
-            _apply_2q_pauli_inplace(sc, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=True)
+            _apply_2q_pauli_inplace(
+                sc, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=True
+            )
             idx -= 1
             continue
 
@@ -2079,7 +2146,9 @@ def _reverse_fast_numpy(
             elif name == "crz":
                 _apply_crz_inplace(sc, theta, op.qubits[0], op.qubits[1], width, adjoint=True)
             else:
-                _apply_c1q_mix_inplace(sc, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=True)
+                _apply_c1q_mix_inplace(
+                    sc, buf, name, theta, op.qubits[0], op.qubits[1], width, adjoint=True
+                )
             idx -= 1
             continue
 
@@ -2167,11 +2236,7 @@ def _reverse(circuit, bindings, state, costate, derivatives, size, *, _schedule=
     fast_apply = _apply_matrix is _DEFAULT_APPLY_MATRIX
 
     def _run_c_segment(seg_ops, s_arr, c_arr, has_earlier):
-        run_ops = (
-            [(0, 1, (0,), _EYE_2, ())] + seg_ops
-            if has_earlier
-            else seg_ops
-        )
+        run_ops = [(0, 1, (0,), _EYE_2, ())] + seg_ops if has_earlier else seg_ops
         n_g = len(run_ops)
         op_types = np.fromiter((t[0] for t in run_ops), dtype=np.int32, count=n_g)
         arities = np.fromiter((t[1] for t in run_ops), dtype=np.int32, count=n_g)
@@ -2222,7 +2287,11 @@ def _reverse(circuit, bindings, state, costate, derivatives, size, *, _schedule=
             ar = len(op.qubits)
             c_entry = None
             if 1 <= ar <= 2:
-                ty = _op_type_map.get(name, -1) if angles else (5 if name == "cx" else (6 if name == "cz" else 0))
+                ty = (
+                    _op_type_map.get(name, -1)
+                    if angles
+                    else (5 if name == "cx" else (6 if name == "cz" else 0))
+                )
                 if ty >= 0:
                     fixed_inv = _FIXED_INV.get(name)
                     if fixed_inv is not None and not angles:
@@ -2279,22 +2348,40 @@ def _reverse(circuit, bindings, state, costate, derivatives, size, *, _schedule=
                         if name in _DIRECT_1Q_GATES:
                             local = _direct_1q_grad(name, state, costate, op.qubits[0], width)
                         elif name in _DIRECT_C1Q_GATES:
-                            local = _direct_c1q_grad(name, state, costate, op.qubits[0], op.qubits[1], width)
+                            local = _direct_c1q_grad(
+                                name, state, costate, op.qubits[0], op.qubits[1], width
+                            )
                         else:
-                            local = _direct_2q_pauli_grad(name, state, costate, op.qubits[0], op.qubits[1], width)
+                            local = _direct_2q_pauli_grad(
+                                name, state, costate, op.qubits[0], op.qubits[1], width
+                            )
                         _, coefficients = angles[0]
                         for position, coefficient in coefficients:
                             result[:, position] += local * _eval_expr(coefficient, bindings)
                         if is_last:
                             break
                         params = [_eval_expr(p, bindings) for p in op.params]
-                        inverse = _numpy_gate_matrix(name, params, op.matrix).conj().swapaxes(-1, -2)
+                        inverse = (
+                            _numpy_gate_matrix(name, params, op.matrix).conj().swapaxes(-1, -2)
+                        )
                         next_state = _apply_numpy(state, inverse, op.qubits, width, out=state_buf)
-                        if state is not orig_state and state is not next_state and state.flags.writeable and state.flags.c_contiguous:
+                        if (
+                            state is not orig_state
+                            and state is not next_state
+                            and state.flags.writeable
+                            and state.flags.c_contiguous
+                        ):
                             state_buf = state
                         state = next_state
-                        next_costate = _apply_numpy(costate, inverse, op.qubits, width, out=costate_buf)
-                        if costate is not orig_costate and costate is not next_costate and costate.flags.writeable and costate.flags.c_contiguous:
+                        next_costate = _apply_numpy(
+                            costate, inverse, op.qubits, width, out=costate_buf
+                        )
+                        if (
+                            costate is not orig_costate
+                            and costate is not next_costate
+                            and costate.flags.writeable
+                            and costate.flags.c_contiguous
+                        ):
                             costate_buf = costate
                         costate = next_costate
                         continue
@@ -2314,16 +2401,25 @@ def _reverse(circuit, bindings, state, costate, derivatives, size, *, _schedule=
                         local_grad = (
                             _local_grad_1q(before, costate, op.qubits[0], width)
                             if len(op.qubits) == 1
-                            else matrix_cotangent(before, costate, op.qubits, width, _NUMPY_OPS).conj()
+                            else matrix_cotangent(
+                                before, costate, op.qubits, width, _NUMPY_OPS
+                            ).conj()
                         )
                         for index, coefficients in angles:
                             derivative = _derivative_matrix(name, params, index, matrix)
-                            local = 2.0 * np.real(np.einsum("...ij,...ij->...", local_grad, derivative))
+                            local = 2.0 * np.real(
+                                np.einsum("...ij,...ij->...", local_grad, derivative)
+                            )
                             for position, coefficient in coefficients:
                                 result[:, position] += local * _eval_expr(coefficient, bindings)
                     if is_last:
                         break
-                    if state is not orig_state and state is not before and state.flags.writeable and state.flags.c_contiguous:
+                    if (
+                        state is not orig_state
+                        and state is not before
+                        and state.flags.writeable
+                        and state.flags.c_contiguous
+                    ):
                         state_buf = state
                     state = before
                     next_costate = (
@@ -2331,7 +2427,12 @@ def _reverse(circuit, bindings, state, costate, derivatives, size, *, _schedule=
                         if len(op.qubits) <= 2
                         else _apply_matrix(costate, inverse, op.qubits, width, _NUMPY_OPS)
                     )
-                    if costate is not orig_costate and costate is not next_costate and costate.flags.writeable and costate.flags.c_contiguous:
+                    if (
+                        costate is not orig_costate
+                        and costate is not next_costate
+                        and costate.flags.writeable
+                        and costate.flags.c_contiguous
+                    ):
                         costate_buf = costate
                     costate = next_costate
             if not np.isfinite(result).all():
@@ -2347,7 +2448,14 @@ def _reverse(circuit, bindings, state, costate, derivatives, size, *, _schedule=
         and state.shape[0] >= 1
     ):
         return _reverse_fast_numpy(
-            ops_seq, width, bindings, state, costate, derivatives, first_active, size,
+            ops_seq,
+            width,
+            bindings,
+            state,
+            costate,
+            derivatives,
+            first_active,
+            size,
             _schedule=_schedule,
         )
 
@@ -2365,7 +2473,9 @@ def _reverse(circuit, bindings, state, costate, derivatives, size, *, _schedule=
             elif name in _DIRECT_C1Q_GATES:
                 local = _direct_c1q_grad(name, state, costate, op.qubits[0], op.qubits[1], width)
             else:
-                local = _direct_2q_pauli_grad(name, state, costate, op.qubits[0], op.qubits[1], width)
+                local = _direct_2q_pauli_grad(
+                    name, state, costate, op.qubits[0], op.qubits[1], width
+                )
             _, coefficients = angles[0]
             for position, coefficient in coefficients:
                 result[:, position] += local * _eval_expr(coefficient, bindings)
@@ -2813,7 +2923,8 @@ class AdjointPlan:
             if not indices.size:
                 continue
             local = {name: value[indices] for name, value in bindings.items()}
-            # Shared-primal BLAS Level-3 multi-costate fast path when all rows in chunk share bindings
+            # Shared-primal BLAS Level-3 multi-costate fast path when all rows in chunk share
+            # bindings
             if (
                 can_multi_obs
                 and indices.size > 1
@@ -2895,10 +3006,10 @@ class AdjointPlan:
             )
         return result
 
-    def jacobian(
-        self, bindings_batch, *, parameters=None, batch_chunk_size=None, batch_size=None
-    ):
-        """Return (batch, observables, selected parameters) Jacobian via batched multi-observable reverse sweep."""
+    def jacobian(self, bindings_batch, *, parameters=None, batch_chunk_size=None, batch_size=None):
+        """Return (batch, observables, selected parameters) Jacobian via batched multi-observable
+        reverse sweep.
+        """
         names, derivatives = self._selection(parameters)
         bindings, count = self._bindings(bindings_batch, batch_size)
         n_obs = len(self.observables)
@@ -3093,7 +3204,9 @@ def adjoint_jacobian(
     batch_chunk_size=None,
     batch_size=None,
 ):
-    """Return (batch, observables, parameters) Jacobian via batched multi-observable adjoint reverse sweep."""
+    """Return (batch, observables, parameters) Jacobian via batched multi-observable adjoint reverse
+    sweep.
+    """
     return AdjointPlan(circuit, observables, parameters, max_qubits, max_memory_mb).jacobian(
         bindings_batch, batch_chunk_size=batch_chunk_size, batch_size=batch_size
     )

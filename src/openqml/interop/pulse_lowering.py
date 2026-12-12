@@ -593,9 +593,7 @@ class PulseInstruction:
         if type(raw_start) is float:
             start = raw_start
         elif isinstance(raw_start, bool) or not isinstance(raw_start, Real):
-            raise ValidationError(
-                f"start_ns must be a finite real number >= 0; got {raw_start!r}."
-            )
+            raise ValidationError(f"start_ns must be a finite real number >= 0; got {raw_start!r}.")
         else:
             start = float(raw_start)
 
@@ -762,7 +760,9 @@ class PulseSchedule:
         dt_ns: float = 0.25,
         apply_virtual_z: bool = True,
     ) -> dict[str, np.ndarray]:
-        """Synthesize per-channel complex IQ waveforms with cached templates and O(G) frame tracking."""
+        """Synthesize per-channel complex IQ waveforms with cached templates and O(G) frame
+        tracking.
+        """
         dt = _validate_positive_float(dt_ns, "dt_ns")
         if not self.instructions:
             return {}
@@ -928,9 +928,7 @@ class PulseSchedule:
                     gname = gname_raw or ("cx" if native_basis == "ibm_ecr" else "cz")
                     add_defcal(f"defcal {gname} {q_str} {{")
                     add_defcal(
-                        f"    play({ch}_frame, "
-                        f"cosine_tapered({amp:.6f}, {dur:.2f}ns, "
-                        f"{rf:.2f}ns));"
+                        f"    play({ch}_frame, cosine_tapered({amp:.6f}, {dur:.2f}ns, {rf:.2f}ns));"
                     )
                     if gname == "cx":
                         tgt = qubits[1] if len(qubits) > 1 else qubits[0]
@@ -975,10 +973,7 @@ class PulseSchedule:
                     f"{ch}: Square(amp={params.get('amp', 0.0):.4f})"
                 )
             elif env == "Acquire":
-                add_time(
-                    f"// t=[{start:.2f}ns, {end:.2f}ns] "
-                    f"{ch}: Acquire(dur={dur:.2f}ns)"
-                )
+                add_time(f"// t=[{start:.2f}ns, {end:.2f}ns] {ch}: Acquire(dur={dur:.2f}ns)")
             else:
                 raise ValidationError(f"Unsupported pulse envelope {env!r}.")
 
@@ -1312,9 +1307,7 @@ class PulseLoweringCompiler:
 
         # Rank physical qubits by coherence & 1Q error quality
         phys_score = [
-            -float(sq_err[p])
-            + 1e-6 * min(float(t1_map[p]), float(t2_map[p]))
-            + 1e-3 * len(adj[p])
+            -float(sq_err[p]) + 1e-6 * min(float(t1_map[p]), float(t2_map[p])) + 1e-3 * len(adj[p])
             for p in range(n_phys)
         ]
         ranked_phys = sorted(range(n_phys), key=phys_score.__getitem__, reverse=True)
@@ -1594,7 +1587,9 @@ class PulseLoweringCompiler:
             else:
                 c_half = math.cos(0.5 * angle)
                 s_half = math.sin(0.5 * angle)
-                phi, theta, lam = _su2_zyz_angles_4(c_half + 0j, -s_half + 0j, s_half + 0j, c_half + 0j)
+                phi, theta, lam = _su2_zyz_angles_4(
+                    c_half + 0j, -s_half + 0j, s_half + 0j, c_half + 0j
+                )
                 _emit_1q_zyz(ops, q, phi, theta, lam, basis)
 
         for op in routed.operations:
