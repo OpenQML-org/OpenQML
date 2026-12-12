@@ -4,13 +4,15 @@ import hashlib
 import logging
 import sys
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
-from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
 from numbers import Integral
+from threading import Lock
 from types import MappingProxyType
 
 from ..compute.kernel import compute_operation, get_compute_kernel, memory_budget
@@ -78,6 +80,51 @@ __all__ = (
 _RUNTIME_CONTEXT = ContextVar("openqml_runtime_backend", default=None)
 _UNSET = object()
 
+_TASK_TO_METHOD = MappingProxyType(
+    {
+        "expectations": "expectations_batch",
+        "sampling": "sample_batch",
+        "statevector": "run",
+        "density": "run_density",
+    }
+)
+_METHOD_TO_TASK = MappingProxyType(
+    {
+        "expectations_batch": "expectations",
+        "submit_expectations": "expectations",
+        "sample_batch": "sampling",
+        "submit_samples": "sampling",
+        "run": "statevector",
+        "run_batch": "statevector",
+        "run_density": "density",
+    }
+)
+_QPU_TRACKED_METHODS = frozenset(
+    {
+        "run",
+        "run_density",
+        "run_batch",
+        "expectations_batch",
+        "sample_batch",
+        "submit_expectations",
+        "submit_samples",
+    }
+)
+_GPU_FALLBACK_METHODS = frozenset(
+    {
+        "expectations_batch",
+        "sample_batch",
+        "run",
+        "run_density",
+        "run_batch",
+    }
+)
+_OBSERVED_PASSTHROUGH_ATTRS = frozenset(
+    {"name", "capabilities", "is_available", "device", "precision"}
+)
+_OBSERVED_BATCH_METHODS = frozenset({"submit_expectations", "submit_samples", "run_batch"})
+_ALLOWED_DEVICE_TYPES = frozenset({"QPU", "GPU", "CPU"})
+_NATIVE_DEVICE_TYPES = frozenset({"GPU", "CPU"})
 
 _GPU_DEGRADATION_MARKERS = (
     "out of memory",
@@ -92,6 +139,309 @@ _GPU_DEGRADATION_MARKERS = (
     "device-side assert",
     "allocator",
 )
+
+_STATIC_DECOMP_RULES = {
+    "id": (),
+    "u": ("p", "ry", "p"),
+    "h": ("u",),
+    "x": ("u",),
+    "y": ("u",),
+    "s": ("p",),
+    "sdg": ("p",),
+    "t": ("p",),
+    "tdg": ("p",),
+    "z": ("p",),
+    "sx": ("h", "s", "h"),
+    "sxdg": ("h", "sdg", "h"),
+    "rz": ("p",),
+    "p": ("rz",),
+    "rx": ("p", "ry", "p"),
+    "ry": ("p", "rx", "p"),
+    "swap": ("cx", "cx", "cx"),
+    "cx": ("h", "cz", "h"),
+    "cy": ("sdg", "cx", "s"),
+    "cz": ("h", "cx", "h"),
+    "ccx": (
+        "h",
+        "cx",
+        "tdg",
+        "cx",
+        "t",
+        "cx",
+        "tdg",
+        "cx",
+        "t",
+        "t",
+        "h",
+        "cx",
+        "t",
+        "tdg",
+        "cx",
+    ),
+    "rzz": ("cx", "rz", "cx"),
+    "rxx": ("h", "h", "cx", "rz", "cx", "h", "h"),
+    "ryy": ("sdg", "sdg", "h", "h", "cx", "rz", "cx", "h", "h", "s", "s"),
+    "cry": ("ry", "cx", "ry", "cx"),
+    "crz": ("rz", "cx", "rz", "cx"),
+    "crx": ("h", "crz", "h"),
+    "cp": ("p", "p", "cx", "p", "cx"),
+    "ch": ("cz", "cry"),
+    "cswap": ("cx", "ccx", "cx"),
+    "iswap": ("swap", "s", "s", "cz"),
+}
+_U_SHORTCUT_GATES = frozenset({"rx", "ry", "rz", "p"})
+_MAX_DECOMP_OPS = 100_000
+_MAX_DECOMP_DEPTH = 64
+_MAX_SUMMARY_CACHE = 4096
+
+_CIRCUIT_SUMMARY_CACHE: dict[int, tuple[weakref.ref, "_CircuitSummary"]] = {}
+_SUMMARY_LOCK = Lock()
+
+
+class _CircuitSummary:
+    """Cached structural metadata for a Circuit instance."""
+
+    __slots__ = (
+        "has_effects",
+        "has_blocks",
+        "max_depth",
+        "total_ops",
+        "non_unitary_count",
+        "unitary_counts",
+        "topology_digest",
+    )
+
+    def __init__(
+        self,
+        has_effects,
+        has_blocks,
+        max_depth,
+        total_ops,
+        non_unitary_count,
+        unitary_counts,
+    ):
+        self.has_effects = has_effects
+        self.has_blocks = has_blocks
+        self.max_depth = max_depth
+        self.total_ops = total_ops
+        self.non_unitary_count = non_unitary_count
+        self.unitary_counts = unitary_counts
+        self.topology_digest = None
+
+
+def _evict_summary(cid, ref):
+    with _SUMMARY_LOCK:
+        entry = _CIRCUIT_SUMMARY_CACHE.get(cid)
+        if entry is not None and entry[0] is ref:
+            _CIRCUIT_SUMMARY_CACHE.pop(cid, None)
+
+
+def _get_circuit_summary(circuit):
+    """Return cached structural metadata for a circuit without hashing its operations."""
+    cid = id(circuit)
+    entry = _CIRCUIT_SUMMARY_CACHE.get(cid)
+    if entry is not None and entry[0]() is circuit:
+        return entry[1]
+
+    from ..ir.core import UNITARY_GATES, Circuit
+
+    ops = circuit.operations
+    total_ops = len(ops)
+    has_effects = False
+    has_blocks = False
+    max_depth = 0
+    non_unitary = 0
+    counts: dict[str, int] = {}
+    pending = None
+
+    for op in ops:
+        name = op.name
+        if name in UNITARY_GATES:
+            key = (
+                ("unitary:1" if len(op.qubits) == 1 else "unitary:multi")
+                if name == "unitary"
+                else name
+            )
+            counts[key] = counts.get(key, 0) + 1
+        else:
+            non_unitary += 1
+            if name != "barrier":
+                has_effects = True
+        if op.blocks:
+            has_blocks = True
+            if pending is None:
+                pending = []
+            for block in op.blocks:
+                pending.append((block, 1))
+
+    if pending is not None:
+        while pending:
+            body, depth = pending.pop()
+            if depth > max_depth:
+                max_depth = depth
+            bops = body.operations
+            total_ops += len(bops)
+            for op in bops:
+                name = op.name
+                if name in UNITARY_GATES:
+                    key = (
+                        ("unitary:1" if len(op.qubits) == 1 else "unitary:multi")
+                        if name == "unitary"
+                        else name
+                    )
+                    counts[key] = counts.get(key, 0) + 1
+                else:
+                    non_unitary += 1
+                if op.blocks:
+                    next_depth = depth + 1
+                    for child in op.blocks:
+                        pending.append((child, next_depth))
+
+    summary = _CircuitSummary(
+        has_effects,
+        has_blocks,
+        max_depth,
+        total_ops,
+        non_unitary,
+        tuple(counts.items()),
+    )
+
+    if type(circuit) is Circuit:
+        ref = weakref.ref(circuit, partial(_evict_summary, cid))
+        with _SUMMARY_LOCK:
+            if len(_CIRCUIT_SUMMARY_CACHE) >= _MAX_SUMMARY_CACHE:
+                _CIRCUIT_SUMMARY_CACHE.clear()
+            _CIRCUIT_SUMMARY_CACHE[cid] = (ref, summary)
+    return summary
+
+
+@lru_cache(maxsize=256)
+def _basis_expansion_table(basis):
+    """Precompute exact expanded operation counts for every unitary gate under basis."""
+    from ..ir.core import UNITARY_GATES
+
+    has_u = "u" in basis
+    has_unitary = "unitary" in basis
+
+    def expand(name, ancestors):
+        if name in basis:
+            return 1
+        if name == "unitary:1":
+            return 1 if has_unitary else expand("u", ancestors | {"unitary"})
+        if name == "unitary:multi":
+            return 1 if has_unitary else None
+        if name in ancestors:
+            return None
+        if has_u and name in _U_SHORTCUT_GATES:
+            children = ("u",)
+        else:
+            children = _STATIC_DECOMP_RULES.get(name)
+            if children is None:
+                return None
+        next_anc = ancestors | {name}
+        total = 0
+        for child in children:
+            sub = expand(child, next_anc)
+            if sub is None:
+                return None
+            total += sub
+        return total
+
+    empty = frozenset()
+    table = {}
+    for gate_name in UNITARY_GATES:
+        if gate_name == "unitary":
+            table["unitary:1"] = expand("unitary:1", empty)
+            table["unitary:multi"] = expand("unitary:multi", empty)
+        else:
+            table[gate_name] = expand(gate_name, empty)
+    return table
+
+
+def _is_decomposable_fast(summary, basis, full_basis):
+    """Return True if circuit is guaranteed to pass decompose(circuit, basis=basis)."""
+    if summary.max_depth > _MAX_DECOMP_DEPTH or summary.total_ops > _MAX_DECOMP_OPS:
+        return False
+    if basis == full_basis:
+        return True
+    table = _basis_expansion_table(basis)
+    expanded = summary.non_unitary_count
+    for gate_name, count in summary.unitary_counts:
+        factor = table.get(gate_name)
+        if factor is None:
+            return False
+        expanded += factor * count
+        if expanded > _MAX_DECOMP_OPS:
+            return False
+    return True
+
+
+def _circuit_topology_digest(circuit, summary=None):
+    """Return the cached SHA-256 digest of a circuit's gate topology."""
+    if summary is None:
+        summary = _get_circuit_summary(circuit)
+    cached = summary.topology_digest
+    if cached is not None:
+        return cached
+    if not summary.has_blocks:
+        parts = [
+            (
+                f"(({idx},), {op.name!r}, {op.qubits!r}, (), {len(op.params)}, None)"
+                if not op.clbits and op.condition is None
+                else repr(((idx,), op.name, op.qubits, op.clbits, len(op.params), op.condition))
+            )
+            for idx, op in enumerate(circuit.operations)
+        ]
+    else:
+        parts = [
+            repr((path, op.name, op.qubits, op.clbits, len(op.params), op.condition))
+            for path, op in circuit.walk_operations()
+        ]
+    digest = hashlib.sha256("".join(parts).encode()).digest()
+    summary.topology_digest = digest
+    return digest
+
+
+def _request_feedback_signature(request):
+    """Compute the device-independent (width, topology_obs_hex) signature once per request."""
+    circuits = request.circuits
+    if not circuits:
+        digest = hashlib.sha256(repr(request.observables).encode()).hexdigest()
+        return 0, digest
+    seen_ids = set()
+    topologies = set()
+    width = 0
+    for circuit in circuits:
+        cid = id(circuit)
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        q = circuit.num_qubits
+        if q > width:
+            width = q
+        topologies.add(_circuit_topology_digest(circuit))
+    digest = hashlib.sha256()
+    if len(topologies) == 1:
+        digest.update(next(iter(topologies)))
+    else:
+        for topology in sorted(topologies):
+            digest.update(topology)
+    digest.update(repr(request.observables).encode())
+    return width, digest.hexdigest()
+
+
+def _dedupe_circuits(circuits):
+    """Deduplicate circuits by object identity while preserving first-seen order."""
+    if len(circuits) <= 1:
+        return circuits
+    seen = set()
+    unique = []
+    for circuit in circuits:
+        cid = id(circuit)
+        if cid not in seen:
+            seen.add(cid)
+            unique.append(circuit)
+    return tuple(unique)
 
 
 def _is_gpu_degradation_error(exc, *, _seen=None):
@@ -180,7 +530,7 @@ def _dispatch_readouts(observables, circuits, task):
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DispatchCandidate:
     backend: str
     device: str
@@ -189,7 +539,7 @@ class DispatchCandidate:
     estimate: dict | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DispatchPlan:
     backend: str
     device: str
@@ -204,7 +554,16 @@ class DispatchPlan:
             "backend": self.backend,
             "device": self.device,
             "task": self.task,
-            "candidates": [asdict(c) for c in self.candidates],
+            "candidates": [
+                {
+                    "backend": c.backend,
+                    "device": c.device,
+                    "eligible": c.eligible,
+                    "reason": c.reason,
+                    "estimate": None if c.estimate is None else dict(c.estimate),
+                }
+                for c in self.candidates
+            ],
             "decision": self.decision,
             "pareto_backends": list(self.pareto_backends),
         }
@@ -224,6 +583,7 @@ class QPUBackend:
     execution_profile: object = None
     recovery: RecoveryPolicy = field(default_factory=RecoveryPolicy)
     _breaker: object = field(default=None, repr=False, compare=False)
+    _cached_caps: object = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         from .backends import _validate_backend
@@ -242,7 +602,13 @@ class QPUBackend:
 
     @property
     def capabilities(self):
-        return replace(self.backend.capabilities, device_type="QPU")
+        raw = self.backend.capabilities
+        cached = self._cached_caps
+        if cached is not None and cached[0] is raw:
+            return cached[1]
+        resolved = raw if raw.device_type == "QPU" else replace(raw, device_type="QPU")
+        object.__setattr__(self, "_cached_caps", (raw, resolved))
+        return resolved
 
     def is_available(self):
         if not self._breaker.available():
@@ -297,30 +663,38 @@ class QPUBackend:
                     if not isinstance(counts, Mapping):
                         raise BackendError("Backend sample_batch entries must be mappings.")
                     expected_width = (
-                        circuit.num_clbits if circuit.num_clbits > 0 else circuit.num_qubits
+                        circuit.num_clbits if circuit.has_classical_outputs else circuit.num_qubits
                     )
                     total = 0
                     clean_counts = {}
                     for bitstring, count in counts.items():
                         if (
-                            not isinstance(bitstring, str)
+                            (type(bitstring) is not str and not isinstance(bitstring, str))
                             or len(bitstring) != expected_width
-                            or any(ch not in ("0", "1") for ch in bitstring)
+                            or bitstring.strip("01")
                         ):
                             raise BackendError(
                                 f"Backend returned an invalid measurement bitstring {bitstring!r} "
                                 f"(expected length {expected_width} over '0'/'1')."
                             )
-                        if (
-                            isinstance(count, bool)
-                            or not isinstance(count, Integral)
-                            or int(count) < 0
-                        ):
-                            raise BackendError(
-                                f"Backend returned an invalid shot count {count!r} "
-                                f"for bitstring {bitstring!r}."
-                            )
-                        c_int = int(count)
+                        if type(count) is int:
+                            if count < 0:
+                                raise BackendError(
+                                    f"Backend returned an invalid shot count {count!r} "
+                                    f"for bitstring {bitstring!r}."
+                                )
+                            c_int = count
+                        else:
+                            if (
+                                isinstance(count, bool)
+                                or not isinstance(count, Integral)
+                                or int(count) < 0
+                            ):
+                                raise BackendError(
+                                    f"Backend returned an invalid shot count {count!r} "
+                                    f"for bitstring {bitstring!r}."
+                                )
+                            c_int = int(count)
                         total += c_int
                         clean_counts[bitstring] = c_int
                     if expected_shots is not None and total != expected_shots:
@@ -335,15 +709,7 @@ class QPUBackend:
         implementation = getattr(object.__getattribute__(self, "backend"), name)
         if name == "with_shots" and callable(implementation):
             return lambda shots: replace(self, backend=implementation(shots))
-        if name in {
-            "run",
-            "run_density",
-            "run_batch",
-            "expectations_batch",
-            "sample_batch",
-            "submit_expectations",
-            "submit_samples",
-        } and callable(implementation):
+        if name in _QPU_TRACKED_METHODS and callable(implementation):
 
             def invoke(*args, **kwargs):
                 if not self.is_available():
@@ -419,6 +785,16 @@ def register_qpu_backend(
 class _GPUFallbackBackend:
     """Wrap an auto-resolved GPU backend so runtime GPU OOM degrades cleanly to CPU."""
 
+    __slots__ = (
+        "backend",
+        "_scheduler",
+        "_task",
+        "_circuits",
+        "_observables",
+        "_options",
+        "_shots",
+    )
+
     def __init__(self, backend, scheduler, task, circuits, observables, options, shots):
         self.backend = backend
         self._scheduler = scheduler
@@ -430,13 +806,7 @@ class _GPUFallbackBackend:
 
     def __getattr__(self, name):
         target = getattr(self.backend, name)
-        if name in {
-            "expectations_batch",
-            "sample_batch",
-            "run",
-            "run_density",
-            "run_batch",
-        } and callable(target):
+        if name in _GPU_FALLBACK_METHODS and callable(target):
 
             def invoke_with_fallback(*args, **kwargs):
                 try:
@@ -514,43 +884,46 @@ class PriorityBackend:
         native_candidates=(),
         allowed_devices=None,
         _collect=False,
+        _validated=False,
     ):
         """Inspect an automatic route without executing a circuit or cloud job."""
         from ..ir.compiler import decompose
-        from ..ir.core import Circuit
+        from ..ir.core import UNITARY_GATES, Circuit
         from ..ir.observables import SparseHamiltonian, SparsePauliString
         from .backends import _LOCK, _REGISTRY, check_effects, get_backend
 
-        methods = {
-            "expectations": "expectations_batch",
-            "sampling": "sample_batch",
-            "statevector": "run",
-            "density": "run_density",
-        }
-        if task not in methods:
+        method_name = _TASK_TO_METHOD.get(task)
+        if method_name is None:
             raise ValidationError("Unknown dispatch task.")
         if shots is not None:
             validate_shots(shots)
         if allowed_devices is not None:
             allowed_devices = frozenset(_as_tuple(allowed_devices, "allowed_devices"))
-            if not allowed_devices or allowed_devices - {"QPU", "GPU", "CPU"}:
+            if not allowed_devices or allowed_devices - _ALLOWED_DEVICE_TYPES:
                 raise ValidationError("allowed_devices must contain QPU, GPU or CPU.")
-        circuits = (circuits,) if isinstance(circuits, Circuit) else _as_tuple(circuits, "circuits")
-        if not circuits:
-            raise ValidationError("Dispatch planning requires at least one circuit.")
-        if any(not isinstance(c, Circuit) for c in circuits):
-            raise ValidationError("Dispatch inputs must be Circuit objects.")
-        observables = _dispatch_readouts(observables, circuits, task)
+        if not _validated:
+            circuits = (
+                (circuits,) if isinstance(circuits, Circuit) else _as_tuple(circuits, "circuits")
+            )
+            if not circuits:
+                raise ValidationError("Dispatch planning requires at least one circuit.")
+            if any(not isinstance(c, Circuit) for c in circuits):
+                raise ValidationError("Dispatch inputs must be Circuit objects.")
+            observables = _dispatch_readouts(observables, circuits, task)
         sparse = task == "expectations" and any(
             isinstance(obs, (SparsePauliString, SparseHamiltonian)) for obs in observables
         )
         options = ExecutionOptions() if options is None else options
         if not isinstance(options, ExecutionOptions):
             raise ValidationError("options must be ExecutionOptions.")
-        if any(
-            options.max_qubits is not None and c.num_qubits > options.max_qubits for c in circuits
-        ):
+        unique_circuits = _dedupe_circuits(circuits)
+        max_circuit_qubits = max(c.num_qubits for c in unique_circuits)
+        if options.max_qubits is not None and max_circuit_qubits > options.max_qubits:
             raise ResourceError("Circuit exceeds the requested qubit limit.")
+        summaries = tuple(_get_circuit_summary(c) for c in unique_circuits)
+        any_has_effects = any(s.has_effects for s in summaries)
+        max_circuit_clbits = max(c.num_clbits for c in unique_circuits) if task == "sampling" else 0
+        clbit_budget = memory_budget(options.max_memory_mb) * 2**20 if task == "sampling" else 0
         with _LOCK:
             devices = [d for d in _REGISTRY.values() if d.capabilities.device_type == "QPU"]
             configured_gpu = tuple(
@@ -568,7 +941,7 @@ class PriorityBackend:
                 or device.name in names
                 or not isinstance(getattr(device, "capabilities", None), BackendCapabilities)
                 or getattr(getattr(device, "capabilities", None), "device_type", None)
-                not in {"GPU", "CPU"}
+                not in _NATIVE_DEVICE_TYPES
             ):
                 raise ValidationError(
                     "Native candidates need unique local backend names and capabilities."
@@ -583,6 +956,12 @@ class PriorityBackend:
         gpu_defaults = configured_gpu + (
             () if any(d.name == "gpu" for d in configured_gpu) else ("gpu",)
         )
+        verified_bases: set[frozenset[str]] = set()
+        is_expectation = task == "expectations"
+        is_sampling = task == "sampling"
+        is_density = task == "density"
+        is_statevector = task == "statevector"
+
         for device in (*devices, *(native_gpu or gpu_defaults), *(native_cpu or ("cpu",))):
             if isinstance(device, str):
                 device = get_backend(device)
@@ -595,36 +974,50 @@ class PriorityBackend:
                     raise ValidationError("Device availability must be a boolean.")
                 if not available:
                     raise ResourceError("Device is unavailable or has not been enabled.")
-                if not callable(getattr(device, methods[task], None)):
+                if not callable(getattr(device, method_name, None)):
                     raise ValidationError(f"No {task} interface.")
-                if task == "expectations" and not caps.native_expectations:
+                if is_expectation and not caps.native_expectations:
                     raise ValidationError("No native expectation interface.")
                 if sparse and not caps.sparse_observables:
                     raise ValidationError("Backend requires dense observables.")
-                if task == "sampling" and not caps.native_sampling:
+                if is_sampling and not caps.native_sampling:
                     raise ValidationError("No native sampling interface.")
-                if (
-                    task == "sampling"
-                    and caps.device_type != "CPU"
-                    and any(
-                        c.num_clbits > memory_budget(options.max_memory_mb) * 2**20
-                        for c in circuits
-                    )
-                ):
+                if is_sampling and caps.device_type != "CPU" and max_circuit_clbits > clbit_budget:
                     raise ResourceError(
                         "The native sampler's full classical strings exceed the budget."
                     )
-                if task == "density" and not caps.density_matrix:
+                if is_density and not caps.density_matrix:
                     raise ValidationError("No density matrix interface.")
-                if task == "expectations" and self.require_exact and not caps.exact_expectations:
+                if is_expectation and self.require_exact and not caps.exact_expectations:
                     raise ValidationError("Exact expectations are required by this policy.")
-                for circuit in circuits:
-                    if caps.max_qubits is not None and circuit.num_qubits > caps.max_qubits:
-                        raise ResourceError("Circuit exceeds the device's physical width.")
-                    check_effects(circuit, device, expectation=task == "expectations")
-                    if task == "statevector" and circuit.has_effects:
-                        raise ValidationError("Effects do not have a single pure output state.")
-                    decompose(circuit, basis=caps.gates)
+
+                gates = caps.gates
+                basis_verified = gates in verified_bases
+                if (
+                    caps.max_qubits is None or max_circuit_qubits <= caps.max_qubits
+                ) and not any_has_effects:
+                    if not basis_verified:
+                        for circuit, summary in zip(unique_circuits, summaries, strict=True):
+                            if not _is_decomposable_fast(summary, gates, UNITARY_GATES):
+                                decompose(circuit, basis=gates)
+                        verified_bases.add(gates)
+                else:
+                    for circuit, summary in zip(unique_circuits, summaries, strict=True):
+                        if caps.max_qubits is not None and circuit.num_qubits > caps.max_qubits:
+                            raise ResourceError("Circuit exceeds the device's physical width.")
+                        if summary.has_effects:
+                            check_effects(circuit, device, expectation=is_expectation)
+                            if is_statevector:
+                                raise ValidationError(
+                                    "Effects do not have a single pure output state."
+                                )
+                        if not basis_verified and not _is_decomposable_fast(
+                            summary, gates, UNITARY_GATES
+                        ):
+                            decompose(circuit, basis=gates)
+                    if not basis_verified:
+                        verified_bases.add(gates)
+
                 admit = getattr(device, "admit", None)
                 if admit is not None:
                     _preflight(device, partial(admit, task, circuits, observables, options=options))
@@ -642,7 +1035,7 @@ class PriorityBackend:
             candidates.append(
                 DispatchCandidate(
                     device.name,
-                    device.capabilities.device_type,
+                    caps.device_type,
                     True,
                     "Available and supports the requested task and resource policy.",
                 )
@@ -650,9 +1043,7 @@ class PriorityBackend:
             eligible.append(device)
             if _collect:
                 continue
-            return DispatchPlan(
-                device.name, device.capabilities.device_type, task, tuple(candidates), device
-            )
+            return DispatchPlan(device.name, caps.device_type, task, tuple(candidates), device)
         if _collect:
             return tuple(eligible), tuple(candidates)
         raise ResourceError(
@@ -738,25 +1129,13 @@ class PriorityBackend:
             return invoke(fallback, "run_density", circuit, options=options)
 
 
-def _feedback_key(device, request, shots, *, rows=None):
+def _feedback_key(device, request, shots, *, rows=None, _signature=None):
     # Shape/resource class, not parameter values or user data. Profile sources
     # distinguish layouts and calibration regimes chosen by a quote callback.
-    width = max(c.num_qubits for c in request.circuits)
-    digest = hashlib.sha256()
-    topologies = set()
-    for circuit in request.circuits:
-        topology = hashlib.sha256()
-        for path, op in circuit.walk_operations():
-            topology.update(
-                repr((path, op.name, op.qubits, op.clbits, len(op.params), op.condition)).encode()
-            )
-        topologies.add(topology.digest())
-    for topology in sorted(topologies):
-        digest.update(topology)
-    digest.update(repr(request.observables).encode())
+    width, digest_hex = _request_feedback_signature(request) if _signature is None else _signature
     if rows is None:
         rows = max(len(request.circuits), request.workload.batch_size or 0)
-    return device.name, request.task, width, digest.hexdigest(), rows.bit_length(), shots
+    return device.name, request.task, width, digest_hex, rows.bit_length(), shots
 
 
 @dataclass(frozen=True)
@@ -804,7 +1183,7 @@ class CostAwareBackend(PriorityBackend):
         self.__dict__.update(state)
         self.__post_init__()
 
-    def _quote(self, device, request):
+    def _quote(self, device, request, *, _signature=None):
         profile = self.profiles.get(device.name, getattr(device, "execution_profile", None))
         if callable(profile):
             profile = _preflight(device, lambda: profile(request))
@@ -812,27 +1191,30 @@ class CostAwareBackend(PriorityBackend):
             raise ResourceError("No workload cost/quality profile; QPU capability is not a quote.")
         if not isinstance(profile, ExecutionProfile):
             raise ValidationError("Quote callbacks must return ExecutionProfile.")
-        if device.capabilities.device_type == "QPU" and any(
-            getattr(profile, name) is None
-            for name in ("queue_seconds", "cost_per_second", "noise_bias")
+        caps = device.capabilities
+        if caps.device_type == "QPU" and (
+            profile.queue_seconds is None
+            or profile.cost_per_second is None
+            or profile.noise_bias is None
         ):
             raise ResourceError("QPU quotes require explicit queue, pricing and noise estimates.")
         if self.ledger is not None and profile.cost_per_second is None:
             raise ResourceError("Spending admission requires explicit pricing.")
         exact = request.task in {"statevector", "density"} or (
-            request.task == "expectations" and device.capabilities.exact_expectations
+            request.task == "expectations" and caps.exact_expectations
         )
         adjustable = request.task == "expectations" and callable(
             getattr(device, "with_shots", None)
         )
-        if device.capabilities.device_type not in request.workload.native_devices:
+        if caps.device_type not in request.workload.native_devices:
             request = replace(
                 request, workload=replace(request.workload, native_gradient_evaluations=None)
             )
         cost = estimate_cost(
             profile, request, self.policy, exact=exact, adjustable_shots=adjustable
         )
-        key = (*_feedback_key(device, request, cost.shots), profile.source)
+        signature = _request_feedback_signature(request) if _signature is None else _signature
+        key = (*_feedback_key(device, request, cost.shots, _signature=signature), profile.source)
         median, upper, count = self.feedback.correction(key)
         classical = request.workload.steps * request.workload.classical_seconds_per_step
         margin = 1 + self.policy.risk_sigma * profile.relative_uncertainty
@@ -844,7 +1226,9 @@ class CostAwareBackend(PriorityBackend):
             observations=count,
         )
         if request.workload.execution_batches is not None:
-            corrected = self._phase_feedback(device, profile, request, cost, exact)
+            corrected = self._phase_feedback(
+                device, profile, request, cost, exact, _signature=signature
+            )
         check_cost(corrected, self.policy)
         if (
             self.ledger is not None
@@ -853,14 +1237,18 @@ class CostAwareBackend(PriorityBackend):
             raise ResourceError("Forecast exceeds the remaining session spending budget.")
         return profile, corrected, key, cost
 
-    def _phase_feedback(self, device, profile, request, cost, exact):
+    def _phase_feedback(self, device, profile, request, cost, exact, *, _signature=None):
         """Correct known sequential call phases using their own observed batch classes."""
+        signature = _request_feedback_signature(request) if _signature is None else _signature
         seconds = request.workload.steps * request.workload.classical_seconds_per_step
         uncertainty = 1 + self.policy.risk_sigma * profile.relative_uncertainty
         upper = seconds * uncertainty
         observations = {}
         for rows, repeats, (wall, *_) in _execution_phases(profile, request, exact, cost.shots):
-            key = (*_feedback_key(device, request, cost.shots, rows=rows), profile.source)
+            key = (
+                *_feedback_key(device, request, cost.shots, rows=rows, _signature=signature),
+                profile.source,
+            )
             median, margin, count = self.feedback.correction(key)
             observations[key] = count
             seconds += repeats * wall * median
@@ -928,25 +1316,27 @@ class CostAwareBackend(PriorityBackend):
             native_candidates=native_candidates,
             allowed_devices=allowed_devices,
             _collect=True,
+            _validated=True,
         )
         if only_backend is not None:
             if not isinstance(only_backend, str):
                 raise ValidationError("only_backend must be a backend name.")
             devices = tuple(d for d in devices if d.name == only_backend)
         request = SchedulingRequest(circuits, observables, task, options, work, shots)
+        signature = _request_feedback_signature(request) if devices else None
         candidates = list(admission)
         by_name = {c.backend: i for i, c in enumerate(candidates)}
         quoted, costs, unprofiled = [], [], []
         constrained = (
             self.policy.require_profiles
             or self.ledger is not None
-            or any(
-                getattr(self.policy, k) is not None for k in ("max_cost", "max_seconds", "max_rmse")
-            )
+            or self.policy.max_cost is not None
+            or self.policy.max_seconds is not None
+            or self.policy.max_rmse is not None
         )
         for device in devices:
             try:
-                profile, cost, key, _ = self._quote(device, request)
+                profile, cost, key, _ = self._quote(device, request, _signature=signature)
             except (ResourceError, BackendUnavailableError, ValidationError) as exc:
                 missing = (
                     device.name not in self.profiles
@@ -1020,16 +1410,16 @@ class CostAwareBackend(PriorityBackend):
 
 
 class _ObservedBackend:
+    __slots__ = ("backend", "scheduler", "profile", "task", "observables", "shots")
+
     def __init__(self, backend, scheduler, profile, task, observables, shots):
         self.backend, self.scheduler, self.profile = backend, scheduler, profile
         self.task, self.observables, self.shots = task, observables, shots
 
     def __getattr__(self, name):
-        if name in {"name", "capabilities", "is_available", "device", "precision"}:
+        if name in _OBSERVED_PASSTHROUGH_ATTRS:
             return getattr(self.backend, name)
-        if name in {"submit_expectations", "submit_samples", "run_batch"} and callable(
-            getattr(self.backend, name, None)
-        ):
+        if name in _OBSERVED_BATCH_METHODS and callable(getattr(self.backend, name, None)):
             return getattr(self, f"_{name}")
         raise AttributeError(name)
 
@@ -1055,13 +1445,17 @@ class _ObservedBackend:
         if not circuits or any(not isinstance(circuit, Circuit) for circuit in circuits):
             raise ValidationError("Submit at least one Circuit.")
         _limits(circuits, self.backend, options.max_qubits)
-        for circuit in circuits:
+        expectation = method == "submit_expectations"
+        is_run_batch = method == "run_batch"
+        for circuit in _dedupe_circuits(circuits):
             if circuit.parameters:
                 raise ValidationError("Submission requires fully bound circuits.")
-            if method == "run_batch" and circuit.has_effects:
-                raise ValidationError("Statevector batches require unitary circuits.")
-            check_effects(circuit, self.backend, expectation=method == "submit_expectations")
-        if method == "submit_expectations":
+            summary = _get_circuit_summary(circuit)
+            if summary.has_effects:
+                if is_run_batch:
+                    raise ValidationError("Statevector batches require unitary circuits.")
+                check_effects(circuit, self.backend, expectation=expectation)
+        if expectation:
             args = (
                 _observables(args[0], circuits, allow_sparse=self.capabilities.sparse_observables),
             )
@@ -1073,15 +1467,7 @@ class _ObservedBackend:
     def _invoke(self, method, circuits, *args, options, callback=None, retry=False):
         from .recovery import PendingJob
 
-        task = {
-            "expectations_batch": "expectations",
-            "submit_expectations": "expectations",
-            "sample_batch": "sampling",
-            "submit_samples": "sampling",
-            "run": "statevector",
-            "run_batch": "statevector",
-            "run_density": "density",
-        }.get(method, self.task)
+        task = _METHOD_TO_TASK.get(method, self.task)
         observables = tuple(args[1]) if task == "expectations" and method else self.observables
         shots = args[1] if method in {"sample_batch", "submit_samples"} else (self.shots or None)
         if method in {"expectations_batch", "submit_expectations"}:
@@ -1177,16 +1563,16 @@ class _ObservedBackend:
 
         ledger = self.scheduler.ledger
         try:
-            chunks = [
-                circuits[i : i + profile.max_batch_size]
-                for i in range(0, len(circuits), profile.max_batch_size)
-            ]
+            max_batch = profile.max_batch_size
+            n_circuits = len(circuits)
+            chunks = [circuits[i : i + max_batch] for i in range(0, n_circuits, max_batch)]
+            n_chunks = len(chunks)
             seeds = (
-                [None] * len(chunks)
+                [None] * n_chunks
                 if options.seed is None
                 else [
                     int(seed.generate_state(1)[0])
-                    for seed in np.random.SeedSequence(options.seed).spawn(len(chunks))
+                    for seed in np.random.SeedSequence(options.seed).spawn(n_chunks)
                 ]
             )
             locals_ = [replace(options, seed=seed) for seed in seeds]
@@ -1201,8 +1587,8 @@ class _ObservedBackend:
             job = profile.cost_per_job * (
                 1 + self.scheduler.policy.risk_sigma * profile.relative_uncertainty
             )
-            variable = max(0, cost.upper_cost - len(chunks) * job)
-            charges = [job + variable * (len(chunk) / len(circuits)) for chunk in chunks[:-1]]
+            variable = max(0, cost.upper_cost - n_chunks * job)
+            charges = [job + variable * (len(chunk) / n_circuits) for chunk in chunks[:-1]]
             charges.append(max(0, cost.upper_cost - sum(charges)))
         except BaseException:
             if ledger is not None:
@@ -1230,7 +1616,7 @@ class _ObservedBackend:
                 else [row for chunk in results for row in chunk]
             )
 
-        indices = range(len(chunks))
+        indices = range(n_chunks)
         calls = [partial(copy_context().run, submit, i) for i in indices]
         pending = PendingBatch([partial(copy_context().run, resume, i) for i in indices], combine)
         try:
@@ -1238,7 +1624,7 @@ class _ObservedBackend:
                 for i, call in enumerate(calls):
                     pending.take(i, call)
             else:
-                with ThreadPoolExecutor(max_workers=min(profile.concurrency, len(chunks))) as pool:
+                with ThreadPoolExecutor(max_workers=min(profile.concurrency, n_chunks)) as pool:
                     futures = [pool.submit(pending.take, i, call) for i, call in enumerate(calls)]
                     for future in futures:
                         future.result()
@@ -1257,10 +1643,16 @@ class _ObservedBackend:
         observables = _observables(
             observables, circuits, allow_sparse=self.capabilities.sparse_observables
         )
+        if not circuits:
+            import numpy as np
+
+            return np.empty((0, len(observables)), dtype=float)
         return self._invoke("expectations_batch", circuits, circuits, observables, options=options)
 
     def sample_batch(self, circuits, shots, *, options):
         shots, circuits = validate_shots(shots), _as_tuple(circuits, "circuits")
+        if not circuits:
+            return []
         return self._invoke("sample_batch", circuits, circuits, shots, options=options)
 
     def run(self, circuit, *, options):

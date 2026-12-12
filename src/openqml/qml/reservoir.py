@@ -147,6 +147,7 @@ def _solve_ridge(
     Xc = X - x_mean
     Yc = Y - y_mean
 
+    _, svals, Vt = np.linalg.svd(Xc, full_matrices=False)
     n_samples, n_features = Xc.shape
 
     if alpha > 0.0 and n_samples >= n_features:
@@ -156,18 +157,17 @@ def _solve_ridge(
             L = np.linalg.cholesky(gram)
             Z = np.linalg.solve(L, Xc.T @ Yc)
             W = np.linalg.solve(L.T, Z)
-            svals = np.linalg.svd(Xc, compute_uv=False)
             return W, y_mean - x_mean @ W, svals
         except np.linalg.LinAlgError:
             pass
 
     U, svals, Vt = np.linalg.svd(Xc, full_matrices=False)
     if alpha == 0.0:
-        cutoff = max(Xc.shape) * np.finfo(svals.dtype).eps * svals.max(initial=0.0)
-        inv_filt = np.divide(1.0, svals, out=np.zeros_like(svals), where=svals > cutoff)
+        tol = max(Xc.shape) * np.finfo(np.float64).eps * (float(svals[0]) if svals.size else 1.0)
+        inv_filt = np.where(svals > tol, 1.0 / np.where(svals > tol, svals, 1.0), 0.0)
     else:
         denom = svals**2 + alpha
-        inv_filt = svals / np.maximum(denom, 1e-30)
+        inv_filt = np.where(denom > 0.0, svals / np.maximum(denom, 1e-30), 0.0)
     W = (Vt.T * inv_filt) @ (U.T @ Yc)
     return W, y_mean - x_mean @ W, svals
 

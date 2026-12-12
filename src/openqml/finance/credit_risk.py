@@ -35,14 +35,16 @@ import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, CircuitBuilder
-from ..sim.dense import statevector
 from .quantum_risk import (
     QuantumTailRiskEstimator,
     _append_grover_rudolph,
     _append_ucry,
-    build_payoff_circuit,
 )
-from .rough_vol_iqae import IterativeQuantumAmplitudeEstimator, _norm_cdf
+from .rough_vol_iqae import (
+    IterativeQuantumAmplitudeEstimator,
+    _erfc_vec,
+    _norm_cdf_vec,
+)
 
 __all__ = [
     "Obligor",
@@ -56,38 +58,192 @@ __all__ = [
     "QuantumCVAEngine",
 ]
 
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_SQRT2PI = math.sqrt(2.0 * math.pi)
+_PPF_P_LOW = 0.02425
+_PPF_P_HIGH = 1.0 - _PPF_P_LOW
+
+_PPF_A = (
+    -3.969683028665376e01,
+    2.209460984245205e02,
+    -2.759285104469687e02,
+    1.383577518672690e02,
+    -3.066479806614716e01,
+    2.506628277459239e00,
+)
+_PPF_B = (
+    -5.447609879822406e01,
+    1.615858368580409e02,
+    -1.556989798598866e02,
+    6.680131188771972e01,
+    -1.328068155288572e01,
+)
+_PPF_C = (
+    -7.784894002430293e-03,
+    -3.223964580411365e-01,
+    -2.400758277161838e00,
+    -2.549732539343734e00,
+    4.374664141464968e00,
+    2.938163982698783e00,
+)
+_PPF_D = (
+    7.784695709041462e-03,
+    3.224671290700398e-01,
+    2.445134137142996e00,
+    3.754408661907416e00,
+)
+
+_MAX_CUMULANT_CACHE = 64
+
 
 def _norm_ppf(p: float) -> float:
-    """Inverse standard normal CDF Phi^{-1}(p) via bisection to 1e-13 accuracy."""
+    """Inverse standard normal CDF Phi^{-1}(p) via Acklam rational approximation + Halley step."""
     if not (0.0 < p < 1.0):
         raise ValidationError(f"Probability for normal PPF must lie in (0, 1); got {p!r}.")
-    lo, hi = -10.0, 10.0
-    for _ in range(70):
-        mid = 0.5 * (lo + hi)
-        if _norm_cdf(mid) < p:
-            lo = mid
+    a0, a1, a2, a3, a4, a5 = _PPF_A
+    b0, b1, b2, b3, b4 = _PPF_B
+    c0, c1, c2, c3, c4, c5 = _PPF_C
+    d0, d1, d2, d3 = _PPF_D
+    if p < _PPF_P_LOW:
+        q = math.sqrt(-2.0 * math.log(p))
+        x = (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5) / (
+            (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        )
+    elif p <= _PPF_P_HIGH:
+        q = p - 0.5
+        r = q * q
+        x = (
+            (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5)
+            * q
+            / (((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0)
+        )
+    else:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        x = -(((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5) / (
+            (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        )
+
+    if abs(x) < 37.0:
+        if p <= 0.5:
+            err = 0.5 * math.erfc(-x * _INV_SQRT2) - p
         else:
-            hi = mid
-        if hi - lo <= 1e-14:
-            break
-    return 0.5 * (lo + hi)
+            err = (1.0 - p) - 0.5 * math.erfc(x * _INV_SQRT2)
+        u = err * _SQRT2PI * math.exp(0.5 * x * x)
+        x -= u / (1.0 + 0.5 * x * u)
+    return x
+
+
+def _norm_ppf_vec(p: np.ndarray) -> np.ndarray:
+    """Vectorized inverse standard normal CDF Phi^{-1}(p) to full double precision."""
+    arr = np.asarray(p, dtype=np.float64)
+    if np.any(arr <= 0.0) or np.any(arr >= 1.0) or not np.all(np.isfinite(arr)):
+        raise ValidationError("All probabilities for normal PPF must lie strictly in (0, 1).")
+
+    a0, a1, a2, a3, a4, a5 = _PPF_A
+    b0, b1, b2, b3, b4 = _PPF_B
+    c0, c1, c2, c3, c4, c5 = _PPF_C
+    d0, d1, d2, d3 = _PPF_D
+
+    out = np.empty_like(arr)
+    low = arr < _PPF_P_LOW
+    high = arr > _PPF_P_HIGH
+    mid = ~(low | high)
+
+    if np.any(low):
+        q = np.sqrt(-2.0 * np.log(arr[low]))
+        out[low] = (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5) / (
+            (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        )
+    if np.any(mid):
+        q = arr[mid] - 0.5
+        r = q * q
+        out[mid] = (
+            (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5)
+            * q
+            / (((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0)
+        )
+    if np.any(high):
+        q = np.sqrt(-2.0 * np.log(1.0 - arr[high]))
+        out[high] = -(((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5) / (
+            (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        )
+
+    refine = np.abs(out) < 37.0
+    if np.any(refine):
+        xr = out[refine]
+        pr = arr[refine]
+        err = np.where(
+            pr <= 0.5,
+            0.5 * _erfc_vec(-xr * _INV_SQRT2) - pr,
+            (1.0 - pr) - 0.5 * _erfc_vec(xr * _INV_SQRT2),
+        )
+        u = err * _SQRT2PI * np.exp(0.5 * xr * xr)
+        out[refine] = xr - u / (1.0 + 0.5 * xr * u)
+    return out
 
 
 def _discretized_normal_factor(n_z: int, z_max: float = 3.0) -> tuple[np.ndarray, np.ndarray]:
     """Discretize Z ~ N(0, 1) onto 2^{n_z} symmetric grid points on [-z_max, z_max]."""
     num_states = 1 << n_z
     z_grid = np.linspace(-z_max, z_max, num_states, dtype=np.float64)
-    # Exact Gaussian cell probabilities via midpoint bin edges
-    dz = z_grid[1] - z_grid[0] if num_states > 1 else 2.0 * z_max
+    if num_states == 1:
+        return z_grid, np.ones(1, dtype=np.float64)
+    dz = z_grid[1] - z_grid[0]
+    edges = z_grid[:-1] + 0.5 * dz
+    cdf_edges = _norm_cdf_vec(edges)
     probs = np.empty(num_states, dtype=np.float64)
-    for i, z in enumerate(z_grid):
-        left = -math.inf if i == 0 else z - 0.5 * dz
-        right = math.inf if i == num_states - 1 else z + 0.5 * dz
-        p_r = 1.0 if math.isinf(right) else _norm_cdf(right)
-        p_l = 0.0 if math.isinf(left) else _norm_cdf(left)
-        probs[i] = max(p_r - p_l, 0.0)
+    probs[0] = cdf_edges[0]
+    probs[1:-1] = cdf_edges[1:] - cdf_edges[:-1]
+    probs[-1] = 1.0 - cdf_edges[-1]
+    np.maximum(probs, 0.0, out=probs)
     probs /= float(np.sum(probs))
     return z_grid, probs
+
+
+def _vasicek_conditional_probs(
+    obs_list: Sequence[Obligor],
+    z_grid: np.ndarray,
+) -> np.ndarray:
+    """Compute vectorized (K, N_z) Vasicek conditional default probabilities p_k(z)."""
+    pd0 = np.fromiter((float(ob.pd0) for ob in obs_list), dtype=np.float64, count=len(obs_list))
+    rho = np.fromiter((float(ob.rho) for ob in obs_list), dtype=np.float64, count=len(obs_list))
+    thresh = _norm_ppf_vec(pd0)
+    sqrt_rho = np.sqrt(rho)
+    inv_denom = 1.0 / np.sqrt(np.maximum(1.0 - rho, 1e-15))
+    arg = (thresh[:, None] - sqrt_rho[:, None] * z_grid[None, :]) * inv_denom[:, None]
+    cond_probs = _norm_cdf_vec(arg)
+    np.clip(cond_probs, 0.0, 1.0, out=cond_probs)
+    return cond_probs
+
+
+def _vasicek_marginal_default_probs(
+    p_z: np.ndarray,
+    cond_probs: np.ndarray,
+) -> np.ndarray:
+    """Compute exact marginal default distribution P(D = d) across all 2^K states."""
+    n_z_states = p_z.size
+    prob_z = p_z[:, None]
+    for k in range(cond_probs.shape[0]):
+        pk = cond_probs[k, :, None]
+        nxt = np.empty((n_z_states, prob_z.shape[1] * 2), dtype=np.float64)
+        nxt[:, 0::2] = prob_z * (1.0 - pk)
+        nxt[:, 1::2] = prob_z * pk
+        prob_z = nxt
+    probs_default = np.sum(prob_z, axis=0)
+    probs_default /= float(np.sum(probs_default))
+    return probs_default
+
+
+def _default_bitstring_losses(lgds: np.ndarray) -> np.ndarray:
+    """Compute portfolio loss L(d) for every big-endian default bitstring d in 0..2^K - 1."""
+    losses = np.zeros(1, dtype=np.float64)
+    for lgd_k in lgds[::-1]:
+        m = losses.size
+        nxt = np.empty(m * 2, dtype=np.float64)
+        nxt[:m] = losses
+        nxt[m:] = losses + float(lgd_k)
+        losses = nxt
+    return losses
 
 
 @dataclass(frozen=True)
@@ -175,22 +331,15 @@ def build_vasicek_credit_circuit(
         )
 
     z_grid, p_z = _discretized_normal_factor(n_z, z_max=float(z_max))
+    cond_probs = _vasicek_conditional_probs(obs_list, z_grid)
+    angles_all = 2.0 * np.arcsin(np.sqrt(cond_probs))
+
     builder = CircuitBuilder(n_z + n_k)
     _append_grover_rudolph(builder, p_z, n_z)
 
     factor_controls = list(range(n_z))
-    for k, ob in enumerate(obs_list):
-        target = n_z + k
-        thresh = _norm_ppf(float(ob.pd0))
-        sqrt_rho = math.sqrt(float(ob.rho))
-        denom = math.sqrt(max(1.0 - float(ob.rho), 1e-15))
-        cond_probs = np.array(
-            [_norm_cdf((thresh - sqrt_rho * float(z)) / denom) for z in z_grid],
-            dtype=np.float64,
-        )
-        cond_probs = np.clip(cond_probs, 0.0, 1.0)
-        angles = 2.0 * np.arcsin(np.sqrt(cond_probs))
-        _append_ucry(builder, factor_controls, target, angles)
+    for k in range(n_k):
+        _append_ucry(builder, factor_controls, n_z + k, angles_all[k])
 
     return builder.build()
 
@@ -288,42 +437,32 @@ class QuantumCreditRiskEstimator:
         if not math.isfinite(alpha_val) or not (0.0 < alpha_val < 1.0):
             raise ValidationError(f"alpha must lie strictly in (0, 1); got {alpha!r}.")
 
-        # 1. Build native {RY, CX} Vasicek quantum circuit and extract exact marginal default law
-        circ = build_vasicek_credit_circuit(
-            obs_list, factor_qubits=self.factor_qubits, z_max=self.z_max
-        )
-        sv = np.asarray(statevector(circ), dtype=np.complex128)
-        probs_full = np.abs(sv) ** 2
-
         n_k = len(obs_list)
-        n_states_k = 1 << n_k
-        # Trace out factor register (upper n_z qubits in big-endian ordering):
-        # index = (z << n_k) | d, so reshape (2^n_z, 2^n_k) and sum over axis 0.
-        probs_default = np.sum(probs_full.reshape(1 << self.factor_qubits, n_states_k), axis=0)
-        probs_default = probs_default / float(np.sum(probs_default))
+        total_qubits = self.factor_qubits + n_k
+        if total_qubits > 14:
+            raise ValidationError(
+                f"Exact Vasicek credit circuit supports up to 14 total qubits; got {total_qubits}."
+            )
 
-        lgds = np.array([float(ob.lgd) for ob in obs_list], dtype=np.float64)
+        # 1. Compute exact Vasicek marginal default law directly via vectorized factor integration
+        # Equivalent to tracing out the factor register of build_vasicek_credit_circuit.
+        z_grid, p_z = _discretized_normal_factor(self.factor_qubits, z_max=self.z_max)
+        cond_probs = _vasicek_conditional_probs(obs_list, z_grid)
+        probs_default = _vasicek_marginal_default_probs(p_z, cond_probs)
+
+        lgds = np.fromiter((float(ob.lgd) for ob in obs_list), dtype=np.float64, count=n_k)
         total_lgd = float(np.sum(lgds))
-        # Compute loss L(d) for each default bitstring d in 0..2^K - 1 (obligor 0 is MSB of d)
-        losses = np.zeros(n_states_k, dtype=np.float64)
-        bit_matrix = np.zeros((n_states_k, n_k), dtype=np.float64)
-        for d in range(n_states_k):
-            for k in range(n_k):
-                bit = (d >> (n_k - 1 - k)) & 1
-                bit_matrix[d, k] = float(bit)
-                if bit:
-                    losses[d] += lgds[k]
+        losses = _default_bitstring_losses(lgds)
 
-        # 2. Expected Loss via IQAE on normalized loss payoff L(d) / total_lgd
-        norm_losses = np.clip(losses / total_lgd, 0.0, 1.0)
-        el_circ = build_payoff_circuit(probs_default, norm_losses)
+        # 2. Expected Loss via matrix-free IQAE on normalized loss amplitude E[L / total_lgd]
+        p_el = min(1.0, max(0.0, float(np.dot(probs_default, losses)) / total_lgd))
         el_iqae = IterativeQuantumAmplitudeEstimator(
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        el_res = el_iqae.estimate(el_circ, objective_qubit=el_circ.num_qubits - 1)
+        el_res = el_iqae.estimate(p_el)
         expected_loss = float(total_lgd * el_res.amplitude)
         el_ci = (
             float(total_lgd * el_res.confidence_interval[0]),
@@ -347,8 +486,7 @@ class QuantumCreditRiskEstimator:
 
         # 4. Quantum Euler Risk Contributions: RC_k = LGD_k * E[D_k | tail_alpha]
         # Exact Rockafellar-Uryasev subgradient allocation for discrete distributions:
-        # split boundary probability mass at L == VaR so total tail weight equals exactly (1 -
-        # alpha).
+        # split boundary probability mass at L == VaR so total tail weight equals (1 - alpha).
         var_val = tail_res.var
         strict_tail = losses > var_val + 1e-12
         at_var = np.abs(losses - var_val) <= 1e-12
@@ -357,18 +495,19 @@ class QuantumCreditRiskEstimator:
         rem_mass = max(0.0, (1.0 - alpha_val) - p_strict)
         boundary_frac = min(1.0, rem_mass / p_at_var) if p_at_var > 1e-15 else 0.0
 
-        tail_weights = np.zeros(n_states_k, dtype=np.float64)
-        tail_weights[strict_tail] = 1.0
-        tail_weights[at_var] = boundary_frac
+        weighted_probs = np.zeros_like(probs_default)
+        weighted_probs[strict_tail] = probs_default[strict_tail]
+        if boundary_frac > 0.0:
+            weighted_probs[at_var] = probs_default[at_var] * boundary_frac
 
+        inv_tail = 1.0 / (1.0 - alpha_val)
         raw_rc: list[float] = []
         for k, ob in enumerate(obs_list):
-            # Payoff f_k(d) = D_k(d) * tail_weights(d) in [0, 1]
-            payoff_k = bit_matrix[:, k] * tail_weights
-            if float(np.dot(probs_default, payoff_k)) <= 1e-15:
+            p_rc = float(np.sum(weighted_probs.reshape(1 << k, 2, -1)[:, 1, :]))
+            if p_rc <= 1e-15:
                 raw_rc.append(0.0)
                 continue
-            rc_circ = build_payoff_circuit(probs_default, payoff_k)
+            p_rc = min(1.0, max(0.0, p_rc))
             rc_seed = None if self.seed is None else self.seed + 15000 + k * 1009
             rc_iqae = IterativeQuantumAmplitudeEstimator(
                 epsilon=self.epsilon,
@@ -376,10 +515,10 @@ class QuantumCreditRiskEstimator:
                 shots_per_round=self.shots_per_round,
                 seed=rc_seed,
             )
-            rc_res = rc_iqae.estimate(rc_circ, objective_qubit=rc_circ.num_qubits - 1)
+            rc_res = rc_iqae.estimate(p_rc)
             total_oracle += rc_res.oracle_queries
             total_classical += rc_res.classical_queries_bound
-            raw_rc.append(float(ob.lgd) * float(rc_res.amplitude) / (1.0 - alpha_val))
+            raw_rc.append(float(ob.lgd) * float(rc_res.amplitude) * inv_tail)
 
         # Project raw_rc onto box-constrained simplex {rc : 0 <= rc_k <= lgd_k, sum(rc) = cvar}
         # so Euler risk contributions never exceed obligor LGD while summing to CVaR.
@@ -439,7 +578,7 @@ class QuantumCreditRiskEstimator:
             oracle_queries=total_oracle,
             classical_queries_bound=total_classical,
             quantum_speedup_ratio=speedup,
-            num_qubits=circ.num_qubits,
+            num_qubits=total_qubits,
             factor_qubits=self.factor_qubits,
         )
 
@@ -525,36 +664,47 @@ class HestonCOSPricer:
         self.params = params
         self.n_terms = int(n_terms)
         self.truncation_l = float(truncation_l)
+        self._k_idx = np.arange(self.n_terms, dtype=np.float64)
+        self._weights = np.ones(self.n_terms, dtype=np.float64)
+        self._weights[0] = 0.5
+        self._two_sqrt_v0 = 2.0 * math.sqrt(float(params.v0))
+        self._cumulant_cache: dict[float, tuple[float, float, float]] = {}
+        self._cf_cache: dict[tuple[float, float], tuple[np.ndarray, np.ndarray]] = {}
 
     def _char_func_and_b(self, u: np.ndarray, T: float) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate Heston log-return characteristic function phi(u) and B(u, T)."""
         p = self.params
         iu = 1j * u
+        u2_iu = u * u + iu
         if p.sigma_v < 1e-10:
             # Exact deterministic variance limit: int_0^T v(t) dt
-            int_v = p.theta * T + (p.v0 - p.theta) * (1.0 - math.exp(-p.kappa * T)) / p.kappa
-            b_u = -0.5 * (u * u + iu) * (1.0 - math.exp(-p.kappa * T)) / p.kappa
-            c_u = iu * (p.r - p.q) * T - 0.5 * (u * u + iu) * (
-                p.theta * T - p.theta * (1.0 - math.exp(-p.kappa * T)) / p.kappa
-            )
-            phi = np.exp(iu * (p.r - p.q) * T - 0.5 * (u * u + iu) * int_v)
+            decay = (1.0 - math.exp(-p.kappa * T)) / p.kappa
+            int_v = p.theta * T + (p.v0 - p.theta) * decay
+            b_u = (-0.5 * decay) * u2_iu
+            phi = np.exp(iu * ((p.r - p.q) * T) - (0.5 * int_v) * u2_iu)
             return phi, b_u
 
         sig2 = p.sigma_v * p.sigma_v
-        alpha = p.kappa - p.rho * p.sigma_v * iu
-        d = np.sqrt(alpha * alpha + (u * u + iu) * sig2)
-        g = (alpha - d) / (alpha + d)
+        inv_sig2 = 1.0 / sig2
+        alpha = p.kappa - (p.rho * p.sigma_v) * iu
+        d = np.sqrt(alpha * alpha + u2_iu * sig2)
+        alpha_minus_d = alpha - d
+        g = alpha_minus_d / (alpha + d)
         exp_dt = np.exp(-d * T)
         one_minus_ge = 1.0 - g * exp_dt
         one_minus_g = 1.0 - g
-        c_u = iu * (p.r - p.q) * T + (p.kappa * p.theta / sig2) * (
-            (alpha - d) * T - 2.0 * np.log(one_minus_ge / one_minus_g)
+        c_u = iu * ((p.r - p.q) * T) + (p.kappa * p.theta * inv_sig2) * (
+            alpha_minus_d * T - 2.0 * np.log(one_minus_ge / one_minus_g)
         )
-        b_u = ((alpha - d) / sig2) * ((1.0 - exp_dt) / one_minus_ge)
+        b_u = (alpha_minus_d * inv_sig2) * ((1.0 - exp_dt) / one_minus_ge)
         phi = np.exp(c_u + b_u * p.v0)
         return phi, b_u
 
-    def _truncation_bounds(self, x: float, T: float) -> tuple[float, float]:
+    def _cumulants(self, T: float) -> tuple[float, float, float]:
+        cached = self._cumulant_cache.get(T)
+        if cached is not None:
+            return cached
+
         p = self.params
         sig = p.sigma_v
         sig2 = sig * sig
@@ -602,6 +752,15 @@ class HestonCOSPricer:
             c4_est = 2.0 * (f2 - 4.0 * f1) / (h**4)
             if math.isfinite(c4_est):
                 c4 = abs(c4_est)
+
+        res = (c1, c2, c4)
+        if len(self._cumulant_cache) >= _MAX_CUMULANT_CACHE:
+            self._cumulant_cache.clear()
+        self._cumulant_cache[T] = res
+        return res
+
+    def _truncation_bounds(self, x: float, T: float) -> tuple[float, float]:
+        c1, c2, c4 = self._cumulants(T)
         # Widen truncation interval with fourth-cumulant c4 in deep ITM/OTM wings while
         # preserving optimal ATM frequency resolution for fixed n_terms.
         wing_weight = min(1.0, (x * x) / max(4.0 * abs(c2), 1e-4))
@@ -612,19 +771,35 @@ class HestonCOSPricer:
 
     @staticmethod
     def _chi_psi(
-        k_idx: np.ndarray, a: float, b: float, c: float, d: float
+        k_idx: np.ndarray,
+        a: float,
+        b: float,
+        c: float,
+        d: float,
+        u: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        u = k_idx * (math.pi / (b - a))
-        ca = u * (c - a)
+        if u is None:
+            u = k_idx * (math.pi / (b - a))
         da = u * (d - a)
         ed = math.exp(d)
+        sin_da = np.sin(da)
+        cos_da = np.cos(da)
+        if c == a:
+            ec = math.exp(a)
+            chi = (cos_da * ed - ec + u * sin_da * ed) / (1.0 + u * u)
+            psi = np.empty_like(u)
+            psi[0] = d - a
+            psi[1:] = sin_da[1:] / u[1:]
+            return chi, psi
+
+        ca = u * (c - a)
         ec = math.exp(c)
-        chi = (np.cos(da) * ed - np.cos(ca) * ec + u * np.sin(da) * ed - u * np.sin(ca) * ec) / (
-            1.0 + u * u
-        )
+        sin_ca = np.sin(ca)
+        cos_ca = np.cos(ca)
+        chi = (cos_da * ed - cos_ca * ec + u * sin_da * ed - u * sin_ca * ec) / (1.0 + u * u)
         psi = np.empty_like(u)
         psi[0] = d - c
-        psi[1:] = (np.sin(da[1:]) - np.sin(ca[1:])) / u[1:]
+        psi[1:] = (sin_da[1:] - sin_ca[1:]) / u[1:]
         return chi, psi
 
     def price(
@@ -654,8 +829,9 @@ class HestonCOSPricer:
 
         x = math.log(spot_f / strike_f)
         a, b = self._truncation_bounds(x, maturity_f)
-        k_idx = np.arange(self.n_terms, dtype=np.float64)
-        u = k_idx * (math.pi / (b - a))
+        k_idx = self._k_idx
+        inv_width = 1.0 / (b - a)
+        u = k_idx * (math.pi * inv_width)
 
         # Bounded put COS expansion on [a, min(b, 0)] (Fang & Oosterlee 2008 Remark 3.1) avoids
         # exp(b) amplification and handles regimes where [a, b] does not straddle 0.
@@ -663,25 +839,38 @@ class HestonCOSPricer:
             v_k = np.zeros_like(k_idx)
         else:
             d_upper = min(b, 0.0)
-            chi, psi = self._chi_psi(k_idx, a, b, a, d_upper)
-            v_k = (2.0 / (b - a)) * strike_f * (-chi + psi)
+            chi, psi = self._chi_psi(k_idx, a, b, a, d_upper, u=u)
+            v_k = (2.0 * inv_width * strike_f) * (psi - chi)
 
-        phi, b_u = self._char_func_and_b(u, maturity_f)
-        e_phase = np.exp(1j * u * (x - a))
-        base = phi * e_phase
+        cf_key = (maturity_f, b - a)
+        cf_cached = self._cf_cache.get(cf_key)
+        if cf_cached is not None:
+            phi, b_u = cf_cached
+        else:
+            phi, b_u = self._char_func_and_b(u, maturity_f)
+            if len(self._cf_cache) >= _MAX_CUMULANT_CACHE:
+                self._cf_cache.clear()
+            self._cf_cache[cf_key] = (phi, b_u)
+        base = phi * np.exp(1j * u * (x - a))
 
-        weights = np.ones(self.n_terms, dtype=np.float64)
-        weights[0] = 0.5
         disc_r = math.exp(-self.params.r * maturity_f)
         disc_q = math.exp(-self.params.q * maturity_f)
 
-        put_price = float(disc_r * np.sum(weights * np.real(base) * v_k))
-        put_delta = float(disc_r * np.sum(weights * np.real(base * (1j * u)) * v_k) / spot_f)
+        wv = self._weights * v_k
+        base_re = base.real
+        base_im = base.imag
+        u_wv = u * wv
+        im_u_dot = float(np.dot(u_wv, base_im))
+
+        put_price = float(disc_r * float(np.dot(wv, base_re)))
+        put_delta = float(disc_r * (-im_u_dot) / spot_f)
         gamma_val = float(
-            disc_r * np.sum(weights * np.real(base * (-u * u - 1j * u)) * v_k) / (spot_f * spot_f)
+            disc_r * (-float(np.dot(u * u_wv, base_re)) + im_u_dot) / (spot_f * spot_f)
         )
         vega_val = float(
-            disc_r * 2.0 * math.sqrt(self.params.v0) * np.sum(weights * np.real(base * b_u) * v_k)
+            disc_r
+            * self._two_sqrt_v0
+            * (float(np.dot(wv, base_re * b_u.real)) - float(np.dot(wv, base_im * b_u.imag)))
         )
         if not (
             math.isfinite(put_price)
@@ -829,55 +1018,115 @@ class QuantumCVAEngine:
             or int(n_paths) < 100
         ):
             raise ValidationError("n_steps must be >= 2 and n_paths >= 100.")
+        n_steps_i = int(n_steps)
+        n_paths_i = int(n_paths)
+        spot_f = float(spot)
+        strike_f = float(strike)
+        maturity_f = float(maturity)
+
         rng = np.random.default_rng(seed)
         p = self.heston
-        dt = float(maturity) / float(n_steps)
+        dt = maturity_f / float(n_steps_i)
         sqrt_dt = math.sqrt(dt)
-        time_grid = np.linspace(dt, float(maturity), n_steps, dtype=np.float64)
+        time_grid = np.linspace(dt, maturity_f, n_steps_i, dtype=np.float64)
 
-        s = np.full(n_paths, float(spot), dtype=np.float64)
-        v = np.full(n_paths, float(p.v0), dtype=np.float64)
+        s = np.full(n_paths_i, spot_f, dtype=np.float64)
+        v = np.full(n_paths_i, float(p.v0), dtype=np.float64)
         # Systemic market factor cumulative Z for Wrong-Way Risk correlation
-        z_cum = np.zeros(n_paths, dtype=np.float64)
+        z_cum = np.zeros(n_paths_i, dtype=np.float64)
 
-        epe = np.zeros(n_steps, dtype=np.float64)
-        ene = np.zeros(n_steps, dtype=np.float64)
-        pfe95 = np.zeros(n_steps, dtype=np.float64)
-        wwr_epe = np.zeros(n_steps, dtype=np.float64)
+        epe = np.zeros(n_steps_i, dtype=np.float64)
+        ene = np.zeros(n_steps_i, dtype=np.float64)
+        pfe95 = np.zeros(n_steps_i, dtype=np.float64)
+        wwr_epe = np.zeros(n_steps_i, dtype=np.float64)
 
         rho_orth = math.sqrt(max(1.0 - p.rho * p.rho, 0.0))
+        drift_const = (p.r - p.q) * dt
+        half_dt = 0.5 * dt
+        one_minus_kappa_dt = 1.0 - p.kappa * dt
+        kappa_theta_dt = p.kappa * p.theta * dt
+        sigma_v = float(p.sigma_v)
+        wwr_rho = self.wwr_rho
+        half_wwr_rho2 = 0.5 * wwr_rho * wwr_rho
+        inv_n_paths = 1.0 / float(n_paths_i)
 
-        for step in range(n_steps):
-            t_cur = float(time_grid[step])
-            z1 = rng.standard_normal(n_paths)
-            z2 = p.rho * z1 + rho_orth * rng.standard_normal(n_paths)
-            v_pos = np.maximum(v, 0.0)
-            s = s * np.exp((p.r - p.q - 0.5 * v_pos) * dt + np.sqrt(v_pos) * sqrt_dt * z1)
-            v = np.maximum(
-                v_pos
-                + p.kappa * (p.theta - v_pos) * dt
-                + p.sigma_v * np.sqrt(v_pos) * sqrt_dt * z2,
-                1e-8,
-            )
+        rem_arr = np.maximum(0.0, maturity_f - time_grid)
+        disc_q_rem = np.exp(-p.q * rem_arr)
+        disc_r_rem = strike_f * np.exp(-p.r * rem_arr)
+        inv_sqrt_t = 1.0 / np.sqrt(time_grid)
+
+        # Linear-interpolation 95% quantile indices for O(N) in-place np.partition
+        q_idx = 0.95 * (n_paths_i - 1)
+        q_lo = int(math.floor(q_idx))
+        q_hi = int(math.ceil(q_idx))
+        q_frac = q_idx - q_lo
+        q_kth: tuple[int, ...] = (q_lo,) if q_lo == q_hi else (q_lo, q_hi)
+
+        # Reusable scratch buffers to avoid per-step heap allocations
+        sqrt_v_dt = np.empty(n_paths_i, dtype=np.float64)
+        buf = np.empty(n_paths_i, dtype=np.float64)
+        pos_exp = np.empty(n_paths_i, dtype=np.float64)
+
+        # Batched RNG matches per-step rng.standard_normal(n_paths) bit-for-bit
+        batched_z = (
+            rng.standard_normal((n_steps_i, 2, n_paths_i))
+            if n_steps_i * n_paths_i <= 2_000_000
+            else None
+        )
+        if batched_z is not None:
+            batched_z[:, 1, :] *= rho_orth
+            batched_z[:, 1, :] += p.rho * batched_z[:, 0, :]
+
+        for step in range(n_steps_i):
+            if batched_z is not None:
+                z1 = batched_z[step, 0]
+                z2 = batched_z[step, 1]
+            else:
+                z1 = rng.standard_normal(n_paths_i)
+                z2 = rng.standard_normal(n_paths_i)
+                z2 *= rho_orth
+                z2 += p.rho * z1
+
+            # v is strictly positive (>= 1e-8) throughout the simulation
+            np.sqrt(v, out=sqrt_v_dt)
+            sqrt_v_dt *= sqrt_dt
+
+            np.multiply(v, -half_dt, out=buf)
+            buf += drift_const
+            buf += sqrt_v_dt * z1
+            np.exp(buf, out=buf)
+            s *= buf
+
+            np.multiply(v, one_minus_kappa_dt, out=v)
+            v += kappa_theta_dt
+            v += (sigma_v * sqrt_v_dt) * z2
+            np.maximum(v, 1e-8, out=v)
+
             z_cum += z1 * sqrt_dt
 
             # Forward-value proxy MTM = S_t * exp(-q*(T - t)) - K * exp(-r*(T - t))
-            rem = max(0.0, float(maturity) - t_cur)
-            mtm = s * math.exp(-p.q * rem) - float(strike) * math.exp(-p.r * rem)
-            pos_exp = np.maximum(mtm, 0.0)
-            neg_exp = np.maximum(-mtm, 0.0)
+            np.multiply(s, float(disc_q_rem[step]), out=buf)
+            buf -= float(disc_r_rem[step])
+            np.maximum(buf, 0.0, out=pos_exp)
 
-            epe[step] = float(np.mean(pos_exp))
-            ene[step] = float(np.mean(neg_exp))
-            pfe95[step] = float(np.quantile(pos_exp, 0.95))
+            epe_val = float(np.sum(pos_exp)) * inv_n_paths
+            epe[step] = epe_val
+            ene[step] = epe_val - float(np.sum(buf)) * inv_n_paths
 
-            # Wrong-Way Risk stochastic hazard weight: exp(wwr_rho * z_cum / sqrt(t) - 0.5 *
-            # wwr_rho^2)
+            # Wrong-Way Risk stochastic hazard weight:
+            # exp(wwr_rho * z_cum / sqrt(t) - 0.5 * wwr_rho^2)
             # Positive wwr_rho increases default probability when market rises (positive exposure).
-            z_std = z_cum / math.sqrt(t_cur)
-            wwr_weight = np.exp(self.wwr_rho * z_std - 0.5 * self.wwr_rho * self.wwr_rho)
-            wwr_weight /= float(np.mean(wwr_weight))
-            wwr_epe[step] = float(np.mean(pos_exp * wwr_weight))
+            np.multiply(z_cum, wwr_rho * float(inv_sqrt_t[step]), out=buf)
+            buf -= half_wwr_rho2
+            np.exp(buf, out=buf)
+            wwr_epe[step] = float(np.dot(pos_exp, buf)) / float(np.sum(buf))
+
+            # In-place O(N) partition for exact 95% PFE after path-aligned reductions finish
+            pos_exp.partition(q_kth)
+            if q_lo == q_hi:
+                pfe95[step] = float(pos_exp[q_lo])
+            else:
+                pfe95[step] = float(pos_exp[q_lo] + q_frac * (pos_exp[q_hi] - pos_exp[q_lo]))
 
         # Integrate discounted CVA / DVA over survival probability increments
         t_prev = np.concatenate([[0.0], time_grid[:-1]])

@@ -392,3 +392,350 @@ def test_fusion_rejects_non_unitary_measure_and_reset_cleanly() -> None:
     prog = fusion_program(c_bar.operations, c_bar.num_qubits)
     assert len(blocks) == 2
     assert len(prog.groups) == 2
+
+
+def test_triton_fp64_ptx_preserves_scalar_precision() -> None:
+    """Verify fp64/complex128 Triton kernels emit no fp32 scalar parameters or conversions."""
+    import os
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("Offline PTX compilation requires the JIT frontend")
+    pytest.importorskip("triton", minversion="3.4")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile
+
+    import openqml.sim._triton_kernels as tk
+
+    target = GPUTarget("cuda", 80, 32)
+    specs = [
+        (
+            tk._grover_reflect_kernel,
+            {"psi_a_ptr": "*fp64", "state_ptr": "*fp64", "two_ptr": "*fp64", "dim": "i64"},
+            {"BLOCK": 256},
+        ),
+        (
+            tk._apply_pauli_rotation_kernel,
+            {
+                "state_ptr": "*fp64",
+                "out_ptr": "*fp64",
+                "coeffs_ptr": "*fp64",
+                "dim": "i64",
+                "num_tiles": "i64",
+                "x_mask": "i64",
+                "z_mask": "i64",
+            },
+            {"BLOCK": 256},
+        ),
+        (
+            tk._apply_depolarizing_density_1q_kernel,
+            {
+                "rho_ptr": "*fp64",
+                "out_ptr": "*fp64",
+                "coeffs_ptr": "*fp64",
+                "dim": "i64",
+                "half_dim": "i64",
+                "bit_shift": "i32",
+            },
+            {"BLOCK": 128},
+        ),
+        (
+            tk._apply_amplitude_damping_density_1q_kernel,
+            {
+                "rho_ptr": "*fp64",
+                "out_ptr": "*fp64",
+                "coeffs_ptr": "*fp64",
+                "dim": "i64",
+                "half_dim": "i64",
+                "bit_shift": "i32",
+            },
+            {"BLOCK": 128},
+        ),
+        (
+            tk._mps_apply_1q_site_kernel,
+            {
+                "site_re_ptr": "*fp64",
+                "site_im_ptr": "*fp64",
+                "u_ptr": "*fp64",
+                "chi_l": "i32",
+                "chi_r": "i32",
+            },
+            {"BLOCK": 64},
+        ),
+        (
+            tk._qaoa_cost_phase_kernel,
+            {
+                "psi_r_ptr": "*fp64",
+                "psi_i_ptr": "*fp64",
+                "cost_ptr": "*fp64",
+                "gamma_ptr": "*fp64",
+                "dim": "i64",
+            },
+            {"BLOCK": 256},
+        ),
+        (
+            tk._sb_symplectic_wall_kernel,
+            {
+                "x_ptr": "*fp64",
+                "y_ptr": "*fp64",
+                "field_ptr": "*fp64",
+                "params_ptr": "*fp64",
+                "total_elems": "i64",
+            },
+            {"BLOCK": 256},
+        ),
+    ]
+    for fn, scalars, constants in specs:
+        sig = {arg: scalars.get(arg, "constexpr") for arg in fn.arg_names}
+        compiled = compile(ASTSource(fn, sig, constants), target=target, options={"num_warps": 4})
+        ptx = compiled.asm["ptx"]
+        assert ".target sm_80" in ptx and compiled.asm["cubin"]
+        assert ".param .f32" not in ptx
+        assert "cvt.f64.f32" not in ptx
+
+
+def test_triton_linearized_kernels_and_bounds_guards() -> None:
+    """Verify linearized 1D-grid Triton kernels and boundary validation guards."""
+    import os
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Requires TRITON_INTERPRET=1")
+    pytest.importorskip("triton", minversion="3.4")
+    torch = pytest.importorskip("torch")
+
+    import openqml.sim._triton_kernels as tk
+    from openqml.sim._triton_phase import launch_diagonal
+
+    torch.manual_seed(17)
+    # 1. Power-of-two and mask bounds guards
+    with pytest.raises(ValueError, match="power of two"):
+        tk.launch_pauli_inner_product(
+            torch.randn(6, dtype=torch.complex128),
+            torch.randn(6, dtype=torch.complex128),
+            [0],
+            [0],
+            [0],
+        )
+    with pytest.raises(ValueError, match="power of two"):
+        tk.launch_fused_batched_pauli_expectations(
+            torch.randn(2, 6, dtype=torch.complex128), [0], [0], [0]
+        )
+    with pytest.raises(ValueError, match="equal length"):
+        tk.launch_fused_batched_pauli_expectations(
+            torch.randn(2, 4, dtype=torch.complex128), [0, 1], [0], [0, 0]
+        )
+    with pytest.raises(ValueError, match="x_masks"):
+        tk.launch_fused_batched_pauli_expectations(
+            torch.randn(2, 4, dtype=torch.complex128), [4], [0], [0]
+        )
+    with pytest.raises(ValueError, match="angle index"):
+        launch_diagonal(
+            torch.randn(2, 4, dtype=torch.complex128),
+            torch.randn(2, 1, dtype=torch.float64),
+            [(1, 0, 0, 5, 1.0, 0.0)],
+        )
+
+    # 2. Adjoint VJP tape with lazy-conjugated 1Q matrix
+    psi = torch.randn(1, 4, dtype=torch.complex128)
+    psi = psi / psi.norm(dim=-1, keepdim=True)
+    costate = torch.randn(1, 4, dtype=torch.complex128)
+    u = torch.tensor([[0.0, 1.0j], [-1.0j, 0.0]], dtype=torch.complex128).conj()
+    s_out, c_out, grads = tk.launch_adjoint_vjp_tape(psi, costate, [1], [1], [[0]], [u])
+    assert (
+        torch.isfinite(s_out).all() and torch.isfinite(c_out).all() and torch.isfinite(grads).all()
+    )
+
+    # 3. Zero-dim fidelity batch returns zeros, not uninitialized memory
+    zero_fid = tk.launch_state_density_fidelity_batch(
+        torch.empty((3, 0), dtype=torch.complex128),
+        torch.empty((0, 0), dtype=torch.complex128),
+    )
+    assert torch.equal(zero_fid, torch.zeros(3, dtype=torch.float64))
+
+    # 4. FWHT rejects 2D batched inputs
+    with pytest.raises(ValueError, match="1D tensor"):
+        tk.launch_fwht_real(torch.ones((2, 4), dtype=torch.float64))
+    with pytest.raises(ValueError, match="1D tensor"):
+        tk.launch_fwht_complex(torch.ones((2, 4), dtype=torch.complex128))
+
+    # 5. Classical shadow rejects S == 0
+    with pytest.raises(ValueError, match="S >= 1"):
+        tk.launch_shadow_pauli_expectation(
+            torch.empty((0, 2), dtype=torch.int8),
+            torch.empty((0, 2), dtype=torch.int8),
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int8),
+        )
+
+    # 6. NQS RBM local energy clamps extreme log_ratio without NaN
+    from types import SimpleNamespace
+
+    e_loc = tk.launch_nqs_rbm_local_energy(
+        torch.tensor([[-1.0, 1.0]], dtype=torch.float64),
+        torch.tensor([1000.0, 0.0], dtype=torch.complex128),
+        torch.zeros((2,), dtype=torch.complex128),
+        torch.zeros((2, 2), dtype=torch.complex128),
+        [SimpleNamespace(coeff=1.0, z_indices=(), y_indices=(), flip_indices=(0,))],
+    )
+    assert torch.isfinite(e_loc).all()
+
+    # 7. Grover, Pauli rotation, density channels, QAOA, SB, Ising parity
+    pa = torch.randn(8, dtype=torch.complex128)
+    pa = pa / pa.norm()
+    st = torch.randn(8, dtype=torch.complex128)
+    st = st / st.norm()
+    g_out = tk.launch_grover_power(pa, st, 0, 2)
+    assert torch.allclose(g_out.norm(), torch.tensor(1.0, dtype=torch.float64), atol=1e-12)
+
+    rot_out = tk.launch_pauli_rotation(st.unsqueeze(0), 0b101, 0b011, 1, 0.37)
+    assert torch.allclose(rot_out.norm(), torch.tensor(1.0, dtype=torch.float64), atol=1e-12)
+
+    rho = torch.outer(st, st.conj())
+    for fn, args in (
+        (tk.launch_depolarizing_density_1q, (rho, 0, 0.15)),
+        (tk.launch_amplitude_damping_density_1q, (rho, 0, 0.2)),
+        (tk.launch_phase_damping_density_1q, (rho, 1, 0.25)),
+        (tk.launch_depolarizing_density_2q, (rho, 0, 2, 0.1)),
+        (tk.launch_generalized_amplitude_damping_density_1q, (rho, 0, 0.2, 0.3)),
+    ):
+        r_out = fn(*args)
+        assert torch.allclose(
+            torch.trace(r_out).real, torch.tensor(1.0, dtype=torch.float64), atol=1e-12
+        )
+
+    cost = tk.launch_ising_cost_diag(
+        torch.tensor([[0.0, 0.5], [0.5, 0.0]], dtype=torch.float64),
+        torch.tensor([0.1, -0.2], dtype=torch.float64),
+        offset=0.25,
+    )
+    q_state, q_energy = tk.launch_qaoa_ising_layer(
+        torch.full((4,), 0.5, dtype=torch.complex128), cost, [0.4], [0.3]
+    )
+    assert torch.allclose(q_state.norm(), torch.tensor(1.0, dtype=torch.float64), atol=1e-12)
+    assert torch.isfinite(q_energy)
+
+
+def test_triton_gram_adjoint_phase_1d_grid_and_int64_ptx() -> None:
+    """Verify 1D grid linearization and 64-bit shift PTX for gram/adjoint/phase kernels."""
+    import os
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("Offline PTX compilation requires the JIT frontend")
+    triton = pytest.importorskip("triton", minversion="3.4")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    import openqml.sim._triton_kernels as tk
+
+    target = GPUTarget("cuda", 80, 32)
+    specs = [
+        (
+            tk._state_overlap_gram_kernel,
+            {"states_ptr": "*fp64", "out_ptr": "*fp64", "batch": "i64", "dim": "i64"},
+            {"BLOCK": 256},
+        ),
+        (
+            tk._fubini_study_gram_kernel,
+            {
+                "dpsi_ptr": "*fp64",
+                "ov_re_ptr": "*fp64",
+                "ov_im_ptr": "*fp64",
+                "out_ptr": "*fp64",
+                "n_params": "i64",
+                "dim": "i64",
+            },
+            {"BLOCK": 256},
+        ),
+        (
+            tk._adjoint_1q_vjp_kernel,
+            {
+                "sr_ptr": "*fp64",
+                "si_ptr": "*fp64",
+                "cr_ptr": "*fp64",
+                "ci_ptr": "*fp64",
+                "mat_ptr": "*fp64",
+                "partial_ptr": "*fp64",
+                "half_dim": "i64",
+                "bit_shift": "i32",
+                "op_type": "i32",
+                "is_last": "i32",
+                "grid_n": "i64",
+            },
+            {"BLOCK": 256},
+        ),
+        (
+            tk._apply_phase_table_kernel,
+            {
+                "sr_ptr": "*fp64",
+                "si_ptr": "*fp64",
+                "pr_ptr": "*fp64",
+                "pi_ptr": "*fp64",
+                "shifts_ptr": "*i64",
+                "dim": "i64",
+                "k_qubits": "i32",
+            },
+            {"BLOCK": 256},
+        ),
+    ]
+    for fn, sig, consts in specs:
+        ptx = triton.compile(ASTSource(fn=fn, signature=sig, constexprs=consts), target=target).asm[
+            "ptx"
+        ]
+        assert "%ctaid.y" not in ptx
+        if fn is tk._apply_phase_table_kernel:
+            assert "shl.b32" not in ptx
+            assert "shr.u64" in ptx
+        if fn is tk._adjoint_1q_vjp_kernel:
+            assert "shl.b64" in ptx and "shr.u64" in ptx
+
+
+def test_triton_gram_kernels_interpret_accuracy() -> None:
+    """Verify linearized 1D-grid overlap and Fubini-Study Gram kernels numerically."""
+    import os
+
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Requires TRITON_INTERPRET=1")
+    pytest.importorskip("triton", minversion="3.4")
+    torch = pytest.importorskip("torch")
+
+    import openqml.sim._triton_kernels as tk
+
+    torch.manual_seed(42)
+    states = torch.randn(4, 16, dtype=torch.complex128)
+    states = states / states.norm(dim=-1, keepdim=True)
+    gram = tk.launch_state_overlap_gram(states)
+    expected_gram = states.conj() @ states.T
+    expected_gram = 0.5 * (expected_gram + expected_gram.conj().T)
+    expected_gram.diagonal().imag.zero_()
+    assert torch.allclose(gram, expected_gram, atol=1e-12)
+
+    psi = states[0]
+    dpsi = torch.randn(3, 16, dtype=torch.complex128)
+    fs = tk.launch_fubini_study_gram(psi, dpsi)
+    ov = dpsi @ psi.conj()
+    expected_fs = (dpsi.conj() @ dpsi.T).real - (
+        ov.real[:, None] * ov.real[None, :] + ov.imag[:, None] * ov.imag[None, :]
+    )
+    expected_fs = 0.5 * (expected_fs + expected_fs.T)
+    assert torch.allclose(fs, expected_fs, atol=1e-12)
+
+
+def test_multi_node_global_peer_mapping() -> None:
+    """Verify non-default process_group P2P helper maps subgroup-local rank to global rank."""
+    from types import SimpleNamespace
+
+    from openqml.sim.multi_node import _global_peer
+
+    calls = []
+
+    class _FakeDist:
+        @staticmethod
+        def get_global_rank(group, local_rank):
+            calls.append((group, local_rank))
+            return group.ranks[local_rank]
+
+    subgroup = SimpleNamespace(ranks=[2, 3])
+    assert _global_peer(_FakeDist, None, 1) == 1
+    assert _global_peer(_FakeDist, subgroup, 0) == 2
+    assert _global_peer(_FakeDist, subgroup, 1) == 3
+    assert calls == [(subgroup, 0), (subgroup, 1)]

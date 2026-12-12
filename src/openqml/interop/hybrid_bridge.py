@@ -11,7 +11,17 @@ from typing import Any
 import numpy as np
 
 from .._math import as_ir_circuit
-from ..autodiff.adjoint import AdjointPlan, adjoint_vjp
+from ..autodiff.adjoint import (
+    _NUMPY_OPS,
+    AdjointPlan,
+    _apply_obs_spec_into,
+    _costate_fast,
+    _expectations_from_state,
+    _reverse_multi_observable_numpy,
+    adjoint_vjp,
+)
+from ..autodiff.adjoint import _forward as _adjoint_forward
+from ..autodiff.adjoint import _reverse as _adjoint_reverse
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 from ..ir.observables import (
@@ -293,6 +303,83 @@ def extract_parameter_graph(
     )
 
 
+def _torch_tensor_to_float64_numpy(tensor, torch_mod) -> np.ndarray:
+    t = tensor.detach()
+    if t.device.type != "cpu":
+        t = t.cpu()
+    if t.dtype == torch_mod.float64:
+        return t.numpy()
+    if t.dtype == torch_mod.float32:
+        return t.numpy().astype(np.float64, copy=False)
+    return t.to(torch_mod.float64).numpy()
+
+
+def _float64_numpy_to_torch_tensor(arr: np.ndarray, dtype, device, torch_mod):
+    if device.type == "cpu":
+        if dtype == torch_mod.float64:
+            if arr.ndim == 0:
+                return torch_mod.tensor(float(arr), dtype=torch_mod.float64)
+            return torch_mod.from_numpy(np.ascontiguousarray(arr, dtype=np.float64))
+        if dtype == torch_mod.float32:
+            if arr.ndim == 0:
+                return torch_mod.tensor(float(arr), dtype=torch_mod.float32)
+            return torch_mod.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+    return torch_mod.as_tensor(arr, dtype=dtype, device=device)
+
+
+@lru_cache(maxsize=1)
+def _get_hybrid_bridge_adjoint_fn():
+    import torch
+
+    class _HybridBridgeAdjointFunction(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, params_tensor, bridge, need_grad: bool):
+            ctx.bridge = bridge
+            ctx.input_dtype = params_tensor.dtype
+            ctx.input_device = params_tensor.device
+            np_params = _torch_tensor_to_float64_numpy(params_tensor, torch)
+            columns, batch_size, is_scalar = bridge._prepare_batch(np_params)
+            if need_grad:
+                val, state = bridge._forward_with_state(columns, batch_size)
+                ctx.columns = columns
+                ctx.state = state
+                ctx.batch_size = batch_size
+                ctx.is_scalar = is_scalar
+            else:
+                val = bridge._forward_columns(columns, batch_size)
+                ctx.columns = None
+                ctx.state = None
+                ctx.batch_size = batch_size
+                ctx.is_scalar = is_scalar
+            if bridge._multi_observable:
+                out_val = val[0] if is_scalar else val
+            else:
+                out_val = np.asarray(val[0, 0], dtype=np.float64) if is_scalar else val[:, 0]
+            return _float64_numpy_to_torch_tensor(
+                out_val, params_tensor.dtype, params_tensor.device, torch
+            )
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            bridge = ctx.bridge
+            batch_size = ctx.batch_size
+            is_scalar = ctx.is_scalar
+            go_np = _torch_tensor_to_float64_numpy(grad_output, torch)
+            if bridge._multi_observable:
+                cot = go_np[None, :] if is_scalar else go_np
+            else:
+                cot = np.asarray(go_np, dtype=np.float64).reshape(batch_size, 1)
+            grad_in_np = bridge._vjp_from_state(ctx.columns, ctx.state, cot, batch_size, "adjoint")
+            if is_scalar:
+                grad_in_np = grad_in_np[0]
+            grad_tensor = _float64_numpy_to_torch_tensor(
+                grad_in_np, ctx.input_dtype, ctx.input_device, torch
+            )
+            return grad_tensor, None, None
+
+    return _HybridBridgeAdjointFunction
+
+
 @lru_cache(maxsize=1)
 def _get_hybrid_bridge_fallback_fn():
     import torch
@@ -302,32 +389,36 @@ def _get_hybrid_bridge_fallback_fn():
         def forward(ctx, params_tensor, bridge, method: str):
             ctx.bridge = bridge
             ctx.method = method
-            ctx.was_1d = params_tensor.ndim == 1
             ctx.input_dtype = params_tensor.dtype
             ctx.input_device = params_tensor.device
-            np_params = params_tensor.detach().cpu().to(torch.float64).numpy()
-            ctx.np_params = np_params
+            np_params = _torch_tensor_to_float64_numpy(params_tensor, torch)
             columns, batch_size, is_scalar = bridge._prepare_batch(np_params)
+            ctx.columns = columns
+            ctx.batch_size = batch_size
+            ctx.is_scalar = is_scalar
             val = bridge._forward_columns(columns, batch_size)
             if bridge._multi_observable:
                 out_val = val[0] if is_scalar else val
             else:
                 out_val = np.asarray(val[0, 0], dtype=np.float64) if is_scalar else val[:, 0]
-            return torch.as_tensor(out_val, dtype=params_tensor.dtype, device=params_tensor.device)
+            return _float64_numpy_to_torch_tensor(
+                out_val, params_tensor.dtype, params_tensor.device, torch
+            )
 
         @staticmethod
         def backward(ctx, grad_output):
-            columns, batch_size, is_scalar = ctx.bridge._prepare_batch(ctx.np_params)
-            go_np = grad_output.detach().cpu().to(torch.float64).numpy()
+            batch_size = ctx.batch_size
+            is_scalar = ctx.is_scalar
+            go_np = _torch_tensor_to_float64_numpy(grad_output, torch)
             if ctx.bridge._multi_observable:
                 cot = go_np[None, :] if is_scalar else go_np
             else:
                 cot = np.asarray(go_np, dtype=np.float64).reshape(batch_size, 1)
-            grad_in_np = ctx.bridge._vjp_columns(columns, cot, batch_size, ctx.method)
+            grad_in_np = ctx.bridge._vjp_columns(ctx.columns, cot, batch_size, ctx.method)
             if is_scalar:
                 grad_in_np = grad_in_np[0]
-            grad_tensor = torch.as_tensor(
-                grad_in_np, dtype=ctx.input_dtype, device=ctx.input_device
+            grad_tensor = _float64_numpy_to_torch_tensor(
+                grad_in_np, ctx.input_dtype, ctx.input_device, torch
             )
             return grad_tensor, None, None
 
@@ -374,8 +465,12 @@ class UniversalHybridBridge:
         if self.fd_eps <= 0:
             raise ValidationError("fd_eps must be positive.")
 
+        self._free_params_set = frozenset(self.graph.free_parameters)
+        self._n_obs = len(self.observables)
+        self._n_params = len(self.graph.free_parameters)
         self._mps_backend = None
         self._adjoint_plan: AdjointPlan | None = None
+        self._adjoint_first_active = -1
         if self.backend == "mps":
             from ..sim._mps import MPSBackend
 
@@ -389,6 +484,10 @@ class UniversalHybridBridge:
                     max_qubits=self.max_qubits,
                     max_memory_mb=self.max_memory_mb,
                 )
+                for idx_op, angles in enumerate(self._adjoint_plan._derivatives):
+                    if angles:
+                        self._adjoint_first_active = idx_op
+                        break
             except ValidationError:
                 self._adjoint_plan = None
 
@@ -446,11 +545,11 @@ class UniversalHybridBridge:
     def _prepare_batch(
         self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]
     ) -> tuple[dict[str, np.ndarray], int, bool]:
-        num_params = self.num_parameters
+        num_params = self._n_params
         names = self.free_parameters
 
         if isinstance(param_values, Mapping):
-            if set(param_values) != set(names):
+            if set(param_values) != self._free_params_set:
                 raise ValidationError(
                     f"Parameter bindings must match free parameters {names}; "
                     f"got {tuple(sorted(param_values))}."
@@ -484,19 +583,22 @@ class UniversalHybridBridge:
             if batch_size == 0:
                 raise ValidationError("Batch size must be at least 1.")
             columns = {
-                name: np.array(np.broadcast_to(val, (batch_size,)), dtype=np.float64, copy=True)
+                name: np.ascontiguousarray(np.broadcast_to(val, (batch_size,)), dtype=np.float64)
                 for name, val in arrays.items()
             }
             return columns, batch_size, is_scalar
 
         if isinstance(param_values, (str, bytes, bool)):
             raise ValidationError("param_values must be a 1D/2D real array or parameter mapping.")
-        try:
-            arr = np.asarray(param_values)
-        except Exception as exc:
-            raise ValidationError(
-                "param_values must be convertible to a real NumPy array."
-            ) from exc
+        if isinstance(param_values, np.ndarray):
+            arr = param_values
+        else:
+            try:
+                arr = np.asarray(param_values)
+            except Exception as exc:
+                raise ValidationError(
+                    "param_values must be convertible to a real NumPy array."
+                ) from exc
         if arr.dtype == object or arr.dtype.kind not in "iuf":
             raise ValidationError("param_values must contain finite real numeric entries.")
         arr = arr.astype(np.float64, copy=False)
@@ -506,24 +608,29 @@ class UniversalHybridBridge:
         if arr.ndim == 1:
             if arr.shape[0] != num_params:
                 raise ValidationError(f"Expected {num_params} parameters; got {arr.shape[0]}.")
-            columns = {name: np.array([arr[i]], dtype=np.float64) for i, name in enumerate(names)}
+            columns = {name: arr[i : i + 1] for i, name in enumerate(names)}
             return columns, 1, True
         if arr.ndim == 2:
             if arr.shape[1] != num_params:
                 raise ValidationError(f"Expected shape (batch, {num_params}); got {arr.shape}.")
-            if arr.shape[0] == 0:
+            batch_size = arr.shape[0]
+            if batch_size == 0:
                 raise ValidationError("Batch size must be at least 1.")
-            columns = {
-                name: np.array(arr[:, i], dtype=np.float64, copy=True)
-                for i, name in enumerate(names)
-            }
-            return columns, arr.shape[0], False
+            if num_params == 0:
+                return {}, batch_size, False
+            if batch_size == 1:
+                row0 = arr[0]
+                columns = {name: row0[i : i + 1] for i, name in enumerate(names)}
+            else:
+                arr_t = np.ascontiguousarray(arr.T)
+                columns = {name: arr_t[i] for i, name in enumerate(names)}
+            return columns, batch_size, False
         raise ValidationError(
             f"param_values must be 1D (num_params,) or 2D (batch, num_params); got ndim={arr.ndim}."
         )
 
     def _forward_columns(self, columns: dict[str, np.ndarray], batch_size: int) -> np.ndarray:
-        n_obs = len(self.observables)
+        n_obs = self._n_obs
         if self._mps_backend is not None:
             out = np.empty((batch_size, n_obs), dtype=np.float64)
             for i in range(batch_size):
@@ -538,7 +645,7 @@ class UniversalHybridBridge:
                 self._adjoint_plan.expectations(columns, batch_size=batch_size), dtype=np.float64
             )
         limits = {"max_qubits": self.max_qubits, "max_memory_mb": self.max_memory_mb}
-        if self.num_parameters == 0:
+        if self._n_params == 0:
             row_vals = np.array(
                 [float(expectation(self.circuit, obs, {}, **limits)) for obs in self.observables],
                 dtype=np.float64,
@@ -551,15 +658,210 @@ class UniversalHybridBridge:
                 out[i, m] = float(expectation(self.circuit, obs, row, **limits))
         return out
 
+    def _forward_with_state(
+        self, columns: dict[str, np.ndarray], batch_size: int
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        plan = self._adjoint_plan
+        if plan is None:
+            return self._forward_columns(columns, batch_size), None
+        for expr in plan._check_exprs:
+            expr.evaluate(columns)
+        chunk_size = plan._chunk_size(batch_size, None)
+        width = self.circuit.num_qubits
+        if batch_size <= chunk_size:
+            state = _adjoint_forward(
+                self.circuit,
+                columns,
+                batch_size,
+                max_memory_mb=self.max_memory_mb,
+                _schedule=plan._schedule,
+            )
+            vals = np.asarray(
+                _expectations_from_state(state, self.observables, width, _NUMPY_OPS),
+                dtype=np.float64,
+            )
+            if not np.isfinite(vals).all():
+                raise ValidationError("Expectation values exceed finite real precision.")
+            return vals, state
+        vals = np.empty((batch_size, self._n_obs), dtype=np.float64)
+        for start in range(0, batch_size, chunk_size):
+            end = min(start + chunk_size, batch_size)
+            local = {n: v[start:end] for n, v in columns.items()}
+            state = _adjoint_forward(
+                self.circuit,
+                local,
+                end - start,
+                max_memory_mb=self.max_memory_mb,
+                _schedule=plan._schedule,
+            )
+            vals[start:end] = _expectations_from_state(state, self.observables, width, _NUMPY_OPS)
+        if not np.isfinite(vals).all():
+            raise ValidationError("Expectation values exceed finite real precision.")
+        return vals, None
+
+    def _vjp_from_state(
+        self,
+        columns: dict[str, np.ndarray] | None,
+        state: np.ndarray | None,
+        cotangents: np.ndarray,
+        batch_size: int,
+        method: str,
+    ) -> np.ndarray:
+        plan = self._adjoint_plan
+        if method != "adjoint" or state is None or columns is None or plan is None:
+            if columns is None:
+                raise ValidationError("Cached parameter bindings are required for VJP.")
+            return self._vjp_columns(columns, cotangents, batch_size, method)
+        if self._n_params == 0 or self._adjoint_first_active < 0:
+            return np.zeros((batch_size, self._n_params), dtype=np.float64)
+        cot = np.asarray(cotangents, dtype=np.float64).reshape(batch_size, self._n_obs)
+        if not np.isfinite(cot).all():
+            raise ValidationError("Cotangents must contain finite real values.")
+        indices = np.flatnonzero(np.any(cot != 0.0, axis=-1))
+        if not indices.size:
+            return np.zeros((batch_size, self._n_params), dtype=np.float64)
+        width = self.circuit.num_qubits
+        max_diag_bytes = plan._max_diag_bytes()
+        if indices.size == batch_size:
+            costate = _costate_fast(
+                state,
+                self.observables,
+                cot,
+                plan._fast_obs,
+                width,
+                plan._diag_cache,
+                max_diag_bytes,
+                plan._costate_terms,
+            )
+            return np.asarray(
+                _adjoint_reverse(
+                    self.circuit,
+                    columns,
+                    state,
+                    costate,
+                    plan._derivatives,
+                    self._n_params,
+                    _schedule=plan._schedule,
+                ),
+                dtype=np.float64,
+            )
+        result = np.zeros((batch_size, self._n_params), dtype=np.float64)
+        local = {name: value[indices] for name, value in columns.items()}
+        sub_state = state[indices]
+        costate = _costate_fast(
+            sub_state,
+            self.observables,
+            cot[indices],
+            plan._fast_obs,
+            width,
+            plan._diag_cache,
+            max_diag_bytes,
+            plan._costate_terms,
+        )
+        result[indices] = _adjoint_reverse(
+            self.circuit,
+            local,
+            sub_state,
+            costate,
+            plan._derivatives,
+            self._n_params,
+            _schedule=plan._schedule,
+        )
+        return result
+
+    def _jacobian_from_chunk_state(
+        self,
+        local: dict[str, np.ndarray],
+        state: np.ndarray,
+        B: int,
+        out_slice: np.ndarray,
+    ) -> None:
+        plan = self._adjoint_plan
+        assert plan is not None
+        if self._n_params == 0 or self._adjoint_first_active < 0:
+            return
+        width = self.circuit.num_qubits
+        n_obs = self._n_obs
+        max_diag_bytes = plan._max_diag_bytes()
+        if B == 1 and n_obs > 1:
+            state_1d = state[0]
+            scalar_local = {name: float(value[0]) for name, value in local.items()}
+            sc = np.empty((1 + n_obs, 1, 1 << width), dtype=np.complex128)
+            np.copyto(sc[0, 0], state_1d)
+            for m_idx in range(n_obs):
+                _apply_obs_spec_into(
+                    state_1d,
+                    plan._fast_obs[m_idx],
+                    width,
+                    sc[1 + m_idx, 0],
+                    plan._diag_cache,
+                    m_idx,
+                    max_diag_bytes,
+                )
+            buf = np.empty_like(sc)
+            out_slice[0] = _reverse_multi_observable_numpy(
+                self.circuit.operations,
+                width,
+                scalar_local,
+                sc,
+                buf,
+                plan._derivatives,
+                self._adjoint_first_active,
+                self._n_params,
+                schedule=plan._schedule,
+            )
+            return
+        costate = np.empty_like(state)
+        for m_idx in range(n_obs):
+            spec = plan._fast_obs[m_idx]
+            if spec[0] == "zero":
+                continue
+            _apply_obs_spec_into(
+                state, spec, width, costate, plan._diag_cache, m_idx, max_diag_bytes
+            )
+            out_slice[:, m_idx, :] = _adjoint_reverse(
+                self.circuit,
+                local,
+                state,
+                costate,
+                plan._derivatives,
+                self._n_params,
+                _schedule=plan._schedule,
+            )
+
     def _finite_diff_columns(self, columns: dict[str, np.ndarray], batch_size: int) -> np.ndarray:
-        num_params = self.num_parameters
-        n_obs = len(self.observables)
+        num_params = self._n_params
+        n_obs = self._n_obs
         grad = np.zeros((batch_size, n_obs, num_params), dtype=np.float64)
         if num_params == 0:
             return grad
         eps = self.fd_eps
         inv_2eps = 0.5 / eps
-        for j, name in enumerate(self.free_parameters):
+        names = self.free_parameters
+        if self._adjoint_plan is not None and num_params > 1:
+            p_chunk = max(1, 512 // max(1, 2 * batch_size))
+            for p_start in range(0, num_params, p_chunk):
+                p_end = min(p_start + p_chunk, num_params)
+                k_p = p_end - p_start
+                total_b = 2 * k_p * batch_size
+                batched_cols: dict[str, np.ndarray] = {}
+                for name in names:
+                    tiled = np.tile(columns[name], 2 * k_p)
+                    batched_cols[name] = tiled
+                for local_j, j in enumerate(range(p_start, p_end)):
+                    name_j = names[j]
+                    col_b = batched_cols[name_j]
+                    s_plus = (2 * local_j) * batch_size
+                    s_minus = s_plus + batch_size
+                    col_b[s_plus : s_plus + batch_size] += eps
+                    col_b[s_minus : s_minus + batch_size] -= eps
+                vals = self._forward_columns(batched_cols, total_b).reshape(
+                    k_p, 2, batch_size, n_obs
+                )
+                diff = (vals[:, 0, :, :] - vals[:, 1, :, :]) * inv_2eps
+                grad[:, :, p_start:p_end] = np.moveaxis(diff, 0, -1)
+            return grad
+        for j, name in enumerate(names):
             col_orig = columns[name]
             plus = dict(columns)
             minus = dict(columns)
@@ -582,16 +884,16 @@ class UniversalHybridBridge:
         """
         if method not in {"adjoint", "finite_diff"}:
             raise ValidationError(f"method must be 'adjoint' or 'finite_diff'; got {method!r}.")
-        if self.num_parameters == 0:
+        if self._n_params == 0:
             return np.zeros((batch_size, 0), dtype=np.float64)
-        cot = np.asarray(cotangents, dtype=np.float64).reshape(batch_size, len(self.observables))
+        cot = np.asarray(cotangents, dtype=np.float64).reshape(batch_size, self._n_obs)
         if method == "finite_diff":
             jac = self._gradient_columns(columns, batch_size, "finite_diff")
             return np.einsum("bm,bmp->bp", cot, jac)
         if self._mps_backend is not None:
             from ..sim._mps import mps_adjoint_vjp
 
-            grads = np.empty((batch_size, self.num_parameters), dtype=np.float64)
+            grads = np.empty((batch_size, self._n_params), dtype=np.float64)
             for i in range(batch_size):
                 row = {name: float(columns[name][i]) for name in self.free_parameters}
                 _, g_i, _, _ = mps_adjoint_vjp(
@@ -630,17 +932,82 @@ class UniversalHybridBridge:
     ) -> np.ndarray:
         if method not in {"adjoint", "finite_diff"}:
             raise ValidationError(f"method must be 'adjoint' or 'finite_diff'; got {method!r}.")
-        n_obs = len(self.observables)
-        if self.num_parameters == 0:
+        n_obs = self._n_obs
+        if self._n_params == 0:
             return np.zeros((batch_size, n_obs, 0), dtype=np.float64)
         if method == "finite_diff":
             return self._finite_diff_columns(columns, batch_size)
-        jac = np.empty((batch_size, n_obs, self.num_parameters), dtype=np.float64)
+        plan = self._adjoint_plan
+        if plan is not None:
+            grad = np.zeros((batch_size, n_obs, self._n_params), dtype=np.float64)
+            if self._adjoint_first_active < 0:
+                return grad
+            for expr in plan._check_exprs:
+                expr.evaluate(columns)
+            chunk_size = plan._chunk_size(batch_size, None)
+            for start in range(0, batch_size, chunk_size):
+                end = min(start + chunk_size, batch_size)
+                B = end - start
+                local = (
+                    columns
+                    if (start == 0 and end == batch_size)
+                    else {n: v[start:end] for n, v in columns.items()}
+                )
+                state = _adjoint_forward(
+                    self.circuit,
+                    local,
+                    B,
+                    max_memory_mb=self.max_memory_mb,
+                    _schedule=plan._schedule,
+                )
+                self._jacobian_from_chunk_state(local, state, B, grad[start:end])
+            return grad
+        jac = np.empty((batch_size, n_obs, self._n_params), dtype=np.float64)
         for m in range(n_obs):
             cot = np.zeros((batch_size, n_obs), dtype=np.float64)
             cot[:, m] = 1.0
             jac[:, m, :] = self._vjp_columns(columns, cot, batch_size, method)
         return jac
+
+    def _forward_and_gradient_columns(
+        self, columns: dict[str, np.ndarray], batch_size: int, method: str
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if method not in {"adjoint", "finite_diff"}:
+            raise ValidationError(f"method must be 'adjoint' or 'finite_diff'; got {method!r}.")
+        plan = self._adjoint_plan
+        if method == "adjoint" and plan is not None:
+            n_obs = self._n_obs
+            vals = np.empty((batch_size, n_obs), dtype=np.float64)
+            grad = np.zeros((batch_size, n_obs, self._n_params), dtype=np.float64)
+            for expr in plan._check_exprs:
+                expr.evaluate(columns)
+            chunk_size = plan._chunk_size(batch_size, None)
+            width = self.circuit.num_qubits
+            for start in range(0, batch_size, chunk_size):
+                end = min(start + chunk_size, batch_size)
+                B = end - start
+                local = (
+                    columns
+                    if (start == 0 and end == batch_size)
+                    else {n: v[start:end] for n, v in columns.items()}
+                )
+                state = _adjoint_forward(
+                    self.circuit,
+                    local,
+                    B,
+                    max_memory_mb=self.max_memory_mb,
+                    _schedule=plan._schedule,
+                )
+                vals[start:end] = _expectations_from_state(
+                    state, self.observables, width, _NUMPY_OPS
+                )
+                self._jacobian_from_chunk_state(local, state, B, grad[start:end])
+            if not np.isfinite(vals).all():
+                raise ValidationError("Expectation values exceed finite real precision.")
+            return vals, grad
+        vals = self._forward_columns(columns, batch_size)
+        grad = self._gradient_columns(columns, batch_size, method)
+        return vals, grad
 
     def forward(
         self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]
@@ -671,8 +1038,7 @@ class UniversalHybridBridge:
     ) -> tuple[float | np.ndarray, np.ndarray]:
         """Compute both expectation value(s) and gradient(s) for free parameter values."""
         columns, batch_size, is_scalar = self._prepare_batch(param_values)
-        vals = self._forward_columns(columns, batch_size)
-        grad = self._gradient_columns(columns, batch_size, method)
+        vals, grad = self._forward_and_gradient_columns(columns, batch_size, method)
         if self._multi_observable:
             if is_scalar:
                 return vals[0], grad[0]
@@ -738,6 +1104,20 @@ class UniversalHybridBridge:
             and not bridge.circuit.has_effects
             and bridge.num_parameters >= 0
         )
+        can_fast_cpu_adjoint = use_native_torch and bridge._adjoint_plan is not None
+        adjoint_fn = _get_hybrid_bridge_adjoint_fn() if can_fast_cpu_adjoint else None
+        fallback_fn = _get_hybrid_bridge_fallback_fn() if not use_native_torch else None
+        _is_compiling = (
+            torch.compiler.is_compiling
+            if hasattr(torch, "compiler") and hasattr(torch.compiler, "is_compiling")
+            else (lambda: False)
+        )
+        _is_functorch = (
+            torch._C._functorch.is_functorch_wrapped_tensor
+            if hasattr(torch._C, "_functorch")
+            and hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
+            else (lambda _t: False)
+        )
 
         class HybridQuantumModule(torch.nn.Module):
             def __init__(self) -> None:
@@ -761,6 +1141,10 @@ class UniversalHybridBridge:
                     )
                 if inp.ndim == 2 and inp.shape[0] == 0:
                     raise ValidationError("Batch size must be at least 1.")
+                if can_fast_cpu_adjoint and inp.device.type == "cpu":
+                    if not _is_compiling() and not _is_functorch(inp):
+                        need_grad = bool(torch.is_grad_enabled() and inp.requires_grad)
+                        return adjoint_fn.apply(inp, bridge, need_grad)
                 if use_native_torch:
                     from ..sim.dense import expectations as _torch_expectations
 
@@ -790,7 +1174,7 @@ class UniversalHybridBridge:
                     if bridge._multi_observable:
                         return res.to(dtype=out_dtype)
                     return res[..., 0].to(dtype=out_dtype)
-                return _get_hybrid_bridge_fallback_fn().apply(inp, bridge, method)
+                return fallback_fn.apply(inp, bridge, method)
 
         return HybridQuantumModule()
 
@@ -912,8 +1296,8 @@ class UniversalHybridBridge:
             ) from exc
 
         bridge = self
-
-        n_obs = len(bridge.observables)
+        n_obs = bridge._n_obs
+        n_params = bridge._n_params
         is_multi = bridge._multi_observable
 
         @jax.custom_vjp
@@ -922,19 +1306,28 @@ class UniversalHybridBridge:
             orig_dtype = arr.dtype if jnp.issubdtype(arr.dtype, jnp.floating) else jnp.float32
             cb_dtype = jnp.float64 if orig_dtype == jnp.dtype("float64") else jnp.float32
             arr_cb = arr.astype(cb_dtype)
-            is_1d = arr_cb.ndim == 1
-            if is_multi:
-                shape = (n_obs,) if is_1d else (arr_cb.shape[0], n_obs)
-            else:
-                shape = () if is_1d else (arr_cb.shape[0],)
+            lead = arr_cb.shape[:-1]
+            shape = lead + (n_obs,) if is_multi else lead
             out_shape = jax.ShapeDtypeStruct(shape, cb_dtype)
             np_cb_dtype = np.dtype(cb_dtype)
 
             def _cb(p_np):
-                v = bridge.forward(np.asarray(p_np, dtype=np.float64))
-                return np.asarray(v, dtype=np_cb_dtype)
+                p_arr = np.asarray(p_np, dtype=np.float64)
+                p_lead = p_arr.shape[:-1]
+                p_2d = p_arr.reshape(-1, n_params) if p_lead else p_arr.reshape(1, n_params)
+                columns, batch_size, _ = bridge._prepare_batch(p_2d)
+                vals = bridge._forward_columns(columns, batch_size)
+                if is_multi:
+                    out = vals.reshape(p_lead + (n_obs,)) if p_lead else vals[0]
+                else:
+                    out = (
+                        vals[:, 0].reshape(p_lead)
+                        if p_lead
+                        else np.asarray(vals[0, 0], dtype=np.float64)
+                    )
+                return np.asarray(out, dtype=np_cb_dtype)
 
-            res_cb = jax.pure_callback(_cb, out_shape, arr_cb, vmap_method="sequential")
+            res_cb = jax.pure_callback(_cb, out_shape, arr_cb, vmap_method="broadcast_all")
             return res_cb.astype(orig_dtype)
 
         def _fwd(params):
@@ -954,20 +1347,17 @@ class UniversalHybridBridge:
             np_cb_dtype = np.dtype(cb_dtype)
 
             def _grad_cb(p_np, go_np):
-                p_val = np.asarray(p_np, dtype=np.float64)
-                columns, batch_size, is_scalar = bridge._prepare_batch(p_val)
-                go = np.asarray(go_np, dtype=np.float64)
-                if is_multi:
-                    cot = go[None, :] if is_scalar else go
-                else:
-                    cot = go.reshape(batch_size, 1)
+                p_arr = np.asarray(p_np, dtype=np.float64)
+                p_lead = p_arr.shape[:-1]
+                p_2d = p_arr.reshape(-1, n_params) if p_lead else p_arr.reshape(1, n_params)
+                columns, batch_size, _ = bridge._prepare_batch(p_2d)
+                cot = np.asarray(go_np, dtype=np.float64).reshape(batch_size, n_obs)
                 vjp_val = bridge._vjp_columns(columns, cot, batch_size, method)
-                if is_scalar:
-                    vjp_val = vjp_val[0]
-                return np.asarray(vjp_val, dtype=np_cb_dtype)
+                out = vjp_val.reshape(p_arr.shape) if p_lead else vjp_val[0]
+                return np.asarray(out, dtype=np_cb_dtype)
 
             grad_cb = jax.pure_callback(
-                _grad_cb, out_shape, arr_cb, g_arr, vmap_method="sequential"
+                _grad_cb, out_shape, arr_cb, g_arr, vmap_method="broadcast_all"
             )
             return (grad_cb.astype(orig_dtype),)
 
@@ -2917,25 +3307,20 @@ class UniversalHybridBridge:
             return np.empty(shape, dtype=np.float64)
 
         # Central difference of exact analytic gradient: handles arbitrary composite expressions
-        # (e.g. ry(a + b), shared parameters) with O(eps^2) accuracy and only 2*P gradient calls.
+        # (e.g. ry(a + b), shared parameters) with O(eps^2) accuracy in one batched gradient pass.
         if eps <= 0.0:
             raise ValidationError("eps must be positive.")
-        cols = []
-        for j in range(n_p):
-            t_p = theta.copy()
-            t_m = theta.copy()
-            t_p[j] += eps
-            t_m[j] -= eps
-            g_p = np.asarray(self.gradient(t_p), dtype=np.float64)
-            g_m = np.asarray(self.gradient(t_m), dtype=np.float64)
-            cols.append((g_p - g_m) / (2.0 * eps))
+        batch = np.broadcast_to(theta, (2 * n_p, n_p)).copy()
+        diag_idx = np.arange(n_p)
+        batch[diag_idx, diag_idx] += eps
+        batch[n_p + diag_idx, diag_idx] -= eps
+        grads = np.asarray(self.gradient(batch), dtype=np.float64)
+        diff = (grads[:n_p] - grads[n_p:]) * (0.5 / eps)
         if self._multi_observable:
-            # cols[j] has shape (M, P) -> stack along last axis -> (M, P, P)
-            hess = np.stack(cols, axis=-1)
+            hess = np.moveaxis(diff, 0, -1)
             hess = 0.5 * (hess + np.swapaxes(hess, -1, -2))
         else:
-            hess = np.stack(cols, axis=-1)
-            hess = 0.5 * (hess + hess.T)
+            hess = 0.5 * (diff + diff.T)
         return hess
 
     def batched_value_and_grad(
@@ -2951,7 +3336,7 @@ class UniversalHybridBridge:
         if hasattr(param_batch, "detach"):
             import torch
 
-            raw_batch = param_batch.detach().to(dtype=torch.float64).cpu().numpy()
+            raw_batch = _torch_tensor_to_float64_numpy(param_batch, torch)
         else:
             raw_batch = param_batch
         arr = np.asarray(raw_batch, dtype=np.float64)
@@ -2959,27 +3344,27 @@ class UniversalHybridBridge:
             arr = arr.reshape(1, -1)
         if arr.ndim != 2:
             raise ValidationError(f"param_batch must be 2D (B, P), got shape {arr.shape}.")
-        if arr.shape[1] != len(self.free_parameters):
+        if arr.shape[1] != self._n_params:
             raise ValidationError(
-                f"Expected {len(self.free_parameters)} parameters per row, got {arr.shape[1]}."
+                f"Expected {self._n_params} parameters per row, got {arr.shape[1]}."
             )
         batch_size = int(arr.shape[0])
         if batch_size == 0:
-            val_shape = (0, len(self.observables)) if self._multi_observable else (0,)
+            val_shape = (0, self._n_obs) if self._multi_observable else (0,)
             grad_shape = (
-                (0, len(self.observables), len(self.free_parameters))
-                if self._multi_observable
-                else (0, len(self.free_parameters))
+                (0, self._n_obs, self._n_params) if self._multi_observable else (0, self._n_params)
             )
             return np.empty(val_shape, dtype=np.float64), np.empty(grad_shape, dtype=np.float64)
 
-        vals_list = []
-        grads_list = []
-        for idx in range(batch_size):
-            row = arr[idx]
-            vals_list.append(self.forward(row))
-            grads_list.append(self.gradient(row))
-        return np.asarray(vals_list, dtype=np.float64), np.asarray(grads_list, dtype=np.float64)
+        columns, batch_size, _ = self._prepare_batch(arr)
+        vals, grads = self._forward_and_gradient_columns(columns, batch_size, "adjoint")
+        if self._multi_observable:
+            return np.ascontiguousarray(vals, dtype=np.float64), np.ascontiguousarray(
+                grads, dtype=np.float64
+            )
+        return np.ascontiguousarray(vals[:, 0], dtype=np.float64), np.ascontiguousarray(
+            grads[:, 0, :], dtype=np.float64
+        )
 
 
 def audit_conversion(

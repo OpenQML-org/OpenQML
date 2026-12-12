@@ -210,6 +210,8 @@ class HyperQuantumAdapter(nn.Module):
 
     def _metric(self, inputs, parameters):
         _input(inputs, self.features)
+        if inputs.device != self.encoder.down.weight.device:
+            raise ValidationError("Move inputs and adapter parameters to the same device.")
         dtype = self.encoder.down.weight.dtype
         if dtype not in {torch.float32, torch.float64}:
             raise ValidationError("Quantum geometry requires float32/float64 parameters.")

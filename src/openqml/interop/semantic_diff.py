@@ -534,13 +534,13 @@ def semantic_diff(
                     },
                 )
 
-        if max_trunc > atol:
+        if max_diff + max_trunc > atol:
             return SemanticDiffReport(
                 status="inconclusive",
                 method=method,
                 global_phase_diff=None,
                 max_error_bound=max_diff + max_trunc,
-                witness={"truncation_bound": max_trunc},
+                witness={"hs_distance": max_diff, "truncation_bound": max_trunc},
             )
 
         # Up to global phase verified! Check global phase if required (for n <= 8 via dense overlap)
@@ -549,7 +549,7 @@ def semantic_diff(
                 status="equivalent_up_to_global_phase",
                 method=method,
                 global_phase_diff=None,
-                max_error_bound=max_diff,
+                max_error_bound=max_diff + max_trunc,
                 witness=None,
             )
     except ValidationError:

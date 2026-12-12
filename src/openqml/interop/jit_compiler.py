@@ -18,12 +18,18 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from ..autodiff.adjoint import adjoint_vjp
+from ..compute.kernel import get_compute_kernel
 from ..errors import OpenQMLError, ValidationError, conversion_error
-from ..ir.compiler import simplify
 from ..ir.core import UNITARY_GATES, Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Expression, expression
-from ..sim._fusion import FixedMatrix, FusedGateBlock, embed_numpy_nd, fuse_circuit_gates
+from ..sim._fusion import (
+    _DIAGONAL,
+    FixedMatrix,
+    FusedGateBlock,
+    embed_numpy_nd,
+    fuse_circuit_gates,
+)
 from ..sim.dense import (
     _apply_matrix,
     _expectation_from_state,
@@ -33,7 +39,6 @@ from ..sim.dense import (
 from ..sim.dense import (
     statevector as _dense_statevector,
 )
-from .qasm31 import zyz_decompose
 
 if TYPE_CHECKING:
     from .mlir_bridge import HybridSSAGraph
@@ -46,6 +51,62 @@ _DYNAMIC_CONTROL_OPS = frozenset(
 _NUMPY_OPS = _TensorOps("numpy")
 _STRUCT_D = struct.Struct("<d")
 _STRUCT_I = struct.Struct("<I")
+_STRUCT_2I = struct.Struct("<II")
+_STRUCT_3I = struct.Struct("<III")
+_STRUCT_CDI = struct.Struct("<cdI")
+_OP_NAME_TAG_CACHE: dict[str, bytes] = {}
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_EXP_PI_4 = complex(_INV_SQRT2, _INV_SQRT2)
+_EXP_M_PI_4 = complex(_INV_SQRT2, -_INV_SQRT2)
+_FIXED_1Q_SCALARS: dict[str, tuple[complex, complex, complex, complex]] = {
+    "id": (1.0 + 0j, 0j, 0j, 1.0 + 0j),
+    "x": (0j, 1.0 + 0j, 1.0 + 0j, 0j),
+    "y": (0j, -1j, 1j, 0j),
+    "z": (1.0 + 0j, 0j, 0j, -1.0 + 0j),
+    "h": (_INV_SQRT2 + 0j, _INV_SQRT2 + 0j, _INV_SQRT2 + 0j, -_INV_SQRT2 + 0j),
+    "s": (1.0 + 0j, 0j, 0j, 1j),
+    "sdg": (1.0 + 0j, 0j, 0j, -1j),
+    "t": (1.0 + 0j, 0j, 0j, _EXP_PI_4),
+    "tdg": (1.0 + 0j, 0j, 0j, _EXP_M_PI_4),
+    "sx": (0.5 + 0.5j, 0.5 - 0.5j, 0.5 - 0.5j, 0.5 + 0.5j),
+    "sxdg": (0.5 - 0.5j, 0.5 + 0.5j, 0.5 + 0.5j, 0.5 - 0.5j),
+}
+
+
+def _const_angle(expr: Expression) -> float | None:
+    if expr.op is None:
+        return None if expr.terms else expr.constant
+    if expr._parameter_free:
+        return float(expr.evaluate({}))
+    return None
+
+
+def _build_block_index_tables() -> tuple[
+    dict[tuple[int, int], tuple[np.ndarray, np.ndarray]],
+    dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+]:
+    pairs_1q: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+    quads_2q: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    for k in (1, 2, 3, 4):
+        dim = 1 << k
+        all_idx = np.arange(dim, dtype=np.intp)
+        for p in range(k):
+            bit = 1 << (k - 1 - p)
+            i0 = all_idx[(all_idx & bit) == 0]
+            pairs_1q[(k, p)] = (i0, i0 | bit)
+        if k >= 2:
+            for p0 in range(k):
+                b0 = 1 << (k - 1 - p0)
+                for p1 in range(k):
+                    if p0 == p1:
+                        continue
+                    b1 = 1 << (k - 1 - p1)
+                    i00 = all_idx[((all_idx & b0) == 0) & ((all_idx & b1) == 0)]
+                    quads_2q[(k, p0, p1)] = (i00, i00 | b1, i00 | b0, i00 | b0 | b1)
+    return pairs_1q, quads_2q
+
+
+_BLOCK_PAIRS_1Q, _BLOCK_QUADS_2Q = _build_block_index_tables()
 
 
 @dataclass(frozen=True)
@@ -115,13 +176,17 @@ class _CompiledBlock:
 def _compile_blocks(blocks: tuple[FusedGateBlock, ...]) -> tuple[_CompiledBlock, ...]:
     compiled: list[_CompiledBlock] = []
     for block in blocks:
-        if block.pieces and all(isinstance(piece, FixedMatrix) for piece in block.pieces):
-            combined: np.ndarray | None = None
-            for piece in block.pieces:
-                mat = np.asarray(piece.values, dtype=np.complex128)
-                combined = mat if combined is None else mat @ combined
-            frozen_mat = np.ascontiguousarray(combined)
-            frozen_mat.setflags(write=False)
+        pieces = block.pieces
+        if pieces and all(type(piece) is FixedMatrix for piece in pieces):
+            if len(pieces) == 1:
+                frozen_mat = pieces[0].as_numpy()
+            else:
+                combined: np.ndarray | None = None
+                for piece in pieces:
+                    mat = piece.as_numpy()
+                    combined = mat if combined is None else mat @ combined
+                frozen_mat = np.ascontiguousarray(combined)
+                frozen_mat.setflags(write=False)
             compiled.append(
                 _CompiledBlock(
                     qubits=block.qubits,
@@ -131,112 +196,140 @@ def _compile_blocks(blocks: tuple[FusedGateBlock, ...]) -> tuple[_CompiledBlock,
             )
         else:
             pre_list: list[np.ndarray | Operation] = []
-            for piece in block.pieces:
-                if isinstance(piece, FixedMatrix):
-                    arr = np.ascontiguousarray(np.asarray(piece.values, dtype=np.complex128))
-                    arr.setflags(write=False)
-                    pre_list.append(arr)
+            for piece in pieces:
+                if type(piece) is FixedMatrix:
+                    pre_list.append(piece.as_numpy())
                 else:
                     pre_list.append(piece)
-            pre_pieces = tuple(pre_list)
             compiled.append(
                 _CompiledBlock(
                     qubits=block.qubits,
                     fixed_matrix=None,
-                    pieces=pre_pieces,
+                    pieces=tuple(pre_list),
                 )
             )
     return tuple(compiled)
 
 
-def _hash_expr(hasher: Any, expr: Expression) -> None:
-    update = hasher.update
+def _append_expr_bytes(chunks: list[bytes], expr: Expression) -> None:
+    append = chunks.append
+    pack_i = _STRUCT_I.pack
+    pack_d = _STRUCT_D.pack
+    pack_cdi = _STRUCT_CDI.pack
+    if expr.op is None:
+        c = float(expr.constant)
+        if c == 0.0:
+            c = 0.0
+        terms = expr.terms
+        if not terms:
+            append(pack_cdi(b"A", c, 0))
+            return
+        append(pack_cdi(b"A", c, len(terms)))
+        for name, coeff in terms:
+            cf = float(coeff)
+            if cf == 0.0:
+                cf = 0.0
+            nb = name.encode("utf-8")
+            append(pack_i(len(nb)))
+            append(nb)
+            append(pack_d(cf))
+        return
     stack: list[Expression] = [expr]
     while stack:
         cur = stack.pop()
+        c = float(cur.constant)
+        if c == 0.0:
+            c = 0.0
+        terms = cur.terms
         if cur.op is None:
-            c = float(cur.constant)
-            if c == 0.0:
-                c = 0.0
-            update(b"A")
-            update(_STRUCT_D.pack(c))
-            terms = cur.terms
-            if terms:
-                update(_STRUCT_I.pack(len(terms)))
-                for name, coeff in terms:
-                    cf = float(coeff)
-                    if cf == 0.0:
-                        cf = 0.0
-                    nb = name.encode("utf-8")
-                    update(_STRUCT_I.pack(len(nb)))
-                    update(nb)
-                    update(_STRUCT_D.pack(cf))
-            else:
-                update(b"\x00\x00\x00\x00")
+            append(pack_cdi(b"A", c, len(terms)))
+            for name, coeff in terms:
+                cf = float(coeff)
+                if cf == 0.0:
+                    cf = 0.0
+                nb = name.encode("utf-8")
+                append(pack_i(len(nb)))
+                append(nb)
+                append(pack_d(cf))
         else:
-            update(b"N")
-            c = float(cur.constant)
-            if c == 0.0:
-                c = 0.0
-            update(_STRUCT_D.pack(c))
-            terms = cur.terms
-            if terms:
-                update(_STRUCT_I.pack(len(terms)))
-                for name, coeff in terms:
-                    cf = float(coeff)
-                    if cf == 0.0:
-                        cf = 0.0
-                    nb = name.encode("utf-8")
-                    update(_STRUCT_I.pack(len(nb)))
-                    update(nb)
-                    update(_STRUCT_D.pack(cf))
-            else:
-                update(b"\x00\x00\x00\x00")
+            append(pack_cdi(b"N", c, len(terms)))
+            for name, coeff in terms:
+                cf = float(coeff)
+                if cf == 0.0:
+                    cf = 0.0
+                nb = name.encode("utf-8")
+                append(pack_i(len(nb)))
+                append(nb)
+                append(pack_d(cf))
             ob = cur.op.encode("utf-8")
-            update(_STRUCT_I.pack(len(ob)))
-            update(ob)
-            update(_STRUCT_I.pack(len(cur.args)))
+            append(pack_i(len(ob)))
+            append(ob)
+            append(pack_i(len(cur.args)))
             for arg in reversed(cur.args):
                 stack.append(arg)
 
 
+def _hash_expr(hasher: Any, expr: Expression) -> None:
+    chunks: list[bytes] = []
+    _append_expr_bytes(chunks, expr)
+    hasher.update(b"".join(chunks))
+
+
 def _circuit_fingerprint(circuit: Circuit) -> bytes:
     """Compact 160-bit structural fingerprint of a unitary circuit."""
-    hasher = hashlib.blake2b(digest_size=20)
-    update = hasher.update
+    chunks: list[bytes] = []
+    append = chunks.append
     pack_i = _STRUCT_I.pack
-    update(pack_i(circuit.num_qubits))
-    update(pack_i(circuit.num_clbits))
-    _hash_expr(hasher, circuit.global_phase)
+    pack_2i = _STRUCT_2I.pack
+    pack_3i = _STRUCT_3I.pack
+    pack_cdi = _STRUCT_CDI.pack
+    tag_cache = _OP_NAME_TAG_CACHE
+
+    append(pack_2i(circuit.num_qubits, circuit.num_clbits))
+    _append_expr_bytes(chunks, circuit.global_phase)
     ops = circuit.operations
-    update(pack_i(len(ops)))
+    append(pack_i(len(ops)))
     for op in ops:
-        nb = op.name.encode("ascii")
-        update(pack_i(len(nb)))
-        update(nb)
+        name = op.name
+        tag = tag_cache.get(name)
+        if tag is None:
+            nb = name.encode("ascii")
+            tag = pack_i(len(nb)) + nb
+            tag_cache[name] = tag
+        append(tag)
         qs = op.qubits
-        update(pack_i(len(qs)))
-        for q in qs:
-            update(pack_i(q))
-        ps = op.params
-        if ps:
-            update(pack_i(len(ps)))
-            for p in ps:
-                _hash_expr(hasher, p)
+        k = len(qs)
+        if k == 1:
+            append(pack_2i(1, qs[0]))
+        elif k == 2:
+            append(pack_3i(2, qs[0], qs[1]))
         else:
-            update(b"\x00\x00\x00\x00")
-        if op.matrix is not None:
+            append(pack_i(k))
+            for q in qs:
+                append(pack_i(q))
+        ps = op.params
+        if not ps:
+            append(b"\x00\x00\x00\x00")
+        elif len(ps) == 1 and ps[0].op is None and not ps[0].terms:
+            c = float(ps[0].constant)
+            if c == 0.0:
+                c = 0.0
+            append(b"\x01\x00\x00\x00" + pack_cdi(b"A", c, 0))
+        else:
+            append(pack_i(len(ps)))
+            for p in ps:
+                _append_expr_bytes(chunks, p)
+        if op.matrix is None:
+            append(b"0")
+        else:
             arr = np.asarray(op.matrix, dtype=np.complex128)
             re_part = np.where(arr.real == 0.0, 0.0, arr.real)
             im_part = np.where(arr.imag == 0.0, 0.0, arr.imag)
             norm_arr = np.ascontiguousarray(re_part + 1j * im_part, dtype=np.complex128)
-            update(b"M")
-            update(pack_i(norm_arr.shape[0]))
-            update(pack_i(norm_arr.shape[1]))
-            update(norm_arr.tobytes())
-        else:
-            update(b"0")
-    return hasher.digest()
+            append(b"M")
+            append(pack_2i(norm_arr.shape[0], norm_arr.shape[1]))
+            append(norm_arr.tobytes())
+    return hashlib.blake2b(b"".join(chunks), digest_size=20).digest()
 
 
 def _validate_jit_circuit(circuit: Circuit) -> None:
@@ -247,18 +340,21 @@ def _validate_jit_circuit(circuit: Circuit) -> None:
             "QuantumJITCompiler only supports unitary circuits (measurements, resets, "
             "and channels are not supported)."
         )
+    admitted = _ADMITTED_OPS
+    dyn_ops = _DYNAMIC_CONTROL_OPS
     for op in circuit.operations:
-        if op.name in _DYNAMIC_CONTROL_OPS or op.condition is not None or op.blocks:
-            raise ValidationError(
-                f"Dynamic control flow operation {op.name!r} is not supported by "
-                f"QuantumJITCompiler."
-            )
-        if op.kraus is not None:
-            raise ValidationError(
-                f"Non-unitary Kraus operation {op.name!r} is not supported by QuantumJITCompiler."
-            )
-        if op.name not in _ADMITTED_OPS:
-            raise ValidationError(f"Operation {op.name!r} is not supported by QuantumJITCompiler.")
+        name = op.name
+        if name not in admitted or op.condition is not None or op.blocks or op.kraus is not None:
+            if name in dyn_ops or op.condition is not None or op.blocks:
+                raise ValidationError(
+                    f"Dynamic control flow operation {name!r} is not supported by "
+                    f"QuantumJITCompiler."
+                )
+            if op.kraus is not None:
+                raise ValidationError(
+                    f"Non-unitary Kraus operation {name!r} is not supported by QuantumJITCompiler."
+                )
+            raise ValidationError(f"Operation {name!r} is not supported by QuantumJITCompiler.")
 
 
 def _parse_program(program: Any) -> Circuit:
@@ -554,7 +650,7 @@ def _emit_c99_code(circuit: Circuit, blocks: tuple[FusedGateBlock, ...]) -> str:
         if block.pieces and all(isinstance(p, FixedMatrix) for p in block.pieces):
             combined: np.ndarray | None = None
             for piece in block.pieces:
-                mat = np.asarray(piece.values, dtype=np.complex128)
+                mat = piece.as_numpy()
                 combined = mat if combined is None else mat @ combined
             re_exprs = [[f"{float(v.real):.17g}" for v in row] for row in combined]
             im_exprs = [[f"{float(v.imag):.17g}" for v in row] for row in combined]
@@ -564,7 +660,7 @@ def _emit_c99_code(circuit: Circuit, blocks: tuple[FusedGateBlock, ...]) -> str:
         else:
             for p_idx, piece in enumerate(block.pieces):
                 if isinstance(piece, FixedMatrix):
-                    mat = np.asarray(piece.values, dtype=np.complex128)
+                    mat = piece.as_numpy()
                     re_exprs = [[f"{float(v.real):.17g}" for v in row] for row in mat]
                     im_exprs = [[f"{float(v.imag):.17g}" for v in row] for row in mat]
                     _emit_c99_apply_matrix(
@@ -633,7 +729,7 @@ def _emit_fused_ir_code(circuit: Circuit, blocks: tuple[FusedGateBlock, ...]) ->
     ]
     for i, block in enumerate(blocks):
         piece_desc = [
-            f"FixedMatrix({len(p.values)}x{len(p.values)})"
+            f"FixedMatrix({p._shape[0]}x{p._shape[1]})"
             if isinstance(p, FixedMatrix)
             else f"{p.name}{p.qubits}"
             for p in block.pieces
@@ -672,43 +768,60 @@ _TWO_PI = 2.0 * math.pi
 _FOUR_PI = 4.0 * math.pi
 
 
-def _identity_rotation_phase(op: Operation, *, atol: float = 1e-12) -> float | None:
-    """If op is a constant identity rotation up to global phase, return that phase; else None."""
-    name = op.name
-    if name == "id":
-        return 0.0
-    if name in {"p", "cp"}:
-        expr = op.params[0]
-        if expr.parameters:
-            return None
-        if abs(math.remainder(float(expr.evaluate({})), _TWO_PI)) <= atol:
-            return 0.0
-        return None
-    if name in {"rx", "ry", "rz", "rxx", "ryy", "rzz"}:
-        expr = op.params[0]
-        if expr.parameters:
-            return None
-        val = float(expr.evaluate({}))
+_RZ_LIKE_ID_GATES = frozenset({"rx", "ry", "rz", "rxx", "ryy", "rzz"})
+_P_LIKE_ID_GATES = frozenset({"p", "cp"})
+_CR_ID_GATES = frozenset({"crx", "cry", "crz"})
+_Z_COMMUTE_ALL = frozenset({"cz", "cp", "rzz"})
+_Z_COMMUTE_CTRL0 = frozenset({"cy", "crx", "cry", "crz", "ch", "cswap"})
+_DIAG_1Q_FIXED = {
+    "z": (1.0 + 0j, -1.0 + 0j),
+    "s": (1.0 + 0j, 1j),
+    "sdg": (1.0 + 0j, -1j),
+    "t": (1.0 + 0j, _EXP_PI_4),
+    "tdg": (1.0 + 0j, _EXP_M_PI_4),
+}
+
+
+def _angle_identity_phase(name: str, val: float, atol: float = 1e-12) -> float | None:
+    if name in _RZ_LIKE_ID_GATES:
         rem4 = math.remainder(val, _FOUR_PI)
         if abs(rem4) <= atol:
             return 0.0
         if abs(abs(rem4) - _TWO_PI) <= atol:
             return math.pi
         return None
-    if name in {"crx", "cry", "crz"}:
-        expr = op.params[0]
-        if expr.parameters:
-            return None
-        val = float(expr.evaluate({}))
+    if name in _P_LIKE_ID_GATES:
+        if abs(math.remainder(val, _TWO_PI)) <= atol:
+            return 0.0
+        return None
+    if name in _CR_ID_GATES:
         if abs(math.remainder(val, _FOUR_PI)) <= atol:
             return 0.0
         return None
-    if name == "u":
-        if any(p.parameters for p in op.params):
+    return None
+
+
+def _identity_rotation_phase(op: Operation, *, atol: float = 1e-12) -> float | None:
+    """If op is a constant identity rotation up to global phase, return that phase; else None."""
+    params = op.params
+    if not params:
+        return 0.0 if op.name == "id" else None
+    name = op.name
+    if len(params) == 1:
+        val = _const_angle(params[0])
+        if val is None:
             return None
-        th = float(op.params[0].evaluate({}))
-        ph = float(op.params[1].evaluate({}))
-        la = float(op.params[2].evaluate({}))
+        return _angle_identity_phase(name, val, atol)
+    if name == "u":
+        th = _const_angle(params[0])
+        if th is None:
+            return None
+        ph = _const_angle(params[1])
+        if ph is None:
+            return None
+        la = _const_angle(params[2])
+        if la is None:
+            return None
         rem_th = math.remainder(th, _FOUR_PI)
         if abs(math.remainder(ph + la, _TWO_PI)) <= atol:
             if abs(rem_th) <= atol:
@@ -725,7 +838,7 @@ def _commutes_with_z_on_qubit(op: Operation, qubit: int) -> bool:
     if qubit not in op.qubits:
         return True
     name = op.name
-    if name in {"cz", "cp", "rzz"}:
+    if name in _Z_COMMUTE_ALL:
         return True
     if name in {"cx", "cy", "crx", "cry", "crz", "ch", "cswap"} and op.qubits[0] == qubit:
         return True
@@ -744,13 +857,64 @@ def _commutes_with_x_on_qubit(op: Operation, qubit: int) -> bool:
         return True
     if name == "cx" and op.qubits[1] == qubit:
         return True
+    if name == "ccx" and op.qubits[2] == qubit:
+        return True
     return False
+
+
+def _merge_same_axis_op(
+    name: str, qubits: tuple[int, ...], expr1: Expression, expr2: Expression
+) -> tuple[Operation | None, float]:
+    """Merge two same-axis rotation expressions; returns (merged_op_or_None, phase_delta)."""
+    v1 = _const_angle(expr1)
+    v2 = _const_angle(expr2)
+    if v1 is not None and v2 is not None:
+        total = v1 + v2
+        m_phase = _angle_identity_phase(name, total)
+        if m_phase is not None:
+            return None, m_phase
+        return Operation(name, qubits, (expression(total),)), 0.0
+    ang = expr1 + expr2
+    v = _const_angle(ang)
+    if v is not None:
+        m_phase = _angle_identity_phase(name, v)
+        if m_phase is not None:
+            return None, m_phase
+    return Operation(name, qubits, (ang,)), 0.0
+
+
+def _merge_z_axis_ops(q: int, prev: Operation, op: Operation) -> tuple[Operation | None, float]:
+    """Merge two Z-axis 1Q ops (rz, z, s, sdg, t, tdg) into rz or identity."""
+    p_name = prev.name
+    o_name = op.name
+    phase = _Z_FIXED_GLOBAL_PHASES.get(p_name, 0.0) + _Z_FIXED_GLOBAL_PHASES.get(o_name, 0.0)
+    v1 = _Z_FIXED_ANGLES.get(p_name)
+    v2 = _Z_FIXED_ANGLES.get(o_name)
+    if v1 is None:
+        v1 = _const_angle(prev.params[0])
+    if v2 is None:
+        v2 = _const_angle(op.params[0])
+    if v1 is not None and v2 is not None:
+        total = v1 + v2
+        m_phase = _angle_identity_phase("rz", total)
+        if m_phase is not None:
+            return None, phase + m_phase
+        return Operation("rz", (q,), (expression(total),)), phase
+    e1 = expression(_Z_FIXED_ANGLES[p_name]) if p_name in _Z_FIXED_ANGLES else prev.params[0]
+    e2 = expression(_Z_FIXED_ANGLES[o_name]) if o_name in _Z_FIXED_ANGLES else op.params[0]
+    ang = e1 + e2
+    v = _const_angle(ang)
+    if v is not None:
+        m_phase = _angle_identity_phase("rz", v)
+        if m_phase is not None:
+            return None, phase + m_phase
+    return Operation("rz", (q,), (ang,)), phase
 
 
 def _cancel_wire_adjacent_ops(
     ops: list[Operation], num_qubits: int
 ) -> tuple[list[Operation], float]:
-    """Single-pass O(N) wire-adjacent inverse cancellation and same-axis rotation fusion.
+    """Single-pass O(G) wire-adjacent inverse cancellation and same-axis rotation fusion.
 
     Handles H-H, X-X, Y-Y, Z-Z, CNOT-CNOT, CZ-CZ, SWAP-SWAP (including symmetric qubit order),
     adjoint pairs (S/Sdg, T/Tdg, SX/SXdg), cascading cancellations across disjoint qubits,
@@ -760,6 +924,12 @@ def _cancel_wire_adjacent_ops(
     stacks: list[list[int]] = [[] for _ in range(num_qubits)]
     phase_delta = 0.0
     has_removed = False
+    self_inv = _SELF_INVERSE_OPT
+    sym_self_inv = _SYMMETRIC_SELF_INVERSE
+    adj_pairs = _ADJOINT_PAIRS
+    mergeable = _MERGEABLE_ROTATIONS
+    sym_rot = _SYMMETRIC_ROTATIONS
+    z_gates = _Z_AXIS_GATES
 
     for op in ops:
         name = op.name
@@ -771,19 +941,26 @@ def _cancel_wire_adjacent_ops(
                 stacks[q].append(idx)
             continue
 
-        id_phase = _identity_rotation_phase(op)
-        if id_phase is not None:
-            phase_delta += id_phase
-            continue
+        if op.params or name == "id":
+            id_phase = _identity_rotation_phase(op)
+            if id_phase is not None:
+                phase_delta += id_phase
+                continue
 
         qs = op.qubits
         k = len(qs)
-        # Find common wire-adjacent predecessor across all qubits touched by op
         prev_idx = -1
         if k == 1:
             st = stacks[qs[0]]
             if st:
                 prev_idx = st[-1]
+        elif k == 2:
+            st0 = stacks[qs[0]]
+            if st0:
+                cand = st0[-1]
+                st1 = stacks[qs[1]]
+                if st1 and st1[-1] == cand:
+                    prev_idx = cand
         else:
             st0 = stacks[qs[0]]
             if st0:
@@ -807,8 +984,8 @@ def _cancel_wire_adjacent_ops(
                 # 1. Self-inverse cancellation (H-H, X-X, CX-CX, CZ-CZ, SWAP-SWAP, ...)
                 if (
                     prev_name == name
-                    and name in _SELF_INVERSE_OPT
-                    and (same_order or (rev_order and name in _SYMMETRIC_SELF_INVERSE))
+                    and name in self_inv
+                    and (same_order or (rev_order and name in sym_self_inv))
                 ):
                     out[prev_idx] = None
                     has_removed = True
@@ -817,7 +994,7 @@ def _cancel_wire_adjacent_ops(
                     continue
 
                 # 2. Adjoint pair cancellation (S-Sdg, T-Tdg, SX-SXdg)
-                if same_order and _ADJOINT_PAIRS.get(prev_name) == name:
+                if same_order and adj_pairs.get(prev_name) == name:
                     out[prev_idx] = None
                     has_removed = True
                     for q in qs:
@@ -827,14 +1004,14 @@ def _cancel_wire_adjacent_ops(
                 # 3. Same-axis rotation merging (1Q and 2Q)
                 if (
                     prev_name == name
-                    and name in _MERGEABLE_ROTATIONS
-                    and (same_order or (rev_order and name in _SYMMETRIC_ROTATIONS))
+                    and name in mergeable
+                    and (same_order or (rev_order and name in sym_rot))
                 ):
-                    ang = prev.params[0] + op.params[0]
-                    merged_op = Operation(name, prev.qubits, (ang,))
-                    m_phase = _identity_rotation_phase(merged_op)
-                    if m_phase is not None:
-                        phase_delta += m_phase
+                    merged_op, m_phase = _merge_same_axis_op(
+                        name, prev.qubits, prev.params[0], op.params[0]
+                    )
+                    phase_delta += m_phase
+                    if merged_op is None:
                         out[prev_idx] = None
                         has_removed = True
                         for q in qs:
@@ -844,23 +1021,10 @@ def _cancel_wire_adjacent_ops(
                     continue
 
                 # 4. Z-axis fixed gate + RZ merging
-                if k == 1 and same_order and prev_name in _Z_AXIS_GATES and name in _Z_AXIS_GATES:
-                    ang1 = (
-                        expression(_Z_FIXED_ANGLES[prev_name])
-                        if prev_name in _Z_FIXED_ANGLES
-                        else prev.params[0]
-                    )
-                    ang2 = (
-                        expression(_Z_FIXED_ANGLES[name])
-                        if name in _Z_FIXED_ANGLES
-                        else op.params[0]
-                    )
-                    phase_delta += _Z_FIXED_GLOBAL_PHASES.get(prev_name, 0.0)
-                    phase_delta += _Z_FIXED_GLOBAL_PHASES.get(name, 0.0)
-                    merged_op = Operation("rz", qs, (ang1 + ang2,))
-                    m_phase = _identity_rotation_phase(merged_op)
-                    if m_phase is not None:
-                        phase_delta += m_phase
+                if k == 1 and same_order and prev_name in z_gates and name in z_gates:
+                    merged_op, z_phase = _merge_z_axis_ops(qs[0], prev, op)
+                    phase_delta += z_phase
+                    if merged_op is None:
                         out[prev_idx] = None
                         has_removed = True
                         stacks[qs[0]].pop()
@@ -870,137 +1034,317 @@ def _cancel_wire_adjacent_ops(
 
         idx = len(out)
         out.append(op)
-        for q in qs:
-            stacks[q].append(idx)
+        if k == 1:
+            stacks[qs[0]].append(idx)
+        elif k == 2:
+            stacks[qs[0]].append(idx)
+            stacks[qs[1]].append(idx)
+        else:
+            for q in qs:
+                stacks[q].append(idx)
 
     if has_removed:
         return [op for op in out if op is not None], phase_delta
     return out, phase_delta  # type: ignore[return-value]
 
 
-def _commute_and_merge_rotations(ops: list[Operation]) -> tuple[list[Operation], float]:
-    """Commute diagonal Z/X-axis gates across commuting multi-qubit gates and merge."""
+def _commute_and_merge_rotations(
+    ops: list[Operation], num_qubits: int | None = None
+) -> tuple[list[Operation], float]:
+    """Single-pass O(G) frontier-tracked commutation and merging of diagonal Z/P, X, and Y gates."""
+    if not ops:
+        return [], 0.0
+    if num_qubits is None:
+        num_qubits = max((q for op in ops for q in op.qubits), default=-1) + 1
     out: list[Operation | None] = []
+    z_slot = [-1] * num_qubits
+    p_slot = [-1] * num_qubits
+    x_slot = [-1] * num_qubits
+    y_slot = [-1] * num_qubits
     phase_delta = 0.0
     has_removed = False
+    z_gates = _Z_AXIS_GATES
+    z_comm_all = _Z_COMMUTE_ALL
+    z_comm_c0 = _Z_COMMUTE_CTRL0
 
     for op in ops:
-        id_phase = _identity_rotation_phase(op)
-        if id_phase is not None:
-            phase_delta += id_phase
-            continue
         name = op.name
-        if len(op.qubits) == 1 and (name in _Z_AXIS_GATES or name == "p"):
-            q = op.qubits[0]
-            merged = False
-            for idx in range(len(out) - 1, -1, -1):
-                prev = out[idx]
-                if prev is None:
-                    continue
-                if prev.qubits == (q,):
-                    if name == "p" and prev.name == "p":
-                        ang = prev.params[0] + op.params[0]
-                        cand = Operation("p", (q,), (ang,))
-                        p_phase = _identity_rotation_phase(cand)
-                        if p_phase is not None:
-                            phase_delta += p_phase
-                            out[idx] = None
+        if op.params or name == "id":
+            id_phase = _identity_rotation_phase(op)
+            if id_phase is not None:
+                phase_delta += id_phase
+                continue
+
+        if name == "barrier":
+            targets = op.qubits if op.qubits else range(num_qubits)
+            for q in targets:
+                z_slot[q] = -1
+                p_slot[q] = -1
+                x_slot[q] = -1
+                y_slot[q] = -1
+            out.append(op)
+            continue
+
+        qs = op.qubits
+        if len(qs) == 1:
+            q = qs[0]
+            if name in z_gates:
+                x_slot[q] = -1
+                y_slot[q] = -1
+                slot = z_slot[q]
+                if slot != -1:
+                    prev = out[slot]
+                    if prev is not None:
+                        merged_op, z_phase = _merge_z_axis_ops(q, prev, op)
+                        phase_delta += z_phase
+                        if merged_op is None:
+                            out[slot] = None
+                            z_slot[q] = -1
                             has_removed = True
                         else:
-                            out[idx] = cand
-                        merged = True
-                        break
-                    if name in _Z_AXIS_GATES and prev.name in _Z_AXIS_GATES:
-                        ang1 = (
-                            expression(_Z_FIXED_ANGLES[prev.name])
-                            if prev.name in _Z_FIXED_ANGLES
-                            else prev.params[0]
+                            out[slot] = merged_op
+                        continue
+                z_slot[q] = len(out)
+                out.append(op)
+                continue
+
+            if name == "p":
+                x_slot[q] = -1
+                y_slot[q] = -1
+                slot = p_slot[q]
+                if slot != -1:
+                    prev = out[slot]
+                    if prev is not None:
+                        merged_op, p_phase = _merge_same_axis_op(
+                            "p", (q,), prev.params[0], op.params[0]
                         )
-                        ang2 = (
-                            expression(_Z_FIXED_ANGLES[name])
-                            if name in _Z_FIXED_ANGLES
-                            else op.params[0]
-                        )
-                        phase_delta += _Z_FIXED_GLOBAL_PHASES.get(prev.name, 0.0)
-                        phase_delta += _Z_FIXED_GLOBAL_PHASES.get(name, 0.0)
-                        new_op = Operation("rz", (q,), (ang1 + ang2,))
-                        z_phase = _identity_rotation_phase(new_op)
-                        if z_phase is not None:
+                        phase_delta += p_phase
+                        if merged_op is None:
+                            out[slot] = None
+                            p_slot[q] = -1
+                            has_removed = True
+                        else:
+                            out[slot] = merged_op
+                        continue
+                z_s = z_slot[q]
+                if z_s != -1:
+                    pval = _const_angle(op.params[0])
+                    if pval is not None:
+                        prev = out[z_s]
+                        if prev is not None:
+                            phase_delta += 0.5 * pval
+                            rz_equiv = Operation("rz", (q,), (expression(pval),))
+                            merged_op, z_phase = _merge_z_axis_ops(q, prev, rz_equiv)
                             phase_delta += z_phase
-                            out[idx] = None
+                            if merged_op is None:
+                                out[z_s] = None
+                                z_slot[q] = -1
+                                has_removed = True
+                            else:
+                                out[z_s] = merged_op
+                            continue
+                p_slot[q] = len(out)
+                out.append(op)
+                continue
+
+            if name == "rx":
+                z_slot[q] = -1
+                p_slot[q] = -1
+                y_slot[q] = -1
+                slot = x_slot[q]
+                if slot != -1:
+                    prev = out[slot]
+                    if prev is not None:
+                        merged_op, x_phase = _merge_same_axis_op(
+                            "rx", (q,), prev.params[0], op.params[0]
+                        )
+                        phase_delta += x_phase
+                        if merged_op is None:
+                            out[slot] = None
+                            x_slot[q] = -1
                             has_removed = True
                         else:
-                            out[idx] = new_op
-                        merged = True
-                        break
-                    break
-                if not _commutes_with_z_on_qubit(prev, q):
-                    break
-            if not merged:
+                            out[slot] = merged_op
+                        continue
+                x_slot[q] = len(out)
                 out.append(op)
-            continue
+                continue
 
-        if name == "rx":
-            q = op.qubits[0]
-            merged = False
-            for idx in range(len(out) - 1, -1, -1):
-                prev = out[idx]
-                if prev is None:
-                    continue
-                if prev.qubits == (q,):
-                    if prev.name == "rx":
-                        new_op = Operation("rx", (q,), (prev.params[0] + op.params[0],))
-                        x_phase = _identity_rotation_phase(new_op)
-                        if x_phase is not None:
-                            phase_delta += x_phase
-                            out[idx] = None
+            if name == "ry":
+                z_slot[q] = -1
+                p_slot[q] = -1
+                x_slot[q] = -1
+                slot = y_slot[q]
+                if slot != -1:
+                    prev = out[slot]
+                    if prev is not None:
+                        merged_op, y_phase = _merge_same_axis_op(
+                            "ry", (q,), prev.params[0], op.params[0]
+                        )
+                        phase_delta += y_phase
+                        if merged_op is None:
+                            out[slot] = None
+                            y_slot[q] = -1
                             has_removed = True
                         else:
-                            out[idx] = new_op
-                        merged = True
-                    break
-                if not _commutes_with_x_on_qubit(prev, q):
-                    break
-            if not merged:
+                            out[slot] = merged_op
+                        continue
+                y_slot[q] = len(out)
                 out.append(op)
+                continue
+
+            if name == "x":
+                z_slot[q] = -1
+                p_slot[q] = -1
+                y_slot[q] = -1
+                out.append(op)
+                continue
+
+            if name == "y":
+                z_slot[q] = -1
+                p_slot[q] = -1
+                x_slot[q] = -1
+                out.append(op)
+                continue
+
+            z_slot[q] = -1
+            p_slot[q] = -1
+            x_slot[q] = -1
+            y_slot[q] = -1
+            out.append(op)
             continue
 
-        if name == "ry":
-            q = op.qubits[0]
-            merged = False
-            for idx in range(len(out) - 1, -1, -1):
-                prev = out[idx]
-                if prev is None:
-                    continue
-                if prev.qubits == (q,):
-                    if prev.name == "ry":
-                        new_op = Operation("ry", (q,), (prev.params[0] + op.params[0],))
-                        y_phase = _identity_rotation_phase(new_op)
-                        if y_phase is not None:
-                            phase_delta += y_phase
-                            out[idx] = None
-                            has_removed = True
-                        else:
-                            out[idx] = new_op
-                        merged = True
-                    break
-                if prev.name == "barrier" and (not prev.qubits or q in prev.qubits):
-                    break
-                if q in prev.qubits and prev.name != "ryy":
-                    break
-            if not merged:
-                out.append(op)
-            continue
-
+        # Multi-qubit gate: invalidate non-commuting per-wire frontiers in O(k)
         out.append(op)
+        if name == "cx":
+            q0, q1 = qs
+            x_slot[q0] = -1
+            y_slot[q0] = -1
+            z_slot[q1] = -1
+            p_slot[q1] = -1
+            y_slot[q1] = -1
+        elif name in z_comm_all:
+            for q in qs:
+                x_slot[q] = -1
+                y_slot[q] = -1
+        elif name == "rxx":
+            for q in qs:
+                z_slot[q] = -1
+                p_slot[q] = -1
+                y_slot[q] = -1
+        elif name == "ryy":
+            for q in qs:
+                z_slot[q] = -1
+                p_slot[q] = -1
+                x_slot[q] = -1
+        elif name in z_comm_c0:
+            q0 = qs[0]
+            x_slot[q0] = -1
+            y_slot[q0] = -1
+            for q in qs[1:]:
+                z_slot[q] = -1
+                p_slot[q] = -1
+                x_slot[q] = -1
+                y_slot[q] = -1
+        elif name == "ccx":
+            q0, q1, q2 = qs
+            x_slot[q0] = -1
+            y_slot[q0] = -1
+            x_slot[q1] = -1
+            y_slot[q1] = -1
+            z_slot[q2] = -1
+            p_slot[q2] = -1
+            y_slot[q2] = -1
+        else:
+            for q in qs:
+                z_slot[q] = -1
+                p_slot[q] = -1
+                x_slot[q] = -1
+                y_slot[q] = -1
 
     if has_removed:
         return [op for op in out if op is not None], phase_delta
     return out, phase_delta  # type: ignore[return-value]
+
+
+def _gate_2x2_scalars(op: Operation) -> tuple[complex, complex, complex, complex]:
+    """Return (g00, g01, g10, g11) for a constant 1Q operation without NumPy overhead."""
+    name = op.name
+    fixed = _FIXED_1Q_SCALARS.get(name)
+    if fixed is not None:
+        return fixed
+    if name == "rz":
+        h = 0.5 * float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+        c, s = math.cos(h), math.sin(h)
+        return complex(c, -s), 0j, 0j, complex(c, s)
+    if name == "ry":
+        h = 0.5 * float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+        c, s = math.cos(h), math.sin(h)
+        return complex(c, 0.0), complex(-s, 0.0), complex(s, 0.0), complex(c, 0.0)
+    if name == "rx":
+        h = 0.5 * float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+        c, s = math.cos(h), math.sin(h)
+        ms = complex(0.0, -s)
+        return complex(c, 0.0), ms, ms, complex(c, 0.0)
+    if name == "p":
+        a = float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+        return 1.0 + 0j, 0j, 0j, complex(math.cos(a), math.sin(a))
+    if name == "u":
+        th = float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+        ph = float(_const_angle(op.params[1]))  # type: ignore[arg-type]
+        la = float(_const_angle(op.params[2]))  # type: ignore[arg-type]
+        c, s = math.cos(0.5 * th), math.sin(0.5 * th)
+        ep = complex(math.cos(ph), math.sin(ph))
+        el = complex(math.cos(la), math.sin(la))
+        return complex(c, 0.0), -el * s, ep * s, (ep * el) * c
+    params = [float(p.evaluate({})) for p in op.params]
+    mat = np.asarray(_gate_matrix(name, params, _NUMPY_OPS, op.matrix), dtype=np.complex128)
+    return complex(mat[0, 0]), complex(mat[0, 1]), complex(mat[1, 0]), complex(mat[1, 1])
+
+
+def _zyz_decompose_scalars(
+    u00: complex, u01: complex, u10: complex, u11: complex, *, atol: float = 1e-12
+) -> tuple[float, float, float, float]:
+    """Fast scalar ZYZ decomposition of a 2x2 unitary: u = exp(i alpha) RZ(beta) RY(gamma)
+    RZ(delta).
+    """
+    det = u00 * u11 - u01 * u10
+    alpha = 0.5 * math.atan2(det.imag, det.real)
+    inv_phase = complex(math.cos(alpha), -math.sin(alpha))
+    v00 = u00 * inv_phase
+    v10 = u10 * inv_phase
+    v11 = u11 * inv_phase
+    abs_a = abs(v00)
+    abs_b = abs(v10)
+    if abs_b <= atol:
+        gamma = 0.0
+        delta = 0.0
+        beta = 2.0 * math.atan2(v11.imag, v11.real)
+    elif abs_a <= atol:
+        gamma = math.pi
+        delta = 0.0
+        beta = 2.0 * math.atan2(v10.imag, v10.real)
+    else:
+        gamma = 2.0 * math.atan2(abs_b, abs_a)
+        phi_sum = math.atan2(v11.imag, v11.real)
+        phi_diff = math.atan2(v10.imag, v10.real)
+        beta = phi_sum + phi_diff
+        delta = phi_sum - phi_diff
+
+    # SU(2) sign cover check against first column of U
+    cg, sg = math.cos(0.5 * gamma), math.sin(0.5 * gamma)
+    hb, hd = 0.5 * beta, 0.5 * delta
+    p00 = alpha - hb - hd
+    p10 = alpha + hb - hd
+    r00 = complex(math.cos(p00) * cg, math.sin(p00) * cg)
+    r10 = complex(math.cos(p10) * sg, math.sin(p10) * sg)
+    if abs(u00 - r00) + abs(u10 - r10) > 1.0:
+        alpha = math.remainder(alpha + math.pi, _TWO_PI)
+    return alpha, beta, gamma, delta
 
 
 def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[Operation], float]:
-    """Compress consecutive constant 1Q gate chains via RY-RZ (ZYZ) Euler synthesis."""
+    """Compress consecutive constant 1Q gate chains via fast scalar RY-RZ (ZYZ) Euler synthesis."""
     pending: list[list[Operation]] = [[] for _ in range(num_qubits)]
     out: list[Operation] = []
     phase_delta = 0.0
@@ -1011,41 +1355,56 @@ def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[O
         if not chain:
             return
         pending[q] = []
-        if len(chain) == 1:
-            id_phase = _identity_rotation_phase(chain[0])
-            if id_phase is not None:
-                phase_delta += id_phase
-            else:
-                out.append(chain[0])
+        n_chain = len(chain)
+        if n_chain == 1:
+            op0 = chain[0]
+            if op0.params or op0.name == "id":
+                id_phase = _identity_rotation_phase(op0)
+                if id_phase is not None:
+                    phase_delta += id_phase
+                    return
+            out.append(op0)
             return
-        mat = np.eye(2, dtype=np.complex128)
-        for sop in chain:
-            params = [float(p.evaluate({})) for p in sop.params]
-            gmat = np.asarray(
-                _gate_matrix(sop.name, params, _NUMPY_OPS, sop.matrix), dtype=np.complex128
+        if n_chain == 2:
+            n0, n1 = chain[0].name, chain[1].name
+            if (n0 == "ry" and n1 == "rz") or (n0 == "rz" and n1 == "ry"):
+                a0 = _const_angle(chain[0].params[0])
+                a1 = _const_angle(chain[1].params[0])
+                if (
+                    a0 is not None
+                    and a1 is not None
+                    and abs(math.remainder(a0, _TWO_PI)) > 1e-12
+                    and abs(math.remainder(a1, _TWO_PI)) > 1e-12
+                ):
+                    out.extend(chain)
+                    return
+
+        u00, u01, u10, u11 = _gate_2x2_scalars(chain[0])
+        for sop in chain[1:]:
+            g00, g01, g10, g11 = _gate_2x2_scalars(sop)
+            u00, u01, u10, u11 = (
+                g00 * u00 + g01 * u10,
+                g00 * u01 + g01 * u11,
+                g10 * u00 + g11 * u10,
+                g10 * u01 + g11 * u11,
             )
-            mat = gmat @ mat
-        # Fast path: chain collapsed to global phase * I
-        if (
-            abs(mat[0, 1]) <= 1e-12
-            and abs(mat[1, 0]) <= 1e-12
-            and abs(mat[0, 0] - mat[1, 1]) <= 1e-12
-        ):
-            phase_delta += math.atan2(float(mat[0, 0].imag), float(mat[0, 0].real))
+        if abs(u01) <= 1e-12 and abs(u10) <= 1e-12 and abs(u00 - u11) <= 1e-12:
+            phase_delta += math.atan2(u00.imag, u00.real)
             return
-        alpha, beta, gamma, delta = zyz_decompose(mat, atol=1e-12)
-        euler_ops: list[Operation] = []
-        extra_phase = float(alpha)
+        alpha, beta, gamma, delta = _zyz_decompose_scalars(u00, u01, u10, u11, atol=1e-12)
+        euler_spec: list[tuple[str, float]] = []
+        extra_phase = alpha
         for ang, gname in ((delta, "rz"), (gamma, "ry"), (beta, "rz")):
-            rem = math.remainder(float(ang), _FOUR_PI)
+            rem = math.remainder(ang, _FOUR_PI)
             if abs(rem) <= 1e-12:
                 continue
             if abs(abs(rem) - _TWO_PI) <= 1e-12:
                 extra_phase += math.pi
                 continue
-            euler_ops.append(Operation(gname, (q,), (expression(rem),)))
-        if len(euler_ops) < len(chain):
-            out.extend(euler_ops)
+            euler_spec.append((gname, rem))
+        if len(euler_spec) < n_chain:
+            for gname, rem in euler_spec:
+                out.append(Operation(gname, (q,), (expression(rem),)))
             phase_delta += extra_phase
         else:
             out.extend(chain)
@@ -1056,11 +1415,11 @@ def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[O
                 _flush(q)
             out.append(op)
             continue
-        is_const_1q = len(op.qubits) == 1 and all(not p.parameters for p in op.params)
-        if is_const_1q:
-            pending[op.qubits[0]].append(op)
+        qs = op.qubits
+        if len(qs) == 1 and (not op.params or all(p._parameter_free for p in op.params)):
+            pending[qs[0]].append(op)
         else:
-            for q in op.qubits:
+            for q in qs:
                 _flush(q)
             out.append(op)
 
@@ -1069,24 +1428,442 @@ def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[O
     return out, phase_delta
 
 
-def _optimize_level3_circuit(circuit: Circuit) -> Circuit:
-    """Level-3 optimization: wire-adjacent cancellation + commutative merge + 1Q Euler fusion."""
-    work = simplify(circuit)
-    ops = list(work.operations)
-    num_qubits = work.num_qubits
-    total_phase = 0.0
-    for _ in range(4):
-        prev_len = len(ops)
-        ops, p0 = _cancel_wire_adjacent_ops(ops, num_qubits)
-        ops, p1 = _commute_and_merge_rotations(ops)
+def _optimize_level1_circuit(circuit: Circuit) -> Circuit:
+    """Level-1 optimization: single-pass O(G) wire-adjacent peephole simplification."""
+    ops_in = list(circuit.operations)
+    ops, phase = _cancel_wire_adjacent_ops(ops_in, circuit.num_qubits)
+    if (
+        len(ops) == len(ops_in)
+        and abs(phase) <= 1e-15
+        and all(a is b for a, b in zip(ops, ops_in, strict=False))
+    ):
+        return circuit
+    new_gp = circuit.global_phase + phase if abs(phase) > 1e-15 else circuit.global_phase
+    return replace(circuit, operations=tuple(ops), global_phase=new_gp)
+
+
+def _optimize_level2_circuit(circuit: Circuit) -> Circuit:
+    """Level-2 optimization: O(G) wire-adjacent peephole + O(G) commutation-aware merging."""
+    num_qubits = circuit.num_qubits
+    ops_in = list(circuit.operations)
+    ops, p0 = _cancel_wire_adjacent_ops(ops_in, num_qubits)
+    n_after_p0 = len(ops)
+    ops, p1 = _commute_and_merge_rotations(ops, num_qubits)
+    p2 = 0.0
+    if len(ops) < n_after_p0:
         ops, p2 = _cancel_wire_adjacent_ops(ops, num_qubits)
+    total_phase = p0 + p1 + p2
+    if (
+        len(ops) == len(ops_in)
+        and abs(total_phase) <= 1e-15
+        and all(a is b for a, b in zip(ops, ops_in, strict=False))
+    ):
+        return circuit
+    new_gp = (
+        circuit.global_phase + total_phase if abs(total_phase) > 1e-15 else circuit.global_phase
+    )
+    return replace(circuit, operations=tuple(ops), global_phase=new_gp)
+
+
+def _optimize_level3_circuit(circuit: Circuit) -> Circuit:
+    """Level-3 optimization: O(G) peephole + O(G) commutative merge + scalar 1Q Euler fusion."""
+    num_qubits = circuit.num_qubits
+    ops_in = list(circuit.operations)
+    ops = ops_in
+    total_phase = 0.0
+    for it in range(4):
+        prev_len = len(ops)
+        if it == 0:
+            ops, p0 = _cancel_wire_adjacent_ops(ops, num_qubits)
+            total_phase += p0
+        n_before_comm = len(ops)
+        ops, p1 = _commute_and_merge_rotations(ops, num_qubits)
+        total_phase += p1
+        if len(ops) < n_before_comm:
+            ops, p2 = _cancel_wire_adjacent_ops(ops, num_qubits)
+            total_phase += p2
+        n_before_euler = len(ops)
         ops, p3 = _fuse_1q_euler_chains(ops, num_qubits)
-        ops, p4 = _cancel_wire_adjacent_ops(ops, num_qubits)
-        total_phase += p0 + p1 + p2 + p3 + p4
+        total_phase += p3
+        if len(ops) < n_before_euler:
+            ops, p4 = _cancel_wire_adjacent_ops(ops, num_qubits)
+            total_phase += p4
         if len(ops) == prev_len:
             break
-    new_gp = work.global_phase + total_phase if abs(total_phase) > 1e-15 else work.global_phase
-    return replace(work, operations=tuple(ops), global_phase=new_gp)
+    if (
+        len(ops) == len(ops_in)
+        and abs(total_phase) <= 1e-15
+        and all(a is b for a, b in zip(ops, ops_in, strict=False))
+    ):
+        return circuit
+    new_gp = (
+        circuit.global_phase + total_phase if abs(total_phase) > 1e-15 else circuit.global_phase
+    )
+    return replace(circuit, operations=tuple(ops), global_phase=new_gp)
+
+
+def _apply_const_op_to_block_matrix(
+    combined: np.ndarray,
+    op: Operation,
+    local_pos: dict[int, int],
+    k: int,
+    block_qubits: tuple[int, ...],
+) -> np.ndarray:
+    """Left-multiply small (2^k, 2^k) block unitary by a constant op in-place without
+    embed_numpy_nd.
+    """
+    name = op.name
+    qs = op.qubits
+    if len(qs) == 1:
+        p = local_pos[qs[0]]
+        i0, i1 = _BLOCK_PAIRS_1Q[(k, p)]
+        if name == "rz":
+            h = 0.5 * float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+            c, s = math.cos(h), math.sin(h)
+            combined[i0] *= complex(c, -s)
+            combined[i1] *= complex(c, s)
+            return combined
+        if name == "p":
+            a = float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+            combined[i1] *= complex(math.cos(a), math.sin(a))
+            return combined
+        diag = _DIAG_1Q_FIXED.get(name)
+        if diag is not None:
+            combined[i1] *= diag[1]
+            return combined
+        if name == "x":
+            tmp = combined[i0].copy()
+            combined[i0] = combined[i1]
+            combined[i1] = tmp
+            return combined
+        if name == "id":
+            return combined
+        g00, g01, g10, g11 = _gate_2x2_scalars(op)
+        r0 = combined[i0].copy()
+        r1 = combined[i1]
+        combined[i0] = g00 * r0 + g01 * r1
+        combined[i1] = g10 * r0 + g11 * r1
+        return combined
+
+    if len(qs) == 2:
+        p0, p1 = local_pos[qs[0]], local_pos[qs[1]]
+        i00, i01, i10, i11 = _BLOCK_QUADS_2Q[(k, p0, p1)]
+        if name == "cx":
+            tmp = combined[i10].copy()
+            combined[i10] = combined[i11]
+            combined[i11] = tmp
+            return combined
+        if name == "cz":
+            combined[i11] *= -1.0
+            return combined
+        if name == "cp":
+            a = float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+            combined[i11] *= complex(math.cos(a), math.sin(a))
+            return combined
+        if name == "rzz":
+            h = 0.5 * float(_const_angle(op.params[0]))  # type: ignore[arg-type]
+            c, s = math.cos(h), math.sin(h)
+            em, ep = complex(c, -s), complex(c, s)
+            combined[i00] *= em
+            combined[i11] *= em
+            combined[i01] *= ep
+            combined[i10] *= ep
+            return combined
+        if name == "swap":
+            tmp = combined[i01].copy()
+            combined[i01] = combined[i10]
+            combined[i10] = tmp
+            return combined
+
+    eval_params = [float(p.evaluate({})) for p in op.params]
+    mat = np.asarray(_gate_matrix(name, eval_params, _NUMPY_OPS, op.matrix), dtype=np.complex128)
+    mat = embed_numpy_nd(mat, qs, block_qubits)
+    return np.ascontiguousarray(mat @ combined)
+
+
+def _fast_fold_block(
+    block_ops: list[Operation],
+    qubits: tuple[int, ...],
+    max_qubits: int,
+) -> tuple[FusedGateBlock, _CompiledBlock]:
+    ops_tuple = tuple(block_ops)
+    k = len(qubits)
+    is_diag = all(op.name in _DIAGONAL for op in ops_tuple)
+    if k > max_qubits:
+        params = tuple(sorted({n for op in ops_tuple for p in op.params for n in p.parameters}))
+        q0 = ops_tuple[0].qubits
+        return (
+            FusedGateBlock(q0, ops_tuple, ops_tuple, params, is_diag),
+            _CompiledBlock(q0, None, ops_tuple),
+        )
+
+    has_param_op = any(
+        op.params and any(not p._parameter_free for p in op.params) for op in ops_tuple
+    )
+    dim = 1 << k
+    local_pos = {q: idx for idx, q in enumerate(qubits)}
+
+    if not has_param_op:
+        combined = np.eye(dim, dtype=np.complex128)
+        for op in ops_tuple:
+            combined = _apply_const_op_to_block_matrix(combined, op, local_pos, k, qubits)
+        if not combined.flags.c_contiguous:
+            combined = np.ascontiguousarray(combined)
+        combined.setflags(write=False)
+        fm = FixedMatrix(None, combined.tobytes(), combined.shape)
+        return (
+            FusedGateBlock(qubits, ops_tuple, (fm,), (), is_diag),
+            _CompiledBlock(qubits, combined, ()),
+        )
+
+    param_names: set[str] = set()
+    fused_pieces: list[FixedMatrix | Operation] = []
+    compiled_pieces: list[np.ndarray | Operation] = []
+    combined_opt: np.ndarray | None = None
+
+    for op in ops_tuple:
+        if op.params and any(not p._parameter_free for p in op.params):
+            if combined_opt is not None:
+                if not combined_opt.flags.c_contiguous:
+                    combined_opt = np.ascontiguousarray(combined_opt)
+                combined_opt.setflags(write=False)
+                fused_pieces.append(FixedMatrix(None, combined_opt.tobytes(), combined_opt.shape))
+                compiled_pieces.append(combined_opt)
+                combined_opt = None
+            for p in op.params:
+                if not p._parameter_free:
+                    param_names.update(p.parameters)
+            fused_pieces.append(op)
+            compiled_pieces.append(op)
+        else:
+            if combined_opt is None:
+                combined_opt = np.eye(dim, dtype=np.complex128)
+            combined_opt = _apply_const_op_to_block_matrix(combined_opt, op, local_pos, k, qubits)
+
+    if combined_opt is not None:
+        if not combined_opt.flags.c_contiguous:
+            combined_opt = np.ascontiguousarray(combined_opt)
+        combined_opt.setflags(write=False)
+        fused_pieces.append(FixedMatrix(None, combined_opt.tobytes(), combined_opt.shape))
+        compiled_pieces.append(combined_opt)
+
+    return (
+        FusedGateBlock(qubits, ops_tuple, tuple(fused_pieces), tuple(sorted(param_names)), is_diag),
+        _CompiledBlock(qubits, None, tuple(compiled_pieces)),
+    )
+
+
+def _fast_fuse_window(
+    gates: list[Operation],
+    num_qubits: int,
+    *,
+    max_qubits: int = 3,
+    max_block_ops: int = 64,
+) -> tuple[list[FusedGateBlock], list[_CompiledBlock]]:
+    """Fast O(W * Q) greedy DAG gate fusion without quadratic lookahead."""
+    n_g = len(gates)
+    if n_g == 0:
+        return [], []
+    previous: dict[int, int] = {}
+    successors: list[list[int]] = [[] for _ in range(n_g)]
+    indegree = [0] * n_g
+    ready: set[int] = set()
+    support_masks = [0] * n_g
+    support_sizes = [0] * n_g
+
+    for i, op in enumerate(gates):
+        mask = 0
+        qs = op.qubits
+        if len(qs) == 1:
+            q0 = qs[0]
+            mask = 1 << q0
+            prev = previous.get(q0)
+            if prev is not None:
+                indegree[i] = 1
+                successors[prev].append(i)
+            else:
+                ready.add(i)
+            previous[q0] = i
+            support_sizes[i] = 1
+        elif len(qs) == 2:
+            q0, q1 = qs
+            mask = (1 << q0) | (1 << q1)
+            p0 = previous.get(q0)
+            p1 = previous.get(q1)
+            previous[q0] = i
+            previous[q1] = i
+            if p0 is None and p1 is None:
+                ready.add(i)
+            elif p0 is not None and (p1 is None or p0 == p1):
+                indegree[i] = 1
+                successors[p0].append(i)
+            elif p0 is None and p1 is not None:
+                indegree[i] = 1
+                successors[p1].append(i)
+            else:
+                indegree[i] = 2
+                successors[p0].append(i)
+                successors[p1].append(i)
+            support_sizes[i] = 2
+        else:
+            parents: set[int] = set()
+            for q in qs:
+                mask |= 1 << q
+                prev = previous.get(q)
+                if prev is not None:
+                    parents.add(prev)
+                previous[q] = i
+            if parents:
+                indegree[i] = len(parents)
+                for parent in parents:
+                    successors[parent].append(i)
+            else:
+                ready.add(i)
+            support_sizes[i] = len(qs)
+        support_masks[i] = mask
+
+    fused_blocks: list[FusedGateBlock] = []
+    compiled_blocks: list[_CompiledBlock] = []
+
+    while ready:
+        seed = min(ready)
+        wire_mask = support_masks[seed]
+        wire_count = support_sizes[seed]
+        block = [gates[seed]]
+        ready.remove(seed)
+        for ch in successors[seed]:
+            deg = indegree[ch] - 1
+            indegree[ch] = deg
+            if deg == 0:
+                ready.add(ch)
+
+        while len(block) < max_block_ops and ready:
+            inv_mask = ~wire_mask
+            zero_exp = [i for i in ready if (support_masks[i] & inv_mask) == 0]
+            if zero_exp:
+                if len(zero_exp) > 1:
+                    zero_exp.sort()
+                for idx in zero_exp:
+                    if len(block) >= max_block_ops:
+                        break
+                    block.append(gates[idx])
+                    ready.remove(idx)
+                    for ch in successors[idx]:
+                        deg = indegree[ch] - 1
+                        indegree[ch] = deg
+                        if deg == 0:
+                            ready.add(ch)
+                continue
+
+            if wire_count >= max_qubits:
+                break
+
+            best = -1
+            best_nw = 0
+            best_nwc = max_qubits + 1
+            best_gap = 2
+            for idx in ready:
+                nw = wire_mask | support_masks[idx]
+                nwc = nw.bit_count()
+                if nwc > max_qubits or nwc > best_nwc:
+                    continue
+                is_gap = 1 if (nw.bit_length() - (nw & -nw).bit_length() + 1) > nwc else 0
+                if (
+                    nwc < best_nwc
+                    or (nwc == best_nwc and is_gap < best_gap)
+                    or (nwc == best_nwc and is_gap == best_gap and idx < best)
+                ):
+                    best = idx
+                    best_nw = nw
+                    best_nwc = nwc
+                    best_gap = is_gap
+            if best < 0:
+                break
+            wire_mask = best_nw
+            wire_count = best_nwc
+            block.append(gates[best])
+            ready.remove(best)
+            for ch in successors[best]:
+                deg = indegree[ch] - 1
+                indegree[ch] = deg
+                if deg == 0:
+                    ready.add(ch)
+
+        wires: list[int] = []
+        m = wire_mask
+        while m:
+            low = m & -m
+            wires.append(low.bit_length() - 1)
+            m ^= low
+        fb, cb = _fast_fold_block(block, tuple(wires), max_qubits)
+        fused_blocks.append(fb)
+        compiled_blocks.append(cb)
+
+    return fused_blocks, compiled_blocks
+
+
+def _fast_fuse_and_compile(
+    operations: Sequence[Operation],
+    num_qubits: int,
+    *,
+    max_fused_qubits: int = 3,
+    max_block_ops: int = 64,
+) -> tuple[tuple[FusedGateBlock, ...], tuple[_CompiledBlock, ...]]:
+    """Fast JIT gate fusion producing both FusedGateBlock and _CompiledBlock tuples in one pass."""
+    if get_compute_kernel().policy.max_memory_mb is not None:
+        blocks = fuse_circuit_gates(
+            operations,
+            num_qubits,
+            max_fused_qubits=max_fused_qubits,
+            max_block_ops=max_block_ops,
+            fold_constants=True,
+        )
+        return blocks, _compile_blocks(blocks)
+
+    fused: list[FusedGateBlock] = []
+    compiled: list[_CompiledBlock] = []
+    window: list[Operation] = []
+
+    for op in operations:
+        if op.name == "barrier" or len(op.qubits) > max_fused_qubits:
+            if window:
+                fb, cb = _fast_fuse_window(
+                    window,
+                    num_qubits,
+                    max_qubits=max_fused_qubits,
+                    max_block_ops=max_block_ops,
+                )
+                fused.extend(fb)
+                compiled.extend(cb)
+                window.clear()
+            if op.name != "barrier":
+                fb_one, cb_one = _fast_fold_block([op], op.qubits, max_fused_qubits)
+                fused.append(fb_one)
+                compiled.append(cb_one)
+        else:
+            window.append(op)
+            if len(window) >= 128:
+                fb, cb = _fast_fuse_window(
+                    window,
+                    num_qubits,
+                    max_qubits=max_fused_qubits,
+                    max_block_ops=max_block_ops,
+                )
+                fused.extend(fb)
+                compiled.extend(cb)
+                window.clear()
+
+    if window:
+        fb, cb = _fast_fuse_window(
+            window,
+            num_qubits,
+            max_qubits=max_fused_qubits,
+            max_block_ops=max_block_ops,
+        )
+        fused.extend(fb)
+        compiled.extend(cb)
+
+    return tuple(fused), tuple(compiled)
 
 
 class CompiledKernelPlan:
@@ -1499,20 +2276,20 @@ class QuantumJITCompiler:
         _validate_jit_circuit(circuit)
 
         # Fast-path 3: structural-fingerprint LRU cache (matches rebuilt identical-topology
-        # circuits)
-        cache_key = (
-            _circuit_fingerprint(circuit),
-            effective_target,
-            opt_level,
-            max_fused,
-            verify_eq,
-        )
-
+        # circuits); skipped when enable_cache=False
+        cache_key: tuple | None = None
         flight: tuple[int, tuple] | None = None
         future: Future | None = None
         waiting_future: Future | None = None
         epoch = 0
         if enable_cache:
+            cache_key = (
+                _circuit_fingerprint(circuit),
+                effective_target,
+                opt_level,
+                max_fused,
+                verify_eq,
+            )
             with self._lock:
                 if cache_key in self._cache:
                     if isinstance(program, str):
@@ -1556,32 +2333,44 @@ class QuantumJITCompiler:
 
             if opt_level >= 3:
                 opt_circuit = _optimize_level3_circuit(circuit)
-            elif opt_level >= 1:
-                opt_circuit = simplify(circuit)
+            elif opt_level == 2:
+                opt_circuit = _optimize_level2_circuit(circuit)
+            elif opt_level == 1:
+                opt_circuit = _optimize_level1_circuit(circuit)
             else:
                 opt_circuit = circuit
 
             if opt_level >= 2:
-                blocks = fuse_circuit_gates(
+                blocks, compiled_blocks = _fast_fuse_and_compile(
                     opt_circuit.operations,
                     opt_circuit.num_qubits,
                     max_fused_qubits=max_fused,
-                    fold_constants=True,
                 )
             else:
-                blocks = tuple(
-                    FusedGateBlock(
-                        qubits=op.qubits,
-                        operations=(op,),
-                        pieces=(op,),
-                        parameters=tuple(sorted({n for p in op.params for n in p.parameters})),
-                        is_diagonal=False,
+                blocks_list: list[FusedGateBlock] = []
+                compiled_list: list[_CompiledBlock] = []
+                for op in opt_circuit.operations:
+                    if op.name == "barrier":
+                        continue
+                    params = (
+                        tuple(sorted({n for p in op.params for n in p.parameters}))
+                        if op.params and any(not p._parameter_free for p in op.params)
+                        else ()
                     )
-                    for op in opt_circuit.operations
-                    if op.name != "barrier"
-                )
-
-            compiled_blocks = _compile_blocks(blocks)
+                    blocks_list.append(
+                        FusedGateBlock(
+                            qubits=op.qubits,
+                            operations=(op,),
+                            pieces=(op,),
+                            parameters=params,
+                            is_diagonal=False,
+                        )
+                    )
+                    compiled_list.append(
+                        _CompiledBlock(qubits=op.qubits, fixed_matrix=None, pieces=(op,))
+                    )
+                blocks = tuple(blocks_list)
+                compiled_blocks = tuple(compiled_list)
             compiled_gate_count = sum(len(b.pieces) for b in blocks)
 
             ssa_graph: HybridSSAGraph | None = None
@@ -1658,7 +2447,7 @@ class QuantumJITCompiler:
                     future.set_exception(exc)
             raise
 
-        if enable_cache:
+        if enable_cache and cache_key is not None:
             with self._lock:
                 if epoch == self._epoch:
                     self._cache[cache_key] = entry

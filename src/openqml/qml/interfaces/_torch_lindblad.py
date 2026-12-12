@@ -38,8 +38,15 @@ class LindbladLayer(nn.Module):
             or controls.shape[-1] != self.encoder.in_features
         ):
             raise ValidationError("Lindblad inputs require time and feature axes.")
-        if controls.device != self.encoder.weight.device:
+        device = self.encoder.weight.device
+        if controls.device != device:
             raise ValidationError("Move controls and Lindblad parameters to the same device.")
+        if isinstance(state, torch.Tensor) and state.device != device:
+            raise ValidationError("Move state and Lindblad parameters to the same device.")
+        if isinstance(durations, torch.Tensor) and durations.device != device:
+            raise ValidationError("Move durations and Lindblad parameters to the same device.")
+        if isinstance(mask, torch.Tensor) and mask.device != device:
+            raise ValidationError("Move mask and Lindblad parameters to the same device.")
         precision = (
             torch.autocast(controls.device.type, enabled=False)
             if controls.device.type in {"cpu", "cuda"}

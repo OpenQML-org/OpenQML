@@ -542,6 +542,10 @@ class MPSBornMachine:
                 ck = self.cores[k]  # (chi_l, 2, chi_r)
                 mats = ck[:, x[:, k], :]  # (chi_l, B, chi_r)
                 r_cur = np.einsum("lbr,br->bl", mats, r_cur)
+                r_norms = np.linalg.norm(r_cur, axis=1, keepdims=True)
+                r_cur = np.where(
+                    r_norms > 0.0, r_cur / np.where(r_norms > 0.0, r_norms, 1.0), r_cur
+                )
 
             # Left-to-right 2-site DMRG sweep
             l_cur = np.ones((B, 1), dtype=np.float64)
@@ -560,8 +564,8 @@ class MPSBornMachine:
                 b_sel = bond[:, x[:, k], x[:, k + 1], :]  # (chi_l, B, chi_r)
                 psi_vals = np.einsum("bl,lbr,br->b", l_cur, b_sel, r_next)
                 inv_psi = np.where(
-                    np.abs(psi_vals) > 1e-12,
-                    1.0 / np.where(np.abs(psi_vals) > 1e-12, psi_vals, 1.0),
+                    np.abs(psi_vals) > 1e-300,
+                    1.0 / np.where(np.abs(psi_vals) > 1e-300, psi_vals, 1.0),
                     0.0,
                 )
 
@@ -573,9 +577,12 @@ class MPSBornMachine:
                             w_l = l_cur[mask] * inv_psi[mask, None]
                             grad_data[:, s0, s1, :] = w_l.T @ r_next[mask]
                 grad = (2.0 / bond_norm_sq) * bond - (2.0 / float(B)) * grad_data
-                g_norm = float(np.linalg.norm(grad))
-                if g_norm > 5.0:
-                    grad = grad * (5.0 / g_norm)
+                g_max = float(np.max(np.abs(grad)))
+                if g_max > 0.0:
+                    g_unit = grad / g_max
+                    unit_norm = float(np.linalg.norm(g_unit))
+                    if g_max > 5.0 / unit_norm:
+                        grad = g_unit * (5.0 / unit_norm)
                 bond_new = bond - step_lr * grad
                 bn = float(np.linalg.norm(bond_new))
                 if bn > 0.0:
@@ -598,6 +605,10 @@ class MPSBornMachine:
                 # Advance left environment
                 mats_k = self.cores[k][:, x[:, k], :]
                 l_cur = np.einsum("bl,lbr->br", l_cur, mats_k)
+                l_norms = np.linalg.norm(l_cur, axis=1, keepdims=True)
+                l_cur = np.where(
+                    l_norms > 0.0, l_cur / np.where(l_norms > 0.0, l_norms, 1.0), l_cur
+                )
 
             self._right_canonicalize()
             history.append(self.nll(x))

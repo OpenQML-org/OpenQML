@@ -72,6 +72,149 @@ def _bloch_observables(num_qubits: int) -> tuple[PauliString, ...]:
     return tuple(obs)
 
 
+def _batched_statevectors(
+    circuit: Circuit,
+    feature_params: tuple[str, ...],
+    weight_params: tuple[str, ...],
+    X_arr: np.ndarray,
+    weights: np.ndarray,
+    bandwidth: np.ndarray | None = None,
+    *,
+    max_chunk_bytes: int = 64 * 1024 * 1024,
+) -> np.ndarray:
+    """Evaluate pure statevectors for all rows of X_arr into a contiguous (N, 2^n) complex128
+    matrix.
+    """
+    from ..sim.dense import statevector
+
+    n_samples = int(X_arr.shape[0])
+    dim = 1 << circuit.num_qubits
+    if n_samples == 0:
+        return np.empty((0, dim), dtype=np.complex128)
+
+    circuit_params = set(circuit.parameters)
+    active_feat = [(j, name) for j, name in enumerate(feature_params) if name in circuit_params]
+    active_weight = [(j, name) for j, name in enumerate(weight_params) if name in circuit_params]
+
+    if not active_feat:
+        bind_scalar = {name: float(weights[j]) for j, name in active_weight}
+        sv = np.asarray(statevector(circuit, bind_scalar, backend="numpy"), dtype=np.complex128)
+        sv = sv.reshape(1, dim)
+        return np.ascontiguousarray(np.broadcast_to(sv, (n_samples, dim)))
+
+    X_scaled = X_arr if bandwidth is None else (X_arr * bandwidth[None, :])
+    bytes_per_state = max(1, dim * 16)
+    chunk_size = max(1, max_chunk_bytes // bytes_per_state)
+    weight_bind = {name: float(weights[j]) for j, name in active_weight}
+
+    if chunk_size >= n_samples:
+        bindings: dict[str, Any] = dict(weight_bind)
+        for j, name in active_feat:
+            bindings[name] = np.ascontiguousarray(X_scaled[:, j], dtype=np.float64)
+        mem_mb = max(256.0, (n_samples * bytes_per_state) / (1024.0 * 1024.0) * 4.0)
+        sv = np.asarray(
+            statevector(circuit, bindings, backend="numpy", max_memory_mb=mem_mb),
+            dtype=np.complex128,
+        )
+        if sv.ndim == 1:
+            sv = sv.reshape(1, dim)
+        return np.ascontiguousarray(sv, dtype=np.complex128)
+
+    out = np.empty((n_samples, dim), dtype=np.complex128)
+    mem_mb = max(256.0, (chunk_size * bytes_per_state) / (1024.0 * 1024.0) * 4.0)
+    for start in range(0, n_samples, chunk_size):
+        end = min(start + chunk_size, n_samples)
+        bindings = dict(weight_bind)
+        for j, name in active_feat:
+            bindings[name] = np.ascontiguousarray(X_scaled[start:end, j], dtype=np.float64)
+        sv_chunk = np.asarray(
+            statevector(circuit, bindings, backend="numpy", max_memory_mb=mem_mb),
+            dtype=np.complex128,
+        )
+        if sv_chunk.ndim == 1:
+            sv_chunk = sv_chunk.reshape(1, dim)
+        out[start:end] = sv_chunk
+    return out
+
+
+def _bloch_features_from_states(states: np.ndarray, num_qubits: int) -> np.ndarray:
+    """Extract 1-body Bloch expectation vectors (<X_q>, <Y_q>, <Z_q>) for all N states."""
+    n_samples = int(states.shape[0])
+    feats = np.empty((n_samples, 3 * num_qubits), dtype=np.float64)
+    if n_samples == 0 or num_qubits == 0:
+        return feats
+    re = np.ascontiguousarray(states.real, dtype=np.float64)
+    im = np.ascontiguousarray(states.imag, dtype=np.float64)
+    probs = re * re + im * im
+    norm_sq = np.sum(probs, axis=1)
+    for q in range(num_qubits):
+        left = 1 << q
+        right = 1 << (num_qubits - 1 - q)
+        re_q = re.reshape(n_samples, left, 2, right)
+        im_q = im.reshape(n_samples, left, 2, right)
+        a_re, b_re = re_q[:, :, 0, :], re_q[:, :, 1, :]
+        a_im, b_im = im_q[:, :, 0, :], im_q[:, :, 1, :]
+        feats[:, 3 * q] = 2.0 * (
+            np.einsum("nmk,nmk->n", a_re, b_re) + np.einsum("nmk,nmk->n", a_im, b_im)
+        )
+        feats[:, 3 * q + 1] = 2.0 * (
+            np.einsum("nmk,nmk->n", a_re, b_im) - np.einsum("nmk,nmk->n", a_im, b_re)
+        )
+        p0 = np.sum(probs.reshape(n_samples, left, 2, right)[:, :, 0, :], axis=(1, 2))
+        feats[:, 3 * q + 2] = 2.0 * p0 - norm_sq
+    return feats
+
+
+def _fidelity_gram_from_states(
+    states_a: np.ndarray, states_b: np.ndarray | None = None
+) -> np.ndarray:
+    """Compute fidelity Gram matrix K_ij = |<psi_a_i | psi_b_j>|^2 via a single BLAS ZGEMM."""
+    if states_b is None:
+        overlap = states_a @ states_a.conj().T
+        K = np.clip(overlap.real * overlap.real + overlap.imag * overlap.imag, 0.0, 1.0)
+        K = 0.5 * (K + K.T)
+        np.fill_diagonal(K, 1.0)
+        return K
+    overlap = states_a @ states_b.conj().T
+    return np.clip(overlap.real * overlap.real + overlap.imag * overlap.imag, 0.0, 1.0)
+
+
+def _rbf_gram_from_features(
+    phi_x: np.ndarray,
+    phi_ref: np.ndarray,
+    gamma: float,
+    *,
+    symmetric: bool,
+    chunk_size: int | None = None,
+) -> np.ndarray:
+    """Compute K_ij = exp(-0.5 * gamma * ||phi_x_i - phi_ref_j||^2) via BLAS DGEMM."""
+    n_x, n_r = phi_x.shape[0], phi_ref.shape[0]
+    if chunk_size is not None and (n_x > chunk_size or n_r > chunk_size):
+        K = np.empty((n_x, n_r), dtype=np.float64)
+        sq_x_all = np.sum(phi_x * phi_x, axis=1, keepdims=True)
+        sq_r_all = sq_x_all.T if symmetric else np.sum(phi_ref * phi_ref, axis=1, keepdims=True).T
+        step = int(chunk_size)
+        for i0 in range(0, n_x, step):
+            i1 = min(i0 + step, n_x)
+            px = phi_x[i0:i1]
+            sx = sq_x_all[i0:i1]
+            for j0 in range(0, n_r, step):
+                j1 = min(j0 + step, n_r)
+                pr = phi_ref[j0:j1]
+                sr = sq_r_all[:, j0:j1]
+                dist_sq = np.maximum(sx + sr - 2.0 * (px @ pr.T), 0.0)
+                K[i0:i1, j0:j1] = np.exp(-0.5 * gamma * dist_sq)
+    else:
+        sq_x = np.sum(phi_x * phi_x, axis=1, keepdims=True)
+        sq_r = sq_x.T if symmetric else np.sum(phi_ref * phi_ref, axis=1, keepdims=True).T
+        dist_sq = np.maximum(sq_x + sq_r - 2.0 * (phi_x @ phi_ref.T), 0.0)
+        K = np.exp(-0.5 * gamma * dist_sq)
+    if symmetric:
+        K = 0.5 * (K + K.T)
+        np.fill_diagonal(K, 1.0)
+    return K
+
+
 @dataclass(frozen=True)
 class KernelDiagnostics:
     """Generalization and kernel-separation diagnostics for a kernel matrix."""
@@ -115,12 +258,14 @@ def qkta_loss(
     y = _as_finite_real_array(targets, "targets").reshape(-1)
     if K.ndim != 2 or K.shape[0] < 1 or K.shape[0] != K.shape[1] or K.shape[0] != y.shape[0]:
         raise ValidationError("gram must be non-empty (N, N) and targets must have length N.")
-    Y = np.outer(y, y)
     if centered:
         K = K - K.mean(axis=0, keepdims=True) - K.mean(axis=1, keepdims=True) + K.mean()
-        Y = Y - Y.mean(axis=0, keepdims=True) - Y.mean(axis=1, keepdims=True) + Y.mean()
-    num = float(np.sum(K * Y))
-    denom = float(np.sqrt(np.sum(K * K) * np.sum(Y * Y)) + eps_val)
+        y_eff = y - float(np.mean(y))
+    else:
+        y_eff = y
+    num = float(y_eff @ (K @ y_eff))
+    y_sq_norm = float(np.dot(y_eff, y_eff))
+    denom = float(np.sqrt(float(np.sum(K * K))) * y_sq_norm + eps_val)
     return -num / denom
 
 
@@ -288,6 +433,12 @@ class ProjectedQuantumKernel:
         if bw.shape[0] != len(self.feature_params):
             raise ValidationError("bandwidth length must match feature_params.")
 
+        if not self.use_shadows and self._mps_backend is None and not self.circuit.has_effects:
+            states = _batched_statevectors(
+                self.circuit, self.feature_params, self.weight_params, X_arr, w, bw
+            )
+            return _bloch_features_from_states(states, self.num_qubits)
+
         feats = np.empty((X_arr.shape[0], len(self._observables)), dtype=np.float64)
         for i in range(X_arr.shape[0]):
             bound = self.circuit.bind(self._binding(X_arr[i], w, bw))
@@ -319,35 +470,14 @@ class ProjectedQuantumKernel:
         g = self.gamma if gamma is None else _validate_positive_real(gamma, "gamma")
         if chunk_size is not None:
             chunk_size = _validate_int(chunk_size, "chunk_size", 1)
+        is_symmetric = X_ref is None or X_ref is X
         phi_x = self.features(X, weights=weights, bandwidth=bandwidth)
         phi_ref = (
-            phi_x if X_ref is None else self.features(X_ref, weights=weights, bandwidth=bandwidth)
+            phi_x if is_symmetric else self.features(X_ref, weights=weights, bandwidth=bandwidth)
         )
-        n_x, n_r = phi_x.shape[0], phi_ref.shape[0]
-        if chunk_size is not None and (n_x > chunk_size or n_r > chunk_size):
-            K = np.empty((n_x, n_r), dtype=np.float64)
-            sq_x_all = np.sum(phi_x * phi_x, axis=1, keepdims=True)
-            sq_r_all = np.sum(phi_ref * phi_ref, axis=1, keepdims=True).T
-            step = int(chunk_size)
-            for i0 in range(0, n_x, step):
-                i1 = min(i0 + step, n_x)
-                px = phi_x[i0:i1]
-                sx = sq_x_all[i0:i1]
-                for j0 in range(0, n_r, step):
-                    j1 = min(j0 + step, n_r)
-                    pr = phi_ref[j0:j1]
-                    sr = sq_r_all[:, j0:j1]
-                    dist_sq = np.maximum(sx + sr - 2.0 * (px @ pr.T), 0.0)
-                    K[i0:i1, j0:j1] = np.exp(-0.5 * g * dist_sq)
-        else:
-            sq_x = np.sum(phi_x * phi_x, axis=1, keepdims=True)
-            sq_r = np.sum(phi_ref * phi_ref, axis=1, keepdims=True).T
-            dist_sq = np.maximum(sq_x + sq_r - 2.0 * (phi_x @ phi_ref.T), 0.0)
-            K = np.exp(-0.5 * g * dist_sq)
-        if X_ref is None:
-            K = 0.5 * (K + K.T)
-            np.fill_diagonal(K, 1.0)
-        return K
+        return _rbf_gram_from_features(
+            phi_x, phi_ref, g, symmetric=is_symmetric, chunk_size=chunk_size
+        )
 
     def optimize_alignment(
         self,
@@ -405,6 +535,24 @@ class ProjectedQuantumKernel:
         history: list[float] = []
 
         all_param_names = self.feature_params + self.weight_params
+        circuit_param_set = set(self.circuit.parameters)
+        use_batched_adjoint = self._mps_backend is None and not self.circuit.has_effects
+        active_feat_entries = [
+            (j, name) for j, name in enumerate(self.feature_params) if name in circuit_param_set
+        ]
+        active_weight_entries = [
+            (j, name) for j, name in enumerate(self.weight_params) if name in circuit_param_set
+        ]
+        active_param_names = tuple(name for _, name in active_feat_entries) + tuple(
+            name for _, name in active_weight_entries
+        )
+        adjoint_plan = None
+        if use_batched_adjoint and active_param_names:
+            from ..autodiff.adjoint import AdjointPlan
+
+            adjoint_plan = AdjointPlan(
+                self.circuit, self._observables, parameters=active_param_names
+            )
 
         for step in range(1, steps + 1):
             w_cur = state_vec[:dim_w]
@@ -443,36 +591,54 @@ class ProjectedQuantumKernel:
 
             grad_w = np.zeros(dim_w, dtype=np.float64)
             grad_c = np.zeros(dim_c, dtype=np.float64)
-            if self._mps_backend is not None:
-                from ..sim._mps import mps_adjoint_vjp
-            for i in range(n_samples):
-                mapping = self._binding(X_arr[i], w_cur, c_cur)
-                if self._mps_backend is not None:
-                    _, vjp_arr, _, _ = mps_adjoint_vjp(
-                        self.circuit,
-                        self._observables,
-                        mapping,
-                        dL_dphi[i],
-                        all_param_names,
-                        max_bond_dimension=self.max_bond_dimension,
+            if use_batched_adjoint:
+                if adjoint_plan is not None:
+                    X_scaled = X_arr * c_cur[None, :]
+                    batch_cols: dict[str, np.ndarray] = {}
+                    for j, name in active_feat_entries:
+                        batch_cols[name] = np.ascontiguousarray(X_scaled[:, j], dtype=np.float64)
+                    for j, name in active_weight_entries:
+                        batch_cols[name] = np.full(n_samples, float(w_cur[j]), dtype=np.float64)
+                    vjp_batch = np.asarray(
+                        adjoint_plan.vjp(batch_cols, dL_dphi, batch_size=n_samples),
+                        dtype=np.float64,
                     )
-                else:
-                    cotangents = dL_dphi[i : i + 1]
-                    vjp_arr = np.asarray(
-                        adjoint_vjp(
+                    n_active_f = len(active_feat_entries)
+                    for col_idx, (feat_j, _) in enumerate(active_feat_entries):
+                        grad_c[feat_j] = float(np.dot(vjp_batch[:, col_idx], X_arr[:, feat_j]))
+                    for col_idx, (w_j, _) in enumerate(active_weight_entries):
+                        grad_w[w_j] = float(np.sum(vjp_batch[:, n_active_f + col_idx]))
+            else:
+                if self._mps_backend is not None:
+                    from ..sim._mps import mps_adjoint_vjp
+                for i in range(n_samples):
+                    mapping = self._binding(X_arr[i], w_cur, c_cur)
+                    if self._mps_backend is not None:
+                        _, vjp_arr, _, _ = mps_adjoint_vjp(
                             self.circuit,
                             self._observables,
                             mapping,
-                            cotangents,
-                            parameters=all_param_names,
-                        ),
-                        dtype=np.float64,
-                    ).reshape(-1)
-                n_feat = len(self.feature_params)
-                for j in range(n_feat):
-                    grad_c[j] += float(vjp_arr[j]) * X_arr[i, j]
-                for j in range(len(self.weight_params)):
-                    grad_w[j] += float(vjp_arr[n_feat + j])
+                            dL_dphi[i],
+                            all_param_names,
+                            max_bond_dimension=self.max_bond_dimension,
+                        )
+                    else:
+                        cotangents = dL_dphi[i : i + 1]
+                        vjp_arr = np.asarray(
+                            adjoint_vjp(
+                                self.circuit,
+                                self._observables,
+                                mapping,
+                                cotangents,
+                                parameters=all_param_names,
+                            ),
+                            dtype=np.float64,
+                        ).reshape(-1)
+                    n_feat = len(self.feature_params)
+                    for j in range(n_feat):
+                        grad_c[j] += float(vjp_arr[j]) * X_arr[i, j]
+                    for j in range(len(self.weight_params)):
+                        grad_w[j] += float(vjp_arr[n_feat + j])
 
             grad_c_raw = grad_c * _sigmoid(c_raw_cur) if train_bandwidth else np.zeros(dim_c)
             grad_g_raw = grad_g * float(_sigmoid(np.array([g_raw_cur]))[0]) if train_gamma else 0.0
@@ -567,90 +733,95 @@ class FidelityQuantumKernel:
                 )
         return X_arr, w
 
+    def _mps_states(self, X_arr: np.ndarray, w: np.ndarray) -> list[list[np.ndarray]]:
+        from ..sim._mps import _apply_1q_site, _routed, _two_site
+        from ..sim.dense import _FIXED, _gate_matrix, _TensorOps
+
+        n_q = self.circuit.num_qubits
+        ops_helper = _TensorOps()
+        states: list[list[np.ndarray]] = []
+        for i in range(X_arr.shape[0]):
+            bound = self.circuit.bind(self._binding(X_arr[i], w))
+            order = list(range(n_q))
+            sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in range(n_q)]
+            for gate, wires in _routed(bound, order):
+                mat = (
+                    _FIXED["swap"]
+                    if gate is None
+                    else _gate_matrix(
+                        gate.name,
+                        tuple(v.evaluate({}) for v in gate.params),
+                        ops_helper,
+                        gate.matrix,
+                    )
+                )
+                if len(wires) == 1:
+                    q = wires[0]
+                    sites[q] = _apply_1q_site(sites[q], mat, in_place=True)
+                else:
+                    _two_site(sites, wires, mat, self.max_bond_dimension, None)
+            # Restore canonical qubit ordering (0..n_q-1) so inner products align across samples
+            if order != list(range(n_q)):
+                inv = {q: pos for pos, q in enumerate(order)}
+                for target_pos in range(n_q):
+                    cur = inv[target_pos]
+                    while cur > target_pos:
+                        _two_site(
+                            sites, (cur - 1, cur), _FIXED["swap"], self.max_bond_dimension, None
+                        )
+                        q_left, q_right = order[cur - 1], order[cur]
+                        order[cur - 1], order[cur] = q_right, q_left
+                        inv[q_left], inv[q_right] = cur, cur - 1
+                        cur -= 1
+            states.append(sites)
+        return states
+
     def gram(
-        self, X: np.ndarray, *, weights: Sequence[float] | np.ndarray | None = None
+        self,
+        X: np.ndarray,
+        X_ref: np.ndarray | None = None,
+        *,
+        weights: Sequence[float] | np.ndarray | None = None,
     ) -> np.ndarray:
-        """Compute exact N x N PSD fidelity Gram matrix K_ij = |<psi(x_i)|psi(x_j)>|^2."""
+        """Compute exact fidelity Gram matrix K_ij = |<psi(x_i)|psi(x_ref_j)>|^2."""
         X_arr, w = self._prepare_inputs(X, weights)
-        n = X_arr.shape[0]
+        is_symmetric = X_ref is None or X_ref is X
+        X_ref_arr = None if is_symmetric else self._prepare_inputs(X_ref, w)[0]
 
         if self._mps_backend is not None:
-            from ..sim._mps import _apply_1q_site, _mps_inner_product, _routed, _two_site
-            from ..sim.dense import _FIXED, _gate_matrix, _TensorOps
+            from ..sim._mps import _mps_inner_product
 
-            n_q = self.circuit.num_qubits
-            ops_helper = _TensorOps()
-            states = []
+            states_a = self._mps_states(X_arr, w)
+            n = len(states_a)
+            if is_symmetric:
+                K = np.ones((n, n), dtype=np.float64)
+                for i in range(n):
+                    for j in range(i + 1, n):
+                        ov = _mps_inner_product(states_a[i], states_a[j])
+                        fid = float(min(1.0, max(0.0, ov.real * ov.real + ov.imag * ov.imag)))
+                        K[i, j] = fid
+                        K[j, i] = fid
+                return K
+            assert X_ref_arr is not None
+            states_b = self._mps_states(X_ref_arr, w)
+            m = len(states_b)
+            K = np.empty((n, m), dtype=np.float64)
             for i in range(n):
-                bound = self.circuit.bind(self._binding(X_arr[i], w))
-                order = list(range(n_q))
-                sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in range(n_q)]
-                for gate, wires in _routed(bound, order):
-                    mat = (
-                        _FIXED["swap"]
-                        if gate is None
-                        else _gate_matrix(
-                            gate.name,
-                            tuple(v.evaluate({}) for v in gate.params),
-                            ops_helper,
-                            gate.matrix,
-                        )
-                    )
-                    if len(wires) == 1:
-                        q = wires[0]
-                        sites[q] = _apply_1q_site(sites[q], mat, in_place=True)
-                    else:
-                        _two_site(sites, wires, mat, self.max_bond_dimension, None)
-                # Restore canonical qubit ordering (0..n_q-1) so inner products align across samples
-                if order != list(range(n_q)):
-                    inv = {q: pos for pos, q in enumerate(order)}
-                    for target_pos in range(n_q):
-                        cur = inv[target_pos]
-                        while cur > target_pos:
-                            _two_site(
-                                sites, (cur - 1, cur), _FIXED["swap"], self.max_bond_dimension, None
-                            )
-                            q_left, q_right = order[cur - 1], order[cur]
-                            order[cur - 1], order[cur] = q_right, q_left
-                            inv[q_left], inv[q_right] = cur, cur - 1
-                            cur -= 1
-                states.append(sites)
-            K = np.ones((n, n), dtype=np.float64)
-            for i in range(n):
-                for j in range(i + 1, n):
-                    ov = _mps_inner_product(states[i], states[j])
-                    fid = float(min(1.0, max(0.0, ov.real * ov.real + ov.imag * ov.imag)))
-                    K[i, j] = fid
-                    K[j, i] = fid
+                for j in range(m):
+                    ov = _mps_inner_product(states_a[i], states_b[j])
+                    K[i, j] = float(min(1.0, max(0.0, ov.real * ov.real + ov.imag * ov.imag)))
             return K
 
-        from ..sim.dense import statevector
-
-        dim = 1 << self.circuit.num_qubits
-        batch_states = np.empty((n, dim), dtype=np.complex128)
-        for i in range(n):
-            batch_states[i] = np.asarray(
-                statevector(self.circuit, self._binding(X_arr[i], w)), dtype=np.complex128
-            )
-        batch_states = np.ascontiguousarray(batch_states, dtype=np.complex128)
-
-        try:
-            from ..sim import _cpu_kernels
-
-            fn = getattr(_cpu_kernels, "state_overlap_gram", None)
-        except ImportError:
-            fn = None
-
-        if fn is not None:
-            overlap = np.empty((n, n), dtype=np.complex128)
-            fn(batch_states, overlap, True)
-        else:
-            overlap = batch_states.conj() @ batch_states.T
-
-        K = np.clip((overlap.real * overlap.real + overlap.imag * overlap.imag), 0.0, 1.0)
-        K = 0.5 * (K + K.T)
-        np.fill_diagonal(K, 1.0)
-        return K
+        states_a = _batched_statevectors(
+            self.circuit, self.feature_params, self.weight_params, X_arr, w
+        )
+        if is_symmetric:
+            return _fidelity_gram_from_states(states_a)
+        assert X_ref_arr is not None
+        states_b = _batched_statevectors(
+            self.circuit, self.feature_params, self.weight_params, X_ref_arr, w
+        )
+        return _fidelity_gram_from_states(states_a, states_b)
 
     def diagnostics(
         self,
@@ -716,21 +887,30 @@ class FidelityQuantumKernel:
         beta1, beta2, eps = 0.9, 0.999, 1e-8
         history: list[float] = []
 
+        circuit_param_set = set(self.circuit.parameters)
+        active_feat = [
+            (j, name) for j, name in enumerate(self.feature_params) if name in circuit_param_set
+        ]
+        active_weight = [
+            (j, name) for j, name in enumerate(self.weight_params) if name in circuit_param_set
+        ]
+        feat_cols = {
+            name: np.ascontiguousarray(X_arr[:, j], dtype=np.float64) for j, name in active_feat
+        }
+
         for step in range(1, steps_val + 1):
+            batch_bind = dict(feat_cols)
+            for j, name in active_weight:
+                batch_bind[name] = np.full(n, float(w_cur[j]), dtype=np.float64)
+
             states = np.empty((n, dim), dtype=np.complex128)
             dstates = np.empty((p_dim, n, dim), dtype=np.complex128)
-            for i in range(n):
-                row_bind = {
-                    k: np.array([v], dtype=np.float64)
-                    for k, v in self._binding(X_arr[i], w_cur).items()
-                }
-                for k_idx in range(p_dim):
-                    st_i, dt_i = _tangent_forward(
-                        plan.circuit, row_bind, plan._derivatives, eye_p[k_idx : k_idx + 1]
-                    )
-                    if k_idx == 0:
-                        states[i] = st_i[0]
-                    dstates[k_idx, i] = dt_i[0]
+            for k_idx in range(p_dim):
+                tang_k = np.broadcast_to(eye_p[k_idx], (n, p_dim))
+                st_b, dt_b = _tangent_forward(plan.circuit, batch_bind, plan._derivatives, tang_k)
+                if k_idx == 0:
+                    states = np.ascontiguousarray(st_b, dtype=np.complex128)
+                dstates[k_idx] = dt_b
 
             ov = states.conj() @ states.T  # ov[i, j] = <psi_i | psi_j>
             K = np.clip(ov.real * ov.real + ov.imag * ov.imag, 0.0, 1.0)
@@ -746,13 +926,10 @@ class FidelityQuantumKernel:
                 - dL_dKc.mean(axis=1, keepdims=True)
                 + dL_dKc.mean()
             )
-            # Symmetric W = dL_dK => dL/dtheta_k = 4 Re(sum_{i,j} W_{ij} * conj(ov_{ij}) * <d_k
-            # psi_i | psi_j>)
+            # Symmetric W = dL_dK => dL/dtheta_k = 4 Re(<d_k psi | (W * conj(ov)) @ psi>)
             weighted_conj = dL_dK * ov.conj()
-            grad = np.empty(p_dim, dtype=np.float64)
-            for k_idx in range(p_dim):
-                dov = dstates[k_idx].conj() @ states.T  # <d_k psi_i | psi_j>
-                grad[k_idx] = 4.0 * float(np.sum((weighted_conj * dov).real))
+            m_mat = weighted_conj @ states  # (N, dim) via single BLAS ZGEMM
+            grad = 4.0 * (dstates.reshape(p_dim, -1).conj() @ m_mat.reshape(-1)).real
 
             m_adam = beta1 * m_adam + (1.0 - beta1) * grad
             v_adam = beta2 * v_adam + (1.0 - beta2) * (grad * grad)
@@ -896,37 +1073,30 @@ class QuantumNeuralTangentKernel:
             g_mean = g_sum / float(n)
             return 0.5 * (g_mean + g_mean.T)
 
-        from ..sim.dense import statevector as _sv
-
         dim = 1 << self.circuit.num_qubits
         eps = 1e-5
         inv_2eps = 0.5 / eps
-        try:
-            from ..sim import _cpu_kernels
-
-            c_fs = getattr(_cpu_kernels, "fubini_study_gram", None)
-        except Exception:
-            c_fs = None
-        for i in range(n):
-            b = self._binding(x_arr[i], w_arr)
-            psi = np.ascontiguousarray(_sv(self.circuit.bind(b)), dtype=np.complex128).reshape(dim)
-            dpsi = np.empty((p, dim), dtype=np.complex128)
-            for j, name in enumerate(self.weight_params):
-                bp, bm = dict(b), dict(b)
-                bp[name] = float(w_arr[j] + eps)
-                bm[name] = float(w_arr[j] - eps)
-                dpsi[j] = (
-                    np.asarray(_sv(self.circuit.bind(bp)), dtype=np.complex128).reshape(dim)
-                    - np.asarray(_sv(self.circuit.bind(bm)), dtype=np.complex128).reshape(dim)
-                ) * inv_2eps
-            if c_fs is not None:
-                g_i = np.empty((p, p), dtype=np.float64)
-                c_fs(psi, np.ascontiguousarray(dpsi), g_i, True)
-            else:
-                ov = dpsi @ psi.conj()
-                g_i = np.real((dpsi.conj() @ dpsi.T) - np.outer(ov.conj(), ov))
-            g_sum += g_i
-        g_mean = g_sum / float(n)
+        psi = _batched_statevectors(
+            self.circuit, self.feature_params, self.weight_params, x_arr, w_arr
+        )
+        dpsi = np.empty((p, n, dim), dtype=np.complex128)
+        for j in range(p):
+            wp = w_arr.copy()
+            wm = w_arr.copy()
+            wp[j] += eps
+            wm[j] -= eps
+            sv_p = _batched_statevectors(
+                self.circuit, self.feature_params, self.weight_params, x_arr, wp
+            )
+            sv_m = _batched_statevectors(
+                self.circuit, self.feature_params, self.weight_params, x_arr, wm
+            )
+            dpsi[j] = (sv_p - sv_m) * inv_2eps
+        # sum_i (<dpsi_{i,a}|dpsi_{i,b}> - <dpsi_{i,a}|psi_i><psi_i|dpsi_{i,b}>)
+        dpsi_flat = dpsi.reshape(p, n * dim)
+        inner_sum = dpsi_flat.conj() @ dpsi_flat.T
+        ov = np.einsum("pnd,nd->np", dpsi, psi.conj())
+        g_mean = np.real(inner_sum - (ov.conj().T @ ov)) / float(n)
         return 0.5 * (g_mean + g_mean.T)
 
     def gram(
@@ -1196,6 +1366,7 @@ class QuantumGeometricKernelAligner:
         self.n_folds = _validate_int(n_folds, "n_folds", 2)
         self._pqk: ProjectedQuantumKernel | None = None
         self._X_train: np.ndarray | None = None
+        self._phi_train: np.ndarray | None = None
         self._report: GeometricAlignmentReport | None = None
         self._classical_gamma: float = 1.0
 
@@ -1247,13 +1418,15 @@ class QuantumGeometricKernelAligner:
         if X_arr.ndim != 2 or X_arr.shape[0] != y_arr.shape[0] or X_arr.shape[0] < 4:
             raise ValidationError("X must have shape (N, D) with N >= 4 matching y.")
 
-        # 1. Tune classical RBF baseline across gamma_grid x ridge_grid
+        # 1. Tune classical RBF baseline across gamma_grid x ridge_grid (single DGEMM for dist_sq)
+        sq_x = np.sum(X_arr * X_arr, axis=1, keepdims=True)
+        dist_sq_c = np.maximum(sq_x + sq_x.T - 2.0 * (X_arr @ X_arr.T), 0.0)
         best_c_r2 = float("-inf")
         best_c_K = None
         best_c_alpha = self.ridge_grid[0]
         best_c_gamma = self.gamma_grid[0]
         for gam in self.gamma_grid:
-            Kc = self._rbf_gram(X_arr, X_arr, gam)
+            Kc = np.exp(-float(gam) * dist_sq_c)
             for alp in self.ridge_grid:
                 r2 = self._cv_ridge_r2(Kc, y_arr, alp)
                 if best_c_K is None or r2 > best_c_r2:
@@ -1262,15 +1435,22 @@ class QuantumGeometricKernelAligner:
                     best_c_alpha = alp
                     best_c_gamma = gam
 
-        # 2. Tune Projected Quantum Kernel across gamma_grid x ridge_grid
+        # 2. Tune Projected Quantum Kernel across gamma_grid x ridge_grid (extract Bloch features
+        # ONCE)
+        base_pqk = ProjectedQuantumKernel(
+            self.circuit, self.feature_params, gamma=self.gamma_grid[0]
+        )
+        phi_train = base_pqk.features(X_arr)
+        sq_phi = np.sum(phi_train * phi_train, axis=1, keepdims=True)
+        dist_sq_q = np.maximum(sq_phi + sq_phi.T - 2.0 * (phi_train @ phi_train.T), 0.0)
         best_q_r2 = float("-inf")
         best_q_K = None
         best_q_alpha = self.ridge_grid[0]
         best_q_gamma = self.gamma_grid[0]
-        best_pqk = None
         for gam in self.gamma_grid:
-            pqk = ProjectedQuantumKernel(self.circuit, self.feature_params, gamma=gam)
-            Kq = pqk.gram(X_arr)
+            Kq = np.exp(-0.5 * float(gam) * dist_sq_q)
+            Kq = 0.5 * (Kq + Kq.T)
+            np.fill_diagonal(Kq, 1.0)
             for alp in self.ridge_grid:
                 r2 = self._cv_ridge_r2(Kq, y_arr, alp)
                 if best_q_K is None or r2 > best_q_r2:
@@ -1278,7 +1458,8 @@ class QuantumGeometricKernelAligner:
                     best_q_K = Kq
                     best_q_alpha = alp
                     best_q_gamma = gam
-                    best_pqk = pqk
+        base_pqk.gamma = float(best_q_gamma)
+        best_pqk = base_pqk
 
         assert best_c_K is not None and best_q_K is not None and best_pqk is not None
         diag = quantum_advantage_diagnostic(best_q_K, best_c_K, y_arr, reg=1e-4)
@@ -1293,6 +1474,7 @@ class QuantumGeometricKernelAligner:
 
         self._pqk = best_pqk
         self._X_train = X_arr.copy()
+        self._phi_train = phi_train
         self._classical_gamma = best_c_gamma
         self._report = GeometricAlignmentReport(
             geometric_difference=g_cq,
@@ -1318,7 +1500,13 @@ class QuantumGeometricKernelAligner:
                 f"got {X_q.shape}."
             )
         if self._report.quantum_activated:
-            K_cross = self._pqk.gram(X_q, self._X_train)
+            if self._phi_train is not None:
+                phi_q = self._pqk.features(X_q)
+                K_cross = _rbf_gram_from_features(
+                    phi_q, self._phi_train, self._pqk.gamma, symmetric=False
+                )
+            else:
+                K_cross = self._pqk.gram(X_q, self._X_train)
         else:
             K_cross = self._rbf_gram(X_q, self._X_train, self._classical_gamma)
         return K_cross @ self._report.alpha_weights

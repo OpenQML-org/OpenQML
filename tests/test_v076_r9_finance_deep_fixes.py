@@ -438,3 +438,156 @@ def test_fix7_portfolio_cvar_decomposer_rejects_asymmetric_and_indefinite_cov() 
     cov_pd = np.array([[0.04, 0.01], [0.01, 0.09]])
     res = decomp.decompose(w, mu, cov_pd)
     assert res.euler_allocation_error < 1e-10
+
+
+def test_almgren_chriss_high_risk_aversion_no_sinh_overflow() -> None:
+    from openqml.finance.quantum_portfolio import QuantumOptimalExecutionPlanner
+
+    planner = QuantumOptimalExecutionPlanner(
+        total_shares=100_000.0,
+        horizon=10.0,
+        num_slices=200,
+        volatility=0.5,
+        risk_aversion=1.0,
+        temporary_impact=1e-6,
+        permanent_impact=1e-7,
+    )
+    res = planner.solve()
+    assert np.all(np.isfinite(res.continuous_inventory))
+    assert np.all(np.isfinite(res.continuous_schedule))
+    assert res.continuous_inventory[0] == pytest.approx(100_000.0)
+    assert res.continuous_inventory[-1] == pytest.approx(0.0)
+    assert np.all(np.diff(res.continuous_inventory) <= 1e-9)
+    assert float(np.sum(res.continuous_schedule)) == pytest.approx(100_000.0, rel=1e-9)
+
+
+def test_kirk_spread_negative_strikes_and_validation() -> None:
+    import math
+
+    from openqml.finance.quantum_greeks import MultiAssetBasketPricer
+
+    pricer = MultiAssetBasketPricer()
+    f1 = 100.0 * math.exp(0.05)
+    f2 = 95.0 * math.exp(0.05)
+    disc = math.exp(-0.05)
+
+    p_boundary = pricer.kirk_spread(100.0, 95.0, -f2, 0.2, 0.25, 0.5, 0.05, 1.0)
+    p_deep_itm = pricer.kirk_spread(100.0, 95.0, -100.0, 0.2, 0.25, 0.5, 0.05, 1.0)
+    assert math.isfinite(p_boundary) and p_boundary > disc * (f1 - f2 - (-f2))
+    assert math.isfinite(p_deep_itm) and p_deep_itm > disc * (f1 - f2 - (-100.0))
+
+    for kwargs in (
+        dict(s1=0.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0),
+        dict(
+            s1=100.0, s2=95.0, strike=0.0, sigma1=-0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0
+        ),
+        dict(
+            s1=100.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=1.5, rate=0.05, maturity=1.0
+        ),
+        dict(
+            s1=100.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=0.0
+        ),
+        dict(
+            s1=None, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0
+        ),
+        dict(
+            s1=100.0,
+            s2=95.0,
+            strike="abc",
+            sigma1=0.2,
+            sigma2=0.2,
+            rho=0.5,
+            rate=0.05,
+            maturity=1.0,
+        ),
+        dict(
+            s1=100.0,
+            s2=95.0,
+            strike=0.0,
+            sigma1="0.2",
+            sigma2=0.2,
+            rho=0.5,
+            rate=0.05,
+            maturity=1.0,
+        ),
+        dict(
+            s1=100.0,
+            s2=95.0,
+            strike=0.0,
+            sigma1=0.2,
+            sigma2=0.2,
+            rho=0.5,
+            rate=1000.0,
+            maturity=1.0,
+        ),
+    ):
+        with pytest.raises(ValidationError):
+            pricer.kirk_spread(**kwargs)  # type: ignore[arg-type]
+
+    # Forward underflow to 0 with strike=0 must not recurse infinitely
+    assert (
+        pricer.kirk_spread(100.0, 95.0, 0.0, 0.2, 0.2, 0.5, 0.05, 1.0, q1=1000.0, q2=1000.0) == 0.0
+    )
+
+
+def test_black_litterman_rejects_partial_views_and_negative_market_weights() -> None:
+    bl = QuantumBlackLittermanAllocator(risk_aversion=2.5, tau=0.05, cardinality=2, seed=42)
+    cov = np.array([[0.04, 0.01], [0.01, 0.09]])
+
+    with pytest.raises(ValidationError):
+        bl.allocate(
+            cov, np.array([0.6, 0.4]), pick_matrix=np.array([[1.0, -1.0]]), view_returns=None
+        )
+    with pytest.raises(ValidationError):
+        bl.allocate(cov, np.array([0.6, 0.4]), pick_matrix=None, view_returns=np.array([0.02]))
+    with pytest.raises(ValidationError):
+        bl.allocate(cov, np.array([-0.6, -0.4]))
+    with pytest.raises(ValidationError):
+        bl.allocate(cov, np.array([1.2, -0.2]))
+
+
+def test_nss_params_and_bond_risk_input_validation() -> None:
+    with pytest.raises(ValidationError):
+        NSSParams(0.04, -0.01, 0.01, 0.01, -1.0, 2.0)
+    with pytest.raises(ValidationError):
+        NSSParams(0.04, -0.01, 0.01, 0.01, 1.0, 0.0)
+    with pytest.raises(ValidationError):
+        NSSParams(float("nan"), -0.01, 0.01, 0.01, 1.0, 2.0)
+    with pytest.raises(ValidationError):
+        NSSParams(None, 0.0, 0.0, 0.0, 1.0, 2.0)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        NSSParams("abc", 0.0, 0.0, 0.0, 1.0, 2.0)  # type: ignore[arg-type]
+
+    eng = YieldCurveTermStructureEngine()
+    p_ok = NSSParams(0.04, -0.01, 0.01, 0.01, 1.0, 3.0)
+    with pytest.raises(ValidationError):
+        eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate=0.05, maturity=5.0, face=0.0)
+    with pytest.raises(ValidationError):
+        eng.bond_risk_and_key_rate_dv01(
+            p_ok, coupon_rate=0.05, maturity=5.0, face=100.0, bump_bp=0.0
+        )
+    with pytest.raises(ValidationError):
+        eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate=-0.01, maturity=5.0, face=100.0)
+    with pytest.raises(ValidationError):
+        eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate="0.05", maturity="5.0")  # type: ignore[arg-type]
+
+
+def test_portfolio_cvar_decomposer_init_validation_and_extreme_tail_grid() -> None:
+    for kwargs in (
+        {"num_qubits": -1},
+        {"num_qubits": True},
+        {"alpha": 1.0},
+        {"epsilon": 0.0},
+        {"confidence_alpha": 0.0},
+        {"shots_per_round": 0},
+        {"epsilon": None},
+        {"alpha": "abc"},
+    ):
+        with pytest.raises(ValidationError):
+            QuantumPortfolioCVaRDecomposer(**kwargs)  # type: ignore[arg-type]
+
+    cov = np.array([[0.04, 0.01], [0.01, 0.09]])
+    res = QuantumPortfolioCVaRDecomposer(
+        num_qubits=6, alpha=0.999999, epsilon=0.01, seed=42
+    ).decompose(np.array([0.5, 0.5]), np.array([0.05, 0.08]), cov)
+    assert res.cvar > res.var

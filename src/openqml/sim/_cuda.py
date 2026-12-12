@@ -34,14 +34,45 @@ def _fp32_angles(values):
     return values
 
 
-def _fp32_binding_value(value, torch):
-    """Validate range/finiteness and reduce one plain-mapping binding angle for float32 kernels."""
+def _reducible_fp32_parameters(circuit):
+    """Return parameters whose every circuit occurrence is an integer-scaled unitary angle."""
+    reducible = set(circuit.parameters)
+    if not reducible:
+        return frozenset()
+
+    def visit_expr(value, *, unitary: bool):
+        if not value.parameters:
+            return
+        if not unitary or value.op is not None:
+            reducible.difference_update(value.parameters)
+            return
+        for name, coeff in value.terms:
+            if name in reducible and (not math.isfinite(coeff) or coeff != math.trunc(coeff)):
+                reducible.discard(name)
+
+    def visit_block(body):
+        for op in body.operations:
+            is_unitary = op.name in UNITARY_GATES
+            for param in op.params:
+                visit_expr(param, unitary=is_unitary)
+            for child in op.blocks:
+                visit_block(child)
+        visit_expr(body.global_phase, unitary=True)
+
+    visit_block(circuit)
+    return frozenset(reducible)
+
+
+def _fp32_binding_value(value, torch, *, reduce_angle: bool = True):
+    """Validate range/finiteness and optionally reduce one binding angle for float32 kernels."""
     value = _checked(np.asarray(value) if isinstance(value, (list, tuple)) else value)
+    limit = float(np.finfo(np.float32).max)
     if isinstance(value, torch.Tensor):
-        limit = float(np.finfo(np.float32).max)
         if not _torch_capturing(value):
             if not bool(torch.isfinite(value).all()) or not bool((torch.abs(value) <= limit).all()):
                 raise ValidationError("Circuit parameter exceeds the GPU working precision.")
+            if not reduce_angle:
+                return value
             work = value if value.dtype == torch.float64 else value.to(dtype=torch.float64)
             large = torch.abs(work) > 4 * math.pi
             if not bool(large.any()):
@@ -49,15 +80,27 @@ def _fp32_binding_value(value, torch):
             half = work * 0.5
             reduced = 2.0 * torch.atan2(torch.sin(half), torch.cos(half))
             return torch.where(large, reduced, work)
+        if not reduce_angle:
+            return value
         work = value if value.dtype == torch.float64 else value.to(dtype=torch.float64)
         half = work * 0.5
         reduced = 2.0 * torch.atan2(torch.sin(half), torch.cos(half))
         return torch.where(torch.abs(work) > 4 * math.pi, reduced, work)
-    return _fp32_angles(np.asarray(value))
+    arr = np.asarray(value)
+    if reduce_angle:
+        return _fp32_angles(arr)
+    if not np.isfinite(arr).all() or np.any(np.abs(arr) > limit):
+        raise ValidationError("Circuit parameter exceeds the GPU working precision.")
+    return arr
 
 
-def _fp32_bindings(bindings, torch):
-    return {name: _fp32_binding_value(value, torch) for name, value in bindings.items()}
+def _fp32_bindings(bindings, torch, *, reducible=None):
+    return {
+        name: _fp32_binding_value(
+            value, torch, reduce_angle=(True if reducible is None else name in reducible)
+        )
+        for name, value in bindings.items()
+    }
 
 
 def _fp32_circuit(circuit, *, allow_parameters: bool = False):
@@ -123,26 +166,34 @@ def _native_parameters(bindings, start, stop, like):
 def _draw_born_indices(probabilities, shots, generator):
     import torch
 
-    if probabilities.dtype in (torch.float16, torch.bfloat16):
-        probabilities = probabilities.float()
-    if probabilities.shape[-1] <= 1 << 24:
-        total = probabilities.sum(dim=-1)
-        if not bool(
-            (torch.isfinite(probabilities).all(dim=-1) & torch.isfinite(total) & (total > 0)).all()
-        ):
-            raise BackendError(
-                "CUDA sampling requires finite, positive probability mass in each row."
-            )
-        return torch.multinomial(probabilities, shots, replacement=True, generator=generator)
-    cdf = probabilities.cumsum(dim=-1, dtype=torch.float64)
-    total = cdf[..., -1:]
-    if not bool((torch.isfinite(total) & (total > 0)).all()):
-        raise BackendError("CUDA sampling requires finite, positive probability mass in each row.")
+    probs = probabilities.to(torch.float64)
+    total = probs.sum(dim=-1, keepdim=True)
+    if not bool(
+        (
+            torch.isfinite(probs).all(dim=-1)
+            & (probs >= 0).all(dim=-1)
+            & torch.isfinite(total.squeeze(-1))
+            & (total.squeeze(-1) > 0)
+        ).all()
+    ):
+        raise BackendError(
+            "CUDA sampling requires finite, nonnegative probabilities with positive mass in each "
+            "row."
+        )
+    if probs.shape[-1] <= 1 << 24:
+        normed = probs / total
+        if normed.ndim > 2:
+            batch_shape = normed.shape[:-1]
+            flat = normed.reshape(-1, normed.shape[-1])
+            drawn = torch.multinomial(flat, shots, replacement=True, generator=generator)
+            return drawn.reshape(*batch_shape, shots)
+        return torch.multinomial(normed, shots, replacement=True, generator=generator)
+    cdf = probs.cumsum(dim=-1)
     draws = torch.rand(
         (*cdf.shape[:-1], shots), dtype=cdf.dtype, device=cdf.device, generator=generator
     )
     draws = torch.minimum(draws * total, torch.nextafter(total, torch.zeros_like(total)))
-    return torch.searchsorted(cdf, draws, right=True).clamp_max_(probabilities.shape[-1] - 1)
+    return torch.searchsorted(cdf, draws, right=True).clamp_max_(probs.shape[-1] - 1)
 
 
 def _cuda_native_context(backend):
@@ -412,6 +463,10 @@ class CUDABackend:
         if task == "expectations":
             if 8 * len(circuits) * len(observables) > memory_budget(options.max_memory_mb) * 2**20:
                 raise ResourceError("GPU readout output exceeds max_memory_mb.")
+            if any(circuit.parameters for circuit in circuits):
+                for circuit in circuits:
+                    self._readout(circuit, observables, options)
+                return
             for _, prototype, _ in parameter_batches(circuits, options.max_memory_mb):
                 self._readout(prototype, observables, options)
             return
@@ -473,6 +528,24 @@ class CUDABackend:
                         function, lock, names = self._compiled_readout(plan, len(selected), like)
                         # CUDA graph outputs may alias graph-owned buffers. Keep staging,
                         # execution and the blocking host snapshot in the same critical section.
+                        if len(names) < len(bindings):
+                            active_set = set(names)
+                            limit = (
+                                float(torch.finfo(torch.float32).max)
+                                if like.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                                else None
+                            )
+                            for name, values_col in bindings.items():
+                                if name in active_set:
+                                    continue
+                                for val in values_col[start : start + len(selected)]:
+                                    fval = float(val)
+                                    if not math.isfinite(fval):
+                                        raise ValidationError("Circuit parameters must be finite.")
+                                    if limit is not None and abs(fval) > limit:
+                                        raise ValidationError(
+                                            "Circuit parameter exceeds the GPU working precision."
+                                        )
                         with lock:
                             packed = _native_parameter_matrix(
                                 bindings, start, start + len(selected), like, names
@@ -499,7 +572,9 @@ class CUDABackend:
         if like.dtype == torch.float32:
             circuit = _fp32_circuit(circuit, allow_parameters=True)
             if isinstance(bindings, Mapping) and type(bindings) is not _ParameterColumns:
-                bindings = _fp32_bindings(bindings, torch)
+                bindings = _fp32_bindings(
+                    bindings, torch, reducible=_reducible_fp32_parameters(circuit)
+                )
         return statevector(
             circuit,
             bindings,

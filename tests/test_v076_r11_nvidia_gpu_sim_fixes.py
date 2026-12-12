@@ -111,7 +111,14 @@ class _MockCuStateVecSDK:
         workspace_ptr,
         workspace_size,
     ) -> None:
-        self.calls.append({"n_qubits": n_qubits, "n_batches": n_batches, "targets": tuple(targets)})
+        self.calls.append(
+            {
+                "n_qubits": n_qubits,
+                "n_batches": n_batches,
+                "targets": tuple(targets),
+                "datatype": datatype,
+            }
+        )
         np_dtype = np.complex64 if datatype == _MockCudaDataType.CUDA_C_32F else np.complex128
         itemsize = np.dtype(np_dtype).itemsize
 
@@ -577,3 +584,147 @@ def test_fix7_quantum_conv2d_honors_amp_autocast_bfloat16():
         y_img = conv(x_img)
     assert y_img.dtype == torch.bfloat16
     assert torch.isfinite(y_img).all()
+
+
+def test_cuda_and_cuquantum_fp32_preserve_scaled_and_nonlinear_parameter_expressions():
+    """Float32 GPU backends must not mod-4pi reduce bindings used in scaled/nonlinear
+    expressions.
+    """
+    th = Parameter("th")
+    val = 20.0
+    for circ in (
+        Circuit(1).rx(0.1 * th, 0),
+        Circuit(1).rz(th * th, 0).h(0),
+    ):
+        ref = openqml.statevector(circ, {"th": val}, backend="numpy")
+        like = torch.empty((), dtype=torch.float32)
+        opts = ExecutionOptions(max_qubits=8, max_memory_mb=256)
+
+        cuda_state = CUDABackend(precision="float32")._state(circ, {"th": val}, None, like, opts)
+        assert cuda_state.dtype == torch.complex64
+        assert np.allclose(cuda_state.numpy(), ref, atol=1e-5)
+
+        sdk = _MockCuStateVecSDK("SM80-A100")
+        cuq = CuQuantumBackend(precision="float32")
+        patches = _make_mock_cuda_patches(sdk, precision="float32")
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[3],
+            patches[4],
+            patches[5],
+            patches[6],
+            patches[7],
+        ):
+            cuq_state = cuq._state(circ, {"th": val}, None, like, opts)
+            assert cuq_state.dtype == torch.complex64
+            assert np.allclose(cuq_state.numpy(), ref, atol=1e-5)
+
+
+def test_draw_born_indices_fp64_tail_negative_and_3d_batch():
+    """_draw_born_indices preserves fp64 tail mass, rejects negatives, and supports 3D batches."""
+    from openqml.errors import BackendError
+    from openqml.sim._cuda import _draw_born_indices
+
+    gen = torch.Generator().manual_seed(7)
+    # 3D batch tensor (2, 3, 4)
+    probs_3d = torch.full((2, 3, 4), 0.25, dtype=torch.float32)
+    drawn = _draw_born_indices(probs_3d, 16, gen)
+    assert drawn.shape == (2, 3, 16)
+
+    # Negative probability must raise BackendError
+    with pytest.raises(BackendError, match="nonnegative"):
+        _draw_born_indices(torch.tensor([[0.6, -0.1, 0.5]], dtype=torch.float32), 8, gen)
+
+    # Sub-float32-ULP tail entries (2e-8 each) remain reachable via fp64 upcast
+    probs_tail = torch.tensor([[1.0] + [2e-8] * 1000], dtype=torch.float32)
+    gen_tail = torch.Generator().manual_seed(123)
+    out = _draw_born_indices(probs_tail, 200_000, gen_tail)
+    assert int((out > 0).sum().item()) > 0
+
+
+def test_cuda_admit_symbolic_and_compile_mode_inactive_param_validation():
+    """CUDABackend.admit accepts symbolic expectations and compile_mode validates
+    inactive params.
+    """
+    import threading
+
+    from openqml.errors import ValidationError
+
+    th = Parameter("th")
+    unused = Parameter("unused")
+    circ = Circuit(2).rx(th, 0).rz(unused, 1)
+    opts = ExecutionOptions(max_qubits=8, max_memory_mb=256)
+
+    backend = CUDABackend(precision="float32")
+    with (
+        patch.object(CUDABackend, "is_available", return_value=True),
+        patch("torch.cuda.mem_get_info", return_value=(8 * 1024**3, 16 * 1024**3)),
+    ):
+        backend.admit("expectations", [circ], [openqml.PauliString("ZI")], options=opts)
+
+    # Bound circuit with out-of-fp32-range inactive parameter outside ZI lightcone
+    compiled_backend = CUDABackend(precision="float32", compile_mode="default")
+    bad_circ = circ.bind({"th": 0.25, "unused": 1e40})
+    with (
+        patch.object(CUDABackend, "is_available", return_value=True),
+        patch("torch.cuda.mem_get_info", return_value=(8 * 1024**3, 16 * 1024**3)),
+        patch.object(CUDABackend, "_like", return_value=torch.empty((), dtype=torch.float32)),
+        patch(
+            "openqml.sim._cuda.CUDABackend._compiled_readout",
+            return_value=(
+                lambda packed: torch.zeros((packed.shape[0], 1)),
+                threading.Lock(),
+                ("th",),
+            ),
+        ),
+        pytest.raises(ValidationError, match="GPU working precision"),
+    ):
+        compiled_backend.expectations_batch([bad_circ], [openqml.PauliString("ZI")], options=opts)
+
+
+def test_cuquantum_state_datatype_follows_like_dtype():
+    """CuQuantumBackend._state derives cuStateVec datatype and itemsize from like.dtype."""
+    circ = Circuit(2).h(0).cx(0, 1)
+    opts = ExecutionOptions(max_qubits=8, max_memory_mb=256)
+    sdk = _MockCuStateVecSDK("SM80-A100")
+    cuq = CuQuantumBackend(precision="float64")
+    like_fp32 = torch.empty((), dtype=torch.float32)
+    patches = _make_mock_cuda_patches(sdk, precision="float32")
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
+        state = cuq._state(circ, {}, None, like_fp32, opts)
+    ref = openqml.statevector(circ, backend="numpy")
+    assert state.dtype == torch.complex64
+    assert np.allclose(state.numpy(), ref, atol=1e-6)
+    assert sdk.calls and all(call["datatype"] == _MockCudaDataType.CUDA_C_32F for call in sdk.calls)
+
+
+def test_scheduler_unused_clbits_and_empty_batch():
+    """Scheduler validates unused clbit circuits by num_qubits and handles empty batches cleanly."""
+    from openqml.runtime.scheduler import QPUBackend, _ObservedBackend
+
+    circ = Circuit(2, num_clbits=1).h(0).cx(0, 1)
+    assert not circ.has_classical_outputs
+
+    from openqml.runtime.backends import BackendCapabilities
+
+    class _FakeQPU:
+        name = "fake-qpu"
+        capabilities = BackendCapabilities(native_expectations=True, native_sampling=True)
+
+        def sample_batch(self, circuits, shots, *, options):
+            return [{"00": shots // 2, "11": shots - shots // 2} for _ in circuits]
+
+        def expectations_batch(self, circuits, observables, *, options):
+            return np.zeros((len(circuits), len(observables)), dtype=float)
+
+    qpu = QPUBackend(_FakeQPU())
+    validated = qpu._validate_sync_result("sample_batch", [{"00": 5, "11": 5}], ((circ,), 10), {})
+    assert validated == [{"00": 5, "11": 5}]
+
+    obs_backend = _ObservedBackend(_FakeQPU(), None, None, "expectations", (), None)
+    opts = ExecutionOptions(max_qubits=8, max_memory_mb=256)
+    empty_exp = obs_backend.expectations_batch([], [openqml.PauliString("Z")], options=opts)
+    assert empty_exp.shape == (0, 1)
+    assert obs_backend.sample_batch([], 16, options=opts) == []

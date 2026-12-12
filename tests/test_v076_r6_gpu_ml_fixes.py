@@ -419,3 +419,92 @@ def test_torch_quantum_adapter_preserves_input_dtype(narrow_name: str) -> None:
     out = adapter(x)
     assert out.dtype == narrow_dtype
     assert out.shape == (2, 3, 4)
+
+
+def test_torch_quantum_layer_empty_weights_hessian_and_gauss_newton() -> None:
+    torch = pytest.importorskip("torch")
+    from openqml.qml.interfaces.torch import QuantumLayer
+
+    x0 = Parameter("x0")
+    w0, w1 = Parameter("w0"), Parameter("w1")
+    circ = Circuit(2).ry(x0, 0).rz(w0, 0).ry(w1, 1)
+    layer = QuantumLayer(
+        circ,
+        observables=_z_observables(2),
+        input_parameters=("x0",),
+        weight_parameters=("w0", "w1"),
+    )
+    w_empty = torch.zeros((0, 2), dtype=torch.float32)
+    x_empty = torch.zeros((0, 1), dtype=torch.float32)
+    h = layer.hessian(w_empty, x_empty)
+    assert h.shape == (0, 2, 0, 2)
+    assert h.dtype == torch.float32
+    gn = layer.gauss_newton_matrix(w_empty, x_empty)
+    assert gn.shape == (0, 0)
+    assert gn.dtype == torch.float32
+
+
+def test_jax_quantum_layer_empty_weights_gauss_newton() -> None:
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    from openqml.qml.interfaces.jax import QuantumLayer
+
+    x0 = Parameter("x0")
+    w0, w1 = Parameter("w0"), Parameter("w1")
+    circ = Circuit(2).ry(x0, 0).rz(w0, 0).ry(w1, 1)
+    layer = QuantumLayer(
+        circ,
+        observables=_z_observables(2),
+        input_parameters=("x0",),
+        weight_parameters=("w0", "w1"),
+    )
+    w_empty = jnp.zeros((0, 2), dtype=jnp.float32)
+    x_empty = jnp.zeros((0, 1), dtype=jnp.float32)
+    gn = layer.gauss_newton_matrix(w_empty, x_empty)
+    assert gn.shape == (0, 0)
+
+
+def test_ntk_extreme_scales_and_param_validation() -> None:
+    from openqml.autodiff.ntk import LazyRichTracker, effective_dimension, empirical_qntk
+    from openqml.errors import ValidationError
+
+    big_f = np.eye(2, dtype=np.float64) * 1e308
+    res_pr = effective_dimension(big_f, mode="participation_ratio")
+    assert np.isfinite(res_pr.value)
+    assert abs(res_pr.value - 2.0) < 1e-12
+
+    res_ld = effective_dimension(big_f, mode="global_logdet", n_samples=10**20, gamma=1.0)
+    assert np.isfinite(res_ld.value)
+    assert abs(res_ld.value - 2.0) < 1e-6
+
+    res_ld_huge = effective_dimension(
+        np.eye(2), mode="global_logdet", n_samples=10**20, gamma=1e300
+    )
+    assert np.isfinite(res_ld_huge.value)
+    assert abs(res_ld_huge.value - 2.0) < 1e-6
+
+    tracker = LazyRichTracker()
+    s0 = tracker.record(0, np.eye(2, dtype=np.float64) * 1e308)
+    assert np.isfinite(s0.relative_drift) and s0.relative_drift == 0.0
+    assert s0.regime == "lazy"
+    assert np.isfinite(s0.condition_number) and abs(s0.condition_number - 1.0) < 1e-12
+
+    x, w = Parameter("x"), Parameter("w")
+    circ = Circuit(1).ry(x, 0).rz(w, 0)
+    with pytest.raises(ValidationError, match="disjoint"):
+        empirical_qntk(circ, PauliString("Z"), np.zeros((2, 1)), ("x",), ("x",), [0.1])
+    with pytest.raises(ValidationError, match="duplicate"):
+        empirical_qntk(circ, PauliString("Z"), np.zeros((2, 2)), ("x", "x"), ("w",), [0.1])
+    with pytest.raises(ValidationError, match="duplicate"):
+        empirical_qntk(circ, PauliString("Z"), np.zeros((2, 1)), ("x",), ("w", "w"), [0.1, 0.2])
+
+
+def test_cosine_warmup_schedule_huge_integer_steps() -> None:
+    from openqml.autodiff.optimizers import CosineWarmupSchedule
+
+    big = 1 << 1050
+    sched = CosineWarmupSchedule(base_lr=0.1, total_steps=big * 2, warmup_steps=big, min_lr=0.01)
+    lr_warm = sched.lr_at(big // 2 - 1)
+    assert np.isfinite(lr_warm) and abs(lr_warm - 0.05) < 1e-12
+    lr_decay = sched.lr_at(big + big // 2)
+    assert np.isfinite(lr_decay) and abs(lr_decay - 0.055) < 1e-12

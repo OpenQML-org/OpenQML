@@ -367,3 +367,20 @@ def test_shot_backend_run_and_run_density_reject_sampling_only_backends_cleanly(
     rho = sb_np.run_density(c, options=opts)
     assert sv.shape == (4,)
     assert rho.shape == (4, 4)
+
+
+def test_mitigate_pec_max_overhead_bounds_gamma_squared() -> None:
+    from openqml.errors import ResourceError
+
+    c = Circuit(2).ry(0.7, 0).rx(0.4, 1).cx(0, 1).rz(0.5, 0).ry(-0.3, 1).cx(0, 1)
+    model = SparsePauliLindbladModel(single_qubit_rates=(0.05, 0.05, 0.05), two_qubit_rate=0.05)
+    executor = NoisyDensityExecutor(single_qubit_error=0.01, two_qubit_error=0.02)
+    # gamma ~ 11.02, sampling_overhead = gamma^2 ~ 121.51
+    with pytest.raises(ResourceError, match=r"gamma\^2"):
+        mitigate_pec(
+            c, PauliString("ZZ"), executor, model, num_samples=8, max_overhead=12.0, seed=0
+        )
+    res = mitigate_pec(
+        c, PauliString("ZZ"), executor, model, num_samples=8, max_overhead=200.0, seed=0
+    )
+    assert res.sampling_overhead <= 200.0

@@ -1,4 +1,4 @@
-"""Native, completely positive splitting of controlled Lindblad dynamics."""
+"""Native, completely positive splitting and matrix-free solvers for Lindblad dynamics."""
 
 import math
 from dataclasses import dataclass, field
@@ -17,8 +17,7 @@ from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.observables import PauliString, z_observables
 from ..ir.parameters import _checked, real
-from ..sim.dense import _apply_matrix, _gate_matrix, _initial_state, _TensorOps
-from ..sim.density import _expectations_from_density
+from ..sim.dense import _apply_matrix, _gate_matrix, _TensorOps
 
 
 class LindbladResult(NamedTuple):
@@ -37,6 +36,252 @@ def _words(values, width):
     if any(not isinstance(x, PauliString) or len(x.paulis) != width for x in result):
         raise ValidationError("Lindblad Pauli terms must match the declared register width.")
     return result
+
+
+class _PauliSpec(NamedTuple):
+    flip: int
+    z_mask: int
+    y_count: int
+    single_q: int  # -1 if weight != 1, else qubit index
+    single_sym: str  # "", "X", "Y", or "Z"
+    perm: np.ndarray | None
+    sign: np.ndarray
+    phase: np.ndarray
+    phase_conj: np.ndarray
+    sign_2d: np.ndarray | None
+    anti_mask: np.ndarray | None
+
+
+def _compile_pauli(word, num_qubits):
+    """Precompute permutation and phase tables for a Pauli word of length num_qubits."""
+    dim = 1 << num_qubits
+    flip = 0
+    z_mask = 0
+    y_count = 0
+    non_id = []
+    for q, ch in enumerate(word):
+        if ch != "I":
+            non_id.append((q, ch))
+            bit = 1 << (num_qubits - 1 - q)
+            if ch == "X":
+                flip |= bit
+            elif ch == "Y":
+                flip |= bit
+                z_mask |= bit
+                y_count += 1
+            elif ch == "Z":
+                z_mask |= bit
+    if len(non_id) == 1:
+        single_q, single_sym = non_id[0]
+    else:
+        single_q, single_sym = -1, ""
+    idx = np.arange(dim, dtype=np.intp)
+    sign = np.ones(dim, dtype=np.float64)
+    m = z_mask
+    while m:
+        lsb = m & -m
+        sign[(idx & lsb) != 0] *= -1.0
+        m ^= lsb
+    y_mod = y_count & 3
+    if y_mod == 0:
+        phase = sign.astype(np.complex128)
+    elif y_mod == 1:
+        phase = (-1j * sign).astype(np.complex128)
+    elif y_mod == 2:
+        phase = (-sign).astype(np.complex128)
+    else:
+        phase = (1j * sign).astype(np.complex128)
+    phase_conj = np.ascontiguousarray(phase.conj())
+    perm = None if flip == 0 else np.ascontiguousarray(idx ^ flip)
+    if dim <= 128:
+        sign_2d = np.ascontiguousarray(np.outer(sign, sign))
+        anti_mask = (sign[:, None] != sign[None, :]) if flip == 0 else None
+    else:
+        sign_2d = None
+        anti_mask = None
+    return _PauliSpec(
+        flip=flip,
+        z_mask=z_mask,
+        y_count=y_count,
+        single_q=single_q,
+        single_sym=single_sym,
+        perm=perm,
+        sign=sign,
+        phase=phase,
+        phase_conj=phase_conj,
+        sign_2d=sign_2d,
+        anti_mask=anti_mask,
+    )
+
+
+def _apply_damping_np(rho, q, n, prefix, prob, surv, decay):
+    """Apply local amplitude damping in-place on a NumPy density tensor (..., D, D)."""
+    left = 1 << q
+    right = 1 << (n - 1 - q)
+    v = rho.reshape(prefix + (left, 2, right, left, 2, right))
+    if prefix:
+        p = prob[..., None, None, None, None]
+        s = surv[..., None, None, None, None]
+        d = decay[..., None, None, None, None]
+    else:
+        p, s, d = prob, surv, decay
+    v00 = v[..., :, 0, :, :, 0, :]
+    v11 = v[..., :, 1, :, :, 1, :]
+    v00 += p * v11
+    v11 *= d
+    v[..., :, 0, :, :, 1, :] *= s
+    v[..., :, 1, :, :, 0, :] *= s
+
+
+def _apply_pauli_jump_np(rho, spec, n, prefix, prob, decay, scratch, tmp):
+    """Apply (1 - p) rho + p P rho P in-place on a NumPy density tensor (..., D, D)."""
+    if spec.flip == 0:
+        if spec.single_q >= 0:
+            q = spec.single_q
+            left = 1 << q
+            right = 1 << (n - 1 - q)
+            v = rho.reshape(prefix + (left, 2, right, left, 2, right))
+            d = decay[..., None, None, None, None] if prefix else decay
+            v[..., :, 0, :, :, 1, :] *= d
+            v[..., :, 1, :, :, 0, :] *= d
+            return
+        if not prefix and spec.anti_mask is not None:
+            rho[spec.anti_mask] *= decay
+            return
+        p = prob[..., None, None] if prefix else prob
+        if spec.sign_2d is not None:
+            rho *= (1.0 - p) + p * spec.sign_2d
+        else:
+            rho *= (1.0 - p) + p * (spec.sign[:, None] * spec.sign[None, :])
+        return
+
+    if spec.single_q >= 0:
+        q = spec.single_q
+        left = 1 << q
+        right = 1 << (n - 1 - q)
+        v = rho.reshape(prefix + (left, 2, right, left, 2, right))
+        p = prob[..., None, None, None, None] if prefix else prob
+        om = 1.0 - p
+        v00 = v[..., :, 0, :, :, 0, :]
+        v11 = v[..., :, 1, :, :, 1, :]
+        t00 = om * v00 + p * v11
+        v11[:] = om * v11 + p * v00
+        v00[:] = t00
+        v01 = v[..., :, 0, :, :, 1, :]
+        v10 = v[..., :, 1, :, :, 0, :]
+        if spec.single_sym == "X":
+            t01 = om * v01 + p * v10
+            v10[:] = om * v10 + p * v01
+            v01[:] = t01
+        else:  # "Y": off-diagonal sign product is -1
+            t01 = om * v01 - p * v10
+            v10[:] = om * v10 - p * v01
+            v01[:] = t01
+        return
+
+    perm = spec.perm
+    np.take(rho, perm, axis=-2, out=scratch)
+    np.take(scratch, perm, axis=-1, out=tmp)
+    p = prob[..., None, None] if prefix else prob
+    if spec.sign_2d is not None:
+        tmp *= spec.sign_2d
+    else:
+        tmp *= spec.sign[:, None]
+        tmp *= spec.sign[None, :]
+    tmp *= p
+    rho *= 1.0 - p
+    rho += tmp
+
+
+def _apply_hamiltonian_np(rho, spec, n, prefix, cos_a, sin_a, scratch, tmp):
+    """Apply exp(-i a P) rho exp(+i a P) in-place on a NumPy density tensor (..., D, D)."""
+    dim = 1 << n
+    if spec.flip == 0:
+        if spec.single_q >= 0:
+            q = spec.single_q
+            left = 1 << q
+            right = 1 << (n - 1 - q)
+            v = rho.reshape(prefix + (left, 2, right, left, 2, right))
+            # exp(-2i a) = (c^2 - s^2) - 2i c s
+            re = cos_a * cos_a - sin_a * sin_a
+            im = -2.0 * cos_a * sin_a
+            ph = re + 1j * im
+            ph_c = re - 1j * im
+            if prefix:
+                ph = ph[..., None, None, None, None]
+                ph_c = ph_c[..., None, None, None, None]
+            v[..., :, 0, :, :, 1, :] *= ph
+            v[..., :, 1, :, :, 0, :] *= ph_c
+            return
+        if prefix:
+            u = cos_a[..., None] - (1j * sin_a[..., None]) * spec.sign
+            rho *= u[..., :, None]
+            rho *= u.conj()[..., None, :]
+        else:
+            u = cos_a - (1j * sin_a) * spec.sign
+            rho *= u[:, None]
+            rho *= u.conj()[None, :]
+        return
+
+    if spec.single_q >= 0:
+        q = spec.single_q
+        left = 1 << q
+        right = 1 << (n - 1 - q)
+        c = cos_a[..., None, None, None] if prefix else cos_a
+        s = sin_a[..., None, None, None] if prefix else sin_a
+        # Left multiply by U = c I - i s P
+        vl = rho.reshape(prefix + (left, 2, right, dim))
+        a = vl[..., :, 0, :, :]
+        b = vl[..., :, 1, :, :]
+        if spec.single_sym == "X":
+            ms = -1j * s
+            tmp = c * a + ms * b
+            b[:] = c * b + ms * a
+            a[:] = tmp
+            # Right multiply by U^dag = c I + i s X
+            vr = rho.reshape(prefix + (dim, left, 2, right))
+            ra = vr[..., :, :, 0, :]
+            rb = vr[..., :, :, 1, :]
+            ps = 1j * s
+            tmp = c * ra + ps * rb
+            rb[:] = c * rb + ps * ra
+            ra[:] = tmp
+        else:  # "Y": U = [[c, -s], [s, c]], U^dag = [[c, s], [-s, c]]
+            tmp = c * a - s * b
+            b[:] = s * a + c * b
+            a[:] = tmp
+            vr = rho.reshape(prefix + (dim, left, 2, right))
+            ra = vr[..., :, :, 0, :]
+            rb = vr[..., :, :, 1, :]
+            tmp = c * ra - s * rb
+            rb[:] = s * ra + c * rb
+            ra[:] = tmp
+        return
+
+    perm = spec.perm
+    if prefix:
+        c = cos_a[..., None, None]
+        ms_ph = (-1j * sin_a)[..., None] * spec.phase
+        ps_ph = (1j * sin_a)[..., None] * spec.phase_conj
+        np.multiply(rho, c, out=tmp)
+        np.take(rho, perm, axis=-2, out=scratch)
+        scratch *= ms_ph[..., :, None]
+        scratch += tmp
+        np.multiply(scratch, c, out=tmp)
+        np.take(scratch, perm, axis=-1, out=rho)
+        rho *= ps_ph[..., None, :]
+        rho += tmp
+    else:
+        ms_ph = (-1j * sin_a) * spec.phase
+        ps_ph = (1j * sin_a) * spec.phase_conj
+        np.multiply(rho, cos_a, out=tmp)
+        np.take(rho, perm, axis=-2, out=scratch)
+        scratch *= ms_ph[:, None]
+        scratch += tmp
+        np.multiply(scratch, cos_a, out=tmp)
+        np.take(scratch, perm, axis=-1, out=rho)
+        rho *= ps_ph[None, :]
+        rho += tmp
 
 
 @dataclass(frozen=True, eq=False)
@@ -59,6 +304,12 @@ class LindbladPlan:
     max_work: int = 10_000_000_000
     _components: tuple = field(init=False, repr=False)
     _commuting: bool = field(init=False, repr=False)
+    _comp_specs: tuple = field(init=False, repr=False)
+    _obs_diag_idx: tuple = field(init=False, repr=False)
+    _obs_diag_weights: object = field(init=False, repr=False)
+    _obs_offdiag: tuple = field(init=False, repr=False)
+    _obs_all_diag: bool = field(init=False, repr=False)
+    _obs_perm_order: object = field(init=False, repr=False)
 
     def __post_init__(self):
         width = integer(self.num_qubits, "num_qubits", 1)
@@ -112,6 +363,54 @@ class LindbladPlan:
         ):
             object.__setattr__(self, name, value)
         self.resource_profile(1)
+
+        # Precompile Pauli permutation/phase tables and observable readout specs.
+        pauli_cache = {}
+
+        def _get_spec(word):
+            spec = pauli_cache.get(word)
+            if spec is None:
+                spec = _compile_pauli(word, width)
+                pauli_cache[word] = spec
+            return spec
+
+        comp_specs = tuple(
+            None if kind == "damping" else _get_spec(payload) for kind, _, payload, _ in components
+        )
+        diag_idx = []
+        diag_rows = []
+        offdiag = []
+        for out_i, obs in enumerate(observables):
+            spec = _get_spec(obs.paulis)
+            coeff = float(obs.coefficient)
+            if spec.flip == 0:
+                diag_idx.append(out_i)
+                diag_rows.append(coeff * spec.sign)
+            else:
+                offdiag.append((out_i, spec.perm, np.ascontiguousarray(coeff * spec.phase)))
+        all_diag = len(offdiag) == 0
+        diag_weights = (
+            np.ascontiguousarray(np.vstack(diag_rows), dtype=np.float64) if diag_rows else None
+        )
+        if not all_diag:
+            order = [0] * len(observables)
+            for pos, oi in enumerate(diag_idx):
+                order[oi] = pos
+            base = len(diag_idx)
+            for pos, (oi, _, _) in enumerate(offdiag):
+                order[oi] = base + pos
+            perm_order = tuple(order)
+        else:
+            perm_order = None
+        for name, value in (
+            ("_comp_specs", comp_specs),
+            ("_obs_diag_idx", tuple(diag_idx)),
+            ("_obs_diag_weights", diag_weights),
+            ("_obs_offdiag", tuple(offdiag)),
+            ("_obs_all_diag", all_diag),
+            ("_obs_perm_order", perm_order),
+        ):
+            object.__setattr__(self, name, value)
 
     @property
     def num_rates(self):
@@ -301,7 +600,16 @@ class LindbladPlan:
         n, xp = self.num_qubits, ops.xp
         dimension = 1 << n
         if value is None:
-            return _initial_state(2 * n, prefix, ops)
+            if ops.backend == "numpy":
+                rho = np.zeros(prefix + (dimension, dimension), dtype=ops.dtype)
+                rho[..., 0, 0] = 1.0
+                return rho
+            if ops.backend == "torch":
+                rho = xp.zeros(prefix + (dimension, dimension), dtype=ops.dtype, device=ops.device)
+                rho[..., 0, 0] = 1.0
+                return rho
+            rho = xp.zeros(prefix + (dimension, dimension), dtype=ops.dtype)
+            return rho.at[..., 0, 0].set(1.0)
         value = ops.array(value)
         if value.shape[-2:] != (dimension, dimension):
             raise ValidationError("Lindblad initial state must match the density dimension.")
@@ -330,11 +638,14 @@ class LindbladPlan:
             & (xp.abs(trace - 1) <= tolerance)
             & (eigen >= -tolerance)
         )
-        return ops.check(
+        checked = ops.check(
             value,
             valid[..., None, None],
             "Initial density must be Hermitian, positive and trace one.",
-        ).reshape(prefix + (dimension * dimension,))
+        )
+        if ops.backend == "numpy":
+            return np.array(checked, dtype=ops.dtype, copy=True, order="C")
+        return checked
 
     def _pauli(self, rho, word, ops, *, bra=False):
         for q, symbol in enumerate(word):
@@ -380,6 +691,282 @@ class LindbladPlan:
             + sine * sine * both
             - ops.array(1j) * cosine * sine * (left - right)
         )
+
+    def _advance_numpy(self, rho, hamiltonian, rates, duration, prefix, scratch, tmp):
+        """In-place NumPy Strang splitting with precomputed interval coefficients and
+        FSAL fusion.
+        """
+        n = self.num_qubits
+        comps = self._components
+        specs = self._comp_specs
+        m = len(comps)
+        if m == 0:
+            return
+
+        def _prep(comp, spec, dt_val):
+            kind, index, payload, scale = comp
+            if kind == "damping":
+                exposure = rates[..., index] * dt_val
+                if not prefix:
+                    exposure = float(exposure)
+                    return (
+                        -math.expm1(-exposure),
+                        math.exp(-0.5 * exposure),
+                        math.exp(-exposure),
+                    )
+                return (
+                    -np.expm1(-exposure),
+                    np.exp(-0.5 * exposure),
+                    np.exp(-exposure),
+                )
+            if kind == "pauli":
+                arg = 2.0 * rates[..., index] * (scale * scale) * dt_val
+                if not prefix:
+                    arg = float(arg)
+                    return (-0.5 * math.expm1(-arg), math.exp(-arg))
+                return (-0.5 * np.expm1(-arg), np.exp(-arg))
+            angle = hamiltonian[..., index] * (scale * dt_val)
+            if not prefix:
+                angle = float(angle)
+                return (math.cos(angle), math.sin(angle))
+            return (np.cos(angle), np.sin(angle))
+
+        def _apply(comp, spec, params):
+            kind = comp[0]
+            if kind == "damping":
+                _apply_damping_np(rho, comp[2], n, prefix, params[0], params[1], params[2])
+            elif kind == "pauli":
+                _apply_pauli_jump_np(rho, spec, n, prefix, params[0], params[1], scratch, tmp)
+            else:
+                _apply_hamiltonian_np(rho, spec, n, prefix, params[0], params[1], scratch, tmp)
+
+        if self._commuting:
+            for comp, spec in zip(comps, specs, strict=True):
+                _apply(comp, spec, _prep(comp, spec, duration))
+            return
+
+        dt = duration / self.substeps
+        dt_half = dt * 0.5
+        half_params = [_prep(comps[j], specs[j], dt_half) for j in range(m - 1)]
+        last_params = _prep(comps[m - 1], specs[m - 1], dt)
+        first_full = _prep(comps[0], specs[0], dt) if self.substeps > 1 else None
+
+        _apply(comps[0], specs[0], half_params[0])
+        last_sub = self.substeps - 1
+        for s in range(self.substeps):
+            for j in range(1, m - 1):
+                _apply(comps[j], specs[j], half_params[j])
+            _apply(comps[m - 1], specs[m - 1], last_params)
+            for j in range(m - 2, 0, -1):
+                _apply(comps[j], specs[j], half_params[j])
+            if s < last_sub:
+                _apply(comps[0], specs[0], first_full)
+            else:
+                _apply(comps[0], specs[0], half_params[0])
+
+    def _eval_observables_numpy(self, rho, prefix, real_dtype):
+        """Evaluate all plan observables on a NumPy density tensor (..., D, D)."""
+        diag_rho = np.diagonal(rho, axis1=-2, axis2=-1).real
+        if self._obs_all_diag:
+            out = diag_rho @ self._obs_diag_weights.T
+            return out.astype(real_dtype, copy=False)
+        out = np.empty(prefix + (len(self.observables),), dtype=real_dtype)
+        if self._obs_diag_weights is not None:
+            diag_vals = diag_rho @ self._obs_diag_weights.T
+            for pos, oi in enumerate(self._obs_diag_idx):
+                out[..., oi] = diag_vals[..., pos]
+        idx_arange = np.arange(1 << self.num_qubits, dtype=np.intp)
+        for oi, perm, wphase in self._obs_offdiag:
+            out[..., oi] = (rho[..., perm, idx_arange] * wphase).sum(axis=-1).real
+        return out
+
+    def _prepare_backend_tables(self, ops):
+        """Convert precompiled Pauli and observable tables once per evolve() for Torch/JAX."""
+        xp = ops.xp
+        is_torch = ops.backend == "torch"
+        dim = 1 << self.num_qubits
+
+        def _idx_arr(arr):
+            if arr is None:
+                return None
+            if is_torch:
+                return xp.as_tensor(arr, dtype=xp.int64, device=ops.device)
+            return xp.asarray(arr, dtype=xp.int32)
+
+        def _real_arr(arr):
+            if arr is None:
+                return None
+            if is_torch:
+                return xp.as_tensor(arr, dtype=ops.real_dtype, device=ops.device)
+            return xp.asarray(arr, dtype=ops.real_dtype)
+
+        def _cplx_arr(arr):
+            if arr is None:
+                return None
+            if is_torch:
+                return xp.as_tensor(arr, dtype=ops.dtype, device=ops.device)
+            return xp.asarray(arr, dtype=ops.dtype)
+
+        comp_tables = []
+        for spec in self._comp_specs:
+            if spec is None:
+                comp_tables.append(None)
+            else:
+                sign_t = _real_arr(spec.sign)
+                sign_2d_t = (
+                    _real_arr(spec.sign_2d)
+                    if spec.sign_2d is not None
+                    else sign_t[:, None] * sign_t[None, :]
+                )
+                comp_tables.append(
+                    (
+                        spec.flip,
+                        spec.single_q,
+                        spec.single_sym,
+                        _idx_arr(spec.perm),
+                        sign_t,
+                        _cplx_arr(spec.phase),
+                        _cplx_arr(spec.phase_conj),
+                        sign_2d_t,
+                    )
+                )
+
+        diag_w_t = (
+            _real_arr(self._obs_diag_weights.T) if self._obs_diag_weights is not None else None
+        )
+        idx_arange_t = _idx_arr(np.arange(dim, dtype=np.intp)) if not self._obs_all_diag else None
+        offdiag_t = tuple(
+            (oi, _idx_arr(perm), _cplx_arr(wphase)) for oi, perm, wphase in self._obs_offdiag
+        )
+        neg_1j = ops.array(-1j)
+        pos_1j = ops.array(1j)
+        return comp_tables, diag_w_t, idx_arange_t, offdiag_t, neg_1j, pos_1j
+
+    def _advance_backend(self, rho, hamiltonian, rates, duration, prefix, ops, tables):
+        """Functional, autodiff-safe Strang splitting for Torch and JAX."""
+        comp_tables, _, _, _, neg_1j, pos_1j = tables
+        xp = ops.xp
+        is_torch = ops.backend == "torch"
+        n = self.num_qubits
+        dim = 1 << n
+        comps = self._components
+        m = len(comps)
+        if m == 0:
+            return rho
+
+        def _prep(comp, dt_val):
+            kind, index, _, scale = comp
+            if kind == "damping":
+                exposure = rates[..., index] * dt_val
+                return (
+                    (-xp.expm1(-exposure))[..., None, None, None, None],
+                    xp.exp(-exposure * 0.5)[..., None, None, None, None],
+                    xp.exp(-exposure)[..., None, None, None, None],
+                )
+            if kind == "pauli":
+                prob = -xp.expm1(-2 * rates[..., index] * (scale * scale) * dt_val) * 0.5
+                return (prob,)
+            angle = hamiltonian[..., index] * (scale * dt_val)
+            return (xp.cos(angle), xp.sin(angle))
+
+        def _apply(cur, comp, tbl, params):
+            kind = comp[0]
+            if kind == "damping":
+                q = comp[2]
+                left = 1 << q
+                right = 1 << (n - 1 - q)
+                prob, surv, decay = params
+                v = cur.reshape(prefix + (left, 2, right, left, 2, right))
+                v00 = v[..., :, 0, :, :, 0, :] + prob * v[..., :, 1, :, :, 1, :]
+                v01 = v[..., :, 0, :, :, 1, :] * surv
+                v10 = v[..., :, 1, :, :, 0, :] * surv
+                v11 = v[..., :, 1, :, :, 1, :] * decay
+                if is_torch:
+                    k0 = xp.stack((v00, v01), dim=-2)
+                    k1 = xp.stack((v10, v11), dim=-2)
+                    return xp.stack((k0, k1), dim=-5).reshape(prefix + (dim, dim))
+                k0 = xp.stack((v00, v01), axis=-2)
+                k1 = xp.stack((v10, v11), axis=-2)
+                return xp.stack((k0, k1), axis=-5).reshape(prefix + (dim, dim))
+
+            flip, single_q, single_sym, perm_t, sign_t, phase_t, phase_conj_t, sign_2d_t = tbl
+            if kind == "pauli":
+                (prob,) = params
+                p = prob[..., None, None]
+                if flip == 0:
+                    return cur * ((1 - p) + p * sign_2d_t)
+                if is_torch:
+                    both = xp.index_select(xp.index_select(cur, -2, perm_t), -1, perm_t) * sign_2d_t
+                else:
+                    both = xp.take(xp.take(cur, perm_t, axis=-2), perm_t, axis=-1) * sign_2d_t
+                return (1 - p) * cur + p * both
+
+            cos_a, sin_a = params
+            if flip == 0:
+                u = cos_a[..., None] + (neg_1j * sin_a[..., None]) * sign_t
+                return (u[..., :, None] * cur) * u.conj()[..., None, :]
+            c = cos_a[..., None, None]
+            ms = neg_1j * sin_a[..., None, None]
+            ps = pos_1j * sin_a[..., None, None]
+            if is_torch:
+                left_p = xp.index_select(cur, -2, perm_t) * phase_t[:, None]
+                tmp = c * cur + ms * left_p
+                right_p = xp.index_select(tmp, -1, perm_t) * phase_conj_t[None, :]
+            else:
+                left_p = xp.take(cur, perm_t, axis=-2) * phase_t[:, None]
+                tmp = c * cur + ms * left_p
+                right_p = xp.take(tmp, perm_t, axis=-1) * phase_conj_t[None, :]
+            return c * tmp + ps * right_p
+
+        if self._commuting:
+            for comp, tbl in zip(comps, comp_tables, strict=True):
+                rho = _apply(rho, comp, tbl, _prep(comp, duration))
+            return rho
+
+        dt = duration / self.substeps
+        dt_half = dt * 0.5
+        half_params = [_prep(comps[j], dt_half) for j in range(m - 1)]
+        last_params = _prep(comps[m - 1], dt)
+        first_full = _prep(comps[0], dt) if self.substeps > 1 else None
+
+        rho = _apply(rho, comps[0], comp_tables[0], half_params[0])
+        last_sub = self.substeps - 1
+        for s in range(self.substeps):
+            for j in range(1, m - 1):
+                rho = _apply(rho, comps[j], comp_tables[j], half_params[j])
+            rho = _apply(rho, comps[m - 1], comp_tables[m - 1], last_params)
+            for j in range(m - 2, 0, -1):
+                rho = _apply(rho, comps[j], comp_tables[j], half_params[j])
+            if s < last_sub:
+                rho = _apply(rho, comps[0], comp_tables[0], first_full)
+            else:
+                rho = _apply(rho, comps[0], comp_tables[0], half_params[0])
+        return rho
+
+    def _eval_observables_backend(self, rho, ops, tables):
+        """Evaluate all plan observables on a Torch/JAX density tensor (..., D, D)."""
+        _, diag_w_t, idx_arange_t, offdiag_t, _, _ = tables
+        xp = ops.xp
+        is_torch = ops.backend == "torch"
+        if self._obs_all_diag:
+            diag_rho = ops.real(
+                rho.diagonal(dim1=-2, dim2=-1) if is_torch else rho.diagonal(axis1=-2, axis2=-1)
+            )
+            return diag_rho @ diag_w_t
+        pieces = []
+        if diag_w_t is not None:
+            diag_rho = ops.real(
+                rho.diagonal(dim1=-2, dim2=-1) if is_torch else rho.diagonal(axis1=-2, axis2=-1)
+            )
+            diag_vals = diag_rho @ diag_w_t
+            for pos in range(len(self._obs_diag_idx)):
+                pieces.append(diag_vals[..., pos])
+        for _, perm_t, wphase_t in offdiag_t:
+            gathered = rho[..., perm_t, idx_arange_t] * wphase_t
+            val = ops.real(gathered.sum(dim=-1) if is_torch else gathered.sum(axis=-1))
+            pieces.append(val)
+        ordered = tuple(pieces[idx] for idx in self._obs_perm_order)
+        return xp.stack(ordered, dim=-1) if is_torch else xp.stack(ordered, axis=-1)
 
     def _advance(self, rho, hamiltonian, rates, duration, ops):
         if self._commuting:
@@ -487,18 +1074,59 @@ class LindbladPlan:
                 "Lindblad splitting bound exceeds tolerance; increase substeps.",
                 error=ResourceError,
             )
-        rho = self._state(state, prefix, ops) + marker[..., None]
-        dimension = 1 << self.num_qubits
+        rho = self._state(state, prefix, ops) + marker[..., None, None]
 
-        def step(current, h, r, dt, active):
-            updated = self._advance(current, h, r, dt, ops)
-            updated = ops.xp.where(active[..., None], updated, current)
-            output = _expectations_from_density(
-                updated.reshape(prefix + (dimension, dimension)),
-                self.observables,
-                self.num_qubits,
-                ops,
-            )
+        if backend == "numpy":
+            outputs = np.empty(prefix + (count, len(self.observables)), dtype=ops.real_dtype)
+            scratch = np.empty_like(rho)
+            tmp = np.empty_like(rho)
+            work = np.empty_like(rho) if prefix else None
+            for index in range(count):
+                act = active[..., index]
+                if not prefix:
+                    if bool(act):
+                        self._advance_numpy(
+                            rho,
+                            h[..., index, :],
+                            r[..., index, :],
+                            t[..., index],
+                            prefix,
+                            scratch,
+                            tmp,
+                        )
+                else:
+                    if bool(np.all(act)):
+                        self._advance_numpy(
+                            rho,
+                            h[..., index, :],
+                            r[..., index, :],
+                            t[..., index],
+                            prefix,
+                            scratch,
+                            tmp,
+                        )
+                    elif bool(np.any(act)):
+                        np.copyto(work, rho)
+                        self._advance_numpy(
+                            work,
+                            h[..., index, :],
+                            r[..., index, :],
+                            t[..., index],
+                            prefix,
+                            scratch,
+                            tmp,
+                        )
+                        np.copyto(rho, work, where=act[..., None, None])
+                outputs[..., index, :] = self._eval_observables_numpy(rho, prefix, ops.real_dtype)
+            rho = ops.check(rho, ops.xp.isfinite(rho), "Lindblad state exceeds finite precision.")
+            return LindbladResult(outputs, rho, error)
+
+        tables = self._prepare_backend_tables(ops)
+
+        def step(current, h_step, r_step, dt_step, active_step):
+            updated = self._advance_backend(current, h_step, r_step, dt_step, prefix, ops, tables)
+            updated = ops.xp.where(active_step[..., None, None], updated, current)
+            output = self._eval_observables_backend(updated, ops, tables)
             return updated, output
 
         if backend == "jax":
@@ -532,14 +1160,99 @@ class LindbladPlan:
                 else:
                     rho, output = step(*values)
                 outputs.append(output)
-            outputs = (
-                ops.xp.stack(tuple(outputs), dim=-2)
-                if backend == "torch"
-                else ops.xp.stack(tuple(outputs), axis=-2)
-            )
-        rho = rho.reshape(prefix + (dimension, dimension))
+            outputs = ops.xp.stack(tuple(outputs), dim=-2)
         rho = ops.check(rho, ops.xp.isfinite(rho), "Lindblad state exceeds finite precision.")
         return LindbladResult(outputs, rho, error)
+
+    def _liouvillian_action_fast(self, rho, h, r, *, hermitian=True):
+        dim = 1 << self.num_qubits
+        out = np.zeros((dim, dim), dtype=np.complex128)
+        n = self.num_qubits
+        for comp, spec in zip(self._components, self._comp_specs, strict=True):
+            kind, index, payload, scale = comp
+            if kind == "hamiltonian":
+                w = float(h[index]) * float(scale)
+                if w == 0.0:
+                    continue
+                if spec.flip == 0:
+                    left_p = spec.sign[:, None] * rho
+                else:
+                    left_p = spec.phase[:, None] * rho[spec.perm, :]
+                term = (-1j * w) * left_p
+                out += term
+                if hermitian:
+                    out += term.conj().T
+                elif spec.flip == 0:
+                    out += (1j * w) * (rho * spec.sign[None, :])
+                else:
+                    out += (1j * w) * (rho[:, spec.perm] * spec.phase_conj[None, :])
+            elif kind == "pauli":
+                rate = float(r[index]) * float(scale * scale)
+                if rate == 0.0:
+                    continue
+                if spec.flip == 0:
+                    if spec.anti_mask is not None:
+                        out[spec.anti_mask] -= (2.0 * rate) * rho[spec.anti_mask]
+                    else:
+                        s2 = spec.sign[:, None] * spec.sign[None, :]
+                        out += rate * (s2 * rho - rho)
+                else:
+                    both = rho[spec.perm, :][:, spec.perm]
+                    if spec.sign_2d is not None:
+                        out += rate * (spec.sign_2d * both - rho)
+                    else:
+                        out += rate * ((spec.sign[:, None] * both) * spec.sign[None, :] - rho)
+            else:
+                rate = float(r[index])
+                if rate == 0.0:
+                    continue
+                left = 1 << payload
+                right = 1 << (n - 1 - payload)
+                vr = rho.reshape(left, 2, right, left, 2, right)
+                vo = out.reshape(left, 2, right, left, 2, right)
+                v11 = vr[:, 1, :, :, 1, :]
+                vo[:, 0, :, :, 0, :] += rate * v11
+                vo[:, 1, :, :, 1, :] -= rate * v11
+                vo[:, 0, :, :, 1, :] -= (0.5 * rate) * vr[:, 0, :, :, 1, :]
+                vo[:, 1, :, :, 0, :] -= (0.5 * rate) * vr[:, 1, :, :, 0, :]
+        return out
+
+    def liouvillian_action(self, rho, coefficients, rates, *, hermitian=True):
+        """Matrix-free action L(rho) of this plan's generator on a density matrix (D, D)."""
+        dim = 1 << self.num_qubits
+        rho = np.asarray(rho, dtype=np.complex128)
+        if rho.shape != (dim, dim):
+            raise ValidationError("rho must have shape (2**n, 2**n).")
+        h = np.asarray(coefficients, dtype=np.float64).reshape(-1)
+        r = np.asarray(rates, dtype=np.float64).reshape(-1)
+        if h.shape[0] != len(self.hamiltonians) or r.shape[0] != self.num_rates:
+            raise ValidationError("coefficients and rates must match plan generator counts.")
+        if np.any(r < 0):
+            raise ValidationError("Lindblad rates must be nonnegative.")
+        return self._liouvillian_action_fast(rho, h, r, hermitian=hermitian)
+
+    def steady_state(self, coefficients, rates, *, tol=1e-12, maxiter=500, restart=None):
+        """Find the steady-state density matrix L(rho) = 0, Tr(rho) = 1 without dense
+        superoperators.
+        """
+        dim = 1 << self.num_qubits
+        h = np.asarray(coefficients, dtype=np.float64).reshape(-1)
+        r = np.asarray(rates, dtype=np.float64).reshape(-1)
+        if h.shape[0] != len(self.hamiltonians) or r.shape[0] != self.num_rates:
+            raise ValidationError("coefficients and rates must match plan generator counts.")
+        if np.any(r < 0):
+            raise ValidationError("Lindblad rates must be nonnegative.")
+
+        scale = float(np.sum(np.abs(h)) + np.sum(r))
+        alpha = max(1.0, scale)
+        return _solve_hermitian_steady_state(
+            dim,
+            lambda rho: self._liouvillian_action_fast(rho, h, r, hermitian=True),
+            alpha=alpha,
+            tol=tol,
+            maxiter=maxiter,
+            restart=restart,
+        )
 
     def torch_layer(self, input_features, **options):
         from .interfaces._torch_lindblad import LindbladLayer
@@ -550,3 +1263,228 @@ class LindbladPlan:
         from .interfaces._flax_lindblad import LindbladLayer
 
         return LindbladLayer(self, **options)
+
+
+# ---------------------------------------------------------------------------
+# General Matrix-Free Lindblad Master Equation Integrators & Steady-State
+# ---------------------------------------------------------------------------
+
+
+def _prepare_jump_stacks(jump_ops, rates, dim):
+    """Stack jump operators weighted by sqrt(gamma_k) into contiguous 3D batches (K, D, D)."""
+    if not jump_ops:
+        return None, None
+    ops_list = [np.asarray(op, dtype=np.complex128) for op in jump_ops]
+    if any(op.shape != (dim, dim) for op in ops_list):
+        raise ValidationError("All jump operators must match Hamiltonian dimension.")
+    k = len(ops_list)
+    if rates is None:
+        r = np.ones(k, dtype=np.float64)
+    else:
+        r = np.asarray(rates, dtype=np.float64).reshape(-1)
+        if r.shape[0] != k:
+            raise ValidationError("rates length must match number of jump_ops.")
+        if np.any(r < 0):
+            raise ValidationError("Lindblad rates must be nonnegative.")
+    sqrt_r = np.sqrt(r)
+    l_stack = np.empty((k, dim, dim), dtype=np.complex128)
+    for idx, (sr, op) in enumerate(zip(sqrt_r, ops_list, strict=True)):
+        l_stack[idx] = sr * op
+    l_dag_stack = np.ascontiguousarray(l_stack.conj().transpose(0, 2, 1))
+    return l_stack, l_dag_stack
+
+
+def effective_hamiltonian(hamiltonian, jump_ops=(), rates=None):
+    """Precompute H_eff = H - (i / 2) sum_k gamma_k L_k^dag L_k."""
+    h = np.asarray(hamiltonian, dtype=np.complex128)
+    if h.ndim != 2 or h.shape[0] != h.shape[1]:
+        raise ValidationError("Hamiltonian must be a square 2D matrix.")
+    dim = h.shape[0]
+    if not jump_ops:
+        return h.copy()
+    l_stack, _ = _prepare_jump_stacks(jump_ops, rates, dim)
+    return h - 0.5j * np.einsum("kji,kjl->il", l_stack.conj(), l_stack)
+
+
+def _lindblad_rhs_prepped(rho, neg_i_heff, l_stack, l_dag_stack, *, hermitian=True):
+    """Evaluate L(rho) using H_eff symmetry and batched 3D jump-operator contractions."""
+    a = neg_i_heff @ rho
+    if hermitian:
+        out = a + a.conj().T
+    else:
+        out = a + rho @ neg_i_heff.conj().T
+    if l_stack is not None:
+        tmp = np.matmul(l_stack, rho)
+        out += np.matmul(tmp, l_dag_stack).sum(axis=0)
+    return out
+
+
+def lindblad_rhs(
+    rho,
+    hamiltonian,
+    jump_ops=(),
+    rates=None,
+    *,
+    h_eff=None,
+    hermitian=True,
+):
+    """Evaluate L(rho) = -i(H_eff rho - rho H_eff^dag) + sum_k gamma_k L_k rho L_k^dag."""
+    rho = np.asarray(rho, dtype=np.complex128)
+    dim = rho.shape[0]
+    if rho.shape != (dim, dim):
+        raise ValidationError("rho must be a square 2D matrix.")
+    l_stack, l_dag_stack = _prepare_jump_stacks(jump_ops, rates, dim)
+    if h_eff is None:
+        h = np.asarray(hamiltonian, dtype=np.complex128)
+        if h.shape != (dim, dim):
+            raise ValidationError("Hamiltonian must match rho dimension.")
+        h_eff = (
+            h if l_stack is None else (h - 0.5j * np.einsum("kji,kjl->il", l_stack.conj(), l_stack))
+        )
+    else:
+        h_eff = np.asarray(h_eff, dtype=np.complex128)
+    return _lindblad_rhs_prepped(rho, -1j * h_eff, l_stack, l_dag_stack, hermitian=hermitian)
+
+
+def lindblad_rk4(
+    rho0,
+    hamiltonian,
+    jump_ops=(),
+    rates=None,
+    *,
+    dt,
+    steps,
+    return_trajectory=False,
+):
+    """Integrate d rho / dt = L(rho) with 4th-order Runge-Kutta using H_eff symmetry."""
+    rho = np.array(rho0, dtype=np.complex128, copy=True)
+    dim = rho.shape[0]
+    if rho.shape != (dim, dim):
+        raise ValidationError("rho0 must be a square 2D matrix.")
+    dt = float(dt)
+    steps = integer(steps, "steps", 1)
+    h = np.asarray(hamiltonian, dtype=np.complex128)
+    if h.shape != (dim, dim):
+        raise ValidationError("Hamiltonian must match rho0 dimension.")
+    l_stack, l_dag_stack = _prepare_jump_stacks(jump_ops, rates, dim)
+    h_eff = h if l_stack is None else (h - 0.5j * np.einsum("kji,kjl->il", l_stack.conj(), l_stack))
+    neg_i_heff = np.ascontiguousarray(-1j * h_eff)
+
+    if return_trajectory:
+        traj = np.empty((steps + 1, dim, dim), dtype=np.complex128)
+        traj[0] = rho
+
+    half_dt = 0.5 * dt
+    sixth_dt = dt / 6.0
+    for step_idx in range(steps):
+        k1 = _lindblad_rhs_prepped(rho, neg_i_heff, l_stack, l_dag_stack, hermitian=True)
+        k2 = _lindblad_rhs_prepped(
+            rho + half_dt * k1, neg_i_heff, l_stack, l_dag_stack, hermitian=True
+        )
+        k3 = _lindblad_rhs_prepped(
+            rho + half_dt * k2, neg_i_heff, l_stack, l_dag_stack, hermitian=True
+        )
+        k4 = _lindblad_rhs_prepped(rho + dt * k3, neg_i_heff, l_stack, l_dag_stack, hermitian=True)
+        rho = rho + sixth_dt * (k1 + 2.0 * (k2 + k3) + k4)
+        rho = 0.5 * (rho + rho.conj().T)
+        if return_trajectory:
+            traj[step_idx + 1] = rho
+
+    return traj if return_trajectory else rho
+
+
+_SQRT_2 = math.sqrt(2.0)
+_INV_SQRT_2 = math.sqrt(0.5)
+
+
+def _pack_hermitian(mat, triu_r, triu_c, inv_sqrt2=_SQRT_2):
+    """Isometrically pack a Hermitian (D, D) matrix into a real vector of length D^2."""
+    d = mat.shape[0]
+    out = np.empty(d * d, dtype=np.float64)
+    out[:d] = np.diagonal(mat).real
+    upper = mat[triu_r, triu_c]
+    n_upper = triu_r.shape[0]
+    out[d : d + n_upper] = inv_sqrt2 * upper.real
+    out[d + n_upper :] = inv_sqrt2 * upper.imag
+    return out
+
+
+def _unpack_hermitian(vec, d, triu_r, triu_c, scale=_INV_SQRT_2):
+    """Unpack a real vector of length D^2 into a Hermitian (D, D) complex128 matrix."""
+    mat = np.zeros((d, d), dtype=np.complex128)
+    idx = np.arange(d)
+    mat[idx, idx] = vec[:d]
+    n_upper = triu_r.shape[0]
+    upper = scale * (vec[d : d + n_upper] + 1j * vec[d + n_upper :])
+    mat[triu_r, triu_c] = upper
+    mat[triu_c, triu_r] = upper.conj()
+    return mat
+
+
+def _solve_hermitian_steady_state(
+    dim, action_fn, *, alpha=1.0, tol=1e-12, maxiter=500, restart=None
+):
+    """Solve L(rho) + alpha * Tr(rho) * (I / D) = alpha * (I / D) in the real Hermitian subspace."""
+    from scipy.sparse.linalg import LinearOperator, gmres
+
+    triu_r, triu_c = np.triu_indices(dim, k=1)
+    n_vec = dim * dim
+    eye_scale = alpha / dim
+    rhs_mat = np.eye(dim, dtype=np.complex128) * eye_scale
+    rhs_vec = _pack_hermitian(rhs_mat, triu_r, triu_c)
+    x0 = _pack_hermitian(np.eye(dim, dtype=np.complex128) / dim, triu_r, triu_c)
+
+    diag_idx = np.arange(dim)
+
+    def matvec(x):
+        rho = _unpack_hermitian(x, dim, triu_r, triu_c)
+        res = action_fn(rho)
+        tr = float(np.trace(rho).real)
+        res[diag_idx, diag_idx] += eye_scale * tr
+        return _pack_hermitian(res, triu_r, triu_c)
+
+    linop = LinearOperator((n_vec, n_vec), matvec=matvec, dtype=np.float64)
+    if restart is None:
+        restart = min(n_vec, 100)
+    sol, info = gmres(linop, rhs_vec, x0=x0, rtol=tol, atol=0.0, restart=restart, maxiter=maxiter)
+    if info != 0:
+        raise RuntimeError(
+            f"GMRES did not converge in lindblad_steady_state "
+            f"(info={info}, maxiter={maxiter}, tol={tol})."
+        )
+    rho_ss = _unpack_hermitian(sol, dim, triu_r, triu_c)
+    rho_ss = 0.5 * (rho_ss + rho_ss.conj().T)
+    tr = float(np.trace(rho_ss).real)
+    if abs(tr) > 0:
+        rho_ss /= tr
+    return rho_ss
+
+
+def lindblad_steady_state(
+    hamiltonian,
+    jump_ops=(),
+    rates=None,
+    *,
+    tol=1e-12,
+    maxiter=500,
+    restart=None,
+):
+    """Solve for the steady state L(rho_ss) = 0, Tr(rho_ss) = 1 matrix-free via real Hermitian
+    GMRES.
+    """
+    h = np.asarray(hamiltonian, dtype=np.complex128)
+    if h.ndim != 2 or h.shape[0] != h.shape[1]:
+        raise ValidationError("Hamiltonian must be a square 2D matrix.")
+    dim = h.shape[0]
+    l_stack, l_dag_stack = _prepare_jump_stacks(jump_ops, rates, dim)
+    h_eff = h if l_stack is None else (h - 0.5j * np.einsum("kji,kjl->il", l_stack.conj(), l_stack))
+    neg_i_heff = np.ascontiguousarray(-1j * h_eff)
+    alpha = max(1.0, float(np.linalg.norm(h_eff, ord="fro")))
+    return _solve_hermitian_steady_state(
+        dim,
+        lambda rho: _lindblad_rhs_prepped(rho, neg_i_heff, l_stack, l_dag_stack, hermitian=True),
+        alpha=alpha,
+        tol=tol,
+        maxiter=maxiter,
+        restart=restart,
+    )

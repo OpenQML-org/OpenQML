@@ -5,6 +5,11 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+try:
+    from scipy.linalg import svd as _SCIPY_SVD
+except ImportError:  # pragma: no cover
+    _SCIPY_SVD = None
+
 from ..compute.kernel import get_compute_kernel
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.compiler import _check_circuit_limits
@@ -37,7 +42,7 @@ _NATIVE_QR_MAX_BOND = 16
 
 
 def _apply_1q_site(site: np.ndarray, matrix: np.ndarray, *, in_place: bool = True) -> np.ndarray:
-    "Apply a 2x2 operator to an MPS site tensor (chi_L, 2, chi_R) via C99 SIMD or fallback einsum."
+    "Apply a 2x2 operator to an MPS site tensor (chi_L, 2, chi_R) via C99 SIMD or BLAS matmul."
     if _MPS_1Q_C is not None and isinstance(site, np.ndarray) and site.dtype == np.complex128:
         work = (
             site
@@ -47,6 +52,12 @@ def _apply_1q_site(site: np.ndarray, matrix: np.ndarray, *, in_place: bool = Tru
         mat_c = np.ascontiguousarray(matrix, dtype=np.complex128)
         _MPS_1Q_C(work, mat_c, True)
         return work
+    if isinstance(site, np.ndarray) and isinstance(matrix, np.ndarray):
+        kernel = get_compute_kernel()
+        if kernel.policy.max_memory_mb is not None:
+            kernel._workspace((matrix, site), site.shape)
+        # (2, 2) @ (chi_L, 2, chi_R) -> (chi_L, 2, chi_R) via zero-copy batched BLAS matmul.
+        return np.matmul(matrix, site)
     return get_compute_kernel().einsum("st,atb->asb", matrix, site)
 
 
@@ -66,6 +77,22 @@ def _contract_2q_block(left: np.ndarray, right: np.ndarray, matrix: np.ndarray) 
         out = np.empty((rows, columns), dtype=np.complex128)
         _MPS_2Q_C(left_c, right_c, mat_c, out, True)
         return out
+    if (
+        isinstance(left, np.ndarray)
+        and isinstance(right, np.ndarray)
+        and isinstance(matrix, np.ndarray)
+    ):
+        kernel = get_compute_kernel()
+        if kernel.policy.max_memory_mb is not None:
+            kernel._workspace((left, right, matrix), (rows, columns))
+        chi_l, _, chi_m = left.shape
+        chi_r = right.shape[2]
+        # Contiguous ZGEMM: (chi_l*2, chi_m) @ (chi_m, 2*chi_r) -> (chi_l, 4, chi_r),
+        # then batched 4x4 gate application (4, 4) @ (chi_l, 4, chi_r) -> (2*chi_l, 2*chi_r).
+        theta = (left.reshape(chi_l * 2, chi_m) @ right.reshape(chi_m, 2 * chi_r)).reshape(
+            chi_l, 4, chi_r
+        )
+        return np.matmul(matrix, theta).reshape(rows, columns)
     block = get_compute_kernel().einsum("asb,btc->astc", left, right)
     transformed = get_compute_kernel().einsum("uvst,astc->auvc", matrix.reshape(2, 2, 2, 2), block)
     return transformed.reshape(rows, columns)
@@ -209,7 +236,114 @@ def _layout(circuit, max_bond_dimension, max_work, *, truncate=False, initial_or
     }, "Routed MPS tensor shapes and workspace admitted."
 
 
-def _two_site(sites, qubits, matrix, max_bond, tolerance):
+def _svd_gesdd(block: np.ndarray, *, recompute=None):
+    """Fast LAPACK gesdd SVD with automatic gesvd fallback on convergence failure."""
+    rows, columns = block.shape
+    min_dim = min(rows, columns)
+    if _SCIPY_SVD is not None and min_dim >= 32:
+        try:
+            return _SCIPY_SVD(
+                block,
+                full_matrices=False,
+                check_finite=False,
+                overwrite_a=True,
+                lapack_driver="gesdd",
+            )
+        except np.linalg.LinAlgError:
+            try:
+                fresh = recompute() if recompute is not None else block
+                return _SCIPY_SVD(
+                    fresh,
+                    full_matrices=False,
+                    check_finite=False,
+                    overwrite_a=True,
+                    lapack_driver="gesvd",
+                )
+            except Exception as inner_exc:
+                raise NumericalError(
+                    "Singular-value decomposition did not converge."
+                ) from inner_exc
+    try:
+        return np.linalg.svd(block, full_matrices=False)
+    except np.linalg.LinAlgError as exc:
+        if _SCIPY_SVD is not None:
+            try:
+                return _SCIPY_SVD(
+                    block,
+                    full_matrices=False,
+                    check_finite=False,
+                    overwrite_a=False,
+                    lapack_driver="gesvd",
+                )
+            except Exception:
+                pass
+        raise NumericalError("Singular-value decomposition did not converge.") from exc
+
+
+def _hmt_qb_svd(
+    block: np.ndarray,
+    max_bond: int,
+    tolerance: float | None,
+    *,
+    oversample: int = 12,
+    n_iter: int = 1,
+):
+    """Deterministic Halko-Martinsson-Tropp QB-SVD with exact Frobenius residual verification.
+
+    Returns ``(u, kept_singular, vh, discarded, size)`` when the verified range residual
+    guarantees exact truncation accounting, or ``None`` to fall back to exact LAPACK gesdd.
+    """
+    rows, columns = block.shape
+    min_dim = min(rows, columns)
+    ell = min(min_dim, max_bond + oversample)
+    if ell >= min_dim:
+        return None
+    total_weight = float(np.vdot(block, block).real)
+    if not math.isfinite(total_weight) or total_weight <= 0.0:
+        return None
+
+    rng = np.random.default_rng(0)
+    if np.iscomplexobj(block):
+        omega = rng.standard_normal((columns, ell)) + 1j * rng.standard_normal((columns, ell))
+    else:
+        omega = rng.standard_normal((columns, ell))
+
+    # Randomized range finder with subspace power iterations.
+    q, _ = np.linalg.qr(block @ omega, mode="reduced")
+    for _ in range(n_iter):
+        z, _ = np.linalg.qr(block.conj().T @ q, mode="reduced")
+        q, _ = np.linalg.qr(block @ z, mode="reduced")
+
+    b_proj = q.conj().T @ block
+    u_b, singular, vh = _svd_gesdd(b_proj)
+    captured = float(np.dot(singular, singular))
+    residual_weight = max(0.0, total_weight - captured)
+
+    # Verify sketch captured all significant spectrum; otherwise fall back to exact SVD.
+    if tolerance is not None and tolerance > 0.0 and residual_weight > tolerance * total_weight:
+        return None
+    eps_floor = 64.0 * np.finfo(np.float64).eps * total_weight
+    if max_bond < len(singular) and residual_weight > eps_floor:
+        boundary_sq = float(singular[max_bond - 1] * singular[max_bond - 1])
+        if boundary_sq > 0.0 and residual_weight > 0.5 * boundary_sq:
+            return None
+
+    # Tail weights include the exact orthogonal complement weight ||M - Q B||_F^2.
+    tail = np.cumsum(np.square(singular[::-1])) + residual_weight
+    drop = (
+        0
+        if tolerance is None
+        else int(np.searchsorted(tail, tolerance * total_weight, side="right"))
+    )
+    size = min(max_bond, max(1, len(singular) - drop))
+    kept = singular[:size]
+    kept_weight = float(np.dot(kept, kept))
+    discarded = min(1.0, max(0.0, (total_weight - kept_weight) / total_weight))
+    u = q @ u_b[:, :size]
+    return u, kept, vh[:size, :], discarded, size
+
+
+def _two_site(sites, qubits, matrix, max_bond, tolerance, *, center_left: bool = False):
     a, b = sorted(qubits)
     if qubits[0] != a:
         matrix = matrix.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
@@ -217,44 +351,82 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance):
     rows, columns = 2 * left.shape[0], 2 * right.shape[2]
     block = _contract_2q_block(left, right, matrix)
     kernel = get_compute_kernel()
-    if tolerance is None and min(rows, columns) <= max_bond:
-        size = min(rows, columns)
-        kernel._workspace((block,), ((rows + columns) * size,))
-        block = kernel.finite(block)
-        if rows <= columns:
-            # The left space fits on the bond: I @ block is already left-isometric.
-            u, remainder = np.eye(rows, dtype=block.dtype), block
+    min_dim = min(rows, columns)
+    if tolerance is None and min_dim <= max_bond:
+        size = min_dim
+        if kernel.policy.max_memory_mb is not None:
+            kernel._workspace((block,), ((rows + columns) * size,))
+        if not np.isfinite(block).all():
+            raise NumericalError("Compute input or result is not finite.")
+        if not center_left:
+            if rows <= columns:
+                # The left space fits on the bond: I @ block is already left-isometric.
+                u, remainder = np.eye(rows, dtype=block.dtype), block
+            else:
+                try:
+                    u, remainder = np.linalg.qr(block, mode="reduced")
+                except np.linalg.LinAlgError as exc:
+                    raise NumericalError("MPS QR decomposition did not converge.") from exc
         else:
-            try:
-                u, remainder = np.linalg.qr(block, mode="reduced")
-            except np.linalg.LinAlgError as exc:
-                raise NumericalError("MPS QR decomposition did not converge.") from exc
+            if columns <= rows:
+                u, remainder = block, np.eye(columns, dtype=block.dtype)
+            else:
+                try:
+                    q, r = np.linalg.qr(block.T, mode="reduced")
+                except np.linalg.LinAlgError as exc:
+                    raise NumericalError("MPS QR decomposition did not converge.") from exc
+                u, remainder = r.T, q.T
         discarded = 0.0
     else:
-        u, singular, vh = kernel.svd(block, full_matrices=False)
-        tail = np.cumsum(np.square(singular[::-1]))
-        total_weight = float(tail[-1]) if tail.size > 0 else 0.0
-        if not math.isfinite(total_weight) or total_weight <= 0.0:
-            raise NumericalError("MPS SVD singular values collapsed to non-finite or zero norm.")
-        drop = (
-            0
-            if tolerance is None
-            else int(np.searchsorted(tail, tolerance * total_weight, side="right"))
-        )
-        size = min(max_bond, max(1, len(singular) - drop))
-        discarded = (
-            min(1.0, float(tail[len(singular) - size - 1]) / total_weight)
-            if size < len(singular)
-            else 0.0
-        )
-        u = u[:, :size]
-        kept = singular[:size]
+        if kernel.policy.max_memory_mb is not None:
+            kernel._workspace((block,), ((rows + columns + 1) * min_dim,))
+        if not np.isfinite(block).all():
+            raise NumericalError("Compute input or result is not finite.")
+        hmt_res = None
+        if min_dim >= 48 and max_bond <= min_dim // 3:
+            hmt_res = _hmt_qb_svd(block, max_bond, tolerance)
+        elif min_dim >= 96 and max_bond <= min_dim // 2 and tolerance == 0.0:
+            hmt_res = _hmt_qb_svd(block, max_bond, tolerance)
+
+        if hmt_res is not None:
+            u, kept, vh_kept, discarded, size = hmt_res
+        else:
+            u_full, singular, vh_full = _svd_gesdd(
+                block,
+                recompute=lambda: _contract_2q_block(left, right, matrix),
+            )
+            tail = np.cumsum(np.square(singular[::-1]))
+            total_weight = float(tail[-1]) if tail.size > 0 else 0.0
+            if not math.isfinite(total_weight) or total_weight <= 0.0:
+                raise NumericalError(
+                    "MPS SVD singular values collapsed to non-finite or zero norm."
+                )
+            drop = (
+                0
+                if tolerance is None
+                else int(np.searchsorted(tail, tolerance * total_weight, side="right"))
+            )
+            size = min(max_bond, max(1, len(singular) - drop))
+            discarded = (
+                min(1.0, float(tail[len(singular) - size - 1]) / total_weight)
+                if size < len(singular)
+                else 0.0
+            )
+            u = u_full[:, :size]
+            kept = singular[:size]
+            vh_kept = vh_full[:size, :]
+
         kept_norm = float(np.linalg.norm(kept))
         if not math.isfinite(kept_norm) or kept_norm <= 0.0:
             raise NumericalError("MPS SVD singular values collapsed to non-finite or zero norm.")
-        remainder = (kept / kept_norm)[:, None] * vh[:size]
-    sites[a] = u.reshape(left.shape[0], 2, size)
-    sites[b] = remainder.reshape(size, 2, right.shape[2])
+        scaled = kept / kept_norm
+        if center_left:
+            u = u * scaled[None, :]
+            remainder = vh_kept
+        else:
+            remainder = scaled[:, None] * vh_kept
+    sites[a] = np.ascontiguousarray(u).reshape(left.shape[0], 2, size)
+    sites[b] = np.ascontiguousarray(remainder).reshape(size, 2, right.shape[2])
     return discarded, size
 
 
@@ -265,7 +437,14 @@ def _move_center(sites, center, target):
         cur = sites[center]
         nxt = sites[center + 1]
         left, _, right = cur.shape
-        if (
+        if 2 * left <= right:
+            # Left index space already fits on the bond: I is left-isometric without QR.
+            k = 2 * left
+            sites[center] = np.eye(k, dtype=cur.dtype).reshape(left, 2, k)
+            sites[center + 1] = (cur.reshape(k, right) @ nxt.reshape(right, -1)).reshape(
+                k, 2, nxt.shape[2]
+            )
+        elif (
             move_c is not None
             and isinstance(cur, np.ndarray)
             and isinstance(nxt, np.ndarray)
@@ -282,16 +461,23 @@ def _move_center(sites, center, target):
             sites[center] = out_cur
             sites[center + 1] = out_nxt
         else:
-            q, r = np.linalg.qr(cur.reshape(2 * left, right))
+            q, r = np.linalg.qr(cur.reshape(2 * left, right), mode="reduced")
             k = q.shape[1]
-            sites[center] = q.reshape(left, 2, k)
+            sites[center] = np.ascontiguousarray(q).reshape(left, 2, k)
             sites[center + 1] = (r @ nxt.reshape(right, -1)).reshape(k, 2, nxt.shape[2])
         center += 1
     while center > target:
         cur = sites[center]
         prv = sites[center - 1]
         left, _, right = cur.shape
-        if (
+        if 2 * right <= left:
+            # Right index space already fits on the bond: I is right-isometric without QR.
+            k = 2 * right
+            sites[center] = np.eye(k, dtype=cur.dtype).reshape(k, 2, right)
+            sites[center - 1] = (prv.reshape(-1, left) @ cur.reshape(left, k)).reshape(
+                prv.shape[0], 2, k
+            )
+        elif (
             move_c is not None
             and isinstance(cur, np.ndarray)
             and isinstance(prv, np.ndarray)
@@ -308,11 +494,19 @@ def _move_center(sites, center, target):
             sites[center] = out_cur
             sites[center - 1] = out_prv
         else:
-            q, r = np.linalg.qr(cur.reshape(left, 2 * right).T)
+            q, r = np.linalg.qr(cur.reshape(left, 2 * right).T, mode="reduced")
             k = q.shape[1]
-            sites[center] = q.T.reshape(k, 2, right)
+            sites[center] = np.ascontiguousarray(q.T).reshape(k, 2, right)
             sites[center - 1] = (prv.reshape(-1, left) @ r.T).reshape(prv.shape[0], 2, k)
         center -= 1
+
+
+def _shift_center_to_pair(sites, center: int, a: int, b: int) -> None:
+    """Shift orthogonality center into {a, b} with minimal QR steps."""
+    if center < a:
+        _move_center(sites, center, a)
+    elif center > b:
+        _move_center(sites, center, b)
 
 
 @dataclass(frozen=True)
@@ -461,8 +655,9 @@ class MPSBackend:
                 sites[q] = _apply_1q_site(sites[q], matrix, in_place=True)
             else:
                 if tolerance is not None:
-                    _move_center(sites, center, min(wires))
-                    center = min(wires) + 1
+                    a_w = min(wires)
+                    _shift_center_to_pair(sites, center, a_w, a_w + 1)
+                    center = a_w + 1
                 cutoff = (
                     min(tolerance, controller.cutoff()) if controller is not None else tolerance
                 )
@@ -683,8 +878,9 @@ def mps_entanglement_report(
             sites[q] = _apply_1q_site(sites[q], matrix, in_place=True)
         else:
             if tolerance is not None:
-                _move_center(sites, center, min(wires))
-                center = min(wires) + 1
+                a_w = min(wires)
+                _shift_center_to_pair(sites, center, a_w, a_w + 1)
+                center = a_w + 1
             weight, size = _two_site(sites, wires, matrix, mps.max_bond_dimension, tolerance)
             if weight > 0.0:
                 discarded_weights.append(float(min(max(weight, 0.0), 1.0)))
@@ -733,9 +929,12 @@ def mps_entanglement_report(
                 )
             )
             # Advance orthogonality center from c-1 to c
-            sites[c - 1] = u.reshape(chi_l, phys, len(s_arr))
+            sites[c - 1] = np.ascontiguousarray(u).reshape(chi_l, phys, len(s_arr))
             svh = s_arr[:, None] * vh
-            sites[c] = kernel.einsum("ab,btd->atd", svh, sites[c])
+            nxt_c = sites[c]
+            sites[c] = (svh @ nxt_c.reshape(svh.shape[1], -1)).reshape(
+                svh.shape[0], phys, nxt_c.shape[2]
+            )
 
     # Fidelity bounds
     if any(w >= 1.0 for w in discarded_weights):
@@ -955,9 +1154,11 @@ def _mps_inner_product(bra_sites: list[np.ndarray], ket_sites: list[np.ndarray])
         return complex(_MPS_OVERLAP_C(bra_c, ket_c, True))
     env = np.ones((1, 1), dtype=np.complex128)
     for b, k in zip(bra_sites, ket_sites, strict=False):
-        # env[a, c] * conj(b[a, s, a']) * k[c, s, c'] -> env[a', c']
-        tmp = np.tensordot(env, np.conj(b), axes=([0], [0]))  # (c, s, a')
-        env = np.tensordot(tmp, k, axes=([0, 1], [0, 1]))  # (a', c')
+        bl, _, br = b.shape
+        kl, _, kr = k.shape
+        # Contiguous BLAS GEMM: env[a, c] * conj(b[a, s, a']) * k[c, s, c'] -> env[a', c']
+        tmp = (env.T @ np.conj(b).reshape(bl, 2 * br)).reshape(kl * 2, br)
+        env = tmp.T @ k.reshape(kl * 2, kr)
     return complex(env[0, 0])
 
 
@@ -991,37 +1192,50 @@ def _mps_local_matrix_element(
         q = wires[0]
         env = np.ones((1, 1), dtype=np.complex128)
         for idx, (b, k) in enumerate(zip(bra_sites, ket_sites, strict=False)):
-            k_eff = np.einsum("st,atb->asb", op_matrix, k) if idx == q else k
-            tmp = np.tensordot(env, np.conj(b), axes=([0], [0]))
-            env = np.tensordot(tmp, k_eff, axes=([0, 1], [0, 1]))
+            k_eff = _apply_1q_site(k, op_matrix, in_place=False) if idx == q else k
+            bl, _, br = b.shape
+            kl, _, kr = k_eff.shape
+            tmp = (env.T @ np.conj(b).reshape(bl, 2 * br)).reshape(kl * 2, br)
+            env = tmp.T @ k_eff.reshape(kl * 2, kr)
         return complex(env[0, 0])
 
     a, b_wire = sorted(wires)
     mat = op_matrix
     if wires[0] != a:
         mat = mat.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
-    mat4 = mat.reshape(2, 2, 2, 2)
 
     n = len(bra_sites)
     # Contract left of a
     left_env = np.ones((1, 1), dtype=np.complex128)
     for idx in range(a):
-        tmp = np.tensordot(left_env, np.conj(bra_sites[idx]), axes=([0], [0]))
-        left_env = np.tensordot(tmp, ket_sites[idx], axes=([0, 1], [0, 1]))
+        b_s, k_s = bra_sites[idx], ket_sites[idx]
+        bl, _, br = b_s.shape
+        kl, _, kr = k_s.shape
+        tmp = (left_env.T @ np.conj(b_s).reshape(bl, 2 * br)).reshape(kl * 2, br)
+        left_env = tmp.T @ k_s.reshape(kl * 2, kr)
 
     # Contract right of b_wire
     right_env = np.ones((1, 1), dtype=np.complex128)
     for idx in range(n - 1, b_wire, -1):
-        tmp = np.tensordot(np.conj(bra_sites[idx]), right_env, axes=([2], [0]))  # (a, s, c')
-        right_env = np.tensordot(tmp, ket_sites[idx], axes=([1, 2], [1, 2]))  # (a, c)
+        b_s, k_s = bra_sites[idx], ket_sites[idx]
+        bl, _, br = b_s.shape
+        kl, _, kr = k_s.shape
+        tmp = (np.conj(b_s).reshape(bl * 2, br) @ right_env).reshape(bl, 2 * kr)
+        right_env = tmp @ k_s.reshape(kl, 2 * kr).T
 
-    # Contract two-site block (a, b_wire = a + 1)
-    ket_block = np.einsum("asb,btc->astc", ket_sites[a], ket_sites[b_wire])
-    ket_op = np.einsum("uvst,astc->auvc", mat4, ket_block)
-    bra_block = np.einsum("asb,btc->astc", np.conj(bra_sites[a]), np.conj(bra_sites[b_wire]))
-    # left_env[al, cl] * bra_block[al, u, v, ar] * ket_op[cl, u, v, cr] * right_env[ar, cr]
-    t1 = np.tensordot(left_env, bra_block, axes=([0], [0]))  # (cl, u, v, ar)
-    t2 = np.tensordot(t1, ket_op, axes=([0, 1, 2], [0, 1, 2]))  # (ar, cr)
+    # Contract two-site block (a, b_wire = a + 1) via contiguous BLAS GEMM
+    ba, bb = bra_sites[a], bra_sites[b_wire]
+    ka, kb = ket_sites[a], ket_sites[b_wire]
+    al, _, am = ba.shape
+    ar = bb.shape[2]
+    cl, _, _ = ka.shape
+    cr = kb.shape[2]
+    ket_op = _contract_2q_block(ka, kb, mat).reshape(cl * 4, cr)
+    bra_blk = (np.conj(ba).reshape(al * 2, am) @ np.conj(bb).reshape(am, 2 * ar)).reshape(
+        al, 4 * ar
+    )
+    t1 = (left_env.T @ bra_blk).reshape(cl * 4, ar)
+    t2 = t1.T @ ket_op  # (ar, cr)
     return complex(np.sum(t2 * right_env))
 
 
@@ -1037,16 +1251,26 @@ def _mps_compress(
     out = [s.copy() for s in sites]
     # Right-to-left QR sweep puts orthogonality center at site 0
     for k in range(n - 1, 0, -1):
-        chi_l, phys, chi_r = out[k].shape
-        q, r = np.linalg.qr(out[k].reshape(chi_l, phys * chi_r).T)
-        out[k] = q.T.reshape(-1, phys, chi_r)
-        out[k - 1] = np.tensordot(out[k - 1], r.T, axes=([2], [0]))
+        cur = out[k]
+        chi_l, phys, chi_r = cur.shape
+        prv = out[k - 1]
+        if phys * chi_r <= chi_l:
+            rk = phys * chi_r
+            out[k] = np.eye(rk, dtype=cur.dtype).reshape(rk, phys, chi_r)
+            out[k - 1] = (prv.reshape(-1, chi_l) @ cur.reshape(chi_l, rk)).reshape(
+                prv.shape[0], phys, rk
+            )
+        else:
+            q, r = np.linalg.qr(cur.reshape(chi_l, phys * chi_r).T, mode="reduced")
+            rk = q.shape[1]
+            out[k] = np.ascontiguousarray(q.T).reshape(rk, phys, chi_r)
+            out[k - 1] = (prv.reshape(-1, chi_l) @ r.T).reshape(prv.shape[0], phys, rk)
     # Left-to-right SVD truncation preserving norm (no renormalization!)
     tol = 1e-14 if tolerance is None else max(float(tolerance), 1e-15)
     for k in range(n - 1):
         chi_l, phys, chi_r = out[k].shape
         mat = out[k].reshape(chi_l * phys, chi_r)
-        u, s, vh = np.linalg.svd(mat, full_matrices=False)
+        u, s, vh = _svd_gesdd(mat)
         total = float(np.dot(s, s))
         if total <= 0.0:
             keep = 1
@@ -1054,9 +1278,10 @@ def _mps_compress(
             tail = np.cumsum(np.square(s[::-1]))
             drop = int(np.searchsorted(tail, tol * total, side="right"))
             keep = min(max_bond, max(1, len(s) - drop))
-        out[k] = u[:, :keep].reshape(chi_l, phys, keep)
+        out[k] = np.ascontiguousarray(u[:, :keep]).reshape(chi_l, phys, keep)
         svh = s[:keep, None] * vh[:keep, :]
-        out[k + 1] = np.tensordot(svh, out[k + 1], axes=([1], [0]))
+        nxt = out[k + 1]
+        out[k + 1] = (svh @ nxt.reshape(chi_r, -1)).reshape(keep, phys, nxt.shape[2])
     return out
 
 
@@ -1107,7 +1332,7 @@ def _mps_apply_two_site_unnormalized(
             u, rem = np.linalg.qr(mat2d, mode="reduced")
             size = cols
     else:
-        u, s, vh = np.linalg.svd(mat2d, full_matrices=False)
+        u, s, vh = _svd_gesdd(mat2d, recompute=lambda: _contract_2q_block(left, right, mat))
         total = float(np.dot(s, s))
         if total <= 0.0:
             size = 1
@@ -1118,8 +1343,8 @@ def _mps_apply_two_site_unnormalized(
             size = min(max_bond, max(1, len(s) - drop))
         u = u[:, :size]
         rem = s[:size, None] * vh[:size, :]
-    sites[a] = u.reshape(left.shape[0], 2, size)
-    sites[b] = rem.reshape(size, 2, right.shape[2])
+    sites[a] = np.ascontiguousarray(u).reshape(left.shape[0], 2, size)
+    sites[b] = np.ascontiguousarray(rem).reshape(size, 2, right.shape[2])
 
 
 def _build_costate_mps(
@@ -1371,19 +1596,25 @@ def mps_adjoint_vjp(
         b_stop = max(wires) + 1
         if gate is not None and deriv_entries:
             while valid_left < a:
-                tmp_l = np.tensordot(
-                    left_envs[valid_left], np.conj(lam_sites[valid_left]), axes=([0], [0])
+                b_s = lam_sites[valid_left]
+                k_s = psi_sites[valid_left]
+                bl, _, br = b_s.shape
+                kl, _, kr = k_s.shape
+                tmp_l = (left_envs[valid_left].T @ np.conj(b_s).reshape(bl, 2 * br)).reshape(
+                    kl * 2, br
                 )
-                left_envs[valid_left + 1] = np.tensordot(
-                    tmp_l, psi_sites[valid_left], axes=([0, 1], [0, 1])
-                )
+                left_envs[valid_left + 1] = tmp_l.T @ k_s.reshape(kl * 2, kr)
                 valid_left += 1
             while valid_right > b_stop:
                 k = valid_right - 1
-                tmp_r = np.tensordot(
-                    np.conj(lam_sites[k]), right_envs[valid_right], axes=([2], [0])
+                b_s = lam_sites[k]
+                k_s = psi_sites[k]
+                bl, _, br = b_s.shape
+                kl, _, kr = k_s.shape
+                tmp_r = (np.conj(b_s).reshape(bl * 2, br) @ right_envs[valid_right]).reshape(
+                    bl, 2 * kr
                 )
-                right_envs[k] = np.tensordot(tmp_r, psi_sites[k], axes=([1, 2], [1, 2]))
+                right_envs[k] = tmp_r @ k_s.reshape(kl, 2 * kr).T
                 valid_right = k
 
             l_env = left_envs[a]
@@ -1396,21 +1627,27 @@ def mps_adjoint_vjp(
                 op_d = slot_cache[p_slot]
                 if len(wires) == 1:
                     k_eff = _apply_1q_site(psi_sites[a], op_d, in_place=False)
-                    t1 = np.tensordot(l_env, np.conj(lam_sites[a]), axes=([0], [0]))
-                    t2 = np.tensordot(t1, k_eff, axes=([0, 1], [0, 1]))
+                    b_s = lam_sites[a]
+                    bl, _, br = b_s.shape
+                    kl, _, kr = k_eff.shape
+                    t1 = (l_env.T @ np.conj(b_s).reshape(bl, 2 * br)).reshape(kl * 2, br)
+                    t2 = t1.T @ k_eff.reshape(kl * 2, kr)
                     overlap = complex(np.sum(t2 * r_env))
                 else:
                     mat_d = op_d
                     if wires[0] != a:
                         mat_d = mat_d.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
-                    ket_op = _contract_2q_block(psi_sites[a], psi_sites[a + 1], mat_d).reshape(
-                        psi_sites[a].shape[0], 2, 2, psi_sites[a + 1].shape[2]
-                    )
-                    bra_blk = np.einsum(
-                        "asb,btc->astc", np.conj(lam_sites[a]), np.conj(lam_sites[a + 1])
-                    )
-                    t1 = np.tensordot(l_env, bra_blk, axes=([0], [0]))
-                    t2 = np.tensordot(t1, ket_op, axes=([0, 1, 2], [0, 1, 2]))
+                    ka, kb = psi_sites[a], psi_sites[a + 1]
+                    ba, bb = lam_sites[a], lam_sites[a + 1]
+                    al, _, am = ba.shape
+                    ar = bb.shape[2]
+                    cl, cr = ka.shape[0], kb.shape[2]
+                    ket_op = _contract_2q_block(ka, kb, mat_d).reshape(cl * 4, cr)
+                    bra_blk = (
+                        np.conj(ba).reshape(al * 2, am) @ np.conj(bb).reshape(am, 2 * ar)
+                    ).reshape(al, 4 * ar)
+                    t1 = (l_env.T @ bra_blk).reshape(cl * 4, ar)
+                    t2 = t1.T @ ket_op
                     overlap = complex(np.sum(t2 * r_env))
                 grads[p_idx] += 2.0 * float(overlap.real) * d_expr
 
@@ -1722,23 +1959,25 @@ def mps_tebd_evolve(
     for _ in range(n_steps):
         # Half-step on even bonds (left-to-right)
         for b in even_keys:
-            _move_center(work, center, b)
+            _shift_center_to_pair(work, center, b, b + 1)
             center = b + 1
             disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
             total_discarded += float(disc)
             if imaginary_time:
                 _renorm_center(center)
-        # Full-step on odd bonds (right-to-left to minimize center sweeps)
+        # Full-step on odd bonds (right-to-left; keep center on left site b to minimize QRs)
         for b in reversed(odd_keys):
-            _move_center(work, center, b)
-            center = b + 1
-            disc, _ = _two_site(work, (b, b + 1), odd_gates[b], max_bond_dimension, tol)
+            _shift_center_to_pair(work, center, b, b + 1)
+            center = b
+            disc, _ = _two_site(
+                work, (b, b + 1), odd_gates[b], max_bond_dimension, tol, center_left=True
+            )
             total_discarded += float(disc)
             if imaginary_time:
                 _renorm_center(center)
         # Half-step on even bonds (left-to-right)
         for b in even_keys:
-            _move_center(work, center, b)
+            _shift_center_to_pair(work, center, b, b + 1)
             center = b + 1
             disc, _ = _two_site(work, (b, b + 1), even_gates[b], max_bond_dimension, tol)
             total_discarded += float(disc)

@@ -366,3 +366,43 @@ class TestQuantumGeometricKernelAlignerFixes:
         )
         report = aligner.fit(X_col, y_col)
         assert np.isfinite(report.geometric_difference)
+
+
+def test_koopman_generator_reconstructs_degenerate_unitary():
+    from scipy.linalg import expm
+
+    from openqml.qml.equivariant import KoopmanVonNeumannLayer
+
+    rng = np.random.default_rng(0)
+    x0 = rng.normal(size=(4, 2))
+    x1 = rng.normal(size=(4, 2))
+    layer = KoopmanVonNeumannLayer(input_dim=2, hilbert_dim=16, dt=0.5, unitary=True, seed=0)
+    layer.fit(np.vstack([x0, x1]), np.vstack([x1, x0]))
+    np.testing.assert_allclose(
+        expm(-1j * layer.generator_ * layer.dt), layer.propagator_, atol=1e-10
+    )
+
+
+def test_mps_born_machine_trains_at_80_qubits():
+    from openqml.qml.generative import MPSBornMachine
+
+    mps = MPSBornMachine(num_qubits=80, bond_dim=4, max_bond_dim=8, seed=0)
+    samples = np.zeros((16, 80), dtype=np.int64)
+    nll_before = -float(np.mean(mps.log_prob(samples)))
+    res = mps.fit(samples, epochs=3, lr=0.1)
+    assert res.final_nll < nll_before - 1.0
+
+
+def test_mps_born_machine_tiny_psi_gradient_clipping_no_overflow():
+    from openqml.qml.generative import MPSBornMachine
+
+    mps = MPSBornMachine(num_qubits=2, max_bond_dim=2, seed=0)
+    c0 = np.zeros((1, 2, 1), dtype=np.float64)
+    c0[0, 0, 0], c0[0, 1, 0] = 1.0, 1e-100
+    c1 = np.zeros((1, 2, 1), dtype=np.float64)
+    c1[0, 0, 0], c1[0, 1, 0] = 1.0, 1e-100
+    mps.cores = [c0, c1]
+    x = np.array([[1, 1], [0, 0]], dtype=np.int64)
+    nll0 = mps.nll(x)
+    res = mps.fit(x, epochs=5, lr=0.1)
+    assert np.isfinite(res.final_nll) and res.final_nll < nll0 - 1.0

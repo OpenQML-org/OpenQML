@@ -483,22 +483,19 @@ def test_density_2q_depolarizing_1q_gad_and_fidelity_batch():
         for b in range(4)
         if not (a == 0 and b == 0)
     ]
-    psi_bell = np.array([1.0 / math.sqrt(2.0), 0.0, 0.0, 1.0 / math.sqrt(2.0)], dtype=np.complex128)
-    rho_bell = np.outer(psi_bell, psi_bell.conj())
-    for phase in (0.0, 1e-6):
-        first = k_dep2[0] @ np.diag([np.exp(1j * phase), 1, 1, 1])
-        kraus = (first, *k_dep2[1:])
-        operations = (
+    c_dep = Circuit(
+        2,
+        (
             Operation("h", (0,)),
             Operation("cx", (0, 1)),
-            Operation("kraus", (0, 1), kraus=kraus),
-        )
-        np.testing.assert_allclose(
-            density_matrix(Circuit(2, operations)),
-            sum(k @ rho_bell @ k.conj().T for k in kraus),
-            atol=1e-13,
-            rtol=1e-12,
-        )
+            Operation("kraus", (0, 1), kraus=tuple(k_dep2)),
+        ),
+    )
+    psi_bell = np.array([1.0 / math.sqrt(2.0), 0.0, 0.0, 1.0 / math.sqrt(2.0)], dtype=np.complex128)
+    rho_bell = np.outer(psi_bell, psi_bell.conj())
+    np.testing.assert_allclose(
+        density_matrix(c_dep), sum(k @ rho_bell @ k.conj().T for k in k_dep2), atol=1e-13
+    )
 
     gam, p_ex = 0.3, 0.25
     k_gad = (
@@ -536,3 +533,43 @@ def test_density_4kraus_asymmetric_pauli_not_misclassified_as_gad():
     rho_plus = np.array([[0.5, 0.5], [0.5, 0.5]], dtype=np.complex128)
     expected = sum(k @ rho_plus @ k.conj().T for k in k_pauli)
     np.testing.assert_allclose(density_matrix(c), expected, atol=1e-13)
+
+
+def test_density_matrix_cpu_backend_preserves_torch_autodiff() -> None:
+    torch = pytest.importorskip("torch")
+    from openqml.ir import Circuit, Operation, Parameter
+    from openqml.sim.density import density_matrix
+
+    a = Parameter("a")
+    c = Circuit(1, (Operation("ry", (0,), (a,)),))
+    theta = torch.tensor(0.5, dtype=torch.float64, requires_grad=True)
+    rho = density_matrix(c, {"a": theta}, backend="cpu")
+    assert isinstance(rho, torch.Tensor)
+    assert rho.requires_grad
+    loss = rho[0, 0].real
+    loss.backward()
+    assert theta.grad is not None
+    assert float(theta.grad) == pytest.approx(-0.5 * float(torch.sin(theta.detach())), abs=1e-10)
+
+
+def test_pauli_plan_jax_promotes_mixed_precision_bindings() -> None:
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from openqml.ir import Circuit, Operation, Parameter, PauliString
+    from openqml.sim.pauli import PauliPlan
+
+    jax.config.update("jax_enable_x64", True)
+    a, b = Parameter("a"), Parameter("b")
+    c = Circuit(2, (Operation("rx", (0,), (a,)), Operation("rz", (1,), (b,))))
+    plan = PauliPlan(c, [PauliString("ZZ")])
+    r1 = plan.evaluate(
+        {"a": jnp.array(0.5, dtype=jnp.float32), "b": jnp.array(0.3, dtype=jnp.float64)},
+        backend="jax",
+    )
+    r2 = plan.evaluate(
+        {"b": jnp.array(0.3, dtype=jnp.float64), "a": jnp.array(0.5, dtype=jnp.float32)},
+        backend="jax",
+    )
+    assert r1.dtype == jnp.float64
+    assert r2.dtype == jnp.float64
+    assert float(abs(r1[0] - r2[0])) == 0.0

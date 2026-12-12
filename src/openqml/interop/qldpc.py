@@ -27,9 +27,16 @@ __all__ = [
 ]
 
 _MONOMIAL_FACTOR_RE = re.compile(r"^(?:(1)|([xy])(?:\^(-?\d+))?)$")
+_BIT_MASKS_U64 = np.uint64(1) << np.arange(64, dtype=np.uint64)
+_U64_ONE = np.uint64(1)
+_U64_32 = np.uint64(32)
+_U64_16 = np.uint64(16)
+_U64_8 = np.uint64(8)
+_U64_4 = np.uint64(4)
+_U64_2 = np.uint64(2)
 
 
-# Exact GF(2) linear algebra primitives (pure NumPy)
+# Exact GF(2) linear algebra primitives (bit-packed pure NumPy)
 
 
 def _validate_binary_matrix(matrix: object, name: str) -> np.ndarray:
@@ -74,6 +81,27 @@ def _validate_binary_vector(vector: object, length: int, name: str) -> np.ndarra
     return arr.astype(np.uint8, copy=True)
 
 
+def _validate_binary_batch(batch: object, length: int, name: str) -> np.ndarray:
+    """Validate and convert an array-like object to a 2D binary uint8 batch ``(B, length)``."""
+    try:
+        arr = np.asarray(batch)
+    except Exception as exc:
+        raise ValidationError(f"{name} must be a 2D binary array.") from exc
+    if arr.ndim != 2:
+        raise ValidationError(f"{name} must be a 2D array; got ndim={arr.ndim}.")
+    if arr.shape[1] != length:
+        raise ValidationError(f"{name} must have {length} columns; got shape={arr.shape}.")
+    if arr.dtype == np.bool_:
+        return arr.astype(np.uint8, copy=True)
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise ValidationError(
+            f"{name} must contain binary integers (0 or 1); got dtype={arr.dtype}."
+        )
+    if arr.size > 0 and np.any((arr != 0) & (arr != 1)):
+        raise ValidationError(f"{name} must contain only binary entries 0 and 1.")
+    return arr.astype(np.uint8, copy=True)
+
+
 def _validate_positive_int(value: object, name: str, *, minimum: int = 1) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
         raise ValidationError(f"{name} must be an integer; got {type(value).__name__}.")
@@ -83,35 +111,201 @@ def _validate_positive_int(value: object, name: str, *, minimum: int = 1) -> int
     return ival
 
 
-def _gf2_rref(matrix: np.ndarray) -> tuple[np.ndarray, list[int]]:
-    """Compute the Reduced Row Echelon Form (RREF) of a binary matrix over GF(2)."""
-    mat = np.array(matrix, dtype=np.uint8, copy=True) & 1
+def _pack_rows_u64(matrix: np.ndarray) -> np.ndarray:
+    """Pack a 2D binary matrix ``(rows, cols)`` into ``(rows, ceil(cols / 64))`` uint64 words."""
+    rows, cols = matrix.shape
+    if cols == 0:
+        return np.zeros((rows, 0), dtype=np.uint64)
+    n_words = (cols + 63) // 64
+    packed_bytes = np.packbits(matrix, axis=1, bitorder="little")
+    pad = n_words * 8 - packed_bytes.shape[1]
+    if pad:
+        packed_bytes = np.pad(packed_bytes, ((0, 0), (0, pad)), mode="constant")
+    return np.ascontiguousarray(packed_bytes).view(np.uint64)
+
+
+def _unpack_rows_u64(packed: np.ndarray, cols: int) -> np.ndarray:
+    """Unpack a ``(rows, n_words)`` uint64 bit-packed matrix back to ``(rows, cols)`` uint8."""
+    if cols == 0:
+        return np.zeros((packed.shape[0], 0), dtype=np.uint8)
+    return np.unpackbits(
+        np.ascontiguousarray(packed).view(np.uint8), axis=1, count=cols, bitorder="little"
+    )
+
+
+def _parity_u64(x: np.ndarray) -> np.ndarray:
+    """Compute bit-parity (popcount mod 2) of each uint64 element via SWAR reduction."""
+    x = x ^ (x >> _U64_32)
+    x ^= x >> _U64_16
+    x ^= x >> _U64_8
+    x ^= x >> _U64_4
+    x ^= x >> _U64_2
+    x ^= x >> _U64_ONE
+    return (x & _U64_ONE).astype(np.uint8)
+
+
+def _build_sparse_check_index(
+    h_matrix: np.ndarray,
+) -> tuple[bool, np.ndarray | None]:
+    """Build a compact 2D column-index table for fast sparse syndrome evaluation.
+
+    Returns ``(is_regular, index_matrix)``. When ``is_regular`` is True,
+    ``index_matrix`` has shape ``(m, deg)`` with valid column indices in ``[0, n)``.
+    When False and ``index_matrix`` is not None, unused slots hold sentinel ``n``.
+    Returns ``(False, None)`` when the matrix has no nonzeros or is too dense.
+    """
+    m, n = h_matrix.shape
+    checks, cols = np.nonzero(h_matrix)
+    if checks.size == 0:
+        return False, None
+    degrees = np.bincount(checks, minlength=m)
+    max_deg = int(degrees.max())
+    if max_deg > 32:
+        return False, None
+    min_deg = int(degrees.min())
+    if min_deg == max_deg:
+        return True, cols.astype(np.intp).reshape(m, max_deg)
+    ptr = np.empty(m + 1, dtype=np.intp)
+    ptr[0] = 0
+    np.cumsum(degrees, out=ptr[1:])
+    mat = np.full((m, max_deg), n, dtype=np.intp)
+    for c in range(m):
+        s = int(ptr[c])
+        e = int(ptr[c + 1])
+        if e > s:
+            mat[c, : e - s] = cols[s:e]
+    return False, mat
+
+
+def _gf2_rref_impl(
+    matrix: np.ndarray,
+    *,
+    max_pivot_col: int | None = None,
+) -> tuple[np.ndarray, list[int]]:
+    """Bit-packed Reduced Row Echelon Form (RREF) over GF(2)."""
+    mat = np.asarray(matrix, dtype=np.uint8)
     rows, cols = mat.shape
-    pivots: list[int] = []
+    if rows == 0 or cols == 0:
+        return np.zeros((rows, cols), dtype=np.uint8), []
+    if mat.max() > 1:
+        mat = mat & np.uint8(1)
+
+    col_limit = cols if max_pivot_col is None else min(cols, max_pivot_col)
+
+    # For small-to-medium matrices, bit-packed Python ints avoid per-column NumPy
+    # dispatch overhead while operating on full rows in C-level integer XORs.
+    if rows <= 220 and cols <= 384:
+        pb = np.packbits(mat, axis=1, bitorder="little")
+        nbytes = pb.shape[1]
+        raw = pb.tobytes()
+        row_ints = [
+            int.from_bytes(raw[i * nbytes : (i + 1) * nbytes], "little") for i in range(rows)
+        ]
+        pivots: list[int] = []
+        row = 0
+        for col in range(col_limit):
+            if row >= rows:
+                break
+            bit = 1 << col
+            pivot_row = -1
+            for r in range(row, rows):
+                if row_ints[r] & bit:
+                    pivot_row = r
+                    break
+            if pivot_row == -1:
+                continue
+            if pivot_row != row:
+                row_ints[row], row_ints[pivot_row] = row_ints[pivot_row], row_ints[row]
+            piv = row_ints[row]
+            for r in range(rows):
+                if r != row and (row_ints[r] & bit):
+                    row_ints[r] ^= piv
+            pivots.append(col)
+            row += 1
+        out_bytes = b"".join(x.to_bytes(nbytes, "little") for x in row_ints)
+        out_pb = np.frombuffer(out_bytes, dtype=np.uint8).reshape(rows, nbytes)
+        return np.unpackbits(out_pb, axis=1, count=cols, bitorder="little"), pivots
+
+    # For larger matrices, use uint64 bit-packed vectorized row-XOR elimination.
+    packed = _pack_rows_u64(mat)
+    pivots = []
     row = 0
-    for col in range(cols):
+    for col in range(col_limit):
         if row >= rows:
             break
-        nonzero = np.nonzero(mat[row:, col])[0]
-        if nonzero.size == 0:
+        w = col >> 6
+        bit = _BIT_MASKS_U64[col & 63]
+        nz_rel = np.flatnonzero(packed[row:, w] & bit)
+        if nz_rel.size == 0:
             continue
-        pivot_row = row + int(nonzero[0])
+        pivot_row = row + int(nz_rel[0])
         if pivot_row != row:
-            mat[[row, pivot_row]] = mat[[pivot_row, row]]
-        # Eliminate column entries in all other rows simultaneously
-        mask = mat[:, col] == 1
-        mask[row] = False
-        if np.any(mask):
-            mat[mask] ^= mat[row]
+            tmp = packed[row].copy()
+            packed[row] = packed[pivot_row]
+            packed[pivot_row] = tmp
+        piv_vec = packed[row].copy()
+        nz = np.flatnonzero(packed[:, w] & bit)
+        if nz.size > 1:
+            packed[nz] ^= piv_vec
+            packed[row] = piv_vec
         pivots.append(col)
         row += 1
-    return mat, pivots
+    return _unpack_rows_u64(packed, cols), pivots
+
+
+def _gf2_rref(matrix: np.ndarray) -> tuple[np.ndarray, list[int]]:
+    """Compute the Reduced Row Echelon Form (RREF) of a binary matrix over GF(2)."""
+    return _gf2_rref_impl(matrix)
 
 
 def _gf2_rank(matrix: np.ndarray) -> int:
     """Compute exact rank over GF(2)."""
-    _, pivots = _gf2_rref(matrix)
-    return len(pivots)
+    mat = np.asarray(matrix, dtype=np.uint8)
+    rows, cols = mat.shape
+    if rows == 0 or cols == 0:
+        return 0
+    if mat.max() > 1:
+        mat = mat & np.uint8(1)
+
+    if rows <= 384 and cols <= 512:
+        pb = np.packbits(mat, axis=1, bitorder="little")
+        nbytes = pb.shape[1]
+        raw = pb.tobytes()
+        basis: dict[int, int] = {}
+        for i in range(rows):
+            v = int.from_bytes(raw[i * nbytes : (i + 1) * nbytes], "little")
+            while v:
+                lsb = v & -v
+                b = basis.get(lsb)
+                if b is None:
+                    basis[lsb] = v
+                    break
+                v ^= b
+        return len(basis)
+
+    packed = _pack_rows_u64(mat)
+    rank = 0
+    for col in range(cols):
+        if rank >= rows:
+            break
+        w = col >> 6
+        bit = _BIT_MASKS_U64[col & 63]
+        sub = packed[rank:, w:]
+        nz_rel = np.flatnonzero(sub[:, 0] & bit)
+        if nz_rel.size == 0:
+            continue
+        p = int(nz_rel[0])
+        if p != 0:
+            tmp = sub[0].copy()
+            sub[0] = sub[p]
+            sub[p] = tmp
+            nz_below = np.flatnonzero(sub[1:, 0] & bit)
+            if nz_below.size:
+                sub[1 + nz_below] ^= sub[0]
+        elif nz_rel.size > 1:
+            sub[nz_rel[1:]] ^= sub[0]
+        rank += 1
+    return rank
 
 
 def _gf2_nullspace(matrix: np.ndarray) -> np.ndarray:
@@ -121,10 +315,12 @@ def _gf2_nullspace(matrix: np.ndarray) -> np.ndarray:
     pivot_set = set(pivots)
     free_cols = [c for c in range(n_cols) if c not in pivot_set]
     basis = np.zeros((len(free_cols), n_cols), dtype=np.uint8)
-    for idx, free_col in enumerate(free_cols):
-        basis[idx, free_col] = 1
-        for r_idx, p_col in enumerate(pivots):
-            basis[idx, p_col] = rref[r_idx, free_col]
+    if free_cols:
+        free_idx = np.asarray(free_cols, dtype=np.intp)
+        basis[np.arange(len(free_cols)), free_idx] = 1
+        if pivots:
+            pivot_idx = np.asarray(pivots, dtype=np.intp)
+            basis[:, pivot_idx] = rref[: len(pivots), free_idx].T
     return basis
 
 
@@ -135,44 +331,116 @@ def _gf2_invert(matrix: np.ndarray) -> np.ndarray:
         raise ValidationError(f"Expected square matrix for GF(2) inversion; got {matrix.shape}.")
     if n == 0:
         return np.zeros((0, 0), dtype=np.uint8)
-    aug = np.hstack([matrix.astype(np.uint8, copy=True) & 1, np.eye(n, dtype=np.uint8)])
-    rref, pivots = _gf2_rref(aug)
+    aug = np.hstack([np.asarray(matrix, dtype=np.uint8) & np.uint8(1), np.eye(n, dtype=np.uint8)])
+    rref, pivots = _gf2_rref_impl(aug, max_pivot_col=n)
     if len(pivots) < n or pivots[n - 1] >= n:
         raise ValidationError("Matrix is singular over GF(2) and cannot be inverted.")
     return rref[:, n:].copy()
 
 
+def _gf2_matmul_packed(a_u64: np.ndarray, b_t_u64: np.ndarray) -> np.ndarray:
+    """Compute ``A @ B (mod 2)`` from bit-packed uint64 rows of ``A`` and ``B.T``."""
+    m = a_u64.shape[0]
+    n = b_t_u64.shape[0]
+    n_words = a_u64.shape[1]
+    if m == 0 or n == 0 or n_words == 0:
+        return np.zeros((m, n), dtype=np.uint8)
+
+    block = 64
+    if m <= block:
+        if n_words == 1:
+            x = a_u64[:, 0:1] & b_t_u64[None, :, 0]
+        else:
+            x = np.bitwise_xor.reduce(a_u64[:, None, :] & b_t_u64[None, :, :], axis=2)
+        return _parity_u64(x)
+
+    out = np.empty((m, n), dtype=np.uint8)
+    for start in range(0, m, block):
+        end = min(start + block, m)
+        a_blk = a_u64[start:end]
+        if n_words == 1:
+            x = a_blk[:, 0:1] & b_t_u64[None, :, 0]
+        else:
+            x = np.bitwise_xor.reduce(a_blk[:, None, :] & b_t_u64[None, :, :], axis=2)
+        out[start:end] = _parity_u64(x)
+    return out
+
+
+def _gf2_matvec_packed(a_u64: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Compute ``A @ v (mod 2)`` from bit-packed uint64 rows of ``A`` and binary 1D ``v``."""
+    m, n_words = a_u64.shape
+    if m == 0 or n_words == 0:
+        return np.zeros(m, dtype=np.uint8)
+    v_u64 = _pack_rows_u64(v.reshape(1, -1))[0]
+    if n_words == 1:
+        x = a_u64[:, 0] & v_u64[0]
+    else:
+        x = np.bitwise_xor.reduce(a_u64 & v_u64, axis=1)
+    return _parity_u64(x)
+
+
 def _gf2_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Exact binary matrix multiplication over GF(2)."""
-    return ((a.astype(np.int64) @ b.astype(np.int64)) & 1).astype(np.uint8)
+    """Exact binary matrix multiplication over GF(2) using uint64 bit-packing."""
+    a_arr = np.asarray(a, dtype=np.uint8)
+    b_arr = np.asarray(b, dtype=np.uint8)
+    if a_arr.size == 0 or b_arr.size == 0:
+        if b_arr.ndim == 1:
+            return np.zeros(a_arr.shape[0], dtype=np.uint8)
+        return np.zeros((a_arr.shape[0], b_arr.shape[1]), dtype=np.uint8)
+    if a_arr.max() > 1:
+        a_arr = a_arr & np.uint8(1)
+    if b_arr.max() > 1:
+        b_arr = b_arr & np.uint8(1)
+
+    a_u64 = _pack_rows_u64(a_arr)
+    if b_arr.ndim == 1:
+        return _gf2_matvec_packed(a_u64, b_arr)
+    bt_u64 = _pack_rows_u64(np.ascontiguousarray(b_arr.T))
+    return _gf2_matmul_packed(a_u64, bt_u64)
 
 
 def _gf2_quotient_basis(ker_basis: np.ndarray, sub_matrix: np.ndarray) -> np.ndarray:
     """Construct a basis of span(ker_basis) / rowspace(sub_matrix) over GF(2)."""
     n_cols = sub_matrix.shape[1]
-    rref_sub, pivots_sub = _gf2_rref(sub_matrix)
-    basis_rows = [rref_sub[i].copy() for i in range(len(pivots_sub))]
-    pivot_cols = list(pivots_sub)
-
-    selected: list[np.ndarray] = []
-    for vec in ker_basis:
-        reduced = vec.copy()
-        for row_vec, p_col in zip(basis_rows, pivot_cols, strict=False):
-            if reduced[p_col]:
-                reduced ^= row_vec
-        if np.any(reduced):
-            selected.append(vec.copy())
-            new_pivot = int(np.nonzero(reduced)[0][0])
-            # Maintain triangular/pivot invariant for fast incremental reduction
-            for idx, existing in enumerate(basis_rows):
-                if existing[new_pivot]:
-                    basis_rows[idx] = existing ^ reduced
-            basis_rows.append(reduced)
-            pivot_cols.append(new_pivot)
-
-    if not selected:
+    if ker_basis.shape[0] == 0:
         return np.zeros((0, n_cols), dtype=np.uint8)
-    return np.vstack(selected).astype(np.uint8)
+
+    sub_pb = np.packbits(
+        np.asarray(sub_matrix, dtype=np.uint8) & np.uint8(1), axis=1, bitorder="little"
+    )
+    ker_pb = np.packbits(
+        np.asarray(ker_basis, dtype=np.uint8) & np.uint8(1), axis=1, bitorder="little"
+    )
+    nbytes = sub_pb.shape[1]
+
+    basis: dict[int, int] = {}
+    sub_raw = sub_pb.tobytes()
+    for i in range(sub_matrix.shape[0]):
+        v = int.from_bytes(sub_raw[i * nbytes : (i + 1) * nbytes], "little")
+        while v:
+            lsb = v & -v
+            b = basis.get(lsb)
+            if b is None:
+                basis[lsb] = v
+                break
+            v ^= b
+
+    selected_idx: list[int] = []
+    ker_raw = ker_pb.tobytes()
+    for i in range(ker_basis.shape[0]):
+        v = int.from_bytes(ker_raw[i * nbytes : (i + 1) * nbytes], "little")
+        while v:
+            lsb = v & -v
+            b = basis.get(lsb)
+            if b is None:
+                basis[lsb] = v
+                selected_idx.append(i)
+                break
+            v ^= b
+
+    if not selected_idx:
+        return np.zeros((0, n_cols), dtype=np.uint8)
+    return np.ascontiguousarray(ker_basis[selected_idx], dtype=np.uint8)
 
 
 # CSSCode & BivariateBicycleCode
@@ -201,8 +469,9 @@ class CSSCode:
                 f"hx and hz must have the same number of columns (physical qubits); "
                 f"got {hx_arr.shape[1]} and {hz_arr.shape[1]}."
             )
-        comm = _gf2_matmul(hx_arr, hz_arr.T)
-        if np.any(comm):
+        hx_u64 = _pack_rows_u64(hx_arr)
+        hz_u64 = _pack_rows_u64(hz_arr)
+        if np.any(_gf2_matmul_packed(hx_u64, hz_u64)):
             raise ValidationError("CSS orthogonality condition failed: hx @ hz.T != 0 (mod 2).")
         if distance is not None:
             distance = _validate_positive_int(distance, "distance", minimum=1)
@@ -211,6 +480,10 @@ class CSSCode:
 
         self._hx: np.ndarray = hx_arr
         self._hz: np.ndarray = hz_arr
+        self._hx_u64: np.ndarray = hx_u64
+        self._hz_u64: np.ndarray = hz_u64
+        self._hx_sparse: tuple[bool, np.ndarray | None] | None = None
+        self._hz_sparse: tuple[bool, np.ndarray | None] | None = None
         self._n: int = int(hx_arr.shape[1])
         self._rank_x: int = _gf2_rank(hx_arr)
         self._rank_z: int = _gf2_rank(hz_arr)
@@ -224,6 +497,8 @@ class CSSCode:
         self._name: str = name or f"CSS[[{self._n}, {self._k}]]"
         self._lx: np.ndarray | None = None
         self._lz: np.ndarray | None = None
+        self._lx_u64: np.ndarray | None = None
+        self._lz_u64: np.ndarray | None = None
 
     @property
     def hx(self) -> np.ndarray:
@@ -300,6 +575,8 @@ class CSSCode:
         if self._k == 0:
             self._lx = np.zeros((0, self._n), dtype=np.uint8)
             self._lz = np.zeros((0, self._n), dtype=np.uint8)
+            self._lx_u64 = _pack_rows_u64(self._lx)
+            self._lz_u64 = _pack_rows_u64(self._lz)
             return
 
         ker_hz = _gf2_nullspace(self._hz)
@@ -312,6 +589,35 @@ class CSSCode:
         gram_inv = _gf2_invert(gram)
         self._lx = _gf2_matmul(gram_inv, lx_raw)
         self._lz = lz_raw
+        self._lx_u64 = _pack_rows_u64(self._lx)
+        self._lz_u64 = _pack_rows_u64(self._lz)
+
+    def _apply_check_vec(
+        self,
+        h_u64: np.ndarray,
+        sparse_info: tuple[bool, np.ndarray | None],
+        vec: np.ndarray,
+    ) -> np.ndarray:
+        is_reg, idx_mat = sparse_info
+        if idx_mat is not None:
+            if is_reg:
+                return np.bitwise_xor.reduce(vec[idx_mat], axis=1)
+            pad = np.empty(self._n + 1, dtype=np.uint8)
+            pad[: self._n] = vec
+            pad[self._n] = 0
+            return np.bitwise_xor.reduce(pad[idx_mat], axis=1)
+        return _gf2_matvec_packed(h_u64, vec)
+
+    def _apply_check_batch(
+        self,
+        h_u64: np.ndarray,
+        sparse_info: tuple[bool, np.ndarray | None],
+        batch: np.ndarray,
+    ) -> np.ndarray:
+        is_reg, idx_mat = sparse_info
+        if idx_mat is not None and is_reg and batch.shape[0] * idx_mat.size <= 4_000_000:
+            return np.bitwise_xor.reduce(batch[:, idx_mat], axis=2)
+        return _gf2_matmul_packed(_pack_rows_u64(batch), h_u64)
 
     @property
     def lx(self) -> np.ndarray:
@@ -334,12 +640,16 @@ class CSSCode:
     def syndrome_x(self, error_z: Sequence[int] | np.ndarray) -> np.ndarray:
         """Compute X-stabilizer syndrome ``(hx @ error_z) % 2`` triggered by Z errors."""
         ez = _validate_binary_vector(error_z, self._n, "error_z")
-        return _gf2_matmul(self._hx, ez)
+        if self._hx_sparse is None:
+            self._hx_sparse = _build_sparse_check_index(self._hx)
+        return self._apply_check_vec(self._hx_u64, self._hx_sparse, ez)
 
     def syndrome_z(self, error_x: Sequence[int] | np.ndarray) -> np.ndarray:
         """Compute Z-stabilizer syndrome ``(hz @ error_x) % 2`` triggered by X errors."""
         ex = _validate_binary_vector(error_x, self._n, "error_x")
-        return _gf2_matmul(self._hz, ex)
+        if self._hz_sparse is None:
+            self._hz_sparse = _build_sparse_check_index(self._hz)
+        return self._apply_check_vec(self._hz_u64, self._hz_sparse, ex)
 
     def syndrome(
         self,
@@ -353,17 +663,70 @@ class CSSCode:
         """
         ex = _validate_binary_vector(error_x, self._n, "error_x")
         ez = _validate_binary_vector(error_z, self._n, "error_z")
-        return _gf2_matmul(self._hx, ez), _gf2_matmul(self._hz, ex)
+        if self._hx_sparse is None:
+            self._hx_sparse = _build_sparse_check_index(self._hx)
+        if self._hz_sparse is None:
+            self._hz_sparse = _build_sparse_check_index(self._hz)
+        return (
+            self._apply_check_vec(self._hx_u64, self._hx_sparse, ez),
+            self._apply_check_vec(self._hz_u64, self._hz_sparse, ex),
+        )
+
+    def syndrome_x_batch(self, errors_z: Sequence[Sequence[int]] | np.ndarray) -> np.ndarray:
+        """Compute X-stabilizer syndromes for a batch of Z errors ``(num_shots, n)``."""
+        ez = _validate_binary_batch(errors_z, self._n, "errors_z")
+        if ez.shape[0] == 0:
+            return np.zeros((0, self.m_x), dtype=np.uint8)
+        if self._hx_sparse is None:
+            self._hx_sparse = _build_sparse_check_index(self._hx)
+        return self._apply_check_batch(self._hx_u64, self._hx_sparse, ez)
+
+    def syndrome_z_batch(self, errors_x: Sequence[Sequence[int]] | np.ndarray) -> np.ndarray:
+        """Compute Z-stabilizer syndromes for a batch of X errors ``(num_shots, n)``."""
+        ex = _validate_binary_batch(errors_x, self._n, "errors_x")
+        if ex.shape[0] == 0:
+            return np.zeros((0, self.m_z), dtype=np.uint8)
+        if self._hz_sparse is None:
+            self._hz_sparse = _build_sparse_check_index(self._hz)
+        return self._apply_check_batch(self._hz_u64, self._hz_sparse, ex)
+
+    def syndrome_batch(
+        self,
+        errors_x: Sequence[Sequence[int]] | np.ndarray,
+        errors_z: Sequence[Sequence[int]] | np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute CSS syndromes ``(syndromes_x, syndromes_z)`` for batches of errors."""
+        ex = _validate_binary_batch(errors_x, self._n, "errors_x")
+        ez = _validate_binary_batch(errors_z, self._n, "errors_z")
+        if ex.shape[0] != ez.shape[0]:
+            raise ValidationError(
+                f"errors_x and errors_z must have the same batch size; "
+                f"got {ex.shape[0]} and {ez.shape[0]}."
+            )
+        if ex.shape[0] == 0:
+            return np.zeros((0, self.m_x), dtype=np.uint8), np.zeros((0, self.m_z), dtype=np.uint8)
+        if self._hx_sparse is None:
+            self._hx_sparse = _build_sparse_check_index(self._hx)
+        if self._hz_sparse is None:
+            self._hz_sparse = _build_sparse_check_index(self._hz)
+        return (
+            self._apply_check_batch(self._hx_u64, self._hx_sparse, ez),
+            self._apply_check_batch(self._hz_u64, self._hz_sparse, ex),
+        )
 
     def logical_error_x(self, residual_x: Sequence[int] | np.ndarray) -> np.ndarray:
         """Check which logical X operators are flipped by a residual X error."""
         rx = _validate_binary_vector(residual_x, self._n, "residual_x")
-        return _gf2_matmul(self.lz, rx)
+        self._ensure_logical_operators()
+        assert self._lz_u64 is not None
+        return _gf2_matvec_packed(self._lz_u64, rx)
 
     def logical_error_z(self, residual_z: Sequence[int] | np.ndarray) -> np.ndarray:
         """Check which logical Z operators are flipped by a residual Z error."""
         rz = _validate_binary_vector(residual_z, self._n, "residual_z")
-        return _gf2_matmul(self.lx, rz)
+        self._ensure_logical_operators()
+        assert self._lx_u64 is not None
+        return _gf2_matvec_packed(self._lx_u64, rz)
 
     def __repr__(self) -> str:
         d_str = f", {self._d}" if self._d is not None else ""
@@ -426,10 +789,12 @@ def _group_algebra_polynomial(
     """Evaluate ``sum_{(i, j) in terms} x^i y^j (mod 2)`` in ``F_2[x, y]/(x^ell - 1, y^m - 1)``."""
     dim = ell * m
     poly = np.zeros((dim, dim), dtype=np.uint8)
+    rx = np.repeat(np.arange(ell, dtype=np.intp), m)
+    ry = np.tile(np.arange(m, dtype=np.intp), ell)
+    rows = np.arange(dim, dtype=np.intp)
     for ix, iy in terms:
-        sx = _cyclic_shift_matrix(ell, ix)
-        sy = _cyclic_shift_matrix(m, iy)
-        poly ^= np.kron(sx, sy).astype(np.uint8)
+        cols = ((rx + (ix % ell)) % ell) * m + ((ry + (iy % m)) % m)
+        poly[rows, cols] ^= np.uint8(1)
     return poly
 
 
@@ -629,16 +994,94 @@ class BPOSDDecoder:
         self._error_rate: float = err_p
         self._osd_method: str = osd_method
 
-        # Precompute Tanner graph incidence structure
+        # Precompute flat CSR / edge-list Tanner graph structure once per decoder
         edge_checks, edge_vars = np.nonzero(h_arr)
         self._edge_checks: np.ndarray = edge_checks.astype(np.intp)
         self._edge_vars: np.ndarray = edge_vars.astype(np.intp)
         self._num_edges: int = int(edge_checks.size)
 
-        # Group edge indices by check node for fast message passing
-        self._check_edge_groups: list[np.ndarray] = [
-            np.nonzero(self._edge_checks == c)[0] for c in range(self._m)
-        ]
+        check_degrees = np.bincount(self._edge_checks, minlength=self._m)
+        self._check_ptr: np.ndarray = np.empty(self._m + 1, dtype=np.intp)
+        self._check_ptr[0] = 0
+        np.cumsum(check_degrees, out=self._check_ptr[1:])
+
+        # Fast-path layout when all checks share a uniform degree >= 2
+        self._regular_deg: int = 0
+        self._edge_vars_2d: np.ndarray | None = None
+        self._row_arange: np.ndarray | None = None
+
+        # Variable-node incident edge index table for fast vectorized posterior accumulation
+        self._var_regular: bool = False
+        self._var_edges_mat: np.ndarray | None = None
+
+        # General padded 2D layout for irregular check degrees (including deg 0 / 1)
+        self._deg1_checks: np.ndarray = np.empty(0, dtype=np.intp)
+        self._deg1_edges: np.ndarray = np.empty(0, dtype=np.intp)
+        self._ge2_checks: np.ndarray = np.empty(0, dtype=np.intp)
+        self._ge2_edge_mat: np.ndarray | None = None
+        self._ge2_valid_mask: np.ndarray | None = None
+        self._ge2_valid_edges: np.ndarray | None = None
+        self._ge2_row_arange: np.ndarray | None = None
+        self._check_vars_mat: np.ndarray | None = None
+
+        if self._num_edges > 0:
+            max_deg = int(check_degrees.max())
+            min_deg = int(check_degrees.min())
+            if min_deg == max_deg and max_deg >= 2:
+                self._regular_deg = max_deg
+                self._edge_vars_2d = self._edge_vars.reshape(self._m, max_deg)
+                self._row_arange = np.arange(self._m, dtype=np.intp)
+            else:
+                self._deg1_checks = np.flatnonzero(check_degrees == 1)
+                if self._deg1_checks.size > 0:
+                    self._deg1_edges = self._check_ptr[self._deg1_checks]
+                self._ge2_checks = np.flatnonzero(check_degrees >= 2)
+                if self._ge2_checks.size > 0:
+                    ge2_max = int(check_degrees[self._ge2_checks].max())
+                    edge_mat = np.full(
+                        (self._ge2_checks.size, ge2_max), self._num_edges, dtype=np.intp
+                    )
+                    for idx_c, c in enumerate(self._ge2_checks.tolist()):
+                        s = int(self._check_ptr[c])
+                        e = int(self._check_ptr[c + 1])
+                        edge_mat[idx_c, : e - s] = np.arange(s, e, dtype=np.intp)
+                    valid_mask = edge_mat < self._num_edges
+                    self._ge2_edge_mat = edge_mat
+                    self._ge2_valid_mask = valid_mask
+                    self._ge2_valid_edges = edge_mat[valid_mask]
+                    self._ge2_row_arange = np.arange(self._ge2_checks.size, dtype=np.intp)
+
+                cv_mat = np.full((self._m, max_deg), self._n, dtype=np.intp)
+                for c in range(self._m):
+                    s = int(self._check_ptr[c])
+                    e = int(self._check_ptr[c + 1])
+                    if e > s:
+                        cv_mat[c, : e - s] = self._edge_vars[s:e]
+                self._check_vars_mat = cv_mat
+
+            # Precompute variable-to-edge incidence table for fast batched summation
+            var_degrees = np.bincount(self._edge_vars, minlength=self._n)
+            v_max = int(var_degrees.max())
+            v_min = int(var_degrees.min())
+            order_by_var = np.argsort(self._edge_vars, kind="stable")
+            if v_min == v_max and v_max >= 1:
+                self._var_regular = True
+                self._var_edges_mat = order_by_var.reshape(self._n, v_max)
+            elif v_max <= 32:
+                v_ptr = np.empty(self._n + 1, dtype=np.intp)
+                v_ptr[0] = 0
+                np.cumsum(var_degrees, out=v_ptr[1:])
+                ve_mat = np.full((self._n, v_max), self._num_edges, dtype=np.intp)
+                for v in range(self._n):
+                    s = int(v_ptr[v])
+                    e = int(v_ptr[v + 1])
+                    if e > s:
+                        ve_mat[v, : e - s] = order_by_var[s:e]
+                self._var_edges_mat = ve_mat
+
+        self._default_prior_llr: np.ndarray = np.full(
+            self._n, math.log((1.0 - err_p) / err_p), dtype=np.float64
+        )
 
     @property
     def h_matrix(self) -> np.ndarray:
@@ -659,6 +1102,18 @@ class BPOSDDecoder:
     @property
     def osd_order(self) -> int:
         return self._osd_order
+
+    def _syndrome_fast(self, error: np.ndarray) -> np.ndarray:
+        """Compute ``(H @ error) % 2`` using the precomputed sparse Tanner graph."""
+        if self._num_edges == 0:
+            return np.zeros(self._m, dtype=np.uint8)
+        if self._edge_vars_2d is not None:
+            return np.bitwise_xor.reduce(error[self._edge_vars_2d], axis=1)
+        assert self._check_vars_mat is not None
+        pad = np.empty(self._n + 1, dtype=np.uint8)
+        pad[: self._n] = error
+        pad[self._n] = 0
+        return np.bitwise_xor.reduce(pad[self._check_vars_mat], axis=1)
 
     def _compute_channel_llrs(
         self,
@@ -697,15 +1152,14 @@ class BPOSDDecoder:
                 )
             return np.log((1.0 - probs) / probs)
         if error_rate is None:
-            p = self._error_rate
-        else:
-            if isinstance(error_rate, bool) or not isinstance(
-                error_rate, (int, float, np.integer, np.floating)
-            ):
-                raise ValidationError(
-                    f"error_rate must be a real float in (0, 0.5); got {type(error_rate).__name__}."
-                )
-            p = float(error_rate)
+            return self._default_prior_llr.copy()
+        if isinstance(error_rate, bool) or not isinstance(
+            error_rate, (int, float, np.integer, np.floating)
+        ):
+            raise ValidationError(
+                f"error_rate must be a real float in (0, 0.5); got {type(error_rate).__name__}."
+            )
+        p = float(error_rate)
         if not (0.0 < p < 0.5) or not math.isfinite(p):
             raise ValidationError(f"error_rate must be strictly in (0, 0.5); got {p}.")
         return np.full(self._n, math.log((1.0 - p) / p), dtype=np.float64)
@@ -715,78 +1169,264 @@ class BPOSDDecoder:
         syndrome: np.ndarray,
         prior_llr: np.ndarray,
     ) -> tuple[np.ndarray, bool, int, np.ndarray]:
-        """Run LLR-domain BP on the Tanner graph."""
+        """Run vectorized LLR-domain BP on the Tanner graph."""
         if self._num_edges == 0:
             hard = (prior_llr < 0.0).astype(np.uint8)
             sat = bool(not np.any(syndrome))
             return hard, sat, 0, prior_llr.copy()
 
-        # Signs for check syndrome: +1 if s_c == 0 else -1
         syn_signs = np.where(syndrome == 0, 1.0, -1.0)
-        q_v2c = prior_llr[self._edge_vars].copy()
-        r_c2v = np.zeros(self._num_edges, dtype=np.float64)
-        posterior = prior_llr.copy()
-        hard = np.zeros(self._n, dtype=np.uint8)
-
+        edge_vars = self._edge_vars
+        n = self._n
+        q_v2c = prior_llr[edge_vars].copy()
         use_min_sum = self._bp_method == "min_sum"
         scale = self._ms_scaling_factor
 
-        for iteration in range(1, self._max_iter + 1):
-            # 1. Check-to-variable update
-            if use_min_sum:
-                for c, edges in enumerate(self._check_edge_groups):
-                    deg = edges.size
-                    if deg == 0:
-                        continue
-                    msgs = q_v2c[edges]
+        # Fast path: regular check degree >= 2 (zero-copy 2D reshape, no Python check loop)
+        if self._regular_deg >= 2:
+            m = self._m
+            deg = self._regular_deg
+            row_arange = self._row_arange
+            assert row_arange is not None
+            edge_vars_2d = self._edge_vars_2d
+            assert edge_vars_2d is not None
+            prefix = np.ones((m, deg), dtype=np.float64) if not use_min_sum else None
+            suffix = np.ones((m, deg), dtype=np.float64) if not use_min_sum else None
+            var_edges_mat = self._var_edges_mat
+            var_regular = self._var_regular
+            posterior = prior_llr.copy()
+            hard = np.zeros(n, dtype=np.uint8)
+
+            for iteration in range(1, self._max_iter + 1):
+                msgs = q_v2c.reshape(m, deg)
+                if use_min_sum:
                     abs_msgs = np.abs(msgs)
                     signs = np.where(msgs >= 0.0, 1.0, -1.0)
-                    total_sign = syn_signs[c] * float(np.prod(signs))
-                    if deg == 1:
-                        r_c2v[edges[0]] = syn_signs[c] * scale * 50.0
-                        continue
-                    # Find first and second smallest magnitudes
-                    first_idx = int(np.argmin(abs_msgs))
-                    min1 = abs_msgs[first_idx]
-                    tmp = abs_msgs.copy()
-                    tmp[first_idx] = np.inf
-                    min2 = float(np.min(tmp))
-                    mags = np.full(deg, min1, dtype=np.float64)
-                    mags[first_idx] = min2
-                    r_c2v[edges] = scale * (total_sign * signs) * mags
-            else:
-                # Sum-Product (tanh rule)
-                tanh_vals = np.tanh(np.clip(0.5 * q_v2c, -18.0, 18.0))
-                for c, edges in enumerate(self._check_edge_groups):
-                    deg = edges.size
-                    if deg == 0:
-                        continue
-                    vals = tanh_vals[edges]
-                    if deg == 1:
-                        r_c2v[edges[0]] = syn_signs[c] * 36.0
-                        continue
-                    # Prefix/suffix products avoid division by zero
-                    prefix = np.ones(deg, dtype=np.float64)
-                    suffix = np.ones(deg, dtype=np.float64)
-                    for i in range(1, deg):
-                        prefix[i] = prefix[i - 1] * vals[i - 1]
-                    for i in range(deg - 2, -1, -1):
-                        suffix[i] = suffix[i + 1] * vals[i + 1]
-                    prod_excl = np.clip(syn_signs[c] * prefix * suffix, -1.0 + 1e-12, 1.0 - 1e-12)
-                    r_c2v[edges] = 2.0 * np.arctanh(prod_excl)
+                    total_sign = syn_signs * np.prod(signs, axis=1)
+                    first_idx = np.argmin(abs_msgs, axis=1)
+                    min1 = abs_msgs[row_arange, first_idx]
+                    abs_msgs[row_arange, first_idx] = np.inf
+                    min2 = np.min(abs_msgs, axis=1)
+                    mags = np.broadcast_to(min1[:, None], (m, deg)).copy()
+                    mags[row_arange, first_idx] = min2
+                    r_c2v = (scale * (total_sign[:, None] * signs) * mags).ravel()
+                else:
+                    assert prefix is not None and suffix is not None
+                    vals = np.tanh(np.clip(0.5 * msgs, -18.0, 18.0))
+                    np.cumprod(vals[:, :-1], axis=1, out=prefix[:, 1:])
+                    suffix[:, :-1] = np.cumprod(vals[:, :0:-1], axis=1)[:, ::-1]
+                    prod_excl = np.clip(
+                        syn_signs[:, None] * prefix * suffix, -1.0 + 1e-12, 1.0 - 1e-12
+                    )
+                    r_c2v = (2.0 * np.arctanh(prod_excl)).ravel()
 
-            # 2. Posterior LLR & hard decision
-            posterior = prior_llr.copy()
-            np.add.at(posterior, self._edge_vars, r_c2v)
+                if var_regular and var_edges_mat is not None:
+                    posterior = prior_llr + r_c2v[var_edges_mat].sum(axis=1)
+                else:
+                    posterior = prior_llr + np.bincount(edge_vars, weights=r_c2v, minlength=n)
+                hard = (posterior < 0.0).astype(np.uint8)
+
+                if np.array_equal(np.bitwise_xor.reduce(hard[edge_vars_2d], axis=1), syndrome):
+                    return hard, True, iteration, posterior
+
+                q_v2c = np.clip(posterior[edge_vars] - r_c2v, -50.0, 50.0)
+
+            return hard, False, self._max_iter, posterior
+
+        # General path: irregular check degrees (including deg 0 and deg 1), fully vectorized
+        num_edges = self._num_edges
+        r_c2v = np.zeros(num_edges, dtype=np.float64)
+        deg1_checks = self._deg1_checks
+        deg1_edges = self._deg1_edges
+        ge2_checks = self._ge2_checks
+        ge2_edge_mat = self._ge2_edge_mat
+        ge2_valid_mask = self._ge2_valid_mask
+        ge2_valid_edges = self._ge2_valid_edges
+        ge2_row_arange = self._ge2_row_arange
+        check_vars_mat = self._check_vars_mat
+        assert check_vars_mat is not None
+
+        has_deg1 = deg1_checks.size > 0
+        has_ge2 = ge2_checks.size > 0
+        deg1_const = scale * 50.0 if use_min_sum else 36.0
+        if has_deg1:
+            deg1_vals = syn_signs[deg1_checks] * deg1_const
+        if has_ge2:
+            assert ge2_edge_mat is not None
+            ge2_syn = syn_signs[ge2_checks]
+            ge2_shape = ge2_edge_mat.shape
+            q_pad = np.empty(num_edges + 1, dtype=np.float64)
+            q_pad[num_edges] = np.inf if use_min_sum else 1.0
+            if not use_min_sum:
+                prefix = np.ones(ge2_shape, dtype=np.float64)
+                suffix = np.ones(ge2_shape, dtype=np.float64)
+
+        hard_pad = np.zeros(n + 1, dtype=np.uint8)
+        posterior = prior_llr.copy()
+        hard = np.zeros(n, dtype=np.uint8)
+
+        for iteration in range(1, self._max_iter + 1):
+            if has_deg1:
+                r_c2v[deg1_edges] = deg1_vals
+            if has_ge2:
+                assert (
+                    ge2_edge_mat is not None
+                    and ge2_valid_mask is not None
+                    and ge2_valid_edges is not None
+                    and ge2_row_arange is not None
+                )
+                if use_min_sum:
+                    q_pad[:num_edges] = q_v2c
+                    msgs = q_pad[ge2_edge_mat]
+                    abs_msgs = np.abs(msgs)
+                    signs = np.where(msgs >= 0.0, 1.0, -1.0)
+                    total_sign = ge2_syn * np.prod(signs, axis=1)
+                    first_idx = np.argmin(abs_msgs, axis=1)
+                    min1 = abs_msgs[ge2_row_arange, first_idx]
+                    abs_msgs[ge2_row_arange, first_idx] = np.inf
+                    min2 = np.min(abs_msgs, axis=1)
+                    mags = np.broadcast_to(min1[:, None], ge2_shape).copy()
+                    mags[ge2_row_arange, first_idx] = min2
+                    r_2d = scale * (total_sign[:, None] * signs) * mags
+                    r_c2v[ge2_valid_edges] = r_2d[ge2_valid_mask]
+                else:
+                    q_pad[:num_edges] = np.tanh(np.clip(0.5 * q_v2c, -18.0, 18.0))
+                    vals = q_pad[ge2_edge_mat]
+                    np.cumprod(vals[:, :-1], axis=1, out=prefix[:, 1:])
+                    suffix[:, :-1] = np.cumprod(vals[:, :0:-1], axis=1)[:, ::-1]
+                    prod_excl = np.clip(
+                        ge2_syn[:, None] * prefix * suffix, -1.0 + 1e-12, 1.0 - 1e-12
+                    )
+                    r_2d = 2.0 * np.arctanh(prod_excl)
+                    r_c2v[ge2_valid_edges] = r_2d[ge2_valid_mask]
+
+            posterior = prior_llr + np.bincount(edge_vars, weights=r_c2v, minlength=n)
             hard = (posterior < 0.0).astype(np.uint8)
+            hard_pad[:n] = hard
 
-            if np.array_equal(_gf2_matmul(self._h, hard), syndrome):
+            if np.array_equal(np.bitwise_xor.reduce(hard_pad[check_vars_mat], axis=1), syndrome):
                 return hard, True, iteration, posterior
 
-            # 3. Variable-to-check update
-            q_v2c = np.clip(posterior[self._edge_vars] - r_c2v, -50.0, 50.0)
+            q_v2c = np.clip(posterior[edge_vars] - r_c2v, -50.0, 50.0)
 
         return hard, False, self._max_iter, posterior
+
+    def _run_bp_batch(
+        self,
+        syndromes: np.ndarray,
+        prior_llr: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Run batched vectorized BP across ``(B, m)`` syndromes simultaneously."""
+        batch_size = syndromes.shape[0]
+        n = self._n
+        m = self._m
+        hard_out = np.zeros((batch_size, n), dtype=np.uint8)
+        conv_out = np.zeros(batch_size, dtype=np.bool_)
+        iters_out = np.full(batch_size, self._max_iter, dtype=np.intp)
+        post_out = np.empty((batch_size, n), dtype=np.float64)
+
+        if self._num_edges == 0:
+            hard_single = (prior_llr < 0.0).astype(np.uint8)
+            hard_out[:] = hard_single
+            conv_out[:] = ~np.any(syndromes, axis=1)
+            iters_out[:] = 0
+            post_out[:] = prior_llr
+            return hard_out, conv_out, iters_out, post_out
+
+        # For irregular graphs or single-shot batches, delegate to single-shot vectorized BP
+        if self._regular_deg < 2 or batch_size == 1:
+            for b in range(batch_size):
+                h_b, c_b, it_b, p_b = self._run_bp(syndromes[b], prior_llr)
+                hard_out[b] = h_b
+                conv_out[b] = c_b
+                iters_out[b] = it_b
+                post_out[b] = p_b
+            return hard_out, conv_out, iters_out, post_out
+
+        deg = self._regular_deg
+        edge_vars = self._edge_vars
+        edge_vars_2d = self._edge_vars_2d
+        assert edge_vars_2d is not None
+        var_edges_mat = self._var_edges_mat
+        var_regular = self._var_regular
+        use_min_sum = self._bp_method == "min_sum"
+        scale = self._ms_scaling_factor
+
+        active_idx = np.arange(batch_size, dtype=np.intp)
+        active_syn = syndromes
+        syn_signs = np.where(active_syn == 0, 1.0, -1.0)
+        q_v2c = np.broadcast_to(prior_llr[edge_vars], (batch_size, self._num_edges)).copy()
+        m_ar = np.arange(m, dtype=np.intp)[None, :]
+
+        for iteration in range(1, self._max_iter + 1):
+            b_cur = active_idx.size
+            msgs = q_v2c.reshape(b_cur, m, deg)
+
+            if use_min_sum:
+                abs_msgs = np.abs(msgs)
+                signs = np.where(msgs >= 0.0, 1.0, -1.0)
+                total_sign = syn_signs * np.prod(signs, axis=2)
+                first_idx = np.argmin(abs_msgs, axis=2)
+                b_ar = np.arange(b_cur, dtype=np.intp)[:, None]
+                min1 = abs_msgs[b_ar, m_ar, first_idx]
+                abs_msgs[b_ar, m_ar, first_idx] = np.inf
+                min2 = np.min(abs_msgs, axis=2)
+                mags = np.broadcast_to(min1[:, :, None], (b_cur, m, deg)).copy()
+                mags[b_ar, m_ar, first_idx] = min2
+                r_c2v = (scale * (total_sign[:, :, None] * signs) * mags).reshape(b_cur, -1)
+            else:
+                vals = np.tanh(np.clip(0.5 * msgs, -18.0, 18.0))
+                prefix = np.ones((b_cur, m, deg), dtype=np.float64)
+                np.cumprod(vals[:, :, :-1], axis=2, out=prefix[:, :, 1:])
+                suffix = np.ones((b_cur, m, deg), dtype=np.float64)
+                suffix[:, :, :-1] = np.cumprod(vals[:, :, :0:-1], axis=2)[:, :, ::-1]
+                prod_excl = np.clip(
+                    syn_signs[:, :, None] * prefix * suffix, -1.0 + 1e-12, 1.0 - 1e-12
+                )
+                r_c2v = (2.0 * np.arctanh(prod_excl)).reshape(b_cur, -1)
+
+            # Sum check-to-variable messages per variable node for every active shot
+            if var_edges_mat is not None:
+                if var_regular:
+                    posterior = prior_llr + r_c2v[:, var_edges_mat].sum(axis=2)
+                else:
+                    r_pad = np.empty((b_cur, self._num_edges + 1), dtype=np.float64)
+                    r_pad[:, : self._num_edges] = r_c2v
+                    r_pad[:, self._num_edges] = 0.0
+                    posterior = prior_llr + r_pad[:, var_edges_mat].sum(axis=2)
+            else:
+                posterior = np.broadcast_to(prior_llr, (b_cur, n)).copy()
+                np.add.at(posterior, (slice(None), edge_vars), r_c2v)
+            hard = (posterior < 0.0).astype(np.uint8)
+
+            syn_hat = np.bitwise_xor.reduce(hard[:, edge_vars_2d], axis=2)
+            done = np.all(syn_hat == active_syn, axis=1)
+
+            if np.any(done):
+                done_global = active_idx[done]
+                hard_out[done_global] = hard[done]
+                conv_out[done_global] = True
+                iters_out[done_global] = iteration
+                post_out[done_global] = posterior[done]
+
+                keep = ~done
+                if not np.any(keep):
+                    return hard_out, conv_out, iters_out, post_out
+
+                active_idx = active_idx[keep]
+                active_syn = active_syn[keep]
+                syn_signs = syn_signs[keep]
+                posterior = posterior[keep]
+                r_c2v = r_c2v[keep]
+                hard = hard[keep]
+
+            if iteration < self._max_iter:
+                q_v2c = np.clip(posterior[:, edge_vars] - r_c2v, -50.0, 50.0)
+            else:
+                hard_out[active_idx] = hard
+                post_out[active_idx] = posterior
+
+        return hard_out, conv_out, iters_out, post_out
 
     def _run_osd(
         self,
@@ -795,41 +1435,24 @@ class BPOSDDecoder:
         posterior_llr: np.ndarray,
     ) -> tuple[np.ndarray, bool]:
         """Run Ordered Statistics Decoding (OSD-0 or OSD-CS) over GF(2)."""
-        # Order qubits from most likely error (lowest posterior LLR) to least likely
         order = np.argsort(posterior_llr, kind="stable")
-        h_perm = self._h[:, order]
-        aug = np.hstack([h_perm, syndrome.reshape(-1, 1)]).astype(np.uint8)
-
-        rows, total_cols = aug.shape
         n = self._n
-        pivot_cols: list[int] = []
-        row = 0
-        for col in range(n):
-            if row >= rows:
-                break
-            nonzero = np.nonzero(aug[row:, col])[0]
-            if nonzero.size == 0:
-                continue
-            pivot_row = row + int(nonzero[0])
-            if pivot_row != row:
-                aug[[row, pivot_row]] = aug[[pivot_row, row]]
-            mask = aug[:, col] == 1
-            mask[row] = False
-            if np.any(mask):
-                aug[mask] ^= aug[row]
-            pivot_cols.append(col)
-            row += 1
+        aug = np.empty((self._m, n + 1), dtype=np.uint8)
+        aug[:, :n] = self._h[:, order]
+        aug[:, n] = syndrome
+
+        rref, pivot_cols = _gf2_rref_impl(aug, max_pivot_col=n)
 
         rank = len(pivot_cols)
-        consistent = not np.any(aug[rank:, n])
+        consistent = not np.any(rref[rank:, n])
 
         pivot_idx = np.array(pivot_cols, dtype=np.intp)
         pivot_set = set(pivot_cols)
         free_cols = [c for c in range(n) if c not in pivot_set]
         free_idx = np.array(free_cols, dtype=np.intp)
 
-        s_tilde = aug[:rank, n].copy()
-        r_free = aug[:rank, free_idx] if free_idx.size > 0 else np.zeros((rank, 0), dtype=np.uint8)
+        s_tilde = rref[:rank, n].copy()
+        r_free = rref[:rank, free_idx] if free_idx.size > 0 else np.zeros((rank, 0), dtype=np.uint8)
 
         # OSD-0 baseline: e_free = 0, e_pivot = s_tilde
         pivot_orig = order[pivot_idx]
@@ -841,38 +1464,46 @@ class BPOSDDecoder:
         best_free_flips: tuple[int, ...] = ()
         best_cost = float(np.dot(best_e_pivot, pivot_costs))
 
-        # OSD-CS combination sweep when osd_order >= 1 and osd_method == "osd_cs"
+        # Vectorized OSD-CS combination sweep when osd_order >= 1 and osd_method == "osd_cs"
         if self._osd_method == "osd_cs" and self._osd_order >= 1 and free_idx.size > 0:
             num_free = int(free_idx.size)
-            # Weight-1 flips across all free bits
-            for i in range(num_free):
-                cand_pivot = s_tilde ^ r_free[:, i]
-                cost = float(np.dot(cand_pivot, pivot_costs)) + float(free_costs[i])
-                if cost < best_cost - 1e-12:
-                    best_cost = cost
-                    best_e_pivot = cand_pivot
-                    best_free_flips = (i,)
 
-            # Weight-2 flips across the top min(osd_order, num_free) least-reliable free bits
+            cands_1 = s_tilde[:, None] ^ r_free
+            costs_1 = pivot_costs @ cands_1 + free_costs
+            if float(np.min(costs_1)) < best_cost - 1e-12:
+                for i in np.flatnonzero(costs_1 < best_cost - 1e-12).tolist():
+                    cost = float(costs_1[i])
+                    if cost < best_cost - 1e-12:
+                        best_cost = cost
+                        best_e_pivot = cands_1[:, i].copy()
+                        best_free_flips = (i,)
+
             if self._osd_order >= 2:
                 limit = min(self._osd_order, num_free)
-                for i in range(limit):
-                    base_pivot = s_tilde ^ r_free[:, i]
-                    c_i = float(free_costs[i])
-                    for j in range(i + 1, limit):
-                        cand_pivot = base_pivot ^ r_free[:, j]
-                        cost = float(np.dot(cand_pivot, pivot_costs)) + c_i + float(free_costs[j])
-                        if cost < best_cost - 1e-12:
-                            best_cost = cost
-                            best_e_pivot = cand_pivot
-                            best_free_flips = (i, j)
+                if limit >= 2:
+                    ii, jj = np.triu_indices(limit, k=1)
+                    num_pairs = ii.size
+                    chunk = 2048
+                    for start in range(0, num_pairs, chunk):
+                        end = min(start + chunk, num_pairs)
+                        ci = ii[start:end]
+                        cj = jj[start:end]
+                        cands_2 = cands_1[:, ci] ^ r_free[:, cj]
+                        costs_2 = pivot_costs @ cands_2 + free_costs[ci] + free_costs[cj]
+                        if float(np.min(costs_2)) < best_cost - 1e-12:
+                            for rel_k in np.flatnonzero(costs_2 < best_cost - 1e-12).tolist():
+                                cost = float(costs_2[rel_k])
+                                if cost < best_cost - 1e-12:
+                                    best_cost = cost
+                                    best_e_pivot = cands_2[:, rel_k].copy()
+                                    best_free_flips = (int(ci[rel_k]), int(cj[rel_k]))
 
         correction = np.zeros(n, dtype=np.uint8)
         correction[pivot_orig] = best_e_pivot
         for f_pos in best_free_flips:
             correction[free_orig[f_pos]] = 1
 
-        satisfied = bool(consistent and np.array_equal(_gf2_matmul(self._h, correction), syndrome))
+        satisfied = bool(consistent and np.array_equal(self._syndrome_fast(correction), syndrome))
         return correction, satisfied
 
     def decode(
@@ -923,6 +1554,74 @@ class BPOSDDecoder:
             llr_posterior=posterior,
             weight=int(np.sum(osd_corr)),
         )
+
+    def decode_batch(
+        self,
+        syndromes: Sequence[Sequence[int]] | np.ndarray,
+        *,
+        error_rate: float | None = None,
+        channel_probs: Sequence[float] | np.ndarray | None = None,
+    ) -> list[BPOSDResult]:
+        """Decode a batch of binary syndrome vectors ``(num_shots, m)``."""
+        syn_batch = _validate_binary_batch(syndromes, self._m, "syndromes")
+        prior_llr = self._compute_channel_llrs(error_rate, channel_probs)
+        num_shots = syn_batch.shape[0]
+        if num_shots == 0:
+            return []
+
+        results: list[BPOSDResult | None] = [None] * num_shots
+        all_nonneg_prior = bool(np.all(prior_llr >= 0.0))
+        if all_nonneg_prior:
+            is_zero = ~np.any(syn_batch, axis=1)
+        else:
+            is_zero = np.zeros(num_shots, dtype=np.bool_)
+
+        for idx in np.flatnonzero(is_zero).tolist():
+            results[idx] = BPOSDResult(
+                correction=np.zeros(self._n, dtype=np.uint8),
+                converged_bp=True,
+                used_osd=False,
+                syndrome_satisfied=True,
+                iterations=0,
+                osd_order=0,
+                llr_posterior=prior_llr.copy(),
+                weight=0,
+            )
+
+        active_indices = np.flatnonzero(~is_zero)
+        if active_indices.size > 0:
+            bp_corrs, bp_convs, bp_iters, bp_posts = self._run_bp_batch(
+                syn_batch[active_indices], prior_llr
+            )
+            effective_order = 0 if self._osd_method == "osd_0" else self._osd_order
+            for local_i, global_i in enumerate(active_indices.tolist()):
+                if bp_convs[local_i]:
+                    corr = bp_corrs[local_i]
+                    results[global_i] = BPOSDResult(
+                        correction=corr,
+                        converged_bp=True,
+                        used_osd=False,
+                        syndrome_satisfied=True,
+                        iterations=int(bp_iters[local_i]),
+                        osd_order=0,
+                        llr_posterior=bp_posts[local_i],
+                        weight=int(np.sum(corr)),
+                    )
+                else:
+                    post = bp_posts[local_i]
+                    osd_corr, satisfied = self._run_osd(syn_batch[global_i], prior_llr, post)
+                    results[global_i] = BPOSDResult(
+                        correction=osd_corr,
+                        converged_bp=False,
+                        used_osd=True,
+                        syndrome_satisfied=satisfied,
+                        iterations=int(bp_iters[local_i]),
+                        osd_order=effective_order,
+                        llr_posterior=post,
+                        weight=int(np.sum(osd_corr)),
+                    )
+
+        return [r for r in results if r is not None]
 
 
 # Syndrome Extraction Circuit Compilation (OpenQML Native IR)

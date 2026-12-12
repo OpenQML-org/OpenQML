@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import cmath
 import math
+import sys
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -18,8 +21,6 @@ from ..ir.observables import (
     PauliString,
     SparseHamiltonian,
     SparsePauliString,
-    _dense_word,
-    _masks,
     _pauli_terms,
 )
 from ._device_ops import matrix_cotangent
@@ -30,6 +31,35 @@ _DIAG_2Q_GATES = frozenset({"cz", "cp", "rzz"})
 _HOP_2Q_GATES = frozenset({"swap", "iswap", "xx_plus_yy", "givens"})
 _SUPPORTED_SUBSPACE_GATES = _DIAG_1Q_GATES | _DIAG_2Q_GATES | _HOP_2Q_GATES | {"unitary", "barrier"}
 _UNSET = object()
+
+_U1_FORBIDDEN_2Q_R = np.array([0, 0, 0, 1, 1, 2, 2, 3, 3, 3], dtype=np.intp)
+_U1_FORBIDDEN_2Q_C = np.array([1, 2, 3, 0, 3, 0, 3, 0, 1, 2], dtype=np.intp)
+
+_BYTE_VALS = np.arange(256, dtype=np.uint16)
+_IS_LITTLE_ENDIAN = sys.byteorder == "little"
+
+_MAX_SECTOR_CACHE_ENTRIES = 32
+_MAX_OBS_CACHE_PER_SECTOR = 64
+_MAX_CACHED_OBS_NNZ = 4_000_000
+_CSR_MIN_NNZ = 512
+_CSR_EAGER_MAX_NNZ = 200_000
+
+_T_PHASE = cmath.exp(1j * math.pi / 4.0)
+_TDG_PHASE = cmath.exp(-1j * math.pi / 4.0)
+
+_SCIPY_SPARSE = _UNSET
+
+
+def _get_scipy_sparse():
+    global _SCIPY_SPARSE
+    if _SCIPY_SPARSE is _UNSET:
+        try:
+            import scipy.sparse as sp
+
+            _SCIPY_SPARSE = sp
+        except ImportError:
+            _SCIPY_SPARSE = None
+    return _SCIPY_SPARSE
 
 
 def _popcount_u64(x: np.ndarray) -> np.ndarray:
@@ -57,41 +87,536 @@ def _pascal_table(n: int, k: int) -> np.ndarray:
     return table
 
 
-def _generate_subspace_basis(n: int, k: int) -> np.ndarray:
-    """Generate sorted uint64 basis integers of length C(n, k) with Hamming weight k."""
-    dim = math.comb(n, k)
+def _build_subspace_basis(n: int, k: int) -> np.ndarray:
+    """Build sorted uint64 basis integers of length C(n, k) via vectorized Pascal DP."""
     if k == 0:
         return np.zeros(1, dtype=np.uint64)
     if k == n:
         return np.array([(1 << n) - 1], dtype=np.uint64)
-    # Gosper's hack generates k-bit combinations in strictly ascending integer order.
-    basis = np.empty(dim, dtype=np.uint64)
-    cur = (1 << k) - 1
-    limit = 1 << n
-    idx = 0
-    while cur < limit:
-        basis[idx] = cur
-        idx += 1
-        c = cur & -cur
-        r = cur + c
-        cur = (((r ^ cur) >> 2) // c) | r
-    return basis
+    if k == 1:
+        return np.uint64(1) << np.arange(n, dtype=np.uint64)
+    if k == n - 1:
+        full_mask = np.uint64((1 << n) - 1)
+        return full_mask ^ (np.uint64(1) << np.arange(n - 1, -1, -1, dtype=np.uint64))
+    if k > n - k:
+        comp = _build_subspace_basis(n, n - k)
+        full_mask = np.uint64((1 << n) - 1)
+        return np.ascontiguousarray((full_mask ^ comp)[::-1])
+
+    # Bottom-up Pascal construction maintains strictly ascending uint64 order:
+    # basis(m, r) = concat(basis(m-1, r), basis(m-1, r-1) | (1 << (m-1))).
+    dp: dict[int, np.ndarray] = {
+        0: np.zeros(1, dtype=np.uint64),
+        1: np.ones(1, dtype=np.uint64),
+    }
+    for m in range(2, n + 1):
+        bit = np.uint64(1 << (m - 1))
+        r_min = max(0, k - (n - m))
+        r_max = min(m, k)
+        next_dp: dict[int, np.ndarray] = {}
+        for r in range(r_min, r_max + 1):
+            if r == 0:
+                next_dp[0] = np.zeros(1, dtype=np.uint64)
+            elif r == m:
+                next_dp[m] = np.array([(1 << m) - 1], dtype=np.uint64)
+            else:
+                lo = dp[r]
+                hi = dp[r - 1]
+                a = lo.size
+                arr = np.empty(a + hi.size, dtype=np.uint64)
+                arr[:a] = lo
+                np.bitwise_or(hi, bit, out=arr[a:])
+                next_dp[r] = arr
+        dp = next_dp
+    return dp[k]
+
+
+def _generate_subspace_basis(n: int, k: int) -> np.ndarray:
+    """Generate sorted uint64 basis integers of length C(n, k) with Hamming weight k."""
+    return _build_subspace_basis(n, k)
 
 
 def _combinadic_rank(states: np.ndarray, pascal: np.ndarray, k: int) -> np.ndarray:
     """Map uint64 states of Hamming weight k to their lexicographical rank in [0, C(n, k))."""
     if k == 0:
         return np.zeros(states.shape, dtype=np.int64)
+    if k == 1:
+        bit_pos = (states.astype(np.float64).view(np.uint64) >> np.uint64(52)) - np.uint64(1023)
+        return bit_pos.astype(np.int64, copy=False)
     ranks = np.zeros(states.shape, dtype=np.int64)
     rem = states.copy()
+    shift52 = np.uint64(52)
+    bias = np.uint64(1023)
+    one = np.uint64(1)
     for j in range(1, k + 1):
-        lsb = rem & (~rem + np.uint64(1))
-        # For 1 <= lsb < 2^52, frexp(lsb)[1] - 1 gives exact bit index.
-        _, exp = np.frexp(lsb.astype(np.float64))
-        bit_pos = exp.astype(np.int64) - 1
+        lsb = rem & (~rem + one)
+        # Every power of two 2^b (0 <= b <= 63) is exact in IEEE-754 float64.
+        bit_pos = (lsb.astype(np.float64).view(np.uint64) >> shift52) - bias
         ranks += pascal[bit_pos, j]
         rem ^= lsb
     return ranks
+
+
+class _CompiledObservable:
+    """Precomputed subspace representation of a Pauli/Hamiltonian observable."""
+
+    __slots__ = (
+        "dim",
+        "const_offset",
+        "diag_vec",
+        "all_src",
+        "all_dst",
+        "all_w",
+        "is_real",
+        "_csr",
+        "_eval_count",
+    )
+
+    def __init__(
+        self,
+        dim: int,
+        const_offset: float,
+        diag_vec: np.ndarray | None,
+        all_src: np.ndarray | None,
+        all_dst: np.ndarray | None,
+        all_w: np.ndarray | None,
+        is_real: bool,
+    ) -> None:
+        self.dim = dim
+        self.const_offset = const_offset
+        self.diag_vec = diag_vec
+        self.all_src = all_src
+        self.all_dst = all_dst
+        self.all_w = all_w
+        self.is_real = is_real
+        self._csr = None
+        self._eval_count = 0
+
+
+class _SubspaceSector:
+    """Cached basis, Pascal table, byte slices, and index maps for a fixed (n, k) sector."""
+
+    __slots__ = (
+        "n",
+        "k",
+        "dim",
+        "idx_dtype",
+        "basis",
+        "pascal",
+        "_idx1_cache",
+        "_idx0_cache",
+        "_byte_cache",
+        "_pair_hop_cache",
+        "_pair_11_cache",
+        "_pair_00_cache",
+        "_obs_cache",
+    )
+
+    def __init__(self, n: int, k: int) -> None:
+        self.n = n
+        self.k = k
+        self.basis = _build_subspace_basis(n, k)
+        self.basis.setflags(write=False)
+        self.dim = int(self.basis.size)
+        self.idx_dtype = np.int32 if self.dim < (1 << 31) else np.int64
+        self.pascal = _pascal_table(n, k)
+        self.pascal.setflags(write=False)
+        self._idx1_cache: dict[int, np.ndarray] = {}
+        self._idx0_cache: dict[int, np.ndarray] = {}
+        self._byte_cache: dict[int, np.ndarray] = {}
+        self._pair_hop_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+        self._pair_11_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._pair_00_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._obs_cache: OrderedDict[object, _CompiledObservable] = OrderedDict()
+
+    def get_byte(self, byte_idx: int) -> np.ndarray:
+        arr = self._byte_cache.get(byte_idx)
+        if arr is None:
+            if _IS_LITTLE_ENDIAN:
+                arr = np.ascontiguousarray(self.basis.view(np.uint8).reshape(-1, 8)[:, byte_idx])
+            else:
+                arr = ((self.basis >> np.uint64(byte_idx * 8)) & np.uint64(0xFF)).astype(np.uint8)
+            arr.setflags(write=False)
+            self._byte_cache[byte_idx] = arr
+        return arr
+
+    def get_idx1(self, q: int) -> np.ndarray:
+        arr = self._idx1_cache.get(q)
+        if arr is None:
+            bit = np.uint64(1 << (self.n - 1 - q))
+            arr = np.flatnonzero((self.basis & bit) != 0).astype(self.idx_dtype, copy=False)
+            arr.setflags(write=False)
+            self._idx1_cache[q] = arr
+        return arr
+
+    def get_idx0(self, q: int) -> np.ndarray:
+        arr = self._idx0_cache.get(q)
+        if arr is None:
+            bit = np.uint64(1 << (self.n - 1 - q))
+            arr = np.flatnonzero((self.basis & bit) == 0).astype(self.idx_dtype, copy=False)
+            arr.setflags(write=False)
+            self._idx0_cache[q] = arr
+        return arr
+
+    def get_pair_hop(self, q0: int, q1: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return 1-to-1 paired (idx_01, idx_10) for qubits (q0, q1)."""
+        if self.k == 0 or self.k == self.n:
+            empty = np.empty(0, dtype=self.idx_dtype)
+            return empty, empty
+        swapped = q0 > q1
+        a, b = (q1, q0) if swapped else (q0, q1)
+        pair = self._pair_hop_cache.get((a, b))
+        if pair is None:
+            bit_a = np.uint64(1 << (self.n - 1 - a))
+            bit_b = np.uint64(1 << (self.n - 1 - b))
+            # Flipping (0, 1) -> (1, 0) adds a positive constant (bit_a - bit_b),
+            # preserving the ascending order of `basis` in exact 1-to-1 correspondence.
+            m_a = (self.basis & bit_a) != 0
+            m_b = (self.basis & bit_b) != 0
+            idx_01 = np.flatnonzero((~m_a) & m_b).astype(self.idx_dtype, copy=False)
+            idx_10 = np.flatnonzero(m_a & (~m_b)).astype(self.idx_dtype, copy=False)
+            idx_01.setflags(write=False)
+            idx_10.setflags(write=False)
+            pair = (idx_01, idx_10)
+            self._pair_hop_cache[(a, b)] = pair
+        return (pair[1], pair[0]) if swapped else pair
+
+    def get_pair_11(self, q0: int, q1: int) -> np.ndarray:
+        if self.k < 2:
+            return np.empty(0, dtype=self.idx_dtype)
+        key = (q1, q0) if q0 > q1 else (q0, q1)
+        arr = self._pair_11_cache.get(key)
+        if arr is None:
+            bit_ab = np.uint64((1 << (self.n - 1 - key[0])) | (1 << (self.n - 1 - key[1])))
+            arr = np.flatnonzero((self.basis & bit_ab) == bit_ab).astype(self.idx_dtype, copy=False)
+            arr.setflags(write=False)
+            self._pair_11_cache[key] = arr
+        return arr
+
+    def get_pair_00(self, q0: int, q1: int) -> np.ndarray:
+        if self.k > self.n - 2:
+            return np.empty(0, dtype=self.idx_dtype)
+        key = (q1, q0) if q0 > q1 else (q0, q1)
+        arr = self._pair_00_cache.get(key)
+        if arr is None:
+            bit_ab = np.uint64((1 << (self.n - 1 - key[0])) | (1 << (self.n - 1 - key[1])))
+            arr = np.flatnonzero((self.basis & bit_ab) == 0).astype(self.idx_dtype, copy=False)
+            arr.setflags(write=False)
+            self._pair_00_cache[key] = arr
+        return arr
+
+    def get_compiled_observable(self, observable) -> _CompiledObservable:
+        cached = self._obs_cache.get(observable)
+        if cached is not None:
+            self._obs_cache.move_to_end(observable)
+            return cached
+        compiled = _compile_observable(self, observable)
+        nnz = 0 if compiled.all_src is None else int(compiled.all_src.size)
+        if nnz <= _MAX_CACHED_OBS_NNZ:
+            self._obs_cache[observable] = compiled
+            if len(self._obs_cache) > _MAX_OBS_CACHE_PER_SECTOR:
+                self._obs_cache.popitem(last=False)
+        return compiled
+
+
+_SECTOR_CACHE: OrderedDict[tuple[int, int], _SubspaceSector] = OrderedDict()
+
+
+def _get_sector(n: int, k: int) -> _SubspaceSector:
+    key = (n, k)
+    sector = _SECTOR_CACHE.get(key)
+    if sector is not None:
+        _SECTOR_CACHE.move_to_end(key)
+        return sector
+    sector = _SubspaceSector(n, k)
+    _SECTOR_CACHE[key] = sector
+    if len(_SECTOR_CACHE) > _MAX_SECTOR_CACHE_ENTRIES:
+        _SECTOR_CACHE.popitem(last=False)
+    return sector
+
+
+def _extract_pauli_masks(term, n: int) -> tuple[int, int, int]:
+    """Return (flip_mask, z_mask, y_count) in big-endian bit order (q0 at bit n-1)."""
+    flip_mask = 0
+    z_mask = 0
+    y_count = 0
+    if isinstance(term, SparsePauliString):
+        for q, p in term.sites:
+            bit = 1 << (n - 1 - q)
+            if p == "X":
+                flip_mask |= bit
+            elif p == "Z":
+                z_mask |= bit
+            elif p == "Y":
+                flip_mask |= bit
+                z_mask |= bit
+                y_count += 1
+    else:
+        for q, p in enumerate(term.paulis):
+            if p == "I":
+                continue
+            bit = 1 << (n - 1 - q)
+            if p == "X":
+                flip_mask |= bit
+            elif p == "Z":
+                z_mask |= bit
+            else:
+                flip_mask |= bit
+                z_mask |= bit
+                y_count += 1
+    return flip_mask, z_mask, y_count
+
+
+def _compile_observable(sector: _SubspaceSector, observable) -> _CompiledObservable:
+    """Compile an observable into fused diagonal and grouped off-diagonal subspace actions."""
+    n = sector.n
+    k = sector.k
+    basis = sector.basis
+    pascal = sector.pascal
+    idx_dtype = sector.idx_dtype
+
+    const_offset = 0.0
+    diag_terms: dict[int, float] = {}
+    offdiag_groups: dict[int, list[tuple[int, int, float]]] = {}
+
+    for term in _pauli_terms(observable):
+        coeff = float(term.coefficient)
+        if coeff == 0.0:
+            continue
+        flip_mask, z_mask, y_count = _extract_pauli_masks(term, n)
+        if flip_mask == 0:
+            if z_mask == 0:
+                const_offset += coeff
+            else:
+                diag_terms[z_mask] = diag_terms.get(z_mask, 0.0) + coeff
+        else:
+            if k == 0 or k == n or (flip_mask.bit_count() & 1):
+                continue
+            offdiag_groups.setdefault(flip_mask, []).append((z_mask, y_count, coeff))
+
+    diag_vec: np.ndarray | None = None
+    if diag_terms:
+        diag_vec = np.full(sector.dim, const_offset, dtype=np.float64)
+        const_offset = 0.0
+        for z_mask, coeff in diag_terms.items():
+            if coeff == 0.0:
+                continue
+            bc = z_mask.bit_count()
+            if bc == 1:
+                q = n - 1 - (z_mask.bit_length() - 1)
+                diag_vec += coeff
+                diag_vec[sector.get_idx1(q)] -= 2.0 * coeff
+            elif bc == 2:
+                lsb = z_mask & -z_mask
+                hi = z_mask ^ lsb
+                q_hi = n - 1 - (hi.bit_length() - 1)
+                q_lo = n - 1 - (lsb.bit_length() - 1)
+                idx_01, idx_10 = sector.get_pair_hop(q_hi, q_lo)
+                diag_vec += coeff
+                if idx_01.size:
+                    diag_vec[idx_01] -= 2.0 * coeff
+                    diag_vec[idx_10] -= 2.0 * coeff
+            else:
+                neg = _parity_u64(basis, z_mask)
+                diag_vec += coeff
+                diag_vec[neg] -= 2.0 * coeff
+        diag_vec.setflags(write=False)
+
+    src_parts: list[np.ndarray] = []
+    dst_parts: list[np.ndarray] = []
+    w_parts: list[np.ndarray] = []
+
+    for flip_mask, group in offdiag_groups.items():
+        bc = flip_mask.bit_count()
+        if bc == 2:
+            lsb = flip_mask & -flip_mask
+            hi = flip_mask ^ lsb
+            q_hi = n - 1 - (hi.bit_length() - 1)
+            q_lo = n - 1 - (lsb.bit_length() - 1)
+            src_idx, dst_idx = sector.get_pair_hop(q_hi, q_lo)
+            if src_idx.size == 0:
+                continue
+        else:
+            # Restrict to x < (x ^ flip_mask) by requiring the MSB of flip_mask to be 0 in x.
+            q_msb = n - 1 - (flip_mask.bit_length() - 1)
+            cand_idx = sector.get_idx0(q_msb)
+            if cand_idx.size == 0:
+                continue
+            cand_states = basis[cand_idx]
+            half_bc = np.uint64(bc >> 1)
+            valid = _popcount_u64(cand_states & np.uint64(flip_mask)) == half_bc
+            if not np.any(valid):
+                continue
+            src_idx = cand_idx[valid]
+            dst_states = basis[src_idx] ^ np.uint64(flip_mask)
+            dst_idx = _combinadic_rank(dst_states, pascal, k).astype(idx_dtype, copy=False)
+
+        src_states = basis[src_idx]
+        w = np.zeros(src_idx.size, dtype=np.complex128)
+        for z_mask, y_count, coeff in group:
+            phase_coeff = coeff * ((1j) ** y_count)
+            if z_mask == 0:
+                w += phase_coeff
+            else:
+                neg = _parity_u64(src_states, z_mask)
+                w += phase_coeff
+                w[neg] -= 2.0 * phase_coeff
+
+        nz = (w.real != 0.0) | (w.imag != 0.0)
+        if not np.any(nz):
+            continue
+        if not np.all(nz):
+            src_idx = src_idx[nz]
+            dst_idx = dst_idx[nz]
+            w = w[nz]
+        src_parts.append(src_idx)
+        dst_parts.append(dst_idx)
+        w_parts.append(w)
+
+    if not src_parts:
+        return _CompiledObservable(
+            dim=sector.dim,
+            const_offset=const_offset,
+            diag_vec=diag_vec,
+            all_src=None,
+            all_dst=None,
+            all_w=None,
+            is_real=True,
+        )
+
+    all_src = src_parts[0] if len(src_parts) == 1 else np.concatenate(src_parts)
+    all_dst = dst_parts[0] if len(dst_parts) == 1 else np.concatenate(dst_parts)
+    all_w_c = w_parts[0] if len(w_parts) == 1 else np.concatenate(w_parts)
+    is_real = not bool(np.any(all_w_c.imag))
+    if is_real:
+        all_w = np.ascontiguousarray(all_w_c.real, dtype=np.float64)
+    else:
+        all_w = np.ascontiguousarray(all_w_c, dtype=np.complex128)
+    all_src.setflags(write=False)
+    all_dst.setflags(write=False)
+    all_w.setflags(write=False)
+    return _CompiledObservable(
+        dim=sector.dim,
+        const_offset=const_offset,
+        diag_vec=diag_vec,
+        all_src=all_src,
+        all_dst=all_dst,
+        all_w=all_w,
+        is_real=is_real,
+    )
+
+
+def _eval_compiled_observable(
+    state: np.ndarray,
+    compiled: _CompiledObservable,
+    probs: np.ndarray | None,
+) -> tuple[float, np.ndarray | None]:
+    total = 0.0
+    if compiled.diag_vec is not None:
+        if probs is None:
+            probs = state.real * state.real + state.imag * state.imag
+        total += float(np.dot(compiled.diag_vec, probs))
+    elif compiled.const_offset != 0.0:
+        if probs is None:
+            probs = state.real * state.real + state.imag * state.imag
+        total += compiled.const_offset * float(np.sum(probs))
+
+    if compiled.all_src is not None:
+        nnz = int(compiled.all_src.size)
+        csr = compiled._csr
+        if (
+            csr is None
+            and nnz >= _CSR_MIN_NNZ
+            and (nnz <= _CSR_EAGER_MAX_NNZ or compiled._eval_count >= 1)
+        ):
+            sp = _get_scipy_sparse()
+            if sp is not None:
+                csr = sp.coo_matrix(
+                    (compiled.all_w, (compiled.all_dst, compiled.all_src)),
+                    shape=(compiled.dim, compiled.dim),
+                ).tocsr()
+                compiled._csr = csr
+        compiled._eval_count += 1
+
+        if csr is not None:
+            if compiled.is_real:
+                sr = state.real
+                si = state.imag
+                total += 2.0 * float(np.dot(sr, csr.dot(sr)) + np.dot(si, csr.dot(si)))
+            else:
+                total += 2.0 * float(np.real(np.vdot(state, csr.dot(state))))
+        else:
+            a_src = state[compiled.all_src]
+            a_dst = state[compiled.all_dst]
+            if compiled.is_real:
+                re_prod = a_dst.real * a_src.real + a_dst.imag * a_src.imag
+                total += 2.0 * float(np.dot(compiled.all_w, re_prod))
+            else:
+                total += 2.0 * float(np.real(np.vdot(a_dst, a_src * compiled.all_w)))
+    return total, probs
+
+
+def _flush_pending_diagonal(
+    state: np.ndarray,
+    sector: _SubspaceSector,
+    pending_1q: dict[int, complex],
+    pending_byte_2q: dict[int, list[tuple[int, int, int, complex]]],
+    cdtype: np.dtype,
+    use_idx1: bool,
+) -> complex:
+    """Flush accumulated 1q and same-byte 2q diagonal gates using byte LUTs where profitable."""
+    if not pending_1q and not pending_byte_2q:
+        return 1.0 + 0.0j
+
+    n = sector.n
+    ctype = cdtype.type
+    extra_global = 1.0 + 0.0j
+
+    by_byte_1q: dict[int, list[tuple[int, int, complex]]] = {}
+    for q, phase in pending_1q.items():
+        if phase == 1.0:
+            continue
+        bit_pos = n - 1 - q
+        by_byte_1q.setdefault(bit_pos >> 3, []).append((q, bit_pos & 7, phase))
+
+    active_bytes = set(by_byte_1q.keys()) | set(pending_byte_2q.keys())
+    for byte_idx in active_bytes:
+        gates_1q = by_byte_1q.get(byte_idx, ())
+        gates_2q = pending_byte_2q.get(byte_idx, ())
+        total_gates = len(gates_1q) + len(gates_2q)
+        if total_gates == 0:
+            continue
+        if total_gates == 1 and len(gates_1q) == 1:
+            q, _, phase = gates_1q[0]
+            if use_idx1 or phase == 0.0:
+                idx = sector.get_idx1(q)
+                if idx.size:
+                    state[idx] *= ctype(phase)
+            else:
+                extra_global *= phase
+                idx = sector.get_idx0(q)
+                if idx.size:
+                    state[idx] *= ctype(1.0 / phase)
+            continue
+
+        lut = np.ones(256, dtype=cdtype)
+        for _, local_bit, phase in gates_1q:
+            step = 1 << local_bit
+            lut.reshape(-1, 2, step)[:, 1, :] *= ctype(phase)
+        for kind, b0, b1, phase in gates_2q:
+            if kind == 0:
+                # cz / cp: multiply entries where both local bits b0 and b1 are 1
+                mask = (1 << b0) | (1 << b1)
+                lut[(_BYTE_VALS & mask) == mask] *= ctype(phase)
+            else:
+                # rzz: multiply entries where local bits b0 and b1 differ
+                diff = (((_BYTE_VALS >> b0) ^ (_BYTE_VALS >> b1)) & 1) != 0
+                lut[diff] *= ctype(phase)
+        state *= lut[sector.get_byte(byte_idx)]
+
+    pending_1q.clear()
+    pending_byte_2q.clear()
+    return extra_global
 
 
 @dataclass(frozen=True)
@@ -211,15 +736,10 @@ class SymmetrySubspaceSimulator:
                     "1-qubit unitary gate does not conserve U(1) particle number."
                 )
         elif num_gate_qubits == 2:
-            # Indices: 0=|00>, 1=|01>, 2=|10>, 3=|11>
-            for r in range(4):
-                for c in range(4):
-                    rw = 0 if r == 0 else (2 if r == 3 else 1)
-                    cw = 0 if c == 0 else (2 if c == 3 else 1)
-                    if rw != cw and abs(matrix[r, c]) > tol:
-                        raise ValidationError(
-                            "2-qubit unitary gate does not conserve U(1) particle number."
-                        )
+            if np.any(np.abs(matrix[_U1_FORBIDDEN_2Q_R, _U1_FORBIDDEN_2Q_C]) > tol):
+                raise ValidationError(
+                    "2-qubit unitary gate does not conserve U(1) particle number."
+                )
         else:
             raise ValidationError(
                 f"Subspace simulator supports 1- or 2-qubit unitary gates; got "
@@ -237,10 +757,11 @@ class SymmetrySubspaceSimulator:
     ) -> None:
         bit = np.uint64(1 << (num_qubits - 1 - qubit))
         mask1 = (basis & bit) != 0
+        ctype = state.dtype.type
         if d0 != 1.0:
-            state[~mask1] *= d0
+            state[~mask1] *= ctype(d0)
         if d1 != 1.0:
-            state[mask1] *= d1
+            state[mask1] *= ctype(d1)
 
     def _apply_2q_block(
         self,
@@ -262,25 +783,24 @@ class SymmetrySubspaceSimulator:
         bit1 = np.uint64(1 << (num_qubits - 1 - q1))
         m0 = (basis & bit0) != 0
         m1 = (basis & bit1) != 0
+        ctype = state.dtype.type
 
         if u00 != 1.0:
-            state[(~m0) & (~m1)] *= u00
+            state[(~m0) & (~m1)] *= ctype(u00)
         if u11 != 1.0:
-            state[m0 & m1] *= u11
+            state[m0 & m1] *= ctype(u11)
 
-        # Pairs where (q0=0, q1=1) and (q0=1, q1=0)
         if k == 0 or k == num_qubits:
             return
         idx_01 = np.flatnonzero((~m0) & m1)
         if idx_01.size == 0:
             return
-        flipped = basis[idx_01] ^ (bit0 | bit1)
-        idx_10 = _combinadic_rank(flipped, pascal, k)
+        idx_10 = np.flatnonzero(m0 & (~m1))
 
-        a01 = state[idx_01].copy()
-        a10 = state[idx_10].copy()
-        state[idx_01] = u01_01 * a01 + u01_10 * a10
-        state[idx_10] = u10_01 * a01 + u10_10 * a10
+        a01 = state[idx_01]
+        a10 = state[idx_10]
+        state[idx_01] = ctype(u01_01) * a01 + ctype(u01_10) * a10
+        state[idx_10] = ctype(u10_01) * a01 + ctype(u10_10) * a10
 
     def _expectation_subspace(
         self,
@@ -291,54 +811,18 @@ class SymmetrySubspaceSimulator:
         k: int,
         observable,
     ) -> float:
-        total = 0.0
-        probs: np.ndarray | None = None
-        for term in _pauli_terms(observable):
-            coeff = float(term.coefficient)
-            if coeff == 0.0:
-                continue
-            word = _dense_word(term)
-            # _masks expects q0 at bit 0; word[::-1] puts q_{n-1} at bit 0, matching big-endian
-            # basis.
-            flip_mask, z_mask = _masks(word[::-1])
-            y_count = word.count("Y")
-
-            if flip_mask == 0:
-                if probs is None:
-                    probs = np.real(state * np.conj(state))
-                if z_mask == 0:
-                    total += coeff * float(np.sum(probs))
-                else:
-                    neg = _parity_u64(basis, z_mask)
-                    total += coeff * float(np.sum(np.where(neg, -probs, probs)))
-                continue
-
-            # Off-diagonal (hopping) Pauli term: flip_mask != 0
-            # Only conserves Hamming weight if popcount(flip_mask) is even and flipped state has
-            # weight k.
-            if int(flip_mask).bit_count() % 2 != 0:
-                continue
-            target_states = basis ^ np.uint64(flip_mask)
-            valid = _popcount_u64(target_states) == np.uint64(k)
-            if not np.any(valid):
-                continue
-            src_idx = np.flatnonzero(valid)
-            dst_idx = _combinadic_rank(target_states[src_idx], pascal, k)
-            amp_prod = np.conj(state[dst_idx]) * state[src_idx]
-            if z_mask:
-                neg = _parity_u64(basis[src_idx], z_mask)
-                amp_prod = np.where(neg, -amp_prod, amp_prod)
-            phase = (1j) ** y_count
-            total += coeff * float(np.real(phase * np.sum(amp_prod)))
-        return total
+        sector = _get_sector(num_qubits, k)
+        compiled = sector.get_compiled_observable(observable)
+        val, _ = _eval_compiled_observable(state, compiled, None)
+        return val
 
     def expand_statevector(self, report: SubspaceSimReport) -> np.ndarray:
         """Expand a subspace statevector into the full 2^n Hilbert space."""
         if report.num_qubits > 24:
             raise ValidationError("expand_statevector is restricted to num_qubits <= 24.")
-        basis = _generate_subspace_basis(report.num_qubits, report.particle_number)
+        sector = _get_sector(report.num_qubits, report.particle_number)
         full = np.zeros(report.full_dim, dtype=report.statevector_subspace.dtype)
-        full[basis] = report.statevector_subspace
+        full[sector.basis] = report.statevector_subspace
         return full
 
     def simulate(
@@ -382,111 +866,239 @@ class SymmetrySubspaceSimulator:
                     f"unsupported in subspace mode."
                 )
 
-        basis = _generate_subspace_basis(n, k)
-        pascal = _pascal_table(n, k)
+        sector = _get_sector(n, k)
         cdtype = np.dtype(self.config.dtype)
+        ctype = cdtype.type
+        rtype = np.float32 if cdtype == np.complex64 else np.float64
         state = np.zeros(subspace_dim, dtype=cdtype)
 
-        init_int = sum(1 << (n - 1 - q) for q in occ)
-        init_rank = int(_combinadic_rank(np.array([init_int], dtype=np.uint64), pascal, k)[0])
+        if k == 0 or k == n:
+            init_rank = 0
+        else:
+            pascal = sector.pascal
+            init_rank = 0
+            for j, pos in enumerate(sorted(n - 1 - q for q in occ), start=1):
+                init_rank += int(pascal[pos, j])
         state[init_rank] = 1.0
+
+        use_idx1 = k <= (n >> 1)
+        global_factor = 1.0 + 0.0j
+        pending_1q: dict[int, complex] = {}
+        pending_byte_2q: dict[int, list[tuple[int, int, int, complex]]] = {}
 
         for op in circuit.operations:
             name = op.name
-            if name == "barrier" or name in ("id", "i"):
+            if name == "barrier" or name == "id" or name == "i":
                 continue
-            params = [float(p.evaluate(resolved)) for p in op.params]
 
             if name == "z":
-                self._apply_1q_diag(state, basis, n, op.qubits[0], 1.0, -1.0)
+                q = op.qubits[0]
+                pending_1q[q] = -pending_1q.get(q, 1.0 + 0.0j)
             elif name == "s":
-                self._apply_1q_diag(state, basis, n, op.qubits[0], 1.0, 1j)
+                q = op.qubits[0]
+                pending_1q[q] = pending_1q.get(q, 1.0 + 0.0j) * 1j
             elif name == "sdg":
-                self._apply_1q_diag(state, basis, n, op.qubits[0], 1.0, -1j)
+                q = op.qubits[0]
+                pending_1q[q] = pending_1q.get(q, 1.0 + 0.0j) * (-1j)
             elif name == "t":
-                self._apply_1q_diag(state, basis, n, op.qubits[0], 1.0, np.exp(1j * math.pi / 4.0))
+                q = op.qubits[0]
+                pending_1q[q] = pending_1q.get(q, 1.0 + 0.0j) * _T_PHASE
             elif name == "tdg":
-                self._apply_1q_diag(state, basis, n, op.qubits[0], 1.0, np.exp(-1j * math.pi / 4.0))
+                q = op.qubits[0]
+                pending_1q[q] = pending_1q.get(q, 1.0 + 0.0j) * _TDG_PHASE
             elif name == "p":
-                self._apply_1q_diag(state, basis, n, op.qubits[0], 1.0, np.exp(1j * params[0]))
+                theta = float(op.params[0].evaluate(resolved))
+                q = op.qubits[0]
+                pending_1q[q] = pending_1q.get(q, 1.0 + 0.0j) * cmath.exp(1j * theta)
             elif name == "rz":
-                theta = params[0]
-                self._apply_1q_diag(
-                    state, basis, n, op.qubits[0], np.exp(-0.5j * theta), np.exp(0.5j * theta)
-                )
+                theta = float(op.params[0].evaluate(resolved))
+                q = op.qubits[0]
+                global_factor *= cmath.exp(-0.5j * theta)
+                pending_1q[q] = pending_1q.get(q, 1.0 + 0.0j) * cmath.exp(1j * theta)
             elif name == "cz":
                 q0, q1 = op.qubits
-                bit0 = np.uint64(1 << (n - 1 - q0))
-                bit1 = np.uint64(1 << (n - 1 - q1))
-                state[((basis & bit0) != 0) & ((basis & bit1) != 0)] *= -1.0
+                b0_pos = n - 1 - q0
+                b1_pos = n - 1 - q1
+                if (b0_pos >> 3) == (b1_pos >> 3) and (pending_1q or pending_byte_2q):
+                    pending_byte_2q.setdefault(b0_pos >> 3, []).append(
+                        (0, b0_pos & 7, b1_pos & 7, -1.0 + 0.0j)
+                    )
+                else:
+                    idx_11 = sector.get_pair_11(q0, q1)
+                    if idx_11.size:
+                        state[idx_11] *= rtype(-1.0)
             elif name == "cp":
                 q0, q1 = op.qubits
-                bit0 = np.uint64(1 << (n - 1 - q0))
-                bit1 = np.uint64(1 << (n - 1 - q1))
-                state[((basis & bit0) != 0) & ((basis & bit1) != 0)] *= np.exp(1j * params[0])
+                theta = float(op.params[0].evaluate(resolved))
+                b0_pos = n - 1 - q0
+                b1_pos = n - 1 - q1
+                if (b0_pos >> 3) == (b1_pos >> 3) and (pending_1q or pending_byte_2q):
+                    pending_byte_2q.setdefault(b0_pos >> 3, []).append(
+                        (0, b0_pos & 7, b1_pos & 7, cmath.exp(1j * theta))
+                    )
+                else:
+                    idx_11 = sector.get_pair_11(q0, q1)
+                    if idx_11.size:
+                        state[idx_11] *= ctype(cmath.exp(1j * theta))
             elif name == "rzz":
                 q0, q1 = op.qubits
-                theta = params[0]
-                bit0 = np.uint64(1 << (n - 1 - q0))
-                bit1 = np.uint64(1 << (n - 1 - q1))
-                same = ((basis & bit0) != 0) == ((basis & bit1) != 0)
-                ep = np.exp(-0.5j * theta)
-                em = np.exp(0.5j * theta)
-                state[same] *= ep
-                state[~same] *= em
+                theta = float(op.params[0].evaluate(resolved))
+                global_factor *= cmath.exp(-0.5j * theta)
+                b0_pos = n - 1 - q0
+                b1_pos = n - 1 - q1
+                if (b0_pos >> 3) == (b1_pos >> 3) and (pending_1q or pending_byte_2q):
+                    pending_byte_2q.setdefault(b0_pos >> 3, []).append(
+                        (1, b0_pos & 7, b1_pos & 7, cmath.exp(1j * theta))
+                    )
+                else:
+                    idx_01, idx_10 = sector.get_pair_hop(q0, q1)
+                    if idx_01.size:
+                        ratio = ctype(cmath.exp(1j * theta))
+                        state[idx_01] *= ratio
+                        state[idx_10] *= ratio
             elif name == "swap":
+                if pending_1q or pending_byte_2q:
+                    global_factor *= _flush_pending_diagonal(
+                        state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
+                    )
                 q0, q1 = op.qubits
-                self._apply_2q_block(
-                    state, basis, pascal, n, k, q0, q1, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0
-                )
+                idx_01, idx_10 = sector.get_pair_hop(q0, q1)
+                if idx_01.size:
+                    a01 = state[idx_01]
+                    state[idx_01] = state[idx_10]
+                    state[idx_10] = a01
             elif name == "iswap":
+                if pending_1q or pending_byte_2q:
+                    global_factor *= _flush_pending_diagonal(
+                        state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
+                    )
                 q0, q1 = op.qubits
-                self._apply_2q_block(state, basis, pascal, n, k, q0, q1, 1.0, 1.0, 0.0, 1j, 1j, 0.0)
+                idx_01, idx_10 = sector.get_pair_hop(q0, q1)
+                if idx_01.size:
+                    a01 = state[idx_01]
+                    ij = ctype(1j)
+                    state[idx_01] = ij * state[idx_10]
+                    state[idx_10] = ij * a01
             elif name == "givens":
+                if pending_1q or pending_byte_2q:
+                    global_factor *= _flush_pending_diagonal(
+                        state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
+                    )
                 q0, q1 = op.qubits
-                c, s = math.cos(params[0]), math.sin(params[0])
-                self._apply_2q_block(state, basis, pascal, n, k, q0, q1, 1.0, 1.0, c, -s, s, c)
+                idx_01, idx_10 = sector.get_pair_hop(q0, q1)
+                if idx_01.size:
+                    theta = float(op.params[0].evaluate(resolved))
+                    c = rtype(math.cos(theta))
+                    s = rtype(math.sin(theta))
+                    a01 = state[idx_01]
+                    a10 = state[idx_10]
+                    out01 = a01 * c
+                    out01 -= a10 * s
+                    a10 *= c
+                    a10 += a01 * s
+                    state[idx_01] = out01
+                    state[idx_10] = a10
             elif name == "xx_plus_yy":
+                if pending_1q or pending_byte_2q:
+                    global_factor *= _flush_pending_diagonal(
+                        state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
+                    )
                 q0, q1 = op.qubits
-                theta = params[0]
-                beta = params[1] if len(params) > 1 else 0.0
-                c, s = math.cos(0.5 * theta), math.sin(0.5 * theta)
-                off01 = -1j * s * np.exp(-1j * beta)
-                off10 = -1j * s * np.exp(1j * beta)
-                self._apply_2q_block(
-                    state, basis, pascal, n, k, q0, q1, 1.0, 1.0, c, off01, off10, c
-                )
+                idx_01, idx_10 = sector.get_pair_hop(q0, q1)
+                if idx_01.size:
+                    theta = float(op.params[0].evaluate(resolved))
+                    beta = float(op.params[1].evaluate(resolved)) if len(op.params) > 1 else 0.0
+                    c = rtype(math.cos(0.5 * theta))
+                    s = math.sin(0.5 * theta)
+                    off01 = ctype(-1j * s * cmath.exp(-1j * beta))
+                    off10 = ctype(-1j * s * cmath.exp(1j * beta))
+                    a01 = state[idx_01]
+                    a10 = state[idx_10]
+                    out01 = a01 * c
+                    out01 += a10 * off01
+                    a10 *= c
+                    a10 += a01 * off10
+                    state[idx_01] = out01
+                    state[idx_10] = a10
             elif name == "unitary":
                 mat = np.asarray(op.matrix, dtype=cdtype)
                 nq = len(op.qubits)
                 self._validate_unitary_u1(mat, nq)
                 if nq == 1:
-                    self._apply_1q_diag(state, basis, n, op.qubits[0], mat[0, 0], mat[1, 1])
+                    q = op.qubits[0]
+                    d0 = complex(mat[0, 0])
+                    d1 = complex(mat[1, 1])
+                    if d0 != 0.0:
+                        global_factor *= d0
+                        pending_1q[q] = pending_1q.get(q, 1.0 + 0.0j) * (d1 / d0)
+                    else:
+                        if pending_1q or pending_byte_2q:
+                            global_factor *= _flush_pending_diagonal(
+                                state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
+                            )
+                        idx0 = sector.get_idx0(q)
+                        if idx0.size:
+                            state[idx0] = 0.0
+                        if d1 != 1.0:
+                            idx1 = sector.get_idx1(q)
+                            if idx1.size:
+                                state[idx1] *= ctype(d1)
                 else:
+                    if pending_1q or pending_byte_2q:
+                        global_factor *= _flush_pending_diagonal(
+                            state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
+                        )
                     q0, q1 = op.qubits
-                    self._apply_2q_block(
-                        state,
-                        basis,
-                        pascal,
-                        n,
-                        k,
-                        q0,
-                        q1,
-                        mat[0, 0],
-                        mat[3, 3],
-                        mat[1, 1],
-                        mat[1, 2],
-                        mat[2, 1],
-                        mat[2, 2],
-                    )
+                    u00 = mat[0, 0]
+                    u11 = mat[3, 3]
+                    if u00 != 1.0:
+                        idx_00 = sector.get_pair_00(q0, q1)
+                        if idx_00.size:
+                            state[idx_00] *= u00
+                    if u11 != 1.0:
+                        idx_11 = sector.get_pair_11(q0, q1)
+                        if idx_11.size:
+                            state[idx_11] *= u11
+                    idx_01, idx_10 = sector.get_pair_hop(q0, q1)
+                    if idx_01.size:
+                        u01_01 = mat[1, 1]
+                        u01_10 = mat[1, 2]
+                        u10_01 = mat[2, 1]
+                        u10_10 = mat[2, 2]
+                        if not (
+                            u01_01 == 1.0 and u10_10 == 1.0 and u01_10 == 0.0 and u10_01 == 0.0
+                        ):
+                            a01 = state[idx_01]
+                            a10 = state[idx_10]
+                            out01 = a01 * u01_01
+                            out01 += a10 * u01_10
+                            a10 *= u10_10
+                            a10 += a01 * u10_01
+                            state[idx_01] = out01
+                            state[idx_10] = a10
+
+        if pending_1q or pending_byte_2q:
+            global_factor *= _flush_pending_diagonal(
+                state, sector, pending_1q, pending_byte_2q, cdtype, use_idx1
+            )
 
         gp = float(circuit.global_phase.evaluate(resolved))
         if gp != 0.0:
-            state *= np.exp(1j * gp)
+            global_factor *= cmath.exp(1j * gp)
+        if global_factor != 1.0:
+            state *= ctype(global_factor)
 
-        expectations = tuple(
-            self._expectation_subspace(state, basis, pascal, n, k, ob) for ob in obs_tuple
-        )
+        if obs_tuple:
+            probs: np.ndarray | None = None
+            exp_list: list[float] = []
+            for ob in obs_tuple:
+                compiled = sector.get_compiled_observable(ob)
+                val, probs = _eval_compiled_observable(state, compiled, probs)
+                exp_list.append(val)
+            expectations = tuple(exp_list)
+        else:
+            expectations = ()
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return SubspaceSimReport(
             num_qubits=n,
@@ -540,7 +1152,7 @@ class CheckpointStatevectorSimulator:
             state = _apply_matrix(state, matrix, op.qubits, circuit.num_qubits, ops)
         gp = float(circuit.global_phase.evaluate(resolved))
         if gp != 0.0:
-            state *= cdtype.type(np.exp(1j * gp))
+            state *= cdtype.type(cmath.exp(1j * gp))
         return state
 
     def adjoint_vjp_checkpointed(
@@ -665,12 +1277,14 @@ class CheckpointStatevectorSimulator:
             seg_state = checkpoints.pop()
             local_states: list[np.ndarray] = [seg_state]
             local_matrices: list[np.ndarray] = []
+            local_params: list[list[np.ndarray]] = []
             for k in range(start, end):
                 op = ops_list[k]
                 params = [p.evaluate(resolved_bindings) for p in op.params]
                 matrix = _gate_matrix(op.name, params, ops, op.matrix).astype(
                     seg_state.dtype, copy=False
                 )
+                local_params.append(params)
                 local_matrices.append(matrix)
                 if k + 1 < end:
                     seg_state = _apply_matrix(seg_state, matrix, op.qubits, circuit.num_qubits, ops)
@@ -682,7 +1296,7 @@ class CheckpointStatevectorSimulator:
                 matrix = local_matrices[k - start]
                 before = local_states[k - start]
                 if angles:
-                    params = [p.evaluate(resolved_bindings) for p in op.params]
+                    params = local_params[k - start]
                     local_grad = matrix_cotangent(
                         before, costate, op.qubits, circuit.num_qubits, ops
                     ).conj()
@@ -694,7 +1308,7 @@ class CheckpointStatevectorSimulator:
                 inverse = matrix.conj().swapaxes(-1, -2)
                 costate = _apply_matrix(costate, inverse, op.qubits, circuit.num_qubits, ops)
 
-            del local_states, local_matrices
+            del local_states, local_matrices, local_params
 
         if not np.isfinite(result).all():
             raise ValidationError("Checkpointed adjoint derivatives exceed finite real precision.")

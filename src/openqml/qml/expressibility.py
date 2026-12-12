@@ -2,13 +2,15 @@
 
 Grounded in Sim, Johnson & Aspuru-Guzik (Adv. Quantum Technol. 2, 1900070, 2019):
 provides rigorous, quantitative diagnostics for parameterized quantum circuits
-before training on both dense statevector (C99-accelerated) and scalable MPS
-tensor-network backends:
+before training on both dense statevector (vectorized NumPy / C99-accelerated)
+and scalable MPS tensor-network backends:
 
-- ``meyer_wallach_entanglement``: exact global multipartite entanglement measure
-  Q(|psi>) = (2/n) sum_k (1 - Tr(rho_k^2)) in [0, 1], accelerated by the compiled
-  C99 ``meyer_wallach_purity_batch`` kernel in O(n * 2^n) with zero scratch
-  tensor reshaping.
+- ``meyer_wallach_entanglement`` and ``meyer_wallach_entanglement_batch``: exact
+  global multipartite entanglement measure Q(|psi>) = (2/n) sum_k (1 - Tr(rho_k^2))
+  in [0, 1], computed in O(n * 2^n) via zero-copy axis views or the compiled C99
+  ``meyer_wallach_purity_batch`` kernel.
+- ``pairwise_fidelity_matrix``: all-pairs statevector fidelity matrix
+  F_{ij} = |<psi_i|psi_j>|^2 evaluated via a single BLAS Gram matrix product.
 - ``mps_meyer_wallach_entanglement``: exact O(n * chi^3) Meyer-Wallach entanglement
   computed directly from 1-site mixed-canonical MPS reduced density matrices
   rho_k without ever materializing a 2^n statevector.
@@ -32,14 +34,38 @@ from ..errors import ValidationError
 from ..ir.core import Circuit
 from ..sim.dense import statevector
 
+_C99_MEYER_WALLACH_LOADED = False
+_C99_MEYER_WALLACH = None
+_C99_FUBINI_STUDY_LOADED = False
+_C99_FUBINI_STUDY = None
+
+_MAX_BATCH_BYTES = 64 * 1024 * 1024
+
 
 def _get_c99_meyer_wallach():
-    try:
-        from ..sim import _cpu_kernels
+    global _C99_MEYER_WALLACH_LOADED, _C99_MEYER_WALLACH
+    if not _C99_MEYER_WALLACH_LOADED:
+        try:
+            from ..sim import _cpu_kernels
 
-        return getattr(_cpu_kernels, "meyer_wallach_purity_batch", None)
-    except Exception:
-        return None
+            _C99_MEYER_WALLACH = getattr(_cpu_kernels, "meyer_wallach_purity_batch", None)
+        except Exception:
+            _C99_MEYER_WALLACH = None
+        _C99_MEYER_WALLACH_LOADED = True
+    return _C99_MEYER_WALLACH
+
+
+def _get_c99_fubini_study():
+    global _C99_FUBINI_STUDY_LOADED, _C99_FUBINI_STUDY
+    if not _C99_FUBINI_STUDY_LOADED:
+        try:
+            from ..sim import _cpu_kernels
+
+            _C99_FUBINI_STUDY = getattr(_cpu_kernels, "fubini_study_gram", None)
+        except Exception:
+            _C99_FUBINI_STUDY = None
+        _C99_FUBINI_STUDY_LOADED = True
+    return _C99_FUBINI_STUDY
 
 
 @dataclass(frozen=True)
@@ -84,7 +110,8 @@ def meyer_wallach_entanglement(state: np.ndarray) -> float:
     dim = psi.size
     if dim < 2 or (dim & (dim - 1)) != 0:
         raise ValidationError(f"state must have length 2^n with n >= 1, got {dim}.")
-    norm_sq = float(np.vdot(psi, psi).real)
+    abs2 = psi.real * psi.real + psi.imag * psi.imag
+    norm_sq = float(abs2.sum())
     if not math.isfinite(norm_sq) or norm_sq <= 1e-30:
         raise ValidationError("state must have finite nonzero norm.")
     n_qubits = dim.bit_length() - 1
@@ -97,17 +124,129 @@ def meyer_wallach_entanglement(state: np.ndarray) -> float:
         c_fn(psi, out, True)
         return float(out[0])
 
-    psi = psi / math.sqrt(norm_sq)
-    tensor = psi.reshape((2,) * n_qubits)
+    if norm_sq > 1e100 or norm_sq < 1e-100:
+        psi = psi / math.sqrt(norm_sq)
+        abs2 = psi.real * psi.real + psi.imag * psi.imag
+        norm_sq = float(abs2.sum())
+
+    psi_c = psi.conj()
     purity_sum = 0.0
     for k in range(n_qubits):
-        # Move qubit k to axis 0, flatten remaining n-1 qubits into columns -> (2, 2^(n-1))
-        mat = np.moveaxis(tensor, k, 0).reshape(2, -1)
-        rho_k = mat @ mat.conj().T  # exact 2x2 reduced density matrix
-        purity_k = float(np.real(np.sum(rho_k * rho_k.T)))
-        purity_sum += purity_k
-    q_val = 2.0 * (1.0 - purity_sum / float(n_qubits))
+        left = 1 << k
+        right = 1 << (n_qubits - 1 - k)
+        p00 = float(abs2.reshape(left, 2, right)[:, 0, :].sum())
+        p11 = norm_sq - p00
+        v = psi.reshape(1, left, 2, right)
+        vc = psi_c.reshape(1, left, 2, right)
+        p01 = complex(np.einsum("ijk,ijk->i", v[:, :, 0, :], vc[:, :, 1, :])[0])
+        purity_sum += p00 * p00 + p11 * p11 + 2.0 * (p01.real * p01.real + p01.imag * p01.imag)
+
+    purity_avg = (purity_sum / (norm_sq * norm_sq)) / float(n_qubits)
+    q_val = 2.0 * (1.0 - purity_avg)
     return float(np.clip(q_val, 0.0, 1.0))
+
+
+def meyer_wallach_entanglement_batch(states: np.ndarray) -> np.ndarray:
+    """Compute exact Meyer-Wallach global entanglement Q(|psi_b>) for a batch of states.
+
+    Accepts a 2D array of shape ``(B, 2^n)`` and evaluates all ``B`` entanglements
+    in O(B * n * 2^n) using L2-tiled zero-copy reshaped views (or the compiled C99
+    ``meyer_wallach_purity_batch`` kernel when available).
+    """
+    arr = np.ascontiguousarray(states, dtype=np.complex128)
+    if arr.ndim != 2:
+        raise ValidationError(f"states must be a 2D array of shape (B, 2^n), got ndim={arr.ndim}.")
+    batch_size, dim = arr.shape
+    if dim < 2 or (dim & (dim - 1)) != 0:
+        raise ValidationError(f"state dimension must be 2^n with n >= 1, got {dim}.")
+    if batch_size == 0:
+        return np.empty(0, dtype=np.float64)
+
+    n_qubits = dim.bit_length() - 1
+    c_fn = _get_c99_meyer_wallach()
+    if c_fn is not None and n_qubits >= 2:
+        norm_sq_check = np.einsum("ij,ij->i", arr.real, arr.real) + np.einsum(
+            "ij,ij->i", arr.imag, arr.imag
+        )
+        if not np.all(np.isfinite(norm_sq_check)) or np.any(norm_sq_check <= 1e-30):
+            raise ValidationError("all states must have finite nonzero norm.")
+        out = np.empty(batch_size, dtype=np.float64)
+        c_fn(arr, out, True)
+        return out
+
+    if n_qubits == 1:
+        norm_sq_check = np.einsum("ij,ij->i", arr.real, arr.real) + np.einsum(
+            "ij,ij->i", arr.imag, arr.imag
+        )
+        if not np.all(np.isfinite(norm_sq_check)) or np.any(norm_sq_check <= 1e-30):
+            raise ValidationError("all states must have finite nonzero norm.")
+        return np.zeros(batch_size, dtype=np.float64)
+
+    out = np.empty(batch_size, dtype=np.float64)
+    tile = max(1, min(batch_size, 65536 // max(dim, 1)))
+    if tile == 1 and batch_size >= 4 and dim <= 4096:
+        tile = min(batch_size, 4)
+
+    inv_n = 1.0 / float(n_qubits)
+    for start in range(0, batch_size, tile):
+        end = min(start + tile, batch_size)
+        st = arr[start:end]
+        bt = end - start
+        abs2 = st.real * st.real + st.imag * st.imag
+        norm_sq = abs2.sum(axis=1)
+        if not np.all(np.isfinite(norm_sq)) or np.any(norm_sq <= 1e-30):
+            raise ValidationError("all states must have finite nonzero norm.")
+
+        extreme = (norm_sq > 1e100) | (norm_sq < 1e-100)
+        if np.any(extreme):
+            st = st / np.sqrt(norm_sq)[:, None]
+            abs2 = st.real * st.real + st.imag * st.imag
+            norm_sq = abs2.sum(axis=1)
+
+        sct = st.conj()
+        purity_sum = np.zeros(bt, dtype=np.float64)
+        for k in range(n_qubits):
+            left = 1 << k
+            right = 1 << (n_qubits - 1 - k)
+            p00 = abs2.reshape(bt, left, 2, right)[:, :, 0, :].sum(axis=(1, 2))
+            p11 = norm_sq - p00
+            v = st.reshape(bt, left, 2, right)
+            vc = sct.reshape(bt, left, 2, right)
+            a = v[:, :, 0, :]
+            bc = vc[:, :, 1, :]
+            if left == 1:
+                p01 = np.einsum("ij,ij->i", a[:, 0, :], bc[:, 0, :])
+            elif right == 1:
+                p01 = np.einsum("ij,ij->i", a[:, :, 0], bc[:, :, 0])
+            else:
+                p01 = np.einsum("ijk,ijk->i", a, bc)
+            purity_sum += p00 * p00 + p11 * p11 + 2.0 * (p01.real * p01.real + p01.imag * p01.imag)
+
+        purity_sum /= norm_sq * norm_sq
+        out[start:end] = np.clip(2.0 * (1.0 - purity_sum * inv_n), 0.0, 1.0)
+    return out
+
+
+def pairwise_fidelity_matrix(states: np.ndarray) -> np.ndarray:
+    """Compute the full pairwise fidelity matrix F_{ij} = |<psi_i|psi_j>|^2 via BLAS GEMM."""
+    arr = np.ascontiguousarray(states, dtype=np.complex128)
+    if arr.ndim != 2:
+        raise ValidationError(f"states must be a 2D array of shape (B, d), got ndim={arr.ndim}.")
+    batch_size, dim = arr.shape
+    if dim < 1:
+        raise ValidationError(f"state dimension must be >= 1, got {dim}.")
+    if batch_size == 0:
+        return np.empty((0, 0), dtype=np.float64)
+
+    norms = np.sqrt(
+        np.einsum("ij,ij->i", arr.real, arr.real) + np.einsum("ij,ij->i", arr.imag, arr.imag)
+    )
+    if not np.all(np.isfinite(norms)) or np.any(norms <= 1e-15):
+        raise ValidationError("all states must have finite nonzero norm.")
+    unit = arr / norms[:, None]
+    gram = unit @ unit.conj().T
+    fidelities = gram.real * gram.real + gram.imag * gram.imag
+    return np.clip(fidelities, 0.0, 1.0)
 
 
 def mps_meyer_wallach_entanglement(sites: list[np.ndarray]) -> float:
@@ -132,12 +271,17 @@ def mps_meyer_wallach_entanglement(sites: list[np.ndarray]) -> float:
         if k > 0:
             _move_center(work, k - 1, k)
         a_k = work[k]  # (chi_l, 2, chi_r)
-        rho_k = np.einsum("lsr,ltr->st", a_k, a_k.conj())
-        tr = float(np.real(rho_k[0, 0] + rho_k[1, 1]))
+        a0 = a_k[:, 0, :]
+        a1 = a_k[:, 1, :]
+        p00 = float(np.einsum("ij,ij->", a0.real, a0.real) + np.einsum("ij,ij->", a0.imag, a0.imag))
+        p11 = float(np.einsum("ij,ij->", a1.real, a1.real) + np.einsum("ij,ij->", a1.imag, a1.imag))
+        tr = p00 + p11
         if tr <= 1e-30 or not math.isfinite(tr):
             return 0.0
-        rho_k = rho_k / tr
-        purity_k = float(np.real(np.sum(rho_k * rho_k.T)))
+        p01 = complex(np.einsum("ij,ij->", a0, a1.conj()))
+        purity_k = (p00 * p00 + p11 * p11 + 2.0 * (p01.real * p01.real + p01.imag * p01.imag)) / (
+            tr * tr
+        )
         purity_sum += purity_k
 
     q_val = 2.0 * (1.0 - purity_sum / float(n_qubits))
@@ -221,6 +365,13 @@ def haar_fidelity_bin_probs(num_qubits: int, num_bins: int = 75) -> np.ndarray:
     return probs / float(np.sum(probs))
 
 
+def _fast_unit_histogram(values: np.ndarray, num_bins: int) -> np.ndarray:
+    """Fast exact uniform-bin histogram on [0.0, 1.0] via np.bincount."""
+    idx = np.floor(values * float(num_bins)).astype(np.intp)
+    np.clip(idx, 0, num_bins - 1, out=idx)
+    return np.bincount(idx, minlength=num_bins)
+
+
 def expressibility_kl(
     circuit: Circuit,
     *,
@@ -232,9 +383,10 @@ def expressibility_kl(
 ) -> ExpressibilityReport:
     """Estimate ansatz expressibility D_KL(P_PQC || P_Haar), frame potential, and Meyer-Wallach Q.
 
-    Supports both ``backend="dense"`` (batched C99 ``meyer_wallach_purity_batch``) and
-    ``backend="mps"`` (exact O(n * chi^3) MPS overlaps and 1-site RDM Meyer-Wallach Q
-    for large-qubit tensor-network ansatz diagnostics).
+    Supports both ``backend="dense"`` (batched statevector sampling with vectorized
+    paired fidelities and O(n * 2^n) Meyer-Wallach evaluation) and ``backend="mps"``
+    (exact O(n * chi^3) MPS overlaps and 1-site RDM Meyer-Wallach Q for large-qubit
+    tensor-network ansatz diagnostics).
     """
     if not isinstance(circuit, Circuit):
         raise ValidationError("circuit must be an OpenQML Circuit.")
@@ -279,40 +431,58 @@ def expressibility_kl(
         from ..sim._mps import _mps_inner_product
 
         chi = int(max_bond_dimension)
-        for i in range(n_pairs):
-            th1 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
-            th2 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
-            b1 = {name: float(v) for name, v in zip(param_names, th1, strict=False)}
-            b2 = {name: float(v) for name, v in zip(param_names, th2, strict=False)}
-            s1 = _evolve_mps_canonical(circuit.bind(b1), chi)
-            s2 = _evolve_mps_canonical(circuit.bind(b2), chi)
-            ov = complex(_mps_inner_product(s1, s2))
-            fidelities[i] = float(np.clip((ov.real * ov.real) + (ov.imag * ov.imag), 0.0, 1.0))
-            mw_values[2 * i] = mps_meyer_wallach_entanglement(s1)
-            mw_values[2 * i + 1] = mps_meyer_wallach_entanglement(s2)
+        if n_params == 0:
+            s0 = _evolve_mps_canonical(circuit, chi)
+            ov = complex(_mps_inner_product(s0, s0))
+            fidelities.fill(float(np.clip((ov.real * ov.real) + (ov.imag * ov.imag), 0.0, 1.0)))
+            mw_values.fill(mps_meyer_wallach_entanglement(s0))
+        else:
+            thetas = rng.uniform(0.0, 2.0 * math.pi, size=(2 * n_pairs, n_params))
+            for i in range(n_pairs):
+                th1 = thetas[2 * i]
+                th2 = thetas[2 * i + 1]
+                b1 = {name: float(v) for name, v in zip(param_names, th1, strict=False)}
+                b2 = {name: float(v) for name, v in zip(param_names, th2, strict=False)}
+                s1 = _evolve_mps_canonical(circuit.bind(b1), chi)
+                s2 = _evolve_mps_canonical(circuit.bind(b2), chi)
+                ov = complex(_mps_inner_product(s1, s2))
+                fidelities[i] = float(np.clip((ov.real * ov.real) + (ov.imag * ov.imag), 0.0, 1.0))
+                mw_values[2 * i] = mps_meyer_wallach_entanglement(s1)
+                mw_values[2 * i + 1] = mps_meyer_wallach_entanglement(s2)
     else:
         dim = 1 << n_qubits
-        all_states = np.empty((2 * n_pairs, dim), dtype=np.complex128)
-        for i in range(n_pairs):
-            th1 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
-            th2 = rng.uniform(0.0, 2.0 * math.pi, size=n_params)
-            b1 = {name: float(v) for name, v in zip(param_names, th1, strict=False)}
-            b2 = {name: float(v) for name, v in zip(param_names, th2, strict=False)}
-            psi1 = np.asarray(statevector(circuit.bind(b1)), dtype=np.complex128).reshape(-1)
-            psi2 = np.asarray(statevector(circuit.bind(b2)), dtype=np.complex128).reshape(-1)
-            all_states[2 * i] = psi1
-            all_states[2 * i + 1] = psi2
-            ov = complex(np.vdot(psi1, psi2))
-            fidelities[i] = float(np.clip((ov.real * ov.real) + (ov.imag * ov.imag), 0.0, 1.0))
-
-        c_fn = _get_c99_meyer_wallach()
-        if c_fn is not None and n_qubits >= 2:
-            c_fn(all_states, mw_values, True)
+        if n_params == 0:
+            psi0 = np.asarray(statevector(circuit, backend="numpy"), dtype=np.complex128).reshape(
+                -1
+            )
+            ov = complex(np.vdot(psi0, psi0))
+            fidelities.fill(float(np.clip((ov.real * ov.real) + (ov.imag * ov.imag), 0.0, 1.0)))
+            mw_values.fill(meyer_wallach_entanglement(psi0))
         else:
-            for idx in range(2 * n_pairs):
-                mw_values[idx] = meyer_wallach_entanglement(all_states[idx])
+            thetas = rng.uniform(0.0, 2.0 * math.pi, size=(2 * n_pairs, n_params))
+            bytes_per_pair = 2 * dim * 16
+            chunk_pairs = max(1, min(n_pairs, _MAX_BATCH_BYTES // max(bytes_per_pair, 1)))
+            for p0 in range(0, n_pairs, chunk_pairs):
+                p1 = min(p0 + chunk_pairs, n_pairs)
+                k = p1 - p0
+                sub = thetas[2 * p0 : 2 * p1]
+                bind_chunk = {name: sub[:, j] for j, name in enumerate(param_names)}
+                states = np.asarray(
+                    statevector(
+                        circuit,
+                        bindings=bind_chunk,
+                        batch_shape=(2 * k,),
+                        backend="numpy",
+                    ),
+                    dtype=np.complex128,
+                ).reshape(2 * k, dim)
+                s1 = states[0::2]
+                s2 = states[1::2]
+                ov = np.einsum("ij,ij->i", s1.conj(), s2)
+                fidelities[p0:p1] = np.clip(ov.real * ov.real + ov.imag * ov.imag, 0.0, 1.0)
+                mw_values[2 * p0 : 2 * p1] = meyer_wallach_entanglement_batch(states)
 
-    counts, _ = np.histogram(fidelities, bins=n_bins, range=(0.0, 1.0))
+    counts = _fast_unit_histogram(fidelities, n_bins)
     p_pqc = counts.astype(np.float64) / float(n_pairs)
     p_haar = haar_fidelity_bin_probs(n_qubits, num_bins=n_bins)
 
@@ -323,7 +493,7 @@ def expressibility_kl(
 
     d = float(1 << n_qubits)
     haar_fp = 2.0 / (d * (d + 1.0))
-    emp_fp = float(np.mean(fidelities**2))
+    emp_fp = float(np.mean(fidelities * fidelities))
     gap = emp_fp - haar_fp
 
     return ExpressibilityReport(
@@ -384,9 +554,10 @@ def quantum_effective_dimension(
 ) -> EffectiveDimensionReport:
     """Compute the Abbas et al. (2021) Quantum Effective Dimension from exact QFI spectra.
 
-    Uses F(theta) = 4 * g_FS(theta) computed via the C99 ``fubini_study_gram`` kernel
-    on ``backend="dense"`` or native ``mps_fubini_study_metric`` on ``backend="mps"``,
-    with overflow-safe log-sum-exp evaluation of:
+    Uses F(theta) = 4 * g_FS(theta) computed via batched statevector finite differences
+    (or C99 ``fubini_study_gram`` when available) on ``backend="dense"`` or native
+    ``mps_fubini_study_metric`` on ``backend="mps"``, with overflow-safe log-sum-exp
+    evaluation of:
         d_{gamma, n} = 2 * log( (1/S) * sum_s sqrt(det(I + (gamma*n/(2*pi*log n)) * F_hat_s)) )
                        / log(gamma*n/(2*pi*log n))
     """
@@ -464,15 +635,14 @@ def quantum_effective_dimension(
         )
 
     rng = np.random.default_rng(int(seed))
-    qfi_mats: list[np.ndarray] = []
-    ranks: list[int] = []
-    traces: list[float] = []
+    thetas = rng.uniform(0.0, 2.0 * math.pi, size=(n_samp, d_params))
+    f_mats = np.empty((n_samp, d_params, d_params), dtype=np.float64)
 
     if backend == "mps":
         from ..sim._mps import mps_fubini_study_metric
 
-        for _ in range(n_samp):
-            th = rng.uniform(0.0, 2.0 * math.pi, size=d_params)
+        for s_idx in range(n_samp):
+            th = thetas[s_idx]
             bind = {name: float(v) for name, v in zip(param_names, th, strict=False)}
             g_fs = np.asarray(
                 mps_fubini_study_metric(
@@ -480,50 +650,61 @@ def quantum_effective_dimension(
                 ),
                 dtype=np.float64,
             )
-            f_mat = 4.0 * 0.5 * (g_fs + g_fs.T)
-            qfi_mats.append(f_mat)
-            evals = np.linalg.eigvalsh(f_mat)
-            ranks.append(int(np.sum(evals > rank_tol)))
-            traces.append(float(np.sum(np.maximum(evals, 0.0))))
+            f_mats[s_idx] = 2.0 * (g_fs + g_fs.T)
     else:
-        try:
-            from ..sim import _cpu_kernels
-
-            c_fs = getattr(_cpu_kernels, "fubini_study_gram", None)
-        except Exception:
-            c_fs = None
+        c_fs = _get_c99_fubini_study()
         dim = 1 << n_qubits
-        inv_2eps = 0.5 / float(fd_eps)
-        for _ in range(n_samp):
-            th = rng.uniform(0.0, 2.0 * math.pi, size=d_params)
-            bind = {name: float(v) for name, v in zip(param_names, th, strict=False)}
-            psi = np.ascontiguousarray(
-                statevector(circuit.bind(bind)), dtype=np.complex128
-            ).reshape(dim)
-            dpsi = np.empty((d_params, dim), dtype=np.complex128)
-            for j, name in enumerate(param_names):
-                bp = dict(bind)
-                bm = dict(bind)
-                bp[name] = float(th[j] + fd_eps)
-                bm[name] = float(th[j] - fd_eps)
-                sv_p = np.asarray(statevector(circuit.bind(bp)), dtype=np.complex128).reshape(dim)
-                sv_m = np.asarray(statevector(circuit.bind(bm)), dtype=np.complex128).reshape(dim)
-                dpsi[j] = (sv_p - sv_m) * inv_2eps
-            if c_fs is not None:
-                g_fs = np.empty((d_params, d_params), dtype=np.float64)
-                c_fs(psi, np.ascontiguousarray(dpsi), g_fs, True)
-            else:
-                ov = dpsi @ psi.conj()
-                g_fs = np.real((dpsi.conj() @ dpsi.T) - np.outer(ov.conj(), ov))
-                g_fs = 0.5 * (g_fs + g_fs.T)
-            f_mat = 4.0 * g_fs
-            qfi_mats.append(f_mat)
-            evals = np.linalg.eigvalsh(f_mat)
-            ranks.append(int(np.sum(evals > rank_tol)))
-            traces.append(float(np.sum(np.maximum(evals, 0.0))))
+        eps = float(fd_eps)
+        inv_2eps = 0.5 / eps
+        stride_per_sample = 1 + 2 * d_params
+        bytes_per_sample = stride_per_sample * dim * 16
+        chunk_samples = max(1, min(n_samp, _MAX_BATCH_BYTES // max(bytes_per_sample, 1)))
 
-    mean_trace = float(np.mean(traces))
-    mean_rank = float(np.mean(ranks))
+        # Prebuild shift template of shape (1 + 2*P, P)
+        shifts = np.zeros((stride_per_sample, d_params), dtype=np.float64)
+        idx_p = np.arange(d_params)
+        shifts[1 + idx_p, idx_p] = eps
+        shifts[1 + d_params + idx_p, idx_p] = -eps
+
+        for s0 in range(0, n_samp, chunk_samples):
+            s1 = min(s0 + chunk_samples, n_samp)
+            cs = s1 - s0
+            grid = (thetas[s0:s1, None, :] + shifts[None, :, :]).reshape(
+                cs * stride_per_sample, d_params
+            )
+            bind_chunk = {name: grid[:, j] for j, name in enumerate(param_names)}
+            sv = np.asarray(
+                statevector(
+                    circuit,
+                    bindings=bind_chunk,
+                    batch_shape=(cs * stride_per_sample,),
+                    backend="numpy",
+                ),
+                dtype=np.complex128,
+            ).reshape(cs, stride_per_sample, dim)
+
+            psi = sv[:, 0, :]
+            dpsi = (sv[:, 1 : 1 + d_params, :] - sv[:, 1 + d_params :, :]) * inv_2eps
+            if c_fs is not None:
+                for local_i in range(cs):
+                    g_fs = np.empty((d_params, d_params), dtype=np.float64)
+                    c_fs(
+                        np.ascontiguousarray(psi[local_i]),
+                        np.ascontiguousarray(dpsi[local_i]),
+                        g_fs,
+                        True,
+                    )
+                    f_mats[s0 + local_i] = 4.0 * g_fs
+            else:
+                ov = np.einsum("spd,sd->sp", dpsi, psi.conj())
+                gram = np.matmul(dpsi.conj(), np.swapaxes(dpsi, -1, -2))
+                g_fs = np.real(gram - ov.conj()[:, :, None] * ov[:, None, :])
+                f_mats[s0:s1] = 2.0 * (g_fs + np.swapaxes(g_fs, -1, -2))
+
+    evals = np.linalg.eigvalsh(f_mats)  # (n_samp, d_params)
+    pos_evals = np.maximum(evals, 0.0)
+    mean_rank = float(np.mean(np.sum(evals > rank_tol, axis=1)))
+    mean_trace = float(np.mean(np.sum(pos_evals, axis=1)))
     eff_dims: list[float] = []
     norm_eff_dims: list[float] = []
 
@@ -532,12 +713,10 @@ def quantum_effective_dimension(
         norm_eff_dims = [0.0 for _ in n_list]
     else:
         scale_f = float(d_params) / mean_trace
-        eigs_list = [np.maximum(np.linalg.eigvalsh(scale_f * fm), 0.0) for fm in qfi_mats]
+        scaled_eigs = scale_f * pos_evals
         for n_val in n_list:
             kappa = (g_val * float(n_val)) / (2.0 * math.pi * math.log(float(n_val)))
-            half_log_dets = np.array(
-                [0.5 * float(np.sum(np.log1p(kappa * ev))) for ev in eigs_list], dtype=np.float64
-            )
+            half_log_dets = 0.5 * np.sum(np.log1p(kappa * scaled_eigs), axis=1)
             max_h = float(np.max(half_log_dets))
             log_mean = max_h + math.log(float(np.mean(np.exp(half_log_dets - max_h))))
             denom = math.log(kappa) if kappa > 1.0 else math.log1p(kappa)
@@ -568,5 +747,7 @@ __all__ = [
     "expressibility_kl",
     "haar_fidelity_bin_probs",
     "meyer_wallach_entanglement",
+    "meyer_wallach_entanglement_batch",
     "mps_meyer_wallach_entanglement",
+    "pairwise_fidelity_matrix",
 ]

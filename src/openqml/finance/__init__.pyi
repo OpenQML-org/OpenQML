@@ -37,6 +37,8 @@ from .quantum import PortfolioDecision as PortfolioDecision
 from .quantum import PortfolioSamples as PortfolioSamples
 from .quantum import PortfolioSelection as PortfolioSelection
 from .quantum import SelectionResult as SelectionResult
+from .quantum_greeks import QuantumAsianPricer as QuantumAsianPricer
+from .quantum_greeks import QuantumAsianResult as QuantumAsianResult
 from .quantum_greeks import QuantumAutocallablePricer as QuantumAutocallablePricer
 from .quantum_greeks import QuantumAutocallableResult as QuantumAutocallableResult
 from .quantum_greeks import QuantumBarrierPricer as QuantumBarrierPricer
@@ -45,14 +47,18 @@ from .quantum_greeks import QuantumBasketPricer as QuantumBasketPricer
 from .quantum_greeks import QuantumBasketResult as QuantumBasketResult
 from .quantum_greeks import QuantumBermudanPricer as QuantumBermudanPricer
 from .quantum_greeks import QuantumBermudanResult as QuantumBermudanResult
+from .quantum_greeks import QuantumCIRBondPricer as QuantumCIRBondPricer
+from .quantum_greeks import QuantumCIRBondResult as QuantumCIRBondResult
 from .quantum_greeks import QuantumCreditCVAPricer as QuantumCreditCVAPricer
 from .quantum_greeks import QuantumCreditCVAResult as QuantumCreditCVAResult
+from .quantum_greeks import QuantumDupireLocalVolPricer as QuantumDupireLocalVolPricer
 from .quantum_greeks import QuantumGreeksEstimator as QuantumGreeksEstimator
 from .quantum_greeks import QuantumGreeksResult as QuantumGreeksResult
 from .quantum_greeks import QuantumHestonPricer as QuantumHestonPricer
 from .quantum_greeks import QuantumHestonResult as QuantumHestonResult
 from .quantum_greeks import QuantumJumpDiffusionPricer as QuantumJumpDiffusionPricer
 from .quantum_greeks import QuantumJumpDiffusionResult as QuantumJumpDiffusionResult
+from .quantum_greeks import QuantumLocalVolResult as QuantumLocalVolResult
 from .quantum_greeks import QuantumLookbackPricer as QuantumLookbackPricer
 from .quantum_greeks import QuantumLookbackResult as QuantumLookbackResult
 from .quantum_greeks import QuantumOptionSpec as QuantumOptionSpec
@@ -60,6 +66,8 @@ from .quantum_greeks import QuantumRainbowPricer as QuantumRainbowPricer
 from .quantum_greeks import QuantumRainbowResult as QuantumRainbowResult
 from .quantum_greeks import QuantumSABRPricer as QuantumSABRPricer
 from .quantum_greeks import QuantumSABRResult as QuantumSABRResult
+from .quantum_greeks import QuantumSwaptionPricer as QuantumSwaptionPricer
+from .quantum_greeks import QuantumSwaptionResult as QuantumSwaptionResult
 from .quantum_greeks import QuantumVarianceSwapPricer as QuantumVarianceSwapPricer
 from .quantum_greeks import QuantumVarianceSwapResult as QuantumVarianceSwapResult
 from .quantum_greeks import QuantumVasicekBondPricer as QuantumVasicekBondPricer
@@ -73,6 +81,8 @@ from .quantum_portfolio import WarmStartState as WarmStartState
 from .quantum_portfolio import WSCAOQAResult as WSCAOQAResult
 from .quantum_portfolio import optimize_cardinality_portfolio as optimize_cardinality_portfolio
 from .quantum_portfolio import warm_start_relaxation as warm_start_relaxation
+from .quantum_risk import QuantumPortfolioCVaRDecomposer as QuantumPortfolioCVaRDecomposer
+from .quantum_risk import QuantumPortfolioCVaRResult as QuantumPortfolioCVaRResult
 from .quantum_risk import QuantumTailRiskEstimator as QuantumTailRiskEstimator
 from .quantum_risk import QuantumTailRiskResult as QuantumTailRiskResult
 from .quantum_risk import build_distribution_circuit as build_distribution_circuit

@@ -4,6 +4,7 @@ semantics.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -25,6 +26,76 @@ SUPPORTED_DIALECTS: tuple[str, ...] = (
 
 _PHASE_TOL = 1e-13
 _SVD_TOL = 1e-10
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+
+# Precomputed constant matrices for 2Q KAK Cartan synthesis and 1Q gate transforms
+_MAGIC_M = _INV_SQRT2 * np.array(
+    [
+        [1.0, 0.0, 0.0, 1.0j],
+        [0.0, 1.0j, 1.0, 0.0],
+        [0.0, 1.0j, -1.0, 0.0],
+        [1.0, 0.0, 0.0, -1.0j],
+    ],
+    dtype=np.complex128,
+)
+_MAGIC_M.setflags(write=False)
+
+_MAGIC_MH = np.ascontiguousarray(_MAGIC_M.conj().T)
+_MAGIC_MH.setflags(write=False)
+
+_RZ_PI_2 = np.array(
+    [[complex(_INV_SQRT2, -_INV_SQRT2), 0.0], [0.0, complex(_INV_SQRT2, _INV_SQRT2)]],
+    dtype=np.complex128,
+)
+_RZ_PI_2.setflags(write=False)
+
+_RZ_NEG_PI_2 = np.array(
+    [[complex(_INV_SQRT2, _INV_SQRT2), 0.0], [0.0, complex(_INV_SQRT2, -_INV_SQRT2)]],
+    dtype=np.complex128,
+)
+_RZ_NEG_PI_2.setflags(write=False)
+
+_PAULI_X = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+_PAULI_X.setflags(write=False)
+
+_PAULI_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+_PAULI_Y.setflags(write=False)
+
+_PAULI_Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+_PAULI_Z.setflags(write=False)
+
+_H_MAT = np.array(
+    [[_INV_SQRT2, _INV_SQRT2], [_INV_SQRT2, -_INV_SQRT2]],
+    dtype=np.complex128,
+)
+_H_MAT.setflags(write=False)
+
+_S_MAT = np.array([[1.0, 0.0], [0.0, 1.0j]], dtype=np.complex128)
+_S_MAT.setflags(write=False)
+
+_SDG_MAT = np.array([[1.0, 0.0], [0.0, -1.0j]], dtype=np.complex128)
+_SDG_MAT.setflags(write=False)
+
+_SH_MAT = _S_MAT @ _H_MAT
+_SH_MAT.setflags(write=False)
+
+_HSDG_MAT = _H_MAT @ _SDG_MAT
+_HSDG_MAT.setflags(write=False)
+
+_RZ_PI_2_H = _RZ_PI_2 @ _H_MAT
+_RZ_PI_2_H.setflags(write=False)
+
+_RZ_NEG_PI_2_H = _RZ_NEG_PI_2 @ _H_MAT
+_RZ_NEG_PI_2_H.setflags(write=False)
+
+_SQRT_X = 0.5 * np.array([[1.0 + 1j, 1.0 - 1j], [1.0 - 1j, 1.0 + 1j]], dtype=np.complex128)
+_SQRT_X.setflags(write=False)
+
+_SQRT_X_DAG = np.ascontiguousarray(_SQRT_X.conj().T)
+_SQRT_X_DAG.setflags(write=False)
+
+_FIXED_OP_CACHE: dict[tuple[str, tuple[int, ...]], Operation] = {}
+_MAX_FIXED_OP_CACHE = 8192
 
 
 # Internal pure-NumPy linear algebra & unitary simulation helpers
@@ -35,6 +106,15 @@ def _expr(value: float) -> Expression:
 
 
 def _op(name: str, qubits: tuple[int, ...], params: tuple[float, ...] = ()) -> Operation:
+    if not params:
+        key = (name, qubits)
+        cached = _FIXED_OP_CACHE.get(key)
+        if cached is not None:
+            return cached
+        op = Operation(name=name, qubits=qubits, params=())
+        if len(_FIXED_OP_CACHE) < _MAX_FIXED_OP_CACHE:
+            _FIXED_OP_CACHE[key] = op
+        return op
     return Operation(name=name, qubits=qubits, params=tuple(_expr(p) for p in params))
 
 
@@ -45,10 +125,36 @@ def _validate_unitary(matrix: Any, *, name: str = "unitary", atol: float = 1e-6)
     d = arr.shape[0]
     if d < 2 or (d & (d - 1)) != 0:
         raise ValidationError(f"{name} dimension must be a power of 2 (>= 2); got {d}.")
-    if not np.all(np.isfinite(arr)):
-        raise ValidationError(f"{name} contains non-finite entries.")
-    ident = np.eye(d, dtype=np.complex128)
-    err = float(np.linalg.norm(arr @ arr.conj().T - ident, ord="fro"))
+    if d == 2:
+        a = complex(arr[0, 0])
+        b = complex(arr[0, 1])
+        c = complex(arr[1, 0])
+        d_val = complex(arr[1, 1])
+        if not (
+            math.isfinite(a.real)
+            and math.isfinite(a.imag)
+            and math.isfinite(b.real)
+            and math.isfinite(b.imag)
+            and math.isfinite(c.real)
+            and math.isfinite(c.imag)
+            and math.isfinite(d_val.real)
+            and math.isfinite(d_val.imag)
+        ):
+            raise ValidationError(f"{name} contains non-finite entries.")
+        e00 = (a.real * a.real + a.imag * a.imag) + (b.real * b.real + b.imag * b.imag) - 1.0
+        e11 = (
+            (c.real * c.real + c.imag * c.imag)
+            + (d_val.real * d_val.real + d_val.imag * d_val.imag)
+            - 1.0
+        )
+        off = a * c.conjugate() + b * d_val.conjugate()
+        err = math.sqrt(e00 * e00 + e11 * e11 + 2.0 * (off.real * off.real + off.imag * off.imag))
+    else:
+        if not np.all(np.isfinite(arr)):
+            raise ValidationError(f"{name} contains non-finite entries.")
+        prod = arr @ arr.conj().T
+        prod.flat[:: d + 1] -= 1.0
+        err = float(np.linalg.norm(prod, ord="fro"))
     if err > atol:
         raise ValidationError(
             f"{name} is not unitary within tolerance {atol:.2e} (||UU^H - I||_F = {err:.2e})."
@@ -66,44 +172,62 @@ def _gate_matrix_1q(name: str, params: tuple[float, ...]) -> np.ndarray:
     if name == "z":
         return np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
     if name == "h":
-        inv = 1.0 / math.sqrt(2.0)
-        return np.array([[inv, inv], [inv, -inv]], dtype=np.complex128)
+        return np.array([[_INV_SQRT2, _INV_SQRT2], [_INV_SQRT2, -_INV_SQRT2]], dtype=np.complex128)
     if name == "s":
         return np.array([[1.0, 0.0], [0.0, 1.0j]], dtype=np.complex128)
     if name == "sdg":
         return np.array([[1.0, 0.0], [0.0, -1.0j]], dtype=np.complex128)
     if name == "t":
-        return np.array([[1.0, 0.0], [0.0, np.exp(1j * math.pi / 4.0)]], dtype=np.complex128)
+        return np.array([[1.0, 0.0], [0.0, complex(_INV_SQRT2, _INV_SQRT2)]], dtype=np.complex128)
     if name == "tdg":
-        return np.array([[1.0, 0.0], [0.0, np.exp(-1j * math.pi / 4.0)]], dtype=np.complex128)
+        return np.array([[1.0, 0.0], [0.0, complex(_INV_SQRT2, -_INV_SQRT2)]], dtype=np.complex128)
     if name == "sx":
         return 0.5 * np.array([[1.0 + 1j, 1.0 - 1j], [1.0 - 1j, 1.0 + 1j]], dtype=np.complex128)
     if name == "sxdg":
         return 0.5 * np.array([[1.0 - 1j, 1.0 + 1j], [1.0 + 1j, 1.0 - 1j]], dtype=np.complex128)
     if name == "rx":
-        t = params[0] / 2.0
+        t = params[0] * 0.5
         c, s = math.cos(t), math.sin(t)
-        return np.array([[c, -1j * s], [-1j * s, c]], dtype=np.complex128)
+        return np.array([[c, complex(0.0, -s)], [complex(0.0, -s), c]], dtype=np.complex128)
     if name == "ry":
-        t = params[0] / 2.0
+        t = params[0] * 0.5
         c, s = math.cos(t), math.sin(t)
         return np.array([[c, -s], [s, c]], dtype=np.complex128)
     if name == "rz":
-        t = params[0] / 2.0
-        return np.array([[np.exp(-1j * t), 0.0], [0.0, np.exp(1j * t)]], dtype=np.complex128)
+        t = params[0] * 0.5
+        c, s = math.cos(t), math.sin(t)
+        return np.array([[complex(c, -s), 0.0], [0.0, complex(c, s)]], dtype=np.complex128)
     if name == "p":
-        return np.array([[1.0, 0.0], [0.0, np.exp(1j * params[0])]], dtype=np.complex128)
+        t = params[0]
+        return np.array([[1.0, 0.0], [0.0, complex(math.cos(t), math.sin(t))]], dtype=np.complex128)
     if name == "u":
         theta, phi, lam = params
-        c, s = math.cos(theta / 2.0), math.sin(theta / 2.0)
+        c, s = math.cos(theta * 0.5), math.sin(theta * 0.5)
+        e_lam = complex(math.cos(lam), math.sin(lam))
+        e_phi = complex(math.cos(phi), math.sin(phi))
+        e_pl = complex(math.cos(phi + lam), math.sin(phi + lam))
         return np.array(
-            [
-                [c, -np.exp(1j * lam) * s],
-                [np.exp(1j * phi) * s, np.exp(1j * (phi + lam)) * c],
-            ],
+            [[c, -e_lam * s], [e_phi * s, e_pl * c]],
             dtype=np.complex128,
         )
     raise ValidationError(f"Unsupported 1Q gate '{name}' in unitary reconstruction.")
+
+
+def _apply_1q_inplace(
+    state: np.ndarray,
+    q: int,
+    m00: complex,
+    m01: complex,
+    m10: complex,
+    m11: complex,
+) -> None:
+    prefix = (slice(None),) * q
+    idx0 = prefix + (0,)
+    idx1 = prefix + (1,)
+    s0 = state[idx0].copy()
+    s1 = state[idx1]
+    state[idx0] = m00 * s0 + m01 * s1
+    state[idx1] = m10 * s0 + m11 * s1
 
 
 def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
@@ -125,38 +249,142 @@ def circuit_to_unitary(circuit: Circuit) -> np.ndarray:
         else 0.0
     )
     if abs(gp) > 0.0:
-        state = state * np.exp(1j * gp)
+        state *= complex(math.cos(gp), math.sin(gp))
 
-    from ..sim.dense import _numpy_gate_matrix
+    _numpy_gate_matrix = None
 
     for op in circuit.operations:
-        if op.name == "barrier":
+        name = op.name
+        if name == "barrier":
             continue
-        if op.blocks or op.kraus is not None or op.name in {"measure", "reset", "classical_set"}:
+        if op.blocks or op.kraus is not None or name in {"measure", "reset", "classical_set"}:
             raise ValidationError(
-                f"Non-unitary operation '{op.name}' is not supported in unitary reconstruction."
+                f"Non-unitary operation '{name}' is not supported in unitary reconstruction."
             )
-        k = len(op.qubits)
+        qubits = op.qubits
+        k = len(qubits)
         if k == 0:
-            raise ValidationError(
-                f"Unsupported 0-qubit gate '{op.name}' in unitary reconstruction."
-            )
-        if op.name == "unitary":
+            raise ValidationError(f"Unsupported 0-qubit gate '{name}' in unitary reconstruction.")
+
+        if k == 1 and name != "unitary":
+            q = qubits[0]
+            if name == "id":
+                continue
+            if name == "rz":
+                t = float(op.params[0].evaluate({})) * 0.5
+                c, s = math.cos(t), math.sin(t)
+                prefix = (slice(None),) * q
+                state[prefix + (0,)] *= complex(c, -s)
+                state[prefix + (1,)] *= complex(c, s)
+                continue
+            if name == "ry":
+                t = float(op.params[0].evaluate({})) * 0.5
+                c, s = math.cos(t), math.sin(t)
+                _apply_1q_inplace(state, q, c, -s, s, c)
+                continue
+            if name == "rx":
+                t = float(op.params[0].evaluate({})) * 0.5
+                c, s = math.cos(t), math.sin(t)
+                ms = complex(0.0, -s)
+                _apply_1q_inplace(state, q, c, ms, ms, c)
+                continue
+            if name == "h":
+                _apply_1q_inplace(state, q, _INV_SQRT2, _INV_SQRT2, _INV_SQRT2, -_INV_SQRT2)
+                continue
+            if name == "t":
+                state[(slice(None),) * q + (1,)] *= complex(_INV_SQRT2, _INV_SQRT2)
+                continue
+            if name == "tdg":
+                state[(slice(None),) * q + (1,)] *= complex(_INV_SQRT2, -_INV_SQRT2)
+                continue
+            if name == "s":
+                state[(slice(None),) * q + (1,)] *= 1.0j
+                continue
+            if name == "sdg":
+                state[(slice(None),) * q + (1,)] *= -1.0j
+                continue
+            if name == "z":
+                state[(slice(None),) * q + (1,)] *= -1.0
+                continue
+            if name == "p":
+                t = float(op.params[0].evaluate({}))
+                state[(slice(None),) * q + (1,)] *= complex(math.cos(t), math.sin(t))
+                continue
+            if name == "x":
+                prefix = (slice(None),) * q
+                idx0 = prefix + (0,)
+                idx1 = prefix + (1,)
+                tmp = state[idx0].copy()
+                state[idx0] = state[idx1]
+                state[idx1] = tmp
+                continue
+            if name == "y":
+                _apply_1q_inplace(state, q, 0.0, -1.0j, 1.0j, 0.0)
+                continue
+            if name == "sx":
+                _apply_1q_inplace(state, q, 0.5 + 0.5j, 0.5 - 0.5j, 0.5 - 0.5j, 0.5 + 0.5j)
+                continue
+            if name == "sxdg":
+                _apply_1q_inplace(state, q, 0.5 - 0.5j, 0.5 + 0.5j, 0.5 + 0.5j, 0.5 - 0.5j)
+                continue
+            if name == "u":
+                theta = float(op.params[0].evaluate({}))
+                phi = float(op.params[1].evaluate({}))
+                lam = float(op.params[2].evaluate({}))
+                c, s = math.cos(theta * 0.5), math.sin(theta * 0.5)
+                _apply_1q_inplace(
+                    state,
+                    q,
+                    c,
+                    -complex(math.cos(lam), math.sin(lam)) * s,
+                    complex(math.cos(phi), math.sin(phi)) * s,
+                    complex(math.cos(phi + lam), math.sin(phi + lam)) * c,
+                )
+                continue
+
+        if name == "cx" and k == 2:
+            ctrl, tgt = qubits
+            idx0_list: list[slice | int] = [slice(None)] * n
+            idx1_list: list[slice | int] = [slice(None)] * n
+            idx0_list[ctrl] = 1
+            idx1_list[ctrl] = 1
+            idx0_list[tgt] = 0
+            idx1_list[tgt] = 1
+            idx0 = tuple(idx0_list)
+            idx1 = tuple(idx1_list)
+            tmp = state[idx0].copy()
+            state[idx0] = state[idx1]
+            state[idx1] = tmp
+            continue
+
+        if name == "cz" and k == 2:
+            ctrl, tgt = qubits
+            idx_list: list[slice | int] = [slice(None)] * n
+            idx_list[ctrl] = 1
+            idx_list[tgt] = 1
+            state[tuple(idx_list)] *= -1.0
+            continue
+
+        if name == "unitary":
             if op.matrix is None:
                 raise ValidationError("Unitary operation is missing its matrix.")
             mat = np.asarray(op.matrix, dtype=np.complex128)
         else:
+            if _numpy_gate_matrix is None:
+                from ..sim.dense import _numpy_gate_matrix as _ngm
+
+                _numpy_gate_matrix = _ngm
             params = tuple(float(p.evaluate({})) for p in op.params)
-            mat = np.asarray(_numpy_gate_matrix(op.name, params, op.matrix), dtype=np.complex128)
+            mat = np.asarray(_numpy_gate_matrix(name, params, op.matrix), dtype=np.complex128)
         expected_dim = 1 << k
         if mat.shape != (expected_dim, expected_dim):
             raise ValidationError(
-                f"Gate '{op.name}' on {k} qubit(s) has matrix shape {mat.shape}, "
+                f"Gate '{name}' on {k} qubit(s) has matrix shape {mat.shape}, "
                 f"expected {(expected_dim, expected_dim)}."
             )
         mat_tensor = mat.reshape((2,) * (2 * k))
-        state = np.tensordot(mat_tensor, state, axes=(list(range(k, 2 * k)), list(op.qubits)))
-        state = np.moveaxis(state, list(range(k)), list(op.qubits))
+        state = np.tensordot(mat_tensor, state, axes=(list(range(k, 2 * k)), list(qubits)))
+        state = np.moveaxis(state, list(range(k)), list(qubits))
 
     return state.reshape(dim, dim)
 
@@ -176,9 +404,10 @@ def process_fidelity(unitary_a: np.ndarray, unitary_b: np.ndarray) -> tuple[floa
     if not np.all(np.isfinite(ua)) or not np.all(np.isfinite(ub)):
         raise ValidationError("unitary_a and unitary_b must contain only finite entries.")
     d = ua.shape[0]
-    overlap = np.trace(ua.conj().T @ ub)
-    fidelity = float(np.abs(overlap / d) ** 2)
-    phase = float(np.angle(overlap))
+    overlap = complex(np.vdot(ua, ub))
+    mag = math.hypot(overlap.real, overlap.imag) / d
+    fidelity = mag * mag
+    phase = math.atan2(overlap.imag, overlap.real)
     return min(1.0, fidelity), phase
 
 
@@ -239,30 +468,43 @@ class SynthesisReport:
         )
 
 
-# 1Q ZYZ Decomposition & Quantum Shannon Decomposition (QSD)
+# 1Q ZYZ Euler Decomposition (zero-allocation scalar formulation)
 
 
 def _zyz_angles(u2: np.ndarray) -> tuple[float, float, float, float]:
     """Return (alpha, phi, theta, lam) such that u2 = exp(i*alpha) Rz(phi) Ry(theta) Rz(lam)."""
-    det = np.linalg.det(u2)
-    alpha = 0.5 * float(np.angle(det))
-    su = u2 * np.exp(-1j * alpha)
+    u00 = complex(u2[0, 0])
+    u01 = complex(u2[0, 1])
+    u10 = complex(u2[1, 0])
+    u11 = complex(u2[1, 1])
 
-    c = float(np.abs(su[0, 0]))
-    s = float(np.abs(su[1, 0]))
-    theta = 2.0 * math.atan2(s, c)
+    det = u00 * u11 - u01 * u10
+    alpha = 0.5 * math.atan2(det.imag, det.real)
+    ca = math.cos(alpha)
+    sa = -math.sin(alpha)
+
+    s00_r = u00.real * ca - u00.imag * sa
+    s00_i = u00.real * sa + u00.imag * ca
+    s10_r = u10.real * ca - u10.imag * sa
+    s10_i = u10.real * sa + u10.imag * ca
+    s11_r = u11.real * ca - u11.imag * sa
+    s11_i = u11.real * sa + u11.imag * ca
+
+    c = math.hypot(s00_r, s00_i)
+    s = math.hypot(s10_r, s10_i)
 
     if s <= 1e-12:
         theta = 0.0
         lam = 0.0
-        phi = 2.0 * float(np.angle(su[1, 1]))
+        phi = 2.0 * math.atan2(s11_i, s11_r)
     elif c <= 1e-12:
         theta = math.pi
         lam = 0.0
-        phi = 2.0 * float(np.angle(su[1, 0]))
+        phi = 2.0 * math.atan2(s10_i, s10_r)
     else:
-        arg11 = float(np.angle(su[1, 1]))
-        arg10 = float(np.angle(su[1, 0]))
+        theta = 2.0 * math.atan2(s, c)
+        arg11 = math.atan2(s11_i, s11_r)
+        arg10 = math.atan2(s10_i, s10_r)
         phi = arg11 + arg10
         lam = arg11 - arg10
 
@@ -279,6 +521,352 @@ def _emit_zyz(u2: np.ndarray, qubit: int, ops: list[Operation], tol: float = _PH
     if abs(phi) > tol:
         ops.append(_op("rz", (qubit,), (phi,)))
     return alpha
+
+
+def euler_zyz_decompose(
+    unitary_1q: Any,
+    qubit: int = 0,
+    *,
+    atol: float = 1e-10,
+) -> Circuit:
+    """Decompose a single-qubit unitary U in U(2) into {rz, ry} via exact ZYZ Euler angles."""
+    if (
+        isinstance(atol, bool)
+        or not isinstance(atol, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(atol))
+        or float(atol) <= 0.0
+    ):
+        raise ValidationError(f"atol must be a finite positive float; got {atol!r}.")
+    if isinstance(qubit, bool) or not isinstance(qubit, int) or qubit < 0:
+        raise ValidationError(f"qubit must be a non-negative integer; got {qubit!r}.")
+    u2 = _validate_unitary(unitary_1q, name="unitary_1q")
+    if u2.shape != (2, 2):
+        raise ValidationError(f"unitary_1q must be a 2x2 matrix; got shape {u2.shape}.")
+    gate_tol = min(float(atol) * 1e-3, _PHASE_TOL)
+    ops: list[Operation] = []
+    alpha = _emit_zyz(u2, qubit, ops, tol=gate_tol)
+    return Circuit(qubit + 1, operations=tuple(ops), global_phase=_expr(alpha))
+
+
+# 2Q KAK / Cartan Decomposition in Magic Basis
+
+
+@dataclass(frozen=True)
+class KAKDecomposition:
+    """Cartan (KAK) factors for U = exp(i*global_phase) (A_L x B_L) N(cx, cy, cz) (A_R x B_R)."""
+
+    global_phase: float
+    left_0: np.ndarray
+    left_1: np.ndarray
+    interaction_angles: tuple[float, float, float]
+    right_0: np.ndarray
+    right_1: np.ndarray
+
+
+def _so4_to_su2_pair(q_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Factor M @ Q @ M^H = A kron B for Q in SO(4), returning (A, B) in SU(2) in O(1)."""
+    k = _MAGIC_M @ q_mat @ _MAGIC_MH
+    best_norm = -1.0
+    bi = 0
+    bj = 0
+    for i in (0, 2):
+        for j in (0, 2):
+            b00 = complex(k[i, j])
+            b01 = complex(k[i, j + 1])
+            b10 = complex(k[i + 1, j])
+            b11 = complex(k[i + 1, j + 1])
+            n2 = (
+                b00.real * b00.real
+                + b00.imag * b00.imag
+                + b01.real * b01.real
+                + b01.imag * b01.imag
+                + b10.real * b10.real
+                + b10.imag * b10.imag
+                + b11.real * b11.real
+                + b11.imag * b11.imag
+            )
+            if n2 > best_norm:
+                best_norm = n2
+                bi = i
+                bj = j
+
+    b00 = complex(k[bi, bj])
+    b01 = complex(k[bi, bj + 1])
+    b10 = complex(k[bi + 1, bj])
+    b11 = complex(k[bi + 1, bj + 1])
+    det_b = b00 * b11 - b01 * b10
+    r_det = math.sqrt(math.hypot(det_b.real, det_b.imag))
+    ang_det = 0.5 * math.atan2(det_b.imag, det_b.real)
+    inv_scale = complex(math.cos(ang_det), -math.sin(ang_det)) / r_det
+
+    bb00 = b00 * inv_scale
+    bb01 = b01 * inv_scale
+    bb10 = b10 * inv_scale
+    bb11 = b11 * inv_scale
+    b = np.array([[bb00, bb01], [bb10, bb11]], dtype=np.complex128)
+
+    bc00 = bb00.conjugate()
+    bc01 = bb01.conjugate()
+    bc10 = bb10.conjugate()
+    bc11 = bb11.conjugate()
+    a00 = 0.5 * (bc00 * k[0, 0] + bc01 * k[0, 1] + bc10 * k[1, 0] + bc11 * k[1, 1])
+    a01 = 0.5 * (bc00 * k[0, 2] + bc01 * k[0, 3] + bc10 * k[1, 2] + bc11 * k[1, 3])
+    a10 = 0.5 * (bc00 * k[2, 0] + bc01 * k[2, 1] + bc10 * k[3, 0] + bc11 * k[3, 1])
+    a11 = 0.5 * (bc00 * k[2, 2] + bc01 * k[2, 3] + bc10 * k[3, 2] + bc11 * k[3, 3])
+    a = np.array([[a00, a01], [a10, a11]], dtype=np.complex128)
+    return a, b
+
+
+def _kak_factor_su4(u4: np.ndarray) -> KAKDecomposition:
+    """Exact magic-basis KAK Cartan decomposition of U in U(4)."""
+    det = complex(np.linalg.det(u4))
+    gamma = 0.25 * math.atan2(det.imag, det.real)
+    u_su4 = u4 * complex(math.cos(gamma), -math.sin(gamma))
+
+    ub = _MAGIC_MH @ u_su4 @ _MAGIC_M
+    g = ub.T @ ub
+    gr = g.real
+    gi = g.imag
+
+    qr: np.ndarray | None = None
+    d2: np.ndarray | None = None
+    for ang in (0.371234567, 1.123456789, 2.414213562, 0.785398163, 1.912345678):
+        h = math.cos(ang) * gr + math.sin(ang) * gi
+        _, q_cand = np.linalg.eigh(h)
+        dg = q_cand.T @ g @ q_cand
+        d2_cand = dg.diagonal().copy()
+        np.fill_diagonal(dg, 0.0)
+        if float(np.max(np.abs(dg))) < 1e-10:
+            qr = q_cand
+            d2 = d2_cand
+            break
+
+    if qr is None or d2 is None:
+        rng = np.random.default_rng(0)
+        for _ in range(16):
+            ang = float(rng.uniform(0.0, math.pi))
+            h = math.cos(ang) * gr + math.sin(ang) * gi
+            _, q_cand = np.linalg.eigh(h)
+            dg = q_cand.T @ g @ q_cand
+            d2_cand = dg.diagonal().copy()
+            np.fill_diagonal(dg, 0.0)
+            if float(np.max(np.abs(dg))) < 1e-10:
+                qr = q_cand
+                d2 = d2_cand
+                break
+        if qr is None or d2 is None:
+            qr = q_cand
+            d2 = d2_cand
+
+    if float(np.linalg.det(qr)) < 0.0:
+        qr = qr.copy()
+        qr[:, 0] = -qr[:, 0]
+
+    phi_half = 0.5 * np.angle(d2)
+    d_conj = np.exp(-1j * phi_half)
+    ql_complex = (ub @ qr) * d_conj[None, :]
+    ql = np.ascontiguousarray(ql_complex.real)
+
+    # Re-orthogonalize only when near-degenerate eigenvalues introduce numerical drift.
+    gram_err = ql @ ql.T
+    gram_err.flat[::5] -= 1.0
+    if float(np.max(np.abs(gram_err))) > 1e-11:
+        u_s, _, vt_s = np.linalg.svd(ql)
+        ql = u_s @ vt_s
+
+    if float(np.linalg.det(ql)) < 0.0:
+        ql[:, 0] = -ql[:, 0]
+        phi_half[0] += math.pi
+
+    m_wrap = round(float(np.sum(phi_half)) / (2.0 * math.pi))
+    phi_half[0] -= 2.0 * math.pi * m_wrap
+
+    cx = 0.25 * float(phi_half[0] + phi_half[1] - phi_half[2] - phi_half[3])
+    cy = 0.25 * float(-phi_half[0] + phi_half[1] - phi_half[2] + phi_half[3])
+    cz = 0.25 * float(phi_half[0] - phi_half[1] - phi_half[2] + phi_half[3])
+
+    al, bl = _so4_to_su2_pair(ql)
+    ar, br = _so4_to_su2_pair(qr.T)
+
+    # Reduce each Weyl coordinate into [-pi/4, pi/4] by absorbing exp(i * (pi/2) * P x P) = i (P x
+    # P).
+    half_pi = 0.5 * math.pi
+    nx = round(cx / half_pi)
+    if nx != 0:
+        cx -= nx * half_pi
+        gamma += nx * half_pi
+        if nx & 1:
+            al = al @ _PAULI_X
+            bl = bl @ _PAULI_X
+
+    ny = round(cy / half_pi)
+    if ny != 0:
+        cy -= ny * half_pi
+        gamma += ny * half_pi
+        if ny & 1:
+            al = al @ _PAULI_Y
+            bl = bl @ _PAULI_Y
+
+    nz = round(cz / half_pi)
+    if nz != 0:
+        cz -= nz * half_pi
+        gamma += nz * half_pi
+        if nz & 1:
+            al = al @ _PAULI_Z
+            bl = bl @ _PAULI_Z
+
+    return KAKDecomposition(
+        global_phase=gamma,
+        left_0=al,
+        left_1=bl,
+        interaction_angles=(cx, cy, cz),
+        right_0=ar,
+        right_1=br,
+    )
+
+
+def _emit_kak(
+    u4: np.ndarray,
+    q0: int,
+    q1: int,
+    ops: list[Operation],
+    tol: float = _PHASE_TOL,
+) -> float:
+    """Append optimal 0/1/2/3-CNOT KAK synthesis of U in U(4) onto (q0, q1) and return
+    global phase.
+    """
+    decomp = _kak_factor_su4(u4)
+    gamma = decomp.global_phase
+    al = decomp.left_0
+    bl = decomp.left_1
+    ar = decomp.right_0
+    br = decomp.right_1
+    cx, cy, cz = decomp.interaction_angles
+
+    nz_x = abs(cx) > tol
+    nz_y = abs(cy) > tol
+    nz_z = abs(cz) > tol
+    n_nonzero = int(nz_x) + int(nz_y) + int(nz_z)
+
+    # 0-CNOT product gate
+    if n_nonzero == 0:
+        gamma += _emit_zyz(al @ ar, q0, ops, tol=tol)
+        gamma += _emit_zyz(bl @ br, q1, ops, tol=tol)
+        return gamma
+
+    # 1-CNOT or 2-CNOT single-axis entangler
+    if n_nonzero == 1:
+        if nz_x:
+            angle = cx
+            al = al @ _H_MAT
+            bl = bl @ _H_MAT
+            ar = _H_MAT @ ar
+            br = _H_MAT @ br
+        elif nz_y:
+            angle = cy
+            al = al @ _SH_MAT
+            bl = bl @ _SH_MAT
+            ar = _HSDG_MAT @ ar
+            br = _HSDG_MAT @ br
+        else:
+            angle = cz
+
+        quarter_pi = 0.25 * math.pi
+        if abs(abs(angle) - quarter_pi) <= tol:
+            # 1-CNOT locally equivalent to CZ:
+            # exp(-i * pi/4 * ZZ) = exp(i*pi/4) (Rz(pi/2) x Rz(pi/2)) CZ
+            # exp(+i * pi/4 * ZZ) = exp(-i*pi/4) (Rz(-pi/2) x Rz(-pi/2)) CZ
+            if angle < 0.0:
+                al = al @ _RZ_PI_2
+                bl = bl @ _RZ_PI_2_H
+                gamma += quarter_pi
+            else:
+                al = al @ _RZ_NEG_PI_2
+                bl = bl @ _RZ_NEG_PI_2_H
+                gamma -= quarter_pi
+            br = _H_MAT @ br
+            gamma += _emit_zyz(ar, q0, ops, tol=tol)
+            gamma += _emit_zyz(br, q1, ops, tol=tol)
+            ops.append(_op("cx", (q0, q1)))
+            gamma += _emit_zyz(al, q0, ops, tol=tol)
+            gamma += _emit_zyz(bl, q1, ops, tol=tol)
+            return gamma
+
+        # 2-CNOT general ZZ(angle) = CX(q0, q1) Rz(-2*angle)_q1 CX(q0, q1)
+        gamma += _emit_zyz(ar, q0, ops, tol=tol)
+        gamma += _emit_zyz(br, q1, ops, tol=tol)
+        ops.append(_op("cx", (q0, q1)))
+        ops.append(_op("rz", (q1,), (-2.0 * angle,)))
+        ops.append(_op("cx", (q0, q1)))
+        gamma += _emit_zyz(al, q0, ops, tol=tol)
+        gamma += _emit_zyz(bl, q1, ops, tol=tol)
+        return gamma
+
+    # Optimal 3-CNOT canonical synthesis (outer Rz(+-pi/2) fused into local gates)
+    br_fused = _RZ_NEG_PI_2 @ br
+    al_fused = al @ _RZ_PI_2
+    half_pi = 0.5 * math.pi
+
+    gamma += _emit_zyz(ar, q0, ops, tol=tol)
+    gamma += _emit_zyz(br_fused, q1, ops, tol=tol)
+    ops.append(_op("cx", (q1, q0)))
+    ang_z = -2.0 * cz - half_pi
+    ang_x = 2.0 * cx + half_pi
+    ang_y = -2.0 * cy - half_pi
+    if abs(ang_z) > tol:
+        ops.append(_op("rz", (q0,), (ang_z,)))
+    if abs(ang_x) > tol:
+        ops.append(_op("ry", (q1,), (ang_x,)))
+    ops.append(_op("cx", (q0, q1)))
+    if abs(ang_y) > tol:
+        ops.append(_op("ry", (q1,), (ang_y,)))
+    ops.append(_op("cx", (q1, q0)))
+    gamma += _emit_zyz(al_fused, q0, ops, tol=tol)
+    gamma += _emit_zyz(bl, q1, ops, tol=tol)
+    return gamma
+
+
+def kak_decompose(
+    unitary_2q: Any,
+    qubits: Sequence[int] | None = None,
+    *,
+    atol: float = 1e-10,
+) -> Circuit:
+    """Decompose an arbitrary 4x4 two-qubit unitary into {ry, rz, cx} using <= 3 CNOTs via KAK."""
+    if (
+        isinstance(atol, bool)
+        or not isinstance(atol, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(atol))
+        or float(atol) <= 0.0
+    ):
+        raise ValidationError(f"atol must be a finite positive float; got {atol!r}.")
+    u4 = _validate_unitary(unitary_2q, name="unitary_2q")
+    if u4.shape != (4, 4):
+        raise ValidationError(f"unitary_2q must be a 4x4 matrix; got shape {u4.shape}.")
+
+    if qubits is None:
+        q0, q1 = 0, 1
+        num_qubits = 2
+    else:
+        q_list: list[int] = []
+        for q in qubits:
+            if isinstance(q, bool) or not isinstance(q, int) or q < 0:
+                raise ValidationError(f"Qubit indices must be non-negative integers; got {q!r}.")
+            q_list.append(q)
+        if len(q_list) != 2:
+            raise ValidationError(f"Expected 2 qubits for 4x4 unitary; got {len(q_list)}.")
+        if q_list[0] == q_list[1]:
+            raise ValidationError(f"Qubit indices must be distinct; got {q_list}.")
+        q0, q1 = q_list[0], q_list[1]
+        num_qubits = max(q0, q1) + 1
+
+    gate_tol = min(float(atol) * 1e-3, _PHASE_TOL)
+    ops: list[Operation] = []
+    phase = _emit_kak(u4, q0, q1, ops, tol=gate_tol)
+    return Circuit(num_qubits, operations=tuple(ops), global_phase=_expr(phase))
+
+
+# Cosine-Sine Decomposition (CSD), FWHT Multiplexed Rotations & QSD
 
 
 def _csd_2x2(u: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -299,34 +887,43 @@ def _csd_2x2(u: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
     w10 = u10 @ a2.conj().T
     s_from_c = np.sqrt(np.maximum(0.0, 1.0 - c * c))
     s_from_w = np.linalg.norm(w10, axis=0)
-    # Near c == 1, sqrt(1 - c^2) loses half the machine precision (~1e-8); use ||w10[:, k]||
-    # directly.
-    s = np.clip(np.where(c > 0.7071067811865476, s_from_w, s_from_c), 0.0, 1.0)
+    # Near c == 1, sqrt(1 - c^2) loses half machine precision (~1e-8); use ||w10[:, k]|| directly.
+    s = np.clip(np.where(c > _INV_SQRT2, s_from_w, s_from_c), 0.0, 1.0)
     theta = 2.0 * np.arctan2(s, c)
 
+    min_s = float(np.min(s))
+    if min_s > 0.1:
+        # Well-conditioned fast path: columns of w10 / s are already orthonormal to ~1e-14.
+        b1 = w10 / s[None, :]
+        w01 = a1.conj().T @ u01
+        w11 = b1.conj().T @ u11
+        b2 = (-s[:, None]) * w01 + (c[:, None]) * w11
+        gram = b2 @ b2.conj().T
+        gram.flat[:: m + 1] -= 1.0
+        if float(np.max(np.abs(gram))) > 1e-13:
+            p_mat, _, qh_mat = np.linalg.svd(b2)
+            b2 = p_mat @ qh_mat
+        return a1, b1, theta, a2, b2
+
     b1 = np.zeros((m, m), dtype=np.complex128)
-    nonzero_idx = sorted(
-        (k for k in range(m) if s[k] > _SVD_TOL),
-        key=lambda k: float(s[k]),
-        reverse=True,
-    )
-    zero_idx = [k for k in range(m) if s[k] <= _SVD_TOL]
+    nonzero_mask = s > _SVD_TOL
+    nonzero_idx = np.flatnonzero(nonzero_mask)
+    zero_idx = np.flatnonzero(~nonzero_mask)
 
-    for k in nonzero_idx:
-        b1[:, k] = w10[:, k] / s[k]
-
-    if nonzero_idx:
-        q_nz, _ = np.linalg.qr(b1[:, nonzero_idx])
-        b1[:, nonzero_idx] = q_nz
-        for k in nonzero_idx:
-            dot = np.vdot(b1[:, k], w10[:, k])
-            if np.abs(dot) > 0.0:
-                b1[:, k] *= dot / np.abs(dot)
-        if zero_idx:
-            proj = np.eye(m, dtype=np.complex128) - b1[:, nonzero_idx] @ b1[:, nonzero_idx].conj().T
+    if nonzero_idx.size > 0:
+        order_nz = nonzero_idx[np.argsort(s[nonzero_idx])[::-1]]
+        b1_nz = w10[:, order_nz] / s[order_nz][None, :]
+        q_nz, _ = np.linalg.qr(b1_nz)
+        dots = np.sum(q_nz.conj() * w10[:, order_nz], axis=0)
+        mags = np.abs(dots)
+        phases = np.where(mags > 0.0, dots / np.where(mags > 0.0, mags, 1.0), 1.0)
+        b1[:, order_nz] = q_nz * phases[None, :]
+        if zero_idx.size > 0:
+            proj = -(b1[:, order_nz] @ b1[:, order_nz].conj().T)
+            proj.flat[:: m + 1] += 1.0
             eigvals, eigvecs = np.linalg.eigh(proj)
-            order = np.argsort(eigvals)[::-1][: len(zero_idx)]
-            b1[:, zero_idx] = eigvecs[:, order]
+            null_order = np.argsort(eigvals)[::-1][: zero_idx.size]
+            b1[:, zero_idx] = eigvecs[:, null_order]
     else:
         b1 = np.eye(m, dtype=np.complex128)
 
@@ -353,25 +950,27 @@ def _unitary_diagonalize(m_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         2.718281828,
         0.577215665,
     )
-    diag_m = m_mat
+    diag_vals = m_mat.diagonal().copy()
     v_mat = np.eye(m_mat.shape[0], dtype=np.complex128)
     for gamma in gammas:
         herm = math.cos(gamma) * h_cos + math.sin(gamma) * h_sin
         _, v_mat = np.linalg.eigh(herm)
         diag_m = v_mat.conj().T @ m_mat @ v_mat
-        off_diag = diag_m - np.diag(np.diag(diag_m))
-        if np.max(np.abs(off_diag)) < 1e-10:
-            return np.diag(diag_m), v_mat
+        diag_vals = diag_m.diagonal().copy()
+        np.fill_diagonal(diag_m, 0.0)
+        if float(np.max(np.abs(diag_m))) < 1e-12:
+            return diag_vals, v_mat
     rng = np.random.default_rng(0)
     for _ in range(8):
         gamma = float(rng.uniform(0.0, math.pi))
         herm = math.cos(gamma) * h_cos + math.sin(gamma) * h_sin
         _, v_mat = np.linalg.eigh(herm)
         diag_m = v_mat.conj().T @ m_mat @ v_mat
-        off_diag = diag_m - np.diag(np.diag(diag_m))
-        if np.max(np.abs(off_diag)) < 1e-10:
-            return np.diag(diag_m), v_mat
-    return np.diag(diag_m), v_mat
+        diag_vals = diag_m.diagonal().copy()
+        np.fill_diagonal(diag_m, 0.0)
+        if float(np.max(np.abs(diag_m))) < 1e-12:
+            return diag_vals, v_mat
+    return diag_vals, v_mat
 
 
 def _demultiplex(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -388,6 +987,38 @@ def _demultiplex(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     return v_mat, -phi, w_mat
 
 
+@functools.lru_cache(maxsize=32)
+def _gray_code_tables(k: int) -> tuple[np.ndarray, tuple[int, ...]]:
+    """Cached Gray-code index permutation and flipped-bit schedule for k controls."""
+    n = 1 << k
+    idx = np.arange(n, dtype=np.intp)
+    gray = idx ^ (idx >> 1)
+    # Bit position flipped between gray[i] and gray[(i + 1) % n] in MSB-first control order.
+    ctrl_pos: list[int] = []
+    for i in range(n - 1):
+        lsb = (i + 1) & -(i + 1)
+        ctrl_pos.append(k - 1 - (lsb.bit_length() - 1))
+    ctrl_pos.append(0)
+    return gray, tuple(ctrl_pos)
+
+
+def _fwht_gray_angles(angles: np.ndarray, k: int) -> np.ndarray:
+    """O(2^k * k) in-place butterfly Walsh-Hadamard transform with Gray-code ordering."""
+    n = 1 << k
+    theta = np.array(angles, dtype=np.float64, copy=True)
+    h = 1
+    while h < n:
+        view = theta.reshape(-1, 2, h)
+        a = view[:, 0, :].copy()
+        b = view[:, 1, :]
+        view[:, 0, :] = a + b
+        view[:, 1, :] = a - b
+        h <<= 1
+    theta *= 1.0 / n
+    gray, _ = _gray_code_tables(k)
+    return theta[gray]
+
+
 def _emit_multiplexed_rot(
     axis: str,
     angles: np.ndarray,
@@ -396,26 +1027,27 @@ def _emit_multiplexed_rot(
     ops: list[Operation],
     tol: float = _PHASE_TOL,
 ) -> None:
-    """Recursively decompose uniformly controlled Ry or Rz into {ry/rz, cx}."""
-    if len(controls) == 0:
+    """Decompose uniformly controlled Ry or Rz into exactly 2^k {ry/rz, cx} via Gray-code FWHT."""
+    k = len(controls)
+    if k == 0:
         ang = float(angles[0])
         if abs(ang) > tol:
             ops.append(_op(axis, (target,), (ang,)))
         return
 
-    half = len(angles) // 2
-    a0 = angles[:half]
-    a1 = angles[half:]
-    beta_plus = 0.5 * (a0 + a1)
-    beta_minus = 0.5 * (a0 - a1)
+    thetas = _fwht_gray_angles(angles, k)
+    _, ctrl_pos = _gray_code_tables(k)
+    cx_ops = tuple(_op("cx", (c, target)) for c in controls)
 
-    c0 = controls[0]
-    rest = controls[1:]
-
-    _emit_multiplexed_rot(axis, beta_plus, rest, target, ops, tol=tol)
-    ops.append(_op("cx", (c0, target)))
-    _emit_multiplexed_rot(axis, beta_minus, rest, target, ops, tol=tol)
-    ops.append(_op("cx", (c0, target)))
+    for i in range(1 << k):
+        ang = float(thetas[i])
+        if abs(ang) > tol:
+            ops.append(_op(axis, (target,), (ang,)))
+        cx_op = cx_ops[ctrl_pos[i]]
+        if ops and ops[-1] == cx_op:
+            ops.pop()
+        else:
+            ops.append(cx_op)
 
 
 def _qsd_recursive(
@@ -424,6 +1056,9 @@ def _qsd_recursive(
     n = len(qubits)
     if n == 1:
         _emit_zyz(u, qubits[0], ops, tol=tol)
+        return
+    if n == 2:
+        _emit_kak(u, qubits[0], qubits[1], ops, tol=tol)
         return
 
     a1, b1, theta, a2, b2 = _csd_2x2(u)
@@ -453,7 +1088,7 @@ def qsd_decompose(
     atol: float = 1e-10,
 ) -> Circuit:
     """Decompose an arbitrary 2^n x 2^n unitary matrix into {ry, rz, cx} using Quantum Shannon
-    Decomposition.
+    Decomposition with 2Q KAK Cartan leaves and Gray-code FWHT multiplexed rotations.
 
     Supports n = 1, 2, 3, 4 (and general n >= 1) with MSB-first OpenQML qubit ordering.
     """
@@ -486,10 +1121,409 @@ def qsd_decompose(
         num_qubits = max(q_tuple) + 1
 
     # Keep gate skip threshold tight so accumulated error stays far below atol.
-    gate_tol = min(float(atol) * 1e-3, 1e-13)
+    gate_tol = min(float(atol) * 1e-3, _PHASE_TOL)
     ops: list[Operation] = []
     _qsd_recursive(u, q_tuple, ops, gate_tol)
     return Circuit(num_qubits, operations=tuple(ops))
+
+
+# Fast Clifford+T / Solovay-Kitaev 1Q Synthesis (BLAS Quaternion Table & Balanced Commutator)
+
+_C_PI_8 = math.cos(math.pi / 8.0)
+_S_PI_8 = math.sin(math.pi / 8.0)
+
+# Unit quaternion representation of SU(2): U = w*I - i*(x*X + y*Y + z*Z)
+_SK_GATE_QUAT: dict[str, tuple[float, float, float, float]] = {
+    "h": (0.0, _INV_SQRT2, 0.0, _INV_SQRT2),
+    "t": (_C_PI_8, 0.0, 0.0, _S_PI_8),
+    "tdg": (_C_PI_8, 0.0, 0.0, -_S_PI_8),
+    "s": (_INV_SQRT2, 0.0, 0.0, _INV_SQRT2),
+    "sdg": (_INV_SQRT2, 0.0, 0.0, -_INV_SQRT2),
+    "z": (0.0, 0.0, 0.0, 1.0),
+}
+
+_SK_GATE_INV: dict[str, str] = {
+    "h": "h",
+    "t": "tdg",
+    "tdg": "t",
+    "s": "sdg",
+    "sdg": "s",
+    "z": "z",
+}
+
+_Z_POWER_TO_SEQ: tuple[tuple[str, ...], ...] = (
+    (),
+    ("t",),
+    ("s",),
+    ("s", "t"),
+    ("z",),
+    ("sdg", "tdg"),
+    ("sdg",),
+    ("tdg",),
+)
+
+_Z_GATE_STEP: dict[str, int] = {
+    "t": 1,
+    "s": 2,
+    "z": 4,
+    "sdg": 6,
+    "tdg": 7,
+}
+
+
+def _su2_to_quat(u2: np.ndarray) -> tuple[float, float, float, float]:
+    """Convert U in U(2) to unit quaternion (w, x, y, z) representing U / sqrt(det U) in SU(2)."""
+    u00 = complex(u2[0, 0])
+    u01 = complex(u2[0, 1])
+    u10 = complex(u2[1, 0])
+    u11 = complex(u2[1, 1])
+    det = u00 * u11 - u01 * u10
+    alpha = 0.5 * math.atan2(det.imag, det.real)
+    ca = math.cos(alpha)
+    sa = -math.sin(alpha)
+    s00 = u00 * complex(ca, sa)
+    s01 = u01 * complex(ca, sa)
+    s10 = u10 * complex(ca, sa)
+    s11 = u11 * complex(ca, sa)
+    w = 0.5 * (s00.real + s11.real)
+    z = 0.5 * (s11.imag - s00.imag)
+    x = -0.5 * (s01.imag + s10.imag)
+    y = 0.5 * (s10.real - s01.real)
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm > 0.0:
+        inv_n = 1.0 / norm
+        return (w * inv_n, x * inv_n, y * inv_n, z * inv_n)
+    return (1.0, 0.0, 0.0, 0.0)
+
+
+def _quat_mul(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return (
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 + y1 * w2 + z1 * x2 - x1 * z2,
+        w1 * z2 + z1 * w2 + x1 * y2 - y1 * x2,
+    )
+
+
+def _quat_conj(a: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    return (a[0], -a[1], -a[2], -a[3])
+
+
+def _quat_frob_dist(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Exact Frobenius distance min_{s in {+1,-1}} ||U_a - s U_b||_F without cancellation."""
+    d_minus = math.sqrt(
+        (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2 + (a[3] - b[3]) ** 2
+    )
+    d_plus = math.sqrt(
+        (a[0] + b[0]) ** 2 + (a[1] + b[1]) ** 2 + (a[2] + b[2]) ** 2 + (a[3] + b[3]) ** 2
+    )
+    return math.sqrt(2.0) * min(d_minus, d_plus)
+
+
+def _quat_canon_key(q: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    w, x, y, z = q
+    for v in (w, x, y, z):
+        if abs(v) > 1e-7:
+            if v < 0.0:
+                w, x, y, z = -w, -x, -y, -z
+            break
+    return (round(w, 6), round(x, 6), round(y, 6), round(z, 6))
+
+
+@functools.lru_cache(maxsize=8)
+def _build_sk_basic_net(basis_depth: int) -> tuple[np.ndarray, tuple[tuple[str, ...], ...]]:
+    """Build cached C-contiguous (N, 4) float64 quaternion table for Clifford+T basic search."""
+    z_quats: list[tuple[tuple[str, ...], tuple[float, float, float, float]]] = []
+    for p in range(1, 8):
+        seq = _Z_POWER_TO_SEQ[p]
+        q = (1.0, 0.0, 0.0, 0.0)
+        for g in seq:
+            q = _quat_mul(_SK_GATE_QUAT[g], q)
+        z_quats.append((seq, q))
+    hq = _SK_GATE_QUAT["h"]
+
+    seen: dict[tuple[float, float, float, float], int] = {}
+    quats: list[tuple[float, float, float, float]] = [(1.0, 0.0, 0.0, 0.0)]
+    words: list[tuple[str, ...]] = [()]
+    seen[_quat_canon_key(quats[0])] = 0
+
+    frontier: list[tuple[tuple[str, ...], tuple[float, float, float, float], bool]] = [
+        ((), (1.0, 0.0, 0.0, 0.0), False)
+    ]
+    seen[_quat_canon_key(hq)] = 1
+    quats.append(hq)
+    words.append(("h",))
+    frontier.append((("h",), hq, True))
+
+    for _ in range(basis_depth):
+        next_frontier: list[tuple[tuple[str, ...], tuple[float, float, float, float], bool]] = []
+        for word, q, last_h in frontier:
+            if not last_h:
+                if word:
+                    qn = _quat_mul(hq, q)
+                    kn = _quat_canon_key(qn)
+                    if kn not in seen:
+                        seen[kn] = len(quats)
+                        quats.append(qn)
+                        wn = word + ("h",)
+                        words.append(wn)
+                        next_frontier.append((wn, qn, True))
+                else:
+                    for zseq, zq in z_quats:
+                        kn = _quat_canon_key(zq)
+                        if kn not in seen:
+                            seen[kn] = len(quats)
+                            quats.append(zq)
+                            words.append(zseq)
+                            next_frontier.append((zseq, zq, False))
+            else:
+                for zseq, zq in z_quats:
+                    qn = _quat_mul(zq, q)
+                    kn = _quat_canon_key(qn)
+                    if kn not in seen:
+                        seen[kn] = len(quats)
+                        quats.append(qn)
+                        wn = word + zseq
+                        words.append(wn)
+                        next_frontier.append((wn, qn, False))
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    return np.ascontiguousarray(quats, dtype=np.float64), tuple(words)
+
+
+def _gc_factor_quat(
+    delta_q: tuple[float, float, float, float],
+) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
+    """Closed-form balanced group commutator V W V^H W^H = Delta in SU(2) quaternion form."""
+    w, x, y, z = delta_q
+    if w < 0.0:
+        w, x, y, z = -w, -x, -y, -z
+    sin_half = math.hypot(x, y, z)
+    if sin_half < 1e-15:
+        ident = (1.0, 0.0, 0.0, 0.0)
+        return ident, ident
+
+    theta = 2.0 * math.atan2(sin_half, w)
+    inv_sh = 1.0 / sin_half
+    nx, ny, nz = x * inv_sh, y * inv_sh, z * inv_sh
+
+    # Exact closed-form balanced angle: sin(phi/2) = sqrt(sin(theta/4))
+    s_half_phi = math.sqrt(min(1.0, max(0.0, math.sin(0.25 * theta))))
+    c_half_phi = math.sqrt(max(0.0, 1.0 - s_half_phi * s_half_phi))
+    v0 = (c_half_phi, s_half_phi, 0.0, 0.0)
+    w0 = (c_half_phi, 0.0, s_half_phi, 0.0)
+
+    c0 = _quat_mul(_quat_mul(v0, w0), _quat_mul(_quat_conj(v0), _quat_conj(w0)))
+    if c0[0] < 0.0:
+        c0 = (-c0[0], -c0[1], -c0[2], -c0[3])
+    c_sin = math.hypot(c0[1], c0[2], c0[3])
+    inv_cs = 1.0 / c_sin
+    ax, ay, az = c0[1] * inv_cs, c0[2] * inv_cs, c0[3] * inv_cs
+
+    dot = ax * nx + ay * ny + az * nz
+    if dot < -1.0 + 1e-12:
+        ux, uy, uz = (0.0, -az, ay) if abs(ax) < 0.9 else (-az, 0.0, ax)
+        inv_u = 1.0 / math.hypot(ux, uy, uz)
+        s_q = (0.0, ux * inv_u, uy * inv_u, uz * inv_u)
+    else:
+        cx_ = ay * nz - az * ny
+        cy_ = az * nx - ax * nz
+        cz_ = ax * ny - ay * nx
+        sw = 1.0 + dot
+        inv_s = 1.0 / math.hypot(sw, cx_, cy_, cz_)
+        s_q = (sw * inv_s, cx_ * inv_s, cy_ * inv_s, cz_ * inv_s)
+
+    s_inv = _quat_conj(s_q)
+    return _quat_mul(_quat_mul(s_q, v0), s_inv), _quat_mul(_quat_mul(s_q, w0), s_inv)
+
+
+def _cancel_clifford_t_1q(gates: Sequence[str]) -> tuple[str, ...]:
+    """O(L) stack simplification of 1Q Clifford+T words (HH = I, Z-powers mod 8)."""
+    stack: list[str | int] = []  # "h" or integer Z-power in 1..7
+    for g in gates:
+        if g == "h":
+            if stack and stack[-1] == "h":
+                stack.pop()
+            else:
+                stack.append("h")
+        else:
+            step = _Z_GATE_STEP[g]
+            if stack and isinstance(stack[-1], int):
+                merged = (stack[-1] + step) & 7
+                if merged == 0:
+                    stack.pop()
+                else:
+                    stack[-1] = merged
+            else:
+                stack.append(step)
+
+    out: list[str] = []
+    for item in stack:
+        if item == "h":
+            out.append("h")
+        else:
+            out.extend(_Z_POWER_TO_SEQ[item])
+    return tuple(out)
+
+
+def _sk_recurse(
+    target_q: tuple[float, float, float, float],
+    depth: int,
+    net_quats: np.ndarray,
+    net_words: tuple[tuple[str, ...], ...],
+) -> tuple[tuple[str, ...], tuple[float, float, float, float]]:
+    if depth == 0:
+        # Vectorized Hilbert-Schmidt trace distance: |Tr(U^H V)| = 2 * |q_U . q_V| via BLAS DGEMV
+        dots = np.abs(net_quats @ np.array(target_q, dtype=np.float64))
+        idx = int(np.argmax(dots))
+        row = net_quats[idx]
+        return net_words[idx], (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
+
+    u_word, u_q = _sk_recurse(target_q, depth - 1, net_quats, net_words)
+    delta_q = _quat_mul(target_q, _quat_conj(u_q))
+    v_q, w_q = _gc_factor_quat(delta_q)
+    v_word, v_approx = _sk_recurse(v_q, depth - 1, net_quats, net_words)
+    w_word, w_approx = _sk_recurse(w_q, depth - 1, net_quats, net_words)
+
+    w_inv = tuple(_SK_GATE_INV[g] for g in reversed(w_word))
+    v_inv = tuple(_SK_GATE_INV[g] for g in reversed(v_word))
+    word = _cancel_clifford_t_1q(u_word + w_inv + v_inv + w_word + v_word)
+    q_approx = _quat_mul(
+        _quat_mul(v_approx, w_approx),
+        _quat_mul(_quat_mul(_quat_conj(v_approx), _quat_conj(w_approx)), u_q),
+    )
+    return word, q_approx
+
+
+def solovay_kitaev_decompose(
+    unitary_1q: Any,
+    *,
+    depth: int | None = None,
+    epsilon: float | None = None,
+    basis_depth: int = 10,
+    qubit: int = 0,
+) -> Circuit:
+    """Synthesize an arbitrary 1Q unitary into {h, s, sdg, t, tdg, z} via Solovay-Kitaev.
+
+    Uses a cached C-contiguous (N, 4) quaternion basic-approximation table with vectorized BLAS
+    Hilbert-Schmidt trace-distance search and closed-form balanced group-commutator factorization.
+    """
+    u2 = _validate_unitary(unitary_1q, name="unitary_1q")
+    if u2.shape != (2, 2):
+        raise ValidationError(f"unitary_1q must be a 2x2 matrix; got shape {u2.shape}.")
+    if isinstance(qubit, bool) or not isinstance(qubit, int) or qubit < 0:
+        raise ValidationError(f"qubit must be a non-negative integer; got {qubit!r}.")
+    if isinstance(basis_depth, bool) or not isinstance(basis_depth, int) or basis_depth < 1:
+        raise ValidationError(f"basis_depth must be an integer >= 1; got {basis_depth!r}.")
+    if depth is not None and (isinstance(depth, bool) or not isinstance(depth, int) or depth < 0):
+        raise ValidationError(f"depth must be a non-negative integer; got {depth!r}.")
+    if epsilon is not None and (
+        isinstance(epsilon, bool)
+        or not isinstance(epsilon, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(epsilon))
+        or float(epsilon) <= 0.0
+    ):
+        raise ValidationError(f"epsilon must be a finite positive float; got {epsilon!r}.")
+
+    net_quats, net_words = _build_sk_basic_net(basis_depth)
+    target_q = _su2_to_quat(u2)
+
+    if depth is not None:
+        word, _ = _sk_recurse(target_q, depth, net_quats, net_words)
+    elif epsilon is not None:
+        eps = float(epsilon)
+        word = ()
+        for d in range(6):
+            word, approx_q = _sk_recurse(target_q, d, net_quats, net_words)
+            if _quat_frob_dist(target_q, approx_q) <= eps:
+                break
+    else:
+        word, _ = _sk_recurse(target_q, 2, net_quats, net_words)
+
+    ops = tuple(_op(g, (qubit,)) for g in word)
+    return Circuit(qubit + 1, operations=ops)
+
+
+@functools.lru_cache(maxsize=256)
+def _synthesize_rz_exact_circuit(k_oct_mod8: int, qubit: int) -> Circuit:
+    word = _Z_POWER_TO_SEQ[k_oct_mod8]
+    ops = tuple(_op(g, (qubit,)) for g in word)
+    return Circuit(qubit + 1, operations=ops)
+
+
+@functools.lru_cache(maxsize=2048)
+def _synthesize_rz_clifford_t_circuit(
+    angle_quantized: float,
+    epsilon: float,
+    basis_depth: int,
+    qubit: int,
+) -> Circuit:
+    word = _synthesize_rz_clifford_t_words(angle_quantized, epsilon, basis_depth)
+    ops = tuple(_op(g, (qubit,)) for g in word)
+    return Circuit(qubit + 1, operations=ops)
+
+
+@functools.lru_cache(maxsize=2048)
+def _synthesize_rz_clifford_t_words(
+    angle_quantized: float,
+    epsilon: float,
+    basis_depth: int,
+) -> tuple[str, ...]:
+    half = 0.5 * angle_quantized
+    target_q = (math.cos(half), 0.0, 0.0, math.sin(half))
+    net_quats, net_words = _build_sk_basic_net(basis_depth)
+    word: tuple[str, ...] = ()
+    for d in range(6):
+        word, approx_q = _sk_recurse(target_q, d, net_quats, net_words)
+        if _quat_frob_dist(target_q, approx_q) <= epsilon:
+            break
+    return word
+
+
+def synthesize_rz_clifford_t(
+    angle: float,
+    *,
+    epsilon: float = 1e-2,
+    basis_depth: int = 10,
+    qubit: int = 0,
+) -> Circuit:
+    """Synthesize Rz(angle) into Clifford+T with LRU memoization for repeated discrete angles."""
+    if (
+        isinstance(angle, bool)
+        or not isinstance(angle, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(angle))
+    ):
+        raise ValidationError(f"angle must be a finite real number; got {angle!r}.")
+    if (
+        isinstance(epsilon, bool)
+        or not isinstance(epsilon, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(epsilon))
+        or float(epsilon) <= 0.0
+    ):
+        raise ValidationError(f"epsilon must be a finite positive float; got {epsilon!r}.")
+    if isinstance(basis_depth, bool) or not isinstance(basis_depth, int) or basis_depth < 1:
+        raise ValidationError(f"basis_depth must be an integer >= 1; got {basis_depth!r}.")
+    if isinstance(qubit, bool) or not isinstance(qubit, int) or qubit < 0:
+        raise ValidationError(f"qubit must be a non-negative integer; got {qubit!r}.")
+
+    two_pi = 2.0 * math.pi
+    wrapped = float(angle) % two_pi
+    # Fast exact check for integer multiples of pi/4 (exact Clifford+T Z-powers).
+    k_oct = round(wrapped / (0.25 * math.pi))
+    if abs(wrapped - k_oct * 0.25 * math.pi) <= 1e-12:
+        return _synthesize_rz_exact_circuit(k_oct & 7, qubit)
+    angle_key = round(wrapped, 12)
+    return _synthesize_rz_clifford_t_circuit(angle_key, float(epsilon), basis_depth, qubit)
 
 
 # Multi-controlled X (decompose_mcx) and Multi-controlled U (decompose_mcu)
@@ -533,40 +1567,15 @@ def _emit_mcx_dirty_ancillae(
             f"Need at least {k - 2} dirty ancillae for {k} controls; got {len(dirty_ancillae)}."
         )
 
-    # V-chain with dirty ancillae:
-    # anc[i] holds intermediate parity/AND flips; 2 passes (compute/uncompute) cancel dirty state.
     anc = dirty_ancillae[: k - 2]
 
-    def _ladder() -> None:
+    for _ in range(2):
         _emit_toffoli(controls[k - 1], anc[k - 3], target, ops)
         for i in range(k - 3, 0, -1):
             _emit_toffoli(controls[i + 1], anc[i - 1], anc[i], ops)
         _emit_toffoli(controls[0], controls[1], anc[0], ops)
         for i in range(1, k - 2):
             _emit_toffoli(controls[i + 1], anc[i - 1], anc[i], ops)
-
-    _ladder()
-    # Second pass without the final target? No, Lemma 7.2 repeats the inner ladder:
-    # Let's do the exact symmetric dirty-ancilla V-chain:
-    # Pass 1: Toffoli(c_{k-1}, a_{k-3}, target), then uncompute-like cascade down and up,
-    # Pass 2: repeat to restore dirty ancillae.
-    # Actually:
-    #   T(c_{k-1}, a_{k-3}, target)
-    #   for i = k-3 .. 1: T(c_{i+1}, a_{i-1}, a_i)
-    #   T(c_0, c_1, a_0)
-    #   for i = 1 .. k-3: T(c_{i+1}, a_{i-1}, a_i)
-    #   T(c_{k-1}, a_{k-3}, target)
-    #   for i = k-3 .. 1: T(c_{i+1}, a_{i-1}, a_i)
-    #   T(c_0, c_1, a_0)
-    #   for i = 1 .. k-3: T(c_{i+1}, a_{i-1}, a_i)
-    # Wait: let's verify! In _ladder() above, we did T(..., target) once; we need the second T(...,
-    # target) + inner uncompute!
-    _emit_toffoli(controls[k - 1], anc[k - 3], target, ops)
-    for i in range(k - 3, 0, -1):
-        _emit_toffoli(controls[i + 1], anc[i - 1], anc[i], ops)
-    _emit_toffoli(controls[0], controls[1], anc[0], ops)
-    for i in range(1, k - 2):
-        _emit_toffoli(controls[i + 1], anc[i - 1], anc[i], ops)
 
 
 def _emit_controlled_1q_su2(
@@ -608,28 +1617,17 @@ def _emit_mcx_no_ancilla(controls: tuple[int, ...], target: int, ops: list[Opera
         _emit_toffoli(controls[0], controls[1], target, ops)
         return
 
-    # For k >= 3 without extra ancillae, Barenco Lemma 7.5:
-    # Use V = sqrt(X) = H S H (note V^2 = X exactly, det(V) = i -> e^{i pi/4} SU(2)).
-    # Actually, to avoid tracking phase on V in C^k(X) where X has det=-1,
-    # note that C^k(X) = C^k(i * (-i X))? No, X^2 = I, and V = [[(1+i)/2, (1-i)/2], [(1-i)/2,
-    # (1+i)/2]]
-    # satisfies V^2 = X EXACTLY (with global phase 1)!
-    # When we decompose C(V) we MUST preserve V's global phase e^{i pi/4} on control=1!
-    # Wait: C(e^{i pi/4} SU2) = P(pi/4) on control * C(SU2)!
-    # Even simpler: Barenco Lemma 7.1/7.5 with exact phase-preserving C(V) and C(V^H):
-    v_mat = 0.5 * np.array([[1.0 + 1j, 1.0 - 1j], [1.0 - 1j, 1.0 + 1j]], dtype=np.complex128)
-    _emit_mcu_recursive(v_mat, (controls[-1],), target, ops)
-    # Now C^{k-1}(X) on controls[:-1] -> controls[-1] has `target` as a dirty ancilla!
+    _emit_mcu_recursive(_SQRT_X, (controls[-1],), target, ops)
     if k - 1 == 2:
         _emit_toffoli(controls[0], controls[1], controls[-1], ops)
     else:
         _emit_mcx_with_dirty_ancilla(controls[:-1], controls[-1], target, ops)
-    _emit_mcu_recursive(v_mat.conj().T, (controls[-1],), target, ops)
+    _emit_mcu_recursive(_SQRT_X_DAG, (controls[-1],), target, ops)
     if k - 1 == 2:
         _emit_toffoli(controls[0], controls[1], controls[-1], ops)
     else:
         _emit_mcx_with_dirty_ancilla(controls[:-1], controls[-1], target, ops)
-    _emit_mcu_recursive(v_mat, controls[:-1], target, ops)
+    _emit_mcu_recursive(_SQRT_X, controls[:-1], target, ops)
 
 
 def _emit_mcx_with_dirty_ancilla(
@@ -647,7 +1645,6 @@ def _emit_mcx_with_dirty_ancilla(
         _emit_toffoli(controls[0], controls[1], target, ops)
         return
 
-    # Split controls into two halves so each half has >= m - 2 idle qubits for Lemma 7.2.
     k1 = (k + 1) // 2
     first = controls[:k1]
     second = controls[k1:] + (ancilla,)
@@ -667,13 +1664,8 @@ def _emit_cphase_recursive(
     if abs(alpha) <= tol or len(controls) == 0:
         return
     if len(controls) == 1:
-        # P(alpha) = exp(i * alpha / 2) * Rz(alpha)
         ops.append(_op("rz", (controls[0],), (alpha,)))
         return
-    # C^{k-1}(P(alpha)) on controls[:-1] -> controls[-1]:
-    # P(alpha) = exp(i*alpha/2) Rz(alpha), so apply:
-    #   C^{k-1}(Rz(alpha)) on (controls[:-1], controls[-1])
-    #   and C^{k-2}(P(alpha/2)) on controls[:-1]
     c_rest = controls[:-1]
     t = controls[-1]
     ops.append(_op("rz", (t,), (0.5 * alpha,)))
@@ -696,21 +1688,29 @@ def _emit_mcu_recursive(
         _emit_zyz(u2, target, ops, tol=tol)
         return
 
-    det = np.linalg.det(u2)
-    alpha = 0.5 * float(np.angle(det))
-    su = u2 * np.exp(-1j * alpha)
-
-    if k == 1:
-        _emit_controlled_1q_su2(su, controls[0], target, ops, tol=tol)
-        _emit_cphase_recursive(alpha, controls, ops, tol=tol)
-        return
-
-    _, phi, theta, lam = _zyz_angles(su)
+    alpha, phi, theta, lam = _zyz_angles(u2)
     c_ang = 0.5 * (lam - phi)
     b_rz = -0.5 * (phi + lam)
     b_ry = -0.5 * theta
     a_ry = 0.5 * theta
     a_rz = phi
+
+    if k == 1:
+        ctrl = controls[0]
+        if abs(c_ang) > tol:
+            ops.append(_op("rz", (target,), (c_ang,)))
+        ops.append(_op("cx", (ctrl, target)))
+        if abs(b_rz) > tol:
+            ops.append(_op("rz", (target,), (b_rz,)))
+        if abs(b_ry) > tol:
+            ops.append(_op("ry", (target,), (b_ry,)))
+        ops.append(_op("cx", (ctrl, target)))
+        if abs(a_ry) > tol:
+            ops.append(_op("ry", (target,), (a_ry,)))
+        if abs(a_rz) > tol:
+            ops.append(_op("rz", (target,), (a_rz,)))
+        _emit_cphase_recursive(alpha, controls, ops, tol=tol)
+        return
 
     if abs(c_ang) > tol:
         ops.append(_op("rz", (target,), (c_ang,)))
@@ -810,7 +1810,6 @@ def synthesize_pauli_exponential(pauli_string: str, angle: float) -> Circuit:
         return Circuit(n, global_phase=_expr(-0.5 * theta))
 
     ops: list[Operation] = []
-    # Basis transformation: map X -> Z via H, Y -> Z via Sdg + H
     for q, p in active:
         if p == "X":
             ops.append(_op("h", (q,)))
@@ -827,7 +1826,6 @@ def synthesize_pauli_exponential(pauli_string: str, angle: float) -> Circuit:
     for i in range(len(active_qubits) - 2, -1, -1):
         ops.append(_op("cx", (active_qubits[i], active_qubits[i + 1])))
 
-    # Inverse basis transformation
     for q, p in active:
         if p == "X":
             ops.append(_op("h", (q,)))
@@ -1537,12 +2535,17 @@ __all__ = [
     "GateEquivalenceRegistry",
     "GateMappingSpec",
     "GateTranslation",
+    "KAKDecomposition",
     "SUPPORTED_DIALECTS",
     "SynthesisReport",
     "circuit_to_unitary",
     "decompose_mcu",
     "decompose_mcx",
+    "euler_zyz_decompose",
+    "kak_decompose",
     "process_fidelity",
     "qsd_decompose",
+    "solovay_kitaev_decompose",
     "synthesize_pauli_exponential",
+    "synthesize_rz_clifford_t",
 ]

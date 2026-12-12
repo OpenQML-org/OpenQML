@@ -112,7 +112,27 @@ def _validate_int(value: Any, label: str, *, minimum: int | None = None) -> int:
     return iv
 
 
+class _BoundedRegIndex(str):
+    """String index expression carrying per-register (offset, size, reg_name) bounds."""
+
+    local_expr: str
+    offset: int
+    size: int
+    reg_name: str
+
+    def __new__(cls, local_expr: str, offset: int, size: int, reg_name: str) -> _BoundedRegIndex:
+        display = f"({offset}) + ({local_expr})" if offset != 0 else local_expr
+        obj = super().__new__(cls, display)
+        obj.local_expr = local_expr
+        obj.offset = offset
+        obj.size = size
+        obj.reg_name = reg_name
+        return obj
+
+
 def _validate_index(value: Any, label: str) -> int | str:
+    if isinstance(value, _BoundedRegIndex):
+        return value
     if isinstance(value, str):
         stripped = value.strip()
         if not stripped:
@@ -223,6 +243,14 @@ def _eval_numeric_expr(expr: int | float | str, env: Mapping[str, int | float]) 
 
 
 def _eval_int_expr(expr: int | str, env: Mapping[str, int | float], label: str) -> int:
+    if isinstance(expr, _BoundedRegIndex):
+        local_idx = _eval_int_expr(expr.local_expr, env, label)
+        if local_idx >= expr.size:
+            raise ValidationError(
+                f"{label} index {local_idx} out of bounds for register "
+                f"{expr.reg_name}[{expr.size}]."
+            )
+        return expr.offset + local_idx
     if not isinstance(expr, str):
         return _validate_int(expr, label, minimum=0)
     val = _eval_numeric_expr(expr, env)
@@ -683,7 +711,7 @@ class _Qasm3Parser:
                 )
                 if not has_free_var:
                     raise
-                return f"({offset}) + ({idx_expr})" if offset != 0 else idx_expr
+                return _BoundedRegIndex(idx_expr, offset, size, reg_name)
             if idx >= size:
                 raise ValidationError(
                     f"{kind} index {idx} out of bounds for register {reg_name}[{size}]."
@@ -737,6 +765,9 @@ class _Qasm3Parser:
                 self._consume_until(";")
                 self._expect_char(";")
                 continue
+            if top_level and re.match(r"gate\b(?![A-Za-z0-9_])", rest):
+                self._parse_gate_decl()
+                continue
 
             # Register declarations
             if top_level and re.match(r"(?:qubit|qreg)\b", rest):
@@ -771,6 +802,28 @@ class _Qasm3Parser:
             if stmt:
                 ops.extend(self._parse_simple_stmt(stmt))
         return tuple(ops)
+
+    def _parse_gate_decl(self) -> None:
+        header = self._consume_until("{")
+        self._expect_char("{")
+        m = re.match(r"gate\s+([A-Za-z_]\w*)\b", header)
+        if not m:
+            raise ValidationError(f"Invalid gate declaration header {header!r}.")
+        gname = _GATE_ALIASES.get(m.group(1).lower(), m.group(1).lower())
+        if gname not in GATES:
+            raise ValidationError(
+                f"Unsupported custom gate declaration {m.group(1)!r} in dynamic lowering."
+            )
+        brace_depth = 1
+        while self.pos < self.length and brace_depth > 0:
+            ch = self.clean[self.pos]
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+            self.pos += 1
+        if brace_depth != 0:
+            raise ValidationError(f"Unterminated gate declaration {header!r}.")
 
     def _parse_reg_decl(self, stmt: str, *, is_quantum: bool) -> None:
         m3 = re.fullmatch(r"(?:qubit|bit)\s*(?:\[\s*(.+?)\s*\])?\s+([A-Za-z_]\w*)", stmt)
@@ -988,13 +1041,34 @@ class _Qasm3Parser:
                         "arbitrary classical arithmetic is outside lossless IR scope."
                     ) from exc
 
-        # gate(params) qargs  OR  gate qargs
-        m_gate = re.fullmatch(r"([A-Za-z_]\w*)(?:\s*\((.*?)\))?\s+(.+)", stmt)
-        if not m_gate:
+        # gate(params) qargs  OR  gate qargs (with balanced parenthesis scanning)
+        m_name = re.match(r"([A-Za-z_]\w*)\s*", stmt)
+        if not m_name:
             raise ValidationError(f"Unrecognized OpenQASM 3 statement: {stmt!r}.")
-        gate_name = m_gate.group(1)
-        param_str = m_gate.group(2)
-        qarg_str = m_gate.group(3)
+        gate_name = m_name.group(1)
+        rem = stmt[m_name.end() :]
+        param_str: str | None = None
+        if rem.startswith("("):
+            p_depth = 0
+            close_idx = -1
+            for idx_ch, ch in enumerate(rem):
+                if ch == "(":
+                    p_depth += 1
+                elif ch == ")":
+                    p_depth -= 1
+                    if p_depth == 0:
+                        close_idx = idx_ch
+                        break
+            if close_idx < 0:
+                raise ValidationError(f"Unmatched '(' in gate statement: {stmt!r}.")
+            param_str = rem[1:close_idx]
+            qarg_str = rem[close_idx + 1 :].strip()
+        else:
+            if m_name.end() == len(gate_name):
+                raise ValidationError(f"Unrecognized OpenQASM 3 statement: {stmt!r}.")
+            qarg_str = rem.strip()
+        if not qarg_str:
+            raise ValidationError(f"Unrecognized OpenQASM 3 statement: {stmt!r}.")
 
         params: list[float | str] = []
         if param_str is not None and param_str.strip():
@@ -1494,6 +1568,10 @@ class DynamicControlFlowLowerer:
                     )
                 elif stmt.name == "reset":
                     lines.append(f"{indent}reset {qreg}[{stmt.qubits[0]}];")
+                elif stmt.name == "unitary":
+                    raise ValidationError(
+                        "Cannot export arbitrary 'unitary' matrix DynamicOp to OpenQASM 3."
+                    )
                 else:
                     qasm_name = "U" if stmt.name == "u" else stmt.name
                     q_str = ", ".join(f"{qreg}[{q}]" for q in stmt.qubits)

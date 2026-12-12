@@ -276,17 +276,18 @@ def expectations_batch(
         from ..runtime import backends as _rt_backends
         from ..runtime.scheduler import _RUNTIME_CONTEXT
 
+        has_hw_candidate = any(
+            getattr(b, "capabilities", None) is not None
+            and b.capabilities.device_type in {"QPU", "GPU"}
+            and getattr(b, "is_available", lambda: True)()
+            for b in _rt_backends._REGISTRY.values()
+        )
         is_default_auto = (
             _RUNTIME_CONTEXT.get() is None
+            and not has_hw_candidate
             and (
                 (isinstance(backend, str) and backend == "auto")
                 or (not isinstance(backend, str) and backend is get_backend("auto"))
-            )
-            and not any(
-                getattr(device, "capabilities", None) is not None
-                and device.capabilities.device_type in {"QPU", "GPU"}
-                and getattr(device, "is_available", lambda: True)()
-                for device in _rt_backends._REGISTRY.values()
             )
         )
         if is_numpy or (

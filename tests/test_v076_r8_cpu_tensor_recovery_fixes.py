@@ -361,3 +361,20 @@ def test_pending_batch_assemble_rejects_unexecuted_chunks() -> None:
     # Empty batch still assembles cleanly
     empty_batch = PendingBatch([], list)
     assert empty_batch.assemble() == []
+
+
+def test_hpc_batch_and_multi_node_reject_numpy_complex_scalars():
+    from openqml.errors import ValidationError
+    from openqml.ir import Circuit, Parameter
+    from openqml.sim.hpc_batch import HPCBatchSimulator
+    from openqml.sim.multi_node import MultiNodeStateSimulator, NodeTopologyConfig
+
+    c = Circuit(1).rx(Parameter("a"), 0)
+    with pytest.raises(ValidationError):
+        HPCBatchSimulator().run_batch(c, [{"a": np.complex128(0.5 + 0.2j)}])
+
+    sim = MultiNodeStateSimulator(NodeTopologyConfig(n_nodes=1, ranks_per_node=2))
+    with pytest.raises(ValidationError):
+        sim.evolve_trotter_distributed(
+            [(np.complex128(1.0 + 2.0j), "ZZ")], time=0.5, steps=1, initial_circuit=Circuit(2).h(0)
+        )

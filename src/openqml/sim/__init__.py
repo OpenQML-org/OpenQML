@@ -99,6 +99,7 @@ _EXPORTS = {
     "tt_compress": (".tensor_train", "tt_compress"),
     "tt_apply_mpo": (".tensor_train", "tt_apply_mpo"),
     "tt_expectation": (".tensor_train", "tt_expectation"),
+    "mpo_mps_src_contract": (".tensor_train", "mpo_mps_src_contract"),
 }
 _MODULES = {}
 __all__ = tuple(_EXPORTS)

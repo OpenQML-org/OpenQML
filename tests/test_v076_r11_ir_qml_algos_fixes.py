@@ -361,3 +361,39 @@ class TestQCOSolverMaxCutApproximationRatio:
         assert 0.0 <= rep.approximation_ratio <= 1.0
         assert rep.expected_approximation_ratio is not None
         assert 0.0 <= rep.expected_approximation_ratio <= 1.0
+
+
+def test_reservoir_solve_ridge_zero_alpha_rank_deficient_bounded():
+    from openqml.qml.reservoir import _solve_ridge
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(30, 1))
+    X = np.hstack([x, x + 1e-14 * rng.normal(size=(30, 1))])
+    Y = 2.0 * x + 0.05 * rng.normal(size=(30, 1))
+    W, _, _ = _solve_ridge(X, Y, alpha=0.0)
+    assert float(np.linalg.norm(W)) < 10.0
+
+
+def test_qhd_preserves_pauli_string_observable_coefficients():
+    from openqml.ir.observables import Hamiltonian, PauliString
+    from openqml.ir.qinverse_design import QuantumHamiltonianDiscovery
+
+    true_h = Hamiltonian((PauliString("X", 0.7), PauliString("Z", -0.4)))
+    scaled_obs = (PauliString("X", 2.5), PauliString("Y", -1.5), PauliString("Z", 0.5))
+    qhd = QuantumHamiltonianDiscovery(
+        num_qubits=1, candidate_basis=("X", "Y", "Z"), observables=scaled_obs
+    )
+    states = qhd.default_probe_states(num_qubits=1)
+    times = np.linspace(0.0, 0.4, 9)
+    trajs = qhd.simulate_blackbox_trajectories(true_h, states, times)
+    # Also verify exact agreement with equivalent Hermitian matrix observables
+    unit_obs = ("X", "Y", "Z")
+    d_scaled = qhd.build_design_matrix(states, observables=scaled_obs)
+    d_unit = qhd.build_design_matrix(states, observables=unit_obs)
+    scales = np.tile(np.array([2.5, -1.5, 0.5]), len(states))[:, None]
+    assert np.allclose(d_scaled, d_unit * scales, atol=1e-12)
+
+    res = qhd.discover_from_trajectories(trajs, times, observables=scaled_obs, l1_lambda=0.0)
+    assert abs(res.coefficients.get("X", 0.0) - 0.7) < 1e-2
+    assert abs(res.coefficients.get("Z", 0.0) - (-0.4)) < 1e-2
+    assert abs(res.coefficients.get("Y", 0.0)) < 1e-2

@@ -1,13 +1,227 @@
-"""OpenQML CUDA statevector kernels. Import only after selecting a supported device."""
+"""OpenQML CUDA statevector kernels with strict lazy torch/triton initialization."""
 
+from __future__ import annotations
+
+import math
+import os
+import sys
 from collections.abc import Sequence
 from contextlib import nullcontext
+from functools import lru_cache
 from math import cos, prod, sin
+from typing import Any
 
 import numpy as np
-import torch
-import triton
-import triton.language as tl
+
+_DEFERRED_JIT_FNS: dict[str, Any] = {}
+_TORCH_READY = False
+_TRITON_READY = False
+
+
+class _LazyTL:
+    """Lightweight placeholder for triton.language annotations prior to lazy import."""
+
+    def __getattr__(self, _name: str) -> Any:
+        return Any
+
+
+class _LazyTriton:
+    """Defer triton.jit wrapping until first kernel execution or attribute lookup."""
+
+    def jit(self, fn: Any = None, **kwargs: Any) -> Any:
+        if fn is None:
+
+            def _decorator(inner: Any) -> Any:
+                _DEFERRED_JIT_FNS[inner.__name__] = (inner, kwargs)
+                return inner
+
+            return _decorator
+        _DEFERRED_JIT_FNS[fn.__name__] = (fn, kwargs)
+        return fn
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        tr, _ = _ensure_triton()
+        return getattr(tr, name)
+
+
+torch: Any = None
+triton: Any = _LazyTriton()
+tl: Any = _LazyTL()
+
+
+def _ensure_torch() -> Any:
+    global _TORCH_READY, torch
+    if _TORCH_READY:
+        return torch
+    import torch as _torch
+
+    torch = _torch
+    _TORCH_READY = True
+    return torch
+
+
+def _ensure_triton() -> tuple[Any, Any]:
+    global _TRITON_READY, triton, tl
+    if _TRITON_READY:
+        return triton, tl
+    _ensure_torch()
+    import triton as _triton
+    import triton.language as _tl
+
+    triton = _triton
+    tl = _tl
+    g = globals()
+    for _name, (_raw_fn, _kw) in _DEFERRED_JIT_FNS.items():
+        g[_name] = _triton.jit(**_kw)(_raw_fn) if _kw else _triton.jit(_raw_fn)
+    _TRITON_READY = True
+    return triton, tl
+
+
+def _use_triton_for(tensor: Any) -> bool:
+    if tensor.is_cuda:
+        if not _TRITON_READY:
+            _ensure_triton()
+        return True
+    tr_mod = sys.modules.get("triton")
+    if tr_mod is not None:
+        knobs = getattr(tr_mod, "knobs", None)
+        rt = getattr(knobs, "runtime", None)
+        if rt is not None:
+            if bool(getattr(rt, "interpret", False)):
+                if not _TRITON_READY:
+                    _ensure_triton()
+                return True
+            return False
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        if not _TRITON_READY:
+            _ensure_triton()
+        return True
+    return False
+
+
+def _choose_block(n: int, min_block: int = 16, max_block: int = 256) -> int:
+    if n <= min_block:
+        return min_block
+    if n >= max_block:
+        return max_block
+    return 1 << (n - 1).bit_length()
+
+
+def _choose_warps(block: int) -> int:
+    if block <= 32:
+        return 1
+    if block <= 64:
+        return 2
+    return 4
+
+
+def _ensure_contiguous_resolved(t: Any) -> Any:
+    if t.is_conj():
+        t = t.resolve_conj()
+    if t.is_neg():
+        t = t.resolve_neg()
+    return t if t.is_contiguous() else t.contiguous()
+
+
+@lru_cache(maxsize=2048)
+def _gate_geometry(
+    qubits: tuple[int, ...], width: int
+) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+    dimension = 1 << len(qubits)
+    masks = tuple(1 << (width - 1 - q) for q in qubits)
+    offsets = tuple(
+        sum(mask for j, mask in enumerate(reversed(masks)) if (local >> j) & 1)
+        for local in range(dimension)
+    )
+    return tuple(sorted(masks)), offsets, dimension
+
+
+@lru_cache(maxsize=2048)
+def _wire_bits_2q(q0: int, q1: int, width: int) -> tuple[int, int, int, int, int, int, bool]:
+    if q0 < q1:
+        hi_q, lo_q, swapped = q0, q1, False
+    else:
+        hi_q, lo_q, swapped = q1, q0, True
+    bit_hi = 1 << (width - 1 - hi_q)
+    bit_lo = 1 << (width - 1 - lo_q)
+    low_mask = bit_lo - 1
+    mid_mask = (bit_hi >> 1) - bit_lo
+    return hi_q, lo_q, bit_hi, bit_lo, low_mask, mid_mask, swapped
+
+
+@lru_cache(maxsize=2048)
+def _pauli_group_meta(words: tuple[str, ...]) -> tuple[int, tuple[int, ...], int, tuple[int, ...]]:
+    from ..ir.observables import _masks
+
+    masks = tuple(_masks(word[::-1]) for word in words)
+    flip = masks[0][0]
+    if any(m[0] != flip for m in masks):
+        raise ValueError("All Pauli words in a group must share the same flip mask.")
+    signs = tuple(sign for _, sign in masks)
+    pivot = 1 << (flip.bit_length() - 1) if flip else 0
+    phases = tuple(word.count("Y") % 4 for word in words)
+    return flip, signs, pivot, phases
+
+
+def _z_parity_signs(idx: Any, z_masks: Any, dtype: Any) -> Any:
+    """Vectorized popcount-mod-2 sign matrix (-1)^{popcount(idx & z_mask)} of shape (M, D)."""
+    bits = z_masks[:, None] & idx[None, :]
+    bits = bits ^ (bits >> 32)
+    bits = bits ^ (bits >> 16)
+    bits = bits ^ (bits >> 8)
+    bits = bits ^ (bits >> 4)
+    odd = (0x6996 >> (bits & 15)) & 1
+    return torch.where(odd != 0, -1.0, 1.0).to(dtype=dtype)
+
+
+@triton.jit
+def _apply_gate_1q_fast_kernel(
+    state_ptr,
+    mat_ptr,
+    out_ptr,
+    groups,
+    num_tiles,
+    row_stride,
+    bit_mask,
+    low_mask,
+    BLOCK: tl.constexpr,
+):
+    """Register-tiled 1-qubit gate kernel loading the 2x2 matrix once into scalar registers."""
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // num_tiles
+    tile = pid % num_tiles
+    g = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    active = g < groups
+
+    base = ((g & ~low_mask) << 1) | (g & low_mask)
+    i0 = row * row_stride + base
+    i1 = i0 | bit_mask
+
+    u00r = tl.load(mat_ptr + 0)
+    u00i = tl.load(mat_ptr + 1)
+    u01r = tl.load(mat_ptr + 2)
+    u01i = tl.load(mat_ptr + 3)
+    u10r = tl.load(mat_ptr + 4)
+    u10i = tl.load(mat_ptr + 5)
+    u11r = tl.load(mat_ptr + 6)
+    u11i = tl.load(mat_ptr + 7)
+
+    s0r = tl.load(state_ptr + 2 * i0, active, 0.0)
+    s0i = tl.load(state_ptr + 2 * i0 + 1, active, 0.0)
+    s1r = tl.load(state_ptr + 2 * i1, active, 0.0)
+    s1i = tl.load(state_ptr + 2 * i1 + 1, active, 0.0)
+
+    o0r = (u00r * s0r - u00i * s0i) + (u01r * s1r - u01i * s1i)
+    o0i = (u00r * s0i + u00i * s0r) + (u01r * s1i + u01i * s1r)
+    o1r = (u10r * s0r - u10i * s0i) + (u11r * s1r - u11i * s1i)
+    o1i = (u10r * s0i + u10i * s0r) + (u11r * s1i + u11i * s1r)
+
+    tl.store(out_ptr + 2 * i0, o0r, active)
+    tl.store(out_ptr + 2 * i0 + 1, o0i, active)
+    tl.store(out_ptr + 2 * i1, o1r, active)
+    tl.store(out_ptr + 2 * i1 + 1, o1i, active)
 
 
 @triton.jit
@@ -138,24 +352,56 @@ def _validate_cotangent_inputs(state, grad, wires, width):
 
 
 def launch_gate(state, matrix, qubits, width):
-    from contextlib import nullcontext
-
+    if not _TRITON_READY:
+        _ensure_triton()
     _validate_gate_inputs(state, matrix, qubits, width)
-    dimension = 1 << len(qubits)
+    q_tuple = tuple(qubits)
+    sorted_masks, offsets, dimension = _gate_geometry(q_tuple, width)
     groups = state.shape[-1] // dimension
-    masks = tuple(1 << (width - 1 - q) for q in qubits)
-    offsets = tuple(
-        sum(mask for j, mask in enumerate(reversed(masks)) if (local >> j) & 1)
-        for local in range(dimension)
-    )
-    batch = torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
-    state = state.expand(batch + (state.shape[-1],))
+    if matrix.ndim == 2:
+        batch = state.shape[:-1]
+    else:
+        batch = torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
+    if state.shape[:-1] != batch:
+        state = state.expand(batch + (state.shape[-1],))
     output = torch.empty_like(state, memory_format=torch.contiguous_format)
     if state.numel() == 0:
         return output
-    state = state.resolve_neg()
-    matrix = matrix.resolve_neg().expand(state.shape[:-1] + (dimension, dimension))
-    block = 64
+    if (
+        len(q_tuple) == 1
+        and matrix.ndim == 2
+        and state.is_contiguous()
+        and not state.is_conj()
+        and not state.is_neg()
+    ):
+        dim = state.shape[-1]
+        rows = state.numel() // dim
+        bit_mask = sorted_masks[0]
+        low_mask = bit_mask - 1
+        mat = _ensure_contiguous_resolved(matrix)
+        block = _choose_block(groups, min_block=16, max_block=256)
+        num_tiles = triton.cdiv(groups, block)
+        with torch.cuda.device(state.device) if state.is_cuda else nullcontext():
+            _apply_gate_1q_fast_kernel[(rows * num_tiles,)](
+                torch.view_as_real(state.view(rows, dim)),
+                torch.view_as_real(mat),
+                torch.view_as_real(output.view(rows, dim)),
+                groups,
+                num_tiles,
+                dim,
+                bit_mask,
+                low_mask,
+                BLOCK=block,
+                num_warps=_choose_warps(block),
+            )
+        return output
+    if state.is_neg():
+        state = state.resolve_neg()
+    if matrix.is_neg():
+        matrix = matrix.resolve_neg()
+    if matrix.shape[:-2] != state.shape[:-1]:
+        matrix = matrix.expand(state.shape[:-1] + (dimension, dimension))
+    block = _choose_block(groups, min_block=16, max_block=128)
     grid = (state.numel() // state.shape[-1] * triton.cdiv(groups, block),)
     # The interpreter accepts host tensors. Production dispatch supplies CUDA tensors.
     with torch.cuda.device(state.device) if state.is_cuda else nullcontext():
@@ -164,7 +410,7 @@ def launch_gate(state, matrix, qubits, width):
             torch.view_as_real(matrix.conj() if matrix.is_conj() else matrix),
             torch.view_as_real(output),
             groups,
-            tuple(sorted(masks)),
+            sorted_masks,
             offsets,
             block,
             (tuple(reversed(state.shape[1:-1])) + (1,)) if state.ndim > 1 else (),
@@ -175,7 +421,7 @@ def launch_gate(state, matrix, qubits, width):
             matrix.stride(-1),
             state.is_conj(),
             matrix.is_conj(),
-            num_warps=2,
+            num_warps=_choose_warps(block),
         )
     return output
 
@@ -246,6 +492,8 @@ def _gate_cotangent(
 
 def launch_gate_cotangent(state, grad, wires, width, matrix_shape):
     """Reduce spectator amplitudes and broadcast parameter batches directly into dU."""
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     _validate_cotangent_inputs(state, grad, wires, width)
@@ -342,6 +590,8 @@ def _contract(
 
 
 def launch_contraction(plan, left, right):
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     def strides(value, rank, axes):
@@ -476,10 +726,9 @@ def _pauli_pair(
 
 def launch_pauli_group(state, words, weight=None):
     """Read the amplitudes once for Pauli words with the same bit flips."""
-    from contextlib import nullcontext
-
+    if not _TRITON_READY:
+        _ensure_triton()
     from ..compute.kernel import get_compute_kernel
-    from ..ir.observables import _masks
 
     if not state.is_complex() or state.ndim < 1:
         raise ValueError("launch_pauli_group requires an at-least-1D complex tensor.")
@@ -489,30 +738,31 @@ def launch_pauli_group(state, words, weight=None):
             return state.real.new_zeros(batch + (0,))
         batch = torch.broadcast_shapes(batch, weight.shape[:-1])
         return torch.zeros(batch + (state.shape[-1],), dtype=state.dtype, device=state.device)
-    if any(not isinstance(word, str) or (1 << len(word)) != state.shape[-1] for word in words):
+    words_t = tuple(words)
+    if any(not isinstance(word, str) or (1 << len(word)) != state.shape[-1] for word in words_t):
         raise ValueError("Each Pauli word length must match the state qubit width.")
-    masks = tuple(_masks(word[::-1]) for word in words)
-    flip = masks[0][0]
-    if any(m[0] != flip for m in masks):
-        raise ValueError("All Pauli words in a group must share the same flip mask.")
-    pairs, block = state.shape[-1] // (2 if flip else 1), 256
+    flip, signs, pivot, phases = _pauli_group_meta(words_t)
+    pairs = state.shape[-1] // (2 if flip else 1)
+    block = _choose_block(pairs, min_block=32, max_block=256)
     tiles = triton.cdiv(pairs, block)
     batch = tuple(state.shape[:-1])
     if weight is None:
-        shape = batch + (len(words), tiles)
+        shape = batch + (len(words_t), tiles)
         get_compute_kernel()._workspace((state,), shape, buffers=2)
         output = state.real.new_empty(shape)
         raw_output = output
     else:
-        weight = weight.resolve_neg()
+        if weight.is_neg():
+            weight = weight.resolve_neg()
         batch = torch.broadcast_shapes(batch, weight.shape[:-1])
         state = state.expand(batch + (state.shape[-1],))
-        weight = weight.expand(batch + (len(words),))
+        weight = weight.expand(batch + (len(words_t),))
         get_compute_kernel()._workspace((state, weight), state.shape)
         output = torch.empty_like(state, memory_format=torch.contiguous_format)
         raw_output = torch.view_as_real(output)
     if state.numel():
-        state = state.resolve_neg()
+        if state.is_neg():
+            state = state.resolve_neg()
         data = torch.view_as_real(state.conj() if state.is_conj() else state)
         with torch.cuda.device(state.device) if state.is_cuda else nullcontext():
             _pauli_pair[(prod(batch) * tiles,)](
@@ -521,9 +771,9 @@ def launch_pauli_group(state, words, weight=None):
                 raw_output,
                 pairs,
                 flip,
-                tuple(sign for _, sign in masks),
-                1 << (flip.bit_length() - 1) if flip else 0,
-                tuple(word.count("Y") % 4 for word in words),
+                signs,
+                pivot,
+                phases,
                 batch[::-1],
                 state.stride()[:-1][::-1],
                 () if weight is None else weight.stride()[:-1][::-1],
@@ -532,6 +782,7 @@ def launch_pauli_group(state, words, weight=None):
                 state.is_conj(),
                 weight is not None,
                 block,
+                num_warps=_choose_warps(block),
             )
     if weight is not None:
         return output
@@ -550,6 +801,7 @@ def _gate_3q_kernel(
     gate_ptr,
     out_ptr,
     groups,
+    num_tiles,
     state_row_stride,
     gate_row_stride,
     p0,
@@ -563,8 +815,9 @@ def _gate_3q_kernel(
     CONJ_GATE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    batch = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    batch = pid // num_tiles
+    tile = pid % num_tiles
     g = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = g < groups
 
@@ -653,7 +906,7 @@ def _gate_3q_dU_kernel(
     m1 = (tl.full((), 1, tl.int64) << p1) - 1
     m2 = (tl.full((), 1, tl.int64) << p2) - 1
 
-    count = rows * groups if SHARED_GATE else groups
+    count = rows.to(tl.int64) * groups.to(tl.int64) if SHARED_GATE else groups.to(tl.int64)
     acc_re = tl.zeros((BLOCK,), dtype=state_ptr.dtype.element_ty)
     acc_im = tl.zeros((BLOCK,), dtype=state_ptr.dtype.element_ty)
 
@@ -683,7 +936,8 @@ def _gate_3q_dU_kernel(
     tl.store(partial_ptr + out_idx + 1, tl.sum(acc_im, axis=0))
 
 
-def _wire_bits_3q(wires, width):
+@lru_cache(maxsize=1024)
+def _wire_bits_3q(wires: tuple[int, int, int], width: int):
     q0, q1, q2 = wires
     b0, b1, b2 = width - 1 - q0, width - 1 - q1, width - 1 - q2
     p0, p1, p2 = sorted((b0, b1, b2))
@@ -692,39 +946,38 @@ def _wire_bits_3q(wires, width):
 
 def launch_gate_3q(state, matrix, wires, width, *, adjoint=False):
     """Apply an 8x8 shared or batched gate on arbitrary 3-qubit wires."""
-    from contextlib import nullcontext
-
+    if not _TRITON_READY:
+        _ensure_triton()
     if len(wires) != 3 or width < 3:
         raise ValueError(
             f"launch_gate_3q requires 3 wires and width >= 3, got wires={tuple(wires)}"
             f", width={width}."
         )
     _validate_gate_inputs(state, matrix, wires, width)
-    batch_shape = torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
+    shared = matrix.ndim == 2
+    batch_shape = (
+        state.shape[:-1] if shared else torch.broadcast_shapes(state.shape[:-1], matrix.shape[:-2])
+    )
     dim = state.shape[-1]
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
-    shared = matrix.ndim == 2
-    s2d = (
-        state.expand(batch_shape + (dim,))
-        .reshape(rows, dim)
-        .resolve_conj()
-        .resolve_neg()
-        .contiguous()
-    )
+    s_exp = state if state.shape[:-1] == batch_shape else state.expand(batch_shape + (dim,))
+    s2d = _ensure_contiguous_resolved(s_exp.reshape(rows, dim))
     g_in = matrix if shared else matrix.expand(batch_shape + (8, 8)).reshape(rows, 8, 8)
-    g_in = g_in.resolve_conj().resolve_neg().contiguous()
+    g_in = _ensure_contiguous_resolved(g_in)
     out = torch.empty_like(s2d)
     if s2d.numel() == 0:
         return out.reshape(batch_shape + (dim,))
     groups = dim >> 3
-    p0, p1, p2, bit0, bit1, bit2 = _wire_bits_3q(wires, width)
-    block = 64
+    p0, p1, p2, bit0, bit1, bit2 = _wire_bits_3q(tuple(wires), width)
+    block = _choose_block(groups, min_block=16, max_block=128)
+    num_tiles = triton.cdiv(groups, block)
     with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
-        _gate_3q_kernel[(rows, triton.cdiv(groups, block))](
+        _gate_3q_kernel[(rows * num_tiles,)](
             torch.view_as_real(s2d),
             torch.view_as_real(g_in),
             torch.view_as_real(out),
             groups,
+            num_tiles,
             s2d.stride(0),
             0 if shared else g_in.stride(0),
             p0,
@@ -737,13 +990,15 @@ def launch_gate_3q(state, matrix, wires, width, *, adjoint=False):
             TRANSPOSE_GATE=adjoint,
             CONJ_GATE=adjoint,
             BLOCK=block,
-            num_warps=2,
+            num_warps=_choose_warps(block),
         )
     return out.reshape(batch_shape + (dim,))
 
 
 def launch_gate_3q_dU(state, grad, wires, width, matrix_shape):
     """Accumulate dU = sum_{groups} grad_local @ conj(state_local)^T."""
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     if len(wires) != 3 or width < 3:
@@ -778,7 +1033,7 @@ def launch_gate_3q_dU(state, grad, wires, width, matrix_shape):
     block = 128
     parts = min(32, triton.cdiv(count, block))
     partial = s2d.new_empty((out_rows, 8, 8, parts))
-    p0, p1, p2, bit0, bit1, bit2 = _wire_bits_3q(wires, width)
+    p0, p1, p2, bit0, bit1, bit2 = _wire_bits_3q(tuple(wires), width)
     with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
         _gate_3q_dU_kernel[(out_rows * 64, parts)](
             torch.view_as_real(s2d),
@@ -878,6 +1133,8 @@ def _pauli_inner_product_kernel(
 
 def launch_pauli_inner_product(bra, ket, flips, signs, y_mod4):
     """Return (Re(<bra|P_m|ket>), Im(<bra|P_m|ket>)) of shape (*batch, M)."""
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     if not bra.is_complex() or not ket.is_complex():
@@ -901,6 +1158,8 @@ def launch_pauli_inner_product(bra, ket, flips, signs, y_mod4):
         )
     batch_shape = torch.broadcast_shapes(bra.shape[:-1], ket.shape[:-1])
     dim = ket.shape[-1]
+    if dim > 0 and (dim & (dim - 1)) != 0:
+        raise ValueError(f"State dimension must be a power of two, got {dim}.")
     rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
     num_paulis = int(flips.numel())
     if num_paulis and dim > 0 and bool(((flips < 0) | (flips >= dim)).any()):
@@ -956,11 +1215,13 @@ def _trajectory_pauli_jump_kernel(
     pauli_codes_ptr,
     n_qubits,
     half_dim,
+    num_tiles,
     row_stride,
     BLOCK: tl.constexpr,
 ):
-    batch = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    batch = pid // num_tiles
+    tile = pid % num_tiles
 
     code = tl.load(pauli_codes_ptr + batch).to(tl.int64)
     flip = tl.full((), 0, tl.int64)
@@ -1063,6 +1324,8 @@ def _trajectory_pauli_jump_kernel(
 
 def launch_trajectory_pauli_jump_(states, pauli_codes, n_qubits):
     """Apply per-trajectory 2-bit-encoded Pauli jumps in-place on contiguous (B, 2^n)."""
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     if isinstance(n_qubits, bool) or not isinstance(n_qubits, int) or n_qubits < 0 or n_qubits > 32:
@@ -1084,12 +1347,14 @@ def launch_trajectory_pauli_jump_(states, pauli_codes, n_qubits):
         return states
     half_dim = dim >> 1
     block = 256
+    num_tiles = triton.cdiv(half_dim, block)
     with torch.cuda.device(states.device) if states.is_cuda else nullcontext():
-        _trajectory_pauli_jump_kernel[(rows, triton.cdiv(half_dim, block))](
+        _trajectory_pauli_jump_kernel[(rows * num_tiles,)](
             torch.view_as_real(states),
             codes,
             n_qubits,
             half_dim,
+            num_tiles,
             states.stride(0),
             BLOCK=block,
             num_warps=4,
@@ -1108,12 +1373,14 @@ def _apply_diagonal_phases_kernel(
     diag_re_ptr,
     diag_im_ptr,
     dim,
+    num_tiles,
     state_row_stride,
     diag_row_stride,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // num_tiles
+    tile = pid % num_tiles
     idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = idx < dim
 
@@ -1134,6 +1401,8 @@ def _apply_diagonal_phases_kernel(
 
 def launch_diagonal_phases_(state, diag_phases):
     """Apply precomputed diagonal phases in-place on contiguous (*batch, 2^n) state."""
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     if not state.is_complex() or state.ndim < 1:
@@ -1181,12 +1450,14 @@ def launch_diagonal_phases_(state, diag_phases):
         diag_row_stride = d_re.stride(0)
 
     block = 256
+    num_tiles = triton.cdiv(dim, block)
     with torch.cuda.device(state.device) if state.is_cuda else nullcontext():
-        _apply_diagonal_phases_kernel[(rows, triton.cdiv(dim, block))](
+        _apply_diagonal_phases_kernel[(rows * num_tiles,)](
             torch.view_as_real(s2d),
             d_re,
             d_im,
             dim,
+            num_tiles,
             s2d.stride(0),
             diag_row_stride,
             BLOCK=block,
@@ -1200,6 +1471,7 @@ def _density_kraus_1q_kernel(
     rho_ptr,
     kraus_ptr,
     half_dim,
+    num_tiles,
     batch_stride,
     row_stride,
     bit_pos,
@@ -1207,10 +1479,11 @@ def _density_kraus_1q_kernel(
     NUM_KRAUS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    batch = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    batch = pid // num_tiles
+    tile = pid % num_tiles
 
-    total_pairs = half_dim * half_dim
+    total_pairs = half_dim.to(tl.int64) * half_dim.to(tl.int64)
     idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = idx < total_pairs
 
@@ -1291,6 +1564,8 @@ def _density_kraus_1q_kernel(
 
 def launch_density_kraus_1q_(rho, kraus_ops, qubit, n_qubits):
     """Apply a 1-qubit Kraus channel (K <= 4) in-place on batched density matrices (B, 2^n, 2^n)."""
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     if isinstance(n_qubits, bool) or not isinstance(n_qubits, int) or n_qubits < 1:
@@ -1338,11 +1613,13 @@ def launch_density_kraus_1q_(rho, kraus_ops, qubit, n_qubits):
     bit_mask = 1 << bit_pos
     block = 128
 
+    num_tiles = triton.cdiv(total_pairs, block)
     with torch.cuda.device(rho.device) if rho.is_cuda else nullcontext():
-        _density_kraus_1q_kernel[(batches, triton.cdiv(total_pairs, block))](
+        _density_kraus_1q_kernel[(batches * num_tiles,)](
             torch.view_as_real(rho),
             torch.view_as_real(k_tensor),
             half_dim,
+            num_tiles,
             rho.stride(0),
             rho.stride(1),
             bit_pos,
@@ -1364,12 +1641,14 @@ def _batched_expectation_z_kernel(
     masks_ptr,
     out_ptr,
     dim,
+    num_masks,
     state_row_stride,
     out_row_stride,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    m = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // num_masks
+    m = pid % num_masks
 
     z_mask = tl.load(masks_ptr + m).to(tl.int64)
     s_base = row * state_row_stride
@@ -1396,6 +1675,8 @@ def _batched_expectation_z_kernel(
 
 def launch_batched_expectation_z(state, z_masks):
     """Compute <psi_b|Z_m|psi_b> for batched states (*batch, 2^n) and M Z-masks in one launch."""
+    if not _TRITON_READY:
+        _ensure_triton()
     from contextlib import nullcontext
 
     if not state.is_complex() or state.ndim < 1:
@@ -1414,11 +1695,12 @@ def launch_batched_expectation_z(state, z_masks):
     out = s2d.real.new_empty((rows, num_masks))
     block = 256
     with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
-        _batched_expectation_z_kernel[(rows, num_masks)](
+        _batched_expectation_z_kernel[(rows * num_masks,)](
             torch.view_as_real(s2d),
             masks_t,
             out,
             dim,
+            num_masks,
             s2d.stride(0),
             out.stride(0),
             BLOCK=block,
@@ -1438,20 +1720,22 @@ def _fused_batched_2q_kernel(
     out_ptr,
     row_stride,
     num_groups,
+    num_tiles,
     low_mask,
     mid_mask,
     bit_hi,
     bit_lo,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // num_tiles
+    tile = pid % num_tiles
     gid = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = gid < num_groups
 
     g_low = gid & low_mask
     g_mid = (gid & mid_mask) << 1
-    base = (gid - (gid & (low_mask | mid_mask))) << 2 | g_mid | g_low
+    base = ((gid & ~(low_mask | mid_mask)) << 2) | g_mid | g_low
     i0 = row * row_stride + base
     i1 = i0 | bit_lo
     i2 = i0 | bit_hi
@@ -1466,15 +1750,17 @@ def _fused_batched_2q_kernel(
     s3r = tl.load(state_ptr + 2 * i3, active, 0.0)
     s3i = tl.load(state_ptr + 2 * i3 + 1, active, 0.0)
 
-    for r in range(4):
-        m0r = tl.load(mat_ptr + 2 * (4 * r + 0))
-        m0i = tl.load(mat_ptr + 2 * (4 * r + 0) + 1)
-        m1r = tl.load(mat_ptr + 2 * (4 * r + 1))
-        m1i = tl.load(mat_ptr + 2 * (4 * r + 1) + 1)
-        m2r = tl.load(mat_ptr + 2 * (4 * r + 2))
-        m2i = tl.load(mat_ptr + 2 * (4 * r + 2) + 1)
-        m3r = tl.load(mat_ptr + 2 * (4 * r + 3))
-        m3i = tl.load(mat_ptr + 2 * (4 * r + 3) + 1)
+    dsts = (i0, i1, i2, i3)
+    for r in tl.static_range(4):
+        m_off = 8 * r
+        m0r = tl.load(mat_ptr + m_off + 0)
+        m0i = tl.load(mat_ptr + m_off + 1)
+        m1r = tl.load(mat_ptr + m_off + 2)
+        m1i = tl.load(mat_ptr + m_off + 3)
+        m2r = tl.load(mat_ptr + m_off + 4)
+        m2i = tl.load(mat_ptr + m_off + 5)
+        m3r = tl.load(mat_ptr + m_off + 6)
+        m3i = tl.load(mat_ptr + m_off + 7)
 
         orr = (
             (m0r * s0r - m0i * s0i)
@@ -1488,13 +1774,15 @@ def _fused_batched_2q_kernel(
             + (m2r * s2i + m2i * s2r)
             + (m3r * s3i + m3i * s3r)
         )
-        dst = i0 if r == 0 else (i1 if r == 1 else (i2 if r == 2 else i3))
+        dst = dsts[r]
         tl.store(out_ptr + 2 * dst, orr, active)
         tl.store(out_ptr + 2 * dst + 1, ori, active)
 
 
 def launch_fused_batched_2q(state, matrix, wires, width):
     """Apply a 4x4 two-qubit gate to batched state (*batch, 2^width) in a single fused launch."""
+    if not _TORCH_READY:
+        _ensure_torch()
     if not state.is_complex() or state.ndim < 1:
         raise ValueError("launch_fused_batched_2q requires an at-least-1D complex tensor.")
     if len(wires) != 2 or wires[0] == wires[1]:
@@ -1511,43 +1799,31 @@ def launch_fused_batched_2q(state, matrix, wires, width):
     if rows == 0:
         return state.clone()
 
-    # Permute matrix rows/cols if q0 > q1 so bit_hi corresponds to q0 and bit_lo to q1
-    mat = (
-        torch.as_tensor(matrix, device=state.device, dtype=state.dtype)
-        .reshape(4, 4)
-        .resolve_conj()
-        .resolve_neg()
-        .contiguous()
-    )
-    if q0 < q1:
-        hi_q, lo_q = q0, q1
-    else:
-        hi_q, lo_q = q1, q0
-        perm = torch.tensor([0, 2, 1, 3], device=state.device, dtype=torch.int64)
-        mat = mat[perm][:, perm].contiguous()
+    hi_q, lo_q, bit_hi, bit_lo, low_mask, mid_mask, swapped = _wire_bits_2q(q0, q1, width)
+    mat = torch.as_tensor(matrix, device=state.device, dtype=state.dtype).reshape(4, 4)
+    if swapped:
+        mat = mat.reshape(2, 2, 2, 2).permute(1, 0, 3, 2).reshape(4, 4)
+    mat = _ensure_contiguous_resolved(mat)
 
-    bit_hi = 1 << (width - 1 - hi_q)
-    bit_lo = 1 << (width - 1 - lo_q)
-
-    s2d = state.reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
-    use_triton = s2d.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
-        # Portable PyTorch vectorized fallback
-        t = s2d.reshape(rows, 1 << hi_q, 2, 1 << (lo_q - hi_q - 1), 2, 1 << (width - 1 - lo_q))
-        t = t.permute(0, 1, 3, 5, 2, 4).reshape(rows, -1, 4)
-        out = torch.einsum("ij,bnj->bni", mat, t)
-        out = out.reshape(rows, 1 << hi_q, 1 << (lo_q - hi_q - 1), 1 << (width - 1 - lo_q), 2, 2)
-        out = out.permute(0, 1, 4, 2, 5, 3).reshape(batch_shape + (dim,))
+    s2d = _ensure_contiguous_resolved(state.reshape(rows, dim))
+    if not _use_triton_for(s2d):
+        d_hi = 1 << hi_q
+        d_mid = 1 << (lo_q - hi_q - 1)
+        d_lo = 1 << (width - 1 - lo_q)
+        t = s2d.view(rows, d_hi, 2, d_mid, 2, d_lo).permute(0, 1, 3, 5, 2, 4).reshape(rows, -1, 4)
+        out = torch.matmul(t, mat.T)
+        out = (
+            out.view(rows, d_hi, d_mid, d_lo, 2, 2)
+            .permute(0, 1, 4, 2, 5, 3)
+            .reshape(batch_shape + (dim,))
+        )
         return out
 
-    low_mask = bit_lo - 1
-    mid_mask = (bit_hi >> 1) - bit_lo
     num_groups = dim >> 2
     out_buf = torch.empty_like(s2d)
-    block = 128
-    grid = (rows, (num_groups + block - 1) // block)
+    block = _choose_block(num_groups, min_block=16, max_block=256)
+    num_tiles = (num_groups + block - 1) // block
+    grid = (rows * num_tiles,)
     with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
         _fused_batched_2q_kernel[grid](
             torch.view_as_real(s2d),
@@ -1555,12 +1831,13 @@ def launch_fused_batched_2q(state, matrix, wires, width):
             torch.view_as_real(out_buf),
             dim,
             num_groups,
+            num_tiles,
             low_mask,
             mid_mask,
             bit_hi,
             bit_lo,
             BLOCK=block,
-            num_warps=4,
+            num_warps=_choose_warps(block),
         )
     return out_buf.reshape(batch_shape + (dim,))
 
@@ -1573,12 +1850,14 @@ def _fused_batched_pauli_exp_kernel(
     y_mod4_ptr,
     out_ptr,
     dim,
+    num_obs,
     state_row_stride,
     out_row_stride,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    m = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // num_obs
+    m = pid % num_obs
 
     x_mask = tl.load(x_masks_ptr + m).to(tl.int64)
     z_mask = tl.load(z_masks_ptr + m).to(tl.int64)
@@ -1586,89 +1865,151 @@ def _fused_batched_pauli_exp_kernel(
     s_base = row * state_row_stride
     acc = tl.zeros((BLOCK,), dtype=state_ptr.dtype.element_ty)
 
-    start = tl.full((), 0, tl.int64)
-    while start < dim:
-        idx = start + tl.arange(0, BLOCK).to(tl.int64)
-        active = idx < dim
-        partner = idx ^ x_mask
-
-        ar = tl.load(state_ptr + 2 * (s_base + idx), active, 0.0)
-        ai = tl.load(state_ptr + 2 * (s_base + idx) + 1, active, 0.0)
-        kr = tl.load(state_ptr + 2 * (s_base + partner), active, 0.0)
-        ki = tl.load(state_ptr + 2 * (s_base + partner) + 1, active, 0.0)
-
-        # conj(a) * k
-        re = ar * kr + ai * ki
-        im = ar * ki - ai * kr
-
-        # Multiply by (-i)^(y_mod4) since <j|Y|j^1> = -i*(-1)^j: 0->re, 1->im, 2->-re, 3->-im
-        val = tl.where(ym4 == 0, re, tl.where(ym4 == 1, im, tl.where(ym4 == 2, -re, -im)))
-
-        bits = idx & z_mask
-        bits = bits ^ (bits >> 32)
-        bits = bits ^ (bits >> 16)
-        bits = bits ^ (bits >> 8)
-        bits = bits ^ (bits >> 4)
-        odd = (0x6996 >> (bits & 15)) & 1
-        sgn = tl.where(odd != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
-        acc += sgn * val
-        start += BLOCK
-
-    tl.store(out_ptr + row * out_row_stride + m, tl.sum(acc, axis=0))
-
-
-def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
-    """Compute <psi_b|P_m|psi_b> for batched states (*batch, 2^n) and M general Pauli strings."""
-    if not state.is_complex() or state.ndim < 1:
-        raise ValueError(
-            "launch_fused_batched_pauli_expectations requires an at-least-1D complex tensor."
+    if x_mask == 0:
+        sign_scale = tl.where(ym4 == 0, 1.0, tl.where(ym4 == 2, -1.0, 0.0)).to(
+            state_ptr.dtype.element_ty
         )
-    dim = state.shape[-1]
-    batch_shape = state.shape[:-1]
-    rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
-    xm = torch.as_tensor(x_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
-    zm = torch.as_tensor(z_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
-    ym = torch.as_tensor(y_mod4, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
-    num_obs = int(xm.numel())
-    if rows == 0 or num_obs == 0 or dim == 0:
-        return state.real.new_zeros(batch_shape + (num_obs,))
-
-    s2d = state.reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
-    use_triton = s2d.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
-        idx = torch.arange(dim, device=state.device, dtype=torch.int64)
-        out = s2d.real.new_empty((rows, num_obs))
-        i_powers = (1.0 + 0j, -1j, -1.0 + 0j, 1j)
-        for m in range(num_obs):
-            partner = idx ^ xm[m]
-            bits = idx & zm[m]
-            # Popcount mod 2 via bit-folding
+        start = tl.full((), 0, tl.int64)
+        while start < dim:
+            idx = start + tl.arange(0, BLOCK).to(tl.int64)
+            active = idx < dim
+            ar = tl.load(state_ptr + 2 * (s_base + idx), active, 0.0)
+            ai = tl.load(state_ptr + 2 * (s_base + idx) + 1, active, 0.0)
+            prob = ar * ar + ai * ai
+            bits = idx & z_mask
             bits = bits ^ (bits >> 32)
             bits = bits ^ (bits >> 16)
             bits = bits ^ (bits >> 8)
             bits = bits ^ (bits >> 4)
             odd = (0x6996 >> (bits & 15)) & 1
-            sgn = torch.where(odd != 0, -1.0, 1.0).to(dtype=s2d.real.dtype)
-            prod = (s2d.conj() * s2d[:, partner]) * i_powers[int(ym[m].item()) & 3]
-            out[:, m] = torch.sum(prod.real * sgn[None, :], dim=-1)
+            sgn = tl.where(odd != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
+            acc += sgn * prob
+            start += BLOCK
+        tl.store(out_ptr + row * out_row_stride + m, sign_scale * tl.sum(acc, axis=0))
+    else:
+        start = tl.full((), 0, tl.int64)
+        while start < dim:
+            idx = start + tl.arange(0, BLOCK).to(tl.int64)
+            active = idx < dim
+            partner = idx ^ x_mask
+
+            ar = tl.load(state_ptr + 2 * (s_base + idx), active, 0.0)
+            ai = tl.load(state_ptr + 2 * (s_base + idx) + 1, active, 0.0)
+            kr = tl.load(state_ptr + 2 * (s_base + partner), active, 0.0)
+            ki = tl.load(state_ptr + 2 * (s_base + partner) + 1, active, 0.0)
+
+            re = ar * kr + ai * ki
+            im = ar * ki - ai * kr
+            val = tl.where(ym4 == 0, re, tl.where(ym4 == 1, im, tl.where(ym4 == 2, -re, -im)))
+
+            bits = idx & z_mask
+            bits = bits ^ (bits >> 32)
+            bits = bits ^ (bits >> 16)
+            bits = bits ^ (bits >> 8)
+            bits = bits ^ (bits >> 4)
+            odd = (0x6996 >> (bits & 15)) & 1
+            sgn = tl.where(odd != 0, -1.0, 1.0).to(state_ptr.dtype.element_ty)
+            acc += sgn * val
+            start += BLOCK
+        tl.store(out_ptr + row * out_row_stride + m, tl.sum(acc, axis=0))
+
+
+def launch_fused_batched_pauli_expectations(state, x_masks, z_masks, y_mod4):
+    """Compute <psi_b|P_m|psi_b> for batched states (*batch, 2^n) and M general Pauli strings."""
+    if not _TORCH_READY:
+        _ensure_torch()
+    if not state.is_complex() or state.ndim < 1:
+        raise ValueError(
+            "launch_fused_batched_pauli_expectations requires an at-least-1D complex tensor."
+        )
+    dim = state.shape[-1]
+    if dim > 0 and (dim & (dim - 1)) != 0:
+        raise ValueError(f"State dimension must be a power of two, got {dim}.")
+    batch_shape = state.shape[:-1]
+    rows = int(torch.Size(batch_shape).numel()) if batch_shape else 1
+    xm = torch.as_tensor(x_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
+    zm = torch.as_tensor(z_masks, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
+    ym = torch.as_tensor(y_mod4, device=state.device, dtype=torch.int64).reshape(-1).contiguous()
+    if xm.numel() != zm.numel() or xm.numel() != ym.numel():
+        raise ValueError(
+            f"x_masks, z_masks, and y_mod4 must have equal length, got ({xm.numel()}, "
+            f"{zm.numel()}, {ym.numel()})."
+        )
+    num_obs = int(xm.numel())
+    if num_obs and dim > 0 and bool(((xm < 0) | (xm >= dim)).any()):
+        raise ValueError(f"x_masks must lie in [0, {dim}).")
+    if rows == 0 or num_obs == 0 or dim == 0:
+        return state.real.new_zeros(batch_shape + (num_obs,))
+
+    s2d = _ensure_contiguous_resolved(state.reshape(rows, dim))
+    if not _use_triton_for(s2d):
+        idx = torch.arange(dim, device=state.device, dtype=torch.int64)
+        rdtype = s2d.real.dtype
+        out = s2d.real.new_empty((rows, num_obs))
+        sr = s2d.real
+        si = s2d.imag
+        xm_list = xm.tolist()
+        ym_list = [int(v) & 3 for v in ym.tolist()]
+        groups_by_x: dict[int, list[int]] = {}
+        for m_idx, x_val in enumerate(xm_list):
+            groups_by_x.setdefault(x_val, []).append(m_idx)
+
+        diag_indices = groups_by_x.pop(0, None)
+        if diag_indices is not None:
+            prob = sr * sr + si * si
+            z_sub = zm[diag_indices]
+            sgn = _z_parity_signs(idx, z_sub, rdtype)
+            scales = torch.tensor(
+                [
+                    1.0 if ym_list[m] == 0 else (-1.0 if ym_list[m] == 2 else 0.0)
+                    for m in diag_indices
+                ],
+                device=state.device,
+                dtype=rdtype,
+            )
+            out[:, diag_indices] = torch.matmul(prob, (sgn * scales[:, None]).T)
+
+        for x_val, obs_indices in groups_by_x.items():
+            partner = idx ^ x_val
+            kr = sr[:, partner]
+            ki = si[:, partner]
+            re_obs = [m for m in obs_indices if (ym_list[m] & 1) == 0]
+            im_obs = [m for m in obs_indices if (ym_list[m] & 1) == 1]
+            if re_obs:
+                re_pair = sr * kr + si * ki
+                sgn = _z_parity_signs(idx, zm[re_obs], rdtype)
+                scales = torch.tensor(
+                    [1.0 if ym_list[m] == 0 else -1.0 for m in re_obs],
+                    device=state.device,
+                    dtype=rdtype,
+                )
+                out[:, re_obs] = torch.matmul(re_pair, (sgn * scales[:, None]).T)
+            if im_obs:
+                im_pair = sr * ki - si * kr
+                sgn = _z_parity_signs(idx, zm[im_obs], rdtype)
+                scales = torch.tensor(
+                    [1.0 if ym_list[m] == 1 else -1.0 for m in im_obs],
+                    device=state.device,
+                    dtype=rdtype,
+                )
+                out[:, im_obs] = torch.matmul(im_pair, (sgn * scales[:, None]).T)
         return out.reshape(batch_shape + (num_obs,))
 
     out = s2d.real.new_empty((rows, num_obs))
-    block = 256
+    block = _choose_block(dim, min_block=32, max_block=512)
     with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
-        _fused_batched_pauli_exp_kernel[(rows, num_obs)](
+        _fused_batched_pauli_exp_kernel[(rows * num_obs,)](
             torch.view_as_real(s2d),
             xm,
             zm,
             ym,
             out,
             dim,
+            num_obs,
             s2d.stride(0),
             out.stride(0),
             BLOCK=block,
-            num_warps=4,
+            num_warps=_choose_warps(block),
         )
     return out.reshape(batch_shape + (num_obs,))
 
@@ -1708,8 +2049,7 @@ def _grover_oracle_dot_kernel(
 def _grover_reflect_kernel(
     psi_a_ptr,
     state_ptr,
-    two_re,
-    two_im,
+    two_ptr,
     dim,
     BLOCK: tl.constexpr,
 ):
@@ -1718,6 +2058,8 @@ def _grover_reflect_kernel(
     idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = idx < dim
 
+    two_re = tl.load(two_ptr + 0)
+    two_im = tl.load(two_ptr + 1)
     ar = tl.load(psi_a_ptr + 2 * idx, active, 0.0)
     ai = tl.load(psi_a_ptr + 2 * idx + 1, active, 0.0)
     pr = tl.load(state_ptr + 2 * idx, active, 0.0)
@@ -1731,6 +2073,8 @@ def _grover_reflect_kernel(
 
 def launch_grover_power(psi_a, state, bit_shift: int, power: int):
     """Apply matrix-free Grover iterate Q^power = ((2|psi_a><psi_a| - I) S_chi)^power on GPU/CPU."""
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if not isinstance(psi_a, torch.Tensor) or not isinstance(state, torch.Tensor):
@@ -1754,28 +2098,27 @@ def launch_grover_power(psi_a, state, bit_shift: int, power: int):
     if isinstance(power, bool) or not isinstance(power, int) or power < 0:
         raise ValueError(f"power must be a non-negative integer; got {power!r}.")
 
-    pa = psi_a.resolve_conj().resolve_neg().contiguous()
-    phi = state.resolve_conj().resolve_neg().contiguous().clone()
+    pa = _ensure_contiguous_resolved(psi_a)
+    phi = _ensure_contiguous_resolved(state).clone()
     if power == 0:
         return phi
 
     mask = 1 << bit_shift
-    use_triton = pa.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
+    if not _use_triton_for(pa):
         idx = torch.arange(dim, device=phi.device, dtype=torch.int64)
-        flip = (idx & mask) != 0
+        sign_vec = torch.where((idx & mask) != 0, -1.0, 1.0).to(dtype=phi.real.dtype)
         for _ in range(power):
-            phi = torch.where(flip, -phi, phi)
+            phi.mul_(sign_vec)
             overlap = torch.vdot(pa, phi)
-            phi = (2.0 * overlap) * pa - phi
+            phi.neg_().add_(pa, alpha=2.0 * overlap)
         return phi
 
-    block = 256
+    block = _choose_block(dim, min_block=32, max_block=512)
     num_tiles = triton.cdiv(dim, block)
+    warps = _choose_warps(block)
     part_re = torch.empty((num_tiles,), device=phi.device, dtype=phi.real.dtype)
     part_im = torch.empty((num_tiles,), device=phi.device, dtype=phi.real.dtype)
+    two = torch.empty((2,), device=phi.device, dtype=phi.real.dtype)
     pa_real = torch.view_as_real(pa)
     phi_real = torch.view_as_real(phi)
 
@@ -1789,18 +2132,21 @@ def launch_grover_power(psi_a, state, bit_shift: int, power: int):
                 dim,
                 mask,
                 BLOCK=block,
-                num_warps=4,
+                num_warps=warps,
             )
-            two_re = float(2.0 * part_re.sum().item())
-            two_im = float(2.0 * part_im.sum().item())
+            if num_tiles == 1:
+                two[0] = 2.0 * part_re[0]
+                two[1] = 2.0 * part_im[0]
+            else:
+                two[0] = 2.0 * part_re.sum()
+                two[1] = 2.0 * part_im.sum()
             _grover_reflect_kernel[(num_tiles,)](
                 pa_real,
                 phi_real,
-                two_re,
-                two_im,
+                two,
                 dim,
                 BLOCK=block,
-                num_warps=4,
+                num_warps=warps,
             )
     return phi
 
@@ -1814,8 +2160,9 @@ def _state_overlap_gram_kernel(
     BLOCK: tl.constexpr,
 ):
     """Fused GPU Hermitian overlap Gram matrix G_ij = <psi_i|psi_j> (upper-triangular symmetry)."""
-    i = tl.program_id(0).to(tl.int64)
-    j = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    i = pid // batch
+    j = pid % batch
     if j < i:
         return
     base_i = i * dim
@@ -1842,6 +2189,8 @@ def _state_overlap_gram_kernel(
 
 def launch_state_overlap_gram(states):
     """Compute exact Hermitian overlap Gram matrix G_ij = <psi_i|psi_j> on GPU (Triton) or CPU."""
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if not isinstance(states, torch.Tensor) or not states.is_complex() or states.ndim != 2:
@@ -1852,10 +2201,7 @@ def launch_state_overlap_gram(states):
     if batch == 0:
         return states.new_empty((0, 0))
     s = states.resolve_conj().resolve_neg().contiguous()
-    use_triton = s.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
+    if not _use_triton_for(s):
         g = s.conj() @ s.T
         # Enforce exact Hermitian symmetry
         g = 0.5 * (g + g.conj().T)
@@ -1865,7 +2211,7 @@ def launch_state_overlap_gram(states):
     out = torch.empty((batch, batch), device=s.device, dtype=s.dtype)
     block = 256
     with torch.cuda.device(s.device) if s.is_cuda else nullcontext():
-        _state_overlap_gram_kernel[(batch, batch)](
+        _state_overlap_gram_kernel[(batch * batch,)](
             torch.view_as_real(s),
             torch.view_as_real(out),
             batch,
@@ -1880,24 +2226,27 @@ def launch_state_overlap_gram(states):
 def _apply_pauli_rotation_kernel(
     state_ptr,
     out_ptr,
+    coeffs_ptr,
     dim,
+    num_tiles,
     x_mask,
     z_mask,
-    c_val,
-    base_re,
-    base_im,
     BLOCK: tl.constexpr,
 ):
     """Fused GPU matrix-free k-body Pauli exponential exp(-i * (angle/2) * P) across batched
     states.
     """
-    row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // num_tiles
+    tile = pid % num_tiles
     idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = idx < dim
     partner = idx ^ x_mask
     base = row * dim
 
+    c_val = tl.load(coeffs_ptr + 0)
+    base_re = tl.load(coeffs_ptr + 1)
+    base_im = tl.load(coeffs_ptr + 2)
     aj_r = tl.load(state_ptr + 2 * (base + idx), active, 0.0)
     aj_i = tl.load(state_ptr + 2 * (base + idx) + 1, active, 0.0)
     ak_r = tl.load(state_ptr + 2 * (base + partner), active, 0.0)
@@ -1921,7 +2270,8 @@ def _apply_pauli_rotation_kernel(
 
 def launch_pauli_rotation(state, x_mask: int, z_mask: int, y_mod4: int, angle: float):
     """Apply matrix-free k-body Pauli exponential exp(-i*(angle/2)*P) on GPU (Triton) or CPU."""
-    import math
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if not isinstance(state, torch.Tensor) or not state.is_complex() or state.ndim < 1:
@@ -1946,10 +2296,7 @@ def launch_pauli_rotation(state, x_mask: int, z_mask: int, y_mod4: int, angle: f
     base_im = -s_val if m == 1 else (s_val if m == 3 else 0.0)
 
     s2d = state.reshape(rows, dim).resolve_conj().resolve_neg().contiguous()
-    use_triton = s2d.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
+    if not _use_triton_for(s2d):
         idx = torch.arange(dim, device=s2d.device, dtype=torch.int64)
         partner = idx ^ int(x_mask)
         bits = idx & int(z_mask)
@@ -1964,18 +2311,18 @@ def launch_pauli_rotation(state, x_mask: int, z_mask: int, y_mod4: int, angle: f
         return out.reshape(batch_shape + (dim,))
 
     out = torch.empty_like(s2d)
+    coeffs = torch.tensor([c_val, base_re, base_im], device=s2d.device, dtype=s2d.real.dtype)
     block = 256
     num_tiles = triton.cdiv(dim, block)
     with torch.cuda.device(s2d.device) if s2d.is_cuda else nullcontext():
-        _apply_pauli_rotation_kernel[(rows, num_tiles)](
+        _apply_pauli_rotation_kernel[(rows * num_tiles,)](
             torch.view_as_real(s2d),
             torch.view_as_real(out),
+            coeffs,
             dim,
+            num_tiles,
             int(x_mask),
             int(z_mask),
-            c_val,
-            base_re,
-            base_im,
             BLOCK=block,
             num_warps=4,
         )
@@ -2020,8 +2367,9 @@ def _fubini_study_gram_kernel(
     BLOCK: tl.constexpr,
 ):
     """Fused half-FLOP symmetric Fubini-Study metric tensor g_ij on GPU."""
-    i = tl.program_id(0).to(tl.int64)
-    j = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    i = pid // n_params
+    j = pid % n_params
     if j < i:
         return
     base_i = i * dim
@@ -2052,6 +2400,8 @@ def launch_fubini_study_gram(psi, dpsi):
         g_ij = Re(<dpsi_i | dpsi_j> - <dpsi_i | psi><psi | dpsi_j>)
     for 1D complex ``psi`` of length ``dim`` and 2D complex ``dpsi`` of shape ``(P, dim)``.
     """
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if not isinstance(psi, torch.Tensor) or not isinstance(dpsi, torch.Tensor):
@@ -2071,10 +2421,7 @@ def launch_fubini_study_gram(psi, dpsi):
 
     p = psi.resolve_conj().resolve_neg().contiguous()
     dp = dpsi.resolve_conj().resolve_neg().contiguous()
-    use_triton = p.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
+    if not _use_triton_for(p):
         # <psi | dpsi_i> = sum_k conj(psi[k]) * dpsi[i, k]
         ov = dp @ p.conj()
         gram = (dp.conj() @ dp.T).real - (
@@ -2096,7 +2443,7 @@ def launch_fubini_study_gram(psi, dpsi):
             BLOCK=block,
             num_warps=4,
         )
-        _fubini_study_gram_kernel[(n_params, n_params)](
+        _fubini_study_gram_kernel[(n_params * n_params,)](
             torch.view_as_real(dp),
             ov_re,
             ov_im,
@@ -2156,6 +2503,8 @@ def _pauli_commutator_gradient_kernel(
 
 def launch_pauli_commutator_gradient(chi, psi, x_masks, z_masks, y_mod4s):
     """Compute matrix-free ADAPT-QNN commutator gradients g_m = 2*Im(<chi|P_m|psi>) on GPU/CPU."""
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if not isinstance(chi, torch.Tensor) or not isinstance(psi, torch.Tensor):
@@ -2185,32 +2534,49 @@ def launch_pauli_commutator_gradient(chi, psi, x_masks, z_masks, y_mod4s):
     if bool((xm < 0).any() or (xm >= dim).any() or (zm < 0).any() or (zm >= dim).any()):
         raise ValueError("x_masks and z_masks entries must be in [0, dim).")
 
-    c_in = chi.resolve_conj().resolve_neg().contiguous()
-    p_in = psi.resolve_conj().resolve_neg().contiguous()
-    use_triton = c_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
+    c_in = _ensure_contiguous_resolved(chi)
+    p_in = _ensure_contiguous_resolved(psi)
+    if not _use_triton_for(c_in):
         idx = torch.arange(dim, device=c_in.device, dtype=torch.int64)
-        out = torch.empty((n_ops,), device=c_in.device, dtype=c_in.real.dtype)
-        for m in range(n_ops):
-            k = idx ^ xm[m]
-            bits = idx & zm[m]
-            bits = bits ^ (bits >> 32)
-            bits = bits ^ (bits >> 16)
-            bits = bits ^ (bits >> 8)
-            bits = bits ^ (bits >> 4)
-            odd = (0x6996 >> (bits & 15)) & 1
-            sgn = torch.where(odd != 0, -1.0, 1.0).to(dtype=c_in.real.dtype)
-            prod = c_in.conj() * p_in[k]
-            ym_i = int(ym[m].item()) & 3
-            val = prod.real if (ym_i & 1) else prod.imag
-            scale = -2.0 if ym_i in (1, 2) else 2.0
-            out[m] = scale * torch.sum(sgn * val)
+        rdtype = c_in.real.dtype
+        out = torch.empty((n_ops,), device=c_in.device, dtype=rdtype)
+        cr, ci = c_in.real, c_in.imag
+        pr, pi = p_in.real, p_in.imag
+        xm_list = xm.tolist()
+        ym_list = [int(v) & 3 for v in ym.tolist()]
+        groups_by_x: dict[int, list[int]] = {}
+        for m_idx, x_val in enumerate(xm_list):
+            groups_by_x.setdefault(x_val, []).append(m_idx)
+        for x_val, obs_indices in groups_by_x.items():
+            if x_val == 0:
+                kr, ki = pr, pi
+            else:
+                partner = idx ^ x_val
+                kr, ki = pr[partner], pi[partner]
+            re_obs = [m for m in obs_indices if (ym_list[m] & 1) == 1]
+            im_obs = [m for m in obs_indices if (ym_list[m] & 1) == 0]
+            if re_obs:
+                re_vec = cr * kr + ci * ki
+                sgn = _z_parity_signs(idx, zm[re_obs], rdtype)
+                scales = torch.tensor(
+                    [-2.0 if ym_list[m] == 1 else 2.0 for m in re_obs],
+                    device=c_in.device,
+                    dtype=rdtype,
+                )
+                out[re_obs] = torch.matmul(sgn, re_vec) * scales
+            if im_obs:
+                im_vec = cr * ki - ci * kr
+                sgn = _z_parity_signs(idx, zm[im_obs], rdtype)
+                scales = torch.tensor(
+                    [-2.0 if ym_list[m] == 2 else 2.0 for m in im_obs],
+                    device=c_in.device,
+                    dtype=rdtype,
+                )
+                out[im_obs] = torch.matmul(sgn, im_vec) * scales
         return out
 
     out = torch.empty((n_ops,), device=c_in.device, dtype=c_in.real.dtype)
-    block = 256
+    block = _choose_block(dim, min_block=32, max_block=512)
     with torch.cuda.device(c_in.device) if c_in.is_cuda else nullcontext():
         _pauli_commutator_gradient_kernel[(n_ops,)](
             torch.view_as_real(c_in),
@@ -2221,7 +2587,7 @@ def launch_pauli_commutator_gradient(chi, psi, x_masks, z_masks, y_mod4s):
             out,
             dim,
             BLOCK=block,
-            num_warps=4,
+            num_warps=_choose_warps(block),
         )
     return out
 
@@ -2269,6 +2635,8 @@ def _density_pauli_expectation_kernel(
 
 def launch_density_pauli_expectation(rho, x_masks, z_masks, y_mod4s):
     """Compute matrix-free density-matrix Pauli expectations Tr(rho P_m) on GPU (Triton) or CPU."""
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if (
@@ -2295,31 +2663,40 @@ def launch_density_pauli_expectation(rho, x_masks, z_masks, y_mod4s):
     if bool((xm < 0).any() or (xm >= dim).any() or (zm < 0).any() or (zm >= dim).any()):
         raise ValueError("x_masks and z_masks entries must be in [0, dim).")
 
-    r_in = rho.resolve_conj().resolve_neg().contiguous()
-    use_triton = r_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
+    r_in = _ensure_contiguous_resolved(rho)
+    if not _use_triton_for(r_in):
         idx = torch.arange(dim, device=r_in.device, dtype=torch.int64)
-        out = torch.empty((n_ops,), device=r_in.device, dtype=r_in.real.dtype)
-        for m in range(n_ops):
-            k = idx ^ xm[m]
-            bits = idx & zm[m]
-            bits = bits ^ (bits >> 32)
-            bits = bits ^ (bits >> 16)
-            bits = bits ^ (bits >> 8)
-            bits = bits ^ (bits >> 4)
-            odd = (0x6996 >> (bits & 15)) & 1
-            sgn = torch.where(odd != 0, -1.0, 1.0).to(dtype=r_in.real.dtype)
-            vals = r_in[k, idx]
-            ym_i = int(ym[m].item()) & 3
-            comp = vals.imag if (ym_i & 1) else vals.real
-            scale = -1.0 if ym_i >= 2 else 1.0
-            out[m] = scale * torch.sum(sgn * comp)
+        rdtype = r_in.real.dtype
+        out = torch.empty((n_ops,), device=r_in.device, dtype=rdtype)
+        xm_list = xm.tolist()
+        ym_list = [int(v) & 3 for v in ym.tolist()]
+        groups_by_x: dict[int, list[int]] = {}
+        for m_idx, x_val in enumerate(xm_list):
+            groups_by_x.setdefault(x_val, []).append(m_idx)
+        for x_val, obs_indices in groups_by_x.items():
+            vals = r_in.diagonal() if x_val == 0 else r_in[idx ^ x_val, idx]
+            re_obs = [m for m in obs_indices if (ym_list[m] & 1) == 0]
+            im_obs = [m for m in obs_indices if (ym_list[m] & 1) == 1]
+            if re_obs:
+                sgn = _z_parity_signs(idx, zm[re_obs], rdtype)
+                scales = torch.tensor(
+                    [-1.0 if ym_list[m] >= 2 else 1.0 for m in re_obs],
+                    device=r_in.device,
+                    dtype=rdtype,
+                )
+                out[re_obs] = torch.matmul(sgn, vals.real) * scales
+            if im_obs:
+                sgn = _z_parity_signs(idx, zm[im_obs], rdtype)
+                scales = torch.tensor(
+                    [-1.0 if ym_list[m] >= 2 else 1.0 for m in im_obs],
+                    device=r_in.device,
+                    dtype=rdtype,
+                )
+                out[im_obs] = torch.matmul(sgn, vals.imag) * scales
         return out
 
     out = torch.empty((n_ops,), device=r_in.device, dtype=r_in.real.dtype)
-    block = 256
+    block = _choose_block(dim, min_block=32, max_block=512)
     with torch.cuda.device(r_in.device) if r_in.is_cuda else nullcontext():
         _density_pauli_expectation_kernel[(n_ops,)](
             torch.view_as_real(r_in),
@@ -2329,7 +2706,7 @@ def launch_density_pauli_expectation(rho, x_masks, z_masks, y_mod4s):
             out,
             dim,
             BLOCK=block,
-            num_warps=4,
+            num_warps=_choose_warps(block),
         )
     return out
 
@@ -2338,12 +2715,10 @@ def launch_density_pauli_expectation(rho, x_masks, z_masks, y_mod4s):
 def _apply_depolarizing_density_1q_kernel(
     rho_ptr,
     out_ptr,
+    coeffs_ptr,
     dim,
     half_dim,
     bit_shift,
-    keep_diag,
-    swap_diag,
-    keep_off,
     BLOCK: tl.constexpr,
 ):
     """Fused GPU exact closed-form 1-qubit depolarizing channel E_p(rho) in one O(4^n) pass."""
@@ -2351,6 +2726,9 @@ def _apply_depolarizing_density_1q_kernel(
     c_tile = tl.program_id(1).to(tl.int64)
     c_idx = c_tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = c_idx < half_dim
+    keep_diag = tl.load(coeffs_ptr + 0)
+    swap_diag = tl.load(coeffs_ptr + 1)
+    keep_off = tl.load(coeffs_ptr + 2)
 
     mask = tl.full((), 1, tl.int64) << bit_shift
     low_mask = mask - 1
@@ -2385,7 +2763,8 @@ def _apply_depolarizing_density_1q_kernel(
 
 def launch_depolarizing_density_1q(rho, bit_shift: int, p: float):
     """Apply exact 1-qubit depolarizing channel E_p(rho) on GPU (Triton) or CPU in O(4^n)."""
-    import math
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if (
@@ -2420,42 +2799,33 @@ def launch_depolarizing_density_1q(rho, bit_shift: int, p: float):
     keep_off = 1.0 - (4.0 * p_val) / 3.0
     half_dim = dim >> 1
 
-    use_triton = r_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
-        n_q = dim.bit_length() - 1
-        q_axis = n_q - 1 - bit_shift
-        t = r_in.reshape((2,) * (2 * n_q)).clone()
-        # Move target bra/ket axes to front (0, 1)
-        perm = (
-            [q_axis, n_q + q_axis]
-            + [i for i in range(n_q) if i != q_axis]
-            + [n_q + i for i in range(n_q) if i != q_axis]
-        )
-        inv_perm = [0] * (2 * n_q)
-        for new_i, old_i in enumerate(perm):
-            inv_perm[old_i] = new_i
-        tp = t.permute(perm)
-        a, b, c, d = tp[0, 0].clone(), tp[0, 1].clone(), tp[1, 0].clone(), tp[1, 1].clone()
-        tp[0, 0] = keep_diag * a + swap_diag * d
-        tp[1, 1] = swap_diag * a + keep_diag * d
-        tp[0, 1] = keep_off * b
-        tp[1, 0] = keep_off * c
-        return tp.permute(inv_perm).reshape(dim, dim).contiguous()
+    if not _use_triton_for(r_in):
+        inner = 1 << bit_shift
+        outer = dim >> (bit_shift + 1)
+        out = r_in.clone()
+        dst = out.view(outer, 2, inner, outer, 2, inner)
+        a = dst[:, 0, :, :, 0, :]
+        d = dst[:, 1, :, :, 1, :]
+        a_orig = a.clone()
+        a.mul_(keep_diag).add_(d, alpha=swap_diag)
+        d.mul_(keep_diag).add_(a_orig, alpha=swap_diag)
+        dst[:, 0, :, :, 1, :].mul_(keep_off)
+        dst[:, 1, :, :, 0, :].mul_(keep_off)
+        return out
 
     out = torch.empty_like(r_in)
+    coeffs = torch.tensor(
+        [keep_diag, swap_diag, keep_off], device=r_in.device, dtype=r_in.real.dtype
+    )
     block = 128
     with torch.cuda.device(r_in.device) if r_in.is_cuda else nullcontext():
         _apply_depolarizing_density_1q_kernel[(half_dim, triton.cdiv(half_dim, block))](
             torch.view_as_real(r_in),
             torch.view_as_real(out),
+            coeffs,
             dim,
             half_dim,
             int(bit_shift),
-            keep_diag,
-            swap_diag,
-            keep_off,
             BLOCK=block,
             num_warps=4,
         )
@@ -2466,12 +2836,10 @@ def launch_depolarizing_density_1q(rho, bit_shift: int, p: float):
 def _apply_amplitude_damping_density_1q_kernel(
     rho_ptr,
     out_ptr,
+    coeffs_ptr,
     dim,
     half_dim,
     bit_shift,
-    gamma,
-    one_m_g,
-    sqrt_1mg,
     BLOCK: tl.constexpr,
 ):
     """Fused GPU exact closed-form 1-qubit T1 amplitude damping channel E_gamma(rho) in O(4^n)."""
@@ -2479,6 +2847,9 @@ def _apply_amplitude_damping_density_1q_kernel(
     c_tile = tl.program_id(1).to(tl.int64)
     c_idx = c_tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = c_idx < half_dim
+    gamma = tl.load(coeffs_ptr + 0)
+    one_m_g = tl.load(coeffs_ptr + 1)
+    sqrt_1mg = tl.load(coeffs_ptr + 2)
 
     mask = tl.full((), 1, tl.int64) << bit_shift
     low_mask = mask - 1
@@ -2513,7 +2884,8 @@ def _apply_amplitude_damping_density_1q_kernel(
 
 def launch_amplitude_damping_density_1q(rho, bit_shift: int, gamma: float):
     """Apply exact 1-qubit T1 amplitude damping channel E_gamma(rho) on GPU (Triton) or CPU."""
-    import math
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if (
@@ -2547,41 +2919,29 @@ def launch_amplitude_damping_density_1q(rho, bit_shift: int, gamma: float):
     sqrt_1mg = math.sqrt(one_m_g)
     half_dim = dim >> 1
 
-    use_triton = r_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
-        n_q = dim.bit_length() - 1
-        q_axis = n_q - 1 - bit_shift
-        t = r_in.reshape((2,) * (2 * n_q)).clone()
-        perm = (
-            [q_axis, n_q + q_axis]
-            + [i for i in range(n_q) if i != q_axis]
-            + [n_q + i for i in range(n_q) if i != q_axis]
-        )
-        inv_perm = [0] * (2 * n_q)
-        for new_i, old_i in enumerate(perm):
-            inv_perm[old_i] = new_i
-        tp = t.permute(perm)
-        a, b, c, d = tp[0, 0].clone(), tp[0, 1].clone(), tp[1, 0].clone(), tp[1, 1].clone()
-        tp[0, 0] = a + g_val * d
-        tp[1, 1] = one_m_g * d
-        tp[0, 1] = sqrt_1mg * b
-        tp[1, 0] = sqrt_1mg * c
-        return tp.permute(inv_perm).reshape(dim, dim).contiguous()
+    if not _use_triton_for(r_in):
+        inner = 1 << bit_shift
+        outer = dim >> (bit_shift + 1)
+        out = r_in.clone()
+        dst = out.view(outer, 2, inner, outer, 2, inner)
+        d = dst[:, 1, :, :, 1, :]
+        dst[:, 0, :, :, 0, :].add_(d, alpha=g_val)
+        d.mul_(one_m_g)
+        dst[:, 0, :, :, 1, :].mul_(sqrt_1mg)
+        dst[:, 1, :, :, 0, :].mul_(sqrt_1mg)
+        return out
 
     out = torch.empty_like(r_in)
+    coeffs = torch.tensor([g_val, one_m_g, sqrt_1mg], device=r_in.device, dtype=r_in.real.dtype)
     block = 128
     with torch.cuda.device(r_in.device) if r_in.is_cuda else nullcontext():
         _apply_amplitude_damping_density_1q_kernel[(half_dim, triton.cdiv(half_dim, block))](
             torch.view_as_real(r_in),
             torch.view_as_real(out),
+            coeffs,
             dim,
             half_dim,
             int(bit_shift),
-            g_val,
-            one_m_g,
-            sqrt_1mg,
             BLOCK=block,
             num_warps=4,
         )
@@ -2592,10 +2952,10 @@ def launch_amplitude_damping_density_1q(rho, bit_shift: int, gamma: float):
 def _apply_phase_damping_density_1q_kernel(
     rho_ptr,
     out_ptr,
+    coeffs_ptr,
     dim,
     half_dim,
     bit_shift,
-    sqrt_1mg,
     BLOCK: tl.constexpr,
 ):
     """Fused GPU exact closed-form 1-qubit T2 pure phase damping channel E_gamma(rho) in O(4^n)."""
@@ -2603,6 +2963,7 @@ def _apply_phase_damping_density_1q_kernel(
     c_tile = tl.program_id(1).to(tl.int64)
     c_idx = c_tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = c_idx < half_dim
+    sqrt_1mg = tl.load(coeffs_ptr + 0)
 
     mask = tl.full((), 1, tl.int64) << bit_shift
     low_mask = mask - 1
@@ -2637,7 +2998,8 @@ def _apply_phase_damping_density_1q_kernel(
 
 def launch_phase_damping_density_1q(rho, bit_shift: int, gamma: float):
     """Apply exact 1-qubit T2 pure phase damping channel E_gamma(rho) on GPU (Triton) or CPU."""
-    import math
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if (
@@ -2670,36 +3032,26 @@ def launch_phase_damping_density_1q(rho, bit_shift: int, gamma: float):
     sqrt_1mg = math.sqrt(1.0 - g_val)
     half_dim = dim >> 1
 
-    use_triton = r_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
-        n_q = dim.bit_length() - 1
-        q_axis = n_q - 1 - bit_shift
-        t = r_in.reshape((2,) * (2 * n_q)).clone()
-        perm = (
-            [q_axis, n_q + q_axis]
-            + [i for i in range(n_q) if i != q_axis]
-            + [n_q + i for i in range(n_q) if i != q_axis]
-        )
-        inv_perm = [0] * (2 * n_q)
-        for new_i, old_i in enumerate(perm):
-            inv_perm[old_i] = new_i
-        tp = t.permute(perm)
-        tp[0, 1] = sqrt_1mg * tp[0, 1]
-        tp[1, 0] = sqrt_1mg * tp[1, 0]
-        return tp.permute(inv_perm).reshape(dim, dim).contiguous()
+    if not _use_triton_for(r_in):
+        inner = 1 << bit_shift
+        outer = dim >> (bit_shift + 1)
+        out = r_in.clone()
+        dst = out.view(outer, 2, inner, outer, 2, inner)
+        dst[:, 0, :, :, 1, :].mul_(sqrt_1mg)
+        dst[:, 1, :, :, 0, :].mul_(sqrt_1mg)
+        return out
 
     out = torch.empty_like(r_in)
+    coeffs = torch.tensor([sqrt_1mg], device=r_in.device, dtype=r_in.real.dtype)
     block = 128
     with torch.cuda.device(r_in.device) if r_in.is_cuda else nullcontext():
         _apply_phase_damping_density_1q_kernel[(half_dim, triton.cdiv(half_dim, block))](
             torch.view_as_real(r_in),
             torch.view_as_real(out),
+            coeffs,
             dim,
             half_dim,
             int(bit_shift),
-            sqrt_1mg,
             BLOCK=block,
             num_warps=4,
         )
@@ -2710,12 +3062,11 @@ def launch_phase_damping_density_1q(rho, bit_shift: int, gamma: float):
 def _apply_depolarizing_density_2q_kernel(
     rho_ptr,
     out_ptr,
+    coeffs_ptr,
     dim,
     n_other,
     lo_shift,
     hi_shift,
-    keep,
-    mix,
     BLOCK: tl.constexpr,
 ):
     """Fused GPU exact closed-form 2-qubit 15-Pauli depolarizing channel E_p^(2)(rho) in one
@@ -2725,6 +3076,8 @@ def _apply_depolarizing_density_2q_kernel(
     c_tile = tl.program_id(1).to(tl.int64)
     gc = c_tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = gc < n_other
+    keep = tl.load(coeffs_ptr + 0)
+    mix = tl.load(coeffs_ptr + 1)
 
     mask_lo = tl.full((), 1, tl.int64) << lo_shift
     mask_hi = tl.full((), 1, tl.int64) << hi_shift
@@ -2783,7 +3136,8 @@ def _apply_depolarizing_density_2q_kernel(
 
 def launch_depolarizing_density_2q(rho, bit_shift_a: int, bit_shift_b: int, p: float):
     """Apply exact 2-qubit 15-Pauli depolarizing channel E_p^(2)(rho) on GPU (Triton) or CPU."""
-    import math
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if (
@@ -2827,44 +3181,38 @@ def launch_depolarizing_density_2q(rho, bit_shift_a: int, bit_shift_b: int, p: f
     hi_shift = max(bit_shift_a, bit_shift_b)
     n_other = dim >> 2
 
-    use_triton = r_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
-        n_q = dim.bit_length() - 1
-        qa = n_q - 1 - hi_shift
-        qb = n_q - 1 - lo_shift
-        t = r_in.reshape((2,) * (2 * n_q)).clone()
-        other_r = [i for i in range(n_q) if i not in (qa, qb)]
-        other_c = [n_q + i for i in range(n_q) if i not in (qa, qb)]
-        perm = [qa, qb, n_q + qa, n_q + qb] + other_r + other_c
-        inv_perm = [0] * (2 * n_q)
-        for new_i, old_i in enumerate(perm):
-            inv_perm[old_i] = new_i
-        tp = t.permute(perm).reshape(4, 4, n_other, n_other)
-        tr = tp[0, 0] + tp[1, 1] + tp[2, 2] + tp[3, 3]
-        out_tp = keep * tp
-        for k in range(4):
-            out_tp[k, k] = out_tp[k, k] + mix * tr
-        return (
-            out_tp.reshape((2, 2, 2, 2) + (2,) * (2 * (n_q - 2)))
-            .permute(inv_perm)
-            .reshape(dim, dim)
-            .contiguous()
+    if not _use_triton_for(r_in):
+        d_lo = 1 << lo_shift
+        d_mid = 1 << (hi_shift - lo_shift - 1)
+        d_hi = dim >> (hi_shift + 1)
+        out = r_in * keep
+        s = r_in.view(d_hi, 2, d_mid, 2, d_lo, d_hi, 2, d_mid, 2, d_lo)
+        dst = out.view(d_hi, 2, d_mid, 2, d_lo, d_hi, 2, d_mid, 2, d_lo)
+        tr = (
+            s[:, 0, :, 0, :, :, 0, :, 0, :]
+            + s[:, 0, :, 1, :, :, 0, :, 1, :]
+            + s[:, 1, :, 0, :, :, 1, :, 0, :]
+            + s[:, 1, :, 1, :, :, 1, :, 1, :]
         )
+        add = mix * tr
+        dst[:, 0, :, 0, :, :, 0, :, 0, :].add_(add)
+        dst[:, 0, :, 1, :, :, 0, :, 1, :].add_(add)
+        dst[:, 1, :, 0, :, :, 1, :, 0, :].add_(add)
+        dst[:, 1, :, 1, :, :, 1, :, 1, :].add_(add)
+        return out
 
     out = torch.empty_like(r_in)
+    coeffs = torch.tensor([keep, mix], device=r_in.device, dtype=r_in.real.dtype)
     block = 128
     with torch.cuda.device(r_in.device) if r_in.is_cuda else nullcontext():
         _apply_depolarizing_density_2q_kernel[(n_other, triton.cdiv(n_other, block))](
             torch.view_as_real(r_in),
             torch.view_as_real(out),
+            coeffs,
             dim,
             n_other,
             int(lo_shift),
             int(hi_shift),
-            keep,
-            mix,
             BLOCK=block,
             num_warps=4,
         )
@@ -2908,6 +3256,8 @@ def launch_state_density_fidelity_batch(states, rho):
     """Compute F_b = Re(<psi_b|rho|psi_b>) for batched pure states (B, D) and Hermitian rho (D,
     D).
     """
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if not isinstance(states, torch.Tensor) or not isinstance(rho, torch.Tensor):
@@ -2926,15 +3276,12 @@ def launch_state_density_fidelity_batch(states, rho):
 
     batch, dim = int(states.shape[0]), int(states.shape[1])
     if batch == 0 or dim == 0:
-        return torch.empty((batch,), device=states.device, dtype=states.real.dtype)
+        return torch.zeros((batch,), device=states.device, dtype=states.real.dtype)
 
     s_in = states.resolve_conj().resolve_neg().contiguous()
     r_in = rho.resolve_conj().resolve_neg().contiguous()
 
-    use_triton = s_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
+    if not _use_triton_for(s_in):
         rp = torch.matmul(s_in, r_in.T)
         return torch.sum((s_in.conj() * rp).real, dim=-1)
 
@@ -2956,14 +3303,10 @@ def launch_state_density_fidelity_batch(states, rho):
 def _apply_gad_density_1q_kernel(
     rho_ptr,
     out_ptr,
+    coeffs_ptr,
     dim,
     half_dim,
     bit_shift,
-    c00,
-    c01,
-    c10,
-    c11,
-    sqrt_1mg,
     BLOCK: tl.constexpr,
 ):
     """Fused GPU exact finite-temperature 1-qubit Generalized Amplitude Damping (GAD) in O(4^n)."""
@@ -2971,6 +3314,11 @@ def _apply_gad_density_1q_kernel(
     c_tile = tl.program_id(1).to(tl.int64)
     c_idx = c_tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = c_idx < half_dim
+    c00 = tl.load(coeffs_ptr + 0)
+    c01 = tl.load(coeffs_ptr + 1)
+    c10 = tl.load(coeffs_ptr + 2)
+    c11 = tl.load(coeffs_ptr + 3)
+    sqrt_1mg = tl.load(coeffs_ptr + 4)
 
     mask = tl.full((), 1, tl.int64) << bit_shift
     low_mask = mask - 1
@@ -3009,7 +3357,8 @@ def launch_generalized_amplitude_damping_density_1q(
     """Apply exact finite-temperature 1-qubit Generalized Amplitude Damping (GAD) on GPU (Triton)
     or CPU.
     """
-    import math
+    if not _TORCH_READY:
+        _ensure_torch()
     from contextlib import nullcontext
 
     if (
@@ -3050,63 +3399,131 @@ def launch_generalized_amplitude_damping_density_1q(
     sqrt_1mg = math.sqrt(1.0 - g_val)
     half_dim = dim >> 1
 
-    use_triton = r_in.is_cuda or bool(
-        getattr(getattr(triton, "knobs", None), "runtime", None) and triton.knobs.runtime.interpret
-    )
-    if not use_triton:
-        n_q = dim.bit_length() - 1
-        q_axis = n_q - 1 - bit_shift
-        t = r_in.reshape((2,) * (2 * n_q)).clone()
-        perm = (
-            [q_axis, n_q + q_axis]
-            + [i for i in range(n_q) if i != q_axis]
-            + [n_q + i for i in range(n_q) if i != q_axis]
-        )
-        inv_perm = [0] * (2 * n_q)
-        for new_i, old_i in enumerate(perm):
-            inv_perm[old_i] = new_i
-        tp = t.permute(perm)
-        a, b, c, d = tp[0, 0].clone(), tp[0, 1].clone(), tp[1, 0].clone(), tp[1, 1].clone()
-        tp[0, 0] = c00 * a + c01 * d
-        tp[1, 1] = c10 * a + c11 * d
-        tp[0, 1] = sqrt_1mg * b
-        tp[1, 0] = sqrt_1mg * c
-        return tp.permute(inv_perm).reshape(dim, dim).contiguous()
+    if not _use_triton_for(r_in):
+        inner = 1 << bit_shift
+        outer = dim >> (bit_shift + 1)
+        out = r_in.clone()
+        dst = out.view(outer, 2, inner, outer, 2, inner)
+        a = dst[:, 0, :, :, 0, :]
+        d = dst[:, 1, :, :, 1, :]
+        a_orig = a.clone()
+        a.mul_(c00).add_(d, alpha=c01)
+        d.mul_(c11).add_(a_orig, alpha=c10)
+        dst[:, 0, :, :, 1, :].mul_(sqrt_1mg)
+        dst[:, 1, :, :, 0, :].mul_(sqrt_1mg)
+        return out
 
     out = torch.empty_like(r_in)
+    coeffs = torch.tensor([c00, c01, c10, c11, sqrt_1mg], device=r_in.device, dtype=r_in.real.dtype)
     block = 128
     with torch.cuda.device(r_in.device) if r_in.is_cuda else nullcontext():
         _apply_gad_density_1q_kernel[(half_dim, triton.cdiv(half_dim, block))](
             torch.view_as_real(r_in),
             torch.view_as_real(out),
+            coeffs,
             dim,
             half_dim,
             int(bit_shift),
-            c00,
-            c01,
-            c10,
-            c11,
-            sqrt_1mg,
             BLOCK=block,
             num_warps=4,
         )
     return out
 
 
+def _embed_1q_in_2q(mat_1q: Any, slot: int, eye2: Any) -> Any:
+    """Lift a 2x2 gate into a 4x4 operator on (slot 0, slot 1) in big-endian wire order."""
+    if not mat_1q.is_contiguous():
+        mat_1q = mat_1q.contiguous()
+    return torch.kron(mat_1q, eye2) if slot == 0 else torch.kron(eye2, mat_1q)
+
+
+def _canonicalize_2q_matrix(mat_2q: Any, wires: tuple[int, int], target: tuple[int, int]) -> Any:
+    if wires == target:
+        return mat_2q
+    return mat_2q.reshape(2, 2, 2, 2).permute(1, 0, 3, 2).reshape(4, 4)
+
+
+def _fuse_gate_tape_ops(
+    ops: list[tuple[tuple[int, ...], Any]],
+    device: Any,
+    dtype: Any,
+) -> list[tuple[tuple[int, ...], Any]]:
+    """Fuse consecutive compatible 1Q/2Q gates on shared <=2-qubit subspaces before dispatch."""
+    if len(ops) <= 1:
+        return ops
+    eye2: Any = None
+    fused: list[tuple[tuple[int, ...], Any]] = []
+    cur_wires: tuple[int, ...] | None = None
+    cur_mat: Any = None
+
+    for wires, mat in ops:
+        if len(wires) > 2:
+            if cur_wires is not None:
+                fused.append((cur_wires, cur_mat))
+                cur_wires = None
+                cur_mat = None
+            fused.append((wires, mat))
+            continue
+
+        if cur_wires is None:
+            if len(wires) == 2 and wires[0] > wires[1]:
+                canon = (wires[1], wires[0])
+                cur_wires = canon
+                cur_mat = _canonicalize_2q_matrix(mat, wires, canon)
+            else:
+                cur_wires = wires
+                cur_mat = mat
+            continue
+
+        if len(cur_wires) == 1 and len(wires) == 1 and cur_wires == wires:
+            cur_mat = torch.matmul(mat, cur_mat)
+            continue
+
+        combined = sorted(set(cur_wires) | set(wires))
+        if len(combined) <= 2:
+            target = (combined[0], combined[1])
+            if eye2 is None:
+                eye2 = torch.eye(2, device=device, dtype=dtype)
+            if len(cur_wires) == 1:
+                slot = 0 if cur_wires[0] == target[0] else 1
+                cur_mat = _embed_1q_in_2q(cur_mat, slot, eye2)
+                cur_wires = target
+            if len(wires) == 1:
+                slot = 0 if wires[0] == target[0] else 1
+                next_mat = _embed_1q_in_2q(mat, slot, eye2)
+            else:
+                next_mat = _canonicalize_2q_matrix(mat, wires, target)
+            cur_mat = torch.matmul(next_mat, cur_mat)
+            continue
+
+        fused.append((cur_wires, cur_mat))
+        if len(wires) == 2 and wires[0] > wires[1]:
+            canon = (wires[1], wires[0])
+            cur_wires = canon
+            cur_mat = _canonicalize_2q_matrix(mat, wires, canon)
+        else:
+            cur_wires = wires
+            cur_mat = mat
+
+    if cur_wires is not None:
+        fused.append((cur_wires, cur_mat))
+    return fused
+
+
 def launch_gate_tape(
-    state: "torch.Tensor",
-    arities: "Sequence[int] | np.ndarray",
-    qubits: "Sequence[Sequence[int]] | np.ndarray",
-    matrices: "Sequence[torch.Tensor] | torch.Tensor",
-    offsets: "Sequence[int] | np.ndarray | None" = None,
-) -> "torch.Tensor":
+    state: torch.Tensor,
+    arities: Sequence[int] | np.ndarray,
+    qubits: Sequence[Sequence[int]] | np.ndarray,
+    matrices: Sequence[torch.Tensor] | torch.Tensor,
+    offsets: Sequence[int] | np.ndarray | None = None,
+) -> torch.Tensor:
     """Execute a fused sequence of 1Q/2Q/3Q/4Q gates on GPU via Triton kernels.
 
-    Eliminates intermediate host round-trips by dispatching each gate directly
-    to Triton GPU kernels (`launch_gate` / `launch_fused_batched_2q`) on the
-    target device tensor.
+    Fuses consecutive compatible 1Q/2Q gates on shared <=2-qubit subspaces before
+    dispatching directly to Triton GPU kernels (`launch_gate` / `launch_fused_batched_2q`).
     """
-    import torch
+    if not _TRITON_READY:
+        _ensure_triton()
 
     if not isinstance(state, torch.Tensor) or not state.is_complex():
         raise ValueError("launch_gate_tape requires a complex torch.Tensor state.")
@@ -3117,12 +3534,14 @@ def launch_gate_tape(
 
     ar_list = [int(a) for a in arities]
     out = state
+    ops: list[tuple[tuple[int, ...], Any]] = []
+    flat_mats = offsets is not None and hasattr(matrices, "ndim") and matrices.ndim == 1
     for g, ar in enumerate(ar_list):
         if ar < 1 or ar > 4 or ar > width:
             raise ValueError(f"launch_gate_tape invalid gate arity {ar} for {width} qubits.")
         wires = tuple(int(qubits[g][k]) for k in range(ar))
         g_dim = 1 << ar
-        if offsets is not None and hasattr(matrices, "ndim") and matrices.ndim == 1:
+        if flat_mats:
             off = int(offsets[g])
             raw_m = matrices[off : off + g_dim * g_dim]
             mat = (
@@ -3137,8 +3556,14 @@ def launch_gate_tape(
             elif mat.device != out.device or mat.dtype != out.dtype:
                 mat = mat.to(device=out.device, dtype=out.dtype)
             mat = mat.reshape(g_dim, g_dim)
-        if ar == 2 and out.ndim > 1:
+        ops.append((wires, mat))
+
+    for wires, mat in _fuse_gate_tape_ops(ops, out.device, out.dtype):
+        ar = len(wires)
+        if ar == 2:
             out = launch_fused_batched_2q(out, mat, wires, width)
+        elif ar == 3:
+            out = launch_gate_3q(out, mat, wires, width)
         else:
             out = launch_gate(out, mat, wires, width)
     return out
@@ -3159,15 +3584,17 @@ def _adjoint_1q_vjp_kernel(
     grid_n,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    pid = tl.program_id(1).to(tl.int64)
-    k = pid * BLOCK + tl.arange(0, BLOCK)
+    gpid = tl.program_id(0).to(tl.int64)
+    row = gpid // grid_n
+    pid = gpid % grid_n
+    k = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = k < half_dim
-    low_mask = (1 << bit_shift) - 1
+    bit = tl.full((), 1, tl.int64) << bit_shift
+    low_mask = bit - 1
     base_i0 = ((k >> bit_shift) << (bit_shift + 1)) | (k & low_mask)
-    row_off = row * (2 * half_dim)
+    row_off = row * (tl.full((), 2, tl.int64) * half_dim)
     i0 = row_off + base_i0
-    i1 = row_off + (base_i0 | (1 << bit_shift))
+    i1 = row_off + (base_i0 | bit)
 
     s0r = tl.load(sr_ptr + i0, mask=mask, other=0.0)
     s0i = tl.load(si_ptr + i0, mask=mask, other=0.0)
@@ -3220,20 +3647,22 @@ def _adjoint_1q_vjp_kernel(
 
 
 def launch_adjoint_vjp_tape(
-    state: "torch.Tensor",
-    costate: "torch.Tensor",
-    op_types: "Sequence[int] | np.ndarray",
-    arities: "Sequence[int] | np.ndarray",
-    qubits: "Sequence[Sequence[int]] | np.ndarray",
-    inv_matrices: "Sequence[torch.Tensor] | torch.Tensor",
-    offsets: "Sequence[int] | np.ndarray | None" = None,
-) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    state: torch.Tensor,
+    costate: torch.Tensor,
+    op_types: Sequence[int] | np.ndarray,
+    arities: Sequence[int] | np.ndarray,
+    qubits: Sequence[Sequence[int]] | np.ndarray,
+    inv_matrices: Sequence[torch.Tensor] | torch.Tensor,
+    offsets: Sequence[int] | np.ndarray | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """GPU Triton fused reverse-mode adjoint VJP tape engine.
 
     Matches C99 `adjoint_vjp_tape` semantics for op_types 0..6:
       0=non-diff, 1=rz, 2=rx, 3=ry, 4=p, 5=cx, 6=cz.
     Returns `(state_out, costate_out, out_grads)` with `out_grads` of shape `(rows, G)`.
     """
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     if (
@@ -3266,16 +3695,22 @@ def launch_adjoint_vjp_tape(
     if rows == 0:
         return s_work.to(dtype=state.dtype), c_work.to(dtype=costate.dtype), out_grads
 
-    block = min(1024, max(64, 1 << (half_dim - 1).bit_length()))
+    block = _choose_block(half_dim, min_block=32, max_block=1024)
+    warps = _choose_warps(block)
     grid_n = (half_dim + block - 1) // block
     partial = torch.empty((rows, grid_n), dtype=torch.float64, device=dev)
+    flat_mats = offsets is not None and hasattr(inv_matrices, "ndim") and inv_matrices.ndim == 1
+
+    # Keep split real/imag buffers resident across consecutive 1Q gates
+    split_active = False
+    sr = si = cr = ci = None
 
     for g in range(n_gates - 1, -1, -1):
         ty = ty_list[g]
         ar = ar_list[g]
         is_last = 1 if g == 0 else 0
         g_dim = 1 << ar
-        if offsets is not None and hasattr(inv_matrices, "ndim") and inv_matrices.ndim == 1:
+        if flat_mats:
             off = int(offsets[g])
             mat = torch.as_tensor(
                 inv_matrices[off : off + g_dim * g_dim], dtype=torch.complex128, device=dev
@@ -3291,13 +3726,15 @@ def launch_adjoint_vjp_tape(
         if ar == 1:
             q0 = int(qubits[g][0])
             bit_shift = width - 1 - q0
-            mat_ri = torch.view_as_real(mat.contiguous()).reshape(-1)
-            sr = s_work.real.contiguous()
-            si = s_work.imag.contiguous()
-            cr = c_work.real.contiguous()
-            ci = c_work.imag.contiguous()
+            mat_ri = torch.view_as_real(_ensure_contiguous_resolved(mat)).reshape(-1)
+            if not split_active:
+                sr = s_work.real.contiguous()
+                si = s_work.imag.contiguous()
+                cr = c_work.real.contiguous()
+                ci = c_work.imag.contiguous()
+                split_active = True
             with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
-                _adjoint_1q_vjp_kernel[(rows, grid_n)](
+                _adjoint_1q_vjp_kernel[(rows * grid_n,)](
                     sr,
                     si,
                     cr,
@@ -3310,21 +3747,25 @@ def launch_adjoint_vjp_tape(
                     is_last,
                     grid_n,
                     BLOCK=block,
-                    num_warps=4,
+                    num_warps=warps,
                 )
             if ty > 0:
-                out_grads[:, g] = partial.sum(dim=1)
-            if is_last == 0:
-                s_work = torch.complex(sr, si)
-                c_work = torch.complex(cr, ci)
+                out_grads[:, g] = partial[:, 0] if grid_n == 1 else partial.sum(dim=1)
         elif ar == 2:
             if is_last == 0:
+                if split_active:
+                    s_work = torch.complex(sr, si)
+                    c_work = torch.complex(cr, ci)
+                    split_active = False
                 wires = (int(qubits[g][0]), int(qubits[g][1]))
                 s_work = launch_fused_batched_2q(s_work, mat, wires, width)
                 c_work = launch_fused_batched_2q(c_work, mat, wires, width)
         else:
             raise ValueError(f"launch_adjoint_vjp_tape supports arity 1 or 2, got {ar}.")
 
+    if split_active:
+        s_work = torch.complex(sr, si)
+        c_work = torch.complex(cr, ci)
     return s_work.to(dtype=state.dtype), c_work.to(dtype=costate.dtype), out_grads
 
 
@@ -3332,23 +3773,24 @@ def launch_adjoint_vjp_tape(
 def _mps_apply_1q_site_kernel(
     site_re_ptr,
     site_im_ptr,
+    u_ptr,
     chi_l,
     chi_r,
-    u00r,
-    u00i,
-    u01r,
-    u01i,
-    u10r,
-    u10i,
-    u11r,
-    u11i,
     BLOCK: tl.constexpr,
 ):
     """Apply a 2x2 unitary in-place to an MPS site tensor (chi_L, 2, chi_R)."""
-    pid = tl.program_id(0)
-    idx = pid * BLOCK + tl.arange(0, BLOCK)
-    total = chi_l * chi_r
+    pid = tl.program_id(0).to(tl.int64)
+    idx = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    total = chi_l.to(tl.int64) * chi_r.to(tl.int64)
     mask = idx < total
+    u00r = tl.load(u_ptr + 0)
+    u00i = tl.load(u_ptr + 1)
+    u01r = tl.load(u_ptr + 2)
+    u01i = tl.load(u_ptr + 3)
+    u10r = tl.load(u_ptr + 4)
+    u10i = tl.load(u_ptr + 5)
+    u11r = tl.load(u_ptr + 6)
+    u11i = tl.load(u_ptr + 7)
     a = idx // chi_r
     c = idx - a * chi_r
     off0 = (2 * a) * chi_r + c
@@ -3372,6 +3814,8 @@ def _mps_apply_1q_site_kernel(
 
 def launch_mps_apply_1q_site(site, matrix):
     """Launch fused Triton GPU 1-qubit MPS site contraction on (chi_L, 2, chi_R) tensors."""
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     if not isinstance(site, torch.Tensor):
@@ -3381,38 +3825,34 @@ def launch_mps_apply_1q_site(site, matrix):
     chi_l, _, chi_r = int(site.shape[0]), int(site.shape[1]), int(site.shape[2])
     if chi_l == 0 or chi_r == 0:
         return site
+    dev = site.device
     mat_t = (
         matrix
         if isinstance(matrix, torch.Tensor)
-        else torch.as_tensor(matrix, dtype=torch.complex128)
+        else torch.as_tensor(matrix, device=dev, dtype=torch.complex128)
     )
-    m_cpu = mat_t.detach().to(device="cpu", dtype=torch.complex128).reshape(2, 2)
-    u00r, u00i = float(m_cpu[0, 0].real), float(m_cpu[0, 0].imag)
-    u01r, u01i = float(m_cpu[0, 1].real), float(m_cpu[0, 1].imag)
-    u10r, u10i = float(m_cpu[1, 0].real), float(m_cpu[1, 0].imag)
-    u11r, u11i = float(m_cpu[1, 1].real), float(m_cpu[1, 1].imag)
+    u_dev = torch.view_as_real(
+        mat_t.detach()
+        .to(device=dev, dtype=torch.complex128)
+        .reshape(2, 2)
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+    ).reshape(-1)
 
     work = site.to(dtype=torch.complex128).contiguous()
     sr = work.real.contiguous()
     si = work.imag.contiguous()
     total = chi_l * chi_r
     block = 256 if total >= 256 else 64
-    dev = site.device
     grid_n = (total + block - 1) // block
     with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
         _mps_apply_1q_site_kernel[(grid_n,)](
             sr,
             si,
+            u_dev,
             chi_l,
             chi_r,
-            u00r,
-            u00i,
-            u01r,
-            u01i,
-            u10r,
-            u10i,
-            u11r,
-            u11i,
             BLOCK=block,
             num_warps=4,
         )
@@ -3508,6 +3948,8 @@ def _mps_contract_2q_gate_kernel(
 
 def launch_mps_contract_2q_gate(left, right, matrix):
     "Launch fused Triton GPU 2-site MPS contraction + 4x4 gate directly into (2*chi_L, 2*chi_R)."
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     if not isinstance(left, torch.Tensor) or not isinstance(right, torch.Tensor):
@@ -3633,6 +4075,8 @@ _TRITON_PAULI_TERMS = {
 
 def launch_mps_transfer_left(env, site, pauli_code: int):
     """Launch fused Triton GPU MPS Pauli transfer-matrix contraction E' = sum P_st A_s^H E A_t."""
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     if not isinstance(env, torch.Tensor) or not isinstance(site, torch.Tensor):
@@ -3735,6 +4179,8 @@ def _mps_transfer_right_step_kernel(
 
 def launch_mps_transfer_right(env, site, pauli_code: int):
     """Launch fused Triton GPU MPS right-environment Pauli transfer E' = sum P_st A_t E A_s^H."""
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     if not isinstance(env, torch.Tensor) or not isinstance(site, torch.Tensor):
@@ -3786,8 +4232,8 @@ def _apply_phase_table_kernel(
     BLOCK: tl.constexpr,
 ):
     """In-place GPU diagonal phase-table multiplication across 2^n state amplitudes."""
-    pid = tl.program_id(0)
-    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    idx = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = idx < dim
 
     p_idx = tl.zeros((BLOCK,), dtype=tl.int64)
@@ -3807,6 +4253,8 @@ def _apply_phase_table_kernel(
 
 def launch_apply_phase_table(state, qubits, phases):
     """Launch fused Triton GPU diagonal phase-table multiplication across (rows, 2^n) states."""
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     if not isinstance(state, torch.Tensor):
@@ -3826,20 +4274,20 @@ def launch_apply_phase_table(state, qubits, phases):
     p_c = p_t.to(device=state.device, dtype=torch.complex128).reshape(-1).contiguous()
     pr, pi = p_c.real.contiguous(), p_c.imag.contiguous()
 
-    work = state.to(dtype=torch.complex128).reshape(-1, dim).clone().contiguous()
-    rows = int(work.shape[0])
+    s_c = state.to(dtype=torch.complex128).reshape(-1, dim)
+    rows = int(s_c.shape[0])
+    sr_all = s_c.real.contiguous()
+    si_all = s_c.imag.contiguous()
     dev = state.device
-    block = 256 if dim >= 256 else 64
+    block = _choose_block(dim, min_block=32, max_block=256)
     grid = ((dim + block - 1) // block,)
+    warps = _choose_warps(block)
     with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
         for r in range(rows):
-            sr = work[r].real.contiguous()
-            si = work[r].imag.contiguous()
             _apply_phase_table_kernel[grid](
-                sr, si, pr, pi, shifts, dim, k_q, BLOCK=block, num_warps=4
+                sr_all[r], si_all[r], pr, pi, shifts, dim, k_q, BLOCK=block, num_warps=warps
             )
-            work[r] = torch.complex(sr, si)
-    return work.reshape(state.shape).to(dtype=state.dtype)
+    return torch.complex(sr_all, si_all).reshape(state.shape).to(dtype=state.dtype)
 
 
 @triton.jit
@@ -3901,6 +4349,8 @@ def _mps_overlap_step_kernel(
 
 def launch_mps_overlap(sites_a, sites_b):
     """Launch fused Triton GPU MPS-MPS exact overlap <phi | psi> across N sites."""
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     if len(sites_a) == 0 or len(sites_a) != len(sites_b):
@@ -3945,6 +4395,8 @@ def launch_mps_overlap(sites_a, sites_b):
 
 def launch_mps_pauli_expectation_batch(sites, codes, starts, stops):
     """Launch Triton GPU multi-term Pauli expectation batch with shared identity environments."""
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     n_sites = len(sites)
@@ -4000,6 +4452,8 @@ def launch_mps_pauli_expectation_batch(sites, codes, starts, stops):
 
 def launch_mps_local_expectation(sites_a, sites_b, site_a: int, site_b: int, op_matrix):
     """Launch GPU exact <bra | O_{wires} | ket> for 1-site or adjacent 2-site operators."""
+    if not _TRITON_READY:
+        _ensure_triton()
     import torch
 
     n_sites = len(sites_a)
@@ -4170,6 +4624,8 @@ def launch_nqs_rbm_local_energy(
     compiled_terms,
 ):
     """GPU Triton O(B*T*k*H) incremental Complex-RBM NQS local energy evaluation."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = weights.device if isinstance(weights, torch.Tensor) else torch.device("cpu")
     s_t = torch.as_tensor(spins, device=dev, dtype=torch.float64).contiguous()
     if s_t.ndim == 1:
@@ -4222,6 +4678,7 @@ def launch_nqs_rbm_local_energy(
                     num_warps=4,
                 )
             log_ratio = vis_lr + torch.complex(out_r, out_i)
+            log_ratio = torch.complex(log_ratio.real.clamp(-700.0, 700.0), log_ratio.imag)
             e_loc = e_loc + me * torch.exp(log_ratio)
     return e_loc
 
@@ -4278,13 +4735,24 @@ def _shadow_pauli_exp_kernel(
 
 def launch_shadow_pauli_expectation(bases, outcomes, p_off, p_q, p_ax):
     """GPU Triton Classical Shadows Pauli expectation kernel for arbitrary N qubits."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = bases.device if isinstance(bases, torch.Tensor) else torch.device("cpu")
     b_t = torch.as_tensor(bases, device=dev, dtype=torch.int8).contiguous()
     o_t = torch.as_tensor(outcomes, device=dev, dtype=torch.int8).contiguous()
     off_t = torch.as_tensor(p_off, device=dev, dtype=torch.int32).contiguous()
     q_t = torch.as_tensor(p_q, device=dev, dtype=torch.int32).contiguous()
     ax_t = torch.as_tensor(p_ax, device=dev, dtype=torch.int8).contiguous()
+    if b_t.ndim != 2 or o_t.shape != b_t.shape:
+        raise ValueError(
+            f"bases and outcomes must be 2D tensors with matching shape, got "
+            f"{tuple(b_t.shape)} and {tuple(o_t.shape)}."
+        )
+    if off_t.ndim != 1 or off_t.shape[0] < 1:
+        raise ValueError(f"p_off must be a non-empty 1D tensor, got {tuple(off_t.shape)}.")
     S, N = int(b_t.shape[0]), int(b_t.shape[1])
+    if S < 1:
+        raise ValueError("launch_shadow_pauli_expectation requires at least one snapshot (S >= 1).")
     M = int(off_t.shape[0]) - 1
     out = torch.empty(M, dtype=torch.float64, device=dev)
     if M == 0:
@@ -4302,13 +4770,14 @@ def _qaoa_cost_phase_kernel(
     psi_r_ptr,
     psi_i_ptr,
     cost_ptr,
-    gamma,
+    gamma_ptr,
     dim,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     idx = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = idx < dim
+    gamma = tl.load(gamma_ptr + 0)
     ar = tl.load(psi_r_ptr + idx, mask, 0.0)
     ai = tl.load(psi_i_ptr + idx, mask, 0.0)
     c = tl.load(cost_ptr + idx, mask, 0.0)
@@ -4323,8 +4792,7 @@ def _qaoa_cost_phase_kernel(
 def _qaoa_x_mixer_bit_kernel(
     psi_r_ptr,
     psi_i_ptr,
-    cb,
-    sb,
+    trig_ptr,
     stride,
     num_pairs,
     BLOCK: tl.constexpr,
@@ -4332,10 +4800,11 @@ def _qaoa_x_mixer_bit_kernel(
     pid = tl.program_id(0).to(tl.int64)
     pair = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = pair < num_pairs
-    blk = pair // stride
-    off = pair - blk * stride
-    i0 = blk * (stride * 2) + off
-    i1 = i0 + stride
+    cb = tl.load(trig_ptr + 0)
+    sb = tl.load(trig_ptr + 1)
+    low = stride - 1
+    i0 = ((pair & ~low) << 1) | (pair & low)
+    i1 = i0 | stride
     r0 = tl.load(psi_r_ptr + i0, mask, 0.0)
     im0 = tl.load(psi_i_ptr + i0, mask, 0.0)
     r1 = tl.load(psi_r_ptr + i1, mask, 0.0)
@@ -4346,35 +4815,104 @@ def _qaoa_x_mixer_bit_kernel(
     tl.store(psi_i_ptr + i1, cb * im1 - sb * r0, mask)
 
 
+@triton.jit
+def _qaoa_x_mixer_2q_kernel(
+    psi_r_ptr,
+    psi_i_ptr,
+    trig_ptr,
+    stride,
+    num_quads,
+    BLOCK: tl.constexpr,
+):
+    """Radix-4 fused 2-qubit QAOA X-mixer applying Rx(2*beta) on qubits q and q+1 in one pass."""
+    pid = tl.program_id(0).to(tl.int64)
+    quad = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = quad < num_quads
+    cb = tl.load(trig_ptr + 0)
+    sb = tl.load(trig_ptr + 1)
+    low = stride - 1
+    i0 = ((quad & ~low) << 2) | (quad & low)
+    stride2 = stride << 1
+    i1 = i0 | stride
+    i2 = i0 | stride2
+    i3 = i2 | stride
+
+    r0 = tl.load(psi_r_ptr + i0, mask, 0.0)
+    im0 = tl.load(psi_i_ptr + i0, mask, 0.0)
+    r1 = tl.load(psi_r_ptr + i1, mask, 0.0)
+    im1 = tl.load(psi_i_ptr + i1, mask, 0.0)
+    r2 = tl.load(psi_r_ptr + i2, mask, 0.0)
+    im2 = tl.load(psi_i_ptr + i2, mask, 0.0)
+    r3 = tl.load(psi_r_ptr + i3, mask, 0.0)
+    im3 = tl.load(psi_i_ptr + i3, mask, 0.0)
+
+    # Stage 1: qubit q (stride)
+    a0r = cb * r0 + sb * im1
+    a0i = cb * im0 - sb * r1
+    a1r = cb * r1 + sb * im0
+    a1i = cb * im1 - sb * r0
+    a2r = cb * r2 + sb * im3
+    a2i = cb * im2 - sb * r3
+    a3r = cb * r3 + sb * im2
+    a3i = cb * im3 - sb * r2
+
+    # Stage 2: qubit q+1 (2*stride)
+    tl.store(psi_r_ptr + i0, cb * a0r + sb * a2i, mask)
+    tl.store(psi_i_ptr + i0, cb * a0i - sb * a2r, mask)
+    tl.store(psi_r_ptr + i2, cb * a2r + sb * a0i, mask)
+    tl.store(psi_i_ptr + i2, cb * a2i - sb * a0r, mask)
+    tl.store(psi_r_ptr + i1, cb * a1r + sb * a3i, mask)
+    tl.store(psi_i_ptr + i1, cb * a1i - sb * a3r, mask)
+    tl.store(psi_r_ptr + i3, cb * a3r + sb * a1i, mask)
+    tl.store(psi_i_ptr + i3, cb * a3i - sb * a1r, mask)
+
+
 def launch_qaoa_ising_layer(state, cost_diag, gammas, betas):
     """
     GPU Triton p-layer QAOA Ising cost-phase + n-qubit X-mixer evolution returning (state, energy).
     """
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = state.device if isinstance(state, torch.Tensor) else torch.device("cpu")
-    psi = torch.as_tensor(state, device=dev, dtype=torch.complex128).clone().contiguous()
+    psi = torch.as_tensor(state, device=dev, dtype=torch.complex128)
     cost = torch.as_tensor(cost_diag, device=dev, dtype=torch.float64).contiguous()
     dim = int(psi.shape[0])
     n_qubits = dim.bit_length() - 1
     psi_r = psi.real.contiguous()
     psi_i = psi.imag.contiguous()
-    blk = 256 if dim >= 256 else 64
+    blk = _choose_block(dim, min_block=32, max_block=256)
+    warps = _choose_warps(blk)
     num_pairs = dim >> 1
-    blk_p = 256 if num_pairs >= 256 else max(1, num_pairs)
+    blk_p = _choose_block(num_pairs, min_block=16, max_block=256) if num_pairs > 0 else 1
+    warps_p = _choose_warps(blk_p)
+    num_quads = dim >> 2
+    blk_q = _choose_block(num_quads, min_block=16, max_block=256) if num_quads > 0 else 1
+    warps_q = _choose_warps(blk_q)
+    g_buf = torch.empty((1,), device=dev, dtype=torch.float64)
+    trig_buf = torch.empty((2,), device=dev, dtype=torch.float64)
     with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
         for g_val, b_val in zip(gammas, betas, strict=False):
             gf = float(g_val)
             bf = float(b_val)
             if gf != 0.0:
+                g_buf[0] = gf
                 _qaoa_cost_phase_kernel[(triton.cdiv(dim, blk),)](
-                    psi_r, psi_i, cost, gf, dim, BLOCK=blk, num_warps=4
+                    psi_r, psi_i, cost, g_buf, dim, BLOCK=blk, num_warps=warps
                 )
             if bf != 0.0:
-                cb = float(cos(bf))
-                sb = float(sin(bf))
-                for q in range(n_qubits):
+                trig_buf[0] = cos(bf)
+                trig_buf[1] = sin(bf)
+                q = 0
+                while q + 1 < n_qubits:
+                    stride = 1 << q
+                    _qaoa_x_mixer_2q_kernel[(triton.cdiv(num_quads, blk_q),)](
+                        psi_r, psi_i, trig_buf, stride, num_quads, BLOCK=blk_q, num_warps=warps_q
+                    )
+                    q += 2
+                if q < n_qubits:
                     stride = 1 << q
                     _qaoa_x_mixer_bit_kernel[(triton.cdiv(num_pairs, blk_p),)](
-                        psi_r, psi_i, cb, sb, stride, num_pairs, BLOCK=blk_p, num_warps=4
+                        psi_r, psi_i, trig_buf, stride, num_pairs, BLOCK=blk_p, num_warps=warps_p
                     )
     out_state = torch.complex(psi_r, psi_i)
     energy = torch.sum((psi_r * psi_r + psi_i * psi_i) * cost)
@@ -4388,8 +4926,7 @@ def _qaoa_adjoint_x_mixer_bit_kernel(
     lam_r_ptr,
     lam_i_ptr,
     partial_out_ptr,
-    cb,
-    sb,
+    trig_ptr,
     stride,
     num_pairs,
     DO_UNCOMPUTE: tl.constexpr,
@@ -4398,6 +4935,8 @@ def _qaoa_adjoint_x_mixer_bit_kernel(
     pid = tl.program_id(0).to(tl.int64)
     pair = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = pair < num_pairs
+    cb = tl.load(trig_ptr + 0)
+    sb = tl.load(trig_ptr + 1)
     blk = pair // stride
     off = pair - blk * stride
     i0 = blk * (stride * 2) + off
@@ -4431,7 +4970,7 @@ def _qaoa_adjoint_cost_phase_kernel(
     lam_i_ptr,
     cost_ptr,
     partial_out_ptr,
-    gamma,
+    gamma_ptr,
     dim,
     DO_UNCOMPUTE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -4439,6 +4978,7 @@ def _qaoa_adjoint_cost_phase_kernel(
     pid = tl.program_id(0).to(tl.int64)
     idx = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = idx < dim
+    gamma = tl.load(gamma_ptr + 0)
     c = tl.load(cost_ptr + idx, mask, 0.0)
     pr = tl.load(psi_r_ptr + idx, mask, 0.0)
     pi = tl.load(psi_i_ptr + idx, mask, 0.0)
@@ -4458,6 +4998,8 @@ def _qaoa_adjoint_cost_phase_kernel(
 
 def launch_qaoa_ising_adjoint_grad(state, cost_diag, gammas, betas):
     """GPU Triton O(p*2^n) exact reverse-mode adjoint gradient for p-layer QAOA Ising circuits."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = state.device if isinstance(state, torch.Tensor) else torch.device("cpu")
     psi = torch.as_tensor(state, device=dev, dtype=torch.complex128).clone().contiguous()
     cost = torch.as_tensor(cost_diag, device=dev, dtype=torch.float64).contiguous()
@@ -4478,16 +5020,16 @@ def launch_qaoa_ising_adjoint_grad(state, cost_diag, gammas, betas):
             gf = float(g_val)
             bf = float(b_val)
             if gf != 0.0:
+                g_t = torch.tensor([gf], device=dev, dtype=torch.float64)
                 _qaoa_cost_phase_kernel[(n_blocks_dim,)](
-                    psi_r, psi_i, cost, gf, dim, BLOCK=blk, num_warps=4
+                    psi_r, psi_i, cost, g_t, dim, BLOCK=blk, num_warps=4
                 )
             if bf != 0.0:
-                cb = float(cos(bf))
-                sb = float(sin(bf))
+                trig_t = torch.tensor([cos(bf), sin(bf)], device=dev, dtype=torch.float64)
                 for q in range(n_qubits):
                     stride = 1 << q
                     _qaoa_x_mixer_bit_kernel[(n_blocks_pairs,)](
-                        psi_r, psi_i, cb, sb, stride, num_pairs, BLOCK=blk_p, num_warps=4
+                        psi_r, psi_i, trig_t, stride, num_pairs, BLOCK=blk_p, num_warps=4
                     )
 
         energy = torch.sum((psi_r * psi_r + psi_i * psi_i) * cost)
@@ -4502,8 +5044,7 @@ def launch_qaoa_ising_adjoint_grad(state, cost_diag, gammas, betas):
         for layer in range(p_layers - 1, -1, -1):
             gf = float(gammas[layer])
             bf = float(betas[layer])
-            cb = float(cos(bf))
-            sb = float(sin(bf))
+            trig_t = torch.tensor([cos(bf), sin(bf)], device=dev, dtype=torch.float64)
             gb_acc = torch.zeros((), device=dev, dtype=torch.float64)
             do_x = bf != 0.0
             for q in range(n_qubits):
@@ -4514,8 +5055,7 @@ def launch_qaoa_ising_adjoint_grad(state, cost_diag, gammas, betas):
                     lam_r,
                     lam_i,
                     partial_pairs,
-                    cb,
-                    sb,
+                    trig_t,
                     stride,
                     num_pairs,
                     DO_UNCOMPUTE=do_x,
@@ -4526,6 +5066,7 @@ def launch_qaoa_ising_adjoint_grad(state, cost_diag, gammas, betas):
             grad_betas[layer] = 2.0 * gb_acc
 
             do_c = gf != 0.0 and layer > 0
+            g_t = torch.tensor([gf], device=dev, dtype=torch.float64)
             _qaoa_adjoint_cost_phase_kernel[(n_blocks_dim,)](
                 psi_r,
                 psi_i,
@@ -4533,7 +5074,7 @@ def launch_qaoa_ising_adjoint_grad(state, cost_diag, gammas, betas):
                 lam_i,
                 cost,
                 partial_dim,
-                gf,
+                g_t,
                 dim,
                 DO_UNCOMPUTE=do_c,
                 BLOCK=blk,
@@ -4583,6 +5124,8 @@ def _mps_heff_stage4_kernel(
 
 def launch_mps_mpo_heff_matvec(L, W1, W2, R, theta):
     """GPU Triton 2-site DMRG/TDVP effective Hamiltonian matvec across arbitrary qubits."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = theta.device if isinstance(theta, torch.Tensor) else torch.device("cpu")
     l_t = torch.as_tensor(L, device=dev, dtype=torch.complex128).contiguous()
     w1_t = torch.as_tensor(W1, device=dev, dtype=torch.complex128).contiguous()
@@ -4650,6 +5193,8 @@ def launch_clifford_rowsum_xor(x_tab, z_tab, mask_rows, pivot_row: int):
     """
     GPU Triton parallel 64-bit word-packed stabilizer rowsum XOR update across arbitrary N qubits.
     """
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = x_tab.device if isinstance(x_tab, torch.Tensor) else torch.device("cpu")
     xt = torch.as_tensor(x_tab, device=dev, dtype=torch.int64).clone().contiguous()
     zt = torch.as_tensor(z_tab, device=dev, dtype=torch.int64).clone().contiguous()
@@ -4673,16 +5218,17 @@ def _sb_symplectic_wall_kernel(
     x_ptr,
     y_ptr,
     field_ptr,
-    detune,
-    dt,
-    a0,
-    c0,
+    params_ptr,
     total_elems,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     idx = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = idx < total_elems
+    detune = tl.load(params_ptr + 0)
+    dt = tl.load(params_ptr + 1)
+    a0 = tl.load(params_ptr + 2)
+    c0 = tl.load(params_ptr + 3)
     xi = tl.load(x_ptr + idx, mask, 0.0)
     yi = tl.load(y_ptr + idx, mask, 0.0)
     fi = tl.load(field_ptr + idx, mask, 0.0)
@@ -4700,6 +5246,8 @@ def launch_sb_symplectic_step(J, h, x_batch, y_batch, dt: float, a0: float, ak: 
     """
     GPU Triton one-step Discrete Simulated Bifurcation (dSB) symplectic + inelastic-wall update.
     """
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = x_batch.device if isinstance(x_batch, torch.Tensor) else torch.device("cpu")
     j_t = torch.as_tensor(J, device=dev, dtype=torch.float64).contiguous()
     h_t = torch.as_tensor(h, device=dev, dtype=torch.float64).contiguous()
@@ -4709,15 +5257,15 @@ def launch_sb_symplectic_step(J, h, x_batch, y_batch, dt: float, a0: float, ak: 
     field = (sgn @ j_t.T + h_t[None, :]).contiguous()
     total = int(x_t.numel())
     blk = 256 if total >= 256 else 64
+    params_t = torch.tensor(
+        [float(a0 - ak), float(dt), float(a0), float(c0)], device=dev, dtype=torch.float64
+    )
     with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
         _sb_symplectic_wall_kernel[(triton.cdiv(total, blk),)](
             x_t,
             y_t,
             field,
-            float(a0 - ak),
-            float(dt),
-            float(a0),
-            float(c0),
+            params_t,
             total,
             BLOCK=blk,
             num_warps=4,
@@ -4763,6 +5311,8 @@ def _csr_complex_spmv_kernel(
 
 def launch_csr_complex_spmv(indptr, indices, data, x_vec):
     """GPU Triton sparse-CSR real-or-complex matrix times complex128-vector product."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = x_vec.device if isinstance(x_vec, torch.Tensor) else torch.device("cpu")
     ip = torch.as_tensor(indptr, device=dev, dtype=torch.int32).contiguous()
     ix = torch.as_tensor(indices, device=dev, dtype=torch.int32).contiguous()
@@ -4801,7 +5351,7 @@ def _ising_cost_diag_kernel(
     j_ptr,
     h_ptr,
     out_ptr,
-    offset,
+    offset_ptr,
     dim,
     N_QUBITS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -4809,7 +5359,7 @@ def _ising_cost_diag_kernel(
     pid = tl.program_id(0).to(tl.int64)
     z = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = z < dim
-    acc = tl.full((BLOCK,), offset, dtype=tl.float64)
+    acc = tl.zeros((BLOCK,), dtype=tl.float64) + tl.load(offset_ptr + 0)
     for i in tl.static_range(N_QUBITS):
         si = tl.where(((z >> i) & 1) != 0, -1.0, 1.0)
         hi = tl.load(h_ptr + i)
@@ -4823,6 +5373,8 @@ def _ising_cost_diag_kernel(
 
 def launch_ising_cost_diag(J, h, offset: float = 0.0):
     """GPU Triton parallel Ising cost-diagonal evaluator C(z) for all 2^n basis states."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = J.device if isinstance(J, torch.Tensor) else torch.device("cpu")
     j_t = torch.as_tensor(J, device=dev, dtype=torch.float64).contiguous()
     h_t = torch.as_tensor(h, device=dev, dtype=torch.float64).contiguous()
@@ -4830,9 +5382,10 @@ def launch_ising_cost_diag(J, h, offset: float = 0.0):
     dim = 1 << n
     out = torch.empty((dim,), device=dev, dtype=torch.float64)
     blk = 256 if dim >= 256 else max(1, dim)
+    offset_t = torch.tensor([float(offset)], device=dev, dtype=torch.float64)
     with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
         _ising_cost_diag_kernel[(triton.cdiv(dim, blk),)](
-            j_t, h_t, out, float(offset), dim, N_QUBITS=n, BLOCK=blk, num_warps=4
+            j_t, h_t, out, offset_t, dim, N_QUBITS=n, BLOCK=blk, num_warps=4
         )
     return out
 
@@ -4847,43 +5400,116 @@ def _fwht_stage_kernel(
     pid = tl.program_id(0).to(tl.int64)
     p = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = p < n_pairs
-    block_idx = p // half_len
-    in_block = p - block_idx * half_len
-    i0 = block_idx * (half_len * 2) + in_block
-    i1 = i0 + half_len
+    low = half_len - 1
+    i0 = ((p & ~low) << 1) | (p & low)
+    i1 = i0 | half_len
     u = tl.load(x_ptr + i0, mask=mask, other=0.0)
     v = tl.load(x_ptr + i1, mask=mask, other=0.0)
     tl.store(x_ptr + i0, u + v, mask=mask)
     tl.store(x_ptr + i1, u - v, mask=mask)
 
 
+@triton.jit
+def _fwht_stage2_kernel(
+    x_ptr,
+    half_len,
+    n_quads,
+    BLOCK: tl.constexpr,
+):
+    """Radix-4 fused 2-stage Walsh-Hadamard butterfly halving kernel launches and memory passes."""
+    pid = tl.program_id(0).to(tl.int64)
+    q = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = q < n_quads
+    low = half_len - 1
+    i0 = ((q & ~low) << 2) | (q & low)
+    stride2 = half_len << 1
+    i1 = i0 | half_len
+    i2 = i0 | stride2
+    i3 = i2 | half_len
+    x0 = tl.load(x_ptr + i0, mask=mask, other=0.0)
+    x1 = tl.load(x_ptr + i1, mask=mask, other=0.0)
+    x2 = tl.load(x_ptr + i2, mask=mask, other=0.0)
+    x3 = tl.load(x_ptr + i3, mask=mask, other=0.0)
+    a0 = x0 + x1
+    a1 = x0 - x1
+    a2 = x2 + x3
+    a3 = x2 - x3
+    tl.store(x_ptr + i0, a0 + a2, mask=mask)
+    tl.store(x_ptr + i1, a1 + a3, mask=mask)
+    tl.store(x_ptr + i2, a0 - a2, mask=mask)
+    tl.store(x_ptr + i3, a1 - a3, mask=mask)
+
+
+def _fwht_real_inplace(x, normalize: int = 0):
+    dev = x.device
+    dim = int(x.numel())
+    n_pairs = dim >> 1
+    n_quads = dim >> 2
+    blk_p = _choose_block(n_pairs, min_block=16, max_block=256) if n_pairs > 0 else 1
+    warps_p = _choose_warps(blk_p)
+    blk_q = _choose_block(n_quads, min_block=16, max_block=256) if n_quads > 0 else 1
+    warps_q = _choose_warps(blk_q)
+    half_len = 1
+    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
+        while (half_len << 1) < dim:
+            _fwht_stage2_kernel[(triton.cdiv(n_quads, blk_q),)](
+                x, half_len, n_quads, BLOCK=blk_q, num_warps=warps_q
+            )
+            half_len <<= 2
+        if half_len < dim:
+            _fwht_stage_kernel[(triton.cdiv(n_pairs, blk_p),)](
+                x, half_len, n_pairs, BLOCK=blk_p, num_warps=warps_p
+            )
+    if normalize == 1:
+        x.mul_(dim**-0.5)
+    elif normalize == 2:
+        x.mul_(1.0 / float(dim))
+    return x
+
+
 def launch_fwht_real(data, normalize: int = 0):
     """GPU Triton in-place Fast Walsh-Hadamard Transform across float64 1D vector of length 2^n."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = data.device if isinstance(data, torch.Tensor) else torch.device("cpu")
     x = torch.as_tensor(data, device=dev, dtype=torch.float64).clone().contiguous()
+    if x.ndim != 1:
+        raise ValueError(f"launch_fwht_real requires a 1D tensor, got shape {tuple(x.shape)}.")
     dim = int(x.numel())
     if dim < 1 or (dim & (dim - 1)) != 0:
         raise ValueError("Length must be a positive power of 2.")
-    n_pairs = dim // 2
-    blk = 256 if n_pairs >= 256 else max(1, n_pairs)
-    half_len = 1
-    with torch.cuda.device(dev) if dev.type == "cuda" else nullcontext():
-        while half_len < dim:
-            _fwht_stage_kernel[(triton.cdiv(n_pairs, blk),)](
-                x, half_len, n_pairs, BLOCK=blk, num_warps=4
-            )
-            half_len <<= 1
-    if normalize == 1:
-        x = x * (dim**-0.5)
-    elif normalize == 2:
-        x = x * (1.0 / float(dim))
-    return x
+    return _fwht_real_inplace(x, normalize=normalize)
 
 
 def launch_fwht_complex(data, normalize: int = 1):
     """GPU Triton Complex Fast Walsh-Hadamard Transform H^n |psi> for 1D complex128 statevector."""
+    if not _TRITON_READY:
+        _ensure_triton()
     dev = data.device if isinstance(data, torch.Tensor) else torch.device("cpu")
-    z = torch.as_tensor(data, device=dev, dtype=torch.complex128).contiguous()
-    re = launch_fwht_real(z.real.contiguous(), normalize=normalize)
-    im = launch_fwht_real(z.imag.contiguous(), normalize=normalize)
+    z = torch.as_tensor(data, device=dev, dtype=torch.complex128)
+    if z.ndim != 1:
+        raise ValueError(f"launch_fwht_complex requires a 1D tensor, got shape {tuple(z.shape)}.")
+    dim = int(z.numel())
+    if dim < 1 or (dim & (dim - 1)) != 0:
+        raise ValueError("Length must be a positive power of 2.")
+    re = _fwht_real_inplace(z.real.contiguous(), normalize=normalize)
+    im = _fwht_real_inplace(z.imag.contiguous(), normalize=normalize)
     return torch.complex(re, im)
+
+
+# Pop deferred kernel placeholders so attribute access materializes real triton.JITFunction objects.
+for _kname in list(_DEFERRED_JIT_FNS):
+    globals().pop(_kname, None)
+del _kname
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DEFERRED_JIT_FNS:
+        _ensure_triton()
+        return globals()[name]
+    if name == "torch":
+        return _ensure_torch()
+    if name in ("triton", "tl"):
+        _ensure_triton()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

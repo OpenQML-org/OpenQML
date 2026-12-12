@@ -394,3 +394,61 @@ def test_defect7_lorentz_hyperbolic_attention_2d_3d_4d() -> None:
         for h in range(H):
             expected_bh = layer.hyperbolic_attention(q4[b, h], k4[b, h], v4[b, h], temperature=1.2)
             assert np.allclose(out4[b, h], expected_bh, atol=1e-12, rtol=1e-12)
+
+
+def test_qsvt_jacobi_anger_large_tau_no_aliasing() -> None:
+    from scipy.special import jv
+
+    from openqml.ir.qsvt import QSPPhaseFinder
+
+    c_cos = QSPPhaseFinder.jacobi_anger_cos(300.0, degree=4, scale=0.8)
+    exact_cos = 0.8 * np.array([jv(0, 300.0), 0.0, -2.0 * jv(2, 300.0), 0.0, 2.0 * jv(4, 300.0)])
+    assert np.allclose(c_cos, exact_cos, atol=1e-10)
+
+    c_sin = QSPPhaseFinder.jacobi_anger_sin(300.0, degree=5, scale=0.8)
+    exact_sin = 0.8 * np.array(
+        [0.0, 2.0 * jv(1, 300.0), 0.0, -2.0 * jv(3, 300.0), 0.0, 2.0 * jv(5, 300.0)]
+    )
+    assert np.allclose(c_sin, exact_sin, atol=1e-10)
+
+
+def test_pauli_prop_large_coeff_truncation_no_overflow() -> None:
+    from openqml.ir.core import Circuit
+    from openqml.ir.observables import Hamiltonian, PauliString
+    from openqml.sim.pauli_prop import PauliPropagationPlan
+
+    c = Circuit(2).ry(0.5, 0)
+    obs = Hamiltonian([PauliString("ZZ", 1e200), PauliString("XX", 1e200)])
+    res = PauliPropagationPlan(c, obs, tau=0.0, w_max=1).run()
+    assert np.isfinite(res.eps_trunc_hs)
+    assert np.isfinite(res.hs_norm_deficit)
+    assert abs(res.eps_trunc_hs - np.sqrt(2.0) * 1e200) / (np.sqrt(2.0) * 1e200) < 1e-12
+
+
+def test_dropin_regressor_scaling_and_classifier_label_bounds() -> None:
+    from openqml.errors import ValidationError
+    from openqml.qml.dropin import (
+        QuantumClassifier,
+        QuantumFeatureMap,
+        QuantumRegressor,
+        QuantumResidualBlock,
+    )
+
+    with pytest.raises(ValidationError):
+        QuantumRegressor(out_features=None, capacity="small", epochs=1, seed=0)
+
+    X_big = np.full((4, 3), 1e308)
+    fm_out = QuantumFeatureMap(capacity="small", seed=0).fit_transform(X_big)
+    assert np.all(np.isfinite(fm_out))
+    rb_out = QuantumResidualBlock(3, 3, capacity="small", seed=0).forward(X_big)
+    assert np.all(np.isfinite(rb_out))
+
+    X4 = np.array([[0.0, 0.0], [1.0, 1.0], [0.1, 0.1], [0.9, 0.9]])
+    with pytest.raises(ValidationError):
+        QuantumClassifier(epochs=1, capacity="small", seed=0).fit(
+            X4, np.array([0.0, 1e30, 0.0, 1e30])
+        )
+    with pytest.raises(ValidationError):
+        QuantumClassifier(epochs=1, capacity="small", seed=0).fit(
+            X4, np.array([0, 2**63, 0, 2**63], dtype=np.uint64)
+        )

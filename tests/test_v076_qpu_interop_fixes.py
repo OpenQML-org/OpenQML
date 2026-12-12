@@ -255,3 +255,65 @@ def test_pulse_lowering_2q_controlled_gates_exact_equivalence(
                 mapped[fl[lq]] = ch
         e_low = float(exact_expectation(lc, PauliString("".join(mapped))))
         assert abs(e_ref - e_low) < 1e-10, f"{basis}/{name}/{word}: {e_ref} vs {e_low}"
+
+
+def test_pennylane_nested_conditional_and_max_depth() -> None:
+    qml = pytest.importorskip("pennylane")
+    from openqml.interop.adapters.pennylane import from_pennylane
+
+    with qml.queuing.AnnotatedQueue() as q:
+        m0 = qml.measure(0)
+        m1 = qml.measure(1)
+        qml.cond(m0, lambda: qml.cond(m1, qml.PauliX)(2))()
+    circ = from_pennylane(qml.tape.QuantumScript.from_queue(q))
+    assert circ.num_clbits == 2
+    outer = circ.operations[-1]
+    assert outer.name == "if_else"
+    assert outer.blocks[0].num_clbits == 2
+    assert outer.blocks[0].operations[0].name == "if_else"
+    assert outer.blocks[0].operations[0].blocks[0].num_clbits == 2
+
+    with qml.queuing.AnnotatedQueue() as q2:
+        m0 = qml.measure(0)
+        qml.cond(m0, qml.PauliX)(1)
+    with pytest.raises(ConversionError) as exc_info:
+        from_pennylane(qml.tape.QuantumScript.from_queue(q2), max_depth=0)
+    assert any(d.code == "EXPANSION_LIMIT" for d in exc_info.value.diagnostics)
+
+    # Nested conditional bodies must count against global max_operations budget
+    with qml.queuing.AnnotatedQueue() as q3:
+        m0, m1 = qml.measure(0), qml.measure(1)
+        for i in range(4):
+            qml.cond(m0 if i % 2 == 0 else m1, qml.Rot)(0.1, 0.2, 0.3, wires=2)
+    with pytest.raises(ConversionError) as exc_info:
+        from_pennylane(qml.tape.QuantumScript.from_queue(q3), max_operations=8)
+    assert any(d.code == "EXPANSION_LIMIT" for d in exc_info.value.diagnostics)
+
+
+def test_qasm_roundtrip_wraps_unexpected_errors_as_conversion_error() -> None:
+    from unittest.mock import patch
+
+    from openqml.interop import qasm_roundtrip as qr
+
+    c = Circuit(1).h(0)
+    with patch("openqml.interop.conversion.convert", side_effect=RuntimeError("export boom")):
+        with pytest.raises(ConversionError) as exc_info:
+            qr.canonicalize_circuit(c)
+        assert exc_info.value.diagnostics[0].code == "CANONICAL_QASM3_EXPORT_ERROR"
+
+    with patch.object(qr.UniversalConverter, "from_ir", side_effect=RuntimeError("rt boom")):
+        with pytest.raises(ConversionError) as exc_info:
+            qr.verify_cross_framework_roundtrip(c, dialects=("qiskit",))
+        assert exc_info.value.diagnostics[0].code == "ROUNDTRIP_CONVERSION_ERROR"
+
+
+def test_export_qir_required_num_results_includes_unmeasured_if_else_reads() -> None:
+    from openqml.interop.qir import export_qir
+    from openqml.ir import ClassicalCondition
+
+    c = Circuit(1, num_clbits=2).if_else(
+        ClassicalCondition((1,), 0),
+        Circuit(1, num_clbits=2).x(0),
+    )
+    ir_text = export_qir(c, profile="adaptive")
+    assert '"required_num_results"="2"' in ir_text

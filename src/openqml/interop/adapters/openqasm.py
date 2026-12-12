@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import keyword
 import math
 import re
 import threading
@@ -10,57 +11,220 @@ from collections import Counter, deque
 from dataclasses import replace
 
 from ...errors import ConversionError, ValidationError, conversion_error
-from ...ir.core import GATES_V3, Circuit, ClassicalCondition, Operation, integer
+from ...ir.core import GATES_V3, UNITARY_GATES, Circuit, ClassicalCondition, Operation, integer
 from ...ir.parameters import Expression, Parameter, _postorder, expression, parameter_name
 from .._qasm import (
     _DECIMAL,
     _QASM_KEYWORDS,
     _UNSIGNED_LITERAL,
-    clean_source,
     decimal_integer,
     unsigned_literal,
 )
 from ._common import bound_for_export
 
+# Precompiled lexical and grammar patterns.
+_CLEAN_SCAN_RE = re.compile(
+    r"""(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|//[^\n]*|/\*[\s\S]*?\*/|["']|/\*)"""
+)
+_STMT_TOKEN_RE = re.compile(
+    r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|[\[\];{}])"""
+)
+_HEADER_RE = re.compile(r"OPENQASM\s+(2(?:\.0)?|3(?:\.[01])?)")
+_DECL3_RE = re.compile(rf"(qubit|bit)(?:\[\s*({_DECIMAL})\s*\])?\s+([A-Za-z_]\w*)", re.ASCII)
+_DECL2_RE = re.compile(r"(qreg|creg)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]", re.ASCII)
+_REF_RE = re.compile(
+    r"([A-Za-z_]\w*)(?:\s*\[\s*(\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?",
+    re.ASCII,
+)
+_IDENT_RE = re.compile(r"\b[A-Za-z_]\w*\b")
+_UNSIGNED_LITERAL_RE = re.compile(_UNSIGNED_LITERAL)
+_CAST_RE = re.compile(rf"(uint(?:\[\s*({_DECIMAL})\s*\])?|bool)\s*\(\s*({_UNSIGNED_LITERAL})\s*\)")
+_GUARD_ATOM_RE = re.compile(
+    r"([A-Za-z_]\w*(?:\[\s*(?:\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?)"
+    rf"\s*(?:==\s*(true|false|{_UNSIGNED_LITERAL}))?",
+    re.ASCII,
+)
+_ELSE_IF_RE = re.compile(r"else\s+if\b")
+_GUARD_RE = re.compile(r"(if|while|switch)\s*\(\s*(.*?)\s*\)", re.S)
+_CASE_RE = re.compile(r"case\s+(\d+(?:\s*,\s*\d+)*)|default")
+_UINT_BOOL_WORD_RE = re.compile(r"\b(?:uint|bool)\b")
+_INCLUDE_RE = re.compile(r"""include\s+(?:"([^"\n]+)"|'([^'\n]+)')""")
+_TYPED_RE = re.compile(
+    rf"((?:uint|int)(?:\[\s*({_DECIMAL})\s*\])?|bool)\s+([A-Za-z_]\w*)(?:\s*=\s*(.+))?",
+    re.ASCII | re.S,
+)
+_INPUT_RE = re.compile(r"input\s+float(?:\[64\])?\s+([A-Za-z_]\w*)", re.ASCII)
+_MEAS2_RE = re.compile(r"measure\s+(.+?)\s*->\s*(.+)")
+_MEAS3_RE = re.compile(r"(.+?)\s*=\s*measure\s+(.+)")
+_UPDATE1_RE = re.compile(r"([A-Za-z_]\w*)\s*([+-])=\s*(\d+)", re.ASCII)
+_UPDATE2_RE = re.compile(r"([A-Za-z_]\w*)\s*=\s*\1\s*([+-])\s*(\d+)", re.ASCII)
+_ASSIGN_RE = re.compile(r"(.+?)\s*=\s*(.+)")
+_BIT_REF_PAT = r"([A-Za-z_]\w*(?:\s*\[.+\])?)"
+_COPY_RE = re.compile(_BIT_REF_PAT + r"\s*=\s*" + _BIT_REF_PAT)
+_UINT_CAST_START_RE = re.compile(r"uint\s*(?:\[|\()")
+_GPHASE_RE = re.compile(r"gphase\s*\((.*)\)", re.S)
+_PREFIX_RE = re.compile(r"([A-Za-z_]\w*)", re.ASCII)
+
+# Fast-path patterns for standard indexed gates and measurements.
+_GATE_ALIASES = {"u1": "p", "i": "id", "CX": "cx", "U": "u", "u3": "u"}
+_ALLOWED_GATES = frozenset((GATES_V3 | {"reset"}) - {"measure", "unitary"})
+_QASM2_FORBIDDEN_U = frozenset({"U", "u", "u2", "u3"})
+_FAST_GATE_NAMES = frozenset((_ALLOWED_GATES | _GATE_ALIASES.keys()) - {"barrier"})
+_FAST_GATE_RE = re.compile(
+    r"([A-Za-z_]\w*)"
+    r"(?:\s*\((.*)\))?"
+    r"\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]"
+    r"(?:\s*,\s*([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\])?\Z",
+    re.ASCII | re.S,
+)
+_FAST_MEAS3_RE = re.compile(
+    r"([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*=\s*measure\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\Z",
+    re.ASCII,
+)
+_FAST_MEAS2_RE = re.compile(
+    r"measure\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*->\s*([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\Z",
+    re.ASCII,
+)
+
+# Precomputed angle constants and fast-path numeric / pi-multiple patterns.
+_EXPR_ZERO = expression(0)
+_EXPR_PI = expression(math.pi)
+_EXPR_TAU = expression(math.tau)
+_EXPR_EULER = expression(math.e)
+_CONST_FLOAT = {"pi": math.pi, "tau": math.tau, "euler": math.e}
+_ANGLE_CONSTS = {
+    "0": _EXPR_ZERO,
+    "0.0": _EXPR_ZERO,
+    "pi": _EXPR_PI,
+    "tau": _EXPR_TAU,
+    "euler": _EXPR_EULER,
+    "-pi": expression(-math.pi),
+    "-tau": expression(-math.tau),
+    "-euler": expression(-math.e),
+    "pi/2": expression(math.pi / 2),
+    "-pi/2": expression(-math.pi / 2),
+    "pi/4": expression(math.pi / 4),
+    "-pi/4": expression(-math.pi / 4),
+    "pi/8": expression(math.pi / 8),
+    "-pi/8": expression(-math.pi / 8),
+    "2*pi": expression(2 * math.pi),
+    "-2*pi": expression(-2 * math.pi),
+}
+_SIMPLE_FLOAT_RE = re.compile(
+    r"[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z",
+    re.ASCII,
+)
+_PI_EXPR_RE = re.compile(
+    r"([+-])?\s*(?:((?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)\s*\*\s*)?(pi|tau|euler)"
+    r"(?:\s*/\s*((?:0|[1-9]\d*)(?:\.\d*)?|\.\d+))?\Z",
+    re.ASCII,
+)
+_UNARY_OPS = (ast.UAdd, ast.USub)
+_SUPPORTED_FUNCS = frozenset({"sin", "cos", "tan", "exp", "log", "sqrt"})
+_FORMAT_BINOPS = {"add": "+", "mul": "*", "div": "/", "pow": "**"}
+_IS_KEYWORD = keyword.iskeyword
+
+
+def _clean_source_fast(text, max_source_bytes=2_000_000):
+    """Strip comments while preserving strings, line numbers, and byte budgets."""
+    integer(max_source_bytes, "max_source_bytes", 1)
+    if not isinstance(text, str) or len(text) > max_source_bytes:
+        raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
+    if text.isascii():
+        size = len(text)
+    else:
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeError as exc:
+            raise conversion_error(
+                "SOURCE_ENCODING", "OpenQASM source must be valid UTF-8."
+            ) from exc
+    if size > max_source_bytes:
+        raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
+    if "//" not in text and "/*" not in text and '"' not in text and "'" not in text:
+        return text
+    has_comments = "//" in text or "/*" in text
+    if not has_comments:
+        for match in _CLEAN_SCAN_RE.finditer(text):
+            token = match.group(0)
+            if len(token) == 1:
+                raise conversion_error("SYNTAX", "Unterminated source string.")
+        return text
+    pieces = []
+    last = 0
+    for match in _CLEAN_SCAN_RE.finditer(text):
+        token = match.group(0)
+        first = token[0]
+        if first == '"' or first == "'":
+            if len(token) == 1:
+                raise conversion_error("SYNTAX", "Unterminated source string.")
+            continue
+        if token == "/*":
+            raise conversion_error("SYNTAX", "Unterminated block comment.")
+        start, end = match.span()
+        pieces.append(text[last:start])
+        if first == "/" and token[1] == "*":
+            if "\n" in token:
+                pieces.append("\n".join(" " * len(part) for part in token.split("\n")))
+            else:
+                pieces.append(" " * (end - start))
+        else:
+            pieces.append(" " * (end - start))
+        last = end
+    if not pieces:
+        return text
+    pieces.append(text[last:])
+    return "".join(pieces)
+
 
 def _statements(text):
     """Split semicolons/braces outside strings, retaining original source lines."""
-    tokens, start, line, start_line, quote, escaped = [], 0, 1, 1, None, False
+    tokens = []
+    start = 0
+    line = 1
+    start_line = 1
     brackets = 0
-    for i, char in enumerate(text):
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif char in {'"', "'"}:
-            quote = char
-        elif char == "[":
+    last_pos = 0
+    append_token = tokens.append
+    count_nl = text.count
+    for match in _STMT_TOKEN_RE.finditer(text):
+        pos = match.start()
+        char = text[pos]
+        if char == '"' or char == "'":
+            continue
+        if char == "[":
             brackets += 1
-        elif char == "]":
+            continue
+        if char == "]":
             brackets -= 1
             if brackets < 0:
+                line += count_nl("\n", last_pos, pos)
                 raise conversion_error("SYNTAX", "Unmatched closing bracket.", f"line {line}")
-        elif char in ";{}" and brackets == 0:
-            piece = text[start:i]
-            leading = piece[: len(piece) - len(piece.lstrip())]
-            location = start_line + leading.count("\n")
-            if char == "}":
-                if piece.strip():
-                    raise conversion_error(
-                        "SYNTAX", "Missing semicolon before closing brace.", f"line {location}"
-                    )
-                tokens.append(("close", "", line))
-            elif piece.strip():
-                tokens.append(("open" if char == "{" else "statement", piece.strip(), location))
-            else:
-                raise conversion_error("SYNTAX", "Empty statement or block header.", f"line {line}")
-            start, start_line = i + 1, line
-        if char == "\n":
-            line += 1
+            continue
+        if brackets:
+            continue
+        line += count_nl("\n", last_pos, pos)
+        last_pos = pos
+        piece = text[start:pos]
+        stripped = piece.strip()
+        if char == "}":
+            if stripped:
+                leading_len = len(piece) - len(piece.lstrip())
+                location = start_line + piece.count("\n", 0, leading_len)
+                raise conversion_error(
+                    "SYNTAX", "Missing semicolon before closing brace.", f"line {location}"
+                )
+            append_token(("close", "", line))
+        elif stripped:
+            leading_len = len(piece) - len(piece.lstrip())
+            location = start_line + piece.count("\n", 0, leading_len)
+            append_token(("open" if char == "{" else "statement", stripped, location))
+        else:
+            raise conversion_error("SYNTAX", "Empty statement or block header.", f"line {line}")
+        start = pos + 1
+        start_line = line
     if brackets:
+        line += count_nl("\n", last_pos)
         raise conversion_error("SYNTAX", "Unclosed square bracket.", f"line {line}")
     if text[start:].strip():
         raise conversion_error(
@@ -80,12 +244,78 @@ def _phase_sum(values):
 _AST_PARSE_LOCK = threading.Lock()
 
 
+def _balanced_parens(text):
+    """Return True if parentheses in text stay non-negative and end balanced."""
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 def _angle(text, symbols, location):
     if len(text) > 16_384:
         raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.", location)
+    stripped = text.strip()
+    const_expr = _ANGLE_CONSTS.get(stripped)
+    if const_expr is not None:
+        return const_expr
+    if stripped in symbols:
+        return expression(Parameter(stripped))
+    if _SIMPLE_FLOAT_RE.match(stripped) is not None:
+        try:
+            val = float(stripped)
+        except (ValueError, OverflowError) as exc:
+            raise conversion_error(
+                "ANGLE_EXPRESSION",
+                f"Unsupported angle expression: {text!r}.",
+                location,
+                "Use supported real arithmetic/functions within expression budgets.",
+            ) from exc
+        if not math.isfinite(val):
+            raise conversion_error(
+                "ANGLE_EXPRESSION",
+                f"Unsupported angle expression: {text!r}.",
+                location,
+                "Use supported real arithmetic/functions within expression budgets.",
+            )
+        return expression(val)
+    pi_match = _PI_EXPR_RE.match(stripped)
+    if pi_match is not None:
+        sign, num_s, const_name, den_s = pi_match.groups()
+        val = _CONST_FLOAT[const_name]
+        if num_s is not None:
+            num = float(num_s)
+            if sign == "-":
+                num = -num
+            val = num * val
+        elif sign == "-":
+            val = -val
+        if den_s is not None:
+            den = float(den_s)
+            if den == 0.0:
+                raise conversion_error(
+                    "ANGLE_EXPRESSION",
+                    f"Unsupported angle expression: {text!r}.",
+                    location,
+                    "Use supported real arithmetic/functions within expression budgets.",
+                )
+            val = val / den
+        if math.isfinite(val):
+            return expression(val)
+        raise conversion_error(
+            "ANGLE_EXPRESSION",
+            f"Unsupported angle expression: {text!r}.",
+            location,
+            "Use supported real arithmetic/functions within expression budgets.",
+        )
     try:
         with _AST_PARSE_LOCK:
-            tree = ast.parse(text.strip(), mode="eval")
+            tree = ast.parse(stripped, mode="eval")
         pending, nodes = [(tree, 0)], 0
         while pending:
             part, depth = pending.pop()
@@ -100,24 +330,25 @@ def _angle(text, symbols, location):
             if isinstance(node, ast.Constant) and type(node.value) in {int, float}:
                 return expression(node.value)
             if isinstance(node, ast.Name):
-                if node.id in {"pi", "tau", "euler"}:
-                    return expression({"pi": math.pi, "tau": math.tau, "euler": math.e}[node.id])
+                if node.id in _CONST_FLOAT:
+                    return expression(_CONST_FLOAT[node.id])
                 if node.id in symbols:
                     return expression(Parameter(node.id))
-            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, _UNARY_OPS):
                 value = visit(node.operand)
                 return value if isinstance(node.op, ast.UAdd) else -value
             if isinstance(node, ast.BinOp):
                 left, right = visit(node.left), visit(node.right)
-                if isinstance(node.op, ast.Add):
+                op = node.op
+                if isinstance(op, ast.Add):
                     return left + right
-                if isinstance(node.op, ast.Sub):
+                if isinstance(op, ast.Sub):
                     return left - right
-                if isinstance(node.op, ast.Mult):
+                if isinstance(op, ast.Mult):
                     return left * right
-                if isinstance(node.op, ast.Pow):
+                if isinstance(op, ast.Pow):
                     return left**right
-                if isinstance(node.op, ast.Div):
+                if isinstance(op, ast.Div):
                     return left / right
             if (
                 isinstance(node, ast.Call)
@@ -125,8 +356,9 @@ def _angle(text, symbols, location):
                 and len(node.args) == 1
                 and not node.keywords
             ):
-                name = {"ln": "log"}.get(node.func.id, node.func.id)
-                if name in {"sin", "cos", "tan", "exp", "log", "sqrt"}:
+                func_id = node.func.id
+                name = "log" if func_id == "ln" else func_id
+                if name in _SUPPORTED_FUNCS:
                     return getattr(visit(node.args[0]), name)()
             raise ValueError("unsupported expression")
 
@@ -170,11 +402,11 @@ def from_openqasm(
     if max_register_bits is not None:
         integer(max_register_bits, "max_register_bits", 1)
     integer(max_depth, "max_depth")
-    text = clean_source(text, max_source_bytes)
+    text = _clean_source_fast(text, max_source_bytes)
     statements = _statements(text)
     if not statements:
         raise conversion_error("QASM_VERSION", "Missing OPENQASM header.")
-    header = re.fullmatch(r"OPENQASM\s+(2(?:\.0)?|3(?:\.[01])?)", statements[0][1])
+    header = _HEADER_RE.fullmatch(statements[0][1])
     if not header:
         raise conversion_error("QASM_VERSION", "Expected an OpenQASM 2.0, 3.0 or 3.1 header.")
     version = int(header.group(1)[0])
@@ -196,16 +428,14 @@ def from_openqasm(
     )
 
     qregs, cregs, symbols, unsigned, signed = {}, {}, set(), set(), set()
-    declaration3 = re.compile(rf"(qubit|bit)(?:\[\s*({_DECIMAL})\s*\])?\s+([A-Za-z_]\w*)", re.ASCII)
-    declaration2 = re.compile(r"(qreg|creg)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]", re.ASCII)
-    user_bits = sum(
-        decimal_integer(m[2] or "1", f"line {line}")
-        for k, text, line in statements
-        if version == 3
-        and k == "statement"
-        and (m := declaration3.fullmatch(text))
-        and m[1] == "bit"
-    )
+    declaration_re = _DECL2_RE if version == 2 else _DECL3_RE
+    user_bits = 0
+    if version == 3:
+        for k, stmt_text, line in statements:
+            if k == "statement" and stmt_text.startswith("bit"):
+                m = _DECL3_RE.fullmatch(stmt_text)
+                if m and m[1] == "bit":
+                    user_bits += decimal_integer(m[2] or "1", f"line {line}")
     if max_register_bits is not None and user_bits > max_register_bits:
         raise conversion_error("REGISTER_LIMIT", "Register size exceeds the configured limit.")
     next_bit = 0
@@ -213,15 +443,26 @@ def from_openqasm(
 
     nq, nc, operations, phase = 0, 0, [], []
     stack, work, skip_else = [], 0, False
+    angle_cache = {}
+    op_cache = {}
+    qasm_reserved = None
+
+    def parse_angle(raw, location):
+        if len(raw) > 16_384:
+            raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.", location)
+        key = raw.strip()
+        cached = angle_cache.get(key)
+        if cached is not None:
+            return cached
+        res = _angle(key, symbols, location)
+        if len(angle_cache) < 4096:
+            angle_cache[key] = res
+        return res
 
     def reference(token, registers, location, *, dynamic=False):
-        match = re.fullmatch(
-            r"([A-Za-z_]\w*)(?:\s*\[\s*(\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?",
-            token.strip(),
-            re.ASCII,
-        )
+        match = _REF_RE.fullmatch(token.strip())
         if not match and dynamic and version == 3:
-            if signed.intersection(re.findall(r"\b[A-Za-z_]\w*\b", token)):
+            if signed and signed.intersection(_IDENT_RE.findall(token)):
                 raise conversion_error(
                     "UNSUPPORTED_STATEMENT",
                     "This signed dynamic address requires the SDK frontend.",
@@ -277,16 +518,19 @@ def from_openqasm(
     def extend(new_ops, location):
         nonlocal work
         for op in new_ops:
-            writes = set(op.clbits)
-            for child in op.blocks:
-                for _, sub in child.walk_operations():
-                    work += 1
-                    if work >= max_operations:
-                        raise conversion_error(
-                            "OPERATION_LIMIT", "Control exceeds max_operations.", location
-                        )
-                    writes.update(sub.clbits)
-            if writes:
+            writes = set(op.clbits) if op.clbits else None
+            if op.blocks:
+                if writes is None:
+                    writes = set()
+                for child in op.blocks:
+                    for _, sub in child.walk_operations():
+                        work += 1
+                        if work >= max_operations:
+                            raise conversion_error(
+                                "OPERATION_LIMIT", "Control exceeds max_operations.", location
+                            )
+                        writes.update(sub.clbits)
+            if writes and (bounds or saved):
                 for scope in (*saved, bounds):
                     for digits in tuple(scope):
                         if any(b in writes for b, _ in digits):
@@ -352,15 +596,13 @@ def from_openqasm(
                 dst = src
 
     def literal_value(source, location):
-        if source.startswith("-") and re.fullmatch(_UNSIGNED_LITERAL, source[1:].lstrip()):
+        if source.startswith("-") and _UNSIGNED_LITERAL_RE.fullmatch(source[1:].lstrip()):
             return -unsigned_literal(source[1:].lstrip(), location)
-        if re.fullmatch(_UNSIGNED_LITERAL, source):
+        if _UNSIGNED_LITERAL_RE.fullmatch(source):
             return unsigned_literal(source, location)
         if source in {"true", "false"}:
             return int(source == "true")
-        cast = re.fullmatch(
-            rf"(uint(?:\[\s*({_DECIMAL})\s*\])?|bool)\s*\(\s*({_UNSIGNED_LITERAL})\s*\)", source
-        )
+        cast = _CAST_RE.fullmatch(source)
         if cast:
             value = unsigned_literal(cast[3], location)
             if cast[1] == "bool":
@@ -378,11 +620,6 @@ def from_openqasm(
         position, depth, expect_term, terms = 0, 0, True, 0
         assignments = {}
         possible = True
-        atom = re.compile(
-            r"([A-Za-z_]\w*(?:\[\s*(?:\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?)"
-            rf"\s*(?:==\s*(true|false|{_UNSIGNED_LITERAL}))?",
-            re.ASCII,
-        )
         while position < len(source):
             if source[position].isspace():
                 position += 1
@@ -402,7 +639,7 @@ def from_openqasm(
             if not expect_term and source.startswith("&&", position):
                 expect_term, position = True, position + 2
                 continue
-            match = atom.match(source, position) if expect_term else None
+            match = _GUARD_ATOM_RE.match(source, position) if expect_term else None
             if match is None:
                 raise conversion_error(
                     "UNSUPPORTED_STATEMENT",
@@ -455,11 +692,153 @@ def from_openqasm(
             tuple(assignments), sum(value << i for i, value in enumerate(assignments.values()))
         )
 
+    fast_gate_match = _FAST_GATE_RE.match
+    fast_meas3_match = _FAST_MEAS3_RE.match
+    fast_meas2_match = _FAST_MEAS2_RE.match
+    qregs_get = qregs.get
+    cregs_get = cregs.get
+    gate_aliases_get = _GATE_ALIASES.get
+
     for index, (kind, statement, line) in enumerate(statements[1:], 1):
-        location = f"line {line}"
         if skip_else:
             skip_else = False
             continue
+        if kind == "statement" and not (stack and stack[-1][0] == "switch"):
+            # Fast path for standard indexed 1q/2q gates and single-bit measurements.
+            gm = fast_gate_match(statement)
+            if gm is not None:
+                raw_name = gm.group(1)
+                if raw_name in _FAST_GATE_NAMES and not (
+                    version == 2 and raw_name in _QASM2_FORBIDDEN_U
+                ):
+                    reg1 = qregs_get(gm.group(3))
+                    i1_s = gm.group(4)
+                    if reg1 is not None and len(i1_s) <= 10:
+                        idx1 = int(i1_s)
+                        if idx1 < reg1[1]:
+                            r2 = gm.group(5)
+                            if r2 is None:
+                                qubits = (reg1[0] + idx1,)
+                                regs_ok = True
+                            else:
+                                reg2 = qregs_get(r2)
+                                i2_s = gm.group(6)
+                                if reg2 is not None and len(i2_s) <= 10:
+                                    idx2 = int(i2_s)
+                                    if idx2 < reg2[1]:
+                                        qubits = (reg1[0] + idx1, reg2[0] + idx2)
+                                        regs_ok = True
+                                    else:
+                                        regs_ok = False
+                                else:
+                                    regs_ok = False
+                            if regs_ok:
+                                params_s = gm.group(2)
+                                if params_s is None:
+                                    params = ()
+                                    params_ok = True
+                                elif ")" not in params_s or _balanced_parens(params_s):
+                                    location = f"line {line}"
+                                    if "," not in params_s:
+                                        params = (parse_angle(params_s, location),)
+                                    else:
+                                        params = tuple(
+                                            parse_angle(p, location) for p in params_s.split(",")
+                                        )
+                                    params_ok = True
+                                else:
+                                    params_ok = False
+                                if params_ok:
+                                    canon = gate_aliases_get(raw_name, raw_name)
+                                    if not params:
+                                        op_key = (canon, qubits)
+                                    elif len(params) == 1:
+                                        op_key = (canon, qubits, id(params[0]))
+                                    else:
+                                        op_key = (canon, qubits, tuple(id(p) for p in params))
+                                    op = op_cache.get(op_key)
+                                    if op is None:
+                                        try:
+                                            op = Operation(canon, qubits, params)
+                                        except ValidationError as exc:
+                                            raise conversion_error(
+                                                "INVALID_OPERATION", str(exc), f"line {line}"
+                                            ) from exc
+                                        if len(op_cache) < 8192:
+                                            op_cache[op_key] = op
+                                    work += 1
+                                    if work > max_operations:
+                                        raise conversion_error(
+                                            "OPERATION_LIMIT",
+                                            "Expanded gate count exceeds limit.",
+                                            f"line {line}",
+                                        )
+                                    operations.append(op)
+                                    continue
+            if version == 3 and "measure" in statement:
+                mm = fast_meas3_match(statement)
+                if mm is not None:
+                    creg = cregs_get(mm.group(1))
+                    qreg = qregs_get(mm.group(3))
+                    ci_s, qi_s = mm.group(2), mm.group(4)
+                    if (
+                        creg is not None
+                        and qreg is not None
+                        and len(ci_s) <= 10
+                        and len(qi_s) <= 10
+                    ):
+                        ci, qi = int(ci_s), int(qi_s)
+                        if ci < creg[1] and qi < qreg[1]:
+                            c_bit = creg[0] + ci
+                            if bounds or saved:
+                                for scope in (*saved, bounds):
+                                    for digits in tuple(scope):
+                                        if any(b == c_bit for b, _ in digits):
+                                            del scope[digits]
+                            work += 1
+                            if work > max_operations:
+                                raise conversion_error(
+                                    "OPERATION_LIMIT",
+                                    "Expanded gate count exceeds limit.",
+                                    f"line {line}",
+                                )
+                            operations.append(
+                                Operation("measure", (qreg[0] + qi,), clbits=(c_bit,))
+                            )
+                            continue
+            if statement.startswith("measure"):
+                mm = fast_meas2_match(statement)
+                if mm is not None:
+                    qreg = qregs_get(mm.group(1))
+                    creg = cregs_get(mm.group(3))
+                    qi_s, ci_s = mm.group(2), mm.group(4)
+                    if (
+                        qreg is not None
+                        and creg is not None
+                        and len(qi_s) <= 10
+                        and len(ci_s) <= 10
+                    ):
+                        qi, ci = int(qi_s), int(ci_s)
+                        if qi < qreg[1] and ci < creg[1]:
+                            c_bit = creg[0] + ci
+                            if bounds or saved:
+                                for scope in (*saved, bounds):
+                                    for digits in tuple(scope):
+                                        if any(b == c_bit for b, _ in digits):
+                                            del scope[digits]
+                            work += 1
+                            if work > max_operations:
+                                raise conversion_error(
+                                    "OPERATION_LIMIT",
+                                    "Expanded gate count exceeds limit.",
+                                    f"line {line}",
+                                )
+                            operations.append(
+                                Operation("measure", (qreg[0] + qi,), clbits=(c_bit,))
+                            )
+                            continue
+
+        location = f"line {line}"
         if kind == "close":
             if not stack:
                 raise conversion_error("SYNTAX", "Unmatched closing brace.", location)
@@ -541,14 +920,14 @@ def from_openqasm(
                 "SYNTAX", "A switch must contain case or default arms.", location
             )
         if kind == "open":
-            if version == 3 and re.match(r"else\s+if\b", statement):
+            if version == 3 and _ELSE_IF_RE.match(statement):
                 raise conversion_error(
                     "UNSUPPORTED_STATEMENT",
                     "Use a nested if inside an else block with the built-in frontend.",
                     location,
                 )
-            guard = re.fullmatch(r"(if|while|switch)\s*\(\s*(.*?)\s*\)", statement, re.S)
-            case = re.fullmatch(r"case\s+(\d+(?:\s*,\s*\d+)*)|default", statement)
+            guard = _GUARD_RE.fullmatch(statement)
+            case = _CASE_RE.fullmatch(statement)
             if version != 3 or not (case or guard) or bool(case) != in_switch:
                 raise conversion_error(
                     "UNSUPPORTED_STATEMENT",
@@ -574,7 +953,7 @@ def from_openqasm(
                 work += len(condition) if condition else 1
             else:
                 control, test = guard.groups()
-                uses_signed = bool(signed.intersection(re.findall(r"\b[A-Za-z_]\w*\b", test)))
+                uses_signed = bool(signed and signed.intersection(_IDENT_RE.findall(test)))
                 if control == "switch":
                     if uses_signed:
                         raise conversion_error(
@@ -599,7 +978,7 @@ def from_openqasm(
                     except ConversionError as error:
                         code = error.diagnostics[0].code
                         if code != "UNSUPPORTED_STATEMENT" and not (
-                            code == "REGISTER_REFERENCE" and re.search(r"\b(?:uint|bool)\b", test)
+                            code == "REGISTER_REFERENCE" and _UINT_BOOL_WORD_RE.search(test)
                         ):
                             raise
                         condition = comparison(
@@ -632,111 +1011,121 @@ def from_openqasm(
                 )
             append(Operation(statement + "_loop", ()), location)
             continue
-        include = re.fullmatch(r"""include\s+(?:"([^"\n]+)"|'([^'\n]+)')""", statement)
-        if include:
-            if stack:
-                raise conversion_error("BLOCK_DECLARATION", "Includes must be top-level.", location)
-            expected = "qelib1.inc" if version == 2 else "stdgates.inc"
-            if (include[1] or include[2]) != expected or (version == 2 and include[2]):
-                raise conversion_error(
-                    "INCLUDE_UNSUPPORTED",
-                    "Only the standard gate include is allowed.",
-                    location,
-                    "External includes are never read from disk.",
-                )
-            continue
-        typed = re.fullmatch(
-            rf"((?:uint|int)(?:\[\s*({_DECIMAL})\s*\])?|bool)\s+([A-Za-z_]\w*)(?:\s*=\s*(.+))?",
-            statement,
-            re.ASCII | re.S,
-        )
-        if version == 3 and typed:
-            from ..conversion import _QASM_RESERVED
+        if statement.startswith("include"):
+            include = _INCLUDE_RE.fullmatch(statement)
+            if include:
+                if stack:
+                    raise conversion_error(
+                        "BLOCK_DECLARATION", "Includes must be top-level.", location
+                    )
+                expected = "qelib1.inc" if version == 2 else "stdgates.inc"
+                if (include[1] or include[2]) != expected or (version == 2 and include[2]):
+                    raise conversion_error(
+                        "INCLUDE_UNSUPPORTED",
+                        "Only the standard gate include is allowed.",
+                        location,
+                        "External includes are never read from disk.",
+                    )
+                continue
+        if version == 3 and statement.startswith(("uint", "int", "bool")):
+            typed = _TYPED_RE.fullmatch(statement)
+            if typed:
+                if qasm_reserved is None:
+                    from ..conversion import _QASM_RESERVED as qasm_reserved
 
-            width = 1 if typed[1] == "bool" else decimal_integer(typed[2] or "32", location)
-            name, initial = typed[3], (typed[4] or "0").strip()
-            is_signed = typed[1].startswith("int")
-            if (
-                stack
-                or width < 1
-                or name in (_QASM_RESERVED | symbols | qregs.keys() | cregs.keys())
-            ):
-                raise conversion_error(
-                    "REGISTER_DECLARATION", "Expected a new top-level unsigned register.", location
+                width = 1 if typed[1] == "bool" else decimal_integer(typed[2] or "32", location)
+                name, initial = typed[3], (typed[4] or "0").strip()
+                is_signed = typed[1].startswith("int")
+                if (
+                    stack
+                    or width < 1
+                    or name in (qasm_reserved | symbols | qregs.keys() | cregs.keys())
+                ):
+                    raise conversion_error(
+                        "REGISTER_DECLARATION",
+                        "Expected a new top-level unsigned register.",
+                        location,
+                    )
+                start = max(nc, user_bits)
+                if width > max_operations - work or (
+                    max_register_bits is not None and nq + start + width > max_register_bits
+                ):
+                    raise conversion_error(
+                        "REGISTER_LIMIT", "Unsigned storage exceeds the import budget.", location
+                    )
+                literal = literal_value(initial, location)
+                if (
+                    literal is None
+                    and (is_signed or initial in signed)
+                    and (initial not in signed or not is_signed or cregs[initial][1] != width)
+                ):
+                    raise conversion_error(
+                        "CLASSICAL_STORE_WIDTH",
+                        "Signed storage copies require matching signed widths.",
+                        location,
+                    )
+                digits = (
+                    {}
+                    if literal is not None
+                    else {
+                        i: b
+                        for b, i in unsigned_word(initial, cregs, max_operations - work, location)
+                    }
                 )
-            start = max(nc, user_bits)
-            if width > max_operations - work or (
-                max_register_bits is not None and nq + start + width > max_register_bits
-            ):
-                raise conversion_error(
-                    "REGISTER_LIMIT", "Unsigned storage exceeds the import budget.", location
-                )
-            literal = literal_value(initial, location)
-            if (
-                literal is None
-                and (is_signed or initial in signed)
-                and (initial not in signed or not is_signed or cregs[initial][1] != width)
-            ):
-                raise conversion_error(
-                    "CLASSICAL_STORE_WIDTH",
-                    "Signed storage copies require matching signed widths.",
-                    location,
-                )
-            digits = (
-                {}
-                if literal is not None
-                else {
-                    i: b for b, i in unsigned_word(initial, cregs, max_operations - work, location)
-                }
-            )
-            if literal is not None:
-                floor = -(1 << (width - 1)) if is_signed else 0
-                if not floor <= literal < (1 << width) + floor:
+                if digits and max(digits) >= width:
                     raise conversion_error(
                         "CLASSICAL_STORE_WIDTH", "Initializer exceeds its width.", location
                     )
-            nc = start + width
-            cregs[name] = (start, width)
-            if is_signed:
-                signed.add(name)
-            elif typed[1] != "bool":
-                unsigned.add(name)
-            for i in range(width):
-                if i in digits:
-                    extend((copy_bit(digits[i], start + i),), location)
-                else:
-                    append(
-                        Operation(
-                            "classical_set",
-                            (),
-                            (expression(((literal or 0) >> i) & 1),),
-                            (start + i,),
-                        ),
-                        location,
-                    )
-            continue
-        declaration = (declaration2 if version == 2 else declaration3).fullmatch(statement)
+                if literal is not None:
+                    floor = -(1 << (width - 1)) if is_signed else 0
+                    if not floor <= literal < (1 << width) + floor:
+                        raise conversion_error(
+                            "CLASSICAL_STORE_WIDTH", "Initializer exceeds its width.", location
+                        )
+                nc = start + width
+                cregs[name] = (start, width)
+                if is_signed:
+                    signed.add(name)
+                elif typed[1] != "bool":
+                    unsigned.add(name)
+                for i in range(width):
+                    if i in digits:
+                        extend((copy_bit(digits[i], start + i),), location)
+                    else:
+                        append(
+                            Operation(
+                                "classical_set",
+                                (),
+                                (expression(((literal or 0) >> i) & 1),),
+                                (start + i,),
+                            ),
+                            location,
+                        )
+                continue
+        declaration = declaration_re.fullmatch(statement)
         if declaration:
             if stack:
                 raise conversion_error(
                     "BLOCK_DECLARATION", "Register declarations must be top-level.", location
                 )
             if version == 2:
-                kind, name, width = declaration.groups()
+                kind_reg, name, width = declaration.groups()
             else:
-                kind, width, name = declaration.groups()
+                kind_reg, width, name = declaration.groups()
                 width = width or "1"
             width = decimal_integer(width, location)
             if name in (_QASM_KEYWORDS | symbols | qregs.keys() | cregs.keys()) or width < 1:
                 raise conversion_error(
                     "REGISTER_DECLARATION", "Invalid or duplicate register.", location
                 )
-            total = nq + nc + width if kind in {"qreg", "qubit"} else nq + max(nc, next_bit + width)
+            total = (
+                nq + nc + width if kind_reg in {"qreg", "qubit"} else nq + max(nc, next_bit + width)
+            )
             if max_register_bits is not None and total > max_register_bits:
                 raise conversion_error(
                     "REGISTER_LIMIT", "Register size exceeds the configured limit.", location
                 )
-            if kind in {"qreg", "qubit"}:
+            if kind_reg in {"qreg", "qubit"}:
                 qregs[name] = (nq, width)
                 nq += width
             else:
@@ -748,30 +1137,39 @@ def from_openqasm(
                 next_bit += width
                 nc = max(nc, next_bit)
             continue
-        symbol = re.fullmatch(r"input\s+float(?:\[64\])?\s+([A-Za-z_]\w*)", statement, re.ASCII)
-        if symbol and version == 3:
-            if stack:
-                raise conversion_error(
-                    "BLOCK_DECLARATION", "Input declarations must be top-level.", location
-                )
-            name = symbol.group(1)
-            from ..conversion import _QASM_RESERVED
+        if version == 3 and statement.startswith("input"):
+            symbol = _INPUT_RE.fullmatch(statement)
+            if symbol:
+                if stack:
+                    raise conversion_error(
+                        "BLOCK_DECLARATION", "Input declarations must be top-level.", location
+                    )
+                name = symbol.group(1)
+                if qasm_reserved is None:
+                    from ..conversion import _QASM_RESERVED as qasm_reserved
 
-            if (
-                name in symbols
-                or name in qregs
-                or name in cregs
-                or name in (_QASM_RESERVED - {"q", "c"})
-            ):
-                raise conversion_error(
-                    "PARAMETER_DECLARATION", "Duplicate/reserved parameter.", location
-                )
-            parameter_name(name)
-            symbols.add(name)
-            continue
-        measurement2 = re.fullmatch(r"measure\s+(.+?)\s*->\s*(.+)", statement)
-        measurement3 = re.fullmatch(r"(.+?)\s*=\s*measure\s+(.+)", statement)
-        if measurement2 or (measurement3 and version == 3):
+                if (
+                    name in symbols
+                    or name in qregs
+                    or name in cregs
+                    or name in (qasm_reserved - {"q", "c"})
+                ):
+                    raise conversion_error(
+                        "PARAMETER_DECLARATION", "Duplicate/reserved parameter.", location
+                    )
+                parameter_name(name)
+                symbols.add(name)
+                angle_cache.clear()
+                op_cache.clear()
+                continue
+        has_eq = "=" in statement
+        measurement2 = _MEAS2_RE.fullmatch(statement) if "->" in statement else None
+        measurement3 = (
+            _MEAS3_RE.fullmatch(statement)
+            if (has_eq and version == 3 and "measure" in statement)
+            else None
+        )
+        if measurement2 or measurement3:
             qref, cref = measurement2.groups() if measurement2 else reversed(measurement3.groups())
 
             def measure(groups, location=location):
@@ -797,105 +1195,112 @@ def from_openqasm(
                 location,
             )
             continue
-        update = re.fullmatch(
-            r"([A-Za-z_]\w*)\s*([+-])=\s*(\d+)", statement, re.ASCII
-        ) or re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*\1\s*([+-])\s*(\d+)", statement, re.ASCII)
-        if version == 3 and update and (update[1] in unsigned or update[1] in signed):
-            start, width = cregs[update[1]]
-            extend(
-                counter(
-                    start,
-                    width,
-                    decimal_integer(update[3], location),
-                    update[2] == "-",
-                    nq or 1,
-                    nc,
-                    max_operations - work,
-                    max_depth - len(stack),
+        if has_eq and version == 3:
+            update = _UPDATE1_RE.fullmatch(statement) or _UPDATE2_RE.fullmatch(statement)
+            if update and (update[1] in unsigned or update[1] in signed):
+                start, width = cregs[update[1]]
+                extend(
+                    counter(
+                        start,
+                        width,
+                        decimal_integer(update[3], location),
+                        update[2] == "-",
+                        nq or 1,
+                        nc,
+                        max_operations - work,
+                        max_depth - len(stack),
+                        location,
+                    ),
                     location,
-                ),
-                location,
-            )
-            continue
-        assignment = re.fullmatch(r"(.+?)\s*=\s*(.+)", statement)
-        value = literal_value(assignment[2], location) if assignment and version == 3 else None
-        if value is not None:
-            boolean = assignment[2] in {"true", "false"} or assignment[2].startswith("bool(")
-            is_signed = assignment[1].strip() in signed
+                )
+                continue
+            assignment = _ASSIGN_RE.fullmatch(statement)
+            value = literal_value(assignment[2], location) if assignment else None
+            if value is not None:
+                boolean = assignment[2] in {"true", "false"} or assignment[2].startswith("bool(")
+                is_signed = assignment[1].strip() in signed
 
-            def assign(
-                groups, value=value, boolean=boolean, is_signed=is_signed, location=location
-            ):
-                bits = groups[0]
-                if len(bits) != len(set(bits)):
-                    raise conversion_error(
-                        "CLASSICAL_STORE_TARGET", "Assignment targets must be distinct.", location
+                def assign(
+                    groups, value=value, boolean=boolean, is_signed=is_signed, location=location
+                ):
+                    bits = groups[0]
+                    if len(bits) != len(set(bits)):
+                        raise conversion_error(
+                            "CLASSICAL_STORE_TARGET",
+                            "Assignment targets must be distinct.",
+                            location,
+                        )
+                    if boolean and len(bits) != 1:
+                        raise conversion_error(
+                            "CLASSICAL_STORE_WIDTH",
+                            "Boolean assignment requires one bit.",
+                            location,
+                        )
+                    floor = -(1 << (len(bits) - 1)) if is_signed else 0
+                    if not floor <= value < (1 << len(bits)) + floor:
+                        raise conversion_error(
+                            "CLASSICAL_STORE_WIDTH", "Assigned value exceeds its width.", location
+                        )
+                    return (
+                        Operation("classical_set", (), (expression((value >> i) & 1),), (bit,))
+                        for i, bit in enumerate(bits)
                     )
-                if boolean and len(bits) != 1:
-                    raise conversion_error(
-                        "CLASSICAL_STORE_WIDTH", "Boolean assignment requires one bit.", location
-                    )
-                floor = -(1 << (len(bits) - 1)) if is_signed else 0
-                if not floor <= value < (1 << len(bits)) + floor:
-                    raise conversion_error(
-                        "CLASSICAL_STORE_WIDTH", "Assigned value exceeds its width.", location
-                    )
-                return (
-                    Operation("classical_set", (), (expression((value >> i) & 1),), (bit,))
-                    for i, bit in enumerate(bits)
-                )
 
-            emit((reference(assignment[1], cregs, location, dynamic=True),), assign, location)
-            continue
-        bit_ref = r"([A-Za-z_]\w*(?:\s*\[.+\])?)"
-        copy = re.fullmatch(bit_ref + r"\s*=\s*" + bit_ref, statement)
-        if version == 3 and copy:
-            if (copy[1] in signed) != (copy[2] in signed):
-                raise conversion_error(
-                    "CLASSICAL_STORE_WIDTH",
-                    "Signed storage copies require matching signed widths.",
+                emit((reference(assignment[1], cregs, location, dynamic=True),), assign, location)
+                continue
+            copy = _COPY_RE.fullmatch(statement)
+            if copy:
+                if (copy[1] in signed) != (copy[2] in signed):
+                    raise conversion_error(
+                        "CLASSICAL_STORE_WIDTH",
+                        "Signed storage copies require matching signed widths.",
+                        location,
+                    )
+                emit(
+                    tuple(reference(v, cregs, location, dynamic=True) for v in copy.groups()),
+                    lambda groups, location=location: copy_word(*groups, location),
                     location,
                 )
-            emit(
-                tuple(reference(v, cregs, location, dynamic=True) for v in copy.groups()),
-                lambda groups, location=location: copy_word(*groups, location),
-                location,
-            )
-            continue
-        if version == 3 and assignment and re.match(r"uint\s*(?:\[|\()", assignment[2]):
-            if signed.intersection(re.findall(r"\b[A-Za-z_]\w*\b", assignment[2])):
-                raise conversion_error(
-                    "UNSUPPORTED_STATEMENT",
-                    "This unsigned cast requires the SDK frontend.",
+                continue
+            if assignment and _UINT_CAST_START_RE.match(assignment[2]):
+                if signed and signed.intersection(_IDENT_RE.findall(assignment[2])):
+                    raise conversion_error(
+                        "UNSUPPORTED_STATEMENT",
+                        "This unsigned cast requires the SDK frontend.",
+                        location,
+                    )
+                digits = dict(
+                    (i, bit)
+                    for bit, i in unsigned_word(
+                        assignment[2], cregs, max_operations - work, location
+                    )
+                )
+                destinations = reference(assignment[1], cregs, location)
+                if digits and max(digits) >= len(destinations):
+                    raise conversion_error(
+                        "CLASSICAL_STORE_WIDTH", "Cast exceeds assignment width.", location
+                    )
+                extend(
+                    copy_word(
+                        tuple(destinations[i] for i in digits), tuple(digits.values()), location
+                    ),
                     location,
                 )
-            digits = dict(
-                (i, bit)
-                for bit, i in unsigned_word(assignment[2], cregs, max_operations - work, location)
-            )
-            destinations = reference(assignment[1], cregs, location)
-            if digits and max(digits) >= len(destinations):
-                raise conversion_error(
-                    "CLASSICAL_STORE_WIDTH", "Cast exceeds assignment width.", location
-                )
-            extend(
-                copy_word(tuple(destinations[i] for i in digits), tuple(digits.values()), location),
-                location,
-            )
-            for i, bit in enumerate(destinations):
-                if i not in digits:
-                    extend((Operation("classical_set", (), (expression(0),), (bit,)),), location)
-            continue
-        global_phase = re.fullmatch(r"gphase\s*\((.*)\)", statement, flags=re.S)
-        if version == 3 and global_phase:
-            work += 1
-            if work > max_operations:
-                raise conversion_error(
-                    "OPERATION_LIMIT", "Phase statements exceed limit.", location
-                )
-            phase.append(_angle(global_phase.group(1), symbols, location))
-            continue
-        prefix = re.match(r"([A-Za-z_]\w*)", statement, flags=re.ASCII)
+                for i, bit in enumerate(destinations):
+                    if i not in digits:
+                        extend((Operation("classical_set", (), (_EXPR_ZERO,), (bit,)),), location)
+                continue
+        if version == 3 and statement.startswith("gphase"):
+            global_phase = _GPHASE_RE.fullmatch(statement)
+            if global_phase:
+                work += 1
+                if work > max_operations:
+                    raise conversion_error(
+                        "OPERATION_LIMIT", "Phase statements exceed limit.", location
+                    )
+                phase.append(parse_angle(global_phase.group(1), location))
+                continue
+        prefix = _PREFIX_RE.match(statement)
         if not prefix:
             raise conversion_error("SYNTAX", "Expected a supported gate statement.", location)
         name = prefix.group(1)
@@ -925,17 +1330,17 @@ def from_openqasm(
                     break
             if end is None:
                 raise conversion_error("SYNTAX", "Unclosed gate parameters.", location)
-            parameters = tuple(_angle(p, symbols, location) for p in rest[1:end].split(","))
+            parameters = tuple(parse_angle(p, location) for p in rest[1:end].split(","))
             rest = rest[end + 1 :].strip()
-        if version == 2 and name in {"U", "u", "u2", "u3"}:
+        if version == 2 and name in _QASM2_FORBIDDEN_U:
             raise conversion_error(
                 "QASM2_U_PHASE_CONVENTION",
                 "OpenQASM 2 U conventions differ by a global phase across dialects.",
                 location,
                 "Import the native Qiskit circuit, or lower U to explicit phase/rotation gates.",
             )
-        name = {"u1": "p", "i": "id", "CX": "cx", "U": "u", "u3": "u"}.get(name, name)
-        if name not in GATES_V3 | {"reset"} or name in {"measure", "unitary"}:
+        name = gate_aliases_get(name, name)
+        if name not in _ALLOWED_GATES:
             raise conversion_error(
                 "UNSUPPORTED_STATEMENT",
                 f"Unsupported gate or language feature {name!r}.",
@@ -972,47 +1377,77 @@ def from_openqasm(
     def widths(body):
         key = id(body)
         if key not in resized:
-            operations = []
+            body_ops = []
             for op in body.operations:
-                blocks = tuple(widths(block) for block in op.blocks)
-                operations.append(
-                    op
-                    if all(a is b for a, b in zip(op.blocks, blocks, strict=True))
-                    else replace(op, blocks=blocks)
-                )
+                if op.blocks:
+                    blocks = tuple(widths(block) for block in op.blocks)
+                    body_ops.append(
+                        op
+                        if all(a is b for a, b in zip(op.blocks, blocks, strict=True))
+                        else replace(op, blocks=blocks)
+                    )
+                else:
+                    body_ops.append(op)
             resized[key] = (
                 body
                 if body.num_qubits == nq
                 and body.num_clbits == nc
-                and all(a is b for a, b in zip(body.operations, operations, strict=True))
-                else replace(body, num_qubits=nq, num_clbits=nc, operations=tuple(operations))
+                and all(a is b for a, b in zip(body.operations, body_ops, strict=True))
+                else replace(body, num_qubits=nq, num_clbits=nc, operations=tuple(body_ops))
             )
         return resized[key]
 
     circuit = Circuit(
         nq,
-        tuple(replace(op, blocks=tuple(widths(b) for b in op.blocks)) for op in operations),
+        tuple(
+            replace(op, blocks=tuple(widths(b) for b in op.blocks)) if op.blocks else op
+            for op in operations
+        ),
         nc,
         _phase_sum(phase),
     )
     from ...ir.compiler import _check_circuit_limits
 
     _check_circuit_limits(circuit, max_operations=max_operations, max_depth=max_depth)
-    unused = symbols - set(circuit.parameters)
-    if unused:
-        raise conversion_error(
-            "UNUSED_INPUT_DECLARATION",
-            f"IR cannot retain unused input declarations: {sorted(unused)}.",
-            "parameters",
-            "Remove unused inputs before conversion.",
-        )
+    if symbols:
+        unused = symbols - set(circuit.parameters)
+        if unused:
+            raise conversion_error(
+                "UNUSED_INPUT_DECLARATION",
+                f"IR cannot retain unused input declarations: {sorted(unused)}.",
+                "parameters",
+                "Remove unused inputs before conversion.",
+            )
     return circuit
 
 
 def _format_angle(angle, cache=None):
+    if angle.op is None:
+        terms = angle.terms
+        if not terms:
+            text = repr(angle.constant)
+            return "(" + text + ")" if text.startswith("-") else text
+        if cache is not None:
+            cached = cache.get(id(angle))
+            if cached is not None:
+                return cached[0]
+        if len(terms) <= 50 and all(
+            name.isidentifier() and not _IS_KEYWORD(name) for name, _ in terms
+        ):
+            parts = [repr(angle.constant)] if angle.constant else []
+            parts.extend(f"({coefficient!r}*{name})" for name, coefficient in terms)
+            text = " + ".join(parts)
+            if len(parts) > 1 or text.startswith("-"):
+                text = "(" + text + ")"
+            if len(text) > 16_384:
+                raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.")
+            if cache is not None:
+                cache[id(angle)] = (text, 1 + len(terms), 1)
+            return text
     cache = {} if cache is None else cache
-    if id(angle) in cache:
-        return cache[id(angle)][0]
+    angle_id = id(angle)
+    if angle_id in cache:
+        return cache[angle_id][0]
     for value in _postorder((angle,), cache):
         children = [cache[id(arg)] for arg in value.args]
         count = 1 + len(value.terms) + sum(child[1] for child in children)
@@ -1027,15 +1462,15 @@ def _format_angle(angle, cache=None):
             text = " + ".join(parts)
             if len(parts) > 1 or text.startswith("-"):
                 text = "(" + text + ")"
-        elif value.op in {"add", "mul", "div", "pow"}:
-            operator = {"add": "+", "mul": "*", "div": "/", "pow": "**"}[value.op]
+        elif value.op in _FORMAT_BINOPS:
+            operator = _FORMAT_BINOPS[value.op]
             text = f"({children[0][0]} {operator} {children[1][0]})"
         else:
             text = f"{value.op}({children[0][0]})"
         if len(text) > 16_384:
             raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.")
         cache[id(value)] = (text, count, depth)
-    result = cache[id(angle)][0]
+    result = cache[angle_id][0]
     try:
         with _AST_PARSE_LOCK:
             parsed = ast.parse(result, mode="eval")
@@ -1058,34 +1493,43 @@ def _format_angle(angle, cache=None):
 def _emit_qasm(circuit, version, *, max_output_statements, max_output_bytes, collect=True):
     """Use one bounded emitter for planning and artifact construction."""
     lines, cache, count, size = [], {}, 0, 0
+    lines_append = lines.append
+    is_v2 = version == 2
+    nq = circuit.num_qubits
+    nc = circuit.num_clbits
+    q_strs = tuple(f"q[{i}]" for i in range(nq)) if nq <= 4096 else None
+    c_strs = tuple(f"c[{i}]" for i in range(nc)) if nc <= 4096 else None
+    zero_param = (_EXPR_ZERO,)
 
     def write(line):
         nonlocal count, size
         count += 1
-        size += len(line.encode("utf-8")) + 1
+        size += (len(line) if line.isascii() else len(line.encode("utf-8"))) + 1
         if count > max_output_statements or size > max_output_bytes:
             raise conversion_error(
                 "QASM_EXPORT_LIMIT",
                 "OpenQASM exceeds its output statement or byte budget.",
             )
         if collect:
-            lines.append(line)
+            lines_append(line)
 
     write(f"OPENQASM {version}.0;")
-    write('include "qelib1.inc";' if version == 2 else 'include "stdgates.inc";')
-    if version == 3:
+    write('include "qelib1.inc";' if is_v2 else 'include "stdgates.inc";')
+    if not is_v2:
         for name in circuit.parameters:
             write(f"input float[64] {name};")
-    write(f"qreg q[{circuit.num_qubits}];" if version == 2 else f"qubit[{circuit.num_qubits}] q;")
-    if circuit.num_clbits:
-        write(f"creg c[{circuit.num_clbits}];" if version == 2 else f"bit[{circuit.num_clbits}] c;")
+    write(f"qreg q[{nq}];" if is_v2 else f"qubit[{nq}] q;")
+    if nc:
+        write(f"creg c[{nc}];" if is_v2 else f"bit[{nc}] c;")
 
     def emit_body(body, indent=""):
-        if version == 3 and (body.global_phase.parameters or body.global_phase.constant):
+        nonlocal count, size
+        if not is_v2 and (body.global_phase.parameters or body.global_phase.constant):
             write(indent + f"gphase({_format_angle(body.global_phase, cache)});")
         for op in body.operations:
-            if op.name in {"while_loop", "if_else"}:
-                if version != 3:
+            name = op.name
+            if name in {"while_loop", "if_else"}:
+                if is_v2:
                     raise conversion_error(
                         "CONTROL_FLOW_UNSUPPORTED", "Conditional control requires OpenQASM 3."
                     )
@@ -1100,47 +1544,107 @@ def _emit_qasm(circuit, version, *, max_output_statements, max_output_bytes, col
                     guard = "true"
                 elif len(bits) == 1:
                     guard = f"c[{bits[0]}] == {'true' if value else 'false'}"
-                elif len(bits) == circuit.num_clbits and all(
-                    bit == index for index, bit in enumerate(bits)
-                ):
+                elif len(bits) == nc and all(bit == idx for idx, bit in enumerate(bits)):
                     guard = f"c == {value}"
                 else:
                     selector = "c[{" + ", ".join(str(bit) for bit in bits) + "}]"
                     guard = f"{selector} == {value}"
-                # Each selector is evaluated once even if its body rewrites it.
-                keyword = "while" if op.name == "while_loop" else "if"
-                write(indent + f"{keyword} ({guard}) {{")
+                keyword_str = "while" if name == "while_loop" else "if"
+                write(f"{indent}{keyword_str} ({guard}) {{")
                 emit_body(op.blocks[0], indent + "  ")
-                if op.name == "if_else":
-                    write(indent + "} else {")
+                if name == "if_else":
+                    write(f"{indent}}} else {{")
                     emit_body(op.blocks[1], indent + "  ")
-                write(indent + "}")
-            elif op.name in {"break_loop", "continue_loop"}:
-                write(indent + op.name.split("_")[0] + ";")
-            elif op.name == "classical_set":
-                if version != 3:
-                    raise conversion_error("CLASSICAL_STORE_UNSUPPORTED", "Stores require QASM 3.")
-                write(indent + f"c[{op.clbits[0]}] = {int(op.params[0].constant)};")
-            elif op.name == "measure":
+                write(f"{indent}}}")
+                continue
+            if name == "measure":
                 q, c = op.qubits[0], op.clbits[0]
-                write(
-                    indent
-                    + (
-                        f"measure q[{q}] -> c[{c}];"
-                        if version == 2
-                        else f"c[{c}] = measure q[{q}];"
-                    )
+                qs = q_strs[q] if q_strs is not None else f"q[{q}]"
+                cs = c_strs[c] if c_strs is not None else f"c[{c}]"
+                line = (
+                    f"{indent}measure {qs} -> {cs};" if is_v2 else f"{indent}{cs} = measure {qs};"
                 )
+            elif name == "classical_set":
+                if is_v2:
+                    raise conversion_error("CLASSICAL_STORE_UNSUPPORTED", "Stores require QASM 3.")
+                c = op.clbits[0]
+                cs = c_strs[c] if c_strs is not None else f"c[{c}]"
+                line = f"{indent}{cs} = {int(op.params[0].constant)};"
+            elif name == "break_loop" or name == "continue_loop":
+                line = f"{indent}{'break' if name == 'break_loop' else 'continue'};"
             else:
-                name, params = op.name, op.params
-                if name == "p" and version == 2:
+                params = op.params
+                if name == "p" and is_v2:
                     name = "u1"
-                if name == "id":
-                    name, params = "rx", (expression(0),)
-                args = (
-                    "(" + ", ".join(_format_angle(p, cache) for p in params) + ")" if params else ""
+                elif name == "id":
+                    name, params = "rx", zero_param
+                qubits = op.qubits
+                n_q = len(qubits)
+                if not params:
+                    if n_q == 1:
+                        q0 = q_strs[qubits[0]] if q_strs is not None else f"q[{qubits[0]}]"
+                        line = f"{indent}{name} {q0};"
+                    elif n_q == 2:
+                        if q_strs is not None:
+                            line = f"{indent}{name} {q_strs[qubits[0]]}, {q_strs[qubits[1]]};"
+                        else:
+                            line = f"{indent}{name} q[{qubits[0]}], q[{qubits[1]}];"
+                    else:
+                        qargs = (
+                            ", ".join(q_strs[q] for q in qubits)
+                            if q_strs is not None
+                            else ", ".join(f"q[{q}]" for q in qubits)
+                        )
+                        line = f"{indent}{name} {qargs};"
+                elif len(params) == 1:
+                    p0 = params[0]
+                    if p0.op is None and not p0.terms:
+                        a0 = repr(p0.constant)
+                        if a0.startswith("-"):
+                            a0 = "(" + a0 + ")"
+                    else:
+                        a0 = _format_angle(p0, cache)
+                    if n_q == 1:
+                        q0 = q_strs[qubits[0]] if q_strs is not None else f"q[{qubits[0]}]"
+                        line = f"{indent}{name}({a0}) {q0};"
+                    elif n_q == 2:
+                        if q_strs is not None:
+                            line = f"{indent}{name}({a0}) {q_strs[qubits[0]]}, {q_strs[qubits[1]]};"
+                        else:
+                            line = f"{indent}{name}({a0}) q[{qubits[0]}], q[{qubits[1]}];"
+                    else:
+                        qargs = (
+                            ", ".join(q_strs[q] for q in qubits)
+                            if q_strs is not None
+                            else ", ".join(f"q[{q}]" for q in qubits)
+                        )
+                        line = f"{indent}{name}({a0}) {qargs};"
+                else:
+                    args = "(" + ", ".join(_format_angle(p, cache) for p in params) + ")"
+                    if n_q == 1:
+                        q0 = q_strs[qubits[0]] if q_strs is not None else f"q[{qubits[0]}]"
+                        line = f"{indent}{name}{args} {q0};"
+                    elif n_q == 2:
+                        if q_strs is not None:
+                            line = f"{indent}{name}{args} {q_strs[qubits[0]]}, {q_strs[qubits[1]]};"
+                        else:
+                            line = f"{indent}{name}{args} q[{qubits[0]}], q[{qubits[1]}];"
+                    else:
+                        qargs = (
+                            ", ".join(q_strs[q] for q in qubits)
+                            if q_strs is not None
+                            else ", ".join(f"q[{q}]" for q in qubits)
+                        )
+                        line = f"{indent}{name}{args} {qargs};"
+            count += 1
+            size += (len(line) if line.isascii() else len(line.encode("utf-8"))) + 1
+            if count > max_output_statements or size > max_output_bytes:
+                raise conversion_error(
+                    "QASM_EXPORT_LIMIT",
+                    "OpenQASM exceeds its output statement or byte budget.",
                 )
-                write(indent + f"{name}{args} " + ", ".join(f"q[{q}]" for q in op.qubits) + ";")
+            if collect:
+                lines_append(line)
 
     emit_body(circuit)
     return "\n".join(lines) + "\n" if collect else None
@@ -1158,6 +1662,19 @@ def _synthesize_matrices(circuit, *, max_operations, max_depth):
         max_operations=max_operations,
         max_depth=max_depth,
     )
+
+
+def _needs_qasm_decomposition(circuit, qasm_basis):
+    stack = [circuit]
+    while stack:
+        body = stack.pop()
+        for op in body.operations:
+            name = op.name
+            if name not in qasm_basis and name in UNITARY_GATES:
+                return True
+            if op.blocks:
+                stack.extend(op.blocks)
+    return False
 
 
 def to_openqasm(
@@ -1191,16 +1708,17 @@ def to_openqasm(
     diagnostics = diagnose(circuit, f"openqasm{version}", **limits)
     if diagnostics:
         raise ConversionError(diagnostics)
-    circuit = decompose(
-        circuit, basis=_qasm_basis(circuit), max_operations=max_operations, max_depth=max_depth
-    )
-    circuit = _synthesize_matrices(circuit, max_operations=max_operations, max_depth=max_depth)
-    circuit = decompose(
-        circuit, basis=QASM_BASIS, max_operations=max_operations, max_depth=max_depth
-    )
-    diagnostics = diagnose(circuit, f"openqasm{version}", **limits)
-    if diagnostics:
-        raise ConversionError(diagnostics)
+    if _needs_qasm_decomposition(circuit, QASM_BASIS):
+        circuit = decompose(
+            circuit, basis=_qasm_basis(circuit), max_operations=max_operations, max_depth=max_depth
+        )
+        circuit = _synthesize_matrices(circuit, max_operations=max_operations, max_depth=max_depth)
+        circuit = decompose(
+            circuit, basis=QASM_BASIS, max_operations=max_operations, max_depth=max_depth
+        )
+        diagnostics = diagnose(circuit, f"openqasm{version}", **limits)
+        if diagnostics:
+            raise ConversionError(diagnostics)
     return _emit_qasm(
         circuit,
         version,

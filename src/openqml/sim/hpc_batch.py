@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -25,7 +26,13 @@ from ..ir.observables import (
 )
 from ._device_ops import matrix_cotangent
 from ._fusion import FixedMatrix, FusedGateBlock, embed_numpy_nd, fuse_circuit_gates
-from .dense import _apply_numpy, _gate_matrix, _numpy_pauli_expectation, _TensorOps
+from .dense import (
+    _apply_numpy,
+    _numpy_gate_matrix,
+    _numpy_parity,
+    _numpy_pauli_expectation,
+    _TensorOps,
+)
 from .distributed_state import _require_unitary_circuit
 
 try:
@@ -34,6 +41,9 @@ except ImportError:  # pragma: no cover - optional C extension
     _cpu_kernels = None
 
 _MAX_CACHE_ENTRIES = 256
+_MAX_PREFIX_CACHE_BYTES = 64 * 1024 * 1024
+_MAX_PREFIX_ENTRY_BYTES = 4 * 1024 * 1024
+_MAX_OBS_PLAN_TABLE_BYTES = 16 * 1024 * 1024
 
 
 def _as_c128_contig(arr: np.ndarray) -> np.ndarray:
@@ -109,6 +119,86 @@ class HPCProfileReport:
     num_qubits: int = 0
 
 
+@dataclass(frozen=True)
+class _FlipGroup:
+    """Compiled contraction plan for non-diagonal Pauli words sharing a flip bitmask."""
+
+    idx_a: np.ndarray
+    idx_b: np.ndarray
+    cols_re: np.ndarray | None
+    weights_re: np.ndarray | None
+    cols_im: np.ndarray | None
+    weights_im: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class _Strided1QSpec:
+    """Zero-copy strided contraction spec for single-qubit X/Y Pauli terms."""
+
+    wire: int
+    x_cols: np.ndarray | None
+    x_weights: np.ndarray | None
+    y_cols: np.ndarray | None
+    y_weights: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class _Strided2QSpec:
+    """Zero-copy strided contraction spec for two-qubit XX/YY/XY/YX Pauli terms."""
+
+    q0: int
+    q1: int
+    xx_cols: np.ndarray | None
+    xx_weights: np.ndarray | None
+    yy_cols: np.ndarray | None
+    yy_weights: np.ndarray | None
+    xy_cols: np.ndarray | None
+    xy_weights: np.ndarray | None
+    yx_cols: np.ndarray | None
+    yx_weights: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class _ObservablePlan:
+    """Pre-compiled multi-observable evaluation plan."""
+
+    single: bool
+    num_obs: int
+    z_words: tuple[str, ...]
+    z_entries: tuple[tuple[int, int, float], ...]
+    z_masks: np.ndarray | None
+    z_weights: np.ndarray | None
+    z_diag_matrix: np.ndarray | None
+    z_diag_cols: np.ndarray | None
+    xyz_words: tuple[str, ...]
+    xyz_entries: tuple[tuple[int, int, float], ...]
+    xyz_flips: np.ndarray | None
+    xyz_signs: np.ndarray | None
+    xyz_y_cnts: np.ndarray | None
+    xyz_weights: np.ndarray | None
+    xyz_strided_1q: tuple[_Strided1QSpec, ...]
+    xyz_strided_2q: tuple[_Strided2QSpec, ...]
+    xyz_flip_groups: tuple[_FlipGroup, ...] | None
+    xyz_fallback_indices: tuple[int, ...]
+
+
+def _obs_cache_key(ob: object):
+    """Build a hashable cache key for a supported observable object."""
+    if isinstance(ob, PauliString):
+        return ("PS", ob.paulis, float(ob.coefficient))
+    if isinstance(ob, SparsePauliString):
+        return ("SPS", ob.num_qubits, ob.sites, float(ob.coefficient))
+    if isinstance(ob, Hamiltonian):
+        return ("H", tuple((t.paulis, float(t.coefficient)) for t in ob.terms))
+    if isinstance(ob, SparseHamiltonian):
+        return (
+            "SH",
+            ob.num_qubits,
+            tuple((t.sites, float(t.coefficient)) for t in ob.terms),
+        )
+    return None
+
+
 def _normalize_bindings_batch(
     circuit: Circuit,
     bindings_list: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
@@ -173,8 +263,72 @@ def _normalize_bindings_batch(
     batch_size = len(rows)
     if batch_size == 0:
         return 0, {name: np.empty((0,), dtype=np.float64) for name in param_names}
-    columns = {name: np.empty((batch_size,), dtype=np.float64) for name in param_names}
 
+    if num_params == 0:
+        for idx, row in enumerate(rows):
+            if type(row) is dict and not row:
+                continue
+            if not isinstance(row, Mapping):
+                raise ValidationError(f"bindings_list[{idx}] must be a mapping.")
+            if len(row) != 0:
+                extra = set(row.keys()) - expected_names
+                if extra:
+                    raise ValidationError(
+                        f"Unexpected parameter(s) {sorted(extra)!r} in bindings_list[{idx}]."
+                    )
+        return batch_size, {}
+
+    # Fast path for homogeneous dict rows containing real Python float/int scalars
+    fast_ok = True
+    if num_params == 1:
+        p0 = param_names[0]
+        vals_1d: list[float] = []
+        for row in rows:
+            if type(row) is not dict or len(row) != 1:
+                fast_ok = False
+                break
+            try:
+                v = row[p0]
+            except KeyError:
+                fast_ok = False
+                break
+            tv = type(v)
+            if tv is float or tv is int:
+                vals_1d.append(float(v))
+            else:
+                fast_ok = False
+                break
+        if fast_ok:
+            arr = np.asarray(vals_1d, dtype=np.float64)
+            if np.isfinite(arr).all():
+                return batch_size, {p0: arr}
+    else:
+        getter = operator.itemgetter(*param_names)
+        extracted: list[tuple] = []
+        for row in rows:
+            if type(row) is not dict or len(row) != num_params:
+                fast_ok = False
+                break
+            try:
+                tup = getter(row)
+            except KeyError:
+                fast_ok = False
+                break
+            for v in tup:
+                tv = type(v)
+                if tv is not float and tv is not int:
+                    fast_ok = False
+                    break
+            if not fast_ok:
+                break
+            extracted.append(tup)
+        if fast_ok:
+            mat = np.asarray(extracted, dtype=np.float64)
+            if np.isfinite(mat).all():
+                mat_t = np.ascontiguousarray(mat.T)
+                return batch_size, {name: mat_t[i] for i, name in enumerate(param_names)}
+
+    columns = {name: np.empty((batch_size,), dtype=np.float64) for name in param_names}
     for idx, row in enumerate(rows):
         if not isinstance(row, Mapping):
             raise ValidationError(f"bindings_list[{idx}] must be a mapping.")
@@ -195,7 +349,7 @@ def _normalize_bindings_batch(
                         )
                 raise ValidationError(f"Missing parameter {name!r} in bindings_list[{idx}].")
             val = row[name]
-            if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
+            if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
                 raise ValidationError(
                     f"Parameter {name!r} at bindings_list[{idx}] must be a real scalar."
                 )
@@ -207,17 +361,111 @@ def _normalize_bindings_batch(
     return batch_size, columns
 
 
+def _left_apply_local_1q(
+    combined: np.ndarray,
+    gate: np.ndarray,
+    local_wire: int,
+    block_k: int,
+) -> np.ndarray:
+    """Compute embed(gate, local_wire, block_k) @ combined without building a full 2^k matrix."""
+    dim_k = 1 << block_k
+    left = 1 << local_wire
+    right_cols = (1 << (block_k - 1 - local_wire)) * dim_k
+
+    c_batch = combined.shape[:-2]
+    g_batch = gate.shape[:-2]
+    out_batch = g_batch if g_batch else c_batch
+
+    view = combined.reshape(c_batch + (left, 2, right_cols))
+    c0 = view[..., 0, :]
+    c1 = view[..., 1, :]
+
+    if g_batch:
+        g00 = gate[..., 0, 0][:, None, None]
+        g01 = gate[..., 0, 1][:, None, None]
+        g10 = gate[..., 1, 0][:, None, None]
+        g11 = gate[..., 1, 1][:, None, None]
+    else:
+        g00 = gate[0, 0]
+        g01 = gate[0, 1]
+        g10 = gate[1, 0]
+        g11 = gate[1, 1]
+
+    out = np.empty(out_batch + (left, 2, right_cols), dtype=np.complex128)
+    if not g_batch and g01 == 0.0 and g10 == 0.0:
+        np.multiply(c0, g00, out=out[..., 0, :])
+        np.multiply(c1, g11, out=out[..., 1, :])
+    else:
+        out[..., 0, :] = g00 * c0 + g01 * c1
+        out[..., 1, :] = g10 * c0 + g11 * c1
+    return out.reshape(out_batch + (dim_k, dim_k))
+
+
+def _left_apply_local_2q_adjacent(
+    combined: np.ndarray,
+    gate: np.ndarray,
+    local_wire0: int,
+    block_k: int,
+) -> np.ndarray:
+    """Compute embed(gate, (w, w+1), block_k) @ combined for adjacent local wires."""
+    dim_k = 1 << block_k
+    left = 1 << local_wire0
+    right_cols = (1 << (block_k - 2 - local_wire0)) * dim_k
+
+    c_batch = combined.shape[:-2]
+    g_batch = gate.shape[:-2]
+    out_batch = g_batch if g_batch else c_batch
+
+    if left == 1:
+        view = combined.reshape(c_batch + (4, right_cols))
+        out = np.matmul(gate, view)
+        return out.reshape(out_batch + (dim_k, dim_k))
+    view = combined.reshape(c_batch + (left, 4, right_cols))
+    out = np.matmul(gate[..., None, :, :], view)
+    return out.reshape(out_batch + (dim_k, dim_k))
+
+
 def _apply_numpy_batched(
     state: np.ndarray,
     matrix: np.ndarray,
     qubits: tuple[int, ...],
     num_qubits: int,
+    *,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Apply a (2**k, 2**k) or (rows, 2**k, 2**k) matrix to (rows, 2**n) state."""
-    if len(qubits) in (1, 2):
-        return _apply_numpy(state, matrix, qubits, num_qubits)
-    rows = state.shape[0]
     k = len(qubits)
+    if k in (1, 2, 3, 4):
+        # Single large BLAS ZGEMM fast path for fixed gates on trailing contiguous wires
+        if (
+            matrix.ndim == 2
+            and state.dtype == matrix.dtype == np.complex128
+            and (k == 1 or all(qubits[i] + 1 == qubits[i + 1] for i in range(k - 1)))
+            and qubits[-1] == num_qubits - 1
+        ):
+            dim_k = 1 << k
+            rows = state.shape[0]
+            left = 1 << qubits[0]
+            valid_out = (
+                out is not None
+                and out.shape == state.shape
+                and out.dtype == state.dtype
+                and out.flags.c_contiguous
+                and out.flags.writeable
+                and not np.shares_memory(out, state)
+                and not np.shares_memory(out, matrix)
+            )
+            target = out if valid_out else np.empty_like(state)
+            mat_t = np.ascontiguousarray(matrix.T)
+            np.matmul(
+                state.reshape(rows * left, dim_k),
+                mat_t,
+                out=target.reshape(rows * left, dim_k),
+            )
+            return target
+        return _apply_numpy(state, matrix, qubits, num_qubits, out=out)
+
+    rows = state.shape[0]
     psi = state.reshape((rows,) + (2,) * num_qubits)
     axes = (
         (0,)
@@ -227,11 +475,129 @@ def _apply_numpy_batched(
     inv_axes = np.argsort(axes)
     perm = np.transpose(psi, axes).reshape(rows, 1 << k, -1)
     out_perm = matrix @ perm if matrix.ndim == 2 else np.matmul(matrix, perm)
-    return _as_c128_contig(
-        np.transpose(out_perm.reshape((rows,) + (2,) * num_qubits), inv_axes).reshape(
-            rows, 1 << num_qubits
-        )
+    res = np.transpose(out_perm.reshape((rows,) + (2,) * num_qubits), inv_axes).reshape(
+        rows, 1 << num_qubits
     )
+    if (
+        out is not None
+        and out.shape == state.shape
+        and out.dtype == np.complex128
+        and out.flags.c_contiguous
+        and out.flags.writeable
+        and not np.shares_memory(out, state)
+    ):
+        np.copyto(out, res)
+        return out
+    return _as_c128_contig(res)
+
+
+def _apply_diagonal_inplace_numpy(
+    state: np.ndarray,
+    diag: np.ndarray,
+    qubits: tuple[int, ...],
+    n: int,
+) -> np.ndarray:
+    """Multiply (rows, 2**n) state in-place by a local diagonal without materializing
+    2**n phases.
+    """
+    rows = state.shape[0]
+    if diag.ndim == 2 and diag.shape[0] == 1 and rows > 1:
+        diag = diag[0]
+    batched = diag.ndim == 2
+    k = len(qubits)
+
+    if k == 1:
+        q = qubits[0]
+        view = state.reshape(rows, 1 << q, 2, 1 << (n - 1 - q))
+        if batched:
+            view *= diag[:, None, :, None]
+        else:
+            view *= diag[None, None, :, None]
+        return state
+
+    b_shape = (rows,) if batched else ()
+    diag_view = diag.reshape(b_shape + (2,) * k)
+    if any(qubits[i] > qubits[i + 1] for i in range(k - 1)):
+        order = sorted(range(k), key=qubits.__getitem__)
+        sorted_qubits = tuple(qubits[i] for i in order)
+        perm = tuple(range(len(b_shape))) + tuple(len(b_shape) + i for i in order)
+        diag_view = np.transpose(diag_view, perm)
+    else:
+        sorted_qubits = qubits
+
+    # Collapse contiguous spectator wires into single axes for minimal-rank strided multiply
+    state_dims: list[int] = [rows]
+    diag_dims: list[int] = [rows if batched else 1]
+    prev = 0
+    for q in sorted_qubits:
+        if q > prev:
+            state_dims.append(1 << (q - prev))
+            diag_dims.append(1)
+        state_dims.append(2)
+        diag_dims.append(2)
+        prev = q + 1
+    if prev < n:
+        state_dims.append(1 << (n - prev))
+        diag_dims.append(1)
+
+    state.reshape(state_dims).__imul__(diag_view.reshape(diag_dims))
+    return state
+
+
+def _apply_cz_inplace_numpy(state: np.ndarray, q0: int, q1: int, n: int) -> None:
+    """In-place CZ gate on (rows, 2**n) state by negating the |11> strided slice."""
+    lo, hi = (q0, q1) if q0 < q1 else (q1, q0)
+    rows = state.shape[0]
+    view = state.reshape(rows, 1 << lo, 2, 1 << (hi - lo - 1), 2, 1 << (n - 1 - hi))
+    np.negative(view[:, :, 1, :, 1, :], out=view[:, :, 1, :, 1, :])
+
+
+def _apply_rz_inplace_numpy(state: np.ndarray, q: int, angle: float | np.ndarray, n: int) -> None:
+    """In-place RZ gate on (rows, 2**n) state without matrix allocation."""
+    rows = state.shape[0]
+    view = state.reshape(rows, 1 << q, 2, 1 << (n - 1 - q))
+    if np.ndim(angle) == 0:
+        half = 0.5 * float(angle)
+        ep = complex(math.cos(half), math.sin(half))
+        view[:, :, 0, :] *= ep.conjugate()
+        view[:, :, 1, :] *= ep
+    else:
+        ang = np.asarray(angle, dtype=np.float64)
+        ep = np.exp(0.5j * ang)
+        view[:, :, 0, :] *= ep.conj()[:, None, None]
+        view[:, :, 1, :] *= ep[:, None, None]
+
+
+def _apply_rzz_inplace_numpy(
+    state: np.ndarray, q0: int, q1: int, angle: float | np.ndarray, n: int
+) -> None:
+    """In-place RZZ gate on (rows, 2**n) state without matrix allocation."""
+    lo, hi = (q0, q1) if q0 < q1 else (q1, q0)
+    rows = state.shape[0]
+    view = state.reshape(rows, 1 << lo, 2, 1 << (hi - lo - 1), 2, 1 << (n - 1 - hi))
+    if np.ndim(angle) == 0:
+        half = 0.5 * float(angle)
+        ep = complex(math.cos(half), math.sin(half))
+        em = ep.conjugate()
+        view[:, :, 0, :, 0, :] *= em
+        view[:, :, 0, :, 1, :] *= ep
+        view[:, :, 1, :, 0, :] *= ep
+        view[:, :, 1, :, 1, :] *= em
+    else:
+        ang = np.asarray(angle, dtype=np.float64)
+        ep = np.exp(0.5j * ang)[:, None, None, None]
+        em = ep.conj()
+        view[:, :, 0, :, 0, :] *= em
+        view[:, :, 0, :, 1, :] *= ep
+        view[:, :, 1, :, 0, :] *= ep
+        view[:, :, 1, :, 1, :] *= em
+
+
+def _active_col_weights(weights_row: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+    cols = np.flatnonzero(weights_row != 0.0)
+    if cols.size == 0:
+        return None, None
+    return cols, np.ascontiguousarray(weights_row[cols], dtype=np.float64)
 
 
 class HPCBatchSimulator:
@@ -245,9 +611,14 @@ class HPCBatchSimulator:
         self._tls = threading.local()
         self._cache_lock = threading.Lock()
         self._fusion_cache: dict[tuple, tuple[FusedGateBlock, ...]] = {}
+        self._fusion_id_cache: dict[int, tuple[tuple, tuple[FusedGateBlock, ...]]] = {}
         self._fixed_block_mat_cache: dict[int, tuple[FusedGateBlock, np.ndarray]] = {}
         self._fixed_block_diag_cache: dict[int, tuple[FusedGateBlock, np.ndarray]] = {}
         self._fixed_gate_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._prefix_cache: dict[tuple, tuple[int, np.ndarray]] = {}
+        self._prefix_id_cache: dict[int, tuple[tuple, int, np.ndarray]] = {}
+        self._prefix_cache_bytes: int = 0
+        self._obs_plan_cache: dict[tuple, _ObservablePlan] = {}
 
         use_c = self.config.use_cpu_kernels and _cpu_kernels is not None
         self._use_c = use_c
@@ -262,8 +633,15 @@ class HPCBatchSimulator:
         self._has_pauli_exp = use_c and hasattr(_cpu_kernels, "pauli_expectation_batch")
 
     def _get_fused_blocks(self, circuit: Circuit) -> tuple[FusedGateBlock, ...]:
+        ops_tuple = circuit.operations
+        ops_id = id(ops_tuple)
+        with self._cache_lock:
+            id_entry = self._fusion_id_cache.get(ops_id)
+        if id_entry is not None and id_entry[0] is ops_tuple:
+            return id_entry[1]
+
         n = circuit.num_qubits
-        key = (circuit.operations, n, self.config.max_fused_qubits)
+        key = (ops_tuple, n, self.config.max_fused_qubits)
         try:
             with self._cache_lock:
                 cached = self._fusion_cache.get(key)
@@ -271,21 +649,31 @@ class HPCBatchSimulator:
             cached = None
             key = None
         if cached is not None:
+            with self._cache_lock:
+                if len(self._fusion_id_cache) >= _MAX_CACHE_ENTRIES:
+                    self._fusion_id_cache.clear()
+                self._fusion_id_cache[ops_id] = (ops_tuple, cached)
             return cached
+
         blocks = fuse_circuit_gates(
-            circuit.operations,
+            ops_tuple,
             n,
             max_fused_qubits=self.config.max_fused_qubits,
             fold_constants=True,
         )
-        if key is not None:
-            with self._cache_lock:
+        with self._cache_lock:
+            if key is not None:
                 if len(self._fusion_cache) >= _MAX_CACHE_ENTRIES:
                     self._fusion_cache.clear()
                 self._fusion_cache[key] = blocks
+            if len(self._fusion_id_cache) >= _MAX_CACHE_ENTRIES:
+                self._fusion_id_cache.clear()
+            self._fusion_id_cache[ops_id] = (ops_tuple, blocks)
         return blocks
 
-    def _get_state_buffers(self, rows: int, dim: int) -> tuple[np.ndarray, np.ndarray]:
+    def _get_state_buffers(
+        self, rows: int, dim: int, *, init_zero: bool = True
+    ) -> tuple[np.ndarray, np.ndarray]:
         if self.config.reuse_buffers:
             tls = self._tls
             state_buf = getattr(tls, "state_buf", None)
@@ -297,8 +685,9 @@ class HPCBatchSimulator:
         else:
             state = np.empty((rows, dim), dtype=np.complex128)
             scratch = np.empty((rows, dim), dtype=np.complex128)
-        state.fill(0.0)
-        state[:, 0] = 1.0
+        if init_zero:
+            state.fill(0.0)
+            state[:, 0] = 1.0
         return state, scratch
 
     def _get_vjp_buffers(self, rows: int, dim: int) -> tuple[np.ndarray, np.ndarray]:
@@ -357,25 +746,102 @@ class HPCBatchSimulator:
             if entry is not None and entry[0] is block:
                 return entry[1]
 
+        k = len(block.qubits)
+        pos_map = {q: i for i, q in enumerate(block.qubits)}
+        pieces = block.pieces
+        num_pieces = len(pieces)
         combined: np.ndarray | None = None
-        for piece in block.pieces:
+        idx = 0
+
+        while idx < num_pieces:
+            piece = pieces[idx]
             if isinstance(piece, FixedMatrix):
-                mat = np.asarray(piece.values, dtype=np.complex128)
+                mat = piece.as_numpy()
+                if combined is None:
+                    combined = mat
+                else:
+                    combined = (
+                        mat @ combined
+                        if (combined.ndim == 2 and mat.ndim == 2)
+                        else np.matmul(mat, combined)
+                    )
+                idx += 1
+                continue
+
+            pq = piece.qubits
+            params = [p.evaluate(col_dict) for p in piece.params]
+            mat = _numpy_gate_matrix(piece.name, params, piece.matrix)
+
+            # Fuse consecutive 1-qubit gates acting on the exact same wire at (..., 2, 2) scale
+            if len(pq) == 1:
+                wire = pq[0]
+                next_idx = idx + 1
+                while next_idx < num_pieces:
+                    nxt = pieces[next_idx]
+                    if (
+                        isinstance(nxt, FixedMatrix)
+                        or len(nxt.qubits) != 1
+                        or nxt.qubits[0] != wire
+                    ):
+                        break
+                    nxt_params = [p.evaluate(col_dict) for p in nxt.params]
+                    nxt_mat = _numpy_gate_matrix(nxt.name, nxt_params, nxt.matrix)
+                    mat = (
+                        nxt_mat @ mat
+                        if (mat.ndim == 2 and nxt_mat.ndim == 2)
+                        else np.matmul(nxt_mat, mat)
+                    )
+                    next_idx += 1
+                idx = next_idx
+
+                if pq == block.qubits:
+                    if combined is None:
+                        combined = mat
+                    else:
+                        combined = (
+                            mat @ combined
+                            if (combined.ndim == 2 and mat.ndim == 2)
+                            else np.matmul(mat, combined)
+                        )
+                elif combined is not None:
+                    combined = _left_apply_local_1q(combined, mat, pos_map[wire], k)
+                else:
+                    combined = embed_numpy_nd(mat, pq, block.qubits)
+                continue
+
+            idx += 1
+            if pq == block.qubits:
+                if combined is None:
+                    combined = mat
+                else:
+                    combined = (
+                        mat @ combined
+                        if (combined.ndim == 2 and mat.ndim == 2)
+                        else np.matmul(mat, combined)
+                    )
+            elif combined is not None and len(pq) == 2:
+                p0 = pos_map[pq[0]]
+                p1 = pos_map[pq[1]]
+                if p1 == p0 + 1:
+                    combined = _left_apply_local_2q_adjacent(combined, mat, p0, k)
+                else:
+                    emb = embed_numpy_nd(mat, pq, block.qubits)
+                    combined = (
+                        emb @ combined
+                        if (combined.ndim == 2 and emb.ndim == 2)
+                        else np.matmul(emb, combined)
+                    )
             else:
-                params = [p.evaluate(col_dict) for p in piece.params]
-                mat = np.asarray(
-                    _gate_matrix(piece.name, params, ops, piece.matrix), dtype=np.complex128
-                )
-                if piece.qubits != block.qubits:
-                    mat = embed_numpy_nd(mat, piece.qubits, block.qubits)
-            if combined is None:
-                combined = mat
-            else:
-                combined = (
-                    mat @ combined
-                    if (combined.ndim == 2 and mat.ndim == 2)
-                    else np.matmul(mat, combined)
-                )
+                emb = embed_numpy_nd(mat, pq, block.qubits)
+                if combined is None:
+                    combined = emb
+                else:
+                    combined = (
+                        emb @ combined
+                        if (combined.ndim == 2 and emb.ndim == 2)
+                        else np.matmul(emb, combined)
+                    )
+
         assert combined is not None
         out = _as_c128_contig(combined)
         if not block.parameters:
@@ -403,13 +869,11 @@ class HPCBatchSimulator:
 
         for piece in block.pieces:
             if isinstance(piece, FixedMatrix):
-                d = np.diag(np.asarray(piece.values, dtype=np.complex128))
+                d = np.diag(piece.as_numpy())
                 piece_qubits = block.qubits
             else:
                 params = [p.evaluate(col_dict) for p in piece.params]
-                mat = np.asarray(
-                    _gate_matrix(piece.name, params, ops, piece.matrix), dtype=np.complex128
-                )
+                mat = _numpy_gate_matrix(piece.name, params, piece.matrix)
                 d = np.diagonal(mat, axis1=-2, axis2=-1)
                 piece_qubits = piece.qubits
 
@@ -451,8 +915,6 @@ class HPCBatchSimulator:
         n: int,
         ops: _TensorOps,
     ) -> np.ndarray:
-        # Fast-path single native diagonal gates directly in C99 without materializing full 2^n
-        # phase arrays
         if self._use_c and len(block.pieces) == 1:
             piece = block.pieces[0]
             if not isinstance(piece, FixedMatrix):
@@ -490,8 +952,11 @@ class HPCBatchSimulator:
                     )
                     return state
 
-        rows, dim = state.shape
         diag = self._block_diagonal(block, col_dict, ops)
+        if not self._has_diag_phase:
+            return _apply_diagonal_inplace_numpy(state, diag, block.qubits, n)
+
+        rows, dim = state.shape
         if diag.ndim == 2 and diag.shape[0] == 1 and rows > 1:
             diag = diag[0]
         batched = diag.ndim == 2
@@ -508,29 +973,22 @@ class HPCBatchSimulator:
         diag_view = diag_view.reshape(target_shape)
         full_diag = np.broadcast_to(diag_view, b_shape + (2,) * n).reshape(b_shape + (dim,))
 
-        if self._has_diag_phase:
-            phases_re, phases_im = self._get_phase_buffers(rows, dim, batched)
-            np.copyto(phases_re, full_diag.real)
-            np.copyto(phases_im, full_diag.imag)
-            _cpu_kernels.apply_diagonal_phase_batch(state, phases_re, phases_im, True)
-            return state
-        state *= full_diag
+        phases_re, phases_im = self._get_phase_buffers(rows, dim, batched)
+        np.copyto(phases_re, full_diag.real)
+        np.copyto(phases_im, full_diag.imag)
+        _cpu_kernels.apply_diagonal_phase_batch(state, phases_re, phases_im, True)
         return state
 
-    def _run_chunk(
+    def _evolve_blocks(
         self,
-        circuit: Circuit,
-        blocks: tuple[FusedGateBlock, ...],
+        state: np.ndarray,
+        scratch: np.ndarray,
+        blocks: Sequence[FusedGateBlock],
         col_dict: dict[str, np.ndarray],
-        rows: int,
+        n: int,
     ) -> np.ndarray:
-        n = circuit.num_qubits
         dim = 1 << n
         ops = self._ops
-        state, scratch = self._get_state_buffers(rows, dim)
-        if rows == 0:
-            return state
-
         use_c = self._use_c
         has_2q = self._has_2q
         has_3q = self._has_3q
@@ -573,12 +1031,109 @@ class HPCBatchSimulator:
             elif has_4q and k == 4 and dim >= 16:
                 _cpu_kernels.apply_four_qubit_batch(state, mat, *block.qubits, True)
             else:
-                out = _apply_numpy_batched(state, mat, block.qubits, n)
-                if self.config.reuse_buffers:
+                out = _apply_numpy_batched(state, mat, block.qubits, n, out=scratch)
+                if out is scratch:
+                    state, scratch = scratch, state
+                elif self.config.reuse_buffers:
                     np.copyto(scratch, out)
                     state, scratch = scratch, state
                 else:
                     state = out
+        return state
+
+    def _get_prefix_state(
+        self,
+        circuit: Circuit,
+        blocks: tuple[FusedGateBlock, ...],
+    ) -> tuple[int, np.ndarray | None]:
+        """Compute and cache the shared statevector of leading non-parameterized blocks."""
+        ops_tuple = circuit.operations
+        ops_id = id(ops_tuple)
+        with self._cache_lock:
+            id_entry = self._prefix_id_cache.get(ops_id)
+        if id_entry is not None and id_entry[0] is ops_tuple:
+            return id_entry[1], id_entry[2]
+
+        prefix_len = 0
+        for b in blocks:
+            if b.parameters:
+                break
+            prefix_len += 1
+        if prefix_len == 0:
+            return 0, None
+
+        n = circuit.num_qubits
+        dim = 1 << n
+        entry_bytes = dim * 16
+        if entry_bytes > _MAX_PREFIX_ENTRY_BYTES:
+            return 0, None
+
+        key: tuple | None = (
+            ops_tuple,
+            n,
+            self.config.max_fused_qubits,
+            self.config.enable_diagonal_fusion,
+        )
+        try:
+            with self._cache_lock:
+                cached = self._prefix_cache.get(key)
+        except TypeError:
+            cached = None
+            key = None
+        if cached is not None:
+            with self._cache_lock:
+                if len(self._prefix_id_cache) >= _MAX_CACHE_ENTRIES:
+                    self._prefix_id_cache.clear()
+                self._prefix_id_cache[ops_id] = (ops_tuple, cached[0], cached[1])
+            return cached
+
+        p_state = np.zeros((1, dim), dtype=np.complex128)
+        p_state[0, 0] = 1.0
+        p_scratch = np.empty((1, dim), dtype=np.complex128)
+        evolved = self._evolve_blocks(p_state, p_scratch, blocks[:prefix_len], {}, n)
+        prefix_vec = _as_c128_contig(evolved).copy()
+        prefix_vec.flags.writeable = False
+
+        with self._cache_lock:
+            if key is not None:
+                if (
+                    len(self._prefix_cache) >= _MAX_CACHE_ENTRIES
+                    or self._prefix_cache_bytes + entry_bytes > _MAX_PREFIX_CACHE_BYTES
+                ):
+                    self._prefix_cache.clear()
+                    self._prefix_id_cache.clear()
+                    self._prefix_cache_bytes = 0
+                self._prefix_cache[key] = (prefix_len, prefix_vec)
+                self._prefix_cache_bytes += entry_bytes
+            if len(self._prefix_id_cache) >= _MAX_CACHE_ENTRIES:
+                self._prefix_id_cache.clear()
+            self._prefix_id_cache[ops_id] = (ops_tuple, prefix_len, prefix_vec)
+        return prefix_len, prefix_vec
+
+    def _run_chunk(
+        self,
+        circuit: Circuit,
+        blocks: tuple[FusedGateBlock, ...],
+        col_dict: dict[str, np.ndarray],
+        rows: int,
+    ) -> np.ndarray:
+        n = circuit.num_qubits
+        dim = 1 << n
+        if rows == 0:
+            state, _ = self._get_state_buffers(0, dim, init_zero=False)
+            return state
+
+        prefix_len, prefix_vec = self._get_prefix_state(circuit, blocks)
+        if prefix_vec is not None:
+            state, scratch = self._get_state_buffers(rows, dim, init_zero=False)
+            state[:] = prefix_vec
+            active_blocks = blocks[prefix_len:]
+        else:
+            state, scratch = self._get_state_buffers(rows, dim, init_zero=True)
+            active_blocks = blocks
+
+        if active_blocks:
+            state = self._evolve_blocks(state, scratch, active_blocks, col_dict, n)
 
         gp = circuit.global_phase.evaluate(col_dict)
         if np.ndim(gp) == 0:
@@ -590,21 +1145,13 @@ class HPCBatchSimulator:
 
         return state
 
-    def _compute_expectations(
+    def _compile_observable_plan(
         self,
-        state: np.ndarray,
-        observables,
+        obs_norm: tuple,
+        single: bool,
         n: int,
-    ) -> np.ndarray:
-        single = isinstance(
-            observables, (str, PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)
-        )
-        obs_list = (observables,) if single else tuple(observables)
-        if not obs_list:
-            raise ValidationError("At least one observable is required.")
-        obs_norm = tuple(PauliString(o) if isinstance(o, str) else o for o in obs_list)
+    ) -> _ObservablePlan:
         num_obs = len(obs_norm)
-
         z_index: dict[str, int] = {}
         xyz_index: dict[str, int] = {}
         z_words: list[str] = []
@@ -640,77 +1187,453 @@ class HPCBatchSimulator:
                         xyz_words.append(word)
                     xyz_entries.append((idx, j, coeff))
 
-        rows = state.shape[0]
-        if rows == 0:
-            return (
-                np.empty((0,), dtype=np.float64)
-                if single
-                else np.empty((0, num_obs), dtype=np.float64)
-            )
+        dim = 1 << n
 
-        result = np.zeros((rows, num_obs), dtype=np.float64)
-
+        z_masks: np.ndarray | None = None
+        z_weights: np.ndarray | None = None
+        z_diag_matrix: np.ndarray | None = None
+        z_diag_cols: np.ndarray | None = None
         if z_words:
             num_z = len(z_words)
-            if self._has_z_exp and n <= 63:
-                masks = np.empty((num_z,), dtype=np.uint64)
+            if n <= 63:
+                z_masks = np.empty((num_z,), dtype=np.uint64)
                 for idx, w in enumerate(z_words):
                     m = 0
                     for q, p in enumerate(w):
                         if p == "Z":
                             m |= 1 << (n - 1 - q)
-                    masks[idx] = m
-                z_out = self._get_exp_buffer(rows, num_z)
-                _cpu_kernels.expectation_pauli_z_batch(state, masks, z_out, True)
-            else:
-                z_out = self._get_exp_buffer(rows, num_z)
-                for idx, w in enumerate(z_words):
-                    z_out[:, idx] = np.asarray(_numpy_pauli_expectation(state, w), dtype=np.float64)
+                    z_masks[idx] = m
+            z_weights = np.zeros((num_z, num_obs), dtype=np.float64)
+            for idx, j, coeff in z_entries:
+                z_weights[idx, j] += coeff
 
-            if num_z == 1 and len(z_entries) == 1:
-                _, j, coeff = z_entries[0]
-                result[:, j] += coeff * z_out[:, 0]
-            else:
-                z_weights = np.zeros((num_z, num_obs), dtype=np.float64)
-                for idx, j, coeff in z_entries:
-                    z_weights[idx, j] += coeff
-                result += z_out @ z_weights
+            active_z_cols = np.flatnonzero(np.any(z_weights != 0.0, axis=0))
+            if (
+                active_z_cols.size > 0
+                and n <= 63
+                and z_masks is not None
+                and dim * active_z_cols.size * 8 <= _MAX_OBS_PLAN_TABLE_BYTES
+            ):
+                basis = np.arange(dim, dtype=np.int64)
+                diag_mat = np.zeros((dim, active_z_cols.size), dtype=np.float64)
+                sub_w = z_weights[:, active_z_cols]
+                for idx in range(num_z):
+                    mask = int(z_masks[idx])
+                    if mask == 0:
+                        eigs = np.ones((dim,), dtype=np.float64)
+                    else:
+                        eigs = np.where(_numpy_parity(basis, mask), -1.0, 1.0)
+                    row_w = sub_w[idx]
+                    for col_i in range(active_z_cols.size):
+                        c = row_w[col_i]
+                        if c != 0.0:
+                            diag_mat[:, col_i] += c * eigs
+                z_diag_matrix = np.ascontiguousarray(diag_mat)
+                z_diag_cols = active_z_cols
+
+        xyz_flips: np.ndarray | None = None
+        xyz_signs: np.ndarray | None = None
+        xyz_y_cnts: np.ndarray | None = None
+        xyz_weights: np.ndarray | None = None
+        strided_1q_list: list[_Strided1QSpec] = []
+        strided_2q_list: list[_Strided2QSpec] = []
+        xyz_flip_groups: tuple[_FlipGroup, ...] | None = None
+        fallback_indices: list[int] = []
 
         if xyz_words:
             num_xyz = len(xyz_words)
-            if self._has_pauli_exp and n <= 63:
-                flips = np.empty((num_xyz,), dtype=np.uint64)
-                signs = np.empty((num_xyz,), dtype=np.uint64)
-                y_cnts = np.empty((num_xyz,), dtype=np.uint32)
+            if n <= 63:
+                xyz_flips = np.empty((num_xyz,), dtype=np.uint64)
+                xyz_signs = np.empty((num_xyz,), dtype=np.uint64)
+                xyz_y_cnts = np.empty((num_xyz,), dtype=np.uint32)
                 for idx, w in enumerate(xyz_words):
                     f, s = _masks(w[::-1])
-                    flips[idx] = f
-                    signs[idx] = s
-                    y_cnts[idx] = w.count("Y")
-                xyz_out = self._get_exp_buffer(rows, num_xyz)
-                _cpu_kernels.pauli_expectation_batch(state, flips, signs, y_cnts, xyz_out, True)
-            else:
-                xyz_out = self._get_exp_buffer(rows, num_xyz)
-                for idx, w in enumerate(xyz_words):
-                    xyz_out[:, idx] = np.asarray(
-                        _numpy_pauli_expectation(state, w), dtype=np.float64
+                    xyz_flips[idx] = f
+                    xyz_signs[idx] = s
+                    xyz_y_cnts[idx] = w.count("Y")
+            xyz_weights = np.zeros((num_xyz, num_obs), dtype=np.float64)
+            for idx, j, coeff in xyz_entries:
+                xyz_weights[idx, j] += coeff
+
+            # Partition XYZ words into zero-copy strided 1q/2q fast paths vs general flip groups
+            s1_map: dict[int, dict[str, int]] = {}
+            s2_map: dict[tuple[int, int], dict[str, int]] = {}
+            general_indices: list[int] = []
+
+            for idx, w in enumerate(xyz_words):
+                non_id = [(q, ch) for q, ch in enumerate(w) if ch != "I"]
+                if len(non_id) == 1 and non_id[0][1] in ("X", "Y"):
+                    q0, p0 = non_id[0]
+                    s1_map.setdefault(q0, {})[p0] = idx
+                elif len(non_id) == 2 and non_id[0][1] in ("X", "Y") and non_id[1][1] in ("X", "Y"):
+                    pair = (non_id[0][0], non_id[1][0])
+                    s2_map.setdefault(pair, {})[non_id[0][1] + non_id[1][1]] = idx
+                else:
+                    general_indices.append(idx)
+
+            for wire, pmap in s1_map.items():
+                xc, xw = (
+                    _active_col_weights(xyz_weights[pmap["X"]]) if "X" in pmap else (None, None)
+                )
+                yc, yw = (
+                    _active_col_weights(xyz_weights[pmap["Y"]]) if "Y" in pmap else (None, None)
+                )
+                if xc is not None or yc is not None:
+                    strided_1q_list.append(_Strided1QSpec(wire, xc, xw, yc, yw))
+
+            for (q0, q1), pmap in s2_map.items():
+                xxc, xxw = (
+                    _active_col_weights(xyz_weights[pmap["XX"]]) if "XX" in pmap else (None, None)
+                )
+                yyc, yyw = (
+                    _active_col_weights(xyz_weights[pmap["YY"]]) if "YY" in pmap else (None, None)
+                )
+                xyc, xyw = (
+                    _active_col_weights(xyz_weights[pmap["XY"]]) if "XY" in pmap else (None, None)
+                )
+                yxc, yxw = (
+                    _active_col_weights(xyz_weights[pmap["YX"]]) if "YX" in pmap else (None, None)
+                )
+                if any(c is not None for c in (xxc, yyc, xyc, yxc)):
+                    strided_2q_list.append(
+                        _Strided2QSpec(q0, q1, xxc, xxw, yyc, yyw, xyc, xyw, yxc, yxw)
                     )
 
-            if num_xyz == 1 and len(xyz_entries) == 1:
-                _, j, coeff = xyz_entries[0]
-                result[:, j] += coeff * xyz_out[:, 0]
-            else:
-                xyz_weights = np.zeros((num_xyz, num_obs), dtype=np.float64)
-                for idx, j, coeff in xyz_entries:
-                    xyz_weights[idx, j] += coeff
-                result += xyz_out @ xyz_weights
+            half_dim = dim >> 1
+            if general_indices:
+                if (
+                    n <= 63
+                    and xyz_flips is not None
+                    and xyz_signs is not None
+                    and xyz_y_cnts is not None
+                    and half_dim > 0
+                    and half_dim * 16 <= _MAX_OBS_PLAN_TABLE_BYTES
+                ):
+                    groups_by_flip: dict[int, list[int]] = {}
+                    for idx in general_indices:
+                        f_int = int(xyz_flips[idx])
+                        groups_by_flip.setdefault(f_int, []).append(idx)
 
-        return result[:, 0] if single else result
+                    total_table_bytes = 0
+                    compiled_groups: list[_FlipGroup] = []
+                    base_range = np.arange(half_dim, dtype=np.int64)
+                    budget_ok = True
+
+                    for f_int, word_indices in groups_by_flip.items():
+                        pivot = 1 << (f_int.bit_length() - 1)
+                        idx_a = ((base_range & -pivot) << 1) | (base_range & (pivot - 1))
+                        idx_b = idx_a ^ f_int
+
+                        re_words = [i for i in word_indices if (int(xyz_y_cnts[i]) & 1) == 0]
+                        im_words = [i for i in word_indices if (int(xyz_y_cnts[i]) & 1) == 1]
+
+                        cols_re: np.ndarray | None = None
+                        w_re: np.ndarray | None = None
+                        if re_words:
+                            sub_w = xyz_weights[re_words]
+                            active_re = np.flatnonzero(np.any(sub_w != 0.0, axis=0))
+                            if active_re.size > 0:
+                                need = half_dim * (2 * 8 + active_re.size * 8)
+                                if total_table_bytes + need > _MAX_OBS_PLAN_TABLE_BYTES:
+                                    budget_ok = False
+                                    break
+                                mat_re = np.zeros((half_dim, active_re.size), dtype=np.float64)
+                                for wi in re_words:
+                                    s_int = int(xyz_signs[wi])
+                                    y_c = int(xyz_y_cnts[wi])
+                                    scale = 2.0 * (-1.0 if (y_c & 2) else 1.0)
+                                    eigs = (
+                                        np.full((half_dim,), scale, dtype=np.float64)
+                                        if s_int == 0
+                                        else np.where(_numpy_parity(idx_a, s_int), -scale, scale)
+                                    )
+                                    row_w = xyz_weights[wi, active_re]
+                                    for col_i in range(active_re.size):
+                                        c = row_w[col_i]
+                                        if c != 0.0:
+                                            mat_re[:, col_i] += c * eigs
+                                cols_re = active_re
+                                w_re = np.ascontiguousarray(mat_re)
+                                total_table_bytes += mat_re.nbytes
+
+                        cols_im: np.ndarray | None = None
+                        w_im: np.ndarray | None = None
+                        if im_words:
+                            sub_w = xyz_weights[im_words]
+                            active_im = np.flatnonzero(np.any(sub_w != 0.0, axis=0))
+                            if active_im.size > 0:
+                                need = half_dim * (2 * 8 + active_im.size * 8)
+                                if total_table_bytes + need > _MAX_OBS_PLAN_TABLE_BYTES:
+                                    budget_ok = False
+                                    break
+                                mat_im = np.zeros((half_dim, active_im.size), dtype=np.float64)
+                                for wi in im_words:
+                                    s_int = int(xyz_signs[wi])
+                                    y_c = int(xyz_y_cnts[wi])
+                                    scale = -2.0 * (-1.0 if (y_c & 2) else 1.0)
+                                    eigs = (
+                                        np.full((half_dim,), scale, dtype=np.float64)
+                                        if s_int == 0
+                                        else np.where(_numpy_parity(idx_a, s_int), -scale, scale)
+                                    )
+                                    row_w = xyz_weights[wi, active_im]
+                                    for col_i in range(active_im.size):
+                                        c = row_w[col_i]
+                                        if c != 0.0:
+                                            mat_im[:, col_i] += c * eigs
+                                cols_im = active_im
+                                w_im = np.ascontiguousarray(mat_im)
+                                total_table_bytes += mat_im.nbytes
+
+                        if cols_re is not None or cols_im is not None:
+                            total_table_bytes += idx_a.nbytes + idx_b.nbytes
+                            compiled_groups.append(
+                                _FlipGroup(
+                                    idx_a=np.ascontiguousarray(idx_a, dtype=np.intp),
+                                    idx_b=np.ascontiguousarray(idx_b, dtype=np.intp),
+                                    cols_re=cols_re,
+                                    weights_re=w_re,
+                                    cols_im=cols_im,
+                                    weights_im=w_im,
+                                )
+                            )
+
+                    if budget_ok:
+                        xyz_flip_groups = tuple(compiled_groups)
+                    else:
+                        fallback_indices = general_indices
+                else:
+                    fallback_indices = general_indices
+
+        return _ObservablePlan(
+            single=single,
+            num_obs=num_obs,
+            z_words=tuple(z_words),
+            z_entries=tuple(z_entries),
+            z_masks=z_masks,
+            z_weights=z_weights,
+            z_diag_matrix=z_diag_matrix,
+            z_diag_cols=z_diag_cols,
+            xyz_words=tuple(xyz_words),
+            xyz_entries=tuple(xyz_entries),
+            xyz_flips=xyz_flips,
+            xyz_signs=xyz_signs,
+            xyz_y_cnts=xyz_y_cnts,
+            xyz_weights=xyz_weights,
+            xyz_strided_1q=tuple(strided_1q_list),
+            xyz_strided_2q=tuple(strided_2q_list),
+            xyz_flip_groups=xyz_flip_groups,
+            xyz_fallback_indices=tuple(fallback_indices),
+        )
+
+    def _get_observable_plan(self, observables, n: int) -> _ObservablePlan:
+        single = isinstance(
+            observables, (str, PauliString, SparsePauliString, Hamiltonian, SparseHamiltonian)
+        )
+        obs_list = (observables,) if single else tuple(observables)
+        if not obs_list:
+            raise ValidationError("At least one observable is required.")
+        obs_norm = tuple(PauliString(o) if isinstance(o, str) else o for o in obs_list)
+
+        key_parts = []
+        cacheable = True
+        for ob in obs_norm:
+            k = _obs_cache_key(ob)
+            if k is None:
+                cacheable = False
+                break
+            key_parts.append(k)
+
+        cache_key = (single, n, tuple(key_parts)) if cacheable else None
+        if cache_key is not None:
+            with self._cache_lock:
+                cached = self._obs_plan_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        plan = self._compile_observable_plan(obs_norm, single, n)
+        if cache_key is not None:
+            with self._cache_lock:
+                if len(self._obs_plan_cache) >= _MAX_CACHE_ENTRIES:
+                    self._obs_plan_cache.clear()
+                self._obs_plan_cache[cache_key] = plan
+        return plan
+
+    def _compute_expectations(
+        self,
+        state: np.ndarray,
+        observables,
+        n: int,
+        *,
+        plan: _ObservablePlan | None = None,
+    ) -> np.ndarray:
+        if plan is None:
+            plan = self._get_observable_plan(observables, n)
+
+        rows = state.shape[0]
+        num_obs = plan.num_obs
+        if rows == 0:
+            return (
+                np.empty((0,), dtype=np.float64)
+                if plan.single
+                else np.empty((0, num_obs), dtype=np.float64)
+            )
+
+        result = np.zeros((rows, num_obs), dtype=np.float64)
+
+        if plan.z_words:
+            num_z = len(plan.z_words)
+            if self._has_z_exp and n <= 63 and plan.z_masks is not None:
+                z_out = self._get_exp_buffer(rows, num_z)
+                _cpu_kernels.expectation_pauli_z_batch(state, plan.z_masks, z_out, True)
+                if num_z == 1 and len(plan.z_entries) == 1:
+                    _, j, coeff = plan.z_entries[0]
+                    result[:, j] += coeff * z_out[:, 0]
+                else:
+                    assert plan.z_weights is not None
+                    result += z_out @ plan.z_weights
+            elif plan.z_diag_matrix is not None and plan.z_diag_cols is not None:
+                probs = state.real * state.real + state.imag * state.imag
+                if plan.z_diag_cols.size == num_obs:
+                    np.matmul(probs, plan.z_diag_matrix, out=result)
+                else:
+                    result[:, plan.z_diag_cols] += probs @ plan.z_diag_matrix
+            else:
+                z_out = self._get_exp_buffer(rows, num_z)
+                for idx, w in enumerate(plan.z_words):
+                    z_out[:, idx] = np.asarray(_numpy_pauli_expectation(state, w), dtype=np.float64)
+                if num_z == 1 and len(plan.z_entries) == 1:
+                    _, j, coeff = plan.z_entries[0]
+                    result[:, j] += coeff * z_out[:, 0]
+                else:
+                    assert plan.z_weights is not None
+                    result += z_out @ plan.z_weights
+
+        if plan.xyz_words:
+            num_xyz = len(plan.xyz_words)
+            if (
+                self._has_pauli_exp
+                and n <= 63
+                and plan.xyz_flips is not None
+                and plan.xyz_signs is not None
+                and plan.xyz_y_cnts is not None
+            ):
+                xyz_out = self._get_exp_buffer(rows, num_xyz)
+                _cpu_kernels.pauli_expectation_batch(
+                    state, plan.xyz_flips, plan.xyz_signs, plan.xyz_y_cnts, xyz_out, True
+                )
+                if num_xyz == 1 and len(plan.xyz_entries) == 1:
+                    _, j, coeff = plan.xyz_entries[0]
+                    result[:, j] += coeff * xyz_out[:, 0]
+                else:
+                    assert plan.xyz_weights is not None
+                    result += xyz_out @ plan.xyz_weights
+            else:
+                # 1. Zero-copy strided 1-qubit X/Y expectations
+                for spec in plan.xyz_strided_1q:
+                    w = spec.wire
+                    v = state.reshape(rows, 1 << w, 2, 1 << (n - 1 - w))
+                    s0 = v[:, :, 0, :]
+                    s1 = v[:, :, 1, :]
+                    if spec.x_cols is not None and spec.x_weights is not None:
+                        val_x = 2.0 * (
+                            np.einsum("bij,bij->b", s0.real, s1.real)
+                            + np.einsum("bij,bij->b", s0.imag, s1.imag)
+                        )
+                        result[:, spec.x_cols] += val_x[:, None] * spec.x_weights[None, :]
+                    if spec.y_cols is not None and spec.y_weights is not None:
+                        val_y = 2.0 * (
+                            np.einsum("bij,bij->b", s0.real, s1.imag)
+                            - np.einsum("bij,bij->b", s0.imag, s1.real)
+                        )
+                        result[:, spec.y_cols] += val_y[:, None] * spec.y_weights[None, :]
+
+                # 2. Zero-copy strided 2-qubit XX/YY/XY/YX expectations
+                for spec2 in plan.xyz_strided_2q:
+                    q0, q1 = spec2.q0, spec2.q1
+                    if q1 == q0 + 1:
+                        v2 = state.reshape(rows, 1 << q0, 4, 1 << (n - 2 - q0))
+                        s00, s01, s10, s11 = (
+                            v2[:, :, 0, :],
+                            v2[:, :, 1, :],
+                            v2[:, :, 2, :],
+                            v2[:, :, 3, :],
+                        )
+                        sub = "bij,bij->b"
+                    else:
+                        v2 = state.reshape(
+                            rows, 1 << q0, 2, 1 << (q1 - q0 - 1), 2, 1 << (n - 1 - q1)
+                        )
+                        s00 = v2[:, :, 0, :, 0, :]
+                        s01 = v2[:, :, 0, :, 1, :]
+                        s10 = v2[:, :, 1, :, 0, :]
+                        s11 = v2[:, :, 1, :, 1, :]
+                        sub = "bijk,bijk->b"
+
+                    if spec2.xx_cols is not None or spec2.yy_cols is not None:
+                        r03 = np.einsum(sub, s00.real, s11.real) + np.einsum(
+                            sub, s00.imag, s11.imag
+                        )
+                        r12 = np.einsum(sub, s01.real, s10.real) + np.einsum(
+                            sub, s01.imag, s10.imag
+                        )
+                        if spec2.xx_cols is not None and spec2.xx_weights is not None:
+                            val_xx = 2.0 * (r03 + r12)
+                            result[:, spec2.xx_cols] += val_xx[:, None] * spec2.xx_weights[None, :]
+                        if spec2.yy_cols is not None and spec2.yy_weights is not None:
+                            val_yy = 2.0 * (r12 - r03)
+                            result[:, spec2.yy_cols] += val_yy[:, None] * spec2.yy_weights[None, :]
+
+                    if spec2.xy_cols is not None or spec2.yx_cols is not None:
+                        i03 = np.einsum(sub, s00.real, s11.imag) - np.einsum(
+                            sub, s00.imag, s11.real
+                        )
+                        i12 = np.einsum(sub, s01.real, s10.imag) - np.einsum(
+                            sub, s01.imag, s10.real
+                        )
+                        if spec2.xy_cols is not None and spec2.xy_weights is not None:
+                            val_xy = 2.0 * (i03 - i12)
+                            result[:, spec2.xy_cols] += val_xy[:, None] * spec2.xy_weights[None, :]
+                        if spec2.yx_cols is not None and spec2.yx_weights is not None:
+                            val_yx = 2.0 * (i03 + i12)
+                            result[:, spec2.yx_cols] += val_yx[:, None] * spec2.yx_weights[None, :]
+
+                # 3. General flip-grouped multi-qubit XYZ expectations
+                if plan.xyz_flip_groups is not None:
+                    for grp in plan.xyz_flip_groups:
+                        sa = state[:, grp.idx_a]
+                        sb = state[:, grp.idx_b]
+                        if grp.weights_re is not None and grp.weights_im is not None:
+                            prod = np.conj(sb) * sa
+                            assert grp.cols_re is not None and grp.cols_im is not None
+                            result[:, grp.cols_re] += prod.real @ grp.weights_re
+                            result[:, grp.cols_im] += prod.imag @ grp.weights_im
+                        elif grp.weights_re is not None:
+                            assert grp.cols_re is not None
+                            prod_re = sa.real * sb.real + sa.imag * sb.imag
+                            result[:, grp.cols_re] += prod_re @ grp.weights_re
+                        elif grp.weights_im is not None:
+                            assert grp.cols_im is not None
+                            prod_im = sa.imag * sb.real - sa.real * sb.imag
+                            result[:, grp.cols_im] += prod_im @ grp.weights_im
+
+                # 4. Large-qubit tiled fallback if plan table budget was exceeded
+                if plan.xyz_fallback_indices:
+                    assert plan.xyz_weights is not None
+                    for idx in plan.xyz_fallback_indices:
+                        val = np.asarray(
+                            _numpy_pauli_expectation(state, plan.xyz_words[idx]), dtype=np.float64
+                        )
+                        cols, wts = _active_col_weights(plan.xyz_weights[idx])
+                        if cols is not None and wts is not None:
+                            result[:, cols] += val[:, None] * wts[None, :]
+
+        return result[:, 0] if plan.single else result
 
     def run_batch(
         self,
         circuit: Circuit,
-        bindings_list: Sequence[Mapping[str, object]] | None,
+        bindings_list: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
         *,
         observables=None,
     ) -> np.ndarray:
@@ -729,6 +1652,7 @@ class HPCBatchSimulator:
 
         batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
         blocks = self._get_fused_blocks(circuit)
+        obs_plan = self._get_observable_plan(observables, n) if observables is not None else None
 
         chunk = (
             batch_size
@@ -737,20 +1661,106 @@ class HPCBatchSimulator:
         )
         if chunk == batch_size:
             state = self._run_chunk(circuit, blocks, col_dict, batch_size)
-            if observables is None:
+            if obs_plan is None:
                 return state.copy() if self.config.reuse_buffers else state
-            return self._compute_expectations(state, observables, n)
+            return self._compute_expectations(state, observables, n, plan=obs_plan)
 
         outputs = []
         for start in range(0, batch_size, chunk):
             end = min(batch_size, start + chunk)
             sub_cols = {k: v[start:end] for k, v in col_dict.items()}
             state = self._run_chunk(circuit, blocks, sub_cols, end - start)
-            if observables is None:
+            if obs_plan is None:
                 outputs.append(state.copy() if self.config.reuse_buffers else state)
             else:
-                outputs.append(self._compute_expectations(state, observables, n))
+                outputs.append(self._compute_expectations(state, observables, n, plan=obs_plan))
         return np.concatenate(outputs, axis=0)
+
+    def probabilities_batch(
+        self,
+        circuit: Circuit,
+        bindings_list: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
+    ) -> np.ndarray:
+        """Compute computational-basis probabilities of shape (batch_size, 2**n)."""
+        _require_circuit(circuit)
+        _require_unitary_circuit(circuit)
+        n = circuit.num_qubits
+        if n > self.config.max_qubits:
+            raise ValidationError(
+                f"Circuit has {n} qubits, exceeding max_qubits={self.config.max_qubits}."
+            )
+
+        batch_size, col_dict = _normalize_bindings_batch(circuit, bindings_list)
+        dim = 1 << n
+        if batch_size == 0:
+            return np.empty((0, dim), dtype=np.float64)
+
+        blocks = self._get_fused_blocks(circuit)
+        chunk = (
+            batch_size
+            if self.config.chunk_size is None
+            else min(batch_size, self.config.chunk_size)
+        )
+        if chunk == batch_size:
+            state = self._run_chunk(circuit, blocks, col_dict, batch_size)
+            return state.real * state.real + state.imag * state.imag
+
+        out = np.empty((batch_size, dim), dtype=np.float64)
+        for start in range(0, batch_size, chunk):
+            end = min(batch_size, start + chunk)
+            sub_cols = {k: v[start:end] for k, v in col_dict.items()}
+            state = self._run_chunk(circuit, blocks, sub_cols, end - start)
+            np.multiply(state.real, state.real, out=out[start:end])
+            out[start:end] += state.imag * state.imag
+        return out
+
+    def sample_batch(
+        self,
+        circuit: Circuit,
+        bindings_list: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
+        *,
+        shots: int = 1024,
+        seed: int | np.random.Generator | None = None,
+        return_counts: bool = False,
+    ) -> np.ndarray | list[dict[str, int]]:
+        """Draw batched measurement shots via vectorized inverse-CDF sampling.
+
+        Returns an int64 array of shape (batch_size, shots) with outcome indices in
+        [0, 2**n - 1], or a list of bitstring count dicts when return_counts=True.
+        """
+        if not isinstance(shots, int) or isinstance(shots, bool) or shots < 1:
+            raise ValidationError("shots must be a positive integer.")
+
+        probs = self.probabilities_batch(circuit, bindings_list)
+        batch_size, dim = probs.shape
+        if batch_size == 0:
+            return [] if return_counts else np.empty((0, shots), dtype=np.int64)
+
+        rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
+        cdf = np.cumsum(probs, axis=-1)
+        row_totals = cdf[:, -1:]
+        safe_totals = np.where(row_totals > 0.0, row_totals, 1.0)
+        cdf /= safe_totals
+        cdf[:, -1] = 1.0
+
+        uniform = rng.random((batch_size, shots))
+        samples = np.empty((batch_size, shots), dtype=np.int64)
+        max_idx = dim - 1
+        for b in range(batch_size):
+            idx = np.searchsorted(cdf[b], uniform[b], side="right")
+            np.minimum(idx, max_idx, out=samples[b])
+
+        if not return_counts:
+            return samples
+
+        n = circuit.num_qubits
+        counts_list: list[dict[str, int]] = []
+        for b in range(batch_size):
+            uniq, cnts = np.unique(samples[b], return_counts=True)
+            counts_list.append(
+                {format(int(k), f"0{n}b"): int(v) for k, v in zip(uniq, cnts, strict=False)}
+            )
+        return counts_list
 
     def benchmark(self, circuit: Circuit, batch_size: int = 32) -> HPCBenchmarkReport:
         """Benchmark batched statevector execution and return HPCBenchmarkReport."""
@@ -862,7 +1872,7 @@ class HPCBatchSimulator:
                 np.copyto(target, state)
             _cpu_kernels.apply_four_qubit_batch(target, mat, *qubits, True)
             return target
-        return _apply_numpy_batched(state, mat, qubits, n)
+        return _apply_numpy_batched(state, mat, qubits, n, out=out_buf if valid_out else None)
 
     def _get_fixed_gate_and_inverse(self, op_name: str, op_matrix) -> tuple[np.ndarray, np.ndarray]:
         if op_matrix is None:
@@ -870,9 +1880,7 @@ class HPCBatchSimulator:
                 cached = self._fixed_gate_cache.get(op_name)
             if cached is not None:
                 return cached
-        matrix = _as_c128_contig(
-            np.asarray(_gate_matrix(op_name, [], self._ops, op_matrix), dtype=np.complex128)
-        )
+        matrix = _as_c128_contig(_numpy_gate_matrix(op_name, [], op_matrix))
         inverse = _as_c128_contig(matrix.conj().swapaxes(-1, -2))
         if op_matrix is None:
             with self._cache_lock:
@@ -936,7 +1944,7 @@ class HPCBatchSimulator:
     def vjp_batch(
         self,
         circuit: Circuit,
-        bindings_list: Sequence[Mapping[str, object]] | None,
+        bindings_list: Sequence[Mapping[str, object]] | Mapping[str, object] | None,
         observables,
         cotangents_list,
         *,
@@ -1003,6 +2011,11 @@ class HPCBatchSimulator:
         if batch_size == 0 or not any(derivatives):
             return result
 
+        first_param_op = next(i for i, d in enumerate(derivatives) if d)
+        active_ops = circuit.operations[first_param_op:]
+        active_derivs = derivatives[first_param_op:]
+        num_active_ops = len(active_ops)
+
         blocks = self._get_fused_blocks(circuit)
         ops = self._ops
         dim = 1 << n
@@ -1038,36 +2051,46 @@ class HPCBatchSimulator:
             np.copyto(state, fwd_state)
             costate = _as_c128_contig(_costate(state, obs, sub_cot))
 
-            # Reverse adjoint sweep reusing scratch buffers and in-place C99 kernels
-            for op, angles in zip(reversed(circuit.operations), reversed(derivatives), strict=True):
+            # Reverse adjoint sweep stopping at the earliest differentiated operation
+            for rev_step, (op, angles) in enumerate(
+                zip(reversed(active_ops), reversed(active_derivs), strict=True)
+            ):
                 op_name = op.name
                 if op_name == "barrier":
                     continue
+                is_last_rev = rev_step == num_active_ops - 1
 
                 if not op.params:
-                    if op_name == "cz" and self._has_cz and not angles:
-                        m0 = 1 << (n - 1 - op.qubits[0])
-                        m1 = 1 << (n - 1 - op.qubits[1])
-                        _cpu_kernels.apply_cz(state, m0, m1, True)
-                        _cpu_kernels.apply_cz(costate, m0, m1, True)
+                    if op_name == "cz" and not angles:
+                        if self._has_cz:
+                            m0 = 1 << (n - 1 - op.qubits[0])
+                            m1 = 1 << (n - 1 - op.qubits[1])
+                            _cpu_kernels.apply_cz(state, m0, m1, True)
+                            if not is_last_rev:
+                                _cpu_kernels.apply_cz(costate, m0, m1, True)
+                        else:
+                            _apply_cz_inplace_numpy(state, op.qubits[0], op.qubits[1], n)
+                            if not is_last_rev:
+                                _apply_cz_inplace_numpy(costate, op.qubits[0], op.qubits[1], n)
                         continue
                     matrix, inverse = self._get_fixed_gate_and_inverse(op_name, op.matrix)
                     params = ()
                 else:
                     params = [p.evaluate(sub_cols) for p in op.params]
-                    if op_name == "rz" and self._has_rz:
+                    if op_name == "rz":
                         ang = params[0]
                         neg_ang = (
                             -float(ang)
                             if np.ndim(ang) == 0
                             else _as_f64_contig(-np.asarray(ang, dtype=np.float64))
                         )
-                        m0 = 1 << (n - 1 - op.qubits[0])
-                        _cpu_kernels.apply_rz(state, m0, neg_ang, True)
+                        if self._has_rz:
+                            m0 = 1 << (n - 1 - op.qubits[0])
+                            _cpu_kernels.apply_rz(state, m0, neg_ang, True)
+                        else:
+                            _apply_rz_inplace_numpy(state, op.qubits[0], neg_ang, n)
                         if angles:
-                            matrix = np.asarray(
-                                _gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128
-                            )
+                            matrix = _numpy_gate_matrix(op_name, params, op.matrix)
                             local_grad = matrix_cotangent(state, costate, op.qubits, n, ops).conj()
                             for index, coefficients in angles:
                                 deriv = _derivative_matrix(op_name, params, index, matrix)
@@ -1078,22 +2101,27 @@ class HPCBatchSimulator:
                                     result[row_sel, pos] += local * np.asarray(
                                         coeff_expr.evaluate(sub_cols), dtype=np.float64
                                     )
-                        _cpu_kernels.apply_rz(costate, m0, neg_ang, True)
+                        if not is_last_rev:
+                            if self._has_rz:
+                                _cpu_kernels.apply_rz(costate, m0, neg_ang, True)
+                            else:
+                                _apply_rz_inplace_numpy(costate, op.qubits[0], neg_ang, n)
                         continue
-                    if op_name == "rzz" and self._has_rzz:
+                    if op_name == "rzz":
                         ang = params[0]
                         neg_ang = (
                             -float(ang)
                             if np.ndim(ang) == 0
                             else _as_f64_contig(-np.asarray(ang, dtype=np.float64))
                         )
-                        m0 = 1 << (n - 1 - op.qubits[0])
-                        m1 = 1 << (n - 1 - op.qubits[1])
-                        _cpu_kernels.apply_rzz(state, m0, m1, neg_ang, True)
+                        if self._has_rzz:
+                            m0 = 1 << (n - 1 - op.qubits[0])
+                            m1 = 1 << (n - 1 - op.qubits[1])
+                            _cpu_kernels.apply_rzz(state, m0, m1, neg_ang, True)
+                        else:
+                            _apply_rzz_inplace_numpy(state, op.qubits[0], op.qubits[1], neg_ang, n)
                         if angles:
-                            matrix = np.asarray(
-                                _gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128
-                            )
+                            matrix = _numpy_gate_matrix(op_name, params, op.matrix)
                             local_grad = matrix_cotangent(state, costate, op.qubits, n, ops).conj()
                             for index, coefficients in angles:
                                 deriv = _derivative_matrix(op_name, params, index, matrix)
@@ -1104,12 +2132,16 @@ class HPCBatchSimulator:
                                     result[row_sel, pos] += local * np.asarray(
                                         coeff_expr.evaluate(sub_cols), dtype=np.float64
                                     )
-                        _cpu_kernels.apply_rzz(costate, m0, m1, neg_ang, True)
+                        if not is_last_rev:
+                            if self._has_rzz:
+                                _cpu_kernels.apply_rzz(costate, m0, m1, neg_ang, True)
+                            else:
+                                _apply_rzz_inplace_numpy(
+                                    costate, op.qubits[0], op.qubits[1], neg_ang, n
+                                )
                         continue
 
-                    matrix = np.asarray(
-                        _gate_matrix(op_name, params, ops, op.matrix), dtype=np.complex128
-                    )
+                    matrix = _numpy_gate_matrix(op_name, params, op.matrix)
                     inverse = _as_c128_contig(matrix.conj().swapaxes(-1, -2))
                     if inverse.ndim == 3 and inverse.shape[0] == 1:
                         inverse = _as_c128_contig(inverse[0])
@@ -1132,13 +2164,14 @@ class HPCBatchSimulator:
                                 coeff_expr.evaluate(sub_cols), dtype=np.float64
                             )
 
-                next_costate = self._apply_op_batched(
-                    costate, inverse, op.qubits, n, out_buf=scratch, in_place=True
-                )
-                if next_costate is scratch:
-                    costate, scratch = scratch, costate
-                else:
-                    costate = next_costate
+                if not is_last_rev:
+                    next_costate = self._apply_op_batched(
+                        costate, inverse, op.qubits, n, out_buf=scratch, in_place=True
+                    )
+                    if next_costate is scratch:
+                        costate, scratch = scratch, costate
+                    else:
+                        costate = next_costate
 
         if not np.isfinite(result).all():
             raise ValidationError("HPCBatchSimulator VJP derivatives exceed finite real precision.")

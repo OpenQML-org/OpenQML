@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 import threading
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -85,6 +87,12 @@ _FIXED_DIAG = {
     for _k in ("z", "s", "sdg", "t", "tdg", "cz")
 }
 for _v in _FIXED_DIAG.values():
+    _v.flags.writeable = False
+_SMALL_EYES = {
+    2: np.eye(2, dtype=np.complex128),
+    4: np.eye(4, dtype=np.complex128),
+}
+for _v in _SMALL_EYES.values():
     _v.flags.writeable = False
 _SEPARATED_2Q_SELECTORS = tuple(
     (..., slice(None), first, slice(None), second, slice(None))
@@ -595,9 +603,11 @@ def _apply_numpy(state, matrix, qubits, num_qubits, *, out=None):
             result, matrix, qubits[0], qubits[1], qubits[2], qubits[3], True
         )
         return result
-    if n_q in (1, 2):
+    if n_q in (1, 2, 3, 4):
         batch_shape = state.shape[:-1]
         dtype = state.dtype if state.dtype == matrix.dtype else np.result_type(state, matrix)
+        if kernel.policy.max_memory_mb is not None:
+            kernel._workspace((state, matrix), state.shape)
         if (
             out is not None
             and out.shape == state.shape
@@ -610,61 +620,126 @@ def _apply_numpy(state, matrix, qubits, num_qubits, *, out=None):
             result = out
         else:
             result = np.empty(state.shape, dtype=dtype)
-        if n_q == 1:
-            q0 = qubits[0]
-            grouped = batch_shape + (1 << q0, 2, 1 << (num_qubits - 1 - q0))
-            kernel.matmul(
-                matrix[..., None, :, :], state.reshape(grouped), out=result.reshape(grouped)
-            )
-            return result
-        q0, q1 = qubits
-        if q0 > q1:
-            q0, q1 = q1, q0
+        if n_q > 1 and any(qubits[i] > qubits[i + 1] for i in range(n_q - 1)):
+            sorted_qubits = tuple(sorted(qubits))
+            order = tuple(qubits.index(w) for w in sorted_qubits)
             rank = matrix.ndim - 2
-            local = matrix.reshape(matrix.shape[:-2] + (2, 2, 2, 2))
-            matrix = local.transpose(
-                tuple(range(rank)) + (rank + 1, rank, rank + 3, rank + 2)
-            ).reshape(matrix.shape)
-        if q1 == q0 + 1:
-            grouped = batch_shape + (1 << q0, 4, 1 << (num_qubits - 1 - q1))
-            kernel.matmul(
-                matrix[..., None, :, :], state.reshape(grouped), out=result.reshape(grouped)
+            perm = (
+                tuple(range(rank))
+                + tuple(rank + p for p in order)
+                + tuple(rank + n_q + p for p in order)
             )
+            matrix = np.ascontiguousarray(
+                matrix.reshape(matrix.shape[:-2] + (2,) * (2 * n_q))
+                .transpose(perm)
+                .reshape(matrix.shape)
+            )
+            qubits = sorted_qubits
+        q0 = qubits[0]
+        _mm = (
+            kernel.matmul
+            if ("matmul" in kernel.__dict__ or kernel.policy.max_memory_mb is not None)
+            else np.matmul
+        )
+        if n_q == 1 or qubits[-1] - q0 + 1 == n_q:
+            left = 1 << q0
+            dim = 1 << n_q
+            right = 1 << (num_qubits - n_q - q0)
+            if left == 1:
+                shape_2d = batch_shape + (dim, right)
+                _mm(matrix, state.reshape(shape_2d), out=result.reshape(shape_2d))
+            elif right == 1:
+                shape_2d = batch_shape + (left, dim)
+                mat_t = np.ascontiguousarray(matrix.swapaxes(-1, -2))
+                _mm(state.reshape(shape_2d), mat_t, out=result.reshape(shape_2d))
+            elif (
+                matrix.ndim == 2
+                and state.dtype == matrix.dtype == np.dtype("complex128")
+                and ((right == 2 and dim <= 8) or (right == 4 and dim == 4))
+            ):
+                eff_dim = dim * right
+                shape_2d = batch_shape + (left, eff_dim)
+                mk = np.kron(matrix.T, _SMALL_EYES[right])
+                _mm(state.reshape(shape_2d), mk, out=result.reshape(shape_2d))
+            elif right == 2 and dim == 16 and matrix.ndim == 2 and state.size >= 65_536:
+                s3 = state.reshape(batch_shape + (left, 16, 2))
+                tmp = np.ascontiguousarray(s3.swapaxes(-1, -2)).reshape(
+                    batch_shape + (left * 2, 16)
+                )
+                mat_t = np.ascontiguousarray(matrix.T)
+                evolved = _mm(tmp, mat_t).reshape(batch_shape + (left, 2, 16)).swapaxes(-1, -2)
+                np.copyto(result.reshape(batch_shape + (left, 16, 2)), evolved)
+            else:
+                grouped = batch_shape + (left, dim, right)
+                _mm(matrix[..., None, :, :], state.reshape(grouped), out=result.reshape(grouped))
             return result
-        shape = (1 << q0, 2, 1 << (q1 - q0 - 1), 2, 1 << (num_qubits - 1 - q1))
-        tensor = state.reshape(batch_shape + shape)
-        target = result.reshape(batch_shape + shape)
-        source = tuple(tensor[index] for index in _SEPARATED_2Q_SELECTORS)
-        scratch = None
-        scalar = matrix.ndim == 2
-        for row, index in enumerate(_SEPARATED_2Q_SELECTORS):
-            destination, first = target[index], True
-            for column, value in enumerate(source):
-                coefficient = matrix[..., row, column]
-                if scalar:
-                    if coefficient == 0:
+        if n_q == 2:
+            q1 = qubits[1]
+            shape = (1 << q0, 2, 1 << (q1 - q0 - 1), 2, 1 << (num_qubits - 1 - q1))
+            tensor = state.reshape(batch_shape + shape)
+            target = result.reshape(batch_shape + shape)
+            source = tuple(tensor[index] for index in _SEPARATED_2Q_SELECTORS)
+            scratch = None
+            scalar = matrix.ndim == 2
+            for row, index in enumerate(_SEPARATED_2Q_SELECTORS):
+                destination, first = target[index], True
+                for column, value in enumerate(source):
+                    coefficient = matrix[..., row, column]
+                    if scalar:
+                        if coefficient == 0:
+                            continue
+                    elif not np.any(coefficient):
                         continue
-                elif not np.any(coefficient):
-                    continue
+                    if first:
+                        output = destination
+                    else:
+                        if scratch is None:
+                            scratch = np.empty(source[0].shape, dtype=result.dtype)
+                        output = scratch
+                    if scalar and coefficient == 1:
+                        np.copyto(output, value)
+                    elif scalar and coefficient == -1:
+                        np.negative(value, out=output)
+                    else:
+                        coefficient = coefficient.reshape(coefficient.shape + (1, 1, 1))
+                        np.multiply(value, coefficient, out=output)
+                    if not first:
+                        np.add(destination, scratch, out=destination)
+                    first = False
                 if first:
-                    output = destination
-                else:
-                    if scratch is None:
-                        scratch = np.empty(source[0].shape, dtype=result.dtype)
-                    output = scratch
-                if scalar and coefficient == 1:
-                    np.copyto(output, value)
-                elif scalar and coefficient == -1:
-                    np.negative(value, out=output)
-                else:
-                    coefficient = coefficient.reshape(coefficient.shape + (1, 1, 1))
-                    np.multiply(value, coefficient, out=output)
-                if not first:
-                    np.add(destination, scratch, out=destination)
-                first = False
-            if first:
-                destination.fill(0)
-        return result
+                    destination.fill(0)
+            return result
+        if state.nbytes <= (1 << 20) and (
+            kernel.policy.max_memory_mb is None
+            or 4 * state.nbytes <= kernel._prepare_budget().max_bytes
+        ):
+            dim = 1 << n_q
+            rank = len(batch_shape)
+            local_dims = []
+            active_axes = []
+            prev = 0
+            for q in qubits:
+                if q > prev:
+                    local_dims.append(1 << (q - prev))
+                active_axes.append(rank + len(local_dims))
+                local_dims.append(2)
+                prev = q + 1
+            if prev < num_qubits:
+                local_dims.append(1 << (num_qubits - prev))
+            dims = batch_shape + tuple(local_dims)
+            active_set = set(active_axes)
+            spec_axes = [i for i in range(rank, len(dims)) if i not in active_set]
+            perm = tuple(range(rank)) + tuple(active_axes) + tuple(spec_axes)
+            inv = [0] * len(dims)
+            for i, p in enumerate(perm):
+                inv[p] = i
+            transposed = np.ascontiguousarray(state.reshape(dims).transpose(perm))
+            transposed_2d = transposed.reshape(batch_shape + (dim, -1))
+            evolved_2d = np.empty(transposed_2d.shape, dtype=dtype)
+            _mm(matrix, transposed_2d, out=evolved_2d)
+            evolved = evolved_2d.reshape(tuple(dims[p] for p in perm))
+            np.copyto(result.reshape(dims), evolved.transpose(inv))
+            return result
     dimension = 1 << len(qubits)
     columns = 1 << (num_qubits - len(qubits))
     batch = max(1, state.size // state.shape[-1])
@@ -677,7 +752,18 @@ def _apply_numpy(state, matrix, qubits, num_qubits, *, out=None):
         ((local >> (len(qubits) - 1 - i)) & 1) << (num_qubits - 1 - q) for i, q in enumerate(qubits)
     )
     positions = sorted(num_qubits - 1 - q for q in qubits)
-    result = np.empty(state.shape, dtype=dtype)
+    if (
+        out is not None
+        and out.shape == state.shape
+        and out.dtype == dtype
+        and out.flags.c_contiguous
+        and out.flags.writeable
+        and not np.shares_memory(out, state)
+        and not np.shares_memory(out, matrix)
+    ):
+        result = out
+    else:
+        result = np.empty(state.shape, dtype=dtype)
     block = np.empty(state.shape[:-1] + (dimension, tile), dtype=state.dtype)
     evolved = np.empty(state.shape[:-1] + (dimension, tile), dtype=dtype)
     indices = np.empty((dimension, tile), dtype=np.intp)
@@ -694,6 +780,57 @@ def _apply_numpy(state, matrix, qubits, num_qubits, *, out=None):
         np.take(state, selected, axis=-1, out=block[..., :size], mode="clip")
         get_compute_kernel().matmul(matrix, block[..., :size], out=evolved[..., :size])
         result[..., selected] = evolved[..., :size]
+    return result
+
+
+def _apply_diagonal_numpy(state, diag, qubits, num_qubits, *, out=None, in_place=False):
+    """Apply a diagonal local operator without a full D x D matrix product."""
+    batch_shape = state.shape[:-1]
+    n_q = len(qubits)
+    dtype = state.dtype if state.dtype == diag.dtype else np.result_type(state, diag)
+    if in_place and state.dtype == dtype and state.flags.writeable and state.flags.c_contiguous:
+        result = state
+    elif (
+        out is not None
+        and out.shape == state.shape
+        and out.dtype == dtype
+        and out.flags.c_contiguous
+        and out.flags.writeable
+        and not np.shares_memory(out, state)
+        and not np.shares_memory(out, diag)
+    ):
+        result = out
+    else:
+        result = np.empty(state.shape, dtype=dtype)
+    if n_q > 1 and any(qubits[i] > qubits[i + 1] for i in range(n_q - 1)):
+        sorted_qubits = tuple(sorted(qubits))
+        order = tuple(qubits.index(w) for w in sorted_qubits)
+        rank = diag.ndim - 1
+        perm = tuple(range(rank)) + tuple(rank + p for p in order)
+        diag = diag.reshape(diag.shape[:-1] + (2,) * n_q).transpose(perm).reshape(diag.shape)
+        qubits = sorted_qubits
+    q0 = qubits[0]
+    if n_q == 1 or qubits[-1] - q0 + 1 == n_q:
+        grouped = batch_shape + (1 << q0, 1 << n_q, 1 << (num_qubits - n_q - q0))
+        d_view = diag.reshape(diag.shape[:-1] + (1, 1 << n_q, 1))
+        np.multiply(state.reshape(grouped), d_view, out=result.reshape(grouped))
+        return result
+    dims = []
+    d_dims = []
+    prev = 0
+    for q in qubits:
+        if q > prev:
+            dims.append(1 << (q - prev))
+            d_dims.append(1)
+        dims.append(2)
+        d_dims.append(2)
+        prev = q + 1
+    if prev < num_qubits:
+        dims.append(1 << (num_qubits - prev))
+        d_dims.append(1)
+    s_shape = batch_shape + tuple(dims)
+    d_view = diag.reshape(diag.shape[:-1] + tuple(d_dims))
+    np.multiply(state.reshape(s_shape), d_view, out=result.reshape(s_shape))
     return result
 
 
@@ -722,7 +859,7 @@ _DEFAULT_APPLY_MATRIX = _apply_matrix
 
 def _apply_matrix_portable(state, matrix, qubits, num_qubits, ops):
     if ops.backend == "numpy" and (
-        len(qubits) <= 2 or (state.size >= 65_536 and tuple(qubits) != tuple(range(len(qubits))))
+        len(qubits) <= 4 or (state.size >= 65_536 and tuple(qubits) != tuple(range(len(qubits))))
     ):
         return _apply_numpy(state, matrix, qubits, num_qubits)
     batch_shape = tuple(state.shape[:-1])
@@ -898,6 +1035,20 @@ _FUSED_MULTIQ_CACHE_LOCK = threading.Lock()
 def _cached_multiq_groups(operations, num_qubits: int, max_qubits: int):
     from ._fusion import fuse_circuit_gates
 
+    if isinstance(operations, tuple):
+        _, groups = get_compute_kernel().plan(
+            "multiq-fusion",
+            (id(operations), num_qubits, max_qubits),
+            lambda: (
+                operations,
+                tuple(
+                    fuse_circuit_gates(
+                        operations, num_qubits, max_qubits=max_qubits, fold_constants=True
+                    )
+                ),
+            ),
+        )
+        return groups
     try:
         key = (tuple(operations), num_qubits, max_qubits)
         with _FUSED_MULTIQ_CACHE_LOCK:
@@ -949,24 +1100,26 @@ def _constant_cpu_tape(groups):
 
 
 def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, apply_matrix=None):
-    from ._device_ops import apply_device_diagonal, supports_device_kernel
     from ._fusion import DiagonalGroup, FixedMatrix, embed_native, embed_numpy_nd, fusion_program
 
     kernel = get_compute_kernel()
     apply_matrix = _apply_matrix if apply_matrix is None else apply_matrix
     budget = kernel._prepare_budget(max_memory_mb)
-    resident_phases = (
+    apply_device_diagonal = None
+    resident_phases = False
+    if (
         ops.backend == "torch"
         and ops.device.type == "cuda"
         and not _torch_compiling()
         and state.numel() >= 16_384
-        and supports_device_kernel(state, None, ops.xp)
-        and all(
+    ):
+        from ._device_ops import apply_device_diagonal, supports_device_kernel
+
+        resident_phases = supports_device_kernel(state, None, ops.xp) and all(
             not isinstance(value, ops.xp.Tensor)
             or ops.xp.autograd.forward_ad.unpack_dual(value).tangent is None
             for value in bindings.values()
         )
-    )
     has_c_tape = (
         ops.backend == "numpy"
         and _cpu_kernels is not None
@@ -975,17 +1128,21 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
     use_4q_fusion = (
         not has_c_tape
         and ops.backend == "numpy"
-        and _cpu_kernels is not None
-        and hasattr(_cpu_kernels, "apply_four_qubit_batch")
         and num_qubits >= 12
+        and (_cpu_kernels is None or hasattr(_cpu_kernels, "apply_four_qubit_batch"))
     )
     use_3q_fusion = (
         not has_c_tape
         and not use_4q_fusion
         and ops.backend == "numpy"
-        and _cpu_kernels is not None
-        and hasattr(_cpu_kernels, "apply_three_qubit_batch")
-        and num_qubits >= 10
+        and (
+            (_cpu_kernels is None and num_qubits >= 8)
+            or (
+                _cpu_kernels is not None
+                and hasattr(_cpu_kernels, "apply_three_qubit_batch")
+                and num_qubits >= 10
+            )
+        )
     )
     max_group_qubits = 4 if use_4q_fusion else (3 if use_3q_fusion else 2)
     if use_4q_fusion or use_3q_fusion:
@@ -1117,11 +1274,16 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
                     if is_numpy
                     else embed_native(matrix, piece.qubits, group.qubits, ops)
                 )
-            combined = (
-                matrix
-                if combined is None
-                else (kernel.matmul(matrix, combined) if is_numpy else ops.matmul(matrix, combined))
-            )
+            if combined is None:
+                combined = matrix
+            elif is_numpy:
+                combined = (
+                    kernel.matmul(matrix, combined)
+                    if kernel.policy.max_memory_mb is not None
+                    else (matrix @ combined)
+                )
+            else:
+                combined = ops.matmul(matrix, combined)
         n_gq = len(group.qubits)
         if (
             use_c_tape
@@ -1167,7 +1329,31 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
                     True,
                 )
                 continue
-        if can_reuse and n_gq <= 4:
+        if (
+            can_reuse
+            and _cpu_kernels is None
+            and n_gq <= 4
+            and getattr(group, "is_diagonal", False)
+            and (combined.ndim == 2 or combined.shape[:-2] == state.shape[:-1])
+        ):
+            diag = np.diagonal(combined, axis1=-2, axis2=-1)
+            next_state = _apply_diagonal_numpy(
+                state,
+                diag,
+                group.qubits,
+                num_qubits,
+                out=spare_buf,
+                in_place=(state is not orig_state),
+            )
+            if (
+                state is not orig_state
+                and state is not next_state
+                and state.flags.writeable
+                and state.flags.c_contiguous
+            ):
+                spare_buf = state
+            state = next_state
+        elif can_reuse and n_gq <= 4:
             next_state = _apply_numpy(state, combined, group.qubits, num_qubits, out=spare_buf)
             if (
                 state is not orig_state
@@ -1324,6 +1510,48 @@ def statevector(
                 "External backends do not support a native autodiff tensor context."
             )
         policy = get_backend(backend)
+        if (
+            type(policy) is CostAwareBackend
+            and policy is get_backend("auto")
+            and sys.platform == "linux"
+            and "torch" not in sys.modules
+            and "openqml.sim._cuda" not in sys.modules
+            and not (
+                os.path.exists("/dev/nvidiactl")
+                or os.path.exists("/dev/nvidia0")
+                or os.path.exists("/dev/dxg")
+            )
+        ):
+            from ..ir.core import UNITARY_GATES
+            from ..runtime import backends as _rt_backends
+            from ..runtime.backends import _LocalBackend
+
+            has_hw_candidate = any(
+                getattr(b, "capabilities", None) is not None
+                and b.capabilities.device_type in {"QPU", "GPU"}
+                for b in _rt_backends._REGISTRY.values()
+            )
+            numpy_dev = get_backend("numpy")
+            if (
+                not has_hw_candidate
+                and type(numpy_dev) is _LocalBackend
+                and numpy_dev.capabilities.gates == UNITARY_GATES
+                and (max_qubits is None or circuit.num_qubits <= max_qubits)
+                and all(op.name in UNITARY_GATES for op in circuit.operations)
+            ):
+                budget = get_compute_kernel()._prepare_budget(max_memory_mb)
+                bind_map = {} if bindings is None else bindings
+                is_batched = batch_shape is not None or any(np.ndim(v) for v in bind_map.values())
+                if not is_batched and 64 * (1 << circuit.num_qubits) <= budget.max_bytes:
+                    return statevector(
+                        circuit,
+                        bindings,
+                        backend="numpy",
+                        max_qubits=max_qubits,
+                        max_memory_mb=max_memory_mb,
+                        batch_shape=batch_shape,
+                        fusion=fusion,
+                    )
         if type(policy) is AdaptiveBackend:
             return statevector(
                 circuit,
@@ -1596,21 +1824,44 @@ def _numpy_pauli_expectation(state, paulis):
         out = np.empty(state.shape[:-1] + (1,), dtype=np.float64)
         _cpu_kernels.pauli_expectation_batch(state, flips, signs, y_cnt, out, True)
         return out[..., 0]
-    pivot = 1 << (flip.bit_length() - 1) if flip else 0
-    count = state.shape[-1] // (2 if flip else 1)
+    if flip == 0:
+        if sign == 0:
+            return np.sum(state.real * state.real + state.imag * state.imag, axis=-1)
+        if sign.bit_count() == 1:
+            n_q = len(paulis)
+            wire = n_q - sign.bit_length()
+            view = state.reshape(state.shape[:-1] + (1 << wire, 2, 1 << (n_q - 1 - wire)))
+            s0 = view[..., 0, :]
+            s1 = view[..., 1, :]
+            p0 = np.sum(s0.real * s0.real + s0.imag * s0.imag, axis=(-2, -1))
+            p1 = np.sum(s1.real * s1.real + s1.imag * s1.imag, axis=(-2, -1))
+            return p0 - p1
+        count = state.shape[-1]
+        rows = max(1, math.prod(state.shape[:-1]))
+        tile = max(1, min(count, (1 << 20) // (32 * rows + 32)))
+        result = np.zeros(state.shape[:-1], dtype=state.real.dtype)
+        for start in range(0, count, tile):
+            end = min(count, start + tile)
+            s = state[..., start:end]
+            probs = s.real * s.real + s.imag * s.imag
+            index = np.arange(start, end, dtype=np.int64)
+            weights = np.where(_numpy_parity(index, sign), -1.0, 1.0)
+            result += np.matmul(probs, weights)
+        return result
+    pivot = 1 << (flip.bit_length() - 1)
+    count = state.shape[-1] // 2
     rows = max(1, math.prod(state.shape[:-1]))
     tile = max(1, min(count, (1 << 20) // (64 * rows + 48)))
     y = paulis.count("Y")
-    scale = (2 if flip else 1) * (-1 if y & 2 else 1)
+    scale = 2 * (-1 if y & 2 else 1)
     result = np.zeros(state.shape[:-1], dtype=state.real.dtype)
     for start in range(0, count, tile):
         index = np.arange(start, min(count, start + tile), dtype=np.int64)
-        if pivot:
-            index = ((index & -pivot) << 1) | (index & (pivot - 1))
+        index = ((index & -pivot) << 1) | (index & (pivot - 1))
         product = np.conj(state[..., index ^ flip]) * state[..., index]
         component = -product.imag if y & 1 else product.real
         weights = np.where(_numpy_parity(index, sign), -scale, scale)
-        result += np.einsum("...i,i->...", component, weights)
+        result += np.matmul(component, weights)
     return result
 
 
@@ -1651,17 +1902,19 @@ def _pauli_expectation(state, paulis, num_qubits, ops):
 
 
 def _expectations_from_state(state, observables, num_qubits, ops):
-    from ._device_ops import supports_device_kernel
     from ._readouts import _evaluate_readouts, _grouped_pauli_readouts
 
-    use_groups = (
+    use_groups = False
+    if (
         ops.backend == "torch"
         and num_qubits >= 8
         and not _torch_compiling()
         and state.is_cuda
         and state.numel() >= 16_384
-        and supports_device_kernel(state, None, ops.xp)
-    )
+    ):
+        from ._device_ops import supports_device_kernel
+
+        use_groups = supports_device_kernel(state, None, ops.xp)
     use_cpu_z = (
         ops.backend == "numpy"
         and _cpu_kernels is not None

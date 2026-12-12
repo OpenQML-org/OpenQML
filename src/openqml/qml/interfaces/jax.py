@@ -310,10 +310,11 @@ class QuantumLayer(LayerSpecMixin):
         """
         Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(N_w, N_w)``.
         """
-        weights = jnp.asarray(weights)
-        jac = self.jacobian(weights, inputs)
-        n_out = math.prod(jac.shape[: jac.ndim - weights.ndim])
-        j_flat = jac.reshape(n_out, weights.size)
+        w = jnp.asarray(weights)
+        jac = self.jacobian(w, inputs)
+        n_w = int(w.size)
+        n_out = math.prod(jac.shape[: jac.ndim - w.ndim])
+        j_flat = jac.reshape(n_out, n_w)
         g_mat = j_flat.T @ j_flat
         return 0.5 * (g_mat + g_mat.T)
 

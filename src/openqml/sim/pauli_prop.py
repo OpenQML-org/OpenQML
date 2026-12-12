@@ -1,20 +1,643 @@
-"""Pauli-Propagation fast Heisenberg-picture expectation simulator (Rudolph et al., PRX Quantum
-2026).
+"""Bitwise Symplectic Pauli-Propagation Heisenberg-picture expectation simulator.
+
+Implements Sparse Pauli Dynamics / XOR-encoded binary symplectic algebra
+(Rudolph et al., PRX Quantum 2026; Begušić & Chan, PRX Quantum 6, 020302, 2025;
+Broers, Sun & Yunoki, 2025) over arbitrary-precision integer bitmask pairs
+``(x_mask, z_mask)`` scaling seamlessly to 100-1000+ qubits.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, Operation
-from ..ir.dla import _pauli_commutes, _pauli_key, _pauli_mul
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Expression, real
+
+_PAULI_TO_XZ: dict[str, tuple[int, int]] = {
+    "I": (0, 0),
+    "X": (1, 0),
+    "Y": (1, 1),
+    "Z": (0, 1),
+}
+
+# Verified 16-entry Heisenberg conjugation delta tables (dx0, dz0, dx1, dz1, sign)
+# indexed by (x0 << 3) | (z0 << 2) | (x1 << 1) | z1 for 2-qubit Cliffords.
+_CY_DELTA_TABLE: tuple[tuple[int, int, int, int, float], ...] = (
+    (0, 0, 0, 0, 1.0),
+    (0, 1, 0, 0, 1.0),
+    (0, 1, 0, 0, 1.0),
+    (0, 0, 0, 0, 1.0),
+    (0, 0, 0, 0, 1.0),
+    (0, 1, 0, 0, 1.0),
+    (0, 1, 0, 0, 1.0),
+    (0, 0, 0, 0, 1.0),
+    (0, 0, 1, 1, 1.0),
+    (0, 1, 1, 1, 1.0),
+    (0, 1, 1, 1, -1.0),
+    (0, 0, 1, 1, 1.0),
+    (0, 0, 1, 1, 1.0),
+    (0, 1, 1, 1, -1.0),
+    (0, 1, 1, 1, 1.0),
+    (0, 0, 1, 1, 1.0),
+)
+
+_ISWAP_DELTA_TABLE: tuple[tuple[int, int, int, int, float], ...] = (
+    (0, 0, 0, 0, 1.0),
+    (0, 1, 0, 1, 1.0),
+    (1, 1, 1, 1, -1.0),
+    (1, 0, 1, 0, 1.0),
+    (0, 1, 0, 1, 1.0),
+    (0, 0, 0, 0, 1.0),
+    (1, 0, 1, 0, -1.0),
+    (1, 1, 1, 1, 1.0),
+    (1, 1, 1, 1, -1.0),
+    (1, 0, 1, 0, -1.0),
+    (0, 0, 0, 0, 1.0),
+    (0, 1, 0, 1, 1.0),
+    (1, 0, 1, 0, 1.0),
+    (1, 1, 1, 1, 1.0),
+    (0, 1, 0, 1, 1.0),
+    (0, 0, 0, 0, 1.0),
+)
+
+_SUPPORTED_GATES: frozenset[str] = frozenset(
+    {
+        "id",
+        "barrier",
+        "x",
+        "y",
+        "z",
+        "h",
+        "s",
+        "sdg",
+        "t",
+        "tdg",
+        "sx",
+        "sxdg",
+        "rx",
+        "ry",
+        "rz",
+        "p",
+        "u",
+        "cx",
+        "cz",
+        "cy",
+        "swap",
+        "iswap",
+        "rxx",
+        "ryy",
+        "rzz",
+    }
+)
+
+
+def _pauli_key(label: str) -> tuple[int, int]:
+    """Pack an n-qubit Pauli string into symplectic (x_mask, z_mask) integers."""
+    x_mask = 0
+    z_mask = 0
+    for idx, ch in enumerate(label):
+        x, z = _PAULI_TO_XZ[ch]
+        if x:
+            x_mask |= 1 << idx
+        if z:
+            z_mask |= 1 << idx
+    return x_mask, z_mask
+
+
+def _build_2q_lut(
+    table: tuple[tuple[int, int, int, int, float], ...],
+    ba: int,
+    bb: int,
+) -> tuple[tuple[int, int, float], ...]:
+    """Precompute qubit-positioned (dx_mask, dz_mask, sign) lookup table for 2q Cliffords."""
+    return tuple(
+        (
+            (ba if dx0 else 0) | (bb if dx1 else 0),
+            (ba if dz0 else 0) | (bb if dz1 else 0),
+            sgn,
+        )
+        for dx0, dz0, dx1, dz1, sgn in table
+    )
+
+
+def _eval_angle(p: float | Expression, bindings: Mapping[str, float]) -> float:
+    if isinstance(p, Expression):
+        return real(p.evaluate(bindings))
+    return real(p)
+
+
+# ---------------------------------------------------------------------------
+# In-place O(1)-per-term bitwise symplectic Clifford kernels (zero branching)
+# ---------------------------------------------------------------------------
+
+
+def _cliff_x_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    for k, v in cur.items():
+        if k[1] & b:
+            cur[k] = -v
+
+
+def _cliff_z_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    for k, v in cur.items():
+        if k[0] & b:
+            cur[k] = -v
+
+
+def _cliff_y_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    for k, v in cur.items():
+        if (k[0] ^ k[1]) & b:
+            cur[k] = -v
+
+
+def _cliff_h_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        if (xm ^ zm) & b:
+            append((k, (xm ^ b, zm ^ b), v))
+        elif xm & b:
+            cur[k] = -v
+    if moved:
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        for _, new_k, v in moved:
+            cur[new_k] = v
+
+
+def _cliff_s_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        if xm & b:
+            append((k, (xm, zm ^ b), v if (zm & b) else -v))
+    if moved:
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+
+
+def _cliff_sdg_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        if xm & b:
+            append((k, (xm, zm ^ b), -v if (zm & b) else v))
+    if moved:
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+
+
+def _cliff_sx_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        if zm & b:
+            append((k, (xm ^ b, zm), -v if (xm & b) else v))
+    if moved:
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+
+
+def _cliff_sxdg_inplace(cur: dict[tuple[int, int], float], b: int) -> None:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        if zm & b:
+            append((k, (xm ^ b, zm), v if (xm & b) else -v))
+    if moved:
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+
+
+def _cliff_sy_inplace(cur: dict[tuple[int, int], float], b: int, positive: bool) -> None:
+    """Heisenberg R_Y(+-pi/2) conjugation: X <-> Z with sign."""
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    if positive:
+        for k, v in cur.items():
+            xm, zm = k
+            if (xm ^ zm) & b:
+                append((k, (xm ^ b, zm ^ b), v if (xm & b) else -v))
+    else:
+        for k, v in cur.items():
+            xm, zm = k
+            if (xm ^ zm) & b:
+                append((k, (xm ^ b, zm ^ b), -v if (xm & b) else v))
+    if moved:
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+
+
+def _cliff_swap_inplace(cur: dict[tuple[int, int], float], b_ab: int) -> None:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        dx = xm & b_ab
+        dz = zm & b_ab
+        fx = dx != 0 and dx != b_ab
+        fz = dz != 0 and dz != b_ab
+        if fx or fz:
+            append((k, (xm ^ b_ab if fx else xm, zm ^ b_ab if fz else zm), v))
+    if moved:
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        for _, new_k, v in moved:
+            cur[new_k] = v
+
+
+def _cliff_cx_inplace(cur: dict[tuple[int, int], float], bc: int, bt: int) -> list[tuple[int, int]]:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        xc = xm & bc
+        zt = zm & bt
+        if xc or zt:
+            n_xm = xm ^ bt if xc else xm
+            n_zm = zm ^ bc if zt else zm
+            if xc and zt and (bool(xm & bt) == bool(zm & bc)):
+                v = -v
+            append((k, (n_xm, n_zm), v))
+    if not moved:
+        return []
+    for old_k, _, _ in moved:
+        del cur[old_k]
+    touched: list[tuple[int, int]] = []
+    t_append = touched.append
+    for _, new_k, nv in moved:
+        cur[new_k] = nv
+        t_append(new_k)
+    return touched
+
+
+def _cliff_cz_inplace(
+    cur: dict[tuple[int, int], float], ba: int, bb: int, b_ab: int
+) -> list[tuple[int, int]]:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        if xm & b_ab:
+            xa = xm & ba
+            xb = xm & bb
+            n_zm = zm
+            if xa:
+                n_zm ^= bb
+            if xb:
+                n_zm ^= ba
+            if xa and xb and (bool(zm & ba) != bool(zm & bb)):
+                v = -v
+            append((k, (xm, n_zm), v))
+    if not moved:
+        return []
+    for old_k, _, _ in moved:
+        del cur[old_k]
+    touched: list[tuple[int, int]] = []
+    t_append = touched.append
+    for _, new_k, nv in moved:
+        cur[new_k] = nv
+        t_append(new_k)
+    return touched
+
+
+def _cliff_2q_lut_inplace(
+    cur: dict[tuple[int, int], float],
+    ba: int,
+    bb: int,
+    b_ab: int,
+    lut: tuple[tuple[int, int, float], ...],
+) -> list[tuple[int, int]]:
+    moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    append = moved.append
+    for k, v in cur.items():
+        xm, zm = k
+        if (xm | zm) & b_ab:
+            idx = (
+                (8 if (xm & ba) else 0)
+                | (4 if (zm & ba) else 0)
+                | (2 if (xm & bb) else 0)
+                | (1 if (zm & bb) else 0)
+            )
+            dx, dz, sgn = lut[idx]
+            if dx or dz:
+                append((k, (xm ^ dx, zm ^ dz), v * sgn))
+            elif sgn < 0.0:
+                cur[k] = -v
+    if not moved:
+        return []
+    for old_k, _, _ in moved:
+        del cur[old_k]
+    touched: list[tuple[int, int]] = []
+    t_append = touched.append
+    for _, new_k, nv in moved:
+        cur[new_k] = nv
+        t_append(new_k)
+    return touched
+
+
+# ---------------------------------------------------------------------------
+# In-place O(1)-per-term bitwise symplectic Pauli rotation kernels
+# ---------------------------------------------------------------------------
+
+
+def _rot_rx_inplace(
+    cur: dict[tuple[int, int], float], b: int, theta: float
+) -> Iterable[tuple[int, int]]:
+    c_ang = math.cos(theta)
+    s_ang = math.sin(theta)
+    if abs(s_ang) <= 1e-15:
+        if c_ang < 0.0:
+            _cliff_x_inplace(cur, b)
+        return ()
+    if abs(c_ang) <= 1e-15:
+        if s_ang > 0.0:
+            _cliff_sx_inplace(cur, b)
+        else:
+            _cliff_sxdg_inplace(cur, b)
+        return ()
+    delta: dict[tuple[int, int], float] = {}
+    d_get = delta.get
+    for k, coeff in cur.items():
+        xm, zm = k
+        if zm & b:
+            delta[k] = d_get(k, 0.0) + coeff * c_ang
+            kp = (xm ^ b, zm)
+            delta[kp] = d_get(kp, 0.0) + (-coeff * s_ang if (xm & b) else coeff * s_ang)
+    if delta:
+        cur.update(delta)
+    return delta
+
+
+def _rot_ry_inplace(
+    cur: dict[tuple[int, int], float], b: int, theta: float
+) -> Iterable[tuple[int, int]]:
+    c_ang = math.cos(theta)
+    s_ang = math.sin(theta)
+    if abs(s_ang) <= 1e-15:
+        if c_ang < 0.0:
+            _cliff_y_inplace(cur, b)
+        return ()
+    if abs(c_ang) <= 1e-15:
+        _cliff_sy_inplace(cur, b, s_ang > 0.0)
+        return ()
+    delta: dict[tuple[int, int], float] = {}
+    d_get = delta.get
+    for k, coeff in cur.items():
+        xm, zm = k
+        if (xm ^ zm) & b:
+            delta[k] = d_get(k, 0.0) + coeff * c_ang
+            kp = (xm ^ b, zm ^ b)
+            delta[kp] = d_get(kp, 0.0) + (coeff * s_ang if (xm & b) else -coeff * s_ang)
+    if delta:
+        cur.update(delta)
+    return delta
+
+
+def _rot_rz_inplace(
+    cur: dict[tuple[int, int], float], b: int, theta: float
+) -> Iterable[tuple[int, int]]:
+    c_ang = math.cos(theta)
+    s_ang = math.sin(theta)
+    if abs(s_ang) <= 1e-15:
+        if c_ang < 0.0:
+            _cliff_z_inplace(cur, b)
+        return ()
+    if abs(c_ang) <= 1e-15:
+        if s_ang > 0.0:
+            _cliff_s_inplace(cur, b)
+        else:
+            _cliff_sdg_inplace(cur, b)
+        return ()
+    delta: dict[tuple[int, int], float] = {}
+    d_get = delta.get
+    for k, coeff in cur.items():
+        xm, zm = k
+        if xm & b:
+            delta[k] = d_get(k, 0.0) + coeff * c_ang
+            kp = (xm, zm ^ b)
+            delta[kp] = d_get(kp, 0.0) + (coeff * s_ang if (zm & b) else -coeff * s_ang)
+    if delta:
+        cur.update(delta)
+    return delta
+
+
+def _rot_rxx_inplace(
+    cur: dict[tuple[int, int], float], gx: int, theta: float
+) -> Iterable[tuple[int, int]]:
+    c_ang = math.cos(theta)
+    s_ang = math.sin(theta)
+    if abs(s_ang) <= 1e-15:
+        if c_ang < 0.0:
+            for k, coeff in cur.items():
+                m = k[1] & gx
+                if m and m != gx:
+                    cur[k] = -coeff
+        return ()
+    if abs(c_ang) <= 1e-15:
+        sgn_s = 1.0 if s_ang > 0.0 else -1.0
+        moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+        append = moved.append
+        for k, coeff in cur.items():
+            xm, zm = k
+            m = zm & gx
+            if m and m != gx:
+                append((k, (xm ^ gx, zm), (-coeff if (xm & m) else coeff) * sgn_s))
+        if not moved:
+            return ()
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        touched: list[tuple[int, int]] = []
+        t_append = touched.append
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+            t_append(new_k)
+        return touched
+    delta: dict[tuple[int, int], float] = {}
+    d_get = delta.get
+    for k, coeff in cur.items():
+        xm, zm = k
+        m = zm & gx
+        if m and m != gx:
+            delta[k] = d_get(k, 0.0) + coeff * c_ang
+            kp = (xm ^ gx, zm)
+            delta[kp] = d_get(kp, 0.0) + (-coeff * s_ang if (xm & m) else coeff * s_ang)
+    if delta:
+        cur.update(delta)
+    return delta
+
+
+def _rot_ryy_inplace(
+    cur: dict[tuple[int, int], float], gm: int, theta: float
+) -> Iterable[tuple[int, int]]:
+    c_ang = math.cos(theta)
+    s_ang = math.sin(theta)
+    if abs(s_ang) <= 1e-15:
+        if c_ang < 0.0:
+            for k, coeff in cur.items():
+                m = (k[0] ^ k[1]) & gm
+                if m and m != gm:
+                    cur[k] = -coeff
+        return ()
+    if abs(c_ang) <= 1e-15:
+        sgn_s = 1.0 if s_ang > 0.0 else -1.0
+        moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+        append = moved.append
+        for k, coeff in cur.items():
+            xm, zm = k
+            m = (xm ^ zm) & gm
+            if m and m != gm:
+                append((k, (xm ^ gm, zm ^ gm), (coeff if (xm & m) else -coeff) * sgn_s))
+        if not moved:
+            return ()
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        touched: list[tuple[int, int]] = []
+        t_append = touched.append
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+            t_append(new_k)
+        return touched
+    delta: dict[tuple[int, int], float] = {}
+    d_get = delta.get
+    for k, coeff in cur.items():
+        xm, zm = k
+        m = (xm ^ zm) & gm
+        if m and m != gm:
+            delta[k] = d_get(k, 0.0) + coeff * c_ang
+            kp = (xm ^ gm, zm ^ gm)
+            delta[kp] = d_get(kp, 0.0) + (coeff * s_ang if (xm & m) else -coeff * s_ang)
+    if delta:
+        cur.update(delta)
+    return delta
+
+
+def _rot_rzz_inplace(
+    cur: dict[tuple[int, int], float], gz: int, theta: float
+) -> Iterable[tuple[int, int]]:
+    c_ang = math.cos(theta)
+    s_ang = math.sin(theta)
+    if abs(s_ang) <= 1e-15:
+        if c_ang < 0.0:
+            for k, coeff in cur.items():
+                m = k[0] & gz
+                if m and m != gz:
+                    cur[k] = -coeff
+        return ()
+    if abs(c_ang) <= 1e-15:
+        sgn_s = 1.0 if s_ang > 0.0 else -1.0
+        moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+        append = moved.append
+        for k, coeff in cur.items():
+            xm, zm = k
+            m = xm & gz
+            if m and m != gz:
+                append((k, (xm, zm ^ gz), (coeff if (zm & m) else -coeff) * sgn_s))
+        if not moved:
+            return ()
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        touched: list[tuple[int, int]] = []
+        t_append = touched.append
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+            t_append(new_k)
+        return touched
+    delta: dict[tuple[int, int], float] = {}
+    d_get = delta.get
+    for k, coeff in cur.items():
+        xm, zm = k
+        m = xm & gz
+        if m and m != gz:
+            delta[k] = d_get(k, 0.0) + coeff * c_ang
+            kp = (xm, zm ^ gz)
+            delta[kp] = d_get(kp, 0.0) + (coeff * s_ang if (zm & m) else -coeff * s_ang)
+    if delta:
+        cur.update(delta)
+    return delta
+
+
+def _rot_generic_inplace(
+    cur: dict[tuple[int, int], float],
+    gen_key: tuple[int, int],
+    theta: float,
+) -> Iterable[tuple[int, int]]:
+    """Arbitrary-weight Pauli rotation R_G(theta) via pure bitwise XOR + popcount phase."""
+    gx, gz = gen_key
+    c_ang = math.cos(theta)
+    s_ang = math.sin(theta)
+    if abs(s_ang) <= 1e-15:
+        if c_ang < 0.0:
+            for k, coeff in cur.items():
+                if (((gx & k[1]) ^ (gz & k[0])).bit_count() & 1) == 1:
+                    cur[k] = -coeff
+        return ()
+
+    g_y = (gx & gz).bit_count()
+    if abs(c_ang) <= 1e-15:
+        sgn_s = 1.0 if s_ang > 0.0 else -1.0
+        moved: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+        append = moved.append
+        for k, coeff in cur.items():
+            px, pz = k
+            if (((gx & pz) ^ (gz & px)).bit_count() & 1) == 1:
+                nx = gx ^ px
+                nz = gz ^ pz
+                exp = (
+                    g_y + (px & pz).bit_count() + 2 * (gz & px).bit_count() - (nx & nz).bit_count()
+                ) & 3
+                # Since {G, P} = 0, G*P = (+i if exp==1 else -i) * (G^P),
+                # so i * G * P = (-1 if exp==1 else +1) * (G^P).
+                sign = sgn_s if (exp & 2) else -sgn_s
+                append((k, (nx, nz), coeff * sign))
+        if not moved:
+            return ()
+        for old_k, _, _ in moved:
+            del cur[old_k]
+        touched: list[tuple[int, int]] = []
+        t_append = touched.append
+        for _, new_k, nv in moved:
+            cur[new_k] = nv
+            t_append(new_k)
+        return touched
+
+    delta: dict[tuple[int, int], float] = {}
+    d_get = delta.get
+    for k, coeff in cur.items():
+        px, pz = k
+        if (((gx & pz) ^ (gz & px)).bit_count() & 1) == 1:
+            delta[k] = d_get(k, 0.0) + coeff * c_ang
+            nx = gx ^ px
+            nz = gz ^ pz
+            exp = (
+                g_y + (px & pz).bit_count() + 2 * (gz & px).bit_count() - (nx & nz).bit_count()
+            ) & 3
+            sign_s = s_ang if (exp & 2) else -s_ang
+            kp = (nx, nz)
+            delta[kp] = d_get(kp, 0.0) + coeff * sign_s
+    if delta:
+        cur.update(delta)
+    return delta
 
 
 @dataclass(frozen=True)
@@ -31,18 +654,12 @@ class PauliPropagationResult:
     n_qubits: int
 
 
-def _eval_angle(p: float | Expression, bindings: Mapping[str, float]) -> float:
-    if isinstance(p, Expression):
-        return real(p.evaluate(bindings))
-    return real(p)
-
-
 class PauliPropagationPlan:
-    """Heisenberg-picture Pauli-propagation simulator scaling to 40-50+ qubits in pure Python+NumPy.
+    """Heisenberg-picture Pauli-propagation simulator scaling to 100-1000+ qubits in pure Python.
 
-    Back-propagates O = sum_P c_P P through Clifford gates (exact O(1) symplectic updates,
-    zero branching) and non-Clifford Pauli rotations R_G(theta) (branching only when {G, P}=0),
-    applying coefficient cutoff `tau`, Pauli-weight cap `w_max`, and optional local
+    Back-propagates O = sum_P c_P P through Clifford gates (exact O(1) bitwise symplectic
+    updates, zero branching) and non-Clifford Pauli rotations R_G(theta) (branching only when
+    {G, P}=0), applying coefficient cutoff `tau`, Pauli-weight cap `w_max`, and optional local
     depolarizing damping `(1 - p)^{w(P)}`. Returns exact <0|O_tilde|0> alongside strict
     certified Hilbert-Schmidt (`eps_trunc_hs`) and operator-norm (`eps_trunc_op`) bounds.
     """
@@ -84,6 +701,34 @@ class PauliPropagationPlan:
         self.max_terms = int(max_terms)
         self.depolarizing_rate = float(depolarizing_rate)
         self._init_map = self._parse_observable(observable)
+        self._compiled_ops = self._compile_ops(circuit.operations)
+
+    def _compile_ops(self, operations: tuple[Operation, ...]) -> tuple[tuple, ...]:
+        """Pre-compile reversed circuit operations with pre-shifted bitmasks and 2q LUTs."""
+        compiled: list[tuple] = []
+        for op in reversed(operations):
+            name = op.name
+            if name in {"id", "barrier"}:
+                continue
+            if name not in _SUPPORTED_GATES:
+                compiled.append(("unsupported", name, 0, None, ()))
+                continue
+            qs = op.qubits
+            if len(qs) == 1:
+                b = 1 << qs[0]
+                compiled.append((name, b, b, None, op.params))
+            else:
+                ba = 1 << qs[0]
+                bb = 1 << qs[1]
+                b_ab = ba | bb
+                if name == "cy":
+                    extra: object = (ba, bb, _build_2q_lut(_CY_DELTA_TABLE, ba, bb))
+                elif name == "iswap":
+                    extra = (ba, bb, _build_2q_lut(_ISWAP_DELTA_TABLE, ba, bb))
+                else:
+                    extra = (ba, bb)
+                compiled.append((name, b_ab, b_ab, extra, op.params))
+        return tuple(compiled)
 
     def _parse_observable(
         self, observable: PauliString | Hamiltonian | str
@@ -111,33 +756,99 @@ class PauliPropagationPlan:
     def _truncate(
         self, cur: dict[tuple[int, int], float]
     ) -> tuple[dict[tuple[int, int], float], float, float, int]:
-        """Apply (tau, w_max, max_terms) truncation and return (kept, l2_sq_drop, l1_drop,
+        """Apply (tau, w_max, max_terms) truncation and return (kept, l2_drop, l1_drop,
         n_dropped).
         """
         kept: dict[tuple[int, int], float] = {}
-        drop_l2_sq = 0.0
+        dropped_abs: list[float] = []
         drop_l1 = 0.0
-        n_dropped = 0
-        for k, v in cur.items():
-            if v == 0.0:
-                continue
-            wt = (k[0] | k[1]).bit_count()
-            if abs(v) < self.tau or (self.w_max is not None and wt > self.w_max):
-                drop_l2_sq += v * v
-                drop_l1 += abs(v)
-                n_dropped += 1
-            else:
-                kept[k] = v
+        tau = self.tau
+        w_max = self.w_max
+        d_append = dropped_abs.append
+        if w_max is None:
+            for k, v in cur.items():
+                if v == 0.0:
+                    continue
+                av = abs(v)
+                if av < tau:
+                    d_append(av)
+                    drop_l1 += av
+                else:
+                    kept[k] = v
+        else:
+            for k, v in cur.items():
+                if v == 0.0:
+                    continue
+                av = abs(v)
+                if av < tau or (k[0] | k[1]).bit_count() > w_max:
+                    d_append(av)
+                    drop_l1 += av
+                else:
+                    kept[k] = v
 
         if len(kept) > self.max_terms:
             # Drop smallest-|c_P| tail into certified error budget
             items = sorted(kept.items(), key=lambda kv: abs(kv[1]), reverse=True)
             for _, v in items[self.max_terms :]:
-                drop_l2_sq += v * v
-                drop_l1 += abs(v)
-                n_dropped += 1
+                av = abs(v)
+                d_append(av)
+                drop_l1 += av
             kept = dict(items[: self.max_terms])
-        return kept, drop_l2_sq, drop_l1, n_dropped
+        n_dropped = len(dropped_abs)
+        drop_l2 = math.hypot(*dropped_abs) if n_dropped > 0 else 0.0
+        return kept, drop_l2, drop_l1, n_dropped
+
+    def _truncate_touched_inplace(
+        self,
+        cur: dict[tuple[int, int], float],
+        touched: Iterable[tuple[int, int]],
+    ) -> tuple[dict[tuple[int, int], float], float, float, int]:
+        """Incrementally truncate only keys modified by the last step, plus max_terms cap."""
+        dropped_abs: list[float] = []
+        drop_l1 = 0.0
+        tau = self.tau
+        w_max = self.w_max
+        d_append = dropped_abs.append
+        c_get = cur.get
+
+        if w_max is None:
+            for k in touched:
+                v = c_get(k)
+                if v is None:
+                    continue
+                if v == 0.0:
+                    del cur[k]
+                    continue
+                av = abs(v)
+                if av < tau:
+                    del cur[k]
+                    d_append(av)
+                    drop_l1 += av
+        else:
+            for k in touched:
+                v = c_get(k)
+                if v is None:
+                    continue
+                if v == 0.0:
+                    del cur[k]
+                    continue
+                av = abs(v)
+                if av < tau or (k[0] | k[1]).bit_count() > w_max:
+                    del cur[k]
+                    d_append(av)
+                    drop_l1 += av
+
+        if len(cur) > self.max_terms:
+            items = sorted(cur.items(), key=lambda kv: abs(kv[1]), reverse=True)
+            for _, v in items[self.max_terms :]:
+                av = abs(v)
+                d_append(av)
+                drop_l1 += av
+            cur = dict(items[: self.max_terms])
+
+        n_dropped = len(dropped_abs)
+        drop_l2 = math.hypot(*dropped_abs) if n_dropped > 0 else 0.0
+        return cur, drop_l2, drop_l1, n_dropped
 
     def _apply_rot(
         self,
@@ -145,34 +856,9 @@ class PauliPropagationPlan:
         gen_key: tuple[int, int],
         theta: float,
     ) -> dict[tuple[int, int], float]:
-        c_ang = math.cos(theta)
-        s_ang = math.sin(theta)
-        # Degenerate angle fast paths
-        if abs(s_ang) <= 1e-15:
-            if c_ang >= 0.0:
-                return cur
-            return {k: (v if _pauli_commutes(k, gen_key) else -v) for k, v in cur.items()}
-        if abs(c_ang) <= 1e-15:
-            nxt: dict[tuple[int, int], float] = {}
-            for p_key, coeff in cur.items():
-                if _pauli_commutes(p_key, gen_key):
-                    nxt[p_key] = nxt.get(p_key, 0.0) + coeff
-                else:
-                    phase, qp_key = _pauli_mul(gen_key, p_key, self.num_qubits)
-                    sign = float(np.real(1.0j * phase)) * (1.0 if s_ang > 0.0 else -1.0)
-                    nxt[qp_key] = nxt.get(qp_key, 0.0) + coeff * sign
-            return nxt
-
-        nxt = {}
-        for p_key, coeff in cur.items():
-            if _pauli_commutes(p_key, gen_key):
-                nxt[p_key] = nxt.get(p_key, 0.0) + coeff
-            else:
-                nxt[p_key] = nxt.get(p_key, 0.0) + coeff * c_ang
-                phase, qp_key = _pauli_mul(gen_key, p_key, self.num_qubits)
-                sign = float(np.real(1.0j * phase))
-                nxt[qp_key] = nxt.get(qp_key, 0.0) + coeff * s_ang * sign
-        return nxt
+        """Apply arbitrary Pauli rotation R_G(theta) in Heisenberg picture."""
+        _rot_generic_inplace(cur, gen_key, theta)
+        return cur
 
     def _step_op(
         self,
@@ -185,115 +871,88 @@ class PauliPropagationPlan:
         if name in {"id", "barrier"}:
             return cur, False
         if name == "rx":
-            return self._apply_rot(
-                cur, (1 << op.qubits[0], 0), _eval_angle(op.params[0], bindings)
-            ), True
+            _rot_rx_inplace(cur, 1 << op.qubits[0], _eval_angle(op.params[0], bindings))
+            return cur, True
         if name == "ry":
-            q = op.qubits[0]
-            return self._apply_rot(cur, (1 << q, 1 << q), _eval_angle(op.params[0], bindings)), True
+            _rot_ry_inplace(cur, 1 << op.qubits[0], _eval_angle(op.params[0], bindings))
+            return cur, True
         if name in {"rz", "p"}:
-            return self._apply_rot(
-                cur, (0, 1 << op.qubits[0]), _eval_angle(op.params[0], bindings)
-            ), True
+            _rot_rz_inplace(cur, 1 << op.qubits[0], _eval_angle(op.params[0], bindings))
+            return cur, True
         if name == "x":
-            return self._apply_rot(cur, (1 << op.qubits[0], 0), math.pi), False
+            _cliff_x_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "y":
-            q = op.qubits[0]
-            return self._apply_rot(cur, (1 << q, 1 << q), math.pi), False
+            _cliff_y_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "z":
-            return self._apply_rot(cur, (0, 1 << op.qubits[0]), math.pi), False
+            _cliff_z_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "s":
-            return self._apply_rot(cur, (0, 1 << op.qubits[0]), 0.5 * math.pi), False
+            _cliff_s_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "sdg":
-            return self._apply_rot(cur, (0, 1 << op.qubits[0]), -0.5 * math.pi), False
+            _cliff_sdg_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "t":
-            return self._apply_rot(cur, (0, 1 << op.qubits[0]), 0.25 * math.pi), True
+            _rot_rz_inplace(cur, 1 << op.qubits[0], 0.25 * math.pi)
+            return cur, True
         if name == "tdg":
-            return self._apply_rot(cur, (0, 1 << op.qubits[0]), -0.25 * math.pi), True
+            _rot_rz_inplace(cur, 1 << op.qubits[0], -0.25 * math.pi)
+            return cur, True
         if name == "sx":
-            return self._apply_rot(cur, (1 << op.qubits[0], 0), 0.5 * math.pi), False
+            _cliff_sx_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "sxdg":
-            return self._apply_rot(cur, (1 << op.qubits[0], 0), -0.5 * math.pi), False
+            _cliff_sxdg_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "h":
-            q = op.qubits[0]
-            # Exact O(1) Clifford H conjugation: X <-> Z, Y -> -Y
-            nxt: dict[tuple[int, int], float] = {}
-            bit = 1 << q
-            for (xm, zm), coeff in cur.items():
-                xq = (xm >> q) & 1
-                zq = (zm >> q) & 1
-                sign = -1.0 if (xq and zq) else 1.0
-                n_xm = (xm & ~bit) | (zq << q)
-                n_zm = (zm & ~bit) | (xq << q)
-                nxt[(n_xm, n_zm)] = nxt.get((n_xm, n_zm), 0.0) + sign * coeff
-            return nxt, False
+            _cliff_h_inplace(cur, 1 << op.qubits[0])
+            return cur, False
         if name == "cx":
             c, t = op.qubits
-            nxt = {}
-            for (xm, zm), coeff in cur.items():
-                xc, zc = (xm >> c) & 1, (zm >> c) & 1
-                xt, zt = (xm >> t) & 1, (zm >> t) & 1
-                sign = -1.0 if (xc and zt and not (xt ^ zc)) else 1.0
-                nxt[(xm ^ (xc << t), zm ^ (zt << c))] = (
-                    nxt.get((xm ^ (xc << t), zm ^ (zt << c)), 0.0) + sign * coeff
-                )
-            return nxt, False
+            _cliff_cx_inplace(cur, 1 << c, 1 << t)
+            return cur, False
         if name == "cz":
-            c, t = op.qubits
-            cur, _ = self._step_op(cur, Operation("h", (t,)), bindings)
-            cur, _ = self._step_op(cur, Operation("cx", (c, t)), bindings)
-            cur, _ = self._step_op(cur, Operation("h", (t,)), bindings)
+            a, b = op.qubits
+            ba, bb = 1 << a, 1 << b
+            _cliff_cz_inplace(cur, ba, bb, ba | bb)
             return cur, False
         if name == "cy":
-            # CY = S_t CX Sdg_t -> Heisenberg: S_t^dag, CX, S_t
             c, t = op.qubits
-            cur, _ = self._step_op(cur, Operation("s", (t,)), bindings)
-            cur, _ = self._step_op(cur, Operation("cx", (c, t)), bindings)
-            cur, _ = self._step_op(cur, Operation("sdg", (t,)), bindings)
+            bc, bt = 1 << c, 1 << t
+            _cliff_2q_lut_inplace(cur, bc, bt, bc | bt, _build_2q_lut(_CY_DELTA_TABLE, bc, bt))
             return cur, False
         if name == "iswap":
-            # iSWAP = S_a S_b SWAP CZ -> Heisenberg: CZ, SWAP, S_b, S_a
             a, b = op.qubits
-            cur, _ = self._step_op(cur, Operation("cz", (a, b)), bindings)
-            cur, _ = self._step_op(cur, Operation("swap", (a, b)), bindings)
-            cur, _ = self._step_op(cur, Operation("s", (b,)), bindings)
-            cur, _ = self._step_op(cur, Operation("s", (a,)), bindings)
+            ba, bb = 1 << a, 1 << b
+            _cliff_2q_lut_inplace(cur, ba, bb, ba | bb, _build_2q_lut(_ISWAP_DELTA_TABLE, ba, bb))
+            return cur, False
+        if name == "swap":
+            a, b = op.qubits
+            _cliff_swap_inplace(cur, (1 << a) | (1 << b))
             return cur, False
         if name == "u":
-            # U(theta, phi, lam) = RZ(phi) RY(theta) RZ(lam) up to global phase
-            # Heisenberg order (reverse of circuit order): RZ(phi), RY(theta), RZ(lam)
-            q = op.qubits[0]
+            b = 1 << op.qubits[0]
             theta = _eval_angle(op.params[0], bindings)
             phi = _eval_angle(op.params[1], bindings)
             lam = _eval_angle(op.params[2], bindings)
-            cur = self._apply_rot(cur, (0, 1 << q), phi)
-            cur = self._apply_rot(cur, (1 << q, 1 << q), theta)
-            cur = self._apply_rot(cur, (0, 1 << q), lam)
+            _rot_rz_inplace(cur, b, phi)
+            _rot_ry_inplace(cur, b, theta)
+            _rot_rz_inplace(cur, b, lam)
             return cur, True
-        if name == "swap":
-            a, b = op.qubits
-            nxt = {}
-            for (xm, zm), coeff in cur.items():
-                xa, xb = (xm >> a) & 1, (xm >> b) & 1
-                za, zb = (zm >> a) & 1, (zm >> b) & 1
-                n_xm = xm ^ ((xa ^ xb) << a) ^ ((xa ^ xb) << b)
-                n_zm = zm ^ ((za ^ zb) << a) ^ ((za ^ zb) << b)
-                nxt[(n_xm, n_zm)] = nxt.get((n_xm, n_zm), 0.0) + coeff
-            return nxt, False
         if name == "rxx":
             q0, q1 = op.qubits
-            return self._apply_rot(
-                cur, ((1 << q0) | (1 << q1), 0), _eval_angle(op.params[0], bindings)
-            ), True
+            _rot_rxx_inplace(cur, (1 << q0) | (1 << q1), _eval_angle(op.params[0], bindings))
+            return cur, True
         if name == "ryy":
             q0, q1 = op.qubits
-            m = (1 << q0) | (1 << q1)
-            return self._apply_rot(cur, (m, m), _eval_angle(op.params[0], bindings)), True
+            _rot_ryy_inplace(cur, (1 << q0) | (1 << q1), _eval_angle(op.params[0], bindings))
+            return cur, True
         if name == "rzz":
             q0, q1 = op.qubits
-            return self._apply_rot(
-                cur, (0, (1 << q0) | (1 << q1)), _eval_angle(op.params[0], bindings)
-            ), True
+            _rot_rzz_inplace(cur, (1 << q0) | (1 << q1), _eval_angle(op.params[0], bindings))
+            return cur, True
         raise ValidationError(f"PauliPropagationPlan does not support gate {name!r}.")
 
     def run(self, bindings: Mapping[str, float] | None = None) -> PauliPropagationResult:
@@ -328,41 +987,160 @@ class PauliPropagationPlan:
             else:
                 bind[name] = real(value)
         real(self.circuit.global_phase.evaluate(bind))
-        cur, init_l2_sq, init_l1, init_nd = self._truncate(dict(self._init_map))
-        peak = max(len(self._init_map), len(cur))
-        eps_hs = math.sqrt(init_l2_sq) if init_nd > 0 else 0.0
-        eps_op = init_l1 if init_nd > 0 else 0.0
-        hs_def_sq = init_l2_sq if init_nd > 0 else 0.0
-        total_dropped = init_nd
-        damp = 1.0 - self.depolarizing_rate
 
-        for op in reversed(self.circuit.operations):
-            if self.depolarizing_rate > 0.0 and op.name not in {"id", "barrier"}:
-                # Heisenberg adjoint of post-gate noise (E o U)^dag(O) = U^dag E^dag(O) U:
-                # apply E^dag diagonally on touched qubits BEFORE conjugating by U^dag!
-                qmask = 0
-                for q in op.qubits:
-                    qmask |= 1 << q
-                cur = {
-                    k: v * (damp ** (((k[0] | k[1]) & qmask).bit_count())) for k, v in cur.items()
-                }
-            cur, branched = self._step_op(cur, op, bind)
-            peak = max(peak, len(cur))
-            if branched or self.depolarizing_rate > 0.0 or self.w_max is not None:
-                cur, l2_sq, l1, nd = self._truncate(cur)
+        cur, init_l2, init_l1, init_nd = self._truncate(dict(self._init_map))
+        peak = max(len(self._init_map), len(cur))
+        eps_hs = init_l2 if init_nd > 0 else 0.0
+        eps_op = init_l1 if init_nd > 0 else 0.0
+        hs_def = init_l2 if init_nd > 0 else 0.0
+        total_dropped = init_nd
+
+        depol = self.depolarizing_rate
+        damp = 1.0 - depol
+        damp2 = damp * damp
+        w_max = self.w_max
+        pi_4 = 0.25 * math.pi
+
+        # Backward lightcone bitmask: superset of (xm | zm) over all terms in `cur`.
+        active_mask = 0
+        for xm, zm in cur:
+            active_mask |= xm | zm
+
+        for name, bit_or_mask, qmask, extra, params in self._compiled_ops:
+            if name == "unsupported":
+                raise ValidationError(
+                    f"PauliPropagationPlan does not support gate {bit_or_mask!r}."
+                )
+            if not cur:
+                break
+            # O(1) lightcone skip: every term in `cur` is I on all qubits of this gate.
+            if (active_mask & qmask) == 0:
+                continue
+
+            # Expand lightcone superset for 2-qubit gates.
+            active_mask |= qmask
+
+            # Heisenberg adjoint of post-gate noise (E o U)^dag(O) = U^dag E^dag(O) U:
+            # apply E^dag diagonally on touched qubits BEFORE conjugating by U^dag.
+            damped = False
+            if depol > 0.0:
+                damped = True
+                if extra is None:
+                    # 1-qubit gate: hit is 0 or 1
+                    for k, v in cur.items():
+                        if (k[0] | k[1]) & qmask:
+                            cur[k] = v * damp
+                else:
+                    # 2-qubit gate: hit is 0, 1, or 2
+                    for k, v in cur.items():
+                        hit = (k[0] | k[1]) & qmask
+                        if hit:
+                            cur[k] = v * (damp2 if hit == qmask else damp)
+
+            touched: Iterable[tuple[int, int]] = ()
+            may_truncate = False
+
+            if name == "rx":
+                touched = _rot_rx_inplace(cur, bit_or_mask, _eval_angle(params[0], bind))
+                may_truncate = bool(touched)
+            elif name == "ry":
+                touched = _rot_ry_inplace(cur, bit_or_mask, _eval_angle(params[0], bind))
+                may_truncate = bool(touched)
+            elif name == "rz" or name == "p":
+                touched = _rot_rz_inplace(cur, bit_or_mask, _eval_angle(params[0], bind))
+                may_truncate = bool(touched)
+            elif name == "h":
+                _cliff_h_inplace(cur, bit_or_mask)
+            elif name == "cx":
+                ba, bb = extra
+                touched = _cliff_cx_inplace(cur, ba, bb)
+                may_truncate = w_max is not None and bool(touched)
+            elif name == "cz":
+                ba, bb = extra
+                touched = _cliff_cz_inplace(cur, ba, bb, qmask)
+                may_truncate = w_max is not None and bool(touched)
+            elif name == "rzz":
+                touched = _rot_rzz_inplace(cur, qmask, _eval_angle(params[0], bind))
+                may_truncate = bool(touched)
+            elif name == "rxx":
+                touched = _rot_rxx_inplace(cur, qmask, _eval_angle(params[0], bind))
+                may_truncate = bool(touched)
+            elif name == "ryy":
+                touched = _rot_ryy_inplace(cur, qmask, _eval_angle(params[0], bind))
+                may_truncate = bool(touched)
+            elif name == "s":
+                _cliff_s_inplace(cur, bit_or_mask)
+            elif name == "sdg":
+                _cliff_sdg_inplace(cur, bit_or_mask)
+            elif name == "x":
+                _cliff_x_inplace(cur, bit_or_mask)
+            elif name == "y":
+                _cliff_y_inplace(cur, bit_or_mask)
+            elif name == "z":
+                _cliff_z_inplace(cur, bit_or_mask)
+            elif name == "sx":
+                _cliff_sx_inplace(cur, bit_or_mask)
+            elif name == "sxdg":
+                _cliff_sxdg_inplace(cur, bit_or_mask)
+            elif name == "t":
+                touched = _rot_rz_inplace(cur, bit_or_mask, pi_4)
+                may_truncate = bool(touched)
+            elif name == "tdg":
+                touched = _rot_rz_inplace(cur, bit_or_mask, -pi_4)
+                may_truncate = bool(touched)
+            elif name == "swap":
+                _cliff_swap_inplace(cur, qmask)
+            elif name == "cy" or name == "iswap":
+                ba, bb, lut = extra
+                touched = _cliff_2q_lut_inplace(cur, ba, bb, qmask, lut)
+                may_truncate = w_max is not None and bool(touched)
+            elif name == "u":
+                theta = _eval_angle(params[0], bind)
+                phi = _eval_angle(params[1], bind)
+                lam = _eval_angle(params[2], bind)
+                t1 = _rot_rz_inplace(cur, bit_or_mask, phi)
+                t2 = _rot_ry_inplace(cur, bit_or_mask, theta)
+                t3 = _rot_rz_inplace(cur, bit_or_mask, lam)
+                if t1 or t2 or t3:
+                    t_set: set[tuple[int, int]] = set()
+                    if t1:
+                        t_set.update(t1)
+                    if t2:
+                        t_set.update(t2)
+                    if t3:
+                        t_set.update(t3)
+                    touched = t_set
+                    may_truncate = True
+
+            cur_len = len(cur)
+            if cur_len > peak:
+                peak = cur_len
+
+            if damped:
+                # Any term supported on qmask was damped; S = {P : P|_qmask != I} is U-invariant.
+                damped_keys = [k for k in cur if (k[0] | k[1]) & qmask]
+                if damped_keys or cur_len > self.max_terms:
+                    cur, step_l2, l1, nd = self._truncate_touched_inplace(cur, damped_keys)
+                    if nd > 0:
+                        eps_hs += step_l2
+                        eps_op += l1
+                        hs_def = math.hypot(hs_def, step_l2)
+                        total_dropped += nd
+            elif may_truncate:
+                cur, step_l2, l1, nd = self._truncate_touched_inplace(cur, touched)
                 if nd > 0:
-                    eps_hs += math.sqrt(l2_sq)
+                    eps_hs += step_l2
                     eps_op += l1
-                    hs_def_sq += l2_sq
+                    hs_def = math.hypot(hs_def, step_l2)
                     total_dropped += nd
 
-        # Readout on |0...0>: only pure-Z/I terms (x_mask == 0) survive with eigenvalue +1
+        # Exact O(1)-per-term readout on |0...0>: only pure-Z/I terms (x_mask == 0) survive (+1)
         exp_val = float(sum(v for (xm, _), v in cur.items() if xm == 0))
         return PauliPropagationResult(
             expectation=exp_val,
             eps_trunc_hs=float(eps_hs),
             eps_trunc_op=float(eps_op),
-            hs_norm_deficit=float(math.sqrt(hs_def_sq)),
+            hs_norm_deficit=float(hs_def),
             peak_terms=peak,
             final_terms=len(cur),
             truncated_terms=total_dropped,

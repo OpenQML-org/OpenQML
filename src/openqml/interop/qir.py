@@ -135,6 +135,7 @@ def export_qir(
     label_counter = 0
     ssa_counter = 0
     measured_results: set[int] = set()
+    referenced_results: set[int] = set()
 
     def _next_ssa() -> str:
         nonlocal ssa_counter
@@ -210,6 +211,7 @@ def export_qir(
                     else ((max(measured_results) + 1) if measured_results else 0)
                 )
                 measured_results.add(cbit)
+                referenced_results.add(cbit)
                 body.append(
                     f"  call void @__quantum__qis__mz__body({_qptr(op.qubits[0])}, {_rptr(cbit)})"
                 )
@@ -230,6 +232,7 @@ def export_qir(
                 # k) & 1))
                 cond_vars = []
                 for bit_idx, cbit in enumerate(bits):
+                    referenced_results.add(cbit)
                     raw_v = _next_ssa()
                     body.append(f"  {raw_v} = call i1 @__quantum__rt__read_result({_rptr(cbit)})")
                     expected_bit = (target_val >> bit_idx) & 1
@@ -262,7 +265,7 @@ def export_qir(
     _emit_ops(tuple(lowered_ops))
 
     recorded_results = sorted(measured_results)
-    required_num_results = (max(recorded_results) + 1) if recorded_results else 0
+    required_num_results = (max(referenced_results) + 1) if referenced_results else 0
 
     # Record outputs per QIR Base/Adaptive specification
     if recorded_results:

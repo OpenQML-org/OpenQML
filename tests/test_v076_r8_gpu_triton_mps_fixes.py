@@ -426,3 +426,109 @@ def test_mps_quantum_layer_entanglement_report_grad_enabled_tensor():
         report_grad.max_von_neumann_entropy, report_np.max_von_neumann_entropy, atol=1e-10
     )
     assert report_grad.peak_bond_dimension == report_np.peak_bond_dimension
+
+
+def test_mps_layer_no_grad_hvp_empty_vmap_and_cuda_graph_guard():
+    """MPSQuantumLayer handles no_grad hvp/hessian, empty vmap batches, and CUDA Graph capture."""
+    from unittest.mock import patch
+
+    from openqml.errors import ResourceError
+    from openqml.qml.mps_layer import build_mps_brickwall_circuit
+
+    circ, in_p, w_p = build_mps_brickwall_circuit(2, 1, 2)
+    layer = MPSQuantumLayer(
+        circ,
+        [PauliString("ZI")],
+        input_parameters=in_p,
+        weight_parameters=w_p,
+        max_bond_dimension=4,
+        dtype=torch.float64,
+    )
+    x = torch.tensor([0.2, -0.4], dtype=torch.float64)
+    v = torch.ones_like(layer.weights)
+
+    with torch.no_grad():
+        hv = layer.hvp(x, v)
+        hess = layer.hessian(x)
+    assert hv.shape == layer.weights.shape and torch.isfinite(hv).all()
+    assert (
+        hess.shape == (layer.weights.numel(), layer.weights.numel()) and torch.isfinite(hess).all()
+    )
+
+    # Empty vmap batch_size == 0 preserves autograd graph and backward()
+    x_empty = torch.empty((0, 2), dtype=torch.float64, requires_grad=True)
+    w_empty = layer.weights.detach().clone().requires_grad_(True)
+    out_empty = torch.func.vmap(lambda xi: layer.functional(w_empty, xi))(x_empty)
+    assert out_empty.shape == (0, 1) and out_empty.requires_grad
+    out_empty.sum().backward()
+    assert x_empty.grad is not None and x_empty.grad.shape == (0, 2)
+    assert w_empty.grad is not None and torch.equal(w_empty.grad, torch.zeros_like(w_empty))
+
+    # CUDA Graph capture guard raises ResourceError
+    with (
+        patch("openqml.qml.mps_layer._torch_capturing", return_value=True),
+        pytest.raises(ResourceError, match="CUDA Graph capture"),
+    ):
+        layer(x)
+
+
+def test_torch_interfaces_autocast_fp64_and_device_validation():
+    """QuantumConv2d preserves fp64 under autocast; channel/lindblad/hybrid check devices."""
+    from openqml.errors import ValidationError
+    from openqml.qml.channels import QuantumChannelPlan
+    from openqml.qml.interfaces.torch import (
+        ChannelLayer,
+        HyperQuantumAdapter,
+        LindbladLayer,
+        QuantumConv2d,
+    )
+    from openqml.qml.lindblad import LindbladPlan
+
+    # QuantumConv2d preserves float64 under bfloat16 autocast
+    conv = QuantumConv2d(1, 2, kernel_size=2, stride=2, num_qubits=2, depth=1, dtype=torch.float64)
+    x64 = torch.randn(1, 1, 4, 4, dtype=torch.float64)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        y64 = conv(x64)
+    assert y64.dtype == torch.float64
+
+    # ChannelLayer preserves complex128 under bfloat16 autocast and validates device
+    ch = ChannelLayer(
+        QuantumChannelPlan(memory_qubits=1, environment_qubits=1, depth=1), dtype=torch.float32
+    )
+    rho = torch.tensor([[1.0, 0.0], [0.0, 0.0]], dtype=torch.complex128)
+    ctrl = torch.tensor([0.3], dtype=torch.float32)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        rho_out = ch(rho, ctrl)
+    assert rho_out.dtype == torch.complex128
+    with pytest.raises(ValidationError, match="same device"):
+        ch(torch.empty((2, 2), dtype=torch.complex128, device="meta"), ctrl)
+    with pytest.raises(ValidationError, match="same device"):
+        ch(rho, torch.empty((1,), dtype=torch.float32, device="meta"))
+    with pytest.raises(ValidationError, match="real numbers"):
+        ch(rho, torch.tensor([0.3 + 1.0j], dtype=torch.complex64))
+    with pytest.raises(ValidationError, match="real numbers"):
+        ch(rho, torch.tensor([True], dtype=torch.bool))
+
+    # LindbladLayer validates state/durations/mask devices
+    lplan = LindbladPlan(
+        num_qubits=1,
+        hamiltonians=(PauliString("X"),),
+        pauli_jumps=(PauliString("Z"),),
+        observables=(PauliString("Z"),),
+    )
+    llayer = LindbladLayer(lplan, input_features=2, dtype=torch.float32)
+    lctrl = torch.randn(1, 2, 2, dtype=torch.float32)
+    with pytest.raises(ValidationError, match="same device"):
+        llayer(lctrl, state=torch.empty((1, 2, 2), dtype=torch.complex64, device="meta"))
+    with pytest.raises(ValidationError, match="same device"):
+        llayer(lctrl, durations=torch.empty((1, 2), dtype=torch.float32, device="meta"))
+    with pytest.raises(ValidationError, match="same device"):
+        llayer(lctrl, mask=torch.empty((1, 2), dtype=torch.bool, device="meta"))
+
+    # HyperQuantumAdapter._metric validates device
+    adapter = HyperQuantumAdapter(4, num_qubits=4, rank=2, dtype=torch.float32)
+    with pytest.raises(ValidationError, match="same device"):
+        adapter._metric(
+            torch.empty((2, 4), dtype=torch.float32, device="meta"),
+            dict(adapter.encoder.named_parameters()),
+        )

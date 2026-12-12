@@ -117,7 +117,6 @@ class CrossFrameworkQNode:
                     backend == "statevector"
                     and mitigation == "none"
                     and not self.circuit.has_effects
-                    and not any(value is not None for value in self.backend_kwargs.values())
                 )
                 else "parameter_shift"
             )
@@ -145,9 +144,7 @@ class CrossFrameworkQNode:
     def _eval_single(self, theta_1d: np.ndarray) -> np.ndarray:
         mapping = self._binding(theta_1d)
         bound = self.circuit.bind(mapping) if self.n_params > 0 else self.circuit
-        return self._eval_bound(bound)
 
-    def _eval_bound(self, bound: Circuit) -> np.ndarray:
         if self.mitigation != "none":
             assert self.executor is not None
             vals = np.empty(self.n_outputs, dtype=np.float64)
@@ -169,18 +166,16 @@ class CrossFrameworkQNode:
                 vals[idx] = plan.run().expectation
             return vals
 
-        options = self.backend_kwargs.copy()
-        shots = options.pop("shots", None)
-        if shots is not None:
+        if self.backend_kwargs.get("shots") is not None:
             from ..sim.measurement import estimate
 
             return np.asarray(
-                estimate(bound, self.observables, shots=shots, **options).values[0],
+                estimate(bound, self.observables, **self.backend_kwargs).values[0],
                 dtype=np.float64,
             )
 
         return np.asarray(
-            expectations(bound, self.observables, **options),
+            expectations(bound, self.observables, **self.backend_kwargs),
             dtype=np.float64,
         )
 
@@ -284,7 +279,8 @@ class CrossFrameworkQNode:
         if (
             self.backend == "statevector"
             and self.mitigation == "none"
-            and not any(value is not None for value in self.backend_kwargs.values())
+            and self.backend_kwargs.get("shots") is None
+            and not self.backend_kwargs
         ):
             from .gradients import parameter_shift_vjp
 
@@ -308,6 +304,39 @@ class CrossFrameworkQNode:
         name_to_idx = {name: i for i, name in enumerate(self.param_names)}
         grad = np.zeros(self.n_params, dtype=np.float64)
         base_bound = self.circuit.bind(mapping)
+
+        def _eval_bound(c_bound: Circuit) -> np.ndarray:
+            if self.mitigation != "none":
+                assert self.executor is not None
+                out = np.empty(self.n_outputs, dtype=np.float64)
+                for m_idx, obs in enumerate(self.observables):
+                    if self.mitigation == "zne":
+                        out[m_idx] = mitigate_zne(
+                            c_bound, obs, self.executor, **self.mitigation_kwargs
+                        ).value
+                    else:
+                        out[m_idx] = mitigate_cdr(
+                            c_bound, obs, self.executor, **self.mitigation_kwargs
+                        ).value
+                return out
+            if self.backend == "pauli_prop":
+                out = np.empty(self.n_outputs, dtype=np.float64)
+                for m_idx, obs in enumerate(self.observables):
+                    out[m_idx] = (
+                        PauliPropagationPlan(c_bound, obs, **self.backend_kwargs).run().expectation
+                    )
+                return out
+            if self.backend_kwargs.get("shots") is not None:
+                from ..sim.measurement import estimate
+
+                return np.asarray(
+                    estimate(c_bound, self.observables, **self.backend_kwargs).values[0],
+                    dtype=np.float64,
+                )
+            return np.asarray(
+                expectations(c_bound, self.observables, **self.backend_kwargs),
+                dtype=np.float64,
+            )
 
         loop_blocks: set[tuple[int, ...]] = set()
         for path, op in self.circuit.walk_operations():
@@ -350,7 +379,7 @@ class CrossFrameworkQNode:
                             op.blocks,
                         ),
                     )
-                    d_gate += float(weight) * float(np.dot(cot, self._eval_bound(c_s)))
+                    d_gate += float(weight) * float(np.dot(cot, _eval_bound(c_s)))
                 # Chain rule: exact symbolic derivative of Expression when available
                 for pname in param.parameters:
                     if pname not in name_to_idx:
@@ -519,8 +548,8 @@ class CrossFrameworkQNode:
                     th = th.reshape(1)
                 elif th.shape[-1] != self.n_params:
                     raise ValidationError(
-                        f"Expected trailing dimension {self.n_params} parameters, "
-                        f"got shape {th.shape}."
+                        f"Expected trailing dimension {self.n_params} parameters, got shape "
+                        f"{th.shape}."
                     )
                 out_dtype = th.dtype
                 compute_dtype = (

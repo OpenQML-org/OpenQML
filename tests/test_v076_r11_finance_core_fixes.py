@@ -333,3 +333,78 @@ def test_wdro_dual_norm_exact_for_small_metric_diag() -> None:
     expected_f = math.sqrt(float(w @ np.linalg.solve(M, w)))
     got_f = plan_f._dual_norm(w)
     assert math.isclose(got_f, expected_f, rel_tol=1e-10)
+
+
+def test_svi_calibrate_high_vol_long_dated_surface() -> None:
+    from openqml.finance.pricing import SVILocalVolatilityEngine
+
+    eng = SVILocalVolatilityEngine()
+    res = eng.calibrate_and_verify(
+        forward=100.0,
+        maturities=[1.0, 10.0],
+        strikes_by_maturity=[[80.0, 100.0, 120.0], [80.0, 100.0, 120.0]],
+        market_vols_by_maturity=[[0.80, 0.80, 0.80], [0.80, 0.80, 0.80]],
+        mc_paths=200,
+        mc_steps=10,
+    )
+    assert np.isfinite(res.rmse_vol)
+
+
+def test_quantum_risk_simplex_projection_and_validation() -> None:
+    from openqml.errors import ValidationError
+    from openqml.finance.quantum_risk import (
+        QuantumFactorCVaRAllocator,
+        QuantumRegimeKellyAllocator,
+    )
+
+    proj = QuantumRegimeKellyAllocator._project_simplex(np.array([1e16, 0.0, 0.0]))
+    assert np.allclose(proj, np.array([1.0, 0.0, 0.0]), atol=1e-12)
+
+    with pytest.raises(ValidationError):
+        QuantumRegimeKellyAllocator(kelly_fraction=float("nan"))
+    with pytest.raises(ValidationError):
+        QuantumRegimeKellyAllocator(cvar_penalty=float("inf"))
+    with pytest.raises(ValidationError):
+        QuantumFactorCVaRAllocator(return_weight=float("nan"))
+    with pytest.raises(ValidationError):
+        QuantumFactorCVaRAllocator(return_weight=float("inf"))
+
+    R = np.random.default_rng(0).normal(0.001, 0.02, size=(20, 3))
+    with pytest.raises(ValidationError):
+        QuantumFactorCVaRAllocator(seed=0).allocate(R + 1j * R)
+    with pytest.raises(ValidationError):
+        QuantumFactorCVaRAllocator(seed=0).allocate(R > 0)
+    with pytest.raises(ValidationError):
+        QuantumRegimeKellyAllocator().allocate(R + 1j * R)
+
+
+def test_deadzone_projection_extreme_dynamic_range() -> None:
+    from openqml.finance.df_dro import solve_deadzone_projection
+
+    res = solve_deadzone_projection(
+        np.array([1e308, -1e308]),
+        np.array([0.5, 0.5]),
+        budget=1.0,
+        lower=0.0,
+        upper=1.0,
+        tc_costs=0.1,
+    )
+    assert np.isfinite(res.dual_nu)
+    assert np.allclose(res.weights, np.array([1.0, 0.0]), atol=1e-12)
+
+
+def test_apply_grover_matrix_free_validation() -> None:
+    from openqml.errors import ValidationError
+    from openqml.finance.rough_vol_iqae import IterativeQuantumAmplitudeEstimator
+
+    psi = np.array([1.0, 0.0], dtype=np.complex128)
+    with pytest.raises(ValidationError):
+        IterativeQuantumAmplitudeEstimator.apply_grover_matrix_free(psi, psi, 1, 0, power=-1)
+    with pytest.raises(ValidationError):
+        IterativeQuantumAmplitudeEstimator.apply_grover_matrix_free(
+            np.array([np.nan, 0.0]), psi, 1, 0, power=1
+        )
+    with pytest.raises(ValidationError):
+        IterativeQuantumAmplitudeEstimator.apply_grover_matrix_free(
+            np.array([1.0, 0.0, 0.0]), psi, 1, 0, power=1
+        )

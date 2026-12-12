@@ -8,6 +8,9 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 #define OPENQML_CAN_AVX2_RUNTIME 1
 #define OPENQML_AVX2_TARGET
 #define OPENQML_PORTABLE_DISPATCH 0
@@ -26,6 +29,25 @@
 #define OPENQML_PORTABLE_DISPATCH 0
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+#define OPENQML_CAN_AVX512_RUNTIME 1
+#define OPENQML_AVX512_TARGET
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define OPENQML_CAN_AVX512_RUNTIME 1
+#define OPENQML_AVX512_TARGET __attribute__((target("avx512f,avx512dq,avx512vl")))
+#else
+#define OPENQML_CAN_AVX512_RUNTIME 0
+#endif
+
+#if OPENQML_CAN_AVX2_RUNTIME || OPENQML_CAN_AVX512_RUNTIME
+static int _openqml_env_flag_enabled(const char *name)
+{
+    const char *val = getenv(name);
+    return val && (val[0] == '1' || val[0] == 't' || val[0] == 'T' ||
+                   val[0] == 'y' || val[0] == 'Y');
+}
+#endif
+
 #if OPENQML_CAN_AVX2_RUNTIME
 static int _openqml_has_avx2_fma(void)
 {
@@ -33,9 +55,7 @@ static int _openqml_has_avx2_fma(void)
     if (cached >= 0) {
         return cached;
     }
-    const char *no_simd = getenv("OPENQML_NO_SIMD");
-    if (no_simd && (no_simd[0] == '1' || no_simd[0] == 't' || no_simd[0] == 'T' ||
-                    no_simd[0] == 'y' || no_simd[0] == 'Y')) {
+    if (_openqml_env_flag_enabled("OPENQML_NO_SIMD")) {
         cached = 0;
         return 0;
     }
@@ -61,6 +81,46 @@ static int _openqml_has_avx2_fma(void)
     }
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     cached = ((ebx & (1u << 5)) != 0) ? 1 : 0;
+    return cached;
+#endif
+}
+#endif
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static int _openqml_has_avx512(void)
+{
+    static int cached = -1;
+    if (cached >= 0) {
+        return cached;
+    }
+    if (_openqml_env_flag_enabled("OPENQML_NO_SIMD") ||
+        _openqml_env_flag_enabled("OPENQML_NO_AVX512")) {
+        cached = 0;
+        return 0;
+    }
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+    cached = 1;
+    return 1;
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, NULL) < 7) {
+        cached = 0;
+        return 0;
+    }
+    __cpuid_count(1, 0, eax, ebx, ecx, edx);
+    if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 12)) == 0) {
+        cached = 0;
+        return 0;
+    }
+    uint32_t xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 0xE6u) != 0xE6u) {
+        cached = 0;
+        return 0;
+    }
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    const unsigned int req_ebx = (1u << 16) | (1u << 17) | (1u << 31);
+    cached = ((ebx & req_ebx) == req_ebx) ? 1 : 0;
     return cached;
 #endif
 }
@@ -160,6 +220,13 @@ static inline float64x2_t neon_cmul(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static inline OPENQML_AVX512_TARGET __m512d avx512_cmul(__m512d z, __m512d z_swap, __m512d mr, __m512d mi)
+{
+    return _mm512_fmaddsub_pd(z, mr, _mm512_mul_pd(z_swap, mi));
+}
+#endif
+
 #if OPENQML_CAN_AVX2_RUNTIME
 static OPENQML_AVX2_TARGET size_t avx2_negate_complex_range(char *dst, size_t count)
 {
@@ -177,11 +244,33 @@ static OPENQML_AVX2_TARGET size_t avx2_negate_complex_range(char *dst, size_t co
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_negate_complex_range(char *dst, size_t count)
+{
+    size_t i = 0;
+    const __m512d vsign = _mm512_set1_pd(-0.0);
+    double *p = (double *)(void *)dst;
+    for (; i + 8 <= count; i += 8, p += 16) {
+        _mm512_storeu_pd(p, _mm512_xor_pd(_mm512_loadu_pd(p), vsign));
+        _mm512_storeu_pd(p + 8, _mm512_xor_pd(_mm512_loadu_pd(p + 8), vsign));
+    }
+    for (; i + 4 <= count; i += 4, p += 8) {
+        _mm512_storeu_pd(p, _mm512_xor_pd(_mm512_loadu_pd(p), vsign));
+    }
+    return i;
+}
+#endif
+
 static inline void simd_negate_complex_range(char *dst, size_t count)
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && count >= 4 && (((uintptr_t)dst & 7u) == 0u)) {
+        i = avx512_negate_complex_range(dst, count);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && count >= 2 && (((uintptr_t)dst & 7u) == 0u)) {
+    if (i == 0 && _openqml_has_avx2_fma() && count >= 2 && (((uintptr_t)dst & 7u) == 0u)) {
         i = avx2_negate_complex_range(dst, count);
     }
 #endif
@@ -228,13 +317,45 @@ static OPENQML_AVX2_TARGET size_t avx2_scale_complex_range(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_scale_complex_range(
+    const char *src, char *dst, size_t count, Complex factor
+)
+{
+    size_t i = 0;
+    const __m512d fr = _mm512_set1_pd(factor.real);
+    const __m512d fi = _mm512_set1_pd(factor.imag);
+    const double *sp = (const double *)(const void *)src;
+    double *dp = (double *)(void *)dst;
+    for (; i + 8 <= count; i += 8, sp += 16, dp += 16) {
+        __m512d v0 = _mm512_loadu_pd(sp);
+        __m512d v1 = _mm512_loadu_pd(sp + 8);
+        __m512d v0_swap = _mm512_permute_pd(v0, 0x55);
+        __m512d v1_swap = _mm512_permute_pd(v1, 0x55);
+        _mm512_storeu_pd(dp, avx512_cmul(v0, v0_swap, fr, fi));
+        _mm512_storeu_pd(dp + 8, avx512_cmul(v1, v1_swap, fr, fi));
+    }
+    for (; i + 4 <= count; i += 4, sp += 8, dp += 8) {
+        __m512d v = _mm512_loadu_pd(sp);
+        __m512d v_swap = _mm512_permute_pd(v, 0x55);
+        _mm512_storeu_pd(dp, avx512_cmul(v, v_swap, fr, fi));
+    }
+    return i;
+}
+#endif
+
 static inline void simd_scale_complex_range(
     const char *src, char *dst, size_t count, Complex factor
 )
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && count >= 4 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        i = avx512_scale_complex_range(src, dst, count, factor);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && count >= 2 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+    if (i == 0 && _openqml_has_avx2_fma() && count >= 2 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
         i = avx2_scale_complex_range(src, dst, count, factor);
     }
 #endif
@@ -286,14 +407,60 @@ static OPENQML_AVX2_TARGET size_t avx2_apply_1q_range(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_apply_1q_range(
+    const char *src0, const char *src1, char *dst0, char *dst1,
+    size_t count, const Complex m[4]
+)
+{
+    size_t i = 0;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    const __m512d m0r = _mm512_set1_pd(m[0].real);
+    const __m512d m1r = _mm512_set1_pd(m[1].real);
+    const __m512d m2r = _mm512_set1_pd(m[2].real);
+    const __m512d m3r = _mm512_set1_pd(m[3].real);
+    const __m512d m0is = _mm512_mul_pd(_mm512_set1_pd(m[0].imag), sign_re);
+    const __m512d m1is = _mm512_mul_pd(_mm512_set1_pd(m[1].imag), sign_re);
+    const __m512d m2is = _mm512_mul_pd(_mm512_set1_pd(m[2].imag), sign_re);
+    const __m512d m3is = _mm512_mul_pd(_mm512_set1_pd(m[3].imag), sign_re);
+    const double *s0 = (const double *)(const void *)src0;
+    const double *s1 = (const double *)(const void *)src1;
+    double *d0 = (double *)(void *)dst0;
+    double *d1 = (double *)(void *)dst1;
+    for (; i + 4 <= count; i += 4, s0 += 8, s1 += 8, d0 += 8, d1 += 8) {
+        __m512d a = _mm512_loadu_pd(s0);
+        __m512d b = _mm512_loadu_pd(s1);
+        __m512d a_sw = _mm512_permute_pd(a, 0x55);
+        __m512d b_sw = _mm512_permute_pd(b, 0x55);
+        __m512d o0 = _mm512_mul_pd(a, m0r);
+        __m512d o1 = _mm512_mul_pd(a, m2r);
+        o0 = _mm512_fmadd_pd(a_sw, m0is, o0);
+        o1 = _mm512_fmadd_pd(a_sw, m2is, o1);
+        o0 = _mm512_fmadd_pd(b, m1r, o0);
+        o1 = _mm512_fmadd_pd(b, m3r, o1);
+        o0 = _mm512_fmadd_pd(b_sw, m1is, o0);
+        o1 = _mm512_fmadd_pd(b_sw, m3is, o1);
+        _mm512_storeu_pd(d0, o0);
+        _mm512_storeu_pd(d1, o1);
+    }
+    return i;
+}
+#endif
+
 static inline void simd_apply_1q_range(
     const char *src0, const char *src1, char *dst0, char *dst1,
     size_t count, const Complex m[4]
 )
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && count >= 4 &&
+        ((((uintptr_t)src0 | (uintptr_t)src1 | (uintptr_t)dst0 | (uintptr_t)dst1) & 7u) == 0u)) {
+        i = avx512_apply_1q_range(src0, src1, dst0, dst1, count, m);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && count >= 2 &&
+    if (i == 0 && _openqml_has_avx2_fma() && count >= 2 &&
         ((((uintptr_t)src0 | (uintptr_t)src1 | (uintptr_t)dst0 | (uintptr_t)dst1) & 7u) == 0u)) {
         i = avx2_apply_1q_range(src0, src1, dst0, dst1, count, m);
     }
@@ -357,13 +524,59 @@ static OPENQML_AVX2_TARGET size_t avx2_apply_1q_lsb_range(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_apply_1q_lsb_range(
+    const char *src, char *dst, size_t n_pairs, const Complex m[4]
+)
+{
+    size_t i = 0;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    const __m512d m0r = _mm512_set1_pd(m[0].real);
+    const __m512d m1r = _mm512_set1_pd(m[1].real);
+    const __m512d m2r = _mm512_set1_pd(m[2].real);
+    const __m512d m3r = _mm512_set1_pd(m[3].real);
+    const __m512d m0is = _mm512_mul_pd(_mm512_set1_pd(m[0].imag), sign_re);
+    const __m512d m1is = _mm512_mul_pd(_mm512_set1_pd(m[1].imag), sign_re);
+    const __m512d m2is = _mm512_mul_pd(_mm512_set1_pd(m[2].imag), sign_re);
+    const __m512d m3is = _mm512_mul_pd(_mm512_set1_pd(m[3].imag), sign_re);
+    const __m512i idx_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+    const __m512i idx_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+    const double *sp = (const double *)(const void *)src;
+    double *dp = (double *)(void *)dst;
+    for (; i + 4 <= n_pairs; i += 4, sp += 16, dp += 16) {
+        __m512d z0 = _mm512_loadu_pd(sp);
+        __m512d z1 = _mm512_loadu_pd(sp + 8);
+        __m512d a = _mm512_shuffle_f64x2(z0, z1, 0x88);
+        __m512d b = _mm512_shuffle_f64x2(z0, z1, 0xDD);
+        __m512d a_sw = _mm512_permute_pd(a, 0x55);
+        __m512d b_sw = _mm512_permute_pd(b, 0x55);
+        __m512d o0 = _mm512_mul_pd(a, m0r);
+        __m512d o1 = _mm512_mul_pd(a, m2r);
+        o0 = _mm512_fmadd_pd(a_sw, m0is, o0);
+        o1 = _mm512_fmadd_pd(a_sw, m2is, o1);
+        o0 = _mm512_fmadd_pd(b, m1r, o0);
+        o1 = _mm512_fmadd_pd(b, m3r, o1);
+        o0 = _mm512_fmadd_pd(b_sw, m1is, o0);
+        o1 = _mm512_fmadd_pd(b_sw, m3is, o1);
+        _mm512_storeu_pd(dp, _mm512_permutex2var_pd(o0, idx_lo, o1));
+        _mm512_storeu_pd(dp + 8, _mm512_permutex2var_pd(o0, idx_hi, o1));
+    }
+    return i;
+}
+#endif
+
 static inline void simd_apply_1q_lsb_range(
     const char *src, char *dst, size_t n_pairs, const Complex m[4]
 )
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && n_pairs >= 4 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        i = avx512_apply_1q_lsb_range(src, dst, n_pairs, m);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && n_pairs >= 2 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+    if (i == 0 && _openqml_has_avx2_fma() && n_pairs >= 2 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
         i = avx2_apply_1q_lsb_range(src, dst, n_pairs, m);
     }
 #endif
@@ -421,6 +634,90 @@ static OPENQML_AVX2_TARGET size_t avx2_apply_2q_range_hoisted(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_apply_2q_range_hoisted(
+    const char *s0, const char *s1, const char *s2, const char *s3,
+    char *p0, char *p1, char *p2, char *p3,
+    size_t count, const Complex m[16]
+)
+{
+    size_t i = 0;
+    const double *r0 = (const double *)(const void *)s0;
+    const double *r1 = (const double *)(const void *)s1;
+    const double *r2 = (const double *)(const void *)s2;
+    const double *r3 = (const double *)(const void *)s3;
+    double *d0 = (double *)(void *)p0;
+    double *d1 = (double *)(void *)p1;
+    double *d2 = (double *)(void *)p2;
+    double *d3 = (double *)(void *)p3;
+
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    __m512d mis[16];
+    for (size_t k = 0; k < 16; k++) {
+        mis[k] = _mm512_mul_pd(_mm512_set1_pd(m[k].imag), sign_re);
+    }
+
+    for (; i + 4 <= count; i += 4, r0 += 8, r1 += 8, r2 += 8, r3 += 8,
+         d0 += 8, d1 += 8, d2 += 8, d3 += 8) {
+        __m512d a = _mm512_loadu_pd(r0);
+        __m512d b = _mm512_loadu_pd(r1);
+        __m512d c = _mm512_loadu_pd(r2);
+        __m512d d = _mm512_loadu_pd(r3);
+
+        __m512d a_sw = _mm512_permute_pd(a, 0x55);
+        __m512d b_sw = _mm512_permute_pd(b, 0x55);
+        __m512d c_sw = _mm512_permute_pd(c, 0x55);
+        __m512d d_sw = _mm512_permute_pd(d, 0x55);
+
+        __m512d o0 = _mm512_mul_pd(a, _mm512_set1_pd(m[0].real));
+        __m512d o1 = _mm512_mul_pd(a, _mm512_set1_pd(m[4].real));
+        __m512d o2 = _mm512_mul_pd(a, _mm512_set1_pd(m[8].real));
+        __m512d o3 = _mm512_mul_pd(a, _mm512_set1_pd(m[12].real));
+
+        o0 = _mm512_fmadd_pd(a_sw, mis[0], o0);
+        o1 = _mm512_fmadd_pd(a_sw, mis[4], o1);
+        o2 = _mm512_fmadd_pd(a_sw, mis[8], o2);
+        o3 = _mm512_fmadd_pd(a_sw, mis[12], o3);
+
+        o0 = _mm512_fmadd_pd(b, _mm512_set1_pd(m[1].real), o0);
+        o1 = _mm512_fmadd_pd(b, _mm512_set1_pd(m[5].real), o1);
+        o2 = _mm512_fmadd_pd(b, _mm512_set1_pd(m[9].real), o2);
+        o3 = _mm512_fmadd_pd(b, _mm512_set1_pd(m[13].real), o3);
+
+        o0 = _mm512_fmadd_pd(b_sw, mis[1], o0);
+        o1 = _mm512_fmadd_pd(b_sw, mis[5], o1);
+        o2 = _mm512_fmadd_pd(b_sw, mis[9], o2);
+        o3 = _mm512_fmadd_pd(b_sw, mis[13], o3);
+
+        o0 = _mm512_fmadd_pd(c, _mm512_set1_pd(m[2].real), o0);
+        o1 = _mm512_fmadd_pd(c, _mm512_set1_pd(m[6].real), o1);
+        o2 = _mm512_fmadd_pd(c, _mm512_set1_pd(m[10].real), o2);
+        o3 = _mm512_fmadd_pd(c, _mm512_set1_pd(m[14].real), o3);
+
+        o0 = _mm512_fmadd_pd(c_sw, mis[2], o0);
+        o1 = _mm512_fmadd_pd(c_sw, mis[6], o1);
+        o2 = _mm512_fmadd_pd(c_sw, mis[10], o2);
+        o3 = _mm512_fmadd_pd(c_sw, mis[14], o3);
+
+        o0 = _mm512_fmadd_pd(d, _mm512_set1_pd(m[3].real), o0);
+        o1 = _mm512_fmadd_pd(d, _mm512_set1_pd(m[7].real), o1);
+        o2 = _mm512_fmadd_pd(d, _mm512_set1_pd(m[11].real), o2);
+        o3 = _mm512_fmadd_pd(d, _mm512_set1_pd(m[15].real), o3);
+
+        o0 = _mm512_fmadd_pd(d_sw, mis[3], o0);
+        o1 = _mm512_fmadd_pd(d_sw, mis[7], o1);
+        o2 = _mm512_fmadd_pd(d_sw, mis[11], o2);
+        o3 = _mm512_fmadd_pd(d_sw, mis[15], o3);
+
+        _mm512_storeu_pd(d0, o0);
+        _mm512_storeu_pd(d1, o1);
+        _mm512_storeu_pd(d2, o2);
+        _mm512_storeu_pd(d3, o3);
+    }
+    return i;
+}
+#endif
+
 static inline void simd_apply_2q_range_hoisted(
     const char *s0, const char *s1, const char *s2, const char *s3,
     char *p0, char *p1, char *p2, char *p3,
@@ -428,8 +725,15 @@ static inline void simd_apply_2q_range_hoisted(
 )
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && count >= 4 &&
+        ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)s2 | (uintptr_t)s3 |
+           (uintptr_t)p0 | (uintptr_t)p1 | (uintptr_t)p2 | (uintptr_t)p3) & 7u) == 0u)) {
+        i = avx512_apply_2q_range_hoisted(s0, s1, s2, s3, p0, p1, p2, p3, count, m);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && count >= 2 &&
+    if (i == 0 && _openqml_has_avx2_fma() && count >= 2 &&
         ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)s2 | (uintptr_t)s3 |
            (uintptr_t)p0 | (uintptr_t)p1 | (uintptr_t)p2 | (uintptr_t)p3) & 7u) == 0u)) {
         i = avx2_apply_2q_range_hoisted(s0, s1, s2, s3, p0, p1, p2, p3, count, m);
@@ -474,11 +778,37 @@ static OPENQML_AVX2_TARGET size_t avx2_probabilities_range(const char *src, char
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_probabilities_range(const char *src, char *dst, size_t count)
+{
+    size_t i = 0;
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    const double *sp = (const double *)(const void *)src;
+    double *dp = (double *)(void *)dst;
+    for (; i + 8 <= count; i += 8, sp += 16, dp += 8) {
+        __m512d v0 = _mm512_loadu_pd(sp);
+        __m512d v1 = _mm512_loadu_pd(sp + 8);
+        __m512d sq0 = _mm512_mul_pd(v0, v0);
+        __m512d sq1 = _mm512_mul_pd(v1, v1);
+        __m512d re_sq = _mm512_permutex2var_pd(sq0, idx_re, sq1);
+        __m512d im_sq = _mm512_permutex2var_pd(sq0, idx_im, sq1);
+        _mm512_storeu_pd(dp, _mm512_add_pd(re_sq, im_sq));
+    }
+    return i;
+}
+#endif
+
 static inline void simd_probabilities_range(const char *src, char *dst, size_t count)
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && count >= 8 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+        i = avx512_probabilities_range(src, dst, count);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && count >= 4 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
+    if (i == 0 && _openqml_has_avx2_fma() && count >= 4 && ((((uintptr_t)src | (uintptr_t)dst) & 7u) == 0u)) {
         i = avx2_probabilities_range(src, dst, count);
     }
 #endif
@@ -537,13 +867,56 @@ static OPENQML_AVX2_TARGET size_t avx2_diagonal_phase_range(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_diagonal_phase_range(
+    char *state_ptr, const char *re_ptr, const char *im_ptr, size_t count
+)
+{
+    size_t i = 0;
+    const __m512i idx_lo = _mm512_set_epi64(3, 3, 2, 2, 1, 1, 0, 0);
+    const __m512i idx_hi = _mm512_set_epi64(7, 7, 6, 6, 5, 5, 4, 4);
+    double *sp = (double *)(void *)state_ptr;
+    const double *rp = (const double *)(const void *)re_ptr;
+    const double *ip = (const double *)(const void *)im_ptr;
+    for (; i + 8 <= count; i += 8, sp += 16, rp += 8, ip += 8) {
+        __m512d r8 = _mm512_loadu_pd(rp);
+        __m512d i8 = _mm512_loadu_pd(ip);
+        __m512d pr0 = _mm512_permutexvar_pd(idx_lo, r8);
+        __m512d pi0 = _mm512_permutexvar_pd(idx_lo, i8);
+        __m512d pr1 = _mm512_permutexvar_pd(idx_hi, r8);
+        __m512d pi1 = _mm512_permutexvar_pd(idx_hi, i8);
+        __m512d z0 = _mm512_loadu_pd(sp);
+        __m512d z1 = _mm512_loadu_pd(sp + 8);
+        __m512d z0_sw = _mm512_permute_pd(z0, 0x55);
+        __m512d z1_sw = _mm512_permute_pd(z1, 0x55);
+        _mm512_storeu_pd(sp, avx512_cmul(z0, z0_sw, pr0, pi0));
+        _mm512_storeu_pd(sp + 8, avx512_cmul(z1, z1_sw, pr1, pi1));
+    }
+    for (; i + 4 <= count; i += 4, sp += 8, rp += 4, ip += 4) {
+        __m512d r4 = _mm512_castpd256_pd512(_mm256_loadu_pd(rp));
+        __m512d i4 = _mm512_castpd256_pd512(_mm256_loadu_pd(ip));
+        __m512d pr = _mm512_permutexvar_pd(idx_lo, r4);
+        __m512d pi = _mm512_permutexvar_pd(idx_lo, i4);
+        __m512d z = _mm512_loadu_pd(sp);
+        __m512d z_sw = _mm512_permute_pd(z, 0x55);
+        _mm512_storeu_pd(sp, avx512_cmul(z, z_sw, pr, pi));
+    }
+    return i;
+}
+#endif
+
 static inline void simd_diagonal_phase_range(
     char *state_ptr, const char *re_ptr, const char *im_ptr, size_t count
 )
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && count >= 4 && ((((uintptr_t)state_ptr | (uintptr_t)re_ptr | (uintptr_t)im_ptr) & 7u) == 0u)) {
+        i = avx512_diagonal_phase_range(state_ptr, re_ptr, im_ptr, count);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && count >= 2 && ((((uintptr_t)state_ptr | (uintptr_t)re_ptr | (uintptr_t)im_ptr) & 7u) == 0u)) {
+    if (i == 0 && _openqml_has_avx2_fma() && count >= 2 && ((((uintptr_t)state_ptr | (uintptr_t)re_ptr | (uintptr_t)im_ptr) & 7u) == 0u)) {
         i = avx2_diagonal_phase_range(state_ptr, re_ptr, im_ptr, count);
     }
 #endif
@@ -1020,11 +1393,40 @@ static OPENQML_AVX2_TARGET void avx2_apply_rz_lsb_range(char *row_state, size_t 
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET size_t avx512_apply_rz_lsb_range(char *row_state, size_t n_pairs, double c, double s)
+{
+    size_t i = 0;
+    const __m512d pr = _mm512_set1_pd(c);
+    const __m512d pi = _mm512_set_pd(s, s, -s, -s, s, s, -s, -s);
+    double *sp = (double *)(void *)row_state;
+    for (; i + 4 <= n_pairs; i += 4, sp += 16) {
+        __m512d v0 = _mm512_loadu_pd(sp);
+        __m512d v1 = _mm512_loadu_pd(sp + 8);
+        __m512d v0_swap = _mm512_permute_pd(v0, 0x55);
+        __m512d v1_swap = _mm512_permute_pd(v1, 0x55);
+        _mm512_storeu_pd(sp, avx512_cmul(v0, v0_swap, pr, pi));
+        _mm512_storeu_pd(sp + 8, avx512_cmul(v1, v1_swap, pr, pi));
+    }
+    for (; i + 2 <= n_pairs; i += 2, sp += 8) {
+        __m512d v = _mm512_loadu_pd(sp);
+        __m512d v_swap = _mm512_permute_pd(v, 0x55);
+        _mm512_storeu_pd(sp, avx512_cmul(v, v_swap, pr, pi));
+    }
+    return i;
+}
+#endif
+
 static inline void simd_apply_rz_lsb_range(char *row_state, size_t n_pairs, double c, double s)
 {
     size_t i = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && n_pairs >= 2 && (((uintptr_t)row_state & 7u) == 0u)) {
+        i = avx512_apply_rz_lsb_range(row_state, n_pairs, c, s);
+    }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-    if (_openqml_has_avx2_fma() && n_pairs >= 1 && (((uintptr_t)row_state & 7u) == 0u)) {
+    if (i == 0 && _openqml_has_avx2_fma() && n_pairs >= 1 && (((uintptr_t)row_state & 7u) == 0u)) {
         avx2_apply_rz_lsb_range(row_state, n_pairs, c, s);
         return;
     }
@@ -1678,6 +2080,56 @@ static OPENQML_AVX2_TARGET void avx2_expectation_pauli_z_chunk(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_expectation_pauli_z_chunk(
+    const char *row_state, size_t start, size_t end,
+    const uint64_t masks[8], size_t grp_len, double out_vals[8]
+)
+{
+    static const double s_table[8][8] = {
+        { 1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0},
+        { 1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0},
+        { 1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0},
+        { 1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0},
+        { 1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0},
+        { 1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0},
+        { 1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0},
+        { 1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0}
+    };
+    const __m512d vsign = _mm512_set1_pd(-0.0);
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    __m512d sign_even[8];
+    __m512d sign_odd[8];
+    __m512d acc[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        sign_even[g] = _mm512_loadu_pd(s_table[masks[g] & 7u]);
+        sign_odd[g] = _mm512_xor_pd(sign_even[g], vsign);
+        acc[g] = _mm512_setzero_pd();
+        hi_masks[g] = masks[g] & ~(uint64_t)7u;
+    }
+    const double *sp = (const double *)(const void *)(row_state + start * sizeof(Complex));
+    for (size_t idx = start; idx < end; idx += 8, sp += 16) {
+        __m512d v0 = _mm512_loadu_pd(sp);
+        __m512d v1 = _mm512_loadu_pd(sp + 8);
+        __m512d sq0 = _mm512_mul_pd(v0, v0);
+        __m512d sq1 = _mm512_mul_pd(v1, v1);
+        __m512d probs = _mm512_add_pd(
+            _mm512_permutex2var_pd(sq0, idx_re, sq1),
+            _mm512_permutex2var_pd(sq0, idx_im, sq1)
+        );
+        for (size_t g = 0; g < grp_len; g++) {
+            __m512d sv = parity64((uint64_t)idx & hi_masks[g]) ? sign_odd[g] : sign_even[g];
+            acc[g] = _mm512_fmadd_pd(probs, sv, acc[g]);
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_vals[g] = _mm512_reduce_add_pd(acc[g]);
+    }
+}
+#endif
+
 static void expectation_pauli_z_kernel(
     const char *state, size_t width, size_t rows,
     const char *mask_buf, size_t num_masks, char *out_buf
@@ -1703,6 +2155,48 @@ static void expectation_pauli_z_kernel(
                 masks[g] = load_u64(mask_buf, m + g);
             }
 
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (_openqml_has_avx512() && width >= 8 && (((uintptr_t)row_state & 7u) == 0u)) {
+#ifdef _OPENMP
+                if (par_inner) {
+                    const size_t chunk = 256u;
+                    const size_t n_chunks = width / chunk;
+                    #pragma omp parallel
+                    {
+                        double t_sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        double t_comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        #pragma omp for schedule(static) nowait
+                        for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                            size_t start = (size_t)ch * chunk;
+                            double vals[8] = {0.0};
+                            avx512_expectation_pauli_z_chunk(row_state, start, start + chunk, masks, grp_len, vals);
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&t_sums[g], &t_comps[g], vals[g]);
+                            }
+                        }
+                        #pragma omp critical
+                        {
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&sums[g], &comps[g], t_sums[g]);
+                                neumaier_add(&sums[g], &comps[g], t_comps[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    const size_t chunk = 256u;
+                    for (size_t start = 0; start < width; start += chunk) {
+                        size_t end = (width - start < chunk) ? width : (start + chunk);
+                        double vals[8] = {0.0};
+                        avx512_expectation_pauli_z_chunk(row_state, start, end, masks, grp_len, vals);
+                        for (size_t g = 0; g < grp_len; g++) {
+                            neumaier_add(&sums[g], &comps[g], vals[g]);
+                        }
+                    }
+                }
+            } else
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
             if (_openqml_has_avx2_fma() && width >= 4 && (((uintptr_t)row_state & 7u) == 0u)) {
 #ifdef _OPENMP
@@ -6889,6 +7383,7 @@ static PyObject *kernel_capabilities(PyObject *self, PyObject *args)
         return NULL;
     }
     const char *simd = "scalar";
+    int has_avx512 = 0;
     int has_avx2 = 0;
     int has_fma = 0;
     int has_neon = 0;
@@ -6905,8 +7400,15 @@ static PyObject *kernel_capabilities(PyObject *self, PyObject *args)
     simd = "neon";
     has_neon = 1;
 #endif
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512()) {
+        simd = "avx512";
+        has_avx512 = 1;
+        has_fma = 1;
+    }
+#endif
 #if defined(__FMA__)
-    if (has_avx2) {
+    if (has_avx2 || has_avx512) {
         has_fma = 1;
     }
 #endif
@@ -6915,14 +7417,16 @@ static PyObject *kernel_capabilities(PyObject *self, PyObject *args)
     max_threads = (long)omp_get_max_threads();
 #endif
     PyObject *v_simd = PyUnicode_FromString(simd);
+    PyObject *v_avx512 = PyBool_FromLong(has_avx512);
     PyObject *v_avx2 = PyBool_FromLong(has_avx2);
     PyObject *v_fma = PyBool_FromLong(has_fma);
     PyObject *v_neon = PyBool_FromLong(has_neon);
     PyObject *v_omp = PyBool_FromLong(has_openmp);
     PyObject *v_thr = PyLong_FromLong(max_threads);
     PyObject *v_port = PyBool_FromLong(portable_dispatch);
-    if (!v_simd || !v_avx2 || !v_fma || !v_neon || !v_omp || !v_thr || !v_port) {
+    if (!v_simd || !v_avx512 || !v_avx2 || !v_fma || !v_neon || !v_omp || !v_thr || !v_port) {
         Py_XDECREF(v_simd);
+        Py_XDECREF(v_avx512);
         Py_XDECREF(v_avx2);
         Py_XDECREF(v_fma);
         Py_XDECREF(v_neon);
@@ -6933,6 +7437,8 @@ static PyObject *kernel_capabilities(PyObject *self, PyObject *args)
         return NULL;
     }
     PyDict_SetItemString(info, "simd", v_simd);
+    PyDict_SetItemString(info, "active_isa", v_simd);
+    PyDict_SetItemString(info, "avx512", v_avx512);
     PyDict_SetItemString(info, "avx2", v_avx2);
     PyDict_SetItemString(info, "fma", v_fma);
     PyDict_SetItemString(info, "neon", v_neon);
@@ -6940,12 +7446,65 @@ static PyObject *kernel_capabilities(PyObject *self, PyObject *args)
     PyDict_SetItemString(info, "max_threads", v_thr);
     PyDict_SetItemString(info, "portable_dispatch", v_port);
     Py_DECREF(v_simd);
+    Py_DECREF(v_avx512);
     Py_DECREF(v_avx2);
     Py_DECREF(v_fma);
     Py_DECREF(v_neon);
     Py_DECREF(v_omp);
     Py_DECREF(v_thr);
     Py_DECREF(v_port);
+    return info;
+}
+
+static PyObject *simd_capabilities(PyObject *self, PyObject *args)
+{
+    (void)self;
+    (void)args;
+    PyObject *info = PyDict_New();
+    if (!info) {
+        return NULL;
+    }
+    const char *active_isa = "scalar";
+    int has_avx512 = 0;
+    int has_avx2 = 0;
+    int has_openmp = 0;
+#if OPENQML_CAN_AVX2_RUNTIME
+    if (_openqml_has_avx2_fma()) {
+        active_isa = "avx2";
+        has_avx2 = 1;
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    active_isa = "neon";
+#endif
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512()) {
+        active_isa = "avx512";
+        has_avx512 = 1;
+    }
+#endif
+#ifdef _OPENMP
+    has_openmp = 1;
+#endif
+    PyObject *v_avx512 = PyBool_FromLong(has_avx512);
+    PyObject *v_avx2 = PyBool_FromLong(has_avx2);
+    PyObject *v_omp = PyBool_FromLong(has_openmp);
+    PyObject *v_isa = PyUnicode_FromString(active_isa);
+    if (!v_avx512 || !v_avx2 || !v_omp || !v_isa) {
+        Py_XDECREF(v_avx512);
+        Py_XDECREF(v_avx2);
+        Py_XDECREF(v_omp);
+        Py_XDECREF(v_isa);
+        Py_DECREF(info);
+        return NULL;
+    }
+    PyDict_SetItemString(info, "avx512", v_avx512);
+    PyDict_SetItemString(info, "avx2", v_avx2);
+    PyDict_SetItemString(info, "openmp", v_omp);
+    PyDict_SetItemString(info, "active_isa", v_isa);
+    Py_DECREF(v_avx512);
+    Py_DECREF(v_avx2);
+    Py_DECREF(v_omp);
+    Py_DECREF(v_isa);
     return info;
 }
 
@@ -7399,6 +7958,82 @@ static OPENQML_AVX2_TARGET double avx2_adjoint_1q_block(
 }
 #endif
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET double avx512_adjoint_1q_block(
+    Complex *s0_c, Complex *s1_c, Complex *c0_c, Complex *c1_c,
+    size_t count, int32_t ty, int is_last, const Complex u[4]
+)
+{
+    double *s0 = (double *)(void *)s0_c;
+    double *s1 = (double *)(void *)s1_c;
+    double *c0 = (double *)(void *)c0_c;
+    double *c1 = (double *)(void *)c1_c;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    const __m512d m0r = _mm512_set1_pd(u[0].real);
+    const __m512d m1r = _mm512_set1_pd(u[1].real);
+    const __m512d m2r = _mm512_set1_pd(u[2].real);
+    const __m512d m3r = _mm512_set1_pd(u[3].real);
+    const __m512d m0is = _mm512_mul_pd(_mm512_set1_pd(u[0].imag), sign_re);
+    const __m512d m1is = _mm512_mul_pd(_mm512_set1_pd(u[1].imag), sign_re);
+    const __m512d m2is = _mm512_mul_pd(_mm512_set1_pd(u[2].imag), sign_re);
+    const __m512d m3is = _mm512_mul_pd(_mm512_set1_pd(u[3].imag), sign_re);
+    __m512d v_acc = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 4u <= count; i += 4u, s0 += 8, s1 += 8, c0 += 8, c1 += 8) {
+        __m512d s0v = _mm512_loadu_pd(s0);
+        __m512d s1v = _mm512_loadu_pd(s1);
+        __m512d c0v = _mm512_loadu_pd(c0);
+        __m512d c1v = _mm512_loadu_pd(c1);
+        __m512d c0_sw = _mm512_permute_pd(c0v, 0x55);
+        __m512d c1_sw = _mm512_permute_pd(c1v, 0x55);
+        if (ty == 1) {
+            v_acc = _mm512_fmadd_pd(c0_sw, s0v, v_acc);
+            v_acc = _mm512_fnmadd_pd(c1_sw, s1v, v_acc);
+        } else if (ty == 2) {
+            v_acc = _mm512_fmadd_pd(c0_sw, s1v, v_acc);
+            v_acc = _mm512_fmadd_pd(c1_sw, s0v, v_acc);
+        } else if (ty == 3) {
+            v_acc = _mm512_fmadd_pd(c1v, s0v, v_acc);
+            v_acc = _mm512_fnmadd_pd(c0v, s1v, v_acc);
+        } else if (ty == 4) {
+            v_acc = _mm512_fmadd_pd(c1_sw, s1v, v_acc);
+        }
+        if (!is_last) {
+            __m512d s0_sw = _mm512_permute_pd(s0v, 0x55);
+            __m512d s1_sw = _mm512_permute_pd(s1v, 0x55);
+            __m512d ns0 = _mm512_mul_pd(s0v, m0r);
+            __m512d ns1 = _mm512_mul_pd(s0v, m2r);
+            __m512d nc0 = _mm512_mul_pd(c0v, m0r);
+            __m512d nc1 = _mm512_mul_pd(c0v, m2r);
+            ns0 = _mm512_fmadd_pd(s0_sw, m0is, ns0);
+            ns1 = _mm512_fmadd_pd(s0_sw, m2is, ns1);
+            nc0 = _mm512_fmadd_pd(c0_sw, m0is, nc0);
+            nc1 = _mm512_fmadd_pd(c0_sw, m2is, nc1);
+            ns0 = _mm512_fmadd_pd(s1v, m1r, ns0);
+            ns1 = _mm512_fmadd_pd(s1v, m3r, ns1);
+            nc0 = _mm512_fmadd_pd(c1v, m1r, nc0);
+            nc1 = _mm512_fmadd_pd(c1v, m3r, nc1);
+            ns0 = _mm512_fmadd_pd(s1_sw, m1is, ns0);
+            ns1 = _mm512_fmadd_pd(s1_sw, m3is, ns1);
+            nc0 = _mm512_fmadd_pd(c1_sw, m1is, nc0);
+            nc1 = _mm512_fmadd_pd(c1_sw, m3is, nc1);
+            _mm512_storeu_pd(s0, ns0);
+            _mm512_storeu_pd(s1, ns1);
+            _mm512_storeu_pd(c0, nc0);
+            _mm512_storeu_pd(c1, nc1);
+        }
+    }
+    if (ty == 1 || ty == 2) {
+        return _mm512_reduce_add_pd(_mm512_mul_pd(v_acc, sign_re));
+    } else if (ty == 3) {
+        return _mm512_reduce_add_pd(v_acc);
+    } else if (ty == 4) {
+        return -2.0 * _mm512_reduce_add_pd(_mm512_mul_pd(v_acc, sign_re));
+    }
+    return 0.0;
+}
+#endif
+
 static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -7545,8 +8180,15 @@ static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
                         Complex *c0 = c + b;
                         Complex *c1 = c + b + m0;
                         size_t j = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+                        if (_openqml_has_avx512() && m0 >= 4u &&
+                            ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)c0 | (uintptr_t)c1) & 7u) == 0u)) {
+                            acc += avx512_adjoint_1q_block(s0, s1, c0, c1, m0, ty, is_last, u);
+                            j = m0 & ~(size_t)3u;
+                        }
+#endif
 #if OPENQML_CAN_AVX2_RUNTIME
-                        if (_openqml_has_avx2_fma() && m0 >= 2u &&
+                        if (j == 0 && _openqml_has_avx2_fma() && m0 >= 2u &&
                             ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)c0 | (uintptr_t)c1) & 7u) == 0u)) {
                             acc += avx2_adjoint_1q_block(s0, s1, c0, c1, m0, ty, is_last, u);
                             j = m0 & ~(size_t)1u;
@@ -10010,6 +10652,8 @@ static PyMethodDef methods[] = {
      "Single-call C99 exact MPS-MPS inner product <phi|psi> across arbitrary qubit counts."},
     {"kernel_capabilities", kernel_capabilities, METH_NOARGS,
      "Return active SIMD and OpenMP capabilities of the compiled CPU kernel."},
+    {"simd_capabilities", simd_capabilities, METH_NOARGS,
+     "Return active SIMD ISA and OpenMP capability flags."},
     {NULL, NULL, 0, NULL},
 };
 

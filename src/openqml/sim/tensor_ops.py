@@ -114,18 +114,26 @@ def _greedy_plan(
 
     out_set = set(output_edges)
     edge_refcount: dict[Any, int] = {}
-    for edges in tensor_edges:
-        for e in set(edges):
+    active: dict[int, tuple[Any, ...]] = {}
+    active_sets: dict[int, set[Any]] = {}
+    active_dims: dict[int, int] = {}
+
+    for i, edges in enumerate(tensor_edges):
+        et = tuple(edges)
+        es = set(et)
+        active[i] = et
+        active_sets[i] = es
+        active_dims[i] = _edge_dim(et, size_dict)
+        for e in es:
             edge_refcount[e] = edge_refcount.get(e, 0) + 1
 
-    active: dict[int, tuple[Any, ...]] = {i: tuple(edges) for i, edges in enumerate(tensor_edges)}
     steps: list[tuple[int, int, tuple[Any, ...]]] = []
     next_id = num_tensors
 
     max_rank = max(len(e) for e in active.values())
-    max_dim = max(_edge_dim(e, size_dict) for e in active.values())
+    max_dim = max(active_dims.values())
     total_flops = 0
-    current_mem = sum(_edge_dim(e, size_dict) for e in active.values())
+    current_mem = sum(active_dims.values())
     peak_mem = current_mem
 
     while len(active) > 1:
@@ -134,86 +142,101 @@ def _greedy_plan(
         best_pair: tuple[int, int] | None = None
         best_out_edges: tuple[Any, ...] = ()
         best_flops = 0
+        best_out_dim = 0
 
         edge_to_tensors: dict[Any, list[int]] = {}
         for tid in ids:
-            for e in set(active[tid]):
+            for e in active_sets[tid]:
                 edge_to_tensors.setdefault(e, []).append(tid)
 
         candidate_pairs: set[tuple[int, int]] = set()
         for tids in edge_to_tensors.values():
-            if len(tids) >= 2:
-                for idx_a in range(len(tids)):
+            n_tids = len(tids)
+            if n_tids >= 2:
+                for idx_a in range(n_tids):
                     ta = tids[idx_a]
-                    for idx_b in range(idx_a + 1, len(tids)):
+                    for idx_b in range(idx_a + 1, n_tids):
                         tb = tids[idx_b]
-                        pair = (ta, tb) if ta < tb else (tb, ta)
-                        candidate_pairs.add(pair)
+                        candidate_pairs.add((ta, tb) if ta < tb else (tb, ta))
 
         if not candidate_pairs:
             sorted_ids = sorted(
                 ids,
-                key=lambda tid: (_edge_dim(active[tid], size_dict), len(active[tid]), tid),
+                key=lambda tid: (active_dims[tid], len(active[tid]), tid),
             )
             candidate_pairs.add((sorted_ids[0], sorted_ids[1]))
 
         for tid_a, tid_b in candidate_pairs:
             edges_a = active[tid_a]
             edges_b = active[tid_b]
-            set_a = set(edges_a)
-            set_b = set(edges_b)
+            set_a = active_sets[tid_a]
+            set_b = active_sets[tid_b]
             shared = set_a & set_b
             union_edges = set_a | set_b
 
             out_edges_list: list[Any] = []
+            seen_out: set[Any] = set()
             for e in edges_a:
-                if e in out_set or e not in shared or edge_refcount.get(e, 0) > 2:
-                    if e not in out_edges_list:
-                        out_edges_list.append(e)
+                if (e in out_set or e not in shared or edge_refcount.get(e, 0) > 2) and (
+                    e not in seen_out
+                ):
+                    seen_out.add(e)
+                    out_edges_list.append(e)
             for e in edges_b:
-                if e in out_set or e not in shared or edge_refcount.get(e, 0) > 2:
-                    if e not in out_edges_list:
-                        out_edges_list.append(e)
+                if (e in out_set or e not in shared or edge_refcount.get(e, 0) > 2) and (
+                    e not in seen_out
+                ):
+                    seen_out.add(e)
+                    out_edges_list.append(e)
 
             out_edges = tuple(out_edges_list)
             out_dim = _edge_dim(out_edges, size_dict)
             flops = _edge_dim(tuple(union_edges), size_dict)
-            in_dim = _edge_dim(edges_a, size_dict) + _edge_dim(edges_b, size_dict)
+            in_dim = active_dims[tid_a] + active_dims[tid_b]
             score = (out_dim, out_dim - in_dim, flops, tid_a, tid_b)
             if best_score is None or score < best_score:
                 best_score = score
                 best_pair = (tid_a, tid_b)
                 best_out_edges = out_edges
                 best_flops = flops
+                best_out_dim = out_dim
 
         assert best_pair is not None
         tid_a, tid_b = best_pair
-        edges_a = active.pop(tid_a)
-        edges_b = active.pop(tid_b)
+        active.pop(tid_a)
+        active.pop(tid_b)
+        set_a = active_sets.pop(tid_a)
+        set_b = active_sets.pop(tid_b)
+        dim_a = active_dims.pop(tid_a)
+        dim_b = active_dims.pop(tid_b)
 
-        for e in set(edges_a):
-            edge_refcount[e] -= 1
-            if edge_refcount[e] == 0:
+        for e in set_a:
+            rc = edge_refcount[e] - 1
+            if rc == 0:
                 edge_refcount.pop(e)
-        for e in set(edges_b):
-            edge_refcount[e] -= 1
-            if edge_refcount[e] == 0:
+            else:
+                edge_refcount[e] = rc
+        for e in set_b:
+            rc = edge_refcount[e] - 1
+            if rc == 0:
                 edge_refcount.pop(e)
-        for e in set(best_out_edges):
+            else:
+                edge_refcount[e] = rc
+        out_edge_set = set(best_out_edges)
+        for e in out_edge_set:
             edge_refcount[e] = edge_refcount.get(e, 0) + 1
 
         out_id = next_id
         next_id += 1
         active[out_id] = best_out_edges
+        active_sets[out_id] = out_edge_set
+        active_dims[out_id] = best_out_dim
         steps.append((tid_a, tid_b, best_out_edges))
 
-        dim_a = _edge_dim(edges_a, size_dict)
-        dim_b = _edge_dim(edges_b, size_dict)
-        dim_out = _edge_dim(best_out_edges, size_dict)
         max_rank = max(max_rank, len(best_out_edges))
-        max_dim = max(max_dim, dim_out)
+        max_dim = max(max_dim, best_out_dim)
         total_flops += best_flops
-        current_mem = current_mem - dim_a - dim_b + dim_out
+        current_mem = current_mem - dim_a - dim_b + best_out_dim
         peak_mem = max(peak_mem, current_mem)
 
     return _PlannedPath(
@@ -263,7 +286,6 @@ def _branch_and_bound_plan(
     init_max_rank = max(len(e) for e in tensor_edges)
     init_max_dim = max(_edge_dim(e, size_dict) for e in tensor_edges)
 
-    # Memoize best (flops_so_far, peak_mem_so_far) per partition of initial tensors.
     visited: dict[tuple[int, ...], tuple[int, int]] = {}
     expansions = 0
 
@@ -331,14 +353,19 @@ def _branch_and_bound_plan(
             union_edges = set_a | set_b
 
             out_edges_list: list[Any] = []
+            seen_out: set[Any] = set()
             for e in edges_a:
-                if e in out_set or e not in shared or refcount.get(e, 0) > 2:
-                    if e not in out_edges_list:
-                        out_edges_list.append(e)
+                if (e in out_set or e not in shared or refcount.get(e, 0) > 2) and (
+                    e not in seen_out
+                ):
+                    seen_out.add(e)
+                    out_edges_list.append(e)
             for e in edges_b:
-                if e in out_set or e not in shared or refcount.get(e, 0) > 2:
-                    if e not in out_edges_list:
-                        out_edges_list.append(e)
+                if (e in out_set or e not in shared or refcount.get(e, 0) > 2) and (
+                    e not in seen_out
+                ):
+                    seen_out.add(e)
+                    out_edges_list.append(e)
             out_edges = tuple(out_edges_list)
             step_flops = _edge_dim(tuple(union_edges), size_dict)
             out_dim = _edge_dim(out_edges, size_dict)
@@ -348,7 +375,6 @@ def _branch_and_bound_plan(
         if not candidates:
             return
 
-        # Admissible lower bound on remaining work: at least one contraction remains.
         min_step_flops = min(c[1] for c in candidates)
         if flops_so_far + min_step_flops > best_flops:
             return
@@ -430,28 +456,28 @@ def _branch_and_bound_plan(
     )
 
 
-def _contract_pair(
-    arr_a: np.ndarray,
+@lru_cache(maxsize=2048)
+def _plan_pair_contraction(
     edges_a: tuple[Any, ...],
-    arr_b: np.ndarray,
     edges_b: tuple[Any, ...],
     out_edges: tuple[Any, ...],
-) -> np.ndarray:
+) -> tuple[Any, ...]:
+    """Compile and cache an execution plan for a binary tensor contraction."""
     ndim_a = len(edges_a)
     ndim_b = len(edges_b)
+    ndim_out = len(out_edges)
     set_a = set(edges_a)
     set_b = set(edges_b)
-    if len(set_a) == ndim_a and len(set_b) == ndim_b:
-        # Scalar (0-D) fast-path
+    set_out = set(out_edges)
+
+    if len(set_a) == ndim_a and len(set_b) == ndim_b and len(set_out) == ndim_out:
         if ndim_a == 0 or ndim_b == 0:
             cur_edges = edges_a + edges_b
             if cur_edges == out_edges:
-                return np.asarray(arr_a * arr_b)
-            if len(cur_edges) == len(out_edges) and set(cur_edges) == set(out_edges):
-                res = np.asarray(arr_a * arr_b)
-                return np.transpose(res, [cur_edges.index(e) for e in out_edges])
+                return ("scalar", None)
+            if len(cur_edges) == ndim_out and set(cur_edges) == set_out:
+                return ("scalar", tuple(cur_edges.index(e) for e in out_edges))
 
-        set_out = set(out_edges)
         shared = set_a & set_b
         if shared.isdisjoint(set_out):
             pos_b = {e: idx for idx, e in enumerate(edges_b)}
@@ -465,62 +491,297 @@ def _contract_pair(
 
             ca_set = set(contract_a)
             cb_set = set(contract_b)
-            cur_edges = tuple(e for i, e in enumerate(edges_a) if i not in ca_set) + tuple(
-                e for i, e in enumerate(edges_b) if i not in cb_set
-            )
-            if len(cur_edges) == len(out_edges) and set(cur_edges) == set_out:
-                k = len(contract_a)
+            free_a = tuple(i for i in range(ndim_a) if i not in ca_set)
+            free_b = tuple(i for i in range(ndim_b) if i not in cb_set)
+            free_a_edges = tuple(edges_a[i] for i in free_a)
+            free_b_edges = tuple(edges_b[i] for i in free_b)
+            cur_edges = free_a_edges + free_b_edges
+            if len(cur_edges) == ndim_out and set(cur_edges) == set_out:
+                ca_t = tuple(contract_a)
+                cb_t = tuple(contract_b)
+                k = len(ca_t)
                 if k == 0:
-                    res = np.multiply.outer(arr_a, arr_b)
-                elif ndim_a == 1 and ndim_b == 1:
-                    # 1D inner product fast-path
-                    return np.asarray(np.dot(arr_a, arr_b))
-                elif k == 1 and ndim_a <= 2 and ndim_b <= 2:
-                    # Direct BLAS GEMM / GEMV fast-path
-                    a_mat = arr_a if (ndim_a == 1 or contract_a[0] == 1) else arr_a.T
-                    b_mat = arr_b if (ndim_b == 1 or contract_b[0] == 0) else arr_b.T
-                    res = np.matmul(a_mat, b_mat)
-                elif (
-                    not cur_edges
-                    and contract_a == contract_b
-                    and arr_a.flags.c_contiguous
-                    and arr_b.flags.c_contiguous
-                ):
-                    # Full contiguous contraction to scalar via BLAS dot
-                    return np.asarray(np.dot(arr_a.ravel(), arr_b.ravel()))
-                elif (
-                    arr_a.flags.c_contiguous
-                    and arr_b.flags.c_contiguous
-                    and contract_a == list(range(ndim_a - k, ndim_a))
-                    and contract_b == list(range(k))
-                ):
-                    # Contiguous trailing-a / leading-b zero-copy 2D BLAS matmul fast-path
-                    c_dim = math.prod(arr_a.shape[ndim_a - k :])
-                    fa_shape = arr_a.shape[: ndim_a - k]
-                    fb_shape = arr_b.shape[k:]
-                    res = np.matmul(
-                        arr_a.reshape(math.prod(fa_shape), c_dim),
-                        arr_b.reshape(c_dim, math.prod(fb_shape)),
-                    ).reshape(*fa_shape, *fb_shape)
-                else:
-                    res = np.tensordot(arr_a, arr_b, axes=(contract_a, contract_b))
+                    out_perm = (
+                        None
+                        if cur_edges == out_edges
+                        else tuple(cur_edges.index(e) for e in out_edges)
+                    )
+                    return ("outer", out_perm)
+                if not free_a and not free_b:
+                    same_order = ca_t == cb_t and ca_t == tuple(range(k))
+                    return ("dot", same_order, ca_t, cb_t)
 
-                if cur_edges == out_edges:
-                    return res
-                if len(cur_edges) == 2:
-                    return res.T
-                return np.transpose(res, [cur_edges.index(e) for e in out_edges])
+                if ca_t == tuple(range(ndim_a - k, ndim_a)):
+                    a_mode = 0  # trailing contracted -> reshape(M, C)
+                elif ca_t == tuple(range(k)):
+                    a_mode = 1  # leading contracted -> reshape(C, M).T
+                else:
+                    a_mode = 2  # general transpose
+
+                if cb_t == tuple(range(k)):
+                    b_mode = 0  # leading contracted -> reshape(C, N)
+                elif cb_t == tuple(range(ndim_b - k, ndim_b)):
+                    b_mode = 1  # trailing contracted -> reshape(N, C).T
+                else:
+                    b_mode = 2  # general transpose
+
+                perm_a = free_a + ca_t
+                perm_b = cb_t + free_b
+                swap_out = bool(free_a and free_b and out_edges == free_b_edges + free_a_edges)
+                out_perm = (
+                    None
+                    if (swap_out or cur_edges == out_edges)
+                    else tuple(cur_edges.index(e) for e in out_edges)
+                )
+                return (
+                    "gemm",
+                    a_mode,
+                    b_mode,
+                    free_a,
+                    free_b,
+                    ca_t,
+                    cb_t,
+                    perm_a,
+                    perm_b,
+                    swap_out,
+                    out_perm,
+                )
+
+        # Batched GEMM / elementwise path when shared edges appear in out_edges
+        batch_set = shared & set_out
+        if batch_set and set_out <= (set_a | set_b):
+            pos_b = {e: idx for idx, e in enumerate(edges_b)}
+            batch_edges = tuple(e for e in out_edges if e in batch_set)
+            batch_a = tuple(edges_a.index(e) for e in batch_edges)
+            batch_b = tuple(pos_b[e] for e in batch_edges)
+            contract_edges = tuple(e for e in edges_a if e in shared and e not in batch_set)
+            contract_a = tuple(edges_a.index(e) for e in contract_edges)
+            contract_b = tuple(pos_b[e] for e in contract_edges)
+            free_a = tuple(i for i, e in enumerate(edges_a) if e not in shared and e in set_out)
+            free_b = tuple(i for i, e in enumerate(edges_b) if e not in shared and e in set_out)
+            sum_a = tuple(i for i, e in enumerate(edges_a) if e not in shared and e not in set_out)
+            sum_b = tuple(i for i, e in enumerate(edges_b) if e not in shared and e not in set_out)
+            if not sum_a and not sum_b:
+                cur_edges = (
+                    batch_edges
+                    + tuple(edges_a[i] for i in free_a)
+                    + tuple(edges_b[i] for i in free_b)
+                )
+                out_perm = (
+                    None if cur_edges == out_edges else tuple(cur_edges.index(e) for e in out_edges)
+                )
+                if not contract_a and not free_a and not free_b:
+                    perm_a_ew = None if batch_a == tuple(range(ndim_a)) else batch_a
+                    perm_b_ew = None if batch_b == tuple(range(ndim_b)) else batch_b
+                    return ("elemwise", perm_a_ew, perm_b_ew, out_perm)
+
+                nb = len(batch_a)
+                k = len(contract_a)
+                nf_a = len(free_a)
+                nf_b = len(free_b)
+                batch_lead_a = batch_a == tuple(range(nb))
+                batch_lead_b = batch_b == tuple(range(nb))
+
+                if (
+                    batch_lead_a
+                    and free_a == tuple(range(nb, nb + nf_a))
+                    and contract_a == tuple(range(nb + nf_a, ndim_a))
+                ):
+                    a_mode = 0  # (B, M, C) zero-copy
+                elif (
+                    batch_lead_a
+                    and contract_a == tuple(range(nb, nb + k))
+                    and free_a == tuple(range(nb + k, ndim_a))
+                ):
+                    a_mode = 1  # (B, C, M).swapaxes(1, 2) zero-copy
+                else:
+                    a_mode = 2
+
+                if (
+                    batch_lead_b
+                    and contract_b == tuple(range(nb, nb + k))
+                    and free_b == tuple(range(nb + k, ndim_b))
+                ):
+                    b_mode = 0  # (B, C, N) zero-copy
+                elif (
+                    batch_lead_b
+                    and free_b == tuple(range(nb, nb + nf_b))
+                    and contract_b == tuple(range(nb + nf_b, ndim_b))
+                ):
+                    b_mode = 1  # (B, N, C).swapaxes(1, 2) zero-copy
+                else:
+                    b_mode = 2
+
+                perm_a = batch_a + free_a + contract_a
+                perm_b = batch_b + contract_b + free_b
+                return (
+                    "batched_gemm",
+                    a_mode,
+                    b_mode,
+                    batch_a,
+                    free_a,
+                    free_b,
+                    contract_a,
+                    perm_a,
+                    perm_b,
+                    out_perm,
+                )
 
     all_labels = list(dict.fromkeys((*edges_a, *edges_b, *out_edges)))
     sym = {edge: i for i, edge in enumerate(all_labels)}
-    args = [
-        arr_a,
-        [sym[e] for e in edges_a],
-        arr_b,
-        [sym[e] for e in edges_b],
-        [sym[e] for e in out_edges],
-    ]
-    return np.einsum(*args, optimize=False)
+    return (
+        "einsum",
+        tuple(sym[e] for e in edges_a),
+        tuple(sym[e] for e in edges_b),
+        tuple(sym[e] for e in out_edges),
+    )
+
+
+def _contract_pair(
+    arr_a: np.ndarray,
+    edges_a: tuple[Any, ...],
+    arr_b: np.ndarray,
+    edges_b: tuple[Any, ...],
+    out_edges: tuple[Any, ...],
+) -> np.ndarray:
+    plan = _plan_pair_contraction(edges_a, edges_b, out_edges)
+    kind = plan[0]
+
+    if kind == "gemm":
+        (
+            _,
+            a_mode,
+            b_mode,
+            free_a,
+            free_b,
+            contract_a,
+            contract_b,
+            perm_a,
+            perm_b,
+            swap_out,
+            out_perm,
+        ) = plan
+        sa = arr_a.shape
+        sb = arr_b.shape
+
+        # Fast 1D/2D direct BLAS path without shape tuple construction
+        if arr_a.ndim <= 2 and arr_b.ndim <= 2 and len(contract_a) == 1:
+            a_mat = arr_a if (arr_a.ndim == 1 or contract_a[0] == 1) else arr_a.T
+            b_mat = arr_b if (arr_b.ndim == 1 or contract_b[0] == 0) else arr_b.T
+            if swap_out and a_mat.ndim == 2 and b_mat.ndim == 2:
+                return np.matmul(b_mat.T, a_mat.T)
+            res = np.matmul(a_mat, b_mat)
+            if out_perm is None:
+                return res
+            if res.ndim == 2:
+                return res.T
+            return np.transpose(res, out_perm)
+
+        fa_shape = tuple(sa[i] for i in free_a)
+        fb_shape = tuple(sb[i] for i in free_b)
+        m_dim = math.prod(fa_shape)
+        n_dim = math.prod(fb_shape)
+        c_dim = math.prod(sa[i] for i in contract_a)
+
+        if a_mode == 0 and arr_a.flags.c_contiguous:
+            a_2d = arr_a.reshape(m_dim, c_dim)
+        elif a_mode == 1 and arr_a.flags.c_contiguous:
+            a_2d = arr_a.reshape(c_dim, m_dim).T
+        else:
+            a_2d = np.transpose(arr_a, perm_a).reshape(m_dim, c_dim)
+
+        if b_mode == 0 and arr_b.flags.c_contiguous:
+            b_2d = arr_b.reshape(c_dim, n_dim)
+        elif b_mode == 1 and arr_b.flags.c_contiguous:
+            b_2d = arr_b.reshape(n_dim, c_dim).T
+        else:
+            b_2d = np.transpose(arr_b, perm_b).reshape(c_dim, n_dim)
+
+        if swap_out:
+            return np.matmul(b_2d.T, a_2d.T).reshape(*fb_shape, *fa_shape)
+
+        res = np.matmul(a_2d, b_2d).reshape(*fa_shape, *fb_shape)
+        if out_perm is None:
+            return res
+        if res.ndim == 2:
+            return res.T
+        return np.transpose(res, out_perm)
+
+    if kind == "batched_gemm":
+        (
+            _,
+            a_mode,
+            b_mode,
+            batch_a,
+            free_a,
+            free_b,
+            contract_a,
+            perm_a,
+            perm_b,
+            out_perm,
+        ) = plan
+        sa = arr_a.shape
+        sb = arr_b.shape
+        b_shape = tuple(sa[i] for i in batch_a)
+        fa_shape = tuple(sa[i] for i in free_a)
+        fb_shape = tuple(sb[i] for i in free_b)
+        b_dim = math.prod(b_shape)
+        m_dim = math.prod(fa_shape)
+        n_dim = math.prod(fb_shape)
+        c_dim = math.prod(sa[i] for i in contract_a)
+
+        if a_mode == 0 and arr_a.flags.c_contiguous:
+            a_3d = arr_a.reshape(b_dim, m_dim, c_dim)
+        elif a_mode == 1 and arr_a.flags.c_contiguous:
+            a_3d = arr_a.reshape(b_dim, c_dim, m_dim).swapaxes(1, 2)
+        else:
+            a_3d = np.transpose(arr_a, perm_a).reshape(b_dim, m_dim, c_dim)
+
+        if b_mode == 0 and arr_b.flags.c_contiguous:
+            b_3d = arr_b.reshape(b_dim, c_dim, n_dim)
+        elif b_mode == 1 and arr_b.flags.c_contiguous:
+            b_3d = arr_b.reshape(b_dim, n_dim, c_dim).swapaxes(1, 2)
+        else:
+            b_3d = np.transpose(arr_b, perm_b).reshape(b_dim, c_dim, n_dim)
+
+        res = np.matmul(a_3d, b_3d).reshape(*b_shape, *fa_shape, *fb_shape)
+        return res if out_perm is None else np.transpose(res, out_perm)
+
+    if kind == "dot":
+        _, same_order, contract_a, contract_b = plan
+        if same_order and arr_a.flags.c_contiguous and arr_b.flags.c_contiguous:
+            return np.asarray(np.dot(arr_a.ravel(), arr_b.ravel()))
+        a_1d = (
+            arr_a.ravel()
+            if contract_a == tuple(range(arr_a.ndim)) and arr_a.flags.c_contiguous
+            else np.transpose(arr_a, contract_a).reshape(-1)
+        )
+        b_1d = (
+            arr_b.ravel()
+            if contract_b == tuple(range(arr_b.ndim)) and arr_b.flags.c_contiguous
+            else np.transpose(arr_b, contract_b).reshape(-1)
+        )
+        return np.asarray(np.dot(a_1d, b_1d))
+
+    if kind == "elemwise":
+        _, perm_a_ew, perm_b_ew, out_perm = plan
+        a_ew = arr_a if perm_a_ew is None else np.transpose(arr_a, perm_a_ew)
+        b_ew = arr_b if perm_b_ew is None else np.transpose(arr_b, perm_b_ew)
+        res = a_ew * b_ew
+        return res if out_perm is None else np.transpose(res, out_perm)
+
+    if kind == "scalar":
+        _, out_perm = plan
+        res = np.asarray(arr_a * arr_b)
+        return res if out_perm is None else np.transpose(res, out_perm)
+
+    if kind == "outer":
+        _, out_perm = plan
+        res = np.multiply.outer(arr_a, arr_b)
+        return res if out_perm is None else np.transpose(res, out_perm)
+
+    _, subs_a, subs_b, subs_out = plan
+    return np.einsum(arr_a, list(subs_a), arr_b, list(subs_b), list(subs_out), optimize=False)
 
 
 def _reduce_single_tensor_traces(
@@ -530,6 +791,17 @@ def _reduce_single_tensor_traces(
 ) -> np.ndarray:
     if edges == out_edges and len(set(edges)) == len(edges):
         return arr
+    set_in = set(edges)
+    set_out = set(out_edges)
+    if len(set_in) == len(edges) and len(set_out) == len(out_edges) and set_out <= set_in:
+        if set_in == set_out:
+            return np.transpose(arr, [edges.index(e) for e in out_edges])
+        sum_axes = tuple(i for i, e in enumerate(edges) if e not in set_out)
+        rem_edges = tuple(e for e in edges if e in set_out)
+        reduced = arr.sum(axis=sum_axes)
+        if rem_edges == out_edges:
+            return reduced
+        return np.transpose(reduced, [rem_edges.index(e) for e in out_edges])
     all_labels = list(dict.fromkeys((*edges, *out_edges)))
     sym = {edge: i for i, edge in enumerate(all_labels)}
     return np.einsum(arr, [sym[e] for e in edges], [sym[e] for e in out_edges], optimize=False)
@@ -752,8 +1024,9 @@ class TensorContractionOptimizer:
 
     @staticmethod
     def cache_clear() -> None:
-        """Clear contraction path planning and NCON binary spec LRU caches."""
+        """Clear contraction path planning, pairwise plan, and NCON binary spec LRU caches."""
         _plan_with_report_cached.cache_clear()
+        _plan_pair_contraction.cache_clear()
         _ncon_binary_spec_cached.cache_clear()
 
     def plan_with_report(
@@ -827,17 +1100,20 @@ class TensorContractionOptimizer:
             res = _execute_planned_path(arrays, tensor_edges, plan, output_edges=output_edges)
             return res, report
 
+        sliced_pos = {e: idx for idx, e in enumerate(plan.sliced_indices)}
         sliced_dims = [size_dict[e] for e in plan.sliced_indices]
+        tensor_slice_specs: list[tuple[int, ...] | None] = []
+        for edges in tensor_edges:
+            spec = tuple(sliced_pos.get(e, -1) for e in edges)
+            tensor_slice_specs.append(spec if any(p >= 0 for p in spec) else None)
+
         acc: np.ndarray | None = None
+        full_slice = slice(None)
         for vals in itertools.product(*(range(d) for d in sliced_dims)):
-            val_map = dict(zip(plan.sliced_indices, vals, strict=False))
-            sub_arrays = []
-            for arr, edges in zip(arrays, tensor_edges, strict=False):
-                if any(e in val_map for e in edges):
-                    indexer = tuple(val_map[e] if e in val_map else slice(None) for e in edges)
-                    sub_arrays.append(arr[indexer])
-                else:
-                    sub_arrays.append(arr)
+            sub_arrays = [
+                arr if spec is None else arr[tuple(vals[p] if p >= 0 else full_slice for p in spec)]
+                for arr, spec in zip(arrays, tensor_slice_specs, strict=False)
+            ]
             sub_res = _execute_planned_path(
                 sub_arrays, sliced_edges, plan, output_edges=output_edges
             )
@@ -886,7 +1162,6 @@ def ncon_contract(
     if effective_budget is None and isinstance(optimizer, TensorContractionOptimizer):
         effective_budget = optimizer.max_memory_bytes
 
-    # Direct BLAS fast-path for binary contractions without memory-budget slicing
     if len(arrays) == 2 and effective_budget is None:
         edges_a = tuple(int(c) for c in connects[0])
         edges_b = tuple(int(c) for c in connects[1])
@@ -929,7 +1204,6 @@ def ncon_contract(
 
     output_edges = tuple(sorted(neg_indices, reverse=True))
 
-    # Single-tensor fast-path without memory-budget slicing
     if len(arrays) == 1 and effective_budget is None:
         return _reduce_single_tensor_traces(arrays[0], tensor_edges[0], output_edges)
 
@@ -955,6 +1229,32 @@ def ncon_contract(
     return result
 
 
+def _mode_n_product_unchecked(arr: np.ndarray, mat: np.ndarray, norm_mode: int) -> np.ndarray:
+    """Fast BLAS mode-n product on validated inputs."""
+    arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+    shape = arr_c.shape
+    d_mode = shape[norm_mode]
+    out_dim = mat.shape[0]
+    if norm_mode == 0:
+        out = np.matmul(mat, arr_c.reshape(d_mode, math.prod(shape[1:])))
+        return out.reshape(out_dim, *shape[1:])
+    if norm_mode == arr_c.ndim - 1:
+        out = np.matmul(arr_c.reshape(math.prod(shape[:-1]), d_mode), mat.T)
+        return out.reshape(*shape[:-1], out_dim)
+    left_shape = shape[:norm_mode]
+    right_shape = shape[norm_mode + 1 :]
+    left_dim = math.prod(left_shape)
+    right_dim = math.prod(right_shape)
+    if right_dim == 1:
+        out = np.matmul(arr_c.reshape(left_dim, d_mode), mat.T)
+        return out.reshape(*left_shape, out_dim, *right_shape)
+    if left_dim == 1:
+        out = np.matmul(mat, arr_c.reshape(d_mode, right_dim))
+        return out.reshape(*left_shape, out_dim, *right_shape)
+    out = np.matmul(mat, arr_c.reshape(left_dim, d_mode, right_dim))
+    return out.reshape(*left_shape, out_dim, *right_shape)
+
+
 def mode_n_product(tensor: np.ndarray, matrix: np.ndarray, mode: int) -> np.ndarray:
     """Compute the mode-n product T x_n M along tensor axis `mode`."""
     arr = np.asarray(tensor)
@@ -971,21 +1271,100 @@ def mode_n_product(tensor: np.ndarray, matrix: np.ndarray, mode: int) -> np.ndar
             f"Matrix column dimension {mat.shape[1]} does not match tensor axis "
             f"{norm_mode} size {arr.shape[norm_mode]}."
         )
-    d_mode = arr.shape[norm_mode]
-    out_dim = mat.shape[0]
-    arr_c = np.ascontiguousarray(arr)
-    if norm_mode == 0:
-        out = np.matmul(mat, arr_c.reshape(d_mode, math.prod(arr_c.shape[1:])))
-        return out.reshape(out_dim, *arr_c.shape[1:])
-    if norm_mode == arr_c.ndim - 1:
-        out = np.matmul(arr_c.reshape(math.prod(arr_c.shape[:-1]), d_mode), mat.T)
-        return out.reshape(*arr_c.shape[:-1], out_dim)
-    left_shape = arr_c.shape[:norm_mode]
-    right_shape = arr_c.shape[norm_mode + 1 :]
-    left_dim = math.prod(left_shape)
-    right_dim = math.prod(right_shape)
-    out = np.matmul(mat, arr_c.reshape(left_dim, d_mode, right_dim))
-    return out.reshape(*left_shape, out_dim, *right_shape)
+    return _mode_n_product_unchecked(arr, mat, norm_mode)
+
+
+def _svd_safe(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Economy SVD with LAPACK gesvd fallback when gesdd fails to converge."""
+    try:
+        return np.linalg.svd(mat, full_matrices=False)
+    except np.linalg.LinAlgError:
+        from scipy.linalg import svd as _scipy_svd
+
+        return _scipy_svd(mat, full_matrices=False, lapack_driver="gesvd")
+
+
+def _try_randomized_svd(
+    mat: np.ndarray,
+    max_rank: int,
+    cutoff: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Halko-Martinsson-Tropp subspace-iteration rSVD with a-posteriori sketch certification.
+
+    Returns (u_trunc, s_trunc, vh_trunc, trunc_error) when the randomized range
+    captures the matrix range to within 1e-11 relative Frobenius error on an
+    independent test sketch, or None to fall back to exact QR/LAPACK SVD.
+    """
+    m, n = mat.shape
+    min_dim = min(m, n)
+    oversample = min(12, max(8, max_rank // 2), min_dim - max_rank)
+    l_dim = max_rank + oversample
+    if l_dim >= min_dim // 2:
+        return None
+
+    work_dtype = (
+        mat.dtype
+        if mat.dtype in (np.float32, np.float64, np.complex64, np.complex128)
+        else np.result_type(mat.dtype, np.float64)
+    )
+    a = mat if mat.dtype == work_dtype else mat.astype(work_dtype, copy=False)
+    is_complex = np.issubdtype(work_dtype, np.complexfloating)
+
+    # Operate on the orientation with rows >= cols so Q has minimal width
+    transposed = m < n
+    if transposed:
+        a_work = a.conj().T if is_complex else a.T
+        cols = m
+    else:
+        a_work = a
+        cols = n
+
+    rng = np.random.default_rng(0)
+    # Draw range + 4 independent test-sketch vectors in matching dtype for pure BLAS3 GEMM
+    omega_all = rng.standard_normal((cols, l_dim + 4)).astype(work_dtype, copy=False)
+    y_all = a_work @ omega_all
+    y = y_all[:, :l_dim]
+    y_test = y_all[:, l_dim:]
+    y_test_norm = float(np.linalg.norm(y_test))
+    if y_test_norm == 0.0:
+        return None
+
+    q, _ = np.linalg.qr(y, mode="reduced")
+    q_h = q.conj().T if is_complex else q.T
+    res_test = y_test - q @ (q_h @ y_test)
+    rel_res = float(np.linalg.norm(res_test)) / y_test_norm
+
+    if rel_res > 1e-11:
+        if rel_res > 0.25:
+            return None
+        # Single power iteration with QR re-orthogonalization for decaying spectra
+        a_work_h = a_work.conj().T if is_complex else a_work.T
+        z = a_work_h @ q
+        qz, _ = np.linalg.qr(z, mode="reduced")
+        y = a_work @ qz
+        q, _ = np.linalg.qr(y, mode="reduced")
+        q_h = q.conj().T if is_complex else q.T
+        res_test = y_test - q @ (q_h @ y_test)
+        rel_res = float(np.linalg.norm(res_test)) / y_test_norm
+        if rel_res > 1e-11:
+            return None
+
+    b = q_h @ a_work  # shape (l_dim, cols)
+    u_b, s, vh_b = _svd_safe(b)
+    keep = int(np.count_nonzero(s > cutoff))
+    if keep == 0 and s.shape[0] > 0:
+        keep = 1
+    keep = min(keep, max_rank)
+    u_small = q @ u_b[:, :keep]
+    vh_small = vh_b[:keep, :]
+    trunc_error = 0.0 if (keep >= min_dim) else float(np.linalg.norm(s[keep:]))
+    s_trunc = s[:keep]
+
+    if transposed:
+        u_out = np.ascontiguousarray(vh_small.conj().T if is_complex else vh_small.T)
+        vh_out = np.ascontiguousarray(u_small.conj().T if is_complex else u_small.T)
+        return u_out, s_trunc, vh_out, trunc_error
+    return np.ascontiguousarray(u_small), s_trunc, np.ascontiguousarray(vh_small), trunc_error
 
 
 def svd_truncate_tensor(
@@ -1077,12 +1456,62 @@ def svd_truncate_tensor(
                 u_trunc = u_flat.reshape(*left_shape, 1)
         return u_trunc, s_trunc, vh_trunc, 0.0
 
-    try:
-        u, s, vh = np.linalg.svd(mat, full_matrices=False)
-    except np.linalg.LinAlgError:
-        from scipy.linalg import svd as _scipy_svd
+    min_dim = min(left_dim, right_dim)
 
-        u, s, vh = _scipy_svd(mat, full_matrices=False, lapack_driver="gesvd")
+    # Adaptive randomized HMT SVD for low-rank large splits with exact residual check
+    if max_rank is not None and min_dim >= 96 and max_rank <= min_dim // 4:
+        rsvd_res = _try_randomized_svd(mat, max_rank, float(cutoff))
+        if rsvd_res is not None:
+            u_r, s_r, vh_r, trunc_error = rsvd_res
+            keep = s_r.shape[0]
+            return (
+                u_r.reshape(*left_shape, keep),
+                s_r,
+                vh_r.reshape(keep, *right_shape),
+                trunc_error,
+            )
+
+    # Economy QR-preconditioned exact SVD for strongly rectangular matrices
+    if left_dim >= 2 * right_dim and right_dim >= 16:
+        q, r = np.linalg.qr(mat, mode="reduced")
+        u_r, s, vh = _svd_safe(r)
+        keep = int(np.count_nonzero(s > cutoff))
+        if keep == 0 and s.shape[0] > 0:
+            keep = 1
+        if max_rank is not None:
+            keep = min(keep, int(max_rank))
+        trunc_error = 0.0 if keep >= s.shape[0] else float(np.linalg.norm(s[keep:]))
+        u_slice = q @ u_r[:, :keep]
+        return (
+            u_slice.reshape(*left_shape, keep),
+            s[:keep],
+            vh[:keep, :].reshape(keep, *right_shape),
+            trunc_error,
+        )
+
+    if right_dim >= 2 * left_dim and left_dim >= 16:
+        is_c = np.iscomplexobj(mat)
+        mat_h = mat.conj().T if is_c else mat.T
+        q, r = np.linalg.qr(mat_h, mode="reduced")
+        r_h = r.conj().T if is_c else r.T
+        u, s, vh_r = _svd_safe(r_h)
+        keep = int(np.count_nonzero(s > cutoff))
+        if keep == 0 and s.shape[0] > 0:
+            keep = 1
+        if max_rank is not None:
+            keep = min(keep, int(max_rank))
+        trunc_error = 0.0 if keep >= s.shape[0] else float(np.linalg.norm(s[keep:]))
+        q_h = q.conj().T if is_c else q.T
+        vh_slice = vh_r[:keep, :] @ q_h
+        u_slice = u if keep == u.shape[1] else np.ascontiguousarray(u[:, :keep])
+        return (
+            u_slice.reshape(*left_shape, keep),
+            s[:keep],
+            vh_slice.reshape(keep, *right_shape),
+            trunc_error,
+        )
+
+    u, s, vh = _svd_safe(mat)
 
     keep = int(np.count_nonzero(s > cutoff))
     if keep == 0 and s.shape[0] > 0:
@@ -1100,9 +1529,29 @@ def svd_truncate_tensor(
 
 def _unfold_mode(tensor: np.ndarray, mode: int) -> np.ndarray:
     if mode == 0:
-        return np.ascontiguousarray(tensor).reshape(tensor.shape[0], -1)
+        arr_c = tensor if tensor.flags.c_contiguous else np.ascontiguousarray(tensor)
+        return arr_c.reshape(tensor.shape[0], -1)
     moved = np.moveaxis(tensor, mode, 0)
     return moved.reshape(tensor.shape[mode], -1)
+
+
+def _left_singular_vectors(unfolded: np.ndarray, rank: int) -> np.ndarray:
+    """Compute top `rank` left singular vectors via Hermitian Gram eigh or SVD fallback."""
+    m, n = unfolded.shape
+    if m < n and m >= 2:
+        mat = (
+            unfolded
+            if unfolded.dtype in (np.float32, np.float64, np.complex64, np.complex128)
+            else unfolded.astype(np.float64, copy=False)
+        )
+        gram = mat @ (mat.conj().T if np.iscomplexobj(mat) else mat.T)
+        evals, evecs = np.linalg.eigh(gram)
+        max_ev = float(evals[-1])
+        min_kept = float(evals[-rank])
+        if max_ev > 0.0 and min_kept > 1e-12 * max_ev:
+            return np.ascontiguousarray(evecs[:, -rank:][:, ::-1])
+    u, _, _ = np.linalg.svd(unfolded, full_matrices=(n < rank))
+    return np.ascontiguousarray(u[:, :rank])
 
 
 def tucker_decompose(
@@ -1146,44 +1595,36 @@ def tucker_decompose(
         raise ValidationError("tol must be finite and >= 0.")
 
     ndim = arr.ndim
-    # HOSVD initialization.
+    # HOSVD initialization via Gram eigh / economy SVD.
     factors: list[np.ndarray] = []
     for mode in range(ndim):
         unfolded = _unfold_mode(arr, mode)
-        r_m = target_ranks[mode]
-        u, _, _ = np.linalg.svd(unfolded, full_matrices=(unfolded.shape[1] < r_m))
-        factors.append(np.ascontiguousarray(u[:, :r_m]))
+        factors.append(_left_singular_vectors(unfolded, target_ranks[mode]))
 
     factors_h = [np.ascontiguousarray(f.conj().T) for f in factors]
     norm_t = float(np.linalg.norm(arr))
     prev_core_norm: float | None = None
     core: np.ndarray | None = None
 
-    # Order modes by smallest compression ratio first to shrink intermediates early
     compression_order = sorted(range(ndim), key=lambda m: target_ranks[m] / arr.shape[m])
     all_full_rank = all(r == d for r, d in zip(target_ranks, arr.shape, strict=False))
 
-    # HOOI refinement.
+    # HOOI refinement with prefix-cached mode contractions.
     if not all_full_rank and max_iter > 0:
         for _ in range(max_iter):
-            last_y: np.ndarray | None = None
-            for mode in range(ndim):
-                y = arr
-                for m in compression_order:
-                    if m != mode:
-                        y = mode_n_product(y, factors_h[m], m)
+            prefix = arr
+            for idx, mode in enumerate(compression_order):
+                y = prefix
+                for m in compression_order[idx + 1 :]:
+                    y = _mode_n_product_unchecked(y, factors_h[m], m)
                 unfolded = _unfold_mode(y, mode)
-                r_m = target_ranks[mode]
-                u, _, _ = np.linalg.svd(unfolded, full_matrices=(unfolded.shape[1] < r_m))
-                fac = np.ascontiguousarray(u[:, :r_m])
+                fac = _left_singular_vectors(unfolded, target_ranks[mode])
                 factors[mode] = fac
-                factors_h[mode] = np.ascontiguousarray(fac.conj().T)
-                if mode == ndim - 1:
-                    last_y = y
+                fh = np.ascontiguousarray(fac.conj().T)
+                factors_h[mode] = fh
+                prefix = _mode_n_product_unchecked(prefix, fh, mode)
 
-            # Reuse last_y from mode == ndim - 1 instead of recomputing all ndim products
-            assert last_y is not None
-            core = mode_n_product(last_y, factors_h[ndim - 1], ndim - 1)
+            core = prefix
             core_norm = float(np.linalg.norm(core))
             if prev_core_norm is not None and norm_t > 0.0:
                 if abs(core_norm - prev_core_norm) / norm_t <= tol:
@@ -1193,13 +1634,21 @@ def tucker_decompose(
     if core is None:
         core = arr
         for m in compression_order:
-            core = mode_n_product(core, factors_h[m], m)
+            core = _mode_n_product_unchecked(core, factors_h[m], m)
 
-    recon = core
-    for m in range(ndim):
-        recon = mode_n_product(recon, factors[m], m)
-
-    rel_error = 0.0 if norm_t == 0.0 else float(np.linalg.norm(arr - recon) / norm_t)
+    if norm_t == 0.0:
+        rel_error = 0.0
+    else:
+        core_norm = float(np.linalg.norm(core))
+        norm_t_sq = norm_t * norm_t
+        diff_sq = norm_t_sq - core_norm * core_norm
+        if diff_sq > 1e-8 * norm_t_sq:
+            rel_error = math.sqrt(diff_sq) / norm_t
+        else:
+            recon = core
+            for m in range(ndim):
+                recon = _mode_n_product_unchecked(recon, factors[m], m)
+            rel_error = float(np.linalg.norm(arr - recon) / norm_t)
     return core, factors, rel_error
 
 
@@ -1272,26 +1721,46 @@ def batched_tensordot(
                 f"vs b.shape[{ax_b}]={arr_b.shape[ax_b]}."
             )
 
-    free_a = [i for i in range(1, arr_a.ndim) if i not in axes_a]
-    free_b = [i for i in range(1, arr_b.ndim) if i not in axes_b]
+    axes_a_set = set(axes_a)
+    axes_b_set = set(axes_b)
+    free_a = [i for i in range(1, arr_a.ndim) if i not in axes_a_set]
+    free_b = [i for i in range(1, arr_b.ndim) if i not in axes_b_set]
 
     free_a_shape = tuple(int(arr_a.shape[i]) for i in free_a)
     free_b_shape = tuple(int(arr_b.shape[i]) for i in free_b)
+    free_a_dim = math.prod(free_a_shape)
+    free_b_dim = math.prod(free_b_shape)
     contract_dim = math.prod(int(arr_a.shape[i]) for i in axes_a)
 
     dtype = np.result_type(arr_a.dtype, arr_b.dtype)
+    a_work = arr_a if arr_a.dtype == dtype else arr_a.astype(dtype, copy=False)
+    b_work = arr_b if arr_b.dtype == dtype else arr_b.astype(dtype, copy=False)
+
+    k = len(axes_a)
     perm_a = [0, *free_a, *axes_a]
+    if a_work.flags.c_contiguous and perm_a == list(range(a_work.ndim)):
+        mat_a = a_work.reshape(batch, free_a_dim, contract_dim)
+    elif (
+        a_work.flags.c_contiguous
+        and axes_a == list(range(1, 1 + k))
+        and free_a == list(range(1 + k, a_work.ndim))
+    ):
+        mat_a = a_work.reshape(batch, contract_dim, free_a_dim).swapaxes(1, 2)
+    else:
+        mat_a = np.transpose(a_work, perm_a).reshape(batch, free_a_dim, contract_dim)
+
     perm_b = [0, *axes_b, *free_b]
-    mat_a = (
-        np.transpose(arr_a, perm_a)
-        .astype(dtype, copy=False)
-        .reshape(batch, math.prod(free_a_shape), contract_dim)
-    )
-    mat_b = (
-        np.transpose(arr_b, perm_b)
-        .astype(dtype, copy=False)
-        .reshape(batch, contract_dim, math.prod(free_b_shape))
-    )
+    if b_work.flags.c_contiguous and perm_b == list(range(b_work.ndim)):
+        mat_b = b_work.reshape(batch, contract_dim, free_b_dim)
+    elif (
+        b_work.flags.c_contiguous
+        and free_b == list(range(1, b_work.ndim - k))
+        and axes_b == list(range(b_work.ndim - k, b_work.ndim))
+    ):
+        mat_b = b_work.reshape(batch, free_b_dim, contract_dim).swapaxes(1, 2)
+    else:
+        mat_b = np.transpose(b_work, perm_b).reshape(batch, contract_dim, free_b_dim)
+
     out = np.matmul(mat_a, mat_b)
     return out.reshape(batch, *free_a_shape, *free_b_shape)
 
@@ -1308,6 +1777,40 @@ def tensor_norm_and_inner(a: np.ndarray, b: np.ndarray) -> tuple[float, float, c
     norm_b = float(np.linalg.norm(arr_b))
     inner = complex(np.vdot(arr_a, arr_b))
     return norm_a, norm_b, inner
+
+
+def _cp_mttkrp(
+    arr: np.ndarray,
+    factors_conj: Sequence[np.ndarray],
+    mode: int,
+) -> np.ndarray:
+    """Compute the matricized tensor times Khatri-Rao product using BLAS GEMM/GEMV."""
+    ndim = arr.ndim
+    shape = arr.shape
+    r = factors_conj[0].shape[1]
+    if ndim == 2:
+        return arr @ factors_conj[1] if mode == 0 else arr.T @ factors_conj[0]
+
+    if mode == 0:
+        cur = arr.reshape(-1, shape[-1]) @ factors_conj[ndim - 1]
+        for k in range(ndim - 2, 0, -1):
+            cur = np.sum(cur.reshape(-1, shape[k], r) * factors_conj[k], axis=1)
+        return cur.reshape(shape[0], r)
+
+    cur = factors_conj[0].T @ arr.reshape(shape[0], -1)
+    rem_right = math.prod(shape[1:])
+    for k in range(1, mode):
+        d_k = shape[k]
+        rem_right = rem_right // d_k if d_k > 0 else 0
+        cur = np.matmul(factors_conj[k].T[:, None, :], cur.reshape(r, d_k, rem_right))[:, 0, :]
+    if mode == ndim - 1:
+        return np.ascontiguousarray(cur.T)
+
+    cur = cur.reshape(r, shape[mode], -1)
+    for k in range(ndim - 1, mode, -1):
+        d_k = shape[k]
+        cur = np.matmul(cur.reshape(r, -1, d_k), factors_conj[k].T[:, :, None])[:, :, 0]
+    return np.ascontiguousarray(cur.reshape(r, shape[mode]).T)
 
 
 def cp_als_decompose(
@@ -1348,7 +1851,7 @@ def cp_als_decompose(
     ndim = arr.ndim
     shape = arr.shape
     dtype = np.result_type(arr.dtype, np.float64)
-    arr = arr.astype(dtype, copy=False)
+    arr = np.ascontiguousarray(arr.astype(dtype, copy=False))
     is_complex = np.issubdtype(dtype, np.complexfloating)
     rng = np.random.default_rng(seed)
     norm_t = float(np.linalg.norm(arr))
@@ -1369,8 +1872,7 @@ def cp_als_decompose(
     for m in range(ndim):
         if seed is None and shape[m] >= r:
             unfolded = _unfold_mode(arr, m)
-            u, _, _ = np.linalg.svd(unfolded, full_matrices=(unfolded.shape[1] < r))
-            f = u[:, :r].astype(dtype, copy=True)
+            f = _left_singular_vectors(unfolded, r).astype(dtype, copy=False)
         else:
             re = rng.normal(size=(shape[m], r))
             if is_complex:
@@ -1383,10 +1885,12 @@ def cp_als_decompose(
         factors.append(f / safe)
 
     weights = np.ones(r, dtype=np.float64)
-    grams = [f.conj().T @ f for f in factors]
+    factors_conj = [f.conj() if is_complex else f for f in factors]
+    grams = [fc.T @ f for fc, f in zip(factors_conj, factors, strict=False)]
+    norm_t_sq = norm_t * norm_t
     letters = list(range(ndim))
 
-    def _recon_error(w: np.ndarray, fs: Sequence[np.ndarray]) -> float:
+    def _recon_error_exact(w: np.ndarray, fs: Sequence[np.ndarray]) -> float:
         if norm_t == 0.0:
             return 0.0
         args_rec: list[Any] = []
@@ -1396,26 +1900,45 @@ def cp_als_decompose(
         recon = np.einsum(*args_rec, optimize=True)
         return float(np.linalg.norm(arr - recon) / norm_t)
 
-    rel_err = _recon_error(weights, factors)
+    def _recon_error_fast(
+        w: np.ndarray,
+        fs: Sequence[np.ndarray],
+        fs_conj: Sequence[np.ndarray],
+        gs: Sequence[np.ndarray],
+        last_mttkrp: np.ndarray | None = None,
+    ) -> float:
+        if norm_t == 0.0:
+            return 0.0
+        gram_all = gs[0].copy()
+        for k in range(1, ndim):
+            gram_all *= gs[k]
+        w_d = w.astype(dtype, copy=False)
+        norm_hat_sq = float(np.real(w_d @ (gram_all @ w_d)))
+        mtt = last_mttkrp if last_mttkrp is not None else _cp_mttkrp(arr, fs_conj, ndim - 1)
+        inner = float(np.real(np.sum((fs_conj[ndim - 1] * mtt) * w_d)))
+        sq_err = norm_t_sq - 2.0 * inner + norm_hat_sq
+        if sq_err > 1e-8 * norm_t_sq:
+            return math.sqrt(sq_err) / norm_t
+        return _recon_error_exact(w, fs)
+
+    rel_err = _recon_error_fast(weights, factors, factors_conj, grams)
     prev_err: float | None = None
     eye_r = np.eye(r, dtype=dtype)
 
     for it in range(max_iter):
         old_factors = [f.copy() for f in factors]
         old_weights = weights.copy()
+        last_mttkrp: np.ndarray | None = None
 
         for m in range(ndim):
             gram_prod = np.ones((r, r), dtype=dtype)
             for k in range(ndim):
                 if k != m:
-                    gram_prod = gram_prod * grams[k].T
+                    gram_prod *= grams[k].T
 
-            args_mttkrp: list[Any] = [arr, letters]
-            for k in range(ndim):
-                if k != m:
-                    args_mttkrp.extend([factors[k].conj(), [k, ndim]])
-            args_mttkrp.append([m, ndim])
-            mttkrp = np.einsum(*args_mttkrp, optimize=True)
+            mttkrp = _cp_mttkrp(arr, factors_conj, m)
+            if m == ndim - 1:
+                last_mttkrp = mttkrp
 
             diag_scale = float(np.max(np.abs(np.diag(gram_prod)))) if r > 0 else 1.0
             reg = max(1e-12, 1e-12 * diag_scale)
@@ -1432,9 +1955,11 @@ def cp_als_decompose(
             new_f = new_f / safe_norms
             weights = col_norms.astype(np.float64, copy=False)
             factors[m] = new_f
-            grams[m] = new_f.conj().T @ new_f
+            fc = new_f.conj() if is_complex else new_f
+            factors_conj[m] = fc
+            grams[m] = fc.T @ new_f
 
-        rel_err = _recon_error(weights, factors)
+        rel_err = _recon_error_fast(weights, factors, factors_conj, grams, last_mttkrp)
 
         # Bro's line-search acceleration after initial warm-up.
         if it >= 2 and rel_err > tol:
@@ -1446,11 +1971,14 @@ def cp_als_decompose(
                 safe = np.where(norms > 0.0, norms, 1.0)
                 ext_factors.append(ef / safe)
             ext_weights = np.maximum(old_weights + step * (weights - old_weights), 0.0)
-            ext_err = _recon_error(ext_weights, ext_factors)
+            ext_conj = [f.conj() if is_complex else f for f in ext_factors]
+            ext_grams = [fc.T @ f for fc, f in zip(ext_conj, ext_factors, strict=False)]
+            ext_err = _recon_error_fast(ext_weights, ext_factors, ext_conj, ext_grams)
             if ext_err < rel_err:
                 factors = ext_factors
+                factors_conj = ext_conj
                 weights = ext_weights
-                grams = [f.conj().T @ f for f in factors]
+                grams = ext_grams
                 rel_err = ext_err
 
         if rel_err <= tol * 1e-3:

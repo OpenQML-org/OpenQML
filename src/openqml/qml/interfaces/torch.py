@@ -495,6 +495,12 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
             out = self.functional(ww, inputs)
             return out.sum() if loss_fn is None else loss_fn(out)
 
+        if w.numel() == 0:
+            val = _scalar(w)
+            if not isinstance(val, torch.Tensor) or val.ndim != 0:
+                raise ValidationError("loss_fn must return a scalar torch.Tensor.")
+            return torch.zeros((*w.shape, *w.shape), dtype=w.dtype, device=w.device)
+
         h_mat = torch.func.hessian(_scalar)(w)
         perm = tuple(range(w.ndim, 2 * w.ndim)) + tuple(range(w.ndim))
         return 0.5 * (h_mat + h_mat.permute(perm))
@@ -504,8 +510,9 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(N_w, N_w)``.
         """
         jac = self.jacobian(weights, inputs)
+        n_w = int(weights.numel())
         n_out = math.prod(jac.shape[: jac.ndim - weights.ndim])
-        j_flat = jac.reshape(n_out, weights.numel())
+        j_flat = jac.reshape(n_out, n_w)
         g_mat = j_flat.T @ j_flat
         return 0.5 * (g_mat + g_mat.T)
 
@@ -623,10 +630,13 @@ class QuantumConv2d(nn.Module):
         projected = self.projection(quantum.to(dtype=self.projection.weight.dtype)).reshape(
             inputs.shape[0], height * width, self.out_channels
         )
+        autocast_active = (
+            inputs.dtype != torch.float64
+            and inputs.device.type in {"cpu", "cuda"}
+            and torch.is_autocast_enabled(inputs.device.type)
+        )
         target_dtype = (
-            torch.get_autocast_dtype(inputs.device.type)
-            if torch.is_autocast_enabled(inputs.device.type)
-            else inputs.dtype
+            torch.get_autocast_dtype(inputs.device.type) if autocast_active else inputs.dtype
         )
         return (
             projected.transpose(1, 2)

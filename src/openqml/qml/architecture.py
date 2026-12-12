@@ -10,6 +10,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from types import MappingProxyType
 
 import numpy as np
@@ -17,13 +18,599 @@ import numpy as np
 from ..compute._tensor_train import TensorTrainPlan
 from ..compute.kernel import memory_budget
 from ..errors import ResourceError, ValidationError
-from ..ir.core import integer
-from ..ir.parameters import real
+from ..ir.core import _ZERO_PHASE, Operation, OperationBuffer, _spawn_circuit, integer
+from ..ir.observables import PauliString
+from ..ir.parameters import Expression, _make_param_expr, real
 from ..sim.dense import _TensorOps
 from .cells import CustomCircuitPlan, FeatureCircuitPlan
 from .deep import DeepQuantumPlan
+from .layers import LayerSpec
 from .multiscale import MultiscalePlan
 from .operators import OperatorContext, OperatorSpec, input_metadata
+
+_obj_setattr = object.__setattr__
+_op_new = Operation.__new__
+_expr_new = Expression.__new__
+_pauli_new = PauliString.__new__
+_layer_spec_new = LayerSpec.__new__
+
+_VALID_CELL_KINDS = frozenset(
+    {
+        "multiscale",
+        "residual-channel",
+        "qcnn",
+        "hardware-efficient",
+        "custom",
+        "activation",
+        "memory",
+        "born",
+    }
+)
+_ENCODING_V2_KINDS = frozenset({"qcnn", "multiscale"})
+_PROJECTION_POLICIES = frozenset({"auto", "dense", "tensor-train"})
+_NATIVE_EXECUTION_MODES = frozenset(
+    {"auto", "pauli", "pauli-transfer", "planned", "tensor-network"}
+)
+_READOUT_POOLING_MODES = frozenset({"none", "mean", "sum", "first", "pair-invariant"})
+_INPUT_LIFT_MODES = frozenset({"none", "graph-pairs"})
+_INITIALIZERS = frozenset({"normal", "zeros", "ones", "quantum"})
+_GRAPH_PAIR_OPS = frozenset({"pair-graph", "pointwise", "born"})
+_STREAMING_PREFIX_OPS = frozenset({"quantum-memory", "pointwise", "quantum-kan"})
+
+
+def _make_op(name: str, qubits: tuple[int, ...], params: tuple) -> Operation:
+    op = _op_new(Operation)
+    _obj_setattr(op, "name", name)
+    _obj_setattr(op, "qubits", qubits)
+    _obj_setattr(op, "params", params)
+    _obj_setattr(op, "clbits", ())
+    _obj_setattr(op, "matrix", None)
+    _obj_setattr(op, "kraus", None)
+    _obj_setattr(op, "condition", None)
+    _obj_setattr(op, "blocks", ())
+    return op
+
+
+def _make_neg_param_expr(name: str) -> Expression:
+    obj = _expr_new(Expression)
+    _obj_setattr(obj, "terms", ((name, -1.0),))
+    _obj_setattr(obj, "constant", -0.0)
+    _obj_setattr(obj, "op", None)
+    _obj_setattr(obj, "args", ())
+    _obj_setattr(obj, "_parameters_cache", frozenset((name,)))
+    _obj_setattr(obj, "_parameter_free", False)
+    _obj_setattr(obj, "_raw_constants", False)
+    return obj
+
+
+def _make_pauli(paulis: str) -> PauliString:
+    obj = _pauli_new(PauliString)
+    _obj_setattr(obj, "paulis", paulis)
+    _obj_setattr(obj, "coefficient", 1.0)
+    return obj
+
+
+def _make_circuit_fast(num_qubits: int, ops: list, param_names: tuple[str, ...]):
+    circuit = _spawn_circuit(num_qubits, OperationBuffer.from_tuple(tuple(ops)), 0, _ZERO_PHASE)
+    _obj_setattr(circuit, "_parameter_names", param_names)
+    return circuit
+
+
+def _make_layer_spec_fast(
+    circuit, inputs: tuple[str, ...], weights: tuple[str, ...], observables: tuple
+):
+    spec = _layer_spec_new(LayerSpec)
+    _obj_setattr(spec, "circuit", circuit)
+    _obj_setattr(spec, "input_parameters", inputs)
+    _obj_setattr(spec, "weight_parameters", weights)
+    _obj_setattr(spec, "observables", observables)
+    return spec
+
+
+def _build_feature_circuit_plan(
+    num_qubits: int,
+    depth: int,
+    num_outputs: int,
+    reupload: bool,
+    max_operations: int,
+    pooling: bool,
+    retained_qubits: int,
+    initial_reupload: bool,
+) -> FeatureCircuitPlan:
+    n = num_qubits
+    limit = max_operations
+    retained = min(retained_qubits, n)
+    if (pooling and num_outputs.bit_length() > 2 * retained) or (
+        not pooling and num_outputs > 3 * n
+    ):
+        raise ValidationError("Requested readouts exceed the retained Pauli basis.")
+    if n > limit:
+        raise ResourceError("Feature encoding exceeds max_operations.")
+
+    inputs = tuple(f"feature_{q}" for q in range(n))
+    input_params = tuple((_make_param_expr(name),) for name in inputs)
+    make_op = _make_op
+    make_expr = _make_param_expr
+    ops = [make_op("ry", (q,), input_params[q]) for q in range(n)]
+    ops_append = ops.append
+    ops_extend = ops.extend
+    weights: list[str] = []
+    weights_extend = weights.extend
+    w_idx = 0
+
+    active = list(range(n))
+    first_stage = True
+    while True:
+        active_len = len(active)
+        for layer in range(depth):
+            if reupload and (layer or not first_stage or initial_reupload):
+                if len(ops) + active_len > limit:
+                    raise ResourceError("Feature circuit exceeds max_operations.")
+                ops_extend(make_op("ry", (q,), input_params[q]) for q in active)
+            if pooling:
+                if active_len == 1:
+                    if len(ops) + 3 > limit:
+                        raise ResourceError("Feature circuit exceeds max_operations.")
+                    q0 = (active[0],)
+                    n0, n1, n2 = f"cell_{w_idx}", f"cell_{w_idx + 1}", f"cell_{w_idx + 2}"
+                    w_idx += 3
+                    weights_extend((n0, n1, n2))
+                    ops_append(make_op("rz", q0, (make_expr(n0),)))
+                    ops_append(make_op("ry", q0, (make_expr(n1),)))
+                    ops_append(make_op("rz", q0, (make_expr(n2),)))
+                for parity in (0, 1):
+                    pair_count = (active_len - parity) // 2
+                    if pair_count > 0:
+                        if len(ops) + 15 * pair_count > limit:
+                            raise ResourceError("Feature circuit exceeds max_operations.")
+                        names = tuple(f"cell_{w_idx + i}" for i in range(15))
+                        w_idx += 15
+                        weights_extend(names)
+                        p = tuple((make_expr(name),) for name in names)
+                        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14 = p
+                        for idx in range(parity, active_len - 1, 2):
+                            a = active[idx]
+                            c = active[idx + 1]
+                            qa = (a,)
+                            qc = (c,)
+                            qac = (a, c)
+                            ops_extend(
+                                (
+                                    make_op("rz", qa, p0),
+                                    make_op("ry", qa, p1),
+                                    make_op("rz", qa, p2),
+                                    make_op("rz", qc, p3),
+                                    make_op("ry", qc, p4),
+                                    make_op("rz", qc, p5),
+                                    make_op("rxx", qac, p6),
+                                    make_op("ryy", qac, p7),
+                                    make_op("rzz", qac, p8),
+                                    make_op("rz", qa, p9),
+                                    make_op("ry", qa, p10),
+                                    make_op("rz", qa, p11),
+                                    make_op("rz", qc, p12),
+                                    make_op("ry", qc, p13),
+                                    make_op("rz", qc, p14),
+                                )
+                            )
+            else:
+                ent_count = active_len if active_len > 1 else 0
+                if len(ops) + 3 * active_len + ent_count > limit:
+                    raise ResourceError("Feature circuit exceeds max_operations.")
+                for q in active:
+                    qq = (q,)
+                    n0, n1, n2 = f"cell_{w_idx}", f"cell_{w_idx + 1}", f"cell_{w_idx + 2}"
+                    w_idx += 3
+                    weights_extend((n0, n1, n2))
+                    ops_append(make_op("rx", qq, (make_expr(n0),)))
+                    ops_append(make_op("ry", qq, (make_expr(n1),)))
+                    ops_append(make_op("rz", qq, (make_expr(n2),)))
+                if active_len > 1:
+                    for idx in range(active_len):
+                        a = active[idx]
+                        c = active[idx + 1] if idx + 1 < active_len else active[0]
+                        nm = f"cell_{w_idx}"
+                        w_idx += 1
+                        weights.append(nm)
+                        ops_append(make_op("rzz", (a, c), (make_expr(nm),)))
+        if not pooling or active_len <= retained:
+            break
+        removed = min(active_len // 2, active_len - retained)
+        if len(ops) + 3 * removed > limit:
+            raise ResourceError("Feature circuit exceeds max_operations.")
+        n0, n1, n2 = f"cell_{w_idx}", f"cell_{w_idx + 1}", f"cell_{w_idx + 2}"
+        w_idx += 3
+        weights_extend((n0, n1, n2))
+        s0 = (make_expr(n0),)
+        s1 = (make_expr(n1),)
+        s2 = (make_expr(n2),)
+        limit_idx = 2 * removed
+        for idx in range(0, limit_idx, 2):
+            a = active[idx]
+            c = active[idx + 1]
+            qac = (a, c)
+            ops_append(make_op("ry", (a,), s0))
+            ops_append(make_op("cry", qac, s1))
+            ops_append(make_op("crz", qac, s2))
+        active = active[1:limit_idx:2] + active[limit_idx:]
+        first_stage = False
+
+    if pooling:
+        readouts = []
+        base_word = ["I"] * n
+        for i in range(num_outputs):
+            value = i + 1
+            for q in active:
+                base_word[q] = "IXYZ"[value & 3]
+                value >>= 2
+            readouts.append(_make_pauli("".join(base_word)))
+        observables = tuple(readouts)
+    else:
+        observables = tuple(
+            _make_pauli("I" * (i % n) + "XYZ"[i // n] + "I" * (n - (i % n) - 1))
+            for i in range(num_outputs)
+        )
+
+    weights_tuple = tuple(weights)
+    param_names = tuple(sorted(inputs + weights_tuple))
+    circuit = _make_circuit_fast(n, ops, param_names)
+    spec = _make_layer_spec_fast(circuit, inputs, weights_tuple, observables)
+
+    plan = object.__new__(FeatureCircuitPlan)
+    _obj_setattr(plan, "num_qubits", n)
+    _obj_setattr(plan, "depth", depth)
+    _obj_setattr(plan, "num_outputs", num_outputs)
+    _obj_setattr(plan, "reupload", reupload)
+    _obj_setattr(plan, "max_operations", limit)
+    _obj_setattr(plan, "pooling", pooling)
+    _obj_setattr(plan, "retained_qubits", retained_qubits)
+    _obj_setattr(plan, "_initial_reupload", initial_reupload)
+    _obj_setattr(plan, "retained_wires", tuple(active))
+    _obj_setattr(plan, "spec", spec)
+    return plan
+
+
+def _build_multiscale_plan(
+    num_qubits: int,
+    bond_qubits: int,
+    depth: int,
+    num_outputs: int,
+    reupload: bool,
+    max_operations: int,
+    initial_reupload: bool,
+    preserve_old_pooling: bool,
+) -> MultiscalePlan:
+    n = num_qubits
+    k = min(bond_qubits, n)
+    limit = max_operations
+    if num_outputs.bit_length() > 2 * k:
+        raise ValidationError("num_outputs exceeds the nonidentity retained Pauli basis.")
+    if n > limit:
+        raise ResourceError("Input encoding exceeds max_operations.")
+
+    inputs = tuple(f"ms_x_{q}" for q in range(n))
+    input_params = tuple((_make_param_expr(name),) for name in inputs)
+    make_op = _make_op
+    make_expr = _make_param_expr
+    ops = [make_op("ry", (q,), input_params[q]) for q in range(n)]
+    ops_append = ops.append
+    weights: list[str] = []
+    weights_extend = weights.extend
+    w_idx = 0
+
+    def retain(block):
+        if len(block) <= k:
+            return block
+        kept = block[::2][:k]
+        if preserve_old_pooling or len(kept) == k:
+            return kept
+        return tuple(sorted(kept + block[1::2][: k - len(kept)]))
+
+    blocks = [tuple(range(q, min(q + k, n))) for q in range(0, n, k)]
+    scale = 0
+    while True:
+        num_blocks = len(blocks)
+        merged = [
+            blocks[i] + (blocks[i + 1] if i + 1 < num_blocks else ())
+            for i in range(0, num_blocks, 2)
+        ]
+        n_active = sum(len(b) for b in blocks)
+        disentangle_pairs = max(0, (num_blocks - 1) // 2)
+        merge_pairs = sum(max(0, len(b) - 1) for b in merged)
+        for layer in range(depth):
+            do_reupload = reupload and (scale or layer or initial_reupload)
+            layer_ops = n_active * (4 if do_reupload else 3) + 3 * (disentangle_pairs + merge_pairs)
+            if len(ops) + layer_ops > limit:
+                raise ResourceError("Multiscale construction exceeds max_operations.")
+            for block in blocks:
+                for q in block:
+                    qq = (q,)
+                    if do_reupload:
+                        ops_append(make_op("ry", qq, input_params[q]))
+                    n0, n1, n2 = f"ms_w_{w_idx}", f"ms_w_{w_idx + 1}", f"ms_w_{w_idx + 2}"
+                    w_idx += 3
+                    weights_extend((n0, n1, n2))
+                    ops_append(make_op("rz", qq, (make_expr(n0),)))
+                    ops_append(make_op("ry", qq, (make_expr(n1),)))
+                    ops_append(make_op("rz", qq, (make_expr(n2),)))
+            for i in range(1, num_blocks - 1, 2):
+                qab = (blocks[i][-1], blocks[i + 1][0])
+                n0, n1, n2 = f"ms_w_{w_idx}", f"ms_w_{w_idx + 1}", f"ms_w_{w_idx + 2}"
+                w_idx += 3
+                weights_extend((n0, n1, n2))
+                ops_append(make_op("rxx", qab, (make_expr(n0),)))
+                ops_append(make_op("ryy", qab, (make_expr(n1),)))
+                ops_append(make_op("rzz", qab, (make_expr(n2),)))
+            for block in merged:
+                blen = len(block) - 1
+                for offset in (0, 1):
+                    for i in range(offset, blen, 2):
+                        qab = (block[i], block[i + 1])
+                        n0, n1, n2 = f"ms_w_{w_idx}", f"ms_w_{w_idx + 1}", f"ms_w_{w_idx + 2}"
+                        w_idx += 3
+                        weights_extend((n0, n1, n2))
+                        ops_append(make_op("rxx", qab, (make_expr(n0),)))
+                        ops_append(make_op("ryy", qab, (make_expr(n1),)))
+                        ops_append(make_op("rzz", qab, (make_expr(n2),)))
+        scale += 1
+        if num_blocks == 1:
+            roots = blocks[0]
+            break
+        blocks = [retain(block) for block in merged]
+
+    if num_outputs.bit_length() > 2 * len(roots):
+        raise ValidationError("num_outputs exceeds the nonidentity retained Pauli basis.")
+
+    observables = []
+    base_word = ["I"] * n
+    for value in range(1, num_outputs + 1):
+        v = value
+        for q in roots:
+            base_word[q] = "IXYZ"[v & 3]
+            v >>= 2
+        observables.append(_make_pauli("".join(base_word)))
+
+    weights_tuple = tuple(weights)
+    param_names = tuple(sorted(inputs + weights_tuple))
+    circuit = _make_circuit_fast(n, ops, param_names)
+    spec = _make_layer_spec_fast(circuit, inputs, weights_tuple, tuple(observables))
+
+    plan = object.__new__(MultiscalePlan)
+    _obj_setattr(plan, "num_qubits", n)
+    _obj_setattr(plan, "bond_qubits", bond_qubits)
+    _obj_setattr(plan, "depth", depth)
+    _obj_setattr(plan, "num_outputs", num_outputs)
+    _obj_setattr(plan, "disentangle", True)
+    _obj_setattr(plan, "reupload", reupload)
+    _obj_setattr(plan, "max_operations", limit)
+    _obj_setattr(plan, "_initial_reupload", initial_reupload)
+    _obj_setattr(plan, "_preserve_old_pooling", preserve_old_pooling)
+    _obj_setattr(plan, "retained_wires", tuple(roots))
+    _obj_setattr(plan, "scales", scale)
+    _obj_setattr(plan, "spec", spec)
+    return plan
+
+
+def _build_deep_quantum_plan(
+    num_qubits: int,
+    depth: int,
+    reupload: bool,
+    initial_mixing: float,
+    max_operations: int,
+) -> DeepQuantumPlan:
+    n = num_qubits
+    per_block = 4 * n + 6 * (n - 1) + 2 + (2 * n if reupload else 0)
+    if n + depth * per_block > max_operations:
+        raise ResourceError("Deep quantum construction exceeds max_operations.")
+
+    inputs = tuple(f"deep_x_{i}" for i in range(n))
+    input_params = tuple((_make_param_expr(name),) for name in inputs)
+    neg_input_params = tuple((_make_neg_param_expr(name),) for name in inputs) if reupload else ()
+    make_op = _make_op
+    make_expr = _make_param_expr
+
+    ops = [make_op("ry", (i + 1,), input_params[i]) for i in range(n)]
+    ops_append = ops.append
+    cx_ops = tuple(make_op("cx", (i, i + 1), ()) for i in range(1, n))
+    reset_op = make_op("reset", (0,), ())
+    mix_angle = 2.0 * math.asin(math.sqrt(initial_mixing))
+    n_single = 2 * n
+    n_pairs = n - 1
+    n_gates = n_single + n_pairs
+
+    weights: list[str] = []
+    weights_append = weights.append
+    pairs: list[tuple[int, int]] = []
+    pairs_append = pairs.append
+    constants: list[tuple[int, float]] = []
+
+    for layer in range(depth):
+        if reupload:
+            for i in range(n):
+                ops_append(make_op("rz", (i + 1,), input_params[i]))
+        mix_idx = len(weights)
+        constants.append((mix_idx, mix_angle))
+        mix_name = f"deep_{layer}_mix"
+        weights_append(mix_name)
+        ops_append(make_op("ry", (0,), (make_expr(mix_name),)))
+
+        f_start = len(weights)
+        f_prefix = f"deep_{layer}_f_"
+        g_idx = 0
+        for q in range(1, n + 1):
+            q0q = (0, q)
+            name_y = f"{f_prefix}{g_idx}"
+            weights_append(name_y)
+            ops_append(make_op("cry", q0q, (make_expr(name_y),)))
+            g_idx += 1
+            name_z = f"{f_prefix}{g_idx}"
+            weights_append(name_z)
+            ops_append(make_op("crz", q0q, (make_expr(name_z),)))
+            g_idx += 1
+        for j in range(n_pairs):
+            name_zz = f"{f_prefix}{g_idx}"
+            weights_append(name_zz)
+            cx = cx_ops[j]
+            ops_append(cx)
+            ops_append(make_op("crz", (0, j + 2), (make_expr(name_zz),)))
+            ops_append(cx)
+            g_idx += 1
+
+        r_prefix = f"deep_{layer}_r_"
+        g_idx = n_gates - 1
+        for j in range(n_pairs - 1, -1, -1):
+            r_idx = len(weights)
+            pairs_append((f_start + g_idx, r_idx))
+            name_zz = f"{r_prefix}{g_idx}"
+            weights_append(name_zz)
+            cx = cx_ops[j]
+            ops_append(cx)
+            ops_append(make_op("crz", (0, j + 2), (make_expr(name_zz),)))
+            ops_append(cx)
+            g_idx -= 1
+        for q in range(n, 0, -1):
+            q0q = (0, q)
+            r_idx = len(weights)
+            pairs_append((f_start + g_idx, r_idx))
+            name_z = f"{r_prefix}{g_idx}"
+            weights_append(name_z)
+            ops_append(make_op("crz", q0q, (make_expr(name_z),)))
+            g_idx -= 1
+            r_idx = len(weights)
+            pairs_append((f_start + g_idx, r_idx))
+            name_y = f"{r_prefix}{g_idx}"
+            weights_append(name_y)
+            ops_append(make_op("cry", q0q, (make_expr(name_y),)))
+            g_idx -= 1
+
+        ops_append(reset_op)
+        if reupload:
+            for i in range(n - 1, -1, -1):
+                ops_append(make_op("rz", (i + 1,), neg_input_params[i]))
+
+    observables = tuple(_make_pauli("I" * i + "Z" + "I" * (n - i)) for i in range(1, n + 1))
+    weights_tuple = tuple(weights)
+    param_names = tuple(sorted(inputs + weights_tuple))
+    circuit = _make_circuit_fast(n + 1, ops, param_names)
+    spec = _make_layer_spec_fast(circuit, inputs, weights_tuple, observables)
+
+    plan = object.__new__(DeepQuantumPlan)
+    _obj_setattr(plan, "num_qubits", n)
+    _obj_setattr(plan, "depth", depth)
+    _obj_setattr(plan, "reupload", reupload)
+    _obj_setattr(plan, "initial_mixing", initial_mixing)
+    _obj_setattr(plan, "max_operations", max_operations)
+    _obj_setattr(plan, "spec", spec)
+    _obj_setattr(plan, "initialization_pairs", tuple(pairs))
+    _obj_setattr(plan, "initialization_values", tuple(constants))
+    return plan
+
+
+@lru_cache(maxsize=256)
+def _compile_cell_cached(spec: "QuantumCellSpec", effective_max_memory_mb):
+    kind = spec.kind
+    if kind == "activation":
+        from .activations import QuantumActivationPlan
+
+        return QuantumActivationPlan(spec.depth, spec.num_outputs, spec.max_operations)
+    if kind == "memory":
+        from .channels import QuantumChannelPlan
+
+        return QuantumChannelPlan(
+            spec.memory_qubits,
+            spec.num_qubits - spec.memory_qubits,
+            spec.depth,
+            spec.num_outputs,
+            spec.reupload,
+            spec.max_operations,
+            effective_max_memory_mb,
+            spec.visible_qubits,
+        )
+    if kind == "born":
+        from .generative import BornCircuitPlan
+
+        return BornCircuitPlan(
+            spec.num_qubits,
+            spec.visible_qubits,
+            spec.depth,
+            spec.reupload,
+            spec.max_operations,
+            effective_max_memory_mb,
+        )
+    if kind in {"qcnn", "hardware-efficient"}:
+        return _build_feature_circuit_plan(
+            spec.num_qubits,
+            spec.depth,
+            spec.num_outputs,
+            spec.reupload,
+            spec.max_operations,
+            kind == "qcnn",
+            spec.bond_qubits,
+            spec.encoding_version == 1,
+        )
+    if kind == "residual-channel":
+        return _build_deep_quantum_plan(
+            spec.num_qubits,
+            spec.depth,
+            spec.reupload,
+            spec.initial_mixing,
+            spec.max_operations,
+        )
+    return _build_multiscale_plan(
+        spec.num_qubits,
+        spec.bond_qubits,
+        spec.depth,
+        spec.num_outputs,
+        spec.reupload,
+        spec.max_operations,
+        spec.encoding_version == 1,
+        spec.pooling_version == 1,
+    )
+
+
+@lru_cache(maxsize=512)
+def _resolve_projection_plan(
+    a: int, b: int, bond_dimension: int, max_memory_mb: float, projection_policy: str
+):
+    plan = None
+    if projection_policy != "dense":
+        try:
+            plan = TensorTrainPlan.from_features(
+                a, b, bond_dimension=bond_dimension, max_memory_mb=max_memory_mb
+            )
+        except ResourceError:
+            if projection_policy == "tensor-train":
+                raise
+    if projection_policy == "auto" and plan is not None and plan.num_parameters >= a * b:
+        plan = None
+    if plan is None:
+        return None, ()
+    power = math.prod(plan.ranks[1:-1]) ** (-1 / (2 * len(plan.core_shapes)))
+    core_scales = tuple(power / math.sqrt(shape[1]) for shape in plan.core_shapes)
+    return plan, core_scales
+
+
+def _build_cell_init_plan(cell):
+    pairs = getattr(cell, "initialization_pairs", ())
+    values = getattr(cell, "initialization_values", ())
+    if not pairs and not values:
+        return None
+    if pairs:
+        src = np.fromiter((a for a, _ in pairs), dtype=np.intp, count=len(pairs))
+        dst = np.fromiter((b for _, b in pairs), dtype=np.intp, count=len(pairs))
+        dst_set = set(dst.tolist())
+        vectorized_ok = len(dst_set) == len(dst) and dst_set.isdisjoint(src.tolist())
+    else:
+        src = None
+        dst = None
+        vectorized_ok = True
+    if values:
+        v_idx = np.fromiter((idx for idx, _ in values), dtype=np.intp, count=len(values))
+        v_val = np.fromiter((val for _, val in values), dtype=np.float64, count=len(values))
+    else:
+        v_idx = None
+        v_val = None
+    return (src, dst, v_idx, v_val, vectorized_ok)
 
 
 def _constructor_admission(depth, visible_qubits, options):
@@ -51,66 +638,64 @@ class QuantumCellSpec:
     _custom_spec: object = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        if self.kind not in {
-            "multiscale",
-            "residual-channel",
-            "qcnn",
-            "hardware-efficient",
-            "custom",
-            "activation",
-            "memory",
-            "born",
-        }:
+        kind = self.kind
+        if kind not in _VALID_CELL_KINDS:
             raise ValidationError("Unknown quantum cell kind.")
-        for name in ("num_qubits", "depth", "bond_qubits", "num_outputs", "max_operations"):
-            object.__setattr__(self, name, integer(getattr(self, name), name, 1))
-        for name in ("memory_qubits", "visible_qubits"):
-            object.__setattr__(self, name, integer(getattr(self, name), name, 0))
-        if self.kind == "activation" and self.num_qubits != 1:
+        nq = integer(self.num_qubits, "num_qubits", 1)
+        dp = integer(self.depth, "depth", 1)
+        bq = integer(self.bond_qubits, "bond_qubits", 1)
+        no = integer(self.num_outputs, "num_outputs", 1)
+        mo = integer(self.max_operations, "max_operations", 1)
+        mq = integer(self.memory_qubits, "memory_qubits", 0)
+        vq = integer(self.visible_qubits, "visible_qubits", 0)
+        _obj_setattr(self, "num_qubits", nq)
+        _obj_setattr(self, "depth", dp)
+        _obj_setattr(self, "bond_qubits", bq)
+        _obj_setattr(self, "num_outputs", no)
+        _obj_setattr(self, "max_operations", mo)
+        _obj_setattr(self, "memory_qubits", mq)
+        _obj_setattr(self, "visible_qubits", vq)
+        if kind == "activation" and nq != 1:
             raise ValidationError("Univariate quantum activations use one qubit.")
-        if self.kind == "memory" and not 0 < self.memory_qubits < self.num_qubits:
+        if kind == "memory" and not 0 < mq < nq:
             raise ValidationError(
                 "Quantum memory requires a memory and fresh environment register."
             )
-        if self.kind == "born" and not 0 < self.visible_qubits <= self.num_qubits:
+        if kind == "born" and not 0 < vq <= nq:
             raise ValidationError("Born cells need a visible register within their circuit.")
-        if self.kind == "memory" and self.visible_qubits > self.memory_qubits:
+        if kind == "memory" and vq > mq:
             raise ValidationError("Visible register exceeds the memory width.")
         if type(self.reupload) is not bool:
             raise ValidationError("reupload must be a boolean.")
         version = integer(self.encoding_version, "encoding_version", 1)
         if version not in (1, 2):
             raise ValidationError("Unsupported quantum cell encoding version.")
-        if self.kind not in {"qcnn", "multiscale"} or not self.reupload:
+        if kind not in _ENCODING_V2_KINDS or not self.reupload:
             version = 2
-        object.__setattr__(self, "encoding_version", version)
+        _obj_setattr(self, "encoding_version", version)
         pooling = integer(self.pooling_version, "pooling_version", 1)
         if pooling not in (1, 2):
             raise ValidationError("Unsupported quantum cell pooling version.")
-        if (
-            self.kind != "multiscale"
-            or self.num_qubits <= self.bond_qubits
-            or not (0 < self.num_qubits % self.bond_qubits < self.bond_qubits - 1)
-        ):
+        if kind != "multiscale" or nq <= bq or not (0 < nq % bq < bq - 1):
             pooling = 1
-        object.__setattr__(self, "pooling_version", pooling)
-        if not 0 < real(self.initial_mixing) < 1:
+        _obj_setattr(self, "pooling_version", pooling)
+        mixing = real(self.initial_mixing)
+        if not 0 < mixing < 1:
             raise ValidationError("initial_mixing must lie strictly between zero and one.")
-        object.__setattr__(self, "initial_mixing", real(self.initial_mixing))
-        if self.kind == "custom":
+        _obj_setattr(self, "initial_mixing", mixing)
+        if kind == "custom":
             from ..ir._serialization import load_json
-            from .layers import LayerSpec
 
             if not isinstance(self.program_json, str):
                 raise ValidationError("Custom cells require a portable LayerSpec JSON document.")
             payload = load_json(self.program_json, 2_000_000, label="Custom quantum cell")
-            spec = LayerSpec.from_dict(payload, max_operations=self.max_operations)
+            spec = LayerSpec.from_dict(payload, max_operations=mo)
             if not spec.input_parameters:
                 raise ValidationError("A custom hybrid cell needs input parameters.")
-            object.__setattr__(self, "_custom_spec", spec)
-            object.__setattr__(self, "num_qubits", spec.circuit.num_qubits)
-            object.__setattr__(self, "num_outputs", len(spec.observables))
-            object.__setattr__(
+            _obj_setattr(self, "_custom_spec", spec)
+            _obj_setattr(self, "num_qubits", spec.circuit.num_qubits)
+            _obj_setattr(self, "num_outputs", len(spec.observables))
+            _obj_setattr(
                 self,
                 "program_json",
                 json.dumps(spec.to_dict(), sort_keys=True, separators=(",", ":")),
@@ -120,95 +705,64 @@ class QuantumCellSpec:
 
     def to_dict(self):
         value = {
-            name: getattr(self, name)
-            for name in (
-                "kind",
-                "num_qubits",
-                "depth",
-                "bond_qubits",
-                "num_outputs",
-                "reupload",
-                "initial_mixing",
-                "max_operations",
-            )
+            "kind": self.kind,
+            "num_qubits": self.num_qubits,
+            "depth": self.depth,
+            "bond_qubits": self.bond_qubits,
+            "num_outputs": self.num_outputs,
+            "reupload": self.reupload,
+            "initial_mixing": self.initial_mixing,
+            "max_operations": self.max_operations,
         }
         if self.program_json is not None:
             value["program_json"] = self.program_json
-        if self.reupload and self.kind in {"qcnn", "multiscale"} and self.encoding_version == 2:
+        if self.reupload and self.kind in _ENCODING_V2_KINDS and self.encoding_version == 2:
             value["encoding_version"] = 2
         if self.pooling_version == 2:
             value["pooling_version"] = 2
-        for name in ("memory_qubits", "visible_qubits"):
-            if getattr(self, name):
-                value[name] = getattr(self, name)
+        if self.memory_qubits:
+            value["memory_qubits"] = self.memory_qubits
+        if self.visible_qubits:
+            value["visible_qubits"] = self.visible_qubits
         return value
 
     @classmethod
     def from_spec(cls, spec, *, max_operations=100_000):
-        from .layers import LayerSpec
-
         if not isinstance(spec, LayerSpec):
             raise ValidationError("Provide a portable LayerSpec.")
         return cls(kind="custom", program_json=spec.to_json(), max_operations=max_operations)
 
     def compile(self, *, max_memory_mb=256):
-        if self.kind == "activation":
-            from .activations import QuantumActivationPlan
-
-            return QuantumActivationPlan(self.depth, self.num_outputs, self.max_operations)
-        if self.kind == "memory":
-            from .channels import QuantumChannelPlan
-
-            return QuantumChannelPlan(
-                self.memory_qubits,
-                self.num_qubits - self.memory_qubits,
-                self.depth,
-                self.num_outputs,
-                self.reupload,
-                self.max_operations,
-                max_memory_mb,
-                self.visible_qubits,
-            )
-        if self.kind == "born":
-            from .generative import BornCircuitPlan
-
-            return BornCircuitPlan(
-                self.num_qubits,
-                self.visible_qubits,
-                self.depth,
-                self.reupload,
-                self.max_operations,
-                max_memory_mb,
-            )
         if self.kind == "custom":
             return CustomCircuitPlan(self._custom_spec)
-        if self.kind in {"qcnn", "hardware-efficient"}:
-            return FeatureCircuitPlan(
-                self.num_qubits,
-                self.depth,
-                self.num_outputs,
-                self.reupload,
-                self.max_operations,
-                self.kind == "qcnn",
-                self.bond_qubits,
-                _initial_reupload=self.encoding_version == 1,
-            )
-        return (
-            DeepQuantumPlan(
-                self.num_qubits, self.depth, self.reupload, self.initial_mixing, self.max_operations
-            )
-            if self.kind == "residual-channel"
-            else MultiscalePlan(
-                self.num_qubits,
-                self.bond_qubits,
-                self.depth,
-                self.num_outputs,
-                reupload=self.reupload,
-                max_operations=self.max_operations,
-                _initial_reupload=self.encoding_version == 1,
-                _preserve_old_pooling=self.pooling_version == 1,
-            )
-        )
+        if self.kind in {"memory", "born"}:
+            try:
+                return _compile_cell_cached(self, max_memory_mb)
+            except TypeError:
+                if self.kind == "memory":
+                    from .channels import QuantumChannelPlan
+
+                    return QuantumChannelPlan(
+                        self.memory_qubits,
+                        self.num_qubits - self.memory_qubits,
+                        self.depth,
+                        self.num_outputs,
+                        self.reupload,
+                        self.max_operations,
+                        max_memory_mb,
+                        self.visible_qubits,
+                    )
+                from .generative import BornCircuitPlan
+
+                return BornCircuitPlan(
+                    self.num_qubits,
+                    self.visible_qubits,
+                    self.depth,
+                    self.reupload,
+                    self.max_operations,
+                    max_memory_mb,
+                )
+        return _compile_cell_cached(self, None)
 
 
 @dataclass(frozen=True)
@@ -246,139 +800,212 @@ class HybridArchitecture:
     projection_shapes: object = field(init=False, repr=False)
     _by_name: object = field(init=False, repr=False)
     _projection_plans: dict = field(init=False, repr=False)
+    _has_terminal: bool = field(init=False, repr=False)
+    _stateful_blocks: frozenset = field(init=False, repr=False)
+    _expected_shapes: tuple = field(init=False, repr=False)
+    _role_counts: MappingProxyType = field(init=False, repr=False)
+    _total_parameters: int = field(init=False, repr=False)
+    _proj_parameters: int = field(init=False, repr=False)
+    _dense_proj_parameters: int = field(init=False, repr=False)
+    _proj_reprs: MappingProxyType = field(init=False, repr=False)
+    _fingerprint_cache: str | None = field(default=None, init=False, repr=False)
+    _cell_init_plans: dict = field(init=False, repr=False)
 
     def __post_init__(self):
-        for name in (
-            "input_features",
-            "output_features",
-            "hidden_features",
-            "depth",
-            "expansion",
-            "bond_dimension",
-            "max_parameters",
-        ):
-            object.__setattr__(self, name, integer(getattr(self, name), name, 1))
-        if memory_budget(self.max_memory_mb) <= 0 or real(self.norm_epsilon) <= 0:
+        in_f = integer(self.input_features, "input_features", 1)
+        out_f = integer(self.output_features, "output_features", 1)
+        h = integer(self.hidden_features, "hidden_features", 1)
+        depth = integer(self.depth, "depth", 1)
+        expansion = integer(self.expansion, "expansion", 1)
+        bond_dim = integer(self.bond_dimension, "bond_dimension", 1)
+        max_params = integer(self.max_parameters, "max_parameters", 1)
+        _obj_setattr(self, "input_features", in_f)
+        _obj_setattr(self, "output_features", out_f)
+        _obj_setattr(self, "hidden_features", h)
+        _obj_setattr(self, "depth", depth)
+        _obj_setattr(self, "expansion", expansion)
+        _obj_setattr(self, "bond_dimension", bond_dim)
+        _obj_setattr(self, "max_parameters", max_params)
+
+        max_mem = memory_budget(self.max_memory_mb)
+        norm_eps = real(self.norm_epsilon)
+        if max_mem <= 0 or norm_eps <= 0:
             raise ValidationError("Memory and normalization epsilon must be positive.")
-        object.__setattr__(self, "max_memory_mb", memory_budget(self.max_memory_mb))
-        object.__setattr__(self, "norm_epsilon", real(self.norm_epsilon))
+        _obj_setattr(self, "max_memory_mb", max_mem)
+        _obj_setattr(self, "norm_epsilon", norm_eps)
         if type(self.rematerialize) is not bool:
             raise ValidationError("rematerialize must be a boolean.")
-        if self.projection_policy not in {"auto", "dense", "tensor-train"}:
+        if self.projection_policy not in _PROJECTION_POLICIES:
             raise ValidationError("projection_policy must be auto, dense or tensor-train.")
-        if self.native_execution not in {
-            "auto",
-            "pauli",
-            "pauli-transfer",
-            "planned",
-            "tensor-network",
-        }:
+        if self.native_execution not in _NATIVE_EXECUTION_MODES:
             raise ValidationError("Unknown native execution method.")
-        if self.readout_pooling not in {"none", "mean", "sum", "first", "pair-invariant"}:
+        if self.readout_pooling not in _READOUT_POOLING_MODES:
             raise ValidationError("Unknown readout pooling.")
-        if self.input_lift not in {"none", "graph-pairs"}:
+        if self.input_lift not in _INPUT_LIFT_MODES:
             raise ValidationError("input_lift must be none or graph-pairs.")
         if self.readout_pooling == "pair-invariant" and self.input_lift != "graph-pairs":
             raise ValidationError("pair-invariant readout requires graph-pairs input lifting.")
-        if self.depth * (2 * self.hidden_features + 2) > self.max_parameters:
+        if depth * (2 * h + 2) > max_params:
             raise ResourceError("Architecture depth exceeds the parameter admission budget.")
-        operators = (
-            (self.operators,) * self.depth
-            if isinstance(self.operators, OperatorSpec)
-            else tuple(self.operators)
-        )
-        if len(operators) != self.depth or any(not isinstance(o, OperatorSpec) for o in operators):
-            raise ValidationError("Provide one OperatorSpec or one operator per block.")
-        object.__setattr__(self, "operators", operators)
-        object.__setattr__(self, "operator_specs", operators)
-        for index, op in enumerate(operators):
-            if op.implementation.terminal and index != self.depth - 1:
+
+        if isinstance(self.operators, OperatorSpec):
+            operators = (self.operators,) * depth
+            if self.operators.implementation.terminal and depth > 1:
                 raise ValidationError("A probability readout must be the final network operator.")
-        if operators[-1].implementation.terminal:
-            if self.output_features != 1 << operators[-1].config["visible_qubits"]:
+            if self.input_lift == "graph-pairs" and self.operators.kind != "pair-graph":
+                raise ValidationError(
+                    "graph-pairs uses pair-graph first, then pair/pointwise blocks."
+                )
+        else:
+            operators = tuple(self.operators)
+            if len(operators) != depth or any(not isinstance(o, OperatorSpec) for o in operators):
+                raise ValidationError("Provide one OperatorSpec or one operator per block.")
+            last_idx = depth - 1
+            for index, op in enumerate(operators):
+                if op.implementation.terminal and index != last_idx:
+                    raise ValidationError(
+                        "A probability readout must be the final network operator."
+                    )
+            if self.input_lift == "graph-pairs" and (
+                operators[0].kind != "pair-graph"
+                or any(o.kind not in _GRAPH_PAIR_OPS for o in operators)
+            ):
+                raise ValidationError(
+                    "graph-pairs uses pair-graph first, then pair/pointwise blocks."
+                )
+
+        _obj_setattr(self, "operators", operators)
+        _obj_setattr(self, "operator_specs", operators)
+        has_terminal = bool(operators[-1].implementation.terminal)
+        if has_terminal:
+            if out_f != 1 << operators[-1].config["visible_qubits"]:
                 raise ValidationError("Probability output width must equal 2**visible_qubits.")
             if self.readout_pooling not in {"none", "mean", "first"}:
                 raise ValidationError("Probability outputs support none, mean or first pooling.")
-        if self.input_lift == "graph-pairs" and (
-            operators[0].kind != "pair-graph"
-            or any(o.kind not in {"pair-graph", "pointwise", "born"} for o in operators)
-        ):
-            raise ValidationError("graph-pairs uses pair-graph first, then pair/pointwise blocks.")
-        configurations = (
-            (self.quantum,) * self.depth
-            if isinstance(self.quantum, QuantumCellSpec)
-            else tuple(self.quantum)
-        )
-        if len(configurations) != self.depth or any(
-            not isinstance(c, QuantumCellSpec) for c in configurations
-        ):
-            raise ValidationError("Provide one QuantumCellSpec or one spec per hybrid block.")
-        cache = {}
-        for configuration in configurations:
-            if configuration not in cache:
-                cache[configuration] = configuration.compile(max_memory_mb=self.max_memory_mb)
-        cells = tuple(cache[c] for c in configurations)
-        if not isinstance(self.quantum, QuantumCellSpec):
-            object.__setattr__(self, "quantum", configurations)
-        descriptors, projections, projection_shapes, parameter_names = [], {}, {}, set()
+
+        if isinstance(self.quantum, QuantumCellSpec):
+            compiled = self.quantum.compile(max_memory_mb=max_mem)
+            cells = (compiled,) * depth
+        else:
+            configurations = tuple(self.quantum)
+            if len(configurations) != depth or any(
+                not isinstance(c, QuantumCellSpec) for c in configurations
+            ):
+                raise ValidationError("Provide one QuantumCellSpec or one spec per hybrid block.")
+            cell_cache = {}
+            for configuration in configurations:
+                if configuration not in cell_cache:
+                    cell_cache[configuration] = configuration.compile(max_memory_mb=max_mem)
+            cells = tuple(cell_cache[c] for c in configurations)
+            _obj_setattr(self, "quantum", configurations)
+
+        descriptors = []
+        desc_append = descriptors.append
+        projections = {}
+        projection_shapes = {}
+        proj_reprs = {}
+        by_name = {}
+        role_counts: dict[str, int] = {}
         count = 0
+        proj_params = 0
+        dense_proj_params = 0
+        max_param_bytes = max_mem * (1 << 20)
+        policy = self.projection_policy
+        proj_plan_cache: dict[tuple[int, int], tuple] = {}
+        net_param_cls = NetworkParameter
 
         def parameter(name, shape, role, group, initialization="normal", scale=0.1):
             nonlocal count
-            if name in parameter_names:
+            if name in by_name:
                 raise ValidationError(f"Duplicate network parameter {name!r}.")
-            parameter_names.add(name)
-            shape = tuple(
-                integer(v, "parameter dimension", 0 if role == "quantum" else 1) for v in shape
-            )
-            if initialization not in {"normal", "zeros", "ones", "quantum"}:
+            min_dim = 0 if role == "quantum" else 1
+            if type(shape) is tuple:
+                n_dims = len(shape)
+                if n_dims == 0:
+                    norm_shape = ()
+                    n_el = 1
+                elif n_dims == 1:
+                    d0 = shape[0]
+                    if type(d0) is not int or d0 < min_dim:
+                        d0 = integer(d0, "parameter dimension", min_dim)
+                    norm_shape = (d0,)
+                    n_el = d0
+                elif n_dims == 2:
+                    d0, d1 = shape
+                    if type(d0) is not int or d0 < min_dim:
+                        d0 = integer(d0, "parameter dimension", min_dim)
+                    if type(d1) is not int or d1 < min_dim:
+                        d1 = integer(d1, "parameter dimension", min_dim)
+                    norm_shape = (d0, d1)
+                    n_el = d0 * d1
+                else:
+                    norm_shape = tuple(
+                        v
+                        if type(v) is int and v >= min_dim
+                        else integer(v, "parameter dimension", min_dim)
+                        for v in shape
+                    )
+                    n_el = math.prod(norm_shape)
+            else:
+                norm_shape = tuple(
+                    v
+                    if type(v) is int and v >= min_dim
+                    else integer(v, "parameter dimension", min_dim)
+                    for v in shape
+                )
+                n_el = math.prod(norm_shape)
+            if initialization not in _INITIALIZERS:
                 raise ValidationError("Unknown network parameter initializer.")
-            scale = real(scale)
-            count += math.prod(shape)
-            if count > self.max_parameters or 8 * count > memory_budget(self.max_memory_mb) * 2**20:
+            if type(scale) is float and math.isfinite(scale):
+                norm_scale = scale
+            else:
+                norm_scale = real(scale)
+            count += n_el
+            if count > max_params or 8 * count > max_param_bytes:
                 raise ResourceError("Hybrid model parameters exceed the requested budget.")
-            descriptors.append(
-                NetworkParameter(name, tuple(shape), role, group, initialization, scale)
-            )
+            role_counts[role] = role_counts.get(role, 0) + n_el
+            param = net_param_cls(name, norm_shape, role, group, initialization, norm_scale)
+            by_name[name] = param
+            desc_append(param)
 
         def projection(name, a, b, group):
+            nonlocal proj_params, dense_proj_params
             if name in projections:
                 raise ValidationError(f"Duplicate network projection {name!r}.")
-            a, b = integer(a, "in_features", 1), integer(b, "out_features", 1)
-            plan = None
-            if self.projection_policy != "dense":
-                try:
-                    plan = TensorTrainPlan.from_features(
-                        a, b, bond_dimension=self.bond_dimension, max_memory_mb=self.max_memory_mb
-                    )
-                except ResourceError:
-                    if self.projection_policy == "tensor-train":
-                        raise
-            if (
-                self.projection_policy == "auto"
-                and plan is not None
-                and plan.num_parameters >= a * b
-            ):
-                plan = None
+            if type(a) is not int or a < 1:
+                a = integer(a, "in_features", 1)
+            if type(b) is not int or b < 1:
+                b = integer(b, "out_features", 1)
+            key = (a, b)
+            cached = proj_plan_cache.get(key)
+            if cached is None:
+                cached = _resolve_projection_plan(a, b, bond_dim, max_mem, policy)
+                proj_plan_cache[key] = cached
+            plan, core_scales = cached
             projections[name] = plan
-            projection_shapes[name] = (a, b)
+            projection_shapes[name] = key
+            dense_count = a * b
+            dense_proj_params += dense_count
             if plan is None:
-                parameter(f"{name}_weight", (a, b), "projection", group, scale=1 / math.sqrt(a))
+                proj_params += dense_count
+                proj_reprs[name] = "dense"
+                parameter(f"{name}_weight", key, "projection", group, scale=1.0 / math.sqrt(a))
             else:
-                power = math.prod(plan.ranks[1:-1]) ** (-1 / (2 * len(plan.core_shapes)))
-                for i, shape in enumerate(plan.core_shapes):
+                proj_params += plan.num_parameters
+                proj_reprs[name] = "tensor-train"
+                for i, (core_shape, core_scale) in enumerate(
+                    zip(plan.core_shapes, core_scales, strict=True)
+                ):
                     parameter(
                         f"{name}_core_{i}",
-                        shape,
+                        core_shape,
                         "projection",
                         group,
-                        scale=power / math.sqrt(shape[1]),
+                        scale=core_scale,
                     )
             parameter(f"{name}_bias", (b,), "bias", group, "zeros")
 
-        h = self.hidden_features
-
-        stem_width = self.input_features
+        stem_width = in_f
         if self.input_lift == "graph-pairs":
             config = operators[0].config
             stem_width = 2 * stem_width + 2 + config["edge_features"] + int(config["geometric"])
@@ -387,57 +1014,73 @@ class HybridArchitecture:
             (stem_width, h),
             "classical",
             "shared",
-            scale=1 / math.sqrt(stem_width),
+            scale=1.0 / math.sqrt(stem_width),
         )
         parameter("stem_bias", (h,), "bias", "shared", "zeros")
-        for i, (cell, operator) in enumerate(zip(cells, operators, strict=True)):
+
+        pair_cache: dict[tuple[int, int], tuple] = {}
+        h_exp = h * expansion
+        stateful_list = []
+
+        for i in range(depth):
+            cell = cells[i]
+            operator = operators[i]
+            impl = operator.implementation
             group = f"block_{i}"
-            terminal = operator.implementation.terminal
+            if impl.stateful:
+                stateful_list.append(group)
+            terminal = impl.terminal
             owner = "shared" if terminal else group
             parameter(f"{group}_norm_q", (h,), "norm", owner, "ones")
             if not terminal:
                 parameter(f"{group}_norm_ff", (h,), "norm", owner, "ones")
                 parameter(f"{group}_gain_q", (), "gate", owner, "zeros")
                 parameter(f"{group}_gain_ff", (), "gate", owner, "zeros")
-            spec = cell.to_spec()
-            operator.implementation.validate_cell(spec, operator.config)
-            if operator.implementation.native_state:
-                from .channels import QuantumChannelPlan
 
-                if not isinstance(cell, QuantumChannelPlan):
-                    raise ValidationError("A stateful quantum operator requires a memory cell.")
-                if operator.kind == "born-memory":
-                    operator.implementation.validate_memory(cell, operator.config)
-            kernel_width = integer(
-                operator.implementation.input_width(h, operator.config), "kernel input width", 1
-            )
-            roles = tuple(operator.implementation.roles(operator.config))
-            if (
-                not roles
-                or roles[0] != ""
-                or len(set(roles)) != len(roles)
-                or any(
-                    not isinstance(role, str) or (role and not role.isidentifier())
-                    for role in roles
+            pair_key = (id(cell), id(operator))
+            pair_info = pair_cache.get(pair_key)
+            if pair_info is None:
+                spec = cell.to_spec()
+                impl.validate_cell(spec, operator.config)
+                if impl.native_state:
+                    from .channels import QuantumChannelPlan
+
+                    if not isinstance(cell, QuantumChannelPlan):
+                        raise ValidationError("A stateful quantum operator requires a memory cell.")
+                    if operator.kind == "born-memory":
+                        impl.validate_memory(cell, operator.config)
+                kernel_width = integer(
+                    impl.input_width(h, operator.config), "kernel input width", 1
                 )
-            ):
-                raise ValidationError(
-                    "Operator quantum roles start with '' and use unique identifiers."
+                roles = tuple(impl.roles(operator.config))
+                if (
+                    not roles
+                    or roles[0] != ""
+                    or len(set(roles)) != len(roles)
+                    or any(
+                        not isinstance(role, str) or (role and not role.isidentifier())
+                        for role in roles
+                    )
+                ):
+                    raise ValidationError(
+                        "Operator quantum roles start with '' and use unique identifiers."
+                    )
+                role_suffixes = tuple("" if not r else f"_{r}" for r in roles)
+                pair_info = (
+                    len(spec.input_parameters),
+                    len(spec.weight_parameters),
+                    len(spec.observables),
+                    kernel_width,
+                    role_suffixes,
                 )
-            for role in roles:
-                suffix = "" if not role else f"_{role}"
-                projection(
-                    f"{group}_encode{suffix}", kernel_width, len(spec.input_parameters), owner
-                )
-                parameter(
-                    f"{group}_quantum{suffix}",
-                    (len(spec.weight_parameters),),
-                    "quantum",
-                    owner,
-                    "quantum",
-                )
-            if operator.implementation.uses_decode:
-                projection(f"{group}_decode", len(spec.observables), h, owner)
+                pair_cache[pair_key] = pair_info
+
+            n_inputs, n_weights, n_obs, kernel_width, role_suffixes = pair_info
+            for suffix in role_suffixes:
+                projection(f"{group}_encode{suffix}", kernel_width, n_inputs, owner)
+                parameter(f"{group}_quantum{suffix}", (n_weights,), "quantum", owner, "quantum")
+            if impl.uses_decode:
+                projection(f"{group}_decode", n_obs, h, owner)
 
             def declare_extra(
                 name,
@@ -450,12 +1093,10 @@ class HybridArchitecture:
             ):
                 parameter(f"{group}_{name}", shape, role, owner, initialization, scale)
 
-            settings = (
-                {"max_memory_mb": self.max_memory_mb} if operator.kind == "born-memory" else {}
-            )
-            operator.implementation.declare(
+            settings = {"max_memory_mb": max_mem} if operator.kind == "born-memory" else {}
+            impl.declare(
                 h,
-                len(spec.observables),
+                n_obs,
                 operator.config,
                 lambda name, a, b, group=group, owner=owner: projection(
                     f"{group}_{name}", a, b, owner
@@ -465,27 +1106,38 @@ class HybridArchitecture:
             )
             if terminal:
                 continue
-            projection(f"{group}_ff_gate", h, h * self.expansion, group)
-            projection(f"{group}_ff_up", h, h * self.expansion, group)
-            projection(f"{group}_ff_down", h * self.expansion, h, group)
-        if not self.has_terminal:
+            projection(f"{group}_ff_gate", h, h_exp, group)
+            projection(f"{group}_ff_up", h, h_exp, group)
+            projection(f"{group}_ff_down", h_exp, h, group)
+
+        if not has_terminal:
             parameter(
                 "readout_weight",
-                (h * (2 if self.readout_pooling == "pair-invariant" else 1), self.output_features),
+                (h * (2 if self.readout_pooling == "pair-invariant" else 1), out_f),
                 "classical",
                 "shared",
-                scale=1 / math.sqrt(h),
+                scale=1.0 / math.sqrt(h),
             )
-            parameter("readout_bias", (self.output_features,), "bias", "shared", "zeros")
-        for name, value in (
-            ("parameters", tuple(descriptors)),
-            ("cells", cells),
-            ("projections", MappingProxyType(projections)),
-            ("_projection_plans", projections),
-            ("projection_shapes", MappingProxyType(projection_shapes)),
-            ("_by_name", MappingProxyType({p.name: p for p in descriptors})),
-        ):
-            object.__setattr__(self, name, value)
+            parameter("readout_bias", (out_f,), "bias", "shared", "zeros")
+
+        params_tuple = tuple(descriptors)
+        expected_shapes = tuple((p.name, p.shape) for p in params_tuple)
+        _obj_setattr(self, "parameters", params_tuple)
+        _obj_setattr(self, "cells", cells)
+        _obj_setattr(self, "projections", MappingProxyType(projections))
+        _obj_setattr(self, "_projection_plans", projections)
+        _obj_setattr(self, "projection_shapes", MappingProxyType(projection_shapes))
+        _obj_setattr(self, "_by_name", MappingProxyType(by_name))
+        _obj_setattr(self, "_has_terminal", has_terminal)
+        _obj_setattr(self, "_stateful_blocks", frozenset(stateful_list))
+        _obj_setattr(self, "_expected_shapes", expected_shapes)
+        _obj_setattr(self, "_role_counts", MappingProxyType(role_counts))
+        _obj_setattr(self, "_total_parameters", count)
+        _obj_setattr(self, "_proj_parameters", proj_params)
+        _obj_setattr(self, "_dense_proj_parameters", dense_proj_params)
+        _obj_setattr(self, "_proj_reprs", MappingProxyType(proj_reprs))
+        _obj_setattr(self, "_fingerprint_cache", None)
+        _obj_setattr(self, "_cell_init_plans", {})
 
     def active(self, depth):
         depth = self.depth if depth is None else integer(depth, "active_depth", 0)
@@ -495,52 +1147,66 @@ class HybridArchitecture:
 
     @property
     def has_terminal(self):
-        return self.operator_specs[-1].implementation.terminal
+        return self._has_terminal
 
     def execution_indices(self, depth=None):
         depth = self.active(depth)
         return (
             tuple(range(min(depth, self.depth - 1))) + (self.depth - 1,)
-            if self.has_terminal
+            if self._has_terminal
             else tuple(range(depth))
         )
 
     @property
     def fingerprint(self):
-        return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()
+        cached = self._fingerprint_cache
+        if cached is not None:
+            return cached
+        digest = hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()
+        _obj_setattr(self, "_fingerprint_cache", digest)
+        return digest
 
     def to_dict(self):
+        if isinstance(self.quantum, QuantumCellSpec):
+            cell_dict = self.quantum.to_dict()
+            quantum_list = [dict(cell_dict) for _ in range(self.depth)]
+        else:
+            cell_dicts = {}
+            quantum_list = []
+            for c in self.quantum:
+                cd = cell_dicts.get(c)
+                if cd is None:
+                    cd = c.to_dict()
+                    cell_dicts[c] = cd
+                quantum_list.append(dict(cd))
         value = {
             "format": "openqml.hybrid.v1",
-            **{
-                name: getattr(self, name)
-                for name in (
-                    "input_features",
-                    "output_features",
-                    "hidden_features",
-                    "depth",
-                    "expansion",
-                    "bond_dimension",
-                    "projection_policy",
-                    "max_parameters",
-                    "max_memory_mb",
-                    "rematerialize",
-                    "norm_epsilon",
-                )
-            },
-            "quantum": [
-                c.to_dict()
-                for c in (
-                    (self.quantum,) * self.depth
-                    if isinstance(self.quantum, QuantumCellSpec)
-                    else self.quantum
-                )
-            ],
+            "input_features": self.input_features,
+            "output_features": self.output_features,
+            "hidden_features": self.hidden_features,
+            "depth": self.depth,
+            "expansion": self.expansion,
+            "bond_dimension": self.bond_dimension,
+            "projection_policy": self.projection_policy,
+            "max_parameters": self.max_parameters,
+            "max_memory_mb": self.max_memory_mb,
+            "rematerialize": self.rematerialize,
+            "norm_epsilon": self.norm_epsilon,
+            "quantum": quantum_list,
         }
         # Default networks preserve the 0.9 serialization/fingerprint and can
         # resume their existing optimizer trees without migration.
         if any(o.kind != "pointwise" or o.config for o in self.operator_specs):
-            value["operators"] = [o.to_dict() for o in self.operator_specs]
+            op_dicts = {}
+            op_list = []
+            for o in self.operator_specs:
+                oid = id(o)
+                od = op_dicts.get(oid)
+                if od is None:
+                    od = o.to_dict()
+                    op_dicts[oid] = od
+                op_list.append(dict(od))
+            value["operators"] = op_list
         if self.readout_pooling != "none":
             value["readout_pooling"] = self.readout_pooling
         if self.input_lift != "none":
@@ -557,18 +1223,52 @@ class HybridArchitecture:
         if data.pop("format", None) != "openqml.hybrid.v1":
             raise ValidationError("Unsupported hybrid architecture format.")
         try:
-            data["quantum"] = tuple(
-                QuantumCellSpec(**({"encoding_version": 1, "pooling_version": 1} | dict(c)))
-                for c in data["quantum"]
-            )
+            cell_cache = {}
+            cells = []
+            for c in data["quantum"]:
+                c_dict = dict(c)
+                try:
+                    key = tuple(sorted(c_dict.items()))
+                    spec = cell_cache.get(key)
+                    if spec is None:
+                        spec = QuantumCellSpec(
+                            **({"encoding_version": 1, "pooling_version": 1} | c_dict)
+                        )
+                        cell_cache[key] = spec
+                except TypeError:
+                    spec = QuantumCellSpec(
+                        **({"encoding_version": 1, "pooling_version": 1} | c_dict)
+                    )
+                cells.append(spec)
+            data["quantum"] = tuple(cells)
             if "operators" in data:
-                data["operators"] = tuple(OperatorSpec(**o) for o in data["operators"])
+                op_cache = {}
+                ops = []
+                for o in data["operators"]:
+                    o_dict = dict(o)
+                    try:
+                        key = json.dumps(o_dict, sort_keys=True)
+                        op_spec = op_cache.get(key)
+                        if op_spec is None:
+                            op_spec = OperatorSpec(**o_dict)
+                            op_cache[key] = op_spec
+                    except TypeError:
+                        op_spec = OperatorSpec(**o_dict)
+                    ops.append(op_spec)
+                data["operators"] = tuple(ops)
             return cls(**data)
         except (TypeError, ValueError, KeyError) as exc:
             raise ValidationError("Malformed hybrid architecture.") from exc
 
     def __reduce__(self):
         return type(self).from_dict, (self.to_dict(),)
+
+    def _get_init_plan(self, cell):
+        plans = self._cell_init_plans
+        cid = id(cell)
+        if cid not in plans:
+            plans[cid] = _build_cell_init_plan(cell)
+        return plans[cid]
 
     def initialize_one(self, name, normal, full, *, backend="numpy"):
         p = self._by_name[name]
@@ -577,6 +1277,16 @@ class HybridArchitecture:
         value = normal(p.shape) * p.scale
         if p.role == "quantum":
             cell = self.cells[int(p.name.split("_")[1])]
+            if backend == "numpy" and isinstance(value, np.ndarray):
+                init_plan = self._get_init_plan(cell)
+                if init_plan is not None:
+                    src, dst, v_idx, v_val, vectorized_ok = init_plan
+                    if vectorized_ok:
+                        if src is not None:
+                            value[dst] = -value[src]
+                        if v_idx is not None:
+                            value[v_idx] = v_val
+                        return value
             for a, b in getattr(cell, "initialization_pairs", ()):
                 if backend == "jax":
                     value = value.at[b].set(-value[a])
@@ -595,23 +1305,29 @@ class HybridArchitecture:
         if seed is not None:
             seed = integer(seed, "seed", 0)
         rng = np.random.default_rng(seed)
-        return {
-            p.name: self.initialize_one(
-                p.name,
-                lambda s: rng.normal(size=s).astype(dtype),
-                lambda s, v: np.full(s, v, dtype=dtype),
-            )
-            for p in self.parameters
-        }
+
+        def _normal(s):
+            return rng.normal(size=s).astype(dtype)
+
+        def _full(s, v):
+            return np.full(s, v, dtype=dtype)
+
+        init_one = self.initialize_one
+        return {p.name: init_one(p.name, _normal, _full) for p in self.parameters}
 
     def validate_parameters(self, parameters):
-        if len(parameters) != len(self.parameters) or any(
-            p.name not in parameters or tuple(parameters[p.name].shape) != p.shape
-            for p in self.parameters
-        ):
+        expected = self._expected_shapes
+        if len(parameters) != len(expected):
             raise ValidationError(
                 "Parameters must match the architecture's complete stable layout."
             )
+        get = parameters.get
+        for name, shape in expected:
+            value = get(name)
+            if value is None or tuple(value.shape) != shape:
+                raise ValidationError(
+                    "Parameters must match the architecture's complete stable layout."
+                )
 
     def _linear(self, name, parameters, inputs, backend):
         plan = self._projection_plans[name]
@@ -650,6 +1366,7 @@ class HybridArchitecture:
     ):
         ops = _TensorOps(backend, parameters[f"block_{index}_quantum"])
         group = f"block_{index}"
+        ctx_map = {} if context is None else context
 
         def norm(value, name):
             if backend == "torch":
@@ -668,7 +1385,7 @@ class HybridArchitecture:
 
         normalized = norm(inputs, f"{group}_norm_q")
         ctx = OperatorContext(
-            self, index, parameters, normalized, context or {}, backend, quantum_evaluator
+            self, index, parameters, normalized, ctx_map, backend, quantum_evaluator
         )
         implementation = self.operator_specs[index].implementation
         quantum = implementation.apply(ctx)
@@ -682,7 +1399,7 @@ class HybridArchitecture:
         if tuple(quantum.shape) != tuple(inputs.shape):
             raise ValidationError("A network operator must preserve its hidden feature shape.")
         value = inputs + ops.xp.tanh(parameters[f"{group}_gain_q"]) * quantum
-        value = self._masked(value, context or {}, backend)
+        value = self._masked(value, ctx_map, backend)
         normalized = norm(value, f"{group}_norm_ff")
         gate = self._linear(f"{group}_ff_gate", parameters, normalized, backend)
         up = self._linear(f"{group}_ff_up", parameters, normalized, backend)
@@ -691,7 +1408,7 @@ class HybridArchitecture:
             value
             + ops.xp.tanh(parameters[f"{group}_gain_ff"])
             * self._linear(f"{group}_ff_down", parameters, silu * up, backend),
-            context or {},
+            ctx_map,
             backend,
         )
         return (output, next_state) if implementation.stateful else output
@@ -747,10 +1464,9 @@ class HybridArchitecture:
         self.validate_parameters(parameters)
         depth = self.active(active_depth)
         state = {} if state is None else state
-        allowed = {
-            f"block_{i}" for i, op in enumerate(self.operator_specs) if op.implementation.stateful
-        }
-        if not isinstance(state, Mapping) or set(state) - allowed:
+        if not isinstance(state, Mapping) or (
+            state and not self._stateful_blocks.issuperset(state)
+        ):
             raise ValidationError("State must map stateful block names to density carries.")
         next_states = dict(state)
         inputs, context, metadata = input_metadata(inputs, self.input_features)
@@ -768,17 +1484,15 @@ class HybridArchitecture:
         value = ops.matmul(inputs, stem) + parameters["stem_bias"]
         value = self._masked(value, context, backend)
         for index in self.execution_indices(depth):
-            self.operator_specs[index].implementation.validate_metadata(
-                metadata,
-                self.operator_specs[index].config,
-            )
+            op_spec = self.operator_specs[index]
+            op_spec.implementation.validate_metadata(metadata, op_spec.config)
             local_context = {**context, "_state": state.get(f"block_{index}")}
             value = (
                 self.block(index, parameters, value, backend=backend, context=local_context)
                 if block_runner is None
                 else block_runner(index, parameters, value, local_context)
             )
-            if self.operator_specs[index].implementation.stateful:
+            if op_spec.implementation.stateful:
                 value, next_states[f"block_{index}"] = value
         pooled = self.readout_pooling != "none" and value.ndim > 2
         if pooled:
@@ -800,7 +1514,7 @@ class HybridArchitecture:
                         else ops.xp.arange(flat.shape[0])
                     )
                     has_active = active.any(dim=1) if backend == "torch" else active.any(axis=1)
-                    fallback = (1 / flat.shape[-1]) if self.has_terminal else 0.0
+                    fallback = (1 / flat.shape[-1]) if self._has_terminal else 0.0
                     value = ops.xp.where(has_active[..., None], flat[rows, first], fallback)
                 else:
                     value = flat[:, 0]
@@ -814,10 +1528,10 @@ class HybridArchitecture:
                     )
                     active = denominator > 0
                     summed = summed / ops.xp.where(active, denominator, 1)
-                    if self.has_terminal:
+                    if self._has_terminal:
                         summed = ops.xp.where(active, summed, 1 / value.shape[-1])
                 value = summed
-        if not self.has_terminal:
+        if not self._has_terminal:
             readout = parameters["readout_weight"]
             if backend == "torch":
                 value = value.to(readout.dtype)
@@ -833,36 +1547,47 @@ class HybridArchitecture:
         integer(dtype_bytes, "dtype_bytes", 1)
         integer(optimizer_slots, "optimizer_slots", 0)
         depth = self.active(active_depth)
-        counts = {
-            role: sum(math.prod(p.shape) for p in self.parameters if p.role == role)
-            for role in {p.role for p in self.parameters}
-        }
-        total = sum(counts.values())
+        indices = self.execution_indices(depth)
+        total = self._total_parameters
+        cell_dicts = {}
+        op_dicts = {}
+        role_lists = {}
+        quantum_cells = []
+        operators = []
+        quantum_roles = []
+        for i in indices:
+            cell = self.cells[i]
+            cid = id(cell)
+            cd = cell_dicts.get(cid)
+            if cd is None:
+                cd = cell.to_dict()
+                cell_dicts[cid] = cd
+            quantum_cells.append(dict(cd))
+
+            op = self.operator_specs[i]
+            oid = id(op)
+            od = op_dicts.get(oid)
+            if od is None:
+                od = op.to_dict()
+                op_dicts[oid] = od
+                role_lists[oid] = list(op.implementation.roles(op.config))
+            operators.append(dict(od))
+            quantum_roles.append(list(role_lists[oid]))
+
         return {
             "architecture": "gated_quantum_classical_residual_network",
             "depth": self.depth,
             "active_depth": depth,
             "parameters": total,
-            "parameters_by_role": counts,
+            "parameters_by_role": dict(self._role_counts),
             "parameter_gradient_optimizer_bytes": total * dtype_bytes * (2 + optimizer_slots),
             "memory_scope": "excludes_activations_communication_and_allocator_reserves",
-            "projection_parameters": sum(
-                p.num_parameters if p is not None else math.prod(self.projection_shapes[name])
-                for name, p in self.projections.items()
-            ),
-            "dense_projection_parameters": sum(
-                math.prod(shape) for shape in self.projection_shapes.values()
-            ),
-            "projection_representations": {
-                name: "dense" if p is None else "tensor-train"
-                for name, p in self.projections.items()
-            },
-            "quantum_cells": [self.cells[i].to_dict() for i in self.execution_indices(depth)],
-            "operators": [self.operator_specs[i].to_dict() for i in self.execution_indices(depth)],
-            "quantum_roles": [
-                list(self.operator_specs[i].implementation.roles(self.operator_specs[i].config))
-                for i in self.execution_indices(depth)
-            ],
+            "projection_parameters": self._proj_parameters,
+            "dense_projection_parameters": self._dense_proj_parameters,
+            "projection_representations": dict(self._proj_reprs),
+            "quantum_cells": quantum_cells,
+            "operators": operators,
+            "quantum_roles": quantum_roles,
             "batch_size": batch_size,
         }
 
@@ -1104,8 +1829,7 @@ class HybridArchitecture:
 
     def validate_streaming_born(self):
         if self.operator_specs[-1].kind != "born-memory" or any(
-            op.kind not in {"quantum-memory", "pointwise", "quantum-kan"}
-            for op in self.operator_specs[:-1]
+            op.kind not in _STREAMING_PREFIX_OPS for op in self.operator_specs[:-1]
         ):
             raise ValidationError(
                 "Streaming generation needs a Born-memory head and memory/pointwise/KAN prefix."

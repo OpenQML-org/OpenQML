@@ -24,6 +24,19 @@ from ..errors import NumericalError, ResourceError, ValidationError
 from ._cache import SingleFlightCache
 
 _NUMPY_LEGACY_SOLVE = np.__version__.startswith("1.")
+_NDARRAY = np.ndarray
+_NP_GENERIC = np.generic
+_SYS_MODULES = sys.modules
+_NUMPY_HOST_TYPES = frozenset((np.ndarray, int, float, complex, tuple, list, str, bytes, bool))
+_FLOAT16 = np.dtype(np.float16)
+_FLOAT32 = np.dtype(np.float32)
+_FLOAT64 = np.dtype(np.float64)
+_COMPLEX64 = np.dtype(np.complex64)
+_COMPLEX128 = np.dtype(np.complex128)
+_NP_FLOATING_PASSTHROUGH = frozenset((_FLOAT32, _FLOAT64))
+_NP_LINALG_PASSTHROUGH = frozenset((_FLOAT32, _FLOAT64, _COMPLEX64, _COMPLEX128))
+_SCIPY_EXPM = None
+_NORM_FUNC = None
 
 __all__ = (
     "ComputeKernel",
@@ -40,7 +53,7 @@ __all__ = (
 
 
 def _torch_compiling():
-    if "torch._dynamo" not in sys.modules:
+    if "torch._dynamo" not in _SYS_MODULES:
         return False
     from torch._dynamo import is_compiling
 
@@ -76,7 +89,7 @@ def _torch_stream_capturing(torch, device):
 def _torch_capturing(value):
     if _torch_compiling():
         return True
-    torch = sys.modules.get("torch")
+    torch = _SYS_MODULES.get("torch")
     if torch is None:
         return False
     if (
@@ -93,7 +106,7 @@ def _torch_capturing(value):
 
 
 def _torch_checkpointing(value):
-    torch = sys.modules["torch"]
+    torch = _SYS_MODULES["torch"]
     return torch.is_grad_enabled() and (
         _torch_compiling()
         or not (
@@ -105,15 +118,18 @@ def _torch_checkpointing(value):
 
 def _array_backend(value):
     """Recognize real native arrays without importing a framework for user data."""
-    torch = sys.modules.get("torch")
+    value_type = type(value)
+    if value_type is _NDARRAY or value_type in _NUMPY_HOST_TYPES:
+        return "numpy"
+    torch = _SYS_MODULES.get("torch")
     if torch is not None and isinstance(value, getattr(torch, "Tensor", ())):
         return "torch"
     # Dynamo treats host sequences and NumPy constants specially. Their
     # backend is already known, including on versions that cannot inspect them.
-    if isinstance(value, (np.ndarray, np.generic, tuple, list, int, float, complex, str, bytes)):
+    if isinstance(value, (_NDARRAY, _NP_GENERIC, tuple, list, int, float, complex, str, bytes)):
         return "numpy"
-    if hasattr(value, "dtype") and type(value).__module__.startswith(("jax.", "jaxlib.")):
-        jax = sys.modules.get("jax")
+    if hasattr(value, "dtype") and value_type.__module__.startswith(("jax.", "jaxlib.")):
+        jax = _SYS_MODULES.get("jax")
         if jax is not None and isinstance(value, (jax.Array, jax.core.Tracer)):
             return "jax"
     return "numpy"
@@ -127,12 +143,16 @@ def _namespace(xp, backend, *values):
             return xp, "torch" if xp.__name__ == "torch" else "jax"
         backend = "numpy"
         for value in values:
+            if type(value) is _NDARRAY or value is None:
+                continue
             name = _array_backend(value)
             if name != "numpy":
                 if backend != "numpy" and backend != name:
                     raise ValidationError("Use one tensor framework per computation.")
                 backend = name
     if xp is None:
+        if backend == "numpy":
+            return np, "numpy"
         if backend == "torch":
             import torch as xp
         elif backend == "jax":
@@ -162,6 +182,30 @@ def _positive(value, name, *, zero=False):
     if not -float("inf") < value < float("inf") or value < 0 or (value == 0 and not zero):
         raise ValidationError(f"{name} must be finite and {'nonnegative' if zero else 'positive'}.")
     return value
+
+
+def _is_numpy_finite(array):
+    if array.size == 0 or array.dtype.kind in "biu":
+        return True
+    return bool(np.isfinite(array).all())
+
+
+def _get_scipy_expm():
+    global _SCIPY_EXPM
+    if _SCIPY_EXPM is None:
+        from scipy.linalg import expm as _expm
+
+        _SCIPY_EXPM = _expm
+    return _SCIPY_EXPM
+
+
+def _get_vector_norm():
+    global _NORM_FUNC
+    if _NORM_FUNC is None:
+        from ._norms import vector_norm
+
+        _NORM_FUNC = vector_norm
+    return _NORM_FUNC
 
 
 @dataclass(frozen=True)
@@ -224,46 +268,95 @@ def _metadata_size(value):
 def _broadcast_shape(shapes):
     result = ()
     for shape in shapes:
-        width = max(len(result), len(shape))
-        left, right = (1,) * (width - len(result)) + result, (1,) * (width - len(shape)) + shape
-        if any(a != b and a != 1 and b != 1 for a, b in zip(left, right, strict=True)):
-            raise ValidationError("Compute batch dimensions cannot be broadcast.")
-        result = tuple(b if a == 1 else a for a, b in zip(left, right, strict=True))
+        if not shape:
+            continue
+        if not result:
+            result = shape
+            continue
+        if shape == result:
+            continue
+        lr = len(result)
+        ls = len(shape)
+        width = lr if lr >= ls else ls
+        left = (1,) * (width - lr) + result if lr < width else result
+        right = (1,) * (width - ls) + shape if ls < width else shape
+        out = []
+        for a, b in zip(left, right, strict=True):
+            if a == b:
+                out.append(a)
+            elif a == 1:
+                out.append(b)
+            elif b == 1:
+                out.append(a)
+            else:
+                raise ValidationError("Compute batch dimensions cannot be broadcast.")
+        result = tuple(out)
+    return result
+
+
+_EINSUM_EQ_CACHE = {}
+
+
+def _parse_einsum_equation(equation):
+    cached = _EINSUM_EQ_CACHE.get(equation)
+    if cached is not None:
+        return cached
+    compact = equation.replace(" ", "") if " " in equation else equation
+    source, arrow, output = compact.partition("->")
+    terms = tuple(source.split(","))
+    parsed_terms = tuple(term.partition("...") for term in terms)
+    out_parts = output.partition("...") if arrow else None
+    out_labels = (out_parts[0] + out_parts[2]) if out_parts is not None else None
+    out_unique = out_labels is None or len(set(out_labels)) == len(out_labels)
+    single_labels = (
+        tuple(sorted(c for c, n in Counter(source).items() if n == 1 and c not in ",."))
+        if not arrow
+        else None
+    )
+    result = (parsed_terms, arrow, out_parts, out_labels, out_unique, single_labels)
+    if len(_EINSUM_EQ_CACHE) >= 512:
+        _EINSUM_EQ_CACHE.clear()
+    _EINSUM_EQ_CACHE[equation] = result
     return result
 
 
 def _einsum_shape(equation, shapes):
-    source, arrow, output = equation.replace(" ", "").partition("->")
-    terms = source.split(",")
-    if len(terms) != len(shapes):
+    parsed_terms, arrow, out_parts, out_labels, out_unique, single_labels = _parse_einsum_equation(
+        equation
+    )
+    if len(parsed_terms) != len(shapes):
         raise ValidationError("Contraction operands do not match the equation.")
     ellipses = []
     sizes = {}
-    for term, shape in zip(terms, shapes, strict=True):
-        before, ellipsis, after = term.partition("...")
-        labels = before + after
-        width = len(shape) - len(labels)
+    for (before, ellipsis, after), shape in zip(parsed_terms, shapes, strict=True):
+        lb = len(before)
+        la = len(after)
+        width = len(shape) - (lb + la)
         if width < 0 or (not ellipsis and width):
             raise ValidationError("Contraction dimensions do not match the equation.")
-        ellipses.append(shape[len(before) : len(before) + width] if ellipsis else ())
-        selected = shape[: len(before)] + (shape[-len(after) :] if after else ())
+        if ellipsis:
+            ellipses.append(shape[lb : lb + width])
+        selected = shape[:lb] + (shape[-la:] if la else ())
+        labels = before + after
         local = {}
         for label, extent in zip(labels, selected, strict=True):
             if label in local and local[label] != extent:
                 raise ValidationError("Repeated contraction axes must have equal extents.")
-            if label in sizes and sizes[label] != extent and sizes[label] != 1 and extent != 1:
+            prev = sizes.get(label)
+            if prev is not None and prev != extent and prev != 1 and extent != 1:
                 raise ValidationError("Shared contraction axes cannot be broadcast.")
             local[label] = extent
-            sizes[label] = extent if sizes.get(label, 1) == 1 else sizes[label]
-    batch = _broadcast_shape(ellipses)
+            if prev is None or prev == 1:
+                sizes[label] = extent
+    batch = _broadcast_shape(ellipses) if ellipses else ()
     if not arrow:
-        return batch + tuple(sizes[label] for label in sorted(sizes) if source.count(label) == 1)
-    before, ellipsis, after = output.partition("...")
-    labels = before + after
-    if len(set(labels)) != len(labels):
+        return batch + tuple(sizes[label] for label in single_labels if label in sizes)
+    if not out_unique:
         raise ValidationError("Contraction output axes must be unique.")
-    if any(label not in sizes for label in labels):
-        raise ValidationError("Contraction output references an unknown axis.")
+    before, ellipsis, after = out_parts
+    for label in out_labels:
+        if label not in sizes:
+            raise ValidationError("Contraction output references an unknown axis.")
     return (
         tuple(sizes[label] for label in before)
         + (batch if ellipsis else ())
@@ -278,6 +371,9 @@ class _PlanCache(SingleFlightCache):
             policy.cache_bytes,
             lambda key, value: 256 + _metadata_size(key) + _metadata_size(value),
         )
+
+    def get_direct(self, key, build):
+        return self.get(key, build)
 
 
 class _ByteBudget(NamedTuple):
@@ -301,10 +397,15 @@ class _BinaryGEMM:
     natural_shape: tuple
     output_axes: tuple
     output_shape: tuple
+    left_transpose: bool = True
+    right_transpose: bool = True
+    out_transpose: bool = True
+    is_direct_matmul: bool = False
 
     @classmethod
     def compile(cls, equation, shapes):
-        source, arrow, target = equation.replace(" ", "").partition("->")
+        compact = equation.replace(" ", "") if " " in equation else equation
+        source, arrow, target = compact.partition("->")
         terms = source.split(",")
         if len(terms) != 2:
             return None
@@ -356,29 +457,247 @@ class _BinaryGEMM:
             tuple(shape[row.index(x)] for x in batch)
             for row, shape in zip(labels, shapes, strict=True)
         )
+        left_axes = tuple(left.index(x) for x in batch + a + contracted)
+        right_axes = tuple(right.index(x) for x in batch + contracted + b)
+        left_matrix = batches[0] + (math.prod(sizes[x] for x in a), k)
+        right_matrix = batches[1] + (k, math.prod(sizes[x] for x in b))
+        natural_shape = tuple(sizes[x] for x in natural)
+        output_axes = tuple(natural.index(x) for x in output)
+        output_shape = tuple(sizes[x] for x in output)
+        left_t = left_axes != tuple(range(len(left_axes)))
+        right_t = right_axes != tuple(range(len(right_axes)))
+        out_t = output_axes != tuple(range(len(output_axes)))
+        direct = (
+            bool(output_shape)
+            and not left_t
+            and not right_t
+            and not out_t
+            and expand[0] == shapes[0] == left_matrix
+            and expand[1] == shapes[1] == right_matrix
+            and natural_shape == output_shape
+        )
         return cls(
-            tuple(left.index(x) for x in batch + a + contracted),
-            tuple(right.index(x) for x in batch + contracted + b),
-            *expand,
-            batches[0] + (math.prod(sizes[x] for x in a), k),
-            batches[1] + (k, math.prod(sizes[x] for x in b)),
-            tuple(sizes[x] for x in natural),
-            tuple(natural.index(x) for x in output),
-            tuple(sizes[x] for x in output),
+            left_axes,
+            right_axes,
+            expand[0],
+            expand[1],
+            left_matrix,
+            right_matrix,
+            natural_shape,
+            output_axes,
+            output_shape,
+            left_t,
+            right_t,
+            out_t,
+            direct,
         )
 
     def apply(self, left, right):
+        if self.is_direct_matmul:
+            return np.matmul(left, right)
         if left.shape != self.left_expand:
             left = np.broadcast_to(left, self.left_expand)
         if right.shape != self.right_expand:
             right = np.broadcast_to(right, self.right_expand)
-        left = left.transpose(self.left_axes).reshape(self.left_matrix)
-        right = right.transpose(self.right_axes).reshape(self.right_matrix)
-        result = np.matmul(left, right).reshape(self.natural_shape)
-        return result.transpose(self.output_axes) if self.output_shape else result[()]
+        if self.left_transpose:
+            left = left.transpose(self.left_axes)
+        if left.shape != self.left_matrix:
+            left = left.reshape(self.left_matrix)
+        if self.right_transpose:
+            right = right.transpose(self.right_axes)
+        if right.shape != self.right_matrix:
+            right = right.reshape(self.right_matrix)
+        result = np.matmul(left, right)
+        if result.shape != self.natural_shape:
+            result = result.reshape(self.natural_shape)
+        if not self.output_shape:
+            return result[()]
+        return result.transpose(self.output_axes) if self.out_transpose else result
+
+
+def _fast_tiny_binary_einsum(equation, left, right):
+    """Direct BLAS dispatch for common canonical 2-operand NumPy contractions."""
+    if equation == "ij,jk->ik":
+        if left.ndim == 2 and right.ndim == 2 and left.shape[1] == right.shape[0]:
+            return np.matmul(left, right)
+    elif equation == "ij,kj->ik":
+        if left.ndim == 2 and right.ndim == 2 and left.shape[1] == right.shape[1]:
+            return np.matmul(left, right.T)
+    elif equation == "ji,jk->ik":
+        if left.ndim == 2 and right.ndim == 2 and left.shape[0] == right.shape[0]:
+            return np.matmul(left.T, right)
+    elif equation == "ji,kj->ik":
+        if left.ndim == 2 and right.ndim == 2 and left.shape[0] == right.shape[1]:
+            return np.matmul(left.T, right.T)
+    elif equation == "bij,bjk->bik":
+        if (
+            left.ndim == 3
+            and right.ndim == 3
+            and left.shape[0] == right.shape[0]
+            and left.shape[2] == right.shape[1]
+        ):
+            return np.matmul(left, right)
+    elif equation == "bij,bkj->bik":
+        if (
+            left.ndim == 3
+            and right.ndim == 3
+            and left.shape[0] == right.shape[0]
+            and left.shape[2] == right.shape[2]
+        ):
+            return np.matmul(left, right.swapaxes(-1, -2))
+    elif equation == "...ij,...jk->...ik":
+        if left.ndim >= 2 and right.ndim >= 2 and left.shape[-1] == right.shape[-2]:
+            return np.matmul(left, right)
+    elif equation == "...ij,...kj->...ik":
+        if left.ndim >= 2 and right.ndim >= 2 and left.shape[-1] == right.shape[-1]:
+            return np.matmul(left, right.swapaxes(-1, -2))
+    elif equation == "ij,j->i":
+        if left.ndim == 2 and right.ndim == 1 and left.shape[1] == right.shape[0]:
+            return np.matmul(left, right)
+    elif equation == "i,i->":
+        if left.ndim == 1 and right.ndim == 1 and left.shape[0] == right.shape[0]:
+            return np.dot(left, right)
+    return None
+
+
+_TENSORDOT_PLAN_CACHE = {}
+
+
+def _tensordot_plan(left_shape, right_shape, axes_key):
+    cache_key = (left_shape, right_shape, axes_key)
+    cached = _TENSORDOT_PLAN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    """Precompute permutation and GEMM reshape metadata for NumPy tensordot."""
+    na = len(left_shape)
+    nb = len(right_shape)
+    if type(axes_key) is int:
+        if axes_key < 0:
+            raise ValidationError("tensordot integer axes must be nonnegative.")
+        if axes_key > na or axes_key > nb:
+            raise ValidationError("tensordot axes exceed operand dimensions.")
+        axes_a = tuple(range(na - axes_key, na))
+        axes_b = tuple(range(0, axes_key))
+    else:
+        raw_a, raw_b = axes_key
+        axes_a = tuple(a + na if a < 0 else a for a in raw_a)
+        axes_b = tuple(b + nb if b < 0 else b for b in raw_b)
+        if len(axes_a) != len(axes_b):
+            raise ValidationError("tensordot axes sequences must have equal length.")
+        if len(set(axes_a)) != len(axes_a) or len(set(axes_b)) != len(axes_b):
+            raise ValidationError("tensordot axes must be unique per operand.")
+        if any(a < 0 or a >= na for a in axes_a) or any(b < 0 or b >= nb for b in axes_b):
+            raise ValidationError("tensordot axis out of bounds.")
+    for a, b in zip(axes_a, axes_b, strict=True):
+        if left_shape[a] != right_shape[b]:
+            raise ValidationError("shape-mismatch for sum in tensordot.")
+    set_a = set(axes_a)
+    set_b = set(axes_b)
+    free_a = tuple(i for i in range(na) if i not in set_a)
+    free_b = tuple(i for i in range(nb) if i not in set_b)
+    perm_a = free_a + axes_a
+    perm_b = axes_b + free_b
+    need_ta = perm_a != tuple(range(na))
+    need_tb = perm_b != tuple(range(nb))
+    n2 = math.prod(left_shape[i] for i in axes_a)
+    m = math.prod(left_shape[i] for i in free_a)
+    n = math.prod(right_shape[i] for i in free_b)
+    out_shape = tuple(left_shape[i] for i in free_a) + tuple(right_shape[i] for i in free_b)
+    plan = (perm_a, (m, n2), perm_b, (n2, n), out_shape, need_ta, need_tb)
+    if len(_TENSORDOT_PLAN_CACHE) >= 512:
+        _TENSORDOT_PLAN_CACHE.clear()
+    _TENSORDOT_PLAN_CACHE[cache_key] = plan
+    return plan
+
+
+def _normalize_tensordot_axes(axes):
+    if isinstance(axes, bool):
+        raise ValidationError("tensordot axes cannot be boolean.")
+    if isinstance(axes, Integral):
+        return int(axes)
+    try:
+        axes_a, axes_b = axes
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("tensordot axes must be an int or a pair of axis sequences.") from exc
+    if isinstance(axes_a, Integral) and not isinstance(axes_a, bool):
+        axes_a = (int(axes_a),)
+    else:
+        axes_a = tuple(int(x) for x in axes_a)
+    if isinstance(axes_b, Integral) and not isinstance(axes_b, bool):
+        axes_b = (int(axes_b),)
+    else:
+        axes_b = tuple(int(x) for x in axes_b)
+    return (axes_a, axes_b)
+
+
+def _numpy_kron_fast(left, right):
+    """Broadcast-multiply Kronecker product without np.kron wrapper overhead."""
+    nd_l = left.ndim
+    nd_r = right.ndim
+    if nd_l == 2 and nd_r == 2:
+        m, n = left.shape
+        p, q = right.shape
+        return (left[:, None, :, None] * right[None, :, None, :]).reshape(m * p, n * q)
+    if nd_l == 1 and nd_r == 1:
+        return (left[:, None] * right[None, :]).reshape(left.shape[0] * right.shape[0])
+    if nd_l == 0 or nd_r == 0:
+        return left * right
+    nd = nd_l if nd_l >= nd_r else nd_r
+    sl = (1,) * (nd - nd_l) + left.shape if nd_l < nd else left.shape
+    sr = (1,) * (nd - nd_r) + right.shape if nd_r < nd else right.shape
+    l_view = left.reshape(tuple(d for x in sl for d in (x, 1)))
+    r_view = right.reshape(tuple(d for x in sr for d in (1, x)))
+    out_shape = tuple(a * b for a, b in zip(sl, sr, strict=True))
+    return (l_view * r_view).reshape(out_shape)
+
+
+def _randomized_svd_numpy(matrix, rank, oversampling, n_iter, rng):
+    """Halko-Martinsson-Tropp randomized SVD with QR-stabilized subspace iteration."""
+    rows, columns = matrix.shape
+    k = min(rank + oversampling, min(rows, columns))
+    gen = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(rng)
+    is_complex = matrix.dtype.kind == "c"
+    transpose_mode = columns > rows
+    work = (
+        matrix.conj().T
+        if (transpose_mode and is_complex)
+        else (matrix.T if transpose_mode else matrix)
+    )
+    m, n = work.shape
+    omega = gen.standard_normal((n, k))
+    if is_complex:
+        omega = omega + 1j * gen.standard_normal((n, k))
+    if work.dtype == _FLOAT32:
+        omega = omega.astype(_FLOAT32, copy=False)
+    elif work.dtype == _COMPLEX64:
+        omega = omega.astype(_COMPLEX64, copy=False)
+    q, _ = np.linalg.qr(np.matmul(work, omega), mode="reduced")
+    if n_iter > 0:
+        wh = work.conj().T if is_complex else work.T
+        for _ in range(n_iter):
+            z, _ = np.linalg.qr(np.matmul(wh, q), mode="reduced")
+            q, _ = np.linalg.qr(np.matmul(work, z), mode="reduced")
+    qh = q.conj().T if is_complex else q.T
+    b = np.matmul(qh, work)
+    ub, s, vh = np.linalg.svd(b, full_matrices=False)
+    u = np.matmul(q, ub)
+    u = u[:, :rank]
+    s = s[:rank]
+    vh = vh[:rank, :]
+    if transpose_mode:
+        u_out = vh.conj().T if is_complex else vh.T
+        vh_out = u.conj().T if is_complex else u.T
+        return u_out, s, vh_out
+    return u, s, vh
 
 
 def _linalg_value(value, xp, backend):
+    if backend == "numpy":
+        if value.dtype in _NP_LINALG_PASSTHROUGH:
+            return value
+        if value.dtype == _FLOAT16:
+            return value.astype(_FLOAT32)
+        return value
     if backend == "torch":
         if value.dtype in (xp.float16, xp.bfloat16):
             return value.float()
@@ -387,9 +706,7 @@ def _linalg_value(value, xp, backend):
         if not (value.dtype.is_floating_point or value.dtype.is_complex):
             return value.to(xp.float64)
         return value
-    if backend in {"numpy", "jax"} and (
-        value.dtype == xp.float16 or (backend == "jax" and value.dtype == xp.bfloat16)
-    ):
+    if backend == "jax" and (value.dtype == xp.float16 or value.dtype == xp.bfloat16):
         return value.astype(xp.float32)
     return value
 
@@ -405,6 +722,8 @@ def _promote_torch_pair(left, right, xp):
 
 class ComputeKernel:
     """One compute service for simulation, tensor networks, AI and finance."""
+
+    _telemetry_enabled = False
 
     def __init__(self, policy=None):
         self._source_id = id(self)
@@ -423,10 +742,44 @@ class ComputeKernel:
             min(256 << 20, self._memory_bytes) if self._memory_bytes is not None else 256 << 20,
         )
         self._plans = _PlanCache(self.policy)
+        self._telemetry_enabled = False
+        self._telemetry_counts = {}
+        self._telemetry_bytes = {}
 
     @property
     def policy(self):
         return self._policy
+
+    def enable_telemetry(self, enabled: bool = True):
+        """Toggle lightweight per-operation call and byte accounting."""
+        if not hasattr(self, "_telemetry_counts"):
+            self._telemetry_counts = {}
+            self._telemetry_bytes = {}
+        self._telemetry_enabled = bool(enabled)
+
+    def reset_telemetry(self):
+        """Clear accumulated telemetry counters."""
+        if hasattr(self, "_telemetry_counts"):
+            self._telemetry_counts.clear()
+            self._telemetry_bytes.clear()
+
+    def telemetry_snapshot(self):
+        """Return a detached snapshot of recorded kernel operation statistics."""
+        counts = dict(getattr(self, "_telemetry_counts", ()))
+        nbytes = dict(getattr(self, "_telemetry_bytes", ()))
+        return {
+            "enabled": bool(self._telemetry_enabled),
+            "calls": counts,
+            "total_calls": sum(counts.values()),
+            "bytes": nbytes,
+            "total_bytes": sum(nbytes.values()),
+        }
+
+    def _record_telemetry(self, op, nbytes):
+        counts = self._telemetry_counts
+        counts[op] = counts.get(op, 0) + 1
+        byte_map = self._telemetry_bytes
+        byte_map[op] = byte_map.get(op, 0) + nbytes
 
     def memory_budget(self, requested):
         requested = _positive(requested, "max_memory_mb")
@@ -449,15 +802,25 @@ class ComputeKernel:
             and itemsize > 0
             and work >= 0
             and (max_work is None or (type(max_work) is int and max_work >= 0))
-            and (
-                (type(max_memory_mb) in (int, float) and max_memory_mb == 256)
-                or not _torch_compiling()
-            )
         ):
-            budget = self._prepare_budget(max_memory_mb)
-            if elements * itemsize > budget.max_bytes or (max_work is not None and work > max_work):
-                raise ResourceError("Compute workspace or arithmetic estimate exceeds the budget.")
-            return budget.memory_mb
+            if type(max_memory_mb) in (int, float) and max_memory_mb == 256:
+                budget = self._default_budget
+                if elements * itemsize > budget.max_bytes or (
+                    max_work is not None and work > max_work
+                ):
+                    raise ResourceError(
+                        "Compute workspace or arithmetic estimate exceeds the budget."
+                    )
+                return budget.memory_mb
+            if not _torch_compiling():
+                budget = self._prepare_budget(max_memory_mb)
+                if elements * itemsize > budget.max_bytes or (
+                    max_work is not None and work > max_work
+                ):
+                    raise ResourceError(
+                        "Compute workspace or arithmetic estimate exceeds the budget."
+                    )
+                return budget.memory_mb
         for name, value in (("elements", elements), ("itemsize", itemsize), ("work", work)):
             if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
                 raise ValidationError(f"{name} must be a nonnegative integer.")
@@ -502,28 +865,54 @@ class ComputeKernel:
         return self._plans.get((namespace, key), build)
 
     def _workspace(self, values, output_shape, *, buffers=1, scratch_shapes=()):
-        cap = self.policy.max_memory_mb
-        if cap is not None and values:
-            sizes = tuple(v.dtype.itemsize for v in values)
-            itemsize = max(sizes)
-            # Mixed real/complex promotion can double the largest input item.
-            dtypes = tuple(str(v.dtype) for v in values)
-            if len(set(dtypes)) > 1 and any("complex" in dtype for dtype in dtypes):
-                itemsize *= 2
-            elements = (
-                sum(math.prod(v.shape) for v in values)
-                + sum(math.prod(shape) for shape in scratch_shapes)
-                + buffers * math.prod(output_shape)
-            )
-            required = elements * itemsize
-            if required > self._memory_bytes:
-                raise ResourceError("[OpenQML:ResourceError] Compute workspace exceeds the budget.")
+        limit = self._memory_bytes
+        if limit is None or not values:
+            return
+        itemsize = 0
+        first_dtype = None
+        mixed = False
+        has_complex = False
+        elements = 0
+        for v in values:
+            dt = v.dtype
+            sz = dt.itemsize
+            if sz > itemsize:
+                itemsize = sz
+            if first_dtype is None:
+                first_dtype = dt
+            elif dt != first_dtype:
+                mixed = True
+            if not has_complex:
+                kind = getattr(dt, "kind", None)
+                if kind is not None:
+                    has_complex = kind == "c"
+                else:
+                    has_complex = bool(getattr(dt, "is_complex", False))
+            elements += math.prod(v.shape)
+        # Mixed real/complex promotion can double the largest input item.
+        if mixed and has_complex:
+            itemsize <<= 1
+        if scratch_shapes:
+            for shape in scratch_shapes:
+                elements += math.prod(shape)
+        elements += buffers * math.prod(output_shape)
+        if elements * itemsize > limit:
+            raise ResourceError("[OpenQML:ResourceError] Compute workspace exceeds the budget.")
 
     def asarray(self, value, *, xp=None, backend=None, dtype=None, like=None, device=None):
         """Convert once, preserving native device placement and differentiation."""
+        if (
+            type(value) is _NDARRAY
+            and (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and (like is None or type(like) is _NDARRAY)
+        ):
+            if dtype is None or value.dtype == dtype:
+                return value
+            return np.asarray(value, dtype=dtype)
         xp, backend = _namespace(xp, backend, value, like)
         if backend == "torch":
-            if isinstance(value, np.ndarray):
+            if isinstance(value, _NDARRAY):
                 if not _torch_compiling() and (
                     not value.flags.writeable or any(s < 0 for s in value.strides)
                 ):
@@ -562,16 +951,39 @@ class ComputeKernel:
         )
 
     def matmul(self, left, right, *, xp=None, out=None):
+        if (
+            (xp is None or xp is np)
+            and type(left) is _NDARRAY
+            and type(right) is _NDARRAY
+            and (out is None or type(out) is _NDARRAY)
+        ):
+            if self._memory_bytes is not None and left.ndim and right.ndim:
+                if left.ndim == 2 and right.ndim == 2:
+                    shape = (left.shape[0], right.shape[1])
+                else:
+                    batch = _broadcast_shape((left.shape[:-2], right.shape[:-2]))
+                    shape = (
+                        batch
+                        + ((left.shape[-2],) if left.ndim > 1 else ())
+                        + ((right.shape[-1],) if right.ndim > 1 else ())
+                    )
+                self._workspace((left, right), shape)
+            if self._telemetry_enabled:
+                self._record_telemetry("matmul", left.nbytes + right.nbytes)
+            return np.matmul(left, right) if out is None else np.matmul(left, right, out=out)
         xp, backend = _namespace(xp, None, left, right, out)
         if xp is np:
-            left, right = np.asarray(left), np.asarray(right)
+            if type(left) is not _NDARRAY:
+                left = np.asarray(left)
+            if type(right) is not _NDARRAY:
+                right = np.asarray(right)
         elif backend == "torch":
             if not isinstance(left, xp.Tensor) or not isinstance(right, xp.Tensor):
                 like = out if isinstance(out, xp.Tensor) else None
                 left, right = self._torch_operands((left, right), xp, like=like)
             if left.dtype != right.dtype:
                 left, right = _promote_torch_pair(left, right, xp)
-        if self.policy.max_memory_mb is not None and left.ndim and right.ndim:
+        if self._memory_bytes is not None and left.ndim and right.ndim:
             batch = _broadcast_shape((tuple(left.shape[:-2]), tuple(right.shape[:-2])))
             shape = (
                 batch
@@ -579,21 +991,139 @@ class ComputeKernel:
                 + ((right.shape[-1],) if right.ndim > 1 else ())
             )
             self._workspace((left, right), shape)
+        if self._telemetry_enabled:
+            nbytes = (
+                math.prod(left.shape) * left.dtype.itemsize
+                + math.prod(right.shape) * right.dtype.itemsize
+            )
+            self._record_telemetry("matmul", nbytes)
         return xp.matmul(left, right) if out is None else xp.matmul(left, right, out=out)
+
+    def tensordot(self, left, right, axes=2, *, xp=None, backend=None):
+        """Contract tensor axes via cached GEMM lowering on NumPy or native backend ops."""
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(left) is _NDARRAY
+            and type(right) is _NDARRAY
+        ):
+            axes_key = _normalize_tensordot_axes(axes)
+            perm_a, shape_a, perm_b, shape_b, out_shape, need_ta, need_tb = _tensordot_plan(
+                left.shape, right.shape, axes_key
+            )
+            if self._memory_bytes is not None:
+                self._workspace((left, right), out_shape)
+            if self._telemetry_enabled:
+                self._record_telemetry("tensordot", left.nbytes + right.nbytes)
+            a_mat = left.transpose(perm_a) if need_ta else left
+            b_mat = right.transpose(perm_b) if need_tb else right
+            if a_mat.shape != shape_a:
+                a_mat = a_mat.reshape(shape_a)
+            if b_mat.shape != shape_b:
+                b_mat = b_mat.reshape(shape_b)
+            res = np.matmul(a_mat, b_mat)
+            if not out_shape:
+                return res.reshape(())
+            return res.reshape(out_shape) if res.shape != out_shape else res
+        xp, backend = _namespace(xp, backend, left, right)
+        if backend == "numpy":
+            if type(left) is not _NDARRAY:
+                left = np.asarray(left)
+            if type(right) is not _NDARRAY:
+                right = np.asarray(right)
+            return self.tensordot(left, right, axes=axes, xp=np, backend="numpy")
+        if backend == "torch":
+            if not isinstance(left, xp.Tensor) or not isinstance(right, xp.Tensor):
+                left, right = self._torch_operands((left, right), xp)
+            if left.dtype != right.dtype:
+                left, right = _promote_torch_pair(left, right, xp)
+        axes_key = _normalize_tensordot_axes(axes)
+        _, _, _, _, out_shape, _, _ = _tensordot_plan(
+            tuple(left.shape), tuple(right.shape), axes_key
+        )
+        if self._memory_bytes is not None:
+            self._workspace((left, right), out_shape)
+        if self._telemetry_enabled:
+            nbytes = (
+                math.prod(left.shape) * left.dtype.itemsize
+                + math.prod(right.shape) * right.dtype.itemsize
+            )
+            self._record_telemetry("tensordot", nbytes)
+        if backend == "torch":
+            return xp.tensordot(left, right, dims=axes_key)
+        return xp.tensordot(left, right, axes=axes_key)
+
+    def kron(self, left, right, *, xp=None, backend=None):
+        """Compute Kronecker product with zero-overhead broadcast-reshape fast paths."""
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(left) is _NDARRAY
+            and type(right) is _NDARRAY
+        ):
+            if self._memory_bytes is not None:
+                nd = left.ndim if left.ndim >= right.ndim else right.ndim
+                sl = (1,) * (nd - left.ndim) + left.shape if left.ndim < nd else left.shape
+                sr = (1,) * (nd - right.ndim) + right.shape if right.ndim < nd else right.shape
+                out_shape = tuple(a * b for a, b in zip(sl, sr, strict=True))
+                self._workspace((left, right), out_shape)
+            if self._telemetry_enabled:
+                self._record_telemetry("kron", left.nbytes + right.nbytes)
+            return _numpy_kron_fast(left, right)
+        xp, backend = _namespace(xp, backend, left, right)
+        if backend == "numpy":
+            if type(left) is not _NDARRAY:
+                left = np.asarray(left)
+            if type(right) is not _NDARRAY:
+                right = np.asarray(right)
+            return self.kron(left, right, xp=np, backend="numpy")
+        if backend == "torch":
+            if not isinstance(left, xp.Tensor) or not isinstance(right, xp.Tensor):
+                left, right = self._torch_operands((left, right), xp)
+            if left.dtype != right.dtype:
+                left, right = _promote_torch_pair(left, right, xp)
+        if self._memory_bytes is not None:
+            nd = max(left.ndim, right.ndim)
+            sl = (1,) * (nd - left.ndim) + tuple(left.shape)
+            sr = (1,) * (nd - right.ndim) + tuple(right.shape)
+            out_shape = tuple(a * b for a, b in zip(sl, sr, strict=True))
+            self._workspace((left, right), out_shape)
+        if self._telemetry_enabled:
+            nbytes = (
+                math.prod(left.shape) * left.dtype.itemsize
+                + math.prod(right.shape) * right.dtype.itemsize
+            )
+            self._record_telemetry("kron", nbytes)
+        return xp.kron(left, right)
 
     def einsum(self, equation, *operands, xp=None, backend=None):
         if not operands:
             raise ValidationError("Contraction requires at least one operand.")
-        xp, backend = _namespace(xp, backend, *operands)
-        if backend == "numpy":
-            operands = tuple(np.asarray(v) for v in operands)
-        elif backend == "torch":
-            operands = self._torch_operands(operands, xp)
-        if self.policy.max_memory_mb is not None:
+        n_ops = len(operands)
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and (
+                (n_ops == 2 and type(operands[0]) is _NDARRAY and type(operands[1]) is _NDARRAY)
+                or (n_ops != 2 and all(type(v) is _NDARRAY for v in operands))
+            )
+        ):
+            xp = np
+            backend = "numpy"
+        else:
+            xp, backend = _namespace(xp, backend, *operands)
+            if backend == "numpy":
+                operands = tuple(v if type(v) is _NDARRAY else np.asarray(v) for v in operands)
+            elif backend == "torch":
+                operands = self._torch_operands(operands, xp)
+        if self._memory_bytes is not None:
             shape = _einsum_shape(equation, tuple(tuple(v.shape) for v in operands))
             self._workspace(operands, shape)
-        if backend != "numpy" or len(operands) < 2:
-            if backend == "torch" and len(operands) >= 2:
+        if self._telemetry_enabled:
+            nbytes = sum(math.prod(v.shape) * v.dtype.itemsize for v in operands)
+            self._record_telemetry("einsum", nbytes)
+        if backend != "numpy" or n_ops < 2:
+            if backend == "torch" and n_ops >= 2:
                 dtypes = {v.dtype for v in operands}
                 if len(dtypes) > 1:
                     common = operands[0].dtype
@@ -603,26 +1133,36 @@ class ComputeKernel:
                         common = xp.complex64
                     operands = tuple(v.to(dtype=common) for v in operands)
             return xp.einsum(equation, *operands)
-        source, arrow, target = equation.partition("->")
-        if arrow and "..." in source and "..." not in target:
-            return np.einsum(equation, *operands)
-        if len(operands) == 2 and all(v.size < 2048 for v in operands):
-            # Tiny contractions are faster than Python planning/BLAS dispatch.
-            return np.einsum(equation, *operands)
+        if n_ops == 2:
+            left, right = operands
+            if left.size < 2048 and right.size < 2048:
+                if left.dtype.kind in "fc" and right.dtype.kind in "fc":
+                    fast = _fast_tiny_binary_einsum(equation, left, right)
+                    if fast is not None:
+                        return fast
+                return np.einsum(equation, left, right)
+        if "..." in equation:
+            source, arrow, target = equation.partition("->")
+            if arrow and "..." in source and "..." not in target:
+                return np.einsum(equation, *operands)
         # Search using scalar-backed shape views: no real operand, device value
         # or differentiation graph is retained by the process-wide cache.
-        shapes = tuple(tuple(int(n) for n in v.shape) for v in operands)
-        kinds = tuple(v.dtype.kind for v in operands)
-        itemsize = max(np.dtype(v.dtype).itemsize for v in operands)
-        cap = self.policy.max_memory_mb
-        if cap is None:
-            limit = None
+        if n_ops == 2:
+            left, right = operands
+            shapes = (left.shape, right.shape)
+            kinds = (left.dtype.kind, right.dtype.kind)
+            li = left.dtype.itemsize
+            ri = right.dtype.itemsize
+            itemsize = li if li >= ri else ri
         else:
-            numerator, denominator = cap.as_integer_ratio()
-            limit = (numerator << 20) // (denominator * itemsize)
+            shapes = tuple(v.shape for v in operands)
+            kinds = tuple(v.dtype.kind for v in operands)
+            itemsize = max(v.dtype.itemsize for v in operands)
+        mem_bytes = self._memory_bytes
+        limit = None if mem_bytes is None else mem_bytes // itemsize
 
         def build():
-            if len(operands) == 2 and all(kind in "fciub" for kind in kinds):
+            if n_ops == 2 and kinds[0] in "fciub" and kinds[1] in "fciub":
                 gemm = _BinaryGEMM.compile(equation, shapes)
                 if gemm is not None:
                     return gemm
@@ -630,9 +1170,14 @@ class ComputeKernel:
             optimize = "greedy" if limit is None else ("greedy", limit)
             return tuple(np.einsum_path(equation, *views, optimize=optimize)[0])
 
-        path = self.plan("einsum", (equation, shapes, kinds, limit), build)
+        plan_key = ("einsum", (equation, shapes, kinds, limit))
+        plans = getattr(self, "_plans", None)
+        if plans is not None:
+            path = plans.get_direct(plan_key, build)
+        else:
+            path = self.plan("einsum", (equation, shapes, kinds, limit), build)
         if isinstance(path, _BinaryGEMM):
-            if self.policy.max_memory_mb is not None:
+            if mem_bytes is not None:
                 # Broadcasting can expand contracted axes before reshape makes
                 # copies. Admit those expanded shapes before entering GEMM.
                 try:
@@ -645,11 +1190,20 @@ class ComputeKernel:
                     # The inputs/output were already admitted. Direct einsum
                     # traverses broadcast strides without expanded copies.
                     return np.einsum(equation, *operands)
-            return path.apply(*operands)
+            return path.apply(operands[0], operands[1])
         return np.einsum(equation, *operands, optimize=list(path))
 
     def check(self, value, valid, message, *, xp=None, backend=None, error=ValidationError):
         """Raise eagerly; compiled invalid lanes remain visibly non-finite."""
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(value) is _NDARRAY
+            and (type(valid) is _NDARRAY or type(valid) is bool)
+        ):
+            if not (valid if type(valid) is bool else bool(valid.all())):
+                raise error(message)
+            return value
         xp, backend = _namespace(xp, backend, value, valid)
         traced = False
         if backend == "torch":
@@ -677,7 +1231,20 @@ class ComputeKernel:
         return xp.where(valid, value, float("nan") if inexact else xp.zeros_like(value))
 
     def finite(self, value, *, xp=None, backend=None, error=NumericalError):
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(value) is _NDARRAY
+        ):
+            if not _is_numpy_finite(value):
+                raise error("Compute input or result is not finite.")
+            return value
         xp, backend = _namespace(xp, backend, value)
+        if backend == "numpy":
+            arr = value if type(value) is _NDARRAY else np.asarray(value)
+            if not _is_numpy_finite(arr):
+                raise error("Compute input or result is not finite.")
+            return value
         return self.check(
             value,
             xp.isfinite(value),
@@ -688,26 +1255,65 @@ class ComputeKernel:
         )
 
     def solve(self, matrix, rhs, *, xp=None, backend=None):
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(matrix) is _NDARRAY
+            and type(rhs) is _NDARRAY
+        ):
+            if matrix.dtype not in _NP_LINALG_PASSTHROUGH and matrix.dtype == _FLOAT16:
+                matrix = matrix.astype(_FLOAT32)
+            if rhs.dtype not in _NP_LINALG_PASSTHROUGH and rhs.dtype == _FLOAT16:
+                rhs = rhs.astype(_FLOAT32)
+            if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
+                raise ValidationError("Linear solves require square coefficient matrices.")
+            if rhs.ndim < 1:
+                raise ValidationError("Linear solve right-hand side must have at least one axis.")
+            if self._memory_bytes is not None:
+                vector = (rhs.ndim == matrix.ndim - 1) if _NUMPY_LEGACY_SOLVE else (rhs.ndim == 1)
+                core = 1 if vector else 2
+                batch = _broadcast_shape((matrix.shape[:-2], rhs.shape[:-core]))
+                self._workspace(
+                    (matrix, rhs),
+                    batch + rhs.shape[-core:],
+                    buffers=2,
+                    scratch_shapes=(batch + matrix.shape[-2:],),
+                )
+            if not _is_numpy_finite(matrix) or not _is_numpy_finite(rhs):
+                raise NumericalError("Compute input or result is not finite.")
+            if self._telemetry_enabled:
+                self._record_telemetry("solve", matrix.nbytes + rhs.nbytes)
+            try:
+                result = np.linalg.solve(matrix, rhs)
+            except np.linalg.LinAlgError as exc:
+                raise NumericalError(
+                    "Linear system is singular or its factorization failed."
+                ) from exc
+            if not _is_numpy_finite(result):
+                raise NumericalError("Compute input or result is not finite.")
+            return result
         xp, backend = _namespace(xp, backend, matrix, rhs)
         if backend == "numpy":
-            matrix, rhs = np.asarray(matrix), np.asarray(rhs)
-        elif backend == "torch":
+            if type(matrix) is not _NDARRAY:
+                matrix = np.asarray(matrix)
+            if type(rhs) is not _NDARRAY:
+                rhs = np.asarray(rhs)
+            return self.solve(matrix, rhs, xp=np, backend="numpy")
+        if backend == "torch":
             if not isinstance(matrix, xp.Tensor) or not isinstance(rhs, xp.Tensor):
                 matrix, rhs = self._torch_operands((matrix, rhs), xp)
-        matrix, rhs = (_linalg_value(value, xp, backend) for value in (matrix, rhs))
+        matrix = _linalg_value(matrix, xp, backend)
+        rhs = _linalg_value(rhs, xp, backend)
         if backend == "torch" and matrix.dtype != rhs.dtype:
             matrix, rhs = _promote_torch_pair(matrix, rhs, xp)
         if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
             raise ValidationError("Linear solves require square coefficient matrices.")
         if rhs.ndim < 1:
             raise ValidationError("Linear solve right-hand side must have at least one axis.")
-        if self.policy.max_memory_mb is not None and matrix.ndim >= 2 and rhs.ndim:
-            if backend == "numpy" and _NUMPY_LEGACY_SOLVE:
-                vector = rhs.ndim == matrix.ndim - 1
-            else:
-                vector = rhs.ndim == 1 or (
-                    backend == "torch" and tuple(rhs.shape) == tuple(matrix.shape[:-1])
-                )
+        if self._memory_bytes is not None and matrix.ndim >= 2 and rhs.ndim:
+            vector = rhs.ndim == 1 or (
+                backend == "torch" and tuple(rhs.shape) == tuple(matrix.shape[:-1])
+            )
             core = 1 if vector else 2
             batch = _broadcast_shape((tuple(matrix.shape[:-2]), tuple(rhs.shape[:-core])))
             self._workspace(
@@ -718,6 +1324,12 @@ class ComputeKernel:
             )
         matrix = self.finite(matrix, xp=xp, backend=backend)
         rhs = self.finite(rhs, xp=xp, backend=backend)
+        if self._telemetry_enabled:
+            nbytes = (
+                math.prod(matrix.shape) * matrix.dtype.itemsize
+                + math.prod(rhs.shape) * rhs.dtype.itemsize
+            )
+            self._record_telemetry("solve", nbytes)
         try:
             if backend == "torch" and _torch_capturing(matrix):
                 result, info = xp.linalg.solve_ex(matrix, rhs, check_errors=False)
@@ -744,7 +1356,8 @@ class ComputeKernel:
         """Reuse a native pivoted LU within one forward, never in a plan cache."""
         xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
-            matrix = np.asarray(matrix)
+            if type(matrix) is not _NDARRAY:
+                matrix = np.asarray(matrix)
         elif backend == "torch":
             if not isinstance(matrix, xp.Tensor):
                 matrix = self.asarray(matrix, xp=xp, backend="torch")
@@ -787,7 +1400,7 @@ class ComputeKernel:
             if rhs.ndim < core or rhs.shape[-core] != matrix.shape[-1]:
                 raise ValidationError("Linear solve right-hand side has incompatible dimensions.")
             batch = _broadcast_shape((tuple(lu.shape[:-2]), tuple(rhs.shape[:-core])))
-            if self.policy.max_memory_mb is not None:
+            if self._memory_bytes is not None:
                 matrix_shape = batch + tuple(lu.shape[-2:])
                 self._workspace(
                     (matrix, lu, pivots, rhs),
@@ -811,44 +1424,299 @@ class ComputeKernel:
 
         return apply
 
-    def svd(self, matrix, *, xp=None, backend=None, full_matrices=False):
+    def svd(
+        self,
+        matrix,
+        *,
+        xp=None,
+        backend=None,
+        full_matrices=False,
+        rank=None,
+        oversampling=8,
+        n_iter=2,
+        rng=None,
+    ):
+        if rank is not None:
+            if isinstance(rank, bool) or not isinstance(rank, Integral) or rank <= 0:
+                raise ValidationError("rank must be a positive integer.")
+            rank = int(rank)
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(matrix) is _NDARRAY
+        ):
+            if matrix.dtype not in _NP_LINALG_PASSTHROUGH and matrix.dtype == _FLOAT16:
+                matrix = matrix.astype(_FLOAT32)
+            if matrix.ndim < 2:
+                raise ValidationError("A singular-value decomposition requires at least two axes.")
+            rows, columns = matrix.shape[-2:]
+            min_dim = rows if rows <= columns else columns
+            if rank is not None and rank > min_dim:
+                raise ValidationError("rank cannot exceed min(rows, columns).")
+            if self._memory_bytes is not None:
+                eff_rank = min_dim if rank is None else rank
+                outputs = (
+                    rows * rows + columns * columns + min_dim
+                    if (full_matrices and rank is None)
+                    else (rows + columns + 1) * eff_rank
+                )
+                self._workspace((matrix,), matrix.shape[:-2] + (outputs,))
+            if not _is_numpy_finite(matrix):
+                raise NumericalError("Compute input or result is not finite.")
+            if self._telemetry_enabled:
+                self._record_telemetry("svd", matrix.nbytes)
+            if rank is not None and matrix.ndim == 2 and min_dim >= 64 and rank < (min_dim >> 1):
+                values = _randomized_svd_numpy(matrix, rank, oversampling, n_iter, rng)
+            else:
+                try:
+                    values = np.linalg.svd(
+                        matrix, full_matrices=(full_matrices if rank is None else False)
+                    )
+                except np.linalg.LinAlgError as exc:
+                    try:
+                        from scipy.linalg import svd as _scipy_svd
+
+                        values = _scipy_svd(
+                            matrix,
+                            full_matrices=(full_matrices if rank is None else False),
+                            lapack_driver="gesvd",
+                        )
+                    except Exception:
+                        raise NumericalError(
+                            "Singular-value decomposition did not converge."
+                        ) from exc
+                if rank is not None:
+                    u, s, vh = values
+                    values = (u[..., :, :rank], s[..., :rank], vh[..., :rank, :])
+            for v in values:
+                if not _is_numpy_finite(v):
+                    raise NumericalError("Compute input or result is not finite.")
+            return values
         xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
-            matrix = np.asarray(matrix)
+            if type(matrix) is not _NDARRAY:
+                matrix = np.asarray(matrix)
+            return self.svd(
+                matrix,
+                xp=np,
+                backend="numpy",
+                full_matrices=full_matrices,
+                rank=rank,
+                oversampling=oversampling,
+                n_iter=n_iter,
+                rng=rng,
+            )
         matrix = _linalg_value(matrix, xp, backend)
         if matrix.ndim < 2:
             raise ValidationError("A singular-value decomposition requires at least two axes.")
         rows, columns = matrix.shape[-2:]
-        rank = min(rows, columns)
+        min_dim = rows if rows <= columns else columns
+        if rank is not None and rank > min_dim:
+            raise ValidationError("rank cannot exceed min(rows, columns).")
         outputs = (
-            rows * rows + columns * columns + rank if full_matrices else (rows + columns + 1) * rank
+            rows * rows + columns * columns + min_dim
+            if (full_matrices and rank is None)
+            else (rows + columns + 1) * (min_dim if rank is None else rank)
         )
         self._workspace((matrix,), matrix.shape[:-2] + (outputs,))
         matrix = self.finite(matrix, xp=xp, backend=backend)
+        if self._telemetry_enabled:
+            self._record_telemetry("svd", math.prod(matrix.shape) * matrix.dtype.itemsize)
         try:
-            values = xp.linalg.svd(matrix, full_matrices=full_matrices)
+            values = xp.linalg.svd(matrix, full_matrices=(full_matrices if rank is None else False))
         except np.linalg.LinAlgError as exc:
-            if backend == "numpy":
-                try:
-                    from scipy.linalg import svd as _scipy_svd
-
-                    values = _scipy_svd(matrix, full_matrices=full_matrices, lapack_driver="gesvd")
-                except Exception:
-                    raise NumericalError("Singular-value decomposition did not converge.") from exc
-            else:
-                raise NumericalError("Singular-value decomposition did not converge.") from exc
+            raise NumericalError("Singular-value decomposition did not converge.") from exc
         except RuntimeError as exc:
             if backend != "torch" or type(exc).__name__ not in {"_LinAlgError", "LinAlgError"}:
                 raise
             raise NumericalError("Singular-value decomposition did not converge.") from exc
+        if rank is not None:
+            u, s, vh = values
+            values = (u[..., :, :rank], s[..., :rank], vh[..., :rank, :])
         return tuple(self.finite(v, xp=xp, backend=backend) for v in values)
 
-    def norm(self, value, *, xp=None, backend=None, axis=None, keepdims=False):
-        from ._norms import vector_norm
-
-        xp, backend = _namespace(xp, backend, value)
+    def qr(self, matrix, *, xp=None, backend=None, mode="reduced"):
+        """Compute QR factorization with zero-overhead NumPy fast path."""
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(matrix) is _NDARRAY
+        ):
+            if matrix.dtype not in _NP_LINALG_PASSTHROUGH and matrix.dtype == _FLOAT16:
+                matrix = matrix.astype(_FLOAT32)
+            if matrix.ndim < 2:
+                raise ValidationError("QR decomposition requires at least two axes.")
+            if self._memory_bytes is not None:
+                rows, columns = matrix.shape[-2:]
+                k = rows if rows <= columns else columns
+                out_elems = (
+                    rows * rows + rows * columns
+                    if mode == "complete"
+                    else (k * columns if mode == "r" else rows * k + k * columns)
+                )
+                self._workspace((matrix,), matrix.shape[:-2] + (out_elems,))
+            if not _is_numpy_finite(matrix):
+                raise NumericalError("Compute input or result is not finite.")
+            if self._telemetry_enabled:
+                self._record_telemetry("qr", matrix.nbytes)
+            result = np.linalg.qr(matrix, mode=mode)
+            if mode == "r":
+                if not _is_numpy_finite(result):
+                    raise NumericalError("Compute input or result is not finite.")
+                return result
+            q, r = result
+            if not _is_numpy_finite(q) or not _is_numpy_finite(r):
+                raise NumericalError("Compute input or result is not finite.")
+            return q, r
+        xp, backend = _namespace(xp, backend, matrix)
         if backend == "numpy":
+            if type(matrix) is not _NDARRAY:
+                matrix = np.asarray(matrix)
+            return self.qr(matrix, xp=np, backend="numpy", mode=mode)
+        matrix = _linalg_value(matrix, xp, backend)
+        if matrix.ndim < 2:
+            raise ValidationError("QR decomposition requires at least two axes.")
+        if self._memory_bytes is not None:
+            rows, columns = matrix.shape[-2:]
+            k = min(rows, columns)
+            out_elems = (
+                rows * rows + rows * columns
+                if mode == "complete"
+                else (k * columns if mode == "r" else rows * k + k * columns)
+            )
+            self._workspace((matrix,), matrix.shape[:-2] + (out_elems,))
+        matrix = self.finite(matrix, xp=xp, backend=backend)
+        if self._telemetry_enabled:
+            self._record_telemetry("qr", math.prod(matrix.shape) * matrix.dtype.itemsize)
+        result = xp.linalg.qr(matrix, mode=mode)
+        if mode == "r":
+            return self.finite(result, xp=xp, backend=backend)
+        q, r = result
+        return self.finite(q, xp=xp, backend=backend), self.finite(r, xp=xp, backend=backend)
+
+    def eigh(self, matrix, *, xp=None, backend=None, UPLO="L"):
+        """Compute eigenvalues and eigenvectors of Hermitian or real symmetric matrices."""
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(matrix) is _NDARRAY
+        ):
+            if matrix.dtype not in _NP_LINALG_PASSTHROUGH and matrix.dtype == _FLOAT16:
+                matrix = matrix.astype(_FLOAT32)
+            if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
+                raise ValidationError("Hermitian eigendecomposition requires square matrices.")
+            if self._memory_bytes is not None:
+                n = matrix.shape[-1]
+                self._workspace((matrix,), matrix.shape[:-2] + (n * n + n,))
+            if not _is_numpy_finite(matrix):
+                raise NumericalError("Compute input or result is not finite.")
+            if self._telemetry_enabled:
+                self._record_telemetry("eigh", matrix.nbytes)
+            try:
+                w, v = np.linalg.eigh(matrix, UPLO=UPLO)
+            except np.linalg.LinAlgError as exc:
+                raise NumericalError("Hermitian eigendecomposition did not converge.") from exc
+            if not _is_numpy_finite(w) or not _is_numpy_finite(v):
+                raise NumericalError("Compute input or result is not finite.")
+            return w, v
+        xp, backend = _namespace(xp, backend, matrix)
+        if backend == "numpy":
+            if type(matrix) is not _NDARRAY:
+                matrix = np.asarray(matrix)
+            return self.eigh(matrix, xp=np, backend="numpy", UPLO=UPLO)
+        matrix = _linalg_value(matrix, xp, backend)
+        if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
+            raise ValidationError("Hermitian eigendecomposition requires square matrices.")
+        if self._memory_bytes is not None:
+            n = matrix.shape[-1]
+            self._workspace((matrix,), matrix.shape[:-2] + (n * n + n,))
+        matrix = self.finite(matrix, xp=xp, backend=backend)
+        if self._telemetry_enabled:
+            self._record_telemetry("eigh", math.prod(matrix.shape) * matrix.dtype.itemsize)
+        try:
+            w, v = xp.linalg.eigh(matrix, UPLO=UPLO)
+        except np.linalg.LinAlgError as exc:
+            raise NumericalError("Hermitian eigendecomposition did not converge.") from exc
+        except RuntimeError as exc:
+            if backend != "torch" or type(exc).__name__ not in {"_LinAlgError", "LinAlgError"}:
+                raise
+            raise NumericalError("Hermitian eigendecomposition did not converge.") from exc
+        return self.finite(w, xp=xp, backend=backend), self.finite(v, xp=xp, backend=backend)
+
+    def expm(self, matrix, *, xp=None, backend=None, hermitian=False):
+        """Compute matrix exponential with optional Hermitian spectral fast path."""
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(matrix) is _NDARRAY
+        ):
+            if matrix.dtype not in _NP_LINALG_PASSTHROUGH and matrix.dtype == _FLOAT16:
+                matrix = matrix.astype(_FLOAT32)
+            if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
+                raise ValidationError("Matrix exponential requires square matrices.")
+            if self._memory_bytes is not None:
+                self._workspace((matrix,), matrix.shape, buffers=2)
+            if not _is_numpy_finite(matrix):
+                raise NumericalError("Compute input or result is not finite.")
+            if self._telemetry_enabled:
+                self._record_telemetry("expm", matrix.nbytes)
+            if matrix.shape[-1] == 1:
+                result = np.exp(matrix)
+            elif hermitian:
+                w, v = np.linalg.eigh(matrix)
+                ew = np.exp(w)
+                vh = v.conj().swapaxes(-1, -2) if v.dtype.kind == "c" else v.swapaxes(-1, -2)
+                result = np.matmul(v * ew[..., None, :], vh)
+            else:
+                result = _get_scipy_expm()(matrix)
+            if not _is_numpy_finite(result):
+                raise NumericalError("Compute input or result is not finite.")
+            return result
+        xp, backend = _namespace(xp, backend, matrix)
+        if backend == "numpy":
+            if type(matrix) is not _NDARRAY:
+                matrix = np.asarray(matrix)
+            return self.expm(matrix, xp=np, backend="numpy", hermitian=hermitian)
+        matrix = _linalg_value(matrix, xp, backend)
+        if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
+            raise ValidationError("Matrix exponential requires square matrices.")
+        if self._memory_bytes is not None:
+            self._workspace((matrix,), tuple(matrix.shape), buffers=2)
+        matrix = self.finite(matrix, xp=xp, backend=backend)
+        if self._telemetry_enabled:
+            self._record_telemetry("expm", math.prod(matrix.shape) * matrix.dtype.itemsize)
+        if hermitian:
+            w, v = self.eigh(matrix, xp=xp, backend=backend)
+            ew = xp.exp(w)
+            if backend == "torch":
+                vh = v.mH if v.is_complex() else v.transpose(-1, -2)
+                result = xp.matmul(v * ew.unsqueeze(-2), vh)
+            else:
+                vh = xp.conj(v).swapaxes(-1, -2) if xp.iscomplexobj(v) else v.swapaxes(-1, -2)
+                result = xp.matmul(v * ew[..., None, :], vh)
+        elif backend == "torch":
+            result = xp.linalg.matrix_exp(matrix)
+        else:
+            from jax.scipy.linalg import expm as _jax_expm
+
+            result = _jax_expm(matrix)
+        return self.finite(result, xp=xp, backend=backend)
+
+    def norm(self, value, *, xp=None, backend=None, axis=None, keepdims=False):
+        vector_norm = _get_vector_norm()
+        if (
+            (xp is None or xp is np)
+            and (backend is None or backend == "numpy")
+            and type(value) is _NDARRAY
+        ):
+            if self._telemetry_enabled:
+                self._record_telemetry("norm", value.nbytes)
+            return vector_norm(value, np, "numpy", axis=axis, keepdims=keepdims)
+        xp, backend = _namespace(xp, backend, value)
+        if backend == "numpy" and type(value) is not _NDARRAY:
             value = np.asarray(value)
+        if self._telemetry_enabled:
+            self._record_telemetry("norm", math.prod(value.shape) * value.dtype.itemsize)
         return vector_norm(value, xp, backend, axis=axis, keepdims=keepdims)
 
 
@@ -873,11 +1741,11 @@ def _current_kernel() -> ComputeKernel:
 
 def get_compute_kernel() -> ComputeKernel:
     """Return the shared process-local kernel without discovering devices."""
-    if _torch_compiling():
+    if "torch._dynamo" in _SYS_MODULES and _torch_compiling():
         from ._torch import captured_kernel
 
         return captured_kernel()
-    return _current_kernel()
+    return _COMPUTE_CONTEXT.get() or _KERNEL
 
 
 @contextmanager
@@ -923,7 +1791,7 @@ def compute_operation(function):
 
     @wraps(function)
     def call(*args, **kwargs):
-        if _torch_compiling():
+        if "torch._dynamo" in _SYS_MODULES and _torch_compiling():
             return function(*args, **kwargs)
         if _COMPUTE_CONTEXT.get() is not None:
             return function(*args, **kwargs)
@@ -948,11 +1816,38 @@ class KernelOps:
     def matmul(self, left, right, *, out=None):
         return self.kernel.matmul(left, right, xp=self.xp, out=out)
 
+    def tensordot(self, left, right, axes=2):
+        return self.kernel.tensordot(left, right, axes=axes, xp=self.xp, backend=self.backend)
+
+    def kron(self, left, right):
+        return self.kernel.kron(left, right, xp=self.xp, backend=self.backend)
+
     def einsum(self, equation, *operands):
         return self.kernel.einsum(equation, *operands, xp=self.xp, backend=self.backend)
 
     def solve(self, matrix, rhs):
         return self.kernel.solve(matrix, rhs, xp=self.xp, backend=self.backend)
+
+    def svd(self, matrix, *, full_matrices=False, rank=None, oversampling=8, n_iter=2, rng=None):
+        return self.kernel.svd(
+            matrix,
+            xp=self.xp,
+            backend=self.backend,
+            full_matrices=full_matrices,
+            rank=rank,
+            oversampling=oversampling,
+            n_iter=n_iter,
+            rng=rng,
+        )
+
+    def qr(self, matrix, *, mode="reduced"):
+        return self.kernel.qr(matrix, xp=self.xp, backend=self.backend, mode=mode)
+
+    def eigh(self, matrix, *, UPLO="L"):
+        return self.kernel.eigh(matrix, xp=self.xp, backend=self.backend, UPLO=UPLO)
+
+    def expm(self, matrix, *, hermitian=False):
+        return self.kernel.expm(matrix, xp=self.xp, backend=self.backend, hermitian=hermitian)
 
     def broadcast_shape(self, *shapes):
         return _broadcast_shape(shapes)
@@ -1016,15 +1911,23 @@ class RealOps(KernelOps):
 
 
 def floating_array(value):
+    if type(value) is _NDARRAY:
+        dt = value.dtype
+        if dt in _NP_FLOATING_PASSTHROUGH:
+            return value
+        if dt == _FLOAT16:
+            return value.astype(_FLOAT32)
+        raise ValidationError("Inputs must be real floating tensors.")
     backend = _array_backend(value)
-    if backend == "numpy" and not isinstance(value, np.ndarray):
+    if backend == "numpy" and not isinstance(value, _NDARRAY):
         try:
             value = np.asarray(value)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValidationError("Inputs must be real floating tensors.") from exc
-    if str(value.dtype).removeprefix("torch.") not in {"float16", "bfloat16", "float32", "float64"}:
+    dtype_name = str(value.dtype).removeprefix("torch.")
+    if dtype_name not in {"float16", "bfloat16", "float32", "float64"}:
         raise ValidationError("Inputs must be real floating tensors.")
     # Accumulate losses and traces in at least float32 under mixed precision.
-    if str(value.dtype).removeprefix("torch.") in {"float16", "bfloat16"}:
+    if dtype_name in {"float16", "bfloat16"}:
         return value.float() if backend == "torch" else value.astype("float32")
     return value

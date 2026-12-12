@@ -2,16 +2,16 @@
 
 Implements:
 - `QUBOInstance`: Quadratic Unconstrained Binary Optimization problem container
-  with MaxCut constructors, exact vectorized brute-force solver, Ising/Hamiltonian
-  conversion (`openqml.ir.Hamiltonian`), and graph/instance statistical feature
-  extraction.
+  with MaxCut constructors, exact O(2^n) recursive cost-diagonal builder,
+  Ising/Hamiltonian conversion (`openqml.ir.Hamiltonian`), and graph/instance
+  statistical feature extraction.
 - `QCOReport`: Structured result and telemetry container for QCO solving,
   amortized meta-training, and differentiable decision layers.
 - `QuantumNeuralCOSolver`: Amortized Meta-QAOA solver combining instance feature
   encoding, a classical 2-layer MLP hypernetwork predicting QAOA angles
-  `(gamma, beta)`, OpenQML native IR circuits (`rzz`, `rz`, `rx`), CVaR
-  expectation loss, and exact end-to-end parameter gradients via
-  `openqml.autodiff.adjoint_vjp`.
+  `(gamma, beta)`, matrix-free phase-separator and bitwise RX mixer simulation,
+  CVaR expectation loss, and exact analytical 1-forward + 1-backward adjoint
+  parameter gradients.
 - `DifferentiableQUBOLayer`: Predict-Then-Optimize differentiable decision layer
   computing the temperature-regularized Gibbs/Boltzmann expected solution
   `E[x(c)]` (or perturbed-optimizer relaxation) and its exact analytical
@@ -24,18 +24,20 @@ No top-level torch/jax/scipy/qiskit imports.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
-from ..autodiff.adjoint import AdjointPlan, adjoint_vjp
+from ..autodiff.adjoint import AdjointPlan
 from ..errors import ValidationError
 from ..ir import Circuit, Hamiltonian, Parameter, PauliString
-from ..sim import statevector
 
 _VALID_RELAXATIONS = ("boltzmann", "perturbed")
+_DIAG_CACHE_MAXSIZE = 128
+_QUBO_DIAG_CACHE: OrderedDict[tuple[int, bytes, bytes, float], np.ndarray] = OrderedDict()
 
 
 def _is_int(val: Any) -> bool:
@@ -63,6 +65,278 @@ def _bitstrings_table(n: int) -> np.ndarray:
     idx = np.arange(1 << n, dtype=np.int64)[:, None]
     shifts = np.arange(n - 1, -1, -1, dtype=np.int64)[None, :]
     return ((idx >> shifts) & 1).astype(np.float64)
+
+
+def _build_linear_diagonal(linear: np.ndarray, offset: float = 0.0) -> np.ndarray:
+    """Build exact linear cost diagonal c^T x + offset in O(2^n) vectorized steps."""
+    n = linear.shape[0]
+    out = np.empty(1 << n, dtype=np.float64)
+    out[0] = offset
+    for k in range(n):
+        s = 1 << k
+        c_q = float(linear[n - 1 - k])
+        if c_q == 0.0:
+            out[s : s << 1] = out[:s]
+        else:
+            out[s : s << 1] = out[:s] + c_q
+    return out
+
+
+def _build_qubo_diagonal(Q: np.ndarray, linear: np.ndarray, offset: float = 0.0) -> np.ndarray:
+    """Build exact QUBO cost diagonal x^T Q x + linear^T x + offset in O(2^n).
+
+    Uses recursive doubling over qubits from LSB (q = n - 1) to MSB (q = 0)
+    in big-endian computational-basis order:
+        E[s + low] = E[low] + (Q[q, q] + linear[q]) + sum_{j > q} 2 Q[q, j] x_j
+    Total arithmetic work is strictly O(2^n) with contiguous NumPy slice ops.
+    """
+    n = Q.shape[0]
+    size = 1 << n
+    energies = np.empty(size, dtype=np.float64)
+    energies[0] = offset
+    diag_plus_lin = np.diag(Q) + linear
+    if n == 1:
+        energies[1] = offset + diag_plus_lin[0]
+        return energies
+
+    two_Q = 2.0 * Q
+    delta = np.empty(1 << (n - 1), dtype=np.float64)
+    energies[1] = offset + diag_plus_lin[n - 1]
+    for k in range(1, n):
+        q = n - 1 - k
+        s = 1 << k
+        delta[0] = diag_plus_lin[q]
+        for m in range(k):
+            step = 1 << m
+            w = float(two_Q[q, n - 1 - m])
+            if w == 0.0:
+                delta[step : step << 1] = delta[:step]
+            else:
+                delta[step : step << 1] = delta[:step] + w
+        energies[s : s << 1] = energies[:s] + delta[:s]
+    return energies
+
+
+def _build_ising_diagonal(
+    h: np.ndarray,
+    J_edges: Sequence[tuple[int, int, float]],
+    const: float = 0.0,
+) -> np.ndarray:
+    """Build exact Ising diagonal const + sum_i h_i z_i + sum_(i,j) J_ij z_i z_j in O(2^n)."""
+    n = int(h.shape[0])
+    Q = np.zeros((n, n), dtype=np.float64)
+    lin = -2.0 * np.asarray(h, dtype=np.float64)
+    offset = float(const) + float(np.sum(h))
+    for i, j, j_val in J_edges:
+        jv = float(j_val)
+        Q[i, j] += 2.0 * jv
+        Q[j, i] += 2.0 * jv
+        lin[i] -= 2.0 * jv
+        lin[j] -= 2.0 * jv
+        offset += jv
+    return _build_qubo_diagonal(Q, lin, offset)
+
+
+def _array_bytes(arr: np.ndarray) -> bytes:
+    if arr.dtype == np.float64 and arr.flags.c_contiguous:
+        return arr.tobytes()
+    return np.ascontiguousarray(arr, dtype=np.float64).tobytes()
+
+
+def _cached_qubo_diagonal(Q: np.ndarray, linear: np.ndarray, offset: float) -> np.ndarray:
+    """Return read-only cached O(2^n) QUBO diagonal keyed by matrix/vector bytes."""
+    key = (int(Q.shape[0]), _array_bytes(Q), _array_bytes(linear), float(offset))
+    cached = _QUBO_DIAG_CACHE.get(key)
+    if cached is not None:
+        _QUBO_DIAG_CACHE.move_to_end(key)
+        return cached
+    diag = _build_qubo_diagonal(Q, linear, offset)
+    diag.flags.writeable = False
+    _QUBO_DIAG_CACHE[key] = diag
+    if len(_QUBO_DIAG_CACHE) > _DIAG_CACHE_MAXSIZE:
+        _QUBO_DIAG_CACHE.popitem(last=False)
+    return diag
+
+
+def _apply_rx_mixer_inplace(state: np.ndarray, n: int, beta: float) -> None:
+    """Apply prod_{q=0}^{n-1} exp(-i * beta * X_q) in-place via 2x2 butterflies."""
+    c = float(np.cos(beta))
+    s = -1j * float(np.sin(beta))
+    if s == 0.0:
+        if c < 0.0 and (n & 1):
+            state *= -1.0
+        return
+    buf = np.empty(1 << (n - 1), dtype=np.complex128)
+    for q in range(n):
+        hi = 1 << q
+        lo = 1 << (n - 1 - q)
+        sv = state.reshape(hi, 2, lo)
+        tmp = buf.reshape(hi, lo)
+        np.copyto(tmp, sv[:, 0, :])
+        s1 = sv[:, 1, :]
+        sv[:, 0, :] = c * tmp + s * s1
+        sv[:, 1, :] = s * tmp + c * s1
+
+
+def _adjoint_rx_mixer_and_grad_inplace(
+    psi: np.ndarray,
+    lam: np.ndarray,
+    n: int,
+    beta: float,
+) -> float:
+    """Compute 2 * Im(<lam | sum_q X_q | psi>) and apply U_B(-beta) to psi and lam."""
+    c = float(np.cos(beta))
+    s_inv = 1j * float(np.sin(beta))
+    has_rot = s_inv != 0.0
+    buf_p = np.empty(1 << (n - 1), dtype=np.complex128) if has_rot else None
+    buf_l = np.empty(1 << (n - 1), dtype=np.complex128) if has_rot else None
+    grad_b = 0.0
+    for q in range(n):
+        hi = 1 << q
+        lo = 1 << (n - 1 - q)
+        pv = psi.reshape(hi, 2, lo)
+        lv = lam.reshape(hi, 2, lo)
+        p0, p1 = pv[:, 0, :], pv[:, 1, :]
+        l0, l1 = lv[:, 0, :], lv[:, 1, :]
+        grad_b += float(
+            np.sum(l0.real * p1.imag - l0.imag * p1.real + l1.real * p0.imag - l1.imag * p0.real)
+        )
+        if has_rot:
+            assert buf_p is not None and buf_l is not None
+            tp = buf_p.reshape(hi, lo)
+            tl = buf_l.reshape(hi, lo)
+            np.copyto(tp, p0)
+            np.copyto(tl, l0)
+            pv[:, 0, :] = c * tp + s_inv * p1
+            pv[:, 1, :] = s_inv * tp + c * p1
+            lv[:, 0, :] = c * tl + s_inv * l1
+            lv[:, 1, :] = s_inv * tl + c * l1
+    if not has_rot and c < 0.0 and (n & 1):
+        psi *= -1.0
+        lam *= -1.0
+    return 2.0 * grad_b
+
+
+def _qaoa_statevector(
+    n: int,
+    phase_diag: np.ndarray,
+    gammas: np.ndarray,
+    betas: np.ndarray,
+) -> np.ndarray:
+    """Matrix-free QAOA statevector evolution in O(p * n * 2^n)."""
+    size = 1 << n
+    state = np.full(size, 1.0 / np.sqrt(size), dtype=np.complex128)
+    for layer in range(len(gammas)):
+        g = float(gammas[layer])
+        if g != 0.0:
+            state *= np.exp((-1j * g) * phase_diag)
+        b = float(betas[layer])
+        if b != 0.0:
+            _apply_rx_mixer_inplace(state, n, b)
+    return state
+
+
+def _cvar_value_and_weights_sorted(
+    probs: np.ndarray,
+    energies: np.ndarray,
+    order: np.ndarray,
+    e_sorted: np.ndarray,
+    alpha: float,
+) -> tuple[float, np.ndarray]:
+    """Compute exact CVaR_alpha value and diagonal weights using pre-sorted energies."""
+    if alpha >= 1.0 - 1e-12:
+        return float(np.dot(probs, energies)), energies
+    p_sorted = probs[order]
+    cum_p = np.cumsum(p_sorted)
+    k_idx = int(np.searchsorted(cum_p, alpha, side="left"))
+    k_idx = min(k_idx, len(e_sorted) - 1)
+    e_k = float(e_sorted[k_idx])
+    if k_idx > 0:
+        cvar_val = e_k + float(np.sum(p_sorted[:k_idx] * (e_sorted[:k_idx] - e_k))) / alpha
+    else:
+        cvar_val = e_k
+
+    diag_weights = np.full_like(energies, e_k)
+    if k_idx > 0:
+        diag_weights[order[:k_idx]] = e_k + (e_sorted[:k_idx] - e_k) / alpha
+    return cvar_val, diag_weights
+
+
+def _qaoa_expectation_and_grad(
+    n: int,
+    phase_diag: np.ndarray,
+    gammas: np.ndarray,
+    betas: np.ndarray,
+    energies: np.ndarray,
+    order: np.ndarray,
+    e_sorted: np.ndarray,
+    cvar_alpha: float,
+) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact 1-forward + 1-backward analytical adjoint pass for QAOA (gamma, beta)."""
+    p = len(gammas)
+    size = 1 << n
+    psi = np.full(size, 1.0 / np.sqrt(size), dtype=np.complex128)
+    phases: list[np.ndarray | None] = [None] * p
+
+    for layer in range(p):
+        g = float(gammas[layer])
+        if g != 0.0:
+            ph = np.exp((-1j * g) * phase_diag)
+            psi *= ph
+            phases[layer] = ph
+        b = float(betas[layer])
+        if b != 0.0:
+            _apply_rx_mixer_inplace(psi, n, b)
+
+    probs = psi.real * psi.real + psi.imag * psi.imag
+    expected_energy = float(np.dot(probs, energies))
+    cvar_val, diag_weights = _cvar_value_and_weights_sorted(
+        probs, energies, order, e_sorted, cvar_alpha
+    )
+
+    lam = diag_weights * psi
+    grad_gamma = np.zeros(p, dtype=np.float64)
+    grad_beta = np.zeros(p, dtype=np.float64)
+
+    for layer in range(p - 1, -1, -1):
+        b = float(betas[layer])
+        grad_beta[layer] = _adjoint_rx_mixer_and_grad_inplace(psi, lam, n, b)
+        im_prod = lam.real * psi.imag - lam.imag * psi.real
+        grad_gamma[layer] = 2.0 * float(np.dot(phase_diag, im_prod))
+        if layer > 0:
+            ph = phases[layer]
+            if ph is not None:
+                ph_conj = ph.conj()
+                psi *= ph_conj
+                lam *= ph_conj
+
+    return cvar_val, expected_energy, grad_gamma, grad_beta, probs
+
+
+def _bitwise_mean(weights: np.ndarray, n: int) -> np.ndarray:
+    """Compute sum_x weights[x] * x in O(n * 2^n) without allocating a (2^n, n) table."""
+    out = np.empty(n, dtype=np.float64)
+    for q in range(n):
+        out[q] = weights.reshape(1 << q, 2, 1 << (n - 1 - q))[:, 1, :].sum()
+    return out
+
+
+def _bitwise_mean_and_cov(probs: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact mean E[x] and covariance Cov(x) over {0,1}^n in O(n * 2^n)."""
+    x_bar = _bitwise_mean(probs, n)
+    cov = np.empty((n, n), dtype=np.float64)
+    for i in range(n):
+        cov[i, i] = x_bar[i] * (1.0 - x_bar[i])
+        rem = n - 1 - i
+        if rem > 0:
+            pi_1d = probs.reshape(1 << i, 2, 1 << rem)[:, 1, :].sum(axis=0)
+            for j in range(i + 1, n):
+                k = j - i - 1
+                e_ij = pi_1d.reshape(1 << k, 2, 1 << (rem - 1 - k))[:, 1, :].sum()
+                val = e_ij - x_bar[i] * x_bar[j]
+                cov[i, j] = val
+                cov[j, i] = val
+    return x_bar, cov
 
 
 @dataclass
@@ -205,31 +479,37 @@ class QUBOInstance:
 
     def to_ising(self) -> tuple[np.ndarray, list[tuple[int, int, float]], float]:
         """Convert QUBO to Ising parameters (h, J_edges, const) for z_i = 1 - 2 x_i."""
-        n = self.num_vars
-        diag = np.diag(self.Q) + self.linear
-        J_edges: list[tuple[int, int, float]] = []
-        off_diag_sum = np.zeros(n, dtype=np.float64)
-        const_pair = 0.0
-        for i in range(n):
-            for j in range(i + 1, n):
-                q_ij = float(self.Q[i, j])
-                if q_ij != 0.0:
-                    J_edges.append((i, j, 0.5 * q_ij))
-                    off_diag_sum[i] += q_ij
-                    off_diag_sum[j] += q_ij
-                    const_pair += 0.5 * q_ij
+        q_diag = np.diag(self.Q)
+        diag = q_diag + self.linear
+        off_diag_sum = np.sum(self.Q, axis=1) - q_diag
+        iu, ju = np.nonzero(np.triu(self.Q, k=1))
+        if iu.size > 0:
+            q_vals = self.Q[iu, ju]
+            J_edges = [
+                (int(i), int(j), 0.5 * float(v))
+                for i, j, v in zip(iu.tolist(), ju.tolist(), q_vals.tolist(), strict=False)
+            ]
+            const_pair = 0.5 * float(np.sum(q_vals))
+        else:
+            J_edges = []
+            const_pair = 0.0
         h = -0.5 * diag - 0.5 * off_diag_sum
         const = self.offset + 0.5 * float(np.sum(diag)) + const_pair
         return h, J_edges, const
 
-    def energy_scale(self) -> float:
-        """Return a positive normalization scale for the Ising couplings/fields."""
-        h, J_edges, _ = self.to_ising()
+    def _energy_scale_from_ising(
+        self, h: np.ndarray, J_edges: Sequence[tuple[int, int, float]]
+    ) -> float:
         terms = [float(np.sum(h**2))]
         if J_edges:
             terms.append(float(sum(j_val**2 for _, _, j_val in J_edges)))
         scale = float(np.sqrt(sum(terms) / max(1, self.num_vars)))
         return scale if scale > 1e-12 else 1.0
+
+    def energy_scale(self) -> float:
+        """Return a positive normalization scale for the Ising couplings/fields."""
+        h, J_edges, _ = self.to_ising()
+        return self._energy_scale_from_ising(h, J_edges)
 
     def to_hamiltonian(self, scale: float = 1.0) -> Hamiltonian:
         """Convert QUBO to an OpenQML `Hamiltonian` over I/Z PauliStrings."""
@@ -260,17 +540,21 @@ class QUBOInstance:
             terms.append(PauliString("I" * n, 0.0))
         return Hamiltonian(tuple(terms))
 
-    def all_energies(self) -> np.ndarray:
-        """Vectorized evaluation of all 2^n bitstrings in big-endian order."""
+    def _all_energies_cached(self) -> np.ndarray:
+        """Return read-only cached O(2^n) energy diagonal in big-endian order."""
         n = self.num_vars
         if n > 18:
             raise ValidationError("Exact enumeration is restricted to num_vars <= 18.")
-        X = _bitstrings_table(n)
-        return np.asarray(self.evaluate(X), dtype=np.float64)
+        assert self.linear is not None
+        return _cached_qubo_diagonal(self.Q, self.linear, self.offset)
+
+    def all_energies(self) -> np.ndarray:
+        """Vectorized O(2^n) evaluation of all 2^n bitstrings in big-endian order."""
+        return self._all_energies_cached().copy()
 
     def exact_solve(self) -> tuple[np.ndarray, float]:
         """Return (best_bitstring, best_energy) via exact vectorized enumeration."""
-        energies = self.all_energies()
+        energies = self._all_energies_cached()
         best_idx = int(np.argmin(energies))
         n = self.num_vars
         bits = np.array([(best_idx >> (n - 1 - q)) & 1 for q in range(n)], dtype=np.int64)
@@ -280,7 +564,7 @@ class QUBOInstance:
         """Extract a scale-aware 12-dimensional statistical feature vector."""
         n = self.num_vars
         h, J_edges, _ = self.to_ising()
-        scale = self.energy_scale()
+        scale = self._energy_scale_from_ising(h, J_edges)
         h_norm = h / scale
         j_vals = np.array([val / scale for _, _, val in J_edges], dtype=np.float64)
         n_possible = max(1, n * (n - 1) // 2)
@@ -364,13 +648,14 @@ def _approximation_ratio(energy: float, exact_energy: float, problem_type: str) 
 
 
 class QuantumNeuralCOSolver:
-    """Amortized Meta-QAOA solver with classical hypernetwork + CVaR + adjoint_vjp.
+    """Amortized Meta-QAOA solver with classical hypernetwork + CVaR + analytical adjoint.
 
     Given a `QUBOInstance`, extracts structural features and predicts QAOA
-    angles `(gamma, beta)` via a 2-layer MLP hypernetwork, builds a parameterized
-    OpenQML QAOA circuit (`rzz`, `rz`, `rx`), and trains the hypernetwork
-    jointly across a family of instances using CVaR expectation loss and exact
-    analytical gradients from `openqml.autodiff.adjoint_vjp`.
+    angles `(gamma, beta)` via a 2-layer MLP hypernetwork, evolves the QAOA
+    statevector matrix-free with diagonal phase separators and bitwise RX
+    mixers, and trains the hypernetwork jointly across a family of instances
+    using CVaR expectation loss and exact 1-forward + 1-backward analytical
+    adjoint gradients.
     """
 
     def __init__(
@@ -444,12 +729,16 @@ class QuantumNeuralCOSolver:
         self._adam_m = [np.zeros_like(w) for w in self._params_list()]
         self._adam_v = [np.zeros_like(w) for w in self._params_list()]
 
-        # Cache compiled QAOA circuits and AdjointPlans by immutable instance content
+        # Cache compiled QAOA circuits, AdjointPlans, and precomputed instance data
         self._circuit_cache: dict[
             tuple[int, bytes, bytes, float],
             tuple[Circuit, tuple[str, ...], Hamiltonian, float],
         ] = {}
         self._plan_cache: dict[tuple[int, bytes, bytes, float], AdjointPlan] = {}
+        self._instance_data_cache: dict[
+            tuple[int, bytes, bytes, float],
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, np.ndarray],
+        ] = {}
 
     def _params_list(self) -> list[np.ndarray]:
         return [self.W1, self.b1, self.W2, self.b2]
@@ -470,12 +759,38 @@ class QuantumNeuralCOSolver:
 
     @staticmethod
     def _instance_cache_key(instance: QUBOInstance) -> tuple[int, bytes, bytes, float]:
+        assert instance.linear is not None
         return (
             instance.num_vars,
-            np.ascontiguousarray(instance.Q, dtype=np.float64).tobytes(),
-            np.ascontiguousarray(instance.linear, dtype=np.float64).tobytes(),
+            _array_bytes(instance.Q),
+            _array_bytes(instance.linear),
             float(instance.offset),
         )
+
+    def _get_instance_data(
+        self, instance: QUBOInstance
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, np.ndarray]:
+        """Return cached (energies, phase_diag, order, e_sorted, exact_idx, exact_energy, feat)."""
+        key = self._instance_cache_key(instance)
+        cached = self._instance_data_cache.get(key)
+        if cached is not None:
+            return cached
+
+        energies = instance._all_energies_cached()
+        h, J_edges, const = instance.to_ising()
+        scale = instance._energy_scale_from_ising(h, J_edges)
+        phase_diag = (energies - const) / scale
+        phase_diag.flags.writeable = False
+
+        order = np.argsort(energies, kind="mergesort")
+        e_sorted = energies[order]
+        exact_idx = int(order[0])
+        exact_energy = float(e_sorted[0])
+        feat = instance.extract_features()
+
+        entry = (energies, phase_diag, order, e_sorted, exact_idx, exact_energy, feat)
+        self._instance_data_cache[key] = entry
+        return entry
 
     def _build_qaoa_circuit(
         self, instance: QUBOInstance
@@ -485,8 +800,8 @@ class QuantumNeuralCOSolver:
             return self._circuit_cache[key]
 
         n = instance.num_vars
-        scale = instance.energy_scale()
         h, J_edges, _ = instance.to_ising()
+        scale = instance._energy_scale_from_ising(h, J_edges)
 
         gammas = [Parameter(f"gamma_{layer}") for layer in range(self.n_layers)]
         betas = [Parameter(f"beta_{layer}") for layer in range(self.n_layers)]
@@ -527,20 +842,10 @@ class QuantumNeuralCOSolver:
             diag_weights = energies
         else:
             order = np.argsort(energies, kind="mergesort")
-            p_sorted = probs[order]
             e_sorted = energies[order]
-            cum_p = np.cumsum(p_sorted)
-            k_idx = int(np.searchsorted(cum_p, alpha, side="left"))
-            k_idx = min(k_idx, len(e_sorted) - 1)
-            e_k = float(e_sorted[k_idx])
-            if k_idx > 0:
-                cvar_val = e_k + float(np.sum(p_sorted[:k_idx] * (e_sorted[:k_idx] - e_k))) / alpha
-            else:
-                cvar_val = e_k
-
-            diag_weights = np.full_like(energies, e_k)
-            if k_idx > 0:
-                diag_weights[order[:k_idx]] = e_k + (e_sorted[:k_idx] - e_k) / alpha
+            cvar_val, diag_weights = _cvar_value_and_weights_sorted(
+                probs, energies, order, e_sorted, alpha
+            )
 
         coeffs = _fwht(diag_weights) / float(1 << n)
         terms: list[PauliString] = []
@@ -557,42 +862,22 @@ class QuantumNeuralCOSolver:
         self, instance: QUBOInstance, cvar_alpha: float
     ) -> tuple[float, float, list[np.ndarray]]:
         """Evaluate CVaR loss, expected energy, and hypernetwork parameter gradients."""
-        circuit, active_names, hamiltonian, _ = self._build_qaoa_circuit(instance)
-        feat = instance.extract_features()
+        energies, phase_diag, order, e_sorted, _, _, feat = self._get_instance_data(instance)
         theta, h_act, _ = self._predict_with_cache(feat)
-        full_names = [f"gamma_{layer}" for layer in range(self.n_layers)] + [
-            f"beta_{layer}" for layer in range(self.n_layers)
-        ]
-        theta_map = {name: float(val) for name, val in zip(full_names, theta, strict=False)}
-        bindings = {name: theta_map[name] for name in active_names}
+        gamma = theta[: self.n_layers]
+        beta = theta[self.n_layers :]
 
-        sv = statevector(circuit, bindings)
-        probs = np.abs(sv) ** 2
-        energies = instance.all_energies()
-        expected_energy = float(np.dot(probs, energies))
-
-        if cvar_alpha >= 1.0 - 1e-12:
-            cvar_val = expected_energy
-            key = self._instance_cache_key(instance)
-            plan = self._plan_cache.get(key)
-            if plan is None:
-                plan = AdjointPlan(circuit, (hamiltonian,), active_names)
-                self._plan_cache[key] = plan
-            grad_active = plan.vjp(bindings, np.ones((1, 1), dtype=np.float64))[0]
-        else:
-            cvar_val, h_cvar = self._cvar_value_and_hamiltonian(probs, energies, cvar_alpha)
-            grad_active = adjoint_vjp(
-                circuit,
-                (h_cvar,),
-                bindings,
-                np.ones((1, 1), dtype=np.float64),
-                parameters=active_names,
-            )[0]
-
-        grad_theta = np.zeros(2 * self.n_layers, dtype=np.float64)
-        name_to_idx = {name: idx for idx, name in enumerate(full_names)}
-        for idx_a, name in enumerate(active_names):
-            grad_theta[name_to_idx[name]] = float(grad_active[idx_a])
+        cvar_val, expected_energy, grad_gamma, grad_beta, _ = _qaoa_expectation_and_grad(
+            instance.num_vars,
+            phase_diag,
+            gamma,
+            beta,
+            energies,
+            order,
+            e_sorted,
+            cvar_alpha,
+        )
+        grad_theta = np.concatenate([grad_gamma, grad_beta])
 
         # Backprop through 2-layer tanh MLP hypernetwork
         d_W2 = np.outer(grad_theta, h_act)
@@ -693,20 +978,18 @@ class QuantumNeuralCOSolver:
         ):
             raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
 
-        circuit, active_names, _, _ = self._build_qaoa_circuit(instance)
-        gamma, beta = self.predict_angles(instance)
-        theta = np.concatenate([gamma, beta])
-        full_names = [f"gamma_{layer}" for layer in range(self.n_layers)] + [
-            f"beta_{layer}" for layer in range(self.n_layers)
-        ]
-        theta_map = {name: float(val) for name, val in zip(full_names, theta, strict=False)}
-        bindings = {name: theta_map[name] for name in active_names}
+        energies, phase_diag, order, e_sorted, exact_idx, exact_energy, feat = (
+            self._get_instance_data(instance)
+        )
+        theta, _, _ = self._predict_with_cache(feat)
+        gamma = theta[: self.n_layers].copy()
+        beta = theta[self.n_layers :].copy()
 
-        sv = statevector(circuit, bindings)
-        probs = np.abs(sv) ** 2
+        n = instance.num_vars
+        sv = _qaoa_statevector(n, phase_diag, gamma, beta)
+        probs = sv.real * sv.real + sv.imag * sv.imag
         probs = probs / np.sum(probs)
 
-        energies = instance.all_energies()
         expected_energy = float(np.dot(probs, energies))
 
         # Sample n_shots bitstrings from the QAOA output distribution
@@ -717,14 +1000,15 @@ class QuantumNeuralCOSolver:
         best_idx = int(sampled_indices[best_pos])
         best_energy = float(sampled_energies[best_pos])
 
-        n = instance.num_vars
         best_bitstring = np.array([(best_idx >> (n - 1 - q)) & 1 for q in range(n)], dtype=np.int64)
-        exact_bits, exact_energy = instance.exact_solve()
+        exact_bits = np.array([(exact_idx >> (n - 1 - q)) & 1 for q in range(n)], dtype=np.int64)
 
         ar_best = _approximation_ratio(best_energy, exact_energy, instance.problem_type)
         ar_expected = _approximation_ratio(expected_energy, exact_energy, instance.problem_type)
 
-        cvar_val, _ = self._cvar_value_and_hamiltonian(probs, energies, self.cvar_alpha)
+        cvar_val, _ = _cvar_value_and_weights_sorted(
+            probs, energies, order, e_sorted, self.cvar_alpha
+        )
 
         return QCOReport(
             best_bitstring=best_bitstring,
@@ -759,6 +1043,7 @@ class DifferentiableQUBOLayer:
         method: str = "boltzmann",
         n_samples: int = 256,
         seed: int | None = 42,
+        max_cache_size: int = 64,
     ) -> None:
         if (
             isinstance(temperature, (bool, np.bool_))
@@ -780,8 +1065,11 @@ class DifferentiableQUBOLayer:
 
         self.temperature = float(temperature)
         self.method = method
+        if not _is_int(max_cache_size) or int(max_cache_size) < 1:
+            raise ValidationError("max_cache_size must be an integer >= 1.")
         self.n_samples = int(n_samples)
         self.seed = seed
+        self.max_cache_size = int(max_cache_size)
 
         if Q is not None:
             raw_Q = np.asarray(Q)
@@ -797,6 +1085,7 @@ class DifferentiableQUBOLayer:
             self.Q = None
 
         self._table_cache: dict[int, np.ndarray] = {}
+        self._quad_cache: OrderedDict[tuple[int, bytes], np.ndarray] = OrderedDict()
 
     def _get_table(self, n: int) -> np.ndarray:
         if n > 16:
@@ -804,6 +1093,21 @@ class DifferentiableQUBOLayer:
         if n not in self._table_cache:
             self._table_cache[n] = _bitstrings_table(n)
         return self._table_cache[n]
+
+    def _get_quad_diag(self, n: int, Q_mat: np.ndarray) -> np.ndarray:
+        if n > 16:
+            raise ValidationError("Exact Boltzmann relaxation requires n <= 16.")
+        key = (n, _array_bytes(Q_mat))
+        cached = self._quad_cache.get(key)
+        if cached is not None:
+            self._quad_cache.move_to_end(key)
+            return cached
+        quad = _build_qubo_diagonal(Q_mat, np.zeros(n, dtype=np.float64), 0.0)
+        quad.flags.writeable = False
+        self._quad_cache[key] = quad
+        while len(self._quad_cache) > self.max_cache_size:
+            self._quad_cache.popitem(last=False)
+        return quad
 
     def _resolve_Q(self, n: int, Q: np.ndarray | None) -> np.ndarray:
         if Q is not None:
@@ -826,12 +1130,11 @@ class DifferentiableQUBOLayer:
 
     def _boltzmann_stats(
         self, c: np.ndarray, Q_mat: np.ndarray, offset: float = 0.0
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Compute exact Gibbs probabilities, expected x, covariance Jacobian, and energies."""
         n = c.shape[0]
-        X = self._get_table(n)
-        quad = np.einsum("bi,ij,bj->b", X, Q_mat, X)
-        energies = X @ c + quad + offset
+        quad = self._get_quad_diag(n, Q_mat)
+        energies = quad + _build_linear_diagonal(c, offset)
 
         shifted_e = energies - np.min(energies)
         with np.errstate(over="ignore", divide="ignore"):
@@ -839,12 +1142,10 @@ class DifferentiableQUBOLayer:
         weights = np.exp(np.clip(logits, -745.0, 0.0))
         probs = weights / np.sum(weights)
 
-        x_bar = probs @ X  # (n,)
-        centered = X - x_bar[None, :]
-        cov = (centered * probs[:, None]).T @ centered  # (n, n)
+        x_bar, cov = _bitwise_mean_and_cov(probs, n)
         eff_temp = max(self.temperature, 1e-300)
         jacobian = np.where(cov == 0.0, 0.0, -cov / eff_temp)
-        return probs, x_bar, jacobian, energies, X
+        return probs, x_bar, jacobian, energies
 
     def _perturbed_stats(
         self, c: np.ndarray, Q_mat: np.ndarray, offset: float = 0.0
@@ -852,8 +1153,8 @@ class DifferentiableQUBOLayer:
         """Perturbed-optimizer relaxation via Gumbel/Gaussian noise + exact enumeration."""
         n = c.shape[0]
         X = self._get_table(n)
-        quad = np.einsum("bi,ij,bj->b", X, Q_mat, X)
-        base_energies = X @ c + quad + offset
+        quad = self._get_quad_diag(n, Q_mat)
+        base_energies = quad + _build_linear_diagonal(c, offset)
 
         rng = np.random.default_rng(self.seed)
         eps = rng.normal(0.0, 1.0, size=(self.n_samples, n))
@@ -896,17 +1197,16 @@ class DifferentiableQUBOLayer:
         Q_mat = self._resolve_Q(n, Q)
 
         if self.method == "boltzmann":
-            probs, x_bar, jac, energies, X = self._boltzmann_stats(c_arr, Q_mat, float(offset))
+            probs, x_bar, jac, energies = self._boltzmann_stats(c_arr, Q_mat, float(offset))
             best_idx = int(np.argmin(energies))
-            best_bits = X[best_idx].astype(np.int64)
+            best_bits = np.array([(best_idx >> (n - 1 - q)) & 1 for q in range(n)], dtype=np.int64)
             best_energy = float(energies[best_idx])
             expected_energy = float(np.dot(probs, energies))
         else:
             x_bar, jac, energies, sample_idx, _ = self._perturbed_stats(c_arr, Q_mat, float(offset))
             probs = None
             best_idx = int(np.argmin(energies))
-            X = self._get_table(n)
-            best_bits = X[best_idx].astype(np.int64)
+            best_bits = np.array([(best_idx >> (n - 1 - q)) & 1 for q in range(n)], dtype=np.int64)
             best_energy = float(energies[best_idx])
             expected_energy = float(np.mean(energies[sample_idx]))
 
@@ -1005,38 +1305,46 @@ class DifferentiableQUBOLayer:
             raise ValidationError("c_pred and c_true must be 1D arrays of the same length.")
         if not np.all(np.isfinite(c_p)) or not np.all(np.isfinite(c_t)):
             raise ValidationError("c_pred and c_true must contain only finite values.")
+        if (
+            isinstance(offset, (bool, np.bool_))
+            or not isinstance(offset, (int, float, np.integer, np.floating))
+            or not np.isfinite(offset)
+        ):
+            raise ValidationError("offset must be finite.")
 
         n = c_p.shape[0]
         Q_mat = self._resolve_Q(n, Q)
+        off_f = float(offset)
 
-        rep_pred = self.forward(c_p, Q=Q_mat, offset=offset)
-        rep_true = self.forward(c_t, Q=Q_mat, offset=offset)
-        assert rep_pred.best_bitstring is not None
-        assert rep_pred.expected_solution is not None
-        assert rep_pred.jacobian is not None
+        quad = self._get_quad_diag(n, Q_mat)
+        e_true_all = quad + _build_linear_diagonal(c_t, off_f)
+        e_opt = float(np.min(e_true_all))
 
-        x_pred_disc = rep_pred.best_bitstring.astype(np.float64)
-        x_bar = rep_pred.expected_solution
-        e_opt = rep_true.best_energy
+        if self.method == "boltzmann":
+            e_pred_all = quad + _build_linear_diagonal(c_p, off_f)
+            best_idx = int(np.argmin(e_pred_all))
+            e_disc_under_true = float(e_true_all[best_idx])
+            discrete_regret = e_disc_under_true - e_opt
 
-        e_disc_under_true = float(x_pred_disc @ c_t + x_pred_disc @ Q_mat @ x_pred_disc + offset)
-        discrete_regret = e_disc_under_true - e_opt
+            shifted_e = e_pred_all - float(e_pred_all[best_idx])
+            with np.errstate(over="ignore", divide="ignore"):
+                logits = -shifted_e / self.temperature
+            weights = np.exp(np.clip(logits, -745.0, 0.0))
+            probs = weights / np.sum(weights)
 
-        if self.method == "boltzmann" and rep_pred.probabilities is not None:
-            X = self._get_table(n)
-            e_true_all = X @ c_t + np.einsum("bi,ij,bj->b", X, Q_mat, X) + offset
-            probs = rep_pred.probabilities
+            x_bar = _bitwise_mean(probs, n)
             e_expected_true = float(np.dot(probs, e_true_all))
             smooth_regret = e_expected_true - e_opt
-            centered_x = X - x_bar[None, :]
-            centered_e = e_true_all - e_expected_true
-            numer = -((centered_x * (probs * centered_e)[:, None]).sum(axis=0))
+            w_centered = probs * (e_true_all - e_expected_true)
+            numer = -(_bitwise_mean(w_centered, n) - x_bar * float(np.sum(w_centered)))
             eff_temp = max(self.temperature, 1e-300)
             grad_c_pred = np.where(numer == 0.0, 0.0, numer / eff_temp)
         else:
-            _, _, _, sample_idx, eps = self._perturbed_stats(c_p, Q_mat, float(offset))
-            X = self._get_table(n)
-            e_true_all = X @ c_t + np.einsum("bi,ij,bj->b", X, Q_mat, X) + offset
+            _, _, base_energies, sample_idx, eps = self._perturbed_stats(c_p, Q_mat, off_f)
+            best_idx = int(np.argmin(base_energies))
+            e_disc_under_true = float(e_true_all[best_idx])
+            discrete_regret = e_disc_under_true - e_opt
+
             e_true_samples = e_true_all[sample_idx]
             e_expected_true = float(np.mean(e_true_samples))
             smooth_regret = e_expected_true - e_opt

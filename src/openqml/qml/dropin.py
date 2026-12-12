@@ -138,14 +138,17 @@ def _resolve_latent_and_depth(
 def _safe_mean_std(
     arr: np.ndarray, *, axis: int, floor: float = 1e-8
 ) -> tuple[np.ndarray, np.ndarray]:
-    mean = np.mean(arr, axis=axis, keepdims=True)
-    diff = arr - mean
-    max_abs = np.max(np.abs(diff), axis=axis, keepdims=True)
-    if np.any(max_abs > 1e100):
-        scale = np.where(max_abs > 1e100, max_abs, 1.0)
-        scaled = diff / scale
-        std = np.sqrt(np.mean(scaled * scaled, axis=axis, keepdims=True)) * scale
+    abs_max = np.max(np.abs(arr), axis=axis, keepdims=True)
+    if np.any(abs_max > 1e100):
+        scale = np.where(abs_max > 1e100, abs_max, 1.0)
+        arr_s = arr / scale
+        mean_s = np.mean(arr_s, axis=axis, keepdims=True)
+        diff_s = arr_s - mean_s
+        mean = mean_s * scale
+        std = np.sqrt(np.mean(diff_s * diff_s, axis=axis, keepdims=True)) * scale
     else:
+        mean = np.mean(arr, axis=axis, keepdims=True)
+        diff = arr - mean
         std = np.sqrt(np.mean(diff * diff, axis=axis, keepdims=True))
     return mean, np.where(std < floor, 1.0, std)
 
@@ -804,15 +807,17 @@ class QuantumResidualBlock:
 
     def forward(self, x: np.ndarray) -> np.ndarray:
         x_2d, orig_batch, unbatched = _validate_array_nd(x, "x", expected_cols=self.in_features)
-        mean = np.mean(x_2d, axis=1, keepdims=True)
-        diff = x_2d - mean
-        max_abs = np.max(np.abs(diff), axis=1, keepdims=True)
-        if np.any(max_abs > 1e100):
-            scale = np.where(max_abs > 1e100, max_abs, 1.0)
-            scaled = diff / scale
-            eps_s = np.where(max_abs > 1e100, (np.sqrt(1e-5) / scale) ** 2, 1e-5)
-            normed = scaled / np.sqrt(np.mean(scaled * scaled, axis=1, keepdims=True) + eps_s)
+        abs_max = np.max(np.abs(x_2d), axis=1, keepdims=True)
+        if np.any(abs_max > 1e100):
+            scale = np.where(abs_max > 1e100, abs_max, 1.0)
+            x_s = x_2d / scale
+            diff_s = x_s - np.mean(x_s, axis=1, keepdims=True)
+            eps_s = np.where(abs_max > 1e100, (np.sqrt(1e-5) / scale) ** 2, 1e-5)
+            denom = np.sqrt(np.mean(diff_s * diff_s, axis=1, keepdims=True) + eps_s)
+            normed = np.where(denom > 0.0, diff_s / np.where(denom > 0.0, denom, 1.0), 0.0)
         else:
+            mean = np.mean(x_2d, axis=1, keepdims=True)
+            diff = x_2d - mean
             var = np.mean(diff * diff, axis=1, keepdims=True)
             normed = diff / np.sqrt(var + 1e-5)
         skip = x_2d if self.skip_proj is None else (x_2d @ self.skip_proj)
@@ -1549,8 +1554,17 @@ class QuantumClassifier(_BaseQuantumEstimator):
         ):
             raise ValidationError("Class labels must be non-negative integer values.")
         if np.issubdtype(y_arr.dtype, np.floating):
-            if not np.all(np.isfinite(y_arr)) or not np.all(y_arr == np.floor(y_arr)):
-                raise ValidationError("Class labels must be finite integer values.")
+            if (
+                not np.all(np.isfinite(y_arr))
+                or not np.all(y_arr == np.floor(y_arr))
+                or np.any((y_arr < -9223372036854775808.0) | (y_arr >= 9223372036854775808.0))
+            ):
+                raise ValidationError(
+                    "Class labels must be finite int64-representable integer values."
+                )
+        elif np.issubdtype(y_arr.dtype, np.unsignedinteger):
+            if np.any(y_arr > np.iinfo(np.int64).max):
+                raise ValidationError("Class labels must be within int64 range.")
         y_int = y_arr.astype(np.int64)
         unique_classes = np.unique(y_int)
         if len(unique_classes) < 2:
@@ -1621,8 +1635,17 @@ class QuantumClassifier(_BaseQuantumEstimator):
         ):
             raise ValidationError("Class labels must be finite integer values.")
         if np.issubdtype(y_raw.dtype, np.floating):
-            if not np.all(np.isfinite(y_raw)) or not np.all(y_raw == np.floor(y_raw)):
-                raise ValidationError("Class labels must be finite integer values.")
+            if (
+                not np.all(np.isfinite(y_raw))
+                or not np.all(y_raw == np.floor(y_raw))
+                or np.any((y_raw < -9223372036854775808.0) | (y_raw >= 9223372036854775808.0))
+            ):
+                raise ValidationError(
+                    "Class labels must be finite int64-representable integer values."
+                )
+        elif np.issubdtype(y_raw.dtype, np.unsignedinteger):
+            if np.any(y_raw > np.iinfo(np.int64).max):
+                raise ValidationError("Class labels must be within int64 range.")
         y_arr = y_raw.astype(np.int64)
         return float(np.mean(preds == y_arr))
 
@@ -1646,6 +1669,7 @@ class QuantumRegressor(_BaseQuantumEstimator):
         n_qubits: int | None = None,
         n_layers: int | None = None,
     ) -> None:
+        out_features = _validate_positive_int(out_features, "out_features")
         super().__init__(
             in_features,
             out_features,

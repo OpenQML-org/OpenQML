@@ -1861,6 +1861,23 @@ class NSSParams:
     tau1: float
     tau2: float
 
+    def __post_init__(self) -> None:
+        for name in ("beta0", "beta1", "beta2", "beta3", "tau1", "tau2"):
+            val = getattr(self, name)
+            if (
+                isinstance(val, (bool, complex, np.complexfloating))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(
+                    f"NSSParams.{name} must be a finite real number; got {val!r}."
+                )
+        if float(self.tau1) <= 0.0 or float(self.tau2) <= 0.0:
+            raise ValidationError(
+                f"NSSParams.tau1 and tau2 must be strictly positive; got ({self.tau1}, "
+                f"{self.tau2})."
+            )
+
 
 @dataclass(frozen=True)
 class YieldCurveFitReport:
@@ -2015,17 +2032,41 @@ class YieldCurveTermStructureEngine:
         """
         Price a fixed-coupon bond and compute Modified Duration, Convexity, and Key-Rate DV01s.
         """
-        if not math.isfinite(maturity) or maturity <= 0.0:
+        for _name, _val in (
+            ("maturity", maturity),
+            ("face", face),
+            ("coupon_rate", coupon_rate),
+            ("bump_bp", bump_bp),
+        ):
+            if (
+                isinstance(_val, (bool, complex, np.complexfloating))
+                or not isinstance(_val, (int, float, np.number))
+                or not math.isfinite(float(_val))
+            ):
+                raise ValidationError(f"{_name} must be a finite real number; got {_val!r}.")
+        maturity_f = float(maturity)
+        face_f = float(face)
+        coupon_f = float(coupon_rate)
+        bump_bp_f = float(bump_bp)
+        if maturity_f <= 0.0:
             raise ValidationError(f"maturity must be a finite positive number; got {maturity}.")
         if not isinstance(freq, (int, np.integer)) or isinstance(freq, bool) or int(freq) < 1:
             raise ValidationError(f"freq must be an integer >= 1; got {freq}.")
+        if face_f <= 0.0:
+            raise ValidationError(f"face must be a finite positive number; got {face}.")
+        if coupon_f < 0.0:
+            raise ValidationError(
+                f"coupon_rate must be a finite non-negative number; got {coupon_rate}."
+            )
+        if bump_bp_f <= 0.0:
+            raise ValidationError(f"bump_bp must be a finite positive number; got {bump_bp}.")
         freq_i = int(freq)
-        n_cf = max(1, int(math.ceil(maturity * freq_i - 1e-12)))
-        cf_times = maturity - np.arange(n_cf - 1, -1, -1, dtype=np.float64) / float(freq_i)
-        cf_amounts = np.full(n_cf, face * coupon_rate / float(freq_i), dtype=np.float64)
+        n_cf = max(1, int(math.ceil(maturity_f * freq_i - 1e-12)))
+        cf_times = maturity_f - np.arange(n_cf - 1, -1, -1, dtype=np.float64) / float(freq_i)
+        cf_amounts = np.full(n_cf, face_f * coupon_f / float(freq_i), dtype=np.float64)
         if cf_times[0] < (1.0 / float(freq_i)) - 1e-12:
             cf_amounts[0] *= float(cf_times[0]) * float(freq_i)
-        cf_amounts[-1] += face
+        cf_amounts[-1] += face_f
 
         base_zero = self.zero_rate(cf_times, params)
         base_df = np.exp(-base_zero * cf_times)
@@ -2034,7 +2075,7 @@ class YieldCurveTermStructureEngine:
         mac_dur = float(np.sum(cf_times * cf_amounts * base_df) / pv)
         convexity = float(np.sum((cf_times**2) * cf_amounts * base_df) / pv)
 
-        bump = bump_bp * 1e-4
+        bump = bump_bp_f * 1e-4
         pv_up = float(np.sum(cf_amounts * np.exp(-(base_zero + bump) * cf_times)))
         pv_dn = float(np.sum(cf_amounts * np.exp(-(base_zero - bump) * cf_times)))
         parallel_dv01 = 0.5 * (pv_dn - pv_up)

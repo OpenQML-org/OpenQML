@@ -190,6 +190,8 @@ def twirl_observable(
 
 
 __all__ = [
+    "KoopmanVonNeumannLayer",
+    "LorentzHyperbolicLayer",
     "SymmetryKind",
     "TopologyKind",
     "equivariant_ansatz",
@@ -387,18 +389,26 @@ class KoopmanVonNeumannLayer:
             u_op = (u_svd * np.minimum(s_vals, 1.0)) @ vh_svd
 
         self.propagator_ = u_op
-        eigvals, eigvecs = np.linalg.eig(u_op)
-        self.eigenvalues_ = eigvals
-        self.eigenvectors_ = eigvecs
-
-        # Exact Hermitian generator H = (i / dt) * log(U) via eigendecomposition
         if self.unitary:
-            phases = np.angle(eigvals)
-            # U = V diag(exp(i*phases)) V^H => log(U) = V diag(i*phases) V^H => H = -V
-            # diag(phases/dt) V^H
-            h_gen = (eigvecs * (-phases / self.dt)) @ eigvecs.conj().T
+            try:
+                from scipy.linalg import schur
+
+                t_mat, q_mat = schur(u_op, output="complex")
+                eigvals = np.diag(t_mat)
+                eigvecs = q_mat
+                phases = np.angle(eigvals)
+                h_gen = (eigvecs * (-phases / self.dt)) @ eigvecs.conj().T
+            except Exception:
+                eigvals, eigvecs = np.linalg.eig(u_op)
+                phases = np.angle(eigvals)
+                h_gen = np.linalg.solve(eigvecs.T, (eigvecs * (-phases / self.dt)).T).T
+            self.eigenvalues_ = eigvals
+            self.eigenvectors_ = eigvecs
             self.generator_ = 0.5 * (h_gen + h_gen.conj().T)
         else:
+            eigvals, eigvecs = np.linalg.eig(u_op)
+            self.eigenvalues_ = eigvals
+            self.eigenvectors_ = eigvecs
             self.generator_ = None
 
         # Ridge-calibrated real linear readout from [Re(psi), Im(psi)] -> x

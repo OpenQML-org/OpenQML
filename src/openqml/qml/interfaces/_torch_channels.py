@@ -1,5 +1,7 @@
 """Trainable native CPTP channel layer with caller-owned density state."""
 
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 
@@ -24,7 +26,25 @@ class ChannelLayer(nn.Module):
         )
 
     def forward(self, rho, controls):
-        return self.plan.apply(self.weights, controls, rho, backend="torch")
+        device = self.weights.device
+        if isinstance(rho, torch.Tensor) and rho.device != device:
+            raise ValidationError("Move density state and channel parameters to the same device.")
+        if isinstance(controls, torch.Tensor) and controls.device != device:
+            raise ValidationError("Move controls and channel parameters to the same device.")
+        precision = (
+            torch.autocast(device.type, enabled=False)
+            if device.type in {"cpu", "cuda"}
+            else nullcontext()
+        )
+        with precision:
+            weights = self.weights
+            if (
+                isinstance(rho, torch.Tensor)
+                and rho.dtype in {torch.complex128, torch.float64}
+                and weights.dtype != torch.float64
+            ):
+                weights = weights.to(torch.float64)
+            return self.plan.apply(weights, controls, rho, backend="torch")
 
     def time_controls(self, times):
         return self.plan.time_controls(times, backend="torch", like=self.weights)

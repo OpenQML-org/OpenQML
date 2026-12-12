@@ -3,12 +3,140 @@
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, integer
+
+
+@lru_cache(maxsize=512)
+def _cached_pauli_action_plan(pauli_str: str) -> tuple[np.ndarray, np.ndarray]:
+    """Precompute (partner_indices, phase_signs) for P|psi> = phase_signs * psi[partner]."""
+    n = len(pauli_str)
+    dim = 1 << n
+    x_mask = 0
+    z_mask = 0
+    y_count = 0
+    for q, ch in enumerate(pauli_str):
+        bit = 1 << (n - 1 - q)
+        if ch == "X":
+            x_mask |= bit
+        elif ch == "Y":
+            x_mask |= bit
+            z_mask |= bit
+            y_count += 1
+        elif ch == "Z":
+            z_mask |= bit
+        elif ch != "I":
+            raise ValidationError(f"Invalid Pauli label {ch!r} in {pauli_str!r}.")
+    idx = np.arange(dim, dtype=np.int64)
+    partner = idx ^ x_mask if x_mask else idx
+    if z_mask:
+        bits = partner & z_mask
+        if hasattr(np, "bitwise_count"):
+            parity = np.bitwise_count(bits) & 1
+        else:
+            parity = np.zeros(dim, dtype=np.int64)
+            for b in range(n):
+                if (z_mask >> b) & 1:
+                    parity ^= (bits >> b) & 1
+        sgn = np.where(parity != 0, -1.0, 1.0)
+    else:
+        sgn = np.ones(dim, dtype=np.float64)
+    phase = (1.0j) ** (y_count & 3)
+    coeff = (phase * sgn).astype(np.complex128, copy=False)
+    partner.flags.writeable = False
+    coeff.flags.writeable = False
+    return partner, coeff
+
+
+def _pauli_action_plan(pauli_str: str) -> tuple[np.ndarray, np.ndarray]:
+    if len(pauli_str) <= 12:
+        return _cached_pauli_action_plan(pauli_str)
+    return _cached_pauli_action_plan.__wrapped__(pauli_str)
+
+
+def _fast_pauli_matrix(pauli_str: str) -> np.ndarray:
+    partner, coeff = _pauli_action_plan(pauli_str)
+    dim = partner.shape[0]
+    mat = np.zeros((dim, dim), dtype=np.complex128)
+    mat[np.arange(dim, dtype=np.int64), partner] = coeff
+    return mat
+
+
+def _can_use_fast_numpy_circuit(circuit: Circuit, param_names: tuple[str, ...]) -> bool:
+    if circuit.has_effects:
+        return False
+    return set(param_names) == set(circuit.parameters)
+
+
+def _batched_forward_states(
+    circuit: Circuit,
+    param_names: tuple[str, ...],
+    theta_batch: np.ndarray,
+) -> np.ndarray:
+    """Evaluate pure statevectors for a batch of parameter vectors (B, P) -> (B, 2^n)."""
+    from ..autodiff.adjoint import _forward
+
+    batch = np.asarray(theta_batch, dtype=np.float64)
+    if batch.ndim == 1:
+        batch = batch[None, :]
+    b_size = int(batch.shape[0])
+    bindings = {
+        name: np.ascontiguousarray(batch[:, idx], dtype=np.float64)
+        for idx, name in enumerate(param_names)
+    }
+    states = _forward(circuit, bindings, b_size)
+    phase = circuit.global_phase
+    if not (phase.op is None and not phase.terms and phase.constant == 0):
+        ph_vals = np.asarray(phase.evaluate(bindings), dtype=np.float64)
+        states = states * np.exp(1j * ph_vals)[..., None]
+    return states
+
+
+def _batched_unitaries(
+    circuit: Circuit,
+    param_names: tuple[str, ...],
+    theta_batch: np.ndarray,
+) -> np.ndarray:
+    """Evaluate circuit unitaries U(theta) for a batch (B, P) -> (B, 2^n, 2^n)."""
+    from ..autodiff.adjoint import _NUMPY_OPS
+    from ..sim.dense import _evolve_fused
+
+    batch = np.asarray(theta_batch, dtype=np.float64)
+    if batch.ndim == 1:
+        batch = batch[None, :]
+    b_size = int(batch.shape[0])
+    n_q = int(circuit.num_qubits)
+    dim = 1 << n_q
+    if b_size == 1:
+        init_state = np.eye(dim, dtype=np.complex128)
+        bindings = {name: float(batch[0, idx]) for idx, name in enumerate(param_names)}
+        evolved = _evolve_fused(
+            init_state, list(circuit.operations), bindings, n_q, _NUMPY_OPS, 256
+        )
+        phase = circuit.global_phase
+        if not (phase.op is None and not phase.terms and phase.constant == 0):
+            ph_val = float(phase.evaluate(bindings))
+            evolved = evolved * np.exp(1j * ph_val)
+        return np.ascontiguousarray(evolved.T)[None, :, :]
+
+    init_state = np.broadcast_to(
+        np.eye(dim, dtype=np.complex128)[None, :, :], (b_size, dim, dim)
+    ).copy()
+    bindings = {
+        name: np.ascontiguousarray(batch[:, idx], dtype=np.float64)[:, None]
+        for idx, name in enumerate(param_names)
+    }
+    evolved = _evolve_fused(init_state, list(circuit.operations), bindings, n_q, _NUMPY_OPS, 256)
+    phase = circuit.global_phase
+    if not (phase.op is None and not phase.terms and phase.constant == 0):
+        ph_vals = np.asarray(phase.evaluate(bindings), dtype=np.float64)
+        evolved = evolved * np.exp(1j * ph_vals)[..., None]
+    return np.ascontiguousarray(evolved.swapaxes(-1, -2))
 
 
 def select_network_input(batch, input_features, selector=None):
@@ -203,16 +331,29 @@ class QuantumNaturalSPSA:
         self.regularization = float(regularization)
         self.resamplings = int(resamplings)
         self.seed = int(seed)
+        self._fast_path = _can_use_fast_numpy_circuit(self.circuit, self.parameters)
+
+    def _expectation_from_states(self, states: np.ndarray) -> np.ndarray:
+        from ..autodiff.adjoint import _NUMPY_OPS
+        from ..ir.observables import PauliString
+        from ..sim.dense import _expectation_from_state
+
+        obs = PauliString(self.observable) if isinstance(self.observable, str) else self.observable
+        vals = _expectation_from_state(states, obs, int(self.circuit.num_qubits), _NUMPY_OPS)
+        return np.asarray(vals, dtype=np.float64).reshape(-1)
 
     def _state(self, theta):
-        import numpy as np
-
+        if self._fast_path:
+            return _batched_forward_states(self.circuit, self.parameters, theta)[0]
         from ..sim.dense import statevector
 
         bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         return np.asarray(statevector(self.circuit.bind(bind)), dtype=np.complex128).reshape(-1)
 
     def _energy(self, theta) -> float:
+        if self._fast_path:
+            st = _batched_forward_states(self.circuit, self.parameters, theta)
+            return float(self._expectation_from_states(st)[0])
         from ..sim.dense import expectation
 
         bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
@@ -220,17 +361,46 @@ class QuantumNaturalSPSA:
 
     def estimate_metric_sample(self, theta, rng) -> tuple[Any, int]:
         """Return one unbiased O(1)-cost 2-SPSA Fubini-Study metric estimate (4 fidelity evals)."""
-        import numpy as np
-
         p_dim = len(self.parameters)
         eps = self.perturbation
-        psi0 = self._state(theta)
+        rad = np.array([-1.0, 1.0])
         g_acc = np.zeros((p_dim, p_dim), dtype=np.float64)
-        fid_evals = 0
+        n_res = self.resamplings
+        fid_evals = 4 * n_res
+        scale = -1.0 / (4.0 * eps * eps)
 
-        for _ in range(self.resamplings):
-            d1 = rng.choice(np.array([-1.0, 1.0]), size=p_dim)
-            d2 = rng.choice(np.array([-1.0, 1.0]), size=p_dim)
+        if self._fast_path and type(self)._state is QuantumNaturalSPSA._state:
+            batch = np.empty((1 + 4 * n_res, p_dim), dtype=np.float64)
+            batch[0] = theta
+            d1_list = np.empty((n_res, p_dim), dtype=np.float64)
+            d2_list = np.empty((n_res, p_dim), dtype=np.float64)
+            for r in range(n_res):
+                d1 = rng.choice(rad, size=p_dim)
+                d2 = rng.choice(rad, size=p_dim)
+                d1_list[r] = d1
+                d2_list[r] = d2
+                e1 = eps * d1
+                e2 = eps * d2
+                base = 1 + 4 * r
+                batch[base] = theta + e1 + e2
+                batch[base + 1] = theta + e1
+                batch[base + 2] = theta - e1 + e2
+                batch[base + 3] = theta - e1
+            states = _batched_forward_states(self.circuit, self.parameters, batch)
+            ov = states[1:] @ states[0].conj()
+            fids = ov.real * ov.real + ov.imag * ov.imag
+            for r in range(n_res):
+                base = 4 * r
+                delta_f = (fids[base] - fids[base + 1]) - (fids[base + 2] - fids[base + 3])
+                d1 = d1_list[r]
+                d2 = d2_list[r]
+                g_acc += (scale * delta_f * 0.5) * (np.outer(d1, d2) + np.outer(d2, d1))
+            return g_acc / float(n_res), fid_evals
+
+        psi0 = self._state(theta)
+        for _ in range(n_res):
+            d1 = rng.choice(rad, size=p_dim)
+            d2 = rng.choice(rad, size=p_dim)
 
             def _fid(th_vec):
                 ov = complex(np.vdot(psi0, self._state(th_vec)))
@@ -240,18 +410,15 @@ class QuantumNaturalSPSA:
             f_p0 = _fid(theta + eps * d1)
             f_mp = _fid(theta - eps * d1 + eps * d2)
             f_m0 = _fid(theta - eps * d1)
-            fid_evals += 4
 
             delta_f = (f_pp - f_p0) - (f_mp - f_m0)
             outer_sym = 0.5 * (np.outer(d1, d2) + np.outer(d2, d1))
-            g_acc += -(delta_f / (4.0 * eps * eps)) * outer_sym
+            g_acc += (scale * delta_f) * outer_sym
 
-        return g_acc / float(self.resamplings), fid_evals
+        return g_acc / float(n_res), fid_evals
 
     def minimize(self, init_params, *, steps: int = 30) -> QNSPSAResult:
         """Minimize <psi(theta)|O|psi(theta)> via QN-SPSA for ``steps`` iterations."""
-        import numpy as np
-
         integer(steps, "steps", 1)
         theta = np.asarray(init_params, dtype=np.float64).reshape(-1).copy()
         p_dim = len(self.parameters)
@@ -261,33 +428,92 @@ class QuantumNaturalSPSA:
         rng = np.random.default_rng(self.seed)
         eps = self.perturbation
         reg = self.regularization
+        rad = np.array([-1.0, 1.0])
         g_bar = np.eye(p_dim, dtype=np.float64)
-        init_loss = self._energy(theta)
+        use_fused = (
+            self._fast_path
+            and type(self)._state is QuantumNaturalSPSA._state
+            and type(self)._energy is QuantumNaturalSPSA._energy
+            and type(self).estimate_metric_sample is QuantumNaturalSPSA.estimate_metric_sample
+        )
+
+        if use_fused:
+            psi_cur = _batched_forward_states(self.circuit, self.parameters, theta)
+            init_loss = float(self._expectation_from_states(psi_cur)[0])
+            psi0 = psi_cur[0]
+        else:
+            init_loss = self._energy(theta)
+            psi0 = None
+
         history = [init_loss]
         energy_evals = 1
         fid_evals = 0
         best_theta = theta.copy()
         best_loss = init_loss
+        n_res = self.resamplings
+        scale_fid = -0.5 / (4.0 * eps * eps)
+        inv_2eps = 1.0 / (2.0 * eps)
+
+        if use_fused:
+            batch_buf = np.empty((2 + 4 * n_res, p_dim), dtype=np.float64)
+            d1_buf = np.empty((n_res, p_dim), dtype=np.float64)
+            d2_buf = np.empty((n_res, p_dim), dtype=np.float64)
+            g_acc = np.empty((p_dim, p_dim), dtype=np.float64)
 
         for k in range(1, int(steps) + 1):
-            # 1. O(1) SPSA energy gradient (2 energy evals)
-            delta = rng.choice(np.array([-1.0, 1.0]), size=p_dim)
-            e_plus = self._energy(theta + eps * delta)
-            e_minus = self._energy(theta - eps * delta)
-            energy_evals += 2
-            g_hat = ((e_plus - e_minus) / (2.0 * eps)) * delta
+            delta = rng.choice(rad, size=p_dim)
+            if use_fused:
+                e_delta = eps * delta
+                batch_buf[0] = theta + e_delta
+                batch_buf[1] = theta - e_delta
+                for r in range(n_res):
+                    d1 = rng.choice(rad, size=p_dim)
+                    d2 = rng.choice(rad, size=p_dim)
+                    d1_buf[r] = d1
+                    d2_buf[r] = d2
+                    e1 = eps * d1
+                    e2 = eps * d2
+                    base = 2 + 4 * r
+                    batch_buf[base] = theta + e1 + e2
+                    batch_buf[base + 1] = theta + e1
+                    batch_buf[base + 2] = theta - e1 + e2
+                    batch_buf[base + 3] = theta - e1
+                states = _batched_forward_states(self.circuit, self.parameters, batch_buf)
+                e_pm = self._expectation_from_states(states[:2])
+                energy_evals += 2
+                g_hat = ((float(e_pm[0]) - float(e_pm[1])) * inv_2eps) * delta
 
-            # 2. O(1) 2-SPSA Fubini-Study metric update (4 * resamplings fidelity evals)
-            m_sample, n_fid = self.estimate_metric_sample(theta, rng)
-            fid_evals += n_fid
+                ov = states[2:] @ psi0.conj()
+                fids = ov.real * ov.real + ov.imag * ov.imag
+                fid_evals += 4 * n_res
+                g_acc.fill(0.0)
+                for r in range(n_res):
+                    base = 4 * r
+                    delta_f = (fids[base] - fids[base + 1]) - (fids[base + 2] - fids[base + 3])
+                    d1 = d1_buf[r]
+                    d2 = d2_buf[r]
+                    g_acc += (scale_fid * delta_f) * (np.outer(d1, d2) + np.outer(d2, d1))
+                m_sample = g_acc / float(n_res)
+            else:
+                e_plus = self._energy(theta + eps * delta)
+                e_minus = self._energy(theta - eps * delta)
+                energy_evals += 2
+                g_hat = ((e_plus - e_minus) * inv_2eps) * delta
+                m_sample, n_fid = self.estimate_metric_sample(theta, rng)
+                fid_evals += n_fid
+
             g_bar = (float(k) / float(k + 1)) * g_bar + (1.0 / float(k + 1)) * m_sample
             g_sym = 0.5 * (g_bar + g_bar.T)
             evals, evecs = np.linalg.eigh(g_sym)
-            g_spd = (evecs * (np.abs(evals) + reg)) @ evecs.T
-
-            step_dir = np.linalg.solve(g_spd, g_hat)
+            step_dir = evecs @ ((evecs.T @ g_hat) / (np.abs(evals) + reg))
             theta = theta - self.lr * step_dir
-            cur_loss = self._energy(theta)
+
+            if use_fused:
+                psi_cur = _batched_forward_states(self.circuit, self.parameters, theta)
+                cur_loss = float(self._expectation_from_states(psi_cur)[0])
+                psi0 = psi_cur[0]
+            else:
+                cur_loss = self._energy(theta)
             energy_evals += 1
             history.append(cur_loss)
             if cur_loss < best_loss:
@@ -364,30 +590,62 @@ class VariationalQITE:
         self.max_bond_dimension = int(max_bond_dimension)
         self.regularization = float(regularization)
         self.integrator = integrator
+        self._metric_plan = None
+        self._adjoint_plan = None
+        self._fast_dense = self.backend == "dense" and _can_use_fast_numpy_circuit(
+            self.circuit, self.parameters
+        )
+        self._unit_cotangent_1d = np.array([1.0], dtype=np.float64)
+        self._unit_cotangent_2d = np.array([[1.0]], dtype=np.float64)
+
+    def _ensure_dense_plans(self):
+        if self._metric_plan is None or self._adjoint_plan is None:
+            from ..autodiff.adjoint import AdjointPlan
+            from ..autodiff.geometry import quantum_metric
+
+            self._metric_plan = quantum_metric(self.circuit, parameters=self.parameters)
+            self._adjoint_plan = AdjointPlan(
+                self.circuit, (self.observable,), parameters=self.parameters
+            )
+        return self._metric_plan, self._adjoint_plan
 
     def _energy(self, theta) -> float:
-        import numpy as np
-
-        bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         if self.backend == "mps":
             from ..sim._mps import mps_adjoint_vjp
 
+            bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
             vals, _, _, _ = mps_adjoint_vjp(
                 self.circuit,
                 (self.observable,),
                 bind,
-                np.array([1.0], dtype=np.float64),
+                self._unit_cotangent_1d,
                 self.parameters,
                 max_bond_dimension=self.max_bond_dimension,
             )
             return float(np.asarray(vals, dtype=np.float64).reshape(-1)[0])
+        if self._fast_dense:
+            from ..autodiff.adjoint import _NUMPY_OPS
+            from ..ir.observables import PauliString
+            from ..sim.dense import _expectation_from_state
+
+            st = _batched_forward_states(self.circuit, self.parameters, theta)
+            obs = (
+                PauliString(self.observable)
+                if isinstance(self.observable, str)
+                else self.observable
+            )
+            return float(
+                np.asarray(
+                    _expectation_from_state(st, obs, int(self.circuit.num_qubits), _NUMPY_OPS),
+                    dtype=np.float64,
+                ).reshape(-1)[0]
+            )
         from ..sim.dense import expectation
 
+        bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         return float(expectation(self.circuit, self.observable, bind))
 
     def _metric_and_grad(self, theta):
-        import numpy as np
-
         bind = {name: float(v) for name, v in zip(self.parameters, theta, strict=False)}
         if self.backend == "mps":
             from ..sim._mps import mps_adjoint_vjp, mps_fubini_study_metric
@@ -402,25 +660,19 @@ class VariationalQITE:
                 self.circuit,
                 (self.observable,),
                 bind,
-                np.array([1.0], dtype=np.float64),
+                self._unit_cotangent_1d,
                 self.parameters,
                 max_bond_dimension=self.max_bond_dimension,
             )
             return g_fs, np.asarray(grad_arr, dtype=np.float64).reshape(-1)
 
-        from ..autodiff.adjoint import AdjointPlan
-        from ..autodiff.geometry import quantum_metric
-
-        g_fs = np.asarray(
-            quantum_metric(self.circuit, parameters=self.parameters).matrix(bind), dtype=np.float64
-        )
+        metric_plan, adjoint_plan = self._ensure_dense_plans()
+        g_fs = np.asarray(metric_plan.matrix(bind), dtype=np.float64)
         col_bind = {
             name: np.array([float(v)], dtype=np.float64)
             for name, v in zip(self.parameters, theta, strict=False)
         }
-        g_out = AdjointPlan(self.circuit, (self.observable,)).vjp(
-            col_bind, np.array([[1.0]], dtype=np.float64), parameters=self.parameters
-        )
+        g_out = adjoint_plan.vjp(col_bind, self._unit_cotangent_2d, parameters=self.parameters)
         if isinstance(g_out, Mapping):
             grad = np.array(
                 [float(np.asarray(g_out[name]).reshape(-1)[0]) for name in self.parameters],
@@ -431,12 +683,9 @@ class VariationalQITE:
         return g_fs, grad
 
     def _velocity(self, theta):
-        import numpy as np
-
         g_fs, grad = self._metric_and_grad(theta)
-        a_mat = 0.5 * (g_fs + g_fs.T) + self.regularization * np.eye(
-            len(self.parameters), dtype=np.float64
-        )
+        a_mat = 0.5 * (g_fs + g_fs.T)
+        a_mat.flat[:: len(self.parameters) + 1] += self.regularization
         c_vec = -0.5 * grad
         return np.linalg.solve(a_mat, c_vec), g_fs
 
@@ -542,22 +791,9 @@ class QuantumKrylovSolver:
 
     @staticmethod
     def _pauli_matrix(pauli_str: str):
-        import numpy as np
-
-        mats = {
-            "I": np.eye(2, dtype=np.complex128),
-            "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-            "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
-            "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-        }
-        out = np.array([[1.0]], dtype=np.complex128)
-        for ch in pauli_str:
-            out = np.kron(out, mats[ch])
-        return out
+        return _fast_pauli_matrix(pauli_str)
 
     def _hamiltonian_terms_and_matrix(self, num_qubits: int):
-        import numpy as np
-
         from ..ir.observables import Hamiltonian, PauliString
 
         h = self.hamiltonian
@@ -576,13 +812,15 @@ class QuantumKrylovSolver:
                 "hamiltonian must be a Hamiltonian, PauliString, or Hermitian ndarray."
             )
         dim = 1 << num_qubits
+        idx = np.arange(dim, dtype=np.int64)
         h_mat = np.zeros((dim, dim), dtype=np.complex128)
         for coeff, pstr in terms:
             if len(pstr) != num_qubits:
                 raise ValidationError(
                     f"Pauli term {pstr!r} width does not match num_qubits={num_qubits}."
                 )
-            h_mat += coeff * self._pauli_matrix(pstr)
+            partner, p_coeff = _pauli_action_plan(pstr)
+            h_mat[idx, partner] += coeff * p_coeff
         return terms, 0.5 * (h_mat + h_mat.conj().T)
 
     @staticmethod
@@ -590,31 +828,8 @@ class QuantumKrylovSolver:
         """Apply exp(-i * angle * P) |state> = cos(angle)|state> - i sin(angle) P|state> in
         O(2^n).
         """
-        import numpy as np
-
-        n = len(pauli_str)
-        dim = 1 << n
-        x_mask = 0
-        z_mask = 0
-        y_count = 0
-        for q, ch in enumerate(pauli_str):
-            bit = 1 << (n - 1 - q)
-            if ch in ("X", "Y"):
-                x_mask |= bit
-            if ch in ("Z", "Y"):
-                z_mask |= bit
-            if ch == "Y":
-                y_count += 1
-        idx = np.arange(dim, dtype=np.int64)
-        partner = idx ^ x_mask
-        # Parity of (partner & z_mask) for P|partner> -> |idx>
-        bits = partner & z_mask
-        parity = np.zeros(dim, dtype=np.int64)
-        for b in range(n):
-            parity ^= (bits >> b) & 1
-        sgn = np.where(parity != 0, -1.0, 1.0)
-        phase = (1.0j) ** (y_count & 3)
-        p_state = (phase * sgn) * state[partner]
+        partner, coeff = _pauli_action_plan(pauli_str)
+        p_state = coeff * state[partner]
         return math.cos(angle) * state - 1.0j * math.sin(angle) * p_state
 
     def solve(self, initial_state_or_circuit, *, bindings=None) -> QuantumKrylovResult:
@@ -651,24 +866,35 @@ class QuantumKrylovSolver:
         basis[0] = psi0
 
         if self.evolution == "trotter" and terms is not None:
-            # 2nd-order symmetric Suzuki-Trotter step U_2(dt)
+            # 2nd-order symmetric Suzuki-Trotter step U_2(dt) with precompiled Pauli plans
             sub_dt = self.dt / float(self.trotter_steps)
+            compiled_fwd = [
+                (
+                    math.cos(0.5 * coeff * sub_dt),
+                    -1.0j * math.sin(0.5 * coeff * sub_dt) * p_coeff,
+                    partner,
+                )
+                for coeff, pstr in terms
+                for partner, p_coeff in (_pauli_action_plan(pstr),)
+            ]
+            compiled_rev = compiled_fwd[::-1]
             cur = psi0.copy()
             for k in range(1, d_k):
                 for _ in range(self.trotter_steps):
-                    for coeff, pstr in terms:
-                        cur = self._apply_pauli_exp(cur, pstr, 0.5 * coeff * sub_dt)
-                    for coeff, pstr in reversed(terms):
-                        cur = self._apply_pauli_exp(cur, pstr, 0.5 * coeff * sub_dt)
+                    for c_ang, is_coeff, partner in compiled_fwd:
+                        cur = c_ang * cur + is_coeff * cur[partner]
+                    for c_ang, is_coeff, partner in compiled_rev:
+                        cur = c_ang * cur + is_coeff * cur[partner]
                 cur /= float(np.linalg.norm(cur))
                 basis[k] = cur
         else:
             # Exact unitary propagator U(dt) = V diag(exp(-i E dt)) V^dag
             w_h, v_h = np.linalg.eigh(h_mat)
             c0 = v_h.conj().T @ psi0
-            for k in range(1, d_k):
-                phases = np.exp(-1.0j * w_h * (float(k) * self.dt))
-                basis[k] = v_h @ (phases * c0)
+            if d_k > 1:
+                ks = np.arange(1, d_k, dtype=np.float64) * self.dt
+                phases = np.exp(-1.0j * np.outer(w_h, ks))
+                basis[1:] = (v_h @ (phases * c0[:, None])).T
 
         # Overlap Gram matrix S_jk = <phi_j|phi_k> and projected Hamiltonian H_jk = <phi_j|H|phi_k>
         s_mat = basis.conj() @ basis.T
@@ -772,8 +998,6 @@ class QuantumThermalizer:
             )
 
     def _hamiltonian_matrix(self):
-        import numpy as np
-
         from ..ir.observables import Hamiltonian, PauliString
 
         n_q = int(self.circuit.num_qubits)
@@ -790,14 +1014,16 @@ class QuantumThermalizer:
                 "hamiltonian must be a Hamiltonian, PauliString, or Hermitian ndarray."
             )
         dim = 1 << n_q
+        idx = np.arange(dim, dtype=np.int64)
         h_mat = np.zeros((dim, dim), dtype=np.complex128)
         for coeff, pstr in terms:
-            h_mat += coeff * QuantumKrylovSolver._pauli_matrix(pstr)
+            partner, p_coeff = _pauli_action_plan(pstr)
+            h_mat[idx, partner] += coeff * p_coeff
         return 0.5 * (h_mat + h_mat.conj().T)
 
     def _unitary(self, theta):
-        import numpy as np
-
+        if _can_use_fast_numpy_circuit(self.circuit, self.parameters):
+            return _batched_unitaries(self.circuit, self.parameters, theta)[0]
         from ..sim.dense import statevector
 
         n_q = int(self.circuit.num_qubits)
@@ -816,19 +1042,18 @@ class QuantumThermalizer:
         return u_mat
 
     @staticmethod
-    def _latent_probs_and_entropy(phi):
-        import numpy as np
-
+    def _latent_probs_and_entropy(phi, *, _bit_masks=None):
         phi_c = np.clip(phi, -20.0, 20.0)
         p_q = 1.0 / (1.0 + np.exp(-phi_c))
         n_q = len(phi_c)
         dim = 1 << n_q
+        if _bit_masks is None:
+            idx = np.arange(dim)
+            _bit_masks = [((idx & (1 << (n_q - 1 - q))) != 0) for q in range(n_q)]
         # Product distribution P(x) = prod_q (p_q if x_q==1 else 1-p_q)
         p_x = np.ones(dim, dtype=np.float64)
         for q in range(n_q):
-            bit = 1 << (n_q - 1 - q)
-            mask = (np.arange(dim) & bit) != 0
-            p_x *= np.where(mask, p_q[q], 1.0 - p_q[q])
+            p_x *= np.where(_bit_masks[q], p_q[q], 1.0 - p_q[q])
         p_safe = np.clip(p_q, 1e-15, 1.0 - 1e-15)
         entropy = float(-np.sum(p_safe * np.log(p_safe) + (1.0 - p_safe) * np.log(1.0 - p_safe)))
         return p_q, p_x, entropy
@@ -886,61 +1111,87 @@ class QuantumThermalizer:
         exact_fe = float(e_shift - (1.0 / self.beta) * math.log(z_part))
         rho_gibbs = (h_evecs * (boltz / z_part)[None, :]) @ h_evecs.conj().T
 
+        dim = 1 << n_q
+        idx_dim = np.arange(dim)
+        bit_masks = [((idx_dim & (1 << (n_q - 1 - q))) != 0) for q in range(n_q)]
+        bit_masks_f = np.stack([m.astype(np.float64) for m in bit_masks], axis=0)  # (n_q, dim)
+        inv_beta = 1.0 / self.beta
+        use_batched = (
+            _can_use_fast_numpy_circuit(self.circuit, self.parameters)
+            and type(self)._unitary is QuantumThermalizer._unitary
+        )
+
         def _eval(th, ph):
             u = self._unitary(th)
-            p_q, p_x, ent = self._latent_probs_and_entropy(ph)
+            p_q, p_x, ent = self._latent_probs_and_entropy(ph, _bit_masks=bit_masks)
             diag_e = np.real(np.sum(u.conj() * (h_mat @ u), axis=0))
             en = float(np.dot(p_x, diag_e))
-            fe = en - ent / self.beta
+            fe = en - ent * inv_beta
             return fe, en, ent, u, p_q, p_x, diag_e
 
         # Adam state over concatenated (theta, phi)
         n_tot = n_p + n_q
         m_v = np.zeros(n_tot, dtype=np.float64)
         v_v = np.zeros(n_tot, dtype=np.float64)
+        g_all = np.empty(n_tot, dtype=np.float64)
         b1, b2, eps_adam = 0.9, 0.999, 1e-8
         eps_fd = 1e-5
+        inv_2eps = 1.0 / (2.0 * eps_fd)
+        lr_f = float(lr)
         history = []
 
+        if use_batched:
+            theta_batch = np.empty((1 + 2 * n_p, n_p), dtype=np.float64)
+            p_idx = np.arange(n_p)
+            plus_rows = np.arange(1, 1 + 2 * n_p, 2)
+            minus_rows = np.arange(2, 1 + 2 * n_p, 2)
+
         for step in range(1, int(steps) + 1):
-            fe, en, ent, u, p_q, p_x, diag_e = _eval(theta, phi)
-            history.append(fe)
+            if use_batched:
+                theta_batch[:] = theta[None, :]
+                theta_batch[plus_rows, p_idx] += eps_fd
+                theta_batch[minus_rows, p_idx] -= eps_fd
+                u_all = _batched_unitaries(self.circuit, self.parameters, theta_batch)
+                hu_all = np.matmul(h_mat, u_all)
+                diag_all = np.real(np.sum(u_all.conj() * hu_all, axis=1))  # (1 + 2*n_p, dim)
+                p_q, p_x, ent = self._latent_probs_and_entropy(phi, _bit_masks=bit_masks)
+                diag_e = diag_all[0]
+                en = float(np.dot(p_x, diag_e))
+                fe = en - ent * inv_beta
+                history.append(fe)
 
-            # Exact analytic gradient wrt phi_q:
-            # d/dphi_q [ sum_x P(x) E_x ] = p_q*(1-p_q) * (E[E_x | x_q=1] - E[E_x | x_q=0])
-            # d/dphi_q [ -S / beta ] = +phi_q * p_q * (1 - p_q) / beta
-            g_phi = np.empty(n_q, dtype=np.float64)
-            dim = 1 << n_q
-            idx = np.arange(dim)
-            for q in range(n_q):
-                bit = 1 << (n_q - 1 - q)
-                m1 = (idx & bit) != 0
-                pq = float(np.clip(p_q[q], 1e-12, 1.0 - 1e-12))
-                e1 = float(np.sum(p_x[m1] * diag_e[m1])) / pq
-                e0 = float(np.sum(p_x[~m1] * diag_e[~m1])) / (1.0 - pq)
-                g_phi[q] = (
-                    pq * (1.0 - pq) * ((e1 - e0) + float(np.clip(phi[q], -20.0, 20.0)) / self.beta)
-                )
+                energies_fd = diag_all[1:] @ p_x
+                g_all[:n_p] = (energies_fd[0::2] - energies_fd[1::2]) * inv_2eps
+            else:
+                fe, en, ent, u, p_q, p_x, diag_e = _eval(theta, phi)
+                history.append(fe)
+                for i in range(n_p):
+                    tp = theta.copy()
+                    tp[i] += eps_fd
+                    tm = theta.copy()
+                    tm[i] -= eps_fd
+                    up = self._unitary(tp)
+                    um = self._unitary(tm)
+                    ep = float(np.dot(p_x, np.real(np.sum(up.conj() * (h_mat @ up), axis=0))))
+                    em = float(np.dot(p_x, np.real(np.sum(um.conj() * (h_mat @ um), axis=0))))
+                    g_all[i] = (ep - em) * inv_2eps
 
-            # Central finite-difference gradient wrt theta
-            g_theta = np.empty(n_p, dtype=np.float64)
-            for i in range(n_p):
-                tp = theta.copy()
-                tp[i] += eps_fd
-                tm = theta.copy()
-                tm[i] -= eps_fd
-                up = self._unitary(tp)
-                um = self._unitary(tm)
-                ep = float(np.dot(p_x, np.real(np.sum(up.conj() * (h_mat @ up), axis=0))))
-                em = float(np.dot(p_x, np.real(np.sum(um.conj() * (h_mat @ um), axis=0))))
-                g_theta[i] = (ep - em) / (2.0 * eps_fd)
+            # Exact analytic gradient wrt phi_q
+            weighted = p_x * diag_e
+            sum_e1 = bit_masks_f @ weighted
+            sum_e0 = en - sum_e1
+            pq_c = np.clip(p_q, 1e-12, 1.0 - 1e-12)
+            e1 = sum_e1 / pq_c
+            e0 = sum_e0 / (1.0 - pq_c)
+            g_all[n_p:] = pq_c * (1.0 - pq_c) * ((e1 - e0) + np.clip(phi, -20.0, 20.0) * inv_beta)
 
-            g_all = np.concatenate([g_theta, g_phi])
-            m_v = b1 * m_v + (1.0 - b1) * g_all
-            v_v = b2 * v_v + (1.0 - b2) * (g_all * g_all)
-            m_hat = m_v / (1.0 - b1**step)
-            v_hat = v_v / (1.0 - b2**step)
-            upd = float(lr) * m_hat / (np.sqrt(v_hat) + eps_adam)
+            m_v *= b1
+            m_v += (1.0 - b1) * g_all
+            v_v *= b2
+            v_v += (1.0 - b2) * (g_all * g_all)
+            step_scale = lr_f / (1.0 - b1**step)
+            v_corr = 1.0 / math.sqrt(1.0 - b2**step)
+            upd = step_scale * m_v / (np.sqrt(v_v) * v_corr + eps_adam)
             theta -= upd[:n_p]
             phi -= upd[n_p:]
 
@@ -1054,12 +1305,7 @@ class VariationalQuantumDeflation:
                 "hamiltonian must be a PauliString, Hamiltonian, SparseHamiltonian, or ndarray."
             )
 
-        pauli_mats = {
-            "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
-            "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-            "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
-            "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-        }
+        idx = np.arange(dim, dtype=np.int64)
         h = np.zeros((dim, dim), dtype=np.complex128)
         for term in _pauli_terms(self.hamiltonian):
             if isinstance(term, PauliString):
@@ -1078,15 +1324,14 @@ class VariationalQuantumDeflation:
             site_map = dict(_pauli_sites(term))
             if any(q < 0 or q >= n_q for q in site_map):
                 raise ValidationError(f"Pauli term acts on qubit index outside [0, {n_q - 1}].")
-            mat = np.array([[1.0]], dtype=np.complex128)
-            for q in range(n_q):
-                mat = np.kron(mat, pauli_mats[site_map.get(q, "I")])
-            h += coeff * mat
+            pstr = "".join(site_map.get(q, "I") for q in range(n_q))
+            partner, p_coeff = _pauli_action_plan(pstr)
+            h[idx, partner] += coeff * p_coeff
         return 0.5 * (h + h.conj().T)
 
     def _statevector(self, theta):
-        import numpy as np
-
+        if _can_use_fast_numpy_circuit(self.circuit, self.parameters):
+            return _batched_forward_states(self.circuit, self.parameters, theta)[0]
         from ..sim.dense import statevector as _dense_sv
 
         bind = {name: float(val) for name, val in zip(self.parameters, theta, strict=False)}
@@ -1138,7 +1383,19 @@ class VariationalQuantumDeflation:
         all_histories: list[tuple[float, ...]] = []
 
         eps_fd = 1e-6
+        inv_2eps = 1.0 / (2.0 * eps_fd)
         b1, b2, eps_adam = 0.9, 0.999, 1e-8
+        lr_f = float(lr)
+        use_batched = (
+            _can_use_fast_numpy_circuit(self.circuit, self.parameters)
+            and type(self)._statevector is VariationalQuantumDeflation._statevector
+        )
+        h_mat_t = np.ascontiguousarray(h_mat.T)
+        if use_batched:
+            theta_batch = np.empty((1 + 2 * n_p, n_p), dtype=np.float64)
+            p_idx = np.arange(n_p)
+            plus_rows = np.arange(1, 1 + 2 * n_p, 2)
+            minus_rows = np.arange(2, 1 + 2 * n_p, 2)
 
         for _k in range(self.num_states):
             best_loss = float("inf")
@@ -1146,6 +1403,25 @@ class VariationalQuantumDeflation:
             best_sv = None
             best_energy = float("inf")
             best_hist: list[float] = []
+            prev_conj_t = (
+                np.ascontiguousarray(np.stack(found_states, axis=0).conj().T)
+                if found_states
+                else None
+            )
+            beta_vec = (
+                np.asarray(beta_tuple[: len(found_states)], dtype=np.float64)
+                if found_states
+                else None
+            )
+
+            def _loss_and_energy(th_vec, prev_conj_t=prev_conj_t, beta_vec=beta_vec):
+                sv = self._statevector(th_vec)
+                en = float(np.real(np.vdot(sv, h_mat @ sv)))
+                pen = 0.0
+                if prev_conj_t is not None:
+                    ov = sv @ prev_conj_t
+                    pen = float(np.dot(ov.real * ov.real + ov.imag * ov.imag, beta_vec))
+                return en + pen, en, sv
 
             for _ in range(n_restarts):
                 theta = rng.uniform(-math.pi, math.pi, size=n_p).astype(np.float64)
@@ -1153,38 +1429,43 @@ class VariationalQuantumDeflation:
                 v_v = np.zeros(n_p, dtype=np.float64)
                 hist: list[float] = []
 
-                def _loss_and_energy(th_vec):
-                    sv = self._statevector(th_vec)
-                    en = float(np.real(np.vdot(sv, h_mat @ sv)))
-                    pen = 0.0
-                    for j, prev_sv in enumerate(found_states):
-                        ov = np.vdot(prev_sv, sv)
-                        pen += beta_tuple[j] * float(ov.real * ov.real + ov.imag * ov.imag)
-                    return en + pen, en, sv
-
                 for step in range(1, n_steps + 1):
-                    loss_val, _, _ = _loss_and_energy(theta)
-                    hist.append(loss_val)
+                    if use_batched:
+                        theta_batch[:] = theta[None, :]
+                        theta_batch[plus_rows, p_idx] += eps_fd
+                        theta_batch[minus_rows, p_idx] -= eps_fd
+                        svs = _batched_forward_states(self.circuit, self.parameters, theta_batch)
+                        h_svs = svs @ h_mat_t
+                        losses = np.real(np.sum(svs.conj() * h_svs, axis=1))
+                        if prev_conj_t is not None:
+                            ov = svs @ prev_conj_t
+                            losses += (ov.real * ov.real + ov.imag * ov.imag) @ beta_vec
+                        hist.append(float(losses[0]))
+                        grad = (losses[1::2] - losses[2::2]) * inv_2eps
+                    else:
+                        loss_val, _, _ = _loss_and_energy(theta)
+                        hist.append(loss_val)
+                        grad = np.empty(n_p, dtype=np.float64)
+                        for i in range(n_p):
+                            tp = theta.copy()
+                            tp[i] += eps_fd
+                            tm = theta.copy()
+                            tm[i] -= eps_fd
+                            lp, _, _ = _loss_and_energy(tp)
+                            lm, _, _ = _loss_and_energy(tm)
+                            grad[i] = (lp - lm) * inv_2eps
 
-                    grad = np.empty(n_p, dtype=np.float64)
-                    for i in range(n_p):
-                        tp = theta.copy()
-                        tp[i] += eps_fd
-                        tm = theta.copy()
-                        tm[i] -= eps_fd
-                        lp, _, _ = _loss_and_energy(tp)
-                        lm, _, _ = _loss_and_energy(tm)
-                        grad[i] = (lp - lm) / (2.0 * eps_fd)
-
-                    m_v = b1 * m_v + (1.0 - b1) * grad
-                    v_v = b2 * v_v + (1.0 - b2) * (grad * grad)
-                    m_hat = m_v / (1.0 - b1**step)
-                    v_hat = v_v / (1.0 - b2**step)
+                    m_v *= b1
+                    m_v += (1.0 - b1) * grad
+                    v_v *= b2
+                    v_v += (1.0 - b2) * (grad * grad)
                     # Cosine annealing for tight final convergence
-                    lr_t = float(lr) * (
+                    lr_t = lr_f * (
                         0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps))
                     )
-                    theta -= lr_t * m_hat / (np.sqrt(v_hat) + eps_adam)
+                    step_scale = lr_t / (1.0 - b1**step)
+                    v_corr = 1.0 / math.sqrt(1.0 - b2**step)
+                    theta -= step_scale * m_v / (np.sqrt(v_v) * v_corr + eps_adam)
 
                 final_loss, final_en, final_sv = _loss_and_energy(theta)
                 hist.append(final_loss)
@@ -1311,24 +1592,9 @@ class QuantumSubspaceExpansion:
                 )
 
     def _pauli_matrix(self, word: str):
-        import numpy as np
-
-        pauli_mats = {
-            "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
-            "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-            "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
-            "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-        }
-        mat = np.array([[1.0]], dtype=np.complex128)
-        for ch in word:
-            if ch not in pauli_mats:
-                raise ValidationError(f"Invalid Pauli label {ch!r} in excitation {word!r}.")
-            mat = np.kron(mat, pauli_mats[ch])
-        return mat
+        return _fast_pauli_matrix(word)
 
     def _hamiltonian_matrix(self):
-        import numpy as np
-
         from ..ir.observables import (
             Hamiltonian,
             PauliString,
@@ -1352,13 +1618,15 @@ class QuantumSubspaceExpansion:
             raise ValidationError(
                 "hamiltonian must be a PauliString, Hamiltonian, SparseHamiltonian, or ndarray."
             )
+        idx = np.arange(dim, dtype=np.int64)
         h = np.zeros((dim, dim), dtype=np.complex128)
         for term in _pauli_terms(self.hamiltonian):
             coeff = float(getattr(term, "coefficient", getattr(term, "coeff", 1.0)))
             word = ["I"] * self.num_qubits
             for q, lbl in _pauli_sites(term):
                 word[q] = lbl
-            h += coeff * self._pauli_matrix("".join(word))
+            partner, p_coeff = _pauli_action_plan("".join(word))
+            h[idx, partner] += coeff * p_coeff
         return 0.5 * (h + h.conj().T)
 
     def solve(self, state_or_rho) -> QSEResult:
@@ -1398,33 +1666,32 @@ class QuantumSubspaceExpansion:
 
         h_mat = self._hamiltonian_matrix()
         k_dim = len(self.excitations)
-        e_mats = [self._pauli_matrix(w) for w in self.excitations]
+        plans = [_pauli_action_plan(w) for w in self.excitations]
 
         if is_pure:
             raw_energy = float(np.real(np.vdot(sv, h_mat @ sv)))
-            # Basis vectors |phi_a> = E_a |psi>
-            basis = np.column_stack([em @ sv for em in e_mats])  # (dim, K)
+            # Basis vectors |phi_a> = E_a |psi> in O(K * 2^n)
+            basis = np.empty((dim, k_dim), dtype=np.complex128)
+            for a, (partner, p_coeff) in enumerate(plans):
+                basis[:, a] = p_coeff * sv[partner]
             s_sub = basis.conj().T @ basis
             h_sub = basis.conj().T @ (h_mat @ basis)
         else:
-            raw_energy = float(np.real(np.trace(rho @ h_mat)))
-            # H_ab = Tr(rho E_a^dag H E_b) = Tr((E_b rho E_a^dag) H)
-            # S_ab = Tr(rho E_a^dag E_b) = Tr((E_b rho) E_a^dag)
-            e_rho = [em @ rho for em in e_mats]
-            s_sub = np.empty((k_dim, k_dim), dtype=np.complex128)
-            h_sub = np.empty((k_dim, k_dim), dtype=np.complex128)
-            for a in range(k_dim):
-                ea_dag = e_mats[a].conj().T
-                ea_dag_h = ea_dag @ h_mat
-                for b in range(a, k_dim):
-                    # Tr(rho E_a^dag E_b) = Tr(E_b rho E_a^dag) = sum_{ij} (E_b rho)_{ij}
-                    # (E_a^dag)_{ji}
-                    s_val = np.einsum("ij,ji->", e_rho[b], ea_dag)
-                    h_val = np.einsum("ij,ji->", e_rho[b], ea_dag_h)
-                    s_sub[a, b] = s_val
-                    s_sub[b, a] = np.conj(s_val)
-                    h_sub[a, b] = h_val
-                    h_sub[b, a] = np.conj(h_val)
+            raw_energy = float(np.real(np.einsum("ij,ji->", rho, h_mat)))
+            # Since E_a is Hermitian Pauli: (E_a @ X)[i, :] = p_coeff[i] * X[partner[i], :]
+            # S_ab = Tr((E_b rho) E_a) = sum_{ij} conj((E_a)_{ij}) (E_b rho)_{ij}
+            # H_ab = Tr((E_b rho) (E_a H)) = sum_{ij} conj((H E_a)_{ij}) (E_b rho)_{ij}
+            idx_dim = np.arange(dim, dtype=np.int64)
+            e_rho_flat = np.empty((k_dim, dim * dim), dtype=np.complex128)
+            e_flat = np.zeros((k_dim, dim, dim), dtype=np.complex128)
+            h_e_flat = np.empty((k_dim, dim * dim), dtype=np.complex128)
+            for a, (partner, p_coeff) in enumerate(plans):
+                e_rho_flat[a] = (p_coeff[:, None] * rho[partner, :]).reshape(-1)
+                e_flat[a, idx_dim, partner] = p_coeff
+                # (H E_a)_{ij} = H_{i, partner[j]} * p_coeff[j] (since E_a is Hermitian)
+                h_e_flat[a] = (h_mat[:, partner] * p_coeff.conj()[None, :]).reshape(-1)
+            s_sub = e_flat.reshape(k_dim, -1).conj() @ e_rho_flat.T
+            h_sub = h_e_flat.conj() @ e_rho_flat.T
 
         s_sub = 0.5 * (s_sub + s_sub.conj().T)
         h_sub = 0.5 * (h_sub + h_sub.conj().T)
@@ -1570,61 +1837,45 @@ class QuantumSingularValueTransformation:
         x_c = np.clip(xs, -1.0, 1.0)
         y_c = np.sqrt(np.maximum(1.0 - x_c * x_c, 0.0))
 
+        n_p_buf = d + 1
+        n_x = x_c.size
+        p00_buf = np.empty((n_p_buf, n_x), dtype=np.complex128)
+        p01_buf = np.empty((n_p_buf, n_x), dtype=np.complex128)
+        scale = 2.0 / float(n_x)
+        1.0 / float(n_x)
+
         def _loss_and_grad(phi: np.ndarray) -> tuple[float, np.ndarray]:
-            # Forward prefix products L_j = Pi(phi_0) W Pi(phi_1) ... W Pi(phi_j)
-            n_p = phi.size
-            n_x = x_c.size
-            # Store 2x2 matrices as (n_p, n_x, 2, 2)
-            pref = np.empty((n_p, n_x, 2, 2), dtype=np.complex128)
+            # Only top row (p00, p01) of L_j and left column (r00, r10) of R_j contribute to P(x)
             ep = np.exp(1j * phi)
             epc = np.conj(ep)
-            pref[0, :, 0, 0] = ep[0]
-            pref[0, :, 0, 1] = 0.0
-            pref[0, :, 1, 0] = 0.0
-            pref[0, :, 1, 1] = epc[0]
-            for j in range(1, n_p):
-                p00 = pref[j - 1, :, 0, 0]
-                p01 = pref[j - 1, :, 0, 1]
-                p10 = pref[j - 1, :, 1, 0]
-                p11 = pref[j - 1, :, 1, 1]
-                pref[j, :, 0, 0] = (p00 * x_c + p01 * y_c) * ep[j]
-                pref[j, :, 0, 1] = (p00 * y_c - p01 * x_c) * epc[j]
-                pref[j, :, 1, 0] = (p10 * x_c + p11 * y_c) * ep[j]
-                pref[j, :, 1, 1] = (p10 * y_c - p11 * x_c) * epc[j]
+            p00_buf[0] = ep[0]
+            p01_buf[0] = 0.0
+            for j in range(1, n_p_buf):
+                a00 = p00_buf[j - 1]
+                a01 = p01_buf[j - 1]
+                p00_buf[j] = (a00 * x_c + a01 * y_c) * ep[j]
+                p01_buf[j] = (a00 * y_c - a01 * x_c) * epc[j]
 
-            p_vals = pref[-1, :, 0, 0]
-            diff = p_vals.real - ys
+            diff = p00_buf[-1].real - ys
             loss = float(np.mean(diff * diff))
 
-            # Suffix products R_j = W Pi(phi_{j+1}) ... W Pi(phi_d) for exact O(d) reverse gradient
-            # d/d(phi_j) Pi(phi_j) = i * Z * Pi(phi_j)
-            # So d(U)/d(phi_j) = pref[j] @ (i Z) @ R_j (since Z commutes with Pi(phi_j))
-            grad = np.empty(n_p, dtype=np.float64)
-            # Maintain R = (n_x, 2, 2), initialized to I
+            grad = np.empty(n_p_buf, dtype=np.float64)
             r00 = np.ones(n_x, dtype=np.complex128)
-            r01 = np.zeros(n_x, dtype=np.complex128)
             r10 = np.zeros(n_x, dtype=np.complex128)
-            r11 = np.ones(n_x, dtype=np.complex128)
-            scale = 2.0 / float(n_x)
-            for j in range(n_p - 1, -1, -1):
-                # (0, 0) entry of pref[j] @ diag(i, -i) @ R
-                dp_j = 1j * (pref[j, :, 0, 0] * r00 - pref[j, :, 0, 1] * r10)
+            for j in range(n_p_buf - 1, -1, -1):
+                dp_j = 1j * (p00_buf[j] * r00 - p01_buf[j] * r10)
                 grad[j] = float(scale * np.sum(diff * dp_j.real))
                 if j > 0:
-                    # Prepend W(x) @ Pi(phi_j) to R: R_new = W @ (Pi(phi_j) @ R)
                     pr00 = ep[j] * r00
-                    pr01 = ep[j] * r01
                     pr10 = epc[j] * r10
-                    pr11 = epc[j] * r11
                     r00 = x_c * pr00 + y_c * pr10
-                    r01 = x_c * pr01 + y_c * pr11
                     r10 = y_c * pr00 - x_c * pr10
-                    r11 = y_c * pr01 - x_c * pr11
             return loss, grad
 
         best_loss = float("inf")
         best_phi = None
         b1, b2, eps_a = 0.9, 0.999, 1e-8
+        lr_f = float(lr)
 
         for r_idx in range(n_restarts):
             if r_idx == 0:
@@ -1643,13 +1894,13 @@ class QuantumSingularValueTransformation:
                     best_phi = phi.copy()
                 if loss < 1e-13:
                     break
-                m_v = b1 * m_v + (1.0 - b1) * grad
-                v_v = b2 * v_v + (1.0 - b2) * (grad * grad)
+                m_v *= b1
+                m_v += (1.0 - b1) * grad
+                v_v *= b2
+                v_v += (1.0 - b2) * (grad * grad)
                 m_h = m_v / (1.0 - b1**step)
                 v_h = v_v / (1.0 - b2**step)
-                lr_t = float(lr) * (
-                    0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps))
-                )
+                lr_t = lr_f * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps)))
                 phi -= lr_t * m_h / (np.sqrt(v_h) + eps_a)
 
         # Second-order BFGS polish using exact O(d) analytic QSP gradient (if scipy available)
@@ -1723,19 +1974,13 @@ class QuantumSingularValueTransformation:
         ep = np.exp(1j * phi)
         epc = np.conj(ep)
 
-        def _apply_pi_left(mat_or_vec, idx_p):
-            out = mat_or_vec.copy()
-            out[:d] *= ep[idx_p]
-            out[d:] *= epc[idx_p]
-            return out
-
         # Compute full block operator P(A) = <0|U_QSVT|0> via (2d x d) action on [I_d; 0]
-        emb = np.zeros((2 * d, d), dtype=np.complex128)
-        emb[:d, :] = np.eye(d, dtype=np.complex128)
-        cur = _apply_pi_left(emb, phi.size - 1)
+        cur = np.zeros((2 * d, d), dtype=np.complex128)
+        cur[:d, :].flat[:: d + 1] = ep[-1]
         for j in range(phi.size - 2, -1, -1):
             cur = u_a @ cur
-            cur = _apply_pi_left(cur, j)
+            cur[:d] *= ep[j]
+            cur[d:] *= epc[j]
         p_a = cur[:d, :]
         # Hermitian part Re(P(A)) = (P(A) + P(A)^dag)/2 (exact via LCU with conjugate phases)
         block_op = 0.5 * (p_a + p_a.conj().T) if hermitian_part else p_a
@@ -1816,19 +2061,20 @@ class VariationalQuantumLinearSolver:
         self.lr = float(lr)
         self.use_bfgs_polish = bool(use_bfgs_polish)
         self.seed = int(seed)
+        self._cached_adjoint_plan = None
+        self._adjoint_checked = False
+        self._fast_state = _can_use_fast_numpy_circuit(self.ansatz, self.param_names)
 
     @staticmethod
     def _build_local_projector(num_qubits: int, b_unitary: "np.ndarray") -> "np.ndarray":
-        import numpy as np
-
         dim = 1 << num_qubits
-        proj_0 = np.zeros((dim, dim), dtype=np.complex128)
         idx = np.arange(dim, dtype=np.int64)
+        diag_proj = np.zeros(dim, dtype=np.float64)
+        inv_nq = 1.0 / float(num_qubits)
         for j in range(num_qubits):
             bit_shift = num_qubits - 1 - j
-            mask = ((idx >> bit_shift) & 1) == 0
-            proj_0[idx[mask], idx[mask]] += 1.0 / float(num_qubits)
-        return b_unitary @ proj_0 @ b_unitary.conj().T
+            diag_proj += (((idx >> bit_shift) & 1) == 0) * inv_nq
+        return (b_unitary * diag_proj[None, :]) @ b_unitary.conj().T
 
     @staticmethod
     def _state_prep_unitary(b_vec: "np.ndarray") -> "np.ndarray":
@@ -1858,27 +2104,34 @@ class VariationalQuantumLinearSolver:
 
         u_b = self._state_prep_unitary(b_unit)
         ada = a_mat.conj().T @ a_mat
+        p_loc = None
         if self.cost_type == "local":
             p_loc = self._build_local_projector(self.num_qubits, u_b)
             h_num = a_mat.conj().T @ p_loc @ a_mat
         else:
             h_num = a_mat.conj().T @ np.outer(b_unit, b_unit.conj()) @ a_mat
+        self._last_p_loc = p_loc
         h_num = 0.5 * (h_num + h_num.conj().T)
         ada = 0.5 * (ada + ada.conj().T)
         n_p = len(self.param_names)
 
         def _state(vec):
+            if self._fast_state:
+                return _batched_forward_states(self.ansatz, self.param_names, vec)[0]
             bind = {name: float(val) for name, val in zip(self.param_names, vec, strict=False)}
             return np.asarray(statevector(self.ansatz.bind(bind)), dtype=np.complex128).reshape(-1)
 
-        try:
-            adjoint_plan: AdjointPlan | None = AdjointPlan(
-                self.ansatz,
-                (PauliString("I" * self.num_qubits),),
-                parameters=self.param_names,
-            )
-        except (ValidationError, ResourceError):
-            adjoint_plan = None
+        if not self._adjoint_checked:
+            try:
+                self._cached_adjoint_plan = AdjointPlan(
+                    self.ansatz,
+                    (PauliString("I" * self.num_qubits),),
+                    parameters=self.param_names,
+                )
+            except (ValidationError, ResourceError):
+                self._cached_adjoint_plan = None
+            self._adjoint_checked = True
+        adjoint_plan = self._cached_adjoint_plan
         use_adjoint = adjoint_plan is not None
 
         def _cost_only(vec):
@@ -1974,6 +2227,7 @@ class VariationalQuantumLinearSolver:
                 raise ValidationError(f"init_params must have length {n_p}.")
 
         u_b, h_num, ada, _state, _cost_and_grad = self._build_cost_and_grad(a_mat, b_unit)
+        p_loc_cached = getattr(self, "_last_p_loc", None)
 
         m_v = np.zeros(n_p, dtype=np.float64)
         v_v = np.zeros(n_p, dtype=np.float64)
@@ -1990,11 +2244,13 @@ class VariationalQuantumLinearSolver:
                 best_theta = theta.copy()
             if c_val < 1e-10:
                 break
-            m_v = beta1 * m_v + (1.0 - beta1) * g_val
-            v_v = beta2 * v_v + (1.0 - beta2) * (g_val * g_val)
-            m_hat = m_v / (1.0 - beta1**step)
-            v_hat = v_v / (1.0 - beta2**step)
-            theta = theta - self.lr * m_hat / (np.sqrt(v_hat) + eps)
+            m_v *= beta1
+            m_v += (1.0 - beta1) * g_val
+            v_v *= beta2
+            v_v += (1.0 - beta2) * (g_val * g_val)
+            step_scale = self.lr / (1.0 - beta1**step)
+            v_corr = 1.0 / math.sqrt(1.0 - beta2**step)
+            theta -= step_scale * m_v / (np.sqrt(v_v) * v_corr + eps)
 
         theta = best_theta.copy()
         if self.use_bfgs_polish and best_cost > 1e-10:
@@ -2004,15 +2260,17 @@ class VariationalQuantumLinearSolver:
                 if c_cur < 1e-10 or float(np.linalg.norm(g_cur)) < 1e-8:
                     break
                 direction = -(h_inv @ g_cur)
-                if float(np.dot(g_cur, direction)) >= 0.0:
+                g_dot_d = float(np.dot(g_cur, direction))
+                if g_dot_d >= 0.0:
                     direction = -g_cur
                     h_inv = np.eye(n_p, dtype=np.float64)
+                    g_dot_d = -float(np.dot(g_cur, g_cur))
                 alpha_ls = 1.0
                 accepted = False
                 for _ in range(12):
                     cand = theta + alpha_ls * direction
                     c_new, g_new = _cost_and_grad(cand)
-                    if c_new <= c_cur + 1e-4 * alpha_ls * float(np.dot(g_cur, direction)):
+                    if c_new <= c_cur + 1e-4 * alpha_ls * g_dot_d:
                         accepted = True
                         break
                     alpha_ls *= 0.5
@@ -2026,9 +2284,11 @@ class VariationalQuantumLinearSolver:
                 history.append(c_cur)
                 if sy > 1e-14:
                     rho = 1.0 / sy
-                    eye_m = np.eye(n_p, dtype=np.float64)
-                    v_m = eye_m - rho * np.outer(s_vec, y_vec)
-                    h_inv = v_m @ h_inv @ v_m.T + rho * np.outer(s_vec, s_vec)
+                    hy = h_inv @ y_vec
+                    yhy = float(np.dot(y_vec, hy))
+                    h_inv += (rho * (1.0 + rho * yhy)) * np.outer(s_vec, s_vec) - rho * (
+                        np.outer(s_vec, hy) + np.outer(hy, s_vec)
+                    )
 
         psi_fin = _state(theta)
         a_psi = a_mat @ psi_fin
@@ -2039,7 +2299,11 @@ class VariationalQuantumLinearSolver:
         rel_res = float(np.linalg.norm(a_psi_unit * phase_align - b_unit))
         fidelity = float(abs(np.vdot(x_exact, psi_fin)) ** 2)
 
-        p_loc_eval = self._build_local_projector(self.num_qubits, u_b)
+        p_loc_eval = (
+            p_loc_cached
+            if p_loc_cached is not None
+            else self._build_local_projector(self.num_qubits, u_b)
+        )
         loc_cost = 1.0 - float(np.real(np.vdot(a_psi, p_loc_eval @ a_psi))) / (a_norm * a_norm)
         glob_cost = 1.0 - float(abs(np.vdot(b_unit, a_psi_unit)) ** 2)
 
@@ -2121,18 +2385,7 @@ class QuantumHamiltonianLearning:
 
     @staticmethod
     def _pauli_matrix(label: str) -> "np.ndarray":
-        import numpy as np
-
-        mats = {
-            "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
-            "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-            "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
-            "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-        }
-        out = np.array([[1.0 + 0.0j]], dtype=np.complex128)
-        for ch in label:
-            out = np.kron(out, mats[ch])
-        return out
+        return _fast_pauli_matrix(label)
 
     def _default_probe_states(self) -> list["np.ndarray"]:
         """Build an informationally rich set of product Pauli eigenstates (|0>, |1>, |+>, |+i>)."""
@@ -2188,7 +2441,8 @@ class QuantumHamiltonianLearning:
             )
 
         true_vec: np.ndarray | None = None
-        basis_mats = [self._pauli_matrix(p) for p in self.pauli_basis]
+        dim = 1 << self.num_qubits
+        basis_plans = [_pauli_action_plan(p) for p in self.pauli_basis]
         if true_coefficients is not None:
             if isinstance(true_coefficients, Mapping):
                 true_vec = np.array(
@@ -2200,52 +2454,60 @@ class QuantumHamiltonianLearning:
                 if true_vec.size != len(self.pauli_basis):
                     raise ValidationError("true_coefficients length must match pauli_basis.")
 
-        if evolution_fn is None:
-            assert true_vec is not None
-            h_true = np.zeros((1 << self.num_qubits, 1 << self.num_qubits), dtype=np.complex128)
-            for coeff, mat in zip(true_vec, basis_mats, strict=False):
-                h_true += coeff * mat
-            evals, evecs = np.linalg.eigh(h_true)
-
-            def _exact_evol(t: float, psi0: np.ndarray) -> np.ndarray:
-                phases = np.exp(-1j * evals * t)
-                return evecs @ (phases * (evecs.conj().T @ psi0))
-
-            evol = _exact_evol
-        else:
-            evol = evolution_fn
-
         probes = list(probe_states) if probe_states is not None else self._default_probe_states()
         obs_labels = tuple(observables) if observables is not None else self._default_observables()
-        obs_mats = [self._pauli_matrix(o) for o in obs_labels]
+        obs_plans = [_pauli_action_plan(o) for o in obs_labels]
 
+        n_probes = len(probes)
+        n_obs = len(obs_plans)
         k_dim = len(self.pauli_basis)
-        m_rows = len(probes) * len(obs_mats)
-        design = np.zeros((m_rows, k_dim), dtype=np.float64)
-        rhs = np.zeros(m_rows, dtype=np.float64)
-        rng = np.random.default_rng(self.seed)
+        m_rows = n_probes * n_obs
+        psi0_mat = np.asarray(probes, dtype=np.complex128).reshape(n_probes, dim)
 
-        # Precompute commutator operators i [P_k, O_m]
-        comm_table = [
-            [1j * (p_mat @ o_mat - o_mat @ p_mat) for p_mat in basis_mats] for o_mat in obs_mats
-        ]
+        if evolution_fn is None:
+            assert true_vec is not None
+            idx_dim = np.arange(dim, dtype=np.int64)
+            h_true = np.zeros((dim, dim), dtype=np.complex128)
+            for coeff, (partner, p_coeff) in zip(true_vec, basis_plans, strict=False):
+                h_true[idx_dim, partner] += coeff * p_coeff
+            evals, evecs = np.linalg.eigh(h_true)
+            proj = evecs.conj().T @ psi0_mat.T  # (dim, n_probes)
+            phases_p = np.exp(-1j * evals * self.dt)
+            psi_p_mat = (evecs @ (phases_p[:, None] * proj)).T
+            psi_m_mat = (evecs @ (np.conj(phases_p)[:, None] * proj)).T
+        else:
+            psi_p_mat = np.stack([evolution_fn(self.dt, psi0) for psi0 in probes], axis=0)
+            psi_m_mat = np.stack([evolution_fn(-self.dt, psi0) for psi0 in probes], axis=0)
 
-        row = 0
-        for psi0 in probes:
-            psi_p = evol(self.dt, psi0)
-            psi_m = evol(-self.dt, psi0)
-            for m_idx, o_mat in enumerate(obs_mats):
-                exp_p = float(np.real(np.vdot(psi_p, o_mat @ psi_p)))
-                exp_m = float(np.real(np.vdot(psi_m, o_mat @ psi_m)))
-                if self.shot_noise_std > 0.0:
-                    exp_p += float(rng.normal(0.0, self.shot_noise_std))
-                    exp_m += float(rng.normal(0.0, self.shot_noise_std))
-                rhs[row] = (exp_p - exp_m) / (2.0 * self.dt)
-                for k_idx in range(k_dim):
-                    design[row, k_idx] = float(
-                        np.real(np.vdot(psi0, comm_table[m_idx][k_idx] @ psi0))
-                    )
-                row += 1
+        # Compute RHS expectations in O(n_probes * n_obs * 2^n) without dense matrices
+        exp_p_mat = np.empty((n_probes, n_obs), dtype=np.float64)
+        exp_m_mat = np.empty((n_probes, n_obs), dtype=np.float64)
+        o_psi0 = np.empty((n_probes, n_obs, dim), dtype=np.complex128)
+        psi_p_conj = psi_p_mat.conj()
+        psi_m_conj = psi_m_mat.conj()
+        for m_idx, (partner, p_coeff) in enumerate(obs_plans):
+            exp_p_mat[:, m_idx] = np.real(
+                np.sum(psi_p_conj * (psi_p_mat[:, partner] * p_coeff), axis=1)
+            )
+            exp_m_mat[:, m_idx] = np.real(
+                np.sum(psi_m_conj * (psi_m_mat[:, partner] * p_coeff), axis=1)
+            )
+            o_psi0[:, m_idx, :] = psi0_mat[:, partner] * p_coeff
+
+        if self.shot_noise_std > 0.0:
+            rng = np.random.default_rng(self.seed)
+            for s in range(n_probes):
+                for m_idx in range(n_obs):
+                    exp_p_mat[s, m_idx] += float(rng.normal(0.0, self.shot_noise_std))
+                    exp_m_mat[s, m_idx] += float(rng.normal(0.0, self.shot_noise_std))
+        rhs = ((exp_p_mat - exp_m_mat) / (2.0 * self.dt)).reshape(m_rows)
+
+        # Exact commutator design: i <psi0|[P_k, O_m]|psi0> = -2 Im(<P_k psi0 | O_m psi0>)
+        p_psi0 = np.empty((n_probes, k_dim, dim), dtype=np.complex128)
+        for k_idx, (partner, p_coeff) in enumerate(basis_plans):
+            p_psi0[:, k_idx, :] = psi0_mat[:, partner] * p_coeff
+        inner = np.matmul(o_psi0, p_psi0.conj().swapaxes(-1, -2))  # (n_probes, n_obs, k_dim)
+        design = (-2.0 * np.imag(inner)).reshape(m_rows, k_dim)
 
         # SVD-based Tikhonov-regularized least squares
         u, s, vt = np.linalg.svd(design, full_matrices=False)
@@ -2352,10 +2614,10 @@ class IterativeQuantumPhaseEstimator:
             u_psi = u_pow @ psi
             omega_k = 0.5 * phase_feedback
             fb_factor = np.exp(-2.0j * math.pi * omega_k)
-            branch0 = 0.5 * (psi + fb_factor * u_psi)
-            branch1 = 0.5 * (psi - fb_factor * u_psi)
-            p0 = float(np.real(np.vdot(branch0, branch0)))
-            p1 = float(np.real(np.vdot(branch1, branch1)))
+            n_u = float(np.real(np.vdot(u_psi, u_psi)))
+            cross = float(np.real(fb_factor * np.vdot(psi, u_psi)))
+            p0 = 0.25 * (1.0 + n_u + 2.0 * cross)
+            p1 = 0.25 * (1.0 + n_u - 2.0 * cross)
             bit = 1 if p1 > p0 else 0
             bits[k] = bit
             probs[k] = max(p0, p1)
@@ -2472,11 +2734,9 @@ class QuantumKrylovSubspaceSolver:
         psi0 = psi0 / norm
         evals_h, evecs_h = np.linalg.eigh(H)
         coeffs = evecs_h.conj().T @ psi0
-        basis = []
-        for k in range(self.krylov_dim):
-            phases = np.exp(-1j * k * self.dt * evals_h)
-            basis.append(evecs_h @ (phases * coeffs))
-        B = np.stack(basis, axis=1)  # (D, K)
+        ks = np.arange(self.krylov_dim, dtype=np.float64) * self.dt
+        phases = np.exp(-1j * np.outer(evals_h, ks))
+        B = evecs_h @ (phases * coeffs[:, None])  # (D, K)
         S_sub = B.conj().T @ B
         H_sub = B.conj().T @ (H @ B)
         return self._solve_generalized(H_sub, S_sub, backend="dense")
@@ -2594,8 +2854,11 @@ class KroneckerQuantumNaturalGradient:
             self.cov_g = g_cov
         else:
             d = self.ema_decay
-            self.cov_a = d * self.cov_a + (1.0 - d) * a_cov
-            self.cov_g = d * self.cov_g + (1.0 - d) * g_cov
+            one_m_d = 1.0 - d
+            self.cov_a *= d
+            self.cov_a += one_m_d * a_cov
+            self.cov_g *= d
+            self.cov_g += one_m_d * g_cov
         self.steps += 1
 
     def precondition_gradient(
@@ -2630,15 +2893,17 @@ class KroneckerQuantumNaturalGradient:
 
         # Factored Tikhonov damping gamma = sqrt(damping)
         gamma = math.sqrt(max(self.damping, 1e-18))
-        g_reg = 0.5 * (self.cov_g + self.cov_g.T) + gamma * np.eye(d_out, dtype=np.float64)
-        a_reg = 0.5 * (self.cov_a + self.cov_a.T) + gamma * np.eye(d_in, dtype=np.float64)
+        g_reg = 0.5 * (self.cov_g + self.cov_g.T)
+        g_reg.flat[:: d_out + 1] += gamma
+        a_reg = 0.5 * (self.cov_a + self.cov_a.T)
+        a_reg.flat[:: d_in + 1] += gamma
 
         # Solve G_reg @ X = M, then Y @ A_reg = X -> Y = (A_reg^{-1} X^T)^T
         x_mid = np.linalg.solve(g_reg, m)
         nat_grad = np.linalg.solve(a_reg, x_mid.T).T
 
         # Fisher quadratic norm nu = <M, nat_grad>
-        fisher_norm_sq = max(0.0, float(np.sum(m * nat_grad)))
+        fisher_norm_sq = max(0.0, float(np.einsum("ij,ij->", m, nat_grad)))
         scale = 1.0
         if apply_kl_clip and fisher_norm_sq > 0.0:
             step_kl = 0.5 * (float(lr) ** 2) * fisher_norm_sq

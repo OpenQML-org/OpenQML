@@ -349,6 +349,45 @@ class GateModifierLowerer:
 
         # For integer power k on multi-op circuits, repeat k times (inverted if k < 0)
         if abs(eff_pow - round(eff_pow)) > 1e-9:
+            if len(circuit.operations) == 1:
+                op0 = circuit.operations[0]
+                lowered_ops = self.lower_operation(op0, modifiers, control_wires=control_wires)
+                eff_gp = circuit.global_phase * eff_pow
+                if not polarities:
+                    if len(op0.qubits) == 1:
+                        u_pow = unitary_power(_op_unitary(op0), eff_pow, atol=self.atol)
+                        alpha, _, _, _ = zyz_decompose(u_pow, atol=self.atol)
+                        if abs(alpha) > self.atol:
+                            eff_gp = eff_gp + alpha
+                    return Circuit(
+                        n_total,
+                        operations=tuple(lowered_ops),
+                        num_clbits=circuit.num_clbits,
+                        global_phase=eff_gp,
+                    )
+                gp_val = (
+                    float(eff_gp.evaluate({})) if isinstance(eff_gp, Expression) else float(eff_gp)
+                )
+                gp_rem = math.remainder(gp_val, 2.0 * math.pi)
+                if abs(gp_rem) > self.atol:
+                    pre_x = [
+                        Operation("x", (w,))
+                        for w, pol in zip(control_wires, polarities, strict=False)
+                        if pol == 0
+                    ]
+                    if len(control_wires) == 1:
+                        phase_ops = [Operation("p", (control_wires[0],), (gp_rem,))]
+                    else:
+                        phase_u = np.diag([1.0, np.exp(1.0j * gp_rem)]).astype(np.complex128)
+                        phase_ops = _emit_multi_ctrl_1q_unitary(
+                            control_wires[:-1], control_wires[-1], phase_u, atol=self.atol
+                        )
+                    lowered_ops = pre_x + phase_ops + pre_x + lowered_ops
+                return Circuit(
+                    n_total,
+                    operations=tuple(lowered_ops),
+                    num_clbits=circuit.num_clbits,
+                )
             raise ValidationError(
                 "Fractional pow() on multi-gate circuits requires single-operation lowering."
             )

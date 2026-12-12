@@ -4,6 +4,7 @@ diagnostics.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -52,11 +53,17 @@ class LazyRichSnapshot:
 
 
 def _centered_cka(A: np.ndarray, B: np.ndarray, eps: float = 1e-12) -> float:
-    Ac = A - A.mean(axis=0, keepdims=True) - A.mean(axis=1, keepdims=True) + A.mean()
-    Bc = B - B.mean(axis=0, keepdims=True) - B.mean(axis=1, keepdims=True) + B.mean()
+    ma = float(np.max(np.abs(A))) if A.size else 0.0
+    mb = float(np.max(np.abs(B))) if B.size else 0.0
+    if ma == 0.0 or mb == 0.0:
+        return 0.0
+    A_s = A / ma
+    B_s = B / mb
+    Ac = A_s - A_s.mean(axis=0, keepdims=True) - A_s.mean(axis=1, keepdims=True) + A_s.mean()
+    Bc = B_s - B_s.mean(axis=0, keepdims=True) - B_s.mean(axis=1, keepdims=True) + B_s.mean()
     sa = float(np.max(np.abs(Ac))) if Ac.size else 0.0
     sb = float(np.max(np.abs(Bc))) if Bc.size else 0.0
-    if sa == 0.0 or sb == 0.0:
+    if sa <= eps or sb <= eps:
         return 0.0
     Ac_s = Ac / sa
     Bc_s = Bc / sb
@@ -106,8 +113,17 @@ def empirical_qntk(
     n_samples = X_arr.shape[0]
     n_weights = len(weight_params)
     J = np.zeros((n_samples, n_weights), dtype=np.float64)
-    w_names = tuple(str(p) for p in weight_params)
-    f_names = tuple(str(p) for p in feature_params)
+    w_names = tuple(p.name if hasattr(p, "name") else str(p) for p in weight_params)
+    f_names = tuple(p.name if hasattr(p, "name") else str(p) for p in feature_params)
+    if len(set(f_names)) != len(f_names):
+        raise ValidationError("feature_params must not contain duplicate parameter names.")
+    if len(set(w_names)) != len(w_names):
+        raise ValidationError("weight_params must not contain duplicate parameter names.")
+    overlap = set(f_names) & set(w_names)
+    if overlap:
+        raise ValidationError(
+            f"feature_params and weight_params must be disjoint; overlap: {sorted(overlap)}."
+        )
 
     for i in range(n_samples):
         mapping = {name: float(val) for name, val in zip(f_names, X_arr[i], strict=False)}
@@ -212,7 +228,12 @@ def effective_dimension(
     if mode == "participation_ratio":
         vals = []
         for k in range(m):
-            F = 0.5 * (arr[k] + arr[k].T)
+            scale = float(np.max(np.abs(arr[k])))
+            if scale == 0.0:
+                vals.append(0.0)
+                continue
+            F_s = arr[k] / scale
+            F = 0.5 * (F_s + F_s.T)
             eigs = np.maximum(np.linalg.eigvalsh(F), 0.0)
             max_eig = float(np.max(eigs))
             if max_eig <= 0.0:
@@ -247,34 +268,54 @@ def effective_dimension(
         gamma = real(gamma)
         if gamma <= 0.0:
             raise ValidationError("gamma must be strictly positive.")
-        traces = [
-            float(np.sum(np.maximum(np.linalg.eigvalsh(0.5 * (arr[k] + arr[k].T)), 0.0)))
-            for k in range(m)
+        log_n = math.log(n_samples)
+        log_alpha = math.log(gamma) + log_n - math.log(2.0 * math.pi * log_n)
+        if log_alpha <= 0.0:
+            raise ValidationError("gamma * n_samples / (2 * pi * log(n_samples)) must exceed 1.")
+        pos_eigs_per_sample: list[tuple[float, np.ndarray]] = []
+        max_pos_scale = 0.0
+        for k in range(m):
+            s_k = float(np.max(np.abs(arr[k])))
+            if s_k == 0.0:
+                pos_eigs_per_sample.append((0.0, np.zeros(p, dtype=np.float64)))
+                continue
+            F_s = arr[k] / s_k
+            F_s = 0.5 * (F_s + F_s.T)
+            e_k = np.maximum(np.linalg.eigvalsh(F_s), 0.0)
+            pos_max_k = float(np.max(e_k))
+            if pos_max_k > 0.0:
+                eff_scale_k = s_k * pos_max_k
+                pos_eigs_per_sample.append((eff_scale_k, e_k / pos_max_k))
+                if eff_scale_k > max_pos_scale:
+                    max_pos_scale = eff_scale_k
+            else:
+                pos_eigs_per_sample.append((0.0, np.zeros(p, dtype=np.float64)))
+        if max_pos_scale == 0.0:
+            return EffectiveDimensionResult(value=0.0, normalized=0.0, mode=mode, num_parameters=p)
+        scaled_eigs = [
+            (eff_s / max_pos_scale) * e_norm if eff_s > 0.0 else e_norm
+            for eff_s, e_norm in pos_eigs_per_sample
         ]
-        mean_trace = float(np.mean(traces))
+        mean_trace = float(np.mean([float(np.sum(e)) for e in scaled_eigs]))
         if mean_trace <= 1e-300:
             return EffectiveDimensionResult(value=0.0, normalized=0.0, mode=mode, num_parameters=p)
-        alpha = float(gamma * n_samples / (2.0 * np.pi * np.log(n_samples)))
-        if alpha <= 1.0:
-            raise ValidationError("gamma * n_samples / (2 * pi * log(n_samples)) must exceed 1.")
         half_log_dets = np.empty(m, dtype=np.float64)
-        log_alpha = float(np.log(alpha))
         for k in range(m):
-            F_hat = (p / mean_trace) * 0.5 * (arr[k] + arr[k].T)
-            eigs = np.maximum(np.linalg.eigvalsh(F_hat), 0.0)
-            with np.errstate(over="ignore"):
-                prod = alpha * eigs
-            # Avoid float64 overflow in alpha * eigs by using log(alpha) + log(eigs) when large
-            log_terms = np.where(
-                prod > 1e100,
-                log_alpha + np.log(np.maximum(eigs, 1e-300)),
-                np.log1p(np.where(prod > 1e100, 0.0, prod)),
-            )
+            eigs = (p / mean_trace) * scaled_eigs[k]
+            pos_mask = eigs > 0.0
+            log_terms = np.zeros_like(eigs)
+            if np.any(pos_mask):
+                log_prod = log_alpha + np.log(eigs[pos_mask])
+                log_terms[pos_mask] = np.where(
+                    log_prod > 37.0,
+                    log_prod,
+                    np.log1p(np.exp(np.minimum(log_prod, 37.0))),
+                )
             half_log_dets[k] = 0.5 * float(np.sum(log_terms))
         # log( (1/m) sum_k exp(half_log_dets[k]) ) via log-sum-exp
         shift = float(np.max(half_log_dets))
         log_avg = shift + float(np.log(np.mean(np.exp(half_log_dets - shift))))
-        val = float(2.0 * log_avg / np.log(alpha))
+        val = float(2.0 * log_avg / log_alpha)
         return EffectiveDimensionResult(value=val, normalized=val / p, mode=mode, num_parameters=p)
 
     raise ValidationError(
@@ -311,19 +352,35 @@ class LazyRichTracker:
         K = K_raw.astype(np.float64, copy=False)
         if not np.all(np.isfinite(K)):
             raise ValidationError("ntk must contain only finite real entries.")
-        K = 0.5 * (K + K.T)
+        K = 0.5 * K + 0.5 * K.T
         if self._init_ntk is None:
             self._init_ntk = K.copy()
         elif K.shape != self._init_ntk.shape:
             raise ValidationError(
                 f"ntk shape {K.shape} does not match initial shape {self._init_ntk.shape}."
             )
-        denom = float(np.linalg.norm(self._init_ntk, ord="fro") + 1e-12)
-        drift = float(np.linalg.norm(K - self._init_ntk, ord="fro") / denom)
+        scale = max(float(np.max(np.abs(K))), float(np.max(np.abs(self._init_ntk))))
+        init_scale = float(np.max(np.abs(self._init_ntk)))
+        if scale == 0.0:
+            drift = 0.0
+        else:
+            diff_rel = float(np.linalg.norm(K / scale - self._init_ntk / scale, ord="fro"))
+            if init_scale > 0.0:
+                init_rel = float(np.linalg.norm(self._init_ntk / init_scale, ord="fro"))
+                with np.errstate(over="ignore"):
+                    drift = float((diff_rel / init_rel) * (scale / init_scale))
+            else:
+                with np.errstate(over="ignore"):
+                    drift = float((scale / 1e-12) * diff_rel) if diff_rel > 0.0 else 0.0
         cka = _centered_cka(self._init_ntk, K)
-        evals = np.linalg.eigvalsh(K)
-        pos = evals[evals > 1e-12]
-        cond = float(np.max(evals) / np.min(pos)) if pos.size else float("inf")
+        k_scale = float(np.max(np.abs(K)))
+        if k_scale == 0.0:
+            cond = float("inf")
+        else:
+            evals = np.linalg.eigvalsh(K / k_scale)
+            max_e = float(np.max(evals))
+            pos = evals[evals > 1e-12 * max(1.0, max_e)]
+            cond = float(max_e / float(np.min(pos))) if pos.size and max_e > 0.0 else float("inf")
         if drift < self.lazy_threshold:
             regime: Literal["lazy", "transitional", "rich"] = "lazy"
         elif drift >= self.rich_threshold:

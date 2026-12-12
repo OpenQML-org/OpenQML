@@ -2,16 +2,26 @@
 
 import json
 import math
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from threading import RLock
 
 import numpy as np
 
+from ..compute._cache import SingleFlightCache
 from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import ConversionError, MissingDependencyError, ResourceError, ValidationError
+from ..ir._clifford import CLIFFORD_GATES
 from ..ir.compiler import _check_circuit_limits
-from ..ir.core import integer
+from ..ir.core import (
+    _EFFECT_EXEMPT_GATES,
+    LOOP_OPERATIONS,
+    UNITARY_GATES,
+    _require_circuit,
+    integer,
+)
 from ..ir.observables import (
     Hamiltonian,
     PauliString,
@@ -21,6 +31,511 @@ from ..ir.observables import (
 )
 from ..ir.parameters import real
 from ..runtime.backends import BackendCapabilities
+
+_ALLOWED_METHODS = frozenset(
+    (
+        "auto",
+        "pauli",
+        "stabilizer",
+        "mps",
+        "statevector",
+        "density",
+        "components",
+        "tensor-network",
+    )
+)
+_ALLOWED_DEVICES = frozenset(("CPU", "GPU", "auto"))
+_EVAL_BACKENDS = frozenset(("numpy", "torch", "jax"))
+_T_GATES = frozenset(("t", "tdg"))
+_BITMASK_MAX_QUBITS = 4096
+_DENSE_UF_MAX_QUBITS = 512
+_PROFILE_CACHE_MAXSIZE = 512
+_PLAN_CACHE_MAXSIZE = 256
+_MPS_RUNNER_CACHE_MAXSIZE = 32
+_FP_MASK = 0xFFFFFFFFFFFFFFFF
+
+_PROFILE_CACHE: OrderedDict = OrderedDict()
+_PROFILE_CACHE_LOCK = RLock()
+_PLAN_CACHE = SingleFlightCache(_PLAN_CACHE_MAXSIZE)
+_MPS_RUNNER_CACHE: OrderedDict = OrderedDict()
+_MPS_RUNNER_LOCK = RLock()
+_NUMPY_TENSOR_OPS = None
+
+
+def _get_numpy_tensor_ops():
+    """Return a cached NumPy _TensorOps instance without eager dense import."""
+    global _NUMPY_TENSOR_OPS
+    ops = _NUMPY_TENSOR_OPS
+    if ops is None:
+        from .dense import _TensorOps
+
+        ops = _TensorOps()
+        _NUMPY_TENSOR_OPS = ops
+    return ops
+
+
+def _get_mps_runner(max_bond_dimension, max_operations, max_work):
+    """Reuse stateless MPSBackend instances for matching policy tuples."""
+    key = (max_bond_dimension, max_operations, max_work)
+    with _MPS_RUNNER_LOCK:
+        runner = _MPS_RUNNER_CACHE.get(key)
+        if runner is not None:
+            _MPS_RUNNER_CACHE.move_to_end(key)
+            return runner
+    from ._mps import MPSBackend
+
+    runner = MPSBackend(
+        max_bond_dimension=max_bond_dimension,
+        max_operations=max_operations,
+        max_work=max_work,
+    )
+    with _MPS_RUNNER_LOCK:
+        _MPS_RUNNER_CACHE[key] = runner
+        _MPS_RUNNER_CACHE.move_to_end(key)
+        while len(_MPS_RUNNER_CACHE) > _MPS_RUNNER_CACHE_MAXSIZE:
+            _MPS_RUNNER_CACHE.popitem(last=False)
+    return runner
+
+
+def _clear_adaptive_caches():
+    """Clear internal circuit-profile, plan, and runner caches."""
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE.clear()
+    _PLAN_CACHE._reset()
+    with _MPS_RUNNER_LOCK:
+        _MPS_RUNNER_CACHE.clear()
+
+
+@dataclass(frozen=True)
+class CircuitProfile:
+    """Single-pass structural and interaction-graph profile of a circuit."""
+
+    num_qubits: int
+    num_operations: int
+    is_clifford: bool
+    t_count: int
+    non_clifford_count: int
+    all_unitary_gates: bool
+    has_effects: bool
+    has_measurements: bool
+    has_classical_control: bool
+    has_runtime_control: bool
+    one_qubit_count: int
+    two_qubit_count: int
+    multi_qubit_count: int
+    measurement_count: int
+    max_arity: int
+    parameter_count: int
+    active_qubit_count: int
+    active_qubit_mask: int | None
+    num_components: int
+    max_component_size: int
+    bandwidth: int
+    cutwidth: int
+    two_qubit_edge_count: int
+    structural_fingerprint: int
+
+    @property
+    def is_single_connected_component(self) -> bool:
+        return (
+            not self.has_classical_control
+            and self.num_qubits > 0
+            and self.active_qubit_count == self.num_qubits
+            and self.max_component_size == self.num_qubits
+        )
+
+
+def _compute_cutwidth(edges, min_edge_q, max_edge_q):
+    """Compute linear-order cutwidth in O(E + span) or O(E log E) for sparse registers."""
+    n_edges = len(edges)
+    if n_edges == 0:
+        return 0
+    edge_span = max_edge_q - min_edge_q
+    if edge_span <= _BITMASK_MAX_QUBITS and edge_span <= 4 * n_edges + 64:
+        diff = [0] * (edge_span + 2)
+        base = min_edge_q
+        for lo, hi in edges:
+            diff[lo - base] += 1
+            diff[hi - base] -= 1
+        cur = 0
+        cw = 0
+        for delta in diff:
+            cur += delta
+            if cur > cw:
+                cw = cur
+        return cw
+    events = []
+    append_event = events.append
+    for lo, hi in edges:
+        append_event((lo, 1))
+        append_event((hi, -1))
+    events.sort()
+    cur = 0
+    cw = 0
+    for _, delta in events:
+        cur += delta
+        if cur > cw:
+            cw = cur
+    return cw
+
+
+def analyze_circuit(circuit) -> CircuitProfile:
+    """Analyze circuit structure and qubit interaction graph in a single O(G) pass."""
+    _require_circuit(circuit)
+    with _PROFILE_CACHE_LOCK:
+        cached = _PROFILE_CACHE.get(circuit)
+        if cached is not None:
+            _PROFILE_CACHE.move_to_end(circuit)
+            return cached
+
+    num_qubits = circuit.num_qubits
+    ops = circuit.operations
+    num_operations = len(ops)
+
+    clifford_gates = CLIFFORD_GATES
+    t_gates = _T_GATES
+    unitary_gates = UNITARY_GATES
+    effect_exempt = _EFFECT_EXEMPT_GATES
+    loop_ops = LOOP_OPERATIONS
+
+    is_clifford = True
+    t_count = 0
+    non_clifford_count = 0
+    all_unitary_gates = True
+    has_effects = False
+    has_measurements = False
+    has_classical_control = False
+    has_runtime_control = False
+    one_qubit_count = 0
+    two_qubit_count = 0
+    multi_qubit_count = 0
+    measurement_count = 0
+    max_arity = 0
+    bandwidth = 0
+
+    use_bitmask = num_qubits <= _BITMASK_MAX_QUBITS
+    use_dense_uf = num_qubits <= _DENSE_UF_MAX_QUBITS
+
+    edges: set[tuple[int, int]] = set()
+    add_edge = edges.add
+    min_edge_q = num_qubits
+    max_edge_q = -1
+
+    fp_parts = []
+    append_fp = fp_parts.append
+
+    if use_dense_uf:
+        parent_arr = list(range(num_qubits))
+        size_arr = [1] * num_qubits
+        touched = bytearray(num_qubits)
+
+        for op in ops:
+            name = op.name
+            qs = op.qubits
+            cond = op.condition
+            blocks = op.blocks
+
+            if cond is not None or blocks:
+                has_classical_control = True
+                is_clifford = False
+                append_fp((name, qs, op.clbits, cond, len(blocks)))
+            elif op.clbits:
+                append_fp((name, qs, op.clbits))
+            else:
+                append_fp((name, qs))
+
+            if name not in unitary_gates:
+                all_unitary_gates = False
+                if name not in effect_exempt:
+                    has_effects = True
+                    if name == "measure":
+                        has_measurements = True
+                        measurement_count += 1
+                    elif name in loop_ops or name == "index_error":
+                        has_runtime_control = True
+
+            if name == "barrier":
+                continue
+
+            if name not in clifford_gates:
+                is_clifford = False
+                non_clifford_count += 1
+                if name in t_gates:
+                    t_count += 1
+            elif cond is not None or blocks:
+                non_clifford_count += 1
+
+            arity = len(qs)
+            if arity > max_arity:
+                max_arity = arity
+
+            if arity == 1:
+                one_qubit_count += 1
+                touched[qs[0]] = 1
+            elif arity == 2:
+                two_qubit_count += 1
+                a, b = qs
+                touched[a] = 1
+                touched[b] = 1
+                ra = a
+                while parent_arr[ra] != ra:
+                    parent_arr[ra] = parent_arr[parent_arr[ra]]
+                    ra = parent_arr[ra]
+                rb = b
+                while parent_arr[rb] != rb:
+                    parent_arr[rb] = parent_arr[parent_arr[rb]]
+                    rb = parent_arr[rb]
+                if ra != rb:
+                    if size_arr[ra] < size_arr[rb]:
+                        ra, rb = rb, ra
+                    parent_arr[rb] = ra
+                    size_arr[ra] += size_arr[rb]
+                if a < b:
+                    lo, hi = a, b
+                else:
+                    lo, hi = b, a
+                if hi > lo:
+                    span = hi - lo
+                    if span > bandwidth:
+                        bandwidth = span
+                    add_edge((lo, hi))
+                    if lo < min_edge_q:
+                        min_edge_q = lo
+                    if hi > max_edge_q:
+                        max_edge_q = hi
+            elif arity > 2:
+                multi_qubit_count += 1
+                q0 = qs[0]
+                touched[q0] = 1
+                r0 = q0
+                while parent_arr[r0] != r0:
+                    parent_arr[r0] = parent_arr[parent_arr[r0]]
+                    r0 = parent_arr[r0]
+                lo = q0
+                hi = q0
+                for q in qs[1:]:
+                    touched[q] = 1
+                    if q < lo:
+                        lo = q
+                    elif q > hi:
+                        hi = q
+                    rq = q
+                    while parent_arr[rq] != rq:
+                        parent_arr[rq] = parent_arr[parent_arr[rq]]
+                        rq = parent_arr[rq]
+                    if rq != r0:
+                        if size_arr[r0] < size_arr[rq]:
+                            r0, rq = rq, r0
+                        parent_arr[rq] = r0
+                        size_arr[r0] += size_arr[rq]
+                if hi > lo:
+                    span = hi - lo
+                    if span > bandwidth:
+                        bandwidth = span
+                    add_edge((lo, hi))
+                    if lo < min_edge_q:
+                        min_edge_q = lo
+                    if hi > max_edge_q:
+                        max_edge_q = hi
+
+        active_qubit_count = 0
+        active_comp_count = 0
+        max_active_size = 0
+        active_mask = 0
+        for q in range(num_qubits):
+            if touched[q]:
+                active_qubit_count += 1
+                active_mask |= 1 << q
+                if parent_arr[q] == q:
+                    active_comp_count += 1
+                    sz = size_arr[q]
+                    if sz > max_active_size:
+                        max_active_size = sz
+    else:
+        # Sparse disjoint-set over touched qubits: O(G * alpha(n)) time and
+        # O(|V_active|) space, safe for huge idle registers (e.g. 10**8 qubits).
+        parent_map: dict[int, int] = {}
+        size_map: dict[int, int] = {}
+
+        for op in ops:
+            name = op.name
+            qs = op.qubits
+            cond = op.condition
+            blocks = op.blocks
+
+            if cond is not None or blocks:
+                has_classical_control = True
+                is_clifford = False
+                append_fp((name, qs, op.clbits, cond, len(blocks)))
+            elif op.clbits:
+                append_fp((name, qs, op.clbits))
+            else:
+                append_fp((name, qs))
+
+            if name not in unitary_gates:
+                all_unitary_gates = False
+                if name not in effect_exempt:
+                    has_effects = True
+                    if name == "measure":
+                        has_measurements = True
+                        measurement_count += 1
+                    elif name in loop_ops or name == "index_error":
+                        has_runtime_control = True
+
+            if name == "barrier":
+                continue
+
+            if name not in clifford_gates:
+                is_clifford = False
+                non_clifford_count += 1
+                if name in t_gates:
+                    t_count += 1
+            elif cond is not None or blocks:
+                non_clifford_count += 1
+
+            arity = len(qs)
+            if arity > max_arity:
+                max_arity = arity
+
+            if arity == 1:
+                one_qubit_count += 1
+                q0 = qs[0]
+                if q0 not in parent_map:
+                    parent_map[q0] = q0
+                    size_map[q0] = 1
+            elif arity == 2:
+                two_qubit_count += 1
+                a, b = qs
+                if a not in parent_map:
+                    parent_map[a] = a
+                    size_map[a] = 1
+                if b not in parent_map:
+                    parent_map[b] = b
+                    size_map[b] = 1
+                ra = a
+                while parent_map[ra] != ra:
+                    parent_map[ra] = parent_map[parent_map[ra]]
+                    ra = parent_map[ra]
+                rb = b
+                while parent_map[rb] != rb:
+                    parent_map[rb] = parent_map[parent_map[rb]]
+                    rb = parent_map[rb]
+                if ra != rb:
+                    if size_map[ra] < size_map[rb]:
+                        ra, rb = rb, ra
+                    parent_map[rb] = ra
+                    size_map[ra] += size_map[rb]
+                if a < b:
+                    lo, hi = a, b
+                else:
+                    lo, hi = b, a
+                if hi > lo:
+                    span = hi - lo
+                    if span > bandwidth:
+                        bandwidth = span
+                    add_edge((lo, hi))
+                    if lo < min_edge_q:
+                        min_edge_q = lo
+                    if hi > max_edge_q:
+                        max_edge_q = hi
+            elif arity > 2:
+                multi_qubit_count += 1
+                q0 = qs[0]
+                if q0 not in parent_map:
+                    parent_map[q0] = q0
+                    size_map[q0] = 1
+                r0 = q0
+                while parent_map[r0] != r0:
+                    parent_map[r0] = parent_map[parent_map[r0]]
+                    r0 = parent_map[r0]
+                lo = q0
+                hi = q0
+                for q in qs[1:]:
+                    if q < lo:
+                        lo = q
+                    elif q > hi:
+                        hi = q
+                    if q not in parent_map:
+                        parent_map[q] = q
+                        size_map[q] = 1
+                    rq = q
+                    while parent_map[rq] != rq:
+                        parent_map[rq] = parent_map[parent_map[rq]]
+                        rq = parent_map[rq]
+                    if rq != r0:
+                        if size_map[r0] < size_map[rq]:
+                            r0, rq = rq, r0
+                        parent_map[rq] = r0
+                        size_map[r0] += size_map[rq]
+                if hi > lo:
+                    span = hi - lo
+                    if span > bandwidth:
+                        bandwidth = span
+                    add_edge((lo, hi))
+                    if lo < min_edge_q:
+                        min_edge_q = lo
+                    if hi > max_edge_q:
+                        max_edge_q = hi
+
+        active_qubit_count = len(parent_map)
+        active_comp_count = 0
+        max_active_size = 0
+        active_mask = 0
+        for q, p in parent_map.items():
+            if use_bitmask:
+                active_mask |= 1 << q
+            if q == p:
+                active_comp_count += 1
+                sz = size_map[q]
+                if sz > max_active_size:
+                    max_active_size = sz
+
+    if has_classical_control:
+        if not has_runtime_control:
+            has_runtime_control = circuit.has_runtime_control
+        if not has_measurements:
+            has_measurements = circuit.has_measurements
+
+    idle_qubits = num_qubits - active_qubit_count
+    num_components = active_comp_count + idle_qubits
+    max_component_size = max_active_size if (max_active_size > 0 or idle_qubits <= 0) else 1
+
+    cutwidth = _compute_cutwidth(edges, min_edge_q, max_edge_q)
+    fp = hash((num_qubits, circuit.num_clbits, tuple(fp_parts))) & _FP_MASK
+
+    profile = CircuitProfile(
+        num_qubits=num_qubits,
+        num_operations=num_operations,
+        is_clifford=is_clifford,
+        t_count=t_count,
+        non_clifford_count=non_clifford_count,
+        all_unitary_gates=all_unitary_gates,
+        has_effects=has_effects,
+        has_measurements=has_measurements,
+        has_classical_control=has_classical_control,
+        has_runtime_control=has_runtime_control,
+        one_qubit_count=one_qubit_count,
+        two_qubit_count=two_qubit_count,
+        multi_qubit_count=multi_qubit_count,
+        measurement_count=measurement_count,
+        max_arity=max_arity,
+        parameter_count=len(circuit.parameters),
+        active_qubit_count=active_qubit_count,
+        active_qubit_mask=active_mask if use_bitmask else None,
+        num_components=num_components,
+        max_component_size=max_component_size,
+        bandwidth=bandwidth,
+        cutwidth=cutwidth,
+        two_qubit_edge_count=len(edges),
+        structural_fingerprint=fp,
+    )
+
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE[circuit] = profile
+        _PROFILE_CACHE.move_to_end(circuit)
+        while len(_PROFILE_CACHE) > _PROFILE_CACHE_MAXSIZE:
+            _PROFILE_CACHE.popitem(last=False)
+    return profile
 
 
 def _available_memory():
@@ -65,11 +580,10 @@ def _fits(exponent, budget, coefficient=1):
 
 
 def _dense_readouts(observables, width, budget):
-    sparse = sum(
-        len(_pauli_terms(obs))
-        for obs in observables
-        if isinstance(obs, (SparsePauliString, SparseHamiltonian))
-    )
+    sparse = 0
+    for obs in observables:
+        if isinstance(obs, (SparsePauliString, SparseHamiltonian)):
+            sparse += len(_pauli_terms(obs))
     if not sparse:
         return observables
     if sparse * (3 * width + 256) > get_compute_kernel()._prepare_budget(budget).max_bytes:
@@ -94,6 +608,10 @@ def _dense_readouts(observables, width, budget):
 def _dense_bytes(width, density=False, itemsize=16):
     exponent = (2 if density else 1) * width + 6
     return ((1 << exponent) // 16) * itemsize if exponent < 63 else None
+
+
+def _stabilizer_workspace(width, terms):
+    return 1024 + width * (32 + 16 * ((terms + 63) // 64)) + 32 * terms
 
 
 def _gpu_status(device=None):
@@ -142,6 +660,7 @@ class AdaptivePlan:
     _components: object = field(default=None, repr=False, compare=False)
     _tensor: object = field(default=None, repr=False, compare=False)
     _stabilizer_values: tuple | None = field(default=None, repr=False, compare=False)
+    _profile: CircuitProfile | None = field(default=None, repr=False, compare=False)
 
     @property
     def supported(self):
@@ -181,13 +700,22 @@ class AdaptivePlan:
 
     def evaluate(self, bindings=None, *, backend="numpy", like=None, batch_shape=None):
         self.raise_for_errors()
-        if backend not in {"numpy", "torch", "jax"}:
+        if backend not in _EVAL_BACKENDS:
             raise ValidationError("Evaluation backend must be numpy, torch or jax.")
-        if self.selected_method == "pauli":
+        method = self.selected_method
+        if method == "pauli":
             return self._pauli.evaluate(
                 bindings, backend=backend, like=like, batch_shape=batch_shape
             )
-        if self.selected_method == "stabilizer":
+        if method == "stabilizer":
+            if (
+                bindings is None
+                and backend == "numpy"
+                and like is None
+                and batch_shape is None
+                and not self.circuit.parameters
+            ):
+                return np.array(self._stabilizer_values, dtype=float)
             from .pauli import _prepare_bindings
 
             ops, local, shape = _prepare_bindings(
@@ -202,15 +730,15 @@ class AdaptivePlan:
             for parameter in local.values():
                 values = values + parameter[..., None] * 0
             return ops.xp.broadcast_to(values, shape + (len(self.observables),))
-        if self.selected_method == "components":
+        if method == "components":
             return self._components.evaluate(
                 bindings, backend=backend, like=like, batch_shape=batch_shape
             )
-        if self.selected_method == "tensor-network":
+        if method == "tensor-network":
             return self._tensor.evaluate(
                 bindings, backend=backend, like=like, batch_shape=batch_shape
             )
-        if self.selected_method == "density":
+        if method == "density":
             from .dense import _TensorOps
             from .density import _expectations_from_density, density_matrix
 
@@ -224,9 +752,29 @@ class AdaptivePlan:
                 max_branches=self.max_branches,
                 batch_shape=batch_shape,
             )
-            ops = _TensorOps(backend, rho.real if like is None else like)
+            ops = (
+                _get_numpy_tensor_ops()
+                if backend == "numpy" and like is None
+                else _TensorOps(backend, rho.real if like is None else like)
+            )
             return _expectations_from_density(rho, self.observables, self.circuit.num_qubits, ops)
-        if self.selected_method == "statevector":
+        if method == "statevector":
+            if backend == "numpy" and like is None:
+                from .dense import _expectations_from_state, statevector
+
+                state = statevector(
+                    self.circuit,
+                    bindings,
+                    backend="numpy",
+                    max_qubits=(
+                        self.circuit.num_qubits if self.max_qubits is None else self.max_qubits
+                    ),
+                    max_memory_mb=self.max_memory_mb,
+                    batch_shape=batch_shape,
+                )
+                return _expectations_from_state(
+                    state, self.observables, self.circuit.num_qubits, _get_numpy_tensor_ops()
+                )
             from .dense import expectations
 
             return expectations(
@@ -240,7 +788,7 @@ class AdaptivePlan:
                 max_branches=self.max_branches,
                 batch_shape=batch_shape,
             )
-        if self.selected_method == "statevector-gpu":
+        if method == "statevector-gpu":
             import torch
 
             from ..runtime.backends import get_backend
@@ -295,17 +843,350 @@ class AdaptivePlan:
         get_compute_kernel().admit(
             rows * (1 + len(local) + len(self.observables)), self.max_memory_mb
         )
-        columns = {name: np.broadcast_to(value, shape).flat for name, value in local.items()}
+        if local:
+            names = tuple(local)
+            col_lists = [np.broadcast_to(local[name], shape).reshape(-1).tolist() for name in names]
+            row_bindings = [
+                dict(zip(names, vals, strict=False)) for vals in zip(*col_lists, strict=False)
+            ]
+        else:
+            row_bindings = [{} for _ in range(rows)]
         values = expectations_batch(
             self.circuit,
             self.observables,
-            [{name: column[i] for name, column in columns.items()} for i in range(rows)],
+            row_bindings,
             backend=self._runner,
             max_qubits=self.max_qubits,
             max_memory_mb=self.max_memory_mb,
             max_branches=self.max_branches,
         )
         return values.reshape(shape + (len(self.observables),))
+
+
+def _build_execution_plan(
+    circuit,
+    observables,
+    terms,
+    method,
+    budget,
+    policy,
+    max_qubits,
+    max_branches,
+    max_operations,
+    max_work,
+    max_pauli_terms,
+    max_bond_dimension,
+    device,
+    explicit_width,
+):
+    from .pauli import PauliPlan
+    from .planning import plan_density
+
+    candidates, selected, pauli, runner, mps_profile = [], None, None, None, None
+    components = None
+    tensor = None
+    stabilizer_values = None
+    deferred_stabilizer = False
+    profile = None
+
+    if explicit_width:
+        candidates.append(
+            ExecutionCandidate(method, False, "Source exceeds the explicit max_qubits limit.")
+        )
+    else:
+        profile = analyze_circuit(circuit)
+        has_effects = profile.has_effects
+        if device == "GPU" and (method not in {"auto", "statevector"} or has_effects):
+            candidates.append(
+                ExecutionCandidate(
+                    method, False, "GPU planning requires a unitary statevector route."
+                )
+            )
+        elif has_effects and method in {"statevector", "tensor-network"}:
+            candidates.append(
+                ExecutionCandidate(method, False, f"{method} requires a unitary circuit.")
+            )
+        else:
+            if device == "GPU":
+                method = "statevector"
+            width = profile.num_qubits
+            observables = _dense_readouts(observables, width, budget)
+            unitary = not has_effects
+            budget_bytes = budget * 2**20
+
+            if method in {"auto", "stabilizer"}:
+                workspace = _stabilizer_workspace(width, terms)
+                work = terms * width + profile.num_operations * ((terms + 63) // 64)
+                eligible = (
+                    unitary
+                    and profile.is_clifford
+                    and workspace <= budget_bytes
+                    and work <= max_work
+                )
+                candidates.append(
+                    ExecutionCandidate(
+                        "stabilizer",
+                        eligible,
+                        "Bit-packed exact Clifford readouts fit the work and memory budget."
+                        if eligible
+                        else (
+                            "Requires named Clifford gates and sufficient work and memory budgets."
+                        ),
+                        workspace,
+                    )
+                )
+                if eligible:
+                    if method == "stabilizer" or width >= 64 or len(observables) >= 16:
+                        selected = "stabilizer"
+                    else:
+                        # Keep reusable symbolic plans for small queries.
+                        deferred_stabilizer = True
+
+            if selected is None and method in {"auto", "pauli"}:
+                try:
+                    if not unitary:
+                        raise ResourceError("Pauli propagation requires a unitary circuit.")
+                    numerator, denominator = budget.as_integer_ratio()
+                    available_bytes = (numerator << 20) // denominator
+                    nodes = min(max_work, 100_000, available_bytes // 1024)
+                    term_limit = min(
+                        max_pauli_terms,
+                        available_bytes // (2 * (512 + 2 * ((width + 7) // 8))),
+                    )
+                    if nodes < 2 or term_limit < 1:
+                        raise ResourceError("Pauli graph/frontier bookkeeping exceeds the budget.")
+                    pauli = PauliPlan(
+                        circuit,
+                        observables,
+                        max_terms=term_limit,
+                        max_nodes=nodes,
+                        max_work=max_work,
+                        max_operations=max_operations,
+                        max_memory_mb=budget,
+                    )
+                    selected = "pauli"
+                    candidates.append(
+                        ExecutionCandidate(
+                            "pauli", True, "Bounded exact symbolic Pauli propagation completed."
+                        )
+                    )
+                except (ConversionError, ResourceError) as error:
+                    candidates.append(ExecutionCandidate("pauli", False, str(error)))
+
+            if selected is None and deferred_stabilizer:
+                selected = "stabilizer"
+
+            if selected is None and method in {"auto", "mps"}:
+                if not unitary or 256 * width > budget_bytes:
+                    mps_profile, reason = (
+                        None,
+                        "MPS requires a unitary circuit and sufficient site workspace.",
+                    )
+                elif width > max_work or profile.num_operations > max_work:
+                    mps_profile, reason = (
+                        None,
+                        "MPS site or operation bookkeeping exceeds max_work.",
+                    )
+                elif profile.max_arity > 2:
+                    mps_profile, reason = (None, "MPS requires one/two-wire gates.")
+                elif profile.two_qubit_count == 0:
+                    peak = width * 288 + 1280
+                    mps_profile = {
+                        "max_bond": 1,
+                        "max_log2_bond": 0,
+                        "workspace_bytes": peak,
+                        "analysis_complete": True,
+                        "routing_swaps": 0,
+                        "svd_work": 0,
+                        "split_work": 0,
+                        "splits": 0,
+                        "truncation": "none_full_bond_retained",
+                    }
+                    reason = "Routed MPS tensor shapes and workspace admitted."
+                else:
+                    from ._mps import _layout
+
+                    mps_profile, reason = _layout(circuit, max_bond_dimension, max_work)
+
+                eligible = bool(
+                    mps_profile
+                    and mps_profile["analysis_complete"]
+                    and mps_profile["max_bond"] <= max_bond_dimension
+                    and mps_profile["workspace_bytes"] <= budget_bytes
+                )
+                candidates.append(
+                    ExecutionCandidate(
+                        "mps",
+                        eligible,
+                        reason
+                        if eligible or mps_profile is None
+                        else "Exact MPS bond/workspace bound exceeds policy.",
+                        None if mps_profile is None else mps_profile["workspace_bytes"],
+                    )
+                )
+                if eligible:
+                    selected = "mps"
+
+            if selected is None and method in {"auto", "components"}:
+                if method == "auto" and unitary and profile.is_single_connected_component:
+                    candidates.append(
+                        ExecutionCandidate(
+                            "components",
+                            False,
+                            "No smaller dependency factor; prefer the unfactored executor.",
+                            None,
+                        )
+                    )
+                else:
+                    from .components import ComponentPlan
+
+                    try:
+                        components = ComponentPlan(
+                            circuit,
+                            observables,
+                            max_qubits=max_qubits,
+                            max_memory_mb=budget,
+                            max_branches=max_branches,
+                            max_work=max_work,
+                            max_operations=max_operations,
+                        )
+                        useful = (
+                            len(components.components) != 1
+                            or len(components.components[0][0]) < width
+                        )
+                        eligible = method == "components" or useful
+                        candidates.append(
+                            ExecutionCandidate(
+                                "components",
+                                eligible,
+                                "Independent quantum/classical factors fit the memory budget."
+                                if eligible
+                                else (
+                                    "No smaller dependency factor; prefer the unfactored executor."
+                                ),
+                                components.working_bytes,
+                            )
+                        )
+                        if eligible:
+                            selected = "components"
+                    except ResourceError as error:
+                        candidates.append(ExecutionCandidate("components", False, str(error)))
+
+            if selected is None and method in {"auto", "tensor-network"} and unitary:
+                from ..compute._contraction import TensorNetworkPlan
+
+                try:
+                    tensor = TensorNetworkPlan(
+                        circuit,
+                        observables,
+                        max_memory_mb=budget,
+                        max_work=max_work,
+                        max_operations=max_operations,
+                    )
+                    dense_size = _dense_bytes(width)
+                    preferred = (
+                        method == "tensor-network"
+                        or dense_size is None
+                        or tensor.working_bytes < dense_size
+                    )
+                    if preferred:
+                        selected = "tensor-network"
+                    candidates.append(
+                        ExecutionCandidate(
+                            "tensor-network",
+                            preferred,
+                            "An exact contraction path fits the slicing and memory budgets."
+                            if preferred
+                            else "A path fits, but the dense working model is smaller.",
+                            tensor.working_bytes,
+                        )
+                    )
+                except ResourceError as error:
+                    candidates.append(ExecutionCandidate("tensor-network", False, str(error)))
+
+            if selected is None and method in {"auto", "statevector", "density"}:
+                density = not unitary or method == "density"
+                chosen = "density" if density else "statevector"
+                fits = _fits((2 if density else 1) * width + 6, budget)
+                working_bytes = _dense_bytes(width, density)
+                reason = (
+                    "Four-buffer dense working model fits the memory budget."
+                    if fits
+                    else "Four-buffer dense working model exceeds the memory budget."
+                )
+                if fits and density and not profile.has_runtime_control:
+                    try:
+                        records = plan_density(circuit, max_branches=max_branches)
+                        from .density import _resource_check
+
+                        if working_bytes is not None:
+                            working_bytes *= records.peak_branches
+                        _resource_check(circuit, max_qubits, budget, branches=records.peak_branches)
+                    except (ResourceError, ConversionError) as error:
+                        fits, reason = False, str(error)
+                candidates.append(
+                    ExecutionCandidate(
+                        chosen,
+                        fits,
+                        reason,
+                        working_bytes,
+                    )
+                )
+                if fits:
+                    selected = chosen
+                if not density and device in {"GPU", "auto"}:
+                    from ..runtime.backends import get_backend
+                    from ._cuda import _backend_state_itemsize
+
+                    cuda = get_backend("gpu")
+                    device_name = getattr(cuda, "device", None)
+                    available, free = (
+                        _gpu_status() if device_name is None else _gpu_status(device_name)
+                    )
+                    needed = _dense_bytes(width, itemsize=_backend_state_itemsize(cuda))
+                    gpu_ok = (
+                        available and needed is not None and needed <= min(free // 2, budget_bytes)
+                    )
+                    candidates.append(
+                        ExecutionCandidate(
+                            "statevector-gpu",
+                            gpu_ok,
+                            "CUDA state buffers fit the requested and device budgets."
+                            if gpu_ok
+                            else "CUDA unavailable or insufficient free device memory.",
+                            needed,
+                        )
+                    )
+                    if gpu_ok:
+                        selected = "statevector-gpu"
+                    elif device == "GPU":
+                        selected = None
+
+            if selected == "stabilizer":
+                from ._stabilizer import readouts
+
+                stabilizer_values = readouts(circuit, observables)
+            elif selected == "mps":
+                runner = _get_mps_runner(max_bond_dimension, max_operations, max_work)
+
+    return AdaptivePlan(
+        circuit,
+        observables,
+        selected,
+        budget,
+        policy,
+        max_qubits,
+        max_branches,
+        tuple(candidates),
+        mps_profile,
+        pauli,
+        runner,
+        device,
+        components,
+        tensor,
+        stabilizer_values,
+        profile,
+    )
 
 
 def plan_execution(
@@ -330,299 +1211,123 @@ def plan_execution(
     reject circuits whose actual bond ranks would be lower. Selection never
     retries an execution failure with an unbudgeted algorithm.
     """
-    from .batch import _observables
-    from .pauli import PauliPlan
-    from .planning import plan_density
-
-    allowed = {
-        "auto",
-        "pauli",
-        "stabilizer",
-        "mps",
-        "statevector",
-        "density",
-        "components",
-        "tensor-network",
-    }
     if (
         not isinstance(method, str)
-        or method not in allowed
+        or method not in _ALLOWED_METHODS
         or not isinstance(device, str)
-        or device not in {"CPU", "GPU", "auto"}
+        or device not in _ALLOWED_DEVICES
     ):
         raise ValidationError("Unknown execution method or device (CPU, GPU, auto).")
-    _check_circuit_limits(circuit, max_operations=max_operations)
+    _require_circuit(circuit)
+    integer(max_operations, "max_operations", 1)
     integer(max_work, "max_work", 1)
     integer(max_pauli_terms, "max_pauli_terms", 1)
     integer(max_bond_dimension, "max_bond_dimension", 1)
     integer(max_branches, "max_branches", 1)
     if max_qubits is not None:
         integer(max_qubits, "max_qubits", 1)
-    observables = _observables(observables, [circuit], allow_sparse=True)
-    terms = sum(len(_pauli_terms(observable)) for observable in observables)
-    if terms * (1 + circuit.num_qubits) > max_work:
-        raise ResourceError("Readout descriptions exceed max_work.")
+
     explicit_width = max_qubits is not None and circuit.num_qubits > max_qubits
     budget, policy = (
         (0.0, "not_queried_after_explicit_width_rejection")
         if explicit_width and max_memory_mb is None
         else _budget(max_memory_mb)
     )
-    candidates, selected, pauli, runner, mps_profile = [], None, None, None, None
     if budget:
         budget = memory_budget(budget)
-    components = None
-    tensor = None
-    stabilizer_values = None
-    deferred_stabilizer = False
+
+    # Fast-path O(1) cache probe for already-normalized observable tuples.
+    if device == "CPU" and not explicit_width and type(observables) is tuple:
+        fast_key = (
+            circuit,
+            observables,
+            method,
+            budget,
+            policy,
+            max_qubits,
+            max_branches,
+            max_operations,
+            max_work,
+            max_pauli_terms,
+            max_bond_dimension,
+        )
+        from ..compute._cache import _cache_key
+
+        try:
+            lookup = _cache_key(fast_key)
+        except TypeError:
+            lookup = None
+        if lookup is not None:
+            with _PLAN_CACHE.lock:
+                hit = _PLAN_CACHE.values.get(lookup)
+                if hit is not None:
+                    _PLAN_CACHE.hits += 1
+                    _PLAN_CACHE.values.move_to_end(lookup)
+                    return hit[0]
+
     if explicit_width:
-        candidates.append(
-            ExecutionCandidate(method, False, "Source exceeds the explicit max_qubits limit.")
-        )
-    elif device == "GPU" and (method not in {"auto", "statevector"} or circuit.has_effects):
-        candidates.append(
-            ExecutionCandidate(method, False, "GPU planning requires a unitary statevector route.")
-        )
-    elif circuit.has_effects and method in {"statevector", "tensor-network"}:
-        candidates.append(
-            ExecutionCandidate(method, False, f"{method} requires a unitary circuit.")
-        )
+        _check_circuit_limits(circuit, max_operations=max_operations)
     else:
-        if device == "GPU":
-            method = "statevector"
-        observables = _dense_readouts(observables, circuit.num_qubits, budget)
-        unitary = not circuit.has_effects
-        if method in {"auto", "stabilizer"}:
-            from ._stabilizer import readout_workspace, supported
+        profile = analyze_circuit(circuit)
+        if profile.has_classical_control or profile.num_operations > max_operations:
+            _check_circuit_limits(circuit, max_operations=max_operations)
 
-            workspace = readout_workspace(circuit.num_qubits, terms)
-            work = terms * circuit.num_qubits + len(circuit.operations) * ((terms + 63) // 64)
-            eligible = (
-                unitary
-                and supported(circuit)
-                and workspace <= memory_budget(budget) * 2**20
-                and work <= max_work
-            )
-            candidates.append(
-                ExecutionCandidate(
-                    "stabilizer",
-                    eligible,
-                    "Bit-packed exact Clifford readouts fit the work and memory budget."
-                    if eligible
-                    else "Requires named Clifford gates and sufficient work and memory budgets.",
-                    workspace,
-                )
-            )
-            if eligible:
-                if method == "stabilizer" or circuit.num_qubits >= 64 or len(observables) >= 16:
-                    selected = "stabilizer"
-                else:
-                    # Keep reusable symbolic plans for small queries.
-                    deferred_stabilizer = True
-        if selected is None and method in {"auto", "pauli"}:
-            try:
-                if not unitary:
-                    raise ResourceError("Pauli propagation requires a unitary circuit.")
-                numerator, denominator = budget.as_integer_ratio()
-                available_bytes = (numerator << 20) // denominator
-                nodes = min(max_work, 100_000, available_bytes // 1024)
-                term_limit = min(
-                    max_pauli_terms,
-                    available_bytes // (2 * (512 + 2 * ((circuit.num_qubits + 7) // 8))),
-                )
-                if nodes < 2 or term_limit < 1:
-                    raise ResourceError("Pauli graph/frontier bookkeeping exceeds the budget.")
-                pauli = PauliPlan(
-                    circuit,
-                    observables,
-                    max_terms=term_limit,
-                    max_nodes=nodes,
-                    max_work=max_work,
-                    max_operations=max_operations,
-                    max_memory_mb=budget,
-                )
-                selected = "pauli"
-                candidates.append(
-                    ExecutionCandidate(
-                        "pauli", True, "Bounded exact symbolic Pauli propagation completed."
-                    )
-                )
-            except (ConversionError, ResourceError) as error:
-                candidates.append(ExecutionCandidate("pauli", False, str(error)))
-        if selected is None and deferred_stabilizer:
-            selected = "stabilizer"
-        if selected is None and method in {"auto", "mps"}:
-            from ._mps import _layout
+    from .batch import _observables
 
-            mps_profile, reason = (
-                _layout(circuit, max_bond_dimension, max_work)
-                if unitary and 256 * circuit.num_qubits <= budget * 2**20
-                else (None, "MPS requires a unitary circuit and sufficient site workspace.")
-            )
-            eligible = bool(
-                mps_profile
-                and mps_profile["analysis_complete"]
-                and mps_profile["max_bond"] <= max_bond_dimension
-                and mps_profile["workspace_bytes"] <= budget * 2**20
-            )
-            candidates.append(
-                ExecutionCandidate(
-                    "mps",
-                    eligible,
-                    reason
-                    if eligible or mps_profile is None
-                    else "Exact MPS bond/workspace bound exceeds policy.",
-                    None if mps_profile is None else mps_profile["workspace_bytes"],
-                )
-            )
-            if eligible:
-                selected = "mps"
-        if selected is None and method in {"auto", "components"}:
-            from .components import ComponentPlan
+    observables = _observables(observables, [circuit], allow_sparse=True)
+    terms = sum(len(_pauli_terms(observable)) for observable in observables)
+    if terms * (1 + circuit.num_qubits) > max_work:
+        raise ResourceError("Readout descriptions exceed max_work.")
 
-            try:
-                components = ComponentPlan(
-                    circuit,
-                    observables,
-                    max_qubits=max_qubits,
-                    max_memory_mb=budget,
-                    max_branches=max_branches,
-                    max_work=max_work,
-                    max_operations=max_operations,
-                )
-                useful = (
-                    len(components.components) != 1
-                    or len(components.components[0][0]) < circuit.num_qubits
-                )
-                eligible = method == "components" or useful
-                candidates.append(
-                    ExecutionCandidate(
-                        "components",
-                        eligible,
-                        "Independent quantum/classical factors fit the memory budget."
-                        if eligible
-                        else "No smaller dependency factor; prefer the unfactored executor.",
-                        components.working_bytes,
-                    )
-                )
-                if eligible:
-                    selected = "components"
-            except ResourceError as error:
-                candidates.append(ExecutionCandidate("components", False, str(error)))
-        if selected is None and method in {"auto", "tensor-network"} and unitary:
-            from ..compute._contraction import TensorNetworkPlan
+    if device == "CPU" and not explicit_width:
+        cache_key = (
+            circuit,
+            observables,
+            method,
+            budget,
+            policy,
+            max_qubits,
+            max_branches,
+            max_operations,
+            max_work,
+            max_pauli_terms,
+            max_bond_dimension,
+        )
+        return _PLAN_CACHE.get(
+            cache_key,
+            lambda: _build_execution_plan(
+                circuit,
+                observables,
+                terms,
+                method,
+                budget,
+                policy,
+                max_qubits,
+                max_branches,
+                max_operations,
+                max_work,
+                max_pauli_terms,
+                max_bond_dimension,
+                device,
+                explicit_width,
+            ),
+        )
 
-            try:
-                tensor = TensorNetworkPlan(
-                    circuit,
-                    observables,
-                    max_memory_mb=budget,
-                    max_work=max_work,
-                    max_operations=max_operations,
-                )
-                dense_size = _dense_bytes(circuit.num_qubits)
-                preferred = (
-                    method == "tensor-network"
-                    or dense_size is None
-                    or tensor.working_bytes < dense_size
-                )
-                if preferred:
-                    selected = "tensor-network"
-                candidates.append(
-                    ExecutionCandidate(
-                        "tensor-network",
-                        preferred,
-                        "An exact contraction path fits the slicing and memory budgets."
-                        if preferred
-                        else "A path fits, but the dense working model is smaller.",
-                        tensor.working_bytes,
-                    )
-                )
-            except ResourceError as error:
-                candidates.append(ExecutionCandidate("tensor-network", False, str(error)))
-        if selected is None and method in {"auto", "statevector", "density"}:
-            density = not unitary or method == "density"
-            chosen = "density" if density else "statevector"
-            fits = _fits((2 if density else 1) * circuit.num_qubits + 6, budget)
-            working_bytes = _dense_bytes(circuit.num_qubits, density)
-            reason = (
-                "Four-buffer dense working model fits the memory budget."
-                if fits
-                else "Four-buffer dense working model exceeds the memory budget."
-            )
-            if fits and density and not circuit.has_runtime_control:
-                try:
-                    records = plan_density(circuit, max_branches=max_branches)
-                    from .density import _resource_check
-
-                    if working_bytes is not None:
-                        working_bytes *= records.peak_branches
-                    _resource_check(circuit, max_qubits, budget, branches=records.peak_branches)
-                except (ResourceError, ConversionError) as error:
-                    fits, reason = False, str(error)
-            candidates.append(
-                ExecutionCandidate(
-                    chosen,
-                    fits,
-                    reason,
-                    working_bytes,
-                )
-            )
-            if fits:
-                selected = chosen
-            if not density and device in {"GPU", "auto"}:
-                from ..runtime.backends import get_backend
-                from ._cuda import _backend_state_itemsize
-
-                cuda = get_backend("gpu")
-                device_name = getattr(cuda, "device", None)
-                available, free = _gpu_status() if device_name is None else _gpu_status(device_name)
-                needed = _dense_bytes(circuit.num_qubits, itemsize=_backend_state_itemsize(cuda))
-                gpu_ok = (
-                    available and needed is not None and needed <= min(free // 2, budget * 2**20)
-                )
-                candidates.append(
-                    ExecutionCandidate(
-                        "statevector-gpu",
-                        gpu_ok,
-                        "CUDA state buffers fit the requested and device budgets."
-                        if gpu_ok
-                        else "CUDA unavailable or insufficient free device memory.",
-                        needed,
-                    )
-                )
-                if gpu_ok:
-                    selected = "statevector-gpu"
-                elif device == "GPU":
-                    selected = None
-        if selected == "stabilizer":
-            from ._stabilizer import readouts
-
-            stabilizer_values = readouts(circuit, observables)
-        elif selected == "mps":
-            from ._mps import MPSBackend
-
-            runner = MPSBackend(
-                max_bond_dimension=max_bond_dimension,
-                max_operations=max_operations,
-                max_work=max_work,
-            )
-    return AdaptivePlan(
+    return _build_execution_plan(
         circuit,
         observables,
-        selected,
+        terms,
+        method,
         budget,
         policy,
         max_qubits,
         max_branches,
-        tuple(candidates),
-        mps_profile,
-        pauli,
-        runner,
+        max_operations,
+        max_work,
+        max_pauli_terms,
+        max_bond_dimension,
         device,
-        components,
-        tensor,
-        stabilizer_values,
+        explicit_width,
     )
 
 
@@ -651,24 +1356,27 @@ class AdaptiveBackend:
     def __post_init__(self):
         from ..interop._parameter_batches import CircuitCache
 
-        object.__setattr__(self, "_cache", CircuitCache(16))
+        object.__setattr__(self, "_cache", CircuitCache(64))
 
     def expectations_batch(self, circuits, observables, *, options):
         from ..interop._parameter_batches import parameter_batches
-        from ..ir.core import UNITARY_GATES
         from ..runtime.backends import _LocalBackend, get_backend
 
-        options = replace(options, max_memory_mb=memory_budget(options.max_memory_mb))
-        output = np.empty((len(circuits), len(observables)))
+        budget_mb = memory_budget(options.max_memory_mb)
+        options = replace(options, max_memory_mb=budget_mb)
+        budget_bytes = int(budget_mb * (2**20))
+        obs_tuple = tuple(observables)
+        n_obs = len(obs_tuple)
+        output = np.empty((len(circuits), n_obs))
         numpy_dev = get_backend("numpy")
         can_dense_fast = (
             type(numpy_dev) is _LocalBackend and numpy_dev.capabilities.gates == UNITARY_GATES
         )
-        for rows, prototype, bindings in parameter_batches(circuits, options.max_memory_mb):
+        for rows, prototype, bindings in parameter_batches(circuits, budget_mb):
             key = (
                 prototype,
-                tuple(observables),
-                options.max_memory_mb,
+                obs_tuple,
+                budget_mb,
                 options.max_qubits,
                 options.max_branches,
             )
@@ -677,47 +1385,73 @@ class AdaptiveBackend:
                 lambda prototype=prototype: plan_execution(
                     prototype,
                     observables,
-                    max_memory_mb=options.max_memory_mb,
+                    max_memory_mb=budget_mb,
                     max_qubits=options.max_qubits,
                     max_branches=options.max_branches,
                 ),
             )
             plan.raise_for_errors()
+            n_rows = len(rows)
+            is_contiguous = n_rows > 0 and (rows[-1] - rows[0] + 1 == n_rows)
+            row_offset = rows[0] if is_contiguous else 0
+            profile = plan._profile if plan._profile is not None else analyze_circuit(prototype)
+            sel = plan.selected_method
+
             if (
                 can_dense_fast
-                and plan.selected_method in {"statevector", "mps"}
-                and not prototype.has_effects
-                and prototype.num_qubits <= 16
-                and (options.max_qubits is None or prototype.num_qubits <= options.max_qubits)
-                and all(op.name in UNITARY_GATES for op in prototype.operations)
+                and sel in {"statevector", "mps"}
+                and not profile.has_effects
+                and profile.num_qubits <= 16
+                and (options.max_qubits is None or profile.num_qubits <= options.max_qubits)
+                and profile.all_unitary_gates
             ):
-                row_bytes = (
-                    64 * (1 << prototype.num_qubits) + 8 * len(bindings) + 64 * len(observables)
-                )
-                budget_bytes = int(options.max_memory_mb * (2**20))
+                row_bytes = 64 * (1 << profile.num_qubits) + 8 * len(bindings) + 64 * n_obs
                 if row_bytes <= budget_bytes:
-                    from .dense import _expectations_from_state, _TensorOps, statevector
+                    from .dense import _expectations_from_state, statevector
 
-                    ops = _TensorOps()
+                    ops = _get_numpy_tensor_ops()
                     chunk = max(1, min(128, budget_bytes // (2 * row_bytes)))
-                    for start in range(0, len(rows), chunk):
-                        selected = rows[start : start + chunk]
-                        parameters = {k: v[start : start + chunk] for k, v in bindings.items()}
+                    if chunk >= n_rows:
                         states = statevector(
                             prototype,
-                            parameters,
+                            bindings,
                             backend="numpy",
-                            batch_shape=(len(selected),),
+                            batch_shape=(n_rows,),
                             max_qubits=options.max_qubits,
-                            max_memory_mb=options.max_memory_mb,
+                            max_memory_mb=budget_mb,
                         )
-                        output[list(selected)] = _expectations_from_state(
-                            states, observables, prototype.num_qubits, ops
-                        )
+                        res = _expectations_from_state(states, observables, profile.num_qubits, ops)
+                        if is_contiguous:
+                            output[row_offset : row_offset + n_rows] = res
+                        else:
+                            output[list(rows)] = res
+                    else:
+                        for start in range(0, n_rows, chunk):
+                            end = min(start + chunk, n_rows)
+                            parameters = {k: v[start:end] for k, v in bindings.items()}
+                            states = statevector(
+                                prototype,
+                                parameters,
+                                backend="numpy",
+                                batch_shape=(end - start,),
+                                max_qubits=options.max_qubits,
+                                max_memory_mb=budget_mb,
+                            )
+                            res = _expectations_from_state(
+                                states, observables, profile.num_qubits, ops
+                            )
+                            if is_contiguous:
+                                output[row_offset + start : row_offset + end] = res
+                            else:
+                                output[list(rows[start:end])] = res
                     continue
-            if plan.selected_method == "stabilizer":
-                output[list(rows)] = plan._stabilizer_values
-            elif plan.selected_method in {
+
+            if sel == "stabilizer":
+                if is_contiguous:
+                    output[row_offset : row_offset + n_rows] = plan._stabilizer_values
+                else:
+                    output[list(rows)] = plan._stabilizer_values
+            elif sel in {
                 "pauli",
                 "components",
                 "density",
@@ -726,46 +1460,58 @@ class AdaptiveBackend:
             }:
                 # Bound each chunk by the representation's per-row admission
                 # model; avoid retaining a full trajectory's quantum states.
-                representation = {
-                    "pauli": plan._pauli,
-                    "tensor-network": plan._tensor,
-                    "components": plan._components,
-                }.get(plan.selected_method)
+                if sel == "pauli":
+                    representation = plan._pauli
+                elif sel == "tensor-network":
+                    representation = plan._tensor
+                elif sel == "components":
+                    representation = plan._components
+                else:
+                    representation = None
+
                 if representation is not None:
                     per_row = getattr(representation, "working_bytes", None)
                     if per_row is None:
                         per_row = 8 * (len(representation._nodes) + 8)
                 else:
                     per_row = next(
-                        c.working_bytes
-                        for c in plan.candidates
-                        if c.method == plan.selected_method and c.eligible
+                        c.working_bytes for c in plan.candidates if c.method == sel and c.eligible
                     )
                 chunk = 1
                 if per_row is not None:
-                    per_row += 8 * len(bindings) + 64 * len(observables)
-                    if not prototype.has_runtime_control:
-                        chunk = max(
-                            1, int(memory_budget(options.max_memory_mb) * 2**20) // (2 * per_row)
-                        )
-                for start in range(0, len(rows), chunk):
-                    selected = rows[start : start + chunk]
-                    parameters = {k: v[start : start + chunk] for k, v in bindings.items()}
-                    if representation is not None:
-                        result = representation.evaluate(parameters, batch_shape=(len(selected),))
+                    per_row += 8 * len(bindings) + 64 * n_obs
+                    if not profile.has_runtime_control:
+                        chunk = max(1, budget_bytes // (2 * per_row))
+                eval_fn = representation.evaluate if representation is not None else plan.evaluate
+                if chunk >= n_rows:
+                    result = eval_fn(bindings, batch_shape=(n_rows,))
+                    if is_contiguous:
+                        output[row_offset : row_offset + n_rows] = result
                     else:
-                        result = plan.evaluate(parameters, batch_shape=(len(selected),))
-                    output[list(selected)] = result
+                        output[list(rows)] = result
+                else:
+                    for start in range(0, n_rows, chunk):
+                        end = min(start + chunk, n_rows)
+                        parameters = {k: v[start:end] for k, v in bindings.items()}
+                        result = eval_fn(parameters, batch_shape=(end - start,))
+                        if is_contiguous:
+                            output[row_offset + start : row_offset + end] = result
+                        else:
+                            output[list(rows[start:end])] = result
             else:
                 # The MPS provider owns its numeric batching contract.
                 from .batch import expectations_batch
 
-                output[list(rows)] = expectations_batch(
+                res = expectations_batch(
                     [circuits[i] for i in rows],
                     plan.observables,
                     backend=plan._runner,
                     **options.__dict__,
                 )
+                if is_contiguous:
+                    output[row_offset : row_offset + n_rows] = res
+                else:
+                    output[list(rows)] = res
         return output
 
     def run(self, circuit, *, options):

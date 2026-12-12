@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Set
-from dataclasses import dataclass, replace
+from dataclasses import FrozenInstanceError, dataclass, replace
 from numbers import Integral
 
 import numpy as np
@@ -79,7 +79,8 @@ CHANNEL_GATES = frozenset(
     {"amplitude_damping", "phase_damping", "depolarizing", "bit_flip", "phase_flip", "kraus"}
 )
 UNITARY_GATES = GATES_V3 - {"measure", "barrier"}
-GATES.update({name: (1, 1) for name in CHANNEL_GATES - {"kraus"}})
+_PARAM_CHANNEL_GATES = CHANNEL_GATES - {"kraus"}
+GATES.update({name: (1, 1) for name in _PARAM_CHANNEL_GATES})
 GATES.update({"kraus": (None, 0), "reset": (1, 0), "if_else": (0, 0)})
 GATES_V4 = frozenset(GATES)
 GATES["classical_set"] = (0, 1)
@@ -91,8 +92,58 @@ _ZERO_PHASE = Expression()
 GATES_V2 = GATES_V3 - {"unitary"}
 GATES_V1 = GATES_V2 - {"u", "sxdg", "cp", "crx", "cry", "crz", "ch", "cswap", "iswap"}
 
+_SIMPLE_UNITARY_GATES = UNITARY_GATES - {"unitary"}
+_PLAIN_GATES = _SIMPLE_UNITARY_GATES | frozenset({"barrier", "reset", "measure"})
+_CLBIT_GATES = frozenset({"measure", "classical_set"})
+_ZERO_QUBIT_GATES = LOOP_OPERATIONS | frozenset({"if_else", "classical_set", "index_error"})
+_EFFECT_EXEMPT_GATES = UNITARY_GATES | frozenset({"barrier"})
+
+# Fast-path adjoint tables matching compiler.inverse on PORTABLE_BASIS | {"barrier"}.
+_FAST_INVERSE_BASIS = (GATES_V1 | frozenset({"unitary"})) - frozenset({"measure"})
+_FAST_SELF_INVERSE = frozenset(
+    {"id", "x", "y", "z", "h", "cx", "cy", "cz", "swap", "ccx", "barrier"}
+)
+_FAST_ADJOINT = {"s": "sdg", "sdg": "s", "t": "tdg", "tdg": "t", "sx": "sxdg"}
+_FAST_ROTATIONS = frozenset({"rx", "ry", "rz", "p", "rxx", "ryy", "rzz"})
+
+# Precomputed IR schema field sets for O(1) dict-key checks in _from_dict.
+_CIRCUIT_FIELDS = frozenset(
+    {"schema", "version", "bit_order", "num_qubits", "num_clbits", "global_phase", "operations"}
+)
+_VALID_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, IR_VERSION})
+_OP_FIELDS_V1_2 = frozenset({"name", "qubits", "clbits", "params"})
+_OP_FIELDS_V3 = frozenset({"name", "qubits", "clbits", "params", "matrix"})
+_OP_FIELDS_V4_PLUS = frozenset(
+    {"name", "qubits", "clbits", "params", "matrix", "kraus", "condition", "blocks"}
+)
+_COND_FIELDS = frozenset({"bits", "value"})
+
+_obj_new = object.__new__
+_obj_setattr = object.__setattr__
+_PARAM_EXPR_CACHE: dict[str, Expression] = {}
+
+
+def _fast_expression(value):
+    t = type(value)
+    if t is Expression:
+        return value
+    if t is Parameter:
+        name = value.name
+        cached = _PARAM_EXPR_CACHE.get(name)
+        if cached is not None:
+            return cached
+        expr = expression(value)
+        if len(_PARAM_EXPR_CACHE) < 4096:
+            _PARAM_EXPR_CACHE[name] = expr
+        return expr
+    return expression(value)
+
 
 def integer(value, label: str, minimum: int = 0) -> int:
+    if type(value) is int:
+        if value >= minimum:
+            return value
+        raise ValidationError(f"{label} must be an integer >= {minimum}.")
     if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
         raise ValidationError(f"{label} must be an integer >= {minimum}.")
     return int(value)
@@ -110,7 +161,7 @@ def _decode_complex(value):
     return complex(real(value[0]), real(value[1]))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClassicalCondition:
     """Equality against classical bits in least-significant-bit-first order."""
 
@@ -118,18 +169,46 @@ class ClassicalCondition:
     value: int = 1
 
     def __post_init__(self):
-        bits = tuple(integer(bit, "condition bit") for bit in self.bits)
-        value = integer(self.value, "condition value")
-        if not bits or len(set(bits)) != len(bits) or value.bit_length() > len(bits):
+        raw_bits = self.bits
+        if type(raw_bits) is tuple and len(raw_bits) == 1:
+            b0 = raw_bits[0]
+            bits = raw_bits if (type(b0) is int and b0 >= 0) else (integer(b0, "condition bit"),)
+        else:
+            bits = tuple(integer(bit, "condition bit") for bit in raw_bits)
+        raw_val = self.value
+        value = (
+            raw_val
+            if (type(raw_val) is int and raw_val >= 0)
+            else integer(raw_val, "condition value")
+        )
+        n_bits = len(bits)
+        if not n_bits or (n_bits > 1 and len(set(bits)) != n_bits) or value.bit_length() > n_bits:
             raise ValidationError("A condition needs unique bits and a value fitting those bits.")
-        object.__setattr__(self, "bits", bits)
-        object.__setattr__(self, "value", value)
+        if bits is not raw_bits:
+            _cc_set_bits(self, bits)
+        if value is not raw_val:
+            _cc_set_value(self, value)
 
     def matches(self, ones):
-        return all((bit in ones) == bool((self.value >> i) & 1) for i, bit in enumerate(self.bits))
+        val = self.value
+        for i, bit in enumerate(self.bits):
+            if (bit in ones) != bool((val >> i) & 1):
+                return False
+        return True
 
 
-@dataclass(frozen=True)
+_cc_set_bits = ClassicalCondition.bits.__set__
+_cc_set_value = ClassicalCondition.value.__set__
+
+
+def _fast_condition(bits: tuple[int, ...], value: int) -> ClassicalCondition:
+    cond = _obj_new(ClassicalCondition)
+    _cc_set_bits(cond, bits)
+    _cc_set_value(cond, value)
+    return cond
+
+
+@dataclass(frozen=True, slots=True)
 class Operation:
     name: str
     qubits: tuple[int, ...]
@@ -141,34 +220,128 @@ class Operation:
     blocks: tuple[Circuit, ...] = ()
 
     def __post_init__(self):
-        if not isinstance(self.name, str) or self.name not in GATES:
-            raise ValidationError(f"Unknown gate {self.name!r}.")
-        object.__setattr__(self, "name", str.__str__(self.name))
-        qubits = tuple(integer(q, "qubit") for q in self.qubits)
-        clbits = tuple(integer(c, "classical bit") for c in self.clbits)
-        arity, nparams = GATES[self.name]
-        if (
-            not qubits
-            and self.name not in LOOP_OPERATIONS
-            and self.name not in {"if_else", "classical_set", "index_error"}
-        ) or (arity is not None and len(qubits) != arity):
-            raise ValidationError(f"{self.name} expects {arity or 'one or more'} qubits.")
-        if len(set(qubits)) != len(qubits):
+        name = self.name
+        if type(name) is str:
+            spec = GATES.get(name)
+            if spec is None:
+                raise ValidationError(f"Unknown gate {name!r}.")
+        else:
+            if not isinstance(name, str) or name not in GATES:
+                raise ValidationError(f"Unknown gate {name!r}.")
+            name = str.__str__(name)
+            _op_set_name(self, name)
+            spec = GATES[name]
+
+        arity, nparams = spec
+
+        # Validate qubits with zero-allocation fast paths for 1/2/3-qubit gates.
+        raw_qubits = self.qubits
+        if type(raw_qubits) is tuple:
+            nq = len(raw_qubits)
+            if nq == 1:
+                q0 = raw_qubits[0]
+                if type(q0) is int and q0 >= 0:
+                    qubits = raw_qubits
+                else:
+                    qubits = (integer(q0, "qubit"),)
+            elif nq == 2:
+                q0, q1 = raw_qubits
+                if type(q0) is int and type(q1) is int and q0 >= 0 and q1 >= 0:
+                    qubits = raw_qubits
+                else:
+                    qubits = (integer(q0, "qubit"), integer(q1, "qubit"))
+            elif nq == 0:
+                qubits = raw_qubits
+            elif nq == 3:
+                q0, q1, q2 = raw_qubits
+                if (
+                    type(q0) is int
+                    and type(q1) is int
+                    and type(q2) is int
+                    and q0 >= 0
+                    and q1 >= 0
+                    and q2 >= 0
+                ):
+                    qubits = raw_qubits
+                else:
+                    qubits = (
+                        integer(q0, "qubit"),
+                        integer(q1, "qubit"),
+                        integer(q2, "qubit"),
+                    )
+            else:
+                qubits = tuple(integer(q, "qubit") for q in raw_qubits)
+        else:
+            qubits = tuple(integer(q, "qubit") for q in raw_qubits)
+            nq = len(qubits)
+
+        # Validate clbits with zero-allocation fast path for empty tuple.
+        raw_clbits = self.clbits
+        if raw_clbits == () and type(raw_clbits) is tuple:
+            clbits = raw_clbits
+            nc = 0
+        else:
+            clbits = tuple(integer(c, "classical bit") for c in raw_clbits)
+            nc = len(clbits)
+
+        if (not nq and name not in _ZERO_QUBIT_GATES) or (arity is not None and nq != arity):
+            raise ValidationError(f"{name} expects {arity or 'one or more'} qubits.")
+        if nq == 2:
+            if qubits[0] == qubits[1]:
+                raise ValidationError("An operation cannot use the same qubit twice.")
+        elif nq == 3:
+            if qubits[0] == qubits[1] or qubits[0] == qubits[2] or qubits[1] == qubits[2]:
+                raise ValidationError("An operation cannot use the same qubit twice.")
+        elif nq > 3 and len(set(qubits)) != nq:
             raise ValidationError("An operation cannot use the same qubit twice.")
-        if len(self.params) != nparams:
-            raise ValidationError(f"{self.name} expects {nparams} parameters.")
-        if len(clbits) != (1 if self.name in {"measure", "classical_set"} else 0):
+
+        raw_params = self.params
+        if len(raw_params) != nparams:
+            raise ValidationError(f"{name} expects {nparams} parameters.")
+        if nc != (1 if name in _CLBIT_GATES else 0):
             raise ValidationError("Measurement and classical_set require one classical target bit.")
-        object.__setattr__(self, "qubits", qubits)
-        object.__setattr__(self, "clbits", clbits)
-        object.__setattr__(self, "params", tuple(expression(p) for p in self.params))
-        if self.name == "classical_set" and (
+
+        if qubits is not raw_qubits:
+            _op_set_qubits(self, qubits)
+        if clbits is not raw_clbits:
+            _op_set_clbits(self, clbits)
+
+        # Validate/coerce params with fast paths for 0 and 1 parameter.
+        if nparams == 0:
+            if type(raw_params) is not tuple:
+                _op_set_params(self, ())
+        elif nparams == 1:
+            p0 = raw_params[0]
+            if type(p0) is Expression:
+                if type(raw_params) is not tuple:
+                    _op_set_params(self, (p0,))
+            else:
+                _op_set_params(self, (_fast_expression(p0),))
+        else:
+            params = tuple(_fast_expression(p) for p in raw_params)
+            _op_set_params(self, params)
+
+        # Fast exit for standard unitary / barrier / reset / measure gates.
+        if name in _PLAIN_GATES:
+            if self.matrix is not None:
+                raise ValidationError("Only unitary operations contain a matrix payload.")
+            if self.kraus is not None:
+                raise ValidationError("Only kraus operations have Kraus payloads.")
+            blocks = self.blocks
+            if type(blocks) is not tuple:
+                blocks = tuple(blocks)
+                _op_set_blocks(self, blocks)
+            if self.condition is not None or blocks:
+                raise ValidationError("Only if_else and while_loop have conditions or blocks.")
+            return
+
+        if name == "classical_set" and (
             not self.params[0].is_affine
             or self.params[0].parameters
             or self.params[0].constant not in {0, 1}
         ):
             raise ValidationError("classical_set requires a constant bit value zero or one.")
-        if self.name == "unitary":
+        if name == "unitary":
             try:
                 value = np.asarray(self.matrix, dtype=complex)
             except (TypeError, ValueError) as exc:
@@ -185,12 +358,10 @@ class Operation:
                 rtol=0,
             ):
                 raise ValidationError("The supplied matrix is not unitary.")
-            object.__setattr__(
-                self, "matrix", tuple(tuple(complex(x) for x in row) for row in value)
-            )
+            _op_set_matrix(self, tuple(tuple(complex(x) for x in row) for row in value))
         elif self.matrix is not None:
             raise ValidationError("Only unitary operations contain a matrix payload.")
-        if self.name == "kraus":
+        if name == "kraus":
             try:
                 value = np.asarray(self.kraus, dtype=complex)
             except (TypeError, ValueError) as exc:
@@ -214,37 +385,71 @@ class Operation:
                 raise ValidationError(
                     "Kraus operators must define a trace-preserving quantum channel."
                 )
-            object.__setattr__(
+            _op_set_kraus(
                 self,
-                "kraus",
                 tuple(tuple(tuple(complex(z) for z in row) for row in matrix) for matrix in value),
             )
         elif self.kraus is not None:
             raise ValidationError("Only kraus operations have Kraus payloads.")
-        object.__setattr__(self, "blocks", tuple(self.blocks))
-        if self.name == "if_else":
+        blocks = self.blocks
+        if type(blocks) is not tuple:
+            blocks = tuple(blocks)
+            _op_set_blocks(self, blocks)
+        if name == "if_else":
             if (
                 not isinstance(self.condition, ClassicalCondition)
-                or len(self.blocks) != 2
-                or any(not isinstance(b, Circuit) for b in self.blocks)
+                or len(blocks) != 2
+                or any(not isinstance(b, Circuit) for b in blocks)
             ):
                 raise ValidationError("if_else needs a ClassicalCondition and two Circuit blocks.")
-        elif self.name == "while_loop":
+        elif name == "while_loop":
             if (
-                len(self.blocks) != 1
-                or not isinstance(self.blocks[0], Circuit)
+                len(blocks) != 1
+                or not isinstance(blocks[0], Circuit)
                 or (
                     self.condition is not None
                     and not isinstance(self.condition, ClassicalCondition)
                 )
             ):
                 raise ValidationError("while_loop requires a Circuit body and a condition or None.")
-        elif self.condition is not None or self.blocks:
+        elif self.condition is not None or blocks:
             raise ValidationError("Only if_else and while_loop have conditions or blocks.")
-        if self.name in CHANNEL_GATES - {"kraus"} and not self.params[0].parameters:
+        if name in _PARAM_CHANNEL_GATES and not self.params[0].parameters:
             probability = self.params[0].evaluate({})
             if not 0 <= probability <= 1:
                 raise ValidationError("Channel probability must lie in [0, 1].")
+
+
+_op_set_name = Operation.name.__set__
+_op_set_qubits = Operation.qubits.__set__
+_op_set_params = Operation.params.__set__
+_op_set_clbits = Operation.clbits.__set__
+_op_set_matrix = Operation.matrix.__set__
+_op_set_kraus = Operation.kraus.__set__
+_op_set_condition = Operation.condition.__set__
+_op_set_blocks = Operation.blocks.__set__
+
+
+def _fast_op(
+    name: str,
+    qubits: tuple[int, ...],
+    params: tuple[Expression, ...] = (),
+    clbits: tuple[int, ...] = (),
+    matrix=None,
+    kraus=None,
+    condition=None,
+    blocks: tuple[Circuit, ...] = (),
+) -> Operation:
+    op = _obj_new(Operation)
+    _op_set_name(op, name)
+    _op_set_qubits(op, qubits)
+    _op_set_params(op, params)
+    _op_set_clbits(op, clbits)
+    _op_set_matrix(op, matrix)
+    _op_set_kraus(op, kraus)
+    _op_set_condition(op, condition)
+    _op_set_blocks(op, blocks)
+    return op
 
 
 class _CircuitGates:
@@ -263,147 +468,231 @@ class _CircuitGates:
         return self.append(Operation("continue_loop", ()))
 
     def gate(self, name: str, *qubits: int, params=()):
-        return self.append(Operation(name, tuple(qubits), tuple(params)))
+        return self.append(
+            Operation(name, qubits, params if type(params) is tuple else tuple(params))
+        )
 
     def id(self, q):
-        return self.gate("id", q)
+        return self.append(Operation("id", (q,)))
 
     def x(self, q):
-        return self.gate("x", q)
+        return self.append(Operation("x", (q,)))
 
     def y(self, q):
-        return self.gate("y", q)
+        return self.append(Operation("y", (q,)))
 
     def z(self, q):
-        return self.gate("z", q)
+        return self.append(Operation("z", (q,)))
 
     def h(self, q):
-        return self.gate("h", q)
+        return self.append(Operation("h", (q,)))
 
     def s(self, q):
-        return self.gate("s", q)
+        return self.append(Operation("s", (q,)))
 
     def sdg(self, q):
-        return self.gate("sdg", q)
+        return self.append(Operation("sdg", (q,)))
 
     def t(self, q):
-        return self.gate("t", q)
+        return self.append(Operation("t", (q,)))
 
     def tdg(self, q):
-        return self.gate("tdg", q)
+        return self.append(Operation("tdg", (q,)))
 
     def sx(self, q):
-        return self.gate("sx", q)
+        return self.append(Operation("sx", (q,)))
 
     def rx(self, angle, q):
-        return self.gate("rx", q, params=(angle,))
+        return self.append(Operation("rx", (q,), (angle,)))
 
     def ry(self, angle, q):
-        return self.gate("ry", q, params=(angle,))
+        return self.append(Operation("ry", (q,), (angle,)))
 
     def rz(self, angle, q):
-        return self.gate("rz", q, params=(angle,))
+        return self.append(Operation("rz", (q,), (angle,)))
 
     def p(self, angle, q):
-        return self.gate("p", q, params=(angle,))
+        return self.append(Operation("p", (q,), (angle,)))
 
     def cx(self, control, target):
-        return self.gate("cx", control, target)
+        return self.append(Operation("cx", (control, target)))
 
     def cy(self, control, target):
-        return self.gate("cy", control, target)
+        return self.append(Operation("cy", (control, target)))
 
     def cz(self, control, target):
-        return self.gate("cz", control, target)
+        return self.append(Operation("cz", (control, target)))
 
     def swap(self, a, b):
-        return self.gate("swap", a, b)
+        return self.append(Operation("swap", (a, b)))
 
     def ccx(self, a, b, target):
-        return self.gate("ccx", a, b, target)
+        return self.append(Operation("ccx", (a, b, target)))
 
     def rxx(self, angle, a, b):
-        return self.gate("rxx", a, b, params=(angle,))
+        return self.append(Operation("rxx", (a, b), (angle,)))
 
     def ryy(self, angle, a, b):
-        return self.gate("ryy", a, b, params=(angle,))
+        return self.append(Operation("ryy", (a, b), (angle,)))
 
     def rzz(self, angle, a, b):
-        return self.gate("rzz", a, b, params=(angle,))
+        return self.append(Operation("rzz", (a, b), (angle,)))
 
     def u(self, theta, phi, lam, q):
-        return self.gate("u", q, params=(theta, phi, lam))
+        return self.append(Operation("u", (q,), (theta, phi, lam)))
 
     def sxdg(self, q):
-        return self.gate("sxdg", q)
+        return self.append(Operation("sxdg", (q,)))
 
     def cp(self, angle, control, target):
-        return self.gate("cp", control, target, params=(angle,))
+        return self.append(Operation("cp", (control, target), (angle,)))
 
     def crx(self, angle, control, target):
-        return self.gate("crx", control, target, params=(angle,))
+        return self.append(Operation("crx", (control, target), (angle,)))
 
     def cry(self, angle, control, target):
-        return self.gate("cry", control, target, params=(angle,))
+        return self.append(Operation("cry", (control, target), (angle,)))
 
     def crz(self, angle, control, target):
-        return self.gate("crz", control, target, params=(angle,))
+        return self.append(Operation("crz", (control, target), (angle,)))
 
     def ch(self, control, target):
-        return self.gate("ch", control, target)
+        return self.append(Operation("ch", (control, target)))
 
     def cswap(self, control, a, b):
-        return self.gate("cswap", control, a, b)
+        return self.append(Operation("cswap", (control, a, b)))
 
     def iswap(self, a, b):
-        return self.gate("iswap", a, b)
+        return self.append(Operation("iswap", (a, b)))
 
     def unitary(self, matrix, *qubits):
-        return self.append(Operation("unitary", tuple(qubits), matrix=matrix))
+        return self.append(Operation("unitary", qubits, matrix=matrix))
 
     def reset(self, q):
-        return self.gate("reset", q)
+        return self.append(Operation("reset", (q,)))
 
     def amplitude_damping(self, probability, q):
-        return self.gate("amplitude_damping", q, params=(probability,))
+        return self.append(Operation("amplitude_damping", (q,), (probability,)))
 
     def phase_damping(self, probability, q):
-        return self.gate("phase_damping", q, params=(probability,))
+        return self.append(Operation("phase_damping", (q,), (probability,)))
 
     def depolarizing(self, probability, q):
-        return self.gate("depolarizing", q, params=(probability,))
+        return self.append(Operation("depolarizing", (q,), (probability,)))
 
     def bit_flip(self, probability, q):
-        return self.gate("bit_flip", q, params=(probability,))
+        return self.append(Operation("bit_flip", (q,), (probability,)))
 
     def phase_flip(self, probability, q):
-        return self.gate("phase_flip", q, params=(probability,))
+        return self.append(Operation("phase_flip", (q,), (probability,)))
 
     def channel(self, kraus, *qubits):
-        return self.append(Operation("kraus", tuple(qubits), kraus=kraus))
+        return self.append(Operation("kraus", qubits, kraus=kraus))
 
     def barrier(self, *qubits):
-        return self.gate("barrier", *(qubits or tuple(range(self.num_qubits))))
+        return self.append(Operation("barrier", qubits or tuple(range(self.num_qubits))))
 
 
 def _validate_operation(op, num_qubits, num_clbits):
-    if not isinstance(op, Operation):
+    if type(op) is not Operation and not isinstance(op, Operation):
         raise ValidationError("Circuit operations must be Operation objects.")
-    if max(op.qubits, default=-1) >= num_qubits:
-        raise ValidationError("Operation references an undeclared qubit.")
-    if op.clbits and max(op.clbits) >= num_clbits:
-        raise ValidationError("Operation references an undeclared classical bit.")
-    if op.condition and max(op.condition.bits) >= num_clbits:
-        raise ValidationError("Condition references an undeclared classical bit.")
-    if any(b.num_qubits != num_qubits or b.num_clbits > num_clbits for b in op.blocks):
-        raise ValidationError("Blocks must share global quantum indices and fit classical storage.")
+    qubits = op.qubits
+    nq = len(qubits)
+    if nq == 1:
+        if qubits[0] >= num_qubits:
+            raise ValidationError("Operation references an undeclared qubit.")
+    elif nq == 2:
+        if qubits[0] >= num_qubits or qubits[1] >= num_qubits:
+            raise ValidationError("Operation references an undeclared qubit.")
+    elif nq:
+        for q in qubits:
+            if q >= num_qubits:
+                raise ValidationError("Operation references an undeclared qubit.")
+    clbits = op.clbits
+    if clbits:
+        for c in clbits:
+            if c >= num_clbits:
+                raise ValidationError("Operation references an undeclared classical bit.")
+    cond = op.condition
+    if cond is not None:
+        for c in cond.bits:
+            if c >= num_clbits:
+                raise ValidationError("Condition references an undeclared classical bit.")
+    blocks = op.blocks
+    if blocks:
+        for b in blocks:
+            if b.num_qubits != num_qubits or b.num_clbits > num_clbits:
+                raise ValidationError(
+                    "Blocks must share global quantum indices and fit classical storage."
+                )
+
+
+_DEFAULT_VALIDATE_OP = _validate_operation
+
+
+def _validate_operations_batch(operations, num_qubits, num_clbits):
+    if _validate_operation is not _DEFAULT_VALIDATE_OP:
+        for op in operations:
+            _validate_operation(op, num_qubits, num_clbits)
+        return
+    op_type = Operation
+    for op in operations:
+        if type(op) is not op_type and not isinstance(op, op_type):
+            raise ValidationError("Circuit operations must be Operation objects.")
+        qubits = op.qubits
+        nq = len(qubits)
+        if nq == 1:
+            if qubits[0] >= num_qubits:
+                raise ValidationError("Operation references an undeclared qubit.")
+        elif nq == 2:
+            if qubits[0] >= num_qubits or qubits[1] >= num_qubits:
+                raise ValidationError("Operation references an undeclared qubit.")
+        elif nq:
+            for q in qubits:
+                if q >= num_qubits:
+                    raise ValidationError("Operation references an undeclared qubit.")
+        clbits = op.clbits
+        if clbits:
+            for c in clbits:
+                if c >= num_clbits:
+                    raise ValidationError("Operation references an undeclared classical bit.")
+        cond = op.condition
+        if cond is not None:
+            for c in cond.bits:
+                if c >= num_clbits:
+                    raise ValidationError("Condition references an undeclared classical bit.")
+        blocks = op.blocks
+        if blocks:
+            for b in blocks:
+                if b.num_qubits != num_qubits or b.num_clbits > num_clbits:
+                    raise ValidationError(
+                        "Blocks must share global quantum indices and fit classical storage."
+                    )
 
 
 def _operation_items(operations):
+    if type(operations) is tuple:
+        return operations
     try:
         return tuple(operations)
     except TypeError as exc:
         raise ValidationError("Operations require an iterable of Operation objects.") from exc
+
+
+def _cache_attr(obj, name: str, value) -> None:
+    try:
+        _obj_setattr(obj, name, value)
+    except FrozenInstanceError:
+        pass
+
+
+def _spawn_circuit(num_qubits: int, buffer: OperationBuffer, num_clbits: int, global_phase):
+    result = _obj_new(Circuit)
+    _obj_setattr(result, "num_qubits", num_qubits)
+    _obj_setattr(result, "num_clbits", num_clbits)
+    _obj_setattr(result, "global_phase", global_phase)
+    _obj_setattr(result, "_buffer", buffer)
+    return result
 
 
 @dataclass(frozen=True, init=False)
@@ -414,31 +703,39 @@ class Circuit(_CircuitGates):
     global_phase: Expression = _ZERO_PHASE
 
     def __init__(self, num_qubits, operations=(), num_clbits=0, global_phase=_ZERO_PHASE):
-        object.__setattr__(self, "num_qubits", num_qubits)
-        object.__setattr__(self, "num_clbits", num_clbits)
-        object.__setattr__(self, "global_phase", global_phase)
-        object.__setattr__(
-            self, "_buffer", OperationBuffer.from_tuple(_operation_items(operations))
-        )
+        _obj_setattr(self, "num_qubits", num_qubits)
+        _obj_setattr(self, "num_clbits", num_clbits)
+        _obj_setattr(self, "global_phase", global_phase)
+        _obj_setattr(self, "_buffer", OperationBuffer.from_tuple(_operation_items(operations)))
         self.__post_init__()
 
     def __post_init__(self):
-        object.__setattr__(self, "num_qubits", integer(self.num_qubits, "num_qubits", 1))
-        object.__setattr__(self, "num_clbits", integer(self.num_clbits, "num_clbits"))
-        object.__setattr__(self, "global_phase", expression(self.global_phase))
-        for op in self.operations:
-            _validate_operation(op, self.num_qubits, self.num_clbits)
+        nq = self.num_qubits
+        if type(nq) is not int or nq < 1:
+            nq = integer(nq, "num_qubits", 1)
+            _obj_setattr(self, "num_qubits", nq)
+        nc = self.num_clbits
+        if type(nc) is not int or nc < 0:
+            nc = integer(nc, "num_clbits")
+            _obj_setattr(self, "num_clbits", nc)
+        gp = self.global_phase
+        if type(gp) is not Expression:
+            gp = expression(gp)
+            _obj_setattr(self, "global_phase", gp)
+        ops = self.operations
+        if ops:
+            _validate_operations_batch(ops, nq, nc)
 
     def _spawn(self, buffer, *, num_clbits=None, global_phase=None):
         width = self.num_clbits if num_clbits is None else num_clbits
         phase = self.global_phase if global_phase is None else global_phase
         if type(self) is not Circuit:
             return replace(self, operations=buffer.as_tuple(), num_clbits=width, global_phase=phase)
-        result = object.__new__(Circuit)
-        object.__setattr__(result, "num_qubits", self.num_qubits)
-        object.__setattr__(result, "num_clbits", width)
-        object.__setattr__(result, "global_phase", phase)
-        object.__setattr__(result, "_buffer", buffer)
+        result = _obj_new(Circuit)
+        _obj_setattr(result, "num_qubits", self.num_qubits)
+        _obj_setattr(result, "num_clbits", width)
+        _obj_setattr(result, "global_phase", phase)
+        _obj_setattr(result, "_buffer", buffer)
         return result
 
     def __reduce__(self):
@@ -456,24 +753,28 @@ class Circuit(_CircuitGates):
         cached = getattr(self, "_hash_value", None)
         if cached is None:
             cached = hash((self.num_qubits, self.operations, self.num_clbits, self.global_phase))
-            object.__setattr__(self, "_hash_value", cached)
+            _cache_attr(self, "_hash_value", cached)
         return cached
 
     def __eq__(self, other):
         if type(self) is not type(other):
             return NotImplemented
+        if self is other:
+            return True
         pending, seen = [(self, other)], set()
         while pending:
             left, right = pending.pop()
+            if left is right:
+                continue
             pair = id(left), id(right)
-            if left is right or pair in seen:
+            if pair in seen:
                 continue
             seen.add(pair)
             if (
                 left.num_qubits != right.num_qubits
                 or left.num_clbits != right.num_clbits
                 or left.global_phase != right.global_phase
-                or len(left.operations) != len(right.operations)
+                or left._buffer.size != right._buffer.size
             ):
                 return False
             if left._buffer is right._buffer:
@@ -493,17 +794,21 @@ class Circuit(_CircuitGates):
                     or len(a.blocks) != len(b.blocks)
                 ):
                     return False
-                pending.extend(zip(a.blocks, b.blocks, strict=True))
+                if a.blocks:
+                    pending.extend(zip(a.blocks, b.blocks, strict=True))
         return True
 
     def _blocks(self):
         pending, seen = [self], set()
         while pending:
             body = pending.pop()
-            if id(body) not in seen:
-                seen.add(id(body))
+            key = id(body)
+            if key not in seen:
+                seen.add(key)
                 yield body
-                pending.extend(b for op in body.operations for b in op.blocks)
+                for op in body.operations:
+                    if op.blocks:
+                        pending.extend(op.blocks)
 
     def _unique_operations(self):
         for body in self._blocks():
@@ -515,33 +820,491 @@ class Circuit(_CircuitGates):
         if cached is not None:
             return cached
         names = set()
-        for body in self._blocks():
-            names.update(body.global_phase.parameters)
-            for op in body.operations:
-                for p in op.params:
-                    names.update(p.parameters)
-        names = tuple(sorted(names))
-        object.__setattr__(self, "_parameter_names", names)
-        return names
+        gp_params = self.global_phase.parameters
+        if gp_params:
+            names.update(gp_params)
+        pending = None
+        for op in self.operations:
+            params = op.params
+            if params:
+                if len(params) == 1:
+                    p_names = params[0].parameters
+                    if p_names:
+                        names.update(p_names)
+                else:
+                    for p in params:
+                        p_names = p.parameters
+                        if p_names:
+                            names.update(p_names)
+            if op.blocks:
+                if pending is None:
+                    pending = list(op.blocks)
+                else:
+                    pending.extend(op.blocks)
+        if pending is not None:
+            seen = {id(self)}
+            while pending:
+                body = pending.pop()
+                key = id(body)
+                if key in seen:
+                    continue
+                seen.add(key)
+                bp = body.global_phase.parameters
+                if bp:
+                    names.update(bp)
+                for op in body.operations:
+                    for p in op.params:
+                        p_names = p.parameters
+                        if p_names:
+                            names.update(p_names)
+                    if op.blocks:
+                        pending.extend(op.blocks)
+        result = tuple(sorted(names)) if names else ()
+        _cache_attr(self, "_parameter_names", result)
+        return result
 
     @property
     def has_measurements(self) -> bool:
-        return any(op.name == "measure" for op in self._unique_operations())
+        cached = getattr(self, "_has_measurements", None)
+        if cached is not None:
+            return cached
+        found = False
+        pending = None
+        for op in self.operations:
+            if op.name == "measure":
+                found = True
+                break
+            if op.blocks:
+                if pending is None:
+                    pending = list(op.blocks)
+                else:
+                    pending.extend(op.blocks)
+        if not found and pending is not None:
+            seen = {id(self)}
+            while pending:
+                body = pending.pop()
+                key = id(body)
+                if key in seen:
+                    continue
+                seen.add(key)
+                for op in body.operations:
+                    if op.name == "measure":
+                        found = True
+                        pending.clear()
+                        break
+                    if op.blocks:
+                        pending.extend(op.blocks)
+        _cache_attr(self, "_has_measurements", found)
+        return found
 
     @property
     def has_classical_outputs(self) -> bool:
-        return any(op.name in {"measure", "classical_set"} for op in self._unique_operations())
+        cached = getattr(self, "_has_classical_outputs", None)
+        if cached is not None:
+            return cached
+        found = False
+        pending = None
+        for op in self.operations:
+            if op.name in _CLBIT_GATES:
+                found = True
+                break
+            if op.blocks:
+                if pending is None:
+                    pending = list(op.blocks)
+                else:
+                    pending.extend(op.blocks)
+        if not found and pending is not None:
+            seen = {id(self)}
+            while pending:
+                body = pending.pop()
+                key = id(body)
+                if key in seen:
+                    continue
+                seen.add(key)
+                for op in body.operations:
+                    if op.name in _CLBIT_GATES:
+                        found = True
+                        pending.clear()
+                        break
+                    if op.blocks:
+                        pending.extend(op.blocks)
+        _cache_attr(self, "_has_classical_outputs", found)
+        return found
 
     @property
-    def has_effects(self):
-        return any(op.name != "barrier" and op.name not in UNITARY_GATES for op in self.operations)
+    def has_effects(self) -> bool:
+        cached = getattr(self, "_has_effects", None)
+        if cached is not None:
+            return cached
+        exempt = _EFFECT_EXEMPT_GATES
+        found = False
+        for op in self.operations:
+            if op.name not in exempt:
+                found = True
+                break
+        _cache_attr(self, "_has_effects", found)
+        return found
 
     @property
-    def has_runtime_control(self):
-        return any(
-            op.name in LOOP_OPERATIONS or op.name == "index_error"
-            for op in self._unique_operations()
-        )
+    def has_runtime_control(self) -> bool:
+        cached = getattr(self, "_has_runtime_control", None)
+        if cached is not None:
+            return cached
+        found = False
+        pending = None
+        for op in self.operations:
+            name = op.name
+            if name in LOOP_OPERATIONS or name == "index_error":
+                found = True
+                break
+            if op.blocks:
+                if pending is None:
+                    pending = list(op.blocks)
+                else:
+                    pending.extend(op.blocks)
+        if not found and pending is not None:
+            seen = {id(self)}
+            while pending:
+                body = pending.pop()
+                key = id(body)
+                if key in seen:
+                    continue
+                seen.add(key)
+                for op in body.operations:
+                    name = op.name
+                    if name in LOOP_OPERATIONS or name == "index_error":
+                        found = True
+                        pending.clear()
+                        break
+                    if op.blocks:
+                        pending.extend(op.blocks)
+        _cache_attr(self, "_has_runtime_control", found)
+        return found
+
+    @property
+    def active_wires(self) -> tuple[int, ...]:
+        """Sorted tuple of unique qubit indices touched by this circuit."""
+        cached = getattr(self, "_active_wires", None)
+        if cached is not None:
+            return cached
+        ops = self.operations
+        if not ops:
+            result: tuple[int, ...] = ()
+            _cache_attr(self, "_active_wires", result)
+            return result
+        nq = self.num_qubits
+        if nq <= 4096:
+            used = [False] * nq
+            pending = None
+            for op in ops:
+                qubits = op.qubits
+                ln = len(qubits)
+                if ln == 1:
+                    used[qubits[0]] = True
+                elif ln == 2:
+                    used[qubits[0]] = True
+                    used[qubits[1]] = True
+                elif ln:
+                    for q in qubits:
+                        used[q] = True
+                if op.blocks:
+                    if pending is None:
+                        pending = list(op.blocks)
+                    else:
+                        pending.extend(op.blocks)
+            if pending is not None:
+                seen = {id(self)}
+                while pending:
+                    body = pending.pop()
+                    key = id(body)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    for op in body.operations:
+                        for q in op.qubits:
+                            used[q] = True
+                        if op.blocks:
+                            pending.extend(op.blocks)
+            result = tuple(i for i, flag in enumerate(used) if flag)
+        else:
+            used_set: set[int] = set()
+            for op in self._unique_operations():
+                used_set.update(op.qubits)
+            result = tuple(sorted(used_set))
+        _cache_attr(self, "_active_wires", result)
+        return result
+
+    @property
+    def gate_counts(self) -> dict[str, int]:
+        """Mapping of operation name to occurrence count in top-level operations."""
+        cached = getattr(self, "_gate_counts", None)
+        if cached is None:
+            counts: dict[str, int] = {}
+            for op in self.operations:
+                name = op.name
+                counts[name] = counts.get(name, 0) + 1
+            cached = counts
+            _cache_attr(self, "_gate_counts", cached)
+        return dict(cached)
+
+    @property
+    def qubit_interactions(self) -> frozenset[tuple[int, int]]:
+        """Unique undirected qubit pairs coupled by multi-qubit operations."""
+        cached = getattr(self, "_qubit_interactions", None)
+        if cached is not None:
+            return cached
+        pairs: set[tuple[int, int]] = set()
+        for op in self.operations:
+            if op.name == "barrier":
+                continue
+            qubits = op.qubits
+            ln = len(qubits)
+            if ln == 2:
+                q0, q1 = qubits
+                pairs.add((q0, q1) if q0 < q1 else (q1, q0))
+            elif ln > 2:
+                for i in range(ln):
+                    qi = qubits[i]
+                    for j in range(i + 1, ln):
+                        qj = qubits[j]
+                        pairs.add((qi, qj) if qi < qj else (qj, qi))
+        result = frozenset(pairs)
+        _cache_attr(self, "_qubit_interactions", result)
+        return result
+
+    @property
+    def depth(self) -> int:
+        """ASAP circuit depth computed in a single O(G) pass over operations."""
+        cached = getattr(self, "_depth_value", None)
+        if cached is not None:
+            return cached
+        ops = self.operations
+        if not ops:
+            _cache_attr(self, "_depth_value", 0)
+            return 0
+        wire_depth = [0] * self.num_qubits
+        clbit_depth = None
+        max_depth = 0
+        for op in ops:
+            qubits = op.qubits
+            nq = len(qubits)
+            if nq == 1:
+                if op.name == "barrier":
+                    continue
+                if not op.clbits:
+                    q0 = qubits[0]
+                    nd = wire_depth[q0] + 1
+                    wire_depth[q0] = nd
+                    if nd > max_depth:
+                        max_depth = nd
+                    continue
+            elif nq == 2:
+                if op.name != "barrier":
+                    q0 = qubits[0]
+                    q1 = qubits[1]
+                    d0 = wire_depth[q0]
+                    d1 = wire_depth[q1]
+                    nd = (d0 if d0 >= d1 else d1) + 1
+                    wire_depth[q0] = nd
+                    wire_depth[q1] = nd
+                    if nd > max_depth:
+                        max_depth = nd
+                    continue
+            if op.name == "barrier":
+                sync = 0
+                for q in qubits:
+                    dq = wire_depth[q]
+                    if dq > sync:
+                        sync = dq
+                for q in qubits:
+                    wire_depth[q] = sync
+                continue
+            layer = 0
+            for q in qubits:
+                dq = wire_depth[q]
+                if dq > layer:
+                    layer = dq
+            clbits = op.clbits
+            cond = op.condition
+            if clbits or cond is not None:
+                if clbit_depth is None:
+                    clbit_depth = [0] * self.num_clbits
+                for c in clbits:
+                    dc = clbit_depth[c]
+                    if dc > layer:
+                        layer = dc
+                if cond is not None:
+                    for c in cond.bits:
+                        dc = clbit_depth[c]
+                        if dc > layer:
+                            layer = dc
+            blocks = op.blocks
+            block_wires = None
+            block_clbits = None
+            if blocks:
+                bw: set[int] = set()
+                bc: set[int] = set()
+                for b in blocks:
+                    bw.update(b.active_wires)
+                    for sub_op in b._unique_operations():
+                        if sub_op.clbits:
+                            bc.update(sub_op.clbits)
+                        if sub_op.condition is not None:
+                            bc.update(sub_op.condition.bits)
+                block_wires = bw
+                for q in bw:
+                    dq = wire_depth[q]
+                    if dq > layer:
+                        layer = dq
+                if bc:
+                    block_clbits = bc
+                    if clbit_depth is None:
+                        clbit_depth = [0] * self.num_clbits
+                    for c in bc:
+                        dc = clbit_depth[c]
+                        if dc > layer:
+                            layer = dc
+            nd = layer + 1
+            for q in qubits:
+                wire_depth[q] = nd
+            if block_wires:
+                for q in block_wires:
+                    wire_depth[q] = nd
+            if clbit_depth is not None:
+                for c in clbits:
+                    clbit_depth[c] = nd
+                if cond is not None:
+                    for c in cond.bits:
+                        clbit_depth[c] = nd
+                if block_clbits:
+                    for c in block_clbits:
+                        clbit_depth[c] = nd
+            if nd > max_depth:
+                max_depth = nd
+        _cache_attr(self, "_depth_value", max_depth)
+        return max_depth
+
+    @property
+    def asap_layers(self) -> tuple[tuple[Operation, ...], ...]:
+        """ASAP parallel operation layers computed in a single O(G) pass."""
+        cached = getattr(self, "_asap_layers", None)
+        if cached is not None:
+            return cached
+        ops = self.operations
+        if not ops:
+            result: tuple[tuple[Operation, ...], ...] = ()
+            _cache_attr(self, "_asap_layers", result)
+            _cache_attr(self, "_depth_value", 0)
+            return result
+        wire_depth = [0] * self.num_qubits
+        clbit_depth = None
+        layers: list[list[Operation]] = []
+        for op in ops:
+            qubits = op.qubits
+            nq = len(qubits)
+            if nq == 1:
+                if op.name == "barrier":
+                    continue
+                if not op.clbits:
+                    q0 = qubits[0]
+                    d = wire_depth[q0]
+                    wire_depth[q0] = d + 1
+                    if d == len(layers):
+                        layers.append([op])
+                    else:
+                        layers[d].append(op)
+                    continue
+            elif nq == 2:
+                if op.name != "barrier":
+                    q0 = qubits[0]
+                    q1 = qubits[1]
+                    d0 = wire_depth[q0]
+                    d1 = wire_depth[q1]
+                    d = d0 if d0 >= d1 else d1
+                    nd = d + 1
+                    wire_depth[q0] = nd
+                    wire_depth[q1] = nd
+                    if d == len(layers):
+                        layers.append([op])
+                    else:
+                        layers[d].append(op)
+                    continue
+            if op.name == "barrier":
+                sync = 0
+                for q in qubits:
+                    dq = wire_depth[q]
+                    if dq > sync:
+                        sync = dq
+                for q in qubits:
+                    wire_depth[q] = sync
+                continue
+            d = 0
+            for q in qubits:
+                dq = wire_depth[q]
+                if dq > d:
+                    d = dq
+            clbits = op.clbits
+            cond = op.condition
+            if clbits or cond is not None:
+                if clbit_depth is None:
+                    clbit_depth = [0] * self.num_clbits
+                for c in clbits:
+                    dc = clbit_depth[c]
+                    if dc > d:
+                        d = dc
+                if cond is not None:
+                    for c in cond.bits:
+                        dc = clbit_depth[c]
+                        if dc > d:
+                            d = dc
+            blocks = op.blocks
+            block_wires = None
+            block_clbits = None
+            if blocks:
+                bw: set[int] = set()
+                bc: set[int] = set()
+                for b in blocks:
+                    bw.update(b.active_wires)
+                    for sub_op in b._unique_operations():
+                        if sub_op.clbits:
+                            bc.update(sub_op.clbits)
+                        if sub_op.condition is not None:
+                            bc.update(sub_op.condition.bits)
+                block_wires = bw
+                for q in bw:
+                    dq = wire_depth[q]
+                    if dq > d:
+                        d = dq
+                if bc:
+                    block_clbits = bc
+                    if clbit_depth is None:
+                        clbit_depth = [0] * self.num_clbits
+                    for c in bc:
+                        dc = clbit_depth[c]
+                        if dc > d:
+                            d = dc
+            nd = d + 1
+            for q in qubits:
+                wire_depth[q] = nd
+            if block_wires:
+                for q in block_wires:
+                    wire_depth[q] = nd
+            if clbit_depth is not None:
+                for c in clbits:
+                    clbit_depth[c] = nd
+                if cond is not None:
+                    for c in cond.bits:
+                        clbit_depth[c] = nd
+                if block_clbits:
+                    for c in block_clbits:
+                        clbit_depth[c] = nd
+            while len(layers) <= d:
+                layers.append([])
+            layers[d].append(op)
+        result = tuple(tuple(layer) for layer in layers)
+        _cache_attr(self, "_asap_layers", result)
+        _cache_attr(self, "_depth_value", len(result))
+        return result
 
     def walk_operations(self, prefix=()):
         pending = [(prefix, iter(enumerate(self.operations)))]
@@ -554,23 +1317,38 @@ class Circuit(_CircuitGates):
             index, op = entry
             path = parent + (index,)
             yield path, op
-            pending.extend(
-                (path + (i,), iter(enumerate(op.blocks[i].operations)))
-                for i in reversed(range(len(op.blocks)))
-            )
+            if op.blocks:
+                pending.extend(
+                    (path + (i,), iter(enumerate(op.blocks[i].operations)))
+                    for i in reversed(range(len(op.blocks)))
+                )
 
     def _check_control_depth(self):
-        pending, depths = [(self, 0)], {}
-        while pending:
-            circuit, depth = pending.pop()
-            if depth > 128:
-                raise ValidationError("Circuit exceeds the 128-level control-depth limit.")
-            key = id(circuit)
-            if depth > depths.get(key, -1):
-                depths[key] = depth
-                pending.extend(
-                    (block, depth + 1) for op in circuit.operations for block in op.blocks
-                )
+        if getattr(self, "_control_depth_ok", False):
+            return
+        pending = None
+        for op in self.operations:
+            if op.blocks:
+                if pending is None:
+                    pending = [(b, 1) for b in op.blocks]
+                else:
+                    for b in op.blocks:
+                        pending.append((b, 1))
+        if pending is not None:
+            depths = {id(self): 0}
+            while pending:
+                circuit, depth = pending.pop()
+                if depth > 128:
+                    raise ValidationError("Circuit exceeds the 128-level control-depth limit.")
+                key = id(circuit)
+                if depth > depths.get(key, -1):
+                    depths[key] = depth
+                    for op in circuit.operations:
+                        if op.blocks:
+                            nd = depth + 1
+                            for block in op.blocks:
+                                pending.append((block, nd))
+        _cache_attr(self, "_control_depth_ok", True)
 
     def _validate_path(self, path):
         if isinstance(path, (str, bytes, bytearray, Mapping, Set)):
@@ -594,12 +1372,12 @@ class Circuit(_CircuitGates):
         current = self
         for pos in range(0, len(indices), 2):
             op_idx = indices[pos]
-            if op_idx >= len(current.operations):
+            ops = current.operations
+            if op_idx >= len(ops):
                 raise ValidationError(
-                    f"Operation index {op_idx} out of range for circuit "
-                    f"with {len(current.operations)} operations."
+                    f"Operation index {op_idx} out of range for circuit with {len(ops)} operations."
                 )
-            op = current.operations[op_idx]
+            op = ops[op_idx]
             if pos == len(indices) - 1:
                 return op
             blk_idx = indices[pos + 1]
@@ -615,12 +1393,12 @@ class Circuit(_CircuitGates):
 
         def _replace(circuit, offset):
             op_idx = indices[offset]
-            if op_idx >= len(circuit.operations):
+            ops = circuit.operations
+            if op_idx >= len(ops):
                 raise ValidationError(
-                    f"Operation index {op_idx} out of range for circuit "
-                    f"with {len(circuit.operations)} operations."
+                    f"Operation index {op_idx} out of range for circuit with {len(ops)} operations."
                 )
-            operations = list(circuit.operations)
+            operations = list(ops)
             if offset == len(indices) - 1:
                 operations[op_idx] = operation
             else:
@@ -646,8 +1424,8 @@ class Circuit(_CircuitGates):
     def extend(self, operations) -> Circuit:
         """Validate and append m operations in O(m), sharing the existing prefix."""
         operations = _operation_items(operations)
-        for operation in operations:
-            _validate_operation(operation, self.num_qubits, self.num_clbits)
+        if operations:
+            _validate_operations_batch(operations, self.num_qubits, self.num_clbits)
         return self._spawn(self._buffer.extend(operations))
 
     def _append_with_bits(self, op, width):
@@ -703,45 +1481,87 @@ class Circuit(_CircuitGates):
             other.num_clbits if classical is None else max(classical, default=-1) + 1,
         )
 
-        def qindex(q):
-            return q if quantum is None else quantum[q]
+        # Detect identity maps to enable zero-allocation fast path.
+        q_is_id = quantum is None or all(quantum[i] == i for i in range(other.num_qubits))
+        c_is_id = classical is None or all(classical[i] == i for i in range(other.num_clbits))
 
-        def cindex(c):
-            return c if classical is None else classical[c]
+        other_ops = other.operations
+        if q_is_id and c_is_id:
+            if other.num_qubits == self.num_qubits or not any(op.blocks for op in other_ops):
+                if _validate_operation is not _DEFAULT_VALIDATE_OP:
+                    for operation in other_ops:
+                        _validate_operation(operation, self.num_qubits, width)
+                return self._spawn(
+                    self._buffer.extend(other_ops),
+                    num_clbits=width,
+                    global_phase=self.global_phase + other.global_phase,
+                )
 
         cache = {}
+        dest_nq = self.num_qubits
 
         def remap_body(body):
             key = id(body)
-            if key not in cache:
-                cache[key] = Circuit(
-                    self.num_qubits,
-                    tuple(remap(op) for op in body.operations),
-                    width,
-                    body.global_phase,
-                )
-            return cache[key]
-
-        def remap(op):
-            condition = (
-                None
-                if op.condition is None
-                else ClassicalCondition(
-                    tuple(cindex(c) for c in op.condition.bits), op.condition.value
-                )
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+            mapped_ops = _remap_ops(body.operations)
+            res = _spawn_circuit(
+                dest_nq, OperationBuffer.from_tuple(mapped_ops), width, body.global_phase
             )
-            blocks = tuple(remap_body(b) for b in op.blocks)
-            return replace(
-                op,
-                qubits=tuple(qindex(q) for q in op.qubits),
-                clbits=tuple(cindex(c) for c in op.clbits),
-                condition=condition,
-                blocks=blocks,
-            )
+            cache[key] = res
+            return res
 
-        mapped = tuple(remap(op) for op in other.operations)
-        for operation in mapped:
-            _validate_operation(operation, self.num_qubits, width)
+        def _remap_ops(ops):
+            out = []
+            append_out = out.append
+            for op in ops:
+                oq = op.qubits
+                if q_is_id:
+                    nq = oq
+                else:
+                    ln = len(oq)
+                    if ln == 1:
+                        nq = (quantum[oq[0]],)
+                    elif ln == 2:
+                        nq = (quantum[oq[0]], quantum[oq[1]])
+                    elif ln == 0:
+                        nq = ()
+                    elif ln == 3:
+                        nq = (quantum[oq[0]], quantum[oq[1]], quantum[oq[2]])
+                    else:
+                        nq = tuple(quantum[q] for q in oq)
+
+                oc = op.clbits
+                if not oc or c_is_id:
+                    nc = oc
+                elif len(oc) == 1:
+                    nc = (classical[oc[0]],)
+                else:
+                    nc = tuple(classical[c] for c in oc)
+
+                ocond = op.condition
+                if ocond is None or c_is_id:
+                    ncond = ocond
+                else:
+                    ncond = _fast_condition(tuple(classical[c] for c in ocond.bits), ocond.value)
+
+                ob = op.blocks
+                if ob:
+                    nb = tuple(remap_body(b) for b in ob)
+                else:
+                    nb = ()
+
+                if nq is oq and nc is oc and ncond is ocond and nb is ob:
+                    append_out(op)
+                else:
+                    append_out(_fast_op(op.name, nq, op.params, nc, op.matrix, op.kraus, ncond, nb))
+            return tuple(out)
+
+        mapped = _remap_ops(other_ops)
+        if _validate_operation is not _DEFAULT_VALIDATE_OP:
+            for operation in mapped:
+                _validate_operation(operation, dest_nq, width)
         return self._spawn(
             self._buffer.extend(mapped),
             num_clbits=width,
@@ -750,6 +1570,51 @@ class Circuit(_CircuitGates):
 
     def inverse(self) -> Circuit:
         """Return an exact inverse; measurement has no unitary inverse."""
+        if self.has_effects:
+            raise ValidationError(
+                "Quantum channels, reset, measurement and classical control have no unitary "
+                "inverse."
+            )
+        ops = self.operations
+        if len(ops) <= 100_000:
+            fast_basis = _FAST_INVERSE_BASIS
+            self_inv = _FAST_SELF_INVERSE
+            adjoint = _FAST_ADJOINT
+            rotations = _FAST_ROTATIONS
+            out = []
+            append_out = out.append
+            neg_memo: dict[Expression, Expression] = {}
+            fast_ok = True
+            for op in reversed(ops):
+                name = op.name
+                if name in self_inv:
+                    append_out(op)
+                elif name in rotations:
+                    p0 = op.params[0]
+                    neg = neg_memo.get(p0)
+                    if neg is None:
+                        neg = -p0
+                        neg_memo[p0] = neg
+                    append_out(_fast_op(name, op.qubits, (neg,)))
+                elif name in adjoint:
+                    append_out(_fast_op(adjoint[name], op.qubits))
+                elif name == "unitary":
+                    mat = op.matrix
+                    inv_mat = tuple(
+                        tuple(z.conjugate() for z in col) for col in zip(*mat, strict=False)
+                    )
+                    append_out(_fast_op("unitary", op.qubits, matrix=inv_mat))
+                elif name not in fast_basis:
+                    fast_ok = False
+                    break
+                else:
+                    fast_ok = False
+                    break
+            if fast_ok:
+                return self._spawn(
+                    OperationBuffer.from_tuple(tuple(out)),
+                    global_phase=-self.global_phase,
+                )
         from .compiler import inverse
 
         return inverse(self)
@@ -800,29 +1665,85 @@ class Circuit(_CircuitGates):
         """Rewrite expressions while sharing every unchanged immutable operation."""
         self._check_control_depth()
         cache = {}
+        simple_unitary = _SIMPLE_UNITARY_GATES
+        expr_type = Expression
 
         def rewrite(body):
             key = id(body)
-            if key in cache:
-                return cache[key]
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+            body_ops = body.operations
             operations = []
-            for op in body.operations:
-                params = tuple(transform(p) for p in op.params)
-                blocks = tuple(rewrite(block) for block in op.blocks)
-                changed = any(a is not b for a, b in zip(params, op.params, strict=True)) or any(
-                    new is not old for new, old in zip(blocks, op.blocks, strict=True)
-                )
-                # Keep unchanged matrices/channels intact instead of repeating
-                # their potentially expensive validation during symbol rewrites.
-                operations.append(replace(op, params=params, blocks=blocks) if changed else op)
+            append_op = operations.append
+            any_changed = False
+            for op in body_ops:
+                old_params = op.params
+                old_blocks = op.blocks
+                if not old_params and not old_blocks:
+                    append_op(op)
+                    continue
+                if not old_params:
+                    params = old_params
+                    p_changed = False
+                elif len(old_params) == 1:
+                    p0 = old_params[0]
+                    np0 = transform(p0)
+                    if np0 is p0:
+                        params = old_params
+                        p_changed = False
+                    else:
+                        params = (np0,)
+                        p_changed = True
+                else:
+                    params = tuple(transform(p) for p in old_params)
+                    p_changed = any(a is not b for a, b in zip(params, old_params, strict=True))
+
+                if not old_blocks:
+                    blocks = old_blocks
+                    b_changed = False
+                else:
+                    blocks = tuple(rewrite(block) for block in old_blocks)
+                    b_changed = any(
+                        new is not old for new, old in zip(blocks, old_blocks, strict=True)
+                    )
+
+                if not p_changed and not b_changed:
+                    append_op(op)
+                else:
+                    any_changed = True
+                    if (
+                        not b_changed
+                        and op.name in simple_unitary
+                        and all(type(p) is expr_type for p in params)
+                    ):
+                        append_op(
+                            _fast_op(
+                                op.name,
+                                op.qubits,
+                                params,
+                                op.clbits,
+                                op.matrix,
+                                op.kraus,
+                                op.condition,
+                                old_blocks,
+                            )
+                        )
+                    else:
+                        # Keep unchanged matrices/channels intact and validate
+                        # any changed channel probability or classical_set value.
+                        append_op(replace(op, params=params, blocks=blocks))
             phase = transform(body.global_phase)
-            if phase is body.global_phase and all(
-                new is old for new, old in zip(operations, body.operations, strict=True)
-            ):
-                cache[key] = body
+            if not any_changed and phase is body.global_phase:
+                result = body
+            elif type(phase) is expr_type and _validate_operation is _DEFAULT_VALIDATE_OP:
+                result = body._spawn(
+                    OperationBuffer.from_tuple(tuple(operations)), global_phase=phase
+                )
             else:
-                cache[key] = replace(body, operations=tuple(operations), global_phase=phase)
-            return cache[key]
+                result = replace(body, operations=tuple(operations), global_phase=phase)
+            cache[key] = result
+            return result
 
         return rewrite(self)
 
@@ -845,21 +1766,24 @@ class Circuit(_CircuitGates):
         """Remove terminal measurements; reject any subsequent quantum operation."""
         seen = False
         kept = []
+        append_kept = kept.append
+        unitary_gates = UNITARY_GATES
         for op in self.operations:
-            if op.name == "measure":
+            name = op.name
+            if name == "measure":
                 seen = True
                 continue
-            if op.name != "barrier":
-                if op.name not in UNITARY_GATES:
+            if name != "barrier":
+                if name not in unitary_gates:
                     raise ValidationError(
                         "Nonunitary effects have no pure unitary output. Use density_matrix()."
                     )
                 if seen:
                     raise ValidationError("Mid-circuit measurement is not supported by execution.")
-            kept.append(op)
+            append_kept(op)
         if not seen and not self.num_clbits:
             return self
-        return replace(self, operations=tuple(kept), num_clbits=0)
+        return self._spawn(OperationBuffer.from_tuple(tuple(kept)), num_clbits=0)
 
     def to_dict(self, *, max_operations=100_000, max_depth=DEFAULT_CIRCUIT_DEPTH) -> dict:
         from .compiler import _check_circuit_limits
@@ -868,29 +1792,53 @@ class Circuit(_CircuitGates):
         return self._to_dict()
 
     def _to_dict(self) -> dict:
-        def encode(p):
-            return p.to_dict()
-
         version = 5
-        for operation in self._unique_operations():
-            if operation.name == "index_error":
+        ops = self.operations
+        pending = None
+        for op in ops:
+            name = op.name
+            if name == "index_error":
                 version = IR_VERSION
+                pending = None
                 break
-            if operation.name in LOOP_OPERATIONS:
+            if name in LOOP_OPERATIONS:
                 version = 6
+            if op.blocks:
+                if pending is None:
+                    pending = list(op.blocks)
+                else:
+                    pending.extend(op.blocks)
+        if pending is not None:
+            seen = {id(self)}
+            while pending:
+                body = pending.pop()
+                key = id(body)
+                if key in seen:
+                    continue
+                seen.add(key)
+                for op in body.operations:
+                    name = op.name
+                    if name == "index_error":
+                        version = IR_VERSION
+                        pending.clear()
+                        break
+                    if name in LOOP_OPERATIONS:
+                        version = 6
+                    if op.blocks:
+                        pending.extend(op.blocks)
         return {
             "schema": "openqml.ir",
             "version": version,
             "bit_order": "q0-msb",
             "num_qubits": self.num_qubits,
             "num_clbits": self.num_clbits,
-            "global_phase": encode(self.global_phase),
+            "global_phase": self.global_phase.to_dict(),
             "operations": [
                 {
                     "name": op.name,
                     "qubits": list(op.qubits),
                     "clbits": list(op.clbits),
-                    "params": [encode(p) for p in op.params],
+                    "params": [p.to_dict() for p in op.params] if op.params else [],
                     "matrix": None
                     if op.matrix is None
                     else [[[z.real, z.imag] for z in row] for row in op.matrix],
@@ -902,9 +1850,9 @@ class Circuit(_CircuitGates):
                     "condition": None
                     if op.condition is None
                     else {"bits": list(op.condition.bits), "value": op.condition.value},
-                    "blocks": [block._to_dict() for block in op.blocks],
+                    "blocks": [block._to_dict() for block in op.blocks] if op.blocks else [],
                 }
-                for op in self.operations
+                for op in ops
             ],
         }
 
@@ -939,94 +1887,116 @@ class Circuit(_CircuitGates):
     @classmethod
     def _from_dict(cls, payload):
         try:
-            required = {
-                "schema",
-                "version",
-                "bit_order",
-                "num_qubits",
-                "num_clbits",
-                "global_phase",
-                "operations",
-            }
-            if not isinstance(payload, dict) or set(payload) != required:
+            if not isinstance(payload, dict) or payload.keys() != _CIRCUIT_FIELDS:
                 raise ValidationError("Invalid IR fields.")
+            version = payload["version"]
             if (
                 payload["schema"] != "openqml.ir"
-                or type(payload["version"]) is not int
-                or payload["version"] not in {1, 2, 3, 4, 5, 6, IR_VERSION}
+                or type(version) is not int
+                or version not in _VALID_VERSIONS
                 or payload["bit_order"] != "q0-msb"
             ):
                 raise ValidationError("Unsupported IR schema, version, or bit order.")
 
+            from_expr_dict = Expression.from_dict
+            require_affine = version < 3
+
             def decode(p):
-                value = Expression.from_dict(p)
-                if payload["version"] < 3 and not value.is_affine:
+                value = from_expr_dict(p)
+                if require_affine and not value.is_affine:
                     raise ValidationError("This IR schema does not support nonlinear expressions.")
                 return value
 
-            ops = []
-            if not isinstance(payload["operations"], list):
+            raw_ops = payload["operations"]
+            if not isinstance(raw_ops, list):
                 raise ValidationError("Operations must be a JSON array.")
-            for op in payload["operations"]:
-                fields = {"name", "qubits", "clbits", "params"}
-                if payload["version"] >= 3:
-                    fields.add("matrix")
-                if payload["version"] >= 4:
-                    fields.update({"kraus", "condition", "blocks"})
-                if not isinstance(op, dict) or set(op) != fields:
+
+            if version >= 4:
+                expected_fields = _OP_FIELDS_V4_PLUS
+            elif version == 3:
+                expected_fields = _OP_FIELDS_V3
+            else:
+                expected_fields = _OP_FIELDS_V1_2
+
+            ops = []
+            append_op = ops.append
+            for op in raw_ops:
+                if not isinstance(op, dict) or op.keys() != expected_fields:
                     raise ValidationError("Invalid operation fields.")
-                if payload["version"] == 1 and op["name"] not in GATES_V1:
-                    raise ValidationError("This IR schema does not support this operation.")
-                if payload["version"] < 4 and op["name"] not in GATES_V3:
-                    raise ValidationError(
-                        "This IR schema does not support quantum effects and control blocks."
-                    )
-                if payload["version"] < 6 and op["name"] in LOOP_OPERATIONS:
-                    raise ValidationError("Runtime control requires IR v6.")
-                if payload["version"] < 7 and op["name"] == "index_error":
-                    raise ValidationError("Runtime index errors require IR v7.")
-                if payload["version"] < 5 and op["name"] not in GATES_V4:
-                    raise ValidationError("This IR schema does not support classical assignment.")
-                if payload["version"] < 3 and op["name"] == "unitary":
-                    raise ValidationError("This IR schema does not support matrix payloads.")
-                if any(not isinstance(op[key], list) for key in ("qubits", "clbits", "params")):
+                op_name = op["name"]
+                if version < 7:
+                    if version == 1 and op_name not in GATES_V1:
+                        raise ValidationError("This IR schema does not support this operation.")
+                    if version < 4 and op_name not in GATES_V3:
+                        raise ValidationError(
+                            "This IR schema does not support quantum effects and control blocks."
+                        )
+                    if version < 6 and op_name in LOOP_OPERATIONS:
+                        raise ValidationError("Runtime control requires IR v6.")
+                    if op_name == "index_error":
+                        raise ValidationError("Runtime index errors require IR v7.")
+                    if version < 5 and op_name not in GATES_V4:
+                        raise ValidationError(
+                            "This IR schema does not support classical assignment."
+                        )
+                    if version < 3 and op_name == "unitary":
+                        raise ValidationError("This IR schema does not support matrix payloads.")
+                raw_q = op["qubits"]
+                raw_c = op["clbits"]
+                raw_p = op["params"]
+                if (
+                    not isinstance(raw_q, list)
+                    or not isinstance(raw_c, list)
+                    or not isinstance(raw_p, list)
+                ):
                     raise ValidationError("Operation operands and parameters must be JSON arrays.")
                 condition = op.get("condition")
                 if condition is not None and (
                     not isinstance(condition, dict)
-                    or set(condition) != {"bits", "value"}
+                    or condition.keys() != _COND_FIELDS
                     or not isinstance(condition["bits"], list)
                 ):
                     raise ValidationError("Invalid condition fields.")
-                blocks = op.get("blocks", [])
-                if not isinstance(blocks, list):
-                    raise ValidationError("Blocks must be a JSON array.")
-                if any(
-                    not isinstance(block, dict)
-                    or type(block.get("version")) is not int
-                    or block["version"] > payload["version"]
-                    for block in blocks
-                ):
-                    raise ValidationError("An IR block version cannot exceed its parent version.")
-                ops.append(
+                blocks = op.get("blocks")
+                if blocks is None:
+                    decoded_blocks = ()
+                else:
+                    if not isinstance(blocks, list):
+                        raise ValidationError("Blocks must be a JSON array.")
+                    if blocks:
+                        for block in blocks:
+                            if (
+                                not isinstance(block, dict)
+                                or type(block.get("version")) is not int
+                                or block["version"] > version
+                            ):
+                                raise ValidationError(
+                                    "An IR block version cannot exceed its parent version."
+                                )
+                        decoded_blocks = tuple(cls._from_dict(block) for block in blocks)
+                    else:
+                        decoded_blocks = ()
+                raw_mat = op.get("matrix")
+                raw_kraus = op.get("kraus")
+                append_op(
                     Operation(
-                        op["name"],
-                        tuple(op["qubits"]),
-                        tuple(decode(p) for p in op["params"]),
-                        tuple(op["clbits"]),
+                        op_name,
+                        tuple(raw_q),
+                        tuple(decode(p) for p in raw_p) if raw_p else (),
+                        tuple(raw_c) if raw_c else (),
                         None
-                        if op.get("matrix") is None
-                        else tuple(tuple(_decode_complex(z) for z in row) for row in op["matrix"]),
+                        if raw_mat is None
+                        else tuple(tuple(_decode_complex(z) for z in row) for row in raw_mat),
                         None
-                        if op.get("kraus") is None
+                        if raw_kraus is None
                         else tuple(
                             tuple(tuple(_decode_complex(z) for z in row) for row in matrix)
-                            for matrix in op["kraus"]
+                            for matrix in raw_kraus
                         ),
                         None
                         if condition is None
                         else ClassicalCondition(tuple(condition["bits"]), condition["value"]),
-                        tuple(cls._from_dict(block) for block in blocks),
+                        decoded_blocks,
                     )
                 )
             return cls(
@@ -1073,6 +2043,8 @@ class CircuitBuilder(_CircuitGates):
     the register as their immutable Circuit counterparts do.
     """
 
+    __slots__ = ("_num_qubits", "_num_clbits", "_global_phase", "_operations")
+
     def __init__(self, num_qubits, *, num_clbits=0, global_phase=0):
         self._num_qubits = integer(num_qubits, "num_qubits", 1)
         self._num_clbits = integer(num_clbits, "num_clbits")
@@ -1107,19 +2079,19 @@ class CircuitBuilder(_CircuitGates):
         return result
 
     def append(self, operation):
-        _validate_operation(operation, self.num_qubits, self.num_clbits)
+        _validate_operation(operation, self._num_qubits, self._num_clbits)
         self._operations.append(operation)
         return self
 
     def extend(self, operations):
         pending = _operation_items(operations)
-        for op in pending:
-            _validate_operation(op, self.num_qubits, self.num_clbits)
-        self._operations.extend(pending)
+        if pending:
+            _validate_operations_batch(pending, self._num_qubits, self._num_clbits)
+            self._operations.extend(pending)
         return self
 
     def _append_with_bits(self, operation, width):
-        _validate_operation(operation, self.num_qubits, width)
+        _validate_operation(operation, self._num_qubits, width)
         self._num_clbits = width
         self._operations.append(operation)
         return self
@@ -1127,31 +2099,31 @@ class CircuitBuilder(_CircuitGates):
     def measure(self, qubit, cbit=None):
         cbit = integer(qubit if cbit is None else cbit, "classical bit")
         return self._append_with_bits(
-            Operation("measure", (qubit,), clbits=(cbit,)), max(self.num_clbits, cbit + 1)
+            Operation("measure", (qubit,), clbits=(cbit,)), max(self._num_clbits, cbit + 1)
         )
 
     def classical_set(self, cbit, value):
         cbit = integer(cbit, "classical bit")
         return self._append_with_bits(
             Operation("classical_set", (), (expression(value),), (cbit,)),
-            max(self.num_clbits, cbit + 1),
+            max(self._num_clbits, cbit + 1),
         )
 
     def measure_all(self):
-        self._num_clbits = max(self.num_clbits, self.num_qubits)
+        self._num_clbits = max(self._num_clbits, self._num_qubits)
         self._operations.extend(
-            Operation("measure", (q,), clbits=(q,)) for q in range(self.num_qubits)
+            Operation("measure", (q,), clbits=(q,)) for q in range(self._num_qubits)
         )
         return self
 
     def if_else(self, condition, when_true, when_false=None):
         if not isinstance(condition, ClassicalCondition):
             raise ValidationError("Use ClassicalCondition(bits, value) for if_else.")
-        when_false = Circuit(self.num_qubits) if when_false is None else when_false
+        when_false = Circuit(self._num_qubits) if when_false is None else when_false
         if not isinstance(when_true, Circuit) or not isinstance(when_false, Circuit):
             raise ValidationError("Branch bodies must be Circuit instances.")
         width = max(
-            self.num_clbits, max(condition.bits) + 1, when_true.num_clbits, when_false.num_clbits
+            self._num_clbits, max(condition.bits) + 1, when_true.num_clbits, when_false.num_clbits
         )
         return self._append_with_bits(
             Operation("if_else", (), condition=condition, blocks=(when_true, when_false)), width
@@ -1162,4 +2134,13 @@ class CircuitBuilder(_CircuitGates):
         return self
 
     def build(self):
-        return Circuit(self.num_qubits, tuple(self._operations), self.num_clbits, self.global_phase)
+        if _validate_operation is _DEFAULT_VALIDATE_OP:
+            return _spawn_circuit(
+                self._num_qubits,
+                OperationBuffer.from_tuple(tuple(self._operations)),
+                self._num_clbits,
+                self._global_phase,
+            )
+        return Circuit(
+            self._num_qubits, tuple(self._operations), self._num_clbits, self._global_phase
+        )

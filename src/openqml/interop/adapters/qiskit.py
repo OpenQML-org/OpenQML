@@ -2,34 +2,232 @@
 
 import math
 from dataclasses import replace
-from numbers import Real
+from numbers import Integral, Real
 
 from ...errors import ConversionError, ValidationError, conversion_error
-from ...ir.core import CHANNEL_GATES, Circuit, ClassicalCondition, Operation
-from ...ir.parameters import Expression
+from ...ir.core import CHANNEL_GATES, GATES, Circuit, ClassicalCondition, Operation
+from ...ir.parameters import Expression, _postorder, expression
+from ...ir.parameters import Parameter as IRParameter
 from ._common import bound_for_export, dependency, numeric, reverse_local_basis, sympy_expression
+
+_HALF_PI_EXPR = Expression(constant=math.pi / 2)
+_NAME_ALIASES = {"i": "id", "u1": "p", "u2": "u", "u3": "u", "cu1": "cp"}
+
+# Lazily populated dispatch tables keyed by the active qiskit module identity.
+_QISKIT_CACHE = None
+
+_IMPORT_GATE_SPECS = (
+    ("IGate", "id", "id", 1, 0, False),
+    ("XGate", "x", "x", 1, 0, False),
+    ("YGate", "y", "y", 1, 0, False),
+    ("ZGate", "z", "z", 1, 0, False),
+    ("HGate", "h", "h", 1, 0, False),
+    ("SGate", "s", "s", 1, 0, False),
+    ("SdgGate", "sdg", "sdg", 1, 0, False),
+    ("TGate", "t", "t", 1, 0, False),
+    ("TdgGate", "tdg", "tdg", 1, 0, False),
+    ("SXGate", "sx", "sx", 1, 0, False),
+    ("SXdgGate", "sxdg", "sxdg", 1, 0, False),
+    ("RXGate", "rx", "rx", 1, 1, False),
+    ("RYGate", "ry", "ry", 1, 1, False),
+    ("RZGate", "rz", "rz", 1, 1, False),
+    ("PhaseGate", "p", "p", 1, 1, False),
+    ("U1Gate", "u1", "p", 1, 1, False),
+    ("U2Gate", "u2", "u", 1, 2, True),
+    ("UGate", "u", "u", 1, 3, False),
+    ("U3Gate", "u3", "u", 1, 3, False),
+    ("CXGate", "cx", "cx", 2, 0, False),
+    ("CYGate", "cy", "cy", 2, 0, False),
+    ("CZGate", "cz", "cz", 2, 0, False),
+    ("SwapGate", "swap", "swap", 2, 0, False),
+    ("CHGate", "ch", "ch", 2, 0, False),
+    ("iSwapGate", "iswap", "iswap", 2, 0, False),
+    ("RXXGate", "rxx", "rxx", 2, 1, False),
+    ("RYYGate", "ryy", "ryy", 2, 1, False),
+    ("RZZGate", "rzz", "rzz", 2, 1, False),
+    ("CPhaseGate", "cp", "cp", 2, 1, False),
+    ("CU1Gate", "cu1", "cp", 2, 1, False),
+    ("CRXGate", "crx", "crx", 2, 1, False),
+    ("CRYGate", "cry", "cry", 2, 1, False),
+    ("CRZGate", "crz", "crz", 2, 1, False),
+    ("CCXGate", "ccx", "ccx", 3, 0, False),
+    ("CSwapGate", "cswap", "cswap", 3, 0, False),
+)
+
+_EXPORT_SINGLETON_SPECS = (
+    ("id", "IGate"),
+    ("x", "XGate"),
+    ("y", "YGate"),
+    ("z", "ZGate"),
+    ("h", "HGate"),
+    ("s", "SGate"),
+    ("sdg", "SdgGate"),
+    ("t", "TGate"),
+    ("tdg", "TdgGate"),
+    ("sx", "SXGate"),
+    ("sxdg", "SXdgGate"),
+    ("cx", "CXGate"),
+    ("cy", "CYGate"),
+    ("cz", "CZGate"),
+    ("swap", "SwapGate"),
+    ("ch", "CHGate"),
+    ("iswap", "iSwapGate"),
+    ("ccx", "CCXGate"),
+    ("cswap", "CSwapGate"),
+)
+
+_EXPORT_PARAM_SPECS = (
+    ("rx", "RXGate", 1),
+    ("ry", "RYGate", 1),
+    ("rz", "RZGate", 1),
+    ("p", "PhaseGate", 1),
+    ("rxx", "RXXGate", 1),
+    ("ryy", "RYYGate", 1),
+    ("rzz", "RZZGate", 1),
+    ("cp", "CPhaseGate", 1),
+    ("crx", "CRXGate", 1),
+    ("cry", "CRYGate", 1),
+    ("crz", "CRZGate", 1),
+    ("u", "UGate", 3),
+)
+
+
+def _qiskit_tables():
+    """Lazily build and cache Qiskit class and gate dispatch tables."""
+    global _QISKIT_CACHE
+    qiskit = dependency("qiskit", "qiskit")
+    cached = _QISKIT_CACHE
+    if cached is not None and cached["qiskit"] is qiskit:
+        return cached
+    library = dependency("qiskit.circuit.library", "qiskit")
+    circuit_mod = dependency("qiskit.circuit", "qiskit")
+
+    Barrier = circuit_mod.Barrier
+    Measure = circuit_mod.Measure
+    Reset = circuit_mod.Reset
+    Parameter = circuit_mod.Parameter
+    ParameterExpression = getattr(circuit_mod, "ParameterExpression", ())
+    ParameterVectorElement = getattr(circuit_mod, "ParameterVectorElement", Parameter)
+    CircuitInstruction = getattr(circuit_mod, "CircuitInstruction", None)
+    from_standard = (
+        getattr(CircuitInstruction, "from_standard", None) if CircuitInstruction else None
+    )
+
+    fast_import = {}
+    fast_std_names = {}
+    standard_classes = {Barrier, Measure, Reset}
+    for cls_name, qiskit_name, ir_name, arity, nparams, is_u2 in _IMPORT_GATE_SPECS:
+        cls = getattr(library, cls_name, None)
+        if cls is not None:
+            spec = (ir_name, arity, nparams, is_u2)
+            fast_import[cls] = spec
+            fast_std_names[qiskit_name] = spec
+            if qiskit_name == "id":
+                fast_std_names["i"] = spec
+            standard_classes.add(cls)
+            if nparams == 0:
+                inst = cls()
+                inst_type = type(inst)
+                if inst_type is not cls:
+                    fast_import[inst_type] = spec
+
+    reset_inst = Reset()
+    measure_inst = Measure()
+    fast_import[Reset] = ("reset", 1, 0, False)
+    if type(reset_inst) is not Reset:
+        fast_import[type(reset_inst)] = ("reset", 1, 0, False)
+
+    export_singletons = {"reset": reset_inst, "measure": measure_inst}
+    export_std_zero = {}
+    for ir_name, cls_name in _EXPORT_SINGLETON_SPECS:
+        cls = getattr(library, cls_name, None)
+        if cls is not None:
+            inst = cls()
+            export_singletons[ir_name] = inst
+            std_gate = getattr(inst, "_standard_gate", None)
+            if std_gate is not None:
+                export_std_zero[ir_name] = std_gate
+
+    export_param_gates = {}
+    export_std_param = {}
+    for ir_name, cls_name, nparams in _EXPORT_PARAM_SPECS:
+        cls = getattr(library, cls_name, None)
+        if cls is not None:
+            export_param_gates[ir_name] = cls
+            if from_standard is not None:
+                std_gate = getattr(cls(*([0.0] * nparams)), "_standard_gate", None)
+                if std_gate is not None:
+                    export_std_param[ir_name] = std_gate
+
+    h_cls = getattr(library, "HGate", None)
+    has_condition_attr = hasattr(h_cls(), "condition") if h_cls is not None else True
+    has_is_standard_gate = (
+        hasattr(CircuitInstruction, "is_standard_gate") if CircuitInstruction is not None else False
+    )
+
+    tables = {
+        "qiskit": qiskit,
+        "library": library,
+        "QuantumCircuit": qiskit.QuantumCircuit,
+        "AnnotatedOperation": circuit_mod.AnnotatedOperation,
+        "Barrier": Barrier,
+        "Delay": circuit_mod.Delay,
+        "ForLoopOp": circuit_mod.ForLoopOp,
+        "IfElseOp": circuit_mod.IfElseOp,
+        "Instruction": circuit_mod.Instruction,
+        "Measure": Measure,
+        "MeasureType": type(measure_inst),
+        "Reset": Reset,
+        "SwitchCaseOp": circuit_mod.SwitchCaseOp,
+        "Parameter": Parameter,
+        "ParameterExpression": ParameterExpression,
+        "ParameterVectorElement": ParameterVectorElement,
+        "CircuitInstruction": CircuitInstruction,
+        "from_standard": from_standard,
+        "UnitaryGate": getattr(library, "UnitaryGate", ()),
+        "fast_import": fast_import,
+        "fast_std_names": fast_std_names,
+        "standard_classes": frozenset(standard_classes),
+        "export_singletons": export_singletons,
+        "export_param_gates": export_param_gates,
+        "export_std_zero": export_std_zero,
+        "export_std_param": export_std_param,
+        "has_condition_attr": has_condition_attr,
+        "has_is_standard_gate": has_is_standard_gate,
+    }
+    _QISKIT_CACHE = tables
+    return tables
 
 
 def _angle(value, location):
-    parameters = getattr(value, "parameters", set())
+    val_type = type(value)
+    if val_type is float:
+        if math.isfinite(value):
+            return Expression(constant=0.0 if value == 0.0 else value)
+        return Expression(constant=numeric(value, location))
+    if val_type is int:
+        v = float(value)
+        return Expression(constant=0.0 if v == 0.0 else v)
+    parameters = getattr(value, "parameters", None)
     if not parameters:
         return Expression(constant=numeric(value, location))
+    from qiskit.circuit import Parameter as QiskitParameter
+
+    if isinstance(value, QiskitParameter):
+        return expression(IRParameter(value.name))
     try:
         symbolic = value.sympify()
     except (AttributeError, TypeError, NotImplementedError):
         symbolic = NotImplemented
     if symbolic is not NotImplemented:
         return sympy_expression(symbolic, location)
-    from qiskit.circuit import Parameter as QiskitParameter
-
-    from ...ir.parameters import Parameter
     from .openqasm import _angle as parse_angle
 
     renamed = {
         parameter: QiskitParameter(f"_oq_{index}")
         for index, parameter in enumerate(sorted(parameters, key=lambda item: item.name))
     }
-    symbols = {encoded.name: Parameter(original.name) for original, encoded in renamed.items()}
+    symbols = {encoded.name: IRParameter(original.name) for original, encoded in renamed.items()}
     return parse_angle(str(value.subs(renamed)), symbols, location).substitute(symbols)
 
 
@@ -83,13 +281,18 @@ def _logical_layout(circuit, layout, max_operations, max_depth):
     occupants = [0] * width
     for logical, position in enumerate(positions):
         occupants[position] = logical
+    swaps = []
     for logical in range(width):
         position = positions[logical]
         if position != logical:
             displaced = occupants[logical]
-            result = result.swap(logical, position)
+            swaps.append(Operation("swap", (logical, position)))
             occupants[position] = displaced
             positions[displaced] = position
+    if swaps:
+        result = Circuit(
+            width, result.operations + tuple(swaps), result.num_clbits, result.global_phase
+        )
     _check_circuit_limits(result, max_operations=max_operations, max_depth=max_depth)
     return result
 
@@ -112,25 +315,17 @@ def from_qiskit(
     integer(max_operations, "max_operations")
     integer(max_depth, "max_depth")
     integer(max_matrix_qubits, "max_matrix_qubits", 1)
-    qiskit = dependency("qiskit", "qiskit")
-    library = dependency("qiskit.circuit.library", "qiskit")
-    from qiskit.circuit import (
-        AnnotatedOperation,
-        Barrier,
-        Delay,
-        ForLoopOp,
-        IfElseOp,
-        Instruction,
-        Measure,
-        Reset,
-        SwitchCaseOp,
-    )
+    tables = _qiskit_tables()
 
     nested = _loop_budget is not None
     if _loop_budget is None:
         _loop_budget = {"remaining": max_operations}
     if _context is None:
-        _context = {"angles": {}, "bodies": {}}
+        _context = {"angles": {}, "bodies": {}, "floats": {}, "params": {}, "exprs": {}}
+    else:
+        _context.setdefault("floats", {})
+        _context.setdefault("params", {})
+        _context.setdefault("exprs", {})
     cache_key = (id(native), expand, max_depth, max_matrix_qubits)
     cached = _context["bodies"].get(cache_key)
     if cached is not None and cached[0] is native:
@@ -141,55 +336,57 @@ def from_qiskit(
         return result
     loop_start = _loop_budget["remaining"]
 
-    def angle(value, location):
-        key = id(value)
-        cached = _context["angles"].get(key)
-        if cached is None or cached[0] is not value:
-            cached = (value, _angle(value, location))
-            _context["angles"][key] = cached
-        return cached[1]
+    QiskitParameter = tables["Parameter"]
+    QiskitParamVecElem = tables["ParameterVectorElement"]
+    float_cache = _context["floats"]
+    param_cache = _context["params"]
+    expr_cache = _context["exprs"]
+    id_angles = _context["angles"]
 
-    standard_classes = {
-        getattr(library, name)
-        for name in (
-            "IGate",
-            "XGate",
-            "YGate",
-            "ZGate",
-            "HGate",
-            "SGate",
-            "SdgGate",
-            "TGate",
-            "TdgGate",
-            "SXGate",
-            "RXGate",
-            "RYGate",
-            "RZGate",
-            "PhaseGate",
-            "U1Gate",
-            "CXGate",
-            "CYGate",
-            "CZGate",
-            "SwapGate",
-            "CCXGate",
-            "RXXGate",
-            "RYYGate",
-            "RZZGate",
-            "UGate",
-            "U3Gate",
-            "U2Gate",
-            "SXdgGate",
-            "CPhaseGate",
-            "CU1Gate",
-            "CRXGate",
-            "CRYGate",
-            "CRZGate",
-            "CHGate",
-            "CSwapGate",
-            "iSwapGate",
-        )
-    } | {Barrier, Measure, Reset}
-    if not isinstance(native, qiskit.QuantumCircuit):
+    def angle(value, location):
+        val_type = type(value)
+        if val_type is float:
+            if math.isfinite(value):
+                v = 0.0 if value == 0.0 else value
+                res = float_cache.get(v)
+                if res is None:
+                    res = Expression(constant=v)
+                    float_cache[v] = res
+                return res
+            return _angle(value, location)
+        if val_type is int:
+            v = float(value)
+            v = 0.0 if v == 0.0 else v
+            res = float_cache.get(v)
+            if res is None:
+                res = Expression(constant=v)
+                float_cache[v] = res
+            return res
+        if val_type is QiskitParameter or val_type is QiskitParamVecElem:
+            name = value.name
+            res = param_cache.get(name)
+            if res is None:
+                res = expression(IRParameter(name))
+                param_cache[name] = res
+            return res
+        key = id(value)
+        cached_val = id_angles.get(key)
+        if cached_val is not None and cached_val[0] is value:
+            return cached_val[1]
+        try:
+            res = expr_cache.get(value)
+        except TypeError:
+            res = None
+        if res is None:
+            res = _angle(value, location)
+            try:
+                expr_cache[value] = res
+            except TypeError:
+                pass
+        id_angles[key] = (value, res)
+        return res
+
+    if not isinstance(native, tables["QuantumCircuit"]):
         raise conversion_error("SOURCE_TYPE", "Expected a Qiskit QuantumCircuit.")
     if layout not in ("logical", "physical"):
         raise conversion_error("QISKIT_LAYOUT", "layout must be logical or physical.")
@@ -206,9 +403,11 @@ def from_qiskit(
         return _logical_layout(physical, native.layout, max_operations, max_depth)
     if not native.num_qubits and not nested:
         raise conversion_error("NO_QUBITS", "A top-level IR circuit needs at least one qubit.")
-    from ._qiskit_flow import has_jumps, lower_jumps
 
-    if has_jumps(native, max_operations):
+    checked_jumps = False
+    if getattr(native, "num_vars", 0):
+        from ._qiskit_flow import lower_jumps
+
         return lower_jumps(
             native,
             expand=expand,
@@ -219,7 +418,21 @@ def from_qiskit(
             classical_inputs=classical_inputs,
         )
     if classical_inputs:
+        checked_jumps = True
+        from ._qiskit_flow import has_jumps, lower_jumps
+
+        if has_jumps(native, max_operations):
+            return lower_jumps(
+                native,
+                expand=expand,
+                max_operations=max_operations,
+                max_depth=max_depth,
+                max_matrix_qubits=max_matrix_qubits,
+                context=_context,
+                classical_inputs=classical_inputs,
+            )
         raise conversion_error("CLASSICAL_STORAGE", "classical_inputs has no declared inputs.")
+
     # Empty SDK bodies can carry only a phase/control structure. Their internal
     # placeholder has no quantum operands and is mapped onto a parent wire.
     width = max(1, native.num_qubits)
@@ -228,7 +441,10 @@ def from_qiskit(
 
     def append(operation, location):
         nonlocal used
-        cost = 1 + sum(1 for block in operation.blocks for _ in block.walk_operations())
+        if operation.blocks:
+            cost = 1 + sum(1 for block in operation.blocks for _ in block.walk_operations())
+        else:
+            cost = 1
         if used + cost > max_operations:
             raise conversion_error(
                 "EXPANSION_LIMIT", "Expanded program exceeds max_operations.", location
@@ -236,12 +452,193 @@ def from_qiskit(
         operations.append(operation)
         used += cost
 
+    # Precompute O(1) bit -> index lookup tables once per circuit.
+    qubit_index = {bit: idx for idx, bit in enumerate(native.qubits)}
+    clbit_index = {bit: idx for idx, bit in enumerate(native.clbits)} if native.num_clbits else {}
+    q_get = qubit_index.__getitem__
+    c_get = clbit_index.__getitem__
+
+    fast_import = tables["fast_import"]
+    fast_std_names = tables["fast_std_names"]
+    standard_classes = tables["standard_classes"]
+    Measure = tables["Measure"]
+    MeasureType = tables["MeasureType"]
+    Barrier = tables["Barrier"]
+    AnnotatedOperation = tables["AnnotatedOperation"]
+    SwitchCaseOp = tables["SwitchCaseOp"]
+    IfElseOp = tables["IfElseOp"]
+    ForLoopOp = tables["ForLoopOp"]
+    Instruction = tables["Instruction"]
+    Delay = tables["Delay"]
+    UnitaryGate = tables["UnitaryGate"]
+    has_condition_attr = tables["has_condition_attr"]
+    use_rust_std = tables["has_is_standard_gate"] and not has_condition_attr
+
     phase = angle(native.global_phase, "global_phase")
-    from ...ir.core import GATES
 
     for index, item in enumerate(native.data):
-        op, location = item.operation, f"operations[{index}]"
-        name = {"i": "id", "u1": "p", "u2": "u", "u3": "u", "cu1": "cp"}.get(op.name, op.name)
+        if use_rust_std and item.is_standard_gate():
+            spec = fast_std_names.get(item.name)
+            if spec is not None and not item.clbits:
+                if used >= max_operations:
+                    raise conversion_error(
+                        "EXPANSION_LIMIT",
+                        "Expanded program exceeds max_operations.",
+                        f"operations[{index}]",
+                    )
+                ir_name, arity, nparams, is_u2 = spec
+                iq = item.qubits
+                if arity == 1:
+                    qubits = (q_get(iq[0]),)
+                elif arity == 2:
+                    qubits = (q_get(iq[0]), q_get(iq[1]))
+                elif arity == 3:
+                    qubits = (q_get(iq[0]), q_get(iq[1]), q_get(iq[2]))
+                else:
+                    qubits = tuple(q_get(q) for q in iq)
+                if nparams == 0:
+                    operations.append(Operation(ir_name, qubits))
+                    used += 1
+                    continue
+                location = f"operations[{index}]"
+                try:
+                    op_params = item.params
+                    if nparams == 1:
+                        params = (angle(op_params[0], location),)
+                    elif is_u2:
+                        params = (
+                            _HALF_PI_EXPR,
+                            angle(op_params[0], location),
+                            angle(op_params[1], location),
+                        )
+                    else:
+                        params = (
+                            angle(op_params[0], location),
+                            angle(op_params[1], location),
+                            angle(op_params[2], location),
+                        )
+                    operations.append(Operation(ir_name, qubits, params))
+                    used += 1
+                except ConversionError as exc:
+                    if any(d.code.endswith("_LIMIT") for d in exc.diagnostics):
+                        raise
+                    diagnostics.extend(exc.diagnostics)
+                except ValidationError as exc:
+                    diagnostics.extend(
+                        conversion_error("INVALID_OPERATION", str(exc), location).diagnostics
+                    )
+                continue
+
+        op = item.operation
+        op_type = type(op)
+        spec = fast_import.get(op_type)
+        if spec is not None:
+            ctrl_state = getattr(op, "ctrl_state", None)
+            if (
+                (not has_condition_attr or op.condition is None)
+                and not item.clbits
+                and (ctrl_state is None or ctrl_state == (1 << op.num_ctrl_qubits) - 1)
+            ):
+                if used >= max_operations:
+                    raise conversion_error(
+                        "EXPANSION_LIMIT",
+                        "Expanded program exceeds max_operations.",
+                        f"operations[{index}]",
+                    )
+                ir_name, arity, nparams, is_u2 = spec
+                iq = item.qubits
+                if arity == 1:
+                    qubits = (q_get(iq[0]),)
+                elif arity == 2:
+                    qubits = (q_get(iq[0]), q_get(iq[1]))
+                elif arity == 3:
+                    qubits = (q_get(iq[0]), q_get(iq[1]), q_get(iq[2]))
+                else:
+                    qubits = tuple(q_get(q) for q in iq)
+                if nparams == 0:
+                    operations.append(Operation(ir_name, qubits))
+                    used += 1
+                    continue
+                location = f"operations[{index}]"
+                try:
+                    op_params = op.params
+                    if nparams == 1:
+                        params = (angle(op_params[0], location),)
+                    elif is_u2:
+                        params = (
+                            _HALF_PI_EXPR,
+                            angle(op_params[0], location),
+                            angle(op_params[1], location),
+                        )
+                    else:
+                        params = (
+                            angle(op_params[0], location),
+                            angle(op_params[1], location),
+                            angle(op_params[2], location),
+                        )
+                    operations.append(Operation(ir_name, qubits, params))
+                    used += 1
+                except ConversionError as exc:
+                    if any(d.code.endswith("_LIMIT") for d in exc.diagnostics):
+                        raise
+                    diagnostics.extend(exc.diagnostics)
+                except ValidationError as exc:
+                    diagnostics.extend(
+                        conversion_error("INVALID_OPERATION", str(exc), location).diagnostics
+                    )
+                continue
+        elif op_type is Measure or op_type is MeasureType:
+            if (
+                (not has_condition_attr or op.condition is None)
+                and len(item.qubits) == 1
+                and len(item.clbits) == 1
+            ):
+                if used >= max_operations:
+                    raise conversion_error(
+                        "EXPANSION_LIMIT",
+                        "Expanded program exceeds max_operations.",
+                        f"operations[{index}]",
+                    )
+                operations.append(
+                    Operation("measure", (q_get(item.qubits[0]),), (), (c_get(item.clbits[0]),))
+                )
+                used += 1
+                continue
+        elif op_type is Barrier:
+            if (not has_condition_attr or op.condition is None) and not item.clbits:
+                if used >= max_operations:
+                    raise conversion_error(
+                        "EXPANSION_LIMIT",
+                        "Expanded program exceeds max_operations.",
+                        f"operations[{index}]",
+                    )
+                location = f"operations[{index}]"
+                try:
+                    operations.append(Operation("barrier", tuple(q_get(q) for q in item.qubits)))
+                    used += 1
+                except ValidationError as exc:
+                    diagnostics.extend(
+                        conversion_error("INVALID_OPERATION", str(exc), location).diagnostics
+                    )
+                continue
+
+        if not checked_jumps:
+            checked_jumps = True
+            from ._qiskit_flow import has_jumps, lower_jumps
+
+            if has_jumps(native, max_operations):
+                return lower_jumps(
+                    native,
+                    expand=expand,
+                    max_operations=max_operations,
+                    max_depth=max_depth,
+                    max_matrix_qubits=max_matrix_qubits,
+                    context=_context,
+                    classical_inputs=classical_inputs,
+                )
+
+        location = f"operations[{index}]"
+        name = _NAME_ALIASES.get(op.name, op.name)
         if isinstance(op, AnnotatedOperation):
             from ._qiskit_annotations import annotated_definition
 
@@ -251,9 +648,9 @@ def from_qiskit(
                 )
             key = id(op), max_depth, max_matrix_qubits
             cache = _context.setdefault("annotations", {})
-            cached = cache.get(key)
-            if cached is not None and cached[0] is op:
-                definition = cached[1]
+            cached_ann = cache.get(key)
+            if cached_ann is not None and cached_ann[0] is op:
+                definition = cached_ann[1]
             else:
                 definition = annotated_definition(
                     op,
@@ -274,8 +671,8 @@ def from_qiskit(
             )
             mapped = Circuit(width, num_clbits=native.num_clbits).compose(
                 child,
-                qubits=tuple(native.find_bit(q).index for q in item.qubits) or (0,),
-                clbits=tuple(native.find_bit(c).index for c in item.clbits),
+                qubits=tuple(q_get(q) for q in item.qubits) or (0,),
+                clbits=tuple(c_get(c) for c in item.clbits),
             )
             for operation in mapped.operations:
                 append(operation, location)
@@ -312,6 +709,8 @@ def from_qiskit(
                 )
             blocks = []
             remaining = max_operations - used - 1
+            item_qmap = tuple(q_get(q) for q in item.qubits)
+            item_cmap = tuple(c_get(c) for c in item.clbits)
             for body in op.blocks:
                 child = from_qiskit(
                     body,
@@ -326,10 +725,8 @@ def from_qiskit(
                 blocks.append(
                     Circuit(width, num_clbits=native.num_clbits).compose(
                         child,
-                        qubits=tuple(native.find_bit(q).index for q in item.qubits)
-                        if body.num_qubits
-                        else (0,),
-                        clbits=tuple(native.find_bit(c).index for c in item.clbits),
+                        qubits=item_qmap if body.num_qubits else (0,),
+                        clbits=item_cmap,
                     )
                 )
             if len(blocks) == 1:
@@ -341,6 +738,7 @@ def from_qiskit(
                     location,
                     max_depth=max_depth,
                     max_operations=max_operations - used,
+                    _clbit_index=clbit_index,
                 )
             except ConversionError:
                 if isinstance(op.condition, tuple):
@@ -364,10 +762,6 @@ def from_qiskit(
                 )
             continue
         if isinstance(op, ForLoopOp) and expand:
-            from numbers import Integral
-
-            from qiskit.circuit import Parameter
-
             indexset, variable, body = op.params
             if not isinstance(indexset, (range, tuple, list)):
                 raise conversion_error(
@@ -385,7 +779,7 @@ def from_qiskit(
                 raise conversion_error(
                     "EXPANSION_LIMIT", "Static loop exceeds the expansion budget/depth.", location
                 )
-            if variable is not None and not isinstance(variable, Parameter):
+            if variable is not None and not isinstance(variable, QiskitParameter):
                 raise conversion_error(
                     "CLASSICAL_LOOP_VARIABLE",
                     "Runtime loop variables need native execution.",
@@ -418,17 +812,16 @@ def from_qiskit(
             _loop_budget["remaining"] -= extra
             mapped = Circuit(width, num_clbits=native.num_clbits).compose(
                 child,
-                qubits=tuple(native.find_bit(q).index for q in item.qubits)
-                if body.num_qubits
-                else (0,),
-                clbits=tuple(native.find_bit(c).index for c in item.clbits),
+                qubits=tuple(q_get(q) for q in item.qubits) if body.num_qubits else (0,),
+                clbits=tuple(c_get(c) for c in item.clbits),
             )
             phases = []
+            has_var = variable is not None and variable.name in mapped.parameters
             for value in indexset:
                 try:
                     instance = (
                         mapped.bind({variable.name: int(value)}, partial=True)
-                        if variable is not None and variable.name in mapped.parameters
+                        if has_var
                         else mapped
                     )
                 except ValidationError as exc:
@@ -467,7 +860,7 @@ def from_qiskit(
             append(
                 Operation(
                     "kraus",
-                    tuple(native.find_bit(q).index for q in item.qubits),
+                    tuple(q_get(q) for q in item.qubits),
                     kraus=tuple(reverse_local_basis(k) for k in matrices),
                 ),
                 location,
@@ -490,12 +883,12 @@ def from_qiskit(
                         "Use equality if/else, switch cases or finite static for loops for IR.",
                         location,
                     )
-                if isinstance(op, library.UnitaryGate):
+                if isinstance(op, UnitaryGate):
                     check_matrix_width(len(item.qubits), max_matrix_qubits, location)
                     append(
                         Operation(
                             "unitary",
-                            tuple(native.find_bit(q).index for q in item.qubits),
+                            tuple(q_get(q) for q in item.qubits),
                             matrix=reverse_local_basis(op.to_matrix()),
                         ),
                         location,
@@ -516,8 +909,8 @@ def from_qiskit(
                         _loop_budget=_loop_budget,
                         _context=_context,
                     )
-                    qmap = tuple(native.find_bit(q).index for q in item.qubits)
-                    cmap = tuple(native.find_bit(c).index for c in item.clbits)
+                    qmap = tuple(q_get(q) for q in item.qubits)
+                    cmap = tuple(c_get(c) for c in item.clbits)
                     mapped = Circuit(width, num_clbits=native.num_clbits).compose(
                         child, qubits=qmap if definition.num_qubits else (0,), clbits=cmap
                     )
@@ -532,7 +925,7 @@ def from_qiskit(
                     append(
                         Operation(
                             "unitary",
-                            tuple(native.find_bit(q).index for q in item.qubits),
+                            tuple(q_get(q) for q in item.qubits),
                             matrix=value,
                         ),
                         location,
@@ -561,15 +954,13 @@ def from_qiskit(
         try:
             params = tuple(angle(p, location) for p in op.params)
             if op.name == "u2":
-                from math import pi
-
-                params = (Expression(constant=pi / 2),) + params
+                params = (_HALF_PI_EXPR,) + params
             append(
                 Operation(
                     name,
-                    tuple(native.find_bit(q).index for q in item.qubits),
+                    tuple(q_get(q) for q in item.qubits),
                     params,
-                    tuple(native.find_bit(c).index for c in item.clbits),
+                    tuple(c_get(c) for c in item.clbits),
                 ),
                 location,
             )
@@ -589,13 +980,47 @@ def from_qiskit(
 
 
 def _pauli_operator(observable, width):
-    SparsePauliOp = dependency("qiskit.quantum_info", "qiskit").SparsePauliOp
+    quantum_info = dependency("qiskit.quantum_info", "qiskit")
+    SparsePauliOp = quantum_info.SparsePauliOp
+    PauliList = getattr(quantum_info, "PauliList", None)
+    from_symplectic = getattr(PauliList, "from_symplectic", None) if PauliList is not None else None
 
     from ...ir.observables import PauliString, _pauli_sites, _pauli_terms
 
     terms = _pauli_terms(observable)
+    n_terms = len(terms)
     if isinstance(terms[0], PauliString):
+        if from_symplectic is not None and n_terms > 8:
+            import numpy as np
+
+            n_q = len(terms[0].paulis)
+            buf = np.frombuffer(
+                "".join(term.paulis for term in terms).encode("ascii"), dtype=np.uint8
+            ).reshape(n_terms, n_q)
+            x = (buf == 88) | (buf == 89)
+            z = (buf == 90) | (buf == 89)
+            coeffs = np.array([term.coefficient for term in terms], dtype=np.complex128)
+            return SparsePauliOp(from_symplectic(z, x), coeffs, copy=False)
         return SparsePauliOp.from_list([(term.paulis[::-1], term.coefficient) for term in terms])
+
+    if from_symplectic is not None:
+        import numpy as np
+
+        z = np.zeros((n_terms, width), dtype=bool)
+        x = np.zeros((n_terms, width), dtype=bool)
+        coeffs = np.empty(n_terms, dtype=np.complex128)
+        for row, term in enumerate(terms):
+            coeffs[row] = term.coefficient
+            for q, p in _pauli_sites(term):
+                if p == "Z":
+                    z[row, q] = True
+                elif p == "X":
+                    x[row, q] = True
+                elif p == "Y":
+                    x[row, q] = True
+                    z[row, q] = True
+        return SparsePauliOp(from_symplectic(z, x), coeffs, copy=False)
+
     entries = []
     for term in terms:
         sites = _pauli_sites(term)
@@ -603,10 +1028,17 @@ def _pauli_operator(observable, width):
     return SparsePauliOp.from_sparse_list(entries, num_qubits=width)
 
 
-def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
-    circuit = bound_for_export(circuit, bindings)
-    if _symbols is None:
-        circuit._check_control_depth()
+def _check_no_index_error(circuit: Circuit):
+    """Fast scan rejecting index_error before loading Qiskit."""
+    has_blocks = False
+    for op in circuit.operations:
+        if op.name == "index_error":
+            break
+        if op.blocks:
+            has_blocks = True
+    else:
+        if not has_blocks:
+            return
     for path, op in circuit.walk_operations():
         if op.name == "index_error":
             from ...ir.compiler import _operation_location
@@ -616,10 +1048,19 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
                 "Qiskit circuits cannot raise an out-of-range address error.",
                 _operation_location(path),
             )
-    qiskit = dependency("qiskit", "qiskit")
-    from qiskit.circuit import Parameter
 
-    native = qiskit.QuantumCircuit(circuit.num_qubits, circuit.num_clbits)
+
+def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
+    if _symbols is None:
+        circuit = bound_for_export(circuit, bindings)
+        circuit._check_control_depth()
+        _check_no_index_error(circuit)
+    elif bindings is not None:
+        circuit = bound_for_export(circuit, bindings)
+
+    tables = _qiskit_tables()
+    Parameter = tables["Parameter"]
+    native = tables["QuantumCircuit"](circuit.num_qubits, circuit.num_clbits)
     symbols = (
         {name: Parameter(name) for name in circuit.parameters} if _symbols is None else _symbols
     )
@@ -627,36 +1068,155 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
     angle_cache = {}
 
     def angle(value):
-        from ...ir.parameters import _postorder
-
+        if value.op is None:
+            terms = value.terms
+            if not terms:
+                return value.constant
+            key = id(value)
+            cached = angle_cache.get(key)
+            if cached is not None:
+                return cached
+            if len(terms) == 1:
+                name, coeff = terms[0]
+                if value.constant == 0.0:
+                    converted = symbols[name] if coeff == 1.0 else coeff * symbols[name]
+                else:
+                    converted = value.constant + (
+                        symbols[name] if coeff == 1.0 else coeff * symbols[name]
+                    )
+            else:
+                converted = value.constant + sum(c * symbols[name] for name, c in terms)
+            angle_cache[key] = converted
+            return converted
+        key = id(value)
+        cached = angle_cache.get(key)
+        if cached is not None:
+            return cached
         for node in _postorder((value,), angle_cache):
             if node.op is None:
                 converted = node.constant + sum(c * symbols[name] for name, c in node.terms)
             else:
                 args = [angle_cache[id(v)] for v in node.args]
-                if node.op == "add":
+                op_name = node.op
+                if op_name == "add":
                     converted = args[0] + args[1]
-                elif node.op == "mul":
+                elif op_name == "mul":
                     converted = args[0] * args[1]
-                elif node.op == "div":
+                elif op_name == "div":
                     converted = args[0] / args[1]
-                elif node.op == "pow":
+                elif op_name == "pow":
                     base, exponent = args
                     converted = (
                         (math.log(base) * exponent).exp()
                         if isinstance(base, Real) and base > 0 and node.args[1].parameters
                         else base**exponent
                     )
-                elif node.op == "sqrt":
+                elif op_name == "sqrt":
                     converted = args[0] ** 0.5
                 else:
-                    converted = getattr(args[0], node.op)()
+                    converted = getattr(args[0], op_name)()
             angle_cache[id(node)] = converted
-        return angle_cache[id(value)]
+        return angle_cache[key]
 
     native.global_phase = angle(circuit.global_phase)
+
+    CircuitInstruction = tables["CircuitInstruction"]
+    from_standard = tables["from_standard"]
+    data_obj = getattr(native, "_data", None)
+    data_append = getattr(data_obj, "append", None) if data_obj is not None else None
+    fast_append = (
+        data_append
+        if (data_append is not None and from_standard is not None)
+        else getattr(native, "_append", None)
+    )
+    if CircuitInstruction is None:
+        fast_append = None
+
+    if fast_append is not None:
+        qbits = tuple(native.qubits)
+        cbits = tuple(native.clbits)
+        singleton_gates = tables["export_singletons"]
+        param_gates = tables["export_param_gates"]
+        std_zero = tables["export_std_zero"] if from_standard is not None else None
+        std_param = tables["export_std_param"] if from_standard is not None else None
+        Barrier = tables["Barrier"]
+    else:
+        qbits = cbits = singleton_gates = param_gates = std_zero = std_param = Barrier = None
+
     for op in circuit.operations:
-        if op.name in {"while_loop", "if_else"}:
+        op_name = op.name
+        if fast_append is not None:
+            if std_zero is not None:
+                std_gate = std_zero.get(op_name)
+                if std_gate is not None:
+                    oq = op.qubits
+                    nq = len(oq)
+                    if nq == 1:
+                        fast_append(from_standard(std_gate, (qbits[oq[0]],), ()))
+                    elif nq == 2:
+                        fast_append(from_standard(std_gate, (qbits[oq[0]], qbits[oq[1]]), ()))
+                    else:
+                        fast_append(
+                            from_standard(std_gate, (qbits[oq[0]], qbits[oq[1]], qbits[oq[2]]), ())
+                        )
+                    continue
+                std_gate = std_param.get(op_name)
+                if std_gate is not None:
+                    oq = op.qubits
+                    op_params = op.params
+                    if len(op_params) == 1:
+                        p0 = angle(op_params[0])
+                        if len(oq) == 1:
+                            fast_append(from_standard(std_gate, (qbits[oq[0]],), (p0,)))
+                        else:
+                            fast_append(
+                                from_standard(std_gate, (qbits[oq[0]], qbits[oq[1]]), (p0,))
+                            )
+                    else:
+                        fast_append(
+                            from_standard(
+                                std_gate,
+                                (qbits[oq[0]],),
+                                (angle(op_params[0]), angle(op_params[1]), angle(op_params[2])),
+                            )
+                        )
+                    continue
+            gate = singleton_gates.get(op_name)
+            if gate is not None:
+                oq = op.qubits
+                if op_name == "measure":
+                    fast_append(CircuitInstruction(gate, (qbits[oq[0]],), (cbits[op.clbits[0]],)))
+                else:
+                    nq = len(oq)
+                    if nq == 1:
+                        fast_append(CircuitInstruction(gate, (qbits[oq[0]],), ()))
+                    elif nq == 2:
+                        fast_append(CircuitInstruction(gate, (qbits[oq[0]], qbits[oq[1]]), ()))
+                    else:
+                        fast_append(
+                            CircuitInstruction(gate, (qbits[oq[0]], qbits[oq[1]], qbits[oq[2]]), ())
+                        )
+                continue
+            gate_cls = param_gates.get(op_name)
+            if gate_cls is not None:
+                oq = op.qubits
+                op_params = op.params
+                if len(op_params) == 1:
+                    inst = gate_cls(angle(op_params[0]))
+                    if len(oq) == 1:
+                        fast_append(CircuitInstruction(inst, (qbits[oq[0]],), ()))
+                    else:
+                        fast_append(CircuitInstruction(inst, (qbits[oq[0]], qbits[oq[1]]), ()))
+                else:
+                    inst = gate_cls(angle(op_params[0]), angle(op_params[1]), angle(op_params[2]))
+                    fast_append(CircuitInstruction(inst, (qbits[oq[0]],), ()))
+                continue
+            if op_name == "barrier":
+                oq = op.qubits
+                fast_append(CircuitInstruction(Barrier(len(oq)), tuple(qbits[q] for q in oq), ()))
+                continue
+
+        if op_name in {"while_loop", "if_else"}:
             from qiskit.circuit.classical import expr
 
             bits = op.condition.bits if op.condition is not None else ()
@@ -676,23 +1236,20 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
                 condition = tests[0]
                 for test in tests[1:]:
                     condition = expr.logic_and(condition, test)
-            bodies = []
-            from dataclasses import replace
-
-            for block in op.blocks:
-                bodies.append(
-                    to_qiskit(replace(block, num_clbits=circuit.num_clbits), _symbols=symbols)
-                )
-            if op.name == "while_loop":
+            bodies = [
+                to_qiskit(replace(block, num_clbits=circuit.num_clbits), _symbols=symbols)
+                for block in op.blocks
+            ]
+            if op_name == "while_loop":
                 native.while_loop(condition, bodies[0], native.qubits, native.clbits)
             else:
                 native.if_else(condition, bodies[0], bodies[1], native.qubits, native.clbits)
-        elif op.name in {"break_loop", "continue_loop"}:
+        elif op_name in {"break_loop", "continue_loop"}:
             from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
-            jump = BreakLoopOp if op.name == "break_loop" else ContinueLoopOp
+            jump = BreakLoopOp if op_name == "break_loop" else ContinueLoopOp
             native.append(jump(native.num_qubits, native.num_clbits), native.qubits, native.clbits)
-        elif op.name in CHANNEL_GATES:
+        elif op_name in CHANNEL_GATES:
             if any(p.parameters for p in op.params):
                 raise conversion_error(
                     "UNBOUND_CHANNEL", "Bind channel probabilities before Qiskit export."
@@ -705,31 +1262,40 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
                 [reverse_local_basis(k) for k in channel_kraus(op)]
             ).to_instruction()
             native.append(instruction, list(op.qubits))
-        elif op.name == "unitary":
+        elif op_name == "unitary":
             native.unitary(reverse_local_basis(op.matrix), list(op.qubits))
-        elif op.name == "measure":
+        elif op_name == "measure":
             native.measure(op.qubits[0], op.clbits[0])
-        elif op.name == "classical_set":
+        elif op_name == "classical_set":
             native.store(native.clbits[op.clbits[0]], bool(op.params[0].constant))
-        elif op.name == "barrier":
+        elif op_name == "barrier":
             native.barrier(*op.qubits)
         else:
-            getattr(native, op.name)(*(angle(p) for p in op.params), *op.qubits)
+            getattr(native, op_name)(*(angle(p) for p in op.params), *op.qubits)
     return native
 
 
-def _condition(value, native, location, *, max_depth=64, max_operations=100_000):
+def _condition(value, native, location, *, max_depth=64, max_operations=100_000, _clbit_index=None):
     from qiskit.circuit import CircuitError, Clbit
+
+    clbit_index = _clbit_index
+    if clbit_index is None and hasattr(native, "clbits"):
+        clbit_index = {bit: idx for idx, bit in enumerate(native.clbits)}
+
+    def bit_idx(bit):
+        if clbit_index is not None:
+            idx = clbit_index.get(bit)
+            if idx is not None:
+                return idx
+        return native.find_bit(bit).index
 
     if isinstance(value, tuple) and len(value) == 2:
         target, expected = value
         try:
-            from numbers import Integral
-
             if not isinstance(expected, Integral):
                 raise ValueError("Expected a bit or integer value.")
             bits = (target,) if isinstance(target, Clbit) else tuple(target)
-            return ClassicalCondition(tuple(native.find_bit(b).index for b in bits), int(expected))
+            return ClassicalCondition(tuple(bit_idx(b) for b in bits), int(expected))
         except (CircuitError, TypeError, ValueError, ValidationError) as exc:
             raise conversion_error("CLASSICAL_CONDITION", str(exc), location) from exc
     from qiskit.circuit.classical import expr
@@ -765,7 +1331,7 @@ def _condition(value, native, location, *, max_depth=64, max_operations=100_000)
             raise conversion_error(
                 "CLASSICAL_CONDITION", "Unsupported classical expression.", location
             )
-        index = native.find_bit(node.var).index
+        index = bit_idx(node.var)
         if index in assignments and assignments[index] != expected:
             raise conversion_error(
                 "CLASSICAL_CONDITION", "Contradictory bit constraints.", location

@@ -124,6 +124,13 @@ def launch_diagonal(
         )
     if not angles.is_floating_point():
         raise ValidationError("launch_diagonal requires a floating-point angles tensor.")
+    num_angles = int(angles.shape[-1])
+    for term in terms:
+        angle_index = int(term[3])
+        if angle_index < -1 or angle_index >= num_angles:
+            raise ValueError(
+                f"launch_diagonal term angle index {angle_index} out of range [-1, {num_angles})."
+            )
     data = data.resolve_neg()
     angles_c = angles_b.to(dtype=data.real.dtype).contiguous()
     # Compute trigonometric factors once per angle row, independent of state width.

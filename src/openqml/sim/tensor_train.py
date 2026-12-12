@@ -12,7 +12,6 @@ import numpy as np
 from ..errors import ValidationError
 from ..ir.core import integer
 from ..ir.parameters import real
-from .tensor_ops import svd_truncate_tensor
 
 _PAULI_MATS: dict[str, np.ndarray] = {
     "I": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
@@ -20,6 +19,308 @@ _PAULI_MATS: dict[str, np.ndarray] = {
     "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
     "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
 }
+
+_CPU_KERNELS_SENTINEL: Any = object()
+_CPU_KERNELS_CACHE: Any = _CPU_KERNELS_SENTINEL
+_SCIPY_LINALG_CACHE: Any = None
+
+
+def _get_cpu_kernel(name: str) -> Any:
+    """Resolve an optional compiled CPU kernel once per process."""
+    global _CPU_KERNELS_CACHE
+    if _CPU_KERNELS_CACHE is _CPU_KERNELS_SENTINEL:
+        try:
+            from . import _cpu_kernels as _ck
+
+            _CPU_KERNELS_CACHE = _ck
+        except ImportError:
+            _CPU_KERNELS_CACHE = None
+    if _CPU_KERNELS_CACHE is None:
+        return None
+    return getattr(_CPU_KERNELS_CACHE, name, None)
+
+
+def _get_scipy_linalg() -> Any:
+    """Lazily import scipy.linalg once and cache the module reference."""
+    global _SCIPY_LINALG_CACHE
+    if _SCIPY_LINALG_CACHE is None:
+        from scipy import linalg as _sp_linalg
+
+        _SCIPY_LINALG_CACHE = _sp_linalg
+    return _SCIPY_LINALG_CACHE
+
+
+def _work_dtype(dtype: np.dtype) -> np.dtype:
+    if dtype in (np.float32, np.float64, np.complex64, np.complex128):
+        return dtype
+    return np.result_type(dtype, np.float64)
+
+
+def _fast_qr(mat: np.ndarray, *, overwrite_a: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Reduced QR factorization using LAPACK without redundant finiteness scans."""
+    m, n = mat.shape
+    if m == 1 or n == 1:
+        dt = _work_dtype(mat.dtype)
+        a = np.asarray(mat, dtype=dt)
+        if n == 1:
+            nrm = float(np.linalg.norm(a))
+            if nrm > 0.0:
+                q = a / nrm
+            else:
+                q = np.zeros((m, 1), dtype=dt)
+                q[0, 0] = 1.0
+            r = np.array([[nrm]], dtype=dt)
+            return q, r
+        # m == 1, n > 1
+        q = np.ones((1, 1), dtype=dt)
+        r = a.copy() if not overwrite_a else a
+        return q, r
+
+    sp_linalg = _get_scipy_linalg()
+    q, r = sp_linalg.qr(mat, mode="economic", check_finite=False, overwrite_a=overwrite_a)
+    return q, r
+
+
+def _fast_svd_2d(
+    mat: np.ndarray,
+    *,
+    overwrite_a: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Reduced SVD oriented to the tall side (m >= n) using LAPACK gesdd with gesvd fallback."""
+    sp_linalg = _get_scipy_linalg()
+    m, n = mat.shape
+    if m < n and n > 64:
+        # Transpose large wide matrices to tall orientation to avoid wide-matrix LAPACK slowdowns.
+        mat_t = np.ascontiguousarray(mat.T)
+        try:
+            u_t, s, vh_t = sp_linalg.svd(
+                mat_t,
+                full_matrices=False,
+                check_finite=False,
+                lapack_driver="gesdd",
+                overwrite_a=True,
+            )
+        except np.linalg.LinAlgError:
+            u_t, s, vh_t = sp_linalg.svd(
+                mat_t,
+                full_matrices=False,
+                check_finite=False,
+                lapack_driver="gesvd",
+                overwrite_a=True,
+            )
+        return vh_t.T, s, u_t.T
+
+    try:
+        u, s, vh = sp_linalg.svd(
+            mat,
+            full_matrices=False,
+            check_finite=False,
+            lapack_driver="gesdd",
+            overwrite_a=overwrite_a,
+        )
+    except np.linalg.LinAlgError:
+        u, s, vh = sp_linalg.svd(
+            mat,
+            full_matrices=False,
+            check_finite=False,
+            lapack_driver="gesvd",
+            overwrite_a=overwrite_a,
+        )
+    return u, s, vh
+
+
+def _randomized_hmt_svd_2d(
+    mat: np.ndarray,
+    *,
+    max_rank: int,
+    oversampling: int = 8,
+    n_power_iter: int = 1,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Halko-Martinsson-Tropp randomized truncated SVD for large bond dimensions."""
+    m, n = mat.shape
+    k_min = min(m, n)
+    r = min(k_min, max_rank + max(0, oversampling))
+    if r >= k_min:
+        return _fast_svd_2d(mat)
+
+    gen = np.random.default_rng(0) if rng is None else rng
+    dt = _work_dtype(mat.dtype)
+    is_complex = bool(np.issubdtype(dt, np.complexfloating))
+    a = np.ascontiguousarray(mat, dtype=dt)
+
+    if m <= n:
+        # Sketch row space from the left: Y = A^H @ Omega_l -> (n, r)
+        if is_complex:
+            omega = (gen.standard_normal((m, r)) + 1j * gen.standard_normal((m, r))).astype(
+                dt, copy=False
+            )
+            y = a.conj().T @ omega
+        else:
+            omega = gen.standard_normal((m, r)).astype(dt, copy=False)
+            y = a.T @ omega
+        q, _ = _fast_qr(y, overwrite_a=True)
+        for _ in range(n_power_iter):
+            z = a @ q
+            q_z, _ = _fast_qr(z, overwrite_a=True)
+            y = (a.conj().T if is_complex else a.T) @ q_z
+            q, _ = _fast_qr(y, overwrite_a=True)
+        b = a @ q  # (m, r)
+        u_b, s, vh_b = _fast_svd_2d(b, overwrite_a=True)
+        vh = vh_b @ (q.conj().T if is_complex else q.T)
+        return u_b, s, vh
+
+    # Sketch column space from the right: Y = A @ Omega -> (m, r)
+    if is_complex:
+        omega = (gen.standard_normal((n, r)) + 1j * gen.standard_normal((n, r))).astype(
+            dt, copy=False
+        )
+    else:
+        omega = gen.standard_normal((n, r)).astype(dt, copy=False)
+    y = a @ omega
+    q, _ = _fast_qr(y, overwrite_a=True)
+    for _ in range(n_power_iter):
+        z = (a.conj().T if is_complex else a.T) @ q
+        q_z, _ = _fast_qr(z, overwrite_a=True)
+        y = a @ q_z
+        q, _ = _fast_qr(y, overwrite_a=True)
+    b = (q.conj().T if is_complex else q.T) @ a  # (r, n)
+    u_b, s, vh = _fast_svd_2d(b, overwrite_a=True)
+    u = q @ u_b
+    return u, s, vh
+
+
+def _svd_truncate_matrix(
+    mat: np.ndarray,
+    *,
+    max_rank: int | None = None,
+    cutoff: float = 1e-12,
+    method: str = "svd",
+    oversampling: int = 8,
+    rng: np.random.Generator | None = None,
+    overwrite_a: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Compute truncated SVD of a 2D matrix returning (U, S, Vh, truncation_error)."""
+    m, n = mat.shape
+    dt = _work_dtype(mat.dtype)
+    real_dt = np.finfo(dt).dtype
+
+    # Rank-1 boundary fast path
+    if m == 1 or n == 1:
+        v = np.asarray(mat, dtype=dt).reshape(-1)
+        sigma = float(np.linalg.norm(v))
+        s_trunc = np.array([sigma], dtype=real_dt)
+        if m == 1:
+            u_trunc = np.ones((1, 1), dtype=dt)
+            if sigma > 0.0:
+                vh_trunc = (v / sigma).reshape(1, n)
+            else:
+                vh_trunc = np.zeros((1, n), dtype=dt)
+                vh_trunc[0, 0] = 1.0
+        else:
+            vh_trunc = np.ones((1, 1), dtype=dt)
+            if sigma > 0.0:
+                u_trunc = (v / sigma).reshape(m, 1)
+            else:
+                u_trunc = np.zeros((m, 1), dtype=dt)
+                u_trunc[0, 0] = 1.0
+        return u_trunc, s_trunc, vh_trunc, 0.0
+
+    a = np.asarray(mat, dtype=dt)
+    k_min = min(m, n)
+
+    if (
+        method == "randomized"
+        and max_rank is not None
+        and (max_rank + oversampling) * 3 <= k_min * 2
+    ):
+        frob_sq = float(np.real(np.vdot(a, a)))
+        u, s, vh = _randomized_hmt_svd_2d(
+            a,
+            max_rank=max_rank,
+            oversampling=oversampling,
+            rng=rng,
+        )
+        keep = int(np.count_nonzero(s > cutoff))
+        if keep == 0 and s.shape[0] > 0:
+            keep = 1
+        keep = min(keep, max_rank, s.shape[0])
+        kept_sq = float(np.dot(s[:keep], s[:keep]))
+        trunc_err = math.sqrt(max(0.0, frob_sq - kept_sq))
+        return (
+            np.ascontiguousarray(u[:, :keep]),
+            s[:keep],
+            np.ascontiguousarray(vh[:keep, :]),
+            trunc_err,
+        )
+
+    u, s, vh = _fast_svd_2d(a, overwrite_a=overwrite_a)
+    keep = int(np.count_nonzero(s > cutoff))
+    if keep == 0 and s.shape[0] > 0:
+        keep = 1
+    if max_rank is not None:
+        keep = min(keep, int(max_rank))
+    trunc_err = 0.0 if keep >= s.shape[0] else float(np.linalg.norm(s[keep:]))
+    u_out = u if keep == u.shape[1] else np.ascontiguousarray(u[:, :keep])
+    vh_out = vh if keep == vh.shape[0] else np.ascontiguousarray(vh[:keep, :])
+    return u_out, s[:keep], vh_out, trunc_err
+
+
+def _tt_svd_step_left(
+    mat: np.ndarray,
+    *,
+    max_rank: int | None = None,
+    cutoff: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute left-isometric factor U (m, k) and absorbed remainder S * Vh (k, n) for TT-SVD.
+
+    Uses Gram eigendecomposition on wide double-precision matrices (n >= 4 * m) whenever
+    the kept spectrum is well-separated above the squared-condition floor, falling back
+    to tall-oriented LAPACK gesdd otherwise for guaranteed machine precision.
+    """
+    m, n = mat.shape
+    dt = _work_dtype(mat.dtype)
+    a = np.asarray(mat, dtype=dt)
+
+    if m == 1 or n == 1:
+        u, s, vh, err = _svd_truncate_matrix(a, max_rank=max_rank, cutoff=cutoff)
+        return u, s[:, None] * vh, err
+
+    # Fast exact Gram eigendecomposition for wide double-precision unfoldings
+    if dt in (np.float64, np.complex128) and n >= 4 * m and m <= 32:
+        is_complex = dt == np.complex128
+        sp_linalg = _get_scipy_linalg()
+        gram = a @ (a.conj().T if is_complex else a.T)
+        evals, evecs = sp_linalg.eigh(gram, check_finite=False, overwrite_a=True)
+        evals = evals[::-1]
+        u_all = evecs[:, ::-1]
+        s_sq = np.maximum(evals, 0.0)
+        s = np.sqrt(s_sq)
+        keep = int(np.count_nonzero(s > cutoff))
+        if keep == 0:
+            keep = 1
+        if max_rank is not None:
+            keep = min(keep, int(max_rank))
+
+        # Exact if no rank is dropped (U is full unitary) or if the smallest kept
+        # singular value is safely above the Gram precision floor (~1e-6 * s_0).
+        s0_sq = float(s_sq[0])
+        gram_safe = (
+            keep == m
+            or s0_sq == 0.0
+            or (
+                float(s_sq[keep - 1]) > 1e-11 * s0_sq
+                and (keep == m or float(s_sq[keep]) > 1e-11 * s0_sq or cutoff == 0.0)
+            )
+        )
+        if gram_safe:
+            u_keep = np.ascontiguousarray(u_all[:, :keep])
+            rem = (u_keep.conj().T if is_complex else u_keep.T) @ a
+            trunc_err = 0.0 if keep >= m else math.sqrt(float(np.sum(s_sq[keep:])))
+            return u_keep, rem, trunc_err
+
+    u, s, vh, trunc_err = _svd_truncate_matrix(a, max_rank=max_rank, cutoff=cutoff)
+    return u, s[:, None] * vh, trunc_err
 
 
 @dataclass(frozen=True)
@@ -79,7 +380,7 @@ class TensorTrainState:
                     f"Bond dimension mismatch between site {idx - 1} ("
                     f"{validated[-1].shape[2]}) and site {idx} ({arr.shape[0]})."
                 )
-            validated.append(arr)
+            validated.append(np.ascontiguousarray(arr))
 
         self.cores: list[np.ndarray] = validated
         self.truncation_error: float = trunc_err
@@ -110,6 +411,10 @@ class TensorTrainState:
 
     def to_dense(self) -> np.ndarray:
         return tt_to_dense(self)
+
+    def eval(self, indices: Sequence[int] | Sequence[Sequence[int]] | np.ndarray) -> Any:
+        """Evaluate the Tensor-Train at a single multi-index or a batch of multi-indices."""
+        return tt_eval(self, indices)
 
     def report(self) -> TTReport:
         return TTReport(
@@ -148,15 +453,15 @@ def _compress_mpo_cores(cores: list[np.ndarray], *, rel_cutoff: float = 1e-14) -
     if n <= 1:
         return cores
 
-    work = list(cores)
+    work = [np.ascontiguousarray(c) for c in cores]
     # Left-to-right QR sweep
     for i in range(n - 1):
-        c_i = np.ascontiguousarray(work[i])
+        c_i = work[i]
         chi_l, d_out, d_in, chi_r = c_i.shape
-        q, r = np.linalg.qr(c_i.reshape(chi_l * d_out * d_in, chi_r), mode="reduced")
+        q, r = _fast_qr(c_i.reshape(chi_l * d_out * d_in, chi_r), overwrite_a=(i > 0))
         k = q.shape[1]
-        work[i] = q.reshape(chi_l, d_out, d_in, k)
-        c_next = np.ascontiguousarray(work[i + 1])
+        work[i] = np.ascontiguousarray(q).reshape(chi_l, d_out, d_in, k)
+        c_next = work[i + 1]
         _, d_o2, d_i2, chi_r2 = c_next.shape
         work[i + 1] = (r @ c_next.reshape(chi_r, d_o2 * d_i2 * chi_r2)).reshape(
             k, d_o2, d_i2, chi_r2
@@ -164,17 +469,17 @@ def _compress_mpo_cores(cores: list[np.ndarray], *, rel_cutoff: float = 1e-14) -
 
     # Right-to-left SVD sweep
     for i in range(n - 1, 0, -1):
-        c_i = np.ascontiguousarray(work[i])
+        c_i = work[i]
         chi_l, d_out, d_in, chi_r = c_i.shape
-        u, s, vh = np.linalg.svd(c_i.reshape(chi_l, d_out * d_in * chi_r), full_matrices=False)
+        u, s, vh = _fast_svd_2d(c_i.reshape(chi_l, d_out * d_in * chi_r))
         s0 = float(s[0]) if s.shape[0] > 0 else 0.0
         thresh = rel_cutoff * s0
         keep = int(np.count_nonzero(s > thresh))
         if keep == 0 and s.shape[0] > 0:
             keep = 1
-        work[i] = vh[:keep, :].reshape(keep, d_out, d_in, chi_r)
+        work[i] = np.ascontiguousarray(vh[:keep, :]).reshape(keep, d_out, d_in, chi_r)
         us = u[:, :keep] * s[:keep]
-        c_prev = np.ascontiguousarray(work[i - 1])
+        c_prev = work[i - 1]
         l0, d_o0, d_i0, _ = c_prev.shape
         work[i - 1] = (c_prev.reshape(l0 * d_o0 * d_i0, chi_l) @ us).reshape(l0, d_o0, d_i0, keep)
 
@@ -299,7 +604,7 @@ class TensorTrainOperator:
                     f"Bond dimension mismatch between MPO site {idx - 1} ("
                     f"{validated[-1].shape[3]}) and site {idx} ({arr.shape[0]})."
                 )
-            validated.append(arr)
+            validated.append(np.ascontiguousarray(arr))
 
         self.cores: list[np.ndarray] = validated
 
@@ -327,14 +632,36 @@ class TensorTrainOperator:
         dim_in = mat.shape[1]
         for idx in range(1, n):
             core = self.cores[idx]  # (chi_l, d_o, d_i, chi_r)
-            chi_r = core.shape[3]
-            d_o, d_i = core.shape[1], core.shape[2]
-            tmp = np.tensordot(mat, core, axes=([2], [0]))  # (dim_out, dim_in, d_o, d_i, chi_r)
+            chi_l, d_o, d_i, chi_r = core.shape
+            tmp = (
+                mat.reshape(dim_out * dim_in, chi_l) @ core.reshape(chi_l, d_o * d_i * chi_r)
+            ).reshape(dim_out, dim_in, d_o, d_i, chi_r)
             tmp = np.transpose(tmp, (0, 2, 1, 3, 4))
             dim_out *= d_o
             dim_in *= d_i
-            mat = tmp.reshape(dim_out, dim_in, chi_r)
+            mat = np.ascontiguousarray(tmp).reshape(dim_out, dim_in, chi_r)
         return mat[:, :, 0]
+
+    def apply_src(
+        self,
+        mps: TensorTrainState,
+        *,
+        max_bond_dim: int,
+        oversampling: int | None = None,
+        final_round: bool = True,
+        cutoff: float = 0.0,
+        seed: int | None = None,
+    ) -> TensorTrainState:
+        """Apply this MPO to an MPS via Successive Randomized Compression (SRC)."""
+        return mpo_mps_src_contract(
+            self,
+            mps,
+            max_bond_dim=max_bond_dim,
+            oversampling=oversampling,
+            final_round=final_round,
+            cutoff=cutoff,
+            seed=seed,
+        )
 
     @classmethod
     def from_pauli_sum(
@@ -346,7 +673,6 @@ class TensorTrainOperator:
         n = integer(n_qubits, "n_qubits", 1)
 
         parsed = _parse_pauli_terms(n, terms)
-        len(parsed)
 
         if n == 1:
             core = np.zeros((1, 2, 2, 1), dtype=np.complex128)
@@ -452,24 +778,24 @@ def tt_from_dense(
     if n_sites == 1:
         return TensorTrainState([flat.reshape(1, 2, 1).copy()], truncation_error=0.0)
 
+    dt = _work_dtype(flat.dtype)
     cores: list[np.ndarray] = []
-    rem = flat.reshape(1, 2, 2 ** (n_sites - 1))
+    rem = np.ascontiguousarray(flat, dtype=dt).reshape(2, 1 << (n_sites - 1))
     chi_left = 1
     trunc_err_sq = 0.0
 
     for site in range(n_sites - 1):
-        u_trunc, s_trunc, vh_trunc, trunc_err = svd_truncate_tensor(
+        u_trunc, next_mat, trunc_err = _tt_svd_step_left(
             rem,
-            left_axes=[0, 1],
             max_rank=max_bond_dim,
             cutoff=cutoff,
         )
-        trunc_err_sq += trunc_err**2
-        cores.append(u_trunc)
-        chi_left = int(u_trunc.shape[2])
-        next_mat = s_trunc[:, None] * vh_trunc
+        trunc_err_sq += trunc_err * trunc_err
+        chi_right = int(u_trunc.shape[1])
+        cores.append(u_trunc.reshape(chi_left, 2, chi_right))
+        chi_left = chi_right
         if site < n_sites - 2:
-            rem = next_mat.reshape(chi_left, 2, -1)
+            rem = next_mat.reshape(chi_left * 2, -1)
         else:
             cores.append(next_mat.reshape(chi_left, 2, 1))
 
@@ -480,13 +806,104 @@ def tt_to_dense(tt: TensorTrainState) -> np.ndarray:
     """Contract a TensorTrainState into a 1D dense statevector of length prod(phys_dims)."""
     if not isinstance(tt, TensorTrainState):
         raise ValidationError("tt must be a TensorTrainState.")
-    vec = np.ascontiguousarray(tt.cores[0][0])  # (d_0, chi_1)
+    vec = tt.cores[0][0]  # (d_0, chi_1)
     for core in tt.cores[1:]:
         # vec: (D_prev, chi_l), core: (chi_l, d_i, chi_r)
-        c = np.ascontiguousarray(core)
-        chi_l, d_i, chi_r = c.shape
-        vec = (vec @ c.reshape(chi_l, d_i * chi_r)).reshape(-1, chi_r)
+        chi_l, d_i, chi_r = core.shape
+        vec = (vec @ core.reshape(chi_l, d_i * chi_r)).reshape(-1, chi_r)
     return vec[:, 0]
+
+
+def tt_eval(
+    tt: TensorTrainState,
+    indices: Sequence[int] | Sequence[Sequence[int]] | np.ndarray,
+) -> Any:
+    """Evaluate a TensorTrainState at a single multi-index or a batch of multi-indices.
+
+    Uses L2-cache-tiled grouped BLAS GEMMs across the batch dimension without
+    materializing (batch, chi_l, chi_r) intermediate buffers.
+    """
+    if not isinstance(tt, TensorTrainState):
+        raise ValidationError("tt_eval requires a TensorTrainState.")
+    idx = np.asarray(indices)
+    if idx.ndim not in (1, 2):
+        raise ValidationError(
+            f"indices must be 1D (n_sites,) or 2D (batch, n_sites), got ndim={idx.ndim}."
+        )
+    if not np.issubdtype(idx.dtype, np.integer) or idx.dtype == np.bool_:
+        raise ValidationError(f"indices must have an integer dtype, got {idx.dtype}.")
+
+    n = tt.n_sites
+    phys = tt.phys_dims
+    is_single = idx.ndim == 1
+    if is_single:
+        if idx.shape[0] != n:
+            raise ValidationError(f"Index length {idx.shape[0]} does not match n_sites={n}.")
+        for i in range(n):
+            val_i = int(idx[i])
+            if val_i < 0 or val_i >= phys[i]:
+                raise ValidationError(f"Index {val_i} at site {i} out of range [0, {phys[i] - 1}].")
+        v = tt.cores[0][0, int(idx[0]), :]
+        for i in range(1, n):
+            v = v @ tt.cores[i][:, int(idx[i]), :]
+        scalar = v[0]
+        return complex(scalar) if np.issubdtype(tt.dtype, np.complexfloating) else float(scalar)
+
+    batch_size, n_cols = idx.shape
+    if n_cols != n:
+        raise ValidationError(f"Index width {n_cols} does not match n_sites={n}.")
+    dtype = tt.dtype
+    if batch_size == 0:
+        return np.empty((0,), dtype=dtype)
+
+    if np.any(idx < 0):
+        raise ValidationError("indices must be non-negative.")
+    if len(set(phys)) == 1:
+        if np.any(idx >= phys[0]):
+            raise ValidationError(f"indices out of range [0, {phys[0] - 1}].")
+    else:
+        for i, d_i in enumerate(phys):
+            if np.any(idx[:, i] >= d_i):
+                raise ValidationError(f"indices at site {i} out of range [0, {d_i - 1}].")
+
+    if n == 1:
+        return np.ascontiguousarray(tt.cores[0][0, idx[:, 0], 0], dtype=dtype)
+
+    # Pre-extract contiguous (chi_l, chi_r) slices per physical index at each site
+    core_slices: list[tuple[np.ndarray, ...]] = [
+        tuple(np.ascontiguousarray(c[:, s, :], dtype=dtype) for s in range(c.shape[1]))
+        for c in tt.cores[1:]
+    ]
+    c0 = np.ascontiguousarray(tt.cores[0][0], dtype=dtype)  # (d_0, chi_1)
+
+    out = np.empty(batch_size, dtype=dtype)
+    # Process in cache-friendly chunks to keep working buffers in L2 and avoid BLAS thread thrashing
+    chunk_size = 64
+    for start in range(0, batch_size, chunk_size):
+        end = min(start + chunk_size, batch_size)
+        sub_idx = idx[start:end]
+        m_chunk = end - start
+        v = np.ascontiguousarray(c0[sub_idx[:, 0]])  # (m_chunk, chi_1)
+        for site_offset, slices in enumerate(core_slices):
+            col = sub_idx[:, site_offset + 1]
+            d_i = len(slices)
+            cr = slices[0].shape[1]
+            nxt = np.empty((m_chunk, cr), dtype=dtype)
+            if d_i == 2:
+                mask0 = col == 0
+                if np.any(mask0):
+                    nxt[mask0] = v[mask0] @ slices[0]
+                mask1 = ~mask0
+                if np.any(mask1):
+                    nxt[mask1] = v[mask1] @ slices[1]
+            else:
+                for s, mat in enumerate(slices):
+                    mask = col == s
+                    if np.any(mask):
+                        nxt[mask] = v[mask] @ mat
+            v = nxt
+        out[start:end] = v[:, 0]
+    return out
 
 
 def tt_inner(tt_a: TensorTrainState, tt_b: TensorTrainState) -> complex:
@@ -502,26 +919,24 @@ def tt_inner(tt_a: TensorTrainState, tt_b: TensorTrainState) -> complex:
 
     dtype = np.result_type(tt_a.dtype, tt_b.dtype)
     if dtype == np.complex128 and all(d == 2 for d in tt_a.phys_dims):
-        try:
-            from . import _cpu_kernels as _ck
-
-            c_ov = getattr(_ck, "mps_overlap", None)
-        except ImportError:
-            c_ov = None
+        c_ov = _get_cpu_kernel("mps_overlap")
         if c_ov is not None:
             cores_a = [np.ascontiguousarray(c, dtype=np.complex128) for c in tt_a.cores]
             cores_b = [np.ascontiguousarray(c, dtype=np.complex128) for c in tt_b.cores]
             return complex(c_ov(cores_a, cores_b))
+
+    is_complex = bool(np.issubdtype(dtype, np.complexfloating))
     env = np.ones((1, 1), dtype=dtype)  # (a_l, b_l)
     for core_a, core_b in zip(tt_a.cores, tt_b.cores, strict=False):
-        ca = np.ascontiguousarray(core_a)
-        cb = np.ascontiguousarray(core_b)
+        ca = core_a if core_a.flags.c_contiguous else np.ascontiguousarray(core_a)
+        cb = core_b if core_b.flags.c_contiguous else np.ascontiguousarray(core_b)
         a_l, d, a_r = ca.shape
         b_l, _, b_r = cb.shape
         # (a_l, b_l) @ (b_l, d * b_r) -> (a_l * d, b_r)
         tmp = (env @ cb.reshape(b_l, d * b_r)).reshape(a_l * d, b_r)
         # (a_r, a_l * d) @ (a_l * d, b_r) -> (a_r, b_r)
-        env = ca.reshape(a_l * d, a_r).conj().T @ tmp
+        ca_mat = ca.reshape(a_l * d, a_r)
+        env = (ca_mat.conj().T if is_complex else ca_mat.T) @ tmp
     return complex(env[0, 0])
 
 
@@ -560,6 +975,46 @@ def tt_add(tt_a: TensorTrainState, tt_b: TensorTrainState) -> TensorTrainState:
     return TensorTrainState(cores)
 
 
+def tt_hadamard(
+    tt_a: TensorTrainState,
+    tt_b: TensorTrainState,
+    *,
+    max_bond_dim: int | None = None,
+    cutoff: float | None = None,
+) -> TensorTrainState:
+    """Elementwise (Hadamard) product of two TensorTrainState instances."""
+    if not isinstance(tt_a, TensorTrainState) or not isinstance(tt_b, TensorTrainState):
+        raise ValidationError("tt_hadamard requires two TensorTrainState instances.")
+    if tt_a.n_sites != tt_b.n_sites:
+        raise ValidationError(
+            f"Site count mismatch in tt_hadamard: {tt_a.n_sites} vs {tt_b.n_sites}."
+        )
+    if tt_a.phys_dims != tt_b.phys_dims:
+        raise ValidationError(
+            f"Physical dimension mismatch in tt_hadamard: {tt_a.phys_dims} vs {tt_b.phys_dims}."
+        )
+    if max_bond_dim is not None and max_bond_dim < 1:
+        raise ValidationError("max_bond_dim must be >= 1 when specified.")
+    if cutoff is not None and (not math.isfinite(cutoff) or cutoff < 0):
+        raise ValidationError("cutoff must be finite and non-negative.")
+
+    cores: list[np.ndarray] = []
+    for ca, cb in zip(tt_a.cores, tt_b.cores, strict=False):
+        a_l, d, a_r = ca.shape
+        b_l, _, b_r = cb.shape
+        # (a_l, 1, d, a_r, 1) * (1, b_l, d, 1, b_r) -> (a_l * b_l, d, a_r * b_r)
+        prod = ca[:, None, :, :, None] * cb[None, :, :, None, :]
+        cores.append(prod.reshape(a_l * b_l, d, a_r * b_r))
+    out = TensorTrainState(cores)
+    if max_bond_dim is not None or cutoff is not None:
+        return tt_compress(
+            out,
+            max_bond_dim=max_bond_dim,
+            cutoff=0.0 if cutoff is None else cutoff,
+        )
+    return out
+
+
 def tt_canonicalize(
     tt: TensorTrainState,
     *,
@@ -575,28 +1030,28 @@ def tt_canonicalize(
     if n == 1:
         return TensorTrainState([tt.cores[0].copy()], truncation_error=tt.truncation_error)
 
-    cores = list(tt.cores)
+    cores = [c if c.flags.c_contiguous else np.ascontiguousarray(c) for c in tt.cores]
 
     # Left-to-right QR sweep up to center
     for i in range(c_idx):
-        ci = np.ascontiguousarray(cores[i])
+        ci = cores[i]
         chi_l, d, chi_r = ci.shape
-        q, r = np.linalg.qr(ci.reshape(chi_l * d, chi_r), mode="reduced")
+        q, r = _fast_qr(ci.reshape(chi_l * d, chi_r), overwrite_a=(i > 0))
         k = q.shape[1]
-        cores[i] = q.reshape(chi_l, d, k)
-        c_next = np.ascontiguousarray(cores[i + 1])
+        cores[i] = np.ascontiguousarray(q).reshape(chi_l, d, k)
+        c_next = cores[i + 1]
         _, d_n, chi_rn = c_next.shape
         cores[i + 1] = (r @ c_next.reshape(chi_r, d_n * chi_rn)).reshape(k, d_n, chi_rn)
 
-    # Right-to-left LQ sweep (via QR on conjugate transpose) down to center
+    # Right-to-left LQ sweep (via QR on transpose) down to center
     for i in range(n - 1, c_idx, -1):
-        ci = np.ascontiguousarray(cores[i])
+        ci = cores[i]
         chi_l, d, chi_r = ci.shape
-        q_t, r_t = np.linalg.qr(ci.reshape(chi_l, d * chi_r).T, mode="reduced")
+        q_t, r_t = _fast_qr(np.ascontiguousarray(ci.reshape(chi_l, d * chi_r).T), overwrite_a=True)
         k = q_t.shape[1]
         cores[i] = np.ascontiguousarray(q_t.T).reshape(k, d, chi_r)
         l_mat = r_t.T  # (chi_l, k)
-        c_prev = np.ascontiguousarray(cores[i - 1])
+        c_prev = cores[i - 1]
         prev_l, prev_d, _ = c_prev.shape
         cores[i - 1] = (c_prev.reshape(prev_l * prev_d, chi_l) @ l_mat).reshape(prev_l, prev_d, k)
 
@@ -622,8 +1077,12 @@ def tt_apply_two_qubit_gate(
     if not math.isfinite(cutoff) or cutoff < 0:
         raise ValidationError("cutoff must be finite and non-negative.")
 
-    a = np.ascontiguousarray(tt.cores[site])
-    b = np.ascontiguousarray(tt.cores[site + 1])
+    a = tt.cores[site]
+    if not a.flags.c_contiguous:
+        a = np.ascontiguousarray(a)
+    b = tt.cores[site + 1]
+    if not b.flags.c_contiguous:
+        b = np.ascontiguousarray(b)
     chi_l, d1, chi_m = a.shape
     _, d2, chi_r = b.shape
     d12 = d1 * d2
@@ -639,14 +1098,9 @@ def tt_apply_two_qubit_gate(
             f"), got {g_arr.shape}."
         )
 
-    theta_out = None
+    theta_2d: np.ndarray | None = None
     if d1 == 2 and d2 == 2 and np.result_type(a.dtype, b.dtype, g_mat.dtype) == np.complex128:
-        try:
-            from . import _cpu_kernels as _ck
-
-            c_2q = getattr(_ck, "mps_contract_2q_gate", None)
-        except ImportError:
-            c_2q = None
+        c_2q = _get_cpu_kernel("mps_contract_2q_gate")
         if c_2q is not None:
             out_2d = np.empty((2 * chi_l, 2 * chi_r), dtype=np.complex128)
             c_2q(
@@ -656,24 +1110,25 @@ def tt_apply_two_qubit_gate(
                 out_2d,
                 True,
             )
-            theta_out = out_2d.reshape(chi_l, 2, 2, chi_r)
-    if theta_out is None:
+            theta_2d = out_2d
+    if theta_2d is None:
         theta = (a.reshape(chi_l * d1, chi_m) @ b.reshape(chi_m, d2 * chi_r)).reshape(
             chi_l, d12, chi_r
         )
-        theta_out = np.matmul(g_mat, theta).reshape(chi_l, d1, d2, chi_r)
+        theta_2d = np.matmul(g_mat, theta).reshape(chi_l * d1, d2 * chi_r)
 
-    u_trunc, s_trunc, vh_trunc, trunc_err = svd_truncate_tensor(
-        theta_out,
-        left_axes=[0, 1],
+    u_trunc, s_trunc, vh_trunc, trunc_err = _svd_truncate_matrix(
+        theta_2d,
         max_rank=max_bond_dim,
         cutoff=cutoff,
+        overwrite_a=True,
     )
     keep = int(s_trunc.shape[0])
-    new_b = (s_trunc[:, None] * vh_trunc.reshape(keep, d2 * chi_r)).reshape(keep, d2, chi_r)
+    new_a = u_trunc.reshape(chi_l, d1, keep)
+    new_b = (s_trunc[:, None] * vh_trunc).reshape(keep, d2, chi_r)
 
     new_cores = list(tt.cores)
-    new_cores[site] = u_trunc
+    new_cores[site] = new_a
     new_cores[site + 1] = new_b
     total_err = math.hypot(tt.truncation_error, trunc_err)
     return TensorTrainState(new_cores, truncation_error=total_err)
@@ -684,46 +1139,62 @@ def tt_compress(
     *,
     max_bond_dim: int | None = None,
     cutoff: float = 1e-12,
+    method: str = "svd",
+    oversampling: int = 8,
+    seed: int | None = None,
 ) -> TensorTrainState:
-    """Compress an MPS via left-to-right QR canonicalization and right-to-left SVD truncation."""
+    """Compress an MPS via left-to-right QR canonicalization and right-to-left SVD truncation.
+
+    Supports exact reduced SVD (`method="svd"` or `"exact"`) and Halko-Martinsson-Tropp
+    randomized SVD (`method="randomized"`) for large bond dimensions.
+    """
     if not isinstance(tt, TensorTrainState):
         raise ValidationError("tt_compress requires a TensorTrainState.")
     if max_bond_dim is not None and max_bond_dim < 1:
         raise ValidationError("max_bond_dim must be >= 1 when specified.")
     if not math.isfinite(cutoff) or cutoff < 0:
         raise ValidationError("cutoff must be finite and non-negative.")
+    if method not in ("svd", "exact", "randomized"):
+        raise ValidationError(f"method must be 'svd', 'exact', or 'randomized', got {method!r}.")
 
     n = tt.n_sites
     if n == 1:
         return TensorTrainState([tt.cores[0].copy()], truncation_error=0.0)
 
-    cores = list(tt.cores)
+    cores = [c if c.flags.c_contiguous else np.ascontiguousarray(c) for c in tt.cores]
 
     # Left-to-right QR sweep brings orthogonality center to site n - 1.
     for i in range(n - 1):
-        ci = np.ascontiguousarray(cores[i])
+        ci = cores[i]
         chi_l, d, chi_r = ci.shape
-        q, r = np.linalg.qr(ci.reshape(chi_l * d, chi_r), mode="reduced")
+        q, r = _fast_qr(ci.reshape(chi_l * d, chi_r), overwrite_a=(i > 0))
         k = q.shape[1]
-        cores[i] = q.reshape(chi_l, d, k)
-        c_next = np.ascontiguousarray(cores[i + 1])
+        cores[i] = np.ascontiguousarray(q).reshape(chi_l, d, k)
+        c_next = cores[i + 1]
         _, d_n, chi_rn = c_next.shape
         cores[i + 1] = (r @ c_next.reshape(chi_r, d_n * chi_rn)).reshape(k, d_n, chi_rn)
+
+    rng = np.random.default_rng(seed) if method == "randomized" else None
 
     # Right-to-left SVD truncation sweep across exact Schmidt spectra.
     trunc_err_sq = 0.0
     for i in range(n - 1, 0, -1):
-        u_trunc, s_trunc, vh_trunc, trunc_err = svd_truncate_tensor(
-            cores[i],
-            left_axes=[0],
+        ci = cores[i]
+        chi_l, d_i, chi_r = ci.shape
+        u_trunc, s_trunc, vh_trunc, trunc_err = _svd_truncate_matrix(
+            ci.reshape(chi_l, d_i * chi_r),
             max_rank=max_bond_dim,
             cutoff=cutoff,
+            method=method,
+            oversampling=oversampling,
+            rng=rng,
+            overwrite_a=True,
         )
-        trunc_err_sq += trunc_err**2
-        cores[i] = vh_trunc
-        c_prev = np.ascontiguousarray(cores[i - 1])
-        prev_l, prev_d, prev_r = c_prev.shape
+        trunc_err_sq += trunc_err * trunc_err
         keep = int(s_trunc.shape[0])
+        cores[i] = vh_trunc.reshape(keep, d_i, chi_r)
+        c_prev = cores[i - 1]
+        prev_l, prev_d, prev_r = c_prev.shape
         cores[i - 1] = (c_prev.reshape(prev_l * prev_d, prev_r) @ (u_trunc * s_trunc)).reshape(
             prev_l, prev_d, keep
         )
@@ -754,20 +1225,36 @@ def tt_apply_mpo(
     if cutoff is not None and (not math.isfinite(cutoff) or cutoff < 0):
         raise ValidationError("cutoff must be finite and non-negative.")
 
+    out_dtype = np.result_type(tt.dtype, *(c.dtype for c in mpo.cores))
     new_cores: list[np.ndarray] = []
     for w_core, a_core in zip(mpo.cores, tt.cores, strict=False):
         # w_core: (w_l, d_out, d_in, w_r), a_core: (a_l, d_in, a_r)
-        w_l, d_out, _, w_r = w_core.shape
+        w_l, d_out, d_in, w_r = w_core.shape
         if w_l == 1 and w_r == 1:
             # Fast-path for bond-1 MPO cores: broadcasted matmul without 5D transpose
             new_cores.append(np.matmul(w_core[0, :, :, 0], a_core))
+        elif d_in <= 4:
+            # Direct accumulation into final C-contiguous layout avoids 5D transpose copies
+            a_l, _, a_r = a_core.shape
+            buf = np.empty((w_l, a_l, d_out, w_r, a_r), dtype=out_dtype)
+            np.multiply(
+                w_core[:, None, :, 0, :, None],
+                a_core[:, 0, :][None, :, None, None, :],
+                out=buf,
+            )
+            for s in range(1, d_in):
+                buf += w_core[:, None, :, s, :, None] * a_core[:, s, :][None, :, None, None, :]
+            new_cores.append(buf.reshape(w_l * a_l, d_out, w_r * a_r))
         else:
             a_l, _, a_r = a_core.shape
-            contracted = np.tensordot(
-                w_core, a_core, axes=([2], [1])
-            )  # (w_l, d_out, w_r, a_l, a_r)
-            transposed = np.transpose(contracted, (0, 3, 1, 2, 4))
-            new_cores.append(transposed.reshape(w_l * a_l, d_out, w_r * a_r))
+            w_mat = np.transpose(w_core, (0, 1, 3, 2)).reshape(w_l * d_out * w_r, d_in)
+            a_mat = np.transpose(a_core, (1, 0, 2)).reshape(d_in, a_l * a_r)
+            contracted = (w_mat @ a_mat).reshape(w_l, d_out, w_r, a_l, a_r)
+            new_cores.append(
+                np.ascontiguousarray(np.transpose(contracted, (0, 3, 1, 2, 4))).reshape(
+                    w_l * a_l, d_out, w_r * a_r
+                )
+            )
     out = TensorTrainState(new_cores)
     if max_bond_dim is not None or cutoff is not None:
         return tt_compress(
@@ -811,22 +1298,24 @@ def tt_expectation(
         )
 
     dtype = np.result_type(tt.dtype, *(c.dtype for c in mpo.cores))
+    is_complex = bool(np.issubdtype(dtype, np.complexfloating))
 
     # Fast-path for product (bond-1) MPOs: 2D environment, pure BLAS matmul, zero 4D transposes
     if mpo.max_bond_dim == 1:
         env2 = np.ones((1, 1), dtype=dtype)  # (bra_l, ket_l)
         for a_core, w_core in zip(tt.cores, mpo.cores, strict=False):
-            ac = np.ascontiguousarray(a_core)
+            ac = a_core if a_core.flags.c_contiguous else np.ascontiguousarray(a_core)
             chi_l, d, chi_r = ac.shape
             t1 = (env2 @ ac.reshape(chi_l, d * chi_r)).reshape(chi_l, d, chi_r)
             t2 = np.matmul(w_core[0, :, :, 0], t1).reshape(chi_l * d, chi_r)
-            env2 = ac.reshape(chi_l * d, chi_r).conj().T @ t2
+            ac_mat = ac.reshape(chi_l * d, chi_r)
+            env2 = (ac_mat.conj().T if is_complex else ac_mat.T) @ t2
         return complex(env2[0, 0])
 
     # General MPO contraction with optimal O(chi^3 * w * d) order and BLAS GEMM
     env = np.ones((1, 1, 1), dtype=dtype)  # (bra_l, mpo_l, ket_l)
     for a_core, w_core in zip(tt.cores, mpo.cores, strict=False):
-        ac = np.ascontiguousarray(a_core)
+        ac = a_core if a_core.flags.c_contiguous else np.ascontiguousarray(a_core)
         chi_l, d, chi_r = ac.shape
         mpo_l, _, _, mpo_r = w_core.shape
         # (bra_l * mpo_l, ket_l) @ (ket_l, d * ket_r) -> (bra_l, mpo_l, d, ket_r)
@@ -839,7 +1328,8 @@ def tt_expectation(
         t2 = (t1_mat @ w_mat).reshape(chi_l, chi_r, d, mpo_r)
         # Contract (bra_l, d_out) with a_core.conj() -> (bra_r, mpo_r, ket_r)
         t2_mat = np.transpose(t2, (0, 2, 3, 1)).reshape(chi_l * d, mpo_r * chi_r)
-        env = (ac.reshape(chi_l * d, chi_r).conj().T @ t2_mat).reshape(chi_r, mpo_r, chi_r)
+        ac_mat = ac.reshape(chi_l * d, chi_r)
+        env = ((ac_mat.conj().T if is_complex else ac_mat.T) @ t2_mat).reshape(chi_r, mpo_r, chi_r)
     return complex(env[0, 0, 0])
 
 
@@ -856,20 +1346,83 @@ class DMRGResult:
 
 
 def _dmrg_left_env(L: np.ndarray, A: np.ndarray, W: np.ndarray) -> np.ndarray:
-    """Update left environment L(bra_l, w_l, ket_l) -> L_next(bra_r, w_r, ket_r)."""
-    # T1(w_l, ket_l, p_out, bra_r) = sum_{bra_l} L(bra_l, w_l, ket_l) * conj(A(bra_l, p_out, bra_r))
-    t1 = np.einsum("lwk,lpb->wkpb", L, np.conj(A), optimize=True)
-    # T2(ket_l, p_in, w_r, bra_r) = sum_{w_l, p_out} t1 * W(w_l, p_out, p_in, w_r)
-    t2 = np.einsum("wkpb,wpqr->kqrb", t1, W, optimize=True)
-    # L_next(bra_r, w_r, ket_r) = sum_{ket_l, p_in} t2 * A(ket_l, p_in, ket_r)
-    return np.einsum("kqrb,kqc->brc", t2, A, optimize=True)
+    """Update left environment L(bra_l, w_l, ket_l) -> L_next(bra_r, w_r, ket_r) via BLAS GEMM."""
+    L_c = L if L.flags.c_contiguous else np.ascontiguousarray(L)
+    A_c = A if A.flags.c_contiguous else np.ascontiguousarray(A)
+    bra_l, w_l, ket_l = L_c.shape
+    _, p_out, p_in, w_r = W.shape
+    _, _, ket_r = A_c.shape
+    is_complex = bool(np.issubdtype(A_c.dtype, np.complexfloating))
+    # (bra_l * w_l, ket_l) @ (ket_l, p_in * ket_r) -> (bra_l, w_l, p_in, ket_r)
+    t1 = (L_c.reshape(bra_l * w_l, ket_l) @ A_c.reshape(ket_l, p_in * ket_r)).reshape(
+        bra_l, w_l, p_in, ket_r
+    )
+    # Contract (w_l, p_in) with W(w_l, p_out, p_in, w_r)
+    t1_mat = np.transpose(t1, (0, 3, 1, 2)).reshape(bra_l * ket_r, w_l * p_in)
+    w_mat = np.transpose(W, (0, 2, 1, 3)).reshape(w_l * p_in, p_out * w_r)
+    t2 = (t1_mat @ w_mat).reshape(bra_l, ket_r, p_out, w_r)
+    # Contract (bra_l, p_out) with conj(A) -> (bra_r, w_r, ket_r)
+    t2_mat = np.transpose(t2, (0, 2, 3, 1)).reshape(bra_l * p_out, w_r * ket_r)
+    a_mat = A_c.reshape(bra_l * p_out, ket_r)
+    return ((a_mat.conj().T if is_complex else a_mat.T) @ t2_mat).reshape(ket_r, w_r, ket_r)
 
 
 def _dmrg_right_env(R: np.ndarray, B: np.ndarray, W: np.ndarray) -> np.ndarray:
-    """Update right environment R(bra_r, w_r, ket_r) -> R_next(bra_l, w_l, ket_l)."""
-    t1 = np.einsum("rwk,lpr->lwpk", R, np.conj(B), optimize=True)
-    t2 = np.einsum("lwpk,apqw->laqk", t1, W, optimize=True)
-    return np.einsum("laqk,mqk->lam", t2, B, optimize=True)
+    """Update right environment R(bra_r, w_r, ket_r) -> R_next(bra_l, w_l, ket_l) via BLAS GEMM."""
+    R_c = R if R.flags.c_contiguous else np.ascontiguousarray(R)
+    B_c = B if B.flags.c_contiguous else np.ascontiguousarray(B)
+    bra_r, w_r, ket_r = R_c.shape
+    w_l, p_out, p_in, _ = W.shape
+    bra_l = B_c.shape[0]
+    is_complex = bool(np.issubdtype(B_c.dtype, np.complexfloating))
+    # (bra_l * p_out, bra_r) @ (bra_r, w_r * ket_r) -> (bra_l, p_out, w_r, ket_r)
+    b_lmat = B_c.reshape(bra_l * p_out, bra_r)
+    t1 = ((b_lmat.conj() if is_complex else b_lmat) @ R_c.reshape(bra_r, w_r * ket_r)).reshape(
+        bra_l, p_out, w_r, ket_r
+    )
+    # Contract (p_out, w_r) with W(w_l, p_out, p_in, w_r)
+    t1_mat = np.transpose(t1, (0, 3, 1, 2)).reshape(bra_l * ket_r, p_out * w_r)
+    w_mat = np.transpose(W, (1, 3, 0, 2)).reshape(p_out * w_r, w_l * p_in)
+    t2 = (t1_mat @ w_mat).reshape(bra_l, ket_r, w_l, p_in)
+    # Contract (p_in, ket_r) with B(ket_l, p_in, ket_r) -> (bra_l, w_l, ket_l)
+    t2_mat = np.transpose(t2, (0, 2, 3, 1)).reshape(bra_l * w_l, p_in * ket_r)
+    return (t2_mat @ B_c.reshape(bra_l, p_in * ket_r).T).reshape(bra_l, w_l, bra_l)
+
+
+def _apply_two_site_heff_prepared(
+    L_mat: np.ndarray,
+    w1_mat: np.ndarray,
+    w2_mat: np.ndarray,
+    R_mat_t: np.ndarray,
+    dims: tuple[int, int, int, int, int, int, int, int, int, int],
+    theta: np.ndarray,
+) -> np.ndarray:
+    """Apply pre-transposed 2-site H_eff factors to theta via 4 contiguous BLAS GEMMs."""
+    a, b, k, f, c, g, h, d, i_dim, j, e = (
+        dims[0],
+        dims[1],
+        dims[2],
+        dims[3],
+        dims[4],
+        dims[5],
+        dims[6],
+        dims[7],
+        dims[8],
+        dims[9],
+        theta.shape[3],
+    )
+    th_c = theta if theta.flags.c_contiguous else np.ascontiguousarray(theta)
+    # Step 1: L(a*b, k) @ theta(k, c*d*e) -> (a, b, c, d, e)
+    t1 = (L_mat @ th_c.reshape(k, c * d * e)).reshape(a, b, c, d, e)
+    # Step 2: Contract (b, c) with W1(b*c, f*g) -> (a, d, e, f, g)
+    t1_mat = np.transpose(t1, (0, 3, 4, 1, 2)).reshape(a * d * e, b * c)
+    t2 = (t1_mat @ w1_mat).reshape(a, d, e, f, g)
+    # Step 3: Contract (g, d) with W2(g*d, h*i) -> (a, f, e, h, i)
+    t2_mat = np.transpose(t2, (0, 3, 2, 4, 1)).reshape(a * f * e, g * d)
+    t3 = (t2_mat @ w2_mat).reshape(a, f, e, h, i_dim)
+    # Step 4: Contract (i, e) with R^T(i*e, j) -> (a, f, h, j)
+    t3_mat = np.transpose(t3, (0, 1, 3, 4, 2)).reshape(a * f * h, i_dim * e)
+    return (t3_mat @ R_mat_t).reshape(a, f, h, j)
 
 
 def _apply_two_site_heff(
@@ -879,15 +1432,8 @@ def _apply_two_site_heff(
     R: np.ndarray,
     theta: np.ndarray,
 ) -> np.ndarray:
-    """
-    Apply 2-site effective Hamiltonian to theta(chi_l, d1, d2, chi_r) via C99 OpenMP or einsum.
-    """
-    try:
-        from . import _cpu_kernels as _ck
-
-        c_fn = getattr(_ck, "mps_mpo_heff_matvec", None)
-    except ImportError:
-        c_fn = None
+    """Apply 2-site effective Hamiltonian to theta(chi_l, d1, d2, chi_r) via C99 OpenMP or BLAS."""
+    c_fn = _get_cpu_kernel("mps_mpo_heff_matvec")
     if c_fn is not None and max(theta.shape[0], theta.shape[3]) <= 24:
         l_c = np.ascontiguousarray(L, dtype=np.complex128)
         w1_c = np.ascontiguousarray(W1, dtype=np.complex128)
@@ -897,10 +1443,51 @@ def _apply_two_site_heff(
         out = np.empty_like(th_c)
         c_fn(l_c, w1_c, w2_c, r_c, th_c, out)
         return out
-    t1 = np.einsum("abk,kcde->abcde", L, theta, optimize=True)
-    t2 = np.einsum("abcde,bfcg->afdeg", t1, W1, optimize=True)
-    t3 = np.einsum("afdeg,ghdi->afhei", t2, W2, optimize=True)
-    return np.einsum("afhei,jie->afhj", t3, R, optimize=True)
+    L_c = L if L.flags.c_contiguous else np.ascontiguousarray(L)
+    R_c = R if R.flags.c_contiguous else np.ascontiguousarray(R)
+    a, b, k = L_c.shape
+    _, f, c, g = W1.shape
+    _, h, d, i_dim = W2.shape
+    j, _, e = R_c.shape
+    w1_mat = np.ascontiguousarray(np.transpose(W1, (0, 2, 1, 3))).reshape(b * c, f * g)
+    w2_mat = np.ascontiguousarray(np.transpose(W2, (0, 2, 1, 3))).reshape(g * d, h * i_dim)
+    r_mat_t = np.ascontiguousarray(R_c.reshape(j, i_dim * e).T)
+    return _apply_two_site_heff_prepared(
+        L_c.reshape(a * b, k),
+        w1_mat,
+        w2_mat,
+        r_mat_t,
+        (a, b, k, f, c, g, h, d, i_dim, j),
+        theta,
+    )
+
+
+def _build_dense_two_site_heff(
+    L: np.ndarray,
+    W1: np.ndarray,
+    W2: np.ndarray,
+    R: np.ndarray,
+) -> np.ndarray:
+    """Build dense 2-site H_eff matrix via 3 contiguous BLAS GEMMs (zero einsum)."""
+    L_c = L if L.flags.c_contiguous else np.ascontiguousarray(L)
+    R_c = R if R.flags.c_contiguous else np.ascontiguousarray(R)
+    a, b, k = L_c.shape
+    _, f, c, g = W1.shape
+    _, h, d, i_dim = W2.shape
+    j, _, e = R_c.shape
+    # Step 1: L(a, k, b) @ W1(b, f, c, g) -> (a, k, f, c, g)
+    l_mat = np.transpose(L_c, (0, 2, 1)).reshape(a * k, b)
+    t1 = (l_mat @ W1.reshape(b, f * c * g)).reshape(a, k, f, c, g)
+    # Step 2: (a*k*f*c, g) @ W2(g, h*d*i) -> (a, k, f, c, h, d, i)
+    t2 = (t1.reshape(a * k * f * c, g) @ W2.reshape(g, h * d * i_dim)).reshape(
+        a, k, f, c, h, d, i_dim
+    )
+    # Step 3: (a*k*f*c*h*d, i) @ R_t(i, j*e) -> (a, k, f, c, h, d, j, e)
+    r_mat = np.transpose(R_c, (1, 0, 2)).reshape(i_dim, j * e)
+    t3 = (t2.reshape(a * k * f * c * h * d, i_dim) @ r_mat).reshape(a, k, f, c, h, d, j, e)
+    # Reorder to (a, f, h, j, k, c, d, e) -> (dim, dim)
+    dim = a * f * h * j
+    return np.ascontiguousarray(np.transpose(t3, (0, 2, 4, 6, 1, 3, 5, 7))).reshape(dim, dim)
 
 
 def _solve_two_site_ground(
@@ -910,71 +1497,111 @@ def _solve_two_site_ground(
     R: np.ndarray,
     theta_init: np.ndarray,
 ) -> tuple[float, np.ndarray]:
-    """Find lowest eigenpair of 2-site H_eff using dense eigh or Lanczos."""
+    """Find lowest eigenpair of 2-site H_eff using dense eigh (small dim) or Lanczos."""
+    sp_linalg = _get_scipy_linalg()
     shape = theta_init.shape
     dim = int(np.prod(shape))
-    if dim <= 256:
-        heff = np.einsum(
-            "abk,bfcg,ghdi,jie->afhjkcde",
-            L,
-            W1,
-            W2,
-            R,
-            optimize=True,
-        ).reshape(dim, dim)
+    if dim <= 64:
+        heff = _build_dense_two_site_heff(L, W1, W2, R)
         heff = 0.5 * (heff + heff.conj().T)
-        evals, evecs = np.linalg.eigh(heff)
+        evals, evecs = sp_linalg.eigh(
+            heff,
+            subset_by_index=[0, 0],
+            check_finite=False,
+            overwrite_a=True,
+        )
         return float(np.real(evals[0])), evecs[:, 0].reshape(shape)
 
-    # Matrix-free Lanczos for large 2-site spaces (chi^2 * 4 > 256)
+    # Matrix-free Lanczos with pre-transposed H_eff factors and BLAS GEMV re-orthogonalization
+    L_c = L if L.flags.c_contiguous else np.ascontiguousarray(L)
+    R_c = R if R.flags.c_contiguous else np.ascontiguousarray(R)
+    a, b, k_dim = L_c.shape
+    _, f, c, g = W1.shape
+    _, h, d, i_dim = W2.shape
+    j_dim, _, e_dim = R_c.shape
+
+    c_fn = _get_cpu_kernel("mps_mpo_heff_matvec")
+    use_c_kernel = c_fn is not None and max(shape[0], shape[3]) <= 24
+    if use_c_kernel:
+        l_ck = np.ascontiguousarray(L_c, dtype=np.complex128)
+        w1_ck = np.ascontiguousarray(W1, dtype=np.complex128)
+        w2_ck = np.ascontiguousarray(W2, dtype=np.complex128)
+        r_ck = np.ascontiguousarray(R_c, dtype=np.complex128)
+        out_ck = np.empty(shape, dtype=np.complex128)
+    else:
+        l_mat = L_c.reshape(a * b, k_dim)
+        w1_mat = np.ascontiguousarray(np.transpose(W1, (0, 2, 1, 3))).reshape(b * c, f * g)
+        w2_mat = np.ascontiguousarray(np.transpose(W2, (0, 2, 1, 3))).reshape(g * d, h * i_dim)
+        r_mat_t = np.ascontiguousarray(R_c.reshape(j_dim, i_dim * e_dim).T)
+        dims = (a, b, k_dim, f, c, g, h, d, i_dim, j_dim)
+
     max_iter = min(32, dim)
-    v0 = theta_init.reshape(-1).astype(np.complex128)
+    v0 = theta_init.reshape(-1).astype(np.complex128, copy=False)
     nrm = float(np.linalg.norm(v0))
     if nrm <= 1e-15:
         v0 = np.ones(dim, dtype=np.complex128) / math.sqrt(dim)
     else:
         v0 = v0 / nrm
 
-    Q = np.zeros((max_iter, dim), dtype=np.complex128)
-    alphas = np.zeros(max_iter, dtype=np.float64)
-    betas = np.zeros(max_iter, dtype=np.float64)
+    Q = np.empty((max_iter, dim), dtype=np.complex128)
+    alphas = np.empty(max_iter, dtype=np.float64)
+    betas = np.empty(max_iter, dtype=np.float64)
     Q[0] = v0
     m_actual = max_iter
     for k in range(max_iter):
-        w = _apply_two_site_heff(L, W1, W2, R, Q[k].reshape(shape)).reshape(-1)
+        if use_c_kernel:
+            c_fn(l_ck, w1_ck, w2_ck, r_ck, Q[k].reshape(shape), out_ck)
+            w = out_ck.reshape(-1).copy()
+        else:
+            w = _apply_two_site_heff_prepared(
+                l_mat, w1_mat, w2_mat, r_mat_t, dims, Q[k].reshape(shape)
+            ).reshape(-1)
         if k > 0:
-            w = w - betas[k - 1] * Q[k - 1]
+            w -= betas[k - 1] * Q[k - 1]
         alpha = float(np.real(np.vdot(Q[k], w)))
         alphas[k] = alpha
-        w = w - alpha * Q[k]
-        # Re-orthogonalize
-        for j in range(k + 1):
-            w = w - np.vdot(Q[j], w) * Q[j]
+        w -= alpha * Q[k]
+        # Two-pass classical Gram-Schmidt via BLAS GEMV for full Krylov orthogonality
+        Q_k = Q[: k + 1]
+        proj = Q_k.conj() @ w
+        w -= proj @ Q_k
+        proj2 = Q_k.conj() @ w
+        w -= proj2 @ Q_k
         beta = float(np.linalg.norm(w))
         if k == max_iter - 1:
             m_actual = k + 1
             break
         if beta < 1e-12:
             betas[k] = 0.0
-            rng = np.random.default_rng(k + dim)
-            r = rng.normal(size=dim) + 1j * rng.normal(size=dim)
-            for _ in range(2):
-                for j in range(k + 1):
-                    r = r - np.vdot(Q[j], r) * Q[j]
-            r_norm = float(np.linalg.norm(r))
-            if r_norm < 1e-12:
-                m_actual = k + 1
-                break
-            Q[k + 1] = r / r_norm
-            continue
+            m_actual = k + 1
+            break
         betas[k] = beta
         Q[k + 1] = w / beta
 
-    T = np.diag(alphas[:m_actual])
-    if m_actual > 1:
-        off = betas[: m_actual - 1]
-        T = T + np.diag(off, 1) + np.diag(off, -1)
-    evals, evecs = np.linalg.eigh(T)
+        # Check Ritz residual periodically for early convergence
+        if k >= 6 and (k & 3) == 2:
+            _, ev_chk = sp_linalg.eigh_tridiagonal(
+                alphas[: k + 1],
+                betas[:k],
+                select="i",
+                select_range=(0, 0),
+                check_finite=False,
+            )
+            if abs(beta * float(ev_chk[-1, 0])) < 1e-10:
+                m_actual = k + 1
+                break
+
+    if m_actual == 1:
+        vec = Q[0].reshape(shape).copy()
+        return float(alphas[0]), vec
+
+    evals, evecs = sp_linalg.eigh_tridiagonal(
+        alphas[:m_actual],
+        betas[: m_actual - 1],
+        select="i",
+        select_range=(0, 0),
+        check_finite=False,
+    )
     vec = (evecs[:, 0] @ Q[:m_actual]).reshape(shape)
     vec = vec / max(float(np.linalg.norm(vec)), 1e-15)
     return float(evals[0]), vec
@@ -1030,9 +1657,9 @@ def tt_dmrg_ground_state(
             )
         tt = tt_canonicalize(initial_state, center=0)
 
-    cores = [c.astype(np.complex128, copy=True) for c in tt.cores]
+    cores = [np.ascontiguousarray(c, dtype=np.complex128) for c in tt.cores]
     cores[0] = cores[0] / max(float(np.linalg.norm(cores[0])), 1e-15)
-    W = [w.astype(np.complex128, copy=False) for w in mpo.cores]
+    W = [np.ascontiguousarray(w, dtype=np.complex128) for w in mpo.cores]
 
     # Build right environments R[i] for sites i = n-1 down to 1
     R_envs: list[np.ndarray | None] = [None] * (n + 1)
@@ -1050,36 +1677,44 @@ def tt_dmrg_ground_state(
     for _sw in range(sweeps):
         # Rightward sweep: i = 0 .. n-2
         for i in range(n - 1):
-            theta = np.einsum("lpc,cqr->lpqr", cores[i], cores[i + 1], optimize=True)
+            c0, c1 = cores[i], cores[i + 1]
+            theta = (
+                c0.reshape(c0.shape[0] * c0.shape[1], c0.shape[2])
+                @ c1.reshape(c1.shape[0], c1.shape[1] * c1.shape[2])
+            ).reshape(c0.shape[0], c0.shape[1], c1.shape[1], c1.shape[2])
             e_val, theta_opt = _solve_two_site_ground(
                 L_envs[i], W[i], W[i + 1], R_envs[i + 2], theta
             )
             chi_l, d1, d2, chi_r = theta_opt.shape
-            u, s, vh = np.linalg.svd(theta_opt.reshape(chi_l * d1, d2 * chi_r), full_matrices=False)
+            u, s, vh = _fast_svd_2d(theta_opt.reshape(chi_l * d1, d2 * chi_r), overwrite_a=True)
             keep = int(np.sum(s > cutoff_val * max(float(s[0]), 1.0)))
             keep = max(1, min(keep, max_bond, s.shape[0]))
             if keep < s.shape[0]:
                 total_trunc += float(np.sum(s[keep:] ** 2))
             s_k = s[:keep] / max(float(np.linalg.norm(s[:keep])), 1e-15)
-            cores[i] = u[:, :keep].reshape(chi_l, d1, keep)
+            cores[i] = np.ascontiguousarray(u[:, :keep]).reshape(chi_l, d1, keep)
             cores[i + 1] = (s_k[:, None] * vh[:keep, :]).reshape(keep, d2, chi_r)
             L_envs[i + 1] = _dmrg_left_env(L_envs[i], cores[i], W[i])
 
         # Leftward sweep: i = n-2 down to 0
         for i in range(n - 2, -1, -1):
-            theta = np.einsum("lpc,cqr->lpqr", cores[i], cores[i + 1], optimize=True)
+            c0, c1 = cores[i], cores[i + 1]
+            theta = (
+                c0.reshape(c0.shape[0] * c0.shape[1], c0.shape[2])
+                @ c1.reshape(c1.shape[0], c1.shape[1] * c1.shape[2])
+            ).reshape(c0.shape[0], c0.shape[1], c1.shape[1], c1.shape[2])
             e_val, theta_opt = _solve_two_site_ground(
                 L_envs[i], W[i], W[i + 1], R_envs[i + 2], theta
             )
             chi_l, d1, d2, chi_r = theta_opt.shape
-            u, s, vh = np.linalg.svd(theta_opt.reshape(chi_l * d1, d2 * chi_r), full_matrices=False)
+            u, s, vh = _fast_svd_2d(theta_opt.reshape(chi_l * d1, d2 * chi_r), overwrite_a=True)
             keep = int(np.sum(s > cutoff_val * max(float(s[0]), 1.0)))
             keep = max(1, min(keep, max_bond, s.shape[0]))
             if keep < s.shape[0]:
                 total_trunc += float(np.sum(s[keep:] ** 2))
             s_k = s[:keep] / max(float(np.linalg.norm(s[:keep])), 1e-15)
             cores[i] = (u[:, :keep] * s_k[None, :]).reshape(chi_l, d1, keep)
-            cores[i + 1] = vh[:keep, :].reshape(keep, d2, chi_r)
+            cores[i + 1] = np.ascontiguousarray(vh[:keep, :]).reshape(keep, d2, chi_r)
             R_envs[i + 1] = _dmrg_right_env(R_envs[i + 2], cores[i + 1], W[i + 1])
 
         energy_history.append(float(e_val))
@@ -1096,3 +1731,209 @@ def tt_dmrg_ground_state(
         max_bond_dim=final_state.max_bond_dim,
         truncation_error=total_trunc,
     )
+
+
+def mpo_mps_src_contract(
+    mpo: TensorTrainOperator,
+    mps: TensorTrainState,
+    *,
+    max_bond_dim: int,
+    oversampling: int | None = None,
+    final_round: bool = True,
+    cutoff: float = 0.0,
+    seed: int | None = None,
+) -> TensorTrainState:
+    """Compressed MPO-MPS product via Successive Randomized Compression (SRC).
+
+    Implements the randomized MPO-MPS contraction algorithm (arXiv:2504.06475v2),
+    avoiding the O(n * d * (chi * D)^3) exact-product SVD bottleneck:
+      1. Right-to-left Gaussian MPS sketch environment construction R_k using
+         contiguous BLAS GEMM contractions with per-site normalization.
+      2. Left-to-right randomized QB sweep (reduced QR on small sketched site
+         matrices) yielding a left-canonical MPS of oversampled rank chi_bar'.
+      3. Optional cheap right-to-left TT-SVD rounding from chi_bar' down to
+         `max_bond_dim`.
+
+    Guarantees machine-precision exact recovery when the exact MPO-MPS product
+    bond rank is <= chi_bar'.
+    """
+    if not isinstance(mpo, TensorTrainOperator) or not isinstance(mps, TensorTrainState):
+        raise ValidationError(
+            "mpo_mps_src_contract requires a TensorTrainOperator and a TensorTrainState."
+        )
+    if mpo.n_sites != mps.n_sites:
+        raise ValidationError(
+            f"Site count mismatch in mpo_mps_src_contract: {mpo.n_sites} vs {mps.n_sites}."
+        )
+    if mpo.phys_dims != mps.phys_dims:
+        raise ValidationError(
+            f"Physical dimension mismatch in mpo_mps_src_contract: "
+            f"{mpo.phys_dims} vs {mps.phys_dims}."
+        )
+    target_rank = integer(max_bond_dim, "max_bond_dim", 1)
+    if oversampling is None:
+        sketch_dim = max(math.ceil(1.5 * target_rank), target_rank + 10)
+    else:
+        os_val = integer(oversampling, "oversampling", 0)
+        sketch_dim = target_rank + os_val
+    if not isinstance(final_round, bool):
+        raise ValidationError("final_round must be a boolean.")
+    cutoff_val = real(cutoff)
+    if cutoff_val < 0.0:
+        raise ValidationError("cutoff must be a finite non-negative real number.")
+    if seed is not None:
+        seed = integer(seed, "seed", 0)
+
+    n = mpo.n_sites
+    dtype = np.result_type(mps.dtype, *(c.dtype for c in mpo.cores))
+    if not (np.issubdtype(dtype, np.floating) or np.issubdtype(dtype, np.complexfloating)):
+        dtype = np.dtype(np.float64)
+    is_complex = bool(np.issubdtype(dtype, np.complexfloating))
+
+    w_cores = [np.ascontiguousarray(c, dtype=dtype) for c in mpo.cores]
+    a_cores = [np.ascontiguousarray(c, dtype=dtype) for c in mps.cores]
+
+    # 1-site fast path (exact, no sketching needed)
+    if n == 1:
+        w0 = w_cores[0][0, :, :, 0]  # (d, d)
+        a0 = a_cores[0][0, :, :]  # (d, 1)
+        out_core = (w0 @ a0).reshape(1, w0.shape[0], 1)
+        return TensorTrainState([out_core], truncation_error=0.0)
+
+    rng = np.random.default_rng(seed)
+
+    # Phase 1: Right-to-left sketch environments R_envs[k] of shape (D_k, chi_k, r_k)
+    R_envs: list[np.ndarray | None] = [None] * (n + 1)
+    R_envs[n] = np.ones((1, 1, 1), dtype=dtype)
+    r_next = 1
+    for k in range(n - 1, 0, -1):
+        w_k = w_cores[k]  # (D_l, d_out, d_in, D_r)
+        a_k = a_cores[k]  # (chi_l, d_in, chi_r)
+        d_l, d_out, d_in, d_r = w_k.shape
+        chi_l, _, chi_r = a_k.shape
+        r_prev_env = R_envs[k + 1]  # (d_r, chi_r, r_next)
+        assert r_prev_env is not None
+
+        # Step 1a: Contract a_k(chi_l * d_in, chi_r) with R_{k+1}(chi_r, d_r * r_next)
+        r_mat = np.transpose(r_prev_env, (1, 0, 2)).reshape(chi_r, d_r * r_next)
+        t1 = (a_k.reshape(chi_l * d_in, chi_r) @ r_mat).reshape(chi_l, d_in, d_r, r_next)
+
+        # Step 1b: Contract w_k(d_l * d_out, d_in * d_r) with t1(d_in * d_r, chi_l * r_next)
+        t1_mat = np.transpose(t1, (1, 2, 0, 3)).reshape(d_in * d_r, chi_l * r_next)
+        t2 = (w_k.reshape(d_l * d_out, d_in * d_r) @ t1_mat).reshape(d_l, d_out, chi_l, r_next)
+
+        # Step 1c: Sketch over (d_out, r_next) -> r_k
+        full_right = d_out * r_next
+        if full_right <= sketch_dim:
+            # Exact lossless identity sketch near the right boundary (kappa = 1)
+            r_k = full_right
+            r_cur = np.transpose(t2, (0, 2, 1, 3)).reshape(d_l, chi_l, r_k)
+        else:
+            r_k = sketch_dim
+            if is_complex:
+                scale = 1.0 / math.sqrt(2.0 * full_right)
+                omega_t = (
+                    rng.standard_normal((full_right, r_k))
+                    + 1j * rng.standard_normal((full_right, r_k))
+                ).astype(dtype, copy=False) * scale
+            else:
+                scale = 1.0 / math.sqrt(full_right)
+                omega_t = rng.standard_normal((full_right, r_k)).astype(dtype, copy=False) * scale
+            t2_mat = np.transpose(t2, (0, 2, 1, 3)).reshape(d_l * chi_l, full_right)
+            r_cur = (t2_mat @ omega_t).reshape(d_l, chi_l, r_k)
+
+        # Normalize right environment (invariant for column space of Y_k; prevents
+        # overflow/underflow)
+        r_norm = float(np.linalg.norm(r_cur))
+        if r_norm > 0.0:
+            r_cur = r_cur / r_norm
+        R_envs[k] = r_cur
+        r_next = r_k
+
+    # Phase 2: Left-to-right randomized QB sweep (zero full (chi*D)x(chi*D) SVD)
+    cores: list[np.ndarray] = []
+    c_env = np.ones((1, 1, 1), dtype=dtype)  # (q_k, D_k, chi_k)
+    for k in range(n - 1):
+        w_k = w_cores[k]  # (D_l, d_out, d_in, D_r)
+        a_k = a_cores[k]  # (chi_l, d_in, chi_r)
+        q_l, d_l, chi_l = c_env.shape
+        _, d_out, d_in, d_r = w_k.shape
+        _, _, chi_r = a_k.shape
+
+        # Form B_k(q_l, d_out, d_r, chi_r) via two contiguous BLAS GEMMs
+        u1 = (c_env.reshape(q_l * d_l, chi_l) @ a_k.reshape(chi_l, d_in * chi_r)).reshape(
+            q_l, d_l, d_in, chi_r
+        )
+        u1_mat = np.transpose(u1, (0, 3, 1, 2)).reshape(q_l * chi_r, d_l * d_in)
+        w_mat = np.transpose(w_k, (0, 2, 1, 3)).reshape(d_l * d_in, d_out * d_r)
+        b_tmp = (u1_mat @ w_mat).reshape(q_l, chi_r, d_out, d_r)
+        b_mat = np.transpose(b_tmp, (0, 2, 3, 1)).reshape(q_l * d_out, d_r * chi_r)
+
+        # Sketch B_k with R_{k+1} and extract orthonormal basis Q_k via reduced QR
+        r_right = R_envs[k + 1]
+        assert r_right is not None
+        r_k1 = r_right.shape[2]
+        y_k = b_mat @ r_right.reshape(d_r * chi_r, r_k1)
+        q_mat, _ = _fast_qr(y_k, overwrite_a=True)
+        q_r = q_mat.shape[1]
+        cores.append(np.ascontiguousarray(q_mat).reshape(q_l, d_out, q_r))
+
+        # Project B_k onto Q_k to form C_{k+1}
+        c_env = ((q_mat.conj().T if is_complex else q_mat.T) @ b_mat).reshape(q_r, d_r, chi_r)
+
+    # Final site k = n - 1 (d_r == 1, chi_r == 1)
+    w_last = w_cores[n - 1]
+    a_last = a_cores[n - 1]
+    q_l, d_l, chi_l = c_env.shape
+    _, d_out, d_in, _ = w_last.shape
+    u1_last = (c_env.reshape(q_l * d_l, chi_l) @ a_last.reshape(chi_l, d_in)).reshape(
+        q_l, d_l * d_in
+    )
+    w_last_mat = np.transpose(w_last, (0, 2, 1, 3)).reshape(d_l * d_in, d_out)
+    cores.append((u1_last @ w_last_mat).reshape(q_l, d_out, 1))
+
+    if not final_round:
+        return TensorTrainState(cores, truncation_error=0.0)
+
+    # Phase 3: Single right-to-left TT-SVD truncation sweep (cores are already left-canonical)
+    trunc_err_sq = 0.0
+    for i in range(n - 1, 0, -1):
+        ci = cores[i]
+        chi_l, d_i, chi_r = ci.shape
+        u_trunc, s_trunc, vh_trunc, trunc_err = _svd_truncate_matrix(
+            ci.reshape(chi_l, d_i * chi_r),
+            max_rank=target_rank,
+            cutoff=cutoff_val,
+            overwrite_a=True,
+        )
+        trunc_err_sq += trunc_err * trunc_err
+        keep = int(s_trunc.shape[0])
+        cores[i] = vh_trunc.reshape(keep, d_i, chi_r)
+        c_prev = cores[i - 1]
+        prev_l, prev_d, prev_r = c_prev.shape
+        cores[i - 1] = (c_prev.reshape(prev_l * prev_d, prev_r) @ (u_trunc * s_trunc)).reshape(
+            prev_l, prev_d, keep
+        )
+
+    return TensorTrainState(cores, truncation_error=math.sqrt(trunc_err_sq))
+
+
+__all__ = [
+    "DMRGResult",
+    "TTReport",
+    "TensorTrainOperator",
+    "TensorTrainState",
+    "mpo_mps_src_contract",
+    "tt_add",
+    "tt_apply_mpo",
+    "tt_apply_two_qubit_gate",
+    "tt_canonicalize",
+    "tt_compress",
+    "tt_dmrg_ground_state",
+    "tt_eval",
+    "tt_expectation",
+    "tt_from_dense",
+    "tt_hadamard",
+    "tt_inner",
+    "tt_to_dense",
+]

@@ -639,9 +639,10 @@ class SVILocalVolatilityEngine:
         init_dth = np.diff(np.concatenate([[0.0], init_thetas]))
         init_dth = np.maximum(init_dth, 1e-5)
 
+        dth_ub = np.maximum(5.0, 10.0 * init_dth)
         x0 = np.concatenate([[-0.45, 0.8, 0.35], init_dth])
         lb = np.concatenate([[-0.95, 1e-3, 0.05], np.full(n_mat, 1e-6)])
-        ub = np.concatenate([[0.95, 1.95, 0.50], np.full(n_mat, 5.0)])
+        ub = np.concatenate([[0.95, 1.95, 0.50], dth_ub])
 
         def _resid(x: np.ndarray) -> np.ndarray:
             rho_v, eta_v, gamma_v = float(x[0]), float(x[1]), float(x[2])

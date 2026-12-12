@@ -572,7 +572,12 @@ def _prepare_bindings(
                     if ops.xp.issubdtype(ops.xp.asarray(v).dtype, ops.xp.floating)
                 ]
                 if floating:
-                    prototype = floating[0]
+                    dtype = ops.xp.result_type(*(ops.xp.asarray(v).dtype for v in floating))
+                    prototype = (
+                        floating[0]
+                        if ops.xp.asarray(floating[0]).dtype == dtype
+                        else ops.xp.asarray(0.0, dtype=dtype)
+                    )
                 else:
                     prototype = ops.xp.asarray(0.0, dtype=ops.xp.float64)
                 ops = _TensorOps(backend, prototype)

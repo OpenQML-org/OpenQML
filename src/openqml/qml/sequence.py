@@ -10,7 +10,6 @@ from typing import Literal
 
 import numpy as np
 
-from .._math import sigmoid as _sigmoid
 from .._math import softplus as _softplus
 from ..errors import ValidationError
 
@@ -46,11 +45,85 @@ def _validate_real(value, name: str, *, strictly_positive: bool = False) -> floa
 
 def _phi1_complex(z: np.ndarray) -> np.ndarray:
     """Numerically stable (exp(z) - 1) / z with Taylor fallback for |z| < 1e-4."""
-    small = np.abs(z) < 1e-4
-    z_safe = np.where(small, 1.0 + 0.0j, z)
-    exact = np.expm1(z_safe) / z_safe
-    taylor = 1.0 + 0.5 * z + (z * z) / 6.0 + (z * z * z) / 24.0
-    return np.where(small, taylor, exact)
+    z_sq = z.real * z.real + z.imag * z.imag
+    small = z_sq < 1e-8
+    if not np.any(small):
+        return np.expm1(z) / z
+    out = np.empty_like(z)
+    large = ~small
+    out[large] = np.expm1(z[large]) / z[large]
+    zs = z[small]
+    out[small] = 1.0 + zs * (0.5 + zs * (1.0 / 6.0 + zs / 24.0))
+    return out
+
+
+def _exp_and_phi1_complex(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute (exp(z), (exp(z) - 1) / z) reusing exp(z) with Taylor fallback for |z| < 1e-4."""
+    a_bar = np.exp(z)
+    z_sq = z.real * z.real + z.imag * z.imag
+    small = z_sq < 1e-8
+    if not np.any(small):
+        return a_bar, (a_bar - 1.0) / z
+    phi = np.empty_like(z)
+    large = ~small
+    phi[large] = (a_bar[large] - 1.0) / z[large]
+    zs = z[small]
+    phi[small] = 1.0 + zs * (0.5 + zs * (1.0 / 6.0 + zs / 24.0))
+    return a_bar, phi
+
+
+def _numpy_complex_affine_scan(a_bar: np.ndarray, b_bar: np.ndarray) -> np.ndarray:
+    """Chunkwise-parallel associative scan for h_t = a_t * h_{t-1} + b_t on (B, L, S)."""
+    bsz, seq_len, d_state = a_bar.shape
+    if seq_len == 0:
+        return np.empty_like(b_bar)
+    if seq_len == 1:
+        return b_bar.copy()
+
+    if seq_len <= 16:
+        a = a_bar.copy()
+        h = b_bar.copy()
+        step = 1
+        while step < seq_len:
+            a_cur = a[:, step:, :]
+            h_upd = a_cur * h[:, :-step, :]
+            a_upd = a_cur * a[:, :-step, :]
+            h[:, step:, :] += h_upd
+            a[:, step:, :] = a_upd
+            step <<= 1
+        return h
+
+    chunk = 16
+    n_chunks = (seq_len + chunk - 1) // chunk
+    pad = n_chunks * chunk - seq_len
+    if pad > 0:
+        a_pad = np.empty((bsz, n_chunks * chunk, d_state), dtype=np.complex128)
+        h_pad = np.empty((bsz, n_chunks * chunk, d_state), dtype=np.complex128)
+        a_pad[:, :seq_len, :] = a_bar
+        a_pad[:, seq_len:, :] = 1.0 + 0.0j
+        h_pad[:, :seq_len, :] = b_bar
+        h_pad[:, seq_len:, :] = 0.0 + 0.0j
+    else:
+        a_pad = a_bar.copy()
+        h_pad = b_bar.copy()
+
+    a_c = a_pad.reshape(bsz, n_chunks, chunk, d_state)
+    h_c = h_pad.reshape(bsz, n_chunks, chunk, d_state)
+
+    step = 1
+    while step < chunk:
+        a_cur = a_c[:, :, step:, :]
+        h_upd = a_cur * h_c[:, :, :-step, :]
+        a_upd = a_cur * a_c[:, :, :-step, :]
+        h_c[:, :, step:, :] += h_upd
+        a_c[:, :, step:, :] = a_upd
+        step <<= 1
+
+    h_carry = _numpy_complex_affine_scan(a_c[:, :, -1, :], h_c[:, :, -1, :])
+    h_c[:, 1:, :, :] += a_c[:, 1:, :, :] * h_carry[:, :-1, None, :]
+
+    out = h_c.reshape(bsz, n_chunks * chunk, d_state)
+    return out[:, :seq_len, :] if pad > 0 else out
 
 
 @dataclass(frozen=True)
@@ -138,22 +211,30 @@ class HamiltonianSSMPlan:
             raise ValidationError(f"Expected x shape (..., L, {self.d_model}), got {arr.shape}.")
         bsz, seq_len, _ = arr.shape
 
-        delta = _softplus(arr @ params.w_delta + params.b_delta)  # (B, L, S)
-        omega = arr @ params.w_omega + params.b_omega  # (B, L, S)
-        gamma = _softplus(arr @ params.w_gamma + params.b_gamma) + self.damping_floor  # (B, L, S)
-        u_in = (arr @ params.w_b).astype(np.complex128)  # (B, L, S)
+        if seq_len == 0:
+            outputs = np.empty((bsz, 0, self.d_model), dtype=np.float64)
+            h = np.zeros((bsz, self.d_state), dtype=np.complex128)
+            if unbatched:
+                outputs = outputs[0]
+                h = h[0]
+            return (outputs, h) if return_state else outputs
 
-        h = np.zeros((bsz, self.d_state), dtype=np.complex128)
-        outputs = np.empty((bsz, seq_len, self.d_model), dtype=np.float64)
+        # Fused input projection across (B*L, d_model) in a single BLAS GEMM
+        arr_2d = np.ascontiguousarray(arr.reshape(bsz * seq_len, self.d_model))
+        w_in = np.concatenate((params.w_delta, params.w_omega, params.w_gamma, params.w_b), axis=1)
+        proj = (arr_2d @ w_in).reshape(bsz, seq_len, 4, self.d_state)
+
+        delta = _softplus(proj[:, :, 0, :] + params.b_delta)  # (B, L, S)
+        omega = proj[:, :, 1, :] + params.b_omega  # (B, L, S)
+        gamma = _softplus(proj[:, :, 2, :] + params.b_gamma) + self.damping_floor  # (B, L, S)
+        u_in = proj[:, :, 3, :]  # (B, L, S)
 
         if self.discretization == "zoh_diag":
-            lam = -1.0j * omega - gamma  # Re(lam) <= -damping_floor < 0
-            z = delta * lam
-            a_bar = np.exp(z)
-            b_bar = delta * _phi1_complex(z) * u_in
-            for t in range(seq_len):
-                h = a_bar[:, t, :] * h + b_bar[:, t, :]
-                outputs[:, t, :] = np.real(h @ params.w_c) + arr[:, t, :] * params.d_skip
+            z = delta * (-1.0j * omega - gamma)  # Re(z) < 0 strictly
+            a_bar, phi1 = _exp_and_phi1_complex(z)
+            b_bar = (delta * u_in) * phi1
+            h_seq = _numpy_complex_affine_scan(a_bar, b_bar)
+            h = h_seq[:, -1, :]
         else:
             eye = np.eye(self.d_state, dtype=np.complex128)
             h_base = (
@@ -161,14 +242,35 @@ class HamiltonianSSMPlan:
                 if params.h_coupling is None
                 else 0.5 * (params.h_coupling + params.h_coupling.conj().T)
             )
-            for t in range(seq_len):
-                for b in range(bsz):
-                    dt = float(np.mean(delta[b, t, :]))
-                    gen = 1.0j * (h_base + np.diag(omega[b, t])) + np.diag(gamma[b, t])
-                    lhs = eye + 0.5 * dt * gen
-                    rhs = eye - 0.5 * dt * gen
-                    h[b] = np.linalg.solve(lhs, rhs @ h[b] + dt * u_in[b, t])
-                outputs[:, t, :] = np.real(h @ params.w_c) + arr[:, t, :] * params.d_skip
+            dt_all = np.mean(delta, axis=2)  # (B, L)
+            gen_diag = 1.0j * omega + gamma  # (B, L, S)
+            dt_u = (dt_all[:, :, None] * u_in).astype(np.complex128)
+            diag_idx = np.arange(self.d_state)
+            h_base_i = 1.0j * h_base
+
+            h = np.zeros((bsz, self.d_state), dtype=np.complex128)
+            h_seq = np.empty((bsz, seq_len, self.d_state), dtype=np.complex128)
+            chunk = 64
+            for t0 in range(0, seq_len, chunk):
+                t1 = min(t0 + chunk, seq_len)
+                c_len = t1 - t0
+                gen = np.broadcast_to(h_base_i, (bsz, c_len, self.d_state, self.d_state)).copy()
+                gen[:, :, diag_idx, diag_idx] += gen_diag[:, t0:t1, :]
+                half_dt_gen = (0.5 * dt_all[:, t0:t1])[:, :, None, None] * gen
+                lhs = eye + half_dt_gen
+                rhs = eye - half_dt_gen
+                for k in range(c_len):
+                    rhs_vec = (rhs[:, k] @ h[:, :, None])[:, :, 0] + dt_u[:, t0 + k, :]
+                    h = np.linalg.solve(lhs[:, k], rhs_vec[:, :, None])[:, :, 0]
+                    h_seq[:, t0 + k, :] = h
+
+        # Single fused output projection GEMM over (B*L, d_state)
+        h_2d = h_seq.reshape(bsz * seq_len, self.d_state)
+        if np.iscomplexobj(params.w_c):
+            y_flat = np.real(h_2d @ params.w_c)
+        else:
+            y_flat = np.ascontiguousarray(h_2d.real) @ params.w_c
+        outputs = y_flat.reshape(bsz, seq_len, self.d_model) + arr * params.d_skip
 
         if unbatched:
             outputs = outputs[0]
@@ -184,29 +286,46 @@ class HamiltonianSSMPlan:
             )
         if arr.ndim == 2:
             arr = arr[None, :, :]
-        delta = _softplus(arr @ params.w_delta + params.b_delta)
-        gamma = _softplus(arr @ params.w_gamma + params.b_gamma) + self.damping_floor
+        bsz, seq_len, _ = arr.shape
+        n_total = bsz * seq_len
+        arr_2d = np.ascontiguousarray(arr.reshape(n_total, self.d_model))
+
         if self.discretization == "cayley":
-            bsz, seq_len, _ = arr.shape
-            omega = arr @ params.w_omega + params.b_omega
+            w_in = np.concatenate((params.w_delta, params.w_omega, params.w_gamma), axis=1)
+            proj = (arr_2d @ w_in).reshape(n_total, 3, self.d_state)
+            delta = _softplus(proj[:, 0, :] + params.b_delta)
+            omega = proj[:, 1, :] + params.b_omega
+            gamma = _softplus(proj[:, 2, :] + params.b_gamma) + self.damping_floor
+
+            dt_all = np.mean(delta, axis=1)  # (N,)
+            gen_diag = 1.0j * omega + gamma  # (N, S)
             eye = np.eye(self.d_state, dtype=np.complex128)
-            h_base = (
+            h_base_i = (
                 np.zeros((self.d_state, self.d_state), dtype=np.complex128)
                 if params.h_coupling is None
-                else 0.5 * (params.h_coupling + params.h_coupling.conj().T)
+                else 0.5j * (params.h_coupling + params.h_coupling.conj().T)
             )
+            diag_idx = np.arange(self.d_state)
             max_sr = 0.0
-            for t in range(seq_len):
-                for b in range(bsz):
-                    dt = float(np.mean(delta[b, t, :]))
-                    gen = 1.0j * (h_base + np.diag(omega[b, t])) + np.diag(gamma[b, t])
-                    lhs = eye + 0.5 * dt * gen
-                    rhs = eye - 0.5 * dt * gen
-                    a_bar = np.linalg.solve(lhs, rhs)
-                    sr = float(np.max(np.abs(np.linalg.eigvals(a_bar))))
-                    if sr > max_sr:
-                        max_sr = sr
+            chunk = 256
+            for i0 in range(0, n_total, chunk):
+                i1 = min(i0 + chunk, n_total)
+                c_len = i1 - i0
+                gen = np.broadcast_to(h_base_i, (c_len, self.d_state, self.d_state)).copy()
+                gen[:, diag_idx, diag_idx] += gen_diag[i0:i1]
+                half_dt_gen = (0.5 * dt_all[i0:i1])[:, None, None] * gen
+                lhs = eye + half_dt_gen
+                rhs = eye - half_dt_gen
+                a_bar = np.linalg.solve(lhs, rhs)
+                sr = float(np.max(np.abs(np.linalg.eigvals(a_bar))))
+                if sr > max_sr:
+                    max_sr = sr
             return max_sr
+
+        w_dg = np.concatenate((params.w_delta, params.w_gamma), axis=1)
+        proj = (arr_2d @ w_dg).reshape(n_total, 2, self.d_state)
+        delta = _softplus(proj[:, 0, :] + params.b_delta)
+        gamma = _softplus(proj[:, 1, :] + params.b_gamma) + self.damping_floor
         return float(np.max(np.exp(-delta * gamma)))
 
 
@@ -272,14 +391,10 @@ class QuantumLinearAttentionPlan:
         if q.shape[-1] < 1 or v.shape[-1] < 1:
             raise ValidationError("queries, keys, and values must have feature dimension >= 1.")
         bsz, seq_len, _ = q.shape
-        phi_q = self._positive_features(q)
-        phi_k = self._positive_features(k)
-        d_feat = phi_q.shape[-1]
         d_val = v.shape[-1]
 
-        if decay_logits is None:
-            decay = np.ones((bsz, seq_len), dtype=np.float64)
-        else:
+        d_arr: np.ndarray | None = None
+        if decay_logits is not None:
             d_arr = _as_finite_real_array(decay_logits, "decay_logits")
             if unbatched and d_arr.ndim == 1:
                 d_arr = d_arr[None, :]
@@ -287,20 +402,82 @@ class QuantumLinearAttentionPlan:
                 raise ValidationError(
                     f"decay_logits must have shape {(bsz, seq_len)}, got {d_arr.shape}."
                 )
-            decay = _sigmoid(d_arr)
 
-        S = np.zeros((bsz, d_feat, d_val), dtype=np.float64)
-        z = np.zeros((bsz, d_feat), dtype=np.float64)
-        out = np.empty((bsz, seq_len, d_val), dtype=np.float64)
+        if seq_len == 0:
+            out = np.empty((bsz, 0, d_val), dtype=np.float64)
+            return out[0] if unbatched else out
 
-        for t in range(seq_len):
-            g = decay[:, t]
-            S = g[:, None, None] * S + np.einsum("bd,bv->bdv", phi_k[:, t, :], v[:, t, :])
-            z = g[:, None] * z + phi_k[:, t, :]
-            num = np.einsum("bd,bdv->bv", phi_q[:, t, :], S)
-            den = np.einsum("bd,bd->b", phi_q[:, t, :], z) + self.eps
-            out[:, t, :] = num / den[:, None]
+        phi_q = self._positive_features(q)
+        phi_k = self._positive_features(k)
+        d_feat = phi_q.shape[-1]
 
+        # Chunkwise-parallel BLAS GEMM scan with augmented value [V, 1] fusing num & den
+        chunk = min(64, seq_len)
+        n_chunks = (seq_len + chunk - 1) // chunk
+        l_pad = n_chunks * chunk
+
+        if l_pad > seq_len:
+            q_pad = np.zeros((bsz, l_pad, d_feat), dtype=np.float64)
+            k_pad = np.zeros((bsz, l_pad, d_feat), dtype=np.float64)
+            q_pad[:, :seq_len, :] = phi_q
+            k_pad[:, :seq_len, :] = phi_k
+        else:
+            q_pad = phi_q
+            k_pad = phi_k
+
+        v_aug = np.zeros((bsz, l_pad, d_val + 1), dtype=np.float64)
+        v_aug[:, :seq_len, :d_val] = v
+        v_aug[:, :seq_len, d_val] = 1.0
+
+        q_c = q_pad.reshape(bsz, n_chunks, chunk, d_feat)
+        k_c = k_pad.reshape(bsz, n_chunks, chunk, d_feat)
+        v_c = v_aug.reshape(bsz, n_chunks, chunk, d_val + 1)
+
+        if d_arr is None:
+            tril_ones = np.tril(np.ones((chunk, chunk), dtype=np.float64))
+            attn = (q_c @ k_c.swapaxes(-1, -2)) * tril_ones
+            out_aug = attn @ v_c
+            if n_chunks > 1:
+                delta_s = k_c.swapaxes(-1, -2) @ v_c
+                s_prev = np.cumsum(delta_s[:, :-1], axis=1)
+                out_aug[:, 1:] += q_c[:, 1:] @ s_prev
+        else:
+            # Exact log(sigmoid(d)) = -softplus(-d) <= 0 avoids underflow in decay ratios
+            log_g = -_softplus(-d_arr)
+            if l_pad > seq_len:
+                log_g_pad = np.zeros((bsz, l_pad), dtype=np.float64)
+                log_g_pad[:, :seq_len] = log_g
+            else:
+                log_g_pad = log_g
+            log_g_c = log_g_pad.reshape(bsz, n_chunks, chunk)
+            csum = np.cumsum(log_g_c, axis=-1)  # (B, n_chunks, C)
+
+            tril_mask = np.tril(np.ones((chunk, chunk), dtype=bool))
+            diff = csum[:, :, :, None] - csum[:, :, None, :]
+            decay_mat = np.where(tril_mask, np.exp(np.where(tril_mask, diff, 0.0)), 0.0)
+
+            attn = (q_c @ k_c.swapaxes(-1, -2)) * decay_mat
+            out_aug = attn @ v_c
+
+            if n_chunks > 1:
+                p_c = np.exp(csum)  # (B, n_chunks, C)
+                e_c = np.exp(csum[:, :, -1:] - csum)  # (B, n_chunks, C)
+                g_c = p_c[:, :, -1]  # (B, n_chunks)
+
+                k_scaled = k_c * e_c[:, :, :, None]
+                delta_s = k_scaled.swapaxes(-1, -2) @ v_c
+
+                s_prev = np.empty((bsz, n_chunks - 1, d_feat, d_val + 1), dtype=np.float64)
+                s_cur = np.zeros((bsz, d_feat, d_val + 1), dtype=np.float64)
+                for c in range(n_chunks - 1):
+                    s_cur = g_c[:, c, None, None] * s_cur + delta_s[:, c]
+                    s_prev[:, c] = s_cur
+
+                q_scaled = q_c[:, 1:] * p_c[:, 1:, :, None]
+                out_aug[:, 1:] += q_scaled @ s_prev
+
+        out_flat = out_aug.reshape(bsz, l_pad, d_val + 1)[:, :seq_len, :]
+        out = out_flat[:, :, :d_val] / (out_flat[:, :, d_val : d_val + 1] + self.eps)
         return out[0] if unbatched else out
 
 
@@ -312,6 +489,82 @@ def build_torch_hamiltonian_ssm(d_model: int, d_state: int, *, damping_floor: fl
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
+
+    def _torch_complex_affine_scan(a_re, a_im, b_re, b_im):
+        bsz, seq_len, state_dim = a_re.shape
+        if seq_len <= 1:
+            return b_re, b_im
+
+        if seq_len <= 32:
+            ar, ai, br, bi = a_re, a_im, b_re, b_im
+            step = 1
+            while step < seq_len:
+                ar_c = ar[:, step:]
+                ai_c = ai[:, step:]
+                ar_p = ar[:, :-step]
+                ai_p = ai[:, :-step]
+                br_p = br[:, :-step]
+                bi_p = bi[:, :-step]
+                new_br = br[:, step:] + (ar_c * br_p - ai_c * bi_p)
+                new_bi = bi[:, step:] + (ar_c * bi_p + ai_c * br_p)
+                new_ar = ar_c * ar_p - ai_c * ai_p
+                new_ai = ar_c * ai_p + ai_c * ar_p
+                br = torch.cat((br[:, :step], new_br), dim=1)
+                bi = torch.cat((bi[:, :step], new_bi), dim=1)
+                ar = torch.cat((ar[:, :step], new_ar), dim=1)
+                ai = torch.cat((ai[:, :step], new_ai), dim=1)
+                step <<= 1
+            return br, bi
+
+        chunk = 32
+        n_chunks = (seq_len + chunk - 1) // chunk
+        pad = n_chunks * chunk - seq_len
+        if pad > 0:
+            ones_pad = a_re.new_ones((bsz, pad, state_dim))
+            zeros_pad = a_re.new_zeros((bsz, pad, state_dim))
+            ar = torch.cat((a_re, ones_pad), dim=1)
+            ai = torch.cat((a_im, zeros_pad), dim=1)
+            br = torch.cat((b_re, zeros_pad), dim=1)
+            bi = torch.cat((b_im, zeros_pad), dim=1)
+        else:
+            ar, ai, br, bi = a_re, a_im, b_re, b_im
+
+        ar = ar.reshape(bsz, n_chunks, chunk, state_dim)
+        ai = ai.reshape(bsz, n_chunks, chunk, state_dim)
+        br = br.reshape(bsz, n_chunks, chunk, state_dim)
+        bi = bi.reshape(bsz, n_chunks, chunk, state_dim)
+
+        step = 1
+        while step < chunk:
+            ar_c = ar[:, :, step:]
+            ai_c = ai[:, :, step:]
+            ar_p = ar[:, :, :-step]
+            ai_p = ai[:, :, :-step]
+            br_p = br[:, :, :-step]
+            bi_p = bi[:, :, :-step]
+            new_br = br[:, :, step:] + (ar_c * br_p - ai_c * bi_p)
+            new_bi = bi[:, :, step:] + (ar_c * bi_p + ai_c * br_p)
+            new_ar = ar_c * ar_p - ai_c * ai_p
+            new_ai = ar_c * ai_p + ai_c * ar_p
+            br = torch.cat((br[:, :, :step], new_br), dim=2)
+            bi = torch.cat((bi[:, :, :step], new_bi), dim=2)
+            ar = torch.cat((ar[:, :, :step], new_ar), dim=2)
+            ai = torch.cat((ai[:, :, :step], new_ai), dim=2)
+            step <<= 1
+
+        carry_r, carry_i = _torch_complex_affine_scan(
+            ar[:, :, -1, :], ai[:, :, -1, :], br[:, :, -1, :], bi[:, :, -1, :]
+        )
+        prev_r = carry_r[:, :-1, None, :]
+        prev_i = carry_i[:, :-1, None, :]
+        hr_rest = br[:, 1:] + (ar[:, 1:] * prev_r - ai[:, 1:] * prev_i)
+        hi_rest = bi[:, 1:] + (ar[:, 1:] * prev_i + ai[:, 1:] * prev_r)
+        hr = torch.cat((br[:, :1], hr_rest), dim=1).reshape(bsz, n_chunks * chunk, state_dim)
+        hi = torch.cat((bi[:, :1], hi_rest), dim=1).reshape(bsz, n_chunks * chunk, state_dim)
+        if pad > 0:
+            hr = hr[:, :seq_len, :]
+            hi = hi[:, :seq_len, :]
+        return hr, hi
 
     class TorchHamiltonianSSM(nn.Module):
         def __init__(self) -> None:
@@ -338,20 +591,31 @@ def build_torch_hamiltonian_ssm(d_model: int, d_state: int, *, damping_floor: fl
             if seq_len == 0:
                 y = x.new_empty((bsz, 0, self.d_model))
                 return y[0] if unbatched else y
-            delta = F.softplus(self.proj_delta(x))
-            omega = self.proj_omega(x)
-            gamma = F.softplus(self.proj_gamma(x)) + self.damping_floor
-            u_in = self.proj_b(x)
+
+            # Fused input projection in a single GEMM
+            w_in = torch.cat(
+                (
+                    self.proj_delta.weight,
+                    self.proj_omega.weight,
+                    self.proj_gamma.weight,
+                    self.proj_b.weight,
+                ),
+                dim=0,
+            )
+            proj = F.linear(x, w_in)
+            p_delta, p_omega, p_gamma, u_in = proj.split(self.d_state, dim=-1)
+            delta = F.softplus(p_delta + self.proj_delta.bias)
+            omega = p_omega + self.proj_omega.bias
+            gamma = F.softplus(p_gamma + self.proj_gamma.bias) + self.damping_floor
 
             # Real/imag recurrence for broad PyTorch autograd/compile compatibility
-            decay = torch.exp(-delta * gamma)
-            angle = -delta * omega
-            a_re = decay * torch.cos(angle)
-            a_im = decay * torch.sin(angle)
-
-            # Stable (exp(z) - 1) / z where z = -delta*gamma - i*delta*omega
             z_re = -delta * gamma
             z_im = -delta * omega
+            decay = torch.exp(z_re)
+            a_re = decay * torch.cos(z_im)
+            a_im = decay * torch.sin(z_im)
+
+            # Stable (exp(z) - 1) / z where z = -delta*gamma - i*delta*omega
             z_norm_sq = z_re * z_re + z_im * z_im
             small = z_norm_sq < 1e-8
             safe_sq = torch.where(small, torch.ones_like(z_norm_sq), z_norm_sq)
@@ -367,18 +631,12 @@ def build_torch_hamiltonian_ssm(d_model: int, d_state: int, *, damping_floor: fl
                 0.5 * z_im,
                 (expm1_im * z_re - expm1_re * z_im) / safe_sq,
             )
-            b_re = delta * phi_re * u_in
-            b_im = delta * phi_im * u_in
+            du = delta * u_in
+            b_re = du * phi_re
+            b_im = du * phi_im
 
-            h_re = torch.zeros(bsz, self.d_state, dtype=x.dtype, device=x.device)
-            h_im = torch.zeros(bsz, self.d_state, dtype=x.dtype, device=x.device)
-            outs = []
-            for t in range(seq_len):
-                nh_re = a_re[:, t] * h_re - a_im[:, t] * h_im + b_re[:, t]
-                nh_im = a_re[:, t] * h_im + a_im[:, t] * h_re + b_im[:, t]
-                h_re, h_im = nh_re, nh_im
-                outs.append(self.proj_c(h_re) + x[:, t] * self.d_skip)
-            y = torch.stack(outs, dim=1)
+            h_re, _ = _torch_complex_affine_scan(a_re, a_im, b_re, b_im)
+            y = self.proj_c(h_re) + x * self.d_skip
             return y[0] if unbatched else y
 
     return TorchHamiltonianSSM()
@@ -493,12 +751,60 @@ class UnitarySpectralSSMLayer:
             + 1j * rng.normal(0.0, scale, size=(self.output_dim, self.state_dim))
         ).astype(np.complex128)
         self._eigvals, self._eigvecs = np.linalg.eigh(self.hamiltonian)
+        self._transition_cache: tuple[float, float, np.ndarray, np.ndarray] | None = None
+        self._eig_proj_cache: (
+            tuple[float, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+        ) = None
+        self._rfft_kernel_cache: dict[
+            tuple[int, float, float], tuple[int, np.ndarray, np.ndarray]
+        ] = {}
+
+    def _get_transition_cached(self) -> tuple[np.ndarray, np.ndarray]:
+        cache = self._transition_cache
+        if cache is not None and cache[0] == self.dt and cache[1] == self.damping:
+            return cache[2], cache[3]
+        lam = np.exp((-self.damping - 1j * self._eigvals) * self.dt)
+        u_mat = (self._eigvecs * lam[None, :]) @ self._eigvecs.conj().T
+        u_t = np.ascontiguousarray(u_mat.T)
+        self._transition_cache = (self.dt, self.damping, u_mat, u_t)
+        return u_mat, u_t
+
+    def _get_eig_projections(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cache = self._eig_proj_cache
+        b_id = id(self.B)
+        c_id = id(self.C)
+        if cache is not None and cache[0] == self.dt and cache[1] == b_id and cache[2] == c_id:
+            return cache[3], cache[4], cache[5], cache[6]
+        b_eig_dt = (self._eigvecs.conj().T @ self.B) * self.dt  # (D, in)
+        c_eig = self.C @ self._eigvecs  # (out, D)
+        b_re = np.ascontiguousarray(b_eig_dt.real)
+        b_im = np.ascontiguousarray(b_eig_dt.imag)
+        c_re = np.ascontiguousarray(c_eig.real)
+        c_im = np.ascontiguousarray(c_eig.imag)
+        self._eig_proj_cache = (self.dt, b_id, c_id, b_re, b_im, c_re, c_im)
+        return b_re, b_im, c_re, c_im
+
+    def _get_rfft_kernel(self, seq_len: int) -> tuple[int, np.ndarray, np.ndarray]:
+        key = (seq_len, self.dt, self.damping)
+        cached = self._rfft_kernel_cache.get(key)
+        if cached is not None:
+            return cached
+        n_fft = 1 << (2 * seq_len - 1).bit_length()
+        log_lam = (-self.damping - 1j * self._eigvals) * self.dt  # (D,)
+        ks = np.arange(seq_len, dtype=np.float64)[None, :]  # (1, L)
+        kernel = np.exp(log_lam[:, None] * ks)  # (D, L)
+        k_re_f = np.fft.rfft(kernel.real, n=n_fft, axis=-1)  # (D, n_rfft)
+        k_im_f = np.fft.rfft(kernel.imag, n=n_fft, axis=-1)  # (D, n_rfft)
+        if len(self._rfft_kernel_cache) >= 16:
+            self._rfft_kernel_cache.clear()
+        self._rfft_kernel_cache[key] = (n_fft, k_re_f, k_im_f)
+        return n_fft, k_re_f, k_im_f
 
     @property
     def transition_matrix(self) -> np.ndarray:
         """Exact unitary (or weakly damped) transition matrix U = exp((-damping - i*H)*dt)."""
-        lam = np.exp((-self.damping - 1j * self._eigvals) * self.dt)
-        return (self._eigvecs * lam[None, :]) @ self._eigvecs.conj().T
+        u_mat, _ = self._get_transition_cached()
+        return u_mat
 
     def spectral_radius_error(self) -> float:
         """Return max_k ||lambda_k| - exp(-damping*dt)| verifying exact unitarity."""
@@ -521,14 +827,30 @@ class UnitarySpectralSSMLayer:
             )
         if not np.all(np.isfinite(u)):
             raise ValidationError("inputs must contain only finite values.")
-        B_sz, L, _ = u.shape
-        U = self.transition_matrix
-        h = np.zeros((B_sz, self.state_dim), dtype=np.complex128)
-        y = np.empty((B_sz, L, self.output_dim), dtype=np.float64)
-        bu = (u.astype(np.complex128) @ self.B.T) * self.dt  # (B, L, D)
-        for t in range(L):
-            h = h @ U.T + bu[:, t, :]
-            y[:, t, :] = np.real(h @ self.C.T)
+        b_sz, seq_len, _ = u.shape
+        if seq_len == 0:
+            y = np.empty((b_sz, 0, self.output_dim), dtype=np.float64)
+            return y[0] if single else y
+
+        _, u_t = self._get_transition_cached()
+        u_2d = np.ascontiguousarray(u.reshape(b_sz * seq_len, self.input_dim))
+        b_t_dt = self.B.T * self.dt
+        bu_re = u_2d @ np.ascontiguousarray(b_t_dt.real)
+        bu_im = u_2d @ np.ascontiguousarray(b_t_dt.imag)
+        bu = (bu_re + 1j * bu_im).reshape(b_sz, seq_len, self.state_dim)
+
+        h = np.zeros((b_sz, self.state_dim), dtype=np.complex128)
+        h_all = np.empty((b_sz, seq_len, self.state_dim), dtype=np.complex128)
+        for t in range(seq_len):
+            h = h @ u_t + bu[:, t, :]
+            h_all[:, t, :] = h
+
+        h_2d = h_all.reshape(b_sz * seq_len, self.state_dim)
+        c_t = self.C.T
+        y_2d = np.ascontiguousarray(h_2d.real) @ np.ascontiguousarray(
+            c_t.real
+        ) - np.ascontiguousarray(h_2d.imag) @ np.ascontiguousarray(c_t.imag)
+        y = y_2d.reshape(b_sz, seq_len, self.output_dim)
         return y[0] if single else y
 
     def forward_parallel(self, inputs: np.ndarray) -> np.ndarray:
@@ -543,19 +865,44 @@ class UnitarySpectralSSMLayer:
             )
         if not np.all(np.isfinite(u)):
             raise ValidationError("inputs must contain only finite values.")
-        B_sz, L, _ = u.shape
-        # Project B and C into Hamiltonian eigenbasis: B_eig = V^H B, C_eig = C V
-        B_eig = self._eigvecs.conj().T @ self.B  # (D, in)
-        C_eig = self.C @ self._eigvecs  # (out, D)
-        bu_eig = (u.astype(np.complex128) @ B_eig.T) * self.dt  # (B, L, D)
+        b_sz, seq_len, _ = u.shape
+        if seq_len == 0:
+            y = np.empty((b_sz, 0, self.output_dim), dtype=np.float64)
+            return y[0] if single else y
 
-        np.exp((-self.damping - 1j * self._eigvals) * self.dt)  # (D,)
-        ks = np.arange(L, dtype=np.float64)[:, None]  # (L, 1)
-        kernel = np.exp((-self.damping - 1j * self._eigvals[None, :]) * self.dt * ks)  # (L, D)
+        b_re, b_im, c_re, c_im = self._get_eig_projections()
+        n_fft, k_re_f, k_im_f = self._get_rfft_kernel(seq_len)
 
-        n_fft = 1 << (2 * L - 1).bit_length()
-        K_f = np.fft.fft(kernel, n=n_fft, axis=0)  # (n_fft, D)
-        U_f = np.fft.fft(bu_eig, n=n_fft, axis=1)  # (B, n_fft, D)
-        h_eig = np.fft.ifft(U_f * K_f[None, :, :], axis=1)[:, :L, :]  # (B, L, D)
-        y = np.real(h_eig @ C_eig.T)
+        if self.input_dim + self.output_dim <= 2 * self.state_dim:
+            # Real-valued rfft on inputs -> real GEMM in frequency domain -> real irfft on outputs
+            u_t = np.ascontiguousarray(u.swapaxes(1, 2))  # (B, in, L)
+            u_f = np.fft.rfft(u_t, n=n_fft, axis=-1)  # (B, in, n_rfft)
+            u_f_rv = u_f.view(np.float64)  # (B, in, 2*n_rfft)
+            p_re = np.ascontiguousarray(b_re @ u_f_rv).view(np.complex128)  # (B, D, n_rfft)
+            p_im = np.ascontiguousarray(b_im @ u_f_rv).view(np.complex128)  # (B, D, n_rfft)
+
+            h_re_f = p_re * k_re_f[None, :, :] - p_im * k_im_f[None, :, :]
+            h_im_f = p_re * k_im_f[None, :, :] + p_im * k_re_f[None, :, :]
+
+            y_f_rv = c_re @ h_re_f.view(np.float64) - c_im @ h_im_f.view(np.float64)
+            y_f = np.ascontiguousarray(y_f_rv).view(np.complex128)  # (B, out, n_rfft)
+            y_t = np.fft.irfft(y_f, n=n_fft, axis=-1)[:, :, :seq_len]
+            y = np.ascontiguousarray(y_t.swapaxes(1, 2))
+            return y[0] if single else y
+
+        # Time-domain projection path when input/output dims exceed 2 * state_dim
+        u_2d = np.ascontiguousarray(u.reshape(b_sz * seq_len, self.input_dim))
+        bu_re = (u_2d @ b_re.T).reshape(b_sz, seq_len, self.state_dim).swapaxes(1, 2)
+        bu_im = (u_2d @ b_im.T).reshape(b_sz, seq_len, self.state_dim).swapaxes(1, 2)
+        p_re = np.fft.rfft(np.ascontiguousarray(bu_re), n=n_fft, axis=-1)
+        p_im = np.fft.rfft(np.ascontiguousarray(bu_im), n=n_fft, axis=-1)
+
+        h_re_f = p_re * k_re_f[None, :, :] - p_im * k_im_f[None, :, :]
+        h_im_f = p_re * k_im_f[None, :, :] + p_im * k_re_f[None, :, :]
+
+        h_re = np.fft.irfft(h_re_f, n=n_fft, axis=-1)[:, :, :seq_len].swapaxes(1, 2)
+        h_im = np.fft.irfft(h_im_f, n=n_fft, axis=-1)[:, :, :seq_len].swapaxes(1, 2)
+        h_re_2d = np.ascontiguousarray(h_re).reshape(b_sz * seq_len, self.state_dim)
+        h_im_2d = np.ascontiguousarray(h_im).reshape(b_sz * seq_len, self.state_dim)
+        y = (h_re_2d @ c_re.T - h_im_2d @ c_im.T).reshape(b_sz, seq_len, self.output_dim)
         return y[0] if single else y

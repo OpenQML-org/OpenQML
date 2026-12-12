@@ -145,3 +145,58 @@ def test_builtin_execution_ignores_scheduling_barriers(framework):
         execute(circuit, backend=framework).statevector, statevector(circuit), atol=1e-12
     ):
         pytest.fail("Numerical results differ.")
+
+
+def test_expectations_batch_honors_runtime_context_scoped_backend() -> None:
+    import numpy as np
+
+    from openqml.ir import Circuit, PauliString
+    from openqml.runtime import runtime_context
+    from openqml.runtime.backends import BackendCapabilities
+    from openqml.sim.batch import expectations_batch
+
+    class _DummyCPUBackend:
+        name = "dummy_cpu"
+        capabilities = BackendCapabilities(
+            device_type="CPU",
+            native_expectations=True,
+            max_qubits=16,
+        )
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def expectations_batch(self, circuits, observables, options=None):
+            self.calls += 1
+            return np.full((len(circuits), len(observables)), 0.42, dtype=np.float64)
+
+    c = Circuit(2).h(0).cx(0, 1)
+    obs = [PauliString("ZZ")]
+    db = _DummyCPUBackend()
+    with runtime_context(backend=db):
+        out_auto = expectations_batch(c, obs, [{}], backend="auto")
+        out_explicit = expectations_batch(c, obs, [{}], backend=db)
+    assert db.calls == 2
+    assert np.allclose(out_auto, [[0.42]])
+    assert np.allclose(out_explicit, [[0.42]])
+
+
+def test_fusion_program_preserves_device_blocks_under_torch_compile() -> None:
+    from unittest.mock import patch
+
+    from openqml.ir import Operation
+    from openqml.sim import _fusion
+
+    ops = (
+        Operation("z", (0,)),
+        Operation("s", (1,)),
+        Operation("t", (2,)),
+        Operation("rz", (3,), (0.5,)),
+    )
+    with patch.object(_fusion, "_torch_compiling", return_value=True):
+        prog_a = _fusion.fusion_program(ops, 4, phase_blocks=False, device_blocks=True)
+        prog_b = _fusion.fusion_program(ops, 4, phase_blocks=True, device_blocks=True)
+    for prog in (prog_a, prog_b):
+        assert len(prog.groups) == 1
+        assert type(prog.groups[0]).__name__ == "DiagonalGroup"
+        assert len(prog.groups[0].terms) == 4

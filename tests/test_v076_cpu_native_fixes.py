@@ -11,9 +11,9 @@ import openqml as qml
 from openqml.errors import ResourceError, ValidationError
 from openqml.ir.parameters import Expression, Parameter, _checked
 from openqml.runtime.backends import ExecutionOptions
-from openqml.sim import adaptive, batch, dense
 
 ck = pytest.importorskip("openqml.sim._cpu_kernels")
+from openqml.sim import adaptive, batch, dense  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 1. csr_chebyshev_expm_batch OOB & overlap guards

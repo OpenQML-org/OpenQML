@@ -1,13 +1,13 @@
-"""Unified cross-framework error mitigation pipeline: Adaptive ZNE, Sparse Pauli-Lindblad PEC, and
-Ridge CDR.
+"""Unified cross-framework error mitigation pipeline: Adaptive ZNE, Sparse Pauli-Lindblad PEC,
+Ridge CDR, Matrix-Free M3 Readout Mitigation, and Vectorized Pauli Twirling.
 """
 
 from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
 
 import numpy as np
@@ -30,6 +30,172 @@ _CONTROL_FLOW_OPS = frozenset(
         "index_error",
     }
 )
+
+_SELF_INVERSE_GATES = frozenset(
+    {"id", "x", "y", "z", "h", "cx", "cy", "cz", "swap", "ch", "ccx", "cswap"}
+)
+_ADJOINT_GATES = {
+    "s": "sdg",
+    "sdg": "s",
+    "t": "tdg",
+    "tdg": "t",
+    "sx": "sxdg",
+    "sxdg": "sx",
+}
+_ROTATION_GATES = frozenset({"rx", "ry", "rz", "p", "rxx", "ryy", "rzz", "crx", "cry", "crz", "cp"})
+
+_PAULI_CODES = ("i", "x", "y", "z")
+_PAULI_STR_TO_CODE = {"i": 0, "x": 1, "y": 2, "z": 3}
+
+
+# Precomputed 2-qubit Clifford Pauli-twirling conjugation tables:
+# table[p0, p1] = (q0, q1) such that (Q0 x Q1) G (P0 x P1) = e^{i phi} G.
+# Codes: 0=I, 1=X, 2=Y, 3=Z.
+def _build_twirl_tables() -> dict[str, np.ndarray]:
+    # Generators on (p0, p1): (X,I), (Z,I), (I,X), (I,Z)
+    def _from_generators(
+        xi: tuple[int, int],
+        zi: tuple[int, int],
+        ix: tuple[int, int],
+        iz: tuple[int, int],
+    ) -> np.ndarray:
+        tbl = np.zeros((4, 4, 2), dtype=np.int8)
+        for p0 in range(4):
+            for p1 in range(4):
+                # Decompose p in {0,1,2,3} into x-bit and z-bit:
+                # 0(I): (0,0), 1(X): (1,0), 2(Y): (1,1), 3(Z): (0,1)
+                x0 = 1 if p0 in (1, 2) else 0
+                z0 = 1 if p0 in (2, 3) else 0
+                x1 = 1 if p1 in (1, 2) else 0
+                z1 = 1 if p1 in (2, 3) else 0
+                q0 = 0
+                q1 = 0
+                if x0:
+                    q0 ^= xi[0]
+                    q1 ^= xi[1]
+                if z0:
+                    q0 ^= zi[0]
+                    q1 ^= zi[1]
+                if x1:
+                    q0 ^= ix[0]
+                    q1 ^= ix[1]
+                if z1:
+                    q0 ^= iz[0]
+                    q1 ^= iz[1]
+                tbl[p0, p1, 0] = q0
+                tbl[p0, p1, 1] = q1
+        return tbl
+
+    return {
+        "cx": _from_generators((1, 1), (3, 0), (0, 1), (3, 3)),
+        "cz": _from_generators((1, 3), (3, 0), (3, 1), (0, 3)),
+        "cy": _from_generators((1, 2), (3, 0), (3, 1), (3, 3)),
+        "swap": _from_generators((0, 1), (0, 3), (1, 0), (3, 0)),
+    }
+
+
+_TWIRL_TABLES = _build_twirl_tables()
+
+
+def _z_sign_vector(z_mask: int, n_qubits: int) -> np.ndarray:
+    """Return length-2^n vector of (-1)^{popcount(x & z_mask)} in O(2^n) time."""
+    signs = np.ones(1, dtype=np.float64)
+    for q in range(n_qubits):
+        if z_mask & (1 << q):
+            signs = np.concatenate((signs, -signs))
+        else:
+            signs = np.concatenate((signs, signs))
+    return signs
+
+
+def _compile_pauli_observable(
+    observable: PauliString | Hamiltonian, n_qubits: int
+) -> tuple[np.ndarray | None, list[tuple[complex, np.ndarray, np.ndarray, np.ndarray]]]:
+    """Compile a PauliString or Hamiltonian into fast O(2^n) trace evaluators."""
+    terms = (observable,) if isinstance(observable, PauliString) else observable.terms
+    dim = 1 << n_qubits
+    diag_weights: np.ndarray | None = None
+    offdiag_terms: list[tuple[complex, np.ndarray, np.ndarray, np.ndarray]] = []
+    row_idx: np.ndarray | None = None
+
+    for term in terms:
+        coeff = complex(term.coefficient)
+        if coeff == 0.0:
+            continue
+        x_mask = 0
+        z_mask = 0
+        n_y = 0
+        for q, ch in enumerate(term.paulis):
+            bit = 1 << (n_qubits - 1 - q)
+            if ch == "X":
+                x_mask |= bit
+            elif ch == "Y":
+                x_mask |= bit
+                z_mask |= bit
+                n_y += 1
+            elif ch == "Z":
+                z_mask |= bit
+        if x_mask == 0:
+            vec = _z_sign_vector(z_mask, n_qubits) * float(np.real(coeff))
+            if diag_weights is None:
+                diag_weights = vec
+            else:
+                diag_weights += vec
+        else:
+            if row_idx is None:
+                row_idx = np.arange(dim, dtype=np.intp)
+            col_idx = row_idx ^ x_mask
+            y_phase = (1.0, 1.0j, -1.0, -1.0j)[n_y & 3]
+            signs = _z_sign_vector(z_mask, n_qubits)
+            offdiag_terms.append((coeff * y_phase, row_idx, col_idx, signs))
+
+    return diag_weights, offdiag_terms
+
+
+def _eval_compiled_pauli_trace(
+    rho: np.ndarray,
+    compiled: tuple[np.ndarray | None, list[tuple[complex, np.ndarray, np.ndarray, np.ndarray]]],
+) -> float:
+    """Compute Re(Tr(rho @ O)) in O(|terms| * 2^n) without forming O."""
+    diag_weights, offdiag_terms = compiled
+    total = 0.0
+    if diag_weights is not None:
+        total += float(np.dot(np.real(np.diag(rho)), diag_weights))
+    for scale, row_idx, col_idx, signs in offdiag_terms:
+        total += float(np.real(scale * np.dot(rho[row_idx, col_idx], signs)))
+    return total
+
+
+def _circuit_cache_key(circuit: Circuit) -> tuple[Any, ...] | None:
+    """Return a hashable structural key for a circuit, or None if unhashable."""
+    op_keys: list[tuple[Any, ...]] = []
+    for op in circuit.operations:
+        if op.matrix is not None or op.kraus is not None or op.condition is not None or op.blocks:
+            return None
+        op_keys.append((op.name, op.qubits, op.params, op.clbits))
+    virtual_indices = getattr(circuit, "_pec_virtual_op_indices", ())
+    return (
+        circuit.num_qubits,
+        circuit.num_clbits,
+        circuit.global_phase,
+        tuple(op_keys),
+        virtual_indices,
+    )
+
+
+def _invert_operation(op: Operation, num_qubits: int) -> tuple[Operation, ...]:
+    """Invert a single unitary Operation without allocating a temporary Circuit when possible."""
+    if op.condition is None and not op.blocks:
+        name = op.name
+        if name in _SELF_INVERSE_GATES:
+            return (op,)
+        if name in _ADJOINT_GATES:
+            return (replace(op, name=_ADJOINT_GATES[name]),)
+        if name in _ROTATION_GATES:
+            return (replace(op, params=tuple(-p for p in op.params)),)
+        if name == "unitary" and op.matrix is not None:
+            return (replace(op, matrix=np.asarray(op.matrix).conj().T),)
+    return Circuit(num_qubits, operations=(op,)).inverse().operations
 
 
 def _is_diagonal_observable(observable: PauliString | Hamiltonian) -> bool:
@@ -110,30 +276,33 @@ class NoisyDensityExecutor:
         self._rng_lock = threading.Lock()
 
     def _inject_noise(self, circuit: Circuit) -> Circuit:
-        noisy = Circuit(
-            circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
-        )
+        ops_out: list[Operation] = []
         virtual_indices = getattr(circuit, "_pec_virtual_op_indices", ())
+        p1 = self.single_qubit_error
+        p2 = self.two_qubit_error
+        skip_names = {"barrier", "measure", "reset", "id"}
         for idx, op in enumerate(circuit.operations):
             if op.condition is not None or op.blocks or op.name in _CONTROL_FLOW_OPS:
                 raise ValidationError(
                     f"NoisyDensityExecutor does not support control flow or classical "
                     f"operation {op.name!r}."
                 )
-            noisy = noisy.append(op)
-            if (
-                idx in virtual_indices
-                or op.name in {"barrier", "measure", "reset", "id"}
-                or op.name in CHANNEL_GATES
-            ):
+            ops_out.append(op)
+            if idx in virtual_indices or op.name in skip_names or op.name in CHANNEL_GATES:
                 continue
-            if len(op.qubits) == 1 and self.single_qubit_error > 0.0:
-                noisy = noisy.depolarizing(self.single_qubit_error, op.qubits[0])
-            elif len(op.qubits) >= 2 and self.two_qubit_error > 0.0:
+            nq = len(op.qubits)
+            if nq == 1 and p1 > 0.0:
+                ops_out.append(Operation("depolarizing", (op.qubits[0],), (p1,)))
+            elif nq >= 2 and p2 > 0.0:
                 # Independent local depolarizing on each participating qubit of a multi-qubit gate
                 for q in op.qubits:
-                    noisy = noisy.depolarizing(self.two_qubit_error, q)
-        return noisy
+                    ops_out.append(Operation("depolarizing", (q,), (p2,)))
+        return Circuit(
+            circuit.num_qubits,
+            operations=tuple(ops_out),
+            num_clbits=circuit.num_clbits,
+            global_phase=circuit.global_phase,
+        )
 
     def _obs_matrix(self, observable: PauliString | Hamiltonian, n: int) -> np.ndarray:
         mats = {
@@ -152,6 +321,21 @@ class NoisyDensityExecutor:
             total += term.coefficient * m
         return total
 
+    def _obs_spectral_bound(
+        self,
+        observable: PauliString | Hamiltonian,
+        n: int,
+        compiled: tuple[
+            np.ndarray | None, list[tuple[complex, np.ndarray, np.ndarray, np.ndarray]]
+        ],
+    ) -> float:
+        if isinstance(observable, PauliString):
+            return abs(float(observable.coefficient))
+        diag_weights, offdiag_terms = compiled
+        if not offdiag_terms:
+            return float(np.max(np.abs(diag_weights))) if diag_weights is not None else 0.0
+        return float(np.linalg.norm(self._obs_matrix(observable, n), ord=2))
+
     def run_expectation(
         self,
         circuits: Sequence[Circuit],
@@ -167,16 +351,37 @@ class NoisyDensityExecutor:
             ):
                 raise ValidationError("shots must be a positive integer or None.")
             shots = int(shots)
-        means = np.empty(len(circuits), dtype=np.float64)
-        ses = np.empty(len(circuits), dtype=np.float64)
-        obs_mat = None
+        num_circuits = len(circuits)
+        means = np.empty(num_circuits, dtype=np.float64)
+        ses = np.empty(num_circuits, dtype=np.float64)
+        if num_circuits == 0:
+            return means, ses
+
+        n_qubits = circuits[0].num_qubits
+        compiled = _compile_pauli_observable(observable, n_qubits)
+        obs_bound: float | None = (
+            self._obs_spectral_bound(observable, n_qubits, compiled)
+            if shots is not None and shots > 0
+            else None
+        )
+        val_cache: dict[tuple[Any, ...], float] = {}
+
         for idx, c in enumerate(circuits):
-            if obs_mat is None:
-                obs_mat = self._obs_matrix(observable, c.num_qubits)
-            rho = np.asarray(density_matrix(self._inject_noise(c)), dtype=np.complex128)
-            val = float(np.real(np.trace(rho @ obs_mat)))
-            if shots is not None and shots > 0:
-                obs_bound = float(np.linalg.norm(obs_mat, ord=2))
+            if c.num_qubits != n_qubits:
+                n_qubits = c.num_qubits
+                compiled = _compile_pauli_observable(observable, n_qubits)
+                if shots is not None and shots > 0:
+                    obs_bound = self._obs_spectral_bound(observable, n_qubits, compiled)
+            key = _circuit_cache_key(c)
+            if key is not None and key in val_cache:
+                val = val_cache[key]
+            else:
+                rho = np.asarray(density_matrix(self._inject_noise(c)), dtype=np.complex128)
+                val = _eval_compiled_pauli_trace(rho, compiled)
+                if key is not None:
+                    val_cache[key] = val
+
+            if shots is not None and shots > 0 and obs_bound is not None:
                 var = max(obs_bound * obs_bound - val * val, 1e-6) / shots
                 se = math.sqrt(var)
                 with self._rng_lock:
@@ -256,6 +461,126 @@ def _validate_executor_output(
     return vals_arr, ses_arr
 
 
+def _parse_unitary_blocks(
+    circuit: Circuit,
+) -> tuple[list[Operation], list[Operation], list[tuple[Operation, list[Operation]]]]:
+    ops = [op for op in circuit.operations if op.name not in {"barrier", "measure"}]
+    leading_channels: list[Operation] = []
+    unitary_blocks: list[tuple[Operation, list[Operation]]] = []
+    for op in ops:
+        if op.name in CHANNEL_GATES:
+            if unitary_blocks:
+                unitary_blocks[-1][1].append(op)
+            else:
+                leading_channels.append(op)
+        else:
+            unitary_blocks.append((op, []))
+    return ops, leading_channels, unitary_blocks
+
+
+def _fold_from_parsed(
+    num_qubits: int,
+    num_clbits: int,
+    global_phase: Any,
+    ops: list[Operation],
+    leading_channels: list[Operation],
+    unitary_blocks: list[tuple[Operation, list[Operation]]],
+    inv_cache: list[tuple[Operation, ...] | None],
+    scale_factor: float,
+    strategy: Literal["global", "local_left", "local_random"],
+    seed: int | None,
+) -> tuple[Circuit, float]:
+    d = len(unitary_blocks)
+    if d == 0 or abs(scale_factor - 1.0) < 1e-9:
+        cleaned = Circuit(
+            num_qubits,
+            operations=tuple(ops),
+            num_clbits=num_clbits,
+            global_phase=global_phase,
+        )
+        return cleaned, 1.0
+
+    k = int(math.floor(d * (scale_factor - 1.0) / 2.0 + 0.5))
+    n_full, s = divmod(k, d)
+    eff_scale = 1.0 + (2.0 * k) / d
+
+    def _get_inv(idx: int) -> tuple[Operation, ...]:
+        cached = inv_cache[idx]
+        if cached is None:
+            cached = _invert_operation(unitary_blocks[idx][0], num_qubits)
+            inv_cache[idx] = cached
+        return cached
+
+    if strategy == "global":
+        out_ops: list[Operation] = list(ops)
+        if n_full > 0:
+            full_cycle: list[Operation] = []
+            for idx in range(d - 1, -1, -1):
+                _, ch_ops = unitary_blocks[idx]
+                full_cycle.extend(_get_inv(idx))
+                if ch_ops:
+                    full_cycle.extend(ch_ops)
+            for u_op, ch_ops in unitary_blocks:
+                full_cycle.append(u_op)
+                if ch_ops:
+                    full_cycle.extend(ch_ops)
+            for _ in range(n_full):
+                out_ops.extend(full_cycle)
+        if s > 0:
+            for idx in range(s - 1, -1, -1):
+                _, ch_ops = unitary_blocks[idx]
+                out_ops.extend(_get_inv(idx))
+                if ch_ops:
+                    out_ops.extend(ch_ops)
+            for idx in range(s):
+                u_op, ch_ops = unitary_blocks[idx]
+                out_ops.append(u_op)
+                if ch_ops:
+                    out_ops.extend(ch_ops)
+        return (
+            Circuit(
+                num_qubits,
+                operations=tuple(out_ops),
+                num_clbits=num_clbits,
+                global_phase=global_phase,
+            ),
+            eff_scale,
+        )
+
+    # Local gate folding
+    if strategy == "local_left":
+        chosen = set(range(s))
+    else:
+        rng = np.random.default_rng(seed)
+        chosen = set(rng.choice(d, size=s, replace=False).tolist())
+
+    out_ops = list(leading_channels)
+    for idx, (u_op, ch_ops) in enumerate(unitary_blocks):
+        folds = n_full + (1 if idx in chosen else 0)
+        out_ops.append(u_op)
+        if ch_ops:
+            out_ops.extend(ch_ops)
+        if folds > 0:
+            inv_ops = _get_inv(idx)
+            if not ch_ops:
+                pair = (*inv_ops, u_op)
+                for _ in range(folds):
+                    out_ops.extend(pair)
+            else:
+                pair_list = [*inv_ops, *ch_ops, u_op, *ch_ops]
+                for _ in range(folds):
+                    out_ops.extend(pair_list)
+    return (
+        Circuit(
+            num_qubits,
+            operations=tuple(out_ops),
+            num_clbits=num_clbits,
+            global_phase=global_phase,
+        ),
+        eff_scale,
+    )
+
+
 def fold_circuit_unitary(
     circuit: Circuit,
     scale_factor: float,
@@ -276,91 +601,20 @@ def fold_circuit_unitary(
     if strategy not in ("global", "local_left", "local_random"):
         raise ValidationError("strategy must be 'global', 'local_left', or 'local_random'.")
     _validate_circuit_ops(circuit, label="fold_circuit_unitary")
-    ops = [op for op in circuit.operations if op.name not in {"barrier", "measure"}]
-    # Group each unitary gate with any immediately-following noise channels so folding
-    # never attempts to take the unitary inverse of non-unitary quantum channels.
-    leading_channels: list[Operation] = []
-    unitary_blocks: list[tuple[Operation, list[Operation]]] = []
-    for op in ops:
-        if op.name in CHANNEL_GATES:
-            if unitary_blocks:
-                unitary_blocks[-1][1].append(op)
-            else:
-                leading_channels.append(op)
-        else:
-            unitary_blocks.append((op, []))
-
-    d = len(unitary_blocks)
-    if d == 0 or abs(scale_factor - 1.0) < 1e-9:
-        cleaned = Circuit(
-            circuit.num_qubits,
-            operations=tuple(ops),
-            num_clbits=circuit.num_clbits,
-            global_phase=circuit.global_phase,
-        )
-        return cleaned, 1.0
-
-    k = int(math.floor(d * (scale_factor - 1.0) / 2.0 + 0.5))
-    n_full, s = divmod(k, d)
-    eff_scale = 1.0 + (2.0 * k) / d
-
-    if strategy == "global":
-        out = Circuit(
-            circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
-        )
-        for op in ops:
-            out = out.append(op)
-        for _ in range(n_full):
-            for u_op, ch_ops in reversed(unitary_blocks):
-                for io in Circuit(circuit.num_qubits, operations=(u_op,)).inverse().operations:
-                    out = out.append(io)
-                for ch in ch_ops:
-                    out = out.append(ch)
-            for u_op, ch_ops in unitary_blocks:
-                out = out.append(u_op)
-                for ch in ch_ops:
-                    out = out.append(ch)
-        if s > 0:
-            sub_blocks = unitary_blocks[:s]
-            for u_op, ch_ops in reversed(sub_blocks):
-                for io in Circuit(circuit.num_qubits, operations=(u_op,)).inverse().operations:
-                    out = out.append(io)
-                for ch in ch_ops:
-                    out = out.append(ch)
-            for u_op, ch_ops in sub_blocks:
-                out = out.append(u_op)
-                for ch in ch_ops:
-                    out = out.append(ch)
-        return out, eff_scale
-
-    # Local gate folding
-    rng = np.random.default_rng(seed)
-    chosen = (
-        set(range(s))
-        if strategy == "local_left"
-        else set(rng.choice(d, size=s, replace=False).tolist())
+    ops, leading_channels, unitary_blocks = _parse_unitary_blocks(circuit)
+    inv_cache: list[tuple[Operation, ...] | None] = [None] * len(unitary_blocks)
+    return _fold_from_parsed(
+        circuit.num_qubits,
+        circuit.num_clbits,
+        circuit.global_phase,
+        ops,
+        leading_channels,
+        unitary_blocks,
+        inv_cache,
+        float(scale_factor),
+        strategy,
+        seed,
     )
-    out = Circuit(
-        circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
-    )
-    for ch in leading_channels:
-        out = out.append(ch)
-    for idx, (u_op, ch_ops) in enumerate(unitary_blocks):
-        folds = n_full + (1 if idx in chosen else 0)
-        out = out.append(u_op)
-        for ch in ch_ops:
-            out = out.append(ch)
-        if folds > 0:
-            inv_op = Circuit(circuit.num_qubits, operations=(u_op,)).inverse().operations
-            for _ in range(folds):
-                for io in inv_op:
-                    out = out.append(io)
-                for ch in ch_ops:
-                    out = out.append(ch)
-                out = out.append(u_op)
-                for ch in ch_ops:
-                    out = out.append(ch)
-    return out, eff_scale
 
 
 def mitigate_zne(
@@ -400,13 +654,15 @@ def mitigate_zne(
     if max(scales) - min(scales) < 1e-12:
         raise ValidationError("scale_factors must have at least 2 distinct values >= 1.0.")
 
-    d_unitary = sum(
-        1
-        for op in circuit.operations
-        if op.name not in {"barrier", "measure", "reset"} and op.name not in CHANNEL_GATES
-    )
+    ops, leading_channels, unitary_blocks = _parse_unitary_blocks(circuit)
+    d_unitary = len(unitary_blocks)
     if d_unitary == 0:
-        cleaned, _ = fold_circuit_unitary(circuit, 1.0, strategy=folding, seed=seed)
+        cleaned = Circuit(
+            circuit.num_qubits,
+            operations=tuple(ops),
+            num_clbits=circuit.num_clbits,
+            global_phase=circuit.global_phase,
+        )
         raw_vals, raw_ses = executor.run_expectation([cleaned], observable, shots=shots)
         vals, ses = _validate_executor_output(raw_vals, raw_ses, 1, label="mitigate_zne")
         unmit = float(vals[0])
@@ -422,6 +678,8 @@ def mitigate_zne(
                 "unclamped_value": unmit,
             },
         )
+
+    inv_cache: list[tuple[Operation, ...] | None] = [None] * d_unitary
     folded_circuits: list[Circuit] = []
     eff_scales: list[float] = []
     seen_req_scales: list[float] = []
@@ -429,18 +687,24 @@ def mitigate_zne(
     for i, sf in enumerate(scales):
         req_is_dup = any(abs(sf - prev) < 1e-12 for prev in seen_req_scales)
         target_sf = sf
-        if d_unitary > 0:
-            k_cand = (
-                0 if abs(sf - 1.0) < 1e-9 else int(math.floor(d_unitary * (sf - 1.0) / 2.0 + 0.5))
-            )
-            if not req_is_dup and k_cand in used_ks:
-                while k_cand in used_ks:
-                    k_cand += 1
-                target_sf = 1.0 + (2.0 * k_cand) / d_unitary
-            used_ks.add(k_cand)
+        k_cand = 0 if abs(sf - 1.0) < 1e-9 else int(math.floor(d_unitary * (sf - 1.0) / 2.0 + 0.5))
+        if not req_is_dup and k_cand in used_ks:
+            while k_cand in used_ks:
+                k_cand += 1
+            target_sf = 1.0 + (2.0 * k_cand) / d_unitary
+        used_ks.add(k_cand)
         seen_req_scales.append(sf)
-        fc, es = fold_circuit_unitary(
-            circuit, target_sf, strategy=folding, seed=None if seed is None else seed + i
+        fc, es = _fold_from_parsed(
+            circuit.num_qubits,
+            circuit.num_clbits,
+            circuit.global_phase,
+            ops,
+            leading_channels,
+            unitary_blocks,
+            inv_cache,
+            target_sf,
+            folding,
+            None if seed is None else seed + i,
         )
         folded_circuits.append(fc)
         eff_scales.append(es)
@@ -459,27 +723,31 @@ def mitigate_zne(
             )
         # Weighted linear regression E(lambda) = a + b * lambda
         w = 1.0 / np.maximum(ses * ses, 1e-12)
-        X = np.column_stack([np.ones_like(lam), lam])
-        XtW = X.T * w
-        xtwx = XtW @ X
-        try:
-            proj = np.linalg.solve(xtwx, XtW)
-        except np.linalg.LinAlgError:
-            proj = np.linalg.pinv(xtwx) @ XtW
-        beta = proj @ vals
-        val0 = float(beta[0])
-        se0 = float(math.sqrt(float(np.sum((proj[0] ** 2) * (ses**2))))) if np.any(ses > 0) else 0.0
-        overhead = float(np.sum(np.abs(proj[0])) ** 2)
+        s00 = float(np.sum(w))
+        s01 = float(np.dot(w, lam))
+        s11 = float(np.dot(w, lam * lam))
+        det = s00 * s11 - s01 * s01
+        if abs(det) > 0.0:
+            w0_lin = (s11 * w - s01 * (w * lam)) / det
+            val0 = float(np.dot(w0_lin, vals))
+        else:
+            X = np.column_stack([np.ones_like(lam), lam])
+            XtW = X.T * w
+            proj = np.linalg.pinv(XtW @ X) @ XtW
+            w0_lin = proj[0]
+            val0 = float(np.dot(w0_lin, vals))
+        se0 = float(math.sqrt(float(np.sum((w0_lin**2) * (ses**2))))) if np.any(ses > 0) else 0.0
+        overhead = float(np.sum(np.abs(w0_lin)) ** 2)
     elif extrapolator == "exponential":
         if np.ptp(lam) < 1e-12:
             raise ValidationError(
                 "Effective scale factors must contain at least 2 distinct values for "
                 "exponential ZNE."
             )
-        # Fit E(lambda) = a + b * exp(-alpha * lambda) via stabilized profile search over alpha > 0
+        # Fit E(lambda) = a + b * exp(-alpha * lambda) via vectorized profile search over alpha > 0
         w = 1.0 / np.maximum(ses * ses, 1e-12)
         w_sum = float(np.sum(w))
-        mean_const = float(np.sum(w * vals) / w_sum)
+        mean_const = float(np.dot(w, vals) / w_sum)
         if np.ptp(vals) < 1e-12:
             w0_const = w / w_sum
             val0 = mean_const
@@ -491,18 +759,27 @@ def mitigate_zne(
             overhead = 1.0
         else:
             # Linear baseline (alpha -> 0+ limit of a + b * exp(-alpha * lam))
-            X_lin = np.column_stack([np.ones_like(lam), lam])
-            XtW_lin = X_lin.T * w
-            xtwx_lin = XtW_lin @ X_lin
-            try:
-                proj_lin = np.linalg.solve(xtwx_lin, XtW_lin)
-            except np.linalg.LinAlgError:
-                proj_lin = np.linalg.pinv(xtwx_lin) @ XtW_lin
-            beta_lin = proj_lin @ vals
-            val_lin = float(beta_lin[0])
-            sse_lin = float(np.sum(w * (vals - X_lin @ beta_lin) ** 2))
-            w0_lin = proj_lin[0]
-            sse_const = float(np.sum(w * (vals - mean_const) ** 2))
+            s01_lin = float(np.dot(w, lam))
+            s11_lin = float(np.dot(w, lam * lam))
+            det_lin = w_sum * s11_lin - s01_lin * s01_lin
+            if abs(det_lin) > 0.0:
+                w0_lin = (s11_lin * w - s01_lin * (w * lam)) / det_lin
+                w1_lin = (-s01_lin * w + w_sum * (w * lam)) / det_lin
+                beta0_lin = float(np.dot(w0_lin, vals))
+                beta1_lin = float(np.dot(w1_lin, vals))
+            else:
+                X_lin = np.column_stack([np.ones_like(lam), lam])
+                XtW_lin = X_lin.T * w
+                proj_lin = np.linalg.pinv(XtW_lin @ X_lin) @ XtW_lin
+                w0_lin = proj_lin[0]
+                beta_lin = proj_lin @ vals
+                beta0_lin = float(beta_lin[0])
+                beta1_lin = float(beta_lin[1])
+            val_lin = beta0_lin
+            resid_lin = vals - (beta0_lin + beta1_lin * lam)
+            sse_lin = float(np.dot(w, resid_lin * resid_lin))
+            resid_const = vals - mean_const
+            sse_const = float(np.dot(w, resid_const * resid_const))
             distinct = len(np.unique(np.round(lam, 12)))
 
             if distinct < 3:
@@ -516,51 +793,67 @@ def mitigate_zne(
                 lam_min = float(np.min(lam))
                 alpha_max = min(2.5, math.log(12.0) / max(lam_min, 1e-6))
                 alphas = np.geomspace(1e-3, max(alpha_max, 2e-3), 120)
-                best_sse = sse_lin
+
+                # Vectorized 2x2 weighted normal equations across all 120 alphas
+                B = np.exp(-alphas[:, None] * lam[None, :])  # (A, m)
+                Bw = B * w[None, :]  # (A, m)
+                s00 = w_sum
+                s01 = np.sum(Bw, axis=1)  # (A,)
+                s11 = np.sum(Bw * B, axis=1)  # (A,)
+
+                # Exact eigenvalues and condition number of symmetric 2x2 PSD matrix [[s00, s01],
+                # [s01, s11]]
+                tr = s00 + s11
+                diff_diag = s00 - s11
+                disc = np.sqrt(diff_diag * diff_diag + 4.0 * s01 * s01)
+                eig_max = 0.5 * (tr + disc)
+                eig_min = 0.5 * (tr - disc)
+                det = s00 * s11 - s01 * s01
+                cond_ok = (eig_min > 0.0) & (eig_max <= 1e10 * eig_min) & (det > 0.0)
+
                 best_val = val_lin
                 best_w0 = w0_lin
-                for alpha in alphas:
-                    basis = np.exp(-alpha * lam)
-                    X = np.column_stack([np.ones_like(lam), basis])
-                    XtW = X.T * w
-                    xtwx = XtW @ X
-                    if np.linalg.cond(xtwx) > 1e10:
-                        continue
-                    try:
-                        proj = np.linalg.solve(xtwx, XtW)
-                    except np.linalg.LinAlgError:
-                        continue
-                    w0 = proj[0] + proj[1]
-                    l1_amp = float(np.sum(np.abs(w0)))
-                    if l1_amp > 20.0:
-                        continue
-                    ab = proj @ vals
-                    resid = vals - (X @ ab)
-                    sse = float(np.sum(w * resid * resid))
-                    if sse_const > 0.0 and sse > 0.5 * sse_const and l1_amp > 4.0:
-                        continue
-                    if sse < best_sse:
-                        best_sse = sse
-                        best_val = float(ab[0] + ab[1])
-                        best_w0 = w0
+                if np.any(cond_ok):
+                    inv_det = np.where(cond_ok, 1.0 / np.where(cond_ok, det, 1.0), 0.0)
+                    proj0 = inv_det[:, None] * (s11[:, None] * w[None, :] - s01[:, None] * Bw)
+                    proj1 = inv_det[:, None] * (-s01[:, None] * w[None, :] + s00 * Bw)
+                    w0_all = proj0 + proj1
+                    l1_amp = np.sum(np.abs(w0_all), axis=1)
+
+                    a_hat = proj0 @ vals
+                    b_hat = proj1 @ vals
+                    resid = vals[None, :] - (a_hat[:, None] + b_hat[:, None] * B)
+                    sse_all = (resid * resid) @ w
+
+                    valid = cond_ok & (l1_amp <= 20.0)
+                    if sse_const > 0.0:
+                        valid &= ~((sse_all > 0.5 * sse_const) & (l1_amp > 4.0))
+                    valid &= sse_all < sse_lin
+
+                    if np.any(valid):
+                        masked_sse = np.where(valid, sse_all, np.inf)
+                        best_idx = int(np.argmin(masked_sse))
+                        best_val = float(a_hat[best_idx] + b_hat[best_idx])
+                        best_w0 = w0_all[best_idx]
+
             val0 = best_val
             se0 = (
                 float(math.sqrt(float(np.sum((best_w0**2) * (ses**2))))) if np.any(ses > 0) else 0.0
             )
             overhead = float(np.sum(np.abs(best_w0)) ** 2)
     elif extrapolator == "richardson":
-        # Barycentric Lagrange weights at lambda = 0: c_j = prod_{k != j} lam_k / (lam_k - lam_j)
+        # Vectorized barycentric Lagrange weights at lambda = 0: c_j = prod_{k != j} lam_k / (lam_k
+        # - lam_j)
         m = len(lam)
-        coeffs = np.ones(m, dtype=np.float64)
-        for j in range(m):
-            for k in range(m):
-                if k != j:
-                    diff = lam[k] - lam[j]
-                    if abs(diff) < 1e-12:
-                        raise ValidationError(
-                            "Effective scale factors must be distinct for Richardson extrapolation."
-                        )
-                    coeffs[j] *= lam[k] / diff
+        diff = lam[:, None] - lam[None, :]  # diff[k, j] = lam[k] - lam[j]
+        diag_mask = np.eye(m, dtype=bool)
+        if np.any(np.abs(diff[~diag_mask]) < 1e-12):
+            raise ValidationError(
+                "Effective scale factors must be distinct for Richardson extrapolation."
+            )
+        diff_safe = np.where(diag_mask, 1.0, diff)
+        ratio = np.where(diag_mask, 1.0, lam[:, None] / diff_safe)
+        coeffs = np.prod(ratio, axis=0)
         val0 = float(np.dot(coeffs, vals))
         se0 = float(math.sqrt(float(np.sum((coeffs**2) * (ses**2)))))
         overhead = float(np.sum(np.abs(coeffs)) ** 2)
@@ -649,7 +942,7 @@ def mitigate_pec(
     """Probabilistic Error Cancellation (PEC) via Sparse Pauli-Lindblad quasi-probability sampling.
 
     Inverts Lambda(rho) = prod_k ((1 + e^{-2 lam_k})/2 I + (1 - e^{-2 lam_k})/2 P_k)
-    via unbiased Monte Carlo with log-space gamma budget guard (ResourceError if gamma >
+    via unbiased Monte Carlo with log-space gamma budget guard (ResourceError if gamma^2 >
     max_overhead).
     """
     if (
@@ -658,6 +951,7 @@ def mitigate_pec(
         or int(num_samples) < 1
     ):
         raise ValidationError("num_samples must be an integer >= 1.")
+    num_samples = int(num_samples)
     if (
         isinstance(max_overhead, bool)
         or not isinstance(max_overhead, (int, float, np.number))
@@ -672,60 +966,115 @@ def mitigate_pec(
     _validate_circuit_ops(circuit, label="mitigate_pec", reject_mid_measure=False)
     rng = np.random.default_rng(seed)
 
-    # Compute exact log(gamma) = 2 * sum_{l, k} lambda_{l, k}
-    op_channels = [noise_model.layer_rates(op) for op in circuit.operations]
-    log_gamma = 2.0 * sum(r for ch in op_channels for (_, _, r) in ch)
-    if log_gamma > math.log(max_overhead) or 2.0 * log_gamma > 700.0:
-        gamma_str = f"{math.exp(log_gamma):.2f}" if log_gamma < 700.0 else f"exp({log_gamma:.2f})"
+    base_ops = circuit.operations
+    op_channels = [noise_model.layer_rates(op) for op in base_ops]
+    flat_op_idx: list[int] = []
+    flat_qubit: list[int] = []
+    flat_axis: list[int] = []
+    flat_rate: list[float] = []
+    for op_idx, ch in enumerate(op_channels):
+        for q, axis, rate in ch:
+            flat_op_idx.append(op_idx)
+            flat_qubit.append(q)
+            flat_axis.append(_PAULI_STR_TO_CODE[axis])
+            flat_rate.append(rate)
+
+    total_channels = len(flat_rate)
+    rates_arr = np.asarray(flat_rate, dtype=np.float64)
+    log_gamma = 2.0 * float(np.sum(rates_arr))
+    if 2.0 * log_gamma > math.log(max_overhead) or 2.0 * log_gamma > 700.0:
+        overhead_str = (
+            f"{math.exp(2.0 * log_gamma):.2f}"
+            if 2.0 * log_gamma < 700.0
+            else f"exp({2.0 * log_gamma:.2f})"
+        )
         raise ResourceError(
-            f"PEC sampling overhead gamma = {gamma_str} exceeds max_overhead="
+            f"PEC sampling overhead gamma^2 = {overhead_str} exceeds max_overhead="
             f"{max_overhead} or float64 precision."
         )
     gamma = math.exp(log_gamma)
 
-    pauli_mul = {
-        ("i", "i"): "i",
-        ("i", "x"): "x",
-        ("i", "y"): "y",
-        ("i", "z"): "z",
-        ("x", "i"): "x",
-        ("x", "x"): "i",
-        ("x", "y"): "z",
-        ("x", "z"): "y",
-        ("y", "i"): "y",
-        ("y", "x"): "z",
-        ("y", "y"): "i",
-        ("y", "z"): "x",
-        ("z", "i"): "z",
-        ("z", "x"): "y",
-        ("z", "y"): "x",
-        ("z", "z"): "i",
-    }
-    sampled_circuits: list[Circuit] = []
-    signs = np.empty(num_samples, dtype=np.float64)
-    for s_idx in range(num_samples):
-        c = Circuit(
-            circuit.num_qubits, num_clbits=circuit.num_clbits, global_phase=circuit.global_phase
+    if total_channels == 0:
+        sampled_circuits = [circuit] * num_samples
+        signs = np.ones(num_samples, dtype=np.float64)
+    else:
+        p_ins = 0.5 * (1.0 - np.exp(-2.0 * rates_arr))
+        # Row-major vectorized uniform draws preserve exact PCG64 stream order
+        draws = rng.random((num_samples, total_channels)) < p_ins[None, :]
+        signs = np.where(np.sum(draws, axis=1) & 1, -1.0, 1.0)
+
+        pauli_ops = {
+            (code, q): Operation(_PAULI_CODES[code], (q,))
+            for code in (1, 2, 3)
+            for q in range(circuit.num_qubits)
+        }
+        base_clean = Circuit(
+            circuit.num_qubits,
+            operations=base_ops,
+            num_clbits=circuit.num_clbits,
+            global_phase=circuit.global_phase,
         )
-        sign = 1.0
-        virtual_indices: set[int] = set()
-        for op, ch in zip(circuit.operations, op_channels, strict=False):
-            c = c.append(op)
-            net_pauli: dict[int, str] = {}
-            for q, axis, rate in ch:
-                # Sample Pauli insertion with probability (1 - e^{-2 rate}) / 2
-                p_ins = 0.5 * (1.0 - math.exp(-2.0 * rate))
-                if rng.random() < p_ins:
-                    net_pauli[q] = pauli_mul[(net_pauli.get(q, "i"), axis)]
-                    sign = -sign
-            for q, axis in net_pauli.items():
-                if axis != "i":
-                    virtual_indices.add(len(c.operations))
-                    c = c.gate(axis, q)
-        if virtual_indices:
-            object.__setattr__(c, "_pec_virtual_op_indices", frozenset(virtual_indices))
-        sampled_circuits.append(c)
-        signs[s_idx] = sign
+        circuit_cache: dict[tuple[tuple[int, int, int], ...], Circuit] = {(): base_clean}
+        sampled_circuits = []
+        n_base_ops = len(base_ops)
+
+        for s_idx in range(num_samples):
+            hits = np.flatnonzero(draws[s_idx])
+            if hits.size == 0:
+                sampled_circuits.append(base_clean)
+                continue
+
+            # Combine multiple Pauli insertions on the same (op_idx, qubit) via XOR
+            # preserving first-seen qubit order per op_idx.
+            per_op: dict[int, dict[int, int]] = {}
+            for h in hits.tolist():
+                oi = flat_op_idx[h]
+                q = flat_qubit[h]
+                code = flat_axis[h]
+                qmap = per_op.get(oi)
+                if qmap is None:
+                    per_op[oi] = {q: code}
+                else:
+                    qmap[q] = qmap.get(q, 0) ^ code
+
+            sig_items: list[tuple[int, int, int]] = []
+            for oi in sorted(per_op):
+                for q, code in per_op[oi].items():
+                    if code != 0:
+                        sig_items.append((oi, q, code))
+            sig = tuple(sig_items)
+            cached_circ = circuit_cache.get(sig)
+            if cached_circ is not None:
+                sampled_circuits.append(cached_circ)
+                continue
+
+            ops_list: list[Operation] = []
+            virtual_indices: set[int] = set()
+            cursor = 0
+            sig_pos = 0
+            n_sig = len(sig)
+            while sig_pos < n_sig:
+                oi = sig[sig_pos][0]
+                ops_list.extend(base_ops[cursor : oi + 1])
+                cursor = oi + 1
+                while sig_pos < n_sig and sig[sig_pos][0] == oi:
+                    _, q, code = sig[sig_pos]
+                    virtual_indices.add(len(ops_list))
+                    ops_list.append(pauli_ops[(code, q)])
+                    sig_pos += 1
+            if cursor < n_base_ops:
+                ops_list.extend(base_ops[cursor:])
+
+            c = Circuit(
+                circuit.num_qubits,
+                operations=tuple(ops_list),
+                num_clbits=circuit.num_clbits,
+                global_phase=circuit.global_phase,
+            )
+            if virtual_indices:
+                object.__setattr__(c, "_pec_virtual_op_indices", frozenset(virtual_indices))
+            circuit_cache[sig] = c
+            sampled_circuits.append(c)
 
     raw_unmit, raw_unmit_se = executor.run_expectation([circuit], observable, shots=shots)
     unmit_vals, _ = _validate_executor_output(raw_unmit, raw_unmit_se, 1, label="mitigate_pec")
@@ -770,12 +1119,14 @@ def mitigate_cdr(
         or int(num_training_circuits) < 3
     ):
         raise ValidationError("num_training_circuits must be an integer >= 3.")
+    num_training_circuits = int(num_training_circuits)
     if (
         isinstance(max_non_clifford, bool)
         or not isinstance(max_non_clifford, (int, np.integer))
         or int(max_non_clifford) < 0
     ):
         raise ValidationError("max_non_clifford must be an integer >= 0.")
+    max_non_clifford = int(max_non_clifford)
     if (
         isinstance(ridge_alpha, bool)
         or not isinstance(ridge_alpha, (int, float, np.number))
@@ -783,6 +1134,7 @@ def mitigate_cdr(
         or float(ridge_alpha) < 0.0
     ):
         raise ValidationError("ridge_alpha must be finite and >= 0.0.")
+    ridge_alpha = float(ridge_alpha)
     circuit = _to_ir(program)
     _validate_mitigation_inputs(circuit, observable, shots, label="mitigate_cdr")
     _validate_circuit_ops(circuit, label="mitigate_cdr", observable=observable)
@@ -790,117 +1142,141 @@ def mitigate_cdr(
 
     # Identify non-Clifford gate indices (parameterized rotations/u/controlled rotations +
     # fixed/multi-qubit non-Clifford gates t/tdg/ch/ccx/cswap/unitary)
-    controlled_param_non_clifford = {"crx", "cry", "crz", "cp"}
-    param_non_clifford = {
-        "rx",
-        "ry",
-        "rz",
-        "p",
-        "rxx",
-        "ryy",
-        "rzz",
-        "u",
-        *controlled_param_non_clifford,
-    }
-    fixed_non_clifford = {"t", "tdg", "ch", "ccx", "cswap", "unitary"}
+    controlled_param_non_clifford = frozenset({"crx", "cry", "crz", "cp"})
+    param_non_clifford = frozenset(
+        {
+            "rx",
+            "ry",
+            "rz",
+            "p",
+            "rxx",
+            "ryy",
+            "rzz",
+            "u",
+            *controlled_param_non_clifford,
+        }
+    )
+    fixed_non_clifford = frozenset({"t", "tdg", "ch", "ccx", "cswap", "unitary"})
+    base_ops = circuit.operations
     non_clifford = [
         i
-        for i, op in enumerate(circuit.operations)
+        for i, op in enumerate(base_ops)
         if op.name in param_non_clifford or op.name in fixed_non_clifford
     ]
+    non_clifford_set = frozenset(non_clifford)
     clifford_t_replacements = ("s", "sdg", "z", "id")
     clifford_1q_replacements = ("s", "sdg", "h", "x", "y", "z", "id")
     clifford_2q_replacements = ("cx", "cz", "cy", "swap")
 
-    train_circuits: list[Circuit] = []
+    # Pre-evaluate parameterized gate angles and 3q Clifford templates once
+    pre_angles: dict[int, tuple[float, list[int]]] = {}
+    pre_3q_templates: dict[int, tuple[tuple[Operation, Operation], ...]] = {}
+    for i in non_clifford:
+        op = base_ops[i]
+        if op.name in {"ccx", "cswap"}:
+            q0, q1, q2 = op.qubits
+            pre_3q_templates[i] = (
+                (Operation("cx", (q0, q2)), Operation("cx", (q1, q2))),
+                (Operation("cz", (q0, q2)), Operation("cz", (q1, q2))),
+                (Operation("cx", (q0, q1)), Operation("cz", (q1, q2))),
+                (Operation("swap", (q1, q2)), Operation("cz", (q0, q1))),
+            )
+        elif op.name in param_non_clifford:
+            step = math.pi if op.name in controlled_param_non_clifford else 0.5 * math.pi
+            k_nears = [
+                int(
+                    round((float(p.evaluate({})) if isinstance(p, Expression) else float(p)) / step)
+                )
+                for p in op.params
+            ]
+            pre_angles[i] = (step, k_nears)
+
+    keep_count = min(max(len(non_clifford) - 1, 0), max_non_clifford)
+    eval_train_circuits: list[Circuit] = []
+    exact_train_circuits: list[Circuit] = []
+    skip_effect_names = {"barrier", "measure"}
+
     for _ in range(num_training_circuits):
-        # Always replace at least one non-Clifford gate when present so training circuits
-        # are never exact clones of the target circuit.
-        keep_count = min(max(len(non_clifford) - 1, 0), max_non_clifford)
         keep_set = (
             set(rng.choice(non_clifford, size=keep_count, replace=False).tolist())
             if keep_count > 0
             else set()
         )
-        ops_new: list[Operation] = []
-        for i, op in enumerate(circuit.operations):
-            if i in non_clifford and i not in keep_set:
+        ops_eval: list[Operation] = []
+        ops_exact: list[Operation] = []
+        for i, op in enumerate(base_ops):
+            if i in non_clifford_set and i not in keep_set:
                 if op.name in {"t", "tdg"}:
-                    cliff_name = clifford_t_replacements[int(rng.integers(0, 4))]
-                    ops_new.append(Operation(cliff_name, op.qubits))
+                    new_op = Operation(clifford_t_replacements[int(rng.integers(0, 4))], op.qubits)
+                    ops_eval.append(new_op)
+                    ops_exact.append(new_op)
                 elif op.name == "ch":
-                    cliff_name = clifford_2q_replacements[
-                        int(rng.integers(0, len(clifford_2q_replacements)))
-                    ]
-                    ops_new.append(Operation(cliff_name, op.qubits))
+                    new_op = Operation(clifford_2q_replacements[int(rng.integers(0, 4))], op.qubits)
+                    ops_eval.append(new_op)
+                    ops_exact.append(new_op)
                 elif op.name in {"ccx", "cswap"}:
-                    q0, q1, q2 = op.qubits
-                    templates = (
-                        (Operation("cx", (q0, q2)), Operation("cx", (q1, q2))),
-                        (Operation("cz", (q0, q2)), Operation("cz", (q1, q2))),
-                        (Operation("cx", (q0, q1)), Operation("cz", (q1, q2))),
-                        (Operation("swap", (q1, q2)), Operation("cz", (q0, q1))),
-                    )
-                    ops_new.extend(templates[int(rng.integers(0, len(templates)))])
+                    tmpl = pre_3q_templates[i][int(rng.integers(0, 4))]
+                    ops_eval.extend(tmpl)
+                    ops_exact.extend(tmpl)
                 elif op.name == "unitary":
-                    if len(op.qubits) == 1:
-                        cliff_name = clifford_1q_replacements[
-                            int(rng.integers(0, len(clifford_1q_replacements)))
-                        ]
-                        ops_new.append(Operation(cliff_name, op.qubits))
-                    elif len(op.qubits) == 2:
-                        cliff_name = clifford_2q_replacements[
-                            int(rng.integers(0, len(clifford_2q_replacements)))
-                        ]
-                        ops_new.append(Operation(cliff_name, op.qubits))
+                    nq = len(op.qubits)
+                    if nq == 1:
+                        new_op = Operation(
+                            clifford_1q_replacements[int(rng.integers(0, 7))], op.qubits
+                        )
+                        ops_eval.append(new_op)
+                        ops_exact.append(new_op)
+                    elif nq == 2:
+                        new_op = Operation(
+                            clifford_2q_replacements[int(rng.integers(0, 4))], op.qubits
+                        )
+                        ops_eval.append(new_op)
+                        ops_exact.append(new_op)
                     else:
                         for q in op.qubits:
-                            cliff_name = clifford_1q_replacements[
-                                int(rng.integers(0, len(clifford_1q_replacements)))
-                            ]
-                            ops_new.append(Operation(cliff_name, (q,)))
-                        for j in range(len(op.qubits) - 1):
-                            cliff_2q = clifford_2q_replacements[int(rng.integers(0, 2))]
-                            ops_new.append(Operation(cliff_2q, (op.qubits[j], op.qubits[j + 1])))
+                            new_op = Operation(
+                                clifford_1q_replacements[int(rng.integers(0, 7))], (q,)
+                            )
+                            ops_eval.append(new_op)
+                            ops_exact.append(new_op)
+                        for j in range(nq - 1):
+                            new_op = Operation(
+                                clifford_2q_replacements[int(rng.integers(0, 2))],
+                                (op.qubits[j], op.qubits[j + 1]),
+                            )
+                            ops_eval.append(new_op)
+                            ops_exact.append(new_op)
                 else:
-                    # Controlled rotations (crx/cry/crz/cp) are Clifford only at multiples of pi;
-                    # single-qubit and Pauli-product rotations are Clifford at multiples of pi/2.
-                    step = math.pi if op.name in controlled_param_non_clifford else 0.5 * math.pi
+                    step, k_nears = pre_angles[i]
                     snapped_params = []
-                    for p in op.params:
-                        ang = float(p.evaluate({})) if isinstance(p, Expression) else float(p)
-                        k_near = int(round(ang / step))
+                    for k_near in k_nears:
                         if rng.random() < 0.3:
-                            k_near += int(rng.choice([-1, 1]))
+                            k_near = k_near + int(rng.choice([-1, 1]))
                         snapped_params.append(k_near * step)
-                    ops_new.append(Operation(op.name, op.qubits, tuple(snapped_params)))
+                    new_op = Operation(op.name, op.qubits, tuple(snapped_params))
+                    ops_eval.append(new_op)
+                    ops_exact.append(new_op)
             else:
-                ops_new.append(op)
-        train_circuits.append(
-            Circuit(circuit.num_qubits, operations=tuple(ops_new), num_clbits=circuit.num_clbits)
+                if op.name not in skip_effect_names:
+                    ops_eval.append(op)
+                    if op.name not in CHANNEL_GATES:
+                        ops_exact.append(op)
+
+        eval_train_circuits.append(
+            Circuit(circuit.num_qubits, operations=tuple(ops_eval), num_clbits=circuit.num_clbits)
+        )
+        exact_train_circuits.append(
+            Circuit(circuit.num_qubits, operations=tuple(ops_exact), num_clbits=circuit.num_clbits)
         )
 
-    def _strip_effects(circ: Circuit, *, strip_channels: bool) -> Circuit:
-        kept = tuple(
-            op
-            for op in circ.operations
-            if op.name not in {"barrier", "measure"}
-            and (not strip_channels or op.name not in CHANNEL_GATES)
-        )
-        return Circuit(
-            circ.num_qubits,
-            operations=kept,
-            num_clbits=circ.num_clbits,
-            global_phase=circ.global_phase,
-        )
-
-    eval_train_circuits = [_strip_effects(c, strip_channels=False) for c in train_circuits]
-    eval_target_circuit = _strip_effects(circuit, strip_channels=False)
+    eval_target_circuit = Circuit(
+        circuit.num_qubits,
+        operations=tuple(op for op in base_ops if op.name not in skip_effect_names),
+        num_clbits=circuit.num_clbits,
+        global_phase=circuit.global_phase,
+    )
     y_exact = np.array(
-        [
-            float(exact_expectation(_strip_effects(c, strip_channels=True), observable))
-            for c in train_circuits
-        ],
+        [float(exact_expectation(c, observable)) for c in exact_train_circuits],
         dtype=np.float64,
     )
     raw_y_noisy, raw_y_se = executor.run_expectation(eval_train_circuits, observable, shots=shots)
@@ -948,7 +1324,355 @@ def mitigate_cdr(
     )
 
 
+def _project_probability_simplex(v: np.ndarray) -> np.ndarray:
+    """Euclidean projection onto the probability simplex {p >= 0, sum(p) = 1} in O(K log K)."""
+    u = np.sort(v)[::-1]
+    cssv = np.cumsum(u) - 1.0
+    ind = np.arange(1, v.size + 1, dtype=np.float64)
+    cond = u - cssv / ind > 0.0
+    if not np.any(cond):
+        return np.full_like(v, 1.0 / v.size)
+    rho = int(np.flatnonzero(cond)[-1])
+    theta = cssv[rho] / float(rho + 1)
+    return np.maximum(v - theta, 0.0)
+
+
+def _counts_to_bitmasks(
+    counts: Mapping[str, int | float] | tuple[np.ndarray, np.ndarray],
+    n_qubits: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Convert a bitstring counts dict or (bitmasks, counts) pair into integer bitmask arrays."""
+    if isinstance(counts, tuple) and len(counts) == 2:
+        if n_qubits > 64:
+            raise ValidationError("Bitmask fast path supports up to 64 qubits.")
+        raw_src = counts[0]
+        vals = np.asarray(counts[1], dtype=np.float64)
+        if isinstance(raw_src, np.ndarray):
+            raw_bm = raw_src
+            if raw_bm.ndim != 1 or vals.ndim != 1 or raw_bm.shape[0] != vals.shape[0]:
+                raise ValidationError("bitmasks and counts must be 1D arrays of equal length.")
+            if raw_bm.size == 0:
+                raise ValidationError("counts must be non-empty.")
+            if raw_bm.dtype == object:
+                limit = 1 << n_qubits
+                items_bm = raw_bm.tolist()
+                for item in items_bm:
+                    if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                        raise ValidationError("bitmasks must contain integer values.")
+                    if int(item) < 0 or int(item) >= limit:
+                        raise ValidationError(f"bitmasks must be in [0, 2^{n_qubits}).")
+                bitmasks = np.array(items_bm, dtype=np.uint64)
+            else:
+                if raw_bm.dtype == np.bool_ or not np.issubdtype(raw_bm.dtype, np.integer):
+                    raise ValidationError("bitmasks must contain integer values.")
+                if np.issubdtype(raw_bm.dtype, np.signedinteger) and np.any(raw_bm < 0):
+                    raise ValidationError(f"bitmasks must be in [0, 2^{n_qubits}).")
+                bitmasks = raw_bm.astype(np.uint64, copy=False)
+                if n_qubits < 64 and np.any(bitmasks >= np.uint64(1 << n_qubits)):
+                    raise ValidationError(f"bitmasks must be in [0, 2^{n_qubits}).")
+        else:
+            items_bm = list(raw_src)
+            if vals.ndim != 1 or len(items_bm) != vals.shape[0]:
+                raise ValidationError("bitmasks and counts must be 1D arrays of equal length.")
+            if not items_bm:
+                raise ValidationError("counts must be non-empty.")
+            limit = 1 << n_qubits
+            for item in items_bm:
+                if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                    raise ValidationError("bitmasks must contain integer values.")
+                if int(item) < 0 or int(item) >= limit:
+                    raise ValidationError(f"bitmasks must be in [0, 2^{n_qubits}).")
+            bitmasks = np.array(items_bm, dtype=np.uint64)
+        if np.any(vals < 0.0) or not np.isfinite(vals).all():
+            raise ValidationError("counts must contain finite non-negative values.")
+        total = float(np.sum(vals))
+        if total <= 0.0:
+            raise ValidationError("Total counts must be positive.")
+        pos = vals > 0.0
+        if not np.all(pos):
+            bitmasks = bitmasks[pos]
+            vals = vals[pos]
+        uniq_bm, inv = np.unique(bitmasks, return_inverse=True)
+        if uniq_bm.size != bitmasks.size:
+            agg_vals = np.zeros(uniq_bm.size, dtype=np.float64)
+            np.add.at(agg_vals, inv, vals)
+            bitmasks = uniq_bm
+            vals = agg_vals
+        return bitmasks, vals / total, total
+
+    if not isinstance(counts, Mapping) or len(counts) == 0:
+        raise ValidationError("counts must be a non-empty mapping or (bitmasks, counts) tuple.")
+    keys = list(counts.keys())
+    vals = np.fromiter((float(counts[k]) for k in keys), dtype=np.float64, count=len(keys))
+    if np.any(vals < 0.0) or not np.isfinite(vals).all():
+        raise ValidationError("counts must contain finite non-negative values.")
+    total = float(np.sum(vals))
+    if total <= 0.0:
+        raise ValidationError("Total counts must be positive.")
+    if n_qubits <= 64:
+        bitmasks = np.empty(len(keys), dtype=np.uint64)
+        for i, bs in enumerate(keys):
+            if not isinstance(bs, str) or len(bs) != n_qubits:
+                raise ValidationError(f"Expected bitstring of length {n_qubits}, got {bs!r}.")
+            bitmasks[i] = int(bs, 2)
+    else:
+        raise ValidationError("Bitmask fast path supports up to 64 qubits.")
+    return bitmasks, vals / total, total
+
+
+def _extract_bit_matrix(bitmasks: np.ndarray, n_qubits: int) -> np.ndarray:
+    """Return (K, n_qubits) uint8 array of bit values for integer bitmasks (MSB = qubit 0)."""
+    shifts = np.arange(n_qubits - 1, -1, -1, dtype=np.uint64)
+    return ((bitmasks[:, None] >> shifts[None, :]) & np.uint64(1)).astype(np.uint8)
+
+
+class M3ReadoutMitigator:
+    """Matrix-free and subspace-restricted M3 readout error mitigator.
+
+    Operates directly on observed bitstring subspaces (O(K^2) or matrix-free iterative O(K^2)
+    tiled matvecs) and factored O(K * n) tensor-product expectation estimators without ever
+    allocating dense 2^n x 2^n assignment matrices.
+    """
+
+    def __init__(self, cal_matrices: np.ndarray | Sequence[np.ndarray]) -> None:
+        arr = np.asarray(cal_matrices, dtype=np.float64)
+        if arr.ndim != 3 or arr.shape[1:] != (2, 2):
+            raise ValidationError("cal_matrices must have shape (n_qubits, 2, 2).")
+        if not np.isfinite(arr).all() or np.any(arr < 0.0):
+            raise ValidationError("cal_matrices must contain finite non-negative probabilities.")
+        col_sums = np.sum(arr, axis=1)
+        if not np.allclose(col_sums, 1.0, atol=1e-6):
+            raise ValidationError("Each column of cal_matrices[q] must sum to 1.")
+        dets = arr[:, 0, 0] * arr[:, 1, 1] - arr[:, 0, 1] * arr[:, 1, 0]
+        if np.any(np.abs(dets) < 1e-12):
+            raise ValidationError("Each 2x2 calibration matrix must be non-singular.")
+        self.cal_matrices = arr
+        self.num_qubits = int(arr.shape[0])
+        # Analytic 2x2 inverses for tensor-product expectation & factored solves
+        inv = np.empty_like(arr)
+        inv[:, 0, 0] = arr[:, 1, 1] / dets
+        inv[:, 0, 1] = -arr[:, 0, 1] / dets
+        inv[:, 1, 0] = -arr[:, 1, 0] / dets
+        inv[:, 1, 1] = arr[:, 0, 0] / dets
+        self.inv_cal_matrices = inv
+        # Precomputed Z-parity weights: w[q, m] = (A_q^{-1})[0, m] - (A_q^{-1})[1, m]
+        self._z_weights = inv[:, 0, :] - inv[:, 1, :]
+
+    def _build_reduced_matrix(self, bits: np.ndarray) -> np.ndarray:
+        """Build K x K reduced assignment matrix M_red[i, j] = prod_q A_q[bits[i, q],
+        bits[j, q]].
+        """
+        k = bits.shape[0]
+        mat = np.ones((k, k), dtype=np.float64)
+        for q in range(self.num_qubits):
+            bq = bits[:, q]
+            mat *= self.cal_matrices[q][bq[:, None], bq[None, :]]
+        return mat
+
+    def apply(
+        self,
+        counts: Mapping[str, int | float] | tuple[np.ndarray, np.ndarray],
+        *,
+        method: Literal["auto", "direct", "iterative"] = "auto",
+        tol: float = 1e-10,
+        max_iter: int = 200,
+        project_simplex: bool = False,
+        return_bitmasks: bool = False,
+    ) -> dict[str, float] | tuple[np.ndarray, np.ndarray]:
+        """Mitigate readout errors on the observed bitstring subspace."""
+        if method not in ("auto", "direct", "iterative"):
+            raise ValidationError("method must be 'auto', 'direct', or 'iterative'.")
+        bitmasks, probs_raw, _ = _counts_to_bitmasks(counts, self.num_qubits)
+        k = bitmasks.size
+        bits = _extract_bit_matrix(bitmasks, self.num_qubits)
+        use_iterative = method == "iterative" or (method == "auto" and k > 512)
+
+        if not use_iterative:
+            m_red = self._build_reduced_matrix(bits)
+            try:
+                probs_mit = np.linalg.solve(m_red, probs_raw)
+            except np.linalg.LinAlgError:
+                probs_mit = np.linalg.lstsq(m_red, probs_raw, rcond=None)[0]
+        else:
+            from scipy.sparse.linalg import LinearOperator, bicgstab
+
+            cal = self.cal_matrices
+            nq = self.num_qubits
+            # Diagonal entries of M_red for Jacobi preconditioning: prod_q A_q[b_iq, b_iq]
+            diag = np.ones(k, dtype=np.float64)
+            for q in range(nq):
+                bq = bits[:, q]
+                diag *= cal[q][bq, bq]
+            inv_diag = 1.0 / np.where(np.abs(diag) > 1e-15, diag, 1.0)
+            tile_size = min(256, k)
+
+            def _matvec(vec: np.ndarray) -> np.ndarray:
+                out = np.empty(k, dtype=np.float64)
+                for start in range(0, k, tile_size):
+                    end = min(start + tile_size, k)
+                    block = np.ones((end - start, k), dtype=np.float64)
+                    for q in range(nq):
+                        bq = bits[:, q]
+                        block *= cal[q][bq[start:end, None], bq[None, :]]
+                    out[start:end] = block @ vec
+                return out
+
+            linop = LinearOperator((k, k), matvec=_matvec, dtype=np.float64)
+            precond = LinearOperator((k, k), matvec=lambda v: inv_diag * v, dtype=np.float64)
+            probs_mit, info = bicgstab(
+                linop,
+                probs_raw,
+                x0=probs_raw,
+                M=precond,
+                rtol=tol,
+                atol=tol,
+                maxiter=max_iter,
+            )
+            if info != 0:
+                m_red = self._build_reduced_matrix(bits)
+                probs_mit = np.linalg.lstsq(m_red, probs_raw, rcond=None)[0]
+
+        if project_simplex:
+            probs_mit = _project_probability_simplex(probs_mit)
+
+        if return_bitmasks:
+            return bitmasks, probs_mit
+
+        fmt = f"0{self.num_qubits}b"
+        return {format(int(bm), fmt): float(p) for bm, p in zip(bitmasks, probs_mit, strict=False)}
+
+    def expectation(
+        self,
+        counts: Mapping[str, int | float] | tuple[np.ndarray, np.ndarray],
+        observable: PauliString | Hamiltonian,
+    ) -> float:
+        """Exact tensor-product readout-mitigated expectation for diagonal I/Z observables in
+        O(K * |support|) time without forming any 2^n x 2^n matrix.
+        """
+        if not _is_diagonal_observable(observable):
+            raise ValidationError(
+                "M3ReadoutMitigator.expectation requires a diagonal (I/Z) observable."
+            )
+        terms = (observable,) if isinstance(observable, PauliString) else observable.terms
+        for term in terms:
+            if len(term.paulis) != self.num_qubits:
+                raise ValidationError(
+                    f"Observable length {len(term.paulis)} != num_qubits={self.num_qubits}."
+                )
+        bitmasks, probs_raw, _ = _counts_to_bitmasks(counts, self.num_qubits)
+        bits = _extract_bit_matrix(bitmasks, self.num_qubits)
+        total = 0.0
+        for term in terms:
+            coeff = float(np.real(term.coefficient))
+            if coeff == 0.0:
+                continue
+            term_weights = np.ones(bitmasks.size, dtype=np.float64)
+            for q, ch in enumerate(term.paulis):
+                if ch == "Z":
+                    term_weights *= self._z_weights[q, bits[:, q]]
+            total += coeff * float(np.dot(probs_raw, term_weights))
+        return total
+
+
+def mitigate_readout_m3(
+    counts: Mapping[str, int | float] | tuple[np.ndarray, np.ndarray],
+    cal_matrices: np.ndarray | Sequence[np.ndarray],
+    *,
+    method: Literal["auto", "direct", "iterative"] = "auto",
+    tol: float = 1e-10,
+    max_iter: int = 200,
+    project_simplex: bool = False,
+    return_bitmasks: bool = False,
+) -> dict[str, float] | tuple[np.ndarray, np.ndarray]:
+    """Matrix-free M3 readout mitigation on observed bitstring counts."""
+    mitigator = M3ReadoutMitigator(cal_matrices)
+    return mitigator.apply(
+        counts,
+        method=method,
+        tol=tol,
+        max_iter=max_iter,
+        project_simplex=project_simplex,
+        return_bitmasks=return_bitmasks,
+    )
+
+
+def pauli_twirl_circuit(
+    program: Any,
+    *,
+    num_samples: int = 16,
+    seed: int | None = None,
+) -> list[Circuit]:
+    """Vectorized Pauli twirling of 2-qubit Clifford entanglers (cx, cz, cy, swap)."""
+    if (
+        isinstance(num_samples, bool)
+        or not isinstance(num_samples, (int, np.integer))
+        or int(num_samples) < 1
+    ):
+        raise ValidationError("num_samples must be an integer >= 1.")
+    num_samples = int(num_samples)
+    circuit = _to_ir(program)
+    _validate_circuit_ops(circuit, label="pauli_twirl_circuit", reject_mid_measure=False)
+
+    base_ops = circuit.operations
+    twirl_positions = [i for i, op in enumerate(base_ops) if op.name in _TWIRL_TABLES]
+    n_twirl = len(twirl_positions)
+    if n_twirl == 0:
+        return [circuit] * num_samples
+
+    rng = np.random.default_rng(seed)
+    # Vectorized sampling of (p0, p1) in {0, 1, 2, 3} for all samples and all entanglers
+    pre_codes = rng.integers(0, 4, size=(num_samples, n_twirl, 2), dtype=np.int8)
+    post_codes = np.empty_like(pre_codes)
+    for j, pos in enumerate(twirl_positions):
+        tbl = _TWIRL_TABLES[base_ops[pos].name]
+        post_codes[:, j, :] = tbl[pre_codes[:, j, 0], pre_codes[:, j, 1]]
+
+    pauli_ops = {
+        (code, q): Operation(_PAULI_CODES[code], (q,))
+        for code in (1, 2, 3)
+        for q in range(circuit.num_qubits)
+    }
+    n_base = len(base_ops)
+    twirled: list[Circuit] = []
+    for s_idx in range(num_samples):
+        ops_list: list[Operation] = []
+        cursor = 0
+        pre_s = pre_codes[s_idx]
+        post_s = post_codes[s_idx]
+        for j, pos in enumerate(twirl_positions):
+            if pos > cursor:
+                ops_list.extend(base_ops[cursor:pos])
+            ent_op = base_ops[pos]
+            q0, q1 = ent_op.qubits
+            p0 = int(pre_s[j, 0])
+            p1 = int(pre_s[j, 1])
+            if p0 != 0:
+                ops_list.append(pauli_ops[(p0, q0)])
+            if p1 != 0:
+                ops_list.append(pauli_ops[(p1, q1)])
+            ops_list.append(ent_op)
+            r0 = int(post_s[j, 0])
+            r1 = int(post_s[j, 1])
+            if r0 != 0:
+                ops_list.append(pauli_ops[(r0, q0)])
+            if r1 != 0:
+                ops_list.append(pauli_ops[(r1, q1)])
+            cursor = pos + 1
+        if cursor < n_base:
+            ops_list.extend(base_ops[cursor:])
+        twirled.append(
+            Circuit(
+                circuit.num_qubits,
+                operations=tuple(ops_list),
+                num_clbits=circuit.num_clbits,
+                global_phase=circuit.global_phase,
+            )
+        )
+    return twirled
+
+
 __all__ = [
+    "M3ReadoutMitigator",
     "MitigationExecutor",
     "MitigationResult",
     "NoisyDensityExecutor",
@@ -956,5 +1680,7 @@ __all__ = [
     "fold_circuit_unitary",
     "mitigate_cdr",
     "mitigate_pec",
+    "mitigate_readout_m3",
     "mitigate_zne",
+    "pauli_twirl_circuit",
 ]

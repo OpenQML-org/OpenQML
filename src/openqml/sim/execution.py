@@ -8,17 +8,25 @@ so zero local expectations retain their correct derivatives.
 
 import json
 import math
+import weakref
+from bisect import bisect_left
 from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
+from heapq import heapify, heappop, heappush
+
+import numpy as np
 
 from ..compute._program import lower_program
 from ..compute.kernel import memory_budget
 from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError, conversion_error
+from ..ir._clifford import CLIFFORD_GATES
 from ..ir.compiler import _check_circuit_limits, circuit_stats
-from ..ir.core import Circuit, integer
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.core import CHANNEL_GATES, Circuit, integer
+from ..ir.observables import Hamiltonian, PauliString, _masks
 from ..ir.parameters import Parameter, real
 from ..runtime._scheduling import _evaluate_dense, _schedule_dense
+from . import dense as _dense_mod
 from .pauli import (
     _UNARY,
     PauliPlan,
@@ -28,7 +36,1036 @@ from .pauli import (
     _evaluate_program,
     _prepare_bindings,
 )
-from .readout import _causal_cone
+from .readout import _causal_cone  # noqa: F401
+
+_DEFAULT_EVALUATE_PROGRAM = _evaluate_program
+_DEFAULT_EXPECTATION_FROM_STATE = _dense_mod._expectation_from_state
+_DEFAULT_APPLY_MATRIX = _dense_mod._apply_matrix
+
+_PARITY_LUT = np.array([bin(i).count("1") & 1 for i in range(256)], dtype=np.uint8)
+_UNARY_NP = {
+    "sin": np.sin,
+    "cos": np.cos,
+    "tan": np.tan,
+    "exp": np.exp,
+    "log": np.log,
+    "sqrt": np.sqrt,
+}
+_MEASUREMENT_GATES = frozenset({"measure", "reset"})
+_MAX_PRECOMPUTED_WEIGHT_ENTRIES = 2_000_000
+_MAX_PRECOMPUTED_OFF_ENTRIES = 1_000_000
+_MAX_PRECOMPUTED_QUBITS = 13
+_MAX_UNION_QUBITS = 16
+_PLAN_EVAL_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _get_plan_cache(plan: "ExpectationPlan") -> dict:
+    cache = _PLAN_EVAL_CACHE.get(plan)
+    if cache is None:
+        cache = {}
+        _PLAN_EVAL_CACHE[plan] = cache
+    return cache
+
+
+@dataclass(frozen=True, eq=False)
+class CircuitAnalysis:
+    """Single-pass structural summary and wire-operation index for a circuit."""
+
+    num_qubits: int
+    num_operations: int
+    operations: tuple
+    op_qubits: tuple[tuple[int, ...], ...]
+    op_arity: tuple[int, ...]
+    op_is_barrier: tuple[bool, ...]
+    wire_positions: tuple[tuple[int, ...], ...]
+    active_wire_count: int
+    max_arity: int
+    gate_weight_sum: int
+    first_opaque_multiq: int | None
+    has_noise: bool
+    has_measurement: bool
+    is_clifford: bool
+    is_parameterized: bool
+    has_entanglement: bool
+    num_barriers: int
+    num_two_qubit_gates: int
+
+
+def analyze_circuit(circuit: Circuit) -> CircuitAnalysis:
+    """Inspect a circuit in a single pass and build cached routing metadata."""
+    ops = circuit.operations
+    num_qubits = circuit.num_qubits
+    n_ops = len(ops)
+    wire_lists: list[list[int]] = [[] for _ in range(num_qubits)]
+    op_qubits: list[tuple[int, ...]] = [()] * n_ops
+    op_arity: list[int] = [0] * n_ops
+    op_is_barrier: list[bool] = [False] * n_ops
+
+    max_arity = 1
+    gate_weight_sum = 0
+    first_opaque_multiq: int | None = None
+    has_noise = False
+    has_measurement = False
+    is_clifford = True
+    is_parameterized = False
+    has_entanglement = False
+    num_barriers = 0
+    num_two_qubit_gates = 0
+
+    for idx, op in enumerate(ops):
+        name = op.name
+        qubits = op.qubits
+        arity = len(qubits)
+        op_qubits[idx] = qubits
+        op_arity[idx] = arity
+        if arity > max_arity:
+            max_arity = arity
+
+        if name == "barrier":
+            op_is_barrier[idx] = True
+            num_barriers += 1
+            continue
+
+        gate_weight_sum += 1 << arity
+        for wire in qubits:
+            wire_lists[wire].append(idx)
+
+        if arity > 1:
+            has_entanglement = True
+            if arity == 2:
+                num_two_qubit_gates += 1
+            if first_opaque_multiq is None and name == "unitary":
+                first_opaque_multiq = idx
+
+        if op.params:
+            is_parameterized = True
+
+        if name in CHANNEL_GATES:
+            has_noise = True
+            is_clifford = False
+        elif name in _MEASUREMENT_GATES or op.clbits:
+            has_measurement = True
+            is_clifford = False
+        elif name not in CLIFFORD_GATES:
+            is_clifford = False
+
+    wire_positions = tuple(tuple(pos) for pos in wire_lists)
+    active_wire_count = sum(1 for pos in wire_positions if pos)
+
+    return CircuitAnalysis(
+        num_qubits=num_qubits,
+        num_operations=n_ops,
+        operations=ops,
+        op_qubits=tuple(op_qubits),
+        op_arity=tuple(op_arity),
+        op_is_barrier=tuple(op_is_barrier),
+        wire_positions=wire_positions,
+        active_wire_count=active_wire_count,
+        max_arity=max_arity,
+        gate_weight_sum=gate_weight_sum,
+        first_opaque_multiq=first_opaque_multiq,
+        has_noise=has_noise,
+        has_measurement=has_measurement,
+        is_clifford=is_clifford,
+        is_parameterized=is_parameterized,
+        has_entanglement=has_entanglement,
+        num_barriers=num_barriers,
+        num_two_qubit_gates=num_two_qubit_gates,
+    )
+
+
+def _indexed_backward_cone(analysis: CircuitAnalysis, support_mask: int) -> tuple[int, ...]:
+    """Compute the backward causal cone using a precomputed per-wire index."""
+    if not support_mask or analysis.active_wire_count == 0:
+        return ()
+
+    wire_positions = analysis.wire_positions
+    op_qubits = analysis.op_qubits
+    op_is_barrier = analysis.op_is_barrier
+    active_wire_count = analysis.active_wire_count
+
+    pending = []
+    live_mask = support_mask
+    rem = support_mask
+    while rem:
+        low = rem & -rem
+        wire = low.bit_length() - 1
+        rem ^= low
+        pos = wire_positions[wire]
+        if pos:
+            slot = len(pos) - 1
+            pending.append((-pos[slot], wire, slot))
+
+    active = len(pending)
+    if active == 0:
+        return ()
+
+    stop = analysis.num_operations
+    rev_indices: list[int] = []
+    heapify(pending)
+    while pending and active < active_wire_count:
+        neg_index, wire, slot = heappop(pending)
+        if slot:
+            prev_slot = slot - 1
+            heappush(pending, (-wire_positions[wire][prev_slot], wire, prev_slot))
+        index = -neg_index
+        if index == stop:
+            continue
+        stop = index
+        rev_indices.append(index)
+        for q in op_qubits[index]:
+            qbit = 1 << q
+            if live_mask & qbit:
+                continue
+            live_mask |= qbit
+            wpos = wire_positions[q]
+            prev = bisect_left(wpos, index) - 1
+            if prev >= 0:
+                heappush(pending, (-wpos[prev], q, prev))
+            active += 1
+
+    if active == active_wire_count:
+        for index in range(stop - 1, -1, -1):
+            if not op_is_barrier[index]:
+                rev_indices.append(index)
+
+    rev_indices.reverse()
+    return tuple(rev_indices)
+
+
+def _components_fast(op_qubits, indices, num_qubits):
+    """Partition active operations into connected wire components."""
+    if not indices:
+        return 0, ()
+
+    parent = list(range(num_qubits))
+    seen_mask = 0
+
+    for index in indices:
+        qubits = op_qubits[index]
+        q0 = qubits[0]
+        seen_mask |= 1 << q0
+        root = q0
+        while parent[root] != root:
+            parent[root] = parent[parent[root]]
+            root = parent[root]
+        for q in qubits[1:]:
+            seen_mask |= 1 << q
+            r = q
+            while parent[r] != r:
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            if r != root:
+                parent[r] = root
+
+    wires: dict[int, list[int]] = {}
+    rem = seen_mask
+    while rem:
+        low = rem & -rem
+        q = low.bit_length() - 1
+        rem ^= low
+        r = q
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        bucket = wires.get(r)
+        if bucket is None:
+            wires[r] = [q]
+        else:
+            bucket.append(q)
+
+    if len(wires) == 1:
+        sole_wires = next(iter(wires.values()))
+        return seen_mask, ((tuple(sole_wires), indices),)
+
+    operations: dict[int, list[int]] = {root: [] for root in wires}
+    for index in indices:
+        r = op_qubits[index][0]
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        operations[r].append(index)
+
+    return seen_mask, tuple((tuple(wires[root]), tuple(operations[root])) for root in wires)
+
+
+def _materialize_ops(ops, qubits, indices):
+    if qubits == tuple(range(len(qubits))):
+        return Circuit(len(qubits), tuple(ops[i] for i in indices))
+    mapping = {q: i for i, q in enumerate(qubits)}
+    operations = []
+    for index in indices:
+        op = ops[index]
+        target = tuple(mapping[q] for q in op.qubits)
+        operations.append(op if target == op.qubits else replace(op, qubits=target))
+    return Circuit(len(qubits), tuple(operations))
+
+
+def _parity_u64(values: np.ndarray) -> np.ndarray:
+    """Compute bitwise popcount parity (0 or 1) for a uint64 array."""
+    x = values ^ (values >> np.uint64(32))
+    x ^= x >> np.uint64(16)
+    x ^= x >> np.uint64(8)
+    return _PARITY_LUT[x & np.uint64(0xFF)]
+
+
+def _parity_u32(values: np.ndarray) -> np.ndarray:
+    """Compute bitwise popcount parity (0 or 1) for a uint32 array."""
+    x = values ^ (values >> np.uint32(16))
+    x ^= x >> np.uint32(8)
+    return _PARITY_LUT[x & np.uint32(0xFF)]
+
+
+def _parity_sign_matrix(
+    basis: np.ndarray, signs: tuple[int, ...], scales: tuple[float, ...] | None = None
+) -> np.ndarray:
+    """Build a (len(basis), len(signs)) float64 sign/weight matrix."""
+    if basis.dtype == np.uint32:
+        sign_arr = np.asarray(signs, dtype=np.uint32)
+        masked = basis[:, None] & sign_arr[None, :]
+        parity = _parity_u32(masked)
+    else:
+        sign_arr = np.asarray(signs, dtype=np.uint64)
+        masked = basis[:, None] & sign_arr[None, :]
+        parity = _parity_u64(masked)
+    weights = np.where(parity, -1.0, 1.0)
+    if scales is not None:
+        weights *= np.asarray(scales, dtype=np.float64)[None, :]
+    return weights
+
+
+def state_probabilities(state, *, normalize: bool = False) -> np.ndarray:
+    """Compute measurement probabilities from a statevector without abs() copies."""
+    arr = np.asarray(state)
+    probs = arr.real * arr.real + arr.imag * arr.imag
+    if normalize:
+        total = np.sum(probs, axis=-1, keepdims=True)
+        probs = probs / total
+    return probs
+
+
+@lru_cache(maxsize=16)
+def _bitstring_table(num_qubits: int) -> tuple[str, ...]:
+    fmt = f"0{num_qubits}b" if num_qubits > 0 else "b"
+    return tuple(format(i, fmt) for i in range(1 << num_qubits))
+
+
+def _format_counts_dict(
+    indices_nz: np.ndarray, counts_nz: np.ndarray, num_qubits: int
+) -> dict[str, int]:
+    if num_qubits <= 12:
+        table = _bitstring_table(num_qubits)
+        return {table[k]: v for k, v in zip(indices_nz.tolist(), counts_nz.tolist(), strict=False)}
+    fmt = f"0{num_qubits}b"
+    return {
+        format(k, fmt): v for k, v in zip(indices_nz.tolist(), counts_nz.tolist(), strict=False)
+    }
+
+
+def sample_statevector(
+    state,
+    shots: int,
+    *,
+    seed=None,
+    num_qubits: int | None = None,
+    return_counts: bool = True,
+):
+    """Vectorized shot sampling with multinomial/inverse-CDF dispatch and bit-packed counting."""
+    shots = integer(shots, "shots", 1)
+    arr = np.asarray(state)
+    if arr.ndim != 1 or arr.size == 0 or (arr.size & (arr.size - 1)) != 0:
+        raise ValidationError("Statevector must be a 1D array of power-of-two length.")
+    width = arr.size.bit_length() - 1
+    if num_qubits is None:
+        num_qubits = width
+    else:
+        num_qubits = integer(num_qubits, "num_qubits", 0)
+        if (1 << num_qubits) != arr.size:
+            raise ValidationError("num_qubits does not match the statevector dimension.")
+
+    probs = arr.real * arr.real + arr.imag * arr.imag
+    total = float(probs.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValidationError("Statevector probabilities must sum to a positive finite value.")
+    if abs(total - 1.0) > 1e-12:
+        probs = probs / total
+
+    rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
+
+    if return_counts and shots >= (arr.size >> 2) and arr.size <= 65536:
+        if arr.size == 1:
+            return {_bitstring_table(num_qubits)[0]: int(shots)}
+        prefix_sum = float(probs[:-1].sum())
+        if prefix_sum <= 1.0:
+            counts_arr = rng.multinomial(shots, probs)
+            nz = np.flatnonzero(counts_arr)
+            return _format_counts_dict(nz, counts_arr[nz], num_qubits)
+        norm_probs = probs / float(probs.sum())
+        if float(norm_probs[:-1].sum()) <= 1.0:
+            counts_arr = rng.multinomial(shots, norm_probs)
+            nz = np.flatnonzero(counts_arr)
+            return _format_counts_dict(nz, counts_arr[nz], num_qubits)
+
+    cdf = np.cumsum(probs)
+    cdf[-1] = 1.0
+    u = rng.random(shots)
+    indices = np.searchsorted(cdf, u, side="right")
+    np.minimum(indices, arr.size - 1, out=indices)
+
+    if not return_counts:
+        return indices
+
+    if arr.size <= 65536:
+        counts_arr = np.bincount(indices, minlength=0)
+        nz = np.flatnonzero(counts_arr)
+        return _format_counts_dict(nz, counts_arr[nz], num_qubits)
+
+    uniq, cnts = np.unique(indices, return_counts=True)
+    return _format_counts_dict(uniq, cnts, num_qubits)
+
+
+@dataclass(frozen=True, eq=False)
+class _OffDiagGroup:
+    flip: int
+    pivot: int
+    even_obs: tuple[int, ...]
+    even_signs: tuple[int, ...]
+    even_scales: tuple[float, ...]
+    odd_obs: tuple[int, ...]
+    odd_signs: tuple[int, ...]
+    odd_scales: tuple[float, ...]
+    idx: np.ndarray | None
+    idx_flip: np.ndarray | None
+    w_even: np.ndarray | None
+    w_odd: np.ndarray | None
+
+
+@dataclass(frozen=True, eq=False)
+class _CompiledPauliReadouts:
+    num_qubits: int
+    count: int
+    identity_obs: tuple[int, ...]
+    diag_obs: tuple[int, ...]
+    diag_signs: tuple[int, ...]
+    w_diag: np.ndarray | None
+    off_groups: tuple[_OffDiagGroup, ...]
+
+
+@lru_cache(maxsize=256)
+def _compile_pauli_readouts(num_qubits: int, paulis: tuple[str, ...]) -> _CompiledPauliReadouts:
+    """Group Pauli strings by flip mask and precompile matrix-free sign tables."""
+    identity_obs: list[int] = []
+    diag_obs: list[int] = []
+    diag_signs: list[int] = []
+    off_map: dict[int, tuple[list[tuple[int, int, float]], list[tuple[int, int, float]]]] = {}
+
+    for idx, word in enumerate(paulis):
+        flip, sign = _masks(word[::-1])
+        if flip == 0:
+            if sign == 0:
+                identity_obs.append(idx)
+            else:
+                diag_obs.append(idx)
+                diag_signs.append(sign)
+        else:
+            y_cnt = word.count("Y")
+            scale = 2.0 * (-1.0 if (y_cnt & 2) else 1.0)
+            bucket = off_map.get(flip)
+            if bucket is None:
+                bucket = ([], [])
+                off_map[flip] = bucket
+            if y_cnt & 1:
+                bucket[1].append((idx, sign, -scale))
+            else:
+                bucket[0].append((idx, sign, scale))
+
+    dim = 1 << num_qubits
+    w_diag: np.ndarray | None = None
+    if (
+        diag_obs
+        and num_qubits <= _MAX_PRECOMPUTED_QUBITS
+        and dim * len(diag_obs) <= _MAX_PRECOMPUTED_WEIGHT_ENTRIES
+    ):
+        basis = np.arange(dim, dtype=np.uint32)
+        w_diag = _parity_sign_matrix(basis, tuple(diag_signs))
+
+    half_dim = dim >> 1
+    half_arange = (
+        np.arange(half_dim, dtype=np.intp)
+        if off_map and num_qubits <= _MAX_PRECOMPUTED_QUBITS
+        else None
+    )
+
+    off_groups: list[_OffDiagGroup] = []
+    for flip, (even_list, odd_list) in off_map.items():
+        pivot = 1 << (flip.bit_length() - 1)
+        even_obs = tuple(item[0] for item in even_list)
+        even_signs = tuple(item[1] for item in even_list)
+        even_scales = tuple(item[2] for item in even_list)
+        odd_obs = tuple(item[0] for item in odd_list)
+        odd_signs = tuple(item[1] for item in odd_list)
+        odd_scales = tuple(item[2] for item in odd_list)
+
+        idx_arr = None
+        idx_flip_arr = None
+        w_even = None
+        w_odd = None
+        total_k = len(even_obs) + len(odd_obs)
+        if half_arange is not None and half_dim * total_k <= _MAX_PRECOMPUTED_OFF_ENTRIES:
+            idx_arr = ((half_arange & -pivot) << 1) | (half_arange & (pivot - 1))
+            idx_flip_arr = idx_arr ^ flip
+            idx_u32 = idx_arr.astype(np.uint32, copy=False)
+            if even_obs:
+                w_even = _parity_sign_matrix(idx_u32, even_signs, even_scales)
+            if odd_obs:
+                w_odd = _parity_sign_matrix(idx_u32, odd_signs, odd_scales)
+
+        off_groups.append(
+            _OffDiagGroup(
+                flip=flip,
+                pivot=pivot,
+                even_obs=even_obs,
+                even_signs=even_signs,
+                even_scales=even_scales,
+                odd_obs=odd_obs,
+                odd_signs=odd_signs,
+                odd_scales=odd_scales,
+                idx=idx_arr,
+                idx_flip=idx_flip_arr,
+                w_even=w_even,
+                w_odd=w_odd,
+            )
+        )
+
+    return _CompiledPauliReadouts(
+        num_qubits=num_qubits,
+        count=len(paulis),
+        identity_obs=tuple(identity_obs),
+        diag_obs=tuple(diag_obs),
+        diag_signs=tuple(diag_signs),
+        w_diag=w_diag,
+        off_groups=tuple(off_groups),
+    )
+
+
+def _evaluate_paulis_from_state_numpy(
+    state: np.ndarray, compiled: _CompiledPauliReadouts
+) -> np.ndarray:
+    """Evaluate a compiled batch of Pauli strings on a shared NumPy statevector."""
+    batch_shape = state.shape[:-1]
+    out = np.empty(batch_shape + (compiled.count,), dtype=np.float64)
+    if state.size == 0 or compiled.count == 0:
+        return out
+
+    dim = state.shape[-1]
+    rows = max(1, math.prod(batch_shape))
+
+    if compiled.identity_obs or compiled.diag_obs:
+        if compiled.w_diag is not None:
+            probs = state.real * state.real + state.imag * state.imag
+            if compiled.identity_obs:
+                norm = np.sum(probs, axis=-1)
+                for o_idx in compiled.identity_obs:
+                    out[..., o_idx] = norm
+            diag_vals = np.matmul(probs, compiled.w_diag)
+            if len(compiled.diag_obs) == compiled.count:
+                out[...] = diag_vals
+            else:
+                out[..., list(compiled.diag_obs)] = diag_vals
+        elif compiled.diag_obs:
+            tile = max(1, min(dim, (1 << 18) // (16 * rows + 8 * len(compiled.diag_obs) + 32)))
+            diag_acc = np.zeros(batch_shape + (len(compiled.diag_obs),), dtype=np.float64)
+            norm_acc = np.zeros(batch_shape, dtype=np.float64) if compiled.identity_obs else None
+            sign_arr = np.asarray(compiled.diag_signs, dtype=np.uint64)
+            for start in range(0, dim, tile):
+                end = min(dim, start + tile)
+                s = state[..., start:end]
+                probs = s.real * s.real + s.imag * s.imag
+                if norm_acc is not None:
+                    norm_acc += np.sum(probs, axis=-1)
+                basis = np.arange(start, end, dtype=np.uint64)
+                parity = _parity_u64(basis[:, None] & sign_arr[None, :])
+                w_tile = np.where(parity, -1.0, 1.0)
+                diag_acc += np.matmul(probs, w_tile)
+            if norm_acc is not None:
+                for o_idx in compiled.identity_obs:
+                    out[..., o_idx] = norm_acc
+            out[..., list(compiled.diag_obs)] = diag_acc
+        else:
+            probs = state.real * state.real + state.imag * state.imag
+            norm = np.sum(probs, axis=-1)
+            for o_idx in compiled.identity_obs:
+                out[..., o_idx] = norm
+
+    half_dim = dim >> 1
+    for grp in compiled.off_groups:
+        if grp.idx is not None:
+            prod = np.conj(state[..., grp.idx_flip]) * state[..., grp.idx]
+            if grp.w_even is not None:
+                out[..., list(grp.even_obs)] = np.matmul(prod.real, grp.w_even)
+            if grp.w_odd is not None:
+                out[..., list(grp.odd_obs)] = np.matmul(prod.imag, grp.w_odd)
+        else:
+            k_even = len(grp.even_obs)
+            k_odd = len(grp.odd_obs)
+            tile = max(1, min(half_dim, (1 << 18) // (32 * rows + 8 * (k_even + k_odd) + 48)))
+            even_acc = np.zeros(batch_shape + (k_even,), dtype=np.float64) if k_even else None
+            odd_acc = np.zeros(batch_shape + (k_odd,), dtype=np.float64) if k_odd else None
+            pivot = grp.pivot
+            flip = grp.flip
+            even_signs_u64 = np.asarray(grp.even_signs, dtype=np.uint64) if k_even else None
+            even_scales = np.asarray(grp.even_scales, dtype=np.float64) if k_even else None
+            odd_signs_u64 = np.asarray(grp.odd_signs, dtype=np.uint64) if k_odd else None
+            odd_scales = np.asarray(grp.odd_scales, dtype=np.float64) if k_odd else None
+            for start in range(0, half_dim, tile):
+                end = min(half_dim, start + tile)
+                half = np.arange(start, end, dtype=np.int64)
+                idx = ((half & -pivot) << 1) | (half & (pivot - 1))
+                prod = np.conj(state[..., idx ^ flip]) * state[..., idx]
+                idx_u64 = idx.astype(np.uint64, copy=False)
+                if even_acc is not None:
+                    parity = _parity_u64(idx_u64[:, None] & even_signs_u64[None, :])
+                    w_e = np.where(parity, -1.0, 1.0) * even_scales[None, :]
+                    even_acc += np.matmul(prod.real, w_e)
+                if odd_acc is not None:
+                    parity = _parity_u64(idx_u64[:, None] & odd_signs_u64[None, :])
+                    w_o = np.where(parity, -1.0, 1.0) * odd_scales[None, :]
+                    odd_acc += np.matmul(prod.imag, w_o)
+            if even_acc is not None:
+                out[..., list(grp.even_obs)] = even_acc
+            if odd_acc is not None:
+                out[..., list(grp.odd_obs)] = odd_acc
+
+    return out
+
+
+def evaluate_pauli_expectations(state, observables, num_qubits: int | None = None) -> np.ndarray:
+    """Evaluate multiple PauliString or Hamiltonian observables on one shared statevector."""
+    arr = np.asarray(state)
+    if arr.ndim < 1 or arr.shape[-1] == 0 or (arr.shape[-1] & (arr.shape[-1] - 1)) != 0:
+        raise ValidationError("Statevector last axis must have power-of-two length.")
+    width = arr.shape[-1].bit_length() - 1
+    if num_qubits is None:
+        num_qubits = width
+    else:
+        num_qubits = integer(num_qubits, "num_qubits", 0)
+        if (1 << num_qubits) != arr.shape[-1]:
+            raise ValidationError("num_qubits does not match the statevector dimension.")
+
+    obs_list = tuple(observables)
+    if not obs_list:
+        return np.empty(arr.shape[:-1] + (0,), dtype=np.float64)
+
+    unique_paulis: dict[str, int] = {}
+    contractions: list[list[tuple[int, float]]] = []
+    for ob in obs_list:
+        if isinstance(ob, str):
+            ob = PauliString(ob)
+        terms = ob.terms if isinstance(ob, Hamiltonian) else (ob,)
+        items: list[tuple[int, float]] = []
+        for term in terms:
+            if not isinstance(term, PauliString) or len(term.paulis) != num_qubits:
+                raise ValidationError("Observable width must match the statevector.")
+            if term.coefficient:
+                slot = unique_paulis.setdefault(term.paulis, len(unique_paulis))
+                items.append((slot, float(term.coefficient)))
+        contractions.append(items)
+
+    if not unique_paulis:
+        return np.zeros(arr.shape[:-1] + (len(obs_list),), dtype=np.float64)
+
+    compiled = _compile_pauli_readouts(num_qubits, tuple(unique_paulis))
+    raw = _evaluate_paulis_from_state_numpy(arr, compiled)
+
+    # Fast path: 1-to-1 unit-coefficient PauliStrings
+    if len(obs_list) == len(unique_paulis) and all(
+        len(c) == 1 and c[0][0] == i and c[0][1] == 1.0 for i, c in enumerate(contractions)
+    ):
+        return raw
+
+    out = np.zeros(arr.shape[:-1] + (len(obs_list),), dtype=np.float64)
+    for out_idx, items in enumerate(contractions):
+        if len(items) == 1:
+            slot, coeff = items[0]
+            out[..., out_idx] = raw[..., slot] * coeff if coeff != 1.0 else raw[..., slot]
+        elif items:
+            slots = [s for s, _ in items]
+            coeffs = np.asarray([c for _, c in items], dtype=np.float64)
+            out[..., out_idx] = np.matmul(raw[..., slots], coeffs)
+    return out
+
+
+# Opcodes for compiled NumPy scalar/vectorized program evaluation
+_OP_CONST = 0
+_OP_PARAM = 1
+_OP_FACTOR = 2
+_OP_UNARY = 3
+_OP_MUL = 4
+_OP_DIV = 5
+_OP_POW = 6
+_OP_ADD = 7
+
+
+@dataclass(frozen=True, eq=False)
+class _CompiledNumpyProgram:
+    registers: int
+    roots: tuple[int, ...]
+    instructions: tuple
+
+
+@dataclass(frozen=True, eq=False)
+class _LinearOutputPlan:
+    used_factors: tuple[int, ...]
+    const_offsets: np.ndarray
+    weights: np.ndarray  # shape (len(used_factors), len(roots))
+    single_output: bool
+
+
+def _compile_numpy_program(program) -> _CompiledNumpyProgram:
+    insts = []
+    for name, target, args, dead in program.instructions:
+        if name == "const":
+            insts.append((_OP_CONST, target, np.float64(args[0]), None, dead))
+        elif name == "param":
+            insts.append((_OP_PARAM, target, args[0], None, dead))
+        elif name == "factor":
+            insts.append((_OP_FACTOR, target, args[0], None, dead))
+        elif name in _UNARY:
+            insts.append((_OP_UNARY, target, _UNARY_NP[name], args[0], dead))
+        elif name == "mul":
+            insts.append((_OP_MUL, target, args[0], args[1], dead))
+        elif name == "div":
+            insts.append((_OP_DIV, target, args[0], args[1], dead))
+        elif name == "pow":
+            insts.append((_OP_POW, target, args[0], args[1], dead))
+        else:
+            insts.append((_OP_ADD, target, args[0], args[1], dead))
+    return _CompiledNumpyProgram(program.registers, tuple(program.roots), tuple(insts))
+
+
+def _try_compile_linear_output(program) -> _LinearOutputPlan | None:
+    """Detect whether an output contraction program is purely linear in factors."""
+    if not program.roots:
+        return None
+    # Each register maps to (const_val: float, coeffs: dict[int, float])
+    regs: list[tuple[float, dict[int, float]] | None] = [None] * program.registers
+    for name, target, args, dead in program.instructions:
+        if name == "const":
+            regs[target] = (float(args[0]), {})
+        elif name == "factor":
+            regs[target] = (0.0, {int(args[0]): 1.0})
+        elif name == "add":
+            c0, m0 = regs[args[0]]
+            c1, m1 = regs[args[1]]
+            merged = dict(m0)
+            for k, v in m1.items():
+                nv = merged.get(k, 0.0) + v
+                if nv == 0.0:
+                    merged.pop(k, None)
+                else:
+                    merged[k] = nv
+            regs[target] = (c0 + c1, merged)
+        elif name == "mul":
+            c0, m0 = regs[args[0]]
+            c1, m1 = regs[args[1]]
+            if m0 and m1:
+                return None
+            if not m0:
+                scale = c0
+                regs[target] = (
+                    c0 * c1,
+                    {k: v * scale for k, v in m1.items()} if scale != 0.0 else {},
+                )
+            else:
+                scale = c1
+                regs[target] = (
+                    c0 * c1,
+                    {k: v * scale for k, v in m0.items()} if scale != 0.0 else {},
+                )
+        else:
+            return None
+        for slot in dead:
+            regs[slot] = None
+
+    used_map: dict[int, int] = {}
+    root_entries = []
+    for root in program.roots:
+        c_val, m_val = regs[root]
+        root_entries.append((c_val, m_val))
+        for f_idx in m_val:
+            if f_idx not in used_map:
+                used_map[f_idx] = len(used_map)
+
+    n_factors = len(used_map)
+    n_roots = len(root_entries)
+    if n_factors * n_roots > 1_000_000:
+        return None
+
+    const_offsets = np.array([c for c, _ in root_entries], dtype=np.float64)
+    weights = np.zeros((n_factors, n_roots), dtype=np.float64)
+    for r_idx, (_, m_val) in enumerate(root_entries):
+        for f_idx, coeff in m_val.items():
+            weights[used_map[f_idx], r_idx] = coeff
+
+    return _LinearOutputPlan(
+        used_factors=tuple(used_map),
+        const_offsets=const_offsets,
+        weights=weights,
+        single_output=(n_roots == 1),
+    )
+
+
+def _eval_compiled_numpy_program(
+    compiled: _CompiledNumpyProgram, local, shape, factors=()
+) -> np.ndarray:
+    values = [None] * compiled.registers
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for opcode, target, a0, a1, dead in compiled.instructions:
+            if opcode == _OP_CONST:
+                val = a0
+            elif opcode == _OP_PARAM:
+                val = local[a0]
+            elif opcode == _OP_FACTOR:
+                val = factors[a0]
+            elif opcode == _OP_UNARY:
+                val = a0(values[a1])
+            elif opcode == _OP_MUL:
+                val = values[a0] * values[a1]
+            elif opcode == _OP_ADD:
+                val = values[a0] + values[a1]
+            elif opcode == _OP_DIV:
+                val = values[a0] / values[a1]
+            else:
+                val = values[a0] ** values[a1]
+            values[target] = val
+            for slot in dead:
+                values[slot] = None
+
+    if not shape:
+        result = np.array([float(values[i]) for i in compiled.roots], dtype=np.float64)
+    else:
+        outputs = tuple(np.broadcast_to(values[i], shape) for i in compiled.roots)
+        result = np.stack(outputs, axis=-1)
+    if not np.isfinite(result).all():
+        raise ValidationError("Pauli expectations exceed finite precision.")
+    return result
+
+
+def _eval_linear_output_numpy(linear: _LinearOutputPlan, factors, shape) -> np.ndarray:
+    if not linear.used_factors:
+        result = np.broadcast_to(linear.const_offsets, shape + linear.const_offsets.shape).copy()
+    elif not shape:
+        fvec = np.array([float(factors[f]) for f in linear.used_factors], dtype=np.float64)
+        if linear.single_output:
+            val = float(linear.const_offsets[0] + np.dot(fvec, linear.weights[:, 0]))
+            result = np.array([val], dtype=np.float64)
+        else:
+            result = linear.const_offsets + np.matmul(fvec, linear.weights)
+    else:
+        fmat = np.stack([np.broadcast_to(factors[f], shape) for f in linear.used_factors], axis=-1)
+        result = linear.const_offsets + np.matmul(fmat, linear.weights)
+    if not np.isfinite(result).all():
+        raise ValidationError("Pauli expectations exceed finite precision.")
+    return result
+
+
+@dataclass(frozen=True, eq=False)
+class _UnionDensePlan:
+    circuit: Circuit
+    param_slots: tuple[tuple[str, int], ...]
+    readouts: _CompiledPauliReadouts
+    factor_destinations: tuple[tuple[int, ...], ...]
+    bytes_per_row: int
+
+
+def _build_union_dense_plan(plan: "ExpectationPlan") -> _UnionDensePlan | None:
+    """Build a single shared-state union plan across overlapping dense batches when cheaper."""
+    if len(plan.dense_batches) <= 1:
+        return None
+    dense_groups = [g for g in plan.groups if g.dense_program is not None]
+    if len(dense_groups) <= 1:
+        return None
+
+    union_qubits = tuple(sorted(set().union(*(g.source_qubits for g in dense_groups))))
+    union_width = len(union_qubits)
+    if union_width > _MAX_UNION_QUBITS:
+        return None
+
+    union_ops = tuple(sorted(set().union(*(g.source_operations for g in dense_groups))))
+    src_ops = plan.circuit.operations
+    max_arity = max((len(src_ops[i].qubits) for i in union_ops), default=1)
+    union_gate_work = (1 << union_width) * sum(1 << len(src_ops[i].qubits) for i in union_ops)
+    batches_gate_work = sum(
+        (1 << b.circuit.num_qubits)
+        * len(b.parameter_slots)
+        * sum(1 << len(op.qubits) for op in b.circuit.operations)
+        for b in plan.dense_batches
+    )
+    if union_gate_work >= batches_gate_work:
+        return None
+
+    op_param_slots: dict[int, tuple[int, ...]] = {}
+    for g in dense_groups:
+        pos_map = dict(zip(g.dense_program.names, g.program_indices, strict=True))
+        for src_idx, local_op in zip(
+            g.source_operations, g.dense_program.circuit.operations, strict=True
+        ):
+            if src_idx not in op_param_slots:
+                op_param_slots[src_idx] = tuple(pos_map[p.terms[0][0]] for p in local_op.params)
+
+    wire_map = {q: i for i, q in enumerate(union_qubits)}
+    param_slots: list[tuple[str, int]] = []
+    operations = []
+    for src_idx in union_ops:
+        op = src_ops[src_idx]
+        mapped_qubits = tuple(wire_map[q] for q in op.qubits)
+        slots = op_param_slots[src_idx]
+        if slots:
+            params = []
+            for slot in slots:
+                name = f"_union_angle_{len(param_slots)}"
+                param_slots.append((name, slot))
+                params.append(Parameter(name))
+            operations.append(replace(op, qubits=mapped_qubits, params=tuple(params)))
+        elif mapped_qubits != op.qubits:
+            operations.append(replace(op, qubits=mapped_qubits))
+        else:
+            operations.append(op)
+
+    unique_paulis: dict[str, int] = {}
+    destinations: list[list[int]] = []
+    for g in dense_groups:
+        local_positions = tuple(wire_map[q] for q in g.source_qubits)
+        for ob, factor_idx in zip(g.observables, g.factor_indices, strict=True):
+            chars = ["I"] * union_width
+            for pos, ch in zip(local_positions, ob.paulis, strict=True):
+                if ch != "I":
+                    chars[pos] = ch
+            full_label = "".join(chars)
+            r_idx = unique_paulis.get(full_label)
+            if r_idx is None:
+                r_idx = len(unique_paulis)
+                unique_paulis[full_label] = r_idx
+                destinations.append([factor_idx])
+            else:
+                destinations[r_idx].append(factor_idx)
+
+    compiled_readouts = _compile_pauli_readouts(union_width, tuple(unique_paulis))
+    bytes_per_row = (
+        96 * (1 << union_width)
+        + 32 * (1 << (2 * max_arity))
+        + 16 * len(unique_paulis)
+        + 8 * len(param_slots)
+    )
+    return _UnionDensePlan(
+        circuit=Circuit(union_width, tuple(operations)),
+        param_slots=tuple(param_slots),
+        readouts=compiled_readouts,
+        factor_destinations=tuple(tuple(d) for d in destinations),
+        bytes_per_row=bytes_per_row,
+    )
+
+
+def _evaluate_dense_numpy(plan: "ExpectationPlan", coefficients, factors, ops, shape):
+    """Shared-state vectorized NumPy dense evaluation for ExpectationPlan."""
+    rows = max(1, math.prod(shape))
+    available = plan._memory_bytes - plan._retained_bytes_per_row * rows
+
+    cache = _get_plan_cache(plan)
+    if "union_checked" not in cache:
+        cache["union_checked"] = True
+        cache["union_plan"] = _build_union_dense_plan(plan)
+
+    union_plan: _UnionDensePlan | None = cache["union_plan"]
+    if (
+        union_plan is not None
+        and _dense_mod._apply_matrix is _DEFAULT_APPLY_MATRIX
+        and union_plan.bytes_per_row * rows <= available
+    ):
+        bindings = {name: coefficients[..., slot] for name, slot in union_plan.param_slots}
+        state = _dense_mod._evolve_unitary(
+            _dense_mod._initial_state(union_plan.circuit.num_qubits, shape, ops),
+            union_plan.circuit.operations,
+            bindings,
+            union_plan.circuit.num_qubits,
+            ops,
+            None,
+        )
+        vals = _evaluate_paulis_from_state_numpy(state, union_plan.readouts)
+        for r_idx, dests in enumerate(union_plan.factor_destinations):
+            val = vals[..., r_idx]
+            for factor_idx in dests:
+                factors[factor_idx] = val
+        return
+
+    batch_readout_cache = cache.setdefault("batch_readouts", {})
+    for batch_idx, batch in enumerate(plan.dense_batches):
+        width = min(
+            plan.max_dense_batch,
+            max(1, int(available // (batch.working_bytes_per_lane * rows))),
+        )
+        packed = [{} for _ in range(0, len(batch.parameter_slots), width)]
+        for route in batch.readout_routes:
+            for lane, destinations in zip(route.lanes, route.factor_indices, strict=True):
+                packed[lane // width].setdefault(route.readout_index, []).append(
+                    (lane % width, destinations)
+                )
+        for start in range(0, len(batch.parameter_slots), width):
+            lanes = batch.parameter_slots[start : start + width]
+            if len(lanes) == 1:
+                bindings = {
+                    name: coefficients[..., slot]
+                    for name, slot in zip(batch.names, lanes[0], strict=True)
+                }
+                local_shape = shape
+            else:
+                bindings = {
+                    name: np.stack(tuple(coefficients[..., lane[column]] for lane in lanes), axis=0)
+                    for column, name in enumerate(batch.names)
+                }
+                local_shape = (len(lanes),) + shape
+
+            state = _dense_mod._evolve_unitary(
+                _dense_mod._initial_state(batch.circuit.num_qubits, local_shape, ops),
+                batch.circuit.operations,
+                bindings,
+                batch.circuit.num_qubits,
+                ops,
+                None,
+            )
+
+            # Group readouts in this pack by identical active lane subset
+            lane_groups: dict[
+                tuple[int, ...], list[tuple[int, list[tuple[int, tuple[int, ...]]]]]
+            ] = {}
+            for readout_idx, active in packed[start // width].items():
+                lane_key = tuple(lane for lane, _ in active)
+                lane_groups.setdefault(lane_key, []).append((readout_idx, active))
+
+            for lane_key, items in lane_groups.items():
+                single = len(lane_key) == 1
+                if single and len(lanes) > 1:
+                    selected = state[lane_key[0]]
+                elif len(lane_key) < len(lanes):
+                    selected = np.take(state, np.asarray(lane_key), axis=0)
+                else:
+                    selected = state
+
+                readout_ids = tuple(r_idx for r_idx, _ in items)
+                cache_key = (batch_idx, readout_ids)
+                compiled = batch_readout_cache.get(cache_key)
+                if compiled is None:
+                    pauli_words = tuple(batch.observables[r_idx].paulis for r_idx in readout_ids)
+                    compiled = _compile_pauli_readouts(batch.circuit.num_qubits, pauli_words)
+                    batch_readout_cache[cache_key] = compiled
+
+                vals = _evaluate_paulis_from_state_numpy(selected, compiled)
+                for pos, (_, active) in enumerate(items):
+                    r_val = vals[..., pos]
+                    for offset, (_, destinations) in enumerate(active):
+                        val = r_val if single else r_val[offset]
+                        for factor in destinations:
+                            factors[factor] = val
 
 
 def _failure(code, message, location="circuit"):
@@ -45,11 +1082,12 @@ def _reference_work(circuit, outputs, limit):
     """Bound the unfactored reference, including expanded expression-tree work."""
     if circuit.num_qubits >= limit.bit_length():
         raise ResourceError("Source verification exceeds max_reference_work.")
+    ops = circuit.operations
     work = (1 << circuit.num_qubits) * (
-        outputs + sum(1 << len(op.qubits) for op in circuit.operations if op.name != "barrier")
+        outputs + sum(1 << len(op.qubits) for op in ops if op.name != "barrier")
     )
     memo = {}
-    expressions = [circuit.global_phase, *(p for op in circuit.operations for p in op.params)]
+    expressions = [circuit.global_phase, *(p for op in ops for p in op.params)]
     for root in expressions:
         pending = [(root, False)]
         while pending:
@@ -115,6 +1153,7 @@ def _reuse_factors(nodes, roots, groups, batches, factor_count, max_nodes):
 
 
 def _components(circuit, indices):
+    ops = circuit.operations
     parent = {}
 
     def find(q):
@@ -124,7 +1163,7 @@ def _components(circuit, indices):
         return q
 
     for index in indices:
-        qubits = circuit.operations[index].qubits
+        qubits = ops[index].qubits
         for q in qubits:
             parent.setdefault(q, q)
         root = find(qubits[0])
@@ -134,18 +1173,13 @@ def _components(circuit, indices):
     for q in sorted(parent):
         wires.setdefault(find(q), []).append(q)
     for index in indices:
-        root = find(circuit.operations[index].qubits[0])
+        root = find(ops[index].qubits[0])
         operations.setdefault(root, []).append(index)
     return parent, tuple((tuple(wires[root]), tuple(operations[root])) for root in wires)
 
 
 def _materialize(source, qubits, indices):
-    mapping, operations = {q: i for i, q in enumerate(qubits)}, []
-    for index in indices:
-        op = source.operations[index]
-        target = tuple(mapping[q] for q in op.qubits)
-        operations.append(op if target == op.qubits else replace(op, qubits=target))
-    return Circuit(len(qubits), tuple(operations))
+    return _materialize_ops(source.operations, qubits, indices)
 
 
 @dataclass(frozen=True, eq=False)
@@ -255,6 +1289,8 @@ class _Builder:
         self.drafts, self.factors, self.queries = {}, 0, {}
         self.arena = _Arena(plan.max_nodes)
         self.arena.location = "outputs"
+        self._analysis = analyze_circuit(plan.circuit)
+        self._support_cache: dict[int, tuple[int, tuple, int]] = {}
 
     def charge(self, amount):
         if amount > self.plan.max_planning_work - self.work:
@@ -262,34 +1298,61 @@ class _Builder:
         self.work += amount
 
     def query(self, label):
-        if label in self.queries:
-            return self.queries[label]
-        source = self.plan.circuit
-        self.charge(len(label) + len(source.operations))
-        indices, _ = _causal_cone(source, (q for q, p in enumerate(label) if p != "I"))
-        self.charge(sum(len(source.operations[i].qubits) for i in indices))
-        parent, components = _components(source, indices)
-        if any(p in "XY" and q not in parent for q, p in enumerate(label)):
+        cached_query = self.queries.get(label)
+        if cached_query is not None:
+            return cached_query
+
+        analysis = self._analysis
+        self.charge(len(label) + analysis.num_operations)
+
+        support_mask = 0
+        xy_mask = 0
+        for q, p in enumerate(label):
+            if p != "I":
+                bit = 1 << q
+                support_mask |= bit
+                if p != "Z":
+                    xy_mask |= bit
+
+        cached_support = self._support_cache.get(support_mask)
+        if cached_support is None:
+            indices = _indexed_backward_cone(analysis, support_mask)
+            op_arity = analysis.op_arity
+            cone_charge = sum(op_arity[i] for i in indices)
+            active_mask, components = _components_fast(
+                analysis.op_qubits, indices, analysis.num_qubits
+            )
+            cached_support = (active_mask, components, cone_charge)
+            self._support_cache[support_mask] = cached_support
+        else:
+            active_mask, components, cone_charge = cached_support
+
+        self.charge(cone_charge)
+        if xy_mask & ~active_mask:
             self.queries[label] = self.arena.zero
             return self.arena.zero
+
         values = []
+        src_ops = analysis.operations
         for qubits, operations in components:
             local = "".join(label[q] for q in qubits)
             if set(local) == {"I"}:
                 continue
             key = qubits, operations
-            if key not in self.drafts:
+            draft = self.drafts.get(key)
+            if draft is None:
                 if len(self.drafts) >= self.plan.max_groups:
                     raise _failure("EXPECTATION_GROUP_LIMIT", "Planning exceeds max_groups.")
                 self.charge(len(qubits) + len(operations))
-                self.drafts[key] = _Draft(
-                    qubits, operations, _materialize(source, qubits, operations)
-                )
-            draft = self.drafts[key]
-            if local not in draft.readouts:
-                draft.readouts[local] = self.factors
+                draft = _Draft(qubits, operations, _materialize_ops(src_ops, qubits, operations))
+                self.drafts[key] = draft
+            factor_id = draft.readouts.get(local)
+            if factor_id is None:
+                factor_id = self.factors
+                draft.readouts[local] = factor_id
                 self.factors += 1
-            values.append(self.arena.make(("factor", draft.readouts[local])))
+            values.append(self.arena.make(("factor", factor_id)))
+
         while len(values) > 1:
             values = [
                 self.arena.binary("mul", values[i], values[i + 1])
@@ -307,19 +1370,18 @@ class _Builder:
         except TypeError as exc:
             raise ValidationError("Planned observables require an ordered iterable.") from exc
         observables, roots, count = [], [], 0
+        width = self.plan.circuit.num_qubits
+        max_nodes = self.plan.max_nodes
         for ob in iterator:
-            if len(observables) >= self.plan.max_nodes:
+            if len(observables) >= max_nodes:
                 raise _failure("EXPECTATION_NODE_LIMIT", "Output count exceeds max_nodes.")
             observables.append(ob)
             terms = []
             for term in ob.terms if isinstance(ob, Hamiltonian) else (ob,):
                 count += 1
-                if count > self.plan.max_nodes:
+                if count > max_nodes:
                     raise _failure("EXPECTATION_NODE_LIMIT", "Source term count exceeds max_nodes.")
-                if (
-                    not isinstance(term, PauliString)
-                    or len(term.paulis) != self.plan.circuit.num_qubits
-                ):
+                if not isinstance(term, PauliString) or len(term.paulis) != width:
                     raise ValidationError("Planned observable width must match the circuit.")
                 if term.coefficient:
                     value = self.arena.binary(
@@ -338,41 +1400,47 @@ class _Builder:
         notes, dense_work, dense_bytes, dense_program = [], None, None, None
         available = plan._memory_bytes - reserve
         width = circuit.num_qubits
-        local = max((len(op.qubits) for op in circuit.operations), default=1)
+
+        # Single pass over draft circuit operations for arity, weight sum, and opaque detection
+        draft_ops = circuit.operations
+        n_draft_ops = len(draft_ops)
+        local = 1
+        gate_weight_sum = 0
+        opaque = None
+        for i, op in enumerate(draft_ops):
+            arity = len(op.qubits)
+            if arity > local:
+                local = arity
+            gate_weight_sum += 1 << arity
+            if opaque is None and op.name == "unitary" and arity > 1:
+                opaque = i
+
+        avail_bits = max(0, available).bit_length()
         if (
             (plan.max_dense_qubits is None or width <= plan.max_dense_qubits)
-            and width + 6 < max(0, available).bit_length()
-            and 2 * local + 5 < max(0, available).bit_length()
+            and width + 6 < avail_bits
+            and 2 * local + 5 < avail_bits
         ):
             dense_bytes = 64 * (1 << width) + 32 * (1 << (2 * local))
             if dense_bytes <= available:
                 remaining = plan.max_planning_work - self.work
-                allowance = min(plan.max_nodes, max(0, remaining - 2 * len(circuit.operations)))
+                allowance = min(plan.max_nodes, max(0, remaining - 2 * n_draft_ops))
                 if allowance >= 2:
                     try:
                         dense_program = _compile_dense(circuit, allowance)
                     except ConversionError as exc:
-                        self.charge(2 * len(circuit.operations) + allowance)
+                        self.charge(2 * n_draft_ops + allowance)
                         notes.extend(
                             replace(d, code="DENSE_PARAMETER_LIMIT", severity="info")
                             for d in exc.diagnostics
                         )
                     else:
-                        self.charge(2 * len(circuit.operations) + dense_program.construction_nodes)
+                        self.charge(2 * n_draft_ops + dense_program.construction_nodes)
                         dense_bytes += 8 * (len(dense_program.nodes) + len(dense_program.roots) + 8)
                         if dense_bytes <= available:
-                            dense_work = (
-                                2
-                                * (1 << width)
-                                * (
-                                    len(readouts)
-                                    + sum(1 << len(op.qubits) for op in circuit.operations)
-                                )
-                            )
-                            dense_work += sum(
-                                8 if n[0] in _UNARY | {"pow", "div"} else 1
-                                for n in dense_program.nodes
-                            )
+                            dense_work = 2 * (1 << width) * (
+                                len(readouts) + gate_weight_sum
+                            ) + _program_work(dense_program.nodes)
                         else:
                             notes.append(
                                 Diagnostic(
@@ -407,20 +1475,12 @@ class _Builder:
             )
         candidate, pauli_work = None, None
         remaining = plan.max_planning_work - self.work
-        fixed = 3 * len(circuit.operations) + len(readouts)
+        fixed = 3 * n_draft_ops + len(readouts)
         allowance = max(0, remaining - fixed)
         work_limit = min(plan.max_work, allowance // 2)
         node_limit = min(plan.max_nodes, allowance - work_limit)
-        opaque = next(
-            (
-                i
-                for i, op in enumerate(circuit.operations)
-                if op.name == "unitary" and len(op.qubits) > 1
-            ),
-            None,
-        )
         if opaque is not None:
-            self.charge(len(circuit.operations))
+            self.charge(n_draft_ops)
             notes.append(
                 Diagnostic(
                     "DECOMPOSITION_UNAVAILABLE",
@@ -446,9 +1506,7 @@ class _Builder:
             else:
                 self.charge(fixed + candidate.propagation_work + candidate.construction_nodes)
                 if (len(candidate._nodes) + 8) * 8 <= available:
-                    pauli_work = sum(
-                        8 if n[0] in _UNARY | {"pow", "div"} else 1 for n in candidate._nodes
-                    )
+                    pauli_work = _program_work(candidate._nodes)
                 else:
                     notes.append(
                         Diagnostic(
@@ -534,6 +1592,8 @@ class ExpectationPlan:
     _domain_expressions: tuple = field(init=False, repr=False, default=())
     _retained_bytes_per_row: int = field(init=False, repr=False)
     _memory_bytes: int = field(init=False, repr=False)
+    _inactive_parameters: tuple = field(init=False, repr=False, default=())
+    _pauli_factor_assignments: tuple = field(init=False, repr=False, default=())
 
     def __post_init__(self):
         for name in (
@@ -614,6 +1674,14 @@ class ExpectationPlan:
                 "Shared coefficient and local arrays exceed the memory budget.",
             )
         active = tuple(sorted(set().union(*(g.active_parameters for g in groups))))
+        source_params = frozenset(self.circuit.parameters)
+        inactive = tuple(sorted(source_params - set(active)))
+        pauli_assignments = tuple(
+            (factor, slot)
+            for group in groups
+            if group.pauli_plan is not None
+            for slot, factor in zip(group.program_indices, group.factor_indices, strict=True)
+        )
         for name, value in (
             ("observables", obs),
             ("groups", groups),
@@ -629,9 +1697,11 @@ class ExpectationPlan:
             ("_coefficient_roots", coefficient_roots),
             ("_coefficient_program", coefficient_program),
             ("_output_program", output_program),
-            ("_source_parameters", frozenset(self.circuit.parameters)),
+            ("_source_parameters", source_params),
             ("_domain_expressions", _domain_expressions(self.circuit)),
             ("_retained_bytes_per_row", retained),
+            ("_inactive_parameters", inactive),
+            ("_pauli_factor_assignments", pauli_assignments),
         ):
             object.__setattr__(self, name, value)
 
@@ -679,7 +1749,7 @@ class ExpectationPlan:
             "coefficient_live_registers": self._coefficient_program.registers,
             "contraction_live_registers": self._output_program.registers,
             "active_parameters": list(self.active_parameters),
-            "removed_parameters": sorted(self._source_parameters - set(self.active_parameters)),
+            "removed_parameters": list(self._inactive_parameters),
             "groups": [g.to_dict() for g in self.groups],
             "dense_batches": [batch.to_dict() for batch in self.dense_batches],
             "dense_unique_lanes": sum(len(b.parameter_slots) for b in self.dense_batches),
@@ -720,36 +1790,69 @@ class ExpectationPlan:
                 "reduce the batch or use batch_chunk_size."
             )
         factors = [None] * self.factor_count
-        coefficients = (
-            _evaluate_program(
-                self._coefficient_nodes,
-                self._coefficient_roots,
-                local,
-                ops,
-                shape,
-                program=self._coefficient_program,
+        use_fast_np = ops.backend == "numpy" and _evaluate_program is _DEFAULT_EVALUATE_PROGRAM
+        eval_cache = _get_plan_cache(self) if use_fast_np else None
+
+        if self._coefficient_roots:
+            if use_fast_np:
+                coeff_prog = eval_cache.get("coeff_prog")
+                if coeff_prog is None:
+                    coeff_prog = _compile_numpy_program(self._coefficient_program)
+                    eval_cache["coeff_prog"] = coeff_prog
+                coefficients = _eval_compiled_numpy_program(coeff_prog, local, shape)
+            else:
+                coefficients = _evaluate_program(
+                    self._coefficient_nodes,
+                    self._coefficient_roots,
+                    local,
+                    ops,
+                    shape,
+                    program=self._coefficient_program,
+                )
+        else:
+            coefficients = None
+
+        for factor, slot in self._pauli_factor_assignments:
+            factors[factor] = coefficients[..., slot]
+
+        if self.dense_batches:
+            if (
+                ops.backend == "numpy"
+                and _dense_mod._expectation_from_state is _DEFAULT_EXPECTATION_FROM_STATE
+            ):
+                _evaluate_dense_numpy(self, coefficients, factors, ops, shape)
+            else:
+                _evaluate_dense(self, coefficients, factors, ops, shape)
+
+        if use_fast_np:
+            if "out_linear_checked" not in eval_cache:
+                eval_cache["out_linear_checked"] = True
+                eval_cache["out_linear"] = _try_compile_linear_output(self._output_program)
+            out_linear = eval_cache["out_linear"]
+            if out_linear is not None:
+                result = _eval_linear_output_numpy(out_linear, factors, shape)
+            else:
+                out_prog = eval_cache.get("out_prog")
+                if out_prog is None:
+                    out_prog = _compile_numpy_program(self._output_program)
+                    eval_cache["out_prog"] = out_prog
+                result = _eval_compiled_numpy_program(out_prog, local, shape, factors)
+        else:
+            result = _evaluate_program(
+                self._nodes, self._roots, local, ops, shape, factors, program=self._output_program
             )
-            if self._coefficient_roots
-            else None
-        )
-        for group in self.groups:
-            if group.pauli_plan is not None:
-                for slot, factor in zip(group.program_indices, group.factor_indices, strict=True):
-                    factors[factor] = coefficients[..., slot]
-        _evaluate_dense(self, coefficients, factors, ops, shape)
-        result = _evaluate_program(
-            self._nodes, self._roots, local, ops, shape, factors, program=self._output_program
-        )
-        inactive = set(local) - set(self.active_parameters)
-        if inactive:
-            zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
-            for name in sorted(inactive):
-                zero = zero + (ops.xp.broadcast_to(local[name], shape) * 0) ** 2
-            result = ops.check(
-                result + zero[..., None],
-                ops.xp.isfinite(zero)[..., None],
-                "Bindings must be finite real scalars or arrays.",
-            )
+
+        if self._inactive_parameters:
+            present_inactive = [name for name in self._inactive_parameters if name in local]
+            if present_inactive:
+                zero = ops.xp.broadcast_to(ops.array(0, real_value=True), shape)
+                for name in present_inactive:
+                    zero = zero + (ops.xp.broadcast_to(local[name], shape) * 0) ** 2
+                result = ops.check(
+                    result + zero[..., None],
+                    ops.xp.isfinite(zero)[..., None],
+                    "Bindings must be finite real scalars or arrays.",
+                )
         if self._domain_expressions:
             result = result + _domain_marker(self._domain_expressions, local, ops, shape)[..., None]
         return result
@@ -770,8 +1873,6 @@ class ExpectationPlan:
         bindings are required, including eliminated parameters. This reports
         numerical agreement at the supplied point, retaining no model values.
         """
-        import numpy as np
-
         from .dense import expectations
 
         if not isinstance(reference_backend, str) or reference_backend not in {

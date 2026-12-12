@@ -8,8 +8,8 @@ Implements:
   for arbitrary matrices with ``||A||_2 <= alpha``.
 - ``QSPPhaseFinder`` / ``QSPPhaseResult``: Symmetric QSP phase-factor solver
   (damped Gauss-Newton / Levenberg-Marquardt and pure-NumPy L-BFGS) with exact
-  forward-backward analytical Jacobian over Chebyshev collocation nodes, plus
-  Chebyshev target builders (monomials, smooth sign/threshold filters, and
+  vectorized Cayley-Klein analytical Jacobian over Chebyshev collocation nodes,
+  plus Chebyshev target builders (monomials, smooth sign/threshold filters, and
   Jacobi-Anger Hamiltonian evolution ``cos(tau * x)`` / ``sin(tau * x)``).
 - ``QSVTTransform`` / ``QSVTReport``: Interleaved projector-controlled phase
   reflections ``Pi_phi`` and ``U_A / U_A^dag`` applying target polynomials
@@ -107,11 +107,40 @@ def _as_real_array_or_scalar(values: object, name: str) -> np.ndarray:
     return arr
 
 
+def _chebval_lobatto(coeffs: np.ndarray, n_grid: int) -> np.ndarray:
+    """Evaluate a Chebyshev series on the ``n_grid + 1`` Chebyshev-Lobatto nodes via FFT."""
+    d = coeffs.size - 1
+    if d <= 0:
+        return np.full(n_grid + 1, float(coeffs[0]), dtype=np.float64)
+    if d <= 2:
+        nodes = np.cos(np.pi * np.arange(n_grid + 1, dtype=np.float64) / n_grid)
+        return cheb.chebval(nodes, coeffs)
+    u = np.zeros(n_grid + 1, dtype=np.float64)
+    u[0] = coeffs[0]
+    end = min(d, n_grid)
+    u[1 : end + 1] = 0.5 * coeffs[1 : end + 1]
+    if d >= n_grid:
+        u[n_grid] = coeffs[n_grid]
+    return (2.0 * n_grid) * np.fft.irfft(u, n=2 * n_grid)[: n_grid + 1]
+
+
+def _cheb_project_lobatto(vals: np.ndarray, degree: int, parity: int) -> np.ndarray:
+    """Project values sampled on Chebyshev-Lobatto nodes onto Chebyshev basis via Type-I DCT."""
+    n_proj = vals.size - 1
+    ext = np.concatenate([vals, vals[-2:0:-1]])
+    raw = np.real(np.fft.rfft(ext)) / n_proj
+    raw[0] *= 0.5
+    raw[-1] *= 0.5
+    coeffs = np.zeros(degree + 1, dtype=np.float64)
+    coeffs[: degree + 1] = raw[: degree + 1]
+    coeffs[1 - parity :: 2] = 0.0
+    return coeffs
+
+
 def _enforce_chebyshev_bound(coeffs: np.ndarray, max_abs: float) -> np.ndarray:
     """Rescale Chebyshev coefficients if Gibbs ringing exceeds ``max_abs`` on ``[-1, 1]``."""
     n_check = max(2048, 16 * coeffs.size)
-    check_nodes = np.cos(np.pi * np.arange(n_check + 1, dtype=np.float64) / n_check)
-    peak = float(np.max(np.abs(cheb.chebval(check_nodes, coeffs))))
+    peak = float(np.max(np.abs(_chebval_lobatto(coeffs, n_check))))
     if peak > max_abs and peak > 0.0:
         coeffs = coeffs * (max_abs / peak)
     return coeffs
@@ -147,6 +176,44 @@ def _qsp_to_qsvt_phases(phases: np.ndarray) -> np.ndarray:
     return tilde
 
 
+def _eval_qsp_ab(phases: np.ndarray, flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate Cayley-Klein SU(2) entries ``(a(x), b(x))`` of ``U_Phi(x)`` on 1D ``flat``."""
+    n = flat.size
+    ep = np.exp(1j * phases)
+    ep_c = np.conj(ep)
+    a = np.full(n, ep[0], dtype=np.complex128)
+    b = np.zeros(n, dtype=np.complex128)
+    if phases.size == 1 or n == 0:
+        return a, b
+    is_ = 1j * np.sqrt(np.maximum(0.0, (1.0 - flat) * (1.0 + flat)))
+    for k in range(1, phases.size):
+        a_next = (a * flat + b * is_) * ep[k]
+        b = (a * is_ + b * flat) * ep_c[k]
+        a = a_next
+    return a, b
+
+
+def _eval_symmetric_qsp_poly_half(
+    reduced: np.ndarray, flat: np.ndarray, is_: np.ndarray, degree: int
+) -> np.ndarray:
+    """Evaluate complex ``P_Phi(x)`` for symmetric phases in ``degree // 2`` Cayley-Klein steps."""
+    n = flat.size
+    if degree == 0:
+        return np.full(n, np.exp(1j * reduced[0]), dtype=np.complex128)
+    r = degree // 2
+    ep = np.exp(1j * reduced)
+    ep_c = np.conj(ep)
+    a = np.full(n, ep[0], dtype=np.complex128)
+    b = np.zeros(n, dtype=np.complex128)
+    for k in range(1, r + 1):
+        a_next = (a * flat + b * is_) * ep[k]
+        b = (a * is_ + b * flat) * ep_c[k]
+        a = a_next
+    if degree % 2 == 0:
+        return a * a * ep_c[r] + b * b * ep[r]
+    return flat * (a * a + b * b) + (2.0 * is_) * (a * b)
+
+
 def _eval_qsp_poly(phases: np.ndarray, x: np.ndarray) -> np.ndarray:
     """Evaluate the complex QSP polynomial ``P_Phi(x) = (U_Phi(x))_{00}``."""
     x_arr = np.asarray(x, dtype=np.float64)
@@ -157,80 +224,62 @@ def _eval_qsp_poly(phases: np.ndarray, x: np.ndarray) -> np.ndarray:
         if np.any(np.abs(flat) > 1.0 + 1e-12):
             raise ValidationError("QSP polynomial evaluation requires x in [-1, 1].")
     flat = np.clip(flat, -1.0, 1.0)
-    n = flat.size
-    s = np.sqrt(np.maximum(0.0, (1.0 - flat) * (1.0 + flat)))
+    if flat.size == 0:
+        return np.empty(x_arr.shape, dtype=np.complex128)
 
-    W = np.empty((n, 2, 2), dtype=np.complex128)
-    W[:, 0, 0] = flat
-    W[:, 1, 1] = flat
-    W[:, 0, 1] = 1j * s
-    W[:, 1, 0] = 1j * s
+    d = phases.size - 1
+    if d == 0:
+        return np.full(x_arr.shape, np.exp(1j * phases[0]), dtype=np.complex128)
 
-    ep0 = np.exp(1j * phases[0])
-    M = np.zeros((n, 2, 2), dtype=np.complex128)
-    M[:, 0, 0] = ep0
-    M[:, 1, 1] = np.conj(ep0)
+    if d >= 3 and np.array_equal(phases, phases[::-1]):
+        is_ = 1j * np.sqrt(np.maximum(0.0, (1.0 - flat) * (1.0 + flat)))
+        m = (d // 2) + 1
+        out = _eval_symmetric_qsp_poly_half(phases[:m], flat, is_, d)
+        return out.reshape(x_arr.shape)
 
-    for phi in phases[1:]:
-        M = M @ W
-        ep = np.exp(1j * phi)
-        M[:, :, 0] *= ep
-        M[:, :, 1] *= np.conj(ep)
-
-    return M[:, 0, 0].reshape(x_arr.shape)
+    a, _ = _eval_qsp_ab(phases, flat)
+    return a.reshape(x_arr.shape)
 
 
 def _eval_symmetric_qsp_and_jacobian(
-    reduced: np.ndarray, x: np.ndarray, degree: int
+    reduced: np.ndarray,
+    x: np.ndarray,
+    degree: int,
+    *,
+    _is: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate ``Re(P_Phi(x))`` and its exact Jacobian w.r.t. reduced symmetric phases."""
     phases = _expand_symmetric_phases(reduced, degree)
     n = x.size
     d = degree
+    is_ = 1j * np.sqrt(np.maximum(0.0, (1.0 - x) * (1.0 + x))) if _is is None else _is
 
-    s = np.sqrt(np.maximum(0.0, (1.0 - x) * (1.0 + x)))
-    W = np.empty((n, 2, 2), dtype=np.complex128)
-    W[:, 0, 0] = x
-    W[:, 1, 1] = x
-    W[:, 0, 1] = 1j * s
-    W[:, 1, 0] = 1j * s
+    ep = np.exp(1j * phases)
+    ep_c = np.conj(ep)
 
-    # Forward prefix products: L[k] = e^{i phi_0 Z} W ... e^{i phi_k Z}
-    L = np.zeros((d + 1, n, 2, 2), dtype=np.complex128)
-    ep0 = np.exp(1j * phases[0])
-    L[0, :, 0, 0] = ep0
-    L[0, :, 1, 1] = np.conj(ep0)
+    # Single Cayley-Klein forward sweep storing prefix entries (a_k, b_k)
+    A = np.empty((d + 1, n), dtype=np.complex128)
+    B = np.empty((d + 1, n), dtype=np.complex128)
+    a = np.full(n, ep[0], dtype=np.complex128)
+    b = np.zeros(n, dtype=np.complex128)
+    A[0] = a
+    B[0] = b
     for k in range(1, d + 1):
-        tmp = L[k - 1] @ W
-        ep = np.exp(1j * phases[k])
-        tmp[:, :, 0] *= ep
-        tmp[:, :, 1] *= np.conj(ep)
-        L[k] = tmp
+        a_next = (a * x + b * is_) * ep[k]
+        b = (a * is_ + b * x) * ep_c[k]
+        a = a_next
+        A[k] = a
+        B[k] = b
 
-    # Backward suffix products: R[k] = W e^{i phi_{k+1} Z} ... W e^{i phi_d Z}
-    R = np.zeros((d + 1, n, 2, 2), dtype=np.complex128)
-    R[d, :, 0, 0] = 1.0
-    R[d, :, 1, 1] = 1.0
-    for k in range(d - 1, -1, -1):
-        ep = np.exp(1j * phases[k + 1])
-        scaled = R[k + 1].copy()
-        scaled[:, 0, :] *= ep
-        scaled[:, 1, :] *= np.conj(ep)
-        R[k] = W @ scaled
-
-    P = L[d, :, 0, 0]
-    # dP / dphi_k = (L[k] @ (i Z) @ R[k])_{0, 0}
-    dP_dphi = 1j * (L[:, :, 0, 0] * R[:, :, 0, 0] - L[:, :, 0, 1] * R[:, :, 1, 0])  # (d+1, n)
-
+    # By symmetric QSP transpose identity: R[k]_{0,0} = a_{d-k} e^{-i phi_k},
+    # R[k]_{1,0} = b_{d-k} e^{i phi_k}, and dP/dphi_k == dP/dphi_{d-k}.
     m = reduced.size
-    J = np.empty((n, m), dtype=np.float64)
-    for k in range(m):
-        if d % 2 == 0 and k == m - 1:
-            J[:, k] = np.real(dP_dphi[k])
-        else:
-            J[:, k] = np.real(dP_dphi[k] + dP_dphi[d - k])
+    dP_over_i = A[:m] * A[::-1][:m] * ep_c[:m, None] - B[:m] * B[::-1][:m] * ep[:m, None]
+    J = (-2.0 * np.imag(dP_over_i)).T  # (n, m)
+    if d % 2 == 0:
+        J[:, m - 1] *= 0.5
 
-    return np.real(P), J
+    return np.real(A[d]), J
 
 
 def _to_python_matrix(matrix: np.ndarray) -> tuple[tuple[complex, ...], ...]:
@@ -238,15 +287,14 @@ def _to_python_matrix(matrix: np.ndarray) -> tuple[tuple[complex, ...], ...]:
     return tuple(tuple(complex(v) for v in row) for row in matrix)
 
 
-def _build_exact_block_unitary(A_norm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Construct exact 1-ancilla block-encoding unitary U_A from normalized A_norm (||A_norm||_2
-    <= 1).
-
-    Returns ``(U_A, singular_values)``.
-    """
+def _build_exact_block_unitary_from_svd(
+    A_norm: np.ndarray,
+    W: np.ndarray,
+    s_clipped: np.ndarray,
+    Vh: np.ndarray,
+) -> np.ndarray:
+    """Construct exact 1-ancilla block-encoding unitary U_A from precomputed SVD factors."""
     m, n = A_norm.shape
-    W, s, Vh = np.linalg.svd(A_norm, full_matrices=True)
-    s_clipped = np.clip(s, 0.0, 1.0)
     sq = np.sqrt(np.maximum(0.0, (1.0 - s_clipped) * (1.0 + s_clipped)))
 
     k = min(m, n)
@@ -263,6 +311,18 @@ def _build_exact_block_unitary(A_norm: np.ndarray) -> tuple[np.ndarray, np.ndarr
     U_A[:m, n:] = top_right
     U_A[m:, :n] = bottom_left
     U_A[m:, n:] = -A_norm.conj().T
+    return U_A
+
+
+def _build_exact_block_unitary(A_norm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Construct exact 1-ancilla block-encoding unitary U_A from normalized A_norm (||A_norm||_2
+    <= 1).
+
+    Returns ``(U_A, singular_values)``.
+    """
+    W, s, Vh = np.linalg.svd(A_norm, full_matrices=True)
+    s_clipped = np.clip(s, 0.0, 1.0)
+    U_A = _build_exact_block_unitary_from_svd(A_norm, W, s_clipped, Vh)
     return U_A, s_clipped
 
 
@@ -337,7 +397,7 @@ class BlockEncoding:
             raise ValidationError("A must contain only finite entries.")
 
         try:
-            s = np.linalg.svd(A_arr, compute_uv=False)
+            W, s, Vh = np.linalg.svd(A_arr, full_matrices=True)
         except np.linalg.LinAlgError as exc:
             raise ValidationError("SVD failed while computing spectral norm of A.") from exc
         spectral_norm = float(s[0]) if s.size > 0 else 0.0
@@ -355,7 +415,8 @@ class BlockEncoding:
                 )
 
         A_norm = A_arr / alpha_val
-        U_A, _ = _build_exact_block_unitary(A_norm)
+        s_norm = np.clip(s / alpha_val, 0.0, 1.0)
+        U_A = _build_exact_block_unitary_from_svd(A_norm, W, s_norm, Vh)
         dim = U_A.shape[0]
         unitarity_error = float(np.linalg.norm(U_A.conj().T @ U_A - np.eye(dim), ord="fro"))
         if unitarity_error > tol_val:
@@ -364,7 +425,7 @@ class BlockEncoding:
                 f"{unitarity_error:.3e} > {tol_val:.3e}."
             )
 
-        return cls(
+        obj = cls(
             matrix=A_arr.copy(),
             alpha=alpha_val,
             unitary=U_A,
@@ -372,6 +433,8 @@ class BlockEncoding:
             spectral_norm=spectral_norm,
             ancilla_qubits=1,
         )
+        object.__setattr__(obj, "_svd_cache", (W, s_norm, Vh))
+        return obj
 
     def verify_unitarity(self, tol: float = 1e-11) -> float:
         """Recompute and verify ``||U_A^dag U_A - I||_F <= tol``."""
@@ -449,7 +512,7 @@ class QSPPhaseFinder:
     ``phi_k = phi_{d-k}`` such that ``Re(P_Phi(x))`` approximates a definite-parity
     Chebyshev target polynomial ``P(x)`` bounded by ``|P(x)| <= 1 - delta`` on
     ``[-1, 1]``. Supports damped Gauss-Newton / Levenberg-Marquardt and pure-NumPy
-    L-BFGS optimization with analytical forward-backward Jacobians.
+    L-BFGS optimization with analytical Cayley-Klein Jacobians.
     """
 
     def __init__(
@@ -560,8 +623,7 @@ class QSPPhaseFinder:
 
         # Verify boundedness |P(x)| <= max_target_norm on dense Chebyshev-Lobatto grid
         n_check = max(2048, 16 * (degree + 1))
-        check_nodes = np.cos(np.pi * np.arange(n_check + 1) / n_check)
-        check_vals = cheb.chebval(check_nodes, trimmed)
+        check_vals = _chebval_lobatto(trimmed, n_check)
         max_abs = float(np.max(np.abs(check_vals)))
         if max_abs > self.max_target_norm + 1e-12:
             raise ValidationError(
@@ -574,10 +636,9 @@ class QSPPhaseFinder:
             phi0 = float(np.arccos(np.clip(trimmed[0], -1.0, 1.0)))
             phases = np.array([phi0], dtype=np.float64)
             qsvt_phases = _qsp_to_qsvt_phases(phases)
-            grid = np.linspace(-1.0, 1.0, self.validation_points)
-            diff = np.real(_eval_qsp_poly(phases, grid)) - cheb.chebval(grid, trimmed)
-            max_err = float(np.max(np.abs(diff)))
-            l2_err = float(np.sqrt(np.mean(diff * diff)))
+            diff0 = float(np.cos(phi0) - trimmed[0])
+            max_err = abs(diff0)
+            l2_err = abs(diff0)
             return QSPPhaseResult(
                 phases=phases,
                 qsvt_phases=qsvt_phases,
@@ -613,11 +674,19 @@ class QSPPhaseFinder:
         phases = _expand_symmetric_phases(reduced, degree)
         qsvt_phases = _qsp_to_qsvt_phases(phases)
 
-        # Independent dense-grid validation
-        val_grid = np.linspace(-1.0, 1.0, self.validation_points)
-        diff = np.real(_eval_qsp_poly(phases, val_grid)) - cheb.chebval(val_grid, trimmed)
-        max_err = float(np.max(np.abs(diff)))
-        l2_err = float(np.sqrt(np.mean(diff * diff)))
+        # Independent dense-grid validation exploiting definite parity on symmetric linspace(-1, 1)
+        n_val = self.validation_points
+        val_grid = np.linspace(-1.0, 1.0, n_val)
+        val_half = val_grid[n_val // 2 :]
+        is_half = 1j * np.sqrt(np.maximum(0.0, (1.0 - val_half) * (1.0 + val_half)))
+        qsp_half = np.real(_eval_symmetric_qsp_poly_half(reduced, val_half, is_half, degree))
+        diff_half = qsp_half - cheb.chebval(val_half, trimmed)
+        max_err = float(np.max(np.abs(diff_half)))
+        if n_val % 2 == 0:
+            l2_err = float(np.sqrt(np.mean(diff_half * diff_half)))
+        else:
+            sq = diff_half * diff_half
+            l2_err = float(np.sqrt((sq[0] + 2.0 * float(np.sum(sq[1:]))) / n_val))
 
         return QSPPhaseResult(
             phases=phases,
@@ -643,9 +712,9 @@ class QSPPhaseFinder:
     ) -> tuple[np.ndarray, int]:
         """Damped Gauss-Newton / Levenberg-Marquardt solver with adaptive damping."""
         m = reduced.size
-        eye = np.eye(m, dtype=np.float64)
+        is_nodes = 1j * np.sqrt(np.maximum(0.0, (1.0 - x_nodes) * (1.0 + x_nodes)))
         lam = 1e-6
-        val, J = _eval_symmetric_qsp_and_jacobian(reduced, x_nodes, degree)
+        val, J = _eval_symmetric_qsp_and_jacobian(reduced, x_nodes, degree, _is=is_nodes)
         r = val - target_nodes
         cost = 0.5 * float(np.dot(r, r))
         node_tol = tol * 0.1
@@ -656,7 +725,8 @@ class QSPPhaseFinder:
             if float(np.max(np.abs(r))) <= node_tol:
                 break
 
-            H = J.T @ J + lam * eye
+            H = J.T @ J
+            H.flat[:: m + 1] += lam
             g = J.T @ r
             try:
                 step = -np.linalg.solve(H, g)
@@ -664,7 +734,7 @@ class QSPPhaseFinder:
                 step = -np.linalg.lstsq(H, g, rcond=None)[0]
 
             cand = reduced + step
-            c_val, c_J = _eval_symmetric_qsp_and_jacobian(cand, x_nodes, degree)
+            c_val, c_J = _eval_symmetric_qsp_and_jacobian(cand, x_nodes, degree, _is=is_nodes)
             c_r = c_val - target_nodes
             c_cost = 0.5 * float(np.dot(c_r, c_r))
 
@@ -678,12 +748,18 @@ class QSPPhaseFinder:
                 alpha = 0.5
                 for _ in range(6):
                     cand_bt = reduced + alpha * step
-                    bt_val, bt_J = _eval_symmetric_qsp_and_jacobian(cand_bt, x_nodes, degree)
+                    bt_val = np.real(
+                        _eval_symmetric_qsp_poly_half(cand_bt, x_nodes, is_nodes, degree)
+                    )
                     bt_r = bt_val - target_nodes
                     bt_cost = 0.5 * float(np.dot(bt_r, bt_r))
                     if bt_cost < cost:
                         reduced = cand_bt
-                        val, J, r, cost = bt_val, bt_J, bt_r, bt_cost
+                        val, J = _eval_symmetric_qsp_and_jacobian(
+                            reduced, x_nodes, degree, _is=is_nodes
+                        )
+                        r = val - target_nodes
+                        cost = 0.5 * float(np.dot(r, r))
                         accepted = True
                         break
                     alpha *= 0.5
@@ -706,7 +782,8 @@ class QSPPhaseFinder:
         max_iter: int,
     ) -> tuple[np.ndarray, int]:
         """Pure-NumPy two-loop L-BFGS solver with Armijo backtracking line search."""
-        val, J = _eval_symmetric_qsp_and_jacobian(reduced, x_nodes, degree)
+        is_nodes = 1j * np.sqrt(np.maximum(0.0, (1.0 - x_nodes) * (1.0 + x_nodes)))
+        val, J = _eval_symmetric_qsp_and_jacobian(reduced, x_nodes, degree, _is=is_nodes)
         r = val - target_nodes
         cost = 0.5 * float(np.dot(r, r))
         g = J.T @ r
@@ -756,13 +833,14 @@ class QSPPhaseFinder:
                 y_hist.clear()
                 rho_hist.clear()
 
-            # Armijo backtracking line search
+            # Armijo backtracking line search using half-degree forward evaluation
             step_size = 1.0
             c1 = 1e-4
             accepted = False
+            cand = reduced
             for _ in range(30):
                 cand = reduced + step_size * direction
-                c_val, c_J = _eval_symmetric_qsp_and_jacobian(cand, x_nodes, degree)
+                c_val = np.real(_eval_symmetric_qsp_poly_half(cand, x_nodes, is_nodes, degree))
                 c_r = c_val - target_nodes
                 c_cost = 0.5 * float(np.dot(c_r, c_r))
                 if c_cost <= cost + c1 * step_size * slope:
@@ -781,7 +859,7 @@ class QSPPhaseFinder:
                 step_size = 1.0
                 for _ in range(30):
                     cand = reduced + step_size * direction
-                    c_val, c_J = _eval_symmetric_qsp_and_jacobian(cand, x_nodes, degree)
+                    c_val = np.real(_eval_symmetric_qsp_poly_half(cand, x_nodes, is_nodes, degree))
                     c_r = c_val - target_nodes
                     c_cost = 0.5 * float(np.dot(c_r, c_r))
                     if c_cost <= cost + c1 * step_size * slope:
@@ -792,6 +870,9 @@ class QSPPhaseFinder:
             if not accepted:
                 break
 
+            c_val, c_J = _eval_symmetric_qsp_and_jacobian(cand, x_nodes, degree, _is=is_nodes)
+            c_r = c_val - target_nodes
+            c_cost = 0.5 * float(np.dot(c_r, c_r))
             c_g = c_J.T @ c_r
             s_vec = cand - reduced
             y_vec = c_g - g
@@ -851,18 +932,10 @@ class QSPPhaseFinder:
                 raise ValidationError(f"degree for cos(tau * x) must be even; got {d}.")
 
         # High-order Chebyshev projection on Chebyshev-Lobatto grid
-        n_proj = max(128, 4 * d + 16)
-        theta = np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj
-        x = np.cos(theta)
+        n_proj = max(128, 4 * d + 16, int(np.ceil(4.0 * abs(tau_val))) + 64)
+        x = np.cos(np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj)
         vals = sc * np.cos(tau_val * x)
-        # Type-I DCT via rfft of even extension
-        ext = np.concatenate([vals, vals[-2:0:-1]])
-        raw = np.real(np.fft.rfft(ext)) / n_proj
-        raw[0] *= 0.5
-        raw[-1] *= 0.5
-        coeffs = np.zeros(d + 1, dtype=np.float64)
-        coeffs[: d + 1] = raw[: d + 1]
-        coeffs[1::2] = 0.0
+        coeffs = _cheb_project_lobatto(vals, d, parity=0)
         return _enforce_chebyshev_bound(coeffs, abs(sc))
 
     @staticmethod
@@ -890,17 +963,10 @@ class QSPPhaseFinder:
             if d % 2 != 1:
                 raise ValidationError(f"degree for sin(tau * x) must be odd; got {d}.")
 
-        n_proj = max(128, 4 * d + 16)
-        theta = np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj
-        x = np.cos(theta)
+        n_proj = max(128, 4 * d + 16, int(np.ceil(4.0 * abs(tau_val))) + 64)
+        x = np.cos(np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj)
         vals = sc * np.sin(tau_val * x)
-        ext = np.concatenate([vals, vals[-2:0:-1]])
-        raw = np.real(np.fft.rfft(ext)) / n_proj
-        raw[0] *= 0.5
-        raw[-1] *= 0.5
-        coeffs = np.zeros(d + 1, dtype=np.float64)
-        coeffs[: d + 1] = raw[: d + 1]
-        coeffs[0::2] = 0.0
+        coeffs = _cheb_project_lobatto(vals, d, parity=1)
         return _enforce_chebyshev_bound(coeffs, abs(sc))
 
     @staticmethod
@@ -917,16 +983,9 @@ class QSPPhaseFinder:
             raise ValidationError(f"|scale| must be in (0, 1); got {sc}.")
 
         n_proj = max(128, 4 * d + 16)
-        theta = np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj
-        x = np.cos(theta)
+        x = np.cos(np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj)
         vals = sc * np.tanh(b * x)
-        ext = np.concatenate([vals, vals[-2:0:-1]])
-        raw = np.real(np.fft.rfft(ext)) / n_proj
-        raw[0] *= 0.5
-        raw[-1] *= 0.5
-        coeffs = np.zeros(d + 1, dtype=np.float64)
-        coeffs[: d + 1] = raw[: d + 1]
-        coeffs[0::2] = 0.0
+        coeffs = _cheb_project_lobatto(vals, d, parity=1)
         return _enforce_chebyshev_bound(coeffs, abs(sc))
 
     @staticmethod
@@ -952,17 +1011,10 @@ class QSPPhaseFinder:
             raise ValidationError(f"|scale| must be in (0, 1); got {sc}.")
 
         n_proj = max(128, 4 * d + 16)
-        theta = np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj
-        x = np.cos(theta)
+        x = np.cos(np.pi * np.arange(n_proj + 1, dtype=np.float64) / n_proj)
         exponent = np.clip(sh * (x * x - th * th), -500.0, 500.0)
         vals = sc / (1.0 + np.exp(exponent))
-        ext = np.concatenate([vals, vals[-2:0:-1]])
-        raw = np.real(np.fft.rfft(ext)) / n_proj
-        raw[0] *= 0.5
-        raw[-1] *= 0.5
-        coeffs = np.zeros(d + 1, dtype=np.float64)
-        coeffs[: d + 1] = raw[: d + 1]
-        coeffs[1::2] = 0.0
+        coeffs = _cheb_project_lobatto(vals, d, parity=0)
         return _enforce_chebyshev_bound(coeffs, abs(sc))
 
 
@@ -980,6 +1032,57 @@ class QSVTReport:
     phase_error: float | None
     input_singular_values: np.ndarray
     output_singular_values: np.ndarray
+
+
+def _build_qsvt_unitary_from_svd(
+    W: np.ndarray,
+    s_norm: np.ndarray,
+    Vh: np.ndarray,
+    phases: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, complex]:
+    """Construct exact QSVT sequence unitary in the SVD block-diagonal basis.
+
+    Returns ``(U, a_sv, a0)`` where ``U`` is the ``(m + n, m + n)`` QSVT unitary,
+    ``a_sv`` are the QSP polynomial values on ``s_norm``, and ``a0`` is the value at ``0``.
+    """
+    m = W.shape[0]
+    n = Vh.shape[0]
+    k = min(m, n)
+    d = phases.size - 1
+
+    pts = np.empty(k + 1, dtype=np.float64)
+    pts[:k] = s_norm
+    pts[k] = 0.0
+    a_all, b_all = _eval_qsp_ab(phases, pts)
+    a_sv = a_all[:k]
+    b_sv = b_all[:k]
+    a0 = a_all[k]
+    b0 = b_all[k]
+
+    V = Vh.conj().T
+    Wh = W.conj().T
+    U = np.empty((m + n, m + n), dtype=np.complex128)
+
+    if d % 2 == 1:
+        U[:m, :n] = (W[:, :k] * a_sv) @ Vh[:k, :]
+        bm = np.full(m, b0, dtype=np.complex128)
+        bm[:k] = b_sv
+        U[:m, n:] = (W * bm) @ Wh
+        bn = np.full(n, -np.conj(b0), dtype=np.complex128)
+        bn[:k] = -np.conj(b_sv)
+        U[m:, :n] = (V * bn) @ Vh
+        U[m:, n:] = (V[:, :k] * np.conj(a_sv)) @ Wh[:k, :]
+    else:
+        an = np.full(n, a0, dtype=np.complex128)
+        an[:k] = a_sv
+        U[:n, :n] = (V * an) @ Vh
+        U[:n, n:] = (V[:, :k] * b_sv) @ Wh[:k, :]
+        U[n:, :n] = (W[:, :k] * (-np.conj(b_sv))) @ Vh[:k, :]
+        am = np.full(m, np.conj(a0), dtype=np.complex128)
+        am[:k] = np.conj(a_sv)
+        U[n:, n:] = (W * am) @ Wh
+
+    return U, a_sv, complex(a0)
 
 
 class QSVTTransform:
@@ -1051,50 +1154,99 @@ class QSVTTransform:
         tilde = _qsp_to_qsvt_phases(phases)
         U_dag = U_A.conj().T
         dim = m + n
+        ep = np.exp(1j * tilde)
+        ep_c = np.conj(ep)
 
-        def _pi_diag(angle: float, top_dim: int) -> np.ndarray:
+        def _pi_diag(k_idx: int, top_dim: int) -> np.ndarray:
             diag = np.empty(dim, dtype=np.complex128)
-            diag[:top_dim] = np.exp(1j * angle)
-            diag[top_dim:] = np.exp(-1j * angle)
+            diag[:top_dim] = ep[k_idx]
+            diag[top_dim:] = ep_c[k_idx]
             return diag
 
         # Right-to-left: input starts in space with top subspace dimension n
-        M = np.diag(_pi_diag(float(tilde[d]), n))
+        M = np.diag(_pi_diag(d, n))
         for step_idx in range(1, d + 1):
             phi_idx = d - step_idx
             if step_idx % 2 == 1:
                 M = U_A @ M
-                M = _pi_diag(float(tilde[phi_idx]), m)[:, None] * M
+                M *= _pi_diag(phi_idx, m)[:, None]
             else:
                 M = U_dag @ M
-                M = _pi_diag(float(tilde[phi_idx]), n)[:, None] * M
+                M *= _pi_diag(phi_idx, n)[:, None]
 
         return (1j**d) * M
 
     def apply(self) -> QSVTReport:
         """Execute the QSVT sequence and return a ``QSVTReport``."""
         m, n = self.block_encoding.system_shape
-        U_A = self.block_encoding.unitary
         out_rows = m if self.parity == 1 else n
         out_cols = n
+        svd_cache = getattr(self.block_encoding, "_svd_cache", None)
 
-        U_plus = self._apply_single_sequence(U_A, self.phases, m, n)
-        if self.real_part:
-            U_minus = self._apply_single_sequence(U_A, -self.phases, m, n)
-            U_sum = 0.5 * (U_plus + U_minus)
-            U_diff = 0.5 * (U_plus - U_minus)
-            full_unitary = np.block([[U_sum, U_diff], [U_diff, U_sum]])
-            transformed = U_sum[:out_rows, :out_cols].copy()
+        if svd_cache is not None:
+            W, s_norm, Vh = svd_cache
+            U_plus, a_sv_p, a0_p = _build_qsvt_unitary_from_svd(W, s_norm, Vh, self.phases)
+            dim_sub = m + n
+            eye_sub = np.eye(dim_sub, dtype=np.complex128)
+            if self.real_part:
+                U_minus, a_sv_m, a0_m = _build_qsvt_unitary_from_svd(W, s_norm, Vh, -self.phases)
+                U_sum = 0.5 * (U_plus + U_minus)
+                U_diff = 0.5 * (U_plus - U_minus)
+                full_unitary = np.empty((2 * dim_sub, 2 * dim_sub), dtype=np.complex128)
+                full_unitary[:dim_sub, :dim_sub] = U_sum
+                full_unitary[:dim_sub, dim_sub:] = U_diff
+                full_unitary[dim_sub:, :dim_sub] = U_diff
+                full_unitary[dim_sub:, dim_sub:] = U_sum
+                transformed = U_sum[:out_rows, :out_cols].copy()
+
+                # Block-Hadamard similarity preserves Frobenius norm:
+                # ||F^H F - I||_F^2 == ||U_+^H U_+ - I||_F^2 + ||U_-^H U_- - I||_F^2
+                err_p = U_plus.conj().T @ U_plus - eye_sub
+                err_m = U_minus.conj().T @ U_minus - eye_sub
+                unitarity_error = float(
+                    np.hypot(
+                        np.linalg.norm(err_p, ord="fro"),
+                        np.linalg.norm(err_m, ord="fro"),
+                    )
+                )
+                a_sv_eff = 0.5 * (a_sv_p + a_sv_m)
+                a0_eff = 0.5 * (a0_p + a0_m)
+            else:
+                full_unitary = U_plus
+                transformed = U_plus[:out_rows, :out_cols].copy()
+                unitarity_error = float(
+                    np.linalg.norm(U_plus.conj().T @ U_plus - eye_sub, ord="fro")
+                )
+                a_sv_eff = a_sv_p
+                a0_eff = a0_p
+
+            in_sv = s_norm.copy()
+            if self.parity == 1:
+                out_sv = np.sort(np.abs(a_sv_eff))[::-1].astype(np.float64, copy=False)
+            else:
+                k = min(m, n)
+                an_eff = np.full(n, abs(a0_eff), dtype=np.float64)
+                an_eff[:k] = np.abs(a_sv_eff)
+                out_sv = np.sort(an_eff)[::-1]
         else:
-            full_unitary = U_plus
-            transformed = U_plus[:out_rows, :out_cols].copy()
+            U_A = self.block_encoding.unitary
+            U_plus = self._apply_single_sequence(U_A, self.phases, m, n)
+            if self.real_part:
+                U_minus = self._apply_single_sequence(U_A, -self.phases, m, n)
+                U_sum = 0.5 * (U_plus + U_minus)
+                U_diff = 0.5 * (U_plus - U_minus)
+                full_unitary = np.block([[U_sum, U_diff], [U_diff, U_sum]])
+                transformed = U_sum[:out_rows, :out_cols].copy()
+            else:
+                full_unitary = U_plus
+                transformed = U_plus[:out_rows, :out_cols].copy()
 
-        dim = full_unitary.shape[0]
-        unitarity_error = float(
-            np.linalg.norm(full_unitary.conj().T @ full_unitary - np.eye(dim), ord="fro")
-        )
-        in_sv = np.linalg.svd(self.block_encoding.normalized_matrix, compute_uv=False)
-        out_sv = np.linalg.svd(transformed, compute_uv=False)
+            dim = full_unitary.shape[0]
+            unitarity_error = float(
+                np.linalg.norm(full_unitary.conj().T @ full_unitary - np.eye(dim), ord="fro")
+            )
+            in_sv = np.linalg.svd(self.block_encoding.normalized_matrix, compute_uv=False)
+            out_sv = np.linalg.svd(transformed, compute_uv=False)
 
         return QSVTReport(
             transformed_matrix=transformed,
@@ -1111,7 +1263,36 @@ class QSVTTransform:
 
     def transformed_matrix(self) -> np.ndarray:
         """Return the top-left transformed sub-block ``P^(SV)(A / alpha)``."""
-        return self.apply().transformed_matrix
+        svd_cache = getattr(self.block_encoding, "_svd_cache", None)
+        if svd_cache is None:
+            return self.apply().transformed_matrix
+
+        W, s_norm, Vh = svd_cache
+        m = W.shape[0]
+        n = Vh.shape[0]
+        k = min(m, n)
+
+        if self.parity == 1:
+            a_p, _ = _eval_qsp_ab(self.phases, s_norm)
+            if self.real_part:
+                a_m, _ = _eval_qsp_ab(-self.phases, s_norm)
+                a_eff = 0.5 * (a_p + a_m)
+            else:
+                a_eff = a_p
+            return (W[:, :k] * a_eff) @ Vh[:k, :]
+
+        pts = np.empty(k + 1, dtype=np.float64)
+        pts[:k] = s_norm
+        pts[k] = 0.0
+        a_p, _ = _eval_qsp_ab(self.phases, pts)
+        if self.real_part:
+            a_m, _ = _eval_qsp_ab(-self.phases, pts)
+            a_eff_all = 0.5 * (a_p + a_m)
+        else:
+            a_eff_all = a_p
+        an = np.full(n, a_eff_all[k], dtype=np.complex128)
+        an[:k] = a_eff_all[:k]
+        return (Vh.conj().T * an) @ Vh
 
     def to_circuit(self, *, max_qubits: int = 8) -> Circuit:
         """Export the QSVT sequence as an OpenQML ``Circuit`` using custom unitary gates.

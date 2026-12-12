@@ -51,9 +51,50 @@ def _use_triton_kernel(state, matrix, torch):
     return (
         os.environ.get("TRITON_INTERPRET") == "1"
         and _has_triton()
+        and not _torch_capturing(state)
         and state.dtype in (torch.complex64, torch.complex128)
-        and (matrix is None or (matrix.device == state.device and matrix.dtype == state.dtype))
+        and torch.autograd.forward_ad.unpack_dual(state).tangent is None
+        and (
+            matrix is None
+            or (
+                matrix.device == state.device
+                and matrix.dtype == state.dtype
+                and not _torch_capturing(matrix)
+                and torch.autograd.forward_ad.unpack_dual(matrix).tangent is None
+            )
+        )
     )
+
+
+def _iter_leaf_items(items):
+    for item in items:
+        if item is None:
+            continue
+        if _is_torch_tensor(item):
+            yield item
+        elif isinstance(item, (list, tuple)):
+            yield from _iter_leaf_items(item)
+        else:
+            yield item
+
+
+def _all_triton_eligible(torch, primary, *others, match_dtype: bool = False):
+    if not _is_torch_tensor(primary) or not _use_triton_kernel(primary, None, torch):
+        return False
+    for item in _iter_leaf_items(others):
+        if not _is_torch_tensor(item):
+            if match_dtype:
+                return False
+            continue
+        if item.device != primary.device:
+            return False
+        if _torch_capturing(item):
+            return False
+        if torch.autograd.forward_ad.unpack_dual(item).tangent is not None:
+            return False
+        if match_dtype and item.dtype != primary.dtype:
+            return False
+    return True
 
 
 def matrix_cotangent(state, cotangent, wires, width, ops, matrix_shape=None):
@@ -554,7 +595,9 @@ def device_pauli_inner_product(bra, ket, flips, signs, y_mod4, torch):
 
 
 def device_trajectory_pauli_jump_(states, pauli_codes, n_qubits, torch):
-    if supports_device_kernel(states, None, torch):
+    if supports_device_kernel(states, None, torch) and not (
+        torch.is_grad_enabled() and states.requires_grad
+    ):
         from ._triton_kernels import launch_trajectory_pauli_jump_
 
         return launch_trajectory_pauli_jump_(states, pauli_codes, n_qubits)
@@ -827,7 +870,10 @@ class DeviceStateVector:
                 )
             itemsize = 8 if torch_dtype == torch.complex64 else 16
             kernel.admit(self.dim, budget_mb, itemsize=itemsize)
-            target_device = torch.device("cuda" if device == "torch" else (device or "cpu"))
+            if device is None and initial_state is not None and _is_torch_tensor(initial_state):
+                target_device = initial_state.device
+            else:
+                target_device = torch.device("cuda" if device == "torch" else (device or "cpu"))
             if target_device.type == "cuda":
                 try:
                     cuda_ok = bool(torch.cuda.is_available())
@@ -844,7 +890,8 @@ class DeviceStateVector:
                     candidate = torch.as_tensor(
                         initial_state, device=target_device, dtype=torch_dtype
                     ).clone()
-                    self.host_to_device_transfers += 1
+                    if target_device.type != "cpu":
+                        self.host_to_device_transfers += 1
                 if tuple(candidate.shape) != (self.dim,):
                     raise ValidationError(
                         f"initial_state must have shape ({self.dim},), got "
@@ -1348,7 +1395,7 @@ def device_fubini_study_gram(psi, dpsi):
     """Dispatch Fubini-Study metric tensor g_ij to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(psi, None, torch) or (
+    if not _all_triton_eligible(torch, psi, dpsi, match_dtype=True) or (
         torch.is_grad_enabled() and (psi.requires_grad or dpsi.requires_grad)
     ):
         return None
@@ -1361,7 +1408,9 @@ def device_state_density_fidelity_batch(states, rho):
     """Dispatch batched <psi_b|rho|psi_b> fidelities to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(states, None, torch) or _any_requires_grad(torch, states, rho):
+    if not _all_triton_eligible(torch, states, rho, match_dtype=True) or _any_requires_grad(
+        torch, states, rho
+    ):
         return None
     from ._triton_kernels import launch_state_density_fidelity_batch
 
@@ -1372,7 +1421,9 @@ def execute_device_gate_tape(state, arities, qubits, matrices, offsets=None):
     """Dispatch a fused 1Q/2Q/3Q/4Q gate tape to Triton GPU kernels when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or _any_requires_grad(torch, state, matrices):
+    if not _all_triton_eligible(torch, state, matrices) or _any_requires_grad(
+        torch, state, matrices
+    ):
         return None
     from ._triton_kernels import launch_gate_tape
 
@@ -1385,8 +1436,10 @@ def execute_device_adjoint_vjp_tape(
     """Dispatch fused reverse-mode adjoint VJP tape to Triton GPU kernels when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or _any_requires_grad(
-        torch, state, costate, inv_matrices
+    if (
+        not _all_triton_eligible(torch, state, costate, match_dtype=True)
+        or not _all_triton_eligible(torch, state, inv_matrices)
+        or _any_requires_grad(torch, state, costate, inv_matrices)
     ):
         return None
     from ._triton_kernels import launch_adjoint_vjp_tape
@@ -1398,7 +1451,7 @@ def apply_device_mps_1q_site(site, matrix):
     "Dispatch 1-qubit MPS site tensor update (chi_L, 2, chi_R) to Triton GPU kernel when active."
     import torch
 
-    if not _use_triton_kernel(site, None, torch) or _any_requires_grad(torch, site, matrix):
+    if not _all_triton_eligible(torch, site, matrix) or _any_requires_grad(torch, site, matrix):
         return None
     from ._triton_kernels import launch_mps_apply_1q_site
 
@@ -1409,7 +1462,11 @@ def contract_device_mps_2q_gate(left, right, matrix):
     """Dispatch fused 2-site MPS contraction + 4x4 gate to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(left, None, torch) or _any_requires_grad(torch, left, right, matrix):
+    if (
+        not _all_triton_eligible(torch, left, right, match_dtype=True)
+        or not _all_triton_eligible(torch, left, matrix)
+        or _any_requires_grad(torch, left, right, matrix)
+    ):
         return None
     from ._triton_kernels import launch_mps_contract_2q_gate
 
@@ -1420,7 +1477,7 @@ def mps_device_transfer_left(env, site, pauli_code: int):
     """Dispatch MPS Pauli transfer-matrix contraction to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(site, None, torch) or (
+    if not _all_triton_eligible(torch, site, env, match_dtype=True) or (
         torch.is_grad_enabled() and (env.requires_grad or site.requires_grad)
     ):
         return None
@@ -1433,7 +1490,7 @@ def mps_device_transfer_right(env, site, pauli_code: int):
     "Dispatch MPS right-environment Pauli transfer contraction to Triton GPU kernel when active."
     import torch
 
-    if not _use_triton_kernel(site, None, torch) or (
+    if not _all_triton_eligible(torch, site, env, match_dtype=True) or (
         torch.is_grad_enabled() and (env.requires_grad or site.requires_grad)
     ):
         return None
@@ -1446,7 +1503,7 @@ def apply_device_phase_table(state, qubits, phases):
     """Dispatch diagonal phase-table multiplication to Triton GPU kernel when active."""
     import torch
 
-    if not _use_triton_kernel(state, None, torch) or _any_requires_grad(torch, state, phases):
+    if not _all_triton_eligible(torch, state, phases) or _any_requires_grad(torch, state, phases):
         return None
     from ._triton_kernels import launch_apply_phase_table
 
@@ -1459,7 +1516,7 @@ def mps_overlap_device(sites_a, sites_b):
 
     if (
         not sites_a
-        or not _use_triton_kernel(sites_a[0], None, torch)
+        or not _all_triton_eligible(torch, sites_a[0], sites_a[1:], sites_b, match_dtype=True)
         or (
             torch.is_grad_enabled()
             and (any(s.requires_grad for s in sites_a) or any(s.requires_grad for s in sites_b))
@@ -1477,7 +1534,7 @@ def mps_pauli_expectation_batch_device(sites, codes, starts, stops):
 
     if (
         not sites
-        or not _use_triton_kernel(sites[0], None, torch)
+        or not _all_triton_eligible(torch, sites[0], sites[1:], match_dtype=True)
         or (torch.is_grad_enabled() and any(s.requires_grad for s in sites))
     ):
         return None
@@ -1492,7 +1549,8 @@ def mps_local_expectation_device(sites_a, sites_b, site_a: int, site_b: int, op_
 
     if (
         not sites_a
-        or not _use_triton_kernel(sites_a[0], None, torch)
+        or not _all_triton_eligible(torch, sites_a[0], sites_a[1:], sites_b, match_dtype=True)
+        or not _all_triton_eligible(torch, sites_a[0], op_matrix)
         or _any_requires_grad(torch, sites_a, sites_b, op_matrix)
     ):
         return None

@@ -1,13 +1,15 @@
 """Quantum Topological Data Analysis (QTDA) and Combinatorial Hodge Laplacian Engine.
 
-Pure-NumPy and OpenQML IR/Simulator persistent topological feature extraction
+Pure-NumPy/SciPy and OpenQML IR/Simulator persistent topological feature extraction
 and combinatorial Hodge-Laplacian spectral analysis:
 
-- ``SimplicialComplex``: Vietoris-Rips simplicial complexes up to 2-simplices
-  (vertices, edges, triangles), oriented boundary operators :math:`\\partial_1, \\partial_2`,
-  and chain-complex verification :math:`\\partial_1 \\partial_2 = 0`.
+- ``SimplicialComplex``: Vietoris-Rips simplicial complexes up to 3-simplices
+  (vertices, edges, triangles, tetrahedra), oriented sparse/dense boundary operators
+  :math:`\\partial_1, \\partial_2, \\partial_3`, and chain-complex verification
+  :math:`\\partial_1 \\partial_2 = 0`, :math:`\\partial_2 \\partial_3 = 0`.
 - ``QuantumHodgeLaplacian``: symmetric positive semi-definite combinatorial Hodge
-  Laplacians :math:`\\Delta_0, \\Delta_1, \\Delta_2`, Betti numbers :math:`\\beta_0, \\beta_1`,
+  Laplacians :math:`\\Delta_0, \\Delta_1, \\Delta_2`, Betti numbers :math:`\\beta_0, \\beta_1,
+  \\beta_2`,
   heat-kernel traces :math:`\\mathrm{Tr}(e^{-t \\Delta_k})`, thermal density matrices
   :math:`\\rho_k(t)`, von Neumann spectral entropy, and OpenQML evolution circuits
   :math:`U_k(t) = e^{-i t \\Delta_k}` simulated via ``openqml.sim.dense.statevector``.
@@ -38,6 +40,51 @@ __all__ = [
     "QuantumHodgeLaplacian",
     "QuantumTopologicalFeatureExtractor",
 ]
+
+_MOD_PRIME = 2_147_483_647  # 2^31 - 1 (Mersenne prime for exact sparse rank)
+_LARGE_SPARSE_BETTI_DIM = 512
+_LARGE_SPARSE_GAP_DIM = 200
+
+_SP_SPARSE: Any = None
+_SP_CSGRAPH: Any = None
+_SP_SPLINALG: Any = None
+_SP_DISTANCE: Any = None
+
+
+def _get_scipy_sparse() -> Any:
+    global _SP_SPARSE
+    if _SP_SPARSE is None:
+        import scipy.sparse as sp
+
+        _SP_SPARSE = sp
+    return _SP_SPARSE
+
+
+def _get_scipy_csgraph() -> Any:
+    global _SP_CSGRAPH
+    if _SP_CSGRAPH is None:
+        import scipy.sparse.csgraph as csgraph
+
+        _SP_CSGRAPH = csgraph
+    return _SP_CSGRAPH
+
+
+def _get_scipy_splinalg() -> Any:
+    global _SP_SPLINALG
+    if _SP_SPLINALG is None:
+        import scipy.sparse.linalg as splinalg
+
+        _SP_SPLINALG = splinalg
+    return _SP_SPLINALG
+
+
+def _get_scipy_distance() -> Any:
+    global _SP_DISTANCE
+    if _SP_DISTANCE is None:
+        import scipy.spatial.distance as distance
+
+        _SP_DISTANCE = distance
+    return _SP_DISTANCE
 
 
 def _validate_positive_int(
@@ -127,40 +174,87 @@ def _validate_float_sequence(
     return np.asarray(cleaned, dtype=np.float64)
 
 
-def _pairwise_euclidean_distances(points: np.ndarray) -> np.ndarray:
-    """Compute a strictly symmetric pairwise Euclidean distance matrix without cancellation or
-    overflow.
-    """
+def _pairwise_euclidean_pdist(points: np.ndarray) -> np.ndarray:
+    """Compute condensed upper-triangular pairwise Euclidean distances safely."""
+    n = points.shape[0]
+    if n < 2:
+        return np.zeros((0,), dtype=np.float64)
     raw_scale = float(np.max(np.abs(points))) if points.size > 0 else 0.0
     if raw_scale == 0.0:
-        return np.zeros((points.shape[0], points.shape[0]), dtype=np.float64)
+        return np.zeros((n * (n - 1) // 2,), dtype=np.float64)
+
+    pdist = _get_scipy_distance().pdist
     if raw_scale > 1e100 or raw_scale < 1e-100:
         pts_s = points / raw_scale
         pts_s = pts_s - np.mean(pts_s, axis=0, keepdims=True)
         sub_scale = float(np.max(np.abs(pts_s)))
         if sub_scale == 0.0:
-            return np.zeros((points.shape[0], points.shape[0]), dtype=np.float64)
-        diff = pts_s[:, np.newaxis, :] - pts_s[np.newaxis, :, :]
+            return np.zeros((n * (n - 1) // 2,), dtype=np.float64)
         with np.errstate(over="ignore"):
-            dist = np.linalg.norm(diff, axis=-1) * raw_scale
-            dist = 0.5 * dist + 0.5 * dist.T
-    else:
-        pts = points - np.mean(points, axis=0, keepdims=True)
-        max_abs = float(np.max(np.abs(pts))) if pts.size > 0 else 0.0
-        if max_abs == 0.0:
-            return np.zeros((points.shape[0], points.shape[0]), dtype=np.float64)
-        if max_abs > 1e100 or max_abs < 1e-100:
-            pts_s = pts / max_abs
-            diff = pts_s[:, np.newaxis, :] - pts_s[np.newaxis, :, :]
-            with np.errstate(over="ignore"):
-                dist = np.linalg.norm(diff, axis=-1) * max_abs
-                dist = 0.5 * dist + 0.5 * dist.T
-        else:
-            diff = pts[:, np.newaxis, :] - pts[np.newaxis, :, :]
-            dist = np.linalg.norm(diff, axis=-1)
-            dist = 0.5 * dist + 0.5 * dist.T
-    np.fill_diagonal(dist, 0.0)
-    return dist
+            return pdist(pts_s, metric="euclidean") * raw_scale
+
+    pts = points - np.mean(points, axis=0, keepdims=True)
+    max_abs = float(np.max(np.abs(pts))) if pts.size > 0 else 0.0
+    if max_abs == 0.0:
+        return np.zeros((n * (n - 1) // 2,), dtype=np.float64)
+    if max_abs > 1e100 or max_abs < 1e-100:
+        pts_s = pts / max_abs
+        with np.errstate(over="ignore"):
+            return pdist(pts_s, metric="euclidean") * max_abs
+    return pdist(pts, metric="euclidean")
+
+
+def _pairwise_euclidean_distances(points: np.ndarray) -> np.ndarray:
+    """Compute a strictly symmetric pairwise Euclidean distance matrix without cancellation or
+    overflow.
+    """
+    n = points.shape[0]
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if n == 1:
+        return np.zeros((1, 1), dtype=np.float64)
+    condensed = _pairwise_euclidean_pdist(points)
+    return _get_scipy_distance().squareform(condensed)
+
+
+def _sparse_integer_rank(csc_mat: Any, prime: int = _MOD_PRIME) -> int:
+    """Compute exact rank of an integer sparse CSC boundary matrix via sparse column reduction."""
+    n_rows, n_cols = csc_mat.shape
+    if n_rows == 0 or n_cols == 0 or csc_mat.nnz == 0:
+        return 0
+    indptr = csc_mat.indptr
+    indices = csc_mat.indices
+    data = csc_mat.data
+    pivots: list[dict[int, int] | None] = [None] * n_rows
+    rank = 0
+    for c in range(n_cols):
+        start = int(indptr[c])
+        end = int(indptr[c + 1])
+        if start == end:
+            continue
+        col: dict[int, int] = {}
+        for idx in range(start, end):
+            v = int(data[idx]) % prime
+            if v:
+                col[int(indices[idx])] = v
+        while col:
+            pr = max(col)
+            pv = col[pr]
+            piv_col = pivots[pr]
+            if piv_col is None:
+                if pv != 1:
+                    inv = pow(pv, prime - 2, prime)
+                    col = {r: (v * inv) % prime for r, v in col.items()}
+                pivots[pr] = col
+                rank += 1
+                break
+            for r, v in piv_col.items():
+                nv = (col.get(r, 0) - pv * v) % prime
+                if nv:
+                    col[r] = nv
+                else:
+                    col.pop(r, None)
+    return rank
 
 
 def _householder_state_prep_unitary(state: np.ndarray) -> np.ndarray:
@@ -192,7 +286,9 @@ def _householder_state_prep_unitary(state: np.ndarray) -> np.ndarray:
 
 
 class SimplicialComplex:
-    """Oriented abstract simplicial complex up to 2-simplices (vertices, edges, triangles)."""
+    """Oriented abstract simplicial complex up to 3-simplices (vertices, edges, triangles,
+    tetrahedra).
+    """
 
     def __init__(
         self,
@@ -284,16 +380,113 @@ class SimplicialComplex:
                 )
             tet_set.add(tet)
 
+        self._init_validated(
+            n_v=n_v,
+            edges=tuple(sorted(edge_set)),
+            triangles=tuple(sorted(tri_set)),
+            tetrahedra=tuple(sorted(tet_set)),
+            radius=radius,
+        )
+
+    def _init_validated(
+        self,
+        *,
+        n_v: int,
+        edges: tuple[tuple[int, int], ...],
+        triangles: tuple[tuple[int, int, int], ...],
+        tetrahedra: tuple[tuple[int, int, int, int], ...],
+        radius: float | None,
+    ) -> None:
         self._num_vertices: int = n_v
         self._vertices: tuple[tuple[int], ...] = tuple((idx,) for idx in range(n_v))
-        self._edges: tuple[tuple[int, int], ...] = tuple(sorted(edge_set))
-        self._triangles: tuple[tuple[int, int, int], ...] = tuple(sorted(tri_set))
-        self._tetrahedra: tuple[tuple[int, int, int, int], ...] = tuple(sorted(tet_set))
+        self._edges: tuple[tuple[int, int], ...] = edges
+        self._triangles: tuple[tuple[int, int, int], ...] = triangles
+        self._tetrahedra: tuple[tuple[int, int, int, int], ...] = tetrahedra
         self._radius: float | None = radius
         self._boundary_1_cache: np.ndarray | None = None
         self._boundary_2_cache: np.ndarray | None = None
         self._boundary_3_cache: np.ndarray | None = None
+        self._boundary_sparse_cache: dict[int, Any] = {}
         self._lock = threading.RLock()
+
+    @classmethod
+    def _from_validated_simplices(
+        cls,
+        *,
+        num_vertices: int,
+        edges: tuple[tuple[int, int], ...],
+        triangles: tuple[tuple[int, int, int], ...],
+        tetrahedra: tuple[tuple[int, int, int, int], ...],
+        radius: float | None = None,
+    ) -> SimplicialComplex:
+        obj = cls.__new__(cls)
+        obj._init_validated(
+            n_v=num_vertices,
+            edges=edges,
+            triangles=triangles,
+            tetrahedra=tetrahedra,
+            radius=radius,
+        )
+        return obj
+
+    @classmethod
+    def _from_distance_matrix(
+        cls,
+        dist: np.ndarray,
+        radius: float,
+        *,
+        tol: float = 0.0,
+    ) -> SimplicialComplex:
+        """Build a Vietoris-Rips simplicial complex from a precomputed symmetric distance matrix."""
+        n = dist.shape[0]
+        thresh = radius + tol
+        if n < 2:
+            return cls._from_validated_simplices(
+                num_vertices=n,
+                edges=(),
+                triangles=(),
+                tetrahedra=(),
+                radius=radius,
+            )
+
+        edge_u, edge_v = np.nonzero(np.triu(dist <= thresh, k=1))
+        if edge_u.size == 0:
+            return cls._from_validated_simplices(
+                num_vertices=n,
+                edges=(),
+                triangles=(),
+                tetrahedra=(),
+                radius=radius,
+            )
+
+        edges_list = list(zip(edge_u.tolist(), edge_v.tolist(), strict=False))
+        adj_bits = [0] * n
+        for u, v in edges_list:
+            adj_bits[u] |= 1 << v
+
+        triangles_list: list[tuple[int, int, int]] = []
+        tetrahedra_list: list[tuple[int, int, int, int]] = []
+        for i, j in edges_list:
+            common_ij = adj_bits[i] & adj_bits[j]
+            rem = common_ij
+            while rem:
+                lsb = rem & -rem
+                k = lsb.bit_length() - 1
+                triangles_list.append((i, j, k))
+                rem ^= lsb
+                common_ijk = common_ij & adj_bits[k]
+                while common_ijk:
+                    lsb4 = common_ijk & -common_ijk
+                    tetrahedra_list.append((i, j, k, lsb4.bit_length() - 1))
+                    common_ijk ^= lsb4
+
+        return cls._from_validated_simplices(
+            num_vertices=n,
+            edges=tuple(edges_list),
+            triangles=tuple(triangles_list),
+            tetrahedra=tuple(tetrahedra_list),
+            radius=radius,
+        )
 
     @classmethod
     def from_point_cloud(
@@ -303,44 +496,12 @@ class SimplicialComplex:
         *,
         tol: float = 0.0,
     ) -> SimplicialComplex:
-        """Build a Vietoris-Rips simplicial complex up to 2-simplices at the given radius."""
+        """Build a Vietoris-Rips simplicial complex up to 3-simplices at the given radius."""
         pts = _validate_point_cloud(points, "points")
         r = _validate_finite_float(radius, "radius", min_value=0.0)
         eps = _validate_finite_float(tol, "tol", min_value=0.0)
-        thresh = r + eps
-
-        n = pts.shape[0]
         dist = _pairwise_euclidean_distances(pts)
-
-        adj: list[set[int]] = [set() for _ in range(n)]
-        edges: list[tuple[int, int]] = []
-        for i in range(n):
-            for j in range(i + 1, n):
-                if dist[i, j] <= thresh:
-                    edges.append((i, j))
-                    adj[i].add(j)
-
-        triangles: list[tuple[int, int, int]] = []
-        for i, j in edges:
-            common = adj[i].intersection(adj[j])
-            for k in sorted(common):
-                if k > j:
-                    triangles.append((i, j, k))
-
-        tetrahedra: list[tuple[int, int, int, int]] = []
-        for i, j, k in triangles:
-            common_4 = adj[i].intersection(adj[j], adj[k])
-            for fourth in sorted(common_4):
-                if fourth > k:
-                    tetrahedra.append((i, j, k, fourth))
-
-        return cls(
-            num_vertices=n,
-            edges=edges,
-            triangles=triangles,
-            tetrahedra=tetrahedra,
-            radius=r,
-        )
+        return cls._from_distance_matrix(dist, r, tol=eps)
 
     @property
     def num_vertices(self) -> int:
@@ -403,18 +564,118 @@ class SimplicialComplex:
         )
         return counts[order]
 
+    def _boundary_sparse_ref(self, order: int) -> Any:
+        with self._lock:
+            cached = self._boundary_sparse_cache.get(order)
+            if cached is not None:
+                return cached
+            sp = _get_scipy_sparse()
+            if order == 1:
+                n0 = self._num_vertices
+                n1 = len(self._edges)
+                if n1 == 0:
+                    mat = sp.csc_matrix((n0, 0), dtype=np.float64)
+                else:
+                    edges_arr = np.asarray(self._edges, dtype=np.intp)
+                    indices = edges_arr.ravel()
+                    data = np.empty(2 * n1, dtype=np.float64)
+                    data[0::2] = -1.0
+                    data[1::2] = 1.0
+                    indptr = np.arange(0, 2 * n1 + 1, 2, dtype=np.intp)
+                    mat = sp.csc_matrix((data, indices, indptr), shape=(n0, n1))
+                    mat.has_sorted_indices = True
+            elif order == 2:
+                n1 = len(self._edges)
+                n2 = len(self._triangles)
+                if n2 == 0:
+                    mat = sp.csc_matrix((n1, 0), dtype=np.float64)
+                else:
+                    n_v = np.int64(self._num_vertices)
+                    edges_arr = np.asarray(self._edges, dtype=np.int64)
+                    tris_arr = np.asarray(self._triangles, dtype=np.int64)
+                    edge_keys = edges_arr[:, 0] * n_v + edges_arr[:, 1]
+                    face_keys = np.empty((n2, 3), dtype=np.int64)
+                    face_keys[:, 0] = tris_arr[:, 0] * n_v + tris_arr[:, 1]
+                    face_keys[:, 1] = tris_arr[:, 0] * n_v + tris_arr[:, 2]
+                    face_keys[:, 2] = tris_arr[:, 1] * n_v + tris_arr[:, 2]
+                    indices = np.searchsorted(edge_keys, face_keys.ravel()).astype(np.intp)
+                    data = np.empty(3 * n2, dtype=np.float64)
+                    data[0::3] = 1.0
+                    data[1::3] = -1.0
+                    data[2::3] = 1.0
+                    indptr = np.arange(0, 3 * n2 + 1, 3, dtype=np.intp)
+                    mat = sp.csc_matrix((data, indices, indptr), shape=(n1, n2))
+                    mat.has_sorted_indices = True
+            else:
+                n2 = len(self._triangles)
+                n3 = len(self._tetrahedra)
+                if n3 == 0:
+                    mat = sp.csc_matrix((n2, 0), dtype=np.float64)
+                elif self._num_vertices <= 2_000_000:
+                    n_v = np.int64(self._num_vertices)
+                    tris_arr = np.asarray(self._triangles, dtype=np.int64)
+                    tets_arr = np.asarray(self._tetrahedra, dtype=np.int64)
+                    tri_keys = (tris_arr[:, 0] * n_v + tris_arr[:, 1]) * n_v + tris_arr[:, 2]
+                    face_keys = np.empty((n3, 4), dtype=np.int64)
+                    face_keys[:, 0] = (tets_arr[:, 0] * n_v + tets_arr[:, 1]) * n_v + tets_arr[:, 2]
+                    face_keys[:, 1] = (tets_arr[:, 0] * n_v + tets_arr[:, 1]) * n_v + tets_arr[:, 3]
+                    face_keys[:, 2] = (tets_arr[:, 0] * n_v + tets_arr[:, 2]) * n_v + tets_arr[:, 3]
+                    face_keys[:, 3] = (tets_arr[:, 1] * n_v + tets_arr[:, 2]) * n_v + tets_arr[:, 3]
+                    indices = np.searchsorted(tri_keys, face_keys.ravel()).astype(np.intp)
+                    data = np.empty(4 * n3, dtype=np.float64)
+                    data[0::4] = -1.0
+                    data[1::4] = 1.0
+                    data[2::4] = -1.0
+                    data[3::4] = 1.0
+                    indptr = np.arange(0, 4 * n3 + 1, 4, dtype=np.intp)
+                    mat = sp.csc_matrix((data, indices, indptr), shape=(n2, n3))
+                    mat.has_sorted_indices = True
+                else:
+                    tri_index = {tri: idx for idx, tri in enumerate(self._triangles)}
+                    indices = np.empty(4 * n3, dtype=np.intp)
+                    for col, (i, j, k, fourth) in enumerate(self._tetrahedra):
+                        base = 4 * col
+                        indices[base] = tri_index[(i, j, k)]
+                        indices[base + 1] = tri_index[(i, j, fourth)]
+                        indices[base + 2] = tri_index[(i, k, fourth)]
+                        indices[base + 3] = tri_index[(j, k, fourth)]
+                    data = np.empty(4 * n3, dtype=np.float64)
+                    data[0::4] = -1.0
+                    data[1::4] = 1.0
+                    data[2::4] = -1.0
+                    data[3::4] = 1.0
+                    indptr = np.arange(0, 4 * n3 + 1, 4, dtype=np.intp)
+                    mat = sp.csc_matrix((data, indices, indptr), shape=(n2, n3))
+                    mat.has_sorted_indices = True
+            self._boundary_sparse_cache[order] = mat
+            return mat
+
+    @property
+    def boundary_1_sparse(self) -> Any:
+        """Sparse CSC boundary operator d_1: C_1 -> C_0."""
+        return self._boundary_sparse_ref(1).copy()
+
+    @property
+    def boundary_2_sparse(self) -> Any:
+        """Sparse CSC boundary operator d_2: C_2 -> C_1."""
+        return self._boundary_sparse_ref(2).copy()
+
+    @property
+    def boundary_3_sparse(self) -> Any:
+        """Sparse CSC boundary operator d_3: C_3 -> C_2."""
+        return self._boundary_sparse_ref(3).copy()
+
+    def boundary_operator_sparse(self, k: int) -> Any:
+        """Return the sparse CSC k-th boundary operator d_k for k in {1, 2, 3}."""
+        order = _validate_positive_int(k, "k", min_value=1, max_value=3)
+        return self._boundary_sparse_ref(order).copy()
+
     @property
     def boundary_1(self) -> np.ndarray:
         """Exact boundary operator d_1: C_1 -> C_0 with d_1([i, j]) = [j] - [i]."""
         with self._lock:
             if self._boundary_1_cache is None:
-                n0 = self._num_vertices
-                n1 = len(self._edges)
-                b1 = np.zeros((n0, n1), dtype=np.float64)
-                for col, (i, j) in enumerate(self._edges):
-                    b1[i, col] = -1.0
-                    b1[j, col] = 1.0
-                self._boundary_1_cache = b1
+                self._boundary_1_cache = self._boundary_sparse_ref(1).toarray()
             return self._boundary_1_cache.copy()
 
     @property
@@ -422,15 +683,7 @@ class SimplicialComplex:
         "Exact boundary operator d_2: C_2 -> C_1 with d_2([i, j, k]) = [j, k] - [i, k] + [i, j]."
         with self._lock:
             if self._boundary_2_cache is None:
-                n1 = len(self._edges)
-                n2 = len(self._triangles)
-                b2 = np.zeros((n1, n2), dtype=np.float64)
-                edge_index = {edge: idx for idx, edge in enumerate(self._edges)}
-                for col, (i, j, k) in enumerate(self._triangles):
-                    b2[edge_index[(j, k)], col] = 1.0
-                    b2[edge_index[(i, k)], col] = -1.0
-                    b2[edge_index[(i, j)], col] = 1.0
-                self._boundary_2_cache = b2
+                self._boundary_2_cache = self._boundary_sparse_ref(2).toarray()
             return self._boundary_2_cache.copy()
 
     @property
@@ -438,16 +691,7 @@ class SimplicialComplex:
         """Return the alternating sum of the four oriented faces of each tetrahedron."""
         with self._lock:
             if self._boundary_3_cache is None:
-                n2 = len(self._triangles)
-                n3 = len(self._tetrahedra)
-                b3 = np.zeros((n2, n3), dtype=np.float64)
-                tri_index = {tri: idx for idx, tri in enumerate(self._triangles)}
-                for col, (i, j, k, fourth) in enumerate(self._tetrahedra):
-                    b3[tri_index[(j, k, fourth)], col] = 1.0
-                    b3[tri_index[(i, k, fourth)], col] = -1.0
-                    b3[tri_index[(i, j, fourth)], col] = 1.0
-                    b3[tri_index[(i, j, k)], col] = -1.0
-                self._boundary_3_cache = b3
+                self._boundary_3_cache = self._boundary_sparse_ref(3).toarray()
             return self._boundary_3_cache.copy()
 
     def boundary_operator(self, k: int) -> np.ndarray:
@@ -461,14 +705,15 @@ class SimplicialComplex:
 
     def chain_complex_residual(self) -> float:
         """Return max Frobenius norm of ||d_1 @ d_2||_F and ||d_2 @ d_3||_F."""
-        b1 = self.boundary_1
-        b2 = self.boundary_2
-        b3 = self.boundary_3
         res = 0.0
-        if b1.shape[1] > 0 and b2.shape[1] > 0:
-            res = max(res, float(np.linalg.norm(b1 @ b2)))
-        if b2.shape[1] > 0 and b3.shape[1] > 0:
-            res = max(res, float(np.linalg.norm(b2 @ b3)))
+        if len(self._edges) > 0 and len(self._triangles) > 0:
+            prod12 = self._boundary_sparse_ref(1) @ self._boundary_sparse_ref(2)
+            if prod12.nnz > 0:
+                res = max(res, float(np.linalg.norm(prod12.data)))
+        if len(self._triangles) > 0 and len(self._tetrahedra) > 0:
+            prod23 = self._boundary_sparse_ref(2) @ self._boundary_sparse_ref(3)
+            if prod23.nnz > 0:
+                res = max(res, float(np.linalg.norm(prod23.data)))
         return res
 
     def verify_chain_complex(self, atol: float = 1e-12) -> bool:
@@ -487,88 +732,221 @@ class QuantumHodgeLaplacian:
                 f"{type(simplicial_complex).__name__}."
             )
         self._complex = simplicial_complex
-        b1 = simplicial_complex.boundary_1
-        b2 = simplicial_complex.boundary_2
-        b3 = simplicial_complex.boundary_3
-
-        d0 = b1 @ b1.T
-        d0 = 0.5 * (d0 + d0.T)
-
-        if b1.shape[1] == 0:
-            d1 = np.zeros((0, 0), dtype=np.float64)
-        else:
-            d1_down = b1.T @ b1
-            d1_up = b2 @ b2.T if b2.shape[1] > 0 else np.zeros_like(d1_down)
-            d1 = d1_down + d1_up
-            d1 = 0.5 * (d1 + d1.T)
-
-        if b2.shape[1] == 0:
-            d2 = np.zeros((0, 0), dtype=np.float64)
-        else:
-            d2_down = b2.T @ b2
-            d2_up = b3 @ b3.T if b3.shape[1] > 0 else np.zeros_like(d2_down)
-            d2 = d2_down + d2_up
-            d2 = 0.5 * (d2 + d2.T)
-
-        self._laplacians: dict[int, np.ndarray] = {0: d0, 1: d1, 2: d2}
+        self._sparse_laplacians: dict[int, Any] = {}
+        self._dense_laplacians: dict[int, np.ndarray] = {}
+        self._evals_cache: dict[int, np.ndarray] = {}
         self._eig_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._rank_cache: dict[int, int] = {}
         self._lock = threading.RLock()
 
     @property
     def simplicial_complex(self) -> SimplicialComplex:
         return self._complex
 
+    def _laplacian_dim(self, order: int) -> int:
+        if order == 0:
+            return self._complex.num_vertices
+        if order == 1:
+            return self._complex.num_edges
+        return self._complex.num_triangles
+
+    def _sparse_laplacian_ref(self, order: int) -> Any:
+        with self._lock:
+            cached = self._sparse_laplacians.get(order)
+            if cached is not None:
+                return cached
+            sp = _get_scipy_sparse()
+            if order == 0:
+                b1 = self._complex._boundary_sparse_ref(1)
+                mat = (b1 @ b1.T).tocsr()
+            elif order == 1:
+                if self._complex.num_edges == 0:
+                    mat = sp.csr_matrix((0, 0), dtype=np.float64)
+                else:
+                    b1 = self._complex._boundary_sparse_ref(1)
+                    mat = b1.T @ b1
+                    if self._complex.num_triangles > 0:
+                        b2 = self._complex._boundary_sparse_ref(2)
+                        mat = mat + (b2 @ b2.T)
+                    mat = mat.tocsr()
+            else:
+                if self._complex.num_triangles == 0:
+                    mat = sp.csr_matrix((0, 0), dtype=np.float64)
+                else:
+                    b2 = self._complex._boundary_sparse_ref(2)
+                    mat = b2.T @ b2
+                    if self._complex.num_tetrahedra > 0:
+                        b3 = self._complex._boundary_sparse_ref(3)
+                        mat = mat + (b3 @ b3.T)
+                    mat = mat.tocsr()
+            self._sparse_laplacians[order] = mat
+            return mat
+
+    def _dense_laplacian_ref(self, order: int) -> np.ndarray:
+        with self._lock:
+            cached = self._dense_laplacians.get(order)
+            if cached is not None:
+                return cached
+            mat = self._sparse_laplacian_ref(order).toarray()
+            if mat.shape[0] > 0:
+                mat = 0.5 * (mat + mat.T)
+            self._dense_laplacians[order] = mat
+            return mat
+
+    def _boundary_rank(self, order: int) -> int:
+        with self._lock:
+            cached = self._rank_cache.get(order)
+            if cached is not None:
+                return cached
+            if order == 1:
+                n0 = self._complex.num_vertices
+                if self._complex.num_edges == 0:
+                    rank = 0
+                else:
+                    l0 = self._sparse_laplacian_ref(0)
+                    n_comp = int(
+                        _get_scipy_csgraph().connected_components(
+                            l0, directed=False, return_labels=False
+                        )
+                    )
+                    rank = n0 - n_comp
+            elif order == 2:
+                b2 = self._complex._boundary_sparse_ref(2)
+                rank = _sparse_integer_rank(b2)
+            else:
+                b3 = self._complex._boundary_sparse_ref(3)
+                rank = _sparse_integer_rank(b3)
+            self._rank_cache[order] = rank
+            return rank
+
     @property
     def delta_0(self) -> np.ndarray:
         """0-th combinatorial Hodge Laplacian Delta_0 = d_1 d_1^T."""
-        return self._laplacians[0].copy()
+        return self._dense_laplacian_ref(0).copy()
 
     @property
     def delta_1(self) -> np.ndarray:
         """1-st combinatorial Hodge Laplacian Delta_1 = d_1^T d_1 + d_2 d_2^T."""
-        return self._laplacians[1].copy()
+        return self._dense_laplacian_ref(1).copy()
 
     @property
     def delta_2(self) -> np.ndarray:
-        """2-nd combinatorial Hodge Laplacian Delta_2 = d_2^T d_2."""
-        return self._laplacians[2].copy()
+        """2-nd combinatorial Hodge Laplacian Delta_2 = d_2^T d_2 + d_3 d_3^T."""
+        return self._dense_laplacian_ref(2).copy()
 
     def laplacian(self, order: int) -> np.ndarray:
         """Return the k-th combinatorial Hodge Laplacian Delta_k for k in {0, 1, 2}."""
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)
-        return self._laplacians[k].copy()
+        return self._dense_laplacian_ref(k).copy()
+
+    def laplacian_sparse(self, order: int) -> Any:
+        """Return the sparse CSR k-th combinatorial Hodge Laplacian Delta_k for k in {0, 1, 2}."""
+        k = _validate_positive_int(order, "order", min_value=0, max_value=2)
+        return self._sparse_laplacian_ref(k).copy()
+
+    def _raw_eigenvalues(self, order: int) -> np.ndarray:
+        k = _validate_positive_int(order, "order", min_value=0, max_value=2)
+        with self._lock:
+            cached = self._evals_cache.get(k)
+            if cached is not None:
+                return cached
+            if k in self._eig_cache:
+                evals = self._eig_cache[k][0]
+                self._evals_cache[k] = evals
+                return evals
+
+            dim = self._laplacian_dim(k)
+            if dim == 0:
+                evals = np.zeros((0,), dtype=np.float64)
+                self._evals_cache[k] = evals
+                return evals
+
+            if k == 1:
+                n0 = self._complex.num_vertices
+                n1 = self._complex.num_edges
+                n2 = self._complex.num_triangles
+                if n2 == 0 and (0 in self._evals_cache or n0 < n1):
+                    evals0 = self._raw_eigenvalues(0)
+                    rank1 = self._boundary_rank(1)
+                    pos_down = (
+                        evals0[n0 - rank1 :] if rank1 > 0 else np.zeros((0,), dtype=np.float64)
+                    )
+                    n_zeros = n1 - pos_down.shape[0]
+                    if n_zeros >= 0:
+                        evals = np.concatenate([np.zeros(n_zeros, dtype=np.float64), pos_down])
+                        self._evals_cache[k] = evals
+                        return evals
+                elif 0 < n2 < int(0.75 * n1) and n1 > 64:
+                    evals0 = self._raw_eigenvalues(0)
+                    rank1 = self._boundary_rank(1)
+                    pos_down = (
+                        evals0[n0 - rank1 :] if rank1 > 0 else np.zeros((0,), dtype=np.float64)
+                    )
+                    b2 = self._complex._boundary_sparse_ref(2)
+                    up_gram = (b2.T @ b2).toarray()
+                    ev_up = np.linalg.eigvalsh(up_gram)
+                    pos_up = ev_up[ev_up > 1e-11]
+                    n_zeros = n1 - pos_down.shape[0] - pos_up.shape[0]
+                    if n_zeros >= 0:
+                        evals = np.concatenate(
+                            [np.zeros(n_zeros, dtype=np.float64), pos_down, pos_up]
+                        )
+                        evals.sort()
+                        self._evals_cache[k] = evals
+                        return evals
+            elif k == 2:
+                n1 = self._complex.num_edges
+                n2 = self._complex.num_triangles
+                n3 = self._complex.num_tetrahedra
+                if n3 == 0 and n1 < int(0.75 * n2) and n2 > 64:
+                    b2 = self._complex._boundary_sparse_ref(2)
+                    down_gram = (b2 @ b2.T).toarray()
+                    ev_down = np.linalg.eigvalsh(down_gram)
+                    pos_down = ev_down[ev_down > 1e-11]
+                    n_zeros = n2 - pos_down.shape[0]
+                    if n_zeros >= 0:
+                        evals = np.concatenate([np.zeros(n_zeros, dtype=np.float64), pos_down])
+                        self._evals_cache[k] = evals
+                        return evals
+
+            mat = self._dense_laplacian_ref(k)
+            evals = np.linalg.eigvalsh(mat)
+            self._evals_cache[k] = evals
+            return evals
 
     def _raw_eigendecomposition(self, order: int) -> tuple[np.ndarray, np.ndarray]:
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)
         with self._lock:
             if k not in self._eig_cache:
-                mat = self._laplacians[k]
-                if mat.shape[0] == 0:
-                    self._eig_cache[k] = (
-                        np.zeros((0,), dtype=np.float64),
-                        np.zeros((0, 0), dtype=np.float64),
-                    )
+                dim = self._laplacian_dim(k)
+                if dim == 0:
+                    evals = np.zeros((0,), dtype=np.float64)
+                    evecs = np.zeros((0, 0), dtype=np.float64)
+                    self._eig_cache[k] = (evals, evecs)
+                    self._evals_cache[k] = evals
                 else:
+                    mat = self._dense_laplacian_ref(k)
                     evals, evecs = np.linalg.eigh(mat)
                     self._eig_cache[k] = (evals, evecs)
+                    self._evals_cache[k] = evals
             return self._eig_cache[k]
 
     def is_symmetric_psd(self, order: int, tol: float = 1e-10) -> bool:
         """Check symmetry and positive semi-definiteness of Delta_k within tol."""
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)
         eps = _validate_finite_float(tol, "tol", min_value=0.0)
-        mat = self._laplacians[k]
+        mat = self._sparse_laplacian_ref(k)
         if mat.shape[0] == 0:
             return True
-        sym_err = float(np.max(np.abs(mat - mat.T)))
-        if sym_err > eps:
+        diff = mat - mat.T
+        if diff.nnz > 0 and float(np.max(np.abs(diff.data))) > eps:
             return False
-        evals, _ = self._raw_eigendecomposition(k)
+        evals = self._raw_eigenvalues(k)
         return bool(np.min(evals) >= -eps)
 
     def eigenvalues(self, order: int) -> np.ndarray:
         """Return sorted non-negative eigenvalues of Delta_k."""
-        evals, _ = self._raw_eigendecomposition(order)
+        evals = self._raw_eigenvalues(order)
         if evals.shape[0] == 0:
             return evals.copy()
         return np.maximum(evals, 0.0)
@@ -582,9 +960,27 @@ class QuantumHodgeLaplacian:
         """Return the k-th Betti number beta_k = dim ker(Delta_k)."""
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)
         eps = _validate_finite_float(tol, "tol", strictly_positive=True)
-        evals, _ = self._raw_eigendecomposition(k)
-        if evals.shape[0] == 0:
+        dim = self._laplacian_dim(k)
+        if dim == 0:
             return 0
+
+        if k in self._evals_cache:
+            return int(np.sum(np.abs(self._evals_cache[k]) <= eps))
+
+        if k == 0 and eps < 2.0 / max(1, dim * dim):
+            return dim - self._boundary_rank(1)
+
+        if k == 1 and self._complex.num_triangles == 0:
+            n0 = self._complex.num_vertices
+            if eps < 2.0 / max(1, n0 * n0):
+                return dim - self._boundary_rank(1)
+
+        if dim >= _LARGE_SPARSE_BETTI_DIM and eps <= 1e-6:
+            if k == 1:
+                return dim - self._boundary_rank(1) - self._boundary_rank(2)
+            return dim - self._boundary_rank(2) - self._boundary_rank(3)
+
+        evals = self._raw_eigenvalues(k)
         return int(np.sum(np.abs(evals) <= eps))
 
     def betti_numbers(self, tol: float = 1e-9) -> tuple[int, int]:
@@ -605,6 +1001,32 @@ class QuantumHodgeLaplacian:
         """Return the smallest strictly positive eigenvalue of Delta_k (or 0.0 if none)."""
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)
         eps = _validate_finite_float(tol, "tol", strictly_positive=True)
+        dim = self._laplacian_dim(k)
+        if dim == 0:
+            return 0.0
+
+        if k not in self._evals_cache and dim >= _LARGE_SPARSE_GAP_DIM and eps <= 1e-6:
+            beta_k = self.betti_number(k, tol=eps)
+            if beta_k >= dim:
+                return 0.0
+            k_req = beta_k + 1
+            if k_req + 2 < dim // 4:
+                try:
+                    l_sp = self._sparse_laplacian_ref(k)
+                    vals = _get_scipy_splinalg().eigsh(
+                        l_sp,
+                        k=k_req,
+                        sigma=-1e-2,
+                        which="LM",
+                        return_eigenvectors=False,
+                    )
+                    vals = np.sort(np.maximum(vals, 0.0))
+                    pos = vals[vals > eps]
+                    if pos.size > 0:
+                        return float(pos[0])
+                except Exception:
+                    pass
+
         evals = self.eigenvalues(k)
         pos = evals[evals > eps]
         return float(pos[0]) if pos.size > 0 else 0.0
@@ -675,17 +1097,24 @@ class QuantumHodgeLaplacian:
                 return np.zeros((0, 0), dtype=np.complex128)
             return np.eye(2, dtype=np.complex128)
 
-        two_pi = 2.0 * math.pi
-        angles = np.empty_like(evals, dtype=np.float64)
-        for idx, ev in enumerate(evals):
-            ev_f = float(ev)
-            if ev_f == 0.0 or t_val == 0.0:
-                angles[idx] = 0.0
-            elif abs(t_val) > 1e150 / max(1.0, abs(ev_f)):
-                period = two_pi / ev_f
-                angles[idx] = math.fmod(t_val, period) * ev_f
+        if t_val == 0.0:
+            angles = np.zeros_like(evals, dtype=np.float64)
+        else:
+            max_ev = float(np.max(np.abs(evals)))
+            if abs(t_val) <= 1e150 / max(1.0, max_ev):
+                angles = t_val * evals
             else:
-                angles[idx] = t_val * ev_f
+                two_pi = 2.0 * math.pi
+                angles = np.empty_like(evals, dtype=np.float64)
+                for idx, ev in enumerate(evals):
+                    ev_f = float(ev)
+                    if ev_f == 0.0:
+                        angles[idx] = 0.0
+                    elif abs(t_val) > 1e150 / max(1.0, abs(ev_f)):
+                        period = two_pi / ev_f
+                        angles[idx] = math.fmod(t_val, period) * ev_f
+                    else:
+                        angles[idx] = t_val * ev_f
         phases = np.exp(-1j * angles)
         u_sub = (evecs * phases[np.newaxis, :]) @ evecs.T.conj()
         if not pad_to_power_of_two:
@@ -743,7 +1172,7 @@ class QuantumHodgeLaplacian:
         t_val = _validate_finite_float(time, "time")
         q_limit = _validate_positive_int(max_qubits, "max_qubits", min_value=1, max_value=14)
 
-        dim = self._laplacians[k].shape[0]
+        dim = self._laplacian_dim(k)
         if dim == 0:
             raise ValidationError(
                 f"Cannot build quantum evolution circuit for empty order-{k} Hodge Laplacian."
@@ -795,7 +1224,7 @@ class QuantumHodgeLaplacian:
     ) -> float:
         """Compute survival probability |<psi_0 | exp(-i * t * Delta_k) | psi_0>|^2 via OpenQML."""
         k = _validate_positive_int(order, "order", min_value=0, max_value=2)
-        dim = self._laplacians[k].shape[0]
+        dim = self._laplacian_dim(k)
         if dim == 0:
             raise ValidationError(
                 f"Cannot compute quantum Loschmidt echo for empty order-{k} Hodge Laplacian."
@@ -857,6 +1286,30 @@ class PersistentTopologyReport:
         }
 
 
+def _vectorized_heat_and_entropy(
+    evals: np.ndarray,
+    times: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute heat-kernel traces and von Neumann spectral entropies across diffusion times."""
+    n_t = times.shape[0]
+    if evals.shape[0] == 0:
+        zeros = np.zeros(n_t, dtype=np.float64)
+        return zeros, zeros.copy()
+    with np.errstate(over="ignore"):
+        heat = np.sum(np.exp(-times[:, np.newaxis] * evals[np.newaxis, :]), axis=1)
+        rel = evals - float(evals[0])
+        shifted = -times[:, np.newaxis] * rel[np.newaxis, :]
+    weights = np.exp(shifted)
+    z = np.sum(weights, axis=1)
+    log_z = np.log(z)
+    probs = weights / z[:, np.newaxis]
+    log_p = shifted - log_z[:, np.newaxis]
+    valid = (probs > 0.0) & np.isfinite(log_p)
+    safe_log_p = np.where(valid, log_p, 0.0)
+    entropy = np.maximum(0.0, -np.sum(probs * safe_log_p, axis=1))
+    return heat, entropy
+
+
 class QuantumTopologicalFeatureExtractor:
     """Multi-scale Vietoris-Rips persistent Betti and quantum heat-kernel feature extractor."""
 
@@ -909,6 +1362,25 @@ class QuantumTopologicalFeatureExtractor:
     def diffusion_times(self) -> np.ndarray:
         return self._diffusion_times.copy()
 
+    def _resolve_radii_from_condensed(
+        self,
+        condensed: np.ndarray,
+        radii: Sequence[float] | None,
+    ) -> np.ndarray:
+        if radii is not None:
+            return np.sort(
+                _validate_float_sequence(radii, "radii", strictly_positive=False, min_value=0.0)
+            )
+        if self._radii is not None:
+            return self._radii.copy()
+        pos = condensed[condensed > 0.0]
+        if pos.size == 0:
+            return np.linspace(0.0, 1.0, self._num_auto_radii, dtype=np.float64)
+        pos_finite = pos[np.isfinite(pos)]
+        max_safe = 0.5 * float(np.finfo(np.float64).max)
+        d_max = min(float(np.max(pos_finite)), max_safe) if pos_finite.size > 0 else max_safe
+        return np.linspace(0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64)
+
     def _resolve_radii(self, points: np.ndarray, radii: Sequence[float] | None) -> np.ndarray:
         if radii is not None:
             return np.sort(
@@ -916,15 +1388,8 @@ class QuantumTopologicalFeatureExtractor:
             )
         if self._radii is not None:
             return self._radii.copy()
-        dist = _pairwise_euclidean_distances(points)
-        upper = dist[np.triu_indices(points.shape[0], k=1)]
-        pos = upper[upper > 0.0]
-        if pos.size == 0:
-            return np.linspace(0.0, 1.0, self._num_auto_radii, dtype=np.float64)
-        pos_finite = pos[np.isfinite(pos)]
-        max_safe = 0.5 * float(np.finfo(np.float64).max)
-        d_max = min(float(np.max(pos_finite)), max_safe) if pos_finite.size > 0 else max_safe
-        return np.linspace(0.05 * d_max, 0.95 * d_max, self._num_auto_radii, dtype=np.float64)
+        condensed = _pairwise_euclidean_pdist(points)
+        return self._resolve_radii_from_condensed(condensed, None)
 
     def extract(
         self,
@@ -934,8 +1399,16 @@ class QuantumTopologicalFeatureExtractor:
     ) -> PersistentTopologyReport:
         """Extract persistent Betti curves and quantum heat-kernel topological fingerprint."""
         pts = _validate_point_cloud(points, "points")
-        grid = self._resolve_radii(pts, radii)
+        n = pts.shape[0]
+        condensed = _pairwise_euclidean_pdist(pts)
+        grid = self._resolve_radii_from_condensed(condensed, radii)
+        dist = (
+            _get_scipy_distance().squareform(condensed)
+            if n >= 2
+            else np.zeros((n, n), dtype=np.float64)
+        )
         times = self._diffusion_times
+        eps = self._tol
 
         n_r = grid.shape[0]
         n_t = times.shape[0]
@@ -950,25 +1423,54 @@ class QuantumTopologicalFeatureExtractor:
         ent0 = np.zeros((n_r, n_t), dtype=np.float64)
         ent1 = np.zeros((n_r, n_t), dtype=np.float64)
         max_residual = 0.0
+        prev_edge_count = -1
 
         for i, r in enumerate(grid):
-            sc = SimplicialComplex.from_point_cloud(pts, float(r), tol=self._complex_tol)
+            r_float = float(r)
+            thresh = r_float + self._complex_tol
+            edge_count = int(np.count_nonzero(condensed <= thresh)) if condensed.size > 0 else 0
+
+            if i > 0 and edge_count == prev_edge_count:
+                b0_curve[i] = b0_curve[i - 1]
+                b1_curve[i] = b1_curve[i - 1]
+                euler_curve[i] = euler_curve[i - 1]
+                gap0_curve[i] = gap0_curve[i - 1]
+                gap1_curve[i] = gap1_curve[i - 1]
+                heat0[i] = heat0[i - 1]
+                heat1[i] = heat1[i - 1]
+                ent0[i] = ent0[i - 1]
+                ent1[i] = ent1[i - 1]
+                continue
+
+            prev_edge_count = edge_count
+            if edge_count == 0:
+                b0_curve[i] = n
+                b1_curve[i] = 0
+                euler_curve[i] = n
+                gap0_curve[i] = 0.0
+                gap1_curve[i] = 0.0
+                heat0[i] = float(n)
+                ent0[i] = math.log(n) if n > 1 else 0.0
+                continue
+
+            sc = SimplicialComplex._from_distance_matrix(dist, r_float, tol=self._complex_tol)
             max_residual = max(max_residual, sc.chain_complex_residual())
             hodge = QuantumHodgeLaplacian(sc)
 
-            b0, b1 = hodge.betti_numbers(tol=self._tol)
-            b0_curve[i] = b0
-            b1_curve[i] = b1
-            euler_curve[i] = sc.euler_characteristic
-            gap0_curve[i] = hodge.spectral_gap(0, tol=self._tol)
-            gap1_curve[i] = hodge.spectral_gap(1, tol=self._tol)
+            evals0 = hodge.eigenvalues(0)
+            evals1 = hodge.eigenvalues(1)
 
-            for j, t_val in enumerate(times):
-                t_float = float(t_val)
-                heat0[i, j] = hodge.heat_kernel_trace(0, t_float)
-                heat1[i, j] = hodge.heat_kernel_trace(1, t_float)
-                ent0[i, j] = hodge.spectral_entropy(0, t_float)
-                ent1[i, j] = hodge.spectral_entropy(1, t_float)
+            b0_curve[i] = int(np.sum(np.abs(evals0) <= eps))
+            b1_curve[i] = int(np.sum(np.abs(evals1) <= eps)) if evals1.size > 0 else 0
+            euler_curve[i] = sc.euler_characteristic
+
+            pos0 = evals0[evals0 > eps]
+            gap0_curve[i] = float(pos0[0]) if pos0.size > 0 else 0.0
+            pos1 = evals1[evals1 > eps]
+            gap1_curve[i] = float(pos1[0]) if pos1.size > 0 else 0.0
+
+            heat0[i], ent0[i] = _vectorized_heat_and_entropy(evals0, times)
+            heat1[i], ent1[i] = _vectorized_heat_and_entropy(evals1, times)
 
         fingerprint = np.concatenate(
             [
@@ -995,7 +1497,7 @@ class QuantumTopologicalFeatureExtractor:
             spectral_gap_1=gap1_curve,
             fingerprint=fingerprint,
             max_chain_complex_residual=max_residual,
-            num_vertices=pts.shape[0],
+            num_vertices=n,
         )
 
     @staticmethod
@@ -1043,8 +1545,7 @@ class QuantumTopologicalFeatureExtractor:
         max_d = 0.0
         for b, cloud in enumerate(clouds):
             pts_b = _validate_point_cloud(cloud, f"X[{b}]")
-            dist_b = _pairwise_euclidean_distances(pts_b)
-            upper = dist_b[np.triu_indices(pts_b.shape[0], k=1)]
+            upper = _pairwise_euclidean_pdist(pts_b)
             pos = upper[(upper > 0.0) & np.isfinite(upper)]
             if pos.size > 0:
                 max_d = max(max_d, float(np.max(pos)))

@@ -1,4 +1,4 @@
-"""Quantum inverse-design metacompiler and Ehrenfest sparse Pauli Hamiltonian discovery.
+"""Quantum inverse-design metacompiler, Ehrenfest Hamiltonian discovery, and GRAPE optimal control.
 
 Pure NumPy + native OpenQML IR / Statevector implementation (zero top-level
 torch/jax/scipy dependencies).
@@ -21,10 +21,18 @@ Core components:
      native 1-qubit/2-qubit Pauli rotations and symmetric boundary/midpoint
      gate merging), and verifies state fidelity against the exact matrix
      exponential ``exp(-i H t)|psi_0>`` across increasing Trotter step counts.
+  3. ``GRAPEOptimizer``:
+     Gradient Ascent Pulse Engineering (GRAPE) for unitary gate synthesis and
+     state-to-state quantum optimal control, combining closed-form SU(2)
+     Rodrigues propagation/derivatives for single-qubit systems, batched
+     Hermitian eigendecomposition with Daleckii-Krein analytical Frechet
+     derivatives for multi-qubit systems, and single-pass forward-backward
+     propagation with preallocated workspace buffers.
 """
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from collections.abc import Mapping, Sequence
@@ -48,9 +56,13 @@ from .parameters import real
 
 __all__ = (
     "DiscoveredHamiltonian",
+    "GRAPEOptimizer",
+    "GRAPEResult",
     "InverseCircuitDesigner",
     "InverseDesignReport",
     "QuantumHamiltonianDiscovery",
+    "batched_frechet_derivatives",
+    "batched_unitary_propagators",
 )
 
 _SOLVERS = ("ista_lsq", "ista", "lstsq")
@@ -82,6 +94,8 @@ _PAULI_MUL: dict[tuple[str, str], tuple[int, str]] = {
     ("Z", "Y"): (3, "X"),
     ("X", "Z"): (3, "Y"),
 }
+
+_PHASE_POWERS = (1.0 + 0.0j, 1.0j, -1.0 + 0.0j, -1.0j)
 
 
 def _validate_pauli_word(word: str, num_qubits: int | None = None, name: str = "pauli") -> str:
@@ -152,40 +166,150 @@ def _pauli_string_matrix(word: str) -> np.ndarray:
     return mat
 
 
-def _apply_pauli_string(state: np.ndarray, word: str) -> np.ndarray:
-    """Apply a Pauli string to a statevector (or batch of statevectors) in O(k * 2^n)."""
-    arr = np.asarray(state, dtype=np.complex128)
+def _parity_array(indices: np.ndarray) -> np.ndarray:
+    """Return bit parity (0 or 1) for each non-negative integer in ``indices``."""
+    x = indices.copy()
+    shift = 1
+    max_val = int(x.max()) if x.size else 0
+    while (max_val >> shift) > 0:
+        x ^= x >> shift
+        shift <<= 1
+    return x & 1
+
+
+@functools.lru_cache(maxsize=4096)
+def _pauli_action_tables(
+    word: str,
+) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Return precomputed permutation and phase tables for a Pauli string.
+
+    Returns ``(x_mask, y_mod4, perm_idx, col_phases, hi_idx, lo_idx, half_signs)``:
+    - ``(P |psi>)_j = col_phases[j] * psi[perm_idx[j]]``
+    - For ``x_mask == 0``, ``hi_idx`` and ``lo_idx`` are ``None`` and ``half_signs``
+      has shape ``(2^n,)`` containing the real diagonal eigenvalues ``(+/- 1)``.
+    - For ``x_mask != 0``, ``hi_idx < lo_idx = hi_idx ^ x_mask`` partition the
+      off-diagonal pairs and ``half_signs`` has shape ``(2^(n-1),)`` with factor 2
+      already folded in for fast real-valued expectation evaluation.
+    """
     n = len(word)
-    batch_shape = arr.shape[:-1]
-    tensor = np.array(arr.reshape(batch_shape + (2,) * n), dtype=np.complex128, copy=True)
-    offset = len(batch_shape)
-    for axis, ch in enumerate(word):
-        if ch == "I":
-            continue
-        ax = offset + axis
-        idx0 = [slice(None)] * tensor.ndim
-        idx1 = [slice(None)] * tensor.ndim
-        idx0[ax] = 0
-        idx1[ax] = 1
-        t0 = tuple(idx0)
-        t1 = tuple(idx1)
-        if ch == "Z":
-            tensor[t1] = -tensor[t1]
-        elif ch == "X":
-            tmp = tensor[t0].copy()
-            tensor[t0] = tensor[t1]
-            tensor[t1] = tmp
+    dim = 1 << n
+    x_mask = 0
+    z_mask = 0
+    y_count = 0
+    for q, ch in enumerate(word):
+        bit = 1 << (n - 1 - q)
+        if ch == "X":
+            x_mask |= bit
         elif ch == "Y":
-            tmp = tensor[t0].copy()
-            tensor[t0] = -1.0j * tensor[t1]
-            tensor[t1] = 1.0j * tmp
-    return tensor.reshape(arr.shape)
+            x_mask |= bit
+            z_mask |= bit
+            y_count += 1
+        elif ch == "Z":
+            z_mask |= bit
+
+    y_mod4 = y_count & 3
+    idx = np.arange(dim, dtype=np.intp)
+    perm_idx = idx ^ x_mask
+    if z_mask:
+        signs = np.where(_parity_array(perm_idx & z_mask), -1.0, 1.0)
+    else:
+        signs = np.ones(dim, dtype=np.float64)
+
+    col_phases = _PHASE_POWERS[y_mod4] * signs
+
+    if x_mask == 0:
+        perm_idx.setflags(write=False)
+        col_phases.setflags(write=False)
+        signs.setflags(write=False)
+        return x_mask, y_mod4, perm_idx, col_phases, None, None, signs
+
+    hi_mask = idx < perm_idx
+    hi_idx = idx[hi_mask]
+    lo_idx = perm_idx[hi_mask]
+    if y_mod4 == 0:
+        half_signs = 2.0 * signs[hi_mask]
+    elif y_mod4 == 2:
+        half_signs = -2.0 * signs[hi_mask]
+    elif y_mod4 == 1:
+        half_signs = -2.0 * signs[hi_mask]
+    else:  # y_mod4 == 3
+        half_signs = 2.0 * signs[hi_mask]
+
+    perm_idx.setflags(write=False)
+    col_phases.setflags(write=False)
+    hi_idx.setflags(write=False)
+    lo_idx.setflags(write=False)
+    half_signs.setflags(write=False)
+    return x_mask, y_mod4, perm_idx, col_phases, hi_idx, lo_idx, half_signs
+
+
+def _apply_pauli_string(state: np.ndarray, word: str) -> np.ndarray:
+    """Apply a Pauli string to a statevector (or batch of statevectors) in O(2^n)."""
+    arr = np.asarray(state, dtype=np.complex128)
+    x_mask, _, perm_idx, col_phases, _, _, _ = _pauli_action_tables(word)
+    if x_mask == 0:
+        return arr * col_phases
+    return arr[..., perm_idx] * col_phases
 
 
 def _pauli_expectation_batch(states: np.ndarray, word: str) -> np.ndarray:
     """Return real <psi|P|psi> for a batch of statevectors of shape (..., 2^n)."""
-    p_states = _apply_pauli_string(states, word)
-    return np.einsum("...i,...i->...", np.conj(states), p_states).real
+    arr = np.asarray(states, dtype=np.complex128)
+    x_mask, y_mod4, _, _, hi_idx, lo_idx, half_signs = _pauli_action_tables(word)
+    batch_shape = arr.shape[:-1]
+    flat = arr.reshape(-1, arr.shape[-1])
+    re = flat.real
+    im = flat.imag
+    if x_mask == 0:
+        probs = re * re + im * im
+        out = probs @ half_signs
+    elif (y_mod4 & 1) == 0:
+        assert hi_idx is not None and lo_idx is not None
+        prod = re[:, hi_idx] * re[:, lo_idx] + im[:, hi_idx] * im[:, lo_idx]
+        out = prod @ half_signs
+    else:
+        assert hi_idx is not None and lo_idx is not None
+        prod = re[:, hi_idx] * im[:, lo_idx] - im[:, hi_idx] * re[:, lo_idx]
+        out = prod @ half_signs
+    return out.reshape(batch_shape)
+
+
+def _pauli_expectations_multi(
+    states_flat: np.ndarray,
+    words: Sequence[str],
+) -> dict[str, np.ndarray]:
+    """Compute <psi|P|psi> for many Pauli words on a shared 2D batch ``(S, 2^n)``."""
+    re = np.ascontiguousarray(states_flat.real)
+    im = np.ascontiguousarray(states_flat.imag)
+    probs: np.ndarray | None = None
+    diag_words: list[str] = []
+    diag_signs: list[np.ndarray] = []
+    results: dict[str, np.ndarray] = {}
+
+    for word in words:
+        if word in results:
+            continue
+        x_mask, y_mod4, _, _, hi_idx, lo_idx, half_signs = _pauli_action_tables(word)
+        if x_mask == 0:
+            diag_words.append(word)
+            diag_signs.append(half_signs)
+        elif (y_mod4 & 1) == 0:
+            assert hi_idx is not None and lo_idx is not None
+            prod = re[:, hi_idx] * re[:, lo_idx] + im[:, hi_idx] * im[:, lo_idx]
+            results[word] = prod @ half_signs
+        else:
+            assert hi_idx is not None and lo_idx is not None
+            prod = re[:, hi_idx] * im[:, lo_idx] - im[:, hi_idx] * re[:, lo_idx]
+            results[word] = prod @ half_signs
+
+    if diag_words:
+        probs = re * re + im * im
+        signs_mat = np.column_stack(diag_signs)
+        diag_vals = probs @ signs_mat
+        for idx, word in enumerate(diag_words):
+            results[word] = diag_vals[:, idx]
+
+    return results
 
 
 def _extract_hamiltonian_terms(
@@ -247,6 +371,45 @@ def _hamiltonian_to_matrix(hamiltonian: Any) -> tuple[int, np.ndarray]:
     return num_qubits, mat
 
 
+def _coerce_hermitian_matrix(
+    hamiltonian: Any, expected_dim: int | None = None, name: str = "hamiltonian"
+) -> np.ndarray:
+    """Convert either a dense Hermitian ndarray or an OpenQML Hamiltonian into a dense Hermitian
+    matrix.
+    """
+    if isinstance(
+        hamiltonian,
+        (
+            DiscoveredHamiltonian,
+            Hamiltonian,
+            SparseHamiltonian,
+            PauliString,
+            SparsePauliString,
+            Mapping,
+        ),
+    ):
+        _, mat = _hamiltonian_to_matrix(hamiltonian)
+    else:
+        raw = np.asarray(hamiltonian)
+        if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+            raise ValidationError(f"{name} must contain numeric values, not {raw.dtype}.")
+        mat = np.asarray(raw, dtype=np.complex128)
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] < 2:
+            raise ValidationError(
+                f"{name} must be a square matrix of size >= 2; got shape {mat.shape}."
+            )
+        if not np.all(np.isfinite(mat)):
+            raise ValidationError(f"{name} contains non-finite values.")
+        if not np.allclose(mat, mat.conj().T, atol=1e-10):
+            raise ValidationError(f"{name} must be Hermitian.")
+        mat = 0.5 * (mat + mat.conj().T)
+    if expected_dim is not None and mat.shape != (expected_dim, expected_dim):
+        raise ValidationError(
+            f"{name} shape {mat.shape} does not match expected ({expected_dim}, {expected_dim})."
+        )
+    return np.ascontiguousarray(mat, dtype=np.complex128)
+
+
 def _normalize_statevector(state: np.ndarray, num_qubits: int, name: str = "state") -> np.ndarray:
     raw = np.asarray(state)
     if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
@@ -272,12 +435,225 @@ def _normalize_statevector(state: np.ndarray, num_qubits: int, name: str = "stat
     return scaled / norm
 
 
+def _normalize_statevectors_batch(
+    states: np.ndarray,
+    dim: int,
+    name: str = "state",
+) -> np.ndarray:
+    """Vectorized overflow/underflow-safe normalization for a 2D batch ``(S, dim)``."""
+    if states.ndim != 2 or states.shape[0] < 1 or states.shape[1] != dim:
+        raise ValidationError(f"{name} must have shape (S >= 1, {dim}); got {states.shape}.")
+    if not np.all(np.isfinite(states)):
+        raise ValidationError(f"{name} contains non-finite values.")
+    max_abs = np.max(np.abs(states), axis=1)
+    bad = max_abs <= 1e-15
+    if np.any(bad):
+        bad_val = float(max_abs[np.argmax(bad)])
+        raise ValidationError(f"{name} has near-zero norm ({bad_val}).")
+    scaled = states / max_abs[:, None]
+    norms = np.linalg.norm(scaled, axis=1)
+    if not np.all(np.isfinite(norms)) or np.any(norms <= 0.0):
+        raise ValidationError(f"{name} has invalid norm.")
+    return np.ascontiguousarray(scaled / norms[:, None], dtype=np.complex128)
+
+
+def _sinc_unnormalized(x: np.ndarray) -> np.ndarray:
+    """Compute ``sin(x) / x`` accurately across all ``x``, including ``x -> 0``."""
+    ax = np.abs(x)
+    small = ax < 1e-3
+    x_safe = np.where(small, 1.0, x)
+    x2 = x * x
+    taylor = 1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0))
+    return np.where(small, taylor, np.sin(x_safe) / x_safe)
+
+
+def _dsinc_div_x(x: np.ndarray) -> np.ndarray:
+    """Compute ``(x * cos(x) - sin(x)) / x**3`` accurately across all ``x``."""
+    ax = np.abs(x)
+    small = ax < 1e-3
+    x_safe = np.where(small, 1.0, x)
+    x2 = x * x
+    taylor = -1.0 / 3.0 + x2 * (1.0 / 30.0 - x2 * (1.0 / 840.0))
+    return np.where(
+        small, taylor, (x_safe * np.cos(x_safe) - np.sin(x_safe)) / (x_safe * x_safe * x_safe)
+    )
+
+
+def _su2_decompose_hermitian(h_batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Decompose ``(T, 2, 2)`` Hermitian matrices into ``(h0, h_vec)`` with ``H = h0 I + h_vec .
+    sigma``.
+    """
+    h00 = h_batch[:, 0, 0].real
+    h11 = h_batch[:, 1, 1].real
+    h01 = h_batch[:, 0, 1]
+    h0 = 0.5 * (h00 + h11)
+    hx = h01.real
+    hy = -h01.imag
+    hz = 0.5 * (h00 - h11)
+    return h0, np.stack((hx, hy, hz), axis=-1)
+
+
+def _su2_rodrigues_from_pauli(
+    phi: np.ndarray,
+    a: np.ndarray,
+    out: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute ``U = exp(-i (phi I + a . sigma))`` for batched 1-qubit slices.
+
+    Returns ``(U, exp_neg_i_phi, theta, cos_theta, s1)`` where ``s1 = sin(theta) / theta``.
+    """
+    theta = np.sqrt(a[:, 0] * a[:, 0] + a[:, 1] * a[:, 1] + a[:, 2] * a[:, 2])
+    cos_t = np.cos(theta)
+    s1 = _sinc_unnormalized(theta)
+    exp_phi = np.exp(-1.0j * phi)
+
+    t_count = phi.shape[0]
+    u = np.empty((t_count, 2, 2), dtype=np.complex128) if out is None else out
+    # W = cos(theta) I - i s1 (a . sigma)
+    # W_00 = cos_t - i s1 az, W_11 = cos_t + i s1 az
+    # W_01 = -i s1 (ax - i ay) = -s1 ay - i s1 ax
+    # W_10 = -i s1 (ax + i ay) =  s1 ay - i s1 ax
+    s1_ax = s1 * a[:, 0]
+    s1_ay = s1 * a[:, 1]
+    s1_az = s1 * a[:, 2]
+
+    u[:, 0, 0] = exp_phi * (cos_t - 1.0j * s1_az)
+    u[:, 1, 1] = exp_phi * (cos_t + 1.0j * s1_az)
+    u[:, 0, 1] = exp_phi * (-s1_ay - 1.0j * s1_ax)
+    u[:, 1, 0] = exp_phi * (s1_ay - 1.0j * s1_ax)
+    return u, exp_phi, theta, cos_t, s1
+
+
+def batched_unitary_propagators(
+    h_batch: np.ndarray,
+    dt: float,
+    *,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute ``exp(-i * dt * H_k)`` for a batch of Hermitian matrices ``(T, d, d)``.
+
+    Uses exact closed-form SU(2) Rodrigues evaluation for 2x2 matrices and
+    batched Hermitian eigendecomposition (``np.linalg.eigh``) for ``d >= 4``.
+    """
+    dt_f = float(real(dt))
+    arr = np.asarray(h_batch, dtype=np.complex128)
+    if arr.ndim != 3 or arr.shape[1] != arr.shape[2] or arr.shape[1] < 2:
+        raise ValidationError(f"h_batch must have shape (T, d, d) with d >= 2; got {arr.shape}.")
+    d = arr.shape[1]
+    if d == 2:
+        h0, h_vec = _su2_decompose_hermitian(arr)
+        u, _, _, _, _ = _su2_rodrigues_from_pauli(dt_f * h0, dt_f * h_vec, out=out)
+        return u
+
+    eigvals, eigvecs = np.linalg.eigh(arr)
+    phases = np.exp(-1.0j * dt_f * eigvals)
+    scaled = eigvecs * phases[:, None, :]
+    v_dag = eigvecs.conj().swapaxes(-1, -2)
+    if out is not None:
+        np.matmul(scaled, v_dag, out=out)
+        return out
+    return np.matmul(scaled, v_dag)
+
+
+def _daleckii_krein_kernel(eigvals: np.ndarray, dt: float) -> np.ndarray:
+    """Compute exact Daleckii-Krein matrix ``-i * dt * K_{pq}`` of shape ``(T, d, d)``.
+
+    Uses the cancellation-free identity
+        (exp(-i dt l_p) - exp(-i dt l_q)) / (-i dt (l_p - l_q))
+            = exp(-i dt (l_p + l_q) / 2) * sinc_u(dt (l_p - l_q) / 2)
+    """
+    half_sum = 0.5 * dt * (eigvals[:, :, None] + eigvals[:, None, :])
+    half_diff = 0.5 * dt * (eigvals[:, :, None] - eigvals[:, None, :])
+    return (-1.0j * dt) * np.exp(-1.0j * half_sum) * _sinc_unnormalized(half_diff)
+
+
+def batched_frechet_derivatives(
+    h_batch: np.ndarray,
+    control_hamiltonians: Sequence[np.ndarray] | np.ndarray,
+    dt: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute batched propagators ``U_k = exp(-i dt H_k)`` and exact Frechet derivatives.
+
+    Parameters
+    ----------
+    h_batch : ndarray of shape (T, d, d)
+        Hermitian time-slice Hamiltonians.
+    control_hamiltonians : ndarray of shape (M, d, d) or sequence of (d, d) arrays
+        Hermitian control operators ``H_m``.
+    dt : float
+        Slice duration.
+
+    Returns
+    -------
+    tuple[ndarray, ndarray]
+        ``(U_batch, dU_batch)`` with shapes ``(T, d, d)`` and ``(T, M, d, d)`` where
+        ``dU_batch[k, m] = D exp(-i dt H_k)[-i dt H_m]``.
+    """
+    dt_f = float(real(dt))
+    arr = np.asarray(h_batch, dtype=np.complex128)
+    if arr.ndim != 3 or arr.shape[1] != arr.shape[2] or arr.shape[1] < 2:
+        raise ValidationError(f"h_batch must have shape (T, d, d) with d >= 2; got {arr.shape}.")
+    hc = np.asarray(control_hamiltonians, dtype=np.complex128)
+    if hc.ndim == 2:
+        hc = hc[None, :, :]
+    d = arr.shape[1]
+    if hc.ndim != 3 or hc.shape[1:] != (d, d) or hc.shape[0] < 1:
+        raise ValidationError(
+            f"control_hamiltonians must have shape (M >= 1, {d}, {d}); got {hc.shape}."
+        )
+
+    t_count = arr.shape[0]
+    m_count = hc.shape[0]
+
+    if d == 2:
+        h0, h_vec = _su2_decompose_hermitian(arr)
+        phi = dt_f * h0
+        a = dt_f * h_vec
+        u, exp_phi, theta, _, s1 = _su2_rodrigues_from_pauli(phi, a)
+        s2 = _dsinc_div_x(theta)
+
+        c0, c_vec = _su2_decompose_hermitian(hc)
+        dphi = dt_f * c0  # (M,)
+        b = dt_f * c_vec  # (M, 3)
+
+        # dot[k, m] = a_k . b_m
+        dot = a @ b.T  # (T, M)
+        c_i = -s1[:, None] * dot  # scalar coeff of I
+        coeff_a = s2[:, None] * dot  # (T, M)
+        # vector part v[k, m, j] = coeff_a[k, m] * a[k, j] + s1[k] * b[m, j]
+        vx = coeff_a * a[:, 0:1] + s1[:, None] * b[None, :, 0]
+        vy = coeff_a * a[:, 1:2] + s1[:, None] * b[None, :, 1]
+        vz = coeff_a * a[:, 2:3] + s1[:, None] * b[None, :, 2]
+
+        du = np.empty((t_count, m_count, 2, 2), dtype=np.complex128)
+        ep = exp_phi[:, None]
+        du[:, :, 0, 0] = ep * (c_i - 1.0j * vz)
+        du[:, :, 1, 1] = ep * (c_i + 1.0j * vz)
+        du[:, :, 0, 1] = ep * (-vy - 1.0j * vx)
+        du[:, :, 1, 0] = ep * (vy - 1.0j * vx)
+        if np.any(dphi != 0.0):
+            du += (-1.0j * dphi[None, :, None, None]) * u[:, None, :, :]
+        return u, du
+
+    eigvals, eigvecs = np.linalg.eigh(arr)
+    v_dag = eigvecs.conj().swapaxes(-1, -2)
+    phases = np.exp(-1.0j * dt_f * eigvals)
+    u = np.matmul(eigvecs * phases[:, None, :], v_dag)
+
+    k_tilde = _daleckii_krein_kernel(eigvals, dt_f)  # (T, d, d)
+    # Transform all controls into eigenbasis: V_dag @ H_c @ V -> (T, M, d, d)
+    hc_eig = np.matmul(np.matmul(v_dag[:, None, :, :], hc[None, :, :, :]), eigvecs[:, None, :, :])
+    du_eig = k_tilde[:, None, :, :] * hc_eig
+    du = np.matmul(np.matmul(eigvecs[:, None, :, :], du_eig), v_dag[:, None, :, :])
+    return u, du
+
+
 def _exact_evolve_matrix(
     h_matrix: np.ndarray,
     initial_states: np.ndarray,
     times: np.ndarray,
 ) -> np.ndarray:
-    """Compute exact exp(-i H t)|psi> via pure-NumPy eigendecomposition.
+    """Compute exact exp(-i H t)|psi> via closed-form SU(2) (1q) or pure-NumPy eigh.
 
     Parameters
     ----------
@@ -295,20 +671,31 @@ def _exact_evolve_matrix(
         If ``initial_states`` is 1D and ``times`` is 1D: shape ``(T, D)``.
         If ``initial_states`` is 2D and ``times`` is 1D: shape ``(S, T, D)``.
     """
-    eigvals, eigvecs = np.linalg.eigh(h_matrix)
     scalar_time = np.ndim(times) == 0
     t_arr = np.atleast_1d(np.asarray(times, dtype=np.float64))
     single_state = initial_states.ndim == 1
     psi0 = np.atleast_2d(np.asarray(initial_states, dtype=np.complex128))
 
-    # Project initial states into eigenbasis: coeffs[s, k] = <v_k | psi0_s>
-    coeffs = psi0 @ np.conj(eigvecs)  # (S, D)
-    # Phase factors: phases[t, k] = exp(-i E_k t)
-    phases = np.exp(-1.0j * np.outer(t_arr, eigvals))  # (T, D)
-    # Evolved in eigenbasis: (S, T, D)
-    evolved_eig = coeffs[:, None, :] * phases[None, :, :]
-    # Transform back: psi(s, t) = V @ evolved_eig(s, t)
-    evolved = np.einsum("ij,stj->sti", eigvecs, evolved_eig)
+    if h_matrix.shape == (2, 2):
+        h00 = float(h_matrix[0, 0].real)
+        h11 = float(h_matrix[1, 1].real)
+        h01 = complex(h_matrix[0, 1])
+        h0 = 0.5 * (h00 + h11)
+        h_vec = np.array([h01.real, -h01.imag, 0.5 * (h00 - h11)], dtype=np.float64)
+        phi = t_arr * h0
+        a = t_arr[:, None] * h_vec[None, :]
+        u_all, _, _, _, _ = _su2_rodrigues_from_pauli(phi, a)  # (T, 2, 2)
+        evolved = np.einsum("tij,sj->sti", u_all, psi0)
+    else:
+        eigvals, eigvecs = np.linalg.eigh(h_matrix)
+        # Project initial states into eigenbasis: coeffs[s, k] = <v_k | psi0_s>
+        coeffs = psi0 @ np.conj(eigvecs)  # (S, D)
+        # Phase factors: phases[t, k] = exp(-i E_k t)
+        phases = np.exp(-1.0j * np.outer(t_arr, eigvals))  # (T, D)
+        # Evolved in eigenbasis: (S, T, D)
+        evolved_eig = coeffs[:, None, :] * phases[None, :, :]
+        # Transform back: psi(s, t) = V @ evolved_eig(s, t)
+        evolved = np.matmul(evolved_eig, eigvecs.T)
 
     if single_state and scalar_time:
         return evolved[0, 0]
@@ -319,8 +706,13 @@ def _exact_evolve_matrix(
     return evolved
 
 
-def _finite_difference_derivative(values: np.ndarray, times: np.ndarray) -> np.ndarray:
-    """Compute time derivative d(values)/dt along axis 0 with high-order accuracy.
+def _finite_difference_derivative(
+    values: np.ndarray,
+    times: np.ndarray,
+    *,
+    axis: int = 0,
+) -> np.ndarray:
+    """Compute time derivative d(values)/dt along ``axis`` with high-order accuracy.
 
     Uses 4th-order stencils (central interior + 4th-order one-sided boundaries)
     for uniformly spaced grids with at least 5 time points, and 2nd-order
@@ -349,58 +741,72 @@ def _finite_difference_derivative(values: np.ndarray, times: np.ndarray) -> np.n
         or not np.issubdtype(raw_vals.dtype, np.number)
     ):
         raise ValidationError("values must be real-valued.")
-    values = np.asarray(raw_vals, dtype=np.float64)
-    if not np.all(np.isfinite(values)):
+    vals = np.asarray(raw_vals, dtype=np.float64)
+    if not np.all(np.isfinite(vals)):
         raise ValidationError("values contains non-finite values.")
 
     n_t = t.shape[0]
-    if values.ndim < 1 or values.shape[0] != n_t:
+    if vals.ndim < 1:
+        raise ValidationError(f"Time axis length mismatch: values has 0 steps, times has {n_t}.")
+    ax = axis % vals.ndim
+    if vals.shape[ax] != n_t:
         raise ValidationError(
-            f"Time axis length mismatch: values has "
-            f"{values.shape[0] if values.ndim >= 1 else 0} steps, times has {n_t}."
+            f"Time axis length mismatch: values has {vals.shape[ax]} steps, times has {n_t}."
         )
 
+    if ax != 0:
+        vals_moved = np.moveaxis(vals, ax, 0)
+    else:
+        vals_moved = vals
+
     if n_t == 2:
-        slope = (values[1] - values[0]) / dt_vec[0]
-        return np.stack([slope, slope], axis=0)
+        slope = (vals_moved[1] - vals_moved[0]) / dt_vec[0]
+        deriv = np.stack([slope, slope], axis=0)
+    else:
+        is_uniform = bool(np.allclose(dt_vec, dt_vec[0], rtol=1e-7, atol=0.0))
+        if is_uniform and n_t >= 5:
+            dt = float(np.mean(dt_vec))
+            deriv = np.empty_like(vals_moved, dtype=np.float64)
+            inv_12dt = 1.0 / (12.0 * dt)
+            # 4th-order central differences for interior points 2 .. n_t - 3
+            deriv[2:-2] = (
+                -vals_moved[4:] + 8.0 * vals_moved[3:-1] - 8.0 * vals_moved[1:-3] + vals_moved[:-4]
+            ) * inv_12dt
+            # 4th-order one-sided stencils at boundaries
+            deriv[0] = (
+                -25.0 * vals_moved[0]
+                + 48.0 * vals_moved[1]
+                - 36.0 * vals_moved[2]
+                + 16.0 * vals_moved[3]
+                - 3.0 * vals_moved[4]
+            ) * inv_12dt
+            deriv[1] = (
+                -3.0 * vals_moved[0]
+                - 10.0 * vals_moved[1]
+                + 18.0 * vals_moved[2]
+                - 6.0 * vals_moved[3]
+                + vals_moved[4]
+            ) * inv_12dt
+            deriv[-2] = (
+                -vals_moved[-5]
+                + 6.0 * vals_moved[-4]
+                - 18.0 * vals_moved[-3]
+                + 10.0 * vals_moved[-2]
+                + 3.0 * vals_moved[-1]
+            ) * inv_12dt
+            deriv[-1] = (
+                3.0 * vals_moved[-5]
+                - 16.0 * vals_moved[-4]
+                + 36.0 * vals_moved[-3]
+                - 48.0 * vals_moved[-2]
+                + 25.0 * vals_moved[-1]
+            ) * inv_12dt
+        else:
+            deriv = np.gradient(vals_moved, t, axis=0, edge_order=2)
 
-    is_uniform = bool(np.allclose(dt_vec, dt_vec[0], rtol=1e-7, atol=0.0))
-    if is_uniform and n_t >= 5:
-        dt = float(np.mean(dt_vec))
-        deriv = np.empty_like(values, dtype=np.float64)
-        inv_12dt = 1.0 / (12.0 * dt)
-        # 4th-order central differences for interior points 2 .. n_t - 3
-        deriv[2:-2] = (
-            -values[4:] + 8.0 * values[3:-1] - 8.0 * values[1:-3] + values[:-4]
-        ) * inv_12dt
-        # 4th-order one-sided stencils at boundaries
-        deriv[0] = (
-            -25.0 * values[0]
-            + 48.0 * values[1]
-            - 36.0 * values[2]
-            + 16.0 * values[3]
-            - 3.0 * values[4]
-        ) * inv_12dt
-        deriv[1] = (
-            -3.0 * values[0] - 10.0 * values[1] + 18.0 * values[2] - 6.0 * values[3] + values[4]
-        ) * inv_12dt
-        deriv[-2] = (
-            -values[-5]
-            + 6.0 * values[-4]
-            - 18.0 * values[-3]
-            + 10.0 * values[-2]
-            + 3.0 * values[-1]
-        ) * inv_12dt
-        deriv[-1] = (
-            3.0 * values[-5]
-            - 16.0 * values[-4]
-            + 36.0 * values[-3]
-            - 48.0 * values[-2]
-            + 25.0 * values[-1]
-        ) * inv_12dt
-        return deriv
-
-    return np.gradient(values, t, axis=0, edge_order=2)
+    if ax != 0:
+        return np.moveaxis(deriv, 0, ax)
+    return deriv
 
 
 def _soft_threshold(x: np.ndarray, threshold: float) -> np.ndarray:
@@ -430,7 +836,7 @@ def _solve_ista(
     fista: bool = True,
 ) -> tuple[np.ndarray, int]:
     """Solve ``min_c (1 / (2N)) ||A c - b||_2^2 + l1_lambda ||c||_1`` via scale-invariant
-    ISTA/FISTA.
+    ISTA/FISTA with preallocated workspace buffers.
     """
     n_samples, n_features = design.shape
     if n_samples == 0 or n_features == 0:
@@ -448,8 +854,8 @@ def _solve_ista(
     lam_s = (float(l1_lambda) / t_scale) / a_scale
 
     gram = (design_s.T @ design_s) / float(n_samples)
-    gram = 0.5 * (gram + gram.T)
-    rhs = (design_s.T @ target_s) / float(n_samples)
+    gram = np.ascontiguousarray(0.5 * (gram + gram.T), dtype=np.float64)
+    rhs = np.ascontiguousarray((design_s.T @ target_s) / float(n_samples), dtype=np.float64)
 
     eigvals = np.linalg.eigvalsh(gram)
     lipschitz = float(max(eigvals[-1], 0.0))
@@ -460,29 +866,49 @@ def _solve_ista(
     alpha = step * lam_s
 
     c = np.zeros(n_features, dtype=np.float64)
-    y = c.copy()
+    c_next = np.empty(n_features, dtype=np.float64)
+    y = np.zeros(n_features, dtype=np.float64)
+    grad = np.empty(n_features, dtype=np.float64)
+    diff = np.empty(n_features, dtype=np.float64)
+    tmp = np.empty(n_features, dtype=np.float64)
     t_k = 1.0
     iterations = 0
+    tol2 = tol * tol
 
     for it in range(1, max_iter + 1):
         iterations = it
-        grad = gram @ y - rhs
-        c_next = _soft_threshold(y - step * grad, alpha)
-        diff_norm = float(np.linalg.norm(c_next - c))
-        ref_norm = max(1e-12, float(np.linalg.norm(c_next)))
+        np.dot(gram, y, out=grad)
+        grad -= rhs
+        # tmp = y - step * grad
+        np.multiply(grad, -step, out=tmp)
+        tmp += y
+        # Soft-threshold into c_next
+        np.abs(tmp, out=c_next)
+        c_next -= alpha
+        np.maximum(c_next, 0.0, out=c_next)
+        np.copysign(c_next, tmp, out=c_next)
+
+        np.subtract(c_next, c, out=diff)
+        diff_norm2 = float(np.dot(diff, diff))
+        ref_norm2 = max(1e-24, float(np.dot(c_next, c_next)))
+
         if fista:
             # Adaptive restart (O'Donoghue & Candes 2015) prevents momentum overshoot.
-            if float(np.dot(y - c_next, c_next - c)) > 0.0:
+            np.subtract(y, c_next, out=tmp)
+            if float(np.dot(tmp, diff)) > 0.0:
                 t_k = 1.0
-                y = c_next.copy()
+                np.copyto(y, c_next)
             else:
                 t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_k * t_k))
-                y = c_next + ((t_k - 1.0) / t_next) * (c_next - c)
+                momentum = (t_k - 1.0) / t_next
+                np.multiply(diff, momentum, out=y)
+                y += c_next
                 t_k = t_next
         else:
-            y = c_next
-        c = c_next
-        if diff_norm <= tol * ref_norm:
+            np.copyto(y, c_next)
+
+        c, c_next = c_next, c
+        if diff_norm2 <= tol2 * ref_norm2:
             break
 
     return c * (t_scale / a_scale), iterations
@@ -649,6 +1075,495 @@ class InverseDesignReport:
     compiled_state: np.ndarray
 
 
+@dataclass(frozen=True)
+class GRAPEResult:
+    """Result of a GRAPE optimal-control pulse optimization."""
+
+    pulses: np.ndarray
+    fidelity: float
+    infidelity: float
+    final_unitary: np.ndarray
+    final_state: np.ndarray | None
+    num_iterations: int
+    num_function_evals: int
+    converged: bool
+    message: str
+    fidelity_history: tuple[float, ...]
+
+
+class GRAPEOptimizer:
+    """Gradient Ascent Pulse Engineering (GRAPE) optimal control engine.
+
+    Synthesizes piecewise-constant control pulses ``u[k, m]`` for the
+    time-dependent Hamiltonian
+
+        H_k(u) = H_0 + sum_{m=0}^{M-1} u[k, m] H_m,   k = 0, ..., T - 1
+
+    to maximize either unitary gate fidelity
+    ``F = |Tr(U_target^dagger X_T)|^2 / d^2`` or state-transfer fidelity
+    ``F = |<psi_target | X_T | psi_0>|^2``.
+    """
+
+    def __init__(
+        self,
+        drift_hamiltonian: Any,
+        control_hamiltonians: Sequence[Any],
+        *,
+        num_steps: int,
+        total_time: float,
+        target_unitary: np.ndarray | None = None,
+        initial_state: np.ndarray | None = None,
+        target_state: np.ndarray | None = None,
+        amplitude_bounds: tuple[float | None, float | None]
+        | Sequence[tuple[float | None, float | None]]
+        | None = None,
+        l2_reg: float = 0.0,
+        smoothness_reg: float = 0.0,
+    ) -> None:
+        self.num_steps = integer(num_steps, "num_steps", 1)
+        self.total_time = float(real(total_time))
+        if self.total_time <= 0.0:
+            raise ValidationError(f"total_time must be > 0; got {self.total_time}.")
+        self.dt = self.total_time / float(self.num_steps)
+
+        self.l2_reg = float(real(l2_reg))
+        if self.l2_reg < 0.0:
+            raise ValidationError(f"l2_reg must be >= 0; got {self.l2_reg}.")
+        self.smoothness_reg = float(real(smoothness_reg))
+        if self.smoothness_reg < 0.0:
+            raise ValidationError(f"smoothness_reg must be >= 0; got {self.smoothness_reg}.")
+
+        self._h0 = _coerce_hermitian_matrix(drift_hamiltonian, name="drift_hamiltonian")
+        self.dim = int(self._h0.shape[0])
+
+        if isinstance(control_hamiltonians, (str, bytes, Mapping)) or not control_hamiltonians:
+            raise ValidationError("control_hamiltonians must be a non-empty sequence.")
+        hc_list = [
+            _coerce_hermitian_matrix(hc, expected_dim=self.dim, name=f"control_hamiltonians[{idx}]")
+            for idx, hc in enumerate(control_hamiltonians)
+        ]
+        self.num_controls = len(hc_list)
+        self._hc = np.ascontiguousarray(np.stack(hc_list, axis=0), dtype=np.complex128)
+        self._hc_flat = np.ascontiguousarray(
+            self._hc.reshape(self.num_controls, self.dim * self.dim)
+        )
+        # hc_T_flat[i*d + j, m] = H_c[m, j, i] so Q.reshape(T, d*d) @ hc_T_flat == Tr(Q_k H_c[m])
+        self._hc_T_flat = np.ascontiguousarray(
+            self._hc.swapaxes(-1, -2).reshape(self.num_controls, self.dim * self.dim).T
+        )
+
+        # Resolve target mode: unitary gate synthesis vs state-to-state transfer
+        has_unitary = target_unitary is not None
+        has_states = initial_state is not None or target_state is not None
+        if has_unitary and has_states:
+            raise ValidationError(
+                "Specify either target_unitary or (initial_state, target_state), not both."
+            )
+        if not has_unitary and not has_states:
+            raise ValidationError(
+                "Must specify either target_unitary or both initial_state and target_state."
+            )
+
+        if has_unitary:
+            u_raw = np.asarray(target_unitary, dtype=np.complex128)
+            if u_raw.shape != (self.dim, self.dim) or not np.all(np.isfinite(u_raw)):
+                raise ValidationError(
+                    f"target_unitary must be a finite ({self.dim}, {self.dim}) matrix."
+                )
+            if not np.allclose(u_raw.conj().T @ u_raw, np.eye(self.dim), atol=1e-8):
+                raise ValidationError("target_unitary must be unitary.")
+            self._mode = "unitary"
+            self._target_unitary: np.ndarray | None = np.ascontiguousarray(u_raw)
+            self._initial_state: np.ndarray | None = None
+            self._target_state: np.ndarray | None = None
+        else:
+            if initial_state is None or target_state is None:
+                raise ValidationError(
+                    "Both initial_state and target_state must be provided for state transfer."
+                )
+            psi0 = np.asarray(initial_state, dtype=np.complex128).ravel()
+            psi_t = np.asarray(target_state, dtype=np.complex128).ravel()
+            if psi0.shape != (self.dim,) or psi_t.shape != (self.dim,):
+                raise ValidationError(
+                    f"initial_state and target_state must have length {self.dim}."
+                )
+            if not (np.all(np.isfinite(psi0)) and np.all(np.isfinite(psi_t))):
+                raise ValidationError("initial_state and target_state must be finite.")
+            n0 = float(np.linalg.norm(psi0))
+            nt = float(np.linalg.norm(psi_t))
+            if n0 <= 1e-15 or nt <= 1e-15:
+                raise ValidationError("initial_state and target_state must have non-zero norm.")
+            self._mode = "state"
+            self._target_unitary = None
+            self._initial_state = np.ascontiguousarray(psi0 / n0)
+            self._target_state = np.ascontiguousarray(psi_t / nt)
+
+        self._bounds = self._parse_bounds(amplitude_bounds)
+
+        # Precompute SU(2) Pauli coordinates for d == 2 fast path
+        if self.dim == 2:
+            h0_tr, h0_v = _su2_decompose_hermitian(self._h0[None, :, :])
+            self._h0_phi = float(self.dt * h0_tr[0])
+            self._h0_a = np.ascontiguousarray(self.dt * h0_v[0], dtype=np.float64)
+            hc_tr, hc_v = _su2_decompose_hermitian(self._hc)
+            self._hc_dphi = np.ascontiguousarray(self.dt * hc_tr, dtype=np.float64)
+            self._hc_has_trace = bool(np.any(self._hc_dphi != 0.0))
+            self._hc_b = np.ascontiguousarray(self.dt * hc_v, dtype=np.float64)
+            self._hc_b_T = np.ascontiguousarray(self._hc_b.T, dtype=np.float64)
+        else:
+            self._h0_phi = 0.0
+            self._h0_a = np.empty(0, dtype=np.float64)
+            self._hc_dphi = np.empty(0, dtype=np.float64)
+            self._hc_has_trace = False
+            self._hc_b = np.empty((0, 0), dtype=np.float64)
+            self._hc_b_T = np.empty((0, 0), dtype=np.float64)
+
+        # Preallocated workspace buffers for zero-allocation objective/gradient callbacks
+        t_cnt = self.num_steps
+        d = self.dim
+        self._h_buf = np.empty((t_cnt, d, d), dtype=np.complex128)
+        self._u_buf = np.empty((t_cnt, d, d), dtype=np.complex128)
+        if self._mode == "unitary":
+            self._x_buf = np.empty((t_cnt + 1, d, d), dtype=np.complex128)
+            self._x_buf[0] = np.eye(d, dtype=np.complex128)
+            self._p_buf = np.empty((t_cnt + 1, d, d), dtype=np.complex128)
+            assert self._target_unitary is not None
+            self._p_buf[t_cnt] = self._target_unitary
+        else:
+            self._x_buf = np.empty((t_cnt + 1, d), dtype=np.complex128)
+            assert self._initial_state is not None and self._target_state is not None
+            self._x_buf[0] = self._initial_state
+            self._p_buf = np.empty((t_cnt + 1, d), dtype=np.complex128)
+            self._p_buf[t_cnt] = self._target_state
+
+    def _parse_bounds(
+        self,
+        amplitude_bounds: tuple[float | None, float | None]
+        | Sequence[tuple[float | None, float | None]]
+        | None,
+    ) -> list[tuple[float | None, float | None]] | None:
+        if amplitude_bounds is None:
+            return None
+        if (
+            isinstance(amplitude_bounds, tuple)
+            and len(amplitude_bounds) == 2
+            and not isinstance(amplitude_bounds[0], (tuple, list))
+        ):
+            lo, hi = amplitude_bounds
+            lo_v = None if lo is None else float(real(lo))
+            hi_v = None if hi is None else float(real(hi))
+            if lo_v is not None and hi_v is not None and lo_v > hi_v:
+                raise ValidationError(f"amplitude_bounds lower ({lo_v}) > upper ({hi_v}).")
+            return [(lo_v, hi_v)] * (self.num_steps * self.num_controls)
+        if len(amplitude_bounds) != self.num_controls:
+            raise ValidationError(
+                f"Per-control amplitude_bounds must have length {self.num_controls}; "
+                f"got {len(amplitude_bounds)}."
+            )
+        per_ctrl: list[tuple[float | None, float | None]] = []
+        for idx, pair in enumerate(amplitude_bounds):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValidationError(f"amplitude_bounds[{idx}] must be a (low, high) pair.")
+            lo_v = None if pair[0] is None else float(real(pair[0]))
+            hi_v = None if pair[1] is None else float(real(pair[1]))
+            if lo_v is not None and hi_v is not None and lo_v > hi_v:
+                raise ValidationError(f"amplitude_bounds[{idx}] lower ({lo_v}) > upper ({hi_v}).")
+            per_ctrl.append((lo_v, hi_v))
+        return per_ctrl * self.num_steps
+
+    def _validate_pulses(self, pulses: np.ndarray) -> np.ndarray:
+        arr = np.asarray(pulses, dtype=np.float64)
+        if arr.shape == (self.num_steps * self.num_controls,):
+            arr = arr.reshape(self.num_steps, self.num_controls)
+        if arr.shape != (self.num_steps, self.num_controls):
+            raise ValidationError(
+                f"pulses must have shape ({self.num_steps}, {self.num_controls}); got {arr.shape}."
+            )
+        if not np.all(np.isfinite(arr)):
+            raise ValidationError("pulses contains non-finite values.")
+        return arr
+
+    def _assemble_hamiltonians(self, pulses: np.ndarray) -> np.ndarray:
+        """Assemble ``H_k = H_0 + sum_m u[k, m] H_m`` into preallocated ``_h_buf``."""
+        h_flat = self._h_buf.reshape(self.num_steps, self.dim * self.dim)
+        np.matmul(pulses, self._hc_flat, out=h_flat)
+        self._h_buf += self._h0[None, :, :]
+        return self._h_buf
+
+    def propagate(self, pulses: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Propagate control pulses and return ``(slice_unitaries, final_unitary)``."""
+        u_ctrl = self._validate_pulses(pulses)
+        if self.dim == 2:
+            phi = self._h0_phi + (u_ctrl @ self._hc_dphi if self._hc_has_trace else 0.0)
+            if isinstance(phi, float):
+                phi = np.full(self.num_steps, phi, dtype=np.float64)
+            a = u_ctrl @ self._hc_b
+            a += self._h0_a
+            u_slices, _, _, _, _ = _su2_rodrigues_from_pauli(phi, a)
+        else:
+            h_batch = self._assemble_hamiltonians(u_ctrl)
+            u_slices = batched_unitary_propagators(h_batch, self.dt)
+
+        x_cur = np.eye(self.dim, dtype=np.complex128)
+        x_next = np.empty_like(x_cur)
+        for k in range(self.num_steps):
+            np.matmul(u_slices[k], x_cur, out=x_next)
+            x_cur, x_next = x_next, x_cur
+        return u_slices, x_cur
+
+    def evaluate_fidelity_and_gradient(
+        self,
+        pulses: np.ndarray,
+    ) -> tuple[float, np.ndarray]:
+        """Compute exact fidelity ``F(u)`` and analytical gradient ``dF/du`` in one sweep.
+
+        Returns ``(fidelity, grad_fidelity)`` where ``grad_fidelity`` has shape ``(T, M)``.
+        """
+        u_ctrl = self._validate_pulses(pulses)
+        t_cnt = self.num_steps
+        d = self.dim
+
+        if d == 2:
+            if self._hc_has_trace:
+                phi = u_ctrl @ self._hc_dphi
+                phi += self._h0_phi
+            else:
+                phi = np.full(t_cnt, self._h0_phi, dtype=np.float64)
+            a = u_ctrl @ self._hc_b
+            a += self._h0_a
+            u_buf, exp_phi, theta, _, s1 = _su2_rodrigues_from_pauli(phi, a, out=self._u_buf)
+            s2 = _dsinc_div_x(theta)
+            eigvals = None
+            eigvecs = None
+            v_dag = None
+        else:
+            h_batch = self._assemble_hamiltonians(u_ctrl)
+            eigvals, eigvecs = np.linalg.eigh(h_batch)
+            v_dag = eigvecs.conj().swapaxes(-1, -2)
+            phases = np.exp(-1.0j * self.dt * eigvals)
+            np.matmul(eigvecs * phases[:, None, :], v_dag, out=self._u_buf)
+            u_buf = self._u_buf
+            exp_phi = None
+            a = None
+            s1 = None
+            s2 = None
+
+        # Single-pass forward and backward propagation
+        u_dag = np.ascontiguousarray(u_buf.conj().swapaxes(-1, -2))
+        x_buf = self._x_buf
+        p_buf = self._p_buf
+
+        if self._mode == "unitary":
+            for k in range(t_cnt):
+                np.matmul(u_buf[k], x_buf[k], out=x_buf[k + 1])
+            for k in range(t_cnt - 1, 0, -1):
+                np.matmul(u_dag[k], p_buf[k + 1], out=p_buf[k])
+
+            assert self._target_unitary is not None
+            g = complex(np.vdot(self._target_unitary, x_buf[t_cnt]))
+            inv_norm = 1.0 / float(d * d)
+            fid = float(min(1.0, max(0.0, (g.real * g.real + g.imag * g.imag) * inv_norm)))
+
+            if d == 2:
+                assert exp_phi is not None and a is not None and s1 is not None and s2 is not None
+                m_batch = np.matmul(x_buf[:t_cnt], p_buf[1:].conj().swapaxes(-1, -2))
+                m_scaled = m_batch * exp_phi[:, None, None]
+                t0 = m_scaled[:, 0, 0] + m_scaled[:, 1, 1]
+                tx = m_scaled[:, 0, 1] + m_scaled[:, 1, 0]
+                ty = 1.0j * (m_scaled[:, 0, 1] - m_scaled[:, 1, 0])
+                tz = m_scaled[:, 0, 0] - m_scaled[:, 1, 1]
+                t_vec = np.stack((tx, ty, tz), axis=-1)
+                a_dot_t = a[:, 0] * tx + a[:, 1] * ty + a[:, 2] * tz
+                q_vec = (-s1 * t0 - 1.0j * s2 * a_dot_t)[:, None] * a - (1.0j * s1)[:, None] * t_vec
+                dg = q_vec @ self._hc_b_T
+                if self._hc_has_trace:
+                    dg += (-1.0j * g) * self._hc_dphi[None, :]
+            else:
+                assert eigvals is not None and eigvecs is not None and v_dag is not None
+                k_tilde = _daleckii_krein_kernel(eigvals, self.dt)
+                m_batch = np.matmul(x_buf[:t_cnt], p_buf[1:].conj().swapaxes(-1, -2))
+                m_eig = np.matmul(np.matmul(v_dag, m_batch), eigvecs)
+                q_batch = np.matmul(np.matmul(eigvecs, m_eig * k_tilde), v_dag)
+                dg = q_batch.reshape(t_cnt, d * d) @ self._hc_T_flat
+
+            grad = (2.0 * inv_norm) * np.real(np.conj(g) * dg)
+            return fid, np.ascontiguousarray(grad, dtype=np.float64)
+
+        # State-to-state transfer mode
+        for k in range(t_cnt):
+            np.matmul(u_buf[k], x_buf[k], out=x_buf[k + 1])
+        for k in range(t_cnt - 1, 0, -1):
+            np.matmul(u_dag[k], p_buf[k + 1], out=p_buf[k])
+
+        assert self._target_state is not None
+        g = complex(np.vdot(self._target_state, x_buf[t_cnt]))
+        fid = float(min(1.0, max(0.0, g.real * g.real + g.imag * g.imag)))
+
+        if d == 2:
+            assert exp_phi is not None and a is not None and s1 is not None and s2 is not None
+            m_batch = x_buf[:t_cnt, :, None] * p_buf[1:].conj()[:, None, :]
+            m_scaled = m_batch * exp_phi[:, None, None]
+            t0 = m_scaled[:, 0, 0] + m_scaled[:, 1, 1]
+            tx = m_scaled[:, 0, 1] + m_scaled[:, 1, 0]
+            ty = 1.0j * (m_scaled[:, 0, 1] - m_scaled[:, 1, 0])
+            tz = m_scaled[:, 0, 0] - m_scaled[:, 1, 1]
+            t_vec = np.stack((tx, ty, tz), axis=-1)
+            a_dot_t = a[:, 0] * tx + a[:, 1] * ty + a[:, 2] * tz
+            q_vec = (-s1 * t0 - 1.0j * s2 * a_dot_t)[:, None] * a - (1.0j * s1)[:, None] * t_vec
+            dg = q_vec @ self._hc_b_T
+            if self._hc_has_trace:
+                dg += (-1.0j * g) * self._hc_dphi[None, :]
+        else:
+            assert eigvals is not None and eigvecs is not None and v_dag is not None
+            k_tilde = _daleckii_krein_kernel(eigvals, self.dt)
+            phi_eig = np.einsum("tij,tj->ti", v_dag, x_buf[:t_cnt])
+            chi_eig = np.einsum("tij,tj->ti", v_dag, p_buf[1:])
+            m_eig = phi_eig[:, :, None] * chi_eig.conj()[:, None, :]
+            q_batch = np.matmul(np.matmul(eigvecs, m_eig * k_tilde), v_dag)
+            dg = q_batch.reshape(t_cnt, d * d) @ self._hc_T_flat
+
+        grad = 2.0 * np.real(np.conj(g) * dg)
+        return fid, np.ascontiguousarray(grad, dtype=np.float64)
+
+    def _objective_and_grad(self, pulses_flat: np.ndarray) -> tuple[float, np.ndarray]:
+        pulses = pulses_flat.reshape(self.num_steps, self.num_controls)
+        fid, grad_fid = self.evaluate_fidelity_and_gradient(pulses)
+        loss = 1.0 - fid
+        grad_loss = -grad_fid
+
+        if self.l2_reg > 0.0:
+            coeff = self.l2_reg * self.dt
+            loss += coeff * float(np.sum(pulses * pulses))
+            grad_loss += (2.0 * coeff) * pulses
+
+        if self.smoothness_reg > 0.0 and self.num_steps > 1:
+            diffs = np.diff(pulses, axis=0)
+            loss += self.smoothness_reg * float(np.sum(diffs * diffs))
+            s_coeff = 2.0 * self.smoothness_reg
+            grad_loss[:-1] -= s_coeff * diffs
+            grad_loss[1:] += s_coeff * diffs
+
+        return float(loss), grad_loss.ravel()
+
+    def optimize(
+        self,
+        initial_pulses: np.ndarray | None = None,
+        *,
+        max_iter: int = 200,
+        target_fidelity: float | None = None,
+        ftol: float = 1e-12,
+        gtol: float = 1e-9,
+        seed: int = 42,
+    ) -> GRAPEResult:
+        """Optimize control pulses via L-BFGS-B with exact analytical GRAPE gradients."""
+        from scipy.optimize import minimize
+
+        max_it = integer(max_iter, "max_iter", 1)
+        tf = None if target_fidelity is None else float(real(target_fidelity))
+        if tf is not None and not (0.0 < tf <= 1.0):
+            raise ValidationError(f"target_fidelity must be in (0, 1]; got {tf}.")
+
+        if initial_pulses is None:
+            rng = np.random.default_rng(integer(seed, "seed", 0))
+            u0 = rng.normal(scale=0.1, size=(self.num_steps, self.num_controls))
+            if self._bounds is not None:
+                lo = np.array(
+                    [-np.inf if b[0] is None else b[0] for b in self._bounds], dtype=np.float64
+                ).reshape(self.num_steps, self.num_controls)
+                hi = np.array(
+                    [np.inf if b[1] is None else b[1] for b in self._bounds], dtype=np.float64
+                ).reshape(self.num_steps, self.num_controls)
+                u0 = np.clip(u0, lo, hi)
+        else:
+            u0 = self._validate_pulses(initial_pulses).copy()
+
+        history: list[float] = []
+        best_fid = -1.0
+        best_x = u0.ravel().copy()
+        nfev = 0
+
+        class _EarlyStop(Exception):
+            pass
+
+        def _fun(x: np.ndarray) -> tuple[float, np.ndarray]:
+            nonlocal best_fid, best_x, nfev
+            nfev += 1
+            loss, grad = self._objective_and_grad(x)
+            # Reconstruct exact fidelity from cached propagation state
+            if self._mode == "unitary":
+                assert self._target_unitary is not None
+                ov = complex(np.vdot(self._target_unitary, self._x_buf[self.num_steps]))
+                fid = float(
+                    min(
+                        1.0,
+                        max(0.0, (ov.real * ov.real + ov.imag * ov.imag) / (self.dim * self.dim)),
+                    )
+                )
+            else:
+                assert self._target_state is not None
+                ov = complex(np.vdot(self._target_state, self._x_buf[self.num_steps]))
+                fid = float(min(1.0, max(0.0, ov.real * ov.real + ov.imag * ov.imag)))
+            history.append(fid)
+            if fid > best_fid:
+                best_fid = fid
+                best_x = x.copy()
+            if tf is not None and fid >= tf:
+                raise _EarlyStop()
+            return loss, grad
+
+        stopped_early = False
+        try:
+            res = minimize(
+                _fun,
+                u0.ravel(),
+                method="L-BFGS-B",
+                jac=True,
+                bounds=self._bounds,
+                options={"maxiter": max_it, "ftol": float(real(ftol)), "gtol": float(real(gtol))},
+            )
+            opt_x = res.x
+            nit = int(res.nit)
+            converged = bool(res.success)
+            message = str(res.message)
+        except _EarlyStop:
+            opt_x = best_x
+            nit = len(history)
+            converged = True
+            stopped_early = True
+            message = f"Reached target_fidelity ({tf})."
+
+        pulses_opt = opt_x.reshape(self.num_steps, self.num_controls)
+        _, final_u = self.propagate(pulses_opt)
+        if self._mode == "unitary":
+            assert self._target_unitary is not None
+            ov = complex(np.vdot(self._target_unitary, final_u))
+            final_fid = float(
+                min(1.0, max(0.0, (ov.real * ov.real + ov.imag * ov.imag) / (self.dim * self.dim)))
+            )
+            final_state = None
+        else:
+            assert self._initial_state is not None and self._target_state is not None
+            final_state = final_u @ self._initial_state
+            ov = complex(np.vdot(self._target_state, final_state))
+            final_fid = float(min(1.0, max(0.0, ov.real * ov.real + ov.imag * ov.imag)))
+
+        if not stopped_early and tf is not None and final_fid >= tf:
+            converged = True
+
+        return GRAPEResult(
+            pulses=pulses_opt,
+            fidelity=final_fid,
+            infidelity=max(0.0, 1.0 - final_fid),
+            final_unitary=final_u,
+            final_state=final_state,
+            num_iterations=nit,
+            num_function_evals=nfev,
+            converged=converged,
+            message=message,
+            fidelity_history=tuple(history),
+        )
+
+
 class QuantumHamiltonianDiscovery:
     """Ehrenfest sparse Pauli Hamiltonian discovery engine.
 
@@ -719,26 +1634,37 @@ class QuantumHamiltonianDiscovery:
         if observables is None:
             obs_weight = max((_pauli_weight(w) for w in self.basis), default=1)
             obs_weight = min(self.num_qubits, max(obs_weight, min(self.num_qubits, 2)))
-            self.observables: tuple[str | np.ndarray, ...] = _generate_pauli_basis(
+            self.observables: tuple[str | PauliString | np.ndarray, ...] = _generate_pauli_basis(
                 self.num_qubits, obs_weight, include_identity=False
             )
         else:
             self.observables = self._normalize_observables(observables)
 
+        # Cache Pauli commutator tables keyed by tuple of (word, coeff) for Pauli observables
+        self._comm_table_cache: dict[
+            tuple[tuple[int, str, float], ...],
+            tuple[tuple[str, ...], list[tuple[int, int, float, str]]],
+        ] = {}
+
     def _normalize_observables(
         self, observables: Sequence[str | PauliString | np.ndarray]
-    ) -> tuple[str | np.ndarray, ...]:
+    ) -> tuple[str | PauliString | np.ndarray, ...]:
         if isinstance(observables, (str, bytes, Mapping)):
             raise ValidationError(
                 "observables must be a non-empty sequence of Pauli strings or Hermitian matrices."
             )
         dim = 1 << self.num_qubits
-        normalized: list[str | np.ndarray] = []
+        normalized: list[str | PauliString | np.ndarray] = []
         for ob in observables:
             if isinstance(ob, PauliString):
-                normalized.append(
-                    _validate_pauli_word(ob.paulis, self.num_qubits, name="observable")
-                )
+                word = _validate_pauli_word(ob.paulis, self.num_qubits, name="observable")
+                coeff = float(ob.coefficient)
+                if not np.isfinite(coeff):
+                    raise ValidationError("PauliString observable coefficient must be finite.")
+                if coeff == 1.0:
+                    normalized.append(word)
+                else:
+                    normalized.append(PauliString(word, coeff))
             elif isinstance(ob, str):
                 normalized.append(_validate_pauli_word(ob, self.num_qubits, name="observable"))
             else:
@@ -842,14 +1768,12 @@ class QuantumHamiltonianDiscovery:
             raise ValidationError("initial_states must be convertible to a complex array.") from exc
         if init_arr.ndim == 1:
             init_arr = init_arr[None, :]
-        if init_arr.ndim != 2 or init_arr.shape[0] < 1 or init_arr.shape[1] != (1 << num_qubits):
+        dim = 1 << num_qubits
+        if init_arr.ndim != 2 or init_arr.shape[0] < 1 or init_arr.shape[1] != dim:
             raise ValidationError(
-                f"initial_states must have shape (S >= 1, {1 << num_qubits}); got {init_arr.shape}."
+                f"initial_states must have shape (S >= 1, {dim}); got {init_arr.shape}."
             )
-        normed = np.stack(
-            [_normalize_statevector(row, num_qubits, "initial_state") for row in init_arr],
-            axis=0,
-        )
+        normed = _normalize_statevectors_batch(init_arr, dim, "initial_state")
         traj = _exact_evolve_matrix(h_mat, normed, t_arr)
         noise_std = float(real(noise_std))
         if noise_std < 0.0:
@@ -868,17 +1792,89 @@ class QuantumHamiltonianDiscovery:
     def _compute_expectations(
         self,
         states: np.ndarray,
-        obs_list: tuple[str | np.ndarray, ...],
+        obs_list: tuple[str | PauliString | np.ndarray, ...],
     ) -> np.ndarray:
         """Compute <psi|O_a|psi> for ``states`` of shape (..., 2^n), returning (..., A)."""
-        out = np.empty(states.shape[:-1] + (len(obs_list),), dtype=np.float64)
+        batch_shape = states.shape[:-1]
+        flat = states.reshape(-1, states.shape[-1])
+        out = np.empty((flat.shape[0], len(obs_list)), dtype=np.float64)
+
+        pauli_words = [
+            ob if isinstance(ob, str) else ob.paulis
+            for ob in obs_list
+            if isinstance(ob, (str, PauliString))
+        ]
+        pauli_vals = _pauli_expectations_multi(flat, pauli_words) if pauli_words else {}
+
         for a, ob in enumerate(obs_list):
             if isinstance(ob, str):
-                out[..., a] = _pauli_expectation_batch(states, ob)
+                out[:, a] = pauli_vals[ob]
+            elif isinstance(ob, PauliString):
+                out[:, a] = float(ob.coefficient) * pauli_vals[ob.paulis]
             else:
-                o_states = np.einsum("ij,...j->...i", ob, states)
-                out[..., a] = np.einsum("...i,...i->...", np.conj(states), o_states).real
-        return out
+                o_states = flat @ ob.T
+                out[:, a] = np.einsum("si,si->s", np.conj(flat), o_states).real
+        return out.reshape(batch_shape + (len(obs_list),))
+
+    def _get_pauli_comm_table(
+        self,
+        pauli_obs_entries: tuple[tuple[int, str, float], ...],
+    ) -> tuple[tuple[str, ...], list[tuple[int, int, float, str]]]:
+        cached = self._comm_table_cache.get(pauli_obs_entries)
+        if cached is not None:
+            return cached
+        entries: list[tuple[int, int, float, str]] = []
+        unique_words: list[str] = []
+        seen_words: set[str] = set()
+        for a, ob_word, ob_coeff in pauli_obs_entries:
+            for m, p_word in enumerate(self.basis):
+                comm = _pauli_commutator_i(p_word, ob_word)
+                if comm is None:
+                    continue
+                factor, res_word = comm
+                entries.append((a, m, ob_coeff * factor, res_word))
+                if res_word not in seen_words:
+                    seen_words.add(res_word)
+                    unique_words.append(res_word)
+        result = (tuple(unique_words), entries)
+        self._comm_table_cache[pauli_obs_entries] = result
+        return result
+
+    def _build_design_matrix_normalized(
+        self,
+        normed: np.ndarray,
+        obs_list: tuple[str | PauliString | np.ndarray, ...],
+    ) -> np.ndarray:
+        n_states = normed.shape[0]
+        n_obs = len(obs_list)
+        n_basis = len(self.basis)
+        design = np.zeros((n_states, n_obs, n_basis), dtype=np.float64)
+
+        pauli_obs_entries: list[tuple[int, str, float]] = []
+        matrix_obs_entries: list[tuple[int, np.ndarray]] = []
+        for a, ob in enumerate(obs_list):
+            if isinstance(ob, str):
+                pauli_obs_entries.append((a, ob, 1.0))
+            elif isinstance(ob, PauliString):
+                pauli_obs_entries.append((a, ob.paulis, float(ob.coefficient)))
+            else:
+                matrix_obs_entries.append((a, ob))
+
+        if pauli_obs_entries:
+            unique_words, comm_entries = self._get_pauli_comm_table(tuple(pauli_obs_entries))
+            pauli_exp = _pauli_expectations_multi(normed, unique_words)
+            for a, m, scale, res_word in comm_entries:
+                design[:, a, m] = scale * pauli_exp[res_word]
+
+        if matrix_obs_entries:
+            # <psi | i [P_m, O_a] | psi> = -2 * Im(<P_m psi | O_a psi>)
+            p_states_list = [_apply_pauli_string(normed, p_word).conj() for p_word in self.basis]
+            for a, ob in matrix_obs_entries:
+                o_states = normed @ ob.T
+                for m, p_conj in enumerate(p_states_list):
+                    design[:, a, m] = -2.0 * np.einsum("si,si->s", p_conj, o_states).imag
+
+        return design.reshape(n_states * n_obs, n_basis)
 
     def build_design_matrix(
         self,
@@ -902,47 +1898,11 @@ class QuantumHamiltonianDiscovery:
             raise ValidationError("states must be convertible to a complex array.") from exc
         if st_arr.ndim == 1:
             st_arr = st_arr[None, :]
-        if st_arr.ndim != 2 or st_arr.shape[0] < 1 or st_arr.shape[1] != (1 << self.num_qubits):
-            raise ValidationError(
-                f"states must have shape (S >= 1, {1 << self.num_qubits}); got {st_arr.shape}."
-            )
-        normed = np.stack(
-            [_normalize_statevector(row, self.num_qubits, "state") for row in st_arr],
-            axis=0,
-        )
-        n_states = normed.shape[0]
-        n_obs = len(obs_list)
-        n_basis = len(self.basis)
-
-        design = np.zeros((n_states, n_obs, n_basis), dtype=np.float64)
-
-        # Cache expectations of Pauli words that appear in i[P_m, O_a] across states.
-        pauli_exp_cache: dict[str, np.ndarray] = {}
-        basis_mats: dict[str, np.ndarray] = {}
-
-        for a, ob in enumerate(obs_list):
-            if isinstance(ob, str):
-                for m, p_word in enumerate(self.basis):
-                    comm = _pauli_commutator_i(p_word, ob)
-                    if comm is None:
-                        continue
-                    factor, res_word = comm
-                    exp_vec = pauli_exp_cache.get(res_word)
-                    if exp_vec is None:
-                        exp_vec = _pauli_expectation_batch(normed, res_word)
-                        pauli_exp_cache[res_word] = exp_vec
-                    design[:, a, m] = factor * exp_vec
-            else:
-                for m, p_word in enumerate(self.basis):
-                    p_mat = basis_mats.get(p_word)
-                    if p_mat is None:
-                        p_mat = _pauli_string_matrix(p_word)
-                        basis_mats[p_word] = p_mat
-                    comm_mat = 1.0j * (p_mat @ ob - ob @ p_mat)
-                    c_states = normed @ comm_mat.T
-                    design[:, a, m] = np.einsum("si,si->s", np.conj(normed), c_states).real
-
-        return design.reshape(n_states * n_obs, n_basis)
+        dim = 1 << self.num_qubits
+        if st_arr.ndim != 2 or st_arr.shape[0] < 1 or st_arr.shape[1] != dim:
+            raise ValidationError(f"states must have shape (S >= 1, {dim}); got {st_arr.shape}.")
+        normed = _normalize_statevectors_batch(st_arr, dim, "state")
+        return self._build_design_matrix_normalized(normed, obs_list)
 
     def _fit_coefficients(
         self,
@@ -969,7 +1929,11 @@ class QuantumHamiltonianDiscovery:
                 f"{target.shape[0]})."
             )
 
-        svals = np.linalg.svd(design, compute_uv=False)
+        if design.shape[0] > design.shape[1]:
+            r_mat = np.linalg.qr(design, mode="r")
+            svals = np.linalg.svd(r_mat, compute_uv=False)
+        else:
+            svals = np.linalg.svd(design, compute_uv=False)
         tol_rank = max(design.shape) * np.finfo(np.float64).eps * (svals[0] if len(svals) else 1.0)
         rank = int(np.sum(svals > tol_rank))
         is_full_col_rank = design.shape[0] >= design.shape[1] and len(svals) == design.shape[1]
@@ -1150,17 +2114,11 @@ class QuantumHamiltonianDiscovery:
                 f"times must be a 1D array of length {n_times} (>= 2); got shape {t_arr.shape}."
             )
 
-        normed_flat = np.stack(
-            [
-                _normalize_statevector(row, self.num_qubits, "trajectory state")
-                for row in traj.reshape(-1, dim)
-            ],
-            axis=0,
-        )
-        traj = normed_flat.reshape(n_states, n_times, dim)
+        normed_flat = _normalize_statevectors_batch(traj.reshape(-1, dim), dim, "trajectory state")
+        traj_normed = normed_flat.reshape(n_states, n_times, dim)
 
         if observable_trajectories is None:
-            exp_vals = self._compute_expectations(traj, obs_list)  # (S, T, A)
+            exp_vals = self._compute_expectations(traj_normed, obs_list)  # (S, T, A)
         else:
             raw_obs = np.asarray(observable_trajectories)
             if np.iscomplexobj(raw_obs) or raw_obs.dtype == np.bool_:
@@ -1182,18 +2140,14 @@ class QuantumHamiltonianDiscovery:
             if not np.all(np.isfinite(exp_vals)):
                 raise ValidationError("observable_trajectories contains non-finite values.")
 
-        # Compute d<O_a>/dt along time axis for each initial state.
-        derivs = np.empty_like(exp_vals, dtype=np.float64)
-        for s in range(n_states):
-            derivs[s] = _finite_difference_derivative(exp_vals[s], t_arr)
+        # Vectorized time derivative across all initial states simultaneously along axis 1.
+        derivs = _finite_difference_derivative(exp_vals, t_arr, axis=1)
 
-        flat_states = traj.reshape(n_states * n_times, dim)
-        flat_derivs = derivs.reshape(n_states * n_times, len(obs_list))
-
-        return self.discover_from_derivatives(
-            flat_states,
-            flat_derivs,
-            observables=obs_list,
+        design = self._build_design_matrix_normalized(normed_flat, obs_list)
+        target = derivs.reshape(-1)
+        return self._fit_coefficients(
+            design,
+            target,
             l1_lambda=l1_lambda,
             solver=solver,
             support_threshold=support_threshold,
@@ -1318,6 +2272,20 @@ class InverseCircuitDesigner:
         psi0 = _normalize_statevector(initial_state, num_qubits, "initial_state")
         return psi0, None
 
+    def _build_prep_circuit(
+        self,
+        num_qubits: int,
+        initial_state: np.ndarray | Circuit | None,
+    ) -> tuple[np.ndarray, Circuit | None]:
+        """Resolve ``initial_state`` and build any state-prep circuit once."""
+        psi0, prep_circuit = self._resolve_initial_state(num_qubits, initial_state)
+        if initial_state is None or prep_circuit is not None:
+            return psi0, prep_circuit
+        u_prep = _state_prep_unitary(psi0)
+        prep_builder = CircuitBuilder(num_qubits)
+        prep_builder.unitary(u_prep, *range(num_qubits))
+        return psi0, prep_builder.build()
+
     def simulate_circuit_state(
         self,
         circuit: Circuit,
@@ -1326,20 +2294,12 @@ class InverseCircuitDesigner:
         """Simulate ``circuit`` applied to ``initial_state`` using OpenQML native statevector."""
         _require_circuit(circuit)
         num_qubits = circuit.num_qubits
-        psi0, prep_circuit = self._resolve_initial_state(num_qubits, initial_state)
+        _, prep_circuit = self._build_prep_circuit(num_qubits, initial_state)
 
-        if initial_state is None:
+        if prep_circuit is None:
             return np.asarray(dense_statevector(circuit), dtype=np.complex128)
 
-        if prep_circuit is not None:
-            full_circuit = prep_circuit.compose(circuit)
-            return np.asarray(dense_statevector(full_circuit), dtype=np.complex128)
-
-        # Pure-state vector preparation via exact unitary embedded in CircuitBuilder
-        u_prep = _state_prep_unitary(psi0)
-        prep_builder = CircuitBuilder(num_qubits)
-        prep_builder.unitary(u_prep, *range(num_qubits))
-        full_circuit = prep_builder.build().compose(circuit)
+        full_circuit = prep_circuit.compose(circuit)
         return np.asarray(dense_statevector(full_circuit), dtype=np.complex128)
 
     def exact_evolve(
@@ -1381,7 +2341,10 @@ class InverseCircuitDesigner:
         else:
             pauli_sum = Hamiltonian((PauliString("I" * num_qubits, 0.0),))
 
-        exact_state = self.exact_evolve(hamiltonian, t, initial_state)
+        # Resolve initial state and state-prep circuit once across the schedule.
+        psi0, prep_circuit = self._build_prep_circuit(num_qubits, initial_state)
+        _, h_mat_full = _hamiltonian_to_matrix(hamiltonian)
+        exact_state = _exact_evolve_matrix(h_mat_full, psi0, t)
 
         if step_schedule is not None:
             if isinstance(step_schedule, (str, bytes)):
@@ -1424,7 +2387,12 @@ class InverseCircuitDesigner:
 
         for s in schedule:
             circ = self.compile_trotter(pauli_sum, t, trotter_steps=s, order=2)
-            state = self.simulate_circuit_state(circ, initial_state)
+            if prep_circuit is None:
+                state = np.asarray(dense_statevector(circ), dtype=np.complex128)
+            else:
+                state = np.asarray(
+                    dense_statevector(prep_circuit.compose(circ)), dtype=np.complex128
+                )
             overlap = np.vdot(exact_state, state)
             fid = float(min(1.0, max(0.0, abs(overlap) ** 2)))
             step_fidelities.append((s, fid))

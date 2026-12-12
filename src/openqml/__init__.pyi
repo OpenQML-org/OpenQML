@@ -318,6 +318,17 @@ from .ir.zx_opt import optimize_zx as optimize_zx
 from .ir.zx_opt import synthesize_phase_polynomial as synthesize_phase_polynomial
 from .qml._model_tasks import register_model_task as register_model_task
 from .qml._native_training import NativeNaturalGradientResult as NativeNaturalGradientResult
+from .qml._triton_hybrid import triton_batched_butterfly_apply as triton_batched_butterfly_apply
+from .qml._triton_hybrid import triton_born_fidelity_attention as triton_born_fidelity_attention
+from .qml._triton_hybrid import (
+    triton_butterfly_orthogonal_apply as triton_butterfly_orthogonal_apply,
+)
+from .qml._triton_hybrid import triton_hybrid_backend_info as triton_hybrid_backend_info
+from .qml._triton_hybrid import triton_nf4_dequantize as triton_nf4_dequantize
+from .qml._triton_hybrid import triton_nf4_linear as triton_nf4_linear
+from .qml._triton_hybrid import triton_rmsnorm as triton_rmsnorm
+from .qml._triton_hybrid import triton_swiglu as triton_swiglu
+from .qml._triton_hybrid import triton_unitary_ssm_scan as triton_unitary_ssm_scan
 from .qml.activations import HybridRMSNorm as HybridRMSNorm
 from .qml.activations import HybridSwiGLU as HybridSwiGLU
 from .qml.activations import QuantumActivationPlan as QuantumActivationPlan
@@ -354,6 +365,53 @@ from .qml.ebm import PauliTerm as PauliTerm
 from .qml.ebm import QBMTrainingResult as QBMTrainingResult
 from .qml.ebm import QuantumBoltzmannMachine as QuantumBoltzmannMachine
 from .qml.ebm import quantum_score_matching_loss as quantum_score_matching_loss
+from .qml.ecosystem import AdapterInjectionReport as AdapterInjectionReport
+from .qml.ecosystem import AdapterSummary as AdapterSummary
+from .qml.ecosystem import ButterflyOFTLinear as ButterflyOFTLinear
+from .qml.ecosystem import CompressionReport as CompressionReport
+from .qml.ecosystem import MPOLinear as MPOLinear
+from .qml.ecosystem import MPOLoRALinear as MPOLoRALinear
+from .qml.ecosystem import QuantumAdapterConfig as QuantumAdapterConfig
+from .qml.ecosystem import adapter_summary as adapter_summary
+from .qml.ecosystem import compress_linear_layers as compress_linear_layers
+from .qml.ecosystem import extract_adapter_state_dict as extract_adapter_state_dict
+from .qml.ecosystem import factorize_dimension as factorize_dimension
+from .qml.ecosystem import inject_quantum_adapters as inject_quantum_adapters
+from .qml.ecosystem import load_adapter_state_dict as load_adapter_state_dict
+from .qml.ecosystem import load_quantum_adapter as load_quantum_adapter
+from .qml.ecosystem import merge_quantum_adapters as merge_quantum_adapters
+from .qml.ecosystem import save_quantum_adapter as save_quantum_adapter
+from .qml.ecosystem import unmerge_quantum_adapters as unmerge_quantum_adapters
+from .qml.ecosystem_advanced import MPOQuantizedLoRALinear as MPOQuantizedLoRALinear
+from .qml.ecosystem_advanced import QuantumButterflyMoE as QuantumButterflyMoE
+from .qml.ecosystem_advanced import QuantumSpectralReport as QuantumSpectralReport
+from .qml.ecosystem_advanced import analyze_hybrid_model as analyze_hybrid_model
+from .qml.ecosystem_advanced import dequantize_nf4_blockwise as dequantize_nf4_blockwise
+from .qml.ecosystem_advanced import quantize_nf4_blockwise as quantize_nf4_blockwise
+from .qml.ecosystem_jax import FlaxButterflyOFTLinear as FlaxButterflyOFTLinear
+from .qml.ecosystem_jax import FlaxMPOLinear as FlaxMPOLinear
+from .qml.ecosystem_jax import FlaxMPOLoRALinear as FlaxMPOLoRALinear
+from .qml.ecosystem_jax import init_mpo_cores_from_dense as init_mpo_cores_from_dense
+from .qml.ecosystem_jax import jax_butterfly_orthogonal_apply as jax_butterfly_orthogonal_apply
+from .qml.ecosystem_jax import jax_butterfly_orthogonal_matrix as jax_butterfly_orthogonal_matrix
+from .qml.ecosystem_jax import jax_mpo_dense_weight as jax_mpo_dense_weight
+from .qml.ecosystem_jax import jax_mpo_forward as jax_mpo_forward
+from .qml.ecosystem_jax import merge_butterfly_oft_weight as merge_butterfly_oft_weight
+from .qml.ecosystem_jax import merge_mpo_lora_weight as merge_mpo_lora_weight
+from .qml.ecosystem_jax import unmerge_butterfly_oft_weight as unmerge_butterfly_oft_weight
+from .qml.ecosystem_jax import unmerge_mpo_lora_weight as unmerge_mpo_lora_weight
+from .qml.ecosystem_models import HybridLMConfig as HybridLMConfig
+from .qml.ecosystem_models import HybridQuantumLM as HybridQuantumLM
+from .qml.ecosystem_models import (
+    HybridQuantumTimeSeriesForecaster as HybridQuantumTimeSeriesForecaster,
+)
+from .qml.ecosystem_optimizers import QuantumMuonOptimizer as QuantumMuonOptimizer
+from .qml.ecosystem_optimizers import RiemannianStiefelAdamW as RiemannianStiefelAdamW
+from .qml.ecosystem_optimizers import mpo_spectral_entropy_loss as mpo_spectral_entropy_loss
+from .qml.ecosystem_optimizers import prune_mpo_ranks as prune_mpo_ranks
+from .qml.ecosystem_sequence import HybridQuantumTransformerBlock as HybridQuantumTransformerBlock
+from .qml.ecosystem_sequence import TorchQuantumNystromAttention as TorchQuantumNystromAttention
+from .qml.ecosystem_sequence import TorchUnitarySpectralSSM as TorchUnitarySpectralSSM
 from .qml.equivariant import equivariant_ansatz as equivariant_ansatz
 from .qml.equivariant import twirl_observable as twirl_observable
 from .qml.execution import NetworkExecutionPlan as NetworkExecutionPlan
@@ -579,6 +637,7 @@ from .sim.tensor_ops import tucker_decompose as tucker_decompose
 from .sim.tensor_train import TensorTrainOperator as TensorTrainOperator
 from .sim.tensor_train import TensorTrainState as TensorTrainState
 from .sim.tensor_train import TTReport as TTReport
+from .sim.tensor_train import mpo_mps_src_contract as mpo_mps_src_contract
 from .sim.tensor_train import tt_add as tt_add
 from .sim.tensor_train import tt_apply_mpo as tt_apply_mpo
 from .sim.tensor_train import tt_compress as tt_compress

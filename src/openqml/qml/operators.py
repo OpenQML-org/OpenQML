@@ -9,15 +9,98 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from threading import RLock
 from types import MappingProxyType
 
-from ..compute.kernel import _array_backend, get_compute_kernel
+from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 
 _OPERATORS = {}
 _LOCK = RLock()
+_BIN_TO_IZ = str.maketrans("01", "IZ")
+_PRIMITIVE_JSON_TYPES = (bool, int, str)
+
+_CONV_FIELDS = frozenset(("kernel_size", "spatial_dims", "dilation", "padding", "chunk_size"))
+_ATTN_FIELDS = frozenset(("heads", "key_features", "mode", "causal", "positional", "chunk_size"))
+_GRAPH_FIELDS = frozenset(("edge_features", "geometric", "aggregation", "chunk_size"))
+_STATE_ATTN_FIELDS = frozenset(("heads", "causal", "positional", "chunk_size", "depolarization"))
+_PAIR_GRAPH_FIELDS = frozenset(("edge_features", "geometric", "chunk_size"))
+_KAN_FIELDS = frozenset(("chunk_size",))
+_MEMORY_FIELDS = frozenset(("gated", "scan", "max_work"))
+_BORN_FIELDS = frozenset(("visible_qubits", "depolarization", "chunk_size"))
+_BORN_MEMORY_FIELDS = frozenset(
+    (
+        "visible_qubits",
+        "depolarization",
+        "gated",
+        "measurement",
+        "memory_qubits",
+        "povm_regularization",
+        "scan",
+        "max_work",
+    )
+)
+
+_DENSE_TENSOR_OPS = None
+_DENSE_EXPECTATIONS = None
+
+
+def _get_dense_tensor_ops():
+    global _DENSE_TENSOR_OPS
+    ops = _DENSE_TENSOR_OPS
+    if ops is None:
+        from ..sim.dense import _TensorOps
+
+        _DENSE_TENSOR_OPS = ops = _TensorOps
+    return ops
+
+
+def _get_dense_expectations():
+    global _DENSE_EXPECTATIONS
+    fn = _DENSE_EXPECTATIONS
+    if fn is None:
+        from ..sim.dense import expectations
+
+        _DENSE_EXPECTATIONS = fn = expectations
+    return fn
+
+
+def _chunk_sizes(n, chunk_size):
+    full, rem = divmod(n, chunk_size)
+    return (chunk_size,) * full + ((rem,) if rem else ())
+
+
+@lru_cache(maxsize=64)
+def _visible_z_basis(visible_qubits, num_qubits):
+    tail = "I" * (num_qubits - visible_qubits)
+    return tuple(
+        f"{i:0{visible_qubits}b}".translate(_BIN_TO_IZ) + tail
+        for i in range(1, 1 << visible_qubits)
+    )
+
+
+def _validate_json_config(raw):
+    """Validate and copy a JSON-compatible operator config mapping."""
+    if isinstance(raw, Mapping):
+        flat = {}
+        for key, value in raw.items():
+            if type(key) is not str:
+                break
+            vtype = type(value)
+            if vtype in _PRIMITIVE_JSON_TYPES or value is None:
+                flat[key] = value
+            elif vtype is float and math.isfinite(value):
+                flat[key] = value
+            else:
+                break
+        else:
+            return flat, True
+    try:
+        return json.loads(json.dumps(dict(raw), allow_nan=False)), False
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Operator configuration must contain JSON values.") from exc
 
 
 def _freeze(value):
@@ -100,19 +183,17 @@ class OperatorSpec:
     def __post_init__(self):
         if not isinstance(self.kind, str):
             raise ValidationError("Operator kind must be a registered name.")
-        object.__setattr__(self, "version", integer(self.version, "operator version", 1))
+        version = self.version
+        if type(version) is not int or version < 1:
+            version = integer(version, "operator version", 1)
+        object.__setattr__(self, "version", version)
         with _LOCK:
             operator = _OPERATORS.get(self.kind)
-        if operator is None or self.version != operator.version:
-            raise ValidationError(
-                f"Register network operator {self.kind!r} version {self.version}."
-            )
-        try:
-            config = json.loads(json.dumps(dict(self.config), allow_nan=False))
-        except (TypeError, ValueError) as exc:
-            raise ValidationError("Operator configuration must contain JSON values.") from exc
+        if operator is None or version != operator.version:
+            raise ValidationError(f"Register network operator {self.kind!r} version {version}.")
+        config, is_flat = _validate_json_config(self.config)
         operator.validate(config)
-        frozen = _freeze(config)
+        frozen = MappingProxyType(config) if is_flat else _freeze(config)
         object.__setattr__(self, "config", frozen)
         object.__setattr__(self, "_config_items", tuple(frozen.items()))
 
@@ -239,7 +320,7 @@ class OperatorSpec:
 
 
 def _fields(config, required):
-    if set(config) != set(required):
+    if config.keys() != required:
         raise ValidationError(f"Operator fields must be {tuple(required)}.")
 
 
@@ -249,7 +330,7 @@ class _Convolution(NetworkOperator):
             raise ValidationError("Convolution expects channels-last batched spatial inputs.")
 
     def validate(self, c):
-        _fields(c, ("kernel_size", "spatial_dims", "dilation", "padding", "chunk_size"))
+        _fields(c, _CONV_FIELDS)
         if integer(c["spatial_dims"], "spatial_dims", 1) not in (1, 2):
             raise ValidationError("Convolution supports one or two spatial dimensions.")
         for key in ("kernel_size", "dilation", "chunk_size"):
@@ -263,42 +344,103 @@ class _Convolution(NetworkOperator):
         return hidden * c["kernel_size"] ** c["spatial_dims"]
 
     def row_chunks(self, metadata, c):
-        n = metadata["sites"]
-        return tuple(min(c["chunk_size"], n - i) for i in range(0, n, c["chunk_size"]))
+        return _chunk_sizes(metadata["sites"], c["chunk_size"])
+
+    def _apply_numpy(self, ctx, x, c, spatial, n, width):
+        xp = ctx.xp
+        k = c["kernel_size"]
+        d = c["dilation"]
+        padding = c["padding"]
+        chunk_size = c["chunk_size"]
+        ndim = len(spatial)
+        b = x.shape[0]
+        center = k - 1 if padding == "causal" else (k - 1) // 2
+        pad_left = center * d
+        pad_right = (k - 1 - center) * d
+        eff = (k - 1) * d + 1
+        patch_width = (k**ndim) * width
+        pad_width = ((0, 0),) + ((pad_left, pad_right),) * ndim + ((0, 0),)
+        padded = xp.pad(x, pad_width, mode="wrap" if padding == "circular" else "constant")
+
+        if ndim == 1:
+            win = xp.lib.stride_tricks.sliding_window_view(padded, eff, axis=1)
+            if d > 1:
+                win = win[..., ::d]
+            win = xp.swapaxes(win, 2, 3)
+            if n <= chunk_size:
+                patches = win.reshape((b, n, patch_width))
+                return ctx.project("decode", ctx.kernel(patches)).reshape(x.shape)
+            out = None
+            for start in range(0, n, chunk_size):
+                stop = min(n, start + chunk_size)
+                patches = win[:, start:stop].reshape((b, stop - start, patch_width))
+                chunk_out = ctx.project("decode", ctx.kernel(patches))
+                if out is None:
+                    out = xp.empty((b, n, chunk_out.shape[-1]), dtype=chunk_out.dtype)
+                out[:, start:stop, :] = chunk_out
+            return out.reshape(x.shape)
+
+        win = xp.lib.stride_tricks.sliding_window_view(padded, (eff, eff), axis=(1, 2))
+        if d > 1:
+            win = win[..., ::d, ::d]
+        win = xp.transpose(win, (0, 1, 2, 4, 5, 3))
+        if n <= chunk_size:
+            patches = win.reshape((b, n, patch_width))
+            return ctx.project("decode", ctx.kernel(patches)).reshape(x.shape)
+        w_dim = spatial[1]
+        out = None
+        for start in range(0, n, chunk_size):
+            stop = min(n, start + chunk_size)
+            r0 = start // w_dim
+            r1 = (stop - 1) // w_dim + 1
+            row_block = win[:, r0:r1].reshape((b, (r1 - r0) * w_dim, patch_width))
+            off0 = start - r0 * w_dim
+            patches = row_block[:, off0 : off0 + (stop - start), :]
+            chunk_out = ctx.project("decode", ctx.kernel(patches))
+            if out is None:
+                out = xp.empty((b, n, chunk_out.shape[-1]), dtype=chunk_out.dtype)
+            out[:, start:stop, :] = chunk_out
+        return out.reshape(x.shape)
 
     def apply(self, ctx):
         x, c = ctx.inputs, ctx.config
         spatial = x.shape[1:-1]
-        if len(spatial) != c["spatial_dims"]:
+        ndim = len(spatial)
+        if ndim != c["spatial_dims"]:
             raise ValidationError("Convolution expects channels-last batched spatial inputs.")
         n, width = math.prod(spatial), x.shape[-1]
+        chunk_size = c["chunk_size"]
         ctx.check_workspace(
-            min(n, c["chunk_size"])
-            * c["kernel_size"] ** len(spatial)
-            * (x.shape[0] * width + 3 * len(spatial))
+            min(n, chunk_size) * c["kernel_size"] ** ndim * (x.shape[0] * width + 3 * ndim)
         )
+        if ctx.backend == "numpy" and n > 0:
+            return self._apply_numpy(ctx, x, c, spatial, n, width)
         flat = x.reshape((x.shape[0], n, width))
-        center = c["kernel_size"] - 1 if c["padding"] == "causal" else (c["kernel_size"] - 1) // 2
-        shifts = tuple((i - center) * c["dilation"] for i in range(c["kernel_size"]))
-        offsets = ctx.array(tuple(itertools.product(shifts, repeat=len(spatial))), integer=True)
+        k = c["kernel_size"]
+        padding = c["padding"]
+        center = k - 1 if padding == "causal" else (k - 1) // 2
+        shifts = tuple((i - center) * c["dilation"] for i in range(k))
+        offsets = ctx.array(tuple(itertools.product(shifts, repeat=ndim)), integer=True)
+        strides = tuple(math.prod(spatial[axis + 1 :]) for axis in range(ndim))
         placement = {"device": x.device} if ctx.backend == "torch" else {}
         results = []
-        for start in range(0, n, c["chunk_size"]):
-            stop = min(n, start + c["chunk_size"])
+        for start in range(0, n, chunk_size):
+            stop = min(n, start + chunk_size)
             sites = ctx.xp.arange(start, stop, **placement)
             indices, valid = 0, True
             for axis, extent in enumerate(spatial):
-                stride = math.prod(spatial[axis + 1 :])
+                stride = strides[axis]
                 neighbor = (sites // stride % extent)[:, None] + offsets[None, :, axis]
                 indices = indices + (neighbor % extent) * stride
-                if c["padding"] != "circular":
+                if padding != "circular":
                     valid = valid & ((neighbor >= 0) & (neighbor < extent))
             patches = flat[:, indices, :]
-            if c["padding"] != "circular":
+            if padding != "circular":
                 patches = patches * valid[None, ..., None]
             patches = patches.reshape((x.shape[0], stop - start, -1))
             results.append(ctx.project("decode", ctx.kernel(patches)))
-        return ctx.cat(results, axis=1).reshape(x.shape)
+        combined = results[0] if len(results) == 1 else ctx.cat(results, axis=1)
+        return combined.reshape(x.shape)
 
 
 class _Attention(NetworkOperator):
@@ -307,7 +449,7 @@ class _Attention(NetworkOperator):
             raise ValidationError("Attention expects a batch and token dimensions.")
 
     def validate(self, c):
-        _fields(c, ("heads", "key_features", "mode", "causal", "positional", "chunk_size"))
+        _fields(c, _ATTN_FIELDS)
         for key in ("heads", "key_features", "chunk_size"):
             integer(c[key], key, 1)
         if c["mode"] not in {"gaussian", "linear"} or any(
@@ -336,7 +478,7 @@ class _Graph(NetworkOperator):
             raise ValidationError("Graph execution requires edge_index metadata.")
 
     def validate(self, c):
-        _fields(c, ("edge_features", "geometric", "aggregation", "chunk_size"))
+        _fields(c, _GRAPH_FIELDS)
         integer(c["edge_features"], "edge_features", 0)
         integer(c["chunk_size"], "chunk_size", 1)
         if type(c["geometric"]) is not bool or c["aggregation"] not in {"sum", "mean"}:
@@ -348,8 +490,7 @@ class _Graph(NetworkOperator):
         return 2 * hidden + c["edge_features"] + int(c["geometric"])
 
     def row_chunks(self, metadata, c):
-        n = metadata.get("edges", metadata["sites"])
-        return tuple(min(c["chunk_size"], n - i) for i in range(0, n, c["chunk_size"]))
+        return _chunk_sizes(metadata.get("edges", metadata["sites"]), c["chunk_size"])
 
     def apply(self, ctx):
         from ._graph import quantum_messages
@@ -361,7 +502,7 @@ class _StateAttention(NetworkOperator):
     def validate(self, c):
         from ..ir.parameters import real
 
-        _fields(c, ("heads", "causal", "positional", "chunk_size", "depolarization"))
+        _fields(c, _STATE_ATTN_FIELDS)
         for key in ("heads", "chunk_size"):
             integer(c[key], key, 1)
         if any(type(c[k]) is not bool for k in ("causal", "positional")):
@@ -375,7 +516,8 @@ class _StateAttention(NetworkOperator):
         reduced_state_groups(spec)
 
     def validate_metadata(self, metadata, c):
-        _Attention().validate_metadata(metadata, c)
+        if "shape" in metadata and len(metadata["shape"]) < 3:
+            raise ValidationError("Attention expects a batch and token dimensions.")
 
     def declare(self, hidden, readouts, c, projection, parameter):
         if hidden % c["heads"]:
@@ -383,7 +525,7 @@ class _StateAttention(NetworkOperator):
         parameter("state_channel", (c["heads"], readouts // 3, 4), scale=0.05)
 
     def row_chunks(self, metadata, c):
-        return _Convolution().row_chunks(metadata, c)
+        return _chunk_sizes(metadata["sites"], c["chunk_size"])
 
     def apply(self, ctx):
         from ._attention import state_attention
@@ -393,7 +535,7 @@ class _StateAttention(NetworkOperator):
 
 class _PairGraph(NetworkOperator):
     def validate(self, c):
-        _fields(c, ("edge_features", "geometric", "chunk_size"))
+        _fields(c, _PAIR_GRAPH_FIELDS)
         integer(c["edge_features"], "edge_features", 0)
         integer(c["chunk_size"], "chunk_size", 1)
         if type(c["geometric"]) is not bool:
@@ -409,7 +551,7 @@ class _PairGraph(NetworkOperator):
         projection("pair_contract", hidden, hidden)
 
     def row_chunks(self, metadata, c):
-        return _Convolution().row_chunks(metadata, c)
+        return _chunk_sizes(metadata["sites"], c["chunk_size"])
 
     def apply(self, ctx):
         from ._graph import quantum_pairs
@@ -421,7 +563,7 @@ class _QuantumKAN(NetworkOperator):
     uses_decode = False
 
     def validate(self, c):
-        _fields(c, ("chunk_size",))
+        _fields(c, _KAN_FIELDS)
         integer(c["chunk_size"], "chunk_size", 1)
 
     def input_width(self, hidden, c):
@@ -431,17 +573,27 @@ class _QuantumKAN(NetworkOperator):
         projection("kan_mix", hidden * readouts, hidden)
 
     def row_chunks(self, metadata, c):
-        return _Convolution().row_chunks(
-            dict(metadata, sites=metadata["sites"] * metadata["hidden_features"]), c
-        )
+        return _chunk_sizes(metadata["sites"] * metadata["hidden_features"], c["chunk_size"])
 
     def apply(self, ctx):
         x, size = ctx.inputs, ctx.config["chunk_size"]
-        flat = x.reshape((x.shape[0], -1, 1))
-        ctx.check_workspace(x.shape[0] * x[0].numel() if ctx.backend == "torch" else x.size)
-        values = [
-            ctx.kernel(flat[:, start : start + size]) for start in range(0, flat.shape[1], size)
-        ]
+        b = x.shape[0]
+        flat = x.reshape((b, -1, 1))
+        total = flat.shape[1]
+        ctx.check_workspace(b * x[0].numel() if ctx.backend == "torch" else x.size)
+        if total <= size:
+            basis = ctx.kernel(flat).reshape(x.shape[:-1] + (-1,))
+            return ctx.project("kan_mix", basis)
+        if ctx.backend == "numpy":
+            out = None
+            for start in range(0, total, size):
+                stop = min(total, start + size)
+                chunk_out = ctx.kernel(flat[:, start:stop])
+                if out is None:
+                    out = ctx.xp.empty((b, total, chunk_out.shape[-1]), dtype=chunk_out.dtype)
+                out[:, start:stop, :] = chunk_out
+            return ctx.project("kan_mix", out.reshape(x.shape[:-1] + (-1,)))
+        values = [ctx.kernel(flat[:, start : start + size]) for start in range(0, total, size)]
         basis = ctx.cat(values, axis=1).reshape(x.shape[:-1] + (-1,))
         return ctx.project("kan_mix", basis)
 
@@ -450,7 +602,7 @@ class _Memory(NetworkOperator):
     stateful = native_state = True
 
     def validate(self, c):
-        _fields(c, ("gated", "scan", "max_work"))
+        _fields(c, _MEMORY_FIELDS)
         if type(c["gated"]) is not bool or c["scan"] not in {"sequential", "parallel"}:
             raise ValidationError("Memory requires a boolean gate and sequential/parallel scan.")
         integer(c["max_work"], "max_work", 1)
@@ -510,7 +662,7 @@ class _Born(NetworkOperator):
     def validate(self, c):
         from ..ir.parameters import real
 
-        _fields(c, ("visible_qubits", "depolarization", "chunk_size"))
+        _fields(c, _BORN_FIELDS)
         integer(c["visible_qubits"], "visible_qubits", 1)
         integer(c["chunk_size"], "chunk_size", 1)
         if not 0 <= real(c["depolarization"]) < 1:
@@ -518,29 +670,50 @@ class _Born(NetworkOperator):
 
     def validate_cell(self, spec, c):
         k, n = c["visible_qubits"], spec.circuit.num_qubits
-        if (
-            k > n
-            or len(spec.observables).bit_length() != k
-            or len(spec.observables) != (1 << k) - 1
-        ):
+        observables = spec.observables
+        num_obs = len(observables)
+        if k > n or num_obs.bit_length() != k or num_obs != (1 << k) - 1:
             raise ValidationError("Born readout requires the complete ordered visible Z basis.")
-        for i, ob in enumerate(spec.observables, 1):
-            expected = "".join("Z" if i & (1 << (k - q - 1)) else "I" for q in range(k)) + "I" * (
-                n - k
-            )
-            if not hasattr(ob, "paulis") or ob.paulis != expected or ob.coefficient != 1:
-                raise ValidationError("Born readout requires the complete ordered visible Z basis.")
+        if k <= 12:
+            expected_basis = _visible_z_basis(k, n)
+            for ob, expected in zip(observables, expected_basis, strict=False):
+                if getattr(ob, "paulis", None) != expected or ob.coefficient != 1:
+                    raise ValidationError(
+                        "Born readout requires the complete ordered visible Z basis."
+                    )
+        else:
+            tail = "I" * (n - k)
+            for i, ob in enumerate(observables, 1):
+                expected = f"{i:0{k}b}".translate(_BIN_TO_IZ) + tail
+                if getattr(ob, "paulis", None) != expected or ob.coefficient != 1:
+                    raise ValidationError(
+                        "Born readout requires the complete ordered visible Z basis."
+                    )
 
     def row_chunks(self, metadata, c):
-        return _Convolution().row_chunks(metadata, c)
+        return _chunk_sizes(metadata["sites"], c["chunk_size"])
 
     def apply(self, ctx):
         from .generative import born_probabilities
 
         x, size = ctx.inputs, ctx.config["chunk_size"]
-        flat = x.reshape((x.shape[0], -1, x.shape[-1]))
-        rows = [ctx.kernel(flat[:, i : i + size]) for i in range(0, flat.shape[1], size)]
-        moments = ctx.cat(rows, axis=1).reshape(x.shape[:-1] + (-1,))
+        b = x.shape[0]
+        flat = x.reshape((b, -1, x.shape[-1]))
+        total = flat.shape[1]
+        if total <= size:
+            moments = ctx.kernel(flat).reshape(x.shape[:-1] + (-1,))
+        elif ctx.backend == "numpy":
+            out = None
+            for start in range(0, total, size):
+                stop = min(total, start + size)
+                chunk_out = ctx.kernel(flat[:, start:stop])
+                if out is None:
+                    out = ctx.xp.empty((b, total, chunk_out.shape[-1]), dtype=chunk_out.dtype)
+                out[:, start:stop, :] = chunk_out
+            moments = out.reshape(x.shape[:-1] + (-1,))
+        else:
+            rows = [ctx.kernel(flat[:, i : i + size]) for i in range(0, total, size)]
+            moments = ctx.cat(rows, axis=1).reshape(x.shape[:-1] + (-1,))
         return ctx.architecture._masked(
             born_probabilities(
                 moments, backend=ctx.backend, depolarization=ctx.config["depolarization"]
@@ -557,20 +730,10 @@ class _BornMemory(_Memory):
     def validate(self, c):
         from ..ir.parameters import real
 
-        _fields(
-            c,
-            (
-                "visible_qubits",
-                "depolarization",
-                "gated",
-                "measurement",
-                "memory_qubits",
-                "povm_regularization",
-                "scan",
-                "max_work",
-            ),
-        )
-        _Memory().validate({k: c[k] for k in ("gated", "scan", "max_work")})
+        _fields(c, _BORN_MEMORY_FIELDS)
+        if type(c["gated"]) is not bool or c["scan"] not in {"sequential", "parallel"}:
+            raise ValidationError("Memory requires a boolean gate and sequential/parallel scan.")
+        integer(c["max_work"], "max_work", 1)
         for name in ("visible_qubits", "memory_qubits"):
             integer(c[name], name, 1)
         if (
@@ -626,33 +789,54 @@ class _BornMemory(_Memory):
 
 
 def input_metadata(inputs, input_features):
-    context = inputs if isinstance(inputs, Mapping) else {}
-    x = context.get("nodes", context.get("x")) if context else inputs
+    if type(inputs) is dict:
+        context = inputs
+        x = context.get("nodes")
+        if x is None:
+            x = context.get("x")
+    elif hasattr(inputs, "ndim"):
+        context = {}
+        x = inputs
+    elif isinstance(inputs, Mapping):
+        context = inputs
+        x = context.get("nodes")
+        if x is None:
+            x = context.get("x")
+    else:
+        context = {}
+        x = inputs
     if x is None or x.ndim < 1 or x.shape[-1] != input_features:
         raise ValidationError("Batched input feature width differs from the architecture.")
-    if _array_backend(x) == "torch":
-        import torch
-
-        boolean_features = x.dtype == torch.bool
+    dtype = getattr(x, "dtype", None)
+    kind = getattr(dtype, "kind", None)
+    if kind is not None:
+        boolean_features = kind == "b"
     else:
-        boolean_features = str(getattr(x, "dtype", None)) == "bool"
+        boolean_features = str(dtype) in ("bool", "torch.bool")
     if boolean_features:
         raise ValidationError("Input features must be numeric, not boolean.")
-    if any(size < 1 for size in x.shape):
-        raise ValidationError("Input batch and feature/site dimensions must be nonempty.")
+    shape = tuple(x.shape)
+    for size in shape:
+        if size < 1:
+            raise ValidationError("Input batch and feature/site dimensions must be nonempty.")
+    ndim = len(shape)
+    sites = shape[1] if ndim == 3 else (1 if ndim <= 2 else math.prod(shape[1:-1]))
     meta = {
-        "samples": x.shape[0] if x.ndim > 1 else 1,
-        "sites": math.prod(x.shape[1:-1]),
-        "shape": tuple(x.shape),
+        "samples": shape[0] if ndim > 1 else 1,
+        "sites": sites,
+        "shape": shape,
     }
-    if "edge_index" in context:
-        edge = context["edge_index"]
-        if x.ndim != 3 or edge.ndim != 3 or edge.shape[0] != x.shape[0] or edge.shape[-1] != 2:
-            raise ValidationError("Graph inputs require nodes[B,N,F] and edge_index[B,E,2].")
-        meta["edges"] = edge.shape[1]
-    mask = context.get("node_mask", context.get("mask"))
-    if mask is not None and tuple(mask.shape) != tuple(x.shape[:-1]):
-        raise ValidationError("Input mask shape must match batch and site dimensions.")
+    if context:
+        if "edge_index" in context:
+            edge = context["edge_index"]
+            if ndim != 3 or edge.ndim != 3 or edge.shape[0] != shape[0] or edge.shape[-1] != 2:
+                raise ValidationError("Graph inputs require nodes[B,N,F] and edge_index[B,E,2].")
+            meta["edges"] = edge.shape[1]
+        mask = context.get("node_mask")
+        if mask is None:
+            mask = context.get("mask")
+        if mask is not None and tuple(mask.shape) != shape[:-1]:
+            raise ValidationError("Input mask shape must match batch and site dimensions.")
     return x, context, meta
 
 
@@ -664,15 +848,15 @@ class OperatorContext:
         return get_compute_kernel().matmul(left, right, xp=self.xp)
 
     def __init__(self, architecture, index, parameters, inputs, context, backend, evaluator):
-        from ..sim.dense import _TensorOps
-
         self.architecture, self.index, self.parameters = architecture, index, parameters
         self.inputs, self.context, self.backend = inputs, context, backend
         self.spec = architecture.operator_specs[index]
-        self.config = dict(self.spec._config_items)
+        self.config = dict(self.spec.config)
         self.group = f"block_{index}"
-        self.ops = _TensorOps(backend, parameters[f"{self.group}_quantum"])
+        self.ops = _get_dense_tensor_ops()(backend, parameters[f"{self.group}_quantum"])
         self.xp, self.evaluator = self.ops.xp, evaluator
+        self._cell_spec = None
+        self._weight_bindings = {}
 
     def array(self, value, *, integer=False, boolean=False):
         if self.backend == "torch":
@@ -717,18 +901,31 @@ class OperatorContext:
         )
 
     def kernel(self, value, role=""):
-        from ..sim.dense import expectations
-
         suffix = "" if not role else f"_{role}"
-        controls = math.pi * self.xp.tanh(self.project(f"encode{suffix}", value))
+        projected = self.project(f"encode{suffix}", value)
+        if self.backend == "numpy":
+            controls = self.xp.tanh(projected)
+            controls *= math.pi
+        else:
+            controls = math.pi * self.xp.tanh(projected)
         weights = self.parameters[f"{self.group}_quantum{suffix}"]
         if self.evaluator is not None:
             output = self.evaluator(weights, controls)
         else:
-            spec = self.architecture.cells[self.index].to_spec()
-            bindings = {name: controls[..., i] for i, name in enumerate(spec.input_parameters)}
-            bindings.update({name: weights[i] for i, name in enumerate(spec.weight_parameters)})
-            output = expectations(
+            spec = self._cell_spec
+            if spec is None:
+                spec = self.architecture.cells[self.index].to_spec()
+                self._cell_spec = spec
+            weight_bindings = self._weight_bindings.get(role)
+            if weight_bindings is None:
+                weight_bindings = {
+                    name: weights[i] for i, name in enumerate(spec.weight_parameters)
+                }
+                self._weight_bindings[role] = weight_bindings
+            bindings = dict(weight_bindings)
+            for i, name in enumerate(spec.input_parameters):
+                bindings[name] = controls[..., i]
+            output = _get_dense_expectations()(
                 spec.circuit,
                 spec.observables,
                 bindings,

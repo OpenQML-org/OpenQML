@@ -33,16 +33,49 @@ def _fixed_values_to_numpy(values: tuple) -> np.ndarray:
     return arr
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FixedMatrix:
-    values: tuple
+    """Immutable constant local unitary backed by raw bytes for zero-copy NumPy views."""
+
+    _values: tuple | None = None
+    _raw: bytes = b""
+    _shape: tuple[int, ...] = ()
+
+    def __post_init__(self):
+        if not self._raw and self._values is not None:
+            arr = _fixed_values_to_numpy(self._values)
+            object.__setattr__(self, "_raw", arr.tobytes())
+            object.__setattr__(self, "_shape", arr.shape)
+
+    @property
+    def values(self) -> tuple:
+        vals = self._values
+        if vals is None:
+            arr = np.frombuffer(self._raw, dtype=np.complex128).reshape(self._shape)
+            vals = tuple(tuple(complex(v) for v in row) for row in arr.tolist())
+            object.__setattr__(self, "_values", vals)
+        return vals
 
     def as_numpy(self) -> np.ndarray:
-        return _fixed_values_to_numpy(self.values)
+        return np.frombuffer(self._raw, dtype=np.complex128).reshape(self._shape)
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, FixedMatrix):
+            return NotImplemented
+        return self._shape == other._shape and self._raw == other._raw
+
+    def __hash__(self) -> int:
+        return hash((self._shape, self._raw))
+
+    def __repr__(self) -> str:
+        return f"FixedMatrix(values={self.values!r})"
 
 
 def _fixed_matrix_from_array(matrix: np.ndarray) -> FixedMatrix:
-    return FixedMatrix(tuple(tuple(complex(v) for v in row) for row in matrix))
+    arr = np.ascontiguousarray(matrix, dtype=np.complex128)
+    return FixedMatrix(None, arr.tobytes(), arr.shape)
 
 
 class GateGroup(NamedTuple):
@@ -109,7 +142,7 @@ def embed_native(matrix, qubits, target, ops):
 
 
 def _group(operations, qubits, *, fold_constants=True):
-    from .dense import _gate_matrix
+    from .dense import _numpy_gate_matrix
 
     operations = tuple(operations)
     qubits = tuple(qubits)
@@ -123,7 +156,7 @@ def _group(operations, qubits, *, fold_constants=True):
     if len(qubits) > 2:
         return GateGroup(operations[0].qubits, operations, operations, parameters)
     pieces, combined, kernel = [], None, get_compute_kernel()
-    ops = _numpy_ops()
+    has_budget = kernel.policy.max_memory_mb is not None
 
     def flush():
         nonlocal combined
@@ -137,11 +170,16 @@ def _group(operations, qubits, *, fold_constants=True):
                 flush()
                 pieces.append(operation)
                 continue
-            matrix = _gate_matrix(
-                operation.name, [p.evaluate({}) for p in operation.params], ops, operation.matrix
+            matrix = _numpy_gate_matrix(
+                operation.name, [p.evaluate({}) for p in operation.params], operation.matrix
             )
             matrix = embed_numpy(matrix, operation.qubits, qubits)
-            combined = matrix if combined is None else kernel.matmul(matrix, combined)
+            if combined is None:
+                combined = matrix
+            elif has_budget:
+                combined = kernel.matmul(matrix, combined)
+            else:
+                combined = matrix @ combined
         flush()
     except ResourceError:
         # Fusion is optional: a small budget may admit each original gate while
@@ -363,8 +401,8 @@ def fusion_program(operations, num_qubits, *, phase_blocks=False, device_blocks=
     _validate_unitary_ops(operations)
     if _torch_compiling():
         return (
-            _phase_program(operations, fold_constants=False)
-            if phase_blocks
+            _phase_program(operations, num_qubits if device_blocks else None, fold_constants=False)
+            if phase_blocks or device_blocks
             else _program(operations, fold_constants=False)
         )
 
@@ -432,7 +470,7 @@ class FusedGateBlock:
 
 
 def _fuse_block_group(operations, qubits, *, max_qubits=3, fold_constants=True):
-    from .dense import _gate_matrix
+    from .dense import _numpy_gate_matrix
 
     operations = tuple(operations)
     raw_qubits = tuple(qubits)
@@ -450,7 +488,7 @@ def _fuse_block_group(operations, qubits, *, max_qubits=3, fold_constants=True):
         sorted({name for op in operations for p in op.params for name in p.parameters})
     )
     pieces, combined, kernel = [], None, get_compute_kernel()
-    ops = _numpy_ops()
+    has_budget = kernel.policy.max_memory_mb is not None
 
     def flush():
         nonlocal combined
@@ -464,11 +502,16 @@ def _fuse_block_group(operations, qubits, *, max_qubits=3, fold_constants=True):
                 flush()
                 pieces.append(operation)
                 continue
-            matrix = _gate_matrix(
-                operation.name, [p.evaluate({}) for p in operation.params], ops, operation.matrix
+            matrix = _numpy_gate_matrix(
+                operation.name, [p.evaluate({}) for p in operation.params], operation.matrix
             )
             matrix = embed_numpy_nd(matrix, operation.qubits, qubits)
-            combined = matrix if combined is None else kernel.matmul(matrix, combined)
+            if combined is None:
+                combined = matrix
+            elif has_budget:
+                combined = kernel.matmul(matrix, combined)
+            else:
+                combined = matrix @ combined
         flush()
     except ResourceError:
         pieces = list(operations)
@@ -485,7 +528,7 @@ def _mask_to_qubits(mask: int) -> list[int]:
 
 
 def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fold_constants=True):
-    """Dependency-DAG greedy 2Q/3Q gate fusion preserving exact topological semantics."""
+    """Dependency-DAG greedy 2Q/3Q/4Q gate fusion preserving exact topological semantics."""
     if not gates:
         return []
     n_g = len(gates)
@@ -540,7 +583,7 @@ def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fo
                     block.append(gates[idx])
                     _pop_gate(idx)
                 continue
-            # Step B: controlled wire expansion up to max_qubits
+            # Step B: controlled wire expansion up to max_qubits, preferring contiguous spans
             if wire_count >= max_qubits:
                 break
             best = -1
@@ -552,6 +595,9 @@ def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fo
                 nw_count = nw.bit_count()
                 if nw_count > max_qubits:
                     continue
+                is_gapped = 1 if (nw.bit_length() - (nw & -nw).bit_length() + 1) > nw_count else 0
+                if best_score is not None and (nw_count, is_gapped) > best_score[:2]:
+                    continue
                 ready_la = 0
                 for j in ready:
                     if j != idx and (support_masks[j] & ~nw) == 0:
@@ -560,7 +606,7 @@ def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fo
                 for ch in successors[idx]:
                     if indegree[ch] == 1 and (support_masks[ch] & ~nw) == 0:
                         lookahead += 1
-                score = (nw_count, -lookahead, idx)
+                score = (nw_count, is_gapped, -lookahead, idx)
                 if best_score is None or score < best_score:
                     best_score = score
                     best = idx

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import cmath
+import functools
 import math
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -13,6 +15,7 @@ import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, Circuit, Operation
+from ..ir.parameters import Expression
 from ..sim.dense import statevector
 
 _UNSUPPORTED_PULSE_OPS = (
@@ -27,20 +30,34 @@ _UNSUPPORTED_PULSE_OPS = (
 
 NativeBasis = Literal["ibm_ecr", "cz_native"]
 EnvelopeKind = Literal["GaussianDRAG", "Square", "CosineTapered", "FrameChange", "Acquire"]
+SchedulingMode = Literal["asap", "alap"]
 
 _SUPPORTED_BASES = frozenset({"ibm_ecr", "cz_native"})
 _SUPPORTED_ENVELOPES = frozenset(
     {"GaussianDRAG", "Square", "CosineTapered", "FrameChange", "Acquire"}
 )
+_SUPPORTED_SCHEDULING_MODES = frozenset({"asap", "alap"})
+
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_TWO_PI = 2.0 * math.pi
+_HALF_PI = 0.5 * math.pi
 
 
 def _validate_int(value: object, name: str, *, minimum: int = 0) -> int:
+    if type(value) is int:
+        if value < minimum:
+            raise ValidationError(f"{name} must be an integer >= {minimum}; got {value!r}.")
+        return value
     if isinstance(value, bool) or not isinstance(value, Integral) or int(value) < minimum:
         raise ValidationError(f"{name} must be an integer >= {minimum}; got {value!r}.")
     return int(value)
 
 
 def _validate_positive_float(value: object, name: str) -> float:
+    if type(value) is float:
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValidationError(f"{name} must be finite and > 0; got {value}.")
+        return value
     if isinstance(value, bool) or not isinstance(value, Real):
         raise ValidationError(f"{name} must be a real number; got {value!r}.")
     fval = float(value)
@@ -50,12 +67,31 @@ def _validate_positive_float(value: object, name: str) -> float:
 
 
 def _validate_error_rate(value: object, name: str) -> float:
+    if type(value) is float:
+        if not math.isfinite(value) or not (0.0 <= value < 1.0):
+            raise ValidationError(f"{name} must be finite and in [0, 1); got {value}.")
+        return value
     if isinstance(value, bool) or not isinstance(value, Real):
         raise ValidationError(f"{name} must be a real number; got {value!r}.")
     fval = float(value)
     if not math.isfinite(fval) or not (0.0 <= fval < 1.0):
         raise ValidationError(f"{name} must be finite and in [0, 1); got {fval}.")
     return fval
+
+
+def _eval_param_float(param: object) -> float:
+    t = type(param)
+    if t is Expression:
+        if param.op is None and not param.terms:
+            return param.constant
+        return float(param.evaluate({}))
+    if t is float:
+        return param
+    if t is int:
+        return float(param)
+    if hasattr(param, "evaluate"):
+        return float(param.evaluate({}))
+    return float(param)
 
 
 def _normalize_per_qubit_float(
@@ -87,6 +123,117 @@ def _normalize_per_qubit_float(
     return {q: scalar for q in range(num_qubits)}
 
 
+@functools.lru_cache(maxsize=512)
+def _cached_gaussian_drag_template(
+    n_samples: int,
+    sigma_samples: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached read-only normalized Gaussian and derivative envelopes."""
+    t = (np.arange(n_samples, dtype=np.float64) + 0.5) - 0.5 * n_samples
+    inv_sigma = 1.0 / sigma_samples
+    scaled = t * inv_sigma
+    gauss = np.exp(-0.5 * (scaled * scaled))
+    deriv = -(scaled * inv_sigma) * gauss
+    gauss.setflags(write=False)
+    deriv.setflags(write=False)
+    return gauss, deriv
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_cosine_tapered_template(
+    n_samples: int,
+    risefall_samples: float,
+) -> np.ndarray:
+    """Return cached read-only flat-top cosine-tapered envelope."""
+    env = np.ones(n_samples, dtype=np.float64)
+    rf = min(risefall_samples, 0.5 * n_samples)
+    if rf > 0.0:
+        n_edge = int(math.floor(rf))
+        if n_edge > 0:
+            t_edge = np.arange(n_edge, dtype=np.float64) + 0.5
+            ramp = 0.5 * (1.0 - np.cos((math.pi / rf) * t_edge))
+            env[:n_edge] = ramp
+            env[n_samples - n_edge :] = ramp[::-1]
+    env.setflags(write=False)
+    return env
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_square_template(n_samples: int) -> np.ndarray:
+    """Return cached read-only unit square envelope."""
+    env = np.ones(n_samples, dtype=np.float64)
+    env.setflags(write=False)
+    return env
+
+
+def clear_waveform_cache() -> None:
+    """Clear all cached normalized pulse envelope templates."""
+    _cached_gaussian_drag_template.cache_clear()
+    _cached_cosine_tapered_template.cache_clear()
+    _cached_square_template.cache_clear()
+
+
+def waveform_cache_info() -> dict[str, dict[str, int | None]]:
+    """Return cache hit/miss statistics for normalized envelope templates."""
+    out: dict[str, dict[str, int | None]] = {}
+    for label, fn in (
+        ("GaussianDRAG", _cached_gaussian_drag_template),
+        ("CosineTapered", _cached_cosine_tapered_template),
+        ("Square", _cached_square_template),
+    ):
+        info = fn.cache_info()
+        out[label] = {
+            "hits": info.hits,
+            "misses": info.misses,
+            "maxsize": info.maxsize,
+            "currsize": info.currsize,
+        }
+    return out
+
+
+def synthesize_instruction_waveform(
+    inst: PulseInstruction,
+    *,
+    dt_ns: float = 0.25,
+    frame_phase: float = 0.0,
+) -> np.ndarray:
+    """Synthesize complex IQ waveform samples for a single pulse instruction."""
+    dt = _validate_positive_float(dt_ns, "dt_ns")
+    if inst.envelope == "FrameChange" or inst.duration_ns <= 0.0:
+        return np.empty(0, dtype=np.complex128)
+    n_samples = int(round(inst.duration_ns / dt))
+    if n_samples <= 0:
+        return np.empty(0, dtype=np.complex128)
+
+    params = inst.params
+    amp = params.get("amp", 0.0)
+    phase = params.get("phase", 0.0) + frame_phase
+    scale = amp * cmath.exp(1.0j * phase)
+
+    env_kind = inst.envelope
+    if env_kind == "GaussianDRAG":
+        sigma_ns = params.get("sigma_ns", inst.duration_ns * 0.25)
+        sigma_samples = max(sigma_ns / dt, 1e-9)
+        beta = params.get("beta", 0.0)
+        gauss, deriv = _cached_gaussian_drag_template(n_samples, sigma_samples)
+        if beta == 0.0:
+            return scale * gauss
+        out = np.empty(n_samples, dtype=np.complex128)
+        out.real = gauss
+        out.imag = beta * deriv
+        out *= scale
+        return out
+    if env_kind == "CosineTapered":
+        rf_ns = params.get("risefall_ns", min(0.15 * inst.duration_ns, 30.0))
+        rf_samples = max(rf_ns / dt, 0.0)
+        base = _cached_cosine_tapered_template(n_samples, rf_samples)
+        return scale * base
+    if env_kind in ("Square", "Acquire"):
+        base = _cached_square_template(n_samples)
+        return scale * base
+    raise ValidationError(f"Unsupported pulse envelope {env_kind!r}.")
+
+
 @dataclass(frozen=True)
 class HardwareTopology:
     "Physical qubit coupling graph, gate durations, error rates, and T1/T2 coherence parameters."
@@ -100,6 +247,10 @@ class HardwareTopology:
     t1_ns: float | Sequence[float] | Mapping[int, float] = 100_000.0
     t2_ns: float | Sequence[float] | Mapping[int, float] = 80_000.0
     name: str = "custom"
+    _adj_tuple: tuple[frozenset[int], ...] = field(init=False, repr=False, compare=False)
+    _edge_err_pen: dict[tuple[int, int], float] = field(init=False, repr=False, compare=False)
+    _dist_cache: dict[float, np.ndarray] = field(init=False, repr=False, compare=False)
+    _dist_list_cache: dict[float, list[list[float]]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         n = _validate_int(self.num_qubits, "num_qubits", minimum=1)
@@ -131,7 +282,7 @@ class HardwareTopology:
                 raise ValidationError(f"Coupling edge ({u}, {v}) out of range [0, {n}).")
             if u == v:
                 raise ValidationError(f"Self-loop coupling edge ({u}, {v}) is not allowed.")
-            pair = (min(u, v), max(u, v))
+            pair = (u, v) if u < v else (v, u)
             if pair not in seen_edges:
                 seen_edges.add(pair)
                 canonical_edges.append(pair)
@@ -149,7 +300,7 @@ class HardwareTopology:
                     raise ValidationError(f"two_qubit_errors key must be (u, v); got {edge_key!r}.")
                 u = _validate_int(edge_key[0], "two_qubit_errors key[0]", minimum=0)
                 v = _validate_int(edge_key[1], "two_qubit_errors key[1]", minimum=0)
-                pair = (min(u, v), max(u, v))
+                pair = (u, v) if u < v else (v, u)
                 if pair not in seen_edges:
                     raise ValidationError(f"two_qubit_errors key {pair} is not in coupling_edges.")
                 tq_err[pair] = _validate_error_rate(val, f"two_qubit_errors[{pair}]")
@@ -172,6 +323,21 @@ class HardwareTopology:
                 )
         object.__setattr__(self, "t1_ns", t1_map)
         object.__setattr__(self, "t2_ns", t2_map)
+
+        adj_sets: list[set[int]] = [set() for _ in range(n)]
+        for u, v in canonical_edges:
+            adj_sets[u].add(v)
+            adj_sets[v].add(u)
+        object.__setattr__(self, "_adj_tuple", tuple(frozenset(s) for s in adj_sets))
+
+        tq_map: dict[tuple[int, int], float] = self.two_qubit_errors  # type: ignore[assignment]
+        err_pen = {
+            pair: -math.log(max(1.0 - err, 1e-12)) if err > 0.0 else 0.0
+            for pair, err in tq_map.items()
+        }
+        object.__setattr__(self, "_edge_err_pen", err_pen)
+        object.__setattr__(self, "_dist_cache", {})
+        object.__setattr__(self, "_dist_list_cache", {})
 
     @classmethod
     def linear(
@@ -342,21 +508,17 @@ class HardwareTopology:
         )
 
     def adjacency(self) -> dict[int, set[int]]:
-        adj: dict[int, set[int]] = {q: set() for q in range(self.num_qubits)}
-        for u, v in self.coupling_edges:
-            adj[u].add(v)
-            adj[v].add(u)
-        return adj
+        return {q: set(nbrs) for q, nbrs in enumerate(self._adj_tuple)}
 
     def has_edge(self, u: int, v: int) -> bool:
-        pair = (min(u, v), max(u, v))
+        pair = (u, v) if u < v else (v, u)
         return pair in self.two_qubit_errors
 
     def get_1q_error(self, q: int) -> float:
         return float(self.single_qubit_errors[q])
 
     def get_2q_error(self, u: int, v: int) -> float:
-        pair = (min(u, v), max(u, v))
+        pair = (u, v) if u < v else (v, u)
         if pair not in self.two_qubit_errors:
             raise ValidationError(f"Edge ({u}, {v}) is not in coupling_edges.")
         return float(self.two_qubit_errors[pair])
@@ -367,6 +529,34 @@ class HardwareTopology:
     def get_t2(self, q: int) -> float:
         return float(self.t2_ns[q])
 
+    def _compute_distance_matrix(self, ew: float) -> np.ndarray:
+        cached = self._dist_cache.get(ew)
+        if cached is not None:
+            return cached
+        n = self.num_qubits
+        dist = np.full((n, n), float("inf"), dtype=np.float64)
+        np.fill_diagonal(dist, 0.0)
+        err_pen = self._edge_err_pen
+        one_minus_ew = 1.0 - ew
+        for pair in self.coupling_edges:
+            u, v = pair
+            infid = err_pen[pair]
+            w = one_minus_ew + ew * (1.0 + 10.0 * infid)
+            dist[u, v] = w
+            dist[v, u] = w
+        for k in range(n):
+            dist = np.minimum(dist, dist[:, k : k + 1] + dist[k : k + 1, :])
+        self._dist_cache[ew] = dist
+        return dist
+
+    def _distance_matrix_list(self, ew: float) -> list[list[float]]:
+        cached = self._dist_list_cache.get(ew)
+        if cached is not None:
+            return cached
+        dist_list: list[list[float]] = self._compute_distance_matrix(ew).tolist()
+        self._dist_list_cache[ew] = dist_list
+        return dist_list
+
     def distance_matrix(self, *, error_weight: float = 0.0) -> np.ndarray:
         """All-pairs shortest-path distances (hop count or noise-weighted)."""
         if isinstance(error_weight, bool) or not isinstance(error_weight, Real):
@@ -376,21 +566,10 @@ class HardwareTopology:
         ew = float(error_weight)
         if not math.isfinite(ew) or not (0.0 <= ew <= 1.0):
             raise ValidationError(f"error_weight must be finite and in [0, 1]; got {ew}.")
-        n = self.num_qubits
-        dist = np.full((n, n), float("inf"), dtype=np.float64)
-        np.fill_diagonal(dist, 0.0)
-        for u, v in self.coupling_edges:
-            err = self.get_2q_error(u, v)
-            infid = -math.log(max(1.0 - err, 1e-12)) if err > 0.0 else 0.0
-            w = (1.0 - ew) * 1.0 + ew * (1.0 + 10.0 * infid)
-            dist[u, v] = w
-            dist[v, u] = w
-        for k in range(n):
-            dist = np.minimum(dist, dist[:, k : k + 1] + dist[k : k + 1, :])
-        return dist
+        return self._compute_distance_matrix(ew).copy()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PulseInstruction:
     """A single scheduled physical pulse or virtual phase-frame instruction."""
 
@@ -403,22 +582,31 @@ class PulseInstruction:
     gate_name: str = ""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.channel, str) or not self.channel:
-            raise ValidationError("PulseInstruction.channel must be a non-empty string.")
+        if type(self.channel) is not str or not self.channel:
+            if not isinstance(self.channel, str) or not self.channel:
+                raise ValidationError("PulseInstruction.channel must be a non-empty string.")
         if self.envelope not in _SUPPORTED_ENVELOPES:
             raise ValidationError(
                 f"envelope must be one of {sorted(_SUPPORTED_ENVELOPES)}; got {self.envelope!r}."
             )
-        if isinstance(self.start_ns, bool) or not isinstance(self.start_ns, Real):
+        raw_start = self.start_ns
+        if type(raw_start) is float:
+            start = raw_start
+        elif isinstance(raw_start, bool) or not isinstance(raw_start, Real):
+            raise ValidationError(f"start_ns must be a finite real number >= 0; got {raw_start!r}.")
+        else:
+            start = float(raw_start)
+
+        raw_dur = self.duration_ns
+        if type(raw_dur) is float:
+            dur = raw_dur
+        elif isinstance(raw_dur, bool) or not isinstance(raw_dur, Real):
             raise ValidationError(
-                f"start_ns must be a finite real number >= 0; got {self.start_ns!r}."
+                f"duration_ns must be a finite real number >= 0; got {raw_dur!r}."
             )
-        if isinstance(self.duration_ns, bool) or not isinstance(self.duration_ns, Real):
-            raise ValidationError(
-                f"duration_ns must be a finite real number >= 0; got {self.duration_ns!r}."
-            )
-        start = float(self.start_ns)
-        dur = float(self.duration_ns)
+        else:
+            dur = float(raw_dur)
+
         if not math.isfinite(start) or start < 0.0:
             raise ValidationError(f"start_ns must be finite and >= 0; got {start}.")
         if not math.isfinite(dur) or dur < 0.0:
@@ -429,14 +617,17 @@ class PulseInstruction:
             raise ValidationError("PulseInstruction.params must be a mapping.")
         clean_params: dict[str, float] = {}
         for k, v in self.params.items():
-            if isinstance(v, bool) or not isinstance(v, Real):
+            if type(v) is float:
+                fv = v
+            elif isinstance(v, bool) or not isinstance(v, Real):
                 raise ValidationError(
                     f"PulseInstruction.params[{k!r}] must be a finite real number; got {v!r}."
                 )
-            fv = float(v)
+            else:
+                fv = float(v)
             if not math.isfinite(fv):
                 raise ValidationError(f"PulseInstruction.params[{k!r}] must be finite; got {fv}.")
-            clean_params[str(k)] = fv
+            clean_params[k if type(k) is str else str(k)] = fv
         clean_qubits = tuple(
             _validate_int(q, "PulseInstruction.qubits element", minimum=0) for q in self.qubits
         )
@@ -448,6 +639,32 @@ class PulseInstruction:
     @property
     def end_ns(self) -> float:
         return self.start_ns + self.duration_ns
+
+
+_OBJ_NEW = object.__new__
+_OBJ_SETATTR = object.__setattr__
+
+
+def _make_instruction(
+    channel: str,
+    start_ns: float,
+    duration_ns: float,
+    envelope: EnvelopeKind,
+    params: dict[str, float],
+    qubits: tuple[int, ...],
+    gate_name: str,
+) -> PulseInstruction:
+    """Fast internal constructor for pre-validated pulse instructions."""
+    inst = _OBJ_NEW(PulseInstruction)
+    _set = _OBJ_SETATTR
+    _set(inst, "channel", channel)
+    _set(inst, "start_ns", start_ns)
+    _set(inst, "duration_ns", duration_ns)
+    _set(inst, "envelope", envelope)
+    _set(inst, "params", params)
+    _set(inst, "qubits", qubits)
+    _set(inst, "gate_name", gate_name)
+    return inst
 
 
 @dataclass(frozen=True)
@@ -462,21 +679,164 @@ class PulseSchedule:
     def total_duration_ns(self) -> float:
         if not self.instructions:
             return 0.0
-        return max(inst.end_ns for inst in self.instructions)
+        return max(inst.start_ns + inst.duration_ns for inst in self.instructions)
 
     def channels(self) -> tuple[str, ...]:
-        seen: list[str] = []
-        for inst in self.instructions:
-            if inst.channel not in seen:
-                seen.append(inst.channel)
-        return tuple(seen)
+        return tuple(dict.fromkeys(inst.channel for inst in self.instructions))
 
     def channel_instructions(self, channel: str) -> tuple[PulseInstruction, ...]:
         return tuple(inst for inst in self.instructions if inst.channel == channel)
 
+    def virtual_z_phases(self) -> dict[str, float]:
+        """Compute total accumulated virtual-Z frame phase per channel in O(G)."""
+        phases: dict[str, float] = {}
+        for inst in self.instructions:
+            if inst.envelope == "FrameChange":
+                ch = inst.channel
+                phases[ch] = phases.get(ch, 0.0) + inst.params.get("phase", 0.0)
+        return phases
+
+    def validate_schedule(
+        self,
+        *,
+        max_amplitude: float = 1.0,
+        atol: float = 1e-9,
+    ) -> dict[str, object]:
+        """Validate channel timeline overlaps and amplitude bounds using vectorized checks."""
+        max_amp = _validate_positive_float(max_amplitude, "max_amplitude")
+        if isinstance(atol, bool) or not isinstance(atol, Real) or float(atol) < 0.0:
+            raise ValidationError(f"atol must be a finite real number >= 0; got {atol!r}.")
+        tol = float(atol)
+
+        by_channel_times: dict[str, list[tuple[float, float, int]]] = {}
+        by_channel_amps: dict[str, list[tuple[float, int]]] = {}
+        for idx, inst in enumerate(self.instructions):
+            ch = inst.channel
+            if inst.duration_ns > 0.0:
+                by_channel_times.setdefault(ch, []).append(
+                    (inst.start_ns, inst.start_ns + inst.duration_ns, idx)
+                )
+            if inst.envelope != "FrameChange":
+                amp = inst.params.get("amp", 0.0)
+                by_channel_amps.setdefault(ch, []).append((amp, idx))
+
+        overlaps: list[tuple[str, int, int]] = []
+        for ch, spans in by_channel_times.items():
+            if len(spans) < 2:
+                continue
+            arr = np.asarray(spans, dtype=np.float64)
+            order = np.argsort(arr[:, 0], kind="mergesort")
+            sorted_arr = arr[order]
+            starts = sorted_arr[:, 0]
+            ends = sorted_arr[:, 1]
+            running_max_end = np.maximum.accumulate(ends[:-1])
+            bad = np.flatnonzero(starts[1:] < running_max_end - tol)
+            if bad.size > 0:
+                orig_idx = sorted_arr[:, 2].astype(np.int64)
+                for pos in bad:
+                    i_pos = int(pos)
+                    prev_i = int(orig_idx[i_pos])
+                    curr_i = int(orig_idx[i_pos + 1])
+                    overlaps.append((ch, prev_i, curr_i))
+
+        amplitude_clips: list[tuple[str, int, float]] = []
+        for ch, amp_list in by_channel_amps.items():
+            amps = np.fromiter((a for a, _ in amp_list), dtype=np.float64, count=len(amp_list))
+            clipped = np.flatnonzero(np.abs(amps) > max_amp + tol)
+            if clipped.size > 0:
+                for pos in clipped:
+                    a_val, inst_idx = amp_list[int(pos)]
+                    amplitude_clips.append((ch, inst_idx, float(a_val)))
+
+        return {
+            "valid": not overlaps and not amplitude_clips,
+            "overlaps": overlaps,
+            "amplitude_clips": amplitude_clips,
+        }
+
+    def synthesize_waveforms(
+        self,
+        *,
+        dt_ns: float = 0.25,
+        apply_virtual_z: bool = True,
+    ) -> dict[str, np.ndarray]:
+        """Synthesize per-channel complex IQ waveforms with cached templates and O(G) frame
+        tracking.
+        """
+        dt = _validate_positive_float(dt_ns, "dt_ns")
+        if not self.instructions:
+            return {}
+        total_dur = self.total_duration_ns
+        total_samples = int(round(total_dur / dt))
+        channels = self.channels()
+        buffers: dict[str, np.ndarray] = {
+            ch: np.zeros(total_samples, dtype=np.complex128) for ch in channels
+        }
+        frame_phases: dict[str, float] = {ch: 0.0 for ch in channels}
+
+        # Process instructions in chronological order per channel for exact virtual-Z tracking
+        ordered = sorted(
+            range(len(self.instructions)),
+            key=lambda i: (
+                self.instructions[i].start_ns,
+                0 if self.instructions[i].envelope == "FrameChange" else 1,
+                i,
+            ),
+        )
+        inv_dt = 1.0 / dt
+        insts = self.instructions
+        for idx in ordered:
+            inst = insts[idx]
+            ch = inst.channel
+            env_kind = inst.envelope
+            if env_kind == "FrameChange":
+                if apply_virtual_z:
+                    frame_phases[ch] += inst.params.get("phase", 0.0)
+                continue
+            if inst.duration_ns <= 0.0:
+                continue
+            n_samples = int(round(inst.duration_ns * inv_dt))
+            if n_samples <= 0:
+                continue
+            start_idx = int(round(inst.start_ns * inv_dt))
+            end_idx = start_idx + n_samples
+            if end_idx > total_samples:
+                n_samples = total_samples - start_idx
+                if n_samples <= 0:
+                    continue
+                end_idx = total_samples
+
+            params = inst.params
+            amp = params.get("amp", 0.0)
+            phase = params.get("phase", 0.0) + (frame_phases[ch] if apply_virtual_z else 0.0)
+            scale = amp * cmath.exp(1.0j * phase)
+            buf = buffers[ch]
+
+            if env_kind == "GaussianDRAG":
+                sigma_ns = params.get("sigma_ns", inst.duration_ns * 0.25)
+                sigma_samples = max(sigma_ns * inv_dt, 1e-9)
+                beta = params.get("beta", 0.0)
+                gauss, deriv = _cached_gaussian_drag_template(n_samples, sigma_samples)
+                if beta == 0.0:
+                    buf[start_idx:end_idx] += scale * gauss
+                else:
+                    buf[start_idx:end_idx] += scale * gauss + (1.0j * beta * scale) * deriv
+            elif env_kind == "CosineTapered":
+                rf_ns = params.get("risefall_ns", min(0.15 * inst.duration_ns, 30.0))
+                rf_samples = max(rf_ns * inv_dt, 0.0)
+                base = _cached_cosine_tapered_template(n_samples, rf_samples)
+                buf[start_idx:end_idx] += scale * base
+            elif env_kind in ("Square", "Acquire"):
+                base = _cached_square_template(n_samples)
+                buf[start_idx:end_idx] += scale * base
+            else:
+                raise ValidationError(f"Unsupported pulse envelope {env_kind!r}.")
+
+        return buffers
+
     def to_openpulse_qasm(self) -> str:
         """Export OpenQASM 3.0 + defcalgrammar 'openpulse' calibration & schedule text."""
-        lines: list[str] = [
+        header: list[str] = [
             "OPENQASM 3.0;",
             'defcalgrammar "openpulse";',
             "",
@@ -494,128 +854,134 @@ class PulseSchedule:
                 "risefall) -> waveform;"
             ),
         ]
-        for ch in self.channels():
-            if ch.startswith("d"):
-                lines.append(f"    frame {ch}_frame = newframe(d_port, 5.0e9, 0.0);")
-            elif ch.startswith("u"):
-                lines.append(f"    frame {ch}_frame = newframe(u_port, 4.9e9, 0.0);")
-            elif ch.startswith("m"):
-                lines.append(f"    frame {ch}_frame = newframe(m_port, 6.5e9, 0.0);")
-            else:
-                raise ValidationError(f"Unsupported pulse channel prefix in {ch!r}.")
-        lines.append("}")
-        lines.append("")
 
-        # Emit unique defcal blocks per (gate_name, qubits, envelope)
+        seen_channels: set[str] = set()
         emitted_defcals: set[tuple[str, tuple[int, ...]]] = set()
-        for inst in self.instructions:
-            key = (inst.gate_name or inst.envelope, inst.qubits)
-            if key in emitted_defcals:
-                continue
-            emitted_defcals.add(key)
-            q_str = ", ".join(f"${q}" for q in inst.qubits)
-            if inst.envelope == "FrameChange":
-                lines.append(f"defcal rz(angle[64] theta) {q_str} {{")
-                lines.append(f"    shift_phase({inst.channel}_frame, -theta);")
-                lines.append("}")
-            elif inst.gate_name in {"rx", "ry"}:
-                pi_amp = inst.params.get("pi_amp", 0.5)
-                sigma = inst.params.get("sigma_ns", 8.75)
-                beta = inst.params.get("beta", 0.5)
-                lines.append(f"defcal {inst.gate_name}(angle[64] theta) {q_str} {{")
-                if inst.gate_name == "ry":
-                    lines.append(f"    shift_phase({inst.channel}_frame, pi / 2);")
-                lines.append(
-                    f"    play({inst.channel}_frame, "
-                    f"gaussian_drag((theta / pi) * {pi_amp:.6f}, {inst.duration_ns:.2f}ns, "
-                    f"{sigma:.2f}ns, {beta:.4f}));"
-                )
-                if inst.gate_name == "ry":
-                    lines.append(f"    shift_phase({inst.channel}_frame, -pi / 2);")
-                lines.append("}")
-            elif inst.envelope == "GaussianDRAG":
-                amp = inst.params.get("amp", 0.25)
-                sigma = inst.params.get("sigma_ns", 8.75)
-                beta = inst.params.get("beta", 0.5)
-                gname = inst.gate_name or "x"
-                lines.append(f"defcal {gname} {q_str} {{")
-                lines.append(
-                    f"    play({inst.channel}_frame, "
-                    f"gaussian_drag({amp:.6f}, {inst.duration_ns:.2f}ns, "
-                    f"{sigma:.2f}ns, {beta:.4f}));"
-                )
-                lines.append("}")
-            elif inst.envelope == "CosineTapered":
-                amp = inst.params.get("amp", 0.35)
-                rf = inst.params.get("risefall_ns", 30.0)
-                gname = inst.gate_name or ("cx" if self.native_basis == "ibm_ecr" else "cz")
-                lines.append(f"defcal {gname} {q_str} {{")
-                lines.append(
-                    f"    play({inst.channel}_frame, "
-                    f"cosine_tapered({amp:.6f}, {inst.duration_ns:.2f}ns, "
-                    f"{rf:.2f}ns));"
-                )
-                if gname == "cx":
-                    tgt = inst.qubits[1] if len(inst.qubits) > 1 else inst.qubits[0]
-                    lines.append(
-                        f"    play(d{tgt}_frame, square(0.100000, {inst.duration_ns:.2f}ns));"
-                    )
-                lines.append("}")
-            elif inst.envelope == "Square":
-                amp = inst.params.get("amp", 0.2)
-                gname = inst.gate_name or "reset"
-                lines.append(f"defcal {gname} {q_str} {{")
-                lines.append(
-                    f"    play({inst.channel}_frame, square({amp:.6f}, {inst.duration_ns:.2f}ns));"
-                )
-                lines.append("}")
-            elif inst.envelope == "Acquire":
-                lines.append(f"defcal measure {q_str} -> bit {{")
-                lines.append(
-                    f"    play({inst.channel}_frame, square(0.250000, {inst.duration_ns:.2f}ns));"
-                )
-                lines.append(
-                    f"    return capture_v0({inst.channel}_frame, {inst.duration_ns:.2f}ns);"
-                )
-                lines.append("}")
-            else:
-                raise ValidationError(f"Unsupported pulse envelope {inst.envelope!r}.")
-            lines.append("")
+        defcal_lines: list[str] = []
+        timeline_lines: list[str] = ["// Scheduled physical pulse timeline"]
 
-        lines.append("// Scheduled physical pulse timeline")
+        add_header = header.append
+        add_defcal = defcal_lines.append
+        add_time = timeline_lines.append
+        native_basis = self.native_basis
+
         for inst in self.instructions:
-            if inst.envelope == "FrameChange":
-                phase = inst.params.get("phase", 0.0)
-                lines.append(
-                    f"// t=[{inst.start_ns:.2f}ns, {inst.end_ns:.2f}ns] "
-                    f"{inst.channel}: FrameChange(phase={phase:.6f})"
+            ch = inst.channel
+            if ch not in seen_channels:
+                seen_channels.add(ch)
+                c0 = ch[0]
+                if c0 == "d":
+                    add_header(f"    frame {ch}_frame = newframe(d_port, 5.0e9, 0.0);")
+                elif c0 == "u":
+                    add_header(f"    frame {ch}_frame = newframe(u_port, 4.9e9, 0.0);")
+                elif c0 == "m":
+                    add_header(f"    frame {ch}_frame = newframe(m_port, 6.5e9, 0.0);")
+                else:
+                    raise ValidationError(f"Unsupported pulse channel prefix in {ch!r}.")
+
+            env = inst.envelope
+            params = inst.params
+            start = inst.start_ns
+            dur = inst.duration_ns
+            end = start + dur
+            gname_raw = inst.gate_name
+            qubits = inst.qubits
+
+            key = (gname_raw or env, qubits)
+            if key not in emitted_defcals:
+                emitted_defcals.add(key)
+                q_str = ", ".join(f"${q}" for q in qubits)
+                if env == "FrameChange":
+                    add_defcal(f"defcal rz(angle[64] theta) {q_str} {{")
+                    add_defcal(f"    shift_phase({ch}_frame, -theta);")
+                    add_defcal("}")
+                elif gname_raw in ("rx", "ry"):
+                    pi_amp = params.get("pi_amp", 0.5)
+                    sigma = params.get("sigma_ns", 8.75)
+                    beta = params.get("beta", 0.5)
+                    add_defcal(f"defcal {gname_raw}(angle[64] theta) {q_str} {{")
+                    if gname_raw == "ry":
+                        add_defcal(f"    shift_phase({ch}_frame, pi / 2);")
+                    add_defcal(
+                        f"    play({ch}_frame, "
+                        f"gaussian_drag((theta / pi) * {pi_amp:.6f}, {dur:.2f}ns, "
+                        f"{sigma:.2f}ns, {beta:.4f}));"
+                    )
+                    if gname_raw == "ry":
+                        add_defcal(f"    shift_phase({ch}_frame, -pi / 2);")
+                    add_defcal("}")
+                elif env == "GaussianDRAG":
+                    amp = params.get("amp", 0.25)
+                    sigma = params.get("sigma_ns", 8.75)
+                    beta = params.get("beta", 0.5)
+                    gname = gname_raw or "x"
+                    add_defcal(f"defcal {gname} {q_str} {{")
+                    add_defcal(
+                        f"    play({ch}_frame, "
+                        f"gaussian_drag({amp:.6f}, {dur:.2f}ns, "
+                        f"{sigma:.2f}ns, {beta:.4f}));"
+                    )
+                    add_defcal("}")
+                elif env == "CosineTapered":
+                    amp = params.get("amp", 0.35)
+                    rf = params.get("risefall_ns", 30.0)
+                    gname = gname_raw or ("cx" if native_basis == "ibm_ecr" else "cz")
+                    add_defcal(f"defcal {gname} {q_str} {{")
+                    add_defcal(
+                        f"    play({ch}_frame, cosine_tapered({amp:.6f}, {dur:.2f}ns, {rf:.2f}ns));"
+                    )
+                    if gname == "cx":
+                        tgt = qubits[1] if len(qubits) > 1 else qubits[0]
+                        add_defcal(f"    play(d{tgt}_frame, square(0.100000, {dur:.2f}ns));")
+                    add_defcal("}")
+                elif env == "Square":
+                    amp = params.get("amp", 0.2)
+                    gname = gname_raw or "reset"
+                    add_defcal(f"defcal {gname} {q_str} {{")
+                    add_defcal(f"    play({ch}_frame, square({amp:.6f}, {dur:.2f}ns));")
+                    add_defcal("}")
+                elif env == "Acquire":
+                    add_defcal(f"defcal measure {q_str} -> bit {{")
+                    add_defcal(f"    play({ch}_frame, square(0.250000, {dur:.2f}ns));")
+                    add_defcal(f"    return capture_v0({ch}_frame, {dur:.2f}ns);")
+                    add_defcal("}")
+                else:
+                    raise ValidationError(f"Unsupported pulse envelope {env!r}.")
+                add_defcal("")
+
+            if env == "FrameChange":
+                add_time(
+                    f"// t=[{start:.2f}ns, {end:.2f}ns] "
+                    f"{ch}: FrameChange(phase={params.get('phase', 0.0):.6f})"
                 )
-            elif inst.envelope == "GaussianDRAG":
-                lines.append(
-                    f"// t=[{inst.start_ns:.2f}ns, {inst.end_ns:.2f}ns] "
-                    f"{inst.channel}: GaussianDRAG(amp={inst.params.get('amp', 0.0):.4f}, "
-                    f"sigma={inst.params.get('sigma_ns', 0.0):.2f}ns, "
-                    f"beta={inst.params.get('beta', 0.0):.3f})"
+            elif env == "GaussianDRAG":
+                add_time(
+                    f"// t=[{start:.2f}ns, {end:.2f}ns] "
+                    f"{ch}: GaussianDRAG(amp={params.get('amp', 0.0):.4f}, "
+                    f"sigma={params.get('sigma_ns', 0.0):.2f}ns, "
+                    f"beta={params.get('beta', 0.0):.3f})"
                 )
-            elif inst.envelope == "CosineTapered":
-                lines.append(
-                    f"// t=[{inst.start_ns:.2f}ns, {inst.end_ns:.2f}ns] "
-                    f"{inst.channel}: CosineTapered(amp={inst.params.get('amp', 0.0):.4f}, "
-                    f"risefall={inst.params.get('risefall_ns', 0.0):.2f}ns)"
+            elif env == "CosineTapered":
+                add_time(
+                    f"// t=[{start:.2f}ns, {end:.2f}ns] "
+                    f"{ch}: CosineTapered(amp={params.get('amp', 0.0):.4f}, "
+                    f"risefall={params.get('risefall_ns', 0.0):.2f}ns)"
                 )
-            elif inst.envelope == "Square":
-                lines.append(
-                    f"// t=[{inst.start_ns:.2f}ns, {inst.end_ns:.2f}ns] "
-                    f"{inst.channel}: Square(amp={inst.params.get('amp', 0.0):.4f})"
+            elif env == "Square":
+                add_time(
+                    f"// t=[{start:.2f}ns, {end:.2f}ns] "
+                    f"{ch}: Square(amp={params.get('amp', 0.0):.4f})"
                 )
-            elif inst.envelope == "Acquire":
-                lines.append(
-                    f"// t=[{inst.start_ns:.2f}ns, {inst.end_ns:.2f}ns] "
-                    f"{inst.channel}: Acquire(dur={inst.duration_ns:.2f}ns)"
-                )
+            elif env == "Acquire":
+                add_time(f"// t=[{start:.2f}ns, {end:.2f}ns] {ch}: Acquire(dur={dur:.2f}ns)")
             else:
-                raise ValidationError(f"Unsupported pulse envelope {inst.envelope!r}.")
-        return "\n".join(lines) + "\n"
+                raise ValidationError(f"Unsupported pulse envelope {env!r}.")
+
+        add_header("}")
+        add_header("")
+        header.extend(defcal_lines)
+        header.extend(timeline_lines)
+        return "\n".join(header) + "\n"
 
 
 @dataclass(frozen=True)
@@ -639,71 +1005,244 @@ class PulseCompilationReport:
         return self.schedule.to_openpulse_qasm()
 
 
+def _su2_zyz_angles_4(
+    u00: complex,
+    u01: complex,
+    u10: complex,
+    u11: complex,
+) -> tuple[float, float, float]:
+    """Euler ZYZ decomposition U = exp(i alpha) RZ(phi) RY(theta) RZ(lam) in pure Python."""
+    det = u00 * u11 - u01 * u10
+    alpha = 0.5 * cmath.phase(det)
+    pf = cmath.exp(-1.0j * alpha)
+    v00 = u00 * pf
+    v01 = u01 * pf
+    v10 = u10 * pf
+    v11 = u11 * pf
+    theta = 2.0 * math.atan2(abs(v01), abs(v00))
+    if theta < 1e-12:
+        return math.remainder(2.0 * cmath.phase(v11), _TWO_PI), 0.0, 0.0
+    if abs(math.pi - theta) < 1e-12:
+        return math.remainder(2.0 * cmath.phase(v10), _TWO_PI), math.pi, 0.0
+    sum_half = -cmath.phase(v00)
+    diff_half = cmath.phase(v10)
+    phi = math.remainder(sum_half + diff_half, _TWO_PI)
+    lam = math.remainder(sum_half - diff_half, _TWO_PI)
+    return phi, theta, lam
+
+
 def _su2_zyz_angles(U: np.ndarray) -> tuple[float, float, float]:
     """Euler ZYZ decomposition U = exp(i alpha) RZ(phi) RY(theta) RZ(lam)."""
     u = np.asarray(U, dtype=np.complex128)
-    det = np.linalg.det(u)
-    alpha = 0.5 * float(np.angle(det))
-    v = u * np.exp(-1.0j * alpha)
-    a, b = v[0, 0], v[0, 1]
-    theta = 2.0 * float(math.atan2(abs(b), abs(a)))
-    if theta < 1e-12:
-        return float(math.remainder(2.0 * float(np.angle(v[1, 1])), 2.0 * math.pi)), 0.0, 0.0
-    if abs(math.pi - theta) < 1e-12:
-        return float(math.remainder(2.0 * float(np.angle(v[1, 0])), 2.0 * math.pi)), math.pi, 0.0
-    sum_half = -float(np.angle(v[0, 0]))
-    diff_half = float(np.angle(v[1, 0]))
-    phi = float(math.remainder(sum_half + diff_half, 2.0 * math.pi))
-    lam = float(math.remainder(sum_half - diff_half, 2.0 * math.pi))
-    return phi, float(theta), lam
+    return _su2_zyz_angles_4(
+        complex(u[0, 0]),
+        complex(u[0, 1]),
+        complex(u[1, 0]),
+        complex(u[1, 1]),
+    )
 
 
-def _op_1q_unitary(op: Operation) -> np.ndarray:
-    if op.name == "unitary" and op.matrix is not None:
-        return np.asarray(op.matrix, dtype=np.complex128)
+_FIXED_1Q_MATRICES_4: dict[str, tuple[complex, complex, complex, complex]] = {
+    "h": (_INV_SQRT2 + 0j, _INV_SQRT2 + 0j, _INV_SQRT2 + 0j, -_INV_SQRT2 + 0j),
+    "x": (0j, 1.0 + 0j, 1.0 + 0j, 0j),
+    "y": (0j, -1.0j, 1.0j, 0j),
+    "z": (1.0 + 0j, 0j, 0j, -1.0 + 0j),
+    "s": (1.0 + 0j, 0j, 0j, 1.0j),
+    "sdg": (1.0 + 0j, 0j, 0j, -1.0j),
+    "t": (1.0 + 0j, 0j, 0j, _INV_SQRT2 + 1.0j * _INV_SQRT2),
+    "tdg": (1.0 + 0j, 0j, 0j, _INV_SQRT2 - 1.0j * _INV_SQRT2),
+    "sx": (0.5 + 0.5j, 0.5 - 0.5j, 0.5 - 0.5j, 0.5 + 0.5j),
+    "sxdg": (0.5 - 0.5j, 0.5 + 0.5j, 0.5 + 0.5j, 0.5 - 0.5j),
+    "id": (1.0 + 0j, 0j, 0j, 1.0 + 0j),
+    "_rx_p": (_INV_SQRT2 + 0j, -1.0j * _INV_SQRT2, -1.0j * _INV_SQRT2, _INV_SQRT2 + 0j),
+    "_rx_m": (_INV_SQRT2 + 0j, 1.0j * _INV_SQRT2, 1.0j * _INV_SQRT2, _INV_SQRT2 + 0j),
+}
+
+
+def _op_1q_unitary_4(op: Operation) -> tuple[complex, complex, complex, complex]:
+    name = op.name
+    fixed = _FIXED_1Q_MATRICES_4.get(name)
+    if fixed is not None:
+        return fixed
+    if name == "rx":
+        half = 0.5 * _eval_param_float(op.params[0])
+        c = math.cos(half)
+        s = math.sin(half)
+        return (c + 0j, -1.0j * s, -1.0j * s, c + 0j)
+    if name == "ry":
+        half = 0.5 * _eval_param_float(op.params[0])
+        c = math.cos(half)
+        s = math.sin(half)
+        return (c + 0j, -s + 0j, s + 0j, c + 0j)
+    if name == "rz":
+        half = 0.5 * _eval_param_float(op.params[0])
+        e_m = cmath.exp(-1.0j * half)
+        e_p = cmath.exp(1.0j * half)
+        return (e_m, 0j, 0j, e_p)
+    if name == "p":
+        phi = _eval_param_float(op.params[0])
+        return (1.0 + 0j, 0j, 0j, cmath.exp(1.0j * phi))
+    if name == "u":
+        theta = _eval_param_float(op.params[0])
+        phi = _eval_param_float(op.params[1])
+        lam = _eval_param_float(op.params[2])
+        c = math.cos(0.5 * theta)
+        s = math.sin(0.5 * theta)
+        return (
+            c + 0j,
+            -cmath.exp(1.0j * lam) * s,
+            cmath.exp(1.0j * phi) * s,
+            cmath.exp(1.0j * (phi + lam)) * c,
+        )
+    if name == "unitary" and op.matrix is not None:
+        m = np.asarray(op.matrix, dtype=np.complex128)
+        return (complex(m[0, 0]), complex(m[0, 1]), complex(m[1, 0]), complex(m[1, 1]))
     sub = Circuit(1).append(Operation(op.name, (0,), op.params, matrix=op.matrix))
     c0 = np.asarray(statevector(sub), dtype=np.complex128)
     c1 = np.asarray(statevector(Circuit(1).x(0).compose(sub)), dtype=np.complex128)
-    return np.column_stack([c0, c1])
+    return (complex(c0[0]), complex(c1[0]), complex(c0[1]), complex(c1[1]))
 
 
-def _emit_1q_native(ops: list[Operation], q: int, U: np.ndarray, basis: NativeBasis) -> None:
-    phi, theta, lam = _su2_zyz_angles(U)
+def _op_1q_unitary(op: Operation) -> np.ndarray:
+    u00, u01, u10, u11 = _op_1q_unitary_4(op)
+    return np.array([[u00, u01], [u10, u11]], dtype=np.complex128)
+
+
+def _zyz_to_native_template(
+    phi: float,
+    theta: float,
+    lam: float,
+    basis: NativeBasis,
+) -> tuple[tuple[str, tuple[float, ...]], ...]:
+    seq: list[tuple[str, tuple[float, ...]]] = []
     if basis == "ibm_ecr":
         if abs(theta) < 1e-12:
-            ang = math.remainder(phi + lam, 2.0 * math.pi)
+            ang = math.remainder(phi + lam, _TWO_PI)
             if abs(ang) > 1e-12:
-                ops.append(Operation("rz", (q,), (ang,)))
+                seq.append(("rz", (ang,)))
+            return tuple(seq)
+        if abs(theta - math.pi) < 1e-12:
+            if abs(lam) > 1e-12:
+                seq.append(("rz", (lam,)))
+            seq.append(("x", ()))
+            ang_p = math.remainder(phi + math.pi, _TWO_PI)
+            if abs(ang_p) > 1e-12:
+                seq.append(("rz", (ang_p,)))
+            return tuple(seq)
+        if abs(lam) > 1e-12:
+            seq.append(("rz", (lam,)))
+        seq.append(("sx", ()))
+        seq.append(("rz", (math.remainder(theta + math.pi, _TWO_PI),)))
+        seq.append(("sx", ()))
+        ang_f = math.remainder(phi + math.pi, _TWO_PI)
+        if abs(ang_f) > 1e-12:
+            seq.append(("rz", (ang_f,)))
+        return tuple(seq)
+
+    # cz_native: {rz, rx, ry, cz}
+    if abs(theta) < 1e-12:
+        ang = math.remainder(phi + lam, _TWO_PI)
+        if abs(ang) > 1e-12:
+            seq.append(("rz", (ang,)))
+        return tuple(seq)
+    if abs(lam) > 1e-12:
+        seq.append(("rz", (lam,)))
+    seq.append(("ry", (theta,)))
+    if abs(phi) > 1e-12:
+        seq.append(("rz", (phi,)))
+    return tuple(seq)
+
+
+_FIXED_NATIVE_TEMPLATES: dict[NativeBasis, dict[str, tuple[tuple[str, tuple[float, ...]], ...]]] = {
+    basis: {
+        gname: _zyz_to_native_template(*_su2_zyz_angles_4(*mat4), basis)
+        for gname, mat4 in _FIXED_1Q_MATRICES_4.items()
+    }
+    for basis in ("ibm_ecr", "cz_native")
+}
+
+
+def _emit_1q_zyz(
+    ops: list[Operation],
+    q: int,
+    phi: float,
+    theta: float,
+    lam: float,
+    basis: NativeBasis,
+) -> None:
+    append = ops.append
+    if basis == "ibm_ecr":
+        if abs(theta) < 1e-12:
+            ang = math.remainder(phi + lam, _TWO_PI)
+            if abs(ang) > 1e-12:
+                append(_fast_1p_op("rz", q, ang))
             return
         if abs(theta - math.pi) < 1e-12:
             if abs(lam) > 1e-12:
-                ops.append(Operation("rz", (q,), (lam,)))
-            ops.append(Operation("x", (q,)))
-            ang_p = math.remainder(phi + math.pi, 2.0 * math.pi)
+                append(_fast_1p_op("rz", q, lam))
+            append(_cached_0p_op("x", (q,)))
+            ang_p = math.remainder(phi + math.pi, _TWO_PI)
             if abs(ang_p) > 1e-12:
-                ops.append(Operation("rz", (q,), (ang_p,)))
+                append(_fast_1p_op("rz", q, ang_p))
             return
         if abs(lam) > 1e-12:
-            ops.append(Operation("rz", (q,), (lam,)))
-        ops.append(Operation("sx", (q,)))
-        ops.append(Operation("rz", (q,), (math.remainder(theta + math.pi, 2.0 * math.pi),)))
-        ops.append(Operation("sx", (q,)))
-        ang_f = math.remainder(phi + math.pi, 2.0 * math.pi)
+            append(_fast_1p_op("rz", q, lam))
+        sx_op = _cached_0p_op("sx", (q,))
+        append(sx_op)
+        append(_fast_1p_op("rz", q, math.remainder(theta + math.pi, _TWO_PI)))
+        append(sx_op)
+        ang_f = math.remainder(phi + math.pi, _TWO_PI)
         if abs(ang_f) > 1e-12:
-            ops.append(Operation("rz", (q,), (ang_f,)))
+            append(_fast_1p_op("rz", q, ang_f))
         return
 
     # cz_native: {rz, rx, ry, cz}
     if abs(theta) < 1e-12:
-        ang = math.remainder(phi + lam, 2.0 * math.pi)
+        ang = math.remainder(phi + lam, _TWO_PI)
         if abs(ang) > 1e-12:
-            ops.append(Operation("rz", (q,), (ang,)))
+            append(_fast_1p_op("rz", q, ang))
         return
     if abs(lam) > 1e-12:
-        ops.append(Operation("rz", (q,), (lam,)))
-    ops.append(Operation("ry", (q,), (theta,)))
+        append(_fast_1p_op("rz", q, lam))
+    append(_fast_1p_op("ry", q, theta))
     if abs(phi) > 1e-12:
-        ops.append(Operation("rz", (q,), (phi,)))
+        append(_fast_1p_op("rz", q, phi))
+
+
+def _emit_1q_native(ops: list[Operation], q: int, U: np.ndarray, basis: NativeBasis) -> None:
+    phi, theta, lam = _su2_zyz_angles(U)
+    _emit_1q_zyz(ops, q, phi, theta, lam, basis)
+
+
+@functools.lru_cache(maxsize=2048)
+def _cached_fixed_ops(basis: NativeBasis, gate_name: str, q: int) -> tuple[Operation, ...]:
+    template = _FIXED_NATIVE_TEMPLATES[basis][gate_name]
+    q_tup = (q,)
+    return tuple(Operation(gname, q_tup, params) for gname, params in template)
+
+
+@functools.lru_cache(maxsize=2048)
+def _cached_0p_op(gate_name: str, qubits: tuple[int, ...]) -> Operation:
+    return Operation(gate_name, qubits)
+
+
+def _fast_1p_op(gate_name: str, q: int, angle: float) -> Operation:
+    expr = _OBJ_NEW(Expression)
+    _set = _OBJ_SETATTR
+    _set(expr, "terms", ())
+    _set(expr, "constant", angle)
+    _set(expr, "op", None)
+    _set(expr, "args", ())
+    op = _OBJ_NEW(Operation)
+    _set(op, "name", gate_name)
+    _set(op, "qubits", (q,))
+    _set(op, "params", (expr,))
+    _set(op, "clbits", ())
+    _set(op, "matrix", None)
+    _set(op, "kraus", None)
+    _set(op, "condition", None)
+    _set(op, "blocks", ())
+    return op
 
 
 class PulseLoweringCompiler:
@@ -760,25 +1299,26 @@ class PulseLoweringCompiler:
         if n_log == 0:
             return [{}]
 
-        adj = self.topology.adjacency()
+        adj = self.topology._adj_tuple
+        sq_err = self.topology.single_qubit_errors
+        t1_map = self.topology.t1_ns
+        t2_map = self.topology.t2_ns
+        tq_err = self.topology.two_qubit_errors
+
         # Rank physical qubits by coherence & 1Q error quality
-        phys_score = {
-            p: (
-                -self.topology.get_1q_error(p)
-                + 1e-6 * min(self.topology.get_t1(p), self.topology.get_t2(p))
-                + 1e-3 * len(adj[p])
-            )
+        phys_score = [
+            -float(sq_err[p]) + 1e-6 * min(float(t1_map[p]), float(t2_map[p])) + 1e-3 * len(adj[p])
             for p in range(n_phys)
-        }
-        ranked_phys = sorted(range(n_phys), key=lambda p: phys_score[p], reverse=True)
+        ]
+        ranked_phys = sorted(range(n_phys), key=phys_score.__getitem__, reverse=True)
 
         # Interaction counts on logical qubits
         pair_weights: dict[tuple[int, int], int] = {}
-        log_deg: dict[int, int] = {q: 0 for q in range(n_log)}
+        log_deg = [0] * n_log
         for op in circuit.operations:
             if len(op.qubits) == 2 and op.name != "barrier":
                 a, b = op.qubits
-                pair = (min(a, b), max(a, b))
+                pair = (a, b) if a < b else (b, a)
                 pair_weights[pair] = pair_weights.get(pair, 0) + 1
                 log_deg[a] += 1
                 log_deg[b] += 1
@@ -789,11 +1329,7 @@ class PulseLoweringCompiler:
             top_pair = max(pair_weights.items(), key=lambda kv: kv[1])[0]
             best_edge = min(
                 self.topology.coupling_edges,
-                key=lambda e: (
-                    self.topology.get_2q_error(e[0], e[1])
-                    + self.topology.get_1q_error(e[0])
-                    + self.topology.get_1q_error(e[1])
-                ),
+                key=lambda e: float(tq_err[e]) + float(sq_err[e[0]]) + float(sq_err[e[1]]),
             )
             layout_greedy: dict[int, int] = {}
             used_phys: set[int] = set()
@@ -812,35 +1348,36 @@ class PulseLoweringCompiler:
                 )
             layout_greedy[l0] = p0
             layout_greedy[l1] = p1
-            used_phys.update({p0, p1})
+            used_phys.update((p0, p1))
 
             remaining_log = sorted(
                 (q for q in range(n_log) if q not in layout_greedy),
-                key=lambda q: log_deg[q],
+                key=log_deg.__getitem__,
                 reverse=True,
             )
             for lq in remaining_log:
-                # Prefer physical qubits adjacent to already-mapped neighbors of lq
                 mapped_nbrs = [
                     layout_greedy[other]
                     for other in range(n_log)
-                    if other in layout_greedy and (min(lq, other), max(lq, other)) in pair_weights
+                    if other in layout_greedy
+                    and ((lq, other) if lq < other else (other, lq)) in pair_weights
                 ]
-                best_p = None
+                best_p = -1
                 best_val = -float("inf")
                 for p in ranked_phys:
                     if p in used_phys:
                         continue
-                    adj_bonus = sum(
-                        (1.0 - self.topology.get_2q_error(p, mp))
-                        for mp in mapped_nbrs
-                        if mp in adj[p]
-                    )
+                    adj_p = adj[p]
+                    adj_bonus = 0.0
+                    for mp in mapped_nbrs:
+                        if mp in adj_p:
+                            edge_key = (p, mp) if p < mp else (mp, p)
+                            adj_bonus += 1.0 - float(tq_err[edge_key])
                     val = 10.0 * adj_bonus + phys_score[p]
                     if val > best_val:
                         best_val = val
                         best_p = p
-                assert best_p is not None
+                assert best_p >= 0
                 layout_greedy[lq] = best_p
                 used_phys.add(best_p)
             candidates.append(layout_greedy)
@@ -857,81 +1394,95 @@ class PulseLoweringCompiler:
         initial_layout: dict[int, int],
     ) -> tuple[Circuit, dict[int, int], int]:
         n_phys = self.topology.num_qubits
-        adj = self.topology.adjacency()
-        dist = self.topology.distance_matrix(error_weight=0.5)
+        adj = self.topology._adj_tuple
+        dist = self.topology._distance_matrix_list(0.5)
+        err_pen_map = self.topology._edge_err_pen
 
         layout = dict(initial_layout)
         inv_layout = {p: logical for logical, p in layout.items()}
-        ops = list(circuit.operations)
+        ops = circuit.operations
+        n_ops = len(ops)
         for op_chk in ops:
             if len(op_chk.qubits) == 2 and op_chk.name != "barrier":
-                pu_c, pv_c = layout[op_chk.qubits[0]], layout[op_chk.qubits[1]]
-                if not math.isfinite(dist[pu_c, pv_c]):
+                pu_c = layout[op_chk.qubits[0]]
+                pv_c = layout[op_chk.qubits[1]]
+                if not math.isfinite(dist[pu_c][pv_c]):
                     raise ValidationError(
                         f"HardwareTopology '{self.topology.name}' is disconnected "
                         f"between physical qubits {pu_c} and {pv_c}."
                     )
+
         routed_ops: list[Operation] = []
-        decay = np.ones(n_phys, dtype=np.float64)
+        append_routed = routed_ops.append
+        decay = [1.0] * n_phys
         swap_count = 0
         idx = 0
         stagnant = 0
         max_stagnant = max(12, 4 * n_phys)
 
-        while idx < len(ops):
+        while idx < n_ops:
             op = ops[idx]
-            if len(op.qubits) <= 1 or op.name == "barrier":
-                mapped_q = tuple(layout[q] for q in op.qubits)
-                routed_ops.append(
-                    Operation(
-                        op.name,
-                        mapped_q,
-                        op.params,
-                        op.clbits,
-                        op.matrix,
-                        op.kraus,
-                        op.condition,
-                        op.blocks,
-                    )
-                )
+            op_qubits = op.qubits
+            if len(op_qubits) <= 1 or op.name == "barrier":
+                mapped_q = tuple(layout[q] for q in op_qubits)
+                if mapped_q == op_qubits:
+                    append_routed(op)
+                else:
+                    new_op = _OBJ_NEW(Operation)
+                    _set = _OBJ_SETATTR
+                    _set(new_op, "name", op.name)
+                    _set(new_op, "qubits", mapped_q)
+                    _set(new_op, "params", op.params)
+                    _set(new_op, "clbits", op.clbits)
+                    _set(new_op, "matrix", op.matrix)
+                    _set(new_op, "kraus", op.kraus)
+                    _set(new_op, "condition", op.condition)
+                    _set(new_op, "blocks", op.blocks)
+                    append_routed(new_op)
                 idx += 1
                 continue
 
-            u_log, v_log = op.qubits
-            pu, pv = layout[u_log], layout[v_log]
+            u_log, v_log = op_qubits
+            pu = layout[u_log]
+            pv = layout[v_log]
             if pv in adj[pu]:
-                routed_ops.append(
-                    Operation(
-                        op.name,
-                        (pu, pv),
-                        op.params,
-                        op.clbits,
-                        op.matrix,
-                        op.kraus,
-                        op.condition,
-                        op.blocks,
-                    )
-                )
+                if pu == u_log and pv == v_log:
+                    append_routed(op)
+                else:
+                    new_op = _OBJ_NEW(Operation)
+                    _set = _OBJ_SETATTR
+                    _set(new_op, "name", op.name)
+                    _set(new_op, "qubits", (pu, pv))
+                    _set(new_op, "params", op.params)
+                    _set(new_op, "clbits", op.clbits)
+                    _set(new_op, "matrix", op.matrix)
+                    _set(new_op, "kraus", op.kraus)
+                    _set(new_op, "condition", op.condition)
+                    _set(new_op, "blocks", op.blocks)
+                    append_routed(new_op)
                 idx += 1
                 stagnant = 0
-                decay[:] = 1.0
+                if swap_count:
+                    for k in range(n_phys):
+                        decay[k] = 1.0
                 continue
 
-            if not math.isfinite(dist[pu, pv]):
+            if not math.isfinite(dist[pu][pv]):
                 raise ValidationError(
                     f"HardwareTopology '{self.topology.name}' is disconnected between "
                     f"physical qubits {pu} and {pv}."
                 )
 
-            # Collect lookahead 2Q gates
-            lookahead: list[tuple[int, int]] = []
-            for j in range(idx + 1, min(len(ops), idx + 16)):
-                if len(ops[j].qubits) == 2 and ops[j].name != "barrier":
-                    lookahead.append((ops[j].qubits[0], ops[j].qubits[1]))
+            # Collect lookahead 2Q gates mapped to current physical qubits
+            lookahead_phys: list[tuple[int, int]] = []
+            end_look = min(n_ops, idx + 16)
+            for j in range(idx + 1, end_look):
+                op_j = ops[j]
+                if len(op_j.qubits) == 2 and op_j.name != "barrier":
+                    lookahead_phys.append((layout[op_j.qubits[0]], layout[op_j.qubits[1]]))
 
             # Release valve if heuristic stalls
             if stagnant >= max_stagnant:
-                # BFS shortest path from pu to pv
                 parent: dict[int, int | None] = {pu: None}
                 q_bfs: deque[int] = deque([pu])
                 while q_bfs:
@@ -949,46 +1500,45 @@ class PulseLoweringCompiler:
                     cur = parent[cur]
                 path.reverse()
                 best_edge = (path[0], path[1])
-                decay[:] = 1.0
+                for k in range(n_phys):
+                    decay[k] = 1.0
                 stagnant = 0
             else:
                 cand_edges: list[tuple[int, int]] = []
                 seen_e: set[tuple[int, int]] = set()
                 for p_end in (pu, pv):
                     for nbr in adj[p_end]:
-                        e = (min(p_end, nbr), max(p_end, nbr))
+                        e = (p_end, nbr) if p_end < nbr else (nbr, p_end)
                         if e not in seen_e:
                             seen_e.add(e)
                             cand_edges.append(e)
 
                 best_edge = cand_edges[0]
                 best_score = float("inf")
+                n_look = len(lookahead_phys)
+                inv_n_look = (0.5 / n_look) if n_look else 0.0
                 for a, b in cand_edges:
-                    # Simulate swap(a, b)
-                    la = inv_layout.get(a)
-                    lb = inv_layout.get(b)
                     new_pu = b if pu == a else (a if pu == b else pu)
                     new_pv = b if pv == a else (a if pv == b else pv)
-                    d_now = float(dist[new_pu, new_pv])
+                    d_now = dist[new_pu][new_pv]
                     d_look = 0.0
-                    if lookahead:
-                        for lu, lv in lookahead:
-                            p1 = layout[lu]
-                            p2 = layout[lv]
+                    if n_look:
+                        for p1, p2 in lookahead_phys:
                             p1_n = b if p1 == a else (a if p1 == b else p1)
                             p2_n = b if p2 == a else (a if p2 == b else p2)
-                            d_look += float(dist[p1_n, p2_n])
-                        d_look /= len(lookahead)
-                    err_pen = -math.log(max(1.0 - self.topology.get_2q_error(a, b), 1e-12))
-                    score = max(decay[a], decay[b]) * (d_now + 0.5 * d_look + 0.5 * err_pen)
+                            d_look += dist[p1_n][p2_n]
+                        d_look *= inv_n_look
+                    err_pen = err_pen_map[(a, b)]
+                    da = decay[a]
+                    db = decay[b]
+                    score = (da if da >= db else db) * (d_now + d_look + 0.5 * err_pen)
                     if score < best_score:
                         best_score = score
                         best_edge = (a, b)
-                    _ = (la, lb)
                 stagnant += 1
 
             pa, pb = best_edge
-            routed_ops.append(Operation("swap", (pa, pb)))
+            append_routed(_cached_0p_op("swap", (pa, pb)))
             swap_count += 1
             la = inv_layout.get(pa)
             lb = inv_layout.get(pb)
@@ -1015,26 +1565,32 @@ class PulseLoweringCompiler:
 
     def _lower_to_native(self, routed: Circuit) -> Circuit:
         ops: list[Operation] = []
-        h_mat = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
+        append_op = ops.append
+        extend_ops = ops.extend
+        basis = self.native_basis
+        is_ibm_ecr = basis == "ibm_ecr"
+        fixed_templates = _FIXED_NATIVE_TEMPLATES[basis]
 
         def emit_cx(c: int, t: int) -> None:
-            if self.native_basis == "ibm_ecr":
-                ops.append(Operation("cx", (c, t)))
+            if is_ibm_ecr:
+                append_op(_cached_0p_op("cx", (c, t)))
             else:
-                _emit_1q_native(ops, t, h_mat, self.native_basis)
-                ops.append(Operation("cz", (c, t)))
-                _emit_1q_native(ops, t, h_mat, self.native_basis)
+                extend_ops(_cached_fixed_ops(basis, "h", t))
+                append_op(_cached_0p_op("cz", (c, t)))
+                extend_ops(_cached_fixed_ops(basis, "h", t))
 
         def emit_ry(q: int, angle: float) -> None:
             if abs(angle) < 1e-15:
                 return
-            if self.native_basis == "cz_native":
-                ops.append(Operation("ry", (q,), (angle,)))
+            if not is_ibm_ecr:
+                append_op(_fast_1p_op("ry", q, angle))
             else:
-                c_half = math.cos(angle / 2.0)
-                s_half = math.sin(angle / 2.0)
-                ry_mat = np.array([[c_half, -s_half], [s_half, c_half]], dtype=np.complex128)
-                _emit_1q_native(ops, q, ry_mat, self.native_basis)
+                c_half = math.cos(0.5 * angle)
+                s_half = math.sin(0.5 * angle)
+                phi, theta, lam = _su2_zyz_angles_4(
+                    c_half + 0j, -s_half + 0j, s_half + 0j, c_half + 0j
+                )
+                _emit_1q_zyz(ops, q, phi, theta, lam, basis)
 
         for op in routed.operations:
             name = op.name
@@ -1045,8 +1601,8 @@ class PulseLoweringCompiler:
                 or name in _UNSUPPORTED_PULSE_OPS
             ):
                 raise ValidationError(f"Unsupported operation {name!r} in pulse lowering.")
-            if name in {"measure", "reset", "barrier"}:
-                ops.append(op)
+            if name in ("measure", "reset", "barrier"):
+                append_op(op)
                 continue
             if name == "id":
                 continue
@@ -1061,63 +1617,59 @@ class PulseLoweringCompiler:
                 continue
             if name == "cz":
                 c, t = op.qubits
-                if self.native_basis == "cz_native":
-                    ops.append(Operation("cz", (c, t)))
+                if not is_ibm_ecr:
+                    append_op(_cached_0p_op("cz", (c, t)))
                 else:
-                    _emit_1q_native(ops, t, h_mat, self.native_basis)
-                    ops.append(Operation("cx", (c, t)))
-                    _emit_1q_native(ops, t, h_mat, self.native_basis)
+                    extend_ops(_cached_fixed_ops(basis, "h", t))
+                    append_op(_cached_0p_op("cx", (c, t)))
+                    extend_ops(_cached_fixed_ops(basis, "h", t))
                 continue
             if name == "cy":
                 c, t = op.qubits
-                ops.append(Operation("rz", (t,), (-math.pi / 2.0,)))
+                append_op(_fast_1p_op("rz", t, -_HALF_PI))
                 emit_cx(c, t)
-                ops.append(Operation("rz", (t,), (math.pi / 2.0,)))
+                append_op(_fast_1p_op("rz", t, _HALF_PI))
                 continue
             if name == "rzz":
                 c, t = op.qubits
-                theta = float(op.params[0].evaluate({}))
+                theta = _eval_param_float(op.params[0])
                 emit_cx(c, t)
-                ops.append(Operation("rz", (t,), (theta,)))
+                append_op(_fast_1p_op("rz", t, theta))
                 emit_cx(c, t)
                 continue
             if name == "rxx":
                 c, t = op.qubits
-                theta = float(op.params[0].evaluate({}))
-                _emit_1q_native(ops, c, h_mat, self.native_basis)
-                _emit_1q_native(ops, t, h_mat, self.native_basis)
+                theta = _eval_param_float(op.params[0])
+                extend_ops(_cached_fixed_ops(basis, "h", c))
+                extend_ops(_cached_fixed_ops(basis, "h", t))
                 emit_cx(c, t)
-                ops.append(Operation("rz", (t,), (theta,)))
+                append_op(_fast_1p_op("rz", t, theta))
                 emit_cx(c, t)
-                _emit_1q_native(ops, c, h_mat, self.native_basis)
-                _emit_1q_native(ops, t, h_mat, self.native_basis)
+                extend_ops(_cached_fixed_ops(basis, "h", c))
+                extend_ops(_cached_fixed_ops(basis, "h", t))
                 continue
             if name == "ryy":
                 c, t = op.qubits
-                theta = float(op.params[0].evaluate({}))
-                rx_p = np.array([[1.0, -1.0j], [-1.0j, 1.0]], dtype=np.complex128) / math.sqrt(2.0)
-                rx_m = np.array([[1.0, 1.0j], [1.0j, 1.0]], dtype=np.complex128) / math.sqrt(2.0)
-                _emit_1q_native(ops, c, rx_p, self.native_basis)
-                _emit_1q_native(ops, t, rx_p, self.native_basis)
+                theta = _eval_param_float(op.params[0])
+                extend_ops(_cached_fixed_ops(basis, "_rx_p", c))
+                extend_ops(_cached_fixed_ops(basis, "_rx_p", t))
                 emit_cx(c, t)
-                ops.append(Operation("rz", (t,), (theta,)))
+                append_op(_fast_1p_op("rz", t, theta))
                 emit_cx(c, t)
-                _emit_1q_native(ops, c, rx_m, self.native_basis)
-                _emit_1q_native(ops, t, rx_m, self.native_basis)
+                extend_ops(_cached_fixed_ops(basis, "_rx_m", c))
+                extend_ops(_cached_fixed_ops(basis, "_rx_m", t))
                 continue
             if name == "crz":
                 c, t = op.qubits
-                p0 = op.params[0]
-                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
-                ops.append(Operation("rz", (t,), (half,)))
+                half = 0.5 * _eval_param_float(op.params[0])
+                append_op(_fast_1p_op("rz", t, half))
                 emit_cx(c, t)
-                ops.append(Operation("rz", (t,), (-half,)))
+                append_op(_fast_1p_op("rz", t, -half))
                 emit_cx(c, t)
                 continue
             if name == "cry":
                 c, t = op.qubits
-                p0 = op.params[0]
-                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
+                half = 0.5 * _eval_param_float(op.params[0])
                 emit_ry(t, half)
                 emit_cx(c, t)
                 emit_ry(t, -half)
@@ -1125,45 +1677,45 @@ class PulseLoweringCompiler:
                 continue
             if name == "crx":
                 c, t = op.qubits
-                p0 = op.params[0]
-                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
-                _emit_1q_native(ops, t, h_mat, self.native_basis)
-                ops.append(Operation("rz", (t,), (half,)))
+                half = 0.5 * _eval_param_float(op.params[0])
+                extend_ops(_cached_fixed_ops(basis, "h", t))
+                append_op(_fast_1p_op("rz", t, half))
                 emit_cx(c, t)
-                ops.append(Operation("rz", (t,), (-half,)))
+                append_op(_fast_1p_op("rz", t, -half))
                 emit_cx(c, t)
-                _emit_1q_native(ops, t, h_mat, self.native_basis)
+                extend_ops(_cached_fixed_ops(basis, "h", t))
                 continue
             if name == "cp":
                 c, t = op.qubits
-                p0 = op.params[0]
-                half = (float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)) / 2.0
-                ops.append(Operation("rz", (c,), (half,)))
-                ops.append(Operation("rz", (t,), (half,)))
+                half = 0.5 * _eval_param_float(op.params[0])
+                append_op(_fast_1p_op("rz", c, half))
+                append_op(_fast_1p_op("rz", t, half))
                 emit_cx(c, t)
-                ops.append(Operation("rz", (t,), (-half,)))
+                append_op(_fast_1p_op("rz", t, -half))
                 emit_cx(c, t)
                 continue
             if name == "ch":
                 c, t = op.qubits
-                emit_ry(t, math.pi / 4.0)
+                emit_ry(t, 0.25 * math.pi)
                 emit_cx(c, t)
-                emit_ry(t, -math.pi / 4.0)
+                emit_ry(t, -0.25 * math.pi)
                 continue
             if len(op.qubits) == 1:
-                if self.native_basis == "cz_native" and name in {"rx", "ry"}:
-                    p0 = op.params[0]
-                    theta = float(p0.evaluate({})) if hasattr(p0, "evaluate") else float(p0)
-                    theta = math.remainder(theta, 2.0 * math.pi)
+                if not is_ibm_ecr and name in ("rx", "ry"):
+                    theta = math.remainder(_eval_param_float(op.params[0]), _TWO_PI)
                     if abs(theta) >= 1e-12:
-                        ops.append(Operation(name, op.qubits, (theta,)))
-                elif (self.native_basis == "ibm_ecr" and name in {"rz", "sx", "x"}) or (
-                    self.native_basis == "cz_native" and name == "rz"
+                        append_op(_fast_1p_op(name, op.qubits[0], theta))
+                elif (is_ibm_ecr and name in ("rz", "sx", "x")) or (
+                    not is_ibm_ecr and name == "rz"
                 ):
-                    ops.append(op)
+                    append_op(op)
                 else:
-                    u1 = _op_1q_unitary(op)
-                    _emit_1q_native(ops, op.qubits[0], u1, self.native_basis)
+                    if name in fixed_templates:
+                        extend_ops(_cached_fixed_ops(basis, name, op.qubits[0]))
+                    else:
+                        u00, u01, u10, u11 = _op_1q_unitary_4(op)
+                        phi, theta, lam = _su2_zyz_angles_4(u00, u01, u10, u11)
+                        _emit_1q_zyz(ops, op.qubits[0], phi, theta, lam, basis)
                 continue
             raise ValidationError(f"Unsupported gate {name!r} in pulse lowering.")
 
@@ -1174,13 +1726,178 @@ class PulseLoweringCompiler:
             global_phase=routed.global_phase,
         )
 
-    def _schedule_pulses(self, native_circuit: Circuit) -> PulseSchedule:
+    def _schedule_pulses(
+        self,
+        native_circuit: Circuit,
+        *,
+        scheduling_mode: SchedulingMode = "asap",
+    ) -> PulseSchedule:
+        if scheduling_mode not in _SUPPORTED_SCHEDULING_MODES:
+            raise ValidationError(
+                f"scheduling_mode must be one of {sorted(_SUPPORTED_SCHEDULING_MODES)}; "
+                f"got {scheduling_mode!r}."
+            )
         n_phys = self.topology.num_qubits
         qubit_ready = [0.0] * n_phys
         dur_1q = self.topology.single_qubit_duration_ns
         dur_2q = self.topology.two_qubit_duration_ns
-        insts: list[PulseInstruction] = []
+        sigma_1q = dur_1q * 0.25
+        rf_2q = min(0.15 * dur_2q, 30.0)
+        meas_dur = dur_2q if dur_2q >= 300.0 else 300.0
+        d_channels = tuple(f"d{q}" for q in range(n_phys))
+        m_channels = tuple(f"m{q}" for q in range(n_phys))
+        u_channels: dict[tuple[int, int], str] = {}
 
+        if scheduling_mode == "asap":
+            insts: list[PulseInstruction] = []
+            add_inst = insts.append
+
+            for op in native_circuit.operations:
+                name = op.name
+                if op.condition is not None or op.blocks or op.kraus is not None:
+                    raise ValidationError(
+                        f"Unsupported control/Kraus operation {name!r} in pulse scheduling."
+                    )
+                if name == "id":
+                    continue
+                if name == "barrier":
+                    qs = op.qubits if op.qubits else tuple(range(n_phys))
+                    t_sync = max(qubit_ready[q] for q in qs)
+                    for q in qs:
+                        qubit_ready[q] = t_sync
+                    continue
+                if name == "rz":
+                    q = op.qubits[0]
+                    theta = _eval_param_float(op.params[0])
+                    add_inst(
+                        _make_instruction(
+                            d_channels[q],
+                            qubit_ready[q],
+                            0.0,
+                            "FrameChange",
+                            {"phase": -theta},
+                            (q,),
+                            "rz",
+                        )
+                    )
+                    continue
+                if name == "sx" or name == "x":
+                    q = op.qubits[0]
+                    t0 = qubit_ready[q]
+                    amp = 0.25 if name == "sx" else 0.50
+                    add_inst(
+                        _make_instruction(
+                            d_channels[q],
+                            t0,
+                            dur_1q,
+                            "GaussianDRAG",
+                            {"amp": amp, "sigma_ns": sigma_1q, "beta": 0.5},
+                            (q,),
+                            name,
+                        )
+                    )
+                    qubit_ready[q] = t0 + dur_1q
+                    continue
+                if name == "rx" or name == "ry":
+                    q = op.qubits[0]
+                    theta = math.remainder(_eval_param_float(op.params[0]), _TWO_PI)
+                    if abs(theta) < 1e-12:
+                        continue
+                    t0 = qubit_ready[q]
+                    amp = 0.5 * (theta / math.pi)
+                    phase = 0.0 if name == "rx" else _HALF_PI
+                    add_inst(
+                        _make_instruction(
+                            d_channels[q],
+                            t0,
+                            dur_1q,
+                            "GaussianDRAG",
+                            {"amp": amp, "sigma_ns": sigma_1q, "beta": 0.5, "phase": phase},
+                            (q,),
+                            name,
+                        )
+                    )
+                    qubit_ready[q] = t0 + dur_1q
+                    continue
+                if name == "cx" or name == "cz":
+                    q0, q1 = op.qubits
+                    r0 = qubit_ready[q0]
+                    r1 = qubit_ready[q1]
+                    t0 = r0 if r0 >= r1 else r1
+                    u_key = (q0, q1)
+                    u_ch = u_channels.get(u_key)
+                    if u_ch is None:
+                        u_ch = f"u{q0}_{q1}"
+                        u_channels[u_key] = u_ch
+                    add_inst(
+                        _make_instruction(
+                            u_ch,
+                            t0,
+                            dur_2q,
+                            "CosineTapered",
+                            {"amp": 0.35, "risefall_ns": rf_2q},
+                            u_key,
+                            name,
+                        )
+                    )
+                    if name == "cx":
+                        add_inst(
+                            _make_instruction(
+                                d_channels[q1],
+                                t0,
+                                dur_2q,
+                                "Square",
+                                {"amp": 0.10},
+                                (q1,),
+                                "ecr_rotary",
+                            )
+                        )
+                    t_end = t0 + dur_2q
+                    qubit_ready[q0] = t_end
+                    qubit_ready[q1] = t_end
+                    continue
+                if name == "reset":
+                    q = op.qubits[0]
+                    t0 = qubit_ready[q]
+                    add_inst(
+                        _make_instruction(
+                            d_channels[q],
+                            t0,
+                            dur_2q,
+                            "Square",
+                            {"amp": 0.20},
+                            (q,),
+                            "reset",
+                        )
+                    )
+                    qubit_ready[q] = t0 + dur_2q
+                    continue
+                if name == "measure":
+                    q = op.qubits[0]
+                    t0 = qubit_ready[q]
+                    add_inst(
+                        _make_instruction(
+                            m_channels[q],
+                            t0,
+                            meas_dur,
+                            "Acquire",
+                            {"amp": 0.25},
+                            (q,),
+                            "measure",
+                        )
+                    )
+                    qubit_ready[q] = t0 + meas_dur
+                    continue
+                raise ValidationError(f"Unsupported native operation {name!r} in pulse scheduling.")
+
+            return PulseSchedule(
+                instructions=tuple(insts),
+                num_qubits=n_phys,
+                native_basis=self.native_basis,
+            )
+
+        # O(G) ALAP scheduling: forward pass computes makespan + parsed specs, backward pass places
+        specs: list[tuple[str, tuple[int, ...], float, float]] = []
         for op in native_circuit.operations:
             name = op.name
             if op.condition is not None or op.blocks or op.kraus is not None:
@@ -1194,128 +1911,178 @@ class PulseLoweringCompiler:
                 t_sync = max(qubit_ready[q] for q in qs)
                 for q in qs:
                     qubit_ready[q] = t_sync
+                specs.append(("barrier", qs, 0.0, 0.0))
                 continue
             if name == "rz":
                 q = op.qubits[0]
-                theta = float(op.params[0].evaluate({}))
-                t0 = qubit_ready[q]
-                insts.append(
-                    PulseInstruction(
-                        channel=f"d{q}",
-                        start_ns=t0,
-                        duration_ns=0.0,
-                        envelope="FrameChange",
-                        params={"phase": -theta},
-                        qubits=(q,),
-                        gate_name="rz",
-                    )
-                )
+                theta = _eval_param_float(op.params[0])
+                specs.append(("rz", (q,), 0.0, -theta))
                 continue
-            if name in {"sx", "x"}:
+            if name == "sx" or name == "x":
                 q = op.qubits[0]
-                t0 = qubit_ready[q]
-                amp = 0.25 if name == "sx" else 0.50
-                insts.append(
-                    PulseInstruction(
-                        channel=f"d{q}",
-                        start_ns=t0,
-                        duration_ns=dur_1q,
-                        envelope="GaussianDRAG",
-                        params={"amp": amp, "sigma_ns": dur_1q / 4.0, "beta": 0.5},
-                        qubits=(q,),
-                        gate_name=name,
-                    )
-                )
-                qubit_ready[q] = t0 + dur_1q
+                qubit_ready[q] += dur_1q
+                specs.append((name, (q,), dur_1q, 0.25 if name == "sx" else 0.50))
                 continue
-            if name in {"rx", "ry"}:
+            if name == "rx" or name == "ry":
                 q = op.qubits[0]
-                theta = math.remainder(float(op.params[0].evaluate({})), 2.0 * math.pi)
+                theta = math.remainder(_eval_param_float(op.params[0]), _TWO_PI)
                 if abs(theta) < 1e-12:
                     continue
-                t0 = qubit_ready[q]
-                amp = 0.5 * (theta / math.pi)
-                phase = 0.0 if name == "rx" else math.pi / 2.0
-                insts.append(
-                    PulseInstruction(
-                        channel=f"d{q}",
-                        start_ns=t0,
-                        duration_ns=dur_1q,
-                        envelope="GaussianDRAG",
-                        params={"amp": amp, "sigma_ns": dur_1q / 4.0, "beta": 0.5, "phase": phase},
-                        qubits=(q,),
-                        gate_name=name,
-                    )
-                )
-                qubit_ready[q] = t0 + dur_1q
+                qubit_ready[q] += dur_1q
+                specs.append((name, (q,), dur_1q, 0.5 * (theta / math.pi)))
                 continue
-            if name in {"cx", "cz"}:
+            if name == "cx" or name == "cz":
                 q0, q1 = op.qubits
-                t0 = max(qubit_ready[q0], qubit_ready[q1])
-                rf = min(0.15 * dur_2q, 30.0)
-                insts.append(
-                    PulseInstruction(
-                        channel=f"u{q0}_{q1}",
-                        start_ns=t0,
-                        duration_ns=dur_2q,
-                        envelope="CosineTapered",
-                        params={"amp": 0.35, "risefall_ns": rf},
-                        qubits=(q0, q1),
-                        gate_name=name,
-                    )
-                )
-                if name == "cx":
-                    insts.append(
-                        PulseInstruction(
-                            channel=f"d{q1}",
-                            start_ns=t0,
-                            duration_ns=dur_2q,
-                            envelope="Square",
-                            params={"amp": 0.10},
-                            qubits=(q1,),
-                            gate_name="ecr_rotary",
-                        )
-                    )
-                qubit_ready[q0] = t0 + dur_2q
-                qubit_ready[q1] = t0 + dur_2q
+                r0 = qubit_ready[q0]
+                r1 = qubit_ready[q1]
+                t_end = (r0 if r0 >= r1 else r1) + dur_2q
+                qubit_ready[q0] = t_end
+                qubit_ready[q1] = t_end
+                specs.append((name, (q0, q1), dur_2q, 0.35))
                 continue
             if name == "reset":
                 q = op.qubits[0]
-                t0 = qubit_ready[q]
-                insts.append(
-                    PulseInstruction(
-                        channel=f"d{q}",
-                        start_ns=t0,
-                        duration_ns=dur_2q,
-                        envelope="Square",
-                        params={"amp": 0.20},
-                        qubits=(q,),
-                        gate_name="reset",
-                    )
-                )
-                qubit_ready[q] = t0 + dur_2q
+                qubit_ready[q] += dur_2q
+                specs.append(("reset", (q,), dur_2q, 0.20))
                 continue
             if name == "measure":
                 q = op.qubits[0]
-                t0 = qubit_ready[q]
-                meas_dur = max(dur_2q, 300.0)
-                insts.append(
-                    PulseInstruction(
-                        channel=f"m{q}",
-                        start_ns=t0,
-                        duration_ns=meas_dur,
-                        envelope="Acquire",
-                        params={"amp": 0.25},
-                        qubits=(q,),
-                        gate_name="measure",
-                    )
-                )
-                qubit_ready[q] = t0 + meas_dur
+                qubit_ready[q] += meas_dur
+                specs.append(("measure", (q,), meas_dur, 0.25))
                 continue
             raise ValidationError(f"Unsupported native operation {name!r} in pulse scheduling.")
 
+        makespan = max(qubit_ready) if qubit_ready else 0.0
+        qubit_latest = [makespan] * n_phys
+        rev_insts: list[PulseInstruction] = []
+        add_rev = rev_insts.append
+
+        for name, qs, dur, val in reversed(specs):
+            if name == "barrier":
+                t_sync = min(qubit_latest[q] for q in qs)
+                for q in qs:
+                    qubit_latest[q] = t_sync
+                continue
+            if name == "rz":
+                q = qs[0]
+                add_rev(
+                    _make_instruction(
+                        d_channels[q],
+                        qubit_latest[q],
+                        0.0,
+                        "FrameChange",
+                        {"phase": val},
+                        qs,
+                        "rz",
+                    )
+                )
+                continue
+            if name == "sx" or name == "x":
+                q = qs[0]
+                t0 = max(0.0, qubit_latest[q] - dur)
+                add_rev(
+                    _make_instruction(
+                        d_channels[q],
+                        t0,
+                        dur,
+                        "GaussianDRAG",
+                        {"amp": val, "sigma_ns": sigma_1q, "beta": 0.5},
+                        qs,
+                        name,
+                    )
+                )
+                qubit_latest[q] = t0
+                continue
+            if name == "rx" or name == "ry":
+                q = qs[0]
+                t0 = max(0.0, qubit_latest[q] - dur)
+                phase = 0.0 if name == "rx" else _HALF_PI
+                add_rev(
+                    _make_instruction(
+                        d_channels[q],
+                        t0,
+                        dur,
+                        "GaussianDRAG",
+                        {"amp": val, "sigma_ns": sigma_1q, "beta": 0.5, "phase": phase},
+                        qs,
+                        name,
+                    )
+                )
+                qubit_latest[q] = t0
+                continue
+            if name == "cx" or name == "cz":
+                q0, q1 = qs
+                l0 = qubit_latest[q0]
+                l1 = qubit_latest[q1]
+                t_end = l0 if l0 <= l1 else l1
+                t0 = max(0.0, t_end - dur)
+                u_key = (q0, q1)
+                u_ch = u_channels.get(u_key)
+                if u_ch is None:
+                    u_ch = f"u{q0}_{q1}"
+                    u_channels[u_key] = u_ch
+                if name == "cx":
+                    add_rev(
+                        _make_instruction(
+                            d_channels[q1],
+                            t0,
+                            dur,
+                            "Square",
+                            {"amp": 0.10},
+                            (q1,),
+                            "ecr_rotary",
+                        )
+                    )
+                add_rev(
+                    _make_instruction(
+                        u_ch,
+                        t0,
+                        dur,
+                        "CosineTapered",
+                        {"amp": 0.35, "risefall_ns": rf_2q},
+                        u_key,
+                        name,
+                    )
+                )
+                qubit_latest[q0] = t0
+                qubit_latest[q1] = t0
+                continue
+            if name == "reset":
+                q = qs[0]
+                t0 = max(0.0, qubit_latest[q] - dur)
+                add_rev(
+                    _make_instruction(
+                        d_channels[q],
+                        t0,
+                        dur,
+                        "Square",
+                        {"amp": val},
+                        qs,
+                        "reset",
+                    )
+                )
+                qubit_latest[q] = t0
+                continue
+            if name == "measure":
+                q = qs[0]
+                t0 = max(0.0, qubit_latest[q] - dur)
+                add_rev(
+                    _make_instruction(
+                        m_channels[q],
+                        t0,
+                        dur,
+                        "Acquire",
+                        {"amp": val},
+                        qs,
+                        "measure",
+                    )
+                )
+                qubit_latest[q] = t0
+                continue
+
+        rev_insts.reverse()
         return PulseSchedule(
-            instructions=tuple(insts),
+            instructions=tuple(rev_insts),
             num_qubits=n_phys,
             native_basis=self.native_basis,
         )
@@ -1325,36 +2092,54 @@ class PulseLoweringCompiler:
         native_circuit: Circuit,
         schedule: PulseSchedule,
     ) -> tuple[float, float, float]:
+        n_phys = self.topology.num_qubits
+        sq_err = self.topology.single_qubit_errors
+        tq_err = self.topology.two_qubit_errors
+        dur_1q = self.topology.single_qubit_duration_ns
+        dur_2q = self.topology.two_qubit_duration_ns
+        t1_map = self.topology.t1_ns
+        t2_map = self.topology.t2_ns
+
         gate_fid = 1.0
         active_qubits: set[int] = set()
-        busy_ns: dict[int, float] = {q: 0.0 for q in range(self.topology.num_qubits)}
+        busy_ns = [0.0] * n_phys
+        skip_ops = {"rz", "barrier", "id", "measure", "reset"}
 
         for op in native_circuit.operations:
-            for q in op.qubits:
+            qs = op.qubits
+            for q in qs:
                 active_qubits.add(q)
-            if op.name in {"rz", "barrier", "id", "measure", "reset"}:
+            if op.name in skip_ops:
                 continue
-            if len(op.qubits) == 1:
-                q = op.qubits[0]
-                gate_fid *= max(0.0, 1.0 - self.topology.get_1q_error(q))
-                busy_ns[q] += self.topology.single_qubit_duration_ns
-            elif len(op.qubits) == 2:
-                u, v = op.qubits
-                gate_fid *= max(0.0, 1.0 - self.topology.get_2q_error(u, v))
-                busy_ns[u] += self.topology.two_qubit_duration_ns
-                busy_ns[v] += self.topology.two_qubit_duration_ns
+            n_q = len(qs)
+            if n_q == 1:
+                q = qs[0]
+                e1 = 1.0 - float(sq_err[q])
+                gate_fid *= e1 if e1 > 0.0 else 0.0
+                busy_ns[q] += dur_1q
+            elif n_q == 2:
+                u, v = qs
+                pair = (u, v) if u < v else (v, u)
+                if pair not in tq_err:
+                    raise ValidationError(f"Edge ({u}, {v}) is not in coupling_edges.")
+                e2 = 1.0 - float(tq_err[pair])
+                gate_fid *= e2 if e2 > 0.0 else 0.0
+                busy_ns[u] += dur_2q
+                busy_ns[v] += dur_2q
             else:
                 raise ValidationError(
-                    f"Unsupported operation arity ({len(op.qubits)} qubits) for "
+                    f"Unsupported operation arity ({n_q} qubits) for "
                     f"{op.name!r} in fidelity estimation."
                 )
 
         makespan = schedule.total_duration_ns
         decoh = 1.0
         for q in active_qubits:
-            t1 = self.topology.get_t1(q)
-            t2 = self.topology.get_t2(q)
-            idle = max(0.0, makespan - busy_ns[q])
+            t1 = float(t1_map[q])
+            t2 = float(t2_map[q])
+            idle = makespan - busy_ns[q]
+            if idle < 0.0:
+                idle = 0.0
             # T1 amplitude damping over total active makespan + T2 dephasing over idle windows
             decoh *= math.exp(-makespan / (2.0 * t1) - idle / t2)
 
@@ -1423,6 +2208,7 @@ class PulseLoweringCompiler:
         circuit: Circuit,
         *,
         initial_layout: Mapping[int, int] | None = None,
+        scheduling_mode: SchedulingMode = "asap",
     ) -> PulseCompilationReport:
         if isinstance(circuit, Circuit):
             circuit = self._pre_decompose_extended(circuit)
@@ -1457,7 +2243,14 @@ class PulseLoweringCompiler:
                 layout_dict[l_idx] = p_idx
             candidates = [layout_dict]
         else:
-            candidates = self._candidate_layouts(circuit)
+            raw_candidates = self._candidate_layouts(circuit)
+            candidates = []
+            seen_layouts: set[tuple[tuple[int, int], ...]] = set()
+            for cand in raw_candidates:
+                sig = tuple(sorted(cand.items()))
+                if sig not in seen_layouts:
+                    seen_layouts.add(sig)
+                    candidates.append(cand)
 
         best_report: PulseCompilationReport | None = None
         last_error: ValidationError | None = None
@@ -1468,7 +2261,7 @@ class PulseLoweringCompiler:
                 last_error = exc
                 continue
             native_circ = self._lower_to_native(routed)
-            schedule = self._schedule_pulses(native_circ)
+            schedule = self._schedule_pulses(native_circ, scheduling_mode=scheduling_mode)
             gate_fid, decoh, est_fid = self._estimate_fidelity(native_circ, schedule)
 
             gate_counts: dict[str, int] = {}
@@ -1511,4 +2304,7 @@ __all__ = [
     "PulseInstruction",
     "PulseLoweringCompiler",
     "PulseSchedule",
+    "clear_waveform_cache",
+    "synthesize_instruction_waveform",
+    "waveform_cache_info",
 ]

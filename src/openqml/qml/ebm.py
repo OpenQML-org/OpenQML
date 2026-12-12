@@ -6,7 +6,7 @@ Implements:
    clamped cross-entropy gradients (Amin et al., PRX 2018), and TPQ/Trotter
    imaginary-time thermal state approximation for larger n.
 2. `quantum_score_matching_loss`: Continuous-variable Denoising Score Matching (DSM)
-   supporting both pure-NumPy central finite differences and lazy PyTorch autograd.
+   supporting both pure-NumPy central finite differences and lazy PyTorch/JAX autograd.
 """
 
 from __future__ import annotations
@@ -71,20 +71,86 @@ class QBMTrainingResult:
     final_params: dict[str, np.ndarray] = field(default_factory=dict)
 
 
+def _pauli_string_sparse(
+    pauli: str,
+    z_mat: np.ndarray | None = None,
+) -> tuple[int, np.ndarray, bool]:
+    """Return 1-sparse representation (x_mask, row_phase, is_real) for a Pauli string.
+
+    For each basis row ``r`` in ``0 .. 2^n - 1``, the sole nonzero entry in row ``r``
+    is at column ``r ^ x_mask`` with value ``row_phase[r]``.
+    """
+    n = len(pauli)
+    dim = 1 << n
+    x_mask = 0
+    z_indices: list[int] = []
+    n_y = 0
+    for q, ch in enumerate(pauli):
+        if ch == "I":
+            continue
+        if ch == "Z":
+            z_indices.append(q)
+        elif ch == "X":
+            x_mask |= 1 << (n - 1 - q)
+        elif ch == "Y":
+            x_mask |= 1 << (n - 1 - q)
+            z_indices.append(q)
+            n_y += 1
+        else:
+            raise ValidationError(f"Invalid Pauli character {ch!r}.")
+
+    sign = np.ones(dim, dtype=np.float64)
+    if z_indices:
+        if z_mat is not None:
+            for q in z_indices:
+                sign *= z_mat[:, q]
+        else:
+            rows = np.arange(dim, dtype=np.intp)
+            for q in z_indices:
+                sign *= np.where((rows >> (n - 1 - q)) & 1, -1.0, 1.0)
+
+    rem = n_y & 3
+    if rem == 0:
+        return x_mask, sign, True
+    if rem == 2:
+        return x_mask, -sign, True
+    if rem == 1:
+        return x_mask, (-1j) * sign, False
+    return x_mask, (1j) * sign, False
+
+
 def _pauli_string_matrix(pauli: str) -> np.ndarray:
     """Build (2^n, 2^n) Hermitian matrix for a Pauli string (big-endian)."""
-    mats = {
-        "I": np.eye(2, dtype=np.complex128),
-        "X": np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
-        "Y": np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
-        "Z": np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
-    }
-    cur = np.array([[1.0]], dtype=np.complex128)
-    for ch in pauli:
-        if ch not in mats:
-            raise ValidationError(f"Invalid Pauli character {ch!r}.")
-        cur = np.kron(cur, mats[ch])
-    return cur
+    n = len(pauli)
+    if n == 0:
+        return np.array([[1.0]], dtype=np.complex128)
+    x_mask, phase, _ = _pauli_string_sparse(pauli)
+    dim = 1 << n
+    rows = np.arange(dim, dtype=np.intp)
+    out = np.zeros((dim, dim), dtype=np.complex128)
+    out[rows, rows ^ x_mask] = phase
+    return out
+
+
+def _fd_grad_loop(
+    energy_fn: Callable[[Any], Any],
+    x_tilde: np.ndarray,
+    h: float,
+) -> np.ndarray:
+    """Central finite-difference gradient using a single reusable work buffer."""
+    m, d = x_tilde.shape
+    grad_e = np.empty((m, d), dtype=np.float64)
+    x_work = x_tilde.copy()
+    inv_2h = 0.5 / h
+    for j in range(d):
+        orig_col = x_tilde[:, j]
+        x_work[:, j] = orig_col + h
+        e_plus = np.asarray(energy_fn(x_work), dtype=np.float64).reshape(-1)
+        x_work[:, j] = orig_col - h
+        e_minus = np.asarray(energy_fn(x_work), dtype=np.float64).reshape(-1)
+        x_work[:, j] = orig_col
+        grad_e[:, j] = (e_plus - e_minus) * inv_2h
+    return grad_e
 
 
 class QuantumBoltzmannMachine:
@@ -180,59 +246,113 @@ class QuantumBoltzmannMachine:
         self.w = np.array([o.coeff for o in self.observables], dtype=np.float64)
         self._exact_threshold = 10
 
-        # Precompute Pauli derivative operators H'_k = dH/dtheta_k for n <= 10
-        self._z_ops: list[np.ndarray] | None = None
-        self._x_ops: list[np.ndarray] | None = None
-        self._zz_ops: list[tuple[int, int, np.ndarray]] | None = None
-        self._custom_ops: list[np.ndarray] | None = None
+        # Precompute compact O(n * 2^n) Pauli operator structure for n <= 10
+        self._rows: np.ndarray | None = None
+        self._z_mat: np.ndarray | None = None
+        self._x_masks: np.ndarray | None = None
+        self._custom_paulis: list[tuple[int, np.ndarray, bool]] | None = None
         if self.n_qubits <= self._exact_threshold:
             self._init_exact_ops()
 
     def _init_exact_ops(self) -> None:
         n = self.n_qubits
-        self._z_ops = [_pauli_string_matrix("I" * i + "Z" + "I" * (n - 1 - i)) for i in range(n)]
-        self._x_ops = [_pauli_string_matrix("I" * i + "X" + "I" * (n - 1 - i)) for i in range(n)]
-        self._zz_ops = []
-        for i in range(n):
-            for j in range(i + 1, n):
-                s = ["I"] * n
-                s[i] = "Z"
-                s[j] = "Z"
-                self._zz_ops.append((i, j, _pauli_string_matrix("".join(s))))
-        self._custom_ops = [_pauli_string_matrix(o.pauli) for o in self.observables]
+        dim = 1 << n
+        rows = np.arange(dim, dtype=np.intp)
+        shifts = np.arange(n - 1, -1, -1, dtype=np.intp)
+        self._rows = rows
+        self._z_mat = np.where((rows[:, None] >> shifts[None, :]) & 1, -1.0, 1.0)
+        self._x_masks = (1 << shifts).astype(np.intp)
+        self._custom_paulis = [_pauli_string_sparse(o.pauli, self._z_mat) for o in self.observables]
 
-    def build_hamiltonian(self) -> np.ndarray:
-        """Assemble dense Hermitian H_theta (2^n x 2^n) for n <= 10."""
+    def _ensure_exact_ops(self) -> None:
         if self.n_qubits > self._exact_threshold:
             raise ValidationError(
                 f"Dense Hamiltonian requires n_qubits <= {self._exact_threshold}."
             )
-        if self._z_ops is None:
+        if self._z_mat is None:
             self._init_exact_ops()
-        assert (
-            self._z_ops is not None
-            and self._x_ops is not None
-            and self._zz_ops is not None
-            and self._custom_ops is not None
-        )
 
-        dim = 1 << self.n_qubits
-        H = np.zeros((dim, dim), dtype=np.complex128)
+    def _is_diagonal_hamiltonian(self) -> bool:
+        assert self._custom_paulis is not None
+        if np.any(self.gamma):
+            return False
+        for k, (x_mask, _, _) in enumerate(self._custom_paulis):
+            if x_mask != 0 and self.w[k] != 0.0:
+                return False
+        return True
+
+    def _is_real_hamiltonian(self) -> bool:
+        assert self._custom_paulis is not None
+        for k, (_, _, is_real) in enumerate(self._custom_paulis):
+            if not is_real and self.w[k] != 0.0:
+                return False
+        return True
+
+    def _diagonal_energies(self) -> np.ndarray:
+        """Compute diagonal Ising + diagonal custom Pauli energies in O(n^2 * 2^n)."""
+        assert self._z_mat is not None and self._custom_paulis is not None
+        Z = self._z_mat
+        diag = -(Z @ self.b)
+        J_upper = np.triu(self.J, k=1)
+        if np.any(J_upper):
+            diag = diag - np.sum((Z @ J_upper) * Z, axis=1)
+        for k, (x_mask, phase, _) in enumerate(self._custom_paulis):
+            if x_mask == 0:
+                wk = float(self.w[k])
+                if wk != 0.0:
+                    diag = diag + wk * np.real(phase)
+        return diag
+
+    def _build_hamiltonian_raw(self) -> tuple[np.ndarray, bool]:
+        """Assemble dense H_theta as float64 (when real symmetric) or complex128."""
+        self._ensure_exact_ops()
+        assert (
+            self._rows is not None and self._x_masks is not None and self._custom_paulis is not None
+        )
+        rows = self._rows
+        dim = rows.size
+        is_real = self._is_real_hamiltonian()
+        H = np.zeros((dim, dim), dtype=np.float64 if is_real else np.complex128)
+        H[rows, rows] = self._diagonal_energies()
         for i in range(self.n_qubits):
-            H -= self.b[i] * self._z_ops[i]
-            if self.gamma[i] != 0.0:
-                H -= self.gamma[i] * self._x_ops[i]
-        for i, j, zz in self._zz_ops:
-            H -= self.J[i, j] * zz
-        for k, op in enumerate(self._custom_ops):
-            H += self.w[k] * op
-        return 0.5 * (H + H.conj().T)
+            g_i = float(self.gamma[i])
+            if g_i != 0.0:
+                H[rows, rows ^ int(self._x_masks[i])] -= g_i
+        for k, (x_mask, phase, _) in enumerate(self._custom_paulis):
+            if x_mask != 0:
+                wk = float(self.w[k])
+                if wk != 0.0:
+                    H[rows, rows ^ x_mask] += wk * phase
+        return H, is_real
+
+    def build_hamiltonian(self) -> np.ndarray:
+        """Assemble dense Hermitian H_theta (2^n x 2^n) for n <= 10."""
+        H, is_real = self._build_hamiltonian_raw()
+        if is_real:
+            return H.astype(np.complex128)
+        return H
 
     def exact_gibbs_state(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Log-sum-exp stabilized eigendecomposition returning (eigvals, eigvecs,
         boltzmann_weights, log_Z).
         """
-        H = self.build_hamiltonian()
+        self._ensure_exact_ops()
+        assert self._rows is not None
+        if self._is_diagonal_hamiltonian():
+            diag = self._diagonal_energies()
+            order = np.argsort(diag, kind="mergesort")
+            eigvals = diag[order]
+            e_min = float(eigvals[0])
+            shifted = -self.beta * (eigvals - e_min)
+            log_sum = float(logsumexp(shifted))
+            weights = np.exp(shifted - log_sum)
+            log_Z = -self.beta * e_min + log_sum
+            dim = diag.size
+            eigvecs = np.zeros((dim, dim), dtype=np.float64)
+            eigvecs[order, self._rows] = 1.0
+            return eigvals, eigvecs, weights, log_Z
+
+        H, _ = self._build_hamiltonian_raw()
         eigvals, eigvecs = np.linalg.eigh(H)
         e_min = float(eigvals[0])
         shifted = -self.beta * (eigvals - e_min)
@@ -245,9 +365,9 @@ class QuantumBoltzmannMachine:
         """Compute symmetric K_ab(beta) matrix with Taylor-safe diagonal/near-degenerate branch."""
         e_min = float(eigvals[0])
         exp_shifted = np.exp(-self.beta * (eigvals - e_min))
-        diff_E = eigvals[None, :] - eigvals[:, None]
+        scaled_E = self.beta * eigvals
+        denom = scaled_E[None, :] - scaled_E[:, None]
         diff_exp = exp_shifted[:, None] - exp_shifted[None, :]
-        denom = self.beta * diff_E
         near_deg = np.abs(denom) < 1e-8
         safe_denom = np.where(near_deg, 1.0, denom)
         taylor = exp_shifted[:, None] * (1.0 - 0.5 * denom)
@@ -255,14 +375,38 @@ class QuantumBoltzmannMachine:
 
     def _visible_probs_from_eig(self, eigvecs: np.ndarray, weights: np.ndarray) -> np.ndarray:
         """Return exact visible marginal P_theta(v) of shape (2**n_visible,)."""
-        # rho_diag[idx] = sum_a weights[a] * |eigvecs[idx, a]|^2
-        rho_diag = np.sum((np.abs(eigvecs) ** 2) * weights[None, :], axis=1)
+        if np.isrealobj(eigvecs):
+            rho_diag = (eigvecs * eigvecs) @ weights
+        else:
+            rho_diag = (eigvecs.real * eigvecs.real + eigvecs.imag * eigvecs.imag) @ weights
         if self.n_hidden == 0:
             probs = rho_diag
         else:
             probs = rho_diag.reshape(1 << self.n_visible, 1 << self.n_hidden).sum(axis=1)
         probs = np.maximum(probs, 0.0)
         return probs / float(np.sum(probs))
+
+    def _exact_visible_probs_and_log_z(self) -> tuple[np.ndarray, float]:
+        """Compute exact visible marginal P_theta(v) and log Z without full eigvecs
+        when diagonal.
+        """
+        self._ensure_exact_ops()
+        if self._is_diagonal_hamiltonian():
+            diag = self._diagonal_energies()
+            e_min = float(np.min(diag))
+            shifted = -self.beta * (diag - e_min)
+            log_sum = float(logsumexp(shifted))
+            log_Z = -self.beta * e_min + log_sum
+            rho_diag = np.exp(shifted - log_sum)
+            if self.n_hidden == 0:
+                probs = rho_diag
+            else:
+                probs = rho_diag.reshape(1 << self.n_visible, 1 << self.n_hidden).sum(axis=1)
+            probs = np.maximum(probs, 0.0)
+            return probs / float(np.sum(probs)), log_Z
+
+        _, eigvecs, weights, log_Z = self.exact_gibbs_state()
+        return self._visible_probs_from_eig(eigvecs, weights), log_Z
 
     def free_energy(self, v: np.ndarray) -> np.ndarray:
         """Compute F_theta(v) = -1/beta * log Tr(Lambda_v exp(-beta H_theta)) for binary vectors
@@ -284,10 +428,7 @@ class QuantumBoltzmannMachine:
         if not np.all((v_raw == 0.0) | (v_raw == 1.0)):
             raise ValidationError("free_energy requires binary 0/1 visible vectors.")
         v_arr = v_raw.astype(np.int64)
-        eigvals, eigvecs, _, log_Z = self.exact_gibbs_state()
-        probs = self._visible_probs_from_eig(
-            eigvecs, np.exp(-self.beta * (eigvals - eigvals[0]) - (log_Z + self.beta * eigvals[0]))
-        )
+        probs, log_Z = self._exact_visible_probs_and_log_z()
         bit_weights = 1 << np.arange(self.n_visible - 1, -1, -1, dtype=np.int64)
         indices = v_arr @ bit_weights
         p_v = np.maximum(probs[indices], 1e-300)
@@ -316,37 +457,164 @@ class QuantumBoltzmannMachine:
                 s[:, self.n_visible :] = np.where(
                     self.rng.integers(0, 2, size=(n_batch, self.n_hidden)) == 0, 1.0, -1.0
                 )
-            site_range = range(self.n_visible, self.n_qubits)
+            site_list = list(range(self.n_visible, self.n_qubits))
         else:
             n_batch = int(n_samples)
             s = np.where(self.rng.integers(0, 2, size=(n_batch, self.n_qubits)) == 0, 1.0, -1.0)
-            site_range = range(self.n_qubits)
+            site_list = list(range(self.n_qubits))
 
-        j_sym = self.J + self.J.T
-        diag_terms: list[tuple[float, list[int]]] = []
+        if not site_list:
+            return s
+
+        j_sym = np.ascontiguousarray(self.J + self.J.T)
+        diag_terms_by_site: list[list[tuple[float, np.ndarray]]] = [
+            [] for _ in range(self.n_qubits)
+        ]
+        has_diag_terms = False
         for k, obs in enumerate(self.observables):
             if all(ch in ("I", "Z") for ch in obs.pauli):
                 z_sites = [idx for idx, ch in enumerate(obs.pauli) if ch == "Z"]
                 if z_sites:
-                    diag_terms.append((float(self.w[k]), z_sites))
+                    wk = float(self.w[k])
+                    if wk != 0.0:
+                        has_diag_terms = True
+                        for site in z_sites:
+                            others = np.array([j for j in z_sites if j != site], dtype=np.intp)
+                            diag_terms_by_site[site].append((wk, others))
 
-        for _ in range(sweeps):
-            for i in site_range:
-                h_i = self.b[i] + s @ j_sym[:, i]
-                for coeff, z_sites in diag_terms:
-                    if i in z_sites:
-                        prod = np.ones(n_batch, dtype=np.float64)
-                        for j in z_sites:
-                            if j != i:
-                                prod *= s[:, j]
-                        h_i = h_i - coeff * prod
-                g_i = float(self.gamma[i])
-                eff = np.hypot(h_i, g_i)
+        beta = self.beta
+        b_list = self.b.tolist()
+        g_list = self.gamma.tolist()
+
+        # Fast bipartite / RBM block-Gibbs path when no intra-layer couplings or diagonal Paulis
+        # exist
+        if not has_diag_terms and self.n_hidden > 0:
+            nv = self.n_visible
+            j_hh = j_sym[nv:, nv:]
+            if clamped_vis_spins is not None and not np.any(j_hh):
+                # Hidden units are conditionally independent given clamped visible units
+                h_hid = self.b[nv:][None, :] + s[:, :nv] @ j_sym[:nv, nv:]
+                g_hid = self.gamma[nv:][None, :]
+                eff = np.hypot(h_hid, g_hid)
                 safe_eff = np.where(eff > 1e-15, eff, 1.0)
-                mag_z = np.where(eff > 1e-15, (h_i / safe_eff) * np.tanh(self.beta * eff), 0.0)
+                mag_z = np.where(eff > 1e-15, (h_hid / safe_eff) * np.tanh(beta * eff), 0.0)
                 p_plus = np.clip(0.5 * (1.0 + mag_z), 0.0, 1.0)
-                u = self.rng.random(size=n_batch)
-                s[:, i] = np.where(u < p_plus, 1.0, -1.0)
+                u = self.rng.random(size=(n_batch, self.n_hidden))
+                s[:, nv:] = np.where(u < p_plus, 1.0, -1.0)
+                return s
+            if clamped_vis_spins is None and not np.any(j_hh) and not np.any(j_sym[:nv, :nv]):
+                j_vh = np.ascontiguousarray(j_sym[:nv, nv:])
+                j_hv = np.ascontiguousarray(j_sym[nv:, :nv])
+                b_vis = self.b[:nv][None, :]
+                b_hid = self.b[nv:][None, :]
+                g_vis = self.gamma[:nv][None, :]
+                g_hid = self.gamma[nv:][None, :]
+                s_vis = s[:, :nv]
+                s_hid = s[:, nv:]
+                for _ in range(sweeps):
+                    h_v = b_vis + s_hid @ j_hv
+                    eff_v = np.hypot(h_v, g_vis)
+                    safe_v = np.where(eff_v > 1e-15, eff_v, 1.0)
+                    mag_v = np.where(eff_v > 1e-15, (h_v / safe_v) * np.tanh(beta * eff_v), 0.0)
+                    p_v = np.clip(0.5 * (1.0 + mag_v), 0.0, 1.0)
+                    s_vis[:] = np.where(self.rng.random(size=s_vis.shape) < p_v, 1.0, -1.0)
+
+                    h_h = b_hid + s_vis @ j_vh
+                    eff_h = np.hypot(h_h, g_hid)
+                    safe_h = np.where(eff_h > 1e-15, eff_h, 1.0)
+                    mag_h = np.where(eff_h > 1e-15, (h_h / safe_h) * np.tanh(beta * eff_h), 0.0)
+                    p_h = np.clip(0.5 * (1.0 + mag_h), 0.0, 1.0)
+                    s_hid[:] = np.where(self.rng.random(size=s_hid.shape) < p_h, 1.0, -1.0)
+                return s
+
+        u_all = self.rng.random(size=(sweeps, len(site_list), n_batch))
+        h_buf = np.empty(n_batch, dtype=np.float64)
+        eff_buf = np.empty(n_batch, dtype=np.float64)
+        p_buf = np.empty(n_batch, dtype=np.float64)
+
+        # When visible spins are clamped, precompute their constant contribution to hidden fields
+        if clamped_vis_spins is not None:
+            nv = self.n_visible
+            s_hid = np.ascontiguousarray(s[:, nv:])
+            base_hid = self.b[nv:][None, :] + clamped_vis_spins @ j_sym[:nv, nv:]
+            j_hh_rows = [np.ascontiguousarray(j_sym[nv + idx, nv:]) for idx in range(self.n_hidden)]
+            for sw in range(sweeps):
+                u_sw = u_all[sw]
+                for local_idx, i in enumerate(site_list):
+                    np.matmul(s_hid, j_hh_rows[local_idx], out=h_buf)
+                    h_buf += base_hid[:, local_idx]
+                    terms = diag_terms_by_site[i]
+                    if terms:
+                        s[:, nv:] = s_hid
+                        for coeff, others in terms:
+                            if others.size == 0:
+                                h_buf -= coeff
+                            elif others.size == 1:
+                                h_buf -= coeff * s[:, others[0]]
+                            else:
+                                h_buf -= coeff * np.prod(s[:, others], axis=1)
+                    g_i = g_list[i]
+                    if g_i > 1e-15:
+                        np.hypot(h_buf, g_i, out=eff_buf)
+                        np.multiply(eff_buf, beta, out=p_buf)
+                        np.tanh(p_buf, out=p_buf)
+                        np.divide(h_buf, eff_buf, out=eff_buf)
+                        p_buf *= eff_buf
+                        p_buf += 1.0
+                        p_buf *= 0.5
+                    elif g_i == 0.0:
+                        np.multiply(h_buf, beta, out=p_buf)
+                        np.tanh(p_buf, out=p_buf)
+                        p_buf += 1.0
+                        p_buf *= 0.5
+                    else:
+                        np.hypot(h_buf, g_i, out=eff_buf)
+                        safe_eff = np.where(eff_buf > 1e-15, eff_buf, 1.0)
+                        mag_z = np.where(
+                            eff_buf > 1e-15, (h_buf / safe_eff) * np.tanh(beta * eff_buf), 0.0
+                        )
+                        np.clip(0.5 * (1.0 + mag_z), 0.0, 1.0, out=p_buf)
+                    s_hid[:, local_idx] = np.where(u_sw[local_idx] < p_buf, 1.0, -1.0)
+            s[:, nv:] = s_hid
+            return s
+
+        j_rows = [j_sym[i] for i in range(self.n_qubits)]
+        for sw in range(sweeps):
+            u_sw = u_all[sw]
+            for local_idx, i in enumerate(site_list):
+                np.matmul(s, j_rows[i], out=h_buf)
+                h_buf += b_list[i]
+                terms = diag_terms_by_site[i]
+                if terms:
+                    for coeff, others in terms:
+                        if others.size == 0:
+                            h_buf -= coeff
+                        elif others.size == 1:
+                            h_buf -= coeff * s[:, others[0]]
+                        else:
+                            h_buf -= coeff * np.prod(s[:, others], axis=1)
+                g_i = g_list[i]
+                if g_i > 1e-15:
+                    np.hypot(h_buf, g_i, out=eff_buf)
+                    np.multiply(eff_buf, beta, out=p_buf)
+                    np.tanh(p_buf, out=p_buf)
+                    np.divide(h_buf, eff_buf, out=eff_buf)
+                    p_buf *= eff_buf
+                    p_buf += 1.0
+                    p_buf *= 0.5
+                elif g_i == 0.0:
+                    np.multiply(h_buf, beta, out=p_buf)
+                    np.tanh(p_buf, out=p_buf)
+                    p_buf += 1.0
+                    p_buf *= 0.5
+                else:
+                    np.hypot(h_buf, g_i, out=eff_buf)
+                    safe_eff = np.where(eff_buf > 1e-15, eff_buf, 1.0)
+                    mag_z = np.where(
+                        eff_buf > 1e-15, (h_buf / safe_eff) * np.tanh(beta * eff_buf), 0.0
+                    )
+                    np.clip(0.5 * (1.0 + mag_z), 0.0, 1.0, out=p_buf)
+                s[:, i] = np.where(u_sw[local_idx] < p_buf, 1.0, -1.0)
         return s
 
     def _sample_gibbs_large_n(self, n_samples: int, n_sweeps: int | None = None) -> np.ndarray:
@@ -366,8 +634,7 @@ class QuantumBoltzmannMachine:
         if self.n_qubits > self._exact_threshold:
             full_samples = self._sample_gibbs_large_n(n_samples)
             return full_samples[:, : self.n_visible]
-        _, eigvecs, weights, _ = self.exact_gibbs_state()
-        probs = self._visible_probs_from_eig(eigvecs, weights)
+        probs, _ = self._exact_visible_probs_and_log_z()
         idx = self.rng.choice(1 << self.n_visible, size=n_samples, p=probs)
         shifts = np.arange(self.n_visible - 1, -1, -1, dtype=np.int64)
         return ((idx[:, None] >> shifts[None, :]) & 1).astype(np.uint8)
@@ -482,6 +749,14 @@ class QuantumBoltzmannMachine:
         if self.n_qubits > self._exact_threshold:
             return self._fit_tpq_large_n(data, epochs=epochs, lr=lr, l2_reg=l2_reg)
 
+        self._ensure_exact_ops()
+        assert (
+            self._rows is not None
+            and self._z_mat is not None
+            and self._x_masks is not None
+            and self._custom_paulis is not None
+        )
+
         bit_weights = 1 << np.arange(self.n_visible - 1, -1, -1, dtype=np.int64)
         data_idx = data @ bit_weights
         n_vis_states = 1 << self.n_visible
@@ -489,70 +764,136 @@ class QuantumBoltzmannMachine:
             data.shape[0]
         )
         active_vis = np.flatnonzero(p_data > 0.0)
-
         n_hid_states = 1 << self.n_hidden
+        rows = self._rows
+        Z = self._z_mat
+        x_masks = self._x_masks
+        custom_paulis = self._custom_paulis
+        n_custom = len(custom_paulis)
 
-        assert (
-            self._z_ops is not None
-            and self._x_ops is not None
-            and self._zz_ops is not None
-            and self._custom_ops is not None
-        )
+        # Indices of rows in computational basis belonging to active_vis
+        if self.n_hidden == 0:
+            active_comp_rows = active_vis.astype(np.intp)
+        else:
+            active_comp_rows = (
+                (
+                    active_vis[:, None] * n_hid_states
+                    + np.arange(n_hid_states, dtype=np.int64)[None, :]
+                )
+                .reshape(-1)
+                .astype(np.intp)
+            )
+
         loss_history: list[float] = []
         last_probs = np.full(n_vis_states, 1.0 / n_vis_states, dtype=np.float64)
         last_fe = 0.0
 
         for _ in range(epochs):
-            eigvals, eigvecs, weights, log_Z = self.exact_gibbs_state()
-            last_fe = -log_Z / self.beta
-            last_probs = self._visible_probs_from_eig(eigvecs, weights)
-            loss = float(
-                -np.sum(p_data[active_vis] * np.log(np.maximum(last_probs[active_vis], 1e-15)))
-            )
-            loss_history.append(loss)
+            if self._is_diagonal_hamiltonian():
+                diag = self._diagonal_energies()
+                e_min = float(np.min(diag))
+                shifted = -self.beta * (diag - e_min)
+                log_sum = float(logsumexp(shifted))
+                log_Z = -self.beta * e_min + log_sum
+                last_fe = -log_Z / self.beta
+                exp_shifted_comp = np.exp(shifted)
+                rho_diag = np.exp(shifted - log_sum)
+                if self.n_hidden == 0:
+                    unnorm_vis = exp_shifted_comp
+                    last_probs = rho_diag
+                else:
+                    unnorm_vis = exp_shifted_comp.reshape(n_vis_states, n_hid_states).sum(axis=1)
+                    last_probs = rho_diag.reshape(n_vis_states, n_hid_states).sum(axis=1)
+                last_probs = np.maximum(last_probs, 0.0)
+                last_probs = last_probs / float(np.sum(last_probs))
+                loss = float(
+                    -np.sum(p_data[active_vis] * np.log(np.maximum(last_probs[active_vis], 1e-15)))
+                )
+                loss_history.append(loss)
 
-            K = self._duhamel_kernel(eigvals)
-            e_min = float(eigvals[0])
-            exp_shifted = np.exp(-self.beta * (eigvals - e_min))
+                d_vis = np.zeros(n_vis_states, dtype=np.float64)
+                d_vis[active_vis] = p_data[active_vis] / np.maximum(unnorm_vis[active_vis], 1e-30)
+                d_clamped = d_vis if self.n_hidden == 0 else np.repeat(d_vis, n_hid_states)
+                g_diag = d_clamped * exp_shifted_comp - rho_diag
 
-            # Precompute visible projector diagonals in eigenbasis: Proj_v = V_v^dag V_v
-            # where V_v = eigvecs[v*n_hid : (v+1)*n_hid, :]
-            proj_eig: dict[int, np.ndarray] = {}
-            proj_den: dict[int, float] = {}
-            for v_id in active_vis:
-                sl = slice(int(v_id) * n_hid_states, (int(v_id) + 1) * n_hid_states)
-                V_v = eigvecs[sl, :]
-                P_v = V_v.conj().T @ V_v
-                proj_eig[int(v_id)] = P_v
-                proj_den[int(v_id)] = max(float(np.real(np.sum(np.diag(P_v) * exp_shifted))), 1e-30)
+                grad_b = -self.beta * (g_diag @ Z)
+                grad_g = np.zeros(self.n_qubits, dtype=np.float64)
+                grad_J = -self.beta * np.triu((Z.T * g_diag[None, :]) @ Z, k=1)
+                grad_w = np.zeros(n_custom, dtype=np.float64)
+                for k, (x_mask, phase, _) in enumerate(custom_paulis):
+                    if x_mask == 0:
+                        grad_w[k] = self.beta * float(np.dot(g_diag, np.real(phase)))
+            else:
+                eigvals, eigvecs, weights, log_Z = self.exact_gibbs_state()
+                last_fe = -log_Z / self.beta
+                is_real_eig = np.isrealobj(eigvecs)
+                if is_real_eig:
+                    abs_sq = eigvecs * eigvecs
+                else:
+                    abs_sq = eigvecs.real * eigvecs.real + eigvecs.imag * eigvecs.imag
 
-            def _grad_for_deriv(
-                H_prime: np.ndarray,
-                eigvecs=eigvecs,
-                weights=weights,
-                K=K,
-                proj_eig=proj_eig,
-                proj_den=proj_den,
-            ) -> float:
-                Hp_eig = eigvecs.conj().T @ H_prime @ eigvecs
-                model_exp = float(np.real(np.sum(np.diag(Hp_eig) * weights)))
-                Hp_K = Hp_eig * K
-                clamped_exp = 0.0
-                for v_id in active_vis:
-                    num = float(np.real(np.sum(proj_eig[int(v_id)].T * Hp_K)))
-                    clamped_exp += float(p_data[v_id]) * (num / proj_den[int(v_id)])
-                return self.beta * (clamped_exp - model_exp)
+                rho_diag = abs_sq @ weights
+                if self.n_hidden == 0:
+                    last_probs = rho_diag
+                else:
+                    last_probs = rho_diag.reshape(n_vis_states, n_hid_states).sum(axis=1)
+                last_probs = np.maximum(last_probs, 0.0)
+                last_probs = last_probs / float(np.sum(last_probs))
+                loss = float(
+                    -np.sum(p_data[active_vis] * np.log(np.maximum(last_probs[active_vis], 1e-15)))
+                )
+                loss_history.append(loss)
 
-            grad_b = np.array(
-                [_grad_for_deriv(-self._z_ops[i]) for i in range(self.n_qubits)], dtype=np.float64
-            )
-            grad_g = np.array(
-                [_grad_for_deriv(-self._x_ops[i]) for i in range(self.n_qubits)], dtype=np.float64
-            )
-            grad_J = np.zeros_like(self.J)
-            for i, j, zz in self._zz_ops:
-                grad_J[i, j] = _grad_for_deriv(-zz)
-            grad_w = np.array([_grad_for_deriv(op) for op in self._custom_ops], dtype=np.float64)
+                K = self._duhamel_kernel(eigvals)
+                e_min = float(eigvals[0])
+                exp_shifted = np.exp(-self.beta * (eigvals - e_min))
+
+                # Unnormalized visible weights Z_v = Tr(Lambda_v exp(-beta (H - e_min)))
+                unnorm_rho = abs_sq @ exp_shifted
+                if self.n_hidden == 0:
+                    unnorm_vis = unnorm_rho
+                else:
+                    unnorm_vis = unnorm_rho.reshape(n_vis_states, n_hid_states).sum(axis=1)
+
+                d_active_vis = p_data[active_vis] / np.maximum(unnorm_vis[active_vis], 1e-30)
+                d_active = (
+                    d_active_vis if self.n_hidden == 0 else np.repeat(d_active_vis, n_hid_states)
+                )
+
+                # Factorized Duhamel gradient matrix:
+                # A_eig = sum_v (p_data[v] / proj_den[v]) * V_v^dag V_v
+                # G_comp = U @ ((A_eig * K) - diag(weights)) @ U^dag
+                U_act = eigvecs[active_comp_rows, :]
+                if is_real_eig:
+                    A_eig = (U_act.T * d_active[None, :]) @ U_act
+                    G_eig = A_eig * K
+                    G_eig[rows, rows] -= weights
+                    G_comp = (eigvecs @ G_eig) @ eigvecs.T
+                    g_diag = np.diag(G_comp)
+                else:
+                    A_eig = (U_act.conj().T * d_active[None, :]) @ U_act
+                    G_eig = A_eig * K
+                    G_eig[rows, rows] -= weights
+                    G_comp = (eigvecs @ G_eig) @ eigvecs.conj().T
+                    g_diag = np.real(np.diag(G_comp))
+
+                grad_b = -self.beta * (g_diag @ Z)
+                grad_J = -self.beta * np.triu((Z.T * g_diag[None, :]) @ Z, k=1)
+                grad_g = np.empty(self.n_qubits, dtype=np.float64)
+                for i in range(self.n_qubits):
+                    grad_g[i] = -self.beta * float(
+                        np.real(np.sum(G_comp[rows, rows ^ int(x_masks[i])]))
+                    )
+                grad_w = np.empty(n_custom, dtype=np.float64)
+                for k, (x_mask, phase, is_real_p) in enumerate(custom_paulis):
+                    if x_mask == 0:
+                        grad_w[k] = self.beta * float(np.dot(g_diag, np.real(phase)))
+                    else:
+                        vals = G_comp[rows, rows ^ x_mask]
+                        if is_real_p:
+                            grad_w[k] = self.beta * float(np.real(np.dot(vals, phase)))
+                        else:
+                            grad_w[k] = self.beta * float(np.real(np.vdot(phase, vals)))
 
             if l2_reg > 0.0:
                 grad_b += l2_reg * self.b
@@ -573,9 +914,8 @@ class QuantumBoltzmannMachine:
             self.w -= lr * scale * grad_w
 
         # Final evaluation
-        eigvals, eigvecs, weights, log_Z = self.exact_gibbs_state()
+        last_probs, log_Z = self._exact_visible_probs_and_log_z()
         last_fe = -log_Z / self.beta
-        last_probs = self._visible_probs_from_eig(eigvecs, weights)
         kl = float(
             np.sum(
                 p_data[active_vis]
@@ -636,49 +976,50 @@ def quantum_score_matching_loss(
         raise ValidationError(f"seed must be None or a non-negative integer; got {seed!r}.")
     n_noise = int(n_noise)
 
-    torch = _lazy_torch()
-    if torch is not None and isinstance(x, torch.Tensor):
-        if not x.is_floating_point():
-            raise ValidationError("x must be a floating-point tensor.")
-        if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
-            raise ValidationError("x must be a non-empty 2D tensor of shape (B >= 1, d >= 1).")
-        is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
-        if not torch.jit.is_tracing() and not is_compiling:
-            if not bool(torch.isfinite(x).all().item()):
-                raise ValidationError("x contains NaN or Inf.")
-        b, d = x.shape
-        gen = None
-        if seed is not None:
-            gen = torch.Generator(device=x.device)
-            gen.manual_seed(int(seed))
-        eps = torch.randn((b, n_noise, d), device=x.device, dtype=x.dtype, generator=gen)
-        x_tilde = (x.unsqueeze(1) + sigma * eps).reshape(b * n_noise, d).requires_grad_(True)
-        energies = energy_fn(x_tilde).sum()
-        grad_e = torch.autograd.grad(energies, x_tilde, create_graph=True)[0]
-        target_score = -(eps.reshape(b * n_noise, d) / sigma)
-        model_score = -grad_e
-        return 0.5 * torch.mean(torch.sum((model_score - target_score) ** 2, dim=-1))
+    if not isinstance(x, (np.ndarray, list, tuple)):
+        torch = _lazy_torch()
+        if torch is not None and isinstance(x, torch.Tensor):
+            if not x.is_floating_point():
+                raise ValidationError("x must be a floating-point tensor.")
+            if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
+                raise ValidationError("x must be a non-empty 2D tensor of shape (B >= 1, d >= 1).")
+            is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
+            if not torch.jit.is_tracing() and not is_compiling:
+                if not bool(torch.isfinite(x).all().item()):
+                    raise ValidationError("x contains NaN or Inf.")
+            b, d = x.shape
+            gen = None
+            if seed is not None:
+                gen = torch.Generator(device=x.device)
+                gen.manual_seed(int(seed))
+            eps = torch.randn((b, n_noise, d), device=x.device, dtype=x.dtype, generator=gen)
+            x_tilde = (x.unsqueeze(1) + sigma * eps).reshape(b * n_noise, d).requires_grad_(True)
+            energies = energy_fn(x_tilde).sum()
+            grad_e = torch.autograd.grad(energies, x_tilde, create_graph=True)[0]
+            target_score = -(eps.reshape(b * n_noise, d) / sigma)
+            model_score = -grad_e
+            return 0.5 * torch.mean(torch.sum((model_score - target_score) ** 2, dim=-1))
 
-    jax, jnp = _lazy_jax()
-    if jax is not None and isinstance(x, (jax.Array, jax.core.Tracer)):
-        if not jnp.issubdtype(x.dtype, jnp.floating):
-            raise ValidationError("x must be a floating-point array.")
-        if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
-            raise ValidationError("x must be a non-empty 2D array of shape (B >= 1, d >= 1).")
-        if not isinstance(x, jax.core.Tracer):
-            if not bool(jnp.all(jnp.isfinite(x))):
-                raise ValidationError("x contains NaN or Inf.")
-        b, d = x.shape
-        key = jax.random.PRNGKey(0 if seed is None else int(seed))
-        eps = jax.random.normal(key, (b, n_noise, d), dtype=x.dtype)
-        x_tilde = (x[:, None, :] + jnp.asarray(sigma, dtype=x.dtype) * eps).reshape(
-            (b * n_noise, d)
-        )
-        grad_e = jax.grad(lambda z: jnp.sum(energy_fn(z)))(x_tilde)
-        compute_dtype = jnp.result_type(grad_e.dtype, jnp.float32)
-        target_score = -(eps.reshape((b * n_noise, d)).astype(compute_dtype) / float(sigma))
-        model_score = -grad_e.astype(compute_dtype)
-        return 0.5 * jnp.mean(jnp.sum((model_score - target_score) ** 2, axis=-1))
+        jax, jnp = _lazy_jax()
+        if jax is not None and isinstance(x, (jax.Array, jax.core.Tracer)):
+            if not jnp.issubdtype(x.dtype, jnp.floating):
+                raise ValidationError("x must be a floating-point array.")
+            if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
+                raise ValidationError("x must be a non-empty 2D array of shape (B >= 1, d >= 1).")
+            if not isinstance(x, jax.core.Tracer):
+                if not bool(jnp.all(jnp.isfinite(x))):
+                    raise ValidationError("x contains NaN or Inf.")
+            b, d = x.shape
+            key = jax.random.PRNGKey(0 if seed is None else int(seed))
+            eps = jax.random.normal(key, (b, n_noise, d), dtype=x.dtype)
+            x_tilde = (x[:, None, :] + jnp.asarray(sigma, dtype=x.dtype) * eps).reshape(
+                (b * n_noise, d)
+            )
+            grad_e = jax.grad(lambda z: jnp.sum(energy_fn(z)))(x_tilde)
+            compute_dtype = jnp.result_type(grad_e.dtype, jnp.float32)
+            target_score = -(eps.reshape((b * n_noise, d)).astype(compute_dtype) / float(sigma))
+            model_score = -grad_e.astype(compute_dtype)
+            return 0.5 * jnp.mean(jnp.sum((model_score - target_score) ** 2, axis=-1))
 
     raw_x = np.asarray(x)
     if raw_x.dtype == bool or np.issubdtype(raw_x.dtype, np.bool_):
@@ -690,20 +1031,14 @@ def quantum_score_matching_loss(
         raise ValidationError("x contains NaN or Inf.")
     rng = np.random.default_rng(seed)
     b, d = x_arr.shape
+    m = b * n_noise
     eps = rng.normal(0.0, 1.0, size=(b, n_noise, d))
-    x_tilde = (x_arr[:, None, :] + sigma * eps).reshape(b * n_noise, d)
+    x_tilde = (x_arr[:, None, :] + sigma * eps).reshape(m, d)
 
-    grad_e = np.empty_like(x_tilde)
     h = min(fd_eps, 0.1 * sigma)
-    for j in range(d):
-        step = np.zeros_like(x_tilde)
-        step[:, j] = h
-        grad_e[:, j] = (
-            np.asarray(energy_fn(x_tilde + step), dtype=np.float64).reshape(-1)
-            - np.asarray(energy_fn(x_tilde - step), dtype=np.float64).reshape(-1)
-        ) / (2.0 * h)
+    grad_e = _fd_grad_loop(energy_fn, x_tilde, h)
 
-    target_score = -(eps.reshape(b * n_noise, d) / sigma)
+    target_score = -(eps.reshape(m, d) / sigma)
     model_score = -grad_e
     return float(0.5 * np.mean(np.sum((model_score - target_score) ** 2, axis=-1)))
 

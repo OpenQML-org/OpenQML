@@ -28,18 +28,17 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 
 import numpy as np
 
 from ..errors import ValidationError, dependency_error
 from ..ir.core import Circuit, CircuitBuilder
-from ..sim.dense import statevector
 from .quantum_risk import (
     _append_grover_rudolph,
     _append_ucry,
     build_distribution_circuit,
-    build_payoff_circuit,
 )
 from .rough_vol_iqae import IterativeQuantumAmplitudeEstimator, _norm_cdf
 
@@ -88,19 +87,143 @@ OptionKind = Literal["european_call", "european_put", "digital_call"]
 BasketKind = Literal["basket_call", "basket_put", "best_of_call", "worst_of_call"]
 
 
-def _discretized_normal_grid(num_qubits: int, z_max: float = 4.0) -> tuple[np.ndarray, np.ndarray]:
+_NDTR_FN = None
+_NDTRI_FN = None
+_SOLVE_BANDED_FN = None
+_NCX2_CDF_FN = None
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_INV_SQRT2PI = 1.0 / math.sqrt(2.0 * math.pi)
+
+
+def _get_ndtr():
+    global _NDTR_FN
+    if _NDTR_FN is None:
+        try:
+            from scipy.special import ndtr
+
+            _NDTR_FN = ndtr
+        except ImportError:
+            _NDTR_FN = np.vectorize(_norm_cdf, otypes=[np.float64])
+    return _NDTR_FN
+
+
+def _get_ndtri():
+    global _NDTRI_FN
+    if _NDTRI_FN is None:
+        try:
+            from scipy.special import ndtri
+
+            _NDTRI_FN = ndtri
+        except ImportError:
+            _NDTRI_FN = False
+    return _NDTRI_FN if _NDTRI_FN is not False else None
+
+
+def _get_solve_banded():
+    global _SOLVE_BANDED_FN
+    if _SOLVE_BANDED_FN is None:
+        try:
+            from scipy.linalg import solve_banded
+
+            _SOLVE_BANDED_FN = solve_banded
+        except ImportError:
+            _SOLVE_BANDED_FN = False
+    return _SOLVE_BANDED_FN if _SOLVE_BANDED_FN is not False else None
+
+
+def _get_ncx2_cdf():
+    global _NCX2_CDF_FN
+    if _NCX2_CDF_FN is None:
+        from scipy.stats import ncx2
+
+        _NCX2_CDF_FN = ncx2.cdf
+    return _NCX2_CDF_FN
+
+
+def _norm_cdf_vec(x: np.ndarray) -> np.ndarray:
+    return np.asarray(_get_ndtr()(x), dtype=np.float64)
+
+
+def _norm_ppf_scalar(p: float) -> float:
+    ndtri_fn = _get_ndtri()
+    if ndtri_fn is not None:
+        return float(ndtri_fn(p))
+    lo, hi = -8.5, 8.5
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        if _norm_cdf(mid) < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+@lru_cache(maxsize=64)
+def _discretized_normal_grid_cached(num_qubits: int, z_max: float) -> tuple[np.ndarray, np.ndarray]:
     num_bins = 1 << num_qubits
     z_grid = np.linspace(-z_max, z_max, num_bins, dtype=np.float64)
-    dz = z_grid[1] - z_grid[0] if num_bins > 1 else 2.0 * z_max
-    probs = np.empty(num_bins, dtype=np.float64)
-    for i, z in enumerate(z_grid):
-        left = -math.inf if i == 0 else z - 0.5 * dz
-        right = math.inf if i == num_bins - 1 else z + 0.5 * dz
-        p_r = 1.0 if math.isinf(right) else _norm_cdf(right)
-        p_l = 0.0 if math.isinf(left) else _norm_cdf(left)
-        probs[i] = max(p_r - p_l, 0.0)
-    probs /= float(np.sum(probs))
+    if num_bins == 1:
+        probs = np.array([1.0], dtype=np.float64)
+    else:
+        dz = float(z_grid[1] - z_grid[0])
+        inner_edges = z_grid[:-1] + 0.5 * dz
+        cdf_inner = _norm_cdf_vec(inner_edges)
+        probs = np.empty(num_bins, dtype=np.float64)
+        probs[0] = max(float(cdf_inner[0]), 0.0)
+        if num_bins > 2:
+            probs[1:-1] = np.maximum(np.diff(cdf_inner), 0.0)
+        probs[-1] = max(1.0 - float(cdf_inner[-1]), 0.0)
+        probs /= float(np.sum(probs))
+    z_grid.flags.writeable = False
+    probs.flags.writeable = False
     return z_grid, probs
+
+
+def _discretized_normal_grid(num_qubits: int, z_max: float = 4.0) -> tuple[np.ndarray, np.ndarray]:
+    z_grid, probs = _discretized_normal_grid_cached(int(num_qubits), float(z_max))
+    return z_grid.copy(), probs.copy()
+
+
+@lru_cache(maxsize=64)
+def _discretized_normal_midgrid_cached(
+    num_qubits: int, z_max: float
+) -> tuple[np.ndarray, np.ndarray]:
+    n_bins = 1 << num_qubits
+    edges = np.linspace(-z_max, z_max, n_bins + 1, dtype=np.float64)
+    z_mid = 0.5 * (edges[:-1] + edges[1:])
+    cdf = _norm_cdf_vec(edges)
+    probs = np.maximum(np.diff(cdf), 0.0)
+    probs /= float(np.sum(probs))
+    z_mid.flags.writeable = False
+    probs.flags.writeable = False
+    return z_mid, probs
+
+
+@lru_cache(maxsize=16)
+def _leggauss_cached(n_quad: int) -> tuple[np.ndarray, np.ndarray]:
+    nodes, weights = np.polynomial.legendre.leggauss(n_quad)
+    nodes.flags.writeable = False
+    weights.flags.writeable = False
+    return nodes, weights
+
+
+def _estimate_iqae_amplitude(
+    probs: np.ndarray,
+    payoff_norm: np.ndarray,
+    *,
+    epsilon: float,
+    alpha: float,
+    shots_per_round: int,
+    seed: int | None,
+):
+    p0 = float(np.clip(np.dot(probs, np.clip(payoff_norm, 0.0, 1.0)), 0.0, 1.0))
+    iqae = IterativeQuantumAmplitudeEstimator(
+        epsilon=epsilon,
+        alpha=alpha,
+        shots_per_round=shots_per_round,
+        seed=seed,
+    )
+    return iqae.estimate(p0)
 
 
 def _validate_pos(val: float, name: str) -> float:
@@ -235,15 +358,15 @@ class QuantumGreeksEstimator:
         self.seed = seed
 
     def _run_iqae(self, probs: np.ndarray, payoff_norm: np.ndarray, call_idx: int):
-        circ = build_payoff_circuit(probs, payoff_norm)
         est_seed = None if self.seed is None else self.seed + call_idx * 1009
-        iqae = IterativeQuantumAmplitudeEstimator(
+        return _estimate_iqae_amplitude(
+            probs,
+            payoff_norm,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=est_seed,
         )
-        return iqae.estimate(circ, objective_qubit=circ.num_qubits - 1)
 
     def _estimate_signed_expectation(
         self, probs: np.ndarray, values: np.ndarray, call_idx: int
@@ -280,20 +403,16 @@ class QuantumGreeksEstimator:
         """Estimate option Price, Delta, Gamma, and Vega via native {RY, CX} IQAE circuits."""
         if not isinstance(spec, QuantumOptionSpec):
             raise ValidationError("spec must be a QuantumOptionSpec instance.")
-        _, s_grid, probs, z_grid = build_lognormal_circuit(
-            spec.spot,
-            spec.maturity,
-            spec.rate,
-            spec.sigma,
-            num_qubits=self.num_qubits,
-            dividend_yield=spec.dividend_yield,
-            z_max=self.z_max,
-        )
+        z_grid, probs = _discretized_normal_grid_cached(self.num_qubits, self.z_max)
         disc = math.exp(-spec.rate * spec.maturity)
         sqrt_t = math.sqrt(spec.maturity)
         vol = spec.sigma
         s0 = spec.spot
         k = spec.strike
+        s_grid = s0 * np.exp(
+            (spec.rate - spec.dividend_yield - 0.5 * vol * vol) * spec.maturity
+            + vol * sqrt_t * z_grid
+        )
 
         if spec.option_type == "european_call":
             payoff = np.maximum(s_grid - k, 0.0)
@@ -413,6 +532,25 @@ class QuantumBasketPricer:
         self.shots_per_round = int(shots_per_round)
         self.seed = seed
 
+    def _correlated_bivariate_probs(self, rho: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        m = self.qubits_per_asset
+        n_states = 1 << m
+        z_grid, p_z1 = _discretized_normal_grid_cached(m, self.z_max)
+        dz = float(z_grid[1] - z_grid[0])
+        inv_cond_std = 1.0 / math.sqrt(max(1.0 - rho * rho, 1e-12))
+
+        inner_edges = z_grid[:-1] + 0.5 * dz
+        mu2 = rho * z_grid[:, None]
+        cdf_inner = _norm_cdf_vec((inner_edges[None, :] - mu2) * inv_cond_std)
+
+        cond_probs = np.empty((n_states, n_states), dtype=np.float64)
+        cond_probs[:, 0] = np.maximum(cdf_inner[:, 0], 0.0)
+        if n_states > 2:
+            cond_probs[:, 1:-1] = np.maximum(np.diff(cdf_inner, axis=1), 0.0)
+        cond_probs[:, -1] = np.maximum(1.0 - cdf_inner[:, -1], 0.0)
+        cond_probs /= np.sum(cond_probs, axis=1, keepdims=True)
+        return z_grid, p_z1, cond_probs
+
     def build_correlated_circuit(
         self, correlation: float
     ) -> tuple[Circuit, np.ndarray, np.ndarray]:
@@ -428,46 +566,31 @@ class QuantumBasketPricer:
 
         m = self.qubits_per_asset
         n_states = 1 << m
-        z_grid, p_z1 = _discretized_normal_grid(m, z_max=self.z_max)
-        dz = z_grid[1] - z_grid[0]
-        cond_std = math.sqrt(max(1.0 - rho * rho, 1e-12))
-
-        # Build exact conditional probability matrix P(Z2 = j | Z1 = i) of shape (2^m, 2^m)
-        cond_probs = np.empty((n_states, n_states), dtype=np.float64)
-        for i, z1 in enumerate(z_grid):
-            mu2 = rho * float(z1)
-            for j, z2 in enumerate(z_grid):
-                left = -math.inf if j == 0 else (float(z2) - 0.5 * dz - mu2) / cond_std
-                right = math.inf if j == n_states - 1 else (float(z2) + 0.5 * dz - mu2) / cond_std
-                p_r = 1.0 if math.isinf(right) else _norm_cdf(right)
-                p_l = 0.0 if math.isinf(left) else _norm_cdf(left)
-                cond_probs[i, j] = max(p_r - p_l, 0.0)
-            cond_probs[i] /= float(np.sum(cond_probs[i]))
+        z_grid, p_z1, cond_probs = self._correlated_bivariate_probs(rho)
 
         builder = CircuitBuilder(2 * m)
         _append_grover_rudolph(builder, p_z1, m)
 
         # Conditional Grover-Rudolph on register 2 conditioned on register 1 + prior bits of
         # register 2
+        base_controls = list(range(m))
         for level in range(m):
             num_blocks = 1 << level
             block_size = 1 << (m - level)
             half = block_size >> 1
-            # Controls are all m qubits of Z1 plus the first `level` qubits of Z2
-            controls = list(range(m)) + [m + b for b in range(level)]
-            angles = np.zeros(n_states * num_blocks, dtype=np.float64)
-            for i in range(n_states):
-                reshaped = cond_probs[i].reshape(num_blocks, 2, half)
-                p_left = np.sum(reshaped[:, 0, :], axis=1)
-                p_right = np.sum(reshaped[:, 1, :], axis=1)
-                p_tot = p_left + p_right
-                for blk in range(num_blocks):
-                    if p_tot[blk] > 1e-30:
-                        ratio = min(1.0, max(0.0, float(p_right[blk] / p_tot[blk])))
-                        angles[i * num_blocks + blk] = 2.0 * math.asin(math.sqrt(ratio))
+            controls = base_controls + [m + b for b in range(level)]
+            reshaped = cond_probs.reshape(n_states, num_blocks, 2, half)
+            p_left = np.sum(reshaped[:, :, 0, :], axis=2)
+            p_right = np.sum(reshaped[:, :, 1, :], axis=2)
+            p_tot = p_left + p_right
+            ratio = np.zeros_like(p_tot)
+            mask = p_tot > 1e-30
+            ratio[mask] = np.clip(p_right[mask] / p_tot[mask], 0.0, 1.0)
+            angles = (2.0 * np.arcsin(np.sqrt(ratio))).reshape(-1)
             _append_ucry(builder, controls, m + level, angles)
 
-        return builder.build(), z_grid, z_grid
+        z_out = z_grid.copy()
+        return builder.build(), z_out, z_out
 
     def price(
         self,
@@ -494,25 +617,28 @@ class QuantumBasketPricer:
         if payoff_type not in ("basket_call", "basket_put", "best_of_call", "worst_of_call"):
             raise ValidationError(f"Unsupported payoff_type {payoff_type!r}.")
 
-        circ, z1_grid, z2_grid = self.build_correlated_circuit(correlation)
-        sv = np.asarray(statevector(circ), dtype=np.complex128)
-        probs = np.abs(sv) ** 2
+        rho = _validate_finite(correlation, "correlation")
+        if not (-0.99 < rho < 0.99):
+            raise ValidationError(f"correlation must lie strictly in (-0.99, 0.99); got {rho!r}.")
+
+        z_grid, p_z1, cond_probs = self._correlated_bivariate_probs(rho)
+        probs = (p_z1[:, None] * cond_probs).reshape(-1)
         probs /= float(np.sum(probs))
 
         sqrt_t = math.sqrt(t)
-        s1 = s1_0 * np.exp((r - 0.5 * v1 * v1) * t + v1 * sqrt_t * z1_grid)
-        s2 = s2_0 * np.exp((r - 0.5 * v2 * v2) * t + v2 * sqrt_t * z2_grid)
-        s1_2d, s2_2d = np.meshgrid(s1, s2, indexing="ij")
+        s1 = s1_0 * np.exp((r - 0.5 * v1 * v1) * t + v1 * sqrt_t * z_grid)
+        s2 = s2_0 * np.exp((r - 0.5 * v2 * v2) * t + v2 * sqrt_t * z_grid)
 
         if payoff_type == "basket_call":
-            payoff = np.maximum(w1 * s1_2d + w2 * s2_2d - k, 0.0).reshape(-1)
+            payoff = np.maximum(w1 * s1[:, None] + w2 * s2[None, :] - k, 0.0).reshape(-1)
         elif payoff_type == "basket_put":
-            payoff = np.maximum(k - (w1 * s1_2d + w2 * s2_2d), 0.0).reshape(-1)
+            payoff = np.maximum(k - (w1 * s1[:, None] + w2 * s2[None, :]), 0.0).reshape(-1)
         elif payoff_type == "best_of_call":
-            payoff = np.maximum(np.maximum(s1_2d, s2_2d) - k, 0.0).reshape(-1)
+            payoff = np.maximum(np.maximum(s1[:, None], s2[None, :]) - k, 0.0).reshape(-1)
         else:
-            payoff = np.maximum(np.minimum(s1_2d, s2_2d) - k, 0.0).reshape(-1)
+            payoff = np.maximum(np.minimum(s1[:, None], s2[None, :]) - k, 0.0).reshape(-1)
 
+        total_qubits = 2 * self.qubits_per_asset + 1
         disc = math.exp(-r * t)
         p_max = float(np.max(payoff))
         if p_max <= 1e-15:
@@ -520,21 +646,21 @@ class QuantumBasketPricer:
                 price=0.0,
                 price_interval=(0.0, 0.0),
                 payoff_type=payoff_type,
-                correlation=float(correlation),
+                correlation=float(rho),
                 oracle_queries=0,
                 classical_queries_bound=0,
                 quantum_speedup_ratio=1.0,
-                num_qubits=circ.num_qubits + 1,
+                num_qubits=total_qubits,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumBasketResult(
             price=float(scale * res.amplitude),
@@ -543,11 +669,11 @@ class QuantumBasketPricer:
                 float(scale * res.confidence_interval[1]),
             ),
             payoff_type=payoff_type,
-            correlation=float(correlation),
+            correlation=float(rho),
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=total_qubits,
         )
 
 
@@ -639,7 +765,7 @@ class QuantumBarrierPricer:
             )
 
         m = self.qubits_per_step
-        z_grid, p_step = _discretized_normal_grid(m, z_max=self.z_max)
+        z_grid, p_step = _discretized_normal_grid_cached(m, self.z_max)
         # Joint 2-step independent increment probabilities p(z1, z2) = p(z1) p(z2)
         probs_2d = np.outer(p_step, p_step).reshape(-1)
         probs_2d /= float(np.sum(probs_2d))
@@ -681,14 +807,14 @@ class QuantumBarrierPricer:
                 num_qubits=2 * m + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs_2d, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs_2d,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumBarrierResult(
             price=float(scale * res.amplitude),
@@ -703,7 +829,7 @@ class QuantumBarrierPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=2 * m + 1,
         )
 
 
@@ -779,7 +905,7 @@ class QuantumAsianPricer:
             )
 
         m = self.qubits_per_step
-        z_grid, p_step = _discretized_normal_grid(m, z_max=self.z_max)
+        z_grid, p_step = _discretized_normal_grid_cached(m, self.z_max)
         probs_2d = np.outer(p_step, p_step).reshape(-1)
         probs_2d /= float(np.sum(probs_2d))
 
@@ -815,14 +941,14 @@ class QuantumAsianPricer:
                 num_qubits=2 * m + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs_2d, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs_2d,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumAsianResult(
             price=float(scale * res.amplitude),
@@ -836,7 +962,7 @@ class QuantumAsianPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=2 * m + 1,
         )
 
 
@@ -904,17 +1030,30 @@ class QuantumJumpDiffusionPricer:
         max_jumps: int = 30,
     ) -> float:
         """Exact Merton (1976) infinite-series analytical price."""
-        from .rough_vol_iqae import black_scholes_price
-
         kappa = math.exp(jump_mean + 0.5 * jump_std * jump_std) - 1.0
         lam_p = jump_intensity * (1.0 + kappa)
-        total = 0.0
-        for m in range(max_jumps + 1):
-            w_m = math.exp(-lam_p * maturity) * ((lam_p * maturity) ** m) / math.factorial(m)
-            r_m = rate - jump_intensity * kappa + (m * math.log(1.0 + kappa)) / maturity
-            sig_m = math.sqrt(sigma * sigma + (m * jump_std * jump_std) / maturity)
-            total += w_m * black_scholes_price(spot, strike, maturity, r_m, sig_m, option_type)
-        return float(total)
+        lam_pt = lam_p * maturity
+        n_terms = max_jumps + 1
+        m_arr = np.arange(n_terms, dtype=np.float64)
+        weights = np.empty(n_terms, dtype=np.float64)
+        w = math.exp(-lam_pt)
+        weights[0] = w
+        for m in range(1, n_terms):
+            w *= lam_pt / float(m)
+            weights[m] = w
+
+        log_1pk = math.log(1.0 + kappa)
+        r_m = rate - jump_intensity * kappa + (m_arr * log_1pk) / maturity
+        sig_m = np.sqrt(sigma * sigma + (m_arr * (jump_std * jump_std)) / maturity)
+        sd_m = sig_m * math.sqrt(maturity)
+        d1 = (math.log(spot / strike) + (r_m + 0.5 * sig_m * sig_m) * maturity) / sd_m
+        d2 = d1 - sd_m
+        disc_m = np.exp(-r_m * maturity)
+        if option_type == "european_call":
+            bs_vals = spot * _norm_cdf_vec(d1) - strike * disc_m * _norm_cdf_vec(d2)
+        else:
+            bs_vals = strike * disc_m * _norm_cdf_vec(-d2) - spot * _norm_cdf_vec(-d1)
+        return float(np.dot(weights, bs_vals))
 
     def price(
         self,
@@ -959,15 +1098,23 @@ class QuantumJumpDiffusionPricer:
         x_mid = 0.5 * (edges[:-1] + edges[1:])
 
         # Exact discretized Poisson-mixture CDF differences over bins
-        probs = np.zeros(n_bins, dtype=np.float64)
-        for m in range(self.max_jumps + 1):
-            w_m = math.exp(-lam * t) * ((lam * t) ** m) / math.factorial(m)
-            if w_m < 1e-14:
-                continue
-            mu_m = base_mu + m * mu_j
-            sd_m = math.sqrt(max(vol * vol * t + m * sig_j * sig_j, 1e-12))
-            cdf_edges = np.array([_norm_cdf((e - mu_m) / sd_m) for e in edges], dtype=np.float64)
-            probs += w_m * np.maximum(np.diff(cdf_edges), 0.0)
+        lam_t = lam * t
+        n_terms = self.max_jumps + 1
+        w_all = np.empty(n_terms, dtype=np.float64)
+        w = math.exp(-lam_t)
+        w_all[0] = w
+        for m in range(1, n_terms):
+            w *= lam_t / float(m)
+            w_all[m] = w
+        active_m = np.flatnonzero(w_all >= 1e-14)
+        if active_m.size > 0:
+            m_f = active_m.astype(np.float64)
+            mu_m = base_mu + m_f * mu_j
+            sd_m = np.sqrt(np.maximum(vol * vol * t + m_f * (sig_j * sig_j), 1e-12))
+            cdf_edges = _norm_cdf_vec((edges[None, :] - mu_m[:, None]) / sd_m[:, None])
+            probs = w_all[active_m] @ np.maximum(np.diff(cdf_edges, axis=1), 0.0)
+        else:
+            probs = np.full(n_bins, 1.0 / float(n_bins), dtype=np.float64)
         probs /= float(np.sum(probs))
 
         s_t = s0 * np.exp(x_mid)
@@ -999,14 +1146,14 @@ class QuantumJumpDiffusionPricer:
                 num_qubits=self.num_qubits + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumJumpDiffusionResult(
             price=float(scale * res.amplitude),
@@ -1019,7 +1166,7 @@ class QuantumJumpDiffusionPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_qubits + 1,
         )
 
 
@@ -1117,11 +1264,7 @@ class QuantumLookbackPricer:
 
         dt = 0.5 * t
         n_step = 1 << self.qubits_per_step
-        edges = np.linspace(-self.z_max, self.z_max, n_step + 1, dtype=np.float64)
-        z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf = np.array([_norm_cdf(e) for e in edges], dtype=np.float64)
-        p_step = np.maximum(np.diff(cdf), 0.0)
-        p_step /= float(np.sum(p_step))
+        z_mid, p_step = _discretized_normal_midgrid_cached(self.qubits_per_step, self.z_max)
 
         drift = (r - 0.5 * vol * vol) * dt
         step_sd = vol * math.sqrt(dt)
@@ -1168,14 +1311,14 @@ class QuantumLookbackPricer:
                 num_qubits=2 * self.qubits_per_step + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumLookbackResult(
             price=float(scale * res.amplitude),
@@ -1190,7 +1333,7 @@ class QuantumLookbackPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=2 * self.qubits_per_step + 1,
         )
 
 
@@ -1316,11 +1459,7 @@ class QuantumRainbowPricer:
             raise ValidationError(f"option_type must be one of {valid_types}; got {option_type!r}.")
 
         n_bin = 1 << self.qubits_per_asset
-        edges = np.linspace(-self.z_max, self.z_max, n_bin + 1, dtype=np.float64)
-        z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf = np.array([_norm_cdf(e) for e in edges], dtype=np.float64)
-        p_1d = np.maximum(np.diff(cdf), 0.0)
-        p_1d /= float(np.sum(p_1d))
+        z_mid, p_1d = _discretized_normal_midgrid_cached(self.qubits_per_asset, self.z_max)
 
         z1 = z_mid[:, None]
         z_perp = z_mid[None, :]
@@ -1372,14 +1511,14 @@ class QuantumRainbowPricer:
                 num_qubits=2 * self.qubits_per_asset + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumRainbowResult(
             price=float(scale * res.amplitude),
@@ -1394,7 +1533,7 @@ class QuantumRainbowPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=2 * self.qubits_per_asset + 1,
         )
 
 
@@ -1482,11 +1621,7 @@ class QuantumAutocallablePricer:
 
         dt = 0.5 * t
         n_step = 1 << self.qubits_per_step
-        edges = np.linspace(-self.z_max, self.z_max, n_step + 1, dtype=np.float64)
-        z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf = np.array([_norm_cdf(e) for e in edges], dtype=np.float64)
-        p_step = np.maximum(np.diff(cdf), 0.0)
-        p_step /= float(np.sum(p_step))
+        z_mid, p_step = _discretized_normal_midgrid_cached(self.qubits_per_step, self.z_max)
 
         drift = (r - 0.5 * vol * vol) * dt
         step_sd = vol * math.sqrt(dt)
@@ -1516,14 +1651,14 @@ class QuantumAutocallablePricer:
         knock_in_prob = float(np.sum(probs[ki_hit]))
 
         pv_max = float(np.max(pv))
-        pay_circ = build_payoff_circuit(probs, pv / pv_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            pv / pv_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         return QuantumAutocallableResult(
             price=float(pv_max * res.amplitude),
             price_interval=(
@@ -1537,7 +1672,7 @@ class QuantumAutocallablePricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=2 * self.qubits_per_step + 1,
         )
 
 
@@ -1642,7 +1777,7 @@ class QuantumHestonPricer:
                 f"option_type must be 'european_call' or 'european_put'; got {option_type!r}."
             )
         # Gauss-Legendre quadrature on [0, u_max]
-        nodes, weights = np.polynomial.legendre.leggauss(n_quad)
+        nodes, weights = _leggauss_cached(int(n_quad))
         u = 0.5 * u_max * (nodes + 1.0)
         w = 0.5 * u_max * weights
 
@@ -1811,14 +1946,14 @@ class QuantumHestonPricer:
                 num_qubits=self.num_qubits + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumHestonResult(
             price=float(scale * res.amplitude),
@@ -1832,7 +1967,7 @@ class QuantumHestonPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_qubits + 1,
         )
 
 
@@ -1897,15 +2032,8 @@ class QuantumCreditCVAPricer:
 
     @staticmethod
     def _norm_ppf(p: float) -> float:
-        """Exact standard normal inverse CDF via 64-iteration bisection on _norm_cdf."""
-        lo, hi = -8.5, 8.5
-        for _ in range(64):
-            mid = 0.5 * (lo + hi)
-            if _norm_cdf(mid) < p:
-                lo = mid
-            else:
-                hi = mid
-        return 0.5 * (lo + hi)
+        """Exact standard normal inverse CDF."""
+        return _norm_ppf_scalar(p)
 
     def price(
         self,
@@ -1947,11 +2075,7 @@ class QuantumCreditCVAPricer:
         indep_cva = float(lgd * pd * bs_val)
 
         n_bin = 1 << self.qubits_per_factor
-        edges = np.linspace(-self.z_max, self.z_max, n_bin + 1, dtype=np.float64)
-        z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf = np.array([_norm_cdf(e) for e in edges], dtype=np.float64)
-        p_1d = np.maximum(np.diff(cdf), 0.0)
-        p_1d /= float(np.sum(p_1d))
+        z_mid, p_1d = _discretized_normal_midgrid_cached(self.qubits_per_factor, self.z_max)
 
         z_s = z_mid[:, None]
         z_perp = z_mid[None, :]
@@ -1986,14 +2110,14 @@ class QuantumCreditCVAPricer:
                 num_qubits=2 * self.qubits_per_factor + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumCreditCVAResult(
             cva=float(scale * res.amplitude),
@@ -2008,7 +2132,7 @@ class QuantumCreditCVAPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=2 * self.qubits_per_factor + 1,
         )
 
 
@@ -2132,6 +2256,92 @@ class QuantumSABRPricer:
         return float((alpha / denom) * z_over_x * _positive_hagan_corr(corr_arg))
 
     @staticmethod
+    def _sabr_implied_vol_vec(
+        *,
+        forward: float,
+        strikes: np.ndarray,
+        maturity: float,
+        alpha: float,
+        beta: float,
+        rho: float,
+        nu: float,
+    ) -> np.ndarray:
+        one_m_b = 1.0 - beta
+        k = np.asarray(strikes, dtype=np.float64)
+        atm_mask = np.abs(forward - k) <= 1e-10 * max(forward, 1.0)
+
+        fk = forward * k
+        fk_half = np.power(fk, 0.5 * one_m_b)
+        log_fk = np.log(forward / k)
+        log_fk2 = log_fk * log_fk
+        z = (nu / alpha) * fk_half * log_fk
+
+        small_z = np.abs(z) < 1e-8
+        z_over_x = np.empty_like(z)
+        if np.any(small_z):
+            zs = z[small_z]
+            z_over_x[small_z] = 1.0 - 0.5 * rho * zs + ((2.0 - 3.0 * rho * rho) / 12.0) * zs * zs
+        if np.any(~small_z):
+            zl = z[~small_z]
+            rad = np.hypot(zl - rho, math.sqrt(max(1.0 - rho * rho, 0.0)))
+            x_z = np.where(
+                zl < rho,
+                np.log((1.0 + rho) / (rad - zl + rho)),
+                np.log((rad + zl - rho) / (1.0 - rho)),
+            )
+            z_over_x[~small_z] = zl / x_z
+
+        denom = fk_half * (
+            1.0 + (one_m_b * one_m_b / 24.0) * log_fk2 + ((one_m_b**4) / 1920.0) * log_fk2 * log_fk2
+        )
+        corr_arg = (
+            (one_m_b * one_m_b * alpha * alpha) / (24.0 * fk_half * fk_half)
+            + (rho * beta * nu * alpha) / (4.0 * fk_half)
+            + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
+        ) * maturity
+        corr = np.where(
+            corr_arg >= -0.5,
+            1.0 + corr_arg,
+            np.maximum(0.5 * np.exp(np.maximum(2.0 * (corr_arg + 0.5), -700.0)), 1e-12),
+        )
+        out = (alpha / denom) * z_over_x * corr
+        if np.any(atm_mask):
+            f_pow = forward**one_m_b
+            atm_corr_arg = (
+                (one_m_b * one_m_b * alpha * alpha) / (24.0 * f_pow * f_pow)
+                + (rho * beta * nu * alpha) / (4.0 * f_pow)
+                + ((2.0 - 3.0 * rho * rho) * nu * nu) / 24.0
+            ) * maturity
+            atm_corr = (
+                1.0 + atm_corr_arg
+                if atm_corr_arg >= -0.5
+                else max(0.5 * math.exp(max(2.0 * (atm_corr_arg + 0.5), -700.0)), 1e-12)
+            )
+            out[atm_mask] = (alpha / f_pow) * atm_corr
+        return out
+
+    @staticmethod
+    def _black76_caplet_vec(
+        *,
+        forward: float,
+        strikes: np.ndarray,
+        maturity: float,
+        rate: float,
+        sigmas: np.ndarray,
+    ) -> np.ndarray:
+        disc = math.exp(-rate * maturity)
+        sqrt_t = math.sqrt(maturity)
+        sd = sigmas * sqrt_t
+        safe_sd = np.where(sigmas > 1e-15, sd, 1.0)
+        d1 = (np.log(forward / strikes) + 0.5 * safe_sd * safe_sd) / safe_sd
+        d2 = d1 - safe_sd
+        call_val = np.maximum(
+            disc * (forward * _norm_cdf_vec(d1) - strikes * _norm_cdf_vec(d2)), 0.0
+        )
+        intrinsic = disc * np.maximum(forward - strikes, 0.0)
+        return np.where(sigmas > 1e-15, call_val, intrinsic)
+
+    @staticmethod
     def black76_price(
         *,
         forward: float,
@@ -2229,32 +2439,27 @@ class QuantumSABRPricer:
         f_mid = 0.5 * (edges[:-1] + edges[1:])
         disc = math.exp(-r * t)
 
-        # Breeden-Litzenberger CDF at each bin edge: F(K) = 1 + exp(rT) * dC_SABR(K)/dK
-        cdf_edges = np.empty(n_bins + 1, dtype=np.float64)
-        for i, ke in enumerate(edges):
-            if i == 0:
-                local_dk = float(edges[1] - edges[0])
-            elif i == n_bins:
-                local_dk = float(edges[n_bins] - edges[n_bins - 1])
-            else:
-                local_dk = float(min(edges[i] - edges[i - 1], edges[i + 1] - edges[i]))
-            eps_k = min(max(1e-4 * local_dk, 1e-8), 0.25 * float(ke))
-            kp = float(ke) + eps_k
-            km = max(float(ke) - eps_k, 1e-9)
-            iv_p = self.sabr_implied_vol(
-                forward=f0, strike=kp, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
-            )
-            iv_m = self.sabr_implied_vol(
-                forward=f0, strike=km, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
-            )
-            cp = self.black76_price(
-                forward=f0, strike=kp, maturity=t, rate=r, sigma=iv_p, option_type="caplet"
-            )
-            cm = self.black76_price(
-                forward=f0, strike=km, maturity=t, rate=r, sigma=iv_m, option_type="caplet"
-            )
-            slope = (cp - cm) / (kp - km)
-            cdf_edges[i] = float(np.clip(1.0 + (slope / disc), 0.0, 1.0))
+        # Vectorized Breeden-Litzenberger CDF at each bin edge: F(K) = 1 + exp(rT) * dC_SABR(K)/dK
+        edge_diffs = np.diff(edges)
+        local_dk = np.empty(n_bins + 1, dtype=np.float64)
+        local_dk[0] = edge_diffs[0]
+        local_dk[-1] = edge_diffs[-1]
+        if n_bins > 1:
+            local_dk[1:-1] = np.minimum(edge_diffs[:-1], edge_diffs[1:])
+        eps_k = np.minimum(np.maximum(1e-4 * local_dk, 1e-8), 0.25 * edges)
+        kp = edges + eps_k
+        km = np.maximum(edges - eps_k, 1e-9)
+        k_both = np.concatenate((kp, km))
+        iv_both = self._sabr_implied_vol_vec(
+            forward=f0, strikes=k_both, maturity=t, alpha=a0, beta=b_val, rho=rho_v, nu=nu_v
+        )
+        c_both = self._black76_caplet_vec(
+            forward=f0, strikes=k_both, maturity=t, rate=r, sigmas=iv_both
+        )
+        cp = c_both[: n_bins + 1]
+        cm = c_both[n_bins + 1 :]
+        slope = (cp - cm) / (kp - km)
+        cdf_edges = np.clip(1.0 + (slope / disc), 0.0, 1.0)
 
         # Enforce monotonicity outward from ATM (f0) so extreme-wing Hagan saturation
         # can never corrupt the interior CDF, then absorb tail masses into boundary bins
@@ -2298,14 +2503,14 @@ class QuantumSABRPricer:
                 num_qubits=self.num_qubits + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoff / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoff / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         scale = disc * p_max
         return QuantumSABRResult(
             price=float(scale * res.amplitude),
@@ -2320,7 +2525,7 @@ class QuantumSABRPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_qubits + 1,
         )
 
 
@@ -2405,12 +2610,8 @@ class QuantumBermudanPricer:
             )
 
         dt = 0.5 * t
-        n_step = 1 << self.qubits_per_step
-        edges = np.linspace(-self.z_max, self.z_max, n_step + 1, dtype=np.float64)
-        z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf = np.array([_norm_cdf(e) for e in edges], dtype=np.float64)
-        p_step = np.maximum(np.diff(cdf), 0.0)
-        p_step /= float(np.sum(p_step))
+        1 << self.qubits_per_step
+        z_mid, p_step = _discretized_normal_midgrid_cached(self.qubits_per_step, self.z_max)
 
         drift = (r - 0.5 * vol * vol) * dt
         step_sd = vol * math.sqrt(dt)
@@ -2460,14 +2661,14 @@ class QuantumBermudanPricer:
                 num_qubits=2 * self.qubits_per_step + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, pv_grid / pv_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            pv_grid / pv_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         q_price = float(pv_max * res.amplitude)
         return QuantumBermudanResult(
             price=q_price,
@@ -2485,7 +2686,7 @@ class QuantumBermudanPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=2 * self.qubits_per_step + 1,
         )
 
 
@@ -2585,17 +2786,20 @@ class QuantumVarianceSwapPricer:
         )
         y_mid = 0.5 * (edges[:-1] + edges[1:])
 
-        probs = np.zeros(n_bins, dtype=np.float64)
         lam_t = lam * t
         n_max = 0 if lam_t <= 1e-15 else int(max_jumps)
+        n_terms = n_max + 1
+        w_all = np.empty(n_terms, dtype=np.float64)
         pois = math.exp(-lam_t)
-        for m in range(n_max + 1):
-            if m > 0:
-                pois *= lam_t / float(m)
-            mu_m = (-0.5 * vol * vol - lam * kappa) * t + m * mu_j
-            sd_m = math.sqrt(max(vol * vol * t + m * sig_j * sig_j, 1e-15))
-            cdf_m = np.array([_norm_cdf((e - mu_m) / sd_m) for e in edges], dtype=np.float64)
-            probs += pois * np.maximum(np.diff(cdf_m), 0.0)
+        w_all[0] = pois
+        for m in range(1, n_terms):
+            pois *= lam_t / float(m)
+            w_all[m] = pois
+        m_f = np.arange(n_terms, dtype=np.float64)
+        mu_m = (-0.5 * vol * vol - lam * kappa) * t + m_f * mu_j
+        sd_m = np.sqrt(np.maximum(vol * vol * t + m_f * (sig_j * sig_j), 1e-15))
+        cdf_m = _norm_cdf_vec((edges[None, :] - mu_m[:, None]) / sd_m[:, None])
+        probs = w_all @ np.maximum(np.diff(cdf_m, axis=1), 0.0)
         probs /= float(np.sum(probs))
 
         # Log-contract payoff: k_var = -(2/T) * E[y] = (2/T) * (E[y_max - y] - y_max)
@@ -2604,14 +2808,14 @@ class QuantumVarianceSwapPricer:
         discrete_exact = float(np.dot(probs, shifted) - (2.0 / t) * y_max)
         s_max = float(np.max(shifted))
 
-        pay_circ = build_payoff_circuit(probs, shifted / s_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            shifted / s_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         offset = (2.0 / t) * y_max
         fair_var = float(max(s_max * res.amplitude - offset, 0.0))
         lo_var = float(max(s_max * res.confidence_interval[0] - offset, 0.0))
@@ -2629,7 +2833,7 @@ class QuantumVarianceSwapPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_qubits + 1,
         )
 
 
@@ -2819,12 +3023,7 @@ class QuantumVasicekBondPricer:
         )
 
         # Discretize standard normal Z under the T-forward measure Q^T
-        n_bins = 1 << self.num_rate_qubits
-        edges = np.linspace(-ns, ns, n_bins + 1, dtype=np.float64)
-        z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf_vals = np.array([_norm_cdf(float(e)) for e in edges], dtype=np.float64)
-        probs = np.maximum(np.diff(cdf_vals), 0.0)
-        probs /= float(np.sum(probs))
+        z_mid, probs = _discretized_normal_midgrid_cached(self.num_rate_qubits, ns)
 
         fwd_bond = p_0_s / p_0_t
         p_t_s_grid = fwd_bond * np.exp(-0.5 * sigma_p * sigma_p + sigma_p * z_mid)
@@ -2851,14 +3050,14 @@ class QuantumVasicekBondPricer:
                 num_qubits=self.num_rate_qubits + 1,
             )
 
-        pay_circ = build_payoff_circuit(probs, payoffs / p_max)
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            payoffs / p_max,
             epsilon=self.epsilon,
             alpha=self.confidence_alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         est_price = float(scale * p_max * res.amplitude)
         lo_price = float(scale * p_max * res.confidence_interval[0])
         hi_price = float(scale * p_max * res.confidence_interval[1])
@@ -2874,7 +3073,7 @@ class QuantumVasicekBondPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_rate_qubits + 1,
         )
 
 
@@ -3046,15 +3245,13 @@ class QuantumSwaptionPricer:
         var_r = (sigma * sigma) / (2.0 * kappa) * (1.0 - exp_2kt)
         std_r = math.sqrt(max(var_r, 1e-18))
 
-        n_bins = 1 << self.num_rate_qubits
-        edges = np.linspace(-4.5, 4.5, n_bins + 1, dtype=np.float64)
-        z_mid = 0.5 * (edges[:-1] + edges[1:])
-        cdf_vals = np.array([_norm_cdf(float(e)) for e in edges], dtype=np.float64)
-        probs = np.maximum(np.diff(cdf_vals), 0.0)
-        probs /= float(np.sum(probs))
+        z_mid, probs = _discretized_normal_midgrid_cached(self.num_rate_qubits, 4.5)
 
         r_grid = mean_r_fwd + std_r * z_mid
-        port_vals = np.array([_bond_port(float(rv)) for rv in r_grid], dtype=np.float64)
+        c_arr = np.asarray(coupons, dtype=np.float64)
+        a_arr = np.asarray([ab[0] for ab in ab_list], dtype=np.float64)
+        b_arr = np.asarray([ab[1] for ab in ab_list], dtype=np.float64)
+        port_vals = np.exp(-np.outer(r_grid, b_arr)) @ (c_arr * a_arr)
         raw_payoff = (
             np.maximum(1.0 - port_vals, 0.0)
             if option_type == "payer"
@@ -3080,14 +3277,14 @@ class QuantumSwaptionPricer:
                 quantum_speedup_ratio=1.0,
             )
 
-        pay_circ = build_payoff_circuit(probs, np.clip(raw_payoff / p_max, 0.0, 1.0))
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            np.clip(raw_payoff / p_max, 0.0, 1.0),
             epsilon=self.epsilon,
             alpha=self.alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         est_price = float(scale * p_max * res.amplitude)
         lo_price = float(scale * p_max * res.confidence_interval[0])
         hi_price = float(scale * p_max * res.confidence_interval[1])
@@ -3101,7 +3298,7 @@ class QuantumSwaptionPricer:
             critical_short_rate=float(r_star),
             forward_swap_value=float(fwd_swap_val),
             option_type=option_type,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_rate_qubits + 1,
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
@@ -3164,14 +3361,28 @@ class QuantumCIRBondPricer:
 
     @staticmethod
     def _cir_ab(kappa: float, theta: float, sigma: float, tau: float) -> tuple[float, float]:
-        if tau <= 0.0:
+        k = _validate_finite(kappa, "kappa")
+        th = _validate_finite(theta, "theta")
+        sig = _validate_finite(sigma, "sigma")
+        t = _validate_finite(tau, "tau")
+        if k < 0.0 or th < 0.0 or sig < 0.0 or t < 0.0:
+            raise ValidationError("kappa, theta, sigma, and tau must be non-negative.")
+        if t == 0.0:
             return 1.0, 0.0
-        gamma = math.sqrt(kappa * kappa + 2.0 * sigma * sigma)
-        exp_g = math.exp(gamma * tau)
-        denom = (gamma + kappa) * (exp_g - 1.0) + 2.0 * gamma
-        b_val = 2.0 * (exp_g - 1.0) / denom
-        a_base = (2.0 * gamma * math.exp(0.5 * (kappa + gamma) * tau)) / denom
-        a_val = a_base ** (2.0 * kappa * theta / (sigma * sigma))
+        sig2 = sig * sig
+        if sig == 0.0 or sig2 == 0.0:
+            b_val = -math.expm1(-k * t) / k if k > 0.0 else t
+            a_val = math.exp(th * (b_val - t))
+            return float(a_val), float(b_val)
+        gamma = math.sqrt(k * k + 2.0 * sig2)
+        expm1_g = math.expm1(gamma * t)
+        denom = (gamma + k) * expm1_g + 2.0 * gamma
+        b_val = 2.0 * expm1_g / denom
+        delta = 2.0 * sig2 / (gamma + k)
+        inv_a_minus_1 = ((gamma + k) / (2.0 * gamma)) * math.expm1(0.5 * delta * t) + (
+            delta / (2.0 * gamma)
+        ) * math.expm1(-0.5 * (k + gamma) * t)
+        a_val = math.exp(-(2.0 * k * th / sig2) * math.log1p(inv_a_minus_1))
         return float(a_val), float(b_val)
 
     @classmethod
@@ -3183,16 +3394,15 @@ class QuantumCIRBondPricer:
         sigma: float,
         tau: float,
     ) -> float:
+        r0_f = _validate_finite(r0, "r0")
         a_val, b_val = cls._cir_ab(kappa, theta, sigma, tau)
-        return float(a_val * math.exp(-b_val * r0))
+        return float(a_val * math.exp(-b_val * r0_f))
 
     @staticmethod
     def _ncx2_cdf(x: float, df: float, nc: float) -> float:
         if x <= 0.0:
             return 0.0
-        from scipy.stats import ncx2
-
-        return float(ncx2.cdf(x, df, nc))
+        return float(_get_ncx2_cdf()(x, df, nc))
 
     @classmethod
     def analytical_bond_option_price(
@@ -3303,7 +3513,9 @@ class QuantumCIRBondPricer:
         n_bins = 1 << self.num_rate_qubits
         edges = np.linspace(x_lo, x_hi, n_bins + 1)
         mids = 0.5 * (edges[:-1] + edges[1:])
-        cdf_vals = np.array([self._ncx2_cdf(float(e), df, nc2) for e in edges], dtype=np.float64)
+        cdf_vals = np.where(
+            edges <= 0.0, 0.0, np.asarray(_get_ncx2_cdf()(edges, df, nc2), dtype=np.float64)
+        )
         probs = np.maximum(np.diff(cdf_vals), 0.0)
         p_sum = float(np.sum(probs))
         probs = probs / p_sum if p_sum > 0.0 else np.full(n_bins, 1.0 / n_bins, dtype=np.float64)
@@ -3337,14 +3549,14 @@ class QuantumCIRBondPricer:
                 quantum_speedup_ratio=1.0,
             )
 
-        pay_circ = build_payoff_circuit(probs, np.clip(raw_payoff / p_max, 0.0, 1.0))
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            probs,
+            np.clip(raw_payoff / p_max, 0.0, 1.0),
             epsilon=self.epsilon,
             alpha=self.alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         est_price = float(p0_t0 * p_max * res.amplitude)
         lo_price = float(p0_t0 * p_max * res.confidence_interval[0])
         hi_price = float(p0_t0 * p_max * res.confidence_interval[1])
@@ -3360,7 +3572,7 @@ class QuantumCIRBondPricer:
             feller_ratio=feller_ratio,
             feller_satisfied=feller_ok,
             option_type=option_type,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_rate_qubits + 1,
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
@@ -3436,9 +3648,73 @@ class QuantumDupireLocalVolPricer:
         sq = vol * math.sqrt(tau)
         d1 = (math.log(spot / strike) + (rate - div + 0.5 * vol * vol) * tau) / sq
         d2 = d1 - sq
-        n1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
-        n2 = 0.5 * (1.0 + math.erf(d2 / math.sqrt(2.0)))
+        n1 = 0.5 * math.erfc(-d1 * _INV_SQRT2)
+        n2 = 0.5 * math.erfc(-d2 * _INV_SQRT2)
         return float(spot * math.exp(-div * tau) * n1 - strike * math.exp(-rate * tau) * n2)
+
+    @staticmethod
+    def _bs_call_vec(
+        spot: float,
+        strikes: np.ndarray,
+        rate: float,
+        div: float,
+        vols: np.ndarray,
+        tau: float,
+    ) -> np.ndarray:
+        if tau <= 0.0:
+            return np.maximum(spot - strikes, 0.0)
+        sqrt_t = math.sqrt(tau)
+        sq = vols * sqrt_t
+        d1 = (np.log(spot / strikes) + (rate - div + 0.5 * vols * vols) * tau) / sq
+        d2 = d1 - sq
+        return spot * math.exp(-div * tau) * _norm_cdf_vec(d1) - strikes * math.exp(
+            -rate * tau
+        ) * _norm_cdf_vec(d2)
+
+    @classmethod
+    def _dupire_local_vol_vec(
+        cls,
+        *,
+        spot: float,
+        strikes: np.ndarray,
+        rate: float,
+        div: float,
+        tau: float,
+        atm_vol: float,
+        skew: float = -0.10,
+        smile: float = 0.05,
+        term_slope: float = 0.0,
+    ) -> np.ndarray:
+        t_eff = max(float(tau), 1e-3)
+        k_eff = np.maximum(np.asarray(strikes, dtype=np.float64), 1e-4 * spot)
+
+        def _iv(k_arr: np.ndarray, t_val: float) -> np.ndarray:
+            m = np.log(k_arr / spot)
+            return np.clip(atm_vol + skew * m + smile * m * m + term_slope * t_val, 0.02, 2.0)
+
+        dk = np.maximum(1e-3 * k_eff, 1e-5)
+        dt = max(1e-3 * t_eff, 1e-5)
+        t_plus = t_eff + dt
+        t_minus = max(1e-5, t_eff - dt)
+
+        iv0 = _iv(k_eff, t_eff)
+        c0 = cls._bs_call_vec(spot, k_eff, rate, div, iv0, t_eff)
+        c_tp = cls._bs_call_vec(spot, k_eff, rate, div, _iv(k_eff, t_plus), t_plus)
+        c_tm = cls._bs_call_vec(spot, k_eff, rate, div, _iv(k_eff, t_minus), t_minus)
+        dc_dt = (c_tp - c_tm) / (t_plus - t_minus)
+
+        k_p = k_eff + dk
+        k_m = k_eff - dk
+        c_p = cls._bs_call_vec(spot, k_p, rate, div, _iv(k_p, t_eff), t_eff)
+        c_m = cls._bs_call_vec(spot, k_m, rate, div, _iv(k_m, t_eff), t_eff)
+        dc_dk = (c_p - c_m) / (2.0 * dk)
+        d2c_dk2 = (c_p - 2.0 * c0 + c_m) / (dk * dk)
+
+        numer = dc_dt + (rate - div) * k_eff * dc_dk + div * c0
+        denom = 0.5 * k_eff * k_eff * d2c_dk2
+        valid = (denom > 1e-12) & (numer > 1e-12)
+        safe_ratio = np.where(valid, numer / np.where(valid, denom, 1.0), 1.0)
+        return np.where(valid, np.clip(np.sqrt(safe_ratio), 0.02, 2.0), iv0)
 
     @classmethod
     def dupire_local_vol(
@@ -3525,57 +3801,98 @@ class QuantumDupireLocalVolPricer:
         p_pde[idx_hi] = w_hi
 
         dt = float(maturity) / self.time_steps
-        eye_n = np.eye(n_pde, dtype=np.float64)
-        local_vols: list[float] = []
+        inv_dx2 = 0.5 / (dx * dx)
+        inv_2dx = 1.0 / (2.0 * dx)
+        half_dt = 0.5 * dt
         is_flat_vol = abs(skew) <= 1e-15 and abs(smile) <= 1e-15 and abs(term_slope) <= 1e-15
+        solve_banded_fn = _get_solve_banded()
+
+        lv_sum = 0.0
+        lv_min = math.inf
+        lv_max = -math.inf
+        lv_count = 0
+
+        ab = np.zeros((3, n_pde), dtype=np.float64)
+        ab[1, 0] = 1.0
+        ab[1, -1] = 1.0
+        eye_n = None if solve_banded_fn is not None else np.eye(n_pde, dtype=np.float64)
+
+        flat_sig = (
+            np.full(n_pde, float(np.clip(atm_vol, 0.02, 2.0)), dtype=np.float64)
+            if is_flat_vol
+            else None
+        )
 
         # Fokker-Planck propagation for log-price x = ln(S/S_0) with Rannacher startup
         # (two implicit-Euler half-steps on step 0, then Crank-Nicolson):
         # dp/dt = -d/dx[(r - q - 0.5*sigma^2)*p] + 0.5*d^2/dx^2[sigma^2 * p]
         for step in range(self.time_steps):
             t_mid = (step + 0.5) * dt
-            if is_flat_vol:
-                sig = np.full(n_pde, float(np.clip(atm_vol, 0.02, 2.0)), dtype=np.float64)
+            if flat_sig is not None:
+                sig = flat_sig
             else:
-                sig = np.array(
-                    [
-                        self.dupire_local_vol(
-                            spot=spot,
-                            strike=float(s_val),
-                            rate=rate,
-                            div=div,
-                            tau=t_mid,
-                            atm_vol=atm_vol,
-                            skew=skew,
-                            smile=smile,
-                            term_slope=term_slope,
-                        )
-                        for s_val in s_pde
-                    ],
-                    dtype=np.float64,
+                sig = self._dupire_local_vol_vec(
+                    spot=spot,
+                    strikes=s_pde,
+                    rate=rate,
+                    div=div,
+                    tau=t_mid,
+                    atm_vol=atm_vol,
+                    skew=skew,
+                    smile=smile,
+                    term_slope=term_slope,
                 )
-            local_vols.extend(float(v) for v in sig)
-            sig2 = sig * sig
-            mu = (rate - div) - 0.5 * sig2
+            lv_sum += float(np.sum(sig))
+            s_min = float(np.min(sig))
+            s_max = float(np.max(sig))
+            if s_min < lv_min:
+                lv_min = s_min
+            if s_max > lv_max:
+                lv_max = s_max
+            lv_count += n_pde
 
-            # Conservative finite-volume Fokker-Planck generator L (columns sum to 0 internally)
-            gen = np.zeros((n_pde, n_pde), dtype=np.float64)
-            idx_i = np.arange(1, n_pde - 1)
-            diff_c = 0.5 * sig2[idx_i] / (dx * dx)
-            adv_c = mu[idx_i] / (2.0 * dx)
-            gen[idx_i - 1, idx_i] = diff_c - adv_c
-            gen[idx_i, idx_i] = -2.0 * diff_c
-            gen[idx_i + 1, idx_i] = diff_c + adv_c
+            sig2_in = sig[1:-1] * sig[1:-1]
+            mu_in = (rate - div) - 0.5 * sig2_in
+            diff_c = sig2_in * inv_dx2
+            adv_c = mu_in * inv_2dx
+            up_g = diff_c - adv_c
+            lo_g = diff_c + adv_c
 
-            if step == 0:
-                # Two Rannacher implicit-Euler half-steps damp point-mass oscillations
-                lhs_ie = eye_n - 0.5 * dt * gen
-                p_pde = np.linalg.solve(lhs_ie, p_pde)
-                p_pde = np.linalg.solve(lhs_ie, p_pde)
+            if solve_banded_fn is not None:
+                # Banded tridiagonal LHS = I - 0.5 * dt * gen (columns 0 and n_pde-1 of gen are 0)
+                ab[0, 1 : n_pde - 1] = -half_dt * up_g
+                ab[1, 1 : n_pde - 1] = 1.0 + dt * diff_c
+                ab[2, 1 : n_pde - 1] = -half_dt * lo_g
+                if step == 0:
+                    p_pde = solve_banded_fn(
+                        (1, 1), ab, p_pde, overwrite_ab=False, overwrite_b=False, check_finite=False
+                    )
+                    p_pde = solve_banded_fn(
+                        (1, 1), ab, p_pde, overwrite_ab=False, overwrite_b=True, check_finite=False
+                    )
+                else:
+                    rhs = p_pde.copy()
+                    p_in = p_pde[1:-1]
+                    rhs[:-2] += (half_dt * up_g) * p_in
+                    rhs[1:-1] -= (dt * diff_c) * p_in
+                    rhs[2:] += (half_dt * lo_g) * p_in
+                    p_pde = solve_banded_fn(
+                        (1, 1), ab, rhs, overwrite_ab=False, overwrite_b=True, check_finite=False
+                    )
             else:
-                lhs = eye_n - 0.5 * dt * gen
-                rhs = (eye_n + 0.5 * dt * gen) @ p_pde
-                p_pde = np.linalg.solve(lhs, rhs)
+                gen = np.zeros((n_pde, n_pde), dtype=np.float64)
+                idx_i = np.arange(1, n_pde - 1)
+                gen[idx_i - 1, idx_i] = up_g
+                gen[idx_i, idx_i] = -2.0 * diff_c
+                gen[idx_i + 1, idx_i] = lo_g
+                if step == 0:
+                    lhs_ie = eye_n - half_dt * gen
+                    p_pde = np.linalg.solve(lhs_ie, p_pde)
+                    p_pde = np.linalg.solve(lhs_ie, p_pde)
+                else:
+                    lhs = eye_n - half_dt * gen
+                    rhs = (eye_n + half_dt * gen) @ p_pde
+                    p_pde = np.linalg.solve(lhs, rhs)
             p_pde = np.maximum(p_pde, 0.0)
             p_sum = float(np.sum(p_pde))
             if p_sum > 0.0:
@@ -3606,7 +3923,7 @@ class QuantumDupireLocalVolPricer:
 
         discrete_exact = float(disc * np.dot(p, raw_payoff))
         p_max = float(np.max(raw_payoff))
-        lv_arr = np.asarray(local_vols, dtype=np.float64)
+        mean_lv = lv_sum / float(max(lv_count, 1))
 
         if p_max <= 1e-15:
             return QuantumLocalVolResult(
@@ -3614,9 +3931,9 @@ class QuantumDupireLocalVolPricer:
                 discrete_exact_price=0.0,
                 black_scholes_atm_price=bs_atm,
                 confidence_interval=(0.0, 0.0),
-                mean_local_vol=float(np.mean(lv_arr)),
-                min_local_vol=float(np.min(lv_arr)),
-                max_local_vol=float(np.max(lv_arr)),
+                mean_local_vol=float(mean_lv),
+                min_local_vol=float(lv_min),
+                max_local_vol=float(lv_max),
                 option_type=option_type,
                 num_qubits=self.num_price_qubits + 1,
                 oracle_queries=0,
@@ -3624,14 +3941,14 @@ class QuantumDupireLocalVolPricer:
                 quantum_speedup_ratio=1.0,
             )
 
-        pay_circ = build_payoff_circuit(p, np.clip(raw_payoff / p_max, 0.0, 1.0))
-        iqae = IterativeQuantumAmplitudeEstimator(
+        res = _estimate_iqae_amplitude(
+            p,
+            np.clip(raw_payoff / p_max, 0.0, 1.0),
             epsilon=self.epsilon,
             alpha=self.alpha,
             shots_per_round=self.shots_per_round,
             seed=self.seed,
         )
-        res = iqae.estimate(pay_circ, objective_qubit=pay_circ.num_qubits - 1)
         est_price = float(disc * p_max * res.amplitude)
         lo_price = float(disc * p_max * res.confidence_interval[0])
         hi_price = float(disc * p_max * res.confidence_interval[1])
@@ -3641,11 +3958,11 @@ class QuantumDupireLocalVolPricer:
             discrete_exact_price=discrete_exact,
             black_scholes_atm_price=bs_atm,
             confidence_interval=(lo_price, hi_price),
-            mean_local_vol=float(np.mean(lv_arr)),
-            min_local_vol=float(np.min(lv_arr)),
-            max_local_vol=float(np.max(lv_arr)),
+            mean_local_vol=float(mean_lv),
+            min_local_vol=float(lv_min),
+            max_local_vol=float(lv_max),
             option_type=option_type,
-            num_qubits=pay_circ.num_qubits,
+            num_qubits=self.num_price_qubits + 1,
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
@@ -3688,6 +4005,20 @@ class QuantumMultiAssetStressTester:
             )
         self.specs = tuple(specs)
         self.positions = np.asarray(positions, dtype=np.float64).reshape(-1)
+        self._spots = np.array([s.spot for s in self.specs], dtype=np.float64)
+        self._strikes = np.array([s.strike for s in self.specs], dtype=np.float64)
+        self._maturities = np.maximum(
+            np.array([s.maturity for s in self.specs], dtype=np.float64), 1e-12
+        )
+        self._sqrt_t = np.sqrt(self._maturities)
+        self._rates = np.array([s.rate for s in self.specs], dtype=np.float64)
+        self._divs = np.array([s.dividend_yield for s in self.specs], dtype=np.float64)
+        self._sigmas = np.array([s.sigma for s in self.specs], dtype=np.float64)
+        self._disc_q = np.exp(-self._divs * self._maturities)
+        self._is_call = np.array([s.option_type == "european_call" for s in self.specs], dtype=bool)
+        self._is_put = np.array([s.option_type == "european_put" for s in self.specs], dtype=bool)
+        self._chol_cache_key: bytes | None = None
+        self._chol_cache_val: np.ndarray | None = None
 
     @staticmethod
     def _bs_price_and_greeks(
@@ -3742,51 +4073,99 @@ class QuantumMultiAssetStressTester:
         corr = np.asarray(correlation, dtype=np.float64)
         if corr.shape != (n, n):
             raise ValidationError(f"correlation must have shape ({n}, {n}), got {corr.shape}.")
-        corr_sym = 0.5 * (corr + corr.T) + 1e-10 * np.eye(n)
-        chol = np.linalg.cholesky(corr_sym)
+        corr_c = np.ascontiguousarray(corr, dtype=np.float64)
+        corr_key = corr_c.tobytes()
+        if self._chol_cache_key == corr_key and self._chol_cache_val is not None:
+            chol = self._chol_cache_val
+        else:
+            corr_sym = 0.5 * (corr_c + corr_c.T) + 1e-10 * np.eye(n)
+            chol = np.linalg.cholesky(corr_sym)
+            self._chol_cache_key = corr_key
+            self._chol_cache_val = chol
 
-        base_prices = np.empty(n, dtype=np.float64)
-        deltas = np.empty(n, dtype=np.float64)
-        gammas = np.empty(n, dtype=np.float64)
-        vegas = np.empty(n, dtype=np.float64)
-        rhos = np.empty(n, dtype=np.float64)
-        for i, spec in enumerate(self.specs):
-            p0, d0, g0, v0, r0 = self._bs_price_and_greeks(spec, spec.spot, spec.sigma, spec.rate)
-            base_prices[i] = p0
-            deltas[i] = d0 * self.positions[i]
-            gammas[i] = g0 * self.positions[i]
-            vegas[i] = v0 * self.positions[i]
-            rhos[i] = r0 * self.positions[i]
+        # Vectorized base prices and analytical BSM Greeks across all options
+        s0 = np.maximum(self._spots, 1e-12)
+        k0 = self._strikes
+        r0 = self._rates
+        q0 = self._divs
+        t0 = self._maturities
+        sq_t = self._sqrt_t
+        sig0 = np.maximum(self._sigmas, 1e-8)
+        sd0 = sig0 * sq_t
+        d1_0 = (np.log(s0 / k0) + (r0 - q0 + 0.5 * sig0 * sig0) * t0) / sd0
+        d2_0 = d1_0 - sd0
+        nd1_0 = _norm_cdf_vec(d1_0)
+        nd2_0 = _norm_cdf_vec(d2_0)
+        pdf_d1 = np.exp(-0.5 * d1_0 * d1_0) * _INV_SQRT2PI
+        pdf_d2 = np.exp(-0.5 * d2_0 * d2_0) * _INV_SQRT2PI
+        disc_r0 = np.exp(-r0 * t0)
+        disc_q0 = self._disc_q
+
+        call_p = s0 * disc_q0 * nd1_0 - k0 * disc_r0 * nd2_0
+        put_p = k0 * disc_r0 * (1.0 - nd2_0) - s0 * disc_q0 * (1.0 - nd1_0)
+        dig_p = disc_r0 * nd2_0
+        base_prices = np.where(self._is_call, call_p, np.where(self._is_put, put_p, dig_p))
+
+        call_d = disc_q0 * nd1_0
+        put_d = disc_q0 * (nd1_0 - 1.0)
+        dig_d = disc_r0 * pdf_d2 / (s0 * sd0)
+        d_raw = np.where(self._is_call, call_d, np.where(self._is_put, put_d, dig_d))
+
+        van_g = disc_q0 * pdf_d1 / (s0 * sd0)
+        dig_g = -disc_r0 * d1_0 * pdf_d2 / (s0 * s0 * sig0 * sig0 * t0)
+        g_raw = np.where(self._is_call | self._is_put, van_g, dig_g)
+
+        van_v = s0 * disc_q0 * pdf_d1 * sq_t
+        dig_v = -disc_r0 * pdf_d2 * d1_0 / sig0
+        v_raw = np.where(self._is_call | self._is_put, van_v, dig_v)
+
+        call_rho = k0 * t0 * disc_r0 * nd2_0
+        put_rho = -k0 * t0 * disc_r0 * (1.0 - nd2_0)
+        dig_rho = -t0 * disc_r0 * nd2_0 + disc_r0 * pdf_d2 * sq_t / sig0
+        rho_raw = np.where(self._is_call, call_rho, np.where(self._is_put, put_rho, dig_rho))
+
+        deltas = d_raw * self.positions
+        gammas = g_raw * self.positions
+        vegas = v_raw * self.positions
+        rhos = rho_raw * self.positions
         base_val = float(np.dot(self.positions, base_prices))
 
+        n_scen = int(n_scenarios)
         rng = np.random.default_rng(seed)
-        z_spot = rng.standard_normal((int(n_scenarios), n)) @ chol.T
+        z_spot = rng.standard_normal((n_scen, n)) @ chol.T
         # Leverage effect: negative spot shocks correlate with positive volatility spikes
-        z_vol = -0.6 * z_spot + math.sqrt(1.0 - 0.36) * rng.standard_normal((int(n_scenarios), n))
-        dr = rng.normal(0.0, float(rate_shock_std), size=int(n_scenarios))
+        z_vol = -0.6 * z_spot + math.sqrt(1.0 - 0.36) * rng.standard_normal((n_scen, n))
+        dr = rng.normal(0.0, float(rate_shock_std), size=n_scen)
 
-        exact_pnl = np.zeros(int(n_scenarios), dtype=np.float64)
-        taylor_pnl = np.zeros(int(n_scenarios), dtype=np.float64)
-        for s_idx in range(int(n_scenarios)):
-            v_exact = 0.0
-            v_taylor = 0.0
-            for i, spec in enumerate(self.specs):
-                ds = spec.spot * (math.exp(float(spot_shock_vol) * z_spot[s_idx, i]) - 1.0)
-                dv = float(vol_shock_std) * z_vol[s_idx, i]
-                new_vol = max(spec.sigma + dv, 1e-4)
-                eff_dv = new_vol - spec.sigma
-                p_new, _, _, _, _ = self._bs_price_and_greeks(
-                    spec, spec.spot + ds, new_vol, spec.rate + dr[s_idx]
-                )
-                v_exact += self.positions[i] * (p_new - base_prices[i])
-                v_taylor += (
-                    deltas[i] * ds
-                    + 0.5 * gammas[i] * (ds * ds)
-                    + vegas[i] * eff_dv
-                    + rhos[i] * dr[s_idx]
-                )
-            exact_pnl[s_idx] = v_exact
-            taylor_pnl[s_idx] = v_taylor
+        # Fully vectorized scenario repricing & 2nd-order Taylor attribution across (n_scen, n)
+        ds = self._spots[None, :] * np.expm1(float(spot_shock_vol) * z_spot)
+        dv = float(vol_shock_std) * z_vol
+        new_vol = np.maximum(self._sigmas[None, :] + dv, 1e-4)
+        eff_dv = new_vol - self._sigmas[None, :]
+        new_spot = np.maximum(self._spots[None, :] + ds, 1e-12)
+        new_rate = self._rates[None, :] + dr[:, None]
+
+        sd = new_vol * sq_t[None, :]
+        d1 = (
+            np.log(new_spot / k0[None, :])
+            + (new_rate - q0[None, :] + 0.5 * new_vol * new_vol) * t0[None, :]
+        ) / sd
+        d2 = d1 - sd
+        nd1 = _norm_cdf_vec(d1)
+        nd2 = _norm_cdf_vec(d2)
+        disc_r = np.exp(-new_rate * t0[None, :])
+
+        p_call = new_spot * disc_q0[None, :] * nd1 - k0[None, :] * disc_r * nd2
+        p_put = k0[None, :] * disc_r * (1.0 - nd2) - new_spot * disc_q0[None, :] * (1.0 - nd1)
+        p_dig = disc_r * nd2
+        p_new = np.where(
+            self._is_call[None, :], p_call, np.where(self._is_put[None, :], p_put, p_dig)
+        )
+
+        exact_pnl = (p_new - base_prices[None, :]) @ self.positions
+        taylor_pnl = (
+            ds @ deltas + 0.5 * ((ds * ds) @ gammas) + eff_dv @ vegas + float(np.sum(rhos)) * dr
+        )
 
         losses = -exact_pnl
         var95 = float(np.quantile(losses, 0.95))
@@ -3877,18 +4256,83 @@ class MultiAssetBasketPricer:
         """Kirk (1995) analytical spread option approximation for max(S1_T - S2_T - K, 0)."""
         from .rough_vol_iqae import _norm_cdf
 
-        disc = math.exp(-rate * maturity)
-        f1 = s1 * math.exp((rate - q1) * maturity)
-        f2 = s2 * math.exp((rate - q2) * maturity)
-        denom = f2 + strike
+        for name, val in (
+            ("s1", s1),
+            ("s2", s2),
+            ("strike", strike),
+            ("sigma1", sigma1),
+            ("sigma2", sigma2),
+            ("rho", rho),
+            ("rate", rate),
+            ("maturity", maturity),
+            ("q1", q1),
+            ("q2", q2),
+        ):
+            if (
+                isinstance(val, (bool, complex, np.complexfloating))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"{name} must be a finite real number; got {val!r}.")
+        s1_f = float(s1)
+        s2_f = float(s2)
+        k_f = float(strike)
+        sig1_f = float(sigma1)
+        sig2_f = float(sigma2)
+        rho_f = float(rho)
+        r_f = float(rate)
+        t_f = float(maturity)
+        q1_f = float(q1)
+        q2_f = float(q2)
+        if s1_f <= 0.0 or s2_f <= 0.0:
+            raise ValidationError("s1 and s2 must be strictly positive.")
+        if sig1_f <= 0.0 or sig2_f <= 0.0:
+            raise ValidationError("sigma1 and sigma2 must be strictly positive.")
+        if t_f <= 0.0:
+            raise ValidationError("maturity must be strictly positive.")
+        if not (-1.0 <= rho_f <= 1.0):
+            raise ValidationError(f"rho must be in [-1, 1]; got {rho_f}.")
+
+        try:
+            disc = math.exp(-r_f * t_f)
+            f1 = s1_f * math.exp((r_f - q1_f) * t_f)
+            f2 = s2_f * math.exp((r_f - q2_f) * t_f)
+        except OverflowError as exc:
+            raise ValidationError(
+                "rate, dividend yields, and maturity overflow forward factors."
+            ) from exc
+        if not (math.isfinite(disc) and math.isfinite(f1) and math.isfinite(f2)):
+            raise ValidationError("rate, dividend yields, and maturity overflow forward factors.")
+        denom = f2 + k_f
+        if denom <= 0.0:
+            if f1 - k_f <= 0.0:
+                return float(max(0.0, disc * (f1 - f2 - k_f)))
+            return float(
+                disc * (f1 - f2 - k_f)
+                + MultiAssetBasketPricer.kirk_spread(
+                    s2_f,
+                    s1_f,
+                    -k_f,
+                    sig2_f,
+                    sig1_f,
+                    rho_f,
+                    r_f,
+                    t_f,
+                    q1=q2_f,
+                    q2=q1_f,
+                )
+            )
+        if f1 <= 0.0:
+            return 0.0
         ratio = f2 / denom
         sig_k = math.sqrt(
             max(
-                sigma1 * sigma1 - 2.0 * rho * sigma1 * sigma2 * ratio + (sigma2 * ratio) ** 2, 1e-16
+                sig1_f * sig1_f - 2.0 * rho_f * sig1_f * sig2_f * ratio + (sig2_f * ratio) ** 2,
+                1e-16,
             )
         )
-        sqrt_t = math.sqrt(maturity)
-        d1 = (math.log(f1 / denom) + 0.5 * sig_k * sig_k * maturity) / (sig_k * sqrt_t)
+        sqrt_t = math.sqrt(t_f)
+        d1 = (math.log(f1 / denom) + 0.5 * sig_k * sig_k * t_f) / (sig_k * sqrt_t)
         d2 = d1 - sig_k * sqrt_t
         return float(disc * (f1 * _norm_cdf(d1) - denom * _norm_cdf(d2)))
 
@@ -3948,27 +4392,37 @@ class MultiAssetBasketPricer:
         if not isinstance(option_type, str) or option_type.lower() not in ("call", "put"):
             raise ValidationError(f"option_type must be 'call' or 'put'; got {option_type!r}.")
         try:
-            from scipy.stats import norm, qmc
+            from scipy.special import ndtri
+            from scipy.stats import qmc
         except ImportError as exc:
             raise dependency_error("scipy", "finance") from exc
 
         s = np.asarray(spots, dtype=np.float64).reshape(-1)
         w = np.asarray(weights, dtype=np.float64).reshape(-1)
         v = np.asarray(vols, dtype=np.float64).reshape(-1)
-        c = np.asarray(corr, dtype=np.float64)
+        c = np.ascontiguousarray(corr, dtype=np.float64)
         d = s.shape[0]
         if w.shape[0] != d or v.shape[0] != d or c.shape != (d, d):
             raise ValidationError("spots, weights, vols, and corr dimensions must match.")
 
-        chol = np.linalg.cholesky(0.5 * (c + c.T) + 1e-12 * np.eye(d))
+        c_key = c.tobytes()
+        if getattr(self, "_chol_cache_key", None) == c_key:
+            chol = self._chol_cache_val
+        else:
+            chol = np.linalg.cholesky(0.5 * (c + c.T) + 1e-12 * np.eye(d))
+            self._chol_cache_key = c_key
+            self._chol_cache_val = chol
+
         m_pow = max(8, int(round(math.log2(max(n_paths, 256)))))
         sobol = qmc.Sobol(d=d, scramble=True, seed=seed)
         u = np.clip(sobol.random_base2(m=m_pow), 1e-9, 1.0 - 1e-9)
-        z = norm.ppf(u) @ chol.T  # shape (N, d)
+        z = ndtri(u) @ chol.T  # shape (N, d)
 
         drift = (rate - 0.5 * v * v) * maturity
         diff = v * math.sqrt(maturity)
-        s_t = s[None, :] * np.exp(drift[None, :] + z * diff[None, :])
+        log_s = np.log(s)
+        log_s_t = (log_s + drift)[None, :] + z * diff[None, :]
+        s_t = np.exp(log_s_t)
         disc = math.exp(-rate * maturity)
 
         arith_b = s_t @ w
@@ -3976,12 +4430,12 @@ class MultiAssetBasketPricer:
         if sum_w > 1e-12 and strike > 0.0:
             w_norm = w / sum_w
             k_norm = strike / sum_w
-            geom_b = sum_w * np.prod(s_t ** w_norm[None, :], axis=1)
+            geom_b = sum_w * np.exp(log_s_t @ w_norm)
             exact_geom = sum_w * self.geometric_basket_closed_form(
                 s, w_norm, v, c, k_norm, rate, maturity, option_type=option_type
             )
         else:
-            geom_b = np.prod(s_t ** w[None, :], axis=1)
+            geom_b = np.exp(log_s_t @ w)
             exact_geom = self.geometric_basket_closed_form(
                 s, w, v, c, strike, rate, maturity, option_type=option_type
             )
@@ -3992,14 +4446,18 @@ class MultiAssetBasketPricer:
         else:
             y_arith = disc * np.maximum(strike - arith_b, 0.0)
             y_geom = disc * np.maximum(strike - geom_b, 0.0)
-        cov_yg = float(np.cov(y_arith, y_geom, ddof=1)[0, 1])
-        var_g = float(np.var(y_geom, ddof=1))
-        beta_cv = cov_yg / var_g if var_g > 1e-16 else 0.0
+
+        n_eff = len(y_arith)
+        ya_c = y_arith - float(np.mean(y_arith))
+        yg_c = y_geom - float(np.mean(y_geom))
+        var_g_sum = float(np.dot(yg_c, yg_c))
+        var_g = var_g_sum / float(n_eff - 1)
+        beta_cv = float(np.dot(ya_c, yg_c)) / var_g_sum if var_g > 1e-16 else 0.0
 
         y_cv = y_arith - beta_cv * (y_geom - exact_geom)
         price = float(np.mean(y_cv))
-        se_cv = float(np.std(y_cv, ddof=1) / math.sqrt(len(y_cv)))
-        se_crude = float(np.std(y_arith, ddof=1) / math.sqrt(len(y_arith)))
+        se_cv = float(np.std(y_cv, ddof=1) / math.sqrt(n_eff))
+        se_crude = float(np.std(y_arith, ddof=1) / math.sqrt(n_eff))
         vrf = float((se_crude / max(se_cv, 1e-15)) ** 2)
 
         # Pathwise Deltas: dPayoff/dS_i = disc * 1_{ITM} * w_i * (S_i(T) / S_i(0))
@@ -4008,7 +4466,7 @@ class MultiAssetBasketPricer:
             if is_call
             else -(arith_b < strike).astype(np.float64)
         )
-        deltas = disc * np.mean((itm[:, None] * (s_t / s[None, :])) * w[None, :], axis=0)
+        deltas = (disc / float(n_eff)) * ((itm @ s_t) * (w / s))
 
         return BasketOptionResult(
             price=max(0.0, price),
@@ -4057,6 +4515,12 @@ class AmericanBarrierPDESolver:
     ) -> float:
         from .rough_vol_iqae import _norm_cdf
 
+        spot = _validate_pos(spot, "spot")
+        strike = _validate_pos(strike, "strike")
+        r = _validate_finite(r, "r")
+        q = _validate_finite(q, "q")
+        sigma = _validate_pos(sigma, "sigma")
+        T = _validate_pos(T, "T")
         sqrt_t = math.sqrt(T)
         d1 = (math.log(spot / strike) + (r - q + 0.5 * sigma * sigma) * T) / (sigma * sqrt_t)
         d2 = d1 - sigma * sqrt_t
@@ -4078,6 +4542,13 @@ class AmericanBarrierPDESolver:
         """
         from .rough_vol_iqae import _norm_cdf
 
+        spot = _validate_pos(spot, "spot")
+        strike = _validate_pos(strike, "strike")
+        barrier = _validate_pos(barrier, "barrier")
+        r = _validate_finite(r, "r")
+        q = _validate_finite(q, "q")
+        sigma = _validate_pos(sigma, "sigma")
+        T = _validate_pos(T, "T")
         if spot <= barrier:
             return 0.0
         sig2 = sigma * sigma
@@ -4123,6 +4594,12 @@ class AmericanBarrierPDESolver:
         """
         Price an American Put or Call via Crank-Nicolson + Projected SOR free-boundary enforcement.
         """
+        spot = _validate_pos(spot, "spot")
+        strike = _validate_pos(strike, "strike")
+        rate = _validate_finite(rate, "rate")
+        sigma = _validate_pos(sigma, "sigma")
+        maturity = _validate_pos(maturity, "maturity")
+        dividend = _validate_finite(dividend, "dividend")
         opt = option_type.lower().strip()
         if opt not in ("call", "put"):
             raise ValidationError("option_type must be 'call' or 'put'.")
@@ -4152,10 +4629,23 @@ class AmericanBarrierPDESolver:
         sub_l = -a_coef
         sup_l = -c_coef
         w_sor = self.omega
+        n_in = m - 1
+        payoff_in = payoff[1:-1]
+        solve_banded_fn = _get_solve_banded()
+
+        use_policy_iter = solve_banded_fn is not None and sub_l <= 0.0 and sup_l <= 0.0
+        if use_policy_iter:
+            ab_base = np.zeros((3, n_in), dtype=np.float64)
+            ab_base[0, 1:] = sup_l
+            ab_base[1, :] = diag_l
+            ab_base[2, :-1] = sub_l
+            ab = np.empty_like(ab_base)
+            rhs_work = np.empty(n_in, dtype=np.float64)
+            active = np.zeros(n_in, dtype=bool)
 
         v_prev = v.copy()
         for step in range(n_t):
-            v_prev = v.copy()
+            np.copyto(v_prev, v)
             tau = (step + 1) * dt
             # Boundary values
             if opt == "put":
@@ -4172,6 +4662,41 @@ class AmericanBarrierPDESolver:
                 )
 
             rhs = a_coef * v[:-2] + (1.0 + b_coef) * v[1:-1] + c_coef * v[2:]
+
+            if use_policy_iter:
+                rhs_bc = rhs.copy()
+                rhs_bc[0] -= sub_l * v_lo
+                rhs_bc[-1] -= sup_l * v_hi
+                converged_pi = False
+                for _ in range(25):
+                    np.copyto(ab, ab_base)
+                    np.copyto(rhs_work, rhs_bc)
+                    if np.any(active):
+                        ab[1, active] = 1.0
+                        ab[0, 1:][active[:-1]] = 0.0
+                        ab[2, :-1][active[1:]] = 0.0
+                        rhs_work[active] = payoff_in[active]
+                    v_in = solve_banded_fn(
+                        (1, 1),
+                        ab,
+                        rhs_work,
+                        overwrite_ab=True,
+                        overwrite_b=True,
+                        check_finite=False,
+                    )
+                    res = diag_l * v_in - rhs_bc
+                    res[1:] += sub_l * v_in[:-1]
+                    res[:-1] += sup_l * v_in[1:]
+                    new_active = np.where(active, res > -1e-13, v_in < payoff_in - 1e-13)
+                    if np.array_equal(new_active, active):
+                        converged_pi = True
+                        break
+                    active = new_active
+                if converged_pi:
+                    v[0] = v_lo
+                    v[1:-1] = np.maximum(v_in, payoff_in)
+                    v[-1] = v_hi
+                    continue
 
             v_new = v.copy()
             v_new[0] = v_lo
@@ -4246,6 +4771,13 @@ class AmericanBarrierPDESolver:
         Price a continuously monitored Down-and-Out Call via Crank-Nicolson PDE with Dirichlet
         barrier.
         """
+        spot = _validate_pos(spot, "spot")
+        strike = _validate_pos(strike, "strike")
+        barrier = _validate_pos(barrier, "barrier")
+        rate = _validate_finite(rate, "rate")
+        sigma = _validate_pos(sigma, "sigma")
+        maturity = _validate_pos(maturity, "maturity")
+        dividend = _validate_finite(dividend, "dividend")
         if barrier >= spot:
             return PDEOptionResult(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "down_and_out_call")
         m = self.n_space
@@ -4265,34 +4797,49 @@ class AmericanBarrierPDESolver:
         b_coef = -0.5 * dt * (sigma * sigma / (dx * dx) + rate)
         c_coef = 0.25 * dt * (sigma * sigma / (dx * dx) + mu / dx)
 
-        # Tridiagonal Thomas solver (exact in O(m) per time step)
+        # Constant tridiagonal system solved in O(m) per time step
         n_in = m - 1
-        sub = np.full(n_in - 1, -a_coef, dtype=np.float64)
-        diag = np.full(n_in, 1.0 - b_coef, dtype=np.float64)
-        sup = np.full(n_in - 1, -c_coef, dtype=np.float64)
+        solve_banded_fn = _get_solve_banded()
+        if solve_banded_fn is not None:
+            ab = np.zeros((3, n_in), dtype=np.float64)
+            ab[0, 1:] = -c_coef
+            ab[1, :] = 1.0 - b_coef
+            ab[2, :-1] = -a_coef
+        else:
+            sub_val = -a_coef
+            diag_val = 1.0 - b_coef
+            sup_val = -c_coef
+            c_prime = np.empty(n_in - 1, dtype=np.float64)
+            inv_denom = np.empty(n_in, dtype=np.float64)
+            inv_denom[0] = 1.0 / diag_val
+            c_prime[0] = sup_val * inv_denom[0]
+            for i in range(1, n_in):
+                inv_d = 1.0 / (diag_val - sub_val * c_prime[i - 1])
+                inv_denom[i] = inv_d
+                if i < n_in - 1:
+                    c_prime[i] = sup_val * inv_d
+            d_prime = np.empty(n_in, dtype=np.float64)
+            sol = np.empty(n_in, dtype=np.float64)
 
         v_prev = v.copy()
         for step in range(n_t):
-            v_prev = v.copy()
+            np.copyto(v_prev, v)
             tau = (step + 1) * dt
             v_hi = max(0.0, s_grid[-1] * math.exp(-dividend * tau) - strike * math.exp(-rate * tau))
             rhs = a_coef * v[:-2] + (1.0 + b_coef) * v[1:-1] + c_coef * v[2:]
             rhs[-1] += c_coef * v_hi
 
-            # Thomas forward sweep
-            c_prime = np.empty(n_in - 1, dtype=np.float64)
-            d_prime = np.empty(n_in, dtype=np.float64)
-            c_prime[0] = sup[0] / diag[0]
-            d_prime[0] = rhs[0] / diag[0]
-            for i in range(1, n_in):
-                denom = diag[i] - sub[i - 1] * c_prime[i - 1]
-                if i < n_in - 1:
-                    c_prime[i] = sup[i] / denom
-                d_prime[i] = (rhs[i] - sub[i - 1] * d_prime[i - 1]) / denom
-            sol = np.empty(n_in, dtype=np.float64)
-            sol[-1] = d_prime[-1]
-            for i in range(n_in - 2, -1, -1):
-                sol[i] = d_prime[i] - c_prime[i] * sol[i + 1]
+            if solve_banded_fn is not None:
+                sol = solve_banded_fn(
+                    (1, 1), ab, rhs, overwrite_ab=False, overwrite_b=True, check_finite=False
+                )
+            else:
+                d_prime[0] = rhs[0] * inv_denom[0]
+                for i in range(1, n_in):
+                    d_prime[i] = (rhs[i] - sub_val * d_prime[i - 1]) * inv_denom[i]
+                sol[-1] = d_prime[-1]
+                for i in range(n_in - 2, -1, -1):
+                    sol[i] = d_prime[i] - c_prime[i] * sol[i + 1]
             v[0] = 0.0
             v[1:-1] = sol
             v[-1] = v_hi

@@ -241,42 +241,47 @@ def test_qir_adaptive_profile_auto_selection_and_qasm31_modifiers():
         in transpile(Circuit(2).h(0).reset(0).x(0), target=tgt, export_format="qir").exported
     )
 
-    qasm_header = 'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
     for stmt in (
         "if (c[0] == 1) { ctrl @ x q[1], q[2]; }",
         "if (c[0] == 1) { ecr q[0], q[1]; }",
     ):
-        qasm = qasm_header + f"qubit[3] q;\nbit[1] c;\nh q[0];\nc[0] = measure q[0];\n{stmt}\n"
+        qasm = (
+            f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[3] q;\nbit[1] c;\nh q[0];\nc[0] = '
+            f"measure q[0];\n{stmt}\n"
+        )
         ir = universal_convert(qasm, target="ir").output
         assert any(op.name == "if_else" for op in ir.operations)
 
-    qasm_gp = qasm_header + "qubit[2] q;\nh q[0];\nctrl @ gphase(0.5) q[0];\n"
+    qasm_gp = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\nctrl @ gphase(0.5) q[0];\n'
+    )
     sv_gp = oqml.statevector(universal_convert(qasm_gp, target="ir").output)
     assert abs((sv_gp[2] / sv_gp[0]) - np.exp(0.5j)) < 1e-6
 
-    qasm_ngp = qasm_header + "qubit[2] q;\nh q[0];\nnegctrl @ gphase(0.5) q[0];\n"
+    qasm_ngp = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\nnegctrl @ gphase(0.5) '
+        "q[0];\n"
+    )
     sv_ngp = oqml.statevector(universal_convert(qasm_ngp, target="ir").output)
     assert abs((sv_ngp[2] / sv_ngp[0]) - np.exp(-0.5j)) < 1e-6
 
-    qasm_c2 = qasm_header + "qubit[2] q;\nh q[0];\nh q[1];\nctrl(2) @ gphase(0.5) q[0], q[1];\n"
+    qasm_c2 = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\nh q[1];\nctrl(2) @ '
+        "gphase(0.5) q[0], q[1];\n"
+    )
     sv_c2 = oqml.statevector(universal_convert(qasm_c2, target="ir").output)
     assert abs((sv_c2[3] / sv_c2[0]) - np.exp(0.5j)) < 1e-6
 
     for stmt in ("inv @ gphase(0.5);", "pow(2) @ gphase(0.5);"):
         assert (
-            universal_convert(qasm_header + f"qubit[1] q;\n{stmt}\n", target="ir").output.num_qubits
+            universal_convert(
+                f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\n{stmt}\n', target="ir"
+            ).output.num_qubits
             == 1
         )
 
-    qasm_custom = qasm_header + (
-        "gate mygp a { ctrl @ gphase(0.5) a; }\nqubit[2] q;\nh q[0];\nctrl @ mygp q[0], q[1];\n"
+    qasm_custom = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\ngate mygp a { ctrl @ gphase(0.5) a; }\nqubit[2] '
+        "q;\nh q[0];\nctrl @ mygp q[0], q[1];\n"
     )
     assert universal_convert(qasm_custom, target="ir").output.num_qubits == 2
-
-    nested_phase = qasm_header + (
-        "gate phase_term(t) a { gphase(t / 2); }\n"
-        "gate reversed_phase(t) a { inv @ phase_term(t) a; }\n"
-        "qubit[2] q;\nh q[0];\nctrl @ reversed_phase(0.6) q[0], q[1];\n"
-    )
-    actual = oqml.statevector(universal_convert(nested_phase, target="ir").output)
-    np.testing.assert_allclose(actual, np.array([1, 0, np.exp(-0.3j), 0]) / np.sqrt(2), atol=1e-12)

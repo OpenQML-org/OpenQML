@@ -1,0 +1,231 @@
+"""Regression tests for finance validation, edge-case limits, and type stubs."""
+
+from __future__ import annotations
+
+import ast
+import math
+from pathlib import Path
+
+import pytest
+
+import openqml.finance as finance
+from openqml.errors import ValidationError
+from openqml.finance import _exports
+from openqml.finance.quantum_greeks import (
+    AmericanBarrierPDESolver,
+    QuantumCIRBondPricer,
+    QuantumVasicekBondPricer,
+)
+from openqml.finance.quantum_risk import (
+    QuantumFactorCVaRAllocator,
+    QuantumPortfolioCVaRDecomposer,
+)
+
+
+def test_cvar_decomposer_num_qubits_upper_bound() -> None:
+    decomp = QuantumPortfolioCVaRDecomposer(num_qubits=12)
+    assert decomp.num_qubits == 12
+
+    for bad_nq in (0, 1, 13, 16, 20):
+        with pytest.raises(ValidationError):
+            QuantumPortfolioCVaRDecomposer(num_qubits=bad_nq)
+
+
+def test_factor_cvar_allocator_num_qubits_upper_bound() -> None:
+    alloc = QuantumFactorCVaRAllocator(num_qubits=12)
+    assert alloc.num_qubits == 12
+
+    for bad_nq in (0, 13, 16, 20):
+        with pytest.raises(ValidationError):
+            QuantumFactorCVaRAllocator(num_qubits=bad_nq)
+
+
+def test_cir_ab_deterministic_sigma_zero_and_kappa_zero_limits() -> None:
+    r0 = 0.04
+    kappa = 0.6
+    theta = 0.05
+    tau = 3.5
+
+    a_det, b_det = QuantumCIRBondPricer._cir_ab(kappa, theta, 0.0, tau)
+    expected_b = (1.0 - math.exp(-kappa * tau)) / kappa
+    expected_a = math.exp(theta * (expected_b - tau))
+    assert math.isclose(b_det, expected_b, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(a_det, expected_a, rel_tol=1e-12, abs_tol=1e-12)
+
+    p_cir = QuantumCIRBondPricer.zero_coupon_bond_price(r0, kappa, theta, 0.0, tau)
+    p_vas = QuantumVasicekBondPricer.zero_coupon_bond_price(r0, kappa, theta, 0.0, tau)
+    assert math.isclose(p_cir, p_vas, rel_tol=1e-12, abs_tol=1e-12)
+
+    a_k0, b_k0 = QuantumCIRBondPricer._cir_ab(0.0, theta, 0.0, tau)
+    assert a_k0 == 1.0
+    assert math.isclose(b_k0, tau, rel_tol=1e-12, abs_tol=1e-12)
+    p_k0 = QuantumCIRBondPricer.zero_coupon_bond_price(r0, 0.0, theta, 0.0, tau)
+    assert math.isclose(p_k0, math.exp(-r0 * tau), rel_tol=1e-12, abs_tol=1e-12)
+
+    a_k0_s, b_k0_s = QuantumCIRBondPricer._cir_ab(0.0, theta, 0.1, tau)
+    gamma = math.sqrt(2.0) * 0.1
+    assert math.isclose(a_k0_s, 1.0, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(b_k0_s, (2.0 / gamma) * math.tanh(0.5 * gamma * tau), rel_tol=1e-12)
+
+    assert QuantumCIRBondPricer._cir_ab(kappa, theta, 0.0, 0.0) == (1.0, 0.0)
+    assert QuantumCIRBondPricer.zero_coupon_bond_price(r0, kappa, theta, 0.0, 0.0) == 1.0
+
+
+def test_cir_ab_continuity_as_sigma_approaches_zero() -> None:
+    kappa, theta, tau = 0.5, 0.04, 2.0
+    a0, b0 = QuantumCIRBondPricer._cir_ab(kappa, theta, 0.0, tau)
+
+    for sig, tol in ((1e-4, 1e-6), (1e-6, 1e-10), (1e-10, 1e-12)):
+        a_s, b_s = QuantumCIRBondPricer._cir_ab(kappa, theta, sig, tau)
+        assert math.isclose(a_s, a0, rel_tol=tol, abs_tol=tol)
+        assert math.isclose(b_s, b0, rel_tol=tol, abs_tol=tol)
+
+
+def test_cir_ab_rejects_negative_or_non_finite_parameters() -> None:
+    invalid_cases = (
+        (-0.1, 0.05, 0.1, 1.0),
+        (0.5, -0.01, 0.1, 1.0),
+        (0.5, 0.05, -0.1, 1.0),
+        (0.5, 0.05, 0.1, -1.0),
+        (float("nan"), 0.05, 0.1, 1.0),
+        (0.5, float("inf"), 0.1, 1.0),
+        (0.5, 0.05, float("nan"), 1.0),
+        (0.5, 0.05, 0.1, float("inf")),
+    )
+    for params in invalid_cases:
+        with pytest.raises(ValidationError):
+            QuantumCIRBondPricer._cir_ab(*params)
+
+    with pytest.raises(ValidationError):
+        QuantumCIRBondPricer.zero_coupon_bond_price(float("nan"), 0.5, 0.05, 0.1, 1.0)
+
+
+def test_american_barrier_pde_solver_validates_zero_and_invalid_inputs() -> None:
+    solver = AmericanBarrierPDESolver(n_space=60, n_time=60)
+
+    # _bsm_euro
+    for args in (
+        (100.0, 100.0, 0.05, 0.0, 0.0, 1.0, "call"),
+        (100.0, 100.0, 0.05, 0.0, 0.2, 0.0, "put"),
+        (0.0, 100.0, 0.05, 0.0, 0.2, 1.0, "call"),
+        (100.0, -5.0, 0.05, 0.0, 0.2, 1.0, "call"),
+        (100.0, 100.0, float("nan"), 0.0, 0.2, 1.0, "call"),
+        (100.0, 100.0, 0.05, float("inf"), 0.2, 1.0, "call"),
+    ):
+        with pytest.raises(ValidationError):
+            AmericanBarrierPDESolver._bsm_euro(*args)
+
+    # reiner_rubinstein_down_out_call (including spot <= barrier with invalid sigma/T)
+    for args in (
+        (100.0, 100.0, 80.0, 0.05, 0.0, 0.0, 1.0),
+        (100.0, 100.0, 80.0, 0.05, 0.0, 0.2, 0.0),
+        (70.0, 100.0, 80.0, 0.05, 0.0, 0.0, 1.0),
+        (100.0, 100.0, 0.0, 0.05, 0.0, 0.2, 1.0),
+        (-10.0, 100.0, 80.0, 0.05, 0.0, 0.2, 1.0),
+        (100.0, 0.0, 80.0, 0.05, 0.0, 0.2, 1.0),
+    ):
+        with pytest.raises(ValidationError):
+            AmericanBarrierPDESolver.reiner_rubinstein_down_out_call(*args)
+
+    # price_american
+    for kwargs in (
+        {"spot": 100.0, "strike": 100.0, "rate": 0.05, "sigma": 0.0, "maturity": 1.0},
+        {"spot": 100.0, "strike": 100.0, "rate": 0.05, "sigma": 0.2, "maturity": 0.0},
+        {"spot": 0.0, "strike": 100.0, "rate": 0.05, "sigma": 0.2, "maturity": 1.0},
+        {"spot": 100.0, "strike": 0.0, "rate": 0.05, "sigma": 0.2, "maturity": 1.0},
+        {"spot": 100.0, "strike": 100.0, "rate": float("nan"), "sigma": 0.2, "maturity": 1.0},
+        {
+            "spot": 100.0,
+            "strike": 100.0,
+            "rate": 0.05,
+            "sigma": 0.2,
+            "maturity": 1.0,
+            "dividend": float("inf"),
+        },
+    ):
+        with pytest.raises(ValidationError):
+            solver.price_american(**kwargs)
+
+    # price_down_and_out_call
+    for kwargs in (
+        {
+            "spot": 100.0,
+            "strike": 100.0,
+            "barrier": 80.0,
+            "rate": 0.05,
+            "sigma": 0.0,
+            "maturity": 1.0,
+        },
+        {
+            "spot": 100.0,
+            "strike": 100.0,
+            "barrier": 80.0,
+            "rate": 0.05,
+            "sigma": 0.2,
+            "maturity": 0.0,
+        },
+        {
+            "spot": 70.0,
+            "strike": 100.0,
+            "barrier": 80.0,
+            "rate": 0.05,
+            "sigma": 0.0,
+            "maturity": 1.0,
+        },
+        {
+            "spot": 100.0,
+            "strike": 100.0,
+            "barrier": 0.0,
+            "rate": 0.05,
+            "sigma": 0.2,
+            "maturity": 1.0,
+        },
+        {
+            "spot": 100.0,
+            "strike": -1.0,
+            "barrier": 80.0,
+            "rate": 0.05,
+            "sigma": 0.2,
+            "maturity": 1.0,
+        },
+    ):
+        with pytest.raises(ValidationError):
+            solver.price_down_and_out_call(**kwargs)
+
+    # Sanity check that valid inputs still work cleanly
+    res = solver.price_american(100.0, 100.0, 0.05, 0.2, 1.0, option_type="put")
+    assert res.price >= res.european_price > 0.0
+    do_res = solver.price_down_and_out_call(100.0, 100.0, 80.0, 0.05, 0.2, 1.0)
+    assert 0.0 < do_res.price <= do_res.european_price
+
+
+def test_finance_init_pyi_stub_matches_all_exports() -> None:
+    stub_path = Path(finance.__file__).with_name("__init__.pyi")
+    tree = ast.parse(stub_path.read_text(encoding="utf-8"))
+    stub_symbols: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                stub_symbols.add(alias.asname or alias.name)
+
+    expected_all = set(finance.__all__)
+    expected_modules = set(_exports.MODULES)
+
+    missing = sorted(expected_all - stub_symbols)
+    extra = sorted((stub_symbols - expected_all) - expected_modules)
+    assert missing == [], f"Symbols missing from finance/__init__.pyi: {missing}"
+    assert extra == [], f"Unexpected symbols in finance/__init__.pyi: {extra}"
+
+    for sym in (
+        "QuantumAsianPricer",
+        "QuantumAsianResult",
+        "QuantumCIRBondPricer",
+        "QuantumCIRBondResult",
+        "QuantumDupireLocalVolPricer",
+        "QuantumLocalVolResult",
+        "QuantumPortfolioCVaRDecomposer",
+        "QuantumPortfolioCVaRResult",
+        "QuantumSwaptionPricer",
+        "QuantumSwaptionResult",
+    ):
+        assert hasattr(finance, sym), f"{sym} not resolvable from openqml.finance"

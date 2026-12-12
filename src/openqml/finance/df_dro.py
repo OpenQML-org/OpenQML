@@ -124,7 +124,12 @@ def solve_deadzone_projection(
     kappa = tc_penalty * c
 
     # Shift z by its median to avoid catastrophic cancellation when z has large common offset.
-    z_shift = float(np.median(z))
+    z_sorted = np.sort(z)
+    mid_idx = len(z_sorted) // 2
+    if len(z_sorted) % 2 == 1:
+        z_shift = float(z_sorted[mid_idx])
+    else:
+        z_shift = 0.5 * float(z_sorted[mid_idx - 1]) + 0.5 * float(z_sorted[mid_idx])
     z_s = z - z_shift
 
     # All kinks of the piecewise-linear non-increasing function S(nu) = sum_i w_i(nu):
@@ -166,7 +171,7 @@ def solve_deadzone_projection(
         s_hi = float(np.sum(_eval_primal(z_s, w_prev, kappa, lo, hi, nu_hi)))
         # S(nu) is strictly affine on [nu_lo, nu_hi] since no kinks lie strictly inside!
         if abs(s_lo - s_hi) <= 1e-15:
-            nu_s = 0.5 * (nu_lo + nu_hi)
+            nu_s = 0.5 * nu_lo + 0.5 * nu_hi
         elif (
             abs(s_hi - budget) <= 1e-14
             and right + 1 < len(kinks)
@@ -196,10 +201,10 @@ def solve_deadzone_projection(
                 p_end = p_hi
             else:
                 p_end = p_lo
-            nu_s = 0.5 * (float(kinks[right]) + float(kinks[p_end]))
+            nu_s = 0.5 * float(kinks[right]) + 0.5 * float(kinks[p_end])
         else:
-            frac = (s_lo - budget) / (s_lo - s_hi)
-            nu_s = nu_lo + float(np.clip(frac, 0.0, 1.0)) * (nu_hi - nu_lo)
+            frac = float(np.clip((s_lo - budget) / (s_lo - s_hi), 0.0, 1.0))
+            nu_s = (1.0 - frac) * nu_lo + frac * nu_hi
             # Refine nu_s with one secant/bisection polish when z has huge dynamic range
             s_cur = float(np.sum(_eval_primal(z_s, w_prev, kappa, lo, hi, nu_s)))
             if abs(s_cur - budget) > 1e-13:
@@ -209,9 +214,11 @@ def solve_deadzone_projection(
                         lo_b = nu_s
                     else:
                         hi_b = nu_s
-                    nu_s = 0.5 * (lo_b + hi_b)
+                    nu_s = 0.5 * lo_b + 0.5 * hi_b
                     s_cur = float(np.sum(_eval_primal(z_s, w_prev, kappa, lo, hi, nu_s)))
-                    if abs(s_cur - budget) <= 1e-14 or (hi_b - lo_b) <= 1e-15 * max(1.0, abs(nu_s)):
+                    if abs(s_cur - budget) <= 1e-14 or (0.5 * hi_b - 0.5 * lo_b) <= 0.5e-15 * max(
+                        1.0, abs(nu_s)
+                    ):
                         break
 
     nu_star = nu_s + z_shift

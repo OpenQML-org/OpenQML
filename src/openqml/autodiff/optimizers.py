@@ -164,11 +164,11 @@ class CosineWarmupSchedule:
     def lr_at(self, step: int) -> float:
         step_val = _validate_int_scalar(step, "step", min_value=0)
         if self.warmup_steps > 0 and step_val < self.warmup_steps:
-            return self.base_lr * float(step_val + 1) / float(self.warmup_steps)
+            return self.base_lr * ((step_val + 1) / self.warmup_steps)
         if step_val >= self.total_steps:
             return self.min_lr
         decay_steps = self.total_steps - self.warmup_steps
-        progress = float(step_val - self.warmup_steps) / float(decay_steps)
+        progress = (step_val - self.warmup_steps) / decay_steps
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return self.min_lr + (self.base_lr - self.min_lr) * cosine
 

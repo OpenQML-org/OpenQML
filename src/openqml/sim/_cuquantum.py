@@ -11,7 +11,12 @@ from ..errors import MissingDependencyError, ResourceError, ValidationError
 from ..ir.parameters import _checked, _ParameterColumns
 from ..runtime._dependencies import load_dependency
 from ..runtime.backends import BackendCapabilities
-from ._cuda import CUDABackend, _fp32_binding_value, _fp32_circuit
+from ._cuda import (
+    CUDABackend,
+    _fp32_binding_value,
+    _fp32_circuit,
+    _reducible_fp32_parameters,
+)
 from .dense import (
     _apply_operation,
     _evolve_fused,
@@ -150,8 +155,10 @@ class CuQuantumBackend(CUDABackend):
             raise ResourceError(
                 "cuStateVec execution requires a stream outside CUDA Graph capture."
             )
+        reducible = None
         if like.dtype == torch.float32:
             circuit = _fp32_circuit(circuit, allow_parameters=True)
+            reducible = _reducible_fp32_parameters(circuit)
         bindings = {} if bindings is None else bindings
         if not isinstance(bindings, Mapping) or set(bindings) != set(circuit.parameters):
             raise ValidationError(
@@ -162,7 +169,7 @@ class CuQuantumBackend(CUDABackend):
             limits = {}
             for name, value in bindings.items():
                 if like.dtype == torch.float32:
-                    value = _fp32_binding_value(value, torch)
+                    value = _fp32_binding_value(value, torch, reduce_angle=(name in reducible))
                 else:
                     value = _checked(
                         np.asarray(value) if isinstance(value, (list, tuple)) else value
@@ -172,11 +179,11 @@ class CuQuantumBackend(CUDABackend):
                     value, torch.isfinite(value), "Circuit parameter exceeds GPU precision."
                 )
             bindings = limits
+        single = ops.dtype == torch.complex64
+        itemsize = 8 if single else 16
         shape = _state_batch_shape(ops, bindings, batch_shape)
         rows, width = math.prod(shape), circuit.num_qubits
-        _resource_check(
-            circuit, options.max_qubits, options.max_memory_mb, rows, itemsize=self._state_itemsize
-        )
+        _resource_check(circuit, options.max_qubits, options.max_memory_mb, rows, itemsize=itemsize)
         if rows >= 1 << 31:
             raise ResourceError("cuStateVec batch exceeds the matrix index range.")
         stride = 1 << width
@@ -187,7 +194,6 @@ class CuQuantumBackend(CUDABackend):
                 return state
             state[..., 0] = 1
             sdk, dtype, compute = _library(torch.version.cuda)
-            single = self.precision == "float32"
             datatype = dtype.CUDA_C_32F if single else dtype.CUDA_C_64F
             computation = compute.COMPUTE_32F if single else compute.COMPUTE_64F
             handle, workspace, indices = sdk.create(), None, None
@@ -198,8 +204,8 @@ class CuQuantumBackend(CUDABackend):
                 dimension = 1 << len(wires)
                 shared = all(size == 1 for size in matrix.shape[:-2])
                 count = 1 if shared else rows
-                packed_bytes = count * dimension**2 * self._state_itemsize
-                required = 2 * current.numel() * self._state_itemsize + 2 * packed_bytes + 4 * rows
+                packed_bytes = count * dimension**2 * itemsize
+                required = 2 * current.numel() * itemsize + 2 * packed_bytes + 4 * rows
                 if required > budget:
                     raise ResourceError("cuStateVec matrix and state exceed max_memory_mb.")
                 matrix = matrix.resolve_conj().resolve_neg()
