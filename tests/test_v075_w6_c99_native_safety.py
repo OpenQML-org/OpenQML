@@ -8,6 +8,7 @@ import platform
 import shlex
 import shutil
 import subprocess
+import sys
 import sysconfig
 import tempfile
 from pathlib import Path
@@ -34,7 +35,10 @@ def _compile_cpu_kernels(build_dir: Path, *, extra_flags: tuple[str, ...] = ()):
         if compiler[0] is None:
             pytest.skip("A C compiler is required.")
     include_dir = sysconfig.get_path("include")
-    so_path = build_dir / "_cpu_kernels_w6_test.abi3.so"
+    stable_abi = sys.version_info >= (3, 11) and not sysconfig.get_config_var("Py_GIL_DISABLED")
+    suffix = ".abi3.so" if stable_abi else sysconfig.get_config_var("EXT_SUFFIX")
+    so_path = build_dir / f"_cpu_kernels_w6_test{suffix}"
+    abi_flags = ["-DPy_LIMITED_API=0x030B0000"] if stable_abi else []
     cmd = [
         *compiler,
         "-std=c99",
@@ -44,7 +48,7 @@ def _compile_cpu_kernels(build_dir: Path, *, extra_flags: tuple[str, ...] = ()):
         "-Wall",
         "-Wextra",
         "-Werror",
-        "-DPy_LIMITED_API=0x030B0000",
+        *abi_flags,
         *extra_flags,
         f"-I{include_dir}",
         str(C_SRC),
@@ -67,6 +71,10 @@ def _compile_cpu_kernels(build_dir: Path, *, extra_flags: tuple[str, ...] = ()):
 
 @pytest.fixture(scope="module")
 def c_kernels():
+    def source_extensions():
+        return {p: p.stat().st_mtime_ns for p in (ROOT / "src" / "openqml").rglob("*.so")}
+
+    before = source_extensions()
     with tempfile.TemporaryDirectory(prefix="openqml_w6_c99_") as tmp:
         build_dir = Path(tmp)
         flags: list[str] = []
@@ -76,10 +84,11 @@ def c_kernels():
             mod = _compile_cpu_kernels(build_dir, extra_flags=tuple(flags))
         except RuntimeError:
             mod = _compile_cpu_kernels(build_dir)
+        assert source_extensions() == before, "Test build changed native files under src/openqml"
         yield mod
 
 
-def test_c99_strict_compile_no_so_left_in_src(c_kernels):
+def test_c99_strict_compile_exports_required_kernels(c_kernels):
     expected = {
         "apply",
         "apply_two_qubit_batch",
@@ -97,8 +106,6 @@ def test_c99_strict_compile_no_so_left_in_src(c_kernels):
         "apply_grover_power",
     }
     assert expected.issubset(set(dir(c_kernels)))
-    leftover_so = list((ROOT / "src" / "openqml").rglob("*.so"))
-    assert leftover_so == [], f"Unexpected .so files under src/openqml: {leftover_so}"
 
 
 def test_dtype_and_contiguity_guards(c_kernels):
