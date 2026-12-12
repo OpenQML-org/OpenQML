@@ -1,12 +1,23 @@
 """Canonical package ownership and compatibility imports share one implementation."""
 
 import importlib
+import runpy
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 import openqml as oq
+
+
+def test_quickstart_runs_classification_and_finance_without_torch(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    example = Path(__file__).resolve().parents[1] / "examples" / "ten_minute_quickstart.py"
+    runpy.run_path(str(example), run_name="__main__")
+    output = capsys.readouterr().out
+    assert "QuantumClassifier test accuracy" in output
+    assert "QuantAlphaSignal out-of-sample IC" in output
 
 
 def test_retired_modules_and_exports_stay_out_of_the_public_namespace():

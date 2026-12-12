@@ -162,12 +162,15 @@ print(f"Out-of-sample IC: {alpha.information_coefficient(factors[60:], fwd_ret[6
 
 ## Example scripts
 
-Run these scripts from the root of a source checkout.
+Run these commands from the root of a source checkout. All three scripts work
+with the base installation. If PyTorch is installed, the first two also show
+how to train layers inside a PyTorch model.
 
 ```sh
-PYTHONPATH=src python examples/ten_minute_quickstart.py
-PYTHONPATH=src python examples/pytorch_zero_physics.py
-PYTHONPATH=src python examples/quant_zero_physics.py
+python -m pip install -e .
+python examples/ten_minute_quickstart.py
+python examples/pytorch_zero_physics.py
+python examples/quant_zero_physics.py
 ```
 
 ## Further reading

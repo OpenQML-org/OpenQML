@@ -13,6 +13,8 @@ Run:
 
 from __future__ import annotations
 
+from importlib.util import find_spec
+
 import numpy as np
 
 from openqml import (
@@ -96,12 +98,10 @@ def run_tabular_regressor() -> None:
 
 
 def main() -> None:
-    try:
-        import torch  # noqa: F401
-
-        run_pytorch_workflow()
-    except ImportError:
+    if find_spec("torch") is None:
         run_numpy_fallback()
+    else:
+        run_pytorch_workflow()
 
     run_tabular_regressor()
 

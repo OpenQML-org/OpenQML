@@ -1,4 +1,4 @@
-"""Runnable quickstart covering four OpenQML workflows.
+"""Run classification and finance examples, plus two PyTorch examples if available.
 
 Run:
     PYTHONPATH=src python3 examples/ten_minute_quickstart.py
@@ -7,16 +7,12 @@ Run:
 from __future__ import annotations
 
 import math
+from importlib.util import find_spec
 
 import numpy as np
 
 import openqml
-from openqml.quickstart import (
-    QuantumResidualBlock,
-    embed_quantum_layer,
-    quick_benchmark,
-    suggest_config,
-)
+from openqml.quickstart import QuantumResidualBlock, embed_quantum_layer, suggest_config
 
 
 def scenario_1_torch_sequential() -> None:
@@ -83,9 +79,7 @@ def scenario_3_sklearn_classifier() -> None:
     perm = rng.permutation(100)
     x, y = x[perm], y[perm]
 
-    clf = openqml.QuantumClassifier(
-        in_features=3, n_classes=2, capacity="small", epochs=25, lr=0.08, seed=42
-    )
+    clf = openqml.QuantumClassifier(capacity="small", epochs=25, lr=0.08, seed=42)
     clf.fit(x[:70], y[:70])
     acc = clf.score(x[70:], y[70:])
     print(f"[Scenario 3] QuantumClassifier test accuracy: {acc:.3f}")
@@ -111,11 +105,13 @@ def scenario_4_quant_finance() -> None:
 
 
 def main() -> None:
-    scenario_1_torch_sequential()
-    scenario_2_embed_quantum_layer()
+    if find_spec("torch") is None:
+        print('For scenarios 1 and 2, run python -m pip install "openqml[torch]".')
+    else:
+        scenario_1_torch_sequential()
+        scenario_2_embed_quantum_layer()
     scenario_3_sklearn_classifier()
     scenario_4_quant_finance()
-    print(quick_benchmark("classification", seed=42))
 
 
 if __name__ == "__main__":
