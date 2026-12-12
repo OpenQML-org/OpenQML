@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .._math import _popcount_uint
 from ..compute.kernel import get_compute_kernel
 from ..errors import BackendError, NumericalError, ValidationError, _as_tuple
 from ..ir.core import integer
@@ -20,20 +21,7 @@ from ..ir.observables import (
 from ..ir.parameters import real
 from ..runtime.backends import BackendCapabilities, ExecutionOptions, get_backend
 
-_HAS_BITWISE_COUNT = hasattr(np, "bitwise_count")
-_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 _CODE_TO_PAULI = ("I", "X", "Z", "Y")
-
-
-def _popcount_uint(arr: np.ndarray) -> np.ndarray:
-    """Elementwise population count for unsigned integer arrays."""
-    if _HAS_BITWISE_COUNT:
-        return np.bitwise_count(arr)
-    itemsize = arr.dtype.itemsize
-    if itemsize == 1:
-        return _POPCOUNT_LUT[arr]
-    raw = arr.view(np.uint8).reshape(arr.shape + (itemsize,))
-    return _POPCOUNT_LUT[raw].sum(axis=-1, dtype=np.uint8)
 
 
 def _pack_bits_compact(bits: np.ndarray) -> np.ndarray:

@@ -112,7 +112,7 @@ def test_cirq_all_gate_families_unitary_and_roundtrip_equivalence():
         cirq.ZZPowGate(exponent=0.35, global_shift=-0.25)(q0, q2),
         cirq.CZPowGate(exponent=0.45, global_shift=0.15)(q0, q1),
         cirq.CXPowGate(exponent=0.3, global_shift=-0.2)(q1, q2),
-        cirq.CYPowGate(exponent=-0.25, global_shift=0.05)(q0, q2),
+        cirq.YPowGate(exponent=-0.25).controlled()(q0, q2),
         cirq.FSimGate(theta=0.4, phi=0.7)(q0, q1),
         cirq.ISwapPowGate(exponent=0.3, global_shift=0.1)(q1, q2),
         cirq.PhasedXPowGate(phase_exponent=0.2, exponent=0.5, global_shift=-0.25)(q0),
@@ -233,8 +233,8 @@ def test_cirq_error_diagnostics_and_budgets():
     assert exc_info.value.diagnostics[0].code == "EXPANSION_LIMIT"
 
 
-def test_cirq_fallback_without_fast_moment_or_gate_op_hooks(monkeypatch):
-    """Adapter falls back cleanly when Cirq lacks _from_moments or fast GateOperation hooks."""
+def test_cirq_fallback_without_fast_gate_op_hooks(monkeypatch):
+    """Adapter falls back cleanly when fast GateOperation hooks are unavailable."""
     q0, q1 = cirq.LineQubit.range(2)
     native = cirq.Circuit(
         cirq.H(q0),
@@ -251,7 +251,6 @@ def test_cirq_fallback_without_fast_moment_or_gate_op_hooks(monkeypatch):
     fallback_dispatch = SimpleNamespace(
         **{
             **real_dispatch.__dict__,
-            "use_fast_moments": False,
             "can_fast_gate_op": False,
             "fixed_fast_on": {k: False for k in real_dispatch.fixed_fast_on},
             "meas_fast_on": False,

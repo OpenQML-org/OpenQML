@@ -2874,26 +2874,68 @@ class AdjointPlan:
         budget_bytes = int(memory_budget(self.max_memory_mb) * (1 << 20))
         return min(4 * 1024 * 1024, max(0, budget_bytes // 10))
 
+    def _readout_batches(self, bindings, count, size):
+        for start in range(0, count, size):
+            rows = slice(start, min(start + size, count))
+            local = {name: column[rows] for name, column in bindings.items()}
+            state = _forward(
+                self.circuit,
+                local,
+                rows.stop - start,
+                max_memory_mb=self.max_memory_mb,
+                _schedule=self._schedule,
+            )
+            values = _expectations_from_state(
+                state, self.observables, self.circuit.num_qubits, _NUMPY_OPS
+            )
+            if not np.isfinite(values).all():
+                raise ValidationError("Expectation values exceed finite real precision.")
+            yield rows, local, state, values
+
     def expectations(self, bindings_batch, *, batch_chunk_size=None, batch_size=None):
         """Evaluate ordered real readouts directly, without constructing bound IR copies."""
         bindings, count = self._bindings(bindings_batch, batch_size)
         size = self._chunk_size(count, batch_chunk_size)
         result = np.empty((count, len(self.observables)))
-        for start in range(0, count, size):
-            end = min(start + size, count)
-            state = _forward(
-                self.circuit,
-                {n: v[start:end] for n, v in bindings.items()},
-                end - start,
-                max_memory_mb=self.max_memory_mb,
-                _schedule=self._schedule,
-            )
-            result[start:end] = _expectations_from_state(
-                state, self.observables, self.circuit.num_qubits, _NUMPY_OPS
-            )
-        if not np.isfinite(result).all():
-            raise ValidationError("Expectation values exceed finite real precision.")
+        for rows, _, _, values in self._readout_batches(bindings, count, size):
+            result[rows] = values
         return result
+
+    def _reverse_batch(self, local, state, cotangents, derivatives, n_params, max_diag_bytes):
+        costate = _costate_fast(
+            state,
+            self.observables,
+            cotangents,
+            self._fast_obs,
+            self.circuit.num_qubits,
+            self._diag_cache,
+            max_diag_bytes,
+            self._costate_terms,
+        )
+        return _reverse(
+            self.circuit, local, state, costate, derivatives, n_params, _schedule=self._schedule
+        )
+
+    def _training_batches(self, bindings_batch, output_gradient, *, batch_size):
+        """Differentiate each chunk before releasing its forward state."""
+        bindings, count = self._bindings(bindings_batch, batch_size)
+        size = self._chunk_size(count, None)
+        max_diag_bytes = self._max_diag_bytes()
+        for rows, local, state, values in self._readout_batches(bindings, count, size):
+            cot = _real_array(output_gradient(rows, values), values.shape, "Cotangents")
+            active = np.any(cot != 0, axis=1)
+            if not active.any():
+                continue
+            if not active.all():
+                rows = np.flatnonzero(active) + rows.start
+                local = {name: column[active] for name, column in local.items()}
+                state, cot = state[active], cot[active]
+            yield (
+                rows,
+                self._reverse_batch(
+                    local, state, cot, self._derivatives, len(self.parameters), max_diag_bytes
+                ),
+            )
 
     def vjp(
         self, bindings_batch, cotangents, *, parameters=None, batch_chunk_size=None, batch_size=None
@@ -2985,24 +3027,8 @@ class AdjointPlan:
                 max_memory_mb=self.max_memory_mb,
                 _schedule=self._schedule,
             )
-            costate = _costate_fast(
-                state,
-                self.observables,
-                values[indices],
-                self._fast_obs,
-                width,
-                self._diag_cache,
-                max_diag_bytes,
-                self._costate_terms,
-            )
-            result[indices] = _reverse(
-                self.circuit,
-                local,
-                state,
-                costate,
-                derivatives,
-                len(names),
-                _schedule=self._schedule,
+            result[indices] = self._reverse_batch(
+                local, state, values[indices], derivatives, len(names), max_diag_bytes
             )
         return result
 

@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from .._math import _popcount_uint
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, integer
 from ..ir.observables import Hamiltonian, PauliString
@@ -119,14 +120,7 @@ def _symp_parity_u64(arr: np.ndarray, num_qubits: int) -> np.ndarray:
 
 
 def _popcount_u64(arr: np.ndarray) -> np.ndarray:
-    """Overflow-free SWAR vectorized popcount for uint64 arrays."""
-    x = arr - ((arr >> np.uint64(1)) & np.uint64(0x5555555555555555))
-    x = (x & np.uint64(0x3333333333333333)) + ((x >> np.uint64(2)) & np.uint64(0x3333333333333333))
-    x = (x + (x >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
-    x = x + (x >> np.uint64(8))
-    x = x + (x >> np.uint64(16))
-    x = x + (x >> np.uint64(32))
-    return (x & np.uint64(0x7F)).astype(np.int64)
+    return _popcount_uint(arr).astype(np.int64, copy=False)
 
 
 def _bit_reverse(val: int, num_bits: int) -> int:

@@ -387,7 +387,9 @@ class SABRSmileCalibrator:
             )
             density[idx] = exp_rt * (cp - 2.0 * c0 + cm) / (eps_k * eps_k)
 
-        integral = float(np.trapezoid(np.maximum(density, 0.0), grid))
+        nonnegative = np.maximum(density, 0.0)
+        trapezoid = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        integral = float(trapezoid(nonnegative, grid))
         arb_free = bool(np.min(density) >= -1e-6)
         return SABRCalibrationResult(
             params=opt_p,
@@ -395,7 +397,7 @@ class SABRSmileCalibrator:
             max_abs_vol_err=float(np.max(np.abs(err))),
             fitted_vols=fitted,
             strikes=grid,
-            density=np.maximum(density, 0.0),
+            density=nonnegative,
             density_integral=integral,
             arbitrage_free=arb_free,
         )

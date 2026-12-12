@@ -86,12 +86,12 @@ def run_numpy_fallback() -> None:
 def run_tabular_regressor() -> None:
     """Standalone tabular regression in NumPy."""
     rng = np.random.default_rng(0)
-    x = rng.normal(size=(80, 4))
+    x = rng.normal(size=(400, 4))
     y = np.sin(x[:, 0]) + 0.5 * x[:, 1] - 0.2 * x[:, 2]
 
-    reg = QuantumRegressor(in_features=4, capacity="small", epochs=25, lr=0.08, seed=0)
-    reg.fit(x[:60], y[:60])
-    r2 = reg.score(x[60:], y[60:])
+    reg = QuantumRegressor(capacity="small", epochs=60, seed=0)
+    reg.fit(x[:300], y[:300])
+    r2 = reg.score(x[300:], y[300:])
     print(f"[NumPy] QuantumRegressor test R^2: {r2:.3f}")
 
 

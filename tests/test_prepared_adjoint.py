@@ -142,6 +142,34 @@ def test_working_budget_shrinks_chunks_without_changing_results(monkeypatch, kin
         pytest.fail("Numerical results differ.")
 
 
+def test_training_reuses_each_bounded_forward_state_and_skips_zero_gradients(monkeypatch):
+    import openqml.autodiff.adjoint as engine
+    from openqml.qml.unified_hybrid import UnifiedHybridLayer
+
+    layer = UnifiedHybridLayer.from_dims(3, depth=1, seed=4, max_memory_mb=0.007)
+    x = np.linspace(-0.6, 0.7, 15).reshape(5, 3)
+    w = layer.init_weights
+    y = layer.forward(x, w)
+    cot = y.copy()
+    cot[1:4] = 0
+    expected = layer.vjp(x, w, cot)
+    forward, sizes = engine._forward, []
+
+    def track(circuit, bindings, count, **kwargs):
+        sizes.append(count)
+        return forward(circuit, bindings, count, **kwargs)
+
+    def gradient(rows, values):
+        np.testing.assert_allclose(values, y[rows], atol=1e-13)
+        return cot[rows]
+
+    monkeypatch.setattr(engine, "_forward", track)
+    actual = layer._training_vjp(x, w, gradient)
+    assert sizes == [2, 2, 1]
+    for got, wanted in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(got, wanted, rtol=1e-12, atol=1e-13)
+
+
 def test_jvp_gate_work_is_independent_of_the_number_of_readouts(monkeypatch):
     import openqml.adjoint as engine
 

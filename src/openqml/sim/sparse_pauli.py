@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from .._math import _popcount_uint
 from ..autodiff._common import _binding_columns
 from ..compute.kernel import get_compute_kernel, memory_budget
 from ..errors import ResourceError, ValidationError
@@ -30,7 +31,6 @@ from ..ir.parameters import real
 from .dense import _I, _X, _Y, _Z, _gate_matrix, _TensorOps
 from .pauli import _CLIFFORD, _ROTATIONS, _clifford, _clifford_table, _masks, _rotation_sign
 
-_HAS_BITWISE_COUNT = hasattr(np, "bitwise_count")
 _U64_ZERO = np.uint64(0)
 _U64_ONE = np.uint64(1)
 _U64_TWO = np.uint64(2)
@@ -45,13 +45,7 @@ _BITREV8 = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], dtype=np.uin
 
 def _popcount_u64(arr: np.ndarray) -> np.ndarray:
     """Vectorized population count for uint64 arrays returning uint16 counts."""
-    if _HAS_BITWISE_COUNT:
-        return np.bitwise_count(arr).astype(np.uint16, copy=False)
-    x = np.asarray(arr, dtype=np.uint64)
-    x = x - ((x >> np.uint64(1)) & np.uint64(0x5555555555555555))
-    x = (x & np.uint64(0x3333333333333333)) + ((x >> np.uint64(2)) & np.uint64(0x3333333333333333))
-    x = (x + (x >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
-    return ((x * np.uint64(0x0101010101010101)) >> np.uint64(56)).astype(np.uint16)
+    return _popcount_uint(arr).astype(np.uint16, copy=False)
 
 
 def _bit_reverse_u64(arr: np.ndarray, num_qubits: int) -> np.ndarray:

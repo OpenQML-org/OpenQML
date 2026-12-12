@@ -8,6 +8,21 @@ import numpy as np
 
 from .ir.core import Circuit
 
+_BYTE_COUNTS = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
+
+
+def _count_bytes(words: np.ndarray) -> np.ndarray:
+    """Count set bits per unsigned word on NumPy 1.x, including strided arrays."""
+    if words.dtype.itemsize == 1:
+        return _BYTE_COUNTS[words]
+    data = np.ascontiguousarray(words).view(np.uint8)
+    return _BYTE_COUNTS[data.reshape(*words.shape, words.dtype.itemsize)].sum(
+        axis=-1, dtype=np.uint8
+    )
+
+
+_popcount_uint = getattr(np, "bitwise_count", _count_bytes)
+
 
 def _as_real_float64(x: Any, fn_name: str) -> np.ndarray:
     """Convert real numeric input to float64, rejecting boolean and complex values."""

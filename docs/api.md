@@ -27,6 +27,12 @@ names. PyTorch, JAX, Flax, and quantum SDKs load as the relevant APIs need them.
 | `create_model` / `list_models` | Use `list_models()` to see available architecture names and `create_model(architecture, **kwargs)` to instantiate one. |
 | `Model` | Array-based PyTorch, JAX, or Flax trainer with built-in `regression` and `classification` tasks. |
 
+The NumPy classifier and regressor record one loss per epoch in `loss_history_`.
+The classifier reports mean cross-entropy and the regressor reports mean square
+error on standardized targets. Both process rows in chunks and update the
+weights once per epoch. For the classifier, column `i` of `predict_proba(X)`
+corresponds to `classes_[i]`, even when the labels are nonconsecutive.
+
 ### Quantitative Finance Interfaces
 
 | Symbol | Signature / Purpose |

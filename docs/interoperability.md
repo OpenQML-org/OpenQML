@@ -22,10 +22,11 @@ pass `source_options={"layout": "physical"}` to retain the full routed register.
 carry only identities. `to_openfermion(observable)` exports the Pauli terms.
 
 Cirq imports retain symbolic FSim angles as commuting XX, YY and conditional
-phase rotations. Fractional iSWAP and phased-X powers also retain their
-parameters and global phase. The emitted rotations can be bound, differentiated
-or exported through the other adapters. Source expansion limits count each
-emitted operation, including a control-wire phase correction.
+phase rotations. Fractional iSWAP and phased-X powers keep their parameters
+and global phase. For a controlled Y rotation, OpenQML accepts both
+`cirq.ControlledGate(cirq.YPowGate(...))` and `cirq.CYPowGate(...)` on versions
+that provide it. The adapter accounts for the phase on the control wire when
+expanding these gates. Each emitted operation counts toward the expansion limit.
 
 ## Readouts in the source framework's measurement order
 

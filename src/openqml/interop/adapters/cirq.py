@@ -121,9 +121,9 @@ def _get_cirq_dispatch(cirq):
     }
     meas_fast_on = can_fast_gate_op and getattr(cirq.MeasurementGate, "on", None) is base_gate_on
 
-    moment_cls = getattr(cirq, "Moment", None)
-    from_moments = getattr(cirq.Circuit, "_from_moments", None)
-    use_fast_moments = moment_cls is not None and callable(from_moments)
+    cx_cy_pow_types = (cirq.CXPowGate,)
+    if hasattr(cirq, "CYPowGate"):
+        cx_cy_pow_types += (cirq.CYPowGate,)
 
     dispatch = SimpleNamespace(
         gate_op_type=gate_op_type,
@@ -140,7 +140,7 @@ def _get_cirq_dispatch(cirq):
         controlled_gate_type=cirq.ControlledGate,
         cz_pow_type=cirq.CZPowGate,
         cx_pow_type=cirq.CXPowGate,
-        cx_cy_pow_types=(cirq.CXPowGate, cirq.CYPowGate),
+        cx_cy_pow_types=cx_cy_pow_types,
         fsim_type=cirq.FSimGate,
         fsim_iswap_types=(cirq.FSimGate, cirq.ISwapPowGate),
         phased_x_type=cirq.PhasedXPowGate,
@@ -157,9 +157,6 @@ def _get_cirq_dispatch(cirq):
         fixed_out=fixed_out,
         rot_xyz_out=rot_xyz_out,
         rot_two_out=rot_two_out,
-        moment_cls=moment_cls,
-        from_moments=from_moments,
-        use_fast_moments=use_fast_moments,
     )
     _CACHED_CIRQ = cirq
     _CACHED_DISPATCH = dispatch
@@ -885,9 +882,6 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
     gate_op_type = d.gate_op_type
     base_gate_on = d.base_gate_on
     can_fast_gate_op = d.can_fast_gate_op
-    moment_cls = d.moment_cls
-    from_moments = d.from_moments
-    use_fast_moments = d.use_fast_moments
     obj_new = object.__new__
 
     qubits = cirq.LineQubit.range(circuit.num_qubits)
@@ -929,13 +923,7 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
         return res
 
     def _build_circuit(ops):
-        if use_fast_moments:
-            return from_moments([moment_cls(op, _flatten_contents=False) for op in ops], ())
-        dest = cirq.Circuit()
-        insert_new = cirq.InsertStrategy.NEW
-        for op in ops:
-            dest.append(op, strategy=insert_new)
-        return dest
+        return cirq.Circuit.from_moments(*map(cirq.Moment.from_ops, ops))
 
     def condition_expression(condition, bits):
         sympy = _get_sympy()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
 import time
@@ -11,7 +12,7 @@ import pytest
 
 from openqml import Circuit, Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString, estimate
 from openqml.compute.kernel import get_compute_kernel
-from openqml.errors import BackendError, NumericalError, ValidationError
+from openqml.errors import BackendError, ValidationError
 from openqml.ir.observables import _dense_word, _pauli_terms
 from openqml.sim.measurement import (
     MeasurementGroup,
@@ -73,10 +74,11 @@ def _reference_measurement_plan(observables):
 
 
 def _reference_statistics(counts, group, width, shots):
-    """Per-bitstring Python Welford reference for _statistics."""
+    """Use signed shot counts for the mean and Welford updates for covariance."""
     coefficients = np.asarray(group.coefficients)
     _, exponent = np.frexp(np.max(np.abs(coefficients), axis=1))
     coefficients = np.ldexp(coefficients, -exponent[:, None])
+    signed_counts = np.zeros(len(group.paulis), dtype=np.int64)
     mean = np.zeros(coefficients.shape[0])
     m2 = np.zeros((coefficients.shape[0], coefficients.shape[0]))
     total, origin = 0, None
@@ -91,6 +93,7 @@ def _reference_statistics(counts, group, width, shots):
                 for word in group.paulis
             ]
         )
+        signed_counts += count * signs
         if origin is None:
             origin, total = signs, count
             continue
@@ -101,7 +104,8 @@ def _reference_statistics(counts, group, width, shots):
         mean += weight * delta
         total = combined
     with np.errstate(over="ignore"):
-        mean = np.ldexp(mean + kernel.matmul(coefficients, origin), exponent)
+        averages = signed_counts / shots
+        mean = np.ldexp([math.fsum(row * averages) for row in coefficients], exponent)
         covariance = np.ldexp(m2 / (shots - 1), exponent[:, None] + exponent[None, :])
     return mean, covariance
 

@@ -91,31 +91,39 @@ opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
 
 ## Fit a classifier, regressor, or feature map
 
-Use `QuantumClassifier` for integer class labels and `QuantumRegressor` for
-continuous targets. A `QuantumFeatureMap` transforms feature rows into
-embeddings and can return their kernel matrix. All three accept NumPy arrays.
+Use `QuantumClassifier` for integer labels and `QuantumRegressor` for continuous
+targets. Both infer the input width from the training data. The classifier
+also learns the label set. This example trains on 300 rows and holds out
+100 rows for scoring.
 
 ```python
 import numpy as np
 from openqml import QuantumClassifier, QuantumRegressor, QuantumFeatureMap
 
 rng = np.random.default_rng(42)
-X = rng.normal(size=(80, 4))
+X = rng.normal(size=(400, 4))
 y_cls = (X[:, 0] ** 2 + X[:, 1] ** 2 > 1.5).astype(int)
 y_reg = np.sin(X[:, 0]) + 0.3 * X[:, 1]
+X_train, X_test = X[:300], X[300:]
 
-clf = QuantumClassifier(in_features=4, n_classes=2, capacity="small", epochs=20, seed=42)
-clf.fit(X[:60], y_cls[:60])
-print("Classification accuracy:", clf.score(X[60:], y_cls[60:]))
+clf = QuantumClassifier(capacity="small", epochs=60, seed=42)
+clf.fit(X_train, y_cls[:300])
+print("Classification accuracy:", clf.score(X_test, y_cls[300:]))
 
-reg = QuantumRegressor(in_features=4, capacity="small", epochs=20, seed=42)
-reg.fit(X[:60], y_reg[:60])
-print("Regression R^2:", reg.score(X[60:], y_reg[60:]))
+reg = QuantumRegressor(capacity="small", epochs=60, seed=42)
+reg.fit(X_train, y_reg[:300])
+print("Regression R^2:", reg.score(X_test, y_reg[300:]))
 
-fmap = QuantumFeatureMap(in_features=4, out_features=6, capacity="small", seed=42)
-Z = fmap.fit_transform(X[:20])
-K = fmap.kernel_matrix(X[:20])  # (20, 20) cosine similarity kernel matrix
+fmap = QuantumFeatureMap(out_features=6, capacity="small", seed=42)
+Z_train = fmap.fit_transform(X_train)
+Z_test = fmap.transform(X_test)
+K = fmap.kernel_matrix(X_test, X_train)
 ```
+
+The feature map learns its scaling from the training rows. Each row of
+`K` contains the cosine similarities between one test embedding and the
+300 training embeddings. To inspect training progress, read
+`clf.loss_history_` or `reg.loss_history_` after fitting.
 
 ## Allocate a portfolio and estimate risk
 

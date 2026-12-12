@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .._math import _popcount_uint
 from ..autodiff._common import _binding_columns, _names, _observables, _real_array
 from ..autodiff.adjoint import _costate, _derivative_matrix
 from ..errors import ValidationError
@@ -62,18 +63,10 @@ def _get_scipy_sparse():
     return _SCIPY_SPARSE
 
 
-def _popcount_u64(x: np.ndarray) -> np.ndarray:
-    """Vectorized population count for uint64 arrays."""
-    x = x - ((x >> np.uint64(1)) & np.uint64(0x5555555555555555))
-    x = (x & np.uint64(0x3333333333333333)) + ((x >> np.uint64(2)) & np.uint64(0x3333333333333333))
-    x = (x + (x >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
-    return ((x * np.uint64(0x0101010101010101)) & np.uint64(0xFFFFFFFFFFFFFFFF)) >> np.uint64(56)
-
-
 def _parity_u64(x: np.ndarray, mask: int) -> np.ndarray:
     """Return boolean parity (True if odd) of (x & mask) for uint64 array x."""
     masked = x & np.uint64(mask)
-    return (_popcount_u64(masked) & np.uint64(1)) != 0
+    return (_popcount_uint(masked) & np.uint64(1)) != 0
 
 
 def _pascal_table(n: int, k: int) -> np.ndarray:
@@ -444,7 +437,7 @@ def _compile_observable(sector: _SubspaceSector, observable) -> _CompiledObserva
                 continue
             cand_states = basis[cand_idx]
             half_bc = np.uint64(bc >> 1)
-            valid = _popcount_u64(cand_states & np.uint64(flip_mask)) == half_bc
+            valid = _popcount_uint(cand_states & np.uint64(flip_mask)) == half_bc
             if not np.any(valid):
                 continue
             src_idx = cand_idx[valid]

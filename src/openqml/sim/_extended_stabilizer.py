@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 
-from .._math import as_ir_circuit
+from .._math import _popcount_uint, as_ir_circuit
 from ..compute.kernel import get_compute_kernel
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.core import Circuit, Operation
@@ -737,8 +737,8 @@ class _CHFormState:
             tmask = np.uint64(target_mask)
             f_mask = _U64_0 - ((self.F >> qc) & _U64_1)
             self.F ^= f_mask & tmask
-            self.G ^= (np.bitwise_count(self.G & tmask) & _U64_1) << qc
-            self.M ^= (np.bitwise_count(self.M & tmask) & _U64_1) << qc
+            self.G ^= np.left_shift(_popcount_uint(self.G & tmask) & _U8_1, qc, dtype=np.uint64)
+            self.M ^= np.left_shift(_popcount_uint(self.M & tmask) & _U8_1, qc, dtype=np.uint64)
             return
         bc = 1 << ctrl
         F, G, M = self.F, self.G, self.M
@@ -759,7 +759,7 @@ class _CHFormState:
             m_mask = _U64_0 - ((self.M >> qt) & _U64_1)
             self.G ^= g_mask & cmask
             self.M ^= m_mask & cmask
-            self.F ^= (np.bitwise_count(self.F & cmask) & _U64_1) << qt
+            self.F ^= np.left_shift(_popcount_uint(self.F & cmask) & _U8_1, qt, dtype=np.uint64)
             return
         bt = 1 << target
         F, G, M = self.F, self.G, self.M
@@ -948,12 +948,12 @@ class _CHFormState:
         for p in range(n - 1):
             mp = M[p]
             if mp:
-                par = np.bitwise_count(mp & F[p + 1 :]) & _U64_1
+                par = _popcount_uint(mp & F[p + 1 :]) & _U64_1
                 if np.any(par):
                     Q_row[p] = np.bitwise_or.reduce(par << shifts[p + 1 :])
         T_Q = _build_xor_byte_table(Q_row, n_bytes)
 
-        h_bits = np.bitwise_count(F & sv_mask) & _U64_1
+        h_bits = _popcount_uint(F & sv_mask) & _U64_1
         h_vec = np.bitwise_or.reduce(h_bits << shifts) if n > 0 else _U64_0
 
         scale = self.omega * (2.0 ** (-0.5 * self.v.bit_count()))
@@ -995,7 +995,7 @@ class _CHFormState:
             lin_g = (lin_g + T_gamma[c, yb_a[:, c]]) & _U8_3
             acc_q ^= T_Q[c, yb_a[:, c]]
 
-        quad_h_par = (np.bitwise_count(y_a & (acc_q ^ h_vec)) & _U64_1).astype(np.uint8)
+        quad_h_par = (_popcount_uint(y_a & (acc_q ^ h_vec)) & _U64_1).astype(np.uint8)
         total_exp = (lin_g + (quad_h_par << _U8_1)) & _U8_3
         return alive_idx, phase_lut[total_exp]
 
@@ -1313,7 +1313,7 @@ class ExtendedStabilizerPlan:
                 q_shift = np.uint64(qubits[0])
                 anti = (((x ^ z) >> q_shift) & _U64_1) != _U64_0
             else:
-                anti = (np.bitwise_count((x & qz) ^ (z & qx)) & _U64_1) != _U64_0
+                anti = (_popcount_uint((x & qz) ^ (z & qx)) & _U64_1) != _U64_0
 
             if not np.any(anti):
                 continue
@@ -1347,8 +1347,8 @@ class ExtendedStabilizerPlan:
                 minus = (q_y & p_ox) | (q_oz & p_y) | (q_ox & p_oz)
                 exp = (
                     1
-                    + np.bitwise_count(plus).astype(np.int16)
-                    - np.bitwise_count(minus).astype(np.int16)
+                    + _popcount_uint(plus).astype(np.int16)
+                    - _popcount_uint(minus).astype(np.int16)
                 ) & 3
                 sgn = np.where(exp == 0, 1.0, -1.0)
                 c_new = ca * (s_th * sgn)
@@ -1416,7 +1416,7 @@ class ExtendedStabilizerPlan:
             qz_w = np.array([(qz_i >> (w * 64)) & mask64 for w in range(n_words)], dtype=np.uint64)
 
             anti = (
-                np.bitwise_count((x & qz_w) ^ (z & qx_w)).sum(axis=1, dtype=np.uint64) & _U64_1
+                _popcount_uint((x & qz_w) ^ (z & qx_w)).sum(axis=1, dtype=np.uint64) & _U64_1
             ) != _U64_0
             if not np.any(anti):
                 continue
@@ -1439,8 +1439,8 @@ class ExtendedStabilizerPlan:
             minus = (q_y & p_ox) | (q_oz & p_y) | (q_ox & p_oz)
             exp = (
                 1
-                + np.bitwise_count(plus).sum(axis=1, dtype=np.int32)
-                - np.bitwise_count(minus).sum(axis=1, dtype=np.int32)
+                + _popcount_uint(plus).sum(axis=1, dtype=np.int32)
+                - _popcount_uint(minus).sum(axis=1, dtype=np.int32)
             ) & 3
             sgn = np.where(exp == 0, 1.0, -1.0)
             c_new = ca * (s_th * sgn)
@@ -1601,8 +1601,8 @@ class ExtendedStabilizerPlan:
                     plus = (q_ox & b_y) | (q_y & b_oz) | (q_oz & b_ox)
                     minus = (q_y & b_ox) | (q_oz & b_y) | (q_ox & b_oz)
                     exp = (
-                        np.bitwise_count(plus).astype(np.int16)
-                        - np.bitwise_count(minus).astype(np.int16)
+                        _popcount_uint(plus).astype(np.int16)
+                        - _popcount_uint(minus).astype(np.int16)
                     ) & 3
                     c_new = coeffs * (c1 * _POW_I[exp])
                     if has0:
@@ -1616,8 +1616,8 @@ class ExtendedStabilizerPlan:
                     coeffs = coeffs * c0
 
             if bx.size > 0:
-                y_cnt = np.bitwise_count(bx & bz).astype(np.uint8) & _U8_3
-                z_self = np.where((np.bitwise_count(bz & bx) & _U64_1) != _U64_0, -1.0, 1.0)
+                y_cnt = _popcount_uint(bx & bz) & _U8_3
+                z_self = np.where((y_cnt & _U8_1) != 0, -1.0, 1.0)
                 eff_coeffs = np.ascontiguousarray(
                     self._global_phase * coeffs * _POW_I[y_cnt] * z_self,
                     dtype=np.complex128,
@@ -1690,7 +1690,7 @@ class ExtendedStabilizerPlan:
                 continue
             rows = alive_idx // chi
             cols = alive_idx - rows * chi
-            z_par = np.bitwise_count(bz[cols] & xc[rows]) & _U64_1
+            z_par = _popcount_uint(bz[cols] & xc[rows]) & _U64_1
             vals = eff_coeffs[cols] * alive_amps
             vals = np.where(z_par != _U64_0, -vals, vals)
             acc_re = np.bincount(rows, weights=vals.real, minlength=ck)

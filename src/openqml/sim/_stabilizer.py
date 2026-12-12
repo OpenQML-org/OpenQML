@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .._math import _popcount_uint
 from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES
@@ -50,8 +51,8 @@ def _rowsum_phase_delta(x1, z1, x2, z2):
     v = z1 & x2
     low = u ^ v
     neg = (v & (x1 ^ z2)) | (u & ~(z1 | x2))
-    c_low = np.bitwise_count(low).sum(axis=-1, dtype=np.uint64)
-    c_neg = np.bitwise_count(neg).sum(axis=-1, dtype=np.uint64)
+    c_low = _popcount_uint(low).sum(axis=-1, dtype=np.uint64)
+    c_neg = _popcount_uint(neg).sum(axis=-1, dtype=np.uint64)
     return (c_low + (c_neg << _U64_ONE)) & _U64_THREE
 
 
@@ -583,10 +584,10 @@ class BitPackedStabilizerTableau:
             pz_bytes = np.pad(pz_bytes, (0, pad))
         px = px_bytes.view(np.uint64)
         pz = pz_bytes.view(np.uint64)
-        anti_s = np.bitwise_count((self.x[n:] & pz) ^ (self.z[n:] & px)).sum(axis=1) & 1
+        anti_s = _popcount_uint((self.x[n:] & pz) ^ (self.z[n:] & px)).sum(axis=1) & 1
         if np.any(anti_s):
             return 0.0
-        anti_d = np.bitwise_count((self.x[:n] & pz) ^ (self.z[:n] & px)).sum(axis=1) & 1
+        anti_d = _popcount_uint((self.x[:n] & pz) ^ (self.z[:n] & px)).sum(axis=1) & 1
         hits = np.flatnonzero(anti_d)
         if hits.size == 0:
             return coeff
@@ -718,7 +719,7 @@ def _affine_support_packed(circuit, wires, active_wires=None):
     x_rows = _transpose_u64_bits(tableau.x, n_lanes)
     z_rows = _transpose_u64_bits(tableau.z, n_lanes)
     s_bits = np.unpackbits(tableau.sign.view(np.uint8), count=n_lanes, bitorder="little")
-    y_counts = np.bitwise_count(x_rows & z_rows).sum(axis=1, dtype=np.uint64)
+    y_counts = _popcount_uint(x_rows & z_rows).sum(axis=1, dtype=np.uint64)
     phases = ((s_bits.astype(np.uint64) << _U64_ONE) + y_counts) & _U64_THREE
 
     n_q_u64 = x_rows.shape[1]
@@ -757,7 +758,7 @@ def _affine_support_packed(circuit, wires, active_wires=None):
                 tail_m = m_rows[i + 1 :, r_w]
                 zi = z_rows[i]
                 pp = phases[i]
-                cross = np.bitwise_count(tail_z[hits] & xi).sum(axis=1, dtype=np.uint64) & _U64_ONE
+                cross = _popcount_uint(tail_z[hits] & xi).sum(axis=1, dtype=np.uint64) & _U64_ONE
                 tail_p[hits] = (tail_p[hits] + pp + (cross << _U64_ONE)) & _U64_THREE
                 tail_x[hits] ^= xi
                 tail_z[hits] ^= zi
@@ -796,7 +797,7 @@ def _draw_packed(
         if nz.size * (128 + width) + 32 * size > budget:
             raise ResourceError("Stabilizer count strings exceed max_memory_mb.")
         masks = m_out[:, 0]
-        parities = (np.bitwise_count(nz[:, None].astype(np.uint64) & masks[None, :]) & 1).astype(
+        parities = (_popcount_uint(nz[:, None].astype(np.uint64) & masks[None, :]) & 1).astype(
             np.uint8
         ) ^ offsets_out[None, :]
         raw = (parities + 48).tobytes()

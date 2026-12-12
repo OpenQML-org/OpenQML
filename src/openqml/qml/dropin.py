@@ -1398,15 +1398,13 @@ class _BaseQuantumEstimator:
             return x_arr
         return (x_arr - self._mean) / self._std
 
-    def _forward_logits(self, x_std: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _forward_logits(self, x_std: np.ndarray) -> np.ndarray:
         assert (
             self._in_proj is not None and self._out_proj is not None and self._out_bias is not None
         )
-        pre_act = x_std @ self._in_proj
-        encoded = np.tanh(pre_act) * np.pi
+        encoded = np.tanh(x_std @ self._in_proj) * np.pi
         q_out = self.hybrid_layer.forward(encoded, self._q_weights)
-        logits = q_out @ self._out_proj + self._out_bias[None, :]
-        return logits, q_out, encoded
+        return q_out @ self._out_proj + self._out_bias
 
     def _train_loop(
         self,
@@ -1424,23 +1422,28 @@ class _BaseQuantumEstimator:
         v = [np.zeros_like(p) for p in params]
         beta1, beta2, eps = 0.9, 0.999, 1e-8
 
+        d_out_proj = np.empty_like(self._out_proj)
+        d_out_bias = np.empty_like(self._out_bias)
+
+        def output_gradient(rows: slice, q_out: np.ndarray) -> np.ndarray:
+            nonlocal epoch_loss
+            logits = q_out @ self._out_proj + self._out_bias
+            loss, d_logits = loss_and_grad_fn(logits, rows)
+            epoch_loss += loss
+            d_out_proj[:] += q_out.T @ d_logits
+            d_out_bias[:] += d_logits.sum(axis=0)
+            return d_logits @ self._out_proj.T
+
         self.loss_history_ = []
         for step in range(1, self.epochs + 1):
-            pre_act = x_std @ self._in_proj
-            tanh_pre = np.tanh(pre_act)
-            encoded = tanh_pre * np.pi
-            q_out = self.hybrid_layer.forward(encoded, self._q_weights)
-            logits = q_out @ self._out_proj + self._out_bias[None, :]
-
-            loss, d_logits = loss_and_grad_fn(logits)
-            self.loss_history_.append(float(loss))
-
-            d_out_proj = q_out.T @ d_logits
-            d_out_bias = np.sum(d_logits, axis=0)
-            d_q_out = d_logits @ self._out_proj.T
-
-            d_encoded, d_q_weights = self.hybrid_layer.vjp(encoded, self._q_weights, d_q_out)
-            assert d_encoded is not None and d_q_weights is not None
+            epoch_loss = 0.0
+            d_out_proj.fill(0)
+            d_out_bias.fill(0)
+            tanh_pre = np.tanh(x_std @ self._in_proj)
+            d_encoded, d_q_weights = self.hybrid_layer._training_vjp(
+                tanh_pre * np.pi, self._q_weights, output_gradient
+            )
+            self.loss_history_.append(float(epoch_loss))
             d_pre_act = d_encoded * np.pi * (1.0 - tanh_pre**2)
             d_in_proj = x_std.T @ d_pre_act
 
@@ -1591,31 +1594,37 @@ class QuantumClassifier(_BaseQuantumEstimator):
 
         y_idx = np.searchsorted(classes, y_int)
         n = x_arr.shape[0]
-        one_hot = np.zeros((n, n_classes_fit), dtype=np.float64)
-        one_hot[np.arange(n), y_idx] = 1.0
 
-        def _loss_and_grad(logits: np.ndarray) -> tuple[float, np.ndarray]:
-            shifted = logits - np.max(logits, axis=1, keepdims=True)
-            exp_l = np.exp(shifted)
-            probs = exp_l / np.sum(exp_l, axis=1, keepdims=True)
-            loss = -float(np.mean(np.sum(one_hot * np.log(np.clip(probs, 1e-12, 1.0)), axis=1)))
-            d_logits = (probs - one_hot) / float(n)
-            return loss, d_logits
+        def _loss_and_grad(logits: np.ndarray, rows: slice) -> tuple[float, np.ndarray]:
+            targets = np.arange(len(logits)), y_idx[rows]
+            logits -= logits.max(axis=1, keepdims=True)
+            target_logits = logits[targets]
+            np.exp(logits, out=logits)
+            normalizer = logits.sum(axis=1)
+            loss = float(np.sum(np.log(normalizer) - target_logits)) / n
+            logits /= normalizer[:, None]
+            logits[targets] -= 1.0
+            logits /= n
+            return loss, logits
 
         self._train_loop(x_arr, _loss_and_grad)
         return self
 
-    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+    def _predict_logits(self, X: np.ndarray) -> np.ndarray:
         if not self._is_fitted:
             raise ValidationError("Classifier must be fitted via .fit(X, y) before predict().")
         x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features_)
-        logits, _, _ = self._forward_logits(self._standardize(x_arr))
-        shifted = logits - np.max(logits, axis=1, keepdims=True)
-        exp_l = np.exp(shifted)
-        return exp_l / np.sum(exp_l, axis=1, keepdims=True)
+        return self._forward_logits(self._standardize(x_arr))
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        logits = self._predict_logits(X)
+        logits -= logits.max(axis=1, keepdims=True)
+        np.exp(logits, out=logits)
+        logits /= logits.sum(axis=1, keepdims=True)
+        return logits
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        idx = np.argmax(self.predict_proba(X), axis=1)
+        idx = np.argmax(self._predict_logits(X), axis=1)
         assert self.classes_ is not None
         return self.classes_[idx]
 
@@ -1757,9 +1766,9 @@ class QuantumRegressor(_BaseQuantumEstimator):
         y_norm = (y_arr - self._y_mean) / self._y_std
         n = float(x_arr.shape[0] * self.out_features)
 
-        def _loss_and_grad(preds: np.ndarray) -> tuple[float, np.ndarray]:
-            diff = preds - y_norm
-            loss = float(np.mean(diff * diff))
+        def _loss_and_grad(preds: np.ndarray, rows: slice) -> tuple[float, np.ndarray]:
+            diff = preds - y_norm[rows]
+            loss = float(np.sum(diff * diff)) / n
             d_preds = (2.0 / n) * diff
             return loss, d_preds
 
@@ -1770,7 +1779,7 @@ class QuantumRegressor(_BaseQuantumEstimator):
         if not self._is_fitted:
             raise ValidationError("Regressor must be fitted via .fit(X, y) before predict().")
         x_arr, _ = _validate_array_2d(X, "X", expected_cols=self.in_features_)
-        preds_norm, _, _ = self._forward_logits(self._standardize(x_arr))
+        preds_norm = self._forward_logits(self._standardize(x_arr))
         preds = preds_norm * self._y_std + self._y_mean
         return preds[:, 0] if self._squeeze_output else preds
 

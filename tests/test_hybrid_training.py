@@ -9,6 +9,36 @@ import openqml as oq
 from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
+@pytest.mark.parametrize("task", ["classification", "regression", "alpha"])
+def test_numpy_training_is_independent_of_chunk_boundaries(task, monkeypatch):
+    x = np.random.default_rng(17).normal(size=(13, 4))
+    options = dict(capacity="small", epochs=3, seed=8)
+    if task == "classification":
+        model = oq.QuantumClassifier(**options)
+        y = np.resize([-2, 7, 12], len(x))
+        predict = model.predict_proba
+    elif task == "regression":
+        model = oq.QuantumRegressor(out_features=2, **options)
+        y = x[:, :2] ** 2
+        predict = model.predict
+    else:
+        model = oq.QuantAlphaSignal(**options)
+        y = x[:, 0] * x[:, 1]
+        predict = model.predict
+
+    model.fit(x, y)
+    expected = predict(x)
+    losses = getattr(model, "loss_history_", [])
+    with monkeypatch.context() as patch:
+        patch.setattr(oq.AdjointPlan, "_chunk_size", lambda self, count, requested: 4)
+        model.fit(x, y)
+    np.testing.assert_allclose(predict(x), expected, rtol=1e-11, atol=1e-13)
+    if losses:
+        np.testing.assert_allclose(model.loss_history_, losses, rtol=1e-12, atol=1e-13)
+    if task == "classification":
+        np.testing.assert_array_equal(model.predict(x), model.classes_[expected.argmax(axis=1)])
+
+
 def dense_readout(graph, coordinates):
     n, m = graph.num_qubits, len(graph.edges)
     bindings = {f"alpha_{q}": coordinates[q] for q in range(n)}

@@ -93,6 +93,23 @@ def test_nonclifford_wide_chain_uses_mps_after_expansion_rejection(monkeypatch):
         pytest.fail("Numerical results differ.")
 
 
+def test_portable_stabilizer_counts_and_phases_on_high_wires(monkeypatch):
+    from openqml._math import _count_bytes
+    from openqml.sim import _extended_stabilizer, _stabilizer
+
+    for module in (_stabilizer, _extended_stabilizer):
+        monkeypatch.setattr(module, "_popcount_uint", _count_bytes)
+    circuit = oq.Circuit(64).h(56).cx(56, 63)
+    zero, pair = "0" * 64, "0" * 56 + "10000001"
+    counts = oq.sample(circuit, 128, seed=17)
+    assert set(counts) == {zero, pair}
+    assert sum(counts.values()) == 128
+    plan = _extended_stabilizer.ExtendedStabilizerPlan.compile(circuit.t(63).h(56))
+    np.testing.assert_allclose(
+        plan.amplitudes([zero, pair]), [0.5, -0.5 * np.exp(0.25j * np.pi)], atol=1e-13
+    )
+
+
 def test_stabilizer_matches_exact_pauli_reference_on_nonlocal_clifford_circuit(monkeypatch):
     import openqml.simulator as simulator
 

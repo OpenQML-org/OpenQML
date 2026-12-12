@@ -1215,49 +1215,29 @@ class QuantAlphaSignal:
         v_state = [np.zeros_like(p) for p in params]
         beta1, beta2, eps = 0.9, 0.999, 1e-8
 
-        layer = self._hybrid_layer
-        plan = layer.plan
-        in_names = layer.input_parameters
-        w_names = layer.weight_parameters
-        num_in = layer.num_inputs
-        num_w = layer.num_weights
-        w_cols = [np.empty(t_len, dtype=np.float64) for _ in range(num_w)]
-        bindings: dict[str, np.ndarray] = {w_names[j]: w_cols[j] for j in range(num_w)}
         inv_t = 1.0 / float(t_len)
         x_norm_t = np.ascontiguousarray(x_norm.T)
+        g_w_out = np.empty_like(w_out)
+        g_b_out = np.empty_like(params[4])
+
+        def output_gradient(rows: slice, q_out: np.ndarray) -> np.ndarray:
+            y_pred = np.tanh(q_out @ params[3] + params[4][0])
+            d_raw = (y_pred - y_target[rows]) * (1.0 - y_pred * y_pred) * inv_t
+            g_w_out[:] += q_out.T @ d_raw
+            g_b_out[0] += d_raw.sum()
+            return d_raw[:, None] * params[3][None, :]
 
         for epoch in range(1, self.epochs + 1):
             pre = x_norm @ params[0] + params[1]
             th = np.tanh(pre)
-            u = _HALF_PI * th
-
-            for i in range(num_in):
-                bindings[in_names[i]] = u[:, i]
-            qw_cur = params[2]
-            for j in range(num_w):
-                w_cols[j].fill(float(qw_cur[j]))
-
-            q_out = np.asarray(plan.expectations(bindings, batch_size=t_len), dtype=np.float64)
-            raw = q_out @ params[3] + float(params[4][0])
-            y_pred = np.tanh(raw)
-
-            err = y_pred - y_target
-            d_raw = (err * (1.0 - y_pred * y_pred)) * inv_t
-            g_w_out = q_out.T @ d_raw + 1e-4 * params[3]
-            g_b_out = np.array([float(d_raw.sum())], dtype=np.float64)
-            d_q_out = d_raw[:, None] * params[3][None, :]
-
-            vjp_all = np.asarray(
-                plan.vjp(bindings, d_q_out, batch_size=t_len),
-                dtype=np.float64,
-            )
-            d_u = vjp_all[:, :num_in]
-            d_qw = np.sum(vjp_all[:, num_in:], axis=0)
+            g_w_out[:] = 1e-4 * params[3]
+            g_b_out.fill(0)
+            d_u, d_qw = self._hybrid_layer._training_vjp(_HALF_PI * th, params[2], output_gradient)
 
             d_pre = d_u * (_HALF_PI * (1.0 - th * th))
             g_w_in = x_norm_t @ d_pre + 1e-4 * params[0]
             g_b_in = np.sum(d_pre, axis=0)
-            g_qw = d_qw + 1e-4 * qw_cur
+            g_qw = d_qw + 1e-4 * params[2]
 
             grads = (g_w_in, g_b_in, g_qw, g_w_out, g_b_out)
             inv_bc1 = 1.0 / (1.0 - beta1**epoch)

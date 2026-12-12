@@ -18,6 +18,8 @@ def test_cirq_symbolic_hardware_gates_preserve_full_unitaries_and_expansion_limi
         (cirq.PhasedXPowGate(phase_exponent=phi, exponent=theta, global_shift=-0.2)(b), 3),
         (cirq.ControlledGate(cirq.YPowGate(exponent=theta))(b, a), 2),
     ]
+    if hasattr(cirq, "CYPowGate"):
+        gates.append((cirq.CYPowGate(exponent=theta, global_shift=0.05)(b, a), 2))
     for operation, count in gates:
         source = cirq.Circuit(operation)
         ir = convert(source, target="ir", max_operations=count).value

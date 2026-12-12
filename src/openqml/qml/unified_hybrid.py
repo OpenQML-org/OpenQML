@@ -328,6 +328,22 @@ class UnifiedHybridLayer:
         )
         return out[0] if unbatched else out
 
+    def _training_vjp(
+        self,
+        inputs: np.ndarray,
+        weights: np.ndarray,
+        output_gradient: Callable[[slice, np.ndarray], np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Accumulate shared weight gradients without storing a row per training example."""
+        x, w, _ = self._prepare_inputs_weights(inputs, weights)
+        dx, dw = np.zeros_like(x), np.zeros_like(w)
+        for rows, grad in self.plan._training_batches(
+            self._build_bindings(x, w), output_gradient, batch_size=len(x)
+        ):
+            dx[rows] = grad[:, : self.num_inputs]
+            dw += grad[:, self.num_inputs :].sum(axis=0)
+        return dx, dw
+
     def vjp(
         self,
         inputs: np.ndarray,
