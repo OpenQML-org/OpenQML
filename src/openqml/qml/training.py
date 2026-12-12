@@ -1113,6 +1113,8 @@ class QuantumThermalizer:
 
         dim = 1 << n_q
         idx_dim = np.arange(dim)
+        energy_offset = float(np.trace(h_mat).real) / dim
+        h_mat[idx_dim, idx_dim] -= energy_offset
         bit_masks = [((idx_dim & (1 << (n_q - 1 - q))) != 0) for q in range(n_q)]
         bit_masks_f = np.stack([m.astype(np.float64) for m in bit_masks], axis=0)  # (n_q, dim)
         inv_beta = 1.0 / self.beta
@@ -1121,13 +1123,20 @@ class QuantumThermalizer:
             and type(self)._unitary is QuantumThermalizer._unitary
         )
 
-        def _eval(th, ph):
-            u = self._unitary(th)
+        def _eval(u, ph):
             p_q, p_x, ent = self._latent_probs_and_entropy(ph, _bit_masks=bit_masks)
             diag_e = np.real(np.sum(u.conj() * (h_mat @ u), axis=0))
             en = float(np.dot(p_x, diag_e))
-            fe = en - ent * inv_beta
-            return fe, en, ent, u, p_q, p_x, diag_e
+            fe = energy_offset + en - ent * inv_beta
+            return fe, en, ent, p_q, p_x, diag_e
+
+        def _energy_gradient(up, um, p_x):
+            """Contract the Hermitian difference before averaging over basis states."""
+            hu_sum = h_mat @ (up + um)
+            du = up - um
+            np.conjugate(du, out=du)
+            delta = np.einsum("...ij,...ij->...j", du, hu_sum).real
+            return np.sum(delta * (p_x - 1.0 / dim), axis=-1) * inv_2eps
 
         # Adam state over concatenated (theta, phi)
         n_tot = n_p + n_q
@@ -1147,34 +1156,26 @@ class QuantumThermalizer:
             minus_rows = np.arange(2, 1 + 2 * n_p, 2)
 
         for step in range(1, int(steps) + 1):
-            if use_batched:
+            if not np.any(phi):
+                fe, en, ent, p_q, p_x, diag_e = _eval(self._unitary(theta), phi)
+                g_all[:n_p] = 0.0
+            elif use_batched:
                 theta_batch[:] = theta[None, :]
                 theta_batch[plus_rows, p_idx] += eps_fd
                 theta_batch[minus_rows, p_idx] -= eps_fd
                 u_all = _batched_unitaries(self.circuit, self.parameters, theta_batch)
-                hu_all = np.matmul(h_mat, u_all)
-                diag_all = np.real(np.sum(u_all.conj() * hu_all, axis=1))  # (1 + 2*n_p, dim)
-                p_q, p_x, ent = self._latent_probs_and_entropy(phi, _bit_masks=bit_masks)
-                diag_e = diag_all[0]
-                en = float(np.dot(p_x, diag_e))
-                fe = en - ent * inv_beta
-                history.append(fe)
-
-                energies_fd = diag_all[1:] @ p_x
-                g_all[:n_p] = (energies_fd[0::2] - energies_fd[1::2]) * inv_2eps
+                fe, en, ent, p_q, p_x, diag_e = _eval(u_all[0], phi)
+                g_all[:n_p] = _energy_gradient(u_all[1::2], u_all[2::2], p_x)
+                del u_all
             else:
-                fe, en, ent, u, p_q, p_x, diag_e = _eval(theta, phi)
-                history.append(fe)
+                fe, en, ent, p_q, p_x, diag_e = _eval(self._unitary(theta), phi)
                 for i in range(n_p):
                     tp = theta.copy()
                     tp[i] += eps_fd
                     tm = theta.copy()
                     tm[i] -= eps_fd
-                    up = self._unitary(tp)
-                    um = self._unitary(tm)
-                    ep = float(np.dot(p_x, np.real(np.sum(up.conj() * (h_mat @ up), axis=0))))
-                    em = float(np.dot(p_x, np.real(np.sum(um.conj() * (h_mat @ um), axis=0))))
-                    g_all[i] = (ep - em) * inv_2eps
+                    g_all[i] = _energy_gradient(self._unitary(tp), self._unitary(tm), p_x)
+            history.append(fe)
 
             # Exact analytic gradient wrt phi_q
             weighted = p_x * diag_e
@@ -1195,7 +1196,8 @@ class QuantumThermalizer:
             theta -= upd[:n_p]
             phi -= upd[n_p:]
 
-        fe, en, ent, u, _, p_x, _ = _eval(theta, phi)
+        u = self._unitary(theta)
+        fe, en, ent, _, p_x, _ = _eval(u, phi)
         history.append(fe)
         rho_final = (u * p_x[None, :]) @ u.conj().T
         rho_final = 0.5 * (rho_final + rho_final.conj().T)
@@ -1204,7 +1206,7 @@ class QuantumThermalizer:
         return QuantumThermalizerResult(
             free_energy=float(fe),
             exact_free_energy=exact_fe,
-            energy=float(en),
+            energy=float(energy_offset + en),
             entropy=float(ent),
             fidelity_to_gibbs=fid,
             density_matrix=rho_final,

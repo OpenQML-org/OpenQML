@@ -9,6 +9,31 @@ import openqml as oq
 from tests._comparison import arrays_close, arrays_equal, tensors_close
 
 
+def test_thermalizer_preserves_uniform_state_angles_and_respects_energy_shifts():
+    circuit = (
+        oq.Circuit(2)
+        .ry(oq.Parameter("a"), 0)
+        .rz(oq.Parameter("b"), 1)
+        .cx(0, 1)
+        .rx(oq.Parameter("c"), 0)
+    )
+    h = np.array([[1, 1j, 0, 2], [-1j, -2, 3, 0], [0, 3, 0, -1j], [2, 0, 1j, 3]])
+    theta = np.array([0.43, -0.132, 0.16])
+    model = oq.qml.QuantumThermalizer(circuit, h, beta=1.2)
+    first = model.prepare(init_circuit_params=theta, steps=1)
+    np.testing.assert_array_equal(first.circuit_params, theta)
+    assert np.any(first.latent_logits)
+
+    options = dict(init_circuit_params=theta, init_latent_logits=[0.1, -0.3], steps=3)
+    result = model.prepare(**options)
+    shift = 4096.0
+    shifted = oq.qml.QuantumThermalizer(circuit, h + shift * np.eye(4), beta=1.2).prepare(**options)
+    np.testing.assert_allclose(result.energy, np.trace(result.density_matrix @ h), atol=1e-13)
+    np.testing.assert_allclose(shifted.circuit_params, result.circuit_params, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(shifted.latent_logits, result.latent_logits, rtol=0, atol=1e-12)
+    assert shifted.free_energy - result.free_energy == pytest.approx(shift, rel=0, abs=1e-11)
+
+
 @pytest.mark.parametrize("task", ["classification", "regression", "alpha"])
 def test_numpy_training_is_independent_of_chunk_boundaries(task, monkeypatch):
     x = np.random.default_rng(17).normal(size=(13, 4))
