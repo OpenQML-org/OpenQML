@@ -3,7 +3,16 @@ import importlib.util
 import numpy as np
 import pytest
 
-from openqml import Circuit, ConversionError, Parameter, convert, execute, sample, statevector
+from openqml import (
+    Circuit,
+    ConversionError,
+    Parameter,
+    PauliString,
+    convert,
+    execute,
+    sample,
+    statevector,
+)
 from tests._comparison import arrays_close, arrays_equal
 
 
@@ -246,6 +255,29 @@ def test_randomized_nonadjacent_gate_execution(framework, seed):
         execute(circuit, backend=framework).statevector, statevector(circuit), atol=1e-12
     ):
         pytest.fail("Numerical results differ.")
+
+
+@pytest.mark.parametrize("framework", ["jax", "torch"])
+def test_gauss_newton_matrix_without_trainable_weights(framework):
+    if framework == "jax":
+        jnp = pytest.importorskip("jax.numpy")
+        from openqml.qml.interfaces.jax import QuantumLayer
+
+        as_tensor = jnp.asarray
+    else:
+        torch = pytest.importorskip("torch")
+        from openqml.qml.interfaces.torch import QuantumLayer
+
+        as_tensor = torch.tensor
+
+    circuit = Circuit(1).ry(Parameter("x"), 0)
+    layer = QuantumLayer(
+        circuit, input_parameters=("x",), weight_parameters=(), observables=(PauliString("Z"),)
+    )
+    weights = as_tensor([])
+    matrix = layer.gauss_newton_matrix(weights, as_tensor([[0.3], [-0.2]]))
+    assert matrix.shape == (0, 0)
+    assert matrix.dtype == weights.dtype
 
 
 def test_flax_mixed_precision_jit_init_mps_hvp_and_kfac_kl_clip():

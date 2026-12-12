@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from ..errors import ConversionError, OpenQMLError, ValidationError
+from ..errors import OpenQMLError, ValidationError, conversion_error
 from ..ir.core import CHANNEL_GATES, LOOP_OPERATIONS, UNITARY_GATES, Circuit, Operation
 from ..ir.parameters import Expression, expression
 from .qasm31 import zyz_decompose
@@ -685,7 +685,7 @@ def _canonicalize_circuit_impl(
     except OpenQMLError:
         raise
     except Exception as exc:
-        raise ConversionError(
+        raise conversion_error(
             "CANONICAL_QASM3_EXPORT_ERROR",
             f"Failed to export canonicalized circuit to OpenQASM 3.0: {exc}",
         ) from exc
@@ -795,7 +795,7 @@ def verify_cross_framework_roundtrip(
         except OpenQMLError:
             raise
         except Exception as exc:
-            raise ConversionError(
+            raise conversion_error(
                 "ROUNDTRIP_CONVERSION_ERROR",
                 f"Cross-framework roundtrip failed at dialect {dialect!r}: {exc}",
             ) from exc

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 try:
     import torch
     from torch import nn
@@ -502,8 +504,8 @@ class QuantumLayer(LayerSpecMixin, nn.Module):
         Compute exact PSD Gauss-Newton curvature matrix ``J_w^T @ J_w`` of shape ``(N_w, N_w)``.
         """
         jac = self.jacobian(weights, inputs)
-        n_w = int(weights.numel())
-        j_flat = jac.reshape(-1, n_w)
+        n_out = math.prod(jac.shape[: jac.ndim - weights.ndim])
+        j_flat = jac.reshape(n_out, weights.numel())
         g_mat = j_flat.T @ j_flat
         return 0.5 * (g_mat + g_mat.T)
 

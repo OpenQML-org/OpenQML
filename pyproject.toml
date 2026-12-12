@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqml"
-version = "0.76.4"
+version = "0.76.5"
 description = "Quantum circuit simulation, hybrid machine learning, and quantitative research in Python"
 readme = "README.md"
 requires-python = ">=3.10"

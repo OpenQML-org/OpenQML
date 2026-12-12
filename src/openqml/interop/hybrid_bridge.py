@@ -642,20 +642,6 @@ class UniversalHybridBridge:
             jac[:, m, :] = self._vjp_columns(columns, cot, batch_size, method)
         return jac
 
-    def _value_and_grad_array(
-        self, arr: np.ndarray, *, method: str = "adjoint"
-    ) -> tuple[np.ndarray, np.ndarray]:
-        columns, batch_size, is_scalar = self._prepare_batch(arr)
-        val = self._forward_columns(columns, batch_size)
-        grad = self._gradient_columns(columns, batch_size, method)
-        if self._multi_observable:
-            if is_scalar:
-                return val[0], grad[0]
-            return val, grad
-        if is_scalar:
-            return np.asarray(val[0, 0], dtype=np.float64), grad[0, 0]
-        return val[:, 0], grad[:, 0, :]
-
     def forward(
         self, param_values: Sequence[float] | np.ndarray | Mapping[str, Any]
     ) -> float | np.ndarray:

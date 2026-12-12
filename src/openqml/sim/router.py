@@ -707,7 +707,7 @@ class UnifiedSimRouter:
 
         attempted: list[str] = []
         errors: list[str] = []
-        last_report: tuple[EngineKind, SimulationReport] | None = None
+        best: tuple[EngineKind, SimulationReport] | None = None
 
         for engine in chain:
             attempted.append(engine.value)
@@ -725,52 +725,39 @@ class UnifiedSimRouter:
             except (ValidationError, ResourceError) as exc:
                 errors.append(f"{engine.value}: {exc}")
                 continue
-            if report.certified_error_bound <= self.config.eps_target or engine == chain[-1]:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                diag = {
-                    **report.diagnostics,
-                    "n_qubits": profile.n_qubits,
-                    "depth": profile.depth,
-                    "non_clifford_count": profile.non_clifford_count,
-                    "two_qubit_bandwidth": profile.two_qubit_bandwidth,
-                    "source_framework": profile.source_framework,
-                    "estimated_mb": round(estimates[engine].peak_memory_mb, 3),
-                    "memory_budget_mb": self.config.max_memory_mb,
-                    "fallback_chain": attempted,
-                }
-                return SimulationReport(
-                    value=report.value,
-                    engine_used=engine,
-                    certified_error_bound=report.certified_error_bound,
-                    gate_fusion_ratio=report.gate_fusion_ratio,
-                    wall_time_ms=elapsed_ms,
-                    diagnostics=diag,
+            error = report.certified_error_bound
+            if best is None or (
+                not math.isnan(error)
+                and (
+                    math.isnan(best[1].certified_error_bound)
+                    or error < best[1].certified_error_bound
                 )
-            last_report = (engine, report)
+            ):
+                best = (engine, report)
+            if error <= self.config.eps_target:
+                break
 
-        if last_report is not None:
-            eng, rep = last_report
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            diag = {
-                **rep.diagnostics,
+        if best is None:
+            raise ResourceError(f"All candidate simulator engines failed: {'; '.join(errors)}")
+        engine, report = best
+        return SimulationReport(
+            value=report.value,
+            engine_used=engine,
+            certified_error_bound=report.certified_error_bound,
+            gate_fusion_ratio=report.gate_fusion_ratio,
+            wall_time_ms=(time.perf_counter() - t0) * 1000.0,
+            diagnostics={
+                **report.diagnostics,
                 "n_qubits": profile.n_qubits,
                 "depth": profile.depth,
                 "non_clifford_count": profile.non_clifford_count,
                 "two_qubit_bandwidth": profile.two_qubit_bandwidth,
                 "source_framework": profile.source_framework,
-                "estimated_mb": round(estimates[eng].peak_memory_mb, 3),
+                "estimated_mb": round(estimates[engine].peak_memory_mb, 3),
                 "memory_budget_mb": self.config.max_memory_mb,
                 "fallback_chain": attempted,
-            }
-            return SimulationReport(
-                value=rep.value,
-                engine_used=eng,
-                certified_error_bound=rep.certified_error_bound,
-                gate_fusion_ratio=rep.gate_fusion_ratio,
-                wall_time_ms=elapsed_ms,
-                diagnostics=diag,
-            )
-        raise ResourceError(f"All candidate simulator engines failed: {'; '.join(errors)}")
+            },
+        )
 
     def _execute_engine(
         self,

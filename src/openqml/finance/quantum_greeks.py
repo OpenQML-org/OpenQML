@@ -3194,12 +3194,6 @@ class QuantumCIRBondPricer:
 
         return float(ncx2.cdf(x, df, nc))
 
-    @staticmethod
-    def _ncx2_pdf(x: np.ndarray, df: float, nc: float) -> np.ndarray:
-        from scipy.stats import ncx2
-
-        return np.asarray(ncx2.pdf(x, df, nc), dtype=np.float64)
-
     @classmethod
     def analytical_bond_option_price(
         cls,

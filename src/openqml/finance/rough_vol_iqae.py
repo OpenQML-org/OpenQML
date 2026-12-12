@@ -631,20 +631,6 @@ class IterativeQuantumAmplitudeEstimator:
         builder.unitary(q_pow, *range(n_qubits))
         return builder.build()
 
-    def _good_probability(
-        self,
-        circuit: Circuit,
-        objective_qubit: int,
-    ) -> float:
-        """Evaluate exact Born-rule P(objective_qubit == 1) on OpenQML dense simulator."""
-        sv = np.asarray(statevector(circuit, fusion=False), dtype=np.complex128)
-        n_qubits = circuit.num_qubits
-        bit_shift = n_qubits - 1 - objective_qubit
-        indices = np.arange(1 << n_qubits, dtype=np.int64)
-        good_mask = ((indices >> bit_shift) & 1) == 1
-        prob = float(np.sum(np.abs(sv[good_mask]) ** 2))
-        return min(1.0, max(0.0, prob))
-
     def _confidence_interval(
         self,
         successes: int,

@@ -147,7 +147,6 @@ def _solve_ridge(
     Xc = X - x_mean
     Yc = Y - y_mean
 
-    _, svals, Vt = np.linalg.svd(Xc, full_matrices=False)
     n_samples, n_features = Xc.shape
 
     if alpha > 0.0 and n_samples >= n_features:
@@ -157,13 +156,18 @@ def _solve_ridge(
             L = np.linalg.cholesky(gram)
             Z = np.linalg.solve(L, Xc.T @ Yc)
             W = np.linalg.solve(L.T, Z)
+            svals = np.linalg.svd(Xc, compute_uv=False)
             return W, y_mean - x_mean @ W, svals
         except np.linalg.LinAlgError:
             pass
 
     U, svals, Vt = np.linalg.svd(Xc, full_matrices=False)
-    denom = svals**2 + alpha
-    inv_filt = np.where(denom > 0.0, svals / np.maximum(denom, 1e-30), 0.0)
+    if alpha == 0.0:
+        cutoff = max(Xc.shape) * np.finfo(svals.dtype).eps * svals.max(initial=0.0)
+        inv_filt = np.divide(1.0, svals, out=np.zeros_like(svals), where=svals > cutoff)
+    else:
+        denom = svals**2 + alpha
+        inv_filt = svals / np.maximum(denom, 1e-30)
     W = (Vt.T * inv_filt) @ (U.T @ Yc)
     return W, y_mean - x_mean @ W, svals
 
@@ -361,11 +365,6 @@ class QuantumReservoirComputer:
         )
         return rho_out, feats
 
-    def _step_exact(self, u_t: NDArray[np.float64]) -> NDArray[np.float64]:
-        with self._lock:
-            self._rho, feats = self._step_exact_with_state(self._rho, u_t)
-            return feats
-
     def _build_trotter_circuit(self, angles: NDArray[np.float64]) -> Circuit:
         n = self.config.n_qubits
         qc = Circuit(n)
@@ -436,13 +435,6 @@ class QuantumReservoirComputer:
         phi_next = (1.0 - alpha) * phi_prev + alpha * raw_feats
         return psi_next, phi_next, phi_next.copy()
 
-    def _step_circuit(self, u_t: NDArray[np.float64]) -> NDArray[np.float64]:
-        with self._lock:
-            self._psi, self._phi_prev, feats = self._step_circuit_with_state(
-                self._psi, self._phi_prev, self._rng, u_t
-            )
-            return feats
-
     def _step_local(
         self, state: dict[str, object], u_t: NDArray[np.float64]
     ) -> NDArray[np.float64]:
@@ -459,17 +451,6 @@ class QuantumReservoirComputer:
         state["psi"] = psi_next
         state["phi_prev"] = phi_next
         return feats
-
-    def _step(self, u_t: NDArray[np.float64]) -> NDArray[np.float64]:
-        return self._step_exact(u_t) if self._exact_mode else self._step_circuit(u_t)
-
-    def _rollout_features(
-        self, X: NDArray[np.float64], *, reset: bool = True
-    ) -> NDArray[np.float64]:
-        with self._lock:
-            if reset:
-                self.reset()
-            return np.vstack([self._step(X[t]) for t in range(X.shape[0])])
 
     def _compute_memory_capacity(
         self,

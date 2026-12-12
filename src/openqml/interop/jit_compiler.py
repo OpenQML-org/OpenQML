@@ -1452,10 +1452,6 @@ class QuantumJITCompiler:
             ssa_graph=self._clone_ssa(cached_ssa),
         )
 
-    def _hit_plan(self, cache_key: tuple, t0: float) -> CompiledKernelPlan:
-        with self._lock:
-            return self._hit_plan_locked(cache_key, t0)
-
     def compile(
         self,
         program: Circuit | str,

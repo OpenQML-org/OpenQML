@@ -19,6 +19,8 @@ from openqml.sim.router import (
     EngineKind,
     MemoryBudgetExceededError,
     RouterConfig,
+    SimulationReport,
+    UnifiedSimRouter,
     auto_simulate,
 )
 from openqml.sim.trajectories import (
@@ -181,6 +183,21 @@ class TestRouterForceEngine:
             )
 
 
+def test_router_retains_lowest_error_when_no_engine_meets_tolerance(monkeypatch):
+    engines = (EngineKind.MPS_TENSOR_TRAIN, EngineKind.HEISENBERG_PAULI_PROP)
+    errors = {engines[0]: 0.02, engines[1]: 0.08}
+
+    def execute(self, engine, *args, **kwargs):
+        return SimulationReport(0.7, engine, errors[engine], 0.0, 0.0)
+
+    monkeypatch.setattr(UnifiedSimRouter, "select_engine", lambda *args: engines)
+    monkeypatch.setattr(UnifiedSimRouter, "_execute_engine", execute)
+    report = auto_simulate(Circuit(2).ry(0.3, 0), PauliString("ZZ"))
+    assert report.engine_used is engines[0]
+    assert report.certified_error_bound == errors[engines[0]]
+    assert report.diagnostics["fallback_chain"] == [engine.value for engine in engines]
+
+
 # 3. ChannelSpec coercion & dispatch guard
 
 
@@ -225,6 +242,7 @@ class TestTranspileBasisCompliance:
             ("rz_sx_x_rzz", frozenset({"rz", "sx", "x", "rzz"})),
             ("rz_sx_rxx", frozenset({"rz", "sx", "rxx"})),
             ("sx_rz_cx", frozenset({"sx", "rz", "cx"})),
+            ("u_cx", frozenset({"u", "cx"})),
         ],
     )
     def test_transpile_emits_only_basis_gates_and_preserves_unitary(self, name, basis):

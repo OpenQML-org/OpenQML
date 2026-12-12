@@ -324,11 +324,6 @@ class ShiftPlan:
             packed[:, col_idx] = columns[name]
         return packed
 
-    def _key(self, columns, index):
-        # Full float bytes, rather than a digest, distinguish every bound point,
-        # including signed zero. These keys exist only within this invocation.
-        return np.asarray([columns[name][index] for name in self._symbols], dtype="<f8").tobytes()
-
     def _bindings(self, bindings, batch_size):
         columns, count = _binding_columns(bindings, self._symbols, batch_size, label="Shift")
         if self._pure_unitary:

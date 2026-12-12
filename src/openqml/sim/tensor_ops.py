@@ -745,61 +745,6 @@ class TensorContractionOptimizer:
         self.max_memory_bytes = max_memory_bytes
         self.itemsize = int(itemsize)
 
-    def _plan_single(
-        self,
-        tensor_edges: Sequence[tuple[Any, ...]],
-        size_dict: Mapping[Any, int],
-        output_edges: tuple[Any, ...] = (),
-    ) -> _PlannedPath:
-        if self.method == "branch_and_bound":
-            return _branch_and_bound_plan(tensor_edges, size_dict, output_edges=output_edges)
-        return _greedy_plan(tensor_edges, size_dict, output_edges=output_edges)
-
-    def _select_slice_edge(
-        self,
-        tensor_edges: Sequence[tuple[Any, ...]],
-        size_dict: Mapping[Any, int],
-        plan: _PlannedPath,
-        output_edges: tuple[Any, ...],
-    ) -> Any | None:
-        out_set = set(output_edges)
-        candidates = {
-            e
-            for edges in tensor_edges
-            for e in edges
-            if e not in out_set and size_dict.get(e, 1) > 1
-        }
-        if not candidates:
-            return None
-
-        # Collect intermediate edge sets from the current plan (plus initial tensors).
-        intermediate_sets: list[tuple[int, tuple[Any, ...]]] = [
-            (_edge_dim(edges, size_dict), edges) for edges in tensor_edges
-        ]
-        for _, _, out_edges in plan.steps:
-            intermediate_sets.append((_edge_dim(out_edges, size_dict), out_edges))
-
-        max_dim = max((d for d, _ in intermediate_sets), default=1)
-        best_score = None
-        best_edge = None
-        for edge in candidates:
-            d_e = size_dict[edge]
-            peak_hits = 0
-            peak_savings = 0
-            total_savings = 0
-            for dim, edges in intermediate_sets:
-                if edge in edges:
-                    saving = dim - (dim // d_e)
-                    total_savings += saving
-                    if dim == max_dim:
-                        peak_hits += 1
-                        peak_savings += saving
-            score = (peak_hits, peak_savings, total_savings, d_e)
-            if best_score is None or score > best_score:
-                best_score = score
-                best_edge = edge
-        return best_edge
-
     @staticmethod
     def cache_info():
         """Return LRU cache statistics for contraction path planning."""

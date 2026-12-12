@@ -16,6 +16,7 @@ from openqml.interop.circuit_cutting import CircuitCutter
 from openqml.interop.clifford_t import CliffordTCompiler
 from openqml.interop.jit_compiler import QuantumJITCompiler
 from openqml.interop.qasm_roundtrip import (
+    canonicalize_circuit,
     transpile_to_basis,
     verify_cross_framework_roundtrip,
 )
@@ -157,6 +158,36 @@ def test_verify_cross_framework_roundtrip_respects_explicit_threshold_override()
         fidelity_threshold=1.0,
     )
     assert rep.is_equivalent is False
+
+
+@pytest.mark.parametrize(
+    "runner,target,code",
+    [
+        (
+            canonicalize_circuit,
+            "openqml.interop.conversion.convert",
+            "CANONICAL_QASM3_EXPORT_ERROR",
+        ),
+        (
+            verify_cross_framework_roundtrip,
+            "openqml.interop.universal_ir.UniversalConverter.from_ir",
+            "ROUNDTRIP_CONVERSION_ERROR",
+        ),
+    ],
+)
+def test_roundtrip_wraps_backend_failure_as_conversion_diagnostic(
+    monkeypatch, runner, target, code
+):
+    failure = RuntimeError("Backend failed during conversion")
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(target, fail)
+    with pytest.raises(ConversionError, match=str(failure)) as captured:
+        runner(oq.Circuit(1).h(0))
+    assert captured.value.diagnostics[0].code == code
+    assert captured.value.__cause__ is failure
 
 
 # 5. to_cirq symbolic global_phase
