@@ -524,10 +524,8 @@ def _eval_compiled_observable(
     if compiled.all_src is not None:
         nnz = int(compiled.all_src.size)
         csr = compiled._csr
-        if (
-            csr is None
-            and nnz >= _CSR_MIN_NNZ
-            and (nnz <= _CSR_EAGER_MAX_NNZ or compiled._eval_count >= 1)
+        if csr is None and nnz >= _CSR_MIN_NNZ and (
+            nnz <= _CSR_EAGER_MAX_NNZ or compiled._eval_count >= 1
         ):
             sp = _get_scipy_sparse()
             if sp is not None:
@@ -919,7 +917,9 @@ class SymmetrySubspaceSimulator:
                 q0, q1 = op.qubits
                 b0_pos = n - 1 - q0
                 b1_pos = n - 1 - q1
-                if (b0_pos >> 3) == (b1_pos >> 3) and (pending_1q or pending_byte_2q):
+                if (b0_pos >> 3) == (b1_pos >> 3) and (
+                    pending_1q or pending_byte_2q
+                ):
                     pending_byte_2q.setdefault(b0_pos >> 3, []).append(
                         (0, b0_pos & 7, b1_pos & 7, -1.0 + 0.0j)
                     )
@@ -932,7 +932,9 @@ class SymmetrySubspaceSimulator:
                 theta = float(op.params[0].evaluate(resolved))
                 b0_pos = n - 1 - q0
                 b1_pos = n - 1 - q1
-                if (b0_pos >> 3) == (b1_pos >> 3) and (pending_1q or pending_byte_2q):
+                if (b0_pos >> 3) == (b1_pos >> 3) and (
+                    pending_1q or pending_byte_2q
+                ):
                     pending_byte_2q.setdefault(b0_pos >> 3, []).append(
                         (0, b0_pos & 7, b1_pos & 7, cmath.exp(1j * theta))
                     )
@@ -946,7 +948,9 @@ class SymmetrySubspaceSimulator:
                 global_factor *= cmath.exp(-0.5j * theta)
                 b0_pos = n - 1 - q0
                 b1_pos = n - 1 - q1
-                if (b0_pos >> 3) == (b1_pos >> 3) and (pending_1q or pending_byte_2q):
+                if (b0_pos >> 3) == (b1_pos >> 3) and (
+                    pending_1q or pending_byte_2q
+                ):
                     pending_byte_2q.setdefault(b0_pos >> 3, []).append(
                         (1, b0_pos & 7, b1_pos & 7, cmath.exp(1j * theta))
                     )
@@ -1065,9 +1069,7 @@ class SymmetrySubspaceSimulator:
                         u01_10 = mat[1, 2]
                         u10_01 = mat[2, 1]
                         u10_10 = mat[2, 2]
-                        if not (
-                            u01_01 == 1.0 and u10_10 == 1.0 and u01_10 == 0.0 and u10_01 == 0.0
-                        ):
+                        if not (u01_01 == 1.0 and u10_10 == 1.0 and u01_10 == 0.0 and u10_01 == 0.0):
                             a01 = state[idx_01]
                             a10 = state[idx_10]
                             out01 = a01 * u01_01

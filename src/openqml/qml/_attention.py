@@ -306,6 +306,12 @@ class QuantumNystromSpectralAttention:
         w = np.exp(shifted)
         return w / np.sum(w, axis=-1, keepdims=True)
 
+    @staticmethod
+    def _exp_kernel(a: np.ndarray, b: np.ndarray, inv_sqrt_d: float) -> np.ndarray:
+        logits = (a @ b.T) * inv_sqrt_d
+        shift = float(np.max(logits))
+        return np.exp(logits - shift)
+
     def forward_exact(self, q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
         """Reference exact O(L^2 d) softmax attention for error certification."""
         q_a, k_a, v_a = self._validate_qkv(q, k, v)

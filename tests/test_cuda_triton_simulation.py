@@ -45,9 +45,7 @@ def _op_matrix(op) -> np.ndarray:
 
 @pytest.mark.parametrize("dtype_name", ["complex64", "complex128"])
 def test_triton_launch_gate_1q_2q_multigate_parity(dtype_name: str) -> None:
-    """_triton_kernels.launch_gate matches CPU statevector across 1q, 2q (CNOT/CZ/RZZ), and
-    multi-gate circuits.
-    """
+    """_triton_kernels.launch_gate matches CPU statevector across 1q, 2q (CNOT/CZ/RZZ), and multi-gate circuits."""
     torch = _require_triton_runtime()
     from openqml.sim import _triton_kernels as tk
 
@@ -97,9 +95,7 @@ def test_triton_launch_gate_1q_2q_multigate_parity(dtype_name: str) -> None:
 
 
 def test_triton_batched_fused_2q_and_3q_kernels_parity() -> None:
-    """Batched launch_gate, launch_fused_batched_2q, and launch_gate_3q match CPU reference (<
-    1e-12).
-    """
+    """Batched launch_gate, launch_fused_batched_2q, and launch_gate_3q match CPU reference (< 1e-12)."""
     torch = _require_triton_runtime()
     from openqml.sim import _triton_kernels as tk
 
@@ -128,9 +124,7 @@ def test_triton_batched_fused_2q_and_3q_kernels_parity() -> None:
 
     # 3. launch_gate_3q on Toffoli (CCX)
     qc_3q_init = oq.Circuit(4).h(0).h(1).rx(0.4, 2).ry(0.8, 3)
-    init_3q = torch.as_tensor(
-        np.array(oq.statevector(qc_3q_init), copy=True), dtype=torch.complex128
-    )
+    init_3q = torch.as_tensor(np.array(oq.statevector(qc_3q_init), copy=True), dtype=torch.complex128)
     qc_3q = qc_3q_init.ccx(0, 2, 3)
     ref_3q = np.asarray(oq.statevector(qc_3q), dtype=np.complex128)
     ccx_mat = torch.as_tensor(_op_matrix(qc_3q.operations[-1]), dtype=torch.complex128)
@@ -178,9 +172,7 @@ def test_triton_gate_cotangent_and_pauli_group_parity() -> None:
 
 @pytest.mark.parametrize("dtype_name", ["complex64", "complex128"])
 def test_triton_phase_launch_diagonal_forward_inverse_and_grad_parity(dtype_name: str) -> None:
-    """_triton_phase.launch_diagonal matches CPU statevector for CZ/RZZ/RZ, inverse, batched &
-    multi-tile.
-    """
+    """_triton_phase.launch_diagonal matches CPU statevector for CZ/RZZ/RZ, inverse, batched & multi-tile."""
     torch = _require_triton_runtime()
     from openqml.sim import _triton_phase as tp
 
@@ -202,8 +194,8 @@ def test_triton_phase_launch_diagonal_forward_inverse_and_grad_parity(dtype_name
     bit2 = 1 << (width - 1 - 2)
     terms = [
         (bit1 | bit2, 0, 0, -1, -1.0, 0.0),  # CZ(1, 2)
-        (0, bit0, bit1, 0, 1.0, 0.0),  # RZZ(phi, 0, 1) with angle = phi / 2
-        (0, bit2, 0, 1, 1.0, 0.0),  # RZ(theta, 2) with angle = theta / 2
+        (0, bit0, bit1, 0, 1.0, 0.0),        # RZZ(phi, 0, 1) with angle = phi / 2
+        (0, bit2, 0, 1, 1.0, 0.0),           # RZ(theta, 2) with angle = theta / 2
     ]
     angles = torch.tensor([phi / 2.0, theta / 2.0], dtype=rdtype)
 
@@ -303,9 +295,7 @@ def test_meta_llm_4096_and_8192_adapter_compression_ratios() -> None:
     report = inject_quantum_adapters(llm_block, QuantumAdapterConfig(method="mpo_lora", bond_dim=4))
     assert report.replaced_modules == ("q_proj", "k_proj", "up_proj", "down_proj")
     assert report.trainable_parameters == 2560 + 2560 + 2816 + 2816
-    assert (
-        report.total_parameters == 4096 * 4096 * 2 + 4096 * 8192 * 2 + report.trainable_parameters
-    )
+    assert report.total_parameters == 4096 * 4096 * 2 + 4096 * 8192 * 2 + report.trainable_parameters
 
 
 @pytest.mark.parametrize("dtype_name", ["float32", "bfloat16", "float16"])
@@ -350,9 +340,7 @@ def test_meta_shape_and_dtype_propagation_ecosystem_layers(dtype_name: str) -> N
 
 
 def test_meta_instantiation_sequence_modules() -> None:
-    """TorchUnitarySpectralSSM, TorchQuantumNystromAttention, and HybridQuantumTransformerBlock
-    instantiate on meta.
-    """
+    """TorchUnitarySpectralSSM, TorchQuantumNystromAttention, and HybridQuantumTransformerBlock instantiate on meta."""
     torch = pytest.importorskip("torch")
 
     from openqml.qml.ecosystem_sequence import (
@@ -363,9 +351,7 @@ def test_meta_instantiation_sequence_modules() -> None:
 
     with torch.device("meta"):
         ssm = TorchUnitarySpectralSSM(d_model=4096, d_state=64)
-        nystrom = TorchQuantumNystromAttention(
-            d_model=4096, num_heads=32, num_landmarks=32, causal=True
-        )
+        nystrom = TorchQuantumNystromAttention(d_model=4096, num_heads=32, num_landmarks=32, causal=True)
         block = HybridQuantumTransformerBlock(
             d_model=4096, mixer="nystrom", ffn="mpo", num_heads=32, num_landmarks=32, mpo_bond_dim=4
         )
@@ -378,9 +364,7 @@ def test_meta_instantiation_sequence_modules() -> None:
 
 @pytest.mark.parametrize("kind", ["ssm", "nystrom", "hybrid_block"])
 def test_meta_forward_propagation_sequence_modules(kind: str) -> None:
-    """Forward pass on meta tensors for sequence modules currently fails due to unguarded
-    autocast('meta').
-    """
+    """Forward pass on meta tensors for sequence modules currently fails due to unguarded autocast('meta')."""
     torch = pytest.importorskip("torch")
 
     from openqml.qml.ecosystem_sequence import (
@@ -393,9 +377,7 @@ def test_meta_forward_propagation_sequence_modules(kind: str) -> None:
         if kind == "ssm":
             mod = TorchUnitarySpectralSSM(d_model=64, d_state=16)
         elif kind == "nystrom":
-            mod = TorchQuantumNystromAttention(
-                d_model=64, num_heads=4, num_landmarks=8, causal=True
-            )
+            mod = TorchQuantumNystromAttention(d_model=64, num_heads=4, num_landmarks=8, causal=True)
         else:
             mod = HybridQuantumTransformerBlock(
                 d_model=64, mixer="ssm", ffn="mpo", d_state=16, mpo_bond_dim=4
@@ -415,9 +397,7 @@ def test_meta_forward_propagation_sequence_modules(kind: str) -> None:
 
 @pytest.mark.parametrize("method", ["butterfly_oft", "mpo_lora"])
 def test_mixed_precision_bfloat16_training_hybrid_stack_with_adapters(method: str) -> None:
-    """End-to-end bfloat16 autocast forward + backward + AdamW step reduces loss with zero NaN/Inf
-    grads.
-    """
+    """End-to-end bfloat16 autocast forward + backward + AdamW step reduces loss with zero NaN/Inf grads."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
 
@@ -475,9 +455,7 @@ def test_mixed_precision_bfloat16_training_hybrid_stack_with_adapters(method: st
         optimizer.step()
         losses.append(float(loss.item()))
 
-    assert losses[-1] < losses[0], (
-        f"Expected loss reduction for {method}: {losses[0]} -> {losses[-1]}"
-    )
+    assert losses[-1] < losses[0], f"Expected loss reduction for {method}: {losses[0]} -> {losses[-1]}"
 
 
 def test_mixed_precision_float16_autocast_nystrom_and_ssm_stacks() -> None:
@@ -494,28 +472,13 @@ def test_mixed_precision_float16_autocast_nystrom_and_ssm_stacks() -> None:
     # Nystrom stack with full adapter injection
     m_nys = nn.Sequential(
         HybridQuantumTransformerBlock(
-            d_model=32,
-            mixer="nystrom",
-            ffn="standard",
-            num_heads=4,
-            num_landmarks=8,
-            causal=True,
-            ffn_mult=2,
+            d_model=32, mixer="nystrom", ffn="standard", num_heads=4, num_landmarks=8, causal=True, ffn_mult=2
         ),
         HybridQuantumTransformerBlock(
-            d_model=32,
-            mixer="nystrom",
-            ffn="mpo",
-            num_heads=4,
-            num_landmarks=8,
-            causal=True,
-            ffn_mult=2,
-            mpo_bond_dim=4,
+            d_model=32, mixer="nystrom", ffn="mpo", num_heads=4, num_landmarks=8, causal=True, ffn_mult=2, mpo_bond_dim=4
         ),
     )
-    inject_quantum_adapters(
-        m_nys, QuantumAdapterConfig(method="butterfly_oft", butterfly_block_size=8)
-    )
+    inject_quantum_adapters(m_nys, QuantumAdapterConfig(method="butterfly_oft", butterfly_block_size=8))
 
     # SSM stack targeting FFN projections (avoiding SSM in_proj bug)
     m_ssm = nn.Sequential(
@@ -557,23 +520,10 @@ def test_torch_compile_aot_eager_bfloat16_hybrid_stack(method: str) -> None:
     torch.manual_seed(99)
     model = nn.Sequential(
         HybridQuantumTransformerBlock(
-            d_model=32,
-            mixer="nystrom",
-            ffn="standard",
-            num_heads=4,
-            num_landmarks=8,
-            causal=True,
-            ffn_mult=2,
+            d_model=32, mixer="nystrom", ffn="standard", num_heads=4, num_landmarks=8, causal=True, ffn_mult=2
         ),
         HybridQuantumTransformerBlock(
-            d_model=32,
-            mixer="nystrom",
-            ffn="mpo",
-            num_heads=4,
-            num_landmarks=8,
-            causal=True,
-            ffn_mult=2,
-            mpo_bond_dim=4,
+            d_model=32, mixer="nystrom", ffn="mpo", num_heads=4, num_landmarks=8, causal=True, ffn_mult=2, mpo_bond_dim=4
         ),
     )
     inject_quantum_adapters(
@@ -597,9 +547,7 @@ def test_torch_compile_aot_eager_bfloat16_hybrid_stack(method: str) -> None:
 
 @pytest.mark.parametrize("method", ["mpo_lora", "butterfly_oft"])
 def test_ssm_in_proj_adapter_injection_bug(method: str) -> None:
-    """Default inject_quantum_adapters on HybridQuantumTransformerBlock(mixer='ssm') crashes on
-    in_proj.weight.
-    """
+    """Default inject_quantum_adapters on HybridQuantumTransformerBlock(mixer='ssm') crashes on in_proj.weight."""
     torch = pytest.importorskip("torch")
 
     from openqml.qml.ecosystem import QuantumAdapterConfig, inject_quantum_adapters

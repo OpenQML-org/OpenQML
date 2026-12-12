@@ -1559,9 +1559,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
                 or not np.all(y_arr == np.floor(y_arr))
                 or np.any((y_arr < -9223372036854775808.0) | (y_arr >= 9223372036854775808.0))
             ):
-                raise ValidationError(
-                    "Class labels must be finite int64-representable integer values."
-                )
+                raise ValidationError("Class labels must be finite int64-representable integer values.")
         elif np.issubdtype(y_arr.dtype, np.unsignedinteger):
             if np.any(y_arr > np.iinfo(np.int64).max):
                 raise ValidationError("Class labels must be within int64 range.")
@@ -1640,9 +1638,7 @@ class QuantumClassifier(_BaseQuantumEstimator):
                 or not np.all(y_raw == np.floor(y_raw))
                 or np.any((y_raw < -9223372036854775808.0) | (y_raw >= 9223372036854775808.0))
             ):
-                raise ValidationError(
-                    "Class labels must be finite int64-representable integer values."
-                )
+                raise ValidationError("Class labels must be finite int64-representable integer values.")
         elif np.issubdtype(y_raw.dtype, np.unsignedinteger):
             if np.any(y_raw > np.iinfo(np.int64).max):
                 raise ValidationError("Class labels must be within int64 range.")

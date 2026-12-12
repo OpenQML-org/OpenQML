@@ -169,7 +169,9 @@ class CuQuantumBackend(CUDABackend):
             limits = {}
             for name, value in bindings.items():
                 if like.dtype == torch.float32:
-                    value = _fp32_binding_value(value, torch, reduce_angle=(name in reducible))
+                    value = _fp32_binding_value(
+                        value, torch, reduce_angle=(name in reducible)
+                    )
                 else:
                     value = _checked(
                         np.asarray(value) if isinstance(value, (list, tuple)) else value
@@ -183,7 +185,9 @@ class CuQuantumBackend(CUDABackend):
         itemsize = 8 if single else 16
         shape = _state_batch_shape(ops, bindings, batch_shape)
         rows, width = math.prod(shape), circuit.num_qubits
-        _resource_check(circuit, options.max_qubits, options.max_memory_mb, rows, itemsize=itemsize)
+        _resource_check(
+            circuit, options.max_qubits, options.max_memory_mb, rows, itemsize=itemsize
+        )
         if rows >= 1 << 31:
             raise ResourceError("cuStateVec batch exceeds the matrix index range.")
         stride = 1 << width

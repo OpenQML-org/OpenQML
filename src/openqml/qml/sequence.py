@@ -10,6 +10,7 @@ from typing import Literal
 
 import numpy as np
 
+from .._math import sigmoid as _sigmoid
 from .._math import softplus as _softplus
 from ..errors import ValidationError
 
@@ -221,7 +222,9 @@ class HamiltonianSSMPlan:
 
         # Fused input projection across (B*L, d_model) in a single BLAS GEMM
         arr_2d = np.ascontiguousarray(arr.reshape(bsz * seq_len, self.d_model))
-        w_in = np.concatenate((params.w_delta, params.w_omega, params.w_gamma, params.w_b), axis=1)
+        w_in = np.concatenate(
+            (params.w_delta, params.w_omega, params.w_gamma, params.w_b), axis=1
+        )
         proj = (arr_2d @ w_in).reshape(bsz, seq_len, 4, self.d_state)
 
         delta = _softplus(proj[:, :, 0, :] + params.b_delta)  # (B, L, S)
@@ -752,12 +755,10 @@ class UnitarySpectralSSMLayer:
         ).astype(np.complex128)
         self._eigvals, self._eigvecs = np.linalg.eigh(self.hamiltonian)
         self._transition_cache: tuple[float, float, np.ndarray, np.ndarray] | None = None
-        self._eig_proj_cache: (
-            tuple[float, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
-        ) = None
-        self._rfft_kernel_cache: dict[
-            tuple[int, float, float], tuple[int, np.ndarray, np.ndarray]
-        ] = {}
+        self._eig_proj_cache: tuple[
+            float, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ] | None = None
+        self._rfft_kernel_cache: dict[tuple[int, float, float], tuple[int, np.ndarray, np.ndarray]] = {}
 
     def _get_transition_cached(self) -> tuple[np.ndarray, np.ndarray]:
         cache = self._transition_cache

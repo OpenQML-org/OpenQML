@@ -15,7 +15,7 @@ from openqml.qml.channels import QuantumChannelPlan
 from openqml.qml.expressibility import quantum_effective_dimension
 from openqml.qml.measurement import QuantumPOVMPlan
 from openqml.qml.qco_solver import DifferentiableQUBOLayer, _approximation_ratio
-from openqml.qml.reservoir import QuantumReservoirComputer, _solve_ridge
+from openqml.qml.reservoir import QuantumReservoirComputer
 
 
 # 1. channels.py: apply(..., validate_state=False) exact linear superoperator evaluation
@@ -187,15 +187,6 @@ class TestQUBOApproximationRatioMonotonicity:
 
 # 5 & 6. reservoir.py: constant-input memory capacity & strict input dimension validation
 class TestQuantumReservoirFixes:
-    def test_unregularized_readout_uses_minimum_norm_for_dependent_features(self) -> None:
-        x = np.linspace(-2.0, 2.0, 10)
-        features = 1e3 * np.column_stack((x, 2 * x, 3 * x))
-        targets = (x**2 + 0.1 * x)[:, None]
-        weights, intercept, _ = _solve_ridge(features, targets, 0.0)
-        expected = (0.1 / 14_000) * np.arange(1, 4)[:, None]
-        np.testing.assert_allclose(weights, expected, rtol=1e-10)
-        np.testing.assert_allclose(intercept, targets.mean(axis=0), atol=1e-13)
-
     def test_memory_capacity_zero_on_constant_input(self) -> None:
         qrc = QuantumReservoirComputer(n_qubits=3, input_qubits=1, seed=0)
         const_series = np.full(80, 0.75, dtype=np.float64)

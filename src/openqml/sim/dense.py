@@ -176,9 +176,7 @@ class _TensorOps(KernelOps):
                             vd = jnp.asarray(v).dtype
                             if jnp.issubdtype(vd, jnp.floating):
                                 promoted_dtype = (
-                                    vd
-                                    if promoted_dtype is None
-                                    else jnp.result_type(promoted_dtype, vd)
+                                    vd if promoted_dtype is None else jnp.result_type(promoted_dtype, vd)
                                 )
                     if like is None:
                         like = next((v for v in binding_values if hasattr(v, "dtype")), None)
@@ -671,7 +669,9 @@ def _apply_numpy(state, matrix, qubits, num_qubits, *, out=None):
                 np.copyto(result.reshape(batch_shape + (left, 16, 2)), evolved)
             else:
                 grouped = batch_shape + (left, dim, right)
-                _mm(matrix[..., None, :, :], state.reshape(grouped), out=result.reshape(grouped))
+                _mm(
+                    matrix[..., None, :, :], state.reshape(grouped), out=result.reshape(grouped)
+                )
             return result
         if n_q == 2:
             q1 = qubits[1]
@@ -1129,7 +1129,10 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
         not has_c_tape
         and ops.backend == "numpy"
         and num_qubits >= 12
-        and (_cpu_kernels is None or hasattr(_cpu_kernels, "apply_four_qubit_batch"))
+        and (
+            _cpu_kernels is None
+            or hasattr(_cpu_kernels, "apply_four_qubit_batch")
+        )
     )
     use_3q_fusion = (
         not has_c_tape
@@ -1541,7 +1544,9 @@ def statevector(
             ):
                 budget = get_compute_kernel()._prepare_budget(max_memory_mb)
                 bind_map = {} if bindings is None else bindings
-                is_batched = batch_shape is not None or any(np.ndim(v) for v in bind_map.values())
+                is_batched = batch_shape is not None or any(
+                    np.ndim(v) for v in bind_map.values()
+                )
                 if not is_batched and 64 * (1 << circuit.num_qubits) <= budget.max_bytes:
                     return statevector(
                         circuit,

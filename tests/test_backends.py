@@ -149,7 +149,6 @@ def test_builtin_execution_ignores_scheduling_barriers(framework):
 
 def test_expectations_batch_honors_runtime_context_scoped_backend() -> None:
     import numpy as np
-
     from openqml.ir import Circuit, PauliString
     from openqml.runtime import runtime_context
     from openqml.runtime.backends import BackendCapabilities
@@ -183,7 +182,6 @@ def test_expectations_batch_honors_runtime_context_scoped_backend() -> None:
 
 def test_fusion_program_preserves_device_blocks_under_torch_compile() -> None:
     from unittest.mock import patch
-
     from openqml.ir import Operation
     from openqml.sim import _fusion
 

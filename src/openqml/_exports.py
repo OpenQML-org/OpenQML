@@ -455,10 +455,7 @@ EXPORTS = {
     "dequantize_nf4_blockwise": (".qml.ecosystem_advanced", "dequantize_nf4_blockwise"),
     "quantize_nf4_blockwise": (".qml.ecosystem_advanced", "quantize_nf4_blockwise"),
     "triton_born_fidelity_attention": (".qml._triton_hybrid", "triton_born_fidelity_attention"),
-    "triton_butterfly_orthogonal_apply": (
-        ".qml._triton_hybrid",
-        "triton_butterfly_orthogonal_apply",
-    ),
+    "triton_butterfly_orthogonal_apply": (".qml._triton_hybrid", "triton_butterfly_orthogonal_apply"),
     "triton_hybrid_backend_info": (".qml._triton_hybrid", "triton_hybrid_backend_info"),
     "triton_unitary_ssm_scan": (".qml._triton_hybrid", "triton_unitary_ssm_scan"),
     "triton_nf4_dequantize": (".qml._triton_hybrid", "triton_nf4_dequantize"),
@@ -468,10 +465,7 @@ EXPORTS = {
     "triton_batched_butterfly_apply": (".qml._triton_hybrid", "triton_batched_butterfly_apply"),
     "HybridLMConfig": (".qml.ecosystem_models", "HybridLMConfig"),
     "HybridQuantumLM": (".qml.ecosystem_models", "HybridQuantumLM"),
-    "HybridQuantumTimeSeriesForecaster": (
-        ".qml.ecosystem_models",
-        "HybridQuantumTimeSeriesForecaster",
-    ),
+    "HybridQuantumTimeSeriesForecaster": (".qml.ecosystem_models", "HybridQuantumTimeSeriesForecaster"),
     "QuantumMuonOptimizer": (".qml.ecosystem_optimizers", "QuantumMuonOptimizer"),
     "RiemannianStiefelAdamW": (".qml.ecosystem_optimizers", "RiemannianStiefelAdamW"),
     "mpo_spectral_entropy_loss": (".qml.ecosystem_optimizers", "mpo_spectral_entropy_loss"),

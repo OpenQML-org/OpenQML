@@ -286,8 +286,7 @@ def _expression_digest(root, memo):
 
 def _fast_json_bytes(circuit, maximum=_JSON_MAX_BYTES):
     """Build exact UTF-8 JSON bytes matching bounded_circuit_json(..., indent=None), or None."""
-    # Every serialized operation requires at least 120 bytes; reject oversized flat circuits in
-    # O(1).
+    # Every serialized operation requires at least 120 bytes; reject oversized flat circuits in O(1).
     if len(circuit.operations) * 120 > maximum:
         return None
     pending = [(circuit, 0)]
@@ -415,8 +414,7 @@ def _fast_json_bytes(circuit, maximum=_JSON_MAX_BYTES):
             if not c_bits and not ps and mat is None and kr is None and cond is None and not blks:
                 chunk = (
                     f'{{"name": {enc_name(op.name)}, "qubits": [{q_str}], "clbits": [], '
-                    f'"params": [], "matrix": null, "kraus": null, "condition": null, "blocks": '
-                    f"[]}}"
+                    f'"params": [], "matrix": null, "kraus": null, "condition": null, "blocks": []}}'
                 )
             elif (
                 not c_bits
@@ -1317,7 +1315,12 @@ def _compact_pair_fast(source, target, charge):
                 )
                 blks = op.blocks
                 new_blks = tuple(remap_body(b) for b in blks) if blks else ()
-                if new_q == old_q and new_c == old_c and new_cond == cond and new_blks == blks:
+                if (
+                    new_q == old_q
+                    and new_c == old_c
+                    and new_cond == cond
+                    and new_blks == blks
+                ):
                     append(op)
                 else:
                     append(
@@ -1408,7 +1411,9 @@ def prove_equivalence(
                 raise ResourceError("Semantic dependency analysis exceeds max_work.")
 
         source, target = _compact_pair_fast(source, target, charge)
-    has_effects = source.has_effects if same_object else (source.has_effects or target.has_effects)
+    has_effects = (
+        source.has_effects if same_object else (source.has_effects or target.has_effects)
+    )
     semantics = "quantum_instrument" if has_effects else "unitary"
     semantics = (
         "projective_unitary" if not phase_sensitive and semantics == "unitary" else semantics

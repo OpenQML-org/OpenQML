@@ -5,13 +5,14 @@ backends can share identical primal points inside a bounded reuse window.
 No bound inputs, shifted results or quantum states survive an evaluation.
 """
 
+import math
 from dataclasses import dataclass, field, replace
 from itertools import islice
 
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel, memory_budget
-from ..errors import ValidationError
+from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, _require_circuit, integer
 from ..ir.parameters import Expression, Parameter, expression, real
 from ..runtime.backends import ExecutionOptions, get_backend
@@ -355,15 +356,7 @@ def _reverse_multi_costate_numpy(
                 idx -= 1
             is_last_layer = idx < first_active
             sc, buf = _eval_1q_layer_reverse_multi(
-                layer_ops_by_q,
-                ops_seq,
-                derivatives,
-                bindings,
-                sc,
-                buf,
-                result,
-                width,
-                is_last_layer,
+                layer_ops_by_q, ops_seq, derivatives, bindings, sc, buf, result, width, is_last_layer
             )
             continue
 
@@ -445,9 +438,7 @@ def _reverse_multi_costate_numpy(
                 else _apply_matrix(sc[0], inverse, op.qubits, width, _NUMPY_OPS)
             )
             for m in range(M):
-                local_grad = matrix_cotangent(
-                    before, sc[1 + m], op.qubits, width, _NUMPY_OPS
-                ).conj()
+                local_grad = matrix_cotangent(before, sc[1 + m], op.qubits, width, _NUMPY_OPS).conj()
                 for index, coefficients in angles:
                     derivative = _derivative_matrix(name, params, index, matrix)
                     local = 2.0 * np.real(np.einsum("...ij,...ij->...", local_grad, derivative))
@@ -930,6 +921,11 @@ class ShiftPlan:
             packed[:, col_idx] = columns[name]
         return packed
 
+    def _key(self, columns, index):
+        # Full float bytes, rather than a digest, distinguish every bound point,
+        # including signed zero. These keys exist only within this invocation.
+        return np.asarray([columns[name][index] for name in self._symbols], dtype="<f8").tobytes()
+
     def _bindings(self, bindings, batch_size):
         columns, count = _binding_columns(bindings, self._symbols, batch_size, label="Shift")
         if self._pure_unitary:
@@ -1237,7 +1233,9 @@ class ShiftPlan:
             # When many rows share identical bindings and M is small, compute Jacobian once
             if self.coalesce and len(active_rows) > 1:
                 groups = list(self._groups(columns, count))
-                active_groups = [[idx for idx in g if np.any(vectors[idx] != 0)] for g in groups]
+                active_groups = [
+                    [idx for idx in g if np.any(vectors[idx] != 0)] for g in groups
+                ]
                 active_groups = [g for g in active_groups if g]
                 if len(active_groups) * len(self.observables) < len(active_rows):
                     rep_indices = np.array([g[0] for g in active_groups], dtype=int)
@@ -1267,7 +1265,9 @@ class ShiftPlan:
                     vectors[idx_slice],
                     _precomputed=costate_terms,
                 )
-                result[idx_slice] = _reverse(circuit, local, state, costate, derivatives, n_params)
+                result[idx_slice] = _reverse(
+                    circuit, local, state, costate, derivatives, n_params
+                )
             if not np.isfinite(result).all():
                 raise ValidationError("Shift derivatives exceed finite real precision.")
             return result
@@ -1312,7 +1312,9 @@ class ShiftPlan:
         seed = _shift_sampler_seed(backend, options)
         kernel = get_compute_kernel()
         flat_unitary = (
-            seed[0] is None and self._pure_unitary and all(len(o.path) == 1 for o, _ in occurrences)
+            seed[0] is None
+            and self._pure_unitary
+            and all(len(o.path) == 1 for o, _ in occurrences)
         )
         if (
             flat_unitary
@@ -1432,7 +1434,7 @@ class ShiftPlan:
     def _second_derivatives(self, occurrences, names):
         """Return list of (occ_idx, i, j, d2_expr) for non-zero symbolic 2nd derivatives."""
         entries = []
-        for occ_idx, (_occ, partials) in enumerate(occurrences):
+        for occ_idx, (occ, partials) in enumerate(occurrences):
             for pos_i, d1 in partials:
                 if not isinstance(d1, Expression) or not d1.parameters:
                     continue
@@ -1473,9 +1475,7 @@ class ShiftPlan:
         occ_by_op = {}
         one_expr = expression(1.0)
         for occ_idx, (occ, _) in enumerate(occurrences):
-            occ_by_op.setdefault(occ.path[0], []).append(
-                (occ.parameter_index, ((occ_idx, one_expr),))
-            )
+            occ_by_op.setdefault(occ.path[0], []).append((occ.parameter_index, ((occ_idx, one_expr),)))
         occ_derivatives = tuple(
             tuple(occ_by_op.get(i, ())) for i in range(len(template.operations))
         )
@@ -1500,7 +1500,9 @@ class ShiftPlan:
                     j_alpha[occ_idx, pos] = _coefficient(expr, values)
 
             base_angles = [
-                float(values[expr.terms[0][0]] if _is_simple_param(expr) else expr.evaluate(values))
+                float(
+                    values[expr.terms[0][0]] if _is_simple_param(expr) else expr.evaluate(values)
+                )
                 for expr in slot_exprs
             ]
 
@@ -1530,8 +1532,7 @@ class ShiftPlan:
             ):
                 C = len(chunk_indices)
                 if C > 0:
-                    # Build slot bindings: scalar floats for unshifted slots, 1D arrays for shifted
-                    # slots
+                    # Build slot bindings: scalar floats for unshifted slots, 1D arrays for shifted slots
                     shifted_slots = {}
                     for local_j, orig_i in enumerate(chunk_indices):
                         _, slot_idx, sval, _ = shift_meta[orig_i]
@@ -1553,12 +1554,7 @@ class ShiftPlan:
                         costates = _build_costates_for_obs(states_chunk, jvp_obs[m0:m1])
                         if M == 1:
                             grads = _reverse(
-                                template,
-                                chunk_bindings,
-                                states_chunk,
-                                costates[0],
-                                occ_derivatives,
-                                n_occ,
+                                template, chunk_bindings, states_chunk, costates[0], occ_derivatives, n_occ
                             )[:, None, :]
                         else:
                             grads = _reverse_multi_costate_numpy(
@@ -1905,13 +1901,9 @@ def finite_difference_jacobian(
             (2.0 * eps, -1.0 / (12.0 * eps)),
         )
     )
-    len(stencil)
+    n_pts = len(stencil)
     n_params = len(names)
-    resolved_backend = (
-        backend
-        if (isinstance(backend, str) and backend in {"torch", "jax"})
-        else get_backend(backend)
-    )
+    resolved_backend = backend if (isinstance(backend, str) and backend in {"torch", "jax"}) else get_backend(backend)
     max_qubits = options.get("max_qubits")
     max_memory_mb = options.get("max_memory_mb", 256)
     opt_dict = {
@@ -2011,11 +2003,7 @@ def spsa_gradient(
     deltas = rng.choice(np.array([-1.0, 1.0]), size=(k_samples, len(names)))
     m = 2 * k_samples
 
-    resolved_backend = (
-        backend
-        if (isinstance(backend, str) and backend in {"torch", "jax"})
-        else get_backend(backend)
-    )
+    resolved_backend = backend if (isinstance(backend, str) and backend in {"torch", "jax"}) else get_backend(backend)
     max_qubits = options.get("max_qubits")
     max_memory_mb = options.get("max_memory_mb", 256)
     opt_dict = {
@@ -2036,7 +2024,9 @@ def spsa_gradient(
         from ..sim.dense import _expectations_from_state, _TensorOps, statevector
 
         ops = _TensorOps("numpy")
-        batch_bindings = {name: np.full(m, columns[name][0], dtype=np.float64) for name in symbols}
+        batch_bindings = {
+            name: np.full(m, columns[name][0], dtype=np.float64) for name in symbols
+        }
         for p_idx, name in enumerate(names):
             batch_bindings[name][:k_samples] += eps * deltas[:, p_idx]
             batch_bindings[name][k_samples:] -= eps * deltas[:, p_idx]

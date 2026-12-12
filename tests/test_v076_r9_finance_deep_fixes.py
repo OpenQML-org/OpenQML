@@ -463,7 +463,6 @@ def test_almgren_chriss_high_risk_aversion_no_sinh_overflow() -> None:
 
 def test_kirk_spread_negative_strikes_and_validation() -> None:
     import math
-
     from openqml.finance.quantum_greeks import MultiAssetBasketPricer
 
     pricer = MultiAssetBasketPricer()
@@ -478,56 +477,21 @@ def test_kirk_spread_negative_strikes_and_validation() -> None:
 
     for kwargs in (
         dict(s1=0.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0),
-        dict(
-            s1=100.0, s2=95.0, strike=0.0, sigma1=-0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0
-        ),
-        dict(
-            s1=100.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=1.5, rate=0.05, maturity=1.0
-        ),
-        dict(
-            s1=100.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=0.0
-        ),
-        dict(
-            s1=None, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0
-        ),
-        dict(
-            s1=100.0,
-            s2=95.0,
-            strike="abc",
-            sigma1=0.2,
-            sigma2=0.2,
-            rho=0.5,
-            rate=0.05,
-            maturity=1.0,
-        ),
-        dict(
-            s1=100.0,
-            s2=95.0,
-            strike=0.0,
-            sigma1="0.2",
-            sigma2=0.2,
-            rho=0.5,
-            rate=0.05,
-            maturity=1.0,
-        ),
-        dict(
-            s1=100.0,
-            s2=95.0,
-            strike=0.0,
-            sigma1=0.2,
-            sigma2=0.2,
-            rho=0.5,
-            rate=1000.0,
-            maturity=1.0,
-        ),
+        dict(s1=100.0, s2=95.0, strike=0.0, sigma1=-0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0),
+        dict(s1=100.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=1.5, rate=0.05, maturity=1.0),
+        dict(s1=100.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=0.0),
+        dict(s1=None, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0),
+        dict(s1=100.0, s2=95.0, strike="abc", sigma1=0.2, sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0),
+        dict(s1=100.0, s2=95.0, strike=0.0, sigma1="0.2", sigma2=0.2, rho=0.5, rate=0.05, maturity=1.0),
+        dict(s1=100.0, s2=95.0, strike=0.0, sigma1=0.2, sigma2=0.2, rho=0.5, rate=1000.0, maturity=1.0),
     ):
         with pytest.raises(ValidationError):
             pricer.kirk_spread(**kwargs)  # type: ignore[arg-type]
 
     # Forward underflow to 0 with strike=0 must not recurse infinitely
-    assert (
-        pricer.kirk_spread(100.0, 95.0, 0.0, 0.2, 0.2, 0.5, 0.05, 1.0, q1=1000.0, q2=1000.0) == 0.0
-    )
+    assert pricer.kirk_spread(
+        100.0, 95.0, 0.0, 0.2, 0.2, 0.5, 0.05, 1.0, q1=1000.0, q2=1000.0
+    ) == 0.0
 
 
 def test_black_litterman_rejects_partial_views_and_negative_market_weights() -> None:
@@ -535,9 +499,7 @@ def test_black_litterman_rejects_partial_views_and_negative_market_weights() -> 
     cov = np.array([[0.04, 0.01], [0.01, 0.09]])
 
     with pytest.raises(ValidationError):
-        bl.allocate(
-            cov, np.array([0.6, 0.4]), pick_matrix=np.array([[1.0, -1.0]]), view_returns=None
-        )
+        bl.allocate(cov, np.array([0.6, 0.4]), pick_matrix=np.array([[1.0, -1.0]]), view_returns=None)
     with pytest.raises(ValidationError):
         bl.allocate(cov, np.array([0.6, 0.4]), pick_matrix=None, view_returns=np.array([0.02]))
     with pytest.raises(ValidationError):
@@ -563,9 +525,7 @@ def test_nss_params_and_bond_risk_input_validation() -> None:
     with pytest.raises(ValidationError):
         eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate=0.05, maturity=5.0, face=0.0)
     with pytest.raises(ValidationError):
-        eng.bond_risk_and_key_rate_dv01(
-            p_ok, coupon_rate=0.05, maturity=5.0, face=100.0, bump_bp=0.0
-        )
+        eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate=0.05, maturity=5.0, face=100.0, bump_bp=0.0)
     with pytest.raises(ValidationError):
         eng.bond_risk_and_key_rate_dv01(p_ok, coupon_rate=-0.01, maturity=5.0, face=100.0)
     with pytest.raises(ValidationError):

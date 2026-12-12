@@ -351,7 +351,9 @@ class GateModifierLowerer:
         if abs(eff_pow - round(eff_pow)) > 1e-9:
             if len(circuit.operations) == 1:
                 op0 = circuit.operations[0]
-                lowered_ops = self.lower_operation(op0, modifiers, control_wires=control_wires)
+                lowered_ops = self.lower_operation(
+                    op0, modifiers, control_wires=control_wires
+                )
                 eff_gp = circuit.global_phase * eff_pow
                 if not polarities:
                     if len(op0.qubits) == 1:
@@ -366,7 +368,9 @@ class GateModifierLowerer:
                         global_phase=eff_gp,
                     )
                 gp_val = (
-                    float(eff_gp.evaluate({})) if isinstance(eff_gp, Expression) else float(eff_gp)
+                    float(eff_gp.evaluate({}))
+                    if isinstance(eff_gp, Expression)
+                    else float(eff_gp)
                 )
                 gp_rem = math.remainder(gp_val, 2.0 * math.pi)
                 if abs(gp_rem) > self.atol:

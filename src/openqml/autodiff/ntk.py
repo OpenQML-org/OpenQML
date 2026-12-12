@@ -4,9 +4,9 @@ diagnostics.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 from typing import Literal
 
 import numpy as np

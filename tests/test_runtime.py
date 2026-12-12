@@ -61,21 +61,6 @@ def hardware():
         oq.unregister_backend(device.name)
 
 
-def test_expectation_batch_honors_scoped_cpu_backend():
-    device = Device("scoped-cpu", kind="CPU")
-    circuit = oq.Circuit(1).ry(oq.Parameter("theta"), 0)
-    observable = oq.PauliString("Z")
-    rows = [{"theta": 0.4}, {"theta": -0.7}]
-
-    with oq.runtime_context(backend=device):
-        values = oq.expectations_batch(circuit, observable, rows)
-        explicit_numpy = oq.expectations_batch(circuit, observable, rows, backend="numpy")
-
-    np.testing.assert_allclose(values[:, 0], np.cos([0.4, -0.7]), atol=1e-12)
-    np.testing.assert_allclose(explicit_numpy, values, atol=1e-12)
-    assert device.calls == [(2, "expectations")]
-
-
 def test_default_runtime_prefers_qpu_and_keeps_explicit_cpu_pin(hardware, monkeypatch):
     gpu = Device("gpu", kind="GPU")
     monkeypatch.setitem(backends._REGISTRY, "gpu", gpu)

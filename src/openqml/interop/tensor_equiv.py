@@ -591,8 +591,7 @@ def _strip_dag_prefix_suffix(
                 # Newly ready A ops might match previously skipped ready B ops on the same qubit
                 # Check if any newly ready A op matches an already-ready B op
             # Also re-check if newly ready A ops can match waiting B frontier
-            # Note: since each qubit has at most one ready op in B, check waiting B heads on
-            # op_b.qubits
+            # Note: since each qubit has at most one ready op in B, check waiting B heads on op_b.qubits
             for q in op_b.qubits:
                 ha = head_a[q]
                 lst_a = q_ops_a[q]
@@ -625,18 +624,12 @@ def _strip_dag_prefix_suffix(
     return ops_a, ops_b, stripped_prefix
 
 
-def _multi_nodes_cancel(
-    prev: _MiterNode, cur: _MiterNode, tol: float = 1e-13
-) -> tuple[bool, float]:
+def _multi_nodes_cancel(prev: _MiterNode, cur: _MiterNode, tol: float = 1e-13) -> tuple[bool, float]:
     """Return (cancels, phase_delta) if cur @ prev == exp(i * phase_delta) * I."""
     if prev.is_1q or cur.is_1q:
         return False, 0.0
     if prev.qubits != cur.qubits:
-        if (
-            prev.name in _SYMMETRIC_2Q
-            and len(prev.qubits) == 2
-            and prev.qubits == (cur.qubits[1], cur.qubits[0])
-        ):
+        if prev.name in _SYMMETRIC_2Q and len(prev.qubits) == 2 and prev.qubits == (cur.qubits[1], cur.qubits[0]):
             pass
         else:
             return False, 0.0
@@ -664,9 +657,7 @@ def _multi_nodes_cancel(
             prod = cur.matrix @ prev.matrix
             d = prod.shape[0]
             diag0 = prod[0, 0]
-            if abs(diag0) > 1e-12 and np.allclose(
-                prod, diag0 * np.eye(d, dtype=np.complex128), atol=tol, rtol=0.0
-            ):
+            if abs(diag0) > 1e-12 and np.allclose(prod, diag0 * np.eye(d, dtype=np.complex128), atol=tol, rtol=0.0):
                 return True, float(math.atan2(diag0.imag, diag0.real))
     return False, 0.0
 
@@ -750,11 +741,7 @@ def _build_simplified_miter(
             _push_1q(qs[0], _gate_matrix_np(op.name, _eval_params(op), op.matrix))
         else:
             mat = np.asarray(op.matrix, dtype=np.complex128) if op.name == "unitary" else None
-            _push_multi(
-                _MiterNode(
-                    is_1q=False, qubits=qs, name=op.name, params=_eval_params(op), matrix=mat
-                )
-            )
+            _push_multi(_MiterNode(is_1q=False, qubits=qs, name=op.name, params=_eval_params(op), matrix=mat))
 
     # Stream A^\dagger in reverse
     for op in reversed(ops_a):
@@ -774,8 +761,7 @@ def _build_simplified_miter(
                 mat = _gate_matrix_np(name, params, op.matrix).conj().T
                 _push_multi(_MiterNode(is_1q=False, qubits=qs, name="unitary", matrix=mat))
 
-    # Cyclic 1-qubit boundary folding: M -> G_first @ M @ G_first^\dagger preserves Tr(M) and
-    # spectrum
+    # Cyclic 1-qubit boundary folding: M -> G_first @ M @ G_first^\dagger preserves Tr(M) and spectrum
     conj_prefix: list[_MiterNode] = []
     changed = True
     while changed:
@@ -912,8 +898,7 @@ def _verify_clifford_miter_component(
     nodes: Sequence[_MiterNode],
     n_comp: int,
 ) -> tuple[bool, float, float] | None:
-    """Verify a Clifford miter component via bit-packed symplectic Pauli propagation in O(G * n /
-    64).
+    """Verify a Clifford miter component via bit-packed symplectic Pauli propagation in O(G * n / 64).
 
     Returns (is_identity_up_to_phase, process_fidelity_est, op_norm_lb) or None if non-Clifford.
     """
@@ -939,7 +924,11 @@ def _verify_clifford_miter_component(
 
     tab.propagate(cliff_ops, inverse=False)
 
-    if np.array_equal(tab.x, init_x) and np.array_equal(tab.z, init_z) and not np.any(tab.sign):
+    if (
+        np.array_equal(tab.x, init_x)
+        and np.array_equal(tab.z, init_z)
+        and not np.any(tab.sign)
+    ):
         return True, 1.0, 0.0
 
     # Non-equivalent Clifford: if any invariant Pauli flipped sign, Tr(M) == 0 exactly.
@@ -992,9 +981,7 @@ def _probe_medium_component(
     seed: int | None,
     n_probes: int = 8,
 ) -> tuple[bool, float, float, float, np.ndarray | None]:
-    """Batched randomized Haar statevector probe screening for 11..18-qubit
-    non-Clifford components.
-    """
+    """Batched randomized Haar statevector probe screening for 11..18-qubit non-Clifford components."""
     d = 1 << n_comp
     rng = np.random.default_rng(0 if seed is None else seed)
     vecs = rng.standard_normal((d, n_probes)) + 1.0j * rng.standard_normal((d, n_probes))
@@ -1054,9 +1041,7 @@ def _lightcone_disprove_large_non_clifford(
     n_comp: int,
     eff_atol: float,
 ) -> bool:
-    """Try to disprove M != e^{i phi} I on a >18q non-Clifford component via small
-    local lightcones.
-    """
+    """Try to disprove M != e^{i phi} I on a >18q non-Clifford component via small local lightcones."""
     # Check if any single qubit q has a small backward lightcone in the miter
     # For any qubit q, M = e^{i phi} I implies M^\dagger Z_q M = Z_q and M^\dagger X_q M = X_q.
     # Equivalently, the backward lightcone of q in M must act as a scalar on q's Pauli algebra.
@@ -1243,7 +1228,8 @@ def lightcone_reduce(
     width = len(active_qubits)
     n_clbits = circ.num_clbits
     remapped_ops = tuple(
-        _remap_op(ops[idx], qubit_map, width, n_clbits) for idx in kept_gate_indices
+        _remap_op(ops[idx], qubit_map, width, n_clbits)
+        for idx in kept_gate_indices
     )
     reduced_circuit = Circuit(
         width,

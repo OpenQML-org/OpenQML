@@ -477,9 +477,7 @@ def test_ntk_extreme_scales_and_param_validation() -> None:
     assert np.isfinite(res_ld.value)
     assert abs(res_ld.value - 2.0) < 1e-6
 
-    res_ld_huge = effective_dimension(
-        np.eye(2), mode="global_logdet", n_samples=10**20, gamma=1e300
-    )
+    res_ld_huge = effective_dimension(np.eye(2), mode="global_logdet", n_samples=10**20, gamma=1e300)
     assert np.isfinite(res_ld_huge.value)
     assert abs(res_ld_huge.value - 2.0) < 1e-6
 

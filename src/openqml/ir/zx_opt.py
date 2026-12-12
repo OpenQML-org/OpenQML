@@ -1,6 +1,4 @@
-"""ZX-calculus phase-gadget fusion, phase-polynomial Gray-Synth, graph-state reduction, and CNOT
-optimization.
-"""
+"""ZX-calculus phase-gadget fusion, phase-polynomial Gray-Synth, graph-state reduction, and CNOT optimization."""
 
 from __future__ import annotations
 
@@ -408,7 +406,9 @@ def _synthesize_phase_polynomial_core(
     rz_wrap_phase: float,
 ) -> tuple[list[Operation], float]:
     """Core bitmask Gray-Synth + F_2 synthesis returning (operations, net_global_phase)."""
-    plan, _, net_gphase = _synthesize_phase_polynomial_plan(active, target_masks, n, rz_wrap_phase)
+    plan, _, net_gphase = _synthesize_phase_polynomial_plan(
+        active, target_masks, n, rz_wrap_phase
+    )
     return _materialize_plan(plan), net_gphase
 
 
@@ -450,7 +450,9 @@ def synthesize_phase_polynomial(
         if abs(ang) > 1e-12:
             active.append((m_int, ang))
 
-    ops_out, net_gphase = _synthesize_phase_polynomial_core(active, target_masks, n, rz_wrap_phase)
+    ops_out, net_gphase = _synthesize_phase_polynomial_core(
+        active, target_masks, n, rz_wrap_phase
+    )
     if abs(net_gphase) > 1e-12:
         return Circuit(n, operations=tuple(ops_out), global_phase=net_gphase)
     return Circuit(n, operations=tuple(ops_out))
@@ -538,9 +540,7 @@ def _optimize_phase_poly_segment(
 def _local_zx_rewrite_segment(
     ops: Sequence[Operation], num_qubits: int
 ) -> tuple[list[Operation], int, float]:
-    """Apply single-pass DAG worklist ZX rewrites (H-CZ-H = CX, H-RX-H = RZ, fusion) &
-    phase-poly.
-    """
+    """Apply single-pass DAG worklist ZX rewrites (H-CZ-H = CX, H-RX-H = RZ, fusion) & phase-poly."""
     nodes: list[Operation | None] = []
     prev_on_wire: list[list[int]] = []
     last = [-1] * num_qubits
@@ -620,12 +620,7 @@ def _local_zx_rewrite_segment(
                                     continue
 
                     # Same-axis numeric rotation spider fusion
-                    if (
-                        name in _ROT_AXES
-                        and pname == name
-                        and _is_numeric_op(cur)
-                        and _is_numeric_op(prev_op)
-                    ):
+                    if name in _ROT_AXES and pname == name and _is_numeric_op(cur) and _is_numeric_op(prev_op):
                         raw_sum = _eval_angle(prev_op.params[0]) + _eval_angle(cur.params[0])
                         ang = _wrap_angle(raw_sum)
                         k_turns = int(round((raw_sum - ang) * _INV_TWO_PI))
@@ -763,9 +758,7 @@ class ZXGraph:
 
     @classmethod
     def from_circuit(cls, circuit: Circuit) -> ZXGraph:
-        """Build a graph-like ZX-diagram from a unitary circuit over {H, Z, S, T, RZ, P, X, RX, CZ,
-        CX}.
-        """
+        """Build a graph-like ZX-diagram from a unitary circuit over {H, Z, S, T, RZ, P, X, RX, CZ, CX}."""
         n = circuit.num_qubits
         g = cls(n)
         g.inputs = [g.add_vertex(_SPIDER_BOUNDARY) for _ in range(n)]
@@ -1122,9 +1115,7 @@ class ZXGraph:
         return fused
 
     def clifford_simplify(self) -> int:
-        """Worklist-driven Clifford simplification (LC, pivoting, gadget fusion,
-        identity removal).
-        """
+        """Worklist-driven Clifford simplification (LC, pivoting, gadget fusion, identity removal)."""
         total = 0
         interior = self.alive_mask & ~self.boundary_mask
         queue: deque[int] = deque()
@@ -1184,9 +1175,7 @@ class ZXGraph:
         return total
 
     def extract_circuit(self) -> Circuit:
-        """Extract an equivalent quantum Circuit via bit-packed GF(2) frontier
-        Gaussian elimination.
-        """
+        """Extract an equivalent quantum Circuit via bit-packed GF(2) frontier Gaussian elimination."""
         n = self.num_qubits
         if n == 0:
             raise ValidationError("Cannot extract a Circuit from a 0-qubit ZXGraph.")
@@ -1274,8 +1263,7 @@ class ZXGraph:
             if advanced:
                 continue
 
-            # 4. Bit-packed GF(2) biadjacency Gaussian elimination on active frontier ->
-            # interior_rem
+            # 4. Bit-packed GF(2) biadjacency Gaussian elimination on active frontier -> interior_rem
             active_wires = [q for q in range(n) if (adj[frontier[q]] & input_mask) == 0]
             k_act = len(active_wires)
             cols_mask = 0

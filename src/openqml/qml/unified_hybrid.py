@@ -319,6 +319,16 @@ class UnifiedHybridLayer:
             bindings[name] = float(w_arr[j])
         return bindings
 
+    def _build_batched_weight_bindings(
+        self, x_arr: np.ndarray, w_batch: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        bindings: dict[str, np.ndarray] = {
+            name: x_arr[:, i] for i, name in enumerate(self.input_parameters)
+        }
+        for j, name in enumerate(self.weight_parameters):
+            bindings[name] = w_batch[:, j]
+        return bindings
+
     def forward(self, inputs: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
         """Evaluate layer outputs `(batch, out_features)` (or `(out_features,)` if 1D)."""
         x_arr, w_arr, unbatched = self._prepare_inputs_weights(inputs, weights)
@@ -327,6 +337,26 @@ class UnifiedHybridLayer:
             self.plan.expectations(bindings, batch_size=x_arr.shape[0]), dtype=np.float64
         )
         return out[0] if unbatched else out
+
+    def _forward_batched_weights(self, inputs: np.ndarray, weights_batch: np.ndarray) -> np.ndarray:
+        """Evaluate `(batch, out_features)` with per-sample weight rows `(batch, num_weights)`."""
+        x_arr = np.ascontiguousarray(inputs, dtype=np.float64)
+        w_arr = np.ascontiguousarray(weights_batch, dtype=np.float64)
+        if x_arr.ndim != 2 or x_arr.shape[0] < 1 or x_arr.shape[1] != self.num_inputs:
+            raise ValidationError(
+                f"Expected 2D input tensor of shape (batch, {self.num_inputs}); got {x_arr.shape}."
+            )
+        if w_arr.shape != (x_arr.shape[0], self.num_weights):
+            raise ValidationError(
+                f"Expected weights_batch shape {(x_arr.shape[0], self.num_weights)}; "
+                f"got {w_arr.shape}."
+            )
+        if not np.isfinite(x_arr).all() or not np.isfinite(w_arr).all():
+            raise ValidationError("inputs or weights_batch contains NaN or Inf values.")
+        bindings = self._build_batched_weight_bindings(x_arr, w_arr)
+        return np.asarray(
+            self.plan.expectations(bindings, batch_size=x_arr.shape[0]), dtype=np.float64
+        )
 
     def vjp(
         self,
@@ -375,6 +405,46 @@ class UnifiedHybridLayer:
             dtype=np.float64,
         )
         return None, np.sum(dw_batch, axis=0)
+
+    def _vjp_batched_weights(
+        self,
+        inputs: np.ndarray,
+        weights_batch: np.ndarray,
+        cotangents: np.ndarray,
+        *,
+        need_input_grad: bool = True,
+        need_weight_grad: bool = True,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Compute unreduced `(d_inputs, d_weights_batch)` for per-sample weights `(B, W)`."""
+        x_arr = np.ascontiguousarray(inputs, dtype=np.float64)
+        w_arr = np.ascontiguousarray(weights_batch, dtype=np.float64)
+        cot = np.ascontiguousarray(cotangents, dtype=np.float64)
+        bsz = x_arr.shape[0]
+        if cot.shape != (bsz, self.num_outputs):
+            raise ValidationError(
+                f"Expected output gradient shape {(bsz, self.num_outputs)}; got {cot.shape}."
+            )
+        if not need_input_grad and not need_weight_grad:
+            return None, None
+
+        bindings = self._build_batched_weight_bindings(x_arr, w_arr)
+        if need_input_grad and need_weight_grad:
+            vjp_all = np.asarray(
+                self.plan.vjp(bindings, cot, batch_size=bsz),
+                dtype=np.float64,
+            )
+            return vjp_all[:, : self.num_inputs], vjp_all[:, self.num_inputs :]
+        if need_input_grad:
+            dx = np.asarray(
+                self.plan.vjp(bindings, cot, parameters=self.input_parameters, batch_size=bsz),
+                dtype=np.float64,
+            )
+            return dx, None
+        dw = np.asarray(
+            self.plan.vjp(bindings, cot, parameters=self.weight_parameters, batch_size=bsz),
+            dtype=np.float64,
+        )
+        return None, dw
 
     def to_torch_layer(
         self,

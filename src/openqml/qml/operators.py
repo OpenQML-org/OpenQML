@@ -4,12 +4,12 @@ Only specifications are serialized. Custom operator implementations must be
 registered explicitly in every process; loading a checkpoint never runs code.
 """
 
+from functools import lru_cache
 import itertools
 import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import lru_cache
 from threading import RLock
 from types import MappingProxyType
 
@@ -190,7 +190,9 @@ class OperatorSpec:
         with _LOCK:
             operator = _OPERATORS.get(self.kind)
         if operator is None or version != operator.version:
-            raise ValidationError(f"Register network operator {self.kind!r} version {version}.")
+            raise ValidationError(
+                f"Register network operator {self.kind!r} version {version}."
+            )
         config, is_flat = _validate_json_config(self.config)
         operator.validate(config)
         frozen = MappingProxyType(config) if is_flat else _freeze(config)
@@ -676,7 +678,7 @@ class _Born(NetworkOperator):
             raise ValidationError("Born readout requires the complete ordered visible Z basis.")
         if k <= 12:
             expected_basis = _visible_z_basis(k, n)
-            for ob, expected in zip(observables, expected_basis, strict=False):
+            for ob, expected in zip(observables, expected_basis):
                 if getattr(ob, "paulis", None) != expected or ob.coefficient != 1:
                     raise ValidationError(
                         "Born readout requires the complete ordered visible Z basis."

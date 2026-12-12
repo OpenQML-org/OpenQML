@@ -28,7 +28,7 @@ from openqml.qml.ecosystem import (
 )
 
 torch = pytest.importorskip("torch")
-import torch.nn as nn  # noqa: E402
+import torch.nn as nn
 
 
 class _MiniTransformerBlock(nn.Module):
@@ -57,7 +57,9 @@ class _MiniTransformerBlock(nn.Module):
 
 def test_ecosystem_imports_are_strictly_lazy() -> None:
     code = (
-        "import sys, openqml; from openqml.qml import ecosystem; assert 'torch' not in sys.modules"
+        "import sys, openqml; "
+        "from openqml.qml import ecosystem; "
+        "assert 'torch' not in sys.modules"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -208,7 +210,9 @@ def test_transformer_peft_surgery_training_checkpoint_and_unwrap(
     assert summary.merged_modules == ()
 
     # Fine-tune only quantum adapter parameters
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-2)
+    opt = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad], lr=2e-2
+    )
     init_loss = float((model(x) - target).pow(2).mean().item())
     for _ in range(12):
         opt.zero_grad()
@@ -309,9 +313,7 @@ def test_torch_compile_and_idempotent_merge_unmerge() -> None:
 
     # Idempotent merge/unmerge on a model
     model = _MiniTransformerBlock(d_model=32, d_ff=64)
-    inject_quantum_adapters(
-        model, method="butterfly_oft", target_modules=("q_proj",), butterfly_block_size=8
-    )
+    inject_quantum_adapters(model, method="butterfly_oft", target_modules=("q_proj",), butterfly_block_size=8)
     with torch.no_grad():
         for a in model.q_proj.stage_angles:
             a.fill_(0.2)
@@ -327,6 +329,9 @@ def test_torch_compile_and_idempotent_merge_unmerge() -> None:
 def test_compress_linear_layers_skips_injected_adapter_base_layers():
     torch = pytest.importorskip("torch")
     from openqml.qml.ecosystem import (
+        ButterflyOFTLinear,
+        MPOLinear,
+        MPOLoRALinear,
         QuantumAdapterConfig,
         compress_linear_layers,
         inject_quantum_adapters,
@@ -338,14 +343,9 @@ def test_compress_linear_layers_skips_injected_adapter_base_layers():
             self.q_proj = torch.nn.Linear(32, 32)
             self.up_proj = torch.nn.Linear(32, 32)
 
-    for method, expected_name in (
-        ("mpo_lora", "MPOLoRALinear"),
-        ("butterfly_oft", "ButterflyOFTLinear"),
-    ):
+    for method, expected_name in (("mpo_lora", "MPOLoRALinear"), ("butterfly_oft", "ButterflyOFTLinear")):
         model = ToyBlock()
-        inject_quantum_adapters(
-            model, QuantumAdapterConfig(method=method, target_modules=("q_proj",))
-        )
+        inject_quantum_adapters(model, QuantumAdapterConfig(method=method, target_modules=("q_proj",)))
         report = compress_linear_layers(model, bond_dim=4)
         assert report.compressed_modules == ("up_proj",)
         assert type(model.q_proj).__name__ == expected_name

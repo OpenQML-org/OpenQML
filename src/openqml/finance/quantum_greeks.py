@@ -35,10 +35,12 @@ import numpy as np
 
 from ..errors import ValidationError, dependency_error
 from ..ir.core import Circuit, CircuitBuilder
+from ..sim.dense import statevector
 from .quantum_risk import (
     _append_grover_rudolph,
     _append_ucry,
     build_distribution_circuit,
+    build_payoff_circuit,
 )
 from .rough_vol_iqae import IterativeQuantumAmplitudeEstimator, _norm_cdf
 
@@ -532,7 +534,9 @@ class QuantumBasketPricer:
         self.shots_per_round = int(shots_per_round)
         self.seed = seed
 
-    def _correlated_bivariate_probs(self, rho: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _correlated_bivariate_probs(
+        self, rho: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         m = self.qubits_per_asset
         n_states = 1 << m
         z_grid, p_z1 = _discretized_normal_grid_cached(m, self.z_max)
@@ -2292,7 +2296,9 @@ class QuantumSABRPricer:
             z_over_x[~small_z] = zl / x_z
 
         denom = fk_half * (
-            1.0 + (one_m_b * one_m_b / 24.0) * log_fk2 + ((one_m_b**4) / 1920.0) * log_fk2 * log_fk2
+            1.0
+            + (one_m_b * one_m_b / 24.0) * log_fk2
+            + ((one_m_b**4) / 1920.0) * log_fk2 * log_fk2
         )
         corr_arg = (
             (one_m_b * one_m_b * alpha * alpha) / (24.0 * fk_half * fk_half)
@@ -2610,7 +2616,7 @@ class QuantumBermudanPricer:
             )
 
         dt = 0.5 * t
-        1 << self.qubits_per_step
+        n_step = 1 << self.qubits_per_step
         z_mid, p_step = _discretized_normal_midgrid_cached(self.qubits_per_step, self.z_max)
 
         drift = (r - 0.5 * vol * vol) * dt
@@ -2927,8 +2933,8 @@ class QuantumVasicekBondPricer:
         if abs(kt) < 1e-4:
             # Cancellation-free Taylor expansion as kappa * tau -> 0
             b_tau = tau * (1.0 - 0.5 * kt + (kt * kt) / 6.0 - (kt * kt * kt) / 24.0)
-            b_minus_tau = (
-                -k * tau * tau * (0.5 - kt / 6.0 + (kt * kt) / 24.0 - (kt * kt * kt) / 120.0)
+            b_minus_tau = -k * tau * tau * (
+                0.5 - kt / 6.0 + (kt * kt) / 24.0 - (kt * kt * kt) / 120.0
             )
             ln_a = th * b_minus_tau + (sig * sig * (tau**3) / 6.0) * (
                 1.0 - 0.75 * kt + 0.35 * kt * kt - 0.125 * kt * kt * kt
@@ -3379,9 +3385,10 @@ class QuantumCIRBondPricer:
         denom = (gamma + k) * expm1_g + 2.0 * gamma
         b_val = 2.0 * expm1_g / denom
         delta = 2.0 * sig2 / (gamma + k)
-        inv_a_minus_1 = ((gamma + k) / (2.0 * gamma)) * math.expm1(0.5 * delta * t) + (
-            delta / (2.0 * gamma)
-        ) * math.expm1(-0.5 * (k + gamma) * t)
+        inv_a_minus_1 = (
+            ((gamma + k) / (2.0 * gamma)) * math.expm1(0.5 * delta * t)
+            + (delta / (2.0 * gamma)) * math.expm1(-0.5 * (k + gamma) * t)
+        )
         a_val = math.exp(-(2.0 * k * th / sig2) * math.log1p(inv_a_minus_1))
         return float(a_val), float(b_val)
 
@@ -3403,6 +3410,12 @@ class QuantumCIRBondPricer:
         if x <= 0.0:
             return 0.0
         return float(_get_ncx2_cdf()(x, df, nc))
+
+    @staticmethod
+    def _ncx2_pdf(x: np.ndarray, df: float, nc: float) -> np.ndarray:
+        from scipy.stats import ncx2
+
+        return np.asarray(ncx2.pdf(x, df, nc), dtype=np.float64)
 
     @classmethod
     def analytical_bond_option_price(
@@ -4164,7 +4177,10 @@ class QuantumMultiAssetStressTester:
 
         exact_pnl = (p_new - base_prices[None, :]) @ self.positions
         taylor_pnl = (
-            ds @ deltas + 0.5 * ((ds * ds) @ gammas) + eff_dv @ vegas + float(np.sum(rhos)) * dr
+            ds @ deltas
+            + 0.5 * ((ds * ds) @ gammas)
+            + eff_dv @ vegas
+            + float(np.sum(rhos)) * dr
         )
 
         losses = -exact_pnl
@@ -4298,9 +4314,7 @@ class MultiAssetBasketPricer:
             f1 = s1_f * math.exp((r_f - q1_f) * t_f)
             f2 = s2_f * math.exp((r_f - q2_f) * t_f)
         except OverflowError as exc:
-            raise ValidationError(
-                "rate, dividend yields, and maturity overflow forward factors."
-            ) from exc
+            raise ValidationError("rate, dividend yields, and maturity overflow forward factors.") from exc
         if not (math.isfinite(disc) and math.isfinite(f1) and math.isfinite(f2)):
             raise ValidationError("rate, dividend yields, and maturity overflow forward factors.")
         denom = f2 + k_f
@@ -4677,12 +4691,7 @@ class AmericanBarrierPDESolver:
                         ab[2, :-1][active[1:]] = 0.0
                         rhs_work[active] = payoff_in[active]
                     v_in = solve_banded_fn(
-                        (1, 1),
-                        ab,
-                        rhs_work,
-                        overwrite_ab=True,
-                        overwrite_b=True,
-                        check_finite=False,
+                        (1, 1), ab, rhs_work, overwrite_ab=True, overwrite_b=True, check_finite=False
                     )
                     res = diag_l * v_in - rhs_bc
                     res[1:] += sub_l * v_in[:-1]

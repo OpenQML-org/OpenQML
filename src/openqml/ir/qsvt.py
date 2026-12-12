@@ -859,7 +859,9 @@ class QSPPhaseFinder:
                 step_size = 1.0
                 for _ in range(30):
                     cand = reduced + step_size * direction
-                    c_val = np.real(_eval_symmetric_qsp_poly_half(cand, x_nodes, is_nodes, degree))
+                    c_val = np.real(
+                        _eval_symmetric_qsp_poly_half(cand, x_nodes, is_nodes, degree)
+                    )
                     c_r = c_val - target_nodes
                     c_cost = 0.5 * float(np.dot(c_r, c_r))
                     if c_cost <= cost + c1 * step_size * slope:

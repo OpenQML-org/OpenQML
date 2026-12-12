@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqml"
-version = "0.76.6"
-description = "Quantum circuit simulation, hybrid machine learning, and quantitative research in Python"
+version = "0.76.3"
+description = "Quantum-classical hybrid AI, quantitative research and cross-framework quantum programming"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -31,8 +31,6 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://openqml.org/"
-Documentation = "https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md"
 Repository = "https://github.com/OpenQML-org/OpenQML"
 
 [project.optional-dependencies]

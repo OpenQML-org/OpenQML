@@ -371,22 +371,11 @@ def _hamiltonian_to_matrix(hamiltonian: Any) -> tuple[int, np.ndarray]:
     return num_qubits, mat
 
 
-def _coerce_hermitian_matrix(
-    hamiltonian: Any, expected_dim: int | None = None, name: str = "hamiltonian"
-) -> np.ndarray:
-    """Convert either a dense Hermitian ndarray or an OpenQML Hamiltonian into a dense Hermitian
-    matrix.
-    """
+def _coerce_hermitian_matrix(hamiltonian: Any, expected_dim: int | None = None, name: str = "hamiltonian") -> np.ndarray:
+    """Convert either a dense Hermitian ndarray or an OpenQML Hamiltonian into a dense Hermitian matrix."""
     if isinstance(
         hamiltonian,
-        (
-            DiscoveredHamiltonian,
-            Hamiltonian,
-            SparseHamiltonian,
-            PauliString,
-            SparsePauliString,
-            Mapping,
-        ),
+        (DiscoveredHamiltonian, Hamiltonian, SparseHamiltonian, PauliString, SparsePauliString, Mapping),
     ):
         _, mat = _hamiltonian_to_matrix(hamiltonian)
     else:
@@ -395,9 +384,7 @@ def _coerce_hermitian_matrix(
             raise ValidationError(f"{name} must contain numeric values, not {raw.dtype}.")
         mat = np.asarray(raw, dtype=np.complex128)
         if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] < 2:
-            raise ValidationError(
-                f"{name} must be a square matrix of size >= 2; got shape {mat.shape}."
-            )
+            raise ValidationError(f"{name} must be a square matrix of size >= 2; got shape {mat.shape}.")
         if not np.all(np.isfinite(mat)):
             raise ValidationError(f"{name} contains non-finite values.")
         if not np.allclose(mat, mat.conj().T, atol=1e-10):
@@ -442,7 +429,9 @@ def _normalize_statevectors_batch(
 ) -> np.ndarray:
     """Vectorized overflow/underflow-safe normalization for a 2D batch ``(S, dim)``."""
     if states.ndim != 2 or states.shape[0] < 1 or states.shape[1] != dim:
-        raise ValidationError(f"{name} must have shape (S >= 1, {dim}); got {states.shape}.")
+        raise ValidationError(
+            f"{name} must have shape (S >= 1, {dim}); got {states.shape}."
+        )
     if not np.all(np.isfinite(states)):
         raise ValidationError(f"{name} contains non-finite values.")
     max_abs = np.max(np.abs(states), axis=1)
@@ -474,15 +463,11 @@ def _dsinc_div_x(x: np.ndarray) -> np.ndarray:
     x_safe = np.where(small, 1.0, x)
     x2 = x * x
     taylor = -1.0 / 3.0 + x2 * (1.0 / 30.0 - x2 * (1.0 / 840.0))
-    return np.where(
-        small, taylor, (x_safe * np.cos(x_safe) - np.sin(x_safe)) / (x_safe * x_safe * x_safe)
-    )
+    return np.where(small, taylor, (x_safe * np.cos(x_safe) - np.sin(x_safe)) / (x_safe * x_safe * x_safe))
 
 
 def _su2_decompose_hermitian(h_batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Decompose ``(T, 2, 2)`` Hermitian matrices into ``(h0, h_vec)`` with ``H = h0 I + h_vec .
-    sigma``.
-    """
+    """Decompose ``(T, 2, 2)`` Hermitian matrices into ``(h0, h_vec)`` with ``H = h0 I + h_vec . sigma``."""
     h00 = h_batch[:, 0, 0].real
     h11 = h_batch[:, 1, 1].real
     h01 = h_batch[:, 0, 1]
@@ -770,7 +755,10 @@ def _finite_difference_derivative(
             inv_12dt = 1.0 / (12.0 * dt)
             # 4th-order central differences for interior points 2 .. n_t - 3
             deriv[2:-2] = (
-                -vals_moved[4:] + 8.0 * vals_moved[3:-1] - 8.0 * vals_moved[1:-3] + vals_moved[:-4]
+                -vals_moved[4:]
+                + 8.0 * vals_moved[3:-1]
+                - 8.0 * vals_moved[1:-3]
+                + vals_moved[:-4]
             ) * inv_12dt
             # 4th-order one-sided stencils at boundaries
             deriv[0] = (
@@ -1144,9 +1132,7 @@ class GRAPEOptimizer:
         ]
         self.num_controls = len(hc_list)
         self._hc = np.ascontiguousarray(np.stack(hc_list, axis=0), dtype=np.complex128)
-        self._hc_flat = np.ascontiguousarray(
-            self._hc.reshape(self.num_controls, self.dim * self.dim)
-        )
+        self._hc_flat = np.ascontiguousarray(self._hc.reshape(self.num_controls, self.dim * self.dim))
         # hc_T_flat[i*d + j, m] = H_c[m, j, i] so Q.reshape(T, d*d) @ hc_T_flat == Tr(Q_k H_c[m])
         self._hc_T_flat = np.ascontiguousarray(
             self._hc.swapaxes(-1, -2).reshape(self.num_controls, self.dim * self.dim).T
@@ -1493,12 +1479,7 @@ class GRAPEOptimizer:
             if self._mode == "unitary":
                 assert self._target_unitary is not None
                 ov = complex(np.vdot(self._target_unitary, self._x_buf[self.num_steps]))
-                fid = float(
-                    min(
-                        1.0,
-                        max(0.0, (ov.real * ov.real + ov.imag * ov.imag) / (self.dim * self.dim)),
-                    )
-                )
+                fid = float(min(1.0, max(0.0, (ov.real * ov.real + ov.imag * ov.imag) / (self.dim * self.dim))))
             else:
                 assert self._target_state is not None
                 ov = complex(np.vdot(self._target_state, self._x_buf[self.num_steps]))
@@ -1537,9 +1518,7 @@ class GRAPEOptimizer:
         if self._mode == "unitary":
             assert self._target_unitary is not None
             ov = complex(np.vdot(self._target_unitary, final_u))
-            final_fid = float(
-                min(1.0, max(0.0, (ov.real * ov.real + ov.imag * ov.imag) / (self.dim * self.dim)))
-            )
+            final_fid = float(min(1.0, max(0.0, (ov.real * ov.real + ov.imag * ov.imag) / (self.dim * self.dim))))
             final_state = None
         else:
             assert self._initial_state is not None and self._target_state is not None
@@ -1900,7 +1879,9 @@ class QuantumHamiltonianDiscovery:
             st_arr = st_arr[None, :]
         dim = 1 << self.num_qubits
         if st_arr.ndim != 2 or st_arr.shape[0] < 1 or st_arr.shape[1] != dim:
-            raise ValidationError(f"states must have shape (S >= 1, {dim}); got {st_arr.shape}.")
+            raise ValidationError(
+                f"states must have shape (S >= 1, {dim}); got {st_arr.shape}."
+            )
         normed = _normalize_statevectors_batch(st_arr, dim, "state")
         return self._build_design_matrix_normalized(normed, obs_list)
 
@@ -2114,7 +2095,9 @@ class QuantumHamiltonianDiscovery:
                 f"times must be a 1D array of length {n_times} (>= 2); got shape {t_arr.shape}."
             )
 
-        normed_flat = _normalize_statevectors_batch(traj.reshape(-1, dim), dim, "trajectory state")
+        normed_flat = _normalize_statevectors_batch(
+            traj.reshape(-1, dim), dim, "trajectory state"
+        )
         traj_normed = normed_flat.reshape(n_states, n_times, dim)
 
         if observable_trajectories is None:
@@ -2390,9 +2373,7 @@ class InverseCircuitDesigner:
             if prep_circuit is None:
                 state = np.asarray(dense_statevector(circ), dtype=np.complex128)
             else:
-                state = np.asarray(
-                    dense_statevector(prep_circuit.compose(circ)), dtype=np.complex128
-                )
+                state = np.asarray(dense_statevector(prep_circuit.compose(circ)), dtype=np.complex128)
             overlap = np.vdot(exact_state, state)
             fid = float(min(1.0, max(0.0, abs(overlap) ** 2)))
             step_fidelities.append((s, fid))

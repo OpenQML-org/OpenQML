@@ -82,9 +82,7 @@ def _batched_statevectors(
     *,
     max_chunk_bytes: int = 64 * 1024 * 1024,
 ) -> np.ndarray:
-    """Evaluate pure statevectors for all rows of X_arr into a contiguous (N, 2^n) complex128
-    matrix.
-    """
+    """Evaluate pure statevectors for all rows of X_arr into a contiguous (N, 2^n) complex128 matrix."""
     from ..sim.dense import statevector
 
     n_samples = int(X_arr.shape[0])
@@ -472,9 +470,7 @@ class ProjectedQuantumKernel:
             chunk_size = _validate_int(chunk_size, "chunk_size", 1)
         is_symmetric = X_ref is None or X_ref is X
         phi_x = self.features(X, weights=weights, bandwidth=bandwidth)
-        phi_ref = (
-            phi_x if is_symmetric else self.features(X_ref, weights=weights, bandwidth=bandwidth)
-        )
+        phi_ref = phi_x if is_symmetric else self.features(X_ref, weights=weights, bandwidth=bandwidth)
         return _rbf_gram_from_features(
             phi_x, phi_ref, g, symmetric=is_symmetric, chunk_size=chunk_size
         )
@@ -1435,11 +1431,8 @@ class QuantumGeometricKernelAligner:
                     best_c_alpha = alp
                     best_c_gamma = gam
 
-        # 2. Tune Projected Quantum Kernel across gamma_grid x ridge_grid (extract Bloch features
-        # ONCE)
-        base_pqk = ProjectedQuantumKernel(
-            self.circuit, self.feature_params, gamma=self.gamma_grid[0]
-        )
+        # 2. Tune Projected Quantum Kernel across gamma_grid x ridge_grid (extract Bloch features ONCE)
+        base_pqk = ProjectedQuantumKernel(self.circuit, self.feature_params, gamma=self.gamma_grid[0])
         phi_train = base_pqk.features(X_arr)
         sq_phi = np.sum(phi_train * phi_train, axis=1, keepdims=True)
         dist_sq_q = np.maximum(sq_phi + sq_phi.T - 2.0 * (phi_train @ phi_train.T), 0.0)

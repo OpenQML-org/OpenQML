@@ -177,8 +177,7 @@ def _draw_born_indices(probabilities, shots, generator):
         ).all()
     ):
         raise BackendError(
-            "CUDA sampling requires finite, nonnegative probabilities with positive mass in each "
-            "row."
+            "CUDA sampling requires finite, nonnegative probabilities with positive mass in each row."
         )
     if probs.shape[-1] <= 1 << 24:
         normed = probs / total

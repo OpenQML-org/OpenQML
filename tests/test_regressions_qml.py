@@ -14,6 +14,7 @@ from openqml.qml.lindblad import lindblad_steady_state
 from openqml.qml.mps_layer import RiemannianMPOLayer
 from openqml.qml.qco_solver import DifferentiableQUBOLayer
 
+
 # ---------------------------------------------------------------------------
 # 1. RiemannianMPOLayer rank-consistent orthogonalization & riemannian_step
 # ---------------------------------------------------------------------------
@@ -49,12 +50,8 @@ def test_riemannian_mpo_exceeding_local_dim_product_3_modes():
         np.testing.assert_allclose(v_mat @ v_mat.T, np.eye(r_l), atol=1e-12)
 
     # Both factorizations must reconstruct the exact same dense matrix.
-    u_layer = RiemannianMPOLayer(
-        cores=u_cores, out_dims=out_dims, in_dims=in_dims, max_bond=max_bond
-    )
-    v_layer = RiemannianMPOLayer(
-        cores=v_cores, out_dims=out_dims, in_dims=in_dims, max_bond=max_bond
-    )
+    u_layer = RiemannianMPOLayer(cores=u_cores, out_dims=out_dims, in_dims=in_dims, max_bond=max_bond)
+    v_layer = RiemannianMPOLayer(cores=v_cores, out_dims=out_dims, in_dims=in_dims, max_bond=max_bond)
     np.testing.assert_allclose(u_layer.to_dense(), w_before, atol=1e-12)
     np.testing.assert_allclose(v_layer.to_dense(), w_before, atol=1e-12)
 
@@ -118,10 +115,7 @@ def test_lindblad_steady_state_raises_on_gmres_nonconvergence():
     with patch("scipy.sparse.linalg.gmres", side_effect=_fake_gmres):
         with pytest.raises(
             RuntimeError,
-            match=(
-                r"GMRES did not converge in lindblad_steady_state \(info=7, maxiter=12, "
-                r"tol=1e-10\)\."
-            ),
+            match=r"GMRES did not converge in lindblad_steady_state \(info=7, maxiter=12, tol=1e-10\)\.",
         ):
             lindblad_steady_state(0.5 * sz, jump_ops=[sm], rates=[0.4], maxiter=12, tol=1e-10)
 
@@ -162,7 +156,7 @@ def test_prune_mpo_ranks_preserves_requires_grad():
     # Mixed requires_grad per core
     mixed_layer = MPOLinear(8, 8, bond_dim=4, n_modes=3)
     flags = [False, True, False]
-    for core, flag in zip(mixed_layer.cores, flags, strict=False):
+    for core, flag in zip(mixed_layer.cores, flags):
         core.requires_grad_(flag)
     prune_mpo_ranks(mixed_layer, energy_threshold=0.95)
     assert [bool(core.requires_grad) for core in mixed_layer.cores] == flags

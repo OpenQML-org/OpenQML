@@ -21,7 +21,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ..errors import NumericalError, ResourceError, ValidationError
-from ._cache import SingleFlightCache
+from ._cache import SingleFlightCache, _cache_key
 
 _NUMPY_LEGACY_SOLVE = np.__version__.startswith("1.")
 _NDARRAY = np.ndarray
@@ -658,11 +658,7 @@ def _randomized_svd_numpy(matrix, rank, oversampling, n_iter, rng):
     gen = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(rng)
     is_complex = matrix.dtype.kind == "c"
     transpose_mode = columns > rows
-    work = (
-        matrix.conj().T
-        if (transpose_mode and is_complex)
-        else (matrix.T if transpose_mode else matrix)
-    )
+    work = matrix.conj().T if (transpose_mode and is_complex) else (matrix.T if transpose_mode else matrix)
     m, n = work.shape
     omega = gen.standard_normal((n, k))
     if is_complex:
@@ -1482,9 +1478,7 @@ class ComputeKernel:
                             lapack_driver="gesvd",
                         )
                     except Exception:
-                        raise NumericalError(
-                            "Singular-value decomposition did not converge."
-                        ) from exc
+                        raise NumericalError("Singular-value decomposition did not converge.") from exc
                 if rank is not None:
                     u, s, vh = values
                     values = (u[..., :, :rank], s[..., :rank], vh[..., :rank, :])
@@ -1523,7 +1517,9 @@ class ComputeKernel:
         if self._telemetry_enabled:
             self._record_telemetry("svd", math.prod(matrix.shape) * matrix.dtype.itemsize)
         try:
-            values = xp.linalg.svd(matrix, full_matrices=(full_matrices if rank is None else False))
+            values = xp.linalg.svd(
+                matrix, full_matrices=(full_matrices if rank is None else False)
+            )
         except np.linalg.LinAlgError as exc:
             raise NumericalError("Singular-value decomposition did not converge.") from exc
         except RuntimeError as exc:

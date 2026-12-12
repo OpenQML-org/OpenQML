@@ -11,7 +11,7 @@ import numpy as np
 
 from ..autodiff import adjoint_vjp
 from ..errors import ValidationError, _require_choice, _require_instance
-from ..ir import Circuit, Operation
+from ..ir import Circuit, Operation, Parameter
 from ..ir.observables import (
     Hamiltonian,
     PauliString,
@@ -745,7 +745,9 @@ class DifferentiableQuantumNAS:
                 if k == base_ek:
                     uid = base_uid
                 else:
-                    key_ent = base_ent_canon[:layer] + (ent_canon[k],) + base_ent_canon[layer + 1 :]
+                    key_ent = (
+                        base_ent_canon[:layer] + (ent_canon[k],) + base_ent_canon[layer + 1 :]
+                    )
                     if key_ent == base_ent_canon:
                         uid = base_uid
                     else:

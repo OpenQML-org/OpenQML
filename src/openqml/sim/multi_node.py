@@ -23,8 +23,8 @@ from ..ir.observables import (
     _pauli_terms,
 )
 from ._device_ops import matrix_cotangent
-from .dense import _apply_matrix, _gate_matrix, _TensorOps
-from .distributed_state import _require_unitary_circuit
+from .dense import _apply_matrix, _gate_matrix, _pauli_expectation, _TensorOps
+from .distributed_state import _apply_pauli_local, _require_unitary_circuit
 from .subspace_sim import _normalize_scalar_bindings
 
 _MAX_CACHE_ENTRIES = 256
@@ -241,9 +241,7 @@ def _kron_right_2x2(u: np.ndarray, m4: np.ndarray) -> np.ndarray:
     return out
 
 
-def _apply_right_kron_1q(
-    m4: np.ndarray, u0: np.ndarray | None, u1: np.ndarray | None
-) -> np.ndarray:
+def _apply_right_kron_1q(m4: np.ndarray, u0: np.ndarray | None, u1: np.ndarray | None) -> np.ndarray:
     """Compute m4 @ (u0 (x) u1) where u0 or u1 may be None (identity)."""
     res = m4
     if u0 is not None:
@@ -317,11 +315,7 @@ def _fuse_gate_run(
                     if lidx is not None:
                         entry = fused[lidx]
                         ew0, _ = entry[1]
-                        entry[0] = (
-                            _kron_left_2x2(u, entry[0])
-                            if w == ew0
-                            else _kron_right_2x2(u, entry[0])
-                        )
+                        entry[0] = _kron_left_2x2(u, entry[0]) if w == ew0 else _kron_right_2x2(u, entry[0])
                     else:
                         fused.append([u, (w,)])
                 last_2q.pop(w, None)
@@ -531,11 +525,7 @@ def _apply_gate_to_matrix(
                 c_val = u[row, col]
                 if c_val != 0:
                     term = slices[col] if c_val == 1 else (c_val * slices[col])
-                    acc = (
-                        term.copy()
-                        if (acc is None and c_val == 1)
-                        else (term if acc is None else (acc + term))
-                    )
+                    acc = term.copy() if (acc is None and c_val == 1) else (term if acc is None else (acc + term))
             outs.append(np.zeros_like(s00) if acc is None else acc)
         acc3 = None
         for col in range(4):
@@ -1540,10 +1530,8 @@ class MultiNodeStateSimulator:
                         ).astype(np.float64, copy=False)
                         probs_cache["probs"] = probs
                     local_exps = probs.reshape(total_ranks)
-                    val = (
-                        float(local_exps.sum())
-                        if rank_all_id
-                        else float(np.dot(rank_phases, local_exps))
+                    val = float(local_exps.sum()) if rank_all_id else float(
+                        np.dot(rank_phases, local_exps)
                     )
                 elif "X" not in local_pauli and "Y" not in local_pauli:
                     probs = probs_cache.get("probs")

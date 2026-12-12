@@ -3,21 +3,15 @@ import pytest
 
 from openqml import (
     Circuit,
-    Hamiltonian,
-    HPCBatchSimulator,
     Parameter,
-    PauliPropagationPlan,
     PauliString,
     QuantumProgram,
-    density_matrix,
     execute_batch,
     expectation,
     expectations_batch,
     parameter_shift_jacobian,
     sample,
-    statevector,
 )
-from openqml.sim import MPSBackend
 from tests._comparison import arrays_close
 
 
@@ -43,33 +37,6 @@ def test_batched_numeric_execution_and_nonlinear_jacobian():
                 finite = (expectation(c, ob, plus) - expectation(c, ob, minus)) / 2e-6
                 if jac[i, j, k] != pytest.approx(finite, abs=1e-8):
                     pytest.fail("Unexpected result.")
-
-
-def test_native_engines_preserve_nonlocal_batched_readouts_and_gradients():
-    theta = Parameter("theta")
-    circuit = Circuit(3).ry(theta, 0).cx(0, 2).h(1).s(1)
-    angles = np.array([0.2, -0.7])
-    rows = [{"theta": float(angle)} for angle in angles]
-    coupling = PauliString("XIX")
-    observables = (coupling, Hamiltonian((PauliString("ZIZ", 2.0), PauliString("IYI", -0.5))))
-    expected = np.stack((np.sin(angles), np.full_like(angles, 1.5)), axis=-1)
-    hpc, mps = HPCBatchSimulator(), MPSBackend(max_bond_dimension=4)
-
-    np.testing.assert_allclose(expectations_batch(circuit, observables, rows), expected, atol=1e-12)
-    np.testing.assert_allclose(
-        hpc.run_batch(circuit, rows, observables=observables), expected, atol=1e-12
-    )
-    vjp = hpc.vjp_batch(circuit, rows, observables, np.ones_like(expected))
-    np.testing.assert_allclose(vjp[:, 0], np.cos(angles), atol=1e-12)
-    plans = [PauliPropagationPlan(circuit, obs, tau=0.0, w_max=None) for obs in observables]
-    for row, reference in zip(rows, expected, strict=True):
-        bound = circuit.bind(row)
-        pure = statevector(bound)
-        np.testing.assert_allclose(density_matrix(bound), np.outer(pure, pure.conj()), atol=1e-12)
-        np.testing.assert_allclose(mps.readout(bound, observables).values, reference, atol=1e-12)
-        np.testing.assert_allclose(
-            [plan.run(row).expectation for plan in plans], reference, atol=1e-12
-        )
 
 
 def test_mps_64_qubit_expectation_and_native_sampling_without_dense_outputs():

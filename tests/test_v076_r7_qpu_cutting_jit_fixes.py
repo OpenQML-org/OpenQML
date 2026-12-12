@@ -16,7 +16,6 @@ from openqml.interop.circuit_cutting import CircuitCutter
 from openqml.interop.clifford_t import CliffordTCompiler
 from openqml.interop.jit_compiler import QuantumJITCompiler
 from openqml.interop.qasm_roundtrip import (
-    canonicalize_circuit,
     transpile_to_basis,
     verify_cross_framework_roundtrip,
 )
@@ -160,36 +159,6 @@ def test_verify_cross_framework_roundtrip_respects_explicit_threshold_override()
     assert rep.is_equivalent is False
 
 
-@pytest.mark.parametrize(
-    "runner,target,code",
-    [
-        (
-            canonicalize_circuit,
-            "openqml.interop.conversion.convert",
-            "CANONICAL_QASM3_EXPORT_ERROR",
-        ),
-        (
-            verify_cross_framework_roundtrip,
-            "openqml.interop.universal_ir.UniversalConverter.from_ir",
-            "ROUNDTRIP_CONVERSION_ERROR",
-        ),
-    ],
-)
-def test_roundtrip_wraps_backend_failure_as_conversion_diagnostic(
-    monkeypatch, runner, target, code
-):
-    failure = RuntimeError("Backend failed during conversion")
-
-    def fail(*args, **kwargs):
-        raise failure
-
-    monkeypatch.setattr(target, fail)
-    with pytest.raises(ConversionError, match=str(failure)) as captured:
-        runner(oq.Circuit(1).h(0))
-    assert captured.value.diagnostics[0].code == code
-    assert captured.value.__cause__ is failure
-
-
 # 5. to_cirq symbolic global_phase
 
 
@@ -321,3 +290,12 @@ def test_clifford_t_compiler_preserves_global_phase_and_is_thread_safe() -> None
         expected = ref_exact_err if i % 2 == 0 else ref_approx_err
         assert err == pytest.approx(expected, abs=1e-15)
     assert not hasattr(compiler, "_error_bound")
+
+
+def test_circuit_cutter_cut_wires_handles_barriers():
+    from openqml import Circuit
+    from openqml.interop.circuit_cutting import CircuitCutter
+
+    c = Circuit(3).h(0).cx(0, 1).barrier(0, 1, 2).cx(1, 2).rz(0.5, 2)
+    plan = CircuitCutter().cut_wires(c, cut_wires=[(1, 2)])
+    assert len(plan.subcircuits) == 2

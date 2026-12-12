@@ -264,9 +264,9 @@ def _rule(op, basis):
             return (_fast_op("u", q, (angle, _EXPR_NEG_HALF_PI, _EXPR_HALF_PI)),), _ZERO_EXPR
         if name == "ry":
             return (_fast_op("u", q, (angle, _ZERO_EXPR, _ZERO_EXPR)),), _ZERO_EXPR
-        return (_fast_op("u", q, (_ZERO_EXPR, _ZERO_EXPR, angle)),), _scale_expr(
-            angle, -0.5
-        ) if name == "rz" else _ZERO_EXPR
+        return (
+            _fast_op("u", q, (_ZERO_EXPR, _ZERO_EXPR, angle)),
+        ), _scale_expr(angle, -0.5) if name == "rz" else _ZERO_EXPR
     if name in {"sx", "sxdg"}:
         middle = "s" if name == "sx" else "sdg"
         return (_fast_op("h", q), _fast_op(middle, q), _fast_op("h", q)), _ZERO_EXPR
@@ -275,9 +275,7 @@ def _rule(op, basis):
     if name == "p":
         return (_fast_op("rz", q, p),), _scale_expr(p[0], 0.5)
     if name in {"rx", "ry"}:
-        first_p, last_p = (
-            (_P_HALF_PI, _P_NEG_HALF_PI) if name == "rx" else (_P_NEG_HALF_PI, _P_HALF_PI)
-        )
+        first_p, last_p = (_P_HALF_PI, _P_NEG_HALF_PI) if name == "rx" else (_P_NEG_HALF_PI, _P_HALF_PI)
         other = "ry" if name == "rx" else "rx"
         return (
             _fast_op("p", q, first_p),
@@ -490,9 +488,7 @@ def _check_circuit_limits(circuit, *, max_operations=100_000, max_depth=64):
                     pending.append((block, path + (i,), next_depth))
 
 
-def _fold_phase(
-    base_phase: Expression, const_delta: float, sym_deltas: list[Expression]
-) -> Expression:
+def _fold_phase(base_phase: Expression, const_delta: float, sym_deltas: list[Expression]) -> Expression:
     phase = base_phase
     if const_delta != 0.0:
         if phase.op is None:
@@ -796,7 +792,7 @@ def inverse(circuit: Circuit) -> Circuit:
             out_append(_fast_op(adjoint[name], op.qubits))
         elif name == "unitary":
             mat = op.matrix
-            inv_mat = tuple(tuple(z.conjugate() for z in col) for col in zip(*mat, strict=False))
+            inv_mat = tuple(tuple(z.conjugate() for z in col) for col in zip(*mat))
             out_append(_fast_op("unitary", op.qubits, matrix=inv_mat))
         else:
             fast_ok = False
@@ -832,7 +828,7 @@ def inverse(circuit: Circuit) -> Circuit:
             out_append(_fast_op(adjoint[name], op.qubits))
         elif name == "unitary":
             mat = op.matrix
-            inv_mat = tuple(tuple(z.conjugate() for z in col) for col in zip(*mat, strict=False))
+            inv_mat = tuple(tuple(z.conjugate() for z in col) for col in zip(*mat))
             out_append(_fast_op("unitary", op.qubits, matrix=inv_mat))
         else:
             raise ValidationError(f"No inverse rule for {name!r}.")
@@ -1022,9 +1018,7 @@ def _simplify(circuit: Circuit) -> Circuit:
                                         has_runs = True
                                     matched = True
                                     break
-                            elif (name == p_name and name in self_inv) or adjoint.get(
-                                p_name
-                            ) == name:
+                            elif (name == p_name and name in self_inv) or adjoint.get(p_name) == name:
                                 nodes[prev_idx] = None
                                 del st[pos]
                                 changed = True
@@ -1106,13 +1100,9 @@ def _simplify(circuit: Circuit) -> Circuit:
                     prev = nodes[pa]
                     if has_runs and type(prev) is rot_run_cls:
                         prev_op = prev.operation
-                        if (
-                            is_rot
-                            and prev_op.name == name
-                            and (
-                                prev_op.qubits == qs
-                                or (name in sym_2q and prev_op.qubits == (qb, qa))
-                            )
+                        if is_rot and prev_op.name == name and (
+                            prev_op.qubits == qs
+                            or (name in sym_2q and prev_op.qubits == (qb, qa))
                         ):
                             changed = True
                             prev.angles.append(angle0)
@@ -1246,14 +1236,7 @@ def _1q_op_matrix(op: Operation) -> tuple[complex, complex, complex, complex] | 
         return None
     if name == "u":
         p0, p1, p2 = params
-        if (
-            p0.op is not None
-            or p0.terms
-            or p1.op is not None
-            or p1.terms
-            or p2.op is not None
-            or p2.terms
-        ):
+        if p0.op is not None or p0.terms or p1.op is not None or p1.terms or p2.op is not None or p2.terms:
             return None
         half = 0.5 * p0.constant
         ct, st = cos(half), sin(half)
@@ -1296,10 +1279,9 @@ def _fuse_1q_gates(circuit: Circuit) -> Circuit:
 
     num_qubits = circuit.num_qubits
     dense = num_qubits <= _DENSE_QUBIT_LIMIT
-    pending: (
-        list[tuple[list[Operation], tuple[complex, complex, complex, complex]] | None]
-        | dict[int, tuple[list[Operation], tuple[complex, complex, complex, complex]]]
-    ) = ([None] * num_qubits) if dense else {}
+    pending: list[tuple[list[Operation], tuple[complex, complex, complex, complex]] | None] | dict[
+        int, tuple[list[Operation], tuple[complex, complex, complex, complex]]
+    ] = ([None] * num_qubits) if dense else {}
     output: list[Operation] = []
     out_append = output.append
     const_phase = 0.0

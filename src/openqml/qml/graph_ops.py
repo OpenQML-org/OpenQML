@@ -1,6 +1,4 @@
-"""Continuous-Time Quantum Walk (CTQW) Graph Neural Operators, Spectral Diffusion &
-Graph Circuits.
-"""
+"""Continuous-Time Quantum Walk (CTQW) Graph Neural Operators, Spectral Diffusion & Graph Circuits."""
 
 from __future__ import annotations
 
@@ -62,22 +60,21 @@ def _normalize_edges(
     """Validate and normalize graph edge lists into contiguous (u, v, w) NumPy arrays."""
     n = integer(num_nodes, "num_nodes", min_nodes)
 
-    if (
-        isinstance(edges, tuple)
-        and len(edges) == 2
-        and not (
-            isinstance(edges[0], (int, np.integer)) and isinstance(edges[1], (int, np.integer))
-        )
+    if isinstance(edges, tuple) and len(edges) == 2 and not (
+        isinstance(edges[0], (int, np.integer)) and isinstance(edges[1], (int, np.integer))
     ):
         u_raw = np.asarray(edges[0])
         v_raw = np.asarray(edges[1])
         if u_raw.ndim != 1 or v_raw.ndim != 1 or u_raw.shape[0] != v_raw.shape[0]:
             raise ValidationError("edges tuple (u, v) must contain two 1D arrays of equal length.")
-        if u_raw.size > 0 and (
-            u_raw.dtype == np.bool_
-            or v_raw.dtype == np.bool_
-            or u_raw.dtype.kind not in "iu"
-            or v_raw.dtype.kind not in "iu"
+        if (
+            u_raw.size > 0
+            and (
+                u_raw.dtype == np.bool_
+                or v_raw.dtype == np.bool_
+                or u_raw.dtype.kind not in "iu"
+                or v_raw.dtype.kind not in "iu"
+            )
         ):
             raise ValidationError("edges must contain integer node indices (not bool or float).")
         u = np.ascontiguousarray(u_raw, dtype=np.int64)
@@ -93,9 +90,7 @@ def _normalize_edges(
             if raw.ndim != 2 or raw.shape[1] != 2:
                 raise ValidationError(f"edges must have shape (E, 2), got {raw.shape}.")
             if raw.dtype == np.bool_ or raw.dtype.kind not in "iu":
-                raise ValidationError(
-                    "edges must contain integer node indices (not bool or float)."
-                )
+                raise ValidationError("edges must contain integer node indices (not bool or float).")
             u = np.ascontiguousarray(raw[:, 0], dtype=np.int64)
             v = np.ascontiguousarray(raw[:, 1], dtype=np.int64)
 
@@ -122,16 +117,10 @@ def _normalize_edges(
 
 
 def _build_l_tilde_csr_from_sparse(adj_sparse, *, eps: float = 1e-12):
-    """Build rescaled normalized Laplacian L_tilde = -D^{-1/2} A D^{-1/2} -
-    diag(isolated) in CSR.
-    """
+    """Build rescaled normalized Laplacian L_tilde = -D^{-1/2} A D^{-1/2} - diag(isolated) in CSR."""
     import scipy.sparse as sp
 
-    if (
-        adj_sparse.ndim != 2
-        or adj_sparse.shape[0] != adj_sparse.shape[1]
-        or adj_sparse.shape[0] < 2
-    ):
+    if adj_sparse.ndim != 2 or adj_sparse.shape[0] != adj_sparse.shape[1] or adj_sparse.shape[0] < 2:
         raise ValidationError("adjacency must be a square matrix of size >= 2.")
     raw_dtype = np.dtype(adj_sparse.dtype)
     if raw_dtype == np.bool_ or raw_dtype.kind not in "iuf":
@@ -581,20 +570,11 @@ def build_torch_quantum_graph_conv(
             if f_out <= f_in:
                 # (B*N, F_in) -> (S, B, N, F_out) -> single 3D bmm (S, N, N) @ (S, N, B*F_out)
                 xw = torch.matmul(x_in.reshape(b_sz * n_sz, f_in), ws)  # (S, B*N, F_out)
-                xw = (
-                    xw.reshape(s_sz, b_sz, n_sz, f_out)
-                    .permute(0, 2, 1, 3)
-                    .reshape(s_sz, n_sz, b_sz * f_out)
-                )
+                xw = xw.reshape(s_sz, b_sz, n_sz, f_out).permute(0, 2, 1, 3).reshape(s_sz, n_sz, b_sz * f_out)
                 out = torch.bmm(P, xw).sum(dim=0).reshape(n_sz, b_sz, f_out).transpose(0, 1)
             else:
                 x_nbf = x_in.transpose(0, 1).reshape(n_sz, b_sz * f_in)
-                px = (
-                    torch.matmul(P, x_nbf)
-                    .reshape(s_sz, n_sz, b_sz, f_in)
-                    .permute(0, 2, 1, 3)
-                    .reshape(s_sz, b_sz * n_sz, f_in)
-                )
+                px = torch.matmul(P, x_nbf).reshape(s_sz, n_sz, b_sz, f_in).permute(0, 2, 1, 3).reshape(s_sz, b_sz * n_sz, f_in)
                 out = torch.bmm(px, ws).sum(dim=0).reshape(b_sz, n_sz, f_out)
 
             out = out + self.bias.to(dtype=x_in.dtype, device=x_in.device)
@@ -664,9 +644,7 @@ class QuantumSpectralDiffusionLayer:
         *,
         chebyshev_order: int = 24,
     ) -> QuantumSpectralDiffusionLayer:
-        """Construct a sparse CSR QuantumSpectralDiffusionLayer directly from edge
-        arrays in O(V+E).
-        """
+        """Construct a sparse CSR QuantumSpectralDiffusionLayer directly from edge arrays in O(V+E)."""
         import scipy.sparse as sp
 
         n, u, v, w = _normalize_edges(
@@ -779,8 +757,7 @@ class QuantumSpectralDiffusionLayer:
             c_fn(ip, ix, dt, x_c, coeffs, out)
             return out[:, 0] if single else out
 
-        # Separate real even-k and imaginary odd-k weights of sum_k (2 - delta_{k,0}) (-i)^k J_k(t)
-        # T_k
+        # Separate real even-k and imaginary odd-k weights of sum_k (2 - delta_{k,0}) (-i)^k J_k(t) T_k
         even_ks = ks[0::2]
         even_signs = np.where((even_ks >> 1) & 1, -1.0, 1.0)
         w_even = np.where(even_ks == 0, 1.0, 2.0) * even_signs * jv_vals[0::2]
@@ -947,11 +924,9 @@ def build_graph_state_circuit(num_nodes: int, edges, *, color_edges: bool = True
             for layer in layers:
                 lu = u[layer].tolist()
                 lv = v[layer].tolist()
-                ops.extend(Operation("cz", (a, b)) for a, b in zip(lu, lv, strict=False))
+                ops.extend(Operation("cz", (a, b)) for a, b in zip(lu, lv))
         else:
-            ops.extend(
-                Operation("cz", (a, b)) for a, b in zip(u.tolist(), v.tolist(), strict=False)
-            )
+            ops.extend(Operation("cz", (a, b)) for a, b in zip(u.tolist(), v.tolist()))
     return Circuit(n, ops)
 
 
@@ -989,12 +964,9 @@ def build_qaoa_graph_circuit(
         u_ord = v_ord = w_ord = []
 
     ops: list[Operation] = [Operation("h", (q,)) for q in range(n)]
-    for gamma, beta in zip(g_arr.tolist(), b_arr.tolist(), strict=False):
+    for gamma, beta in zip(g_arr.tolist(), b_arr.tolist()):
         two_g = 2.0 * gamma
-        ops.extend(
-            Operation("rzz", (a, b), (two_g * wt,))
-            for a, b, wt in zip(u_ord, v_ord, w_ord, strict=False)
-        )
+        ops.extend(Operation("rzz", (a, b), (two_g * wt,)) for a, b, wt in zip(u_ord, v_ord, w_ord))
         two_b = 2.0 * beta
         ops.extend(Operation("rx", (q,), (two_b,)) for q in range(n))
     return Circuit(n, ops)
@@ -1012,7 +984,7 @@ def build_maxcut_hamiltonian(num_nodes: int, edges, weights=None):
 
     total_const = 0.5 * float(np.sum(w))
     terms: list[SparsePauliString] = [SparsePauliString(n, (), total_const)]
-    for a, b, wt in zip(u.tolist(), v.tolist(), w.tolist(), strict=False):
+    for a, b, wt in zip(u.tolist(), v.tolist(), w.tolist()):
         if wt != 0.0:
             sites = ((a, "Z"), (b, "Z")) if a < b else ((b, "Z"), (a, "Z"))
             terms.append(SparsePauliString(n, sites, -0.5 * wt))
@@ -1020,16 +992,14 @@ def build_maxcut_hamiltonian(num_nodes: int, edges, weights=None):
 
 
 def build_ising_hamiltonian(num_nodes: int, edges, weights=None, fields=None):
-    """Assemble the Ising sparse Pauli Hamiltonian H = sum_e J_e Z_u Z_v + sum_i h_i
-    Z_i in O(V+E).
-    """
+    """Assemble the Ising sparse Pauli Hamiltonian H = sum_e J_e Z_u Z_v + sum_i h_i Z_i in O(V+E)."""
     from ..ir.observables import SparseHamiltonian, SparsePauliString
 
     n, u, v, w = _normalize_edges(
         num_nodes, edges, weights, allow_self_loops=False, allow_negative_weights=True
     )
     terms: list[SparsePauliString] = []
-    for a, b, wt in zip(u.tolist(), v.tolist(), w.tolist(), strict=False):
+    for a, b, wt in zip(u.tolist(), v.tolist(), w.tolist()):
         if wt != 0.0:
             sites = ((a, "Z"), (b, "Z")) if a < b else ((b, "Z"), (a, "Z"))
             terms.append(SparsePauliString(n, sites, wt))
@@ -1039,7 +1009,7 @@ def build_ising_hamiltonian(num_nodes: int, edges, weights=None, fields=None):
         if h.shape[0] != n:
             raise ValidationError(f"fields must have length {n}, got {h.shape[0]}.")
         nz = np.flatnonzero(h != 0.0)
-        for q, val in zip(nz.tolist(), h[nz].tolist(), strict=False):
+        for q, val in zip(nz.tolist(), h[nz].tolist()):
             terms.append(SparsePauliString(n, ((q, "Z"),), val))
 
     if not terms:

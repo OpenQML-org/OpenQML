@@ -568,7 +568,9 @@ def _plan_pair_contraction(
                     + tuple(edges_b[i] for i in free_b)
                 )
                 out_perm = (
-                    None if cur_edges == out_edges else tuple(cur_edges.index(e) for e in out_edges)
+                    None
+                    if cur_edges == out_edges
+                    else tuple(cur_edges.index(e) for e in out_edges)
                 )
                 if not contract_a and not free_a and not free_b:
                     perm_a_ew = None if batch_a == tuple(range(ndim_a)) else batch_a
@@ -582,31 +584,23 @@ def _plan_pair_contraction(
                 batch_lead_a = batch_a == tuple(range(nb))
                 batch_lead_b = batch_b == tuple(range(nb))
 
-                if (
-                    batch_lead_a
-                    and free_a == tuple(range(nb, nb + nf_a))
-                    and contract_a == tuple(range(nb + nf_a, ndim_a))
+                if batch_lead_a and free_a == tuple(range(nb, nb + nf_a)) and contract_a == tuple(
+                    range(nb + nf_a, ndim_a)
                 ):
                     a_mode = 0  # (B, M, C) zero-copy
-                elif (
-                    batch_lead_a
-                    and contract_a == tuple(range(nb, nb + k))
-                    and free_a == tuple(range(nb + k, ndim_a))
+                elif batch_lead_a and contract_a == tuple(range(nb, nb + k)) and free_a == tuple(
+                    range(nb + k, ndim_a)
                 ):
                     a_mode = 1  # (B, C, M).swapaxes(1, 2) zero-copy
                 else:
                     a_mode = 2
 
-                if (
-                    batch_lead_b
-                    and contract_b == tuple(range(nb, nb + k))
-                    and free_b == tuple(range(nb + k, ndim_b))
+                if batch_lead_b and contract_b == tuple(range(nb, nb + k)) and free_b == tuple(
+                    range(nb + k, ndim_b)
                 ):
                     b_mode = 0  # (B, C, N) zero-copy
-                elif (
-                    batch_lead_b
-                    and free_b == tuple(range(nb, nb + nf_b))
-                    and contract_b == tuple(range(nb + nf_b, ndim_b))
+                elif batch_lead_b and free_b == tuple(range(nb, nb + nf_b)) and contract_b == tuple(
+                    range(nb + nf_b, ndim_b)
                 ):
                     b_mode = 1  # (B, N, C).swapaxes(1, 2) zero-copy
                 else:
@@ -1017,6 +1011,25 @@ class TensorContractionOptimizer:
         self.max_memory_bytes = max_memory_bytes
         self.itemsize = int(itemsize)
 
+    def _plan_single(
+        self,
+        tensor_edges: Sequence[tuple[Any, ...]],
+        size_dict: Mapping[Any, int],
+        output_edges: tuple[Any, ...] = (),
+    ) -> _PlannedPath:
+        if self.method == "branch_and_bound":
+            return _branch_and_bound_plan(tensor_edges, size_dict, output_edges=output_edges)
+        return _greedy_plan(tensor_edges, size_dict, output_edges=output_edges)
+
+    def _select_slice_edge(
+        self,
+        tensor_edges: Sequence[tuple[Any, ...]],
+        size_dict: Mapping[Any, int],
+        plan: _PlannedPath,
+        output_edges: tuple[Any, ...],
+    ) -> Any | None:
+        return _select_slice_edge_static(tensor_edges, size_dict, plan, output_edges)
+
     @staticmethod
     def cache_info():
         """Return LRU cache statistics for contraction path planning."""
@@ -1111,7 +1124,9 @@ class TensorContractionOptimizer:
         full_slice = slice(None)
         for vals in itertools.product(*(range(d) for d in sliced_dims)):
             sub_arrays = [
-                arr if spec is None else arr[tuple(vals[p] if p >= 0 else full_slice for p in spec)]
+                arr
+                if spec is None
+                else arr[tuple(vals[p] if p >= 0 else full_slice for p in spec)]
                 for arr, spec in zip(arrays, tensor_slice_specs, strict=False)
             ]
             sub_res = _execute_planned_path(
@@ -1464,12 +1479,7 @@ def svd_truncate_tensor(
         if rsvd_res is not None:
             u_r, s_r, vh_r, trunc_error = rsvd_res
             keep = s_r.shape[0]
-            return (
-                u_r.reshape(*left_shape, keep),
-                s_r,
-                vh_r.reshape(keep, *right_shape),
-                trunc_error,
-            )
+            return u_r.reshape(*left_shape, keep), s_r, vh_r.reshape(keep, *right_shape), trunc_error
 
     # Economy QR-preconditioned exact SVD for strongly rectangular matrices
     if left_dim >= 2 * right_dim and right_dim >= 16:

@@ -13,6 +13,7 @@ import numpy as np
 
 from ..errors import ValidationError, dependency_error
 from ..ir.core import Circuit
+from ..sim.dense import statevector
 from .quantum import CardinalityProblem
 
 
@@ -100,11 +101,9 @@ def _ising_cost_diagonal_vec(
 ) -> np.ndarray:
     """Exact O(2^n) bit-doubling Ising diagonal offset + sum_i h_i s_i + sum_{i<j} J_{ij} s_i s_j.
 
-    Uses 4 * 2^n additions/subtractions with zero multiplications and a single 2^(n-1) scratch
-    buffer.
+    Uses 4 * 2^n additions/subtractions with zero multiplications and a single 2^(n-1) scratch buffer.
     When ``lsb=True``, spin ``k`` corresponds to bit ``k`` (little-endian).
-    When ``lsb=False``, spin ``q`` corresponds to bit ``n - 1 - q`` (big-endian / statevector
-    order).
+    When ``lsb=False``, spin ``q`` corresponds to bit ``n - 1 - q`` (big-endian / statevector order).
     """
     n = int(h.shape[0])
     dim = 1 << n
@@ -205,7 +204,9 @@ def _linear_bit_sums_msb(weights: Sequence[int], offset: int) -> np.ndarray:
     return out
 
 
-def _weighted_cvar_partition(energies: np.ndarray, probs: np.ndarray, alpha: float) -> float:
+def _weighted_cvar_partition(
+    energies: np.ndarray, probs: np.ndarray, alpha: float
+) -> float:
     """Exact O(N) weighted CVaR_alpha tail expectation via value-pivot np.partition selection."""
     c_cur = energies
     p_cur = probs
@@ -260,7 +261,9 @@ def _weighted_cvar_partition(energies: np.ndarray, probs: np.ndarray, alpha: flo
     return weighted / float(alpha)
 
 
-def _apply_rx_layer(psi: np.ndarray, n_q: int, beta: float, tmp: np.ndarray | None = None) -> None:
+def _apply_rx_layer(
+    psi: np.ndarray, n_q: int, beta: float, tmp: np.ndarray | None = None
+) -> None:
     """Apply exp(-i * beta * sum_j X_j) in-place using 3D contiguous butterfly slices."""
     cb = math.cos(beta)
     isb = -1j * math.sin(beta)
@@ -294,7 +297,9 @@ def _apply_warm_start_mixer(
         view[:, 1, :] = u01 * p0 + u11 * p1
 
 
-def _apply_xy_mixer(psi: np.ndarray, n_q: int, beta: float, tmp: np.ndarray | None = None) -> None:
+def _apply_xy_mixer(
+    psi: np.ndarray, n_q: int, beta: float, tmp: np.ndarray | None = None
+) -> None:
     """Apply ring XY mixer prod_q [rxx(beta, q, nxt) ryy(beta, q, nxt)] in-place."""
     if n_q < 2:
         return
@@ -539,9 +544,7 @@ class WarmStartCVaRQAOAPlan:
             psi0 = np.array([1.0], dtype=np.complex128)
             for q in range(n):
                 half_th = 0.5 * float(self.warm_start.angles_ry[q])
-                psi0 = np.kron(
-                    psi0, np.array([math.cos(half_th), math.sin(half_th)], dtype=np.complex128)
-                )
+                psi0 = np.kron(psi0, np.array([math.cos(half_th), math.sin(half_th)], dtype=np.complex128))
             self._init_state = np.ascontiguousarray(psi0)
         else:
             self._init_state = np.zeros(1 << n, dtype=np.complex128)
@@ -627,7 +630,9 @@ class WarmStartCVaRQAOAPlan:
                 psi *= np.exp(-1j * g * self._ising_diag)
             if b != 0.0:
                 if self.mixer == "warm_start":
-                    _apply_warm_start_mixer(psi, n, b, self._cos_angles, self._sin_angles, tmp)
+                    _apply_warm_start_mixer(
+                        psi, n, b, self._cos_angles, self._sin_angles, tmp
+                    )
                 else:
                     _apply_xy_mixer(psi, n, b, tmp)
         probs = psi.real * psi.real + psi.imag * psi.imag
@@ -638,9 +643,10 @@ class WarmStartCVaRQAOAPlan:
         if cutoff < sorted_p.size:
             cum_prev = float(cum_p[cutoff - 1]) if cutoff > 0 else 0.0
             take_last = min(float(sorted_p[cutoff]), alpha - cum_prev)
-            weighted = float(
-                np.dot(sorted_p[:cutoff], self._sorted_eff_energies[:cutoff])
-            ) + take_last * float(self._sorted_eff_energies[cutoff])
+            weighted = (
+                float(np.dot(sorted_p[:cutoff], self._sorted_eff_energies[:cutoff]))
+                + take_last * float(self._sorted_eff_energies[cutoff])
+            )
             cum = cum_prev + take_last
         else:
             weighted = float(np.dot(sorted_p, self._sorted_eff_energies))
@@ -1060,9 +1066,7 @@ def optimize_cardinality_portfolio(
                 from scipy.linalg import eigvalsh as _sp_eigvalsh
 
                 max_eig = max(
-                    float(
-                        _sp_eigvalsh(cov_sub, subset_by_index=[k - 1, k - 1], check_finite=False)[0]
-                    ),
+                    float(_sp_eigvalsh(cov_sub, subset_by_index=[k - 1, k - 1], check_finite=False)[0]),
                     1e-12,
                 )
             except ImportError:
@@ -1219,7 +1223,9 @@ class QuantumBlackLittermanAllocator:
                 "pick_matrix and view_returns must both be provided or both be None."
             )
         if view_uncertainty is not None and pick_matrix is None:
-            raise ValidationError("view_uncertainty requires both pick_matrix and view_returns.")
+            raise ValidationError(
+                "view_uncertainty requires both pick_matrix and view_returns."
+            )
         cov = 0.5 * (cov + cov.T) + 1e-10 * np.eye(n)
         w_mkt = w_mkt / w_sum
         pi = self.risk_aversion * (cov @ w_mkt)
@@ -1271,7 +1277,7 @@ class QuantumBlackLittermanAllocator:
                         if float(np.min(np.linalg.eigvalsh(omega))) <= 0.0:
                             raise ValidationError(
                                 "view_uncertainty must be symmetric positive definite."
-                            ) from None
+                            )
                     except Exception as exc:
                         raise ValidationError(
                             "view_uncertainty must be symmetric positive definite."
@@ -1394,8 +1400,7 @@ class QuantumOptimalExecutionPlanner:
         tau_val = float(horizon) / float(int(num_slices))
         if float(temporary_impact) <= 0.5 * float(permanent_impact) * tau_val:
             raise ValidationError(
-                "Almgren-Chriss convexity requires temporary_impact > 0.5 * permanent_impact * "
-                "(horizon / num_slices)."
+                "Almgren-Chriss convexity requires temporary_impact > 0.5 * permanent_impact * (horizon / num_slices)."
             )
         self.total_shares = float(total_shares)
         self.num_slices = int(num_slices)
@@ -1538,9 +1543,7 @@ class QuantumOptimalExecutionPlanner:
                     #   j > i: +2*d*(pref[j] - pref[i]) + (j - i)*d^2
                     #   j < i: -2*d*(pref[i] - pref[j]) + (i - j)*d^2
                     # Both equal 2*d*(pref[j] - pref[i]) + |j - i|*d^2!
-                    d_x2 = (
-                        2.0 * d * (pref[j_start:] - p_i) + np.abs(j_idx[j_start:] - float(i)) * d2
-                    )
+                    d_x2 = 2.0 * d * (pref[j_start:] - p_i) + np.abs(j_idx[j_start:] - float(i)) * d2
                     delta_ce = c2 * d_n2 + cv * d_x2
                     valid = lots[j_start:] < max_lots_per_slice
                     if j_start <= i:
@@ -1720,7 +1723,10 @@ def fast_qaoa_ising_value_and_grad(
             l1 = l_view[:, 1, :].copy()
             gb_sum += float(
                 np.sum(
-                    l0.real * p1.imag - l0.imag * p1.real + l1.real * p0.imag - l1.imag * p0.real
+                    l0.real * p1.imag
+                    - l0.imag * p1.real
+                    + l1.real * p0.imag
+                    - l1.imag * p0.real
                 )
             )
             if bf != 0.0:
@@ -1730,7 +1736,9 @@ def fast_qaoa_ising_value_and_grad(
                 l_view[:, 1, :] = cb * l1 + isb * l0
         grad_b[layer] = 2.0 * gb_sum
 
-        grad_g[layer] = 2.0 * float(np.dot(c_arr, lam.real * psi.imag - lam.imag * psi.real))
+        grad_g[layer] = 2.0 * float(
+            np.dot(c_arr, lam.real * psi.imag - lam.imag * psi.real)
+        )
         if gf != 0.0 and layer > 0:
             ph = np.exp(1j * gf * c_arr)
             psi *= ph

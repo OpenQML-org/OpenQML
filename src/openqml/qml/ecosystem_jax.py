@@ -1,5 +1,4 @@
-"""JAX, Flax, and Optax ecosystem integration for quantum-inspired tensor-network and orthogonal
-adapters.
+"""JAX, Flax, and Optax ecosystem integration for quantum-inspired tensor-network and orthogonal adapters.
 
 Provides pure functional JAX primitives (compatible with ``jax.jit``, ``jax.vmap``,
 ``jax.grad``/``jax.value_and_grad``, and ``bfloat16``) alongside lazily constructed
@@ -98,7 +97,9 @@ def _resolve_mpo_core_dims(
         inferred_in.append(i_k)
         prev_r = r_r
     if prev_r != 1:
-        raise ValidationError(f"Final MPO core must have trailing bond dimension 1; got {prev_r}.")
+        raise ValidationError(
+            f"Final MPO core must have trailing bond dimension 1; got {prev_r}."
+        )
 
     eff_out_dims = (
         tuple(inferred_out) if out_dims is None else _validate_mode_tuple(out_dims, "out_dims")
@@ -149,8 +150,7 @@ def jax_mpo_forward(
     )
     if int(x_arr.shape[-1]) != eff_in_features:
         raise ValidationError(
-            f"Last dimension of x ({x_arr.shape[-1]}) does not match in_features "
-            f"({eff_in_features})."
+            f"Last dimension of x ({x_arr.shape[-1]}) does not match in_features ({eff_in_features})."
         )
     if eff_in_features > in_padded:
         raise ValidationError(
@@ -169,8 +169,7 @@ def jax_mpo_forward(
         eff_out_features = _validate_positive_int(out_features, "out_features")
         if bias_arr is not None and int(bias_arr.shape[0]) != eff_out_features:
             raise ValidationError(
-                f"bias length ({bias_arr.shape[0]}) does not match out_features "
-                f"({eff_out_features})."
+                f"bias length ({bias_arr.shape[0]}) does not match out_features ({eff_out_features})."
             )
     elif bias_arr is not None:
         eff_out_features = _validate_positive_int(int(bias_arr.shape[0]), "out_features")
@@ -265,9 +264,7 @@ def init_mpo_cores_from_dense(
     _, jnp = _import_jax()
     w_jnp = jnp.asarray(weight)
     if w_jnp.ndim != 2:
-        raise ValidationError(
-            f"weight must be a 2D array (out_features, in_features); got {w_jnp.shape}."
-        )
+        raise ValidationError(f"weight must be a 2D array (out_features, in_features); got {w_jnp.shape}.")
     out_features, in_features = int(w_jnp.shape[0]), int(w_jnp.shape[1])
     b_dim = _validate_positive_int(bond_dim, "bond_dim")
 
@@ -284,8 +281,7 @@ def init_mpo_cores_from_dense(
             )
         if n_modes is not None and len(eff_in_dims) != _validate_positive_int(n_modes, "n_modes"):
             raise ValidationError(
-                f"n_modes ({n_modes}) does not match length of in_dims/out_dims "
-                f"({len(eff_in_dims)})."
+                f"n_modes ({n_modes}) does not match length of in_dims/out_dims ({len(eff_in_dims)})."
             )
     elif eff_in_dims is not None:
         modes = len(eff_in_dims)
@@ -394,8 +390,7 @@ def _normalize_butterfly_angles(
 
     if isinstance(angles, (str, bytes)) or not isinstance(angles, Sequence):
         raise ValidationError(
-            "angles must be a 3D array (depth, n_blocks, block_size // 2) or a sequence of stage "
-            "arrays."
+            "angles must be a 3D array (depth, n_blocks, block_size // 2) or a sequence of stage arrays."
         )
     if len(angles) == 0:
         return [], (1 if req_block is None else req_block), 0
@@ -508,7 +503,9 @@ def jax_butterfly_orthogonal_matrix(
     else:
         dtype = jnp.float32
     eye = jnp.eye(dim, dtype=dtype)
-    return jax_butterfly_orthogonal_apply(eye, angles, block_size=block_size, transpose=False).T
+    return jax_butterfly_orthogonal_apply(
+        eye, angles, block_size=block_size, transpose=False
+    ).T
 
 
 def merge_mpo_lora_weight(
@@ -523,7 +520,9 @@ def merge_mpo_lora_weight(
     w = jnp.asarray(base_weight)
     if w.ndim != 2:
         raise ValidationError(f"base_weight must be 2D (out_features, in_features); got {w.shape}.")
-    delta = jax_mpo_dense_weight(cores, in_features=int(w.shape[1]), out_features=int(w.shape[0]))
+    delta = jax_mpo_dense_weight(
+        cores, in_features=int(w.shape[1]), out_features=int(w.shape[0])
+    )
     return w + jnp.asarray(delta, dtype=w.dtype) * jnp.asarray(scale, dtype=w.dtype)
 
 
@@ -541,7 +540,9 @@ def unmerge_mpo_lora_weight(
         raise ValidationError(
             f"merged_weight must be 2D (out_features, in_features); got {w.shape}."
         )
-    delta = jax_mpo_dense_weight(cores, in_features=int(w.shape[1]), out_features=int(w.shape[0]))
+    delta = jax_mpo_dense_weight(
+        cores, in_features=int(w.shape[1]), out_features=int(w.shape[0])
+    )
     return w - jnp.asarray(delta, dtype=w.dtype) * jnp.asarray(scale, dtype=w.dtype)
 
 
@@ -551,14 +552,14 @@ def merge_butterfly_oft_weight(
     *,
     block_size: int | None = None,
 ) -> Any:
-    """Fold ``R(theta)`` into ``base_weight`` as ``R(theta) @ base_weight`` in ``O(d_out d_in log
-    B)``.
-    """
+    """Fold ``R(theta)`` into ``base_weight`` as ``R(theta) @ base_weight`` in ``O(d_out d_in log B)``."""
     _, jnp = _import_jax()
     w = jnp.asarray(base_weight)
     if w.ndim != 2:
         raise ValidationError(f"base_weight must be 2D (out_features, in_features); got {w.shape}.")
-    return jax_butterfly_orthogonal_apply(w.T, angles, block_size=block_size, transpose=False).T
+    return jax_butterfly_orthogonal_apply(
+        w.T, angles, block_size=block_size, transpose=False
+    ).T
 
 
 def unmerge_butterfly_oft_weight(
@@ -574,7 +575,9 @@ def unmerge_butterfly_oft_weight(
         raise ValidationError(
             f"merged_weight must be 2D (out_features, in_features); got {w.shape}."
         )
-    return jax_butterfly_orthogonal_apply(w.T, angles, block_size=block_size, transpose=True).T
+    return jax_butterfly_orthogonal_apply(
+        w.T, angles, block_size=block_size, transpose=True
+    ).T
 
 
 def _build_flax_mpo_linear_cls() -> type:
@@ -598,8 +601,7 @@ def _build_flax_mpo_linear_cls() -> type:
             x_arr = jnp.asarray(x)
             if x_arr.ndim < 1 or int(x_arr.shape[-1]) < 1:
                 raise ValidationError(
-                    f"Input x must have rank >= 1 and positive last dimension; got shape "
-                    f"{x_arr.shape}."
+                    f"Input x must have rank >= 1 and positive last dimension; got shape {x_arr.shape}."
                 )
             in_f = int(x_arr.shape[-1])
             modes = _auto_mode_count(in_f, out_f, self.n_modes)
@@ -675,8 +677,7 @@ def _build_flax_mpo_lora_linear_cls() -> type:
             x_arr = jnp.asarray(x)
             if x_arr.ndim < 1 or int(x_arr.shape[-1]) < 1:
                 raise ValidationError(
-                    f"Input x must have rank >= 1 and positive last dimension; got shape "
-                    f"{x_arr.shape}."
+                    f"Input x must have rank >= 1 and positive last dimension; got shape {x_arr.shape}."
                 )
             in_f = int(x_arr.shape[-1])
             compute_dtype = (
@@ -758,8 +759,7 @@ def _build_flax_butterfly_oft_linear_cls() -> type:
             x_arr = jnp.asarray(x)
             if x_arr.ndim < 1 or int(x_arr.shape[-1]) < 1:
                 raise ValidationError(
-                    f"Input x must have rank >= 1 and positive last dimension; got shape "
-                    f"{x_arr.shape}."
+                    f"Input x must have rank >= 1 and positive last dimension; got shape {x_arr.shape}."
                 )
             in_f = int(x_arr.shape[-1])
             compute_dtype = (
@@ -829,9 +829,9 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    "FlaxButterflyOFTLinear",  # noqa: F822
-    "FlaxMPOLinear",  # noqa: F822
-    "FlaxMPOLoRALinear",  # noqa: F822
+    "FlaxButterflyOFTLinear",
+    "FlaxMPOLinear",
+    "FlaxMPOLoRALinear",
     "init_mpo_cores_from_dense",
     "jax_butterfly_orthogonal_apply",
     "jax_butterfly_orthogonal_matrix",

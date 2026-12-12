@@ -188,9 +188,7 @@ def _apply_slice_fallback(
     buf = tmp
     indices = range(stop - 1, start - 1, -1) if reverse else range(start, stop)
     for idx in indices:
-        mat = (
-            np.ascontiguousarray(mats[idx].conj().T, dtype=np.complex128) if reverse else mats[idx]
-        )
+        mat = np.ascontiguousarray(mats[idx].conj().T, dtype=np.complex128) if reverse else mats[idx]
         nxt = _apply_1row_gate(cur, mat, ops[idx].qubits, width, buf, cpu_kernels, apply_numpy)
         if nxt is buf:
             buf = cur
@@ -267,12 +265,12 @@ class CompiledFubiniStudyMetric:
         comp_plans: list[dict[str, Any]] = []
 
         for _, _, child in components:
-            global_indices = tuple(sorted(positions[p] for p in child.parameters if p in positions))
+            global_indices = tuple(
+                sorted(positions[p] for p in child.parameters if p in positions)
+            )
             if not global_indices:
                 continue
-            local_pos = {
-                self.parameters[g_idx]: l_idx for l_idx, g_idx in enumerate(global_indices)
-            }
+            local_pos = {self.parameters[g_idx]: l_idx for l_idx, g_idx in enumerate(global_indices)}
             ops = []
             const_mats: list[np.ndarray | None] = []
             angle_derivs_list: list[tuple[tuple[int, tuple[tuple[int, Any], ...]], ...]] = []
@@ -395,8 +393,7 @@ class CompiledFubiniStudyMetric:
             )
         if set(self.parameters) != set(self.circuit.parameters):
             raise ValidationError(
-                "Dict bindings are required when circuit has additional non-differentiated "
-                "parameters."
+                "Dict bindings are required when circuit has additional non-differentiated parameters."
             )
         return {name: float(val) for name, val in zip(self.parameters, arr, strict=True)}
 
@@ -463,10 +460,7 @@ class CompiledFubiniStudyMetric:
                                 else:
                                     d_by_p[l_p] = term
                     deriv_entries.append(
-                        [
-                            (l_p, np.ascontiguousarray(dm, dtype=np.complex128))
-                            for l_p, dm in d_by_p.items()
-                        ]
+                        [(l_p, np.ascontiguousarray(dm, dtype=np.complex128)) for l_p, dm in d_by_p.items()]
                         if d_by_p
                         else ()
                     )
@@ -596,8 +590,7 @@ class CompiledFubiniStudyMetric:
 
         psi_mid = psi[0].copy()
 
-        # Right half: continue forward pass mid .. last_param_op, evolving each derivative back to
-        # mid
+        # Right half: continue forward pass mid .. last_param_op, evolving each derivative back to mid
         for k in range(mid, last_param_op + 1):
             dlist = deriv_entries[k]
             if dlist:
@@ -1026,7 +1019,11 @@ class QuantumNaturalGradientOptimizer:
 
     def _validate_metric_matrix(self, g_raw: Any, p_dim: int) -> np.ndarray:
         arr = np.asarray(g_raw)
-        if arr.dtype == np.bool_ or np.iscomplexobj(arr) or not np.issubdtype(arr.dtype, np.number):
+        if (
+            arr.dtype == np.bool_
+            or np.iscomplexobj(arr)
+            or not np.issubdtype(arr.dtype, np.number)
+        ):
             raise ValidationError(
                 f"metric_fn must return real numeric values; got dtype {arr.dtype}."
             )
@@ -1146,7 +1143,7 @@ class QuantumNaturalGradientOptimizer:
             cached_metric = self._validate_metric_matrix(metric_fn(theta), theta.shape[0])
             metric_evals = 1
 
-        for _attempt in range(2):
+        for attempt in range(2):
             if self.metric_mode == "spsa_diagonal":
                 metric_evals += 1
             p_dir, used_lam, cond, pgp = self._compute_direction(

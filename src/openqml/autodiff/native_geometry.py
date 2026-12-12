@@ -174,9 +174,7 @@ def _fast_cpu_matvec(plan, local_np, vector_np, mass_np, sample_chunk_size=None)
 
     is_batched = mass_np.ndim == 1
     total = int(mass_np.shape[0]) if is_batched else 1
-    chunk_size = (
-        total if (not is_batched or sample_chunk_size is None) else min(total, sample_chunk_size)
-    )
+    chunk_size = total if (not is_batched or sample_chunk_size is None) else min(total, sample_chunk_size)
 
     for child_plan, indices in plan._plans:
         idx_arr = np.asarray(indices, dtype=np.intp)
@@ -470,11 +468,7 @@ def _solve_dense_qgt_direct(
         if single_precision:
             op_bound = torch.linalg.matrix_norm(system_t, ord=2)
             d_norm = torch.linalg.vector_norm(direction) / scale
-            roundoff = (
-                4
-                * eps
-                * (g_norm / scale + torch.maximum(op_bound, torch.ones_like(op_bound)) * d_norm)
-            )
+            roundoff = 4 * eps * (g_norm / scale + torch.maximum(op_bound, torch.ones_like(op_bound)) * d_norm)
             threshold = torch.maximum(
                 threshold, torch.minimum(roundoff, math.sqrt(eps) * (g_norm / scale))
             )
@@ -486,11 +480,7 @@ def _solve_dense_qgt_direct(
                 "Natural-gradient solve failed its true damped-system residual tolerance.",
                 error=ConvergenceError,
             )
-        iters = torch.where(
-            is_zero,
-            torch.tensor(0, dtype=torch.int64, device=gradient.device),
-            torch.tensor(1, dtype=torch.int64, device=gradient.device),
-        )
+        iters = torch.where(is_zero, torch.tensor(0, dtype=torch.int64, device=gradient.device), torch.tensor(1, dtype=torch.int64, device=gradient.device))
         products = int(iters.item()) + 1 + rank
         return NativeMetricResult(direction, converged, iters, products, res_norm, damping)
 
@@ -511,9 +501,7 @@ def _solve_dense_qgt_direct(
             rel_norm = res_norm / scale
             threshold = max(tolerance, 32 * eps) * (g_norm / scale)
             if single_precision:
-                op_bound = jnp.asarray(
-                    max(float(np.linalg.norm(system_np, ord=2)), 1.0), dtype=dtype
-                )
+                op_bound = jnp.asarray(max(float(np.linalg.norm(system_np, ord=2)), 1.0), dtype=dtype)
                 d_norm = jnp.linalg.norm(direction) / scale
                 roundoff = 4 * eps * (g_norm / scale + op_bound * d_norm)
                 threshold = jnp.maximum(
@@ -527,9 +515,7 @@ def _solve_dense_qgt_direct(
                     "Natural-gradient solve failed its true damped-system residual tolerance.",
                     error=ConvergenceError,
                 )
-            iters = jnp.where(
-                is_zero, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
-            )
+            iters = jnp.where(is_zero, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32))
             products = iters + 1 + rank
             return NativeMetricResult(direction, converged, iters, products, res_norm, damping)
 
@@ -559,11 +545,7 @@ def _solve_dense_qgt_direct(
         d_rel = float(np.linalg.norm(dir_cast_np)) / g_norm
         roundoff = 4.0 * eps * (1.0 + op_bound * d_rel)
         threshold_val = max(threshold_val, min(roundoff, math.sqrt(eps)))
-    conv_bool = (
-        math.isfinite(res_norm_val)
-        and math.isfinite(threshold_val)
-        and (rel_norm_val <= threshold_val)
-    )
+    conv_bool = math.isfinite(res_norm_val) and math.isfinite(threshold_val) and (rel_norm_val <= threshold_val)
     if require_convergence and not conv_bool:
         raise ConvergenceError(
             "Natural-gradient solve failed its true damped-system residual tolerance."
@@ -727,9 +709,7 @@ def _prepare_native_operator(plan, local, ref_vector, mass, ops, backend):
         else:
             jvp = xp.func.jvp
             for indices, coordinates, state_fn, psi, phase, pullback in components:
-                tangent = xp.broadcast_to(
-                    stack(tuple(vector[i] for i in indices)), coordinates.shape
-                )
+                tangent = xp.broadcast_to(stack(tuple(vector[i] for i in indices)), coordinates.shape)
                 _, velocity = jvp(state_fn, (coordinates,), (tangent,))
                 projected = _project_realified(psi, phase, velocity, dot)
                 product = pullback(projected * mass[..., None])[0]
@@ -939,8 +919,9 @@ def _natural_solve(
             )
             return NativeMetricResult(result.direction["coordinates"], *result[1:])
 
-    use_prepared = getattr(plan, "_metric_kind", None) != "sld" and (
-        sample_chunk_size is None or not mass.ndim or mass.shape[0] <= sample_chunk_size
+    use_prepared = (
+        getattr(plan, "_metric_kind", None) != "sld"
+        and (sample_chunk_size is None or not mass.ndim or mass.shape[0] <= sample_chunk_size)
     )
     if use_prepared:
         apply_op = _prepare_native_operator(plan, local, gradient, mass, ops, backend)

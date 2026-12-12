@@ -11,7 +11,7 @@ Roundoff and approximate validation of supplied matrix payloads are excluded.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import product
@@ -37,9 +37,7 @@ _U64_TWO = np.uint64(2)
 _U64_THREE = np.uint64(3)
 _U64_LOW32 = np.uint64(0xFFFFFFFF)
 _PHASE_POWERS = np.array([1.0 + 0.0j, 0.0 + 1.0j, -1.0 + 0.0j, 0.0 - 1.0j], dtype=np.complex128)
-_CONJ_PHASE_POWERS = np.array(
-    [1.0 + 0.0j, 0.0 - 1.0j, -1.0 + 0.0j, 0.0 + 1.0j], dtype=np.complex128
-)
+_CONJ_PHASE_POWERS = np.array([1.0 + 0.0j, 0.0 - 1.0j, -1.0 + 0.0j, 0.0 + 1.0j], dtype=np.complex128)
 _BITREV8 = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], dtype=np.uint64)
 
 
@@ -385,9 +383,7 @@ class SparsePauliPlan:
                         below_idx = np.flatnonzero(below_mask)
                         b_abs = abs_c[below_idx]
                         total_below = math.fsum(b_abs.tolist())
-                        all_bound = (
-                            math.nextafter(error + total_below, math.inf) if total_below else error
-                        )
+                        all_bound = math.nextafter(error + total_below, math.inf) if total_below else error
                         if all_bound <= max_error:
                             removed += len(below_idx)
                             error = all_bound
@@ -441,7 +437,7 @@ class SparsePauliPlan:
 
                 xs, zs, cs = trim_vec(xs, zs, cs)
 
-                for op_idx, (op, op_params) in enumerate(zip(ops_rev, params_rev, strict=False)):
+                for op_idx, (op, op_params) in enumerate(zip(ops_rev, params_rev)):
                     n_front = len(xs)
                     wires = op.qubits
                     charge(1 + n_front + len(wires))
@@ -604,9 +600,7 @@ class SparsePauliPlan:
                     # Arbitrary local unitary or Kraus channel via local Pauli transfer matrix
                     arity = len(wires)
                     exponent = 4 * arity
-                    ptm_cap = min(
-                        self.max_work, int(memory_budget(self.max_memory_mb) * 2**20) // 64
-                    )
+                    ptm_cap = min(self.max_work, int(memory_budget(self.max_memory_mb) * 2**20) // 64)
                     if exponent >= ptm_cap.bit_length():
                         raise ResourceError(
                             "Local Pauli transfer expansion exceeds work/memory budget."
@@ -672,9 +666,10 @@ class SparsePauliPlan:
                                 )
                                 for k in matrices
                             )
-                            coeffs_row = get_compute_kernel().einsum(
-                                "aij,ji->a", basis, evolved
-                            ).real / len(evolved)
+                            coeffs_row = (
+                                get_compute_kernel().einsum("aij,ji->a", basis, evolved).real
+                                / len(evolved)
+                            )
                             nz_idx = np.flatnonzero(coeffs_row != 0.0)
                             rows[code] = (
                                 local_dx[nz_idx],
@@ -1022,7 +1017,7 @@ def walsh_pauli_z_decompose(
     spectrum = fast_hadamard_transform(diag, normalize="inverse")
     nz = np.flatnonzero(np.abs(spectrum) > tol_val)
     nz_vals = spectrum[nz]
-    terms = list(zip(nz.tolist(), nz_vals.tolist(), strict=False))
+    terms = list(zip(nz.tolist(), nz_vals.tolist()))
     filtered = np.zeros_like(spectrum)
     filtered[nz] = nz_vals
     recon = fast_hadamard_transform(filtered, normalize="none")
@@ -1144,9 +1139,7 @@ class SparsePauliSum:
     def __post_init__(self) -> None:
         n = integer(self.num_qubits, "num_qubits", 1)
         if n > 64:
-            raise ValidationError(
-                "SparsePauliSum bit-packed uint64 representation supports <= 64 qubits."
-            )
+            raise ValidationError("SparsePauliSum bit-packed uint64 representation supports <= 64 qubits.")
         xs = np.ascontiguousarray(self.x_masks, dtype=np.uint64)
         zs = np.ascontiguousarray(self.z_masks, dtype=np.uint64)
         cs = np.ascontiguousarray(self.coeffs, dtype=np.complex128)
@@ -1176,7 +1169,7 @@ class SparsePauliSum:
         x_masks: Sequence[int] | np.ndarray,
         z_masks: Sequence[int] | np.ndarray,
         coeffs: Sequence[complex] | np.ndarray,
-    ) -> SparsePauliSum:
+    ) -> "SparsePauliSum":
         return cls(
             num_qubits,
             np.asarray(x_masks, dtype=np.uint64),
@@ -1191,13 +1184,11 @@ class SparsePauliSum:
         coeffs: Sequence[complex] | np.ndarray | None = None,
         *,
         num_qubits: int | None = None,
-    ) -> SparsePauliSum:
+    ) -> "SparsePauliSum":
         items = tuple(paulis)
         if not items:
             if num_qubits is None:
-                raise ValidationError(
-                    "num_qubits is required when constructing an empty SparsePauliSum."
-                )
+                raise ValidationError("num_qubits is required when constructing an empty SparsePauliSum.")
             return cls(
                 num_qubits,
                 np.empty(0, dtype=np.uint64),
@@ -1242,11 +1233,7 @@ class SparsePauliSum:
                 elif len(item.paulis) != width:
                     raise ValidationError("All Pauli strings must have the same width.")
                 x, z = _encode_pauli_string(item.paulis)
-                c = (
-                    complex(item.coefficient)
-                    if coeffs is None
-                    else complex(coeffs[i]) * item.coefficient
-                )
+                c = complex(item.coefficient) if coeffs is None else complex(coeffs[i]) * item.coefficient
             elif isinstance(item, SparsePauliString):
                 if width is None:
                     width = item.num_qubits
@@ -1263,11 +1250,7 @@ class SparsePauliSum:
                         x |= bit
                     if ch in "YZ":
                         z |= bit
-                c = (
-                    complex(item.coefficient)
-                    if coeffs is None
-                    else complex(coeffs[i]) * item.coefficient
-                )
+                c = complex(item.coefficient) if coeffs is None else complex(coeffs[i]) * item.coefficient
             else:
                 raise ValidationError(f"Unsupported Pauli term type: {type(item).__name__}.")
             xs_list.append(x)
@@ -1285,7 +1268,7 @@ class SparsePauliSum:
     @classmethod
     def from_hamiltonian(
         cls, observable: PauliString | SparsePauliString | Hamiltonian | SparseHamiltonian
-    ) -> SparsePauliSum:
+    ) -> "SparsePauliSum":
         if isinstance(observable, (Hamiltonian, SparseHamiltonian)):
             return cls.from_pauli_strings(observable.terms, num_qubits=observable.num_qubits)
         if isinstance(observable, (PauliString, SparsePauliString)):
@@ -1295,7 +1278,7 @@ class SparsePauliSum:
     def to_pauli_strings(self) -> tuple[str, ...]:
         return tuple(
             _decode_pauli_string(int(x), int(z), self.num_qubits)
-            for x, z in zip(self.x_masks.tolist(), self.z_masks.tolist(), strict=False)
+            for x, z in zip(self.x_masks.tolist(), self.z_masks.tolist())
         )
 
     def to_hamiltonian(self, *, imag_tol: float = 1e-12) -> Hamiltonian:
@@ -1305,26 +1288,23 @@ class SparsePauliSum:
             raise ValidationError("Hamiltonian requires real coefficients.")
         strings = self.to_pauli_strings()
         return Hamiltonian(
-            tuple(
-                PauliString(s, float(c))
-                for s, c in zip(strings, self.coeffs.real.tolist(), strict=False)
-            )
+            tuple(PauliString(s, float(c)) for s, c in zip(strings, self.coeffs.real.tolist()))
         )
 
-    def simplify(self, *, tol: float = 1e-15) -> SparsePauliSum:
+    def simplify(self, *, tol: float = 1e-15) -> "SparsePauliSum":
         """Combine duplicate Pauli terms and drop entries with ``|coeff| <= tol``."""
         mxs, mzs, mcs = _merge_pauli_arrays(
             self.x_masks, self.z_masks, self.coeffs, self.num_qubits, tol=tol
         )
         return SparsePauliSum(self.num_qubits, mxs, mzs, mcs)
 
-    def adjoint(self) -> SparsePauliSum:
+    def adjoint(self) -> "SparsePauliSum":
         return SparsePauliSum(self.num_qubits, self.x_masks, self.z_masks, np.conj(self.coeffs))
 
-    def __neg__(self) -> SparsePauliSum:
+    def __neg__(self) -> "SparsePauliSum":
         return SparsePauliSum(self.num_qubits, self.x_masks, self.z_masks, -self.coeffs)
 
-    def __add__(self, other: SparsePauliSum) -> SparsePauliSum:
+    def __add__(self, other: "SparsePauliSum") -> "SparsePauliSum":
         if not isinstance(other, SparsePauliSum):
             return NotImplemented
         if self.num_qubits != other.num_qubits:
@@ -1336,12 +1316,12 @@ class SparsePauliSum:
             np.concatenate((self.coeffs, other.coeffs)),
         ).simplify()
 
-    def __sub__(self, other: SparsePauliSum) -> SparsePauliSum:
+    def __sub__(self, other: "SparsePauliSum") -> "SparsePauliSum":
         if not isinstance(other, SparsePauliSum):
             return NotImplemented
         return self + (-other)
 
-    def __mul__(self, other: complex | float | int | SparsePauliSum) -> SparsePauliSum:
+    def __mul__(self, other: complex | float | int | "SparsePauliSum") -> "SparsePauliSum":
         if isinstance(other, SparsePauliSum):
             return self.compose(other)
         if isinstance(other, (int, float, complex, np.number)) and not isinstance(other, bool):
@@ -1350,14 +1330,14 @@ class SparsePauliSum:
             )
         return NotImplemented
 
-    def __rmul__(self, other: complex | float | int) -> SparsePauliSum:
+    def __rmul__(self, other: complex | float | int) -> "SparsePauliSum":
         if isinstance(other, (int, float, complex, np.number)) and not isinstance(other, bool):
             return SparsePauliSum(
                 self.num_qubits, self.x_masks, self.z_masks, complex(other) * self.coeffs
             )
         return NotImplemented
 
-    def compose(self, other: SparsePauliSum, *, tol: float = 1e-15) -> SparsePauliSum:
+    def compose(self, other: "SparsePauliSum", *, tol: float = 1e-15) -> "SparsePauliSum":
         """Vectorized operator product ``self @ other`` using bit-packed symplectic algebra."""
         if not isinstance(other, SparsePauliSum):
             raise ValidationError("compose requires another SparsePauliSum.")
@@ -1382,12 +1362,12 @@ class SparsePauliSum:
         )
         return SparsePauliSum(self.num_qubits, mxs, mzs, mcs)
 
-    def __matmul__(self, other: SparsePauliSum) -> SparsePauliSum:
+    def __matmul__(self, other: "SparsePauliSum") -> "SparsePauliSum":
         if not isinstance(other, SparsePauliSum):
             return NotImplemented
         return self.compose(other)
 
-    def commutator(self, other: SparsePauliSum, *, tol: float = 1e-15) -> SparsePauliSum:
+    def commutator(self, other: "SparsePauliSum", *, tol: float = 1e-15) -> "SparsePauliSum":
         """Vectorized commutator ``[self, other] = self @ other - other @ self``."""
         if not isinstance(other, SparsePauliSum) or self.num_qubits != other.num_qubits:
             raise ValidationError("commutator requires a SparsePauliSum of matching width.")
@@ -1416,7 +1396,7 @@ class SparsePauliSum:
         mxs, mzs, mcs = _merge_pauli_arrays(xc, zc, cs, self.num_qubits, tol=tol)
         return SparsePauliSum(self.num_qubits, mxs, mzs, mcs)
 
-    def anticommutator(self, other: SparsePauliSum, *, tol: float = 1e-15) -> SparsePauliSum:
+    def anticommutator(self, other: "SparsePauliSum", *, tol: float = 1e-15) -> "SparsePauliSum":
         """Vectorized anticommutator ``{self, other} = self @ other + other @ self``."""
         if not isinstance(other, SparsePauliSum) or self.num_qubits != other.num_qubits:
             raise ValidationError("anticommutator requires a SparsePauliSum of matching width.")
@@ -1456,7 +1436,7 @@ class SparsePauliSum:
         *,
         mode: str = "qwc",
         strategy: str = "sorted_insertion",
-    ) -> list[SparsePauliSum]:
+    ) -> list["SparsePauliSum"]:
         """Partition terms into commuting cliques using bit-packed compatibility checks."""
         index_groups = group_pauli_terms(self, mode=mode, strategy=strategy)
         return [
@@ -1613,9 +1593,7 @@ def _diagonal_z_vector(
 
     is_real = not bool(np.any(coeffs.imag))
     diag = np.zeros(dim, dtype=np.float64 if is_real else np.complex128)
-    for z_val, c_val in zip(
-        z_sv.tolist(), (coeffs.real if is_real else coeffs).tolist(), strict=False
-    ):
+    for z_val, c_val in zip(z_sv.tolist(), (coeffs.real if is_real else coeffs).tolist()):
         if z_val == 0:
             diag += c_val
         else:
@@ -1674,7 +1652,7 @@ def apply_pauli_sum_to_statevector(
         starts = np.flatnonzero(is_new)
         ends = np.append(starts[1:], len(sox))
 
-        for s_idx, e_idx in zip(starts.tolist(), ends.tolist(), strict=False):
+        for s_idx, e_idx in zip(starts.tolist(), ends.tolist()):
             x_val = int(sox[s_idx])
             perm = idx ^ np.uint64(x_val)
             psi_perm = psi[..., perm]
@@ -1753,7 +1731,7 @@ def pauli_expectation_value(
         starts = np.flatnonzero(is_new)
         ends = np.append(starts[1:], len(sox))
 
-        for s_idx, e_idx in zip(starts.tolist(), ends.tolist(), strict=False):
+        for s_idx, e_idx in zip(starts.tolist(), ends.tolist()):
             x_val = int(sox[s_idx])
             cross = psi_conj * psi[..., idx ^ np.uint64(x_val)]
             group_len = e_idx - s_idx

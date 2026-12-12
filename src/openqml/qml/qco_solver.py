@@ -31,9 +31,10 @@ from typing import Any
 
 import numpy as np
 
-from ..autodiff.adjoint import AdjointPlan
+from ..autodiff.adjoint import AdjointPlan, adjoint_vjp
 from ..errors import ValidationError
 from ..ir import Circuit, Hamiltonian, Parameter, PauliString
+from ..sim import statevector
 
 _VALID_RELAXATIONS = ("boltzmann", "perturbed")
 _DIAG_CACHE_MAXSIZE = 128

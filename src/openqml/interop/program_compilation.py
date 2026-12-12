@@ -587,11 +587,7 @@ def _try_fast_flat_export(circuit, *, max_operations, max_depth, max_output_byte
                 for p in op.params:
                     if type(p) is parameter_type:
                         continue
-                    if (
-                        isinstance(p, bool)
-                        or not isinstance(p, (int, float))
-                        or not math.isfinite(float(p))
-                    ):
+                    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(float(p)):
                         return None
                 if kind == "rz" or kind == "rzz":
                     p0 = op.params[0]
@@ -730,9 +726,7 @@ def _try_fast_flat_export(circuit, *, max_operations, max_depth, max_output_byte
                 has_scoped_phase = True
                 append_line(f"gphase({a});")
         elif kind == "measure":
-            append_line(
-                f"{clbit_labels[instruction.clbits[0]]} = measure {qubit_labels[qubits[0]]};"
-            )
+            append_line(f"{clbit_labels[instruction.clbits[0]]} = measure {qubit_labels[qubits[0]]};")
         elif kind == "reset":
             append_line(f"reset {qubit_labels[qubits[0]]};")
         elif kind == "barrier":
@@ -861,8 +855,8 @@ def _native_export(
         if callable(exp_iter_vars) and any(exp_iter_vars()):
             result.compose(expanded, qubits=qubits, clbits=clbits, inplace=True)
             return
-        qmap = dict(zip(expanded.qubits, qubits, strict=False))
-        cmap = dict(zip(expanded.clbits, clbits, strict=False))
+        qmap = dict(zip(expanded.qubits, qubits))
+        cmap = dict(zip(expanded.clbits, clbits))
         append_raw = result._append
         for sub_inst in expanded.data:
             append_raw(
@@ -1153,12 +1147,7 @@ def _try_fast_parse_flat_qasm3(cleaned, *, max_operations, max_depth, max_matrix
             m = _FLAT_DECL_RE.match(stmt)
             if m is not None:
                 kind, size_str, name = m.group(1), m.group(2), m.group(3)
-                if (
-                    name in qreg_bits
-                    or name in creg_bits
-                    or name in qbit_single
-                    or name in cbit_single
-                ):
+                if name in qreg_bits or name in creg_bits or name in qbit_single or name in cbit_single:
                     return None
                 if size_str is not None:
                     size = int(size_str)
@@ -1648,10 +1637,7 @@ def compile_program(
         )
         if ir_cache_key is not None:
             _cache_put(
-                _IR_COMPILATION_CACHE,
-                ir_cache_key,
-                (weakref.ref(value), out),
-                _COMPILATION_CACHE_MAX,
+                _IR_COMPILATION_CACHE, ir_cache_key, (weakref.ref(value), out), _COMPILATION_CACHE_MAX
             )
         elif str_cache_key is not None:
             _cache_put(_COMPILATION_CACHE, str_cache_key, out, _COMPILATION_CACHE_MAX)

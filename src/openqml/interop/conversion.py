@@ -224,7 +224,7 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
             if name in interesting:
                 loc = None
 
-                def _loc(idx=idx):
+                def _loc():
                     nonlocal loc
                     if loc is None:
                         loc = (
@@ -288,9 +288,7 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                                 "QASM_EXPORT_LIMIT",
                                 "A conditional OpenQASM guard is limited to 64 bits.",
                                 _loc(),
-                                hint=(
-                                    "Split the classical condition into smaller nested conditions."
-                                ),
+                                hint="Split the classical condition into smaller nested conditions.",
                             )
                         )
                 elif name == "if_else":
@@ -309,9 +307,7 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                                 "QASM_EXPORT_LIMIT",
                                 "A conditional OpenQASM guard is limited to 64 bits.",
                                 _loc(),
-                                hint=(
-                                    "Split the classical condition into smaller nested conditions."
-                                ),
+                                hint="Split the classical condition into smaller nested conditions.",
                             )
                         )
                 elif name == "barrier":
@@ -327,8 +323,7 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                         append(
                             Diagnostic(
                                 "MEASUREMENT_UNSUPPORTED",
-                                "A classical bit write cannot be represented by an "
-                                "operation-only tape.",
+                                "A classical bit write cannot be represented by an operation-only tape.",
                                 _loc(),
                             )
                         )
@@ -338,8 +333,7 @@ def _diagnose_operations(circuit: Circuit, target: str, diagnostics: list[Diagno
                             append(
                                 Diagnostic(
                                     "REPEATED_MEASUREMENT_KEY",
-                                    "Repeated bit writes would change Cirq measurement record "
-                                    "semantics.",
+                                    "Repeated bit writes would change Cirq measurement record semantics.",
                                     _loc(),
                                 )
                             )
@@ -546,8 +540,7 @@ def _scan_basis_and_notes(circuit: Circuit, target: str, cirq_basis, qasm_basis)
             matrix_notes_t = tuple(
                 Diagnostic(
                     "MATRIX_SYNTHESIS_REQUIRED",
-                    "Matrix synthesis uses Qiskit at export; final gate count and phase are "
-                    "deferred.",
+                    "Matrix synthesis uses Qiskit at export; final gate count and phase are deferred.",
                     loc,
                     severity="info",
                     hint='Install matrix synthesis with: python -m pip install "openqml[qiskit]".',
@@ -1105,8 +1098,7 @@ def _plan_conversion(
                         Diagnostic(
                             "EXTERNAL_EXECUTION_CONTEXT_UNSUPPORTED",
                             "Circuit conversion does not preserve external noise, calibration or "
-                            "backend context. Represent supported channels/control explicitly in "
-                            "IR.",
+                            "backend context. Represent supported channels/control explicitly in IR.",
                             f"source_options.{name}",
                         )
                         for name in sorted(context)
@@ -1177,7 +1169,9 @@ def _plan_conversion(
         else:
             try:
                 builtin_options = {
-                    k: v for k, v in source_options.items() if k not in _QASM_BUILTIN_SKIP_OPTIONS
+                    k: v
+                    for k, v in source_options.items()
+                    if k not in _QASM_BUILTIN_SKIP_OPTIONS
                 }
                 circuit = from_openqasm(value, expected_version=int(source[-1]), **builtin_options)
             except ConversionError as original:

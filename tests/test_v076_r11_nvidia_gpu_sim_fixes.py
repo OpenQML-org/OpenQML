@@ -111,14 +111,7 @@ class _MockCuStateVecSDK:
         workspace_ptr,
         workspace_size,
     ) -> None:
-        self.calls.append(
-            {
-                "n_qubits": n_qubits,
-                "n_batches": n_batches,
-                "targets": tuple(targets),
-                "datatype": datatype,
-            }
-        )
+        self.calls.append({"n_qubits": n_qubits, "n_batches": n_batches, "targets": tuple(targets), "datatype": datatype})
         np_dtype = np.complex64 if datatype == _MockCudaDataType.CUDA_C_32F else np.complex128
         itemsize = np.dtype(np_dtype).itemsize
 
@@ -587,9 +580,7 @@ def test_fix7_quantum_conv2d_honors_amp_autocast_bfloat16():
 
 
 def test_cuda_and_cuquantum_fp32_preserve_scaled_and_nonlinear_parameter_expressions():
-    """Float32 GPU backends must not mod-4pi reduce bindings used in scaled/nonlinear
-    expressions.
-    """
+    """Float32 GPU backends must not mod-4pi reduce bindings used in scaled/nonlinear expressions."""
     th = Parameter("th")
     val = 20.0
     for circ in (
@@ -645,9 +636,7 @@ def test_draw_born_indices_fp64_tail_negative_and_3d_batch():
 
 
 def test_cuda_admit_symbolic_and_compile_mode_inactive_param_validation():
-    """CUDABackend.admit accepts symbolic expectations and compile_mode validates
-    inactive params.
-    """
+    """CUDABackend.admit accepts symbolic expectations and compile_mode validates inactive params."""
     import threading
 
     from openqml.errors import ValidationError
@@ -673,11 +662,7 @@ def test_cuda_admit_symbolic_and_compile_mode_inactive_param_validation():
         patch.object(CUDABackend, "_like", return_value=torch.empty((), dtype=torch.float32)),
         patch(
             "openqml.sim._cuda.CUDABackend._compiled_readout",
-            return_value=(
-                lambda packed: torch.zeros((packed.shape[0], 1)),
-                threading.Lock(),
-                ("th",),
-            ),
+            return_value=(lambda packed: torch.zeros((packed.shape[0], 1)), threading.Lock(), ("th",)),
         ),
         pytest.raises(ValidationError, match="GPU working precision"),
     ):

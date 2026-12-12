@@ -8,8 +8,7 @@ and combinatorial Hodge-Laplacian spectral analysis:
   :math:`\\partial_1, \\partial_2, \\partial_3`, and chain-complex verification
   :math:`\\partial_1 \\partial_2 = 0`, :math:`\\partial_2 \\partial_3 = 0`.
 - ``QuantumHodgeLaplacian``: symmetric positive semi-definite combinatorial Hodge
-  Laplacians :math:`\\Delta_0, \\Delta_1, \\Delta_2`, Betti numbers :math:`\\beta_0, \\beta_1,
-  \\beta_2`,
+  Laplacians :math:`\\Delta_0, \\Delta_1, \\Delta_2`, Betti numbers :math:`\\beta_0, \\beta_1, \\beta_2`,
   heat-kernel traces :math:`\\mathrm{Tr}(e^{-t \\Delta_k})`, thermal density matrices
   :math:`\\rho_k(t)`, von Neumann spectral entropy, and OpenQML evolution circuits
   :math:`U_k(t) = e^{-i t \\Delta_k}` simulated via ``openqml.sim.dense.statevector``.
@@ -286,9 +285,7 @@ def _householder_state_prep_unitary(state: np.ndarray) -> np.ndarray:
 
 
 class SimplicialComplex:
-    """Oriented abstract simplicial complex up to 3-simplices (vertices, edges, triangles,
-    tetrahedra).
-    """
+    """Oriented abstract simplicial complex up to 3-simplices (vertices, edges, triangles, tetrahedra)."""
 
     def __init__(
         self,
@@ -459,7 +456,7 @@ class SimplicialComplex:
                 radius=radius,
             )
 
-        edges_list = list(zip(edge_u.tolist(), edge_v.tolist(), strict=False))
+        edges_list = list(zip(edge_u.tolist(), edge_v.tolist()))
         adj_bits = [0] * n
         for u, v in edges_list:
             adj_bits[u] |= 1 << v
@@ -617,10 +614,18 @@ class SimplicialComplex:
                     tets_arr = np.asarray(self._tetrahedra, dtype=np.int64)
                     tri_keys = (tris_arr[:, 0] * n_v + tris_arr[:, 1]) * n_v + tris_arr[:, 2]
                     face_keys = np.empty((n3, 4), dtype=np.int64)
-                    face_keys[:, 0] = (tets_arr[:, 0] * n_v + tets_arr[:, 1]) * n_v + tets_arr[:, 2]
-                    face_keys[:, 1] = (tets_arr[:, 0] * n_v + tets_arr[:, 1]) * n_v + tets_arr[:, 3]
-                    face_keys[:, 2] = (tets_arr[:, 0] * n_v + tets_arr[:, 2]) * n_v + tets_arr[:, 3]
-                    face_keys[:, 3] = (tets_arr[:, 1] * n_v + tets_arr[:, 2]) * n_v + tets_arr[:, 3]
+                    face_keys[:, 0] = (
+                        (tets_arr[:, 0] * n_v + tets_arr[:, 1]) * n_v + tets_arr[:, 2]
+                    )
+                    face_keys[:, 1] = (
+                        (tets_arr[:, 0] * n_v + tets_arr[:, 1]) * n_v + tets_arr[:, 3]
+                    )
+                    face_keys[:, 2] = (
+                        (tets_arr[:, 0] * n_v + tets_arr[:, 2]) * n_v + tets_arr[:, 3]
+                    )
+                    face_keys[:, 3] = (
+                        (tets_arr[:, 1] * n_v + tets_arr[:, 2]) * n_v + tets_arr[:, 3]
+                    )
                     indices = np.searchsorted(tri_keys, face_keys.ravel()).astype(np.intp)
                     data = np.empty(4 * n3, dtype=np.float64)
                     data[0::4] = -1.0
@@ -868,9 +873,7 @@ class QuantumHodgeLaplacian:
                 if n2 == 0 and (0 in self._evals_cache or n0 < n1):
                     evals0 = self._raw_eigenvalues(0)
                     rank1 = self._boundary_rank(1)
-                    pos_down = (
-                        evals0[n0 - rank1 :] if rank1 > 0 else np.zeros((0,), dtype=np.float64)
-                    )
+                    pos_down = evals0[n0 - rank1 :] if rank1 > 0 else np.zeros((0,), dtype=np.float64)
                     n_zeros = n1 - pos_down.shape[0]
                     if n_zeros >= 0:
                         evals = np.concatenate([np.zeros(n_zeros, dtype=np.float64), pos_down])
@@ -879,9 +882,7 @@ class QuantumHodgeLaplacian:
                 elif 0 < n2 < int(0.75 * n1) and n1 > 64:
                     evals0 = self._raw_eigenvalues(0)
                     rank1 = self._boundary_rank(1)
-                    pos_down = (
-                        evals0[n0 - rank1 :] if rank1 > 0 else np.zeros((0,), dtype=np.float64)
-                    )
+                    pos_down = evals0[n0 - rank1 :] if rank1 > 0 else np.zeros((0,), dtype=np.float64)
                     b2 = self._complex._boundary_sparse_ref(2)
                     up_gram = (b2.T @ b2).toarray()
                     ev_up = np.linalg.eigvalsh(up_gram)

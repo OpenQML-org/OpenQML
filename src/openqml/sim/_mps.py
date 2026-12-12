@@ -249,7 +249,7 @@ def _svd_gesdd(block: np.ndarray, *, recompute=None):
                 overwrite_a=True,
                 lapack_driver="gesdd",
             )
-        except np.linalg.LinAlgError:
+        except np.linalg.LinAlgError as exc:
             try:
                 fresh = recompute() if recompute is not None else block
                 return _SCIPY_SVD(
@@ -260,9 +260,7 @@ def _svd_gesdd(block: np.ndarray, *, recompute=None):
                     lapack_driver="gesvd",
                 )
             except Exception as inner_exc:
-                raise NumericalError(
-                    "Singular-value decomposition did not converge."
-                ) from inner_exc
+                raise NumericalError("Singular-value decomposition did not converge.") from inner_exc
     try:
         return np.linalg.svd(block, full_matrices=False)
     except np.linalg.LinAlgError as exc:
@@ -398,9 +396,7 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance, *, center_left: bool =
             tail = np.cumsum(np.square(singular[::-1]))
             total_weight = float(tail[-1]) if tail.size > 0 else 0.0
             if not math.isfinite(total_weight) or total_weight <= 0.0:
-                raise NumericalError(
-                    "MPS SVD singular values collapsed to non-finite or zero norm."
-                )
+                raise NumericalError("MPS SVD singular values collapsed to non-finite or zero norm.")
             drop = (
                 0
                 if tolerance is None

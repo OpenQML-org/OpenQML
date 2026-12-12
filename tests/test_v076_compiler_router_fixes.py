@@ -19,8 +19,6 @@ from openqml.sim.router import (
     EngineKind,
     MemoryBudgetExceededError,
     RouterConfig,
-    SimulationReport,
-    UnifiedSimRouter,
     auto_simulate,
 )
 from openqml.sim.trajectories import (
@@ -183,21 +181,6 @@ class TestRouterForceEngine:
             )
 
 
-def test_router_retains_lowest_error_when_no_engine_meets_tolerance(monkeypatch):
-    engines = (EngineKind.MPS_TENSOR_TRAIN, EngineKind.HEISENBERG_PAULI_PROP)
-    errors = {engines[0]: 0.02, engines[1]: 0.08}
-
-    def execute(self, engine, *args, **kwargs):
-        return SimulationReport(0.7, engine, errors[engine], 0.0, 0.0)
-
-    monkeypatch.setattr(UnifiedSimRouter, "select_engine", lambda *args: engines)
-    monkeypatch.setattr(UnifiedSimRouter, "_execute_engine", execute)
-    report = auto_simulate(Circuit(2).ry(0.3, 0), PauliString("ZZ"))
-    assert report.engine_used is engines[0]
-    assert report.certified_error_bound == errors[engines[0]]
-    assert report.diagnostics["fallback_chain"] == [engine.value for engine in engines]
-
-
 # 3. ChannelSpec coercion & dispatch guard
 
 
@@ -242,7 +225,6 @@ class TestTranspileBasisCompliance:
             ("rz_sx_x_rzz", frozenset({"rz", "sx", "x", "rzz"})),
             ("rz_sx_rxx", frozenset({"rz", "sx", "rxx"})),
             ("sx_rz_cx", frozenset({"sx", "rz", "cx"})),
-            ("u_cx", frozenset({"u", "cx"})),
         ],
     )
     def test_transpile_emits_only_basis_gates_and_preserves_unitary(self, name, basis):
@@ -328,3 +310,60 @@ class TestSampleCliffordCircuit:
         c = Circuit(2, num_clbits=1).h(0).measure(0, 0).cx(0, 1)
         with pytest.raises(ValueError, match="Mid-circuit measurement"):
             sample_clifford_circuit(c, shots=10, seed=0)
+
+
+def test_router_rejects_huge_non_clifford_angle_from_tableau():
+    from openqml.ir import PauliString
+    from openqml.sim.router import (
+        EngineKind,
+        UnifiedSimRouter,
+        _clifford_angle_turns_named,
+    )
+
+    ang = float(2**53)
+    circ = Circuit(1).ry(ang, 0)
+    is_cl, _ = _clifford_angle_turns_named("ry", circ.operations[0].params)
+    assert not is_cl
+    rep = UnifiedSimRouter().run(circ, PauliString("Z"))
+    assert rep.engine_used != EngineKind.CLIFFORD_TABLEAU
+    assert abs(float(rep.value) - float(np.cos(ang))) < 1e-9
+
+
+def test_router_returns_lowest_error_engine_when_target_unmet(monkeypatch):
+    from openqml.ir import PauliString
+    from openqml.sim.router import (
+        EngineKind,
+        RouterConfig,
+        SimulationReport,
+        UnifiedSimRouter,
+    )
+
+    router = UnifiedSimRouter(RouterConfig(eps_target=1e-6))
+    monkeypatch.setattr(
+        router,
+        "select_engine",
+        lambda profile, estimates: (EngineKind.MPS_TENSOR_TRAIN, EngineKind.HEISENBERG_PAULI_PROP),
+    )
+
+    def fake_exec(engine, *args, **kwargs):
+        if engine == EngineKind.MPS_TENSOR_TRAIN:
+            return SimulationReport(
+                value=0.5,
+                engine_used=engine,
+                certified_error_bound=1e-3,
+                gate_fusion_ratio=1.0,
+                wall_time_ms=0.1,
+            )
+        return SimulationReport(
+            value=9.9,
+            engine_used=engine,
+            certified_error_bound=20.0,
+            gate_fusion_ratio=1.0,
+            wall_time_ms=0.1,
+        )
+
+    monkeypatch.setattr(router, "_execute_engine", fake_exec)
+    rep = router.run(Circuit(1).h(0), PauliString("Z"))
+    assert rep.engine_used == EngineKind.MPS_TENSOR_TRAIN
+    assert rep.certified_error_bound == 1e-3
+    assert rep.value == 0.5

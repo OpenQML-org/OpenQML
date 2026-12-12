@@ -130,7 +130,18 @@ def test_self_healing_ansatz_nonlinear_parameter_expressions():
 
 
 def test_zx_clifford_simplify_preserves_graph_like_and_extracts_unitary():
-    c = oq.Circuit(2).cx(0, 1).cx(0, 1).h(0).cx(0, 1).cx(1, 0).tdg(0).cx(1, 0).cx(1, 0).cz(0, 1)
+    c = (
+        oq.Circuit(2)
+        .cx(0, 1)
+        .cx(0, 1)
+        .h(0)
+        .cx(0, 1)
+        .cx(1, 0)
+        .tdg(0)
+        .cx(1, 0)
+        .cx(1, 0)
+        .cz(0, 1)
+    )
     g = ZXGraph.from_circuit(c)
     g.clifford_simplify()
 

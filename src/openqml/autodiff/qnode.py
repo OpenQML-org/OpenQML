@@ -303,6 +303,7 @@ class CrossFrameworkQNode:
         mapping = self._binding(th)
         name_to_idx = {name: i for i, name in enumerate(self.param_names)}
         grad = np.zeros(self.n_params, dtype=np.float64)
+        ops = self.circuit.operations
         base_bound = self.circuit.bind(mapping)
 
         def _eval_bound(c_bound: Circuit) -> np.ndarray:
@@ -344,9 +345,9 @@ class CrossFrameworkQNode:
                 loop_blocks.add(path + (0,))
             if not op.params:
                 continue
-            if any(isinstance(pr, Expression) and pr.parameters for pr in op.params) and any(
-                path[:i] in loop_blocks for i in range(2, len(path), 2)
-            ):
+            if any(
+                isinstance(pr, Expression) and pr.parameters for pr in op.params
+            ) and any(path[:i] in loop_blocks for i in range(2, len(path), 2)):
                 raise ValidationError(
                     "Parameter shifts inside runtime loops can shift a gate multiple times. "
                     "Use native Torch/JAX differentiation for feedback loops."
@@ -548,8 +549,7 @@ class CrossFrameworkQNode:
                     th = th.reshape(1)
                 elif th.shape[-1] != self.n_params:
                     raise ValidationError(
-                        f"Expected trailing dimension {self.n_params} parameters, got shape "
-                        f"{th.shape}."
+                        f"Expected trailing dimension {self.n_params} parameters, got shape {th.shape}."
                     )
                 out_dtype = th.dtype
                 compute_dtype = (

@@ -90,7 +90,9 @@ def _validate_binary_batch(batch: object, length: int, name: str) -> np.ndarray:
     if arr.ndim != 2:
         raise ValidationError(f"{name} must be a 2D array; got ndim={arr.ndim}.")
     if arr.shape[1] != length:
-        raise ValidationError(f"{name} must have {length} columns; got shape={arr.shape}.")
+        raise ValidationError(
+            f"{name} must have {length} columns; got shape={arr.shape}."
+        )
     if arr.dtype == np.bool_:
         return arr.astype(np.uint8, copy=True)
     if not np.issubdtype(arr.dtype, np.integer):

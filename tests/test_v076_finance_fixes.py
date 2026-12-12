@@ -249,21 +249,13 @@ def test_iqae_cvar_edge_cases_constant_and_tiny_tail():
 
 def test_heston_c2_cumulant_and_small_kappa_taylor_continuity():
     import math
-
     from openqml.finance.quantum_greeks import QuantumHestonPricer
 
     pricer = QuantumHestonPricer(num_qubits=8, cos_terms=128, seed=42)
     for kap in (0.2, 0.05, 0.01, 1e-4, 1e-6):
         res = pricer.price(
-            spot=100.0,
-            strike=100.0,
-            maturity=2.0,
-            rate=0.03,
-            v0=0.04,
-            kappa=kap,
-            theta=0.04,
-            xi=0.5,
-            rho=-0.7,
+            spot=100.0, strike=100.0, maturity=2.0, rate=0.03,
+            v0=0.04, kappa=kap, theta=0.04, xi=0.5, rho=-0.7,
         )
         assert math.isfinite(res.price)
         assert math.isfinite(res.heston_analytical_price)
@@ -272,15 +264,8 @@ def test_heston_c2_cumulant_and_small_kappa_taylor_continuity():
     asym = {}
     for kap in (0.2, 1e-3, 5e-4, 1e-4, 1e-6):
         res = pricer.price(
-            spot=100.0,
-            strike=100.0,
-            maturity=2.0,
-            rate=0.03,
-            v0=0.09,
-            kappa=kap,
-            theta=0.02,
-            xi=0.5,
-            rho=-0.7,
+            spot=100.0, strike=100.0, maturity=2.0, rate=0.03,
+            v0=0.09, kappa=kap, theta=0.02, xi=0.5, rho=-0.7,
         )
         assert math.isfinite(res.heston_analytical_price)
         assert res.price_interval[0] <= res.heston_analytical_price <= res.price_interval[1]
@@ -294,13 +279,8 @@ def test_american_call_zero_dividend_no_early_exercise_premium():
 
     solver = AmericanBarrierPDESolver(n_space=100, n_time=100)
     res = solver.price_american(
-        spot=100.0,
-        strike=100.0,
-        rate=0.05,
-        sigma=0.02,
-        maturity=5.0,
-        dividend=0.0,
-        option_type="call",
+        spot=100.0, strike=100.0, rate=0.05, sigma=0.02,
+        maturity=5.0, dividend=0.0, option_type="call",
     )
     assert abs(res.price - res.european_price) < 0.05
     assert abs(res.early_exercise_premium) < 0.05
@@ -309,29 +289,18 @@ def test_american_call_zero_dividend_no_early_exercise_premium():
 def test_optimal_execution_convexity_and_nonnegative_schedule():
     import numpy as np
     import pytest
-
     from openqml.errors import ValidationError
     from openqml.finance.quantum_portfolio import QuantumOptimalExecutionPlanner
 
     with pytest.raises(ValidationError, match="convexity"):
         QuantumOptimalExecutionPlanner(
-            total_shares=10000.0,
-            num_slices=5,
-            horizon=5.0,
-            volatility=0.02,
-            permanent_impact=0.01,
-            temporary_impact=0.001,
-            risk_aversion=1e-6,
+            total_shares=10000.0, num_slices=5, horizon=5.0,
+            volatility=0.02, permanent_impact=0.01, temporary_impact=0.001, risk_aversion=1e-6,
         )
 
     planner = QuantumOptimalExecutionPlanner(
-        total_shares=10000.0,
-        num_slices=5,
-        horizon=5.0,
-        volatility=0.02,
-        permanent_impact=0.001,
-        temporary_impact=0.002,
-        risk_aversion=1e-6,
+        total_shares=10000.0, num_slices=5, horizon=5.0,
+        volatility=0.02, permanent_impact=0.001, temporary_impact=0.002, risk_aversion=1e-6,
     )
     res = planner.solve()
     assert np.all(res.trade_schedule >= -1e-12)
@@ -341,22 +310,13 @@ def test_optimal_execution_convexity_and_nonnegative_schedule():
 
 def test_sabr_implied_vol_positive_and_cancellation_free():
     import math
-
     from openqml.finance.quantum_greeks import QuantumSABRPricer
 
     for kwargs in (
         dict(forward=100.0, strike=100.0, maturity=15.0, alpha=0.5, beta=0.5, rho=-0.95, nu=2.0),
         dict(forward=100.0, strike=80.0, maturity=10.0, alpha=0.5, beta=0.5, rho=-0.95, nu=2.0),
         dict(forward=100.0, strike=250.0, maturity=5.0, alpha=0.4, beta=0.5, rho=-0.9, nu=1.5),
-        dict(
-            forward=100.0,
-            strike=100.00001,
-            maturity=1.0,
-            alpha=0.5,
-            beta=1.0,
-            rho=-0.999999999999,
-            nu=0.5,
-        ),
+        dict(forward=100.0, strike=100.00001, maturity=1.0, alpha=0.5, beta=1.0, rho=-0.999999999999, nu=0.5),
     ):
         iv = QuantumSABRPricer.sabr_implied_vol(**kwargs)
         assert iv > 0.0 and math.isfinite(iv)
@@ -364,10 +324,8 @@ def test_sabr_implied_vol_positive_and_cancellation_free():
 
 def test_yield_curve_nss_high_yield_and_inverted():
     import math
-
     import numpy as np
     import pytest
-
     from openqml.errors import ValidationError
     from openqml.finance.dropin import YieldCurveTermStructureEngine
 
@@ -386,7 +344,6 @@ def test_yield_curve_nss_high_yield_and_inverted():
 def test_black_litterman_method_validation_and_dispatch():
     import numpy as np
     import pytest
-
     from openqml.errors import ValidationError
     from openqml.finance.quantum_portfolio import QuantumBlackLittermanAllocator
 
@@ -405,27 +362,16 @@ def test_black_litterman_method_validation_and_dispatch():
 
 def test_vasicek_jamshidian_kappa_zero_and_bilateral_cva_survival():
     import math
-
     from openqml.finance.credit_risk import HestonCOSParams, QuantumCVAEngine
     from openqml.finance.quantum_greeks import QuantumVasicekBondPricer
 
     p0, p0t, p0s, sig0 = QuantumVasicekBondPricer.jamshidian_analytical(
-        r0=0.04,
-        kappa=0.0,
-        theta=0.05,
-        sigma=0.01,
-        option_maturity=1.0,
-        bond_maturity=5.0,
-        strike=0.80,
+        r0=0.04, kappa=0.0, theta=0.05, sigma=0.01,
+        option_maturity=1.0, bond_maturity=5.0, strike=0.80,
     )
     pe, _, _, sige = QuantumVasicekBondPricer.jamshidian_analytical(
-        r0=0.04,
-        kappa=1e-7,
-        theta=0.05,
-        sigma=0.01,
-        option_maturity=1.0,
-        bond_maturity=5.0,
-        strike=0.80,
+        r0=0.04, kappa=1e-7, theta=0.05, sigma=0.01,
+        option_maturity=1.0, bond_maturity=5.0, strike=0.80,
     )
     assert math.isfinite(p0) and abs(p0 - pe) < 1e-5 and abs(sig0 - sige) < 1e-5
     assert p0t > p0s > 0.0

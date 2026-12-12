@@ -255,9 +255,8 @@ def _validate_density_matrix(rho: Any) -> np.ndarray:
             raise ValidationError("Density matrix eigendecomposition failed.") from exc
         if float(evals[0]) < -_PSD_TOL:
             raise ValidationError(
-                f"Density matrix must be positive semidefinite; minimum eigenvalue is "
-                f"{evals[0]:.3e}."
-            ) from None
+                f"Density matrix must be positive semidefinite; minimum eigenvalue is {evals[0]:.3e}."
+            )
     return herm / tr
 
 
@@ -1013,7 +1012,9 @@ class QuantumInformationBottleneck:
             else:
                 rho_avg += p_x * arr
                 evals = np.linalg.eigvalsh(arr)
-                vn_x, _, _ = _entropy_from_probabilities(np.clip(evals, 0.0, None), self.log_base)
+                vn_x, _, _ = _entropy_from_probabilities(
+                    np.clip(evals, 0.0, None), self.log_base
+                )
                 cond_entropy += float(p_x) * vn_x
 
         rho_avg = 0.5 * (rho_avg + rho_avg.conj().T)
@@ -1345,9 +1346,7 @@ class QuantumInformationBottleneck:
                         hi = min(k, avail)
                         vecs_delta = evecs_d[:, prev_k:hi]
                         vals_delta = evals_d[prev_k:hi]
-                        unnorm_rhos[a] += (
-                            vecs_delta * vals_delta[np.newaxis, :]
-                        ) @ vecs_delta.conj().T
+                        unnorm_rhos[a] += (vecs_delta * vals_delta[np.newaxis, :]) @ vecs_delta.conj().T
 
                     w_k = float(cum_weights_list[a][k - 1])
                     if w_k <= _PROB_TOL:
@@ -1358,7 +1357,9 @@ class QuantumInformationBottleneck:
                     else:
                         rho_avg_k += (p_x / w_k) * unnorm_rhos[a]
                         fid = float(np.clip(w_k, 0.0, 1.0))
-                        vn_k, _, _ = _entropy_from_probabilities(evals_d[:k] / w_k, self.log_base)
+                        vn_k, _, _ = _entropy_from_probabilities(
+                            evals_d[:k] / w_k, self.log_base
+                        )
                     mean_fid += p_x * fid
                     mean_ent += p_x * vn_k
 

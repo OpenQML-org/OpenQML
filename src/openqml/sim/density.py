@@ -133,12 +133,7 @@ def _superop_1q_channel_np(name, p_val):
     if name == "amplitude_damping":
         s = math.sqrt(max(0.0, 1.0 - p_val))
         return np.array(
-            [
-                [1.0, 0.0, 0.0, p_val],
-                [0.0, s, 0.0, 0.0],
-                [0.0, 0.0, s, 0.0],
-                [0.0, 0.0, 0.0, 1.0 - p_val],
-            ],
+            [[1.0, 0.0, 0.0, p_val], [0.0, s, 0.0, 0.0], [0.0, 0.0, s, 0.0], [0.0, 0.0, 0.0, 1.0 - p_val]],
             dtype=np.complex128,
         )
     if name == "phase_damping":
@@ -150,12 +145,7 @@ def _superop_1q_channel_np(name, p_val):
     if name == "bit_flip":
         a = 1.0 - p_val
         return np.array(
-            [
-                [a, 0.0, 0.0, p_val],
-                [0.0, a, p_val, 0.0],
-                [0.0, p_val, a, 0.0],
-                [p_val, 0.0, 0.0, a],
-            ],
+            [[a, 0.0, 0.0, p_val], [0.0, a, p_val, 0.0], [0.0, p_val, a, 0.0], [p_val, 0.0, 0.0, a]],
             dtype=np.complex128,
         )
     if name == "phase_flip":
@@ -316,12 +306,7 @@ def _apply_superop_1q_1d(rho, superop, q, n, scratch=None):
 
 def _apply_superop_1q_numpy(rho, superop, q, n, *, inplace=False, scratch=None):
     """Apply a 4x4 superoperator to a NumPy complex128 density array (1D or batched)."""
-    if (
-        inplace
-        and rho.flags.writeable
-        and rho.flags.c_contiguous
-        and rho.dtype == np.dtype("complex128")
-    ):
+    if inplace and rho.flags.writeable and rho.flags.c_contiguous and rho.dtype == np.dtype("complex128"):
         out = rho
     else:
         out = np.array(rho, dtype=np.complex128, copy=True, order="C")
@@ -428,11 +413,7 @@ def _apply_unitary_2q_1d(rho, u_mat, q0, q1, n, scratch=None):
         if left == 1:
             np.matmul(u, rho.reshape(4, right * dim), out=tmp.reshape(4, right * dim))
         else:
-            np.matmul(
-                u[None, :, :],
-                rho.reshape(left, 4, right * dim),
-                out=tmp.reshape(left, 4, right * dim),
-            )
+            np.matmul(u[None, :, :], rho.reshape(left, 4, right * dim), out=tmp.reshape(left, 4, right * dim))
         if right == 1:
             np.matmul(
                 tmp.reshape(dim * left, 4),
@@ -440,11 +421,7 @@ def _apply_unitary_2q_1d(rho, u_mat, q0, q1, n, scratch=None):
                 out=rho.reshape(dim * left, 4),
             )
         else:
-            np.matmul(
-                uc[None, :, :],
-                tmp.reshape(dim * left, 4, right),
-                out=rho.reshape(dim * left, 4, right),
-            )
+            np.matmul(uc[None, :, :], tmp.reshape(dim * left, 4, right), out=rho.reshape(dim * left, 4, right))
         return rho
 
     n_elems = left * mid * right * dim
@@ -488,12 +465,7 @@ def _apply_unitary_2q_1d(rho, u_mat, q0, q1, n, scratch=None):
 
 def _apply_unitary_2q_numpy(rho, name, u_mat, qubits, n, *, inplace=False, scratch=None):
     """Apply a 2-qubit unitary gate to a NumPy complex128 density array."""
-    if (
-        inplace
-        and rho.flags.writeable
-        and rho.flags.c_contiguous
-        and rho.dtype == np.dtype("complex128")
-    ):
+    if inplace and rho.flags.writeable and rho.flags.c_contiguous and rho.dtype == np.dtype("complex128"):
         out = rho
     else:
         out = np.array(rho, dtype=np.complex128, copy=True, order="C")
@@ -580,7 +552,9 @@ def _conjugate(rho, matrix, qubits, n, ops):
                 rho, _superop_1q_unitary_np(matrix), qubits[0], n, inplace=False
             )
         if len(qubits) == 2:
-            return _apply_unitary_2q_numpy(rho, None, matrix, qubits, n, inplace=False)
+            return _apply_unitary_2q_numpy(
+                rho, None, matrix, qubits, n, inplace=False
+            )
     left = _apply_matrix(rho, matrix, qubits, 2 * n, ops)
     return _apply_matrix(left, ops.conj(matrix), tuple(q + n for q in qubits), 2 * n, ops)
 
@@ -599,7 +573,10 @@ _PAULI_1Q = (
     np.array([[1, 0], [0, -1]], dtype=np.complex128),
 )
 _PAULI_2Q_NON_ID = tuple(
-    np.kron(_PAULI_1Q[a], _PAULI_1Q[b]) for a in range(4) for b in range(4) if (a != 0 or b != 0)
+    np.kron(_PAULI_1Q[a], _PAULI_1Q[b])
+    for a in range(4)
+    for b in range(4)
+    if (a != 0 or b != 0)
 )
 
 
@@ -680,9 +657,7 @@ def _match_gad_1q_kraus(kraus):
 
 
 def state_fidelity_batch(states, rho):
-    """Compute <psi_b | rho | psi_b> for a batch of statevectors (B, D) and density
-    matrix (D, D).
-    """
+    """Compute <psi_b | rho | psi_b> for a batch of statevectors (B, D) and density matrix (D, D)."""
     s_arr = np.ascontiguousarray(states, dtype=np.complex128)
     r_arr = np.ascontiguousarray(rho, dtype=np.complex128)
     if (
@@ -936,7 +911,9 @@ def _evolve_steps(circuit, states, bindings, ops, records, *, scratch=None):
             if superop is not None:
                 pending_1q[q] = None
                 states = {
-                    key: _apply_superop_1q_numpy(rho, superop, q, n, inplace=True, scratch=scratch)
+                    key: _apply_superop_1q_numpy(
+                        rho, superop, q, n, inplace=True, scratch=scratch
+                    )
                     for key, rho in states.items()
                 }
 
@@ -1386,7 +1363,9 @@ def density_matrix(
         device = get_backend(backend)
         if type(device) is AdaptiveBackend:
             inferred = "numpy"
-            for candidate in (() if like is None else (like,)) + tuple((bindings or {}).values()):
+            for candidate in (() if like is None else (like,)) + tuple(
+                (bindings or {}).values()
+            ):
                 cand_backend = _array_backend(candidate)
                 if cand_backend != "numpy":
                     if inferred != "numpy" and inferred != cand_backend:
@@ -1569,11 +1548,7 @@ def diagonal_expectation(rho, diag_observable):
     """Compute Tr(diag(d) @ rho) in O(2^n) directly from the real diagonal of rho."""
     diag_rho = np.diagonal(rho, axis1=-2, axis2=-1).real
     obs = np.asarray(diag_observable, dtype=np.float64)
-    return (
-        np.einsum("...i,i->...", diag_rho, obs)
-        if diag_rho.ndim > 1
-        else float(np.dot(diag_rho, obs))
-    )
+    return np.einsum("...i,i->...", diag_rho, obs) if diag_rho.ndim > 1 else float(np.dot(diag_rho, obs))
 
 
 def _density_pauli_expectation(rho, paulis, num_qubits, ops):

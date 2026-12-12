@@ -5,13 +5,13 @@ They describe a compiled workload, not advertised hardware peak throughput.
 Predictions and observed wall times are deliberately separate.
 """
 
-import hashlib
-import math
-import time
 from bisect import bisect_right
 from collections import Counter, OrderedDict, deque
 from dataclasses import asdict, dataclass
+import hashlib
+import math
 from threading import RLock
+import time
 
 from ..errors import ResourceError, ValidationError
 from ..ir.core import Circuit, integer

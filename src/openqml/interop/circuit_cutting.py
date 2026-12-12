@@ -1080,7 +1080,8 @@ def _balanced_bisection_masks(n: int) -> np.ndarray:
     if n % 2 == 0:
         # Fix qubit 0 in s0 to break complement symmetry without changing the minimum
         masks = [
-            1 | sum(1 << q for q in comb) for comb in itertools.combinations(range(1, n), half - 1)
+            1 | sum(1 << q for q in comb)
+            for comb in itertools.combinations(range(1, n), half - 1)
         ]
     else:
         masks = [sum(1 << q for q in comb) for comb in itertools.combinations(range(n), half)]
@@ -1448,7 +1449,9 @@ class CircuitCutter:
             part_num_qubits=tuple(len(qt) for qt in qubit_partitions),
             part_final_qubits=tuple(part_final_qubits),
             part_params=tuple(frozenset(ps) for ps in part_params_list),
-            part_segments=tuple(tuple(tuple(seg) for seg in segs) for segs in part_segments_list),
+            part_segments=tuple(
+                tuple(tuple(seg) for seg in segs) for segs in part_segments_list
+            ),
             part_cut_slots=tuple(tuple(slots) for slots in part_slots_list),
             cut_weights=cut_weights,
         )
@@ -1487,9 +1490,7 @@ class CircuitCutter:
         elif cut_plan.method == "gate":
             expectation_val = self._reconstruct_gate(cut_plan, pauli_terms, bindings)
             num_terms = (
-                len(cut_plan.coeffs)
-                if cut_plan._gate_plan is not None
-                else len(cut_plan._gate_terms)
+                len(cut_plan.coeffs) if cut_plan._gate_plan is not None else len(cut_plan._gate_terms)
             )
         else:
             raise ValidationError(f"Unknown cut_plan method: {cut_plan.method!r}.")
@@ -1574,7 +1575,9 @@ class CircuitCutter:
             req_params = base_circ.parameters
             sub_bindings = {k: bound_all[k] for k in req_params if k in bound_all}
             if set(sub_bindings) != set(req_params):
-                raise ValidationError(f"Expected exactly these parameter bindings: {req_params}.")
+                raise ValidationError(
+                    f"Expected exactly these parameter bindings: {req_params}."
+                )
 
             # Build (4^k_in, 2^n_local) minimal prep state batch
             states = np.zeros((1, 1 << n_local), dtype=np.complex128)
@@ -1657,18 +1660,18 @@ class CircuitCutter:
         # Contract partition QPD tensors for every active Pauli term
         total_expectation = 0.0
         if num_cuts == 0:
-            for (_word, term_coeff), row_bases in zip(active_terms, term_part_base, strict=False):
+            for (word, term_coeff), row_bases in zip(active_terms, term_part_base, strict=False):
                 prod_val = 1.0
                 for p_id in range(num_parts):
                     prod_val *= float(part_tensors[p_id][row_bases[p_id]])
                 total_expectation += term_coeff * prod_val
         elif num_parts == 2:
-            for (_word, term_coeff), row_bases in zip(active_terms, term_part_base, strict=False):
+            for (word, term_coeff), row_bases in zip(active_terms, term_part_base, strict=False):
                 t0 = part_tensors[0][row_bases[0]].ravel()
                 t1 = part_tensors[1][row_bases[1]].ravel()
                 total_expectation += term_coeff * float(np.dot(t0, t1))
         else:
-            for (_word, term_coeff), row_bases in zip(active_terms, term_part_base, strict=False):
+            for (word, term_coeff), row_bases in zip(active_terms, term_part_base, strict=False):
                 scalar_factor = 1.0
                 einsum_args: list[Any] = []
                 for p_id in range(num_parts):

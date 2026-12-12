@@ -6,8 +6,7 @@ from numbers import Integral, Real
 
 from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir.core import CHANNEL_GATES, GATES, Circuit, ClassicalCondition, Operation
-from ...ir.parameters import Expression, _postorder, expression
-from ...ir.parameters import Parameter as IRParameter
+from ...ir.parameters import Expression, Parameter as IRParameter, _postorder, expression
 from ._common import bound_for_export, dependency, numeric, reverse_local_basis, sympy_expression
 
 _HALF_PI_EXPR = Expression(constant=math.pi / 2)
@@ -109,9 +108,7 @@ def _qiskit_tables():
     ParameterExpression = getattr(circuit_mod, "ParameterExpression", ())
     ParameterVectorElement = getattr(circuit_mod, "ParameterVectorElement", Parameter)
     CircuitInstruction = getattr(circuit_mod, "CircuitInstruction", None)
-    from_standard = (
-        getattr(CircuitInstruction, "from_standard", None) if CircuitInstruction else None
-    )
+    from_standard = getattr(CircuitInstruction, "from_standard", None) if CircuitInstruction else None
 
     fast_import = {}
     fast_std_names = {}
@@ -1124,11 +1121,7 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
     from_standard = tables["from_standard"]
     data_obj = getattr(native, "_data", None)
     data_append = getattr(data_obj, "append", None) if data_obj is not None else None
-    fast_append = (
-        data_append
-        if (data_append is not None and from_standard is not None)
-        else getattr(native, "_append", None)
-    )
+    fast_append = data_append if (data_append is not None and from_standard is not None) else getattr(native, "_append", None)
     if CircuitInstruction is None:
         fast_append = None
 
@@ -1194,7 +1187,9 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
                         fast_append(CircuitInstruction(gate, (qbits[oq[0]], qbits[oq[1]]), ()))
                     else:
                         fast_append(
-                            CircuitInstruction(gate, (qbits[oq[0]], qbits[oq[1]], qbits[oq[2]]), ())
+                            CircuitInstruction(
+                                gate, (qbits[oq[0]], qbits[oq[1]], qbits[oq[2]]), ()
+                            )
                         )
                 continue
             gate_cls = param_gates.get(op_name)
@@ -1208,7 +1203,9 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
                     else:
                         fast_append(CircuitInstruction(inst, (qbits[oq[0]], qbits[oq[1]]), ()))
                 else:
-                    inst = gate_cls(angle(op_params[0]), angle(op_params[1]), angle(op_params[2]))
+                    inst = gate_cls(
+                        angle(op_params[0]), angle(op_params[1]), angle(op_params[2])
+                    )
                     fast_append(CircuitInstruction(inst, (qbits[oq[0]],), ()))
                 continue
             if op_name == "barrier":
@@ -1275,7 +1272,9 @@ def to_qiskit(circuit: Circuit, bindings=None, *, _symbols=None):
     return native
 
 
-def _condition(value, native, location, *, max_depth=64, max_operations=100_000, _clbit_index=None):
+def _condition(
+    value, native, location, *, max_depth=64, max_operations=100_000, _clbit_index=None
+):
     from qiskit.circuit import CircuitError, Clbit
 
     clbit_index = _clbit_index

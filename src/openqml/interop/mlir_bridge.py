@@ -162,7 +162,9 @@ _QASM3_DIRECT_GATES = frozenset(
         "barrier",
     }
 )
-_QASM3_GATE_NAME_MAP: dict[str, str] = {g: ("U" if g == "u" else g) for g in _QASM3_DIRECT_GATES}
+_QASM3_GATE_NAME_MAP: dict[str, str] = {
+    g: ("U" if g == "u" else g) for g in _QASM3_DIRECT_GATES
+}
 
 _OBJECT_NEW = object.__new__
 
@@ -459,15 +461,13 @@ class HybridSSAGraph:
         if n_in == 1:
             if inps[0] not in defined:
                 raise ValidationError(
-                    f"SSA use-before-def violation in op {node.op!r}: input {inps[0]!r} is "
-                    f"undefined."
+                    f"SSA use-before-def violation in op {node.op!r}: input {inps[0]!r} is undefined."
                 )
         elif n_in:
             for inp in inps:
                 if inp not in defined:
                     raise ValidationError(
-                        f"SSA use-before-def violation in op {node.op!r}: input {inp!r} is "
-                        f"undefined."
+                        f"SSA use-before-def violation in op {node.op!r}: input {inp!r} is undefined."
                     )
         outs = node.outputs
         idx = len(self.nodes)
@@ -991,10 +991,7 @@ def lower_to_ssa(
         producer[next_q] = q_counter
         current_q = next_q
 
-    if (
-        gp_params
-        or abs(float(gp.constant if (gp.op is None and not gp.terms) else gp.evaluate({}))) > 0.0
-    ):
+    if gp_params or abs(float(gp.constant if (gp.op is None and not gp.terms) else gp.evaluate({}))) > 0.0:
         q_counter += 1
         next_q = f"q{q_counter}"
         append_node(
@@ -1170,7 +1167,9 @@ def ssa_dead_code_eliminate(graph: HybridSSAGraph) -> HybridSSAGraph:
         if len(outs) == 1:
             out0 = outs[0]
             if out0 in defined:
-                raise ValidationError(f"SSA duplicate definition for {out0!r} in op {node.op!r}.")
+                raise ValidationError(
+                    f"SSA duplicate definition for {out0!r} in op {node.op!r}."
+                )
             add_def(out0)
             producer[out0] = idx
         else:
@@ -1407,12 +1406,16 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
         if len(outs) == 1:
             out0 = outs[0]
             if out0 in defined:
-                raise ValidationError(f"SSA duplicate definition for {out0!r} in op {n.op!r}.")
+                raise ValidationError(
+                    f"SSA duplicate definition for {out0!r} in op {n.op!r}."
+                )
             add_def(out0)
         else:
             for out in outs:
                 if out in defined:
-                    raise ValidationError(f"SSA duplicate definition for {out!r} in op {n.op!r}.")
+                    raise ValidationError(
+                        f"SSA duplicate definition for {out!r} in op {n.op!r}."
+                    )
                 add_def(out)
 
         op = n.op
@@ -1455,8 +1458,7 @@ def ssa_to_openqasm3(graph: HybridSSAGraph) -> str:
                                     if first_conv_err is None:
                                         first_conv_err = conversion_error(
                                             "UNBOUND_SSA_PARAM",
-                                            f"Quantum parameter {pname!r} is not a declared "
-                                            f"graph input.",
+                                            f"Quantum parameter {pname!r} is not a declared graph input.",
                                         )
                                 elif pname not in seen_params:
                                     seen_params.add(pname)

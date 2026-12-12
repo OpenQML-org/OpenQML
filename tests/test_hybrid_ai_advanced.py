@@ -13,8 +13,8 @@ import pytest
 torch = pytest.importorskip("torch")
 nn = torch.nn
 
-from openqml.qml.ecosystem import _apply_butterfly_orthogonal  # noqa: E402
-from openqml.qml.ecosystem_advanced import (  # noqa: E402
+from openqml.qml.ecosystem import _apply_butterfly_orthogonal
+from openqml.qml.ecosystem_advanced import (
     MPOQuantizedLoRALinear,
     QuantumButterflyMoE,
     QuantumSpectralReport,
@@ -24,7 +24,7 @@ from openqml.qml.ecosystem_advanced import (  # noqa: E402
     dequantize_nf4_blockwise,
     quantize_nf4_blockwise,
 )
-from openqml.qml.ecosystem_sequence import TorchUnitarySpectralSSM  # noqa: E402
+from openqml.qml.ecosystem_sequence import TorchUnitarySpectralSSM
 
 
 def test_lazy_import_does_not_load_torch() -> None:
@@ -325,7 +325,6 @@ def test_quantum_butterfly_moe_zero_batch_returns_finite_aux_loss() -> None:
 def test_meta_device_forward_and_analyze_hybrid_model() -> None:
     torch = pytest.importorskip("torch")
     import torch.nn as nn
-
     from openqml.qml.ecosystem_advanced import (
         MPOQuantizedLoRALinear,
         QuantumButterflyMoE,
@@ -399,7 +398,6 @@ def test_quantize_rejects_nan_inf_and_complex() -> None:
 def test_mpo_quantized_lora_tracks_dynamic_dtype_mutation() -> None:
     torch = pytest.importorskip("torch")
     import torch.nn as nn
-
     from openqml.qml.ecosystem_advanced import MPOQuantizedLoRALinear
 
     base = nn.Linear(32, 32, bias=True)

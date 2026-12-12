@@ -1689,7 +1689,9 @@ def _build_routing_dag(circuit: Circuit) -> _RoutingDAG:
         nq = len(qubits)
         name = op.name
         if nq > 2 and name != "barrier":
-            raise ValidationError(f"Routing expects <= 2-qubit gates, got {name} on {qubits}.")
+            raise ValidationError(
+                f"Routing expects <= 2-qubit gates, got {name} on {qubits}."
+            )
         is_2q = nq == 2 and name != "barrier"
         if is_2q:
             op_kind[i] = 1
@@ -1697,7 +1699,11 @@ def _build_routing_dag(circuit: Circuit) -> _RoutingDAG:
             op_q1[i] = qubits[1]
             has_2q = True
 
-        is_classical = bool(op.clbits) or op.condition is not None or name in _CLASSICAL_SERIAL_OPS
+        is_classical = (
+            bool(op.clbits)
+            or op.condition is not None
+            or name in _CLASSICAL_SERIAL_OPS
+        )
 
         if nq == 1 and not is_classical:
             q0 = qubits[0]
@@ -2085,9 +2091,7 @@ def _lightsabre_route_dag(
                             for ox in ep2:
                                 if ox != e1:
                                     de += row_e1[ox] - row_e2[ox]
-                        h_val = (base_front_sum + df) * inv_n_front + (
-                            base_ext_sum + de
-                        ) * inv_n_ext
+                        h_val = (base_front_sum + df) * inv_n_front + (base_ext_sum + de) * inv_n_ext
                     else:
                         h_val = (base_front_sum + df) * inv_n_front
 
@@ -2127,8 +2131,9 @@ def _lightsabre_route_dag(
         o1 = front_partner[p1]
         o2 = front_partner[p2]
         if o1 >= 0 or o2 >= 0:
-            became_exec = (o1 >= 0 and o1 != p2 and o1 in adj_sets[p2]) or (
-                o2 >= 0 and o2 != p1 and o2 in adj_sets[p1]
+            became_exec = (
+                (o1 >= 0 and o1 != p2 and o1 in adj_sets[p2])
+                or (o2 >= 0 and o2 != p1 and o2 in adj_sets[p1])
             )
             if became_exec:
                 remaining: list[int] = []
@@ -2317,7 +2322,9 @@ def transpile(
         raise ValidationError("Routing failed for all trials.")
 
     fuse_native = optimization_level >= 2 and not best_routed.has_effects
-    lowered_ops, phase_delta = _lower_ops_to_basis(best_routed.operations, target, fuse=fuse_native)
+    lowered_ops, phase_delta = _lower_ops_to_basis(
+        best_routed.operations, target, fuse=fuse_native
+    )
     gp = best_routed.global_phase + phase_delta if phase_delta != 0.0 else best_routed.global_phase
     lowered = Circuit(
         target.num_qubits,

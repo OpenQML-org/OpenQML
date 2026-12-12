@@ -113,9 +113,7 @@ def _pauli_string_to_xz(paulis: str) -> tuple[int, int]:
 def _heisenberg_clifford_step(
     name: str, qubits: tuple[int, ...], x: int, z: int, sign: int
 ) -> tuple[int, int, int]:
-    """Conjugate Pauli P -> U^dag P U for a Clifford gate U, returning (x', z', sign'
-    in {+1, -1}).
-    """
+    """Conjugate Pauli P -> U^dag P U for a Clifford gate U, returning (x', z', sign' in {+1, -1})."""
     if name in {"id", "i"}:
         return x, z, sign
     if name == "x":
@@ -963,9 +961,7 @@ class _CHFormState:
         return self._amp_tables
 
     def amplitudes_batch_sparse(self, y_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return (alive_indices, alive_amplitudes) for nonzero <y | omega U_C U_H |
-        s> (n <= 64).
-        """
+        """Return (alive_indices, alive_amplitudes) for nonzero <y | omega U_C U_H | s> (n <= 64)."""
         if not self._fast64:
             raise ValidationError("amplitudes_batch_sparse requires n <= 64.")
         B = y_arr.shape[0]
@@ -1223,9 +1219,7 @@ class ExtendedStabilizerPlan:
         )
 
     def _expectation_pauli_string(self, paulis: str) -> tuple[float, int]:
-        """Exact Heisenberg propagation of a single Pauli string returning (value,
-        peak_branches).
-        """
+        """Exact Heisenberg propagation of a single Pauli string returning (value, peak_branches)."""
         n = self.circuit.num_qubits
         if len(paulis) != n:
             raise ValidationError(
@@ -1660,9 +1654,7 @@ class ExtendedStabilizerPlan:
         return decomp
 
     def _amplitudes_u64_targets(self, x_targets: np.ndarray) -> np.ndarray:
-        """Vectorized batch evaluation of <x | U | 0^n> for uint64 wire-0=LSB
-        bitstrings (n <= 64).
-        """
+        """Vectorized batch evaluation of <x | U | 0^n> for uint64 wire-0=LSB bitstrings (n <= 64)."""
         decomp = self._prepare_ch_decomposition()
         ch_state: _CHFormState = decomp["ch_state"]
         bx: np.ndarray = decomp["bx"]
@@ -1756,9 +1748,7 @@ class ExtendedStabilizerPlan:
         validated = [self._validate_bitstring(b) for b in bitstrings]
         if n <= 12:
             sv = self._get_cached_dense_sv()
-            indices = np.fromiter(
-                (int(b, 2) for b in validated), dtype=np.intp, count=len(validated)
-            )
+            indices = np.fromiter((int(b, 2) for b in validated), dtype=np.intp, count=len(validated))
             return np.asarray(sv[indices], dtype=np.complex128)
         if n <= 64:
             x_targets = np.fromiter(
@@ -1853,7 +1843,9 @@ class ExtendedStabilizerPlan:
 
         all_samples = np.concatenate(collected)[:shots]
         uniq, cnts = np.unique(all_samples, return_counts=True)
-        return {_wire_int_to_bitstring(int(u), n): int(c) for u, c in zip(uniq, cnts, strict=True)}
+        return {
+            _wire_int_to_bitstring(int(u), n): int(c) for u, c in zip(uniq, cnts, strict=True)
+        }
 
 
 __all__ = ["ExtendedStabilizerPlan", "StabilizerBranch"]

@@ -257,11 +257,7 @@ def _get_circuit_summary(circuit):
     for op in ops:
         name = op.name
         if name in UNITARY_GATES:
-            key = (
-                ("unitary:1" if len(op.qubits) == 1 else "unitary:multi")
-                if name == "unitary"
-                else name
-            )
+            key = ("unitary:1" if len(op.qubits) == 1 else "unitary:multi") if name == "unitary" else name
             counts[key] = counts.get(key, 0) + 1
         else:
             non_unitary += 1
@@ -922,8 +918,12 @@ class PriorityBackend:
             raise ResourceError("Circuit exceeds the requested qubit limit.")
         summaries = tuple(_get_circuit_summary(c) for c in unique_circuits)
         any_has_effects = any(s.has_effects for s in summaries)
-        max_circuit_clbits = max(c.num_clbits for c in unique_circuits) if task == "sampling" else 0
-        clbit_budget = memory_budget(options.max_memory_mb) * 2**20 if task == "sampling" else 0
+        max_circuit_clbits = (
+            max(c.num_clbits for c in unique_circuits) if task == "sampling" else 0
+        )
+        clbit_budget = (
+            memory_budget(options.max_memory_mb) * 2**20 if task == "sampling" else 0
+        )
         with _LOCK:
             devices = [d for d in _REGISTRY.values() if d.capabilities.device_type == "QPU"]
             configured_gpu = tuple(
@@ -994,8 +994,9 @@ class PriorityBackend:
                 gates = caps.gates
                 basis_verified = gates in verified_bases
                 if (
-                    caps.max_qubits is None or max_circuit_qubits <= caps.max_qubits
-                ) and not any_has_effects:
+                    (caps.max_qubits is None or max_circuit_qubits <= caps.max_qubits)
+                    and not any_has_effects
+                ):
                     if not basis_verified:
                         for circuit, summary in zip(unique_circuits, summaries, strict=True):
                             if not _is_decomposable_fast(summary, gates, UNITARY_GATES):
@@ -1132,7 +1133,9 @@ class PriorityBackend:
 def _feedback_key(device, request, shots, *, rows=None, _signature=None):
     # Shape/resource class, not parameter values or user data. Profile sources
     # distinguish layouts and calibration regimes chosen by a quote callback.
-    width, digest_hex = _request_feedback_signature(request) if _signature is None else _signature
+    width, digest_hex = (
+        _request_feedback_signature(request) if _signature is None else _signature
+    )
     if rows is None:
         rows = max(len(request.circuits), request.workload.batch_size or 0)
     return device.name, request.task, width, digest_hex, rows.bit_length(), shots

@@ -17,6 +17,7 @@ from .._qasm import (
     _DECIMAL,
     _QASM_KEYWORDS,
     _UNSIGNED_LITERAL,
+    clean_source,
     decimal_integer,
     unsigned_literal,
 )
@@ -38,7 +39,9 @@ _REF_RE = re.compile(
 )
 _IDENT_RE = re.compile(r"\b[A-Za-z_]\w*\b")
 _UNSIGNED_LITERAL_RE = re.compile(_UNSIGNED_LITERAL)
-_CAST_RE = re.compile(rf"(uint(?:\[\s*({_DECIMAL})\s*\])?|bool)\s*\(\s*({_UNSIGNED_LITERAL})\s*\)")
+_CAST_RE = re.compile(
+    rf"(uint(?:\[\s*({_DECIMAL})\s*\])?|bool)\s*\(\s*({_UNSIGNED_LITERAL})\s*\)"
+)
 _GUARD_ATOM_RE = re.compile(
     r"([A-Za-z_]\w*(?:\[\s*(?:\d+|\{\s*\d+(?:\s*,\s*\d+)*\s*\})\s*\])?)"
     rf"\s*(?:==\s*(true|false|{_UNSIGNED_LITERAL}))?",
@@ -1165,9 +1168,7 @@ def from_openqasm(
         has_eq = "=" in statement
         measurement2 = _MEAS2_RE.fullmatch(statement) if "->" in statement else None
         measurement3 = (
-            _MEAS3_RE.fullmatch(statement)
-            if (has_eq and version == 3 and "measure" in statement)
-            else None
+            _MEAS3_RE.fullmatch(statement) if (has_eq and version == 3 and "measure" in statement) else None
         )
         if measurement2 or measurement3:
             qref, cref = measurement2.groups() if measurement2 else reversed(measurement3.groups())
@@ -1562,7 +1563,9 @@ def _emit_qasm(circuit, version, *, max_output_statements, max_output_bytes, col
                 qs = q_strs[q] if q_strs is not None else f"q[{q}]"
                 cs = c_strs[c] if c_strs is not None else f"c[{c}]"
                 line = (
-                    f"{indent}measure {qs} -> {cs};" if is_v2 else f"{indent}{cs} = measure {qs};"
+                    f"{indent}measure {qs} -> {cs};"
+                    if is_v2
+                    else f"{indent}{cs} = measure {qs};"
                 )
             elif name == "classical_set":
                 if is_v2:

@@ -16,11 +16,11 @@ from openqml.qml.ecosystem_advanced import MPOQuantizedLoRALinear
 from openqml.qml.ecosystem_optimizers import (
     QuantumMuonOptimizer,
     RiemannianStiefelAdamW,
+    __all__ as OPTIMIZER_EXPORTS,
     _newton_schulz_orthogonalize,
     mpo_spectral_entropy_loss,
     prune_mpo_ranks,
 )
-from openqml.qml.ecosystem_optimizers import __all__ as OPTIMIZER_EXPORTS
 
 
 def test_lazy_import_does_not_load_torch() -> None:
@@ -93,9 +93,7 @@ def test_quantum_muon_trains_composite_model() -> None:
         opt.step()
         losses.append(float(loss.item()))
 
-    assert losses[-1] < losses[0] * 0.25, (
-        f"Loss did not decrease sufficiently: {losses[0]} -> {losses[-1]}"
-    )
+    assert losses[-1] < losses[0] * 0.25, f"Loss did not decrease sufficiently: {losses[0]} -> {losses[-1]}"
 
     # Verify routing: 2D+ params use momentum_buffer, 1D params use AdamW exp_avg/exp_avg_sq
     for p in model.parameters():
@@ -279,8 +277,7 @@ def test_mpo_spectral_entropy_loss_gradients_and_reduction() -> None:
         f"Bond entropy did not decrease: {init_entropy} -> {final_entropy}"
     )
 
-    # Works cleanly with MPOLoRALinear (even with zero-initialized last core) and
-    # MPOQuantizedLoRALinear
+    # Works cleanly with MPOLoRALinear (even with zero-initialized last core) and MPOQuantizedLoRALinear
     lora = MPOLoRALinear(nn.Linear(32, 32), bond_dim=4, n_modes=2)
     lora_loss = mpo_spectral_entropy_loss(lora, weight=1e-2)
     lora_loss.backward()
@@ -341,7 +338,9 @@ def test_prune_mpo_ranks_shrinks_low_rank_mpo_with_output_parity() -> None:
     assert report_strict["compression_ratio"] > 1.0
     assert report_strict["max_relative_error"] < 1e-5
 
-    rel_out_err_strict = float((y_after_strict - y_before).norm().item() / y_before.norm().item())
+    rel_out_err_strict = float(
+        (y_after_strict - y_before).norm().item() / y_before.norm().item()
+    )
     assert rel_out_err_strict < 1e-5
 
     # Slightly noisy low-rank MPO inside a composite module pruned at energy_threshold=0.99

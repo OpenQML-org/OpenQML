@@ -218,7 +218,11 @@ class ShadowEstimatorPlan:
         """Lazily build bit-packed observable supports and CSR-ordered hit index pairs."""
         if self._supp_packed is None:
             self._supp_packed = _pack_bits_u64(self._obs_codes != 0)
-        if self._hit_obs_idx is None or self._hit_shot_idx is None or self._hit_offsets is None:
+        if (
+            self._hit_obs_idx is None
+            or self._hit_shot_idx is None
+            or self._hit_offsets is None
+        ):
             # Ordered by observable i, then shot m (contiguous slices per observable)
             obs_idx, shot_idx = np.nonzero(self._hits.T)
             self._hit_obs_idx = obs_idx.astype(np.intp, copy=False)
@@ -286,8 +290,7 @@ class ShadowEstimatorPlan:
         if nu <= 30.0:
             # Linearized shifted-exponential form:
             # Minimizing log(sum_i exp(base_log[i]) * (1 - eta * p_cur[i, w])) over w in {1, 2, 3}
-            # is equivalent to maximizing sum_{i in active, obs[i, q] == w} w_base[i] *
-            # 3^{-rem_after[q, i]}.
+            # is equivalent to maximizing sum_{i in active, obs[i, q] == w} w_base[i] * 3^{-rem_after[q, i]}.
             pow3_after = pow3_lut[rem_after]  # (n, L) float64
             all_idx = np.arange(L, dtype=np.intp)
 
@@ -463,7 +466,9 @@ class ShadowEstimatorPlan:
                 if np.any(k1_mask):
                     n_neg_all = np.bincount(hit_obs_idx[hit_parity_odd], minlength=L)
                     h_k1 = hits[k1_mask].astype(np.float64)
-                    values[k1_mask] = np.clip((h_k1 - 2.0 * n_neg_all[k1_mask]) / h_k1, -1.0, 1.0)
+                    values[k1_mask] = np.clip(
+                        (h_k1 - 2.0 * n_neg_all[k1_mask]) / h_k1, -1.0, 1.0
+                    )
 
                 multi_idx = np.flatnonzero(has_hits & (k_arr > 1))
                 for i in multi_idx:
@@ -480,9 +485,9 @@ class ShadowEstimatorPlan:
                         bm_hi = 1.0 - (2.0 / (b_i + 1)) * neg_bits[:split].reshape(
                             rem, b_i + 1
                         ).sum(axis=1)
-                        bm_lo = 1.0 - (2.0 / b_i) * neg_bits[split:].reshape(k_i - rem, b_i).sum(
-                            axis=1
-                        )
+                        bm_lo = 1.0 - (2.0 / b_i) * neg_bits[split:].reshape(
+                            k_i - rem, b_i
+                        ).sum(axis=1)
                         block_means = np.concatenate((bm_hi, bm_lo))
                     values[i] = float(np.clip(np.median(block_means), -1.0, 1.0))
             else:

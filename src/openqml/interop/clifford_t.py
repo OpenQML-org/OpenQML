@@ -122,60 +122,10 @@ _RZ_CACHE_MAX = 4096
 
 # Precomputed small primes and primorial for fast Miller-Rabin pre-filtering
 _SMALL_PRIMES: tuple[int, ...] = (
-    2,
-    3,
-    5,
-    7,
-    11,
-    13,
-    17,
-    19,
-    23,
-    29,
-    31,
-    37,
-    41,
-    43,
-    47,
-    53,
-    59,
-    61,
-    67,
-    71,
-    73,
-    79,
-    83,
-    89,
-    97,
-    101,
-    103,
-    107,
-    109,
-    113,
-    127,
-    131,
-    137,
-    139,
-    149,
-    151,
-    157,
-    163,
-    167,
-    173,
-    179,
-    181,
-    191,
-    193,
-    197,
-    199,
-    211,
-    223,
-    227,
-    229,
-    233,
-    239,
-    241,
-    251,
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
+    73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151,
+    157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233,
+    239, 241, 251,
 )
 _SMALL_PRIMES_SET: frozenset[int] = frozenset(_SMALL_PRIMES)
 _SMALL_PRIMES_PROD: int = math.prod(_SMALL_PRIMES[1:])
@@ -244,7 +194,7 @@ def _to_su2(u2: np.ndarray) -> np.ndarray:
     det = u00 * u11 - u01 * u10
     if abs(det) < 1e-12:
         raise ValidationError("Matrix is singular and cannot be normalized to SU(2).")
-    inv_sqrt_det = 1.0 / (det**0.5)
+    inv_sqrt_det = 1.0 / (det ** 0.5)
     return np.array(
         [[u00 * inv_sqrt_det, u01 * inv_sqrt_det], [u10 * inv_sqrt_det, u11 * inv_sqrt_det]],
         dtype=np.complex128,
@@ -419,7 +369,7 @@ def _rz_approx_error_fast(angle: float, gates: Sequence[str]) -> float:
     t11 = complex(c, s)
     m00, m01, m10, m11 = _gates_to_scalars(gates)
     det = m00 * m11 - m01 * m10
-    inv_sqrt_det = 1.0 / (det**0.5)
+    inv_sqrt_det = 1.0 / (det ** 0.5)
     return _su2_distance_scalars(
         t00,
         0.0j,
@@ -439,10 +389,10 @@ def _unitary_approx_error_fast(u2: np.ndarray, gates: Sequence[str]) -> float:
     u10 = complex(u2[1, 0])
     u11 = complex(u2[1, 1])
     det_u = u00 * u11 - u01 * u10
-    inv_u = 1.0 / (det_u**0.5)
+    inv_u = 1.0 / (det_u ** 0.5)
     m00, m01, m10, m11 = _gates_to_scalars(gates)
     det_m = m00 * m11 - m01 * m10
-    inv_m = 1.0 / (det_m**0.5)
+    inv_m = 1.0 / (det_m ** 0.5)
     return _su2_distance_scalars(
         u00 * inv_u,
         u01 * inv_u,
@@ -1290,9 +1240,7 @@ class SolovayKitaevSynthesizer:
         u00 = complex(u_su2[0, 0])
         u01 = complex(u_su2[0, 1])
         q = np.array((u00.real, u00.imag, u01.real, u01.imag), dtype=np.float64)
-        c24_quats = (
-            _CLIFFORD_24_QUATS if _CLIFFORD_24_QUATS is not None else _mats_to_quats(c24_mats)
-        )
+        c24_quats = _CLIFFORD_24_QUATS if _CLIFFORD_24_QUATS is not None else _mats_to_quats(c24_mats)
         best_c = int(np.argmax(np.abs(c24_quats @ q)))
         if _su2_distance(u_su2, c24_mats[best_c]) < 1e-12:
             return _optimize_1q_sequence(c24_seqs[best_c])
@@ -1682,15 +1630,7 @@ def _compute_metrics(
     clifford_count = 0
     qubit_t_depth = [0] * num_qubits
     gate_counts: dict[str, int] = {
-        "h": 0,
-        "s": 0,
-        "sdg": 0,
-        "t": 0,
-        "tdg": 0,
-        "x": 0,
-        "y": 0,
-        "z": 0,
-        "cx": 0,
+        "h": 0, "s": 0, "sdg": 0, "t": 0, "tdg": 0, "x": 0, "y": 0, "z": 0, "cx": 0
     }
     t_gates = T_GATES
     c_gates = CLIFFORD_OUTPUT_GATES
@@ -2101,7 +2041,9 @@ class CliffordTCompiler:
             self._expand_op_tuple(op, raw_tuples, error_acc, track_error)
 
         final_tuples = (
-            _optimize_gate_tuples(raw_tuples, circuit.num_qubits) if self.optimize else raw_tuples
+            _optimize_gate_tuples(raw_tuples, circuit.num_qubits)
+            if self.optimize
+            else raw_tuples
         )
         final_ops = _materialize_ops(final_tuples)
         compiled = Circuit(

@@ -10,9 +10,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from openqml.errors import ValidationError  # noqa: E402
-from openqml.qml.ecosystem_advanced import MPOQuantizedLoRALinear, analyze_hybrid_model  # noqa: E402
-from openqml.qml.ecosystem_models import (  # noqa: E402
+from openqml.errors import ValidationError
+from openqml.qml.ecosystem_advanced import MPOQuantizedLoRALinear, analyze_hybrid_model
+from openqml.qml.ecosystem_models import (
     HybridLMConfig,
     HybridQuantumLM,
     HybridQuantumTimeSeriesForecaster,
@@ -32,8 +32,7 @@ def test_lazy_import_does_not_load_torch() -> None:
         "assert 'torch' not in sys.modules, 'torch was eagerly imported'\n"
         "cfg = m.HybridLMConfig(vocab_size=64, d_model=32, n_layers=2, num_heads=4)\n"
         "assert cfg.vocab_size == 64\n"
-        "assert m.__all__ == ['HybridLMConfig', 'HybridQuantumLM', "
-        "'HybridQuantumTimeSeriesForecaster']\n"
+        "assert m.__all__ == ['HybridLMConfig', 'HybridQuantumLM', 'HybridQuantumTimeSeriesForecaster']\n"
         "assert 'torch' not in sys.modules, 'torch was imported during config creation'\n"
     )
     proc = subprocess.run(
@@ -43,9 +42,7 @@ def test_lazy_import_does_not_load_torch() -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, (
-        f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 def test_hybrid_lm_config_validation() -> None:
@@ -165,9 +162,7 @@ def test_hybrid_quantum_lm_training_loss_decreases(ffn_type: str) -> None:
         loss.backward()
         opt.step()
 
-    assert losses[-1] < losses[0], (
-        f"Expected loss decrease; got {losses[0]:.4f} -> {losses[-1]:.4f}"
-    )
+    assert losses[-1] < losses[0], f"Expected loss decrease; got {losses[0]:.4f} -> {losses[-1]:.4f}"
 
 
 @pytest.mark.parametrize("ffn_type", ["mpo", "butterfly_moe"])

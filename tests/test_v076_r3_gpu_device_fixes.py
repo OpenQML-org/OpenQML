@@ -158,19 +158,15 @@ def test_jax_native_backend_plans_unbound_circuits_and_executes_bound_circuits()
 def test_device_ops_triton_guards_and_statevector_device_accounting(monkeypatch):
     """Verify dual-tensor, dtype, autograd, and DeviceStateVector H2D accounting guards."""
     import torch
-
     from openqml.sim import _device_ops
 
     monkeypatch.setenv("TRITON_INTERPRET", "1")
     psi64 = torch.tensor([1.0, 0.0], dtype=torch.complex64)
     dpsi128 = torch.tensor([[0.0, 1.0]], dtype=torch.complex128)
     assert _device_ops.device_fubini_study_gram(psi64, dpsi128) is None
-    assert (
-        _device_ops.device_state_density_fidelity_batch(
-            psi64.unsqueeze(0), torch.eye(2, dtype=torch.complex128)
-        )
-        is None
-    )
+    assert _device_ops.device_state_density_fidelity_batch(
+        psi64.unsqueeze(0), torch.eye(2, dtype=torch.complex128)
+    ) is None
 
     with torch.autograd.forward_ad.dual_level():
         dual = torch.autograd.forward_ad.make_dual(
@@ -178,12 +174,9 @@ def test_device_ops_triton_guards_and_statevector_device_accounting(monkeypatch)
             torch.tensor([0.0, 1.0], dtype=torch.complex128),
         )
         assert not _device_ops._use_triton_kernel(dual, None, torch)
-        assert (
-            _device_ops.device_fubini_study_gram(
-                torch.tensor([1.0, 0.0], dtype=torch.complex128), dual.unsqueeze(0)
-            )
-            is None
-        )
+        assert _device_ops.device_fubini_study_gram(
+            torch.tensor([1.0, 0.0], dtype=torch.complex128), dual.unsqueeze(0)
+        ) is None
 
     assert _device_ops.device_fubini_study_gram(np.array([1.0, 0.0]), dpsi128) is None
     assert _device_ops.device_fubini_study_gram(psi64, np.array([[0.0, 1.0]])) is None

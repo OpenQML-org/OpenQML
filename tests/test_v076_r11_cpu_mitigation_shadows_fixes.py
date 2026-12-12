@@ -12,7 +12,6 @@ from openqml.errors import ValidationError
 from openqml.ir.core import Circuit, ClassicalCondition, Operation
 from openqml.ir.observables import Hamiltonian, PauliString
 from openqml.runtime.backends import BackendCapabilities, ExecutionOptions
-
 try:
     from openqml.sim import _cpu_kernels
 except ImportError:
@@ -377,10 +376,6 @@ def test_mitigate_pec_max_overhead_bounds_gamma_squared() -> None:
     executor = NoisyDensityExecutor(single_qubit_error=0.01, two_qubit_error=0.02)
     # gamma ~ 11.02, sampling_overhead = gamma^2 ~ 121.51
     with pytest.raises(ResourceError, match=r"gamma\^2"):
-        mitigate_pec(
-            c, PauliString("ZZ"), executor, model, num_samples=8, max_overhead=12.0, seed=0
-        )
-    res = mitigate_pec(
-        c, PauliString("ZZ"), executor, model, num_samples=8, max_overhead=200.0, seed=0
-    )
+        mitigate_pec(c, PauliString("ZZ"), executor, model, num_samples=8, max_overhead=12.0, seed=0)
+    res = mitigate_pec(c, PauliString("ZZ"), executor, model, num_samples=8, max_overhead=200.0, seed=0)
     assert res.sampling_overhead <= 200.0

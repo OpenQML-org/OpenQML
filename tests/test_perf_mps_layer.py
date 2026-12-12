@@ -1,0 +1,418 @@
+"""Correctness and performance tests for MPS neural layers and Riemannian MPO contractions."""
+
+from __future__ import annotations
+
+import statistics
+import subprocess
+import sys
+import time
+
+import numpy as np
+import pytest
+
+from openqml.ir.core import Circuit
+from openqml.ir.observables import Hamiltonian, PauliString
+from openqml.ir.parameters import Parameter
+from openqml.qml.mps_layer import (
+    MPSBlockNaturalGradientOptimizer,
+    MPSNaturalGradientOptimizer,
+    MPSQuantumLayer,
+    RiemannianMPOLayer,
+    _mps_batch_jvp_np,
+    _mps_batch_vjp_np,
+    _mps_jvp_single,
+    build_mps_brickwall_circuit,
+    jax_mps_jvp_layer,
+    jax_mps_layer,
+    mps_layer_forward,
+)
+from openqml.sim._mps import MPSBackend, mps_adjoint_vjp
+
+
+def _median_ms(fn, *, runs: int = 5, warmup: int = 1) -> float:
+    for _ in range(warmup):
+        fn()
+    samples = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        fn()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return float(statistics.median(samples))
+
+
+def test_lazy_imports_subprocess() -> None:
+    """Importing mps_layer must never eagerly import heavy optional ML backends."""
+    code = (
+        "import sys\n"
+        "import openqml\n"
+        "import openqml.qml\n"
+        "import openqml.qml.mps_layer\n"
+        "forbidden = ['torch', 'triton', 'jax', 'flax', 'optax']\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert not loaded, f'Unexpected eager imports: {loaded}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.parametrize("entangler", ["rzz", "cz", "cx"])
+def test_batched_forward_parity_all_entanglers(entangler: str) -> None:
+    """Batched MPS forward matches per-sample MPSBackend.readout to machine precision."""
+    rng = np.random.default_rng(101)
+    circ, in_p, w_p = build_mps_brickwall_circuit(8, 2, 4, entangler=entangler)
+    h_obs = Hamiltonian(
+        [
+            PauliString("ZIIIIIII", 0.7),
+            PauliString("XXIIIIII", -0.4),
+            PauliString("IIIIIIII", 0.25),
+        ]
+    )
+    obs = (PauliString("ZIIIIIII"), PauliString("IIIZIIII"), PauliString("IIYYIIII"), h_obs)
+    x = rng.uniform(-1.0, 1.0, size=(12, 4))
+    w = rng.uniform(-0.4, 0.4, size=len(w_p))
+
+    y_batched, disc_batched = mps_layer_forward(
+        circ, obs, x, w, in_p, w_p, max_bond_dimension=16
+    )
+    backend = MPSBackend(max_bond_dimension=16)
+    w_bind = dict(zip(w_p, w, strict=True))
+    y_ref = np.empty_like(y_batched)
+    max_disc_ref = 0.0
+    for b in range(x.shape[0]):
+        bd = dict(w_bind)
+        bd.update(zip(in_p, x[b], strict=True))
+        ro = backend.readout(circ.bind(bd), obs)
+        y_ref[b] = np.asarray(ro.values, dtype=np.float64)
+        max_disc_ref = max(max_disc_ref, float(ro.discarded_weight))
+
+    assert np.max(np.abs(y_batched - y_ref)) < 1e-12
+    assert abs(disc_batched - max_disc_ref) < 1e-12
+
+    # 1D input and empty batch edge cases
+    y_1d, _ = mps_layer_forward(circ, obs, x[0], w, in_p, w_p, max_bond_dimension=16)
+    assert y_1d.shape == (len(obs),)
+    assert np.max(np.abs(y_1d - y_ref[0])) < 1e-12
+
+    y_empty, disc_empty = mps_layer_forward(
+        circ, obs, np.empty((0, 4), dtype=np.float64), w, in_p, w_p, max_bond_dimension=16
+    )
+    assert y_empty.shape == (0, len(obs))
+    assert disc_empty == 0.0
+
+
+def test_batched_forward_and_vjp_with_truncation_and_nonlinear_params() -> None:
+    """Verify parity under SVD truncation and nonlinear/shared parameter expressions."""
+    rng = np.random.default_rng(202)
+    x0, x1 = Parameter("x0"), Parameter("x1")
+    w0, w1, w2 = Parameter("w0"), Parameter("w1"), Parameter("w2")
+    circ = Circuit(6)
+    circ = circ.ry(x0 * w0 + 0.2, 0).rx(x1 * x1 + w1, 1).rz(x0 + x1, 2)
+    circ = circ.ry(w2, 3).rx(w0, 4).ry(x1 * w2, 5)
+    for layer in range(3):
+        for q in range(layer % 2, 5, 2):
+            circ = circ.rzz(w1 + 0.1 * layer, q, q + 1)
+        for q in range(6):
+            circ = circ.ry(w0 * 0.5 + w2 * 0.3, q)
+
+    in_p = ("x0", "x1")
+    w_p = ("w0", "w1", "w2")
+    obs = (
+        PauliString("ZIIIII"),
+        PauliString("IZIIII"),
+        Hamiltonian([PauliString("ZZIIII", 0.6), PauliString("IIYYII", -0.3)]),
+    )
+    x = rng.uniform(-0.8, 0.8, size=(6, 2))
+    w = np.array([0.35, -0.25, 0.4], dtype=np.float64)
+    go = rng.normal(size=(6, 3))
+
+    # Exact bond dimension with nonlinear/shared parameter expressions
+    y_opt, disc_opt = mps_layer_forward(circ, obs, x, w, in_p, w_p, max_bond_dimension=8)
+    gx_opt, gw_opt = _mps_batch_vjp_np(circ, obs, x, w, go, in_p, w_p, 8, None, True, True)
+
+    backend = MPSBackend(max_bond_dimension=8)
+    w_bind = dict(zip(w_p, w, strict=True))
+    y_ref = np.empty_like(y_opt)
+    gx_ref = np.zeros_like(gx_opt)
+    gw_ref = np.zeros_like(gw_opt)
+    all_p = in_p + w_p
+    for b in range(x.shape[0]):
+        bd = dict(w_bind)
+        bd.update(zip(in_p, x[b], strict=True))
+        y_ref[b] = np.asarray(backend.readout(circ.bind(bd), obs).values, dtype=np.float64)
+        _, g_all, _, _ = mps_adjoint_vjp(circ, obs, bd, go[b], all_p, max_bond_dimension=8)
+        gx_ref[b] = g_all[: len(in_p)]
+        gw_ref += g_all[len(in_p) :]
+
+    assert disc_opt >= 0.0
+    assert np.max(np.abs(y_opt - y_ref)) < 1e-10
+    assert np.max(np.abs(gx_opt - gx_ref)) < 1e-10
+    assert np.max(np.abs(gw_opt - gw_ref)) < 1e-10
+
+    # Adaptive truncation path (max_discarded_weight set)
+    y_tr, disc_tr = mps_layer_forward(
+        circ, obs, x, w, in_p, w_p, max_bond_dimension=4, max_discarded_weight=0.1
+    )
+    assert y_tr.shape == y_opt.shape
+    assert disc_tr >= 0.0
+
+
+def test_batched_vjp_and_jvp_exact_parity() -> None:
+    """Verify _mps_batch_vjp_np and _mps_batch_jvp_np across need_x/need_w and multi-observables."""
+    rng = np.random.default_rng(303)
+    circ, in_p, w_p = build_mps_brickwall_circuit(10, 2, 4, entangler="rzz")
+    obs = tuple(PauliString("I" * q + "Z" + "I" * (9 - q)) for q in range(4)) + (
+        Hamiltonian([PauliString("ZZ" + "I" * 8, 0.5), PauliString("I" * 8 + "XX", -0.5)]),
+    )
+    x = rng.uniform(-1.0, 1.0, size=(8, 4))
+    w = rng.uniform(-0.3, 0.3, size=len(w_p))
+    go = rng.normal(size=(8, len(obs)))
+    dx = rng.normal(size=(8, 4))
+    dw = rng.normal(size=len(w_p))
+
+    gx_both, gw_both = _mps_batch_vjp_np(circ, obs, x, w, go, in_p, w_p, 16, None, True, True)
+    _, gw_only = _mps_batch_vjp_np(circ, obs, x, w, go, in_p, w_p, 16, None, False, True)
+    gx_only, _ = _mps_batch_vjp_np(circ, obs, x, w, go, in_p, w_p, 16, None, True, False)
+    assert np.max(np.abs(gw_only - gw_both)) < 1e-12
+    assert np.max(np.abs(gx_only - gx_both)) < 1e-12
+
+    dy_both = _mps_batch_jvp_np(circ, obs, x, w, dx, dw, in_p, w_p, 16, None)
+    dy_x = _mps_batch_jvp_np(circ, obs, x, w, dx, None, in_p, w_p, 16, None)
+    dy_w = _mps_batch_jvp_np(circ, obs, x, w, None, dw, in_p, w_p, 16, None)
+    assert np.max(np.abs((dy_x + dy_w) - dy_both)) < 1e-12
+
+    # VJP-JVP adjoint identity: <go, J(dx, dw)> == <gx, dx> + <gw, dw>
+    lhs = float(np.sum(go * dy_both))
+    rhs = float(np.sum(gx_both * dx) + np.sum(gw_both * dw))
+    assert abs(lhs - rhs) < 1e-11
+
+    # Compare JVP directly against per-sample _mps_jvp_single
+    backend = MPSBackend(max_bond_dimension=16)
+    w_bind = dict(zip(w_p, w, strict=True))
+    all_p = in_p + w_p
+    dy_ref = np.empty_like(dy_both)
+    for b in range(x.shape[0]):
+        bd = dict(w_bind)
+        bd.update(zip(in_p, x[b], strict=True))
+        dy_ref[b] = _mps_jvp_single(
+            circ, obs, bd, all_p, np.concatenate([dx[b], dw]), backend
+        )
+    assert np.max(np.abs(dy_both - dy_ref)) < 1e-12
+
+
+def test_riemannian_mpo_forward_and_step_exactness() -> None:
+    """Verify RiemannianMPOLayer forward parity and tangent-space optimization descent."""
+    rng = np.random.default_rng(404)
+    for out_d, in_d, r in [
+        ((4,), (4,), 2),
+        ((4, 4), (4, 4), 4),
+        ((3, 4, 2), (2, 3, 4), 3),
+        ((4, 4, 4, 4), (4, 4, 4, 4), 5),
+    ]:
+        out_tot = int(np.prod(out_d))
+        in_tot = int(np.prod(in_d))
+        w_init = rng.normal(size=(out_tot, in_tot))
+        mpo = RiemannianMPOLayer.from_dense(w_init, out_d, in_d, max_bond=r)
+        w_rec = mpo.to_dense()
+
+        # Check 1D, 2D, and 3D batched forward passes
+        for shape in [(in_tot,), (16, in_tot), (4, 5, in_tot)]:
+            x = rng.normal(size=shape)
+            y_mpo = mpo.forward(x)
+            y_dense = x @ w_rec.T
+            assert y_mpo.shape == y_dense.shape
+            assert np.max(np.abs(y_mpo - y_dense)) < 1e-11
+
+    # Verify Riemannian tangent-space gradient descent reduces Frobenius approximation loss
+    target_mpo = RiemannianMPOLayer.from_dense(
+        rng.normal(size=(64, 64)), (4, 4, 4), (4, 4, 4), max_bond=4
+    )
+    target = target_mpo.to_dense()
+    mpo = RiemannianMPOLayer.from_dense(
+        target + rng.normal(scale=0.3, size=(64, 64)), (4, 4, 4), (4, 4, 4), max_bond=4
+    )
+    loss0 = float(np.linalg.norm(mpo.to_dense() - target))
+    for _ in range(8):
+        grad = mpo.to_dense() - target
+        tnorm = mpo.riemannian_step(grad, lr=0.25)
+        assert tnorm > 0.0
+    loss1 = float(np.linalg.norm(mpo.to_dense() - target))
+    assert loss1 < 0.5 * loss0
+    assert all(b <= 4 for b in mpo.bond_dims)
+
+
+def test_natural_gradient_optimizers_parity() -> None:
+    """Single-block MPSBlockNaturalGradientOptimizer matches MPSNaturalGradientOptimizer."""
+    circ, in_p, w_p = build_mps_brickwall_circuit(4, 1, 2, entangler="rzz")
+    obs = (PauliString("ZIII"), PauliString("IZII"))
+    w0 = np.linspace(-0.2, 0.2, len(w_p))
+    fixed = {"x_0": 0.3, "x_1": -0.4}
+
+    opt_full = MPSNaturalGradientOptimizer(circ, obs, w_p, learning_rate=0.2, damping=1e-2)
+    opt_1blk = MPSBlockNaturalGradientOptimizer(
+        circ, obs, w_p, blocks=[list(range(len(w_p)))], learning_rate=0.2, damping=1e-2
+    )
+    w_f, loss_f, ng_f = opt_full.step(w0, fixed_binding=fixed)
+    w_b, loss_b, ng_b = opt_1blk.step(w0, fixed_binding=fixed)
+    assert abs(loss_f - loss_b) < 1e-12
+    assert np.max(np.abs(ng_f - ng_b)) < 1e-12
+    assert np.max(np.abs(w_f - w_b)) < 1e-12
+
+
+def test_torch_mps_layer_float64_float32_and_vmap_parity() -> None:
+    """Verify MPSQuantumLayer forward, backward, vmap, and HVP in float64 and float32."""
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(505)
+    circ, in_p, w_p = build_mps_brickwall_circuit(6, 2, 3, entangler="rzz")
+    obs = (PauliString("ZIIIII"), PauliString("IIIZII"))
+
+    layer64 = MPSQuantumLayer(
+        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16, dtype=torch.float64
+    )
+    x64 = torch.tensor(rng.uniform(-0.8, 0.8, size=(8, 3)), dtype=torch.float64, requires_grad=True)
+    y64 = layer64(x64)
+    y_vmap = torch.func.vmap(layer64.functional, in_dims=(None, 0))(layer64.weights, x64)
+    assert float(torch.max(torch.abs(y64 - y_vmap)).item()) < 1e-12
+
+    y64.sum().backward()
+    assert x64.grad is not None and layer64.weights.grad is not None
+
+    # Float32 parity against float64 reference
+    layer32 = MPSQuantumLayer(
+        circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=16, dtype=torch.float32
+    )
+    with torch.no_grad():
+        layer32.weights.copy_(layer64.weights.to(torch.float32))
+    x32 = x64.detach().to(torch.float32).requires_grad_(True)
+    y32 = layer32(x32)
+    y32.sum().backward()
+    assert float(torch.max(torch.abs(y32.to(torch.float64) - y64.detach())).item()) < 1e-5
+    assert float(torch.max(torch.abs(x32.grad.to(torch.float64) - x64.grad)).item()) < 1e-5
+    assert (
+        float(torch.max(torch.abs(layer32.weights.grad.to(torch.float64) - layer64.weights.grad)).item())
+        < 1e-5
+    )
+
+
+def test_jax_mps_layer_and_jvp_parity() -> None:
+    """Verify jax_mps_layer and jax_mps_jvp_layer match NumPy batched MPS primitives."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    circ, in_p, w_p = build_mps_brickwall_circuit(6, 1, 2, entangler="rzz")
+    obs = (PauliString("ZIIIII"), PauliString("IIZIII"))
+    vjp_fn = jax_mps_layer(circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=8)
+    jvp_fn = jax_mps_jvp_layer(circ, obs, input_parameters=in_p, weight_parameters=w_p, max_bond_dimension=8)
+
+    x_np = np.array([[0.2, -0.3], [0.5, 0.1], [-0.4, 0.6]], dtype=np.float32)
+    w_np = np.linspace(-0.2, 0.3, len(w_p), dtype=np.float32)
+    x = jnp.asarray(x_np)
+    w = jnp.asarray(w_np)
+
+    y_j = np.asarray(vjp_fn(x, w), dtype=np.float64)
+    y_ref, _ = mps_layer_forward(circ, obs, x_np, w_np, in_p, w_p, max_bond_dimension=8)
+    assert np.max(np.abs(y_j - y_ref)) < 1e-5
+
+    gx_j, gw_j = jax.grad(lambda xa, wa: jnp.sum(vjp_fn(xa, wa)), argnums=(0, 1))(x, w)
+    go = np.ones_like(y_ref)
+    gx_ref, gw_ref = _mps_batch_vjp_np(circ, obs, x_np, w_np, go, in_p, w_p, 8, None, True, True)
+    assert np.max(np.abs(np.asarray(gx_j, dtype=np.float64) - gx_ref)) < 1e-5
+    assert np.max(np.abs(np.asarray(gw_j, dtype=np.float64) - gw_ref)) < 1e-5
+
+    tx = jnp.ones_like(x) * 0.25
+    tw = jnp.ones_like(w) * -0.1
+    _, dy_j = jax.jvp(jvp_fn, (x, w), (tx, tw))
+    dy_ref = _mps_batch_jvp_np(
+        circ, obs, x_np, w_np, np.asarray(tx), np.asarray(tw), in_p, w_p, 8, None
+    )
+    assert np.max(np.abs(np.asarray(dy_j, dtype=np.float64) - dy_ref)) < 1e-5
+
+
+def test_batched_mps_and_riemannian_mpo_speedup_benchmarks() -> None:
+    """Verify batched MPS forward/VJP/JVP and Riemannian MPO contractions achieve real speedups."""
+    rng = np.random.default_rng(777)
+    circ, in_p, w_p = build_mps_brickwall_circuit(12, 2, 4, entangler="rzz")
+    obs = tuple(PauliString("I" * q + "Z" + "I" * (11 - q)) for q in range(4))
+    x = rng.uniform(-1.0, 1.0, size=(32, 4))
+    w = rng.uniform(-0.3, 0.3, size=len(w_p))
+    go = rng.normal(size=(32, 4))
+    dx = rng.normal(size=(16, 4))
+    dw = rng.normal(size=len(w_p))
+
+    backend = MPSBackend(max_bond_dimension=16)
+    w_bind = dict(zip(w_p, w, strict=True))
+    all_p = in_p + w_p
+
+    def _ref_fwd() -> np.ndarray:
+        out = np.empty((x.shape[0], len(obs)), dtype=np.float64)
+        for b in range(x.shape[0]):
+            bd = dict(w_bind)
+            bd.update(zip(in_p, x[b], strict=True))
+            out[b] = backend.readout(circ.bind(bd), obs).values
+        return out
+
+    def _ref_vjp() -> tuple[np.ndarray, np.ndarray]:
+        gx = np.zeros_like(x)
+        gw = np.zeros_like(w)
+        for b in range(x.shape[0]):
+            bd = dict(w_bind)
+            bd.update(zip(in_p, x[b], strict=True))
+            _, g_all, _, _ = mps_adjoint_vjp(circ, obs, bd, go[b], all_p, max_bond_dimension=16)
+            gx[b] = g_all[: len(in_p)]
+            gw += g_all[len(in_p) :]
+        return gx, gw
+
+    def _ref_jvp() -> np.ndarray:
+        out = np.empty((16, len(obs)), dtype=np.float64)
+        for b in range(16):
+            bd = dict(w_bind)
+            bd.update(zip(in_p, x[b], strict=True))
+            out[b] = _mps_jvp_single(
+                circ, obs, bd, all_p, np.concatenate([dx[b], dw]), backend
+            )
+        return out
+
+    t_ref_fwd = _median_ms(_ref_fwd, runs=3, warmup=1)
+    t_opt_fwd = _median_ms(
+        lambda: mps_layer_forward(circ, obs, x, w, in_p, w_p, max_bond_dimension=16),
+        runs=5,
+        warmup=1,
+    )
+    assert t_ref_fwd / t_opt_fwd > 5.0
+
+    t_ref_vjp = _median_ms(_ref_vjp, runs=3, warmup=1)
+    t_opt_vjp = _median_ms(
+        lambda: _mps_batch_vjp_np(circ, obs, x, w, go, in_p, w_p, 16, None, True, True),
+        runs=5,
+        warmup=1,
+    )
+    assert t_ref_vjp / t_opt_vjp > 2.0
+
+    t_ref_jvp = _median_ms(_ref_jvp, runs=3, warmup=1)
+    t_opt_jvp = _median_ms(
+        lambda: _mps_batch_jvp_np(circ, obs, x[:16], w, dx, dw, in_p, w_p, 16, None),
+        runs=5,
+        warmup=1,
+    )
+    assert t_ref_jvp / t_opt_jvp > 5.0
+
+    # RiemannianMPOLayer forward & step performance sanity
+    mpo = RiemannianMPOLayer.from_dense(
+        rng.normal(size=(256, 256)), (4, 4, 4, 4), (4, 4, 4, 4), max_bond=6
+    )
+    x_mpo = rng.normal(size=(64, 256))
+    g_mpo = rng.normal(size=(256, 256))
+    t_mpo_fwd = _median_ms(lambda: mpo.forward(x_mpo), runs=5, warmup=1)
+    t_mpo_step = _median_ms(
+        lambda: RiemannianMPOLayer(
+            [c.copy() for c in mpo.cores], mpo.out_dims, mpo.in_dims, mpo.max_bond
+        ).riemannian_step(g_mpo, lr=0.05),
+        runs=5,
+        warmup=1,
+    )
+    assert t_mpo_fwd < 20.0
+    assert t_mpo_step < 20.0

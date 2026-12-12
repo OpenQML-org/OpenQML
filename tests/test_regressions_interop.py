@@ -302,8 +302,6 @@ def test_transpile_preserves_global_phase_symbolic_and_prove_equivalence():
         coupling_edges=((0, 1),),
         basis_gates=frozenset({"cx", "h", "rz"}),
     )
-    bell_res = transpile_mod.transpile(
-        bell, clifford_target, optimization_level=2, routing_trials=1
-    )
+    bell_res = transpile_mod.transpile(bell, clifford_target, optimization_level=2, routing_trials=1)
     proof = oq.prove_equivalence(bell, bell_res.circuit)
     assert proof.proven

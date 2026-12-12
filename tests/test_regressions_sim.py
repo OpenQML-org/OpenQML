@@ -1,6 +1,4 @@
-"""Regression tests for simulator, readout mitigation, measurement, shadow plan, and sparse Pauli
-fixes.
-"""
+"""Regression tests for simulator, readout mitigation, measurement, shadow plan, and sparse Pauli fixes."""
 
 from __future__ import annotations
 
@@ -18,6 +16,7 @@ from openqml.sim.error_mitigation import M3ReadoutMitigator
 from openqml.sim.measurement import diagonal_expectations_from_counts
 from openqml.sim.shadow_plan import ShadowEstimatorPlan
 from openqml.sim.sparse_pauli import SparsePauliSum
+
 
 # ---------------------------------------------------------------------------
 # 1. _triton_kernels._LazyTriton attribute forwarding & strict lazy import
@@ -50,9 +49,7 @@ assert hasattr(knobs.runtime, "interpret")
 
 
 def test_triton_interpret_runtime_toggle_falls_back_to_cpu():
-    """Disabling triton.knobs.runtime.interpret under TRITON_INTERPRET=1 disables CPU Triton
-    dispatch.
-    """
+    """Disabling triton.knobs.runtime.interpret under TRITON_INTERPRET=1 disables CPU Triton dispatch."""
     pytest.importorskip("triton", minversion="3.4")
     code = """
 import torch
@@ -237,7 +234,9 @@ def test_diagonal_expectations_rejects_overflow_64_qubit_integer_mask():
         diagonal_expectations_from_counts(counts, [0, 1 << 64], num_qubits=64)
 
     # Valid max 64-qubit mask succeeds
-    res = diagonal_expectations_from_counts(counts, [0, (1 << 64) - 1], num_qubits=64)
+    res = diagonal_expectations_from_counts(
+        counts, [0, (1 << 64) - 1], num_qubits=64
+    )
     np.testing.assert_allclose(res, [1.0, 0.0], atol=1e-12)
 
 
@@ -247,9 +246,7 @@ def test_diagonal_expectations_rejects_overflow_64_qubit_integer_mask():
 
 
 def test_shadow_plan_randomized_mom_high_weight_no_nan_or_warning():
-    """Weight >= 647 (where 3**w overflows float64) produces finite estimates without NaN or
-    warnings.
-    """
+    """Weight >= 647 (where 3**w overflows float64) produces finite estimates without NaN or warnings."""
     n_qubits = 650
     obs = ["Z" * n_qubits, "Z" + "I" * (n_qubits - 1)]
     plan = ShadowEstimatorPlan(

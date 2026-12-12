@@ -11,9 +11,8 @@ import openqml as qml
 from openqml.errors import ResourceError, ValidationError
 from openqml.ir.parameters import Expression, Parameter, _checked
 from openqml.runtime.backends import ExecutionOptions
-
 ck = pytest.importorskip("openqml.sim._cpu_kernels")
-from openqml.sim import adaptive, batch, dense  # noqa: E402
+from openqml.sim import adaptive, batch, dense
 
 # ---------------------------------------------------------------------------
 # 1. csr_chebyshev_expm_batch OOB & overlap guards
@@ -524,7 +523,6 @@ def test_parameters_scalar_fast_path_and_validation():
 
 def test_ising_cost_diag_batch_upper_triangular_and_overlap_guards():
     import math
-
     n = 10
     J = np.zeros((n, n), dtype=np.float64)
     J[0, 1], J[1, 9], J[2, 5] = 1.5, -0.7, 0.4
@@ -535,11 +533,8 @@ def test_ising_cost_diag_batch_upper_triangular_and_overlap_guards():
     z = np.arange(1 << n, dtype=np.int64)
     s = np.where((z[:, None] >> np.arange(n)) & 1, -1.0, 1.0)
     expected = (
-        0.25
-        + s @ h
-        + J[0, 1] * s[:, 0] * s[:, 1]
-        + J[1, 9] * s[:, 1] * s[:, 9]
-        + J[2, 5] * s[:, 2] * s[:, 5]
+        0.25 + s @ h + J[0, 1] * s[:, 0] * s[:, 1]
+        + J[1, 9] * s[:, 1] * s[:, 9] + J[2, 5] * s[:, 2] * s[:, 5]
     )
     assert np.allclose(out_c, expected, atol=1e-12)
 
@@ -562,27 +557,15 @@ def test_ising_cost_diag_batch_upper_triangular_and_overlap_guards():
     sp_alias = J6.view(np.int8).ravel()[:24].reshape(4, 6)
     with pytest.raises(ValueError, match="overlapping"):
         ck.simulated_bifurcation_ising_batch(
-            J6,
-            np.zeros(6),
-            np.zeros((4, 6)),
-            np.zeros((4, 6)),
-            0.1,
-            1.0,
-            0.5,
-            5,
-            sp_alias,
-            np.empty(4),
+            J6, np.zeros(6), np.zeros((4, 6)), np.zeros((4, 6)), 0.1, 1.0, 0.5, 5, sp_alias, np.empty(4)
         )
 
 
 def test_phase_table_mps_and_pauli_c99_safety_and_scaling():
     import math
-
     s = np.ones(4, dtype=np.complex128)
     with pytest.raises(ValueError, match="unique"):
-        ck.apply_phase_table(
-            s, np.array([0, 0], dtype=np.int32), np.ones(4, dtype=np.complex128), False
-        )
+        ck.apply_phase_table(s, np.array([0, 0], dtype=np.int32), np.ones(4, dtype=np.complex128), False)
     s8 = np.ones(8, dtype=np.complex128)
     with pytest.raises(ValueError, match="overlap"):
         ck.apply_phase_table(s8, np.array([0, 1], dtype=np.int32), s8[:4], False)
@@ -604,12 +587,7 @@ def test_phase_table_mps_and_pauli_c99_safety_and_scaling():
         q_out, n_out = np.empty_like(cur), np.empty_like(nbr)
         ck.mps_move_center_step(cur, nbr, q_out, n_out, 1, False)
         assert np.all(np.isfinite(q_out)) and np.all(np.isfinite(n_out))
-        assert np.allclose(
-            np.tensordot(q_out, n_out, axes=([2], [0])),
-            np.tensordot(cur, nbr, axes=([2], [0])),
-            rtol=1e-12,
-            atol=0.0,
-        )
+        assert np.allclose(np.tensordot(q_out, n_out, axes=([2], [0])), np.tensordot(cur, nbr, axes=([2], [0])), rtol=1e-12, atol=0.0)
 
     cur2 = np.ones((2, 2, 4), dtype=np.complex128)
     nbr2 = np.ones((4, 2, 2), dtype=np.complex128)
@@ -623,23 +601,13 @@ def test_phase_table_mps_and_pauli_c99_safety_and_scaling():
         ck.mps_transfer_right(env, site, 1, env, False)
     buf = np.ones((4, 4), dtype=np.complex128)
     with pytest.raises(ValueError, match="non-overlapping"):
-        ck.mps_contract_2q_gate(
-            buf.ravel()[:8].reshape(2, 2, 2),
-            np.ones((2, 2, 2), dtype=np.complex128),
-            np.eye(4, dtype=np.complex128),
-            buf,
-            False,
-        )
+        ck.mps_contract_2q_gate(buf.ravel()[:8].reshape(2, 2, 2), np.ones((2, 2, 2), dtype=np.complex128), np.eye(4, dtype=np.complex128), buf, False)
     chi = np.ones(16, dtype=np.complex128)
     with pytest.raises(ValueError, match="non-overlapping"):
         ck.pauli_commutator_gradient_batch(
-            chi,
-            np.ones(16, dtype=np.complex128),
-            np.array([1, 2, 3, 4], dtype=np.uint64),
-            np.array([2, 1, 4, 3], dtype=np.uint64),
-            np.array([0, 1, 2, 3], dtype=np.uint32),
-            chi.view(np.float64)[:4],
-            False,
+            chi, np.ones(16, dtype=np.complex128),
+            np.array([1, 2, 3, 4], dtype=np.uint64), np.array([2, 1, 4, 3], dtype=np.uint64),
+            np.array([0, 1, 2, 3], dtype=np.uint32), chi.view(np.float64)[:4], False,
         )
 
 
@@ -666,7 +634,5 @@ def test_grouped_xy_pauli_readouts_10q():
     from openqml import Circuit, PauliString, expectations
 
     c = Circuit(10).h(0).rx(0.4, 1).ry(0.7, 2).cx(0, 3)
-    res = expectations(
-        c, [PauliString("X" + "I" * 9), PauliString("IY" + "I" * 8), PauliString("IIZ" + "I" * 7)]
-    )
+    res = expectations(c, [PauliString("X" + "I" * 9), PauliString("IY" + "I" * 8), PauliString("IIZ" + "I" * 7)])
     assert len(res) == 3 and np.all(np.isfinite(res))

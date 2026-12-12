@@ -576,7 +576,9 @@ class ComplexRBMWavefunction:
         lp = self.log_psi(spins)
         return np.complex128(np.exp(lp)) if np.ndim(lp) == 0 else np.exp(lp)
 
-    def _log_derivatives_from_tanh(self, s2d: np.ndarray, tanh_theta: np.ndarray) -> np.ndarray:
+    def _log_derivatives_from_tanh(
+        self, s2d: np.ndarray, tanh_theta: np.ndarray
+    ) -> np.ndarray:
         batch, n = s2d.shape
         m = self.num_hidden
         out = np.empty((batch, n + m + n * m), dtype=np.complex128)
@@ -1095,7 +1097,7 @@ class QuantumVMCSolver:
                         e_loc += me * ratio
             else:
                 l2c_s = _get_l2c_sum()
-                for grp in obs.flip1_groups:
+                for idx_k, grp in enumerate(obs.flip1_groups):
                     q = grp.flip_indices[0]
                     sq2 = -2.0 * s_c[:, q]
                     log_ratio = sq2 * a[q]
@@ -1165,14 +1167,12 @@ class QuantumVMCSolver:
                     e_loc += me * ratio
             else:
                 l2c_s = _get_l2c_sum()
-                for grp in obs.flip2_groups:
+                for idx_k, grp in enumerate(obs.flip2_groups):
                     q0, q1 = grp.flip_indices
                     sq2_0 = -2.0 * s_c[:, q0]
                     sq2_1 = -2.0 * s_c[:, q1]
                     log_ratio = sq2_0 * a[q0] + sq2_1 * a[q1]
-                    theta_flip = (
-                        theta + sq2_0[:, None] * w[q0][None, :] + sq2_1[:, None] * w[q1][None, :]
-                    )
+                    theta_flip = theta + sq2_0[:, None] * w[q0][None, :] + sq2_1[:, None] * w[q1][None, :]
                     log_ratio += np.sum(_stable_log2cosh(theta_flip), axis=1) - l2c_s
                     re = np.clip(log_ratio.real, -700.0, grp.max_re)
                     ratio = np.exp(re + 1.0j * log_ratio.imag)
@@ -1375,7 +1375,9 @@ class QuantumVMCSolver:
 
     # Quantum Geometric Tensor (QGT), Energy Force Vector & MinSR
 
-    def _validate_weights(self, n_samp: int, weights: np.ndarray | None) -> np.ndarray:
+    def _validate_weights(
+        self, n_samp: int, weights: np.ndarray | None
+    ) -> np.ndarray:
         if weights is None:
             return np.full(n_samp, 1.0 / n_samp, dtype=np.float64)
         if isinstance(weights, (str, bytes, Mapping)) or _contains_bool(weights):
@@ -1392,7 +1394,9 @@ class QuantumVMCSolver:
             raise ValidationError("weights must be a finite non-negative 1D real array.")
         w = raw_w.astype(np.float64, copy=False)
         if w.shape != (n_samp,) or np.any(w < 0.0) or not np.all(np.isfinite(w)):
-            raise ValidationError("weights must be a finite non-negative 1D array matching spins.")
+            raise ValidationError(
+                "weights must be a finite non-negative 1D array matching spins."
+            )
         w_sum = float(np.sum(w))
         if w_sum <= 0.0:
             raise ValidationError("weights must have strictly positive sum.")
@@ -1545,8 +1549,7 @@ class QuantumVMCSolver:
         diag_shift: float | None = None,
         sr_solver: str | None = None,
     ) -> tuple[np.ndarray, float, float, float]:
-        """Compute the SR/MinSR parameter update ``delta`` without materializing ``S`` when ``P >
-        N_s``.
+        """Compute the SR/MinSR parameter update ``delta`` without materializing ``S`` when ``P > N_s``.
 
         Returns ``(delta, energy, variance, grad_norm)``.
         """
