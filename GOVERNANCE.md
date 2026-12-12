@@ -7,10 +7,10 @@ merging and releasing changes. This document grants no account permissions.
 ## Decisions
 
 Routine fixes and maintenance are handled in pull requests. Maintainers review
-the behavior, applicable CI, numerical checks, compatibility and documentation.
-Changes spanning multiple workflows describe their shared execution path and
-integration checks in the pull request. Disagreements and their resolution are
-recorded there; unresolved concerns can be raised in a repository issue.
+the behavior, relevant CI results, numerical checks, compatibility, and
+documentation. When a change spans multiple workflows, describe its shared
+execution path and integration checks in the pull request. Record disagreements
+and their resolutions there. Raise unresolved concerns in a repository issue.
 
 New public APIs, breaking changes, dependencies and substantial algorithmic
 changes need a documented rationale, limitations and migration impact before

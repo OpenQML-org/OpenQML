@@ -1,8 +1,8 @@
 # Stateful and generative models
 
-`HybridArchitecture` composes convolution, state attention, ordered-pair graphs,
-quantum KAN, recurrent memory and Born readouts across PyTorch, JAX and Flax.
-This is a supported set, not an exhaustive implementation of quantum deep learning.
+Use `HybridArchitecture` to build recurrent networks or models that generate
+probability distributions over discrete outputs. The same architecture
+constructors support PyTorch, JAX, and Flax.
 
 | Model | Entry point | Quantum computation |
 | --- | --- | --- |
@@ -37,20 +37,20 @@ metrics = trainer.step(
 generated, carry = model.sample_tokens(16, prompt=tokens[:1], seed=7)
 ```
 
-`vocab_qubits=k` selects `2**k` symbols. The default POVM permits more symbols
-than memory basis states; more outcomes do not increase accessible memory
-information. `measurement="basis"` requires `memory_qubits >= k`.
-Teacher forcing uses zero BOS features followed by previous tokens, without
-target leakage. Pass `mask[B,T]` to `shifted_tokens`, network inputs
-`{"x": features, "mask": mask}` and `born_nll`. Masked IDs may use `-1`.
-`reset_mask[B,T]` resets active segment starts and their BOS features.
+`vocab_qubits=k` selects `2**k` symbols. The default POVM can represent a
+vocabulary larger than the set of memory basis states.
+`measurement="basis"` requires `memory_qubits >= k`.
+Teacher forcing uses zero features at the start of a sequence and each
+previous token as the input for the next prediction. Pass the `[B, T]` mask to
+`shifted_tokens`, the model input dictionary, and `born_nll`. Masked IDs may
+use `-1`. Use `reset_mask` to reset the memory and the start-of-sequence
+features at segment boundaries.
 
-JAX/Flax trainer losses must reduce token losses to one value per example:
-`born_nll(p, ids, backend="jax", reduction="none").mean(axis=-1)`.
-Existing gradient accumulation, optimizer groups, depth schedules and
-checkpoints apply. Generative/language constructor `depth` counts prefix
-blocks; the allocated architecture adds one terminal probability head. That
-head remains active during prefix curricula, including active depth zero.
+For JAX or Flax, reduce the token losses to one value per training example
+using `born_nll(p, ids, backend="jax", reduction="none").mean(axis=-1)`.
+The generative and language model constructors use `depth` to count blocks
+before the probability head. The head stays active as the scheduled depth
+changes, including when no prefix blocks are active.
 
 ## Explicit recurrent state
 

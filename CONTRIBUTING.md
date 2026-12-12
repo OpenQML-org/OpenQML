@@ -7,26 +7,25 @@ APIs or numerical limits.
 ## Development
 
 Install the core and development tools with `python -m pip install -e '.[dev]'`.
-Install the integrations needed for the change; CI also exercises the complete
-`.[all,dev]` installation. Run relevant tests, `ruff check .` and
-`ruff format --check .`. Build with `python -m build` and check distributions
-with `python -m twine check dist/*` when packaging changes.
+Install the integrations needed for your change. CI also tests the
+`.[all,dev]` installation. Run the relevant tests, `ruff check .`, and
+`ruff format --check .`. For packaging changes, build with `python -m build`
+and check the distributions with `python -m twine check dist/*`.
 
 Add a focused regression test for a corrected numerical, execution or API
 contract. The installed package contains runtime modules and typing metadata.
-Performance statements must identify the workload,
-precision, device and measured boundary. CPU checks do not establish GPU or
-QPU throughput.
+For performance measurements, report the workload, precision, device, and
+which operations the timing includes.
 
 ## Compatibility and release
 
 Preserve supported Python/framework versions and documented public imports.
-Validate public types before backend dispatch or large allocations. Invalid
-inputs must raise an appropriate OpenQML exception rather than leaking an
-incidental attribute or container error. Preserve autodiff and device placement.
+Validate public inputs before backend dispatch or large allocations. Raise
+the appropriate OpenQML exception for invalid inputs. Preserve autodiff
+and device placement.
 
 Releases use the existing test/build workflow and PyPI trusted publishing.
 The version in `pyproject.toml` and `openqml.__version__` must agree. Maintainers
-verify the installed distribution against the merged source. Security reports
-follow [SECURITY.md](SECURITY.md); project decisions follow
-[GOVERNANCE.md](GOVERNANCE.md).
+verify the installed distribution against the merged source. See the
+[security policy](SECURITY.md) for reporting instructions and
+[governance](GOVERNANCE.md) for project decisions.

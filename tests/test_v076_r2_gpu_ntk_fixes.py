@@ -43,10 +43,11 @@ def test_launch_clifford_rowsum_xor_zero_extent_returns_early(monkeypatch):
     """n_rows == 0 or n_words == 0 must return immediately without launching the kernel."""
     tk = pytest.importorskip("openqml.sim._triton_kernels")
 
-    def _forbid_launch(*_args, **_kwargs):
-        raise AssertionError("Kernel should not be launched for zero-extent inputs")
+    def _forbid_triton(*_args, **_kwargs):
+        raise AssertionError("Zero-extent inputs should not initialize Triton")
 
-    monkeypatch.setattr(tk, "_clifford_rowsum_xor_kernel", _forbid_launch)
+    monkeypatch.setattr(tk, "_TRITON_READY", False)
+    monkeypatch.setattr(tk, "_ensure_triton", _forbid_triton)
 
     # Zero rows
     xt0 = torch.empty((0, 4), dtype=torch.int64)

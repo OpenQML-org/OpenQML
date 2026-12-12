@@ -5193,8 +5193,7 @@ def launch_clifford_rowsum_xor(x_tab, z_tab, mask_rows, pivot_row: int):
     """
     GPU Triton parallel 64-bit word-packed stabilizer rowsum XOR update across arbitrary N qubits.
     """
-    if not _TRITON_READY:
-        _ensure_triton()
+    _ensure_torch()
     dev = x_tab.device if isinstance(x_tab, torch.Tensor) else torch.device("cpu")
     xt = torch.as_tensor(x_tab, device=dev, dtype=torch.int64).clone().contiguous()
     zt = torch.as_tensor(z_tab, device=dev, dtype=torch.int64).clone().contiguous()
@@ -5202,6 +5201,8 @@ def launch_clifford_rowsum_xor(x_tab, z_tab, mask_rows, pivot_row: int):
     n_rows, n_words = int(xt.shape[0]), int(xt.shape[1])
     if n_rows == 0 or n_words == 0:
         return xt, zt
+    if not _TRITON_READY:
+        _ensure_triton()
     px = xt[int(pivot_row)].clone().contiguous()
     pz = zt[int(pivot_row)].clone().contiguous()
     blk_w = 64 if n_words >= 64 else max(1, 1 << (n_words - 1).bit_length())

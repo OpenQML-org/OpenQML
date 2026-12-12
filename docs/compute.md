@@ -203,10 +203,10 @@ the path printed by `brew --prefix libomp`. An observed missing `omp.h` raises
 an actionable `ResourceError`; other C++ compilation failures retain their
 native exceptions. Portable macOS CI installs and configures this prerequisite.
 
-On legacy Dynamo, resolve lazy module/function references before constructing
-a compiled callback, for example `norm = oq.finance.transport_dual_norm`.
-Use that reference in the callback so first-use namespace discovery stays
-outside the graph capture.
+With older versions of TorchDynamo, resolve lazily imported functions before
+defining a compiled callback. For example, import `expectations` from `openqml`
+and call that function inside the callback. This keeps namespace lookup outside
+graph capture.
 
 Compilation has an initial cost, and small circuits can remain faster eagerly.
 TorchInductor can delegate unsupported complex operators to native kernels.
@@ -326,12 +326,6 @@ reduces repeated preparation; exact Gaussian attention still has quadratic
 arithmetic in the token count. The separate positive-feature attention mode
 retains its linear sufficient-statistic calculation.
 
-Small-factor financial solves reuse one native pivoted LU for the primal solve
-and its true-residual correction. Torch and JAX keep that factorization local
-to a single solve; numerical arrays never enter the metadata cache. Implicit
-derivatives still solve the original factor operator. NumPy retains its checked
-LAPACK solve without adding SciPy to the core dependencies.
-
 The shared LRU cache defaults to 256 entries and 8 MiB of conservatively counted
 Python metadata. NumPy einsum paths are keyed by equation, shapes and memory
 policy. Shape-specialized tensor contraction descriptors are interned across
@@ -340,9 +334,10 @@ programs execute preallocated slots without rebuilding node dictionaries.
 Expanded broadcast/reshape copies are admitted before GEMM. If those copies
 exceed the budget, a direct contraction traverses the original broadcast strides.
 A per-key future prevents duplicate compilation while unrelated keys build
-concurrently. Cache publication is locked; clearing a cache invalidates pending
-publication from its previous generation. Oversized entries bypass retention; either zero cache limit
-disables retention. `clear_cache()` releases metadata and resets counters.
+concurrently. A lock protects cache updates. Clearing the cache prevents
+in-progress entries from being added to the new cache. Oversized entries bypass
+the cache. A limit of zero entries or bytes disables retention. `clear_cache()`
+releases stored metadata and resets the counters.
 
 Cached objects are immutable metadata. Parameter values, activation arrays,
 device tensors, autograd graphs and provider results stay outside this cache.

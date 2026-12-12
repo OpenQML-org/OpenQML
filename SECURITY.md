@@ -1,7 +1,7 @@
 # Security policy
 
 Security fixes target the current public PyPI release. Users of older releases
-should upgrade; any backport is announced explicitly by the maintainers.
+should upgrade. Maintainers announce any backports.
 
 ## Reporting
 
@@ -23,7 +23,7 @@ limit bypasses, credential exposure or untrusted extension boundaries. Numerical
 accuracy and performance defects normally belong in ordinary issues unless
 their impact creates a security concern.
 
-Registered adapters and backends execute Python code supplied by the caller;
-they are not a sandbox. Do not execute untrusted Python or load untrusted pickle
-files. Keep QPU credentials in the provider's supported configuration, and
+Registered adapters and backends execute Python code supplied by the caller.
+Use adapters, backend code, and pickle files only from sources you trust.
+Keep QPU credentials in the provider's supported configuration and
 exclude them from circuit metadata, checkpoints and bug reports.

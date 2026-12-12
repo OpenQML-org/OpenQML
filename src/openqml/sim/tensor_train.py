@@ -1548,6 +1548,7 @@ def _solve_two_site_ground(
     betas = np.empty(max_iter, dtype=np.float64)
     Q[0] = v0
     m_actual = max_iter
+    restarted = False
     for k in range(max_iter):
         if use_c_kernel:
             c_fn(l_ck, w1_ck, w2_ck, r_ck, Q[k].reshape(shape), out_ck)
@@ -1573,13 +1574,23 @@ def _solve_two_site_ground(
             break
         if beta < 1e-12:
             betas[k] = 0.0
-            m_actual = k + 1
-            break
+            rng = np.random.default_rng(dim + k)
+            restart_vector = rng.normal(size=dim) + 1j * rng.normal(size=dim)
+            orthogonal_basis = Q_k.conj()
+            for _ in range(2):
+                restart_vector -= (orthogonal_basis @ restart_vector) @ Q_k
+            restart_norm = float(np.linalg.norm(restart_vector))
+            if restart_norm < 1e-12:
+                m_actual = k + 1
+                break
+            Q[k + 1] = restart_vector / restart_norm
+            restarted = True
+            continue
         betas[k] = beta
         Q[k + 1] = w / beta
 
         # Check Ritz residual periodically for early convergence
-        if k >= 6 and (k & 3) == 2:
+        if not restarted and k >= 6 and (k & 3) == 2:
             _, ev_chk = sp_linalg.eigh_tridiagonal(
                 alphas[: k + 1],
                 betas[:k],

@@ -1,9 +1,17 @@
 # Cross-framework quantum programming
 
-OpenQML imports Qiskit, Cirq, PennyLane and OpenQASM circuits into a shared IR.
-Use `convert` to import, check compatibility and export in one call.
-JSON and IR targets work with the core installation. Install the corresponding
-extra when importing or exporting a native SDK object.
+OpenQML imports Qiskit, Cirq, PennyLane, and OpenQASM circuits into a shared
+intermediate representation (IR). Use `convert` to import, check compatibility,
+and export in one call. Use `diagnose` to check a source against a target before
+exporting it.
+
+| Integration | Installation |
+| --- | --- |
+| Qiskit | `python -m pip install 'openqml[qiskit]'` |
+| Cirq | `python -m pip install 'openqml[cirq]'` |
+| PennyLane | `python -m pip install 'openqml[pennylane]'` |
+| JSON, IR, and built-in OpenQASM support | `python -m pip install openqml` |
+| Optional OpenQASM parser and SDK integration | `python -m pip install 'openqml[qasm]'` |
 
 Qiskit circuits with a transpiler layout are imported in logical wire order.
 Extra idle wires can be removed. If the layout uses additional active wires,
@@ -50,7 +58,7 @@ means physical measurement; `has_classical_outputs` also includes assignments.
 NumPy counts, native density execution and conversion verification retain
 overwritten final storage and merge branches after dead writes.
 
-Qiskit Bool/Uint variables, bit and register assignments, and indexed writes
+Qiskit `Bool` and `Uint` variables, bit and register assignments, and indexed writes
 lower to classical bits and bounded decisions. An indexed store selects its
 destination and reads its value from the same pre-write state. Whole-register
 stores snapshot overlapping operands before changing any destination bit.
@@ -185,11 +193,11 @@ The source representation follows
 
 ## Typed classical predicates
 
-The Qiskit IR route additionally accepts pure `Bool`/`Uint` expressions over
-declared classical bits/registers: `logic_not`, `logic_and`, `logic_or`,
-`bit_not`, `bit_and`, `bit_or`, `bit_xor`, equality/inequality and all unsigned
-ordered comparisons. Bool/Uint casts implement nonzero truth conversion,
-unsigned truncation and zero extension. Uint addition, subtraction and
+The Qiskit IR route also accepts `Bool` and `Uint` expressions over declared
+classical bits and registers. It handles `logic_not`, `logic_and`, `logic_or`,
+`bit_not`, `bit_and`, `bit_or`, `bit_xor`, and all unsigned comparisons.
+Casts between `Bool` and `Uint` implement nonzero truth conversion, unsigned
+truncation, and zero extension. Unsigned addition, subtraction, and
 multiplication use the expression's declared width, including modulo `2**width`
 overflow. Logical shifts and bit indexing accept constant selectors or dynamic
 selectors whose full bit-vector range is provably inside the operand width.
@@ -209,7 +217,7 @@ correlations between bits. A selector whose only possible values are 1 and 2
 can therefore index a three-bit word even when independent bit bounds would
 allow 3. Predicate decisions still complete before either selected payload.
 
-The portable predicate language uses Bool and Uint. Signed and floating-point
+The portable predicate language uses `Bool` and `Uint`. Signed and floating-point
 classical arithmetic and hardware timing need additional frontend support.
 
 A bit-vector compiler lowers these predicates into reduced ordered binary
@@ -400,10 +408,14 @@ original input circuit remains unchanged. Direct SDK exporters use the same
 constant-folding boundary as conversion plans and compatibility diagnostics.
 
 
-## Expressiveness Boundaries and Honest Scope
+## Conversion limits
 
-OpenQML's cross-framework interoperability (`convert`, `diagnose`, `interop_capabilities`, and `DynamicControlFlowLowerer`) is a **verified circuit and structured dynamic-control converter**, not a lossless universal compiler for arbitrary dynamic quantum-classical programs.
+Call `openqml.interop_capabilities(target)` to check target support for
+mid-circuit measurement, conditional branches, loops, and classical bit writes.
+OpenQASM 3 can retain the supported classical bit assignments in
+`DynamicProgramIR`. A static deferred-measurement conversion requires a program
+without runtime writes to classical bits.
 
-- Call `openqml.interop_capabilities(target)` to inspect explicit per-framework support (`is_lossless_universal_compiler=False` across all targets) for mid-circuit measurement, `if/else`, `while`/`break`/`continue`, and classical bit assignments.
-- `DynamicProgramIR` supports constant and boolean classical bit assignments (`0`, `1`, `~`, `^`, `&`, `|`) in OpenQASM 3 export and statevector simulation, and explicitly refuses lossy static deferred-measurement lowering when runtime classical bit mutations are present.
-- Arbitrary host-language classical arithmetic, external callbacks, and unsupported target dynamic constructs raise explicit `ConversionError` / `ValidationError` diagnostics rather than being silently dropped or approximated.
+Unsupported callbacks, host-language expressions, and control constructs
+raise `ConversionError` or `ValidationError`. Check the diagnostic to find
+the operation and target constraint involved.

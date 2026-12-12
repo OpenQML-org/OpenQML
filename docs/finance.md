@@ -1,30 +1,56 @@
-# Quantum–classical quantitative finance
+# Portfolio allocation, pricing, and risk
 
-`openqml.finance` provides portfolio selection circuits, payoff oracles, and
-risk estimators. The high-level interfaces also provide classical allocation
-and rolling backtests.
+`openqml.finance` provides portfolio allocation, rolling backtests, tail-risk
+estimation, and derivatives pricing. Use the high-level estimators with return
+arrays, or work with individual plans when you need control over the circuit
+and solver.
 
-## Modules
+## Portfolio allocation and backtests
 
-- **`openqml.finance.quantum`**: Hard-cardinality portfolio QUBOs, Ising Hamiltonians, and constraint-preserving XY/CD-QAOA circuits (`CardinalityProblem`, `CardinalityQAOAPlan`, `PortfolioSelection`).
-- **`openqml.finance.quantum_portfolio`**: Warm-Start CVaR-QAOA and Recursive QAOA (`WarmStartCVaRQAOAPlan`, `RecursiveQAOAPlan`, `optimize_cardinality_portfolio`) combining convex classical warm-starts with quantum combinatorial search under cardinality constraints.
-- **`openqml.finance.pricing`**: Coherent bounded-payoff quantum oracle encoding (`PayoffOraclePlan`) for amplitude-estimation-based pricing and risk estimation.
-- **`openqml.finance.rough_vol_iqae`**: Rough Bergomi stochastic volatility pricing coupled with matrix-free Iterative Quantum Amplitude Estimation (`IterativeQuantumAmplitudeEstimator`, `RoughBergomiQuantumPricer`).
-- **`openqml.finance.copula`**: Quantum Circuit Born Machine (QCBM) multivariate copula modeling (`QuantumCopulaPlan`) for joint tail dependence generation.
-- **`openqml.finance.df_dro`**: Decision-Focused Wasserstein Distributionally Robust Optimization (`DecisionFocusedWDROPlan`, `BoundedSpectrumPolicy`, `DeadzoneProjectionPlan`) pairing bounded quantum-expectation spectral policies with differentiable $L_1$ transaction-cost deadzone projections.
-- **`openqml.finance.dropin`**: High-level entry points (`QuantPortfolioOptimizer`, `QuantAlphaSignal`, `QuantRiskEstimator`) exposing explicit execution-path metadata (`is_quantum_path`, `execution_path`) and transaction-cost-aware rolling backtests with daily weight drift.
+Pass an array of shape `(observations, assets)` to
+`QuantPortfolioOptimizer.optimize(returns)`. Each column holds one asset's
+arithmetic returns in chronological order. Set `cardinality` to limit the
+allocation to a fixed number of assets. Set `max_weight` to cap each position.
+The result includes `weights`, `mode_used`, and `is_quantum_path`, which
+indicates whether the selected allocation uses a circuit-based method.
 
-## Execution paths
+Use `.backtest(returns, rebalance_every=20, lookback=60)` to fit weights on
+rolling windows and evaluate subsequent returns. Weights drift with realized
+returns between rebalances. Use `transaction_cost_bps` and `slippage_bps` to
+set trading costs. For a single cardinality-constrained solve, call
+`optimize_cardinality_portfolio`.
+
+## Tail risk and pricing
 
 - `QuantRiskEstimator` defaults to `method="classical"`. The
-  `method="iqae_simulation"` option estimates an encoded payoff using simulated
-  amplitude-estimation shots.
-- `QuantPortfolioOptimizer` reports the chosen solver in `execution_path` and
-  identifies circuit-based allocations with `is_quantum_path`.
-- `QuantumTailRiskEstimator` reuses the distribution preparation across CDF
-  and excess-loss estimates. If a CDF interval straddles the VaR threshold,
-  it resolves the comparison using the supplied probability weights. It bounds
-  CVaR by the supported losses.
-- IQAE query counts model calls to the state-preparation oracle and its
-  inverse. They track algorithmic work separately from state preparation,
-  device execution time, and trading outcomes.
+  result contains value at risk (`var`), expected shortfall (`cvar`),
+  and `execution_path`. The `method="iqae_simulation"` option adds a simulated
+  iterative quantum amplitude estimation (IQAE) result in `iqae_cvar` when
+  the input supports that computation.
+- `QuantumTailRiskEstimator` accepts a finite loss distribution. It reuses
+  the preparation across cumulative probability and excess-loss estimates.
+  When the cumulative probability interval straddles the VaR threshold, it
+  uses the supplied probability weights to resolve the cutoff.
+- `PayoffOraclePlan` encodes bounded payoffs under an explicitly prepared
+  probability distribution. Call `.estimate()` to estimate the discounted
+  payoff or `.classical_value(probabilities)` when scenario probabilities are
+  already available. IQAE query counts describe the work of the estimator.
+  Oracle preparation and device runtime depend on the encoding and backend.
+
+## Finance modules
+
+| Module | Use it for |
+| --- | --- |
+| `quantum` | Build fixed-cardinality portfolio objectives and QAOA circuits with `CardinalityProblem` and `CardinalityQAOAPlan`. |
+| `quantum_portfolio` | Solve cardinality-constrained portfolios with warm-start CVaR-QAOA or recursive QAOA. |
+| `quantum_risk` | Estimate portfolio tail risk from explicit losses with `QuantumTailRiskEstimator`. |
+| `pricing` | Encode a finite payoff table with `PayoffOraclePlan`. |
+| `rough_vol_iqae` | Price options under rough Bergomi stochastic volatility with `RoughBergomiQuantumPricer`. |
+| `quantum_greeks` | Estimate option sensitivities and price selected derivatives. |
+| `credit_risk` | Estimate losses from credit portfolios with `QuantumCreditRiskEstimator`. |
+| `copula` | Fit joint return distributions and generate stress scenarios with `QuantumCopulaPlan`. |
+| `df_dro` | Train a decision-focused Wasserstein distributionally robust allocation policy with `DecisionFocusedWDROPlan`. |
+| `dropin` | Allocate portfolios, estimate tail risk, and fit factor signals with the high-level interfaces. |
+
+See the [getting started guide](TEN_MINUTE_GUIDE.md#allocate-a-portfolio-and-estimate-risk)
+for a portfolio workflow.

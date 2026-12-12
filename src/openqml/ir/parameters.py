@@ -699,6 +699,10 @@ def _evaluate_graph(value, bindings):
 
 
 def _evaluate(value, bindings):
+    from ..compute.kernel import _torch_compiling
+
+    if _torch_compiling():
+        return _evaluate_torch_trace(value, bindings)
     plan = getattr(value, "_eval_plan", None)
     if plan is None:
         plan = _compile_eval_plan(value)
@@ -763,6 +767,22 @@ def _evaluate(value, bindings):
         if all_np_or_scalar:
             return _run_plan_numpy(plan.instructions, plan.num_slots, pvals)
     return _run_plan_general(plan.instructions, plan.num_slots, pvals)
+
+
+def _evaluate_torch_trace(value, bindings):
+    pending = [(value, False)]
+    results = []
+    while pending:
+        node, ready = pending.pop()
+        if node.op is None:
+            results.append(_leaf_value(node, bindings))
+        elif ready:
+            inputs = [results.pop() for _ in node.args]
+            results.append(_apply(node.op, tuple(inputs[::-1])))
+        else:
+            pending.append((node, True))
+            pending.extend((child, False) for child in reversed(node.args))
+    return results[0]
 
 
 def _rewrite_expression(value, mapping, *, substitute=False, memo=None):

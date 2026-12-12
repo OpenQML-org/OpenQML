@@ -1,27 +1,25 @@
-# Models and Estimators
+# Models and estimators
 
+OpenQML offers two ways to work with models. The high-level layers and estimators
+take NumPy arrays or connect to an existing framework model. `HybridArchitecture`
+lets you configure an entire network, including convolution, attention, and graph
+message passing. See [hybrid training](hybrid-training.md) for training and
+checkpointing.
 
-For framework-native training, use the interfaces in the hybrid training guide. The higher-level compatibility layers provide a smaller application API.
-
-OpenQML provides two levels of modeling interfaces:
-
-1. High-level layers and tabular estimators (`QuantumLinear` / `HybridLinear`, `QuantumResidualBlock` / `HybridResidualBlock`, `HybridMLP`, `QuantumFeatureMap`, `QuantumClassifier` / `HybridClassifier`, `QuantumRegressor` / `HybridRegressor`, and the `create_model` / `list_models` factory) for tabular ML, PyTorch, JAX, and Flax workflows.
-2. Structured hybrid architectures (`HybridArchitecture`, `Model`, `LindbladPlan`) for explicit control over convolution, attention, graph message passing, and open-system dynamics.
-
-## High-Level ML Models and Estimators
+## High-level layers and estimators
 
 | Interface | Style | Key Methods |
 | --- | --- | --- |
 | `QuantumLinear` / `HybridLinear(in_features, out_features, capacity="medium", residual=True)` | Linear layer | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
 | `QuantumResidualBlock` / `HybridResidualBlock(dim, capacity="medium", residual_scale=0.2)` | Pre-LayerNorm residual block | `.forward(x)`, `.to_torch()`, `.as_jax()`, `.as_flax()`, `.summary()` |
 | `HybridMLP(in_features, hidden_dim, out_features, num_layers=2, capacity="small")` | Multi-layer hybrid MLP | `.forward(x)`, `__call__(x)`, `.to_torch()` |
-| `QuantumFeatureMap(in_features, out_features=None, capacity="medium")` | Scikit-learn transformer | `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
+| `QuantumFeatureMap(in_features, out_features=None, capacity="medium")` | NumPy feature transformer | `.fit(X)`, `.transform(X)`, `.fit_transform(X)`, `.kernel_matrix(X1, X2=None)` |
 | `QuantumClassifier` / `HybridClassifier(in_features=None, n_classes=None, capacity="medium", epochs=30, lr=0.05)` | Tabular classifier | `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, `.score(X, y)` |
 | `QuantumRegressor` / `HybridRegressor(in_features=None, out_features=1, capacity="medium", epochs=30, lr=0.05)` | Tabular regressor | `.fit(X, y)`, `.predict(X)`, `.score(X, y)` |
-| `create_model(architecture, **kwargs)` / `list_models()` | Model-zoo factory | Instantiates `moe`, `moe_transformer`, `mamba`, `sequence`, `graph_layer`, `gnn`, `latent_attention`, `reasoner`, `memory`, `sequence_memory`, `neuro_symbolic`, `topology` |
-| `Model(task="regression" \| "classification" \| "forecast", ...)` | High-level PyTorch/JAX/Flax trainer | `.fit(x, y)`, `.predict(x)`, `.evaluate(x, y)`, `.save(path)` / `Model.load(path)` |
+| `create_model(architecture, **kwargs)` / `list_models()` | Model factory | List and create registered models by name. |
+| `Model(task="regression" \| "classification", ...)` | Array-based trainer | `.fit(x, y)`, `.predict(x)`, `.evaluate(x, y)`, `.save(path)`, and `Model.load(path)` |
 
-### Quick Tabular Example
+### Fit tabular data
 
 ```python
 import numpy as np
@@ -44,7 +42,7 @@ print(
 )
 ```
 
-## Structured Hybrid Architectures
+## Structured hybrid architectures
 
 External `QuantumLayer` instances support `gradient_method="batched-shift"`
 to pack forward readouts and their derivative stencil before the first result.
@@ -55,9 +53,9 @@ For KAN, recurrent memory, Born generators, autoregressive sequence models and
 quantum-state diffusion, see [Stateful and generative models](frontier-models.md).
 
 The model families use `HybridArchitecture` and share parameter names, depth
-curricula, optimizers, checkpoints and execution planning across PyTorch, JAX
-and Flax. Constructors return architecture specifications; call
-`architecture.build("torch" | "jax" | "flax")` to select tensor ownership.
+schedules, and execution planning across PyTorch, JAX, and Flax. Each constructor
+returns an architecture specification. Pass `"torch"`, `"jax"`, or `"flax"`
+to `architecture.build()` to create the model in that framework.
 
 | Model | Constructor | Input | Default output |
 | --- | --- | --- | --- |

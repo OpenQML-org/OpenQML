@@ -1,28 +1,32 @@
-# Deep Learning with OpenQML
+# Deep learning with OpenQML
 
+Start with `QuantumLinear` or `QuantumResidualBlock` to add a layer to an
+existing PyTorch, JAX, or Flax model. Use `HybridArchitecture` when you want
+OpenQML to assemble the network. For optimizers and training loops, see the
+[hybrid training guide](hybrid-training.md).
 
-For framework-native training, use the interfaces in the hybrid training guide. The higher-level compatibility layers provide a smaller application API.
+## Neural network layers
 
-OpenQML provides neural layers that work with PyTorch, JAX, and Flax using standard `in_features`, `out_features`, and `capacity` arguments (`QuantumLinear`, `QuantumResidualBlock`, `suggest_config`, and `embed_quantum_layer`).
+### Capacity presets
 
-## Neural Network Layers
+Set `capacity` to `"small"`, `"medium"`, or `"expressive"`. The preset sets the
+internal dimension and the number of mixing blocks.
 
-### Capacity Presets
-
-Each high-level layer accepts `capacity="small" | "medium" | "expressive"`, trading off nonlinear mixing width against forward-pass latency:
-
-| Capacity | Internal Bottleneck (`latent_dim`) | Mixing Blocks | Typical Use |
+| Capacity | Internal dimension (`latent_dim`) | Mixing blocks | Typical use |
 | --- | --- | --- | --- |
 | `"small"` | 4 | 1 | Low-latency inference, fast prototyping |
 | `"medium"` | 6 | 2 | Default for tabular and MLP blocks |
 | `"expressive"` | 8 | 3 | Higher-order nonlinear interactions |
 
-Call `suggest_config(in_features, out_features, latency_budget_ms=10.0)` to pick a preset from tensor dimensions and a latency target.
+Call `suggest_config(in_features, out_features, latency_budget_ms=10.0)` for a
+preset based on feature dimensions and an estimated latency budget.
 
 ### `QuantumLinear` and `QuantumResidualBlock`
 
-- `QuantumLinear(in_features, out_features, *, capacity="medium", residual=True, bias=True, seed=None)`: linear layer with an optional residual skip projection.
-- `QuantumResidualBlock(dim, *, capacity="medium", residual_scale=0.2, seed=None)`: pre-LayerNorm residual block computing `x + residual_scale * QuantumLinear(LayerNorm(x))`.
+- `QuantumLinear(in_features, out_features, ...)` projects features with a
+  trainable nonlinear branch and an optional linear shortcut.
+- `QuantumResidualBlock(dim, ...)` applies layer normalization before its
+  trainable branch and scales that branch by `residual_scale`.
 - Both layers expose `.forward(x)` (NumPy), `.summary()`, `.to_torch(dtype=None)`, `.as_jax()`, and `.as_flax()`.
 
 ```python
@@ -43,9 +47,12 @@ y = net(x)
 y.sum().backward()
 ```
 
-### Replacing a Linear Layer in an Existing PyTorch Model
+### Replace a linear layer in an existing PyTorch model
 
-`embed_quantum_layer(model, target_layer=None, *, capacity="medium", residual=True, seed=None)` replaces a `nn.Linear` layer in place (defaulting to the second-to-last `nn.Linear` when `target_layer=None`), preserving input/output shapes and copying the existing linear weights onto the residual shortcut:
+`embed_quantum_layer(model, target_layer=None, ...)` replaces an `nn.Linear`
+layer while preserving its input and output dimensions. By default, it chooses
+the second-to-last linear layer, or the only one if the model has just one.
+With `residual=True`, the replacement copies the existing weights to its shortcut.
 
 ```python
 import torch
@@ -58,7 +65,7 @@ embed_quantum_layer(mlp, capacity="medium", residual=True, seed=7)
 optimizer = torch.optim.AdamW(mlp.parameters(), lr=1e-2)
 ```
 
-### JAX and Flax Usage
+### Use layers in JAX and Flax
 
 ```python
 import jax
@@ -76,13 +83,16 @@ variables = flax_block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
 out = flax_block.apply(variables, jnp.ones((4, 8)))
 ```
 
-### Standalone NumPy Estimators & Feature Maps
+### NumPy estimators and feature maps
 
-For tabular tasks without PyTorch or JAX, use `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` directly with NumPy arrays (see [Models & Estimators](models.md)).
+Use `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` directly
+with NumPy arrays. See [models and estimators](models.md).
 
-## `HybridArchitecture` and Progressive Training
+## `HybridArchitecture` and progressive training
 
-When you want explicit control over hybrid block composition, progressive depth curricula, MPO projections, or custom quantum cells, use `HybridArchitecture`. It defines the hybrid blocks, quantum cells, projection representations, parameter layout, and resource policy once; PyTorch, JAX, and Flax execute the same program with the same canonical parameter names.
+`HybridArchitecture` defines the blocks, quantum cells, projections, parameter
+layout, and resource policy. PyTorch, JAX, and Flax use the same architecture
+and parameter names.
 
 ## Model composition
 

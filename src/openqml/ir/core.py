@@ -208,7 +208,7 @@ def _fast_condition(bits: tuple[int, ...], value: int) -> ClassicalCondition:
     return cond
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Operation:
     name: str
     qubits: tuple[int, ...]
@@ -218,6 +218,15 @@ class Operation:
     kraus: tuple | None = None
     condition: ClassicalCondition | None = None
     blocks: tuple[Circuit, ...] = ()
+
+    def __setstate__(self, state):
+        entries = (
+            state.items()
+            if isinstance(state, dict)
+            else zip(self.__dataclass_fields__, state, strict=True)
+        )
+        for name, value in entries:
+            _obj_setattr(self, name, value)
 
     def __post_init__(self):
         name = self.name
@@ -229,7 +238,7 @@ class Operation:
             if not isinstance(name, str) or name not in GATES:
                 raise ValidationError(f"Unknown gate {name!r}.")
             name = str.__str__(name)
-            _op_set_name(self, name)
+            _obj_setattr(self, "name", name)
             spec = GATES[name]
 
         arity, nparams = spec
@@ -302,24 +311,24 @@ class Operation:
             raise ValidationError("Measurement and classical_set require one classical target bit.")
 
         if qubits is not raw_qubits:
-            _op_set_qubits(self, qubits)
+            _obj_setattr(self, "qubits", qubits)
         if clbits is not raw_clbits:
-            _op_set_clbits(self, clbits)
+            _obj_setattr(self, "clbits", clbits)
 
         # Validate/coerce params with fast paths for 0 and 1 parameter.
         if nparams == 0:
             if type(raw_params) is not tuple:
-                _op_set_params(self, ())
+                _obj_setattr(self, "params", ())
         elif nparams == 1:
             p0 = raw_params[0]
             if type(p0) is Expression:
                 if type(raw_params) is not tuple:
-                    _op_set_params(self, (p0,))
+                    _obj_setattr(self, "params", (p0,))
             else:
-                _op_set_params(self, (_fast_expression(p0),))
+                _obj_setattr(self, "params", (_fast_expression(p0),))
         else:
             params = tuple(_fast_expression(p) for p in raw_params)
-            _op_set_params(self, params)
+            _obj_setattr(self, "params", params)
 
         # Fast exit for standard unitary / barrier / reset / measure gates.
         if name in _PLAIN_GATES:
@@ -330,7 +339,7 @@ class Operation:
             blocks = self.blocks
             if type(blocks) is not tuple:
                 blocks = tuple(blocks)
-                _op_set_blocks(self, blocks)
+                _obj_setattr(self, "blocks", blocks)
             if self.condition is not None or blocks:
                 raise ValidationError("Only if_else and while_loop have conditions or blocks.")
             return
@@ -358,7 +367,7 @@ class Operation:
                 rtol=0,
             ):
                 raise ValidationError("The supplied matrix is not unitary.")
-            _op_set_matrix(self, tuple(tuple(complex(x) for x in row) for row in value))
+            _obj_setattr(self, "matrix", tuple(tuple(complex(x) for x in row) for row in value))
         elif self.matrix is not None:
             raise ValidationError("Only unitary operations contain a matrix payload.")
         if name == "kraus":
@@ -385,8 +394,9 @@ class Operation:
                 raise ValidationError(
                     "Kraus operators must define a trace-preserving quantum channel."
                 )
-            _op_set_kraus(
+            _obj_setattr(
                 self,
+                "kraus",
                 tuple(tuple(tuple(complex(z) for z in row) for row in matrix) for matrix in value),
             )
         elif self.kraus is not None:
@@ -394,7 +404,7 @@ class Operation:
         blocks = self.blocks
         if type(blocks) is not tuple:
             blocks = tuple(blocks)
-            _op_set_blocks(self, blocks)
+            _obj_setattr(self, "blocks", blocks)
         if name == "if_else":
             if (
                 not isinstance(self.condition, ClassicalCondition)
@@ -420,16 +430,6 @@ class Operation:
                 raise ValidationError("Channel probability must lie in [0, 1].")
 
 
-_op_set_name = Operation.name.__set__
-_op_set_qubits = Operation.qubits.__set__
-_op_set_params = Operation.params.__set__
-_op_set_clbits = Operation.clbits.__set__
-_op_set_matrix = Operation.matrix.__set__
-_op_set_kraus = Operation.kraus.__set__
-_op_set_condition = Operation.condition.__set__
-_op_set_blocks = Operation.blocks.__set__
-
-
 def _fast_op(
     name: str,
     qubits: tuple[int, ...],
@@ -441,14 +441,14 @@ def _fast_op(
     blocks: tuple[Circuit, ...] = (),
 ) -> Operation:
     op = _obj_new(Operation)
-    _op_set_name(op, name)
-    _op_set_qubits(op, qubits)
-    _op_set_params(op, params)
-    _op_set_clbits(op, clbits)
-    _op_set_matrix(op, matrix)
-    _op_set_kraus(op, kraus)
-    _op_set_condition(op, condition)
-    _op_set_blocks(op, blocks)
+    _obj_setattr(op, "name", name)
+    _obj_setattr(op, "qubits", qubits)
+    _obj_setattr(op, "params", params)
+    _obj_setattr(op, "clbits", clbits)
+    _obj_setattr(op, "matrix", matrix)
+    _obj_setattr(op, "kraus", kraus)
+    _obj_setattr(op, "condition", condition)
+    _obj_setattr(op, "blocks", blocks)
     return op
 
 
@@ -680,6 +680,10 @@ def _operation_items(operations):
 
 
 def _cache_attr(obj, name: str, value) -> None:
+    from ..compute.kernel import _torch_compiling
+
+    if _torch_compiling():
+        return
     try:
         _obj_setattr(obj, name, value)
     except FrozenInstanceError:

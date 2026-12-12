@@ -32,27 +32,25 @@ at a single point with the supplied cotangent. [Wierichs et al., Quantum](https:
 
 ## External data and bounded prediction
 
-`Model.fit` and `evaluate` accept NumPy arrays and disk-backed `np.memmap`
-views. Finite-value and floating classification-label checks use bounded
-temporary buffers (at most 8 MiB, reduced by the shared compute ceiling).
-They still scan all observations. `shuffle=False` keeps contiguous batch
-slices; `shuffle=True` allocates a sample permutation and gathers each batch.
+`Model.fit` and `Model.evaluate` accept NumPy arrays and disk-backed `np.memmap`
+views. They scan all observations for finite values and check that floating-point
+classification labels represent integers. The temporary buffers use at most
+8 MiB and follow any lower shared memory limit. `shuffle=False` keeps batches
+contiguous. `shuffle=True` permutes the row indices and gathers each batch.
 The model, optimizer, framework allocator and activations have separate costs.
 This interface does not make a dense input representation sparse.
 
-`model.iter_predict(inputs,batch_size=256)` yields NumPy batches so callers can
-write or reduce predictions incrementally. Use `output="probabilities"` for
-classification or `output="quantiles"` for forecasts. A one-dimensional input
+`model.iter_predict(inputs, batch_size=256)` yields NumPy batches so you can
+write or aggregate predictions incrementally. Set `output="probabilities"`
+for class probabilities. A one-dimensional input
 keeps a length-one batch axis. Each batch is validated when consumed, so a
 later invalid batch can raise after earlier results have been used. Kernel
 scopes, Torch training mode and gradient mode are restored before yielding.
 Inputs and weights must remain stable while the iterator is active; concurrent
 training on the same model is not supported by this interface.
 
-No dataset catalogue, synthetic chemistry substitute or industrial throughput
-claim accompanies these APIs. Supply real observations with known provenance,
-units and preprocessing. Chronological splits, coverage, dimensionality and
-accuracy must be assessed on the intended workload.
+Supply your own observations. Keep training and validation data separate when
+fitting preprocessing or selecting a model.
 
 | API | Training contract |
 | --- | --- |
@@ -270,7 +268,7 @@ Fisher system is solved on each rank, without gathering a dense metric.
 unequal rank sizes. Ranks must execute the same optimizer groups and collectives.
 This path uses simulator state derivatives, not finite-shot hardware geometry.
 
-Quantum master weights must use float32 or float64. `HybridTrainer` can use AMP
+Trainable quantum weights must use float32 or float64. `HybridTrainer` can use AMP
 for the surrounding model, and its existing finite-gradient checks apply before
 either optimizer updates. Quantum groups receive no AdamW weight decay; each
 group's `lr` supports ordinary schedulers and zero-rate freezing. Spectral shapes

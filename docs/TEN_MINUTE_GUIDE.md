@@ -1,24 +1,30 @@
-# Quickstart Guide
+# Getting started with OpenQML
 
+Use OpenQML to add a trainable layer to a model, fit a tabular estimator, or
+work with portfolio returns. The high-level interfaces take feature dimensions,
+arrays, and tensors.
 
-For framework-native training, use the interfaces in the hybrid training guide. The higher-level compatibility layers provide a smaller application API.
+## Installation
 
-This guide covers using OpenQML inside PyTorch, JAX, Flax, NumPy, and quantitative finance workflows with standard ML and finance arguments (`in_features`, `out_features`, `capacity`, `returns`, `fit`/`predict`/`optimize`).
+Use Python 3.10 or later. Choose the installation that matches your workflow.
 
-## 1. Choose a Layer Capacity from a Latency Budget
+| Workflow | Command |
+| --- | --- |
+| NumPy layers, tabular estimators, or portfolio tools | `python -m pip install -U openqml` |
+| PyTorch layers | `python -m pip install -U 'openqml[torch]'` |
+| JAX layers | `python -m pip install -U 'openqml[jax]'` |
+| Flax layers | `python -m pip install -U 'openqml[flax]'` |
 
-`suggest_config` selects a capacity preset (`"small"`, `"medium"`, or `"expressive"`) from tensor dimensions and a target forward-pass latency:
+Run `python -m openqml doctor` to check your installation. For circuit imports
+and exports, see [cross-framework quantum programming](interoperability.md).
 
-```python
-from openqml import suggest_config
+## Use layers in PyTorch, JAX, Flax, or NumPy
 
-cfg = suggest_config(in_features=16, out_features=16, latency_budget_ms=8.0)
-print(cfg)  # AutoConfig(capacity='medium', in=16 -> out=16, hidden_dim=6, ...)
-```
-
-## 2. Use Layers in PyTorch, JAX, Flax, or NumPy
-
-`QuantumLinear` and `QuantumResidualBlock` (aliased as `HybridLinear` and `HybridResidualBlock`, alongside multi-layer `HybridMLP`) take standard feature dimensions and expose `.to_torch()`, `.as_jax()`, and `.as_flax()` adapters as well as direct NumPy evaluation.
+`QuantumLinear` maps input features to an output dimension. Use
+`QuantumResidualBlock` for a residual layer with the same input and output
+dimension. Both can evaluate NumPy arrays directly. Their `.to_torch()`,
+`.as_jax()`, and `.as_flax()` methods return the corresponding framework
+interfaces.
 
 ### PyTorch (`nn.Sequential`)
 
@@ -55,11 +61,20 @@ variables = block.init(jax.random.PRNGKey(0), jnp.ones((4, 8)))
 out = block.apply(variables, jnp.ones((4, 8)))
 ```
 
-Note: for PyTorch-only code, `from openqml.quickstart import QuantumLinear, QuantumResidualBlock` returns `torch.nn.Module` instances directly without calling `.to_torch()`.
+For PyTorch-only code, import the constructors from `openqml.quickstart` to
+get `torch.nn.Module` instances directly.
 
-## 3. Replace a Linear Layer in an Existing PyTorch Model
+### Choose a capacity preset
 
-`embed_quantum_layer` replaces a `nn.Linear` layer in place with a shape-preserving residual layer and copies the original linear weights onto the skip branch:
+Use `capacity="small"`, `"medium"`, or `"expressive"` to set the size of the
+layer. If you have a latency target, `suggest_config(in_features=16,
+out_features=16, latency_budget_ms=8.0)` recommends a preset using a fixed
+cost estimate. Measure latency on your own device if it matters to your model.
+
+## Replace a linear layer in an existing PyTorch model
+
+`embed_quantum_layer` preserves the input and output dimensions of an `nn.Linear`
+layer. When `residual=True`, it copies the original weights to the shortcut.
 
 ```python
 import torch
@@ -74,9 +89,11 @@ embed_quantum_layer(mlp, capacity="medium", residual=True, seed=42)
 opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
 ```
 
-## 4. Tabular Classification, Regression, and Feature Maps
+## Fit a classifier, regressor, or feature map
 
-Tabular workloads run directly on NumPy without PyTorch or JAX (`QuantumClassifier` and `QuantumRegressor` are also exported as `HybridClassifier` and `HybridRegressor`; `list_models()` and `create_model()` expose additional architectures such as `"moe_transformer"` and `"gnn"`):
+Use `QuantumClassifier` for integer class labels and `QuantumRegressor` for
+continuous targets. A `QuantumFeatureMap` transforms feature rows into
+embeddings and can return their kernel matrix. All three accept NumPy arrays.
 
 ```python
 import numpy as np
@@ -100,9 +117,13 @@ Z = fmap.fit_transform(X[:20])
 K = fmap.kernel_matrix(X[:20])  # (20, 20) cosine similarity kernel matrix
 ```
 
-## 5. Quantitative Finance Interfaces
+## Allocate a portfolio and estimate risk
 
-Pass historical return matrices `(T, N)` and factor matrices `(T, D)` directly, or call `optimize_cardinality_portfolio(returns, cardinality=2, max_weight=0.6, seed=42)` for a single cardinality-constrained solve:
+Put return observations in rows and assets in columns. `QuantPortfolioOptimizer`
+returns portfolio weights and can evaluate them in a rolling backtest. Pass a
+portfolio return series to `QuantRiskEstimator` to estimate value at risk and
+expected shortfall. `QuantAlphaSignal` takes a separate matrix of factor values
+and a vector of forward returns.
 
 ```python
 import numpy as np
@@ -131,41 +152,19 @@ alpha = QuantAlphaSignal(capacity="small", epochs=20, lr=0.08, seed=42).fit(
 print(f"Out-of-sample IC: {alpha.information_coefficient(factors[60:], fwd_ret[60:]):.3f}")
 ```
 
-## 6. Synthetic Sanity Check
+## Example scripts
 
-`quick_benchmark` runs a small synthetic check on classification, regression, or portfolio allocation to verify an installation (not a general performance benchmark):
-
-```python
-from openqml import quick_benchmark
-
-for task in ("classification", "regression", "portfolio"):
-    print(quick_benchmark(task, seed=42))
-```
-
-## 7. CLI Checks and Example Scripts
-
-Inspect the environment, run a smoke test, or run the engine benchmark from the CLI:
+Run these scripts from the root of a source checkout.
 
 ```sh
-python -m openqml info --json
-python -m openqml doctor --json
-python -m openqml quickstart --json
-python -m openqml benchmark --json
+PYTHONPATH=src python examples/ten_minute_quickstart.py
+PYTHONPATH=src python examples/pytorch_zero_physics.py
+PYTHONPATH=src python examples/quant_zero_physics.py
 ```
 
-Run the standalone example scripts from a source checkout:
+## Further reading
 
-```sh
-PYTHONPATH=src python3 examples/ten_minute_quickstart.py
-PYTHONPATH=src python3 examples/pytorch_zero_physics.py
-PYTHONPATH=src python3 examples/quant_zero_physics.py
-```
-
-## Advanced Documentation
-
-For direct control over circuits, observables, custom ansatze, or SDK interoperability:
-
-- [Deep Learning Layers and `HybridArchitecture`](deep-learning.md)
-- [Differentiable Financial Solvers and Scenario Models](finance.md)
-- [Cross-Framework Interoperability (Qiskit, PennyLane, Cirq, OpenQASM)](interoperability.md)
-- [Full Python API Reference](api.md)
+- [Train hybrid layers with PyTorch, JAX, or Flax](hybrid-training.md)
+- [Build a model with `HybridArchitecture`](deep-learning.md)
+- [Portfolio allocation, pricing, and risk](finance.md)
+- [Python API reference](api.md)

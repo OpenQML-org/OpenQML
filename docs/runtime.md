@@ -69,7 +69,7 @@ GPU placement. These paths retain device arrays and autodiff. The numeric
 `CUDABackend` adapter returns host readouts and is intended for numeric dispatch.
 The manual GPU workflow requires real devices, checks float32/float64 readouts,
 sampling, resident gradients and financial factor solves, and optionally exercises
-two-GPU NCCL execution. The hardware run requires real devices.
+two-GPU NCCL execution.
 
 ### NVIDIA cuStateVec
 
@@ -296,11 +296,11 @@ channel. Channel parameters and local dimensions remain subject to admission
 and differentiability contracts. Aer/Cirq integrations also accept their
 provider-native noise models.
 
-`ReadoutMitigation(assignment)` accepts `(n,2,2)` matrices in
-`A[wire,measured,prepared]` order. Alternatively,
+`ReadoutMitigation(assignment)` accepts `(n, 2, 2)` matrices in
+`A[wire, measured, prepared]` order. Alternatively,
 `ReadoutMitigation.from_counts(prepared_zero,prepared_one)` estimates marginal
 assignment probabilities from all-zero/all-one preparations. Bit strings follow
-OpenQML's q0-first convention. `.estimate(counts,observables)` corrects I/Z
+OpenQML's q0-first convention. `.estimate(counts, observables)` corrects I/Z
 Pauli strings and Hamiltonians directly, with no `2**n` distribution or inverse
 assignment matrix. Rotate other measurement bases before collecting counts.
 
@@ -313,10 +313,10 @@ excessive single-shot score amplification and workspace/work overruns fail
 explicitly. `sampling_overhead` bounds squared scores relative to the
 observable's coefficient L1 bound; it is not a measured device speedup.
 
-`zero_noise_extrapolate(scales,values,order=1,standard_errors=None,covariance=None)`
+`zero_noise_extrapolate(scales, values, order=1, standard_errors=None, covariance=None)`
 fits a scaled Chebyshev polynomial and evaluates it at zero noise. `values`
-has shape `(scales,...)`; independent errors match the scales or values shape.
-Alternatively, pass a shared positive-definite `(scales,scales)` covariance
+has one row per noise scale. Independent errors match the shape of `scales` or
+`values`. You can also pass a shared positive-definite `(scales, scales)` covariance
 matrix. SVD conditioning, weight amplification, workspace and work budgets
 limit unstable extrapolation. The result includes weights, residuals, condition
 numbers and propagated statistical errors; errors are `None` when none were
@@ -400,7 +400,7 @@ can select another eligible backend. Training calls keep their pinned noise
 and gradient contract.
 
 
-### PyTorch on Intel macOS
+## PyTorch on Intel macOS
 
 The PyTorch extra uses the available PyTorch 2.2 wheels with NumPy 1.x on
 Intel macOS. Other supported platforms use PyTorch 2.4.1 or later. The core

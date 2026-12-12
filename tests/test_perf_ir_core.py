@@ -94,8 +94,7 @@ def test_strict_lazy_imports():
     assert proc.returncode == 0, proc.stderr
 
 
-def test_slotted_immutability_and_serialization_contracts():
-    assert "__slots__" in Operation.__dict__
+def test_ir_immutability_and_serialization_contracts():
     assert "__slots__" in ClassicalCondition.__dict__
     assert "__slots__" in CircuitBuilder.__dict__
 
@@ -116,6 +115,9 @@ def test_slotted_immutability_and_serialization_contracts():
     assert replace(c, num_clbits=3).num_clbits == 3
     assert pickle.loads(pickle.dumps(c)) == c
     assert pickle.loads(pickle.dumps(op)) == op
+    legacy_op = object.__new__(Operation)
+    legacy_op.__setstate__([getattr(op, field.name) for field in fields(op)])
+    assert legacy_op == op
     assert pickle.loads(pickle.dumps(cond)) == cond
     assert hash(c) == hash(Circuit.from_dict(c.to_dict()))
 

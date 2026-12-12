@@ -27,7 +27,6 @@ _NUMPY_LEGACY_SOLVE = np.__version__.startswith("1.")
 _NDARRAY = np.ndarray
 _NP_GENERIC = np.generic
 _SYS_MODULES = sys.modules
-_NUMPY_HOST_TYPES = frozenset((np.ndarray, int, float, complex, tuple, list, str, bytes, bool))
 _FLOAT16 = np.dtype(np.float16)
 _FLOAT32 = np.dtype(np.float32)
 _FLOAT64 = np.dtype(np.float64)
@@ -119,7 +118,7 @@ def _torch_checkpointing(value):
 def _array_backend(value):
     """Recognize real native arrays without importing a framework for user data."""
     value_type = type(value)
-    if value_type is _NDARRAY or value_type in _NUMPY_HOST_TYPES:
+    if value_type is _NDARRAY:
         return "numpy"
     torch = _SYS_MODULES.get("torch")
     if torch is not None and isinstance(value, getattr(torch, "Tensor", ())):

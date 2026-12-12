@@ -1,12 +1,11 @@
 # Native quantum geometry
 
-`QuantumMetricPlan` supports resident PyTorch/JAX metric products, damped
-natural-gradient solves and an optional spectral step. Use the parameter order
-declared by the plan. Native bindings may be scalars or share one visible
-sample axis. A real floating vector selects a common coordinate displacement.
-`sample_weights` optionally defines a normalized nonnegative empirical metric;
-otherwise samples contribute their uniform mean. Inputs are staged once per
-solve, and batched state evolution avoids a Python circuit call per example.
+`QuantumMetricPlan` computes metric-vector products, damped natural-gradient
+directions, and optional spectral steps on PyTorch or JAX tensors. Use the
+parameter order declared by the plan. Bindings can contain scalars or arrays
+with one shared sample axis. Set `sample_weights` to give observations
+different weights in the metric. Otherwise, all samples contribute equally.
+Each solve prepares its inputs once and batches state evolution across samples.
 
 | Method | Result |
 | --- | --- |
@@ -61,8 +60,8 @@ The Sylvester factorization uses an implicit derivative of its defining linear
 equation. It avoids differentiating eigenvectors at repeated eigenvalues,
 including the maximally mixed state. Torch and JAX retain native first and
 higher derivatives; state and metric work stays on the selected device.
-Full-graph compilation of native Torch JVP geometry requires Torch 2.4 or later;
-the supported Torch 2.2 path uses eager native transforms.
+Full-graph compilation of native Torch JVP geometry requires Torch 2.4 or later.
+Torch 2.2 uses eager native transforms.
 `state_damping` regularizes the density equation, while `damping` regularizes
 the outer parameter-space natural-gradient solve. They are separate controls.
 

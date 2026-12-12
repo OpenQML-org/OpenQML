@@ -1,6 +1,7 @@
 # Python API
 
-Use `import openqml as oq` or `from openqml import ...`. The root and financial namespaces resolve symbols lazily on first access and cache them. `dir(oq)` lists available names without importing heavy dependencies (`torch`, `jax`, `flax`, or quantum SDKs are never imported until explicitly used).
+Import the library with `import openqml as oq`. Run `dir(oq)` to list public
+names. PyTorch, JAX, Flax, and quantum SDKs load as the relevant APIs need them.
 
 ## High-Level ML and Finance APIs
 
@@ -15,28 +16,28 @@ Use `import openqml as oq` or `from openqml import ...`. The root and financial 
 | `DropInConfig` | Frozen dataclass describing `(in_features, out_features, capacity, residual, bias)` |
 | `LayerSummary` | Layer summary returned by `.summary()` |
 | `suggest_config` | `suggest_config(in_features, out_features, *, latency_budget_ms=10.0) -> AutoConfig`: selects `"small"`, `"medium"`, or `"expressive"` capacity |
-| `embed_quantum_layer` | `embed_quantum_layer(model, target_layer=None, *, capacity="medium", residual=True, seed=None)`: replaces a `nn.Linear` layer in a PyTorch `nn.Module` in place |
-| `quick_benchmark` | `quick_benchmark(task="classification" \| "regression" \| "portfolio", *, seed=42) -> QuickstartReport`: synthetic classical vs. hybrid sanity check |
+| `embed_quantum_layer` | Replace an `nn.Linear` layer in a PyTorch model. Common options include `target_layer`, `capacity`, `residual`, and `seed`. |
 
 ### Tabular Estimators
 
 | Symbol | Signature / Purpose |
 | --- | --- |
-| `QuantumClassifier` / `HybridClassifier` | `HybridClassifier(in_features=None, n_classes=None, *, hidden_dim=None, capacity="medium", epochs=30, lr=0.05, seed=None)`: `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, `.score(X, y)` (`in_features` and `n_classes` infer on `fit` if omitted) |
-| `QuantumRegressor` / `HybridRegressor` | `HybridRegressor(in_features=None, out_features=1, *, hidden_dim=None, capacity="medium", epochs=30, lr=0.05, seed=None)`: `.fit(X, y)`, `.predict(X)`, `.score(X, y)` (`in_features` infers on `fit` if omitted) |
-| `create_model` / `list_models` | `create_model(architecture, **kwargs)` instantiates registered high-level models by name; `list_models()` returns the canonical architecture names (`moe`, `moe_transformer`, `mamba`, `sequence`, `graph_layer`, `gnn`, `latent_attention`, `reasoner`, `memory`, `sequence_memory`, `neuro_symbolic`, `topology`) |
-| `Model` | High-level PyTorch/JAX/Flax trainer for `task="regression" \| "classification" \| "forecast"` |
+| `QuantumClassifier` / `HybridClassifier` | `.fit(X, y)`, `.predict(X)`, `.predict_proba(X)`, and `.score(X, y)`. The estimator infers `in_features` and `n_classes` on fit if omitted. |
+| `QuantumRegressor` / `HybridRegressor` | `.fit(X, y)`, `.predict(X)`, and `.score(X, y)`. The estimator infers `in_features` on fit if omitted. |
+| `create_model` / `list_models` | Use `list_models()` to see available architecture names and `create_model(architecture, **kwargs)` to instantiate one. |
+| `Model` | Array-based PyTorch, JAX, or Flax trainer with built-in `regression` and `classification` tasks. |
 
 ### Quantitative Finance Interfaces
 
 | Symbol | Signature / Purpose |
 | --- | --- |
-| `QuantPortfolioOptimizer` | `QuantPortfolioOptimizer(risk_aversion=1.0, max_weight=0.35, min_weight=0.0, turnover_penalty=0.01, cardinality=None, mode="auto", seed=None)`: `.optimize(returns, expected_returns=None, prev_weights=None) -> PortfolioAllocation` (includes `mode_used`, `is_quantum_path`; default continuous path uses classical FISTA with `is_quantum_path=False`, while cardinality/QAOA/Born modes set `is_quantum_path=True`), `.backtest(returns, rebalance_every=20, lookback=60, transaction_cost_bps=10.0, slippage_bps=0.0, risk_free_rate=0.0, periods_per_year=252) -> QuantBacktestSummary` (simulates daily weight drift and deducts transaction costs multiplicatively from net returns) |
-| `QuantRiskEstimator` | `QuantRiskEstimator(confidence=0.95, n_paths=2048, method="classical", seed=None)`: `.estimate(returns) -> RiskSnapshot` (`var`, `cvar`, `volatility`, `tail_ratio`, `qmc_std_error`, `confidence`, `execution_path`, `iqae_cvar`, `quantum_oracle_queries`). Defaults to classical Sobol QMC (`method="classical"`); set `method="iqae_simulation"` for opt-in matrix-free IQAE statevector simulation |
-| `QuantAlphaSignal` | `QuantAlphaSignal(lookback=20, capacity="medium", epochs=25, lr=0.05, seed=None)`: `.fit(features, forward_returns)`, `.predict(features)`, `.information_coefficient(features, forward_returns)`, `.to_torch(n_features=None, dtype=None)` |
-| `optimize_cardinality_portfolio` | `optimize_cardinality_portfolio(returns=None, *, expected_returns=None, cov=None, prices=None, cardinality=None, risk_aversion=1.0, max_weight=1.0, min_weight=0.0, seed=None) -> CardinalityPortfolioResult`: single-call cardinality-constrained portfolio solver returning `.weights`, `.selected_assets`, `.expected_return`, `.volatility`, `.sharpe`, `.cvar_95`, `.effective_n`, and `.summary()` |
+| `QuantPortfolioOptimizer` | `.optimize(returns, ...)` returns portfolio weights and solver details. `.backtest(returns, ...)` evaluates rolling allocations with weight drift, transaction costs, and slippage. |
+| `QuantRiskEstimator` | `.estimate(returns, ...)` returns VaR, CVaR, volatility, and the execution path. Set `method="iqae_simulation"` to include the simulated IQAE estimate. |
+| `QuantAlphaSignal` | `.fit(features, forward_returns)`, `.predict(features)`, `.information_coefficient(features, forward_returns)`, and `.to_torch()`. |
+| `optimize_cardinality_portfolio` | Solve for portfolio weights with a fixed number of assets. The result includes `weights`, `selected_assets`, `expected_return`, and `volatility`. |
 
-## Core and Low-Level APIs
+See [portfolio allocation, pricing, and risk](finance.md) for input shapes,
+solver selection, and specialist pricing interfaces.
 
 ## Common options
 
@@ -45,7 +46,7 @@ Use `import openqml as oq` or `from openqml import ...`. The root and financial 
 | `framework` | `torch`, `jax` or `flax`; model training integration |
 | `backend` | Circuit execution backend or instance; `auto` uses configured cost/capability policies |
 | `device` | Native tensor placement; defaults to the framework's available GPU/CPU policy |
-| `method` | Algorithm choice where applicable; pricing accepts `auto`, `classical`, `quantum` |
+| `method` | Algorithm choice. For example, `QuantRiskEstimator` accepts `classical` or `iqae_simulation`. |
 | `max_memory_mb` | Estimated working-memory admission in MiB; excludes framework reserves and tapes |
 
 A QPU executes compatible circuits. Classical projections, portfolio solvers
@@ -55,8 +56,6 @@ require native execution; see the stateful-model guide for exporting unrolls.
 `LindbladPlan`, `LindbladResult` and `LindbladUncertainty` are available from the
 root namespace. Native `LindbladLayer` classes live in `openqml.interfaces.torch`
 and `openqml.interfaces.flax`. See [controlled open-system layers](models.md#controlled-open-system-layers).
-`finance.TailAllocationPlan` and `TailAllocationResult` expose joint path-tail
-allocation; see [the objective and solver contract](finance.md#retained-modules).
 `Circuit.classical_set` and `CircuitBuilder.classical_set` assign a constant bit
 and extend classical storage as needed. IR v5 serializes this operation.
 `Circuit.while_loop(condition, body)` and its builder counterpart preserve
@@ -99,12 +98,6 @@ alignment, restarted)`. `DistanceAwareState` is an explicit native tensor tree.
 `hybrid_qnm(model, ...)` creates a Torch optimizer for native unitary
 `QuantumLayer` weights and classical parameters. It is also available from
 `openqml.autodiff`; importing its factory does not load Torch.
-
-`finance.execution_risk_projection` returns `ExecutionRiskResult`, including
-pre-trade positions, post-cost target weights, cash, costs and risk certificates.
-`ScenarioPlan.execution_decision` supplies its scenario atoms;
-`execution_loss` returns a `ScenarioDecisionResult` containing the decision,
-per-example objective, calibration score and realized net return.
 
 `ShiftPlan.linearize` returns `ShiftLinearization` with forward values, an
 explicit Jacobian and submission counts. External Torch/JAX layers opt in with
@@ -157,7 +150,7 @@ canonical implementations.
 | `qml` | Neural layers, hybrid architectures, supervised training and framework interfaces |
 | `interop` | Conversion, semantics, SDK adapters and provider primitives |
 | `runtime` | Scheduling, backend capabilities, costs, configuration and job recovery |
-| `finance` | Portfolio solvers, risk estimators, financial objectives, allocations, and chronological evaluation |
+| `finance` | Portfolio allocation, backtests, risk estimation, pricing, and scenario generation |
 
 For example, `openqml.simulator` and `openqml.sim.dense` identify the same
 module. Compatibility does not create a second set of registries or classes.
@@ -199,29 +192,25 @@ inferred on first fit or supplied as `input_features` and `output_features`.
 Pass Python lists, NumPy arrays, or tensors belonging to the selected framework.
 NumPy memory-mapped inputs are validated in bounded chunks. Use
 `iter_predict(x,batch_size=256,output="prediction")` to consume NumPy prediction
-batches without collecting a complete output array. Classification also accepts
-`output="probabilities"`; forecasting accepts `output="quantiles"`.
+batches without collecting the complete output in memory. For a classifier,
+set `output="probabilities"` to yield class probabilities.
 
 | Task | Targets | Prediction |
 | --- | --- | --- |
 | `regression` | One scalar per sample position or an array with a trailing output axis | Scalar/vector predictions |
 | `classification` | Integer class IDs on non-class output axes | Class IDs; `predict_proba` returns normalized probabilities |
-| `forecast` | Next-return labels `[B,T,N]` for causal features `[B,T,F]` | Asset medians; `predict_quantiles` returns ordered `[B,T,N,Q]` quantiles |
 
-Specify `output_features=1` for scalar sequence regression with targets `[B,T]`.
-Forecast medians describe the 0.5 quantile. Construct financial features and
-labels causally, fit preprocessing on training observations and supply a
-chronologically separate validation set when selecting a model.
+Specify `output_features=1` for scalar sequence regression with targets `[B, T]`.
+For custom tasks, register a plan factory with `openqml.qml.register_model_task`
+before constructing a model or loading one of its checkpoints.
 
 Supply observations and Hamiltonians from sources appropriate to the task;
 datasets and molecular operators are external to the package. Large-workload
 coverage and accuracy require validation on that workload. See
 [external data](hybrid-training.md#external-data-and-bounded-prediction).
 
-`num_qubits` and `quantum_depth` set each quantum cell's width and depth. A
-forecast cell reserves one environment qubit and uses the remaining qubits as
-recurrent memory, so it requires at least two qubits. Execution is admitted
-against backend resources; there is no fixed maximum qubit count.
+`num_qubits` and `quantum_depth` set each quantum cell's width and depth.
+Available memory and the selected backend determine the executable size.
 
 `framework="torch"` is the default. Install `openqml[torch]` for it;
 `openqml[jax]` includes JAX and Optax, and `openqml[flax]` adds Flax. Input data
@@ -259,8 +248,8 @@ NPZ format. Loading uses no pickle object deserialization.
 `max_bytes` bounds the uncompressed archive size on load (256 MiB by default).
 Loading checks unique NPZ member names, bounded NPY headers, object-free dtypes
 and declared tensor sizes before constructing the model or allocating tensor
-payloads. Forecast configuration must match the admitted saved architecture
-before native reconstruction; depth admission precedes operator expansion. JSON metadata rejects duplicate fields and oversized input.
+payloads. Loading a registered task validates the saved architecture before
+building the model. The JSON reader rejects duplicate fields and oversized input.
 The training framework is retained; device and execution backend can be selected
 again. Runtime/provider objects and credentials are not serialized. Custom
 optimizers and distributed meshes should use their native checkpoint interfaces.
@@ -271,61 +260,6 @@ forward calls, custom objectives, checkpointing and stateful execution. There
 is no second optimizer or copied trainable parameter owner. Native APIs remain
 appropriate for graph input dictionaries, explicit carries and specialized
 training procedures.
-
-## Financial calculations
-
-`oq.finance.allocate(returns,...)` accepts historical/scenario arithmetic return
-arrays `[...,S,N]` and returns the existing native `AllocationResult`. Common
-policy arguments are `risk_aversion`, `turnover`, `ridge` and `tolerance`;
-pass an `AllocationPlan` for full policy control. Use one configuration style
-per call. A supplied `FactorRisk` replaces return observations.
-
-Python/NumPy constants follow any supplied PyTorch or JAX tensor's device and
-dtype, so a Python probability list does not detach a differentiable return or
-payoff tensor. Integer probability arrays are promoted to floating point.
-PyTorch/JAX mixtures and mixed PyTorch devices require explicit conversion.
-
-`previous` contains economic holdings; `warm_start` is only an optimizer seed.
-The latter is projected, used to propose an active face, then checked against
-current feasibility and KKT residuals. A valid face skips the iterative primal
-search. A failed certificate triggers the ordinary solver. Gradients still come
-from current implicit equations, with no derivative through the seed. Eager
-NumPy/PyTorch and JIT-compiled JAX support this shortcut; compiled PyTorch retains
-the ordinary path. Work budgets conservatively admit the fallback.
-
-`oq.finance.price(payoffs,probabilities=...)` performs exact native weighted
-summation, supports arbitrary scenario counts, and returns `PayoffEstimate`.
-Its value and probability gradients remain on the input array backend. It does
-not load a quantum execution engine or use a sampler.
-
-With coherent `preparation` plus bounded `payoffs`, or an `AmplitudeOracle` plus
-`bounds`, `method="auto"` first attempts an admitted exact classical calculation.
-It reuses deterministic state-vector or exact expectation backends; a payoff
-table is summed under the preparation's distribution without synthesizing a
-Grover circuit. If no exact path fits, amplified sampling is considered.
-`method="classical"` requires an exact path; `method="quantum"` explicitly
-selects sampled estimation, including when using a simulator.
-
-The default quantum path uses `AdaptiveAmplitudeEstimationPlan`, translating
-the requested absolute monetary `error` through payoff range and discount.
-`strict=True` raises if the budget cannot deliver that bound. `strict=False`
-returns the partial result and its amplitude diagnostics. A supplied plan can
-configure depth costs, per-batch overhead, contrast, rounds and shot batching.
-See [finance](finance.md) for mathematical assumptions and method sources.
-
-Pricing requires an explicitly supplied probability measure. Statistical
-intervals cover sampling uncertainty; assess floating-point, discretization and
-market-model errors separately. Resource profiles account for oracle loading,
-circuit execution and the selected backend's scheduling costs.
-
-## Rolling quantitative research
-
-`oq.finance.walk_forward(factory,x,y,times=...,label_end=...,splitter=...)`
-refits a fresh `Model` per purged training fold and aligns test predictions with
-the original observation axis. `validation_size` reserves a training-tail
-validation set and purges its overlapping training labels. `fit_options` and
-`predict_options` configure native fitting and prediction. See
-[quantitative research](finance.md#retained-modules).
 
 ## Serialization and conversion limits
 
@@ -341,30 +275,6 @@ The CLI exposes this control as `--max-output-bytes`.
 `plan.iter_exports(rows,max_bindings=1024)` streams checked artifacts;
 `plan.export_many(rows,...)` returns a tuple. Compatible symbolic targets reuse
 prepared topology. See [interoperability](interoperability.md).
-
-## Scenario trees
-
-`finance.MultiPeriodPlan.solve(mean,risk,previous=...,caps=...,budget=...)`
-optimizes coupled horizon weights with a factor covariance and quadratic
-turnover. `MultiPeriodResult` contains `weights`, `objective`, `residual` and
-`converged`; `first_weights` selects the current action.
-`ScenarioPlan.horizon_risk` and `horizon_decision` retain derivatives through
-predicted whole-path probabilities. See [horizon allocation](finance.md#retained-modules).
-
-`finance.ScenarioTreePlan(paths,node_ids)` exposes `decision_keys`, `rollout` and
-`nested_risk`. `ScenarioPlan.tree(node_ids)` reuses its multi-period return atoms.
-`ScenarioTreeResult` contains the node ledger and terminal wealth;
-`TreeRiskResult` contains the nested root risk, node risks and probability mass.
-See [multi-stage policies](finance.md#retained-modules).
-
-## Risk-budget projection
-
-`oq.finance.risk_budget_projection(weights,scenarios,probabilities=None,confidence=0.95,`
-`budget=0.02,radius=0,cash_return=0,max_memory_mb=256)` returns a
-`RiskBudgetResult` named tuple. It scales a funded long-only proposal toward
-cash to meet weighted CVaR plus a W1/L2 margin. Native batched radii and budgets
-retain PyTorch/JAX derivatives. The input proposal must sum to at most one and
-the budget must admit cash. See [risk budgets](finance.md#retained-modules).
 
 Native JAX/Flax network trainers accept
 `trainer.load(path,max_bytes=256*2**20)`. Tensor archive headers and expanded sizes
