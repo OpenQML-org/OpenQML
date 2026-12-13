@@ -123,6 +123,19 @@ def test_explicit_numpy_einsum_cannot_discard_ellipsis(size):
         kernel.einsum("...i,...i->i", x, x)
 
 
+@pytest.mark.parametrize("rhs_shape", [(3,), (3, 2), (5, 3, 2)])
+def test_numpy_solve_broadcasts_shared_rhs_across_batch_axes(rhs_shape):
+    matrix = np.arange(1, 5, dtype=float).reshape(4, 1, 1, 1) * np.eye(3)
+    rhs = np.arange(np.prod(rhs_shape), dtype=float).reshape(rhs_shape)
+    kernel = oq.ComputeKernel()
+    result = kernel.solve(matrix, rhs)
+    x = result[..., None] if rhs.ndim == 1 else result
+    b = rhs[..., None] if rhs.ndim == 1 else rhs
+    shape = (4, 5 if rhs.ndim == 3 else 1) + b.shape[-2:]
+    np.testing.assert_allclose(matrix @ x, np.broadcast_to(b, shape))
+    np.testing.assert_allclose(kernel.factorized_solve(matrix)(rhs), result)
+
+
 def test_solve_admits_broadcast_factorization_batches_before_lapack(monkeypatch):
     kernel = oq.ComputeKernel(oq.ComputePolicy(max_memory_mb=0.1))
     matrix = np.broadcast_to(np.eye(4), (32, 1, 4, 4)).copy()

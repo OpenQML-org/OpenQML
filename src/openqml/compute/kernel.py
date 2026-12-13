@@ -1268,8 +1268,8 @@ class ComputeKernel:
                 raise ValidationError("Linear solves require square coefficient matrices.")
             if rhs.ndim < 1:
                 raise ValidationError("Linear solve right-hand side must have at least one axis.")
+            vector = rhs.ndim == 1
             if self._memory_bytes is not None:
-                vector = (rhs.ndim == matrix.ndim - 1) if _NUMPY_LEGACY_SOLVE else (rhs.ndim == 1)
                 core = 1 if vector else 2
                 batch = _broadcast_shape((matrix.shape[:-2], rhs.shape[:-core]))
                 self._workspace(
@@ -1282,8 +1282,17 @@ class ComputeKernel:
                 raise NumericalError("Compute input or result is not finite.")
             if self._telemetry_enabled:
                 self._record_telemetry("solve", matrix.nbytes + rhs.nbytes)
+            # NumPy 1.x infers vector batches from relative rank. Singleton
+            # axes give it the same matrix RHS convention as NumPy 2.x.
+            column = _NUMPY_LEGACY_SOLVE and vector and matrix.ndim > 2
+            if column:
+                rhs = rhs.reshape((1,) * (matrix.ndim - 2) + rhs.shape + (1,))
+            elif _NUMPY_LEGACY_SOLVE and not vector and rhs.ndim == matrix.ndim - 1:
+                rhs = rhs[None, ...]
             try:
                 result = np.linalg.solve(matrix, rhs)
+                if column:
+                    result = result[..., 0]
             except np.linalg.LinAlgError as exc:
                 raise NumericalError(
                     "Linear system is singular or its factorization failed."
