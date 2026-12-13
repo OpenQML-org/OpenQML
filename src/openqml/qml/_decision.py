@@ -7,7 +7,7 @@ import numpy as np
 from ..autodiff._common import _numpy_value
 from ..compute.kernel import get_compute_kernel
 from ..errors import ResourceError, ValidationError
-from ..ir.observables import Hamiltonian, _linear_observable
+from ..ir.observables import _linear_observable, _observable_storage, _pauli_terms
 from ..ir.parameters import real
 from ..runtime.backends import ExecutionOptions
 from ..sim._mps import MPSBackend
@@ -55,12 +55,10 @@ def certify_class(
     classes = len(obs) if head is None else head.shape[0]
     if classes < 2:
         raise ValidationError("Classification requires at least two class scores.")
-    terms = [o.terms if isinstance(o, Hamiltonian) else (o,) for o in obs]
-    size = sum(map(len, terms))
-    width = spec.circuit.num_qubits
+    size = sum(len(_pauli_terms(o)) for o in obs)
     if (
         classes * size > backend.max_work
-        or classes * size * (width + 128)
+        or classes * _observable_storage(obs)
         > get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
     ):
         raise ResourceError("Class margin descriptions exceed the configured budget.")

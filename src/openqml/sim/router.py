@@ -13,10 +13,12 @@ and routes expectation queries across OpenQML's 6 self-developed simulator engin
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 import weakref
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -26,7 +28,16 @@ import numpy as np
 from .._math import as_ir_circuit
 from ..errors import ResourceError, ValidationError
 from ..ir.core import LOOP_OPERATIONS, UNITARY_GATES, Circuit, Operation
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _observable_storage,
+    _pauli_terms,
+)
+
+_Observable = PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian
 
 _CLIFFORD_GATES = frozenset(
     {"id", "i", "x", "y", "z", "h", "s", "sdg", "sx", "sxdg", "cx", "cy", "cz", "swap", "iswap"}
@@ -241,12 +252,20 @@ def _detect_source_framework(program: Any) -> str:
     return mod or "unknown"
 
 
+def _estimate_float(count: int) -> float:
+    """Report unrepresentable cost estimates as infeasible, preserving the IR width."""
+    try:
+        return float(count)
+    except OverflowError:
+        return math.inf
+
+
 def _observable_op_norm(observable: Any) -> float:
     if observable is None:
         return 1.0
-    if isinstance(observable, PauliString):
+    if isinstance(observable, (PauliString, SparsePauliString)):
         return float(abs(observable.coefficient))
-    if isinstance(observable, Hamiltonian):
+    if isinstance(observable, (Hamiltonian, SparseHamiltonian)):
         return float(sum(abs(t.coefficient) for t in observable.terms))
     if isinstance(observable, (list, tuple)):
         return max((_observable_op_norm(o) for o in observable), default=1.0)
@@ -275,8 +294,11 @@ def _extract_circuit_features(circuit: Circuit) -> _CircuitFeatures:
     needs_clifford_lowering = False
     max_depth = 0
     max_2q_depth = 0
-    qubit_layer = [0] * n_qubits
-    qubit_2q_layer = [0] * n_qubits
+    # Keep direct indexing for busy small registers, but never allocate
+    # layers proportional to an arbitrarily large, mostly idle register.
+    sparse_layers = n_qubits > 2 * len(ops)
+    qubit_layer = defaultdict(int) if sparse_layers else [0] * n_qubits
+    qubit_2q_layer = defaultdict(int) if sparse_layers else [0] * n_qubits
 
     clifford_gates = _CLIFFORD_GATES
     ext_stab_gates = _EXT_STAB_GATES
@@ -396,10 +418,10 @@ def _build_profile(
 ) -> CircuitProfile:
     if observable is None:
         obs_is_pauli = True
-    elif isinstance(observable, (PauliString, Hamiltonian)):
+    elif isinstance(observable, _Observable):
         obs_is_pauli = True
     elif isinstance(observable, (list, tuple)):
-        obs_is_pauli = all(isinstance(o, (PauliString, Hamiltonian)) for o in observable)
+        obs_is_pauli = all(isinstance(o, _Observable) for o in observable)
     else:
         obs_is_pauli = False
 
@@ -425,7 +447,7 @@ def _build_profile(
 
 def inspect_circuit(
     program: Any,
-    observable: PauliString | Hamiltonian | Sequence[PauliString | Hamiltonian] | None = None,
+    observable: _Observable | Sequence[_Observable] | None = None,
     *,
     noise_model: Any | None = None,
 ) -> tuple[Circuit, CircuitProfile]:
@@ -445,6 +467,7 @@ class UnifiedSimRouter:
     def estimate_all(self, profile: CircuitProfile) -> dict[EngineKind, ResourceEstimate]:
         cfg = self.config
         n = profile.n_qubits
+        width = _estimate_float(n)
         t = profile.non_clifford_count
         elem_bytes = 16
         mb = 1024.0 * 1024.0
@@ -453,7 +476,7 @@ class UnifiedSimRouter:
         noiseless = not profile.has_noise_model
 
         # 1. Pure Clifford Stabilizer Tableau
-        stab_mb = (0.5 * n * n + 64 * n) / mb
+        stab_mb = (0.5 * width * width + 64 * width) / mb
         cliff_ok = (
             noiseless
             and t == 0
@@ -470,7 +493,7 @@ class UnifiedSimRouter:
         out[EngineKind.CLIFFORD_TABLEAU] = ResourceEstimate(
             engine=EngineKind.CLIFFORD_TABLEAU,
             peak_memory_mb=stab_mb,
-            estimated_flops=float(profile.n_raw_gates * max(1, n)),
+            estimated_flops=_estimate_float(profile.n_raw_gates * max(1, n)),
             feasible=cliff_ok,
             reason=cliff_reason,
         )
@@ -499,7 +522,7 @@ class UnifiedSimRouter:
         # 3. Extended-Stabilizer Branching (unclamped branch estimate matching
         # ExtendedStabilizerPlan.compile)
         branches = (1 << t) if t <= 30 else float("inf")
-        ext_mb = (branches * max(128.0, 32.0 * n)) / mb
+        ext_mb = (branches * max(128.0, 32.0 * width)) / mb
         ext_ok = (
             noiseless
             and n >= cfg.ext_stab_min_qubits
@@ -525,7 +548,7 @@ class UnifiedSimRouter:
 
         # 4. Heisenberg Pauli Propagation
         words = max(1, (n + 63) // 64)
-        pp_mb = (cfg.pp_max_terms * (16 * words + 16)) / mb
+        pp_mb = _estimate_float(cfg.pp_max_terms * (16 * words + 16)) / mb
         pp_ok = (
             noiseless
             and pure_unitary
@@ -538,7 +561,7 @@ class UnifiedSimRouter:
         out[EngineKind.HEISENBERG_PAULI_PROP] = ResourceEstimate(
             engine=EngineKind.HEISENBERG_PAULI_PROP,
             peak_memory_mb=pp_mb,
-            estimated_flops=float(profile.n_raw_gates * cfg.pp_max_terms * words),
+            estimated_flops=_estimate_float(profile.n_raw_gates * cfg.pp_max_terms * words),
             feasible=pp_ok,
             reason=""
             if pp_ok
@@ -547,8 +570,8 @@ class UnifiedSimRouter:
         )
 
         # 5. MPS Tensor-Train (include two-site SVD/LAPACK workspace reserve matching _mps._layout)
-        mps_fixed_bytes = 288.0 * max(1, n) + 2048.0
-        mps_bytes_per_chi2 = 2.0 * elem_bytes * max(1, n) + 2048.0
+        mps_fixed_bytes = 288.0 * max(1, width) + 2048.0
+        mps_bytes_per_chi2 = 2.0 * elem_bytes * max(1, width) + 2048.0
         max_mem_bytes = cfg.max_memory_mb * mb
         if math.isfinite(max_mem_bytes):
             avail_mps_bytes = max(0.0, max_mem_bytes - mps_fixed_bytes)
@@ -670,40 +693,50 @@ class UnifiedSimRouter:
     def run(
         self,
         program: Any,
-        observable: PauliString | Hamiltonian | Sequence[PauliString | Hamiltonian],
+        observable: _Observable | Sequence[_Observable],
         *,
         noise_model: Any | None = None,
     ) -> SimulationReport:
+        from ..compute.kernel import get_compute_kernel
+        from .batch import _observables
+
         t0 = time.perf_counter()
         source_fw = _detect_source_framework(program)
         circuit = program if isinstance(program, Circuit) else as_ir_circuit(program)
-        feats = _extract_circuit_features(circuit)
-        profile = _build_profile(feats, observable, noise_model, source_fw)
         if circuit.parameters:
             raise ValidationError(
                 "UnifiedSimRouter.run requires a bound circuit (no free parameters)."
             )
-        single = isinstance(observable, (PauliString, Hamiltonian))
-        obs_tuple = (observable,) if single else tuple(observable)
-        if not obs_tuple:
-            raise ValidationError("At least one observable is required.")
-        n_q = circuit.num_qubits
-        for obs in obs_tuple:
-            if isinstance(obs, PauliString):
-                if len(obs.paulis) != n_q:
-                    raise ValidationError(
-                        f"PauliString length {len(obs.paulis)} != circuit n_qubits={n_q}."
-                    )
-            elif isinstance(obs, Hamiltonian):
-                for term in obs.terms:
-                    if len(term.paulis) != n_q:
-                        raise ValidationError(
-                            f"Hamiltonian term length {len(term.paulis)} != circuit n_qubits={n_q}."
-                        )
-            else:
-                raise ValidationError(
-                    f"Expected PauliString or Hamiltonian observable; got {type(obs).__name__}."
+        if isinstance(observable, (str, bytes, Set)):
+            raise ValidationError("Expected a Pauli observable or ordered collection.")
+        single = isinstance(observable, _Observable)
+        budget = get_compute_kernel()._prepare_budget(self.config.max_memory_mb)
+        try:
+            obs_tuple = _observables(
+                observable,
+                (circuit,),
+                max_items=min(sys.maxsize - 1, budget.max_bytes // 128),
+                allow_sparse=True,
+            )
+        except ResourceError as exc:
+            raise MemoryBudgetExceededError(str(exc)) from exc
+        sparse = any(isinstance(o, (SparsePauliString, SparseHamiltonian)) for o in obs_tuple)
+        feats = _extract_circuit_features(circuit)
+        source = profile = _build_profile(feats, obs_tuple, noise_model, source_fw)
+        if sparse:
+            if _observable_storage(obs_tuple) > budget.max_bytes:
+                raise MemoryBudgetExceededError("Sparse observable descriptions exceed the budget.")
+            # Noise and classical effects can depend on the original wires
+            # and operation order. Reduce only all-zero unitary readouts.
+            if not (profile.has_noise_model or profile.has_runtime_control or profile.has_effects):
+                from .readout import plan_readout
+
+                plan = plan_readout(
+                    circuit, obs_tuple, max_operations=max(1, len(circuit.operations))
                 )
+                circuit, obs_tuple = plan.circuit, plan.observables
+                feats = _extract_circuit_features(circuit)
+                profile = _build_profile(feats, obs_tuple, noise_model, source_fw)
         estimates = self.estimate_all(profile)
         chain = self.select_engine(profile, estimates)
 
@@ -712,12 +745,27 @@ class UnifiedSimRouter:
         best_report: tuple[EngineKind, SimulationReport] | None = None
 
         for engine in chain:
+            engine_obs = obs_tuple
+            if sparse and engine is not EngineKind.MPS_TENSOR_TRAIN:
+                from .adaptive import _dense_readouts
+
+                # Charge dense adapters only to engines that require them.
+                # A large sparse batch can still run on MPS without expansion.
+                available = budget.memory_mb - estimates[engine].peak_memory_mb
+                if available <= 0:
+                    errors.append(f"{engine.value}: no memory left for readouts")
+                    continue
+                try:
+                    engine_obs = _dense_readouts(obs_tuple, profile.n_qubits, available)
+                except ResourceError as exc:
+                    errors.append(f"{engine.value}: {exc}")
+                    continue
             attempted.append(engine.value)
             try:
                 report = self._execute_engine(
                     engine,
                     circuit,
-                    obs_tuple,
+                    engine_obs,
                     single,
                     profile,
                     estimates[engine],
@@ -728,26 +776,8 @@ class UnifiedSimRouter:
                 errors.append(f"{engine.value}: {exc}")
                 continue
             if report.certified_error_bound <= self.config.eps_target:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                diag = {
-                    **report.diagnostics,
-                    "n_qubits": profile.n_qubits,
-                    "depth": profile.depth,
-                    "non_clifford_count": profile.non_clifford_count,
-                    "two_qubit_bandwidth": profile.two_qubit_bandwidth,
-                    "source_framework": profile.source_framework,
-                    "estimated_mb": round(estimates[engine].peak_memory_mb, 3),
-                    "memory_budget_mb": self.config.max_memory_mb,
-                    "fallback_chain": attempted,
-                }
-                return SimulationReport(
-                    value=report.value,
-                    engine_used=engine,
-                    certified_error_bound=report.certified_error_bound,
-                    gate_fusion_ratio=report.gate_fusion_ratio,
-                    wall_time_ms=elapsed_ms,
-                    diagnostics=diag,
-                )
+                best_report = (engine, report)
+                break
             cur_err = report.certified_error_bound
             if (
                 best_report is None
@@ -761,15 +791,22 @@ class UnifiedSimRouter:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             diag = {
                 **rep.diagnostics,
-                "n_qubits": profile.n_qubits,
-                "depth": profile.depth,
-                "non_clifford_count": profile.non_clifford_count,
-                "two_qubit_bandwidth": profile.two_qubit_bandwidth,
-                "source_framework": profile.source_framework,
+                "n_qubits": source.n_qubits,
+                "depth": source.depth,
+                "non_clifford_count": source.non_clifford_count,
+                "two_qubit_bandwidth": source.two_qubit_bandwidth,
+                "source_framework": source.source_framework,
                 "estimated_mb": round(estimates[eng].peak_memory_mb, 3),
                 "memory_budget_mb": self.config.max_memory_mb,
                 "fallback_chain": attempted,
             }
+            if sparse:
+                diag.update(
+                    simulated_qubits=profile.n_qubits,
+                    simulated_depth=profile.depth,
+                    simulated_non_clifford_count=profile.non_clifford_count,
+                    simulated_two_qubit_bandwidth=profile.two_qubit_bandwidth,
+                )
             return SimulationReport(
                 value=rep.value,
                 engine_used=eng,
@@ -778,13 +815,15 @@ class UnifiedSimRouter:
                 wall_time_ms=elapsed_ms,
                 diagnostics=diag,
             )
+        if not attempted:
+            raise MemoryBudgetExceededError(f"No memory for readouts: {'; '.join(errors)}")
         raise ResourceError(f"All candidate simulator engines failed: {'; '.join(errors)}")
 
     def _execute_engine(
         self,
         engine: EngineKind,
         circuit: Circuit,
-        obs_tuple: tuple[PauliString | Hamiltonian, ...],
+        obs_tuple: tuple[_Observable, ...],
         single: bool,
         profile: CircuitProfile,
         estimate: ResourceEstimate,
@@ -928,7 +967,7 @@ class UnifiedSimRouter:
             max_err = 0.0
             kept = 0
             for o in obs_tuple:
-                terms_o = (o,) if isinstance(o, PauliString) else o.terms
+                terms_o = _pauli_terms(o)
                 obs_max_w = max(
                     (sum(1 for ch in t.paulis if ch != "I") for t in terms_o), default=0
                 )
@@ -984,7 +1023,7 @@ class UnifiedSimRouter:
 
 def auto_simulate(
     program: Any,
-    observable: PauliString | Hamiltonian | Sequence[PauliString | Hamiltonian],
+    observable: _Observable | Sequence[_Observable],
     *,
     config: RouterConfig | None = None,
     noise_model: Any | None = None,

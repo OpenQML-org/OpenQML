@@ -13,7 +13,7 @@ from ..errors import ResourceError, ValidationError
 from ..ir._structure import split_circuit
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import integer
-from ..ir.observables import PauliString, _dense_word, _pauli_terms
+from ..ir.observables import PauliString, SparsePauliString, _pauli_sites, _pauli_terms
 
 
 @dataclass(frozen=True, eq=False)
@@ -62,24 +62,32 @@ class ComponentPlan:
                 raise ResourceError("Component analysis exceeds max_work.")
 
         terms = [_pauli_terms(ob) for ob in obs]
-        charge(sum(len(ts) for ts in terms) * (1 + self.circuit.num_qubits))
+        for output in terms:
+            for term in output:
+                charge(
+                    1
+                    + (len(term.sites) if isinstance(term, SparsePauliString) else len(term.paulis))
+                )
         components = split_circuit(self.circuit, charge)
-        active = {q for wires, _, _ in components for q in wires}
+        owners = {q: i for i, (wires, _, _) in enumerate(components) for q in wires}
         queries, routes = [{} for _ in components], []
         for output in terms:
             route = []
             for term in output:
-                label = _dense_word(term)
-                if not term.coefficient or any(
-                    p in "XY" and q not in active for q, p in enumerate(label)
-                ):
+                if not term.coefficient:
                     continue
+                sites = _pauli_sites(term)
+                if any(p in "XY" and q not in owners for q, p in sites):
+                    continue
+                label = dict(sites)
                 factors = []
-                for i, (wires, _, _) in enumerate(components):
-                    word = "".join(label[q] for q in wires)
-                    if set(word) != {"I"}:
-                        index = queries[i].setdefault(word, len(queries[i]))
-                        factors.append((i, index))
+                for i in sorted({owners[q] for q in label if q in owners}):
+                    wires = components[i][0]
+                    if isinstance(term, SparsePauliString):
+                        charge(len(wires))
+                    word = "".join(label.get(q, "I") for q in wires)
+                    index = queries[i].setdefault(word, len(queries[i]))
+                    factors.append((i, index))
                 route.append((term.coefficient, tuple(factors)))
             routes.append(tuple(route))
         metadata = 256 * sum(len(q) for q in queries) + 128 * work

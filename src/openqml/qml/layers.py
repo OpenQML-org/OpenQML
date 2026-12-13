@@ -8,7 +8,14 @@ import numpy as np
 
 from ..errors import ValidationError
 from ..ir.core import Circuit, integer
-from ..ir.observables import Hamiltonian, PauliString, z_observables
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _observable_payload,
+    z_observables,
+)
 from ..ir.parameters import parameter_name, real
 
 
@@ -38,10 +45,13 @@ def validate_layer(circuit, inputs, weights, observables):
     if not obs:
         raise ValidationError("A quantum layer needs at least one output observable.")
     for ob in obs:
-        terms = ob.terms if isinstance(ob, Hamiltonian) else (ob,)
-        if any(
-            not isinstance(p, PauliString) or len(p.paulis) != circuit.num_qubits for p in terms
-        ):
+        if isinstance(ob, PauliString):
+            width = len(ob.paulis)
+        elif isinstance(ob, (Hamiltonian, SparsePauliString, SparseHamiltonian)):
+            width = ob.num_qubits
+        else:
+            raise ValidationError("Expected a Pauli string or Hamiltonian.")
+        if width != circuit.num_qubits:
             raise ValidationError("Observable width must equal the circuit width.")
     return inputs, weights, obs
 
@@ -60,6 +70,7 @@ class _LayerJSON:
         max_depth=64,
         max_matrix_qubits=10,
         max_matrix_entries=1_048_576,
+        max_register_bits=None,
     ):
         from ..ir._serialization import load_json
 
@@ -69,6 +80,7 @@ class _LayerJSON:
             max_depth=max_depth,
             max_matrix_qubits=max_matrix_qubits,
             max_matrix_entries=max_matrix_entries,
+            max_register_bits=max_register_bits,
         )
 
 
@@ -79,7 +91,9 @@ class LayerSpec(_LayerJSON):
     circuit: Circuit
     input_parameters: tuple[str, ...]
     weight_parameters: tuple[str, ...]
-    observables: tuple[PauliString | Hamiltonian, ...] | None = None
+    observables: (
+        tuple[PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian, ...] | None
+    ) = None
 
     def __post_init__(self):
         values = validate_layer(
@@ -209,21 +223,13 @@ class LayerSpec(_LayerJSON):
         )
 
     def to_dict(self):
-        def term(p):
-            return {"paulis": p.paulis, "coefficient": p.coefficient}
-
         return {
             "schema": "openqml.layer",
             "version": 1,
             "circuit": self.circuit.to_dict(),
             "input_parameters": list(self.input_parameters),
             "weight_parameters": list(self.weight_parameters),
-            "observables": [
-                {"type": "hamiltonian", "terms": [term(p) for p in ob.terms]}
-                if isinstance(ob, Hamiltonian)
-                else {"type": "pauli", **term(ob)}
-                for ob in self.observables
-            ],
+            "observables": [_observable_payload(ob) for ob in self.observables],
         }
 
     @classmethod
@@ -235,6 +241,7 @@ class LayerSpec(_LayerJSON):
         max_depth=64,
         max_matrix_qubits=10,
         max_matrix_entries=1_048_576,
+        max_register_bits=None,
     ):
         integer(max_operations, "max_operations")
         integer(max_depth, "max_depth")
@@ -274,7 +281,16 @@ class LayerSpec(_LayerJSON):
                     raise ValidationError("Invalid layer operation.")
                 pending.extend((block, depth + 1) for block in op.get("blocks", []))
 
-        def term(value):
+        def term(value, sparse):
+            if sparse:
+                if (
+                    not isinstance(value, dict)
+                    or set(value) != {"num_qubits", "sites", "coefficient"}
+                    or not isinstance(value["sites"], list)
+                    or any(not isinstance(pair, list) or len(pair) != 2 for pair in value["sites"])
+                ):
+                    raise ValidationError("Invalid sparse Pauli term fields.")
+                return SparsePauliString(value["num_qubits"], value["sites"], value["coefficient"])
             if not isinstance(value, dict) or set(value) != {"paulis", "coefficient"}:
                 raise ValidationError("Invalid Pauli term fields.")
             return PauliString(value["paulis"], value["coefficient"])
@@ -283,14 +299,19 @@ class LayerSpec(_LayerJSON):
         for ob in payload["observables"]:
             if not isinstance(ob, dict):
                 raise ValidationError("Invalid observable fields.")
-            if ob.get("type") == "pauli" and set(ob) == {"type", "paulis", "coefficient"}:
-                observables.append(term({k: v for k, v in ob.items() if k != "type"}))
+            kind = ob.get("type")
+            if kind in ("pauli", "sparse_pauli"):
+                observables.append(
+                    term({k: v for k, v in ob.items() if k != "type"}, kind == "sparse_pauli")
+                )
             elif (
-                ob.get("type") == "hamiltonian"
+                kind in ("hamiltonian", "sparse_hamiltonian")
                 and set(ob) == {"type", "terms"}
                 and isinstance(ob["terms"], list)
             ):
-                observables.append(Hamiltonian(tuple(term(p) for p in ob["terms"])))
+                sparse = kind == "sparse_hamiltonian"
+                group = SparseHamiltonian if sparse else Hamiltonian
+                observables.append(group(tuple(term(p, sparse) for p in ob["terms"])))
             else:
                 raise ValidationError("Unsupported observable specification.")
         return cls(
@@ -300,6 +321,7 @@ class LayerSpec(_LayerJSON):
                 max_depth=max_depth,
                 max_matrix_qubits=max_matrix_qubits,
                 max_matrix_entries=max_matrix_entries,
+                max_register_bits=max_register_bits,
             ),
             payload["input_parameters"],
             payload["weight_parameters"],
@@ -443,6 +465,7 @@ class LayerCheckpoint(_LayerJSON):
         max_depth=64,
         max_matrix_qubits=10,
         max_matrix_entries=1_048_576,
+        max_register_bits=None,
     ):
         fields = {"schema", "version", "spec", "weights", "dtype"}
         if not isinstance(payload, dict) or set(payload) != fields:
@@ -462,6 +485,7 @@ class LayerCheckpoint(_LayerJSON):
                 max_depth=max_depth,
                 max_matrix_qubits=max_matrix_qubits,
                 max_matrix_entries=max_matrix_entries,
+                max_register_bits=max_register_bits,
             ),
             payload["weights"],
             payload["dtype"],

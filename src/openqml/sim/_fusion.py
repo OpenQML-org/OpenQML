@@ -195,10 +195,13 @@ def _order_window(gates):
         return gates
     support_masks = []
     all_mask = 0
+    positions = {}
     for op in gates:
         m = 0
         for q in op.qubits:
-            m |= 1 << q
+            if q not in positions:
+                positions[q] = len(positions)
+            m |= 1 << positions[q]
         support_masks.append(m)
         all_mask |= m
     if all_mask.bit_count() <= 2:
@@ -518,11 +521,29 @@ def _fuse_block_group(operations, qubits, *, max_qubits=3, fold_constants=True):
     return GateGroup(qubits, operations, tuple(pieces), parameters)
 
 
-def _mask_to_qubits(mask: int) -> list[int]:
+_SMALL_WIRE_BITS = tuple(1 << q for q in range(512))
+
+
+def _window_wire_bits(gates, num_qubits):
+    """Encode the wires of one fusion window, retaining one empty bit per physical gap."""
+    if num_qubits <= len(_SMALL_WIRE_BITS):
+        return _SMALL_WIRE_BITS, None
+    wires = []
+    bits = {}
+    for q in sorted({q for op in gates for q in op.qubits}):
+        if wires and q != wires[-1] + 1:
+            wires.append(-1)
+        bits[q] = 1 << len(wires)
+        wires.append(q)
+    return bits, wires
+
+
+def _mask_to_qubits(mask: int, wires_by_bit=None) -> list[int]:
     wires = []
     while mask:
         low = mask & -mask
-        wires.append(low.bit_length() - 1)
+        pos = low.bit_length() - 1
+        wires.append(pos if wires_by_bit is None else wires_by_bit[pos])
         mask ^= low
     return wires
 
@@ -538,11 +559,12 @@ def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fo
     ready = set()
     support_masks = [0] * n_g
     support_sizes = [0] * n_g
+    wire_bits, wires_by_bit = _window_wire_bits(gates, num_qubits)
     for i, op in enumerate(gates):
         mask = 0
         parents = set()
         for q in op.qubits:
-            mask |= 1 << q
+            mask |= wire_bits[q]
             prev = previous.get(q)
             if prev is not None:
                 parents.add(prev)
@@ -630,7 +652,7 @@ def _greedy_fuse_window(gates, num_qubits, *, max_qubits=3, max_block_ops=64, fo
         blocks.append(
             _fuse_block_group(
                 block,
-                _mask_to_qubits(wire_mask),
+                _mask_to_qubits(wire_mask, wires_by_bit),
                 max_qubits=max_qubits,
                 fold_constants=fold_constants,
             )

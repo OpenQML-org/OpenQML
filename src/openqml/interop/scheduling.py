@@ -116,51 +116,37 @@ def schedule_circuit(
                     bits.update(sub_op.condition.bits)
         return tuple(sorted(bits))
 
-    # Build per-qubit and per-classical-bit predecessor/successor chains
     op_clbits = [_op_clbits(op) for op in ops]
-    num_clbits = max(
-        circuit.num_clbits,
-        max((max(cs) + 1 for cs in op_clbits if cs), default=0),
-    )
-    qubit_ready = [0] * circuit.num_qubits
-    clbit_ready = [0] * num_clbits
-    asap: dict[int, int] = {}
     op_durs = [_gate_duration(op, durations) for op in ops]
 
-    for idx, op in enumerate(ops):
-        qs = op.qubits if op.qubits else tuple(range(circuit.num_qubits))
-        cs = op_clbits[idx]
-        q_start = max((qubit_ready[q] for q in qs), default=0)
-        c_start = max((clbit_ready[c] for c in cs), default=0)
-        start = max(q_start, c_start)
-        asap[idx] = start
-        end = start + op_durs[idx]
-        for q in qs:
-            qubit_ready[q] = end
-        for c in cs:
-            clbit_ready[c] = end
-    makespan = max(max(qubit_ready, default=0), max(clbit_ready, default=0))
+    def traverse(indices, deadline=None):
+        """Measure time from the start for ASAP, or backwards from the deadline for ALAP."""
+        qubits: dict[int, int] = {}
+        clbits: dict[int, int] = {}
+        starts: dict[int, int] = {}
+        fence = elapsed = 0
+        for idx in indices:
+            qs = ops[idx].qubits
+            cs = op_clbits[idx]
+            ready = max(qubits.get(q, fence) for q in qs) if qs else elapsed
+            for c in cs:
+                ready = max(ready, clbits.get(c, 0))
+            done = ready + op_durs[idx]
+            starts[idx] = ready if deadline is None else deadline - done
+            if not qs:
+                qubits.clear()
+                fence = done
+            for q in qs:
+                qubits[q] = done
+            for c in cs:
+                clbits[c] = done
+            elapsed = max(elapsed, done)
+        return starts, elapsed
 
+    asap, makespan = traverse(range(n_ops))
     if strategy == "asap":
         return asap, makespan
-
-    # ALAP backward pass
-    qubit_latest = [makespan] * circuit.num_qubits
-    clbit_latest = [makespan] * num_clbits
-    alap: dict[int, int] = {}
-    for idx in range(n_ops - 1, -1, -1):
-        op = ops[idx]
-        qs = op.qubits if op.qubits else tuple(range(circuit.num_qubits))
-        cs = op_clbits[idx]
-        q_end = min((qubit_latest[q] for q in qs), default=makespan)
-        c_end = min((clbit_latest[c] for c in cs), default=makespan)
-        end = min(q_end, c_end)
-        start = end - op_durs[idx]
-        alap[idx] = start
-        for q in qs:
-            qubit_latest[q] = start
-        for c in cs:
-            clbit_latest[c] = start
+    alap, _ = traverse(reversed(range(n_ops)), makespan)
     return alap, makespan
 
 
@@ -231,13 +217,13 @@ def dynamical_decoupling(
         return circuit, ScheduleReport(0, 0, 0, 0, 0, scheduling, sequence)
 
     # Track per-qubit operation schedule: list of (start, end, op_idx)
-    per_qubit: list[list[tuple[int, int, int]]] = [[] for _ in range(circuit.num_qubits)]
+    per_qubit: dict[int, list[tuple[int, int, int]]] = {}
     for idx, op in enumerate(ops):
         d = _gate_duration(op, durations)
         s = starts[idx]
-        qs = op.qubits if op.qubits else tuple(range(circuit.num_qubits))
+        qs = op.qubits or circuit.active_wires
         for q in qs:
-            per_qubit[q].append((s, s + d, idx))
+            per_qubit.setdefault(q, []).append((s, s + d, idx))
 
     rx_dur = durations.get("rx", _DEFAULT_DURATIONS_DT["rx"])
     ry_dur = durations.get("ry", _DEFAULT_DURATIONS_DT["ry"])
@@ -258,10 +244,8 @@ def dynamical_decoupling(
     inserted_seqs = 0
     inserted_pulses = 0
 
-    for q in range(circuit.num_qubits):
-        timeline = sorted(per_qubit[q], key=lambda item: item[0])
-        if not timeline:
-            continue
+    for q in sorted(per_qubit):
+        timeline = per_qubit[q]
         # Check initial idle [0, first_start]
         if not skip_initial_idle and timeline[0][0] > 0:
             gap = timeline[0][0]

@@ -110,9 +110,15 @@ def _as_tuple(value, name, *, max_items=None):
         return tuple(iterator)
     from itertools import islice
 
-    if hasattr(value, "__len__") and len(value) > max_items:
+    try:
+        count = len(value) if hasattr(value, "__len__") else None
+    except OverflowError as exc:
         raise ResourceError(
-            f"{name} exceeds the configured item budget (max {max_items}, got {len(value)})."
+            f"{name} exceeds the configured item budget (max {max_items})."
+        ) from exc
+    if count is not None and count > max_items:
+        raise ResourceError(
+            f"{name} exceeds the configured item budget (max {max_items}, got {count})."
         )
     items = tuple(islice(iterator, max_items + 1))
     if len(items) > max_items:

@@ -1542,7 +1542,7 @@ def statevector(
                 budget = get_compute_kernel()._prepare_budget(max_memory_mb)
                 bind_map = {} if bindings is None else bindings
                 is_batched = batch_shape is not None or any(np.ndim(v) for v in bind_map.values())
-                if not is_batched and 64 * (1 << circuit.num_qubits) <= budget.max_bytes:
+                if not is_batched and _dense_capacity(circuit.num_qubits, budget):
                     return statevector(
                         circuit,
                         bindings,
@@ -2101,7 +2101,7 @@ def expectations(
                 bind_map = {} if bindings is None else bindings
                 is_batched = batch_shape is not None or any(np.ndim(v) for v in bind_map.values())
                 if not is_batched:
-                    if 64 * (1 << circuit.num_qubits) <= budget.max_bytes:
+                    if _dense_capacity(circuit.num_qubits, budget):
                         backend = "numpy"
                         native = True
                 else:
@@ -2123,7 +2123,7 @@ def expectations(
                             "Circuit parameter batch shapes cannot be broadcast together."
                         ) from exc
                     count = math.prod(shape)
-                    if count > 0 and 64 * count * (1 << circuit.num_qubits) <= budget.max_bytes:
+                    if 0 < count <= _dense_capacity(circuit.num_qubits, budget):
                         backend = "numpy"
                         native = True
     if not native and not local_controls:
@@ -2435,6 +2435,19 @@ def _execute(
             raise ValidationError(
                 "Stabilizer sampling requires Clifford gates and terminal measurements."
             )
+        elif not dense_fits or (counts_only and bound.has_classical_outputs):
+            from ._sparse_sampling import sample_components
+
+            try:
+                counts = sample_components(bound, shots, options, classical_bits)
+            except ResourceError:
+                if not dense_fits:
+                    raise
+            else:
+                if counts is not None:
+                    return ExecutionResult(
+                        "numpy", None, None, counts, classical_bits=classical_bits
+                    )
     if adaptive:
         device = get_backend("numpy")
     if (
@@ -2574,6 +2587,15 @@ def _sample_probabilities(circuit, probabilities, shots, seed, max_memory_mb, cl
 
 
 @compute_operation
-def sample(circuit, shots=1024, bindings=None, **kwargs) -> dict[str, int]:
-    """Sample q0-first bit strings or the terminal classical record."""
+def sample(circuit, shots=1024, bindings=None, *, qubits=None, **kwargs) -> dict[str, int]:
+    """Sample q0-first bit strings or the terminal classical record.
+
+    For an unmeasured circuit, pass an ordered sequence of distinct ``qubits``
+    to return just their joint outcomes. For example, ``qubits=(5, 0)`` places
+    q5 first. Use ``classical_bits`` for a circuit with existing classical writes.
+    """
+    if qubits is not None:
+        from ._sparse_sampling import measure_subset
+
+        circuit, kwargs["classical_bits"] = measure_subset(circuit, qubits, kwargs)
     return _execute(circuit, bindings, shots=shots, counts_only=True, **kwargs).counts

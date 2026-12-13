@@ -383,21 +383,21 @@ def _circuit_topology_digest(circuit, summary=None):
     cached = summary.topology_digest
     if cached is not None:
         return cached
+    sha = hashlib.sha256()
     if not summary.has_blocks:
-        parts = [
-            (
+        for idx, op in enumerate(circuit.operations):
+            token = (
                 f"(({idx},), {op.name!r}, {op.qubits!r}, (), {len(op.params)}, None)"
                 if not op.clbits and op.condition is None
                 else repr(((idx,), op.name, op.qubits, op.clbits, len(op.params), op.condition))
             )
-            for idx, op in enumerate(circuit.operations)
-        ]
+            sha.update(token.encode())
     else:
-        parts = [
-            repr((path, op.name, op.qubits, op.clbits, len(op.params), op.condition))
-            for path, op in circuit.walk_operations()
-        ]
-    digest = hashlib.sha256("".join(parts).encode()).digest()
+        for path, op in circuit.walk_operations():
+            sha.update(
+                repr((path, op.name, op.qubits, op.clbits, len(op.params), op.condition)).encode()
+            )
+    digest = sha.digest()
     summary.topology_digest = digest
     return digest
 
@@ -890,6 +890,7 @@ class PriorityBackend:
         from ..ir.compiler import decompose
         from ..ir.core import UNITARY_GATES, Circuit
         from ..ir.observables import SparseHamiltonian, SparsePauliString
+        from ..sim.adaptive import AdaptiveBackend
         from .backends import _LOCK, _REGISTRY, check_effects, get_backend
 
         method_name = _TASK_TO_METHOD.get(task)
@@ -992,7 +993,11 @@ class PriorityBackend:
                     raise ValidationError("Exact expectations are required by this policy.")
 
                 gates = caps.gates
-                basis_verified = gates in verified_bases
+                basis_verified = gates in verified_bases or (
+                    type(device) is AdaptiveBackend
+                    and gates == UNITARY_GATES
+                    and not any(summary.has_blocks for summary in summaries)
+                )
                 if (
                     caps.max_qubits is None or max_circuit_qubits <= caps.max_qubits
                 ) and not any_has_effects:

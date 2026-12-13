@@ -287,3 +287,96 @@ def test_low_rank_preconditioner_certifies_full_metric_and_admits_probe_storage(
     with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=0.0001)):
         with pytest.raises(oq.ResourceError):
             direct.natural_gradient({p[0].name: 0.2}, [1.0], preconditioner_rank=1)
+
+
+def test_sparse_sampling_preserves_joint_basis_permutations_and_last_writes():
+    n = 10**30
+    wires = (n - 2, 0, 123, n - 1, 30, 9)
+
+    def circuit(width, sites):
+        a, b, c, d, e, f = sites
+        return (
+            oq.Circuit(width)
+            .ry(0.85, a)
+            .rx(0.4, b)
+            .cx(a, b)
+            .t(b)
+            .h(b)
+            .ry(1.7, c)
+            .cy(c, d)
+            .iswap(b, e)
+            .ccx(e, d, f)
+            .cswap(f, a, c)
+            .rzz(0.31, a, c)
+            .y(d)
+        )
+
+    dense = np.abs(oq.statevector(circuit(6, range(6)), backend="numpy")) ** 2
+    selected = (3, 2, 5, 0)
+    reference = {}
+    for index, p in enumerate(dense):
+        key = "".join(f"{index:06b}"[i] for i in selected)
+        reference[key] = reference.get(key, 0) + p
+
+    wide = circuit(n, wires)
+    outputs = tuple(wires[i] for i in selected)
+    options = dict(shots=100_000, seed=91, max_memory_mb=0.1)
+    counts = oq.sample(wide, qubits=iter(outputs), **options)
+    assert sum(counts.values()) == options["shots"]
+    for key, p in reference.items():
+        assert counts.get(key, 0) / options["shots"] == pytest.approx(p, abs=0.008)
+    recorded = wide.measure(wires[1], 2).classical_set(4, 1)
+    for bit, q in zip((2, n - 1, 0, 7), outputs, strict=True):
+        recorded = recorded.measure(q, bit)
+    recorded = recorded.measure(outputs[0], 5)
+    bits = (2, n - 1, 0, 7, 4, 5, 6)
+    projected = oq.execute(recorded, classical_bits=bits, backend="numpy", **options)
+    assert projected.counts == {k + "1" + k[0] + "0": v for k, v in counts.items()}
+    assert projected.probabilities is None and projected.statevector is None
+    assert (
+        oq.execute_batch([recorded], classical_bits=bits, **options)[0].counts == projected.counts
+    )
+
+
+def test_sparse_sampling_limits_coherent_work_to_live_components(monkeypatch):
+    import openqml.sim.dense as dense
+
+    width = 10**12
+    builder = oq.CircuitBuilder(width).ry(0.6, width - 1)
+    for q in range(128):
+        builder.cx(width - 1, q)
+    for q in range(128, 180):
+        builder.ry(0.9, q).rxx(0.3, q, q + 1)
+    kwargs = dict(qubits=(0, 127, width - 1, 999), shots=10_000, seed=7, max_memory_mb=1)
+    original = dense.statevector
+
+    def local(c, **options):
+        assert c.num_qubits == 1
+        return original(c, **options)
+
+    monkeypatch.setattr(dense, "statevector", local)
+    counts = oq.sample(builder.build(), **kwargs)
+    assert set(counts) == {"0000", "1110"}
+    assert counts["1110"] / kwargs["shots"] == pytest.approx(np.sin(0.3) ** 2, abs=0.01)
+    parts = oq.CircuitBuilder(64)
+    for q in range(32):
+        parts.ry(0.9, q).cx(q, q + 32)
+    full = oq.sample(parts.build(), 91, seed=29, max_memory_mb=1)
+    assert sum(full.values()) == 91 and all(k[:32] == k[32:] for k in full)
+
+
+def test_qubit_projection_rejects_ambiguous_layouts_and_respects_limits():
+    c = oq.Circuit(10**12).rx(0.8, 7)
+    for invalid in ((), [7, 7], [-1], [True], {7}, [10**12], "7", 7):
+        with pytest.raises(oq.ValidationError):
+            oq.sample(c, qubits=invalid)
+    with pytest.raises(oq.ValidationError):
+        oq.sample(c.measure(7), qubits=(7,))
+    with pytest.raises(oq.ValidationError):
+        oq.sample(c, qubits=(7,), classical_bits=())
+    with pytest.raises(oq.ResourceError):
+        oq.sample(c, qubits=(7,), max_qubits=16)
+    with pytest.raises(oq.ResourceError):
+        oq.sample(c, max_memory_mb=1)
+    with pytest.raises(oq.ValidationError):
+        oq.sample(c, qubits=(7,), backend="stabilizer")

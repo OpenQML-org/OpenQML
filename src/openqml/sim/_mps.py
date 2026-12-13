@@ -14,7 +14,13 @@ from ..compute.kernel import get_compute_kernel
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.compiler import _check_circuit_limits
 from ..ir.core import GATES, UNITARY_GATES, _require_circuit, integer
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _pauli_terms,
+)
 from ..ir.parameters import real
 from ..runtime.backends import BackendCapabilities, ExecutionOptions
 
@@ -536,6 +542,7 @@ class MPSBackend:
         native_expectations=True,
         deterministic_expectations=True,
         exact_expectations=True,
+        sparse_observables=True,
     )
     max_discarded_weight: float | None = None
     layout: str = "source"
@@ -555,7 +562,8 @@ class MPSBackend:
             )
 
     def readout(self, circuit, observables, *, options=None, absolute_error=None, strict=True):
-        """Use per-observable Schmidt budgets when absolute_error is supplied."""
+        """Reduce sparse readouts to their union cone and optionally bound Schmidt loss."""
+        from ._mps_readout import projector_word, read_words, readout_word, sparse_readout_cone
         from .batch import _observables
         from .dense import _FIXED, _gate_matrix, _TensorOps
 
@@ -570,12 +578,17 @@ class MPSBackend:
             raise ResourceError("MPS source exceeds the explicit max_qubits limit.")
         budget = get_compute_kernel()._prepare_budget(options.max_memory_mb).max_bytes
         observables = _observables(
-            observables,
-            (circuit,),
-            max_items=min(self.max_work, budget // 8) // max(1, circuit.num_qubits),
+            observables, (circuit,), max_items=min(self.max_work, budget // 8), allow_sparse=True
         )
-        terms = sum(len(o.terms) if isinstance(o, Hamiltonian) else 1 for o in observables)
-        if terms * circuit.num_qubits > self.max_work:
+        simulated_wires = None
+        if any(isinstance(ob, (SparsePauliString, SparseHamiltonian)) for ob in observables):
+            circuit, observables, simulated_wires, budget = sparse_readout_cone(
+                circuit,
+                observables,
+                max_work=self.max_work,
+                budget=budget,
+            )
+        elif sum(len(_pauli_terms(o)) for o in observables) * circuit.num_qubits > self.max_work:
             raise ResourceError("MPS readout descriptions exceed max_work.")
         # Allow for order/inverse maps, bond counts and site references before planning.
         if 256 * circuit.num_qubits > budget:
@@ -668,27 +681,23 @@ class MPSBackend:
                 angle += math.asin(math.sqrt(min(max(weight, 0.0), 1.0)))
                 peak = max(peak, size)
         distance = math.sin(min(angle, math.pi / 2))
-        from ._mps_readout import projector_word, read_words
-
         targets = achieved = None
         if controller is not None:
             targets, achieved = controller.targets, controller.used
             del controller
-        terms_by_output = tuple(
-            o.terms if isinstance(o, Hamiltonian) else (o,) for o in observables
-        )
+        terms_by_output = tuple(map(_pauli_terms, observables))
         projectors = tuple(projector_word(row) for row in terms_by_output)
         words = {}
         for row, projector in zip(terms_by_output, projectors, strict=True):
             if projector is not None:
                 words[projector] = None
             else:
-                words.update(
-                    (t.paulis, None)
-                    for t in row
-                    if t.coefficient and t.paulis.count("I") < len(order)
-                )
-        cache, transfers = read_words(sites, order, words, budget - profile["workspace_bytes"])
+                for term in row:
+                    if term.coefficient and (word := readout_word(term)):
+                        words[word] = None
+        cache, transfers = read_words(
+            sites, order, words, budget - profile["workspace_bytes"], max_work=self.max_work
+        )
         values, bounds = [], []
         for terms, projector in zip(terms_by_output, projectors, strict=True):
             if projector is not None:
@@ -699,10 +708,11 @@ class MPSBackend:
             for term in terms:
                 if not term.coefficient:
                     continue
-                if term.paulis.count("I") == len(order):
+                word = readout_word(term)
+                if not word:
                     value += term.coefficient
                     continue
-                value += term.coefficient * cache[term.paulis]
+                value += term.coefficient * cache[word]
                 norm += abs(term.coefficient)
             if not math.isfinite(value) or not math.isfinite(norm):
                 raise ValidationError("MPS observable exceeds finite precision.")
@@ -710,16 +720,17 @@ class MPSBackend:
             bounds.append(2 * distance * norm)
         if achieved is not None:
             bounds = np.minimum(bounds, achieved)
-            if strict and np.any(bounds > targets):
-                raise ResourceError(
-                    "MPS bond or workspace did not meet the requested readout tolerance."
-                )
+        if strict and targets is not None and np.any(np.asarray(bounds) > targets):
+            raise ResourceError(
+                "MPS bond or workspace did not meet the requested readout tolerance."
+            )
         return MPSReadout(
             tuple(float(v) for v in values),
             tuple(float(b) for b in bounds),
             float(distance),
             int(peak),
             int(profile["routing_swaps"]),
+            simulated_wires=simulated_wires,
             readout_transfers=int(transfers),
             discarded_weight=float(total_discarded),
         )
@@ -727,7 +738,7 @@ class MPSBackend:
     def expectations_batch(self, circuits, observables, *, options):
         from .batch import _observables
 
-        observables = _observables(observables, circuits)
+        observables = _observables(observables, circuits, allow_sparse=True)
         if not circuits:
             return np.empty((0, len(observables)))
         values = []

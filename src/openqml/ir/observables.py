@@ -210,10 +210,41 @@ def _dense_word(term):
     return "".join(word)
 
 
-def z_observables(num_qubits: int) -> tuple[PauliString, ...]:
+def _observable_payload(observable):
+    def term(p):
+        if isinstance(p, SparsePauliString):
+            return {
+                "num_qubits": p.num_qubits,
+                "sites": [[q, axis] for q, axis in p.sites],
+                "coefficient": p.coefficient,
+            }
+        return {"paulis": p.paulis, "coefficient": p.coefficient}
+
+    if isinstance(observable, (Hamiltonian, SparseHamiltonian)):
+        tag = "sparse_hamiltonian" if isinstance(observable, SparseHamiltonian) else "hamiltonian"
+        return {"type": tag, "terms": [term(p) for p in observable.terms]}
+    tag = "sparse_pauli" if isinstance(observable, SparsePauliString) else "pauli"
+    return {"type": tag, **term(observable)}
+
+
+def _observable_storage(observables):
+    return sum(
+        128 + (96 * len(t.sites) if isinstance(t, SparsePauliString) else len(t.paulis))
+        for ob in observables
+        for t in _pauli_terms(ob)
+    )
+
+
+def z_observables(num_qubits: int, *, max_memory_mb=256) -> tuple[PauliString, ...]:
+    from ..compute.kernel import get_compute_kernel
+    from ..errors import ResourceError
     from .core import integer
 
     n = integer(num_qubits, "num_qubits", 1)
+    if n * (n + 160) > get_compute_kernel()._prepare_budget(max_memory_mb).max_bytes:
+        raise ResourceError(
+            "Dense Z readouts exceed the memory budget. Select sites with SparsePauliString."
+        )
     return tuple(PauliString("I" * q + "Z" + "I" * (n - q - 1)) for q in range(n))
 
 
@@ -226,7 +257,8 @@ def _linear_observable(observables, features, offset=0.0):
     offset_val = real(offset)
     first = _pauli_terms(observables[0])[0]
     width = first.num_qubits if isinstance(first, SparsePauliString) else len(first.paulis)
-    identity = "I" * width
+    sparse = any(isinstance(o, (SparsePauliString, SparseHamiltonian)) for o in observables)
+    identity = () if sparse else "I" * width
     summands = {identity: [offset_val]}
     for index, coefficient in features:
         coeff_val = real(coefficient)
@@ -240,8 +272,16 @@ def _linear_observable(observables, features, offset=0.0):
                     f"Cannot combine observables of width {width} and {term_width}."
                 )
             if coeff_val:
-                summands.setdefault(_dense_word(term), []).append(coeff_val * term.coefficient)
+                key = _pauli_sites(term) if sparse else term.paulis
+                summands.setdefault(key, []).append(coeff_val * term.coefficient)
     try:
+        if sparse:
+            terms = tuple(
+                SparsePauliString(width, sites, s)
+                for sites, values in summands.items()
+                if (s := math.fsum(values))
+            )
+            return SparseHamiltonian(terms or (SparsePauliString(width, (), 0.0),))
         terms = tuple(
             PauliString(word, s) for word, values in summands.items() if (s := math.fsum(values))
         )

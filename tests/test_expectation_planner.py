@@ -18,11 +18,87 @@ from openqml import (
     PauliPlan,
     PauliString,
     ResourceError,
+    SparseHamiltonian,
+    SparsePauliString,
     ValidationError,
     convert,
+    expectation,
     expectations,
+    plan_execution,
 )
 from tests._comparison import arrays_close, tensors_close
+
+
+def test_far_wire_cones_share_readouts_and_keep_original_coordinates():
+    t = Parameter("t")
+    values = {"t": np.array([-0.1, 0.23, 0.67])}
+    small = Circuit(2).ry(t, 0).cx(0, 1)
+    reference = expectations(small, ("IZ", "XX"), values, backend="numpy")
+    z, xx = reference.T
+    expected = np.column_stack((z, xx, 0 * z, z - 0.5 * xx + 0.2))
+    profiles = []
+    for n in (8, 10**100):
+        a, b = n - 1, n - 4
+        c = Circuit(n).ry(t, a).cx(a, b).rx(0.2, 2)
+        obs_z = SparsePauliString(n, {b: "Z", 1: "Z"})
+        obs_xx = SparsePauliString(n, {a: "X", b: "X"})
+        h = SparseHamiltonian(
+            (obs_z, SparsePauliString(n, obs_xx.sites, -0.5), SparsePauliString(n, {}, 0.2))
+        )
+        obs = (obs_z, obs_xx, SparsePauliString(n, {0: "Y"}), h)
+        plan = ExpectationPlan(c, obs)
+        assert plan.factor_count == 2
+        assert len(plan.groups) == 1
+        assert plan.groups[0].source_qubits == (b, a)
+        assert plan.groups[0].source_operations == (0, 1)
+        np.testing.assert_allclose(plan.evaluate(values), expected, atol=1e-13)
+        auto = plan_execution(c, obs, max_memory_mb=1)
+        assert auto.selected_method == "light-cone"
+        profiles.append(auto.to_dict()["light_cone_profile"])
+        np.testing.assert_allclose(expectations(c, obs, values), expected, atol=1e-13)
+    assert profiles[0] == profiles[1]
+    assert not plan_execution(c, obs, max_qubits=10).supported
+    with pytest.raises(ResourceError, match="max_reference_work"):
+        plan.verify({"t": 0.2})
+
+
+def test_sparse_mps_fallback_after_local_dense_and_pauli_rejection():
+    n = 10**100
+    wires = [n - 1 - 10**15 * j for j in range(24)]
+    # An opaque two-wire matrix prevents symbolic lowering. The entangled
+    # chain needs 2**24 amplitudes but only bond dimension two.
+    c = Circuit(n).ry(Parameter("x"), wires[0]).unitary(np.eye(4), *wires[:2])
+    for j in range(1, len(wires)):
+        c = c.cx(wires[j - 1], wires[j])
+    z = SparsePauliString(n, {wires[-1]: "Z"})
+    for method in ("auto", "mps"):
+        plan = plan_execution(c, (z,), method=method, max_memory_mb=1)
+        assert plan.selected_method == "mps"
+        assert plan.mps_profile["simulated_qubits"] == 24
+        assert plan.mps_profile["max_bond"] == 2
+        np.testing.assert_allclose(plan.evaluate({"x": 0.7}), [np.cos(0.7)], atol=1e-13)
+    assert not plan_execution(c, (z,), method="mps", max_bond_dimension=1).supported
+    assert expectation(c, z, {"x": 0.7}, max_memory_mb=1) == pytest.approx(np.cos(0.7))
+
+
+@pytest.mark.parametrize("n", [10_000, 10**12])
+def test_sparse_auto_noise_and_feedback_keep_classical_dependencies(n):
+    c = (
+        Circuit(n)
+        .h(n - 1)
+        .measure(n - 1, 0)
+        .if_else(ClassicalCondition((0,), 1), Circuit(n).x(7))
+        .amplitude_damping(0.25, 7)
+        .x(9)
+    )
+    pair = SparsePauliString(n, {n - 1: "Z", 7: "Z", 9: "Z"})
+    idle = SparsePauliString(n, {4: "X"})
+    plan = plan_execution(c, (pair, idle), max_memory_mb=1)
+    assert plan.selected_method == "components"
+    assert plan.to_dict()["component_profile"]["max_component_qubits"] == 2
+    np.testing.assert_allclose(plan.evaluate(), [-0.75, 0.0], atol=1e-13)
+    assert expectation(c, pair) == pytest.approx(-0.75, abs=1e-13)
+    assert not plan_execution(c, (pair,), method="light-cone").supported
 
 
 def mixed_spec(width=6):

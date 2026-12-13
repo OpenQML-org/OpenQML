@@ -13,7 +13,7 @@ from functools import lru_cache
 from threading import RLock
 from types import MappingProxyType
 
-from ..compute.kernel import get_compute_kernel
+from ..compute.kernel import _array_backend, get_compute_kernel
 from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 
@@ -42,29 +42,6 @@ _BORN_MEMORY_FIELDS = frozenset(
         "max_work",
     )
 )
-
-_DENSE_TENSOR_OPS = None
-_DENSE_EXPECTATIONS = None
-
-
-def _get_dense_tensor_ops():
-    global _DENSE_TENSOR_OPS
-    ops = _DENSE_TENSOR_OPS
-    if ops is None:
-        from ..sim.dense import _TensorOps
-
-        _DENSE_TENSOR_OPS = ops = _TensorOps
-    return ops
-
-
-def _get_dense_expectations():
-    global _DENSE_EXPECTATIONS
-    fn = _DENSE_EXPECTATIONS
-    if fn is None:
-        from ..sim.dense import expectations
-
-        _DENSE_EXPECTATIONS = fn = expectations
-    return fn
 
 
 def _chunk_sizes(n, chunk_size):
@@ -789,15 +766,7 @@ class _BornMemory(_Memory):
 
 
 def input_metadata(inputs, input_features):
-    if type(inputs) is dict:
-        context = inputs
-        x = context.get("nodes")
-        if x is None:
-            x = context.get("x")
-    elif hasattr(inputs, "ndim"):
-        context = {}
-        x = inputs
-    elif isinstance(inputs, Mapping):
+    if type(inputs) is dict or isinstance(inputs, Mapping):
         context = inputs
         x = context.get("nodes")
         if x is None:
@@ -807,12 +776,14 @@ def input_metadata(inputs, input_features):
         x = inputs
     if x is None or x.ndim < 1 or x.shape[-1] != input_features:
         raise ValidationError("Batched input feature width differs from the architecture.")
-    dtype = getattr(x, "dtype", None)
-    kind = getattr(dtype, "kind", None)
-    if kind is not None:
-        boolean_features = kind == "b"
+    if _array_backend(x) == "torch":
+        import torch
+
+        boolean_features = x.dtype == torch.bool
     else:
-        boolean_features = str(dtype) in ("bool", "torch.bool")
+        dtype = getattr(x, "dtype", None)
+        kind = getattr(dtype, "kind", None)
+        boolean_features = kind == "b" if kind is not None else str(dtype) == "bool"
     if boolean_features:
         raise ValidationError("Input features must be numeric, not boolean.")
     shape = tuple(x.shape)
@@ -848,12 +819,14 @@ class OperatorContext:
         return get_compute_kernel().matmul(left, right, xp=self.xp)
 
     def __init__(self, architecture, index, parameters, inputs, context, backend, evaluator):
+        from ..sim.dense import _TensorOps
+
         self.architecture, self.index, self.parameters = architecture, index, parameters
         self.inputs, self.context, self.backend = inputs, context, backend
         self.spec = architecture.operator_specs[index]
-        self.config = dict(self.spec.config)
+        self.config = {key: value for key, value in self.spec._config_items}
         self.group = f"block_{index}"
-        self.ops = _get_dense_tensor_ops()(backend, parameters[f"{self.group}_quantum"])
+        self.ops = _TensorOps(backend, parameters[f"{self.group}_quantum"])
         self.xp, self.evaluator = self.ops.xp, evaluator
         self._cell_spec = None
         self._weight_bindings = {}
@@ -925,7 +898,9 @@ class OperatorContext:
             bindings = dict(weight_bindings)
             for i, name in enumerate(spec.input_parameters):
                 bindings[name] = controls[..., i]
-            output = _get_dense_expectations()(
+            from ..sim.dense import expectations
+
+            output = expectations(
                 spec.circuit,
                 spec.observables,
                 bindings,

@@ -9,7 +9,7 @@ import re
 import struct
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
@@ -19,21 +19,25 @@ import numpy as np
 
 from ..autodiff.adjoint import adjoint_vjp
 from ..compute.kernel import get_compute_kernel
-from ..errors import OpenQMLError, ValidationError, conversion_error
+from ..errors import OpenQMLError, ResourceError, ValidationError, conversion_error
 from ..ir.core import UNITARY_GATES, Circuit, Operation
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
 from ..ir.parameters import Expression, expression
 from ..sim._fusion import (
     _DIAGONAL,
     FixedMatrix,
     FusedGateBlock,
+    _mask_to_qubits,
+    _window_wire_bits,
     embed_numpy_nd,
     fuse_circuit_gates,
 )
 from ..sim.dense import (
     _apply_matrix,
+    _dense_capacity,
     _expectation_from_state,
     _gate_matrix,
+    _resource_check,
     _TensorOps,
 )
 from ..sim.dense import (
@@ -43,6 +47,7 @@ from ..sim.dense import (
 if TYPE_CHECKING:
     from .mlir_bridge import HybridSSAGraph
 
+_Observable = PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian | str
 _VALID_TARGETS = frozenset({"fused_ir", "c99", "qir", "openqasm3", "ssa"})
 _ADMITTED_OPS = UNITARY_GATES | {"barrier"}
 _DYNAMIC_CONTROL_OPS = frozenset(
@@ -285,7 +290,15 @@ def _circuit_fingerprint(circuit: Circuit) -> bytes:
     pack_cdi = _STRUCT_CDI.pack
     tag_cache = _OP_NAME_TAG_CACHE
 
-    append(pack_2i(circuit.num_qubits, circuit.num_clbits))
+    nq, nc = circuit.num_qubits, circuit.num_clbits
+    wide = max(nq, nc) > 0xFFFFFFFF
+    if wide:
+        field_bytes = (max(nq, nc).bit_length() + 7) // 8
+        append(pack_2i(0, field_bytes))
+        append(nq.to_bytes(field_bytes, "little"))
+        append(nc.to_bytes(field_bytes, "little"))
+    else:
+        append(pack_2i(nq, nc))
     _append_expr_bytes(chunks, circuit.global_phase)
     ops = circuit.operations
     append(pack_i(len(ops)))
@@ -299,7 +312,11 @@ def _circuit_fingerprint(circuit: Circuit) -> bytes:
         append(tag)
         qs = op.qubits
         k = len(qs)
-        if k == 1:
+        if wide:
+            append(pack_i(k))
+            for q in qs:
+                append(q.to_bytes(field_bytes, "little"))
+        elif k == 1:
             append(pack_2i(1, qs[0]))
         elif k == 2:
             append(pack_3i(2, qs[0], qs[1]))
@@ -618,6 +635,9 @@ def _c99_param_gate_matrices(
 
 
 def _emit_c99_code(circuit: Circuit, blocks: tuple[FusedGateBlock, ...]) -> str:
+    max_elements = np.iinfo(np.uintp).max // np.dtype(np.float64).itemsize
+    if not max_elements >> circuit.num_qubits:
+        raise ResourceError("Dense C99 state buffers exceed the target address space.")
     params = circuit.parameters
     param_map: dict[str, str] = {}
     used_c_names: set[str] = set()
@@ -921,7 +941,7 @@ def _cancel_wire_adjacent_ops(
     and same-axis 1Q/2Q rotation merging with exact 2k*pi global-phase elimination.
     """
     out: list[Operation | None] = []
-    stacks: list[list[int]] = [[] for _ in range(num_qubits)]
+    stacks = [[] for _ in range(num_qubits)] if num_qubits <= 4096 else defaultdict(list)
     phase_delta = 0.0
     has_removed = False
     self_inv = _SELF_INVERSE_OPT
@@ -936,8 +956,7 @@ def _cancel_wire_adjacent_ops(
         if name == "barrier":
             idx = len(out)
             out.append(op)
-            targets = op.qubits if op.qubits else range(num_qubits)
-            for q in targets:
+            for q in op.qubits:
                 stacks[q].append(idx)
             continue
 
@@ -1057,10 +1076,11 @@ def _commute_and_merge_rotations(
     if num_qubits is None:
         num_qubits = max((q for op in ops for q in op.qubits), default=-1) + 1
     out: list[Operation | None] = []
-    z_slot = [-1] * num_qubits
-    p_slot = [-1] * num_qubits
-    x_slot = [-1] * num_qubits
-    y_slot = [-1] * num_qubits
+
+    def slots():
+        return [-1] * num_qubits if num_qubits <= 4096 else defaultdict(lambda: -1)
+
+    z_slot, p_slot, x_slot, y_slot = slots(), slots(), slots(), slots()
     phase_delta = 0.0
     has_removed = False
     z_gates = _Z_AXIS_GATES
@@ -1076,8 +1096,7 @@ def _commute_and_merge_rotations(
                 continue
 
         if name == "barrier":
-            targets = op.qubits if op.qubits else range(num_qubits)
-            for q in targets:
+            for q in op.qubits:
                 z_slot[q] = -1
                 p_slot[q] = -1
                 x_slot[q] = -1
@@ -1345,16 +1364,15 @@ def _zyz_decompose_scalars(
 
 def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[Operation], float]:
     """Compress consecutive constant 1Q gate chains via fast scalar RY-RZ (ZYZ) Euler synthesis."""
-    pending: list[list[Operation]] = [[] for _ in range(num_qubits)]
+    pending: dict[int, list[Operation]] = defaultdict(list)
     out: list[Operation] = []
     phase_delta = 0.0
 
     def _flush(q: int) -> None:
         nonlocal phase_delta
-        chain = pending[q]
+        chain = pending.pop(q, None)
         if not chain:
             return
-        pending[q] = []
         n_chain = len(chain)
         if n_chain == 1:
             op0 = chain[0]
@@ -1411,7 +1429,7 @@ def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[O
 
     for op in ops:
         if op.name == "barrier":
-            for q in range(num_qubits):
+            for q in sorted(pending):
                 _flush(q)
             out.append(op)
             continue
@@ -1423,7 +1441,7 @@ def _fuse_1q_euler_chains(ops: list[Operation], num_qubits: int) -> tuple[list[O
                 _flush(q)
             out.append(op)
 
-    for q in range(num_qubits):
+    for q in sorted(pending):
         _flush(q)
     return out, phase_delta
 
@@ -1670,13 +1688,14 @@ def _fast_fuse_window(
     ready: set[int] = set()
     support_masks = [0] * n_g
     support_sizes = [0] * n_g
+    wire_bits, wires_by_bit = _window_wire_bits(gates, num_qubits)
 
     for i, op in enumerate(gates):
         mask = 0
         qs = op.qubits
         if len(qs) == 1:
             q0 = qs[0]
-            mask = 1 << q0
+            mask = wire_bits[q0]
             prev = previous.get(q0)
             if prev is not None:
                 indegree[i] = 1
@@ -1687,7 +1706,7 @@ def _fast_fuse_window(
             support_sizes[i] = 1
         elif len(qs) == 2:
             q0, q1 = qs
-            mask = (1 << q0) | (1 << q1)
+            mask = wire_bits[q0] | wire_bits[q1]
             p0 = previous.get(q0)
             p1 = previous.get(q1)
             previous[q0] = i
@@ -1708,7 +1727,7 @@ def _fast_fuse_window(
         else:
             parents: set[int] = set()
             for q in qs:
-                mask |= 1 << q
+                mask |= wire_bits[q]
                 prev = previous.get(q)
                 if prev is not None:
                     parents.add(prev)
@@ -1789,12 +1808,7 @@ def _fast_fuse_window(
                 if deg == 0:
                     ready.add(ch)
 
-        wires: list[int] = []
-        m = wire_mask
-        while m:
-            low = m & -m
-            wires.append(low.bit_length() - 1)
-            m ^= low
+        wires = _mask_to_qubits(wire_mask, wires_by_bit)
         fb, cb = _fast_fold_block(block, tuple(wires), max_qubits)
         fused_blocks.append(fb)
         compiled_blocks.append(cb)
@@ -1940,7 +1954,11 @@ class CompiledKernelPlan:
         return {k: cls._normalize_binding_value(k, v) for k, v in bindings.items()}
 
     def run(self, bindings: Mapping[str, Any] | None = None) -> np.ndarray:
-        """Execute compiled fused blocks on |0...0> and return the statevector."""
+        """Execute compiled fused blocks on |0...0> and return the full statevector."""
+        bound, shape = self._prepare_bindings(bindings)
+        return self._run_fused(bound, shape, self.optimized_circuit)
+
+    def _prepare_bindings(self, bindings):
         if bindings is None:
             bound: dict[str, Any] = {}
         elif isinstance(bindings, Mapping):
@@ -1959,15 +1977,23 @@ class CompiledKernelPlan:
                 shapes.append(np.shape(bound[name]))
             batch_shape = np.broadcast_shapes(*shapes)
 
-        num_qubits = self._num_qubits
+        return bound, batch_shape
+
+    def _run_fused(self, bound, batch_shape, circuit, wire_map=None):
+        num_qubits = circuit.num_qubits
         ops = _NUMPY_OPS
+        budget = get_compute_kernel().policy.max_memory_mb or 256
+        _resource_check(circuit, None, budget, math.prod(batch_shape))
         state = np.zeros(batch_shape + (1 << num_qubits,), dtype=np.complex128)
         state[..., 0] = 1.0
 
         for block in self._compiled_blocks:
             b_qubits = block.qubits
+            # Embed pieces in their original block order. Only the state axes
+            # change when verifying on a register with idle wires removed.
+            target = b_qubits if wire_map is None else tuple(wire_map[q] for q in b_qubits)
             if block.fixed_matrix is not None:
-                state = _apply_matrix(state, block.fixed_matrix, b_qubits, num_qubits, ops)
+                state = _apply_matrix(state, block.fixed_matrix, target, num_qubits, ops)
                 continue
             combined: np.ndarray | None = None
             for piece in block.pieces:
@@ -1980,7 +2006,7 @@ class CompiledKernelPlan:
                         matrix = embed_numpy_nd(matrix, piece.qubits, b_qubits)
                 combined = matrix if combined is None else np.matmul(matrix, combined)
             if combined is not None:
-                state = _apply_matrix(state, combined, b_qubits, num_qubits, ops)
+                state = _apply_matrix(state, combined, target, num_qubits, ops)
 
         if self._has_global_phase:
             phase = self._global_phase.evaluate(bound)
@@ -2005,6 +2031,8 @@ class CompiledKernelPlan:
             ) from exc
 
         num_qubits = self._num_qubits
+        budget = get_compute_kernel().policy.max_memory_mb or 256
+        _resource_check(self.optimized_circuit, None, budget, len(rows))
         dim = 1 << num_qubits
         if not rows:
             return np.zeros((0, dim), dtype=np.complex128)
@@ -2048,29 +2076,46 @@ class CompiledKernelPlan:
 
     def expectation(
         self,
-        observable: PauliString | Hamiltonian | str,
+        observable: _Observable,
         bindings: Mapping[str, Any] | None = None,
     ) -> float | np.ndarray:
-        """Evaluate expectation value <psi|observable|psi> using compiled fused execution."""
+        """Use exact adaptive evaluation for sparse readouts or oversized states."""
         obs = PauliString(observable) if isinstance(observable, str) else observable
-        if not isinstance(obs, (PauliString, Hamiltonian)):
+        if not isinstance(obs, (PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)):
             raise ValidationError(
-                f"observable must be a PauliString, Hamiltonian, or str; got "
+                f"observable must be a Pauli string, Hamiltonian, or str; got "
                 f"{type(observable).__name__}."
             )
-        state = self.run(bindings)
-        val = _expectation_from_state(state, obs, self._num_qubits, _NUMPY_OPS)
+        if obs.num_qubits != self._num_qubits:
+            raise ValidationError("Observable width must match the circuit.")
+        bound, shape = self._prepare_bindings(bindings)
+        kernel = get_compute_kernel()
+        budget = kernel.policy.max_memory_mb or 256
+        if isinstance(obs, (SparsePauliString, SparseHamiltonian)) or max(
+            1, math.prod(shape)
+        ) > _dense_capacity(self._num_qubits, kernel._prepare_budget(budget)):
+            from ..sim.adaptive import plan_execution
+
+            plan = plan_execution(self.optimized_circuit, (obs,), max_memory_mb=budget)
+            # Canceled gates may remove source parameters but never their batch axes.
+            local = {name: bound[name] for name in self._params}
+            val = plan.evaluate(local, batch_shape=shape)[..., 0]
+        else:
+            state = self._run_fused(bound, shape, self.optimized_circuit)
+            val = _expectation_from_state(state, obs, self._num_qubits, _NUMPY_OPS)
         arr = np.asarray(np.real(val), dtype=np.float64)
         return float(arr) if arr.ndim == 0 else arr
 
     def vjp(
         self,
         bindings: Mapping[str, Any] | Sequence[Mapping[str, Any]],
-        observables: PauliString | Hamiltonian | str | Sequence[PauliString | Hamiltonian | str],
+        observables: _Observable | Sequence[_Observable],
         cotangents: Any,
     ) -> np.ndarray:
         """Compute exact reverse-mode vector-Jacobian product via adjoint_vjp."""
-        if isinstance(observables, (str, PauliString, Hamiltonian)):
+        if isinstance(
+            observables, (str, PauliString, Hamiltonian, SparsePauliString, SparseHamiltonian)
+        ):
             obs_tuple = (PauliString(observables) if isinstance(observables, str) else observables,)
         else:
             obs_tuple = tuple(PauliString(o) if isinstance(o, str) else o for o in observables)
@@ -2399,17 +2444,24 @@ class QuantumJITCompiler:
             )
 
             fidelity_verified = False
-            if verify_eq and circuit.num_qubits <= 10:
+            if verify_eq and (circuit.num_qubits <= 10 or len(circuit.active_wires) <= 10):
+                reference = circuit
+                wire_map = None
+                if circuit.num_qubits > 10:
+                    from ..ir._structure import remap_circuit
+
+                    wire_map = {q: i for i, q in enumerate(circuit.active_wires)}
+                    reference = remap_circuit(circuit, wire_map, {})
                 test_bindings: dict[str, float] | None = None
                 if circuit.parameters:
                     test_bindings = {
                         name: 0.37 + 0.13 * idx for idx, name in enumerate(circuit.parameters)
                     }
                 ref_state = np.asarray(
-                    _dense_statevector(circuit, test_bindings, backend="numpy"),
+                    _dense_statevector(reference, test_bindings, backend="numpy"),
                     dtype=np.complex128,
                 )
-                jit_state = plan.run(test_bindings)
+                jit_state = plan._run_fused(test_bindings or {}, (), reference, wire_map)
                 fidelity = float(abs(np.vdot(ref_state, jit_state)) ** 2)
                 if not math.isfinite(fidelity) or fidelity <= 1.0 - 1e-10:
                     raise ValidationError(

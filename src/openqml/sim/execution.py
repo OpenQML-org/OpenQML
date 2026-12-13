@@ -14,6 +14,7 @@ from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from heapq import heapify, heappop, heappush
+from types import MappingProxyType
 
 import numpy as np
 
@@ -23,7 +24,7 @@ from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES
 from ..ir.compiler import _check_circuit_limits, circuit_stats
 from ..ir.core import CHANNEL_GATES, Circuit, integer
-from ..ir.observables import Hamiltonian, PauliString, _masks
+from ..ir.observables import Hamiltonian, PauliString, SparsePauliString, _masks, _pauli_terms
 from ..ir.parameters import Parameter, real
 from ..runtime._scheduling import _evaluate_dense, _schedule_dense
 from . import dense as _dense_mod
@@ -36,7 +37,7 @@ from .pauli import (
     _evaluate_program,
     _prepare_bindings,
 )
-from .readout import _causal_cone  # noqa: F401
+from .readout import _backward_cone, _causal_cone  # noqa: F401
 
 _DEFAULT_EVALUATE_PROGRAM = _evaluate_program
 _DEFAULT_EXPECTATION_FROM_STATE = _dense_mod._expectation_from_state
@@ -77,7 +78,7 @@ class CircuitAnalysis:
     op_qubits: tuple[tuple[int, ...], ...]
     op_arity: tuple[int, ...]
     op_is_barrier: tuple[bool, ...]
-    wire_positions: tuple[tuple[int, ...], ...]
+    wire_positions: tuple[tuple[int, ...], ...] | Mapping[int, tuple[int, ...]]
     active_wire_count: int
     max_arity: int
     gate_weight_sum: int
@@ -96,7 +97,7 @@ def analyze_circuit(circuit: Circuit) -> CircuitAnalysis:
     ops = circuit.operations
     num_qubits = circuit.num_qubits
     n_ops = len(ops)
-    wire_lists: list[list[int]] = [[] for _ in range(num_qubits)]
+    wire_lists: dict[int, list[int]] = {}
     op_qubits: list[tuple[int, ...]] = [()] * n_ops
     op_arity: list[int] = [0] * n_ops
     op_is_barrier: list[bool] = [False] * n_ops
@@ -128,7 +129,7 @@ def analyze_circuit(circuit: Circuit) -> CircuitAnalysis:
 
         gate_weight_sum += 1 << arity
         for wire in qubits:
-            wire_lists[wire].append(idx)
+            wire_lists.setdefault(wire, []).append(idx)
 
         if arity > 1:
             has_entanglement = True
@@ -149,8 +150,11 @@ def analyze_circuit(circuit: Circuit) -> CircuitAnalysis:
         elif name not in CLIFFORD_GATES:
             is_clifford = False
 
-    wire_positions = tuple(tuple(pos) for pos in wire_lists)
-    active_wire_count = sum(1 for pos in wire_positions if pos)
+    active_wire_count = len(wire_lists)
+    if num_qubits <= min(4096, 4 * active_wire_count + 64):
+        wire_positions = tuple(tuple(wire_lists.get(q, ())) for q in range(num_qubits))
+    else:
+        wire_positions = MappingProxyType({q: tuple(pos) for q, pos in wire_lists.items()})
 
     return CircuitAnalysis(
         num_qubits=num_qubits,
@@ -180,6 +184,9 @@ def _indexed_backward_cone(analysis: CircuitAnalysis, support_mask: int) -> tupl
         return ()
 
     wire_positions = analysis.wire_positions
+    if isinstance(wire_positions, Mapping):
+        live = {q for q in wire_positions if support_mask >> q & 1}
+        return tuple(_backward_cone(analysis.operations, live, wire_positions))[::-1]
     op_qubits = analysis.op_qubits
     op_is_barrier = analysis.op_is_barrier
     active_wire_count = analysis.active_wire_count
@@ -1289,53 +1296,71 @@ class _Builder:
         self.drafts, self.factors, self.queries = {}, 0, {}
         self.arena = _Arena(plan.max_nodes)
         self.arena.location = "outputs"
+        self.charge(len(plan.circuit.operations))
         self._analysis = analyze_circuit(plan.circuit)
-        self._support_cache: dict[int, tuple[int, tuple, int]] = {}
+        self.charge(sum(self._analysis.op_arity))
+        self._support_cache = {}
 
     def charge(self, amount):
         if amount > self.plan.max_planning_work - self.work:
             raise _failure("EXPECTATION_PLANNING_LIMIT", "Planning exceeds max_planning_work.")
         self.work += amount
 
-    def query(self, label):
+    def _query_components(self, sites):
+        analysis = self._analysis
+        positions = analysis.wire_positions
+        sparse = isinstance(positions, Mapping)
+        active = set() if sparse else 0
+        for q, p in sites:
+            if p == "I":
+                continue
+            touched = q in positions if sparse else bool(positions[q])
+            if not touched:
+                if p != "Z":
+                    return None
+            elif sparse:
+                active.add(q)
+            else:
+                active |= 1 << q
+        if not active:
+            return ()
+        support = frozenset(active) if sparse else active
+        if support in self._support_cache:
+            return self._support_cache[support]
+        if sparse:
+            indices = tuple(_backward_cone(analysis.operations, active, positions))[::-1]
+        else:
+            indices = _indexed_backward_cone(analysis, active)
+        self.charge(len(indices) + sum(analysis.op_arity[i] for i in indices))
+        if sparse:
+            _, components = _components(self.plan.circuit, indices)
+        else:
+            _, components = _components_fast(analysis.op_qubits, indices, analysis.num_qubits)
+        self._support_cache[support] = components
+        return components
+
+    def query(self, term):
+        sparse = isinstance(term, SparsePauliString)
+        label = term.sites if sparse else term.paulis
         cached_query = self.queries.get(label)
         if cached_query is not None:
             return cached_query
-
-        analysis = self._analysis
-        self.charge(len(label) + analysis.num_operations)
-
-        support_mask = 0
-        xy_mask = 0
-        for q, p in enumerate(label):
-            if p != "I":
-                bit = 1 << q
-                support_mask |= bit
-                if p != "Z":
-                    xy_mask |= bit
-
-        cached_support = self._support_cache.get(support_mask)
-        if cached_support is None:
-            indices = _indexed_backward_cone(analysis, support_mask)
-            op_arity = analysis.op_arity
-            cone_charge = sum(op_arity[i] for i in indices)
-            active_mask, components = _components_fast(
-                analysis.op_qubits, indices, analysis.num_qubits
-            )
-            cached_support = (active_mask, components, cone_charge)
-            self._support_cache[support_mask] = cached_support
-        else:
-            active_mask, components, cone_charge = cached_support
-
-        self.charge(cone_charge)
-        if xy_mask & ~active_mask:
+        self.charge(len(label))
+        components = self._query_components(label if sparse else enumerate(label))
+        if components is None:
             self.queries[label] = self.arena.zero
             return self.arena.zero
 
         values = []
-        src_ops = analysis.operations
+        src_ops = self._analysis.operations
+        sites = dict(label) if sparse else None
         for qubits, operations in components:
-            local = "".join(label[q] for q in qubits)
+            self.charge(len(qubits))
+            local = (
+                "".join(sites.get(q, "I") for q in qubits)
+                if sparse
+                else "".join(label[q] for q in qubits)
+            )
             if set(local) == {"I"}:
                 continue
             key = qubits, operations
@@ -1377,15 +1402,19 @@ class _Builder:
                 raise _failure("EXPECTATION_NODE_LIMIT", "Output count exceeds max_nodes.")
             observables.append(ob)
             terms = []
-            for term in ob.terms if isinstance(ob, Hamiltonian) else (ob,):
+            for term in _pauli_terms(ob):
                 count += 1
                 if count > max_nodes:
                     raise _failure("EXPECTATION_NODE_LIMIT", "Source term count exceeds max_nodes.")
-                if not isinstance(term, PauliString) or len(term.paulis) != width:
+                if (
+                    not isinstance(term, (PauliString, SparsePauliString))
+                    or (len(term.paulis) if isinstance(term, PauliString) else term.num_qubits)
+                    != width
+                ):
                     raise ValidationError("Planned observable width must match the circuit.")
                 if term.coefficient:
                     value = self.arena.binary(
-                        "mul", self.arena.const(term.coefficient), self.query(term.paulis)
+                        "mul", self.arena.const(term.coefficient), self.query(term)
                     )
                     terms.append(value)
             roots.append(self.arena.total(terms))
@@ -1890,7 +1919,7 @@ class ExpectationPlan:
         if limit is not None and self.circuit.num_qubits > limit:
             raise ResourceError("Source verification exceeds max_reference_qubits.")
         readout_work = self.circuit.num_qubits * sum(
-            len(ob.terms) if isinstance(ob, Hamiltonian) else 1 for ob in self.observables
+            len(_pauli_terms(ob)) for ob in self.observables
         )
         _reference_work(
             self.circuit, readout_work, integer(max_reference_work, "max_reference_work", 1)

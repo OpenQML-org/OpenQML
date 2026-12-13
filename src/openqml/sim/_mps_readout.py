@@ -3,6 +3,13 @@
 import numpy as np
 
 from ..compute.kernel import get_compute_kernel
+from ..errors import ResourceError
+from ..ir.observables import (
+    SparseHamiltonian,
+    SparsePauliString,
+    _pauli_sites,
+    _pauli_terms,
+)
 
 # (bra index, ket index, Pauli matrix element)
 _ELEMENTS = {
@@ -15,10 +22,84 @@ _ELEMENTS = {
 }
 
 
+def sparse_readout_cone(circuit, observables, *, max_work, budget):
+    """Project idle factors onto |0> before collecting the union of causal cones."""
+    from ..ir._structure import remap_circuit
+    from .readout import _causal_cone
+
+    if circuit.has_effects:
+        raise ResourceError("MPS requires a unitary circuit.")
+    work = len(circuit.operations)
+    reserve = 512 * work
+    for observable in observables:
+        for term in _pauli_terms(observable):
+            if isinstance(term, SparsePauliString):
+                size = support = len(term.sites)
+            else:
+                size = len(term.paulis)
+                support = size - term.paulis.count("I")
+            work += 1 + size
+            reserve += 384 + 192 * support
+    if work > max_work or reserve > budget:
+        raise ResourceError("Sparse MPS readout descriptions exceed the work or memory budget.")
+
+    touched = set()
+    for gate in circuit.operations:
+        if gate.name == "barrier":
+            continue
+        if len(gate.qubits) > 2:
+            raise ResourceError("MPS requires one/two-wire gates.")
+        touched.update(gate.qubits)
+
+    live = set()
+
+    def project(term):
+        if not term.coefficient:
+            return (), 0.0
+        sites = _pauli_sites(term)
+        if any(q not in touched and axis in "XY" for q, axis in sites):
+            return (), 0.0
+        factors = tuple((q, axis) for q, axis in sites if q in touched)
+        live.update(q for q, _ in factors)
+        return factors, term.coefficient
+
+    rows = tuple(tuple(map(project, _pauli_terms(ob))) for ob in observables)
+    indices, wires = _causal_cone(circuit, live)
+    loc = {q: i for i, q in enumerate(wires)}
+    reduced = remap_circuit(
+        circuit, loc, {}, operations=(circuit.operations[i] for i in indices), keep_phase=False
+    )
+    width = reduced.num_qubits
+
+    def compact(sites, coefficient):
+        return SparsePauliString(width, ((loc[q], axis) for q, axis in sites), coefficient)
+
+    outputs = tuple(SparseHamiltonian(tuple(compact(*term) for term in row)) for row in rows)
+    return reduced, outputs, wires, budget - reserve
+
+
+def readout_word(term):
+    if isinstance(term, SparsePauliString):
+        return term.sites
+    return term.paulis if term.paulis.count("I") < len(term.paulis) else ""
+
+
 def projector_word(terms):
     """Recognize a one-wire projector before subtracting Pauli expectations."""
     if len(terms) == 2:
         a, b = terms
+        if isinstance(a, SparsePauliString):
+            if a.sites:
+                a, b = b, a
+            if (
+                a.coefficient == 0.5
+                and not a.sites
+                and abs(b.coefficient) == 0.5
+                and len(b.sites) == 1
+                and b.sites[0][1] == "Z"
+            ):
+                return ((b.sites[0][0], "1" if b.coefficient < 0 else "0"),)
+            return None
         if a.paulis.count("I") != len(a.paulis):
             a, b = b, a
         if (
@@ -89,17 +170,20 @@ def _left(env, site, pauli, kernel):
     return result
 
 
-def read_words(sites, order, words, workspace):
+def read_words(sites, order, words, workspace, *, max_work=None):
     """Share exact identity environments; retain only right boundaries actually used."""
     width = len(sites)
     words_list = list(words)
     n_words = len(words_list)
     if n_words == 0:
         return {}, 0
+    sparse = isinstance(words_list[0], tuple)
 
     # Fast GIL-free OpenMP C99 batch path when all sites are complex128 ndarrays
-    if _MPS_PAULI_BATCH_C is not None and all(
-        isinstance(s, np.ndarray) and s.dtype == np.complex128 for s in sites
+    if (
+        not sparse
+        and _MPS_PAULI_BATCH_C is not None
+        and all(isinstance(s, np.ndarray) and s.dtype == np.complex128 for s in sites)
     ):
         codes = np.empty((n_words, width), dtype=np.int32)
         starts = np.empty(n_words, dtype=np.int32)
@@ -138,26 +222,38 @@ def read_words(sites, order, words, workspace):
     groups, boundaries = {}, set()
     shared_steps = straight
     # The direct path retains one environment and no width-sized strings per term.
-    if n_words > 1 and 512 * n_words <= workspace:
+    indexing = 512 * n_words + (40 * width if sparse else 0)
+    if n_words > 1 and indexing <= workspace:
         inner = 0
+        if sparse:
+            positions = [0] * width
+            for site, wire in enumerate(order):
+                positions[wire] = site
         for word in words_list:
-            first = next((i for i, q in enumerate(order) if word[q] != "I"), None)
-            if first is None:
-                first, stop = 0, 1
+            if sparse:
+                first = min(positions[q] for q, _ in word)
+                stop = max(positions[q] for q, _ in word) + 1
             else:
-                stop = next(i + 1 for i in range(width - 1, first - 1, -1) if word[order[i]] != "I")
+                first = next((i for i, q in enumerate(order) if word[q] != "I"), 0)
+                stop = next(
+                    (i + 1 for i in range(width - 1, first - 1, -1) if word[order[i]] != "I"), 1
+                )
             groups.setdefault(first, []).append((word, stop))
             boundaries.add(stop)
             inner += stop - first
         shared_steps = max(groups) + width - min(boundaries) + inner
-        storage = 512 * n_words + sum(16 * sites[b - 1].shape[2] ** 2 for b in boundaries)
+        storage = indexing + sum(16 * sites[b - 1].shape[2] ** 2 for b in boundaries)
         if storage > workspace:
             shared_steps = straight
+    if max_work is not None and min(straight, shared_steps) > max_work:
+        raise ResourceError("MPS observable transfers exceed max_work.")
     if shared_steps >= straight:
         for word in words_list:
             env = unit
+            labels = dict(word) if sparse else None
             for site, wire in zip(sites, order, strict=True):
-                env = _left(env, site, word[wire], kernel)
+                axis = labels.get(wire, "I") if sparse else word[wire]
+                env = _left(env, site, axis, kernel)
             values[word] = float(env[0, 0].real)
         return values, straight
 
@@ -171,8 +267,10 @@ def read_words(sites, order, words, workspace):
     for i in range(last_start + 1):
         for word, stop in groups.get(i, ()):
             env = left
+            labels = dict(word) if sparse else None
             for j in range(i, stop):
-                env = _left(env, sites[j], word[order[j]], kernel)
+                axis = labels.get(order[j], "I") if sparse else word[order[j]]
+                env = _left(env, sites[j], axis, kernel)
             values[word] = float(np.sum(env * right[stop].T).real)
         if i < last_start:
             left = _left(left, sites[i], "I", kernel)

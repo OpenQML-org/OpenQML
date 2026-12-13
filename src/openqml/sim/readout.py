@@ -9,7 +9,15 @@ from heapq import heapify, heappop, heappush
 from ..errors import Diagnostic, ResourceError, ValidationError, _as_tuple, conversion_error
 from ..ir.compiler import CircuitStats, _check_circuit_limits, circuit_stats
 from ..ir.core import Circuit
-from ..ir.observables import Hamiltonian, PauliString, _basis_projector
+from ..ir.observables import (
+    Hamiltonian,
+    PauliString,
+    SparseHamiltonian,
+    SparsePauliString,
+    _observable_payload,
+    _observable_storage,
+    _pauli_terms,
+)
 
 
 @dataclass(frozen=True, eq=False)
@@ -77,7 +85,9 @@ class ReadoutPlan:
         result = backend.readout(
             circuit, self.observables, options=options, absolute_error=absolute_error, strict=strict
         )
-        return replace(result, simulated_wires=self.qubits)
+        wires = result.simulated_wires
+        source = self.qubits if wires is None else tuple(self.qubits[q] for q in wires)
+        return replace(result, simulated_wires=source)
 
     def _binding_values(self, bindings):
         if bindings is None:
@@ -95,9 +105,6 @@ class ReadoutPlan:
         return certified_vjp(self, bindings, cotangents, **options)
 
     def to_dict(self):
-        def term(value):
-            return {"paulis": value.paulis, "coefficient": value.coefficient}
-
         return {
             "semantics": "declared_expectations",
             "initial_state": "all_zero",
@@ -106,12 +113,7 @@ class ReadoutPlan:
             "removed_parameters": list(self.removed_parameters),
             "before": asdict(self.before),
             "after": asdict(self.after),
-            "observables": [
-                {"type": "hamiltonian", "terms": [term(p) for p in ob.terms]}
-                if isinstance(ob, Hamiltonian)
-                else {"type": "pauli", **term(ob)}
-                for ob in self.observables
-            ],
+            "observables": [_observable_payload(ob) for ob in self.observables],
             "diagnostics": [asdict(d) for d in self.diagnostics],
         }
 
@@ -203,7 +205,13 @@ def plan_readout(circuit, observables, *, max_operations=100_000):
         raise ValidationError("Readout reduction requires at least one observable.")
     live = set()
     for ob in obs:
-        for term in ob.terms if isinstance(ob, Hamiltonian) else (ob,):
+        for term in _pauli_terms(ob):
+            if isinstance(term, SparsePauliString):
+                if term.num_qubits != circuit.num_qubits:
+                    raise ValidationError("Readout observable width must match the circuit.")
+                if term.coefficient:
+                    live.update(q for q, _ in term.sites)
+                continue
             if not isinstance(term, PauliString) or len(term.paulis) != circuit.num_qubits:
                 raise ValidationError("Readout observable width must match the circuit.")
             if term.coefficient:
@@ -220,6 +228,9 @@ def plan_readout(circuit, observables, *, max_operations=100_000):
 
     def compact(term):
         # Zero terms may name wires outside the cone; keep their zero value.
+        if isinstance(term, SparsePauliString):
+            sites = tuple((wire_map[q], p) for q, p in term.sites) if term.coefficient else ()
+            return SparsePauliString(len(qubits), sites, term.coefficient)
         paulis = "".join(term.paulis[q] for q in qubits) if term.coefficient else "I" * len(qubits)
         return PauliString(paulis, term.coefficient)
 
@@ -229,8 +240,8 @@ def plan_readout(circuit, observables, *, max_operations=100_000):
         obs,
         reduced,
         tuple(
-            Hamiltonian(tuple(compact(t) for t in ob.terms))
-            if isinstance(ob, Hamiltonian)
+            type(ob)(tuple(compact(t) for t in ob.terms))
+            if isinstance(ob, (Hamiltonian, SparseHamiltonian))
             else compact(ob)
             for ob in obs
         ),
@@ -315,8 +326,8 @@ def certified_readout(
             observables = native_outputs
     _check_circuit_limits(circuit, max_operations=backend.max_operations)
     width = circuit.num_qubits
-    if (options.max_qubits is not None and width > options.max_qubits) or width > backend.max_work:
-        raise ResourceError("Certified source exceeds the configured wire or work budget.")
+    if options.max_qubits is not None and width > options.max_qubits:
+        raise ResourceError("Certified source exceeds max_qubits.")
     if bindings is not None:
         circuit = circuit.bind(bindings)
     if circuit.parameters:
@@ -335,11 +346,16 @@ def certified_readout(
     if observables is None:
         if classical_bits is None and not writes:
             raise ValidationError("Specify observables or classical_bits.")
+        max_bits = min(limit, budget // 512)
+        if classical_bits is None and circuit.num_clbits > max_bits:
+            raise ResourceError(
+                "Classical outputs exceed the budget. Select specific classical_bits."
+            )
         bits = range(circuit.num_clbits) if classical_bits is None else classical_bits
         if isinstance(bits, (str, bytes, Set, Mapping)):
             raise ValidationError("classical_bits must be an ordered collection.")
-        bits = _as_tuple(bits, "classical_bits", max_items=limit // width)
-        identity = "I" * width
+        bits = _as_tuple(bits, "classical_bits", max_items=max_bits)
+        identity = SparsePauliString(width, (), 0.5)
         obs = []
         for bit in bits:
             bit = integer(bit, "classical bit")
@@ -348,21 +364,32 @@ def certified_readout(
             write = writes.get(bit)
             if write is None or write.name == "classical_set":
                 obs.append(
-                    PauliString(identity, 0.0 if write is None else write.params[0].constant)
+                    SparsePauliString(width, (), 0.0 if write is None else write.params[0].constant)
                 )
             else:
-                obs.append(_basis_projector(width, write.qubits[0], 1))
+                z = SparsePauliString(width, ((write.qubits[0], "Z"),), -0.5)
+                obs.append(SparseHamiltonian((identity, z)))
     else:
         if isinstance(observables, Set):
             raise ValidationError("Readout observables require an ordered iterable.")
-        obs = _observables(observables, (circuit,), max_items=limit // width)
-    term_count = sum(len(o.terms) if isinstance(o, Hamiltonian) else 1 for o in obs)
-    if width * term_count + len(circuit.operations) > limit:
+        obs = _observables(
+            observables, (circuit,), max_items=min(limit, budget // 128), allow_sparse=True
+        )
+    work = len(circuit.operations) + sum(
+        1 + len(t.sites) if isinstance(t, SparsePauliString) else width
+        for o in obs
+        for t in _pauli_terms(o)
+    )
+    if work > limit or _observable_storage(obs) > budget:
         raise ResourceError("Certified readout descriptions exceed the work or memory budget.")
     if observables is not None and writes:
         measured = {op.qubits[0] for op in circuit.operations if op.name == "measure"}
 
         def dephase(term):
+            if isinstance(term, SparsePauliString):
+                if any(p in "XY" and q in measured for q, p in term.sites):
+                    return SparsePauliString(width, (), 0.0)
+                return term
             return (
                 PauliString("I" * width, 0)
                 if any(term.paulis[q] in "XY" for q in measured)
@@ -370,8 +397,8 @@ def certified_readout(
             )
 
         obs = tuple(
-            Hamiltonian(tuple(dephase(t) for t in o.terms))
-            if isinstance(o, Hamiltonian)
+            type(o)(tuple(dephase(t) for t in o.terms))
+            if isinstance(o, (Hamiltonian, SparseHamiltonian))
             else dephase(o)
             for o in obs
         )

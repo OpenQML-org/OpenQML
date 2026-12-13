@@ -3,7 +3,9 @@ from copy import copy
 from dataclasses import replace
 
 from ...compute.kernel import _broadcast_shape, get_compute_kernel
-from ...errors import ValidationError
+from ...errors import ResourceError, ValidationError
+from ...ir.core import integer
+from ...ir.observables import SparseHamiltonian, SparsePauliString
 from ..layers import LayerCheckpoint, LayerSpec, validate_layer
 
 
@@ -181,6 +183,22 @@ class LayerSpecMixin:
         if not isinstance(spec, LayerSpec):
             raise ValidationError("from_spec requires a LayerSpec.")
         observables = kwargs.pop("observables", spec.observables)
+        # NumPy shifts run on a dense simulator. Only the internal execution
+        # circuit is compacted, preserving the source spec and parameter order.
+        backend = kwargs.get("backend")
+        if (
+            isinstance(backend, str)
+            and backend == "numpy"
+            and "reduce_readout" not in kwargs
+            and kwargs.get("gradient_method") != "adjoint"
+            and not spec.circuit.has_effects
+            and isinstance(observables, (tuple, list))
+            and any(isinstance(o, (SparsePauliString, SparseHamiltonian)) for o in observables)
+        ):
+            maximum = kwargs.get("max_qubits")
+            if maximum is not None and spec.circuit.num_qubits > integer(maximum, "max_qubits", 1):
+                raise ResourceError("Circuit width exceeds the explicit max_qubits limit.")
+            kwargs["reduce_readout"] = True
         return cls(
             spec.circuit, spec.input_parameters, spec.weight_parameters, observables, **kwargs
         )
@@ -350,8 +368,6 @@ def prepare_execution(
         raise ValidationError("Compiled expectation layers require a native torch or jax backend.")
     if checkpoint_interval is not None:
         raise ValidationError("checkpoint_interval requires the default dense execution method.")
-    from ...errors import ResourceError
-    from ...ir.core import integer
     from ...sim.pauli import PauliPlan
 
     if limits["max_qubits"] is not None:
@@ -450,9 +466,8 @@ def resolve_gradient_method(circuit, backend, method, limits):
     if method == "adjoint":
         if not isinstance(backend, str) or backend != "numpy":
             raise ValidationError("Adjoint gradients require backend='numpy'.")
-        from ...autodiff.adjoint import _check_adjoint
-
-        _check_adjoint(circuit, limits["max_qubits"], limits["max_memory_mb"])
+        # AdjointPlan checks the source limit and budgets each readout cone
+        # during prepare_gradients. A dense-only admission here would reject it.
     return method
 
 

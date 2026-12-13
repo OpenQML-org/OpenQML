@@ -297,3 +297,66 @@ def test_shared_factories_validate_order_and_support_flax_templates():
 
     if FlaxLayer.hardware_efficient(2, 1).to_spec() != hardware_efficient(2, 1):
         pytest.fail("Unexpected result.")
+
+
+def _wide_sparse_spec():
+    width = 10**24 + 7
+    x, y, w, z = (Parameter(p) for p in "xywz")
+    circuit = Circuit(width).ry(x * w, width - 1).cx(width - 1, 1).rx(y * z, 2)
+    term = oq.SparsePauliString(width, {1: "Z"})
+    energy = oq.SparseHamiltonian((term, oq.SparsePauliString(width, {}, 0.3)))
+    return LayerSpec(circuit, ("x", "y"), ("z", "w"), (term, energy))
+
+
+@pytest.mark.parametrize("interface", ["torch", "jax"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"reduce_readout": True},
+        {"backend": "numpy"},
+        {"backend": "numpy", "gradient_method": "adjoint"},
+    ],
+)
+def test_sparse_layers_preserve_source_order_and_inactive_gradients(interface, options):
+    spec = _wide_sparse_spec()
+    weights = np.array([0.7, 0.6])
+    inputs = np.array([[0.2, 0.3], [-0.4, 0.2]])
+    if interface == "torch":
+        torch = pytest.importorskip("torch")
+        from openqml.interfaces.torch import QuantumLayer
+
+        layer = QuantumLayer.from_spec(spec, dtype=torch.float64, device="cpu", **options)
+        x = torch.tensor(inputs, requires_grad=True)
+        w = torch.tensor(weights, requires_grad=True)
+        result = layer.functional(w, x)
+        dw, dx = torch.autograd.grad(result.sum(), (w, x))
+        result = result.detach().numpy()
+    else:
+        jax = pytest.importorskip("jax")
+        from openqml.interfaces.jax import QuantumLayer
+
+        with oq.jax.enable_x64():
+            layer = QuantumLayer.from_spec(spec, **options)
+            result = jax.jit(layer)(weights, inputs)
+            dw, dx = jax.jit(jax.grad(lambda w, x: layer(w, x).sum(), argnums=(0, 1)))(
+                weights, inputs
+            )
+    assert layer.to_spec() == spec
+    angle = inputs[:, 0] * weights[1]
+    np.testing.assert_allclose(result, np.cos(angle[:, None]) + [0, 0.3], atol=1e-12)
+    slope = -2 * np.sin(angle)
+    np.testing.assert_allclose(dw, [0, slope @ inputs[:, 0]], atol=1e-12)
+    np.testing.assert_allclose(dx, np.column_stack((slope * weights[1], np.zeros(2))), atol=1e-12)
+
+
+def test_sparse_numpy_layer_respects_source_limits_and_explicit_reduction_choice():
+    pytest.importorskip("torch")
+    from openqml.interfaces.torch import QuantumLayer
+
+    spec = _wide_sparse_spec()
+    for method in ("auto", "adjoint"):
+        with pytest.raises(oq.ResourceError):
+            QuantumLayer.from_spec(spec, backend="numpy", max_qubits=2, gradient_method=method)
+    layer = QuantumLayer.from_spec(spec, backend="numpy", reduce_readout=False)
+    assert layer.circuit is spec.circuit and layer.readout_plan is None

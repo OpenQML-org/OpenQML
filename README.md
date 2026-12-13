@@ -35,6 +35,7 @@ Install an extra when you need a framework or accelerator. For example, use
 | Fit a classifier or regressor | `QuantumClassifier` or `QuantumRegressor` | [Getting started with OpenQML](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) |
 | Allocate a portfolio or estimate risk | `QuantPortfolioOptimizer` or `QuantRiskEstimator` | [Portfolio allocation and risk](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md) |
 | Simulate a circuit | `Circuit`, `statevector`, and `sample` | [Execution backends](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md) |
+| Read selected wires in a large circuit | `SparsePauliString` and `sample(..., qubits=...)` | [Sparse readouts](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md#sparse-readouts) |
 | Move a circuit between frameworks | `convert` and `diagnose` | [Circuit conversion](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md) |
 
 Run `python -m openqml doctor` to see which integrations and backends are available

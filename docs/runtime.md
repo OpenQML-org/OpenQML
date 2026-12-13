@@ -226,10 +226,12 @@ admitted exact CPU MPS/tableau algorithms. Device priority applies to eligible
 implementations; a device label cannot bypass representation or memory limits.
 
 On CPU, `sample(circuit)` uses the core stabilizer simulator for named Clifford
-gates and terminal measurements. It propagates the requested Pauli coordinates
-backwards, reduces the joint readout to independent fair bits and draws the
-requested shots. Classical projection uses the specified bit order and the last
-write to each bit. `backend="stabilizer"` selects this simulator explicitly.
+gates and terminal measurements. When basis changes split disjoint paths, the
+sampler packs up to 64 shots into a machine word. For small numbers of random
+bits it draws their frequencies together. The general path propagates Pauli
+coordinates backwards and reduces the joint readout to independent fair bits.
+Classical projection uses the specified bit order and the last write to each bit.
+`backend="stabilizer"` selects this simulator explicitly.
 It can also evaluate `expectations(circuit, ["XX", "ZZ"])` or a weighted
 Hamiltonian. Qiskit Aer is optional and remains available as `aer-stabilizer`.
 
@@ -284,6 +286,48 @@ candidate Pareto set directly and uses augmented Chebyshev preferences with
 configured cost, latency, noise and queue profiles. Scores use policy limits
 as scales when provided and otherwise use one second, one currency unit and
 unit RMSE. A losing quote does not change other candidates' scales.
+
+## Sparse readouts
+
+Supply the indices you need when a circuit has many idle wires. In this example
+only two wires participate, even though their labels are far apart.
+
+```python
+import openqml as oq
+
+n = 10**30
+circuit = oq.Circuit(n).ry(0.73, 0).cx(0, n - 1)
+z = oq.SparsePauliString(n, {n - 1: "Z"})
+
+print(oq.expectation(circuit, z))
+print(oq.sample(circuit, shots=4096, qubits=(n - 1, 0), seed=42))
+```
+
+The expectation is about 0.74517. The circuit produces only `00` and `11`.
+The first character corresponds to the first requested wire. Use distinct
+indices in `qubits` for an unmeasured circuit. If it already writes classical
+bits, select its outputs with `classical_bits` instead.
+
+`oq.plan_readout(circuit, [z])` lists the source wires and operations that
+can affect the requested outputs. For zero-initialized unitary circuits,
+the adjoint planner can differentiate disconnected parts separately and
+combine their derivatives, including when a factor is zero. A `LayerSpec`
+can store sparse terms and sums in a checkpoint. When loading a trusted
+checkpoint with a large register, set `max_register_bits` to cover its
+quantum and classical registers together.
+
+For low-entanglement circuits, `oq.sim.MPSBackend` shares intermediate
+contractions across local readouts. To bound truncation error, call
+`oq.sim.certified_readout(circuit, [z], absolute_error=1e-10)` and inspect
+`values`, `absolute_error_bounds` and `simulated_wires`. If a separate
+error table for every cut and output would exceed the budget, sparse
+readouts use a shared state-distance bound. These bounds cover Schmidt
+truncation only. Strict mode raises `ResourceError` if a target is missed.
+
+The cost depends on the gates in the backward light cone, the size of
+connected components, entanglement and the requested output. Returning a
+full state still takes exponential space. A full bit string needs one
+character per wire. Explicit device and memory limits still apply.
 
 ## Physical noise and error mitigation
 

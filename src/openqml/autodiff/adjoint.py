@@ -2762,6 +2762,9 @@ class AdjointPlan:
     expressions again. Numerical products remain first order and CPU-only.
     Bindings accept rows of real name mappings or named scalar/vector columns.
     batch_size sets the row count for scalar columns or parameter-free circuits.
+    If the full state exceeds the working budget, each Pauli term uses its
+    own causal cone. Disconnected factors share compact adjoint sweeps.
+    max_qubits, when specified, always applies to the original circuit.
     """
 
     circuit: Circuit
@@ -2778,12 +2781,31 @@ class AdjointPlan:
     _fast_obs: tuple = field(init=False, repr=False)
     _schedule: tuple = field(init=False, repr=False)
     _diag_cache: dict = field(init=False, repr=False)
+    _local: object = field(init=False, repr=False, default=None)
 
     def __post_init__(self):
-        required = _check_adjoint(self.circuit, self.max_qubits, self.max_memory_mb)
+        try:
+            required = _check_adjoint(self.circuit, self.max_qubits, self.max_memory_mb)
+        except ResourceError as error:
+            if self.max_qubits is not None and self.circuit.num_qubits > self.max_qubits:
+                raise
+            try:
+                obs = _observables(self.observables, self.circuit.num_qubits)
+            except ValidationError:
+                raise error from None
+            required = None
+        else:
+            obs = _observables(self.observables, self.circuit.num_qubits)
         symbols = self.circuit.parameters
         names = _names(self.parameters, symbols)
-        obs = _observables(self.observables, self.circuit.num_qubits)
+        local = None
+        if required is None:
+            from ._local_adjoint import LocalAdjoint
+
+            local = LocalAdjoint.prepare(
+                self.circuit, obs, names, memory_budget(self.max_memory_mb)
+            )
+            required = local.row_mib
         positions = {name: i for i, name in enumerate(names)}
         derivatives = tuple(
             tuple(
@@ -2797,7 +2819,7 @@ class AdjointPlan:
                 for index, angle in enumerate(op.params)
                 if angle.parameters & positions.keys()
             )
-            for op in self.circuit.operations
+            for op in (() if local is not None else self.circuit.operations)
         )
         # Only composite/non-trivial expressions need validation beyond _binding_columns.
         check_exprs = []
@@ -2812,10 +2834,14 @@ class AdjointPlan:
                     if key not in seen:
                         seen.add(key)
                         check_exprs.append(angle)
-        costate_terms, jvp_obs = _compile_observables(obs)
-        fast_obs = _compile_fast_observables(obs, jvp_obs)
-        schedule = _compile_circuit_schedule(self.circuit)
+        if local is None:
+            costate_terms, jvp_obs = _compile_observables(obs)
+            fast_obs = _compile_fast_observables(obs, jvp_obs)
+            schedule = _compile_circuit_schedule(self.circuit)
+        else:
+            costate_terms = jvp_obs = fast_obs = schedule = ()
         for name, value in (
+            ("_local", local),
             ("parameters", names),
             ("observables", obs),
             (
@@ -2896,6 +2922,8 @@ class AdjointPlan:
         """Evaluate ordered real readouts directly, without constructing bound IR copies."""
         bindings, count = self._bindings(bindings_batch, batch_size)
         size = self._chunk_size(count, batch_chunk_size)
+        if self._local is not None:
+            return self._local.evaluate("expectations", bindings, count, size)
         result = np.empty((count, len(self.observables)))
         for rows, _, _, values in self._readout_batches(bindings, count, size):
             result[rows] = values
@@ -2920,6 +2948,11 @@ class AdjointPlan:
         """Differentiate each chunk before releasing its forward state."""
         bindings, count = self._bindings(bindings_batch, batch_size)
         size = self._chunk_size(count, None)
+        if self._local is not None:
+            yield from self._local.training_batches(
+                bindings, count, size, self.parameters, output_gradient
+            )
+            return
         max_diag_bytes = self._max_diag_bytes()
         for rows, local, state, values in self._readout_batches(bindings, count, size):
             cot = _real_array(output_gradient(rows, values), values.shape, "Cotangents")
@@ -2945,6 +2978,8 @@ class AdjointPlan:
         bindings, count = self._bindings(bindings_batch, batch_size)
         values = _real_array(cotangents, (count, len(self.observables)), "Cotangents")
         size = self._chunk_size(count, batch_chunk_size)
+        if self._local is not None:
+            return self._local.evaluate("vjp", bindings, count, size, names, values)
         result = np.zeros((count, len(names)))
         first_active = -1
         for i, angles in enumerate(derivatives):
@@ -3038,6 +3073,9 @@ class AdjointPlan:
         """
         names, derivatives = self._selection(parameters)
         bindings, count = self._bindings(bindings_batch, batch_size)
+        if self._local is not None:
+            size = self._chunk_size(count, batch_chunk_size)
+            return self._local.evaluate("jacobian", bindings, count, size, names)
         n_obs = len(self.observables)
         n_params = len(names)
         result = np.zeros((count, n_obs, n_params), dtype=np.float64)
@@ -3130,6 +3168,8 @@ class AdjointPlan:
         bindings, count = self._bindings(bindings_batch, batch_size)
         values = _real_array(tangents, (count, len(names)), "Tangents")
         size = self._chunk_size(count, batch_chunk_size)
+        if self._local is not None:
+            return self._local.evaluate("jvp", bindings, count, size, names, values)
         result = np.zeros((count, len(self.observables)))
         if not any(derivatives):
             return result

@@ -75,6 +75,74 @@ def test_density_default_and_backend_routes_do_not_restore_a_twenty_wire_cap(mon
         pytest.fail("Unexpected result.")
 
 
+def test_sparse_jit_preserves_unbounded_wire_labels_in_fusion_cache_and_readouts():
+    from openqml.sim._fusion import fuse_circuit_gates
+
+    width = 10**40
+    last = width - 1
+    x = oq.Parameter("x")
+    circuit = oq.Circuit(width).ry(x, last).cx(last, 7).x(8).x(8)
+    blocks = fuse_circuit_gates(circuit.operations, width)
+    if {q for block in blocks for q in block.qubits} != {7, 8, last}:
+        pytest.fail("Fusion changed a logical wire address.")
+    jit = oq.QuantumJITCompiler(oq.JITCompileConfig(opt_level=3, target="openqasm3"))
+    plan = jit.compile(circuit)
+    if not plan.report.fidelity_verified or plan.report.cache_hit:
+        pytest.fail("Expected a fresh fidelity check on the active register.")
+    if not jit.compile(oq.Circuit(width, circuit.operations)).report.cache_hit:
+        pytest.fail("Equivalent large registers must share a structural cache entry.")
+    if jit.compile(oq.Circuit(width + 2**32, circuit.operations)).report.cache_hit:
+        pytest.fail("The register width was truncated in the cache key.")
+    different = oq.Circuit(width).ry(x, last - 2**32).cx(last - 2**32, 7).x(8).x(8)
+    if jit.compile(different).report.cache_hit:
+        pytest.fail("The wire address was truncated in the cache key.")
+    restored = oq.convert(plan.emit_code(), source="openqasm3", target="ir").value
+    if restored.num_qubits != width or restored.active_wires != (7, last):
+        pytest.fail("OpenQASM emission lost the declared width or active labels.")
+
+    z = oq.SparsePauliString(width, {7: "Z"})
+    h = oq.SparseHamiltonian((z, oq.SparsePauliString(width, {}, -0.25)))
+    angles = np.array([0.2, -0.5])
+    bindings = {"x": angles}
+    if not arrays_close(plan.expectation(h, bindings), np.cos(angles) - 0.25, atol=1e-13):
+        pytest.fail("Sparse JIT readout differs from the analytic expectation.")
+    gradient = plan.vjp(bindings, z, [1.0, 1.0])
+    if not arrays_close(gradient, -np.sin(angles)[:, None], atol=1e-13):
+        pytest.fail("Sparse JIT reverse product differs from the analytic derivative.")
+    canceled = jit.compile(oq.Circuit(width).rz(x, last).rz(-x, last))
+    if not arrays_close(canceled.expectation(z, bindings), np.ones(2), atol=1e-13):
+        pytest.fail("Gate cancellation changed the source batch shape.")
+    with pytest.raises(oq.ValidationError, match="Missing parameter"):
+        canceled.expectation(z)
+    with pytest.raises(oq.ResourceError):
+        plan.run(bindings)
+    with pytest.raises(oq.ResourceError):
+        plan.run_batch([])
+    with pytest.raises(oq.ResourceError):
+        jit.compile(circuit, target="c99").emit_code()
+
+
+@pytest.mark.parametrize("strategy", ("asap", "alap"))
+def test_depth_and_scheduling_preserve_sparse_quantum_and_classical_dependencies(strategy):
+    width = 10**40
+    last = width - 1
+    wide = feedback_factor(width, last, 1, last).barrier(1, last).x(last)
+    small = feedback_factor(3, 2, 1, 2).barrier(1, 2).x(2)
+    if wide.depth != 5 or len(wide.asap_layers) != 5:
+        pytest.fail("Lost a feedback or barrier dependency on a large register.")
+    if oq.schedule_circuit(wide, strategy=strategy) != oq.schedule_circuit(
+        small, strategy=strategy
+    ):
+        pytest.fail("Scheduling depends on the size of the idle register.")
+    if oq.dynamical_decoupling(wide, scheduling=strategy)[1].inserted_pulses:
+        pytest.fail("Decoupling pulses crossed a feedback boundary.")
+    gap = oq.Circuit(width).h(last).h(0).cx(0, 1).cx(0, 1).cx(0, last)
+    pulsed, report = oq.dynamical_decoupling(gap, scheduling="asap")
+    pulses = [op.qubits for op in pulsed.operations if op.name in {"rx", "ry"}]
+    if report.inserted_pulses != 4 or pulses != [(last,)] * 4:
+        pytest.fail("Idle pulses were not confined to the active wire with a gap.")
+
+
 def noisy_circuit(width, seed):
     rng = np.random.default_rng(seed)
     builder = oq.CircuitBuilder(width)

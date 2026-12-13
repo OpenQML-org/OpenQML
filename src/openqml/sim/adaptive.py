@@ -41,6 +41,7 @@ _ALLOWED_METHODS = frozenset(
         "statevector",
         "density",
         "components",
+        "light-cone",
         "tensor-network",
     )
 )
@@ -614,6 +615,27 @@ def _stabilizer_workspace(width, terms):
     return 1024 + width * (32 + 16 * ((terms + 63) // 64)) + 32 * terms
 
 
+def _sparse_mps_layout(circuit, observables, budget, max_bond_dimension, max_work):
+    """Admit the same compact register and descriptor reserve as MPSBackend."""
+    from ._mps import _layout
+    from ._mps_readout import sparse_readout_cone
+
+    capacity = get_compute_kernel()._prepare_budget(budget).max_bytes
+    try:
+        local, _, wires, available = sparse_readout_cone(
+            circuit, observables, max_work=max_work, budget=capacity
+        )
+    except ResourceError as error:
+        return None, str(error)
+    if 256 * local.num_qubits > available:
+        return None, "MPS site bookkeeping exceeds max_memory_mb."
+    profile, reason = _layout(local, max_bond_dimension, max_work)
+    if profile is not None and profile["analysis_complete"]:
+        profile["workspace_bytes"] += capacity - available
+        profile["simulated_qubits"] = len(wires)
+    return profile, reason
+
+
 def _gpu_status(device=None):
     """Check the installed native tensor runtime; a CPU wheel needs no GPU extra."""
     from ..interop.adapters._common import dependency
@@ -661,6 +683,7 @@ class AdaptivePlan:
     _tensor: object = field(default=None, repr=False, compare=False)
     _stabilizer_values: tuple | None = field(default=None, repr=False, compare=False)
     _profile: CircuitProfile | None = field(default=None, repr=False, compare=False)
+    _light_cone: object = field(default=None, repr=False, compare=False)
 
     @property
     def supported(self):
@@ -686,6 +709,16 @@ class AdaptivePlan:
             "memory_guarantee": "representation_admission_model_not_process_RSS_limit",
             "mps_profile": self.mps_profile,
             "component_profile": None if self._components is None else self._components.to_dict(),
+            "light_cone_profile": None
+            if self._light_cone is None
+            else {
+                "groups": len(self._light_cone.groups),
+                "max_group_qubits": max(
+                    (g.circuit.num_qubits for g in self._light_cone.groups), default=0
+                ),
+                "planning_work": self._light_cone.planning_work,
+                "working_bytes_per_row": self._light_cone.working_bytes_per_row,
+            },
             "tensor_profile": None if self._tensor is None else self._tensor.to_dict(),
             "candidates": [asdict(candidate) for candidate in self.candidates],
         }
@@ -703,6 +736,10 @@ class AdaptivePlan:
         if backend not in _EVAL_BACKENDS:
             raise ValidationError("Evaluation backend must be numpy, torch or jax.")
         method = self.selected_method
+        if method == "light-cone":
+            return self._light_cone.evaluate(
+                bindings, backend=backend, like=like, batch_shape=batch_shape
+            )
         if method == "pauli":
             return self._pauli.evaluate(
                 bindings, backend=backend, like=like, batch_shape=batch_shape
@@ -884,6 +921,7 @@ def _build_execution_plan(
 
     candidates, selected, pauli, runner, mps_profile = [], None, None, None, None
     components = None
+    light_cone = None
     tensor = None
     stabilizer_values = None
     deferred_stabilizer = False
@@ -902,7 +940,7 @@ def _build_execution_plan(
                     method, False, "GPU planning requires a unitary statevector route."
                 )
             )
-        elif has_effects and method in {"statevector", "tensor-network"}:
+        elif has_effects and method in {"statevector", "tensor-network", "light-cone"}:
             candidates.append(
                 ExecutionCandidate(method, False, f"{method} requires a unitary circuit.")
             )
@@ -910,11 +948,59 @@ def _build_execution_plan(
             if device == "GPU":
                 method = "statevector"
             width = profile.num_qubits
-            observables = _dense_readouts(observables, width, budget)
             unitary = not has_effects
             budget_bytes = budget * 2**20
+            sparse = any(
+                isinstance(ob, (SparsePauliString, SparseHamiltonian)) for ob in observables
+            )
+            if method == "light-cone" or (method == "auto" and unitary and sparse):
+                from .execution import ExpectationPlan
 
-            if method in {"auto", "stabilizer"}:
+                try:
+                    limit = min(
+                        max_work, get_compute_kernel()._prepare_budget(budget).max_bytes // 256
+                    )
+                    if limit < 2:
+                        raise ResourceError("Light-cone bookkeeping exceeds the budget.")
+                    light_cone = ExpectationPlan(
+                        circuit,
+                        observables,
+                        max_planning_work=max_work,
+                        max_groups=limit,
+                        max_nodes=limit,
+                        max_work=max_work,
+                        max_terms=max_pauli_terms,
+                        max_operations=max_operations,
+                        max_memory_mb=budget,
+                    )
+                    selected = "light-cone"
+                    candidates.append(
+                        ExecutionCandidate(
+                            selected,
+                            True,
+                            "Local causal cones fit the work and memory budgets.",
+                            light_cone.working_bytes_per_row,
+                        )
+                    )
+                except (ConversionError, ResourceError) as error:
+                    candidates.append(ExecutionCandidate("light-cone", False, str(error)))
+
+            # Keep sparse terms for executors which can project them before
+            # allocating site arrays. Never expand a register beyond the budget.
+            keep_sparse = sparse and (
+                method in {"mps", "components", "light-cone"}
+                or method == "auto"
+                and (
+                    not unitary
+                    or 256 * width > budget_bytes
+                    or terms * (width + 1) > max_work
+                    or terms * (3 * width + 256) > budget_bytes
+                )
+            )
+            if selected is None and not keep_sparse:
+                observables = _dense_readouts(observables, width, budget)
+
+            if selected is None and not keep_sparse and method in {"auto", "stabilizer"}:
                 workspace = _stabilizer_workspace(width, terms)
                 work = terms * width + profile.num_operations * ((terms + 63) // 64)
                 eligible = (
@@ -942,7 +1028,7 @@ def _build_execution_plan(
                         # Keep reusable symbolic plans for small queries.
                         deferred_stabilizer = True
 
-            if selected is None and method in {"auto", "pauli"}:
+            if selected is None and not keep_sparse and method in {"auto", "pauli"}:
                 try:
                     if not unitary:
                         raise ResourceError("Pauli propagation requires a unitary circuit.")
@@ -977,7 +1063,11 @@ def _build_execution_plan(
                 selected = "stabilizer"
 
             if selected is None and method in {"auto", "mps"}:
-                if not unitary or 256 * width > budget_bytes:
+                if unitary and keep_sparse:
+                    mps_profile, reason = _sparse_mps_layout(
+                        circuit, observables, budget, max_bond_dimension, max_work
+                    )
+                elif not unitary or 256 * width > budget_bytes:
                     mps_profile, reason = (
                         None,
                         "MPS requires a unitary circuit and sufficient site workspace.",
@@ -1072,7 +1162,12 @@ def _build_execution_plan(
                     except ResourceError as error:
                         candidates.append(ExecutionCandidate("components", False, str(error)))
 
-            if selected is None and method in {"auto", "tensor-network"} and unitary:
+            if (
+                selected is None
+                and not keep_sparse
+                and method in {"auto", "tensor-network"}
+                and unitary
+            ):
                 from ..compute._contraction import TensorNetworkPlan
 
                 try:
@@ -1186,6 +1281,7 @@ def _build_execution_plan(
         tensor,
         stabilizer_values,
         profile,
+        light_cone,
     )
 
 
@@ -1276,8 +1372,17 @@ def plan_execution(
 
     observables = _observables(observables, [circuit], allow_sparse=True)
     terms = sum(len(_pauli_terms(observable)) for observable in observables)
-    if terms * (1 + circuit.num_qubits) > max_work:
-        raise ResourceError("Readout descriptions exceed max_work.")
+    if not explicit_width:
+        if method in {"auto", "light-cone", "components", "mps"}:
+            readout_work = terms + sum(
+                len(t.sites) if isinstance(t, SparsePauliString) else len(t.paulis)
+                for observable in observables
+                for t in _pauli_terms(observable)
+            )
+        else:
+            readout_work = terms * (1 + circuit.num_qubits)
+        if readout_work > max_work:
+            raise ResourceError("Readout descriptions exceed max_work.")
 
     if device == "CPU" and not explicit_width:
         cache_key = (
@@ -1453,6 +1558,7 @@ class AdaptiveBackend:
                     output[list(rows)] = plan._stabilizer_values
             elif sel in {
                 "pauli",
+                "light-cone",
                 "components",
                 "density",
                 "statevector",
@@ -1462,6 +1568,8 @@ class AdaptiveBackend:
                 # model; avoid retaining a full trajectory's quantum states.
                 if sel == "pauli":
                     representation = plan._pauli
+                elif sel == "light-cone":
+                    representation = plan._light_cone
                 elif sel == "tensor-network":
                     representation = plan._tensor
                 elif sel == "components":
@@ -1470,7 +1578,9 @@ class AdaptiveBackend:
                     representation = None
 
                 if representation is not None:
-                    per_row = getattr(representation, "working_bytes", None)
+                    per_row = getattr(representation, "working_bytes_per_row", None)
+                    if per_row is None:
+                        per_row = getattr(representation, "working_bytes", None)
                     if per_row is None:
                         per_row = 8 * (len(representation._nodes) + 8)
                 else:

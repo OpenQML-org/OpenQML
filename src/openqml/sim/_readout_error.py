@@ -8,7 +8,7 @@ from numbers import Real
 import numpy as np
 
 from ..errors import ResourceError, ValidationError
-from ..ir.observables import Hamiltonian
+from ..ir.observables import SparsePauliString, _pauli_terms
 from ..ir.parameters import real
 from .pauli import _CLIFFORD, _ROTATIONS, _clifford, _clifford_table, _masks
 
@@ -52,15 +52,28 @@ class ReadoutErrorBudget:
                 raise ValidationError("absolute_error requires real readout tolerances.") from exc
         if len(targets) != count or any(t < 0 for t in targets):
             raise ValidationError("Supply one nonnegative absolute_error per observable.")
-        terms = [o.terms if isinstance(o, Hamiltonian) else (o,) for o in observables]
+        terms = [_pauli_terms(o) for o in observables]
         nterms = sum(map(len, terms))
         # Single-site gates also change the Pauli axes seen at earlier cuts.
         events = splits + sum(len(op.qubits) == 1 for op in circuit.operations) if splits else 0
         estimate = 192 * (1 + events + nterms + width) + 32 * count * (2 + splits)
         estimate += 3 * nterms * ((width + 7) // 8)
-        if events * nterms + splits * count + nterms * width > max_work or estimate > workspace:
-            raise ResourceError("Observable error planning exceeds the work or memory budget.")
         self.targets = np.asarray(targets)
+        if events * nterms + splits * count + nterms * width > max_work or estimate > workspace:
+            if not isinstance(terms[0][0], SparsePauliString) or 128 * count > workspace:
+                raise ResourceError("Observable error planning exceeds the work or memory budget.")
+            # For many local outputs, avoid the splits-by-outputs table. The total
+            # state angle is bounded by the sum of asin(sqrt(discarded weight)).
+            ratio = 1.0
+            for target, row in zip(targets, terms, strict=True):
+                norm = sum(abs(t.coefficient) for t in row if t.sites)
+                if not math.isfinite(norm):
+                    raise ValidationError("Observable coefficient norms exceed finite precision.")
+                if norm:
+                    ratio = min(ratio, 0.5 * target / norm)
+            self.global_cutoff = math.sin(math.asin(ratio) / max(1, splits)) ** 2
+            self.used = None
+            return
         self.used = np.zeros(count)
         self.one_side = np.zeros((splits, count))
         self.crossing = np.zeros((splits, count))
@@ -73,13 +86,25 @@ class ReadoutErrorBudget:
             for gate, wires in _routed(circuit, order)
         ]
         rows, coefficients, words = [], [], []
+        positions = (
+            {q: i for i, q in enumerate(order)}
+            if isinstance(terms[0][0], SparsePauliString)
+            else None
+        )
         for row, terms_in_row in enumerate(terms):
             for term in terms_in_row:
-                if not term.coefficient or term.paulis.count("I") == width:
+                if not term.coefficient:
+                    continue
+                if isinstance(term, SparsePauliString):
+                    x = sum(1 << positions[q] for q, p in term.sites if p in "XY")
+                    z = sum(1 << positions[q] for q, p in term.sites if p in "YZ")
+                else:
+                    x, z = _masks("".join(term.paulis[q] for q in order))
+                if not (x or z):
                     continue
                 rows.append(row)
                 coefficients.append(abs(term.coefficient))
-                words.append((*_masks("".join(term.paulis[q] for q in order)), 0))
+                words.append((x, z, 0))
         norms = np.bincount(rows, weights=coefficients, minlength=count)
         if not np.isfinite(norms).all():
             raise ValidationError("Observable coefficient norms exceed finite precision.")
@@ -105,6 +130,8 @@ class ReadoutErrorBudget:
                 words[k] = _rewind(word, name, wires, mask, table, generator)
 
     def cutoff(self):
+        if self.used is None:
+            return self.global_cutoff
         remaining = len(self.one_side) - self.index
         if remaining <= 0:
             return 0.0
@@ -136,6 +163,8 @@ class ReadoutErrorBudget:
         return limit
 
     def record(self, weight):
+        if self.used is None:
+            return
         self.used += 2 * (
             self.one_side[self.index] * weight + self.crossing[self.index] * math.sqrt(weight)
         )

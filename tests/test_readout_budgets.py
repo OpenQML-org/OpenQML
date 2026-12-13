@@ -310,3 +310,81 @@ def test_prepared_plan_rebinds_values_and_rejects_invalid_eliminated_parameter()
             pytest.fail("Unexpected result.")
     with pytest.raises(oq.ValidationError):
         plan.evaluate({"x": 0.3, "y": float("nan")}, absolute_error=0.1)
+
+
+def test_sparse_checkpoint_keeps_source_wires_and_gradient_order():
+    n = 10**30 + 7
+    q = n - 1
+    c = oq.Circuit(n).ry(oq.Parameter("x"), q).cx(q, 17).rz(oq.Parameter("w"), 101)
+    s = oq.SparsePauliString
+    obs = (
+        oq.SparseHamiltonian((s(n, {17: "Z"}), s(n, {}, 0.25), s(n, {200: "Y"}, 0))),
+        s(n, {q: "X", 17: "X"}),
+    )
+    spec = oq.LayerSpec(c, (), ("w", "x"), obs)
+    saved = oq.LayerCheckpoint(spec, (0.22, 0.34))
+    payload = saved.to_json()
+    if oq.LayerCheckpoint.from_json(payload, max_register_bits=n) != saved:
+        pytest.fail("Checkpoint changed sparse sites or parameter order.")
+    with pytest.raises(oq.ValidationError, match="max_register_bits"):
+        oq.LayerCheckpoint.from_json(payload, max_register_bits=n - 1)
+    plan = oq.plan_readout(c, obs)
+    result = plan.evaluate(saved.bindings, absolute_error=1e-12)
+    if (
+        plan.qubits != (17, q)
+        or result.simulated_wires != (17, q)
+        or plan.removed_parameters != ("w",)
+    ):
+        pytest.fail("Sparse readout lost source wire or parameter provenance.")
+    if not arrays_close(result.values, (math.cos(0.34) + 0.25, math.sin(0.34)), atol=1e-12):
+        pytest.fail("Incorrect sparse expectations.")
+    if saved.certify_class([], absolute_error=1e-12).label != 0:
+        pytest.fail("Incorrect certified class.")
+    grad = saved.certified_vjp([], [2, 3], absolute_error=1e-12)
+    if not arrays_close(grad.values, (0, 3 * math.cos(0.34) - 2 * math.sin(0.34)), atol=1e-12):
+        pytest.fail("Incorrect sparse gradient.")
+    with pytest.raises(oq.ResourceError, match="max_qubits"):
+        plan.evaluate(
+            saved.bindings, absolute_error=1e-12, options=oq.ExecutionOptions(max_qubits=2)
+        )
+
+
+def test_sparse_terminal_readout_dephases_and_bounds_classical_output():
+    n = 10**30
+    q = n - 1
+    c = oq.Circuit(n).h(q).cx(q, 3).measure(q, q)
+    obs = [oq.SparsePauliString(n, {q: axis, 3: axis}) for axis in "XZ"]
+    r = oq.sim.certified_readout(c, obs, absolute_error=1e-12)
+    if not arrays_close(r.values, (0.0, 1.0), atol=1e-12):
+        pytest.fail("Terminal measurements must dephase X and preserve Z.")
+    r = oq.sim.certified_readout(c, classical_bits=[q, 0, q], absolute_error=1e-12)
+    if not arrays_close(r.values, (0.5, 0.0, 0.5), atol=1e-12):
+        pytest.fail("Classical bit order or initial state changed.")
+    for bits in (None, range(n)):
+        with pytest.raises(oq.ResourceError):
+            oq.sim.certified_readout(c, classical_bits=bits, absolute_error=1e-12)
+    with pytest.raises(oq.ResourceError, match="SparsePauliString"):
+        oq.LayerSpec(oq.Circuit(n), (), ())
+
+
+def test_many_sparse_error_bounds_fit_without_a_split_by_output_table():
+    n = 10**24
+    wires = [n - 1 - 7 * i for i in range(128)]
+    circuit = oq.Circuit(n).ry(0.57, wires[0])
+    for a, b in zip(wires[:-1], wires[1:], strict=True):
+        circuit = circuit.cx(a, b)
+    obs = tuple(oq.SparsePauliString(n, {q: "Z"}) for q in wires)
+    options = oq.ExecutionOptions(max_memory_mb=1)
+    engine = oq.sim.MPSBackend(max_bond_dimension=2, max_work=4096)
+    r = engine.readout(circuit, obs, absolute_error=1e-12, options=options)
+    np.testing.assert_allclose(r.values, math.cos(0.57), atol=1e-12, rtol=0)
+    if max(r.absolute_error_bounds) > 1e-12 or r.readout_transfers != 3 * len(wires) - 2:
+        pytest.fail("Expected a single sweep with certified local expectations.")
+    limited = oq.sim.MPSBackend(max_bond_dimension=1, max_work=4096)
+    with pytest.raises(oq.ResourceError, match="tolerance"):
+        limited.readout(circuit, obs, absolute_error=1e-12, options=options)
+    r = limited.readout(circuit, obs, absolute_error=0, strict=False, options=options)
+    if np.any(
+        np.abs(np.asarray(r.values) - math.cos(0.57)) > np.asarray(r.absolute_error_bounds) + 1e-12
+    ):
+        pytest.fail("State-distance bounds must cover truncation on every output.")

@@ -326,3 +326,54 @@ def test_stabilizer_sample_counts_valid_unmeasured_and_measured():
         sample_counts(measured, 10, options, (3,))
     with pytest.raises(ValidationError):
         sample_counts(measured, 10, options, (0, 0))
+
+
+def test_native_sampling_admits_flat_circuits_without_spending_a_decomposition_budget():
+    from openqml.errors import ConversionError
+    from openqml.ir.compiler import decompose
+
+    gate = oq.Circuit(2).x(1).operations[0]
+    circuit = oq.Circuit(2, (gate,) * 100_001)
+    assert oq.sample(circuit, 12, seed=17, max_memory_mb=1) == {"01": 12}
+    with pytest.raises(oq.ResourceError):
+        oq.sample(circuit, 12, max_qubits=1)
+    with pytest.raises(ConversionError, match="max_operations"):
+        decompose(circuit, max_operations=100)
+
+
+def test_wide_clifford_sampling_fits_a_linear_workspace():
+    n = 8193
+    builder = oq.CircuitBuilder(n).h(0)
+    for q in range(1, n):
+        builder.cx(q - 1, q)
+    options = ExecutionOptions(seed=11, max_memory_mb=0.25)
+    counts = sample_counts(builder.build(), 1_000_000, options, None)
+    assert set(counts) == {"0" * n, "1" * n}
+    assert sum(counts.values()) == 1_000_000
+    assert abs(counts["0" * n] - 500_000) < 4000
+
+    pairs = 513
+    builder = oq.CircuitBuilder(2 * pairs)
+    for q in range(pairs):
+        builder.h(q).cy(q, q + pairs).cz(q, q + pairs)
+    circuit = builder.build()
+    counts = sample_counts(circuit, 131, options, None)
+    assert sum(counts.values()) == 131
+    assert all(bits[:pairs] == bits[pairs:] for bits in counts)
+    assert counts == sample_counts(circuit, 131, options, None)
+    with pytest.raises(oq.ResourceError):
+        sample_counts(circuit, 131, ExecutionOptions(seed=11, max_memory_mb=0.04), None)
+
+
+def test_clifford_branch_sampling_respects_phases_and_measurement_overwrites():
+    circuit = oq.Circuit(5).x(0).sx(0).sxdg(1).cy(0, 2).iswap(1, 3).cx(2, 3).y(4)
+    support = {format(i, "05b") for i, a in enumerate(oq.statevector(circuit)) if abs(a) > 1e-10}
+    options = ExecutionOptions(seed=8)
+    counts = sample_counts(circuit, 8192, options, None)
+    assert set(counts) == support
+    assert all(abs(value - 8192 / len(support)) < 250 for value in counts.values())
+    measured = circuit.measure(0, 2).measure(4, 2).measure(2, 3).measure(2, 0)
+    assert set(sample_counts(measured, 256, options, None)) == {"0010", "1011"}
+
+    interfering = oq.Circuit(2).h(0).swap(0, 1).z(1).h(1)
+    assert sample_counts(interfering, 81, options, None) == {"01": 81}

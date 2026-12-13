@@ -169,6 +169,57 @@ def test_routed_mps_handles_wide_register_under_budget_and_admits_before_svd(mon
         oq.sim.MPSBackend().readout(c, obs, options=oq.ExecutionOptions(max_memory_mb=0.001))
 
 
+def test_sparse_mps_projects_idle_factors_and_tracks_source_wires():
+    width = 10**24
+    last = width - 1
+    circuit = oq.Circuit(width).ry(0.55, 27).cx(27, last).swap(last, 78).h(552)
+    z = oq.SparsePauliString(width, {27: "Z", 40: "Z"})
+    xx = oq.SparsePauliString(width, {27: "X", 78: "X"})
+    dead = oq.SparsePauliString(width, {552: "X", 40: "Y"})
+    obs = (z, oq.SparseHamiltonian((xx, dead)), oq.SparsePauliString(width, {40: "Z"}))
+    expected = (math.cos(0.55), math.sin(0.55), 1.0)
+    engine = oq.sim.MPSBackend(layout="auto")
+    result = engine.readout(circuit, obs, absolute_error=0)
+    assert result.simulated_wires == (27, 78, last)
+    np.testing.assert_allclose(result.values, expected, atol=1e-13, rtol=0)
+    np.testing.assert_allclose(oq.expectations(circuit, obs, backend="mps"), expected, atol=1e-13)
+    with pytest.raises(oq.ResourceError, match="max_qubits"):
+        engine.readout(circuit, obs, options=oq.ExecutionOptions(max_qubits=3))
+    with pytest.raises(oq.ResourceError):
+        engine.readout(circuit, obs, options=oq.ExecutionOptions(max_memory_mb=0.001))
+
+
+def test_sparse_mps_local_readouts_reuse_environments_in_site_order():
+    width, count = 10**12, 96
+    wires = [width - 1 - 177 * i for i in range(count)]
+    circuit = oq.Circuit(width).ry(0.57, wires[0])
+    for a, b in zip(wires[:-1], wires[1:], strict=True):
+        circuit = circuit.cx(a, b)
+    obs = tuple(oq.SparsePauliString(width, {q: "Z"}) for q in wires)
+    result = oq.sim.MPSBackend(max_bond_dimension=2, max_work=4 * count).readout(circuit, obs)
+    assert result.readout_transfers == 3 * count - 2
+    assert result.routing_swaps == 0
+    np.testing.assert_allclose(result.values, math.cos(0.57), atol=1e-13, rtol=0)
+
+
+def test_sparse_mps_mixed_readouts_match_dense_and_cover_schmidt_loss():
+    circuit = oq.Circuit(6).h(4).ry(0.37, 0).cx(4, 1).s(1).swap(4, 3).rxx(-0.6, 0, 3)
+    xy = oq.SparsePauliString(6, {1: "Y", 3: "X"})
+    one = oq.SparseHamiltonian(
+        (oq.SparsePauliString(6, {3: "Z"}, -0.5), oq.SparsePauliString(6, {}, 0.5))
+    )
+    obs = (xy, one, oq.PauliString("ZIIZII"))
+    expected = oq.expectations(circuit, obs, backend="numpy")
+    report = oq.sim.MPSBackend(layout="auto").readout(circuit, obs)
+    np.testing.assert_allclose(report.values, expected, atol=1e-13, rtol=0)
+    engine = oq.sim.MPSBackend(max_bond_dimension=1)
+    truncated = engine.readout(circuit, obs, absolute_error=0, strict=False)
+    errors = np.abs(np.asarray(truncated.values) - expected)
+    assert np.all(errors <= np.asarray(truncated.absolute_error_bounds) + 1e-13)
+    with pytest.raises(oq.ResourceError, match="tolerance"):
+        engine.readout(circuit, obs, absolute_error=0)
+
+
 @pytest.mark.parametrize("framework", ["qiskit", "cirq"])
 def test_imported_circuit_runs_through_dense_and_routed_readouts(framework):
     native = pytest.importorskip(framework)

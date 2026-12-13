@@ -74,8 +74,13 @@ def _transpose_u64_bits(mat: np.ndarray, num_cols: int) -> np.ndarray:
     num_rows = mat.shape[0]
     if num_rows == 0 or num_cols == 0:
         return np.zeros((num_cols, max(1, (num_rows + 63) // 64)), dtype=np.uint64)
-    unpacked = np.unpackbits(mat.view(np.uint8), axis=1, count=num_cols, bitorder="little")
-    return _pack_bool_matrix_to_u64(unpacked.T)
+    out = np.empty((num_cols, (num_rows + 63) // 64), dtype=np.uint64)
+    for start in range(0, num_cols, 256):
+        size = min(256, num_cols - start)
+        words = mat[:, start // 64 : start // 64 + 4]
+        bits = np.unpackbits(words.view(np.uint8), axis=1, count=size, bitorder="little")
+        out[start : start + size] = _pack_bool_matrix_to_u64(bits.T)
+    return out
 
 
 class BitPackedPauliTableau:
@@ -880,6 +885,109 @@ def _draw(expressions, rank, shots, seed, budget):
     return _draw_packed(m_out, offsets_out, rank, shots, seed, budget)
 
 
+def _branch_rank(operations, num_qubits):
+    """Certify that each basis-changing gate splits disjoint computational paths.
+
+    A known basis bit can be replaced by a fresh fair bit. Diagonal phases
+    are immaterial until paths can interfere. A possible collision requires
+    the general tableau, even when particular draws happen to agree.
+    """
+    varying = bytearray(num_qubits)
+    rank = 0
+    for op in operations:
+        name, wires = op.name, op.qubits
+        if name in ("h", "sx", "sxdg"):
+            q = wires[0]
+            if varying[q]:
+                return None
+            varying[q] = 1
+            rank += 1
+        elif name in ("cx", "cy"):
+            varying[wires[1]] |= varying[wires[0]]
+        elif name in ("swap", "iswap"):
+            a, b = wires
+            varying[a], varying[b] = varying[b], varying[a]
+        elif name not in ("id", "barrier", "measure", "x", "y", "z", "s", "sdg", "cz"):
+            return None
+    return rank
+
+
+def _sample_disjoint_paths(circuit, width, shots, seed, budget, measured):
+    """Propagate up to 64 simultaneous Z samples per word with linear wire storage."""
+    n = circuit.num_qubits
+    wire_count = n + (width if measured else 0)
+    workspace = 4096 + 3 * width
+    available = budget - workspace - 2 * width - 128
+    if wire_count > available or n > max(4 * width, 2 * len(circuit.operations)):
+        return None
+    rank = _branch_rank(circuit.operations, n)
+    if rank is None or wire_count + rank > available or (measured and rank > max(width, 16)):
+        return None
+
+    rng = np.random.default_rng(seed)
+    frequencies = None
+    remaining = shots if rank else 1
+    if 0 < rank < min(shots.bit_length(), 17) and (32 << rank) <= available - wire_count - rank:
+        remaining = 1 << rank
+        frequencies = rng.multinomial(shots, np.full(remaining, 1.0 / remaining))
+        workspace += frequencies.nbytes
+        available -= frequencies.nbytes
+
+    small = remaining <= 8 or 8 * (wire_count + rank) > available
+    word = np.uint8 if small else np.uint64
+    ones = np.uint8(255) if small else _U64_ALL
+    state = np.zeros(n, dtype=word)
+    out = np.zeros(width, dtype=word) if measured else state
+    workspace += state.itemsize * (wire_count + rank)
+    counts = {}
+    while remaining:
+        available = budget - workspace - len(counts) * (128 + width)
+        chunk = min(8 * state.itemsize, remaining, max(1, available // (2 * width + 128)))
+        if frequencies is None:
+            coins = rng.integers(0, ones, size=rank, dtype=word, endpoint=True)
+        else:
+            start = len(frequencies) - remaining
+            coins = [
+                word(sum((((start + j) >> bit) & 1) << j for j in range(chunk)))
+                for bit in range(rank)
+            ]
+        state.fill(0)
+        fresh = iter(coins)
+        for op in circuit.operations:
+            name, wires = op.name, op.qubits
+            if name in ("h", "sx", "sxdg"):
+                state[wires[0]] = next(fresh)
+            elif name in ("x", "y"):
+                state[wires[0]] ^= ones
+            elif name in ("cx", "cy"):
+                state[wires[1]] ^= state[wires[0]]
+            elif name in ("swap", "iswap"):
+                a, b = wires
+                state[a], state[b] = state[b], state[a]
+            elif name == "measure":
+                out[op.clbits[0]] = state[wires[0]]
+        bits = np.unpackbits(
+            out.view(np.uint8).reshape(width, -1), axis=1, count=chunk, bitorder="little"
+        )
+        bits += 48
+        for j in range(chunk):
+            count = 1 if rank else shots
+            if frequencies is not None:
+                count = int(frequencies[start + j])
+                if not count:
+                    continue
+            key = bits[:, j].tobytes().decode("ascii")
+            if (
+                key not in counts
+                and workspace + (len(counts) + 1) * (128 + width) + chunk * width > budget
+            ):
+                raise ResourceError("Stabilizer count strings exceed max_memory_mb.")
+            counts[key] = counts.get(key, 0) + count
+        del bits, fresh, coins
+        remaining -= chunk
+    return counts
+
+
 def sample_counts(circuit, shots, options, classical_bits):
     """Inputs have been bound and validated before dispatch."""
     if options.max_qubits is not None and circuit.num_qubits > options.max_qubits:
@@ -900,6 +1008,10 @@ def sample_counts(circuit, shots, options, classical_bits):
         if classical_bits is None
         else len(classical_bits)
     )
+    if classical_bits is None:
+        counts = _sample_disjoint_paths(circuit, width, shots, options.seed, budget, measured)
+        if counts is not None:
+            return counts
     if 1024 + 128 * width > budget:
         raise LayoutTooLarge("Stabilizer output layout exceeds max_memory_mb.")
     if measured:

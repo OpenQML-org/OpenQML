@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Set
 from dataclasses import FrozenInstanceError, dataclass, replace
 from numbers import Integral
@@ -593,6 +594,11 @@ class _CircuitGates:
         return self.append(Operation("barrier", qubits or tuple(range(self.num_qubits))))
 
 
+def _depth_frontier(width: int):
+    """Store the depth of idle register entries implicitly on wide circuits."""
+    return [0] * width if width <= 4096 else defaultdict(int)
+
+
 def _validate_operation(op, num_qubits, num_clbits):
     if type(op) is not Operation and not isinstance(op, Operation):
         raise ValidationError("Circuit operations must be Operation objects.")
@@ -1086,7 +1092,7 @@ class Circuit(_CircuitGates):
         if not ops:
             _cache_attr(self, "_depth_value", 0)
             return 0
-        wire_depth = [0] * self.num_qubits
+        wire_depth = _depth_frontier(self.num_qubits)
         clbit_depth = None
         max_depth = 0
         for op in ops:
@@ -1132,7 +1138,7 @@ class Circuit(_CircuitGates):
             cond = op.condition
             if clbits or cond is not None:
                 if clbit_depth is None:
-                    clbit_depth = [0] * self.num_clbits
+                    clbit_depth = _depth_frontier(self.num_clbits)
                 for c in clbits:
                     dc = clbit_depth[c]
                     if dc > layer:
@@ -1163,7 +1169,7 @@ class Circuit(_CircuitGates):
                 if bc:
                     block_clbits = bc
                     if clbit_depth is None:
-                        clbit_depth = [0] * self.num_clbits
+                        clbit_depth = _depth_frontier(self.num_clbits)
                     for c in bc:
                         dc = clbit_depth[c]
                         if dc > layer:
@@ -1200,7 +1206,7 @@ class Circuit(_CircuitGates):
             _cache_attr(self, "_asap_layers", result)
             _cache_attr(self, "_depth_value", 0)
             return result
-        wire_depth = [0] * self.num_qubits
+        wire_depth = _depth_frontier(self.num_qubits)
         clbit_depth = None
         layers: list[list[Operation]] = []
         for op in ops:
@@ -1251,7 +1257,7 @@ class Circuit(_CircuitGates):
             cond = op.condition
             if clbits or cond is not None:
                 if clbit_depth is None:
-                    clbit_depth = [0] * self.num_clbits
+                    clbit_depth = _depth_frontier(self.num_clbits)
                 for c in clbits:
                     dc = clbit_depth[c]
                     if dc > d:
@@ -1282,7 +1288,7 @@ class Circuit(_CircuitGates):
                 if bc:
                     block_clbits = bc
                     if clbit_depth is None:
-                        clbit_depth = [0] * self.num_clbits
+                        clbit_depth = _depth_frontier(self.num_clbits)
                     for c in bc:
                         dc = clbit_depth[c]
                         if dc > d:

@@ -383,3 +383,79 @@ def test_jax_compiled_calls_use_new_bindings_with_one_prepared_plan(monkeypatch)
                 pytest.fail("Numerical results differ.")
             if layer.adjoint_plan is not plan:
                 pytest.fail("Unexpected result.")
+
+
+def test_sparse_adjoint_cones_preserve_shared_parameters_and_zero_factor_derivatives():
+    width = 10**24 + 7
+    a, b, g = Parameter("a"), Parameter("b"), Parameter("g")
+    wires = (width - 1, 3, width // 2, 5)
+
+    def build(n, q):
+        return (
+            Circuit(n)
+            .ry(a, q[0])
+            .cx(q[0], q[1])
+            .ry(a * b, q[1])
+            .rx(b, q[2])
+            .ry(g, q[3])
+            .with_global_phase(g)
+        )
+
+    circuit = build(width, wires)
+    compact = build(4, range(4))
+    labels = [("XXZI", 0.7), ("IIYI", -0.3), ("ZIII", 0.4)]
+    terms = tuple(
+        oq.SparsePauliString(width, dict(zip(wires, word, strict=True)), coeff)
+        for word, coeff in labels
+    )
+    dense = tuple(PauliString(word, coeff) for word, coeff in labels)
+    obs = (
+        oq.SparseHamiltonian(terms),
+        terms[0],
+        oq.SparsePauliString(width, {17: "Z"}),
+        oq.SparsePauliString(width, {17: "Y"}),
+    )
+    reference = (Hamiltonian(dense), dense[0], PauliString("IIII"), PauliString("IIII", 0))
+    plan = AdjointPlan(circuit, obs, max_memory_mb=0.02)
+    rows = [{"a": angle, "b": 0.3, "g": -0.2} for angle in (0.0, -0.5, 0.7)]
+    names = ("g", "b", "a")
+    expected = np.stack([expectations(compact, reference, row) for row in rows])
+    jac = parameter_shift_jacobian(compact, reference, rows, parameters=names)
+    cot = np.arange(12).reshape(3, 4) / 12
+    tangent = np.arange(9).reshape(3, 3) / 9
+    opts = dict(parameters=names, batch_chunk_size=2)
+    assert plan.circuit is circuit and plan.observables == obs
+    assert abs(jac[0, 1, 2]) > 0.5
+    np.testing.assert_allclose(plan.expectations(rows), expected, atol=1e-12)
+    np.testing.assert_allclose(plan.jacobian(rows, **opts), jac, atol=1e-12)
+    np.testing.assert_allclose(
+        plan.jvp(rows, tangent, **opts), np.einsum("bmp,bp->bm", jac, tangent), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        plan.vjp(rows, cot, **opts), np.einsum("bmp,bm->bp", jac, cot), atol=1e-12
+    )
+    assert plan.jacobian([], parameters=("a",)).shape == (0, 4, 1)
+    actual = np.zeros((len(rows), len(names)))
+    for batch, grad in plan._training_batches(
+        rows, lambda batch, out: cot[batch], batch_size=len(rows)
+    ):
+        actual[batch] = grad
+    np.testing.assert_allclose(actual, plan.vjp(rows, cot), atol=1e-12)
+
+
+def test_sparse_adjoint_removes_later_gates_but_validates_source_and_local_budgets():
+    a, b = Parameter("a"), Parameter("b")
+    circuit = Circuit(96).ry(a, 0)
+    for wire in range(95):
+        circuit = circuit.cx(wire, wire + 1)
+    circuit = circuit.rx(b.sqrt(), 95)
+    early = PauliString("Z" + "I" * 95)
+    plan = AdjointPlan(circuit, (early,), max_memory_mb=0.01)
+    bindings = {"a": 0.3, "b": 0.4}
+    np.testing.assert_allclose(plan.jacobian(bindings), [[[-np.sin(0.3), 0]]], atol=1e-12)
+    with np.errstate(invalid="ignore"), pytest.raises(ValidationError):
+        plan.expectations({"a": 0.3, "b": -0.4})
+    with pytest.raises(oq.ResourceError):
+        AdjointPlan(circuit, (early,), max_qubits=3)
+    with pytest.raises(oq.ResourceError):
+        AdjointPlan(circuit, (oq.SparsePauliString(96, {95: "Z"}),), max_memory_mb=0.01)
