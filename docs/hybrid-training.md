@@ -2,7 +2,13 @@
 
 Use OpenQML layers inside a PyTorch or Flax model, or call a JAX layer with a
 parameter tree. Train the layer and the rest of the model with your framework's
-optimizer.
+optimizer. These interfaces pass readouts into the surrounding model and
+propagate gradients through the supported execution path. Choose a backend
+before tuning truncation bounds or configuring external circuit submissions.
+The [quantum AI research guide](quantum-ai.md) covers the stand-alone state and
+channel studies.
+
+![Hybrid training loop showing gradient feedback from the framework optimizer to the OpenQML layer](images/hybrid-training.png)
 
 ## Truncation bounds on decisions and weight gradients
 

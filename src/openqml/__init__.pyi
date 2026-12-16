@@ -53,6 +53,7 @@ from . import program_compilation as program_compilation
 from . import providers as providers
 from . import qml as qml
 from . import quantum_activations as quantum_activations
+from . import quantum_ai as quantum_ai
 from . import quantum_cells as quantum_cells
 from . import quantum_channels as quantum_channels
 from . import quantum_generative as quantum_generative

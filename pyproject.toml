@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openqml"
 version = "0.76.7"
-description = "Quantum simulation, hybrid model training, quantitative finance, and circuit conversion"
+description = "Quantum AI research, hybrid model training, quantitative finance, and cross-framework circuit conversion"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "OpenQML contributors"}]
-keywords = ["quantum", "machine-learning", "quantitative-finance", "pytorch", "jax", "interoperability"]
+keywords = ["quantum", "quantum-ai", "machine-learning", "quantitative-finance", "pytorch", "jax", "interoperability"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
@@ -33,6 +33,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://openqml.org/"
 Documentation = "https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md"
+"Quantum AI guide" = "https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md"
 Repository = "https://github.com/OpenQML-org/OpenQML"
 
 [project.optional-dependencies]
@@ -63,6 +64,7 @@ cuquantum-cu13 = [
 qasm = ["qiskit[qasm3-import]>=1.2", "openqasm3[parser]>=1.0", "sympy>=1.12"]
 flax = ["jax>=0.4.30", "flax>=0.10", "optax>=0.2"]
 finance = ["scipy>=1.10"]
+quantum-ai = ["scipy>=1.10"]
 symbolic = ["sympy>=1.12"]
 compute = [
   # Older PennyLane builds on Python 3.10 and Intel macOS require autoray 0.7.
@@ -99,6 +101,7 @@ openqml = ["py.typed", "*.pyi"]
 "openqml.compute" = ["*.pyi"]
 "openqml.finance" = ["*.pyi"]
 "openqml.ir" = ["*.pyi"]
+"openqml.quantum_ai" = ["*.pyi"]
 "openqml.runtime" = ["*.pyi"]
 
 [tool.pytest.ini_options]
@@ -118,4 +121,5 @@ known-first-party = ["openqml"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/test_jax.py" = ["E402"]
+"tests/test_quantum_ai.py" = ["E402"]
 "tests/test_torch.py" = ["E402"]

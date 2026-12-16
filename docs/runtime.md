@@ -1,5 +1,15 @@
 # Runtime dispatch
 
+OpenQML dispatches circuit execution based on the requested output and the
+available backends. A statevector describes a pure state and a density matrix
+can represent a noisy state. A matrix-product state can reduce storage for
+suitable circuits. Request selected readouts when you only need marginals or
+expectations. Use `python -m openqml doctor` to inspect the local environment.
+
+![Runtime options for dense states, density matrices, matrix-product states, and selected readouts](images/execution-paths.png)
+
+For the CPU-based NumPy and SciPy studies, see [quantum AI research](quantum-ai.md).
+
 ## OpenQML CUDA simulator
 
 Install `openqml[gpu]` on Linux x86-64 with a CUDA-enabled PyTorch build and

@@ -187,6 +187,7 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
         "cirq",
         "symbolic",
         "compute",
+        "quantum-ai",
         "dev",
     }
     invalid = [e for e in extras if not isinstance(e, str) or e not in allowed]

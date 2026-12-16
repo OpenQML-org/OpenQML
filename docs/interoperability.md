@@ -3,7 +3,11 @@
 OpenQML imports Qiskit, Cirq, PennyLane, and OpenQASM circuits into a shared
 intermediate representation (IR). Use `convert` to import, check compatibility,
 and export in one call. Use `diagnose` to check a source against a target before
-exporting it.
+exporting it. The intermediate representation records gates, parameters,
+measurements, and supported classical control so that compatibility can be
+checked against each target's capabilities.
+
+![A source circuit is imported to the shared IR, checked against target capabilities, and exported as a native object or text](images/circuit-conversion.png)
 
 | Integration | Installation |
 | --- | --- |
@@ -104,6 +108,25 @@ semantics raise `ConversionError` with structured diagnostics.
 
 `plan_conversion` is the advanced entry point for reusing one imported source
 across parameter sweeps, partial binding and verification.
+
+## Quantum AI circuit export
+
+`export_to_openqml_circuit` builds the rotation and CNOT-ring ansatz from
+`openqml.quantum_ai` in the same IR used by `convert` and `statevector`.
+
+```python
+import numpy as np
+import openqml as oq
+from openqml.quantum_ai import export_to_openqml_circuit
+
+angles = np.array([[[0.0, 0.3, 0.0], [0.1, 0.4, 0.2]]])
+circuit = export_to_openqml_circuit(angles, num_qubits=2)
+print(oq.convert(circuit, target="openqasm3").value)
+```
+
+The helper accepts the ansatz parameters and returns the corresponding unitary
+circuit. The channel and learning experiments are documented in the
+[quantum AI guide](quantum-ai.md).
 
 ## Affine phase folding
 

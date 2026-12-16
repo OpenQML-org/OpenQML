@@ -685,6 +685,7 @@ MODULES = {
     "sim": ".sim",
     "autodiff": ".autodiff",
     "qml": ".qml",
+    "quantum_ai": ".quantum_ai",
     "interop": ".interop",
     "quickstart": ".quickstart",
 }

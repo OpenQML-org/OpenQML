@@ -1,7 +1,9 @@
 # Python API
 
-Import the library with `import openqml as oq`. Run `dir(oq)` to list public
-names. PyTorch, JAX, Flax, and quantum SDKs load as the relevant APIs need them.
+Import the library with `import openqml as oq`. Use the root namespace for
+model layers, estimators, circuit execution, and conversion. Research
+components live in `oq.quantum_ai`. PyTorch, JAX, Flax, and quantum SDKs load as
+the relevant APIs need them.
 
 ## High-Level ML and Finance APIs
 
@@ -44,6 +46,21 @@ corresponds to `classes_[i]`, even when the labels are nonconsecutive.
 
 See [portfolio allocation, pricing, and risk](finance.md) for input shapes,
 solver selection, and specialist pricing interfaces.
+
+## Quantum AI research APIs
+
+Install `.[quantum-ai]` from the checkout to enable SciPy-backed components.
+Access the following interfaces through `openqml.quantum_ai`.
+
+| Symbol | Input and result |
+| --- | --- |
+| `QuantumOmegaClosedLoopV21` | `.run_full_closedloop_benchmark(seed=21)` returns `OmegaClosedLoopV21Report` with recovery, continual-learning, transfer, and readout metrics. |
+| `CharacterQuantumEncoder` | Accepts a vocabulary, `QuantumEncodingConfig`, and optional seed. `.encode_text(text)` returns one `CharacterQuantumState` per encoded character. |
+| `BornRulePOVMDecoder` | Takes a qubit count, vocabulary size, and `BornDecoderConfig`. `.born_probabilities(state)` returns one probability per outcome. |
+| `export_to_openqml_circuit` | Accepts an array of shape `(layers, num_qubits, 3)` and a qubit count. Returns an `ir.Circuit` in OpenQML wire order. |
+
+See the [quantum AI guide](quantum-ai.md) for component selection and the
+meaning of each group of report fields.
 
 ## Common options
 
@@ -154,6 +171,7 @@ canonical implementations.
 | `sim` | Dense/structured simulation, measurement, mitigation and execution plans |
 | `autodiff` | Differentiation, checked compilation, geometry and optimization |
 | `qml` | Neural layers, hybrid architectures, supervised training and framework interfaces |
+| `quantum_ai` | Research on state encoding, measurements, quantum learning, and channel recovery |
 | `interop` | Conversion, semantics, SDK adapters and provider primitives |
 | `runtime` | Scheduling, backend capabilities, costs, configuration and job recovery |
 | `finance` | Portfolio allocation, backtests, risk estimation, pricing, and scenario generation |
@@ -163,11 +181,12 @@ module. Compatibility does not create a second set of registries or classes.
 
 ## Application scope
 
-The public package covers hybrid AI, quantitative research and circuit
-interoperability. Tensor contraction and compressed projections use
-the shared compute service. `openqml.sim.MPSBackend` configures numeric
-simulator readouts and exposes their Schmidt truncation bounds.
-The optional contraction-search extra is `openqml[compute]`.
+Hybrid model training, quantitative research, and circuit interoperability use
+the shared compute service for supported contractions and compressed
+projections. The quantum AI studies perform local numerical experiments on
+statevectors and density matrices. `openqml.sim.MPSBackend` configures
+matrix-product readouts and exposes Schmidt truncation bounds. The optional
+contraction-path search extra is `openqml[compute]`.
 
 ## Compiled circuits
 

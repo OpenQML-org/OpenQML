@@ -1,0 +1,586 @@
+"""Type declarations for the public quantum AI APIs."""
+
+from .adiabatic_instanton_reasoning import (
+    AdiabaticInstantonReasoningEngine as AdiabaticInstantonReasoningEngine,
+)
+from .adiabatic_instanton_reasoning import CounterdiabaticReport as CounterdiabaticReport
+from .adiabatic_instanton_reasoning import InstantonTunnelingReport as InstantonTunnelingReport
+from .apex_singularity import ApexInferenceResult as ApexInferenceResult
+from .apex_singularity import ApexQuantumCognitiveCore as ApexQuantumCognitiveCore
+from .apex_singularity import LowRankDensityFactor as LowRankDensityFactor
+from .apex_singularity import compress_density_nystrom as compress_density_nystrom
+from .associative_flow import AssociativeRetrievalResult as AssociativeRetrievalResult
+from .associative_flow import QSBPBridgeResult as QSBPBridgeResult
+from .associative_flow import QuantumEntangledDAM as QuantumEntangledDAM
+from .associative_flow import exact_qsbp_gaussian_bridge as exact_qsbp_gaussian_bridge
+from .autonomous_continual import EpistemicQueryResult as EpistemicQueryResult
+from .autonomous_continual import QFIMSubspaceResult as QFIMSubspaceResult
+from .autonomous_continual import build_qfim_subspace as build_qfim_subspace
+from .autonomous_continual import holevo_information_gain as holevo_information_gain
+from .autonomous_continual import qewc_ogp_step as qewc_ogp_step
+from .autonomous_continual import qfim_pure_state as qfim_pure_state
+from .autonomous_continual import quantum_infonce_loss as quantum_infonce_loss
+from .autonomous_continual import select_epistemic_query as select_epistemic_query
+from .barren_plateau import contraction_controlled_init as contraction_controlled_init
+from .barren_plateau import diagnose_barren_plateau as diagnose_barren_plateau
+from .barren_plateau import estimate_dla_dimension as estimate_dla_dimension
+from .barren_plateau import identity_block_init as identity_block_init
+from .barren_plateau import small_angle_init as small_angle_init
+from .bosonic_kerr_cat_reservoir import (
+    BosonicKerrCatReservoirEngine as BosonicKerrCatReservoirEngine,
+)
+from .bosonic_kerr_cat_reservoir import KerrCatBosonicReport as KerrCatBosonicReport
+from .bures_flow_qntk import BuresGeodesicResult as BuresGeodesicResult
+from .bures_flow_qntk import QNTKSpectralResult as QNTKSpectralResult
+from .bures_flow_qntk import QuantumDiffusionResult as QuantumDiffusionResult
+from .bures_flow_qntk import analyze_qntk_and_dqntk as analyze_qntk_and_dqntk
+from .bures_flow_qntk import bures_metric_norm as bures_metric_norm
+from .bures_flow_qntk import bures_wasserstein_geodesic as bures_wasserstein_geodesic
+from .bures_flow_qntk import qsp_analytic_qntk as qsp_analytic_qntk
+from .bures_flow_qntk import (
+    quantum_diffusion_forward_lindblad as quantum_diffusion_forward_lindblad,
+)
+from .bures_flow_qntk import (
+    quantum_score_matching_reverse_step as quantum_score_matching_reverse_step,
+)
+from .bures_qfim_eftqc import EarlyFTQCProfile as EarlyFTQCProfile
+from .bures_qfim_eftqc import EFTQCResourceEstimate as EFTQCResourceEstimate
+from .bures_qfim_eftqc import LieAlgebraicUnitaryFlow as LieAlgebraicUnitaryFlow
+from .bures_qfim_eftqc import PauliFrameTracker as PauliFrameTracker
+from .bures_qfim_eftqc import SLDGeometryResult as SLDGeometryResult
+from .bures_qfim_eftqc import bures_natural_gradient_step as bures_natural_gradient_step
+from .bures_qfim_eftqc import compute_sld_qfim_and_uhlmann as compute_sld_qfim_and_uhlmann
+from .bures_qfim_eftqc import estimate_eftqc_resources as estimate_eftqc_resources
+from .bures_qfim_eftqc import magic_sparsity_penalty as magic_sparsity_penalty
+from .config import BarrenPlateauReport as BarrenPlateauReport
+from .config import BornDecoderConfig as BornDecoderConfig
+from .config import CharacterQuantumState as CharacterQuantumState
+from .config import DirectCollapseConfig as DirectCollapseConfig
+from .config import QuantumAIError as QuantumAIError
+from .config import QuantumEncodingConfig as QuantumEncodingConfig
+from .contextual_paraconsistent_hyperlogic import KCBSGeometry as KCBSGeometry
+from .contextual_paraconsistent_hyperlogic import (
+    KCBSParaconsistentHyperReasoner as KCBSParaconsistentHyperReasoner,
+)
+from .contextual_paraconsistent_hyperlogic import (
+    ParaconsistentInferenceResult as ParaconsistentInferenceResult,
+)
+from .contextual_paraconsistent_hyperlogic import (
+    SheafInconsistencyReport as SheafInconsistencyReport,
+)
+from .contextual_paraconsistent_hyperlogic import (
+    build_exclusivity_incidence_matrix as build_exclusivity_incidence_matrix,
+)
+from .contextual_paraconsistent_hyperlogic import build_kcbs_pentagram as build_kcbs_pentagram
+from .contextual_paraconsistent_hyperlogic import compute_lovasz_theta_c5 as compute_lovasz_theta_c5
+from .contextual_paraconsistent_hyperlogic import (
+    compute_sheaf_inconsistency as compute_sheaf_inconsistency,
+)
+from .contextual_paraconsistent_hyperlogic import project_simplex_l2 as project_simplex_l2
+from .contextuality_memristor import ContextualityWitnessResult as ContextualityWitnessResult
+from .contextuality_memristor import MemristorHysteresisResult as MemristorHysteresisResult
+from .contextuality_memristor import QuantumMemristorCell as QuantumMemristorCell
+from .contextuality_memristor import SQSSpikeStepResult as SQSSpikeStepResult
+from .contextuality_memristor import simulate_memristor_hysteresis as simulate_memristor_hysteresis
+from .contextuality_memristor import sqs_spiking_neuron_step as sqs_spiking_neuron_step
+from .contextuality_memristor import (
+    verify_peres_mermin_contextuality as verify_peres_mermin_contextuality,
+)
+from .decoder import BornRulePOVMDecoder as BornRulePOVMDecoder
+from .direct_collapse import QuantumInterferenceDirectSolver as QuantumInterferenceDirectSolver
+from .discocirc_language import DisambiguationResult as DisambiguationResult
+from .discocirc_language import DiscourseStepResult as DiscourseStepResult
+from .discocirc_language import apply_local_kraus as apply_local_kraus
+from .discocirc_language import build_polysemous_state as build_polysemous_state
+from .discocirc_language import compose_discocirc_discourse as compose_discocirc_discourse
+from .discocirc_language import coreference_bind as coreference_bind
+from .discocirc_language import discourse_partial_trace as discourse_partial_trace
+from .discocirc_language import povm_disambiguate as povm_disambiguate
+from .discocirc_language import uhlmann_fidelity_states as uhlmann_fidelity_states
+from .domain_transfer import DomainAlignmentResult as DomainAlignmentResult
+from .domain_transfer import FewShotTransferResult as FewShotTransferResult
+from .domain_transfer import apply_kraus_ensemble as apply_kraus_ensemble
+from .domain_transfer import apply_unitary_ensemble as apply_unitary_ensemble
+from .domain_transfer import bures_wasserstein_sq as bures_wasserstein_sq
+from .domain_transfer import classify_with_povm as classify_with_povm
+from .domain_transfer import estimate_qfi_effective_dimension as estimate_qfi_effective_dimension
+from .domain_transfer import fit_kraus_domain_adapter as fit_kraus_domain_adapter
+from .domain_transfer import fit_unitary_domain_adapter as fit_unitary_domain_adapter
+from .domain_transfer import helstrom_optimal_povm as helstrom_optimal_povm
+from .domain_transfer import pretty_good_measurement_povm as pretty_good_measurement_povm
+from .domain_transfer import quantum_mmd_sq as quantum_mmd_sq
+from .dqi_diffusion import DQIDirectCollapseSolver as DQIDirectCollapseSolver
+from .dqi_diffusion import fast_walsh_hadamard as fast_walsh_hadamard
+from .dqi_diffusion import optimal_dqi_jacobi_weights as optimal_dqi_jacobi_weights
+from .dqi_diffusion import pauli_twirled_diffusion_channel as pauli_twirled_diffusion_channel
+from .dqi_diffusion import petz_recovery_map as petz_recovery_map
+from .dvcv_rydberg import DVCVEncodingResult as DVCVEncodingResult
+from .dvcv_rydberg import HybridDVCVSemanticEncoder as HybridDVCVSemanticEncoder
+from .dvcv_rydberg import RydbergBlockadeDirectSolver as RydbergBlockadeDirectSolver
+from .dvcv_rydberg import RydbergBlockadeResult as RydbergBlockadeResult
+from .dvcv_rydberg import build_rydberg_hamiltonian as build_rydberg_hamiltonian
+from .dynamic_switch import CMFFanOutResult as CMFFanOutResult
+from .dynamic_switch import QuantumSwitchContextFusion as QuantumSwitchContextFusion
+from .dynamic_switch import QuantumSwitchResult as QuantumSwitchResult
+from .dynamic_switch import cmf_constant_depth_fanout as cmf_constant_depth_fanout
+from .dynamic_switch import exact_fanout_reference as exact_fanout_reference
+from .encoding import CharacterQuantumEncoder as CharacterQuantumEncoder
+from .encoding import CharacterQuantumVocabulary as CharacterQuantumVocabulary
+from .encoding import QuantumPositionalEncoder as QuantumPositionalEncoder
+from .entanglement_swapping_web import EntanglementSwappingWeb as EntanglementSwappingWeb
+from .entanglement_swapping_web import SwappingWebReport as SwappingWebReport
+from .entanglement_swapping_web import chsh_bell_value as chsh_bell_value
+from .entanglement_swapping_web import wootters_concurrence as wootters_concurrence
+from .equilibrium_mipt import MIPTMergeResult as MIPTMergeResult
+from .equilibrium_mipt import MonitoredMIPTMemory as MonitoredMIPTMemory
+from .equilibrium_mipt import QEPStepResult as QEPStepResult
+from .equilibrium_mipt import QTDEHodgeResult as QTDEHodgeResult
+from .equilibrium_mipt import QuantumEquilibriumPropTrainer as QuantumEquilibriumPropTrainer
+from .equilibrium_mipt import anyonic_quantum_kernel_entry as anyonic_quantum_kernel_entry
+from .equilibrium_mipt import bipartite_von_neumann_entropy as bipartite_von_neumann_entropy
+from .equilibrium_mipt import qtde_hodge_laplacian_features as qtde_hodge_laplacian_features
+from .fibonacci_floquet import FibonacciAlgebraResult as FibonacciAlgebraResult
+from .fibonacci_floquet import FloquetCycleResult as FloquetCycleResult
+from .fibonacci_floquet import HoneycombFloquetCode as HoneycombFloquetCode
+from .fibonacci_floquet import fibonacci_braid_generators as fibonacci_braid_generators
+from .fibonacci_floquet import fibonacci_f_r_matrices as fibonacci_f_r_matrices
+from .fibonacci_floquet import (
+    verify_fibonacci_pentagon_hexagon as verify_fibonacci_pentagon_hexagon,
+)
+from .floquet_honeycomb_dynamical_qec import (
+    FloquetHoneycombDynamicalQECEngine as FloquetHoneycombDynamicalQECEngine,
+)
+from .floquet_honeycomb_dynamical_qec import FloquetHoneycombReport as FloquetHoneycombReport
+from .floquet_time_crystal_memory import FloquetDTCConfig as FloquetDTCConfig
+from .floquet_time_crystal_memory import FloquetTimeCrystalMemory as FloquetTimeCrystalMemory
+from .floquet_time_crystal_memory import RecallResult as RecallResult
+from .floquet_time_crystal_memory import SubharmonicSpectrum as SubharmonicSpectrum
+from .floquet_time_crystal_memory import verify_pi_pairing_spectrum as verify_pi_pairing_spectrum
+from .fpaa_causal import ActiveInferenceStepResult as ActiveInferenceStepResult
+from .fpaa_causal import FPAACollapseResult as FPAACollapseResult
+from .fpaa_causal import QuantumActiveCausalReasoner as QuantumActiveCausalReasoner
+from .fpaa_causal import ancilla_doubling_collapse as ancilla_doubling_collapse
+from .fpaa_causal import fpaa_direct_collapse as fpaa_direct_collapse
+from .fpaa_causal import fpaa_phase_angles as fpaa_phase_angles
+from .fracton_subsystem_memory import FractonMemoryReport as FractonMemoryReport
+from .fracton_subsystem_memory import FractonSubsystemMemoryEngine as FractonSubsystemMemoryEngine
+from .genesis_autopoietic_core import BuresWassersteinEngine as BuresWassersteinEngine
+from .genesis_autopoietic_core import ChoiSupermap as ChoiSupermap
+from .genesis_autopoietic_core import EvolutionReport as EvolutionReport
+from .genesis_autopoietic_core import GenesisAutopoieticCore as GenesisAutopoieticCore
+from .genesis_autopoietic_core import GenesisPillarOperators as GenesisPillarOperators
+from .genesis_autopoietic_core import LieGeneratorPool as LieGeneratorPool
+from .genesis_autopoietic_core import SupermapConfig as SupermapConfig
+from .gkp_non_gaussian_cognition import (
+    GKPNonGaussianCognitionEngine as GKPNonGaussianCognitionEngine,
+)
+from .gkp_non_gaussian_cognition import GKPNonGaussianResult as GKPNonGaussianResult
+from .higher_order_qlogic import QuantumAbductionResult as QuantumAbductionResult
+from .higher_order_qlogic import QuantumAGMResult as QuantumAGMResult
+from .higher_order_qlogic import ozawa_commutator_projector as ozawa_commutator_projector
+from .higher_order_qlogic import quantum_abductive_synthesis as quantum_abductive_synthesis
+from .higher_order_qlogic import quantum_agm_revise as quantum_agm_revise
+from .higher_order_qlogic import quantum_exists_projector as quantum_exists_projector
+from .higher_order_qlogic import quantum_forall_projector as quantum_forall_projector
+from .higher_order_qlogic import quantum_relation_compose as quantum_relation_compose
+from .holographic_bulk_cognition import (
+    EntanglementWedgeReconstructor as EntanglementWedgeReconstructor,
+)
+from .holographic_bulk_cognition import HolographicCodeConfig as HolographicCodeConfig
+from .holographic_bulk_cognition import HolographicIsometryCode as HolographicIsometryCode
+from .holographic_bulk_cognition import ModularFlowConceptExtractor as ModularFlowConceptExtractor
+from .holographic_bulk_cognition import ModularSpectralDecomposition as ModularSpectralDecomposition
+from .holographic_bulk_cognition import QESAnalysisResult as QESAnalysisResult
+from .holographic_bulk_cognition import (
+    QuantumExtremalSurfaceAnalyzer as QuantumExtremalSurfaceAnalyzer,
+)
+from .holographic_bulk_cognition import WedgeRecoveryReport as WedgeRecoveryReport
+from .holographic_bulk_cognition import matrix_power_psd as matrix_power_psd
+from .holographic_bulk_cognition import quantum_relative_entropy as quantum_relative_entropy
+from .holographic_bulk_cognition import uhlmann_fidelity as uhlmann_fidelity
+from .holographic_bulk_cognition import von_neumann_entropy as von_neumann_entropy
+from .holonomic_wilczek_zee_memory import HolonomicMemoryReport as HolonomicMemoryReport
+from .holonomic_wilczek_zee_memory import HolonomicWilczekZeeMemory as HolonomicWilczekZeeMemory
+from .hyperq import HyperQIQPCircuitHypernetwork as HyperQIQPCircuitHypernetwork
+from .hyperq import build_4regular_iqp_skeleton as build_4regular_iqp_skeleton
+from .iit_world_model_verifiable import LindbladRolloutResult as LindbladRolloutResult
+from .iit_world_model_verifiable import QDPCalibrationResult as QDPCalibrationResult
+from .iit_world_model_verifiable import QuantumIITResult as QuantumIITResult
+from .iit_world_model_verifiable import VBQAIVerificationResult as VBQAIVerificationResult
+from .iit_world_model_verifiable import calibrate_qdp_depolarizing as calibrate_qdp_depolarizing
+from .iit_world_model_verifiable import (
+    clifford_twirl_verify_inference as clifford_twirl_verify_inference,
+)
+from .iit_world_model_verifiable import lindblad_cptp_world_rollout as lindblad_cptp_world_rollout
+from .iit_world_model_verifiable import pure_state_bures_phi_fast as pure_state_bures_phi_fast
+from .iit_world_model_verifiable import (
+    quantum_global_workspace_ignition as quantum_global_workspace_ignition,
+)
+from .iit_world_model_verifiable import (
+    quantum_hockey_stick_divergence as quantum_hockey_stick_divergence,
+)
+from .iit_world_model_verifiable import quantum_iit_phi as quantum_iit_phi
+from .indefinite_causal_gravity import (
+    IndefiniteCausalGravityEngine as IndefiniteCausalGravityEngine,
+)
+from .indefinite_causal_gravity import IndefiniteCausalReport as IndefiniteCausalReport
+from .knowledge_sheaf_rag import InterferenceRetrievalResult as InterferenceRetrievalResult
+from .knowledge_sheaf_rag import MultiHopKGResult as MultiHopKGResult
+from .knowledge_sheaf_rag import apply_cptp_channel as apply_cptp_channel
+from .knowledge_sheaf_rag import bvn_and as bvn_and
+from .knowledge_sheaf_rag import bvn_not as bvn_not
+from .knowledge_sheaf_rag import bvn_or as bvn_or
+from .knowledge_sheaf_rag import cayley_kraus_channel as cayley_kraus_channel
+from .knowledge_sheaf_rag import kg_multihop_infer as kg_multihop_infer
+from .knowledge_sheaf_rag import quantum_interference_retrieve as quantum_interference_retrieve
+from .knowledge_sheaf_rag import sheaf_coboundary_energy as sheaf_coboundary_energy
+from .lpdo import LPDOState as LPDOState
+from .magic_reservoir import FeedbackQRCAndTDQELM as FeedbackQRCAndTDQELM
+from .magic_reservoir import MagicAuditResult as MagicAuditResult
+from .magic_reservoir import audit_quantum_magic as audit_quantum_magic
+from .magic_reservoir import exact_m2_mixed_fwht as exact_m2_mixed_fwht
+from .magic_reservoir import exact_m2_pure_fwht as exact_m2_pure_fwht
+from .magic_reservoir import pauli_operator_complexity as pauli_operator_complexity
+from .magic_wigner_cognition import MagicWignerCognitionEngine as MagicWignerCognitionEngine
+from .magic_wigner_cognition import MagicWignerResult as MagicWignerResult
+from .majorana_zero_mode_braiding import MajoranaBraidingResult as MajoranaBraidingResult
+from .majorana_zero_mode_braiding import (
+    MajoranaZeroModeBraidingEngine as MajoranaZeroModeBraidingEngine,
+)
+from .mbqc_cluster_cognition import MBQCClusterCognitionEngine as MBQCClusterCognitionEngine
+from .mbqc_cluster_cognition import MBQCInferenceReport as MBQCInferenceReport
+from .mera_pt_symmetry import BiorthogonalSolveResult as BiorthogonalSolveResult
+from .mera_pt_symmetry import IsometricQuantumMERATree as IsometricQuantumMERATree
+from .mera_pt_symmetry import MERACompressionResult as MERACompressionResult
+from .mera_pt_symmetry import PTOrthogonalizationResult as PTOrthogonalizationResult
+from .mera_pt_symmetry import PTSymmetricEPAmplifier as PTSymmetricEPAmplifier
+from .mera_pt_symmetry import skew_hermitian_unitary as skew_hermitian_unitary
+from .mipt_critical_cognition import MIPTCriticalCognitionEngine as MIPTCriticalCognitionEngine
+from .mipt_critical_cognition import MIPTCriticalResult as MIPTCriticalResult
+from .non_hermitian_ep_reasoning import EP3AnomalySensor as EP3AnomalySensor
+from .non_hermitian_ep_reasoning import EP3DetectionResult as EP3DetectionResult
+from .non_hermitian_ep_reasoning import HatanoNelsonInferenceChain as HatanoNelsonInferenceChain
+from .non_hermitian_ep_reasoning import NHSEDiagnostics as NHSEDiagnostics
+from .non_hermitian_ep_reasoning import NonHermitianReasoningEngine as NonHermitianReasoningEngine
+from .non_hermitian_ep_reasoning import ScalingVerificationReport as ScalingVerificationReport
+from .non_hermitian_ep_reasoning import (
+    compute_biorthogonal_diagnostics as compute_biorthogonal_diagnostics,
+)
+from .non_invertible_qca_cognition import (
+    NonInvertibleQCACognitionEngine as NonInvertibleQCACognitionEngine,
+)
+from .non_invertible_qca_cognition import NonInvertibleQCAReport as NonInvertibleQCAReport
+from .open_ended_self_learning import EWLSelfPlayResult as EWLSelfPlayResult
+from .open_ended_self_learning import QuantumEmpowermentResult as QuantumEmpowermentResult
+from .open_ended_self_learning import bures_dreaming_synthesize as bures_dreaming_synthesize
+from .open_ended_self_learning import ewl_quantum_self_play as ewl_quantum_self_play
+from .open_ended_self_learning import lie_algebra_dimension as lie_algebra_dimension
+from .open_ended_self_learning import (
+    riemannian_quantum_empowerment as riemannian_quantum_empowerment,
+)
+from .pragmatic_blending import ConceptualBlendResult as ConceptualBlendResult
+from .pragmatic_blending import NonCommutingScopeParser as NonCommutingScopeParser
+from .pragmatic_blending import NonMarkovianPragmaticComb as NonMarkovianPragmaticComb
+from .pragmatic_blending import PragmaticCombResult as PragmaticCombResult
+from .pragmatic_blending import QuantumConceptualBlender as QuantumConceptualBlender
+from .pragmatic_blending import ScopeParseResult as ScopeParseResult
+from .primitives import apply_cnot_to_state as apply_cnot_to_state
+from .primitives import apply_hardware_efficient_to_state as apply_hardware_efficient_to_state
+from .primitives import apply_rzz_to_state as apply_rzz_to_state
+from .primitives import apply_single_qubit_gate_to_state as apply_single_qubit_gate_to_state
+from .primitives import build_hardware_efficient_unitary as build_hardware_efficient_unitary
+from .primitives import build_ring_cnot_unitary as build_ring_cnot_unitary
+from .primitives import export_to_openqml_circuit as export_to_openqml_circuit
+from .primitives import kron_all as kron_all
+from .primitives import normalize_state as normalize_state
+from .primitives import partial_trace as partial_trace
+from .primitives import rot3 as rot3
+from .primitives import rx as rx
+from .primitives import ry as ry
+from .primitives import rz as rz
+from .primitives import single_qubit_bloch_vectors as single_qubit_bloch_vectors
+from .primitives import state_purity as state_purity
+from .primitives import state_to_density as state_to_density
+from .primitives import zero_state as zero_state
+from .process_comb_kerr_cat import CombCausalityResult as CombCausalityResult
+from .process_comb_kerr_cat import KerrCatBiasResult as KerrCatBiasResult
+from .process_comb_kerr_cat import KerrCatSpectrumResult as KerrCatSpectrumResult
+from .process_comb_kerr_cat import ProcessMemoryResult as ProcessMemoryResult
+from .process_comb_kerr_cat import build_process_tensor_choi as build_process_tensor_choi
+from .process_comb_kerr_cat import kerr_cat_liouvillian_rates as kerr_cat_liouvillian_rates
+from .process_comb_kerr_cat import kerr_cat_spectrum as kerr_cat_spectrum
+from .process_comb_kerr_cat import process_tensor_memory_metrics as process_tensor_memory_metrics
+from .process_comb_kerr_cat import verify_comb_causality as verify_comb_causality
+from .pseudotelepathy_mermin_peres import (
+    PseudoTelepathyConsensusEngine as PseudoTelepathyConsensusEngine,
+)
+from .pseudotelepathy_mermin_peres import PseudoTelepathyResult as PseudoTelepathyResult
+from .pure_quantum_genesis_v12 import PureQuantumGenesisBrain as PureQuantumGenesisBrain
+from .pure_quantum_genesis_v12 import PureQuantumGenesisReport as PureQuantumGenesisReport
+from .pure_quantum_omega_v15 import PureQuantumOmegaOrganism as PureQuantumOmegaOrganism
+from .pure_quantum_omega_v15 import PureQuantumOmegaV15Report as PureQuantumOmegaV15Report
+from .pure_quantum_singularity_v13 import (
+    PureQuantumSingularityOrganism as PureQuantumSingularityOrganism,
+)
+from .pure_quantum_singularity_v13 import (
+    PureQuantumSingularityV13Report as PureQuantumSingularityV13Report,
+)
+from .pure_quantum_transcendent_v14 import (
+    PureQuantumTranscendentOrganism as PureQuantumTranscendentOrganism,
+)
+from .pure_quantum_transcendent_v14 import (
+    PureQuantumTranscendentV14Report as PureQuantumTranscendentV14Report,
+)
+from .qldpc_holographic import BBCodeSpec as BBCodeSpec
+from .qldpc_holographic import HolographicFLMResult as HolographicFLMResult
+from .qldpc_holographic import RelayBPDecodeResult as RelayBPDecodeResult
+from .qldpc_holographic import boundary_entropy_bits as boundary_entropy_bits
+from .qldpc_holographic import build_bivariate_bicycle_code as build_bivariate_bicycle_code
+from .qldpc_holographic import build_happy_513_tensor as build_happy_513_tensor
+from .qldpc_holographic import contract_two_pentagon_patch as contract_two_pentagon_patch
+from .qldpc_holographic import gf2_rank as gf2_rank
+from .qldpc_holographic import holographic_erasure_decode as holographic_erasure_decode
+from .qldpc_holographic import relay_bp_osd0_decode as relay_bp_osd0_decode
+from .qldpc_holographic import verify_happy_rt_flm as verify_happy_rt_flm
+from .qldpc_holographic import verify_perfect_tensor as verify_perfect_tensor
+from .qot_bottleneck import EntropicQOTResult as EntropicQOTResult
+from .qot_bottleneck import LindbladBKMResult as LindbladBKMResult
+from .qot_bottleneck import QIBResult as QIBResult
+from .qot_bottleneck import QIDLandauerResult as QIDLandauerResult
+from .qot_bottleneck import entropic_qot_dual_block_ascent as entropic_qot_dual_block_ascent
+from .qot_bottleneck import iterative_petz_recovery as iterative_petz_recovery
+from .qot_bottleneck import lindblad_bkm_entropy_production as lindblad_bkm_entropy_production
+from .qot_bottleneck import qib_cq_bottleneck_solver as qib_cq_bottleneck_solver
+from .qot_bottleneck import qid_landauer_bound as qid_landauer_bound
+from .qot_bottleneck import twirled_petz_recovery as twirled_petz_recovery
+from .qsvt_lchs import NonUnitaryDynamicsResult as NonUnitaryDynamicsResult
+from .qsvt_lchs import QSPFitResult as QSPFitResult
+from .qsvt_lchs import fit_symmetric_qsp_phases as fit_symmetric_qsp_phases
+from .qsvt_lchs import lchs_nonunitary_evolve as lchs_nonunitary_evolve
+from .qsvt_lchs import qsp_unitary as qsp_unitary
+from .qsvt_lchs import schrodingerise_nonunitary_evolve as schrodingerise_nonunitary_evolve
+from .qsvt_lchs import trig_qsp_activation as trig_qsp_activation
+from .quantum_apex_autonomous_v19 import (
+    ApexAutonomousQuantumIntelligenceV19 as ApexAutonomousQuantumIntelligenceV19,
+)
+from .quantum_apex_autonomous_v19 import ApexAutonomousV19Report as ApexAutonomousV19Report
+from .quantum_apex_autonomous_v19 import (
+    LindbladDissipativeCoolingQAM as LindbladDissipativeCoolingQAM,
+)
+from .quantum_apex_autonomous_v19 import MagnusLieTextEncoderV19 as MagnusLieTextEncoderV19
+from .quantum_apex_autonomous_v19 import (
+    OrthomodularSasakiLogicEngine as OrthomodularSasakiLogicEngine,
+)
+from .quantum_apex_autonomous_v19 import (
+    QuotientQNGRiemannianLearner as QuotientQNGRiemannianLearner,
+)
+from .quantum_apex_autonomous_v19 import (
+    SuperPetzCoTrainableOpticalPipeline as SuperPetzCoTrainableOpticalPipeline,
+)
+from .quantum_battery_superabsorption import QuantumBatteryResult as QuantumBatteryResult
+from .quantum_battery_superabsorption import (
+    QuantumBatterySuperabsorptionEngine as QuantumBatterySuperabsorptionEngine,
+)
+from .quantum_belief_causal import HolographicHyperbolicMERA as HolographicHyperbolicMERA
+from .quantum_belief_causal import HyperbolicKnowledgeResult as HyperbolicKnowledgeResult
+from .quantum_belief_causal import QBPInferenceResult as QBPInferenceResult
+from .quantum_belief_causal import QuantumCausalInferenceResult as QuantumCausalInferenceResult
+from .quantum_belief_causal import (
+    evaluate_quantum_do_calculus_and_ico as evaluate_quantum_do_calculus_and_ico,
+)
+from .quantum_belief_causal import run_loopy_quantum_bp as run_loopy_quantum_bp
+from .quantum_bio_radical_pair import QuantumBioENAQTReport as QuantumBioENAQTReport
+from .quantum_bio_radical_pair import QuantumBioRadicalPairEngine as QuantumBioRadicalPairEngine
+from .quantum_causal_do_calculus import CausalRegimeMetrics as CausalRegimeMetrics
+from .quantum_causal_do_calculus import (
+    QuantumCausalDoCalculusEngine as QuantumCausalDoCalculusEngine,
+)
+from .quantum_causal_do_calculus import QuantumCausalDoResult as QuantumCausalDoResult
+from .quantum_continuum_fusion_v16 import DeepStateCouplingMetrics as DeepStateCouplingMetrics
+from .quantum_continuum_fusion_v16 import SovereignContinuumV16Report as SovereignContinuumV16Report
+from .quantum_continuum_fusion_v16 import (
+    SovereignQuantumContinuumV16 as SovereignQuantumContinuumV16,
+)
+from .quantum_darwinism_truth import ConsensusFilterResult as ConsensusFilterResult
+from .quantum_darwinism_truth import DarwinismConfig as DarwinismConfig
+from .quantum_darwinism_truth import (
+    EinselectedHallucinationFilter as EinselectedHallucinationFilter,
+)
+from .quantum_darwinism_truth import PlateauProfile as PlateauProfile
+from .quantum_darwinism_truth import SpectrumBroadcastChannel as SpectrumBroadcastChannel
+from .quantum_darwinism_truth import build_controlled_rotations as build_controlled_rotations
+from .quantum_darwinism_truth import uhlmann_fidelity_qd as uhlmann_fidelity_qd
+from .quantum_darwinism_truth import von_neumann_entropy_bits as von_neumann_entropy_bits
+from .quantum_error_mitigation_petz_recovery import (
+    PetzBayesianRetrodictionEngine as PetzBayesianRetrodictionEngine,
+)
+from .quantum_error_mitigation_petz_recovery import PetzRecoveryResult as PetzRecoveryResult
+from .quantum_hyper_coupled_continuum_v17 import (
+    HyperCoupledAblationMatrix as HyperCoupledAblationMatrix,
+)
+from .quantum_hyper_coupled_continuum_v17 import (
+    HyperCoupledContinuumV17Report as HyperCoupledContinuumV17Report,
+)
+from .quantum_hyper_coupled_continuum_v17 import (
+    HyperCoupledQuantumContinuumV17 as HyperCoupledQuantumContinuumV17,
+)
+from .quantum_kicked_top_chaos_krylov import QuantumChaosKrylovEngine as QuantumChaosKrylovEngine
+from .quantum_kicked_top_chaos_krylov import QuantumChaosKrylovResult as QuantumChaosKrylovResult
+from .quantum_logic_reasoning import LudersUpdateResult as LudersUpdateResult
+from .quantum_logic_reasoning import QuantumModusPonensResult as QuantumModusPonensResult
+from .quantum_logic_reasoning import QuantumSATResult as QuantumSATResult
+from .quantum_logic_reasoning import build_ksat_hamiltonian_diag as build_ksat_hamiltonian_diag
+from .quantum_logic_reasoning import grover_ksat_solver as grover_ksat_solver
+from .quantum_logic_reasoning import ite_ksat_solver as ite_ksat_solver
+from .quantum_logic_reasoning import jeffrey_quantum_update as jeffrey_quantum_update
+from .quantum_logic_reasoning import luders_belief_update as luders_belief_update
+from .quantum_logic_reasoning import sasaki_hook_projector as sasaki_hook_projector
+from .quantum_logic_reasoning import verify_quantum_modus_ponens as verify_quantum_modus_ponens
+from .quantum_metrology_heisenberg_limit import (
+    QuantumMetrologyHeisenbergEngine as QuantumMetrologyHeisenbergEngine,
+)
+from .quantum_metrology_heisenberg_limit import QuantumMetrologyResult as QuantumMetrologyResult
+from .quantum_omega_closedloop_v21 import (
+    AdaptiveMirroredPetzAndKLSeesaw as AdaptiveMirroredPetzAndKLSeesaw,
+)
+from .quantum_omega_closedloop_v21 import (
+    ClosedLoopQAMDenoisedPipeline as ClosedLoopQAMDenoisedPipeline,
+)
+from .quantum_omega_closedloop_v21 import (
+    ClosedLoopQuantumSSLAndActiveEngine as ClosedLoopQuantumSSLAndActiveEngine,
+)
+from .quantum_omega_closedloop_v21 import OmegaClosedLoopV21Report as OmegaClosedLoopV21Report
+from .quantum_omega_closedloop_v21 import QuantumOmegaClosedLoopV21 as QuantumOmegaClosedLoopV21
+from .quantum_omega_closedloop_v21 import (
+    ZeroForgettingSU8ContinualEngine as ZeroForgettingSU8ContinualEngine,
+)
+from .quantum_reference_frame_cognition import QRFRelativityResult as QRFRelativityResult
+from .quantum_reference_frame_cognition import (
+    QuantumReferenceFrameEngine as QuantumReferenceFrameEngine,
+)
+from .quantum_scar_hilbert_shattering import QuantumScarMemoryEngine as QuantumScarMemoryEngine
+from .quantum_scar_hilbert_shattering import QuantumScarResult as QuantumScarResult
+from .quantum_singular_value_holonomy import GQSPHolonomyReport as GQSPHolonomyReport
+from .quantum_singular_value_holonomy import (
+    QuantumSingularValueHolonomyEngine as QuantumSingularValueHolonomyEngine,
+)
+from .quantum_singularity_autonomous_v20 import BiconvexStiefelBlindQEC as BiconvexStiefelBlindQEC
+from .quantum_singularity_autonomous_v20 import (
+    EntangledSURelationalReasoner as EntangledSURelationalReasoner,
+)
+from .quantum_singularity_autonomous_v20 import ExactAnalyticGQSPBlock as ExactAnalyticGQSPBlock
+from .quantum_singularity_autonomous_v20 import (
+    FullSLDQFIMContinualLearnerV20 as FullSLDQFIMContinualLearnerV20,
+)
+from .quantum_singularity_autonomous_v20 import (
+    MultiscaleMagnusSU4Encoder as MultiscaleMagnusSU4Encoder,
+)
+from .quantum_singularity_autonomous_v20 import (
+    QuantumSelfSupervisedCuriosityEngine as QuantumSelfSupervisedCuriosityEngine,
+)
+from .quantum_singularity_autonomous_v20 import (
+    QuantumSingularityAutonomousV20 as QuantumSingularityAutonomousV20,
+)
+from .quantum_singularity_autonomous_v20 import SingularityV20Report as SingularityV20Report
+from .quantum_singularity_autonomous_v20 import (
+    UnconditionalMultiBasinQAM as UnconditionalMultiBasinQAM,
+)
+from .quantum_sovereign_intelligence_v18 import (
+    NonCommutativeQuantumTextEncoder as NonCommutativeQuantumTextEncoder,
+)
+from .quantum_sovereign_intelligence_v18 import (
+    PureQuantumIntelligenceV18 as PureQuantumIntelligenceV18,
+)
+from .quantum_sovereign_intelligence_v18 import (
+    RiemannianSemanticHamiltonianLearner as RiemannianSemanticHamiltonianLearner,
+)
+from .quantum_sovereign_intelligence_v18 import (
+    SovereignIntelligenceV18Report as SovereignIntelligenceV18Report,
+)
+from .quantum_sovereign_intelligence_v18 import StiefelCPTPMemoryChannel as StiefelCPTPMemoryChannel
+from .quantum_sovereign_intelligence_v18 import (
+    UnbrokenBlindPetzOpticalChannel as UnbrokenBlindPetzOpticalChannel,
+)
+from .quantum_thermodynamic_demon import CatalyticAncillaCooler as CatalyticAncillaCooler
+from .quantum_thermodynamic_demon import DemonRoutingResult as DemonRoutingResult
+from .quantum_thermodynamic_demon import ErgotropyResult as ErgotropyResult
+from .quantum_thermodynamic_demon import FluctuationTheoremReport as FluctuationTheoremReport
+from .quantum_thermodynamic_demon import LandauerAuditReport as LandauerAuditReport
+from .quantum_thermodynamic_demon import QuantumErgotropyEngine as QuantumErgotropyEngine
+from .quantum_thermodynamic_demon import (
+    QuantumThermodynamicDemonRouter as QuantumThermodynamicDemonRouter,
+)
+from .quantum_thermodynamic_demon import gibbs_state as gibbs_state
+from .quantum_thermodynamic_demon import (
+    quantum_relative_entropy_nats as quantum_relative_entropy_nats,
+)
+from .quantum_thermodynamic_demon import trace_distance_td as trace_distance_td
+from .quantum_thermodynamic_demon import verify_jarzynski_crooks_tpm as verify_jarzynski_crooks_tpm
+from .quantum_thermodynamic_demon import von_neumann_entropy_nats as von_neumann_entropy_nats
+from .quantum_walk_qudit import CTQWMultiHopReasoner as CTQWMultiHopReasoner
+from .quantum_walk_qudit import CTQWReasoningResult as CTQWReasoningResult
+from .quantum_walk_qudit import QuditEntangledSlotDecoder as QuditEntangledSlotDecoder
+from .quantum_walk_qudit import QuditSlotDecodeResult as QuditSlotDecodeResult
+from .quantum_zeno_steering import QuantumZenoSteeringEngine as QuantumZenoSteeringEngine
+from .quantum_zeno_steering import ZenoSteeringReport as ZenoSteeringReport
+from .scar_dtc_equivariant import DTCSubharmonicResult as DTCSubharmonicResult
+from .scar_dtc_equivariant import FloquetDTCReservoir as FloquetDTCReservoir
+from .scar_dtc_equivariant import GaugeEquivarianceResult as GaugeEquivarianceResult
+from .scar_dtc_equivariant import PXPQuantumScarMemory as PXPQuantumScarMemory
+from .scar_dtc_equivariant import PXPScarRevivalResult as PXPScarRevivalResult
+from .scar_dtc_equivariant import audit_z2_gauge_equivariance as audit_z2_gauge_equivariance
+from .scar_dtc_equivariant import build_pxp_hamiltonian as build_pxp_hamiltonian
+from .scar_dtc_equivariant import compute_exact_dla_dim as compute_exact_dla_dim
+from .scar_dtc_equivariant import permutation_matrix as permutation_matrix
+from .scar_dtc_equivariant import (
+    project_gauge_invariant_generator as project_gauge_invariant_generator,
+)
+from .scar_dtc_equivariant import su2_swap_generator as su2_swap_generator
+from .scar_dtc_equivariant import twirl_finite_group as twirl_finite_group
+from .scar_dtc_equivariant import z2_gauss_law_operators as z2_gauss_law_operators
+from .shadows_mitigation import (
+    calibrate_robust_shadow_eigenvalues as calibrate_robust_shadow_eigenvalues,
+)
+from .shadows_mitigation import composite_noise_kraus as composite_noise_kraus
+from .shadows_mitigation import factorized_povm_rem as factorized_povm_rem
+from .shadows_mitigation import project_probability_simplex as project_probability_simplex
+from .shadows_mitigation import robust_classical_shadows_mom as robust_classical_shadows_mom
+from .shadows_mitigation import zne_extrapolate as zne_extrapolate
+from .topological_semantic_braiding import JONES_T as JONES_T
+from .topological_semantic_braiding import KAUFFMAN_A as KAUFFMAN_A
+from .topological_semantic_braiding import PHI as PHI
+from .topological_semantic_braiding import BraidToken as BraidToken
+from .topological_semantic_braiding import FibonacciFusionSpace as FibonacciFusionSpace
+from .topological_semantic_braiding import FusionParseResult as FusionParseResult
+from .topological_semantic_braiding import TopologicalNoiseAnalyzer as TopologicalNoiseAnalyzer
+from .topological_semantic_braiding import YangBaxterSemanticParser as YangBaxterSemanticParser
+from .traversable_wormhole_syk import TraversableWormholeReport as TraversableWormholeReport
+from .traversable_wormhole_syk import TraversableWormholeSYKEngine as TraversableWormholeSYKEngine
+from .two_state_weak_value import TwoStateWeakValueEngine as TwoStateWeakValueEngine
+from .two_state_weak_value import TwoStateWeakValueReport as TwoStateWeakValueReport
+from .unified_singularity import FusedBrainInferenceResult as FusedBrainInferenceResult
+from .unified_singularity import PetzSelfHealResult as PetzSelfHealResult
+from .unified_singularity import QuantumStatePacket as QuantumStatePacket
+from .unified_singularity import SingularityAblationRow as SingularityAblationRow
+from .unified_singularity import SphericalBuresResult as SphericalBuresResult
+from .unified_singularity import StiefelKrausCompressionResult as StiefelKrausCompressionResult
+from .unified_singularity import UnifiedFusedQuantumBrain as UnifiedFusedQuantumBrain
+from .unified_singularity import cached_sld_qfim as cached_sld_qfim
+from .unified_singularity import encode_unicode_to_packet as encode_unicode_to_packet
+from .unified_singularity import fused_kraus_compress_stiefel as fused_kraus_compress_stiefel
+from .unified_singularity import petz_self_heal as petz_self_heal
+from .unified_singularity import spectral_qsp_activate as spectral_qsp_activate
+from .unified_singularity import spherical_bures_geodesic as spherical_bures_geodesic
+from .zero_shot_barycenter_qirm import BuresBarycenterResult as BuresBarycenterResult
+from .zero_shot_barycenter_qirm import QIRMResult as QIRMResult
+from .zero_shot_barycenter_qirm import build_su2_commutant_basis as build_su2_commutant_basis
+from .zero_shot_barycenter_qirm import bures_wasserstein_barycenter as bures_wasserstein_barycenter
+from .zero_shot_barycenter_qirm import fit_quantum_irm as fit_quantum_irm
+from .zero_shot_barycenter_qirm import twirl_equivariant_povm as twirl_equivariant_povm
+from .zx_mbqc import GraphLikeZXSimplifier as GraphLikeZXSimplifier
+from .zx_mbqc import MBQCGFlowResult as MBQCGFlowResult
+from .zx_mbqc import PauliGadgetFusionResult as PauliGadgetFusionResult
+from .zx_mbqc import ZXSimplificationResult as ZXSimplificationResult
+from .zx_mbqc import adaptive_angles_from_gflow as adaptive_angles_from_gflow
+from .zx_mbqc import find_xy_gflow as find_xy_gflow
+from .zx_mbqc import type_ii_fusion_project as type_ii_fusion_project

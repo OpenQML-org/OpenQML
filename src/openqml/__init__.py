@@ -1,4 +1,4 @@
-"""Quantum-classical learning, finance and circuit tools from one lazy namespace."""
+"""Quantum AI, hybrid machine learning, finance, and circuit tools."""
 
 from ._compat import install_aliases as _install_aliases
 from ._exports import EXPORTS as _EXPORTS

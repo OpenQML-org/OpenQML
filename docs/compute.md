@@ -4,6 +4,8 @@
 linear solves, and memory checks. It uses the underlying NumPy, PyTorch, or JAX
 operations so tensors stay on their device and retain gradients.
 
+![Available representations for circuit simulation and readout: statevectors, density matrices, matrix product states, and selected observables or wires](images/execution-paths.png)
+
 | Workload | Shared services |
 | --- | --- |
 | Statevectors, density matrices and quantum channels | Native arrays, local GEMMs, finite domain checks, memory ceiling |
@@ -12,6 +14,10 @@ operations so tensors stay on their device and retain gradients.
 | Financial risk, allocation and pricing | Native factor contractions, linear solves, scaled norms and memory/work admission |
 | Cross-framework programming | Unitary/Kraus checks and the same simulation primitives for numerical verification |
 | Runtime providers | Common workspace options and state, density and expectation validation |
+
+For the NumPy and SciPy state and channel studies, see
+[quantum AI research](quantum-ai.md). The execution paths below cover the circuit
+runtime and framework-native model operations.
 
 ## Circuit construction and execution lowering
 

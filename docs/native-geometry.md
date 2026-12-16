@@ -7,6 +7,11 @@ with one shared sample axis. Set `sample_weights` to give observations
 different weights in the metric. Otherwise, all samples contribute equally.
 Each solve prepares its inputs once and batches state evolution across samples.
 
+Use the native plans below when the output must stay in a PyTorch or JAX tensor
+graph. The [quantum AI research tools](quantum-ai.md#use-individual-components)
+also expose a dense Fisher matrix and subspace utilities for small simulated
+states and continual-learning experiments.
+
 | Method | Result |
 | --- | --- |
 | `native_matvec(bindings, vector, backend="torch")` | Exact real Fubini–Study metric times a vector |

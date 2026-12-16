@@ -1,9 +1,17 @@
 # Portfolio allocation, pricing, and risk
 
 `openqml.finance` provides portfolio allocation, rolling backtests, tail-risk
-estimation, and derivatives pricing. Use the high-level estimators with return
-arrays, or work with individual plans when you need control over the circuit
-and solver.
+estimation, and derivatives pricing. Start with return arrays for allocation and
+risk, or a probability distribution and payoff table for a pricing plan. Use
+the specialized plans to set the circuit, solver, or estimation budget directly.
+
+![Finance workflows showing return and scenario data, allocation and backtesting, tail risk, and payoff pricing](images/finance-flow.png)
+
+| Research task | What to inspect first |
+| --- | --- |
+| Allocate and rebalance | Weights, chosen optimizer, turnover, costs, and post-cost returns |
+| Estimate a loss tail | Confidence level, `var`, `cvar`, and `execution_path` |
+| Price a bounded payoff | Scenario probabilities, discounting inputs, and the estimator's reported work |
 
 ## Portfolio allocation and backtests
 

@@ -1,8 +1,11 @@
 # Getting started with OpenQML
 
-Use OpenQML to add a trainable layer to a model, fit a tabular estimator, or
-work with portfolio returns. The high-level interfaces take feature dimensions,
-arrays, and tensors.
+Start with the layer and estimator interfaces if you have a model or a table of
+features. For portfolio research, start with an array of asset returns. For
+circuit work, use the shared IR or pass a supported SDK circuit to `convert`.
+The quantum AI research APIs work with simulated states, channels, and readouts.
+
+![OpenQML project map linking models, quantum AI, finance, and circuit programming to their package namespaces](images/openqml-map.png)
 
 ## Installation
 
@@ -14,9 +17,17 @@ Use Python 3.10 or later. Choose the installation that matches your workflow.
 | PyTorch layers | `python -m pip install -U 'openqml[torch]'` |
 | JAX layers | `python -m pip install -U 'openqml[jax]'` |
 | Flax layers | `python -m pip install -U 'openqml[flax]'` |
+| Quantum AI research APIs from this checkout | `python -m pip install -e '.[quantum-ai]'` |
 
 Run `python -m openqml doctor` to check your installation. For circuit imports
 and exports, see [cross-framework quantum programming](interoperability.md).
+
+## Explore the quantum AI research APIs
+
+Run `python examples/demo_hqqid_v21_omega_closedloop.py` from the repository
+root to inspect channel fidelity, continual-learning accuracy, active-learning
+metrics, and the associative-memory readout. The script uses NumPy on a CPU.
+[HQ-QID v21 and its report](quantum-ai.md#hq-qid-v21)
 
 ## Use layers in PyTorch, JAX, Flax, or NumPy
 
@@ -25,6 +36,8 @@ and exports, see [cross-framework quantum programming](interoperability.md).
 dimension. Both can evaluate NumPy arrays directly. Their `.to_torch()`,
 `.as_jax()`, and `.as_flax()` methods return the corresponding framework
 interfaces.
+
+![Model features pass through a hybrid layer to a model output, with gradients returned through the framework training step](images/hybrid-training.png)
 
 ### PyTorch (`nn.Sequential`)
 

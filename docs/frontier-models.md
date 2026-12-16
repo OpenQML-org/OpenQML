@@ -2,7 +2,11 @@
 
 Use `HybridArchitecture` to build recurrent networks or models that generate
 probability distributions over discrete outputs. The same architecture
-constructors support PyTorch, JAX, and Flax.
+constructors support PyTorch, JAX, and Flax. Choose a recurrent model when you
+need to carry the state between steps, or a conditional generator when a
+single feature vector should determine a distribution over outputs. For
+standalone encoding and measurement on simulated states, see
+[quantum AI research](quantum-ai.md#use-individual-components).
 
 | Model | Entry point | Quantum computation |
 | --- | --- | --- |

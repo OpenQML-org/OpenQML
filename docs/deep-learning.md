@@ -1,9 +1,14 @@
 # Deep learning with OpenQML
 
 Start with `QuantumLinear` or `QuantumResidualBlock` to add a layer to an
-existing PyTorch, JAX, or Flax model. Use `HybridArchitecture` when you want
-OpenQML to assemble the network. For optimizers and training loops, see the
-[hybrid training guide](hybrid-training.md).
+existing model. Give the layer its input and output dimensions, then select
+the interface for the framework tensors you already use. `HybridArchitecture`
+builds larger networks with convolution, attention, graph message passing, or
+memory. See the [hybrid training guide](hybrid-training.md) for gradients and
+optimizers, or the [quantum AI guide](quantum-ai.md) for experiments on states
+and channels.
+
+![Training a hybrid model with framework inputs, a trainable OpenQML layer, model outputs, and gradient feedback through the optimizer](images/hybrid-training.png)
 
 ## Neural network layers
 

@@ -1,10 +1,11 @@
 # Models and estimators
 
-OpenQML offers two ways to work with models. The high-level layers and estimators
-take NumPy arrays or connect to an existing framework model. `HybridArchitecture`
-lets you configure an entire network, including convolution, attention, and graph
-message passing. See [hybrid training](hybrid-training.md) for training and
-checkpointing.
+Use the high-level layers or estimators when you already have arrays or a
+framework model. Use `HybridArchitecture` to configure a network with
+convolution, attention, or graph message passing. Read the
+[hybrid training guide](hybrid-training.md) for gradient behavior, or the
+[quantum AI guide](quantum-ai.md) for component APIs that accept simulated
+statevectors and density matrices.
 
 ## High-level layers and estimators
 

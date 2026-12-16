@@ -123,7 +123,9 @@ def _parse_csv_ints(raw: str, name: str) -> tuple[int, ...]:
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="openqml",
-        description="OpenQML: hybrid ML, quantitative finance, and circuit runtime toolkit.",
+        description=(
+            "Quantum AI research, hybrid ML, quantitative finance, and circuit conversion."
+        ),
     )
     parser.add_argument("-V", "--version", action="version", version=f"openqml {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
