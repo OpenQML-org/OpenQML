@@ -6,7 +6,9 @@ can represent a noisy state. A matrix-product state can reduce storage for
 suitable circuits. Request selected readouts when you only need marginals or
 expectations. Use `python -m openqml doctor` to inspect the local environment.
 
-![Runtime options for dense states, density matrices, matrix-product states, and selected readouts](images/execution-paths.png)
+![Analytic complex128 storage bounds for dense statevectors and density matrices](images/execution-paths.png)
+
+![Schmidt spectrum calculated from an exact eight-qubit state split into two four-qubit registers](images/tensor-network.png)
 
 For the CPU-based NumPy and SciPy studies, see [quantum AI research](quantum-ai.md).
 

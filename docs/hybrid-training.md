@@ -8,7 +8,7 @@ before tuning truncation bounds or configuring external circuit submissions.
 The [quantum AI research guide](quantum-ai.md) covers the stand-alone state and
 channel studies.
 
-![Hybrid training loop showing gradient feedback from the framework optimizer to the OpenQML layer](images/hybrid-training.png)
+![PyTorch loss recorded during 69 optimizer steps on a model with a hybrid residual block](images/hybrid-training.png)
 
 ## Truncation bounds on decisions and weight gradients
 

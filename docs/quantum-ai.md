@@ -30,7 +30,7 @@ on `engine.petz_kl`, `engine.qcl_su8`, `engine.ssl_active`, or `engine.qam_oov`.
 The studies construct their own input data. A call to the full suite returns
 one report with the measurements from all four. [Source](../src/openqml/quantum_ai/quantum_omega_closedloop_v21.py)
 
-![Four HQ-QID v21 studies feeding one report: channel recovery, continual learning, transfer and active learning, and associative memory and subword readout](images/quantum-ai-v21.png)
+![Metrics calculated by the four HQ-QID v21 simulation studies at seed 21](images/quantum-ai-v21.png)
 
 | Study | Inputs and numerical method | Report fields to inspect |
 | --- | --- | --- |
@@ -56,6 +56,10 @@ sequence. A negative value records loss on those tasks. The reported accuracies
 and fidelities describe the specified channel, state ensemble, noise and data
 for the study. The code evaluates these on classical hardware.
 
+![Bosonic Knill–Laflamme residual before and after updating the code and recovery](images/quantum-channel.png)
+
+![Few-shot transfer accuracy and the accuracy after five labels in the separate active-learning study](images/quantum-transfer.png)
+
 ## Mathematical interfaces
 
 Kraus operators $K_i$ evolve a density matrix as
@@ -75,6 +79,11 @@ The Born readout evaluates $p_k = \operatorname{Tr}(E_k\rho')$ for measurement
 operators $E_k$. In the v21 numerical study, classical selection is used to
 score class predictions after measurement. The subword study uses nearest
 class prototypes and reports the state change when token order is reversed.
+
+![Magnitudes of both SU(4) density matrices produced by swapping the order of the same two words](images/quantum-state-encoding.png)
+
+The matrix plot displays the magnitudes of its entries. The reported distance
+uses the full complex density matrices, including their phases.
 
 ## Use individual components
 

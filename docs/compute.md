@@ -4,7 +4,7 @@
 linear solves, and memory checks. It uses the underlying NumPy, PyTorch, or JAX
 operations so tensors stay on their device and retain gradients.
 
-![Available representations for circuit simulation and readout: statevectors, density matrices, matrix product states, and selected observables or wires](images/execution-paths.png)
+![Storage lower bounds for complex128 statevectors and density matrices before working buffers](images/execution-paths.png)
 
 | Workload | Shared services |
 | --- | --- |

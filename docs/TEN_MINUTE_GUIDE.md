@@ -37,7 +37,7 @@ dimension. Both can evaluate NumPy arrays directly. Their `.to_torch()`,
 `.as_jax()`, and `.as_flax()` methods return the corresponding framework
 interfaces.
 
-![Model features pass through a hybrid layer to a model output, with gradients returned through the framework training step](images/hybrid-training.png)
+![Training error from a PyTorch model that uses an OpenQML residual block](images/hybrid-training.png)
 
 ### PyTorch (`nn.Sequential`)
 

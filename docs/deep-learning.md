@@ -8,7 +8,13 @@ memory. See the [hybrid training guide](hybrid-training.md) for gradients and
 optimizers, or the [quantum AI guide](quantum-ai.md) for experiments on states
 and channels.
 
-![Training a hybrid model with framework inputs, a trainable OpenQML layer, model outputs, and gradient feedback through the optimizer](images/hybrid-training.png)
+![Mean squared training loss from a PyTorch model with an OpenQML residual block](images/hybrid-training.png)
+
+The model uses a 3-to-4 input layer, `QuantumResidualBlock(4)` and a 4-to-1
+output layer. It was trained with Adam on 112 synthetic samples and evaluated
+on 32 held-out inputs.
+
+![Predicted and target values on the 32 held-out synthetic inputs](images/hybrid-readout.png)
 
 ## Neural network layers
 
