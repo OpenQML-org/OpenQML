@@ -30,8 +30,6 @@ on `engine.petz_kl`, `engine.qcl_su8`, `engine.ssl_active`, or `engine.qam_oov`.
 The studies construct their own input data. A call to the full suite returns
 one report with the measurements from all four. [Source](../src/openqml/quantum_ai/quantum_omega_closedloop_v21.py)
 
-![Metrics calculated by the four HQ-QID v21 simulation studies at seed 21](images/quantum-ai-v21.png)
-
 | Study | Inputs and numerical method | Report fields to inspect |
 | --- | --- | --- |
 | Channel recovery | A two-qubit channel combines coherent drift, biased amplitude damping, and dephasing, with a fixed prior for fitting a rotated Petz map. The solver projects stacked recovery operators with a polar decomposition. A separate bosonic photon-loss model alternates recovery and code isometry updates in an 11-level truncated Fock space. | `blind_polar_petz_fid` for mean fidelity on separately sampled input states, `bosonic_kl_after` for the Knill–Laflamme residual, and `bosonic_cptp_err` for trace preservation. |
@@ -56,10 +54,6 @@ sequence. A negative value records loss on those tasks. The reported accuracies
 and fidelities describe the specified channel, state ensemble, noise and data
 for the study. The code evaluates these on classical hardware.
 
-![Bosonic Knill–Laflamme residual before and after updating the code and recovery](images/quantum-channel.png)
-
-![Few-shot transfer accuracy and the accuracy after five labels in the separate active-learning study](images/quantum-transfer.png)
-
 ## Mathematical interfaces
 
 Kraus operators $K_i$ evolve a density matrix as
@@ -80,10 +74,8 @@ operators $E_k$. In the v21 numerical study, classical selection is used to
 score class predictions after measurement. The subword study uses nearest
 class prototypes and reports the state change when token order is reversed.
 
-![Magnitudes of both SU(4) density matrices produced by swapping the order of the same two words](images/quantum-state-encoding.png)
-
-The matrix plot displays the magnitudes of its entries. The reported distance
-uses the full complex density matrices, including their phases.
+The distance between token orderings uses the complete complex density
+matrices, including their phases.
 
 ## Use individual components
 

@@ -5,8 +5,6 @@ estimation, and derivatives pricing. Start with return arrays for allocation and
 risk, or a probability distribution and payoff table for a pricing plan. Use
 the specialized plans to set the circuit, solver, or estimation budget directly.
 
-![OpenQML allocation of six synthetic assets under a 36 percent weight cap](images/finance-flow.png)
-
 | Research task | What to inspect first |
 | --- | --- |
 | Allocate and rebalance | Weights, chosen optimizer, turnover, costs, and post-cost returns |
@@ -28,8 +26,6 @@ returns between rebalances. Use `transaction_cost_bps` and `slippage_bps` to
 set trading costs. For a single cardinality-constrained solve, call
 `optimize_cardinality_portfolio`.
 
-![Rolling net portfolio value on the six-asset synthetic example](images/portfolio-backtest.png)
-
 ## Tail risk and pricing
 
 - `QuantRiskEstimator` defaults to `method="classical"`. The
@@ -46,10 +42,6 @@ set trading costs. For a single cardinality-constrained solve, call
   payoff or `.classical_value(probabilities)` when scenario probabilities are
   already available. IQAE query counts describe the work of the estimator.
   Oracle preparation and device runtime depend on the encoding and backend.
-
-![Simulated portfolio losses with markers for estimated 95 percent VaR and CVaR](images/financial-risk.png)
-
-![Four bounded scenario payoffs and the discounted estimate from a circuit simulated by the NumPy backend](images/finance-payoff.png)
 
 ## Finance modules
 

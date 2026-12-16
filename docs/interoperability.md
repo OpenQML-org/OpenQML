@@ -7,10 +7,6 @@ exporting it. The intermediate representation records gates, parameters,
 measurements, and supported classical control so that compatibility can be
 checked against each target's capabilities.
 
-![The three-qubit OpenQML circuit used in an OpenQASM 3 round-trip example](images/circuit-conversion.png)
-
-![Exact basis probabilities of the source circuit and the circuit imported from OpenQASM 3](images/conversion-probabilities.png)
-
 | Integration | Installation |
 | --- | --- |
 | Qiskit | `python -m pip install 'openqml[qiskit]'` |

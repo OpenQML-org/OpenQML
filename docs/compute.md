@@ -4,8 +4,6 @@
 linear solves, and memory checks. It uses the underlying NumPy, PyTorch, or JAX
 operations so tensors stay on their device and retain gradients.
 
-![Storage lower bounds for complex128 statevectors and density matrices before working buffers](images/execution-paths.png)
-
 | Workload | Shared services |
 | --- | --- |
 | Statevectors, density matrices and quantum channels | Native arrays, local GEMMs, finite domain checks, memory ceiling |

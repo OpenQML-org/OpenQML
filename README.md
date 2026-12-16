@@ -9,8 +9,6 @@ between quantum SDKs. The higher-level interfaces take NumPy arrays and
 framework tensors. Circuit builders and execution plans are available when you
 need control over individual gates, observables, or backends.
 
-![Map of OpenQML showing hybrid machine learning, quantum AI research, quantitative finance, circuit conversion, and the circuit execution layer](https://raw.githubusercontent.com/OpenQML-org/OpenQML/main/docs/images/openqml-map.png)
-
 ## What you can do
 
 ### Quantum AI
@@ -20,8 +18,6 @@ or evaluate learning and readout techniques on a CPU. HQ-QID v21 runs four
 studies and reports fidelity, accuracy, and numerical error for the stated
 simulation inputs. [Quantum AI guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md)
 
-![Density matrices calculated by the HQ-QID v21 encoder for the phrases quantum finance and finance quantum](https://raw.githubusercontent.com/OpenQML-org/OpenQML/main/docs/images/quantum-state-encoding.png)
-
 ### Quantum–classical hybrid AI
 
 Use `QuantumLinear` or `QuantumResidualBlock` in your PyTorch, JAX, or Flax
@@ -29,8 +25,6 @@ model. Keep the framework's tensors, loss, and optimizer. For tabular data,
 `QuantumClassifier`, `QuantumRegressor`, and `QuantumFeatureMap` offer NumPy
 interfaces. `HybridArchitecture` builds convolutional, attention, graph, and
 stateful models when you want to work at the network level. [Hybrid model guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/deep-learning.md) · [Training and gradients](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md)
-
-![Training loss recorded from a PyTorch model with an OpenQML quantum residual block](https://raw.githubusercontent.com/OpenQML-org/OpenQML/main/docs/images/hybrid-training.png)
 
 ### Quantum–classical quantitative finance
 
@@ -41,8 +35,6 @@ circuit-based algorithms such as QAOA for fixed-cardinality allocation and
 iterative quantum amplitude estimation for risk or pricing. Result objects
 expose the method or execution path where applicable. [Finance guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md)
 
-![Portfolio weights computed by OpenQML on six simulated assets subject to a 36 percent cap](https://raw.githubusercontent.com/OpenQML-org/OpenQML/main/docs/images/finance-flow.png)
-
 ### Cross-framework quantum programming
 
 Convert supported circuits between OpenQML, Qiskit, PennyLane, Cirq, and
@@ -50,8 +42,6 @@ OpenQASM through a shared intermediate representation. `diagnose` checks
 which gates, measurements, and control-flow constructs a target can represent.
 `convert` returns the native target object or text. Use `plan_conversion` to
 reuse an imported circuit across parameter values. [Circuit conversion guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md)
-
-![Three-qubit circuit exported from OpenQML to OpenQASM 3](https://raw.githubusercontent.com/OpenQML-org/OpenQML/main/docs/images/circuit-conversion.png)
 
 ### Circuit simulation and runtime
 

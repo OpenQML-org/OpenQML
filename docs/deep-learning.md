@@ -8,14 +8,6 @@ memory. See the [hybrid training guide](hybrid-training.md) for gradients and
 optimizers, or the [quantum AI guide](quantum-ai.md) for experiments on states
 and channels.
 
-![Mean squared training loss from a PyTorch model with an OpenQML residual block](images/hybrid-training.png)
-
-The model uses a 3-to-4 input layer, `QuantumResidualBlock(4)` and a 4-to-1
-output layer. It was trained with Adam on 112 synthetic samples and evaluated
-on 32 held-out inputs.
-
-![Predicted and target values on the 32 held-out synthetic inputs](images/hybrid-readout.png)
-
 ## Neural network layers
 
 ### Capacity presets
@@ -109,18 +101,11 @@ and parameter names.
 
 Each hybrid block has two pre-normalized, gated residual branches:
 
-```mermaid
-flowchart TD
-    X[Features] --> N[RMS normalization]
-    N --> P[Window / token / edge projection]
-    P --> Q[Quantum branches]
-    Q --> D[Convolution / attention / aggregation]
-    D --> A[Gated residual]
-    X --> A
-    A --> F[Normalized SwiGLU branch]
-    F --> Y[Gated residual]
-    A --> Y
-```
+1. Apply RMS normalization to the input features and project the windows,
+   tokens, or edges that feed the quantum branches. Combine their outputs with
+   convolution, attention, or aggregation and add a gated update to the input.
+2. Normalize the resulting features, pass them through SwiGLU, and add a second
+   gated residual update.
 
 A stem maps input features to a fixed hidden width; the final readout maps that
 width to logits or task features. Leading batch/token dimensions are preserved.

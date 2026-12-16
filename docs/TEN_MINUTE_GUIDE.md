@@ -5,8 +5,6 @@ features. For portfolio research, start with an array of asset returns. For
 circuit work, use the shared IR or pass a supported SDK circuit to `convert`.
 The quantum AI research APIs work with simulated states, channels, and readouts.
 
-![OpenQML project map linking models, quantum AI, finance, and circuit programming to their package namespaces](images/openqml-map.png)
-
 ## Installation
 
 Use Python 3.10 or later. Choose the installation that matches your workflow.
@@ -36,8 +34,6 @@ metrics, and the associative-memory readout. The script uses NumPy on a CPU.
 dimension. Both can evaluate NumPy arrays directly. Their `.to_torch()`,
 `.as_jax()`, and `.as_flax()` methods return the corresponding framework
 interfaces.
-
-![Training error from a PyTorch model that uses an OpenQML residual block](images/hybrid-training.png)
 
 ### PyTorch (`nn.Sequential`)
 
