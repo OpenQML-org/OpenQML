@@ -6,7 +6,8 @@
 matrices, quantum channels, and measurements. Use its component APIs to encode
 text, construct a readout, align ensembles of quantum states, or study recovery
 from a noise channel. HQ-QID v21 runs four simulation studies and collects their
-metrics. The studies run on a CPU with NumPy. Other components also use SciPy.
+metrics. The studies support the OpenQML C99 CPU extension, CUDA with Triton,
+and NumPy. Other components also use SciPy.
 
 ## Install and run
 
@@ -48,6 +49,24 @@ print(report.ssl_ood_pretrained_acc, report.active_final_acc)
 print(report.qam_denoised_fid, report.subword_order_dist)
 ```
 
+Pass `backend="cuda"` to run the dense kernels on your current NVIDIA device.
+Install the GPU dependencies with `python -m pip install 'openqml[quantum-ai,gpu]'`.
+This path requires an SM80 or newer NVIDIA GPU and Triton 3.4 or later.
+
+The default `backend="auto"` uses the OpenQML C99 extension when present and
+NumPy on portable wheels. Use `backend="cpu"` to require the extension or
+`backend="numpy"` to select the portable path explicitly. The individual study
+constructors accept the same option. The `backend` property reports which
+backend is selected.
+
+The native kernels multiply the matrices used for Kraus channels, Stiefel polar
+updates, Bures–Wasserstein barycenters, and SU(4) encoding, and assemble the
+overlap matrices for SLD-QFIM and active learning. CUDA keeps these batches on
+the device and uses the CUDA linear algebra library for eigendecompositions and
+SVD. The CPU path uses NumPy's linear algebra for those decompositions. The
+seeded data generation and SU(8) training sweeps run on the host. Both paths use
+double precision.
+
 Accuracy fields are fractions. Backward transfer averages the change in earlier
 task accuracy between the point when each task was learned and the end of the
 sequence. A negative value records loss on those tasks. The reported accuracies
@@ -62,6 +81,8 @@ $\lVert\sum_i K_i^\dagger K_i - I\rVert_F$. The bosonic code also measures how
 far the operators $V^\dagger K_i^\dagger K_j V$ deviate from scalar multiples of
 the logical identity for the first three loss operators in the truncated model.
 The code isometry $V$ is projected so that $V^\dagger V$ stays close to identity.
+The recovery update uses a small proximal term anchored to the previous
+isometry to stabilize directions with zero singular values.
 
 For the continual-learning update, an eigenvalue $\lambda_i$ of the accumulated
 Fisher matrix receives a weight $\gamma/(\lambda_i+\gamma)$. This reduces the

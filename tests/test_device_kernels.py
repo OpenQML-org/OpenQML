@@ -393,6 +393,37 @@ def test_wide_diagonal_run_preserves_native_gradients(precision):
                 pytest.fail("Numerical results differ.")
 
 
+def test_quantum_ai_small_complex_matmul_handles_strided_rectangular_batches():
+    torch, device = _runtime()
+    from openqml.sim._triton_kernels import launch_small_complex_matmul
+
+    left = torch.randn(4, 11, 12, device=device, dtype=torch.complex128).mH
+    right = torch.randn(1, 11, 8, device=device, dtype=torch.complex128).conj()
+    torch.testing.assert_close(
+        launch_small_complex_matmul(left, right), left @ right, atol=1e-12, rtol=0
+    )
+
+
+def test_quantum_ai_closed_loop_on_physical_cuda():
+    torch, device = _runtime()
+    if device != "cuda":
+        pytest.skip("The full HQ-QID study requires a physical CUDA device.")
+    from dataclasses import astuple
+
+    import numpy as np
+
+    from openqml.quantum_ai import QuantumOmegaClosedLoopV21
+
+    engine = QuantumOmegaClosedLoopV21(backend="cuda")
+    assert engine.backend == "cuda"
+    assert engine.petz_kl._kernels.eye(2).device.index == torch.cuda.current_device()
+    expected = QuantumOmegaClosedLoopV21(backend="numpy").run_full_closedloop_benchmark()
+    actual = engine.run_full_closedloop_benchmark()
+    np.testing.assert_allclose(astuple(actual), astuple(expected), atol=2e-6, rtol=0.0)
+    assert actual.bosonic_cptp_err < 1e-12
+    assert actual.bosonic_stiefel_err < 1e-12
+
+
 @pytest.mark.parametrize("precision", ["fp32", "fp64"])
 def test_offline_cuda_codegen(precision):
     pytest.importorskip("torch")
@@ -410,6 +441,8 @@ def test_offline_cuda_codegen(precision):
         _mps_heff_stage4_kernel,
         _mps_transfer_right_step_kernel,
         _pauli_pair,
+        _small_complex_matmul,
+        _state_overlap_gram_kernel,
     )
     from openqml.sim._triton_phase import _diagonal_run
 
@@ -424,6 +457,26 @@ def test_offline_cuda_codegen(precision):
             pytest.fail("Unexpected result.")
 
     if precision == "fp64":
+        compile_kernel(
+            _small_complex_matmul,
+            {
+                "M": 12,
+                "K": 11,
+                "N": 8,
+                "LS": (132, 1, 12),
+                "RS": (0, 8, 1),
+                "LEFT_CONJ": True,
+                "RIGHT_CONJ": False,
+                "BLOCK": 64,
+            },
+            {"left": "*fp64", "right": "*fp64", "out": "*fp64", "count": "i32"},
+        )
+        compile_kernel(
+            _state_overlap_gram_kernel,
+            {"BLOCK": 256},
+            {"states_ptr": "*fp64", "out_ptr": "*fp64", "batch": "i32", "dim": "i32"},
+            num_warps=4,
+        )
         compile_kernel(
             _csr_complex_spmv_kernel,
             {"BLOCK": 32},

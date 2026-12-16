@@ -10553,7 +10553,74 @@ cleanup:
     return result;
 }
 
+static PyObject *small_complex_matmul(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *left_obj, *right_obj, *out_obj, *result = NULL;
+    Py_buffer left = {0}, right = {0}, out = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    int trusted = 0, finite = 1;
+
+    if (!PyArg_ParseTuple(args, "OOO|p", &left_obj, &right_obj, &out_obj, &trusted)) {
+        return NULL;
+    }
+    if (PyObject_GetBuffer(left_obj, &left, flags) ||
+        PyObject_GetBuffer(right_obj, &right, flags) ||
+        PyObject_GetBuffer(out_obj, &out, flags | PyBUF_WRITABLE)) {
+        goto cleanup;
+    }
+    if (!is_complex128(&left) || !is_complex128(&right) || !is_complex128(&out) ||
+        left.ndim != 3 || right.ndim != 3 || out.ndim != 3 ||
+        (left.shape[0] != 1 && left.shape[0] != out.shape[0]) ||
+        (right.shape[0] != 1 && right.shape[0] != out.shape[0]) ||
+        left.shape[1] != out.shape[1] || left.shape[2] != right.shape[1] ||
+        right.shape[2] != out.shape[2] || overlap(&left, &out) || overlap(&right, &out)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "small_complex_matmul requires distinct complex128 (batch, rows, cols) buffers with matching shapes.");
+        goto cleanup;
+    }
+    const size_t batch = (size_t)out.shape[0], m = (size_t)out.shape[1];
+    const size_t n = (size_t)out.shape[2], k = (size_t)left.shape[2];
+    const size_t step_left = left.shape[0] == 1 ? 0 : m * k;
+    const size_t step_right = right.shape[0] == 1 ? 0 : k * n;
+
+    Py_BEGIN_ALLOW_THREADS
+    if (!trusted) {
+        finite = finite_buffer(&left) && finite_buffer(&right);
+    }
+    if (finite && batch != 0 && m != 0 && n != 0) {
+        memset(out.buf, 0, (size_t)out.len);
+        for (size_t b = 0; b < batch; ++b) {
+            for (size_t i = 0; i < m; ++i) {
+                for (size_t q = 0; q < k; ++q) {
+                    const Complex a = load_complex(left.buf, b * step_left + i * k + q);
+                    for (size_t j = 0; j < n; ++j) {
+                        const Complex x = load_complex(right.buf, b * step_right + q * n + j);
+                        const size_t index = (b * m + i) * n + j;
+                        const Complex y = load_complex(out.buf, index);
+                        store_complex(out.buf, index, add(y, multiply(a, x)));
+                    }
+                }
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+    if (!finite) {
+        PyErr_SetString(PyExc_ValueError, "small_complex_matmul inputs must be finite.");
+        goto cleanup;
+    }
+    Py_INCREF(Py_None);
+    result = Py_None;
+cleanup:
+    if (out.obj) PyBuffer_Release(&out);
+    if (right.obj) PyBuffer_Release(&right);
+    if (left.obj) PyBuffer_Release(&left);
+    return result;
+}
+
 static PyMethodDef methods[] = {
+    {"small_complex_matmul", small_complex_matmul, METH_VARARGS,
+     "Multiply batches of small complex128 matrices with an optional shared operand."},
     {"apply_two_qubit_batch", apply_two_qubit_batch, METH_VARARGS,
      "Apply an arbitrary 2-qubit 4x4 gate in-place to finite complex128 buffers."},
     {"apply_four_qubit_batch", apply_four_qubit_batch, METH_VARARGS,

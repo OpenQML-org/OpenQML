@@ -2444,3 +2444,50 @@ def test_v21_omega_closedloop_intelligence():
     assert rep.qam_denoised_fid > rep.qam_raw_fid + 0.50
     assert rep.subword_oov_acc >= 0.95
     assert rep.subword_order_dist > 0.30
+
+
+def test_v21_native_cpu_matches_numpy():
+    from dataclasses import astuple
+
+    pytest.importorskip("openqml.sim._cpu_kernels")
+    native = qai.QuantumOmegaClosedLoopV21(backend="cpu")
+    assert native.backend == "cpu"
+    assert all(
+        study.backend == "cpu"
+        for study in (native.petz_kl, native.qcl_su8, native.ssl_active, native.qam_oov)
+    )
+    expected = qai.QuantumOmegaClosedLoopV21(backend="numpy").run_full_closedloop_benchmark()
+    actual = native.run_full_closedloop_benchmark()
+    np.testing.assert_allclose(astuple(actual), astuple(expected), atol=2e-8, rtol=0.0)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpu"])
+def test_v21_rank_deficient_rectangular_petz_is_trace_preserving(backend):
+    if backend == "cpu":
+        pytest.importorskip("openqml.sim._cpu_kernels")
+    # Isometry from C² into C⁵, so the recovery requires multiple Kraus
+    # operators for the three orthogonal directions outside the image.
+    channel = [np.eye(5, 2, dtype=np.complex128)]
+    sigma = np.diag([1.0, 0.0])
+    recovery = qai.AdaptiveMirroredPetzAndKLSeesaw.rotated_petz_kraus(
+        channel, sigma, backend=backend
+    )
+    np.testing.assert_allclose(
+        sum(r.conj().T @ r for r in recovery), np.eye(5), atol=1e-12, rtol=0.0
+    )
+    state = channel[0] @ sigma @ channel[0].conj().T
+    np.testing.assert_allclose(
+        sum(r @ state @ r.conj().T for r in recovery), sigma, atol=1e-12, rtol=0.0
+    )
+
+
+def test_v21_automatic_backend_uses_numpy_on_portable_install(monkeypatch):
+    from openqml import sim
+    from openqml.errors import BackendError, ValidationError
+
+    monkeypatch.setattr(sim, "_cpu_kernels", None, raising=False)
+    assert qai.QuantumOmegaClosedLoopV21().backend == "numpy"
+    with pytest.raises(BackendError, match="C99"):
+        qai.QuantumOmegaClosedLoopV21(backend="cpu")
+    with pytest.raises(ValidationError, match="backend"):
+        qai.QuantumOmegaClosedLoopV21(backend="unsupported")

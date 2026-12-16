@@ -640,6 +640,87 @@ def launch_contraction(plan, left, right):
 
 
 @triton.jit
+def _small_complex_matmul(
+    left,
+    right,
+    out,
+    count,
+    M: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    LS: tl.constexpr,
+    RS: tl.constexpr,
+    LEFT_CONJ: tl.constexpr,
+    RIGHT_CONJ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    batch = index // (M * N)
+    a = batch * LS[0] + (index // N % M) * LS[1]
+    b = batch * RS[0] + (index % N) * RS[2]
+    valid = index < count
+    real = tl.zeros((BLOCK,), dtype=left.dtype.element_ty)
+    imag = tl.zeros((BLOCK,), dtype=left.dtype.element_ty)
+    for q in tl.static_range(K):
+        l_ptr = left + 2 * (a + q * LS[2])
+        r_ptr = right + 2 * (b + q * RS[1])
+        ar, ai = tl.load(l_ptr, valid, 0.0), tl.load(l_ptr + 1, valid, 0.0)
+        br, bi = tl.load(r_ptr, valid, 0.0), tl.load(r_ptr + 1, valid, 0.0)
+        if LEFT_CONJ:
+            ai = -ai
+        if RIGHT_CONJ:
+            bi = -bi
+        real += ar * br - ai * bi
+        imag += ar * bi + ai * br
+    tl.store(out + 2 * index, real, valid)
+    tl.store(out + 2 * index + 1, imag, valid)
+
+
+def launch_small_complex_matmul(left, right):
+    """Multiply batched small complex matrices with optional batch broadcasting."""
+    if not _TORCH_READY:
+        _ensure_torch()
+    if (
+        left.ndim != 3
+        or right.ndim != 3
+        or left.shape[-1] != right.shape[-2]
+        or left.device != right.device
+        or left.dtype != right.dtype
+        or left.dtype not in (torch.complex64, torch.complex128)
+    ):
+        raise ValueError("Small complex matmul needs compatible (batch, rows, cols) tensors.")
+
+    batch = torch.broadcast_shapes(left.shape[:1], right.shape[:1])
+    m, k = left.shape[-2:]
+    n = right.shape[-1]
+    if not _use_triton_for(left) or not (m and n and 0 < k <= 32):
+        return left @ right
+    out = left.new_empty(batch + (m, n))
+    count, block = out.numel(), 64
+    if count == 0:
+        return out
+    a = left.expand(batch + (m, k)).resolve_neg()
+    b = right.expand(batch + (k, n)).resolve_neg()
+    with torch.cuda.device(left.device) if left.is_cuda else nullcontext():
+        _small_complex_matmul[(triton.cdiv(count, block),)](
+            torch.view_as_real(a.conj() if a.is_conj() else a),
+            torch.view_as_real(b.conj() if b.is_conj() else b),
+            torch.view_as_real(out),
+            count,
+            m,
+            k,
+            n,
+            a.stride(),
+            b.stride(),
+            a.is_conj(),
+            b.is_conj(),
+            block,
+            num_warps=2,
+        )
+    return out
+
+
+@triton.jit
 def _pauli_pair(
     state,
     weight,
