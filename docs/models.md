@@ -1,11 +1,15 @@
 # Models and estimators
 
-Use the high-level layers or estimators when you already have arrays or a
-framework model. Use `HybridArchitecture` to configure a network with
-convolution, attention, or graph message passing. Read the
-[hybrid training guide](hybrid-training.md) for gradient behavior, or the
-[quantum AI guide](quantum-ai.md) for component APIs that accept simulated
-statevectors and density matrices.
+Use a layer to map the last feature axis in an existing model. For a NumPy
+table, fit a classifier or regressor directly on `(rows, features)`, or fit
+`QuantumFeatureMap` to produce embeddings. A fitted classifier exposes
+`classes_` in the same order as its probability columns.
+
+Use `HybridArchitecture` when the task has spatial, temporal, or graph
+structure. Its constructors define how each block consumes features and return
+a specification you can build in PyTorch, JAX, or Flax.
+[Framework training](deep-learning.md) ·
+[Quantum state and measurement components](quantum-ai.md#use-individual-components)
 
 ## High-level layers and estimators
 
@@ -53,10 +57,10 @@ tradeoff, Torch/JAX transforms and QPU submission accounting.
 For KAN, recurrent memory, Born generators, autoregressive sequence models and
 quantum-state diffusion, see [Stateful and generative models](frontier-models.md).
 
-The model families use `HybridArchitecture` and share parameter names, depth
-schedules, and execution planning across PyTorch, JAX, and Flax. Each constructor
-returns an architecture specification. Pass `"torch"`, `"jax"`, or `"flax"`
-to `architecture.build()` to create the model in that framework.
+The model families share parameter names and depth schedules across PyTorch,
+JAX, and Flax. Pass `"torch"`, `"jax"`, or `"flax"` to `architecture.build()`
+to create the framework model. In the shape table, `B` is the batch size,
+`C` is the input feature width, and `D` is the output width.
 
 | Model | Constructor | Input | Default output |
 | --- | --- | --- | --- |

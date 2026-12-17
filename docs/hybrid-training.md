@@ -1,12 +1,18 @@
 # Native hybrid quantum-classical training
 
-Use OpenQML layers inside a PyTorch or Flax model, or call a JAX layer with a
-parameter tree. Train the layer and the rest of the model with your framework's
-optimizer. These interfaces pass readouts into the surrounding model and
-propagate gradients through the supported execution path. Choose a backend
-before tuning truncation bounds or configuring external circuit submissions.
-The [quantum AI research guide](quantum-ai.md) covers the stand-alone state and
-channel studies.
+Use OpenQML layers inside a PyTorch or Flax model, or call a JAX layer with
+its parameter tree. Quantum readouts enter the same loss as the rest of the
+model. On supported local execution paths, the framework propagates
+gradients back through the readouts to both circuit parameters and upstream
+features. The layer's execution path determines the available transforms,
+precision, and memory requirements.
+
+Start with the [layer examples](deep-learning.md#neural-network-layers) to
+build the framework module. For a unitary layer with tensor-network
+truncation, use the class and gradient bounds below when the task needs an
+explicit error tolerance. For an external executor, use the
+[runtime guide](runtime.md#cost-aware-training) to account for shifted
+circuit submissions and the cost of the chosen readouts.
 
 ## Truncation bounds on decisions and weight gradients
 
@@ -68,12 +74,11 @@ fitting preprocessing or selecting a model.
 
 ## Circuit hypernetworks and exact sparse readouts
 
-The architectural basis is [Wang et al., *Circuit hypernetworks for
-quantum-augmented diffusion language models*](https://arxiv.org/html/2609.24657v1),
-a September 2026 preprint. OpenQML independently implements its two-body IQP
-readout family and adapts the residual branch to general feature tensors.
-The implementation combines exact local readouts, native automatic
-differentiation and trainable residual branches over general feature tensors.
+The adapter uses a two-body IQP readout family. A hypernetwork generates
+circuit coordinates per input, and a learned residual branch feeds the
+readouts back into the feature tensor. Local readouts and their gradients use
+the framework's tensor operations.
+[Circuit hypernetworks for quantum-augmented diffusion language models](https://arxiv.org/html/2609.24657v1)
 
 The prepared circuit is
 `C = H^n exp[-i/2 (sum(alpha_q Z_q) + sum(omega_e Z_i Z_j))] H^n`.
@@ -171,13 +176,12 @@ memory; this path does not make arbitrary dense simulation polynomial.
 
 ## Framework and verification boundaries
 
-The modules preserve arbitrary leading batch/token dimensions, parameter device
-placement and native differentiation. IQP readout indices are static device
-buffers in Torch. Low-precision Torch inputs use float32 trigonometric
-evaluation; float64 is retained when requested. JAX float64 initialization
-requires enabled x64. Chunking bounds the visible per-call readout workspace,
-not total process RSS or retained backward activations. Model/optimizer weights
-have their own costs.
+The modules preserve leading batch and token axes, parameter device placement,
+and native differentiation. Torch stores IQP readout indices as static device
+buffers. The trigonometric calculations run in float32 for low-precision Torch
+inputs, and retain float64 when requested. Enable JAX x64 before creating
+float64 parameters. When using chunked readouts, account separately for
+optimizer state, framework allocator reserves, and saved backward activations.
 
 `tests/test_hybrid_training.py` checks small independent dense references,
 gradients/Hessians including zero cosine factors, large structured readouts

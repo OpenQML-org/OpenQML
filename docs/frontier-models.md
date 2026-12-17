@@ -1,12 +1,11 @@
 # Stateful and generative models
 
-Use `HybridArchitecture` to build recurrent networks or models that generate
-probability distributions over discrete outputs. The same architecture
-constructors support PyTorch, JAX, and Flax. Choose a recurrent model when you
-need to carry the state between steps, or a conditional generator when a
-single feature vector should determine a distribution over outputs. For
-standalone encoding and measurement on simulated states, see
-[quantum AI research](quantum-ai.md#use-individual-components).
+A recurrent `HybridArchitecture` reads a sequence of features and carries a
+density matrix between steps. A conditional Born generator maps a feature
+vector to a probability distribution over its visible register. The sequence
+model reads tokens encoded as shifted features and predicts an outcome
+distribution at each position. Build the architecture for PyTorch, JAX, or
+Flax. [Training a hybrid model](deep-learning.md#parameters-and-progressive-training)
 
 | Model | Entry point | Quantum computation |
 | --- | --- | --- |
@@ -15,6 +14,11 @@ standalone encoding and measurement on simulated states, see
 | Conditional Born generator | `HybridArchitecture.generative(input_features, visible_qubits)` | Complete visible-register Born probabilities |
 | Autoregressive sequence model | `HybridArchitecture.language_model(vocab_qubits)` | Dissipative memory and trainable multi-outcome POVM |
 | Quantum-state diffusion | `QuantumDiffusionPlan` and `ChannelLayer` | Depolarizing forward process and shared time-conditioned reverse channel |
+
+For models that consume a density carry, keep the returned state between
+chunks of the same sequence. At the start of an independent sequence, call
+with `state=None`. For standalone encoding or measurement of a state,
+see [Quantum AI components](quantum-ai.md#use-individual-components).
 
 ## Train a sequence model
 
@@ -70,13 +74,12 @@ next_output, state = network(next_features, state=state, return_state=True)
 state = oq.detach_quantum_state(state)  # optional caller-selected BPTT boundary
 ```
 
-Here features have shape `[B,T,8]` on the model device. State maps block names
-to complex `[B,2**m,2**m]` densities. Passing it between chunks preserves
-gradients. Independent batches use `state=None`; models store no hidden carry.
-Padding holds state and emits zeros; resets cut dependence on previous carry.
-Computed states are symmetrized and trace-normalized to remove floating-point
-drift, without eigenvalue projection or rank truncation. Invalid incoming
-densities are rejected rather than repaired.
+Here features have shape `[B, T, 8]` on the model device. The returned state
+maps block names to complex `[B, 2**m, 2**m]` density matrices for `m` memory
+wires. Passing it to the next chunk preserves gradients across chunks.
+Padding holds state and emits zeros. A reset starts from fresh memory.
+The layer validates incoming densities. It uses Hermitian symmetrization
+and trace normalization to remove floating-point drift from computed states.
 
 Each step appends a fresh pure environment, applies a shared SU(4)-based
 input-conditioned circuit, then traces out the environment. Optional gating

@@ -1,16 +1,17 @@
 # Native quantum geometry
 
-`QuantumMetricPlan` computes metric-vector products, damped natural-gradient
-directions, and optional spectral steps on PyTorch or JAX tensors. Use the
-parameter order declared by the plan. Bindings can contain scalars or arrays
-with one shared sample axis. Set `sample_weights` to give observations
-different weights in the metric. Otherwise, all samples contribute equally.
-Each solve prepares its inputs once and batches state evolution across samples.
+Choose a geometry plan that matches the circuit's state. `QuantumMetricPlan`
+uses the Fubini–Study metric for pure states from unitary circuits.
+`quantum_fisher` prepares a `QuantumFisherPlan` for density matrices produced
+by channels, measurements, or resets. Both offer metric-vector products,
+damped natural-gradient directions, and spectral steps on PyTorch or JAX
+tensors.
 
-Use the native plans below when the output must stay in a PyTorch or JAX tensor
-graph. The [quantum AI research tools](quantum-ai.md#use-individual-components)
-also expose a dense Fisher matrix and subspace utilities for small simulated
-states and continual-learning experiments.
+Use the parameter order declared by the plan. Bindings may be scalars or
+arrays with one shared sample axis. Pass `sample_weights` to weight the
+samples in the metric. Each solve prepares its inputs once and batches
+state evolution across samples. For the small, explicit SLD-QFIM used in
+HQ-QID's continual-learning study, see [Quantum AI](quantum-ai.md#hq-qid-v21).
 
 | Method | Result |
 | --- | --- |
@@ -38,12 +39,12 @@ factors contribute additive metrics, including reused and nonlinear parameters.
 This is simulator geometry for unitary pure states; it does not estimate a
 hardware QFIM from finite-shot QPU measurements.
 
-Native tensors retain their device and differentiation graph. NumPy conversion
-is not used for trainable bindings, gradients, metric products or directions.
-The unitary pure-state representation still costs exponential storage in the
-largest connected factor. Admission models conservative primal/JVP/VJP state
-storage for the visible sample batch; compiler buffers, allocator pools, hidden transform
-batch axes and autodiff tapes require separate application budgets.
+With PyTorch and JAX, bindings, gradients, metric products, and directions stay
+on their device and retain the differentiation graph. Pure-state storage
+scales exponentially with the largest connected factor. The workspace estimate
+covers primal, JVP, and VJP states for the visible sample batch. Set separate
+budgets for compiler buffers, allocator pools, hidden transform batch axes,
+and autodiff tapes.
 
 ## Density-state Fisher geometry
 

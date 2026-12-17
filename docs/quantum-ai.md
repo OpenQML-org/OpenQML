@@ -2,76 +2,79 @@
 
 [Python API](api.md#quantum-ai-research-apis)
 
-`openqml.quantum_ai` models learning and inference with statevectors, density
-matrices, quantum channels, and measurements. Use its component APIs to encode
-text, construct a readout, align ensembles of quantum states, or study recovery
-from a noise channel. HQ-QID v21 runs four simulation studies and collects their
-metrics. The studies support the OpenQML C99 CPU extension, CUDA with Triton,
-and NumPy. Other components also use SciPy.
+HQ-QID v21 explores a quantum AI architecture built from statevectors, density
+matrices, quantum channels, and measurements. The studies use these objects
+for error recovery, continual learning, adaptation to new examples, and
+associative memory. OpenQML runs the studies on classical hardware.
+`openqml.quantum_ai` also exports individual components for encoding text,
+building measurements, and aligning or recovering quantum states.
 
 ## Install and run
 
-From a checkout of OpenQML, install the quantum AI extra and run the example.
+Install the published package. HQ-QID backend selection is available starting
+with version 0.76.8. The extra installs SciPy for components that use it.
 
 ```bash
-python -m pip install -e ".[quantum-ai]"
-python examples/demo_hqqid_v21_omega_closedloop.py
+python -m pip install -U 'openqml[quantum-ai]'
 ```
 
 Use `python -m openqml doctor --extra quantum-ai --check-imports --report` to
-check the optional dependencies. Import the public namespace as
-`from openqml import quantum_ai` to discover its entry points without loading
-all of the numerical modules.
+check the optional dependencies. The
+[HQ-QID example script](../examples/demo_hqqid_v21_omega_closedloop.py) can be
+run from the root of a source checkout.
 
 ## HQ-QID v21
 
-`QuantumOmegaClosedLoopV21` runs each study with the supplied random seed and
-returns an `OmegaClosedLoopV21Report`. For an individual study, call `.run(seed=…)`
-on `engine.petz_kl`, `engine.qcl_su8`, `engine.ssl_active`, or `engine.qam_oov`.
-The studies construct their own input data. A call to the full suite returns
-one report with the measurements from all four. [Source](../src/openqml/quantum_ai/quantum_omega_closedloop_v21.py)
+`QuantumOmegaClosedLoopV21` runs four studies on inputs it constructs with the
+specified seed. The combined run returns an `OmegaClosedLoopV21Report`. Call
+`.run(seed=…)` on an individual study to get just that study's metrics.
+[Source](../src/openqml/quantum_ai/quantum_omega_closedloop_v21.py)
 
-| Study | Inputs and numerical method | Report fields to inspect |
+| Study | Model and task | Report fields to inspect |
 | --- | --- | --- |
-| Channel recovery | A two-qubit channel combines coherent drift, biased amplitude damping, and dephasing, with a fixed prior for fitting a rotated Petz map. The solver projects stacked recovery operators with a polar decomposition. A separate bosonic photon-loss model alternates recovery and code isometry updates in an 11-level truncated Fock space. | `blind_polar_petz_fid` for mean fidelity on separately sampled input states, `bosonic_kl_after` for the Knill–Laflamme residual, and `bosonic_cptp_err` for trace preservation. |
-| Continual learning | A three-qubit SU(8) model learns four binary tasks in sequence. The spectral update uses the symmetric logarithmic derivative quantum Fisher information matrix (SLD-QFIM) and a replay term anchored to stored states and readout probabilities. | `su8_hybrid_qfish_acc` for final mean task accuracy and `su8_hybrid_qfish_bwt` for backward transfer. |
-| Few-shot transfer and active learning | Unlabeled state pairs determine a subspace through a regularized Hilbert–Schmidt generalized eigenproblem. The transfer study classifies new states using Bures–Wasserstein distances to class barycenters with two labels per class. In the active-learning study a separate pool is scored using leverage, marginal Holevo information and quantum Fisher information. | `ssl_ood_pretrained_acc` and `active_final_acc`. The latter records accuracy after five label queries in the simulated pool. |
-| Associative memory and subword readout | A fixed Kraus channel maps simulated noisy states into four memory basins before measurement. The subword encoder multiplies SU(4) transformations for ordered character groups and assigns small held-out word variants by Bures–Wasserstein distance. | `qam_denoised_fid` for state fidelity, `qam_denoised_acc` for classification under the modeled readout noise, `subword_oov_acc` for held-out words, and `subword_order_dist` for the Frobenius distance between two orderings. |
+| Channel recovery (`petz_kl`) | Fit a rotated Petz map for a two-qubit channel with coherent drift, biased amplitude damping, and dephasing. The fit uses a fixed prior and projects the recovery operators with a polar decomposition. The photon-loss study alternates recovery and code-isometry updates in an 11-level Fock space. | `blind_polar_petz_fid` for mean fidelity on separately sampled input states, `bosonic_kl_after` for the Knill–Laflamme residual, and `bosonic_cptp_err` for trace preservation. |
+| Continual learning (`qcl_su8`) | Train a three-qubit SU(8) model with 99 parameters on four binary tasks in sequence. The update uses a spectral projection of the symmetric logarithmic derivative quantum Fisher information matrix (SLD-QFIM) and replay anchored to earlier states and readouts. | `su8_hybrid_qfish_acc` for final mean accuracy and `su8_hybrid_qfish_bwt` for backward transfer. |
+| Few-shot transfer and active learning (`ssl_active`) | Learn a subspace from unlabeled state pairs with a regularized Hilbert–Schmidt eigenproblem. Classify new states using Bures–Wasserstein distances to class barycenters with two labels per class. The separate active-learning study scores its pool using leverage, marginal Holevo information, and quantum Fisher information. | `ssl_ood_pretrained_acc` for transfer accuracy and `active_final_acc` for accuracy after five active queries in the simulated pool. |
+| Associative memory and subword readout (`qam_oov`) | Apply a fixed Kraus channel before reading out noisy states. The subword encoder multiplies SU(4) transformations in character-group order, and compares held-out word variants with class prototypes by Bures–Wasserstein distance. | `qam_denoised_fid` and `qam_denoised_acc` for the readout study. `subword_oov_acc` measures held-out words, and `subword_order_dist` measures the Frobenius distance between two orderings. |
 
 ```python
 from openqml.quantum_ai import QuantumOmegaClosedLoopV21
 
 engine = QuantumOmegaClosedLoopV21()
 report = engine.run_full_closedloop_benchmark(seed=21)
+print(engine.backend)
 print(report.bosonic_kl_after, report.bosonic_cptp_err)
 print(report.su8_hybrid_qfish_acc, report.su8_hybrid_qfish_bwt)
 print(report.ssl_ood_pretrained_acc, report.active_final_acc)
 print(report.qam_denoised_fid, report.subword_order_dist)
 ```
 
-Pass `backend="cuda"` to run the dense kernels on your current NVIDIA device.
-Install the GPU dependencies with `python -m pip install 'openqml[quantum-ai,gpu]'`.
-This path requires an SM80 or newer NVIDIA GPU and Triton 3.4 or later.
+Accuracy fields are fractions. Backward transfer is the mean change in
+earlier-task accuracy between learning each task and finishing the sequence.
+A negative value indicates a drop. Report values describe the generated
+states, tasks, and noise for the chosen seed.
 
-The default `backend="auto"` uses the OpenQML C99 extension when present and
-NumPy on portable wheels. Use `backend="cpu"` to require the extension or
-`backend="numpy"` to select the portable path explicitly. The individual study
-constructors accept the same option. The `backend` property reports which
-backend is selected.
+## Choose a backend
 
-The native kernels multiply the matrices used for Kraus channels, Stiefel polar
-updates, Bures–Wasserstein barycenters, and SU(4) encoding, and assemble the
-overlap matrices for SLD-QFIM and active learning. CUDA keeps these batches on
-the device and uses the CUDA linear algebra library for eigendecompositions and
-SVD. The CPU path uses NumPy's linear algebra for those decompositions. The
-seeded data generation and SU(8) training sweeps run on the host. Both paths use
-double precision.
+| Option | Execution |
+| --- | --- |
+| `auto` | Selects the OpenQML C99 CPU extension when installed, otherwise NumPy. |
+| `cpu` | Requires the compiled C99 extension. |
+| `numpy` | Uses the portable NumPy path. |
+| `cuda` | Uses the current NVIDIA device. Requires a CUDA-enabled PyTorch build, Triton 3.4 or later, and compute capability 8.0 or newer. |
 
-Accuracy fields are fractions. Backward transfer averages the change in earlier
-task accuracy between the point when each task was learned and the end of the
-sequence. A negative value records loss on those tasks. The reported accuracies
-and fidelities describe the specified channel, state ensemble, noise and data
-for the study. The code evaluates these on classical hardware.
+Install `openqml[quantum-ai,gpu]` for the packaged CUDA dependencies on Linux
+x86-64, then construct `QuantumOmegaClosedLoopV21(backend="cuda")`. The
+individual study constructors accept the same option. Read `engine.backend`
+to confirm the selected path.
+
+The C99 and Triton kernels handle batched matrix products for Kraus channels,
+Stiefel updates, Bures–Wasserstein calculations, and SU(4) encoding. They also
+assemble state and derivative overlaps for active learning and the SLD-QFIM.
+NumPy handles SVD and eigendecompositions on the CPU. On the CUDA path,
+PyTorch handles those decompositions on the device. The numerical work uses
+double precision. Data generation and the SU(8) training sweeps run on the CPU.
+[Compute kernels](compute.md#dense-quantum-ai-kernels)
 
 ## Mathematical interfaces
 
@@ -91,12 +94,10 @@ term adds gradients based on fidelity and readout probabilities of selected
 examples from past tasks.
 
 The Born readout evaluates $p_k = \operatorname{Tr}(E_k\rho')$ for measurement
-operators $E_k$. In the v21 numerical study, classical selection is used to
-score class predictions after measurement. The subword study uses nearest
-class prototypes and reports the state change when token order is reversed.
-
-The distance between token orderings uses the complete complex density
-matrices, including their phases.
+operators $E_k$. The optical study adds simulated detector noise to the readout
+scores before comparing the predicted labels with the generated labels. The
+subword study uses nearest class prototypes and measures the change from
+reversing token order on the full complex density matrices.
 
 ## Use individual components
 
@@ -114,9 +115,10 @@ The export helper takes a real array shaped `(layers, num_qubits, 3)` in
 each layer ends with a CNOT ring. The circuit can be simulated using
 `openqml.statevector` or exported using `openqml.convert`. See the [conversion guide](interoperability.md#quantum-ai-circuit-export).
 
-Dense statevectors store $2^n$ amplitudes and dense density matrices store
-$4^n$ entries for $n$ qubits. Choose small dimensions for these research studies.
-For model layers with automatic differentiation on PyTorch, JAX, or Flax, see
+HQ-QID v21 covers two- and three-qubit states along with the 11-level photon-loss
+model and the 12-dimensional transfer task. A dense statevector stores $2^n$
+amplitudes, and a dense density matrix stores $4^n$ entries for $n$ qubits.
+For trainable PyTorch, JAX, and Flax layers and their gradient options, see
 [hybrid training](hybrid-training.md).
 
 ## Technical reading

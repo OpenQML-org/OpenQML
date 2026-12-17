@@ -1,12 +1,15 @@
 # Deep learning with OpenQML
 
-Start with `QuantumLinear` or `QuantumResidualBlock` to add a layer to an
-existing model. Give the layer its input and output dimensions, then select
-the interface for the framework tensors you already use. `HybridArchitecture`
-builds larger networks with convolution, attention, graph message passing, or
-memory. See the [hybrid training guide](hybrid-training.md) for gradients and
-optimizers, or the [quantum AI guide](quantum-ai.md) for experiments on states
-and channels.
+Start with `QuantumLinear` when a layer should change feature width, or
+`QuantumResidualBlock` when the input and output widths should match. Both
+accept features along the last axis. Build the PyTorch, JAX, or Flax interface
+to use the layer within your training loop.
+
+For a complete model, `HybridArchitecture` defines how convolution,
+attention, graph, and memory blocks process features. The architecture
+describes the parameter layout and resource policy before you build it.
+[Model input shapes](models.md#structured-hybrid-architectures) ·
+[Gradients and optimizers](hybrid-training.md)
 
 ## Neural network layers
 
@@ -107,8 +110,10 @@ Each hybrid block has two pre-normalized, gated residual branches:
 2. Normalize the resulting features, pass them through SwiGLU, and add a second
    gated residual update.
 
-A stem maps input features to a fixed hidden width; the final readout maps that
-width to logits or task features. Leading batch/token dimensions are preserved.
+A stem maps input features to a fixed hidden width. The final readout maps
+that width to logits or task features. The network preserves leading batch
+and token axes through the residual stack, and the configured readout decides
+which positions to pool.
 `projection_policy="auto"` chooses an MPO when it uses fewer parameters than a
 dense map. `bond_dimension` controls MPO capacity; `"dense"` and `"tensor-train"`
 pin a representation. Fewer parameters do not guarantee lower GPU latency.

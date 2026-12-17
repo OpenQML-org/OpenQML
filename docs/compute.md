@@ -1,8 +1,10 @@
 # Shared compute kernel
 
-`ComputeKernel` handles array conversion, matrix multiplication, contractions,
-linear solves, and memory checks. It uses the underlying NumPy, PyTorch, or JAX
-operations so tensors stay on their device and retain gradients.
+`ComputeKernel` provides the array operations used by circuit simulation,
+hybrid training, finance, and numerical verification. It handles conversion,
+matrix products, contractions, linear solves, and workspace checks. When
+inputs are PyTorch or JAX tensors, it can use operations that preserve their
+device placement and differentiation.
 
 | Workload | Shared services |
 | --- | --- |
@@ -13,9 +15,19 @@ operations so tensors stay on their device and retain gradients.
 | Cross-framework programming | Unitary/Kraus checks and the same simulation primitives for numerical verification |
 | Runtime providers | Common workspace options and state, density and expectation validation |
 
-For the NumPy and SciPy state and channel studies, see
-[quantum AI research](quantum-ai.md). The execution paths below cover the circuit
-runtime and framework-native model operations.
+## Dense quantum AI kernels
+
+HQ-QID v21 sends batches of small complex matrices to OpenQML's C99 CPU
+extension or its Triton CUDA kernel. The matrix products are used for
+Kraus-channel evolution, the polar factors in Stiefel updates, SU(4) encoding,
+and the matrix square roots and distances in Bures–Wasserstein calculations.
+The overlap kernels assemble Gram matrices for active learning and pure-state
+SLD-QFIM. Both paths use complex128 matrices.
+
+SVD and eigendecompositions use NumPy on the CPU and PyTorch on CUDA. The CPU
+also prepares the seeded studies and runs the SU(8) training sweeps. The
+portable NumPy implementation is available through the same study API.
+[Quantum AI backend options](quantum-ai.md#choose-a-backend)
 
 ## Circuit construction and execution lowering
 

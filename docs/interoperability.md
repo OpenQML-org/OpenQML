@@ -1,11 +1,16 @@
 # Cross-framework quantum programming
 
-OpenQML imports Qiskit, Cirq, PennyLane, and OpenQASM circuits into a shared
-intermediate representation (IR). Use `convert` to import, check compatibility,
-and export in one call. Use `diagnose` to check a source against a target before
-exporting it. The intermediate representation records gates, parameters,
-measurements, and supported classical control so that compatibility can be
-checked against each target's capabilities.
+OpenQML uses a shared circuit intermediate representation (IR) for Qiskit,
+Cirq, PennyLane, and OpenQASM. The IR carries gates, parameters, measurements,
+and supported classical control. Each exporter checks those operations against
+the target's capabilities.
+
+| Task | Entry point |
+| --- | --- |
+| Convert one SDK object, OpenQASM program, or OpenQML circuit | `convert(source, target=...)` |
+| Check an OpenQML circuit against a target | `diagnose(circuit, target)` |
+| Check an imported circuit or export it at multiple parameter values | `plan_conversion(source, target=...)` |
+| Inspect the target's support for measurements and classical control | `interop_capabilities(target)` |
 
 | Integration | Installation |
 | --- | --- |
@@ -98,14 +103,17 @@ result = oq.convert(circuit, target="openqasm3")
 print(result.value)
 ```
 
-`result.value` is the requested native object or text. `target="qiskit"`,
-`"cirq"` and `"pennylane"` require their SDKs; `"openqasm2"`, `"openqasm3"`,
-`"json"` and `"ir"` use the core. Native circuit objects can be passed directly.
-Pass `bindings={"angle": 0.2}` to bind parameters during conversion. Unsupported
-semantics raise `ConversionError` with structured diagnostics.
+`result.value` is the requested native object or text. `result.circuit`
+contains its OpenQML IR. The Qiskit, Cirq, and PennyLane targets load their
+SDKs during export. `openqasm2`, `openqasm3`, `json`, and `ir` are built-in
+formats. Some OpenQASM 2 matrix exports require Qiskit for synthesis.
+Pass `bindings={"angle": 0.2}` to bind parameters during conversion.
 
-`plan_conversion` is the advanced entry point for reusing one imported source
-across parameter sweeps, partial binding and verification.
+With `plan_conversion`, read `plan.compatible` and `plan.diagnostics` before
+you export. A diagnostic can identify an operation or target constraint.
+`plan.required_integrations` lists the optional packages needed by that plan.
+Binding produces a new plan you can export or verify at a chosen set of
+parameter values.
 
 ## Quantum AI circuit export
 
@@ -409,16 +417,16 @@ the original circuit and plan retain their symbolic parameters.
 
 ## Compatibility and verification
 
-`plan.compatible`, `plan.diagnostics` and `plan.to_dict()` expose representability,
-resource estimates and required integrations. OpenQASM 2 planning synthesizes
-multi-qubit matrices with the optional Qiskit integration to check phase
-compatibility. Classical storage, measurement, feedback and channels are checked
-against each target's circuit semantics. An incompatible export raises
-`ConversionError` with structured locations and hints.
+`plan.to_dict()` includes compatibility diagnostics, estimated circuit resources,
+and optional integrations. OpenQASM 2 planning can use Qiskit to synthesize
+multi-qubit matrices and check phase compatibility. `plan.preparation_complete`
+indicates when final preparation can supply resource estimates. An incompatible
+export raises `ConversionError` with locations and hints.
 
-Use `plan.verify(bindings, mode="roundtrip")` to compare export/reimport maps at
-a binding. `mode="native"` executes supported native artifacts, and
-`plan.certify()` applies bounded exact algebraic checks. See
+Use `plan.verify(bindings, mode="roundtrip")` to compare the source with the
+export imported back into OpenQML at a specific binding. `mode="native"` runs
+supported native artifacts. `plan.certify()` applies exact algebraic checks
+within its supported resource limits. See
 [compute policies](compute.md) and [runtime dispatch](runtime.md)
 for the supported verification domains and resource controls.
 

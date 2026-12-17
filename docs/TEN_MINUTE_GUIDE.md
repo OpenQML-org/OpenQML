@@ -1,9 +1,10 @@
 # Getting started with OpenQML
 
-Start with the layer and estimator interfaces if you have a model or a table of
-features. For portfolio research, start with an array of asset returns. For
-circuit work, use the shared IR or pass a supported SDK circuit to `convert`.
-The quantum AI research APIs work with simulated states, channels, and readouts.
+Choose a starting point based on what you already have. A model or feature
+matrix can go straight to a layer or estimator. Portfolio research starts with
+an array of asset returns. For a circuit from another SDK, use `convert` or
+prepare it once with `plan_conversion`. The HQ-QID studies in `openqml.quantum_ai`
+generate their own simulated states, channels, and measurement data.
 
 ## Installation
 
@@ -15,17 +16,22 @@ Use Python 3.10 or later. Choose the installation that matches your workflow.
 | PyTorch layers | `python -m pip install -U 'openqml[torch]'` |
 | JAX layers | `python -m pip install -U 'openqml[jax]'` |
 | Flax layers | `python -m pip install -U 'openqml[flax]'` |
-| Quantum AI research APIs from this checkout | `python -m pip install -e '.[quantum-ai]'` |
+| Quantum AI research | `python -m pip install -U 'openqml[quantum-ai]'` |
+| HQ-QID on a supported CUDA device | `python -m pip install -U 'openqml[quantum-ai,gpu]'` |
 
-Run `python -m openqml doctor` to check your installation. For circuit imports
-and exports, see [cross-framework quantum programming](interoperability.md).
+Run `python -m openqml doctor` to check your installation. Add
+`--extra quantum-ai --check-imports` to check the Quantum AI dependencies.
+For SDK-specific installation commands, see
+[cross-framework quantum programming](interoperability.md).
 
 ## Explore the quantum AI research APIs
 
-Run `python examples/demo_hqqid_v21_omega_closedloop.py` from the repository
-root to inspect channel fidelity, continual-learning accuracy, active-learning
-metrics, and the associative-memory readout. The script uses NumPy on a CPU.
-[HQ-QID v21 and its report](quantum-ai.md#hq-qid-v21)
+`QuantumOmegaClosedLoopV21()` selects C99 on a native CPU build and NumPy on a
+portable build. Its `backend` property tells you which it selected. Call
+`run_full_closedloop_benchmark(seed=21)` for one report, or run an individual
+study such as `engine.petz_kl.run(seed=21)` for channel recovery. From a source
+checkout, `python examples/demo_hqqid_v21_omega_closedloop.py` prints the report
+for all four studies. [HQ-QID v21 and its report](quantum-ai.md#hq-qid-v21)
 
 ## Use layers in PyTorch, JAX, Flax, or NumPy
 
@@ -33,7 +39,8 @@ metrics, and the associative-memory readout. The script uses NumPy on a CPU.
 `QuantumResidualBlock` for a residual layer with the same input and output
 dimension. Both can evaluate NumPy arrays directly. Their `.to_torch()`,
 `.as_jax()`, and `.as_flax()` methods return the corresponding framework
-interfaces.
+interfaces. Input features go on the last axis, so a batch shaped `(B, C)`
+becomes `(B, out_features)` with `QuantumLinear`.
 
 ### PyTorch (`nn.Sequential`)
 
@@ -100,10 +107,10 @@ opt = torch.optim.Adam(mlp.parameters(), lr=1e-2)
 
 ## Fit a classifier, regressor, or feature map
 
-Use `QuantumClassifier` for integer labels and `QuantumRegressor` for continuous
-targets. Both infer the input width from the training data. The classifier
-also learns the label set. This example trains on 300 rows and holds out
-100 rows for scoring.
+Use `QuantumClassifier` for integer class labels and `QuantumRegressor` for
+continuous targets. Both infer feature width from the training data. The
+classifier also learns the label set. This example fits on 300 rows and scores
+the models on the remaining 100 rows.
 
 ```python
 import numpy as np
@@ -140,7 +147,8 @@ Put return observations in rows and assets in columns. `QuantPortfolioOptimizer`
 returns portfolio weights and can evaluate them in a rolling backtest. Pass a
 portfolio return series to `QuantRiskEstimator` to estimate value at risk and
 expected shortfall. `QuantAlphaSignal` takes a separate matrix of factor values
-and a vector of forward returns.
+and a vector of forward returns. The example uses simulated returns. Use
+`alloc.mode_used` and `risk.execution_path` to inspect the methods selected.
 
 ```python
 import numpy as np
@@ -186,5 +194,8 @@ python examples/quant_zero_physics.py
 
 - [Train hybrid layers with PyTorch, JAX, or Flax](hybrid-training.md)
 - [Build a model with `HybridArchitecture`](deep-learning.md)
+- [Read the HQ-QID report and select a backend](quantum-ai.md)
 - [Portfolio allocation, pricing, and risk](finance.md)
+- [Convert circuits and check target compatibility](interoperability.md)
+- [Choose a simulator and readout](runtime.md)
 - [Python API reference](api.md)

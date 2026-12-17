@@ -1,47 +1,54 @@
 # Portfolio allocation, pricing, and risk
 
-`openqml.finance` provides portfolio allocation, rolling backtests, tail-risk
-estimation, and derivatives pricing. Start with return arrays for allocation and
-risk, or a probability distribution and payoff table for a pricing plan. Use
-the specialized plans to set the circuit, solver, or estimation budget directly.
+`openqml.finance` covers portfolio allocation, rolling out-of-sample backtests,
+tail-risk estimation, and derivatives pricing. The high-level interfaces start
+with returns or prices. The specialized plans expose the loss distribution,
+payoff encoding, circuit, or estimation budget needed by a particular method.
 
-| Research task | What to inspect first |
-| --- | --- |
-| Allocate and rebalance | Weights, chosen optimizer, turnover, costs, and post-cost returns |
-| Estimate a loss tail | Confidence level, `var`, `cvar`, and `execution_path` |
-| Price a bounded payoff | Scenario probabilities, discounting inputs, and the estimator's reported work |
+| Research task | Input | Output to inspect |
+| --- | --- | --- |
+| Allocate and rebalance | Chronological asset returns and position constraints | Weights, `mode_used`, turnover, costs, and post-cost portfolio returns |
+| Estimate a loss tail | Portfolio returns, or asset returns with weights | Confidence level, `var`, `cvar`, and `execution_path` |
+| Price a bounded payoff | A bound circuit preparing the scenario distribution, a payoff table, and a discount factor | Estimated present value, interval, and oracle query counts when applicable |
 
 ## Portfolio allocation and backtests
 
-Pass an array of shape `(observations, assets)` to
-`QuantPortfolioOptimizer.optimize(returns)`. Each column holds one asset's
-arithmetic returns in chronological order. Set `cardinality` to limit the
-allocation to a fixed number of assets. Set `max_weight` to cap each position.
-The result includes `weights`, `mode_used`, and `is_quantum_path`, which
-indicates whether the selected allocation uses a circuit-based method.
+Pass arithmetic returns of shape `(observations, assets)` to
+`QuantPortfolioOptimizer.optimize(returns)`. Use decimal returns such as
+`0.01` for one percent. You can also pass prices or a covariance matrix with
+expected returns. `cardinality` sets the number of selected assets, and
+`min_weight` and `max_weight` constrain the selected positions.
 
-Use `.backtest(returns, rebalance_every=20, lookback=60)` to fit weights on
-rolling windows and evaluate subsequent returns. Weights drift with realized
-returns between rebalances. Use `transaction_cost_bps` and `slippage_bps` to
-set trading costs. For a single cardinality-constrained solve, call
-`optimize_cardinality_portfolio`.
+In `mode="auto"`, the allocator uses continuous classical optimization when
+`cardinality=None`. With a fixed cardinality, it selects an asset subset and
+optimizes the weights for that subset. Check `mode_used` and
+`is_quantum_path` to see which method produced the allocation. The
+`optimize_cardinality_portfolio` helper provides a direct entry point for a
+fixed-cardinality solve.
+
+Use `.backtest(returns, rebalance_every=20, lookback=60)` to fit weights from
+past windows and evaluate them on subsequent returns. Weights drift with
+realized returns between rebalances. `transaction_cost_bps` and
+`slippage_bps` set one-way cost assumptions. Set `periods_per_year` to match
+the frequency of your return observations when reading annualized figures.
 
 ## Tail risk and pricing
 
-- `QuantRiskEstimator` defaults to `method="classical"`. The
-  result contains value at risk (`var`), expected shortfall (`cvar`),
-  and `execution_path`. The `method="iqae_simulation"` option adds a simulated
-  iterative quantum amplitude estimation (IQAE) result in `iqae_cvar` when
-  the input supports that computation.
+- `QuantRiskEstimator` estimates value at risk (`var`) and expected shortfall
+  (`cvar`) in loss units using `method="classical"` by default. With a matrix
+  of asset returns, pass `weights=` to form the portfolio series. The default
+  for a returns matrix is equal weighting. `method="iqae_simulation"` adds a
+  simulated iterative quantum amplitude estimation result in `iqae_cvar` when
+  the input supports it. `execution_path` identifies the calculation used.
 - `QuantumTailRiskEstimator` accepts a finite loss distribution. It reuses
   the preparation across cumulative probability and excess-loss estimates.
   When the cumulative probability interval straddles the VaR threshold, it
   uses the supplied probability weights to resolve the cutoff.
-- `PayoffOraclePlan` encodes bounded payoffs under an explicitly prepared
-  probability distribution. Call `.estimate()` to estimate the discounted
-  payoff or `.classical_value(probabilities)` when scenario probabilities are
-  already available. IQAE query counts describe the work of the estimator.
-  Oracle preparation and device runtime depend on the encoding and backend.
+- `PayoffOraclePlan` encodes a payoff for each basis state of a unitary
+  preparation circuit. Call `.estimate()` to estimate the discounted payoff.
+  Given explicit scenario probabilities, `.classical_value(probabilities)`
+  computes their discounted weighted sum. The pricing workload also includes
+  oracle construction and circuit execution.
 
 ## Finance modules
 

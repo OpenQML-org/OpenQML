@@ -1,12 +1,22 @@
 # Runtime dispatch
 
-OpenQML dispatches circuit execution based on the requested output and the
-available backends. A statevector describes a pure state and a density matrix
-can represent a noisy state. A matrix-product state can reduce storage for
-suitable circuits. Request selected readouts when you only need marginals or
-expectations. Use `python -m openqml doctor` to inspect the local environment.
+OpenQML selects circuit backends according to the requested output, circuit
+features, and available devices. Start with the readout your application
+needs. A full statevector stores $2^n$ complex amplitudes for $n$ wires,
+and a full density matrix stores $4^n$ entries. Suitable circuits can use
+matrix-product readouts or sparse observables to work with smaller
+representations.
 
-For the CPU-based NumPy and SciPy studies, see [quantum AI research](quantum-ai.md).
+| If you need | Use |
+| --- | --- |
+| Complex amplitudes of a pure state | `statevector(circuit, ...)` |
+| A density matrix after channels, resets, or measurements | `density_matrix(circuit, ...)` |
+| Outcome counts, including counts on selected wires | `sample(circuit, shots=..., qubits=...)` |
+| Mean values of selected observables | `expectation` or `expectations` |
+
+Run `python -m openqml doctor` to inspect the local environment. Set the
+backend for HQ-QID studies on `QuantumOmegaClosedLoopV21`.
+[Quantum AI backend options](quantum-ai.md#choose-a-backend)
 
 ## OpenQML CUDA simulator
 
@@ -16,9 +26,10 @@ backend="gpu")` returns a host result. For a device-resident state and
 gradients, use `statevector(circuit, bindings, backend="torch")` with CUDA
 binding tensors, or supply a CUDA `like` tensor for a fixed circuit.
 
-The default scheduler prefers an eligible GPU when choosing among unprofiled
-local devices. Use `CUDABackend(device="cuda:0", precision="float32")` to pin
-execution and store amplitudes as complex64 within the CUDA memory budget.
+When suitable local devices have no performance profiles, the default
+scheduler prefers an eligible GPU. Use
+`CUDABackend(device="cuda:0", precision="float32")` to select one GPU and store
+statevector amplitudes as complex64 within the CUDA memory budget.
 
 OpenQML implements gate application, gate-matrix gradients and short-bond
 contractions in Triton 3.4 or later. The statevector kernel assigns a

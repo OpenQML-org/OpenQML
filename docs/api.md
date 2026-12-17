@@ -1,9 +1,9 @@
 # Python API
 
-Import the library with `import openqml as oq`. Use the root namespace for
-model layers, estimators, circuit execution, and conversion. Research
-components live in `oq.quantum_ai`. PyTorch, JAX, Flax, and quantum SDKs load as
-the relevant APIs need them.
+Import the library with `import openqml as oq` for model layers, estimators,
+circuit execution, and conversion. Import state encoders, learning studies,
+and quantum measurements from `openqml.quantum_ai`. Framework and SDK
+integrations load when their APIs are used.
 
 ## High-Level ML and Finance APIs
 
@@ -49,25 +49,30 @@ solver selection, and specialist pricing interfaces.
 
 ## Quantum AI research APIs
 
-Install `.[quantum-ai]` from the checkout to enable SciPy-backed components.
+Install `openqml[quantum-ai]` to enable the SciPy-backed components. The
+HQ-QID v21 backend option is available in OpenQML 0.76.8 and later.
 Access the following interfaces through `openqml.quantum_ai`.
 
 | Symbol | Input and result |
 | --- | --- |
-| `QuantumOmegaClosedLoopV21` | `.run_full_closedloop_benchmark(seed=21)` returns `OmegaClosedLoopV21Report` with recovery, continual-learning, transfer, and readout metrics. |
+| `QuantumOmegaClosedLoopV21(backend="auto")` | `.backend` reports the selected execution path. `.run_full_closedloop_benchmark(seed=21)` returns an `OmegaClosedLoopV21Report` with recovery, continual-learning, transfer, and readout metrics. |
+| `AdaptiveMirroredPetzAndKLSeesaw`, `ZeroForgettingSU8ContinualEngine`, `ClosedLoopQuantumSSLAndActiveEngine`, `ClosedLoopQAMDenoisedPipeline` | Each accepts `backend=` and exposes `.run(seed=21)` for its individual study. The combined engine exposes them as `petz_kl`, `qcl_su8`, `ssl_active`, and `qam_oov`. |
 | `CharacterQuantumEncoder` | Accepts a vocabulary, `QuantumEncodingConfig`, and optional seed. `.encode_text(text)` returns one `CharacterQuantumState` per encoded character. |
 | `BornRulePOVMDecoder` | Takes a qubit count, vocabulary size, and `BornDecoderConfig`. `.born_probabilities(state)` returns one probability per outcome. |
 | `export_to_openqml_circuit` | Accepts an array of shape `(layers, num_qubits, 3)` and a qubit count. Returns an `ir.Circuit` in OpenQML wire order. |
 
-See the [quantum AI guide](quantum-ai.md) for component selection and the
-meaning of each group of report fields.
+The HQ-QID backend names are `auto`, `cpu`, `numpy`, and `cuda`. The first
+chooses the C99 extension if present and NumPy otherwise. Explicit `cpu` and
+`cuda` require their corresponding runtime. The report fields are Python
+scalars on every backend. See the [quantum AI guide](quantum-ai.md) for the
+CUDA installation and the meaning of each field group.
 
 ## Common options
 
 | Option | Meaning |
 | --- | --- |
 | `framework` | `torch`, `jax` or `flax`; model training integration |
-| `backend` | Circuit execution backend or instance; `auto` uses configured cost/capability policies |
+| `backend` | Circuit execution selects a backend name or instance. Circuit `auto` uses the runtime policies. HQ-QID uses its own backend selection above. |
 | `device` | Native tensor placement; defaults to the framework's available GPU/CPU policy |
 | `method` | Algorithm choice. For example, `QuantRiskEstimator` accepts `classical` or `iqae_simulation`. |
 | `max_memory_mb` | Estimated working-memory admission in MiB; excludes framework reserves and tapes |
@@ -99,6 +104,7 @@ framework's non-tensor Python objects are not treated as arrays.
 | Invalid types, shapes, values or option names | `ValidationError` |
 | Unsupported conversion semantics or format string | `ConversionError` with diagnostics |
 | Optional SDK/framework import failure | `MissingDependencyError` with the integration and install command |
+| Explicit HQ-QID backend unavailable on this machine | `BackendError` if the native CPU extension or compatible CUDA device is unavailable |
 | Working-memory, qubit or arithmetic admission exceeded | `ResourceError` |
 | Singular factorization or non-finite numerical primitive | `NumericalError` |
 | Solver residual, allocation KKT or projection funding tolerance not met | `ConvergenceError`, a `NumericalError` subclass |
@@ -135,12 +141,13 @@ result = oq.convert(oq.Circuit(2).h(0).cx(0, 1), target="openqasm3")
 print(result.value)
 ```
 
-`convert(value,target=...,bindings=None)` returns a `ConversionResult`; `.value`
-contains the target object or text. Core targets are `ir`, `json`, `openqasm2`
-and `openqasm3`. Install the matching extra for SDK targets. Source detection,
-compatibility checks and output budgets use the same conversion pipeline.
-Use `plan_conversion` for repeated exports or partial binding; see
-[interoperability](interoperability.md).
+`convert(value, target=..., bindings=None)` returns a `ConversionResult`.
+`.value` contains the target object or text and `.circuit` exposes the circuit
+used for conversion. Core targets are `ir`, `json`, `openqasm2`, and
+`openqasm3`. Install the matching extra for SDK targets. Use `diagnose` on an
+OpenQML `Circuit` to inspect a target's constraints, or `plan_conversion` to
+import a source object once for repeated or partially bound exports.
+[Interoperability](interoperability.md)
 
 ## Input validation
 
@@ -181,12 +188,12 @@ module. Compatibility does not create a second set of registries or classes.
 
 ## Application scope
 
-Hybrid model training, quantitative research, and circuit interoperability use
-the shared compute service for supported contractions and compressed
-projections. The quantum AI studies perform local numerical experiments on
-statevectors and density matrices. `openqml.sim.MPSBackend` configures
-matrix-product readouts and exposes Schmidt truncation bounds. The optional
-contraction-path search extra is `openqml[compute]`.
+Hybrid training, finance, and circuit execution use shared compute services for
+supported contractions and compressed projections. HQ-QID also uses native
+dense kernels for local state and channel studies. `openqml.sim.MPSBackend`
+configures matrix-product readouts and exposes Schmidt truncation bounds.
+Install `openqml[compute]` for optional contraction-path search.
+[Shared compute kernel](compute.md)
 
 ## Compiled circuits
 
