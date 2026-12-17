@@ -130,15 +130,15 @@ static int _openqml_has_avx512(void)
 #include <omp.h>
 #endif
 
-#define OMP_WIDTH_THRESHOLD 32768u
-#define OMP_TOTAL_THRESHOLD 65536u
-#define OMP_TAPE_THRESHOLD 32768u
-#define OMP_2Q_TOTAL_THRESHOLD 32768u
-#define OMP_3Q_TOTAL_THRESHOLD 16384u
-#define OMP_4Q_TOTAL_THRESHOLD 8192u
-#define OMP_DIAG_TOTAL_THRESHOLD 65536u
-#define OMP_Z_TOTAL_THRESHOLD 65536u
-#define SIMD_OMP_CHUNK 2048u
+#define OMP_WIDTH_THRESHOLD 4096u
+#define OMP_TOTAL_THRESHOLD 8192u
+#define OMP_TAPE_THRESHOLD 4096u
+#define OMP_2Q_TOTAL_THRESHOLD 4096u
+#define OMP_3Q_TOTAL_THRESHOLD 2048u
+#define OMP_4Q_TOTAL_THRESHOLD 1024u
+#define OMP_DIAG_TOTAL_THRESHOLD 8192u
+#define OMP_Z_TOTAL_THRESHOLD 8192u
+#define SIMD_OMP_CHUNK 512u
 
 static inline int should_par_rows(size_t rows, size_t width, size_t total_threshold)
 {
