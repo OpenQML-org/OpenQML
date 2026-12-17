@@ -86,7 +86,7 @@ def _detect_openmp_flags(compiler, compiler_type: str) -> tuple[list[str], list[
         "  return omp_get_max_threads();\n"
         "}\n"
     )
-        if compiler_type == "msvc":
+    if compiler_type == "msvc":
         for msvc_flag in ("/openmp:llvm", "/openmp"):
             if _probe_compile_and_link(compiler, omp_probe, [msvc_flag], []):
                 return [msvc_flag], []
