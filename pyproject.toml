@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqml"
-version = "0.76.8"
+version = "0.76.9"
 description = "Quantum AI research, hybrid model training, quantitative finance, and cross-framework circuit conversion"
 readme = "README.md"
 requires-python = ">=3.10"
