@@ -1,10 +1,17 @@
 # Shared compute kernel
 
-`ComputeKernel` provides the array operations used by circuit simulation,
-hybrid training, finance, and numerical verification. It handles conversion,
-matrix products, contractions, linear solves, and workspace checks. When
-inputs are PyTorch or JAX tensors, it can use operations that preserve their
-device placement and differentiation.
+OpenQML's shared computing layer supports circuit simulation, hybrid
+training, financial calculations and interoperability. `ComputeKernel`
+provides array conversion, matrix multiplication, contractions, linear
+solves and workspace checks. This lets the individual algorithms use the
+same numerical services rather than each maintaining a separate execution
+stack. When inputs are PyTorch or JAX tensors, supported operations preserve
+their device and differentiation context.
+
+The native CPU and optional CUDA kernels address selected numerical
+workloads; portable implementations remain available for environments without
+those extensions. The appropriate path depends on data shape, precision and
+memory requirements.
 
 | Workload | Shared services |
 | --- | --- |

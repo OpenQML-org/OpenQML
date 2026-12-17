@@ -70,6 +70,7 @@ jobs:
       CIBW_SKIP: '*-musllinux_*'
       CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
       CIBW_MANYLINUX_AARCH64_IMAGE: manylinux2014
+      CIBW_ENVIRONMENT_LINUX: 'PIP_ONLY_BINARY=scipy'
       CIBW_TEST_COMMAND: >-
         python -c "from openqml.sim import _cpu_kernels;
         import openqml as oq; import numpy as np; import sys;

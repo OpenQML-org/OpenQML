@@ -1,13 +1,15 @@
 # Deep learning with OpenQML
 
-Start with `QuantumLinear` when a layer should change feature width, or
-`QuantumResidualBlock` when the input and output widths should match. Both
-accept features along the last axis. Build the PyTorch, JAX, or Flax interface
-to use the layer within your training loop.
+OpenQML provides several ways to incorporate quantum–classical computation
+into a neural network without changing the surrounding training framework.
+A `QuantumLinear` layer maps one feature width to another, while
+`QuantumResidualBlock` retains the input width. Both operate along the last
+feature axis and can be built for PyTorch, JAX or Flax.
 
-For a complete model, `HybridArchitecture` defines how convolution,
-attention, graph, and memory blocks process features. The architecture
-describes the parameter layout and resource policy before you build it.
+For image, sequence and graph inputs, `HybridArchitecture` describes
+complete models with convolution, attention, graph and stateful blocks.
+The specification separates parameter layout and resource policy from
+the framework-specific implementation.
 [Model input shapes](models.md#structured-hybrid-architectures) ·
 [Gradients and optimizers](hybrid-training.md)
 

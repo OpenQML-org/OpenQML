@@ -1,9 +1,14 @@
 # Python API
 
-Import the library with `import openqml as oq` for model layers, estimators,
-circuit execution, and conversion. Import state encoders, learning studies,
-and quantum measurements from `openqml.quantum_ai`. Framework and SDK
-integrations load when their APIs are used.
+The main `openqml` namespace exposes the model, finance, circuit and
+execution APIs used throughout the library. The `openqml.quantum_ai` namespace
+also contains the research-specific state encoders, measurements, channel
+recovery and learning components. Optional training frameworks and quantum
+SDKs are loaded when their integrations are requested, so you can use the
+core library without installing every supported framework.
+
+Use this reference to locate public interfaces and their arguments. For
+installation and workflow examples, see [Getting started](TEN_MINUTE_GUIDE.md).
 
 ## High-Level ML and Finance APIs
 

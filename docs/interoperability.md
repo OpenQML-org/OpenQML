@@ -1,9 +1,15 @@
 # Cross-framework quantum programming
 
-OpenQML uses a shared circuit intermediate representation (IR) for Qiskit,
-Cirq, PennyLane, and OpenQASM. The IR carries gates, parameters, measurements,
-and supported classical control. Each exporter checks those operations against
-the target's capabilities.
+OpenQML provides a shared circuit intermediate representation (IR) for
+moving supported quantum programs between Qiskit, PennyLane, Cirq and
+OpenQASM. Import once to inspect gates, symbolic parameters, measurements
+and supported classical control; then export to the target when its
+representation can preserve the required operations.
+
+Use a reusable conversion plan when the same program will be exported at
+many parameter values. Inspect diagnostics and target capabilities before
+converting a program with feedback, dynamic control or noise, since not all
+frameworks express these operations in the same way.
 
 | Task | Entry point |
 | --- | --- |

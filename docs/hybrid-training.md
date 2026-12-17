@@ -1,18 +1,18 @@
 # Native hybrid quantum-classical training
 
-Use OpenQML layers inside a PyTorch or Flax model, or call a JAX layer with
-its parameter tree. Quantum readouts enter the same loss as the rest of the
-model. On supported local execution paths, the framework propagates
-gradients back through the readouts to both circuit parameters and upstream
-features. The layer's execution path determines the available transforms,
-precision, and memory requirements.
+Hybrid training in OpenQML operates within the machine learning framework's
+own loss and optimization loop. PyTorch and Flax modules, and functional JAX
+layers, expose quantum and classical computations through trainable
+parameters. On supported local paths, gradients propagate through quantum
+readouts to both circuit parameters and the features produced by upstream
+layers. Available transformations, precision and memory requirements depend
+on the selected backend.
 
-Start with the [layer examples](deep-learning.md#neural-network-layers) to
-build the framework module. For a unitary layer with tensor-network
-truncation, use the class and gradient bounds below when the task needs an
-explicit error tolerance. For an external executor, use the
-[runtime guide](runtime.md#cost-aware-training) to account for shifted
-circuit submissions and the cost of the chosen readouts.
+Begin with the [layer examples](deep-learning.md#neural-network-layers).
+For unitary layers using tensor networks with truncation, this guide
+describes optional bounds for individual decisions and gradient calculations.
+If you use an external executor, consult [runtime dispatch](runtime.md#cost-aware-training)
+for shifted submissions and readout costs.
 
 ## Truncation bounds on decisions and weight gradients
 

@@ -1,9 +1,16 @@
 # Portfolio allocation, pricing, and risk
 
-`openqml.finance` covers portfolio allocation, rolling out-of-sample backtests,
-tail-risk estimation, and derivatives pricing. The high-level interfaces start
-with returns or prices. The specialized plans expose the loss distribution,
-payoff encoding, circuit, or estimation budget needed by a particular method.
+The finance module focuses on the numerical problems behind portfolio
+allocation, risk measurement and derivatives pricing. Classical statistics
+and optimization provide the starting point; selected tasks also expose
+quantum-circuit methods, including QAOA for fixed-cardinality allocation
+and amplitude estimation for finite loss or payoff distributions.
+
+The high-level interfaces accept price or return data and provide portfolio
+weights, rolling evaluation and risk figures. When working with a particular
+quantum method, the lower-level plans expose the scenario preparation,
+loss or payoff encoding, and query budget. Inspect the execution method
+recorded in each result rather than assuming that a quantum path was used.
 
 | Research task | Input | Output to inspect |
 | --- | --- | --- |

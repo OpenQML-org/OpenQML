@@ -1,11 +1,15 @@
 # Runtime dispatch
 
-OpenQML selects circuit backends according to the requested output, circuit
-features, and available devices. Start with the readout your application
-needs. A full statevector stores $2^n$ complex amplitudes for $n$ wires,
-and a full density matrix stores $4^n$ entries. Suitable circuits can use
-matrix-product readouts or sparse observables to work with smaller
-representations.
+OpenQML's runtime connects quantum circuits to numerical execution.
+Choose the output that matches your task: a statevector, a density matrix,
+samples or observable expectations. Dispatch takes circuit features, the
+requested readout and available hardware into account, so the same
+interface can use different supported execution methods.
+
+The storage cost of a dense statevector scales as $2^n$ complex amplitudes
+for $n$ qubits, and a dense density matrix as $4^n$ entries. When a task
+only needs local readouts or the circuit has suitable structure, tensor
+networks and sparse observables can avoid building the full dense state.
 
 | If you need | Use |
 | --- | --- |

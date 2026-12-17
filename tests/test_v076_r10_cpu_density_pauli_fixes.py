@@ -8,7 +8,7 @@ import torch
 
 from openqml.errors import ValidationError
 from openqml.ir.core import CircuitBuilder, Operation
-from openqml.ir.observables import PauliString
+from openqml.ir.observables import Hamiltonian, PauliString
 from openqml.ir.parameters import Parameter
 from openqml.sim import amplitude, dense, density, pauli, pauli_prop, sparse_pauli
 
@@ -237,16 +237,19 @@ def test_sparse_pauli_plan_peak_terms_recorded_before_mid_loop_trim():
     u2 = q_mat @ np.diag(np.diag(r_mat) / np.abs(np.diag(r_mat)))
     circuit = CircuitBuilder(2).unitary(u2, 0, 1).build()
 
+    # ZZ is traceless; include a nonzero identity term instead of relying on roundoff.
+    observable = Hamiltonian((PauliString("II"), PauliString("ZZ")))
     res_exact = sparse_pauli.SparsePauliPlan(
-        circuit, [PauliString("ZZ")], max_terms=100, max_error=0.0
+        circuit, [observable], max_terms=100, max_error=0.0
     ).evaluate()
     res_trim = sparse_pauli.SparsePauliPlan(
-        circuit, [PauliString("ZZ")], max_terms=2, max_error=100.0
+        circuit, [observable], max_terms=2, max_error=100.0
     ).evaluate()
 
     assert res_exact.peak_terms == (16,)
     assert res_trim.peak_terms == (16,)
     assert res_trim.discarded_terms == (14,)
+    assert abs(res_exact.values[0] - res_trim.values[0]) <= res_trim.error_bounds[0] + 1e-14
 
 
 # ---------------------------------------------------------------------------

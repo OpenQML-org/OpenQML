@@ -1,13 +1,23 @@
 # Quantum AI research
 
-[Python API](api.md#quantum-ai-research-apis)
+我们正在设计一种不同与传统AI的Transformer和自回归架构的原生量子AI模型。
 
-HQ-QID v21 explores a quantum AI architecture built from statevectors, density
-matrices, quantum channels, and measurements. The studies use these objects
-for error recovery, continual learning, adaptation to new examples, and
-associative memory. OpenQML runs the studies on classical hardware.
-`openqml.quantum_ai` also exports individual components for encoding text,
-building measurements, and aligning or recovering quantum states.
+We are designing a native quantum AI model distinct from the Transformer
+and autoregressive architectures of conventional AI. The direction explores
+how information can be encoded in quantum states, transformed by quantum
+channels and read through measurement, rather than relying on conventional
+attention or token-by-token generation.
+
+The current implementation is a collection of research components and
+simulation studies, not a finished general-purpose quantum language model.
+HQ-QID v21 combines channel recovery, continual learning, few-shot
+transfer and associative memory. The individual `openqml.quantum_ai`
+interfaces also support character-state encoding, quantum-state
+classification, and measurement. Selected numerical operations can run on
+OpenQML's native CPU or optional CUDA kernels, and components with circuit
+exports can be used directly in its common execution and conversion layer.
+
+[Python API](api.md#quantum-ai-research-apis)
 
 ## Install and run
 

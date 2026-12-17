@@ -1,13 +1,15 @@
 # Models and estimators
 
-Use a layer to map the last feature axis in an existing model. For a NumPy
-table, fit a classifier or regressor directly on `(rows, features)`, or fit
-`QuantumFeatureMap` to produce embeddings. A fitted classifier exposes
-`classes_` in the same order as its probability columns.
+OpenQML offers layers for existing neural networks, NumPy estimators for
+tabular data and architecture specifications for structured inputs.
+Layers operate on the last feature axis; classifiers and regressors take
+rows of features and expose familiar fit and prediction methods. Feature
+maps transform inputs into embeddings, and classifier probability columns
+follow the fitted `classes_` order.
 
-Use `HybridArchitecture` when the task has spatial, temporal, or graph
-structure. Its constructors define how each block consumes features and return
-a specification you can build in PyTorch, JAX, or Flax.
+For spatial, temporal or graph structure, `HybridArchitecture` specifies
+the model and how its blocks consume data before it is built for PyTorch,
+JAX or Flax.
 [Framework training](deep-learning.md) ·
 [Quantum state and measurement components](quantum-ai.md#use-individual-components)
 

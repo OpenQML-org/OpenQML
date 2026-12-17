@@ -1,17 +1,17 @@
 # Native quantum geometry
 
-Choose a geometry plan that matches the circuit's state. `QuantumMetricPlan`
-uses the Fubini–Study metric for pure states from unitary circuits.
-`quantum_fisher` prepares a `QuantumFisherPlan` for density matrices produced
-by channels, measurements, or resets. Both offer metric-vector products,
-damped natural-gradient directions, and spectral steps on PyTorch or JAX
-tensors.
+Quantum geometry describes how changes to parameters affect quantum states.
+`QuantumMetricPlan` works with the Fubini–Study metric for pure unitary
+states. For density matrices resulting from channels, measurement or
+reset, `quantum_fisher` prepares a `QuantumFisherPlan`. Both expose
+metric-vector products, damped natural-gradient directions and spectral
+updates with supported native PyTorch or JAX tensors.
 
-Use the parameter order declared by the plan. Bindings may be scalars or
-arrays with one shared sample axis. Pass `sample_weights` to weight the
-samples in the metric. Each solve prepares its inputs once and batches
-state evolution across samples. For the small, explicit SLD-QFIM used in
-HQ-QID's continual-learning study, see [Quantum AI](quantum-ai.md#hq-qid-v21).
+Bind parameters in the order declared by the plan. Use scalar bindings or
+a shared sample axis, optionally with sample weights. Each solve prepares
+the inputs once and batches state evolution over its samples. For the
+explicit SLD-QFIM in HQ-QID's continual-learning study, see
+[Quantum AI](quantum-ai.md#hq-qid-v21).
 
 | Method | Result |
 | --- | --- |

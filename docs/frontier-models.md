@@ -1,11 +1,16 @@
 # Stateful and generative models
 
-A recurrent `HybridArchitecture` reads a sequence of features and carries a
-density matrix between steps. A conditional Born generator maps a feature
-vector to a probability distribution over its visible register. The sequence
-model reads tokens encoded as shifted features and predicts an outcome
-distribution at each position. Build the architecture for PyTorch, JAX, or
-Flax. [Training a hybrid model](deep-learning.md#parameters-and-progressive-training)
+This part of the hybrid model library focuses on computation with internal
+state and on learned probability distributions. A recurrent
+`HybridArchitecture` carries a density matrix between steps, while a
+conditional Born generator maps a feature vector to outcome probabilities.
+The hybrid sequence model uses shifted input features and predicts an
+outcome distribution at each position. These are separate from OpenQML's
+native quantum AI research direction.
+
+Build the model with PyTorch, JAX or Flax and manage the returned state
+explicitly for stateful tasks.
+[Training a hybrid model](deep-learning.md#parameters-and-progressive-training)
 
 | Model | Entry point | Quantum computation |
 | --- | --- | --- |

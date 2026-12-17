@@ -1,10 +1,15 @@
 # Getting started with OpenQML
 
-Choose a starting point based on what you already have. A model or feature
-matrix can go straight to a layer or estimator. Portfolio research starts with
-an array of asset returns. For a circuit from another SDK, use `convert` or
-prepare it once with `plan_conversion`. The HQ-QID studies in `openqml.quantum_ai`
-generate their own simulated states, channels, and measurement data.
+OpenQML works at two levels. For machine learning and finance, you can start
+with arrays or tensors and use the model or portfolio interfaces directly.
+For quantum programs, you can build a circuit or import one from another
+SDK, then choose the output and execution path. The quantum AI research
+interfaces are available alongside these workflows: use your own labeled
+states with the classifier or explore the HQ-QID components independently.
+
+This guide leads from installation to the four main areas of the library.
+Each section links to the relevant reference for model configuration, circuit
+semantics, resource limits and backend options.
 
 ## Installation
 
