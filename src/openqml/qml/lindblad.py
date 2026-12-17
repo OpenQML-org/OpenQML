@@ -17,6 +17,7 @@ from ..errors import ResourceError, ValidationError
 from ..ir.core import integer
 from ..ir.observables import PauliString, z_observables
 from ..ir.parameters import _checked, real
+from ..runtime._dependencies import scipy_tolerance
 from ..sim.dense import _apply_matrix, _gate_matrix, _TensorOps
 
 
@@ -1446,7 +1447,15 @@ def _solve_hermitian_steady_state(
     linop = LinearOperator((n_vec, n_vec), matvec=matvec, dtype=np.float64)
     if restart is None:
         restart = min(n_vec, 100)
-    sol, info = gmres(linop, rhs_vec, x0=x0, rtol=tol, atol=0.0, restart=restart, maxiter=maxiter)
+    sol, info = gmres(
+        linop,
+        rhs_vec,
+        x0=x0,
+        atol=0.0,
+        restart=restart,
+        maxiter=maxiter,
+        **scipy_tolerance(gmres, tol),
+    )
     if info != 0:
         raise RuntimeError(
             f"GMRES did not converge in lindblad_steady_state "

@@ -10,10 +10,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
+from ..errors import ValidationError
+from ..ir import Circuit
+from ..ir.parameters import real
+from ._classifier import QuantumStateClassifier
 from ._native_dense import DenseQuantumKernels, adjoint, trace
 from ._native_dense import hermitian as _hermitianize
 
@@ -93,6 +97,9 @@ class AdaptiveMirroredPetzAndKLSeesaw(_ClosedLoopStudy):
     @staticmethod
     def build_biased_2qubit_channel(gamma_ad: float = 0.25, p_z: float = 0.15) -> list[np.ndarray]:
         """2-qubit coherent-drift + biased amplitude-damping + dephasing channel."""
+        gamma_ad, p_z = real(gamma_ad), real(p_z)
+        if not (0 <= gamma_ad <= 1 and 0 <= p_z <= 1):
+            raise ValidationError("gamma_ad and p_z must both lie in [0, 1].")
         paulis = _make_pauli_dict()
         # Coherent unitary drift U_drift = exp(-i * 0.55 * (X x I + 0.6 Z x X))
         h_drift = 0.55 * (
@@ -113,6 +120,41 @@ class AdaptiveMirroredPetzAndKLSeesaw(_ClosedLoopStudy):
         ]
         kraus = [u_drift @ np.kron(a, b) for a in q1_ops for b in q2_ops]
         return [k for k in kraus if np.linalg.norm(k, "fro") > 1e-12]
+
+    def to_circuit(
+        self,
+        *,
+        gamma_ad: float = 0.25,
+        p_z: float = 0.15,
+        sigma: np.ndarray | None = None,
+        t: float = 0.0,
+    ) -> Circuit:
+        """Return the two-wire noise channel, optionally followed by Petz recovery.
+
+        Supply a 4 × 4 prior density matrix as ``sigma`` to enable recovery.
+        The default ``t=0`` gives the standard map. Wire 0 receives the biased noise.
+        """
+        t = real(t)
+        noise = self.build_biased_2qubit_channel(gamma_ad, p_z)
+        circuit = Circuit(2).channel(noise, 0, 1)
+        if sigma is None:
+            if t:
+                raise ValidationError("A nonzero Petz rotation t requires a prior sigma.")
+            return circuit
+
+        from ..sim.qinfo_bottleneck import _to_complex_array, _validate_density_matrix
+
+        prior = _to_complex_array(sigma, "sigma")
+        if prior.shape != (4, 4):
+            raise ValidationError("sigma must be a 4 × 4 density matrix.")
+        kernels = self._kernels
+        recovery = self._rotated_petz(
+            kernels,
+            kernels.array(np.stack(noise)),
+            kernels.array(_validate_density_matrix(prior)),
+            t,
+        )
+        return circuit.channel(kernels.host(recovery), 0, 1)
 
     @staticmethod
     def rotated_petz_kraus(
@@ -137,7 +179,8 @@ class AdaptiveMirroredPetzAndKLSeesaw(_ClosedLoopStudy):
         total = kernels.matmul(adjoint(rec), rec).sum(axis=0)
         rem = _hermitianize(kernels.eye(d_out) - total)
         evals, evecs = xp.linalg.eigh(rem)
-        if float(evals[-1]) > 1e-10:
+        residual = kernels.host(evals)
+        if residual[-1] > 1e-10:
             rem_sqrt = kernels.matmul(evecs * xp.sqrt(xp.clip(evals, 0.0, None)), adjoint(evecs))
             # Embed the residual factor in Kraus operators with d_in output rows.
             n_blocks = (d_out + d_in - 1) // d_in
@@ -146,6 +189,9 @@ class AdaptiveMirroredPetzAndKLSeesaw(_ClosedLoopStudy):
                 zeros = kernels.array(np.zeros((pad, d_out), dtype=np.complex128))
                 rem_sqrt = xp.concatenate((rem_sqrt, zeros), axis=0)
             rec = xp.concatenate((rec, rem_sqrt.reshape(n_blocks, d_in, d_out)), axis=0)
+        if residual[0] < -1e-12:
+            # An ill-conditioned inverse can make the stacked recovery slightly expansive.
+            rec = kernels.polar(rec.reshape(-1, d_out)).reshape(rec.shape)
         return rec
 
     @staticmethod
@@ -686,6 +732,12 @@ class ClosedLoopQuantumSSLAndActiveEngine(_ClosedLoopStudy):
                 labels.append(c_idx)
         return states, np.array(labels, dtype=int)
 
+    def classifier(self, circuit=None, *, wires=None, max_memory_mb=256) -> QuantumStateClassifier:
+        """Use the study's Bures classifier on labeled states or a circuit feature map."""
+        return QuantumStateClassifier(
+            circuit, wires=wires, backend=self.backend, max_memory_mb=max_memory_mb
+        )
+
     def _bw_barycenter_classify(self, train_states, train_labels, test_states, test_labels):
         k = self._kernels
         centers = k.xp.stack(
@@ -910,6 +962,11 @@ class ClosedLoopQuantumSSLAndActiveEngine(_ClosedLoopStudy):
 class ClosedLoopQAMDenoisedPipeline(_ClosedLoopStudy):
     """Study associative memory denoising and subword encoding on simulated states."""
 
+    def to_circuit(self) -> Circuit:
+        """Return the unconditional QAM channel with basin bits 0 and 1 and noise bit 2."""
+        kraus, _ = self.build_unconditional_multibasin_qam_kraus()
+        return Circuit(3).channel(kraus, 0, 1, 2)
+
     @staticmethod
     def build_unconditional_multibasin_qam_kraus() -> tuple[list[np.ndarray], list[np.ndarray]]:
         """4-basin CPTP Quantum Associative Memory on 3 qubits (d = 8)."""
@@ -1118,6 +1175,10 @@ class OmegaClosedLoopV21Report:
     qam_denoised_fid: float
     subword_oov_acc: float
     subword_order_dist: float
+
+    def to_dict(self) -> dict[str, float]:
+        """Return the study metrics as JSON-compatible numbers."""
+        return asdict(self)
 
 
 class QuantumOmegaClosedLoopV21:

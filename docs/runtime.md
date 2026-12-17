@@ -335,6 +335,15 @@ can store sparse terms and sums in a checkpoint. When loading a trusted
 checkpoint with a large register, set `max_register_bits` to cover its
 quantum and classical registers together.
 
+`oq.CrossFrameworkQNode` accepts a sparse Pauli string, a sparse Hamiltonian
+or a sequence of readouts. With parameters shaped `(..., P)` and `M` readouts,
+`node(theta)` returns `(..., M)` and `node.jacobian(theta)` returns
+`(..., M, P)`. If you already have the output gradient, use
+`node.vjp(theta, gradient)` to get `(..., P)` without storing the Jacobian.
+To preserve the parameter order of a Qiskit circuit `qc`, pass
+`param_names=qc.parameters`. For PyTorch, construct the node before calling
+`torch.compile(node.torch_apply)` so the sparse plan is ready before tracing.
+
 For low-entanglement circuits, `oq.sim.MPSBackend` shares intermediate
 contractions across local readouts. To bound truncation error, call
 `oq.sim.certified_readout(circuit, [z], absolute_error=1e-10)` and inspect

@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from ..errors import ValidationError, dependency_error
+from ..errors import ValidationError
 from ..ir.core import Circuit
 from .quantum import CardinalityProblem
 
@@ -993,7 +993,7 @@ def optimize_cardinality_portfolio(
                 shifted.flat[:: sym.shape[0] + 1] -= floor
                 cho_factor(shifted, lower=True, check_finite=False)
                 cov_mat = sym
-            except Exception:
+            except np.linalg.LinAlgError:
                 cov_mat = None
         if cov_mat is None:
             evals, evecs = np.linalg.eigh(sym)
@@ -1056,17 +1056,12 @@ def optimize_cardinality_portfolio(
         cov_sub = cov_mat[np.ix_(support, support)]
         mu_sub = mu[support]
         if k > 32:
-            try:
-                from scipy.linalg import eigvalsh as _sp_eigvalsh
+            from scipy.linalg import eigvalsh
 
-                max_eig = max(
-                    float(
-                        _sp_eigvalsh(cov_sub, subset_by_index=[k - 1, k - 1], check_finite=False)[0]
-                    ),
-                    1e-12,
-                )
-            except ImportError:
-                max_eig = max(float(np.max(np.linalg.eigvalsh(cov_sub))), 1e-12)
+            max_eig = max(
+                float(eigvalsh(cov_sub, subset_by_index=[k - 1, k - 1], check_finite=False)[0]),
+                1e-12,
+            )
         else:
             max_eig = max(float(np.max(np.linalg.eigvalsh(cov_sub))), 1e-12)
         lip = max(ra * max_eig, 1e-8)
@@ -1264,15 +1259,10 @@ class QuantumBlackLittermanAllocator:
                         raise ValidationError("view_uncertainty must be symmetric.")
                     omega = 0.5 * (omega + omega.T)
                     try:
-                        from scipy.linalg import cho_factor as _cho_f
+                        from scipy.linalg import cho_factor
 
-                        _cho_f(omega, lower=True, check_finite=False)
-                    except ImportError:
-                        if float(np.min(np.linalg.eigvalsh(omega))) <= 0.0:
-                            raise ValidationError(
-                                "view_uncertainty must be symmetric positive definite."
-                            ) from None
-                    except Exception as exc:
+                        cho_factor(omega, lower=True, check_finite=False)
+                    except np.linalg.LinAlgError as exc:
                         raise ValidationError(
                             "view_uncertainty must be symmetric positive definite."
                         ) from exc
@@ -1295,7 +1285,7 @@ class QuantumBlackLittermanAllocator:
 
                     cf = cho_factor(M, lower=True, check_finite=False)
                     sol_k = cho_solve(cf, rhs_k, check_finite=False)
-                except Exception:
+                except np.linalg.LinAlgError:
                     sol_k = np.linalg.solve(M, rhs_k)
                 post_cov_mean = tau_cov - S @ sol_k[:, :n]
                 mu_bl = pi + S @ sol_k[:, n]
@@ -1751,10 +1741,7 @@ def optimize_qaoa_ising_lbfgs(
     """
     Minimize p-layer QAOA Ising energy using L-BFGS-B with exact C99 reverse-mode adjoint gradients.
     """
-    try:
-        from scipy.optimize import minimize
-    except ImportError as exc:
-        raise dependency_error("scipy", "finance") from exc
+    from scipy.optimize import minimize
 
     c_arr = np.ascontiguousarray(cost_diag, dtype=np.float64).reshape(-1)
     dim = c_arr.shape[0]
@@ -1988,11 +1975,11 @@ class HierarchicalRiskParityAllocator:
             raise ValidationError("cov diagonal variances must be non-negative.")
         # Fast Cholesky SPD check (O(N^3/3)); fall back to eigvalsh only for boundary/PSD matrices
         try:
-            from scipy.linalg import cho_factor as _cho_f
+            from scipy.linalg import cho_factor
 
-            _cho_f(c, lower=True, check_finite=False)
+            cho_factor(c, lower=True, check_finite=False)
             return c
-        except Exception:
+        except np.linalg.LinAlgError:
             pass
         min_eig = float(np.min(np.linalg.eigvalsh(c)))
         if min_eig < -1e-10:
@@ -2037,11 +2024,8 @@ class HierarchicalRiskParityAllocator:
 
     def allocate_hrp(self, cov: np.ndarray, *, linkage_method: str = "single") -> dict[str, Any]:
         """Compute López de Prado (2016) Hierarchical Risk Parity portfolio weights."""
-        try:
-            from scipy.cluster.hierarchy import leaves_list, linkage
-            from scipy.spatial.distance import squareform
-        except ImportError as exc:
-            raise dependency_error("scipy", "finance") from exc
+        from scipy.cluster.hierarchy import leaves_list, linkage
+        from scipy.spatial.distance import squareform
 
         c = self._validate_covariance(cov)
         n = int(c.shape[0])
@@ -2126,21 +2110,14 @@ class HierarchicalRiskParityAllocator:
         diag_c = np.diag(c)
         diag_scale = float(np.max(diag_c))
         eig_thresh = 1e-12 * max(diag_scale, 1.0)
-        needs_ridge = True
-        try:
-            from scipy.linalg import cho_factor as _cho_f
-            from scipy.linalg import cho_solve as _cho_s
+        from scipy.linalg import cho_factor, cho_solve
 
-            c_shift = c.copy()
-            c_shift.flat[:: n + 1] -= eig_thresh
-            _cho_f(c_shift, lower=True, check_finite=False)
+        c_shift = c.copy()
+        c_shift.flat[:: n + 1] -= eig_thresh
+        try:
+            cho_factor(c_shift, lower=True, check_finite=False)
             needs_ridge = False
-            has_cho = True
-        except ImportError:
-            has_cho = False
-            needs_ridge = float(np.min(np.linalg.eigvalsh(c))) <= eig_thresh
-        except Exception:
-            has_cho = True
+        except np.linalg.LinAlgError:
             needs_ridge = True
 
         if needs_ridge:
@@ -2166,21 +2143,13 @@ class HierarchicalRiskParityAllocator:
                 break
             np.copyto(hess, c_opt)
             hess.flat[::diag_stride] += b / (y * y)
-            if has_cho:
-                try:
-                    cf = _cho_f(hess, lower=True, check_finite=False)
-                    step = _cho_s(cf, -grad, check_finite=False)
-                except Exception:
-                    damp = max(1e-8 * float(np.max(np.abs(np.diag(hess)))), 1e-12)
-                    hess.flat[::diag_stride] += damp
-                    step = np.linalg.solve(hess, -grad)
-            else:
-                try:
-                    step = np.linalg.solve(hess, -grad)
-                except np.linalg.LinAlgError:
-                    damp = max(1e-8 * float(np.max(np.abs(np.diag(hess)))), 1e-12)
-                    hess.flat[::diag_stride] += damp
-                    step = np.linalg.solve(hess, -grad)
+            try:
+                cf = cho_factor(hess, lower=True, check_finite=False)
+                step = cho_solve(cf, -grad, check_finite=False)
+            except np.linalg.LinAlgError:
+                damp = max(1e-8 * float(np.max(np.abs(np.diag(hess)))), 1e-12)
+                hess.flat[::diag_stride] += damp
+                step = np.linalg.solve(hess, -grad)
             # Backtracking line search preserving y > 0 with O(1) quadratic objective update
             alpha = 1.0
             while np.any(y + alpha * step <= 0.0):

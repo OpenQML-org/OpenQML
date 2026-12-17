@@ -1,5 +1,6 @@
 """Exact adjoint products on disconnected factors of individual readout cones."""
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -9,6 +10,21 @@ from ..ir.observables import PauliString, _pauli_sites, _pauli_terms
 from ..sim.execution import _components, _materialize
 from ..sim.readout import _backward_cone, _gate_index
 from ._common import _real_array
+
+
+def _cone_components(circuit, support, positions, max_width):
+    """Stop tracing when a connected factor must exceed the state budget."""
+    live = set(support)
+    indices = []
+    # Each connected factor contains at least one readout wire, so disjoint
+    # factors can use more wires in total than fit in a single state.
+    limit = max_width * len(support)
+    for i in _backward_cone(circuit.operations, live, positions):
+        if len(live) > limit or 2 * len(circuit.operations[i].qubits) > max_width:
+            raise ResourceError("Adjoint state or local matrix exceeds max_memory_mb.")
+        indices.append(i)
+    indices.reverse()
+    return _components(circuit, indices)[1]
 
 
 @dataclass(frozen=True, eq=False)
@@ -23,9 +39,16 @@ class LocalAdjoint:
     def prepare(cls, circuit, observables, names, budget):
         from .adjoint import AdjointPlan, _check_adjoint
 
+        # One complex128 vector is a lower bound. Check the complete workspace
+        # of each new factor before spelling out the corresponding Pauli words.
+        max_width = math.floor(math.log2(budget) + 20) - 4
+        scratch = 8 * (len(observables) + 1) / (1 << 20)
+        if scratch >= budget:
+            raise ResourceError("Adjoint readout contraction exceeds max_memory_mb.")
         positions = _gate_index(circuit.operations)
         cones, drafts, terms, products = {}, {}, [], set()
-        factor_count = links = 0
+        factor_count = 0
+        peak = 0.0
         for output, observable in enumerate(observables):
             for term in _pauli_terms(observable):
                 if not term.coefficient:
@@ -36,33 +59,40 @@ class LocalAdjoint:
                 labels = {q: p for q, p in sites if q in positions}
                 support = tuple(labels)
                 if support not in cones:
-                    indices = tuple(_backward_cone(circuit.operations, set(support), positions))[
-                        ::-1
-                    ]
-                    cones[support] = _components(circuit, indices)[1]
+                    components = _cone_components(circuit, support, positions, max_width)
+                    if scratch + 3 * 8 * len(components) / (1 << 20) >= budget:
+                        raise ResourceError("Adjoint readout contraction exceeds max_memory_mb.")
+                    parts = []
+                    for wires, indices in components:
+                        key = (wires, indices)
+                        if key not in drafts:
+                            if len(wires) > max_width:
+                                raise ResourceError("Adjoint state exceeds max_memory_mb.")
+                            child = _materialize(circuit, wires, indices)
+                            peak = max(peak, _check_adjoint(child, None, budget - scratch))
+                            drafts[key] = child, {}
+                        # Share the factor without retaining duplicate gate indices.
+                        parts.append((wires, drafts[key][1]))
+                    cones[support] = parts
                 factors = []
-                for wires, indices in cones[support]:
-                    queries = drafts.setdefault((wires, indices), {})
+                for wires, queries in cones[support]:
                     word = "".join(labels.get(q, "I") for q in wires)
                     if word not in queries:
                         queries[word] = factor_count
                         factor_count += 1
+                        scratch += 4 * 8 / (1 << 20)
+                    scratch += 3 * 8 / (1 << 20)
+                    if peak > budget - scratch:
+                        raise ResourceError("Adjoint readout contraction exceeds max_memory_mb.")
                     factors.append(queries[word])
                 if len(factors) > 1:
                     products.update(factors)
-                links += len(factors)
                 terms.append((output, term.coefficient, tuple(factors)))
 
-        scratch = 8 * (4 * factor_count + 3 * links + len(observables) + 1) / (1 << 20)
-        if scratch >= budget:
-            raise ResourceError("Adjoint readout contraction exceeds max_memory_mb.")
         available = budget - scratch
         selected = set(names)
         groups = []
-        peak = 0.0
-        for (wires, indices), queries in drafts.items():
-            child = _materialize(circuit, wires, indices)
-            peak = max(peak, _check_adjoint(child, None, available))
+        for child, queries in drafts.values():
             params = tuple(p for p in child.parameters if p in selected)
             local = AdjointPlan(
                 child, tuple(map(PauliString, queries)), params, max_memory_mb=available

@@ -1,4 +1,4 @@
-"""Lazy optional imports and installation advice; never runtime installation."""
+"""Dependency compatibility, lazy imports and installation advice."""
 
 from importlib import import_module
 
@@ -20,9 +20,17 @@ INTEGRATION_EXTRAS = {
 }
 
 
+def scipy_tolerance(solver, value):
+    """SciPy sparse solvers renamed tol to rtol in 1.12."""
+    from inspect import signature
+
+    key = "rtol" if "rtol" in signature(solver).parameters else "tol"
+    return {key: value}
+
+
 def install_hint(name):
     extra = INTEGRATION_EXTRAS.get(name, name)
-    package = "openqml" if extra == "numpy" else f"openqml[{extra}]"
+    package = "openqml" if extra in {"numpy", "scipy"} else f"openqml[{extra}]"
     return f'python -m pip install "{package}"'
 
 

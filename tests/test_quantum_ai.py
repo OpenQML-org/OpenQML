@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
-
-pytest.importorskip("scipy")
 
 from openqml import quantum_ai as qai
 from openqml import statevector
@@ -1616,6 +1616,18 @@ def test_v11_floquet_time_crystal_memory_and_krylov_recall() -> None:
     assert int(rec.top_turn_indices[0]) == 1
 
 
+def test_floquet_isolation_distinguishes_tiny_leakage_from_roundoff():
+    dtc = qai.FloquetTimeCrystalMemory(
+        qai.FloquetDTCConfig(num_sectors=2, spins_per_sector=1, leakage_strength=1e-9)
+    )
+    isolated = dtc.build_floquet_unitary(leakage=0.0)
+    assert dtc.measure_krylov_isolation(64, isolated)["max_leakage"] == 0
+    tiny = pytest.approx(1e-18, rel=1e-6, abs=0)
+    assert dtc.measure_krylov_isolation(2)["max_leakage"] == tiny
+    dtc.encode_turn(1, np.array([1.0]))
+    assert dtc.resonant_recall(1, np.array([1.0]), num_cycles=2).cross_talk_leakage == tiny
+
+
 def test_v11_holographic_bulk_cognition_wedge_and_modular_flow() -> None:
     """HaPPY [[5,1,3]] recovers bulk exactly from any 3-site wedge and obeys exact KMS modular
     flow.
@@ -2411,6 +2423,8 @@ def test_v21_omega_closedloop_intelligence():
     from openqml.quantum_ai import QuantumOmegaClosedLoopV21
 
     rep = QuantumOmegaClosedLoopV21().run_full_closedloop_benchmark(seed=21)
+    metrics = json.loads(json.dumps(rep.to_dict(), allow_nan=False))
+    assert metrics["ssl_ood_pretrained_acc"] == rep.ssl_ood_pretrained_acc
 
     # Pillar 1: Adaptive Mirrored Polar-MM Petz & KL-Collapse Biconvex Seesaw
     assert rep.f_sigma_polar > rep.f_sigma_std + 0.08

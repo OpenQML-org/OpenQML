@@ -49,12 +49,13 @@ solver selection, and specialist pricing interfaces.
 
 ## Quantum AI research APIs
 
-Install `openqml[quantum-ai]` to enable the SciPy-backed components. The
-HQ-QID v21 backend option is available in OpenQML 0.76.8 and later.
-Access the following interfaces through `openqml.quantum_ai`.
+The standard installation includes SciPy. Access the following interfaces
+through `openqml.quantum_ai`.
 
 | Symbol | Input and result |
 | --- | --- |
+| `QuantumStateClassifier(circuit=None, *, wires=None, backend="auto", max_memory_mb=256)` | Fit states or parameter rows with `.fit(X, y)`. Use `.predict(X)` for labels, `.score(X, y)` for accuracy and `.transform(X)` for squared Bures distances in `classes_` order. |
+| `hardware_efficient_layer_spec(num_qubits, layers=1, *, input_layers=0, observables=None, max_operations=100_000)` | Return a `LayerSpec` for the same angle order as `export_to_openqml_circuit`. The first `input_layers` take features and the rest take weights. |
 | `QuantumOmegaClosedLoopV21(backend="auto")` | `.backend` reports the selected execution path. `.run_full_closedloop_benchmark(seed=21)` returns an `OmegaClosedLoopV21Report` with recovery, continual-learning, transfer, and readout metrics. |
 | `AdaptiveMirroredPetzAndKLSeesaw`, `ZeroForgettingSU8ContinualEngine`, `ClosedLoopQuantumSSLAndActiveEngine`, `ClosedLoopQAMDenoisedPipeline` | Each accepts `backend=` and exposes `.run(seed=21)` for its individual study. The combined engine exposes them as `petz_kl`, `qcl_su8`, `ssl_active`, and `qam_oov`. |
 | `CharacterQuantumEncoder` | Accepts a vocabulary, `QuantumEncodingConfig`, and optional seed. `.encode_text(text)` returns one `CharacterQuantumState` per encoded character. |

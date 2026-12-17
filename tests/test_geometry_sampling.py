@@ -365,6 +365,27 @@ def test_sparse_sampling_limits_coherent_work_to_live_components(monkeypatch):
     assert sum(full.values()) == 91 and all(k[:32] == k[32:] for k in full)
 
 
+def test_projected_sampling_tracks_swapped_wires_and_untouched_controls():
+    width = 10**30
+    source = oq.Circuit(width).ry(0.75, 0)
+    builder = oq.CircuitBuilder.from_circuit(source)
+    for i in range(1, 100):
+        builder.rxx(0.24, i, i + 1)
+    c = builder.h(100).build()
+    options = dict(shots=1024, seed=88, max_memory_mb=1)
+    expected = oq.sample(source, qubits=(0,), **options)
+    assert set(expected) == {"0", "1"}
+    for swapped in (c.swap(0, 100), c.iswap(0, 100)):
+        assert oq.sample(swapped, qubits=(100,), **options) == expected
+    for controlled in (c.cry(0.4, 0, 100), c.cswap(0, 1, 100)):
+        assert oq.sample(controlled, qubits=(0,), **options) == expected
+
+
+def test_projected_sampling_keeps_iswap_phase_before_interference():
+    c = oq.Circuit(10**30).t(0).h(0).iswap(0, 1).sdg(1).h(1).x(1).cx(1, 2)
+    assert oq.sample(c, qubits=(1, 2), shots=1024, seed=88) == {"11": 1024}
+
+
 def test_qubit_projection_rejects_ambiguous_layouts_and_respects_limits():
     c = oq.Circuit(10**12).rx(0.8, 7)
     for invalid in ((), [7, 7], [-1], [True], {7}, [10**12], "7", 7):

@@ -18,7 +18,6 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -43,23 +42,6 @@ __all__ = [
 
 _Observable = Hamiltonian | SparseHamiltonian | PauliString | SparsePauliString
 _LOG2 = math.log(2.0)
-_SCIPY_LINALG: Any = None
-_SCIPY_LINALG_CHECKED: bool = False
-
-
-def _get_scipy_linalg() -> Any:
-    """Lazily import scipy.linalg on first use."""
-    global _SCIPY_LINALG, _SCIPY_LINALG_CHECKED
-    if not _SCIPY_LINALG_CHECKED:
-        try:
-            from scipy import linalg as _sla
-
-            _SCIPY_LINALG = _sla
-        except ImportError:
-            _SCIPY_LINALG = None
-        _SCIPY_LINALG_CHECKED = True
-    return _SCIPY_LINALG
-
 
 # Internal validation & numerical helpers
 
@@ -178,47 +160,21 @@ def _safe_norm(vec: np.ndarray) -> float:
     return m * float(np.linalg.norm(a / m))
 
 
-def _hermitian_gram_ah_a(a_mat: np.ndarray, *, full: bool = False) -> np.ndarray:
-    """Compute Hermitian Gram matrix A^H A (shape P x P) via BLAS ZHERK when available.
+def _hermitian_gram(a_mat: np.ndarray, *, dual: bool, full: bool) -> np.ndarray:
+    """Compute A^H A or its sample-space dual, filling only the lower triangle by default."""
+    a = np.ascontiguousarray(a_mat, dtype=np.complex128)
+    if not a.size:
+        size = a.shape[0 if dual else 1]
+        return np.zeros((size, size), dtype=np.complex128)
+    from scipy.linalg.blas import zherk
 
-    When ``full=False``, only the lower triangle is guaranteed populated (suitable for
-    lower-triangular Cholesky factorization). When ``full=True``, the full Hermitian matrix
-    is populated.
-    """
-    a_c = np.ascontiguousarray(a_mat, dtype=np.complex128)
-    sla = _get_scipy_linalg()
-    if sla is not None and a_c.shape[0] > 0 and a_c.shape[1] > 0:
-        # C-contiguous A (N, P) has F-contiguous transpose A.T (P, N).
-        # ZHERK(trans=0, lower=1) on A.T computes A.T @ (A.T)^H = (A^H @ A)^* in the lower triangle.
-        gram = sla.blas.zherk(1.0, a_c.T, trans=0, lower=1)
-        np.conjugate(gram, out=gram)
-        if full:
-            p = gram.shape[0]
-            triu = np.triu_indices(p, k=1)
-            gram[triu] = gram.T[triu].conj()
-            gram[np.arange(p), np.arange(p)] = gram.diagonal().real
-        return gram
-    gram = a_c.conj().T @ a_c
-    return 0.5 * (gram + gram.conj().T)
-
-
-def _hermitian_gram_aa_h(a_mat: np.ndarray, *, full: bool = False) -> np.ndarray:
-    """Compute dual sample-space Gram matrix A A^H (shape N x N) via BLAS ZHERK when available."""
-    a_c = np.ascontiguousarray(a_mat, dtype=np.complex128)
-    sla = _get_scipy_linalg()
-    if sla is not None and a_c.shape[0] > 0 and a_c.shape[1] > 0:
-        # C-contiguous A (N, P) has F-contiguous transpose A.T (P, N).
-        # ZHERK(trans=2, lower=1) on A.T computes (A.T)^H @ A.T = (A @ A^H)^* in the lower triangle.
-        gram = sla.blas.zherk(1.0, a_c.T, trans=2, lower=1)
-        np.conjugate(gram, out=gram)
-        if full:
-            n = gram.shape[0]
-            triu = np.triu_indices(n, k=1)
-            gram[triu] = gram.T[triu].conj()
-            gram[np.arange(n), np.arange(n)] = gram.diagonal().real
-        return gram
-    gram = a_c @ a_c.conj().T
-    return 0.5 * (gram + gram.conj().T)
+    # The Fortran-contiguous transpose gives the conjugate of the desired Gram matrix.
+    gram = zherk(1.0, a.T, trans=2 if dual else 0, lower=1)
+    np.conjugate(gram, out=gram)
+    if full:
+        triu = np.triu_indices(gram.shape[0], k=1)
+        gram[triu] = gram.T[triu].conj()
+    return gram
 
 
 def _mirror_lower_to_full_hermitian(mat: np.ndarray) -> np.ndarray:
@@ -244,14 +200,15 @@ def _solve_hermitian_shifted(
     idx = np.arange(n)
     mat[idx, idx] = mat[idx, idx].real + diag_shift
 
-    sla = _get_scipy_linalg()
-    if sla is not None and diag_shift > 0.0:
+    if diag_shift > 0.0 and n:
+        from scipy.linalg import cho_factor, cho_solve
+
         try:
-            c_fac, lower = sla.cho_factor(mat, lower=True, overwrite_a=False, check_finite=False)
-            sol = sla.cho_solve((c_fac, lower), rhs, check_finite=False)
+            c_fac, lower = cho_factor(mat, lower=True, overwrite_a=False, check_finite=False)
+            sol = cho_solve((c_fac, lower), rhs, check_finite=False)
             if np.all(np.isfinite(sol)):
                 return sol
-        except sla.LinAlgError:
+        except np.linalg.LinAlgError:
             pass
 
     full_mat = mat if is_full else _mirror_lower_to_full_hermitian(mat)
@@ -1276,7 +1233,7 @@ class QuantumVMCSolver:
         force = delta_o.conj().T @ w_delta_e  # (P,)
 
         a_mat = delta_o * np.abs(psi_act)[:, None]
-        qgt = _hermitian_gram_ah_a(a_mat, full=True)
+        qgt = _hermitian_gram(a_mat, dual=False, full=True)
         return qgt, force, energy, variance
 
     def exact_energy(self) -> tuple[float, float]:
@@ -1449,7 +1406,7 @@ class QuantumVMCSolver:
 
         force = delta_o.conj().T @ (w_act * delta_e)  # (P,)
         a_mat = delta_o * np.sqrt(w_act)[:, None]
-        qgt = _hermitian_gram_ah_a(a_mat, full=True)
+        qgt = _hermitian_gram(a_mat, dual=False, full=True)
 
         return qgt, force, energy, max(0.0, variance)
 
@@ -1514,12 +1471,12 @@ class QuantumVMCSolver:
                 if b_scale == 0.0:
                     return np.zeros_like(force), grad_norm
                 b_scaled = b_c / b_scale
-                t_lower = _hermitian_gram_aa_h(a_mat, full=False)
+                t_lower = _hermitian_gram(a_mat, dual=True, full=False)
                 y = _solve_hermitian_shifted(t_lower, b_scaled, diag_shift, is_full=False)
                 u = a_mat.conj().T @ y
                 scale = b_scale
             else:
-                s_lower = _hermitian_gram_ah_a(a_mat, full=False)
+                s_lower = _hermitian_gram(a_mat, dual=False, full=False)
                 f_scaled = force / f_scale
                 u = _solve_hermitian_shifted(s_lower, f_scaled, diag_shift, is_full=False)
                 scale = f_scale

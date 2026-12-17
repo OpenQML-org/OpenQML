@@ -18,6 +18,7 @@ from ._dependencies import install_hint
 
 _INTEGRATIONS = {
     "numpy": "numpy",
+    "scipy": "scipy",
     "torch": "torch",
     "jax": "jax",
     "flax": "flax",
@@ -187,6 +188,7 @@ def environment_report(*, check_imports=False, include_sizes=False, import_timeo
         "cirq",
         "symbolic",
         "compute",
+        "finance",
         "quantum-ai",
         "dev",
     }

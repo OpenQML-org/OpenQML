@@ -1069,13 +1069,11 @@ class QuantumFactorCVaRAllocator:
         mu = np.mean(R, axis=0)
         losses_mat = -R  # (T, N)
 
-        # Solve exact Rockafellar-Uryasev CVaR LP when scipy is available; otherwise
-        # fall back to normalized exact-subgradient projection on the capped simplex.
+        from scipy import sparse
+        from scipy.optimize import linprog
+
         best_w: np.ndarray | None = None
         try:
-            from scipy import sparse
-            from scipy.optimize import linprog
-
             inv_tail = 1.0 / ((1.0 - self.alpha) * float(T))
             c = np.concatenate(
                 [
@@ -1107,7 +1105,7 @@ class QuantumFactorCVaRAllocator:
                 best_w = self._project_capped_simplex(
                     np.asarray(lp_res.x[:N], dtype=np.float64), cap
                 )
-        except Exception:
+        except (RuntimeError, ArithmeticError, np.linalg.LinAlgError):
             best_w = None
 
         if best_w is None:

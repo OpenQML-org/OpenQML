@@ -388,3 +388,29 @@ def test_many_sparse_error_bounds_fit_without_a_split_by_output_table():
         np.abs(np.asarray(r.values) - math.cos(0.57)) > np.asarray(r.absolute_error_bounds) + 1e-12
     ):
         pytest.fail("State-distance bounds must cover truncation on every output.")
+
+
+@pytest.mark.parametrize("max_work", [64, 128])
+def test_nonzero_schmidt_tail_cannot_pass_zero_tolerance_after_squaring(max_work):
+    c = oq.Circuit(2).ry(2e-200, 0).cx(0, 1)
+    words = [oq.SparsePauliString(2, {0: "X", 1: "X"}, 1e200)] * 16
+    engine = oq.sim.MPSBackend(max_bond_dimension=2, max_work=max_work)
+    exact = engine.readout(c, words, absolute_error=0)
+    np.testing.assert_allclose(exact.values, 2.0, atol=1e-14, rtol=0)
+    limited = oq.sim.MPSBackend(max_bond_dimension=1, max_work=max_work, max_discarded_weight=0)
+    with pytest.raises(oq.ResourceError, match="tolerance"):
+        limited.readout(c, words, absolute_error=0)
+    with pytest.raises(oq.ResourceError, match="max_discarded_weight"):
+        oq.expectations(c, words, backend=limited)
+    result = limited.readout(c, words, absolute_error=0, strict=False)
+    assert result.discarded_weight > 0
+    assert np.all(np.abs(np.asarray(result.values) - 2) <= result.absolute_error_bounds)
+
+
+def test_qb_svd_counts_both_unresolved_and_truncated_small_singular_values():
+    from openqml.sim._mps import _hmt_qb_svd
+
+    block = np.diag([1.0] + [1e-10] * 47)
+    result = _hmt_qb_svd(block, max_bond=1, tolerance=0)
+    assert result is not None
+    assert result[3] == pytest.approx(47e-20, rel=1e-12, abs=0)

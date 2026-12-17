@@ -113,8 +113,12 @@ def test_environment_options_are_validated(kwargs):
 
 def test_observed_environment_and_report_cli_are_machine_readable(tmp_path):
     report = oq.environment_report()
-    if not (report["status"] == "ok" and report["dependency_count"] == 4):
-        pytest.fail("Unexpected result.")
+    assert report["status"] == "ok"
+    assert report["dependency_count"] == len(report["dependencies"])
+    assert report["integrations"]["scipy"]["required"]
+    assert report["integrations"]["scipy"]["install_command"] == 'python -m pip install "openqml"'
+    aliases = oq.environment_report(extras=("finance", "quantum-ai"))
+    assert aliases["dependencies"] == report["dependencies"]
     if report["scope"] != "observed_environment_not_universal_compatibility":
         pytest.fail("Unexpected result.")
     target = tmp_path / "environment.json"

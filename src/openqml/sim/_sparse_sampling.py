@@ -11,6 +11,7 @@ from ..ir.core import UNITARY_GATES, Circuit, _require_circuit, integer
 
 _DIAGONAL = frozenset({"z", "s", "sdg", "t", "tdg", "p", "rz", "cz", "cp", "crz", "rzz"})
 _PERMUTATIONS = frozenset({"x", "y", "cx", "cy", "ccx", "swap", "iswap", "cswap"})
+_CONTROLLED = frozenset({"cx", "cy", "ccx", "ch", "crx", "cry"})
 
 
 def measure_subset(circuit, qubits, options):
@@ -51,9 +52,12 @@ def _cone(circuit, live, budget):
         classical = coherent.isdisjoint(wires)
         if classical and name in _DIAGONAL:
             continue
-        if classical and name in _PERMUTATIONS:
-            if name in {"cx", "cy", "ccx"} and live is not None and wires[-1] not in live:
+        if classical and live is not None:
+            if name in _CONTROLLED and wires[-1] not in live:
                 continue
+            if name == "cswap" and live.isdisjoint(wires[1:]):
+                continue
+        if classical and name in _PERMUTATIONS:
             permutations.append(op)
             budget -= 64 + 128 * len(wires)
         else:
@@ -63,7 +67,12 @@ def _cone(circuit, live, budget):
         if budget <= 0:
             raise ResourceError("Sampling cone exceeds max_memory_mb.")
         if live is not None:
-            live.update(wires)
+            if classical and name in {"swap", "iswap"}:
+                # A Z readout of one output needs only the opposite input.
+                if (wires[0] in live) != (wires[1] in live):
+                    live.symmetric_difference_update(wires)
+            else:
+                live.update(wires)
     gates.reverse()
     permutations.reverse()
     return split_circuit(Circuit(circuit.num_qubits, tuple(gates))), permutations, budget

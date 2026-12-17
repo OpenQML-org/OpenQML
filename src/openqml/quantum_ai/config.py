@@ -6,8 +6,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..errors import ValidationError
 
-class QuantumAIError(ValueError):
+
+class QuantumAIError(ValidationError, ValueError):
     """Raised when a pure-quantum AI operation encounters invalid quantum state or config."""
 
 

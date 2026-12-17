@@ -13,14 +13,14 @@ and execution when you need it.
 
 ### Quantum AI
 
-HQ-QID v21 explores learning and inference built from quantum states, channels,
-and measurements. Its four simulation studies cover channel recovery and bosonic
-error correction, continual learning on SU(8), few-shot transfer and active
-labeling, and associative memory with SU(4) subword encoding. The report records
-fidelity, accuracy, and numerical error for each study. Use
-`QuantumOmegaClosedLoopV21` to run all four, or use `openqml.quantum_ai` to work
-with individual encoders, measurements, and recovery methods. The studies use
-OpenQML's C99 CPU kernels, optional Triton CUDA kernels, or NumPy.
+Use `QuantumStateClassifier` to fit class prototypes to labeled states or
+to the outputs of a circuit. You can select the wires that carry the features
+you need. Character encoders, Petz recovery and associative memory also
+produce OpenQML circuits, so you can combine them with your own gates.
+
+`QuantumOmegaClosedLoopV21` runs four simulation studies covering channel
+recovery, continual learning, few-shot transfer and associative memory.
+The studies use OpenQML's C99 CPU kernels, optional Triton CUDA kernels or NumPy.
 [Quantum AI guide](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md)
 
 ### Quantum–classical hybrid AI
@@ -61,8 +61,9 @@ available memory.
 
 ## Install
 
-OpenQML requires Python 3.10 or later. Install the base package for NumPy
-models, core finance tools, and CPU circuit execution.
+OpenQML requires Python 3.10 or later. The standard installation includes
+NumPy and SciPy. It covers the quantum AI studies, NumPy models, portfolio
+tools and CPU circuit execution.
 
 ```bash
 python -m pip install -U openqml
@@ -70,20 +71,19 @@ python -m pip install -U openqml
 
 | Workflow | Package extra |
 | --- | --- |
-| Quantum AI research, including SciPy-backed components | `quantum-ai` |
 | Train with a machine learning framework | `torch`, `jax`, or `flax` |
 | Import or export native SDK circuits | `qiskit`, `cirq`, or `pennylane` |
 | Use the Triton CUDA path on Linux x86-64 | `gpu` |
 | Search tensor contraction paths | `compute` |
 
-For example, install `openqml[quantum-ai]` for the research APIs and
-`openqml[quantum-ai,gpu]` for the HQ-QID CUDA path. Run
-`python -m openqml doctor` to check the environment.
+For HQ-QID on a supported CUDA device, install `openqml[gpu]`. Run
+`python -m openqml doctor --table` to check the environment.
 
 ## Where to start
 
 | Task | Entry point | Guide |
 | --- | --- | --- |
+| Fit a classifier to states or circuit outputs | `QuantumStateClassifier` | [Use your own data](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md#classify-your-own-data) |
 | Inspect channel recovery or continual learning | `QuantumOmegaClosedLoopV21` | [HQ-QID v21 and its report](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md#hq-qid-v21) |
 | Add a layer or fit a first model | `QuantumLinear`, `QuantumClassifier` | [Getting started](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) |
 | Backtest an allocation or estimate tail risk | `QuantPortfolioOptimizer`, `QuantRiskEstimator` | [Portfolio and risk](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md) |

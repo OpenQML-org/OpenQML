@@ -1,6 +1,13 @@
 """Lazy public APIs; implementation modules live in responsibility packages."""
 
 EXPORTS = {
+    "QuantumStateClassifier": (".quantum_ai", "QuantumStateClassifier"),
+    "QuantumOmegaClosedLoopV21": (".quantum_ai", "QuantumOmegaClosedLoopV21"),
+    "OmegaClosedLoopV21Report": (".quantum_ai", "OmegaClosedLoopV21Report"),
+    "CharacterQuantumEncoder": (".quantum_ai", "CharacterQuantumEncoder"),
+    "CharacterQuantumVocabulary": (".quantum_ai", "CharacterQuantumVocabulary"),
+    "QuantumEncodingConfig": (".quantum_ai", "QuantumEncodingConfig"),
+    "hardware_efficient_layer_spec": (".quantum_ai", "hardware_efficient_layer_spec"),
     "MPSVariationalTrainer": ("openqml.sim._mps", "MPSVariationalTrainer"),
     "MPSTrainingResult": ("openqml.sim._mps", "MPSTrainingResult"),
     "DMRGResult": ("openqml.sim.tensor_train", "DMRGResult"),
@@ -691,6 +698,12 @@ MODULES = {
 }
 
 PUBLIC = [
+    "QuantumStateClassifier",
+    "QuantumOmegaClosedLoopV21",
+    "CharacterQuantumEncoder",
+    "CharacterQuantumVocabulary",
+    "QuantumEncodingConfig",
+    "hardware_efficient_layer_spec",
     # Core Circuit IR & Observables
     "Circuit",
     "Operation",

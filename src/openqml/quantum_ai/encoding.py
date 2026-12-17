@@ -1,31 +1,17 @@
-"""Per-character quantum state encoders and quantum positional encodings.
-
-Implements four SOTA character-to-quantum-state encoding strategies (up to Dec 2026):
-1. ``unitary``: Trainable character-to-unitary state preparation mapping every character
-   arXiv:2406.04305).
-2. ``qrac``: (3,1)-Quantum Random Access Coding discrete Hilbert-space compression
-   (Yano et al., arXiv:2005.14382; Hadfield 2026, arXiv:2609.07090).
-3. ``amplitude``: Norm-preserving stereographic amplitude encoding (resolving the
-   collinear magnitude-collapse bug noted across PennyLane Discuss).
-4. ``reuploading``: IQP / data re-uploading Fourier-expressive encoding (Schuld et al.,
-   arXiv:2008.08605; MEDQ 2025, arXiv:2503.22758).
-
-And two SOTA quantum positional encodings:
-1. ``qrope``: Abelian diagonal unitary phase rotation U_RoPE(m) guaranteeing exact
-   relative-offset inner products <q_i | U_RoPE^dag(i) U_RoPE(j) | k_j>.
-2. ``qft_shift``: O(N log N) QFT-diagonalized unitary cyclic shift operator S^m.
-"""
+"""Character and position encodings for quantum states and OpenQML circuits."""
 
 from __future__ import annotations
 
+import math
+from numbers import Integral
+
 import numpy as np
 
+from ..ir import Circuit, CircuitBuilder
 from .config import CharacterQuantumState, QuantumAIError, QuantumEncodingConfig
 from .primitives import (
-    I2,
-    X,
-    Y,
-    Z,
+    _append_ansatz,
+    _ring_cnot_pairs,
     apply_cnot_to_state,
     apply_hardware_efficient_to_state,
     apply_rzz_to_state,
@@ -45,6 +31,52 @@ BOS_TOKEN = "<BOS>"
 EOS_TOKEN = "<EOS>"
 UNK_TOKEN = "<UNK>"
 SPECIAL_TOKENS = (PAD_TOKEN, BOS_TOKEN, EOS_TOKEN, UNK_TOKEN)
+
+
+def _index(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise QuantumAIError(f"{name} must be an integer.")
+    return int(value)
+
+
+def _append_amplitudes(builder: CircuitBuilder, values: np.ndarray) -> None:
+    """Prepare a real prefix on its low wires with uniformly controlled Y rotations."""
+    from ..interop.gate_synthesis import _emit_multiplexed_rot
+
+    width = (values.size - 1).bit_length()
+    weights = np.pad(values, (0, (1 << width) - values.size))
+    levels = []
+    for _ in range(width):
+        even, odd = weights[::2], weights[1::2]
+        levels.append(2 * np.arctan2(odd, even))
+        weights = np.hypot(even, odd)
+    start = builder.num_qubits - width
+    ops = []
+    for target, angles in enumerate(reversed(levels), start):
+        _emit_multiplexed_rot("ry", angles, tuple(range(start, target)), target, ops, tol=0.0)
+    builder.extend(ops)
+
+
+def _append_shift(builder: CircuitBuilder, position: int) -> None:
+    """Apply the Fourier shift in bit-reversed frequency order, without SWAPs."""
+    n = builder.num_qubits
+    shift = position % (1 << n)
+    if not shift:
+        return
+    trailing = (shift & -shift).bit_length() - 1
+    n -= trailing
+    shift >>= trailing
+    for i in range(n):
+        builder.h(i)
+        for j in range(i + 1, n):
+            builder.cp(-math.ldexp(math.pi, i - j), j, i)
+    for i in range(n):
+        period = 1 << (n - i)
+        builder.p(math.tau * ((shift % period) / period), i)
+    for i in reversed(range(n)):
+        for j in reversed(range(i + 1, n)):
+            builder.cp(math.ldexp(math.pi, i - j), j, i)
+        builder.h(i)
 
 
 class CharacterQuantumVocabulary:
@@ -147,34 +179,29 @@ class QuantumPositionalEncoder:
                 )
             return state
         if self.mode == "qft_shift":
-            dim = 1 << self.num_qubits
-            k = np.arange(dim, dtype=np.float64)
-            phases = np.exp(2.0j * np.pi * position * k / dim)
-            return np.fft.ifft(phases * np.fft.fft(psi))
-        raise QuantumAIError(
-            f"Unsupported positional mode: {self.mode}",
-            code="INVALID_POSITIONAL_MODE",
-        )
+            return np.roll(psi, -_index(position, "position"), axis=-1)
+        raise QuantumAIError(f"Unsupported positional mode: {self.mode}")
 
     def apply_to_density(self, rho: np.ndarray, position: int) -> np.ndarray:
         """Apply positional unitary U_pos @ rho @ U_pos^dag to a density matrix."""
         if self.mode == "none":
             return rho
         if self.mode == "qrope":
-            u = self.rope_unitary(position)
-            return u @ rho @ u.conj().T
+            phases = kron_all([rz(float(position * w)).diagonal() for w in self.freqs])
+            return phases[:, None] * rho * phases.conj()
         if self.mode == "qft_shift":
-            dim = 1 << self.num_qubits
-            k = np.arange(dim, dtype=np.float64)
-            phases = np.exp(2.0j * np.pi * position * k / dim)
-            # Apply S^m to rows and (S^m)^* to columns via FFT
-            tmp = np.fft.ifft(phases[:, None] * np.fft.fft(rho, axis=0), axis=0)
-            out = np.fft.ifft(np.conj(phases)[None, :] * np.fft.fft(tmp.conj(), axis=1), axis=1)
-            return out.conj()
-        raise QuantumAIError(
-            f"Unsupported positional mode: {self.mode}",
-            code="INVALID_POSITIONAL_MODE",
-        )
+            return np.roll(rho, -_index(position, "position"), axis=(-2, -1))
+        raise QuantumAIError(f"Unsupported positional mode: {self.mode}")
+
+    def _append_to(self, builder: CircuitBuilder, position: int) -> None:
+        if self.mode == "qrope":
+            if position:
+                for wire, freq in enumerate(self.freqs):
+                    builder.rz(float(position * freq), wire)
+        elif self.mode == "qft_shift":
+            _append_shift(builder, position)
+        elif self.mode != "none":
+            raise QuantumAIError(f"Unsupported positional mode: {self.mode}")
 
 
 class CharacterQuantumEncoder:
@@ -235,35 +262,29 @@ class CharacterQuantumEncoder:
 
     def token_unitary(self, token_id: int) -> np.ndarray:
         """Return the exact 2^q x 2^q unitary U_{c} for a character."""
-        self.ensure_vocab_capacity()
-        safe_id = token_id if 0 <= token_id < self.params.shape[0] else self.vocab.unk_id
+        safe_id = self._safe_id(token_id)
         return build_hardware_efficient_unitary(self.params[safe_id], self.config.num_qubits)
 
-    def _encode_qrac_density(self, token_id: int) -> np.ndarray:
-        """(3,1)-QRAC encoding packing 3 bits per qubit onto Bloch vertices."""
-        q = self.config.num_qubits
-        total_bits = 3 * q
-        bits = np.array([(token_id >> i) & 1 for i in range(total_bits)], dtype=np.float64)
-        signs = 1.0 - 2.0 * bits
-        rhos = []
-        for wire in range(q):
-            bx, by, bz = signs[3 * wire : 3 * wire + 3]
-            rho_k = 0.5 * (I2 + (bx * X + by * Y + bz * Z) / np.sqrt(3.0))
-            rhos.append(rho_k)
-        return kron_all(rhos)
+    def _safe_id(self, token_id: int) -> int:
+        token_id = _index(token_id, "token_id")
+        self.ensure_vocab_capacity()
+        return token_id if 0 <= token_id < self.params.shape[0] else self.vocab.unk_id
 
-    def _encode_amplitude_state(self, token_id: int) -> np.ndarray:
-        """Norm-preserving stereographic amplitude encoding (fixes collinear collapse)."""
+    def _qrac_angles(self, token_id: int):
+        """Each triple of bits selects a pure Bloch vector (±1, ±1, ±1) / √3."""
+        for wire in range(self.config.num_qubits):
+            x, y, z = (1 - 2 * ((token_id >> (3 * wire + i)) & 1) for i in range(3))
+            yield math.acos(z / math.sqrt(3)), math.atan2(y, x)
+
+    def _amplitude_prefix(self, token_id: int) -> np.ndarray:
+        """Store only input amplitudes and the norm-balancing coordinate."""
         raw = self.params[token_id].reshape(-1)
         dim = 1 << self.config.num_qubits
         vec = raw[: dim - 1]
         norm_sq = float(np.dot(vec, vec))
         max_n = max(self.config.max_norm, np.sqrt(norm_sq) + 0.5)
         pad_val = np.sqrt(max(max_n**2 - norm_sq, 0.0))
-        aug = np.zeros(dim, dtype=np.complex128)
-        aug[: len(vec)] = vec
-        aug[len(vec)] = pad_val
-        return normalize_state(aug)
+        return normalize_state(np.append(vec, pad_val))
 
     def _encode_reuploading_state(self, token_id: int) -> np.ndarray:
         """IQP / Data Re-Uploading encoding with ZZ entangling feature map."""
@@ -275,11 +296,29 @@ class CharacterQuantumEncoder:
                 p, t, w = self.params[token_id, layer, wire]
                 gate = rot3(float(p + byte_phase * (wire + 1)), float(t), float(w))
                 psi = apply_single_qubit_gate_to_state(psi, gate, wire, q)
-            for wire in range(q):
-                nxt = (wire + 1) % q
+            for wire, nxt in _ring_cnot_pairs(q):
                 psi = apply_rzz_to_state(psi, wire, nxt, float(byte_phase * 0.5), q)
                 psi = apply_cnot_to_state(psi, wire, nxt, q)
         return normalize_state(psi)
+
+    def to_circuit(self, token_id: int, position: int = 0) -> Circuit:
+        """Export a snapshot of a token and its position as a gate-only OpenQML circuit."""
+        safe_id = self._safe_id(token_id)
+        position = _index(position, "position")
+        builder = CircuitBuilder(self.config.num_qubits)
+        mode = self.config.encoding_mode
+        if mode == "amplitude":
+            _append_amplitudes(builder, self._amplitude_prefix(safe_id))
+        elif mode in ("unitary", "qrac", "reuploading"):
+            if mode == "qrac":
+                for wire, (theta, phi) in enumerate(self._qrac_angles(safe_id)):
+                    builder.ry(theta, wire).p(phi, wire)
+            phase = math.tau * ((safe_id % 256) / 255.0) if mode == "reuploading" else None
+            _append_ansatz(builder, self.params[safe_id], byte_phase=phase)
+        else:
+            raise QuantumAIError(f"Unsupported encoding_mode: {mode}")
+        self.positional._append_to(builder, position)
+        return builder.build()
 
     def encode_token(
         self,
@@ -289,50 +328,40 @@ class CharacterQuantumEncoder:
         include_bloch: bool = False,
     ) -> CharacterQuantumState:
         """Encode a single character token ID at ``position`` into a quantum state."""
-        self.ensure_vocab_capacity()
-        safe_id = token_id if 0 <= token_id < self.params.shape[0] else self.vocab.unk_id
+        safe_id = self._safe_id(token_id)
+        position = _index(position, "position")
         ch = self.vocab.token_of(safe_id)
         q = self.config.num_qubits
         mode = self.config.encoding_mode
 
-        if mode == "qrac":
-            rho = self._encode_qrac_density(safe_id)
-            # Apply trainable local unitary layer so QRAC remains differentiable
-            u_local = build_hardware_efficient_unitary(self.params[safe_id], q)
-            rho = u_local @ rho @ u_local.conj().T
-            rho = self.positional.apply_to_density(rho, position)
-            bloch = single_qubit_bloch_vectors(rho, q) if include_bloch else ()
-            return CharacterQuantumState(
-                char=ch,
-                token_id=safe_id,
-                position=position,
-                num_qubits=q,
-                statevector=None,
-                density_matrix=rho,
-                bloch_vectors=bloch,
-            )
-
-        if mode == "unitary":
-            psi = apply_hardware_efficient_to_state(zero_state(q), self.params[safe_id], q)
+        if mode in ("unitary", "qrac"):
+            initial = zero_state(q)
+            if mode == "qrac":
+                initial = kron_all(
+                    [
+                        np.array([np.cos(t / 2), np.exp(1j * p) * np.sin(t / 2)])
+                        for t, p in self._qrac_angles(safe_id)
+                    ]
+                )
+            psi = apply_hardware_efficient_to_state(initial, self.params[safe_id], q)
         elif mode == "amplitude":
-            psi = self._encode_amplitude_state(safe_id)
+            prefix = self._amplitude_prefix(safe_id)
+            psi = zero_state(q)
+            psi[: prefix.size] = prefix
         elif mode == "reuploading":
             psi = self._encode_reuploading_state(safe_id)
         else:
-            raise QuantumAIError(
-                f"Unsupported encoding_mode: {mode}",
-                code="INVALID_ENCODING_MODE",
-            )
+            raise QuantumAIError(f"Unsupported encoding_mode: {mode}")
 
         psi = self.positional.apply_to_state(psi, position)
         rho = state_to_density(psi)
-        bloch = single_qubit_bloch_vectors(psi, q) if include_bloch else ()
+        bloch = single_qubit_bloch_vectors(rho, q) if include_bloch else ()
         return CharacterQuantumState(
             char=ch,
             token_id=safe_id,
             position=position,
             num_qubits=q,
-            statevector=psi,
+            statevector=None if mode == "qrac" else psi,
             density_matrix=rho,
             bloch_vectors=bloch,
         )

@@ -19,15 +19,6 @@ import numpy as np
 
 from ..errors import ValidationError
 
-try:
-    from scipy.linalg import blas as _scipy_blas
-    from scipy.linalg import cho_factor as _cho_factor
-    from scipy.linalg import cho_solve as _cho_solve
-except ImportError:  # pragma: no cover
-    _scipy_blas = None
-    _cho_factor = None
-    _cho_solve = None
-
 MetricMode = Literal["exact", "block_diagonal", "spsa_diagonal"]
 FubiniStudyMode = Literal["exact", "full", "block_diagonal", "diagonal"]
 
@@ -131,8 +122,10 @@ def _gram_from_jacobian(J: np.ndarray, psi: np.ndarray) -> np.ndarray:
         return np.array([[val]], dtype=np.float64)
 
     J_f64 = J_c.view(np.float64)
-    if _scipy_blas is not None and p >= 4:
-        m_upper = _scipy_blas.dsyrk(1.0, J_f64.T, trans=1, lower=0)
+    if p >= 4:
+        from scipy.linalg.blas import dsyrk
+
+        m_upper = dsyrk(1.0, J_f64.T, trans=1, lower=0)
         m_full = np.triu(m_upper) + np.triu(m_upper, 1).T
     else:
         m_full = J_f64 @ J_f64.T
@@ -962,18 +955,16 @@ class QuantumNaturalGradientOptimizer:
                     return dx, used_lam, hi / max(lo, 1e-30)
                 used_lam = min(self.damping_bounds[1], max(10.0 * used_lam, 1e-6))
 
+        from scipy.linalg import cho_factor, cho_solve
+
         used_lam = lam
         diag_idx = np.arange(n)
         for _ in range(8):
             reg = g_sym.copy()
             reg[diag_idx, diag_idx] += used_lam
             try:
-                if _cho_factor is not None and _cho_solve is not None:
-                    c_fac = _cho_factor(reg, lower=True, overwrite_a=True, check_finite=False)
-                    dx = _cho_solve(c_fac, grad, check_finite=False)
-                else:
-                    L = np.linalg.cholesky(reg)
-                    dx = np.linalg.solve(L.T, np.linalg.solve(L, grad))
+                c_fac = cho_factor(reg, lower=True, overwrite_a=True, check_finite=False)
+                dx = cho_solve(c_fac, grad, check_finite=False)
                 evals = np.linalg.eigvalsh(g_sym)
                 lo = float(evals[0]) + used_lam
                 hi = float(evals[-1]) + used_lam

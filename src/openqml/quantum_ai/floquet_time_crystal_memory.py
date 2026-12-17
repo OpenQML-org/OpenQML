@@ -54,6 +54,13 @@ class RecallResult:
     cross_talk_leakage: float
 
 
+def _max_leakage(trajectory: np.ndarray, sector: slice) -> float:
+    """Measure out-of-sector mass directly, even below the precision of 1 - p."""
+    left = np.sum(np.abs(trajectory[:, : sector.start]) ** 2, axis=1)
+    right = np.sum(np.abs(trajectory[:, sector.stop :]) ** 2, axis=1)
+    return float(np.max(left + right, initial=0.0))
+
+
 def _sector_z_spins(n_s: int) -> np.ndarray:
     """Return (2**n_s, n_s) array of +1/-1 Z-eigenvalues for computational basis states."""
     d = 1 << n_s
@@ -261,11 +268,12 @@ class FloquetTimeCrystalMemory:
     ) -> dict[str, float]:
         """Return block_diagonality_error, max_leakage, and cross-talk suppression ratio (dB)."""
         u_f = self.build_floquet_unitary() if u_floquet is None else u_floquet
-        projs = self.sector_projectors()
-        diag_blocks = sum(p @ u_f @ p for p in projs)
+        off_diag = u_f.copy()
+        for k in range(self.k_sectors):
+            sl = slice(k * self.d_sec, (k + 1) * self.d_sec)
+            off_diag[sl, sl] = 0
         block_err = float(
-            np.linalg.norm(u_f - diag_blocks, ord="fro")
-            / max(np.linalg.norm(u_f, ord="fro"), 1e-15)
+            np.linalg.norm(off_diag, ord="fro") / max(np.linalg.norm(u_f, ord="fro"), 1e-15)
         )
 
         max_leak = 0.0
@@ -274,9 +282,7 @@ class FloquetTimeCrystalMemory:
             sl = slice(k * self.d_sec, (k + 1) * self.d_sec)
             psi0[sl] = self._sector_states[k]
             traj = self.evolve_stroboscopic(psi0, num_cycles, u_f)
-            in_sec = np.sum(np.abs(traj[:, sl]) ** 2, axis=1)
-            leak = float(np.max(np.maximum(0.0, 1.0 - in_sec)))
-            max_leak = max(max_leak, leak)
+            max_leak = max(max_leak, _max_leakage(traj, sl))
         csr_db = float(-10.0 * np.log10(max_leak + 1e-16))
         return {
             "block_diagonality_error": block_err,
@@ -347,12 +353,10 @@ class FloquetTimeCrystalMemory:
         born_accum = np.zeros(self.d_sec, dtype=np.float64)
         lock_vec = np.zeros(self.d_sec, dtype=np.complex128)
         u_f0_dag_m = np.eye(self.d_sec, dtype=np.complex128)
-        max_leak = 0.0
+        max_leak = _max_leakage(traj, sl)
 
         for m in range(num_cycles):
             sec_state = traj[m, sl]
-            leak = max(0.0, 1.0 - float(np.sum(np.abs(sec_state) ** 2)))
-            max_leak = max(max_leak, leak)
             overlaps = cur_basis.conj().T @ sec_state
             born_accum += np.abs(overlaps) ** 2
             lock_vec += u_f0_dag_m @ sec_state

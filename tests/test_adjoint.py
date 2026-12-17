@@ -626,3 +626,100 @@ def test_adjoint_segmented_c99_vjp_and_pauli_inner_product_jvp():
         np.testing.assert_allclose(grad[pos], fd, atol=1e-6)
     jvp_val = plan.jvp(binds, [np.ones(12)])[0, 0]
     np.testing.assert_allclose(jvp_val, np.sum(grad), atol=1e-10)
+
+
+def _sparse_qnode():
+    from openqml.autodiff.qnode import CrossFrameworkQNode
+
+    n = 10**24 + 1
+    theta, unused = Parameter("theta"), Parameter("unused")
+    circuit = Circuit(n).ry(theta, n - 1).cx(n - 1, 5).rx(unused, 6)
+    z = oq.SparsePauliString(n, {5: "Z"})
+    return CrossFrameworkQNode(circuit, z, param_names=("unused", "theta"))
+
+
+@pytest.mark.parametrize("method", ["adjoint", "parameter_shift"])
+def test_cross_framework_batched_jacobian_and_vjp_keep_leading_axes(method):
+    from openqml.autodiff.qnode import CrossFrameworkQNode
+
+    theta = np.arange(12).reshape(2, 3, 2) * 0.13
+    x, y = Parameter("x"), Parameter("y")
+    circuit = Circuit(2).ry(x, 0).cx(0, 1).ry(y, 1)
+    q = CrossFrameworkQNode(circuit, ("ZI", "IZ"), param_names=("y", "x"), diff_method=method)
+    yv, xv = theta[..., 0], theta[..., 1]
+    expected = np.zeros((2, 3, 2, 2))
+    expected[..., 0, 1] = -np.sin(xv)
+    expected[..., 1, 0] = -np.cos(xv) * np.sin(yv)
+    expected[..., 1, 1] = -np.sin(xv) * np.cos(yv)
+    np.testing.assert_allclose(q.jacobian(theta), expected, atol=1e-12)
+    np.testing.assert_allclose(
+        q.vjp(theta, theta), np.einsum("...op,...o->...p", expected, theta), atol=1e-12
+    )
+    if q.jacobian(theta[:0]).shape != (0, 3, 2, 2):
+        pytest.fail("Lost empty leading axes.")
+
+
+def test_cross_framework_sparse_scalar_readout_and_batched_adjoint():
+    from openqml.autodiff.qnode import CrossFrameworkQNode
+
+    q = _sparse_qnode()
+    theta = np.arange(12).reshape(2, 3, 2) * 0.13
+    grad = np.zeros_like(theta)
+    grad[..., 1] = -np.sin(theta[..., 1])
+    values = q(theta)
+    np.testing.assert_allclose(values, np.cos(theta[..., 1:]), atol=1e-12)
+    np.testing.assert_allclose(q.jacobian(theta), grad[..., None, :], atol=1e-12)
+    np.testing.assert_allclose(q.vjp(theta, np.ones_like(values)), grad, atol=1e-12)
+    limited = CrossFrameworkQNode(q.circuit, q.observables, backend_kwargs={"max_qubits": 8})
+    with pytest.raises(ResourceError):
+        limited.vjp(theta, np.ones_like(values))
+
+
+def test_sparse_qnode_chunks_batches_under_the_active_memory_policy():
+    c = Circuit(2).ry(Parameter("t"), 0).cx(0, 1)
+    q = oq.CrossFrameworkQNode(c, oq.SparsePauliString(2, {1: "Z"}))
+    x = np.linspace(0.01, 2.0, 12).reshape(2, 6, 1)
+    with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=0.001)):
+        np.testing.assert_allclose(q(x), np.cos(x), atol=1e-12)
+        assert q(x[:0]).shape == (0, 6, 1)
+    with oq.compute_context(policy=oq.ComputePolicy(max_memory_mb=0.00001)):
+        with pytest.raises(ResourceError, match="max_memory_mb"):
+            q(x)
+
+
+def test_cross_framework_sparse_torch_higher_derivative():
+    torch = pytest.importorskip("torch")
+    q = _sparse_qnode()
+    theta = torch.tensor([[0.1, 0.4], [0.2, -0.7]], dtype=torch.float64, requires_grad=True)
+    values = q(theta)
+    (grad,) = torch.autograd.grad(values.sum(), theta, create_graph=True)
+    (second,) = torch.autograd.grad(grad.sum(), theta)
+    torch.testing.assert_close(values, theta[:, 1:].cos())
+    torch.testing.assert_close(grad[:, 1], -theta[:, 1].sin())
+    torch.testing.assert_close(second[:, 1], -theta[:, 1].cos())
+    torch.testing.assert_close(grad[:, 0], torch.zeros_like(grad[:, 0]))
+
+
+def test_cross_framework_sparse_dynamic_torch_graph():
+    torch = pytest.importorskip("torch")
+    q = _sparse_qnode()
+    compiled = torch.compile(q.torch_apply, backend="eager", dynamic=True, fullgraph=True)
+    for count in (2, 5):
+        theta = torch.randn(count, 2, dtype=torch.float64, requires_grad=True)
+        result = compiled(theta)
+        torch.testing.assert_close(result, theta[:, 1:].cos())
+        (grad,) = torch.autograd.grad(result.sum(), theta)
+        torch.testing.assert_close(grad[:, 1], -theta[:, 1].sin())
+
+
+def test_cross_framework_sparse_jax_compiled_hessian():
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    q = _sparse_qnode()
+
+    def f(x):
+        return q(x).sum()
+
+    x = jnp.asarray([0.3, 0.7])
+    h = jax.jit(jax.hessian(f))(x)
+    np.testing.assert_allclose(h, np.diag([0, -np.cos(0.7)]), atol=1e-6)

@@ -390,15 +390,15 @@ class KoopmanVonNeumannLayer:
 
         self.propagator_ = u_op
         if self.unitary:
-            try:
-                from scipy.linalg import schur
+            from scipy.linalg import schur
 
+            try:
                 t_mat, q_mat = schur(u_op, output="complex")
                 eigvals = np.diag(t_mat)
                 eigvecs = q_mat
                 phases = np.angle(eigvals)
                 h_gen = (eigvecs * (-phases / self.dt)) @ eigvecs.conj().T
-            except Exception:
+            except np.linalg.LinAlgError:
                 eigvals, eigvecs = np.linalg.eig(u_op)
                 phases = np.angle(eigvals)
                 h_gen = np.linalg.solve(eigvecs.T, (eigvecs * (-phases / self.dt)).T).T

@@ -130,9 +130,11 @@ circuit = export_to_openqml_circuit(angles, num_qubits=2)
 print(oq.convert(circuit, target="openqasm3").value)
 ```
 
-The helper accepts the ansatz parameters and returns the corresponding unitary
-circuit. The channel and learning experiments are documented in the
-[quantum AI guide](quantum-ai.md).
+To include a character's encoding and position, use
+`encoder.to_circuit(token_id, position)` instead. The resulting unitary circuit
+can pass through the same conversion path. The Petz and associative memory
+blocks use Kraus channels. Run them with `oq.density_matrix` or choose an
+export target that supports channels. See the [quantum AI guide](quantum-ai.md).
 
 ## Affine phase folding
 

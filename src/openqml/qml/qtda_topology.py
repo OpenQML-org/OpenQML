@@ -1011,9 +1011,10 @@ class QuantumHodgeLaplacian:
                 return 0.0
             k_req = beta_k + 1
             if k_req + 2 < dim // 4:
+                l_sp = self._sparse_laplacian_ref(k)
+                eigsh = _get_scipy_splinalg().eigsh
                 try:
-                    l_sp = self._sparse_laplacian_ref(k)
-                    vals = _get_scipy_splinalg().eigsh(
+                    vals = eigsh(
                         l_sp,
                         k=k_req,
                         sigma=-1e-2,
@@ -1024,7 +1025,7 @@ class QuantumHodgeLaplacian:
                     pos = vals[vals > eps]
                     if pos.size > 0:
                         return float(pos[0])
-                except Exception:
+                except (np.linalg.LinAlgError, RuntimeError):
                     pass
 
         evals = self.eigenvalues(k)

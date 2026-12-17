@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..compute.kernel import memory_budget
-from ..errors import ResourceError, ValidationError, _as_tuple, dependency_error
+from ..errors import ResourceError, ValidationError, _as_tuple
 from ..ir.core import Circuit, CircuitBuilder, integer
 from ..ir.parameters import real
 from ..sim.amplitude import AmplitudeEstimationPlan, AmplitudeOracle
@@ -298,10 +298,7 @@ class SABRSmileCalibrator:
         Calibrate SABR (alpha, rho, nu) to market implied vols and extract Breeden-Litzenberger
         density.
         """
-        try:
-            from scipy.optimize import least_squares
-        except ImportError as exc:
-            raise dependency_error("scipy", "finance") from exc
+        from scipy.optimize import least_squares
 
         if (
             not math.isfinite(forward)
@@ -561,10 +558,7 @@ class SVILocalVolatilityEngine:
         """
         Calibrate arbitrage-free SSVI surface and verify Dupire local-vol Monte Carlo repricing.
         """
-        try:
-            from scipy.optimize import least_squares
-        except ImportError as exc:
-            raise dependency_error("scipy", "finance") from exc
+        from scipy.optimize import least_squares
 
         if (
             isinstance(forward, (bool, np.bool_))

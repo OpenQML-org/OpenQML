@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from scipy.linalg import expm
 
 import openqml as oq
 from tests._comparison import arrays_close, tensors_close
@@ -21,7 +22,6 @@ def _matrix(word):
 
 
 def _exact(plan, h, rates, duration, state):
-    expm = pytest.importorskip("scipy.linalg").expm
     d = 1 << plan.num_qubits
     identity = np.eye(d)
     ham = sum(

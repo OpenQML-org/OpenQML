@@ -17,6 +17,7 @@ from ..errors import ResourceError, ValidationError
 from ..ir.core import CHANNEL_GATES, Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Expression
+from ..runtime._dependencies import scipy_tolerance
 from .dense import expectation as exact_expectation
 from .density import density_matrix
 
@@ -1524,9 +1525,9 @@ class M3ReadoutMitigator:
                 probs_raw,
                 x0=probs_raw,
                 M=precond,
-                rtol=tol,
                 atol=tol,
                 maxiter=max_iter,
+                **scipy_tolerance(bicgstab, tol),
             )
             if info != 0:
                 m_red = self._build_reduced_matrix(bits)

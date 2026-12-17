@@ -48,20 +48,6 @@ _CSR_EAGER_MAX_NNZ = 200_000
 _T_PHASE = cmath.exp(1j * math.pi / 4.0)
 _TDG_PHASE = cmath.exp(-1j * math.pi / 4.0)
 
-_SCIPY_SPARSE = _UNSET
-
-
-def _get_scipy_sparse():
-    global _SCIPY_SPARSE
-    if _SCIPY_SPARSE is _UNSET:
-        try:
-            import scipy.sparse as sp
-
-            _SCIPY_SPARSE = sp
-        except ImportError:
-            _SCIPY_SPARSE = None
-    return _SCIPY_SPARSE
-
 
 def _parity_u64(x: np.ndarray, mask: int) -> np.ndarray:
     """Return boolean parity (True if odd) of (x & mask) for uint64 array x."""
@@ -522,13 +508,13 @@ def _eval_compiled_observable(
             and nnz >= _CSR_MIN_NNZ
             and (nnz <= _CSR_EAGER_MAX_NNZ or compiled._eval_count >= 1)
         ):
-            sp = _get_scipy_sparse()
-            if sp is not None:
-                csr = sp.coo_matrix(
-                    (compiled.all_w, (compiled.all_dst, compiled.all_src)),
-                    shape=(compiled.dim, compiled.dim),
-                ).tocsr()
-                compiled._csr = csr
+            from scipy.sparse import coo_matrix
+
+            csr = coo_matrix(
+                (compiled.all_w, (compiled.all_dst, compiled.all_src)),
+                shape=(compiled.dim, compiled.dim),
+            ).tocsr()
+            compiled._csr = csr
         compiled._eval_count += 1
 
         if csr is not None:

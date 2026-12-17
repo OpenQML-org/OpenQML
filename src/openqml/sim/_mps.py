@@ -5,11 +5,6 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-try:
-    from scipy.linalg import svd as _SCIPY_SVD
-except ImportError:  # pragma: no cover
-    _SCIPY_SVD = None
-
 from ..compute.kernel import get_compute_kernel
 from ..errors import NumericalError, ResourceError, ValidationError
 from ..ir.compiler import _check_circuit_limits
@@ -244,46 +239,42 @@ def _layout(circuit, max_bond_dimension, max_work, *, truncate=False, initial_or
 
 def _svd_gesdd(block: np.ndarray, *, recompute=None):
     """Fast LAPACK gesdd SVD with automatic gesvd fallback on convergence failure."""
-    rows, columns = block.shape
-    min_dim = min(rows, columns)
-    if _SCIPY_SVD is not None and min_dim >= 32:
+    from scipy.linalg import svd
+
+    try:
+        if min(block.shape) < 32:
+            return np.linalg.svd(block, full_matrices=False)
+        return svd(
+            block,
+            full_matrices=False,
+            check_finite=False,
+            overwrite_a=recompute is not None,
+            lapack_driver="gesdd",
+        )
+    except np.linalg.LinAlgError:
         try:
-            return _SCIPY_SVD(
-                block,
+            return svd(
+                recompute() if recompute is not None else block,
                 full_matrices=False,
                 check_finite=False,
-                overwrite_a=True,
-                lapack_driver="gesdd",
+                overwrite_a=recompute is not None,
+                lapack_driver="gesvd",
             )
-        except np.linalg.LinAlgError:
-            try:
-                fresh = recompute() if recompute is not None else block
-                return _SCIPY_SVD(
-                    fresh,
-                    full_matrices=False,
-                    check_finite=False,
-                    overwrite_a=True,
-                    lapack_driver="gesvd",
-                )
-            except Exception as inner_exc:
-                raise NumericalError(
-                    "Singular-value decomposition did not converge."
-                ) from inner_exc
-    try:
-        return np.linalg.svd(block, full_matrices=False)
-    except np.linalg.LinAlgError as exc:
-        if _SCIPY_SVD is not None:
-            try:
-                return _SCIPY_SVD(
-                    block,
-                    full_matrices=False,
-                    check_finite=False,
-                    overwrite_a=False,
-                    lapack_driver="gesvd",
-                )
-            except Exception:
-                pass
-        raise NumericalError("Singular-value decomposition did not converge.") from exc
+        except np.linalg.LinAlgError as exc:
+            raise NumericalError("Singular-value decomposition did not converge.") from exc
+
+
+def _schmidt_tail(singular):
+    """Accumulate the smallest weights first and preserve nonzero subnormal tails."""
+    ascending = singular[::-1]
+    if ascending.size and ascending[0] < math.sqrt(np.finfo(float).tiny):
+        with np.errstate(under="ignore"):
+            weights = np.square(ascending, dtype=np.float64)
+            tiny = (weights < np.finfo(float).tiny) & (ascending != 0)
+            np.nextafter(weights, np.inf, out=weights, where=tiny)
+    else:
+        weights = np.square(ascending, dtype=np.float64)
+    return np.cumsum(weights, out=weights)
 
 
 def _hmt_qb_svd(
@@ -321,13 +312,18 @@ def _hmt_qb_svd(
         q, _ = np.linalg.qr(block @ z, mode="reduced")
 
     b_proj = q.conj().T @ block
-    u_b, singular, vh = _svd_gesdd(b_proj)
-    captured = float(np.dot(singular, singular))
-    residual_weight = max(0.0, total_weight - captured)
+    # Subtraction of the total and captured weights loses small orthogonal components.
+    residual = q @ b_proj
+    residual -= block
+    residual_weight = float(np.vdot(residual, residual).real)
+    if residual_weight < np.finfo(float).tiny and np.any(residual):
+        return None
+    del residual
 
     # Verify sketch captured all significant spectrum; otherwise fall back to exact SVD.
     if tolerance is not None and tolerance > 0.0 and residual_weight > tolerance * total_weight:
         return None
+    u_b, singular, vh = _svd_gesdd(b_proj)
     eps_floor = 64.0 * np.finfo(np.float64).eps * total_weight
     if max_bond < len(singular) and residual_weight > eps_floor:
         boundary_sq = float(singular[max_bond - 1] * singular[max_bond - 1])
@@ -335,7 +331,7 @@ def _hmt_qb_svd(
             return None
 
     # Tail weights include the exact orthogonal complement weight ||M - Q B||_F^2.
-    tail = np.cumsum(np.square(singular[::-1])) + residual_weight
+    tail = _schmidt_tail(singular) + residual_weight
     drop = (
         0
         if tolerance is None
@@ -343,8 +339,8 @@ def _hmt_qb_svd(
     )
     size = min(max_bond, max(1, len(singular) - drop))
     kept = singular[:size]
-    kept_weight = float(np.dot(kept, kept))
-    discarded = min(1.0, max(0.0, (total_weight - kept_weight) / total_weight))
+    lost = float(tail[len(singular) - size - 1]) if size < len(singular) else residual_weight
+    discarded = min(1.0, lost / total_weight)
     u = q @ u_b[:, :size]
     return u, kept, vh[:size, :], discarded, size
 
@@ -401,7 +397,7 @@ def _two_site(sites, qubits, matrix, max_bond, tolerance, *, center_left: bool =
                 block,
                 recompute=lambda: _contract_2q_block(left, right, matrix),
             )
-            tail = np.cumsum(np.square(singular[::-1]))
+            tail = _schmidt_tail(singular)
             total_weight = float(tail[-1]) if tail.size > 0 else 0.0
             if not math.isfinite(total_weight) or total_weight <= 0.0:
                 raise NumericalError(
@@ -745,7 +741,7 @@ class MPSBackend:
         for circuit in circuits:
             result = self.readout(circuit, observables, options=options)
             if self.max_discarded_weight is not None and result.trace_distance_bound > (
-                math.sqrt(self.max_discarded_weight) + 16 * np.finfo(float).eps
+                math.sqrt(self.max_discarded_weight) * (1 + 16 * np.finfo(float).eps)
             ):
                 raise ResourceError(
                     "MPS truncation exceeds max_discarded_weight. Use readout() for error bounds."

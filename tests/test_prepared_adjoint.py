@@ -459,3 +459,47 @@ def test_sparse_adjoint_removes_later_gates_but_validates_source_and_local_budge
         AdjointPlan(circuit, (early,), max_qubits=3)
     with pytest.raises(oq.ResourceError):
         AdjointPlan(circuit, (oq.SparsePauliString(96, {95: "Z"}),), max_memory_mb=0.01)
+
+
+def test_sparse_adjoint_fails_before_tracing_repeated_oversized_cones(monkeypatch):
+    from openqml.autodiff import _local_adjoint as local
+
+    width = 10**24 + 7
+    circuit = Circuit(width, tuple(oq.Operation("cx", (i, i + 1)) for i in range(600)))
+    obs = tuple(oq.SparsePauliString(width, {i: "Z"}) for i in range(600, 0, -1))
+    trace = local._backward_cone
+    calls = []
+
+    def counted(*args):
+        calls.append(0)
+        for index in trace(*args):
+            calls[-1] += 1
+            yield index
+
+    monkeypatch.setattr(local, "_backward_cone", counted)
+    monkeypatch.setattr(local, "_materialize", lambda *args: pytest.fail("Oversized subsystem"))
+    with pytest.raises(oq.ResourceError):
+        AdjointPlan(circuit, obs, max_memory_mb=0.05)
+    assert len(calls) == 1 and calls[0] < 20
+    with pytest.raises(oq.ResourceError):
+        AdjointPlan(circuit, obs, max_memory_mb=0.001)
+    assert len(calls) == 1
+
+
+def test_sparse_adjoint_budget_applies_to_each_factor_and_checks_source_parameters():
+    width = 10**24 + 7
+    n = 48
+    x, y = Parameter("x"), Parameter("y")
+    circuit = Circuit(width, tuple(oq.Operation("ry", (i,), (x,)) for i in range(n)))
+    circuit = circuit.rx(y.sqrt(), width - 1)
+    obs = (oq.SparsePauliString(width, dict.fromkeys(range(n), "Z")),)
+    plan = AdjointPlan(circuit, obs, parameters=("y", "x"), max_memory_mb=0.01)
+    angle = 0.2
+    row = {"x": angle, "y": 0.4}
+    slope = -n * np.sin(angle) * np.cos(angle) ** (n - 1)
+    np.testing.assert_allclose(plan.jacobian(row), [[[0.0, slope]]], atol=1e-12)
+    np.testing.assert_allclose(plan.vjp(row, [[1]], parameters=("x",)), [[slope]], atol=1e-12)
+    with np.errstate(invalid="ignore"), pytest.raises(ValidationError):
+        plan.vjp({"x": angle, "y": -1}, [[0]], parameters=("x",))
+    with pytest.raises(ValidationError):
+        plan.jvp(row, [[1, 1]], parameters=("x", "x"))

@@ -615,7 +615,7 @@ def _evaluate_program(nodes, roots, local, ops, shape, factors=(), *, program=No
             "readout_registers", (nodes, roots), lambda: lower_program(nodes, roots)
         )
     values = [None] * program.registers
-    domain_only = not program.roots
+    domain_only = len(program.roots) == 0
     valid = True
     for name, target, args, dead in program.instructions:
         if name == "const":

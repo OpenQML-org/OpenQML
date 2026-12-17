@@ -34,7 +34,7 @@ from ..errors import (
     _require_mapping,
 )
 from ..ir.core import Circuit, _require_circuit, integer
-from ..ir.observables import PauliString, _masks
+from ..ir.observables import PauliString, SparseHamiltonian, SparsePauliString, _masks
 from ..ir.parameters import _checked
 
 try:
@@ -1944,6 +1944,51 @@ def _expectation_from_state(state, observable, num_qubits, ops):
     return _expectations_from_state(state, (observable,), num_qubits, ops)[..., 0]
 
 
+def _native_sparse_readouts(
+    circuit,
+    observables,
+    bindings,
+    backend,
+    like,
+    batch_shape,
+    max_branches,
+    *,
+    max_qubits=None,
+    max_memory_mb=256,
+):
+    """Use native differentiable factors only when even one dense row cannot fit."""
+    bindings = {} if bindings is None else bindings
+    ops = _TensorOps(backend, like, binding_values=bindings.values())
+    budget = get_compute_kernel()._prepare_budget(max_memory_mb)
+    density = circuit.has_effects
+    exponent = circuit.num_qubits * (2 if density else 1)
+    itemsize = 16 if density or ops.dtype == ops.xp.complex128 else 8
+    if _dense_capacity(exponent, budget, itemsize):
+        return None
+    if _torch_compiling():
+        raise ResourceError(
+            "Build plan_execution before torch.compile and compile plan.evaluate instead."
+        )
+    from .adaptive import plan_execution
+
+    # A local plan permits omission of discarded parameters. The public native
+    # API requires the full source bindings, including their broadcast axes.
+    if set(bindings) != set(circuit.parameters):
+        raise ValidationError(f"Expected exactly these parameter bindings: {circuit.parameters}.")
+    shape = _state_batch_shape(ops, bindings, batch_shape)
+    plan = plan_execution(
+        circuit,
+        observables,
+        method="components" if density else "light-cone",
+        max_qubits=max_qubits,
+        max_memory_mb=budget.memory_mb,
+        max_branches=max_branches,
+    )
+    return plan.evaluate(
+        bindings, backend=backend, like=ops.array(0, real_value=True), batch_shape=shape
+    )
+
+
 @compute_operation
 def expectation(
     circuit,
@@ -1965,7 +2010,13 @@ def expectation(
     if checkpoint_interval is not None:
         limits["checkpoint_interval"] = checkpoint_interval
     integer(max_branches, "max_branches", 1)
-    if circuit.has_effects and isinstance(backend, str) and backend in {"numpy", "torch", "jax"}:
+    if isinstance(backend, str) and (
+        (circuit.has_effects and backend in {"numpy", "torch", "jax"})
+        or (
+            backend in {"torch", "jax"}
+            and isinstance(observable, (SparsePauliString, SparseHamiltonian))
+        )
+    ):
         return expectations(
             circuit,
             (observable,),
@@ -2053,6 +2104,18 @@ def expectations(
     from .batch import _observables
 
     observables = _observables(observables, (circuit,), allow_sparse=True)
+    if (
+        native
+        and backend != "numpy"
+        and not local_controls
+        and checkpoint_interval is None
+        and any(isinstance(ob, (SparsePauliString, SparseHamiltonian)) for ob in observables)
+    ):
+        result = _native_sparse_readouts(
+            circuit, observables, bindings, backend, like, batch_shape, max_branches, **limits
+        )
+        if result is not None:
+            return result
     if circuit.has_effects and (native or local_controls):
         from .density import _expectations_from_density, density_matrix
 

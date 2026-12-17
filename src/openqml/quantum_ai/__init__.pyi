@@ -1,5 +1,7 @@
 """Type declarations for the public quantum AI APIs."""
 
+from ._classifier import QuantumStateClassifier as QuantumStateClassifier
+from ._layers import hardware_efficient_layer_spec as hardware_efficient_layer_spec
 from .adiabatic_instanton_reasoning import (
     AdiabaticInstantonReasoningEngine as AdiabaticInstantonReasoningEngine,
 )

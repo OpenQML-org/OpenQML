@@ -6,6 +6,8 @@ import importlib
 from typing import Any
 
 _EXPORTS: dict[str, str] = {
+    "QuantumStateClassifier": "_classifier",
+    "hardware_efficient_layer_spec": "_layers",
     "ActiveInferenceStepResult": "fpaa_causal",
     "adaptive_angles_from_gflow": "zx_mbqc",
     "AdiabaticInstantonReasoningEngine": "adiabatic_instanton_reasoning",
@@ -471,17 +473,7 @@ def __getattr__(name: str) -> Any:
     mod_name = _EXPORTS.get(name)
     if mod_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    try:
-        mod = importlib.import_module(f".{mod_name}", __name__)
-    except ModuleNotFoundError as exc:
-        if exc.name != "scipy":
-            raise
-        from ..errors import MissingDependencyError
-        from ..runtime._dependencies import install_hint
-
-        raise MissingDependencyError(
-            f"Cannot load {name}. Run: {install_hint('quantum-ai')}."
-        ) from exc
+    mod = importlib.import_module(f".{mod_name}", __name__)
     val = getattr(mod, name)
     globals()[name] = val
     return val

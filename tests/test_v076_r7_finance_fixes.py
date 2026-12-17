@@ -191,8 +191,8 @@ def test_fix3_factor_cvar_allocator_subgradient_fallback_converges() -> None:
     res_lp = alloc.allocate(R)
     obj_lp = res_lp.empirical_cvar - 0.2 * res_lp.expected_return
 
-    # Force fallback path by making scipy.optimize.linprog raise ImportError
-    with patch("scipy.optimize.linprog", side_effect=ImportError("no scipy")):
+    with patch("scipy.optimize.linprog") as linprog:
+        linprog.return_value.success = False
         res_fb = alloc.allocate(R, max_iter=500)
     obj_fb = res_fb.empirical_cvar - 0.2 * res_fb.expected_return
 

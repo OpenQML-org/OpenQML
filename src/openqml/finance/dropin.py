@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from ..errors import ValidationError, dependency_error
+from ..errors import ValidationError
 from ..ir.core import Circuit, Parameter
 from ..ir.observables import PauliString
 from ..qml.unified_hybrid import UnifiedHybridLayer
@@ -1922,10 +1922,7 @@ class YieldCurveTermStructureEngine:
         """
         Calibrate NSS parameters to observed market zero yields via bounded nonlinear least squares.
         """
-        try:
-            from scipy.optimize import least_squares
-        except ImportError as exc:
-            raise dependency_error("scipy", "finance") from exc
+        from scipy.optimize import least_squares
 
         t_arr = np.asarray(maturities, dtype=np.float64).reshape(-1)
         y_mkt = np.asarray(market_zero_rates, dtype=np.float64).reshape(-1)

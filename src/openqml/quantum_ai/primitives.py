@@ -1,8 +1,4 @@
-"""Exact big-endian quantum linear algebra primitives for ``openqml.quantum_ai``.
-
-Follows OpenQML's bit-ordering convention (wire 0 = MSB) and pure-NumPy core
-requirement so all circuits execute without mandatory external quantum SDKs.
-"""
+"""Linear algebra and circuit primitives in OpenQML wire order (wire 0 is the MSB)."""
 
 from __future__ import annotations
 
@@ -10,6 +6,7 @@ from collections.abc import Iterator
 
 import numpy as np
 
+from ..errors import ValidationError
 from ..ir import Circuit, CircuitBuilder
 
 I2: np.ndarray = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
@@ -235,15 +232,29 @@ def single_qubit_bloch_vectors(
     return tuple(vectors)
 
 
+def _append_ansatz(builder: CircuitBuilder, layers, *, byte_phase: float | None = None) -> None:
+    """Emit the same gate sequence for numeric snapshots and trainable parameters."""
+    for layer in layers:
+        for wire, (phi, theta, omega) in enumerate(layer):
+            if byte_phase is not None:
+                phi = phi + byte_phase * (wire + 1)
+            builder.rz(phi, wire).ry(theta, wire).rz(omega, wire)
+        for control, target in _ring_cnot_pairs(builder.num_qubits):
+            if byte_phase is not None:
+                builder.rzz(byte_phase * 0.5, control, target)
+            builder.cx(control, target)
+
+
 def export_to_openqml_circuit(params: np.ndarray, num_qubits: int) -> Circuit:
     """Build an OpenQML circuit from an array of shape ``(layers, num_qubits, 3)``."""
     builder = CircuitBuilder(num_qubits)
-    for layer in params:
-        for wire in range(num_qubits):
-            phi, theta, omega = layer[wire]
-            builder.rz(float(phi), wire)
-            builder.ry(float(theta), wire)
-            builder.rz(float(omega), wire)
-        for control, target in _ring_cnot_pairs(num_qubits):
-            builder.cx(control, target)
+    try:
+        angles = np.asarray(params)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Expected a rectangular array of rotation angles.") from exc
+    if angles.ndim != 3 or angles.shape[1:] != (builder.num_qubits, 3):
+        raise ValidationError("Expected angles of shape (layers, num_qubits, 3).")
+    if angles.dtype.kind not in "iuf" or not np.isfinite(angles).all():
+        raise ValidationError("Rotation angles must be finite real numbers.")
+    _append_ansatz(builder, angles)
     return builder.build()

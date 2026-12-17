@@ -48,7 +48,7 @@ def _read_input_text(path: Path, *, max_bytes: int, label: str = "Input file") -
 
 
 def _format_doctor_table(packages: dict, hw: dict) -> str:
-    ml_keys = ("numpy", "torch", "jax", "flax", "optax")
+    ml_keys = ("torch", "jax", "flax", "optax")
     opt_keys = (
         "qiskit",
         "qiskit-aer",
@@ -71,8 +71,11 @@ def _format_doctor_table(packages: dict, hw: dict) -> str:
         f"  GPU Detected:         {'yes' if hw['gpu_detected'] else 'no'}",
         f"  Recommended Backend:  {hw['recommended_backend']} -> {hw['resolved_default_engine']}",
         "",
-        "ML Frameworks:",
+        "Core Dependencies:",
     ]
+    for pkg in ("numpy", "scipy", "packaging", "psutil"):
+        lines.append(f"  {pkg:<16} {packages.get(pkg, 'missing')}")
+    lines.extend(("", "ML Frameworks:"))
     for pkg in ml_keys:
         status = packages.get(pkg, "missing")
         marker = "ready" if status == "installed" else "missing"
@@ -290,6 +293,7 @@ def main(argv=None):
             for package in (
                 "openqml",
                 "numpy",
+                "scipy",
                 "torch",
                 "jax",
                 "qiskit",

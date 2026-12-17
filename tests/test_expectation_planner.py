@@ -101,6 +101,82 @@ def test_sparse_auto_noise_and_feedback_keep_classical_dependencies(n):
     assert not plan_execution(c, (pair,), method="light-cone").supported
 
 
+def _wide_native_readout():
+    n = 10**100
+    c = Circuit(n).ry(Parameter("x"), n - 1).cx(n - 1, 7).rx(Parameter("unused"), 3)
+    z = SparsePauliString(n, {7: "Z"})
+    h = SparseHamiltonian((z, SparsePauliString(n, {}, -0.25)))
+    return c, z, h
+
+
+def test_native_sparse_torch_preserves_broadcast_gradients_and_device():
+    torch = pytest.importorskip("torch")
+    c, z, h = _wide_native_readout()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.tensor([0.1, 0.5], device=device, dtype=torch.float64, requires_grad=True)
+    u = torch.zeros((3, 1), device=device, dtype=torch.float32, requires_grad=True)
+    bindings = {"x": x, "unused": u}
+    values = expectations(c, (z, h), bindings, backend="torch", max_memory_mb=1)
+    expected = torch.stack((x.cos(), x.cos() - 0.25), dim=-1).expand(3, 2, 2)
+    torch.testing.assert_close(values, expected)
+    dx, du = torch.autograd.grad(values.sum(), (x, u), create_graph=True)
+    torch.testing.assert_close(dx, -6 * x.sin())
+    torch.testing.assert_close(du, torch.zeros_like(u))
+    torch.testing.assert_close(torch.autograd.grad(dx.sum(), x)[0], -6 * x.cos())
+    channel = c.amplitude_damping(0.25, 7)
+    noisy = expectation(channel, z, bindings, backend="torch", like=u)
+    torch.testing.assert_close(noisy, (0.75 * x.float().cos() + 0.25).expand(3, 2))
+    torch.testing.assert_close(
+        torch.autograd.grad(noisy.sum(), x)[0], -2.25 * x.sin(), atol=1e-6, rtol=1e-6
+    )
+
+
+def test_native_sparse_jax_jit_and_grad():
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    c, z, h = _wide_native_readout()
+    x = jnp.array([0.1, 0.5], dtype=jnp.float32)
+
+    def run(t, unused):
+        return expectations(c, (z, h), {"x": t, "unused": unused}, backend="jax")
+
+    unused = jnp.asarray(0.2, dtype=x.dtype)
+    result = jax.jit(jax.vmap(run, in_axes=(0, None)))(x, unused)
+    assert result.dtype == x.dtype
+    np.testing.assert_allclose(
+        result, jnp.stack((jnp.cos(x), jnp.cos(x) - 0.25), axis=-1), atol=1e-6
+    )
+    dx, du = jax.jit(jax.grad(lambda t, u: run(t, u).sum(), argnums=(0, 1)))(x, unused)
+    np.testing.assert_allclose(dx, -2 * jnp.sin(x), atol=1e-6)
+    assert du == 0
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_native_sparse_readout_contracts(backend):
+    pytest.importorskip(backend)
+    c, z, h = _wide_native_readout()
+    bindings = {"x": 0.2, "unused": 0.1}
+    assert expectation(c, h, bindings, backend=backend, batch_shape=(2, 3)).shape == (2, 3)
+    with pytest.raises(ValidationError, match="parameter bindings"):
+        expectation(c, z, {"x": 0.2}, backend=backend)
+    with pytest.raises(ResourceError, match="max_qubits"):
+        expectation(c, z, bindings, backend=backend, max_qubits=10)
+    with pytest.raises(ResourceError):
+        expectation(c, z, bindings, backend=backend, max_memory_mb=1e-6)
+    for controls in ({"checkpoint_interval": 1}, {"fusion": False}):
+        with pytest.raises(ResourceError, match="Dense simulation"):
+            expectation(c, z, bindings, backend=backend, **controls)
+    with pytest.raises(ResourceError, match="Dense simulation"):
+        expectation(c, z, bindings, backend="numpy")
+    n = c.num_qubits
+    feedback = Circuit(n).h(0).measure(0, 0).if_else(ClassicalCondition((0,), 1), Circuit(n).x(7))
+    pair = SparsePauliString(n, {0: "Z", 7: "Z"})
+    with pytest.raises(ResourceError):
+        expectation(feedback, pair, backend=backend, max_branches=1)
+    assert float(expectation(feedback, pair, backend=backend, max_branches=2)) == pytest.approx(1)
+
+
 def mixed_spec(width=6):
     x, w = Parameter("x"), Parameter("w")
     circuit = Circuit(width).ry(x * w, 0).cx(0, 2).ry(w.sin(), 3).rx(x, 4)

@@ -1905,21 +1905,17 @@ class QuantumSingularValueTransformation:
                 lr_t = lr_f * (0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / n_steps)))
                 phi -= lr_t * m_h / (np.sqrt(v_h) + eps_a)
 
-        # Second-order BFGS polish using exact O(d) analytic QSP gradient (if scipy available)
-        try:
-            from scipy.optimize import minimize as _scipy_min
+        from scipy.optimize import minimize
 
-            res_bfgs = _scipy_min(
-                _loss_and_grad,
-                best_phi,
-                method="BFGS",
-                jac=True,
-                options={"gtol": 1e-10, "maxiter": 120},
-            )
-            if float(res_bfgs.fun) < best_loss and np.all(np.isfinite(res_bfgs.x)):
-                best_phi = np.asarray(res_bfgs.x, dtype=np.float64)
-        except ImportError:
-            pass
+        res_bfgs = minimize(
+            _loss_and_grad,
+            best_phi,
+            method="BFGS",
+            jac=True,
+            options={"gtol": 1e-10, "maxiter": 120},
+        )
+        if float(res_bfgs.fun) < best_loss and np.all(np.isfinite(res_bfgs.x)):
+            best_phi = np.asarray(res_bfgs.x, dtype=np.float64)
 
         p_final = self.qsp_polynomial(xs, best_phi)
         max_err = float(np.max(np.abs(p_final.real - ys)))

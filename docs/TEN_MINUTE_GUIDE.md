@@ -12,19 +12,22 @@ Use Python 3.10 or later. Choose the installation that matches your workflow.
 
 | Workflow | Command |
 | --- | --- |
-| NumPy layers, tabular estimators, or portfolio tools | `python -m pip install -U openqml` |
+| Quantum AI, NumPy layers, tabular estimators, or portfolio tools | `python -m pip install -U openqml` |
 | PyTorch layers | `python -m pip install -U 'openqml[torch]'` |
 | JAX layers | `python -m pip install -U 'openqml[jax]'` |
 | Flax layers | `python -m pip install -U 'openqml[flax]'` |
-| Quantum AI research | `python -m pip install -U 'openqml[quantum-ai]'` |
-| HQ-QID on a supported CUDA device | `python -m pip install -U 'openqml[quantum-ai,gpu]'` |
+| HQ-QID on a supported CUDA device | `python -m pip install -U 'openqml[gpu]'` |
 
-Run `python -m openqml doctor` to check your installation. Add
-`--extra quantum-ai --check-imports` to check the Quantum AI dependencies.
+Run `python -m openqml doctor --table` to check your installation. Use
+`python -m openqml doctor --check-imports` to test imports, including SciPy.
 For SDK-specific installation commands, see
 [cross-framework quantum programming](interoperability.md).
 
 ## Explore the quantum AI research APIs
+
+To classify your own data, pass labeled statevectors or density matrices to
+`oq.QuantumStateClassifier().fit(X, y)`. With a parameterized circuit, each
+row of `X` supplies one set of angles. See [the worked example](quantum-ai.md#classify-your-own-data).
 
 `QuantumOmegaClosedLoopV21()` selects C99 on a native CPU build and NumPy on a
 portable build. Its `backend` property tells you which it selected. Call

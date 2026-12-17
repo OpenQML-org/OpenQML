@@ -107,7 +107,7 @@ def test_root_namespace_reuses_the_canonical_framework_module(framework):
         pytest.fail("Unexpected result.")
 
 
-def test_default_distribution_is_small_and_extras_cover_all_integrations():
+def test_core_dependencies_and_framework_extras():
     from importlib.metadata import requires
 
     from packaging.requirements import Requirement
@@ -127,8 +127,10 @@ def test_default_distribution_is_small_and_extras_cover_all_integrations():
         "openqasm3": "openqasm3",
         "sympy": "sympy",
     }
-    if set(base) != {"numpy", "packaging", "psutil"}:
-        pytest.fail("Unexpected result.")
+    assert set(base) == {"numpy", "scipy", "packaging", "psutil"}
+    assert base["scipy"].specifier.contains("1.10")
+    assert not base["scipy"].specifier.contains("1.9.3")
+    assert [r for r in requirements if r.name == "scipy"] == [base["scipy"]]
     full = {
         r.name: r for r in requirements if r.marker is None or r.marker.evaluate({"extra": "all"})
     }

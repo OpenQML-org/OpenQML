@@ -112,15 +112,23 @@ def test_lindblad_steady_state_raises_on_gmres_nonconvergence():
     np.testing.assert_allclose(rho_ss, np.diag([1.0, 0.0]), atol=1e-8)
 
     # Simulated non-convergence (info > 0) raises RuntimeError with diagnostic fields.
-    def _fake_gmres(linop, b, **kwargs):
+    def legacy_solver(linop, b, *, tol, **kwargs):
+        assert tol == 1e-10 and "rtol" not in kwargs
         return np.zeros_like(b), 7
 
-    with patch("scipy.sparse.linalg.gmres", side_effect=_fake_gmres):
-        with pytest.raises(
-            RuntimeError,
-            match=(
-                r"GMRES did not converge in lindblad_steady_state \(info=7, maxiter=12, "
-                r"tol=1e-10\)\."
+    def current_solver(linop, b, *, rtol, **kwargs):
+        assert rtol == 1e-10 and "tol" not in kwargs
+        return np.zeros_like(b), 7
+
+    for solver in (legacy_solver, current_solver):
+        with (
+            patch("scipy.sparse.linalg.gmres", solver),
+            pytest.raises(
+                RuntimeError,
+                match=(
+                    r"GMRES did not converge in lindblad_steady_state \(info=7, maxiter=12, "
+                    r"tol=1e-10\)\."
+                ),
             ),
         ):
             lindblad_steady_state(0.5 * sz, jump_ops=[sm], rates=[0.4], maxiter=12, tol=1e-10)

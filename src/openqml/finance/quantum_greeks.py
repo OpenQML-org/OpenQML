@@ -33,7 +33,7 @@ from typing import Literal
 
 import numpy as np
 
-from ..errors import ValidationError, dependency_error
+from ..errors import ValidationError
 from ..ir.core import Circuit, CircuitBuilder
 from .quantum_risk import (
     _append_grover_rudolph,
@@ -87,75 +87,19 @@ OptionKind = Literal["european_call", "european_put", "digital_call"]
 BasketKind = Literal["basket_call", "basket_put", "best_of_call", "worst_of_call"]
 
 
-_NDTR_FN = None
-_NDTRI_FN = None
-_SOLVE_BANDED_FN = None
-_NCX2_CDF_FN = None
-_INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _INV_SQRT2PI = 1.0 / math.sqrt(2.0 * math.pi)
 
 
-def _get_ndtr():
-    global _NDTR_FN
-    if _NDTR_FN is None:
-        try:
-            from scipy.special import ndtr
-
-            _NDTR_FN = ndtr
-        except ImportError:
-            _NDTR_FN = np.vectorize(_norm_cdf, otypes=[np.float64])
-    return _NDTR_FN
-
-
-def _get_ndtri():
-    global _NDTRI_FN
-    if _NDTRI_FN is None:
-        try:
-            from scipy.special import ndtri
-
-            _NDTRI_FN = ndtri
-        except ImportError:
-            _NDTRI_FN = False
-    return _NDTRI_FN if _NDTRI_FN is not False else None
-
-
-def _get_solve_banded():
-    global _SOLVE_BANDED_FN
-    if _SOLVE_BANDED_FN is None:
-        try:
-            from scipy.linalg import solve_banded
-
-            _SOLVE_BANDED_FN = solve_banded
-        except ImportError:
-            _SOLVE_BANDED_FN = False
-    return _SOLVE_BANDED_FN if _SOLVE_BANDED_FN is not False else None
-
-
-def _get_ncx2_cdf():
-    global _NCX2_CDF_FN
-    if _NCX2_CDF_FN is None:
-        from scipy.stats import ncx2
-
-        _NCX2_CDF_FN = ncx2.cdf
-    return _NCX2_CDF_FN
-
-
 def _norm_cdf_vec(x: np.ndarray) -> np.ndarray:
-    return np.asarray(_get_ndtr()(x), dtype=np.float64)
+    from scipy.special import ndtr
+
+    return np.asarray(ndtr(x), dtype=np.float64)
 
 
 def _norm_ppf_scalar(p: float) -> float:
-    ndtri_fn = _get_ndtri()
-    if ndtri_fn is not None:
-        return float(ndtri_fn(p))
-    lo, hi = -8.5, 8.5
-    for _ in range(64):
-        mid = 0.5 * (lo + hi)
-        if _norm_cdf(mid) < p:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
+    from scipy.special import ndtri
+
+    return float(ndtri(p))
 
 
 @lru_cache(maxsize=64)
@@ -3402,7 +3346,9 @@ class QuantumCIRBondPricer:
     def _ncx2_cdf(x: float, df: float, nc: float) -> float:
         if x <= 0.0:
             return 0.0
-        return float(_get_ncx2_cdf()(x, df, nc))
+        from scipy.stats import ncx2
+
+        return float(ncx2.cdf(x, df, nc))
 
     @classmethod
     def analytical_bond_option_price(
@@ -3513,8 +3459,10 @@ class QuantumCIRBondPricer:
         n_bins = 1 << self.num_rate_qubits
         edges = np.linspace(x_lo, x_hi, n_bins + 1)
         mids = 0.5 * (edges[:-1] + edges[1:])
+        from scipy.stats import ncx2
+
         cdf_vals = np.where(
-            edges <= 0.0, 0.0, np.asarray(_get_ncx2_cdf()(edges, df, nc2), dtype=np.float64)
+            edges <= 0.0, 0.0, np.asarray(ncx2.cdf(edges, df, nc2), dtype=np.float64)
         )
         probs = np.maximum(np.diff(cdf_vals), 0.0)
         p_sum = float(np.sum(probs))
@@ -3648,8 +3596,10 @@ class QuantumDupireLocalVolPricer:
         sq = vol * math.sqrt(tau)
         d1 = (math.log(spot / strike) + (rate - div + 0.5 * vol * vol) * tau) / sq
         d2 = d1 - sq
-        n1 = 0.5 * math.erfc(-d1 * _INV_SQRT2)
-        n2 = 0.5 * math.erfc(-d2 * _INV_SQRT2)
+        from scipy.special import ndtr
+
+        n1 = ndtr(d1)
+        n2 = ndtr(d2)
         return float(spot * math.exp(-div * tau) * n1 - strike * math.exp(-rate * tau) * n2)
 
     @staticmethod
@@ -3805,7 +3755,7 @@ class QuantumDupireLocalVolPricer:
         inv_2dx = 1.0 / (2.0 * dx)
         half_dt = 0.5 * dt
         is_flat_vol = abs(skew) <= 1e-15 and abs(smile) <= 1e-15 and abs(term_slope) <= 1e-15
-        solve_banded_fn = _get_solve_banded()
+        from scipy.linalg import solve_banded
 
         lv_sum = 0.0
         lv_min = math.inf
@@ -3815,7 +3765,6 @@ class QuantumDupireLocalVolPricer:
         ab = np.zeros((3, n_pde), dtype=np.float64)
         ab[1, 0] = 1.0
         ab[1, -1] = 1.0
-        eye_n = None if solve_banded_fn is not None else np.eye(n_pde, dtype=np.float64)
 
         flat_sig = (
             np.full(n_pde, float(np.clip(atm_vol, 0.02, 2.0)), dtype=np.float64)
@@ -3858,41 +3807,26 @@ class QuantumDupireLocalVolPricer:
             up_g = diff_c - adv_c
             lo_g = diff_c + adv_c
 
-            if solve_banded_fn is not None:
-                # Banded tridiagonal LHS = I - 0.5 * dt * gen (columns 0 and n_pde-1 of gen are 0)
-                ab[0, 1 : n_pde - 1] = -half_dt * up_g
-                ab[1, 1 : n_pde - 1] = 1.0 + dt * diff_c
-                ab[2, 1 : n_pde - 1] = -half_dt * lo_g
-                if step == 0:
-                    p_pde = solve_banded_fn(
-                        (1, 1), ab, p_pde, overwrite_ab=False, overwrite_b=False, check_finite=False
-                    )
-                    p_pde = solve_banded_fn(
-                        (1, 1), ab, p_pde, overwrite_ab=False, overwrite_b=True, check_finite=False
-                    )
-                else:
-                    rhs = p_pde.copy()
-                    p_in = p_pde[1:-1]
-                    rhs[:-2] += (half_dt * up_g) * p_in
-                    rhs[1:-1] -= (dt * diff_c) * p_in
-                    rhs[2:] += (half_dt * lo_g) * p_in
-                    p_pde = solve_banded_fn(
-                        (1, 1), ab, rhs, overwrite_ab=False, overwrite_b=True, check_finite=False
-                    )
+            # Banded tridiagonal LHS = I - 0.5 * dt * gen (columns 0 and n_pde-1 of gen are 0)
+            ab[0, 1 : n_pde - 1] = -half_dt * up_g
+            ab[1, 1 : n_pde - 1] = 1.0 + dt * diff_c
+            ab[2, 1 : n_pde - 1] = -half_dt * lo_g
+            if step == 0:
+                p_pde = solve_banded(
+                    (1, 1), ab, p_pde, overwrite_ab=False, overwrite_b=False, check_finite=False
+                )
+                p_pde = solve_banded(
+                    (1, 1), ab, p_pde, overwrite_ab=False, overwrite_b=True, check_finite=False
+                )
             else:
-                gen = np.zeros((n_pde, n_pde), dtype=np.float64)
-                idx_i = np.arange(1, n_pde - 1)
-                gen[idx_i - 1, idx_i] = up_g
-                gen[idx_i, idx_i] = -2.0 * diff_c
-                gen[idx_i + 1, idx_i] = lo_g
-                if step == 0:
-                    lhs_ie = eye_n - half_dt * gen
-                    p_pde = np.linalg.solve(lhs_ie, p_pde)
-                    p_pde = np.linalg.solve(lhs_ie, p_pde)
-                else:
-                    lhs = eye_n - half_dt * gen
-                    rhs = (eye_n + half_dt * gen) @ p_pde
-                    p_pde = np.linalg.solve(lhs, rhs)
+                rhs = p_pde.copy()
+                p_in = p_pde[1:-1]
+                rhs[:-2] += (half_dt * up_g) * p_in
+                rhs[1:-1] -= (dt * diff_c) * p_in
+                rhs[2:] += (half_dt * lo_g) * p_in
+                p_pde = solve_banded(
+                    (1, 1), ab, rhs, overwrite_ab=False, overwrite_b=True, check_finite=False
+                )
             p_pde = np.maximum(p_pde, 0.0)
             p_sum = float(np.sum(p_pde))
             if p_sum > 0.0:
@@ -4391,11 +4325,8 @@ class MultiAssetBasketPricer:
         """
         if not isinstance(option_type, str) or option_type.lower() not in ("call", "put"):
             raise ValidationError(f"option_type must be 'call' or 'put'; got {option_type!r}.")
-        try:
-            from scipy.special import ndtri
-            from scipy.stats import qmc
-        except ImportError as exc:
-            raise dependency_error("scipy", "finance") from exc
+        from scipy.special import ndtri
+        from scipy.stats import qmc
 
         s = np.asarray(spots, dtype=np.float64).reshape(-1)
         w = np.asarray(weights, dtype=np.float64).reshape(-1)
@@ -4631,9 +4562,9 @@ class AmericanBarrierPDESolver:
         w_sor = self.omega
         n_in = m - 1
         payoff_in = payoff[1:-1]
-        solve_banded_fn = _get_solve_banded()
+        from scipy.linalg import solve_banded
 
-        use_policy_iter = solve_banded_fn is not None and sub_l <= 0.0 and sup_l <= 0.0
+        use_policy_iter = sub_l <= 0.0 and sup_l <= 0.0
         if use_policy_iter:
             ab_base = np.zeros((3, n_in), dtype=np.float64)
             ab_base[0, 1:] = sup_l
@@ -4676,7 +4607,7 @@ class AmericanBarrierPDESolver:
                         ab[0, 1:][active[:-1]] = 0.0
                         ab[2, :-1][active[1:]] = 0.0
                         rhs_work[active] = payoff_in[active]
-                    v_in = solve_banded_fn(
+                    v_in = solve_banded(
                         (1, 1),
                         ab,
                         rhs_work,
@@ -4799,28 +4730,12 @@ class AmericanBarrierPDESolver:
 
         # Constant tridiagonal system solved in O(m) per time step
         n_in = m - 1
-        solve_banded_fn = _get_solve_banded()
-        if solve_banded_fn is not None:
-            ab = np.zeros((3, n_in), dtype=np.float64)
-            ab[0, 1:] = -c_coef
-            ab[1, :] = 1.0 - b_coef
-            ab[2, :-1] = -a_coef
-        else:
-            sub_val = -a_coef
-            diag_val = 1.0 - b_coef
-            sup_val = -c_coef
-            c_prime = np.empty(n_in - 1, dtype=np.float64)
-            inv_denom = np.empty(n_in, dtype=np.float64)
-            inv_denom[0] = 1.0 / diag_val
-            c_prime[0] = sup_val * inv_denom[0]
-            for i in range(1, n_in):
-                inv_d = 1.0 / (diag_val - sub_val * c_prime[i - 1])
-                inv_denom[i] = inv_d
-                if i < n_in - 1:
-                    c_prime[i] = sup_val * inv_d
-            d_prime = np.empty(n_in, dtype=np.float64)
-            sol = np.empty(n_in, dtype=np.float64)
+        from scipy.linalg import solve_banded
 
+        ab = np.zeros((3, n_in), dtype=np.float64)
+        ab[0, 1:] = -c_coef
+        ab[1, :] = 1.0 - b_coef
+        ab[2, :-1] = -a_coef
         v_prev = v.copy()
         for step in range(n_t):
             np.copyto(v_prev, v)
@@ -4829,17 +4744,9 @@ class AmericanBarrierPDESolver:
             rhs = a_coef * v[:-2] + (1.0 + b_coef) * v[1:-1] + c_coef * v[2:]
             rhs[-1] += c_coef * v_hi
 
-            if solve_banded_fn is not None:
-                sol = solve_banded_fn(
-                    (1, 1), ab, rhs, overwrite_ab=False, overwrite_b=True, check_finite=False
-                )
-            else:
-                d_prime[0] = rhs[0] * inv_denom[0]
-                for i in range(1, n_in):
-                    d_prime[i] = (rhs[i] - sub_val * d_prime[i - 1]) * inv_denom[i]
-                sol[-1] = d_prime[-1]
-                for i in range(n_in - 2, -1, -1):
-                    sol[i] = d_prime[i] - c_prime[i] * sol[i + 1]
+            sol = solve_banded(
+                (1, 1), ab, rhs, overwrite_ab=False, overwrite_b=True, check_finite=False
+            )
             v[0] = 0.0
             v[1:-1] = sol
             v[-1] = v_hi

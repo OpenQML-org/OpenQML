@@ -11,17 +11,45 @@ building measurements, and aligning or recovering quantum states.
 
 ## Install and run
 
-Install the published package. HQ-QID backend selection is available starting
-with version 0.76.8. The extra installs SciPy for components that use it.
+The standard installation includes SciPy and the CPU implementations.
 
 ```bash
-python -m pip install -U 'openqml[quantum-ai]'
+python -m pip install -U openqml
 ```
 
-Use `python -m openqml doctor --extra quantum-ai --check-imports --report` to
-check the optional dependencies. The
+Use `python -m openqml doctor --check-imports --report` to check the
+installation. The
 [HQ-QID example script](../examples/demo_hqqid_v21_omega_closedloop.py) can be
 run from the root of a source checkout.
+
+## Classify your own data
+
+`QuantumStateClassifier` uses the Bures barycenter method from the HQ-QID
+transfer study. Each class has one prototype. Prediction selects the closest
+prototype, and `transform` returns the squared distances in `classes_` order.
+The example below fits four labeled inputs and predicts two new ones.
+
+```python
+import openqml as oq
+
+circuit = oq.Circuit(2).ry(oq.Parameter("theta"), 0).cx(0, 1)
+model = oq.QuantumStateClassifier(circuit, wires=(1,))
+model.fit([[0.0], [0.1], [3.0], [3.1]], ["low", "low", "high", "high"])
+print(model.predict([[0.3], [2.9]]).tolist())  # ['low', 'high']
+```
+
+With a circuit, each row supplies one value per parameter in
+`model.circuit.parameters` order. OpenQML converts supported external circuits
+to its IR once. Without a circuit, pass an array of normalized statevectors
+of shape `(samples, dimension)`, a batch of density matrices of shape
+`(samples, dimension, dimension)`, or the results of `encoder.encode_text`.
+Wrap a single density matrix in a list to keep the sample axis.
+
+By default, the classifier uses the whole state. To read a small subsystem,
+pass `wires` in the order you want, most significant first. The local planner
+evaluates the Pauli terms needed to reconstruct that subsystem. For `k`
+selected wires there are `4**k` terms. Cost also depends on the gates that
+influence those wires. The memory budget applies to the modeled work arrays.
 
 ## HQ-QID v21
 
@@ -49,6 +77,10 @@ print(report.ssl_ood_pretrained_acc, report.active_final_acc)
 print(report.qam_denoised_fid, report.subword_order_dist)
 ```
 
+Use `report.to_dict()` for JSON output. To fit your own data with the same
+backend, create the classifier with `engine.ssl_active.classifier(circuit, wires=(1,))`.
+The studies use generated samples and do not modify your fitted classifier.
+
 Accuracy fields are fractions. Backward transfer is the mean change in
 earlier-task accuracy between learning each task and finishing the sequence.
 A negative value indicates a drop. Report values describe the generated
@@ -63,7 +95,7 @@ states, tasks, and noise for the chosen seed.
 | `numpy` | Uses the portable NumPy path. |
 | `cuda` | Uses the current NVIDIA device. Requires a CUDA-enabled PyTorch build, Triton 3.4 or later, and compute capability 8.0 or newer. |
 
-Install `openqml[quantum-ai,gpu]` for the packaged CUDA dependencies on Linux
+Install `openqml[gpu]` for the packaged CUDA dependencies on Linux
 x86-64, then construct `QuantumOmegaClosedLoopV21(backend="cuda")`. The
 individual study constructors accept the same option. Read `engine.backend`
 to confirm the selected path.
@@ -110,10 +142,43 @@ reversing token order on the full complex density matrices.
 | Inspect noise, recovery, or state representations | `petz_recovery_map`, `PetzBayesianRetrodictionEngine`, `LPDOState` |
 | Return a circuit for the layered rotation and CNOT-ring ansatz | `export_to_openqml_circuit(params, num_qubits)` |
 
+### Connect encoders and channels to a circuit
+
+```python
+import numpy as np
+import openqml as oq
+
+vocab = oq.CharacterQuantumVocabulary().fit_texts(["量子"])
+encoder = oq.CharacterQuantumEncoder(vocab, oq.QuantumEncodingConfig(num_qubits=2))
+token = vocab.encode_chars("量")[0]
+prepared = encoder.to_circuit(token, position=0)
+engine = oq.QuantumOmegaClosedLoopV21()
+channel = engine.petz_kl.to_circuit(sigma=np.eye(4) / 4)
+rho = oq.density_matrix(prepared.compose(channel))
+print(rho.trace().real)
+```
+
+The encoder includes the position and current angles in the circuit. Call
+`to_circuit` again after changing the parameters. Omit `sigma` for the
+two-wire noise channel alone. Set `t` with `sigma` for a rotated Petz map.
+`engine.qam_oov.to_circuit()` returns the three-wire associative memory
+channel. Use `compose(block, qubits=(3, 0, 2))` to place it on chosen wires
+of a larger circuit. Both channels use Kraus operators and yield density
+matrices.
+
+### Train the rotation layers
+
 The export helper takes a real array shaped `(layers, num_qubits, 3)` in
 `RZ–RY–RZ` gate order and returns an `openqml.ir.Circuit`. With at least two wires,
 each layer ends with a CNOT ring. The circuit can be simulated using
 `openqml.statevector` or exported using `openqml.convert`. See the [conversion guide](interoperability.md#quantum-ai-circuit-export).
+
+For trainable angles, use `oq.hardware_efficient_layer_spec(num_qubits, layers)`.
+Pass the flattened angles to `oq.LayerCheckpoint(spec, angles.ravel())`. With
+`input_layers=1`, the first layer instead takes the features
+`angles[0].ravel()` and the remaining angles are weights. The default readout
+returns one Z expectation per wire. The same specification works with the
+[PyTorch, JAX and Flax interfaces](hybrid-training.md).
 
 HQ-QID v21 covers two- and three-qubit states along with the 11-level photon-loss
 model and the 12-dimensional transfer task. A dense statevector stores $2^n$

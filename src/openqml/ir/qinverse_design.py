@@ -1,7 +1,6 @@
 """Quantum inverse-design metacompiler, Ehrenfest Hamiltonian discovery, and GRAPE optimal control.
 
-Pure NumPy + native OpenQML IR / Statevector implementation (zero top-level
-torch/jax/scipy dependencies).
+Uses NumPy and the native OpenQML circuit IR. GRAPE loads SciPy when optimizing pulses.
 
 Core components:
   1. ``QuantumHamiltonianDiscovery``:

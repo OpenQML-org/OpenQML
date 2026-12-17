@@ -4,6 +4,7 @@ NumPy/PyTorch/JAX).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any, Literal
@@ -11,13 +12,16 @@ from typing import Any, Literal
 import numpy as np
 
 from .._math import as_ir_circuit as _ingest_circuit
-from ..errors import ValidationError
+from ..compute.kernel import get_compute_kernel
+from ..errors import ConversionError, ResourceError, ValidationError
 from ..ir.core import Circuit
-from ..ir.observables import Hamiltonian, PauliString
+from ..ir.observables import Hamiltonian, PauliString, SparseHamiltonian, SparsePauliString
 from ..sim.dense import expectations
 from ..sim.error_mitigation import MitigationExecutor, mitigate_cdr, mitigate_zne
 from ..sim.pauli_prop import PauliPropagationPlan
-from .adjoint import adjoint_vjp
+from .adjoint import AdjointPlan
+
+_Observable = PauliString | Hamiltonian | SparsePauliString | SparseHamiltonian | str
 
 
 def _as_real_numpy(value: Any, name: str = "theta") -> np.ndarray:
@@ -69,7 +73,7 @@ class CrossFrameworkQNode:
     def __init__(
         self,
         circuit: Any,
-        observables: PauliString | Hamiltonian | str | Sequence[PauliString | Hamiltonian | str],
+        observables: _Observable | Sequence[_Observable],
         *,
         param_names: Sequence[str] | None = None,
         backend: Literal["statevector", "pauli_prop"] = "statevector",
@@ -80,7 +84,7 @@ class CrossFrameworkQNode:
         backend_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.circuit = _ingest_circuit(circuit)
-        if isinstance(observables, (PauliString, Hamiltonian, str)):
+        if isinstance(observables, _Observable):
             raw_obs = (observables,)
         else:
             raw_obs = tuple(observables)
@@ -126,6 +130,46 @@ class CrossFrameworkQNode:
                     "diff_method='adjoint' requires backend='statevector' and mitigation='none'."
                 )
             self.diff_method = diff_method
+
+        self._sparse_plan = None
+        if (
+            backend == "statevector"
+            and mitigation == "none"
+            and not self.circuit.has_effects
+            and not any(v is not None for v in self.backend_kwargs.values())
+            and any(isinstance(o, (SparsePauliString, SparseHamiltonian)) for o in self.observables)
+            and len(self.param_names) == len(circ_params)
+            and set(self.param_names) == set(circ_params)
+        ):
+            from ..sim.execution import ExpectationPlan
+
+            try:
+                self._sparse_plan = ExpectationPlan(self.circuit, self.observables)
+            except (ConversionError, ResourceError):
+                # The adaptive route can still admit low-bond circuits.
+                pass
+
+    def _native_readout(self, bindings, backend, like, shape):
+        if self._sparse_plan is not None:
+            plan = self._sparse_plan
+            get_compute_kernel().admit(
+                plan.working_bytes_per_row * max(1, math.prod(shape)),
+                plan.max_memory_mb,
+                itemsize=1,
+            )
+            return plan.evaluate(bindings, backend=backend, like=like, batch_shape=shape)
+        return expectations(
+            self.circuit, self.observables, bindings, backend=backend, like=like, batch_shape=shape
+        )
+
+    def _adjoint_plan(self):
+        return AdjointPlan(
+            self.circuit,
+            self.observables,
+            self.param_names,
+            max_qubits=self.backend_kwargs.get("max_qubits"),
+            max_memory_mb=self.backend_kwargs.get("max_memory_mb", 256),
+        )
 
     @property
     def n_params(self) -> int:
@@ -190,6 +234,23 @@ class CrossFrameworkQNode:
                 )
             single = self._eval_single(np.empty(0, dtype=np.float64))
             return np.broadcast_to(single, arr.shape[:-1] + (self.n_outputs,)).copy()
+        if self._sparse_plan is not None:
+            if arr.ndim == 0:
+                arr = arr.reshape(1)
+            if arr.shape[-1] != self.n_params:
+                raise ValidationError(f"Expected trailing dimension {self.n_params} parameters.")
+            plan = self._sparse_plan
+            budget = get_compute_kernel()._prepare_budget(plan.max_memory_mb)
+            capacity = budget.max_bytes // plan.working_bytes_per_row
+            if not capacity:
+                raise ResourceError("A single sparse readout exceeds max_memory_mb.")
+            flat = arr.reshape(-1, self.n_params)
+            out = np.empty((len(flat), self.n_outputs), dtype=np.float64)
+            for start in range(0, len(flat), capacity):
+                chunk = flat[start : start + capacity]
+                columns = {name: chunk[:, i] for i, name in enumerate(self.param_names)}
+                out[start : start + capacity] = plan.evaluate(columns, batch_shape=(len(chunk),))
+            return out.reshape(arr.shape[:-1] + (self.n_outputs,))
         if arr.ndim <= 1:
             return self._eval_single(arr)
         if arr.shape[-1] != self.n_params:
@@ -242,6 +303,9 @@ class CrossFrameworkQNode:
                 return np.zeros(th_raw.shape, dtype=np.float64)
             flat_th = th_raw.reshape(-1, self.n_params)
             flat_cot = cot_raw.reshape(-1, self.n_outputs)
+            if self.diff_method == "adjoint" and len(flat_th):
+                columns = {name: flat_th[:, i] for i, name in enumerate(self.param_names)}
+                return self._adjoint_plan().vjp(columns, flat_cot).reshape(th_raw.shape)
             grads = np.empty_like(flat_th)
             for i in range(flat_th.shape[0]):
                 grads[i] = self.vjp(flat_th[i], flat_cot[i])
@@ -264,16 +328,7 @@ class CrossFrameworkQNode:
 
         if self.diff_method == "adjoint":
             mapping = self._binding(th)
-            return np.asarray(
-                adjoint_vjp(
-                    self.circuit,
-                    self.observables,
-                    mapping,
-                    cot[None, :],
-                    parameters=self.param_names,
-                ),
-                dtype=np.float64,
-            ).reshape(th_raw.shape)
+            return self._adjoint_plan().vjp(mapping, cot[None, :]).reshape(th_raw.shape)
 
         # Exact per-gate occurrence parameter-shift VJP (handles shared & scaled expressions!)
         if (
@@ -400,13 +455,26 @@ class CrossFrameworkQNode:
         return grad.reshape(th_raw.shape)
 
     def jacobian(self, theta: Sequence[float] | np.ndarray) -> np.ndarray:
-        """Compute full (n_outputs, n_params) Jacobian matrix."""
-        J = np.empty((self.n_outputs, self.n_params), dtype=np.float64)
+        """Return a Jacobian with trailing axes (outputs, parameters)."""
+        th = _as_real_numpy(theta)
+        if th.ndim == 0:
+            th = th.reshape(1)
+        if th.shape[-1] != self.n_params:
+            raise ValidationError(f"Expected trailing dimension {self.n_params} parameters.")
+        batch = th.shape[:-1]
+        shape = batch + (self.n_outputs, self.n_params)
+        if not th.size:
+            return np.zeros(shape)
+        if self.diff_method == "adjoint":
+            columns = {name: th[..., i].reshape(-1) for i, name in enumerate(self.param_names)}
+            return self._adjoint_plan().jacobian(columns).reshape(shape)
+        result = np.empty(shape, dtype=np.float64)
+        cot = np.zeros(batch + (self.n_outputs,), dtype=np.float64)
         for m in range(self.n_outputs):
-            e_m = np.zeros(self.n_outputs, dtype=np.float64)
-            e_m[m] = 1.0
-            J[m, :] = self.vjp(theta, e_m)
-        return J
+            cot[..., m] = 1.0
+            result[..., m, :] = self.vjp(th, cot)
+            cot[..., m] = 0.0
+        return result
 
     def torch_apply(self, theta):
         "Differentiable PyTorch application preserving dtype, device, and fullgraph compilation."
@@ -451,8 +519,6 @@ class CrossFrameworkQNode:
             and not any(v is not None for v in self.backend_kwargs.values())
             and not self.circuit.has_effects
         ):
-            from ..sim.dense import expectations as _torch_expectations
-
             out_dtype = theta.dtype
             compute_dtype = (
                 torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
@@ -464,14 +530,7 @@ class CrossFrameworkQNode:
                 th_c.device.type if th_c.device.type in {"cpu", "cuda", "mps", "xpu"} else "cpu"
             )
             with torch.amp.autocast(device_type=dev_type, enabled=False):
-                res = _torch_expectations(
-                    self.circuit,
-                    self.observables,
-                    bindings,
-                    backend="torch",
-                    like=th_c,
-                    batch_shape=batch_shape,
-                )
+                res = self._native_readout(bindings, "torch", th_c, batch_shape)
             return res.to(dtype=out_dtype)
 
         return _get_torch_qnode_function().apply(theta, qnode)
@@ -558,14 +617,7 @@ class CrossFrameworkQNode:
                 th_c = th.astype(compute_dtype)
                 batch_shape = th_c.shape[:-1]
                 bindings = {name: th_c[..., i] for i, name in enumerate(self.param_names)}
-                res = expectations(
-                    self.circuit,
-                    self.observables,
-                    bindings,
-                    backend="jax",
-                    like=th_c,
-                    batch_shape=batch_shape,
-                )
+                res = self._native_readout(bindings, "jax", th_c, batch_shape)
                 return res.astype(out_dtype)
 
             return _native_jax_fn

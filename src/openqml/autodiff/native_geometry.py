@@ -409,10 +409,7 @@ def _collect_qgt_cpu(plan, local_np, mass_np):
 
 def _cholesky_solve_np(system, rhs):
     """Solve SPD (s*G + lambda*I) d = g via Cholesky with LU fallback."""
-    try:
-        from scipy.linalg import cho_factor, cho_solve
-    except ImportError:
-        return np.linalg.solve(system, rhs)
+    from scipy.linalg import cho_factor, cho_solve
 
     try:
         factor = cho_factor(system, lower=True, check_finite=False)
