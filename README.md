@@ -10,6 +10,8 @@ We want quantum computation to become a resource that developers can use without
 
 We are designing a native quantum AI model distinct from the Transformer and autoregressive architectures of conventional AI. Rather than starting with a classical attention network and adding a quantum layer, this research starts with the mathematical objects of quantum information: states for representation, quantum channels for evolution, and measurements for inference.
 
+[Read the HQ-QID research paper (PDF)](https://github.com/OpenQML-org/openqml/blob/main/docs/papers/OpenQMLHQQIDarXivEN.pdf)
+
 ### Representation, evolution and readout
 
 A pure quantum state is a normalized complex vector; a mixed state is a positive semidefinite density matrix with unit trace. The research components use these objects to represent inputs, intermediate information and class prototypes. Character encoders map discrete symbols into parameterized state preparations. Position and character order can also contribute to the preparation, so the state depends on the encoded sequence rather than only its unordered contents.
