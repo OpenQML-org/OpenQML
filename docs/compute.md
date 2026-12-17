@@ -22,6 +22,33 @@ memory requirements.
 | Cross-framework programming | Unitary/Kraus checks and the same simulation primitives for numerical verification |
 | Runtime providers | Common workspace options and state, density and expectation validation |
 
+## Execution principles
+
+The computational representation should follow the requested output.
+For a dense unitary circuit, the simulator applies a local gate to the
+relevant tensor axes of a $2^n$ amplitude vector without allocating a
+full $2^n\times2^n$ gate matrix. Density-state evolution instead
+represents mixed states with $4^n$ entries and applies channels through
+local Kraus operations. These exponential storage costs remain for
+general dense states.
+
+If the application only needs selected expectations, the engine can
+restrict execution to the gates in their causal cones. Sparse Pauli
+propagation evolves observables backwards using the adjoint of each
+operation; its cost depends on the number of Pauli terms generated
+along the way. Matrix-product states represent a pure state with local
+tensors and bond indices, and contract them to obtain readouts. Their
+storage depends on the bond ranks, which in turn depend on entanglement.
+Neither representation guarantees efficient simulation of every circuit.
+
+Native CPU and CUDA kernels operate on these representations when the
+backend supports the requested operations. The compute planner accounts
+for intermediate arrays, tensor contractions and available memory;
+the differentiation path is selected according to the state
+representation, framework and requested gradient. The following
+sections describe the mechanisms for individual workloads and their
+resource contracts.
+
 ## Dense quantum AI kernels
 
 HQ-QID v21 sends batches of small complex matrices to OpenQML's C99 CPU

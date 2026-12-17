@@ -1,7 +1,5 @@
 # Quantum AI research
 
-我们正在设计一种不同与传统AI的Transformer和自回归架构的原生量子AI模型。
-
 We are designing a native quantum AI model distinct from the Transformer
 and autoregressive architectures of conventional AI. The direction explores
 how information can be encoded in quantum states, transformed by quantum
@@ -18,6 +16,71 @@ OpenQML's native CPU or optional CUDA kernels, and components with circuit
 exports can be used directly in its common execution and conversion layer.
 
 [Python API](api.md#quantum-ai-research-apis)
+
+## Architectural principles
+
+The proposed research architecture separates four roles: state preparation,
+state evolution, a learning rule, and measurement. These components share
+quantum information objects rather than a conventional token-attention stack.
+The available APIs do not yet form a general-purpose non-autoregressive
+generative model.
+
+**State preparation.** A pure input is represented by a normalized vector
+$|\psi\rangle$; mixed-state inputs use a density operator
+$\rho \succeq 0$, $\operatorname{Tr}\rho=1$. The character encoder prepares
+states using trainable rotations and a position-dependent representation.
+The subword study instead combines SU(4) transformations associated with
+character groups in their input order. Multiplication order matters because
+the transformations need not commute.
+
+**Channels and recovery.** A completely positive trace-preserving (CPTP) map
+$\mathcal N(\rho)=\sum_i K_i\rho K_i^\dagger$ models both reversible evolution
+and information loss. For a reference state $\sigma$, the unrotated Petz map
+has the form
+
+$
+\mathcal R_{\sigma,\mathcal N}(X)
+=\sigma^{1/2}\,\mathcal N^\dagger\!\left(
+\mathcal N(\sigma)^{-1/2}X\mathcal N(\sigma)^{-1/2}
+\right)\sigma^{1/2},
+$
+
+with inverses understood on the supported subspace. The HQ-QID recovery study
+also evaluates rotations and polar-projected recovery updates; the bosonic
+study optimizes a truncated code isometry together with its recovery. The
+Knill-Laflamme residual quantifies how close the modeled error operators are
+to satisfying the code condition. Neither a recovery map nor the residual
+implies that an arbitrary unknown state can be recovered from arbitrary noise.
+
+**Learning and classification.** Fisher geometry quantifies how a state
+changes when its model parameters change. In the continual-learning study,
+an eigendecomposition of the accumulated SLD-QFIM identifies parameter
+directions associated with changes to previously learned states. The
+spectral attenuation and replay terms implement the update described below.
+For transfer and classification, the squared Bures-Wasserstein distance
+between trace-one density matrices is
+
+$
+d_{\mathrm{BW}}^2(\rho,\sigma)
+=2-2\operatorname{Tr}\sqrt{\sqrt{\rho}\,\sigma\,\sqrt{\rho}}.
+$
+
+A Bures barycenter is a prototype minimizing the sum of these squared
+distances to the training states of a class. The classifier evaluates the
+distance to each prototype and chooses the nearest. Active-learning scores
+consider information about the candidate state ensemble and its features.
+
+**Measurement.** A positive operator-valued measure (POVM) consists of
+positive operators $E_k$ that sum to the identity. The Born probability
+$p_k=\operatorname{Tr}(E_k\rho)$ supplies an outcome distribution. The
+measurement interface can return these probabilities directly. In the
+associative-memory study, a channel acts before the readout; the reported
+fidelity and classification accuracy describe the simulated task rather
+than an established general memory capacity.
+
+The implementation exposes these mechanisms separately so that new
+state preparations, measurements and circuit exports can be investigated
+without coupling every experiment to one complete model.
 
 ## Install and run
 
@@ -158,9 +221,9 @@ reversing token order on the full complex density matrices.
 import numpy as np
 import openqml as oq
 
-vocab = oq.CharacterQuantumVocabulary().fit_texts(["量子"])
+vocab = oq.CharacterQuantumVocabulary().fit_texts(["quantum"])
 encoder = oq.CharacterQuantumEncoder(vocab, oq.QuantumEncodingConfig(num_qubits=2))
-token = vocab.encode_chars("量")[0]
+token = vocab.encode_chars("q")[0]
 prepared = encoder.to_circuit(token, position=0)
 engine = oq.QuantumOmegaClosedLoopV21()
 channel = engine.petz_kl.to_circuit(sigma=np.eye(4) / 4)

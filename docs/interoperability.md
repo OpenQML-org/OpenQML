@@ -41,6 +41,37 @@ and global phase. For a controlled Y rotation, OpenQML accepts both
 that provide it. The adapter accounts for the phase on the control wire when
 expanding these gates. Each emitted operation counts toward the expansion limit.
 
+## Conversion principles
+
+A circuit converter is a semantic translation, not a textual replacement
+of gate names. Source SDKs represent a program's wires, symbolic
+parameters, operation order, global phase and measurement results
+differently. Importing into the shared intermediate representation
+normalizes these objects while retaining their supported relationships.
+
+The conversion path has three stages:
+
+1. Import the SDK object or OpenQASM program into a structured OpenQML
+   circuit or dynamic program. Retain parameter expressions and supported
+   control and measurement semantics.
+2. Analyze the representation against the target's capabilities. Check
+   parameter ownership, wire mapping, control flow, classical memory,
+   gates and channel data before lowering.
+3. Export supported operations in the target's native forms. If a gate
+   has no direct representation, use a supported equivalent
+   decomposition or report the target restriction.
+
+The IR also feeds execution and readout planning. A conversion plan
+separates structural work from repeated parameter binding. This lets a
+parameter sweep or training loop reuse the same program topology without
+discarding symbolic expressions or re-importing every point.
+
+The target's capabilities determine whether a conversion can preserve a
+program's meaning. In particular, a static unitary circuit, a circuit with
+discarded measurement outcomes, and a dynamic program with classical
+feedback have different execution semantics. A successful conversion of
+one does not establish that the others can be exported to every SDK.
+
 ## Readouts in the source framework's measurement order
 
 `program.certified_readout(absolute_error=e)` returns a value and a Schmidt

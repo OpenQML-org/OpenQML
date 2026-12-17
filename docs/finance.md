@@ -18,6 +18,60 @@ recorded in each result rather than assuming that a quantum path was used.
 | Estimate a loss tail | Portfolio returns, or asset returns with weights | Confidence level, `var`, `cvar`, and `execution_path` |
 | Price a bounded payoff | A bound circuit preparing the scenario distribution, a payoff table, and a discount factor | Estimated present value, interval, and oracle query counts when applicable |
 
+## Mathematical principles
+
+### Allocation and cardinality constraints
+
+For a return vector $\mu$, covariance matrix $\Sigma$ and portfolio
+weights $w$, a standard mean-variance objective contains
+$\frac{\lambda}{2}w^\top\Sigma w-\mu^\top w$.
+The solver may also penalize changes from previous holdings and restrict
+position weights. The fixed-cardinality case introduces binary selections
+$x_i\in\{0,1\}$ with $\sum_i x_i=k$, where $k$ is the required holding count.
+The continuous weight problem and the binary selection problem are
+different components of an allocation.
+
+The fixed-cardinality QAOA plan represents a quadratic binary objective
+as a diagonal operator by mapping $x_i=(1-Z_i)/2$. It prepares a feasible
+selection and uses phase rotations for the cost terms. An exchange mixer
+built from XX and YY rotations preserves Hamming weight in the intended
+unitary model. A classical optimization loop controls the circuit angles.
+The returned selection can be refined with continuous weight optimization.
+
+### Scenario distributions and amplitude estimation
+
+Suppose a finite scenario distribution has probabilities $p_i$ and a
+normalized payoff $f_i\in[0,1]$. A preparation/encoding circuit maps the
+zero register to
+
+$
+\sum_i\sqrt{p_i}|i\rangle
+\left(\sqrt{1-f_i}|0\rangle+\sqrt{f_i}|1\rangle\right).
+$
+
+The probability of the objective qubit being one is
+$a=\sum_i p_i f_i$. IQAE estimates $a$ through controlled payoff
+preparation and amplification at selected powers, with measurements and
+statistical confidence intervals. A pricing plan converts the normalized
+estimate back to the original payoff units and applies the discount
+factor. This finite-distribution model assumes a valid preparation and
+payoff encoding; their construction is part of the total computational cost.
+
+For a loss distribution, the same mechanism estimates threshold
+probabilities using indicator functions. At confidence level $\alpha$,
+value at risk is the loss quantile
+$\inf\{z:\Pr(L\leq z)\geq\alpha\}$. Expected shortfall (CVaR) can be written
+as $\operatorname{VaR}_\alpha+
+\mathbb E[(L-\operatorname{VaR}_\alpha)_+]/(1-\alpha)$ for the corresponding
+finite-distribution quantile convention. The risk implementation can
+estimate the cumulative probabilities and excess loss using separate
+readouts. Classical probability calculations remain applicable where the
+distribution is explicitly available.
+
+These formulas describe the financial computation rather than a
+performance claim. The numerical and oracle costs depend on the scenario
+representation, circuit depth, readout budget and chosen execution method.
+
 ## Portfolio allocation and backtests
 
 Pass arithmetic returns of shape `(observations, assets)` to

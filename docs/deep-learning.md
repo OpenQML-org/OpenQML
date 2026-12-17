@@ -13,6 +13,34 @@ the framework-specific implementation.
 [Model input shapes](models.md#structured-hybrid-architectures) ·
 [Gradients and optimizers](hybrid-training.md)
 
+## Computational principles
+
+The structured hybrid model maps classical features to circuit controls,
+then evaluates selected observables after parameterized quantum evolution.
+Writing the prepared state as $\rho(x,\theta)$, a readout is
+$f_j(x,\theta)=\operatorname{Tr}(O_j\rho(x,\theta))$. The resulting real
+features are projected and combined with classical operations and residual
+connections. For pure unitary circuits, the same expression becomes
+$\langle\psi(x,\theta)|O_j|\psi(x,\theta)\rangle$.
+
+A loss on the final model output supplies cotangents to both the classical
+and quantum branches. Local differentiable paths compute derivatives of
+the readouts with respect to features and weights. For a pure-state inverse
+sweep, each preceding state can be reconstructed by applying the adjoint
+gate, which changes the activation-storage cost. Channel evolution uses
+density-state or supported Pauli-transfer differentiation. External
+executors are subject to their own sampling and gradient-query contracts.
+
+A quantum feature representation is not required for every operation.
+For instance, the shared-state attention model computes local
+Hilbert-Schmidt overlaps after a learned Pauli channel and uses classical
+sufficient statistics for aggregation. The convolution model reuses a
+cell over spatial windows; the graph model reuses a cell over edges or
+ordered pairs. This separates the cost of preparing quantum features from
+the cost of combining them, and keeps the framework's loss and optimizer
+in control. More specific formulas and supported shapes are given in
+[models and estimators](models.md).
+
 ## Neural network layers
 
 ### Capacity presets

@@ -1,56 +1,134 @@
 # OpenQML
 
-[English](https://github.com/OpenQML-org/OpenQML/blob/main/docs/README.en.md) · [使用指南](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) · [PyPI](https://pypi.org/project/openqml/) · [官网](https://openqml.org/)
+[Website](https://openqml.org/) · [Getting started](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) · [Python API](https://github.com/OpenQML-org/OpenQML/blob/main/docs/api.md) · [PyPI](https://pypi.org/project/openqml/)
 
-OpenQML（Open Quantum Machine Learning）是一个面向量子计算与机器学习的开源 Python 库，研究原生量子 AI、量子-经典混合 AI、量子-经典混合金融量化和跨框架量子编程。我们的目标是让量子计算成为开发者可以直接使用的一种计算资源：处理数据和训练模型时，可以沿用熟悉的数组、张量和训练接口；需要研究量子程序时，也可以深入电路、量子态和测量层。
+OpenQML (Open Quantum Machine Learning) is an open-source Python library for research and development at the intersection of quantum computing, artificial intelligence and financial computation. It brings four areas into a common programming and execution environment: native quantum AI, quantum-classical hybrid AI, quantum-classical quantitative finance, and cross-framework quantum programming.
 
-OpenQML is an open-source Python library for native quantum AI research, hybrid machine learning, quantitative finance and cross-framework quantum programming.
+We want quantum computation to become a resource that developers can use without having to design a circuit for every problem. Models can be trained through familiar array and tensor interfaces; financial calculations can start with market data; and quantum programs can be imported from existing SDKs. When a task needs lower-level control, the same library exposes circuit operations, observables, state representations, gradients, and execution plans.
 
-## 核心功能
+## Native quantum AI
 
-### 量子AI
+We are designing a native quantum AI model distinct from the Transformer and autoregressive architectures of conventional AI. Rather than starting with a classical attention network and adding a quantum layer, this research starts with the mathematical objects of quantum information: states for representation, quantum channels for evolution, and measurements for inference.
 
-我们正在设计一种不同与传统AI的Transformer和自回归架构的原生量子AI模型。研究从信息在量子态中的表示、量子信道中的演化和测量读出出发，探索学习、记忆和推断能否通过不同于经典注意力及逐词生成的方式实现。
+### Representation, evolution and readout
 
-目前，`openqml.quantum_ai` 提供字符量子态编码、量子态分类、Born 规则测量、Petz 信道恢复、基于量子 Fisher 信息的持续学习、少样本迁移和关联记忆组件。HQ-QID v21 将这些方向组织为四项模拟研究；其中复数矩阵乘积和状态重叠等操作可使用 OpenQML 自研 C99 CPU 内核或可选 Triton CUDA 内核。研究组件也可以与 OpenQML 的电路、密度矩阵和跨框架转换接口结合使用。
+A pure quantum state is a normalized complex vector; a mixed state is a positive semidefinite density matrix with unit trace. The research components use these objects to represent inputs, intermediate information and class prototypes. Character encoders map discrete symbols into parameterized state preparations. Position and character order can also contribute to the preparation, so the state depends on the encoded sequence rather than only its unordered contents.
 
-这是一条正在开发的研究路线，并非已经完成的通用量子语言模型；现阶段的结果来自特定规模和任务的经典硬件模拟。
+A quantum channel transforms a density matrix by a sum of terms of the form `K[i] @ rho @ K[i].conj().T`, where the Kraus operators describe the operation. For a trace-preserving channel their adjoint products sum to the identity. This provides a common representation of reversible transformations, dissipation, noise and recovery. Measurements use positive operators whose probabilities follow the Born rule, `p[k] = Tr(E[k] @ rho)`. The current state-classification and readout methods operate on these probabilities or distances between quantum states.
 
-[量子 AI 技术与使用指南](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md)
+### Learning, transfer and memory
 
-### 量子-经典混合AI
+HQ-QID v21 organizes the current research into four simulation studies. They share state, channel and geometry primitives but address different learning problems.
 
-在现有的 PyTorch、JAX 和 Flax 模型中引入可训练的计算模块，沿用原框架的张量、损失函数和优化器。对于表格数据，可以直接使用 NumPy 分类器、回归器和特征映射；对于图像、序列和图数据，可以通过 `HybridArchitecture` 构建卷积、注意力、图网络和具有状态记忆的模型。
+| Research area | Principle and implementation |
+| --- | --- |
+| Channel recovery and coding | Petz-type recovery maps use the channel and a reference state to recover information lost under noise. Polar projections help enforce isometry constraints, and the photon-loss study alternates recovery updates with a code-isometry update guided by the Knill-Laflamme condition. |
+| Continual learning | A parameterized SU(8) evolution learns successive tasks. The symmetric logarithmic derivative quantum Fisher information matrix (SLD-QFIM) identifies parameter directions that substantially change earlier states. A spectral update attenuates those directions, while replay contributes gradients from selected previous examples. |
+| Few-shot transfer and active learning | A regularized Hilbert-Schmidt eigenproblem learns a subspace from unlabeled state pairs. Class prototypes are Bures-Wasserstein barycenters of density matrices, and classification uses their state distances. Active-learning scores use leverage, marginal Holevo information and quantum Fisher information to select informative states. |
+| Associative memory and subword readout | A Kraus map is applied to noisy states before measurement. The character-group encoder composes SU(4) transformations in order; prototype distances and Born-rule readouts determine the predicted classes. |
 
-从高层接口到参数化量子电路、可微分读出和量子几何优化，OpenQML 将模型结构与计算后端分开，使开发者能够根据任务、精度和资源要求选择执行方式。是否适合采用量子计算取决于具体任务和执行条件。
+`QuantumStateClassifier` accepts labeled normalized statevectors, density matrices or the outputs of a parameterized circuit. `CharacterQuantumEncoder`, `BornRulePOVMDecoder` and recovery components can be used independently. `QuantumOmegaClosedLoopV21` provides the four studies and their numerical reports. Several encoders and channels can also return OpenQML circuits for simulation or supported cross-framework export.
 
-[模型与估计器](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md) · [深度学习](https://github.com/OpenQML-org/OpenQML/blob/main/docs/deep-learning.md) · [训练与自动微分](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md) · [状态模型与生成模型](https://github.com/OpenQML-org/OpenQML/blob/main/docs/frontier-models.md)
+The same research API uses OpenQML's C99 native CPU kernels when available, portable NumPy otherwise, and optional Triton CUDA kernels for eligible batched complex matrix products, channel evolution, state distances and derivative overlaps. SVD and eigendecomposition are delegated to NumPy on CPU or PyTorch on CUDA. Data preparation and the SU(8) training sweeps currently run on the CPU.
 
-### 量子-经典混合金融量化
+This is an active research program, not a completed general-purpose language model. The available studies concern small state spaces and specified simulated tasks; their results do not establish a general quantum advantage or large-scale language generation capability.
 
-针对资产配置、风险度量和衍生品定价中的优化与概率估计问题，将经典统计和优化方法与适合特定任务的量子算法相结合。
+[Quantum AI architecture, mathematical interfaces and research components](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md)
 
-`QuantPortfolioOptimizer` 接收收益率序列，支持持仓约束、换手惩罚、考虑交易成本与滑点的滚动回测；对于固定资产数量的配置问题，提供包括 QAOA 在内的求解路径。`QuantRiskEstimator` 提供 VaR 与 CVaR 估计，有限情景分布上的风险和有界收益定价可使用迭代量子振幅估计。结果中会记录所用方法或执行路径，便于理解模型输出与适用边界。
+## Quantum-classical hybrid AI
 
-[资产配置、风险和定价](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md)
+The hybrid AI interface treats quantum computation as one part of a trainable model. Instead of requiring the user to work directly with gates, OpenQML offers layers, feature maps and architecture specifications that can be used from PyTorch, JAX, Flax and NumPy. The classical and quantum parts are trained through the same loss function.
 
-### 量子编程跨框架互操作
+### How the hybrid computation works
 
-通过统一的中间表示（IR）连接 Qiskit、PennyLane、Cirq 和 OpenQASM。对受支持的量子门、符号参数、测量、经典控制和噪声信道进行导入与导出，而不必分别维护每对框架之间的转换逻辑。
+A structured quantum cell transforms input features into circuit parameters. Parameterized gates prepare and evolve a state, and selected observable expectations produce real-valued features. A classical projection, residual connection or task head combines these features with the rest of the model. In a unitary cell, a readout takes the form `f(x, theta) = <psi(x, theta)|O|psi(x, theta)>`, where the encoded input and trainable parameters determine the state and O determines what is measured.
 
-`convert` 用于单次转换，`plan_conversion` 可在重复参数绑定时复用转换计划；`diagnose` 和 `interop_capabilities` 提供兼容性信息。转换受到目标框架的表达能力约束，遇到无法保留的语义时应查看诊断，而不是假定所有量子程序均可无损互转。
+Gradients propagate through the input features, gate parameters and classical branches. On supported local paths OpenQML uses native PyTorch or JAX tensor differentiation; pure-state paths also support reversible adjoint differentiation and checkpointing. Parameter-shift or explicitly budgeted numerical readouts serve applicable external circuit executors. Quantum geometric optimization uses state sensitivities or Fisher information to account for the geometry of parameterized states rather than only Euclidean parameter coordinates.
 
-[跨框架编程指南](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md)
+The high-level `QuantumLinear` and `QuantumResidualBlock` interfaces expose trainable nonlinear feature transformations and optional classical residual paths. `QuantumClassifier`, `QuantumRegressor` and `QuantumFeatureMap` provide array-based estimation. The more flexible `HybridArchitecture` describes reusable quantum cells, projections, parameter layout, operators, and resource policies independently of the training framework.
 
-## 自研计算底座
+### Model families and their computational structure
 
-四个方向共享 OpenQML 的计算与执行系统，包括状态矢量、密度矩阵、采样、期望值、稀疏 Pauli 读出、张量网络执行和自动微分。原生 CPU 扩展、可选 CUDA 路径与便携 NumPy 实现服务于不同硬件和任务。运行时根据电路结构、请求的输出和内存限制选择合适的执行方案；稠密量子态所需的存储随量子比特数指数增长，局部读出及低纠缠结构则可利用更紧凑的计算表示。
+| Model family | Principle |
+| --- | --- |
+| Convolution | A shared quantum filter processes spatial or temporal windows. QCNN cells alternate shared SU(4) gates and pooling that removes inactive wires from later gates and readouts, representing the reduced state without postselection. |
+| Attention | Quantum query, key and value branches produce features for Gaussian or linear attention. In the shared-state variant, a learned Pauli channel acts on local reduced states; their Hilbert-Schmidt overlaps define a positive kernel. Sufficient statistics compute normalized linear/state attention without constructing the entire pairwise score matrix. |
+| Graph models | A shared circuit evaluates node/edge features and optional geometric distances. Sparse scatter aggregation preserves node-permutation equivariance. An optional higher-order pair-state model uses factorized classical contractions instead of evaluating a circuit for every node triple. |
+| Stateful and generative models | A density matrix can carry information over recurrent steps through input-conditioned CPTP evolution. Conditional Born generators produce outcome distributions. Separate hybrid sequence and diffusion models expose explicit readouts or channels. |
+| Controlled open systems | Lindblad-based models project input features into Hamiltonian controls and nonnegative dissipation rates. Local CPTP propagators and symmetric splitting evolve the density carry, with bounds for declared splitting or parameter uncertainty. |
 
-[运行时与模拟器](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md) · [共享计算内核](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) · [量子几何](https://github.com/OpenQML-org/OpenQML/blob/main/docs/native-geometry.md)
+A hybrid model is not inherently faster or more accurate than a classical model. The relevance of a quantum feature map, circuit operation or representation depends on the task, available hardware, data encoding cost, required accuracy and training budget.
 
-## 安装
+[Model architectures](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md) · [Deep learning](https://github.com/OpenQML-org/OpenQML/blob/main/docs/deep-learning.md) · [Differentiable hybrid training](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md) · [Quantum geometry](https://github.com/OpenQML-org/OpenQML/blob/main/docs/native-geometry.md) · [Stateful and generative models](https://github.com/OpenQML-org/OpenQML/blob/main/docs/frontier-models.md)
 
-需要 Python 3.10 或更高版本。标准安装包含 NumPy、SciPy 及 CPU/便携执行所需的基础依赖，不要求预先安装量子 SDK 或机器学习框架。
+## Quantum-classical quantitative finance
+
+The finance module focuses on constrained optimization and probabilistic estimation in portfolio allocation, market risk and derivatives pricing. It combines conventional statistical models and numerical optimization with circuit-based algorithms where the problem admits a suitable encoding.
+
+### Allocation under constraints
+
+Portfolio optimization starts with expected returns, a covariance matrix, and constraints on holdings or weights. The mean-variance objective balances expected return against a quadratic risk penalty of the form `w.T @ covariance @ w`, with turnover penalties and constraints available in the appropriate solver. When the number of selected assets is fixed, the subset selection becomes a discrete optimization problem.
+
+`CardinalityProblem` and `CardinalityQAOAPlan` encode supported fixed-cardinality objectives using binary variables and quantum circuits. With the Ising representation, each binary variable maps to a Pauli-Z term. The QAOA circuit alternates phase evolution under the cost objective with mixing evolution, while a classical optimizer adjusts circuit angles using expectation values or sampled candidates. A cardinality-preserving mixer can restrict the search to the feasible number of assets. A selected subset can then be passed to continuous weight optimization.
+
+`QuantPortfolioOptimizer` also provides classical allocation methods, position constraints and rolling backtests. It estimates weights using past data only, evaluates subsequent returns, and applies configured turnover, transaction costs and slippage. The result reports the chosen execution method rather than treating every allocation as quantum.
+
+### Probability estimation, tail risk and pricing
+
+For a finite set of market scenarios, let `p[i]` be their probabilities and `f[i]` a normalized payoff in the interval from zero to one. A state preparation encodes the scenario distribution; a controlled rotation on an objective qubit encodes the payoff. Measuring that qubit yields a success probability equal to the weighted mean `sum(p[i] * f[i])`. Iterative quantum amplitude estimation (IQAE) estimates that probability using repeated amplification circuits and a statistical interval, without requiring quantum phase estimation.
+
+A related construction estimates the cumulative distribution of losses by encoding a threshold indicator. Value at risk (VaR) is obtained from the relevant quantile, and conditional value at risk (CVaR), or expected shortfall, uses the excess loss beyond that threshold. The payoff oracle can instead estimate a discounted derivative payoff. `QuantumTailRiskEstimator`, `PayoffOraclePlan` and `QuantRiskEstimator` expose these interfaces and report the actual estimation path.
+
+Other financial plans address stochastic-volatility pricing, option sensitivities, credit losses, dependence modeling and decision-focused distributionally robust allocation. Refer to their individual documentation for inputs, assumptions and supported execution methods.
+
+The ideal oracle-query properties of amplitude estimation do not include the full cost of loading market data, constructing a payoff oracle, executing circuits or performing classical optimization. Classical simulation is not evidence of end-to-end quantum speedup, and the library retains classical paths where appropriate.
+
+[Portfolio optimization, risk, pricing and finance modules](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md)
+
+## Cross-framework quantum programming
+
+Different quantum SDKs represent circuits, symbolic parameters, wire order, measurements and classical control differently. OpenQML uses a common intermediate representation (IR) to separate the meaning of a quantum program from its source and target SDK.
+
+### Conversion and compilation
+
+The importer maps supported source operations into OpenQML's circuit representation, preserving the parameter expressions, gate data, wire mapping, measurement order and supported control information. That representation is then analyzed and lowered to the target framework. This reduces the need to maintain a different direct converter for every pair of SDKs.
+
+The same IR is used for local execution and numerical readouts. In particular, a circuit's symbolic parameters can remain unbound while its topology and conversion plan are prepared. `plan_conversion` reuses that preparation across parameter assignments instead of importing the program anew for every value.
+
+| Interface | Purpose |
+| --- | --- |
+| `convert(source, target=...)` | Import or export supported circuits and OpenQASM programs. |
+| `plan_conversion(source, target=...)` | Prepare a reusable conversion, then bind or export different parameter values. |
+| `diagnose(circuit, target)` | Identify unsupported operations and semantic restrictions before conversion. |
+| `interop_capabilities(target)` | Inspect target support for measurements, classical branches, loops and other features. |
+
+OpenQML connects Qiskit, PennyLane, Cirq and OpenQASM, including supported symbolic gate forms, deferred modifiers and classical assignments. Its dynamic program representation can express certain runtime loops and addressed wires. Whether those semantics can be exported depends on the target SDK. Unsupported host-language expressions, callbacks or control constructs are rejected with diagnostics rather than silently changing their meaning.
+
+[Intermediate representation, supported operations and conversion semantics](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md)
+
+## Shared computing and execution engine
+
+The research, machine learning, finance and interoperability interfaces build on the same numerical and circuit execution foundation. OpenQML provides a native C99 CPU extension, optional CUDA execution with Triton and supported NVIDIA integrations, portable NumPy implementations, and native tensor paths for differentiable computation.
+
+### Execution methods
+
+| Method | Computing principle and use |
+| --- | --- |
+| Dense statevector | Maintains the complex amplitudes of a pure state. Local gates act by small matrix products over selected axes rather than constructing a full-register gate matrix. Dense storage is proportional to 2 raised to the number of qubits. |
+| Density matrix | Maintains a mixed state, enabling explicit channel, reset and measurement evolution. Kraus maps combine local matrix operations; the dense representation requires 4 raised to the number of qubits. |
+| Matrix-product states and tensor networks | Factor the quantum state into tensors joined by bonds. Local operations update adjacent tensors, with routing for nonadjacent wires. Exact execution keeps the necessary ranks; optional Schmidt truncation uses discarded singular-value weights to bound declared readout errors. Complexity depends on entanglement and contraction structure. |
+| Sparse Pauli propagation | Evolves observable terms backwards through the adjoint operations rather than always evolving a full state forwards. Clifford operations transform Pauli words exactly; non-Clifford gates and channels can expand the set of terms. Sparse execution is efficient only while the frontier remains manageable. |
+| Compiled native tensor paths | Capture circuit evolution and selected readouts through PyTorch or JAX compilation. Reuse topology across parameter batches, maintain supported device placement and differentiation, and choose available precision and workspace policies. |
+
+The runtime considers the requested output, circuit structure, backend capabilities and memory budget. A local expectation or reduced state may have very different computational requirements from returning the entire quantum state. Causal-cone reduction can exclude gates that cannot affect a declared readout, while shared contraction environments and structural plans can reduce repeated work.
+
+For pure unitary evolution, the reversible adjoint path reconstructs prior states using inverse gates during the backward sweep, reducing the need to store every forward activation. Other paths use checkpointing, framework autodiff or explicit gradient estimation according to the operation and backend. These are distinct execution contracts with their own numerical and resource limits.
+
+[Compute kernels and contraction planning](https://github.com/OpenQML-org/OpenQML/blob/main/docs/compute.md) · [Runtime dispatch, GPU execution and readouts](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md) · [Training and gradients](https://github.com/OpenQML-org/OpenQML/blob/main/docs/hybrid-training.md)
+
+## Installation
+
+Python 3.10 or later is required. NumPy and SciPy are standard dependencies, and the core installation does not require an external quantum SDK or a machine learning framework.
 
 ```bash
 python -m pip install -U openqml
@@ -60,24 +138,30 @@ python -m pip install -U openqml
 import openqml as oq
 ```
 
-| 使用场景 | 安装方式 |
+Install additional integrations for the workflow you need.
+
+| Workflow | Installation |
 | --- | --- |
-| PyTorch、JAX 或 Flax | `python -m pip install "openqml[torch]"`，或选择 `jax`、`flax` |
-| Qiskit、PennyLane、Cirq | `python -m pip install "openqml[qiskit]"`，或选择 `pennylane`、`cirq` |
-| OpenQASM 解析与 SDK 集成 | `python -m pip install "openqml[qasm]"` |
-| Linux x86-64 上兼容的 NVIDIA CUDA 设备 | `python -m pip install "openqml[gpu]"` |
-| 张量网络收缩路径优化 | `python -m pip install "openqml[compute]"` |
+| PyTorch | `python -m pip install "openqml[torch]"` |
+| JAX | `python -m pip install "openqml[jax]"` |
+| Flax | `python -m pip install "openqml[flax]"` |
+| Qiskit | `python -m pip install "openqml[qiskit]"` |
+| PennyLane | `python -m pip install "openqml[pennylane]"` |
+| Cirq | `python -m pip install "openqml[cirq]"` |
+| OpenQASM parsing and SDK integration | `python -m pip install "openqml[qasm]"` |
+| Supported NVIDIA CUDA devices on Linux x86-64 | `python -m pip install "openqml[gpu]"` |
+| Tensor contraction path search | `python -m pip install "openqml[compute]"` |
 
-使用 `python -m openqml doctor --table` 检查 Python 环境与可用后端。
+Use `python -m openqml doctor --table` to inspect the environment and available execution paths.
 
-## 从哪里入手
+## Where to start
 
-| 任务 | Python 接口 | 文档 |
+| Your task | Public API | Documentation |
 | --- | --- | --- |
-| 量子态分类和编码 | `QuantumStateClassifier`、`CharacterQuantumEncoder` | [量子 AI](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md) |
-| 原生量子 AI 模拟研究 | `QuantumOmegaClosedLoopV21` | [HQ-QID v21](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md#hq-qid-v21) |
-| 自定义神经网络层及混合模型 | `QuantumLinear`、`HybridArchitecture` | [模型](https://github.com/OpenQML-org/OpenQML/blob/main/docs/models.md) |
-| 资产配置与尾部风险 | `QuantPortfolioOptimizer`、`QuantRiskEstimator` | [量化金融](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md) |
-| 电路转换与执行 | `convert`、`plan_conversion`、`statevector`、`sample` | [互操作](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md) · [运行时](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md) |
+| Encode characters or classify quantum states | `CharacterQuantumEncoder`, `QuantumStateClassifier` | [Quantum AI](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md) |
+| Explore native quantum AI components and studies | `QuantumOmegaClosedLoopV21` | [HQ-QID v21](https://github.com/OpenQML-org/OpenQML/blob/main/docs/quantum-ai.md#hq-qid-v21) |
+| Train a feature layer or structured model | `QuantumLinear`, `HybridArchitecture` | [Deep learning](https://github.com/OpenQML-org/OpenQML/blob/main/docs/deep-learning.md) |
+| Estimate asset allocation or risk | `QuantPortfolioOptimizer`, `QuantRiskEstimator` | [Finance](https://github.com/OpenQML-org/OpenQML/blob/main/docs/finance.md) |
+| Convert or execute circuit programs | `convert`, `plan_conversion`, `statevector`, `expectation` | [Programming](https://github.com/OpenQML-org/OpenQML/blob/main/docs/interoperability.md) · [Runtime](https://github.com/OpenQML-org/OpenQML/blob/main/docs/runtime.md) |
 
-[完整 Python API](https://github.com/OpenQML-org/OpenQML/blob/main/docs/api.md) · [使用指南](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) · [示例代码](https://github.com/OpenQML-org/OpenQML/tree/main/examples) · [Apache 2.0 License](https://github.com/OpenQML-org/OpenQML/blob/main/LICENSE)
+[Getting started](https://github.com/OpenQML-org/OpenQML/blob/main/docs/TEN_MINUTE_GUIDE.md) · [Python API](https://github.com/OpenQML-org/OpenQML/blob/main/docs/api.md) · [Examples](https://github.com/OpenQML-org/OpenQML/tree/main/examples) · [Apache 2.0 License](https://github.com/OpenQML-org/OpenQML/blob/main/LICENSE)
