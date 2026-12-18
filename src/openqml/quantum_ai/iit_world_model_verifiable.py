@@ -112,7 +112,13 @@ def quantum_iit_phi(rho: np.ndarray, n_qubits: int) -> QuantumIITResult:
 
 def pure_state_bures_phi_fast(psi: np.ndarray, n_qubits: int) -> float:
     """Exact O(2^n) pure-state Bures Phi_Q via Schmidt identity F = sum_k lambda_k^3."""
-    psi_n = psi / np.linalg.norm(psi)
+    psi_arr = np.asarray(psi, dtype=np.complex128)
+    if not np.all(np.isfinite(psi_arr)):
+        raise ValueError("psi must contain only finite entries.")
+    norm = float(np.linalg.norm(psi_arr))
+    if not np.isfinite(norm) or norm <= 1e-15:
+        raise ValueError("psi must have finite non-zero norm.")
+    psi_n = psi_arr / norm
     psi_t = psi_n.reshape([2] * n_qubits)
     min_bures = np.inf
     qubits = list(range(n_qubits))
@@ -285,6 +291,13 @@ def calibrate_qdp_depolarizing(
     trace_radius_kappa: float | None = None,
 ) -> QDPCalibrationResult:
     """Exact minimal depolarizing rate p* achieving (eps, delta)-QDP with maximum Born utility."""
+    if not np.isfinite(eps) or eps < 0.0:
+        raise ValueError("eps must be finite and >= 0.")
+    if not np.isfinite(delta) or not (0.0 <= delta <= 1.0):
+        raise ValueError("delta must be in [0, 1].")
+    if int(d) < 2:
+        raise ValueError("Hilbert-space dimension d must be >= 2.")
+    d = int(d)
     if trace_radius_kappa is None:
         w = min(float(0.3 if bures_radius_w is None else bures_radius_w), np.sqrt(2.0))
         kappa = float(w * np.sqrt(max(0.0, 1.0 - (w**2) / 4.0)))

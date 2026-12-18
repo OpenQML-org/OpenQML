@@ -120,11 +120,18 @@ class BornRulePOVMDecoder:
             if 0 <= fid < len(probs):
                 probs[fid] = 0.0
 
+        if float(np.sum(probs)) <= 0.0:
+            raise ValueError(
+                "No allowed tokens with positive probability remain after applying forbidden_ids."
+            )
+
         if greedy:
             best = int(np.argmax(probs))
             return best, float(probs[best])
 
         temp = self.config.temperature if temperature is None else temperature
+        if not np.isfinite(temp) or temp <= 0.0:
+            raise ValueError("temperature must be a finite positive number.")
         if temp != 1.0:
             probs = np.power(np.maximum(probs, self.config.epsilon), 1.0 / temp)
             for fid in forbidden_ids:
@@ -153,9 +160,8 @@ class BornRulePOVMDecoder:
 
         total = float(np.sum(probs))
         if total <= 0.0:
-            probs = np.full(self.vocab_size, 1.0 / self.vocab_size, dtype=np.float64)
-        else:
-            probs /= total
+            raise ValueError("No allowed tokens with positive probability remain after filtering.")
+        probs /= total
 
         sampler = rng if rng is not None else self.rng
         token_id = int(sampler.choice(self.vocab_size, p=probs))

@@ -98,7 +98,10 @@ class PureQuantumSingularityOrganism:
         p_v12 = v12_rep.unified_born_distribution[:4]
 
         phases = np.array(
-            [float(semantic_phases[i % len(semantic_phases)]) for i in range(4)],
+            [
+                float(semantic_phases[i % len(semantic_phases)] if semantic_phases else 0.0)
+                for i in range(4)
+            ],
             dtype=np.float64,
         )
         amp = (

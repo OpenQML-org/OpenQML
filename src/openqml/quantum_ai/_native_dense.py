@@ -23,7 +23,35 @@ class DenseQuantumKernels:
         self.xp = np
         self.device = None
         self._cpu = None
-        if self.backend in ("auto", "cpu"):
+        self._use_triton = False
+        if self.backend == "auto":
+            try:
+                import torch
+            except ImportError:
+                torch = None
+            if torch is not None and torch.version.cuda is not None and torch.cuda.is_available():
+                self.xp = torch
+                self.device = torch.device("cuda", torch.cuda.current_device())
+                self.backend = "cuda"
+                try:
+                    from ..sim._device_ops import _has_triton
+
+                    self._use_triton = bool(
+                        _has_triton() and torch.cuda.get_device_capability()[0] >= 8
+                    )
+                except Exception:
+                    self._use_triton = False
+            else:
+                try:
+                    from ..sim import _cpu_kernels
+                except ImportError:
+                    _cpu_kernels = None
+                if hasattr(_cpu_kernels, "small_complex_matmul"):
+                    self._cpu = _cpu_kernels
+                    self.backend = "cpu"
+                else:
+                    self.backend = "numpy"
+        elif self.backend == "cpu":
             try:
                 from ..sim import _cpu_kernels
             except ImportError:
@@ -31,10 +59,8 @@ class DenseQuantumKernels:
             if hasattr(_cpu_kernels, "small_complex_matmul"):
                 self._cpu = _cpu_kernels
                 self.backend = "cpu"
-            elif self.backend == "cpu":
-                raise BackendError("The OpenQML C99 extension is required for backend='cpu'.")
             else:
-                self.backend = "numpy"
+                raise BackendError("The OpenQML C99 extension is required for backend='cpu'.")
         elif self.backend == "cuda":
             try:
                 import torch
@@ -43,20 +69,18 @@ class DenseQuantumKernels:
                     "Install 'openqml[gpu]' to use the Quantum AI CUDA backend."
                 ) from exc
 
-            from ..sim._device_ops import _has_triton
-
-            if not _has_triton():
-                raise MissingDependencyError(
-                    "The Quantum AI CUDA backend requires Triton 3.4 or later."
-                )
-            if (
-                torch.version.cuda is None
-                or not torch.cuda.is_available()
-                or torch.cuda.get_device_capability()[0] < 8
-            ):
-                raise BackendError("The Quantum AI CUDA backend requires an NVIDIA SM80+ GPU.")
+            if torch.version.cuda is None or not torch.cuda.is_available():
+                raise BackendError("The Quantum AI CUDA backend requires an available NVIDIA GPU.")
             self.xp = torch
             self.device = torch.device("cuda", torch.cuda.current_device())
+            try:
+                from ..sim._device_ops import _has_triton
+
+                self._use_triton = bool(
+                    _has_triton() and torch.cuda.get_device_capability()[0] >= 8
+                )
+            except Exception:
+                self._use_triton = False
 
     def array(self, matrix):
         if self.device is None:
@@ -97,10 +121,12 @@ class DenseQuantumKernels:
                 out.reshape(-1, rows, cols),
                 True,
             )
-        else:
+        elif self._use_triton:
             from ..sim._triton_kernels import launch_small_complex_matmul
 
             out = launch_small_complex_matmul(left, right)
+        else:
+            return (left @ right).reshape(shape)
         return out.reshape(shape)
 
     def sandwich(self, matrix, density):
@@ -123,9 +149,11 @@ class DenseQuantumKernels:
             self._cpu.state_overlap_gram(np.ascontiguousarray(rows), out, True)
             return out
         if self.device is not None:
-            from ..sim._triton_kernels import launch_state_overlap_gram
+            if self._use_triton:
+                from ..sim._triton_kernels import launch_state_overlap_gram
 
-            return launch_state_overlap_gram(rows)
+                return launch_state_overlap_gram(rows)
+            return rows.conj() @ rows.T
         return rows.conj() @ rows.T
 
     def pure_sld_qfim(self, states, derivatives):

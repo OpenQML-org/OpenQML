@@ -1064,20 +1064,30 @@ class Circuit(_CircuitGates):
         if cached is not None:
             return cached
         pairs: set[tuple[int, int]] = set()
-        for op in self.operations:
-            if op.name == "barrier":
-                continue
-            qubits = op.qubits
-            ln = len(qubits)
-            if ln == 2:
-                q0, q1 = qubits
-                pairs.add((q0, q1) if q0 < q1 else (q1, q0))
-            elif ln > 2:
-                for i in range(ln):
-                    qi = qubits[i]
-                    for j in range(i + 1, ln):
-                        qj = qubits[j]
-                        pairs.add((qi, qj) if qi < qj else (qj, qi))
+        stack = [self]
+        seen = {id(self)}
+        while stack:
+            curr = stack.pop()
+            for op in curr.operations:
+                if op.name == "barrier":
+                    continue
+                qubits = op.qubits
+                ln = len(qubits)
+                if ln == 2:
+                    q0, q1 = qubits
+                    pairs.add((q0, q1) if q0 < q1 else (q1, q0))
+                elif ln > 2:
+                    for i in range(ln):
+                        qi = qubits[i]
+                        for j in range(i + 1, ln):
+                            qj = qubits[j]
+                            pairs.add((qi, qj) if qi < qj else (qj, qi))
+                if op.blocks:
+                    for block in op.blocks:
+                        bid = id(block)
+                        if bid not in seen:
+                            seen.add(bid)
+                            stack.append(block)
         result = frozenset(pairs)
         _cache_attr(self, "_qubit_interactions", result)
         return result

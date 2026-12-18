@@ -184,6 +184,15 @@ def export_qir(
                     )
             if name == "id":
                 body.append("  ; id")
+            elif name == "sx" and profile == "base":
+                h_fn = _QIR_1Q_MAP["h"]
+                s_fn = _QIR_1Q_MAP["s"]
+                q_arg = _qptr(op.qubits[0])
+                decls.add(f"declare void @{h_fn}(%Qubit*)")
+                decls.add(f"declare void @{s_fn}(%Qubit*)")
+                body.append(f"  call void @{h_fn}({q_arg})")
+                body.append(f"  call void @{s_fn}({q_arg})")
+                body.append(f"  call void @{h_fn}({q_arg})")
             elif name in _QIR_1Q_MAP:
                 fn = _QIR_1Q_MAP[name]
                 decls.add(f"declare void @{fn}(%Qubit*)")

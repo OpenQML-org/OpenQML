@@ -572,7 +572,32 @@ class MultiscaleMagnusSU4Encoder:
         """Exact singularity-free Daleckii-Krein / Loewner sinc Frechet analytical
         gradient wrt both word generators and morphological subword generators.
         """
-        _, token_info, Hs, _, evals, evecs, _ = self.encode_unitary_with_cache(text)
+        words = [w for w in text.lower().split() if w] or ["_empty_"]
+        token_info = [self._word_and_subwords(w) for w in words]
+        raw_Hs: list[np.ndarray] = []
+        active_sbs_list: list[list[int]] = []
+        is_in_vocab_list: list[bool] = []
+        for w_raw, (wb, sbs) in zip(words, token_info, strict=False):
+            active_sbs = [sb for sb in sbs if (not self.seen_subs) or (sb in self.seen_subs)]
+            active_sbs_list.append(active_sbs)
+            if active_sbs:
+                sub_mean = np.mean([self.theta_sub[sb] for sb in active_sbs], axis=0)
+            else:
+                sub_mean = np.zeros(self.n_gen, dtype=np.float64)
+            in_vocab = (not self.seen_words) or (w_raw in self.seen_words)
+            is_in_vocab_list.append(in_vocab)
+            if in_vocab:
+                coords = self.alpha_word * self.theta_word[wb] + self.beta_sub * sub_mean
+            else:
+                coords = sub_mean
+            raw_Hs.append(self._coords_to_herm(coords))
+
+        raw_budget = float(sum(np.linalg.norm(H, ord=2) for H in raw_Hs))
+        clipped = raw_budget > 2.8
+        scale = (2.8 / raw_budget) if clipped else 1.0
+        Hs = [scale * H for H in raw_Hs] if clipped else raw_Hs
+
+        _, _, _, _, evals, evecs, _ = self.encode_unitary_with_cache(text)
         # Singularity-free Loewner matrix:
         # L[a, b] = exp(-i*(w_a+w_b)/2) * sinc((w_a - w_b)/(2*pi))
         lam_sum = evals[:, None] + evals[None, :]
@@ -593,17 +618,45 @@ class MultiscaleMagnusSU4Encoder:
         for k in range(T - 2, -1, -1):
             R[k] = R[k + 1] + Hs[k + 1]
 
+        G_Hs = [_herm(G_Omega + 0.5j * self.gamma * _comm(R[k] - S[k], G_Omega)) for k in range(T)]
+
+        if clipped:
+            # H_k = (2.8 / raw_budget) * raw_Hs[k], raw_budget = sum_j ||raw_Hs[j]||_2
+            dot_sum = float(sum(np.real(np.trace(G_Hs[j] @ Hs[j])) for j in range(T)))
+            coeff = -dot_sum / raw_budget
+            G_raw_Hs: list[np.ndarray] = []
+            for k in range(T):
+                ew, ev = np.linalg.eigh(raw_Hs[k])
+                idx_max = int(np.argmax(np.abs(ew)))
+                lam_max = float(ew[idx_max])
+                if abs(lam_max) > 0.0:
+                    v_max = ev[:, idx_max]
+                    dnorm_dH = (1.0 if lam_max >= 0.0 else -1.0) * np.outer(v_max, v_max.conj())
+                    G_raw = _herm(scale * G_Hs[k] + coeff * dnorm_dH)
+                else:
+                    G_raw = _herm(scale * G_Hs[k])
+                G_raw_Hs.append(G_raw)
+        else:
+            G_raw_Hs = G_Hs
+
         grad_word = np.zeros_like(self.theta_word)
         grad_sub = np.zeros_like(self.theta_sub)
-        for k, (wb, sbs) in enumerate(token_info):
-            G_Hk = _herm(G_Omega + 0.5j * self.gamma * _comm(R[k] - S[k], G_Omega))
+        for k, (wb, _) in enumerate(token_info):
+            G_Hk = G_raw_Hs[k]
             g_coords = np.array(
                 [float(np.real(np.trace(G_Hk @ self.basis[a]))) for a in range(self.n_gen)]
             )
-            grad_word[wb] += self.alpha_word * g_coords
-            sub_scale = self.beta_sub / max(len(sbs), 1)
-            for sb in sbs:
-                grad_sub[sb] += sub_scale * g_coords
+            in_vocab = is_in_vocab_list[k]
+            active_sbs = active_sbs_list[k]
+            if in_vocab:
+                grad_word[wb] += self.alpha_word * g_coords
+                sub_weight = self.beta_sub
+            else:
+                sub_weight = 1.0
+            if active_sbs:
+                sub_scale = sub_weight / len(active_sbs)
+                for sb in active_sbs:
+                    grad_sub[sb] += sub_scale * g_coords
         return grad_word, grad_sub
 
     def polysemy_and_bch_witness(self) -> dict[str, float]:
@@ -1136,6 +1189,8 @@ class QuantumSelfSupervisedCuriosityEngine:
     def select_curious_query(
         candidate_rhos: Sequence[np.ndarray], memory_prototypes: Sequence[np.ndarray]
     ) -> tuple[int, list[float], list[float]]:
+        if not candidate_rhos:
+            raise ValueError("candidate_rhos must be non-empty.")
         h_scores, b_dists = [], []
         for rq in candidate_rhos:
             ens = list(memory_prototypes) + [rq]
@@ -1143,7 +1198,11 @@ class QuantumSelfSupervisedCuriosityEngine:
             h_scores.append(
                 float(_von_neumann_entropy(rbar) - np.mean([_von_neumann_entropy(r) for r in ens]))
             )
-            b_dists.append(min(_bures_distance(rq, m) for m in memory_prototypes))
+            b_dists.append(
+                min(
+                    (_bures_distance(rq, m) for m in memory_prototypes), default=float(np.sqrt(2.0))
+                )
+            )
         return int(np.argmax(h_scores)), h_scores, b_dists
 
 

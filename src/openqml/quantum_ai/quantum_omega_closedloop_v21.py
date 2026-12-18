@@ -213,7 +213,9 @@ class AdaptiveMirroredPetzAndKLSeesaw(_ClosedLoopStudy):
 
     @staticmethod
     def _prior_fidelity(kernels, rec, a_ops):
-        values = trace(kernels.matmul(rec[:, None], a_ops))
+        n_rec, d_in, d_out = rec.shape
+        a_t_flat = a_ops.swapaxes(-1, -2).reshape(len(a_ops), d_in * d_out).T
+        values = kernels.matmul(rec.reshape(n_rec, d_in * d_out), a_t_flat)
         return float((kernels.xp.abs(values) ** 2).sum())
 
     @staticmethod
@@ -241,8 +243,9 @@ class AdaptiveMirroredPetzAndKLSeesaw(_ClosedLoopStudy):
     def _polar_mm(kernels, current, a_ops, n_iters):
         n_rec, d_in, d_out = current.shape
         directions = adjoint(a_ops).reshape(len(a_ops), d_in * d_out)
+        a_t_flat = a_ops.swapaxes(-1, -2).reshape(len(a_ops), d_in * d_out).T
         for _ in range(n_iters):
-            weights = trace(kernels.matmul(current[:, None], a_ops))
+            weights = kernels.matmul(current.reshape(n_rec, d_in * d_out), a_t_flat)
             blocks = kernels.matmul(weights, directions)
             # A proximal term keeps the previous isometry on unconstrained directions.
             # The current iterate is feasible, so this term preserves MM monotonicity.

@@ -43,8 +43,11 @@ class ActiveInferenceStepResult:
 
 def fpaa_phase_angles(num_iters: int, eps: float) -> tuple[np.ndarray, np.ndarray]:
     """Closed-form Yoder-Low-Chuang / QSVT FPAA phase angles (arXiv:2405.06051)."""
+    eps_val = float(eps)
+    if not np.isfinite(eps_val) or eps_val <= 0.0 or eps_val > 1.0:
+        raise ValueError(f"eps must be finite and in (0, 1]; got {eps!r}.")
     l_len = 2 * num_iters + 1
-    gamma_inv = float(np.cosh(np.arccosh(1.0 / eps) / l_len))
+    gamma_inv = float(np.cosh(np.arccosh(1.0 / eps_val) / l_len))
     gamma = 1.0 / gamma_inv
     j = np.arange(1, num_iters + 1, dtype=np.float64)
     tan_term = np.tan(2.0 * np.pi * j / l_len) * np.sqrt(max(0.0, 1.0 - gamma**2))

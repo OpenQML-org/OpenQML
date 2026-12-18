@@ -19,27 +19,13 @@ import numpy as np
 
 from .config import DirectCollapseConfig
 from .primitives import (
-    I2,
-    H,
-    X,
-    Z,
     apply_rzz_to_state,
     apply_single_qubit_gate_to_state,
-    kron_all,
     normalize_state,
     partial_trace,
     rx,
     rz,
-    state_to_density,
-    zero_state,
 )
-
-
-def _von_neumann_entropy(rho: np.ndarray) -> float:
-    """Compute von Neumann entanglement entropy S(rho) = -Tr(rho log2 rho) in bits."""
-    evals = np.linalg.eigvalsh(rho)
-    evals = evals[evals > 1e-12]
-    return float(-np.sum(evals * np.log2(evals)))
 
 
 class QuantumInterferenceDirectSolver:
@@ -72,7 +58,6 @@ class QuantumInterferenceDirectSolver:
 
         # Prompt feature dimension: 1 (bias) + 3 * prompt_qubits (<X>, <Y>, <Z> per wire)
         self.num_prompt_features = 1 + 3 * prompt_qubits
-        self._prompt_paulis = self._build_local_prompt_paulis()
 
         # Trainable prompt-to-answer Hamiltonian phase map:
         # Maps prompt quantum observables to local Z fields & ZZ couplings on the answer register
@@ -97,14 +82,6 @@ class QuantumInterferenceDirectSolver:
         for q in range(self.answer_qubits):
             nxt = (q + 1) % self.answer_qubits
             self._zz_basis[q] = self._z_basis[q] * self._z_basis[nxt]
-
-    def _build_local_prompt_paulis(self) -> list[np.ndarray]:
-        ops: list[np.ndarray] = []
-        y_mat = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
-        for q in range(self.prompt_qubits):
-            for pauli in (X, y_mat, Z):
-                ops.append(kron_all([pauli if w == q else I2 for w in range(self.prompt_qubits)]))
-        return ops
 
     def get_flat_params(self) -> np.ndarray:
         return np.concatenate(
@@ -135,8 +112,13 @@ class QuantumInterferenceDirectSolver:
         """Measure barren-plateau-free 1-local Pauli expectations (<X>, <Y>, <Z>) of rho_prompt."""
         feats = np.empty(self.num_prompt_features, dtype=np.float64)
         feats[0] = 1.0
-        for idx, op in enumerate(self._prompt_paulis):
-            feats[idx + 1] = float(np.real(np.trace(rho_prompt @ op)))
+        rho = np.asarray(rho_prompt, dtype=np.complex128)
+        for q in range(self.prompt_qubits):
+            rho_q = partial_trace(rho, [q], self.prompt_qubits)
+            base = 1 + 3 * q
+            feats[base] = float(2.0 * np.real(rho_q[0, 1]))
+            feats[base + 1] = float(-2.0 * np.imag(rho_q[0, 1]))
+            feats[base + 2] = float(np.real(rho_q[0, 0] - rho_q[1, 1]))
         return feats
 
     def evolve_answer_superposition(
@@ -155,10 +137,8 @@ class QuantumInterferenceDirectSolver:
         j_zz = self.phase_map_zz @ feats
         energies = h_z @ self._z_basis + j_zz @ self._zz_basis
 
-        # Step 1: Equal quantum superposition over all 2^{n_A} answer basis states
-        psi = zero_state(self.answer_qubits)
-        for q in range(self.answer_qubits):
-            psi = apply_single_qubit_gate_to_state(psi, H, q, self.answer_qubits)
+        # Step 1: Equal quantum superposition |+>^{otimes n_A} over all 2^{n_A} answer basis states
+        psi = np.full(self.answer_dim, 1.0 / np.sqrt(float(self.answer_dim)), dtype=np.complex128)
         uniform_prob = 1.0 / self.answer_dim
 
         # Step 2: K rounds of Phase Oracle + Entangling ZZ + Transverse-Field Diffusion Mixer
@@ -166,14 +146,16 @@ class QuantumInterferenceDirectSolver:
             # Phase oracle: imparts prompt-conditioned relative phases exp(-i gamma_k E(a))
             psi = psi * np.exp(-1.0j * float(self.gammas[k]) * energies)
             # Cross-slot Ising-ZZ entanglement (QD3PM joint-distribution correlation)
-            for q in range(self.answer_qubits):
-                psi = apply_rzz_to_state(
-                    psi,
-                    q,
-                    (q + 1) % self.answer_qubits,
-                    float(0.25 * self.gammas[k] * j_zz[q]),
-                    self.answer_qubits,
-                )
+            if self.answer_qubits >= 2:
+                zz_count = 1 if self.answer_qubits == 2 else self.answer_qubits
+                for q in range(zz_count):
+                    psi = apply_rzz_to_state(
+                        psi,
+                        q,
+                        (q + 1) % self.answer_qubits,
+                        float(0.25 * self.gammas[k] * j_zz[q]),
+                        self.answer_qubits,
+                    )
             # Transverse-field Grover/QAOA diffusion mixer: exp(-i beta_k sum_q X_q)
             for q in range(self.answer_qubits):
                 psi = apply_single_qubit_gate_to_state(
@@ -187,11 +169,15 @@ class QuantumInterferenceDirectSolver:
         probs = np.abs(psi) ** 2
         amp_ratio = float(np.max(probs) / uniform_prob)
 
-        # Bipartite entanglement entropy S(rho_{half}) certifying genuine quantum entanglement
-        rho_full = state_to_density(psi)
-        half = max(1, self.answer_qubits // 2)
-        rho_half = partial_trace(rho_full, list(range(half)), self.answer_qubits)
-        ent_entropy = _von_neumann_entropy(rho_half)
+        # Bipartite entanglement entropy S(rho_{half}) via O(2^{1.5 n}) Schmidt SVD
+        if self.answer_qubits <= 1:
+            ent_entropy = 0.0
+        else:
+            half = max(1, self.answer_qubits // 2)
+            sv = np.linalg.svd(psi.reshape(1 << half, -1), compute_uv=False)
+            lam = sv * sv
+            lam = lam[lam > 1e-12]
+            ent_entropy = float(-np.sum(lam * np.log2(lam)))
         return psi, ent_entropy, amp_ratio
 
     def parallel_slot_densities(
@@ -205,12 +191,14 @@ class QuantumInterferenceDirectSolver:
         entangled answer state |psi_ans>, so all M character positions collapse
         simultaneously in ONE shot while preserving cross-slot quantum correlations.
         """
-        rho_full = state_to_density(psi_ans)
+        psi_t = np.asarray(psi_ans, dtype=np.complex128).reshape((2,) * self.answer_qubits)
         slot_q = min(self.config.slot_qubits, self.answer_qubits)
         slots: list[np.ndarray] = []
         for s in range(num_slots):
             wires = sorted({(s + offset) % self.answer_qubits for offset in range(slot_q)})
             if len(wires) < slot_q:
                 wires = list(range(slot_q))
-            slots.append(partial_trace(rho_full, wires, self.answer_qubits))
+            rest = [w for w in range(self.answer_qubits) if w not in wires]
+            mat = np.transpose(psi_t, wires + rest).reshape(1 << len(wires), -1)
+            slots.append(mat @ mat.conj().T)
         return slots

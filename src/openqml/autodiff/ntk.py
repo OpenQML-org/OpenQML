@@ -16,7 +16,7 @@ from ..ir.core import Circuit, integer
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import real
 from ._common import _numpy_value
-from .adjoint import adjoint_vjp
+from .adjoint import AdjointPlan
 from .geometry import quantum_metric
 
 
@@ -125,20 +125,16 @@ def empirical_qntk(
             f"feature_params and weight_params must be disjoint; overlap: {sorted(overlap)}."
         )
 
-    for i in range(n_samples):
-        mapping = {name: float(val) for name, val in zip(f_names, X_arr[i], strict=False)}
-        mapping.update({name: float(val) for name, val in zip(w_names, w, strict=False)})
-        grads = np.asarray(
-            adjoint_vjp(
-                circuit,
-                (observable,),
-                mapping,
-                np.ones((1, 1), dtype=np.float64),
-                parameters=w_names,
-            ),
-            dtype=np.float64,
-        ).reshape(-1)
-        J[i, :] = grads
+    adj_plan = AdjointPlan(circuit, (observable,), parameters=w_names)
+    batched_map = {
+        name: np.ascontiguousarray(X_arr[:, j], dtype=np.float64) for j, name in enumerate(f_names)
+    }
+    for k_w, name in enumerate(w_names):
+        batched_map[name] = np.full(n_samples, float(w[k_w]), dtype=np.float64)
+    J = np.asarray(
+        adj_plan.vjp(batched_map, np.ones((n_samples, 1), dtype=np.float64)),
+        dtype=np.float64,
+    ).reshape(n_samples, n_weights)
 
     ntk = J @ J.T
     ntk = 0.5 * (ntk + ntk.T)
@@ -162,17 +158,11 @@ def empirical_qntk(
         else:
             # Average QFIM over the dataset X using OpenQML's quantum_fisher
             F = np.zeros((n_weights, n_weights), dtype=np.float64)
+            metric_plan = quantum_metric(circuit, parameters=w_names)
             for i in range(n_samples):
                 mapping = {name: float(val) for name, val in zip(f_names, X_arr[i], strict=False)}
                 mapping.update({name: float(val) for name, val in zip(w_names, w, strict=False)})
-                fi = np.asarray(
-                    4.0
-                    * np.asarray(
-                        quantum_metric(circuit, parameters=w_names).matrix(mapping),
-                        dtype=np.float64,
-                    ),
-                    dtype=np.float64,
-                )
+                fi = 4.0 * np.asarray(metric_plan.matrix(mapping), dtype=np.float64)
                 F += fi
             F /= max(1, n_samples)
         F = 0.5 * (F + F.T)

@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from fractions import Fraction
 from itertools import zip_longest
 from math import gcd as _gcd
+from math import pi as _pi
 
 from ..errors import ConversionError, Diagnostic, ResourceError, ValidationError
 from ..ir._clifford import CLIFFORD_GATES as _CLIFFORD
@@ -68,6 +69,7 @@ _WORD_REWRITE = frozenset(
         "cry",
         "crz",
         "cp",
+        "ch",
     )
 )
 _RESET_KRAUS_PAIR = frozenset(("kraus", "reset"))
@@ -908,6 +910,15 @@ def _word_ops(operations, global_phase, max_terms, max_work):
                 pending.append(("h", (b,), (), None))
                 pending.append(("crz", q, p, None))
                 pending.append(("h", (b,), (), None))
+            elif name == "ch":
+                a, b = q
+                qpi = Expression(constant=_pi / 4.0)
+                neg_qpi = Expression(constant=-_pi / 4.0)
+                pending.append(("cx", q, (), None))
+                pending.append(("ry", (b,), (neg_qpi,), None))
+                pending.append(("cx", q, (), None))
+                pending.append(("ry", (b,), (qpi,), None))
+                pending.append(("cz", q, (), None))
             elif name == "cp":
                 a, b = q
                 half = p[0] / 2

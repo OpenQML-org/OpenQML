@@ -154,6 +154,8 @@ def _triton_store_dtype(torch: Any, target_dtype: Any) -> Any:
 def _should_use_triton(tensor: Any) -> bool:
     if getattr(tensor, "is_meta", False):
         return False
+    if str(getattr(tensor, "dtype", "")) == "torch.float64":
+        return False
     if not _is_triton_available():
         return False
     return bool(tensor.is_cuda) or os.environ.get("TRITON_INTERPRET") == "1"
@@ -2857,7 +2859,8 @@ def _butterfly_orthogonal_torch_fallback(
     active_dim = n_blocks * block_size
     prefix_shape = x.shape[:-1]
     orig_dtype = x.dtype
-    head = x[..., :active_dim].to(dtype=torch.float32).reshape(*prefix_shape, n_blocks, block_size)
+    compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    head = x[..., :active_dim].to(dtype=compute_dtype).reshape(*prefix_shape, n_blocks, block_size)
     tail = x[..., active_dim:] if active_dim < dim else None
 
     stages = list(enumerate(stage_tensors))
@@ -2867,7 +2870,7 @@ def _butterfly_orthogonal_torch_fallback(
     for stage_idx, theta in stages:
         stride = 1 << stage_idx
         groups = block_size // (2 * stride)
-        ang = theta.to(device=head.device, dtype=torch.float32).reshape(n_blocks, groups, stride)
+        ang = theta.to(device=head.device, dtype=compute_dtype).reshape(n_blocks, groups, stride)
         if inverse:
             ang = -ang
         c = torch.cos(ang)
@@ -2944,25 +2947,26 @@ def _unitary_ssm_scan_torch_fallback(
     bsz, seq_len, d_state = u_real.shape
     device = u_real.device
     out_dtype = u_real.dtype
+    compute_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
 
-    u_re_f = u_real.float()
+    u_re_f = u_real.to(dtype=compute_dtype)
     u_im_f = (
         torch.zeros_like(u_re_f)
         if u_imag is None
-        else u_imag.to(device=device, dtype=torch.float32)
+        else u_imag.to(device=device, dtype=compute_dtype)
     )
-    lam_re_f = lam_real.to(device=device, dtype=torch.float32)
-    lam_im_f = lam_imag.to(device=device, dtype=torch.float32)
+    lam_re_f = lam_real.to(device=device, dtype=compute_dtype)
+    lam_im_f = lam_imag.to(device=device, dtype=compute_dtype)
 
     h_re = (
-        torch.zeros((bsz, d_state), device=device, dtype=torch.float32)
+        torch.zeros((bsz, d_state), device=device, dtype=compute_dtype)
         if h0_real is None
-        else h0_real.to(device=device, dtype=torch.float32)
+        else h0_real.to(device=device, dtype=compute_dtype)
     )
     h_im = (
-        torch.zeros((bsz, d_state), device=device, dtype=torch.float32)
+        torch.zeros((bsz, d_state), device=device, dtype=compute_dtype)
         if h0_imag is None
-        else h0_imag.to(device=device, dtype=torch.float32)
+        else h0_imag.to(device=device, dtype=compute_dtype)
     )
 
     out_re: list[Any] = []
@@ -3062,9 +3066,10 @@ def _born_fidelity_attn_torch_fallback(
     causal: bool,
     eps: float,
 ) -> Any:
-    q_f = q.float()
-    k_f = k.float()
-    v_f = v.float()
+    compute_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    q_f = q.to(dtype=compute_dtype)
+    k_f = k.to(dtype=compute_dtype)
+    v_f = v.to(dtype=compute_dtype)
 
     psi_q = q_f * torch.rsqrt((q_f * q_f).sum(dim=-1, keepdim=True) + eps)
     psi_k = k_f * torch.rsqrt((k_f * k_f).sum(dim=-1, keepdim=True) + eps)
@@ -3164,11 +3169,12 @@ def _nf4_dequantize_torch_fallback(
     low = (flat_bytes & 0x0F).long()
     codes = torch.stack((high, low), dim=-1).reshape(-1)[:numel]
 
-    lut = _get_codebook_lut(torch, quant_type, device)
+    compute_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+    lut = _get_codebook_lut(torch, quant_type, device).to(dtype=compute_dtype)
     vals = lut[codes]
 
     n_blocks = (numel + block_size - 1) // block_size
-    scales = absmax.to(device=device, dtype=torch.float32).reshape(n_blocks)
+    scales = absmax.to(device=device, dtype=compute_dtype).reshape(n_blocks)
     blk_idx = torch.arange(numel, device=device, dtype=torch.long) // block_size
     dequant = vals * scales[blk_idx]
     return dequant.reshape(shape).to(dtype=out_dtype)
@@ -3276,10 +3282,11 @@ def _rmsnorm_torch_fallback(
     return_residual: bool = False,
 ) -> Any:
     orig_dtype = x.dtype
-    w_f = weight.to(device=x.device, dtype=torch.float32)
-    h_f = x.to(dtype=torch.float32)
+    compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    w_f = weight.to(device=x.device, dtype=compute_dtype)
+    h_f = x.to(dtype=compute_dtype)
     if residual is not None:
-        h_f = h_f + residual.to(device=x.device, dtype=torch.float32)
+        h_f = h_f + residual.to(device=x.device, dtype=compute_dtype)
     if x.numel() == 0:
         y = (h_f * w_f).to(dtype=orig_dtype)
         if return_residual:
@@ -3376,8 +3383,9 @@ def _nf4_linear_torch_fallback(
     bias: Any | None,
 ) -> Any:
     orig_dtype = x.dtype
+    compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
     numel = out_features * in_features
-    w_f32 = _nf4_dequantize_torch_fallback(
+    w_comp = _nf4_dequantize_torch_fallback(
         torch,
         packed_uint8,
         absmax,
@@ -3385,11 +3393,11 @@ def _nf4_linear_torch_fallback(
         numel,
         block_size,
         quant_type,
-        torch.float32,
+        compute_dtype,
     )
-    bias_f32 = None if bias is None else bias.to(device=x.device, dtype=torch.float32)
-    y_f32 = torch.nn.functional.linear(x.to(dtype=torch.float32), w_f32, bias_f32)
-    return y_f32.to(dtype=orig_dtype)
+    bias_comp = None if bias is None else bias.to(device=x.device, dtype=compute_dtype)
+    y_comp = torch.nn.functional.linear(x.to(dtype=compute_dtype), w_comp, bias_comp)
+    return y_comp.to(dtype=orig_dtype)
 
 
 def triton_nf4_linear(
@@ -3486,8 +3494,9 @@ def triton_nf4_linear(
 
 def _swiglu_torch_fallback(torch: Any, gate: Any, up: Any) -> Any:
     orig_dtype = gate.dtype
-    g_f = gate.to(dtype=torch.float32)
-    u_f = up.to(device=gate.device, dtype=torch.float32)
+    compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    g_f = gate.to(dtype=compute_dtype)
+    u_f = up.to(device=gate.device, dtype=compute_dtype)
     return (torch.nn.functional.silu(g_f) * u_f).to(dtype=orig_dtype)
 
 
@@ -3608,12 +3617,13 @@ def _batched_butterfly_torch_fallback(
 
     active_dim = n_blocks * block_size
     orig_dtype = x.dtype
+    compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
     device = x.device
     idx_long = expert_indices.to(device=device, dtype=torch.long)
 
     head = (
         x_nk[..., :active_dim]
-        .to(dtype=torch.float32)
+        .to(dtype=compute_dtype)
         .reshape(n_tokens, top_k, n_blocks, block_size)
     )
     tail = x_nk[..., active_dim:] if active_dim < dim else None
@@ -3625,7 +3635,7 @@ def _batched_butterfly_torch_fallback(
     for stage_idx, theta in stages:
         stride = 1 << stage_idx
         groups = block_size // (2 * stride)
-        ang_table = theta.to(device=device, dtype=torch.float32).reshape(
+        ang_table = theta.to(device=device, dtype=compute_dtype).reshape(
             num_experts, n_blocks, groups, stride
         )
         ang = ang_table[idx_long]
@@ -3762,7 +3772,8 @@ def _apply_causal_linear_feature_map(
     scale: float,
     eps: float,
 ) -> Any:
-    z_f = z.to(dtype=torch.float32)
+    compute_dtype = torch.float64 if z.dtype == torch.float64 else torch.float32
+    z_f = z.to(dtype=compute_dtype)
     if scale != 1.0:
         z_f = z_f * scale
     if feature_map == "born":
@@ -3785,9 +3796,10 @@ def _chunkwise_causal_attn_torch_fallback(
     normalize: bool,
 ) -> Any:
     bsz, heads, seq_len, _ = phi_q.shape
-    v_f = v.to(device=phi_q.device, dtype=torch.float32)
-    q_f = phi_q.to(dtype=torch.float32)
-    k_f = phi_k.to(dtype=torch.float32)
+    compute_dtype = torch.float64 if phi_q.dtype == torch.float64 else torch.float32
+    v_f = v.to(device=phi_q.device, dtype=compute_dtype)
+    q_f = phi_q.to(dtype=compute_dtype)
+    k_f = phi_k.to(dtype=compute_dtype)
 
     if seq_len <= chunk_size:
         scores = torch.matmul(q_f, k_f.transpose(-1, -2)).tril()

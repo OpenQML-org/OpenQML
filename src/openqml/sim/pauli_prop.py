@@ -19,6 +19,37 @@ from ..ir.core import Circuit, Operation
 from ..ir.observables import Hamiltonian, PauliString
 from ..ir.parameters import Expression, real
 
+try:
+    from . import _cpu_kernels as _CK
+except Exception:
+    _CK = None
+
+_C99_OPCODES: dict[str, int] = {
+    "x": 0,
+    "y": 1,
+    "z": 2,
+    "h": 3,
+    "s": 4,
+    "sdg": 5,
+    "sx": 6,
+    "sxdg": 7,
+    "rx": 8,
+    "ry": 9,
+    "rz": 10,
+    "p": 10,
+    "t": 10,
+    "tdg": 10,
+    "cx": 11,
+    "cz": 12,
+    "cy": 13,
+    "swap": 14,
+    "iswap": 15,
+    "rxx": 16,
+    "ryy": 17,
+    "rzz": 18,
+    "u": 19,
+}
+
 _PAULI_TO_XZ: dict[str, tuple[int, int]] = {
     "I": (0, 0),
     "X": (1, 0),
@@ -702,6 +733,40 @@ class PauliPropagationPlan:
         self.depolarizing_rate = float(depolarizing_rate)
         self._init_map = self._parse_observable(observable)
         self._compiled_ops = self._compile_ops(circuit.operations)
+        self._c99_ready = (
+            _CK is not None and hasattr(_CK, "pauli_prop_run_u64") and 1 <= self.num_qubits <= 64
+        )
+        if self._c99_ready:
+            self._init_x_u64 = np.fromiter(
+                (k[0] for k in self._init_map), dtype=np.uint64, count=len(self._init_map)
+            )
+            self._init_z_u64 = np.fromiter(
+                (k[1] for k in self._init_map), dtype=np.uint64, count=len(self._init_map)
+            )
+            self._init_c_f64 = np.fromiter(
+                self._init_map.values(), dtype=np.float64, count=len(self._init_map)
+            )
+            op_codes: list[int] = []
+            q0s: list[int] = []
+            q1s: list[int] = []
+            param_specs: list[tuple[str, tuple]] = []
+            for op in reversed(circuit.operations):
+                name = op.name
+                if name in {"id", "barrier"}:
+                    continue
+                code = _C99_OPCODES.get(name, -1)
+                if code < 0:
+                    self._c99_ready = False
+                    break
+                op_codes.append(code)
+                q0s.append(op.qubits[0])
+                q1s.append(op.qubits[1] if len(op.qubits) > 1 else -1)
+                param_specs.append((name, op.params))
+            if self._c99_ready:
+                self._c99_op_codes = np.asarray(op_codes, dtype=np.int32)
+                self._c99_q0s = np.asarray(q0s, dtype=np.int32)
+                self._c99_q1s = np.asarray(q1s, dtype=np.int32)
+                self._c99_param_specs = tuple(param_specs)
 
     def _compile_ops(self, operations: tuple[Operation, ...]) -> tuple[tuple, ...]:
         """Pre-compile reversed circuit operations with pre-shifted bitmasks and 2q LUTs."""
@@ -988,6 +1053,48 @@ class PauliPropagationPlan:
                 bind[name] = real(value)
         real(self.circuit.global_phase.evaluate(bind))
 
+        if self._c99_ready:
+            n_ops = len(self._c99_param_specs)
+            angles = np.zeros((n_ops, 3), dtype=np.float64)
+            pi_4 = 0.25 * math.pi
+            for idx, (op_name, op_params) in enumerate(self._c99_param_specs):
+                if op_name == "t":
+                    angles[idx, 0] = pi_4
+                elif op_name == "tdg":
+                    angles[idx, 0] = -pi_4
+                elif op_name == "u":
+                    angles[idx, 0] = _eval_angle(op_params[0], bind)
+                    angles[idx, 1] = _eval_angle(op_params[1], bind)
+                    angles[idx, 2] = _eval_angle(op_params[2], bind)
+                elif op_params:
+                    angles[idx, 0] = _eval_angle(op_params[0], bind)
+            exp_val, eps_hs, eps_op, hs_def, peak, final_terms, total_dropped = (
+                _CK.pauli_prop_run_u64(
+                    self._init_x_u64,
+                    self._init_z_u64,
+                    self._init_c_f64,
+                    self._c99_op_codes,
+                    self._c99_q0s,
+                    self._c99_q1s,
+                    angles,
+                    self.num_qubits,
+                    self.tau,
+                    -1 if self.w_max is None else self.w_max,
+                    self.max_terms,
+                    self.depolarizing_rate,
+                )
+            )
+            return PauliPropagationResult(
+                expectation=float(exp_val),
+                eps_trunc_hs=float(eps_hs),
+                eps_trunc_op=float(eps_op),
+                hs_norm_deficit=float(hs_def),
+                peak_terms=int(peak),
+                final_terms=int(final_terms),
+                truncated_terms=int(total_dropped),
+                n_qubits=self.num_qubits,
+            )
+
         cur, init_l2, init_l1, init_nd = self._truncate(dict(self._init_map))
         peak = max(len(self._init_map), len(cur))
         eps_hs = init_l2 if init_nd > 0 else 0.0
@@ -1006,11 +1113,13 @@ class PauliPropagationPlan:
         for xm, zm in cur:
             active_mask |= xm | zm
 
-        for name, bit_or_mask, qmask, extra, params in self._compiled_ops:
+        for name, bit_or_mask, _, _, _ in self._compiled_ops:
             if name == "unsupported":
                 raise ValidationError(
                     f"PauliPropagationPlan does not support gate {bit_or_mask!r}."
                 )
+
+        for name, bit_or_mask, qmask, extra, params in self._compiled_ops:
             if not cur:
                 break
             # O(1) lightcone skip: every term in `cur` is I on all qubits of this gate.

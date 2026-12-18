@@ -1474,14 +1474,19 @@ def mps_layer_forward(
 ) -> tuple[np.ndarray, float]:
     """Pure-NumPy batched forward pass through an MPS-backed quantum layer."""
     x_arr = np.asarray(inputs, dtype=np.float64)
+    lead_shape: tuple[int, ...] | None = None
     if x_arr.ndim == 1:
         x_2d = x_arr[None, :]
         squeeze = True
     elif x_arr.ndim == 2:
         x_2d = x_arr
         squeeze = False
+    elif x_arr.ndim >= 3:
+        lead_shape = x_arr.shape[:-1]
+        x_2d = x_arr.reshape(-1, x_arr.shape[-1])
+        squeeze = False
     else:
-        raise ValidationError(f"inputs must be 1D or 2D, got shape {x_arr.shape}.")
+        raise ValidationError(f"inputs must have ndim >= 1, got shape {x_arr.shape}.")
     in_names = tuple(str(p) for p in input_parameters)
     w_names = tuple(str(p) for p in weight_parameters)
     w_arr = np.asarray(weights, dtype=np.float64).reshape(-1)
@@ -1497,6 +1502,8 @@ def mps_layer_forward(
         out, max_disc = _batched_mps_forward_eval(
             circuit, obs_tuple, x_2d, w_arr, in_names, w_names, chi
         )
+        if lead_shape is not None:
+            return out.reshape(lead_shape + (out.shape[-1],)), max_disc
         return (out[0] if squeeze else out), max_disc
     backend = MPSBackend(
         max_bond_dimension=chi,
@@ -2415,6 +2422,26 @@ def _create_torch_mps_quantum_layer():
                 raise ValidationError("observables must be non-empty.")
             self.input_parameters = tuple(str(p) for p in input_parameters)
             self.weight_parameters = tuple(str(p) for p in weight_parameters)
+            if len(set(self.input_parameters)) != len(self.input_parameters):
+                raise ValidationError("input_parameters must not contain duplicate names.")
+            if len(set(self.weight_parameters)) != len(self.weight_parameters):
+                raise ValidationError("weight_parameters must not contain duplicate names.")
+            overlap = set(self.input_parameters) & set(self.weight_parameters)
+            if overlap:
+                raise ValidationError(
+                    f"Parameters cannot be both input and weight parameters: {sorted(overlap)}."
+                )
+            circuit_params = set(circuit.parameters)
+            unknown_in = [p for p in self.input_parameters if p not in circuit_params]
+            if unknown_in:
+                raise ValidationError(
+                    f"Unknown input_parameters not in circuit.parameters: {unknown_in}."
+                )
+            unknown_w = [p for p in self.weight_parameters if p not in circuit_params]
+            if unknown_w:
+                raise ValidationError(
+                    f"Unknown weight_parameters not in circuit.parameters: {unknown_w}."
+                )
             self.max_bond_dimension = _validate_positive_int(
                 max_bond_dimension, "max_bond_dimension"
             )
@@ -2923,8 +2950,14 @@ class MPSNaturalGradientOptimizer:
         self.circuit = circuit
         self.observables = tuple(observables)
         self.weight_parameters = tuple(str(p) for p in weight_parameters)
-        self.learning_rate = float(learning_rate)
-        self.damping = float(damping)
+        lr_val = float(learning_rate)
+        damp_val = float(damping)
+        if not np.isfinite(lr_val) or lr_val <= 0.0:
+            raise ValidationError("learning_rate must be a finite positive number.")
+        if not np.isfinite(damp_val) or damp_val <= 0.0:
+            raise ValidationError("damping must be a finite positive number.")
+        self.learning_rate = lr_val
+        self.damping = damp_val
         self.max_bond_dimension = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
         self.max_discarded_weight = max_discarded_weight
 
@@ -3020,8 +3053,14 @@ class MPSBlockNaturalGradientOptimizer:
             tuple(self.weight_parameters[i] for i in blk) for blk in self.blocks
         )
         self._block_indices = tuple(np.asarray(blk, dtype=np.intp) for blk in self.blocks)
-        self.learning_rate = float(learning_rate)
-        self.damping = float(damping)
+        lr_val = float(learning_rate)
+        damp_val = float(damping)
+        if not np.isfinite(lr_val) or lr_val <= 0.0:
+            raise ValidationError("learning_rate must be a finite positive number.")
+        if not np.isfinite(damp_val) or damp_val <= 0.0:
+            raise ValidationError("damping must be a finite positive number.")
+        self.learning_rate = lr_val
+        self.damping = damp_val
         self.max_bond_dimension = _validate_positive_int(max_bond_dimension, "max_bond_dimension")
         self.max_discarded_weight = max_discarded_weight
 

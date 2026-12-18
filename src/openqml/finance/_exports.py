@@ -22,6 +22,8 @@ EXPORTS = {
     "DeadzoneProjectionPlan": (".df_dro", "DeadzoneProjectionPlan"),
     "DeadzoneProjectionResult": (".df_dro", "DeadzoneProjectionResult"),
     "DecisionFocusedWDROPlan": (".df_dro", "DecisionFocusedWDROPlan"),
+    "HybridControlVariateResult": (".dropin", "HybridControlVariateResult"),
+    "HybridQuantumClassicalPricer": (".dropin", "HybridQuantumClassicalPricer"),
     "IQAEResult": (".rough_vol_iqae", "IQAEResult"),
     "IterativeQuantumAmplitudeEstimator": (".rough_vol_iqae", "IterativeQuantumAmplitudeEstimator"),
     "Obligor": (".credit_risk", "Obligor"),

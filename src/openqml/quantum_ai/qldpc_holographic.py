@@ -174,6 +174,8 @@ def relay_bp_osd0_decode(
     seed: int = 0,
 ) -> RelayBPDecodeResult:
     """Min-Sum Belief Propagation with Relay-BP disordered memory strengths + OSD-0."""
+    if not np.isfinite(p_err) or not (0.0 < p_err < 1.0):
+        raise ValueError("p_err must be strictly in (0, 1).")
     rng = np.random.default_rng(seed)
     H = h_csr.toarray().astype(np.uint8) & 1
     syn = np.asarray(syndrome, dtype=np.uint8) & 1

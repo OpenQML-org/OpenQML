@@ -138,9 +138,16 @@ class FibonacciFusionSpace:
         gamma = np.pi / 5.0
         eye = np.eye(self._dim, dtype=np.complex128)
         ek = self.tl_generator(k)
-        c0 = np.sin(gamma - 1j * float(theta))
-        c1 = np.sin(1j * float(theta))
-        return (c0 * eye + c1 * ek) / abs(c0)
+        th = float(theta)
+        if th >= 0.0:
+            exp_m2 = np.exp(-2.0 * th)
+            c0_t = (np.exp(1j * gamma) - exp_m2 * np.exp(-1j * gamma)) / 2j
+            c1_t = (exp_m2 - 1.0) / 2j
+        else:
+            exp_p2 = np.exp(2.0 * th)
+            c0_t = (exp_p2 * np.exp(1j * gamma) - np.exp(-1j * gamma)) / 2j
+            c1_t = (1.0 - exp_p2) / 2j
+        return (c0_t * eye + c1_t * ek) / abs(c0_t)
 
     def charge_projector(self, total_charge: int) -> np.ndarray:
         """Projector onto total fusion charge sector c_N in {0 (vacuum), 1 (tau)}."""

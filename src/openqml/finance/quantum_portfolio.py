@@ -1394,7 +1394,7 @@ class QuantumOptimalExecutionPlanner:
         self.volatility = float(volatility)
         self.gamma = float(permanent_impact)
         self.eta = float(temporary_impact)
-        self.epsilon = float(bid_ask_spread)
+        self.epsilon = 0.5 * float(bid_ask_spread)
         self.risk_aversion = float(risk_aversion)
         self.lot_size = float(lot_size)
         self.max_slice_fraction = float(max_slice_fraction)
@@ -1822,15 +1822,21 @@ class QuantumBifurcationQUBOSolver:
         j_mat = np.asarray(J, dtype=np.float64)
         if j_mat.ndim != 2 or j_mat.shape[0] != j_mat.shape[1] or j_mat.shape[0] < 2:
             raise ValidationError("J must be a square matrix of size >= 2.")
+        if not np.all(np.isfinite(j_mat)):
+            raise ValidationError("J must contain only finite real values.")
         n = int(j_mat.shape[0])
         j_sym = 0.5 * (j_mat + j_mat.T)
         np.fill_diagonal(j_sym, 0.0)
         j_sym = np.ascontiguousarray(j_sym, dtype=np.float64)
-        h_vec = (
-            np.zeros(n, dtype=np.float64)
-            if h is None
-            else np.ascontiguousarray(np.asarray(h, dtype=np.float64).reshape(n))
-        )
+        if h is None:
+            h_vec = np.zeros(n, dtype=np.float64)
+        else:
+            h_arr = np.asarray(h, dtype=np.float64)
+            if h_arr.size != n:
+                raise ValidationError(f"h must have length {n}; got shape {h_arr.shape}.")
+            if not np.all(np.isfinite(h_arr)):
+                raise ValidationError("h must contain only finite real values.")
+            h_vec = np.ascontiguousarray(h_arr.reshape(n))
 
         j_std = float(np.std(j_sym))
         c0 = 0.5 / (math.sqrt(float(n)) * max(j_std, 1e-6))
@@ -1886,13 +1892,21 @@ class QuantumBifurcationQUBOSolver:
     ) -> dict[str, Any]:
         """Minimize QUBO ``z^T Q z + linear^T z`` for ``z in {0, 1}^N`` via exact Ising mapping."""
         q_mat = np.asarray(Q, dtype=np.float64)
+        if q_mat.ndim != 2 or q_mat.shape[0] != q_mat.shape[1] or q_mat.shape[0] < 2:
+            raise ValidationError("Q must be a square matrix of size >= 2.")
+        if not np.all(np.isfinite(q_mat)):
+            raise ValidationError("Q must contain only finite real values.")
         n = int(q_mat.shape[0])
         q_sym = 0.5 * (q_mat + q_mat.T)
-        lin = (
-            np.zeros(n, dtype=np.float64)
-            if linear is None
-            else np.asarray(linear, dtype=np.float64).reshape(n)
-        )
+        if linear is None:
+            lin = np.zeros(n, dtype=np.float64)
+        else:
+            lin_arr = np.asarray(linear, dtype=np.float64)
+            if lin_arr.size != n:
+                raise ValidationError(f"linear must have length {n}; got shape {lin_arr.shape}.")
+            if not np.all(np.isfinite(lin_arr)):
+                raise ValidationError("linear must contain only finite real values.")
+            lin = lin_arr.reshape(n)
         # z = (1 + s)/2 -> z^T Q z + lin^T z = 0.25 s^T Q_off s + (0.5 Q 1 + 0.5 lin)^T s + const
         j_ising = -0.5 * q_sym.copy()
         np.fill_diagonal(j_ising, 0.0)
@@ -2061,12 +2075,12 @@ class HierarchicalRiskParityAllocator:
                 ivp_l = inv_diag_ord[start:mid]
                 ivp_l = ivp_l / float(np.sum(ivp_l))
                 sub_l = c_ord[start:mid, start:mid]
-                v_l = float(ivp_l @ (sub_l @ ivp_l))
+                v_l = max(float(ivp_l @ (sub_l @ ivp_l)), 0.0)
 
                 ivp_r = inv_diag_ord[mid:end]
                 ivp_r = ivp_r / float(np.sum(ivp_r))
                 sub_r = c_ord[mid:end, mid:end]
-                v_r = float(ivp_r @ (sub_r @ ivp_r))
+                v_r = max(float(ivp_r @ (sub_r @ ivp_r)), 0.0)
 
                 denom_v = v_l + v_r
                 alpha = 0.5 if denom_v <= 1e-18 else 1.0 - v_l / denom_v

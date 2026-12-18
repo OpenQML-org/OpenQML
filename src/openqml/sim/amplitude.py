@@ -414,6 +414,11 @@ class AmplitudeEstimationPlan:
     def run(self, oracle, *, backend="auto", seed=None, **options):
         from .batch import execute_batch
 
+        if "shots" in options:
+            raise ValidationError(
+                "Shots are fixed by the AmplitudeEstimationPlan schedule; "
+                "set shots when building the plan."
+            )
         circuits, records = self.circuits(oracle), [None] * len(self.powers)
         options.setdefault("max_memory_mb", oracle.max_memory_mb)
         stream = None if seed is None else np.random.SeedSequence(integer(seed, "seed"))

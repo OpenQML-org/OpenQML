@@ -221,7 +221,7 @@ def _angle(value, location):
         symbolic = NotImplemented
     if symbolic is not NotImplemented:
         return sympy_expression(symbolic, location)
-    from .openqasm import _angle as parse_angle
+    from ._common import parse_angle_expression as parse_angle
 
     renamed = {
         parameter: QiskitParameter(f"_oq_{index}")

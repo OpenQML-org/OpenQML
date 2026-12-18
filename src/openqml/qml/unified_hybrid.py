@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -420,17 +421,36 @@ class UnifiedHybridLayer:
         )
 
 
+def _resolve_restore_device(torch_mod: Any, device_str: str | None) -> Any:
+    """Resolve serialized torch device string with safe CPU fallback."""
+    if not device_str or device_str == "cpu":
+        return None
+    try:
+        dev = torch_mod.device(device_str)
+    except Exception:
+        return None
+    if dev.type == "cuda" and not torch_mod.cuda.is_available():
+        return None
+    if dev.type == "mps":
+        mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None)
+        if mps_backend is None or not mps_backend.is_available():
+            return None
+    return dev
+
+
 def _reconstruct_torch_quantum_module(
     hybrid_layer: UnifiedHybridLayer,
     weights_np: np.ndarray,
     dtype_name: str,
     training: bool,
     requires_grad: bool = True,
+    device_str: str | None = None,
 ) -> Any:
     """Top-level pickle reconstructor for `_TorchQuantumModule`."""
     torch = _import_torch()
     dtype = getattr(torch, dtype_name, torch.float64)
-    mod = TorchQuantumLayer(hybrid_layer, init_weights=weights_np, dtype=dtype)
+    dev = _resolve_restore_device(torch, device_str)
+    mod = TorchQuantumLayer(hybrid_layer, init_weights=weights_np, dtype=dtype, device=dev)
     mod.weights.requires_grad_(bool(requires_grad))
     mod.train(training)
     return mod
@@ -545,6 +565,7 @@ def _get_torch_layer_class() -> type:
                         dtype_name,
                         bool(self.training),
                         bool(self.weights.requires_grad),
+                        str(self.weights.device),
                     ),
                 )
 
@@ -677,9 +698,606 @@ class FlaxQuantumLayer:
         return impl_cls(hybrid_layer=hybrid_layer, dtype=target_dtype)
 
 
+@lru_cache(maxsize=64)
+def _cached_reuploading_ansatz(
+    n_qubits: int,
+    n_layers: int,
+    include_entangling_obs: bool = True,
+) -> tuple[Circuit, tuple[str, ...], tuple[str, ...], tuple[PauliString, ...]]:
+    """Build a cached data-reuploading variational ansatz with multi-basis Pauli readout."""
+    circ = Circuit(n_qubits)
+    in_params: tuple[str, ...] = tuple(f"in_{q}" for q in range(n_qubits))
+    w_params: list[str] = []
+
+    for layer in range(n_layers):
+        for q in range(n_qubits):
+            circ = circ.ry(Parameter(in_params[q]), q)
+            wz = f"w_{layer}_{q}_z"
+            wy = f"w_{layer}_{q}_y"
+            w_params.extend((wz, wy))
+            circ = circ.rz(Parameter(wz), q).ry(Parameter(wy), q)
+        if n_qubits > 1:
+            for q in range(n_qubits):
+                circ = circ.cx(q, (q + 1) % n_qubits)
+
+    obs_list: list[PauliString] = [
+        PauliString("I" * q + "Z" + "I" * (n_qubits - q - 1)) for q in range(n_qubits)
+    ]
+    obs_list.extend(PauliString("I" * q + "X" + "I" * (n_qubits - q - 1)) for q in range(n_qubits))
+    if include_entangling_obs and n_qubits > 1:
+        for q in range(n_qubits - 1):
+            chars = ["I"] * n_qubits
+            chars[q] = "Z"
+            chars[q + 1] = "Z"
+            obs_list.append(PauliString("".join(chars)))
+    return circ, in_params, tuple(w_params), tuple(obs_list)
+
+
+@dataclass(frozen=True)
+class UniversalHybridConfig:
+    """Configuration for general-purpose Quantum-Classical Hybrid AI models.
+
+    Modern AI engineers can omit `num_qubits` and `quantum_layers` and simply specify
+    `in_features`, `out_features`, `task`, and `capacity` ("compact", "balanced", "expressive").
+    """
+
+    in_features: int
+    out_features: int
+    num_qubits: int | None = None
+    quantum_layers: int | None = None
+    task: str = "regression"
+    capacity: str = "balanced"
+    use_residual: bool = True
+    include_entangling_obs: bool = True
+    max_memory_mb: float = 256.0
+    seed: int = 42
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.in_features, bool)
+            or not isinstance(self.in_features, int)
+            or self.in_features < 1
+        ):
+            raise ValidationError("in_features must be a positive integer.")
+        if (
+            isinstance(self.out_features, bool)
+            or not isinstance(self.out_features, int)
+            or self.out_features < 1
+        ):
+            raise ValidationError("out_features must be a positive integer.")
+        if self.capacity not in ("compact", "balanced", "expressive"):
+            raise ValidationError(
+                f"Unsupported capacity {self.capacity!r}; expected "
+                "'compact', 'balanced', or 'expressive'."
+            )
+        if self.task not in ("regression", "classification", "embedding"):
+            raise ValidationError(
+                f"Unsupported task {self.task!r}; expected "
+                "'regression', 'classification', or 'embedding'."
+            )
+        if self.task == "classification" and self.out_features < 2:
+            raise ValidationError("classification task requires out_features >= 2.")
+        cap_defaults = {"compact": (4, 1), "balanced": (4, 2), "expressive": (6, 2)}
+        def_q, def_l = cap_defaults[self.capacity]
+        if self.num_qubits is None:
+            auto_q = max(2, min(def_q, max(self.in_features, self.out_features)))
+            object.__setattr__(self, "num_qubits", auto_q)
+        elif (
+            isinstance(self.num_qubits, bool)
+            or not isinstance(self.num_qubits, int)
+            or self.num_qubits < 1
+        ):
+            raise ValidationError("num_qubits must be a positive integer.")
+        if self.quantum_layers is None:
+            object.__setattr__(self, "quantum_layers", def_l)
+        elif (
+            isinstance(self.quantum_layers, bool)
+            or not isinstance(self.quantum_layers, int)
+            or self.quantum_layers < 1
+        ):
+            raise ValidationError("quantum_layers must be a positive integer.")
+
+
+class UniversalHybridQuantumAI:
+    """General-purpose Quantum-Classical Hybrid AI with gated complementarity and exact adjoint VJP.
+
+    Genuinely fuses the complementary strengths of classical linear/residual pathways (global
+    gradient stability, arbitrary-dimensional scaling) and entangled quantum data-reuploading
+    Hilbert-space feature maps (high-order multi-body non-linear feature interactions) via a
+    learnable per-sample complementarity gate trained end-to-end with exact `AdjointPlan.vjp`.
+    """
+
+    def __init__(self, config: UniversalHybridConfig) -> None:
+        if not isinstance(config, UniversalHybridConfig):
+            raise ValidationError("config must be a UniversalHybridConfig instance.")
+        self.config = config
+        n_q = int(config.num_qubits)
+        n_l = int(config.quantum_layers)
+        circ, in_params, w_params, observables = _cached_reuploading_ansatz(
+            n_q,
+            n_l,
+            config.include_entangling_obs,
+        )
+        self.quantum_layer = UnifiedHybridLayer(
+            circ,
+            in_params,
+            w_params,
+            observables,
+            max_memory_mb=config.max_memory_mb,
+            seed=config.seed,
+        )
+        rng = np.random.default_rng(config.seed)
+        d_in = config.in_features
+        d_q = self.quantum_layer.num_outputs
+        d_out = config.out_features
+
+        self.w_in = rng.normal(0.0, math.sqrt(2.0 / (d_in + n_q)), size=(d_in, n_q)).astype(
+            np.float64
+        )
+        self.b_in = np.zeros(n_q, dtype=np.float64)
+        self.q_weights = self.quantum_layer.init_weights.copy()
+        self.w_q = rng.normal(0.0, math.sqrt(2.0 / (d_q + d_out)), size=(d_q, d_out)).astype(
+            np.float64
+        )
+        self.w_skip = (
+            rng.normal(0.0, 0.25 * math.sqrt(2.0 / (d_in + d_out)), size=(d_in, d_out)).astype(
+                np.float64
+            )
+            if config.use_residual
+            else None
+        )
+        self.w_gate = (
+            rng.normal(0.0, 0.1 * math.sqrt(2.0 / (d_in + d_out)), size=(d_in, d_out)).astype(
+                np.float64
+            )
+            if config.use_residual
+            else None
+        )
+        self.b_gate = np.zeros(d_out, dtype=np.float64) if config.use_residual else None
+        self.b_out = np.zeros(d_out, dtype=np.float64)
+        self.x_mean = np.zeros(d_in, dtype=np.float64)
+        self.x_scale = np.ones(d_in, dtype=np.float64)
+
+    @classmethod
+    def from_task(
+        cls,
+        in_features: int,
+        out_features: int,
+        *,
+        task: str = "classification",
+        capacity: str = "balanced",
+        seed: int = 42,
+    ) -> UniversalHybridQuantumAI:
+        """Create a ready-to-train hybrid model without exposing any quantum parameters."""
+        return cls(
+            UniversalHybridConfig(
+                in_features=in_features,
+                out_features=out_features,
+                task=task,
+                capacity=capacity,
+                seed=seed,
+            )
+        )
+
+    def _validate_x(self, X: np.ndarray) -> tuple[np.ndarray, bool]:
+        x_arr = np.asarray(X, dtype=np.float64)
+        unbatched = x_arr.ndim == 1
+        if unbatched:
+            x_arr = x_arr[None, :]
+        if x_arr.ndim != 2 or x_arr.shape[0] < 1 or x_arr.shape[1] != self.config.in_features:
+            raise ValidationError(
+                f"Expected X of shape (batch, {self.config.in_features}); got {x_arr.shape}."
+            )
+        if not np.isfinite(x_arr).all():
+            raise ValidationError("Input X contains NaN or Inf values.")
+        return np.ascontiguousarray(x_arr, dtype=np.float64), unbatched
+
+    def _standardize_x(self, x_arr: np.ndarray) -> np.ndarray:
+        return (x_arr - self.x_mean) / self.x_scale
+
+    def _forward_cache(
+        self, x_arr: np.ndarray
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+    ]:
+        x_arr = self._standardize_x(x_arr)
+        pre = x_arr @ self.w_in + self.b_in
+        th = np.tanh(pre)
+        angles = math.pi * th
+        q_out = self.quantum_layer.forward(angles, self.q_weights)
+        q_branch = q_out @ self.w_q
+        if self.w_skip is not None and self.w_gate is not None and self.b_gate is not None:
+            c_branch = x_arr @ self.w_skip
+            gate_logits = np.clip(x_arr @ self.w_gate + self.b_gate, -30.0, 30.0)
+            gate = 1.0 / (1.0 + np.exp(-gate_logits))
+            out = gate * q_branch + (1.0 - gate) * c_branch + self.b_out
+            return out, q_out, th, angles, q_branch, c_branch, gate
+        out = q_branch + self.b_out
+        return out, q_out, th, angles, q_branch, None, None
+
+    def forward(self, X: np.ndarray) -> np.ndarray:
+        """Compute hybrid forward outputs (logits for classification, values otherwise)."""
+        x_arr, unbatched = self._validate_x(X)
+        out = self._forward_cache(x_arr)[0]
+        return out[0] if unbatched else out
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        """Extract fused quantum-classical feature representations for downstream ML pipelines."""
+        x_arr, unbatched = self._validate_x(X)
+        _, q_out, _, _, _, _, gate = self._forward_cache(x_arr)
+        feats = np.concatenate([q_out, gate], axis=1) if gate is not None else q_out
+        return feats[0] if unbatched else feats
+
+    def fusion_gate_weights(self, X: np.ndarray) -> np.ndarray | None:
+        """Return learned per-sample quantum pathway weights in (0, 1)."""
+        if self.w_gate is None or self.b_gate is None:
+            return None
+        x_arr, unbatched = self._validate_x(X)
+        x_std = self._standardize_x(x_arr)
+        gate_logits = np.clip(x_std @ self.w_gate + self.b_gate, -30.0, 30.0)
+        gate = 1.0 / (1.0 + np.exp(-gate_logits))
+        return gate[0] if unbatched else gate
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        """Return class probability distributions via numerically stable softmax."""
+        logits = self.forward(X)
+        shifted = logits - np.max(logits, axis=-1, keepdims=True)
+        exps = np.exp(shifted)
+        return exps / np.sum(exps, axis=-1, keepdims=True)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        """Predict class indices (classification) or continuous outputs (regression/embedding)."""
+        out = self.forward(X)
+        if self.config.task == "classification":
+            return np.argmax(out, axis=-1)
+        return out
+
+    def score(self, X: np.ndarray, y: np.ndarray) -> float:
+        """Return accuracy (classification) or R^2 score (regression/embedding)."""
+        preds = self.predict(X)
+        if self.config.task == "classification":
+            y_idx = np.asarray(y, dtype=np.int64).reshape(-1)
+            return float(np.mean(np.asarray(preds, dtype=np.int64).reshape(-1) == y_idx))
+        y_arr = np.asarray(y, dtype=np.float64)
+        p_arr = np.asarray(preds, dtype=np.float64)
+        if y_arr.ndim == 1 and p_arr.ndim == 2 and p_arr.shape[1] == 1:
+            p_arr = p_arr[:, 0]
+        ss_res = float(np.sum((y_arr - p_arr) ** 2))
+        ss_tot = float(np.sum((y_arr - np.mean(y_arr, axis=0, keepdims=True)) ** 2))
+        if ss_tot <= 1e-12:
+            return 1.0 if ss_res <= 1e-12 else 0.0
+        return 1.0 - ss_res / ss_tot
+
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        *,
+        epochs: int = 25,
+        lr: float = 0.03,
+        batch_size: int | None = None,
+        l2_reg: float = 1e-4,
+        seed: int | None = None,
+    ) -> list[float]:
+        """Train classical, gating, and quantum parameters end-to-end with adjoint VJP + Adam."""
+        if epochs < 1 or not math.isfinite(lr) or lr <= 0.0:
+            raise ValidationError("epochs must be >= 1 and lr must be finite positive.")
+        if not math.isfinite(l2_reg) or l2_reg < 0.0:
+            raise ValidationError("l2_reg must be finite and non-negative.")
+
+        x_arr, _ = self._validate_x(X)
+        n_samples = x_arr.shape[0]
+        self.x_mean = np.mean(x_arr, axis=0).astype(np.float64)
+        std = np.std(x_arr, axis=0).astype(np.float64)
+        self.x_scale = np.where(std > 1e-8, std, 1.0).astype(np.float64)
+        if self.config.task == "classification":
+            y_raw = np.asarray(y).reshape(-1)
+            if (
+                y_raw.dtype == np.bool_
+                or np.iscomplexobj(y_raw)
+                or not np.issubdtype(y_raw.dtype, np.number)
+            ):
+                raise ValidationError(
+                    f"Classification targets must be integers in [0, {self.config.out_features})."
+                )
+            if np.issubdtype(y_raw.dtype, np.floating):
+                if not np.all(np.isfinite(y_raw)) or not np.all(y_raw == np.floor(y_raw)):
+                    raise ValidationError(
+                        "Classification targets must be integers in "
+                        f"[0, {self.config.out_features})."
+                    )
+            y_idx = y_raw.astype(np.int64)
+            if (
+                y_idx.shape[0] != n_samples
+                or np.any(y_idx < 0)
+                or np.any(y_idx >= self.config.out_features)
+            ):
+                raise ValidationError(
+                    f"Classification targets must be integers in [0, {self.config.out_features})."
+                )
+            y_target = y_idx
+        else:
+            y_arr = np.asarray(y, dtype=np.float64)
+            if y_arr.ndim == 1:
+                y_arr = y_arr[:, None]
+            if y_arr.shape != (n_samples, self.config.out_features) or not np.isfinite(y_arr).all():
+                raise ValidationError(
+                    f"Targets must be finite with shape ({n_samples}, {self.config.out_features})."
+                )
+            y_target = y_arr
+
+        bsz = n_samples if batch_size is None else max(1, min(int(batch_size), n_samples))
+        rng = np.random.default_rng(self.config.seed if seed is None else seed)
+
+        params: list[np.ndarray] = [self.w_in, self.b_in, self.q_weights, self.w_q, self.b_out]
+        if self.w_skip is not None and self.w_gate is not None and self.b_gate is not None:
+            params.extend([self.w_skip, self.w_gate, self.b_gate])
+        m_buf = [np.zeros_like(p) for p in params]
+        v_buf = [np.zeros_like(p) for p in params]
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+        step_t = 0
+        history: list[float] = []
+
+        for _ in range(epochs):
+            perm = rng.permutation(n_samples) if bsz < n_samples else np.arange(n_samples)
+            epoch_loss = 0.0
+            for start in range(0, n_samples, bsz):
+                idx = perm[start : start + bsz]
+                xb_raw = x_arr[idx]
+                xb = self._standardize_x(xb_raw)
+                nb = xb.shape[0]
+                out, q_out, th, angles, q_branch, c_branch, gate = self._forward_cache(xb_raw)
+
+                if self.config.task == "classification":
+                    yb = y_target[idx]
+                    shifted = out - np.max(out, axis=1, keepdims=True)
+                    exps = np.exp(shifted)
+                    probs = exps / np.sum(exps, axis=1, keepdims=True)
+                    p_true = np.clip(probs[np.arange(nb), yb], 1e-12, 1.0)
+                    batch_loss = float(-np.mean(np.log(p_true)))
+                    d_out = probs
+                    d_out[np.arange(nb), yb] -= 1.0
+                    d_out /= float(nb)
+                else:
+                    yb = y_target[idx]
+                    diff = out - yb
+                    batch_loss = float(np.mean(diff * diff))
+                    d_out = (2.0 / float(nb * self.config.out_features)) * diff
+
+                epoch_loss += batch_loss * (nb / float(n_samples))
+
+                if (
+                    gate is not None
+                    and c_branch is not None
+                    and self.w_skip is not None
+                    and self.w_gate is not None
+                ):
+                    d_qbranch = d_out * gate
+                    d_cbranch = d_out * (1.0 - gate)
+                    d_gate_logit = d_out * (q_branch - c_branch) * gate * (1.0 - gate)
+                    g_skip = xb.T @ d_cbranch + l2_reg * self.w_skip
+                    g_wgate = xb.T @ d_gate_logit + l2_reg * self.w_gate
+                    g_bgate = np.sum(d_gate_logit, axis=0)
+                else:
+                    d_qbranch = d_out
+                    g_skip = g_wgate = g_bgate = None
+
+                # Quantum readout head gradients
+                g_wq = q_out.T @ d_qbranch + l2_reg * self.w_q
+                g_bout = np.sum(d_out, axis=0)
+                d_qout = d_qbranch @ self.w_q.T
+
+                # Exact quantum circuit VJP via AdjointPlan
+                d_angles, g_qw = self.quantum_layer.vjp(angles, self.q_weights, d_qout)
+                g_qw = g_qw + l2_reg * self.q_weights
+
+                # Classical encoder gradients through angles = pi * tanh(x W_in + b_in)
+                d_pre = d_angles * (math.pi * (1.0 - th * th))
+                g_win = xb.T @ d_pre + l2_reg * self.w_in
+                g_bin = np.sum(d_pre, axis=0)
+
+                grads: list[np.ndarray] = [g_win, g_bin, g_qw, g_wq, g_bout]
+                if g_skip is not None and g_wgate is not None and g_bgate is not None:
+                    grads.extend([g_skip, g_wgate, g_bgate])
+
+                step_t += 1
+                bc1 = 1.0 - beta1**step_t
+                bc2 = 1.0 - beta2**step_t
+                for k, (p_arr, g_arr) in enumerate(zip(params, grads, strict=True)):
+                    m_buf[k] = beta1 * m_buf[k] + (1.0 - beta1) * g_arr
+                    v_buf[k] = beta2 * v_buf[k] + (1.0 - beta2) * (g_arr * g_arr)
+                    m_hat = m_buf[k] / bc1
+                    v_hat = v_buf[k] / bc2
+                    p_arr -= lr * m_hat / (np.sqrt(v_hat) + eps)
+
+            history.append(epoch_loss)
+        return history
+
+    def to_torch(self, *, dtype: Any = None, device: Any = None) -> Any:
+        """Alias for :meth:`to_torch_module` for API consistency across drop-in modules."""
+        return self.to_torch_module(dtype=dtype, device=device)
+
+    def to_torch_module(self, *, dtype: Any = None, device: Any = None) -> Any:
+        """Export this hybrid AI model as a picklable, trainable PyTorch `torch.nn.Module`."""
+        return _reconstruct_universal_hybrid_torch_module(
+            self.config,
+            self.w_in.copy(),
+            self.b_in.copy(),
+            self.q_weights.copy(),
+            self.w_q.copy(),
+            self.b_out.copy(),
+            None if self.w_skip is None else self.w_skip.copy(),
+            None if self.w_gate is None else self.w_gate.copy(),
+            None if self.b_gate is None else self.b_gate.copy(),
+            self.x_mean.copy(),
+            self.x_scale.copy(),
+            dtype=dtype,
+            device=device,
+        )
+
+
+def _reconstruct_universal_hybrid_torch_module(
+    config: UniversalHybridConfig,
+    w_in: np.ndarray,
+    b_in: np.ndarray,
+    q_weights: np.ndarray,
+    w_q: np.ndarray,
+    b_out: np.ndarray,
+    w_skip: np.ndarray | None,
+    w_gate: np.ndarray | None,
+    b_gate: np.ndarray | None,
+    x_mean: np.ndarray,
+    x_scale: np.ndarray,
+    dtype_name: str | None = None,
+    device_str: str | None = None,
+    training: bool = True,
+    *,
+    dtype: Any = None,
+    device: Any = None,
+) -> Any:
+    torch = _import_torch()
+    if dtype is not None:
+        target_dtype = dtype
+    elif dtype_name is not None:
+        target_dtype = getattr(torch, dtype_name, torch.float64)
+    else:
+        target_dtype = torch.float64
+    if device is None and device_str is not None:
+        device = _resolve_restore_device(torch, device_str)
+    n_q = int(config.num_qubits)
+    n_l = int(config.quantum_layers)
+    circ, in_params, w_params, observables = _cached_reuploading_ansatz(
+        n_q, n_l, config.include_entangling_obs
+    )
+    q_layer = UnifiedHybridLayer(
+        circ, in_params, w_params, observables, max_memory_mb=config.max_memory_mb, seed=config.seed
+    )
+
+    class _UniversalHybridTorchModule(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._openqml_config = config
+            self.register_buffer("x_mean", torch.tensor(x_mean, dtype=target_dtype, device=device))
+            self.register_buffer(
+                "x_scale", torch.tensor(x_scale, dtype=target_dtype, device=device)
+            )
+            self.encoder = torch.nn.Linear(
+                config.in_features, n_q, dtype=target_dtype, device=device
+            )
+            self.quantum = q_layer.to_torch_layer(
+                init_weights=q_weights, dtype=target_dtype, device=device
+            )
+            self.q_head = torch.nn.Linear(
+                q_layer.num_outputs,
+                config.out_features,
+                bias=False,
+                dtype=target_dtype,
+                device=device,
+            )
+            self.out_bias = torch.nn.Parameter(
+                torch.tensor(b_out, dtype=target_dtype, device=device)
+            )
+            has_gate = w_skip is not None and w_gate is not None and b_gate is not None
+            self.skip = (
+                torch.nn.Linear(
+                    config.in_features,
+                    config.out_features,
+                    bias=False,
+                    dtype=target_dtype,
+                    device=device,
+                )
+                if has_gate
+                else None
+            )
+            self.gate = (
+                torch.nn.Linear(
+                    config.in_features, config.out_features, dtype=target_dtype, device=device
+                )
+                if has_gate
+                else None
+            )
+            with torch.no_grad():
+                self.encoder.weight.copy_(torch.tensor(w_in.T, dtype=target_dtype, device=device))
+                self.encoder.bias.copy_(torch.tensor(b_in, dtype=target_dtype, device=device))
+                self.q_head.weight.copy_(torch.tensor(w_q.T, dtype=target_dtype, device=device))
+                if has_gate and self.skip is not None and self.gate is not None:
+                    self.skip.weight.copy_(
+                        torch.tensor(w_skip.T, dtype=target_dtype, device=device)
+                    )
+                    self.gate.weight.copy_(
+                        torch.tensor(w_gate.T, dtype=target_dtype, device=device)
+                    )
+                    self.gate.bias.copy_(torch.tensor(b_gate, dtype=target_dtype, device=device))
+
+        def forward(self, x: Any) -> Any:
+            x_std = (x - self.x_mean) / self.x_scale
+            angles = math.pi * torch.tanh(self.encoder(x_std))
+            q_feat = self.quantum(angles)
+            q_branch = self.q_head(q_feat)
+            if self.skip is not None and self.gate is not None:
+                g = torch.sigmoid(torch.clamp(self.gate(x_std), -30.0, 30.0))
+                return g * q_branch + (1.0 - g) * self.skip(x_std) + self.out_bias
+            return q_branch + self.out_bias
+
+        def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+            w_in_np = self.encoder.weight.detach().to("cpu", dtype=torch.float64).numpy().T.copy()
+            b_in_np = self.encoder.bias.detach().to("cpu", dtype=torch.float64).numpy().copy()
+            qw_np = self.quantum.weights.detach().to("cpu", dtype=torch.float64).numpy().copy()
+            wq_np = self.q_head.weight.detach().to("cpu", dtype=torch.float64).numpy().T.copy()
+            bo_np = self.out_bias.detach().to("cpu", dtype=torch.float64).numpy().copy()
+            ws_np = (
+                None
+                if self.skip is None
+                else self.skip.weight.detach().to("cpu", dtype=torch.float64).numpy().T.copy()
+            )
+            wg_np = (
+                None
+                if self.gate is None
+                else self.gate.weight.detach().to("cpu", dtype=torch.float64).numpy().T.copy()
+            )
+            bg_np = (
+                None
+                if self.gate is None
+                else self.gate.bias.detach().to("cpu", dtype=torch.float64).numpy().copy()
+            )
+            xm_np = self.x_mean.detach().to("cpu", dtype=torch.float64).numpy().copy()
+            xs_np = self.x_scale.detach().to("cpu", dtype=torch.float64).numpy().copy()
+            return (
+                _reconstruct_universal_hybrid_torch_module,
+                (
+                    self._openqml_config,
+                    w_in_np,
+                    b_in_np,
+                    qw_np,
+                    wq_np,
+                    bo_np,
+                    ws_np,
+                    wg_np,
+                    bg_np,
+                    xm_np,
+                    xs_np,
+                    str(self.encoder.weight.dtype).replace("torch.", ""),
+                    str(self.encoder.weight.device),
+                    bool(self.training),
+                ),
+            )
+
+    mod = _UniversalHybridTorchModule()
+    mod.train(bool(training))
+    return mod
+
+
 __all__ = [
     "UnifiedHybridLayer",
     "TorchQuantumLayer",
     "jax_quantum_apply",
     "FlaxQuantumLayer",
+    "UniversalHybridConfig",
+    "UniversalHybridQuantumAI",
 ]

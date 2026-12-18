@@ -9,6 +9,7 @@ import ast as _py_ast
 import hashlib
 import math
 import re
+import threading
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -120,18 +121,23 @@ class ProgramConversion:
         }
 
 
+_CACHE_LOCK = threading.RLock()
+
+
 def _cache_get(cache, key):
-    value = cache.get(key)
-    if value is not None:
-        cache.move_to_end(key)
-    return value
+    with _CACHE_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
 
 
 def _cache_put(cache, key, value, maxsize):
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > maxsize:
-        cache.popitem(last=False)
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
 
 
 def _format_qasm3_angle(value, parameter_type):

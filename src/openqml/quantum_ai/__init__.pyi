@@ -166,6 +166,9 @@ from .fpaa_causal import fpaa_direct_collapse as fpaa_direct_collapse
 from .fpaa_causal import fpaa_phase_angles as fpaa_phase_angles
 from .fracton_subsystem_memory import FractonMemoryReport as FractonMemoryReport
 from .fracton_subsystem_memory import FractonSubsystemMemoryEngine as FractonSubsystemMemoryEngine
+from .full_quantum_ai import FullQuantumAI as FullQuantumAI
+from .full_quantum_ai import FullQuantumAIConfig as FullQuantumAIConfig
+from .full_quantum_ai import FullQuantumAnswer as FullQuantumAnswer
 from .genesis_autopoietic_core import BuresWassersteinEngine as BuresWassersteinEngine
 from .genesis_autopoietic_core import ChoiSupermap as ChoiSupermap
 from .genesis_autopoietic_core import EvolutionReport as EvolutionReport

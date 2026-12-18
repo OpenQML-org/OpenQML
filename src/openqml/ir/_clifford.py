@@ -195,11 +195,18 @@ def sample_clifford_circuit(
     if isinstance(shots, bool) or not isinstance(shots, Integral) or int(shots) <= 0:
         raise ValueError(f"shots must be a positive integer, got {shots!r}.")
     n = int(circuit.num_qubits)
-    mq = (
-        np.arange(n, dtype=np.int32)
-        if measure_qubits is None
-        else np.asarray(measure_qubits, dtype=np.int32)
-    )
+    if measure_qubits is None:
+        clbit_to_qubit: dict[int, int] = {}
+        for op in circuit.operations:
+            if op.name.lower() == "measure" and op.qubits:
+                c_idx = int(op.clbits[0]) if op.clbits else len(clbit_to_qubit)
+                clbit_to_qubit[c_idx] = int(op.qubits[0])
+        if clbit_to_qubit:
+            mq = np.array([clbit_to_qubit[c] for c in sorted(clbit_to_qubit)], dtype=np.int32)
+        else:
+            mq = np.arange(n, dtype=np.int32)
+    else:
+        mq = np.asarray(measure_qubits, dtype=np.int32)
     if mq.ndim != 1 or not np.all((mq >= 0) & (mq < n)):
         raise ValueError(
             f"measure_qubits must be a 1D sequence of qubit indices in [0, {n}), "

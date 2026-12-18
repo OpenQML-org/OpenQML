@@ -582,7 +582,9 @@ class VariationalQITE:
         self.circuit = circuit
         self.observable = observable
         self.parameters = (
-            tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+            tuple(circuit.parameters)
+            if parameters is None
+            else tuple(p.name if hasattr(p, "name") else str(p) for p in parameters)
         )
         if not self.parameters:
             raise ValidationError("VariationalQITE requires at least one free parameter.")
@@ -990,7 +992,9 @@ class QuantumThermalizer:
         self.hamiltonian = hamiltonian
         self.beta = float(beta)
         self.parameters = (
-            tuple(circuit.parameters) if parameters is None else tuple(str(p) for p in parameters)
+            tuple(circuit.parameters)
+            if parameters is None
+            else tuple(p.name if hasattr(p, "name") else str(p) for p in parameters)
         )
         if not self.parameters:
             raise ValidationError(
@@ -1271,7 +1275,11 @@ class VariationalQuantumDeflation:
 
         self.circuit = circuit
         self.hamiltonian = hamiltonian
-        self.parameters = tuple(parameters) if parameters is not None else tuple(circuit.parameters)
+        self.parameters = (
+            tuple(p.name if hasattr(p, "name") else p for p in parameters)
+            if parameters is not None
+            else tuple(circuit.parameters)
+        )
         if not self.parameters:
             raise ValidationError("VariationalQuantumDeflation requires a parameterized circuit.")
         self.num_states = n_states
@@ -1931,6 +1939,8 @@ class QuantumSingularValueTransformation:
             raise ValidationError("matrix must be a square 2D array of size >= 2.")
         if not np.all(np.isfinite(a)):
             raise ValidationError("matrix must contain only finite values.")
+        if not np.allclose(a, a.conj().T, atol=1e-10):
+            raise ValidationError("Block encoding requires a Hermitian matrix.")
         a = 0.5 * (a + a.conj().T)
         evals, evecs = np.linalg.eigh(a)
         if float(np.max(np.abs(evals))) > 1.0 + 1e-9:
@@ -1962,9 +1972,11 @@ class QuantumSingularValueTransformation:
             raise ValidationError(
                 f"state length ({sv.shape[0]}) must match matrix dimension ({d})."
             )
+        if not np.all(np.isfinite(sv)):
+            raise ValidationError("state must contain only finite values.")
         phi = np.asarray(phases, dtype=np.float64).reshape(-1)
-        if phi.size < 2:
-            raise ValidationError("phases must have length >= 2.")
+        if phi.size < 2 or not np.all(np.isfinite(phi)):
+            raise ValidationError("phases must have length >= 2 and contain only finite values.")
 
         u_a = self.block_encoding(a)
         # Build full (n+1)-qubit QSVT unitary U_QSVT = Pi(phi_0) U_A Pi(phi_1) ... U_A Pi(phi_k)
@@ -2448,7 +2460,12 @@ class QuantumHamiltonianLearning:
                     dtype=np.float64,
                 )
             else:
-                true_vec = np.asarray(true_coefficients, dtype=np.float64).reshape(-1)
+                raw_true = np.asarray(true_coefficients).reshape(-1)
+                if np.iscomplexobj(raw_true) and np.any(np.abs(np.imag(raw_true)) > 0.0):
+                    raise ValidationError(
+                        "true_coefficients must be real-valued for a Hermitian Hamiltonian."
+                    )
+                true_vec = np.asarray(np.real(raw_true), dtype=np.float64)
                 if true_vec.size != len(self.pauli_basis):
                     raise ValidationError("true_coefficients length must match pauli_basis.")
 

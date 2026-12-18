@@ -396,14 +396,21 @@ class MPSBornMachine:
         self,
         num_qubits: int,
         *,
-        bond_dim: int = 8,
+        bond_dim: int | None = None,
         max_bond_dim: int = 16,
         cutoff: float = 1e-10,
         seed: int = 0,
     ) -> None:
         self.num_qubits = integer(num_qubits, "num_qubits", 2)
-        self.bond_dim = integer(bond_dim, "bond_dim", 1)
         self.max_bond_dim = integer(max_bond_dim, "max_bond_dim", 1)
+        if bond_dim is None:
+            self.bond_dim = min(8, self.max_bond_dim)
+        else:
+            self.bond_dim = integer(bond_dim, "bond_dim", 1)
+            if self.bond_dim > self.max_bond_dim:
+                raise ValidationError(
+                    f"bond_dim ({self.bond_dim}) cannot exceed max_bond_dim ({self.max_bond_dim})."
+                )
         if (
             isinstance(cutoff, (bool, np.bool_))
             or not isinstance(cutoff, (int, float, np.number))

@@ -156,6 +156,8 @@ class QuantumEquilibriumPropTrainer:
         symmetric: bool = True,
     ) -> QEPStepResult:
         """Compute exact all-parameter gradient via free + weakly nudged equilibrium states."""
+        if not np.isfinite(beta) or beta <= 0.0:
+            raise ValueError("beta must be finite and > 0.")
         x_arr = np.asarray(x, dtype=np.float64)
         y_tgt = np.asarray(y_target, dtype=np.float64)
 

@@ -66,6 +66,8 @@ def quantum_agm_revise(
 ) -> QuantumAGMResult:
     """Resolve contradictory or consistent quantum observations via AGM contraction + revision."""
     weights = np.asarray(entrenchment_weights, dtype=np.float64)
+    if np.any(~np.isfinite(weights)) or np.any(weights < 0.0):
+        raise ValueError("entrenchment_weights must be finite and non-negative.")
     overlap = float(np.real(np.trace(pi_obs @ rho)))
     contradictory = overlap <= tol
     gamma = rho.copy()
@@ -74,6 +76,8 @@ def quantum_agm_revise(
             gamma = _single_qubit_depolarize(gamma, q, n_qubits, float(eps ** weights[q]))
         gamma = 0.5 * (gamma + gamma.conj().T)
 
+    if float(np.real(np.trace(pi_obs))) <= 1e-15:
+        raise ValueError("pi_obs must be a non-zero projector.")
     if mode == "bures_luders":
         num = pi_obs @ gamma @ pi_obs
         denom = float(np.real(np.trace(num)))
@@ -82,12 +86,24 @@ def quantum_agm_revise(
             gamma = (1.0 - 1e-6) * gamma + 1e-6 * np.eye(dim, dtype=np.complex128) / dim
             num = pi_obs @ gamma @ pi_obs
             denom = float(np.real(np.trace(num)))
+        if not np.isfinite(denom) or denom <= 0.0:
+            raise ValueError("Unsatisfiable projector pi_obs for AGM belief revision.")
         revised = num / denom
     elif mode == "petz":
         vals, vecs = la.eigh(0.5 * (gamma + gamma.conj().T))
         sqrt_g = (vecs * np.sqrt(np.clip(np.real(vals), 0.0, None))) @ vecs.conj().T
         num = sqrt_g @ pi_obs @ sqrt_g
-        revised = num / float(np.real(np.trace(num)))
+        denom = float(np.real(np.trace(num)))
+        if not np.isfinite(denom) or denom <= 1e-15:
+            dim = rho.shape[0]
+            gamma = (1.0 - 1e-6) * gamma + 1e-6 * np.eye(dim, dtype=np.complex128) / dim
+            vals, vecs = la.eigh(0.5 * (gamma + gamma.conj().T))
+            sqrt_g = (vecs * np.sqrt(np.clip(np.real(vals), 0.0, None))) @ vecs.conj().T
+            num = sqrt_g @ pi_obs @ sqrt_g
+            denom = float(np.real(np.trace(num)))
+        if not np.isfinite(denom) or denom <= 0.0:
+            raise ValueError("Unsatisfiable projector pi_obs for Petz AGM belief revision.")
+        revised = num / denom
     else:
         raise ValueError(f"Unknown AGM revision mode: {mode!r}")
 
@@ -105,6 +121,8 @@ def quantum_agm_revise(
 
 def quantum_forall_projector(projectors: list[np.ndarray], *, tol: float = 1e-10) -> np.ndarray:
     """Exact universal quantifier ∀x P(x) = Proj(ker(sum_x (I - P_x)))."""
+    if not projectors:
+        raise ValueError("projectors must be non-empty.")
     d = projectors[0].shape[0]
     eye = np.eye(d, dtype=np.complex128)
     s_mat = sum((eye - p for p in projectors), np.zeros((d, d), dtype=np.complex128))
@@ -115,6 +133,8 @@ def quantum_forall_projector(projectors: list[np.ndarray], *, tol: float = 1e-10
 
 def quantum_exists_projector(projectors: list[np.ndarray], *, tol: float = 1e-10) -> np.ndarray:
     """Exact existential quantifier ∃x P(x) = Proj(Ran(sum_x P_x))."""
+    if not projectors:
+        raise ValueError("projectors must be non-empty.")
     d = projectors[0].shape[0]
     s_mat = sum(projectors, np.zeros((d, d), dtype=np.complex128))
     vals, vecs = la.eigh(0.5 * (s_mat + s_mat.conj().T))
@@ -190,59 +210,63 @@ def quantum_abductive_synthesis(
     """Infer minimum-complexity explanatory hypothesis via Quantum Mirror Descent."""
     dim = 2**n_qubits
     basis = _pauli_basis(n_qubits)
+    non_id = [(p_op, w) for p_op, w in basis if w != 0]
+    p_flat = np.ascontiguousarray(
+        np.stack([p_op for p_op, _ in non_id], axis=0).reshape(len(non_id), dim * dim)
+    )
+    w_vec = np.array([w for _, w in non_id], dtype=np.float64)
     e_adj_pi = sum(K.conj().T @ pi_obs @ K for K in kraus_ops)
     e_adj_pi = 0.5 * (e_adj_pi + e_adj_pi.conj().T)
+    eye_d = np.eye(dim, dtype=np.complex128)
+    inv_ln2 = 1.0 / np.log(2.0)
 
-    best_rho = np.eye(dim, dtype=np.complex128) / dim
+    best_rho = eye_d / dim
     best_obj = np.inf
     for seed in range(restarts):
         rng = np.random.default_rng(100 + seed)
         a_mat = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))
-        rho = (a_mat @ a_mat.conj().T) / np.trace(a_mat @ a_mat.conj().T)
+        rho = a_mat @ a_mat.conj().T
+        rho /= np.trace(rho)
+        vals, vecs = la.eigh(0.5 * (rho + rho.conj().T))
+        vals_pos = np.real(vals)
 
         for step in range(steps):
-            lik = max(float(np.real(np.trace(e_adj_pi @ rho))), 1e-12)
-            s_val = _vn_entropy_bits(rho)
-            num, den, cs = 0.0, delta, []
-            for p_op, w in basis:
-                if w == 0:
-                    continue
-                c = float(np.real(np.trace(p_op @ rho)))
-                cs.append((p_op, w, c))
-                num += w * c * c
-                den += c * c
+            lik = max(float(np.real(np.einsum("ij,ji->", e_adj_pi, rho))), 1e-12)
+            mask = vals_pos > 1e-12
+            s_val = float(-np.sum(vals_pos[mask] * np.log2(vals_pos[mask])))
+            c_vec = np.real(p_flat @ rho.T.ravel())
+            c_sq = c_vec * c_vec
+            num = float(np.dot(w_vec, c_sq))
+            den = float(delta + np.sum(c_sq))
             w_val = num / den
             obj = -beta_lik * np.log(lik) + lambda_s * s_val + lambda_p * w_val
             if obj < best_obj:
                 best_obj, best_rho = obj, rho.copy()
 
             grad_lik = -beta_lik * e_adj_pi / lik
-            vals, vecs = la.eigh(0.5 * (rho + rho.conj().T))
-            log_rho = (vecs * np.log(np.clip(np.real(vals), 1e-12, 1.0))) @ vecs.conj().T
-            grad_s = -(log_rho + np.eye(dim, dtype=np.complex128)) / np.log(2.0)
-            grad_p = sum(
-                ((2.0 * c * (w * den - num) / (den * den)) * p_op for p_op, w, c in cs),
-                np.zeros((dim, dim), dtype=np.complex128),
-            )
+            log_rho = (vecs * np.log(np.clip(vals_pos, 1e-12, 1.0))) @ vecs.conj().T
+            grad_s = -(log_rho + eye_d) * inv_ln2
+            coeffs_p = (2.0 * c_vec * (w_vec * den - num)) / (den * den)
+            grad_p = (coeffs_p @ p_flat).reshape(dim, dim)
             grad = grad_lik + lambda_s * grad_s + lambda_p * grad_p
             grad = 0.5 * (grad + grad.conj().T)
             exponent = log_rho - (lr / (1.0 + 0.005 * step)) * grad
             ev, evec = la.eigh(0.5 * (exponent + exponent.conj().T))
-            exp_m = (evec * np.exp(np.real(ev) - np.max(np.real(ev)))) @ evec.conj().T
-            rho = exp_m / np.trace(exp_m)
+            exp_w = np.exp(np.real(ev) - np.max(np.real(ev)))
+            probs = exp_w / float(np.sum(exp_w))
+            rho = (evec * probs) @ evec.conj().T
+            vals_pos = probs
+            vecs = evec
 
-    num_f, den_f = 0.0, delta
-    for p_op, w in basis:
-        if w == 0:
-            continue
-        c = float(np.real(np.trace(p_op @ best_rho)))
-        num_f += w * c * c
-        den_f += c * c
+    c_final = np.real(p_flat @ best_rho.T.ravel())
+    c_final_sq = c_final * c_final
+    num_f = float(np.dot(w_vec, c_final_sq))
+    den_f = float(delta + np.sum(c_final_sq))
 
     return QuantumAbductionResult(
         hypothesis_state=best_rho,
         objective=float(best_obj),
-        likelihood=float(np.real(np.trace(e_adj_pi @ best_rho))),
+        likelihood=float(np.real(np.einsum("ij,ji->", e_adj_pi, best_rho))),
         entropy_bits=_vn_entropy_bits(best_rho),
         avg_pauli_weight=float(num_f / den_f),
     )

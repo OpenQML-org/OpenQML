@@ -114,6 +114,7 @@ class CrossFrameworkQNode:
 
         if mitigation != "none" and executor is None:
             raise ValidationError("executor is required when mitigation is enabled.")
+        has_shots = self.backend_kwargs.get("shots") is not None
         if diff_method == "auto":
             self.diff_method: Literal["adjoint", "parameter_shift"] = (
                 "adjoint"
@@ -121,16 +122,21 @@ class CrossFrameworkQNode:
                     backend == "statevector"
                     and mitigation == "none"
                     and not self.circuit.has_effects
+                    and not has_shots
                 )
                 else "parameter_shift"
             )
         else:
-            if diff_method == "adjoint" and (backend != "statevector" or mitigation != "none"):
+            if diff_method == "adjoint" and (
+                backend != "statevector" or mitigation != "none" or has_shots
+            ):
                 raise ValidationError(
-                    "diff_method='adjoint' requires backend='statevector' and mitigation='none'."
+                    "diff_method='adjoint' requires backend='statevector', mitigation='none', "
+                    "and no finite shots in backend_kwargs."
                 )
             self.diff_method = diff_method
 
+        self._cached_adjoint_plan = None
         self._sparse_plan = None
         if (
             backend == "statevector"
@@ -163,13 +169,15 @@ class CrossFrameworkQNode:
         )
 
     def _adjoint_plan(self):
-        return AdjointPlan(
-            self.circuit,
-            self.observables,
-            self.param_names,
-            max_qubits=self.backend_kwargs.get("max_qubits"),
-            max_memory_mb=self.backend_kwargs.get("max_memory_mb", 256),
-        )
+        if self._cached_adjoint_plan is None:
+            self._cached_adjoint_plan = AdjointPlan(
+                self.circuit,
+                self.observables,
+                self.param_names,
+                max_qubits=self.backend_kwargs.get("max_qubits"),
+                max_memory_mb=self.backend_kwargs.get("max_memory_mb", 256),
+            )
+        return self._cached_adjoint_plan
 
     @property
     def n_params(self) -> int:
@@ -259,6 +267,16 @@ class CrossFrameworkQNode:
             )
         batch_shape = arr.shape[:-1]
         flat = arr.reshape(-1, self.n_params)
+        if (
+            self.backend == "statevector"
+            and self.mitigation == "none"
+            and not self.backend_kwargs
+            and not self.circuit.has_effects
+        ):
+            plan = self._adjoint_plan()
+            columns = {name: flat[:, i] for i, name in enumerate(self.param_names)}
+            out = np.asarray(plan.expectations(columns, batch_size=flat.shape[0]), dtype=np.float64)
+            return out.reshape(batch_shape + (self.n_outputs,))
         out = np.empty((flat.shape[0], self.n_outputs), dtype=np.float64)
         for i in range(flat.shape[0]):
             out[i] = self._eval_single(flat[i])
@@ -536,38 +554,8 @@ class CrossFrameworkQNode:
         return _get_torch_qnode_function().apply(theta, qnode)
 
     def as_torch_module(self, init_params: Sequence[float] | None = None):
-        """Return a trainable torch.nn.Module wrapping this CrossFrameworkQNode."""
-        import torch
-        import torch.nn as nn
-
-        qnode = self
-
-        class _CrossFrameworkTorchModule(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                if init_params is None:
-                    init = np.zeros(qnode.n_params, dtype=np.float64)
-                else:
-                    raw_val = (
-                        init_params.detach().to(device="cpu", dtype=torch.float64).numpy()
-                        if isinstance(init_params, torch.Tensor)
-                        else init_params
-                    )
-                    init = _as_real_numpy(raw_val, "init_params")
-                    if init.shape != (qnode.n_params,):
-                        raise ValidationError(
-                            f"Expected init_params with shape ({qnode.n_params},), "
-                            f"got shape {init.shape}."
-                        )
-                    if not np.all(np.isfinite(init)):
-                        raise ValidationError("init_params must contain finite real values.")
-                self.theta = nn.Parameter(torch.tensor(init, dtype=torch.float64))
-
-            def forward(self, x: torch.Tensor | None = None) -> torch.Tensor:
-                params = self.theta if x is None else (self.theta + x)
-                return qnode.torch_apply(params)
-
-        return _CrossFrameworkTorchModule()
+        """Return a picklable, trainable torch.nn.Module wrapping this CrossFrameworkQNode."""
+        return _reconstruct_cross_framework_torch_module(self, init_params)
 
     def as_jax_fn(self) -> Callable:
         """Return a native JAX/XLA differentiable function compatible with jax.jit, grad, vmap,
@@ -665,3 +653,83 @@ class CrossFrameworkQNode:
 
 
 __all__ = ["CrossFrameworkQNode"]
+
+
+def _resolve_restore_device(torch_mod: Any, device_str: str | None) -> Any:
+    if not device_str or device_str == "cpu":
+        return None
+    try:
+        dev = torch_mod.device(device_str)
+    except Exception:
+        return None
+    if dev.type == "cuda" and not torch_mod.cuda.is_available():
+        return None
+    if dev.type == "mps":
+        mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None)
+        if mps_backend is None or not mps_backend.is_available():
+            return None
+    return dev
+
+
+def _reconstruct_cross_framework_torch_module(
+    qnode: CrossFrameworkQNode,
+    init_params: Sequence[float] | None = None,
+    dtype_name: str | None = None,
+    device_str: str | None = None,
+    requires_grad: bool = True,
+    training: bool = True,
+):
+    import torch
+    import torch.nn as nn
+
+    if init_params is None:
+        init = np.zeros(qnode.n_params, dtype=np.float64)
+    else:
+        raw_val = (
+            init_params.detach().to(device="cpu", dtype=torch.float64).numpy()
+            if isinstance(init_params, torch.Tensor)
+            else init_params
+        )
+        init = _as_real_numpy(raw_val, "init_params")
+        if init.shape != (qnode.n_params,):
+            raise ValidationError(
+                f"Expected init_params with shape ({qnode.n_params},), got shape {init.shape}."
+            )
+        if not np.all(np.isfinite(init)):
+            raise ValidationError("init_params must contain finite real values.")
+
+    target_dtype = getattr(torch, dtype_name, torch.float64) if dtype_name else torch.float64
+    target_device = _resolve_restore_device(torch, device_str)
+
+    class _CrossFrameworkTorchModule(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._qnode = qnode
+            self.theta = nn.Parameter(
+                torch.tensor(init, dtype=target_dtype, device=target_device),
+                requires_grad=bool(requires_grad),
+            )
+
+        def forward(self, x: torch.Tensor | None = None) -> torch.Tensor:
+            params = self.theta if x is None else (self.theta + x)
+            return self._qnode.torch_apply(params)
+
+        def __reduce__(self):
+            th_np = self.theta.detach().to(device="cpu", dtype=torch.float64).numpy().copy()
+            dt_name = str(self.theta.dtype).replace("torch.", "")
+            dev_str = str(self.theta.device)
+            return (
+                _reconstruct_cross_framework_torch_module,
+                (
+                    self._qnode,
+                    th_np,
+                    dt_name,
+                    dev_str,
+                    bool(self.theta.requires_grad),
+                    bool(self.training),
+                ),
+            )
+
+    mod = _CrossFrameworkTorchModule()
+    mod.train(bool(training))
+    return mod

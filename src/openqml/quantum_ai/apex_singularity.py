@@ -139,11 +139,12 @@ def compress_density_nystrom(
     trace_deficit = max(0.0, 1.0 - captured_mass)
     probs = lam_r / max(captured_mass, 1e-15)
     iso_floor = (trace_deficit / d) if mode == "isotropic" else 0.0
+    fid_lb = (captured_mass * captured_mass) if mode == "isotropic" else captured_mass
     return LowRankDensityFactor(
         u_mat=u_r,
         probs=probs,
         trace_deficit=trace_deficit,
-        fidelity_lower_bound=captured_mass,
+        fidelity_lower_bound=fid_lb,
         isotropic_floor=iso_floor,
     )
 

@@ -111,9 +111,13 @@ class HatanoNelsonInferenceChain:
         if disorder_potential is None:
             self.disorder = np.zeros(self.num_steps, dtype=np.float64)
         else:
-            self.disorder = np.asarray(disorder_potential, dtype=np.float64).ravel()[
-                : self.num_steps
-            ]
+            arr_d = np.asarray(disorder_potential, dtype=np.float64).ravel()
+            if arr_d.size < self.num_steps:
+                raise ValueError(
+                    f"disorder_potential must have length >= num_steps "
+                    f"({self.num_steps}), got {arr_d.size}."
+                )
+            self.disorder = arr_d[: self.num_steps]
         self.boundary_feedback = float(boundary_feedback)
 
     def build_hamiltonian(self) -> np.ndarray:
@@ -134,7 +138,11 @@ class HatanoNelsonInferenceChain:
 
     def greens_function(self, omega: complex = 0.0) -> np.ndarray:
         h = self.build_hamiltonian()
-        return np.linalg.inv(complex(omega) * np.eye(self.num_steps, dtype=np.complex128) - h)
+        mat = complex(omega) * np.eye(self.num_steps, dtype=np.complex128) - h
+        try:
+            return np.linalg.inv(mat)
+        except np.linalg.LinAlgError:
+            return np.linalg.pinv(mat)
 
     def propagate_inference(
         self, premise_vector: np.ndarray, omega: complex = 0.0
@@ -325,8 +333,8 @@ class NonHermitianReasoningEngine:
         ref = np.asarray(axiom_reference_vector, dtype=np.complex128).ravel()
         ref = ref / max(float(np.linalg.norm(ref)), 1e-15)
         # Signed anomaly amplitude from real inner-product discrepancy at the conclusion boundary
-        overlap = float(np.real(np.vdot(ref, out_state)))
-        eps = float(np.clip(1.0 - abs(overlap), 0.0, 1.0)) * (1.0 if overlap >= 0.0 else -1.0)
+        fidelity = float(abs(np.vdot(ref, out_state)))
+        eps = float(np.clip(1.0 - fidelity, 0.0, 1.0))
         ep_res = self.sensor.detect(eps)
         return out_state, diag, ep_res
 

@@ -54,7 +54,8 @@ class PetzBayesianRetrodictionEngine:
         evals, evecs = np.linalg.eigh(m_h)
         evals_pos = np.maximum(evals, 0.0)
         sqrt_m = (evecs * np.sqrt(evals_pos)) @ evecs.conj().T
-        inv_sqrt_evals = np.where(evals_pos > tol, 1.0 / np.sqrt(evals_pos), 0.0)
+        safe_evals = np.where(evals_pos > tol, evals_pos, 1.0)
+        inv_sqrt_evals = np.where(evals_pos > tol, 1.0 / np.sqrt(safe_evals), 0.0)
         inv_sqrt_m = (evecs * inv_sqrt_evals) @ evecs.conj().T
         return sqrt_m, inv_sqrt_m
 
@@ -70,16 +71,32 @@ class PetzBayesianRetrodictionEngine:
         sqrt_sig, _ = self.herm_sqrt_inv(sigma)
         n_sig = self.apply_channel(sigma, kraus_ops)
         _, inv_sqrt_nsig = self.herm_sqrt_inv(n_sig)
-        return [sqrt_sig @ k.conj().T @ inv_sqrt_nsig for k in kraus_ops]
+        r_ops = [sqrt_sig @ k.conj().T @ inv_sqrt_nsig for k in kraus_ops]
+        d_out = n_sig.shape[0]
+        gram = sum((r.conj().T @ r for r in r_ops), np.zeros((d_out, d_out), dtype=np.complex128))
+        rem = 0.5 * (
+            (np.eye(d_out, dtype=np.complex128) - gram)
+            + (np.eye(d_out, dtype=np.complex128) - gram).conj().T
+        )
+        e_rem, v_rem = np.linalg.eigh(rem)
+        pos_rem = np.where(e_rem > 1e-12)[0]
+        if len(pos_rem) > 0:
+            sig_h = 0.5 * (sigma + sigma.conj().T)
+            e_sig, v_sig = np.linalg.eigh(sig_h)
+            pos_sig = np.where(e_sig > 1e-15)[0]
+            sig_weights = e_sig[pos_sig] / max(float(np.sum(e_sig[pos_sig])), 1e-15)
+            for idx_s, w_s in zip(pos_sig, sig_weights, strict=False):
+                ket_s = v_sig[:, idx_s]
+                for idx_r in pos_rem:
+                    bra_r = v_rem[:, idx_r].conj()
+                    r_ops.append(np.sqrt(w_s * float(e_rem[idx_r])) * np.outer(ket_s, bra_r))
+        return r_ops
 
     def petz_recovery(
         self, y_state: np.ndarray, sigma: np.ndarray, kraus_ops: list[np.ndarray]
     ) -> np.ndarray:
-        sqrt_sig, _ = self.herm_sqrt_inv(sigma)
-        n_sig = self.apply_channel(sigma, kraus_ops)
-        _, inv_sqrt_nsig = self.herm_sqrt_inv(n_sig)
-        inner = inv_sqrt_nsig @ y_state @ inv_sqrt_nsig
-        return sqrt_sig @ self.apply_adjoint(inner, kraus_ops) @ sqrt_sig
+        r_ops = self.petz_kraus_ops(sigma, kraus_ops)
+        return self.apply_channel(y_state, r_ops)
 
     @staticmethod
     def quantum_relative_entropy(rho: np.ndarray, sigma: np.ndarray, tol: float = 1e-15) -> float:
@@ -87,9 +104,20 @@ class PetzBayesianRetrodictionEngine:
         sig_h = 0.5 * (sigma + sigma.conj().T)
         e_r, v_r = np.linalg.eigh(rho_h)
         e_s, v_s = np.linalg.eigh(sig_h)
-        log_r = (v_r * np.where(e_r > tol, np.log(np.maximum(e_r, tol)), 0.0)) @ v_r.conj().T
-        log_s = (v_s * np.where(e_s > tol, np.log(np.maximum(e_s, tol)), 0.0)) @ v_s.conj().T
-        return float(np.real(np.trace(rho_h @ (log_r - log_s))))
+        pos_r = e_r > tol
+        if not np.any(pos_r):
+            return 0.0
+        r_pos = e_r[pos_r]
+        overlap_sq = np.abs(v_r[:, pos_r].conj().T @ v_s) ** 2
+        null_s = e_s <= tol
+        if np.any(null_s) and float(np.dot(r_pos, np.sum(overlap_sq[:, null_s], axis=1))) > max(
+            tol, 1e-12
+        ):
+            return float("inf")
+        pos_s = ~null_s
+        s_term = float(np.sum(r_pos * np.log(r_pos)))
+        cross = float(np.dot(r_pos, overlap_sq[:, pos_s] @ np.log(e_s[pos_s])))
+        return float(max(0.0, s_term - cross))
 
     def uhlmann_fidelity(self, rho: np.ndarray, tau: np.ndarray) -> float:
         sqrt_rho, _ = self.herm_sqrt_inv(rho)
@@ -109,6 +137,8 @@ class PetzBayesianRetrodictionEngine:
 
     def run_petz_retrodiction_audit(self, gamma: float = 0.35) -> PetzRecoveryResult:
         """Verify Petz CPTP, fixed point, DPI, JRSWW bound, & functorial Bayesian retrodiction."""
+        if not np.isfinite(gamma) or gamma < 0.0 or gamma > 1.0:
+            raise ValueError(f"gamma must be finite and in [0, 1]; got {gamma!r}.")
         k0 = np.array([[1.0, 0.0], [0.0, np.sqrt(1.0 - gamma)]], dtype=np.complex128)
         k1 = np.array([[0.0, np.sqrt(gamma)], [0.0, 0.0]], dtype=np.complex128)
         kraus_n = [k0, k1]
@@ -159,10 +189,14 @@ class PetzBayesianRetrodictionEngine:
         probs, post_comp, post_dir = [], [], []
         for e_y in (e0, e1):
             p_y = float(np.real(np.trace(e_y @ n_sigma)))
+            probs.append(max(0.0, p_y))
+            if p_y <= 1e-15:
+                post_comp.append(np.zeros_like(sigma))
+                post_dir.append(np.zeros_like(sigma))
+                continue
             tau_y = (sqrt_n_sig @ e_y @ sqrt_n_sig) / p_y
             rho_comp = self.petz_recovery(tau_y, sigma, kraus_n)
             rho_dir = (sqrt_sig @ self.apply_adjoint(e_y, kraus_n) @ sqrt_sig) / p_y
-            probs.append(p_y)
             post_comp.append(rho_comp)
             post_dir.append(rho_dir)
 

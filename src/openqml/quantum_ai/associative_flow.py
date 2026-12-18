@@ -46,40 +46,125 @@ class QuantumEntangledDAM:
 
     def __init__(self, memories: np.ndarray, beta: float = 14.0, p_body: int = 4) -> None:
         mem = np.asarray(memories, dtype=np.complex128)
-        if mem.ndim != 2:
-            raise ValueError("memories must have shape (K, D).")
+        if mem.ndim != 2 or mem.shape[0] < 1 or mem.shape[1] < 1:
+            raise ValueError("memories must be a non-empty 2D array with shape (K, D).")
+        if not np.all(np.isfinite(mem)):
+            raise ValueError("memories must contain finite values.")
         norms = np.linalg.norm(mem, axis=1, keepdims=True)
-        self.memories = mem / np.clip(norms, 1e-12, None)
+        if np.any(norms <= 1e-15):
+            raise ValueError("memories must have strictly positive norm.")
+        self.memories = mem / norms
         self.num_memories, self.dim = self.memories.shape
         self.beta = float(beta)
         self.p_body = int(p_body)
+        # Cached (K, K) memory Gram matrix <psi_mu | psi_nu> for universal O(K^3 + K*D) reduction
+        self._gram = self.memories.conj() @ self.memories.T
+        self._is_orthonormal = bool(
+            np.allclose(self._gram, np.eye(self.num_memories, dtype=np.complex128), atol=1e-12)
+        )
 
     def projector_hamiltonian(self) -> np.ndarray:
         """Exact projector-sum Hamiltonian H = -sum_mu |psi_mu><psi_mu|."""
-        return -(self.memories.conj().T @ self.memories)
+        return -(self.memories.T @ self.memories.conj())
 
     def single_shot_retrieve(self, query: np.ndarray) -> AssociativeRetrievalResult:
-        """Single-shot p-body dense associative retrieval with phase-coherent reconstruction."""
+        """Single-shot p-body dense associative retrieval via pure-quantum Gibbs projection."""
+        return self.quantum_gibbs_retrieve(query)
+
+    def quantum_gibbs_retrieve(
+        self,
+        query: np.ndarray,
+        *,
+        inverse_temperature: float | None = None,
+        p_body: int | None = None,
+    ) -> AssociativeRetrievalResult:
+        """Pure-quantum p-body imaginary-time Gibbs projector retrieval (zero classical softmax).
+
+        Evolves |query> coherently under exp(-beta * H_eff(|query>) / 2) where
+        H_eff(|q>) = -sum_mu |<psi_mu|q>|^(p-2) |psi_mu><psi_mu|.
+        Automatically executes in exact O(min(K, D)^3 + K*D) time via Gram-subspace
+        spectral duality without forming the D x D Hamiltonian whenever K < D.
+        """
+        beta_eff = self.beta if inverse_temperature is None else float(inverse_temperature)
+        if not np.isfinite(beta_eff) or beta_eff < 0.0:
+            raise ValueError("inverse_temperature must be a finite non-negative float.")
+        p_eff = self.p_body if p_body is None else int(p_body)
+        if p_eff < 2:
+            raise ValueError("p_body must be an integer >= 2.")
         q = np.asarray(query, dtype=np.complex128).reshape(-1)
-        q = q / max(float(np.linalg.norm(q)), 1e-12)
+        if q.size != self.dim:
+            raise ValueError(f"query length {q.size} does not match memory dimension {self.dim}.")
+        if not np.all(np.isfinite(q)):
+            raise ValueError("query state must contain only finite entries.")
+        q_norm = float(np.linalg.norm(q))
+        if not np.isfinite(q_norm) or q_norm <= 1e-15:
+            raise ValueError("query state must have finite non-zero norm.")
+        q = q / q_norm
 
-        overlaps = self.memories.conj() @ q  # <psi_mu | q>
-        fidelities = np.abs(overlaps) ** 2
-        logits = self.beta * (fidelities ** (self.p_body / 2.0))
-        logits = logits - float(np.max(logits))
-        weights = np.exp(logits)
-        weights /= float(np.sum(weights))
+        raw_overlaps = self.memories.conj() @ q
+        if p_eff == 2:
+            couplings = np.ones(self.num_memories, dtype=np.float64)
+        else:
+            couplings = np.abs(raw_overlaps) ** (p_eff - 2)
 
-        phases = np.exp(1j * np.angle(overlaps))
-        reconstructed = (weights * phases) @ self.memories
-        reconstructed = reconstructed / max(float(np.linalg.norm(reconstructed)), 1e-12)
+        if self._is_orthonormal:
+            e_min = -float(np.max(couplings))
+            damp_mem = np.exp(-0.5 * beta_eff * (-couplings - e_min))
+            damp_perp = float(np.exp(-0.5 * beta_eff * (0.0 - e_min)))
+            evolved = damp_perp * q + ((damp_mem - damp_perp) * raw_overlaps) @ self.memories
+        elif self.num_memories < self.dim:
+            # Exact O(K^3 + K*D) Gram-subspace spectral duality:
+            # H_eff = -B^T B^* with B = diag(sqrt(w)) M; non-zero spectrum of -B^T B^*
+            # equals -lambda(G_w) where G_w = diag(sqrt(w)) (M^* M^T) diag(sqrt(w)).
+            sqrt_w = np.sqrt(couplings)
+            g_w = (sqrt_w[:, None] * self._gram) * sqrt_w[None, :]
+            g_w = 0.5 * (g_w + g_w.conj().T)
+            lam, u_mat = np.linalg.eigh(g_w)
+            keep = lam > 1e-14
+            if not np.any(keep):
+                evolved = q.copy()
+            else:
+                lam_pos = lam[keep]
+                u_pos = u_mat[:, keep]
+                # Exact orthonormal eigenvectors of H_eff: V = B^T U_pos diag(lam_pos^{-1/2})
+                # For any |q>, <v_j | q> = lam_pos^{-1/2} (U_pos^dag (sqrt_w * raw_overlaps))
+                weighted_ov = sqrt_w * raw_overlaps
+                proj_sub = (u_pos.conj().T @ weighted_ov) / np.sqrt(lam_pos)
+                # Shift by ground-state eigenvalue E_min = -max(lam_pos)
+                e_min = -float(lam_pos[-1])
+                damp_sub = np.exp(-0.5 * beta_eff * (-lam_pos - e_min))
+                damp_perp = float(np.exp(-0.5 * beta_eff * (0.0 - e_min)))
 
-        h_proj = self.projector_hamiltonian()
-        energy = float(np.real(np.vdot(reconstructed, h_proj @ reconstructed)))
-        out_fidelities = np.abs(self.memories.conj() @ reconstructed) ** 2
+                # Combine subspace and orthogonal-complement parts without forming V explicitly
+                # q_perp = q - V proj_sub => damp_perp * q + V ((damp_sub - damp_perp) * proj_sub)
+                delta_coeff = ((damp_sub - damp_perp) * proj_sub) / np.sqrt(lam_pos)
+                mem_weights = sqrt_w * (u_pos @ delta_coeff)
+                evolved = damp_perp * q + (mem_weights @ self.memories)
+        else:
+            if p_eff == 2:
+                h_eff = self.projector_hamiltonian()
+            else:
+                weighted = self.memories * couplings[:, None]
+                h_eff = -(self.memories.T @ weighted.conj())
+            h_eff = 0.5 * (h_eff + h_eff.conj().T)
+            evals, evecs = np.linalg.eigh(h_eff)
+            shifted = evals - float(evals[0])
+            damp = np.exp(-0.5 * beta_eff * shifted)
+            coeffs = evecs.conj().T @ q
+            evolved = evecs @ (damp * coeffs)
+
+        ev_norm = float(np.linalg.norm(evolved))
+        if ev_norm <= 1e-15:
+            evolved = self.memories[int(np.argmax(np.abs(raw_overlaps)))].copy()
+        else:
+            evolved = evolved / ev_norm
+
+        out_overlaps = self.memories.conj() @ evolved
+        out_fidelities = np.abs(out_overlaps) ** 2
+        energy = -float(np.sum(out_fidelities))
         matched = int(np.argmax(out_fidelities))
         return AssociativeRetrievalResult(
-            retrieved_state=reconstructed,
+            retrieved_state=evolved,
             matched_index=matched,
             overlap_fidelities=out_fidelities,
             energy=energy,
@@ -93,24 +178,57 @@ class QuantumEntangledDAM:
         """
         if len(basin_projectors) != self.num_memories:
             raise ValueError("Number of basin projectors must match number of memories.")
+        herm_basins: list[np.ndarray] = []
+        total_gram = np.zeros((self.dim, self.dim), dtype=np.complex128)
+        for p_mu in basin_projectors:
+            p_c = np.asarray(p_mu, dtype=np.complex128)
+            p_herm = 0.5 * (p_c + p_c.conj().T)
+            e_p, v_p = np.linalg.eigh(p_herm)
+            e_p = np.maximum(e_p, 0.0)
+            p_psd = (v_p * e_p[None, :]) @ v_p.conj().T
+            p_psd = 0.5 * (p_psd + p_psd.conj().T)
+            herm_basins.append(p_psd)
+            total_gram += p_psd
+
+        total_gram = 0.5 * (total_gram + total_gram.conj().T)
+        g_evals, g_evecs = np.linalg.eigh(total_gram)
+        support_mask = g_evals > 1e-12
+        needs_pgm = bool(np.any(g_evals > 1.0 + 1e-10))
+
+        if needs_pgm:
+            inv_sqrt_vals = np.where(
+                support_mask, 1.0 / np.sqrt(np.where(support_mask, g_evals, 1.0)), 0.0
+            )
+            s_inv_sqrt = (g_evecs * inv_sqrt_vals[None, :]) @ g_evecs.conj().T
+            effects = [
+                0.5 * (s_inv_sqrt @ b @ s_inv_sqrt + (s_inv_sqrt @ b @ s_inv_sqrt).conj().T)
+                for b in herm_basins
+            ]
+            covered = (g_evecs[:, support_mask]) @ g_evecs[:, support_mask].conj().T
+        else:
+            effects = herm_basins
+            covered = total_gram
+
         kraus_ops: list[np.ndarray] = []
-        covered = np.zeros((self.dim, self.dim), dtype=np.complex128)
-        for mu, p_mu in enumerate(basin_projectors):
-            p_herm = 0.5 * (p_mu + p_mu.conj().T)
-            evals, evecs = np.linalg.eigh(p_herm)
-            basis = evecs[:, evals > 0.5]
-            psi_mu = self.memories[mu : mu + 1].T  # (D, 1)
-            for j in range(basis.shape[1]):
-                d_vec = basis[:, j : j + 1]
-                kraus_ops.append(psi_mu @ d_vec.conj().T)
-            covered += p_herm
+        for mu, eff in enumerate(effects):
+            evals, evecs = np.linalg.eigh(eff)
+            keep = evals > 1e-12
+            if np.any(keep):
+                psi_mu = self.memories[mu : mu + 1].T  # (D, 1)
+                scaled_vecs = evecs[:, keep] * np.sqrt(evals[keep])[None, :]
+                for j in range(scaled_vecs.shape[1]):
+                    d_vec = scaled_vecs[:, j : j + 1]
+                    kraus_ops.append(psi_mu @ d_vec.conj().T)
 
         rem = np.eye(self.dim, dtype=np.complex128) - covered
         rem = 0.5 * (rem + rem.conj().T)
-        evals, evecs = np.linalg.eigh(rem)
-        rem_basis = evecs[:, evals > 0.5]
-        if rem_basis.shape[1] > 0:
-            kraus_ops.append(rem_basis @ rem_basis.conj().T)
+        r_evals, r_evecs = np.linalg.eigh(rem)
+        r_keep = r_evals > 1e-12
+        if np.any(r_keep):
+            r_sqrt = (r_evecs[:, r_keep] * np.sqrt(r_evals[r_keep])[None, :]) @ r_evecs[
+                :, r_keep
+            ].conj().T
+            kraus_ops.append(r_sqrt)
         return kraus_ops
 
     @staticmethod

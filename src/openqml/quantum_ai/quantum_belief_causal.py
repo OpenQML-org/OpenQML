@@ -105,14 +105,23 @@ def run_loopy_quantum_bp(
                     ops[u], ops[v] = p1, p2
                     h_tot += coeff * _kron_list(ops)
 
-    rho_exact = expm(-beta * h_tot)
+    if not np.isfinite(beta) or beta <= 0.0:
+        raise ValueError("beta must be finite and > 0.")
+
+    def _shifted_boltzmann(mat: np.ndarray) -> tuple[np.ndarray, float]:
+        herm = 0.5 * (mat + mat.conj().T)
+        e_min = float(np.min(np.linalg.eigvalsh(herm)))
+        shifted = herm - e_min * np.eye(herm.shape[0], dtype=np.complex128)
+        return expm(-beta * shifted), e_min
+
+    rho_exact, e_tot_min = _shifted_boltzmann(h_tot)
     z_exact = float(np.real(np.trace(rho_exact)))
     rho_exact /= z_exact
-    f_exact = float(-np.log(z_exact) / beta)
+    f_exact = float(e_tot_min - np.log(z_exact) / beta)
     exact_marginals = [_partial_trace_multi(rho_exact, [v], [2] * n_nodes) for v in range(n_nodes)]
 
-    phi_nodes = [expm(-beta * hv) for hv in h_nodes]
-    psi_edges = [expm(-beta * huv) for huv in h_edges]
+    phi_nodes = [_shifted_boltzmann(hv)[0] for hv in h_nodes]
+    psi_edges = [_shifted_boltzmann(huv)[0] for huv in h_edges]
     adj: dict[int, list[tuple[int, int, bool]]] = {v: [] for v in range(n_nodes)}
     for idx, (u, v) in enumerate(edges):
         adj[u].append((v, idx, False))

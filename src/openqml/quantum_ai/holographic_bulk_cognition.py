@@ -49,14 +49,23 @@ def von_neumann_entropy(rho: ArrayC, tol: float = 1e-14) -> float:
 
 def quantum_relative_entropy(rho: ArrayC, sigma: ArrayC, tol: float = 1e-14) -> float:
     """Natural-log quantum relative entropy D(rho || sigma) = Tr[rho (ln rho - ln sigma)]."""
-    er, ur = np.linalg.eigh(_herm(rho))
+    rho_h = _herm(rho)
+    er, ur = np.linalg.eigh(rho_h)
     es, us = np.linalg.eigh(_herm(sigma))
     pos_r = er > tol
-    s_rho = float(-np.sum(er[pos_r] * np.log(er[pos_r])))
-    log_es = np.where(es > tol, np.log(np.maximum(es, tol)), 0.0)
-    log_sigma = (us * log_es) @ us.conj().T
-    cross = float(np.real(np.trace(_herm(rho) @ log_sigma)))
-    return float(max(0.0, -s_rho - cross))
+    if not np.any(pos_r):
+        return 0.0
+    r_pos = er[pos_r]
+    overlap_sq = np.abs(ur[:, pos_r].conj().T @ us) ** 2
+    null_s = es <= tol
+    if np.any(null_s) and float(np.dot(r_pos, np.sum(overlap_sq[:, null_s], axis=1))) > max(
+        tol, 1e-12
+    ):
+        return float("inf")
+    pos_s = ~null_s
+    s_term = float(np.sum(r_pos * np.log(r_pos)))
+    cross = float(np.dot(r_pos, overlap_sq[:, pos_s] @ np.log(es[pos_s])))
+    return float(max(0.0, s_term - cross))
 
 
 def matrix_power_psd(mat: ArrayC, power: complex, tol: float = 1e-12) -> ArrayC:
@@ -355,22 +364,65 @@ class QuantumExtremalSurfaceAnalyzer:
         rho_a = self.code.boundary_erasure_channel(rho_bulk, keep)
         s_exact = von_neumann_entropy(rho_a)
         s_bulk = von_neumann_entropy(rho_bulk)
-        log_chi = float(np.log(self.code.local_dim))
         n = self.code.n_bdy
-        k_size = len(keep)
-        # Candidate 1: bulk outside wedge (cut separates A from bulk) -> area = |A| * log(chi)
-        s_out = k_size * log_chi
-        # Candidate 2: bulk inside wedge (cut separates A_bar from bulk) -> area = |A_bar| *
-        # log(chi) + S_bulk
-        s_in = (n - k_size) * log_chi + s_bulk
+        keep_set = set(keep)
+        children: dict[int, list[tuple[int, float]]] = {}
+        max_node = 0
+        for u, v, d_edge in self.code._edges:
+            children.setdefault(u, []).append((v, float(np.log(d_edge))))
+            if u > max_node:
+                max_node = u
+            if v > max_node:
+                max_node = v
+        leaf_start = max_node - n + 1
+
+        def _tree_dp(
+            node: int,
+        ) -> tuple[
+            tuple[float, tuple[tuple[int, int], ...], tuple[int, ...]],
+            tuple[float, tuple[tuple[int, int], ...], tuple[int, ...]],
+        ]:
+            kids = children.get(node)
+            if not kids:
+                bdy_idx = node - leaf_start
+                if bdy_idx in keep_set:
+                    return (float("inf"), (), ()), (0.0, (), ())
+                return (0.0, (), ()), (float("inf"), (), ())
+
+            child_dps = [(c, w, _tree_dp(c)) for c, w in kids]
+            results: list[tuple[float, tuple[tuple[int, int], ...], tuple[int, ...]]] = []
+            for state in (0, 1):
+                area = 0.0
+                cuts: list[tuple[int, int]] = []
+                wedges: list[int] = [node] if state == 1 else []
+                for c, w, (dp0, dp1) in child_dps:
+                    same = dp0 if state == 0 else dp1
+                    diff = dp1 if state == 0 else dp0
+                    cost_same = same[0]
+                    cost_diff = diff[0] + w
+                    if cost_same <= cost_diff:
+                        area += cost_same
+                        cuts.extend(same[1])
+                        wedges.extend(same[2])
+                    else:
+                        area += cost_diff
+                        cuts.append((node, c))
+                        cuts.extend(diff[1])
+                        wedges.extend(diff[2])
+                results.append((area, tuple(cuts), tuple(wedges)))
+            return results[0], results[1]
+
+        dp_out, dp_in = _tree_dp(0)
+        s_out = dp_out[0]
+        s_in = dp_in[0] + s_bulk
         if s_in <= s_out:
             s_qes = s_in
-            cut_edges = tuple((0, j + 1) for j in range(n) if j not in keep)
-            wedge_nodes = (0,)
+            cut_edges = dp_in[1]
+            wedge_nodes = dp_in[2]
         else:
             s_qes = s_out
-            cut_edges = tuple((0, j + 1) for j in keep)
-            wedge_nodes = ()
+            cut_edges = dp_out[1]
+            wedge_nodes = dp_out[2]
         return QESAnalysisResult(
             region_A=keep,
             exact_von_neumann_entropy=s_exact,

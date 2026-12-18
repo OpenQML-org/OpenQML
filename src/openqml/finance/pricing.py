@@ -151,7 +151,10 @@ class PayoffOraclePlan:
         from ..sim.adaptive_amplitude import AdaptiveAmplitudeEstimationPlan
 
         if plan is None:
-            plan = AmplitudeEstimationPlan.geometric()
+            plan_kwargs = {}
+            if "shots" in options:
+                plan_kwargs["shots"] = options.pop("shots")
+            plan = AmplitudeEstimationPlan.geometric(**plan_kwargs)
         if not isinstance(plan, (AmplitudeEstimationPlan, AdaptiveAmplitudeEstimationPlan)):
             raise ValidationError("Supply a fixed or adaptive amplitude estimation plan.")
         if self.oracle is None:

@@ -138,7 +138,7 @@ def _fp32_circuit(circuit, *, allow_parameters: bool = False):
     return block(circuit)
 
 
-def _native_parameter_matrix(bindings, start, stop, like, names=None):
+def _native_parameter_matrix(bindings, start, stop, like, names=None, reducible=None):
     """Stage one packed host buffer per chunk instead of one transfer per gate."""
     import torch
 
@@ -150,16 +150,22 @@ def _native_parameter_matrix(bindings, start, stop, like, names=None):
         if names == tuple(bindings)
         else np.stack([bindings[name][start:stop] for name in names], axis=-1)
     )
-    if like.dtype in (torch.float16, torch.bfloat16, torch.float32):
-        values = _fp32_angles(values)
+    if like.dtype in (torch.float16, torch.bfloat16, torch.float32) and reducible:
+        if all(name in reducible for name in names):
+            values = _fp32_angles(values)
+        elif any(name in reducible for name in names):
+            values = np.array(values, dtype=np.float64, copy=True)
+            for idx, name in enumerate(names):
+                if name in reducible:
+                    values[:, idx] = _fp32_angles(values[:, idx])
     host = torch.from_numpy(np.ascontiguousarray(values))
     return host.to(device=like.device, dtype=like.dtype, non_blocking=True)
 
 
-def _native_parameters(bindings, start, stop, like):
+def _native_parameters(bindings, start, stop, like, reducible=None):
     if not bindings:
         return {}
-    packed = _native_parameter_matrix(bindings, start, stop, like)
+    packed = _native_parameter_matrix(bindings, start, stop, like, reducible=reducible)
     return _ParameterColumns((name, packed[:, i]) for i, name in enumerate(bindings))
 
 
@@ -461,6 +467,9 @@ class CUDABackend:
     def admit(self, task, circuits, observables, *, options):
         options = self._options(options)
         if task == "expectations":
+            from .batch import _observables
+
+            observables = _observables(observables, circuits, allow_sparse=False)
             if 8 * len(circuits) * len(observables) > memory_budget(options.max_memory_mb) * 2**20:
                 raise ResourceError("GPU readout output exceeds max_memory_mb.")
             if any(circuit.parameters for circuit in circuits):
@@ -492,6 +501,9 @@ class CUDABackend:
     def expectations_batch(self, circuits, observables, *, options):
         import torch
 
+        from .batch import _observables
+
+        observables = _observables(observables, circuits, allow_sparse=False)
         options = self._options(options)
         shape = len(circuits), len(observables)
         budget = int(memory_budget(options.max_memory_mb) * 2**20)
@@ -546,13 +558,22 @@ class CUDABackend:
                                         raise ValidationError(
                                             "Circuit parameter exceeds the GPU working precision."
                                         )
+                        reducible = _reducible_fp32_parameters(prototype)
                         with lock:
                             packed = _native_parameter_matrix(
-                                bindings, start, start + len(selected), like, names
+                                bindings,
+                                start,
+                                start + len(selected),
+                                like,
+                                names,
+                                reducible=reducible,
                             )
                             output[list(selected)] = function(packed).cpu().numpy()
                         continue
-                    parameters = _native_parameters(bindings, start, start + len(selected), like)
+                    reducible = _reducible_fp32_parameters(prototype)
+                    parameters = _native_parameters(
+                        bindings, start, start + len(selected), like, reducible=reducible
+                    )
                     values = plan.evaluate(
                         parameters, backend="torch", like=like, batch_shape=(len(selected),)
                     )
@@ -604,9 +625,12 @@ class CUDABackend:
             chunk = budget // per_row
             if not chunk:
                 raise ResourceError("One CUDA statevector row exceeds max_memory_mb.")
+            reducible = _reducible_fp32_parameters(prototype)
             for start in range(0, len(rows), chunk):
                 selected = rows[start : start + chunk]
-                local = _native_parameters(bindings, start, start + len(selected), like)
+                local = _native_parameters(
+                    bindings, start, start + len(selected), like, reducible=reducible
+                )
                 yield selected, self._state(prototype, local, (len(selected),), like, options)
 
     def run(self, circuit, *, options):
@@ -698,9 +722,12 @@ class CUDABackend:
                 chunk = budget // per_row
                 if not chunk:
                     raise ResourceError("One CUDA sampling row exceeds max_memory_mb.")
+                reducible = _reducible_fp32_parameters(prototype)
                 for start in range(0, len(rows), chunk):
                     selected = rows[start : start + chunk]
-                    parameters = _native_parameters(bindings, start, start + len(selected), like)
+                    parameters = _native_parameters(
+                        bindings, start, start + len(selected), like, reducible=reducible
+                    )
                     state = self._state(prototype, parameters, (len(selected),), like, options)
                     indices = _draw_born_indices(state.abs().square(), shots, generator)
                     masks = [layouts[row][1] for row in selected]

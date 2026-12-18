@@ -18,7 +18,7 @@ zero-drift ``QuantumStatePacket`` carrying a lazy spectral cache ``(rho, U, lam,
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -51,19 +51,31 @@ class QuantumStatePacket:
     fast_path_ops: int = 0
 
     def __post_init__(self) -> None:
+        if not self.dirty and self.U is not None and self.lam is not None:
+            return
         self.rho = self._sanitize_density(self.rho, self.eta)
 
     @staticmethod
     def _sanitize_density(mat: np.ndarray, eta: float) -> np.ndarray:
-        d = mat.shape[0]
-        h = 0.5 * (
-            np.asarray(mat, dtype=np.complex128) + np.asarray(mat, dtype=np.complex128).conj().T
-        )
-        tr = float(np.real(np.trace(h)))
-        if tr <= 1e-15:
+        arr = np.asarray(mat, dtype=np.complex128)
+        if (
+            arr.ndim != 2
+            or arr.shape[0] != arr.shape[1]
+            or arr.shape[0] == 0
+            or not np.all(np.isfinite(arr))
+        ):
+            raise ValueError("Density matrix must be a non-empty finite square matrix.")
+        d = arr.shape[0]
+        h = 0.5 * (arr + arr.conj().T)
+        evals, evecs = np.linalg.eigh(h)
+        evals = np.maximum(evals, 0.0)
+        tr = float(np.sum(evals))
+        if not np.isfinite(tr) or tr <= 1e-15:
             h = np.eye(d, dtype=np.complex128) / d
         else:
-            h = h / tr
+            evals = evals / tr
+            h = (evecs * evals[None, :]) @ evecs.conj().T
+            h = 0.5 * (h + h.conj().T)
         if eta > 0.0:
             h = (1.0 - eta) * h + (eta / d) * np.eye(d, dtype=np.complex128)
         return h
@@ -75,8 +87,10 @@ class QuantumStatePacket:
     @classmethod
     def from_pure_state(cls, psi: np.ndarray, *, eta: float = 1e-10) -> QuantumStatePacket:
         v = np.asarray(psi, dtype=np.complex128).reshape(-1)
+        if v.size == 0 or not np.all(np.isfinite(v)):
+            raise ValueError("State must be non-empty and finite.")
         norm = float(np.linalg.norm(v))
-        if norm <= 1e-15:
+        if not np.isfinite(norm) or norm <= 1e-15:
             v = np.zeros_like(v)
             v[0] = 1.0
         else:
@@ -117,7 +131,7 @@ class QuantumStatePacket:
         vals = np.clip(np.real(vals), 0.0, None)
         s = float(np.sum(vals))
         vals = vals / s if s > 1e-15 else np.full(d, 1.0 / d, dtype=np.float64)
-        if self.eta > 0.0:
+        if self.eta > 0.0 and self.eigh_calls == 0:
             vals = (1.0 - self.eta) * vals + self.eta / d
         self.lam = vals
         self.U = vecs
@@ -370,13 +384,63 @@ def petz_self_heal(
     )
 
 
+_GQSP_FILTER_CACHE: dict[float, tuple[np.ndarray, np.ndarray, float]] = {}
+
+
+def _get_gqsp_spectral_schedule(sharpness: float) -> tuple[np.ndarray, np.ndarray, float]:
+    key = round(float(sharpness), 4)
+    cached = _GQSP_FILTER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from .qsvt_lchs import fit_gqsp_angles
+
+    # Mixed-parity causal Fourier polynomial on U(rho) = exp(i * pi * rho):
+    # |P(e^{i pi lam})|^2 monotonically sharpens high-weight eigenmodes without parity constraints.
+    s = max(float(sharpness), 0.1)
+    scale = min(s / (s + 2.0), 0.85)
+    coeffs = np.array(
+        [0.42, 0.28 * scale, -0.14 * (scale**2), 0.06 * (scale**3)],
+        dtype=np.complex128,
+    )
+    fit = fit_gqsp_angles(coeffs)
+    sched = (fit.thetas, fit.phis, fit.lam)
+    _GQSP_FILTER_CACHE[key] = sched
+    return sched
+
+
+def _eval_gqsp_response(
+    z: np.ndarray, thetas: np.ndarray, phis: np.ndarray, lam: float
+) -> np.ndarray:
+    c0, s0 = float(np.cos(thetas[0])), float(np.sin(thetas[0]))
+    ep0, el0 = np.exp(1j * float(phis[0])), np.exp(1j * float(lam))
+    v0 = np.full(z.shape, ep0 * el0 * c0, dtype=np.complex128)
+    v1 = np.full(z.shape, el0 * s0, dtype=np.complex128)
+    for k in range(1, thetas.size):
+        v0 = v0 * z
+        ck, sk = float(np.cos(thetas[k])), float(np.sin(thetas[k]))
+        epk = np.exp(1j * float(phis[k]))
+        v0, v1 = epk * ck * v0 + epk * sk * v1, sk * v0 - ck * v1
+    return v0
+
+
 def spectral_qsp_activate(
     pkt: QuantumStatePacket,
     *,
     sharpness: float = 2.0,
 ) -> QuantumStatePacket:
-    """Apply a Chebyshev-inspired odd/positive spectral QSP filter in the cached eigenbasis."""
-    return pkt.apply_spectral_filter(lambda lam: np.tanh(sharpness * lam) + 0.15 * lam)
+    """Apply a coherent 1-ancilla GQSP mixed-parity polynomial channel in the cached eigenbasis.
+
+    Maps rho -> P(U) rho P(U)^dag / Tr(P(U) rho P(U)^dag) for U = exp(i * pi * rho)
+    using synthesized Motlagh-Wiebe GQSP SU(2) rotation angles.
+    """
+    thetas, phis, lam0 = _get_gqsp_spectral_schedule(sharpness)
+
+    def _gqsp_filter(eigvals: np.ndarray) -> np.ndarray:
+        z = np.exp(1j * np.pi * np.clip(eigvals, 0.0, 1.0))
+        resp = _eval_gqsp_response(z, thetas, phis, lam0)
+        return np.sqrt(np.maximum(eigvals, 0.0)) * np.abs(resp)
+
+    return pkt.apply_spectral_filter(_gqsp_filter)
 
 
 def cached_sld_qfim(
@@ -410,15 +474,15 @@ def encode_unicode_to_packet(text: str, dim: int = 8, *, eta: float = 1e-10) -> 
     """Encode arbitrary Unicode text (Chinese/English/symbols) into a normalized quantum state
     packet.
     """
-    amps = np.zeros(dim, dtype=np.complex128)
     if not text:
+        amps = np.zeros(dim, dtype=np.complex128)
         amps[0] = 1.0
         return QuantumStatePacket.from_pure_state(amps, eta=eta)
-    for pos, ch in enumerate(text):
-        cp = ord(ch)
-        for k in range(dim):
-            phase = 2.0 * np.pi * ((cp * (k + 1) + 17 * (pos + 1)) % 997) / 997.0
-            amps[k] += np.exp(1j * phase) / np.sqrt(len(text))
+    cps = np.fromiter((ord(ch) for ch in text), dtype=np.int64, count=len(text))
+    pos = np.arange(1, len(text) + 1, dtype=np.int64)
+    ks = np.arange(1, dim + 1, dtype=np.int64)
+    phases = (2.0 * np.pi / 997.0) * ((cps[:, None] * ks[None, :] + 17 * pos[:, None]) % 997)
+    amps = np.sum(np.exp(1j * phases), axis=0) / np.sqrt(float(len(text)))
     return QuantumStatePacket.from_pure_state(amps, eta=eta)
 
 
@@ -445,15 +509,27 @@ class UnifiedFusedQuantumBrain:
     consolidated_prototypes: list[QuantumStatePacket] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.dim < 1 or self.n_classes < 1:
+            raise ValueError("dim and n_classes must be >= 1.")
         if not self.class_prototypes:
             eye = np.eye(self.dim, dtype=np.complex128)
+            basis_vecs = []
+            for c in range(self.n_classes):
+                if c < self.dim:
+                    v = eye[c]
+                else:
+                    phases = np.exp(
+                        1j * 2.0 * np.pi * (c + 1) * np.arange(self.dim) / max(self.n_classes, 1)
+                    )
+                    v = phases / np.linalg.norm(phases)
+                basis_vecs.append(v)
             self.class_prototypes = [
                 QuantumStatePacket(
-                    rho=0.90 * np.outer(eye[c], eye[c].conj()) + 0.10 * eye / self.dim,
+                    rho=0.90 * np.outer(v, v.conj()) + 0.10 * eye / self.dim,
                     dirty=True,
                     eta=self.eta,
                 )
-                for c in range(self.n_classes)
+                for v in basis_vecs
             ]
         if self.domain_unitary is None:
             self.domain_unitary = np.eye(self.dim, dtype=np.complex128)
@@ -533,7 +609,6 @@ class UnifiedFusedQuantumBrain:
 
         # Stage 2: Unitary domain alignment on zero-eigh fast path
         if self.use_domain_adapter and self.domain_unitary is not None:
-            state.apply_unitary(self.domain_unitary.conj().T)
             state.apply_unitary(self.domain_unitary)
 
         # Stage 3a: Fused Stiefel Kraus knowledge channel (identity fast-path when rank-1 unitary)
@@ -565,6 +640,8 @@ class UnifiedFusedQuantumBrain:
                     entail_prob = float(
                         np.real(np.trace(self.logic_conclusion_proj @ u_imp.rho_post))
                     )
+                else:
+                    entail_prob = 0.0
 
         # Stage 4: Exact unit-trace Spherical Bures geodesic toward nearest prototype + PGM Born
         # readout
@@ -597,7 +674,7 @@ class UnifiedFusedQuantumBrain:
 
     def consolidate_continual_memory(
         self,
-        new_prototypes: list[np.ndarray],
+        new_prototypes: Sequence[np.ndarray | QuantumStatePacket],
         *,
         blend_alpha: float = 0.65,
     ) -> float:
@@ -612,7 +689,13 @@ class UnifiedFusedQuantumBrain:
         if not self.use_qfim_continual:
             # Unprotected overwrite -> catastrophic forgetting
             self.class_prototypes = [
-                QuantumStatePacket(rho=np.asarray(r, dtype=np.complex128), dirty=True, eta=self.eta)
+                (
+                    r.clone()
+                    if isinstance(r, QuantumStatePacket)
+                    else QuantumStatePacket(
+                        rho=np.asarray(r, dtype=np.complex128), dirty=True, eta=self.eta
+                    )
+                )
                 for r in new_prototypes
             ]
             self._rebuild_pgm()
@@ -635,8 +718,12 @@ class UnifiedFusedQuantumBrain:
                 protected_t = float(
                     np.clip((1.0 - blend_alpha) / (1.0 + 0.5 * fisher_norm), 0.05, 0.35)
                 )
-                new_pkt = QuantumStatePacket(
-                    rho=np.asarray(new_rho, dtype=np.complex128), dirty=True, eta=self.eta
+                new_pkt = (
+                    new_rho.clone()
+                    if isinstance(new_rho, QuantumStatePacket)
+                    else QuantumStatePacket(
+                        rho=np.asarray(new_rho, dtype=np.complex128), dirty=True, eta=self.eta
+                    )
                 )
                 merged = spherical_bures_geodesic(old_pkt, new_pkt, t=protected_t).packet
                 updated.append(merged)

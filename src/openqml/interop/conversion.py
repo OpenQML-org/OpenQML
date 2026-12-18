@@ -30,7 +30,7 @@ _QASM_RESERVED = (
     | {"q", "c"}
     | set(
         "p x y z h s sdg t tdg sx rx ry rz cx cy cz cp crx cry crz ch swap ccx cswap "
-        "cu CX phase cphase id u1 u2 u3 U".split()
+        "cu CX phase cphase id u1 u2 u3 U sin cos tan exp log sqrt".split()
     )
 )
 _QASM_RESERVED_FROZEN = frozenset(_QASM_RESERVED)
@@ -1619,10 +1619,10 @@ _INTEROP_CAPABILITIES: dict[str, InteropCapability] = {
     "pennylane": InteropCapability(
         target="pennylane",
         static_unitary="lossless",
-        parametric_expressions="lossless",
-        mid_circuit_measurement="supported_mcm_subset",
-        single_bit_if="supported_qml_cond",
-        nested_if_else="limited_static_unroll",
+        parametric_expressions="bound_only",
+        mid_circuit_measurement="unsupported",
+        single_bit_if="unsupported",
+        nested_if_else="unsupported",
         while_loop_break_continue="unsupported",
         classical_bit_assignment="unsupported",
         arbitrary_classical_arithmetic="unsupported",

@@ -1095,14 +1095,52 @@ class MPSVariationalTrainer:
                     reg = metric + self.qng_damping * np.eye(n_params, dtype=np.float64)
                     grad = np.linalg.solve(reg, grad)
             elif self.grad_method == "parameter_shift":
-                shift = 0.5 * math.pi
-                batch = np.repeat(theta[None, :], 1 + 2 * n_params, axis=0)
-                for j in range(n_params):
-                    batch[1 + 2 * j, j] += shift
-                    batch[2 + 2 * j, j] -= shift
-                e_arr, b_used, d_w = self._eval_batch(batch)
-                loss = float(e_arr[0])
-                grad = 0.5 * (e_arr[1::2] - e_arr[2::2])
+                _simple_ps = True
+                _counts: dict[str, int] = {}
+                _two_eig = {"rx", "ry", "rz", "p", "rxx", "ryy", "rzz"}
+                for _op in self.circuit.operations:
+                    for _expr in _op.params:
+                        _pnames = getattr(_expr, "parameters", frozenset())
+                        if not _pnames:
+                            continue
+                        if _op.name not in _two_eig or len(_pnames) != 1:
+                            _simple_ps = False
+                            break
+                        _pname = next(iter(_pnames))
+                        _counts[_pname] = _counts.get(_pname, 0) + 1
+                        if _counts[_pname] > 1:
+                            _simple_ps = False
+                            break
+                        _v0 = float(_expr.evaluate({_pname: 0.0}))
+                        _v1 = float(_expr.evaluate({_pname: 1.0}))
+                        _v2 = float(_expr.evaluate({_pname: 2.0}))
+                        if not (abs((_v1 - _v0) - 1.0) < 1e-12 and abs((_v2 - _v1) - 1.0) < 1e-12):
+                            _simple_ps = False
+                            break
+                    if not _simple_ps:
+                        break
+                if _simple_ps:
+                    shift = 0.5 * math.pi
+                    batch = np.repeat(theta[None, :], 1 + 2 * n_params, axis=0)
+                    for j in range(n_params):
+                        batch[1 + 2 * j, j] += shift
+                        batch[2 + 2 * j, j] -= shift
+                    e_arr, b_used, d_w = self._eval_batch(batch)
+                    loss = float(e_arr[0])
+                    grad = 0.5 * (e_arr[1::2] - e_arr[2::2])
+                else:
+                    binding = {name: float(theta[j]) for j, name in enumerate(self.param_names)}
+                    cot = np.ones(len(self.observables), dtype=np.float64)
+                    vals, grad, b_used, d_w = mps_adjoint_vjp(
+                        self.circuit,
+                        self.observables,
+                        binding,
+                        cot,
+                        self.param_names,
+                        max_bond_dimension=self.backend.max_bond_dimension,
+                        max_discarded_weight=self.backend.max_discarded_weight,
+                    )
+                    loss = float(np.sum(vals))
             else:
                 delta = rng.choice([-1.0, 1.0], size=n_params)
                 ck = spsa_c / (t**0.101)
@@ -1596,6 +1634,8 @@ def mps_adjoint_vjp(
     right_envs[n_sites] = unit_env
     valid_left = 0
     valid_right = n_sites
+    lam_canonical = False
+    lam_center = 0
 
     for gate, wires, matrix, eval_params, deriv_entries in reversed(tape):
         mat_dag = matrix.conj().T
@@ -1702,10 +1742,26 @@ def mps_adjoint_vjp(
                 min(2 * lam_sites[a].shape[0], 2 * lam_sites[b].shape[2]) > max_bond_costate
             )
             if tolerance is not None or lam_will_truncate:
-                _move_center(lam_sites, 0, a)
-                _move_center(lam_sites, n_sites - 1, a)
-                valid_left = 0
-                valid_right = n_sites
+                if lam_canonical:
+                    lo_lam = min(lam_center, a)
+                    hi_lam = max(lam_center + 1, b_stop)
+                    _move_center(lam_sites, lam_center, a)
+                else:
+                    lo_lam = 0
+                    hi_lam = n_sites
+                    _move_center(lam_sites, 0, a)
+                    _move_center(lam_sites, n_sites - 1, a)
+                    lam_canonical = True
+                lam_center = b
+                if valid_left > lo_lam:
+                    valid_left = lo_lam
+                if valid_right < hi_lam:
+                    valid_right = hi_lam
+            else:
+                if a == lam_center:
+                    lam_center = b
+                else:
+                    lam_canonical = False
             _mps_apply_two_site_unnormalized(lam_sites, wires, mat_dag, max_bond_costate, tolerance)
 
     return values, grads, int(peak), trace_dist
@@ -1761,6 +1817,8 @@ def mps_fubini_study_metric(
     order = list(range(circuit.num_qubits))
     psi_sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in order]
     dpsi: list[list[np.ndarray] | None] = [None] * n_p
+    dpsi_canonical: list[bool] = [False] * n_p
+    dpsi_center: list[int] = [0] * n_p
     ops = _TensorOps()
     center = 0
     canonical = True
@@ -1796,8 +1854,18 @@ def mps_fubini_study_metric(
                     tolerance is not None
                     or min(2 * cur[a_d].shape[0], 2 * cur[b_d].shape[2]) > max_bond_deriv
                 ):
-                    _move_center(cur, 0, a_d)
-                    _move_center(cur, n_sites - 1, a_d)
+                    if dpsi_canonical[idx_p]:
+                        _move_center(cur, dpsi_center[idx_p], a_d)
+                    else:
+                        _move_center(cur, 0, a_d)
+                        _move_center(cur, n_sites - 1, a_d)
+                        dpsi_canonical[idx_p] = True
+                    dpsi_center[idx_p] = b_d
+                else:
+                    if a_d == dpsi_center[idx_p]:
+                        dpsi_center[idx_p] = b_d
+                    else:
+                        dpsi_canonical[idx_p] = False
                 _mps_apply_two_site_unnormalized(cur, wires, matrix, max_bond_deriv, tolerance)
 
         # 2. Propagate |psi> forward by U_t
@@ -1836,10 +1904,12 @@ def mps_fubini_study_metric(
                 )
                 if dpsi[p_idx] is None:
                     dpsi[p_idx] = delta
+                    dpsi_canonical[p_idx] = False
                 else:
                     dpsi[p_idx] = _mps_compress(
                         _mps_add(dpsi[p_idx], delta), max_bond_deriv, tolerance
                     )
+                    dpsi_canonical[p_idx] = False
 
     # 4. Assemble exact Fubini-Study metric g_{ij} = Re(<d_i psi | d_j psi> - alpha_i^* alpha_j)
     alpha = np.zeros(n_p, dtype=np.complex128)

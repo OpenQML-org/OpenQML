@@ -870,7 +870,13 @@ class QuantumAsianPricer:
             geom_payoff = np.maximum(k - geom_avg, 0.0).reshape(-1)
 
         disc = math.exp(-r * t)
-        geom_lb = float(disc * np.dot(probs_2d, geom_payoff))
+        if option_type == "asian_call":
+            geom_lb = float(disc * np.dot(probs_2d, geom_payoff))
+        else:
+            geom_put = float(disc * np.dot(probs_2d, geom_payoff))
+            am_gm_gap = float(disc * np.dot(probs_2d, (arith_avg - geom_avg).reshape(-1)))
+            jensen_lb = float(disc * max(k - float(np.dot(probs_2d, arith_avg.reshape(-1))), 0.0))
+            geom_lb = max(0.0, geom_put - am_gm_gap, jensen_lb)
         p_max = float(np.max(payoff))
         if p_max <= 1e-15:
             return QuantumAsianResult(
@@ -995,8 +1001,12 @@ class QuantumJumpDiffusionPricer:
         disc_m = np.exp(-r_m * maturity)
         if option_type == "european_call":
             bs_vals = spot * _norm_cdf_vec(d1) - strike * disc_m * _norm_cdf_vec(d2)
-        else:
+        elif option_type == "european_put":
             bs_vals = strike * disc_m * _norm_cdf_vec(-d2) - spot * _norm_cdf_vec(-d1)
+        else:
+            raise ValidationError(
+                f"option_type must be 'european_call' or 'european_put', got {option_type!r}."
+            )
         return float(np.dot(weights, bs_vals))
 
     def price(
@@ -2018,24 +2028,19 @@ class QuantumCreditCVAPricer:
         bs_val = float(black_scholes_price(s0, k, t, r, vol, option_type))
         indep_cva = float(lgd * pd * bs_val)
 
-        n_bin = 1 << self.qubits_per_factor
         z_mid, p_1d = _discretized_normal_midgrid_cached(self.qubits_per_factor, self.z_max)
 
-        z_s = z_mid[:, None]
-        z_perp = z_mid[None, :]
-        y_latent = rho * z_s + math.sqrt(1.0 - rho * rho) * z_perp
         default_thresh = self._norm_ppf(pd)
-        default_ind = (y_latent <= default_thresh).astype(np.float64)
+        inv_sqrt = 1.0 / math.sqrt(1.0 - rho * rho)
+        cond_arg = (default_thresh - rho * z_mid) * inv_sqrt
+        cond_pd = 0.5 * (1.0 + np.vectorize(math.erf)(cond_arg / math.sqrt(2.0)))
 
-        s_t = s0 * np.exp(
-            (r - 0.5 * vol * vol) * t + vol * math.sqrt(t) * np.broadcast_to(z_s, (n_bin, n_bin))
-        )
+        s_t = s0 * np.exp((r - 0.5 * vol * vol) * t + vol * math.sqrt(t) * z_mid)
         exposure = (
             np.maximum(s_t - k, 0.0) if option_type == "european_call" else np.maximum(k - s_t, 0.0)
         )
-        payoff = (lgd * exposure * default_ind).reshape(-1)
-        probs = np.outer(p_1d, p_1d).reshape(-1)
-        probs /= float(np.sum(probs))
+        payoff = (lgd * exposure * cond_pd).astype(np.float64)
+        probs = p_1d / float(np.sum(p_1d))
 
         disc = math.exp(-r * t)
         discrete_exact = float(disc * np.dot(probs, payoff))
@@ -2051,7 +2056,7 @@ class QuantumCreditCVAPricer:
                 oracle_queries=0,
                 classical_queries_bound=0,
                 quantum_speedup_ratio=1.0,
-                num_qubits=2 * self.qubits_per_factor + 1,
+                num_qubits=self.qubits_per_factor + 1,
             )
 
         res = _estimate_iqae_amplitude(
@@ -2076,7 +2081,7 @@ class QuantumCreditCVAPricer:
             oracle_queries=res.oracle_queries,
             classical_queries_bound=res.classical_queries_bound,
             quantum_speedup_ratio=res.quantum_speedup_ratio,
-            num_qubits=2 * self.qubits_per_factor + 1,
+            num_qubits=self.qubits_per_factor + 1,
         )
 
 
@@ -3339,6 +3344,8 @@ class QuantumCIRBondPricer:
         tau: float,
     ) -> float:
         r0_f = _validate_finite(r0, "r0")
+        if r0_f < 0.0:
+            raise ValidationError(f"r0 must be non-negative for CIR dynamics; got {r0_f!r}.")
         a_val, b_val = cls._cir_ab(kappa, theta, sigma, tau)
         return float(a_val * math.exp(-b_val * r0_f))
 
@@ -4162,16 +4169,51 @@ class MultiAssetBasketPricer:
         """
         from .rough_vol_iqae import _norm_cdf
 
-        sig = math.sqrt(max(sigma1 * sigma1 + sigma2 * sigma2 - 2.0 * rho * sigma1 * sigma2, 1e-16))
-        sqrt_t = math.sqrt(maturity)
-        f1 = s1 * math.exp(-q1 * maturity)
-        f2 = s2 * math.exp(-q2 * maturity)
-        d1 = (math.log(f1 / f2) + 0.5 * sig * sig * maturity) / (sig * sqrt_t)
+        for name, val in (
+            ("s1", s1),
+            ("s2", s2),
+            ("sigma1", sigma1),
+            ("sigma2", sigma2),
+            ("rho", rho),
+            ("maturity", maturity),
+            ("q1", q1),
+            ("q2", q2),
+        ):
+            if (
+                isinstance(val, (bool, complex, np.complexfloating))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"{name} must be a finite real number; got {val!r}.")
+        s1_f = float(s1)
+        s2_f = float(s2)
+        sig1_f = float(sigma1)
+        sig2_f = float(sigma2)
+        rho_f = float(rho)
+        t_f = float(maturity)
+        q1_f = float(q1)
+        q2_f = float(q2)
+        if s1_f <= 0.0 or s2_f <= 0.0:
+            raise ValidationError("s1 and s2 must be strictly positive.")
+        if sig1_f <= 0.0 or sig2_f <= 0.0:
+            raise ValidationError("sigma1 and sigma2 must be strictly positive.")
+        if t_f <= 0.0:
+            raise ValidationError("maturity must be strictly positive.")
+        if not (-1.0 <= rho_f <= 1.0):
+            raise ValidationError(f"rho must be in [-1, 1]; got {rho_f}.")
+
+        sig = math.sqrt(
+            max(sig1_f * sig1_f + sig2_f * sig2_f - 2.0 * rho_f * sig1_f * sig2_f, 1e-16)
+        )
+        sqrt_t = math.sqrt(t_f)
+        f1 = s1_f * math.exp(-q1_f * t_f)
+        f2 = s2_f * math.exp(-q2_f * t_f)
+        d1 = (math.log(f1 / f2) + 0.5 * sig * sig * t_f) / (sig * sqrt_t)
         d2 = d1 - sig * sqrt_t
         n1 = _norm_cdf(d1)
         n2 = _norm_cdf(d2)
         price = float(f1 * n1 - f2 * n2)
-        return price, float(math.exp(-q1 * maturity) * n1), float(-math.exp(-q2 * maturity) * n2)
+        return price, float(math.exp(-q1_f * t_f) * n1), float(-math.exp(-q2_f * t_f) * n2)
 
     @staticmethod
     def kirk_spread(
@@ -4237,8 +4279,7 @@ class MultiAssetBasketPricer:
             ) from exc
         if not (math.isfinite(disc) and math.isfinite(f1) and math.isfinite(f2)):
             raise ValidationError("rate, dividend yields, and maturity overflow forward factors.")
-        denom = f2 + k_f
-        if denom <= 0.0:
+        if k_f < 0.0:
             if f1 - k_f <= 0.0:
                 return float(max(0.0, disc * (f1 - f2 - k_f)))
             return float(
@@ -4256,6 +4297,9 @@ class MultiAssetBasketPricer:
                     q2=q1_f,
                 )
             )
+        denom = f2 + k_f
+        if denom <= 0.0:
+            return float(max(0.0, disc * (f1 - f2 - k_f)))
         if f1 <= 0.0:
             return 0.0
         ratio = f2 / denom
@@ -4287,24 +4331,65 @@ class MultiAssetBasketPricer:
             raise ValidationError(f"option_type must be 'call' or 'put'; got {option_type!r}.")
         from .rough_vol_iqae import _norm_cdf
 
-        s = np.asarray(spots, dtype=np.float64)
-        w = np.asarray(weights, dtype=np.float64)
-        v = np.asarray(vols, dtype=np.float64)
+        for name, val in (("strike", strike), ("rate", rate), ("maturity", maturity)):
+            if (
+                isinstance(val, (bool, complex, np.complexfloating))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"{name} must be a finite real number; got {val!r}.")
+        k_f = float(strike)
+        r_f = float(rate)
+        t_f = float(maturity)
+        if k_f <= 0.0:
+            raise ValidationError(f"strike must be strictly positive; got {k_f}.")
+        if t_f <= 0.0:
+            raise ValidationError(f"maturity must be strictly positive; got {t_f}.")
+        s = np.asarray(spots, dtype=np.float64).reshape(-1)
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        v = np.asarray(vols, dtype=np.float64).reshape(-1)
         c = np.asarray(corr, dtype=np.float64)
+        d = int(s.shape[0])
+        if d < 1 or w.shape[0] != d or v.shape[0] != d or c.shape != (d, d):
+            raise ValidationError(
+                "spots, weights, vols, and corr dimensions must match and be non-empty."
+            )
+        if not (
+            np.all(np.isfinite(s))
+            and np.all(np.isfinite(w))
+            and np.all(np.isfinite(v))
+            and np.all(np.isfinite(c))
+        ):
+            raise ValidationError(
+                "spots, weights, vols, and corr must contain only finite real values."
+            )
+        if np.any(s <= 0.0):
+            raise ValidationError("spots must be strictly positive.")
+        if np.any(v <= 0.0):
+            raise ValidationError("vols must be strictly positive.")
+        if not np.allclose(c, c.T, atol=1e-8):
+            raise ValidationError("corr must be a symmetric correlation matrix.")
+        if not np.allclose(np.diag(c), 1.0, atol=1e-8):
+            raise ValidationError("corr must have unit diagonal entries.")
+        if np.any(np.abs(c) > 1.0 + 1e-8):
+            raise ValidationError("corr entries must lie in [-1, 1].")
+        if float(np.min(np.linalg.eigvalsh(0.5 * (c + c.T)))) < -1e-8:
+            raise ValidationError("corr must be positive semidefinite.")
+
         cov = np.outer(v, v) * c
         var_g = float(w @ cov @ w)
         sig_g = math.sqrt(max(var_g, 1e-16))
         sum_w = float(np.sum(w))
-        mu_g = float(sum_w * rate - 0.5 * np.dot(w, v * v) + 0.5 * var_g)
+        mu_g = float(sum_w * r_f - 0.5 * np.dot(w, v * v) + 0.5 * var_g)
         g0 = float(np.prod(s**w))
-        fwd_g = g0 * math.exp(mu_g * maturity)
-        disc = math.exp(-rate * maturity)
-        sqrt_t = math.sqrt(maturity)
-        d1 = (math.log(fwd_g / strike) + 0.5 * sig_g * sig_g * maturity) / (sig_g * sqrt_t)
+        fwd_g = g0 * math.exp(mu_g * t_f)
+        disc = math.exp(-r_f * t_f)
+        sqrt_t = math.sqrt(t_f)
+        d1 = (math.log(fwd_g / k_f) + 0.5 * sig_g * sig_g * t_f) / (sig_g * sqrt_t)
         d2 = d1 - sig_g * sqrt_t
         if option_type.lower() == "call":
-            return float(disc * (fwd_g * _norm_cdf(d1) - strike * _norm_cdf(d2)))
-        return float(disc * (strike * _norm_cdf(-d2) - fwd_g * _norm_cdf(-d1)))
+            return float(disc * (fwd_g * _norm_cdf(d1) - k_f * _norm_cdf(d2)))
+        return float(disc * (k_f * _norm_cdf(-d2) - fwd_g * _norm_cdf(-d1)))
 
     def price_arithmetic_basket(
         self,
@@ -4332,15 +4417,48 @@ class MultiAssetBasketPricer:
         w = np.asarray(weights, dtype=np.float64).reshape(-1)
         v = np.asarray(vols, dtype=np.float64).reshape(-1)
         c = np.ascontiguousarray(corr, dtype=np.float64)
+        for name, val in (("strike", strike), ("rate", rate), ("maturity", maturity)):
+            if (
+                isinstance(val, (bool, complex, np.complexfloating))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+            ):
+                raise ValidationError(f"{name} must be a finite real number; got {val!r}.")
+        if float(strike) <= 0.0:
+            raise ValidationError(f"strike must be strictly positive; got {strike!r}.")
+        if float(maturity) <= 0.0:
+            raise ValidationError(f"maturity must be strictly positive; got {maturity!r}.")
         d = s.shape[0]
-        if w.shape[0] != d or v.shape[0] != d or c.shape != (d, d):
+        if d < 1 or w.shape[0] != d or v.shape[0] != d or c.shape != (d, d):
             raise ValidationError("spots, weights, vols, and corr dimensions must match.")
+        if not (
+            np.all(np.isfinite(s))
+            and np.all(np.isfinite(w))
+            and np.all(np.isfinite(v))
+            and np.all(np.isfinite(c))
+        ):
+            raise ValidationError(
+                "spots, weights, vols, and corr must contain only finite real values."
+            )
+        if np.any(s <= 0.0) or np.any(v <= 0.0):
+            raise ValidationError("spots and vols must be strictly positive.")
+        if (
+            not np.allclose(c, c.T, atol=1e-8)
+            or not np.allclose(np.diag(c), 1.0, atol=1e-8)
+            or np.any(np.abs(c) > 1.0 + 1e-8)
+        ):
+            raise ValidationError(
+                "corr must be a symmetric correlation matrix with unit diagonal in [-1, 1]."
+            )
 
         c_key = c.tobytes()
         if getattr(self, "_chol_cache_key", None) == c_key:
             chol = self._chol_cache_val
         else:
-            chol = np.linalg.cholesky(0.5 * (c + c.T) + 1e-12 * np.eye(d))
+            try:
+                chol = np.linalg.cholesky(0.5 * (c + c.T) + 1e-12 * np.eye(d))
+            except np.linalg.LinAlgError as exc:
+                raise ValidationError("corr must be positive semidefinite.") from exc
             self._chol_cache_key = c_key
             self._chol_cache_val = chol
 

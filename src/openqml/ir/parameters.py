@@ -413,7 +413,7 @@ def _run_plan_scalar(instructions: tuple[tuple[Any, ...], ...], num_slots: int, 
                     )
                 slots[dst] = res
     except (TypeError, ZeroDivisionError, OverflowError, ValueError) as exc:
-        raise ValidationError("Parameter expression is undefined over real values.") from exc
+        raise ValidationError("Parameter expression is undefined over finite real values.") from exc
     return slots[-1]
 
 
@@ -550,7 +550,7 @@ def _run_plan_numpy(instructions: tuple[tuple[Any, ...], ...], num_slots: int, p
             raise ValidationError(
                 f"Parameter expression could not broadcast operands: {msg}"
             ) from exc
-        raise ValidationError("Parameter expression is undefined over real values.") from exc
+        raise ValidationError("Parameter expression is undefined over finite real values.") from exc
     return slots[-1]
 
 
@@ -671,7 +671,7 @@ def _apply(op, args):
         else:
             result = getattr(_namespace(args[0]), op)(args[0])
     except (TypeError, ZeroDivisionError, OverflowError, ValueError) as exc:
-        raise ValidationError("Parameter expression is undefined over real values.") from exc
+        raise ValidationError("Parameter expression is undefined over finite real values.") from exc
     return _checked(result)
 
 
@@ -793,7 +793,20 @@ def _rewrite_expression(value, mapping, *, substitute=False, memo=None):
 
     if not substitute:
         if value.op is None:
-            if not value.terms or value.parameters.isdisjoint(mapping):
+            terms = value.terms
+            if not terms:
+                memo[id(value)] = value
+                return value
+            if len(terms) == 1:
+                name, coeff = terms[0]
+                if name not in mapping:
+                    memo[id(value)] = value
+                    return value
+                val = real(mapping[name])
+                result = expression(coeff * val + value.constant)
+                memo[id(value)] = result
+                return result
+            if value.parameters.isdisjoint(mapping):
                 memo[id(value)] = value
                 return value
         else:
@@ -1017,6 +1030,9 @@ class Expression:
             if terms or self.constant != 0:
                 raise ValidationError("A nonlinear node cannot also contain affine terms.")
             coerced = tuple(expression(v) for v in self.args)
+            if self.op in ("add", "mul") and len(coerced) == 2:
+                if repr(coerced[0]) > repr(coerced[1]):
+                    coerced = (coerced[1], coerced[0])
             object.__setattr__(self, "args", coerced)
             if len(coerced) == 1:
                 params = coerced[0].parameters
@@ -1429,6 +1445,8 @@ def _make_affine(terms: tuple[tuple[str, float], ...], constant: float) -> Expre
 
 
 def _make_node(op: str, args: tuple[Expression, ...]) -> Expression:
+    if op in ("add", "mul") and len(args) == 2 and repr(args[0]) > repr(args[1]):
+        args = (args[1], args[0])
     obj = object.__new__(Expression)
     object.__setattr__(obj, "terms", ())
     object.__setattr__(obj, "constant", 0.0)

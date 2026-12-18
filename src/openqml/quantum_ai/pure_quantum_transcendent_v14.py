@@ -87,7 +87,10 @@ class PureQuantumTranscendentOrganism:
         collapse.
         """
         phases = np.array(
-            [float(semantic_phases[i % len(semantic_phases)]) for i in range(4)],
+            [
+                float(semantic_phases[i % len(semantic_phases)] if semantic_phases else 0.0)
+                for i in range(4)
+            ],
             dtype=np.float64,
         )
 

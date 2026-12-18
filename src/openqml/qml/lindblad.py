@@ -1228,8 +1228,10 @@ class LindbladPlan:
         r = np.asarray(rates, dtype=np.float64).reshape(-1)
         if h.shape[0] != len(self.hamiltonians) or r.shape[0] != self.num_rates:
             raise ValidationError("coefficients and rates must match plan generator counts.")
-        if np.any(r < 0):
-            raise ValidationError("Lindblad rates must be nonnegative.")
+        if not np.all(np.isfinite(h)) or not np.all(np.isfinite(r)) or np.any(r < 0):
+            raise ValidationError(
+                "Lindblad coefficients and rates must be finite and rates nonnegative."
+            )
         return self._liouvillian_action_fast(rho, h, r, hermitian=hermitian)
 
     def steady_state(self, coefficients, rates, *, tol=1e-12, maxiter=500, restart=None):
@@ -1241,8 +1243,10 @@ class LindbladPlan:
         r = np.asarray(rates, dtype=np.float64).reshape(-1)
         if h.shape[0] != len(self.hamiltonians) or r.shape[0] != self.num_rates:
             raise ValidationError("coefficients and rates must match plan generator counts.")
-        if np.any(r < 0):
-            raise ValidationError("Lindblad rates must be nonnegative.")
+        if not np.all(np.isfinite(h)) or not np.all(np.isfinite(r)) or np.any(r < 0):
+            raise ValidationError(
+                "Lindblad coefficients and rates must be finite and rates nonnegative."
+            )
 
         scale = float(np.sum(np.abs(h)) + np.sum(r))
         alpha = max(1.0, scale)
@@ -1285,8 +1289,8 @@ def _prepare_jump_stacks(jump_ops, rates, dim):
         r = np.asarray(rates, dtype=np.float64).reshape(-1)
         if r.shape[0] != k:
             raise ValidationError("rates length must match number of jump_ops.")
-        if np.any(r < 0):
-            raise ValidationError("Lindblad rates must be nonnegative.")
+        if not np.all(np.isfinite(r)) or np.any(r < 0):
+            raise ValidationError("Lindblad rates must be finite and nonnegative.")
     sqrt_r = np.sqrt(r)
     l_stack = np.empty((k, dim, dim), dtype=np.complex128)
     for idx, (sr, op) in enumerate(zip(sqrt_r, ops_list, strict=True)):
@@ -1359,10 +1363,14 @@ def lindblad_rk4(
 ):
     """Integrate d rho / dt = L(rho) with 4th-order Runge-Kutta using H_eff symmetry."""
     rho = np.array(rho0, dtype=np.complex128, copy=True)
-    dim = rho.shape[0]
-    if rho.shape != (dim, dim):
+    if rho.ndim != 2 or rho.shape[0] != rho.shape[1] or rho.shape[0] < 1:
         raise ValidationError("rho0 must be a square 2D matrix.")
+    dim = rho.shape[0]
+    if isinstance(dt, bool):
+        raise ValidationError("dt must be a finite positive number.")
     dt = float(dt)
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValidationError("dt must be a finite positive number.")
     steps = integer(steps, "steps", 1)
     h = np.asarray(hamiltonian, dtype=np.complex128)
     if h.shape != (dim, dim):

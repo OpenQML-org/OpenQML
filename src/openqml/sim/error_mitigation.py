@@ -200,7 +200,14 @@ def _invert_operation(op: Operation, num_qubits: int) -> tuple[Operation, ...]:
 
 
 def _is_diagonal_observable(observable: PauliString | Hamiltonian) -> bool:
-    terms = (observable,) if isinstance(observable, PauliString) else observable.terms
+    if isinstance(observable, PauliString):
+        terms = (observable,)
+    elif isinstance(observable, Hamiltonian):
+        terms = observable.terms
+    else:
+        raise ValidationError(
+            f"observable must be a PauliString or Hamiltonian; got {type(observable).__name__}."
+        )
     return all(ch in {"I", "Z"} for term in terms for ch in term.paulis)
 
 
@@ -715,7 +722,13 @@ def mitigate_zne(
     vals, ses = _validate_executor_output(
         raw_vals, raw_ses, len(folded_circuits), label="mitigate_zne"
     )
-    unmit = float(vals[int(np.argmin(lam))])
+    idx_unit = int(np.argmin(np.abs(lam - 1.0)))
+    if abs(float(lam[idx_unit]) - 1.0) <= 1e-6:
+        unmit = float(vals[idx_unit])
+    else:
+        raw_u, raw_u_se = executor.run_expectation([circuit], observable, shots=shots)
+        u_vals, _ = _validate_executor_output(raw_u, raw_u_se, 1, label="mitigate_zne")
+        unmit = float(u_vals[0])
 
     if extrapolator == "linear":
         if np.ptp(lam) < 1e-12:
@@ -1415,9 +1428,17 @@ def _counts_to_bitmasks(
         for i, bs in enumerate(keys):
             if not isinstance(bs, str) or len(bs) != n_qubits:
                 raise ValidationError(f"Expected bitstring of length {n_qubits}, got {bs!r}.")
-            bitmasks[i] = int(bs, 2)
+            try:
+                bitmasks[i] = int(bs, 2)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"Expected binary bitstring of length {n_qubits}, got {bs!r}."
+                ) from exc
     else:
         raise ValidationError("Bitmask fast path supports up to 64 qubits.")
+    pos = vals > 0.0
+    bitmasks = bitmasks[pos]
+    vals = vals[pos]
     return bitmasks, vals / total, total
 
 
@@ -1437,7 +1458,7 @@ class M3ReadoutMitigator:
 
     def __init__(self, cal_matrices: np.ndarray | Sequence[np.ndarray]) -> None:
         arr = np.asarray(cal_matrices, dtype=np.float64)
-        if arr.ndim != 3 or arr.shape[1:] != (2, 2):
+        if arr.ndim != 3 or arr.shape[0] < 1 or arr.shape[1:] != (2, 2):
             raise ValidationError("cal_matrices must have shape (n_qubits, 2, 2).")
         if not np.isfinite(arr).all() or np.any(arr < 0.0):
             raise ValidationError("cal_matrices must contain finite non-negative probabilities.")
@@ -1459,10 +1480,30 @@ class M3ReadoutMitigator:
         # Precomputed Z-parity weights: w[q, m] = (A_q^{-1})[0, m] - (A_q^{-1})[1, m]
         self._z_weights = inv[:, 0, :] - inv[:, 1, :]
 
+    def _log_bilinear_params(self) -> tuple[float, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Return (a_sum, r_vec, c_vec, d_vec) for log A_q[u, v] = a_q + u*r_q + v*c_q + u*v*d_q."""
+        cal = self.cal_matrices
+        if np.any(cal <= 0.0):
+            return None
+        log_cal = np.log(cal)
+        a = log_cal[:, 0, 0]
+        r = log_cal[:, 1, 0] - a
+        c = log_cal[:, 0, 1] - a
+        d = log_cal[:, 1, 1] - log_cal[:, 1, 0] - log_cal[:, 0, 1] + a
+        return float(np.sum(a)), r, c, d
+
     def _build_reduced_matrix(self, bits: np.ndarray) -> np.ndarray:
         """Build K x K reduced assignment matrix M_red[i, j] = prod_q A_q[bits[i, q],
         bits[j, q]].
         """
+        lb = self._log_bilinear_params()
+        if lb is not None:
+            a_sum, r_vec, c_vec, d_vec = lb
+            bf = bits.astype(np.float64, copy=False)
+            log_mat = (bf * d_vec) @ bf.T
+            log_mat += (a_sum + bf @ r_vec)[:, None]
+            log_mat += (bf @ c_vec)[None, :]
+            return np.exp(log_mat)
         k = bits.shape[0]
         mat = np.ones((k, k), dtype=np.float64)
         for q in range(self.num_qubits):
@@ -1483,6 +1524,19 @@ class M3ReadoutMitigator:
         """Mitigate readout errors on the observed bitstring subspace."""
         if method not in ("auto", "direct", "iterative"):
             raise ValidationError("method must be 'auto', 'direct', or 'iterative'.")
+        if (
+            isinstance(tol, bool)
+            or not isinstance(tol, (int, float, np.number))
+            or not math.isfinite(float(tol))
+            or float(tol) <= 0.0
+        ):
+            raise ValidationError(f"tol must be a positive finite number; got {tol!r}.")
+        if (
+            isinstance(max_iter, bool)
+            or not isinstance(max_iter, (int, np.integer))
+            or int(max_iter) < 1
+        ):
+            raise ValidationError(f"max_iter must be an integer >= 1; got {max_iter!r}.")
         bitmasks, probs_raw, _ = _counts_to_bitmasks(counts, self.num_qubits)
         k = bitmasks.size
         bits = _extract_bit_matrix(bitmasks, self.num_qubits)
@@ -1507,16 +1561,36 @@ class M3ReadoutMitigator:
             inv_diag = 1.0 / np.where(np.abs(diag) > 1e-15, diag, 1.0)
             tile_size = min(256, k)
 
-            def _matvec(vec: np.ndarray) -> np.ndarray:
-                out = np.empty(k, dtype=np.float64)
-                for start in range(0, k, tile_size):
-                    end = min(start + tile_size, k)
-                    block = np.ones((end - start, k), dtype=np.float64)
-                    for q in range(nq):
-                        bq = bits[:, q]
-                        block *= cal[q][bq[start:end, None], bq[None, :]]
-                    out[start:end] = block @ vec
-                return out
+            lb = self._log_bilinear_params()
+            if lb is not None:
+                a_sum, r_vec, c_vec, d_vec = lb
+                bf = bits.astype(np.float64, copy=False)
+                row_log = a_sum + bf @ r_vec
+                col_log = bf @ c_vec
+                bd = np.ascontiguousarray(bf * d_vec)
+                bt = np.ascontiguousarray(bf.T)
+
+                def _matvec(vec: np.ndarray) -> np.ndarray:
+                    out = np.empty(k, dtype=np.float64)
+                    for start in range(0, k, tile_size):
+                        end = min(start + tile_size, k)
+                        log_blk = bd[start:end] @ bt
+                        log_blk += row_log[start:end, None]
+                        log_blk += col_log[None, :]
+                        out[start:end] = np.exp(log_blk) @ vec
+                    return out
+            else:
+
+                def _matvec(vec: np.ndarray) -> np.ndarray:
+                    out = np.empty(k, dtype=np.float64)
+                    for start in range(0, k, tile_size):
+                        end = min(start + tile_size, k)
+                        block = np.ones((end - start, k), dtype=np.float64)
+                        for q in range(nq):
+                            bq = bits[:, q]
+                            block *= cal[q][bq[start:end, None], bq[None, :]]
+                        out[start:end] = block @ vec
+                    return out
 
             linop = LinearOperator((k, k), matvec=_matvec, dtype=np.float64)
             precond = LinearOperator((k, k), matvec=lambda v: inv_diag * v, dtype=np.float64)

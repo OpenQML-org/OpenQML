@@ -199,6 +199,8 @@ class RiemannianSemanticHamiltonianLearner:
 
     def __init__(self, n_classes: int = 4) -> None:
         self.dim = 4
+        if not isinstance(n_classes, int) or n_classes < 1 or n_classes > self.dim:
+            raise ValueError(f"n_classes must be an integer in [1, {self.dim}]; got {n_classes!r}.")
         self.n_classes = n_classes
         self.generators = _su4_basis()
         self.theta = np.zeros(15, dtype=np.float64)
@@ -206,7 +208,8 @@ class RiemannianSemanticHamiltonianLearner:
         self.povms: list[np.ndarray] = []
         for c in range(n_classes):
             proj = np.zeros((self.dim, self.dim), dtype=np.complex128)
-            proj[c, c] = 1.0
+            for idx in range(c, self.dim, n_classes):
+                proj[idx, idx] = 1.0
             self.povms.append(proj)
 
     def _hamiltonian_unitary(self, theta: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -405,6 +408,10 @@ class UnbrokenBlindPetzOpticalChannel:
     def __init__(
         self, n_fock: int = 12, alpha: float = 1.5, kappa_dt: float = 0.06, p_phi: float = 0.05
     ) -> None:
+        if not isinstance(n_fock, int) or n_fock < 4:
+            raise ValueError(
+                f"n_fock must be an integer >= 4 for 4-dimensional cat code; got {n_fock!r}."
+            )
         self.n_fock = n_fock
         self.d_code = 4
         self.d_amb = 2 * n_fock
@@ -434,6 +441,8 @@ class UnbrokenBlindPetzOpticalChannel:
         a1 = np.sqrt(kappa_dt) * a @ a0
         a2 = _mat_sqrt_psd(np.eye(n_fock, dtype=np.complex128) - _dag(a0) @ a0 - _dag(a1) @ a1)
         a_ops = [a0, a1, a2]
+        if not np.isfinite(p_phi) or p_phi < 0.0 or p_phi > 1.0:
+            raise ValueError(f"p_phi must be finite and in [0, 1]; got {p_phi!r}.")
         b_ops = [
             np.sqrt(1.0 - p_phi) * np.eye(n_fock, dtype=np.complex128),
             np.sqrt(p_phi) * expm(1j * 0.35 * n_op),

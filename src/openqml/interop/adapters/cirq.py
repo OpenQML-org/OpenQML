@@ -939,6 +939,7 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
         nonlocal channel_kraus_fn
         dest_append = dest_ops.append
         has_controls = bool(controls)
+        extra_phase = 0.0
         for index, op in enumerate(block.operations):
             if top and index in loops:
                 body, guard, inverted = loops[index]
@@ -1035,10 +1036,56 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
                 cirq_op = cirq_gate.on(*(qubits[q] for q in op_qubits))
             else:
                 expr = op.params[0]
+                has_params = bool(expr.parameters)
+                if (
+                    not has_params
+                    and name in ("p", "rxx", "ryy", "rzz")
+                    and (expr.constant / pi_val) * pi_val != expr.constant
+                ):
+                    ang = expr.constant
+                    if name == "p":
+                        extra_phase += 0.5 * ang
+                        cirq_op = cirq.rz(ang).on(qubits[op_qubits[0]])
+                        dest_append(
+                            cirq_op.with_classical_controls(*controls) if has_controls else cirq_op
+                        )
+                        continue
+                    qa, qb = qubits[op_qubits[0]], qubits[op_qubits[1]]
+                    if name == "rzz":
+                        seq = (cirq.CNOT(qa, qb), cirq.rz(ang).on(qb), cirq.CNOT(qa, qb))
+                    elif name == "rxx":
+                        seq = (
+                            cirq.H(qa),
+                            cirq.H(qb),
+                            cirq.CNOT(qa, qb),
+                            cirq.rz(ang).on(qb),
+                            cirq.CNOT(qa, qb),
+                            cirq.H(qa),
+                            cirq.H(qb),
+                        )
+                    else:
+                        s_inv = cirq.S**-1
+                        seq = (
+                            s_inv(qa),
+                            s_inv(qb),
+                            cirq.H(qa),
+                            cirq.H(qb),
+                            cirq.CNOT(qa, qb),
+                            cirq.rz(ang).on(qb),
+                            cirq.CNOT(qa, qb),
+                            cirq.H(qa),
+                            cirq.H(qb),
+                            cirq.S(qa),
+                            cirq.S(qb),
+                        )
+                    for sub_op in seq:
+                        dest_append(
+                            sub_op.with_classical_controls(*controls) if has_controls else sub_op
+                        )
+                    continue
                 cache_key = (name, expr)
                 cached = param_gate_cache.get(cache_key)
                 if cached is None:
-                    has_params = bool(expr.parameters)
                     angle = _expr_to_sympy(expr) if has_params else expr.constant
                     rot_fn = rot_xyz.get(name)
                     if rot_fn is not None:
@@ -1079,7 +1126,7 @@ def to_cirq(circuit: Circuit, bindings=None, *, max_operations=100_000, max_dept
 
             dest_append(cirq_op.with_classical_controls(*controls) if has_controls else cirq_op)
 
-        phase = block.global_phase
+        phase = block.global_phase + extra_phase if extra_phase else block.global_phase
         if phase.parameters:
             if not qubits:
                 raise conversion_error(

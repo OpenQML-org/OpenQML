@@ -68,18 +68,26 @@ def bures_wasserstein_barycenter(
 ) -> BuresBarycenterResult:
     """Compute the Riemannian Bures-Wasserstein barycenter via Projected Unit-Step RGD."""
     k_num = len(rhos)
+    if k_num == 0:
+        raise ValueError("rhos must be a non-empty sequence of density matrices.")
     w_arr = (
         np.full(k_num, 1.0 / k_num, dtype=np.float64)
         if weights is None
         else np.asarray(weights, dtype=np.float64)
     )
-    w_arr = w_arr / np.sum(w_arr)
+    w_sum = float(np.sum(w_arr))
+    if not np.isfinite(w_sum) or w_sum <= 0.0:
+        raise ValueError("weights must have a finite positive sum.")
+    w_arr = w_arr / w_sum
 
     eigs_all = [np.linalg.eigvalsh(0.5 * (r + r.conj().T)) for r in rhos]
     alpha = max(1e-14, min(float(np.min(e)) for e in eigs_all))
     beta = max(float(np.max(e)) for e in eigs_all)
 
     s_mat = _bw_clip_proj(sum(float(w) * r for w, r in zip(w_arr, rhos, strict=False)), alpha, beta)
+    tr_init = float(np.real(np.trace(s_mat)))
+    if tr_init > 1e-15:
+        s_mat = s_mat / tr_init
     iters = 0
     for it in range(1, max_iter + 1):
         iters = it
@@ -90,7 +98,13 @@ def bures_wasserstein_barycenter(
         )
         k_s = s_inv_sqrt @ (avg_inner @ avg_inner) @ s_inv_sqrt
         k_s = 0.5 * (k_s + k_s.conj().T)
+        tr_k = float(np.real(np.trace(k_s)))
+        if tr_k > 1e-15:
+            k_s = k_s / tr_k
         s_next = _bw_clip_proj(k_s, alpha, beta)
+        tr_next = float(np.real(np.trace(s_next)))
+        if tr_next > 1e-15:
+            s_next = s_next / tr_next
         if float(np.linalg.norm(s_next - s_mat, ord="fro")) < tol:
             s_mat = s_next
             break
@@ -102,6 +116,10 @@ def bures_wasserstein_barycenter(
         float(w) * _psd_sqrt(s_sqrt @ r @ s_sqrt) for w, r in zip(w_arr, rhos, strict=False)
     )
     k_s = s_inv_sqrt @ (avg_inner @ avg_inner) @ s_inv_sqrt
+    k_s = 0.5 * (k_s + k_s.conj().T)
+    tr_k = float(np.real(np.trace(k_s)))
+    if tr_k > 1e-15:
+        k_s = k_s / tr_k
     fp_residual = float(np.linalg.norm(k_s - s_mat, ord="fro"))
     return BuresBarycenterResult(
         barycenter=s_mat, fixed_point_residual=fp_residual, iterations=iters
@@ -141,18 +159,27 @@ def fit_quantum_irm(
     l2_reg: float = 1e-3,
 ) -> QIRMResult:
     """Fit Q-IRM observable weights orthogonal to spurious cross-domain drift generators."""
+    if not domains:
+        raise ValueError("fit_quantum_irm requires at least one domain.")
     k_num = len(domains)
     m = domains[0][0].shape[1]
-    deltas = np.array(
-        [np.mean(xe[ye > 0], axis=0) - np.mean(xe[ye < 0], axis=0) for xe, ye in domains],
-        dtype=np.float64,
-    )
-    drift_mat = deltas - np.mean(deltas, axis=0)
-    drift_mat[:, 0] = 0.0
-    _, svals, vt = np.linalg.svd(drift_mat, full_matrices=False)
-    n_spurious = int(np.sum(svals > rel_sv_thresh * max(float(svals[0]), 1e-15)))
-    u_spurious = vt[:n_spurious].T
-    p_inv = np.eye(m, dtype=np.float64) - u_spurious @ u_spurious.T
+    delta_rows = []
+    for xe, ye in domains:
+        pos_mask = ye > 0
+        neg_mask = ye < 0
+        if np.any(pos_mask) and np.any(neg_mask):
+            delta_rows.append(np.mean(xe[pos_mask], axis=0) - np.mean(xe[neg_mask], axis=0))
+    if len(delta_rows) >= 2:
+        deltas = np.array(delta_rows, dtype=np.float64)
+        drift_mat = deltas - np.mean(deltas, axis=0)
+        drift_mat[:, 0] = 0.0
+        _, svals, vt = np.linalg.svd(drift_mat, full_matrices=False)
+        n_spurious = int(np.sum(svals > rel_sv_thresh * max(float(svals[0]), 1e-15)))
+        u_spurious = vt[:n_spurious].T
+        p_inv = np.eye(m, dtype=np.float64) - u_spurious @ u_spurious.T
+    else:
+        n_spurious = 0
+        p_inv = np.eye(m, dtype=np.float64)
 
     def _obj(raw_theta: np.ndarray) -> float:
         theta = p_inv @ raw_theta

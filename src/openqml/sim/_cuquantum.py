@@ -128,8 +128,19 @@ class CuQuantumBackend(CUDABackend):
         for row, circuit in enumerate(circuits):
             (effects if circuit.has_effects else pure).append(row)
         if effects:
+            from ..ir.observables import PauliString, SparsePauliString
+
+            dense_obs = []
+            for obs in observables:
+                if isinstance(obs, SparsePauliString):
+                    chars = ["I"] * obs.num_qubits
+                    for q, label in obs.sites:
+                        chars[q] = label
+                    dense_obs.append(PauliString("".join(chars), coefficient=obs.coefficient))
+                else:
+                    dense_obs.append(obs)
             output[effects] = super().expectations_batch(
-                [circuits[row] for row in effects], observables, options=options
+                [circuits[row] for row in effects], dense_obs, options=options
             )
         if pure:
             like = self._like()

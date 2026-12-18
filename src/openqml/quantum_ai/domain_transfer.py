@@ -293,16 +293,27 @@ def estimate_qfi_effective_dimension(
     gamma: float = 1.0,
 ) -> float:
     """Estimate QFI-based effective dimension d_eff(gamma, n_samples) for generalization bounds."""
-    p = int(qfim_samples.shape[-1])
-    mean_tr = float(np.mean([np.real(np.trace(F)) for F in qfim_samples]))
-    kappa = gamma * n_samples / (2.0 * np.pi * np.log(max(n_samples, 3)))
+    samples = np.asarray(qfim_samples)
+    if (
+        samples.ndim != 3
+        or samples.shape[0] < 1
+        or samples.shape[1] != samples.shape[2]
+        or samples.shape[1] < 1
+    ):
+        raise ValueError("qfim_samples must be a non-empty (M, p, p) array.")
+    if n_samples < 1:
+        raise ValueError("n_samples must be >= 1.")
+    if not np.isfinite(gamma) or gamma <= 0.0:
+        raise ValueError("gamma must be finite and > 0.")
+    p = int(samples.shape[-1])
+    mean_tr = float(np.mean([np.real(np.trace(F)) for F in samples]))
+    kappa = float(gamma) * float(n_samples) / (2.0 * np.pi * np.log(max(int(n_samples), 3)))
     log_dets = np.array(
         [
             0.5
             * np.sum(
-                np.log(
-                    1.0
-                    + kappa
+                np.log1p(
+                    kappa
                     * np.clip(
                         np.linalg.eigvalsh(0.5 * (F + F.conj().T)) * (p / max(mean_tr, 1e-12)),
                         0.0,
@@ -310,12 +321,13 @@ def estimate_qfi_effective_dimension(
                     )
                 )
             )
-            for F in qfim_samples
+            for F in samples
         ],
         dtype=np.float64,
     )
     m = float(np.max(log_dets))
-    return float(2.0 * (m + np.log(np.mean(np.exp(log_dets - m)))) / np.log(max(kappa, 1.0001)))
+    d_eff = 2.0 * (m + np.log(np.mean(np.exp(log_dets - m)))) / np.log1p(kappa)
+    return float(np.clip(d_eff, 0.0, float(p)))
 
 
 def classify_with_povm(povm: list[np.ndarray], states: np.ndarray) -> np.ndarray:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import cmath
 import math
 import sys
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
@@ -189,6 +190,7 @@ class _SubspaceSector:
         "_pair_11_cache",
         "_pair_00_cache",
         "_obs_cache",
+        "_lock",
     )
 
     def __init__(self, n: int, k: int) -> None:
@@ -207,6 +209,7 @@ class _SubspaceSector:
         self._pair_11_cache: dict[tuple[int, int], np.ndarray] = {}
         self._pair_00_cache: dict[tuple[int, int], np.ndarray] = {}
         self._obs_cache: OrderedDict[object, _CompiledObservable] = OrderedDict()
+        self._lock = threading.RLock()
 
     def get_byte(self, byte_idx: int) -> np.ndarray:
         arr = self._byte_cache.get(byte_idx)
@@ -285,32 +288,42 @@ class _SubspaceSector:
         return arr
 
     def get_compiled_observable(self, observable) -> _CompiledObservable:
-        cached = self._obs_cache.get(observable)
-        if cached is not None:
-            self._obs_cache.move_to_end(observable)
-            return cached
+        with self._lock:
+            cached = self._obs_cache.get(observable)
+            if cached is not None:
+                self._obs_cache.move_to_end(observable)
+                return cached
         compiled = _compile_observable(self, observable)
         nnz = 0 if compiled.all_src is None else int(compiled.all_src.size)
         if nnz <= _MAX_CACHED_OBS_NNZ:
-            self._obs_cache[observable] = compiled
-            if len(self._obs_cache) > _MAX_OBS_CACHE_PER_SECTOR:
-                self._obs_cache.popitem(last=False)
+            with self._lock:
+                self._obs_cache[observable] = compiled
+                self._obs_cache.move_to_end(observable)
+                while len(self._obs_cache) > _MAX_OBS_CACHE_PER_SECTOR:
+                    self._obs_cache.popitem(last=False)
         return compiled
 
 
 _SECTOR_CACHE: OrderedDict[tuple[int, int], _SubspaceSector] = OrderedDict()
+_SECTOR_CACHE_LOCK = threading.RLock()
 
 
 def _get_sector(n: int, k: int) -> _SubspaceSector:
     key = (n, k)
-    sector = _SECTOR_CACHE.get(key)
-    if sector is not None:
-        _SECTOR_CACHE.move_to_end(key)
-        return sector
+    with _SECTOR_CACHE_LOCK:
+        sector = _SECTOR_CACHE.get(key)
+        if sector is not None:
+            _SECTOR_CACHE.move_to_end(key)
+            return sector
     sector = _SubspaceSector(n, k)
-    _SECTOR_CACHE[key] = sector
-    if len(_SECTOR_CACHE) > _MAX_SECTOR_CACHE_ENTRIES:
-        _SECTOR_CACHE.popitem(last=False)
+    with _SECTOR_CACHE_LOCK:
+        existing = _SECTOR_CACHE.get(key)
+        if existing is not None:
+            _SECTOR_CACHE.move_to_end(key)
+            return existing
+        _SECTOR_CACHE[key] = sector
+        while len(_SECTOR_CACHE) > _MAX_SECTOR_CACHE_ENTRIES:
+            _SECTOR_CACHE.popitem(last=False)
     return sector
 
 

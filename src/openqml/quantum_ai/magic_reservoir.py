@@ -54,10 +54,15 @@ def exact_m2_pure_fwht(psi: np.ndarray) -> float:
     M_2(product) <= n * log2(3/2) ~= 0.585 * n.
     """
     vec = np.asarray(psi, dtype=np.complex128).ravel()
-    vec = vec / max(float(np.linalg.norm(vec)), 1e-12)
     dim = vec.size
-    if dim & (dim - 1) != 0:
+    if dim == 0 or (dim & (dim - 1)) != 0:
         raise ValueError("Statevector dimension must be a power of 2.")
+    if not np.all(np.isfinite(vec)):
+        raise ValueError("Statevector must contain only finite entries.")
+    norm = float(np.linalg.norm(vec))
+    if not np.isfinite(norm) or norm <= 1e-12:
+        raise ValueError("Statevector must have finite non-zero norm.")
+    vec = vec / norm
 
     idx = np.arange(dim, dtype=np.int64)
     sum_p4 = 0.0
@@ -71,13 +76,23 @@ def exact_m2_pure_fwht(psi: np.ndarray) -> float:
 def exact_m2_mixed_fwht(rho: np.ndarray) -> float:
     """Exact mixed-state M_2 SRE: M2_tilde(rho) = -log2(sum_P Tr(P rho)^4 / (2^n Tr(rho^2))).
 
-    Vanishes identically for any stabilizer mixture including maximally mixed I / 2^n.
+    Vanishes identically for pure stabilizer states and uniform stabilizer projectors
+    including maximally mixed I / 2^n.
     """
     mat = np.asarray(rho, dtype=np.complex128)
-    dim = mat.shape[0]
-    if mat.ndim != 2 or mat.shape[1] != dim or (dim & (dim - 1) != 0):
+    if (
+        mat.ndim != 2
+        or mat.shape[0] == 0
+        or mat.shape[1] != mat.shape[0]
+        or (mat.shape[0] & (mat.shape[0] - 1) != 0)
+    ):
         raise ValueError("rho must be a (2^n, 2^n) density matrix.")
+    if not np.all(np.isfinite(mat)):
+        raise ValueError("rho must contain only finite entries.")
+    dim = mat.shape[0]
     purity = float(np.real(np.trace(mat @ mat)))
+    if not np.isfinite(purity) or purity <= 1e-15:
+        raise ValueError("rho must have strictly positive finite purity.")
     idx = np.arange(dim, dtype=np.int64)
     sum_p4 = 0.0
     for x_mask in range(dim):

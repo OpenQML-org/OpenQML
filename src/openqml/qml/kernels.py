@@ -266,6 +266,8 @@ def qkta_loss(
     num = float(y_eff @ (K @ y_eff))
     y_sq_norm = float(np.dot(y_eff, y_eff))
     denom = float(np.sqrt(float(np.sum(K * K))) * y_sq_norm + eps_val)
+    if denom == 0.0:
+        return 0.0
     return -num / denom
 
 
@@ -734,7 +736,7 @@ class FidelityQuantumKernel:
         return X_arr, w
 
     def _mps_states(self, X_arr: np.ndarray, w: np.ndarray) -> list[list[np.ndarray]]:
-        from ..sim._mps import _apply_1q_site, _routed, _two_site
+        from ..sim._mps import _apply_1q_site, _move_center, _routed, _two_site
         from ..sim.dense import _FIXED, _gate_matrix, _TensorOps
 
         n_q = self.circuit.num_qubits
@@ -744,6 +746,7 @@ class FidelityQuantumKernel:
             bound = self.circuit.bind(self._binding(X_arr[i], w))
             order = list(range(n_q))
             sites = [np.array([[[1.0], [0.0]]], dtype=np.complex128) for _ in range(n_q)]
+            center = 0
             for gate, wires in _routed(bound, order):
                 mat = (
                     _FIXED["swap"]
@@ -759,20 +762,33 @@ class FidelityQuantumKernel:
                     q = wires[0]
                     sites[q] = _apply_1q_site(sites[q], mat, in_place=True)
                 else:
+                    left_w = min(wires)
+                    if center != left_w:
+                        _move_center(sites, center, left_w)
+                        center = left_w
                     _two_site(sites, wires, mat, self.max_bond_dimension, None)
+                    center = left_w + 1
             # Restore canonical qubit ordering (0..n_q-1) so inner products align across samples
             if order != list(range(n_q)):
                 inv = {q: pos for pos, q in enumerate(order)}
                 for target_pos in range(n_q):
                     cur = inv[target_pos]
                     while cur > target_pos:
+                        left_w = cur - 1
+                        if center != left_w:
+                            _move_center(sites, center, left_w)
+                            center = left_w
                         _two_site(
                             sites, (cur - 1, cur), _FIXED["swap"], self.max_bond_dimension, None
                         )
+                        center = cur
                         q_left, q_right = order[cur - 1], order[cur]
                         order[cur - 1], order[cur] = q_right, q_left
                         inv[q_left], inv[q_right] = cur, cur - 1
                         cur -= 1
+            norm = float(np.linalg.norm(sites[center]))
+            if norm > 0.0 and not np.isclose(norm, 1.0, atol=1e-12):
+                sites[center] = sites[center] / norm
             states.append(sites)
         return states
 
@@ -867,7 +883,7 @@ class FidelityQuantumKernel:
         if y_arr.shape[0] != n:
             raise ValidationError(f"targets length ({y_arr.shape[0]}) must match X rows ({n}).")
 
-        from ..autodiff.adjoint import AdjointPlan, _tangent_forward
+        from ..autodiff.adjoint import AdjointPlan, _forward, _reverse
 
         Y = np.outer(y_arr, y_arr)
         Yc = Y - Y.mean(axis=0, keepdims=True) - Y.mean(axis=1, keepdims=True) + Y.mean()
@@ -878,8 +894,6 @@ class FidelityQuantumKernel:
             (PauliString("I" * self.circuit.num_qubits),),
             self.weight_params,
         )
-        eye_p = np.eye(p_dim, dtype=np.float64)
-        dim = 1 << self.circuit.num_qubits
 
         w_cur = w.copy()
         m_adam = np.zeros(p_dim, dtype=np.float64)
@@ -903,15 +917,9 @@ class FidelityQuantumKernel:
             for j, name in active_weight:
                 batch_bind[name] = np.full(n, float(w_cur[j]), dtype=np.float64)
 
-            states = np.empty((n, dim), dtype=np.complex128)
-            dstates = np.empty((p_dim, n, dim), dtype=np.complex128)
-            for k_idx in range(p_dim):
-                tang_k = np.broadcast_to(eye_p[k_idx], (n, p_dim))
-                st_b, dt_b = _tangent_forward(plan.circuit, batch_bind, plan._derivatives, tang_k)
-                if k_idx == 0:
-                    states = np.ascontiguousarray(st_b, dtype=np.complex128)
-                dstates[k_idx] = dt_b
-
+            states = np.ascontiguousarray(
+                _forward(plan.circuit, batch_bind, n), dtype=np.complex128
+            )
             ov = states.conj() @ states.T  # ov[i, j] = <psi_i | psi_j>
             K = np.clip(ov.real * ov.real + ov.imag * ov.imag, 0.0, 1.0)
             Kc = K - K.mean(axis=0, keepdims=True) - K.mean(axis=1, keepdims=True) + K.mean()
@@ -926,10 +934,10 @@ class FidelityQuantumKernel:
                 - dL_dKc.mean(axis=1, keepdims=True)
                 + dL_dKc.mean()
             )
-            # Symmetric W = dL_dK => dL/dtheta_k = 4 Re(<d_k psi | (W * conj(ov)) @ psi>)
-            weighted_conj = dL_dK * ov.conj()
-            m_mat = weighted_conj @ states  # (N, dim) via single BLAS ZGEMM
-            grad = 4.0 * (dstates.reshape(p_dim, -1).conj() @ m_mat.reshape(-1)).real
+            # Symmetric W = dL_dK => dL/dtheta_k = 4 Re(<d_k psi | m>) = 2 * sum_i _reverse(m_i)
+            m_mat = np.ascontiguousarray((dL_dK * ov.conj()) @ states, dtype=np.complex128)
+            rev = _reverse(plan.circuit, batch_bind, states.copy(), m_mat, plan._derivatives, p_dim)
+            grad = 2.0 * np.sum(np.asarray(rev, dtype=np.float64), axis=0)
 
             m_adam = beta1 * m_adam + (1.0 - beta1) * grad
             v_adam = beta2 * v_adam + (1.0 - beta2) * (grad * grad)
@@ -1361,8 +1369,18 @@ class QuantumGeometricKernelAligner:
     ) -> None:
         self.circuit = circuit
         self.feature_params = tuple(str(p) for p in feature_params)
-        self.gamma_grid = tuple(float(g) for g in gamma_grid)
-        self.ridge_grid = tuple(float(a) for a in ridge_grid)
+        g_vals = tuple(float(g) for g in gamma_grid)
+        r_vals = tuple(float(a) for a in ridge_grid)
+        if any(not np.isfinite(g) or g <= 0.0 for g in g_vals):
+            raise ValidationError("gamma_grid elements must be finite positive numbers.")
+        if any(not np.isfinite(a) or a <= 0.0 for a in r_vals):
+            raise ValidationError("ridge_grid elements must be finite positive numbers.")
+        if not g_vals:
+            raise ValidationError("gamma_grid must be non-empty.")
+        if not r_vals:
+            raise ValidationError("ridge_grid must be non-empty.")
+        self.gamma_grid = g_vals
+        self.ridge_grid = r_vals
         self.n_folds = _validate_int(n_folds, "n_folds", 2)
         self._pqk: ProjectedQuantumKernel | None = None
         self._X_train: np.ndarray | None = None
@@ -1565,9 +1583,16 @@ class BuresWassersteinOTLayer:
         r = np.asarray(rho, dtype=np.complex128)
         s = np.asarray(sigma, dtype=np.complex128)
         if r.ndim != 2 or r.shape != s.shape or r.shape[0] != r.shape[1]:
-            raise ValueError("rho and sigma must be square matrices of identical shape.")
+            raise ValidationError("rho and sigma must be square matrices of identical shape.")
+        if not (np.all(np.isfinite(r)) and np.all(np.isfinite(s))):
+            raise ValidationError("rho and sigma must contain only finite values.")
         r = 0.5 * (r + r.conj().T)
         s = 0.5 * (s + s.conj().T)
+        if (
+            float(np.min(np.linalg.eigvalsh(r))) < -1e-8
+            or float(np.min(np.linalg.eigvalsh(s))) < -1e-8
+        ):
+            raise ValidationError("rho and sigma must be positive semidefinite.")
         r_sqrt, r_inv_sqrt = self._spd_sqrt_and_invsqrt(r, eps=self.reg_eps)
         inner = r_sqrt @ s @ r_sqrt
         inner = 0.5 * (inner + inner.conj().T)
@@ -1599,13 +1624,34 @@ class BuresWassersteinOTLayer:
         Compute the exact Bures-Wasserstein Fréchet barycenter via Alvarez-Esteban fixed-point
         iteration.
         """
-        ops = [
-            0.5 * (np.asarray(o, dtype=np.complex128) + np.asarray(o, dtype=np.complex128).conj().T)
-            for o in operators
-        ]
+        ops = []
+        expected_dim = None
+        for o in operators:
+            arr = np.asarray(o, dtype=np.complex128)
+            if (
+                arr.ndim != 2
+                or arr.shape[0] != arr.shape[1]
+                or arr.shape[0] == 0
+                or not np.all(np.isfinite(arr))
+            ):
+                raise ValidationError("Each operator must be a non-empty finite square matrix.")
+            if expected_dim is None:
+                expected_dim = arr.shape[0]
+            elif arr.shape[0] != expected_dim:
+                raise ValidationError(
+                    "All operators must share the same dimension; "
+                    f"expected {expected_dim}, got {arr.shape[0]}."
+                )
+            h = 0.5 * (arr + arr.conj().T)
+            min_ev = float(np.min(np.linalg.eigvalsh(h)))
+            if min_ev < -1e-9:
+                raise ValidationError(
+                    f"Each operator must be positive semidefinite; got min eigenvalue {min_ev:.3e}."
+                )
+            ops.append(h)
         m = len(ops)
         if m == 0:
-            raise ValueError("operators must be non-empty.")
+            raise ValidationError("operators must be non-empty.")
         if weights is None:
             w = np.full(m, 1.0 / m, dtype=np.float64)
         else:
@@ -1629,6 +1675,12 @@ class BuresWassersteinOTLayer:
                 acc += float(wk) * inner_sqrt
             b_next = b_inv_sqrt @ (acc @ acc) @ b_inv_sqrt
             b_next = 0.5 * (b_next + b_next.conj().T)
+            target_tr = sum(
+                float(wk) * float(np.real(np.trace(ok))) for wk, ok in zip(w, ops, strict=True)
+            )
+            cur_tr = float(np.real(np.trace(b_next)))
+            if cur_tr > 1e-15 and target_tr > 0.0:
+                b_next = b_next * (target_tr / cur_tr)
             diff = float(np.linalg.norm(b_next - bary, ord="fro"))
             bary = b_next
             if diff <= tol:
@@ -1668,19 +1720,35 @@ class BuresWassersteinOTLayer:
         pb = pb / float(np.sum(pb))
         log_a = np.log(np.maximum(pa, 1e-300))
         log_b = np.log(np.maximum(pb, 1e-300))
-        k_log = -c / reg_val
-        f = np.zeros_like(pa)
-        g = np.zeros_like(pb)
-        for _ in range(int(max_iter)):
-            f_prev = f
-            m_row = k_log + g[None, :]
-            m_row_max = np.max(m_row, axis=1, keepdims=True)
-            f = log_a - (m_row_max[:, 0] + np.log(np.sum(np.exp(m_row - m_row_max), axis=1)))
-            m_col = k_log + f[:, None]
-            m_col_max = np.max(m_col, axis=0, keepdims=True)
-            g = log_b - (m_col_max[0, :] + np.log(np.sum(np.exp(m_col - m_col_max), axis=0)))
-            if float(np.max(np.abs(f - f_prev))) < tol:
-                break
-        plan = np.exp(f[:, None] + k_log + g[None, :])
+        c_scale = float(np.max(np.abs(c)))
+        eps_start = max(reg_val, c_scale if c_scale > 0.0 else reg_val)
+        n_stages = (
+            1
+            if eps_start <= reg_val * 2.0
+            else max(2, int(math.ceil(math.log(eps_start / reg_val) / math.log(2.5))))
+        )
+        eps_schedule = (
+            [reg_val] if n_stages == 1 else list(np.geomspace(eps_start, reg_val, n_stages))
+        )
+        u = np.zeros_like(pa)
+        v = np.zeros_like(pb)
+        for s_idx, eps_cur in enumerate(eps_schedule):
+            k_log = -c / eps_cur
+            iters = int(max_iter) if s_idx == len(eps_schedule) - 1 else max(40, int(max_iter) // 2)
+            for _ in range(iters):
+                u_prev = u
+                m_row = k_log + v[None, :] / eps_cur
+                m_row_max = np.max(m_row, axis=1, keepdims=True)
+                u = eps_cur * (
+                    log_a - (m_row_max[:, 0] + np.log(np.sum(np.exp(m_row - m_row_max), axis=1)))
+                )
+                m_col = k_log + u[:, None] / eps_cur
+                m_col_max = np.max(m_col, axis=0, keepdims=True)
+                v = eps_cur * (
+                    log_b - (m_col_max[0, :] + np.log(np.sum(np.exp(m_col - m_col_max), axis=0)))
+                )
+                if float(np.max(np.abs(u - u_prev))) < tol * eps_cur:
+                    break
+        plan = np.exp((u[:, None] - c + v[None, :]) / reg_val)
         ot_cost = float(np.sum(plan * c))
         return ot_cost, plan

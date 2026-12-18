@@ -694,7 +694,7 @@ def state_fidelity_batch(states, rho):
         and r_arr.shape == (s_arr.shape[1], s_arr.shape[1])
     ):
         out = np.empty(s_arr.shape[0], dtype=np.float64)
-        _cpu_kernels.state_density_fidelity_batch(s_arr, r_arr, out, True)
+        _cpu_kernels.state_density_fidelity_batch(s_arr, r_arr, out, False)
         return out
     return np.real(np.einsum("bi,ij,bj->b", s_arr.conj(), r_arr, s_arr))
 
@@ -926,23 +926,104 @@ def _evolve_steps(circuit, states, bindings, ops, records, *, scratch=None):
     pending_1q = [None] * n if fuse_np else None
     if fuse_np and scratch is None:
         scratch = {}
+    _c_den_tape = (
+        getattr(_cpu_kernels, "execute_density_tape", None)
+        if (fuse_np and _cpu_kernels is not None and n >= 1)
+        else None
+    )
+    tape_ops: list[tuple[int, int, int, np.ndarray | None]] = []
 
-    def flush_qubits(qubits):
+    def flush_tape():
         nonlocal states
+        if not tape_ops:
+            return
+        if _c_den_tape is not None and states:
+            n_g = len(tape_ops)
+            op_arr = np.empty(n_g, dtype=np.int32)
+            q_arr = np.empty((n_g, 2), dtype=np.int32)
+            off_arr = np.empty(n_g, dtype=np.int64)
+            mat_chunks: list[np.ndarray] = []
+            cur_off = 0
+            for idx_g, (kind, qa, qb, mat) in enumerate(tape_ops):
+                op_arr[idx_g] = kind
+                q_arr[idx_g, 0] = qa
+                q_arr[idx_g, 1] = qb
+                if mat is not None:
+                    off_arr[idx_g] = cur_off
+                    mat_chunks.append(np.ascontiguousarray(mat, dtype=np.complex128).reshape(-1))
+                    cur_off += 16
+                else:
+                    off_arr[idx_g] = 0
+            mats_arr = (
+                np.concatenate(mat_chunks) if mat_chunks else np.empty(0, dtype=np.complex128)
+            )
+            dim_4n = 1 << (2 * n)
+            new_states = {}
+            for key, rho in states.items():
+                arr = np.ascontiguousarray(rho, dtype=np.complex128)
+                if not arr.flags.writeable:
+                    arr = arr.copy()
+                orig_shape = arr.shape
+                rows_view = arr.reshape(-1, dim_4n) if arr.size != dim_4n else arr.reshape(dim_4n)
+                _c_den_tape(rows_view, op_arr, q_arr, mats_arr, off_arr)
+                new_states[key] = arr.reshape(orig_shape)
+            states = new_states
+        else:
+            for kind, qa, qb, mat in tape_ops:
+                if kind == 0:
+                    states = {
+                        key: _apply_superop_1q_numpy(rho, mat, qa, n, inplace=True, scratch=scratch)
+                        for key, rho in states.items()
+                    }
+                elif kind == 1:
+                    states = {
+                        key: _apply_unitary_2q_numpy(
+                            rho, "cx", None, (qa, qb), n, inplace=True, scratch=scratch
+                        )
+                        for key, rho in states.items()
+                    }
+                elif kind == 2:
+                    states = {
+                        key: _apply_unitary_2q_numpy(
+                            rho, "cz", None, (qa, qb), n, inplace=True, scratch=scratch
+                        )
+                        for key, rho in states.items()
+                    }
+                elif kind == 3:
+                    states = {
+                        key: _apply_unitary_2q_numpy(
+                            rho, "swap", None, (qa, qb), n, inplace=True, scratch=scratch
+                        )
+                        for key, rho in states.items()
+                    }
+                else:
+                    states = {
+                        key: _apply_unitary_2q_numpy(
+                            rho, None, mat, (qa, qb), n, inplace=True, scratch=scratch
+                        )
+                        for key, rho in states.items()
+                    }
+        tape_ops.clear()
+
+    def queue_qubits(qubits):
         if not fuse_np:
             return
         for q in qubits:
             superop = pending_1q[q]
             if superop is not None:
                 pending_1q[q] = None
-                states = {
-                    key: _apply_superop_1q_numpy(rho, superop, q, n, inplace=True, scratch=scratch)
-                    for key, rho in states.items()
-                }
+                tape_ops.append((0, int(q), -1, superop))
+
+    def flush_qubits(qubits):
+        if not fuse_np:
+            return
+        queue_qubits(qubits)
+        flush_tape()
 
     def flush_all():
         if fuse_np:
-            flush_qubits(range(n))
+            queue_qubits(range(n))
+            flush_tape()
 
     for op, step in zip(circuit.operations, records.steps, strict=True):
         if op.name == "barrier":
@@ -970,6 +1051,7 @@ def _evolve_steps(circuit, states, bindings, ops, records, *, scratch=None):
             states = output
             continue
         if op.name == "classical_set":
+            flush_all()
             bit, value = op.clbits[0], int(op.params[0].constant)
             output = {}
             for key, rho in states.items():
@@ -1058,15 +1140,11 @@ def _evolve_steps(circuit, states, bindings, ops, records, *, scratch=None):
                     ops,
                 )
                 continue
-            flush_qubits(op.qubits)
             if fuse_np and len(op.qubits) == 2:
                 if op.name in {"cx", "cz", "swap"}:
-                    states = {
-                        key: _apply_unitary_2q_numpy(
-                            rho, op.name, None, op.qubits, n, inplace=True, scratch=scratch
-                        )
-                        for key, rho in states.items()
-                    }
+                    queue_qubits(op.qubits)
+                    kind = 1 if op.name == "cx" else (2 if op.name == "cz" else 3)
+                    tape_ops.append((kind, int(op.qubits[0]), int(op.qubits[1]), None))
                     continue
                 matrix = _gate_matrix(
                     op.name, [p.evaluate(bindings) for p in op.params], ops, op.matrix
@@ -1076,24 +1154,15 @@ def _evolve_steps(circuit, states, bindings, ops, records, *, scratch=None):
                     and matrix.ndim == 2
                     and matrix.dtype == np.dtype("complex128")
                 ):
-                    states = {
-                        key: _apply_unitary_2q_numpy(
-                            rho, None, matrix, op.qubits, n, inplace=True, scratch=scratch
-                        )
-                        for key, rho in states.items()
-                    }
+                    queue_qubits(op.qubits)
+                    tape_ops.append((4, int(op.qubits[0]), int(op.qubits[1]), matrix))
                     continue
-                states = _map_states(
-                    states,
-                    lambda rho, matrix=matrix, qubits=op.qubits: _conjugate(
-                        rho, matrix, qubits, n, ops
-                    ),
-                    ops,
+                flush_qubits(op.qubits)
+            else:
+                flush_qubits(op.qubits)
+                matrix = _gate_matrix(
+                    op.name, [p.evaluate(bindings) for p in op.params], ops, op.matrix
                 )
-                continue
-            matrix = _gate_matrix(
-                op.name, [p.evaluate(bindings) for p in op.params], ops, op.matrix
-            )
             states = _map_states(
                 states,
                 lambda rho, matrix=matrix, qubits=op.qubits: _conjugate(

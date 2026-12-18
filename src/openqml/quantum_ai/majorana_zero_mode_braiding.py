@@ -54,6 +54,8 @@ class MajoranaZeroModeBraidingEngine:
     def __init__(
         self, n_sites: int = 12, hopping_t: float = 1.0, pairing_delta: float = 1.0
     ) -> None:
+        if isinstance(n_sites, bool) or int(n_sites) < 2:
+            raise ValueError(f"n_sites must be an integer >= 2, got {n_sites!r}.")
         self.N: int = int(n_sites)
         self.t: float = float(hopping_t)
         self.delta: float = float(pairing_delta)
@@ -98,7 +100,8 @@ class MajoranaZeroModeBraidingEngine:
         e1 = float(evals[self.N + 1])
         psi0 = evecs[:, self.N]
         rho = np.abs(psi0[: self.N]) ** 2 + np.abs(psi0[self.N :]) ** 2
-        w_end2 = float(rho[:2].sum() + rho[-2:].sum())
+        end_idx = sorted({0, 1, self.N - 2, self.N - 1})
+        w_end2 = float(rho[end_idx].sum())
         return e0, e1, w_end2
 
     def run_majorana_braiding_audit(

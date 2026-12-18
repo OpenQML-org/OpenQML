@@ -74,7 +74,7 @@ def _package_installed(name: str) -> bool:
         return False
 
 
-def _detect_gpu_hint() -> bool:
+def _detect_gpu_hint() -> tuple[bool, str]:
     """Lightweight GPU presence check without eagerly importing torch or jax."""
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
@@ -82,20 +82,28 @@ def _detect_gpu_hint() -> bool:
         is_avail = getattr(cuda, "is_available", None)
         if callable(is_avail):
             try:
-                return bool(is_avail())
+                return bool(is_avail()), "verified"
             except Exception:
-                return False
+                return False, "verified"
     cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if cuda_visible is not None and cuda_visible.strip() in {"", "-1", "none", "None"}:
-        return False
-    return shutil.which("nvidia-smi") is not None
+        return False, "hint"
+    return shutil.which("nvidia-smi") is not None, "hint"
 
 
 def hardware_summary() -> dict:
     "Return a fast, lazy-import-safe summary of local compute readiness and auto-backend advice."
     c_simd = _c_simd_available()
     ml_ready = {pkg: _package_installed(pkg) for pkg in _ML_FRAMEWORKS}
-    gpu_detected = _detect_gpu_hint() and ml_ready.get("torch", False)
+    gpu_hint, gpu_mode = _detect_gpu_hint()
+    gpu_runtime_ready = (
+        ml_ready.get("torch", False)
+        or ml_ready.get("jax", False)
+        or _package_installed("cuquantum")
+        or _package_installed("cuquantum-python-cu12")
+        or _package_installed("cuquantum-python-cu13")
+    )
+    gpu_detected = gpu_hint and gpu_runtime_ready
     if gpu_detected:
         resolved_engine = "gpu (CUDA)"
         fallback_chain = ["gpu", "cpu", "numpy"]
@@ -109,6 +117,7 @@ def hardware_summary() -> dict:
         "cpu_count": os.cpu_count() or 1,
         "c_simd_kernel": c_simd,
         "gpu_detected": gpu_detected,
+        "gpu_detection_mode": gpu_mode,
         "ml_frameworks": ml_ready,
         "recommended_backend": "auto",
         "resolved_default_engine": resolved_engine,

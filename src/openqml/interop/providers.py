@@ -310,6 +310,16 @@ class QiskitEstimatorBackend:
                     bounded_expectations=False,
                 ),
             )
+        else:
+            object.__setattr__(
+                self,
+                "capabilities",
+                replace(
+                    self.capabilities,
+                    exact_expectations=True,
+                    bounded_expectations=True,
+                ),
+            )
         object.__setattr__(self, "_cache", CircuitCache(self.cache_size))
         object.__setattr__(self, "_readouts", CircuitCache(self.cache_size))
         object.__setattr__(self, "_transpiler_lock", RLock())
@@ -741,3 +751,216 @@ class CirqDensityBackend:
                 counts[key] = counts.get(key, 0) + 1
             rows.append(counts)
         return rows
+
+
+@dataclass(frozen=True)
+class OpenQASM3QPUBackend:
+    """Universal OpenQASM 3 QPU backend adapter with optional transpilation and M3 mitigation.
+
+    Wraps any caller-supplied OpenQASM 3 submission function ``submit_fn(qasm3_programs, shots)``
+    returning a sequence of measurement count mappings (one per circuit), so cloud or on-premise
+    QPUs (Amazon Braket, IonQ, Rigetti, Quantinuum, or custom hardware) plug directly into
+    ``QPUBackend``, ``PriorityBackend``, ``CostAwareBackend``, and ``UnifiedExecutor``.
+    """
+
+    submit_fn: object
+    name: str = "openqasm3-qpu"
+    max_qubits: int | None = None
+    target: object = None
+    optimization_level: int = 1
+    readout_mitigator: object = None
+    shots: int = 1024
+    capabilities: BackendCapabilities = field(
+        default_factory=lambda: BackendCapabilities(
+            device_type="QPU",
+            native_sampling=True,
+            native_expectations=True,
+            exact_expectations=False,
+            bounded_expectations=False,
+            sparse_observables=True,
+        )
+    )
+
+    def __post_init__(self):
+        if not callable(self.submit_fn):
+            raise ValidationError("OpenQASM3QPUBackend requires a callable submit_fn.")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValidationError("OpenQASM3QPUBackend name must be a non-empty string.")
+        if isinstance(self.shots, bool) or not isinstance(self.shots, int) or self.shots <= 0:
+            raise ValidationError("OpenQASM3QPUBackend shots must be a positive integer.")
+        if self.max_qubits is not None:
+            if (
+                isinstance(self.max_qubits, bool)
+                or not isinstance(self.max_qubits, int)
+                or self.max_qubits <= 0
+            ):
+                raise ValidationError("max_qubits must be a positive integer or None.")
+            object.__setattr__(
+                self,
+                "capabilities",
+                replace(self.capabilities, max_qubits=self.max_qubits),
+            )
+
+    def is_available(self) -> bool:
+        return callable(self.submit_fn)
+
+    def with_shots(self, shots: int) -> "OpenQASM3QPUBackend":
+        from ..runtime._validation import validate_shots
+
+        return replace(self, shots=validate_shots(shots))
+
+    def _compile_qasm3(self, circuit):
+        from .conversion import convert
+
+        work = circuit
+        if self.target is not None:
+            from .transpile import transpile
+
+            work = transpile(work, self.target, optimization_level=self.optimization_level).circuit
+        return convert(work, source="ir", target="openqasm3").value
+
+    def sample_batch(self, circuits, shots, *, options=None):
+        from ..runtime._validation import validate_shots
+
+        n_shots = validate_shots(shots)
+        if not circuits:
+            return []
+        if any(c.parameters for c in circuits):
+            raise ValidationError("QPU sampling requires fully bound circuits.")
+        if self.max_qubits is not None:
+            for c in circuits:
+                if c.num_qubits > self.max_qubits:
+                    raise ValidationError(
+                        f"Circuit requires {c.num_qubits} qubits, exceeding "
+                        f"backend max_qubits={self.max_qubits}."
+                    )
+        prepared = []
+        for c in circuits:
+            work = c
+            if self.target is not None and not any(op.name == "measure" for op in work.operations):
+                if work.num_clbits < work.num_qubits:
+                    from ..ir.core import Circuit as _IRCircuit
+
+                    work = _IRCircuit(
+                        work.num_qubits,
+                        operations=work.operations,
+                        num_clbits=work.num_qubits,
+                        global_phase=work.global_phase,
+                    )
+                for q in range(work.num_qubits):
+                    work = work.measure(q, q)
+            prepared.append(work)
+        qasm_batch = [self._compile_qasm3(c) for c in prepared]
+        raw_results = list(self.submit_fn(qasm_batch, n_shots))
+        if len(raw_results) != len(circuits):
+            raise BackendJobError(
+                f"QPU submit_fn returned {len(raw_results)} results for {len(circuits)} circuits.",
+                stage="result",
+            )
+        if self.readout_mitigator is None:
+            return [dict(r) for r in raw_results]
+        mitigated_rows = []
+        for counts in raw_results:
+            probs = self.readout_mitigator.apply(dict(counts))
+            clipped = {k: max(0.0, float(v)) for k, v in probs.items()}
+            total = sum(clipped.values())
+            if total <= 0.0:
+                mitigated_rows.append(dict(counts))
+            else:
+                exact = [(k, v / total * n_shots) for k, v in clipped.items() if v > 0.0]
+                floored = {k: int(val) for k, val in exact}
+                rem = n_shots - sum(floored.values())
+                if rem > 0:
+                    order = sorted(
+                        exact,
+                        key=lambda kv: (kv[1] - int(kv[1]), kv[1]),
+                        reverse=True,
+                    )
+                    for k, _ in order[:rem]:
+                        floored[k] += 1
+                mitigated_rows.append({k: v for k, v in floored.items() if v > 0})
+        return mitigated_rows
+
+    def expectations_batch(self, circuits, observables, *, options=None):
+        from ..ir.observables import _pauli_terms
+        from ..sim.batch import _observables
+
+        if self.max_qubits is not None:
+            for c in circuits:
+                if c.num_qubits > self.max_qubits:
+                    raise ValidationError(
+                        f"Circuit requires {c.num_qubits} qubits, exceeding "
+                        f"backend max_qubits={self.max_qubits}."
+                    )
+        observables = _observables(observables, circuits, allow_sparse=True)
+        if not circuits:
+            return np.empty((0, len(observables)), dtype=float)
+        if any(c.parameters for c in circuits):
+            raise ValidationError("QPU expectations require fully bound circuits.")
+        if any(c.has_measurements for c in circuits):
+            raise ValidationError(
+                "QPU expectations require circuits without explicit measurements."
+            )
+
+        basis_circuits = []
+        term_map = []
+        for c_idx, circuit in enumerate(circuits):
+            basis_index: dict[tuple[tuple[int, str], ...], int] = {}
+            for o_idx, obs in enumerate(observables):
+                for term in _pauli_terms(obs):
+                    coeff = float(term.coefficient)
+                    if coeff == 0.0:
+                        continue
+                    active = tuple(
+                        (q, p) for q, p in enumerate(term.paulis) if p in ("X", "Y", "Z")
+                    )
+                    if not active:
+                        term_map.append((c_idx, o_idx, -1, coeff, ()))
+                        continue
+                    if active not in basis_index:
+                        rot = circuit
+                        for q, p in active:
+                            if p == "X":
+                                rot = rot.h(q)
+                            elif p == "Y":
+                                rot = rot.sdg(q).h(q)
+                        # Append terminal measurements in logical order BEFORE transpilation so
+                        # topology routing remaps physical qubits while preserving clbit index q.
+                        if rot.num_clbits < rot.num_qubits:
+                            from ..ir.core import Circuit as _IRCircuit
+
+                            rot = _IRCircuit(
+                                rot.num_qubits,
+                                operations=rot.operations,
+                                num_clbits=rot.num_qubits,
+                                global_phase=rot.global_phase,
+                            )
+                        for q in range(rot.num_qubits):
+                            rot = rot.measure(q, q)
+                        basis_index[active] = len(basis_circuits)
+                        basis_circuits.append(rot)
+                    term_map.append(
+                        (c_idx, o_idx, basis_index[active], coeff, tuple(q for q, _ in active))
+                    )
+
+        counts_list = (
+            self.sample_batch(basis_circuits, self.shots, options=options) if basis_circuits else []
+        )
+        out = np.zeros((len(circuits), len(observables)), dtype=float)
+        for c_idx, o_idx, b_idx, coeff, qubits in term_map:
+            if b_idx < 0:
+                out[c_idx, o_idx] += coeff
+                continue
+            counts = counts_list[b_idx]
+            tot = float(sum(counts.values()))
+            if tot <= 0.0:
+                continue
+            exp_val = 0.0
+            for bitstr, cnt in counts.items():
+                parity = 1.0
+                for q in qubits:
+                    if q < len(bitstr) and bitstr[q] == "1":
+                        parity = -parity
+                exp_val += parity * (cnt / tot)
+            out[c_idx, o_idx] += coeff * exp_val
+        return out

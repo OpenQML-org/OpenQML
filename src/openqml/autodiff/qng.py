@@ -956,19 +956,20 @@ class QuantumNaturalGradientOptimizer:
                 used_lam = min(self.damping_bounds[1], max(10.0 * used_lam, 1e-6))
 
         from scipy.linalg import cho_factor, cho_solve
+        from scipy.linalg.lapack import dpocon
 
         used_lam = lam
         diag_idx = np.arange(n)
         for _ in range(8):
             reg = g_sym.copy()
             reg[diag_idx, diag_idx] += used_lam
+            anorm = float(np.max(np.sum(np.abs(reg), axis=0)))
             try:
                 c_fac = cho_factor(reg, lower=True, overwrite_a=True, check_finite=False)
                 dx = cho_solve(c_fac, grad, check_finite=False)
-                evals = np.linalg.eigvalsh(g_sym)
-                lo = float(evals[0]) + used_lam
-                hi = float(evals[-1]) + used_lam
-                return np.asarray(dx, dtype=np.float64), used_lam, hi / max(lo, 1e-30)
+                rcond, info = dpocon(c_fac[0], anorm, uplo="L")
+                cond = (1.0 / max(float(rcond), 1e-30)) if info == 0 and rcond > 0.0 else 1e30
+                return np.asarray(dx, dtype=np.float64), used_lam, cond
             except np.linalg.LinAlgError:
                 used_lam = min(self.damping_bounds[1], max(10.0 * used_lam, 1e-6))
 
@@ -1264,7 +1265,11 @@ class QuantumNaturalGradientOptimizer:
             if observable is None:
                 raise ValidationError("observable is required when minimizing a Circuit.")
             circ = circuit_or_loss
-            param_names = tuple(parameters) if parameters is not None else tuple(circ.parameters)
+            param_names = (
+                tuple(p.name if hasattr(p, "name") else p for p in parameters)
+                if parameters is not None
+                else tuple(circ.parameters)
+            )
             if len(param_names) != theta.shape[0]:
                 raise ValidationError(
                     f"init_params length {theta.shape[0]} does not match circuit "

@@ -21,10 +21,25 @@ from ._qasm import DEFAULT_MAX_REGISTER_BITS
 def detect_framework(value):
     if isinstance(value, Circuit):
         return "ir"
-    if isinstance(value, str) and value.lstrip().startswith(("OPENQASM", "//", "/*")):
-        from ._qasm import clean_source, validate_header
+    if isinstance(value, str):
+        stripped = value.lstrip()
+        if stripped.startswith(("OPENQASM", "//", "/*")):
+            from ._qasm import clean_source, validate_header
 
-        return f"openqasm{validate_header(clean_source(value))}"
+            return f"openqasm{validate_header(clean_source(value))}"
+        if stripped.startswith("{"):
+            import json
+
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("schema") in {
+                "openqml.ir",
+                "openqml.universal_ir",
+                "openqml.portable_program",
+            }:
+                return "json"
     modules = tuple(base.__module__ for base in type(value).__mro__)
     if any(module.startswith("qiskit") for module in modules):
         return "qiskit"

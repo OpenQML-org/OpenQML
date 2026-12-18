@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.linalg import expm, solve_continuous_lyapunov
+from scipy.linalg import solve_continuous_lyapunov
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,34 +93,52 @@ def bures_wasserstein_geodesic(
     """Closed-form Bures-Wasserstein geodesic transport on the positive cone with trace-1
     projection.
     """
+    if not np.isfinite(reg) or reg < 0.0:
+        raise ValueError("reg must be finite and non-negative.")
+    if not np.isfinite(t) or t < 0.0 or t > 1.0:
+        raise ValueError("t must be finite and in [0, 1].")
     r0 = _sym_hermitian(np.asarray(rho0, dtype=np.complex128))
     r1 = _sym_hermitian(np.asarray(rho1, dtype=np.complex128))
+    if not np.all(np.isfinite(r0)) or not np.all(np.isfinite(r1)):
+        raise ValueError("Input density matrices must be finite.")
     d = r0.shape[0]
     eye = np.eye(d, dtype=np.complex128)
 
-    r0_sqrt = _psd_sqrt(r0, reg=reg)
-    r0_inv_sqrt = _psd_inv_sqrt(r0, reg=reg)
+    w0, v0 = np.linalg.eigh(r0)
+    w0_pos = np.maximum(w0, reg)
+    r0_sqrt = (v0 * np.sqrt(w0_pos)[None, :]) @ v0.conj().T
+    pos_mask = w0_pos > 1e-15
+    inv_sqrt_vals = np.where(pos_mask, 1.0 / np.sqrt(np.where(pos_mask, w0_pos, 1.0)), 0.0)
+    r0_inv_sqrt = (v0 * inv_sqrt_vals[None, :]) @ v0.conj().T
+    r0_reg = _sym_hermitian((v0 * w0_pos[None, :]) @ v0.conj().T)
     mid = _sym_hermitian(r0_sqrt @ r1 @ r0_sqrt)
-    mid_sqrt = _psd_sqrt(mid, reg=reg)
+    mid_sqrt = _psd_sqrt(mid, reg=0.0)
     T_map = _sym_hermitian(r0_inv_sqrt @ mid_sqrt @ r0_inv_sqrt)
 
     fidelity_sqrt = float(np.real(np.trace(mid_sqrt)))
     bures_dist = float(np.sqrt(max(2.0 * (1.0 - min(fidelity_sqrt, 1.0)), 0.0)))
 
     M_t = (1.0 - t) * eye + t * T_map
-    rho_tilde = _sym_hermitian(M_t @ r0 @ M_t)
+    rho_tilde = _sym_hermitian(M_t @ r0_reg @ M_t)
     tr_tilde = float(np.real(np.trace(rho_tilde)))
+    if not np.isfinite(tr_tilde) or tr_tilde <= 0.0:
+        raise ValueError("Geodesic endpoint density matrices must yield positive trace.")
     rho_t = rho_tilde / tr_tilde
 
     # Exact derivative of normalized path rho_t = rho_tilde / Tr(rho_tilde)
     dM = T_map - eye
-    drho_tilde = _sym_hermitian(dM @ r0 @ M_t + M_t @ r0 @ dM)
+    drho_tilde = _sym_hermitian(dM @ r0_reg @ M_t + M_t @ r0_reg @ dM)
     dtr = float(np.real(np.trace(drho_tilde)))
     vel = _sym_hermitian((drho_tilde - dtr * rho_t) / tr_tilde)
     vel = vel - (np.trace(vel) / d) * eye
 
-    bures_vel_norm = bures_metric_norm(rho_t, vel)
-    min_eig = float(np.min(np.linalg.eigvalsh(rho_t)))
+    # Single eigh(rho_t) for both min_eig and exact spectral Lyapunov norm
+    wt, vt = np.linalg.eigh(rho_t)
+    min_eig = float(wt[0])
+    wt_reg = wt + 1e-10
+    v_eig = vt.conj().T @ vel @ vt
+    l_eig = (2.0 * v_eig) / (wt_reg[:, None] + wt_reg[None, :])
+    bures_vel_norm = float(np.sqrt(max(0.0, 0.5 * float(np.sum(np.real(v_eig.conj() * l_eig))))))
     trace_err = abs(float(np.real(np.trace(rho_t))) - 1.0)
     return BuresGeodesicResult(
         rho_t=rho_t,
@@ -141,7 +159,13 @@ def quantum_diffusion_forward_lindblad(
     """Exact forward quantum Fokker-Planck depolarization under local single-qubit weak Pauli
     measurements.
     """
+    if not np.isfinite(t) or t < 0.0:
+        raise ValueError("t must be finite and non-negative.")
+    if not np.isfinite(gamma) or gamma < 0.0:
+        raise ValueError("gamma must be finite and non-negative.")
     r0 = _sym_hermitian(np.asarray(rho0, dtype=np.complex128))
+    if not np.all(np.isfinite(r0)):
+        raise ValueError("rho0 must be finite.")
     dim = r0.shape[0]
     n_qubits = int(round(np.log2(dim)))
     if (1 << n_qubits) != dim:
@@ -173,8 +197,8 @@ def quantum_diffusion_forward_lindblad(
 
     purity = float(np.real(np.trace(rho @ rho)))
     mixed = np.eye(dim, dtype=np.complex128) / dim
-    svals = np.linalg.svd(rho - mixed, compute_uv=False)
-    trace_dist = float(0.5 * np.sum(svals))
+    evals_diff = np.linalg.eigvalsh(rho - mixed)
+    trace_dist = float(0.5 * np.sum(np.abs(evals_diff)))
     trace_err = abs(float(np.real(np.trace(rho))) - 1.0)
     return QuantumDiffusionResult(
         rho_t=rho,
@@ -193,10 +217,24 @@ def quantum_score_matching_reverse_step(
     |psi_t>.
     """
     psi = np.asarray(psi_t, dtype=np.complex128)
-    H = _sym_hermitian(np.asarray(h_control, dtype=np.complex128))
-    U = expm(-1j * H * float(dt))
-    out = U @ psi
-    return out / np.linalg.norm(out)
+    if psi.ndim != 1 or psi.size == 0 or not np.all(np.isfinite(psi)):
+        raise ValueError("Input state must be finite and have non-zero norm.")
+    psi_norm = float(np.linalg.norm(psi))
+    if not np.isfinite(psi_norm) or psi_norm <= 0.0:
+        raise ValueError("Input state must be finite and have non-zero norm.")
+    dt_f = float(dt)
+    if not np.isfinite(dt_f):
+        raise ValueError("dt must be finite.")
+    h_raw = np.asarray(h_control, dtype=np.complex128)
+    if h_raw.ndim != 2 or h_raw.shape != (psi.size, psi.size) or not np.all(np.isfinite(h_raw)):
+        raise ValueError("h_control must be a finite square matrix matching psi_t.")
+    H = _sym_hermitian(h_raw)
+    w, v = np.linalg.eigh(H)
+    out = v @ (np.exp(-1j * w * dt_f) * (v.conj().T @ psi))
+    nrm = float(np.linalg.norm(out))
+    if not np.isfinite(nrm) or nrm <= 0.0:
+        raise ValueError("Input state must be finite and have non-zero norm.")
+    return out / nrm
 
 
 def qsp_analytic_qntk(
@@ -246,7 +284,7 @@ def analyze_qntk_and_dqntk(
     evals = np.linalg.eigvalsh(K)
     lam_max = float(max(evals[-1], 1e-15))
     pos_evals = evals[evals > 1e-12]
-    lam_min = float(pos_evals[0]) if pos_evals.size > 0 else 1e-12
+    lam_min = float(pos_evals[0]) if pos_evals.size > 0 else lam_max
     eta_crit = 2.0 / lam_max
     kappa = lam_max / lam_min
     tau_slow = 2.0 * kappa

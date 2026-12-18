@@ -8,8 +8,6 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..errors import ValidationError
-from ..ir.core import Circuit
-from ..sim.dense import statevector
 
 
 @dataclass(frozen=True)
@@ -155,20 +153,84 @@ class QuantumCopulaPlan:
             grid[:, j] = (kj + 0.5) / scale
         self._u_grid = np.clip(grid, 1e-6, 1.0 - 1e-6)
 
-    def _probabilities(self, theta: np.ndarray) -> np.ndarray:
-        c = Circuit(self.n_qubits)
+    def _cx_ring_perm(self) -> np.ndarray:
+        perm = getattr(self, "_cached_cx_perm", None)
+        if perm is not None:
+            return perm
+        n = self.n_qubits
+        dim = 1 << n
+        idx = np.arange(dim, dtype=np.int64)
+        for q in range(n - 1):
+            c_shift = n - 1 - q
+            t_mask = 1 << (n - 2 - q)
+            idx ^= ((idx >> c_shift) & 1) * t_mask
+        if n > 2:
+            t_mask = 1 << (n - 1)
+            idx ^= (idx & 1) * t_mask
+        self._cached_cx_perm = idx
+        self._cached_cx_inv_perm = np.argsort(idx)
+        return idx
+
+    def _apply_ry_real(self, psi: np.ndarray, q: int, angle: float) -> np.ndarray:
+        n = self.n_qubits
+        c = math.cos(0.5 * angle)
+        s = math.sin(0.5 * angle)
+        view = psi.reshape(1 << q, 2, 1 << (n - 1 - q))
+        v0 = view[:, 0, :].copy()
+        v1 = view[:, 1, :].copy()
+        view[:, 0, :] = c * v0 - s * v1
+        view[:, 1, :] = s * v0 + c * v1
+        return psi
+
+    def _forward_and_adjoint_grad(
+        self, theta: np.ndarray, grad_p: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        n = self.n_qubits
+        n_layers = self.config.n_layers
+        perm = self._cx_ring_perm()
+        inv_perm = self._cached_cx_inv_perm
+        psi = np.zeros(1 << n, dtype=np.float64)
+        psi[0] = 1.0
         idx = 0
-        for _ in range(self.config.n_layers):
-            for q in range(self.n_qubits):
-                c = c.ry(float(theta[idx]), q)
+        for _ in range(n_layers):
+            for q in range(n):
+                self._apply_ry_real(psi, q, float(theta[idx]))
                 idx += 1
-            for q in range(self.n_qubits - 1):
-                c = c.cx(q, q + 1)
-            if self.n_qubits > 2:
-                c = c.cx(self.n_qubits - 1, 0)
-        sv = np.asarray(statevector(c), dtype=np.complex128)
-        probs = np.abs(sv) ** 2
-        return probs / np.sum(probs)
+            psi = psi[inv_perm]
+        probs = psi * psi
+        probs_sum = float(np.sum(probs))
+        probs_norm = probs / probs_sum
+        if grad_p is None:
+            return probs_norm, None
+
+        # Exact adjoint backward pass for L(p) with dL/dp = grad_p (p = psi^2)
+        lam = 2.0 * (grad_p / probs_sum) * psi
+        grad = np.empty_like(theta)
+        idx = self._n_params - 1
+        for _ in range(n_layers - 1, -1, -1):
+            psi = psi[perm]
+            lam = lam[perm]
+            for q in range(n - 1, -1, -1):
+                angle = float(theta[idx])
+                self._apply_ry_real(psi, q, -angle)
+                # dRY/dtheta |psi_before> = 0.5 * (-Y_i) @ RY(angle)|psi_before>
+                # d|psi_after>/dtheta = 0.5 * [[0, -1], [1, 0]] |psi_after>
+                view_p = psi.reshape(1 << q, 2, 1 << (n - 1 - q))
+                view_l = lam.reshape(1 << q, 2, 1 << (n - 1 - q))
+                c = math.cos(0.5 * angle)
+                s = math.sin(0.5 * angle)
+                p0 = view_p[:, 0, :]
+                p1 = view_p[:, 1, :]
+                dp0 = -0.5 * (s * p0 + c * p1)
+                dp1 = 0.5 * (c * p0 - s * p1)
+                grad[idx] = float(np.sum(view_l[:, 0, :] * dp0 + view_l[:, 1, :] * dp1))
+                self._apply_ry_real(lam, q, -angle)
+                idx -= 1
+        return probs_norm, grad
+
+    def _probabilities(self, theta: np.ndarray) -> np.ndarray:
+        probs, _ = self._forward_and_adjoint_grad(theta, None)
+        return probs
 
     def fit(self, returns: np.ndarray) -> CopulaFitResult:
         """Fit QCBM copula to historical asset returns (N, d) via exact parameter-shift MMD^2."""
@@ -207,15 +269,9 @@ class QuantumCopulaPlan:
             mmd2 = float(p @ (K_gg @ p) - 2.0 * np.dot(p, k_gd_mean) + data_term)
             history.append(mmd2)
 
-            # Exact parameter-shift gradient: d(MMD^2)/dtheta_k = (p+ - p-)^T (K_gg p - k_gd_mean)
-            grad_p = K_gg @ p - k_gd_mean
-            grad = np.empty_like(theta)
-            for k in range(self._n_params):
-                tp = theta.copy()
-                tm = theta.copy()
-                tp[k] += 0.5 * math.pi
-                tm[k] -= 0.5 * math.pi
-                grad[k] = float(np.dot(self._probabilities(tp) - self._probabilities(tm), grad_p))
+            # Exact adjoint gradient: d(MMD^2)/dtheta_k = 2 * (dp/dtheta_k)^T (K_gg p - k_gd_mean)
+            grad_p = 2.0 * (K_gg @ p - k_gd_mean)
+            _, grad = self._forward_and_adjoint_grad(theta, grad_p)
 
             m_adam = 0.9 * m_adam + 0.1 * grad
             v_adam = 0.999 * v_adam + 0.001 * (grad * grad)

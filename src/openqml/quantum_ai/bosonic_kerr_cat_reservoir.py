@@ -154,6 +154,10 @@ class BosonicKerrCatReservoirEngine:
         # Evolution exp(-i H t) applies exp(-i (2 alpha eps_z t) Z_L) = exp(-i (angle/2) Z_L)
         # => t_gate = angle / (4 * alpha * eps_z). For angle = pi/2: t_gate = pi / (8 * alpha *
         # eps_z).
+        if float(alpha) <= 0.0 or float(eps_z) <= 0.0:
+            raise ValueError(
+                f"alpha and eps_z must be positive; got alpha={alpha!r}, eps_z={eps_z!r}."
+            )
         t_gate = float(angle / (4.0 * alpha * eps_z))
         h_drive = self.kerr_cat_hamiltonian(alpha, detuning=0.0) + eps_z * (self.a + self.adag)
         evals, evecs = np.linalg.eigh(h_drive)

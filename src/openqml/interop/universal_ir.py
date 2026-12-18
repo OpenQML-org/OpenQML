@@ -132,10 +132,10 @@ _JSON_IR_SCHEMAS = frozenset({"openqml.universal_ir", "openqml.ir", "openqml.por
 # Standard ECR unitary matrix in MSB qubit order (matching Qiskit ECRGate up to wire convention).
 _ECR_MATRIX = (1.0 / math.sqrt(2.0)) * np.array(
     [
-        [0.0, 1.0, 0.0, 1.0j],
-        [1.0, 0.0, -1.0j, 0.0],
-        [0.0, 1.0j, 0.0, 1.0],
-        [-1.0j, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0, 1.0j],
+        [0.0, 0.0, 1.0j, 1.0],
+        [1.0, -1.0j, 0.0, 0.0],
+        [-1.0j, 1.0, 0.0, 0.0],
     ],
     dtype=np.complex128,
 )
@@ -311,25 +311,29 @@ def _process_fidelity(u_ref: np.ndarray, u_cmp: np.ndarray) -> float:
     return float(min(1.0, overlap * overlap))
 
 
-def _append_1q_zyz(ops: list[Operation], q: int, mat: np.ndarray, *, atol: float) -> None:
-    _, beta, gamma, delta = zyz_decompose(mat, atol=atol)
+def _append_1q_zyz(ops: list[Operation], q: int, mat: np.ndarray, *, atol: float) -> float:
+    alpha, beta, gamma, delta = zyz_decompose(mat, atol=atol)
     if abs(delta) > atol:
         ops.append(Operation("rz", (q,), (delta,)))
     if abs(gamma) > atol:
         ops.append(Operation("ry", (q,), (gamma,)))
     if abs(beta) > atol:
         ops.append(Operation("rz", (q,), (beta,)))
+    return float(alpha)
 
 
-def _synthesize_2q_unitary(mat: np.ndarray, q0: int, q1: int, *, atol: float) -> list[Operation]:
+def _synthesize_2q_unitary_with_phase(
+    mat: np.ndarray, q0: int, q1: int, *, atol: float
+) -> tuple[list[Operation], float]:
     """Exact pure-NumPy KAK + ZYZ synthesis of any 4x4 unitary into {rz, ry, rx, h, cx}."""
     kd = kak_decompose(mat)
     cx_w, cy_w, cz_w = kd.coordinates
     a1, b1 = kd.left_single
     a2, b2 = kd.right_single
     ops: list[Operation] = []
-    _append_1q_zyz(ops, q0, a2, atol=atol)
-    _append_1q_zyz(ops, q1, b2, atol=atol)
+    phase = float(kd.global_phase)
+    phase += _append_1q_zyz(ops, q0, a2, atol=atol)
+    phase += _append_1q_zyz(ops, q1, b2, atol=atol)
     if abs(cz_w) > atol:
         ops.append(Operation("cx", (q0, q1)))
         ops.append(Operation("rz", (q1,), (-2.0 * cz_w,)))
@@ -350,8 +354,13 @@ def _synthesize_2q_unitary(mat: np.ndarray, q0: int, q1: int, *, atol: float) ->
         ops.append(Operation("cx", (q0, q1)))
         ops.append(Operation("rx", (q0,), (-math.pi / 2.0,)))
         ops.append(Operation("rx", (q1,), (-math.pi / 2.0,)))
-    _append_1q_zyz(ops, q0, a1, atol=atol)
-    _append_1q_zyz(ops, q1, b1, atol=atol)
+    phase += _append_1q_zyz(ops, q0, a1, atol=atol)
+    phase += _append_1q_zyz(ops, q1, b1, atol=atol)
+    return ops, phase
+
+
+def _synthesize_2q_unitary(mat: np.ndarray, q0: int, q1: int, *, atol: float) -> list[Operation]:
+    ops, _ = _synthesize_2q_unitary_with_phase(mat, q0, q1, atol=atol)
     return ops
 
 
@@ -468,20 +477,20 @@ def _synthesize_nq_unitary(
     return ops
 
 
-def _lower_operation(
+def _lower_operation_with_phase(
     op: Operation,
     legal_basis: frozenset[str],
     *,
     atol: float = 1e-10,
-) -> tuple[list[Operation], list[str]]:
+) -> tuple[list[Operation], list[str], Any]:
     """Lower a single Operation recursively into legal_basis.
 
-    Returns (lowered_ops, lowered_gate_names).
+    Returns (lowered_ops, lowered_gate_names, phase_delta).
     """
     name = op.name
     if op.kraus is not None:
         if name in legal_basis and op.condition is None and not op.blocks:
-            return [op], []
+            return [op], [], 0.0
         raise ValidationError(f"Operation {name!r} with Kraus operators cannot be lowered.")
     if op.condition is not None and name != "if_else":
         raise ValidationError(
@@ -496,44 +505,54 @@ def _lower_operation(
         lowered_names: list[str] = []
         for blk in op.blocks:
             sub_ops: list[Operation] = []
+            blk_phase: Any = 0.0
             for sop in blk.operations:
-                l_ops, l_names = _lower_operation(sop, legal_basis, atol=atol)
+                l_ops, l_names, l_phase = _lower_operation_with_phase(sop, legal_basis, atol=atol)
                 sub_ops.extend(l_ops)
                 lowered_names.extend(l_names)
+                if l_phase != 0.0:
+                    blk_phase = blk_phase + l_phase
             new_blocks.append(
                 Circuit(
                     blk.num_qubits,
                     operations=tuple(sub_ops),
                     num_clbits=blk.num_clbits,
-                    global_phase=blk.global_phase,
+                    global_phase=blk.global_phase + blk_phase
+                    if blk_phase != 0.0
+                    else blk.global_phase,
                 )
             )
-        return [
-            Operation(
-                op.name,
-                op.qubits,
-                op.params,
-                op.clbits,
-                op.matrix,
-                op.kraus,
-                op.condition,
-                tuple(new_blocks),
-            )
-        ], lowered_names
+        return (
+            [
+                Operation(
+                    op.name,
+                    op.qubits,
+                    op.params,
+                    op.clbits,
+                    op.matrix,
+                    op.kraus,
+                    op.condition,
+                    tuple(new_blocks),
+                )
+            ],
+            lowered_names,
+            0.0,
+        )
 
     if name in legal_basis:
-        return [op], []
+        return [op], [], 0.0
 
     q = op.qubits
     p = op.params
     expanded: list[Operation] = []
+    phase_delta: Any = 0.0
 
     if name == "unitary":
         mat = np.asarray(op.matrix, dtype=np.complex128)
         if len(q) == 1:
-            _append_1q_zyz(expanded, q[0], mat, atol=atol)
+            phase_delta = _append_1q_zyz(expanded, q[0], mat, atol=atol)
         elif len(q) == 2:
-            expanded = _synthesize_2q_unitary(mat, q[0], q[1], atol=atol)
+            expanded, phase_delta = _synthesize_2q_unitary_with_phase(mat, q[0], q[1], atol=atol)
         else:
             expanded = _synthesize_nq_unitary(mat, q, atol=atol)
     elif name == "u":
@@ -543,6 +562,7 @@ def _lower_operation(
             Operation("ry", q, (theta,)),
             Operation("rz", q, (phi,)),
         ]
+        phase_delta = 0.5 * (phi + lam)
     elif name == "sxdg":
         expanded = [
             Operation("h", q),
@@ -706,10 +726,23 @@ def _lower_operation(
     final_ops: list[Operation] = []
     lowered_names: list[str] = [name]
     for sop in expanded:
-        sub_ops, sub_names = _lower_operation(sop, legal_basis, atol=atol)
+        sub_ops, sub_names, sub_phase = _lower_operation_with_phase(sop, legal_basis, atol=atol)
         final_ops.extend(sub_ops)
         lowered_names.extend(sub_names)
-    return final_ops, lowered_names
+        if sub_phase != 0.0:
+            phase_delta = phase_delta + sub_phase
+    return final_ops, lowered_names, phase_delta
+
+
+def _lower_operation(
+    op: Operation,
+    legal_basis: frozenset[str],
+    *,
+    atol: float = 1e-10,
+) -> tuple[list[Operation], list[str]]:
+    """Lower a single Operation recursively into legal_basis."""
+    ops, names, _ = _lower_operation_with_phase(op, legal_basis, atol=atol)
+    return ops, names
 
 
 def _lower_circuit_to_dialect(
@@ -735,6 +768,7 @@ def _lower_circuit_to_dialect(
     lowered_counts: dict[str, int] = {}
     out_ops: list[Operation] = []
     any_changed = False
+    total_phase_delta: Any = 0.0
     for op in work.operations:
         if op.blocks and op.name in legal_basis:
             new_blocks: list[Circuit] = []
@@ -767,8 +801,11 @@ def _lower_circuit_to_dialect(
         ):
             out_ops.append(op)
             continue
-        l_ops, l_names = _lower_operation(op, legal_basis, atol=atol)
+        l_ops, l_names, l_phase = _lower_operation_with_phase(op, legal_basis, atol=atol)
         out_ops.extend(l_ops)
+        if l_phase != 0.0:
+            total_phase_delta = total_phase_delta + l_phase
+            any_changed = True
         if l_names or len(l_ops) != 1 or l_ops[0] is not op:
             any_changed = True
         for g in l_names:
@@ -778,11 +815,14 @@ def _lower_circuit_to_dialect(
         return work, lowered_counts, 0, preserved_semantics, tuple(notes)
 
     orig_depth = _circuit_depth(circuit)
+    new_global_phase = (
+        work.global_phase + total_phase_delta if total_phase_delta != 0.0 else work.global_phase
+    )
     lowered = Circuit(
         work.num_qubits,
         operations=tuple(out_ops),
         num_clbits=work.num_clbits,
-        global_phase=work.global_phase,
+        global_phase=new_global_phase,
     )
     new_depth = _circuit_depth(lowered)
     depth_delta = new_depth - orig_depth
@@ -1075,7 +1115,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 mods.append(GateModifier("pow", exponent=exp_val))
         return mods, ctrl_count
 
-    _GPHASE_ZERO_RE = re.compile(r"^gphase\s*\(([^)]+)\)$", re.IGNORECASE)
+    _GPHASE_ZERO_RE = re.compile(r"^gphase\s*\((.+)\)$", re.IGNORECASE)
 
     def _lower_modified_gphase(
         params_gp: tuple[float, ...],
@@ -1132,7 +1172,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         actual_params: tuple[float, ...],
         actual_qubits: tuple[int, ...],
         depth: int = 0,
-    ) -> list[Operation]:
+    ) -> tuple[list[Operation], float]:
         if depth > 32:
             raise ValidationError(
                 f"Custom gate expansion for {cg_name!r} exceeds maximum recursion depth (32)."
@@ -1151,6 +1191,7 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         p_env = dict(zip(formal_params, actual_params, strict=True))
         q_env = dict(zip(formal_qubits, actual_qubits, strict=True))
         ops_out: list[Operation] = []
+        gphase_acc = 0.0
         for bstmt in body_stmts:
             if "@" in bstmt:
                 bparts = [pt.strip() for pt in bstmt.split("@")]
@@ -1159,6 +1200,16 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             else:
                 bmods, bctrl_n = [], 0
                 bcall = bstmt
+            bmg0 = _GPHASE_ZERO_RE.match(bcall)
+            if bmg0:
+                gp_params = tuple(
+                    _eval_numeric_expr(a, env=p_env) for a in bmg0.group(1).split(",") if a.strip()
+                )
+                gp_ops, theta_zero = _lower_modified_gphase(gp_params, [], bmods, bctrl_n)
+                ops_out.extend(gp_ops)
+                if theta_zero is not None:
+                    gphase_acc += float(theta_zero)
+                continue
             bmg = _GATE_CALL_RE.match(bcall)
             if not bmg:
                 raise ValidationError(f"Invalid statement {bstmt!r} in custom gate {cg_name!r}.")
@@ -1190,8 +1241,10 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                     f"Duplicate qubit wire in custom gate {cg_name!r} body: {sall_q}."
                 )
             if sname == "gphase":
-                gp_ops, _ = _lower_modified_gphase(sparams, sall_q, bmods, bctrl_n)
+                gp_ops, theta_zero = _lower_modified_gphase(sparams, sall_q, bmods, bctrl_n)
                 ops_out.extend(gp_ops)
+                if theta_zero is not None:
+                    gphase_acc += float(theta_zero)
                 continue
             if bmods:
                 if len(sall_q) <= bctrl_n:
@@ -1205,29 +1258,32 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
                 sctrl = ()
                 stgt = tuple(sall_q)
 
+            sub_gp = 0.0
             if sname in custom_gates:
-                sub_ops = _inline_custom_gate(sname, sparams, stgt, depth + 1)
+                sub_ops, sub_gp = _inline_custom_gate(sname, sparams, stgt, depth + 1)
             elif sname == "ecr":
-                sub_ops = _synthesize_2q_unitary(_ECR_MATRIX, stgt[0], stgt[1], atol=atol)
+                sub_ops, sub_gp = _synthesize_2q_unitary_with_phase(
+                    _ECR_MATRIX, stgt[0], stgt[1], atol=atol
+                )
             elif len(stgt) == 1:
                 sub_ops = [Operation(sname, stgt, sparams)]
             else:
-                sub_ops, _ = _lower_operation(
+                sub_ops, _, sub_gp_val = _lower_operation_with_phase(
                     Operation(sname, stgt, sparams),
                     _MODIFIER_BASE_BASIS,
                     atol=atol,
                 )
+                sub_gp = float(sub_gp_val)
 
             if bmods:
-                if len(stgt) == 1 and sname not in custom_gates:
-                    sub_ops = lowerer.lower_operation(sub_ops[0], bmods, control_wires=sctrl)
-                else:
-                    sub_c = Circuit(max(sall_q) + 1, operations=tuple(sub_ops))
-                    sub_ops = list(
-                        lowerer.lower_circuit(sub_c, bmods, control_wires=sctrl).operations
-                    )
+                sub_c = Circuit(max(sall_q) + 1, operations=tuple(sub_ops), global_phase=sub_gp)
+                lowered_sub = lowerer.lower_circuit(sub_c, bmods, control_wires=sctrl)
+                sub_ops = list(lowered_sub.operations)
+                gphase_acc += float(lowered_sub.global_phase.constant)
+            else:
+                gphase_acc += sub_gp
             ops_out.extend(sub_ops)
-        return ops_out
+        return ops_out, gphase_acc
 
     out_lines: list[str] = []
     gate_brace_depth = 0
@@ -1293,12 +1349,45 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
             raise ValidationError(
                 f"Gate modifier cannot be applied to non-unitary operation {gname!r}."
             )
-        params = (
-            tuple(_eval_numeric_expr(a) for a in mg.group(2).split(",") if a.strip())
+        raw_param_strs = (
+            tuple(a.strip() for a in mg.group(2).split(",") if a.strip())
             if mg.group(2) is not None
             else ()
         )
         all_q = [_resolve_qubit(t) for t in mg.group(3).split(",")]
+        try:
+            params = tuple(_eval_numeric_expr(a) for a in raw_param_strs)
+        except ValidationError:
+            if len(raw_param_strs) == 1 and len(set(all_q)) == len(all_q):
+                inv_parity = sum(1 for md in modifiers if md.kind == "inv") % 2
+                non_inv = [md for md in modifiers if md.kind != "inv"]
+                expr_s = f"-({raw_param_strs[0]})" if inv_parity else raw_param_strs[0]
+                q_str = ", ".join(t.strip() for t in mg.group(3).split(",") if t.strip())
+                if not non_inv and gname in {
+                    "rx",
+                    "ry",
+                    "rz",
+                    "p",
+                    "rxx",
+                    "ryy",
+                    "rzz",
+                    "crx",
+                    "cry",
+                    "crz",
+                    "cp",
+                }:
+                    out_lines.append(indent + f"{gname}({expr_s}) {q_str};")
+                    continue
+                if (
+                    len(non_inv) == 1
+                    and non_inv[0].kind == "ctrl"
+                    and non_inv[0].num_controls == 1
+                    and gname in {"rx", "ry", "rz", "p"}
+                    and len(all_q) == 2
+                ):
+                    out_lines.append(indent + f"c{gname}({expr_s}) {q_str};")
+                    continue
+            raise
         if len(set(all_q)) != len(all_q):
             raise ValidationError(f"Duplicate qubit wire in modified gate {gname!r}: {all_q}.")
         if gname == "gphase":
@@ -1316,31 +1405,42 @@ def _preprocess_qasm3_extensions(source: str, *, atol: float = 1e-10) -> str:
         ctrl_wires = tuple(all_q[:total_ctrl_wires])
         tgt_wires = tuple(all_q[total_ctrl_wires:])
 
+        emitted_gp = 0.0
         if gname in custom_gates:
-            base_ops = _inline_custom_gate(gname, params, tgt_wires)
-            sub = Circuit(max(all_q) + 1, operations=tuple(base_ops))
-            lowered_ops = list(
-                lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires).operations
-            )
+            base_ops, cg_gp = _inline_custom_gate(gname, params, tgt_wires)
+            sub = Circuit(max(all_q) + 1, operations=tuple(base_ops), global_phase=cg_gp)
+            lowered_c = lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires)
+            lowered_ops = list(lowered_c.operations)
+            emitted_gp = float(lowered_c.global_phase.constant)
         elif len(tgt_wires) == 1:
             base_op = Operation(gname, tgt_wires, params)
-            lowered_ops = lowerer.lower_operation(base_op, modifiers, control_wires=ctrl_wires)
+            if not ctrl_wires:
+                sub = Circuit(max(all_q) + 1, operations=(base_op,))
+                lowered_c = lowerer.lower_circuit(sub, modifiers, control_wires=())
+                lowered_ops = list(lowered_c.operations)
+                emitted_gp = float(lowered_c.global_phase.constant)
+            else:
+                lowered_ops = lowerer.lower_operation(base_op, modifiers, control_wires=ctrl_wires)
         else:
+            sub_gp = 0.0
             if gname == "ecr":
-                base_ops = _synthesize_2q_unitary(
+                base_ops, sub_gp = _synthesize_2q_unitary_with_phase(
                     _ECR_MATRIX, tgt_wires[0], tgt_wires[1], atol=atol
                 )
             else:
-                base_ops, _ = _lower_operation(
+                base_ops, _, sub_gp_val = _lower_operation_with_phase(
                     Operation(gname, tgt_wires, params),
                     _MODIFIER_BASE_BASIS,
                     atol=atol,
                 )
-            sub = Circuit(max(all_q) + 1, operations=tuple(base_ops))
-            lowered_ops = list(
-                lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires).operations
-            )
+                sub_gp = float(sub_gp_val)
+            sub = Circuit(max(all_q) + 1, operations=tuple(base_ops), global_phase=sub_gp)
+            lowered_c = lowerer.lower_circuit(sub, modifiers, control_wires=ctrl_wires)
+            lowered_ops = list(lowered_c.operations)
+            emitted_gp = float(lowered_c.global_phase.constant)
 
+        if abs(emitted_gp) > atol:
+            out_lines.append(indent + f"gphase({emitted_gp!r});")
         out_lines.extend(indent + _fmt_op(o) for o in lowered_ops)
 
     return "\n".join(out_lines) + "\n"
@@ -1566,13 +1666,13 @@ class UniversalConverter:
                         return "json_ir"
                 except (ValidationError, ValueError, RecursionError):
                     pass
-            if "%Qubit" in program or "@__quantum__qis__" in program:
-                return "qir"
             try:
                 cleaned = clean_source(program)
                 ver = validate_header(cleaned)
                 return "openqasm2" if ver == 2 else "openqasm3"
             except ConversionError as exc:
+                if "%Qubit" in program or "@__quantum__qis__" in program:
+                    return "qir"
                 if _QASM3_HEURISTIC_RE.search(program):
                     return "openqasm3"
                 if _QASM2_HEURISTIC_RE.search(program):
@@ -1734,6 +1834,25 @@ class UniversalConverter:
                 "adaptive" if _requires_adaptive_profile(lowered) else "base"
             )
             output = export_qir(lowered, profile=profile)
+
+            def _has_nonzero_gp(circ: Circuit) -> bool:
+                if abs(float(circ.global_phase.constant)) > self.atol:
+                    return True
+                for op in circ.operations:
+                    for blk in op.blocks:
+                        if _has_nonzero_gp(blk):
+                            return True
+                return False
+
+            has_gp = _has_nonzero_gp(lowered)
+            has_qir_lossy = any(
+                op.name in {"p", "u", "cp", "barrier"} for _, op in lowered.walk_operations()
+            )
+            if has_gp or has_qir_lossy:
+                preserved = False
+                notes.append(
+                    "QIR Base/Adaptive Profile does not encode global phase or scheduling barriers."
+                )
         elif tgt_dialect in {"openqasm2", "openqasm3"}:
             from .conversion import convert as _legacy_convert
 
@@ -1830,10 +1949,25 @@ class UniversalConverter:
         if not source_ir.has_runtime_control and not rt_circuit.has_runtime_control:
             from ..sim.dense import execute
 
-            exec_kw_src = {"shots": 4096, "seed": 0} if source_ir.has_measurements else {}
-            exec_kw_rt = {"shots": 4096, "seed": 0} if rt_circuit.has_measurements else {}
-            p_src = np.asarray(execute(source_ir, **exec_kw_src).probabilities, dtype=np.float64)
-            p_rt = np.asarray(execute(rt_circuit, **exec_kw_rt).probabilities, dtype=np.float64)
+            if source_ir.has_measurements or rt_circuit.has_measurements:
+                if source_ir.num_clbits != rt_circuit.num_clbits:
+                    return True, 0.0, False
+                res_src = execute(source_ir, shots=4096, seed=0)
+                res_rt = execute(rt_circuit, shots=4096, seed=0)
+                c_src = dict(res_src.counts)
+                c_rt = dict(res_rt.counts)
+                tot_src = float(sum(c_src.values()))
+                tot_rt = float(sum(c_rt.values()))
+                if tot_src <= 0.0 or tot_rt <= 0.0:
+                    return True, 0.0, False
+                keys = set(c_src) | set(c_rt)
+                bc = sum(
+                    math.sqrt((c_src.get(k, 0) / tot_src) * (c_rt.get(k, 0) / tot_rt)) for k in keys
+                )
+                fid = min(1.0, bc * bc)
+                return True, fid, bool(fid > self.fidelity_threshold)
+            p_src = np.asarray(execute(source_ir).probabilities, dtype=np.float64)
+            p_rt = np.asarray(execute(rt_circuit).probabilities, dtype=np.float64)
             if p_src.shape == p_rt.shape:
                 bc = float(np.sum(np.sqrt(np.maximum(p_src, 0.0) * np.maximum(p_rt, 0.0))))
                 fid = min(1.0, bc * bc)

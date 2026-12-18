@@ -353,7 +353,9 @@ def state_probabilities(state, *, normalize: bool = False) -> np.ndarray:
 
 @lru_cache(maxsize=16)
 def _bitstring_table(num_qubits: int) -> tuple[str, ...]:
-    fmt = f"0{num_qubits}b" if num_qubits > 0 else "b"
+    if num_qubits == 0:
+        return ("",)
+    fmt = f"0{num_qubits}b"
     return tuple(format(i, fmt) for i in range(1 << num_qubits))
 
 

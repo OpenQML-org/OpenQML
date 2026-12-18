@@ -538,7 +538,11 @@ def _solve_dense_qgt_direct(
     if g_norm == 0.0:
         direction = gradient * 0
         res_norm = ops.array(0.0, real_value=True)
-        converged = ops.array(True)
+        converged = (
+            xp.tensor(True, dtype=xp.bool, device=gradient.device)
+            if backend == "torch"
+            else xp.asarray(True, dtype=xp.bool_)
+        )
         iters = (
             ops.array(0, real_value=True).to(dtype=xp.int64)
             if backend == "torch"
@@ -569,7 +573,11 @@ def _solve_dense_qgt_direct(
             "Natural-gradient solve failed its true damped-system residual tolerance."
         )
     res_norm = ops.array(res_norm_val, real_value=True)
-    converged = ops.array(conv_bool)
+    converged = (
+        xp.tensor(bool(conv_bool), dtype=xp.bool, device=gradient.device)
+        if backend == "torch"
+        else xp.asarray(bool(conv_bool), dtype=xp.bool_)
+    )
     iters = (
         ops.array(1, real_value=True).to(dtype=xp.int64)
         if backend == "torch"

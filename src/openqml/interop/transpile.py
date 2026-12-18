@@ -232,6 +232,23 @@ class BackendTarget:
     basis_gates: frozenset[str]
     edge_errors: Mapping[tuple[int, int], float] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if isinstance(self.num_qubits, bool) or int(self.num_qubits) < 1:
+            raise ValidationError(f"num_qubits must be an integer >= 1; got {self.num_qubits!r}.")
+        nq = int(self.num_qubits)
+        object.__setattr__(self, "num_qubits", nq)
+        edges_norm: list[tuple[int, int]] = []
+        for u_raw, v_raw in self.coupling_edges:
+            u, v = int(u_raw), int(v_raw)
+            if u < 0 or u >= nq or v < 0 or v >= nq:
+                raise ValidationError(f"Coupling edge ({u}, {v}) out of range for num_qubits={nq}.")
+            if u == v:
+                raise ValidationError(f"Self-loop coupling edge ({u}, {v}) is not allowed.")
+            edges_norm.append((u, v))
+        object.__setattr__(self, "coupling_edges", tuple(edges_norm))
+        if not isinstance(self.basis_gates, frozenset):
+            object.__setattr__(self, "basis_gates", frozenset(self.basis_gates))
+
     @classmethod
     def line(cls, num_qubits: int, *, basis: str = "ibm_heron") -> BackendTarget:
         edges = tuple((i, i + 1) for i in range(num_qubits - 1))
@@ -286,8 +303,13 @@ class BackendTarget:
             bg = frozenset({"cz", "rz", "rx", "ry"})
         elif basis == "ionq_forte":
             bg = frozenset({"rxx", "rz", "rx", "ry"})
-        else:
+        elif basis in ("cx", "default"):
             bg = frozenset({"cx", "rz", "sx", "x"})
+        else:
+            raise ValidationError(
+                f"Unknown hardware basis preset {basis!r}; expected one of "
+                "'ibm_heron', 'google_willow', 'ionq_forte', or 'cx'."
+            )
         return cls(name=name, num_qubits=num_qubits, coupling_edges=edges, basis_gates=bg)
 
     def _get_topology(self) -> _TopologyCache:
@@ -762,6 +784,7 @@ def _decompose_multi_qubit(circuit: Circuit) -> Circuit:
     if not needs_decomp:
         return circuit
     ops_out: list[Operation] = []
+    phase_delta = 0.0
     for op in circuit.operations:
         if op.blocks:
             decomposed_blocks = tuple(_decompose_multi_qubit(b) for b in op.blocks)
@@ -829,13 +852,14 @@ def _decompose_multi_qubit(circuit: Circuit) -> Circuit:
 
             sub = qsd_decompose(np.asarray(op.matrix, dtype=np.complex128), qubits=op.qubits)
             ops_out.extend(sub.operations)
+            phase_delta = phase_delta + sub.global_phase
             continue
         ops_out.append(op)
     return Circuit(
         circuit.num_qubits,
         operations=tuple(ops_out),
         num_clbits=circuit.num_clbits,
-        global_phase=circuit.global_phase,
+        global_phase=circuit.global_phase + phase_delta,
     )
 
 
@@ -2274,6 +2298,16 @@ def transpile(
     4. Native gate basis lowering (IBM Heron, IonQ Forte, Google Willow).
     5. Optional cross-framework export ('qiskit', 'pennylane', 'cirq', 'openqasm3', 'qir').
     """
+    if isinstance(optimization_level, bool) or optimization_level not in (0, 1, 2, 3):
+        raise ValidationError(
+            f"optimization_level must be one of 0, 1, 2, 3; got {optimization_level!r}."
+        )
+    if (
+        isinstance(routing_trials, bool)
+        or not isinstance(routing_trials, int)
+        or routing_trials < 1
+    ):
+        raise ValidationError(f"routing_trials must be an integer >= 1; got {routing_trials!r}.")
     if isinstance(program, Circuit):
         circuit = program
     else:
@@ -2337,7 +2371,20 @@ def transpile(
         else:
             from .conversion import convert
 
-            exported = convert(lowered, source="ir", target=export_format).value
+            export_circuit = lowered
+            if (
+                export_format == "openqasm2"
+                and not best_routed.global_phase.parameters
+                and best_routed.global_phase.constant == 0.0
+                and (lowered.global_phase.parameters or lowered.global_phase.constant != 0.0)
+            ):
+                export_circuit = Circuit(
+                    lowered.num_qubits,
+                    operations=lowered.operations,
+                    num_clbits=lowered.num_clbits,
+                    global_phase=0.0,
+                )
+            exported = convert(export_circuit, source="ir", target=export_format).value
 
     return TranspileResult(
         circuit=lowered,

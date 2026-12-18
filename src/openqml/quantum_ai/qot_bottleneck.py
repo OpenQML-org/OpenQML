@@ -143,6 +143,9 @@ def entropic_qot_dual_block_ascent(
             break
 
     Gamma = coupling_from_uv(U, V)
+    tr_g = float(np.real(np.trace(Gamma)))
+    if tr_g > 0.0 and np.isfinite(tr_g):
+        Gamma = Gamma / tr_g
     cost = float(np.real(np.trace(C @ Gamma)))
     return EntropicQOTResult(
         coupling=Gamma,
@@ -323,14 +326,15 @@ def iterative_petz_recovery(
     """Prior-free Iterative Petz Recovery (IPR) starting from sigma_0 = I / d (Lautenbacher
     2026).
     """
-    d = rho_noisy.shape[0]
-    rho_k = np.asarray(rho_noisy, dtype=np.complex128).copy()
+    rho_in = np.asarray(rho_noisy, dtype=np.complex128)
+    d = rho_in.shape[0]
+    rho_k = rho_in.copy()
     sigma_k = np.eye(d, dtype=np.complex128) / float(d)
     for _ in range(steps):
         N_sig = _apply_kraus(sigma_k, kraus, adjoint=False)
         L = _matrix_power_herm(sigma_k, 0.5)
         M_inv = _matrix_power_herm(N_sig, -0.5)
-        rho_k = L @ _apply_kraus(M_inv @ rho_k @ M_inv, kraus, adjoint=True) @ L
+        rho_k = L @ _apply_kraus(M_inv @ rho_in @ M_inv, kraus, adjoint=True) @ L
         rho_k = 0.5 * (rho_k + rho_k.conj().T)
         tr = float(np.real(np.trace(rho_k)))
         if tr > 1e-12:

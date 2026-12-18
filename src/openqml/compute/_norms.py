@@ -28,7 +28,6 @@ def vector_norm(value, xp, backend, *, axis=None, keepdims=False):
             if backend == "torch"
             else value.astype("float32" if backend == "jax" else "float64")
         )
-    magnitude = xp.abs(value)
     if axis is None:
         axes = tuple(range(value.ndim))
     elif isinstance(axis, bool):
@@ -47,13 +46,47 @@ def vector_norm(value, xp, backend, *, axis=None, keepdims=False):
             axes_list.append(int(entry))
         axes = tuple(axes_list)
     if not axes:
+        magnitude = xp.abs(value)
         return xp.where(magnitude == 0, 0, magnitude)
+    norm_axes = []
+    seen_axes = set()
+    for a in axes:
+        na = a + value.ndim if a < 0 else a
+        if na < 0 or na >= value.ndim:
+            raise ValidationError(f"axis {a} is out of bounds for array of dimension {value.ndim}.")
+        if na in seen_axes:
+            raise ValidationError(f"duplicate axis {a} in norm reduction.")
+        seen_axes.add(na)
+        norm_axes.append(na)
+    axes = tuple(norm_axes)
     if any(value.shape[a] == 0 for a in axes):
+        magnitude = xp.abs(value)
         return (
             magnitude.sum(dim=axes, keepdim=keepdims)
             if backend == "torch"
             else magnitude.sum(axis=axes, keepdims=keepdims)
         )
+    if backend == "numpy":
+        is_f64 = value.dtype in (xp.float64, xp.complex128)
+        lo_sq, hi_sq = (1e-280, 1e280) if is_f64 else (1e-30, 1e30)
+        if len(axes) == value.ndim:
+            flat = value.ravel()
+            sq = float(xp.vdot(flat, flat).real)
+            real_dtype = xp.float64 if is_f64 else xp.float32
+            if lo_sq < sq < hi_sq:
+                res = xp.asarray(sq**0.5, dtype=real_dtype)
+                return res.reshape((1,) * value.ndim) if keepdims else res
+        elif value.dtype in (xp.float64, xp.complex128, xp.float32, xp.complex64):
+            sq_arr = (
+                (value.real * value.real + value.imag * value.imag).sum(
+                    axis=axes, keepdims=keepdims
+                )
+                if xp.iscomplexobj(value)
+                else (value * value).sum(axis=axes, keepdims=keepdims)
+            )
+            if xp.all((sq_arr > lo_sq) & (sq_arr < hi_sq) & xp.isfinite(sq_arr)):
+                return xp.sqrt(sq_arr)
+    magnitude = xp.abs(value)
     scale = (
         magnitude.amax(dim=axes, keepdim=True)
         if backend == "torch"

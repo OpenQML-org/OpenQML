@@ -427,18 +427,31 @@ def auto_select_backend(*, prefer_gpu: bool = True, fallback: str = "cpu") -> St
             f"fallback must be one of ('cpu', 'numpy', 'auto'); got {fallback!r}."
         )
     if prefer_gpu:
+        with _LOCK:
+            custom_gpus = sorted(
+                (d for d in _REGISTRY.values() if d.capabilities.device_type == "GPU"),
+                key=lambda d: d.name,
+            )
+        for custom_gpu in custom_gpus:
+            try:
+                if getattr(custom_gpu, "is_available", lambda: True)():
+                    return custom_gpu
+            except Exception as exc:
+                _LOGGER.debug("Custom GPU backend %r unavailable: %s", custom_gpu.name, exc)
+
         from .environment import hardware_summary
 
         if hardware_summary().get("gpu_detected"):
-            try:
-                gpu = get_backend("gpu")
-                if gpu.is_available():
-                    return gpu
-                _LOGGER.debug("GPU backend reported unavailable; falling back to %s.", fallback)
-            except Exception as exc:
-                _LOGGER.debug(
-                    "GPU backend initialization failed; falling back to %s: %s", fallback, exc
-                )
+            for candidate_name in ("cuquantum", "gpu"):
+                try:
+                    gpu = get_backend(candidate_name)
+                    if gpu.is_available():
+                        return gpu
+                    _LOGGER.debug(
+                        "GPU backend %r reported unavailable; trying next.", candidate_name
+                    )
+                except Exception as exc:
+                    _LOGGER.debug("GPU backend %r initialization failed: %s", candidate_name, exc)
     try:
         return get_backend(fallback)
     except Exception as exc:

@@ -823,6 +823,7 @@ def _emit_kak(
     ops.append(_op("cx", (q1, q0)))
     gamma += _emit_zyz(al_fused, q0, ops, tol=tol)
     gamma += _emit_zyz(bl, q1, ops, tol=tol)
+    gamma -= 0.25 * math.pi
     return gamma
 
 
@@ -1052,14 +1053,12 @@ def _emit_multiplexed_rot(
 
 def _qsd_recursive(
     u: np.ndarray, qubits: tuple[int, ...], ops: list[Operation], tol: float
-) -> None:
+) -> float:
     n = len(qubits)
     if n == 1:
-        _emit_zyz(u, qubits[0], ops, tol=tol)
-        return
+        return _emit_zyz(u, qubits[0], ops, tol=tol)
     if n == 2:
-        _emit_kak(u, qubits[0], qubits[1], ops, tol=tol)
-        return
+        return _emit_kak(u, qubits[0], qubits[1], ops, tol=tol)
 
     a1, b1, theta, a2, b2 = _csd_2x2(u)
     q0 = qubits[0]
@@ -1070,15 +1069,17 @@ def _qsd_recursive(
 
     # Circuit order is right-to-left in matrix product:
     # diag(A2, B2) -> Mux-Ry(theta) -> diag(A1, B1)
-    _qsd_recursive(w2, rest, ops, tol)
+    phase = 0.0
+    phase += _qsd_recursive(w2, rest, ops, tol)
     _emit_multiplexed_rot("rz", rz2, rest, q0, ops, tol=tol)
-    _qsd_recursive(v2, rest, ops, tol)
+    phase += _qsd_recursive(v2, rest, ops, tol)
 
     _emit_multiplexed_rot("ry", theta, rest, q0, ops, tol=tol)
 
-    _qsd_recursive(w1, rest, ops, tol)
+    phase += _qsd_recursive(w1, rest, ops, tol)
     _emit_multiplexed_rot("rz", rz1, rest, q0, ops, tol=tol)
-    _qsd_recursive(v1, rest, ops, tol)
+    phase += _qsd_recursive(v1, rest, ops, tol)
+    return phase
 
 
 def qsd_decompose(
@@ -1123,8 +1124,8 @@ def qsd_decompose(
     # Keep gate skip threshold tight so accumulated error stays far below atol.
     gate_tol = min(float(atol) * 1e-3, _PHASE_TOL)
     ops: list[Operation] = []
-    _qsd_recursive(u, q_tuple, ops, gate_tol)
-    return Circuit(num_qubits, operations=tuple(ops))
+    phase = _qsd_recursive(u, q_tuple, ops, gate_tol)
+    return Circuit(num_qubits, operations=tuple(ops), global_phase=_expr(phase))
 
 
 # Fast Clifford+T / Solovay-Kitaev 1Q Synthesis (BLAS Quaternion Table & Balanced Commutator)
@@ -1664,7 +1665,7 @@ def _emit_cphase_recursive(
     if abs(alpha) <= tol or len(controls) == 0:
         return
     if len(controls) == 1:
-        ops.append(_op("rz", (controls[0],), (alpha,)))
+        ops.append(_op("p", (controls[0],), (alpha,)))
         return
     c_rest = controls[:-1]
     t = controls[-1]
@@ -1780,6 +1781,13 @@ def decompose_mcu(unitary_1q: Any, n_controls: int) -> Circuit:
     controls = tuple(range(n_controls))
     target = n_controls
     ops: list[Operation] = []
+    if n_controls == 0:
+        phase = _emit_zyz(u, target, ops)
+        return Circuit(
+            1,
+            operations=tuple(ops),
+            global_phase=_expr(phase) if abs(phase) > _PHASE_TOL else None,
+        )
     _emit_mcu_recursive(u, controls, target, ops)
     return Circuit(n_controls + 1, operations=tuple(ops))
 

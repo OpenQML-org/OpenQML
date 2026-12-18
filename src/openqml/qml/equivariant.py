@@ -246,7 +246,7 @@ class LorentzHyperbolicLayer:
     def exp_map(self, x: np.ndarray, v: np.ndarray) -> np.ndarray:
         """Exact Lorentz exponential map exp_x^K(v) from tangent space T_x H^d_K to H^d_K."""
         v_norm = np.sqrt(np.maximum(self.minkowski_dot(v, v), 0.0))
-        theta = self.sqrt_k * v_norm[..., None]
+        theta = np.minimum(self.sqrt_k * v_norm[..., None], 40.0)
         safe_v_norm = np.where(v_norm[..., None] > 1e-12, v_norm[..., None], 1.0)
         sinh_ratio = np.where(
             v_norm[..., None] > 1e-12,
@@ -333,8 +333,10 @@ class KoopmanVonNeumannLayer:
     ) -> None:
         if input_dim < 1 or hilbert_dim < 2:
             raise ValueError("input_dim >= 1 and hilbert_dim >= 2 required.")
-        if bandwidth <= 0.0 or dt <= 0.0:
-            raise ValueError("bandwidth and dt must be positive.")
+        if not (np.isfinite(bandwidth) and bandwidth > 0.0 and np.isfinite(dt) and dt > 0.0):
+            raise ValueError("bandwidth and dt must be finite and positive.")
+        if not (np.isfinite(ridge) and ridge >= 0.0):
+            raise ValueError("ridge must be finite and non-negative.")
         self.input_dim = int(input_dim)
         self.hilbert_dim = int(hilbert_dim)
         self.bandwidth = float(bandwidth)
@@ -384,7 +386,11 @@ class KoopmanVonNeumannLayer:
             gram = psi_x @ psi_x.conj().T + self.ridge * np.eye(
                 self.hilbert_dim, dtype=np.complex128
             )
-            raw = (psi_y @ psi_x.conj().T) @ np.linalg.inv(gram)
+            try:
+                gram_inv = np.linalg.inv(gram)
+            except np.linalg.LinAlgError:
+                gram_inv = np.linalg.pinv(gram)
+            raw = (psi_y @ psi_x.conj().T) @ gram_inv
             u_svd, s_vals, vh_svd = np.linalg.svd(raw, full_matrices=False)
             u_op = (u_svd * np.minimum(s_vals, 1.0)) @ vh_svd
 

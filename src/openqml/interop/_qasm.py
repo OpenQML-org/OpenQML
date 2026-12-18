@@ -45,49 +45,55 @@ def unsigned_literal(text, location=None):
     return decimal_integer(text, location)
 
 
+_CLEAN_SCAN_RE = re.compile(r"""//[^\n]*|/\*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|["']""")
+
+
 def clean_source(text, max_source_bytes=2_000_000):
     integer(max_source_bytes, "max_source_bytes", 1)
-    if not isinstance(text, str) or len(text) > max_source_bytes:
+    if not isinstance(text, str):
+        raise conversion_error("SOURCE_TYPE", "OpenQASM source must be a string.")
+    if len(text) > max_source_bytes:
         raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
-    try:
-        size = len(text.encode("utf-8"))
-    except UnicodeError as exc:
-        raise conversion_error("SOURCE_ENCODING", "OpenQASM source must be valid UTF-8.") from exc
-    if size > max_source_bytes:
-        raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
+    if not text.isascii():
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeError as exc:
+            raise conversion_error(
+                "SOURCE_ENCODING", "OpenQASM source must be valid UTF-8."
+            ) from exc
+        if size > max_source_bytes:
+            raise conversion_error(
+                "SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit."
+            )
+    if "//" not in text and "/*" not in text and '"' not in text and "'" not in text:
+        return text
     # Remove comments without changing strings, line numbers or character offsets.
-    output, index = [], 0
-    while index < len(text):
-        if text[index] in {'"', "'"}:
-            start = index
-            quote = text[index]
-            index += 1
-            while index < len(text):
-                if text[index] == "\\":
-                    index += 2
-                elif text[index] == quote:
-                    index += 1
-                    break
-                else:
-                    index += 1
-            else:
-                raise conversion_error("SYNTAX", "Unterminated source string.")
-            output.append(text[start:index])
-        elif text.startswith("//", index):
-            end = text.find("\n", index)
-            end = len(text) if end < 0 else end
-            output.append(" " * (end - index))
-            index = end
-        elif text.startswith("/*", index):
-            end = text.find("*/", index + 2)
-            if end < 0:
+    output, pos = [], 0
+    for match in _CLEAN_SCAN_RE.finditer(text):
+        start, end = match.span()
+        if start < pos:
+            continue
+        if start > pos:
+            output.append(text[pos:start])
+        token = match.group(0)
+        if token.startswith("//"):
+            output.append(" " * (end - start))
+            pos = end
+        elif token == "/*":
+            close = text.find("*/", end)
+            if close < 0:
                 raise conversion_error("SYNTAX", "Unterminated block comment.")
-            end += 2
-            output.append("".join("\n" if c == "\n" else " " for c in text[index:end]))
-            index = end
+            close += 2
+            block = text[start:close]
+            output.append("\n".join(" " * len(part) for part in block.split("\n")))
+            pos = close
+        elif len(token) == 1:
+            raise conversion_error("SYNTAX", "Unterminated source string.")
         else:
-            output.append(text[index])
-            index += 1
+            output.append(token)
+            pos = end
+    if pos < len(text):
+        output.append(text[pos:])
     return "".join(output)
 
 

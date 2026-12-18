@@ -55,6 +55,9 @@ class LPDOState:
             k_keep = min(self.kappa_max, s_vals.size)
             a_trunc = (u_svd[:, :k_keep] * s_vals[:k_keep]).reshape(cl, d, cr, k_keep)
             self.tensors[site] = a_trunc.transpose(0, 1, 3, 2)
+            tr = self.trace()
+            if tr > 0.0 and np.isfinite(tr):
+                self.tensors[site] = self.tensors[site] / np.sqrt(tr)
         else:
             self.tensors[site] = mat.reshape(cl, d, cr, k_tot).transpose(0, 1, 3, 2)
 
@@ -83,6 +86,10 @@ class LPDOState:
         sq_s = np.sqrt(np.maximum(s_keep, 1e-14))
         self.tensors[site] = (u_svd[:, :chi] * sq_s).reshape(cl, 2, ka, chi)
         self.tensors[site + 1] = (sq_s[:, None] * vh[:chi, :]).reshape(chi, 2, kb, cr)
+        if s_vals.size > chi or (taper_p > 0.0 and chi > 1):
+            tr = self.trace()
+            if tr > 0.0 and np.isfinite(tr):
+                self.tensors[site] = self.tensors[site] / np.sqrt(tr)
 
     def trace(self) -> float:
         """Compute exact Tr(rho) in O(n d kappa chi^3)."""

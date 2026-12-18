@@ -237,9 +237,16 @@ class ComputePolicy:
             object.__setattr__(self, name, _positive(getattr(self, name), name, zero=True))
 
 
+_METADATA_SCALAR_TYPES = frozenset((bool, int, float, complex, str, bytes))
+_DATACLASS_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+
+
 def _metadata_size(value):
     """Count retained Python metadata and reject tensor/autograd ownership."""
     pending, seen, size = [value], {}, 0
+    scalar_types = _METADATA_SCALAR_TYPES
+    field_cache = _DATACLASS_FIELD_NAMES
+    getsizeof = sys.getsizeof
     while pending:
         current = pending.pop()
         identity = id(current)
@@ -248,19 +255,30 @@ def _metadata_size(value):
         # Retain visited objects until counting ends, including values returned
         # by descriptors, so temporary object IDs cannot be recycled.
         seen[identity] = current
-        size += sys.getsizeof(current)
-        if current is None or type(current) in {bool, int, float, complex, str, bytes}:
+        size += getsizeof(current)
+        cls = type(current)
+        if current is None or cls in scalar_types:
             continue
-        if isinstance(current, (tuple, frozenset)):
+        if cls is tuple or cls is frozenset or isinstance(current, (tuple, frozenset)):
             pending.extend(current)
-        elif is_dataclass(current) and current.__dataclass_params__.frozen:
-            if hasattr(current, "__dict__"):
-                size += sys.getsizeof(current.__dict__)
-            pending.extend(getattr(current, f.name) for f in fields(current))
+            continue
+        fnames = field_cache.get(cls)
+        if fnames is None:
+            if is_dataclass(current) and current.__dataclass_params__.frozen:
+                fnames = tuple(f.name for f in fields(cls))
+                field_cache[cls] = fnames
+            else:
+                raise ValidationError(
+                    "Shared compute caches accept immutable metadata, not arrays or tensors."
+                )
+        d = getattr(current, "__dict__", None)
+        if d is not None:
+            size += getsizeof(d)
+            for name in fnames:
+                pending.append(d[name] if name in d else getattr(current, name))
         else:
-            raise ValidationError(
-                "Shared compute caches accept immutable metadata, not arrays or tensors."
-            )
+            for name in fnames:
+                pending.append(getattr(current, name))
     return size
 
 
@@ -618,15 +636,26 @@ def _normalize_tensordot_axes(axes):
         axes_a, axes_b = axes
     except (TypeError, ValueError) as exc:
         raise ValidationError("tensordot axes must be an int or a pair of axis sequences.") from exc
-    if isinstance(axes_a, Integral) and not isinstance(axes_a, bool):
-        axes_a = (int(axes_a),)
-    else:
-        axes_a = tuple(int(x) for x in axes_a)
-    if isinstance(axes_b, Integral) and not isinstance(axes_b, bool):
-        axes_b = (int(axes_b),)
-    else:
-        axes_b = tuple(int(x) for x in axes_b)
-    return (axes_a, axes_b)
+
+    def _as_axis_tuple(spec):
+        if isinstance(spec, bool):
+            raise ValidationError("tensordot axes cannot be boolean.")
+        if isinstance(spec, Integral):
+            return (int(spec),)
+        try:
+            iterator = iter(spec)
+        except TypeError as exc:
+            raise ValidationError(
+                "tensordot axes must be an int or a pair of axis sequences."
+            ) from exc
+        out = []
+        for x in iterator:
+            if isinstance(x, bool) or not isinstance(x, Integral):
+                raise ValidationError("tensordot axis entries must be integers, not booleans.")
+            out.append(int(x))
+        return tuple(out)
+
+    return (_as_axis_tuple(axes_a), _as_axis_tuple(axes_b))
 
 
 def _numpy_kron_fast(left, right):
@@ -741,6 +770,7 @@ class ComputeKernel:
             min(256 << 20, self._memory_bytes) if self._memory_bytes is not None else 256 << 20,
         )
         self._plans = _PlanCache(self.policy)
+        self._telemetry_lock = RLock()
         self._telemetry_enabled = False
         self._telemetry_counts = {}
         self._telemetry_bytes = {}
@@ -751,23 +781,43 @@ class ComputeKernel:
 
     def enable_telemetry(self, enabled: bool = True):
         """Toggle lightweight per-operation call and byte accounting."""
-        if not hasattr(self, "_telemetry_counts"):
-            self._telemetry_counts = {}
-            self._telemetry_bytes = {}
-        self._telemetry_enabled = bool(enabled)
+        lock = getattr(self, "_telemetry_lock", None)
+        if lock is None:
+            lock = RLock()
+            self._telemetry_lock = lock
+        with lock:
+            if not hasattr(self, "_telemetry_counts"):
+                self._telemetry_counts = {}
+                self._telemetry_bytes = {}
+            self._telemetry_enabled = bool(enabled)
 
     def reset_telemetry(self):
         """Clear accumulated telemetry counters."""
-        if hasattr(self, "_telemetry_counts"):
-            self._telemetry_counts.clear()
-            self._telemetry_bytes.clear()
+        lock = getattr(self, "_telemetry_lock", None)
+        if lock is None:
+            if hasattr(self, "_telemetry_counts"):
+                self._telemetry_counts.clear()
+                self._telemetry_bytes.clear()
+            return
+        with lock:
+            if hasattr(self, "_telemetry_counts"):
+                self._telemetry_counts.clear()
+                self._telemetry_bytes.clear()
 
     def telemetry_snapshot(self):
         """Return a detached snapshot of recorded kernel operation statistics."""
-        counts = dict(getattr(self, "_telemetry_counts", ()))
-        nbytes = dict(getattr(self, "_telemetry_bytes", ()))
+        lock = getattr(self, "_telemetry_lock", None)
+        if lock is not None:
+            with lock:
+                counts = dict(getattr(self, "_telemetry_counts", ()))
+                nbytes = dict(getattr(self, "_telemetry_bytes", ()))
+                enabled = bool(self._telemetry_enabled)
+        else:
+            counts = dict(getattr(self, "_telemetry_counts", ()))
+            nbytes = dict(getattr(self, "_telemetry_bytes", ()))
+            enabled = bool(self._telemetry_enabled)
         return {
-            "enabled": bool(self._telemetry_enabled),
+            "enabled": enabled,
             "calls": counts,
             "total_calls": sum(counts.values()),
             "bytes": nbytes,
@@ -775,10 +825,18 @@ class ComputeKernel:
         }
 
     def _record_telemetry(self, op, nbytes):
-        counts = self._telemetry_counts
-        counts[op] = counts.get(op, 0) + 1
-        byte_map = self._telemetry_bytes
-        byte_map[op] = byte_map.get(op, 0) + nbytes
+        lock = getattr(self, "_telemetry_lock", None)
+        if lock is not None:
+            with lock:
+                counts = self._telemetry_counts
+                counts[op] = counts.get(op, 0) + 1
+                byte_map = self._telemetry_bytes
+                byte_map[op] = byte_map.get(op, 0) + nbytes
+        else:
+            counts = self._telemetry_counts
+            counts[op] = counts.get(op, 0) + 1
+            byte_map = self._telemetry_bytes
+            byte_map[op] = byte_map.get(op, 0) + nbytes
 
     def memory_budget(self, requested):
         requested = _positive(requested, "max_memory_mb")
@@ -868,8 +926,7 @@ class ComputeKernel:
         if limit is None or not values:
             return
         itemsize = 0
-        first_dtype = None
-        mixed = False
+        max_real_itemsize = 0
         has_complex = False
         elements = 0
         for v in values:
@@ -877,20 +934,16 @@ class ComputeKernel:
             sz = dt.itemsize
             if sz > itemsize:
                 itemsize = sz
-            if first_dtype is None:
-                first_dtype = dt
-            elif dt != first_dtype:
-                mixed = True
-            if not has_complex:
-                kind = getattr(dt, "kind", None)
-                if kind is not None:
-                    has_complex = kind == "c"
-                else:
-                    has_complex = bool(getattr(dt, "is_complex", False))
+            kind = getattr(dt, "kind", None)
+            is_c = (kind == "c") if kind is not None else bool(getattr(dt, "is_complex", False))
+            if is_c:
+                has_complex = True
+            elif sz > max_real_itemsize:
+                max_real_itemsize = sz
             elements += math.prod(v.shape)
-        # Mixed real/complex promotion can double the largest input item.
-        if mixed and has_complex:
-            itemsize <<= 1
+        # Promoting a real array (e.g. float64) to match complex requires 2 * max_real_itemsize.
+        if has_complex and max_real_itemsize:
+            itemsize = max(itemsize, max_real_itemsize << 1)
         if scratch_shapes:
             for shape in scratch_shapes:
                 elements += math.prod(shape)
@@ -919,22 +972,26 @@ class ComputeKernel:
             if device is None and like is not None:
                 device = like.device
             return xp.as_tensor(value, dtype=dtype, device=device)
-        if backend == "jax" and like is not None:
+        if backend == "jax" and (device is not None or like is not None):
             import jax
 
             traced = isinstance(value, jax.core.Tracer) or (
                 isinstance(value, (list, tuple))
                 and any(isinstance(v, jax.core.Tracer) for v in jax.tree_util.tree_leaves(value))
             )
+            target_dev = device
             if (
-                not traced
+                target_dev is None
+                and like is not None
                 and not isinstance(like, jax.core.Tracer)
                 and getattr(like, "sharding", None) is not None
                 and len(like.sharding.device_set) == 1
             ):
+                target_dev = like.sharding
+            if not traced and target_dev is not None:
                 if _jax_asarray_device():
-                    return xp.asarray(value, dtype=dtype, device=like.sharding)
-                return jax.device_put(xp.asarray(value, dtype=dtype), like.sharding)
+                    return xp.asarray(value, dtype=dtype, device=target_dev)
+                return jax.device_put(xp.asarray(value, dtype=dtype), target_dev)
         return xp.asarray(value, dtype=dtype)
 
     def _torch_operands(self, operands, xp, *, like=None):
@@ -1449,6 +1506,16 @@ class ComputeKernel:
                 raise ValidationError("rank must be a positive integer.")
             rank = int(rank)
         if (
+            isinstance(oversampling, bool)
+            or not isinstance(oversampling, Integral)
+            or oversampling < 0
+        ):
+            raise ValidationError("oversampling must be a non-negative integer.")
+        oversampling = int(oversampling)
+        if isinstance(n_iter, bool) or not isinstance(n_iter, Integral) or n_iter < 0:
+            raise ValidationError("n_iter must be a non-negative integer.")
+        n_iter = int(n_iter)
+        if (
             (xp is None or xp is np)
             and (backend is None or backend == "numpy")
             and type(matrix) is _NDARRAY
@@ -1598,7 +1665,8 @@ class ComputeKernel:
             self._record_telemetry("qr", math.prod(matrix.shape) * matrix.dtype.itemsize)
         result = xp.linalg.qr(matrix, mode=mode)
         if mode == "r":
-            return self.finite(result, xp=xp, backend=backend)
+            r = result[1] if isinstance(result, tuple) else result
+            return self.finite(r, xp=xp, backend=backend)
         q, r = result
         return self.finite(q, xp=xp, backend=backend), self.finite(r, xp=xp, backend=backend)
 
@@ -1717,12 +1785,16 @@ class ComputeKernel:
             and (backend is None or backend == "numpy")
             and type(value) is _NDARRAY
         ):
+            if self._memory_bytes is not None:
+                self._workspace((value,), value.shape, buffers=2)
             if self._telemetry_enabled:
                 self._record_telemetry("norm", value.nbytes)
             return vector_norm(value, np, "numpy", axis=axis, keepdims=keepdims)
         xp, backend = _namespace(xp, backend, value)
         if backend == "numpy" and type(value) is not _NDARRAY:
             value = np.asarray(value)
+        if self._memory_bytes is not None:
+            self._workspace((value,), value.shape, buffers=2)
         if self._telemetry_enabled:
             self._record_telemetry("norm", math.prod(value.shape) * value.dtype.itemsize)
         return vector_norm(value, xp, backend, axis=axis, keepdims=keepdims)
@@ -1816,6 +1888,11 @@ def memory_budget(requested):
 
 class KernelOps:
     """Native-array bridge shared by quantum, hybrid-model and financial code."""
+
+    def __init__(self, kernel=None, *, xp=None, backend=None):
+        self._kernel = get_compute_kernel() if kernel is None else kernel
+        self.xp = xp
+        self.backend = backend
 
     @property
     def kernel(self):

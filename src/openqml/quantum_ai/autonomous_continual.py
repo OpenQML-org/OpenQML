@@ -127,6 +127,8 @@ def select_epistemic_query(
     noise_p: float = 0.05,
 ) -> EpistemicQueryResult:
     """Autonomously select the unlabeled probe state maximizing Holevo information gain."""
+    if not available_idx:
+        raise ValueError("available_idx must be non-empty.")
     scores = np.array(
         [
             holevo_information_gain(pool[i], weights, ensemble_u, noise_p=noise_p)

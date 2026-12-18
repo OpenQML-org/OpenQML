@@ -156,10 +156,13 @@ class EntanglementSwappingWeb:
         min_fid, conc, chsh_s, born_probs = self.execute_4qubit_bsm_swap()
 
         # Exact N-hop density-matrix swapping
-        rho_hop = self.werner_state(per_hop_p)
-        rho_chain = rho_hop.copy()
-        for _ in range(max(1, n_hops - 1)):
-            rho_chain = self.swap_two_density_matrices(rho_chain, rho_hop)
+        if n_hops <= 0:
+            rho_chain = self.werner_state(1.0)
+        else:
+            rho_hop = self.werner_state(per_hop_p)
+            rho_chain = rho_hop.copy()
+            for _ in range(n_hops - 1):
+                rho_chain = self.swap_two_density_matrices(rho_chain, rho_hop)
 
         p_eff_analytic = float(per_hop_p**n_hops)
         rho_analytic = self.werner_state(p_eff_analytic)

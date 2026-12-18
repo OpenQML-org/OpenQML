@@ -104,13 +104,13 @@ class _Lowering:
 
     def bounds_bdd(self, bounds, location):
         from ._classical_predicate import _BDD, _BitVectors
-        from ._qasm_expressions import unsigned_bits
 
         bdd = _BDD(self.limit, self.max_depth, location)
         vectors = _BitVectors(bdd)
         for bits, operator, value, truth in bounds:
             word = tuple(bdd.node(bit, 0, 1) for bit in bits)
-            fact = vectors.compare(operator, word, unsigned_bits(value))
+            val_bits = tuple((value >> idx) & 1 for idx in range(max(1, value.bit_length())))
+            fact = vectors.compare(operator, word, val_bits)
             bdd.reachable = bdd.apply(
                 "and", bdd.reachable, fact if truth else bdd.apply("xor", fact, 1)
             )

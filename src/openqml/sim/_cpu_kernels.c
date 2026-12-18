@@ -52,37 +52,33 @@ static int _openqml_env_flag_enabled(const char *name)
 static int _openqml_has_avx2_fma(void)
 {
     static int cached = -1;
-    if (cached >= 0) {
-        return cached;
+    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (val >= 0) {
+        return val;
     }
     if (_openqml_env_flag_enabled("OPENQML_NO_SIMD")) {
-        cached = 0;
+        __atomic_store_n(&cached, 0, __ATOMIC_RELAXED);
         return 0;
     }
 #if defined(__AVX2__)
-    cached = 1;
-    return 1;
+    val = 1;
 #else
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid_max(0, NULL) < 7) {
-        cached = 0;
-        return 0;
+    val = 0;
+    if (__get_cpuid_max(0, NULL) >= 7) {
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        if ((ecx & (1u << 27)) != 0 && (ecx & (1u << 12)) != 0) {
+            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            if ((xcr0_lo & 0x6u) == 0x6u) {
+                __cpuid_count(7, 0, eax, ebx, ecx, edx);
+                val = ((ebx & (1u << 5)) != 0) ? 1 : 0;
+            }
+        }
     }
-    __cpuid_count(1, 0, eax, ebx, ecx, edx);
-    if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 12)) == 0) {
-        cached = 0;
-        return 0;
-    }
-    uint32_t xcr0_lo = 0, xcr0_hi = 0;
-    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-    if ((xcr0_lo & 0x6u) != 0x6u) {
-        cached = 0;
-        return 0;
-    }
-    __cpuid_count(7, 0, eax, ebx, ecx, edx);
-    cached = ((ebx & (1u << 5)) != 0) ? 1 : 0;
-    return cached;
 #endif
+    __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
+    return val;
 }
 #endif
 
@@ -90,39 +86,35 @@ static int _openqml_has_avx2_fma(void)
 static int _openqml_has_avx512(void)
 {
     static int cached = -1;
-    if (cached >= 0) {
-        return cached;
+    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (val >= 0) {
+        return val;
     }
     if (_openqml_env_flag_enabled("OPENQML_NO_SIMD") ||
         _openqml_env_flag_enabled("OPENQML_NO_AVX512")) {
-        cached = 0;
+        __atomic_store_n(&cached, 0, __ATOMIC_RELAXED);
         return 0;
     }
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
-    cached = 1;
-    return 1;
+    val = 1;
 #else
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid_max(0, NULL) < 7) {
-        cached = 0;
-        return 0;
+    val = 0;
+    if (__get_cpuid_max(0, NULL) >= 7) {
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        if ((ecx & (1u << 27)) != 0 && (ecx & (1u << 12)) != 0) {
+            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            if ((xcr0_lo & 0xE6u) == 0xE6u) {
+                __cpuid_count(7, 0, eax, ebx, ecx, edx);
+                const unsigned int req_ebx = (1u << 16) | (1u << 17) | (1u << 31);
+                val = ((ebx & req_ebx) == req_ebx) ? 1 : 0;
+            }
+        }
     }
-    __cpuid_count(1, 0, eax, ebx, ecx, edx);
-    if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 12)) == 0) {
-        cached = 0;
-        return 0;
-    }
-    uint32_t xcr0_lo = 0, xcr0_hi = 0;
-    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-    if ((xcr0_lo & 0xE6u) != 0xE6u) {
-        cached = 0;
-        return 0;
-    }
-    __cpuid_count(7, 0, eax, ebx, ecx, edx);
-    const unsigned int req_ebx = (1u << 16) | (1u << 17) | (1u << 31);
-    cached = ((ebx & req_ebx) == req_ebx) ? 1 : 0;
-    return cached;
 #endif
+    __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
+    return val;
 }
 #endif
 
@@ -1149,6 +1141,206 @@ static void apply_gate_row(
     }
 }
 
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET inline __m512d avx512_pack4_c128(
+    const double *p0, const double *p1, const double *p2, const double *p3
+)
+{
+    __m256d lo = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(p0)), _mm_loadu_pd(p1), 1);
+    __m256d hi = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(p2)), _mm_loadu_pd(p3), 1);
+    return _mm512_insertf64x4(_mm512_castpd256_pd512(lo), hi, 1);
+}
+
+static OPENQML_AVX512_TARGET inline void avx512_unpack4_c128(
+    __m512d v, double *p0, double *p1, double *p2, double *p3
+)
+{
+    __m256d lo = _mm512_castpd512_pd256(v);
+    __m256d hi = _mm512_extractf64x4_pd(v, 1);
+    _mm_storeu_pd(p0, _mm256_castpd256_pd128(lo));
+    _mm_storeu_pd(p1, _mm256_extractf128_pd(lo, 1));
+    _mm_storeu_pd(p2, _mm256_castpd256_pd128(hi));
+    _mm_storeu_pd(p3, _mm256_extractf128_pd(hi, 1));
+}
+
+static OPENQML_AVX512_TARGET inline __m512d avx512_pack2_c128x2(
+    const double *p0, const double *p1
+)
+{
+    return _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_loadu_pd(p0)), _mm256_loadu_pd(p1), 1);
+}
+
+static OPENQML_AVX512_TARGET inline void avx512_unpack2_c128x2(
+    __m512d v, double *p0, double *p1
+)
+{
+    _mm256_storeu_pd(p0, _mm512_castpd512_pd256(v));
+    _mm256_storeu_pd(p1, _mm512_extractf64x4_pd(v, 1));
+}
+
+static OPENQML_AVX512_TARGET void avx512_apply_2q_lo1_blocks(
+    double *sp, size_t n_blocks, size_t n_mid, unsigned mid_shift,
+    size_t high, size_t o1, size_t o2, size_t o3,
+    const Complex *matrix, int par_blocks
+)
+{
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    __m512d mr[16], mis[16];
+    for (int k = 0; k < 16; k++) {
+        mr[k] = _mm512_set1_pd(matrix[k].real);
+        mis[k] = _mm512_mul_pd(_mm512_set1_pd(matrix[k].imag), sign_re);
+    }
+    const size_t n_groups = n_blocks >> 2;
+    const size_t o1_2 = o1 * 2u, o2_2 = o2 * 2u, o3_2 = o3 * 2u;
+#ifdef _OPENMP
+    if (par_blocks == 2) {
+        #pragma omp for schedule(static)
+        for (int64_t g = 0; g < (int64_t)n_groups; g++) {
+            size_t b0 = (size_t)g << 2;
+            size_t base[4];
+            for (size_t t = 0; t < 4; t++) {
+                size_t bk = b0 + t;
+                size_t major = (bk >> mid_shift) * (2u * high);
+                size_t middle = (bk & (n_mid - 1u)) * 2u;
+                base[t] = (major + middle) * 2u;
+            }
+            __m128d a0 = _mm_loadu_pd(sp + base[0]), a1 = _mm_loadu_pd(sp + base[1]);
+            __m128d a2 = _mm_loadu_pd(sp + base[2]), a3 = _mm_loadu_pd(sp + base[3]);
+            __m512d s0 = _mm512_insertf64x2(_mm512_insertf64x2(_mm512_insertf64x2(_mm512_castpd128_pd512(a0), a1, 1), a2, 2), a3, 3);
+            a0 = _mm_loadu_pd(sp + base[0] + o1_2); a1 = _mm_loadu_pd(sp + base[1] + o1_2);
+            a2 = _mm_loadu_pd(sp + base[2] + o1_2); a3 = _mm_loadu_pd(sp + base[3] + o1_2);
+            __m512d s1 = _mm512_insertf64x2(_mm512_insertf64x2(_mm512_insertf64x2(_mm512_castpd128_pd512(a0), a1, 1), a2, 2), a3, 3);
+            a0 = _mm_loadu_pd(sp + base[0] + o2_2); a1 = _mm_loadu_pd(sp + base[1] + o2_2);
+            a2 = _mm_loadu_pd(sp + base[2] + o2_2); a3 = _mm_loadu_pd(sp + base[3] + o2_2);
+            __m512d s2 = _mm512_insertf64x2(_mm512_insertf64x2(_mm512_insertf64x2(_mm512_castpd128_pd512(a0), a1, 1), a2, 2), a3, 3);
+            a0 = _mm_loadu_pd(sp + base[0] + o3_2); a1 = _mm_loadu_pd(sp + base[1] + o3_2);
+            a2 = _mm_loadu_pd(sp + base[2] + o3_2); a3 = _mm_loadu_pd(sp + base[3] + o3_2);
+            __m512d s3 = _mm512_insertf64x2(_mm512_insertf64x2(_mm512_insertf64x2(_mm512_castpd128_pd512(a0), a1, 1), a2, 2), a3, 3);
+            __m512d s0_sw = _mm512_permute_pd(s0, 0x55), s1_sw = _mm512_permute_pd(s1, 0x55);
+            __m512d s2_sw = _mm512_permute_pd(s2, 0x55), s3_sw = _mm512_permute_pd(s3, 0x55);
+            __m512d o[4];
+            for (int r = 0; r < 4; r++) {
+                __m512d acc = _mm512_mul_pd(s0, mr[4*r]);
+                acc = _mm512_fmadd_pd(s0_sw, mis[4*r], acc);
+                acc = _mm512_fmadd_pd(s1, mr[4*r+1], acc);
+                acc = _mm512_fmadd_pd(s1_sw, mis[4*r+1], acc);
+                acc = _mm512_fmadd_pd(s2, mr[4*r+2], acc);
+                acc = _mm512_fmadd_pd(s2_sw, mis[4*r+2], acc);
+                acc = _mm512_fmadd_pd(s3, mr[4*r+3], acc);
+                acc = _mm512_fmadd_pd(s3_sw, mis[4*r+3], acc);
+                o[r] = acc;
+            }
+            const size_t offs[4] = {0u, o1_2, o2_2, o3_2};
+            for (int r = 0; r < 4; r++) {
+                _mm_storeu_pd(sp + base[0] + offs[r], _mm512_extractf64x2_pd(o[r], 0));
+                _mm_storeu_pd(sp + base[1] + offs[r], _mm512_extractf64x2_pd(o[r], 1));
+                _mm_storeu_pd(sp + base[2] + offs[r], _mm512_extractf64x2_pd(o[r], 2));
+                _mm_storeu_pd(sp + base[3] + offs[r], _mm512_extractf64x2_pd(o[r], 3));
+            }
+        }
+        return;
+    }
+    #pragma omp parallel for schedule(static) if(par_blocks == 1)
+#endif
+    for (int64_t g = 0; g < (int64_t)n_groups; g++) {
+        size_t b0 = (size_t)g << 2;
+        size_t base[4];
+        for (size_t t = 0; t < 4; t++) {
+            size_t bk = b0 + t;
+            size_t major = (bk >> mid_shift) * (2u * high);
+            size_t middle = (bk & (n_mid - 1u)) * 2u;
+            base[t] = (major + middle) * 2u;
+        }
+        __m512d a = avx512_pack4_c128(sp + base[0], sp + base[1], sp + base[2], sp + base[3]);
+        __m512d b = avx512_pack4_c128(sp + base[0] + o1_2, sp + base[1] + o1_2, sp + base[2] + o1_2, sp + base[3] + o1_2);
+        __m512d c = avx512_pack4_c128(sp + base[0] + o2_2, sp + base[1] + o2_2, sp + base[2] + o2_2, sp + base[3] + o2_2);
+        __m512d d = avx512_pack4_c128(sp + base[0] + o3_2, sp + base[1] + o3_2, sp + base[2] + o3_2, sp + base[3] + o3_2);
+        __m512d as = _mm512_permute_pd(a, 0x55);
+        __m512d bs = _mm512_permute_pd(b, 0x55);
+        __m512d cs = _mm512_permute_pd(c, 0x55);
+        __m512d ds = _mm512_permute_pd(d, 0x55);
+
+        __m512d o_0 = _mm512_fmadd_pd(d, mr[3], _mm512_fmadd_pd(ds, mis[3],
+                      _mm512_fmadd_pd(c, mr[2], _mm512_fmadd_pd(cs, mis[2],
+                      _mm512_fmadd_pd(b, mr[1], _mm512_fmadd_pd(bs, mis[1],
+                      _mm512_fmadd_pd(a, mr[0], _mm512_mul_pd(as, mis[0]))))))));
+        __m512d o_1 = _mm512_fmadd_pd(d, mr[7], _mm512_fmadd_pd(ds, mis[7],
+                      _mm512_fmadd_pd(c, mr[6], _mm512_fmadd_pd(cs, mis[6],
+                      _mm512_fmadd_pd(b, mr[5], _mm512_fmadd_pd(bs, mis[5],
+                      _mm512_fmadd_pd(a, mr[4], _mm512_mul_pd(as, mis[4]))))))));
+        __m512d o_2 = _mm512_fmadd_pd(d, mr[11], _mm512_fmadd_pd(ds, mis[11],
+                      _mm512_fmadd_pd(c, mr[10], _mm512_fmadd_pd(cs, mis[10],
+                      _mm512_fmadd_pd(b, mr[9], _mm512_fmadd_pd(bs, mis[9],
+                      _mm512_fmadd_pd(a, mr[8], _mm512_mul_pd(as, mis[8]))))))));
+        __m512d o_3 = _mm512_fmadd_pd(d, mr[15], _mm512_fmadd_pd(ds, mis[15],
+                      _mm512_fmadd_pd(c, mr[14], _mm512_fmadd_pd(cs, mis[14],
+                      _mm512_fmadd_pd(b, mr[13], _mm512_fmadd_pd(bs, mis[13],
+                      _mm512_fmadd_pd(a, mr[12], _mm512_mul_pd(as, mis[12]))))))));
+
+        avx512_unpack4_c128(o_0, sp + base[0], sp + base[1], sp + base[2], sp + base[3]);
+        avx512_unpack4_c128(o_1, sp + base[0] + o1_2, sp + base[1] + o1_2, sp + base[2] + o1_2, sp + base[3] + o1_2);
+        avx512_unpack4_c128(o_2, sp + base[0] + o2_2, sp + base[1] + o2_2, sp + base[2] + o2_2, sp + base[3] + o2_2);
+        avx512_unpack4_c128(o_3, sp + base[0] + o3_2, sp + base[1] + o3_2, sp + base[2] + o3_2, sp + base[3] + o3_2);
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_apply_2q_lo2_blocks(
+    double *sp, size_t n_blocks, size_t n_mid, unsigned mid_shift,
+    size_t high, size_t o1, size_t o2, size_t o3,
+    const Complex *matrix, int par_blocks
+)
+{
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    __m512d mr[16], mis[16];
+    for (int k = 0; k < 16; k++) {
+        mr[k] = _mm512_set1_pd(matrix[k].real);
+        mis[k] = _mm512_mul_pd(_mm512_set1_pd(matrix[k].imag), sign_re);
+    }
+    const size_t n_groups = n_blocks >> 1;
+    const size_t o1_2 = o1 * 2u, o2_2 = o2 * 2u, o3_2 = o3 * 2u;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+    for (int64_t g = 0; g < (int64_t)n_groups; g++) {
+        size_t b0 = (size_t)g << 1;
+        size_t base0 = (((b0 >> mid_shift) * (2u * high)) + ((b0 & (n_mid - 1u)) * 4u)) * 2u;
+        size_t b1 = b0 + 1u;
+        size_t base1 = (((b1 >> mid_shift) * (2u * high)) + ((b1 & (n_mid - 1u)) * 4u)) * 2u;
+        __m512d a = avx512_pack2_c128x2(sp + base0, sp + base1);
+        __m512d b = avx512_pack2_c128x2(sp + base0 + o1_2, sp + base1 + o1_2);
+        __m512d c = avx512_pack2_c128x2(sp + base0 + o2_2, sp + base1 + o2_2);
+        __m512d d = avx512_pack2_c128x2(sp + base0 + o3_2, sp + base1 + o3_2);
+        __m512d as = _mm512_permute_pd(a, 0x55);
+        __m512d bs = _mm512_permute_pd(b, 0x55);
+        __m512d cs = _mm512_permute_pd(c, 0x55);
+        __m512d ds = _mm512_permute_pd(d, 0x55);
+
+        __m512d o_0 = _mm512_fmadd_pd(d, mr[3], _mm512_fmadd_pd(ds, mis[3],
+                      _mm512_fmadd_pd(c, mr[2], _mm512_fmadd_pd(cs, mis[2],
+                      _mm512_fmadd_pd(b, mr[1], _mm512_fmadd_pd(bs, mis[1],
+                      _mm512_fmadd_pd(a, mr[0], _mm512_mul_pd(as, mis[0]))))))));
+        __m512d o_1 = _mm512_fmadd_pd(d, mr[7], _mm512_fmadd_pd(ds, mis[7],
+                      _mm512_fmadd_pd(c, mr[6], _mm512_fmadd_pd(cs, mis[6],
+                      _mm512_fmadd_pd(b, mr[5], _mm512_fmadd_pd(bs, mis[5],
+                      _mm512_fmadd_pd(a, mr[4], _mm512_mul_pd(as, mis[4]))))))));
+        __m512d o_2 = _mm512_fmadd_pd(d, mr[11], _mm512_fmadd_pd(ds, mis[11],
+                      _mm512_fmadd_pd(c, mr[10], _mm512_fmadd_pd(cs, mis[10],
+                      _mm512_fmadd_pd(b, mr[9], _mm512_fmadd_pd(bs, mis[9],
+                      _mm512_fmadd_pd(a, mr[8], _mm512_mul_pd(as, mis[8]))))))));
+        __m512d o_3 = _mm512_fmadd_pd(d, mr[15], _mm512_fmadd_pd(ds, mis[15],
+                      _mm512_fmadd_pd(c, mr[14], _mm512_fmadd_pd(cs, mis[14],
+                      _mm512_fmadd_pd(b, mr[13], _mm512_fmadd_pd(bs, mis[13],
+                      _mm512_fmadd_pd(a, mr[12], _mm512_mul_pd(as, mis[12]))))))));
+
+        avx512_unpack2_c128x2(o_0, sp + base0, sp + base1);
+        avx512_unpack2_c128x2(o_1, sp + base0 + o1_2, sp + base1 + o1_2);
+        avx512_unpack2_c128x2(o_2, sp + base0 + o2_2, sp + base1 + o2_2);
+        avx512_unpack2_c128x2(o_3, sp + base0 + o3_2, sp + base1 + o3_2);
+    }
+}
+#endif
+
 static void apply_2q_row(
     char *state, size_t width, size_t mask0, size_t mask1,
     const Complex *matrix, int allow_inner_omp
@@ -1165,6 +1357,25 @@ static void apply_2q_row(
     const int par_inner = allow_inner_omp && (width >= OMP_WIDTH_THRESHOLD) && (!par_blocks);
     (void)par_blocks;
     (void)par_inner;
+
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (low == 1 && _openqml_has_avx512() && n_blocks >= 4 && ((n_blocks & 3u) == 0u) &&
+        (((uintptr_t)state & 7u) == 0u)) {
+        avx512_apply_2q_lo1_blocks(
+            (double *)(void *)state, n_blocks, n_mid, mid_shift,
+            high, offsets[1], offsets[2], offsets[3], matrix, par_blocks
+        );
+        return;
+    }
+    if (low == 2 && _openqml_has_avx512() && n_blocks >= 2 && ((n_blocks & 1u) == 0u) &&
+        (((uintptr_t)state & 7u) == 0u)) {
+        avx512_apply_2q_lo2_blocks(
+            (double *)(void *)state, n_blocks, n_mid, mid_shift,
+            high, offsets[1], offsets[2], offsets[3], matrix, par_blocks
+        );
+        return;
+    }
+#endif
 
     if (low == 1) {
         const size_t o1 = offsets[1], o2 = offsets[2], o3 = offsets[3];
@@ -1231,6 +1442,300 @@ static void apply_2q_row(
     }
 }
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_apply_3q_range_hoisted(
+    const char *state, char *output, size_t base,
+    const size_t offsets[8], size_t i_start, size_t i_end,
+    const Complex *matrix
+)
+{
+    const double *src_base = (const double *)(const void *)state;
+    double *dst_base = (double *)(void *)output;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    for (size_t i = i_start; i + 4 <= i_end; i += 4) {
+        size_t idx = base + i;
+        __m512d o0, o1, o2, o3, o4, o5, o6, o7;
+        {
+            __m512d vc = _mm512_loadu_pd(src_base + ((idx + offsets[0]) << 1));
+            __m512d vs = _mm512_mul_pd(_mm512_permute_pd(vc, 0x55), sign_re);
+            o0 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[0].imag),  _mm512_mul_pd(vc, _mm512_set1_pd(matrix[0].real)));
+            o1 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[8].imag),  _mm512_mul_pd(vc, _mm512_set1_pd(matrix[8].real)));
+            o2 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[16].imag), _mm512_mul_pd(vc, _mm512_set1_pd(matrix[16].real)));
+            o3 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[24].imag), _mm512_mul_pd(vc, _mm512_set1_pd(matrix[24].real)));
+            o4 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[32].imag), _mm512_mul_pd(vc, _mm512_set1_pd(matrix[32].real)));
+            o5 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[40].imag), _mm512_mul_pd(vc, _mm512_set1_pd(matrix[40].real)));
+            o6 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[48].imag), _mm512_mul_pd(vc, _mm512_set1_pd(matrix[48].real)));
+            o7 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[56].imag), _mm512_mul_pd(vc, _mm512_set1_pd(matrix[56].real)));
+        }
+        for (size_t c = 1; c < 8; c++) {
+            __m512d vc = _mm512_loadu_pd(src_base + ((idx + offsets[c]) << 1));
+            __m512d vs = _mm512_mul_pd(_mm512_permute_pd(vc, 0x55), sign_re);
+            o0 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[0  + c].real), o0);
+            o0 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[0  + c].imag), o0);
+            o1 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[8  + c].real), o1);
+            o1 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[8  + c].imag), o1);
+            o2 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[16 + c].real), o2);
+            o2 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[16 + c].imag), o2);
+            o3 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[24 + c].real), o3);
+            o3 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[24 + c].imag), o3);
+            o4 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[32 + c].real), o4);
+            o4 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[32 + c].imag), o4);
+            o5 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[40 + c].real), o5);
+            o5 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[40 + c].imag), o5);
+            o6 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[48 + c].real), o6);
+            o6 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[48 + c].imag), o6);
+            o7 = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[56 + c].real), o7);
+            o7 = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[56 + c].imag), o7);
+        }
+        _mm512_storeu_pd(dst_base + ((idx + offsets[0]) << 1), o0);
+        _mm512_storeu_pd(dst_base + ((idx + offsets[1]) << 1), o1);
+        _mm512_storeu_pd(dst_base + ((idx + offsets[2]) << 1), o2);
+        _mm512_storeu_pd(dst_base + ((idx + offsets[3]) << 1), o3);
+        _mm512_storeu_pd(dst_base + ((idx + offsets[4]) << 1), o4);
+        _mm512_storeu_pd(dst_base + ((idx + offsets[5]) << 1), o5);
+        _mm512_storeu_pd(dst_base + ((idx + offsets[6]) << 1), o6);
+        _mm512_storeu_pd(dst_base + ((idx + offsets[7]) << 1), o7);
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_apply_4q_range_hoisted(
+    char *state, size_t base,
+    const size_t offsets[16], size_t i_start, size_t i_end,
+    const Complex *matrix
+)
+{
+    double *ptr_base = (double *)(void *)state;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    for (size_t i = i_start; i + 4 <= i_end; i += 4) {
+        size_t idx = base + i;
+        __m512d o[16];
+        {
+            __m512d vc = _mm512_loadu_pd(ptr_base + ((idx + offsets[0]) << 1));
+            __m512d vs = _mm512_mul_pd(_mm512_permute_pd(vc, 0x55), sign_re);
+            for (size_t r = 0; r < 16; r++) {
+                o[r] = _mm512_fmadd_pd(
+                    vs, _mm512_set1_pd(matrix[16 * r].imag),
+                    _mm512_mul_pd(vc, _mm512_set1_pd(matrix[16 * r].real))
+                );
+            }
+        }
+        for (size_t c = 1; c < 16; c++) {
+            __m512d vc = _mm512_loadu_pd(ptr_base + ((idx + offsets[c]) << 1));
+            __m512d vs = _mm512_mul_pd(_mm512_permute_pd(vc, 0x55), sign_re);
+            for (size_t r = 0; r < 16; r++) {
+                o[r] = _mm512_fmadd_pd(vc, _mm512_set1_pd(matrix[16 * r + c].real), o[r]);
+                o[r] = _mm512_fmadd_pd(vs, _mm512_set1_pd(matrix[16 * r + c].imag), o[r]);
+            }
+        }
+        for (size_t r = 0; r < 16; r++) {
+            _mm512_storeu_pd(ptr_base + ((idx + offsets[r]) << 1), o[r]);
+        }
+    }
+}
+#endif
+
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_apply_3q_lo_blocks(
+    const char *state, char *output, size_t s0, size_t s1, size_t s2,
+    size_t n_blocks, size_t n_lower, size_t n_upper,
+    unsigned lower_shift, unsigned upper_shift,
+    const size_t offsets[8], const Complex *matrix, int par_blocks
+)
+{
+    const double *src = (const double *)(const void *)state;
+    double *dst = (double *)(void *)output;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    __m512d mr[64], mis[64];
+    for (int k = 0; k < 64; k++) {
+        mr[k] = _mm512_set1_pd(matrix[k].real);
+        mis[k] = _mm512_mul_pd(_mm512_set1_pd(matrix[k].imag), sign_re);
+    }
+    size_t off2[8];
+    for (int k = 0; k < 8; k++) {
+        off2[k] = offsets[k] * 2u;
+    }
+    if (s0 == 1) {
+        const size_t n_groups = n_blocks >> 2;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t g = 0; g < (int64_t)n_groups; g++) {
+            size_t base[4];
+            size_t b0 = (size_t)g << 2;
+            for (size_t t = 0; t < 4; t++) {
+                size_t b_u = b0 + t;
+                size_t lower = (b_u & (n_lower - 1u)) * 2u;
+                b_u >>= lower_shift;
+                size_t upper = (b_u & (n_upper - 1u)) * (2u * s1);
+                b_u >>= upper_shift;
+                size_t major = b_u * (2u * s2);
+                base[t] = (major + upper + lower) * 2u;
+            }
+            __m512d o[8];
+            for (int r = 0; r < 8; r++) {
+                o[r] = _mm512_setzero_pd();
+            }
+            for (int c = 0; c < 8; c++) {
+                size_t oc = off2[c];
+                __m512d vc = avx512_pack4_c128(
+                    src + base[0] + oc, src + base[1] + oc,
+                    src + base[2] + oc, src + base[3] + oc
+                );
+                __m512d vs = _mm512_permute_pd(vc, 0x55);
+                for (int r = 0; r < 8; r++) {
+                    int idx = 8 * r + c;
+                    o[r] = _mm512_fmadd_pd(vc, mr[idx], _mm512_fmadd_pd(vs, mis[idx], o[r]));
+                }
+            }
+            for (int r = 0; r < 8; r++) {
+                size_t or_ = off2[r];
+                avx512_unpack4_c128(
+                    o[r], dst + base[0] + or_, dst + base[1] + or_,
+                    dst + base[2] + or_, dst + base[3] + or_
+                );
+            }
+        }
+    } else {
+        const size_t n_groups = n_blocks >> 1;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t g = 0; g < (int64_t)n_groups; g++) {
+            size_t base[2];
+            size_t b0 = (size_t)g << 1;
+            for (size_t t = 0; t < 2; t++) {
+                size_t b_u = b0 + t;
+                size_t lower = (b_u & (n_lower - 1u)) * 4u;
+                b_u >>= lower_shift;
+                size_t upper = (b_u & (n_upper - 1u)) * (2u * s1);
+                b_u >>= upper_shift;
+                size_t major = b_u * (2u * s2);
+                base[t] = (major + upper + lower) * 2u;
+            }
+            __m512d o[8];
+            for (int r = 0; r < 8; r++) {
+                o[r] = _mm512_setzero_pd();
+            }
+            for (int c = 0; c < 8; c++) {
+                size_t oc = off2[c];
+                __m512d vc = avx512_pack2_c128x2(src + base[0] + oc, src + base[1] + oc);
+                __m512d vs = _mm512_permute_pd(vc, 0x55);
+                for (int r = 0; r < 8; r++) {
+                    int idx = 8 * r + c;
+                    o[r] = _mm512_fmadd_pd(vc, mr[idx], _mm512_fmadd_pd(vs, mis[idx], o[r]));
+                }
+            }
+            for (int r = 0; r < 8; r++) {
+                size_t or_ = off2[r];
+                avx512_unpack2_c128x2(o[r], dst + base[0] + or_, dst + base[1] + or_);
+            }
+        }
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_apply_4q_lo_blocks(
+    char *state, size_t s0, size_t s1, size_t s2, size_t s3,
+    size_t n_blocks, size_t n_b0, size_t n_b1, size_t n_b2,
+    unsigned shift0, unsigned shift1, unsigned shift2,
+    const size_t offsets[16], const Complex *matrix, int par_blocks
+)
+{
+    double *sp = (double *)(void *)state;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    __m512d mr[256], mis[256];
+    for (int k = 0; k < 256; k++) {
+        mr[k] = _mm512_set1_pd(matrix[k].real);
+        mis[k] = _mm512_mul_pd(_mm512_set1_pd(matrix[k].imag), sign_re);
+    }
+    size_t off2[16];
+    for (int k = 0; k < 16; k++) {
+        off2[k] = offsets[k] * 2u;
+    }
+    if (s0 == 1) {
+        const size_t n_groups = n_blocks >> 2;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t g = 0; g < (int64_t)n_groups; g++) {
+            size_t base[4];
+            size_t b0 = (size_t)g << 2;
+            for (size_t t = 0; t < 4; t++) {
+                size_t b_u = b0 + t;
+                size_t off0 = (b_u & (n_b0 - 1u)) * 2u;
+                b_u >>= shift0;
+                size_t off1 = (b_u & (n_b1 - 1u)) * (2u * s1);
+                b_u >>= shift1;
+                size_t off2_v = (b_u & (n_b2 - 1u)) * (2u * s2);
+                b_u >>= shift2;
+                size_t off3 = b_u * (2u * s3);
+                base[t] = (off3 + off2_v + off1 + off0) * 2u;
+            }
+            __m512d o[16];
+            for (int r = 0; r < 16; r++) {
+                o[r] = _mm512_setzero_pd();
+            }
+            for (int c = 0; c < 16; c++) {
+                size_t oc = off2[c];
+                __m512d vc = avx512_pack4_c128(
+                    sp + base[0] + oc, sp + base[1] + oc,
+                    sp + base[2] + oc, sp + base[3] + oc
+                );
+                __m512d vs = _mm512_permute_pd(vc, 0x55);
+                for (int r = 0; r < 16; r++) {
+                    int idx = 16 * r + c;
+                    o[r] = _mm512_fmadd_pd(vc, mr[idx], _mm512_fmadd_pd(vs, mis[idx], o[r]));
+                }
+            }
+            for (int r = 0; r < 16; r++) {
+                size_t or_ = off2[r];
+                avx512_unpack4_c128(
+                    o[r], sp + base[0] + or_, sp + base[1] + or_,
+                    sp + base[2] + or_, sp + base[3] + or_
+                );
+            }
+        }
+    } else {
+        const size_t n_groups = n_blocks >> 1;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(par_blocks)
+#endif
+        for (int64_t g = 0; g < (int64_t)n_groups; g++) {
+            size_t base[2];
+            size_t b0 = (size_t)g << 1;
+            for (size_t t = 0; t < 2; t++) {
+                size_t b_u = b0 + t;
+                size_t off0 = (b_u & (n_b0 - 1u)) * 4u;
+                b_u >>= shift0;
+                size_t off1 = (b_u & (n_b1 - 1u)) * (2u * s1);
+                b_u >>= shift1;
+                size_t off2_v = (b_u & (n_b2 - 1u)) * (2u * s2);
+                b_u >>= shift2;
+                size_t off3 = b_u * (2u * s3);
+                base[t] = (off3 + off2_v + off1 + off0) * 2u;
+            }
+            __m512d o[16];
+            for (int r = 0; r < 16; r++) {
+                o[r] = _mm512_setzero_pd();
+            }
+            for (int c = 0; c < 16; c++) {
+                size_t oc = off2[c];
+                __m512d vc = avx512_pack2_c128x2(sp + base[0] + oc, sp + base[1] + oc);
+                __m512d vs = _mm512_permute_pd(vc, 0x55);
+                for (int r = 0; r < 16; r++) {
+                    int idx = 16 * r + c;
+                    o[r] = _mm512_fmadd_pd(vc, mr[idx], _mm512_fmadd_pd(vs, mis[idx], o[r]));
+                }
+            }
+            for (int r = 0; r < 16; r++) {
+                size_t or_ = off2[r];
+                avx512_unpack2_c128x2(o[r], sp + base[0] + or_, sp + base[1] + or_);
+            }
+        }
+    }
+}
+#endif
+
 static void apply_3q_row(
     const char *state, char *output, size_t width,
     size_t mask0, size_t mask1, size_t mask2, const Complex *matrix, int allow_inner_omp
@@ -1256,6 +1761,19 @@ static void apply_3q_row(
     (void)par_blocks;
     (void)par_inner;
 
+#if OPENQML_CAN_AVX512_RUNTIME
+    const int use_avx512 = _openqml_has_avx512() &&
+        (((uintptr_t)state & 7u) == 0u) && (((uintptr_t)output & 7u) == 0u);
+    if (use_avx512 && ((s0 == 1 && n_blocks >= 4 && ((n_blocks & 3u) == 0u)) ||
+                       (s0 == 2 && n_blocks >= 2 && ((n_blocks & 1u) == 0u)))) {
+        avx512_apply_3q_lo_blocks(
+            state, output, s0, s1, s2, n_blocks, n_lower, n_upper,
+            lower_shift, upper_shift, offsets, matrix, par_blocks
+        );
+        return;
+    }
+#endif
+
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if(par_blocks)
 #endif
@@ -1267,22 +1785,41 @@ static void apply_3q_row(
         b_u >>= upper_shift;
         size_t major = b_u * (2 * s2);
         size_t base = major + upper + lower;
+#if OPENQML_CAN_AVX512_RUNTIME
+        if (use_avx512 && s0 >= 4) {
+            if (par_inner) {
+                const size_t n_chunks = (s0 + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(par_inner)
+                #pragma omp parallel for schedule(static)
 #endif
-        for (int64_t i = 0; i < (int64_t)s0; i++) {
-            Complex v[8];
-            for (size_t k = 0; k < 8; k++) {
-                v[k] = load_complex(state, base + (size_t)i + offsets[k]);
-            }
-            for (size_t r = 0; r < 8; r++) {
-                const Complex *m = matrix + 8 * r;
-                Complex acc = {0.0, 0.0};
-                for (size_t c = 0; c < 8; c++) {
-                    acc.real += m[c].real * v[c].real - m[c].imag * v[c].imag;
-                    acc.imag += m[c].real * v[c].imag + m[c].imag * v[c].real;
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t i0 = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t i1 = (s0 - i0 < SIMD_OMP_CHUNK) ? s0 : (i0 + SIMD_OMP_CHUNK);
+                    avx512_apply_3q_range_hoisted(state, output, base, offsets, i0, i1, matrix);
                 }
-                store_complex(output, base + (size_t)i + offsets[r], acc);
+            } else {
+                avx512_apply_3q_range_hoisted(state, output, base, offsets, 0, s0, matrix);
+            }
+        } else
+#endif
+        {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+            for (int64_t i = 0; i < (int64_t)s0; i++) {
+                Complex v[8];
+                for (size_t k = 0; k < 8; k++) {
+                    v[k] = load_complex(state, base + (size_t)i + offsets[k]);
+                }
+                for (size_t r = 0; r < 8; r++) {
+                    const Complex *m = matrix + 8 * r;
+                    Complex acc = {0.0, 0.0};
+                    for (size_t c = 0; c < 8; c++) {
+                        acc.real += m[c].real * v[c].real - m[c].imag * v[c].imag;
+                        acc.imag += m[c].real * v[c].imag + m[c].imag * v[c].real;
+                    }
+                    store_complex(output, base + (size_t)i + offsets[r], acc);
+                }
             }
         }
     }
@@ -1332,6 +1869,18 @@ static void apply_4q_row(
     (void)par_blocks;
     (void)par_inner;
 
+#if OPENQML_CAN_AVX512_RUNTIME
+    const int use_avx512 = _openqml_has_avx512() && (((uintptr_t)state & 7u) == 0u);
+    if (use_avx512 && ((s0 == 1 && n_blocks >= 4 && ((n_blocks & 3u) == 0u)) ||
+                       (s0 == 2 && n_blocks >= 2 && ((n_blocks & 1u) == 0u)))) {
+        avx512_apply_4q_lo_blocks(
+            state, s0, s1, s2, s3, n_blocks, n_b0, n_b1, n_b2,
+            shift0, shift1, shift2, offsets, matrix, par_blocks
+        );
+        return;
+    }
+#endif
+
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if(par_blocks)
 #endif
@@ -1345,26 +1894,45 @@ static void apply_4q_row(
         b_u >>= shift2;
         size_t off3 = b_u * (2 * s3);
         size_t base = off3 + off2 + off1 + off0;
+#if OPENQML_CAN_AVX512_RUNTIME
+        if (use_avx512 && s0 >= 4) {
+            if (par_inner) {
+                const size_t n_chunks = (s0 + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(par_inner)
+                #pragma omp parallel for schedule(static)
 #endif
-        for (int64_t i = 0; i < (int64_t)s0; i++) {
-            double vr[16], vi[16];
-            size_t idx = base + (size_t)i;
-            for (size_t k = 0; k < 16; k++) {
-                Complex val = load_complex(state, idx + offsets[k]);
-                vr[k] = val.real;
-                vi[k] = val.imag;
-            }
-            for (size_t r = 0; r < 16; r++) {
-                const Complex *m = matrix + 16 * r;
-                double ar = 0.0, ai = 0.0;
-                for (size_t c = 0; c < 16; c++) {
-                    ar += m[c].real * vr[c] - m[c].imag * vi[c];
-                    ai += m[c].real * vi[c] + m[c].imag * vr[c];
+                for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                    size_t i0 = (size_t)ch * SIMD_OMP_CHUNK;
+                    size_t i1 = (s0 - i0 < SIMD_OMP_CHUNK) ? s0 : (i0 + SIMD_OMP_CHUNK);
+                    avx512_apply_4q_range_hoisted(state, base, offsets, i0, i1, matrix);
                 }
-                Complex out_val = {ar, ai};
-                store_complex(state, idx + offsets[r], out_val);
+            } else {
+                avx512_apply_4q_range_hoisted(state, base, offsets, 0, s0, matrix);
+            }
+        } else
+#endif
+        {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(par_inner)
+#endif
+            for (int64_t i = 0; i < (int64_t)s0; i++) {
+                double vr[16], vi[16];
+                size_t idx = base + (size_t)i;
+                for (size_t k = 0; k < 16; k++) {
+                    Complex val = load_complex(state, idx + offsets[k]);
+                    vr[k] = val.real;
+                    vi[k] = val.imag;
+                }
+                for (size_t r = 0; r < 16; r++) {
+                    const Complex *m = matrix + 16 * r;
+                    double ar = 0.0, ai = 0.0;
+                    for (size_t c = 0; c < 16; c++) {
+                        ar += m[c].real * vr[c] - m[c].imag * vi[c];
+                        ai += m[c].real * vi[c] + m[c].imag * vr[c];
+                    }
+                    Complex out_val = {ar, ai};
+                    store_complex(state, idx + offsets[r], out_val);
+                }
             }
         }
     }
@@ -1519,6 +2087,50 @@ static void apply_rz_kernel(
     }
 }
 
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_rzz_pattern_range(
+    char *ptr, size_t n_complex, double c, const double si_pat[8]
+)
+{
+    double *dp = (double *)(void *)ptr;
+    const __m512d vc = _mm512_set1_pd(c);
+    const __m512d vs = _mm512_loadu_pd(si_pat);
+    size_t i = 0;
+    for (; i + 4u <= n_complex; i += 4u, dp += 8) {
+        __m512d v = _mm512_loadu_pd(dp);
+        __m512d sw = _mm512_permute_pd(v, 0x55);
+        __m512d out = _mm512_fmaddsub_pd(v, vc, _mm512_mul_pd(sw, vs));
+        _mm512_storeu_pd(dp, out);
+    }
+    for (; i < n_complex; i++, dp += 2) {
+        double re = dp[0], im = dp[1];
+        double s = si_pat[(i & 3u) * 2u];
+        dp[0] = c * re - s * im;
+        dp[1] = c * im + s * re;
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_cz_xor_range(
+    char *ptr, size_t n_complex, const double mask_pat[8]
+)
+{
+    double *dp = (double *)(void *)ptr;
+    const __m512d vm = _mm512_loadu_pd(mask_pat);
+    size_t i = 0;
+    for (; i + 4u <= n_complex; i += 4u, dp += 8) {
+        __m512d v = _mm512_loadu_pd(dp);
+        _mm512_storeu_pd(dp, _mm512_xor_pd(v, vm));
+    }
+    for (; i < n_complex; i++, dp += 2) {
+        if (mask_pat[(i & 3u) * 2u] != 0.0) {
+            dp[0] = -dp[0];
+            dp[1] = -dp[1];
+        }
+    }
+}
+#endif
+
 static void apply_rzz_kernel(
     char *state, size_t width, size_t rows, size_t mask_a, size_t mask_b,
     const char *angles_buf, int batched_angles, double scalar_angle
@@ -1561,6 +2173,64 @@ static void apply_rzz_kernel(
             p0.real = c; p0.imag = -s;
             p1.real = c; p1.imag = s;
         }
+#if OPENQML_CAN_AVX512_RUNTIME
+        if (_openqml_has_avx512() && (low == 1u || low == 2u) && width >= 8u && (((uintptr_t)row_state & 7u) == 0u)) {
+            const double c = p0.real;
+            const double s = p1.imag;
+            if (low == 1u && high == 2u) {
+                const double pat[8] = {-s, -s, s, s, s, s, -s, -s};
+#ifdef _OPENMP
+                if (allow_inner && width >= OMP_WIDTH_THRESHOLD) {
+                    const size_t n_chunks = (width + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                    #pragma omp parallel for schedule(static)
+                    for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                        size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                        size_t len = (width - off < SIMD_OMP_CHUNK) ? (width - off) : SIMD_OMP_CHUNK;
+                        avx512_rzz_pattern_range(row_state + off * sizeof(Complex), len, c, pat);
+                    }
+                } else
+#endif
+                {
+                    avx512_rzz_pattern_range(row_state, width, c, pat);
+                }
+            } else {
+                const double pat0_lo1[8] = {-s, -s, s, s, -s, -s, s, s};
+                const double pat1_lo1[8] = {s, s, -s, -s, s, s, -s, -s};
+                const double pat0_lo2[8] = {-s, -s, -s, -s, s, s, s, s};
+                const double pat1_lo2[8] = {s, s, s, s, -s, -s, -s, -s};
+                const double *pat0 = (low == 1u) ? pat0_lo1 : pat0_lo2;
+                const double *pat1 = (low == 1u) ? pat1_lo1 : pat1_lo2;
+                const size_t n_hi = width / (2u * high);
+                const int par_hi = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (n_hi >= 4u);
+                const int par_hi_in = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (!par_hi);
+                (void)par_hi;
+                (void)par_hi_in;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if(par_hi)
+#endif
+                for (int64_t hb = 0; hb < (int64_t)n_hi; hb++) {
+                    size_t major = (size_t)hb * (2u * high);
+#ifdef _OPENMP
+                    if (par_hi_in) {
+                        const size_t n_chunks = (high + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                        #pragma omp parallel for schedule(static)
+                        for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                            size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                            size_t len = (high - off < SIMD_OMP_CHUNK) ? (high - off) : SIMD_OMP_CHUNK;
+                            avx512_rzz_pattern_range(row_state + (major + off) * sizeof(Complex), len, c, pat0);
+                            avx512_rzz_pattern_range(row_state + (major + high + off) * sizeof(Complex), len, c, pat1);
+                        }
+                    } else
+#endif
+                    {
+                        avx512_rzz_pattern_range(row_state + major * sizeof(Complex), high, c, pat0);
+                        avx512_rzz_pattern_range(row_state + (major + high) * sizeof(Complex), high, c, pat1);
+                    }
+                }
+            }
+            continue;
+        }
+#endif
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) if(par_blocks)
 #endif
@@ -1622,6 +2292,57 @@ static void apply_cz_kernel(char *state, size_t width, size_t rows, size_t mask_
 #endif
     for (int64_t b = 0; b < (int64_t)rows; b++) {
         char *row_state = state + (size_t)b * row_bytes;
+#if OPENQML_CAN_AVX512_RUNTIME
+        if (_openqml_has_avx512() && (low == 1u || low == 2u) && width >= 8u && (((uintptr_t)row_state & 7u) == 0u)) {
+            if (low == 1u && high == 2u) {
+                const double pat[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.0, -0.0};
+#ifdef _OPENMP
+                if (allow_inner && width >= OMP_WIDTH_THRESHOLD) {
+                    const size_t n_chunks = (width + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                    #pragma omp parallel for schedule(static)
+                    for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                        size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                        size_t len = (width - off < SIMD_OMP_CHUNK) ? (width - off) : SIMD_OMP_CHUNK;
+                        avx512_cz_xor_range(row_state + off * sizeof(Complex), len, pat);
+                    }
+                } else
+#endif
+                {
+                    avx512_cz_xor_range(row_state, width, pat);
+                }
+            } else {
+                const double pat_lo1[8] = {0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0};
+                const double pat_lo2[8] = {0.0, 0.0, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0};
+                const double *pat = (low == 1u) ? pat_lo1 : pat_lo2;
+                const size_t n_hi = width / (2u * high);
+                const int par_hi = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (n_hi >= 4u);
+                const int par_hi_in = allow_inner && (width >= OMP_WIDTH_THRESHOLD) && (!par_hi);
+                (void)par_hi;
+                (void)par_hi_in;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if(par_hi)
+#endif
+                for (int64_t hb = 0; hb < (int64_t)n_hi; hb++) {
+                    size_t base_hi = (size_t)hb * (2u * high) + high;
+#ifdef _OPENMP
+                    if (par_hi_in) {
+                        const size_t n_chunks = (high + SIMD_OMP_CHUNK - 1u) / SIMD_OMP_CHUNK;
+                        #pragma omp parallel for schedule(static)
+                        for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                            size_t off = (size_t)ch * SIMD_OMP_CHUNK;
+                            size_t len = (high - off < SIMD_OMP_CHUNK) ? (high - off) : SIMD_OMP_CHUNK;
+                            avx512_cz_xor_range(row_state + (base_hi + off) * sizeof(Complex), len, pat);
+                        }
+                    } else
+#endif
+                    {
+                        avx512_cz_xor_range(row_state + base_hi * sizeof(Complex), high, pat);
+                    }
+                }
+            }
+            continue;
+        }
+#endif
         if (low == 1) {
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) if(par_blocks)
@@ -1671,7 +2392,7 @@ static void apply_diagonal_block_kernel(
 {
     const size_t row_bytes = width * sizeof(Complex);
     const int par_rows = (rows >= 4) && (rows * width >= OMP_TOTAL_THRESHOLD);
-    const int par_inner = (!par_rows) && (width >= OMP_WIDTH_THRESHOLD);
+    const int par_inner = (!par_rows) && (width >= (OMP_WIDTH_THRESHOLD * 32u));
     (void)par_rows;
     (void)par_inner;
 
@@ -1713,6 +2434,215 @@ static void apply_diagonal_block_kernel(
     }
 }
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET inline void avx512_neumaier_add(__m512d *sum, __m512d *comp, __m512d x)
+{
+    const __m512i abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+    __m512d s = *sum;
+    __m512d t = _mm512_add_pd(s, x);
+    __m512d abs_s = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(s), abs_mask));
+    __m512d abs_x = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), abs_mask));
+    __mmask8 ge = _mm512_cmp_pd_mask(abs_s, abs_x, _CMP_GE_OQ);
+    __m512d c1 = _mm512_add_pd(_mm512_sub_pd(s, t), x);
+    __m512d c2 = _mm512_add_pd(_mm512_sub_pd(x, t), s);
+    *comp = _mm512_add_pd(*comp, _mm512_mask_blend_pd(ge, c2, c1));
+    *sum = t;
+}
+
+static OPENQML_AVX512_TARGET inline double avx512_neumaier_hsum(__m512d sum, __m512d comp)
+{
+    double s_arr[8], c_arr[8];
+    _mm512_storeu_pd(s_arr, sum);
+    _mm512_storeu_pd(c_arr, comp);
+    double total = 0.0, c = 0.0;
+    for (int i = 0; i < 8; i++) {
+        neumaier_add(&total, &c, s_arr[i]);
+    }
+    for (int i = 0; i < 8; i++) {
+        neumaier_add(&total, &c, c_arr[i]);
+    }
+    return total + c;
+}
+
+static OPENQML_AVX512_TARGET void avx512_pauli_exp_flip0_chunk(
+    const char *row_state, size_t start, size_t end,
+    const uint64_t signs[8], size_t grp_len, double out_vals[8]
+)
+{
+    static const double s_table[8][8] = {
+        { 1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0},
+        { 1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0},
+        { 1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0},
+        { 1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0},
+        { 1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0},
+        { 1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0},
+        { 1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0},
+        { 1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0}
+    };
+    const __m512d vsign = _mm512_set1_pd(-0.0);
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    __m512d sign_even[8], acc[8], comp[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        sign_even[g] = _mm512_loadu_pd(s_table[signs[g] & 7u]);
+        acc[g] = _mm512_setzero_pd();
+        comp[g] = _mm512_setzero_pd();
+        hi_masks[g] = signs[g] & ~(uint64_t)7u;
+    }
+    (void)vsign;
+    const double *sp = (const double *)(const void *)(row_state + start * sizeof(Complex));
+    for (size_t idx = start; idx < end; idx += 8, sp += 16) {
+        __m512d v0 = _mm512_loadu_pd(sp);
+        __m512d v1 = _mm512_loadu_pd(sp + 8);
+        __m512d sq0 = _mm512_mul_pd(v0, v0);
+        __m512d sq1 = _mm512_mul_pd(v1, v1);
+        __m512d probs = _mm512_add_pd(
+            _mm512_permutex2var_pd(sq0, idx_re, sq1),
+            _mm512_permutex2var_pd(sq0, idx_im, sq1)
+        );
+        for (size_t g = 0; g < grp_len; g++) {
+            __m512d flip_s = _mm512_castsi512_pd(_mm512_set1_epi64((int64_t)((uint64_t)parity64((uint64_t)idx & hi_masks[g]) << 63)));
+            __m512d term = _mm512_mul_pd(probs, _mm512_xor_pd(sign_even[g], flip_s));
+            avx512_neumaier_add(&acc[g], &comp[g], term);
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_vals[g] = avx512_neumaier_hsum(acc[g], comp[g]);
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_pauli_exp_flip_chunk(
+    const char *row_state, size_t k_start, size_t k_end,
+    uint64_t flip, uint64_t low_mask,
+    const uint64_t signs[8], const double scales[8], const int odd_y[8],
+    size_t grp_len, double out_vals[8]
+)
+{
+    static const double s_table[8][8] = {
+        { 1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0},
+        { 1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0},
+        { 1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0},
+        { 1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0},
+        { 1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0},
+        { 1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0},
+        { 1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0},
+        { 1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0}
+    };
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    __m512d sign_even[8], acc[8], comp[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        __m512d sv = _mm512_mul_pd(_mm512_loadu_pd(s_table[signs[g] & 7u]), _mm512_set1_pd(scales[g]));
+        sign_even[g] = sv;
+        acc[g] = _mm512_setzero_pd();
+        comp[g] = _mm512_setzero_pd();
+        hi_masks[g] = signs[g] & ~(uint64_t)7u;
+    }
+    const uint64_t low_flip = flip & 7u;
+    const uint64_t hi_flip = flip & ~(uint64_t)7u;
+    const __m512i b_perm = _mm512_set_epi64(
+        (int64_t)(7u ^ low_flip), (int64_t)(6u ^ low_flip),
+        (int64_t)(5u ^ low_flip), (int64_t)(4u ^ low_flip),
+        (int64_t)(3u ^ low_flip), (int64_t)(2u ^ low_flip),
+        (int64_t)(1u ^ low_flip), (int64_t)(0u ^ low_flip)
+    );
+    const double *base = (const double *)(const void *)row_state;
+    for (size_t k = k_start; k < k_end; k += 8) {
+        uint64_t ku = (uint64_t)k;
+        uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+        uint64_t partner_base = idx ^ hi_flip;
+        const double *pa = base + (idx << 1);
+        const double *pb = base + (partner_base << 1);
+        __m512d a0 = _mm512_loadu_pd(pa);
+        __m512d a1 = _mm512_loadu_pd(pa + 8);
+        __m512d b0 = _mm512_loadu_pd(pb);
+        __m512d b1 = _mm512_loadu_pd(pb + 8);
+        __m512d ar = _mm512_permutex2var_pd(a0, idx_re, a1);
+        __m512d ai = _mm512_permutex2var_pd(a0, idx_im, a1);
+        __m512d br = _mm512_permutex2var_pd(b0, idx_re, b1);
+        __m512d bi = _mm512_permutex2var_pd(b0, idx_im, b1);
+        if (low_flip != 0u) {
+            br = _mm512_permutexvar_pd(b_perm, br);
+            bi = _mm512_permutexvar_pd(b_perm, bi);
+        }
+        __m512d re = _mm512_fmadd_pd(br, ar, _mm512_mul_pd(bi, ai));
+        __m512d neg_im = _mm512_fmsub_pd(bi, ar, _mm512_mul_pd(br, ai));
+        for (size_t g = 0; g < grp_len; g++) {
+            __m512d term = odd_y[g] ? neg_im : re;
+            __m512d flip_s = _mm512_castsi512_pd(_mm512_set1_epi64((int64_t)((uint64_t)parity64(idx & hi_masks[g]) << 63)));
+            avx512_neumaier_add(&acc[g], &comp[g], _mm512_mul_pd(term, _mm512_xor_pd(sign_even[g], flip_s)));
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_vals[g] = avx512_neumaier_hsum(acc[g], comp[g]);
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_pauli_exp_flip_low_chunk(
+    const char *row_state, size_t k_start, size_t k_end,
+    uint64_t flip, uint64_t low_mask,
+    const uint64_t signs[8], const double scales[8], const int odd_y[8],
+    size_t grp_len, double out_vals[8]
+)
+{
+    uint64_t idx_off[8];
+    int64_t pa_idx[8];
+    int64_t pb_idx[8];
+    for (uint64_t j = 0; j < 8; j++) {
+        uint64_t o = ((j & ~low_mask) << 1) | (j & low_mask);
+        idx_off[j] = o;
+        pa_idx[j] = (int64_t)o;
+        pb_idx[j] = (int64_t)(o ^ flip);
+    }
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    const __m512i perm_a = _mm512_loadu_si512((const void *)pa_idx);
+    const __m512i perm_b = _mm512_loadu_si512((const void *)pb_idx);
+    __m512d sign_even[8], acc[8], comp[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        double sv_arr[8];
+        uint64_t s_lo = signs[g] & 15u;
+        for (size_t j = 0; j < 8; j++) {
+            sv_arr[j] = parity64(idx_off[j] & s_lo) ? -scales[g] : scales[g];
+        }
+        sign_even[g] = _mm512_loadu_pd(sv_arr);
+        acc[g] = _mm512_setzero_pd();
+        comp[g] = _mm512_setzero_pd();
+        hi_masks[g] = signs[g] & ~(uint64_t)15u;
+    }
+    const double *base = (const double *)(const void *)row_state;
+    for (size_t k = k_start; k < k_end; k += 8) {
+        uint64_t blk_base = (uint64_t)k << 1;
+        const double *p = base + (blk_base << 1);
+        __m512d z0 = _mm512_loadu_pd(p);
+        __m512d z1 = _mm512_loadu_pd(p + 8);
+        __m512d z2 = _mm512_loadu_pd(p + 16);
+        __m512d z3 = _mm512_loadu_pd(p + 24);
+        __m512d r_lo = _mm512_permutex2var_pd(z0, idx_re, z1);
+        __m512d i_lo = _mm512_permutex2var_pd(z0, idx_im, z1);
+        __m512d r_hi = _mm512_permutex2var_pd(z2, idx_re, z3);
+        __m512d i_hi = _mm512_permutex2var_pd(z2, idx_im, z3);
+        __m512d ar = _mm512_permutex2var_pd(r_lo, perm_a, r_hi);
+        __m512d ai = _mm512_permutex2var_pd(i_lo, perm_a, i_hi);
+        __m512d br = _mm512_permutex2var_pd(r_lo, perm_b, r_hi);
+        __m512d bi = _mm512_permutex2var_pd(i_lo, perm_b, i_hi);
+        __m512d re = _mm512_fmadd_pd(br, ar, _mm512_mul_pd(bi, ai));
+        __m512d neg_im = _mm512_fmsub_pd(bi, ar, _mm512_mul_pd(br, ai));
+        for (size_t g = 0; g < grp_len; g++) {
+            __m512d term = odd_y[g] ? neg_im : re;
+            __m512d flip_s = _mm512_castsi512_pd(_mm512_set1_epi64((int64_t)((uint64_t)parity64(blk_base & hi_masks[g]) << 63)));
+            avx512_neumaier_add(&acc[g], &comp[g], _mm512_mul_pd(term, _mm512_xor_pd(sign_even[g], flip_s)));
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_vals[g] = avx512_neumaier_hsum(acc[g], comp[g]);
+    }
+}
+#endif
+
 static void pauli_expectation_kernel(
     const char *state, size_t width, size_t rows,
     const char *flip_buf, const char *sign_buf, const char *y_buf,
@@ -1753,13 +2683,31 @@ static void pauli_expectation_kernel(
                     {
                         double t_sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                         double t_comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                        #pragma omp for schedule(static) nowait
-                        for (int64_t idx = 0; idx < (int64_t)width; idx++) {
-                            Complex v = load_complex(row_state, (size_t)idx);
-                            double prob = v.real * v.real + v.imag * v.imag;
-                            for (size_t g = 0; g < grp_len; g++) {
-                                double val = parity64((uint64_t)idx & signs[g]) ? -prob : prob;
-                                neumaier_add(&t_sums[g], &t_comps[g], val);
+#if OPENQML_CAN_AVX512_RUNTIME
+                        if (_openqml_has_avx512() && (((uintptr_t)row_state & 7u) == 0u) && width >= 8) {
+                            const size_t n_blocks = width >> 3;
+                            const int tid = omp_get_thread_num();
+                            const int nthr = omp_get_num_threads();
+                            const size_t b_start = ((size_t)tid * n_blocks) / (size_t)nthr;
+                            const size_t b_end = ((size_t)(tid + 1) * n_blocks) / (size_t)nthr;
+                            if (b_end > b_start) {
+                                double v_out[8] = {0.0};
+                                avx512_pauli_exp_flip0_chunk(row_state, b_start << 3, b_end << 3, signs, grp_len, v_out);
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    t_sums[g] = v_out[g];
+                                }
+                            }
+                        } else
+#endif
+                        {
+                            #pragma omp for schedule(static) nowait
+                            for (int64_t idx = 0; idx < (int64_t)width; idx++) {
+                                Complex v = load_complex(row_state, (size_t)idx);
+                                double prob = v.real * v.real + v.imag * v.imag;
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    double val = parity64((uint64_t)idx & signs[g]) ? -prob : prob;
+                                    neumaier_add(&t_sums[g], &t_comps[g], val);
+                                }
                             }
                         }
                         #pragma omp critical
@@ -1773,6 +2721,15 @@ static void pauli_expectation_kernel(
                 } else
 #endif
                 {
+#if OPENQML_CAN_AVX512_RUNTIME
+                    if (_openqml_has_avx512() && (((uintptr_t)row_state & 7u) == 0u) && width >= 8) {
+                        double v_out[8] = {0.0};
+                        avx512_pauli_exp_flip0_chunk(row_state, 0, width, signs, grp_len, v_out);
+                        for (size_t g = 0; g < grp_len; g++) {
+                            sums[g] = v_out[g];
+                        }
+                    } else
+#endif
                     for (size_t idx = 0; idx < width; idx++) {
                         Complex v = load_complex(row_state, idx);
                         double prob = v.real * v.real + v.imag * v.imag;
@@ -1798,22 +2755,42 @@ static void pauli_expectation_kernel(
                     {
                         double t_sums[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                         double t_comps[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                        #pragma omp for schedule(static) nowait
-                        for (int64_t k = 0; k < (int64_t)half; k++) {
-                            uint64_t ku = (uint64_t)k;
-                            uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
-                            uint64_t partner = idx ^ flip;
-                            Complex a = load_complex(row_state, (size_t)idx);
-                            Complex bp = load_complex(row_state, (size_t)partner);
-                            double re = bp.real * a.real + bp.imag * a.imag;
-                            double im = bp.real * a.imag - bp.imag * a.real;
-                            for (size_t g = 0; g < grp_len; g++) {
-                                double term = odd_y[g] ? -im : re;
-                                double val = scales[g] * term;
-                                if (parity64(idx & signs[g])) {
-                                    val = -val;
+#if OPENQML_CAN_AVX512_RUNTIME
+                        if (_openqml_has_avx512() && (((uintptr_t)row_state & 7u) == 0u) && half >= 8) {
+                            #pragma omp for schedule(static) nowait
+                            for (int64_t k = 0; k < (int64_t)half; k += 256) {
+                                size_t kend = (size_t)k + 256;
+                                if (kend > half) kend = half;
+                                double v_out[8] = {0.0};
+                                if (pivot >= 8u) {
+                                    avx512_pauli_exp_flip_chunk(row_state, (size_t)k, kend, flip, low_mask, signs, scales, odd_y, grp_len, v_out);
+                                } else {
+                                    avx512_pauli_exp_flip_low_chunk(row_state, (size_t)k, kend, flip, low_mask, signs, scales, odd_y, grp_len, v_out);
                                 }
-                                neumaier_add(&t_sums[g], &t_comps[g], val);
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    neumaier_add(&t_sums[g], &t_comps[g], v_out[g]);
+                                }
+                            }
+                        } else
+#endif
+                        {
+                            #pragma omp for schedule(static) nowait
+                            for (int64_t k = 0; k < (int64_t)half; k++) {
+                                uint64_t ku = (uint64_t)k;
+                                uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+                                uint64_t partner = idx ^ flip;
+                                Complex a = load_complex(row_state, (size_t)idx);
+                                Complex bp = load_complex(row_state, (size_t)partner);
+                                double re = bp.real * a.real + bp.imag * a.imag;
+                                double im = bp.real * a.imag - bp.imag * a.real;
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    double term = odd_y[g] ? -im : re;
+                                    double val = scales[g] * term;
+                                    if (parity64(idx & signs[g])) {
+                                        val = -val;
+                                    }
+                                    neumaier_add(&t_sums[g], &t_comps[g], val);
+                                }
                             }
                         }
                         #pragma omp critical
@@ -1827,6 +2804,37 @@ static void pauli_expectation_kernel(
                 } else
 #endif
                 {
+#if OPENQML_CAN_AVX512_RUNTIME
+                    if (_openqml_has_avx512() && (((uintptr_t)row_state & 7u) == 0u) && half >= 8) {
+                        size_t vec_end = half & ~(size_t)7u;
+                        double v_out[8] = {0.0};
+                        if (pivot >= 8u) {
+                            avx512_pauli_exp_flip_chunk(row_state, 0, vec_end, flip, low_mask, signs, scales, odd_y, grp_len, v_out);
+                        } else {
+                            avx512_pauli_exp_flip_low_chunk(row_state, 0, vec_end, flip, low_mask, signs, scales, odd_y, grp_len, v_out);
+                        }
+                        for (size_t g = 0; g < grp_len; g++) {
+                            sums[g] = v_out[g];
+                        }
+                        for (size_t k = vec_end; k < half; k++) {
+                            uint64_t ku = (uint64_t)k;
+                            uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+                            uint64_t partner = idx ^ flip;
+                            Complex a = load_complex(row_state, (size_t)idx);
+                            Complex bp = load_complex(row_state, (size_t)partner);
+                            double re = bp.real * a.real + bp.imag * a.imag;
+                            double im = bp.real * a.imag - bp.imag * a.real;
+                            for (size_t g = 0; g < grp_len; g++) {
+                                double term = odd_y[g] ? -im : re;
+                                double val = scales[g] * term;
+                                if (parity64(idx & signs[g])) {
+                                    val = -val;
+                                }
+                                neumaier_add(&sums[g], &comps[g], val);
+                            }
+                        }
+                    } else
+#endif
                     for (size_t k = 0; k < half; k++) {
                         uint64_t ku = (uint64_t)k;
                         uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
@@ -1853,6 +2861,219 @@ static void pauli_expectation_kernel(
         }
     }
 }
+
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_pauli_inner_flip0_chunk(
+    const char *row_bra, const char *row_ket, size_t start, size_t end,
+    const uint64_t signs[8], size_t grp_len, double out_re[8], double out_im[8]
+)
+{
+    static const double s_table[8][8] = {
+        { 1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0},
+        { 1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0},
+        { 1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0},
+        { 1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0},
+        { 1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0},
+        { 1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0},
+        { 1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0},
+        { 1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0}
+    };
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    __m512d sign_even[8], acc_r[8], comp_r[8], acc_i[8], comp_i[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        sign_even[g] = _mm512_loadu_pd(s_table[signs[g] & 7u]);
+        acc_r[g] = _mm512_setzero_pd();
+        comp_r[g] = _mm512_setzero_pd();
+        acc_i[g] = _mm512_setzero_pd();
+        comp_i[g] = _mm512_setzero_pd();
+        hi_masks[g] = signs[g] & ~(uint64_t)7u;
+    }
+    const double *bp = (const double *)(const void *)(row_bra + start * sizeof(Complex));
+    const double *kp = (const double *)(const void *)(row_ket + start * sizeof(Complex));
+    for (size_t idx = start; idx < end; idx += 8, bp += 16, kp += 16) {
+        __m512d b0 = _mm512_loadu_pd(bp), b1 = _mm512_loadu_pd(bp + 8);
+        __m512d k0 = _mm512_loadu_pd(kp), k1 = _mm512_loadu_pd(kp + 8);
+        __m512d br = _mm512_permutex2var_pd(b0, idx_re, b1);
+        __m512d bi = _mm512_permutex2var_pd(b0, idx_im, b1);
+        __m512d kr = _mm512_permutex2var_pd(k0, idx_re, k1);
+        __m512d ki = _mm512_permutex2var_pd(k0, idx_im, k1);
+        __m512d zr = _mm512_fmadd_pd(br, kr, _mm512_mul_pd(bi, ki));
+        __m512d zi = _mm512_fmsub_pd(br, ki, _mm512_mul_pd(bi, kr));
+        for (size_t g = 0; g < grp_len; g++) {
+            __m512d flip_s = _mm512_castsi512_pd(_mm512_set1_epi64((int64_t)((uint64_t)parity64((uint64_t)idx & hi_masks[g]) << 63)));
+            __m512d sv = _mm512_xor_pd(sign_even[g], flip_s);
+            avx512_neumaier_add(&acc_r[g], &comp_r[g], _mm512_mul_pd(zr, sv));
+            avx512_neumaier_add(&acc_i[g], &comp_i[g], _mm512_mul_pd(zi, sv));
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_re[g] = avx512_neumaier_hsum(acc_r[g], comp_r[g]);
+        out_im[g] = avx512_neumaier_hsum(acc_i[g], comp_i[g]);
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_pauli_inner_flip_chunk(
+    const char *row_bra, const char *row_ket, size_t k_start, size_t k_end,
+    uint64_t flip, uint64_t low_mask,
+    const uint64_t signs[8], const int odd_y[8],
+    size_t grp_len, double out_re[8], double out_im[8]
+)
+{
+    static const double s_table[8][8] = {
+        { 1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0},
+        { 1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0},
+        { 1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0},
+        { 1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0},
+        { 1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0},
+        { 1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0},
+        { 1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0},
+        { 1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0}
+    };
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    __m512d sign_even[8], acc_r[8], comp_r[8], acc_i[8], comp_i[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        sign_even[g] = _mm512_loadu_pd(s_table[signs[g] & 7u]);
+        acc_r[g] = _mm512_setzero_pd();
+        comp_r[g] = _mm512_setzero_pd();
+        acc_i[g] = _mm512_setzero_pd();
+        comp_i[g] = _mm512_setzero_pd();
+        hi_masks[g] = signs[g] & ~(uint64_t)7u;
+    }
+    const uint64_t low_flip = flip & 7u;
+    const uint64_t hi_flip = flip & ~(uint64_t)7u;
+    const __m512i b_perm = _mm512_set_epi64(
+        (int64_t)(7u ^ low_flip), (int64_t)(6u ^ low_flip),
+        (int64_t)(5u ^ low_flip), (int64_t)(4u ^ low_flip),
+        (int64_t)(3u ^ low_flip), (int64_t)(2u ^ low_flip),
+        (int64_t)(1u ^ low_flip), (int64_t)(0u ^ low_flip)
+    );
+    const double *bra_base = (const double *)(const void *)row_bra;
+    const double *ket_base = (const double *)(const void *)row_ket;
+    for (size_t k = k_start; k < k_end; k += 8) {
+        uint64_t ku = (uint64_t)k;
+        uint64_t idx = ((ku & ~low_mask) << 1) | (ku & low_mask);
+        uint64_t pbase = idx ^ hi_flip;
+        const double *la_p = bra_base + (idx << 1);
+        const double *lb_p = bra_base + (pbase << 1);
+        const double *pa_p = ket_base + (idx << 1);
+        const double *pb_p = ket_base + (pbase << 1);
+        __m512d la0 = _mm512_loadu_pd(la_p), la1 = _mm512_loadu_pd(la_p + 8);
+        __m512d lb0 = _mm512_loadu_pd(lb_p), lb1 = _mm512_loadu_pd(lb_p + 8);
+        __m512d pa0 = _mm512_loadu_pd(pa_p), pa1 = _mm512_loadu_pd(pa_p + 8);
+        __m512d pb0 = _mm512_loadu_pd(pb_p), pb1 = _mm512_loadu_pd(pb_p + 8);
+        __m512d lar = _mm512_permutex2var_pd(la0, idx_re, la1);
+        __m512d lai = _mm512_permutex2var_pd(la0, idx_im, la1);
+        __m512d lbr = _mm512_permutex2var_pd(lb0, idx_re, lb1);
+        __m512d lbi = _mm512_permutex2var_pd(lb0, idx_im, lb1);
+        __m512d par = _mm512_permutex2var_pd(pa0, idx_re, pa1);
+        __m512d pai = _mm512_permutex2var_pd(pa0, idx_im, pa1);
+        __m512d pbr = _mm512_permutex2var_pd(pb0, idx_re, pb1);
+        __m512d pbi = _mm512_permutex2var_pd(pb0, idx_im, pb1);
+        if (low_flip != 0u) {
+            lbr = _mm512_permutexvar_pd(b_perm, lbr);
+            lbi = _mm512_permutexvar_pd(b_perm, lbi);
+            pbr = _mm512_permutexvar_pd(b_perm, pbr);
+            pbi = _mm512_permutexvar_pd(b_perm, pbi);
+        }
+        __m512d z0r = _mm512_fmadd_pd(lbr, par, _mm512_mul_pd(lbi, pai));
+        __m512d z0i = _mm512_fmsub_pd(lbr, pai, _mm512_mul_pd(lbi, par));
+        __m512d z1r = _mm512_fmadd_pd(lar, pbr, _mm512_mul_pd(lai, pbi));
+        __m512d z1i = _mm512_fmsub_pd(lar, pbi, _mm512_mul_pd(lai, pbr));
+        __m512d sum_r = _mm512_add_pd(z0r, z1r), sum_i = _mm512_add_pd(z0i, z1i);
+        __m512d dif_r = _mm512_sub_pd(z0r, z1r), dif_i = _mm512_sub_pd(z0i, z1i);
+        for (size_t g = 0; g < grp_len; g++) {
+            __m512d vr = odd_y[g] ? dif_r : sum_r;
+            __m512d vi = odd_y[g] ? dif_i : sum_i;
+            __m512d flip_s = _mm512_castsi512_pd(_mm512_set1_epi64((int64_t)((uint64_t)parity64(idx & hi_masks[g]) << 63)));
+            __m512d sv = _mm512_xor_pd(sign_even[g], flip_s);
+            avx512_neumaier_add(&acc_r[g], &comp_r[g], _mm512_mul_pd(vr, sv));
+            avx512_neumaier_add(&acc_i[g], &comp_i[g], _mm512_mul_pd(vi, sv));
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_re[g] = avx512_neumaier_hsum(acc_r[g], comp_r[g]);
+        out_im[g] = avx512_neumaier_hsum(acc_i[g], comp_i[g]);
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_pauli_inner_flip_low_chunk(
+    const char *row_bra, const char *row_ket, size_t k_start, size_t k_end,
+    uint64_t flip, uint64_t low_mask,
+    const uint64_t signs[8], const int odd_y[8],
+    size_t grp_len, double out_re[8], double out_im[8]
+)
+{
+    uint64_t idx_off[8];
+    int64_t pa_idx[8], pb_idx[8];
+    for (uint64_t j = 0; j < 8; j++) {
+        uint64_t o = ((j & ~low_mask) << 1) | (j & low_mask);
+        idx_off[j] = o;
+        pa_idx[j] = (int64_t)o;
+        pb_idx[j] = (int64_t)(o ^ flip);
+    }
+    const __m512i idx_re = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i idx_im = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+    const __m512i perm_a = _mm512_loadu_si512((const void *)pa_idx);
+    const __m512i perm_b = _mm512_loadu_si512((const void *)pb_idx);
+    __m512d sign_even[8], acc_r[8], comp_r[8], acc_i[8], comp_i[8];
+    uint64_t hi_masks[8];
+    for (size_t g = 0; g < grp_len; g++) {
+        double sv_arr[8];
+        uint64_t s_lo = signs[g] & 15u;
+        for (size_t j = 0; j < 8; j++) {
+            sv_arr[j] = parity64(idx_off[j] & s_lo) ? -1.0 : 1.0;
+        }
+        sign_even[g] = _mm512_loadu_pd(sv_arr);
+        acc_r[g] = _mm512_setzero_pd();
+        comp_r[g] = _mm512_setzero_pd();
+        acc_i[g] = _mm512_setzero_pd();
+        comp_i[g] = _mm512_setzero_pd();
+        hi_masks[g] = signs[g] & ~(uint64_t)15u;
+    }
+    const double *bra_base = (const double *)(const void *)row_bra;
+    const double *ket_base = (const double *)(const void *)row_ket;
+    for (size_t k = k_start; k < k_end; k += 8) {
+        uint64_t blk_base = (uint64_t)k << 1;
+        const double *bp = bra_base + (blk_base << 1);
+        const double *kp = ket_base + (blk_base << 1);
+        __m512d b0 = _mm512_loadu_pd(bp), b1 = _mm512_loadu_pd(bp + 8);
+        __m512d b2 = _mm512_loadu_pd(bp + 16), b3 = _mm512_loadu_pd(bp + 24);
+        __m512d k0 = _mm512_loadu_pd(kp), k1 = _mm512_loadu_pd(kp + 8);
+        __m512d k2 = _mm512_loadu_pd(kp + 16), k3 = _mm512_loadu_pd(kp + 24);
+        __m512d br_lo = _mm512_permutex2var_pd(b0, idx_re, b1), bi_lo = _mm512_permutex2var_pd(b0, idx_im, b1);
+        __m512d br_hi = _mm512_permutex2var_pd(b2, idx_re, b3), bi_hi = _mm512_permutex2var_pd(b2, idx_im, b3);
+        __m512d kr_lo = _mm512_permutex2var_pd(k0, idx_re, k1), ki_lo = _mm512_permutex2var_pd(k0, idx_im, k1);
+        __m512d kr_hi = _mm512_permutex2var_pd(k2, idx_re, k3), ki_hi = _mm512_permutex2var_pd(k2, idx_im, k3);
+        __m512d lar = _mm512_permutex2var_pd(br_lo, perm_a, br_hi), lai = _mm512_permutex2var_pd(bi_lo, perm_a, bi_hi);
+        __m512d lbr = _mm512_permutex2var_pd(br_lo, perm_b, br_hi), lbi = _mm512_permutex2var_pd(bi_lo, perm_b, bi_hi);
+        __m512d par = _mm512_permutex2var_pd(kr_lo, perm_a, kr_hi), pai = _mm512_permutex2var_pd(ki_lo, perm_a, ki_hi);
+        __m512d pbr = _mm512_permutex2var_pd(kr_lo, perm_b, kr_hi), pbi = _mm512_permutex2var_pd(ki_lo, perm_b, ki_hi);
+        __m512d z0r = _mm512_fmadd_pd(lbr, par, _mm512_mul_pd(lbi, pai));
+        __m512d z0i = _mm512_fmsub_pd(lbr, pai, _mm512_mul_pd(lbi, par));
+        __m512d z1r = _mm512_fmadd_pd(lar, pbr, _mm512_mul_pd(lai, pbi));
+        __m512d z1i = _mm512_fmsub_pd(lar, pbi, _mm512_mul_pd(lai, pbr));
+        __m512d sum_r = _mm512_add_pd(z0r, z1r), sum_i = _mm512_add_pd(z0i, z1i);
+        __m512d dif_r = _mm512_sub_pd(z0r, z1r), dif_i = _mm512_sub_pd(z0i, z1i);
+        for (size_t g = 0; g < grp_len; g++) {
+            __m512d vr = odd_y[g] ? dif_r : sum_r;
+            __m512d vi = odd_y[g] ? dif_i : sum_i;
+            __m512d flip_s = _mm512_castsi512_pd(_mm512_set1_epi64((int64_t)((uint64_t)parity64(blk_base & hi_masks[g]) << 63)));
+            __m512d sv = _mm512_xor_pd(sign_even[g], flip_s);
+            avx512_neumaier_add(&acc_r[g], &comp_r[g], _mm512_mul_pd(vr, sv));
+            avx512_neumaier_add(&acc_i[g], &comp_i[g], _mm512_mul_pd(vi, sv));
+        }
+    }
+    for (size_t g = 0; g < grp_len; g++) {
+        out_re[g] = avx512_neumaier_hsum(acc_r[g], comp_r[g]);
+        out_im[g] = avx512_neumaier_hsum(acc_i[g], comp_i[g]);
+    }
+}
+#endif
 
 static void pauli_inner_product_kernel(
     const char *bra_state, const char *ket_state, size_t width, size_t rows,
@@ -1888,6 +3109,50 @@ static void pauli_inner_product_kernel(
                 y_cnts[g] = load_u32(y_buf, m + g);
             }
             if (flip == 0) {
+#if OPENQML_CAN_AVX512_RUNTIME
+                if (_openqml_has_avx512() && width >= 8u && (((uintptr_t)row_bra & 7u) == 0u) && (((uintptr_t)row_ket & 7u) == 0u)) {
+                    const size_t chunk = 256u;
+#ifdef _OPENMP
+                    if (par_inner && width >= chunk) {
+                        const size_t n_chunks = width / chunk;
+                        #pragma omp parallel
+                        {
+                            double tr_s[8] = {0}, tr_c[8] = {0}, ti_s[8] = {0}, ti_c[8] = {0};
+                            #pragma omp for schedule(static) nowait
+                            for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                                size_t st = (size_t)ch * chunk;
+                                double vr[8] = {0}, vi[8] = {0};
+                                avx512_pauli_inner_flip0_chunk(row_bra, row_ket, st, st + chunk, signs, grp_len, vr, vi);
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    neumaier_add(&tr_s[g], &tr_c[g], vr[g]);
+                                    neumaier_add(&ti_s[g], &ti_c[g], vi[g]);
+                                }
+                            }
+                            #pragma omp critical
+                            {
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    neumaier_add(&re_s[g], &re_c[g], tr_s[g]);
+                                    neumaier_add(&re_s[g], &re_c[g], tr_c[g]);
+                                    neumaier_add(&im_s[g], &im_c[g], ti_s[g]);
+                                    neumaier_add(&im_s[g], &im_c[g], ti_c[g]);
+                                }
+                            }
+                        }
+                    } else
+#endif
+                    {
+                        for (size_t st = 0; st < width; st += chunk) {
+                            size_t en = (width - st < chunk) ? width : (st + chunk);
+                            double vr[8] = {0}, vi[8] = {0};
+                            avx512_pauli_inner_flip0_chunk(row_bra, row_ket, st, en, signs, grp_len, vr, vi);
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&re_s[g], &re_c[g], vr[g]);
+                                neumaier_add(&im_s[g], &im_c[g], vi[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
 #ifdef _OPENMP
                 if (par_inner) {
                     #pragma omp parallel
@@ -1938,6 +3203,59 @@ static void pauli_inner_product_kernel(
                 for (size_t g = 0; g < grp_len; g++) {
                     odd_y[g] = (int)(y_cnts[g] & 1u);
                 }
+#if OPENQML_CAN_AVX512_RUNTIME
+                if (_openqml_has_avx512() && half >= 8u && (((uintptr_t)row_bra & 7u) == 0u) && (((uintptr_t)row_ket & 7u) == 0u)) {
+                    const size_t chunk = 256u;
+                    const int use_high = (low_mask >= 7u);
+#ifdef _OPENMP
+                    if (par_inner && half >= chunk) {
+                        const size_t n_chunks = half / chunk;
+                        #pragma omp parallel
+                        {
+                            double tr_s[8] = {0}, tr_c[8] = {0}, ti_s[8] = {0}, ti_c[8] = {0};
+                            #pragma omp for schedule(static) nowait
+                            for (int64_t ch = 0; ch < (int64_t)n_chunks; ch++) {
+                                size_t st = (size_t)ch * chunk;
+                                double vr[8] = {0}, vi[8] = {0};
+                                if (use_high) {
+                                    avx512_pauli_inner_flip_chunk(row_bra, row_ket, st, st + chunk, flip, low_mask, signs, odd_y, grp_len, vr, vi);
+                                } else {
+                                    avx512_pauli_inner_flip_low_chunk(row_bra, row_ket, st, st + chunk, flip, low_mask, signs, odd_y, grp_len, vr, vi);
+                                }
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    neumaier_add(&tr_s[g], &tr_c[g], vr[g]);
+                                    neumaier_add(&ti_s[g], &ti_c[g], vi[g]);
+                                }
+                            }
+                            #pragma omp critical
+                            {
+                                for (size_t g = 0; g < grp_len; g++) {
+                                    neumaier_add(&re_s[g], &re_c[g], tr_s[g]);
+                                    neumaier_add(&re_s[g], &re_c[g], tr_c[g]);
+                                    neumaier_add(&im_s[g], &im_c[g], ti_s[g]);
+                                    neumaier_add(&im_s[g], &im_c[g], ti_c[g]);
+                                }
+                            }
+                        }
+                    } else
+#endif
+                    {
+                        for (size_t st = 0; st < half; st += chunk) {
+                            size_t en = (half - st < chunk) ? half : (st + chunk);
+                            double vr[8] = {0}, vi[8] = {0};
+                            if (use_high) {
+                                avx512_pauli_inner_flip_chunk(row_bra, row_ket, st, en, flip, low_mask, signs, odd_y, grp_len, vr, vi);
+                            } else {
+                                avx512_pauli_inner_flip_low_chunk(row_bra, row_ket, st, en, flip, low_mask, signs, odd_y, grp_len, vr, vi);
+                            }
+                            for (size_t g = 0; g < grp_len; g++) {
+                                neumaier_add(&re_s[g], &re_c[g], vr[g]);
+                                neumaier_add(&im_s[g], &im_c[g], vi[g]);
+                            }
+                        }
+                    }
+                } else
+#endif
 #ifdef _OPENMP
                 if (par_inner) {
                     #pragma omp parallel
@@ -2102,11 +3420,13 @@ static OPENQML_AVX512_TARGET void avx512_expectation_pauli_z_chunk(
     __m512d sign_even[8];
     __m512d sign_odd[8];
     __m512d acc[8];
+    __m512d comp[8];
     uint64_t hi_masks[8];
     for (size_t g = 0; g < grp_len; g++) {
         sign_even[g] = _mm512_loadu_pd(s_table[masks[g] & 7u]);
         sign_odd[g] = _mm512_xor_pd(sign_even[g], vsign);
         acc[g] = _mm512_setzero_pd();
+        comp[g] = _mm512_setzero_pd();
         hi_masks[g] = masks[g] & ~(uint64_t)7u;
     }
     const double *sp = (const double *)(const void *)(row_state + start * sizeof(Complex));
@@ -2121,11 +3441,11 @@ static OPENQML_AVX512_TARGET void avx512_expectation_pauli_z_chunk(
         );
         for (size_t g = 0; g < grp_len; g++) {
             __m512d sv = parity64((uint64_t)idx & hi_masks[g]) ? sign_odd[g] : sign_even[g];
-            acc[g] = _mm512_fmadd_pd(probs, sv, acc[g]);
+            avx512_neumaier_add(&acc[g], &comp[g], _mm512_mul_pd(probs, sv));
         }
     }
     for (size_t g = 0; g < grp_len; g++) {
-        out_vals[g] = _mm512_reduce_add_pd(acc[g]);
+        out_vals[g] = avx512_neumaier_hsum(acc[g], comp[g]);
     }
 }
 #endif
@@ -2423,35 +3743,71 @@ static int overlap(const Py_buffer *a, const Py_buffer *b)
     return x <= y ? y - x < (size_t)a->len : x - y < (size_t)b->len;
 }
 
-static int finite_buffer(const Py_buffer *view)
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET int avx512_all_finite_doubles(const double *ptr, size_t n_doubles)
 {
-    const size_t count = (size_t)view->len / sizeof(Complex);
-    int ok = 1;
-#ifdef _OPENMP
-    #pragma omp parallel for reduction(&:ok) if(count >= OMP_TOTAL_THRESHOLD)
-#endif
-    for (int64_t i = 0; i < (int64_t)count; i++) {
-        Complex value = load_complex(view->buf, (size_t)i);
-        if (!isfinite(value.real) || !isfinite(value.imag)) {
-            ok = 0;
+    const __m512d zero = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 32u <= n_doubles; i += 32u) {
+        __m512d v0 = _mm512_loadu_pd(ptr + i);
+        __m512d v1 = _mm512_loadu_pd(ptr + i + 8u);
+        __m512d v2 = _mm512_loadu_pd(ptr + i + 16u);
+        __m512d v3 = _mm512_loadu_pd(ptr + i + 24u);
+        __mmask8 m0 = _mm512_cmp_pd_mask(_mm512_sub_pd(v0, v0), zero, _CMP_EQ_OQ);
+        __mmask8 m1 = _mm512_cmp_pd_mask(_mm512_sub_pd(v1, v1), zero, _CMP_EQ_OQ);
+        __mmask8 m2 = _mm512_cmp_pd_mask(_mm512_sub_pd(v2, v2), zero, _CMP_EQ_OQ);
+        __mmask8 m3 = _mm512_cmp_pd_mask(_mm512_sub_pd(v3, v3), zero, _CMP_EQ_OQ);
+        if ((m0 & m1 & m2 & m3) != 0xFFu) {
+            return 0;
         }
     }
-    return ok;
+    for (; i + 8u <= n_doubles; i += 8u) {
+        __m512d v = _mm512_loadu_pd(ptr + i);
+        if (_mm512_cmp_pd_mask(_mm512_sub_pd(v, v), zero, _CMP_EQ_OQ) != 0xFFu) {
+            return 0;
+        }
+    }
+    for (; i < n_doubles; ++i) {
+        if (!isfinite(ptr[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
+static int finite_buffer(const Py_buffer *view)
+{
+    const size_t n_doubles = (size_t)view->len / sizeof(double);
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && (((uintptr_t)view->buf & 7u) == 0u) && n_doubles >= 8u) {
+        return avx512_all_finite_doubles((const double *)view->buf, n_doubles);
+    }
+#endif
+    const size_t count = (size_t)view->len / sizeof(Complex);
+    for (size_t i = 0; i < count; i++) {
+        Complex value = load_complex(view->buf, i);
+        if (!isfinite(value.real) || !isfinite(value.imag)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int finite_double_buffer(const Py_buffer *view)
 {
     const size_t count = (size_t)view->len / sizeof(double);
-    int ok = 1;
-#ifdef _OPENMP
-    #pragma omp parallel for reduction(&:ok) if(count >= OMP_TOTAL_THRESHOLD)
+#if OPENQML_CAN_AVX512_RUNTIME
+    if (_openqml_has_avx512() && (((uintptr_t)view->buf & 7u) == 0u) && count >= 8u) {
+        return avx512_all_finite_doubles((const double *)view->buf, count);
+    }
 #endif
-    for (int64_t i = 0; i < (int64_t)count; i++) {
-        if (!isfinite(load_double(view->buf, (size_t)i))) {
-            ok = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!isfinite(load_double(view->buf, i))) {
+            return 0;
         }
     }
-    return ok;
+    return 1;
 }
 
 static PyObject *apply(PyObject *self, PyObject *args)
@@ -3715,25 +5071,39 @@ static PyObject *apply_grover_power(PyObject *self, PyObject *args)
             double sum_im = 0.0;
 #ifdef _OPENMP
             if (dim >= 4096u) {
-                #pragma omp parallel for reduction(+:sum_re, sum_im) schedule(static)
-                for (int64_t idx = 0; idx < (int64_t)dim; idx++) {
-                    size_t i = (size_t)idx;
-                    double pr = phi[i].real;
-                    double pi = phi[i].imag;
-                    if (i & mask) {
-                        pr = -pr;
-                        pi = -pi;
-                        phi[i].real = pr;
-                        phi[i].imag = pi;
+                double comp_re = 0.0;
+                double comp_im = 0.0;
+                #pragma omp parallel
+                {
+                    double t_re = 0.0, t_cre = 0.0;
+                    double t_im = 0.0, t_cim = 0.0;
+                    #pragma omp for schedule(static) nowait
+                    for (int64_t idx = 0; idx < (int64_t)dim; idx++) {
+                        size_t i = (size_t)idx;
+                        double pr = phi[i].real;
+                        double pi = phi[i].imag;
+                        if (i & mask) {
+                            pr = -pr;
+                            pi = -pi;
+                            phi[i].real = pr;
+                            phi[i].imag = pi;
+                        }
+                        double ar = pa[i].real;
+                        double ai = pa[i].imag;
+                        /* conj(pa[i]) * phi[i] */
+                        neumaier_add(&t_re, &t_cre, ar * pr + ai * pi);
+                        neumaier_add(&t_im, &t_cim, ar * pi - ai * pr);
                     }
-                    double ar = pa[i].real;
-                    double ai = pa[i].imag;
-                    /* conj(pa[i]) * phi[i] */
-                    sum_re += ar * pr + ai * pi;
-                    sum_im += ar * pi - ai * pr;
+                    #pragma omp critical
+                    {
+                        neumaier_add(&sum_re, &comp_re, t_re);
+                        neumaier_add(&sum_re, &comp_re, t_cre);
+                        neumaier_add(&sum_im, &comp_im, t_im);
+                        neumaier_add(&sum_im, &comp_im, t_cim);
+                    }
                 }
-                const double two_re = 2.0 * sum_re;
-                const double two_im = 2.0 * sum_im;
+                const double two_re = 2.0 * (sum_re + comp_re);
+                const double two_im = 2.0 * (sum_im + comp_im);
                 #pragma omp parallel for schedule(static)
                 for (int64_t idx = 0; idx < (int64_t)dim; idx++) {
                     size_t i = (size_t)idx;
@@ -4090,6 +5460,19 @@ static PyObject *apply_pauli_rotation(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "x_mask and z_mask must be < state dimension.");
         goto cleanup;
     }
+    {
+        uint64_t xy = x_mask & z_mask;
+        int y_cnt = 0;
+        while (xy) {
+            xy &= (xy - 1u);
+            y_cnt++;
+        }
+        if (y_mod4 < 0 || y_mod4 > 3 || y_mod4 != (y_cnt & 3)) {
+            PyErr_SetString(PyExc_ValueError,
+                            "y_mod4 must be in 0..3 and equal popcount(x_mask & z_mask) & 3 for a Hermitian Pauli generator.");
+            goto cleanup;
+        }
+    }
 
     const double c = cos(0.5 * angle);
     const double s = sin(0.5 * angle);
@@ -4276,6 +5659,11 @@ static PyObject *meyer_wallach_purity_batch(PyObject *self, PyObject *args)
     if (!is_float64(&out) || out.ndim != 1 || out.shape[0] != batch_ss) {
         PyErr_SetString(PyExc_ValueError,
                         "meyer_wallach_purity_batch requires writable 1D float64 out buffer of length batch.");
+        goto cleanup;
+    }
+    if (overlap(&states, &out)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "meyer_wallach_purity_batch out buffer must not overlap states.");
         goto cleanup;
     }
     const size_t batch = (size_t)batch_ss;
@@ -4551,6 +5939,150 @@ cleanup:
 }
 
 
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_depol_1q_row(
+    double *r0, double *r1, size_t dim, size_t mask, size_t step,
+    double keep_diag, double swap_diag, double keep_off
+)
+{
+    const __m512d vkd = _mm512_set1_pd(keep_diag);
+    const __m512d vsd = _mm512_set1_pd(swap_diag);
+    const __m512d vko = _mm512_set1_pd(keep_off);
+    if (mask >= 4u) {
+        const size_t m2 = mask * 2u;
+        for (size_t cbase = 0; cbase < dim; cbase += step) {
+            double *p00 = r0 + cbase * 2u;
+            double *p01 = p00 + m2;
+            double *p10 = r1 + cbase * 2u;
+            double *p11 = p10 + m2;
+            for (size_t coff = 0; coff < mask; coff += 4u, p00 += 8, p01 += 8, p10 += 8, p11 += 8) {
+                __m512d a = _mm512_loadu_pd(p00);
+                __m512d b = _mm512_loadu_pd(p01);
+                __m512d c = _mm512_loadu_pd(p10);
+                __m512d d = _mm512_loadu_pd(p11);
+                _mm512_storeu_pd(p00, _mm512_fmadd_pd(vkd, a, _mm512_mul_pd(vsd, d)));
+                _mm512_storeu_pd(p11, _mm512_fmadd_pd(vsd, a, _mm512_mul_pd(vkd, d)));
+                _mm512_storeu_pd(p01, _mm512_mul_pd(vko, b));
+                _mm512_storeu_pd(p10, _mm512_mul_pd(vko, c));
+            }
+        }
+    } else if (mask == 1u) {
+        const __m512i idx0 = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
+        const __m512i idx1 = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
+        const __m512i idx_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+        const __m512i idx_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+        for (size_t c = 0; c + 8u <= dim; c += 8u, r0 += 16, r1 += 16) {
+            __m512d u0 = _mm512_loadu_pd(r0);
+            __m512d u1 = _mm512_loadu_pd(r0 + 8);
+            __m512d v0 = _mm512_loadu_pd(r1);
+            __m512d v1 = _mm512_loadu_pd(r1 + 8);
+            __m512d a = _mm512_permutex2var_pd(u0, idx0, u1);
+            __m512d b = _mm512_permutex2var_pd(u0, idx1, u1);
+            __m512d cv = _mm512_permutex2var_pd(v0, idx0, v1);
+            __m512d d = _mm512_permutex2var_pd(v0, idx1, v1);
+            __m512d na = _mm512_fmadd_pd(vkd, a, _mm512_mul_pd(vsd, d));
+            __m512d nd = _mm512_fmadd_pd(vsd, a, _mm512_mul_pd(vkd, d));
+            __m512d nb = _mm512_mul_pd(vko, b);
+            __m512d nc = _mm512_mul_pd(vko, cv);
+            _mm512_storeu_pd(r0, _mm512_permutex2var_pd(na, idx_lo, nb));
+            _mm512_storeu_pd(r0 + 8, _mm512_permutex2var_pd(na, idx_hi, nb));
+            _mm512_storeu_pd(r1, _mm512_permutex2var_pd(nc, idx_lo, nd));
+            _mm512_storeu_pd(r1 + 8, _mm512_permutex2var_pd(nc, idx_hi, nd));
+        }
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_amp_damp_1q_row(
+    double *r0, double *r1, size_t dim, size_t mask, size_t step,
+    double gamma, double one_m_g, double sqrt_1mg
+)
+{
+    const __m512d vg = _mm512_set1_pd(gamma);
+    const __m512d vomg = _mm512_set1_pd(one_m_g);
+    const __m512d vsq = _mm512_set1_pd(sqrt_1mg);
+    if (mask >= 4u) {
+        const size_t m2 = mask * 2u;
+        for (size_t cbase = 0; cbase < dim; cbase += step) {
+            double *p00 = r0 + cbase * 2u;
+            double *p01 = p00 + m2;
+            double *p10 = r1 + cbase * 2u;
+            double *p11 = p10 + m2;
+            for (size_t coff = 0; coff < mask; coff += 4u, p00 += 8, p01 += 8, p10 += 8, p11 += 8) {
+                __m512d a = _mm512_loadu_pd(p00);
+                __m512d b = _mm512_loadu_pd(p01);
+                __m512d c = _mm512_loadu_pd(p10);
+                __m512d d = _mm512_loadu_pd(p11);
+                _mm512_storeu_pd(p00, _mm512_fmadd_pd(vg, d, a));
+                _mm512_storeu_pd(p11, _mm512_mul_pd(vomg, d));
+                _mm512_storeu_pd(p01, _mm512_mul_pd(vsq, b));
+                _mm512_storeu_pd(p10, _mm512_mul_pd(vsq, c));
+            }
+        }
+    } else if (mask == 1u) {
+        const __m512i idx0 = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
+        const __m512i idx1 = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
+        const __m512i idx_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+        const __m512i idx_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+        for (size_t c = 0; c + 8u <= dim; c += 8u, r0 += 16, r1 += 16) {
+            __m512d u0 = _mm512_loadu_pd(r0);
+            __m512d u1 = _mm512_loadu_pd(r0 + 8);
+            __m512d v0 = _mm512_loadu_pd(r1);
+            __m512d v1 = _mm512_loadu_pd(r1 + 8);
+            __m512d a = _mm512_permutex2var_pd(u0, idx0, u1);
+            __m512d b = _mm512_permutex2var_pd(u0, idx1, u1);
+            __m512d cv = _mm512_permutex2var_pd(v0, idx0, v1);
+            __m512d d = _mm512_permutex2var_pd(v0, idx1, v1);
+            __m512d na = _mm512_fmadd_pd(vg, d, a);
+            __m512d nd = _mm512_mul_pd(vomg, d);
+            __m512d nb = _mm512_mul_pd(vsq, b);
+            __m512d nc = _mm512_mul_pd(vsq, cv);
+            _mm512_storeu_pd(r0, _mm512_permutex2var_pd(na, idx_lo, nb));
+            _mm512_storeu_pd(r0 + 8, _mm512_permutex2var_pd(na, idx_hi, nb));
+            _mm512_storeu_pd(r1, _mm512_permutex2var_pd(nc, idx_lo, nd));
+            _mm512_storeu_pd(r1 + 8, _mm512_permutex2var_pd(nc, idx_hi, nd));
+        }
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_depol_2q_rows_block(
+    double *r0, double *r1, double *r2, double *r3,
+    size_t c_base, size_t mask_lo, size_t mask_hi, double keep, double mix
+)
+{
+    const __m512d vk = _mm512_set1_pd(keep);
+    const __m512d vm = _mm512_set1_pd(mix);
+    const size_t o0 = c_base * 2u;
+    const size_t o1 = (c_base | mask_lo) * 2u;
+    const size_t o2 = (c_base | mask_hi) * 2u;
+    const size_t o3 = (c_base | mask_hi | mask_lo) * 2u;
+    const size_t len = mask_lo * 2u;
+    /* Pass 1: scale all 4 rows across the 4 contiguous segments by keep, while adding mix*tr on diagonals */
+    for (size_t j = 0; j < len; j += 8u) {
+        __m512d d0 = _mm512_loadu_pd(r0 + o0 + j);
+        __m512d d1 = _mm512_loadu_pd(r1 + o1 + j);
+        __m512d d2 = _mm512_loadu_pd(r2 + o2 + j);
+        __m512d d3 = _mm512_loadu_pd(r3 + o3 + j);
+        __m512d add = _mm512_mul_pd(vm, _mm512_add_pd(_mm512_add_pd(d0, d1), _mm512_add_pd(d2, d3)));
+        _mm512_storeu_pd(r0 + o0 + j, _mm512_fmadd_pd(vk, d0, add));
+        _mm512_storeu_pd(r1 + o1 + j, _mm512_fmadd_pd(vk, d1, add));
+        _mm512_storeu_pd(r2 + o2 + j, _mm512_fmadd_pd(vk, d2, add));
+        _mm512_storeu_pd(r3 + o3 + j, _mm512_fmadd_pd(vk, d3, add));
+    }
+    double *rows_d[4] = {r0, r1, r2, r3};
+    const size_t offs_d[4] = {o0, o1, o2, o3};
+    for (int a = 0; a < 4; a++) {
+        double *ra = rows_d[a];
+        for (int b = 0; b < 4; b++) {
+            if (a == b) continue;
+            double *p = ra + offs_d[b];
+            for (size_t j = 0; j < len; j += 8u) {
+                _mm512_storeu_pd(p + j, _mm512_mul_pd(vk, _mm512_loadu_pd(p + j)));
+            }
+        }
+    }
+}
+#endif
+
 static PyObject *apply_depolarizing_density_1q(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -4594,59 +6126,48 @@ static PyObject *apply_depolarizing_density_1q(PyObject *self, PyObject *args)
     }
     if (finite && p > 0.0) {
         Complex *mat = (Complex *)rho.buf;
-        const size_t n_blocks = dim / step;
-#ifdef _OPENMP
-        if (dim * dim >= 4096u) {
-            #pragma omp parallel for schedule(static)
-            for (int64_t rbi = 0; rbi < (int64_t)n_blocks; rbi++) {
-                size_t rbase = (size_t)rbi * step;
-                for (size_t roff = 0; roff < mask; roff++) {
-                    size_t r0 = rbase + roff;
-                    size_t r1 = r0 + mask;
-                    Complex *row0 = mat + r0 * dim;
-                    Complex *row1 = mat + r1 * dim;
-                    for (size_t cbase = 0; cbase < dim; cbase += step) {
-                        for (size_t coff = 0; coff < mask; coff++) {
-                            size_t c0 = cbase + coff;
-                            size_t c1 = c0 + mask;
-                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
-                            row0[c0].real = keep_diag * a.real + swap_diag * d.real;
-                            row0[c0].imag = keep_diag * a.imag + swap_diag * d.imag;
-                            row1[c1].real = swap_diag * a.real + keep_diag * d.real;
-                            row1[c1].imag = swap_diag * a.imag + keep_diag * d.imag;
-                            row0[c1].real = keep_off * b.real;
-                            row0[c1].imag = keep_off * b.imag;
-                            row1[c0].real = keep_off * c.real;
-                            row1[c0].imag = keep_off * c.imag;
-                        }
-                    }
-                }
-            }
-        } else
+        const size_t n_pairs = dim >> 1u;
+        const size_t mask_m1 = mask - 1u;
+        const int use_avx512 =
+#if OPENQML_CAN_AVX512_RUNTIME
+            _openqml_has_avx512() && (((uintptr_t)mat & 7u) == 0u) &&
+            (mask >= 4u || (mask == 1u && dim >= 8u));
+#else
+            0;
 #endif
-        {
-            for (size_t rbi = 0; rbi < n_blocks; rbi++) {
-                size_t rbase = rbi * step;
-                for (size_t roff = 0; roff < mask; roff++) {
-                    size_t r0 = rbase + roff;
-                    size_t r1 = r0 + mask;
-                    Complex *row0 = mat + r0 * dim;
-                    Complex *row1 = mat + r1 * dim;
-                    for (size_t cbase = 0; cbase < dim; cbase += step) {
-                        for (size_t coff = 0; coff < mask; coff++) {
-                            size_t c0 = cbase + coff;
-                            size_t c1 = c0 + mask;
-                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
-                            row0[c0].real = keep_diag * a.real + swap_diag * d.real;
-                            row0[c0].imag = keep_diag * a.imag + swap_diag * d.imag;
-                            row1[c1].real = swap_diag * a.real + keep_diag * d.real;
-                            row1[c1].imag = swap_diag * a.imag + keep_diag * d.imag;
-                            row0[c1].real = keep_off * b.real;
-                            row0[c1].imag = keep_off * b.imag;
-                            row1[c0].real = keep_off * c.real;
-                            row1[c0].imag = keep_off * c.imag;
-                        }
-                    }
+#ifdef _OPENMP
+        const int par = (dim * dim >= 4096u);
+        #pragma omp parallel for schedule(static) if(par)
+#endif
+        for (int64_t rp = 0; rp < (int64_t)n_pairs; rp++) {
+            const size_t rbi = (size_t)rp >> (unsigned)bit_shift;
+            const size_t roff = (size_t)rp & mask_m1;
+            const size_t r0 = rbi * step + roff;
+            const size_t r1 = r0 + mask;
+            Complex *row0 = mat + r0 * dim;
+            Complex *row1 = mat + r1 * dim;
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (use_avx512) {
+                avx512_depol_1q_row(
+                    (double *)(void *)row0, (double *)(void *)row1,
+                    dim, mask, step, keep_diag, swap_diag, keep_off
+                );
+                continue;
+            }
+#endif
+            for (size_t cbase = 0; cbase < dim; cbase += step) {
+                for (size_t coff = 0; coff < mask; coff++) {
+                    size_t c0 = cbase + coff;
+                    size_t c1 = c0 + mask;
+                    Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
+                    row0[c0].real = keep_diag * a.real + swap_diag * d.real;
+                    row0[c0].imag = keep_diag * a.imag + swap_diag * d.imag;
+                    row1[c1].real = swap_diag * a.real + keep_diag * d.real;
+                    row1[c1].imag = swap_diag * a.imag + keep_diag * d.imag;
+                    row0[c1].real = keep_off * b.real;
+                    row0[c1].imag = keep_off * b.imag;
+                    row1[c0].real = keep_off * c.real;
+                    row1[c0].imag = keep_off * c.imag;
                 }
             }
         }
@@ -4707,59 +6228,48 @@ static PyObject *apply_amplitude_damping_density_1q(PyObject *self, PyObject *ar
     }
     if (finite && gamma > 0.0) {
         Complex *mat = (Complex *)rho.buf;
-        const size_t n_blocks = dim / step;
-#ifdef _OPENMP
-        if (dim * dim >= 4096u) {
-            #pragma omp parallel for schedule(static)
-            for (int64_t rbi = 0; rbi < (int64_t)n_blocks; rbi++) {
-                size_t rbase = (size_t)rbi * step;
-                for (size_t roff = 0; roff < mask; roff++) {
-                    size_t r0 = rbase + roff;
-                    size_t r1 = r0 + mask;
-                    Complex *row0 = mat + r0 * dim;
-                    Complex *row1 = mat + r1 * dim;
-                    for (size_t cbase = 0; cbase < dim; cbase += step) {
-                        for (size_t coff = 0; coff < mask; coff++) {
-                            size_t c0 = cbase + coff;
-                            size_t c1 = c0 + mask;
-                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
-                            row0[c0].real = a.real + gamma * d.real;
-                            row0[c0].imag = a.imag + gamma * d.imag;
-                            row1[c1].real = one_m_g * d.real;
-                            row1[c1].imag = one_m_g * d.imag;
-                            row0[c1].real = sqrt_1mg * b.real;
-                            row0[c1].imag = sqrt_1mg * b.imag;
-                            row1[c0].real = sqrt_1mg * c.real;
-                            row1[c0].imag = sqrt_1mg * c.imag;
-                        }
-                    }
-                }
-            }
-        } else
+        const size_t n_pairs = dim >> 1u;
+        const size_t mask_m1 = mask - 1u;
+        const int use_avx512 =
+#if OPENQML_CAN_AVX512_RUNTIME
+            _openqml_has_avx512() && (((uintptr_t)mat & 7u) == 0u) &&
+            (mask >= 4u || (mask == 1u && dim >= 8u));
+#else
+            0;
 #endif
-        {
-            for (size_t rbi = 0; rbi < n_blocks; rbi++) {
-                size_t rbase = rbi * step;
-                for (size_t roff = 0; roff < mask; roff++) {
-                    size_t r0 = rbase + roff;
-                    size_t r1 = r0 + mask;
-                    Complex *row0 = mat + r0 * dim;
-                    Complex *row1 = mat + r1 * dim;
-                    for (size_t cbase = 0; cbase < dim; cbase += step) {
-                        for (size_t coff = 0; coff < mask; coff++) {
-                            size_t c0 = cbase + coff;
-                            size_t c1 = c0 + mask;
-                            Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
-                            row0[c0].real = a.real + gamma * d.real;
-                            row0[c0].imag = a.imag + gamma * d.imag;
-                            row1[c1].real = one_m_g * d.real;
-                            row1[c1].imag = one_m_g * d.imag;
-                            row0[c1].real = sqrt_1mg * b.real;
-                            row0[c1].imag = sqrt_1mg * b.imag;
-                            row1[c0].real = sqrt_1mg * c.real;
-                            row1[c0].imag = sqrt_1mg * c.imag;
-                        }
-                    }
+#ifdef _OPENMP
+        const int par = (dim * dim >= 4096u);
+        #pragma omp parallel for schedule(static) if(par)
+#endif
+        for (int64_t rp = 0; rp < (int64_t)n_pairs; rp++) {
+            const size_t rbi = (size_t)rp >> (unsigned)bit_shift;
+            const size_t roff = (size_t)rp & mask_m1;
+            const size_t r0 = rbi * step + roff;
+            const size_t r1 = r0 + mask;
+            Complex *row0 = mat + r0 * dim;
+            Complex *row1 = mat + r1 * dim;
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (use_avx512) {
+                avx512_amp_damp_1q_row(
+                    (double *)(void *)row0, (double *)(void *)row1,
+                    dim, mask, step, gamma, one_m_g, sqrt_1mg
+                );
+                continue;
+            }
+#endif
+            for (size_t cbase = 0; cbase < dim; cbase += step) {
+                for (size_t coff = 0; coff < mask; coff++) {
+                    size_t c0 = cbase + coff;
+                    size_t c1 = c0 + mask;
+                    Complex a = row0[c0], b = row0[c1], c = row1[c0], d = row1[c1];
+                    row0[c0].real = a.real + gamma * d.real;
+                    row0[c0].imag = a.imag + gamma * d.imag;
+                    row1[c1].real = one_m_g * d.real;
+                    row1[c1].imag = one_m_g * d.imag;
+                    row0[c1].real = sqrt_1mg * b.real;
+                    row0[c1].imag = sqrt_1mg * b.imag;
+                    row1[c0].real = sqrt_1mg * c.real;
+                    row1[c0].imag = sqrt_1mg * c.imag;
                 }
             }
         }
@@ -5095,6 +6605,21 @@ static PyObject *apply_depolarizing_density_2q(PyObject *self, PyObject *args)
             const size_t r3 = r2 | mask_lo;
             Complex *rows[4] = {data + r0 * dim, data + r1 * dim, data + r2 * dim, data + r3 * dim};
 
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (mask_lo >= 4u && _openqml_has_avx512() && (((uintptr_t)data & 7u) == 0u)) {
+                const size_t n_cblocks = n_other >> lo;
+                for (size_t cb = 0; cb < n_cblocks; cb++) {
+                    const size_t gc = cb << lo;
+                    const size_t c_base = ((gc & hi_mask) << 2) | ((gc & mid_mask) << 1);
+                    avx512_depol_2q_rows_block(
+                        (double *)(void *)rows[0], (double *)(void *)rows[1],
+                        (double *)(void *)rows[2], (double *)(void *)rows[3],
+                        c_base, mask_lo, mask_hi, keep, mix
+                    );
+                }
+                continue;
+            }
+#endif
             for (size_t gc = 0; gc < n_other; gc++) {
                 const size_t c_base = ((gc & hi_mask) << 2) | ((gc & mid_mask) << 1) | (gc & low_mask);
                 const size_t cols[4] = {c_base, c_base | mask_lo, c_base | mask_hi, c_base | mask_hi | mask_lo};
@@ -5345,9 +6870,10 @@ static PyObject *mps_apply_1q_site(PyObject *self, PyObject *args)
     }
     if (!is_complex128(&site) || site.ndim != 3 || site.shape[1] != 2 ||
         site.shape[0] < 0 || site.shape[2] < 0 ||
-        !is_complex128(&mat) || mat.ndim != 2 || mat.shape[0] != 2 || mat.shape[1] != 2) {
+        !is_complex128(&mat) || mat.ndim != 2 || mat.shape[0] != 2 || mat.shape[1] != 2 ||
+        overlap(&site, &mat)) {
         PyErr_SetString(PyExc_ValueError,
-                        "mps_apply_1q_site requires writable complex128 site (chi_L, 2, chi_R) and (2, 2) matrix.");
+                        "mps_apply_1q_site requires non-overlapping writable complex128 site (chi_L, 2, chi_R) and (2, 2) matrix.");
         goto cleanup;
     }
 
@@ -5384,8 +6910,8 @@ static PyObject *mps_apply_1q_site(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (mat.buf != NULL) PyBuffer_Release(&mat);
-    if (site.buf != NULL) PyBuffer_Release(&site);
+    if (mat.obj) PyBuffer_Release(&mat);
+    if (site.obj) PyBuffer_Release(&site);
     return result;
 }
 
@@ -5534,10 +7060,10 @@ static PyObject *mps_contract_2q_gate(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (out.buf != NULL) PyBuffer_Release(&out);
-    if (mat.buf != NULL) PyBuffer_Release(&mat);
-    if (right.buf != NULL) PyBuffer_Release(&right);
-    if (left.buf != NULL) PyBuffer_Release(&left);
+    if (out.obj) PyBuffer_Release(&out);
+    if (mat.obj) PyBuffer_Release(&mat);
+    if (right.obj) PyBuffer_Release(&right);
+    if (left.obj) PyBuffer_Release(&left);
     return result;
 }
 
@@ -5895,10 +7421,10 @@ static PyObject *mps_move_center_step(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (out_nbr.buf != NULL) PyBuffer_Release(&out_nbr);
-    if (out_cur.buf != NULL) PyBuffer_Release(&out_cur);
-    if (nbr.buf != NULL) PyBuffer_Release(&nbr);
-    if (cur.buf != NULL) PyBuffer_Release(&cur);
+    if (out_nbr.obj) PyBuffer_Release(&out_nbr);
+    if (out_cur.obj) PyBuffer_Release(&out_cur);
+    if (nbr.obj) PyBuffer_Release(&nbr);
+    if (cur.obj) PyBuffer_Release(&cur);
     return result;
 }
 
@@ -6039,9 +7565,9 @@ static PyObject *mps_transfer_left(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (out.buf != NULL) PyBuffer_Release(&out);
-    if (site.buf != NULL) PyBuffer_Release(&site);
-    if (env.buf != NULL) PyBuffer_Release(&env);
+    if (out.obj) PyBuffer_Release(&out);
+    if (site.obj) PyBuffer_Release(&site);
+    if (env.obj) PyBuffer_Release(&env);
     return result;
 }
 
@@ -6180,9 +7706,9 @@ static PyObject *mps_transfer_right(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (out.buf != NULL) PyBuffer_Release(&out);
-    if (site.buf != NULL) PyBuffer_Release(&site);
-    if (env.buf != NULL) PyBuffer_Release(&env);
+    if (out.obj) PyBuffer_Release(&out);
+    if (site.obj) PyBuffer_Release(&site);
+    if (env.obj) PyBuffer_Release(&env);
     return result;
 }
 
@@ -6476,6 +8002,16 @@ static PyObject *mps_pauli_expectation_batch(PyObject *self, PyObject *args)
         goto cleanup;
     }
 
+    const size_t n_right_chk = n_sites - min_stop + 1u;
+    const size_t n_left_chk = max_start + 1u;
+    if (max_chi > SIZE_MAX / max_chi ||
+        (max_chi * max_chi) > SIZE_MAX / sizeof(Complex) ||
+        n_right_chk > SIZE_MAX / (max_chi * max_chi * sizeof(Complex)) ||
+        n_left_chk > SIZE_MAX / (max_chi * max_chi * sizeof(Complex))) {
+        PyErr_SetString(PyExc_OverflowError, "Environment workspace size overflow in mps_pauli_expectation_batch.");
+        goto cleanup;
+    }
+
     Py_BEGIN_ALLOW_THREADS
     if (!trusted) {
         for (size_t i = 0; i < n_sites; ++i) {
@@ -6594,10 +8130,10 @@ cleanup:
         }
         free(site_bufs);
     }
-    if (codes.buf) PyBuffer_Release(&codes);
-    if (starts.buf) PyBuffer_Release(&starts);
-    if (stops.buf) PyBuffer_Release(&stops);
-    if (out.buf) PyBuffer_Release(&out);
+    if (codes.obj) PyBuffer_Release(&codes);
+    if (starts.obj) PyBuffer_Release(&starts);
+    if (stops.obj) PyBuffer_Release(&stops);
+    if (out.obj) PyBuffer_Release(&out);
     return result;
 }
 
@@ -7148,7 +8684,7 @@ static PyObject *mps_local_expectation(PyObject *self, PyObject *args)
     result = PyComplex_FromDoubles(out_re, out_im);
 
 cleanup:
-    if (op_buf.buf) PyBuffer_Release(&op_buf);
+    if (op_buf.obj) PyBuffer_Release(&op_buf);
     if (buf_a != NULL) {
         for (size_t i = 0; i < n_acq_a; ++i) PyBuffer_Release(&buf_a[i]);
         free(buf_a);
@@ -7365,12 +8901,12 @@ static PyObject *clifford_propagate_tape(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (x_buf.buf) PyBuffer_Release(&x_buf);
-    if (z_buf.buf) PyBuffer_Release(&z_buf);
-    if (s_buf.buf) PyBuffer_Release(&s_buf);
-    if (g_buf.buf) PyBuffer_Release(&g_buf);
-    if (q0_buf.buf) PyBuffer_Release(&q0_buf);
-    if (q1_buf.buf) PyBuffer_Release(&q1_buf);
+    if (x_buf.obj) PyBuffer_Release(&x_buf);
+    if (z_buf.obj) PyBuffer_Release(&z_buf);
+    if (s_buf.obj) PyBuffer_Release(&s_buf);
+    if (g_buf.obj) PyBuffer_Release(&g_buf);
+    if (q0_buf.obj) PyBuffer_Release(&q0_buf);
+    if (q1_buf.obj) PyBuffer_Release(&q1_buf);
     return result;
 }
 
@@ -7652,204 +9188,260 @@ static PyObject *execute_gate_tape(PyObject *self, PyObject *args)
     }
     if (finite && rows > 0 && n_gates > 0) {
         Complex *base_state = (Complex *)state.buf;
-        for (size_t g = 0; g < n_gates; ++g) {
-            const int32_t ar = ar_ptr[g];
-            const Complex *u = mat_ptr + (size_t)off_ptr[g];
-            if (ar == 1) {
-                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
-                const size_t m0 = ((size_t)1u) << sh0;
-                const size_t step = m0 << 1u;
-                const size_t n_pairs = dim >> 1u;
 #ifdef _OPENMP
-                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
-                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
-                #pragma omp parallel for schedule(static) if(par_rows)
+        const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
+        const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
+#else
+        const int par_rows = 0;
 #endif
-                for (size_t r = 0; r < rows; ++r) {
-                    Complex *s = base_state + r * dim;
-                    if (m0 == 1u) {
+        if (par_rows) {
 #ifdef _OPENMP
-                        if (par_inner) {
-                            const size_t n_chunks = 64u;
-                            const size_t chunk = (n_pairs + n_chunks - 1u) / n_chunks;
-                            #pragma omp parallel for schedule(static)
-                            for (size_t c = 0; c < n_chunks; ++c) {
-                                const size_t start = c * chunk;
-                                if (start < n_pairs) {
-                                    const size_t cnt = (start + chunk <= n_pairs) ? chunk : (n_pairs - start);
-                                    char *ptr = (char *)(s + 2u * start);
-                                    simd_apply_1q_lsb_range(ptr, ptr, cnt, u);
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t r = 0; r < rows; ++r) {
+                Complex *s = base_state + r * dim;
+                for (size_t g = 0; g < n_gates; ++g) {
+                    const int32_t ar = ar_ptr[g];
+                    const Complex *u = mat_ptr + (size_t)off_ptr[g];
+                    if (ar == 1) {
+                        const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                        const size_t m0 = ((size_t)1u) << sh0;
+                        const size_t step = m0 << 1u;
+                        const size_t n_pairs = dim >> 1u;
+                        if (m0 == 1u) {
+                            simd_apply_1q_lsb_range((const char *)s, (char *)s, n_pairs, u);
+                        } else {
+                            for (size_t b = 0; b < dim; b += step) {
+                                char *p0 = (char *)(s + b);
+                                char *p1 = (char *)(s + b + m0);
+                                simd_apply_1q_range(p0, p1, p0, p1, m0, u);
+                            }
+                        }
+                    } else if (ar == 2) {
+                        const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                        const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
+                        const size_t m0 = ((size_t)1u) << sh0;
+                        const size_t m1 = ((size_t)1u) << sh1;
+                        size_t ss[2] = {sh0, sh1};
+                        sort_shifts_small(ss, 2);
+                        const size_t s_lo = ss[0], s_hi = ss[1];
+                        const size_t n_quads = dim >> 2u;
+                        const size_t m_lo = ((size_t)1u) << s_lo;
+                        const size_t n_blocks = n_quads >> s_lo;
+                        if (m_lo >= 2u) {
+                            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                                char *p0 = (char *)(s + i0);
+                                char *p1 = (char *)(s + (i0 | m1));
+                                char *p2 = (char *)(s + (i0 | m0));
+                                char *p3 = (char *)(s + (i0 | m0 | m1));
+                                simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, m_lo, u);
+                            }
+                        } else {
+                            for (size_t k = 0; k < n_quads; ++k) {
+                                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                                const size_t idx[4] = {i0, i0 | m1, i0 | m0, i0 | m0 | m1};
+                                const double ar0 = s[idx[0]].real, ai0 = s[idx[0]].imag;
+                                const double ar1 = s[idx[1]].real, ai1 = s[idx[1]].imag;
+                                const double ar2 = s[idx[2]].real, ai2 = s[idx[2]].imag;
+                                const double ar3 = s[idx[3]].real, ai3 = s[idx[3]].imag;
+                                for (int row = 0; row < 4; ++row) {
+                                    const Complex *ur = u + 4 * row;
+                                    const double re =
+                                        (ur[0].real * ar0 - ur[0].imag * ai0) +
+                                        (ur[1].real * ar1 - ur[1].imag * ai1) +
+                                        (ur[2].real * ar2 - ur[2].imag * ai2) +
+                                        (ur[3].real * ar3 - ur[3].imag * ai3);
+                                    const double im =
+                                        (ur[0].real * ai0 + ur[0].imag * ar0) +
+                                        (ur[1].real * ai1 + ur[1].imag * ar1) +
+                                        (ur[2].real * ai2 + ur[2].imag * ar2) +
+                                        (ur[3].real * ai3 + ur[3].imag * ar3);
+                                    s[idx[row]].real = re;
+                                    s[idx[row]].imag = im;
                                 }
                             }
-                        } else
-#endif
-                        {
-                            simd_apply_1q_lsb_range((const char *)s, (char *)s, n_pairs, u);
                         }
+                    } else if (ar == 3) {
+                        const size_t m0 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g]);
+                        const size_t m1 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u]);
+                        const size_t m2 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u]);
+                        apply_3q_row((const char *)s, (char *)s, dim, m0, m1, m2, u, 0);
                     } else {
-#ifdef _OPENMP
-                        #pragma omp parallel for schedule(static) if(par_inner && (dim / step) >= 4u)
-#endif
-                        for (size_t b = 0; b < dim; b += step) {
-                            char *p0 = (char *)(s + b);
-                            char *p1 = (char *)(s + b + m0);
-                            simd_apply_1q_range(p0, p1, p0, p1, m0, u);
-                        }
+                        const size_t m0 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g]);
+                        const size_t m1 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u]);
+                        const size_t m2 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u]);
+                        const size_t m3 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 3u]);
+                        apply_4q_row((char *)s, dim, m0, m1, m2, m3, u, 0);
                     }
                 }
-            } else if (ar == 2) {
-                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
-                const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
-                const size_t m0 = ((size_t)1u) << sh0;
-                const size_t m1 = ((size_t)1u) << sh1;
-                size_t ss[2] = {sh0, sh1};
-                sort_shifts_small(ss, 2);
-                const size_t s_lo = ss[0], s_hi = ss[1];
-                const size_t n_quads = dim >> 2u;
-                const size_t m_lo = ((size_t)1u) << s_lo;
-                const size_t n_blocks = n_quads >> s_lo;
+            }
+        } else {
 #ifdef _OPENMP
-                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
-                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
-                #pragma omp parallel for schedule(static) if(par_rows)
+            #pragma omp parallel if(par_inner)
 #endif
+            {
                 for (size_t r = 0; r < rows; ++r) {
                     Complex *s = base_state + r * dim;
-                    if (m_lo >= 2u) {
+                    for (size_t g = 0; g < n_gates; ++g) {
+                        const int32_t ar = ar_ptr[g];
+                        const Complex *u = mat_ptr + (size_t)off_ptr[g];
+                        if (ar == 1) {
+                            const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                            const size_t m0 = ((size_t)1u) << sh0;
+                            const size_t step = m0 << 1u;
+                            const size_t n_pairs = dim >> 1u;
+                            if (m0 == 1u) {
+                                const size_t n_chunks = 64u;
+                                const size_t chunk = (n_pairs + n_chunks - 1u) / n_chunks;
 #ifdef _OPENMP
-                        #pragma omp parallel for schedule(static) if(par_inner && n_blocks >= 4u)
+                                #pragma omp for schedule(static)
 #endif
-                        for (size_t bk = 0; bk < n_blocks; ++bk) {
-                            const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
-                            char *p0 = (char *)(s + i0);
-                            char *p1 = (char *)(s + (i0 | m1));
-                            char *p2 = (char *)(s + (i0 | m0));
-                            char *p3 = (char *)(s + (i0 | m0 | m1));
-                            simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, m_lo, u);
-                        }
-                    } else {
+                                for (size_t c = 0; c < n_chunks; ++c) {
+                                    const size_t start = c * chunk;
+                                    if (start < n_pairs) {
+                                        const size_t cnt = (start + chunk <= n_pairs) ? chunk : (n_pairs - start);
+                                        char *ptr = (char *)(s + 2u * start);
+                                        simd_apply_1q_lsb_range(ptr, ptr, cnt, u);
+                                    }
+                                }
+                            } else {
+                                const size_t n_blk = dim / step;
+                                if (n_blk >= 4u) {
 #ifdef _OPENMP
-                        #pragma omp parallel for schedule(static) if(par_inner)
+                                    #pragma omp for schedule(static)
 #endif
-                        for (size_t k = 0; k < n_quads; ++k) {
-                            const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
-                            const size_t idx[4] = {i0, i0 | m1, i0 | m0, i0 | m0 | m1};
-                            const double ar0 = s[idx[0]].real, ai0 = s[idx[0]].imag;
-                            const double ar1 = s[idx[1]].real, ai1 = s[idx[1]].imag;
-                            const double ar2 = s[idx[2]].real, ai2 = s[idx[2]].imag;
-                            const double ar3 = s[idx[3]].real, ai3 = s[idx[3]].imag;
-                            for (int row = 0; row < 4; ++row) {
-                                const Complex *ur = u + 4 * row;
-                                const double re =
-                                    (ur[0].real * ar0 - ur[0].imag * ai0) +
-                                    (ur[1].real * ar1 - ur[1].imag * ai1) +
-                                    (ur[2].real * ar2 - ur[2].imag * ai2) +
-                                    (ur[3].real * ar3 - ur[3].imag * ai3);
-                                const double im =
-                                    (ur[0].real * ai0 + ur[0].imag * ar0) +
-                                    (ur[1].real * ai1 + ur[1].imag * ar1) +
-                                    (ur[2].real * ai2 + ur[2].imag * ar2) +
-                                    (ur[3].real * ai3 + ur[3].imag * ar3);
-                                s[idx[row]].real = re;
-                                s[idx[row]].imag = im;
+                                    for (size_t bi = 0; bi < n_blk; ++bi) {
+                                        const size_t b = bi * step;
+                                        char *p0 = (char *)(s + b);
+                                        char *p1 = (char *)(s + b + m0);
+                                        simd_apply_1q_range(p0, p1, p0, p1, m0, u);
+                                    }
+                                } else {
+                                    const size_t n_chunks = 64u;
+                                    const size_t chunk = (m0 + n_chunks - 1u) / n_chunks;
+                                    for (size_t b = 0; b < dim; b += step) {
+#ifdef _OPENMP
+                                        #pragma omp for schedule(static)
+#endif
+                                        for (size_t c = 0; c < n_chunks; ++c) {
+                                            const size_t off = c * chunk;
+                                            if (off < m0) {
+                                                const size_t cnt = (off + chunk <= m0) ? chunk : (m0 - off);
+                                                char *p0 = (char *)(s + b + off);
+                                                char *p1 = (char *)(s + b + m0 + off);
+                                                simd_apply_1q_range(p0, p1, p0, p1, cnt, u);
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    }
-                }
-            } else if (ar == 3) {
-                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
-                const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
-                const size_t sh2 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u];
-                const size_t m0 = ((size_t)1u) << sh0;
-                const size_t m1 = ((size_t)1u) << sh1;
-                const size_t m2 = ((size_t)1u) << sh2;
-                size_t ss[3] = {sh0, sh1, sh2};
-                sort_shifts_small(ss, 3);
-                const size_t n_oct = dim >> 3u;
+                        } else if (ar == 2) {
+                            const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
+                            const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
+                            const size_t m0 = ((size_t)1u) << sh0;
+                            const size_t m1 = ((size_t)1u) << sh1;
+                            size_t ss[2] = {sh0, sh1};
+                            sort_shifts_small(ss, 2);
+                            const size_t s_lo = ss[0], s_hi = ss[1];
+                            const size_t n_quads = dim >> 2u;
+                            const size_t m_lo = ((size_t)1u) << s_lo;
+                            const size_t n_blocks = n_quads >> s_lo;
+                            if (m_lo >= 2u && n_blocks >= 4u) {
 #ifdef _OPENMP
-                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
-                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
-                #pragma omp parallel for schedule(static) if(par_rows)
+                                #pragma omp for schedule(static)
 #endif
-                for (size_t r = 0; r < rows; ++r) {
-                    Complex *s = base_state + r * dim;
+                                for (size_t bk = 0; bk < n_blocks; ++bk) {
+                                    const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                                    char *p0 = (char *)(s + i0);
+                                    char *p1 = (char *)(s + (i0 | m1));
+                                    char *p2 = (char *)(s + (i0 | m0));
+                                    char *p3 = (char *)(s + (i0 | m0 | m1));
+                                    simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, m_lo, u);
+                                }
+                            } else if (m_lo >= 2u) {
+                                const size_t n_chunks = 64u;
+                                const size_t chunk = (m_lo + n_chunks - 1u) / n_chunks;
+                                for (size_t bk = 0; bk < n_blocks; ++bk) {
+                                    const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
 #ifdef _OPENMP
-                    #pragma omp parallel for schedule(static) if(par_inner)
+                                    #pragma omp for schedule(static)
 #endif
-                    for (size_t k = 0; k < n_oct; ++k) {
-                        size_t i0 = insert_zero_bit(k, ss[0]);
-                        i0 = insert_zero_bit(i0, ss[1]);
-                        i0 = insert_zero_bit(i0, ss[2]);
-                        const size_t idx[8] = {
-                            i0, i0 | m2, i0 | m1, i0 | m1 | m2,
-                            i0 | m0, i0 | m0 | m2, i0 | m0 | m1, i0 | m0 | m1 | m2
-                        };
-                        double vr[8], vi[8];
-                        for (int c = 0; c < 8; ++c) {
-                            vr[c] = s[idx[c]].real;
-                            vi[c] = s[idx[c]].imag;
-                        }
-                        for (int row = 0; row < 8; ++row) {
-                            const Complex *ur = u + 8 * row;
-                            double re = 0.0, im = 0.0;
-                            for (int c = 0; c < 8; ++c) {
-                                re += ur[c].real * vr[c] - ur[c].imag * vi[c];
-                                im += ur[c].real * vi[c] + ur[c].imag * vr[c];
+                                    for (size_t c = 0; c < n_chunks; ++c) {
+                                        const size_t off = c * chunk;
+                                        if (off < m_lo) {
+                                            const size_t cnt = (off + chunk <= m_lo) ? chunk : (m_lo - off);
+                                            char *p0 = (char *)(s + i0 + off);
+                                            char *p1 = (char *)(s + (i0 | m1) + off);
+                                            char *p2 = (char *)(s + (i0 | m0) + off);
+                                            char *p3 = (char *)(s + (i0 | m0 | m1) + off);
+                                            simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, cnt, u);
+                                        }
+                                    }
+                                }
+                            } else {
+#if OPENQML_CAN_AVX512_RUNTIME
+                                if (_openqml_has_avx512() && n_quads >= 4u && ((n_quads & 3u) == 0u) &&
+                                    (((uintptr_t)s & 7u) == 0u)) {
+                                    const size_t high = ((size_t)1u) << s_hi;
+                                    const size_t n_mid = high >> 1u;
+                                    const unsigned mid_shift = ctz_size(n_mid);
+                                    avx512_apply_2q_lo1_blocks(
+                                        (double *)(void *)s, n_quads, n_mid, mid_shift,
+                                        high, m1, m0, m0 | m1, u, par_inner ? 2 : 0
+                                    );
+                                } else
+#endif
+                                {
+#ifdef _OPENMP
+                                    #pragma omp for schedule(static)
+#endif
+                                    for (size_t k = 0; k < n_quads; ++k) {
+                                        const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                                        const size_t idx[4] = {i0, i0 | m1, i0 | m0, i0 | m0 | m1};
+                                        const double ar0 = s[idx[0]].real, ai0 = s[idx[0]].imag;
+                                        const double ar1 = s[idx[1]].real, ai1 = s[idx[1]].imag;
+                                        const double ar2 = s[idx[2]].real, ai2 = s[idx[2]].imag;
+                                        const double ar3 = s[idx[3]].real, ai3 = s[idx[3]].imag;
+                                        for (int row = 0; row < 4; ++row) {
+                                            const Complex *ur = u + 4 * row;
+                                            const double re =
+                                                (ur[0].real * ar0 - ur[0].imag * ai0) +
+                                                (ur[1].real * ar1 - ur[1].imag * ai1) +
+                                                (ur[2].real * ar2 - ur[2].imag * ai2) +
+                                                (ur[3].real * ar3 - ur[3].imag * ai3);
+                                            const double im =
+                                                (ur[0].real * ai0 + ur[0].imag * ar0) +
+                                                (ur[1].real * ai1 + ur[1].imag * ar1) +
+                                                (ur[2].real * ai2 + ur[2].imag * ar2) +
+                                                (ur[3].real * ai3 + ur[3].imag * ar3);
+                                            s[idx[row]].real = re;
+                                            s[idx[row]].imag = im;
+                                        }
+                                    }
+                                }
                             }
-                            s[idx[row]].real = re;
-                            s[idx[row]].imag = im;
-                        }
-                    }
-                }
-            } else {
-                const size_t sh0 = n_qubits - 1u - (size_t)qb_ptr[4 * g];
-                const size_t sh1 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u];
-                const size_t sh2 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u];
-                const size_t sh3 = n_qubits - 1u - (size_t)qb_ptr[4 * g + 3u];
-                const size_t m0 = ((size_t)1u) << sh0;
-                const size_t m1 = ((size_t)1u) << sh1;
-                const size_t m2 = ((size_t)1u) << sh2;
-                const size_t m3 = ((size_t)1u) << sh3;
-                size_t ss[4] = {sh0, sh1, sh2, sh3};
-                sort_shifts_small(ss, 4);
-                const size_t n_hex = dim >> 4u;
+                        } else if (ar == 3) {
+                            const size_t m0 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g]);
+                            const size_t m1 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u]);
+                            const size_t m2 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u]);
 #ifdef _OPENMP
-                const int par_rows = (rows >= 4 && rows * dim >= OMP_TAPE_THRESHOLD);
-                const int par_inner = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
-                #pragma omp parallel for schedule(static) if(par_rows)
+                            #pragma omp single
 #endif
-                for (size_t r = 0; r < rows; ++r) {
-                    Complex *s = base_state + r * dim;
-#ifdef _OPENMP
-                    #pragma omp parallel for schedule(static) if(par_inner)
-#endif
-                    for (size_t k = 0; k < n_hex; ++k) {
-                        size_t i0 = insert_zero_bit(k, ss[0]);
-                        i0 = insert_zero_bit(i0, ss[1]);
-                        i0 = insert_zero_bit(i0, ss[2]);
-                        i0 = insert_zero_bit(i0, ss[3]);
-                        size_t idx[16];
-                        for (int c = 0; c < 16; ++c) {
-                            idx[c] = i0
-                                | ((c & 8) ? m0 : 0u)
-                                | ((c & 4) ? m1 : 0u)
-                                | ((c & 2) ? m2 : 0u)
-                                | ((c & 1) ? m3 : 0u);
-                        }
-                        double vr[16], vi[16];
-                        for (int c = 0; c < 16; ++c) {
-                            vr[c] = s[idx[c]].real;
-                            vi[c] = s[idx[c]].imag;
-                        }
-                        for (int row = 0; row < 16; ++row) {
-                            const Complex *ur = u + 16 * row;
-                            double re = 0.0, im = 0.0;
-                            for (int c = 0; c < 16; ++c) {
-                                re += ur[c].real * vr[c] - ur[c].imag * vi[c];
-                                im += ur[c].real * vi[c] + ur[c].imag * vr[c];
+                            {
+                                apply_3q_row((const char *)s, (char *)s, dim, m0, m1, m2, u, 0);
                             }
-                            s[idx[row]].real = re;
-                            s[idx[row]].imag = im;
+                        } else {
+                            const size_t m0 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g]);
+                            const size_t m1 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 1u]);
+                            const size_t m2 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 2u]);
+                            const size_t m3 = ((size_t)1u) << (n_qubits - 1u - (size_t)qb_ptr[4 * g + 3u]);
+#ifdef _OPENMP
+                            #pragma omp single
+#endif
+                            {
+                                apply_4q_row((char *)s, dim, m0, m1, m2, m3, u, 0);
+                            }
                         }
                     }
                 }
@@ -7866,11 +9458,11 @@ static PyObject *execute_gate_tape(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (offsets.buf) PyBuffer_Release(&offsets);
-    if (mats.buf) PyBuffer_Release(&mats);
-    if (qubits.buf) PyBuffer_Release(&qubits);
-    if (arities.buf) PyBuffer_Release(&arities);
-    if (state.buf) PyBuffer_Release(&state);
+    if (offsets.obj) PyBuffer_Release(&offsets);
+    if (mats.obj) PyBuffer_Release(&mats);
+    if (qubits.obj) PyBuffer_Release(&qubits);
+    if (arities.obj) PyBuffer_Release(&arities);
+    if (state.obj) PyBuffer_Release(&state);
     return result;
 }
 
@@ -8032,6 +9624,84 @@ static OPENQML_AVX512_TARGET double avx512_adjoint_1q_block(
     }
     return 0.0;
 }
+
+static OPENQML_AVX512_TARGET double avx512_adjoint_1q_lsb_range(
+    Complex *s_c, Complex *c_c, size_t n_pairs, int32_t ty, int is_last, const Complex u[4]
+)
+{
+    double *sp = (double *)(void *)s_c;
+    double *cp = (double *)(void *)c_c;
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    const __m512d m0r = _mm512_set1_pd(u[0].real);
+    const __m512d m1r = _mm512_set1_pd(u[1].real);
+    const __m512d m2r = _mm512_set1_pd(u[2].real);
+    const __m512d m3r = _mm512_set1_pd(u[3].real);
+    const __m512d m0is = _mm512_mul_pd(_mm512_set1_pd(u[0].imag), sign_re);
+    const __m512d m1is = _mm512_mul_pd(_mm512_set1_pd(u[1].imag), sign_re);
+    const __m512d m2is = _mm512_mul_pd(_mm512_set1_pd(u[2].imag), sign_re);
+    const __m512d m3is = _mm512_mul_pd(_mm512_set1_pd(u[3].imag), sign_re);
+    const __m512i idx0 = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
+    const __m512i idx1 = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
+    const __m512i idx_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+    const __m512i idx_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+    __m512d v_acc = _mm512_setzero_pd();
+    for (size_t i = 0; i + 4u <= n_pairs; i += 4u, sp += 16, cp += 16) {
+        __m512d sa = _mm512_loadu_pd(sp);
+        __m512d sb = _mm512_loadu_pd(sp + 8);
+        __m512d ca = _mm512_loadu_pd(cp);
+        __m512d cb = _mm512_loadu_pd(cp + 8);
+        __m512d s0v = _mm512_permutex2var_pd(sa, idx0, sb);
+        __m512d s1v = _mm512_permutex2var_pd(sa, idx1, sb);
+        __m512d c0v = _mm512_permutex2var_pd(ca, idx0, cb);
+        __m512d c1v = _mm512_permutex2var_pd(ca, idx1, cb);
+        __m512d c0_sw = _mm512_permute_pd(c0v, 0x55);
+        __m512d c1_sw = _mm512_permute_pd(c1v, 0x55);
+        if (ty == 1) {
+            v_acc = _mm512_fmadd_pd(c0_sw, s0v, v_acc);
+            v_acc = _mm512_fnmadd_pd(c1_sw, s1v, v_acc);
+        } else if (ty == 2) {
+            v_acc = _mm512_fmadd_pd(c0_sw, s1v, v_acc);
+            v_acc = _mm512_fmadd_pd(c1_sw, s0v, v_acc);
+        } else if (ty == 3) {
+            v_acc = _mm512_fmadd_pd(c1v, s0v, v_acc);
+            v_acc = _mm512_fnmadd_pd(c0v, s1v, v_acc);
+        } else if (ty == 4) {
+            v_acc = _mm512_fmadd_pd(c1_sw, s1v, v_acc);
+        }
+        if (!is_last) {
+            __m512d s0_sw = _mm512_permute_pd(s0v, 0x55);
+            __m512d s1_sw = _mm512_permute_pd(s1v, 0x55);
+            __m512d ns0 = _mm512_mul_pd(s0v, m0r);
+            __m512d ns1 = _mm512_mul_pd(s0v, m2r);
+            __m512d nc0 = _mm512_mul_pd(c0v, m0r);
+            __m512d nc1 = _mm512_mul_pd(c0v, m2r);
+            ns0 = _mm512_fmadd_pd(s0_sw, m0is, ns0);
+            ns1 = _mm512_fmadd_pd(s0_sw, m2is, ns1);
+            nc0 = _mm512_fmadd_pd(c0_sw, m0is, nc0);
+            nc1 = _mm512_fmadd_pd(c0_sw, m2is, nc1);
+            ns0 = _mm512_fmadd_pd(s1v, m1r, ns0);
+            ns1 = _mm512_fmadd_pd(s1v, m3r, ns1);
+            nc0 = _mm512_fmadd_pd(c1v, m1r, nc0);
+            nc1 = _mm512_fmadd_pd(c1v, m3r, nc1);
+            ns0 = _mm512_fmadd_pd(s1_sw, m1is, ns0);
+            ns1 = _mm512_fmadd_pd(s1_sw, m3is, ns1);
+            nc0 = _mm512_fmadd_pd(c1_sw, m1is, nc0);
+            nc1 = _mm512_fmadd_pd(c1_sw, m3is, nc1);
+            _mm512_storeu_pd(sp, _mm512_permutex2var_pd(ns0, idx_lo, ns1));
+            _mm512_storeu_pd(sp + 8, _mm512_permutex2var_pd(ns0, idx_hi, ns1));
+            _mm512_storeu_pd(cp, _mm512_permutex2var_pd(nc0, idx_lo, nc1));
+            _mm512_storeu_pd(cp + 8, _mm512_permutex2var_pd(nc0, idx_hi, nc1));
+        }
+    }
+    if (ty == 1 || ty == 2) {
+        return _mm512_reduce_add_pd(_mm512_mul_pd(v_acc, sign_re));
+    } else if (ty == 3) {
+        return _mm512_reduce_add_pd(v_acc);
+    } else if (ty == 4) {
+        return -2.0 * _mm512_reduce_add_pd(_mm512_mul_pd(v_acc, sign_re));
+    }
+    return 0.0;
+}
 #endif
 
 static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
@@ -8125,7 +9795,7 @@ static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
         }
         const size_t mlen = (ar == 1) ? 4u : 16u;
         const int64_t off = off_ptr[g];
-        if (off < 0 || (size_t)off + mlen > total_mats) {
+        if (off < 0 || (size_t)off > total_mats || mlen > total_mats - (size_t)off) {
             PyErr_SetString(PyExc_ValueError, "adjoint_vjp_tape matrix offset out of bounds.");
             goto cleanup;
         }
@@ -8170,6 +9840,82 @@ static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
                     Complex *s = base_s + r * dim;
                     Complex *c = base_c + r * dim;
                     double acc = 0.0;
+#if OPENQML_CAN_AVX512_RUNTIME
+                    if (m0 == 1u && _openqml_has_avx512() && (dim >> 1u) >= 4u &&
+                        ((((uintptr_t)s | (uintptr_t)c) & 7u) == 0u)) {
+                        const size_t n_pairs = dim >> 1u;
+                        const size_t n_chunks = 64u;
+                        const size_t raw_chunk = (n_pairs + n_chunks - 1u) / n_chunks;
+                        const size_t chunk = (raw_chunk + 3u) & ~(size_t)3u;
+#ifdef _OPENMP
+                        const int par_lsb = (dim >= OMP_TAPE_THRESHOLD);
+                        #pragma omp parallel for schedule(static) reduction(+:acc) if(par_lsb)
+#endif
+                        for (size_t ch = 0; ch < n_chunks; ++ch) {
+                            const size_t start = ch * chunk;
+                            if (start < n_pairs) {
+                                const size_t cnt = (start + chunk <= n_pairs) ? chunk : (n_pairs - start);
+                                acc += avx512_adjoint_1q_lsb_range(s + 2u * start, c + 2u * start, cnt, ty, is_last, u);
+                            }
+                        }
+                        if (ty > 0) {
+                            grad_ptr[r * n_gates + g] = acc;
+                        }
+                        continue;
+                    }
+#endif
+                    if (dim >= OMP_TAPE_THRESHOLD && (dim / step) < 4u && m0 >= 64u) {
+                        const size_t n_chunks = 64u;
+                        const size_t raw_chunk = (m0 + n_chunks - 1u) / n_chunks;
+                        const size_t chunk = (raw_chunk + 3u) & ~(size_t)3u;
+                        for (size_t b = 0; b < dim; b += step) {
+#ifdef _OPENMP
+                            #pragma omp parallel for schedule(static) reduction(+:acc)
+#endif
+                            for (size_t ch = 0; ch < n_chunks; ++ch) {
+                                const size_t off = ch * chunk;
+                                if (off < m0) {
+                                    const size_t cnt = (off + chunk <= m0) ? chunk : (m0 - off);
+                                    Complex *s0 = s + b + off;
+                                    Complex *s1 = s + b + m0 + off;
+                                    Complex *c0 = c + b + off;
+                                    Complex *c1 = c + b + m0 + off;
+                                    size_t j = 0;
+#if OPENQML_CAN_AVX512_RUNTIME
+                                    if (_openqml_has_avx512() && cnt >= 4u &&
+                                        ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)c0 | (uintptr_t)c1) & 7u) == 0u)) {
+                                        acc += avx512_adjoint_1q_block(s0, s1, c0, c1, cnt, ty, is_last, u);
+                                        j = cnt & ~(size_t)3u;
+                                    }
+#endif
+                                    for (; j < cnt; ++j) {
+                                        const double s0r = s0[j].real, s0i = s0[j].imag;
+                                        const double s1r = s1[j].real, s1i = s1[j].imag;
+                                        const double c0r = c0[j].real, c0i = c0[j].imag;
+                                        const double c1r = c1[j].real, c1i = c1[j].imag;
+                                        if (ty == 1) acc += (c0r * s0i - c0i * s0r) - (c1r * s1i - c1i * s1r);
+                                        else if (ty == 2) acc += (c0r * s1i - c0i * s1r) + (c1r * s0i - c1i * s0r);
+                                        else if (ty == 3) acc += (c1r * s0r + c1i * s0i) - (c0r * s1r + c0i * s1i);
+                                        else if (ty == 4) acc += -2.0 * (c1r * s1i - c1i * s1r);
+                                        if (!is_last) {
+                                            s0[j].real = u00r * s0r - u00i * s0i + u01r * s1r - u01i * s1i;
+                                            s0[j].imag = u00r * s0i + u00i * s0r + u01r * s1i + u01i * s1r;
+                                            s1[j].real = u10r * s0r - u10i * s0i + u11r * s1r - u11i * s1i;
+                                            s1[j].imag = u10r * s0i + u10i * s0r + u11r * s1i + u11i * s1r;
+                                            c0[j].real = u00r * c0r - u00i * c0i + u01r * c1r - u01i * c1i;
+                                            c0[j].imag = u00r * c0i + u00i * c0r + u01r * c1i + u01i * c1r;
+                                            c1[j].real = u10r * c0r - u10i * c0i + u11r * c1r - u11i * c1i;
+                                            c1[j].imag = u10r * c0i + u10i * c0r + u11r * c1i + u11i * c1r;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (ty > 0) {
+                            grad_ptr[r * n_gates + g] = acc;
+                        }
+                        continue;
+                    }
 #ifdef _OPENMP
                     const int par = (dim >= OMP_TAPE_THRESHOLD && (dim / step) >= 4u);
                     #pragma omp parallel for schedule(static) reduction(+:acc) if(par)
@@ -8282,9 +10028,9 @@ static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
                     for (size_t r = 0; r < rows; ++r) {
                         Complex *s = base_s + r * dim;
                         Complex *c = base_c + r * dim;
-                        if (m_lo >= 2u) {
+                        if (m_lo >= 2u && n_blocks >= 4u) {
 #ifdef _OPENMP
-                            const int par = (dim >= OMP_TAPE_THRESHOLD && n_blocks >= 4u);
+                            const int par = (dim >= OMP_TAPE_THRESHOLD);
                             #pragma omp parallel for schedule(static) if(par)
 #endif
                             for (size_t bk = 0; bk < n_blocks; ++bk) {
@@ -8300,7 +10046,52 @@ static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
                                 char *cp3 = (char *)(c + (i0 | m0 | m1));
                                 simd_apply_2q_range_hoisted(cp0, cp1, cp2, cp3, cp0, cp1, cp2, cp3, m_lo, u);
                             }
+                        } else if (m_lo >= 2u) {
+                            const size_t n_chunks = 64u;
+                            const size_t raw_chunk = (m_lo + n_chunks - 1u) / n_chunks;
+                            const size_t chunk = (raw_chunk + 3u) & ~(size_t)3u;
+                            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+#ifdef _OPENMP
+                                const int par = (dim >= OMP_TAPE_THRESHOLD);
+                                #pragma omp parallel for schedule(static) if(par)
+#endif
+                                for (size_t ch = 0; ch < n_chunks; ++ch) {
+                                    const size_t off = ch * chunk;
+                                    if (off < m_lo) {
+                                        const size_t cnt = (off + chunk <= m_lo) ? chunk : (m_lo - off);
+                                        char *sp0 = (char *)(s + i0 + off);
+                                        char *sp1 = (char *)(s + (i0 | m1) + off);
+                                        char *sp2 = (char *)(s + (i0 | m0) + off);
+                                        char *sp3 = (char *)(s + (i0 | m0 | m1) + off);
+                                        simd_apply_2q_range_hoisted(sp0, sp1, sp2, sp3, sp0, sp1, sp2, sp3, cnt, u);
+                                        char *cp0 = (char *)(c + i0 + off);
+                                        char *cp1 = (char *)(c + (i0 | m1) + off);
+                                        char *cp2 = (char *)(c + (i0 | m0) + off);
+                                        char *cp3 = (char *)(c + (i0 | m0 | m1) + off);
+                                        simd_apply_2q_range_hoisted(cp0, cp1, cp2, cp3, cp0, cp1, cp2, cp3, cnt, u);
+                                    }
+                                }
+                            }
                         } else {
+#if OPENQML_CAN_AVX512_RUNTIME
+                            if (_openqml_has_avx512() && n_quads >= 4u && ((n_quads & 3u) == 0u) &&
+                                ((((uintptr_t)s | (uintptr_t)c) & 7u) == 0u)) {
+                                const size_t high = ((size_t)1u) << s_hi;
+                                const size_t n_mid = high >> 1u;
+                                const unsigned mid_shift = ctz_size(n_mid);
+                                const int par_lo1 = (dim >= OMP_TAPE_THRESHOLD) ? 1 : 0;
+                                avx512_apply_2q_lo1_blocks(
+                                    (double *)(void *)s, n_quads, n_mid, mid_shift,
+                                    high, m1, m0, m0 | m1, u, par_lo1
+                                );
+                                avx512_apply_2q_lo1_blocks(
+                                    (double *)(void *)c, n_quads, n_mid, mid_shift,
+                                    high, m1, m0, m0 | m1, u, par_lo1
+                                );
+                                continue;
+                            }
+#endif
 #ifdef _OPENMP
                             const int par = (dim >= OMP_TAPE_THRESHOLD);
                             #pragma omp parallel for schedule(static) if(par)
@@ -8356,14 +10147,14 @@ static PyObject *adjoint_vjp_tape(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (grads.buf) PyBuffer_Release(&grads);
-    if (offsets.buf) PyBuffer_Release(&offsets);
-    if (mats.buf) PyBuffer_Release(&mats);
-    if (qubits.buf) PyBuffer_Release(&qubits);
-    if (arities.buf) PyBuffer_Release(&arities);
-    if (types.buf) PyBuffer_Release(&types);
-    if (costate.buf) PyBuffer_Release(&costate);
-    if (state.buf) PyBuffer_Release(&state);
+    if (grads.obj) PyBuffer_Release(&grads);
+    if (offsets.obj) PyBuffer_Release(&offsets);
+    if (mats.obj) PyBuffer_Release(&mats);
+    if (qubits.obj) PyBuffer_Release(&qubits);
+    if (arities.obj) PyBuffer_Release(&arities);
+    if (types.obj) PyBuffer_Release(&types);
+    if (costate.obj) PyBuffer_Release(&costate);
+    if (state.obj) PyBuffer_Release(&state);
     return result;
 }
 
@@ -8473,7 +10264,7 @@ static PyObject *apply_phase_table(PyObject *self, PyObject *args)
             Complex *s = base + r * dim;
             if (contiguous) {
 #ifdef _OPENMP
-                const int par = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
+                const int par = (!par_rows && dim >= 65536u);
                 #pragma omp parallel for schedule(static) if(par)
 #endif
                 for (size_t i = 0; i < dim; ++i) {
@@ -8485,7 +10276,7 @@ static PyObject *apply_phase_table(PyObject *self, PyObject *args)
                 }
             } else {
 #ifdef _OPENMP
-                const int par = (!par_rows && dim >= OMP_TAPE_THRESHOLD);
+                const int par = (!par_rows && dim >= 65536u);
                 #pragma omp parallel for schedule(static) if(par)
 #endif
                 for (size_t i = 0; i < dim; ++i) {
@@ -8511,9 +10302,9 @@ static PyObject *apply_phase_table(PyObject *self, PyObject *args)
     result = Py_None;
 
 cleanup:
-    if (phases.buf) PyBuffer_Release(&phases);
-    if (qubits.buf) PyBuffer_Release(&qubits);
-    if (state.buf) PyBuffer_Release(&state);
+    if (phases.obj) PyBuffer_Release(&phases);
+    if (qubits.obj) PyBuffer_Release(&qubits);
+    if (state.obj) PyBuffer_Release(&state);
     return result;
 }
 
@@ -8842,8 +10633,36 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
             goto cleanup;
         }
     }
+    for (Py_ssize_t m = 0; m < M; m++) {
+        const int32_t s_idx = off_ptr[m];
+        const int32_t e_idx = off_ptr[m + 1];
+        if (N <= 64) {
+            uint64_t seen = 0ULL;
+            for (int32_t k = s_idx; k < e_idx; k++) {
+                const uint64_t bit = 1ULL << (unsigned)q_ptr[k];
+                if (seen & bit) {
+                    PyErr_SetString(PyExc_ValueError,
+                                    "Duplicate qubit index within a Pauli term in shadow_pauli_expectation_batch.");
+                    goto cleanup;
+                }
+                seen |= bit;
+            }
+        } else {
+            for (int32_t a = s_idx; a < e_idx; a++) {
+                const int32_t qa = q_ptr[a];
+                for (int32_t b = a + 1; b < e_idx; b++) {
+                    if (q_ptr[b] == qa) {
+                        PyErr_SetString(PyExc_ValueError,
+                                        "Duplicate qubit index within a Pauli term in shadow_pauli_expectation_batch.");
+                        goto cleanup;
+                    }
+                }
+            }
+        }
+    }
 
     Py_ssize_t K = (num_groups > S) ? S : num_groups;
+    int shadow_oom = 0;
 
     Py_BEGIN_ALLOW_THREADS
     Py_ssize_t m;
@@ -8932,12 +10751,20 @@ static PyObject *shadow_pauli_expectation_batch(PyObject *self, PyObject *args)
                 e_out[m] = scale * sqrt(u_var / (double)S);
                 if (g_means != g_means_stack) free(g_means);
             } else {
+#ifdef _OPENMP
+                #pragma omp atomic write
+#endif
+                shadow_oom = 1;
                 v_out[m] = 0.0;
                 e_out[m] = 0.0;
             }
         }
     }
     Py_END_ALLOW_THREADS
+    if (shadow_oom) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
 
     result = Py_None;
     Py_INCREF(result);
@@ -8952,6 +10779,405 @@ cleanup:
     return result;
 }
 
+
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET inline void avx512_sincos_pd(
+    __m512d x, __m512d *out_sin, __m512d *out_cos
+)
+{
+    const __m512d abs_x = _mm512_abs_pd(x);
+    if (__builtin_expect(_mm512_cmp_pd_mask(abs_x, _mm512_set1_pd(1048576.0), _CMP_GE_OQ) != 0, 0)) {
+        double xv[8], sv[8], cv[8];
+        _mm512_storeu_pd(xv, x);
+        for (int i = 0; i < 8; i++) {
+            sv[i] = sin(xv[i]);
+            cv[i] = cos(xv[i]);
+        }
+        *out_sin = _mm512_loadu_pd(sv);
+        *out_cos = _mm512_loadu_pd(cv);
+        return;
+    }
+    const __m512d inv_pio2 = _mm512_set1_pd(0.636619772367581343075535053490057448);
+    const __m512d pio2_1 = _mm512_set1_pd(1.57079632673412561417e+00);
+    const __m512d pio2_2 = _mm512_set1_pd(6.07710050650619224932e-11);
+    const __m512d pio2_3 = _mm512_set1_pd(2.02226624879595063154e-21);
+
+    __m512d k = _mm512_roundscale_pd(_mm512_mul_pd(x, inv_pio2),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512d r = _mm512_fnmadd_pd(k, pio2_1, x);
+    r = _mm512_fnmadd_pd(k, pio2_2, r);
+    r = _mm512_fnmadd_pd(k, pio2_3, r);
+    __m512d r2 = _mm512_mul_pd(r, r);
+
+    __m512d sp = _mm512_set1_pd(-1.0 / 1307674368000.0);
+    sp = _mm512_fmadd_pd(sp, r2, _mm512_set1_pd(1.0 / 6227020800.0));
+    sp = _mm512_fmadd_pd(sp, r2, _mm512_set1_pd(-1.0 / 39916800.0));
+    sp = _mm512_fmadd_pd(sp, r2, _mm512_set1_pd(1.0 / 362880.0));
+    sp = _mm512_fmadd_pd(sp, r2, _mm512_set1_pd(-1.0 / 5040.0));
+    sp = _mm512_fmadd_pd(sp, r2, _mm512_set1_pd(1.0 / 120.0));
+    sp = _mm512_fmadd_pd(sp, r2, _mm512_set1_pd(-1.0 / 6.0));
+    sp = _mm512_fmadd_pd(_mm512_mul_pd(r, r2), sp, r);
+
+    __m512d cp = _mm512_set1_pd(1.0 / 20922789888000.0);
+    cp = _mm512_fmadd_pd(cp, r2, _mm512_set1_pd(-1.0 / 87178291200.0));
+    cp = _mm512_fmadd_pd(cp, r2, _mm512_set1_pd(1.0 / 479001600.0));
+    cp = _mm512_fmadd_pd(cp, r2, _mm512_set1_pd(-1.0 / 3628800.0));
+    cp = _mm512_fmadd_pd(cp, r2, _mm512_set1_pd(1.0 / 40320.0));
+    cp = _mm512_fmadd_pd(cp, r2, _mm512_set1_pd(-1.0 / 720.0));
+    cp = _mm512_fmadd_pd(cp, r2, _mm512_set1_pd(1.0 / 24.0));
+    cp = _mm512_fmadd_pd(cp, r2, _mm512_set1_pd(-0.5));
+    cp = _mm512_fmadd_pd(r2, cp, _mm512_set1_pd(1.0));
+
+    __m512i ki = _mm512_cvtpd_epi64(k);
+    __mmask8 m_swap = _mm512_test_epi64_mask(ki, _mm512_set1_epi64(1));
+    __mmask8 m_neg_s = _mm512_test_epi64_mask(ki, _mm512_set1_epi64(2));
+    __mmask8 m_neg_c = _mm512_test_epi64_mask(_mm512_add_epi64(ki, _mm512_set1_epi64(1)),
+                                              _mm512_set1_epi64(2));
+    __m512d s_res = _mm512_mask_mov_pd(sp, m_swap, cp);
+    __m512d c_res = _mm512_mask_mov_pd(cp, m_swap, sp);
+    const __m512d neg_zero = _mm512_set1_pd(-0.0);
+    *out_sin = _mm512_mask_xor_pd(s_res, m_neg_s, s_res, neg_zero);
+    *out_cos = _mm512_mask_xor_pd(c_res, m_neg_c, c_res, neg_zero);
+}
+
+static OPENQML_AVX512_TARGET inline void avx512_cphase_apply_8(
+    double *psi8, __m512d cr8, __m512d ci8
+)
+{
+    /* cr8 = [c0,c1,c2,c3,c4,c5,c6,c7], ci8 = [s0,s1,s2,s3,s4,s5,s6,s7]
+     * Permute into two complex128 ZMMs matching psi[0..3] and psi[4..7]. */
+    const __m512i idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+    const __m512i idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+    const __m512i dup_re_lo = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+    const __m512i dup_re_hi = _mm512_setr_epi64(4, 4, 5, 5, 6, 6, 7, 7);
+    const __m512d sign_re = _mm512_set_pd(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    (void)idx_lo; (void)idx_hi;
+    __m512d cr_lo = _mm512_permutexvar_pd(dup_re_lo, cr8);
+    __m512d ci_lo = _mm512_mul_pd(_mm512_permutexvar_pd(dup_re_lo, ci8), sign_re);
+    __m512d cr_hi = _mm512_permutexvar_pd(dup_re_hi, cr8);
+    __m512d ci_hi = _mm512_mul_pd(_mm512_permutexvar_pd(dup_re_hi, ci8), sign_re);
+
+    __m512d a0 = _mm512_loadu_pd(psi8);
+    __m512d a1 = _mm512_loadu_pd(psi8 + 8);
+    __m512d a0s = _mm512_permute_pd(a0, 0x55);
+    __m512d a1s = _mm512_permute_pd(a1, 0x55);
+    _mm512_storeu_pd(psi8, _mm512_fmadd_pd(a0, cr_lo, _mm512_mul_pd(a0s, ci_lo)));
+    _mm512_storeu_pd(psi8 + 8, _mm512_fmadd_pd(a1, cr_hi, _mm512_mul_pd(a1s, ci_hi)));
+}
+
+static OPENQML_AVX512_TARGET void avx512_qaoa_cost_phase(
+    double *psi, const double *c_ptr, Py_ssize_t dim, double gamma
+)
+{
+    const __m512d vng = _mm512_set1_pd(-gamma);
+    Py_ssize_t n_vec = dim & ~((Py_ssize_t)7);
+    Py_ssize_t idx;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (dim >= 4096)
+#endif
+    for (idx = 0; idx < n_vec; idx += 8) {
+        __m512d ang = _mm512_mul_pd(vng, _mm512_loadu_pd(c_ptr + idx));
+        __m512d s8, c8;
+        avx512_sincos_pd(ang, &s8, &c8);
+        avx512_cphase_apply_8(psi + 2 * idx, c8, s8);
+    }
+    for (idx = n_vec; idx < dim; idx++) {
+        double ang = -gamma * c_ptr[idx];
+        double cr = cos(ang), ci = sin(ang);
+        double ar = psi[2 * idx], ai = psi[2 * idx + 1];
+        psi[2 * idx] = ar * cr - ai * ci;
+        psi[2 * idx + 1] = ar * ci + ai * cr;
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_qaoa_x_mixer(
+    double *psi, Py_ssize_t dim, int n_qubits, double cb, double sb
+)
+{
+    const __m512d vcb = _mm512_set1_pd(cb);
+    /* -i * sb * (r + i*im) = (+sb * im, -sb * r) => sw(z) * (+sb, -sb) */
+    const __m512d vsb = _mm512_set_pd(-sb, sb, -sb, sb, -sb, sb, -sb, sb);
+    const int q_l1 = (n_qubits < 10) ? n_qubits : 10;
+    const Py_ssize_t blk_dim = (Py_ssize_t)1 << q_l1;
+    const Py_ssize_t n_l1_blocks = dim / blk_dim;
+
+    /* Stage 1: L1-resident cache-blocked inner qubits q = 0 .. q_l1 - 1 */
+    Py_ssize_t b;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (dim >= 4096 && n_l1_blocks >= 4)
+#endif
+    for (b = 0; b < n_l1_blocks; b++) {
+        double *ptr = psi + 2 * b * blk_dim;
+        if (q_l1 >= 1 && blk_dim >= 4) {
+            for (Py_ssize_t i = 0; i < blk_dim; i += 4) {
+                __m512d v = _mm512_loadu_pd(ptr + 2 * i);
+                __m512d p = _mm512_shuffle_f64x2(v, v, 0xB1);
+                __m512d ps = _mm512_permute_pd(p, 0x55);
+                _mm512_storeu_pd(ptr + 2 * i, _mm512_fmadd_pd(v, vcb, _mm512_mul_pd(ps, vsb)));
+            }
+        } else if (q_l1 >= 1) {
+            for (Py_ssize_t i = 0; i < blk_dim; i += 2) {
+                double r0 = ptr[2 * i], im0 = ptr[2 * i + 1];
+                double r1 = ptr[2 * i + 2], im1 = ptr[2 * i + 3];
+                ptr[2 * i] = cb * r0 + sb * im1;
+                ptr[2 * i + 1] = cb * im0 - sb * r1;
+                ptr[2 * i + 2] = cb * r1 + sb * im0;
+                ptr[2 * i + 3] = cb * im1 - sb * r0;
+            }
+        }
+        if (q_l1 >= 2) {
+            for (Py_ssize_t i = 0; i < blk_dim; i += 4) {
+                __m512d v = _mm512_loadu_pd(ptr + 2 * i);
+                __m512d p = _mm512_shuffle_f64x2(v, v, 0x4E);
+                __m512d ps = _mm512_permute_pd(p, 0x55);
+                _mm512_storeu_pd(ptr + 2 * i, _mm512_fmadd_pd(v, vcb, _mm512_mul_pd(ps, vsb)));
+            }
+        }
+        for (int q = 2; q < q_l1; q++) {
+            Py_ssize_t stride = (Py_ssize_t)1 << q;
+            Py_ssize_t step = stride << 1;
+            for (Py_ssize_t i = 0; i < blk_dim; i += step) {
+                double *p0 = ptr + 2 * i;
+                double *p1 = p0 + 2 * stride;
+                for (Py_ssize_t j = 0; j < stride; j += 4) {
+                    __m512d v0 = _mm512_loadu_pd(p0 + 2 * j);
+                    __m512d v1 = _mm512_loadu_pd(p1 + 2 * j);
+                    __m512d s0 = _mm512_permute_pd(v0, 0x55);
+                    __m512d s1 = _mm512_permute_pd(v1, 0x55);
+                    _mm512_storeu_pd(p0 + 2 * j, _mm512_fmadd_pd(v0, vcb, _mm512_mul_pd(s1, vsb)));
+                    _mm512_storeu_pd(p1 + 2 * j, _mm512_fmadd_pd(v1, vcb, _mm512_mul_pd(s0, vsb)));
+                }
+            }
+        }
+    }
+
+    /* Stage 2: Outer qubits q = q_l1 .. n_qubits - 1 */
+    for (int q = q_l1; q < n_qubits; q++) {
+        Py_ssize_t stride = (Py_ssize_t)1 << q;
+        Py_ssize_t step = stride << 1;
+        Py_ssize_t num_blks = dim / step;
+        if (num_blks >= 4) {
+            Py_ssize_t blk;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if (dim >= 4096)
+#endif
+            for (blk = 0; blk < num_blks; blk++) {
+                double *p0 = psi + 2 * blk * step;
+                double *p1 = p0 + 2 * stride;
+                for (Py_ssize_t j = 0; j < stride; j += 4) {
+                    __m512d v0 = _mm512_loadu_pd(p0 + 2 * j);
+                    __m512d v1 = _mm512_loadu_pd(p1 + 2 * j);
+                    __m512d s0 = _mm512_permute_pd(v0, 0x55);
+                    __m512d s1 = _mm512_permute_pd(v1, 0x55);
+                    _mm512_storeu_pd(p0 + 2 * j, _mm512_fmadd_pd(v0, vcb, _mm512_mul_pd(s1, vsb)));
+                    _mm512_storeu_pd(p1 + 2 * j, _mm512_fmadd_pd(v1, vcb, _mm512_mul_pd(s0, vsb)));
+                }
+            }
+        } else {
+            for (Py_ssize_t blk = 0; blk < num_blks; blk++) {
+                double *p0 = psi + 2 * blk * step;
+                double *p1 = p0 + 2 * stride;
+                Py_ssize_t j;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if (stride >= 2048)
+#endif
+                for (j = 0; j < stride; j += 4) {
+                    __m512d v0 = _mm512_loadu_pd(p0 + 2 * j);
+                    __m512d v1 = _mm512_loadu_pd(p1 + 2 * j);
+                    __m512d s0 = _mm512_permute_pd(v0, 0x55);
+                    __m512d s1 = _mm512_permute_pd(v1, 0x55);
+                    _mm512_storeu_pd(p0 + 2 * j, _mm512_fmadd_pd(v0, vcb, _mm512_mul_pd(s1, vsb)));
+                    _mm512_storeu_pd(p1 + 2 * j, _mm512_fmadd_pd(v1, vcb, _mm512_mul_pd(s0, vsb)));
+                }
+            }
+        }
+    }
+}
+
+static OPENQML_AVX512_TARGET double avx512_qaoa_adjoint_x_uncompute(
+    double *psi, double *lam, Py_ssize_t dim, int n_qubits, double cb, double sb, int do_x_uncompute
+)
+{
+    const __m512d vcb = _mm512_set1_pd(cb);
+    /* Adjoint U_X^dag: (+i*sb)*(r + i*im) = (-sb*im, +sb*r) => sw(z) * (-sb, +sb) */
+    const __m512d vsb_adj = _mm512_set_pd(sb, -sb, sb, -sb, sb, -sb, sb, -sb);
+    /* Im(<lam|X|psi>) per lane pair: lr * pi_other - li * pr_other = dot(lam, sw(psi_other) * (+1, -1)) */
+    const __m512d sign_im = _mm512_set_pd(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+    double gb_total = 0.0;
+    const int q_l1 = (n_qubits < 9) ? n_qubits : 9; /* 512 complex * 2 vectors = 16 KB L1 */
+    const Py_ssize_t blk_dim = (Py_ssize_t)1 << q_l1;
+    const Py_ssize_t n_l1_blocks = dim / blk_dim;
+
+    /* Stage 1: L1-resident inner qubits q = 0 .. q_l1 - 1 */
+    Py_ssize_t b;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(+:gb_total) schedule(static) if (dim >= 4096 && n_l1_blocks >= 4)
+#endif
+    for (b = 0; b < n_l1_blocks; b++) {
+        double *pp = psi + 2 * b * blk_dim;
+        double *lp = lam + 2 * b * blk_dim;
+        __m512d vgb = _mm512_setzero_pd();
+        if (q_l1 >= 1 && blk_dim >= 4) {
+            for (Py_ssize_t i = 0; i < blk_dim; i += 4) {
+                __m512d vp = _mm512_loadu_pd(pp + 2 * i);
+                __m512d vl = _mm512_loadu_pd(lp + 2 * i);
+                __m512d pp_x = _mm512_shuffle_f64x2(vp, vp, 0xB1);
+                __m512d pp_xs = _mm512_permute_pd(pp_x, 0x55);
+                vgb = _mm512_fmadd_pd(vl, _mm512_mul_pd(pp_xs, sign_im), vgb);
+                if (do_x_uncompute) {
+                    __m512d lp_x = _mm512_shuffle_f64x2(vl, vl, 0xB1);
+                    __m512d lp_xs = _mm512_permute_pd(lp_x, 0x55);
+                    _mm512_storeu_pd(pp + 2 * i, _mm512_fmadd_pd(vp, vcb, _mm512_mul_pd(pp_xs, vsb_adj)));
+                    _mm512_storeu_pd(lp + 2 * i, _mm512_fmadd_pd(vl, vcb, _mm512_mul_pd(lp_xs, vsb_adj)));
+                }
+            }
+        } else if (q_l1 >= 1) {
+            for (Py_ssize_t i = 0; i < blk_dim; i += 2) {
+                double pr0 = pp[2 * i], pi0 = pp[2 * i + 1], pr1 = pp[2 * i + 2], pi1 = pp[2 * i + 3];
+                double lr0 = lp[2 * i], li0 = lp[2 * i + 1], lr1 = lp[2 * i + 2], li1 = lp[2 * i + 3];
+                gb_total += (lr0 * pi1 - li0 * pr1) + (lr1 * pi0 - li1 * pr0);
+                if (do_x_uncompute) {
+                    pp[2 * i] = cb * pr0 - sb * pi1; pp[2 * i + 1] = cb * pi0 + sb * pr1;
+                    pp[2 * i + 2] = cb * pr1 - sb * pi0; pp[2 * i + 3] = cb * pi1 + sb * pr0;
+                    lp[2 * i] = cb * lr0 - sb * li1; lp[2 * i + 1] = cb * li0 + sb * lr1;
+                    lp[2 * i + 2] = cb * lr1 - sb * li0; lp[2 * i + 3] = cb * li1 + sb * lr0;
+                }
+            }
+        }
+        if (q_l1 >= 2) {
+            for (Py_ssize_t i = 0; i < blk_dim; i += 4) {
+                __m512d vp = _mm512_loadu_pd(pp + 2 * i);
+                __m512d vl = _mm512_loadu_pd(lp + 2 * i);
+                __m512d pp_x = _mm512_shuffle_f64x2(vp, vp, 0x4E);
+                __m512d pp_xs = _mm512_permute_pd(pp_x, 0x55);
+                vgb = _mm512_fmadd_pd(vl, _mm512_mul_pd(pp_xs, sign_im), vgb);
+                if (do_x_uncompute) {
+                    __m512d lp_x = _mm512_shuffle_f64x2(vl, vl, 0x4E);
+                    __m512d lp_xs = _mm512_permute_pd(lp_x, 0x55);
+                    _mm512_storeu_pd(pp + 2 * i, _mm512_fmadd_pd(vp, vcb, _mm512_mul_pd(pp_xs, vsb_adj)));
+                    _mm512_storeu_pd(lp + 2 * i, _mm512_fmadd_pd(vl, vcb, _mm512_mul_pd(lp_xs, vsb_adj)));
+                }
+            }
+        }
+        for (int q = 2; q < q_l1; q++) {
+            Py_ssize_t stride = (Py_ssize_t)1 << q;
+            Py_ssize_t step = stride << 1;
+            for (Py_ssize_t i = 0; i < blk_dim; i += step) {
+                double *p0 = pp + 2 * i, *p1 = p0 + 2 * stride;
+                double *l0 = lp + 2 * i, *l1 = l0 + 2 * stride;
+                for (Py_ssize_t j = 0; j < stride; j += 4) {
+                    __m512d vp0 = _mm512_loadu_pd(p0 + 2 * j);
+                    __m512d vp1 = _mm512_loadu_pd(p1 + 2 * j);
+                    __m512d vl0 = _mm512_loadu_pd(l0 + 2 * j);
+                    __m512d vl1 = _mm512_loadu_pd(l1 + 2 * j);
+                    __m512d sp0 = _mm512_permute_pd(vp0, 0x55);
+                    __m512d sp1 = _mm512_permute_pd(vp1, 0x55);
+                    vgb = _mm512_fmadd_pd(vl0, _mm512_mul_pd(sp1, sign_im), vgb);
+                    vgb = _mm512_fmadd_pd(vl1, _mm512_mul_pd(sp0, sign_im), vgb);
+                    if (do_x_uncompute) {
+                        __m512d sl0 = _mm512_permute_pd(vl0, 0x55);
+                        __m512d sl1 = _mm512_permute_pd(vl1, 0x55);
+                        _mm512_storeu_pd(p0 + 2 * j, _mm512_fmadd_pd(vp0, vcb, _mm512_mul_pd(sp1, vsb_adj)));
+                        _mm512_storeu_pd(p1 + 2 * j, _mm512_fmadd_pd(vp1, vcb, _mm512_mul_pd(sp0, vsb_adj)));
+                        _mm512_storeu_pd(l0 + 2 * j, _mm512_fmadd_pd(vl0, vcb, _mm512_mul_pd(sl1, vsb_adj)));
+                        _mm512_storeu_pd(l1 + 2 * j, _mm512_fmadd_pd(vl1, vcb, _mm512_mul_pd(sl0, vsb_adj)));
+                    }
+                }
+            }
+        }
+        gb_total += _mm512_reduce_add_pd(vgb);
+    }
+
+    /* Stage 2: Outer qubits q = q_l1 .. n_qubits - 1 */
+    for (int q = q_l1; q < n_qubits; q++) {
+        Py_ssize_t stride = (Py_ssize_t)1 << q;
+        Py_ssize_t step = stride << 1;
+        Py_ssize_t num_blks = dim / step;
+        double gb_q = 0.0;
+        Py_ssize_t blk;
+#ifdef _OPENMP
+        #pragma omp parallel for reduction(+:gb_q) schedule(static) if (dim >= 4096 && num_blks >= 4)
+#endif
+        for (blk = 0; blk < num_blks; blk++) {
+            double *p0 = psi + 2 * blk * step, *p1 = p0 + 2 * stride;
+            double *l0 = lam + 2 * blk * step, *l1 = l0 + 2 * stride;
+            __m512d vgb = _mm512_setzero_pd();
+            for (Py_ssize_t j = 0; j < stride; j += 4) {
+                __m512d vp0 = _mm512_loadu_pd(p0 + 2 * j);
+                __m512d vp1 = _mm512_loadu_pd(p1 + 2 * j);
+                __m512d vl0 = _mm512_loadu_pd(l0 + 2 * j);
+                __m512d vl1 = _mm512_loadu_pd(l1 + 2 * j);
+                __m512d sp0 = _mm512_permute_pd(vp0, 0x55);
+                __m512d sp1 = _mm512_permute_pd(vp1, 0x55);
+                vgb = _mm512_fmadd_pd(vl0, _mm512_mul_pd(sp1, sign_im), vgb);
+                vgb = _mm512_fmadd_pd(vl1, _mm512_mul_pd(sp0, sign_im), vgb);
+                if (do_x_uncompute) {
+                    __m512d sl0 = _mm512_permute_pd(vl0, 0x55);
+                    __m512d sl1 = _mm512_permute_pd(vl1, 0x55);
+                    _mm512_storeu_pd(p0 + 2 * j, _mm512_fmadd_pd(vp0, vcb, _mm512_mul_pd(sp1, vsb_adj)));
+                    _mm512_storeu_pd(p1 + 2 * j, _mm512_fmadd_pd(vp1, vcb, _mm512_mul_pd(sp0, vsb_adj)));
+                    _mm512_storeu_pd(l0 + 2 * j, _mm512_fmadd_pd(vl0, vcb, _mm512_mul_pd(sl1, vsb_adj)));
+                    _mm512_storeu_pd(l1 + 2 * j, _mm512_fmadd_pd(vl1, vcb, _mm512_mul_pd(sl0, vsb_adj)));
+                }
+            }
+            gb_q += _mm512_reduce_add_pd(vgb);
+        }
+        gb_total += gb_q;
+    }
+    return gb_total;
+}
+
+static OPENQML_AVX512_TARGET double avx512_qaoa_adjoint_c_uncompute(
+    double *psi, double *lam, const double *c_ptr, Py_ssize_t dim, double gamma, int do_c_uncompute
+)
+{
+    const __m512d vg = _mm512_set1_pd(gamma);
+    const __m512i dup_lo = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+    const __m512i dup_hi = _mm512_setr_epi64(4, 4, 5, 5, 6, 6, 7, 7);
+    const __m512d sign_im = _mm512_set_pd(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+    Py_ssize_t n_vec = dim & ~((Py_ssize_t)7);
+    double gg_sum = 0.0;
+    Py_ssize_t idx;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(+:gg_sum) schedule(static) if (dim >= 4096)
+#endif
+    for (idx = 0; idx < n_vec; idx += 8) {
+        __m512d vc8 = _mm512_loadu_pd(c_ptr + idx);
+        __m512d vc_lo = _mm512_permutexvar_pd(dup_lo, vc8);
+        __m512d vc_hi = _mm512_permutexvar_pd(dup_hi, vc8);
+        __m512d p0 = _mm512_loadu_pd(psi + 2 * idx);
+        __m512d p1 = _mm512_loadu_pd(psi + 2 * idx + 8);
+        __m512d l0 = _mm512_loadu_pd(lam + 2 * idx);
+        __m512d l1 = _mm512_loadu_pd(lam + 2 * idx + 8);
+        __m512d p0s = _mm512_permute_pd(p0, 0x55);
+        __m512d p1s = _mm512_permute_pd(p1, 0x55);
+        __m512d vgg = _mm512_mul_pd(vc_lo, _mm512_mul_pd(l0, _mm512_mul_pd(p0s, sign_im)));
+        vgg = _mm512_fmadd_pd(vc_hi, _mm512_mul_pd(l1, _mm512_mul_pd(p1s, sign_im)), vgg);
+        gg_sum += _mm512_reduce_add_pd(vgg);
+        if (do_c_uncompute) {
+            __m512d ang = _mm512_mul_pd(vg, vc8);
+            __m512d s8, c8;
+            avx512_sincos_pd(ang, &s8, &c8);
+            avx512_cphase_apply_8(psi + 2 * idx, c8, s8);
+            avx512_cphase_apply_8(lam + 2 * idx, c8, s8);
+        }
+    }
+    for (idx = n_vec; idx < dim; idx++) {
+        double c = c_ptr[idx];
+        double pr = psi[2 * idx], pi = psi[2 * idx + 1];
+        double lr = lam[2 * idx], li = lam[2 * idx + 1];
+        gg_sum += c * (lr * pi - li * pr);
+        if (do_c_uncompute) {
+            double ang = gamma * c;
+            double cr = cos(ang), ci = sin(ang);
+            psi[2 * idx] = pr * cr - pi * ci; psi[2 * idx + 1] = pr * ci + pi * cr;
+            lam[2 * idx] = lr * cr - li * ci; lam[2 * idx + 1] = lr * ci + li * cr;
+        }
+    }
+    return gg_sum;
+}
+#endif
 
 static PyObject *qaoa_ising_layer_batch(PyObject *self, PyObject *args)
 {
@@ -8981,6 +11207,11 @@ static PyObject *qaoa_ising_layer_batch(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "State/cost dimension must be a power of 2 and len(gammas) == len(betas).");
         goto cleanup;
     }
+    if (!finite_buffer(&state) || !finite_double_buffer(&cost) ||
+        !finite_double_buffer(&gammas) || !finite_double_buffer(&betas)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in qaoa_ising_layer_batch.");
+        goto cleanup;
+    }
     int n_qubits = 0;
     for (Py_ssize_t tmp = dim; tmp > 1; tmp >>= 1) {
         n_qubits++;
@@ -8993,50 +11224,66 @@ static PyObject *qaoa_ising_layer_batch(PyObject *self, PyObject *args)
     double exp_energy = 0.0;
 
     Py_BEGIN_ALLOW_THREADS
+#if OPENQML_CAN_AVX512_RUNTIME
+    const int use_avx512 = _openqml_has_avx512() &&
+        (((uintptr_t)psi & 7u) == 0u) && (((uintptr_t)c_ptr & 7u) == 0u);
+#endif
     for (Py_ssize_t layer = 0; layer < p_layers; layer++) {
         double gamma = g_ptr[layer];
         double beta = b_ptr[layer];
         /* 1. Fused diagonal cost phase U_C(gamma) = exp(-i * gamma * C(z)) */
         if (gamma != 0.0) {
-            Py_ssize_t idx;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if (dim >= 4096)
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (use_avx512 && dim >= 8) {
+                avx512_qaoa_cost_phase(psi, c_ptr, dim, gamma);
+            } else
 #endif
-            for (idx = 0; idx < dim; idx++) {
-                double ang = -gamma * c_ptr[idx];
-                double cr = cos(ang);
-                double ci = sin(ang);
-                double ar = psi[2 * idx];
-                double ai = psi[2 * idx + 1];
-                psi[2 * idx] = ar * cr - ai * ci;
-                psi[2 * idx + 1] = ar * ci + ai * cr;
+            {
+                Py_ssize_t idx;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if (dim >= 4096)
+#endif
+                for (idx = 0; idx < dim; idx++) {
+                    double ang = -gamma * c_ptr[idx];
+                    double cr = cos(ang);
+                    double ci = sin(ang);
+                    double ar = psi[2 * idx];
+                    double ai = psi[2 * idx + 1];
+                    psi[2 * idx] = ar * cr - ai * ci;
+                    psi[2 * idx + 1] = ar * ci + ai * cr;
+                }
             }
         }
         /* 2. Fused n-qubit transverse-field X-mixer prod_j exp(-i * beta * X_j) */
         if (beta != 0.0) {
             double cb = cos(beta);
             double sb = sin(beta); /* -i * sin(beta) off-diagonal */
-            for (int q = 0; q < n_qubits; q++) {
-                Py_ssize_t stride = (Py_ssize_t)1 << q;
-                Py_ssize_t mask = stride - 1;
-                Py_ssize_t num_pairs = dim >> 1;
-                Py_ssize_t pair;
-#ifdef _OPENMP
-                #pragma omp parallel for schedule(static) if (num_pairs >= 2048)
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (use_avx512 && dim >= 4) {
+                avx512_qaoa_x_mixer(psi, dim, n_qubits, cb, sb);
+            } else
 #endif
-                for (pair = 0; pair < num_pairs; pair++) {
-                    Py_ssize_t blk = pair >> q;
-                    Py_ssize_t off = pair & mask;
-                    Py_ssize_t i0 = (blk << (q + 1)) | off;
-                    Py_ssize_t i1 = i0 + stride;
-                    double r0 = psi[2 * i0], im0 = psi[2 * i0 + 1];
-                    double r1 = psi[2 * i1], im1 = psi[2 * i1 + 1];
-                    /* [cb, -i*sb; -i*sb, cb] @ [z0, z1] */
-                    /* -i * sb * (r + i*im) = sb * im - i * sb * r */
-                    psi[2 * i0]     = cb * r0 + sb * im1;
-                    psi[2 * i0 + 1] = cb * im0 - sb * r1;
-                    psi[2 * i1]     = cb * r1 + sb * im0;
-                    psi[2 * i1 + 1] = cb * im1 - sb * r0;
+            {
+                for (int q = 0; q < n_qubits; q++) {
+                    Py_ssize_t stride = (Py_ssize_t)1 << q;
+                    Py_ssize_t mask = stride - 1;
+                    Py_ssize_t num_pairs = dim >> 1;
+                    Py_ssize_t pair;
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static) if (num_pairs >= 2048)
+#endif
+                    for (pair = 0; pair < num_pairs; pair++) {
+                        Py_ssize_t blk = pair >> q;
+                        Py_ssize_t off = pair & mask;
+                        Py_ssize_t i0 = (blk << (q + 1)) | off;
+                        Py_ssize_t i1 = i0 + stride;
+                        double r0 = psi[2 * i0], im0 = psi[2 * i0 + 1];
+                        double r1 = psi[2 * i1], im1 = psi[2 * i1 + 1];
+                        psi[2 * i0]     = cb * r0 + sb * im1;
+                        psi[2 * i0 + 1] = cb * im0 - sb * r1;
+                        psi[2 * i1]     = cb * r1 + sb * im0;
+                        psi[2 * i1 + 1] = cb * im1 - sb * r0;
+                    }
                 }
             }
         }
@@ -9110,6 +11357,11 @@ static PyObject *qaoa_ising_adjoint_grad(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Dimension mismatch in qaoa_ising_adjoint_grad.");
         goto cleanup;
     }
+    if (!finite_buffer(&state) || !finite_double_buffer(&cost) ||
+        !finite_double_buffer(&gammas) || !finite_double_buffer(&betas)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in qaoa_ising_adjoint_grad.");
+        goto cleanup;
+    }
     int n_qubits = 0;
     for (Py_ssize_t tmp = dim; tmp > 1; tmp >>= 1) {
         n_qubits++;
@@ -9132,47 +11384,65 @@ static PyObject *qaoa_ising_adjoint_grad(PyObject *self, PyObject *args)
     double exp_energy = 0.0;
 
     Py_BEGIN_ALLOW_THREADS
+#if OPENQML_CAN_AVX512_RUNTIME
+    const int use_avx512 = _openqml_has_avx512() &&
+        (((uintptr_t)c_ptr & 7u) == 0u);
+#endif
     /* 1. Forward pass: |psi_p> = prod_l U_X(beta_l) U_C(gamma_l) |psi_0> */
     for (Py_ssize_t layer = 0; layer < p_layers; layer++) {
         double gamma = g_ptr[layer];
         double beta = b_ptr[layer];
         if (gamma != 0.0) {
-            Py_ssize_t idx;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if (dim >= 4096)
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (use_avx512 && dim >= 8) {
+                avx512_qaoa_cost_phase(psi, c_ptr, dim, gamma);
+            } else
 #endif
-            for (idx = 0; idx < dim; idx++) {
-                double ang = -gamma * c_ptr[idx];
-                double cr = cos(ang);
-                double ci = sin(ang);
-                double ar = psi[2 * idx];
-                double ai = psi[2 * idx + 1];
-                psi[2 * idx]     = ar * cr - ai * ci;
-                psi[2 * idx + 1] = ar * ci + ai * cr;
+            {
+                Py_ssize_t idx;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if (dim >= 4096)
+#endif
+                for (idx = 0; idx < dim; idx++) {
+                    double ang = -gamma * c_ptr[idx];
+                    double cr = cos(ang);
+                    double ci = sin(ang);
+                    double ar = psi[2 * idx];
+                    double ai = psi[2 * idx + 1];
+                    psi[2 * idx]     = ar * cr - ai * ci;
+                    psi[2 * idx + 1] = ar * ci + ai * cr;
+                }
             }
         }
         if (beta != 0.0) {
             double cb = cos(beta);
             double sb = sin(beta);
-            for (int q = 0; q < n_qubits; q++) {
-                Py_ssize_t stride = (Py_ssize_t)1 << q;
-                Py_ssize_t mask = stride - 1;
-                Py_ssize_t num_pairs = dim >> 1;
-                Py_ssize_t pair;
-#ifdef _OPENMP
-                #pragma omp parallel for schedule(static) if (num_pairs >= 2048)
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (use_avx512 && dim >= 4) {
+                avx512_qaoa_x_mixer(psi, dim, n_qubits, cb, sb);
+            } else
 #endif
-                for (pair = 0; pair < num_pairs; pair++) {
-                    Py_ssize_t blk = pair >> q;
-                    Py_ssize_t off = pair & mask;
-                    Py_ssize_t i0 = (blk << (q + 1)) | off;
-                    Py_ssize_t i1 = i0 + stride;
-                    double r0 = psi[2 * i0], im0 = psi[2 * i0 + 1];
-                    double r1 = psi[2 * i1], im1 = psi[2 * i1 + 1];
-                    psi[2 * i0]     = cb * r0 + sb * im1;
-                    psi[2 * i0 + 1] = cb * im0 - sb * r1;
-                    psi[2 * i1]     = cb * r1 + sb * im0;
-                    psi[2 * i1 + 1] = cb * im1 - sb * r0;
+            {
+                for (int q = 0; q < n_qubits; q++) {
+                    Py_ssize_t stride = (Py_ssize_t)1 << q;
+                    Py_ssize_t mask = stride - 1;
+                    Py_ssize_t num_pairs = dim >> 1;
+                    Py_ssize_t pair;
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static) if (num_pairs >= 2048)
+#endif
+                    for (pair = 0; pair < num_pairs; pair++) {
+                        Py_ssize_t blk = pair >> q;
+                        Py_ssize_t off = pair & mask;
+                        Py_ssize_t i0 = (blk << (q + 1)) | off;
+                        Py_ssize_t i1 = i0 + stride;
+                        double r0 = psi[2 * i0], im0 = psi[2 * i0 + 1];
+                        double r1 = psi[2 * i1], im1 = psi[2 * i1 + 1];
+                        psi[2 * i0]     = cb * r0 + sb * im1;
+                        psi[2 * i0 + 1] = cb * im0 - sb * r1;
+                        psi[2 * i1]     = cb * r1 + sb * im0;
+                        psi[2 * i1 + 1] = cb * im1 - sb * r0;
+                    }
                 }
             }
         }
@@ -9206,43 +11476,59 @@ static PyObject *qaoa_ising_adjoint_grad(PyObject *self, PyObject *args)
         double cb = cos(beta);
         double sb = sin(beta);
         int do_x_uncompute = (beta != 0.0);
-        for (int q = 0; q < n_qubits; q++) {
-            Py_ssize_t stride = (Py_ssize_t)1 << q;
-            Py_ssize_t mask = stride - 1;
-            Py_ssize_t num_pairs = dim >> 1;
-            double gb_q = 0.0;
-            Py_ssize_t pair;
-#ifdef _OPENMP
-            #pragma omp parallel for reduction(+:gb_q) schedule(static) if (num_pairs >= 2048)
+#if OPENQML_CAN_AVX512_RUNTIME
+        if (use_avx512 && dim >= 4) {
+            gb_total = avx512_qaoa_adjoint_x_uncompute(
+                psi, lam, dim, n_qubits, cb, sb, do_x_uncompute
+            );
+        } else
 #endif
-            for (pair = 0; pair < num_pairs; pair++) {
-                Py_ssize_t blk = pair >> q;
-                Py_ssize_t off = pair & mask;
-                Py_ssize_t i0 = (blk << (q + 1)) | off;
-                Py_ssize_t i1 = i0 + stride;
-                double pr0 = psi[2 * i0], pi0 = psi[2 * i0 + 1];
-                double pr1 = psi[2 * i1], pi1 = psi[2 * i1 + 1];
-                double lr0 = lam[2 * i0], li0 = lam[2 * i0 + 1];
-                double lr1 = lam[2 * i1], li1 = lam[2 * i1 + 1];
-                gb_q += (lr0 * pi1 - li0 * pr1) + (lr1 * pi0 - li1 * pr0);
-                if (do_x_uncompute) {
-                    psi[2 * i0]     = cb * pr0 - sb * pi1;
-                    psi[2 * i0 + 1] = cb * pi0 + sb * pr1;
-                    psi[2 * i1]     = cb * pr1 - sb * pi0;
-                    psi[2 * i1 + 1] = cb * pi1 + sb * pr0;
-                    lam[2 * i0]     = cb * lr0 - sb * li1;
-                    lam[2 * i0 + 1] = cb * li0 + sb * lr1;
-                    lam[2 * i1]     = cb * lr1 - sb * li0;
-                    lam[2 * i1 + 1] = cb * li1 + sb * lr0;
+        {
+            for (int q = 0; q < n_qubits; q++) {
+                Py_ssize_t stride = (Py_ssize_t)1 << q;
+                Py_ssize_t mask = stride - 1;
+                Py_ssize_t num_pairs = dim >> 1;
+                double gb_q = 0.0;
+                Py_ssize_t pair;
+#ifdef _OPENMP
+                #pragma omp parallel for reduction(+:gb_q) schedule(static) if (num_pairs >= 2048)
+#endif
+                for (pair = 0; pair < num_pairs; pair++) {
+                    Py_ssize_t blk = pair >> q;
+                    Py_ssize_t off = pair & mask;
+                    Py_ssize_t i0 = (blk << (q + 1)) | off;
+                    Py_ssize_t i1 = i0 + stride;
+                    double pr0 = psi[2 * i0], pi0 = psi[2 * i0 + 1];
+                    double pr1 = psi[2 * i1], pi1 = psi[2 * i1 + 1];
+                    double lr0 = lam[2 * i0], li0 = lam[2 * i0 + 1];
+                    double lr1 = lam[2 * i1], li1 = lam[2 * i1 + 1];
+                    gb_q += (lr0 * pi1 - li0 * pr1) + (lr1 * pi0 - li1 * pr0);
+                    if (do_x_uncompute) {
+                        psi[2 * i0]     = cb * pr0 - sb * pi1;
+                        psi[2 * i0 + 1] = cb * pi0 + sb * pr1;
+                        psi[2 * i1]     = cb * pr1 - sb * pi0;
+                        psi[2 * i1 + 1] = cb * pi1 + sb * pr0;
+                        lam[2 * i0]     = cb * lr0 - sb * li1;
+                        lam[2 * i0 + 1] = cb * li0 + sb * lr1;
+                        lam[2 * i1]     = cb * lr1 - sb * li0;
+                        lam[2 * i1 + 1] = cb * li1 + sb * lr0;
+                    }
                 }
+                gb_total += gb_q;
             }
-            gb_total += gb_q;
         }
         gb_ptr[layer] = 2.0 * gb_total;
 
         /* 3b. dE/d(gamma_l) = 2 * Im(<lam|C|psi>) fused with U_C^dagger(gamma_l) */
         double gg_sum = 0.0;
         int do_c_uncompute = (gamma != 0.0 && layer > 0);
+#if OPENQML_CAN_AVX512_RUNTIME
+        if (use_avx512 && dim >= 8) {
+            gg_sum = avx512_qaoa_adjoint_c_uncompute(
+                psi, lam, c_ptr, dim, gamma, do_c_uncompute
+            );
+        } else
+#endif
         {
             Py_ssize_t idx;
 #ifdef _OPENMP
@@ -9307,7 +11593,8 @@ static PyObject *mps_mpo_heff_matvec(PyObject *self, PyObject *args)
         !is_complex128(&r_buf) || !is_complex128(&theta_buf) || !is_complex128(&out_buf) ||
         l_buf.ndim != 3 || w1_buf.ndim != 4 || w2_buf.ndim != 4 ||
         r_buf.ndim != 3 || theta_buf.ndim != 4 || out_buf.ndim != 4 ||
-        overlap(&out_buf, &theta_buf) || overlap(&out_buf, &l_buf) || overlap(&out_buf, &r_buf)) {
+        overlap(&out_buf, &theta_buf) || overlap(&out_buf, &l_buf) || overlap(&out_buf, &r_buf) ||
+        overlap(&out_buf, &w1_buf) || overlap(&out_buf, &w2_buf)) {
         PyErr_SetString(PyExc_ValueError, "Invalid or overlapping buffers for mps_mpo_heff_matvec.");
         goto cleanup;
     }
@@ -9330,12 +11617,37 @@ static PyObject *mps_mpo_heff_matvec(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Shape mismatch in mps_mpo_heff_matvec.");
         goto cleanup;
     }
+    if (!finite_buffer(&l_buf) || !finite_buffer(&w1_buf) || !finite_buffer(&w2_buf) ||
+        !finite_buffer(&r_buf) || !finite_buffer(&theta_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in mps_mpo_heff_matvec.");
+        goto cleanup;
+    }
 
-    Py_ssize_t s1 = d1 * d2 * chi_r;
+    if (chi_l <= 0 || w_l <= 0 || w_m <= 0 || w_r <= 0 || d1 <= 0 || d2 <= 0 || chi_r <= 0) {
+        PyErr_SetString(PyExc_ValueError, "All tensor dimensions in mps_mpo_heff_matvec must be positive.");
+        goto cleanup;
+    }
+    const size_t max_c128 = SIZE_MAX / (2u * sizeof(double));
+    if ((size_t)d2 > max_c128 / (size_t)chi_r ||
+        (size_t)d1 > max_c128 / ((size_t)d2 * (size_t)chi_r)) {
+        PyErr_SetString(PyExc_OverflowError, "Intermediate tensor size overflow in mps_mpo_heff_matvec.");
+        goto cleanup;
+    }
     Py_ssize_t s2 = d2 * chi_r;
-    size_t sz1 = (size_t)(chi_l * w_l * s1) * 2u * sizeof(double);
-    size_t sz2 = (size_t)(chi_l * d1 * w_m * s2) * 2u * sizeof(double);
-    size_t sz3 = (size_t)(chi_l * d1 * d2 * w_r * chi_r) * 2u * sizeof(double);
+    Py_ssize_t s1 = d1 * s2;
+    if ((size_t)chi_l > max_c128 / (size_t)w_l ||
+        (size_t)chi_l * (size_t)w_l > max_c128 / (size_t)s1 ||
+        (size_t)chi_l > max_c128 / (size_t)d1 ||
+        (size_t)chi_l * (size_t)d1 > max_c128 / (size_t)w_m ||
+        (size_t)chi_l * (size_t)d1 * (size_t)w_m > max_c128 / (size_t)s2 ||
+        (size_t)chi_l * (size_t)d1 > max_c128 / (size_t)w_r ||
+        (size_t)chi_l * (size_t)d1 * (size_t)w_r > max_c128 / (size_t)s2) {
+        PyErr_SetString(PyExc_OverflowError, "Intermediate tensor size overflow in mps_mpo_heff_matvec.");
+        goto cleanup;
+    }
+    size_t sz1 = (size_t)chi_l * (size_t)w_l * (size_t)s1 * 2u * sizeof(double);
+    size_t sz2 = (size_t)chi_l * (size_t)d1 * (size_t)w_m * (size_t)s2 * 2u * sizeof(double);
+    size_t sz3 = (size_t)chi_l * (size_t)d1 * (size_t)w_r * (size_t)s2 * 2u * sizeof(double);
     t1 = (double *)malloc(sz1);
     t2 = (double *)malloc(sz2);
     t3 = (double *)malloc(sz3);
@@ -9573,6 +11885,10 @@ static PyObject *clifford_measure_tableau_z(PyObject *self, PyObject *args)
         goto cleanup;
     }
 
+    if (n_qubits <= 0 || n_qubits > (PY_SSIZE_T_MAX - 63) / 2) {
+        PyErr_SetString(PyExc_ValueError, "Invalid or overflowing n_qubits in clifford_measure_tableau_z.");
+        goto cleanup;
+    }
     Py_ssize_t n_rows = 2 * n_qubits;
     Py_ssize_t n_words = (n_qubits + 63) / 64;
     Py_ssize_t n_gates = g_buf.shape[0];
@@ -9587,7 +11903,12 @@ static PyObject *clifford_measure_tableau_z(PyObject *self, PyObject *args)
         }
     }
 
-    x_tab = (uint64_t *)calloc((size_t)(n_rows * n_words), sizeof(uint64_t));
+    if (n_rows <= 0 || n_words <= 0 ||
+        (size_t)n_rows > SIZE_MAX / (size_t)n_words / sizeof(uint64_t)) {
+        PyErr_SetString(PyExc_ValueError, "Tableau allocation size overflow in clifford_measure_tableau_z.");
+        goto cleanup;
+    }
+    x_tab = (uint64_t *)calloc((size_t)n_rows * (size_t)n_words, sizeof(uint64_t));
     z_tab = (uint64_t *)calloc((size_t)(n_rows * n_words), sizeof(uint64_t));
     r_tab = (uint8_t *)calloc((size_t)n_rows, sizeof(uint8_t));
     acc_x = (uint64_t *)calloc((size_t)n_words, sizeof(uint64_t));
@@ -9800,6 +12121,71 @@ cleanup:
  * quantum-inspired Kerr-oscillator trajectories on an arbitrary-N-spin Ising Hamiltonian
  * E(s) = -0.5 * s^T J s - h^T s in one GIL-free OpenMP C99 call.
  */
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_dsb_step_4(
+    const double *J, const double *H,
+    double *x0, double *y0, const double *s0,
+    double *x1, double *y1, const double *s1,
+    double *x2, double *y2, const double *s2,
+    double *x3, double *y3, const double *s3,
+    Py_ssize_t n, double dt, double a0, double c0, double detune
+)
+{
+    for (Py_ssize_t i = 0; i < n; i++) {
+        const double *jr = J + i * n;
+        __m512d a_0 = _mm512_setzero_pd();
+        __m512d a_1 = _mm512_setzero_pd();
+        __m512d a_2 = _mm512_setzero_pd();
+        __m512d a_3 = _mm512_setzero_pd();
+        Py_ssize_t j = 0;
+        for (; j + 8 <= n; j += 8) {
+            __m512d vj = _mm512_loadu_pd(jr + j);
+            a_0 = _mm512_fmadd_pd(vj, _mm512_loadu_pd(s0 + j), a_0);
+            a_1 = _mm512_fmadd_pd(vj, _mm512_loadu_pd(s1 + j), a_1);
+            a_2 = _mm512_fmadd_pd(vj, _mm512_loadu_pd(s2 + j), a_2);
+            a_3 = _mm512_fmadd_pd(vj, _mm512_loadu_pd(s3 + j), a_3);
+        }
+        double f0 = H[i] + _mm512_reduce_add_pd(a_0);
+        double f1 = H[i] + _mm512_reduce_add_pd(a_1);
+        double f2 = H[i] + _mm512_reduce_add_pd(a_2);
+        double f3 = H[i] + _mm512_reduce_add_pd(a_3);
+        for (; j < n; j++) {
+            double jv = jr[j];
+            f0 += jv * s0[j];
+            f1 += jv * s1[j];
+            f2 += jv * s2[j];
+            f3 += jv * s3[j];
+        }
+        double *xs[4] = {x0, x1, x2, x3};
+        double *ys[4] = {y0, y1, y2, y3};
+        double fs[4] = {f0, f1, f2, f3};
+        for (int t = 0; t < 4; t++) {
+            double yi = ys[t][i] + dt * (-detune * xs[t][i] + c0 * fs[t]);
+            double xi = xs[t][i] + dt * a0 * yi;
+            if (xi > 1.0) { xi = 1.0; yi = 0.0; }
+            else if (xi < -1.0) { xi = -1.0; yi = 0.0; }
+            xs[t][i] = xi;
+            ys[t][i] = yi;
+        }
+    }
+}
+
+static OPENQML_AVX512_TARGET double avx512_dot_f64(const double *a, const double *b, Py_ssize_t n)
+{
+    __m512d acc = _mm512_setzero_pd();
+    Py_ssize_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        acc = _mm512_fmadd_pd(_mm512_loadu_pd(a + j), _mm512_loadu_pd(b + j), acc);
+    }
+    double sum = _mm512_reduce_add_pd(acc);
+    for (; j < n; j++) {
+        sum += a[j] * b[j];
+    }
+    return sum;
+}
+#endif
+
 static PyObject *simulated_bifurcation_ising_batch(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -9844,19 +12230,28 @@ static PyObject *simulated_bifurcation_ising_batch(PyObject *self, PyObject *arg
     }
     Py_ssize_t n = j_buf.shape[0];
     Py_ssize_t b_cnt = x_buf.shape[0];
-    if (j_buf.shape[1] != n || h_buf.shape[0] != n ||
+    if (n <= 0 || b_cnt <= 0 || j_buf.shape[1] != n || h_buf.shape[0] != n ||
         x_buf.shape[1] != n || y_buf.shape[0] != b_cnt || y_buf.shape[1] != n ||
         spins_buf.shape[0] != b_cnt || spins_buf.shape[1] != n || en_buf.shape[0] != b_cnt) {
         PyErr_SetString(PyExc_ValueError, "Shape mismatch in simulated_bifurcation_ising_batch.");
         goto cleanup;
     }
+    if ((size_t)b_cnt > SIZE_MAX / sizeof(double) / (size_t)n) {
+        PyErr_SetString(PyExc_OverflowError, "Allocation size overflow in simulated_bifurcation_ising_batch.");
+        goto cleanup;
+    }
 
-    sgn_all = (double *)malloc((size_t)(b_cnt * n) * sizeof(double));
+    sgn_all = (double *)malloc((size_t)b_cnt * (size_t)n * sizeof(double));
     if (!sgn_all) {
         PyErr_NoMemory();
         goto cleanup;
     }
 
+    if (!finite_double_buffer(&j_buf) || !finite_double_buffer(&h_buf) ||
+        !finite_double_buffer(&x_buf) || !finite_double_buffer(&y_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in simulated_bifurcation_ising_batch.");
+        goto cleanup;
+    }
     const double *J = (const double *)j_buf.buf;
     const double *H = (const double *)h_buf.buf;
     double *X = (double *)x_buf.buf;
@@ -9867,60 +12262,103 @@ static PyObject *simulated_bifurcation_ising_batch(PyObject *self, PyObject *arg
 
     Py_BEGIN_ALLOW_THREADS
     {
-        Py_ssize_t b;
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (b_cnt >= 2)
+#if OPENQML_CAN_AVX512_RUNTIME
+        const int use_avx512 = _openqml_has_avx512() && (n >= 8);
+#else
+        const int use_avx512 = 0;
 #endif
-        for (b = 0; b < b_cnt; b++) {
-            double *xb = X + b * n;
-            double *yb = Y + b * n;
-            double *sb = sgn_all + b * n;
-            int8_t *spb = SP + b * n;
-
-            for (Py_ssize_t step = 0; step < n_steps; step++) {
-                double ak = a0 * ((double)step * inv_steps);
-                double detune = a0 - ak;
-                for (Py_ssize_t i = 0; i < n; i++) {
-                    sb[i] = (xb[i] >= 0.0) ? 1.0 : -1.0;
+        const Py_ssize_t n_groups = (b_cnt + 3) / 4;
+        Py_ssize_t grp;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (n_groups >= 2)
+#endif
+        for (grp = 0; grp < n_groups; grp++) {
+            Py_ssize_t b0 = grp * 4;
+            Py_ssize_t b1 = (b0 + 4 <= b_cnt) ? (b0 + 4) : b_cnt;
+#if OPENQML_CAN_AVX512_RUNTIME
+            if (use_avx512 && (b1 - b0 == 4)) {
+                double *x0 = X + (b0 + 0) * n, *y0 = Y + (b0 + 0) * n, *s0 = sgn_all + (b0 + 0) * n;
+                double *x1 = X + (b0 + 1) * n, *y1 = Y + (b0 + 1) * n, *s1 = sgn_all + (b0 + 1) * n;
+                double *x2 = X + (b0 + 2) * n, *y2 = Y + (b0 + 2) * n, *s2 = sgn_all + (b0 + 2) * n;
+                double *x3 = X + (b0 + 3) * n, *y3 = Y + (b0 + 3) * n, *s3 = sgn_all + (b0 + 3) * n;
+                for (Py_ssize_t step = 0; step < n_steps; step++) {
+                    double ak = a0 * ((double)step * inv_steps);
+                    double detune = a0 - ak;
+                    for (Py_ssize_t i = 0; i < n; i++) {
+                        s0[i] = (x0[i] >= 0.0) ? 1.0 : -1.0;
+                        s1[i] = (x1[i] >= 0.0) ? 1.0 : -1.0;
+                        s2[i] = (x2[i] >= 0.0) ? 1.0 : -1.0;
+                        s3[i] = (x3[i] >= 0.0) ? 1.0 : -1.0;
+                    }
+                    avx512_dsb_step_4(J, H, x0, y0, s0, x1, y1, s1, x2, y2, s2, x3, y3, s3, n, dt, a0, c0, detune);
                 }
-                for (Py_ssize_t i = 0; i < n; i++) {
-                    const double *j_row = J + i * n;
-                    double field = H[i];
-                    for (Py_ssize_t j = 0; j < n; j++) {
-                        field += j_row[j] * sb[j];
+            } else
+#endif
+            {
+                for (Py_ssize_t b = b0; b < b1; b++) {
+                    double *xb = X + b * n;
+                    double *yb = Y + b * n;
+                    double *sb = sgn_all + b * n;
+                    for (Py_ssize_t step = 0; step < n_steps; step++) {
+                        double ak = a0 * ((double)step * inv_steps);
+                        double detune = a0 - ak;
+                        for (Py_ssize_t i = 0; i < n; i++) {
+                            sb[i] = (xb[i] >= 0.0) ? 1.0 : -1.0;
+                        }
+                        for (Py_ssize_t i = 0; i < n; i++) {
+                            const double *j_row = J + i * n;
+                            double field = H[i];
+#if OPENQML_CAN_AVX512_RUNTIME
+                            if (use_avx512) {
+                                field += avx512_dot_f64(j_row, sb, n);
+                            } else
+#endif
+                            {
+                                for (Py_ssize_t j = 0; j < n; j++) {
+                                    field += j_row[j] * sb[j];
+                                }
+                            }
+                            double yi = yb[i] + dt * (-detune * xb[i] + c0 * field);
+                            double xi = xb[i] + dt * a0 * yi;
+                            if (xi > 1.0) { xi = 1.0; yi = 0.0; }
+                            else if (xi < -1.0) { xi = -1.0; yi = 0.0; }
+                            xb[i] = xi;
+                            yb[i] = yi;
+                        }
                     }
-                    double yi = yb[i] + dt * (-detune * xb[i] + c0 * field);
-                    double xi = xb[i] + dt * a0 * yi;
-                    if (xi > 1.0) {
-                        xi = 1.0;
-                        yi = 0.0;
-                    } else if (xi < -1.0) {
-                        xi = -1.0;
-                        yi = 0.0;
-                    }
-                    xb[i] = xi;
-                    yb[i] = yi;
                 }
             }
 
             /* Final discrete spin readout and exact Ising energy E = -0.5 s^T J s - h^T s */
-            for (Py_ssize_t i = 0; i < n; i++) {
-                double si = (xb[i] >= 0.0) ? 1.0 : -1.0;
-                sb[i] = si;
-                spb[i] = (si > 0.0) ? (int8_t)1 : (int8_t)-1;
-            }
-            double quad = 0.0;
-            double lin = 0.0;
-            for (Py_ssize_t i = 0; i < n; i++) {
-                const double *j_row = J + i * n;
-                double acc = 0.0;
-                for (Py_ssize_t j = 0; j < n; j++) {
-                    acc += j_row[j] * sb[j];
+            for (Py_ssize_t b = b0; b < b1; b++) {
+                double *xb = X + b * n;
+                double *sb = sgn_all + b * n;
+                int8_t *spb = SP + b * n;
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    double si = (xb[i] >= 0.0) ? 1.0 : -1.0;
+                    sb[i] = si;
+                    spb[i] = (si > 0.0) ? (int8_t)1 : (int8_t)-1;
                 }
-                quad += sb[i] * acc;
-                lin += H[i] * sb[i];
+                double quad = 0.0;
+                double lin = 0.0;
+                for (Py_ssize_t i = 0; i < n; i++) {
+                    const double *j_row = J + i * n;
+                    double acc = 0.0;
+#if OPENQML_CAN_AVX512_RUNTIME
+                    if (use_avx512) {
+                        acc = avx512_dot_f64(j_row, sb, n);
+                    } else
+#endif
+                    {
+                        for (Py_ssize_t j = 0; j < n; j++) {
+                            acc += j_row[j] * sb[j];
+                        }
+                    }
+                    quad += sb[i] * acc;
+                    lin += H[i] * sb[i];
+                }
+                EN[b] = -0.5 * quad - lin;
             }
-            EN[b] = -0.5 * quad - lin;
         }
     }
     Py_END_ALLOW_THREADS
@@ -10011,8 +12449,16 @@ static PyObject *csr_chebyshev_expm_batch(PyObject *self, PyObject *args)
             goto cleanup;
         }
     }
+    if (!finite_double_buffer(&data_buf) || !finite_buffer(&x_buf) || !finite_buffer(&coeffs_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in csr_chebyshev_expm_batch.");
+        goto cleanup;
+    }
 
-    size_t mat_bytes = (size_t)(n * d) * 2u * sizeof(double);
+    if ((size_t)n > SIZE_MAX / (2u * sizeof(double)) / (size_t)d) {
+        PyErr_SetString(PyExc_OverflowError, "Workspace size overflow in csr_chebyshev_expm_batch.");
+        goto cleanup;
+    }
+    size_t mat_bytes = (size_t)n * (size_t)d * 2u * sizeof(double);
     t_prev = (double *)malloc(mat_bytes);
     t_cur = (double *)malloc(mat_bytes);
     t_next = (double *)malloc(mat_bytes);
@@ -10172,6 +12618,10 @@ static PyObject *ising_cost_diag_batch(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Shape mismatch or unsupported n (1..26) in ising_cost_diag_batch.");
         goto cleanup;
     }
+    if (!isfinite(offset) || !finite_double_buffer(&j_buf) || !finite_double_buffer(&h_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in ising_cost_diag_batch.");
+        goto cleanup;
+    }
 
     const double *J = (const double *)j_buf.buf;
     const double *H = (const double *)h_buf.buf;
@@ -10190,30 +12640,33 @@ static PyObject *ising_cost_diag_batch(PyObject *self, PyObject *args)
 #endif
         for (chunk = 0; chunk < num_chunks; chunk++) {
             double s[28];
-            double field[28];
+            double field_s[28];
+            double field_c[28];
             Py_ssize_t z_base = chunk << n_lo;
             for (int q = 0; q < (int)n; q++) {
                 s[q] = ((z_base >> q) & 1) ? -1.0 : 1.0;
             }
             /* Initial energy and local fields for low bits [0..n_lo-1] */
-            double energy = offset;
+            double energy_s = offset;
+            double energy_c = 0.0;
             for (int i = 0; i < (int)n; i++) {
-                energy += H[i] * s[i];
+                neumaier_add(&energy_s, &energy_c, H[i] * s[i]);
                 for (int j = i + 1; j < (int)n; j++) {
-                    energy += J[i * n + j] * s[i] * s[j];
+                    neumaier_add(&energy_s, &energy_c, J[i * n + j] * s[i] * s[j]);
                 }
             }
             for (int i = 0; i < n_lo; i++) {
-                double f = H[i];
+                double fs = H[i], fc = 0.0;
                 for (int j = 0; j < (int)n; j++) {
                     if (j != i) {
                         double j_ij = (i < j) ? J[i * n + j] : J[j * n + i];
-                        f += j_ij * s[j];
+                        neumaier_add(&fs, &fc, j_ij * s[j]);
                     }
                 }
-                field[i] = f;
+                field_s[i] = fs;
+                field_c[i] = fc;
             }
-            OUT[z_base] = energy;
+            OUT[z_base] = energy_s + energy_c;
 
             /* Gray-code walk over all 2^n_lo low-bit assignments: 1 bit flip per step */
             for (Py_ssize_t g = 1; g < chunk_len; g++) {
@@ -10222,13 +12675,14 @@ static PyObject *ising_cost_diag_batch(PyObject *self, PyObject *args)
                 double s_old = s[bit];
                 double s_new = -s_old;
                 s[bit] = s_new;
-                energy += (s_new - s_old) * field[bit];
-                OUT[z_base | gray] = energy;
                 double delta_s = s_new - s_old; /* +/- 2.0 */
+                neumaier_add(&energy_s, &energy_c, delta_s * field_s[bit]);
+                neumaier_add(&energy_s, &energy_c, delta_s * field_c[bit]);
+                OUT[z_base | gray] = energy_s + energy_c;
                 for (int q = 0; q < n_lo; q++) {
                     if (q != bit) {
                         double j_qb = (q < bit) ? J[q * n + bit] : J[bit * n + q];
-                        field[q] += delta_s * j_qb;
+                        neumaier_add(&field_s[q], &field_c[q], delta_s * j_qb);
                     }
                 }
             }
@@ -10251,14 +12705,194 @@ cleanup:
  * In-place L1-cache-blocked OpenMP Fast Walsh-Hadamard Transform across (B, 2^n) float64 rows.
  * normalize: 0 = unnormalized, 1 = unitary (1/sqrt(2^n)), 2 = inverse/Walsh spectrum (1/2^n).
  */
-static void fwht_real_row(double *row, Py_ssize_t dim, int normalize)
+
+#if OPENQML_CAN_AVX512_RUNTIME
+static OPENQML_AVX512_TARGET void avx512_fwht_real_l1_block(double *ptr, Py_ssize_t l1_block, double final_scale)
 {
-    /* Stage 1: L1-resident cache-blocked butterflies up to block size 1024 (8 KB) */
-    const Py_ssize_t l1_block = (dim < 1024) ? dim : 1024;
-    Py_ssize_t n_blocks = dim / l1_block;
+    /* Fused in-register H_3 (len = 1, 2, 4) across 8 doubles per ZMM */
+    if (l1_block >= 8) {
+        const __m512d vscale = _mm512_set1_pd(final_scale);
+        const int scale_here = (l1_block == 8 && final_scale != 1.0);
+        for (Py_ssize_t i = 0; i < l1_block; i += 8) {
+            __m512d v = _mm512_loadu_pd(ptr + i);
+            __m512d t = _mm512_permute_pd(v, 0x55);
+            v = _mm512_mask_sub_pd(_mm512_add_pd(v, t), 0xAA, t, v);
+            t = _mm512_permutex_pd(v, 0x4E);
+            v = _mm512_mask_sub_pd(_mm512_add_pd(v, t), 0xCC, t, v);
+            t = _mm512_shuffle_f64x2(v, v, 0x4E);
+            v = _mm512_mask_sub_pd(_mm512_add_pd(v, t), 0xF0, t, v);
+            if (scale_here) {
+                v = _mm512_mul_pd(v, vscale);
+            }
+            _mm512_storeu_pd(ptr + i, v);
+        }
+        for (Py_ssize_t len = 8; len < l1_block; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            const int do_scale = (step == l1_block && final_scale != 1.0);
+            for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                double *a = ptr + i;
+                double *c = a + len;
+                if (do_scale) {
+                    for (Py_ssize_t j = 0; j < len; j += 8) {
+                        __m512d u = _mm512_loadu_pd(a + j);
+                        __m512d v = _mm512_loadu_pd(c + j);
+                        _mm512_storeu_pd(a + j, _mm512_mul_pd(_mm512_add_pd(u, v), vscale));
+                        _mm512_storeu_pd(c + j, _mm512_mul_pd(_mm512_sub_pd(u, v), vscale));
+                    }
+                } else {
+                    for (Py_ssize_t j = 0; j < len; j += 8) {
+                        __m512d u = _mm512_loadu_pd(a + j);
+                        __m512d v = _mm512_loadu_pd(c + j);
+                        _mm512_storeu_pd(a + j, _mm512_add_pd(u, v));
+                        _mm512_storeu_pd(c + j, _mm512_sub_pd(u, v));
+                    }
+                }
+            }
+        }
+    } else {
+        for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                double *a = ptr + i;
+                double *c = a + len;
+                for (Py_ssize_t j = 0; j < len; j++) {
+                    double u = a[j], v = c[j];
+                    a[j] = u + v;
+                    c[j] = u - v;
+                }
+            }
+        }
+        if (final_scale != 1.0) {
+            for (Py_ssize_t i = 0; i < l1_block; i++) {
+                ptr[i] *= final_scale;
+            }
+        }
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_fwht_real_outer_pair(
+    double *a, double *c, Py_ssize_t len, double scale
+)
+{
+    if (scale != 1.0) {
+        const __m512d vs = _mm512_set1_pd(scale);
+        for (Py_ssize_t j = 0; j < len; j += 8) {
+            __m512d u = _mm512_loadu_pd(a + j);
+            __m512d v = _mm512_loadu_pd(c + j);
+            _mm512_storeu_pd(a + j, _mm512_mul_pd(_mm512_add_pd(u, v), vs));
+            _mm512_storeu_pd(c + j, _mm512_mul_pd(_mm512_sub_pd(u, v), vs));
+        }
+    } else {
+        for (Py_ssize_t j = 0; j < len; j += 8) {
+            __m512d u = _mm512_loadu_pd(a + j);
+            __m512d v = _mm512_loadu_pd(c + j);
+            _mm512_storeu_pd(a + j, _mm512_add_pd(u, v));
+            _mm512_storeu_pd(c + j, _mm512_sub_pd(u, v));
+        }
+    }
+}
+
+static OPENQML_AVX512_TARGET void avx512_fwht_complex_l1_block(double *ptr, Py_ssize_t l1_block, double final_scale)
+{
+    /* Fused in-register H_2 (len = 1, 2) across 4 complex128 per ZMM */
+    if (l1_block >= 4) {
+        const __m512d vscale = _mm512_set1_pd(final_scale);
+        const int scale_here = (l1_block == 4 && final_scale != 1.0);
+        for (Py_ssize_t i = 0; i < l1_block; i += 4) {
+            __m512d v = _mm512_loadu_pd(ptr + 2 * i);
+            __m512d t = _mm512_shuffle_f64x2(v, v, 0xB1);
+            v = _mm512_mask_sub_pd(_mm512_add_pd(v, t), 0xCC, t, v);
+            t = _mm512_shuffle_f64x2(v, v, 0x4E);
+            v = _mm512_mask_sub_pd(_mm512_add_pd(v, t), 0xF0, t, v);
+            if (scale_here) {
+                v = _mm512_mul_pd(v, vscale);
+            }
+            _mm512_storeu_pd(ptr + 2 * i, v);
+        }
+        for (Py_ssize_t len = 4; len < l1_block; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            Py_ssize_t len2 = 2 * len;
+            const int do_scale = (step == l1_block && final_scale != 1.0);
+            for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                double *a = ptr + 2 * i;
+                double *c = a + len2;
+                if (do_scale) {
+                    for (Py_ssize_t j = 0; j < len2; j += 8) {
+                        __m512d u = _mm512_loadu_pd(a + j);
+                        __m512d v = _mm512_loadu_pd(c + j);
+                        _mm512_storeu_pd(a + j, _mm512_mul_pd(_mm512_add_pd(u, v), vscale));
+                        _mm512_storeu_pd(c + j, _mm512_mul_pd(_mm512_sub_pd(u, v), vscale));
+                    }
+                } else {
+                    for (Py_ssize_t j = 0; j < len2; j += 8) {
+                        __m512d u = _mm512_loadu_pd(a + j);
+                        __m512d v = _mm512_loadu_pd(c + j);
+                        _mm512_storeu_pd(a + j, _mm512_add_pd(u, v));
+                        _mm512_storeu_pd(c + j, _mm512_sub_pd(u, v));
+                    }
+                }
+            }
+        }
+    } else {
+        for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            for (Py_ssize_t i = 0; i < l1_block; i += step) {
+                double *a = ptr + 2 * i;
+                double *c = a + 2 * len;
+                for (Py_ssize_t j = 0; j < len; j++) {
+                    double ur = a[2 * j], ui = a[2 * j + 1];
+                    double vr = c[2 * j], vi = c[2 * j + 1];
+                    a[2 * j] = ur + vr; a[2 * j + 1] = ui + vi;
+                    c[2 * j] = ur - vr; c[2 * j + 1] = ui - vi;
+                }
+            }
+        }
+        if (final_scale != 1.0) {
+            for (Py_ssize_t i = 0; i < 2 * l1_block; i++) {
+                ptr[i] *= final_scale;
+            }
+        }
+    }
+}
+#endif
+
+static void fwht_real_row_ex(double *row, Py_ssize_t dim, int normalize, int allow_omp)
+{
+    double scale = (normalize == 1) ? (1.0 / sqrt((double)dim))
+                   : ((normalize == 2) ? (1.0 / (double)dim) : 1.0);
+    const Py_ssize_t l1_block = (dim < 2048) ? dim : 2048;
+    const Py_ssize_t n_blocks = dim / l1_block;
+#if OPENQML_CAN_AVX512_RUNTIME
+    const int use_avx512 = _openqml_has_avx512() && (((uintptr_t)row & 7u) == 0u);
+    if (use_avx512) {
+        const double l1_scale = (l1_block == dim) ? scale : 1.0;
+        Py_ssize_t b;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(allow_omp && dim >= 16384 && n_blocks >= 2)
+#endif
+        for (b = 0; b < n_blocks; b++) {
+            avx512_fwht_real_l1_block(row + b * l1_block, l1_block, l1_scale);
+        }
+        for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            Py_ssize_t num_pairs = dim / step;
+            double st_scale = (step == dim) ? scale : 1.0;
+            Py_ssize_t p;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(allow_omp && dim >= 16384 && num_pairs >= 4)
+#endif
+            for (p = 0; p < num_pairs; p++) {
+                double *a = row + p * step;
+                avx512_fwht_real_outer_pair(a, a + len, len, st_scale);
+            }
+        }
+        return;
+    }
+#endif
+    (void)allow_omp;
     Py_ssize_t b;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(dim >= 16384)
+    #pragma omp parallel for schedule(static) if(allow_omp && dim >= 16384)
 #endif
     for (b = 0; b < n_blocks; b++) {
         double *ptr = row + b * l1_block;
@@ -10268,44 +12902,46 @@ static void fwht_real_row(double *row, Py_ssize_t dim, int normalize)
                 double *a = ptr + i;
                 double *c = a + len;
                 for (Py_ssize_t j = 0; j < len; j++) {
-                    double u = a[j];
-                    double v = c[j];
+                    double u = a[j], v = c[j];
                     a[j] = u + v;
                     c[j] = u - v;
                 }
             }
         }
     }
-    /* Stage 2: Outer stride stages (>= 1024) */
     for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
         Py_ssize_t step = len << 1;
         Py_ssize_t num_pairs = dim / step;
         Py_ssize_t p;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(dim >= 16384 && num_pairs >= 4)
+        #pragma omp parallel for schedule(static) if(allow_omp && dim >= 16384 && num_pairs >= 4)
 #endif
         for (p = 0; p < num_pairs; p++) {
             double *a = row + p * step;
             double *c = a + len;
             for (Py_ssize_t j = 0; j < len; j++) {
-                double u = a[j];
-                double v = c[j];
+                double u = a[j], v = c[j];
                 a[j] = u + v;
                 c[j] = u - v;
             }
         }
     }
-    if (normalize == 1 || normalize == 2) {
-        double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
+    if (scale != 1.0) {
         Py_ssize_t i;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(dim >= 16384)
+        #pragma omp parallel for schedule(static) if(allow_omp && dim >= 16384)
 #endif
         for (i = 0; i < dim; i++) {
             row[i] *= scale;
         }
     }
 }
+
+static void fwht_real_row(double *row, Py_ssize_t dim, int normalize)
+{
+    fwht_real_row_ex(row, dim, normalize, 1);
+}
+
 
 static PyObject *fwht_real_batch(PyObject *self, PyObject *args)
 {
@@ -10336,6 +12972,10 @@ static PyObject *fwht_real_batch(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Last dimension must be a positive power of 2.");
         goto cleanup;
     }
+    if (!finite_double_buffer(&buf)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in fwht_real_batch.");
+        goto cleanup;
+    }
     double *data = (double *)buf.buf;
 
     Py_BEGIN_ALLOW_THREADS
@@ -10347,43 +12987,7 @@ static PyObject *fwht_real_batch(PyObject *self, PyObject *args)
         #pragma omp parallel for schedule(static) if(rows >= 2 && dim >= 256)
 #endif
         for (r = 0; r < rows; r++) {
-            double *row = data + r * dim;
-            const Py_ssize_t l1_block = (dim < 1024) ? dim : 1024;
-            for (Py_ssize_t b = 0; b < dim; b += l1_block) {
-                double *ptr = row + b;
-                for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
-                    Py_ssize_t step = len << 1;
-                    for (Py_ssize_t i = 0; i < l1_block; i += step) {
-                        double *a = ptr + i;
-                        double *c = a + len;
-                        for (Py_ssize_t j = 0; j < len; j++) {
-                            double u = a[j];
-                            double v = c[j];
-                            a[j] = u + v;
-                            c[j] = u - v;
-                        }
-                    }
-                }
-            }
-            for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
-                Py_ssize_t step = len << 1;
-                for (Py_ssize_t i = 0; i < dim; i += step) {
-                    double *a = row + i;
-                    double *c = a + len;
-                    for (Py_ssize_t j = 0; j < len; j++) {
-                        double u = a[j];
-                        double v = c[j];
-                        a[j] = u + v;
-                        c[j] = u - v;
-                    }
-                }
-            }
-            if (normalize == 1 || normalize == 2) {
-                double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
-                for (Py_ssize_t i = 0; i < dim; i++) {
-                    row[i] *= scale;
-                }
-            }
+            fwht_real_row_ex(data + r * dim, dim, normalize, 0);
         }
     }
     Py_END_ALLOW_THREADS
@@ -10401,13 +13005,43 @@ cleanup:
  * across (B, 2^n) complex128 statevectors.
  * normalize: 0 = unnormalized, 1 = unitary (1/sqrt(2^n)), 2 = inverse (1/2^n).
  */
-static void fwht_complex_row(double *row, Py_ssize_t dim, int normalize)
+static void fwht_complex_row_ex(double *row, Py_ssize_t dim, int normalize, int allow_omp)
 {
-    const Py_ssize_t l1_block = (dim < 512) ? dim : 512; /* 512 complex128 = 8 KB L1 */
-    Py_ssize_t n_blocks = dim / l1_block;
+    double scale = (normalize == 1) ? (1.0 / sqrt((double)dim))
+                   : ((normalize == 2) ? (1.0 / (double)dim) : 1.0);
+    const Py_ssize_t l1_block = (dim < 1024) ? dim : 1024; /* 1024 complex128 = 16 KB L1 */
+    const Py_ssize_t n_blocks = dim / l1_block;
+#if OPENQML_CAN_AVX512_RUNTIME
+    const int use_avx512 = _openqml_has_avx512() && (((uintptr_t)row & 7u) == 0u);
+    if (use_avx512) {
+        const double l1_scale = (l1_block == dim) ? scale : 1.0;
+        Py_ssize_t b;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(allow_omp && dim >= 8192 && n_blocks >= 2)
+#endif
+        for (b = 0; b < n_blocks; b++) {
+            avx512_fwht_complex_l1_block(row + 2 * b * l1_block, l1_block, l1_scale);
+        }
+        for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
+            Py_ssize_t step = len << 1;
+            Py_ssize_t num_pairs = dim / step;
+            double st_scale = (step == dim) ? scale : 1.0;
+            Py_ssize_t p;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(allow_omp && dim >= 8192 && num_pairs >= 4)
+#endif
+            for (p = 0; p < num_pairs; p++) {
+                double *a = row + 2 * p * step;
+                avx512_fwht_real_outer_pair(a, a + 2 * len, 2 * len, st_scale);
+            }
+        }
+        return;
+    }
+#endif
+    (void)allow_omp;
     Py_ssize_t b;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(dim >= 8192)
+    #pragma omp parallel for schedule(static) if(allow_omp && dim >= 8192)
 #endif
     for (b = 0; b < n_blocks; b++) {
         double *ptr = row + 2 * b * l1_block;
@@ -10419,10 +13053,8 @@ static void fwht_complex_row(double *row, Py_ssize_t dim, int normalize)
                 for (Py_ssize_t j = 0; j < len; j++) {
                     double ur = a[2 * j], ui = a[2 * j + 1];
                     double vr = c[2 * j], vi = c[2 * j + 1];
-                    a[2 * j] = ur + vr;
-                    a[2 * j + 1] = ui + vi;
-                    c[2 * j] = ur - vr;
-                    c[2 * j + 1] = ui - vi;
+                    a[2 * j] = ur + vr; a[2 * j + 1] = ui + vi;
+                    c[2 * j] = ur - vr; c[2 * j + 1] = ui - vi;
                 }
             }
         }
@@ -10432,7 +13064,7 @@ static void fwht_complex_row(double *row, Py_ssize_t dim, int normalize)
         Py_ssize_t num_pairs = dim / step;
         Py_ssize_t p;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(dim >= 8192 && num_pairs >= 4)
+        #pragma omp parallel for schedule(static) if(allow_omp && dim >= 8192 && num_pairs >= 4)
 #endif
         for (p = 0; p < num_pairs; p++) {
             double *a = row + 2 * p * step;
@@ -10440,24 +13072,26 @@ static void fwht_complex_row(double *row, Py_ssize_t dim, int normalize)
             for (Py_ssize_t j = 0; j < len; j++) {
                 double ur = a[2 * j], ui = a[2 * j + 1];
                 double vr = c[2 * j], vi = c[2 * j + 1];
-                a[2 * j] = ur + vr;
-                a[2 * j + 1] = ui + vi;
-                c[2 * j] = ur - vr;
-                c[2 * j + 1] = ui - vi;
+                a[2 * j] = ur + vr; a[2 * j + 1] = ui + vi;
+                c[2 * j] = ur - vr; c[2 * j + 1] = ui - vi;
             }
         }
     }
-    if (normalize == 1 || normalize == 2) {
-        double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
+    if (scale != 1.0) {
         Py_ssize_t n2 = 2 * dim;
         Py_ssize_t i;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(dim >= 8192)
+        #pragma omp parallel for schedule(static) if(allow_omp && dim >= 8192)
 #endif
         for (i = 0; i < n2; i++) {
             row[i] *= scale;
         }
     }
+}
+
+static void fwht_complex_row(double *row, Py_ssize_t dim, int normalize)
+{
+    fwht_complex_row_ex(row, dim, normalize, 1);
 }
 
 static PyObject *fwht_complex_batch(PyObject *self, PyObject *args)
@@ -10489,6 +13123,10 @@ static PyObject *fwht_complex_batch(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "Last dimension must be a positive power of 2.");
         goto cleanup;
     }
+    if (!finite_buffer(&buf)) {
+        PyErr_SetString(PyExc_ValueError, "Non-finite input values in fwht_complex_batch.");
+        goto cleanup;
+    }
     double *data = (double *)buf.buf;
 
     Py_BEGIN_ALLOW_THREADS
@@ -10500,48 +13138,7 @@ static PyObject *fwht_complex_batch(PyObject *self, PyObject *args)
         #pragma omp parallel for schedule(static) if(rows >= 2 && dim >= 256)
 #endif
         for (r = 0; r < rows; r++) {
-            double *row = data + 2 * r * dim;
-            const Py_ssize_t l1_block = (dim < 512) ? dim : 512;
-            for (Py_ssize_t b = 0; b < dim; b += l1_block) {
-                double *ptr = row + 2 * b;
-                for (Py_ssize_t len = 1; len < l1_block; len <<= 1) {
-                    Py_ssize_t step = len << 1;
-                    for (Py_ssize_t i = 0; i < l1_block; i += step) {
-                        double *a = ptr + 2 * i;
-                        double *c = a + 2 * len;
-                        for (Py_ssize_t j = 0; j < len; j++) {
-                            double ur = a[2 * j], ui = a[2 * j + 1];
-                            double vr = c[2 * j], vi = c[2 * j + 1];
-                            a[2 * j] = ur + vr;
-                            a[2 * j + 1] = ui + vi;
-                            c[2 * j] = ur - vr;
-                            c[2 * j + 1] = ui - vi;
-                        }
-                    }
-                }
-            }
-            for (Py_ssize_t len = l1_block; len < dim; len <<= 1) {
-                Py_ssize_t step = len << 1;
-                for (Py_ssize_t i = 0; i < dim; i += step) {
-                    double *a = row + 2 * i;
-                    double *c = a + 2 * len;
-                    for (Py_ssize_t j = 0; j < len; j++) {
-                        double ur = a[2 * j], ui = a[2 * j + 1];
-                        double vr = c[2 * j], vi = c[2 * j + 1];
-                        a[2 * j] = ur + vr;
-                        a[2 * j + 1] = ui + vi;
-                        c[2 * j] = ur - vr;
-                        c[2 * j + 1] = ui - vi;
-                    }
-                }
-            }
-            if (normalize == 1 || normalize == 2) {
-                double scale = (normalize == 1) ? (1.0 / sqrt((double)dim)) : (1.0 / (double)dim);
-                Py_ssize_t n2 = 2 * dim;
-                for (Py_ssize_t i = 0; i < n2; i++) {
-                    row[i] *= scale;
-                }
-            }
+            fwht_complex_row_ex(data + 2 * r * dim, dim, normalize, 0);
         }
     }
     Py_END_ALLOW_THREADS
@@ -10616,6 +13213,1373 @@ cleanup:
     if (right.obj) PyBuffer_Release(&right);
     if (left.obj) PyBuffer_Release(&left);
     return result;
+}
+
+
+/* =========================================================================
+ * Bitpacked 64-qubit Heisenberg Pauli-Propagation Engine (C99, GIL-free)
+ * ========================================================================= */
+
+typedef struct {
+    uint64_t x;
+    uint64_t z;
+    double c;
+} pp_term_t;
+
+typedef struct {
+    uint64_t *kx;
+    uint64_t *kz;
+    double *val;
+    uint8_t *occ;
+    size_t *used;
+    size_t cap;
+    size_t count;
+} pp_table_t;
+
+static inline uint64_t pp_hash_u64(uint64_t x, uint64_t z)
+{
+    uint64_t h = x * 0x9e3779b97f4a7c15ULL ^ (z * 0xbf58476d1ce4e5b9ULL);
+    h ^= h >> 30;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+
+static inline int pp_popcount64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(v);
+#else
+    v = v - ((v >> 1) & 0x5555555555555555ULL);
+    v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
+    return (int)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+#endif
+}
+
+static void pp_table_free(pp_table_t *t)
+{
+    free(t->kx);
+    free(t->kz);
+    free(t->val);
+    free(t->occ);
+    free(t->used);
+    t->kx = NULL;
+    t->kz = NULL;
+    t->val = NULL;
+    t->occ = NULL;
+    t->used = NULL;
+    t->cap = 0;
+    t->count = 0;
+}
+
+static int pp_table_reset(pp_table_t *t, size_t min_cap)
+{
+    size_t cap = 64;
+    while (cap < min_cap) {
+        if (cap > (SIZE_MAX >> 1)) {
+            return -1;
+        }
+        cap <<= 1;
+    }
+    if (cap > t->cap) {
+        uint64_t *nkx = (uint64_t *)malloc(cap * sizeof(uint64_t));
+        uint64_t *nkz = (uint64_t *)malloc(cap * sizeof(uint64_t));
+        double *nval = (double *)malloc(cap * sizeof(double));
+        uint8_t *nocc = (uint8_t *)calloc(cap, sizeof(uint8_t));
+        size_t *nused = (size_t *)malloc(cap * sizeof(size_t));
+        if (!nkx || !nkz || !nval || !nocc || !nused) {
+            free(nkx);
+            free(nkz);
+            free(nval);
+            free(nocc);
+            free(nused);
+            return -1;
+        }
+        free(t->kx);
+        free(t->kz);
+        free(t->val);
+        free(t->occ);
+        free(t->used);
+        t->kx = nkx;
+        t->kz = nkz;
+        t->val = nval;
+        t->occ = nocc;
+        t->used = nused;
+        t->cap = cap;
+    } else {
+        for (size_t j = 0; j < t->count; j++) {
+            t->occ[t->used[j]] = 0;
+        }
+    }
+    t->count = 0;
+    return 0;
+}
+
+static int pp_table_grow(pp_table_t *t)
+{
+    size_t old_cap = t->cap;
+    if (old_cap > (SIZE_MAX >> 1)) {
+        return -1;
+    }
+    size_t new_cap = old_cap << 1;
+    uint64_t *nkx = (uint64_t *)malloc(new_cap * sizeof(uint64_t));
+    uint64_t *nkz = (uint64_t *)malloc(new_cap * sizeof(uint64_t));
+    double *nval = (double *)malloc(new_cap * sizeof(double));
+    uint8_t *nocc = (uint8_t *)calloc(new_cap, sizeof(uint8_t));
+    size_t *nused = (size_t *)malloc(new_cap * sizeof(size_t));
+    if (!nkx || !nkz || !nval || !nocc || !nused) {
+        free(nkx);
+        free(nkz);
+        free(nval);
+        free(nocc);
+        free(nused);
+        return -1;
+    }
+    size_t mask = new_cap - 1;
+    size_t new_count = 0;
+    for (size_t j = 0; j < t->count; j++) {
+        size_t i = t->used[j];
+        uint64_t x = t->kx[i];
+        uint64_t z = t->kz[i];
+        size_t pos = (size_t)pp_hash_u64(x, z) & mask;
+        while (nocc[pos]) {
+            pos = (pos + 1) & mask;
+        }
+        nocc[pos] = 1;
+        nkx[pos] = x;
+        nkz[pos] = z;
+        nval[pos] = t->val[i];
+        nused[new_count++] = pos;
+    }
+    free(t->kx);
+    free(t->kz);
+    free(t->val);
+    free(t->occ);
+    free(t->used);
+    t->kx = nkx;
+    t->kz = nkz;
+    t->val = nval;
+    t->occ = nocc;
+    t->used = nused;
+    t->cap = new_cap;
+    t->count = new_count;
+    return 0;
+}
+
+static inline int pp_table_add(pp_table_t *t, uint64_t x, uint64_t z, double c)
+{
+    if ((t->count + 1) * 10 >= t->cap * 7) {
+        if (pp_table_grow(t) != 0) {
+            return -1;
+        }
+    }
+    size_t mask = t->cap - 1;
+    size_t pos = (size_t)pp_hash_u64(x, z) & mask;
+    while (t->occ[pos]) {
+        if (t->kx[pos] == x && t->kz[pos] == z) {
+            t->val[pos] += c;
+            return 0;
+        }
+        pos = (pos + 1) & mask;
+    }
+    t->occ[pos] = 1;
+    t->kx[pos] = x;
+    t->kz[pos] = z;
+    t->val[pos] = c;
+    t->used[t->count++] = pos;
+    return 0;
+}
+
+static int pp_cmp_abs_desc(const void *a, const void *b)
+{
+    double aa = fabs(((const pp_term_t *)a)->c);
+    double bb = fabs(((const pp_term_t *)b)->c);
+    return (bb > aa) - (bb < aa);
+}
+
+static const int8_t PP_CY_DX0[16]  = {0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0};
+static const int8_t PP_CY_DZ0[16]  = {0,1,1,0, 0,1,1,0, 0,1,1,0, 0,1,1,0};
+static const int8_t PP_CY_DX1[16]  = {0,0,0,0, 0,0,0,0, 1,1,1,1, 1,1,1,1};
+static const int8_t PP_CY_DZ1[16]  = {0,0,0,0, 0,0,0,0, 1,1,1,1, 1,1,1,1};
+static const double PP_CY_SGN[16]  = {1,1,1,1, 1,1,1,1, 1,1,-1,1, 1,-1,1,1};
+
+static const int8_t PP_ISWAP_DX0[16] = {0,0,1,1, 0,0,1,1, 1,1,0,0, 1,1,0,0};
+static const int8_t PP_ISWAP_DZ0[16] = {0,1,1,0, 1,0,0,1, 1,0,0,1, 0,1,1,0};
+static const int8_t PP_ISWAP_DX1[16] = {0,0,1,1, 0,0,1,1, 1,1,0,0, 1,1,0,0};
+static const int8_t PP_ISWAP_DZ1[16] = {0,1,1,0, 1,0,0,1, 1,0,0,1, 0,1,1,0};
+static const double PP_ISWAP_SGN[16] = {1,1,-1,1, 1,1,-1,1, -1,-1,1,1, 1,1,1,1};
+
+static int pp_ensure_terms(pp_term_t **arr, size_t *cap, size_t needed)
+{
+    if (needed <= *cap) {
+        return 0;
+    }
+    size_t ncap = (*cap > 0) ? *cap : 64;
+    while (ncap < needed) {
+        if (ncap > (SIZE_MAX >> 1)) {
+            return -1;
+        }
+        ncap <<= 1;
+    }
+    pp_term_t *narr = (pp_term_t *)realloc(*arr, ncap * sizeof(pp_term_t));
+    if (!narr) {
+        return -1;
+    }
+    *arr = narr;
+    *cap = ncap;
+    return 0;
+}
+
+static int pp_append_table(pp_table_t *tab, pp_term_t **terms, size_t *cap, size_t base_n, size_t *n_out)
+{
+    if (pp_ensure_terms(terms, cap, base_n + tab->count) != 0) {
+        return -1;
+    }
+    pp_term_t *dst = *terms;
+    size_t n = base_n;
+    for (size_t j = 0; j < tab->count; j++) {
+        size_t pos = tab->used[j];
+        tab->occ[pos] = 0;
+        double c = tab->val[pos];
+        if (c != 0.0) {
+            dst[n].x = tab->kx[pos];
+            dst[n].z = tab->kz[pos];
+            dst[n].c = c;
+            n++;
+        }
+    }
+    tab->count = 0;
+    *n_out = n;
+    return 0;
+}
+
+static int pp_apply_rot1q_u64(
+    int kind, uint64_t b, double theta,
+    pp_term_t **terms_p, size_t *cap_p, size_t *n_p, pp_table_t *tab)
+{
+    double c_ang = cos(theta);
+    double s_ang = sin(theta);
+    pp_term_t *terms = *terms_p;
+    size_t n = *n_p;
+
+    if (fabs(s_ang) <= 1e-15) {
+        if (c_ang < 0.0) {
+            if (kind == 0) { /* rx: cliff_x */
+                for (size_t i = 0; i < n; i++) {
+                    if (terms[i].z & b) terms[i].c = -terms[i].c;
+                }
+            } else if (kind == 1) { /* ry: cliff_y */
+                for (size_t i = 0; i < n; i++) {
+                    if ((terms[i].x ^ terms[i].z) & b) terms[i].c = -terms[i].c;
+                }
+            } else { /* rz: cliff_z */
+                for (size_t i = 0; i < n; i++) {
+                    if (terms[i].x & b) terms[i].c = -terms[i].c;
+                }
+            }
+        }
+        return 0;
+    }
+    if (fabs(c_ang) <= 1e-15) {
+        double sgn = (s_ang > 0.0) ? 1.0 : -1.0;
+        if (kind == 0) { /* sx / sxdg */
+            for (size_t i = 0; i < n; i++) {
+                if (terms[i].z & b) {
+                    double flip = (terms[i].x & b) ? -sgn : sgn;
+                    terms[i].x ^= b;
+                    terms[i].c *= flip;
+                }
+            }
+        } else if (kind == 1) { /* sy / sydg */
+            for (size_t i = 0; i < n; i++) {
+                if ((terms[i].x ^ terms[i].z) & b) {
+                    double flip = (terms[i].x & b) ? sgn : -sgn;
+                    terms[i].x ^= b;
+                    terms[i].z ^= b;
+                    terms[i].c *= flip;
+                }
+            }
+        } else { /* s / sdg */
+            for (size_t i = 0; i < n; i++) {
+                if (terms[i].x & b) {
+                    double flip = (terms[i].z & b) ? sgn : -sgn;
+                    terms[i].z ^= b;
+                    terms[i].c *= flip;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (pp_table_reset(tab, n * 2 + 16) != 0) {
+        return -1;
+    }
+    size_t keep = 0;
+    if (kind == 0) { /* rx */
+        for (size_t i = 0; i < n; i++) {
+            uint64_t xm = terms[i].x, zm = terms[i].z;
+            double v = terms[i].c;
+            if (zm & b) {
+                if (pp_table_add(tab, xm, zm, v * c_ang) != 0) return -1;
+                double nv = (xm & b) ? (-v * s_ang) : (v * s_ang);
+                if (pp_table_add(tab, xm ^ b, zm, nv) != 0) return -1;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    } else if (kind == 1) { /* ry */
+        for (size_t i = 0; i < n; i++) {
+            uint64_t xm = terms[i].x, zm = terms[i].z;
+            double v = terms[i].c;
+            if ((xm ^ zm) & b) {
+                if (pp_table_add(tab, xm, zm, v * c_ang) != 0) return -1;
+                double nv = (xm & b) ? (v * s_ang) : (-v * s_ang);
+                if (pp_table_add(tab, xm ^ b, zm ^ b, nv) != 0) return -1;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    } else { /* rz */
+        for (size_t i = 0; i < n; i++) {
+            uint64_t xm = terms[i].x, zm = terms[i].z;
+            double v = terms[i].c;
+            if (xm & b) {
+                if (pp_table_add(tab, xm, zm, v * c_ang) != 0) return -1;
+                double nv = (zm & b) ? (v * s_ang) : (-v * s_ang);
+                if (pp_table_add(tab, xm, zm ^ b, nv) != 0) return -1;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    }
+    return pp_append_table(tab, terms_p, cap_p, keep, n_p);
+}
+
+static int pp_apply_rot2q_u64(
+    int kind, uint64_t gm, double theta,
+    pp_term_t **terms_p, size_t *cap_p, size_t *n_p, pp_table_t *tab)
+{
+    double c_ang = cos(theta);
+    double s_ang = sin(theta);
+    pp_term_t *terms = *terms_p;
+    size_t n = *n_p;
+
+    if (fabs(s_ang) <= 1e-15) {
+        if (c_ang < 0.0) {
+            if (kind == 0) { /* rxx */
+                for (size_t i = 0; i < n; i++) {
+                    uint64_t m = terms[i].z & gm;
+                    if (m && m != gm) terms[i].c = -terms[i].c;
+                }
+            } else if (kind == 1) { /* ryy */
+                for (size_t i = 0; i < n; i++) {
+                    uint64_t m = (terms[i].x ^ terms[i].z) & gm;
+                    if (m && m != gm) terms[i].c = -terms[i].c;
+                }
+            } else { /* rzz */
+                for (size_t i = 0; i < n; i++) {
+                    uint64_t m = terms[i].x & gm;
+                    if (m && m != gm) terms[i].c = -terms[i].c;
+                }
+            }
+        }
+        return 0;
+    }
+    if (fabs(c_ang) <= 1e-15) {
+        double sgn = (s_ang > 0.0) ? 1.0 : -1.0;
+        if (kind == 0) { /* rxx */
+            for (size_t i = 0; i < n; i++) {
+                uint64_t m = terms[i].z & gm;
+                if (m && m != gm) {
+                    double flip = (terms[i].x & m) ? -sgn : sgn;
+                    terms[i].x ^= gm;
+                    terms[i].c *= flip;
+                }
+            }
+        } else if (kind == 1) { /* ryy */
+            for (size_t i = 0; i < n; i++) {
+                uint64_t m = (terms[i].x ^ terms[i].z) & gm;
+                if (m && m != gm) {
+                    double flip = (terms[i].x & m) ? sgn : -sgn;
+                    terms[i].x ^= gm;
+                    terms[i].z ^= gm;
+                    terms[i].c *= flip;
+                }
+            }
+        } else { /* rzz */
+            for (size_t i = 0; i < n; i++) {
+                uint64_t m = terms[i].x & gm;
+                if (m && m != gm) {
+                    double flip = (terms[i].z & m) ? sgn : -sgn;
+                    terms[i].z ^= gm;
+                    terms[i].c *= flip;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (pp_table_reset(tab, n * 2 + 16) != 0) {
+        return -1;
+    }
+    size_t keep = 0;
+    if (kind == 0) { /* rxx */
+        for (size_t i = 0; i < n; i++) {
+            uint64_t xm = terms[i].x, zm = terms[i].z;
+            double v = terms[i].c;
+            uint64_t m = zm & gm;
+            if (m && m != gm) {
+                if (pp_table_add(tab, xm, zm, v * c_ang) != 0) return -1;
+                double nv = (xm & m) ? (-v * s_ang) : (v * s_ang);
+                if (pp_table_add(tab, xm ^ gm, zm, nv) != 0) return -1;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    } else if (kind == 1) { /* ryy */
+        for (size_t i = 0; i < n; i++) {
+            uint64_t xm = terms[i].x, zm = terms[i].z;
+            double v = terms[i].c;
+            uint64_t m = (xm ^ zm) & gm;
+            if (m && m != gm) {
+                if (pp_table_add(tab, xm, zm, v * c_ang) != 0) return -1;
+                double nv = (xm & m) ? (v * s_ang) : (-v * s_ang);
+                if (pp_table_add(tab, xm ^ gm, zm ^ gm, nv) != 0) return -1;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    } else { /* rzz */
+        for (size_t i = 0; i < n; i++) {
+            uint64_t xm = terms[i].x, zm = terms[i].z;
+            double v = terms[i].c;
+            uint64_t m = xm & gm;
+            if (m && m != gm) {
+                if (pp_table_add(tab, xm, zm, v * c_ang) != 0) return -1;
+                double nv = (zm & m) ? (v * s_ang) : (-v * s_ang);
+                if (pp_table_add(tab, xm, zm ^ gm, nv) != 0) return -1;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    }
+    return pp_append_table(tab, terms_p, cap_p, keep, n_p);
+}
+
+static void pp_truncate_inplace(
+    pp_term_t *terms, size_t *n_p,
+    double tau, int w_max, size_t max_terms,
+    double *step_l2_out, double *step_l1_out, size_t *nd_out)
+{
+    size_t n = *n_p;
+    size_t keep = 0;
+    double l1 = 0.0;
+    double l2_scale = 0.0;
+    double l2_ssq = 1.0;
+    size_t nd = 0;
+
+    #define PP_ACCUM_L2(av_) do { \
+        double _a = (av_); \
+        if (_a > 0.0) { \
+            if (l2_scale < _a) { \
+                double _r = l2_scale / _a; \
+                l2_ssq = 1.0 + l2_ssq * _r * _r; \
+                l2_scale = _a; \
+            } else { \
+                double _r = _a / l2_scale; \
+                l2_ssq += _r * _r; \
+            } \
+        } \
+    } while (0)
+
+    if (w_max < 0) {
+        for (size_t i = 0; i < n; i++) {
+            double v = terms[i].c;
+            if (v == 0.0) continue;
+            double av = fabs(v);
+            if (av < tau) {
+                l1 += av;
+                PP_ACCUM_L2(av);
+                nd++;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            double v = terms[i].c;
+            if (v == 0.0) continue;
+            double av = fabs(v);
+            if (av < tau || pp_popcount64(terms[i].x | terms[i].z) > w_max) {
+                l1 += av;
+                PP_ACCUM_L2(av);
+                nd++;
+            } else {
+                terms[keep++] = terms[i];
+            }
+        }
+    }
+
+    if (keep > max_terms) {
+        qsort(terms, keep, sizeof(pp_term_t), pp_cmp_abs_desc);
+        for (size_t i = max_terms; i < keep; i++) {
+            double av = fabs(terms[i].c);
+            l1 += av;
+            PP_ACCUM_L2(av);
+            nd++;
+        }
+        keep = max_terms;
+    }
+
+    #undef PP_ACCUM_L2
+    *n_p = keep;
+    *step_l2_out = (nd > 0 && l2_scale > 0.0) ? (l2_scale * sqrt(l2_ssq)) : 0.0;
+    *step_l1_out = l1;
+    *nd_out = nd;
+}
+
+static int is_uint64(const Py_buffer *buf)
+{
+    if (!buf->format || buf->itemsize != 8) {
+        return 0;
+    }
+    const char *fmt = buf->format;
+    if (*fmt == '@' || *fmt == '=' || *fmt == '<' || *fmt == '>' || *fmt == '!') {
+        fmt++;
+    }
+    return (fmt[0] == 'Q' || fmt[0] == 'L') && fmt[1] == '\0';
+}
+
+static PyObject *pauli_prop_run_u64(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *ix_obj, *iz_obj, *ic_obj;
+    PyObject *op_obj, *q0_obj, *q1_obj, *ang_obj;
+    int n_qubits = 0;
+    double tau = 0.0;
+    int w_max = -1;
+    Py_ssize_t max_terms_ss = 0;
+    double depol = 0.0;
+
+    if (!PyArg_ParseTuple(
+            args, "OOOOOOOidind",
+            &ix_obj, &iz_obj, &ic_obj,
+            &op_obj, &q0_obj, &q1_obj, &ang_obj,
+            &n_qubits, &tau, &w_max, &max_terms_ss, &depol)) {
+        return NULL;
+    }
+    if (n_qubits < 1 || n_qubits > 64 || max_terms_ss < 1 ||
+        !isfinite(tau) || !isfinite(depol) || tau < 0.0 || depol < 0.0 || depol > 1.0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid scalar parameters for pauli_prop_run_u64.");
+        return NULL;
+    }
+
+    Py_buffer ix = {0}, iz = {0}, ic = {0};
+    Py_buffer op = {0}, q0 = {0}, q1 = {0}, ang = {0};
+    const int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    PyObject *result = NULL;
+    pp_term_t *terms = NULL;
+    size_t cap = 0;
+    pp_table_t tab = {0};
+
+    if (PyObject_GetBuffer(ix_obj, &ix, flags) ||
+        PyObject_GetBuffer(iz_obj, &iz, flags) ||
+        PyObject_GetBuffer(ic_obj, &ic, flags) ||
+        PyObject_GetBuffer(op_obj, &op, flags) ||
+        PyObject_GetBuffer(q0_obj, &q0, flags) ||
+        PyObject_GetBuffer(q1_obj, &q1, flags) ||
+        PyObject_GetBuffer(ang_obj, &ang, flags)) {
+        goto cleanup;
+    }
+
+    if (ix.ndim != 1 || iz.ndim != 1 || ic.ndim != 1 ||
+        op.ndim != 1 || q0.ndim != 1 || q1.ndim != 1 || ang.ndim != 2 ||
+        !is_uint64(&ix) || !is_uint64(&iz) || !is_float64(&ic) ||
+        !is_int32(&op) || !is_int32(&q0) || !is_int32(&q1) || !is_float64(&ang) ||
+        ix.shape[0] != iz.shape[0] || ix.shape[0] != ic.shape[0] ||
+        op.shape[0] != q0.shape[0] || op.shape[0] != q1.shape[0] ||
+        ang.shape[0] != op.shape[0] || ang.shape[1] != 3) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffer shapes or dtypes for pauli_prop_run_u64.");
+        goto cleanup;
+    }
+
+    size_t n_init = (size_t)ix.shape[0];
+    size_t n_ops = (size_t)op.shape[0];
+    size_t max_terms = (size_t)max_terms_ss;
+
+    const uint64_t *ix_ptr = (const uint64_t *)ix.buf;
+    const uint64_t *iz_ptr = (const uint64_t *)iz.buf;
+    const double *ic_ptr = (const double *)ic.buf;
+    const int32_t *op_ptr = (const int32_t *)op.buf;
+    const int32_t *q0_ptr = (const int32_t *)q0.buf;
+    const int32_t *q1_ptr = (const int32_t *)q1.buf;
+    const double *ang_ptr = (const double *)ang.buf;
+
+    const uint64_t valid_mask = (n_qubits == 64) ? ~0ULL : (((uint64_t)1ULL << (unsigned)n_qubits) - 1ULL);
+    for (size_t i = 0; i < n_init; i++) {
+        if (!isfinite(ic_ptr[i])) {
+            PyErr_SetString(PyExc_ValueError, "Non-finite coefficient in pauli_prop_run_u64.");
+            goto cleanup;
+        }
+        if ((ix_ptr[i] & ~valid_mask) != 0ULL || (iz_ptr[i] & ~valid_mask) != 0ULL) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Initial Pauli bitmask has bits set outside n_qubits in pauli_prop_run_u64.");
+            goto cleanup;
+        }
+    }
+    for (size_t k = 0; k < n_ops; k++) {
+        int32_t code_k = op_ptr[k];
+        if (code_k < 0 || code_k > 19) {
+            PyErr_SetString(PyExc_ValueError, "Invalid op_code in pauli_prop_run_u64 (expected 0..19).");
+            goto cleanup;
+        }
+        if (q0_ptr[k] < 0 || q0_ptr[k] >= n_qubits) {
+            PyErr_SetString(PyExc_ValueError, "q0 out of range in pauli_prop_run_u64.");
+            goto cleanup;
+        }
+        if (q1_ptr[k] >= n_qubits || q1_ptr[k] < -1) {
+            PyErr_SetString(PyExc_ValueError, "q1 out of range in pauli_prop_run_u64.");
+            goto cleanup;
+        }
+        if (code_k >= 11 && code_k <= 18 && (q1_ptr[k] < 0 || q1_ptr[k] == q0_ptr[k])) {
+            PyErr_SetString(PyExc_ValueError, "2-qubit gate requires distinct valid q0 and q1 in pauli_prop_run_u64.");
+            goto cleanup;
+        }
+        if (!isfinite(ang_ptr[3 * k]) || !isfinite(ang_ptr[3 * k + 1]) || !isfinite(ang_ptr[3 * k + 2])) {
+            PyErr_SetString(PyExc_ValueError, "Non-finite gate angle in pauli_prop_run_u64.");
+            goto cleanup;
+        }
+    }
+
+    if (pp_ensure_terms(&terms, &cap, n_init > 0 ? n_init : 16) != 0) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    for (size_t i = 0; i < n_init; i++) {
+        terms[i].x = ix_ptr[i];
+        terms[i].z = iz_ptr[i];
+        terms[i].c = ic_ptr[i];
+    }
+
+    size_t n_terms = n_init;
+    size_t peak = n_init;
+    double eps_hs = 0.0, eps_op = 0.0, hs_def = 0.0;
+    size_t total_dropped = 0;
+    double exp_val = 0.0;
+    int oom = 0;
+
+    Py_BEGIN_ALLOW_THREADS
+    double step_l2 = 0.0, step_l1 = 0.0;
+    size_t step_nd = 0;
+    pp_truncate_inplace(terms, &n_terms, tau, w_max, max_terms, &step_l2, &step_l1, &step_nd);
+    if (n_terms > peak) peak = n_terms;
+    if (step_nd > 0) {
+        eps_hs += step_l2;
+        eps_op += step_l1;
+        hs_def = hypot(hs_def, step_l2);
+        total_dropped += step_nd;
+    }
+
+    uint64_t active_mask = 0;
+    for (size_t i = 0; i < n_terms; i++) {
+        active_mask |= (terms[i].x | terms[i].z);
+    }
+
+    double damp = 1.0 - depol;
+    double damp2 = damp * damp;
+
+    for (size_t k = 0; k < n_ops; k++) {
+        if (n_terms == 0) break;
+        int32_t code = op_ptr[k];
+        int32_t qa = q0_ptr[k];
+        int32_t qb = (code >= 11 && code <= 18) ? q1_ptr[k] : -1;
+        uint64_t ba = (uint64_t)1ULL << qa;
+        uint64_t bb = (qb >= 0) ? ((uint64_t)1ULL << qb) : 0ULL;
+        uint64_t qmask = ba | bb;
+
+        if ((active_mask & qmask) == 0ULL) {
+            continue;
+        }
+        active_mask |= qmask;
+
+        int damped = 0;
+        if (depol > 0.0) {
+            damped = 1;
+            if (qb < 0) {
+                for (size_t i = 0; i < n_terms; i++) {
+                    if ((terms[i].x | terms[i].z) & ba) terms[i].c *= damp;
+                }
+            } else {
+                for (size_t i = 0; i < n_terms; i++) {
+                    uint64_t hit = (terms[i].x | terms[i].z) & qmask;
+                    if (hit) terms[i].c *= (hit == qmask) ? damp2 : damp;
+                }
+            }
+        }
+
+        int may_truncate = 0;
+        const double *a = ang_ptr + k * 3;
+        switch (code) {
+            case 0: /* x */
+                for (size_t i = 0; i < n_terms; i++) {
+                    if (terms[i].z & ba) terms[i].c = -terms[i].c;
+                }
+                break;
+            case 1: /* y */
+                for (size_t i = 0; i < n_terms; i++) {
+                    if ((terms[i].x ^ terms[i].z) & ba) terms[i].c = -terms[i].c;
+                }
+                break;
+            case 2: /* z */
+                for (size_t i = 0; i < n_terms; i++) {
+                    if (terms[i].x & ba) terms[i].c = -terms[i].c;
+                }
+                break;
+            case 3: /* h */
+                for (size_t i = 0; i < n_terms; i++) {
+                    uint64_t xm = terms[i].x, zm = terms[i].z;
+                    if ((xm ^ zm) & ba) {
+                        terms[i].x = xm ^ ba;
+                        terms[i].z = zm ^ ba;
+                    } else if (xm & ba) {
+                        terms[i].c = -terms[i].c;
+                    }
+                }
+                break;
+            case 4: /* s */
+                for (size_t i = 0; i < n_terms; i++) {
+                    if (terms[i].x & ba) {
+                        if (!(terms[i].z & ba)) terms[i].c = -terms[i].c;
+                        terms[i].z ^= ba;
+                    }
+                }
+                break;
+            case 5: /* sdg */
+                for (size_t i = 0; i < n_terms; i++) {
+                    if (terms[i].x & ba) {
+                        if (terms[i].z & ba) terms[i].c = -terms[i].c;
+                        terms[i].z ^= ba;
+                    }
+                }
+                break;
+            case 6: /* sx */
+                for (size_t i = 0; i < n_terms; i++) {
+                    if (terms[i].z & ba) {
+                        if (terms[i].x & ba) terms[i].c = -terms[i].c;
+                        terms[i].x ^= ba;
+                    }
+                }
+                break;
+            case 7: /* sxdg */
+                for (size_t i = 0; i < n_terms; i++) {
+                    if (terms[i].z & ba) {
+                        if (!(terms[i].x & ba)) terms[i].c = -terms[i].c;
+                        terms[i].x ^= ba;
+                    }
+                }
+                break;
+            case 8: /* rx */
+                if (pp_apply_rot1q_u64(0, ba, a[0], &terms, &cap, &n_terms, &tab) != 0) { oom = 1; break; }
+                may_truncate = 1;
+                break;
+            case 9: /* ry */
+                if (pp_apply_rot1q_u64(1, ba, a[0], &terms, &cap, &n_terms, &tab) != 0) { oom = 1; break; }
+                may_truncate = 1;
+                break;
+            case 10: /* rz / p / t / tdg */
+                if (pp_apply_rot1q_u64(2, ba, a[0], &terms, &cap, &n_terms, &tab) != 0) { oom = 1; break; }
+                may_truncate = 1;
+                break;
+            case 11: /* cx */
+                for (size_t i = 0; i < n_terms; i++) {
+                    uint64_t xm = terms[i].x, zm = terms[i].z;
+                    uint64_t xc = xm & ba;
+                    uint64_t zt = zm & bb;
+                    if (xc || zt) {
+                        if (xc && zt && (((xm & bb) != 0ULL) == ((zm & ba) != 0ULL))) {
+                            terms[i].c = -terms[i].c;
+                        }
+                        if (xc) terms[i].x = xm ^ bb;
+                        if (zt) terms[i].z = zm ^ ba;
+                    }
+                }
+                may_truncate = (w_max >= 0);
+                break;
+            case 12: /* cz */
+                for (size_t i = 0; i < n_terms; i++) {
+                    uint64_t xm = terms[i].x, zm = terms[i].z;
+                    if (xm & qmask) {
+                        uint64_t xa = xm & ba;
+                        uint64_t xb = xm & bb;
+                        uint64_t nzm = zm;
+                        if (xa) nzm ^= bb;
+                        if (xb) nzm ^= ba;
+                        if (xa && xb && (((zm & ba) != 0ULL) != ((zm & bb) != 0ULL))) {
+                            terms[i].c = -terms[i].c;
+                        }
+                        terms[i].z = nzm;
+                    }
+                }
+                may_truncate = (w_max >= 0);
+                break;
+            case 13: /* cy */
+                for (size_t i = 0; i < n_terms; i++) {
+                    uint64_t xm = terms[i].x, zm = terms[i].z;
+                    if ((xm | zm) & qmask) {
+                        int idx = ((xm & ba) ? 8 : 0) | ((zm & ba) ? 4 : 0) |
+                                  ((xm & bb) ? 2 : 0) | ((zm & bb) ? 1 : 0);
+                        uint64_t dx = (PP_CY_DX0[idx] ? ba : 0ULL) | (PP_CY_DX1[idx] ? bb : 0ULL);
+                        uint64_t dz = (PP_CY_DZ0[idx] ? ba : 0ULL) | (PP_CY_DZ1[idx] ? bb : 0ULL);
+                        terms[i].x = xm ^ dx;
+                        terms[i].z = zm ^ dz;
+                        terms[i].c *= PP_CY_SGN[idx];
+                    }
+                }
+                may_truncate = (w_max >= 0);
+                break;
+            case 14: /* swap */
+                for (size_t i = 0; i < n_terms; i++) {
+                    uint64_t xm = terms[i].x, zm = terms[i].z;
+                    uint64_t dx = xm & qmask;
+                    uint64_t dz = zm & qmask;
+                    if (dx && dx != qmask) terms[i].x = xm ^ qmask;
+                    if (dz && dz != qmask) terms[i].z = zm ^ qmask;
+                }
+                break;
+            case 15: /* iswap */
+                for (size_t i = 0; i < n_terms; i++) {
+                    uint64_t xm = terms[i].x, zm = terms[i].z;
+                    if ((xm | zm) & qmask) {
+                        int idx = ((xm & ba) ? 8 : 0) | ((zm & ba) ? 4 : 0) |
+                                  ((xm & bb) ? 2 : 0) | ((zm & bb) ? 1 : 0);
+                        uint64_t dx = (PP_ISWAP_DX0[idx] ? ba : 0ULL) | (PP_ISWAP_DX1[idx] ? bb : 0ULL);
+                        uint64_t dz = (PP_ISWAP_DZ0[idx] ? ba : 0ULL) | (PP_ISWAP_DZ1[idx] ? bb : 0ULL);
+                        terms[i].x = xm ^ dx;
+                        terms[i].z = zm ^ dz;
+                        terms[i].c *= PP_ISWAP_SGN[idx];
+                    }
+                }
+                may_truncate = (w_max >= 0);
+                break;
+            case 16: /* rxx */
+                if (pp_apply_rot2q_u64(0, qmask, a[0], &terms, &cap, &n_terms, &tab) != 0) { oom = 1; break; }
+                may_truncate = 1;
+                break;
+            case 17: /* ryy */
+                if (pp_apply_rot2q_u64(1, qmask, a[0], &terms, &cap, &n_terms, &tab) != 0) { oom = 1; break; }
+                may_truncate = 1;
+                break;
+            case 18: /* rzz */
+                if (pp_apply_rot2q_u64(2, qmask, a[0], &terms, &cap, &n_terms, &tab) != 0) { oom = 1; break; }
+                may_truncate = 1;
+                break;
+            case 19: /* u(theta, phi, lam) -> rz(phi), ry(theta), rz(lam) */
+                if (pp_apply_rot1q_u64(2, ba, a[1], &terms, &cap, &n_terms, &tab) != 0 ||
+                    pp_apply_rot1q_u64(1, ba, a[0], &terms, &cap, &n_terms, &tab) != 0 ||
+                    pp_apply_rot1q_u64(2, ba, a[2], &terms, &cap, &n_terms, &tab) != 0) {
+                    oom = 1;
+                    break;
+                }
+                may_truncate = 1;
+                break;
+            default:
+                break;
+        }
+        if (oom) break;
+
+        if (n_terms > peak) peak = n_terms;
+        if (damped || may_truncate) {
+            pp_truncate_inplace(terms, &n_terms, tau, w_max, max_terms, &step_l2, &step_l1, &step_nd);
+            if (step_nd > 0) {
+                eps_hs += step_l2;
+                eps_op += step_l1;
+                hs_def = hypot(hs_def, step_l2);
+                total_dropped += step_nd;
+            }
+        }
+    }
+
+    if (!oom) {
+        for (size_t i = 0; i < n_terms; i++) {
+            if (terms[i].x == 0ULL) {
+                exp_val += terms[i].c;
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    if (oom) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+
+    result = Py_BuildValue(
+        "(ddddKKK)",
+        exp_val,
+        eps_hs,
+        eps_op,
+        hs_def,
+        (unsigned long long)peak,
+        (unsigned long long)n_terms,
+        (unsigned long long)total_dropped
+    );
+
+cleanup:
+    pp_table_free(&tab);
+    free(terms);
+    if (ang.obj) PyBuffer_Release(&ang);
+    if (q1.obj) PyBuffer_Release(&q1);
+    if (q0.obj) PyBuffer_Release(&q0);
+    if (op.obj) PyBuffer_Release(&op);
+    if (ic.obj) PyBuffer_Release(&ic);
+    if (iz.obj) PyBuffer_Release(&iz);
+    if (ix.obj) PyBuffer_Release(&ix);
+    return result;
+}
+
+
+/* -------------------------------------------------------------------------
+ * Fused GIL-free OpenMP/SIMD Density-Matrix Gate & Superoperator Tape Engine
+ * Exploits exact 2n-qubit Liouville isomorphism (ket: 0..n-1, bra: n..2n-1)
+ * with zero temporary 4^n allocations and adaptive batch/inner parallelism.
+ * op_type: 0=1Q superop(4x4 on q0,q0+n), 1=CX(q0,q1), 2=CZ(q0,q1),
+ *          3=SWAP(q0,q1), 4=2Q unitary U(q0,q1) + U*(q0+n,q1+n).
+ * ------------------------------------------------------------------------- */
+static inline void density_apply_2q_unit(
+    Complex *s,
+    size_t dim,
+    size_t two_n,
+    size_t qa,
+    size_t qb,
+    const Complex *u,
+    int par_inner
+)
+{
+    const size_t sh0 = two_n - 1u - qa;
+    const size_t sh1 = two_n - 1u - qb;
+    const size_t m0 = ((size_t)1u) << sh0;
+    const size_t m1 = ((size_t)1u) << sh1;
+    size_t ss[2] = {sh0, sh1};
+    sort_shifts_small(ss, 2);
+    const size_t s_lo = ss[0], s_hi = ss[1];
+    const size_t n_quads = dim >> 2u;
+    const size_t m_lo = ((size_t)1u) << s_lo;
+    const size_t n_blocks = n_quads >> s_lo;
+    if (m_lo >= 2u && n_blocks >= 4u) {
+        if (par_inner) {
+#ifdef _OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                char *p0 = (char *)(s + i0);
+                char *p1 = (char *)(s + (i0 | m1));
+                char *p2 = (char *)(s + (i0 | m0));
+                char *p3 = (char *)(s + (i0 | m0 | m1));
+                simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, m_lo, u);
+            }
+        } else {
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                char *p0 = (char *)(s + i0);
+                char *p1 = (char *)(s + (i0 | m1));
+                char *p2 = (char *)(s + (i0 | m0));
+                char *p3 = (char *)(s + (i0 | m0 | m1));
+                simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, m_lo, u);
+            }
+        }
+    } else if (m_lo >= 2u) {
+        if (par_inner) {
+            const size_t n_chunks = 64u;
+            const size_t chunk = (m_lo + n_chunks - 1u) / n_chunks;
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    const size_t off = c * chunk;
+                    if (off < m_lo) {
+                        const size_t cnt = (off + chunk <= m_lo) ? chunk : (m_lo - off);
+                        char *p0 = (char *)(s + i0 + off);
+                        char *p1 = (char *)(s + (i0 | m1) + off);
+                        char *p2 = (char *)(s + (i0 | m0) + off);
+                        char *p3 = (char *)(s + (i0 | m0 | m1) + off);
+                        simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, cnt, u);
+                    }
+                }
+            }
+        } else {
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                char *p0 = (char *)(s + i0);
+                char *p1 = (char *)(s + (i0 | m1));
+                char *p2 = (char *)(s + (i0 | m0));
+                char *p3 = (char *)(s + (i0 | m0 | m1));
+                simd_apply_2q_range_hoisted(p0, p1, p2, p3, p0, p1, p2, p3, m_lo, u);
+            }
+        }
+    } else {
+        if (par_inner) {
+#ifdef _OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (size_t k = 0; k < n_quads; ++k) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                const size_t idx[4] = {i0, i0 | m1, i0 | m0, i0 | m0 | m1};
+                const double ar0 = s[idx[0]].real, ai0 = s[idx[0]].imag;
+                const double ar1 = s[idx[1]].real, ai1 = s[idx[1]].imag;
+                const double ar2 = s[idx[2]].real, ai2 = s[idx[2]].imag;
+                const double ar3 = s[idx[3]].real, ai3 = s[idx[3]].imag;
+                for (int row = 0; row < 4; ++row) {
+                    const Complex *ur = u + 4 * row;
+                    s[idx[row]].real =
+                        (ur[0].real * ar0 - ur[0].imag * ai0) +
+                        (ur[1].real * ar1 - ur[1].imag * ai1) +
+                        (ur[2].real * ar2 - ur[2].imag * ai2) +
+                        (ur[3].real * ar3 - ur[3].imag * ai3);
+                    s[idx[row]].imag =
+                        (ur[0].real * ai0 + ur[0].imag * ar0) +
+                        (ur[1].real * ai1 + ur[1].imag * ar1) +
+                        (ur[2].real * ai2 + ur[2].imag * ar2) +
+                        (ur[3].real * ai3 + ur[3].imag * ar3);
+                }
+            }
+        } else {
+            for (size_t k = 0; k < n_quads; ++k) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                const size_t idx[4] = {i0, i0 | m1, i0 | m0, i0 | m0 | m1};
+                const double ar0 = s[idx[0]].real, ai0 = s[idx[0]].imag;
+                const double ar1 = s[idx[1]].real, ai1 = s[idx[1]].imag;
+                const double ar2 = s[idx[2]].real, ai2 = s[idx[2]].imag;
+                const double ar3 = s[idx[3]].real, ai3 = s[idx[3]].imag;
+                for (int row = 0; row < 4; ++row) {
+                    const Complex *ur = u + 4 * row;
+                    s[idx[row]].real =
+                        (ur[0].real * ar0 - ur[0].imag * ai0) +
+                        (ur[1].real * ar1 - ur[1].imag * ai1) +
+                        (ur[2].real * ar2 - ur[2].imag * ai2) +
+                        (ur[3].real * ar3 - ur[3].imag * ai3);
+                    s[idx[row]].imag =
+                        (ur[0].real * ai0 + ur[0].imag * ar0) +
+                        (ur[1].real * ai1 + ur[1].imag * ar1) +
+                        (ur[2].real * ai2 + ur[2].imag * ar2) +
+                        (ur[3].real * ai3 + ur[3].imag * ar3);
+                }
+            }
+        }
+    }
+}
+
+static inline void density_swap_ranges(Complex *a, Complex *b, size_t cnt)
+{
+    for (size_t i = 0; i < cnt; ++i) {
+        Complex tmp = a[i];
+        a[i] = b[i];
+        b[i] = tmp;
+    }
+}
+
+static inline void density_negate_range(Complex *a, size_t cnt)
+{
+    for (size_t i = 0; i < cnt; ++i) {
+        a[i].real = -a[i].real;
+        a[i].imag = -a[i].imag;
+    }
+}
+
+static inline void density_apply_perm_2q(
+    Complex *s,
+    size_t dim,
+    size_t two_n,
+    size_t qa,
+    size_t qb,
+    int kind, /* 1=CX(qa,qb), 2=CZ(qa,qb), 3=SWAP(qa,qb) */
+    int par_inner
+)
+{
+    const size_t sh0 = two_n - 1u - qa;
+    const size_t sh1 = two_n - 1u - qb;
+    const size_t m0 = ((size_t)1u) << sh0;
+    const size_t m1 = ((size_t)1u) << sh1;
+    size_t ss[2] = {sh0, sh1};
+    sort_shifts_small(ss, 2);
+    const size_t s_lo = ss[0], s_hi = ss[1];
+    const size_t n_quads = dim >> 2u;
+    const size_t m_lo = ((size_t)1u) << s_lo;
+    const size_t n_blocks = n_quads >> s_lo;
+    if (m_lo >= 2u && n_blocks >= 4u) {
+        if (par_inner) {
+#ifdef _OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                if (kind == 1) {
+                    density_swap_ranges(s + (i0 | m0), s + (i0 | m0 | m1), m_lo);
+                } else if (kind == 2) {
+                    density_negate_range(s + (i0 | m0 | m1), m_lo);
+                } else {
+                    density_swap_ranges(s + (i0 | m1), s + (i0 | m0), m_lo);
+                }
+            }
+        } else {
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                if (kind == 1) {
+                    density_swap_ranges(s + (i0 | m0), s + (i0 | m0 | m1), m_lo);
+                } else if (kind == 2) {
+                    density_negate_range(s + (i0 | m0 | m1), m_lo);
+                } else {
+                    density_swap_ranges(s + (i0 | m1), s + (i0 | m0), m_lo);
+                }
+            }
+        }
+    } else if (m_lo >= 2u) {
+        if (par_inner) {
+            const size_t n_chunks = 64u;
+            const size_t chunk = (m_lo + n_chunks - 1u) / n_chunks;
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    const size_t off = c * chunk;
+                    if (off < m_lo) {
+                        const size_t cnt = (off + chunk <= m_lo) ? chunk : (m_lo - off);
+                        if (kind == 1) {
+                            density_swap_ranges(s + (i0 | m0) + off, s + (i0 | m0 | m1) + off, cnt);
+                        } else if (kind == 2) {
+                            density_negate_range(s + (i0 | m0 | m1) + off, cnt);
+                        } else {
+                            density_swap_ranges(s + (i0 | m1) + off, s + (i0 | m0) + off, cnt);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (size_t bk = 0; bk < n_blocks; ++bk) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(bk << s_lo, s_lo), s_hi);
+                if (kind == 1) {
+                    density_swap_ranges(s + (i0 | m0), s + (i0 | m0 | m1), m_lo);
+                } else if (kind == 2) {
+                    density_negate_range(s + (i0 | m0 | m1), m_lo);
+                } else {
+                    density_swap_ranges(s + (i0 | m1), s + (i0 | m0), m_lo);
+                }
+            }
+        }
+    } else {
+        if (par_inner) {
+#ifdef _OPENMP
+            #pragma omp for schedule(static)
+#endif
+            for (size_t k = 0; k < n_quads; ++k) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                if (kind == 1) {
+                    Complex tmp = s[i0 | m0];
+                    s[i0 | m0] = s[i0 | m0 | m1];
+                    s[i0 | m0 | m1] = tmp;
+                } else if (kind == 2) {
+                    s[i0 | m0 | m1].real = -s[i0 | m0 | m1].real;
+                    s[i0 | m0 | m1].imag = -s[i0 | m0 | m1].imag;
+                } else {
+                    Complex tmp = s[i0 | m1];
+                    s[i0 | m1] = s[i0 | m0];
+                    s[i0 | m0] = tmp;
+                }
+            }
+        } else {
+            for (size_t k = 0; k < n_quads; ++k) {
+                const size_t i0 = insert_zero_bit(insert_zero_bit(k, s_lo), s_hi);
+                if (kind == 1) {
+                    Complex tmp = s[i0 | m0];
+                    s[i0 | m0] = s[i0 | m0 | m1];
+                    s[i0 | m0 | m1] = tmp;
+                } else if (kind == 2) {
+                    s[i0 | m0 | m1].real = -s[i0 | m0 | m1].real;
+                    s[i0 | m0 | m1].imag = -s[i0 | m0 | m1].imag;
+                } else {
+                    Complex tmp = s[i0 | m1];
+                    s[i0 | m1] = s[i0 | m0];
+                    s[i0 | m0] = tmp;
+                }
+            }
+        }
+    }
+}
+
+static PyObject *execute_density_tape(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *rho_obj, *op_obj, *q_obj, *mat_obj, *off_obj;
+    if (!PyArg_ParseTuple(args, "OOOOO", &rho_obj, &op_obj, &q_obj, &mat_obj, &off_obj)) {
+        return NULL;
+    }
+
+    Py_buffer rho_buf = {0}, op_buf = {0}, q_buf = {0}, mat_buf = {0}, off_buf = {0};
+    const int rflags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+    const int wflags = PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
+
+    if (PyObject_GetBuffer(rho_obj, &rho_buf, wflags) ||
+        PyObject_GetBuffer(op_obj, &op_buf, rflags) ||
+        PyObject_GetBuffer(q_obj, &q_buf, rflags) ||
+        PyObject_GetBuffer(mat_obj, &mat_buf, rflags) ||
+        PyObject_GetBuffer(off_obj, &off_buf, rflags)) {
+        goto cleanup;
+    }
+
+    if (!is_complex128(&rho_buf) || (rho_buf.ndim != 1 && rho_buf.ndim != 2) ||
+        !is_int32(&op_buf) || op_buf.ndim != 1 ||
+        !is_int32(&q_buf) || q_buf.ndim != 2 || q_buf.shape[1] != 2 ||
+        !is_complex128(&mat_buf) || mat_buf.ndim != 1 ||
+        !is_int64(&off_buf) || off_buf.ndim != 1 ||
+        q_buf.shape[0] != op_buf.shape[0] || off_buf.shape[0] != op_buf.shape[0]) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffer shapes or dtypes for execute_density_tape.");
+        goto cleanup;
+    }
+    if (overlap(&rho_buf, &op_buf) || overlap(&rho_buf, &q_buf) ||
+        overlap(&rho_buf, &mat_buf) || overlap(&rho_buf, &off_buf)) {
+        PyErr_SetString(PyExc_ValueError, "Overlapping buffers in execute_density_tape.");
+        goto cleanup;
+    }
+    if (!finite_buffer(&rho_buf) || !finite_buffer(&mat_buf)) {
+        PyErr_SetString(PyExc_ValueError, "execute_density_tape requires finite density and operator matrix entries.");
+        goto cleanup;
+    }
+
+    size_t rows = (rho_buf.ndim == 2) ? (size_t)rho_buf.shape[0] : 1u;
+    size_t dim = (rho_buf.ndim == 2) ? (size_t)rho_buf.shape[1] : (size_t)rho_buf.shape[0];
+    if (dim < 4u || (dim & (dim - 1u)) != 0u) {
+        PyErr_SetString(PyExc_ValueError, "Density matrix dimension must be 4^n (n >= 1).");
+        goto cleanup;
+    }
+    size_t two_n = 0u;
+    for (size_t tmp = dim; tmp > 1u; tmp >>= 1u) {
+        two_n++;
+    }
+    if ((two_n & 1u) != 0u) {
+        PyErr_SetString(PyExc_ValueError, "Density matrix dimension must be an even power of 2 (4^n).");
+        goto cleanup;
+    }
+    size_t n = two_n >> 1u;
+    size_t n_ops = (size_t)op_buf.shape[0];
+    size_t mat_len = (size_t)mat_buf.shape[0];
+
+    const int32_t *op_ptr = (const int32_t *)op_buf.buf;
+    const int32_t *q_ptr = (const int32_t *)q_buf.buf;
+    const Complex *mat_ptr = (const Complex *)mat_buf.buf;
+    const int64_t *off_ptr = (const int64_t *)off_buf.buf;
+    Complex *base_rho = (Complex *)rho_buf.buf;
+
+    for (size_t g = 0; g < n_ops; ++g) {
+        int32_t kind = op_ptr[g];
+        int32_t qa = q_ptr[2u * g];
+        int32_t qb = q_ptr[2u * g + 1u];
+        if (kind < 0 || kind > 4) {
+            PyErr_SetString(PyExc_ValueError, "Invalid op_type in execute_density_tape (expected 0..4).");
+            goto cleanup;
+        }
+        if (qa < 0 || (size_t)qa >= n) {
+            PyErr_SetString(PyExc_ValueError, "q0 out of range in execute_density_tape.");
+            goto cleanup;
+        }
+        if (kind >= 1 && (qb < 0 || (size_t)qb >= n || qa == qb)) {
+            PyErr_SetString(PyExc_ValueError, "Invalid 2-qubit target indices in execute_density_tape.");
+            goto cleanup;
+        }
+        if (kind == 0 || kind == 4) {
+            int64_t off = off_ptr[g];
+            if (off < 0 || (size_t)off > mat_len || mat_len - (size_t)off < 16u) {
+                PyErr_SetString(PyExc_ValueError, "Matrix offset out of range in execute_density_tape.");
+                goto cleanup;
+            }
+        }
+    }
+
+    if (rows > 0u && n_ops > 0u) {
+        const int par_batch = (rows >= 2u && dim >= 64u);
+        const int par_inner = (!par_batch && dim >= 4096u);
+        Py_BEGIN_ALLOW_THREADS
+        if (par_batch) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t r = 0; r < rows; ++r) {
+                Complex *s = base_rho + r * dim;
+                Complex u_conj[16];
+                for (size_t g = 0; g < n_ops; ++g) {
+                    const int32_t kind = op_ptr[g];
+                    const size_t qa = (size_t)q_ptr[2u * g];
+                    if (kind == 0) {
+                        const Complex *u = mat_ptr + (size_t)off_ptr[g];
+                        density_apply_2q_unit(s, dim, two_n, qa, qa + n, u, 0);
+                    } else if (kind == 1 || kind == 2 || kind == 3) {
+                        const size_t qb = (size_t)q_ptr[2u * g + 1u];
+                        density_apply_perm_2q(s, dim, two_n, qa, qb, kind, 0);
+                        density_apply_perm_2q(s, dim, two_n, qa + n, qb + n, kind, 0);
+                    } else {
+                        const size_t qb = (size_t)q_ptr[2u * g + 1u];
+                        const Complex *u = mat_ptr + (size_t)off_ptr[g];
+                        for (int j = 0; j < 16; ++j) {
+                            u_conj[j].real = u[j].real;
+                            u_conj[j].imag = -u[j].imag;
+                        }
+                        density_apply_2q_unit(s, dim, two_n, qa, qb, u, 0);
+                        density_apply_2q_unit(s, dim, two_n, qa + n, qb + n, u_conj, 0);
+                    }
+                }
+            }
+        } else {
+#ifdef _OPENMP
+            #pragma omp parallel if(par_inner)
+#endif
+            {
+                Complex u_conj[16];
+                for (size_t r = 0; r < rows; ++r) {
+                    Complex *s = base_rho + r * dim;
+                    for (size_t g = 0; g < n_ops; ++g) {
+                        const int32_t kind = op_ptr[g];
+                        const size_t qa = (size_t)q_ptr[2u * g];
+                        if (kind == 0) {
+                            const Complex *u = mat_ptr + (size_t)off_ptr[g];
+                            density_apply_2q_unit(s, dim, two_n, qa, qa + n, u, par_inner);
+                        } else if (kind == 1 || kind == 2 || kind == 3) {
+                            const size_t qb = (size_t)q_ptr[2u * g + 1u];
+                            density_apply_perm_2q(s, dim, two_n, qa, qb, kind, par_inner);
+                            density_apply_perm_2q(s, dim, two_n, qa + n, qb + n, kind, par_inner);
+                        } else {
+                            const size_t qb = (size_t)q_ptr[2u * g + 1u];
+                            const Complex *u = mat_ptr + (size_t)off_ptr[g];
+                            for (int j = 0; j < 16; ++j) {
+                                u_conj[j].real = u[j].real;
+                                u_conj[j].imag = -u[j].imag;
+                            }
+                            density_apply_2q_unit(s, dim, two_n, qa, qb, u, par_inner);
+                            density_apply_2q_unit(s, dim, two_n, qa + n, qb + n, u_conj, par_inner);
+                        }
+                    }
+                }
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+
+    PyBuffer_Release(&rho_buf);
+    PyBuffer_Release(&op_buf);
+    PyBuffer_Release(&q_buf);
+    PyBuffer_Release(&mat_buf);
+    PyBuffer_Release(&off_buf);
+    Py_RETURN_NONE;
+
+cleanup:
+    if (rho_buf.obj) PyBuffer_Release(&rho_buf);
+    if (op_buf.obj) PyBuffer_Release(&op_buf);
+    if (q_buf.obj) PyBuffer_Release(&q_buf);
+    if (mat_buf.obj) PyBuffer_Release(&mat_buf);
+    if (off_buf.obj) PyBuffer_Release(&off_buf);
+    return NULL;
 }
 
 static PyMethodDef methods[] = {
@@ -10717,6 +14681,10 @@ static PyMethodDef methods[] = {
      "Fused 4-stage GIL-free OpenMP C99 2-site DMRG/TDVP effective Hamiltonian matvec across arbitrary qubits."},
     {"mps_overlap", mps_overlap, METH_VARARGS,
      "Single-call C99 exact MPS-MPS inner product <phi|psi> across arbitrary qubit counts."},
+    {"execute_density_tape", execute_density_tape, METH_VARARGS,
+     "Execute fused 1Q superoperator + 2Q unitary/CX/CZ/SWAP density-matrix tape in-place in GIL-free OpenMP/SIMD C99."},
+    {"pauli_prop_run_u64", pauli_prop_run_u64, METH_VARARGS,
+     "GIL-free 64-bit bitpacked C99 Heisenberg Pauli-propagation engine with fused weight/tau truncation."},
     {"kernel_capabilities", kernel_capabilities, METH_NOARGS,
      "Return active SIMD and OpenMP capabilities of the compiled CPU kernel."},
     {"simd_capabilities", simd_capabilities, METH_NOARGS,
@@ -10730,5 +14698,11 @@ static struct PyModuleDef module = {
 
 PyMODINIT_FUNC PyInit__cpu_kernels(void)
 {
+#if OPENQML_CAN_AVX2_RUNTIME
+    (void)_openqml_has_avx2_fma();
+#endif
+#if OPENQML_CAN_AVX512_RUNTIME
+    (void)_openqml_has_avx512();
+#endif
     return PyModule_Create(&module);
 }

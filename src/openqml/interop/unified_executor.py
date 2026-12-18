@@ -535,6 +535,9 @@ class UnifiedExecutionSession:
                     "reset, or mid-circuit measurements; use mode='sampler' or mode='estimator'."
                 )
             dense_backend = "numpy" if active_backend in ("torch", "jax") else active_backend
+            if active_backend in ("torch", "jax"):
+                base_meta["requested_backend"] = backend_name
+                base_meta["backend"] = "numpy"
             sim_res = _dense_execute(circuit, backend=dense_backend)
             if sim_res.statevector is None:
                 raise ValidationError(
@@ -565,6 +568,9 @@ class UnifiedExecutionSession:
                     f"seed must be an integer or None; got {type(run_seed).__name__}."
                 )
             dense_backend = "numpy" if active_backend in ("torch", "jax") else active_backend
+            if active_backend in ("torch", "jax"):
+                base_meta["requested_backend"] = backend_name
+                base_meta["backend"] = "numpy"
             sim_res = _dense_execute(circuit, backend=dense_backend, shots=n_shots, seed=run_seed)
             raw_counts = dict(sim_res.counts)
             bit_len = (
@@ -614,8 +620,21 @@ class UnifiedExecutionSession:
             target_order="big",
             target_format="openqml",
         )
+        backend_caps = getattr(active_backend, "capabilities", None)
+        is_native_sampled_or_qpu = backend_caps is not None and (
+            getattr(backend_caps, "device_type", None) == "QPU"
+            or not getattr(backend_caps, "exact_expectations", True)
+        )
         if n_shots is None:
             exp_val = float(_dense_expectation(circuit, obs_openqml, backend=active_backend))
+        elif is_native_sampled_or_qpu:
+            shot_backend = (
+                active_backend.with_shots(n_shots)
+                if hasattr(active_backend, "with_shots")
+                else active_backend
+            )
+            exp_val = float(_dense_expectation(circuit, obs_openqml, backend=shot_backend))
+            base_meta["shots"] = n_shots
         else:
             rng = np.random.default_rng(None if run_seed is None else int(run_seed))
             terms = (obs_openqml,) if isinstance(obs_openqml, PauliString) else obs_openqml.terms
@@ -683,11 +702,16 @@ class UnifiedExecutionSession:
         n_qubits = ref_ir.num_qubits
         unitary = _is_unitary_circuit(ref_ir)
 
+        cv_backend = "numpy" if self.backend in ("torch", "jax") else self.backend
         ref_sv: np.ndarray | None = None
         if unitary:
-            ref_sv = np.asarray(_dense_execute(ref_ir).statevector, dtype=np.complex128)
+            ref_sv = np.asarray(
+                _dense_execute(ref_ir, backend=cv_backend).statevector, dtype=np.complex128
+            )
 
-        ref_counts = dict(_dense_execute(ref_ir, shots=n_shots, seed=run_seed).counts)
+        ref_counts = dict(
+            _dense_execute(ref_ir, backend=cv_backend, shots=n_shots, seed=run_seed).counts
+        )
 
         obs_openqml = None
         ref_exp: float | None = None
@@ -700,7 +724,7 @@ class UnifiedExecutionSession:
                 target_format="openqml",
             )
             if unitary:
-                ref_exp = float(_dense_expectation(ref_ir, obs_openqml))
+                ref_exp = float(_dense_expectation(ref_ir, obs_openqml, backend=cv_backend))
 
         sv_fidelities: dict[str, float] = {}
         exp_errors: dict[str, float] = {}
@@ -716,15 +740,19 @@ class UnifiedExecutionSession:
                 tgt_ir, _ = self._to_bound_ir(conv_res.output, source_dialect=tgt_dialect)
 
             if unitary and ref_sv is not None and _is_unitary_circuit(tgt_ir):
-                tgt_sv = np.asarray(_dense_execute(tgt_ir).statevector, dtype=np.complex128)
+                tgt_sv = np.asarray(
+                    _dense_execute(tgt_ir, backend=cv_backend).statevector, dtype=np.complex128
+                )
                 fid = float(min(1.0, abs(np.vdot(ref_sv, tgt_sv)) ** 2))
                 sv_fidelities[tgt_dialect] = fid
 
-            tgt_counts = dict(_dense_execute(tgt_ir, shots=n_shots, seed=run_seed).counts)
+            tgt_counts = dict(
+                _dense_execute(tgt_ir, backend=cv_backend, shots=n_shots, seed=run_seed).counts
+            )
             tvd_by_dialect[tgt_dialect] = _tvd_from_counts(ref_counts, tgt_counts)
 
             if obs_openqml is not None and ref_exp is not None and _is_unitary_circuit(tgt_ir):
-                tgt_exp = float(_dense_expectation(tgt_ir, obs_openqml))
+                tgt_exp = float(_dense_expectation(tgt_ir, obs_openqml, backend=cv_backend))
                 dialect_exps[tgt_dialect] = tgt_exp
                 exp_errors[tgt_dialect] = abs(tgt_exp - ref_exp)
 

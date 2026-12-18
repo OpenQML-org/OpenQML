@@ -43,8 +43,14 @@ def _append_amplitudes(builder: CircuitBuilder, values: np.ndarray) -> None:
     """Prepare a real prefix on its low wires with uniformly controlled Y rotations."""
     from ..interop.gate_synthesis import _emit_multiplexed_rot
 
-    width = (values.size - 1).bit_length()
-    weights = np.pad(values, (0, (1 << width) - values.size))
+    arr = np.asarray(values)
+    if np.iscomplexobj(arr):
+        if arr.size and float(np.max(np.abs(np.imag(arr)))) > 1e-12:
+            raise QuantumAIError("Amplitude circuit export requires real-valued amplitudes.")
+        arr = np.real(arr)
+    arr = np.asarray(arr, dtype=np.float64).reshape(-1)
+    width = (arr.size - 1).bit_length()
+    weights = np.pad(arr, (0, (1 << width) - arr.size))
     levels = []
     for _ in range(width):
         even, odd = weights[::2], weights[1::2]

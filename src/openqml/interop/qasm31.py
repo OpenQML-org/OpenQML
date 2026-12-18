@@ -654,7 +654,13 @@ class CrossFrameworkPipeline:
 
                 cert_circuit = _remap_circuit(cur)
 
-        if cert_circuit is not None:
+        if (
+            cert_circuit is not None
+            and not ref_circuit.has_effects
+            and not cert_circuit.has_effects
+            and not ref_circuit.parameters
+            and not cert_circuit.parameters
+        ):
             cert = semantic_diff(
                 ref_circuit, cert_circuit, ignore_global_phase=True, atol=self.config.atol
             )

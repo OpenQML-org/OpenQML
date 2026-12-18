@@ -1,5 +1,9 @@
 """Interop operations over the shared OpenQML representation and compute service."""
 
+import functools as _functools
+import sys as _sys
+from types import ModuleType as _ModuleType
+
 from .._lazy import resolve as _resolve
 
 _EXPORTS = {
@@ -96,3 +100,29 @@ def __getattr__(name):
 
 def __dir__():
     return sorted(set(globals()) | _EXPORTS.keys())
+
+
+class _CallableSubmoduleExport:
+    def __init__(self, module, func):
+        self._module = module
+        self._func = func
+        _functools.update_wrapper(self, func)
+
+    def __call__(self, *args, **kwargs):
+        return self._func(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def __dir__(self):
+        return sorted(set(dir(self._func)) | set(dir(self._module)))
+
+
+class _InteropModule(_ModuleType):
+    def __setattr__(self, name, value):
+        if isinstance(value, _ModuleType) and name in _EXPORTS and _EXPORTS[name][1] is not None:
+            value = _CallableSubmoduleExport(value, getattr(value, _EXPORTS[name][1]))
+        super().__setattr__(name, value)
+
+
+_sys.modules[__name__].__class__ = _InteropModule

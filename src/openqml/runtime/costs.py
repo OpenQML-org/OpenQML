@@ -458,15 +458,23 @@ def estimate_memory_flops(
 def _flatten_operations(operations):
     """Expand nested control-flow blocks into a flat operation list."""
     flat = []
+    seen_blocks = set()
     stack = [iter(operations)]
     while stack:
         for op in stack[-1]:
             flat.append(op)
             blocks = getattr(op, "blocks", ())
             if blocks:
+                pushed = False
                 for block in reversed(blocks):
+                    bid = id(block)
+                    if bid in seen_blocks:
+                        continue
+                    seen_blocks.add(bid)
                     stack.append(iter(getattr(block, "operations", block)))
-                break
+                    pushed = True
+                if pushed:
+                    break
         else:
             stack.pop()
     return flat
@@ -1248,8 +1256,10 @@ class BudgetLedger:
 
     def reserve(self, cost):
         value = real(cost)
+        if value < 0:
+            raise ValidationError("Reserved cost must be nonnegative.")
         with self._lock:
-            if value < 0 or self._reserved + value > self.limit:
+            if self._reserved + value > self.limit:
                 raise ResourceError("Session spending budget would be exceeded.")
             self._reserved += value
 

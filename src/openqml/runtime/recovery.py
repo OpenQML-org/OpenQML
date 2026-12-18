@@ -48,6 +48,8 @@ class RecoveryPolicy:
             value = real(getattr(self, name))
             if value < 0 or (name == "max_elapsed" and value == 0):
                 raise ValidationError(f"{name} must be nonnegative; max_elapsed must be positive.")
+        if self.initial_delay > self.max_delay:
+            raise ValidationError("initial_delay cannot exceed max_delay.")
         if not isinstance(self.retry_exceptions, tuple) or any(
             not isinstance(cls, type) or not issubclass(cls, Exception)
             for cls in self.retry_exceptions

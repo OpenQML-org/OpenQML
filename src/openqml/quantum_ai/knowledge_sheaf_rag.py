@@ -70,6 +70,8 @@ def kg_multihop_infer(
     for kraus_ops in relation_path:
         rho_curr = apply_cptp_channel(rho_curr, kraus_ops)
 
+    if not candidate_entities:
+        raise ValueError("candidate_entities must be non-empty.")
     scores = np.array(
         [
             float(np.real(np.trace(np.asarray(e, dtype=np.complex128) @ rho_curr)))
@@ -137,14 +139,18 @@ def quantum_interference_retrieve(
     """Amplify sheaf-consistent multi-hop chains via coherent phase interference."""
     if n_candidates <= 0:
         raise ValueError("n_candidates must be positive")
-    m = len(consistent_indices)
+    unique_indices = sorted({int(idx) for idx in consistent_indices})
+    for idx in unique_indices:
+        if idx < 0 or idx >= n_candidates:
+            raise ValueError(f"consistent index {idx} out of range [0, {n_candidates})")
+    m = len(unique_indices)
     s = np.ones(n_candidates, dtype=np.complex128) / np.sqrt(n_candidates)
     psi = s.copy()
     classical_probs = np.full(n_candidates, 1.0 / n_candidates, dtype=np.float64)
 
     if m == 0 or m == n_candidates:
         q_probs = np.abs(psi) ** 2
-        c_mass = float(np.sum(q_probs[consistent_indices])) if m > 0 else 0.0
+        c_mass = float(np.sum(q_probs[unique_indices])) if m > 0 else 0.0
         return InterferenceRetrievalResult(
             quantum_probs=q_probs,
             classical_incoherent_probs=classical_probs,
@@ -154,20 +160,26 @@ def quantum_interference_retrieve(
             grover_iterations=0,
         )
 
-    iters = (
-        int(n_iters)
-        if n_iters is not None
-        else max(1, int(np.floor((np.pi / 4.0) * np.sqrt(n_candidates / m))))
-    )
+    if n_iters is not None:
+        iters = max(0, int(n_iters))
+    else:
+        theta = float(np.arcsin(np.sqrt(m / n_candidates)))
+        optimal_k = int(np.floor(np.pi / (4.0 * theta)))
+        # Avoid Grover over-rotation when m >= N/2 (sin^2((2k+1)*theta) < m/N)
+        if np.sin((2 * optimal_k + 1) * theta) ** 2 <= (m / n_candidates) + 1e-12:
+            iters = 0
+        else:
+            iters = optimal_k
+
     oracle = np.ones(n_candidates, dtype=np.complex128)
-    oracle[consistent_indices] = -1.0
+    oracle[unique_indices] = -1.0
     for _ in range(iters):
         psi = oracle * psi
         psi = 2.0 * np.vdot(s, psi) * s - psi
 
     q_probs = np.abs(psi) ** 2
-    p_q = float(np.sum(q_probs[consistent_indices]))
-    p_c = float(np.sum(classical_probs[consistent_indices]))
+    p_q = float(np.sum(q_probs[unique_indices]))
+    p_c = float(np.sum(classical_probs[unique_indices]))
     return InterferenceRetrievalResult(
         quantum_probs=q_probs,
         classical_incoherent_probs=classical_probs,

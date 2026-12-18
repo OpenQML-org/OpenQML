@@ -175,6 +175,13 @@ def _validate_real(value: Any, name: str) -> float:
 
 
 def _prices_to_returns(prices: Any, name: str = "prices", *, allow_1d: bool = False) -> np.ndarray:
+    if isinstance(prices, dict):
+        if not prices:
+            raise ValidationError(f"{name} dict must be non-empty.")
+        cols = [np.asarray(v, dtype=np.float64).reshape(-1) for v in prices.values()]
+        if any(c.shape != cols[0].shape for c in cols):
+            raise ValidationError(f"All series in {name} dict must share the same length.")
+        prices = np.column_stack(cols)
     raw = np.asarray(prices)
     if raw.dtype == np.bool_ or np.iscomplexobj(raw):
         raise ValidationError(f"{name} must be a real numeric array.")
@@ -758,6 +765,17 @@ class QuantPortfolioOptimizer:
         if prices is not None:
             r = _prices_to_returns(prices, "prices", allow_1d=False)
         elif returns is not None:
+            if isinstance(returns, dict):
+                if not returns:
+                    raise ValidationError("returns dict must not be empty.")
+                try:
+                    returns = np.column_stack(
+                        [np.asarray(v, dtype=np.float64) for v in returns.values()]
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError(
+                        "returns dict values must be equal-length numeric series."
+                    ) from exc
             r = _validate_2d_returns(returns, "returns", min_rows=2)
 
         if r is not None:
@@ -929,6 +947,13 @@ class QuantPortfolioOptimizer:
         assuming costless daily rebalancing. On each rebalance date, one-way proportional
         transaction costs plus slippage are deducted multiplicatively from realized NAV.
         """
+        if isinstance(returns, dict):
+            if not returns:
+                raise ValidationError("returns dict must be non-empty.")
+            cols = [np.asarray(v, dtype=np.float64).reshape(-1) for v in returns.values()]
+            if any(c.shape != cols[0].shape for c in cols):
+                raise ValidationError("All series in returns dict must share the same length.")
+            returns = np.column_stack(cols)
         if (
             isinstance(rebalance_every, (bool, np.bool_))
             or not isinstance(rebalance_every, (int, np.integer))
@@ -1468,6 +1493,17 @@ class QuantRiskEstimator:
         if prices is not None:
             arr = _prices_to_returns(prices, "prices", allow_1d=True)
         else:
+            if isinstance(returns, dict):
+                if not returns:
+                    raise ValidationError("returns dict must not be empty.")
+                try:
+                    returns = np.column_stack(
+                        [np.asarray(v, dtype=np.float64) for v in returns.values()]
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError(
+                        "returns dict values must be equal-length numeric series."
+                    ) from exc
             raw = np.asarray(returns)
             if raw.dtype == np.bool_ or np.iscomplexobj(raw):
                 raise ValidationError("returns must be a finite real numeric array.")
@@ -1651,16 +1687,6 @@ class QuantRiskEstimator:
         )
 
 
-__all__ = [
-    "PortfolioAllocation",
-    "QuantAlphaSignal",
-    "QuantBacktestSummary",
-    "QuantPortfolioOptimizer",
-    "QuantRiskEstimator",
-    "RiskSnapshot",
-]
-
-
 @dataclass(frozen=True)
 class OUMeanReversionResult:
     """Exact Ornstein-Uhlenbeck MLE fit & Leung-Li (2015) optimal stopping entry/exit thresholds."""
@@ -1715,15 +1741,14 @@ class QuantumOUMeanReversionPlanner:
         n = float(x_prev.size)
         sx = float(np.sum(x_prev))
         sy = float(np.sum(x_next))
-        float(np.sum(x_prev * x_prev))
-        float(np.sum(x_prev * x_next))
-        float(np.sum(x_next * x_next))
-
         mean_x = sx / n
         mean_y = sy / n
         dx_c = x_prev - mean_x
         dy_c = x_next - mean_y
-        phi_raw = float(np.dot(dx_c, dy_c)) / max(float(np.dot(dx_c, dx_c)), 1e-12)
+        var_x = float(np.dot(dx_c, dx_c))
+        if var_x <= 1e-12:
+            raise ValidationError("spread series is constant (zero variance); OU fit is undefined.")
+        phi_raw = float(np.dot(dx_c, dy_c)) / var_x
         phi = float(np.clip(phi_raw, 1e-6, 1.0 - 1e-6))
         if phi >= 1.0 - 1e-4:
             mu_hat = mean_x
@@ -1880,16 +1905,25 @@ class YieldCurveTermStructureEngine:
     """
 
     @staticmethod
+    def _validate_maturity(maturity: float | np.ndarray) -> np.ndarray:
+        t = np.asarray(maturity, dtype=np.float64)
+        if not np.all(np.isfinite(t)) or np.any(t < 0.0):
+            raise ValidationError("maturity must contain only finite non-negative values.")
+        return t
+
+    @staticmethod
     def zero_rate(maturity: float | np.ndarray, params: NSSParams) -> np.ndarray:
         """Evaluate NSS continuously compounded zero yield y(T)."""
-        t = np.maximum(np.asarray(maturity, dtype=np.float64), 1e-8)
+        t = YieldCurveTermStructureEngine._validate_maturity(maturity)
         x1 = t / float(params.tau1)
         x2 = t / float(params.tau2)
         e1 = np.exp(-x1)
         e2 = np.exp(-x2)
-        f1 = (1.0 - e1) / x1
+        safe_x1 = np.where(x1 > 1e-12, x1, 1.0)
+        safe_x2 = np.where(x2 > 1e-12, x2, 1.0)
+        f1 = np.where(x1 > 1e-12, (1.0 - e1) / safe_x1, 1.0 - 0.5 * x1)
         f2 = f1 - e1
-        f3 = (1.0 - e2) / x2 - e2
+        f3 = np.where(x2 > 1e-12, (1.0 - e2) / safe_x2, 1.0 - 0.5 * x2) - e2
         return (
             float(params.beta0)
             + float(params.beta1) * f1
@@ -1900,7 +1934,7 @@ class YieldCurveTermStructureEngine:
     @staticmethod
     def instantaneous_forward(maturity: float | np.ndarray, params: NSSParams) -> np.ndarray:
         """Evaluate exact NSS instantaneous forward rate f(0, T) = d(T y(T))/dT."""
-        t = np.maximum(np.asarray(maturity, dtype=np.float64), 1e-8)
+        t = YieldCurveTermStructureEngine._validate_maturity(maturity)
         x1 = t / float(params.tau1)
         x2 = t / float(params.tau2)
         return (
@@ -1911,7 +1945,7 @@ class YieldCurveTermStructureEngine:
         )
 
     def discount_factor(self, maturity: float | np.ndarray, params: NSSParams) -> np.ndarray:
-        t = np.asarray(maturity, dtype=np.float64)
+        t = self._validate_maturity(maturity)
         return np.exp(-self.zero_rate(t, params) * t)
 
     def calibrate_nss(
@@ -2092,3 +2126,290 @@ class YieldCurveTermStructureEngine:
             "sum_key_rate_dv01": float(np.sum(krdv01)),
             "dv01_reconciliation_err": abs(float(np.sum(krdv01)) - float(parallel_dv01)),
         }
+
+
+@dataclass(frozen=True)
+class HybridControlVariateResult:
+    """Result of quantum-classical control-variate option pricing."""
+
+    price: float
+    classical_baseline: float
+    quantum_residual: float
+    variance_reduction_ratio: float
+    iqae_confidence_interval: tuple[float, float]
+    oracle_queries: int
+
+
+class HybridQuantumClassicalPricer:
+    """Quantum-classical complementarity pricer and tail-risk engine.
+
+    Uses closed-form classical Black-Scholes / Gaussian analytical baselines to eliminate bulk
+    variance, while OpenQML's Iterative Quantum Amplitude Estimation (IQAE) and entangled
+    Quantum Copula specifically estimate the non-Gaussian jump-tail residual.
+    """
+
+    def __init__(
+        self, *, seed: int = 42, num_paths: int = 4096, iqae_epsilon: float = 0.01
+    ) -> None:
+        if num_paths < 64:
+            raise ValidationError("num_paths must be >= 64.")
+        if not math.isfinite(iqae_epsilon) or iqae_epsilon <= 0.0:
+            raise ValidationError("iqae_epsilon must be finite positive.")
+        self.seed = int(seed)
+        self.num_paths = int(num_paths)
+        self.iqae_epsilon = float(iqae_epsilon)
+
+    def price_jump_option(
+        self,
+        *,
+        spot: float,
+        strike: float,
+        maturity: float,
+        rate: float,
+        sigma: float,
+        jump_intensity: float = 0.5,
+        jump_mean: float = -0.08,
+        jump_std: float = 0.15,
+        option_type: str = "european_call",
+    ) -> HybridControlVariateResult:
+        """Price a Merton jump-diffusion option via BS control variate + quantum IQAE residual."""
+        from .rough_vol_iqae import IterativeQuantumAmplitudeEstimator, black_scholes_price
+
+        if option_type not in ("european_call", "european_put"):
+            raise ValidationError("option_type must be 'european_call' or 'european_put'.")
+        if not math.isfinite(jump_intensity) or jump_intensity < 0.0:
+            raise ValidationError("jump_intensity must be finite and >= 0.")
+        if not math.isfinite(jump_std) or jump_std < 0.0:
+            raise ValidationError("jump_std must be finite and >= 0.")
+        if not math.isfinite(jump_mean):
+            raise ValidationError("jump_mean must be finite.")
+        is_call = option_type == "european_call"
+        bs_base = float(
+            black_scholes_price(spot, strike, maturity, rate, sigma, option_type=option_type)
+        )
+
+        rng = np.random.default_rng(self.seed)
+        half = self.num_paths // 2
+        z = rng.standard_normal(half)
+        z = np.concatenate([z, -z])
+        n_jumps = rng.poisson(max(jump_intensity, 0.0) * maturity, size=z.size)
+        kappa = math.exp(jump_mean + 0.5 * jump_std * jump_std) - 1.0
+        jump_log = np.where(
+            n_jumps > 0,
+            rng.normal(n_jumps * jump_mean, np.sqrt(np.maximum(n_jumps, 1)) * jump_std),
+            0.0,
+        )
+        drift_bs = (rate - 0.5 * sigma * sigma) * maturity
+        drift_jd = (rate - jump_intensity * kappa - 0.5 * sigma * sigma) * maturity
+        diff = sigma * math.sqrt(maturity) * z
+        st_bs = spot * np.exp(drift_bs + diff)
+        st_jd = spot * np.exp(drift_jd + diff + jump_log)
+
+        disc = math.exp(-rate * maturity)
+        pay_bs = disc * (
+            np.maximum(st_bs - strike, 0.0) if is_call else np.maximum(strike - st_bs, 0.0)
+        )
+        pay_jd = disc * (
+            np.maximum(st_jd - strike, 0.0) if is_call else np.maximum(strike - st_jd, 0.0)
+        )
+        residual = pay_jd - pay_bs
+
+        var_raw = float(np.var(pay_jd))
+        var_res = float(np.var(residual))
+        vr_ratio = var_raw / max(var_res, 1e-12)
+
+        r_min = float(np.min(residual))
+        r_max = float(np.max(residual))
+        span = r_max - r_min
+        if span <= 1e-12:
+            return HybridControlVariateResult(
+                price=bs_base + r_min,
+                classical_baseline=bs_base,
+                quantum_residual=r_min,
+                variance_reduction_ratio=vr_ratio,
+                iqae_confidence_interval=(bs_base + r_min, bs_base + r_min),
+                oracle_queries=0,
+            )
+
+        norm_mean = float(np.clip(np.mean((residual - r_min) / span), 1e-9, 1.0 - 1e-9))
+        iqae = IterativeQuantumAmplitudeEstimator(
+            epsilon=self.iqae_epsilon,
+            alpha=0.05,
+            shots_per_round=32,
+            seed=self.seed,
+        )
+        res_q = iqae.estimate(norm_mean)
+        q_residual = r_min + span * float(res_q.amplitude)
+        iqae_half = (
+            0.5
+            * span
+            * max(float(res_q.confidence_interval[1]) - float(res_q.confidence_interval[0]), 0.0)
+        )
+        mc_se = float(np.std(residual, ddof=1)) / math.sqrt(float(residual.size))
+        total_half = math.hypot(iqae_half, 1.96 * mc_se)
+        ci_lo = bs_base + q_residual - total_half
+        ci_hi = bs_base + q_residual + total_half
+        return HybridControlVariateResult(
+            price=bs_base + q_residual,
+            classical_baseline=bs_base,
+            quantum_residual=q_residual,
+            variance_reduction_ratio=vr_ratio,
+            iqae_confidence_interval=(ci_lo, ci_hi),
+            oracle_queries=int(res_q.oracle_queries),
+        )
+
+    def estimate_portfolio_tail_risk(
+        self,
+        returns: Any,
+        weights: Sequence[float] | np.ndarray | None = None,
+        *,
+        confidence: float = 0.95,
+    ) -> dict[str, Any]:
+        """Fuse classical Gaussian analytical VaR/CVaR with entangled QuantumCopula tail correction.
+
+        Accepts a pandas DataFrame, dict of asset return series, or 2D numpy array (T, N).
+        """
+        from .copula import QuantumCopulaConfig, QuantumCopulaPlan
+
+        if (
+            isinstance(confidence, (bool, np.bool_))
+            or not isinstance(confidence, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(confidence))
+            or not (0.5 < float(confidence) < 1.0)
+        ):
+            raise ValidationError("confidence must be finite and strictly in (0.5, 1.0).")
+        conf = float(confidence)
+
+        asset_names: list[str]
+        if hasattr(returns, "to_numpy") and hasattr(returns, "columns"):
+            asset_names = [str(c) for c in returns.columns]
+            mat = np.asarray(returns.to_numpy(), dtype=np.float64)
+        elif isinstance(returns, dict):
+            if not returns:
+                raise ValidationError("returns dict must not be empty.")
+            asset_names = [str(k) for k in returns.keys()]
+            try:
+                mat = np.column_stack([np.asarray(v, dtype=np.float64) for v in returns.values()])
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(
+                    "returns dict values must be equal-length numeric series."
+                ) from exc
+        else:
+            mat = np.asarray(returns, dtype=np.float64)
+            if mat.ndim != 2:
+                raise ValidationError("returns must be a 2D array, dict of series, or DataFrame.")
+            asset_names = [f"asset_{i}" for i in range(mat.shape[1])]
+
+        if mat.ndim != 2 or mat.shape[0] < 10 or mat.shape[1] < 2 or not np.isfinite(mat).all():
+            raise ValidationError("returns must be finite with shape (T >= 10, N >= 2).")
+        n_assets = mat.shape[1]
+        if weights is None:
+            w = np.full(n_assets, 1.0 / n_assets, dtype=np.float64)
+        elif isinstance(weights, dict):
+            missing = [a for a in asset_names if a not in weights]
+            if missing:
+                raise ValidationError(f"weights dict missing assets: {missing}.")
+            w = np.asarray([float(weights[a]) for a in asset_names], dtype=np.float64)
+            if not np.isfinite(w).all() or float(np.sum(np.abs(w))) <= 1e-12:
+                raise ValidationError("weights must be finite with non-zero norm.")
+        else:
+            w = np.asarray(weights, dtype=np.float64).reshape(-1)
+            if w.size != n_assets or not np.isfinite(w).all():
+                raise ValidationError(f"weights must have length {n_assets} and be finite.")
+            if float(np.sum(np.abs(w))) <= 1e-12:
+                raise ValidationError("weights must have non-zero norm.")
+
+        # 1. Classical analytical Gaussian baseline (exact zero-variance elliptical bulk)
+        mu = np.mean(mat, axis=0)
+        cov = np.cov(mat, rowvar=False)
+        port_mu = float(w @ mu)
+        port_sigma = math.sqrt(max(float(w @ cov @ w), 1e-18))
+        alpha = 1.0 - conf
+        z_a = float(_norm_ppf_vec(np.array([conf]))[0])
+        phi_z = math.exp(-0.5 * z_a * z_a) / math.sqrt(2.0 * math.pi)
+        gauss_var = max(0.0, -(port_mu - z_a * port_sigma))
+        gauss_cvar = max(gauss_var, -(port_mu - port_sigma * phi_z / max(alpha, 1e-9)))
+
+        # 2. Entangled QuantumCopula non-Gaussian joint tail correction
+        q_dim = min(n_assets, 4)
+        qpa = 2 if q_dim >= 4 else 3
+        top_idx = np.argsort(np.abs(w))[::-1][:q_dim]
+        sub_mat = mat[:, top_idx]
+        sub_w = w[top_idx]
+        sub_w = sub_w / max(float(np.sum(np.abs(sub_w))), 1e-12) * float(np.sum(np.abs(w)))
+        copula = QuantumCopulaPlan(
+            QuantumCopulaConfig(
+                n_assets=q_dim,
+                qubits_per_asset=qpa,
+                n_layers=2,
+                max_iters=25,
+                seed=self.seed,
+            )
+        )
+        fit_res = copula.fit(sub_mat)
+        n_mc = 4096
+        u_samples = copula.sample_uniform(n_mc, theta=fit_res.theta, seed=self.seed)
+        sim_ret = np.empty_like(u_samples)
+        for j in range(q_dim):
+            sim_ret[:, j] = np.quantile(sub_mat[:, j], np.clip(u_samples[:, j], 1e-4, 1.0 - 1e-4))
+        q_port_losses = -(sim_ret @ sub_w)
+        q_var = float(np.quantile(q_port_losses, conf))
+        tail_mask = q_port_losses >= q_var
+        q_cvar = float(np.mean(q_port_losses[tail_mask])) if np.any(tail_mask) else q_var
+
+        # Matched-discretization Gaussian copula reference to cancel binning & marginal bias
+        rng_ref = np.random.default_rng(self.seed + 1009)
+        sub_corr = np.corrcoef(sub_mat, rowvar=False)
+        sub_corr = np.nan_to_num(sub_corr, nan=0.0, posinf=0.0, neginf=0.0)
+        np.fill_diagonal(sub_corr, 1.0)
+        eigvals, eigvecs = np.linalg.eigh(0.5 * (sub_corr + sub_corr.T))
+        chol = eigvecs @ np.diag(np.sqrt(np.maximum(eigvals, 1e-12)))
+        z_g = rng_ref.standard_normal((n_mc, q_dim)) @ chol.T
+        u_g = 0.5 * (1.0 + np.vectorize(math.erf)(z_g / math.sqrt(2.0)))
+        n_bins = float(1 << qpa)
+        u_g_binned = (
+            np.floor(np.clip(u_g, 0.0, 1.0 - 1e-12) * n_bins) + rng_ref.random(u_g.shape)
+        ) / n_bins
+        g_sim_ret = np.empty_like(u_g_binned)
+        for j in range(q_dim):
+            g_sim_ret[:, j] = np.quantile(
+                sub_mat[:, j], np.clip(u_g_binned[:, j], 1e-4, 1.0 - 1e-4)
+            )
+        g_ref_losses = -(g_sim_ret @ sub_w)
+        sub_g_var = float(np.quantile(g_ref_losses, conf))
+        g_tail_mask = g_ref_losses >= sub_g_var
+        sub_g_cvar = float(np.mean(g_ref_losses[g_tail_mask])) if np.any(g_tail_mask) else sub_g_var
+
+        delta_var = q_var - sub_g_var
+        delta_cvar = q_cvar - sub_g_cvar
+        hybrid_var = max(0.0, gauss_var + delta_var)
+        hybrid_cvar = max(hybrid_var, gauss_cvar + delta_cvar)
+        return {
+            "assets": asset_names,
+            "confidence": conf,
+            "hybrid_var": hybrid_var,
+            "hybrid_cvar": hybrid_cvar,
+            "classical_gaussian_var": gauss_var,
+            "classical_gaussian_cvar": gauss_cvar,
+            "quantum_tail_correction_var": delta_var,
+            "quantum_tail_correction_cvar": delta_cvar,
+            "copula_mmd2": float(fit_res.mmd2_history[-1])
+            if len(fit_res.mmd2_history) > 0
+            else 0.0,
+        }
+
+
+__all__ = [
+    "HybridControlVariateResult",
+    "HybridQuantumClassicalPricer",
+    "OUMeanReversionResult",
+    "PortfolioAllocation",
+    "QuantAlphaSignal",
+    "QuantBacktestSummary",
+    "QuantPortfolioOptimizer",
+    "QuantRiskEstimator",
+    "QuantumOUMeanReversionPlanner",
+    "RiskSnapshot",
+    "YieldCurveFitReport",
+    "YieldCurveTermStructureEngine",
+]

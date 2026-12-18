@@ -172,6 +172,9 @@ class _Namespace(ModuleType):
         implementation = import_module(self.__dict__["_namespace_implementation"])
         if name == "__all__" and not hasattr(implementation, name):
             return tuple(key for key in vars(implementation) if not key.startswith("_"))
+        exported = getattr(implementation, "__all__", None)
+        if exported is not None and not name.startswith("_") and name not in exported:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
         value = getattr(implementation, name)
         self.__dict__[name] = value
         self.__dict__["_namespace_forwarded"].add(name)
@@ -202,11 +205,9 @@ class _Namespace(ModuleType):
 
     def __dir__(self):
         implementation = import_module(self.__dict__["_namespace_implementation"])
-        return sorted(
-            set(self.__dict__)
-            | set(dir(implementation))
-            | set(self.__dict__["_namespace_children"])
-        )
+        exported = getattr(implementation, "__all__", None)
+        impl_names = set(exported) if exported is not None else set(dir(implementation))
+        return sorted(set(self.__dict__) | impl_names | set(self.__dict__["_namespace_children"]))
 
 
 def install_namespace(name, implementation, children):

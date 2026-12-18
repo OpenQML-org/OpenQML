@@ -265,6 +265,15 @@ class BitPackedPauliTableau:
                     busy[q] = 0
             dirty.clear()
 
+        seen_measure = False
+        for op in operations:
+            if op.name == "measure":
+                seen_measure = True
+            elif seen_measure and op.name not in ("id", "barrier"):
+                raise ValidationError(
+                    "Mid-circuit measurement is not supported in stabilizer tableau propagation."
+                )
+
         seq = reversed(operations) if inverse else operations
         if wire_map is None:
             for op in seq:
@@ -273,6 +282,10 @@ class BitPackedPauliTableau:
                     continue
                 qs = op.qubits
                 if len(qs) == 1:
+                    if nm not in ("x", "y", "z", "h", "s", "sdg", "sx", "sxdg"):
+                        raise ValidationError(
+                            f"Unsupported non-Clifford gate {nm!r} in stabilizer tableau."
+                        )
                     q = qs[0]
                     if busy[q]:
                         _flush()
@@ -299,7 +312,7 @@ class BitPackedPauliTableau:
                             batches[nm] = [q]
                         else:
                             lst.append(q)
-                else:
+                elif len(qs) == 2 and nm in ("cx", "cz", "cy", "swap", "iswap"):
                     a, b = qs[0], qs[1]
                     if busy[a] or busy[b]:
                         _flush()
@@ -313,6 +326,10 @@ class BitPackedPauliTableau:
                     else:
                         pair[0].append(a)
                         pair[1].append(b)
+                else:
+                    raise ValidationError(
+                        f"Unsupported non-Clifford gate {nm!r} in stabilizer tableau."
+                    )
         else:
             w_get = wire_map.get
             for op in seq:
@@ -321,6 +338,10 @@ class BitPackedPauliTableau:
                     continue
                 qs = op.qubits
                 if len(qs) == 1:
+                    if nm not in ("x", "y", "z", "h", "s", "sdg", "sx", "sxdg"):
+                        raise ValidationError(
+                            f"Unsupported non-Clifford gate {nm!r} in stabilizer tableau."
+                        )
                     q = w_get(qs[0], -1)
                     if q < 0:
                         continue
@@ -349,7 +370,7 @@ class BitPackedPauliTableau:
                             batches[nm] = [q]
                         else:
                             lst.append(q)
-                else:
+                elif len(qs) == 2 and nm in ("cx", "cz", "cy", "swap", "iswap"):
                     a = w_get(qs[0], -1)
                     b = w_get(qs[1], -1)
                     if a < 0 or b < 0:
@@ -366,6 +387,10 @@ class BitPackedPauliTableau:
                     else:
                         pair[0].append(a)
                         pair[1].append(b)
+                else:
+                    raise ValidationError(
+                        f"Unsupported non-Clifford gate {nm!r} in stabilizer tableau."
+                    )
         if batches or x_sign_qs or z_sign_qs:
             _flush()
 
@@ -428,6 +453,10 @@ class BitPackedStabilizerTableau:
         r = self.r
         if len(qubits) == 1:
             q = int(qubits[0])
+            if q < 0 or q >= self.num_qubits:
+                raise ValidationError(
+                    f"Qubit index {q} out of range for {self.num_qubits}-qubit tableau."
+                )
             w = q >> 6
             m = _U64_ONE << np.uint64(q & 63)
             xw = x[:, w]
@@ -462,6 +491,10 @@ class BitPackedStabilizerTableau:
             return
         if len(qubits) == 2:
             a, b = int(qubits[0]), int(qubits[1])
+            if a < 0 or a >= self.num_qubits or b < 0 or b >= self.num_qubits:
+                raise ValidationError(
+                    f"Qubit indices ({a}, {b}) out of range for {self.num_qubits}-qubit tableau."
+                )
             if a == b:
                 raise ValidationError(f"Two-qubit Clifford gate {name!r} requires distinct qubits.")
             wa, ba = a >> 6, np.uint64(a & 63)
@@ -506,6 +539,15 @@ class BitPackedStabilizerTableau:
         n = self.num_qubits
         if n == 0 or not ops:
             return self
+        seen_measure = False
+        for op in ops:
+            if op.name == "measure":
+                seen_measure = True
+            elif seen_measure and op.name not in {"barrier", "id"}:
+                raise ValidationError(
+                    "Mid-circuit measurement is not supported in "
+                    "BitPackedStabilizerTableau.apply_circuit."
+                )
         if len(ops) < max(32, n // 2):
             for op in ops:
                 if op.name not in {"barrier", "measure", "id"}:
@@ -529,6 +571,8 @@ class BitPackedStabilizerTableau:
         """Perform a destructive Z-basis measurement on `qubit`, updating the tableau in place."""
         n = self.num_qubits
         q = int(qubit)
+        if q < 0 or q >= n:
+            raise ValidationError(f"Qubit index {q} out of range for {n}-qubit tableau.")
         w = q >> 6
         m = _U64_ONE << np.uint64(q & 63)
         anti_stab = np.flatnonzero(self.x[n:, w] & m)

@@ -1086,6 +1086,8 @@ class ZXGraph:
                 if not (in_queue & w_bit) and not (self.boundary_mask & w_bit):
                     queue.append(w)
                     in_queue |= w_bit
+        if removed:
+            self.fuse_spiders()
         return removed
 
     def fuse_phase_gadgets(self) -> int:

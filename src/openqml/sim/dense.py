@@ -1288,10 +1288,19 @@ def _evolve_fused(state, operations, bindings, num_qubits, ops, max_memory_mb, a
         if (
             use_c_tape
             and 1 <= n_gq <= 2
-            and combined.ndim == 2
             and combined.dtype == np.dtype("complex128")
+            and (
+                combined.ndim == 2
+                or (
+                    combined.ndim == 3
+                    and combined.shape[0] == 1
+                    and state.ndim >= 2
+                    and math.prod(state.shape[:-1]) == 1
+                )
+            )
         ):
-            mat_c = combined if combined.flags.c_contiguous else np.ascontiguousarray(combined)
+            mat_2d = combined if combined.ndim == 2 else combined[0]
+            mat_c = mat_2d if mat_2d.flags.c_contiguous else np.ascontiguousarray(mat_2d)
             pending_tape.append((n_gq, tuple(group.qubits), mat_c))
             continue
         _flush_tape()

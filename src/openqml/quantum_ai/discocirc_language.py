@@ -105,6 +105,8 @@ def coreference_bind(
 ) -> np.ndarray:
     """Mixed-process DisCoCirc coreference channel routing a predicate across candidate wires."""
     w = np.asarray(weights, dtype=np.float64)
+    if w.size == 0 or np.any(~np.isfinite(w)) or np.any(w < 0.0) or float(np.sum(w)) <= 0.0:
+        raise ValueError("weights must be non-empty, finite, non-negative, and sum to > 0.")
     w = w / np.sum(w)
     out = np.zeros_like(rho, dtype=np.complex128)
     for wr, wire in zip(w, antecedent_wires, strict=False):
@@ -126,16 +128,23 @@ def compose_discocirc_discourse(
     for targets, kraus_ops in operations:
         rho = apply_local_kraus(rho, kraus_ops, targets, dims)
 
-    i, j = qmi_pair
-    rho_i = discourse_partial_trace(rho, [i], dims)
-    rho_j = discourse_partial_trace(rho, [j], dims)
-    rho_ij = discourse_partial_trace(rho, [i, j], dims)
-    qmi = max(
-        0.0,
-        von_neumann_entropy_bits(rho_i)
-        + von_neumann_entropy_bits(rho_j)
-        - von_neumann_entropy_bits(rho_ij),
-    )
+    if len(dims) < 2:
+        qmi = 0.0
+    else:
+        i, j = qmi_pair
+        if not (0 <= i < len(dims) and 0 <= j < len(dims)) or i == j:
+            raise ValueError(
+                f"qmi_pair={qmi_pair} must reference two distinct entity wires in [0, {len(dims)})."
+            )
+        rho_i = discourse_partial_trace(rho, [i], dims)
+        rho_j = discourse_partial_trace(rho, [j], dims)
+        rho_ij = discourse_partial_trace(rho, [i, j], dims)
+        qmi = max(
+            0.0,
+            von_neumann_entropy_bits(rho_i)
+            + von_neumann_entropy_bits(rho_j)
+            - von_neumann_entropy_bits(rho_ij),
+        )
     disc_s = von_neumann_entropy_bits(rho)
     min_eig = float(np.min(eigvalsh(0.5 * (rho + rho.conj().T))))
     tr_err = abs(float(np.real(np.trace(rho))) - 1.0)
@@ -155,8 +164,15 @@ def build_polysemous_state(
     phases: np.ndarray | None = None,
 ) -> np.ndarray:
     """Construct a partially coherent density matrix encoding lexical polysemy."""
+    if not np.isfinite(coherence) or not (0.0 <= coherence <= 1.0):
+        raise ValueError("coherence must lie in [0.0, 1.0].")
     p = np.asarray(probs, dtype=np.float64)
-    p = p / np.sum(p)
+    if p.ndim != 1 or p.size == 0 or not np.all(np.isfinite(p)) or np.any(p < 0.0):
+        raise ValueError("probs must be a non-empty 1D array of finite non-negative values.")
+    p_sum = float(np.sum(p))
+    if p_sum <= 0.0:
+        raise ValueError("probs must have a strictly positive sum.")
+    p = p / p_sum
     rho_mix = np.diag(p).astype(np.complex128)
     if coherence <= 0.0:
         return rho_mix

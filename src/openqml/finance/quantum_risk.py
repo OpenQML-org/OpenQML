@@ -910,6 +910,8 @@ def batch_weighted_var_cvar(
     n = loss_arr.shape[0]
     if n == 0:
         raise ValidationError("losses must be non-empty.")
+    if np.any(~np.isfinite(loss_arr)):
+        raise ValidationError("losses must be finite.")
     alpha_arr = np.asarray(alphas, dtype=np.float64).reshape(-1)
     if (
         alpha_arr.size == 0
@@ -925,8 +927,12 @@ def batch_weighted_var_cvar(
         w = np.asarray(weights, dtype=np.float64).reshape(-1)
         if w.shape[0] != n:
             raise ValidationError("weights length must match losses length.")
+        if np.any(~np.isfinite(w)) or np.any(w < 0.0):
+            raise ValidationError("weights must be finite and non-negative.")
         w_sum = float(np.sum(w))
-        w = np.full(n, 1.0 / n, dtype=np.float64) if w_sum <= 0.0 else w / w_sum
+        if w_sum <= 0.0:
+            raise ValidationError("weights must sum to a positive value.")
+        w = w / w_sum
 
     min_alpha = float(np.min(alpha_arr))
     if n > 256 and not np.any(w < 0.0):

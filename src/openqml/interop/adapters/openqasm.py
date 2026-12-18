@@ -12,7 +12,7 @@ from dataclasses import replace
 
 from ...errors import ConversionError, ValidationError, conversion_error
 from ...ir.core import GATES_V3, UNITARY_GATES, Circuit, ClassicalCondition, Operation, integer
-from ...ir.parameters import Expression, Parameter, _postorder, expression, parameter_name
+from ...ir.parameters import Expression, _postorder, expression, parameter_name
 from .._qasm import (
     _DECIMAL,
     _QASM_KEYWORDS,
@@ -21,6 +21,7 @@ from .._qasm import (
     unsigned_literal,
 )
 from ._common import bound_for_export
+from ._common import parse_angle_expression as _angle
 
 # Precompiled lexical and grammar patterns.
 _CLEAN_SCAN_RE = re.compile(
@@ -128,7 +129,9 @@ _IS_KEYWORD = keyword.iskeyword
 def _clean_source_fast(text, max_source_bytes=2_000_000):
     """Strip comments while preserving strings, line numbers, and byte budgets."""
     integer(max_source_bytes, "max_source_bytes", 1)
-    if not isinstance(text, str) or len(text) > max_source_bytes:
+    if not isinstance(text, str):
+        raise conversion_error("SOURCE_TYPE", "OpenQASM source must be a string.")
+    if len(text) > max_source_bytes:
         raise conversion_error("SOURCE_LIMIT", "OpenQASM source exceeds the configured byte limit.")
     if text.isascii():
         size = len(text)
@@ -255,134 +258,6 @@ def _balanced_parens(text):
             if depth < 0:
                 return False
     return depth == 0
-
-
-def _angle(text, symbols, location):
-    if len(text) > 16_384:
-        raise conversion_error("EXPRESSION_LIMIT", "Angle expression is too long.", location)
-    stripped = text.strip()
-    const_expr = _ANGLE_CONSTS.get(stripped)
-    if const_expr is not None:
-        return const_expr
-    if stripped in symbols:
-        return expression(Parameter(stripped))
-    if _SIMPLE_FLOAT_RE.match(stripped) is not None:
-        try:
-            val = float(stripped)
-        except (ValueError, OverflowError) as exc:
-            raise conversion_error(
-                "ANGLE_EXPRESSION",
-                f"Unsupported angle expression: {text!r}.",
-                location,
-                "Use supported real arithmetic/functions within expression budgets.",
-            ) from exc
-        if not math.isfinite(val):
-            raise conversion_error(
-                "ANGLE_EXPRESSION",
-                f"Unsupported angle expression: {text!r}.",
-                location,
-                "Use supported real arithmetic/functions within expression budgets.",
-            )
-        return expression(val)
-    pi_match = _PI_EXPR_RE.match(stripped)
-    if pi_match is not None:
-        sign, num_s, const_name, den_s = pi_match.groups()
-        val = _CONST_FLOAT[const_name]
-        if num_s is not None:
-            num = float(num_s)
-            if sign == "-":
-                num = -num
-            val = num * val
-        elif sign == "-":
-            val = -val
-        if den_s is not None:
-            den = float(den_s)
-            if den == 0.0:
-                raise conversion_error(
-                    "ANGLE_EXPRESSION",
-                    f"Unsupported angle expression: {text!r}.",
-                    location,
-                    "Use supported real arithmetic/functions within expression budgets.",
-                )
-            val = val / den
-        if math.isfinite(val):
-            return expression(val)
-        raise conversion_error(
-            "ANGLE_EXPRESSION",
-            f"Unsupported angle expression: {text!r}.",
-            location,
-            "Use supported real arithmetic/functions within expression budgets.",
-        )
-    try:
-        with _AST_PARSE_LOCK:
-            tree = ast.parse(stripped, mode="eval")
-        pending, nodes = [(tree, 0)], 0
-        while pending:
-            part, depth = pending.pop()
-            nodes += 1
-            if nodes > 4096 or depth > 64:
-                raise conversion_error(
-                    "EXPRESSION_LIMIT", "Angle exceeds the 4096-node/64-level budget.", location
-                )
-            pending.extend((child, depth + 1) for child in ast.iter_child_nodes(part))
-
-        def visit(node):
-            if isinstance(node, ast.Constant) and type(node.value) in {int, float}:
-                return expression(node.value)
-            if isinstance(node, ast.Name):
-                if node.id in _CONST_FLOAT:
-                    return expression(_CONST_FLOAT[node.id])
-                if node.id in symbols:
-                    return expression(Parameter(node.id))
-            if isinstance(node, ast.UnaryOp) and isinstance(node.op, _UNARY_OPS):
-                value = visit(node.operand)
-                return value if isinstance(node.op, ast.UAdd) else -value
-            if isinstance(node, ast.BinOp):
-                left, right = visit(node.left), visit(node.right)
-                op = node.op
-                if isinstance(op, ast.Add):
-                    return left + right
-                if isinstance(op, ast.Sub):
-                    return left - right
-                if isinstance(op, ast.Mult):
-                    return left * right
-                if isinstance(op, ast.Pow):
-                    return left**right
-                if isinstance(op, ast.Div):
-                    return left / right
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and len(node.args) == 1
-                and not node.keywords
-            ):
-                func_id = node.func.id
-                name = "log" if func_id == "ln" else func_id
-                if name in _SUPPORTED_FUNCS:
-                    return getattr(visit(node.args[0]), name)()
-            raise ValueError("unsupported expression")
-
-        return visit(tree.body)
-    except ConversionError:
-        raise
-    except RecursionError as exc:
-        raise conversion_error(
-            "EXPRESSION_LIMIT", "Angle exceeds parser recursion limits.", location
-        ) from exc
-    except (
-        SyntaxError,
-        ValueError,
-        TypeError,
-        OverflowError,
-        ZeroDivisionError,
-        ValidationError,
-    ) as exc:
-        raise conversion_error(
-            "ANGLE_EXPRESSION",
-            f"Unsupported angle expression: {text!r}.",
-            location,
-            "Use supported real arithmetic/functions within expression budgets.",
-        ) from exc
 
 
 def from_openqasm(
@@ -1653,15 +1528,66 @@ def _emit_qasm(circuit, version, *, max_output_statements, max_output_bytes, col
 def _synthesize_matrices(circuit, *, max_operations, max_depth):
     if not any(op.name == "unitary" for _, op in circuit.walk_operations()):
         return circuit
-    from ._common import dependency
-    from .qiskit import from_qiskit, to_qiskit
+    from dataclasses import replace as _dc_replace
 
-    qiskit = dependency("qiskit", "qiskit")
-    return from_qiskit(
-        qiskit.transpile(to_qiskit(circuit), basis_gates=["u", "cx"], optimization_level=0),
-        max_operations=max_operations,
-        max_depth=max_depth,
-    )
+    from ...ir import Circuit as _Circuit
+    from ...ir import Operation as _Operation
+    from ..gate_synthesis import qsd_decompose
+
+    count = 0
+    two_pi = 2.0 * math.pi
+
+    def _rewrite(body, depth):
+        nonlocal count
+        if depth > max_depth:
+            raise conversion_error(
+                "CONTROL_FLOW_DEPTH",
+                f"Control-flow nesting exceeds max_depth={max_depth}.",
+            )
+        new_ops = []
+        added_phase = 0.0
+        for op in body.operations:
+            if op.name == "unitary" and op.matrix is not None:
+                sub = qsd_decompose(op.matrix, op.qubits)
+                sub_ops = list(sub.operations)
+                raw_phase = float(sub.global_phase.evaluate({}))
+                phase = ((raw_phase + math.pi) % two_pi) - math.pi
+                if abs(phase) > 1e-12:
+                    if depth == 0:
+                        added_phase += phase
+                    else:
+                        q0 = op.qubits[0]
+                        sub_ops.append(_Operation("rz", (q0,), (-2.0 * phase,)))
+                        sub_ops.append(_Operation("p", (q0,), (2.0 * phase,)))
+                count += len(sub_ops)
+                if count > max_operations:
+                    raise conversion_error(
+                        "DECOMPOSITION_LIMIT",
+                        "Synthesized circuit exceeds max_operations.",
+                    )
+                new_ops.extend(sub_ops)
+            else:
+                count += 1
+                if count > max_operations:
+                    raise conversion_error(
+                        "DECOMPOSITION_LIMIT",
+                        "Synthesized circuit exceeds max_operations.",
+                    )
+                if op.blocks:
+                    new_blocks = tuple(_rewrite(blk, depth + 1) for blk in op.blocks)
+                    op = _dc_replace(op, blocks=new_blocks)
+                new_ops.append(op)
+        out_phase = (
+            body.global_phase + added_phase if abs(added_phase) > 1e-12 else body.global_phase
+        )
+        return _Circuit(
+            body.num_qubits,
+            tuple(new_ops),
+            num_clbits=body.num_clbits,
+            global_phase=out_phase,
+        )
+
+    return _rewrite(circuit, 0)
 
 
 def _needs_qasm_decomposition(circuit, qasm_basis):

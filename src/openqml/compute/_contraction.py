@@ -1194,6 +1194,12 @@ class BinaryGEMMPlan:
     def execute(self, left, right, backend="numpy"):
         """Execute binary contraction with zero-copy identity-permutation BLAS GEMM."""
         if self.is_fast_id:
+            if backend == "torch" and left.dtype != right.dtype:
+                import torch
+
+                common_dtype = torch.promote_types(left.dtype, right.dtype)
+                left = left.to(common_dtype)
+                right = right.to(common_dtype)
             return (
                 left.reshape(self.left_mat_shape) @ right.reshape(self.right_mat_shape)
             ).reshape(self.out_shape)

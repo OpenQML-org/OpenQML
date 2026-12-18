@@ -127,11 +127,17 @@ class QuantumMemristorCell:
         beta: float = 0.85,
         r_bounds: tuple[float, float] = (0.05, 0.95),
     ) -> None:
-        self.reflectivity = float(r_init)
+        r_val = float(r_init)
+        lo_b, hi_b = float(r_bounds[0]), float(r_bounds[1])
+        if not np.isfinite(r_val) or r_val < 0.0 or r_val > 1.0:
+            raise ValueError(f"r_init must be finite and in [0, 1]; got {r_init!r}.")
+        if not (np.isfinite(lo_b) and np.isfinite(hi_b) and 0.0 <= lo_b <= hi_b <= 1.0):
+            raise ValueError(f"r_bounds must satisfy 0 <= lo <= hi <= 1; got {r_bounds!r}.")
+        self.reflectivity = r_val
         self.lam = float(lam)
         self.alpha = float(alpha)
         self.beta = float(beta)
-        self.r_bounds = r_bounds
+        self.r_bounds = (lo_b, hi_b)
 
     def step(self, rho_in: np.ndarray) -> tuple[np.ndarray, float, float]:
         """Apply CPTP Kraus channel E_{R_t}(rho_in) and update internal reflectivity R_{t+1}."""

@@ -1471,6 +1471,26 @@ class RoughBergomiQuantumPricer:
             raise ValidationError(
                 f"params must be RoughBergomiParams; got {type(params).__name__}."
             )
+        else:
+            if vol is not None and xi0 is not None:
+                raise ValidationError("Provide either 'vol' or 'xi0', not both.")
+            if any(v is not None for v in (spot, vol, xi0, hurst, eta, rho, rate, dividend_yield)):
+                eff_xi0 = (
+                    _validate_real_scalar(vol, "vol", min_value=0.0, strict_min=True) ** 2
+                    if vol is not None
+                    else (params.xi0 if xi0 is None else xi0)
+                )
+                params = RoughBergomiParams(
+                    spot=params.spot if spot is None else spot,
+                    xi0=eff_xi0,
+                    hurst=params.hurst if hurst is None else hurst,
+                    eta=params.eta if eta is None else eta,
+                    rho=params.rho if rho is None else rho,
+                    rate=params.rate if rate is None else rate,
+                    dividend_yield=params.dividend_yield
+                    if dividend_yield is None
+                    else dividend_yield,
+                )
         if not isinstance(antithetic, (bool, np.bool_)):
             raise ValidationError(f"antithetic must be a boolean; got {type(antithetic).__name__}.")
         norm_scheme = _SCHEME_ALIASES.get(scheme) if isinstance(scheme, str) else None
@@ -1559,6 +1579,8 @@ class RoughBergomiQuantumPricer:
             chol = unit_chol.copy()
             chol[:m_steps, :] *= dt**hurst
             chol[m_steps:, :] *= math.sqrt(dt)
+            if len(chol_cache) >= _MAX_CACHE_ENTRIES:
+                chol_cache.pop(next(iter(chol_cache)))
             chol_cache[cache_key] = chol
         return chol
 

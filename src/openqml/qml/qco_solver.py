@@ -789,6 +789,8 @@ class QuantumNeuralCOSolver:
         feat = instance.extract_features()
 
         entry = (energies, phase_diag, order, e_sorted, exact_idx, exact_energy, feat)
+        if len(self._instance_data_cache) >= 128:
+            self._instance_data_cache.pop(next(iter(self._instance_data_cache)))
         self._instance_data_cache[key] = entry
         return entry
 
@@ -829,6 +831,8 @@ class QuantumNeuralCOSolver:
         active_names = tuple(name for name in param_names if name in used_params)
         hamiltonian = instance.to_hamiltonian(scale=1.0)
         entry = (circuit, active_names, hamiltonian, scale)
+        if len(self._circuit_cache) >= 128:
+            self._circuit_cache.pop(next(iter(self._circuit_cache)))
         self._circuit_cache[key] = entry
         return entry
 
@@ -1072,7 +1076,7 @@ class DifferentiableQUBOLayer:
         self.max_cache_size = int(max_cache_size)
 
         if Q is not None:
-            raw_Q = np.asarray(Q)
+            raw_Q = np.asarray(Q.detach().cpu().numpy() if hasattr(Q, "detach") else Q)
             if raw_Q.dtype == bool or np.issubdtype(raw_Q.dtype, np.bool_):
                 raise ValidationError("Q must contain real numbers, not booleans.")
             Q_arr = np.asarray(raw_Q, dtype=np.float64)
@@ -1111,7 +1115,7 @@ class DifferentiableQUBOLayer:
 
     def _resolve_Q(self, n: int, Q: np.ndarray | None) -> np.ndarray:
         if Q is not None:
-            raw_Q = np.asarray(Q)
+            raw_Q = np.asarray(Q.detach().cpu().numpy() if hasattr(Q, "detach") else Q)
             if raw_Q.dtype == bool or np.issubdtype(raw_Q.dtype, np.bool_):
                 raise ValidationError("Q must contain real numbers, not booleans.")
             Q_arr = np.asarray(raw_Q, dtype=np.float64)
@@ -1178,7 +1182,7 @@ class DifferentiableQUBOLayer:
         offset: float = 0.0,
     ) -> QCOReport:
         """Compute smoothed expected solution E[x(c)] and return a `QCOReport`."""
-        raw_c = np.asarray(c)
+        raw_c = np.asarray(c.detach().cpu().numpy() if hasattr(c, "detach") else c)
         if raw_c.dtype == bool or np.issubdtype(raw_c.dtype, np.bool_):
             raise ValidationError("c must contain real numbers, not booleans.")
         c_arr = np.asarray(raw_c, dtype=np.float64)
@@ -1247,8 +1251,10 @@ class DifferentiableQUBOLayer:
         offset: float = 0.0,
     ) -> np.ndarray:
         """Compute Vector-Jacobian Product J(c)^T @ cotangent for single or batched inputs."""
-        raw_c = np.asarray(c)
-        raw_v = np.asarray(cotangent)
+        raw_c = np.asarray(c.detach().cpu().numpy() if hasattr(c, "detach") else c)
+        raw_v = np.asarray(
+            cotangent.detach().cpu().numpy() if hasattr(cotangent, "detach") else cotangent
+        )
         if (
             raw_c.dtype == bool
             or np.issubdtype(raw_c.dtype, np.bool_)

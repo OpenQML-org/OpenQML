@@ -44,14 +44,23 @@ def von_neumann_entropy_nats(rho: np.ndarray, eps: float = 1e-15) -> float:
 
 def quantum_relative_entropy_nats(rho: np.ndarray, sigma: np.ndarray, eps: float = 1e-15) -> float:
     """Exact quantum relative entropy D(rho || sigma) = Tr[rho (ln rho - ln sigma)] in nats."""
-    er, _ = np.linalg.eigh(_herm(rho))
+    rho_h = _herm(rho)
+    er, ur = np.linalg.eigh(rho_h)
     es, us = np.linalg.eigh(_herm(sigma))
     pos_r = er > eps
-    s_rho = float(-np.sum(er[pos_r] * np.log(er[pos_r])))
-    log_es = np.where(es > eps, np.log(np.maximum(es, eps)), 0.0)
-    log_sig = (us * log_es) @ us.conj().T
-    cross = float(np.real(np.trace(_herm(rho) @ log_sig)))
-    return float(max(0.0, -s_rho - cross))
+    if not np.any(pos_r):
+        return 0.0
+    r_pos = er[pos_r]
+    overlap_sq = np.abs(ur[:, pos_r].conj().T @ us) ** 2
+    null_s = es <= eps
+    if np.any(null_s) and float(np.dot(r_pos, np.sum(overlap_sq[:, null_s], axis=1))) > max(
+        eps, 1e-12
+    ):
+        return float("inf")
+    pos_s = ~null_s
+    s_term = float(np.sum(r_pos * np.log(r_pos)))
+    cross = float(np.dot(r_pos, overlap_sq[:, pos_s] @ np.log(es[pos_s])))
+    return float(max(0.0, s_term - cross))
 
 
 def _partial_trace_td(rho: np.ndarray, dims: Sequence[int], keep: Sequence[int]) -> np.ndarray:
@@ -287,9 +296,11 @@ def verify_jarzynski_crooks_tpm(
     """Verify exact Two-Point Measurement Jarzynski equality and Crooks fluctuation theorem."""
     ei, vi = np.linalg.eigh(_herm(h_initial))
     ef, vf = np.linalg.eigh(_herm(h_final))
-    _, zi = gibbs_state(h_initial, beta)
-    _, zf = gibbs_state(h_final, beta)
-    delta_f = float(-np.log(zf / zi) / float(beta))
+    ei_min = float(np.min(ei))
+    ef_min = float(np.min(ef))
+    log_zi = float(-float(beta) * ei_min + np.log(np.sum(np.exp(-float(beta) * (ei - ei_min)))))
+    log_zf = float(-float(beta) * ef_min + np.log(np.sum(np.exp(-float(beta) * (ef - ef_min)))))
+    delta_f = float(-(log_zf - log_zi) / float(beta))
 
     # Forward & backward transition probabilities
     trans = np.abs(vf.conj().T @ unitary @ vi) ** 2  # trans[m, n] = |<m_f | U | n_i>|^2
@@ -343,7 +354,12 @@ class QuantumThermodynamicDemonRouter:
         self.h_s = _herm(np.asarray(h_system, dtype=np.complex128))
         self.h_a = _herm(np.asarray(h_ancilla, dtype=np.complex128))
         self.d_s = self.h_s.shape[0]
-        self.num_branches = int(num_branches)
+        if int(num_branches) != 2:
+            raise ValueError(
+                "QuantumThermodynamicDemonRouter implements a 2-branch spectral partition; "
+                f"got num_branches={num_branches}."
+            )
+        self.num_branches = 2
         self.beta_gate = float(beta_gate)
         self.routing_mode = routing_mode
         self.erg_engine = QuantumErgotropyEngine(self.h_s)
@@ -401,7 +417,11 @@ class QuantumThermodynamicDemonRouter:
             ergotropy=erg_res,
             landauer_audit=landauer,
             fluctuation_report=fluct,
-            extracted_work=float(probs[1] * erg_res.ergotropy),
+            extracted_work=(
+                float(probs[1] * erg_res.ergotropy)
+                if self.routing_mode == "adaptive_ergotropic"
+                else 0.0
+            ),
         )
 
 

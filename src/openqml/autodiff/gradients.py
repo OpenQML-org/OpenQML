@@ -1912,6 +1912,12 @@ def finite_difference_jacobian(
         if (isinstance(backend, str) and backend in {"torch", "jax"})
         else get_backend(backend)
     )
+    allowed_options = {"max_qubits", "max_memory_mb", "max_branches", "seed"}
+    unknown_options = sorted(set(options) - allowed_options)
+    if unknown_options:
+        raise ValidationError(
+            f"Unsupported execution options for finite_difference_jacobian: {unknown_options}."
+        )
     max_qubits = options.get("max_qubits")
     max_memory_mb = options.get("max_memory_mb", 256)
     opt_dict = {
@@ -2016,6 +2022,12 @@ def spsa_gradient(
         if (isinstance(backend, str) and backend in {"torch", "jax"})
         else get_backend(backend)
     )
+    allowed_options = {"max_qubits", "max_memory_mb", "max_branches", "seed"}
+    unknown_options = sorted(set(options) - allowed_options)
+    if unknown_options:
+        raise ValidationError(
+            f"Unsupported execution options for spsa_gradient: {unknown_options}."
+        )
     max_qubits = options.get("max_qubits")
     max_memory_mb = options.get("max_memory_mb", 256)
     opt_dict = {

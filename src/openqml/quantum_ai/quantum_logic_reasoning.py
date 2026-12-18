@@ -75,6 +75,9 @@ def jeffrey_quantum_update(
     eps: float = 1e-12,
 ) -> np.ndarray:
     """Quantum Jeffrey belief update for soft evidence assigning posterior q_true to P."""
+    q_val = float(q_true)
+    if not np.isfinite(q_val) or q_val < 0.0 or q_val > 1.0:
+        raise ValueError(f"q_true must be finite and in [0, 1]; got {q_true!r}.")
     rho_c = np.asarray(rho, dtype=np.complex128)
     P = np.asarray(projector, dtype=np.complex128)
     eye = np.eye(rho_c.shape[0], dtype=np.complex128)
@@ -83,9 +86,13 @@ def jeffrey_quantum_update(
     p_f = float(np.real(np.trace(p_perp @ rho_c)))
     out = np.zeros_like(rho_c)
     if p_t > eps:
-        out += float(q_true) * (P @ rho_c @ P) / p_t
+        out += q_val * (P @ rho_c @ P) / p_t
     if p_f > eps:
-        out += float(1.0 - q_true) * (p_perp @ rho_c @ p_perp) / p_f
+        out += (1.0 - q_val) * (p_perp @ rho_c @ p_perp) / p_f
+    tr = float(np.real(np.trace(out)))
+    if not np.isfinite(tr) or tr <= eps:
+        raise ValueError("Jeffrey quantum update encountered zero-support contradiction.")
+    out = out / tr
     return 0.5 * (out + out.conj().T)
 
 

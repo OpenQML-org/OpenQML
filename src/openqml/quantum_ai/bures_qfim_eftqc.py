@@ -128,7 +128,14 @@ def bures_natural_gradient_step(
     eps: float = 1e-4,
 ) -> np.ndarray:
     """Scale-invariant damped Bures-Helstrom natural gradient update (arXiv:2608.28379)."""
-    g_vec = np.asarray(grad, dtype=np.float64)
+    g_vec = np.asarray(grad, dtype=np.float64).reshape(-1)
+    expected_len = sum(int(np.asarray(f_blk).shape[0]) for f_blk in qfim_blocks)
+    if g_vec.size != expected_len:
+        raise ValueError(
+            f"grad length ({g_vec.size}) must match total QFIM block dimension ({expected_len})."
+        )
+    if not qfim_blocks:
+        return np.empty(0, dtype=np.float64)
     updates: list[np.ndarray] = []
     offset = 0
     for f_blk in qfim_blocks:
@@ -241,7 +248,7 @@ def estimate_eftqc_resources(
     non_clifford_count = int(np.sum(non_clifford_mask))
     # Expected Repeat-Until-Success (RUS) injections = 2.0 per non-Clifford Rz(theta)
     expected_rus = 2.0 * non_clifford_count
-    depth_cycles = max(1, int(np.ceil((clifford_gates + expected_rus) / max(logical_qubits, 1))))
+    depth_cycles = max(1, int(np.ceil(expected_rus / max(logical_qubits, 1))))
     est_err = 1.0 - (1.0 - prof.logical_error_per_cycle) ** (logical_qubits * depth_cycles)
     return EFTQCResourceEstimate(
         profile_name=prof.name,

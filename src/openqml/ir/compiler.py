@@ -275,6 +275,22 @@ def _rule(op, basis):
     if name == "p":
         return (_fast_op("rz", q, p),), _scale_expr(p[0], 0.5)
     if name in {"rx", "ry"}:
+        if "sx" in basis and ("rz" in basis or "p" in basis):
+            theta_plus_pi = p[0] + _EXPR_PI
+            if name == "rx":
+                return (
+                    _fast_op("rz", q, (_EXPR_HALF_PI,)),
+                    _fast_op("sx", q),
+                    _fast_op("rz", q, (theta_plus_pi,)),
+                    _fast_op("sx", q),
+                    _fast_op("rz", q, (_EXPR_HALF_PI,)),
+                ), _EXPR_HALF_PI
+            return (
+                _fast_op("sx", q),
+                _fast_op("rz", q, (theta_plus_pi,)),
+                _fast_op("sx", q),
+                _fast_op("rz", q, (_EXPR_PI,)),
+            ), _EXPR_HALF_PI
         first_p, last_p = (
             (_P_HALF_PI, _P_NEG_HALF_PI) if name == "rx" else (_P_NEG_HALF_PI, _P_HALF_PI)
         )

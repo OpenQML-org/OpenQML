@@ -338,7 +338,12 @@ class FloquetTimeCrystalMemory:
         psi_eff_sec = 0.5 * (psi_k - u_q @ psi_k) if abs(np.sin(phase_kick / 2.0)) > 1e-6 else q_sec
         if float(np.linalg.norm(psi_eff_sec)) < 1e-12:
             psi_eff_sec = q_sec
-        psi_eff_sec = psi_eff_sec / float(np.linalg.norm(psi_eff_sec))
+        eff_nrm = float(np.linalg.norm(psi_eff_sec))
+        if eff_nrm < 1e-12:
+            psi_eff_sec = np.zeros(self.d_sec, dtype=np.complex128)
+            psi_eff_sec[0] = 1.0
+        else:
+            psi_eff_sec = psi_eff_sec / eff_nrm
 
         psi0_full = np.zeros(self.dim, dtype=np.complex128)
         sl = slice(sector_id * self.d_sec, (sector_id + 1) * self.d_sec)
@@ -366,7 +371,14 @@ class FloquetTimeCrystalMemory:
         born_probs = born_accum / float(num_cycles)
         lock_vec = lock_vec / float(num_cycles)
         if keys:
-            slot_scores = born_probs[: len(keys)].copy()
+            key_mat = np.column_stack(keys)
+            cur_keys = key_mat.copy()
+            key_accum = np.zeros(len(keys), dtype=np.float64)
+            for m in range(num_cycles):
+                sec_state = traj[m, sl]
+                key_accum += np.abs(cur_keys.conj().T @ sec_state) ** 2
+                cur_keys = u_f0_sec @ cur_keys
+            slot_scores = key_accum / float(num_cycles)
             top_idx = np.argsort(slot_scores)[::-1]
         else:
             slot_scores = np.array([], dtype=np.float64)

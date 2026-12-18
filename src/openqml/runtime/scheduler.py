@@ -14,6 +14,7 @@ from functools import lru_cache, partial
 from numbers import Integral
 from threading import Lock
 from types import MappingProxyType
+from typing import Any
 
 from ..compute.kernel import compute_operation, get_compute_kernel, memory_budget
 from ..errors import (
@@ -275,27 +276,68 @@ def _get_circuit_summary(circuit):
                 pending.append((block, 1))
 
     if pending is not None:
-        while pending:
-            body, depth = pending.pop()
-            if depth > max_depth:
-                max_depth = depth
+        height_memo = {}
+
+        def _dag_height(node):
+            nid = id(node)
+            cached_h = height_memo.get(nid)
+            if cached_h is not None:
+                return cached_h
+            best = 0
+            for child_op in node.operations:
+                if child_op.blocks:
+                    for sub in child_op.blocks:
+                        h = 1 + _dag_height(sub)
+                        if h > best:
+                            best = h
+            height_memo[nid] = best
+            return best
+
+        max_depth = _dag_height(circuit)
+        block_memo: dict[int, tuple[int, int, dict[str, int]]] = {}
+        active_blocks: set[int] = {cid}
+
+        def _block_stats(body: Circuit) -> tuple[int, int, dict[str, int]]:
+            bid = id(body)
+            cached = block_memo.get(bid)
+            if cached is not None:
+                return cached
+            if bid in active_blocks:
+                return 0, 0, {}
+            active_blocks.add(bid)
             bops = body.operations
-            total_ops += len(bops)
-            for op in bops:
-                name = op.name
-                if name in UNITARY_GATES:
-                    key = (
-                        ("unitary:1" if len(op.qubits) == 1 else "unitary:multi")
-                        if name == "unitary"
-                        else name
+            b_total = len(bops)
+            b_non_unitary = 0
+            b_counts: dict[str, int] = {}
+            for bop in bops:
+                bname = bop.name
+                if bname in UNITARY_GATES:
+                    bkey = (
+                        ("unitary:1" if len(bop.qubits) == 1 else "unitary:multi")
+                        if bname == "unitary"
+                        else bname
                     )
-                    counts[key] = counts.get(key, 0) + 1
+                    b_counts[bkey] = b_counts.get(bkey, 0) + 1
                 else:
-                    non_unitary += 1
-                if op.blocks:
-                    next_depth = depth + 1
-                    for child in op.blocks:
-                        pending.append((child, next_depth))
+                    b_non_unitary += 1
+                if bop.blocks:
+                    for child in bop.blocks:
+                        c_total, c_non_u, c_counts = _block_stats(child)
+                        b_total += c_total
+                        b_non_unitary += c_non_u
+                        for ck, cv in c_counts.items():
+                            b_counts[ck] = b_counts.get(ck, 0) + cv
+            active_blocks.remove(bid)
+            res = (b_total, b_non_unitary, b_counts)
+            block_memo[bid] = res
+            return res
+
+        for body, _depth in pending:
+            b_total, b_non_u, b_counts = _block_stats(body)
+            total_ops += b_total
+            non_unitary += b_non_u
+            for bk, bv in b_counts.items():
+                counts[bk] = counts.get(bk, 0) + bv
 
     summary = _CircuitSummary(
         has_effects,
@@ -885,6 +927,7 @@ class PriorityBackend:
         allowed_devices=None,
         _collect=False,
         _validated=False,
+        _extra_devices=(),
     ):
         """Inspect an automatic route without executing a circuit or cloud job."""
         from ..ir.compiler import decompose
@@ -954,16 +997,33 @@ class PriorityBackend:
         native_cpu = tuple(d for d in native_candidates if d.capabilities.device_type == "CPU")
         # A framework-native candidate replaces the generic implementation for
         # its platform, so its quote is applied to the engine actually used.
-        gpu_defaults = configured_gpu + (
-            () if any(d.name == "gpu" for d in configured_gpu) else ("gpu",)
-        )
+        custom_gpu = tuple(d for d in configured_gpu if d.name not in ("cuquantum", "gpu"))
+        builtin_gpu_by_name = {d.name: d for d in configured_gpu if d.name in ("cuquantum", "gpu")}
+        builtin_gpu: list[Any] = []
+        if "cuquantum" in builtin_gpu_by_name:
+            builtin_gpu.append(builtin_gpu_by_name["cuquantum"])
+        else:
+            from importlib.util import find_spec as _find_spec
+
+            if _find_spec("cuquantum") is not None:
+                builtin_gpu.append("cuquantum")
+        if "gpu" in builtin_gpu_by_name:
+            builtin_gpu.append(builtin_gpu_by_name["gpu"])
+        else:
+            builtin_gpu.append("gpu")
+        gpu_defaults = custom_gpu + tuple(builtin_gpu)
         verified_bases: set[frozenset[str]] = set()
         is_expectation = task == "expectations"
         is_sampling = task == "sampling"
         is_density = task == "density"
         is_statevector = task == "statevector"
 
-        for device in (*devices, *(native_gpu or gpu_defaults), *(native_cpu or ("cpu",))):
+        for device in (
+            *devices,
+            *(native_gpu or gpu_defaults),
+            *(native_cpu or ("cpu",)),
+            *_extra_devices,
+        ):
             if isinstance(device, str):
                 device = get_backend(device)
             try:
@@ -1326,7 +1386,32 @@ class CostAwareBackend(PriorityBackend):
         if only_backend is not None:
             if not isinstance(only_backend, str):
                 raise ValidationError("only_backend must be a backend name.")
-            devices = tuple(d for d in devices if d.name == only_backend)
+            matched = tuple(d for d in devices if d.name == only_backend)
+            if not matched and not any(c.backend == only_backend for c in admission):
+                try:
+                    from .backends import get_backend
+
+                    explicit_dev = get_backend(only_backend)
+                except Exception:
+                    explicit_dev = None
+                if explicit_dev is not None:
+                    probe_devices, probe_adm = super().plan(
+                        circuits,
+                        task=task,
+                        observables=observables,
+                        options=options,
+                        native_candidates=native_candidates,
+                        allowed_devices=allowed_devices,
+                        _collect=True,
+                        _validated=True,
+                        _extra_devices=(explicit_dev,),
+                    )
+                    matched = tuple(d for d in probe_devices if d.name == only_backend)
+                    admission = (
+                        *admission,
+                        *(c for c in probe_adm if c.backend == only_backend),
+                    )
+            devices = matched
         request = SchedulingRequest(circuits, observables, task, options, work, shots)
         signature = _request_feedback_signature(request) if devices else None
         candidates = list(admission)
@@ -1605,9 +1690,11 @@ class _ObservedBackend:
                 return implementation(chunks[index], *args[1:], options=locals_[index])
 
         entered = set()
+        entered_lock = Lock()
 
         def submit(index):
-            entered.add(index)
+            with entered_lock:
+                entered.add(index)
             return self._submit(partial(execute, index), profile, charges[index])
 
         def resume(index):

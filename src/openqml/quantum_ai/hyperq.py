@@ -27,16 +27,28 @@ def build_4regular_iqp_skeleton(
     num_qubits: int, chord_stride: int | None = None
 ) -> list[tuple[int, int]]:
     """Build fixed 4-regular ring + chord edge skeleton E with |E| = 2n (for n >= 5)."""
-    if num_qubits < 4:
-        return [(q, (q + 1) % num_qubits) for q in range(num_qubits)]
-    stride = chord_stride if chord_stride is not None else max(2, num_qubits // 4)
-    if stride == 1 or stride == num_qubits - 1:
-        stride = 2
+    if num_qubits < 2:
+        return []
+    seen: set[tuple[int, int]] = set()
     edges: list[tuple[int, int]] = []
+
+    def _add(u: int, v: int) -> None:
+        if u == v:
+            return
+        key = (u, v) if u < v else (v, u)
+        if key not in seen:
+            seen.add(key)
+            edges.append((u, v))
+
     for q in range(num_qubits):
-        edges.append((q, (q + 1) % num_qubits))
-    for q in range(num_qubits):
-        edges.append((q, (q + stride) % num_qubits))
+        _add(q, (q + 1) % num_qubits)
+    if num_qubits >= 4:
+        stride = chord_stride if chord_stride is not None else max(2, num_qubits // 4)
+        stride %= num_qubits
+        if stride in (0, 1, num_qubits - 1):
+            stride = 2
+        for q in range(num_qubits):
+            _add(q, (q + stride) % num_qubits)
     return edges
 
 
@@ -86,12 +98,12 @@ class HyperQIQPCircuitHypernetwork:
 
     def analytic_readout(self, cond_vec: np.ndarray) -> np.ndarray:
         """Evaluate exact <Z_q> for all n qubits in O(n) time without 2^n statevectors."""
-        alpha, omega, psi = self.emit_circuit_params(cond_vec)
+        alpha, omega, _ = self.emit_circuit_params(cond_vec)
         z_out = np.empty(self.num_qubits, dtype=np.float64)
         for q in range(self.num_qubits):
             inc = self.incident_edges[q]
             prod_cos = float(np.prod(np.cos(omega[inc]))) if inc else 1.0
-            z_out[q] = (psi[q, 2] * np.cos(alpha[q]) - psi[q, 1] * np.sin(alpha[q])) * prod_cos
+            z_out[q] = np.cos(alpha[q]) * prod_cos
         return z_out
 
     def theoretical_gradient_variance(self) -> float:
@@ -113,7 +125,7 @@ class HyperQIQPCircuitHypernetwork:
             ops.append({"gate": "h", "wires": [q]})
         return {
             "num_qubits": self.num_qubits,
-            "degree": len(self.incident_edges[0]),
+            "degree": len(self.incident_edges[0]) if self.incident_edges else 0,
             "num_edges": self.num_edges,
             "operations": ops,
         }
